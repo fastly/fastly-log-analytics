@@ -1241,3 +1241,550 @@ def test_origin_and_dashboard_wave1a_v2_parity_on_chdb(monkeypatch: pytest.Monke
             v2_fv = _strip_timings(hs_dashboard.field_values(service, fv_req, start_iso, end_iso).model_dump())
             assert v2_fv == v1_fv, f"field_values mismatch for {field_name}"
             assert all("request_facts_v2" in q and not _has_row_pub_state(q) for q in client.executed)
+
+
+def _strip_test_timings(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: _strip_test_timings(v)
+            for k, v in obj.items()
+            if k
+            not in (
+                "section_timings",
+                "debug_queries",
+                "debug_calls",
+                "debug_sqlite",
+                "response_cache",
+                "cache_state",
+                "is_cached",
+                "cached_at",
+                "query_ms",
+            )
+        }
+    if isinstance(obj, list):
+        return [_strip_test_timings(x) for x in obj]
+    return obj
+
+
+def _has_row_pub_state(sql: str) -> bool:
+    return any(
+        tok in sql for tok in ("publication_state='visible'", "publication_state = 'visible'", "publication_state !=")
+    )
+
+
+def _seed_v1_and_backfill_wave1b(
+    db: Any, client: _EmbeddedMigrationClient, *, service_id: str
+) -> tuple[str, str, datetime, datetime]:
+    from backend.high_scale.capture import capture_mask
+
+    now = datetime(2026, 12, 25, 14, 0, tzinfo=UTC)
+    h1 = now - timedelta(hours=1)
+    retrans_mask = capture_mask("retrans_verified")
+
+    def _row(
+        idx: int,
+        ts: str,
+        bid: str,
+        *,
+        pub: str = "visible",
+        country: str = "US",
+        url: str = "/img/hero.png",
+        cf: dict[str, str],
+        capture_v1: int = 0xFFFFFFFF,
+    ) -> dict[str, Any]:
+        eid = f"bbbbbbbb-bbbb-4bbb-8bbb-{idx:012d}"
+        overrides: dict[str, Any] = {
+            "publication_state": pub,
+            "client_ip": "1.2.3.4",
+            "country": country,
+            "url": url,
+            "capture_v1": capture_v1 | retrans_mask,
+            "custom_fields": cf,
+        }
+        for k, v in cf.items():
+            if f"_cf_{k}" in mig.REQUEST_FACTS_V2_COLUMNS:
+                overrides[f"_cf_{k}"] = v
+        return _base_v1_row(service_id, eid, ts, bid, **overrides)
+
+    rows: list[dict[str, Any]] = []
+    # 12 edge rows across 2 ASNs and 2 POPs so top_urls (>5) and top_asns (>10) emit rows.
+    for i in range(1, 13):
+        minute = 10 + (i % 5)
+        sec = (i * 4) % 60
+        ts = h1.strftime(f"%Y-%m-%d %H:{minute:02d}:{sec:02d}.250")
+        is_hit = i % 3 == 0
+        is_edge_pair = i <= 4
+        cf: dict[str, str] = {
+            "cache": "HIT" if is_hit else ("PASS" if i % 4 == 0 else "MISS"),
+            "pop": "SJC" if i % 2 == 1 else "IAD",
+            "city": "San Jose" if i % 2 == 1 else "Ashburn",
+            "region": "California" if i % 2 == 1 else "Virginia",
+            "metro": "807" if i % 2 == 1 else "511",
+            "lat": "37.3382" if i % 2 == 1 else "39.0438",
+            "lon": "-121.8863" if i % 2 == 1 else "-77.4874",
+            "asn": "64500",
+            "c_speed": "broadband" if i % 2 == 1 else "mobile",
+            "status": "502" if i == 5 else ("404" if i == 6 else "200"),
+            "tcp_rtt": str(20_000 + i * 2_000),
+            "rtt_min": str(15_000 + i * 1_000),
+            "rtt_var": str(2_000 + i * 200),
+            "ploss": str(round(0.01 * (i % 4), 4)),
+            "ttfb": str(round(0.015 + i * 0.002, 4)),
+            "elapsed": str(30_000 + i * 5_000),
+            "resp_bytes": "0" if i == 2 else str(60_000 + i * 1000),
+            "bytes": str(99_000 + i * 100),
+            "edge": "true" if i <= 10 else "false",
+            "is_shield": "true" if i in (9, 10) else "false",
+            "rid": f"rid-{i}" if is_edge_pair else "",
+            "prid": f"rid-{i}" if i in (11, 12) else "",
+            "proto": "HTTP/3" if i % 3 == 0 else ("HTTP/2" if i % 3 == 1 else "HTTP/1.1"),
+            "protocol": "h2",
+            "transport": "tcp" if i % 2 == 1 else "quic",
+            "retrans": str(2 if i in (1, 3) else 0),
+            "delivery_rate": str(1_000_000 + i * 100_000),
+            "ttl": str([30, 120, 7200, 90000][i % 4]),
+            "is_ssl": "true" if i % 3 == 0 else ("false" if i % 3 == 1 else ""),
+            "tls_version": "1.3" if i % 2 == 0 else "",
+            "is_ipv6": "true" if i % 4 == 0 else ("false" if i % 4 == 1 else ""),
+            "ipv6": "true" if i % 4 == 2 else "false",
+            "waf": "true" if i in (1, 2, 3, 4) else ("false" if i in (5, 6) else ""),
+            "waf_resp": "406" if i == 1 else ("200" if i == 2 else ""),
+            "waf_sig": (
+                "SQLI, VERIFIED-BOT.google" if i == 1 else ("XSS" if i == 3 else ("BOT-ANALYSIS" if i == 4 else ""))
+            ),
+            "_bot_name": "Googlebot" if i in (1, 2) else "",
+            "ua": "Mozilla/5.0 TestAgent",
+            "resp_header_content_type": "image/jpeg" if i in (1, 2) else "",
+            "content_type": "image/webp" if i in (3, 4) else "text/html",
+            "io_output_format": "webp" if i in (3, 4) else "",
+            "ofmt": "avif" if i == 5 else "",
+            "io_input_format": "jpeg" if i in (3, 4) else "",
+            "ifmt": "png" if i == 5 else "",
+            "io_input_bytes": "80000" if i in (3, 4, 5) else "",
+            "io_output_bytes": "20000" if i in (3, 4, 5) else "",
+        }
+        if i <= 4:
+            cf["ottfb"] = str(8_000 + i * 1_000) if i != 2 else ""
+            cf["ottlb"] = str(15_000 + i * 1_000) if i != 2 else ""
+        if i == 7:
+            # Explicit NULLs across typed columns (absent keys).
+            for k in (
+                "tcp_rtt",
+                "rtt_min",
+                "rtt_var",
+                "ploss",
+                "status",
+                "asn",
+                "ttfb",
+                "elapsed",
+                "resp_bytes",
+                "edge",
+                "is_shield",
+                "metro",
+                "lat",
+                "lon",
+                "delivery_rate",
+                "retrans",
+                "ttl",
+                "is_ssl",
+                "is_ipv6",
+                "ipv6",
+                "waf",
+                "waf_resp",
+            ):
+                cf.pop(k, None)
+        if i in (11, 12):
+            # Shield legs paired with edges rid-1 and rid-2.
+            cf["prid"] = f"rid-{i - 10}"
+            cf["pop"] = "ORD"
+            cf["edge"] = "false"
+            cf["ottfb"] = "3000"
+            cf["ottlb"] = "6000"
+        url = "/img/hero.png" if i <= 7 else "/api/data"
+        country = "US" if i % 2 == 1 else "CA"
+        rows.append(_row(i, ts, _B1, country=country, url=url, cf=cf))
+
+    # Unpublished batch row that must never appear on v1 or v2.
+    rows.append(
+        _row(
+            99,
+            h1.strftime("%Y-%m-%d %H:12:00.000"),
+            _B2,
+            pub="pending",
+            url="/hidden",
+            cf={
+                "cache": "MISS",
+                "pop": "FRA",
+                "asn": "64599",
+                "status": "503",
+                "tcp_rtt": "999000",
+                "ttfb": "9.0",
+                "elapsed": "999000",
+                "resp_bytes": "999999",
+                "edge": "false",
+                "prid": "hidden-prid",
+            },
+        )
+    )
+    _insert_v1_rows(db, rows)
+    _seed_publication(db, service_id, _B1, "visible")
+    _seed_publication(db, service_id, _B2, "pending")
+    report = mig.backfill_request_facts_v2(client, start=h1, end=now, now=now, apply=True)
+    assert report.ok is True
+    _strip_v2_typed_custom_fields(db)
+    return h1.isoformat(), now.isoformat(), h1, now
+
+
+def test_wave1b_v1_sql_unchanged_when_flag_false(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale import network as hs_network
+    from backend.high_scale import performance as hs_perf
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+    assert hs_network._base_where() == hs_network._BASE_WHERE
+    assert hs_network._rtt_filter() == hs_network._RTT_FILTER
+    assert hs_network._ch_fact_query("count()", "1=1") == "SELECT count() FROM request_facts WHERE 1=1"
+    assert hs_perf._elapsed_us_expr() == hs_perf._ELAPSED_US
+    assert hs_perf._elapsed_ms_expr() == hs_perf._ELAPSED_MS
+    assert hs_perf._ttfb_ms_expr() == hs_perf._TTFB_MS
+    assert hs_perf._ottfb_us_expr() == "toFloat64OrNull(custom_fields['ottfb'])"
+    assert hs_perf._ottlb_us_expr() == "toFloat64OrNull(custom_fields['ottlb'])"
+    assert hs_perf._ttl_float_expr() == "toFloat64OrNull(custom_fields['ttl'])"
+    assert hs_perf._asn_key_expr() == "custom_fields['asn']"
+    assert "request_facts" in hs_network._base_where(
+        "request_facts"
+    ) or "publication_state='visible'" in hs_network._base_where("request_facts")
+
+
+def test_network_wave1b_v2_parity_on_chdb(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.core.clickhouse.constants import REQUEST_FACTS_V2_STRING_CF_KEYS
+    from backend.high_scale import network as hs_network
+    from backend.high_scale.archive import ServingWatermark
+    from backend.high_scale.ingest_controller import HighScaleService
+    from backend.models.analytics import NetworkBundleRequest, NetworkHealthRequest, NetworkQualityRequest
+
+    with _isolated_chdb() as db:
+        _exec_ddl_file(db, "publication_schema.sql", only_table="high_scale_batch_publications")
+        _exec_ddl_file(db, "network_schema.sql")
+        _exec_ddl_file(db, "request_schema.sql", only_table="request_aggregates")
+        seed_client = _EmbeddedMigrationClient(db)
+        svc_id = "svc-w1b-net"
+        start_iso, end_iso, start_dt, end_dt = _seed_v1_and_backfill_wave1b(db, seed_client, service_id=svc_id)
+
+        client = _EmbeddedMigrationClient(db)
+        wm = ServingWatermark(
+            service_id=svc_id,
+            domain="request",
+            owner_epoch=1,
+            coverage_start=start_dt,
+            coverage_end=end_dt,
+            last_accepted_cursor=None,
+            last_archived_event_id=None,
+            last_visible_event_id=None,
+            exact=True,
+        )
+        service = HighScaleService(service_id=svc_id, client=client, cursor_secret=b"k" * 32, request_watermark=wm)
+        typed_cf_banned = tuple(
+            f"custom_fields['{k}']"
+            for k in (
+                "tcp_rtt",
+                "rtt_min",
+                "rtt_var",
+                "ploss",
+                "status",
+                "asn",
+                "ttfb",
+                "elapsed",
+                "resp_bytes",
+                "edge",
+                "ottfb",
+                "metro",
+                "lat",
+                "lon",
+                "delivery_rate",
+                "retrans",
+            )
+        )
+        assert not any(k.split("'")[1] in REQUEST_FACTS_V2_STRING_CF_KEYS for k in typed_cf_banned)
+
+        def _assert_v2_queries(queries: list[str]) -> None:
+            fact_queries = [q for q in queries if "request_facts" in q]
+            assert fact_queries, f"expected request_facts_v2 queries, got: {queries}"
+            for q in fact_queries:
+                assert "FROM request_facts " not in q, q
+                assert "request_facts_v2" in q, q
+                for branch in q.split(" UNION ALL "):
+                    if "request_facts_v2" in branch:
+                        assert not _has_row_pub_state(branch), branch
+                for bad in typed_cf_banned:
+                    assert bad not in q, f"typed key leaked into v2 SQL: {bad} in {q}"
+
+        for real_ch_mode in (False, True):
+            monkeypatch.setattr(hs_network, "is_real_clickhouse_client", lambda _c, m=real_ch_mode: m)
+            flt = {"country": {"values": ["US", "CA"]}}
+            health_req = NetworkHealthRequest(bucket_seconds=300, top_n=10, filters=flt)
+            health_asn_req = NetworkHealthRequest(bucket_seconds=300, top_n=10, map_asn="64500")
+            quality_req = NetworkQualityRequest(region_country="US", filters=flt)
+
+            monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+            hs_network._invalidate_network_caches("all")
+            hs_network._network_memo.cache.clear()
+            v1_shield = _strip_test_timings(
+                hs_network._shielding_analysis(service, start_dt, end_dt, None).model_dump()
+            )
+            v1_health = _strip_test_timings(
+                hs_network.network_health(service, health_req, start_iso, end_iso).model_dump()
+            )
+            v1_health_asn = _strip_test_timings(
+                hs_network.network_health(service, health_asn_req, start_iso, end_iso).model_dump()
+            )
+            v1_quality = _strip_test_timings(
+                hs_network.network_quality(service, quality_req, start_iso, end_iso).model_dump()
+            )
+            v1_pop = _strip_test_timings(hs_network.get_pop_health(service, start_dt, end_dt, filters=flt).model_dump())
+            v1_pop_unflt = _strip_test_timings(hs_network.get_pop_health(service, start_dt, end_dt).model_dump())
+            v1_transport = _strip_test_timings(
+                hs_network.get_transport_metrics(service, start_iso, end_iso, flt).model_dump()
+            )
+
+            monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+            hs_network._invalidate_network_caches("all")
+            hs_network._network_memo.cache.clear()
+
+            client.executed.clear()
+            v2_shield = _strip_test_timings(
+                hs_network._shielding_analysis(service, start_dt, end_dt, None).model_dump()
+            )
+            _assert_v2_queries(client.executed)
+            assert v2_shield == v1_shield
+            assert v2_shield["has_data"] is True
+
+            client.executed.clear()
+            v2_health = _strip_test_timings(
+                hs_network.network_health(service, health_req, start_iso, end_iso).model_dump()
+            )
+            _assert_v2_queries(client.executed)
+            assert v2_health == v1_health
+            assert v2_health["has_data"] is True
+
+            client.executed.clear()
+            v2_health_asn = _strip_test_timings(
+                hs_network.network_health(service, health_asn_req, start_iso, end_iso).model_dump()
+            )
+            _assert_v2_queries(client.executed)
+            assert v2_health_asn == v1_health_asn
+
+            client.executed.clear()
+            v2_quality = _strip_test_timings(
+                hs_network.network_quality(service, quality_req, start_iso, end_iso).model_dump()
+            )
+            _assert_v2_queries(client.executed)
+            assert v2_quality == v1_quality
+            assert len(v2_quality["scatter"]) > 0
+
+            client.executed.clear()
+            v2_pop = _strip_test_timings(hs_network.get_pop_health(service, start_dt, end_dt, filters=flt).model_dump())
+            _assert_v2_queries(client.executed)
+            assert v2_pop == v1_pop
+            assert len(v2_pop["data"]) > 0
+
+            client.executed.clear()
+            v2_pop_unflt = _strip_test_timings(hs_network.get_pop_health(service, start_dt, end_dt).model_dump())
+            _assert_v2_queries(client.executed)
+            assert v2_pop_unflt == v1_pop_unflt
+
+            client.executed.clear()
+            v2_transport = _strip_test_timings(
+                hs_network.get_transport_metrics(service, start_iso, end_iso, flt).model_dump()
+            )
+            _assert_v2_queries(client.executed)
+            assert v2_transport == v1_transport
+            assert v2_transport["total_requests"] == 12
+
+        # Memo / cache keys isolate v1 vs v2.
+        monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+        k_v1 = hs_network._pop_fact_key(service, start_dt, end_dt, None)
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+        k_v2 = hs_network._pop_fact_key(service, start_dt, end_dt, None)
+        assert k_v1 is not None and k_v2 is not None and k_v1 != k_v2
+        assert k_v2[-1] == "request_facts_v2"
+        assert k_v1[-1] != "request_facts_v2"
+        monkeypatch.setattr(hs_network, "is_real_clickhouse_client", lambda _c: False)
+        bundle = hs_network.network_bundle(service, NetworkBundleRequest(), start_iso, end_iso)
+        assert bundle.transport is not None and bundle.transport.total_requests == 12
+
+
+def test_performance_wave1b_v2_parity_on_chdb(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale import performance as hs_perf
+    from backend.high_scale.archive import ServingWatermark
+    from backend.high_scale.ingest_controller import HighScaleService
+    from backend.models.analytics import PerformanceRequest, ValueSummaryRequest
+
+    with _isolated_chdb() as db:
+        _exec_ddl_file(db, "publication_schema.sql", only_table="high_scale_batch_publications")
+        _exec_ddl_file(db, "performance_schema.sql")
+        _exec_ddl_file(db, "request_schema.sql", only_table="request_aggregates")
+        seed_client = _EmbeddedMigrationClient(db)
+        svc_id = "svc-w1b-perf"
+        start_iso, end_iso, start_dt, end_dt = _seed_v1_and_backfill_wave1b(db, seed_client, service_id=svc_id)
+
+        client = _EmbeddedMigrationClient(db)
+        wm = ServingWatermark(
+            service_id=svc_id,
+            domain="request",
+            owner_epoch=1,
+            coverage_start=start_dt,
+            coverage_end=end_dt,
+            last_accepted_cursor=None,
+            last_archived_event_id=None,
+            last_visible_event_id=None,
+            exact=True,
+        )
+        service = HighScaleService(service_id=svc_id, client=client, cursor_secret=b"k" * 32, request_watermark=wm)
+        typed_cf_banned = tuple(
+            f"custom_fields['{k}']"
+            for k in (
+                "elapsed",
+                "ttfb",
+                "ottfb",
+                "ottlb",
+                "asn",
+                "ttl",
+                "is_shield",
+                "edge",
+                "waf",
+                "waf_resp",
+                "resp_bytes",
+                "bytes",
+                "is_ssl",
+                "is_ipv6",
+                "ipv6",
+            )
+        )
+        ready_calls: list[str | None] = []
+
+        def _ready_cf_keys(*, table: str | None = None) -> frozenset[str]:
+            ready_calls.append(table)
+            return (
+                frozenset({"proto", "tls_version", "is_shield", "resp_bytes", "is_ipv6"})
+                if table == "request_facts_v2"
+                else frozenset({"proto", "tls_version"})
+            )
+
+        client._ready_materialized_cf_keys = _ready_cf_keys  # type: ignore[attr-defined]
+
+        def _assert_v2_queries(queries: list[str]) -> None:
+            fact_queries = [q for q in queries if "request_facts" in q]
+            assert fact_queries, f"expected request_facts_v2 queries, got: {queries}"
+            for q in fact_queries:
+                assert "FROM request_facts " not in q, q
+                assert "request_facts_v2" in q, q
+                for branch in q.split(" UNION ALL "):
+                    if "request_facts_v2" in branch:
+                        assert not _has_row_pub_state(branch), branch
+                for bad in typed_cf_banned:
+                    assert bad not in q, f"typed key leaked into v2 SQL: {bad} in {q}"
+
+        flt = {"country": {"values": ["US", "CA"]}}
+        perf_req = PerformanceRequest(filters=flt, sort_by="p95")
+        val_sections = {"overview", "caching", "security", "bots", "performance", "network", "io"}
+        val_req = ValueSummaryRequest(filters=flt, chart_interval="1 hour")
+        partial_start = (start_dt + timedelta(seconds=15)).isoformat()
+        partial_end = (end_dt - timedelta(seconds=15)).isoformat()
+
+        for real_ch_mode in (False, True):
+            monkeypatch.setattr(hs_perf, "is_real_clickhouse_client", lambda _c, m=real_ch_mode: m)
+
+            monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+            hs_perf._perf_memo.cache.clear()
+            v1_edge_where, _ = hs_perf._facts_where(
+                svc_id, partial_start, partial_end, {}, end_inclusive=False, table="request_facts"
+            )
+            assert "publication_state='visible'" in v1_edge_where
+            v1_perf = _strip_test_timings(
+                hs_perf.performance_aggregates(service, perf_req, start_iso, end_iso).model_dump()
+            )
+            v1_hist_url = hs_perf._facts_histogram_percentile_rows(
+                service,
+                marker="u",
+                dimension="url",
+                start_time=start_iso,
+                end_time=end_iso,
+                sort_column="p95_ms",
+                min_requests=5,
+            )
+            v1_hist_batch = hs_perf._facts_histogram_percentile_batch(
+                service,
+                dimensions=["url", "asn"],
+                start_time=start_iso,
+                end_time=end_iso,
+                sort_column="p95_ms",
+            )
+            v1_val = _strip_test_timings(
+                hs_perf.value_summary(service, val_req, start_iso, end_iso, sections=val_sections).model_dump()
+            )
+            v1_io_only = _strip_test_timings(
+                hs_perf.value_summary(service, val_req, start_iso, end_iso, sections={"io"}).model_dump()
+            )
+
+            monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+            hs_perf._perf_memo.cache.clear()
+            ready_calls.clear()
+
+            _, v2_edges = hs_perf._performance_sources(svc_id, partial_start, partial_end, {})
+            assert v2_edges is not None and not _has_row_pub_state(v2_edges.where)
+
+            client.executed.clear()
+            v2_perf = _strip_test_timings(
+                hs_perf.performance_aggregates(service, perf_req, start_iso, end_iso).model_dump()
+            )
+            _assert_v2_queries(client.executed)
+            assert v2_perf == v1_perf
+            assert len(v2_perf["top_urls"]) > 0
+            assert len(v2_perf["top_asns"]) > 0
+            assert len(v2_perf["ttl_dist"]) > 0
+            assert v2_perf["waterfall"]["total_requests"] > 0
+
+            client.executed.clear()
+            v2_hist_url = hs_perf._facts_histogram_percentile_rows(
+                service,
+                marker="u",
+                dimension="url",
+                start_time=start_iso,
+                end_time=end_iso,
+                sort_column="p95_ms",
+                min_requests=5,
+            )
+            v2_hist_batch = hs_perf._facts_histogram_percentile_batch(
+                service,
+                dimensions=["url", "asn"],
+                start_time=start_iso,
+                end_time=end_iso,
+                sort_column="p95_ms",
+            )
+            _assert_v2_queries(client.executed)
+            assert v2_hist_url == v1_hist_url
+            assert v2_hist_batch == v1_hist_batch
+
+            client.executed.clear()
+            v2_val = _strip_test_timings(
+                hs_perf.value_summary(service, val_req, start_iso, end_iso, sections=val_sections).model_dump()
+            )
+            _assert_v2_queries(client.executed)
+            assert v2_val == v1_val
+            assert v2_val["overview"]["total_requests"] == 12
+            assert v2_val["security"]["waf_blocked"] == 1
+            assert v2_val["security"]["waf_logged"] == 1
+            assert v2_val["security"]["waf_passed"] == 1
+            assert v2_val["io"]["io_transforms"] == 3
+            if real_ch_mode:
+                assert ready_calls == ["request_facts_v2"]
+                assert any("coalesce(`_cf_resp_bytes`, `_cf_bytes`)" in q for q in client.executed)
+                assert any("coalesce(`_cf_is_ipv6`, `_cf_ipv6`)" in q for q in client.executed)
+                assert any("`_cf_is_shield`" in q and "`_cf_edge`" in q for q in client.executed)
+
+            client.executed.clear()
+            v2_io_only = _strip_test_timings(
+                hs_perf.value_summary(service, val_req, start_iso, end_iso, sections={"io"}).model_dump()
+            )
+            _assert_v2_queries(client.executed)
+            assert v2_io_only == v1_io_only

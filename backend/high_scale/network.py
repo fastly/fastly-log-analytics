@@ -16,7 +16,11 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from backend.core.cache_state import ch_outcome_in, ch_ratio_predicates, ratio_value
-from backend.core.clickhouse.constants import request_aggregates_read_table
+from backend.core.clickhouse.constants import (
+    REQUEST_FACTS_V2_TABLE,
+    request_aggregates_read_table,
+    request_facts_read_table,
+)
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     bucket as _bucket,
@@ -101,18 +105,25 @@ register_service_cache_invalidator(_invalidate_network_caches, on_ingest=False)
 
 
 def _pop_fact_key(
-    service: HighScaleService, start: datetime | None, end: datetime | None, filters: Any
+    service: HighScaleService,
+    start: datetime | None,
+    end: datetime | None,
+    filters: Any,
+    *,
+    table: str | None = None,
 ) -> tuple[Any, ...] | None:
     if start is None or end is None:
         return None
+    target = request_facts_read_table() if table is None else table
     f_items = digest_cache_key(serialize_filters_for_key(filters or {}), {"service_id": service.service_id})
-    return (
+    base: tuple[Any, ...] = (
         service.service_id,
         client_cache_token(service.client),
         normalize_cache_bound(start),
         normalize_cache_bound(end),
         f_items,
     )
+    return (*base, target) if target == REQUEST_FACTS_V2_TABLE else base
 
 
 def _fast_model_hit(memo_key: str) -> Any | None:
@@ -870,8 +881,10 @@ def _ch_fact_query(
     having: str = "",
     order_by: str = "",
     limit: int | None = None,
+    table: str | None = None,
 ) -> str:
-    parts = [f"SELECT {select_cols} FROM request_facts WHERE {where_sql}"]
+    target = request_facts_read_table() if table is None else table
+    parts = [f"SELECT {select_cols} FROM {target} WHERE {where_sql}"]
     if group_by:
         parts.append(f"GROUP BY {group_by}")
     if having:
@@ -904,6 +917,105 @@ _RESP_BYTES = "toFloat64OrZero(custom_fields['resp_bytes'])"
 _CACHE = "custom_fields['cache']"
 _NET_HIT = ch_outcome_in(_CACHE, "hit")
 _HIT_RATIO_NUM, _HIT_RATIO_DEN = ch_ratio_predicates("hit_ratio", _CACHE)
+
+
+def _is_v2_table(table: str | None) -> bool:
+    return (request_facts_read_table() if table is None else table) == REQUEST_FACTS_V2_TABLE
+
+
+def _rtt_expr(table: str | None = None) -> str:
+    return "toFloat64(`_cf_tcp_rtt`)" if _is_v2_table(table) else _RTT
+
+
+def _rtt_min_expr(table: str | None = None) -> str:
+    return "toFloat64(`_cf_rtt_min`)" if _is_v2_table(table) else _RTT_MIN
+
+
+def _rtt_var_expr(table: str | None = None) -> str:
+    return "toFloat64(`_cf_rtt_var`)" if _is_v2_table(table) else _RTT_VAR
+
+
+def _ploss_expr(table: str | None = None) -> str:
+    return "`_cf_ploss`" if _is_v2_table(table) else _PLOSS
+
+
+def _status_expr(table: str | None = None) -> str:
+    return "toInt32(ifNull(`_cf_status`, 0))" if _is_v2_table(table) else _STATUS
+
+
+def _asn_expr(table: str | None = None) -> str:
+    return "toInt32(`_cf_asn`)" if _is_v2_table(table) else _ASN
+
+
+def _ttfb_expr(table: str | None = None) -> str:
+    return "`_cf_ttfb`" if _is_v2_table(table) else _TTFB
+
+
+def _elapsed_expr(table: str | None = None) -> str:
+    return "ifNull(toFloat64(`_cf_elapsed`), 0.0)" if _is_v2_table(table) else _ELAPSED
+
+
+def _resp_bytes_expr(table: str | None = None) -> str:
+    return "ifNull(toFloat64(`_cf_resp_bytes`), 0.0)" if _is_v2_table(table) else _RESP_BYTES
+
+
+def _resp_bytes_i64_expr(table: str | None = None) -> str:
+    return (
+        "ifNull(toInt64(`_cf_resp_bytes`), 0)" if _is_v2_table(table) else "toInt64OrZero(custom_fields['resp_bytes'])"
+    )
+
+
+def _metro_expr(table: str | None = None) -> str:
+    return "ifNull(toString(`_cf_metro`), '')" if _is_v2_table(table) else "custom_fields['metro']"
+
+
+def _base_where(table: str | None = None) -> str:
+    target = request_facts_read_table() if table is None else table
+    return (
+        f"service_id={{service_id:String}} AND {visible_publication_fence_sql('request', table=target)} "
+        "AND event_timestamp >= {start:DateTime64(3)} AND event_timestamp < {end:DateTime64(3)}"
+    )
+
+
+def _rtt_filter(table: str | None = None) -> str:
+    return f"{_base_where(table)} AND {_rtt_expr(table)} > 0"
+
+
+def _rtt_prewhere_cond(table: str | None = None) -> str:
+    return (
+        "`_cf_tcp_rtt` > 0"
+        if _is_v2_table(table)
+        else "custom_fields['tcp_rtt'] != '' AND custom_fields['tcp_rtt'] != '0'"
+    )
+
+
+def _ttfb_prewhere_cond(table: str | None = None) -> str:
+    return "`_cf_ttfb` > 0" if _is_v2_table(table) else "custom_fields['ttfb'] != '' AND custom_fields['ttfb'] != '0'"
+
+
+def _edge_cond(is_edge: bool, table: str | None = None, *, mixed_case: bool = False) -> str:
+    if _is_v2_table(table):
+        return "`_cf_edge` = 1" if is_edge else "`_cf_edge` = 0"
+    if mixed_case:
+        return (
+            "custom_fields['edge'] IN ('true', '1', 'True', 'TRUE')"
+            if is_edge
+            else "custom_fields['edge'] IN ('false', '0', 'False', 'FALSE')"
+        )
+    return (
+        "lower(custom_fields['edge']) IN ('true', '1')" if is_edge else "lower(custom_fields['edge']) IN ('false', '0')"
+    )
+
+
+def _quality_bar_specs(table: str | None = None) -> tuple[tuple[str, str, str], ...]:
+    return (
+        ("country", "country", ""),
+        ("asn", _asn_expr(table), ""),
+        ("region", "custom_fields['region']", " AND country = {region_country:String}"),
+        ("pop", "custom_fields['pop']", ""),
+    )
+
+
 _CORE_SECTIONS = frozenset(
     {"summary", "heatmap", "buckets", "leaderboard", "metro_leaderboard", "cities", "map_buckets"}
 )
@@ -929,11 +1041,14 @@ _TRANSPORT_ROUND_SPECS: tuple[tuple[str, str, int], ...] = (
 )
 
 
-def _filter_clause(service_id: str, filters: Any, *, drop_asn: bool = False) -> tuple[str, dict[str, Any]]:
+def _filter_clause(
+    service_id: str, filters: Any, *, drop_asn: bool = False, table: str | None = None
+) -> tuple[str, dict[str, Any]]:
     spec = dict(filters or {})
     if drop_asn:
         spec.pop("asn", None)
-    clause, params = _build_clickhouse_filters(spec, service_id=service_id)
+    target = request_facts_read_table() if table is None else table
+    clause, params = _build_clickhouse_filters(spec, service_id=service_id, table=target)
     return ("", {}) if clause == "1=1" else (f" AND {clause}", params)
 
 
@@ -977,21 +1092,38 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
         return ShieldingAnalysis(
             **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=True, rows=[]
         )
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    base_where = _base_where(table)
     is_real_ch = is_real_clickhouse_client(service.client)
-    filter_sql, filter_params = _filter_clause(service.service_id, filters)
-    shield_where = f"{_BASE_WHERE} AND lower(custom_fields['edge']) IN ('false', '0') AND custom_fields['prid'] != ''"
+    filter_sql, filter_params = _filter_clause(service.service_id, filters, table=table)
+    shield_where = f"{base_where} AND {_edge_cond(False, table)} AND custom_fields['prid'] != ''"
     sh_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
     sh_join_stride = 1
     shield_prids: tuple[str, ...] = ()
     shield_time_bounds: tuple[int, int] | None = None
     if is_real_ch:
-        shield_cache_key = (service.service_id, client_cache_token(service.client))
-        shield_win_key = (
+        shield_cache_key: tuple[Any, ...] = (
+            (service.service_id, client_cache_token(service.client), table)
+            if is_v2
+            else (service.service_id, client_cache_token(service.client))
+        )
+        shield_win_key: tuple[Any, ...] | None = (
             (
-                service.service_id,
-                client_cache_token(service.client),
-                normalize_cache_bound(start),
-                normalize_cache_bound(end),
+                (
+                    service.service_id,
+                    client_cache_token(service.client),
+                    normalize_cache_bound(start),
+                    normalize_cache_bound(end),
+                    table,
+                )
+                if is_v2
+                else (
+                    service.service_id,
+                    client_cache_token(service.client),
+                    normalize_cache_bound(start),
+                    normalize_cache_bound(end),
+                )
             )
             if start is not None and end is not None
             else None
@@ -1051,14 +1183,14 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             def _run_shield_probe(stride: int, sample: str) -> tuple[int, int, Any, tuple[int, int] | None]:
                 limit = max(1, _SHIELD_EXACT_MAX_ROWS // stride) + 1
                 prewhere = (
-                    f"{_BASE_WHERE}{sample} AND custom_fields['edge'] IN ('false', '0', 'False', 'FALSE') "
+                    f"{base_where}{sample} AND {_edge_cond(False, table, mixed_case=True)} "
                     "AND custom_fields['prid'] != ''"
                 )
                 rows = service.client.execute(
                     "SELECT count() AS n, groupUniqArray(501)(prid) AS prids, "
                     "toUnixTimestamp(min(ts)) AS min_ts, toUnixTimestamp(max(ts)) AS max_ts FROM "
                     "(SELECT custom_fields['prid'] AS prid, event_timestamp AS ts "
-                    f"FROM request_facts PREWHERE {prewhere} LIMIT {limit})",
+                    f"FROM {table} PREWHERE {prewhere} LIMIT {limit})",
                     {"service_id": service.service_id, "start": start, "end": end},
                 )
                 row0 = rows[0] if rows else None
@@ -1096,7 +1228,11 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
         if est_shield_rows > _SHIELD_EXACT_MAX_ROWS and sh_span_s >= 1800 and not os.getenv("PYTEST_CURRENT_TEST"):
             sh_join_stride = max(_network_sample_stride(sh_span_s), 10 if sh_span_s >= 21_600 else 4)
     params = {"service_id": service.service_id, "start": start, "end": end, **filter_params}
-    hop_ms = "coalesce(toFloat64OrNull(custom_fields['ottfb']), toFloat64OrNull(custom_fields['ttfb']) * 1000000.0)"
+    hop_ms = (
+        "coalesce(toFloat64(`_cf_ottfb`), `_cf_ttfb` * 1000000.0)"
+        if is_v2
+        else "coalesce(toFloat64OrNull(custom_fields['ottfb']), toFloat64OrNull(custom_fields['ttfb']) * 1000000.0)"
+    )
     if is_real_ch:
         if shield_prids and sh_join_stride == 1:
             prid_placeholders = []
@@ -1153,17 +1289,23 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                 )
                 if edge_windows and (edge_windows[0][0] > start_ts or edge_windows[0][1] < end_ceil_ts):
                     edge_time_filter = _pk_range_or_clause(edge_windows)
-        edge_hop_ms = "coalesce(toFloat64OrNull(e.edge_ottfb), toFloat64OrNull(e.edge_ttfb) * 1000000.0)"
+        edge_hop_ms = (
+            "coalesce(toFloat64(e.edge_ottfb), e.edge_ttfb * 1000000.0)"
+            if is_v2
+            else "coalesce(toFloat64OrNull(e.edge_ottfb), toFloat64OrNull(e.edge_ttfb) * 1000000.0)"
+        )
+        edge_ottfb_sel = "`_cf_ottfb` AS edge_ottfb" if is_v2 else "custom_fields['ottfb'] AS edge_ottfb"
+        edge_ttfb_sel = "`_cf_ttfb` AS edge_ttfb" if is_v2 else "custom_fields['ttfb'] AS edge_ttfb"
         edge_sub = (
-            "SELECT custom_fields['rid'] AS rid, custom_fields['pop'] AS edge_pop, "
-            "custom_fields['ottfb'] AS edge_ottfb, custom_fields['ttfb'] AS edge_ttfb "
-            f"FROM request_facts PREWHERE {_BASE_WHERE}{edge_time_filter}{filter_sql} "
-            f"AND custom_fields['edge'] IN ('true', '1', 'True', 'TRUE'){edge_rid_filter}{edge_hash}"
+            f"SELECT custom_fields['rid'] AS rid, custom_fields['pop'] AS edge_pop, "
+            f"{edge_ottfb_sel}, {edge_ttfb_sel} "
+            f"FROM {table} PREWHERE {base_where}{edge_time_filter}{filter_sql} "
+            f"AND {_edge_cond(True, table, mixed_case=True)}{edge_rid_filter}{edge_hash}"
         )
         shield_sub = (
             f"SELECT custom_fields['prid'] AS prid, custom_fields['pop'] AS shield_pop, {hop_ms} AS hop_us "
-            f"FROM request_facts PREWHERE {_BASE_WHERE}{shield_time_filter} "
-            f"AND custom_fields['edge'] IN ('false', '0', 'False', 'FALSE') AND custom_fields['prid'] != ''{shield_hash}"
+            f"FROM {table} PREWHERE {base_where}{shield_time_filter} "
+            f"AND {_edge_cond(False, table, mixed_case=True)} AND custom_fields['prid'] != ''{shield_hash}"
         )
         pairs = service.client.execute(
             "SELECT edge_pop, shield_pop, requests, "
@@ -1179,10 +1321,13 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
     else:
         edge_sub = _ch_fact_query(
             f"custom_fields['rid'] AS rid, custom_fields['pop'] AS edge_pop, {hop_ms} AS hop_us",
-            f"{_BASE_WHERE}{filter_sql} AND lower(custom_fields['edge']) IN ('true', '1') AND custom_fields['rid'] != ''",
+            f"{base_where}{filter_sql} AND {_edge_cond(True, table)} AND custom_fields['rid'] != ''",
+            table=table,
         )
         shield_sub = _ch_fact_query(
-            f"custom_fields['prid'] AS prid, custom_fields['pop'] AS shield_pop, {hop_ms} AS hop_us", shield_where
+            f"custom_fields['prid'] AS prid, custom_fields['pop'] AS shield_pop, {hop_ms} AS hop_us",
+            shield_where,
+            table=table,
         )
         pairs = service.client.execute(
             "SELECT e.edge_pop AS edge_pop, s.shield_pop AS shield_pop, count() AS requests, "
@@ -1240,6 +1385,8 @@ def network_health(
     map_asn = str(getattr(req, "map_asn", "all") or "all")
     sections = getattr(req, "sections", None)
 
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
     trace = HighScaleSections(service.service_id, "network.health")
     if start is not None and end is not None and _want_core(sections):
         bs = clamp_bucket_seconds(bs, start, end) or bs
@@ -1258,6 +1405,7 @@ def network_health(
             "m": str(getattr(req, "metric", "health_score") or "health_score"),
             "eo": _is_service_edge_only(service.service_id),
             "t": request_aggregates_read_table(),
+            "rt": table,
         },
     )
     if (hit := _fast_model_hit(memo_key)) is not None:
@@ -1295,15 +1443,25 @@ def network_health(
                 object.__setattr__(sh_resp, "_cached_json_dict", sh_dumped)
             return sh_resp
         filter_sql, filter_params = _filter_clause(
-            service.service_id, getattr(req, "filters", None), drop_asn=map_asn != "all"
+            service.service_id, getattr(req, "filters", None), drop_asn=map_asn != "all", table=table
         )
+        rtt_expr = _rtt_expr(table)
+        rtt_min_expr = _rtt_min_expr(table)
+        rtt_var_expr = _rtt_var_expr(table)
+        ploss_expr = _ploss_expr(table)
+        status_expr = _status_expr(table)
+        asn_expr = _asn_expr(table)
+        elapsed_expr = _elapsed_expr(table)
+        resp_bytes_expr = _resp_bytes_expr(table)
+        metro_expr = _metro_expr(table)
+        base_where = _base_where(table)
         params = {"service_id": service.service_id, "start": start, "end": end, **filter_params}
-        rtt_where, bucket_expr = f"{_RTT_FILTER}{filter_sql}", _ch_bucket_expr(bs)
+        rtt_where, bucket_expr = f"{_rtt_filter(table)}{filter_sql}", _ch_bucket_expr(bs)
         map_asn_sql = ""
         if map_asn != "all":
-            map_asn_sql, params["map_asn"] = f" AND {_ASN} = {{map_asn:Int32}}", int(map_asn)
+            map_asn_sql, params["map_asn"] = f" AND {asn_expr} = {{map_asn:Int32}}", int(map_asn)
 
-        err_pct_expr = f"countIf({_STATUS} >= 500) * 100.0 / count() AS error_pct"
+        err_pct_expr = f"countIf({status_expr} >= 500) * 100.0 / count() AS error_pct"
         map_only = sections is not None and len(sections) > 0 and set(sections) <= {"buckets", "cities", "map_buckets"}
         if is_real_ch:
             nh_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
@@ -1313,7 +1471,16 @@ def network_health(
             stride_sql = _network_time_sample_clause(sample_stride, bucket_seconds=bs, start=start, end=end)
             if not stride_sql:
                 sample_stride = 1
-            rtt_prewhere = f"{_BASE_WHERE}{filter_sql}{stride_sql} AND custom_fields['tcp_rtt'] != '' AND custom_fields['tcp_rtt'] != '0'"
+            rtt_prewhere = f"{base_where}{filter_sql}{stride_sql} AND {_rtt_prewhere_cond(table)}"
+            lat_any_expr = (
+                "anyIf(ifNull(toString(`_cf_lat`), ''), isNotNull(`_cf_lat`)) AS lat, "
+                "anyIf(ifNull(toString(`_cf_lon`), ''), isNotNull(`_cf_lon`)) AS lon, "
+                if is_v2
+                else (
+                    "anyIf(custom_fields['lat'], custom_fields['lat'] != '') AS lat, "
+                    "anyIf(custom_fields['lon'], custom_fields['lon'] != '') AS lon, "
+                )
+            )
             separate_metro = not map_only and map_asn != "all"
             combine_metro_in_map = not map_only and not separate_metro
             if combine_metro_in_map:
@@ -1325,14 +1492,13 @@ def network_health(
                     "sum(pl_sum) / nullIf(sum(pl_cnt), 0) AS avg_ploss, "
                     "sum(err_cnt) * 100.0 / sum(n) AS error_pct, sum(n) AS reqs "
                     "FROM ("
-                    f"WITH {_RTT} AS _rtt, {_PLOSS} AS _pl "
+                    f"WITH {rtt_expr} AS _rtt, {ploss_expr} AS _pl "
                     "SELECT country AS country, custom_fields['city'] AS city, custom_fields['region'] AS region, "
-                    f"custom_fields['metro'] AS metro, {bucket_expr} AS bucket_ts, "
-                    "anyIf(custom_fields['lat'], custom_fields['lat'] != '') AS lat, "
-                    "anyIf(custom_fields['lon'], custom_fields['lon'] != '') AS lon, "
+                    f"{metro_expr} AS metro, {bucket_expr} AS bucket_ts, "
+                    f"{lat_any_expr}"
                     "quantilesTDigestState(0.1, 0.5)(_rtt) AS rtt_st, "
-                    f"sum(_pl) AS pl_sum, count(_pl) AS pl_cnt, countIf({_STATUS} >= 500) AS err_cnt, count() AS n "
-                    f"FROM request_facts PREWHERE {rtt_prewhere} AND country != ''{map_asn_sql} "
+                    f"sum(_pl) AS pl_sum, count(_pl) AS pl_cnt, countIf({status_expr} >= 500) AS err_cnt, count() AS n "
+                    f"FROM {table} PREWHERE {rtt_prewhere} AND country != ''{map_asn_sql} "
                     "WHERE _rtt > 0 "
                     "GROUP BY country, city, region, metro, bucket_ts"
                     ") "
@@ -1344,25 +1510,24 @@ def network_health(
                 )
             else:
                 map_sql = (
-                    f"WITH {_RTT} AS _rtt "
+                    f"WITH {rtt_expr} AS _rtt "
                     "SELECT country AS country, custom_fields['city'] AS city, custom_fields['region'] AS region, "
-                    f"custom_fields['metro'] AS metro, {bucket_expr} AS bucket_ts, "
-                    "anyIf(custom_fields['lat'], custom_fields['lat'] != '') AS lat, "
-                    "anyIf(custom_fields['lon'], custom_fields['lon'] != '') AS lon, "
+                    f"{metro_expr} AS metro, {bucket_expr} AS bucket_ts, "
+                    f"{lat_any_expr}"
                     "quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants, "
-                    f"avg({_PLOSS}) AS avg_ploss, {err_pct_expr}, count() AS reqs "
-                    f"FROM request_facts PREWHERE {rtt_prewhere} AND country != ''{map_asn_sql} "
+                    f"avg({ploss_expr}) AS avg_ploss, {err_pct_expr}, count() AS reqs "
+                    f"FROM {table} PREWHERE {rtt_prewhere} AND country != ''{map_asn_sql} "
                     "WHERE _rtt > 0 "
                     "GROUP BY country, city, region, metro, bucket_ts "
                     "ORDER BY bucket_ts ASC, reqs DESC LIMIT 100 BY bucket_ts LIMIT 20000"
                 )
             metro_sql = (
-                f"WITH {_RTT} AS _rtt "
+                f"WITH {rtt_expr} AS _rtt "
                 f"SELECT country AS country, custom_fields['city'] AS city, custom_fields['region'] AS region, "
-                f"custom_fields['metro'] AS metro, "
+                f"{metro_expr} AS metro, "
                 f"quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants, "
-                f"avg({_PLOSS}) AS avg_ploss, {err_pct_expr}, count() AS total_reqs "
-                f"FROM request_facts PREWHERE {rtt_prewhere} AND country != '' "
+                f"avg({ploss_expr}) AS avg_ploss, {err_pct_expr}, count() AS total_reqs "
+                f"FROM {table} PREWHERE {rtt_prewhere} AND country != '' "
                 f"WHERE _rtt > 0 AND {_VALID_METRO} "
                 "GROUP BY country, city, region, metro ORDER BY total_reqs DESC LIMIT 200"
             )
@@ -1426,10 +1591,11 @@ def network_health(
                             )
                         local_top_asns = [int(r["asn"]) for r in top_asn_rows if int(r.get("asn") or 0) > 0][:top_n]
                 if not local_top_asns:
+                    asn_non_empty = "`_cf_asn` IS NOT NULL" if is_v2 else "custom_fields['asn'] != ''"
                     speed_sql = (
-                        f"SELECT {_ASN} AS asn, custom_fields['c_speed'] AS c_speed, count() AS cnt "
-                        f"FROM request_facts PREWHERE {rtt_prewhere} AND custom_fields['asn'] != '' "
-                        f"WHERE {_ASN} > 0 AND {_RTT} > 0 GROUP BY asn, c_speed ORDER BY cnt DESC LIMIT {top_n * 20}"
+                        f"SELECT {asn_expr} AS asn, custom_fields['c_speed'] AS c_speed, count() AS cnt "
+                        f"FROM {table} PREWHERE {rtt_prewhere} AND {asn_non_empty} "
+                        f"WHERE {asn_expr} > 0 AND {rtt_expr} > 0 GROUP BY asn, c_speed ORDER BY cnt DESC LIMIT {top_n * 20}"
                     )
                     local_speed_rows = trace.run(
                         "speed", lambda: service.client.execute(speed_sql, params), source="fact"
@@ -1439,8 +1605,15 @@ def network_health(
                         if (a_int := int(r.get("asn") or 0)) > 0:
                             asn_totals[a_int] = asn_totals.get(a_int, 0) + int(r["cnt"])
                     local_top_asns = sorted(asn_totals, key=lambda a: asn_totals[a], reverse=True)[:top_n]
-                asn_str_in = ", ".join(repr(str(a)) for a in local_top_asns)
-                asn_in_filter = f" AND custom_fields['asn'] IN ({asn_str_in})" if local_top_asns else " AND 1=0"
+                if is_v2:
+                    asn_in_filter = (
+                        f" AND `_cf_asn` IN ({', '.join(str(int(a)) for a in local_top_asns)})"
+                        if local_top_asns
+                        else " AND 1=0"
+                    )
+                else:
+                    asn_str_in = ", ".join(repr(str(a)) for a in local_top_asns)
+                    asn_in_filter = f" AND custom_fields['asn'] IN ({asn_str_in})" if local_top_asns else " AND 1=0"
                 h_sql = (
                     "SELECT grouping(bucket_ts) AS is_whole, asn, bucket_ts, sum(n) AS reqs, "
                     "quantileTDigestMerge(0.5)(tp_st) AS throughput_bps, "
@@ -1453,20 +1626,20 @@ def network_health(
                     "sum(err_cnt) * 100.0 / sum(n) AS error_pct, "
                     "sumMap(speed_map_st.1, speed_map_st.2) AS speed_map "
                     "FROM ("
-                    f"WITH {_RTT} AS _rtt, {_RTT_MIN} AS _rtt_min, {_RTT_VAR} AS _rtt_var, "
-                    f"{_ELAPSED} AS _elapsed, {_PLOSS} AS _pl, custom_fields['c_speed'] AS _c_speed "
-                    f"SELECT {_ASN} AS asn, {bucket_expr} AS bucket_ts, "
+                    f"WITH {rtt_expr} AS _rtt, {rtt_min_expr} AS _rtt_min, {rtt_var_expr} AS _rtt_var, "
+                    f"{elapsed_expr} AS _elapsed, {ploss_expr} AS _pl, custom_fields['c_speed'] AS _c_speed "
+                    f"SELECT {asn_expr} AS asn, {bucket_expr} AS bucket_ts, "
                     "count() AS n, "
-                    f"quantileTDigestState(0.5)(if({_NET_HIT} AND _elapsed > 0, {_RESP_BYTES} * 1000000.0 / _elapsed, NULL)) AS tp_st, "
+                    f"quantileTDigestState(0.5)(if({_NET_HIT} AND _elapsed > 0, {resp_bytes_expr} * 1000000.0 / _elapsed, NULL)) AS tp_st, "
                     "sum(_rtt) AS rtt_sum, count(_rtt) AS rtt_cnt, "
                     "quantilesTDigestState(0.1, 0.5, 0.95, 0.99)(_rtt) AS rtt_st, "
                     "quantileTDigestState(0.5)(_rtt_min) AS rmin_st, "
                     "quantileTDigestState(0.5)(_rtt - _rtt_min) AS rcong_st, "
                     "sum(_pl) AS pl_sum, count(_pl) AS pl_cnt, "
                     "quantileTDigestState(0.5)(_rtt_var) AS rvar_st, "
-                    f"countIf({_STATUS} >= 500) AS err_cnt, "
+                    f"countIf({status_expr} >= 500) AS err_cnt, "
                     "sumMapIf([_c_speed], [toUInt64(1)], _c_speed != '') AS speed_map_st "
-                    f"FROM request_facts PREWHERE {rtt_prewhere}{asn_in_filter} "
+                    f"FROM {table} PREWHERE {rtt_prewhere}{asn_in_filter} "
                     "WHERE _rtt > 0 "
                     "GROUP BY asn, bucket_ts"
                     ") "
@@ -1675,70 +1848,80 @@ def network_health(
                 speed_rows = [{"asn": a_int, "c_speed": cs, "cnt": cnt} for (a_int, cs), cnt in speed_acc.items()]
         else:
             top_asn_subquery = (
-                f"SELECT {_ASN} FROM request_facts "
-                f"WHERE {rtt_where} AND {_ASN} > 0 "
-                f"GROUP BY {_ASN} ORDER BY count() DESC LIMIT {top_n}"
+                f"SELECT {asn_expr} FROM {table} "
+                f"WHERE {rtt_where} AND {asn_expr} > 0 "
+                f"GROUP BY {asn_expr} ORDER BY count() DESC LIMIT {top_n}"
+            )
+            lat_lon_expr = (
+                "any(`_cf_lat`) AS lat, any(`_cf_lon`) AS lon, "
+                if is_v2
+                else "any(toFloat64OrNull(custom_fields['lat'])) AS lat, any(toFloat64OrNull(custom_fields['lon'])) AS lon, "
             )
             health_queries: tuple[tuple[str, str], ...] = (
                 (
                     "heatmap",
                     _ch_fact_query(
-                        f"{_ASN} AS asn, {bucket_expr} AS bucket_ts, count() AS reqs, "
-                        f"median(if({_NET_HIT} AND {_ELAPSED} > 0, {_RESP_BYTES} * 1000000.0 / {_ELAPSED}, NULL)) AS throughput_bps, "
-                        f"avg({_RTT}) AS rtt_avg_us, median({_RTT}) AS rtt_med_us, quantile(0.1)({_RTT}) AS rtt_p10_us, "
-                        f"median({_RTT_MIN}) AS rtt_baseline_us, "
-                        f"median({_RTT} - {_RTT_MIN}) AS rtt_congestion_us, avg({_PLOSS}) AS avg_ploss, "
-                        f"median({_RTT_VAR}) AS rtt_jitter_us, {err_pct_expr}",
-                        f"{rtt_where} AND {_ASN} > 0 AND {_ASN} IN ({top_asn_subquery})",
+                        f"{asn_expr} AS asn, {bucket_expr} AS bucket_ts, count() AS reqs, "
+                        f"median(if({_NET_HIT} AND {elapsed_expr} > 0, {resp_bytes_expr} * 1000000.0 / {elapsed_expr}, NULL)) AS throughput_bps, "
+                        f"avg({rtt_expr}) AS rtt_avg_us, median({rtt_expr}) AS rtt_med_us, quantile(0.1)({rtt_expr}) AS rtt_p10_us, "
+                        f"median({rtt_min_expr}) AS rtt_baseline_us, "
+                        f"median({rtt_expr} - {rtt_min_expr}) AS rtt_congestion_us, avg({ploss_expr}) AS avg_ploss, "
+                        f"median({rtt_var_expr}) AS rtt_jitter_us, {err_pct_expr}",
+                        f"{rtt_where} AND {asn_expr} > 0 AND {asn_expr} IN ({top_asn_subquery})",
                         group_by="asn, bucket_ts",
                         order_by="reqs DESC",
                         limit=top_n * 200,
+                        table=table,
                     ),
                 ),
                 (
                     "map",
                     _ch_fact_query(
                         "country AS country, custom_fields['city'] AS city, "
-                        "any(toFloat64OrNull(custom_fields['lat'])) AS lat, any(toFloat64OrNull(custom_fields['lon'])) AS lon, "
-                        f"custom_fields['metro'] AS metro, {bucket_expr} AS bucket_ts, "
-                        f"median({_RTT}) AS rtt_med_us, quantile(0.1)({_RTT}) AS rtt_p10_us, "
-                        f"avg({_PLOSS}) AS avg_ploss, {err_pct_expr}, count() AS reqs",
+                        f"{lat_lon_expr}"
+                        f"{metro_expr} AS metro, {bucket_expr} AS bucket_ts, "
+                        f"median({rtt_expr}) AS rtt_med_us, quantile(0.1)({rtt_expr}) AS rtt_p10_us, "
+                        f"avg({ploss_expr}) AS avg_ploss, {err_pct_expr}, count() AS reqs",
                         f"{rtt_where} AND country != ''{map_asn_sql}",
                         group_by="country, city, metro, bucket_ts",
                         order_by="bucket_ts ASC, reqs DESC LIMIT 50 BY bucket_ts",
                         limit=15000,
+                        table=table,
                     ),
                 ),
                 (
                     "metro",
                     _ch_fact_query(
                         "country AS country, custom_fields['city'] AS city, custom_fields['region'] AS region, "
-                        f"custom_fields['metro'] AS metro, median({_RTT}) AS rtt_med_us, quantile(0.1)({_RTT}) AS rtt_p10_us, "
-                        f"avg({_PLOSS}) AS avg_ploss, {err_pct_expr}, count() AS total_reqs",
+                        f"{metro_expr} AS metro, median({rtt_expr}) AS rtt_med_us, quantile(0.1)({rtt_expr}) AS rtt_p10_us, "
+                        f"avg({ploss_expr}) AS avg_ploss, {err_pct_expr}, count() AS total_reqs",
                         f"{rtt_where} AND country != '' AND {_VALID_METRO}",
                         group_by="country, city, region, metro",
                         order_by="total_reqs DESC",
                         limit=200,
+                        table=table,
                     ),
                 ),
                 (
                     "speed",
                     _ch_fact_query(
-                        f"{_ASN} AS asn, custom_fields['c_speed'] AS c_speed, count() AS cnt",
-                        f"{rtt_where} AND {_ASN} > 0 AND custom_fields['c_speed'] != ''",
+                        f"{asn_expr} AS asn, custom_fields['c_speed'] AS c_speed, count() AS cnt",
+                        f"{rtt_where} AND {asn_expr} > 0 AND custom_fields['c_speed'] != ''",
                         group_by="asn, c_speed",
                         order_by="cnt DESC",
                         limit=top_n * 20,
+                        table=table,
                     ),
                 ),
                 (
                     "percentiles",
                     _ch_fact_query(
-                        f"{_ASN} AS asn, quantile(0.95)({_RTT}) AS p95, quantile(0.99)({_RTT}) AS p99",
-                        f"{rtt_where} AND {_ASN} > 0",
+                        f"{asn_expr} AS asn, quantile(0.95)({rtt_expr}) AS p95, quantile(0.99)({rtt_expr}) AS p99",
+                        f"{rtt_where} AND {asn_expr} > 0",
                         group_by="asn",
                         order_by="count() DESC",
                         limit=top_n * 5,
+                        table=table,
                     ),
                 ),
             )
@@ -2040,6 +2223,8 @@ def network_quality(
 ) -> NetworkQualityResponse:
     start, end = parse_time_window(start_time, end_time, utc=True)
     region_country = getattr(req, "region_country", "US") or "US"
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
     is_real_ch = is_real_clickhouse_client(service.client)
     pop_rollup_cache_key: tuple[Any, ...] | None = (
         (
@@ -2077,6 +2262,7 @@ def network_quality(
                     "e": normalize_cache_bound(end),
                     "f": serialize_filters_for_key(getattr(req, "filters", None) or {}),
                     "rc": str(region_country),
+                    "rt": table,
                 },
             )
             if (cached := _network_memo.get_with_telemetry(memo_key)) is not None:
@@ -2093,7 +2279,13 @@ def network_quality(
                 )
                 _finish_top_asn(_asns_from_payload(cached_inner))
                 return cached_inner
-            filter_sql, filter_params = _filter_clause(service.service_id, getattr(req, "filters", None))
+            filter_sql, filter_params = _filter_clause(service.service_id, getattr(req, "filters", None), table=table)
+            rtt_expr = _rtt_expr(table)
+            ttfb_expr = _ttfb_expr(table)
+            asn_expr = _asn_expr(table)
+            base_where = _base_where(table)
+            rtt_prewhere_cond = _rtt_prewhere_cond(table)
+            ttfb_prewhere_cond = _ttfb_prewhere_cond(table)
             params = {
                 "service_id": service.service_id,
                 "start": start,
@@ -2101,7 +2293,7 @@ def network_quality(
                 "region_country": region_country,
                 **filter_params,
             }
-            rtt_where = f"{_RTT_FILTER}{filter_sql}"
+            rtt_where = f"{_rtt_filter(table)}{filter_sql}"
 
             def _bar(group_expr: str, extra_where: str = "") -> list[dict]:
                 scale_factor = (
@@ -2110,29 +2302,31 @@ def network_quality(
                 hash_clause = _network_time_sample_clause(scale_factor, start=start, end=end)
                 if not hash_clause:
                     scale_factor = 1
-                if is_real_ch and group_expr != _ASN:
+                if is_real_ch and group_expr != asn_expr:
                     sql = (
-                        f"SELECT {group_expr} AS label, avg({_RTT} / 1000.0) AS rtt_ms, count() AS reqs "
-                        f"FROM request_facts PREWHERE {_BASE_WHERE}{filter_sql}{extra_where}{hash_clause} "
-                        f"AND {group_expr} != '' AND custom_fields['tcp_rtt'] != '' AND custom_fields['tcp_rtt'] != '0' "
-                        f"WHERE {_RTT} > 0 GROUP BY label ORDER BY reqs DESC LIMIT 25"
+                        f"SELECT {group_expr} AS label, avg({rtt_expr} / 1000.0) AS rtt_ms, count() AS reqs "
+                        f"FROM {table} PREWHERE {base_where}{filter_sql}{extra_where}{hash_clause} "
+                        f"AND {group_expr} != '' AND {rtt_prewhere_cond} "
+                        f"WHERE {rtt_expr} > 0 GROUP BY label ORDER BY reqs DESC LIMIT 25"
                     )
                 elif is_real_ch:
+                    asn_non_empty = "`_cf_asn` IS NOT NULL" if is_v2 else "custom_fields['asn'] != ''"
                     sql = (
-                        f"SELECT {group_expr} AS label, avg({_RTT} / 1000.0) AS rtt_ms, count() AS reqs "
-                        f"FROM request_facts PREWHERE {_BASE_WHERE}{filter_sql}{extra_where}{hash_clause} "
-                        f"AND custom_fields['asn'] != '' AND custom_fields['tcp_rtt'] != '' AND custom_fields['tcp_rtt'] != '0' "
-                        f"WHERE {group_expr} > 0 AND {_RTT} > 0 GROUP BY label ORDER BY reqs DESC LIMIT 25"
+                        f"SELECT {group_expr} AS label, avg({rtt_expr} / 1000.0) AS rtt_ms, count() AS reqs "
+                        f"FROM {table} PREWHERE {base_where}{filter_sql}{extra_where}{hash_clause} "
+                        f"AND {asn_non_empty} AND {rtt_prewhere_cond} "
+                        f"WHERE {group_expr} > 0 AND {rtt_expr} > 0 GROUP BY label ORDER BY reqs DESC LIMIT 25"
                     )
                 else:
-                    if group_expr == _ASN:
-                        extra_where += f" AND {_ASN} > 0"
+                    if group_expr == asn_expr:
+                        extra_where += f" AND {asn_expr} > 0"
                     sql = _ch_fact_query(
-                        f"{group_expr} AS label, avg({_RTT} / 1000.0) AS rtt_ms, count() AS reqs",
+                        f"{group_expr} AS label, avg({rtt_expr} / 1000.0) AS rtt_ms, count() AS reqs",
                         f"{rtt_where}{extra_where}",
                         group_by="label",
                         order_by="reqs DESC",
                         limit=25,
+                        table=table,
                     )
                 rows = service.client.execute(sql, params)
                 if scale_factor > 1 and not rows:
@@ -2159,11 +2353,11 @@ def network_quality(
 
             def _build_region_sql(r_hash: str, r_scale: int) -> str:
                 return (
-                    f"SELECT 'region' AS dimension, custom_fields['region'] AS label, avg({_RTT} / 1000.0) AS rtt_ms, "
+                    f"SELECT 'region' AS dimension, custom_fields['region'] AS label, avg({rtt_expr} / 1000.0) AS rtt_ms, "
                     f"toUInt64(count() * {r_scale}) AS reqs "
-                    f"FROM request_facts PREWHERE {_BASE_WHERE}{r_hash} AND country = {{region_country:String}} "
-                    "AND custom_fields['region'] != '' AND custom_fields['tcp_rtt'] != '' AND custom_fields['tcp_rtt'] != '0' "
-                    f"WHERE {_RTT} > 0 GROUP BY label ORDER BY reqs DESC LIMIT 25"
+                    f"FROM {table} PREWHERE {base_where}{r_hash} AND country = {{region_country:String}} "
+                    f"AND custom_fields['region'] != '' AND {rtt_prewhere_cond} "
+                    f"WHERE {rtt_expr} > 0 GROUP BY label ORDER BY reqs DESC LIMIT 25"
                 )
 
             def _rollup_bars_only() -> tuple[dict[str, list[dict]], dict[str, tuple[int, int, Any, Any]]]:
@@ -2277,11 +2471,12 @@ def network_quality(
                 return service.client.execute(_build_region_sql(region_hash, region_scale), params)
 
             scatter_sql = _ch_fact_query(
-                f"{_RTT} / 1000.0 AS rtt_ms, {_TTFB} * 1000.0 AS ttfb_ms, "
+                f"{rtt_expr} / 1000.0 AS rtt_ms, {ttfb_expr} * 1000.0 AS ttfb_ms, "
                 "if(custom_fields['cache'] = '', 'UNKNOWN', custom_fields['cache']) AS cache_state",
-                f"{rtt_where} AND {_TTFB} > 0",
+                f"{rtt_where} AND {ttfb_expr} > 0",
                 order_by="cityHash64(event_id)",
                 limit=_SCATTER_SAMPLE,
+                table=table,
             )
 
             def _run_scatter() -> list[dict[str, Any]]:
@@ -2289,12 +2484,12 @@ def network_quality(
 
                     def _scatter_query(sample_clause: str, *, limit: int = _SCATTER_SAMPLE) -> str:
                         return (
-                            f"SELECT {_RTT} / 1000.0 AS rtt_ms, {_TTFB} * 1000.0 AS ttfb_ms, "
+                            f"SELECT {rtt_expr} / 1000.0 AS rtt_ms, {ttfb_expr} * 1000.0 AS ttfb_ms, "
                             "if(custom_fields['cache'] = '', 'UNKNOWN', custom_fields['cache']) AS cache_state "
-                            f"FROM request_facts PREWHERE {_BASE_WHERE}{filter_sql}{sample_clause} "
-                            f"AND custom_fields['tcp_rtt'] != '' AND custom_fields['tcp_rtt'] != '0' "
-                            f"AND custom_fields['ttfb'] != '' AND custom_fields['ttfb'] != '0' "
-                            f"WHERE {_RTT} > 0 AND {_TTFB} > 0 LIMIT {limit}"
+                            f"FROM {table} PREWHERE {base_where}{filter_sql}{sample_clause} "
+                            f"AND {rtt_prewhere_cond} "
+                            f"AND {ttfb_prewhere_cond} "
+                            f"WHERE {rtt_expr} > 0 AND {ttfb_expr} > 0 LIMIT {limit}"
                         )
 
                     slices = _scatter_time_slices(start, end)
@@ -2328,7 +2523,7 @@ def network_quality(
                 rollup_bars, _ = q_res_mixed["rollup_bars"]
                 region_rows = q_res_mixed["region_bars"]
                 by_country = rollup_bars.get("country", [])
-                by_asn = rollup_bars.get("asn") or _bar(_ASN, "")
+                by_asn = rollup_bars.get("asn") or _bar(asn_expr, "")
                 by_pop = rollup_bars.get("pop", [])
                 if region_hash and not region_rows and any(row["value"] == region_country for row in by_country):
                     fb_stride = _burst_ordinal_fallback_stride(q_span_s, region_scale)
@@ -2362,7 +2557,7 @@ def network_quality(
                 scatter_rows = q_res_mixed["scatter"]
             else:
                 q_tasks: list[tuple[str, Callable[[], list[dict[str, Any]]]]] = [
-                    *((name, partial(_bar, expr, extra)) for name, expr, extra in _QUALITY_BAR_SPECS),
+                    *((name, partial(_bar, expr, extra)) for name, expr, extra in _quality_bar_specs(table)),
                     ("scatter", _run_scatter),
                 ]
                 q_res: dict[str, list[dict[str, Any]]] = trace.run_parallel(
@@ -2430,10 +2625,11 @@ def get_pop_health(
     pop_rollup_fut: Future[dict[str, tuple[int, int, Any, Any]] | None] | None = None,
     pop_fact_fut: Future[tuple[list[dict[str, Any]], int] | None] | None = None,
 ) -> PopHealthListResponse:
+    table = request_facts_read_table()
     end = end_time or datetime.now(UTC)
     start = start_time or (end - timedelta(hours=24))
     start, end = (ensure_utc(dt) for dt in (start, end))
-    filter_sql, filter_params = _filter_clause(service.service_id, filters)
+    filter_sql, filter_params = _filter_clause(service.service_id, filters, table=table)
     is_real_ch = is_real_clickhouse_client(service.client)
     memo_key: str | None = None
     if is_real_ch:
@@ -2445,6 +2641,7 @@ def get_pop_health(
                 "s": normalize_cache_bound(start),
                 "e": normalize_cache_bound(end),
                 "f": serialize_filters_for_key(filters or {}),
+                "rt": table,
             },
         )
         if (cached := _network_memo.get_with_telemetry(memo_key)) is not None:
@@ -2455,7 +2652,11 @@ def get_pop_health(
             return cached_inner
         trace = HighScaleSections(service.service_id, "network")
         params = {"service_id": service.service_id, "start": start, "end": end, **filter_params}
-        base_where = f"{_BASE_WHERE}{filter_sql}"
+        base_where = f"{_base_where(table)}{filter_sql}"
+        status_expr = _status_expr(table)
+        rtt_expr = _rtt_expr(table)
+        ttfb_expr = _ttfb_expr(table)
+        resp_bytes_i64 = _resp_bytes_i64_expr(table)
         approx_meta: dict[str, Any] = {"_approx": False}
         if is_real_ch:
             pop_span_s = (end - start).total_seconds()
@@ -2465,11 +2666,11 @@ def get_pop_health(
             dim_stride = 1
             hash_clause = _network_time_sample_clause(pop_stride, start=start, end=end)
             fact_sql = (
-                f"SELECT custom_fields['pop'] AS pop, count() AS requests, countIf({_STATUS} >= 500) AS errors, "
-                f"quantileTDigest(0.5)({_RTT}) AS p50_rtt_us, quantileTDigest(0.95)({_TTFB}) * 1000.0 AS p95_ttfb_ms, "
+                f"SELECT custom_fields['pop'] AS pop, count() AS requests, countIf({status_expr} >= 500) AS errors, "
+                f"quantileTDigest(0.5)({rtt_expr}) AS p50_rtt_us, quantileTDigest(0.95)({ttfb_expr}) * 1000.0 AS p95_ttfb_ms, "
                 f"countIf({_HIT_RATIO_NUM}) AS cache_hits, countIf({_HIT_RATIO_DEN}) AS cache_cacheable, "
-                "sum(toInt64OrZero(custom_fields['resp_bytes'])) AS bandwidth_bytes "
-                f"FROM request_facts PREWHERE {base_where}{hash_clause} AND custom_fields['pop'] != '' "
+                f"sum({resp_bytes_i64}) AS bandwidth_bytes "
+                f"FROM {table} PREWHERE {base_where}{hash_clause} AND custom_fields['pop'] != '' "
                 "GROUP BY pop ORDER BY requests DESC"
             )
             rollup_by_pop: dict[str, tuple[int, int, Any, Any]] = {}
@@ -2480,7 +2681,7 @@ def get_pop_health(
                     normalize_cache_bound(start),
                     normalize_cache_bound(end),
                 )
-                pop_fact_cache_key = _pop_fact_key(service, start, end, filters)
+                pop_fact_cache_key = _pop_fact_key(service, start, end, filters, table=table)
                 shared_rollup = pop_rollup_fut.result() if pop_rollup_fut is not None else None
                 if shared_rollup is None:
                     shared_rollup = _pop_rollup_cache.get(pop_rollup_cache_key)
@@ -2510,8 +2711,8 @@ def get_pop_health(
                 light_sql = (
                     "SELECT custom_fields['pop'] AS pop, count() AS requests, "
                     f"countIf({_HIT_RATIO_NUM}) AS cache_hits, countIf({_HIT_RATIO_DEN}) AS cache_cacheable, "
-                    "sum(toInt64OrZero(custom_fields['resp_bytes'])) AS bandwidth_bytes "
-                    f"FROM request_facts PREWHERE {base_where}{hash_clause} AND custom_fields['pop'] != '' "
+                    f"sum({resp_bytes_i64}) AS bandwidth_bytes "
+                    f"FROM {table} PREWHERE {base_where}{hash_clause} AND custom_fields['pop'] != '' "
                     "GROUP BY pop ORDER BY requests DESC"
                 )
                 if shared_rollup is not None and shared_fact is not None:
@@ -2613,8 +2814,8 @@ def get_pop_health(
                         "CAST(NULL, 'Nullable(Float64)') AS p95_ttfb_ms, "
                         f"toUInt64(countIf({_HIT_RATIO_NUM})) AS cache_hits, "
                         f"toUInt64(countIf({_HIT_RATIO_DEN})) AS cache_cacheable, "
-                        "toInt64(sum(toInt64OrZero(custom_fields['resp_bytes']))) AS bandwidth_bytes "
-                        f"FROM request_facts PREWHERE {base_where}{hash_clause} AND custom_fields['pop'] != '' "
+                        f"toInt64(sum({resp_bytes_i64})) AS bandwidth_bytes "
+                        f"FROM {table} PREWHERE {base_where}{hash_clause} AND custom_fields['pop'] != '' "
                         "GROUP BY pop"
                     )
 
@@ -2792,13 +2993,14 @@ def get_pop_health(
             )
         else:
             sql = _ch_fact_query(
-                f"custom_fields['pop'] AS pop, count() AS requests, countIf({_STATUS} >= 500) AS errors, "
-                f"quantile(0.5)({_RTT}) AS p50_rtt_us, quantile(0.95)({_TTFB}) * 1000.0 AS p95_ttfb_ms, "
+                f"custom_fields['pop'] AS pop, count() AS requests, countIf({status_expr} >= 500) AS errors, "
+                f"quantile(0.5)({rtt_expr}) AS p50_rtt_us, quantile(0.95)({ttfb_expr}) * 1000.0 AS p95_ttfb_ms, "
                 f"countIf({_HIT_RATIO_NUM}) AS cache_hits, countIf({_HIT_RATIO_DEN}) AS cache_cacheable, "
-                "sum(toInt64OrZero(custom_fields['resp_bytes'])) AS bandwidth_bytes",
+                f"sum({resp_bytes_i64}) AS bandwidth_bytes",
                 f"{base_where} AND custom_fields['pop'] != ''",
                 group_by="pop",
                 order_by="requests DESC",
+                table=table,
             )
             rows = trace.run(
                 "pop_health",
@@ -2858,6 +3060,8 @@ def get_transport_metrics(
     pop_fact_sink: Future[tuple[list[dict[str, Any]], int] | None] | None = None,
 ) -> TransportMetrics:
     start, end = parse_time_window(start_time, end_time, utc=True)
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
     is_real_ch = is_real_clickhouse_client(service.client)
 
     def _finish_pop_fact(val: tuple[list[dict[str, Any]], int] | None) -> None:
@@ -2876,6 +3080,7 @@ def get_transport_metrics(
                     "e": normalize_cache_bound(end),
                     "f": serialize_filters_for_key(filters or {}),
                     "t": request_aggregates_read_table(),
+                    "rt": table,
                 },
             )
             if (cached := _network_memo.get_with_telemetry(memo_key)) is not None:
@@ -2886,16 +3091,23 @@ def get_transport_metrics(
             if memo_key is not None and (cached_inner := _network_memo.get_with_telemetry(memo_key)) is not None:
                 _finish_pop_fact(None)
                 return cached_inner
-            filter_sql, filter_params = _filter_clause(service.service_id, filters)
+            filter_sql, filter_params = _filter_clause(service.service_id, filters, table=table)
+            rtt_expr = _rtt_expr(table)
+            ploss_expr = _ploss_expr(table)
+            resp_bytes_i64 = _resp_bytes_i64_expr(table)
+            del_rate_expr = (
+                "toFloat64(`_cf_delivery_rate`)" if is_v2 else "toFloat64OrNull(custom_fields['delivery_rate'])"
+            )
+            retrans_pos = "`_cf_retrans` > 0" if is_v2 else "toFloat64OrNull(trimBoth(custom_fields['retrans'])) > 0"
             params = {"service_id": service.service_id, "start": start, "end": end, **filter_params}
-            base_where = f"{_BASE_WHERE}{filter_sql}"
+            base_where = f"{_base_where(table)}{filter_sql}"
             proto_clean_expr = _proto_clean_sql("custom_fields['proto']")
             trace = HighScaleSections(service.service_id, "network.transport")
             tcp = "custom_fields['transport'] = 'tcp'"
             retrans_expr = (
                 "if(countIf(custom_fields['transport'] NOT IN ('tcp', 'quic')) = 0 AND "
                 f"countIf({tcp} AND bitAnd(capture_v1, {capture_mask('retrans_verified')}) = 0) = 0, "
-                f"countIf({tcp} AND toFloat64OrNull(trimBoth(custom_fields['retrans'])) > 0) * 100.0 / "
+                f"countIf({tcp} AND {retrans_pos}) * 100.0 / "
                 f"nullIf(countIf({tcp}), 0), NULL)"
             )
             scale_factor = 1
@@ -2905,7 +3117,9 @@ def get_transport_metrics(
                 hash_clause = _network_time_sample_clause(scale_factor, start=start, end=end)
                 if not hash_clause:
                     scale_factor = 1
-                pop_fact_cache_key = _pop_fact_key(service, start, end, filters) if not filter_sql else None
+                pop_fact_cache_key = (
+                    _pop_fact_key(service, start, end, filters, table=table) if not filter_sql else None
+                )
                 want_pop_fact = not filter_sql and (
                     pop_fact_sink is not None
                     or (pop_fact_cache_key is not None and _pop_fact_cache.get(pop_fact_cache_key) is None)
@@ -2936,15 +3150,15 @@ def get_transport_metrics(
                 )
                 if use_proto_rollup and not want_pop_fact:
                     combined_sql = (
-                        f"WITH {_RTT} AS _rtt, {_PLOSS} AS _pl, "
-                        "toFloat64OrNull(custom_fields['delivery_rate']) AS _dr "
+                        f"WITH {rtt_expr} AS _rtt, {ploss_expr} AS _pl, "
+                        f"{del_rate_expr} AS _dr "
                         "SELECT count() AS total_reqs, "
-                        "sum(toInt64OrZero(custom_fields['resp_bytes'])) AS total_bytes, "
+                        f"sum({resp_bytes_i64}) AS total_bytes, "
                         "quantilesTDigest(0.50, 0.90, 0.95, 0.99)(_rtt) AS rtt_quants, "
                         f"{retrans_expr} AS avg_retrans, "
                         "sum(_pl) / nullIf(count(_pl), 0) * 100.0 AS avg_ploss_pct, "
                         "sum(_dr) / nullIf(count(_dr), 0) * 8.0 / 1e6 AS avg_del_rate_mbps "
-                        f"FROM request_facts PREWHERE {base_where}{hash_clause}"
+                        f"FROM {table} PREWHERE {base_where}{hash_clause}"
                     )
                 else:
                     if want_pop_fact:
@@ -2977,18 +3191,18 @@ def get_transport_metrics(
                         "sum(dr_sum) / nullIf(sum(dr_cnt), 0) * 8.0 / 1e6 AS avg_del_rate_mbps"
                         f"{proto_select}{pop_select} "
                         "FROM ("
-                        f"WITH {_RTT} AS _rtt, {_PLOSS} AS _pl, "
-                        "toFloat64OrNull(custom_fields['delivery_rate']) AS _dr "
+                        f"WITH {rtt_expr} AS _rtt, {ploss_expr} AS _pl, "
+                        f"{del_rate_expr} AS _dr "
                         f"SELECT {inner_dims}, count() AS reqs, "
-                        "sum(toInt64OrZero(custom_fields['resp_bytes'])) AS bytes, "
+                        f"sum({resp_bytes_i64}) AS bytes, "
                         "quantilesTDigestState(0.50, 0.90, 0.95, 0.99)(_rtt) AS rtt_st, "
                         "countIf(custom_fields['transport'] NOT IN ('tcp', 'quic')) AS non_tq, "
                         f"countIf({tcp} AND bitAnd(capture_v1, {capture_mask('retrans_verified')}) = 0) AS unver, "
-                        f"countIf({tcp} AND toFloat64OrNull(trimBoth(custom_fields['retrans'])) > 0) AS rt_pos, "
+                        f"countIf({tcp} AND {retrans_pos}) AS rt_pos, "
                         f"countIf({tcp}) AS tcp_n, "
                         "sum(_pl) AS pl_sum, count(_pl) AS pl_cnt, "
                         "sum(_dr) AS dr_sum, count(_dr) AS dr_cnt "
-                        f"FROM request_facts PREWHERE {base_where}{hash_clause} "
+                        f"FROM {table} PREWHERE {base_where}{hash_clause} "
                         f"GROUP BY {inner_group}"
                         ")"
                     )
@@ -3052,7 +3266,7 @@ def get_transport_metrics(
                     if scale_factor == 1 and proto_window_rows is not None and raw_total_reqs != proto_window_rows:
                         proto_fb_sql = (
                             f"SELECT {proto_clean_expr} AS proto_clean, count() AS reqs "
-                            f"FROM request_facts PREWHERE {base_where} "
+                            f"FROM {table} PREWHERE {base_where} "
                             "GROUP BY proto_clean ORDER BY reqs DESC"
                         )
                         p_rows = trace.run(
@@ -3070,18 +3284,20 @@ def get_transport_metrics(
                     ]
             else:
                 sql = _ch_fact_query(
-                    f"count() AS total_reqs, sum(toInt64OrZero(custom_fields['resp_bytes'])) AS total_bytes, "
-                    f"quantile(0.50)({_RTT}) / 1000.0 AS rtt_p50, quantile(0.90)({_RTT}) / 1000.0 AS rtt_p90, "
-                    f"quantile(0.95)({_RTT}) / 1000.0 AS rtt_p95, quantile(0.99)({_RTT}) / 1000.0 AS rtt_p99, "
-                    f"{retrans_expr} AS avg_retrans, avg({_PLOSS}) * 100.0 AS avg_ploss_pct, "
-                    f"avg(toFloat64OrNull(custom_fields['delivery_rate'])) * 8.0 / 1e6 AS avg_del_rate_mbps",
+                    f"count() AS total_reqs, sum({resp_bytes_i64}) AS total_bytes, "
+                    f"quantile(0.50)({rtt_expr}) / 1000.0 AS rtt_p50, quantile(0.90)({rtt_expr}) / 1000.0 AS rtt_p90, "
+                    f"quantile(0.95)({rtt_expr}) / 1000.0 AS rtt_p95, quantile(0.99)({rtt_expr}) / 1000.0 AS rtt_p99, "
+                    f"{retrans_expr} AS avg_retrans, avg({ploss_expr}) * 100.0 AS avg_ploss_pct, "
+                    f"avg({del_rate_expr}) * 8.0 / 1e6 AS avg_del_rate_mbps",
                     base_where,
+                    table=table,
                 )
                 proto_sql = _ch_fact_query(
                     f"{proto_clean_expr} AS proto_clean, count() AS reqs",
                     base_where,
                     group_by="proto_clean",
                     order_by="reqs DESC",
+                    table=table,
                 )
                 q_res = trace.run_parallel(
                     [
@@ -3155,6 +3371,7 @@ def network_bundle(
                 "m": str(getattr(req, "metric", "health_score") or "health_score"),
                 "af": sorted(svcconfig.active_log_field_ids(_svc_cfg)),
                 "eo": svcconfig.is_edge_only(_svc_cfg),
+                "rt": request_facts_read_table(),
             },
         )
         if (hit := _fast_model_hit(memo_key)) is not None:

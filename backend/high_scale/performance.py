@@ -24,8 +24,10 @@ from backend.core.cache_state import classify as classify_cache_state
 from backend.core.catalog import VALID_NAME_RE
 from backend.core.clickhouse.client import has_non_publication_subquery
 from backend.core.clickhouse.constants import (
+    REQUEST_FACTS_V2_TABLE,
     performance_dimensions_read_table,
     request_aggregates_read_table,
+    request_facts_read_table,
 )
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
@@ -393,6 +395,38 @@ _OTTLB_MS = (
 )
 
 
+def _is_v2_table(table: str | None) -> bool:
+    return (request_facts_read_table() if table is None else table) == REQUEST_FACTS_V2_TABLE
+
+
+def _elapsed_us_expr(table: str | None = None) -> str:
+    return "toFloat64(`_cf_elapsed`)" if _is_v2_table(table) else _ELAPSED_US
+
+
+def _elapsed_ms_expr(table: str | None = None) -> str:
+    return "toFloat64(`_cf_elapsed`) / 1000.0" if _is_v2_table(table) else _ELAPSED_MS
+
+
+def _ttfb_ms_expr(table: str | None = None) -> str:
+    return "`_cf_ttfb` * 1000.0" if _is_v2_table(table) else _TTFB_MS
+
+
+def _ottfb_us_expr(table: str | None = None) -> str:
+    return "toFloat64(`_cf_ottfb`)" if _is_v2_table(table) else "toFloat64OrNull(custom_fields['ottfb'])"
+
+
+def _ottlb_us_expr(table: str | None = None) -> str:
+    return "toFloat64(`_cf_ottlb`)" if _is_v2_table(table) else "toFloat64OrNull(custom_fields['ottlb'])"
+
+
+def _ttl_float_expr(table: str | None = None) -> str:
+    return "`_cf_ttl`" if _is_v2_table(table) else "toFloat64OrNull(custom_fields['ttl'])"
+
+
+def _asn_key_expr(table: str | None = None) -> str:
+    return "ifNull(toString(`_cf_asn`), '')" if _is_v2_table(table) else "custom_fields['asn']"
+
+
 def _active_filters(req: Any) -> dict[str, Any]:
     """Filters that actually constrain rows; reject synthetic unsupported keys and invalid names."""
     active: dict[str, Any] = {}
@@ -450,7 +484,7 @@ def _performance_sources(
         return None, None
     if start and end and ensure_utc(start) >= ensure_utc(end):
         return filters, None
-    where, params = _facts_where(service_id, None, None, {}, end_inclusive=False)
+    where, params = _facts_where(service_id, None, None, {}, end_inclusive=False, table=request_facts_read_table())
     return None, _MinuteEdges(f"{where} AND ({' OR '.join(parts)})", {**params, **bounds})
 
 
@@ -499,8 +533,12 @@ def _hybrid_facts_where(
     service_id: str,
     epoch_pairs: list[tuple[int, int]],
     edges: _MinuteEdges | None,
+    *,
+    table: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    base_where, base_params = _facts_where(service_id, None, None, {}, end_inclusive=False)
+    base_where, base_params = _facts_where(
+        service_id, None, None, {}, end_inclusive=False, table=request_facts_read_table() if table is None else table
+    )
     time_preds = [pk_range_or_expr(epoch_pairs, column="event_timestamp"), *_edge_time_predicates(edges)]
     time_sql = time_preds[0] if len(time_preds) == 1 else f"({' OR '.join(time_preds)})"
     params = {**base_params, **(edges.params if edges is not None else {})}
@@ -783,9 +821,10 @@ def _hybrid_dim_percentile_rows(
     if edges is not None:
         proj_params.update(edges.params)
     proj_excl = pk_range_or_expr(epoch_pairs, column="bucket_start")
-    facts_where, facts_params = _hybrid_facts_where(service.service_id, epoch_pairs, edges)
+    table = request_facts_read_table()
+    facts_where, facts_params = _hybrid_facts_where(service.service_id, epoch_pairs, edges, table=table)
     params = {**proj_params, **facts_params, "limit": _TOP_N}
-    key = "custom_fields['asn']" if dimension == "asn" else "url"
+    key = _asn_key_expr(table) if dimension == "asn" else "url"
     key_order = _key_tie_order_sql(dimension == "asn")
     p50_expr = _hist_nearest_rank_q_us_sql("0.5", "q_arr[1]")
     p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
@@ -809,8 +848,8 @@ def _hybrid_dim_percentile_rows(
         "    FROM ("
         f"      SELECT value, raw_us, {_safe_float_expr('raw_us')} AS us "
         "      FROM ("
-        f"        SELECT {key} AS value, toFloat64OrNull(custom_fields['elapsed']) AS raw_us "
-        f"        FROM request_facts WHERE {facts_where}"
+        f"        SELECT {key} AS value, {_elapsed_us_expr(table)} AS raw_us "
+        f"        FROM {table} WHERE {facts_where}"
         "      ) "
         "      WHERE value != '' AND raw_us IS NOT NULL AND isFinite(raw_us)"
         "    )"
@@ -854,9 +893,11 @@ def _hybrid_dim_percentile_batch(
     placeholders = ", ".join(f"{{dim_{i}:String}}" for i in range(len(dimensions)))
     proj_params.update({f"dim_{i}": d for i, d in enumerate(dimensions)})
     proj_excl = pk_range_or_expr(epoch_pairs, column="bucket_start")
-    facts_where, facts_params = _hybrid_facts_where(service.service_id, epoch_pairs, edges)
+    table = request_facts_read_table()
+    facts_where, facts_params = _hybrid_facts_where(service.service_id, epoch_pairs, edges, table=table)
     params = {**proj_params, **facts_params, "limit": _TOP_N}
-    key_projections = [("asn_key", "custom_fields['asn']") if d == "asn" else ("url_key", "url") for d in dimensions]
+    asn_key = _asn_key_expr(table)
+    key_projections = [("asn_key", asn_key) if d == "asn" else ("url_key", "url") for d in dimensions]
     gsets = [f"({key_alias})" for key_alias, _ in key_projections]
     dim_arms = ", ".join(
         f"grouping({key_alias}) = 0, '{d}'" for d, (key_alias, _) in zip(dimensions, key_projections, strict=True)
@@ -889,8 +930,8 @@ def _hybrid_dim_percentile_batch(
         f"      SELECT {', '.join(k for k, _ in key_projections)}, raw_us, {_safe_float_expr('raw_us')} AS us "
         "      FROM ("
         f"        SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
-        "        toFloat64OrNull(custom_fields['elapsed']) AS raw_us "
-        f"        FROM request_facts WHERE {facts_where}"
+        f"        {_elapsed_us_expr(table)} AS raw_us "
+        f"        FROM {table} WHERE {facts_where}"
         "      ) "
         "      WHERE raw_us IS NOT NULL AND isFinite(raw_us)"
         "    )"
@@ -964,9 +1005,10 @@ def _facts_histogram_percentile_rows(
     min_requests: int,
 ) -> list[dict[str, Any]]:
     """Compute 672-bucket histogram quantiles from ``request_facts`` when legacy projection rows exist."""
-    where, params = _facts_where(service.service_id, start_time, end_time, {}, end_inclusive=False)
+    table = request_facts_read_table()
+    where, params = _facts_where(service.service_id, start_time, end_time, {}, end_inclusive=False, table=table)
     params["limit"] = _TOP_N
-    key_expr = "custom_fields['asn']" if dimension == "asn" else "url"
+    key_expr = _asn_key_expr(table) if dimension == "asn" else "url"
     key_order = _key_tie_order_sql(dimension == "asn")
     sql = (
         f"/* perf:{marker} */ SELECT "
@@ -1002,8 +1044,8 @@ def _facts_histogram_percentile_rows(
         "              SELECT value, toInt64(assumeNotNull(round(raw_elapsed))) AS us, "
         "              toInt32(floor(log(greatest(1.0, toFloat64(abs(toInt64(assumeNotNull(round(raw_elapsed)))))) / 100.0) / log(600000.0) * 672.0)) AS raw_s "
         "              FROM ("
-        f"                SELECT {key_expr} AS value, toFloat64OrNull(custom_fields['elapsed']) AS raw_elapsed "
-        f"                FROM request_facts WHERE {where}"
+        f"                SELECT {key_expr} AS value, {_elapsed_us_expr(table)} AS raw_elapsed "
+        f"                FROM {table} WHERE {where}"
         "              ) "
         "              WHERE value != '' AND raw_elapsed IS NOT NULL AND isFinite(raw_elapsed) AND abs(raw_elapsed) < 9e18"
         "            )"
@@ -1030,9 +1072,11 @@ def _facts_histogram_percentile_batch(
     sort_column: str,
 ) -> dict[str, list[dict[str, Any]]]:
     """Compute 672-bucket histogram quantiles for multiple dimensions in one ``request_facts`` scan."""
-    where, params = _facts_where(service.service_id, start_time, end_time, {}, end_inclusive=False)
+    table = request_facts_read_table()
+    where, params = _facts_where(service.service_id, start_time, end_time, {}, end_inclusive=False, table=table)
     params["limit"] = _TOP_N
-    key_projections = [("asn_key", "custom_fields['asn']") if d == "asn" else ("url_key", "url") for d in dimensions]
+    asn_key = _asn_key_expr(table)
+    key_projections = [("asn_key", asn_key) if d == "asn" else ("url_key", "url") for d in dimensions]
     gsets = [f"({key_alias}, mid_us)" for key_alias, _ in key_projections]
     dim_arms = ", ".join(
         f"grouping({key_alias}) = 0, '{d}'" for d, (key_alias, _) in zip(dimensions, key_projections, strict=True)
@@ -1082,8 +1126,8 @@ def _facts_histogram_percentile_batch(
         "                  toInt32(floor(log(greatest(1.0, toFloat64(abs(toInt64(assumeNotNull(round(raw_elapsed)))))) / 100.0) / log(600000.0) * 672.0)) AS raw_s "
         "                  FROM ("
         f"                    SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
-        "                    toFloat64OrNull(custom_fields['elapsed']) AS raw_elapsed "
-        f"                    FROM request_facts WHERE {where}"
+        f"                    {_elapsed_us_expr(table)} AS raw_elapsed "
+        f"                    FROM {table} WHERE {where}"
         "                  ) "
         "                  WHERE raw_elapsed IS NOT NULL AND isFinite(raw_elapsed) AND abs(raw_elapsed) < 9e18"
         "                )"
@@ -1172,10 +1216,10 @@ def _projection_percentile_batch(
         "AND (dimension, value) IN (SELECT dimension, value FROM eligible)"
     )
     if edges:
+        table = request_facts_read_table()
         params.update(edges.params)
-        key_projections = [
-            ("asn_key", "custom_fields['asn']") if d == "asn" else ("url_key", "url") for d in dimensions
-        ]
+        asn_key = _asn_key_expr(table)
+        key_projections = [("asn_key", asn_key) if d == "asn" else ("url_key", "url") for d in dimensions]
         gsets = [f"({key_alias})" for key_alias, _ in key_projections]
         dim_arms = ", ".join(
             f"grouping({key_alias}) = 0, '{d}'" for d, (key_alias, _) in zip(dimensions, key_projections, strict=True)
@@ -1183,7 +1227,7 @@ def _projection_percentile_batch(
         val_arms = ", ".join(f"grouping({key_alias}) = 0, {key_alias}" for key_alias, _ in key_projections)
         edge_inner = (
             f"SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
-            f"toFloat64OrNull(custom_fields['elapsed']) AS us FROM request_facts WHERE {edges.where}"
+            f"{_elapsed_us_expr(table)} AS us FROM {table} WHERE {edges.where}"
         )
         edge_counts = (
             "SELECT out_dim AS dimension, out_val AS value, cnt AS latency_count "
@@ -1293,16 +1337,17 @@ def _projection_percentile_rows(
     where, params = _where(service.service_id, "performance_dimensions", start_time, end_time, dimension=dimension)
     source = f"{performance_dimensions_read_table()} WHERE {where}"
     if edges:
+        table = request_facts_read_table()
         params.update(edges.params)
-        key = "custom_fields['asn']" if dimension == "asn" else "url"
+        key = _asn_key_expr(table) if dimension == "asn" else "url"
         # A clipped event is a single exact sample. Merge it before eligibility, quantiles and LIMIT.
         source = (
             "(SELECT value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
             "latency_sk_v, latency_sk_w, semantic_version, latency_p50_ms, latency_p95_ms, latency_p99_ms "
             f"FROM {source} UNION ALL "
             "SELECT value, 1, us, us, us, [assumeNotNull(us)], [1], {dimensions_semantic_version:UInt8}, us, us, us "
-            f"FROM (SELECT {key} AS value, toFloat64OrNull(custom_fields['elapsed']) AS us "
-            f"FROM request_facts WHERE {edges.where}) WHERE value != '' AND isFinite(us))"
+            f"FROM (SELECT {key} AS value, {_elapsed_us_expr(table)} AS us "
+            f"FROM {table} WHERE {edges.where}) WHERE value != '' AND isFinite(us))"
         )
     params["limit"] = _TOP_N
     params["dimensions_semantic_version"] = DIMENSIONS_SEMANTIC_VERSION
@@ -1375,7 +1420,9 @@ def _facts_percentile_rows(
     params: dict[str, Any],
     sort_column: str,
     min_requests: int,
+    table: str | None = None,
 ) -> list[dict[str, Any]]:
+    target = request_facts_read_table() if table is None else table
     key_order = _key_tie_order_sql("asn" in key_expr)
     return service.client.execute(
         f"/* perf:{marker} */ SELECT value, count() AS req_count, "
@@ -1383,7 +1430,7 @@ def _facts_percentile_rows(
         "round(quantile(0.5)(elapsed_ms), 2) AS p50_ms, "
         "round(quantile(0.95)(elapsed_ms), 2) AS p95_ms, "
         "round(quantile(0.99)(elapsed_ms), 2) AS p99_ms "
-        f"FROM (SELECT {key_expr} AS value, {_ELAPSED_MS} AS elapsed_ms FROM request_facts WHERE {where}) "
+        f"FROM (SELECT {key_expr} AS value, {_elapsed_ms_expr(target)} AS elapsed_ms FROM {target} WHERE {where}) "
         f"WHERE value != '' AND elapsed_ms IS NOT NULL AND isFinite(elapsed_ms) GROUP BY value "
         f"HAVING req_count > {min_requests} "
         f"ORDER BY {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {key_order} LIMIT {{limit:UInt32}}",
@@ -1398,9 +1445,12 @@ def _facts_percentile_batch(
     where: str,
     params: dict[str, Any],
     sort_column: str,
+    table: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Compute top-N URL and ASN latency percentiles in a single ``request_facts`` ``GROUPING SETS`` scan."""
-    key_projections = [("asn_key", "custom_fields['asn']") if d == "asn" else ("url_key", "url") for d in dimensions]
+    target = request_facts_read_table() if table is None else table
+    asn_key = _asn_key_expr(target)
+    key_projections = [("asn_key", asn_key) if d == "asn" else ("url_key", "url") for d in dimensions]
     gsets = [f"({key_alias})" for key_alias, _ in key_projections]
     dim_arms = ", ".join(
         f"grouping({key_alias}) = 0, '{d}'" for d, (key_alias, _) in zip(dimensions, key_projections, strict=True)
@@ -1429,7 +1479,7 @@ def _facts_percentile_batch(
         "round(quantile(0.99)(elapsed_ms), 2) AS p99_ms "
         "FROM ("
         f"SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
-        f"{_ELAPSED_MS} AS elapsed_ms FROM request_facts WHERE {where}"
+        f"{_elapsed_ms_expr(target)} AS elapsed_ms FROM {target} WHERE {where}"
         ") "
         "WHERE elapsed_ms IS NOT NULL AND isFinite(elapsed_ms) "
         f"GROUP BY GROUPING SETS ({', '.join(gsets)}) "
@@ -1468,17 +1518,25 @@ def _shape_ttl_summary_rows(rows: Sequence[Mapping[str, Any]]) -> list[dict[str,
     )
 
 
-def _ttl_facts_totals(where: str) -> str:
+def _ttl_facts_totals(where: str, *, table: str | None = None) -> str:
+    target = request_facts_read_table() if table is None else table
     ttl_ok = "ttl_val IS NOT NULL AND isFinite(ttl_val)"
+    ttl_inner = (
+        f"SELECT `_cf_ttl` AS ttl_val, count() AS weight FROM {target} WHERE {where} GROUP BY ttl_val"
+        if target == REQUEST_FACTS_V2_TABLE
+        else (
+            "SELECT toFloat64OrNull(raw_ttl) AS ttl_val, weight FROM ("
+            f"SELECT custom_fields['ttl'] AS raw_ttl, count() AS weight FROM {target} WHERE {where} GROUP BY raw_ttl"
+            ")"
+        )
+    )
     return (
         f"SELECT sumIf(weight, {ttl_ok} AND ttl_val < 60) AS ttl_lt_60s, "
         f"sumIf(weight, {ttl_ok} AND ttl_val >= 60 AND ttl_val < 3600) AS ttl_1m_1h, "
         f"sumIf(weight, {ttl_ok} AND ttl_val >= 3600 AND ttl_val < 86400) AS ttl_1h_1d, "
         f"sumIf(weight, {ttl_ok} AND ttl_val >= 86400) AS ttl_gt_1d, "
         f"{TTL_SEMANTIC_VERSION} AS ttl_semantic_version "
-        "FROM (SELECT toFloat64OrNull(raw_ttl) AS ttl_val, weight FROM ("
-        f"SELECT custom_fields['ttl'] AS raw_ttl, count() AS weight FROM request_facts WHERE {where} GROUP BY raw_ttl"
-        "))"
+        f"FROM ({ttl_inner})"
     )
 
 
@@ -1490,11 +1548,18 @@ def _ttl_dist_facts(
     *,
     marker: str = "ttl_dist",
 ) -> list[dict[str, Any]]:
-    where, params = _facts_where(service.service_id, start_time, end_time, facts_filters, end_inclusive=False)
+    table = request_facts_read_table()
+    where, params = _facts_where(
+        service.service_id, start_time, end_time, facts_filters, end_inclusive=False, table=table
+    )
     source = (
-        "SELECT toFloat64OrNull(raw_ttl) AS ttl, weight FROM ("
-        f"SELECT custom_fields['ttl'] AS raw_ttl, count() AS weight FROM request_facts WHERE {where} GROUP BY raw_ttl"
-        ")"
+        f"SELECT `_cf_ttl` AS ttl, count() AS weight FROM {table} WHERE {where} GROUP BY ttl"
+        if table == REQUEST_FACTS_V2_TABLE
+        else (
+            "SELECT toFloat64OrNull(raw_ttl) AS ttl, weight FROM ("
+            f"SELECT custom_fields['ttl'] AS raw_ttl, count() AS weight FROM {table} WHERE {where} GROUP BY raw_ttl"
+            ")"
+        )
     )
     rows = service.client.execute(
         f"/* perf:{marker} */ SELECT {_ttl_bucket_expr('ttl')} AS bucket, sum(weight) AS count, min(ttl) AS min_ttl "
@@ -1702,9 +1767,10 @@ def _aggregate_waterfall_buckets(rows: Sequence[Mapping[str, Any]]) -> dict[str,
     return {**overall_avg, **counts, "timeseries": timeseries}
 
 
-def _waterfall_facts_totals(where: str, *, bucket_sec: int | None = None) -> str:
-    first = "toFloat64OrNull(custom_fields['ottfb'])"
-    last = "toFloat64OrNull(custom_fields['ottlb'])"
+def _waterfall_facts_totals(where: str, *, bucket_sec: int | None = None, table: str | None = None) -> str:
+    target = request_facts_read_table() if table is None else table
+    first = _ottfb_us_expr(target)
+    last = _ottlb_us_expr(target)
     no_origin = ch_origin_is(_CACHE, "none")
     first_ms = f"multiIf({first} >= 0, {first} / 1000.0, {no_origin}, 0.0, NULL)"
     last_ms = (
@@ -1721,8 +1787,8 @@ def _waterfall_facts_totals(where: str, *, bucket_sec: int | None = None) -> str
         "sumIf(greatest(0, ottlb_ms - ottfb_ms), isNotNull(ottlb_ms)) AS origin_download_sum_ms, "
         "sumIf(greatest(0, elapsed_ms - greatest(ottlb_ms, ttfb_ms)), isNotNull(ottlb_ms)) AS client_download_sum_ms, "
         f"{WATERFALL_SEMANTIC_VERSION} AS semantic_version "
-        f"FROM (SELECT {bucket_sel}{_ELAPSED_MS} AS elapsed_ms, {_TTFB_MS} AS ttfb_ms, "
-        f"{first_ms} AS ottfb_ms, {last_ms} AS ottlb_ms FROM request_facts WHERE {where}) "
+        f"FROM (SELECT {bucket_sel}{_elapsed_ms_expr(target)} AS elapsed_ms, {_ttfb_ms_expr(target)} AS ttfb_ms, "
+        f"{first_ms} AS ottfb_ms, {last_ms} AS ottlb_ms FROM {target} WHERE {where}) "
         f"WHERE elapsed_ms IS NOT NULL AND ttfb_ms IS NOT NULL{group_by}"
     )
 
@@ -1736,11 +1802,14 @@ def _ttl_dist_and_waterfall_facts(
     marker: str = "ttl_waterfall",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Compute both ``ttl_dist`` and time-bucketed ``waterfall`` in one ``request_facts`` ``GROUPING SETS`` scan."""
-    where, params = _facts_where(service.service_id, start_time, end_time, facts_filters, end_inclusive=False)
+    table = request_facts_read_table()
+    where, params = _facts_where(
+        service.service_id, start_time, end_time, facts_filters, end_inclusive=False, table=table
+    )
     bucket_sec = _waterfall_bucket_seconds(start_time, end_time)
     wf_bucket_expr = _waterfall_bucket_expr("event_timestamp", bucket_sec)
-    first = "toFloat64OrNull(custom_fields['ottfb'])"
-    last = "toFloat64OrNull(custom_fields['ottlb'])"
+    first = _ottfb_us_expr(table)
+    last = _ottlb_us_expr(table)
     no_origin = ch_origin_is(_CACHE, "none")
     first_ms = f"multiIf({first} >= 0, {first} / 1000.0, {no_origin}, 0.0, NULL)"
     last_ms = (
@@ -1765,10 +1834,10 @@ def _ttl_dist_and_waterfall_facts(
         f"if({ttl_ok}, multiIf({ttl_bucket_arms}, '> 1d'), '') AS ttl_grp, "
         "elapsed_ms, ttfb_ms, ottfb_ms, ottlb_ms "
         "FROM ("
-        f"SELECT event_timestamp, toFloat64OrNull(custom_fields['ttl']) AS ttl_val, "
-        f"{_ELAPSED_MS} AS elapsed_ms, {_TTFB_MS} AS ttfb_ms, "
+        f"SELECT event_timestamp, {_ttl_float_expr(table)} AS ttl_val, "
+        f"{_elapsed_ms_expr(table)} AS elapsed_ms, {_ttfb_ms_expr(table)} AS ttfb_ms, "
         f"{first_ms} AS ottfb_ms, {last_ms} AS ottlb_ms "
-        f"FROM request_facts WHERE {where}"
+        f"FROM {table} WHERE {where}"
         ")"
         ") "
         "GROUP BY GROUPING SETS ((ttl_grp), (wf_bucket)) "
@@ -1793,11 +1862,14 @@ def _waterfall_fact_rows(
     bucket_sec: int,
     marker: str,
 ) -> list[dict[str, Any]]:
-    where, params = _facts_where(service.service_id, start_time, end_time, facts_filters, end_inclusive=False)
+    table = request_facts_read_table()
+    where, params = _facts_where(
+        service.service_id, start_time, end_time, facts_filters, end_inclusive=False, table=table
+    )
     return service.client.execute(
         f"/* perf:{marker} */ SELECT bucket_start AS bucket, total_requests, first_byte_requests, last_byte_requests, "
         "edge_processing_sum_ms, origin_wait_sum_ms, origin_download_sum_ms, client_download_sum_ms "
-        f"FROM ({_waterfall_facts_totals(where, bucket_sec=bucket_sec)})",
+        f"FROM ({_waterfall_facts_totals(where, bucket_sec=bucket_sec, table=table)})",
         params,
     )
 
@@ -1808,9 +1880,11 @@ def _waterfall_and_ttl_facts_totals(
     bucket_sec: int,
     wf_pred: str | None = None,
     ttl_pred: str | None = None,
+    table: str | None = None,
 ) -> str:
-    first = "toFloat64OrNull(custom_fields['ottfb'])"
-    last = "toFloat64OrNull(custom_fields['ottlb'])"
+    target = request_facts_read_table() if table is None else table
+    first = _ottfb_us_expr(target)
+    last = _ottlb_us_expr(target)
     no_origin = ch_origin_is(_CACHE, "none")
     first_ms = f"multiIf({first} >= 0, {first} / 1000.0, {no_origin}, 0.0, NULL)"
     last_ms = (
@@ -1833,9 +1907,9 @@ def _waterfall_and_ttl_facts_totals(
         f"countIf({ttl_ok} AND ttl_val >= 3600 AND ttl_val < 86400) AS ttl_1h_1d, "
         f"countIf({ttl_ok} AND ttl_val >= 86400) AS ttl_gt_1d, "
         f"{TTL_SEMANTIC_VERSION} AS ttl_semantic_version "
-        f"FROM (SELECT event_timestamp, toFloat64OrNull(custom_fields['ttl']) AS ttl_val, "
-        f"{_ELAPSED_MS} AS elapsed_ms, {_TTFB_MS} AS ttfb_ms, "
-        f"{first_ms} AS ottfb_ms, {last_ms} AS ottlb_ms FROM request_facts WHERE {where}) "
+        f"FROM (SELECT event_timestamp, {_ttl_float_expr(target)} AS ttl_val, "
+        f"{_elapsed_ms_expr(target)} AS elapsed_ms, {_ttfb_ms_expr(target)} AS ttfb_ms, "
+        f"{first_ms} AS ottfb_ms, {last_ms} AS ottlb_ms FROM {target} WHERE {where}) "
         "GROUP BY bucket_start ORDER BY bucket_start ASC"
     )
 
@@ -1907,7 +1981,9 @@ def _hybrid_waterfall_and_ttl_dist(
         wf_fact_pred = pk_range_or_expr(wf_pairs, column="event_timestamp")
         ttl_fact_pred = pk_range_or_expr(ttl_pairs, column="event_timestamp")
         edge_preds = _edge_time_predicates(edges)
-        base_where, base_params = _facts_where(service.service_id, None, None, {}, end_inclusive=False)
+        base_where, base_params = _facts_where(
+            service.service_id, None, None, {}, end_inclusive=False, table=request_facts_read_table()
+        )
         facts_params = {**base_params, **(edges.params if edges is not None else {})}
         facts_where = f"{base_where} AND ({' OR '.join([wf_fact_pred, ttl_fact_pred, *edge_preds])})"
         wf_match = f"({wf_fact_pred} OR {' OR '.join(edge_preds)})" if edge_preds else wf_fact_pred
@@ -2128,6 +2204,7 @@ def performance_aggregates(
     *,
     sections: set[str] | None = None,
 ) -> PerformanceAggregatesResponse:
+    table = request_facts_read_table()
     wanted = _ALL_SECTIONS if sections is None else sections
     filters = _active_filters(req)
     sort_by = getattr(req, "sort_by", "p50")
@@ -2148,6 +2225,7 @@ def performance_aggregates(
                 "sb": sort_by,
                 "sec": sorted(wanted),
                 "t": performance_dimensions_read_table(),
+                "rt": table,
             },
         )
         cached = _perf_memo.get_with_telemetry(cache_key)
@@ -2161,7 +2239,9 @@ def performance_aggregates(
         facts_filters, edges = _performance_sources(service.service_id, start_time, end_time, filters)
         facts_where_params: tuple[str, dict[str, Any]] | None = None
         if facts_filters is not None and wanted & {"top_urls", "top_asns"}:
-            facts_where_params = _facts_where(service.service_id, start_time, end_time, filters, end_inclusive=False)
+            facts_where_params = _facts_where(
+                service.service_id, start_time, end_time, filters, end_inclusive=False, table=table
+            )
         trace = HighScaleSections(service.service_id, "performance")
         tasks: list[tuple[str, Any]] = []
         task_sources: dict[str, Literal["fact", "projection", "projected_fact", "mixed", "unknown"]] = {}
@@ -2324,11 +2404,12 @@ def performance_aggregates(
                         return _facts_percentile_rows(
                             service,
                             marker="top_asns",
-                            key_expr="custom_fields['asn']",
+                            key_expr=_asn_key_expr(table),
                             where=where,
                             params=params,
                             sort_column=sort_column,
                             min_requests=_MIN_ASN_REQUESTS,
+                            table=table,
                         )
                     if pre_wins:
                         use_hybrid = not _covers_full_window(pre_wins, eff_start, eff_end)
@@ -2610,6 +2691,8 @@ def value_summary(
     )
     from backend.utils.date_utils import parse_iso_utc, safe_iso
 
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
     wanted = sections or {"overview", "caching", "security", "bots", "performance", "network", "io"}
     filters = _active_filters(req)
     chart_interval = getattr(req, "chart_interval", "1 day") or "1 day"
@@ -2627,6 +2710,7 @@ def value_summary(
             "f": serialize_filters_for_key(filters),
             "ci": chart_interval,
             "sec": sorted(wanted),
+            "rt": table,
         }
         if not filters and ({"security", "bots"} & wanted):
             key_payload["t"] = request_aggregates_read_table()
@@ -2636,8 +2720,8 @@ def value_summary(
 
     def _compute() -> dict[str, Any]:
         trace = HighScaleSections(service.service_id, "value_summary")
-        filter_sql, filter_params = _build_clickhouse_filters(filters, service_id=service.service_id)
-        pub_fence = visible_publication_fence_sql("request")
+        filter_sql, filter_params = _build_clickhouse_filters(filters, service_id=service.service_id, table=table)
+        pub_fence = visible_publication_fence_sql("request", table=table)
         prewhere_clauses = ["service_id={service_id:String}"]
         params: dict[str, Any] = {"service_id": service.service_id, **filter_params}
         req_s_bound, req_e_bound = range_value(start_time), range_value(end_time)
@@ -2662,7 +2746,7 @@ def value_summary(
         bucket_where_clause = f" WHERE {' AND '.join(bucket_where_parts)}" if bucket_where_parts else ""
         where = " AND ".join([prewhere_clauses[0], pub_fence, filter_sql, *prewhere_clauses[1:]])
         ready_cf_fn = getattr(service.client, "_ready_materialized_cf_keys", None) if is_real_ch else None
-        ready_cf_keys = ready_cf_fn() if callable(ready_cf_fn) else frozenset()
+        ready_cf_keys = (ready_cf_fn(table=table) if is_v2 else ready_cf_fn()) if callable(ready_cf_fn) else frozenset()
 
         def _single_cf_or_coalesce(first: str, second: str) -> str:
             if is_real_ch:
@@ -2672,17 +2756,33 @@ def value_summary(
                     return f"custom_fields['{first if has_first else second}']"
             return f"coalesce(nullIf(custom_fields['{first}'], ''), custom_fields['{second}'])"
 
-        has_is_shield = is_real_ch and "is_shield" in ready_cf_keys
-        has_edge = is_real_ch and "edge" in ready_cf_keys
-        if has_is_shield and not has_edge:
-            shield_cond = "lower(custom_fields['is_shield']) IN ('true', '1')"
-        elif has_edge and not has_is_shield:
-            shield_cond = "lower(custom_fields['edge']) IN ('false', '0')"
+        if is_v2:
+            shield_cond = "(ifNull(`_cf_is_shield`, 0) = 1 OR ifNull(`_cf_edge`, 1) = 0)"
+            waf_cond = "ifNull(`_cf_waf`, 0) = 1"
+            bytes_expr = "ifNull(toInt64(coalesce(`_cf_resp_bytes`, `_cf_bytes`)), 0)"
+            ssl_expr = "multiIf(`_cf_is_ssl` = 1, 'true', `_cf_is_ssl` = 0, 'false', '')"
+            ipv6_expr = "multiIf(coalesce(`_cf_is_ipv6`, `_cf_ipv6`) = 1, 'true', coalesce(`_cf_is_ipv6`, `_cf_ipv6`) = 0, 'false', '')"
+            waf_blocked_cond = "_is_waf AND `_cf_waf_resp` = 406"
+            waf_not_blocked_cond = "_is_waf AND ifNull(`_cf_waf_resp`, 0) != 406"
+            waf_passed_resp_cond = "_is_waf AND `_cf_waf_resp` = 200"
+            waf_sample_cond = "isNotNull(`_cf_waf`)"
         else:
-            shield_cond = (
-                "(lower(custom_fields['is_shield']) IN ('true', '1') OR lower(custom_fields['edge']) IN ('false', '0'))"
-            )
-        waf_cond = "lower(custom_fields['waf']) IN ('1', 'true')"
+            has_is_shield = is_real_ch and "is_shield" in ready_cf_keys
+            has_edge = is_real_ch and "edge" in ready_cf_keys
+            if has_is_shield and not has_edge:
+                shield_cond = "lower(custom_fields['is_shield']) IN ('true', '1')"
+            elif has_edge and not has_is_shield:
+                shield_cond = "lower(custom_fields['edge']) IN ('false', '0')"
+            else:
+                shield_cond = "(lower(custom_fields['is_shield']) IN ('true', '1') OR lower(custom_fields['edge']) IN ('false', '0'))"
+            waf_cond = "lower(custom_fields['waf']) IN ('1', 'true')"
+            bytes_expr = f"toInt64OrZero({_single_cf_or_coalesce('resp_bytes', 'bytes')})"
+            ssl_expr = "lower(custom_fields['is_ssl'])"
+            ipv6_expr = _single_cf_or_coalesce("is_ipv6", "ipv6")
+            waf_blocked_cond = "_is_waf AND custom_fields['waf_resp'] = '406'"
+            waf_not_blocked_cond = "_is_waf AND custom_fields['waf_resp'] != '406'"
+            waf_passed_resp_cond = "_is_waf AND custom_fields['waf_resp'] = '200'"
+            waf_sample_cond = "custom_fields['waf'] != '' AND custom_fields['waf'] != '-'"
         _info_waf_exact = (
             "'bot-analysis', 'datacenter', 'site-flagged-ip', 'tor-exit', 'corporate-proxy', "
             "'residential-proxy', 'public-proxy', 'vpn', 'verified-bot', 'suspected-bot', 'suspected-bad-bot'"
@@ -2693,11 +2793,8 @@ def value_summary(
             f"AND NOT match(x, '{_info_waf_prefix_re}'), "
             "arrayMap(t -> lower(trim(BOTH ' \\t\\n\\v\\f\\r' FROM t)), splitByChar(',', custom_fields['waf_sig'])))"
         )
-        bytes_expr = f"toInt64OrZero({_single_cf_or_coalesce('resp_bytes', 'bytes')})"
         proto_expr = f"upper(trimBoth({_single_cf_or_coalesce('proto', 'protocol')}))"
         tls_expr = f"lower(trimBoth({_single_cf_or_coalesce('tls_version', 'tls')}))"
-        ssl_expr = "lower(custom_fields['is_ssl'])"
-        ipv6_expr = _single_cf_or_coalesce("is_ipv6", "ipv6")
 
         need_cache = bool({"overview", "caching", "performance"} & wanted)
         need_bytes = bool({"overview", "caching"} & wanted)
@@ -2758,13 +2855,18 @@ def value_summary(
                 ):
                     return reported, {"_from_buckets": (rep_start_dt, rep_end_dt)}
             w_where, w_params = _facts_where(
-                service.service_id, reported["window_start"], reported["window_end"], {}, end_inclusive=False
+                service.service_id,
+                reported["window_start"],
+                reported["window_end"],
+                {},
+                end_inclusive=False,
+                table=table,
             )
             w_rows = trace.run(
                 "fastly_reported_window",
                 lambda: service.client.execute(
                     f"/* value:fastly_reported_window */ SELECT count() AS requests, "
-                    f"sum({bytes_expr}) AS bandwidth_bytes FROM request_facts WHERE {w_where}",
+                    f"sum({bytes_expr}) AS bandwidth_bytes FROM {table} WHERE {w_where}",
                     w_params,
                 ),
                 source="fact",
@@ -2846,23 +2948,21 @@ def value_summary(
             if need_waf_threats or need_waf_detail:
                 inner_with.append(f"({waf_cond}) AS _is_waf")
                 if need_cache:
-                    inner_cols.append(f"countIf(_is_waf AND custom_fields['waf_resp'] = '406') AS {p}waf_blocked")
+                    inner_cols.append(f"countIf({waf_blocked_cond}) AS {p}waf_blocked")
                     if need_waf_threats:
                         outer_cols.append("sum(_waf_blocked) AS threats_cnt")
                 elif need_waf_detail:
-                    inner_cols.append("countIf(_is_waf AND custom_fields['waf_resp'] = '406') AS waf_blocked")
+                    inner_cols.append(f"countIf({waf_blocked_cond}) AS waf_blocked")
                     if need_waf_threats:
                         inner_cols.append("waf_blocked AS threats_cnt")
                 else:
-                    inner_cols.append("countIf(_is_waf AND custom_fields['waf_resp'] = '406') AS threats_cnt")
+                    inner_cols.append(f"countIf({waf_blocked_cond}) AS threats_cnt")
             if need_waf_basic:
-                inner_cols.append(
-                    f"countIf(custom_fields['waf'] != '' AND custom_fields['waf'] != '-') AS {p}waf_sample_cnt"
-                )
+                inner_cols.append(f"countIf({waf_sample_cond}) AS {p}waf_sample_cnt")
                 if need_cache:
                     outer_cols.append("sum(_waf_sample_cnt) AS waf_sample_cnt")
             if need_elapsed:
-                inner_with.append(f"{_ELAPSED_US} AS _elapsed_us")
+                inner_with.append(f"{_elapsed_us_expr(table)} AS _elapsed_us")
                 inner_cols.extend(
                     [
                         "sum(_elapsed_us) AS _sum_elapsed",
@@ -2879,14 +2979,14 @@ def value_summary(
                 )
             if need_waf_detail:
                 inner_with.append(
-                    f"if(_is_waf AND custom_fields['waf_resp'] != '406' AND custom_fields['waf_sig'] != '', "
+                    f"if({waf_not_blocked_cond} AND custom_fields['waf_sig'] != '', "
                     f"{_has_attack_waf_sig}, 0) AS _has_atk_sig"
                 )
                 inner_cols.extend(
                     [
                         f"countIf(_is_waf) AS {p}waf_inspected",
-                        f"countIf(_is_waf AND custom_fields['waf_resp'] != '406' AND _has_atk_sig) AS {p}waf_logged",
-                        f"countIf(_is_waf AND custom_fields['waf_resp'] = '200' AND NOT _has_atk_sig) AS {p}waf_passed",
+                        f"countIf({waf_not_blocked_cond} AND _has_atk_sig) AS {p}waf_logged",
+                        f"countIf({waf_passed_resp_cond} AND NOT _has_atk_sig) AS {p}waf_passed",
                     ]
                 )
                 if need_cache:
@@ -2961,7 +3061,7 @@ def value_summary(
             if need_cache:
                 inner_sql = (
                     f"{inner_with_sql}SELECT {', '.join(inner_cols)} "
-                    f"FROM request_facts PREWHERE {bucket_prewhere}{bucket_where_clause} GROUP BY bucket, _cache_raw"
+                    f"FROM {table} PREWHERE {bucket_prewhere}{bucket_where_clause} GROUP BY bucket, _cache_raw"
                 )
                 if fold_p99:
                     outer_aliases = [col.rsplit(" AS ", 1)[-1].strip() for col in outer_cols]
@@ -2987,13 +3087,13 @@ def value_summary(
             else:
                 sql = (
                     f"/* value:combined_buckets */ {inner_with_sql}SELECT {', '.join(inner_cols)} "
-                    f"FROM request_facts PREWHERE {bucket_prewhere}{bucket_where_clause} GROUP BY bucket ORDER BY bucket"
+                    f"FROM {table} PREWHERE {bucket_prewhere}{bucket_where_clause} GROUP BY bucket ORDER BY bucket"
                 )
             return service.client.execute(sql, params)
 
         def _run_p99() -> list[dict[str, Any]]:
             return service.client.execute(
-                f"/* value:p99 */ SELECT quantileTDigest(0.99)({_ELAPSED_MS}) AS p99_ms FROM request_facts WHERE {where}",
+                f"/* value:p99 */ SELECT quantileTDigest(0.99)({_elapsed_ms_expr(table)}) AS p99_ms FROM {table} WHERE {where}",
                 params,
             )
 
@@ -3118,7 +3218,7 @@ def value_summary(
                         f"countIf(positionCaseInsensitive(custom_fields['waf_sig'], 'VERIFIED-BOT.') > 0) AS verified_bots, "
                         f"countIf(custom_fields['ua'] != '') AS ua_cnt, "
                         f"countIf(custom_fields['waf_sig'] != '') AS waf_sig_cnt "
-                        f"FROM request_facts WHERE {where}",
+                        f"FROM {table} WHERE {where}",
                         params,
                     ),
                     source="fact",
@@ -3158,7 +3258,7 @@ def value_summary(
                         "security_top_signals",
                         lambda: service.client.execute(
                             f"/* value:waf_signals */ SELECT trimBoth(sig) AS signal, count() AS cnt "
-                            f"FROM request_facts ARRAY JOIN splitByChar(',', custom_fields['waf_sig']) AS sig "
+                            f"FROM {table} ARRAY JOIN splitByChar(',', custom_fields['waf_sig']) AS sig "
                             f"WHERE {where} AND custom_fields['waf_sig'] != '' AND trimBoth(sig) != '' "
                             f"GROUP BY signal ORDER BY cnt DESC LIMIT 10",
                             params,
@@ -3176,7 +3276,7 @@ def value_summary(
                         "top_bots",
                         lambda: service.client.execute(
                             f"/* value:top_bots */ SELECT custom_fields['_bot_name'] AS name, count() AS cnt "
-                            f"FROM request_facts WHERE {where} AND custom_fields['_bot_name'] != '' "
+                            f"FROM {table} WHERE {where} AND custom_fields['_bot_name'] != '' "
                             f"GROUP BY name ORDER BY cnt DESC LIMIT 10",
                             params,
                         ),
@@ -3203,7 +3303,7 @@ def value_summary(
                             "bot_uas",
                             lambda: service.client.execute(
                                 f"/* value:bot_uas */ SELECT custom_fields['ua'] AS ua, count() AS cnt "
-                                f"FROM request_facts WHERE {where} AND custom_fields['ua'] != '' "
+                                f"FROM {table} WHERE {where} AND custom_fields['ua'] != '' "
                                 f"GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {int(_BOT_UA_CLASSIFY_LIMIT)}",
                                 params,
                             ),
@@ -3340,7 +3440,7 @@ def value_summary(
                         "io_summary",
                         lambda: service.client.execute(
                             f"/* value:io_summary */ SELECT {io_summary_cols} "
-                            f"FROM request_facts PREWHERE {bucket_prewhere}{_io_where_clause()}",
+                            f"FROM {table} PREWHERE {bucket_prewhere}{_io_where_clause()}",
                             params,
                         ),
                     )
@@ -3359,7 +3459,7 @@ def value_summary(
                             f"if(startsWith({ctype_expr}, 'image/'), nullIf(splitByChar('/', {ctype_expr})[2], ''), NULL), "
                             f"if({ctype_expr} = '', {url_img_fmt_expr}, NULL)"
                             f") AS format, "
-                            f"count() AS cnt FROM request_facts "
+                            f"count() AS cnt FROM {table} "
                             f"PREWHERE {bucket_prewhere}{_io_where_clause(f'({ofmt_expr} IS NOT NULL OR {is_img_expr})')} "
                             f"GROUP BY format HAVING format IS NOT NULL AND format != '' ORDER BY cnt DESC",
                             params,
@@ -3370,7 +3470,7 @@ def value_summary(
                         lambda: service.client.execute(
                             f"/* value:io_opportunities */ SELECT url, count() AS request_count, "
                             f"sum({bytes_expr}) AS total_bytes, avg({bytes_expr}) / 1024.0 AS avg_kb "
-                            f"FROM request_facts "
+                            f"FROM {table} "
                             f"PREWHERE {bucket_prewhere}{_io_where_clause(opp_ctype_cond, f'{ofmt_expr} IS NULL', f'{bytes_expr} > 51200')} "
                             f"GROUP BY url ORDER BY total_bytes DESC LIMIT 20",
                             params,
@@ -3381,7 +3481,7 @@ def value_summary(
                         lambda: service.client.execute(
                             f"/* value:io_conversions */ SELECT {ifmt_expr} AS input_format, {ofmt_expr} AS output_format, "
                             f"count() AS cnt, avg({io_in_expr} / nullIf(toFloat64({io_out_expr}), 0)) AS avg_ratio "
-                            f"FROM request_facts "
+                            f"FROM {table} "
                             f"PREWHERE {bucket_prewhere}{_io_where_clause(f'{ifmt_expr} IS NOT NULL AND {ofmt_expr} IS NOT NULL')} "
                             f"GROUP BY input_format, output_format ORDER BY cnt DESC LIMIT 20",
                             params,
@@ -3391,7 +3491,7 @@ def value_summary(
                         "io_series",
                         lambda: service.client.execute(
                             f"/* value:io_series */ SELECT {io_series_cols} "
-                            f"FROM request_facts PREWHERE {bucket_prewhere}{_io_where_clause()} "
+                            f"FROM {table} PREWHERE {bucket_prewhere}{_io_where_clause()} "
                             f"GROUP BY bucket ORDER BY bucket",
                             params,
                         ),
