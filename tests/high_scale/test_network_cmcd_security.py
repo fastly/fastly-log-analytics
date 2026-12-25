@@ -712,9 +712,8 @@ def test_security_24h_sampling_and_bot_efficiency_pk_sampling(
     assert "request_aggregates" in ipv6_sql and "request_facts" not in ipv6_sql
 
     bot_sql = next(q for q, _, _ in client_24h.calls if "/* hs_security:bot_efficiency */" in q)
-    ua_part, ref_part = bot_sql.split("ref_extracted AS", 1)
-    assert 1 <= len(_RANGE_RE.findall(ua_part)) <= 16
-    assert 1 <= len(_RANGE_RE.findall(ref_part)) <= 16
+    assert bot_sql.count("FROM request_facts") == 1
+    assert 1 <= len(_RANGE_RE.findall(bot_sql)) <= 16
 
     assert res_24h["req_size_dist"] == [{"bucket": "0-256B", "count": 400}]
     assert res_24h["tls_fingerprints"] == [{"fingerprint": "sha-1", "ip_count": 4, "request_count": 200}]
