@@ -127,6 +127,8 @@ def test_rum_settings_allows_valid_conditions(valid_condition: str) -> None:
         patch("backend.config.mutate_config", side_effect=_apply_mutation) as mock_mutate,
         patch("backend.provision.rum_assets.upload_rum_tracker_js", return_value={"skipped": False}) as mock_upload,
         patch("backend.provision.declarative.reconciler.reconcile_vcl_state", return_value=MagicMock(error=None)),
+        patch("backend.core.fastly.client.get_active_version", return_value=1),
+        patch("backend.provision.declarative.reconciler._purge_rum_surrogate_key"),
     ):
         res = client.post(f"/api/services/{SVC}/rum/settings", json=_settings_payload(valid_condition))
 
@@ -357,6 +359,8 @@ def test_rum_settings_save_sampling_controls_and_always_redeploy_tracker_and_vcl
         patch(
             "backend.provision.declarative.reconciler.reconcile_vcl_state", return_value=MagicMock(error=None)
         ) as mock_reconcile,
+        patch("backend.core.fastly.client.get_active_version", return_value=1),
+        patch("backend.provision.declarative.reconciler._purge_rum_surrogate_key"),
     ):
         res = client.post(f"/api/services/{SVC}/rum/settings", json=payload)
         status = client.get(f"/api/services/{SVC}/rum/status").json()
@@ -401,6 +405,8 @@ def test_rum_status_analyst_redaction_and_settings_faro_version_upgrade() -> Non
         patch("backend.config.mutate_config", side_effect=_apply_mutation),
         patch("backend.provision.rum_assets.upload_rum_tracker_js", return_value={"skipped": False}),
         patch("backend.provision.declarative.reconciler.reconcile_vcl_state", return_value=MagicMock(error=None)),
+        patch("backend.core.fastly.client.get_active_version", return_value=1),
+        patch("backend.provision.declarative.reconciler._purge_rum_surrogate_key"),
         patch(
             "backend.routers.rum.provisioning.fetch_available_faro_versions",
             new=AsyncMock(return_value=["2.10.0", "2.9.0"]),

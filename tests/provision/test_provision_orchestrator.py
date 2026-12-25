@@ -1018,13 +1018,17 @@ def test_fos_path_safety_and_reconciler_edge_cases(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="state missing logging_service_id"):
         next(orchestrator.ensure_logging_via_reconciler({}, "tok"))
 
-    with patch(
-        "backend.provision.declarative.reconciler.FeatureState.from_config", side_effect=KeyError("missing_field")
+    with (
+        patch("backend.core.fastly.client.get_active_version", return_value=1),
+        patch(
+            "backend.provision.declarative.reconciler.FeatureState.from_config", side_effect=KeyError("missing_field")
+        ),
     ):
         with pytest.raises(RuntimeError, match="Invalid feature state configuration"):
             next(orchestrator.ensure_logging_via_reconciler({"logging_service_id": "svc-test"}, "tok"))
 
     with (
+        patch("backend.core.fastly.client.get_active_version", return_value=1),
         patch("backend.provision.declarative.reconciler.FeatureState.from_config", return_value=None),
         patch("backend.provision.orchestrator.reconcile_vcl_state", side_effect=RuntimeError("VCL validation failed")),
     ):
@@ -1659,12 +1663,18 @@ _REAL_CLIENT = httpx.Client
 
 @pytest.fixture
 def mock_fos(monkeypatch):
+    from backend.core.fastly.client import close_http_client
+
+    close_http_client()
+
     def install(handler):
+        close_http_client()
         monkeypatch.setattr(
             httpx, "Client", lambda *a, **kw: _REAL_CLIENT(*a, **{**kw, "transport": httpx.MockTransport(handler)})
         )
 
-    return install
+    yield install
+    close_http_client()
 
 
 @pytest.fixture
@@ -2110,6 +2120,7 @@ def test_faro_self_hosting_end_to_end_flows(monkeypatch, temp_config_dir, mock_f
             "backend.provision.rum_orchestrator.reconcile_vcl_state",
             return_value=MagicMock(activated_version=3, draft_version=None, changes_applied={}),
         ),
+        patch("backend.provision.rum_orchestrator._purge_faro_surrogate_key"),
         patch("backend.provision.rum_orchestrator.cleanup_old_faro_versions", new_callable=AsyncMock) as mock_clean,
     ):
         up_res = upgrade_faro_version(service_id, "2.9.0", "test_token")

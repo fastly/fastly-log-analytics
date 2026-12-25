@@ -262,6 +262,16 @@ def reset_telemetry():
     start_call_tracking()
 
 
+@pytest.fixture(autouse=True)
+def _reset_fastly_http_client():
+    """Close the cached Fastly httpx.Client so MockTransport never leaks across tests."""
+    from backend.core.fastly.client import close_http_client
+
+    close_http_client()
+    yield
+    close_http_client()
+
+
 _PG_SLOT_LOCK_BASE = 0x464C4100
 
 
