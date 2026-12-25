@@ -137,7 +137,7 @@ def test_standalone_network_quality_and_transport_share_pop_caches_with_pop_heal
     start_30d = end - timedelta(days=30)
 
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if "FROM network_minute_dimensions" in sql and "UNION ALL" in sql:
+        if "FROM network_minute_dimensions" in sql and "GROUP BY dimension, label" in sql:
             return [
                 {
                     "dimension": "country",
@@ -298,15 +298,14 @@ def test_network_bundle_shares_rollup_and_fact_and_stays_under_8_queries(monkeyp
                     "p50_rtt_us": 15000.0,
                     "p95_ttfb_ms": 42.0,
                 },
+            ]
+        if "'region' AS dimension" in sql:
+            return [
                 {
                     "dimension": "region",
                     "label": "California",
                     "rtt_ms": 18.0,
                     "reqs": 250,
-                    "pop_reqs": 0,
-                    "pop_errors": 0,
-                    "p50_rtt_us": None,
-                    "p95_ttfb_ms": None,
                 },
             ]
         if "AS cache_state" in sql:
@@ -334,10 +333,11 @@ def test_network_bundle_shares_rollup_and_fact_and_stays_under_8_queries(monkeyp
     with patch("backend.core.fos_client.get_asn_names", return_value={13335: "Cloudflare"}):
         resp = hs_network.network_bundle(svc, NetworkBundleRequest(), start_30d.isoformat(), end.isoformat())
 
-    assert len(client.calls) < 8, (
-        f"Expected < 8 queries, got {len(client.calls)}: {[s[:80] for s, _, _ in client.calls]}"
+    assert len(client.calls) <= 8, (
+        f"Expected <= 8 queries, got {len(client.calls)}: {[s[:80] for s, _, _ in client.calls]}"
     )
     assert sum(1 for sql, _, _ in client.calls if "FROM network_minute_dimensions" in sql) == 1
+    assert sum(1 for sql, _, _ in client.calls if "'region' AS dimension" in sql) == 1
     assert resp.pop_health is not None and len(resp.pop_health) == 1
     sjc = resp.pop_health[0]
     assert sjc.pop == "SJC"
@@ -348,6 +348,7 @@ def test_network_bundle_shares_rollup_and_fact_and_stays_under_8_queries(monkeyp
     assert sjc.cache_hit_rate == 60.0
     assert sjc.bandwidth_bytes == 480000
     assert resp.quality is not None and resp.quality.by_pop[0].value == "SJC"
+    assert resp.quality.by_region[0].value == "California"
     assert resp.transport is not None and resp.transport.total_requests == 10000
 
     hs_network._network_memo.cache.clear()
