@@ -2461,6 +2461,27 @@ class PostgresBatchManifestStore:
     def put(self, manifest: BatchManifest) -> None:
         self._control_plane.put_batch_manifest(manifest)
 
+    def get_many(self, batch_ids: Sequence[str]) -> dict[str, BatchManifest]:
+        getter = getattr(self._control_plane, "get_batch_manifests", None)
+        if callable(getter):
+            return dict(getter(batch_ids))
+        found: dict[str, BatchManifest] = {}
+        for batch_id in batch_ids:
+            manifest = self._control_plane.get_batch_manifest(batch_id)
+            if manifest is not None:
+                found[batch_id] = manifest
+        return found
+
+    def put_many(self, manifests: Sequence[BatchManifest]) -> None:
+        if not manifests:
+            return
+        putter = getattr(self._control_plane, "put_batch_manifests", None)
+        if callable(putter):
+            putter(manifests)
+            return
+        for manifest in manifests:
+            self._control_plane.put_batch_manifest(manifest)
+
 
 class ClickHousePublication:
     def __init__(self, manifests: BatchManifestStore, client: ClickHouseClient) -> None:
@@ -2530,14 +2551,37 @@ class ClickHousePublication:
         )
         return PublicationResult(batch.batch_id, PublicationStatus.VISIBLE, receipt.rows_inserted, False)
 
+    def _get_manifests(self, batch_ids: Sequence[str]) -> dict[str, BatchManifest]:
+        get_many = getattr(self._manifests, "get_many", None)
+        if callable(get_many):
+            return dict(get_many(batch_ids))
+        found: dict[str, BatchManifest] = {}
+        for batch_id in batch_ids:
+            manifest = self._manifests.get(batch_id)
+            if manifest is not None:
+                found[batch_id] = manifest
+        return found
+
+    def _put_manifests(self, manifests: Sequence[BatchManifest]) -> None:
+        if not manifests:
+            return
+        put_many = getattr(self._manifests, "put_many", None)
+        if callable(put_many):
+            put_many(manifests)
+            return
+        for manifest in manifests:
+            self._manifests.put(manifest)
+
     def publish_many(self, batches: Sequence[HighScaleBatch], *, max_workers: int = 1) -> list[PublicationResult]:
         """Publish derived batches together, coalescing publication lookups and rows when supported."""
         if len(batches) <= 1 or not isinstance(self._client, BaseClickHouseBatchAdapter):
             return [self.publish(batch) for batch in batches]
+        existing_manifests = self._get_manifests([batch.batch_id for batch in batches])
         results_by_idx: dict[int, PublicationResult] = {}
         pending_entries: list[tuple[int, HighScaleBatch, BatchManifest]] = []
+        new_pending: list[BatchManifest] = []
         for idx, batch in enumerate(batches):
-            manifest = self._manifests.get(batch.batch_id)
+            manifest = existing_manifests.get(batch.batch_id)
             if manifest is None:
                 manifest = BatchManifest(
                     batch.batch_id,
@@ -2549,7 +2593,8 @@ class ClickHousePublication:
                     PublicationStatus.PENDING,
                     source_keys=batch.source_keys,
                 )
-                self._manifests.put(manifest)
+                existing_manifests[batch.batch_id] = manifest
+                new_pending.append(manifest)
             else:
                 self._validate_existing(manifest, batch)
                 if manifest.status in (PublicationStatus.SUPERSEDED, PublicationStatus.ABANDONED):
@@ -2560,9 +2605,12 @@ class ClickHousePublication:
                     )
                     continue
             pending_entries.append((idx, batch, manifest))
+        if new_pending:
+            self._put_manifests(new_pending)
         if not pending_entries:
             return [results_by_idx[i] for i in range(len(batches))]
         by_batch_id = {batch.batch_id: (idx, batch, manifest) for idx, batch, manifest in pending_entries}
+        visible_to_put: list[BatchManifest] = []
 
         def _mark_visible(receipt: InsertReceipt) -> None:
             idx, batch, manifest = by_batch_id[receipt.batch_id]
@@ -2570,7 +2618,7 @@ class ClickHousePublication:
                 raise ValueError("ClickHouse receipt digest mismatch")
             if receipt.ttl_expired_rows < 0 or (receipt.rows_inserted + receipt.ttl_expired_rows) != len(batch.rows):
                 raise PartialInsert(receipt.rows_inserted)
-            self._manifests.put(
+            visible_to_put.append(
                 BatchManifest(
                     manifest.batch_id,
                     manifest.service_id,
@@ -2587,11 +2635,28 @@ class ClickHousePublication:
                 batch.batch_id, PublicationStatus.VISIBLE, receipt.rows_inserted, False
             )
 
-        self._client.insert_many(
-            [batch for _, batch, _ in pending_entries],
-            max_workers=max_workers,
-            on_visible=_mark_visible,
-        )
+        insert_error: BaseException | None = None
+        try:
+            self._client.insert_many(
+                [batch for _, batch, _ in pending_entries],
+                max_workers=max_workers,
+                on_visible=_mark_visible,
+            )
+        except BaseException as exc:
+            insert_error = exc
+            raise
+        finally:
+            if visible_to_put:
+                try:
+                    self._put_manifests(visible_to_put)
+                except BaseException:
+                    if insert_error is None:
+                        raise
+                    logger.warning(
+                        "high_scale.batch_manifest_visibility_flush_failed",
+                        count=len(visible_to_put),
+                        exc_info=True,
+                    )
         return [results_by_idx[i] for i in range(len(batches))]
 
     @staticmethod
