@@ -195,7 +195,8 @@ def test_transport_row_count_sampling_exact_under_threshold_and_sampled_at_21m(
 
         exact_sink: Future[tuple[list[dict[str, Any]], int] | None] = Future()
         exact_res = get_transport_metrics(exact_svc, start_1h.isoformat(), end.isoformat(), pop_fact_sink=exact_sink)
-        assert not _parse_windows(exact_client.calls[0][0])
+        exact_tr_sql = next(s for s, _, _ in exact_client.calls if "AS proto_map" in s)
+        assert not _parse_windows(exact_tr_sql)
         assert exact_res.total_requests == 1_200_000
         assert exact_res.bandwidth_bytes == 120_000_000
         assert exact_res.approx_note is not None and "sampled at" not in exact_res.approx_note
@@ -218,7 +219,8 @@ def test_transport_row_count_sampling_exact_under_threshold_and_sampled_at_21m(
 
         dense_sink: Future[tuple[list[dict[str, Any]], int] | None] = Future()
         dense_res = get_transport_metrics(dense_svc, start_1h.isoformat(), end.isoformat(), pop_fact_sink=dense_sink)
-        dense_windows = _parse_windows(dense_client.calls[0][0])
+        dense_tr_sql = next(s for s, _, _ in dense_client.calls if "AS proto_map" in s)
+        dense_windows = _parse_windows(dense_tr_sql)
         assert dense_windows
         assert sum(b - a for a, b in dense_windows) == 180
         assert dense_res.approx is True
@@ -250,7 +252,7 @@ def test_transport_row_count_sampling_exact_under_threshold_and_sampled_at_21m(
         miss_1h_svc = make_ch_test_service(miss_1h_client, "svc-tr-miss-1h", b"secret")
         assert _hs_estimated_window_rows(miss_1h_client, miss_1h_svc.service_id, start_1h, end) is None
         miss_1h_res = get_transport_metrics(miss_1h_svc, start_1h.isoformat(), end.isoformat())
-        assert not _parse_windows(miss_1h_client.calls[0][0])
+        assert not _parse_windows(next(s for s, _, _ in miss_1h_client.calls if "AS proto_map" in s))
         assert miss_1h_res.total_requests == 500
 
         miss_24h_client = FakeRealCHClient(
@@ -263,7 +265,7 @@ def test_transport_row_count_sampling_exact_under_threshold_and_sampled_at_21m(
         )
         miss_24h_svc = make_ch_test_service(miss_24h_client, "svc-tr-miss-24h", b"secret")
         miss_24h_res = get_transport_metrics(miss_24h_svc, start_24h.isoformat(), end.isoformat())
-        assert _parse_windows(miss_24h_client.calls[0][0])
+        assert _parse_windows(next(s for s, _, _ in miss_24h_client.calls if "AS proto_map" in s))
         assert miss_24h_res.total_requests == 10_000
     finally:
         hs_dashboard._header_metrics_cache._cache.clear()
@@ -526,3 +528,276 @@ def test_network_quality_scatter_uses_pk_time_slices_not_line_ordinal() -> None:
     assert "line_ordinal" not in sc_fb[0] and "line_ordinal" not in sc_fb[1]
     assert "UNION ALL" in sc_fb[0] and "UNION ALL" not in sc_fb[1]
     assert "LIMIT 2000" in sc_fb[1]
+
+
+def test_hs_estimated_window_rows_queries_aggregates_for_dense_short_window() -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from backend.core.clickhouse.constants import request_aggregates_read_table
+
+    hs_network._window_rows_cache.clear()
+    hs_dashboard._header_metrics_cache._cache.clear()
+    end = datetime(2026, 12, 20, 12, 5, 10, tzinfo=UTC)
+    start_5m = datetime(2026, 12, 20, 12, 0, 15, tzinfo=UTC)
+    ten_days_ago = end - timedelta(days=10)
+    gate = threading.Event()
+    calls_lock = threading.Lock()
+    query_count = 0
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        nonlocal query_count
+        if "/* hs_network:window_rows */" in sql:
+            with calls_lock:
+                query_count += 1
+            gate.wait(timeout=1.0)
+            return [{"total_rows": "7000000"}]
+        return []
+
+    try:
+        client = FakeRealCHClient(_handler)
+        svc = make_ch_test_service(client, "svc-dense-win", b"secret")
+        _seed_header_cache(client, svc.service_id, total_rows=100_000_000, earliest=ten_days_ago, latest=end)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [
+                pool.submit(
+                    lambda: _hs_estimated_window_rows(client, svc.service_id, start_5m, end, query_aggregates=True)
+                )
+                for _ in range(4)
+            ]
+            gate.set()
+            results = [f.result(timeout=2.0) for f in futs]
+
+        assert results == [7_000_000.0] * 4
+        assert query_count == 1
+        win_sql, win_params, _ = client.calls[0]
+        assert f"FROM {request_aggregates_read_table()}" in win_sql
+        assert "dimension='cache'" in win_sql
+        assert "service_id={service_id:String}" in win_sql
+        assert "publication_state='visible'" in win_sql
+        assert "bucket_start >= {start:DateTime64(3)}" in win_sql
+        assert "bucket_start < {end:DateTime64(3)}" in win_sql
+        assert win_params["service_id"] == svc.service_id
+        assert win_params["start"] == datetime(2026, 12, 20, 12, 0, 0, tzinfo=UTC)
+        assert win_params["end"] == datetime(2026, 12, 20, 12, 6, 0, tzinfo=UTC)
+        assert hs_network._hs_effective_network_stride(client, svc.service_id, start_5m, end) == 5
+
+        # Different sub-minute bounds rounding to the same [12:00, 12:06) range hit the cache
+        est_cached = _hs_estimated_window_rows(
+            client,
+            svc.service_id,
+            datetime(2026, 12, 20, 12, 0, 45, tzinfo=UTC),
+            datetime(2026, 12, 20, 12, 5, 59, tzinfo=UTC),
+            query_aggregates=True,
+        )
+        assert est_cached == 7_000_000.0
+        assert len(client.calls) == 1
+
+        # Invalidation clears _window_rows_cache so the next call re-queries
+        hs_network._invalidate_network_caches(svc.service_id)
+        assert _hs_estimated_window_rows(client, svc.service_id, start_5m, end, query_aggregates=True) == 7_000_000.0
+        assert len(client.calls) == 2
+
+        # Default query_aggregates=False keeps pure cache heuristic without hitting ClickHouse
+        default_client = FakeRealCHClient(lambda _s, _p: [{"total_rows": 99_000_000}])
+        _seed_header_cache(
+            default_client, "svc-default-heuristic", total_rows=100_000_000, earliest=ten_days_ago, latest=end
+        )
+        assert _hs_estimated_window_rows(default_client, "svc-default-heuristic", start_5m, end) == pytest.approx(
+            100_000_000 * ((end - start_5m).total_seconds() / (end - ten_days_ago).total_seconds())
+        )
+        assert default_client.calls == []
+    finally:
+        gate.set()
+        hs_network._window_rows_cache.clear()
+        hs_dashboard._header_metrics_cache._cache.clear()
+
+
+def test_hs_estimated_window_rows_keeps_small_window_exact_and_falls_back() -> None:
+    hs_network._window_rows_cache.clear()
+    hs_dashboard._header_metrics_cache._cache.clear()
+    end = datetime(2026, 12, 20, 12, 5, 0, tzinfo=UTC)
+    start_5m = end - timedelta(minutes=5)
+    ten_days_ago = end - timedelta(days=10)
+
+    class _NonRealClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def execute(self, sql: str, _params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            self.calls.append(sql)
+            return [{"total_rows": 99_000_000}]
+
+    try:
+        # Small window <= _HS_EXACT_MAX_ROWS stays exact (stride == 1)
+        small_client = FakeRealCHClient(lambda _s, _p: [{"total_rows": 1_500_000}])
+        assert (
+            _hs_estimated_window_rows(small_client, "svc-small-win", start_5m, end, query_aggregates=True)
+            == 1_500_000.0
+        )
+        assert hs_network._hs_effective_network_stride(small_client, "svc-small-win", start_5m, end) == 1
+
+        # Explicit 0 row count is respected and cached instead of falling back to multi-day heuristic
+        zero_client = FakeRealCHClient(lambda _s, _p: [{"total_rows": 0}])
+        _seed_header_cache(zero_client, "svc-zero-win", total_rows=100_000_000, earliest=ten_days_ago, latest=end)
+        assert _hs_estimated_window_rows(zero_client, "svc-zero-win", start_5m, end, query_aggregates=True) == 0.0
+        assert _hs_estimated_window_rows(zero_client, "svc-zero-win", start_5m, end, query_aggregates=True) == 0.0
+        assert len(zero_client.calls) == 1
+
+        # Query error falls back to _header_metrics_cache and is not cached
+        fail_state = {"boom": True}
+
+        def _flaky_handler(_s: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+            if fail_state["boom"]:
+                raise RuntimeError("rollup timeout")
+            return [{"total_rows": 8_000_000}]
+
+        flaky_client = FakeRealCHClient(_flaky_handler)
+        _seed_header_cache(flaky_client, "svc-flaky-win", total_rows=100_000_000, earliest=ten_days_ago, latest=end)
+        fallback_est = _hs_estimated_window_rows(flaky_client, "svc-flaky-win", start_5m, end, query_aggregates=True)
+        assert fallback_est == pytest.approx(100_000_000 * (300 / 864_000))
+        fail_state["boom"] = False
+        assert (
+            _hs_estimated_window_rows(flaky_client, "svc-flaky-win", start_5m, end, query_aggregates=True)
+            == 8_000_000.0
+        )
+        assert len(flaky_client.calls) == 2
+
+        # Empty/null rows fall back cleanly to _header_metrics_cache and negative-cache to prevent fan-out storms
+        for label, bad_rows in (("empty", []), ("null", [{"total_rows": None}])):
+            bad_client = FakeRealCHClient(lambda _s, _p, r=bad_rows: r)
+            sid = f"svc-bad-{label}"
+            _seed_header_cache(bad_client, sid, total_rows=100_000_000, earliest=ten_days_ago, latest=end)
+            assert _hs_estimated_window_rows(bad_client, sid, start_5m, end, query_aggregates=True) == pytest.approx(
+                100_000_000 * (300 / 864_000)
+            )
+            assert _hs_estimated_window_rows(bad_client, sid, start_5m, end, query_aggregates=True) == pytest.approx(
+                100_000_000 * (300 / 864_000)
+            )
+            assert len(bad_client.calls) == 1
+
+        # Non-real ClickHouse client never runs the rollup query and uses _header_metrics_cache directly
+        non_real = _NonRealClient()
+        _seed_header_cache(non_real, "svc-nonreal", total_rows=100_000_000, earliest=ten_days_ago, latest=end)
+        assert _hs_estimated_window_rows(
+            non_real, "svc-nonreal", start_5m, end, query_aggregates=True
+        ) == pytest.approx(100_000_000 * (300 / 864_000))
+        assert non_real.calls == []
+    finally:
+        hs_network._window_rows_cache.clear()
+        hs_dashboard._header_metrics_cache._cache.clear()
+
+
+def test_dense_short_window_inside_multiday_dataset_samples_consistently_across_bundle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.models.analytics import NetworkBundleRequest
+
+    clear_network_caches()
+    hs_network._window_rows_cache.clear()
+    hs_network._pop_rollup_cache.clear()
+    hs_network._pop_fact_cache.clear()
+    hs_dashboard._header_metrics_cache._cache.clear()
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr(
+        "backend.config.active_log_field_ids",
+        lambda _cfg: ["tcp_rtt", "retrans", "ploss", "delivery_rate", "transport", "proto"],
+    )
+    monkeypatch.setattr("backend.config.is_edge_only", lambda _cfg: True)
+    end = datetime(2026, 12, 20, 12, 5, 0, tzinfo=UTC)
+    start_5m = end - timedelta(minutes=5)
+    ten_days_ago = end - timedelta(days=10)
+    b0 = int(start_5m.timestamp())
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_network:window_rows */" in sql:
+            return [{"total_rows": 7_000_000}]
+        if "AS throughput_bps" in sql:
+            return [
+                {
+                    "is_whole": 0,
+                    "asn": 7922,
+                    "bucket_ts": b0,
+                    "reqs": 100,
+                    "throughput_bps": 1_000_000.0,
+                    "rtt_avg_us": 20_000.0,
+                    "rtt_quants": [10_000.0, 20_000.0, 30_000.0, 40_000.0],
+                    "rtt_baseline_us": 10_000.0,
+                    "rtt_congestion_us": 10_000.0,
+                    "avg_ploss": 0.0,
+                    "rtt_jitter_us": 500.0,
+                    "error_pct": 0.0,
+                    "speed_map": {"broadband": 100},
+                }
+            ]
+        if "AS lat" in sql and "AS rtt_quants" in sql:
+            return [
+                {
+                    "is_metro": 0,
+                    "country": "US",
+                    "city": "San Jose",
+                    "region": "CA",
+                    "metro": "",
+                    "bucket_ts": b0,
+                    "lat": "37.33",
+                    "lon": "-121.89",
+                    "rtt_quants": [10_000.0, 20_000.0],
+                    "avg_ploss": 0.0,
+                    "error_pct": 0.0,
+                    "reqs": 50,
+                }
+            ]
+        if "FROM network_minute_dimensions" in sql:
+            return [
+                {"dimension": "country", "label": "US", "rtt_ms": 20.0, "reqs": 1000},
+                {"dimension": "asn", "label": "7922", "rtt_ms": 20.0, "reqs": 1000},
+                {"dimension": "pop", "label": "SJC", "rtt_ms": 18.0, "reqs": 1000, "pop_reqs": 500, "pop_errors": 0},
+            ]
+        if "'region' AS dimension" in sql:
+            return [{"dimension": "region", "label": "CA", "rtt_ms": 18.0, "reqs": 250}]
+        if "AS cache_state" in sql:
+            return [{"rtt_ms": 15.0, "ttfb_ms": 30.0, "cache_state": "HIT"}] * 60
+        if "AS proto_map" in sql:
+            return _transport_row(
+                total_reqs=100,
+                total_bytes=10_000,
+                proto_map={"HTTP/2": 100},
+                pop_reqs_map={"SJC": 100},
+            )
+        return []
+
+    try:
+        client = FakeRealCHClient(_handler)
+        svc = make_ch_test_service(client, "svc-dense-bundle-5m", b"secret")
+        _seed_header_cache(client, svc.service_id, total_rows=100_000_000, earliest=ten_days_ago, latest=end)
+        resp = hs_network.network_bundle(
+            svc,
+            NetworkBundleRequest(bucket_seconds=300, top_n=10),
+            start_5m.isoformat(),
+            end.isoformat(),
+        )
+        win_calls = [s for s, _, _ in client.calls if "/* hs_network:window_rows */" in s]
+        assert len(win_calls) == 1
+        hm_sql = next(s for s, _, _ in client.calls if "AS throughput_bps" in s)
+        map_sql = next(s for s, _, _ in client.calls if "AS lat" in s and "AS rtt_quants" in s)
+        tr_sql = next(s for s, _, _ in client.calls if "AS proto_map" in s)
+        reg_sql = next(s for s, _, _ in client.calls if "'region' AS dimension" in s)
+        for label, sql in (("heatmap", hm_sql), ("map", map_sql), ("transport", tr_sql), ("region", reg_sql)):
+            windows = _parse_windows(sql)
+            assert windows and sum(b - a for a, b in windows) == 60, f"{label} did not sample 60/300s"
+        assert "toUInt64(count() * 5) AS reqs" in reg_sql
+        assert resp.health is not None and resp.health.heatmap[0].total_reqs == 500
+        assert resp.health.map_buckets[0].cities[0].reqs == 250
+        assert resp.health.approx_note is not None and "sampled at 1/5" in resp.health.approx_note
+        assert resp.health.shielding_analysis is not None and resp.health.shielding_analysis.edge_only is True
+        assert resp.transport is not None and resp.transport.total_requests == 500
+        assert resp.transport.approx_note is not None and "sampled at 1/5" in resp.transport.approx_note
+        assert resp.quality is not None and resp.quality.by_region[0].reqs == 250
+        assert not any("SELECT count() AS n" in s for s, _, _ in client.calls)
+    finally:
+        hs_dashboard._header_metrics_cache._cache.clear()
+        hs_network._window_rows_cache.clear()
+        hs_network._pop_rollup_cache.clear()
+        hs_network._pop_fact_cache.clear()
+        clear_network_caches()

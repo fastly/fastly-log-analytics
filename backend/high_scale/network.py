@@ -74,6 +74,9 @@ _pop_fact_cache: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=60.0
 CacheRegistry.register("high_scale.network.pop_fact", _pop_fact_cache)
 _SHIELD_ACTIVE_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=600)
 CacheRegistry.register("high_scale.network._SHIELD_ACTIVE_CACHE", _SHIELD_ACTIVE_CACHE)
+_window_rows_cache: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=30.0)
+CacheRegistry.register("high_scale.network.window_rows", _window_rows_cache)
+_WINDOW_ROWS_MISS: object = object()
 
 
 def _invalidate_network_caches(_service_id: str) -> int:
@@ -83,12 +86,14 @@ def _invalidate_network_caches(_service_id: str) -> int:
         + len(_pop_rollup_cache)
         + len(_pop_fact_cache)
         + len(_SHIELD_ACTIVE_CACHE)
+        + len(_window_rows_cache)
     )
     _network_model_cache.clear()
     _network_json_cache.clear()
     _pop_rollup_cache.clear()
     _pop_fact_cache.clear()
     _SHIELD_ACTIVE_CACHE.clear()
+    _window_rows_cache.clear()
     return n
 
 
@@ -235,14 +240,82 @@ def _network_row_count_stride(est_window_rows: float, *, max_rows: int = _HS_EXA
     return _NETWORK_ROW_SAMPLE_TIERS[-1]
 
 
+def _hs_window_rows_from_aggregates(
+    client: Any,
+    service_id: str,
+    start: datetime,
+    end: datetime,
+) -> float | None:
+    start_utc, end_utc = ensure_utc(start), ensure_utc(end)
+    start_min = start_utc.replace(second=0, microsecond=0)
+    end_floor = end_utc.replace(second=0, microsecond=0)
+    end_min = end_floor if end_floor == end_utc else end_floor + timedelta(minutes=1)
+    if start_min >= end_min:
+        return None
+    agg_table = request_aggregates_read_table()
+    cache_key = (
+        service_id,
+        client_cache_token(client),
+        agg_table,
+        normalize_cache_bound(start_min),
+        normalize_cache_bound(end_min),
+    )
+    cached = _window_rows_cache.get(cache_key)
+    if cached is _WINDOW_ROWS_MISS:
+        return None
+    if cached is not None:
+        return float(cached)
+
+    def _fetch() -> float | None:
+        inner = _window_rows_cache.get(cache_key)
+        if inner is _WINDOW_ROWS_MISS:
+            return None
+        if inner is not None:
+            return float(inner)
+        try:
+            agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
+            sql = (
+                "/* hs_network:window_rows */ "
+                "SELECT sum(request_count) AS total_rows "
+                f"FROM {agg_table} "
+                "WHERE service_id={service_id:String} "
+                "AND dimension='cache' "
+                "AND bucket_start >= {start:DateTime64(3)} "
+                "AND bucket_start < {end:DateTime64(3)} "
+                f"AND {agg_fence}"
+            )
+            rows = client.execute(sql, {"service_id": service_id, "start": start_min, "end": end_min})
+            if not rows or "total_rows" not in rows[0]:
+                _window_rows_cache[cache_key] = _WINDOW_ROWS_MISS
+                return None
+            raw_total = rows[0]["total_rows"]
+            if raw_total is None or isinstance(raw_total, bool):
+                _window_rows_cache[cache_key] = _WINDOW_ROWS_MISS
+                return None
+            total = max(0.0, float(int(raw_total)))
+            _window_rows_cache[cache_key] = total
+            return total
+        except Exception:
+            return None
+
+    fetched, _ = coalesce(f"hs_net_win_rows:{cache_key}", _fetch)
+    return None if fetched is None else float(fetched)
+
+
 def _hs_estimated_window_rows(
     client: Any,
     service_id: str,
     start: datetime | None,
     end: datetime | None,
+    *,
+    query_aggregates: bool = False,
 ) -> float | None:
     if start is None or end is None:
         return None
+    if query_aggregates and service_id and is_real_clickhouse_client(client):
+        rollup_rows = _hs_window_rows_from_aggregates(client, service_id, start, end)
+        if rollup_rows is not None:
+            return rollup_rows
     try:
         from backend.high_scale.dashboard import _header_metrics_cache
 
@@ -274,7 +347,9 @@ def _hs_effective_network_stride(
 ) -> int:
     span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
     stride = _network_sample_stride(span_s) if (not respect_pytest or not os.getenv("PYTEST_CURRENT_TEST")) else 1
-    est_rows = _hs_estimated_window_rows(client, service_id, start, end)
+    if stride >= _NETWORK_ROW_SAMPLE_TIERS[-1] and span_s > 86400.0:
+        return stride
+    est_rows = _hs_estimated_window_rows(client, service_id, start, end, query_aggregates=True)
     if est_rows is not None:
         row_stride = _network_row_count_stride(est_rows)
         if row_stride > 1:
@@ -294,10 +369,11 @@ def _hs_window_small_enough_for_exact(
     *,
     max_rows: int = _HS_EXACT_MAX_ROWS,
     max_span_s: float = 86400.0,
+    query_aggregates: bool = True,
 ) -> bool:
     if start is None or end is None or (end - start).total_seconds() > max_span_s:
         return False
-    est_rows = _hs_estimated_window_rows(client, service_id, start, end)
+    est_rows = _hs_estimated_window_rows(client, service_id, start, end, query_aggregates=query_aggregates)
     return est_rows is not None and est_rows <= max_rows
 
 
@@ -688,6 +764,7 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                     end,
                     max_rows=5_000_000,
                     max_span_s=31 * 86400.0,
+                    query_aggregates=False,
                 )
             ):
                 candidate_stride = min(50, _network_sample_stride(sh_span_s))

@@ -128,7 +128,7 @@ def test_pop_health_quality_transport_and_shielding_use_granule_skipping_and_fas
     )
     pop_svc = HighScaleService(service_id="svc-pop", client=pop_client, cursor_secret=b"s", request_watermark=None)
     pop_res = get_pop_health(pop_svc, start_24h, end)
-    pop_sql = pop_client.calls[0][0]
+    pop_sql = next(s for s, _, _ in pop_client.calls if "FROM request_facts" in s)
     assert "event_timestamp >= toDateTime(" in pop_sql
     assert "% 20 = 0" not in pop_sql
     assert "line_ordinal % 20" not in pop_sql
@@ -182,9 +182,10 @@ def test_pop_health_quality_transport_and_shielding_use_granule_skipping_and_fas
     )
     tr_svc = HighScaleService(service_id="svc-tr", client=tr_client, cursor_secret=b"s", request_watermark=None)
     get_transport_metrics(tr_svc, start_24h.isoformat(), end.isoformat(), {})
-    assert "event_timestamp >= toDateTime(" in tr_client.calls[0][0]
-    assert "% 20 = 0" not in tr_client.calls[0][0]
-    assert "line_ordinal % 20" not in tr_client.calls[0][0]
+    tr_sql = next(s for s, _, _ in tr_client.calls if "AS proto_map" in s)
+    assert "event_timestamp >= toDateTime(" in tr_sql
+    assert "% 20 = 0" not in tr_sql
+    assert "line_ordinal % 20" not in tr_sql
 
     sh_client = _RecordingCHClient(
         lambda sql, _p: (
