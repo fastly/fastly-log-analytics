@@ -1830,7 +1830,7 @@ fn omitted_provision_fields_match_catalog_all_groups_without_cookie_session() {
     let insights = catalog["insights"]
         .as_array()
         .expect("catalog should include insights array");
-    assert_eq!(insights.len(), 51);
+    assert_eq!(insights.len(), 54);
     assert!(insights.iter().any(|insight| {
         insight["id"] == "error_spikes"
             && insight["title"] == "Error Spikes"

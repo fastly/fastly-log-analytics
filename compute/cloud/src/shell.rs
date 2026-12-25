@@ -1603,7 +1603,12 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         response
                     }
                     _ => {
-                        let response = api_json(api::extents(self.runtime, &service, started));
+                        let response = api_json(api::extents_with_fresh(
+                            self.runtime,
+                            &service,
+                            started,
+                            is_fresh_query(request),
+                        ));
                         if response.status == 200 {
                             if is_fresh_query(request) {
                                 response.header("cache-control", "private, no-store")
@@ -1711,7 +1716,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     }
                 }
                 let payload = match path {
-                    "/api/sync-status" => self.sync_status(),
+                    "/api/sync-status" => self.sync_status(fresh),
                     _ => self.cron_runs(),
                 };
                 if let (Some(key), Some(sid)) = (&cache_key, &sid) {
@@ -1953,7 +1958,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 }
             }
         }
-        let payload = self.header_badge();
+        let payload = self.header_badge(fresh);
         let body = payload.to_string().into_bytes();
         if let (Some(key), Some(sid)) = (&cache_key, &sid) {
             let surrogate = crate::admin::status_surrogate(sid);
@@ -1968,11 +1973,17 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         (body, false)
     }
 
-    fn header_badge(&self) -> Value {
+    fn header_badge(&self, fresh: bool) -> Value {
         let service = crate::admin::active_service(self.runtime).ok().flatten();
         let configured = service.is_some();
         let extents = service.as_ref().and_then(|service| {
-            crate::ingest::api::extents(self.runtime, service, std::time::Instant::now()).ok()
+            crate::ingest::api::extents_with_fresh(
+                self.runtime,
+                service,
+                std::time::Instant::now(),
+                fresh,
+            )
+            .ok()
         });
         let snapshot = crate::admin::header_badge_snapshot(self.runtime, service.as_ref());
         let (last_tick_at, _) = crate::admin::tick_timestamps_for(self.runtime, snapshot.last_tick);
@@ -2039,7 +2050,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         })
     }
 
-    fn sync_status(&self) -> Value {
+    fn sync_status(&self, fresh: bool) -> Value {
         let (configured, rum_enabled, ngwaf_workspace_id, storage_mode, extents) =
             match crate::admin::active_service(self.runtime) {
                 Ok(Some(service)) => (
@@ -2053,8 +2064,13 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                             "cloud"
                         },
                     ),
-                    crate::ingest::api::extents(self.runtime, &service, std::time::Instant::now())
-                        .ok(),
+                    crate::ingest::api::extents_with_fresh(
+                        self.runtime,
+                        &service,
+                        std::time::Instant::now(),
+                        fresh,
+                    )
+                    .ok(),
                 ),
                 _ => (false, false, None, None, None),
             };

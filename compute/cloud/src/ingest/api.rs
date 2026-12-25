@@ -2052,9 +2052,19 @@ pub fn file<R: Runtime>(
 }
 
 /// Extents and row totals belong to the same committed epoch as file discovery.
-pub fn extents<R: Runtime>(runtime: &R, service: &Service, _started: Instant) -> Api {
+pub fn extents<R: Runtime>(runtime: &R, service: &Service, started: Instant) -> Api {
+    extents_with_fresh(runtime, service, started, false)
+}
+
+/// Like [`extents`], but skips Core Cache lookup when `fresh` is true while still refreshing it.
+pub fn extents_with_fresh<R: Runtime>(
+    runtime: &R,
+    service: &Service,
+    _started: Instant,
+    fresh: bool,
+) -> Api {
     let cache_key = crate::admin::status_cache_key("log-extents", &service.service_id);
-    if cache_ops_remaining(runtime) > 2 {
+    if !fresh && cache_ops_remaining(runtime) > 2 {
         if let Ok(Some((body, _))) = runtime.core_cache_lookup(&cache_key) {
             if let Ok(cached) = serde_json::from_slice::<Value>(&body) {
                 return Ok(cached);

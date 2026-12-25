@@ -104,6 +104,7 @@ fn cron_schedule_projects_due_jobs_without_claiming_or_fabricating_stage_history
         .adapter
         .cas("cron:state", Some(&old.generation), &state)
         .unwrap());
+    CALLS.with(|c| c.set(0));
     let snapshot = admin::cron_audit_snapshot(&platform);
     let compact = snapshot
         .schedules
@@ -125,6 +126,7 @@ fn cron_schedule_projects_due_jobs_without_claiming_or_fabricating_stage_history
         .adapter
         .cas("cron:state", Some(&old.generation), &state)
         .unwrap());
+    CALLS.with(|c| c.set(0));
     let snapshot = admin::cron_audit_snapshot(&platform);
     let compact = snapshot
         .schedules
@@ -161,6 +163,7 @@ fn cron_schedule_raw_delete_execution_rejects_unscoped_state_and_exports_only_kn
                 &value
             )
             .unwrap());
+        CALLS.with(|c| c.set(0));
         let snapshot = admin::cron_audit_snapshot(&platform);
         let row = snapshot
             .schedules
