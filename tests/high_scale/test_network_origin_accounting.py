@@ -627,14 +627,21 @@ def test_origin_aggregates_batches_dimensions_into_single_scan_and_exact_caches(
     assert calls_before == 4
     for suffix in ("10.100", "45.900", "45.900"):
         origin_aggregates(svc, req, f"2026-11-24T10:57:{suffix}Z", "2026-11-25T10:57:00Z", sections={"summary"})
-    assert len(client.calls) == calls_before + 2
-    assert all("origin:facts_summary" in sql for sql, _ in client.calls[calls_before:])
+    partial_calls = client.calls[calls_before:]
+    assert len(partial_calls) == 5
+    summary_calls = [(sql, p) for sql, p in partial_calls if "origin:summary" in sql]
+    assert len(summary_calls) == 2
+    assert all("origin_minute_summary" in sql and "edge_0_s" in p for sql, p in summary_calls)
+    assert not any("origin:facts_summary" in sql for sql, _ in partial_calls)
+    leg_calls = [(sql, p) for sql, p in partial_calls if "origin:legacy_requests" in sql]
+    assert len(leg_calls) == 2
+    assert all("lr_0_s" in p and "lr_1_s" in p for _, p in leg_calls)
     invalidate_service_cache("svc-orig-ch", scope="ingest")
     origin_aggregates(svc, req, "2026-11-24T10:57:45.900Z", "2026-11-25T10:57:00Z", sections={"summary"})
-    assert len(client.calls) == calls_before + 2
+    assert len(client.calls) == calls_before + 5
     invalidate_service_cache("svc-orig-ch", scope="all")
     origin_aggregates(svc, req, "2026-11-24T10:57:45.900Z", "2026-11-25T10:57:00Z", sections={"summary"})
-    assert len(client.calls) == calls_before + 3
+    assert len(client.calls) == calls_before + 8
 
 
 @pytest.mark.no_postgres

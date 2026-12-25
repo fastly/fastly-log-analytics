@@ -2010,6 +2010,7 @@ def _dashboard_aggregates(
                             )  # type: ignore[assignment]
                         if (
                             not raw_entries
+                            and backing_key not in responses
                             and is_real_ch
                             and not hasattr(service.client, "responses")
                             and start is not None
@@ -2236,6 +2237,67 @@ def bundle(
     }
 
 
+def _append_field_value_search_clause(
+    *,
+    key: str,
+    search: str,
+    sql_col: str,
+    clauses: list[str],
+    params: dict[str, Any],
+    service_id: str,
+    limit: int,
+    matched_asns: set[int] | None = None,
+) -> tuple[int, set[int] | None]:
+    query_limit = limit
+    asn_matched = matched_asns
+    if not search:
+        return query_limit, asn_matched
+    if key == "asn":
+        if asn_matched is None:
+            asn_matched = search_matching_asn_ints(service_id, search)
+        if len(asn_matched) <= 2000:
+            params["search_pat"] = f"%{search}%"
+            if asn_matched:
+                params["matched_asn_strs"] = json.dumps(sorted(str(a) for a in asn_matched))
+                clauses.append(
+                    f"({sql_col} ILIKE {{search_pat:String}} "
+                    f"OR concat('AS', {sql_col}) ILIKE {{search_pat:String}} "
+                    f"OR {sql_col} IN JSONExtract({{matched_asn_strs:String}}, 'Array(String)'))"
+                )
+            else:
+                clauses.append(
+                    f"({sql_col} ILIKE {{search_pat:String}} OR concat('AS', {sql_col}) ILIKE {{search_pat:String}})"
+                )
+        else:
+            query_limit = 10000
+    elif key == "country":
+        params["search_pat"] = f"%{search}%"
+        matched_country_list = _matching_country_codes(search)
+        if matched_country_list:
+            params["matched_countries"] = json.dumps(matched_country_list)
+            clauses.append(
+                f"({sql_col} ILIKE {{search_pat:String}} "
+                f"OR upper({sql_col}) IN JSONExtract({{matched_countries:String}}, 'Array(String)'))"
+            )
+        else:
+            clauses.append(f"{sql_col} ILIKE {{search_pat:String}}")
+    elif key == "pop":
+        params["search_pat"] = f"%{search}%"
+        matched_pop_list = _matching_pop_codes(search)
+        if matched_pop_list:
+            params["matched_pops"] = json.dumps(matched_pop_list)
+            clauses.append(
+                f"({sql_col} ILIKE {{search_pat:String}} "
+                f"OR upper({sql_col}) IN JSONExtract({{matched_pops:String}}, 'Array(String)'))"
+            )
+        else:
+            clauses.append(f"{sql_col} ILIKE {{search_pat:String}}")
+    else:
+        params["search_pat"] = f"%{search}%"
+        clauses.append(f"{sql_col} ILIKE {{search_pat:String}}")
+    return query_limit, asn_matched
+
+
 def field_values(
     service: HighScaleService, req: FieldValuesRequest, start_time: str | None, end_time: str | None
 ) -> FieldValuesResponse:
@@ -2294,55 +2356,125 @@ def field_values(
     if (
         not filter_clauses
         and key in _FIELD_DIMENSIONS
-        and not partial_minutes
         and getattr(service, "request_watermark", None) is not None
         and (not needle or label_rollup_search)
     ):
-        req_watermark = service.watermark_for("request")
-        agg_dim = _FIELD_DIMENSIONS[key]
-        agg_limit = limit if not needle else (10000 if key == "asn" else 1000)
-        agg = _aggregate(
-            service,
-            start_time=start_time,
-            end_time=end_time,
-            dimension=agg_dim,
-            watermark=req_watermark,
-            limit=agg_limit,
-        )
-        raw_top = agg.top_values
-        if key in _VIRTUAL_CSV_COLUMNS and not raw_top:
-            sig_agg = _aggregate(
-                service,
-                start_time=start_time,
-                end_time=end_time,
-                dimension=_VIRTUAL_CSV_COLUMNS[key],
-                watermark=req_watermark,
-                limit=agg_limit,
+        split_partial = False
+        edge_slices: list[tuple[datetime, datetime]] = []
+        agg_start_time = start_time
+        agg_end_time = end_time
+        if partial_minutes and start is not None and end is not None:
+            int_start, int_end, edge_slices = _partial_minute_slices(start, end)
+            if int_start < int_end and edge_slices:
+                split_partial = True
+                agg_start_time = int_start.isoformat()
+                agg_end_time = int_end.isoformat()
+        if not partial_minutes or split_partial:
+            req_watermark = service.watermark_for("request")
+            agg_dim = _FIELD_DIMENSIONS[key]
+            base_limit = limit if not needle else (10000 if key == "asn" else 1000)
+            agg_limit = (
+                max(base_limit, _EXPANDED_AGG_LIMITS.get(key, 250)) if (split_partial and not needle) else base_limit
             )
-            raw_top, _ = _waf_sig_ind_from_raw_rows(sig_agg.top_values, key)  # type: ignore[assignment]
-        vals, _ = _shape_card_aggregate(key, raw_top, agg.request_count, limit=agg_limit)
-        if needle:
+            matched_asns = (
+                search_matching_asn_ints(service.service_id, req.search) if (needle and key == "asn") else None
+            )
+
+            def _fetch_interior() -> tuple[Iterable[tuple[Any, Any]], int]:
+                agg = _aggregate(
+                    service,
+                    start_time=agg_start_time,
+                    end_time=agg_end_time,
+                    dimension=agg_dim,
+                    watermark=req_watermark,
+                    limit=agg_limit,
+                )
+                top: Iterable[tuple[Any, Any]] = agg.top_values
+                if key in _VIRTUAL_CSV_COLUMNS and not top:
+                    sig_agg = _aggregate(
+                        service,
+                        start_time=agg_start_time,
+                        end_time=agg_end_time,
+                        dimension=_VIRTUAL_CSV_COLUMNS[key],
+                        watermark=req_watermark,
+                        limit=agg_limit,
+                    )
+                    top, _ = _waf_sig_ind_from_raw_rows(sig_agg.top_values, key)
+                return top, agg.request_count
+
+            if split_partial:
+                edge_params: dict[str, Any] = {"service_id": service.service_id, "limit": agg_limit}
+                edge_time_sql = _edge_time_clause(edge_slices, edge_params)
+
+                def _fetch_edge() -> list[tuple[Any, int]]:
+                    if key in _VIRTUAL_CSV_COLUMNS:
+                        raw_csv_col = _VIRTUAL_CSV_COLUMNS[key]
+                        edge_clauses = [
+                            *visible_fact_clauses("request"),
+                            edge_time_sql,
+                            f"custom_fields['{raw_csv_col}'] != ''",
+                            "trimBoth(sig) != ''",
+                        ]
+                        rows = service.client.execute(
+                            f"SELECT trimBoth(sig) AS v, count() AS c FROM request_facts "
+                            f"ARRAY JOIN splitByChar(',', custom_fields['{raw_csv_col}']) AS sig "
+                            f"WHERE {' AND '.join(edge_clauses)} GROUP BY v ORDER BY c DESC, v ASC LIMIT {{limit:UInt32}}",
+                            edge_params,
+                        )
+                        return [(r["v"], int(r["c"])) for r in rows]
+                    edge_col = _column(key, edge_params, "target_field")
+                    edge_clauses = [*visible_fact_clauses("request"), edge_time_sql, f"{edge_col} != ''"]
+                    edge_query_limit, _ = _append_field_value_search_clause(
+                        key=key,
+                        search=req.search,
+                        sql_col=edge_col,
+                        clauses=edge_clauses,
+                        params=edge_params,
+                        service_id=service.service_id,
+                        limit=agg_limit,
+                        matched_asns=matched_asns,
+                    )
+                    edge_params["limit"] = edge_query_limit
+                    rows = service.client.execute(
+                        f"SELECT {edge_col} AS v, count() AS c FROM request_facts "
+                        f"WHERE {' AND '.join(edge_clauses)} GROUP BY v ORDER BY c DESC LIMIT {{limit:UInt32}}",
+                        edge_params,
+                    )
+                    return [(r["v"], int(r["c"])) for r in rows]
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    int_fut = pool.submit(contextvars.copy_context().run, _fetch_interior)
+                    edge_fut = pool.submit(contextvars.copy_context().run, _fetch_edge)
+                    raw_top, agg_count = int_fut.result()
+                    edge_top = edge_fut.result()
+                raw_top = _merge_count_entries(raw_top, edge_top)
+            else:
+                raw_top, agg_count = _fetch_interior()
+            vals, _ = _shape_card_aggregate(key, raw_top, agg_count, limit=agg_limit)
+            if needle:
+                if key == "asn":
+                    vals = [row for row in vals if _matches_asn_search(row, matched_asns or set(), needle)][:limit]
+                elif key == "country":
+                    matched_countries = set(_matching_country_codes(req.search))
+                    vals = [
+                        row
+                        for row in vals
+                        if needle in str(row.get("value", "")).lower()
+                        or str(row.get("value", "")).upper() in matched_countries
+                    ][:limit]
+                elif key == "pop":
+                    matched_pops = set(_matching_pop_codes(req.search))
+                    vals = [
+                        row
+                        for row in vals
+                        if needle in str(row.get("value", "")).lower()
+                        or str(row.get("value", "")).upper() in matched_pops
+                    ][:limit]
+            else:
+                vals = vals[:limit]
             if key == "asn":
-                matched_asns = search_matching_asn_ints(service.service_id, req.search)
-                vals = [row for row in vals if _matches_asn_search(row, matched_asns, needle)][:limit]
-            elif key == "country":
-                matched_countries = set(_matching_country_codes(req.search))
-                vals = [
-                    row
-                    for row in vals
-                    if needle in str(row.get("value", "")).lower()
-                    or str(row.get("value", "")).upper() in matched_countries
-                ][:limit]
-            elif key == "pop":
-                matched_pops = set(_matching_pop_codes(req.search))
-                vals = [
-                    row
-                    for row in vals
-                    if needle in str(row.get("value", "")).lower() or str(row.get("value", "")).upper() in matched_pops
-                ][:limit]
-        if key == "asn":
-            _enrich_asn_card_entries(vals, service.service_id)
-        return FieldValuesResponse.with_telemetry(values=[FieldTopEntry(**v) for v in vals], field=req.field)
+                _enrich_asn_card_entries(vals, service.service_id)
+            return FieldValuesResponse.with_telemetry(values=[FieldTopEntry(**v) for v in vals], field=req.field)
 
     params: dict[str, Any] = {"service_id": service.service_id, "limit": limit, **filter_params}
     if key in _VIRTUAL_CSV_COLUMNS:
@@ -2384,51 +2516,15 @@ def field_values(
         clauses.append("event_timestamp < {end_upper:DateTime64(3)}")
         params["end_upper"] = end
 
-    query_limit = limit
-    asn_matched: set[int] | None = None
-    if req.search:
-        if key == "asn":
-            asn_matched = search_matching_asn_ints(service.service_id, req.search)
-            if len(asn_matched) <= 2000:
-                params["search_pat"] = f"%{req.search}%"
-                if asn_matched:
-                    params["matched_asn_strs"] = json.dumps(sorted(str(a) for a in asn_matched))
-                    clauses.append(
-                        f"({sql_col} ILIKE {{search_pat:String}} "
-                        f"OR concat('AS', {sql_col}) ILIKE {{search_pat:String}} "
-                        f"OR {sql_col} IN JSONExtract({{matched_asn_strs:String}}, 'Array(String)'))"
-                    )
-                else:
-                    clauses.append(
-                        f"({sql_col} ILIKE {{search_pat:String}} OR concat('AS', {sql_col}) ILIKE {{search_pat:String}})"
-                    )
-            else:
-                query_limit = 10000
-        elif key == "country":
-            params["search_pat"] = f"%{req.search}%"
-            matched_country_list = _matching_country_codes(req.search)
-            if matched_country_list:
-                params["matched_countries"] = json.dumps(matched_country_list)
-                clauses.append(
-                    f"({sql_col} ILIKE {{search_pat:String}} "
-                    f"OR upper({sql_col}) IN JSONExtract({{matched_countries:String}}, 'Array(String)'))"
-                )
-            else:
-                clauses.append(f"{sql_col} ILIKE {{search_pat:String}}")
-        elif key == "pop":
-            params["search_pat"] = f"%{req.search}%"
-            matched_pop_list = _matching_pop_codes(req.search)
-            if matched_pop_list:
-                params["matched_pops"] = json.dumps(matched_pop_list)
-                clauses.append(
-                    f"({sql_col} ILIKE {{search_pat:String}} "
-                    f"OR upper({sql_col}) IN JSONExtract({{matched_pops:String}}, 'Array(String)'))"
-                )
-            else:
-                clauses.append(f"{sql_col} ILIKE {{search_pat:String}}")
-        else:
-            params["search_pat"] = f"%{req.search}%"
-            clauses.append(f"{sql_col} ILIKE {{search_pat:String}}")
+    query_limit, asn_matched = _append_field_value_search_clause(
+        key=key,
+        search=req.search,
+        sql_col=sql_col,
+        clauses=clauses,
+        params=params,
+        service_id=service.service_id,
+        limit=limit,
+    )
 
     params["limit"] = query_limit
     where_clause = " AND ".join(clauses)

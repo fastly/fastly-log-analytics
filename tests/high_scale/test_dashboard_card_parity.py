@@ -1516,3 +1516,144 @@ def test_bundle_partial_minute_reuses_ua_sink_and_filtered_path_seeds_sink(
         ua_rows_sink=sink,
     )
     assert sink.done() and sink.result() == [(crawler, 12)]
+
+
+def test_unfiltered_virtual_csv_skips_fact_fallback_when_backing_key_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale import dashboard as hs_dashboard
+
+    hs_dashboard._dashboard_memo.cache.clear()
+    hs_dashboard._dashboard_memo._telemetry_cache.clear()
+    calls: list[str] = []
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        calls.append(sql)
+        if "custom_fields['waf_sig']" in sql:
+            return [{"sig": "SQLI, XSS", "cnt": 3}]
+        return []
+
+    client = FakeRealCHClient(_handler, pending=_PENDING_SNAPSHOTS["empty"])
+    svc = HighScaleService("svc-waf-skip", client, b"secret", _watermark())
+
+    # Backing key present in responses with empty top_values means zero signals; skip request_facts fallback.
+    monkeypatch.setattr(
+        "backend.high_scale.dashboard.query_clickhouse_aggregates_batch",
+        lambda *_args, **_kwargs: {
+            "cache": SimpleNamespace(top_values=(("HIT", 10),), request_count=10),
+            "waf_sig_ind": SimpleNamespace(top_values=(), request_count=0),
+            "waf_sig": SimpleNamespace(top_values=(), request_count=0),
+        },
+    )
+    resp_empty = aggregates(
+        svc,
+        AggregatesRequest(fields=["waf_sig_ind"], include_time_series=False, include_map_data=False),
+        _START,
+        _END,
+    )
+    assert resp_empty.data["waf_sig_ind"].top == []
+    assert resp_empty.data["waf_sig_ind"].total == 0
+    assert not any("FROM request_facts" in sql for sql in calls)
+
+    # Backing key absent from responses keeps the raw request_facts fallback.
+    hs_dashboard._dashboard_memo.cache.clear()
+    monkeypatch.setattr(
+        "backend.high_scale.dashboard._aggregates_batch",
+        lambda *_args, **_kwargs: {
+            "cache": SimpleNamespace(top_values=(("HIT", 10),), request_count=10),
+            "waf_sig_ind": SimpleNamespace(top_values=(), request_count=0),
+        },
+    )
+    resp_fb = aggregates(
+        svc,
+        AggregatesRequest(fields=["waf_sig_ind"], include_time_series=False, include_map_data=False),
+        _START,
+        _END,
+    )
+    assert any("FROM request_facts" in sql for sql in calls)
+    assert Counter((e.value, e.count) for e in resp_fb.data["waf_sig_ind"].top) == Counter({("SQLI", 3), ("XSS", 3)})
+
+
+def test_field_values_partial_minute_splits_rollup_and_edge_facts(monkeypatch: pytest.MonkeyPatch) -> None:
+    p_start = "2026-09-14T00:00:15+00:00"
+    p_end = "2026-09-14T02:00:45+00:00"
+    seen: list[tuple[str, dict[str, Any]]] = []
+
+    def _handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        seen.append((sql, dict(params)))
+        if "FROM request_aggregates" in sql:
+            assert params["start"] == datetime(2026, 9, 14, 0, 1, tzinfo=UTC)
+            assert params["end"] == datetime(2026, 9, 14, 2, 0, tzinfo=UTC)
+            dim = params.get("dimension")
+            if "AS total_count" in sql:
+                return [{"total_count": 300}]
+            if dim == "url":
+                return [
+                    {"value": "/a", "aggregate_count": 50},
+                    {"value": "/b", "aggregate_count": 30},
+                    {"value": "/c", "aggregate_count": 10},
+                ]
+            if dim == "asn":
+                return [
+                    {"value": "15169", "aggregate_count": 40},
+                    {"value": "7922", "aggregate_count": 20},
+                ]
+            if dim == "waf_sig_ind":
+                return [{"value": "SQLI", "aggregate_count": 5}]
+        if "FROM request_facts" in sql and "edge_0_s" in params:
+            assert params["edge_0_s"] == datetime(2026, 9, 14, 0, 0, 15, tzinfo=UTC)
+            assert params["edge_0_e"] == datetime(2026, 9, 14, 0, 1, 0, tzinfo=UTC)
+            assert params["edge_1_s"] == datetime(2026, 9, 14, 2, 0, 0, tzinfo=UTC)
+            assert params["edge_1_e"] == datetime(2026, 9, 14, 2, 0, 45, tzinfo=UTC)
+            if "splitByChar(',', custom_fields['waf_sig'])" in sql:
+                return [{"v": "SQLI", "c": 2}, {"v": "XSS", "c": 4}]
+            if "matched_asn_strs" in params:
+                assert "15169" in json.loads(params["matched_asn_strs"])
+                return [{"v": "15169", "c": 7}]
+            return [{"v": "/c", "c": 60}, {"v": "/a", "c": 5}]
+        if "FROM request_facts" in sql:
+            return [{"v": "/api/v1", "c": 3}]
+        return []
+
+    monkeypatch.setattr("backend.high_scale.dashboard.search_matching_asn_ints", lambda _sid, _q: {15169})
+    monkeypatch.setattr("backend.core.fos_client.get_asn_names", lambda _sid, _asns: {15169: "Google LLC"})
+    client = FakeRealCHClient(_handler, pending=_PENDING_SNAPSHOTS["empty"])
+    svc = HighScaleService("svc-cards", client, b"secret", _watermark())
+
+    # Unfiltered url with limit=2 promotes /c from #3 in interior to #1 after adding edge count.
+    fv_url = field_values(svc, FieldValuesRequest(field="url", limit=2), p_start, p_end)
+    assert [(v.value, v.count) for v in fv_url.values] == [("/c", 70), ("/a", 55)]
+    assert any("FROM request_aggregates" in s for s, _ in seen)
+    assert any("FROM request_facts" in s and "edge_0_s" in p for s, p in seen)
+
+    # Label search on asn splits interior rollup + filtered edge facts.
+    seen.clear()
+    fv_asn = field_values(svc, FieldValuesRequest(field="asn", search="google", limit=10), p_start, p_end)
+    assert [(v.value, v.count, v.label) for v in fv_asn.values] == [(15169, 47, "Google LLC (15169)")]
+    assert any("FROM request_aggregates" in s for s, _ in seen)
+    assert any("FROM request_facts" in s and "matched_asn_strs" in p for s, p in seen)
+
+    # Virtual CSV field merges interior tokens with edge ARRAY JOIN tokens.
+    seen.clear()
+    fv_waf = field_values(svc, FieldValuesRequest(field="waf_sig_ind", limit=10), p_start, p_end)
+    assert [(v.value, v.count) for v in fv_waf.values] == [("SQLI", 7), ("XSS", 4)]
+    assert any("FROM request_aggregates" in s for s, _ in seen)
+    assert any("splitByChar(',', custom_fields['waf_sig'])" in s and "edge_0_s" in p for s, p in seen)
+
+    # Non-label search still goes straight to full-window request_facts.
+    seen.clear()
+    fv_search = field_values(svc, FieldValuesRequest(field="url", search="/api", limit=10), p_start, p_end)
+    assert [(v.value, v.count) for v in fv_search.values] == [("/api/v1", 3)]
+    assert not any("FROM request_aggregates" in s for s, _ in seen)
+    assert any("FROM request_facts" in s and "edge_0_s" not in p for s, p in seen)
+
+    # Sub-minute window with no full-minute interior falls back cleanly to request_facts.
+    seen.clear()
+    field_values(
+        svc,
+        FieldValuesRequest(field="url", limit=10),
+        "2026-09-14T00:00:15+00:00",
+        "2026-09-14T00:01:45+00:00",
+    )
+    assert not any("FROM request_aggregates" in s for s, _ in seen)
+    assert any("FROM request_facts" in s and "edge_0_s" not in p for s, p in seen)
