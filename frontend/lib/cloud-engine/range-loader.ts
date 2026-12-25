@@ -857,8 +857,18 @@ export async function ensureCloudRange(
         );
         const now = projectionNow;
         const EARLY_PROBE_BATCH = 16;
+        const SMALL_EARLY_PROBE_BATCH = 4;
+        const EXTREME_OVER_BUDGET_FACTOR = 4;
+        const totalUnknownListedBytes = unknown.reduce((sum, file) => sum + file.size, 0);
+        // When raw listed bytes already exceed 4x byteLimit, probe 4 footers first instead of 16
+        // so severely over-budget scans fail before reading megabytes of blind footer tails.
+        const isExtremeOverBudget =
+          projection?.maxBytes !== undefined &&
+          !requiredAnyColumns &&
+          totalUnknownListedBytes > byteLimit * EXTREME_OVER_BUDGET_FACTOR;
+        const initialProbeBatch = isExtremeOverBudget ? SMALL_EARLY_PROBE_BATCH : EARLY_PROBE_BATCH;
         const earlyAbortOnBudget =
-          projection?.maxBytes !== undefined && !requiredAnyColumns && unknown.length > EARLY_PROBE_BATCH;
+          projection?.maxBytes !== undefined && !requiredAnyColumns && unknown.length > initialProbeBatch;
         // When `earlyAbortOnBudget` is set, read footers first on larger files so over-budget scans
         // abort before downloading whole compacts. Small files <= `anyUpToBytes` are still admitted
         // ahead of `earlyAbortOnBudget`, `MAX_NARROW_WHOLE_FIRST_BYTES`, and compact reserves (bounded
@@ -953,23 +963,40 @@ export async function ensureCloudRange(
           ? [...unknown].sort((a, b) => (Date.parse(b.end) || 0) - (Date.parse(a.end) || 0))
           : unknown;
         let probedCount = 0;
+        let measuredCount = 0;
         let probedListedBytes = 0;
+        let skippedListedBytes = 0;
         let runningProjectedBytes = residentPriorBytes;
         let runningWireBytes = 0;
         let earlyOverBudget = false;
         const recordProbeBudget = (file: typeof unknown[number], projectedBytes: number, wireBytes: number) => {
           probedCount += 1;
+          measuredCount += 1;
           probedListedBytes += file.size;
           runningProjectedBytes += projectedBytes;
           runningWireBytes += wireBytes;
-          if (
-            earlyAbortOnBudget &&
-            !earlyOverBudget &&
-            probedCount >= EARLY_PROBE_BATCH &&
-            (runningProjectedBytes > byteLimit || runningWireBytes > byteLimit)
-          ) {
-            // Stop scheduling further files; let in-flight 256 KiB footer reads finish and persist.
-            earlyOverBudget = true;
+          if (earlyAbortOnBudget && !earlyOverBudget && probedCount >= initialProbeBatch) {
+            const overActual = runningProjectedBytes > byteLimit || runningWireBytes > byteLimit;
+            let overPredicted = false;
+            if (
+              !overActual &&
+              isExtremeOverBudget &&
+              !rowGroupFilters?.length &&
+              measuredCount >= SMALL_EARLY_PROBE_BATCH &&
+              probedListedBytes > 0
+            ) {
+              const unprobedListedBytes = Math.max(0, totalUnknownListedBytes - skippedListedBytes - probedListedBytes);
+              const projectedDelta = Math.max(0, runningProjectedBytes - residentPriorBytes);
+              const predictedProjected =
+                runningProjectedBytes + Math.ceil(projectedDelta * (unprobedListedBytes / probedListedBytes));
+              const predictedWire =
+                runningWireBytes + Math.ceil(runningWireBytes * (unprobedListedBytes / probedListedBytes));
+              overPredicted = predictedProjected > byteLimit || predictedWire > byteLimit;
+            }
+            if (overActual || overPredicted) {
+              // Stop scheduling further files; let in-flight footer reads finish and persist.
+              earlyOverBudget = true;
+            }
           }
         };
         const probeFile = async (file: typeof unknown[number]) => {
@@ -1020,6 +1047,7 @@ export async function ensureCloudRange(
               }
               if (allMiss) {
                 skippedKeys.add(file.scopedKey);
+                skippedListedBytes += file.size;
                 probedCount += 1;
                 return;
               }
@@ -1076,6 +1104,7 @@ export async function ensureCloudRange(
               }
             }
             skippedKeys.add(file.scopedKey);
+            skippedListedBytes += file.size;
             probedCount += 1;
             return;
           }
@@ -1084,6 +1113,7 @@ export async function ensureCloudRange(
               ...file.identity, "projection", ...[...file.columns!].sort(), { rowGroups: plan.rowGroups },
             ]);
             if (engine.getFileMeta(file.scopedKey)) {
+              skippedListedBytes += file.size;
               probedCount += 1;
               return;
             }
@@ -1125,12 +1155,12 @@ export async function ensureCloudRange(
         try {
           if (earlyAbortOnBudget) {
             // Probe the newest batch first so over-budget wide/long-window scans fail before queuing remaining files.
-            await Promise.all(probeOrder.slice(0, EARLY_PROBE_BATCH).map(probeFile));
+            await Promise.all(probeOrder.slice(0, initialProbeBatch).map(probeFile));
             if (!earlyOverBudget) {
-              let nextIdx = EARLY_PROBE_BATCH;
+              let nextIdx = initialProbeBatch;
               await Promise.all(
                 Array.from(
-                  { length: Math.min(EARLY_PROBE_BATCH, probeOrder.length - EARLY_PROBE_BATCH) },
+                  { length: Math.min(initialProbeBatch, probeOrder.length - initialProbeBatch) },
                   async () => {
                     while (!earlyOverBudget && !downloads.signal.aborted) {
                       const idx = nextIdx++;

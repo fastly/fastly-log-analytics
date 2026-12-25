@@ -4463,4 +4463,121 @@ describe("Cloud first-page analytical range loading", () => {
     });
     expect(derived.has(JSON.stringify([entry.key, derivedKey]))).toBe(false);
   });
+
+  it("caps initial footer probe batch to 4 and extrapolates early abort on 15-file scans over 4x maxBytes", async () => {
+    const sampleRows = 1200;
+    const sample = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 400,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: sampleRows }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
+        { name: "url", type: "STRING", data: Array.from({ length: sampleRows }, (_, i) => `/p/${i}-${"u".repeat(800)}`) },
+        { name: "ua", type: "STRING", data: Array.from({ length: sampleRows }, (_, i) => `ua-${i}-${"a".repeat(800)}`) },
+        { name: "filler", type: "STRING", data: Array.from({ length: sampleRows }, (_, i) => `f-${i}-${"x".repeat(2000)}`) },
+        { name: "status", type: "INT32", data: Array.from({ length: sampleRows }, () => 200) },
+      ],
+    });
+    const fakeSize = 8 * 1024 * 1024;
+    const sampleFooter = await readWholeParquetFooter(sample);
+    const samplePlan = planParquetProjection(sampleFooter, new Set(["timestamp", "url", "ua", "status"]));
+    const maxBytes = samplePlan.projectedBytes * 8;
+    expect(15 * fakeSize).toBeGreaterThan(4 * maxBytes);
+    expect(4 * samplePlan.projectedBytes).toBeLessThanOrEqual(maxBytes);
+
+    const files: ManifestFile[] = Array.from({ length: 15 }, (_, i) => ({
+      ...file,
+      key: `processed/request/open-15-${i}.parquet`,
+      start: new Date(Date.parse(from) + i * 60_000).toISOString(),
+      end: new Date(Date.parse(to) + 600_000 + i * 60_000).toISOString(),
+      size: fakeSize,
+      rows: sampleRows,
+      etag: `"open-15-${i}"`,
+    }));
+    vi.mocked(fetchManifest).mockResolvedValueOnce({ files, complete: true });
+
+    let footerProbes = 0;
+    source.fetchRange.mockImplementation(async (_entry: ManifestFile, start: number, end: number) => {
+      footerProbes++;
+      const baseOffset = fakeSize - sample.byteLength;
+      const sliceStart = Math.max(0, start - baseOffset);
+      const sliceEnd = Math.min(sample.byteLength, end - baseOffset);
+      const out = new Uint8Array(end - start);
+      const destOffset = Math.max(0, baseOffset - start);
+      out.set(new Uint8Array(sample.slice(sliceStart, sliceEnd)), destOffset);
+      return out.buffer;
+    });
+
+    const err = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: { columns: ["timestamp", "url", "ua", "status"], maxBytes },
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(CloudBudgetError);
+    expect((err as CloudBudgetError).detail!.needed).toBeGreaterThan(maxBytes);
+    expect(footerProbes).toBe(4);
+  });
+
+  it("does not extrapolate early abort when rowGroupFilters are active on > 4x over-budget scans", async () => {
+    const sampleRows = 1200;
+    const makeSample = (pop: string) => parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 400,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: sampleRows }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
+        { name: "pop", type: "STRING", data: Array.from({ length: sampleRows }, () => pop) },
+        { name: "url", type: "STRING", data: Array.from({ length: sampleRows }, (_, i) => `/p/${i}-${"u".repeat(800)}`) },
+        { name: "ua", type: "STRING", data: Array.from({ length: sampleRows }, (_, i) => `ua-${i}-${"a".repeat(800)}`) },
+        { name: "filler", type: "STRING", data: Array.from({ length: sampleRows }, (_, i) => `f-${i}-${"x".repeat(2000)}`) },
+        { name: "status", type: "INT32", data: Array.from({ length: sampleRows }, () => 200) },
+      ],
+    });
+    const matchBuf = makeSample("IAD");
+    const missBuf = makeSample("AMS");
+    const matchPlan = planParquetProjection(await readWholeParquetFooter(matchBuf), new Set(["timestamp", "pop", "url", "ua", "status"]));
+    const fakeSize = 8 * 1024 * 1024;
+    const maxBytes = matchPlan.projectedBytes * 6;
+    expect(12 * fakeSize).toBeGreaterThan(4 * maxBytes);
+
+    const files: ManifestFile[] = Array.from({ length: 12 }, (_, i) => ({
+      ...file,
+      key: `processed/request/filtered-12-${i}.parquet`,
+      start: new Date(Date.parse(from) + i * 60_000).toISOString(),
+      end: new Date(Date.parse(to) + 600_000 + i * 60_000).toISOString(),
+      size: fakeSize,
+      rows: sampleRows,
+      etag: `"filtered-12-${i}"`,
+    }));
+    vi.mocked(fetchManifest).mockResolvedValueOnce({ files, complete: true });
+
+    const bufFor = (entry: ManifestFile) => {
+      const idx = Number(entry.key.match(/filtered-12-(\d+)\.parquet$/)![1]);
+      return idx >= 8 ? matchBuf : missBuf;
+    };
+    source.fetchRange.mockImplementation(async (entry: ManifestFile, start: number, end: number) => {
+      const buf = bufFor(entry);
+      if (end < fakeSize) return buf.slice(start, end);
+      const baseOffset = fakeSize - buf.byteLength;
+      const sliceStart = Math.max(0, start - baseOffset);
+      const sliceEnd = Math.min(buf.byteLength, end - baseOffset);
+      const out = new Uint8Array(end - start);
+      if (sliceEnd > sliceStart) {
+        const destOffset = Math.max(0, baseOffset - start);
+        out.set(new Uint8Array(buf.slice(sliceStart, sliceEnd)), destOffset);
+      }
+      return out.buffer;
+    });
+    source.fetchFile.mockImplementation(async () => {
+      throw new Error("should not fetch whole file");
+    });
+
+    const read = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: {
+        columns: ["timestamp", "pop", "url", "ua", "status"],
+        maxBytes,
+        filters: [{ field: "pop", mode: "include", values: ["IAD"] }],
+      },
+    });
+    expect(await read.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: sampleRows * 4 }]);
+    read.release?.();
+  });
 });
