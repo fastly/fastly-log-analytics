@@ -15,6 +15,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Res
 from backend import config as svcconfig
 from backend.core.cache_state import ch_ratio
 from backend.core.clickhouse import get_clickhouse_client
+from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
 from backend.core.fos_client import _safe_table_name, get_source_for_service
 from backend.core.request_context import get_service_id, require_admin
 from backend.core.share_db import filter_saved_views_for_pii
@@ -189,10 +190,11 @@ def _resolve_ch_client(service_id: str) -> Any:
     return get_clickhouse_client()
 
 
-def _ch_metric_expr(metric: str, status_codes: list[int] | None = None) -> str:
+def _ch_metric_expr(metric: str, status_codes: list[int] | None = None, *, table: str | None = None) -> str:
     codes = [int(c) for c in (status_codes or []) if isinstance(c, int)]
     codes_sql = f"({', '.join(str(c) for c in codes)})" if codes else "(0)"
-    status_col = "toInt32OrZero(custom_fields['status'])"
+    is_v2 = (request_facts_read_table() if table is None else table) == REQUEST_FACTS_V2_TABLE
+    status_col = "ifNull(toInt32(`_cf_status`), 0)" if is_v2 else "toInt32OrZero(custom_fields['status'])"
     if metric == "requests":
         return "count()"
     if metric == "5xx":
@@ -208,14 +210,25 @@ def _ch_metric_expr(metric: str, status_codes: list[int] | None = None) -> str:
     if metric == "specific_status_rate":
         return f"if(count() = 0, 0.0, countIf({status_col} IN {codes_sql}) * 100.0 / count())" if codes else "0.0"
     if metric in ("p95_latency", "latency_p95"):
+        if is_v2:
+            return "coalesce(quantile(0.95)(toFloat64(`_cf_elapsed`)) / 1000.0, 0.0)"
         return "coalesce(quantile(0.95)(toFloat64OrNull(custom_fields['elapsed'])) / 1000.0, 0.0)"
     if metric == "hit_rate":
         return ch_ratio("hit_ratio", "custom_fields['cache']", scale=100.0)
     if metric in ("throughput", "bandwidth"):
+        if is_v2:
+            return "coalesce(sum(toFloat64(ifNull(`_cf_resp_bytes`, 0))), 0.0)"
         return "coalesce(sum(toFloat64OrZero(custom_fields['resp_bytes'])), 0.0)"
     if metric == "ttfb":
+        if is_v2:
+            return "coalesce(quantile(0.95)(toFloat64(`_cf_ottfb`)) / 1000.0, 0.0)"
         return "coalesce(quantile(0.95)(toFloat64OrNull(custom_fields['ottfb'])) / 1000.0, 0.0)"
     if metric == "req_size":
+        if is_v2:
+            return (
+                "coalesce(avg(toFloat64(ifNull(`_cf_req_bytes`, 0)) "
+                "+ toFloat64(ifNull(`_cf_req_header_bytes`, 0))), 0.0)"
+            )
         return (
             "coalesce(avg(toFloat64OrZero(custom_fields['req_bytes']) "
             "+ toFloat64OrZero(custom_fields['req_header_bytes'])), 0.0)"
@@ -328,11 +341,12 @@ def _agg_hourly_source_sql(
     return union_sql, {**hourly_rollup_params(h_start, h_end), **edge_params}
 
 
-def _ch_scope_clause(eval_scope: str) -> str:
+def _ch_scope_clause(eval_scope: str, *, table: str | None = None) -> str:
+    is_v2 = (request_facts_read_table() if table is None else table) == REQUEST_FACTS_V2_TABLE
     if eval_scope == "edge":
-        return " AND lower(custom_fields['edge']) IN ('true', '1')"
+        return " AND `_cf_edge` = 1" if is_v2 else " AND lower(custom_fields['edge']) IN ('true', '1')"
     if eval_scope == "origin":
-        return " AND lower(custom_fields['edge']) IN ('false', '0')"
+        return " AND `_cf_edge` = 0" if is_v2 else " AND lower(custom_fields['edge']) IN ('false', '0')"
     return ""
 
 
@@ -413,6 +427,7 @@ def _evaluate_alert(
         use_agg = _can_use_request_aggregates(metric, eval_scope, window_min=window)
         agg_table = ""
         agg_fence = ""
+        facts_table = ""
         fence = ""
         if use_agg:
             from backend.core.clickhouse.constants import request_aggregates_read_table
@@ -420,7 +435,8 @@ def _evaluate_alert(
             agg_table = request_aggregates_read_table()
             agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
         else:
-            fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
+            facts_table = request_facts_read_table()
+            fence = visible_publication_fence_sql("request", client=client, service_id=service_id, table=facts_table)
         now_utc = datetime.now(UTC)
         max_ts_dt: datetime | None = _tick_state.get("max_ts") if _tick_state is not None else None
         if max_ts_dt is None:
@@ -435,7 +451,7 @@ def _evaluate_alert(
                 )
             else:
                 max_rows = client.execute(
-                    f"SELECT max(event_timestamp) AS max_ts, count() AS cnt FROM request_facts "
+                    f"SELECT max(event_timestamp) AS max_ts, count() AS cnt FROM {facts_table} "
                     f"WHERE service_id={{service_id:String}} AND {fence} "
                     f"AND event_timestamp >= {{recent_floor:DateTime64(3)}}",
                     {"service_id": service_id, "recent_floor": now_utc - timedelta(minutes=31)},
@@ -457,8 +473,12 @@ def _evaluate_alert(
             if _tick_state is not None:
                 _tick_state["max_ts"] = max_ts_dt
 
-        agg_expr = _ch_agg_metric_expr(metric, status_codes) if use_agg else _ch_metric_expr(metric, status_codes)
-        scope_clause = _ch_scope_clause(eval_scope)
+        agg_expr = (
+            _ch_agg_metric_expr(metric, status_codes)
+            if use_agg
+            else _ch_metric_expr(metric, status_codes, table=facts_table)
+        )
+        scope_clause = _ch_scope_clause(eval_scope, table=facts_table) if not use_agg else ""
 
         def _query_window(start_dt: datetime, end_dt: datetime) -> tuple[float, int]:
             if use_agg:
@@ -487,7 +507,7 @@ def _evaluate_alert(
                     )
             else:
                 rows = client.execute(
-                    f"SELECT {agg_expr} AS val, count() AS req_count FROM request_facts "
+                    f"SELECT {agg_expr} AS val, count() AS req_count FROM {facts_table} "
                     f"WHERE service_id={{service_id:String}} AND {fence} "
                     f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}}"
                     f"{scope_clause}",
@@ -523,6 +543,7 @@ def _evaluate_alert(
                 eval_scope,
                 days,
                 max_ts_dt.strftime("%Y-%m-%dT%H"),
+                agg_table if use_agg else facts_table,
             )
             cached_z: tuple[float, float] | None = None
             now_mono = time.monotonic()
@@ -573,7 +594,7 @@ def _evaluate_alert(
                 else:
                     base_rows = client.execute(
                         f"SELECT avg(val) AS mean_val, stddevSamp(val) AS stddev_val FROM ("
-                        f"SELECT toStartOfHour(event_timestamp) AS hr, {agg_expr} AS val FROM request_facts "
+                        f"SELECT toStartOfHour(event_timestamp) AS hr, {agg_expr} AS val FROM {facts_table} "
                         f"WHERE service_id={{service_id:String}} AND {fence} "
                         f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}} "
                         f"AND toHour(event_timestamp) = {{target_hour:UInt8}}{scope_clause} GROUP BY hr)",
@@ -682,6 +703,7 @@ def _alert_preview_cache_key(
         int(getattr(alert, "baseline_period_days", 7) or 7),
         float(getattr(alert, "zscore_threshold", 3.0) or 3.0),
         clamp_key,
+        request_facts_read_table(),
     )
 
 
@@ -807,12 +829,10 @@ def _preview_alert_series(
     else:
         bucket_expr = f"toStartOfHour({ts_col})"
 
-    agg_expr = _ch_agg_metric_expr(metric, status_codes) if use_agg else _ch_metric_expr(metric, status_codes)
-    scope_clause = _ch_scope_clause(eval_scope)
-
     client = _resolve_ch_client(service_id)
     agg_table = ""
     agg_fence = ""
+    facts_table = ""
     fence = ""
     if use_agg:
         from backend.core.clickhouse.constants import request_aggregates_read_table
@@ -820,7 +840,15 @@ def _preview_alert_series(
         agg_table = request_aggregates_read_table()
         agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
     else:
-        fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
+        facts_table = request_facts_read_table()
+        fence = visible_publication_fence_sql("request", client=client, service_id=service_id, table=facts_table)
+
+    agg_expr = (
+        _ch_agg_metric_expr(metric, status_codes)
+        if use_agg
+        else _ch_metric_expr(metric, status_codes, table=facts_table)
+    )
+    scope_clause = _ch_scope_clause(eval_scope, table=facts_table) if not use_agg else ""
 
     latest_iso: str | None = None
     anchor_dt: datetime | None = None
@@ -844,7 +872,7 @@ def _preview_alert_series(
                 anchor_dt = parse_iso_utc(str(raw_max)) if isinstance(raw_max, str) else ensure_utc(raw_max)
         else:
             max_rows = client.execute(
-                f"SELECT max(event_timestamp) AS max_ts, count() AS cnt FROM request_facts "
+                f"SELECT max(event_timestamp) AS max_ts, count() AS cnt FROM {facts_table} "
                 f"WHERE service_id={{service_id:String}} AND {fence}",
                 {"service_id": service_id},
             )
@@ -892,7 +920,7 @@ def _preview_alert_series(
             )
         return list(
             client.execute(
-                f"SELECT {bucket_expr} AS ts, {agg_expr} AS val FROM request_facts "
+                f"SELECT {bucket_expr} AS ts, {agg_expr} AS val FROM {facts_table} "
                 f"WHERE service_id={{service_id:String}} AND {fence} "
                 f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}}"
                 f"{scope_clause} GROUP BY ts ORDER BY ts ASC",
@@ -940,7 +968,7 @@ def _preview_alert_series(
         else:
             base_rows = client.execute(
                 f"SELECT toHour(ts) AS hr, avg(val) AS mean_val, stddevSamp(val) AS stddev_val FROM ("
-                f"SELECT toStartOfHour(event_timestamp) AS ts, {agg_expr} AS val FROM request_facts "
+                f"SELECT toStartOfHour(event_timestamp) AS ts, {agg_expr} AS val FROM {facts_table} "
                 f"WHERE service_id={{service_id:String}} AND {fence} "
                 f"AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp <= {{end:DateTime64(3)}}"
                 f"{scope_clause} GROUP BY ts) GROUP BY hr",

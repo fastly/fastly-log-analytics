@@ -27,7 +27,7 @@ from backend.core.catalog import (
     get_lf_config,
     get_system_feature_custom_fields,
 )
-from backend.core.clickhouse.constants import PROMOTED_CF_KEYS
+from backend.core.clickhouse.constants import PROMOTED_CF_KEYS, REQUEST_FACTS_V2_TABLE, request_facts_read_table
 from backend.core.log_fields import LOG_FIELD_CATALOG, SqlType, try_get
 from backend.core.share_db import (
     CONSOLE_EXTRA_IP_PII_KEYS,
@@ -42,12 +42,15 @@ from backend.core.sql_validator import SAFE_IDENT_RE, SQLValidationError, valida
 from backend.high_scale._common import (
     _FIELD_DIMENSIONS,
     _VCL_ENUM_DECODE_MAP,
+    REQUEST_FACTS_V2_CLIENT_IP_SQL,
     REQUEST_FIELD_NORMALIZERS,
     REQUEST_TIMESTAMP_SQL,
     clickhouse_string_literal,
     decode_pct,
     format_iso_utc_or_empty,
     recover_request_timestamp,
+    request_timestamp_sql,
+    v2_typed_cf_string_expr,
     visible_literal_publication_fence_sql,
 )
 from backend.high_scale._common import range_value as _range_value
@@ -677,25 +680,25 @@ def _table_filters(
     entries = []
     for table, domain in domains.items():
         clauses: list[str] = []
+        is_v2_req = table == REQUEST_FACTS_V2_TABLE
         if not scoped_by_view:
             fence = visible_literal_publication_fence_sql(service_id, domain)
             if fence_rewriter is not None:
                 fence = fence_rewriter(fence)
-            clauses += [
-                f"service_id = {_literal(service_id)}",
-                "publication_state = 'visible'",
-                fence,
-            ]
+            clauses.append(f"service_id = {_literal(service_id)}")
+            if not is_v2_req:
+                clauses.append("publication_state = 'visible'")
+            clauses.append(fence)
         if start is not None:
-            scan_start = start.replace(microsecond=0) if domain == "request" else start
+            scan_start = start.replace(microsecond=0) if domain == "request" and not is_v2_req else start
             clauses.append(f"event_timestamp >= {_instant(scan_start)}")
-            if domain == "request" and start.microsecond:
+            if domain == "request" and not is_v2_req and start.microsecond:
                 clauses.append(
                     f"(event_timestamp >= {_instant(scan_start + timedelta(seconds=1))} OR {req_ts_sql} >= {_instant(start)})"
                 )
         if end is not None:
             clauses.append(f"event_timestamp <= {_instant(end)}")
-            if domain == "request":
+            if domain == "request" and not is_v2_req:
                 clauses.append(
                     f"(event_timestamp < {_instant(end.replace(microsecond=0))} OR {req_ts_sql} <= {_instant(end)})"
                 )
@@ -2716,6 +2719,7 @@ def _rewrite_console_sql_with_canonicals(
 
     active_request_cf_fields = _REQUEST_CF_FIELDS | extra_cf_fields
     active_request_bool_cf_fields = _REQUEST_BOOLEAN_CF_FIELDS | extra_bool_cf_fields
+    req_ts_sql = request_timestamp_sql(names.get("request_facts"))
 
     _reject_internal_cf_identifiers(sql)
     iso_lit_re = re.compile(r"^'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)'$")
@@ -5245,6 +5249,7 @@ def _rewrite_console_sql_with_canonicals(
                         "client_vitals",
                         "client_errors",
                         "request_facts",
+                        "request_facts_v2",
                         "rum_vitals_facts",
                         "rum_error_facts",
                         "rum_page_load_facts",
@@ -7151,14 +7156,19 @@ def _rewrite_console_sql_with_canonicals(
                         qualifier = qualifier.rstrip().removesuffix(".").rstrip()
                         del rewritten_tokens[output_positions[qualifier_idx] :]
                         ev_col = f"{qualifier}.event_timestamp"
-                        precise = REQUEST_TIMESTAMP_SQL.replace("event_timestamp", ev_col)
-                        precise = precise.replace("custom_fields", f"{qualifier}.custom_fields")
-                        pushed = _try_push_request_ts(s_pos - 3, s_pos, ev_col, precise) if not alias_suffix else None
-                        if pushed is not None:
-                            append_rw(("IDENT", pushed[0]))
-                            skip_until_idx = pushed[1]
+                        if req_ts_sql == "event_timestamp":
+                            append_rw(("IDENT", f"{ev_col}{alias_suffix}"))
                         else:
-                            append_rw(("IDENT", f"{precise}{alias_suffix}"))
+                            precise = req_ts_sql.replace("event_timestamp", ev_col)
+                            precise = precise.replace("custom_fields", f"{qualifier}.custom_fields")
+                            pushed = (
+                                _try_push_request_ts(s_pos - 3, s_pos, ev_col, precise) if not alias_suffix else None
+                            )
+                            if pushed is not None:
+                                append_rw(("IDENT", pushed[0]))
+                                skip_until_idx = pushed[1]
+                            else:
+                                append_rw(("IDENT", f"{precise}{alias_suffix}"))
                     elif qual_tok is not None:
                         qualifier_idx = sig_idxs[s_pos - 2]
                         qualifier = "".join(token for _, token in rewritten_tokens[output_positions[qualifier_idx] :])
@@ -7210,16 +7220,19 @@ def _rewrite_console_sql_with_canonicals(
             )
             if low_ident == "timestamp" and touches_any_fact:
                 if domains == {"request"} and not _in_order_by_clause(s_pos):
-                    pushed = (
-                        _try_push_request_ts(s_pos - 1, s_pos, "event_timestamp", REQUEST_TIMESTAMP_SQL)
-                        if not alias_suffix
-                        else None
-                    )
-                    if pushed is not None:
-                        append_rw(("IDENT", pushed[0]))
-                        skip_until_idx = pushed[1]
+                    if req_ts_sql == "event_timestamp":
+                        append_rw(("IDENT", f"event_timestamp{alias_suffix}"))
                     else:
-                        append_rw(("IDENT", f"{REQUEST_TIMESTAMP_SQL}{alias_suffix}"))
+                        pushed = (
+                            _try_push_request_ts(s_pos - 1, s_pos, "event_timestamp", req_ts_sql)
+                            if not alias_suffix
+                            else None
+                        )
+                        if pushed is not None:
+                            append_rw(("IDENT", pushed[0]))
+                            skip_until_idx = pushed[1]
+                        else:
+                            append_rw(("IDENT", f"{req_ts_sql}{alias_suffix}"))
                 else:
                     ord_rw = (
                         _try_rewrite_order_by_ts_desc(s_pos, s_pos, "event_timestamp")
@@ -7652,35 +7665,62 @@ _PROMOTED_CF_HAS_RE = re.compile(
 )
 
 
-def _ready_promoted_cf_keys(client: Any) -> frozenset[str]:
-    """Return promoted ``_cf_*`` keys ready on raw ``request_facts`` for ``client``."""
+def _ready_promoted_cf_keys(client: Any, *, table: str | None = None) -> frozenset[str]:
+    """Return promoted ``_cf_*`` keys ready on raw request facts for ``client``."""
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
     has_fn = getattr(client, "_has_materialized_cf_columns", None)
     ready_fn = getattr(client, "_ready_materialized_cf_keys", None)
     if not callable(has_fn) and not callable(ready_fn):
         return frozenset()
-    promoted = frozenset(PROMOTED_CF_KEYS)
+    promoted = frozenset(PROMOTED_CF_KEYS) - ({"ts_ms"} if is_v2 else frozenset())
     if callable(has_fn):
         from backend.core.clickhouse.client import ClickHouseClient
 
         if type(client)._has_materialized_cf_columns is not ClickHouseClient._has_materialized_cf_columns:
             return promoted if has_fn() else frozenset()
     if callable(ready_fn):
-        return frozenset(ready_fn()) & promoted
+        ready_params = inspect.signature(ready_fn).parameters
+        raw_ready = ready_fn(table=target) if "table" in ready_params else ready_fn()
+        ready = frozenset(raw_ready) & promoted
+        if is_v2 and ready:
+            # ClickHouseClient._ready_materialized_cf_keys(v2) returns only String _cf_* cols; typed cols are always physical.
+            ready |= {k for k in promoted if v2_typed_cf_string_expr(k) is not None}
+        return ready
     return frozenset()
 
 
-def _promoted_cf_merged_expr(ready_keys: frozenset[str]) -> str:
-    pairs = ", ".join(f"{_literal(key)}, toString(`_cf_{key}`)" for key in sorted(ready_keys))
+def _cf_read_expr(key: str, *, qual_prefix: str = "", table: str | None = None) -> str:
+    target = request_facts_read_table() if table is None else table
+    if target == REQUEST_FACTS_V2_TABLE and (typed := v2_typed_cf_string_expr(key)) is not None:
+        # v2_typed_cf_string_expr's if(isFinite(col), ...) yields Nullable(String) when col is Nullable.
+        expr = f"ifNull({typed}, '')" if typed.startswith("if(isFinite(") else typed
+        return expr.replace(f"`_cf_{key}`", f"{qual_prefix}`_cf_{key}`") if qual_prefix else expr
+    return f"{qual_prefix}`_cf_{key}`"
+
+
+def _promoted_cf_merged_expr(ready_keys: frozenset[str], *, table: str | None = None) -> str:
+    target = request_facts_read_table() if table is None else table
+    pairs = ", ".join(
+        f"{_literal(key)}, "
+        f"{_cf_read_expr(key, table=target) if target == REQUEST_FACTS_V2_TABLE and v2_typed_cf_string_expr(key) is not None else f'toString(`_cf_{key}`)'}"
+        for key in sorted(ready_keys)
+    )
     # Right operand wins in ClickHouse mapUpdate, preserving explicit entries (including '' null markers).
     return f"mapUpdate(mapFilter((_cf_k, _cf_v) -> _cf_v != '', map({pairs})), custom_fields)"
 
 
-def _rewrite_admin_promoted_cf_sql(sql: str, ready_keys: frozenset[str]) -> tuple[str, str]:
-    """Merge promoted ``_cf_*`` columns back into admin ``request_facts`` queries without touching analyst views."""
-    if not ready_keys:
-        return sql, ""
+def _rewrite_admin_promoted_cf_sql(
+    sql: str, ready_keys: frozenset[str], *, table: str | None = None
+) -> tuple[str, str]:
+    """Merge promoted ``_cf_*`` columns back into admin request-fact queries without touching analyst views."""
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
     low_sql = sql.lower()
-    if "custom_fields" not in low_sql and "*" not in sql:
+    has_v2_client_ip = is_v2 and "client_ip" in low_sql
+    if not ready_keys and not has_v2_client_ip:
+        return sql, ""
+    if "custom_fields" not in low_sql and "*" not in sql and not has_v2_client_ip:
         return sql, ""
     tokens = [(m.lastgroup or "OTHER", m.group(0)) for m in _CONSOLE_SQL_LEX_RE.finditer(sql)]
     sig_idxs = [i for i, (kind, _) in enumerate(tokens) if kind not in ("WS", "COMMENT")]
@@ -7783,10 +7823,10 @@ def _rewrite_admin_promoted_cf_sql(sql: str, ready_keys: frozenset[str]) -> tupl
                 and upper != "LATERAL"
                 and (s_pos + 1 >= sig_len or tokens[sig_idxs[s_pos + 1]] != ("OP", "("))
             ):
-                if lower == "request_facts" and lower not in cte_names:
+                if lower == target and lower not in cte_names:
                     request_table_tok_idxs.add(tok_i)
                     alias = _read_optional_alias(s_pos + 1)
-                    if alias and alias != "request_facts":
+                    if alias and alias != target:
                         request_alias_candidates.add(alias)
                 else:
                     non_request_aliases.add(lower)
@@ -7799,8 +7839,8 @@ def _rewrite_admin_promoted_cf_sql(sql: str, ready_keys: frozenset[str]) -> tupl
             elif upper in _ADMIN_FROM_RESET_KEYWORDS:
                 in_from_stack[-1] = False
 
-    direct_request_aliases = ({"request_facts"} | request_alias_candidates) - non_request_aliases - cte_names
-    needs_merged_cte = has_star_proj or has_custom_fields_alias
+    direct_request_aliases = ({target} | request_alias_candidates) - non_request_aliases - cte_names
+    needs_merged_cte = has_star_proj or has_custom_fields_alias or has_v2_client_ip
     replacements: dict[int, tuple[int, str]] = {}
 
     for s_pos, tok_i in enumerate(sig_idxs):
@@ -7834,9 +7874,10 @@ def _rewrite_admin_promoted_cf_sql(sql: str, ready_keys: frozenset[str]) -> tupl
                 needs_merged_cte = True
             elif key in ready_keys:
                 span_start = qual_idx if qual_idx is not None else tok_i
+                val_expr = _cf_read_expr(key, qual_prefix=qual_prefix, table=target)
                 replacements[span_start] = (
                     sig_idxs[s_pos + 3],
-                    f"if({qual_prefix}`_cf_{key}` != '', {qual_prefix}`_cf_{key}`, {qual_prefix}custom_fields['{key}'])",
+                    f"if({val_expr} != '', {val_expr}, {qual_prefix}custom_fields['{key}'])",
                 )
             continue
 
@@ -7856,10 +7897,11 @@ def _rewrite_admin_promoted_cf_sql(sql: str, ready_keys: frozenset[str]) -> tupl
             if not qual_safe:
                 needs_merged_cte = True
             elif key in ready_keys:
+                val_expr = _cf_read_expr(key, qual_prefix=qual_prefix, table=target)
                 expr = (
-                    f"({qual_prefix}`_cf_{key}` != '' OR mapContains({qual_prefix}custom_fields, '{key}'))"
+                    f"({val_expr} != '' OR mapContains({qual_prefix}custom_fields, '{key}'))"
                     if fn_low == "mapcontains"
-                    else f"if({qual_prefix}`_cf_{key}` != '', {qual_prefix}`_cf_{key}`, {qual_prefix}custom_fields['{key}'])"
+                    else f"if({val_expr} != '', {val_expr}, {qual_prefix}custom_fields['{key}'])"
                 )
                 replacements[sig_idxs[fn_s_pos]] = (sig_idxs[s_pos + 3], expr)
             continue
@@ -7867,24 +7909,28 @@ def _rewrite_admin_promoted_cf_sql(sql: str, ready_keys: frozenset[str]) -> tupl
         needs_merged_cte = True
 
     if needs_merged_cte:
-        if not request_table_tok_idxs or "request_facts" in cte_names or "request_facts" in non_request_aliases:
+        if not request_table_tok_idxs or target in cte_names or target in non_request_aliases:
             return sql, ""
         cte_name = "__fla_req_facts"
         suffix = 1
         while cte_name in low_sql:
             cte_name = f"__fla_req_facts_{suffix}"
             suffix += 1
-        except_cols = ", ".join(f"`_cf_{key}`" for key in sorted(ready_keys))
-        merge_expr = _promoted_cf_merged_expr(ready_keys)
-        cte_def = (
-            f"{cte_name} AS "
-            f"(SELECT * EXCEPT ({except_cols}) REPLACE ({merge_expr} AS custom_fields) FROM request_facts)"
-        )
+        replace_parts: list[str] = []
+        if ready_keys:
+            except_cols = ", ".join(f"`_cf_{key}`" for key in sorted(ready_keys))
+            replace_parts.append(f"{_promoted_cf_merged_expr(ready_keys, table=target)} AS custom_fields")
+            except_sql = f" EXCEPT ({except_cols})"
+        else:
+            except_sql = ""
+        if is_v2:
+            replace_parts.append(f"{REQUEST_FACTS_V2_CLIENT_IP_SQL} AS client_ip")
+        cte_def = f"{cte_name} AS (SELECT *{except_sql} REPLACE ({', '.join(replace_parts)}) FROM {target})"
         qual_idxs = {
             tok_i
             for s_pos, tok_i in enumerate(sig_idxs)
             if tokens[tok_i][0] == "IDENT"
-            and tokens[tok_i][1].lower() == "request_facts"
+            and tokens[tok_i][1].lower() == target
             and s_pos + 1 < sig_len
             and tokens[sig_idxs[s_pos + 1]] == ("OP", ".")
             and (s_pos == 0 or tokens[sig_idxs[s_pos - 1]] != ("OP", "."))
@@ -7942,10 +7988,11 @@ def query_endpoint(
 ) -> dict[str, Any]:
     """Run a console query."""
     client = client if client is not None else service.client
+    req_table = request_facts_read_table()
     names = (
         {canonical: tables[canonical] for canonical in _FACT_DOMAINS if canonical in tables}
         if tables is not None
-        else {canonical: canonical for canonical in _FACT_DOMAINS}
+        else {canonical: (req_table if canonical == "request_facts" else canonical) for canonical in _FACT_DOMAINS}
     )
     timer = SectionTimer()
     section_timings = timer.entries
@@ -8183,18 +8230,18 @@ def query_endpoint(
         sql = f"{cte}\nSELECT * FROM (\n{sql}\n) LIMIT {row_cap}"
     else:
         promoted_cte_def = ""
-        if tables is None and "request_facts" in fact_tables:
-            ready_cf_keys = _ready_promoted_cf_keys(client)
-            if ready_cf_keys:
-                sql, promoted_cte_def = _rewrite_admin_promoted_cf_sql(sql, ready_cf_keys)
+        if tables is None and req_table in fact_tables:
+            ready_cf_keys = _ready_promoted_cf_keys(client, table=req_table)
+            if ready_cf_keys or req_table == REQUEST_FACTS_V2_TABLE:
+                sql, promoted_cte_def = _rewrite_admin_promoted_cf_sql(sql, ready_cf_keys, table=req_table)
         sql = _wrap_admin_or_slo_query(sql, row_cap=row_cap, slo_views=slo_views, promoted_cte_def=promoted_cte_def)
 
     if fact_tables or mv_tables:
         _assert_table_filters_enforced(client)
         filter_entries: list[str] = []
         if fact_tables:
-            if ready_cf_keys is None and tables is None and "request_facts" in fact_tables:
-                ready_cf_keys = _ready_promoted_cf_keys(client)
+            if ready_cf_keys is None and tables is None and req_table in fact_tables:
+                ready_cf_keys = _ready_promoted_cf_keys(client, table=req_table)
             fence_rewriter = (
                 (lambda clause: client.rewrite_publication_fence(clause, {"service_id": service.service_id}))
                 if hasattr(client, "rewrite_publication_fence")
@@ -8207,7 +8254,7 @@ def query_endpoint(
                 fact_tables,
                 scoped_by_view=tables is not None,
                 fence_rewriter=fence_rewriter,
-                use_cf_ts_ms="ts_ms" in (ready_cf_keys or frozenset()),
+                use_cf_ts_ms=(req_table != REQUEST_FACTS_V2_TABLE and "ts_ms" in (ready_cf_keys or frozenset())),
             )
             if scope is not None:
                 filter_entries.append(scope[1:-1])
@@ -8237,6 +8284,7 @@ def query_endpoint(
             start_time,
             end_time,
             tuple(sorted((tables or {}).items())),
+            req_table,
             os.getenv("DEBUG_RESPONSES", ""),
         )
         if (cached_res := _HS_QUERY_RESULT_CACHE.get(cache_key)) is not None:
@@ -8319,7 +8367,7 @@ def query_endpoint(
     truncated = rows_truncated or archive_manifests_truncated
     total_rows = -1 if ((rows_truncated and not has_explicit_limit) or archive_manifests_truncated) else fetched_rows
     if re.match(
-        r"\s*SELECT\s+\*\s+FROM\s+(?:logs|request_facts)\b",
+        r"\s*SELECT\s+\*\s+FROM\s+(?:logs|request_facts(?:_v2)?)\b",
         raw_sql,
         flags=re.IGNORECASE,
     ):

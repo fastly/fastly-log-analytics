@@ -17,6 +17,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 
+from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
 from backend.core.fos_client import _safe_table_name, get_source_for_service
 from backend.core.request_context import (
     RequestContext,
@@ -125,57 +126,84 @@ def query_logs(service_id: str, sql: str, params: dict | tuple = ()) -> list[dic
         raise HTTPException(status_code=400, detail={"error": redact_error_text(e)})
 
 
+def _scoring_src_table_and_where(src: str) -> tuple[str, str] | None:
+    if not src.startswith("(SELECT ") or not src.endswith(")"):
+        return None
+    for table_name in (REQUEST_FACTS_V2_TABLE, "request_facts"):
+        marker = f" FROM {table_name} WHERE "
+        idx = src.rfind(marker)
+        if idx >= 0:
+            return table_name, src[idx + len(marker) : -1]
+    return None
+
+
 def _with_src_prewhere(src: str, *clauses: str) -> str:
-    """Push cheap raw ``custom_fields[...]`` prefilters into ``request_facts`` PREWHERE."""
+    """Push cheap raw prefilters into the request-fact table PREWHERE."""
     if not clauses or not src.startswith("(SELECT ") or not src.endswith(")"):
         return src
-    marker = " FROM request_facts WHERE "
-    idx = src.rfind(marker)
-    if idx < 0:
-        return src
-    head = src[:idx]
-    inner_where = src[idx + len(marker) : -1]
-    extra = " AND ".join(clauses)
-    return f"{head} FROM request_facts PREWHERE {inner_where} AND {extra})"
+    for table_name in (REQUEST_FACTS_V2_TABLE, "request_facts"):
+        marker = f" FROM {table_name} WHERE "
+        idx = src.rfind(marker)
+        if idx >= 0:
+            head = src[:idx]
+            inner_where = src[idx + len(marker) : -1]
+            extra = " AND ".join(clauses)
+            return f"{head} FROM {table_name} PREWHERE {inner_where} AND {extra})"
+    return src
 
 
 def _scoring_src_inner_where(src: str) -> str | None:
-    if not src.startswith("(SELECT ") or not src.endswith(")"):
-        return None
-    marker = " FROM request_facts WHERE "
-    idx = src.rfind(marker)
-    if idx < 0:
-        return None
-    return src[idx + len(marker) : -1]
+    parts = _scoring_src_table_and_where(src)
+    return parts[1] if parts is not None else None
 
 
 def _scoring_source(
     table: str, cols: set[str] | None = None, *, ts_predicate: str | None = None, extra_prewhere: tuple[str, ...] = ()
 ) -> str:
-    from backend.high_scale._common import visible_fact_clauses
+    from backend.high_scale._common import REQUEST_FACTS_V2_CLIENT_IP_SQL, visible_fact_clauses
 
     del table, cols
-    where_clauses = list(visible_fact_clauses("request"))
+    table_name = request_facts_read_table()
+    is_v2 = table_name == REQUEST_FACTS_V2_TABLE
+    where_clauses = list(visible_fact_clauses("request", table=table_name))
     if ts_predicate:
         inner_ts = re.sub(r"\btimestamp\b", "event_timestamp", ts_predicate)
         where_clauses.append(f"({inner_ts})")
     kw = "PREWHERE" if extra_prewhere else "WHERE"
     if extra_prewhere:
         where_clauses.extend(extra_prewhere)
+    if is_v2:
+        ip_expr = f"{REQUEST_FACTS_V2_CLIENT_IP_SQL} AS ip, "
+        status_expr = "ifNull(toInt32(`_cf_status`), 0) AS status, "
+        edge_expr = "ifNull(`_cf_edge` = 1, 0) AS edge, "
+        score_expr = "`_cf_edge_score` AS edge_score, "
+        l1_expr = "`_cf_edge_score_l1` AS edge_score_l1, "
+        l2_expr = "`_cf_edge_score_l2` AS edge_score_l2, "
+        rtt_expr = "`_cf_edge_score_rtt_us` AS edge_score_rtt_us, "
+        exec_expr = "`_cf_edge_score_exec_us` AS edge_score_exec_us "
+    else:
+        ip_expr = "client_ip AS ip, "
+        status_expr = "toInt32OrZero(custom_fields['status']) AS status, "
+        edge_expr = "(lower(custom_fields['edge']) IN ('1', 'true')) AS edge, "
+        score_expr = "toFloat64OrNull(nullIf(custom_fields['edge_score'], '')) AS edge_score, "
+        l1_expr = "toFloat64OrNull(nullIf(custom_fields['edge_score_l1'], '')) AS edge_score_l1, "
+        l2_expr = "toFloat64OrNull(nullIf(custom_fields['edge_score_l2'], '')) AS edge_score_l2, "
+        rtt_expr = "toInt64OrNull(nullIf(custom_fields['edge_score_rtt_us'], '')) AS edge_score_rtt_us, "
+        exec_expr = "toInt64OrNull(nullIf(custom_fields['edge_score_exec_us'], '')) AS edge_score_exec_us "
     return (
         "("
         "SELECT "
         "event_timestamp AS timestamp, "
-        "client_ip AS ip, "
+        f"{ip_expr}"
         "url, "
         "country, "
         "custom_fields['ua'] AS ua, "
-        "toInt32OrZero(custom_fields['status']) AS status, "
-        "(lower(custom_fields['edge']) IN ('1', 'true')) AS edge, "
+        f"{status_expr}"
+        f"{edge_expr}"
         "custom_fields['edge_sid'] AS edge_sid, "
-        "toFloat64OrNull(nullIf(custom_fields['edge_score'], '')) AS edge_score, "
-        "toFloat64OrNull(nullIf(custom_fields['edge_score_l1'], '')) AS edge_score_l1, "
-        "toFloat64OrNull(nullIf(custom_fields['edge_score_l2'], '')) AS edge_score_l2, "
+        f"{score_expr}"
+        f"{l1_expr}"
+        f"{l2_expr}"
         "transform("
         "lower(trimBoth(custom_fields['edge_cookie_compliance'])), "
         "['', 'missin', 'unknow', 'tamper', 'expire'], "
@@ -183,9 +211,9 @@ def _scoring_source(
         "CAST(lower(trimBoth(custom_fields['edge_cookie_compliance'])), 'Nullable(String)')"
         ") AS edge_cookie_compliance, "
         "nullIf(custom_fields['edge_score_reason'], '') AS edge_score_reason, "
-        "toInt64OrNull(nullIf(custom_fields['edge_score_rtt_us'], '')) AS edge_score_rtt_us, "
-        "toInt64OrNull(nullIf(custom_fields['edge_score_exec_us'], '')) AS edge_score_exec_us "
-        "FROM request_facts "
+        f"{rtt_expr}"
+        f"{exec_expr}"
+        f"FROM {table_name} "
         f"{kw} {' AND '.join(where_clauses)}"
         ")"
     )
@@ -582,7 +610,12 @@ def _cached_scoring_rows(cache_key: tuple, since_hours: int, fetch_fn, ts_field:
 
 
 def _top_flagged_rows(service_id: str, src: str, ts_pred: str, limit: int) -> list[dict]:
-    filtered_src = _with_src_prewhere(src, "custom_fields['edge_score'] != ''")
+    score_present = (
+        "isNotNull(`_cf_edge_score`)"
+        if f" FROM {REQUEST_FACTS_V2_TABLE} " in src
+        else "custom_fields['edge_score'] != ''"
+    )
+    filtered_src = _with_src_prewhere(src, score_present)
     sql = f"""
         SELECT
             timestamp,
@@ -675,9 +708,12 @@ def _latency_timeseries_rows(
 
 
 def _build_reason_sql(src: str, ts_pred: str) -> str:
-    filtered_src = _with_src_prewhere(
-        src, "custom_fields['edge_score'] != ''", "custom_fields['edge_score_reason'] != ''"
+    score_present = (
+        "isNotNull(`_cf_edge_score`)"
+        if f" FROM {REQUEST_FACTS_V2_TABLE} " in src
+        else "custom_fields['edge_score'] != ''"
     )
+    filtered_src = _with_src_prewhere(src, score_present, "custom_fields['edge_score_reason'] != ''")
     return f"""
         SELECT
             trimBoth(reason) AS reason,
@@ -811,8 +847,10 @@ def _composite_aggregates_rows(
     need_lat_health: bool = True,
 ) -> list[dict]:
     lat_fn = "toStartOfMinute" if lat_bucket == "minute" else "toStartOfHour"
-    inner_where = _scoring_src_inner_where(src)
-    if inner_where is not None:
+    table_and_where = _scoring_src_table_and_where(src)
+    if table_and_where is not None:
+        src_table, inner_where = table_and_where
+        is_v2 = src_table == REQUEST_FACTS_V2_TABLE
         if not (need_dist or need_comp or need_lat_health):
             return []
         # Single PREWHERE + GROUPING SETS scan avoids rescanning request_facts per widget
@@ -829,34 +867,46 @@ def _composite_aggregates_rows(
         grouping_sets: list[str] = []
 
         if need_dist or need_lat_health:
+            score_expr = (
+                "`_cf_edge_score` AS edge_score"
+                if is_v2
+                else "toFloat64OrNull(nullIf(custom_fields['edge_score'], '')) AS edge_score"
+            )
             inner_with += [
-                "toFloat64OrNull(nullIf(custom_fields['edge_score'], '')) AS edge_score",
+                score_expr,
                 "(edge_score IS NOT NULL) AS _has_score",
             ]
             inner_select += ["edge_score", "_has_score"]
         if need_lat_health:
-            prewhere_flags += ["lower(custom_fields['edge']) IN ('1', 'true')", "custom_fields['edge_score'] != ''"]
+            if is_v2:
+                prewhere_flags += ["ifNull(`_cf_edge` = 1, 0)", "isNotNull(`_cf_edge_score`)"]
+                edge_expr = "ifNull(`_cf_edge` = 1, 0) AS _edge"
+                l2_expr = "if(_has_score, `_cf_edge_score_l2`, CAST(NULL, 'Nullable(Float64)')) AS _l2"
+                rtt_expr = "if(_is_edge, `_cf_edge_score_rtt_us`, CAST(NULL, 'Nullable(Int64)')) AS _rtt"
+                exec_expr = "if(_is_edge, `_cf_edge_score_exec_us`, CAST(NULL, 'Nullable(Int64)')) AS _exec"
+            else:
+                prewhere_flags += ["lower(custom_fields['edge']) IN ('1', 'true')", "custom_fields['edge_score'] != ''"]
+                edge_expr = "(lower(custom_fields['edge']) IN ('1', 'true')) AS _edge"
+                l2_expr = "if(_has_score, toFloat64OrNull(nullIf(custom_fields['edge_score_l2'], '')), CAST(NULL, 'Nullable(Float64)')) AS _l2"
+                rtt_expr = "if(_is_edge, toInt64OrNull(nullIf(custom_fields['edge_score_rtt_us'], '')), CAST(NULL, 'Nullable(Int64)')) AS _rtt"
+                exec_expr = "if(_is_edge, toInt64OrNull(nullIf(custom_fields['edge_score_exec_us'], '')), CAST(NULL, 'Nullable(Int64)')) AS _exec"
             inner_with += [
-                "(lower(custom_fields['edge']) IN ('1', 'true')) AS _edge",
+                edge_expr,
                 "(_edge OR _has_score) AS _is_edge",
             ]
             inner_select += [
                 "_is_edge",
                 "if(_has_score, custom_fields['edge_sid'], '') AS edge_sid",
                 "(_is_edge AND custom_fields['edge_score_reason'] != '' AND positionCaseInsensitive(custom_fields['edge_score_reason'], 'compute-unavailable') > 0) AS _is_unavail",
-                "if(_has_score, toFloat64OrNull(nullIf(custom_fields['edge_score_l2'], '')), CAST(NULL, 'Nullable(Float64)')) AS _l2",
+                l2_expr,
             ]
             if has_rtt:
-                inner_select.append(
-                    "if(_is_edge, toInt64OrNull(nullIf(custom_fields['edge_score_rtt_us'], '')), CAST(NULL, 'Nullable(Int64)')) AS _rtt"
-                )
+                inner_select.append(rtt_expr)
             if has_exec:
-                inner_select.append(
-                    "if(_is_edge, toInt64OrNull(nullIf(custom_fields['edge_score_exec_us'], '')), CAST(NULL, 'Nullable(Int64)')) AS _exec"
-                )
+                inner_select.append(exec_expr)
             outer_where.append("_is_edge")
         elif need_dist:
-            prewhere_flags.append("custom_fields['edge_score'] != ''")
+            prewhere_flags.append("isNotNull(`_cf_edge_score`)" if is_v2 else "custom_fields['edge_score'] != ''")
             outer_where.append("_has_score")
 
         if need_comp:
@@ -921,7 +971,7 @@ def _composite_aggregates_rows(
             FROM (
                 WITH {", ".join(inner_with)}
                 SELECT {", ".join(inner_select)}
-                FROM request_facts
+                FROM {src_table}
                 PREWHERE {inner_where} AND ({" OR ".join(prewhere_flags)})
             )
             WHERE {" OR ".join(outer_where)}
@@ -1257,7 +1307,12 @@ def _threshold_preview_counts(
     service_id: str, src: str, ts_pred: str, threshold: int, labeled_pairs: list[tuple[str, str]]
 ) -> dict:
     threshold_int = int(threshold)
-    filtered_src = _with_src_prewhere(src, "custom_fields['edge_score'] != ''", "custom_fields['edge_sid'] != ''")
+    score_present = (
+        "isNotNull(`_cf_edge_score`)"
+        if f" FROM {REQUEST_FACTS_V2_TABLE} " in src
+        else "custom_fields['edge_score'] != ''"
+    )
+    filtered_src = _with_src_prewhere(src, score_present, "custom_fields['edge_sid'] != ''")
     params: dict[str, str] = {}
     if labeled_pairs:
         good_placeholders: list[str] = []
@@ -1371,10 +1426,11 @@ def scoring_analytics_composite(
     )
     if unpatched_agg:
         src, cols, ts_pred, win_disc = _prepare_scoring_query(request, service_id, sh, **anchor_kw)
-        k_dist = ("score-distribution", service_id, sh, win_disc)
-        k_comp = ("compliance-breakdown", service_id, sh, win_disc)
-        k_lat = ("latency-timeseries", service_id, sh, win_disc)
-        k_health = ("scoring-health", service_id, sh, win_disc, is_analyst)
+        rt = request_facts_read_table()
+        k_dist = ("score-distribution", service_id, sh, win_disc, rt)
+        k_comp = ("compliance-breakdown", service_id, sh, win_disc, rt)
+        k_lat = ("latency-timeseries", service_id, sh, win_disc, rt)
+        k_health = ("scoring-health", service_id, sh, win_disc, is_analyst, rt)
         cached_dist = _get_fresh_cached(k_dist)
         cached_comp = _get_fresh_cached(k_comp)
         cached_lat = _get_fresh_cached(k_lat)
@@ -1663,7 +1719,7 @@ def scoring_top_flagged(
         request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
     )
     out = _cached_scoring_rows(
-        ("top-flagged", service_id, since_hours, limit, win_disc),
+        ("top-flagged", service_id, since_hours, limit, win_disc, request_facts_read_table()),
         since_hours,
         lambda: _top_flagged_rows(service_id, src, ts_pred, limit),
         ts_field="timestamp",
@@ -1696,7 +1752,7 @@ def scoring_score_distribution(
         request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
     )
     return _cached_scoring_rows(
-        ("score-distribution", service_id, since_hours, win_disc),
+        ("score-distribution", service_id, since_hours, win_disc, request_facts_read_table()),
         since_hours,
         lambda: _score_distribution_rows(service_id, src, ts_pred),
     )
@@ -1719,7 +1775,7 @@ def scoring_compliance_breakdown(
         request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
     )
     return _cached_scoring_rows(
-        ("compliance-breakdown", service_id, since_hours, win_disc),
+        ("compliance-breakdown", service_id, since_hours, win_disc, request_facts_read_table()),
         since_hours,
         lambda: _compliance_breakdown_rows(service_id, src, ts_pred),
     )
@@ -1744,7 +1800,7 @@ def scoring_latency_timeseries(
     has_rtt, has_exec = "edge_score_rtt_us" in cols, "edge_score_exec_us" in cols
     bucket = "minute" if int(since_hours) <= 1 else "hour"
     return _cached_scoring_rows(
-        ("latency-timeseries", service_id, since_hours, win_disc),
+        ("latency-timeseries", service_id, since_hours, win_disc, request_facts_read_table()),
         since_hours,
         lambda: _latency_timeseries_rows(service_id, src, ts_pred, bucket, has_rtt, has_exec),
         has_latency=has_rtt or has_exec,
@@ -1791,7 +1847,9 @@ def scoring_health(
                 l2_enforce = l2_fut.result()
         return _build_scoring_health_payload(since_hours, has_rtt, has_exec, row, l2_enforce)
 
-    return _cached(("scoring-health", service_id, since_hours, win_disc, is_analyst), _produce)
+    return _cached(
+        ("scoring-health", service_id, since_hours, win_disc, is_analyst, request_facts_read_table()), _produce
+    )
 
 
 _ORIG_SCORE_DISTRIBUTION = scoring_score_distribution
@@ -1982,7 +2040,18 @@ def scoring_threshold_preview(
         }
 
     n_good, n_bad, _ = _label_counts(service_id)
-    return _cached(("threshold-preview", service_id, threshold_int, since_hours, n_good + n_bad, win_disc), _produce)
+    return _cached(
+        (
+            "threshold-preview",
+            service_id,
+            threshold_int,
+            since_hours,
+            n_good + n_bad,
+            win_disc,
+            request_facts_read_table(),
+        ),
+        _produce,
+    )
 
 
 @router.get(

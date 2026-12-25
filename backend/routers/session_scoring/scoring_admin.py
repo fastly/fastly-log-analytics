@@ -323,23 +323,32 @@ def scoring_retrain(
     ch_client = hs.client if hs is not None and getattr(hs, "client", None) is not None else get_clickhouse_client()
     if ch_client is None:
         raise HTTPException(status_code=503, detail={"error": "ClickHouse client unavailable"})
-    from backend.high_scale._common import visible_publication_fence_sql
+    from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
+    from backend.high_scale._common import REQUEST_FACTS_V2_CLIENT_IP_SQL, visible_publication_fence_sql
 
-    fence = visible_publication_fence_sql("request", client=ch_client, service_id=service_id)
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    fence = visible_publication_fence_sql("request", client=ch_client, service_id=service_id, table=table)
+    ip_expr = f"{REQUEST_FACTS_V2_CLIENT_IP_SQL} AS ip" if is_v2 else "client_ip AS ip"
+    status_expr = (
+        "ifNull(toInt32(`_cf_status`), 0) AS status" if is_v2 else "toInt32OrZero(custom_fields['status']) AS status"
+    )
+    ttfb_expr = "ifNull(`_cf_ttfb`, 0.0) AS ttfb" if is_v2 else "toFloat64OrZero(custom_fields['ttfb']) AS ttfb"
+    asn_expr = "toInt32(`_cf_asn`) AS asn" if is_v2 else "toInt32OrNull(nullIf(custom_fields['asn'], '')) AS asn"
     trace_rows = ch_client.execute(
         f"""
         SELECT
             event_timestamp AS timestamp,
-            client_ip AS ip,
+            {ip_expr},
             custom_fields['ua'] AS ua,
             url,
             custom_fields['method'] AS method,
-            toInt32OrZero(custom_fields['status']) AS status,
+            {status_expr},
             custom_fields['referer'] AS referer,
-            toFloat64OrZero(custom_fields['ttfb']) AS ttfb,
+            {ttfb_expr},
             country,
-            toInt32OrNull(nullIf(custom_fields['asn'], '')) AS asn
-        FROM request_facts
+            {asn_expr}
+        FROM {table}
         WHERE service_id = {{service_id:String}}
           AND {fence}
           AND event_timestamp >= {{start_time:DateTime64(3)}}

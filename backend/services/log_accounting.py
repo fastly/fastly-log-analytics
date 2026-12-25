@@ -164,13 +164,17 @@ def _contiguous_hour_spans(hours: list[int]) -> list[tuple[int, int]]:
 def _clickhouse_row_counts_per_bucket(
     source: dict[str, Any], start: datetime, end: datetime, by: str
 ) -> dict[str, int]:
-    """Per-bucket row counts from ClickHouse ``request_facts`` (falling back to metadata)."""
+    """Per-bucket row counts from ClickHouse request facts (falling back to metadata)."""
+    from backend.core.clickhouse.constants import request_facts_read_table
+
     service_id = str(source.get("name") or source.get("service_id") or "")
+    table = request_facts_read_table()
     cache_key = (
         service_id,
         int(start.timestamp()),
         int(end.timestamp()),
         by,
+        table,
     )
 
     def _load() -> dict[str, int] | None:
@@ -181,7 +185,10 @@ def _clickhouse_row_counts_per_bucket(
             client = get_clickhouse_client()
             if client is None:
                 return None
-            fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
+            rollup_fence = visible_publication_fence_sql(
+                "request", client=client, service_id=service_id, table="request_facts"
+            )
+            facts_fence = visible_publication_fence_sql("request", client=client, service_id=service_id, table=table)
             trunc_fn = "toStartOfHour" if by == "hour" else "toStartOfDay"
             fmt = "%Y-%m-%dT%H" if by == "hour" else "%Y-%m-%d"
             start_utc = start.astimezone(UTC)
@@ -247,9 +254,9 @@ def _clickhouse_row_counts_per_bucket(
                 return (
                     f"SELECT formatDateTime({trunc_fn}({ts_col}, 'UTC'), '{fmt}') AS bucket, "
                     "count() AS n "
-                    "FROM request_facts "
+                    f"FROM {table} "
                     "PREWHERE service_id = {service_id:String} "
-                    f"  AND {fence} "
+                    f"  AND {facts_fence} "
                     f"  AND {ts_col} >= {{start:DateTime64(3, 'UTC')}} "
                     f"  AND {ts_col} < {{end:DateTime64(3, 'UTC')}}"
                     f"{extra_where} "
@@ -278,7 +285,7 @@ def _clickhouse_row_counts_per_bucket(
                             "FROM request_insight_hourly_v2_effective "
                             "WHERE service_id = {service_id:String} "
                             "  AND shape = 'misc' "
-                            f"  AND {fence} "
+                            f"  AND {rollup_fence} "
                             "  AND bucket_start >= {start:DateTime64(6, 'UTC')} "
                             "  AND bucket_start < {end:DateTime64(6, 'UTC')}"
                             f"{sealed_filter} "

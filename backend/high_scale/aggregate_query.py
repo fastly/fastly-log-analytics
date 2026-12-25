@@ -13,9 +13,15 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from backend.core.catalog import get_hs_dimension_sources, get_hs_extra_agg_dimensions, get_virtual_csv_columns
 from backend.core.clickhouse import ClickHouseError
-from backend.core.clickhouse.constants import request_aggregates_read_table
+from backend.core.clickhouse.constants import (
+    REQUEST_FACTS_V2_TABLE,
+    request_aggregates_read_table,
+    request_facts_read_table,
+)
 from backend.high_scale._common import (
+    REQUEST_FACTS_V2_CLIENT_IP_SQL,
     is_real_clickhouse_client,
+    v2_typed_cf_string_expr,
     visible_publication_fence_sql,
     visible_rollup_publication_fence_sql,
 )
@@ -290,6 +296,31 @@ def _require_window_bounds(start: datetime | None, end: datetime | None) -> tupl
     return start, end
 
 
+def _fact_dimension_expressions(domain: str, *, table: str | None = None) -> dict[str, str]:
+    target = request_facts_read_table() if domain == "request" and table is None else table
+    if domain != "request" or target != REQUEST_FACTS_V2_TABLE:
+        return _FACT_DIMENSION_EXPRESSIONS[domain]
+    return {
+        "url": "url",
+        "country": "country",
+        "client_ip": REQUEST_FACTS_V2_CLIENT_IP_SQL,
+        **{
+            dim: v2_typed_cf_string_expr(src) or f"custom_fields['{src}']"
+            for dim, src in get_hs_dimension_sources().items()
+            if dim not in ("url", "country", "client_ip")
+        },
+        **{
+            dimension: v2_typed_cf_string_expr(dimension) or f"custom_fields['{dimension}']"
+            for dimension in _REQUEST_CUSTOM_FIELD_DIMENSIONS
+        },
+        **{
+            vk: v2_typed_cf_string_expr(src) or f"custom_fields['{src}']"
+            for vk, src in get_virtual_csv_columns().items()
+        },
+        "cmcd_session": "cmcd['sid']",
+    }
+
+
 def _query_fact_aggregates(
     client: AggregateQueryClient,
     *,
@@ -300,8 +331,8 @@ def _query_fact_aggregates(
     end: datetime,
     limit: int = 10,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    table = _FACT_TABLES[domain]
-    expressions = _FACT_DIMENSION_EXPRESSIONS[domain]
+    table = request_facts_read_table() if domain == "request" else _FACT_TABLES[domain]
+    expressions = _fact_dimension_expressions(domain, table=table)
     if any(dimension not in expressions for dimension in dimensions):
         raise ValueError("aggregate dimension cannot be read exactly from event-time facts")
     dimension_values: list[str] = []
@@ -315,7 +346,7 @@ def _query_fact_aggregates(
         "service_id={service_id:String}",
         "event_timestamp >= {start:DateTime64(3)}",
         f"event_timestamp {end_operator} {{end:DateTime64(3)}}",
-        visible_publication_fence_sql(domain),
+        visible_publication_fence_sql(domain, table=table),
     ]
     fact_values = (
         "SELECT tupleElement(dimension_value, 1) AS dimension, "
