@@ -79,7 +79,8 @@ def test_multiplex_groups_disabled_and_queries_run_individually() -> None:
 
     sqls = [sql for sql, _, _ in client.calls]
     assert not any("/* insight:group_" in s for s in sqls)
-    markers = {re.search(r"/\* insight:(\w+) \*/", s).group(1) for s in sqls}  # type: ignore[union-attr]
+    insight_sqls = [s for s in sqls if "/* hs_network:window_rows */" not in s]
+    markers = {re.search(r"/\* insight:(\w+) \*/", s).group(1) for s in insight_sqls}  # type: ignore[union-attr]
     assert {
         "batch_misc",
         "batch_geo",

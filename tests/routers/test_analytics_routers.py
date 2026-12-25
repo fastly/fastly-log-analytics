@@ -1593,11 +1593,13 @@ def _make_alert_ch_client(
         s = str(sql)
         if queries_out is not None:
             queries_out.append(s)
-        if "SELECT max(event_timestamp) AS max_ts" in s:
+        if "SELECT bucket_start AS max_ts" in s:
+            return [{"max_ts": now}] if cnt > 0 else []
+        if "SELECT max(event_timestamp) AS max_ts" in s or "SELECT max(bucket_start) AS max_ts" in s:
             return [{"max_ts": now, "cnt": cnt}] if cnt > 0 else [{"max_ts": None, "cnt": 0}]
         if "AS mean_val, stddevSamp(val) AS stddev_val" in s:
             return [{"hr": now.hour, "mean_val": 1.0, "stddev_val": 0.5}]
-        if "AS val, count() AS req_count" in s:
+        if "AS val, count() AS req_count" in s or "AS val, sum(request_count) AS req_count" in s:
             return [{"val": val, "req_count": cnt}]
         if "AS ts," in s:
             return [{"ts": now, "val": val}] if cnt > 0 else []
@@ -1751,9 +1753,9 @@ def test_preview_alert_scope_filtering(client, scope, expected_clause):
 @pytest.mark.parametrize(
     ("lookback_hours", "expected_interval"),
     [
-        (1, "toStartOfMinute(event_timestamp)"),
-        (12, "toStartOfFifteenMinutes(event_timestamp)"),
-        (48, "toStartOfHour(event_timestamp)"),
+        (1, "toStartOfMinute(bucket_start)"),
+        (12, "toStartOfFifteenMinutes(bucket_start)"),
+        (48, "toStartOfHour(bucket_start)"),
     ],
 )
 def test_preview_alert_bucket_granularity_scales_with_lookback(client, lookback_hours, expected_interval):

@@ -257,6 +257,32 @@ def _requests_by_hour(
     return {int(row["hour"]): int(row["requests"]) for row in rows}
 
 
+class _SettingsClientProxy:
+    def __init__(
+        self,
+        client: Any,
+        execute: Callable[[str, dict[str, Any], Mapping[str, str] | None], list[dict[str, Any]]],
+    ) -> None:
+        self._client = client
+        self._execute = execute
+
+    @property
+    def _hs_cache_token(self) -> int:
+        return client_cache_token(self._client)
+
+    def execute(
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        *,
+        settings: Mapping[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        return self._execute(sql, params or {}, settings)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+
 def _evaluate(
     service: HighScaleService,
     window_hours: float,
@@ -306,8 +332,11 @@ def _evaluate(
     if is_real_ch:
         from backend.high_scale.network import _hs_estimated_window_rows, _network_row_count_stride
 
+        est_client = (
+            _SettingsClientProxy(service.client, _exec) if accepts_settings and query_settings else service.client
+        )
         est_window_rows = _hs_estimated_window_rows(
-            service.client, service.service_id, window_start, now, query_aggregates=True
+            est_client, service.service_id, window_start, now, query_aggregates=True
         )
         if est_window_rows is not None:
             row_sample_stride = _network_row_count_stride(est_window_rows)

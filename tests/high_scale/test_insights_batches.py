@@ -125,7 +125,11 @@ class _BatchFakeClient:
         return self._rows.get(name, [])
 
     def queries(self) -> dict[str, tuple[str, dict[str, Any]]]:
-        return {re.search(r"/\* insight:(\w+) \*/", sql).group(1): (sql, params) for sql, params in self.calls}  # type: ignore[union-attr]
+        return {
+            re.search(r"/\* insight:(\w+) \*/", sql).group(1): (sql, params)  # type: ignore[union-attr]
+            for sql, params in self.calls
+            if "/* hs_network:window_rows */" not in sql
+        }
 
 
 def _run(client: _BatchFakeClient, *, mask_ips: bool = False, window: float = 24.0, baseline: float = 168.0):
