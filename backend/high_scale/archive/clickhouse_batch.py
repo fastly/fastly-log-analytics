@@ -18,8 +18,11 @@ from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
 from uuid import UUID, uuid5
+
+if TYPE_CHECKING:
+    from backend.high_scale._native import PreEncodedDerivedTable
 
 import structlog
 import zstandard as zstd
@@ -497,9 +500,34 @@ class _PreparedTableInsert:
     batch_uuid: str
     secondary_tables: tuple[str, ...] = ()
     native_rb_encoder: Callable[[Sequence[dict[str, Any]]], tuple[bytes, datetime, datetime] | None] | None = None
-    pre_encoded: PreEncodedRequestFacts | None = None
+    pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None
     v2_columns: tuple[str, ...] | None = None
     v2_mapped_rows: Sequence[tuple[Any, ...]] | None = None
+
+
+def _pre_encoded_chunks(
+    pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable,
+) -> tuple[tuple[bytes, int], ...]:
+    if isinstance(pre_encoded, PreEncodedRequestFacts):
+        return pre_encoded.rb_zstd_chunks
+    return ((pre_encoded.rb_zstd, pre_encoded.row_count),)
+
+
+def _validate_pre_encoded_derived(
+    pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable,
+    domain: str,
+) -> None:
+    chunks = _pre_encoded_chunks(pre_encoded)
+    if not isinstance(pre_encoded, PreEncodedRequestFacts) and pre_encoded.domain != domain:
+        raise ValueError(f"pre-encoded domain {pre_encoded.domain!r} does not match batch domain {domain!r}")
+    if (
+        pre_encoded.row_count <= 0
+        or not pre_encoded.digest.startswith("sha256:")
+        or not chunks
+        or any(n <= 0 or not blob for blob, n in chunks)
+        or sum(n for _, n in chunks) != pre_encoded.row_count
+    ):
+        raise ValueError(f"pre-encoded {domain} payload is invalid")
 
 
 def _skip_rb_varuint(buf: bytes, pos: int) -> tuple[int, int]:
@@ -752,7 +780,7 @@ class BaseClickHouseBatchAdapter:
         batch: HighScaleBatch,
         batch_uuid: str,
         native_rb_encoder: Callable[[Sequence[dict[str, Any]]], tuple[bytes, datetime, datetime] | None] | None = None,
-        pre_encoded: PreEncodedRequestFacts | None = None,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
         secondary_tables: Sequence[str] = (),
         v2_columns: Sequence[str] | None = None,
         v2_mapped_rows: Sequence[tuple[Any, ...]] | None = None,
@@ -819,7 +847,7 @@ class BaseClickHouseBatchAdapter:
         version: int,
         last_publication_at: float | None,
         native_rb_encoder: Callable[[Sequence[dict[str, Any]]], tuple[bytes, datetime, datetime] | None] | None = None,
-        pre_encoded: PreEncodedRequestFacts | None = None,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
         secondary_tables: Sequence[str] = (),
         v2_columns: Sequence[str] | None = None,
         v2_mapped_rows: Sequence[tuple[Any, ...]] | None = None,
@@ -928,14 +956,15 @@ class BaseClickHouseBatchAdapter:
                     insert_rb = getattr(self._client, "insert_rowbinary", None)
                     if not callable(insert_rb):
                         raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded batches")
-                    pending_pre: list[tuple[bytes, int]] = list(reversed(pre_encoded.rb_zstd_chunks))
+                    pending_pre: list[tuple[bytes, int]] = list(reversed(_pre_encoded_chunks(pre_encoded)))
                     compressor = zstd.ZstdCompressor(level=1)
                     n_promoted = len(PROMOTED_CF_COLUMNS)
                     while pending_pre:
                         rb_zstd, chunk_rows = pending_pre.pop()
-                        uncomp_bytes = _zstd_content_size(rb_zstd)
-                        if uncomp_bytes is not None:
-                            self._record_request_facts_row_bytes(uncomp_bytes, chunk_rows)
+                        if table == "request_facts":
+                            uncomp_bytes = _zstd_content_size(rb_zstd)
+                            if uncomp_bytes is not None:
+                                self._record_request_facts_row_bytes(uncomp_bytes, chunk_rows)
                         _maybe_heartbeat()
                         try:
                             written = insert_rb(
@@ -948,7 +977,7 @@ class BaseClickHouseBatchAdapter:
                             )
                         except Exception as exc:
                             can_verify_by_summary = False
-                            if _is_memory_limit_error(exc) and chunk_rows > 1:
+                            if table == "request_facts" and _is_memory_limit_error(exc) and chunk_rows > 1:
                                 raw_rb = _decompress_zstd_chunk(rb_zstd)
                                 (left_rb, left_n), (right_rb, right_n) = _split_request_facts_rowbinary(
                                     raw_rb, chunk_rows, n_promoted
@@ -1148,12 +1177,13 @@ class BaseClickHouseBatchAdapter:
                 table=table,
                 secondary_tables=secondary_tables,
                 columns=columns,
-                mapped_rows=_ensure_mapped(),
+                mapped_rows=None if pre_encoded is not None else _ensure_mapped(),
                 batch=batch,
                 batch_uuid=batch_uuid,
                 existing=existing,
                 version=version,
                 last_publication_at=last_publication_at,
+                pre_encoded=pre_encoded,
             )
         if v2_columns is not None and table == "request_facts":
             v2_bounds: tuple[datetime, datetime] | None = None
@@ -1173,7 +1203,9 @@ class BaseClickHouseBatchAdapter:
                 version=version,
                 last_publication_at=last_publication_at,
                 batch_digest=batch_digest,
-                pre_encoded_chunks=pre_encoded.rb_zstd_chunks_v2 if pre_encoded is not None else None,
+                pre_encoded_chunks=(
+                    pre_encoded.rb_zstd_chunks_v2 if isinstance(pre_encoded, PreEncodedRequestFacts) else None
+                ),
                 mapped_rows=v2_mapped_rows,
                 ts_bounds=v2_bounds,
             )
@@ -1322,8 +1354,18 @@ class BaseClickHouseBatchAdapter:
     def _prepare_batch_insert(self, batch: HighScaleBatch, batch_uuid: str) -> _PreparedTableInsert:
         raise NotImplementedError
 
+    def insert_pre_encoded(
+        self,
+        batch: HighScaleBatch,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable,
+    ) -> InsertReceipt:
+        raise ValueError("pre-encoded RowBinary inserts are not supported by this adapter")
+
     def _prepare_batch_insert_with_pre_encoded(
-        self, batch: HighScaleBatch, batch_uuid: str, pre_encoded: PreEncodedRequestFacts | None
+        self,
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None,
     ) -> _PreparedTableInsert:
         if pre_encoded is not None:
             raise ValueError("pre-encoded RowBinary inserts are not supported by this adapter")
@@ -1351,7 +1393,7 @@ class BaseClickHouseBatchAdapter:
         *,
         max_workers: int = 1,
         on_visible: Callable[[InsertReceipt], None] | None = None,
-        pre_encoded_by_batch_id: Mapping[str, PreEncodedRequestFacts] | None = None,
+        pre_encoded_by_batch_id: Mapping[str, PreEncodedRequestFacts | PreEncodedDerivedTable] | None = None,
         adapters_by_batch_id: Mapping[str, BaseClickHouseBatchAdapter] | None = None,
         before_visible: Callable[[], None] | None = None,
         required_batch_ids: frozenset[str] = frozenset(),
@@ -1625,13 +1667,80 @@ class BaseClickHouseBatchAdapter:
         table: str,
         secondary_tables: Sequence[str],
         columns: list[str],
-        mapped_rows: Sequence[tuple[Any, ...]],
+        mapped_rows: Sequence[tuple[Any, ...]] | None,
         batch: HighScaleBatch,
         batch_uuid: str,
         existing: dict[str, Any] | None,
         version: int,
         last_publication_at: float | None,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
     ) -> tuple[int, float | None]:
+        if pre_encoded is not None:
+            expected = pre_encoded.row_count
+            ts_bounds = (pre_encoded.min_ts, pre_encoded.max_ts)
+            chunks = _pre_encoded_chunks(pre_encoded)
+            insert_rb = getattr(self._client, "insert_rowbinary", None)
+            if not callable(insert_rb):
+                raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded batches")
+            for sec_table in secondary_tables:
+                sec_existing = (
+                    0
+                    if existing is None
+                    else self._count_rows(sec_table, batch, batch_uuid, columns=columns, ts_bounds=ts_bounds)
+                )
+                if sec_existing == expected:
+                    continue
+                if sec_existing != 0:
+                    self._client.delete_batch_rows(table, batch_uuid)
+                    raise PartialInsert(sec_existing)
+                inserted_any = False
+                can_verify_by_summary = existing is None
+                verified_written_rows = 0
+                try:
+                    for rb_zstd, chunk_rows in chunks:
+                        if last_publication_at is None or _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
+                            version += 1
+                            last_publication_at = _monotonic()
+                            self._insert_publication(
+                                batch,
+                                batch_uuid,
+                                version=version,
+                                state="pending",
+                                visible_rows=0,
+                                batch_digest=pre_encoded.digest,
+                                expected_rows=expected,
+                            )
+                        written = insert_rb(
+                            sec_table,
+                            columns,
+                            rb_zstd,
+                            chunk_rows,
+                            batch_ids={batch_uuid},
+                            compressed=True,
+                        )
+                        if _written_rows_match(written, chunk_rows):
+                            verified_written_rows += written
+                        else:
+                            can_verify_by_summary = False
+                        inserted_any = True
+                except Exception:
+                    if inserted_any:
+                        try:
+                            self._client.delete_batch_rows(sec_table, batch_uuid)
+                        except Exception:
+                            logger.debug("cleanup after secondary pre-encoded insert failure failed", exc_info=True)
+                    raise
+                sec_existing = (
+                    expected
+                    if existing is None and can_verify_by_summary and verified_written_rows == expected
+                    else self._count_rows(sec_table, batch, batch_uuid, columns=columns, ts_bounds=ts_bounds)
+                )
+                if sec_existing != expected:
+                    self._client.delete_batch_rows(table, batch_uuid)
+                    raise PartialInsert(sec_existing)
+            return version, last_publication_at
+        if mapped_rows is None:
+            raise ValueError("mapped_rows are required when syncing secondary tables without pre_encoded data")
         expected = len(batch.rows)
         for sec_table in secondary_tables:
             sec_existing = (
@@ -1719,6 +1828,14 @@ class BaseClickHouseBatchAdapter:
             where_sql += (
                 " AND event_timestamp >= {min_ts:DateTime64(3, 'UTC')}"
                 " AND event_timestamp <= {max_ts:DateTime64(3, 'UTC')}"
+            )
+            params["min_ts"] = min_ts
+            params["max_ts"] = max_ts
+        elif ts_bounds is not None and "bucket_start" in columns:
+            min_ts, max_ts = ts_bounds
+            where_sql += (
+                " AND bucket_start >= toDateTime({min_ts:DateTime64(3, 'UTC')})"
+                " AND bucket_start <= toDateTime({max_ts:DateTime64(3, 'UTC')})"
             )
             params["min_ts"] = min_ts
             params["max_ts"] = max_ts
@@ -2169,18 +2286,25 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         self,
         batch: HighScaleBatch,
         *,
-        pre_encoded: PreEncodedRequestFacts | None = None,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
     ) -> InsertReceipt:
         batch_uuid = _batch_uuid(batch)
         with self._batch_lock(batch_uuid):
             return self._insert_locked(batch, batch_uuid, pre_encoded=pre_encoded)
 
-    def insert_pre_encoded(self, batch: HighScaleBatch, pre_encoded: PreEncodedRequestFacts) -> InsertReceipt:
-        """Insert a pre-encoded ``request_facts`` batch without computing ``batch.digest`` or re-encoding."""
+    def insert_pre_encoded(
+        self,
+        batch: HighScaleBatch,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable,
+    ) -> InsertReceipt:
+        """Insert a pre-encoded ``request_facts`` or ``cmcd`` batch without computing ``batch.digest`` or re-encoding."""
         return self.insert(batch, pre_encoded=pre_encoded)
 
     def _prepare_batch_insert_with_pre_encoded(
-        self, batch: HighScaleBatch, batch_uuid: str, pre_encoded: PreEncodedRequestFacts | None
+        self,
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None,
     ) -> _PreparedTableInsert:
         return self._prepare_batch_insert(batch, batch_uuid, pre_encoded=pre_encoded)
 
@@ -2189,14 +2313,26 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         batch: HighScaleBatch,
         batch_uuid: str,
         *,
-        pre_encoded: PreEncodedRequestFacts | None = None,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
     ) -> _PreparedTableInsert:
         table = _DOMAIN_TABLES.get(batch.domain)
         if table is None or table not in CLICKHOUSE_HIGH_SCALE_TABLES:
             raise ValueError(f"unsupported high-scale domain: {batch.domain}")
         if pre_encoded is not None:
-            if batch.domain != "request":
-                raise ValueError("pre-encoded RowBinary inserts only support the request domain")
+            if batch.domain == "cmcd":
+                _validate_pre_encoded_derived(pre_encoded, "cmcd")
+                if not callable(getattr(self._client, "insert_rowbinary", None)):
+                    raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded batches")
+                return _PreparedTableInsert(
+                    table=table,
+                    columns=list(_DOMAIN_COLUMNS["cmcd"]),
+                    mapped_rows=None,
+                    batch=batch,
+                    batch_uuid=batch_uuid,
+                    pre_encoded=pre_encoded,
+                )
+            if batch.domain != "request" or not isinstance(pre_encoded, PreEncodedRequestFacts):
+                raise ValueError("pre-encoded RowBinary inserts only support request (PreEncodedRequestFacts) and cmcd")
             if (
                 pre_encoded.row_count <= 0
                 or not pre_encoded.digest.startswith("sha256:")
@@ -2278,7 +2414,7 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         batch: HighScaleBatch,
         batch_uuid: str,
         *,
-        pre_encoded: PreEncodedRequestFacts | None = None,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
     ) -> InsertReceipt:
         prepared = self._prepare_batch_insert(batch, batch_uuid, pre_encoded=pre_encoded)
         return self._publish_table_rows(
@@ -2616,7 +2752,7 @@ class ClickHousePublication:
         self,
         batch: HighScaleBatch,
         *,
-        pre_encoded: PreEncodedRequestFacts | None = None,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
     ) -> PublicationResult:
         expected_rows = pre_encoded.row_count if pre_encoded is not None else len(batch.rows)
         batch_digest = pre_encoded.digest if pre_encoded is not None else batch.digest
@@ -2641,7 +2777,7 @@ class ClickHousePublication:
                 return PublicationResult(batch.batch_id, manifest.status, manifest.visible_rows, True)
 
         if pre_encoded is not None:
-            if not isinstance(self._client, ClickHouseBatchAdapter):
+            if not isinstance(self._client, BaseClickHouseBatchAdapter):
                 raise ValueError("ClickHouse client does not support insert_pre_encoded")
             receipt = self._client.insert_pre_encoded(batch, pre_encoded)
         else:
@@ -2702,7 +2838,7 @@ class ClickHousePublication:
         batches: Sequence[HighScaleBatch],
         *,
         max_workers: int = 1,
-        pre_encoded_by_batch_id: Mapping[str, PreEncodedRequestFacts] | None = None,
+        pre_encoded_by_batch_id: Mapping[str, PreEncodedRequestFacts | PreEncodedDerivedTable] | None = None,
         publications_by_batch_id: Mapping[str, ClickHousePublication] | None = None,
         before_visible: Callable[[], None] | None = None,
         required_batch_ids: frozenset[str] = frozenset(),

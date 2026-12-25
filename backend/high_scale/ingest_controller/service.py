@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
+    from backend.high_scale._native import PreEncodedDerivedTable
     from backend.high_scale.query_service import QueryClient
 
 from backend.core.cache_state import _CH_WHITESPACE, _SUFFIX_RUN, _base_regex, ch_outcome_in
@@ -83,7 +84,11 @@ from backend.high_scale.archive import (
     ServingWatermark,
     _batch_uuid,
 )
-from backend.high_scale.archive.clickhouse_batch import _PreparedTableInsert
+from backend.high_scale.archive.clickhouse_batch import (
+    PreEncodedRequestFacts,
+    _PreparedTableInsert,
+    _validate_pre_encoded_derived,
+)
 from backend.high_scale.capture import capture_mask
 from backend.models.analytics import AssetsAggregatesResponse, AssetsRequest
 from backend.repositories.utils.response_cache import (
@@ -744,17 +749,51 @@ def _bucket_start(value: Any) -> datetime:
 
 
 class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
-    def insert(self, batch: HighScaleBatch) -> InsertReceipt:
+    def insert(
+        self,
+        batch: HighScaleBatch,
+        *,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
+    ) -> InsertReceipt:
         batch_uuid = _batch_uuid(batch)
         with self._batch_lock(batch_uuid):
-            return self._insert_locked(batch, batch_uuid)
+            return self._insert_locked(batch, batch_uuid, pre_encoded=pre_encoded)
 
-    def _prepare_batch_insert(self, batch: HighScaleBatch, batch_uuid: str) -> _PreparedTableInsert:
+    def insert_pre_encoded(
+        self,
+        batch: HighScaleBatch,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable,
+    ) -> InsertReceipt:
+        """Insert a pre-encoded aggregate batch without computing ``batch.digest`` or re-encoding."""
+        return self.insert(batch, pre_encoded=pre_encoded)
+
+    def _prepare_batch_insert_with_pre_encoded(
+        self,
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None,
+    ) -> _PreparedTableInsert:
+        return self._prepare_batch_insert(batch, batch_uuid, pre_encoded=pre_encoded)
+
+    def _prepare_batch_insert(
+        self,
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        *,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
+    ) -> _PreparedTableInsert:
         if batch.domain not in _AGGREGATE_TABLES and batch.domain not in _ORIGIN_COLUMNS:
             raise ValueError(f"unsupported aggregate domain: {batch.domain}")
-        if not batch.rows:
+        if pre_encoded is not None:
+            _validate_pre_encoded_derived(pre_encoded, batch.domain)
+            if not callable(getattr(self._client, "insert_rowbinary", None)):
+                raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded batches")
+            if batch.domain == "request_aggregate" and isinstance(pre_encoded, PreEncodedRequestFacts):
+                raise ValueError("request_aggregate requires PreEncodedDerivedTable with touched_hours")
+        elif not batch.rows:
             raise ValueError("aggregate batch must contain at least one row")
         secondary_tables: tuple[str, ...] = ()
+        mapped_rows: list[tuple[Any, ...]] | None = None
         if batch.domain in _ORIGIN_COLUMNS:
             table, metric_columns = _ORIGIN_COLUMNS[batch.domain]
             if batch.domain == "performance_dimensions":
@@ -773,53 +812,57 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                 elif v2_write:
                     secondary_tables = (PERFORMANCE_DIMENSIONS_V2_TABLE,)
             columns = ["service_id", "bucket_start", *metric_columns, "batch_id", "publication_state"]
-            defaults: dict[str, Any] = (
-                {
-                    "first_byte_count": 0,
-                    "last_byte_count": 0,
-                    "semantic_version": 1,
-                    "ttl_lt_60s": 0,
-                    "ttl_1m_1h": 0,
-                    "ttl_1h_1d": 0,
-                    "ttl_gt_1d": 0,
-                    "ttl_semantic_version": 0,
-                }
-                if batch.domain == "performance_summary"
-                else {"latency_min_us": None, "latency_max_us": None, "semantic_version": 1}
-                if batch.domain == "performance_dimensions"
-                else {"capture_v1": 0, "semantic_version": 1}
-                if batch.domain in ("origin_summary", "origin_dimensions", "assets_dims")
-                else {"semantic_version": 1}
-                if batch.domain == "assets_hotspots"
-                else {}
-            )
-            mapped_rows = [
-                (
-                    batch.service_id,
-                    _bucket_start(row["bucket_start"]),
-                    *(row[col] if col not in defaults else row.get(col, defaults[col]) for col in metric_columns),
-                    batch_uuid,
-                    "visible",
+            if pre_encoded is None:
+                defaults: dict[str, Any] = (
+                    {
+                        "first_byte_count": 0,
+                        "last_byte_count": 0,
+                        "semantic_version": 1,
+                        "ttl_lt_60s": 0,
+                        "ttl_1m_1h": 0,
+                        "ttl_1h_1d": 0,
+                        "ttl_gt_1d": 0,
+                        "ttl_semantic_version": 0,
+                    }
+                    if batch.domain == "performance_summary"
+                    else {"latency_min_us": None, "latency_max_us": None, "semantic_version": 1}
+                    if batch.domain == "performance_dimensions"
+                    else {"capture_v1": 0, "semantic_version": 1}
+                    if batch.domain in ("origin_summary", "origin_dimensions", "assets_dims")
+                    else {"semantic_version": 1}
+                    if batch.domain == "assets_hotspots"
+                    else {}
                 )
-                for row in batch.rows
-            ]
+                mapped_rows = [
+                    (
+                        batch.service_id,
+                        _bucket_start(row["bucket_start"]),
+                        *(row[col] if col not in defaults else row.get(col, defaults[col]) for col in metric_columns),
+                        batch_uuid,
+                        "visible",
+                    )
+                    for row in batch.rows
+                ]
         else:
             table, metric_col = _AGGREGATE_TABLES[batch.domain]
             columns = ["service_id", "bucket_start", "dimension", "value", metric_col, "batch_id", "publication_state"]
-            # Readers find the hours a half-written batch touches by these rows, so they must land before the rest.
-            ordered = sorted(batch.rows, key=lambda row: row["dimension"] not in ROLLUP_HOUR_DIMENSIONS)
-            mapped_rows = [
-                (
-                    batch.service_id,
-                    _bucket_start(row["bucket_start"]),
-                    str(row["dimension"]),
-                    str(row["value"]),
-                    int(row["count"]),
-                    batch_uuid,
-                    "visible",
-                )
-                for row in ordered
-            ]
+            if pre_encoded is None:
+                # Readers find the hours a half-written batch touches by these rows, so they must land before the rest.
+                ordered = sorted(batch.rows, key=lambda row: row["dimension"] not in ROLLUP_HOUR_DIMENSIONS)
+                mapped_rows = [
+                    (
+                        batch.service_id,
+                        _bucket_start(row["bucket_start"]),
+                        str(row["dimension"]),
+                        str(row["value"]),
+                        int(row["count"]),
+                        batch_uuid,
+                        "visible",
+                    )
+                    for row in ordered
+                ]
+            else:
+                ordered = []
             if batch.domain == "request_aggregate":
                 from dataclasses import replace
 
@@ -839,7 +882,11 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                             secondary_tables = (REQUEST_AGGREGATES_V2_TABLE,)
                 elif v2_write:
                     secondary_tables = (REQUEST_AGGREGATES_V2_TABLE,)
-                touched_hours = {_hour_utc(_bucket_start(row["bucket_start"])) for row in ordered}
+                touched_hours = (
+                    {_hour_utc(h) for h in pre_encoded.touched_hours}
+                    if pre_encoded is not None and not isinstance(pre_encoded, PreEncodedRequestFacts)
+                    else {_hour_utc(_bucket_start(row["bucket_start"])) for row in ordered}
+                )
                 orig_before_visible = batch.before_visible
 
                 def _mark_dirty_then_fence() -> None:
@@ -858,16 +905,24 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
             batch=batch,
             batch_uuid=batch_uuid,
             secondary_tables=secondary_tables,
+            pre_encoded=pre_encoded,
         )
 
-    def _insert_locked(self, batch: HighScaleBatch, batch_uuid: str) -> InsertReceipt:
-        prepared = self._prepare_batch_insert(batch, batch_uuid)
+    def _insert_locked(
+        self,
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        *,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
+    ) -> InsertReceipt:
+        prepared = self._prepare_batch_insert(batch, batch_uuid, pre_encoded=pre_encoded)
         return self._publish_table_rows(
             table=prepared.table,
             columns=prepared.columns,
             mapped_rows=prepared.mapped_rows,
             batch=prepared.batch,
             batch_uuid=prepared.batch_uuid,
+            pre_encoded=prepared.pre_encoded,
             secondary_tables=prepared.secondary_tables,
         )
 
