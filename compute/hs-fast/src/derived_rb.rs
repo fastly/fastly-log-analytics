@@ -22,6 +22,10 @@ pub(crate) const KNOWN_DERIVED_DOMAINS: &[&str] = &[
     "assets_dims",
     "assets_hotspots",
     "cmcd",
+    "value_summary",
+    "cmcd_summary",
+    "cmcd_dims",
+    "cmcd_session_minute",
 ];
 
 thread_local! {
@@ -232,6 +236,40 @@ pub(crate) fn write_rb_opt_f64(out: &mut Vec<u8>, val: Option<f64>) -> Result<()
 }
 
 #[inline]
+pub(crate) fn write_rb_u16(out: &mut Vec<u8>, val: u16) {
+    out.extend_from_slice(&val.to_le_bytes());
+}
+
+#[inline]
+pub(crate) fn write_rb_map_u16_u64(out: &mut Vec<u8>, map: &AHashMap<u16, u64>) {
+    write_varuint(out, map.len());
+    if map.is_empty() {
+        return;
+    }
+    let mut pairs: Vec<(u16, u64)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+    if pairs.len() > 1 {
+        pairs.sort_unstable_by_key(|&(k, _)| k);
+    }
+    for (k, v) in pairs {
+        out.extend_from_slice(&k.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// Shared UInt16 log-bucket slot (0 for <= 0, else clamp(floor(ln(v/100)/ln(600000)*672)+256, 1, 2047)).
+#[inline]
+pub(crate) fn log_hist_slot_u16(val: f64) -> Option<u16> {
+    if !val.is_finite() {
+        return None;
+    }
+    if val <= 0.0 {
+        return Some(0);
+    }
+    let raw_slot = (((val / 100.0).ln() / 600_000.0_f64.ln()) * 672.0).floor() as i64;
+    Some((raw_slot + 256).clamp(1, 2047) as u16)
+}
+
+#[inline]
 pub(crate) fn write_rb_opt_u32(out: &mut Vec<u8>, val: Option<u32>) {
     match val {
         None => out.push(1u8),
@@ -376,6 +414,30 @@ impl DigestWriter {
     }
 
     #[inline]
+    pub(crate) fn map_u16_u64_field(&mut self, key: &str, map: &AHashMap<u16, u64>) {
+        self.write_key(key);
+        self.buf.push(b'{');
+        if !map.is_empty() {
+            let mut pairs: Vec<(u16, u64)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+            if pairs.len() > 1 {
+                pairs.sort_unstable_by_key(|&(k, _)| k);
+            }
+            for (i, (k, v)) in pairs.into_iter().enumerate() {
+                if i > 0 {
+                    self.buf.push(b',');
+                }
+                self.buf.push(b'"');
+                self.buf
+                    .extend_from_slice(format_u64_stack(k as u64, &mut self.nbuf));
+                self.buf.extend_from_slice(b"\":");
+                self.buf
+                    .extend_from_slice(format_u64_stack(v, &mut self.nbuf));
+            }
+        }
+        self.buf.push(b'}');
+    }
+
+    #[inline]
     pub(crate) fn json_val_field(&mut self, key: &str, val: &JsonValue) {
         self.write_key(key);
         write_canonical_json_value(&mut self.buf, val);
@@ -399,7 +461,7 @@ impl DigestWriter {
     }
 }
 
-fn parse_cmcd_asn(val: Option<&JsonValue>) -> Result<Option<u32>, &'static str> {
+pub(crate) fn parse_cmcd_asn(val: Option<&JsonValue>) -> Result<Option<u32>, &'static str> {
     match val {
         None | Some(JsonValue::Bool(_)) => Ok(None),
         Some(JsonValue::Int(i)) => {

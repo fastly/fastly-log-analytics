@@ -80,7 +80,7 @@ struct DimSpec {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CacheOutcome {
+pub(crate) enum CacheOutcome {
     Hit,
     Miss,
     Pass,
@@ -90,7 +90,7 @@ enum CacheOutcome {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CacheOrigin {
+pub(crate) enum CacheOrigin {
     None,
     Fetched,
     Unknown,
@@ -239,7 +239,7 @@ impl ProjectionConfig {
         })
     }
 
-    fn classify_cache_state(&self, state: &str) -> (CacheOutcome, CacheOrigin) {
+    pub(crate) fn classify_cache_state(&self, state: &str) -> (CacheOutcome, CacheOrigin) {
         let trimmed = trim_ascii_ws(state);
         let upper = trimmed.to_ascii_uppercase();
         let mut base = upper.as_str();
@@ -315,7 +315,7 @@ pub(crate) fn py_strip(s: &str) -> &str {
 }
 
 #[inline]
-fn row_text(val: Option<&JsonValue>) -> &str {
+pub(crate) fn row_text(val: Option<&JsonValue>) -> &str {
     match val {
         Some(JsonValue::Str(s)) => py_strip(s),
         _ => "",
@@ -361,7 +361,7 @@ fn effective_verification_state<'a>(
     }
 }
 
-fn finite_float(val: Option<&JsonValue>) -> Option<f64> {
+pub(crate) fn finite_float(val: Option<&JsonValue>) -> Option<f64> {
     let v = val?;
     match v {
         JsonValue::Float(f) => f.is_finite().then_some(*f),
@@ -471,7 +471,7 @@ fn ch_float_or_none(s: &str) -> Option<f64> {
     }
 }
 
-fn format_bucket_iso(bkt_ms: i64) -> String {
+pub(crate) fn format_bucket_iso(bkt_ms: i64) -> String {
     let total_secs = bkt_ms.div_euclid(1000);
     let days = total_secs.div_euclid(86_400);
     let sec_of_day = total_secs.rem_euclid(86_400);
@@ -789,6 +789,35 @@ struct NetworkAcc {
     ttfbs: Vec<f64>,
     ploss_sum: f64,
     ploss_count: u64,
+    bytes: u64,
+    cache_hits: u64,
+    cache_cacheable: u64,
+    delivery_rate_sum: f64,
+    delivery_rate_count: u64,
+    non_tq_count: u64,
+    retrans_pos_count: u64,
+    retrans_unverified_count: u64,
+    tcp_count: u64,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    rtt_mins: Vec<f64>,
+    rtt_congs: Vec<f64>,
+    rtt_vars: Vec<f64>,
+    throughputs: Vec<f64>,
+}
+
+const NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION: u8 = 2;
+
+#[inline]
+fn clean_network_proto(raw: &str) -> &str {
+    match raw {
+        "3.0" | "3" => "HTTP/3",
+        "2.0" | "2" => "HTTP/2",
+        "1.1" => "HTTP/1.1",
+        "1.0" => "HTTP/1.0",
+        "" => "Other",
+        other => other,
+    }
 }
 
 struct AssetsDimAcc {
@@ -830,6 +859,7 @@ pub(crate) struct ProjectionAccumulator<'a> {
     retrans_bit: u32,
     encoding_bit: u32,
     emit_assets: bool,
+    network_v2: bool,
     // dimension_counts: <500 uses direct flat insertion-ordered counter; >=500 groups raw strings per (bkt, dim).
     dim_small: Option<OrderedCounter<(usize, String, i64)>>,
     dim_large_buckets: Vec<(i64, Vec<OrderedCounter<String>>)>,
@@ -853,6 +883,7 @@ impl<'a> ProjectionAccumulator<'a> {
         handle: &'a HsFastHandle,
         total_rows: usize,
         emit_assets: bool,
+        network_v2: bool,
     ) -> Result<Self, &'static str> {
         let cfg = handle
             .projection_config
@@ -863,6 +894,7 @@ impl<'a> ProjectionAccumulator<'a> {
             retrans_bit: handle.retrans_bit,
             encoding_bit: handle.encoding_bit,
             emit_assets,
+            network_v2,
             dim_small: (total_rows < 500).then(OrderedCounter::new),
             dim_large_buckets: Vec::new(),
             dim_large_bkt_idx: AHashMap::new(),
@@ -1183,6 +1215,59 @@ impl<'a> ProjectionAccumulator<'a> {
             let tcp_rtt = finite_float(row.event.get("tcp_rtt"));
             let ploss = finite_float(row.event.get("ploss"));
             let c_speed = row_text(row.event.get("c_speed"));
+            let net_v2 = self.network_v2;
+            let resp_bytes_u64 = if net_v2 {
+                optional_int(row.event.get("resp_bytes"))
+                    .filter(|&v| v > 0)
+                    .map_or(0, |v| u64::try_from(v).unwrap_or(u64::MAX))
+            } else {
+                0
+            };
+            let is_hit = cache_outcome == CacheOutcome::Hit;
+            let is_cacheable = is_hit || cache_outcome == CacheOutcome::Miss;
+            let delivery_rate = if net_v2 {
+                finite_float(row.event.get("delivery_rate"))
+            } else {
+                None
+            };
+            let transport = if net_v2 {
+                row_text(row.event.get("transport"))
+            } else {
+                ""
+            };
+            let is_tcp = net_v2 && transport == "tcp";
+            let is_non_tq = net_v2 && transport != "tcp" && transport != "quic";
+            let retrans_pos =
+                is_tcp && finite_float(row.event.get("retrans")).is_some_and(|x| x > 0.0);
+            // Inspect row.mask directly; `captured` clears retrans_bit above.
+            let retrans_unverified = is_tcp && (row.mask & self.retrans_bit) == 0;
+            let rtt_min = if net_v2 {
+                finite_float(row.event.get("rtt_min"))
+            } else {
+                None
+            };
+            let rtt_var = if net_v2 {
+                finite_float(row.event.get("rtt_var"))
+            } else {
+                None
+            };
+            let lat_val = if net_v2 {
+                finite_float(row.event.get("lat"))
+            } else {
+                None
+            };
+            let lon_val = if net_v2 {
+                finite_float(row.event.get("lon"))
+            } else {
+                None
+            };
+            let throughput_bps = if net_v2 && is_hit {
+                elapsed
+                    .filter(|&e| e > 0.0)
+                    .map(|e| (resp_bytes_u64 as f64) * 1_000_000.0 / e)
+            } else {
+                None
+            };
             let update_net = |dims: &mut AHashMap<NetDimKey, NetworkAcc>,
                               dim: &'static str,
                               val: &str,
@@ -1194,6 +1279,15 @@ impl<'a> ProjectionAccumulator<'a> {
                 acc.errors += is_error as u64;
                 if let Some(r) = tcp_rtt.filter(|&x| x > 0.0) {
                     acc.tcp_rtts.push(r);
+                    if net_v2 && dim == "asn" {
+                        if let Some(rm) = rtt_min {
+                            acc.rtt_mins.push(rm);
+                            acc.rtt_congs.push(r - rm);
+                        }
+                        if let Some(rv) = rtt_var {
+                            acc.rtt_vars.push(rv);
+                        }
+                    }
                 }
                 if let Some(t) = ttfb.filter(|&x| x > 0.0) {
                     acc.ttfbs.push(t);
@@ -1201,6 +1295,32 @@ impl<'a> ProjectionAccumulator<'a> {
                 if let Some(p) = ploss {
                     acc.ploss_sum += p;
                     acc.ploss_count += 1;
+                }
+                if net_v2 {
+                    acc.bytes = acc.bytes.saturating_add(resp_bytes_u64);
+                    acc.cache_hits += is_hit as u64;
+                    acc.cache_cacheable += is_cacheable as u64;
+                    if let Some(dr) = delivery_rate {
+                        acc.delivery_rate_sum += dr;
+                        acc.delivery_rate_count += 1;
+                    }
+                    acc.non_tq_count += is_non_tq as u64;
+                    acc.retrans_pos_count += retrans_pos as u64;
+                    acc.retrans_unverified_count += retrans_unverified as u64;
+                    acc.tcp_count += is_tcp as u64;
+                    if dim == "geo" {
+                        if acc.lat.is_none() {
+                            acc.lat = lat_val;
+                        }
+                        if acc.lon.is_none() {
+                            acc.lon = lon_val;
+                        }
+                    }
+                    if dim == "asn" {
+                        if let Some(tp) = throughput_bps {
+                            acc.throughputs.push(tp);
+                        }
+                    }
                 }
             };
             let country = row_text(row.event.get("country"));
@@ -1216,6 +1336,20 @@ impl<'a> ProjectionAccumulator<'a> {
             let region = row_text(row.event.get("region"));
             if !region.is_empty() {
                 update_net(&mut self.net_dims, "region", region, "");
+            }
+            if net_v2 {
+                update_net(&mut self.net_dims, "summary", "", "");
+                let proto = clean_network_proto(row_text(row.event.get("proto")));
+                update_net(&mut self.net_dims, "proto", proto, "");
+                if !country.is_empty() && tcp_rtt.is_some_and(|x| x > 0.0) {
+                    let city = row_text(row.event.get("city"));
+                    let metro = match row.event.get("metro") {
+                        None | Some(JsonValue::Null) => String::new(),
+                        Some(v) => json_scalar_to_py_str(v).unwrap_or_default(),
+                    };
+                    let geo_key = format!("{country}\t{city}\t{region}\t{metro}");
+                    update_net(&mut self.net_dims, "geo", &geo_key, "");
+                }
             }
         }
 
@@ -2211,7 +2345,7 @@ impl<'a> ProjectionAccumulator<'a> {
             }
         }
 
-        // 8. network.dimension_rows (exact current DDL column set)
+        // 8. network.dimension_rows (v7 18-col layout or v8 43-col layout)
         if let Some(out) = json_out.as_deref_mut() {
             out.extend_from_slice(b"]},\"network\":{\"dimension_rows\":[");
         }
@@ -2235,6 +2369,26 @@ impl<'a> ProjectionAccumulator<'a> {
                     Some(acc.tcp_rtts.iter().sum::<f64>())
                 };
                 let ploss_sum_opt = (acc.ploss_count > 0).then_some(acc.ploss_sum);
+                let (rtt_sk, ttfb_sk, rtt_min_sk, rtt_cong_sk, rtt_var_sk, tp_sk) =
+                    if self.network_v2 {
+                        (
+                            sketch(self.cfg, &acc.tcp_rtts),
+                            sketch(self.cfg, &acc.ttfbs),
+                            sketch(self.cfg, &acc.rtt_mins),
+                            sketch(self.cfg, &acc.rtt_congs),
+                            sketch(self.cfg, &acc.rtt_vars),
+                            sketch(self.cfg, &acc.throughputs),
+                        )
+                    } else {
+                        (
+                            (Vec::new(), Vec::new()),
+                            (Vec::new(), Vec::new()),
+                            (Vec::new(), Vec::new()),
+                            (Vec::new(), Vec::new()),
+                            (Vec::new(), Vec::new()),
+                            (Vec::new(), Vec::new()),
+                        )
+                    };
                 if let Some(out) = json_out.as_deref_mut() {
                     if i > 0 {
                         out.push(b',');
@@ -2269,6 +2423,64 @@ impl<'a> ProjectionAccumulator<'a> {
                     write_opt_float(out, ttfb_p50);
                     out.extend_from_slice(b",\"ttfb_p95_us\":");
                     write_opt_float(out, ttfb_p95);
+                    if self.network_v2 {
+                        out.extend_from_slice(b",\"bytes\":");
+                        out.extend_from_slice(format_u64_stack(acc.bytes, &mut nbuf));
+                        out.extend_from_slice(b",\"cache_hits\":");
+                        out.extend_from_slice(format_u64_stack(acc.cache_hits, &mut nbuf));
+                        out.extend_from_slice(b",\"cache_cacheable\":");
+                        out.extend_from_slice(format_u64_stack(acc.cache_cacheable, &mut nbuf));
+                        out.extend_from_slice(b",\"delivery_rate_sum\":");
+                        write_pydantic_float(out, acc.delivery_rate_sum);
+                        out.extend_from_slice(b",\"delivery_rate_count\":");
+                        out.extend_from_slice(format_u64_stack(acc.delivery_rate_count, &mut nbuf));
+                        out.extend_from_slice(b",\"non_tq_count\":");
+                        out.extend_from_slice(format_u64_stack(acc.non_tq_count, &mut nbuf));
+                        out.extend_from_slice(b",\"retrans_pos_count\":");
+                        out.extend_from_slice(format_u64_stack(acc.retrans_pos_count, &mut nbuf));
+                        out.extend_from_slice(b",\"retrans_unverified_count\":");
+                        out.extend_from_slice(format_u64_stack(
+                            acc.retrans_unverified_count,
+                            &mut nbuf,
+                        ));
+                        out.extend_from_slice(b",\"tcp_count\":");
+                        out.extend_from_slice(format_u64_stack(acc.tcp_count, &mut nbuf));
+                        out.extend_from_slice(b",\"lat\":");
+                        write_opt_float(out, acc.lat);
+                        out.extend_from_slice(b",\"lon\":");
+                        write_opt_float(out, acc.lon);
+                        out.extend_from_slice(b",\"ttfb_count\":");
+                        out.extend_from_slice(format_u64_stack(acc.ttfbs.len() as u64, &mut nbuf));
+                        out.extend_from_slice(b",\"tcp_rtt_sk_v\":");
+                        write_f64_list(out, &rtt_sk.0);
+                        out.extend_from_slice(b",\"tcp_rtt_sk_w\":");
+                        write_u64_list(out, &rtt_sk.1, &mut nbuf);
+                        out.extend_from_slice(b",\"ttfb_sk_v\":");
+                        write_f64_list(out, &ttfb_sk.0);
+                        out.extend_from_slice(b",\"ttfb_sk_w\":");
+                        write_u64_list(out, &ttfb_sk.1, &mut nbuf);
+                        out.extend_from_slice(b",\"rtt_min_sk_v\":");
+                        write_f64_list(out, &rtt_min_sk.0);
+                        out.extend_from_slice(b",\"rtt_min_sk_w\":");
+                        write_u64_list(out, &rtt_min_sk.1, &mut nbuf);
+                        out.extend_from_slice(b",\"rtt_cong_sk_v\":");
+                        write_f64_list(out, &rtt_cong_sk.0);
+                        out.extend_from_slice(b",\"rtt_cong_sk_w\":");
+                        write_u64_list(out, &rtt_cong_sk.1, &mut nbuf);
+                        out.extend_from_slice(b",\"rtt_var_sk_v\":");
+                        write_f64_list(out, &rtt_var_sk.0);
+                        out.extend_from_slice(b",\"rtt_var_sk_w\":");
+                        write_u64_list(out, &rtt_var_sk.1, &mut nbuf);
+                        out.extend_from_slice(b",\"throughput_sk_v\":");
+                        write_f64_list(out, &tp_sk.0);
+                        out.extend_from_slice(b",\"throughput_sk_w\":");
+                        write_u64_list(out, &tp_sk.1, &mut nbuf);
+                        out.extend_from_slice(b",\"semantic_version\":");
+                        out.extend_from_slice(format_u64_stack(
+                            NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION as u64,
+                            &mut nbuf,
+                        ));
+                    }
                     out.push(b'}');
                 }
                 if let Some(ref uuid_rb) = uuid_opt {
@@ -2288,26 +2500,99 @@ impl<'a> ProjectionAccumulator<'a> {
                     rb.extend_from_slice(&acc.ploss_count.to_le_bytes());
                     write_rb_opt_f64(&mut rb, ttfb_p50)?;
                     write_rb_opt_f64(&mut rb, ttfb_p95)?;
+                    if self.network_v2 {
+                        rb.extend_from_slice(&acc.bytes.to_le_bytes());
+                        rb.extend_from_slice(&acc.cache_hits.to_le_bytes());
+                        rb.extend_from_slice(&acc.cache_cacheable.to_le_bytes());
+                        write_rb_f64(&mut rb, acc.delivery_rate_sum)?;
+                        rb.extend_from_slice(&acc.delivery_rate_count.to_le_bytes());
+                        rb.extend_from_slice(&acc.non_tq_count.to_le_bytes());
+                        rb.extend_from_slice(&acc.retrans_pos_count.to_le_bytes());
+                        rb.extend_from_slice(&acc.retrans_unverified_count.to_le_bytes());
+                        rb.extend_from_slice(&acc.tcp_count.to_le_bytes());
+                        write_rb_opt_f64(&mut rb, acc.lat)?;
+                        write_rb_opt_f64(&mut rb, acc.lon)?;
+                        rb.extend_from_slice(&(acc.ttfbs.len() as u64).to_le_bytes());
+                        write_rb_arr_f64(&mut rb, &rtt_sk.0)?;
+                        write_rb_arr_u32(&mut rb, &rtt_sk.1)?;
+                        write_rb_arr_f64(&mut rb, &ttfb_sk.0)?;
+                        write_rb_arr_u32(&mut rb, &ttfb_sk.1)?;
+                        write_rb_arr_f64(&mut rb, &rtt_min_sk.0)?;
+                        write_rb_arr_u32(&mut rb, &rtt_min_sk.1)?;
+                        write_rb_arr_f64(&mut rb, &rtt_cong_sk.0)?;
+                        write_rb_arr_u32(&mut rb, &rtt_cong_sk.1)?;
+                        write_rb_arr_f64(&mut rb, &rtt_var_sk.0)?;
+                        write_rb_arr_u32(&mut rb, &rtt_var_sk.1)?;
+                        write_rb_arr_f64(&mut rb, &tp_sk.0)?;
+                        write_rb_arr_u32(&mut rb, &tp_sk.1)?;
+                        rb.push(NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION);
+                    }
                     rb.extend_from_slice(uuid_rb);
                     rb.push(2u8);
 
                     if let Some(ref mut d) = dw {
                         d.begin_row();
-                        d.str_field("bucket_start", &bkt_iso);
-                        d.str_field("c_speed", c_speed);
-                        d.str_field("dimension", dim);
-                        d.u64_field("errors", acc.errors);
-                        d.u64_field("ploss_count", acc.ploss_count);
-                        d.opt_f64_field("ploss_sum", ploss_sum_opt);
-                        d.u64_field("requests", acc.requests);
-                        d.u64_field("tcp_rtt_count", acc.tcp_rtts.len() as u64);
-                        d.opt_f64_field("tcp_rtt_p50_us", rtt_p50);
-                        d.opt_f64_field("tcp_rtt_p95_us", rtt_p95);
-                        d.opt_f64_field("tcp_rtt_p99_us", rtt_p99);
-                        d.opt_f64_field("tcp_rtt_sum", rtt_sum_opt);
-                        d.opt_f64_field("ttfb_p50_us", ttfb_p50);
-                        d.opt_f64_field("ttfb_p95_us", ttfb_p95);
-                        d.str_field("value", val);
+                        if self.network_v2 {
+                            d.str_field("bucket_start", &bkt_iso);
+                            d.u64_field("bytes", acc.bytes);
+                            d.str_field("c_speed", c_speed);
+                            d.u64_field("cache_cacheable", acc.cache_cacheable);
+                            d.u64_field("cache_hits", acc.cache_hits);
+                            d.u64_field("delivery_rate_count", acc.delivery_rate_count);
+                            d.f64_field("delivery_rate_sum", acc.delivery_rate_sum);
+                            d.str_field("dimension", dim);
+                            d.u64_field("errors", acc.errors);
+                            d.opt_f64_field("lat", acc.lat);
+                            d.opt_f64_field("lon", acc.lon);
+                            d.u64_field("non_tq_count", acc.non_tq_count);
+                            d.u64_field("ploss_count", acc.ploss_count);
+                            d.opt_f64_field("ploss_sum", ploss_sum_opt);
+                            d.u64_field("requests", acc.requests);
+                            d.u64_field("retrans_pos_count", acc.retrans_pos_count);
+                            d.u64_field("retrans_unverified_count", acc.retrans_unverified_count);
+                            d.f64_list_field("rtt_cong_sk_v", &rtt_cong_sk.0);
+                            d.u64_list_field("rtt_cong_sk_w", &rtt_cong_sk.1);
+                            d.f64_list_field("rtt_min_sk_v", &rtt_min_sk.0);
+                            d.u64_list_field("rtt_min_sk_w", &rtt_min_sk.1);
+                            d.f64_list_field("rtt_var_sk_v", &rtt_var_sk.0);
+                            d.u64_list_field("rtt_var_sk_w", &rtt_var_sk.1);
+                            d.u64_field(
+                                "semantic_version",
+                                NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION as u64,
+                            );
+                            d.u64_field("tcp_count", acc.tcp_count);
+                            d.u64_field("tcp_rtt_count", acc.tcp_rtts.len() as u64);
+                            d.opt_f64_field("tcp_rtt_p50_us", rtt_p50);
+                            d.opt_f64_field("tcp_rtt_p95_us", rtt_p95);
+                            d.opt_f64_field("tcp_rtt_p99_us", rtt_p99);
+                            d.f64_list_field("tcp_rtt_sk_v", &rtt_sk.0);
+                            d.u64_list_field("tcp_rtt_sk_w", &rtt_sk.1);
+                            d.opt_f64_field("tcp_rtt_sum", rtt_sum_opt);
+                            d.f64_list_field("throughput_sk_v", &tp_sk.0);
+                            d.u64_list_field("throughput_sk_w", &tp_sk.1);
+                            d.u64_field("ttfb_count", acc.ttfbs.len() as u64);
+                            d.opt_f64_field("ttfb_p50_us", ttfb_p50);
+                            d.opt_f64_field("ttfb_p95_us", ttfb_p95);
+                            d.f64_list_field("ttfb_sk_v", &ttfb_sk.0);
+                            d.u64_list_field("ttfb_sk_w", &ttfb_sk.1);
+                            d.str_field("value", val);
+                        } else {
+                            d.str_field("bucket_start", &bkt_iso);
+                            d.str_field("c_speed", c_speed);
+                            d.str_field("dimension", dim);
+                            d.u64_field("errors", acc.errors);
+                            d.u64_field("ploss_count", acc.ploss_count);
+                            d.opt_f64_field("ploss_sum", ploss_sum_opt);
+                            d.u64_field("requests", acc.requests);
+                            d.u64_field("tcp_rtt_count", acc.tcp_rtts.len() as u64);
+                            d.opt_f64_field("tcp_rtt_p50_us", rtt_p50);
+                            d.opt_f64_field("tcp_rtt_p95_us", rtt_p95);
+                            d.opt_f64_field("tcp_rtt_p99_us", rtt_p99);
+                            d.opt_f64_field("tcp_rtt_sum", rtt_sum_opt);
+                            d.opt_f64_field("ttfb_p50_us", ttfb_p50);
+                            d.opt_f64_field("ttfb_p95_us", ttfb_p95);
+                            d.str_field("value", val);
+                        }
                         d.end_row();
                     }
                     row_count += 1;
