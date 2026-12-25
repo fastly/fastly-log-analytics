@@ -333,27 +333,3 @@ INNER JOIN latest_markers AS m
     AND r.bucket_start = m.bucket_start
     AND r.batch_id = m.batch_id
     AND r.repair_generation = m.repair_generation;
-
-CREATE MATERIALIZED VIEW IF NOT EXISTS request_insight_hourly_v2_mv
-TO request_insight_hourly_v2
-AS SELECT service_id, bucket_start, k.1 AS shape, batch_id, publication_state,
-    k.2 AS url, k.3 AS country, k.4 AS cf_status, k.5 AS cf_cache, k.6 AS cf_transport, k.7 AS cf_ost, k.8 AS cf_p_type, k.9 AS cf_method, k.10 AS cf_c_type, k.11 AS cf_c_speed, k.12 AS cf_city, k.13 AS cf_region, k.14 AS cf_asn, k.15 AS cf_ua, k.16 AS cf_referer, k.17 AS cf_waf_sig,
-    sum(sample_weight) AS request_count,
-    count() AS row_count
-FROM (
-    SELECT service_id, toStartOfHour(event_timestamp) AS bucket_start, batch_id, publication_state,
-    `_cf_sample_prob` AS sample_prob,
-    ifNull(if(isFinite(toFloat64OrNull(sample_prob)) AND toFloat64OrNull(sample_prob) > 0 AND toFloat64OrNull(sample_prob) <= 1,
-        1.0 / toFloat64OrNull(sample_prob), 1.0), 1.0) AS sample_weight,
-    [('url_status', url, '', `_cf_status`, '', '', '', '', '', '', '', '', '', '', '', '', ''),
-     ('url_cache', url, '', '', `_cf_cache`, '', '', '', '', '', '', '', '', '', '', '', ''),
-     ('misc', '', '', '', `_cf_cache`, `_cf_transport`, `_cf_ost`, `_cf_p_type`, `_cf_method`, `_cf_c_type`, `_cf_c_speed`, '', '', '', '', '', ''),
-     ('geo', '', CAST(country AS String), `_cf_status`, '', '', '', '', '', '', '', `_cf_city`, `_cf_region`, '', '', '', ''),
-     ('asn', '', '', '', '', '', '', `_cf_p_type`, '', '', '', '', '', `_cf_asn`, '', '', ''),
-     ('ua', '', '', '', '', '', '', '', '', '', '', '', '', '', `_cf_ua`, '', ''),
-     ('referer', '', '', '', '', '', '', '', '', '', '', '', '', '', '', `_cf_referer`, ''),
-     ('waf', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', `_cf_waf_sig`)] AS keys
-    FROM request_facts
-)
-ARRAY JOIN keys AS k
-GROUP BY service_id, bucket_start, shape, batch_id, publication_state, url, country, cf_status, cf_cache, cf_transport, cf_ost, cf_p_type, cf_method, cf_c_type, cf_c_speed, cf_city, cf_region, cf_asn, cf_ua, cf_referer, cf_waf_sig;

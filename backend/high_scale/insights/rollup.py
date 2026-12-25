@@ -108,7 +108,7 @@ def _source_expr(field: str) -> str:
 
 
 def rollup_select_sql(where: str = "") -> str:
-    """The SELECT feeding the Insights hourly rollup (materialized view body and backfill source)."""
+    """The SELECT feeding the Insights hourly rollup (async backfill and repair source)."""
     tuples = ", ".join(
         "(" + ", ".join([f"'{shape}'"] + [_source_expr(f) if f in fields else "''" for f in ROLLUP_FIELDS]) + ")"
         for shape, fields in ROLLUP_SHAPES.items()

@@ -53,12 +53,13 @@ _HIGH_SCALE_PRESETS: list[dict[str, str]] = [
     },
     {
         "name": "SLO 5m error budget burn",
-        "description": "5-minute request and 5xx error counts from the SLO burn materialized view",
+        "description": "5-minute request and 5xx error counts from request_facts",
         "sql": (
-            "SELECT window_start, sum(total_requests) AS requests, "
-            "sum(error_requests) AS errors, "
+            "SELECT toStartOfFiveMinutes(event_timestamp) AS window_start, "
+            "count() AS requests, "
+            "countIf(toInt32OrZero(custom_fields['status']) >= 500) AS errors, "
             "round(if(requests > 0, errors * 100.0 / requests, 0), 3) AS error_pct "
-            "FROM slo_burn_5m GROUP BY window_start ORDER BY window_start DESC LIMIT 100"
+            "FROM request_facts GROUP BY window_start ORDER BY window_start DESC LIMIT 100"
         ),
         "category": "Reliability",
     },

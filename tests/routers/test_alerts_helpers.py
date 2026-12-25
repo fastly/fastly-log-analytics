@@ -309,3 +309,37 @@ def test_evaluate_alert_shares_max_ts_across_tick_and_caches_zscore_baseline() -
         alerts_mod._evaluate_alert("svc-zs-cache", {"name": "prod"}, a2, _tick_state=tick_state)
     assert sum(1 for sql in queries if "SELECT max(event_timestamp)" in sql) == 1
     assert sum(1 for sql in queries if "stddevSamp(val)" in sql) == 1
+
+
+@pytest.mark.no_postgres
+def test_preview_alert_series_slo_burn_uses_request_aggregates(monkeypatch: pytest.MonkeyPatch) -> None:
+    anchor = datetime(2026, 11, 18, 12, 10, 0, tzinfo=UTC)
+    queries: list[str] = []
+
+    def handler(sql: str, _params: dict[str, Any] | None) -> list[dict[str, Any]]:
+        queries.append(sql)
+        if "AS max_ts" in sql:
+            return [{"max_ts": anchor}]
+        return [
+            {"ts": anchor - timedelta(minutes=5), "val": 0.5},
+            {"ts": anchor, "val": 2.0},
+        ]
+
+    alert = Alert(
+        service_id="svc-123",
+        name="SLO 99.9",
+        alert_type="slo_burn",
+        config={"slo_objective": 0.999, "min_requests": 100},
+    )
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    with patch.object(alerts_mod, "_resolve_ch_client", return_value=_ScriptedClickHouseClient(handler)):
+        res = alerts_mod._preview_alert_series("svc-123", {"name": "prod"}, "prod", alert, 4)
+
+    assert len(queries) == 2
+    assert all("FROM request_aggregates_v2" in q for q in queries)
+    assert all("dimension = 'status'" in q for q in queries)
+    assert all("domain='request_aggregate'" in q for q in queries)
+    assert all("slo_burn_5m" not in q for q in queries)
+    assert res["times"] == ["2026-11-18T12:05:00+00:00", "2026-11-18T12:10:00+00:00"]
+    assert res["values"] == [0.5, 2.0]
+    assert res["threshold_values"] == [pytest.approx(1.44), pytest.approx(1.44)]

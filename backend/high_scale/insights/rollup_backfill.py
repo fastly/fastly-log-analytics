@@ -1,11 +1,11 @@
-"""Rebuild ``request_insight_hourly_v2`` from ``request_facts`` for hours the materialized view never saw.
+"""Rebuild ``request_insight_hourly_v2`` repair slices asynchronously from ``request_facts``.
 
 Dry run by default: prints, per hour, how many batches already match, are missing, or disagree.
 ``--apply`` rewrites only the batches that do not match, one hour at a time, so an interrupted run
 resumes by running it again (matched hours are skipped). Every batch is rebuilt whatever its
 publication state; readers apply the publication fence to the rollup exactly as to the facts.
-The durable background lifecycle in ``rollup_migration`` uses the same planning and repair helpers;
-the CLI remains available for an explicit audit or repair.
+The durable background lifecycle in ``rollup_migration`` and the scheduled maintenance seal job
+use the same planning and repair helpers; the CLI remains available for an explicit audit or repair.
 
     uv run python -m backend.high_scale.insights.rollup_backfill --service-id SID          # dry run
     uv run python -m backend.high_scale.insights.rollup_backfill --service-id SID --apply
@@ -298,6 +298,62 @@ def hours_to_check(now: datetime, days: int, skip_recent_hours: int) -> list[dat
     current = floor_utc_hour(now)
     newest = current - timedelta(hours=skip_recent_hours)
     return [newest - timedelta(hours=i) for i in range(days * 24 - skip_recent_hours)]
+
+
+@dataclass(frozen=True)
+class SealReport:
+    scanned: int
+    rewritten: int
+    skipped_clean: int
+    plans: tuple[HourPlan, ...]
+
+
+def seal_recent_hours(
+    client: _Client,
+    service_id: str,
+    *,
+    days: int = 2,
+    skip_recent_hours: int = 2,
+    batch_size: int = 100,
+    max_hours: int | None = 24,
+    now: datetime | None = None,
+    repair_generation_factory: Callable[[], int] | None = None,
+) -> SealReport:
+    """Plan recent closed hours in two aggregate reads and repair any missing or mismatched slices."""
+    if not _SERVICE_ID.fullmatch(service_id):
+        raise ValueError("invalid service id")
+    if not 1 <= days <= MAX_DAYS:
+        raise ValueError(f"days must be between 1 and {MAX_DAYS}")
+    if not 1 <= batch_size <= MAX_BATCH_SIZE:
+        raise ValueError(f"batch_size must be between 1 and {MAX_BATCH_SIZE}")
+    if skip_recent_hours < 2:
+        raise ValueError("skip_recent_hours must leave the current and previous hours untouched")
+    if repair_generation_factory is None:
+        raise ValueError("sealing Insights hours requires a durable repair generation factory")
+    hours = hours_to_check(now or datetime.now(UTC), days, skip_recent_hours)
+    plans = plan_hours(client, service_id, hours)
+    rewritten = 0
+    skipped_clean = 0
+    for plan in plans:
+        if not plan.to_delete and not plan.to_insert:
+            skipped_clean += 1
+            continue
+        if max_hours is not None and rewritten >= max_hours:
+            break
+
+        def _read_source_checksum(batch_id: str, hour_start: datetime = plan.hour) -> str:
+            return source_batch_checksum(client, service_id, hour_start, batch_id)
+
+        apply_hour(
+            client,
+            service_id,
+            plan,
+            batch_size,
+            repair_generation=repair_generation_factory(),
+            source_checksum_reader=_read_source_checksum,
+        )
+        rewritten += 1
+    return SealReport(scanned=len(plans), rewritten=rewritten, skipped_clean=skipped_clean, plans=tuple(plans))
 
 
 def run(

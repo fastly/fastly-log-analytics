@@ -18,7 +18,7 @@ from backend.core.clickhouse import get_clickhouse_client
 from backend.core.fos_client import _safe_table_name, get_source_for_service
 from backend.core.request_context import get_service_id, require_admin
 from backend.core.share_db import filter_saved_views_for_pii
-from backend.high_scale._common import visible_publication_fence_sql, visible_rollup_publication_fence_sql
+from backend.high_scale._common import visible_publication_fence_sql
 from backend.high_scale.ingest_controller import get_high_scale_service_registry
 from backend.models.common import (
     DEFAULT_ERROR_RESPONSES,
@@ -542,16 +542,23 @@ def _preview_alert_series(
     clamp_end_dt = parse_iso_utc(clamp_end) if clamp_end else None
 
     if getattr(alert, "alert_type", None) == "slo_burn":
+        from backend.core.clickhouse.constants import request_aggregates_read_table
+
         cfg = getattr(alert, "config", None) or {}
         objective = max(0.0, min(0.999999, float(cfg.get("slo_objective", 0.999))))
         fast_burn_pct = 14.4 * (1.0 - objective) * 100.0
         lookback_mins = min(int(lookback_hours * 60), 720 * 60)
         client = _resolve_ch_client(service_id)
+        agg_table = request_aggregates_read_table()
+        fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
         slo_anchor_dt: datetime | None = None
         try:
             max_rows = client.execute(
-                "SELECT max(window_start) AS max_ts FROM slo_burn_5m WHERE service_id = {service_id:String} "
-                f"AND {visible_rollup_publication_fence_sql('request')}",
+                f"SELECT toStartOfFiveMinutes(bucket_start) AS max_ts FROM {agg_table} "
+                "WHERE service_id = {service_id:String} "
+                "AND dimension = 'status' "
+                f"AND {fence} "
+                "ORDER BY bucket_start DESC LIMIT 1",
                 {"service_id": service_id},
             )
             if max_rows and max_rows[0].get("max_ts"):
@@ -568,13 +575,16 @@ def _preview_alert_series(
             slo_start_dt = max(slo_start_dt, clamp_start_dt)
         try:
             series_rows = client.execute(
-                "SELECT window_start AS ts, "
-                "if(sum(total_requests) > 0, sum(error_requests) * 100.0 / sum(total_requests), 0.0) AS val "
-                "FROM slo_burn_5m "
+                "SELECT toStartOfFiveMinutes(bucket_start) AS ts, "
+                "if(sum(request_count) > 0, sumIf(request_count, toInt32OrZero(value) >= 500) * 100.0 / sum(request_count), 0.0) AS val "
+                f"FROM {agg_table} "
                 "WHERE service_id = {service_id:String} "
-                "AND window_start >= {start:DateTime64(3)} AND window_start <= {end:DateTime64(3)} "
-                f"AND {visible_rollup_publication_fence_sql('request')} "
-                "GROUP BY window_start ORDER BY window_start ASC",
+                "AND dimension = 'status' "
+                "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} + INTERVAL 5 MINUTE "
+                f"AND {fence} "
+                "GROUP BY ts "
+                "HAVING ts >= {start:DateTime64(3)} AND ts <= {end:DateTime64(3)} "
+                "ORDER BY ts ASC",
                 {
                     "service_id": service_id,
                     "start": slo_start_dt,

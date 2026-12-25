@@ -28,10 +28,212 @@ def _no_archive_metering(monkeypatch):
 def test_slo_burn_mv_sql_schema_conventions():
     sql = (Path(__file__).resolve().parents[2] / "backend/high_scale/sql/slo_burn_mv.sql").read_text("utf-8")
     assert "{schema}." not in sql
-    assert "FROM request_facts" in sql
-    assert "publication_state = 'visible'" in sql
-    assert "slo_burn_5m" in sql
-    assert "slo_burn_hourly" in sql
+    assert "CREATE TABLE IF NOT EXISTS slo_burn_5m" in sql
+    assert "CREATE TABLE IF NOT EXISTS slo_burn_hourly" in sql
+    assert "slo_burn_5m_mv" not in sql
+    assert "slo_burn_hourly_mv" not in sql
+    assert "CREATE MATERIALIZED VIEW" not in sql
+
+
+def test_slo_burn_alert_queries_active_request_aggregates_table(monkeypatch: pytest.MonkeyPatch):
+    captured: list[str] = []
+
+    class _CaptureClient:
+        def execute(self, sql: str, params=None):
+            captured.append(sql)
+            if len(captured) % 2 == 1:
+                return [{"req_5m": 200, "err_rate_5m": 0.05, "req_30m": 400, "err_rate_30m": 0.05}]
+            return [{"req_1h": 1000, "err_rate_1h": 0.05, "req_6h": 2000, "err_rate_6h": 0.05}]
+
+    alert = {"name": "SLO", "config": {"slo_objective": 0.999, "min_requests": 100}}
+    monkeypatch.delenv("HIGH_SCALE_AGG_V2_READ", raising=False)
+    fired, *_ = evaluate_slo_burn_alert("svc-a", alert, _CaptureClient(), "Svc A")
+    assert fired is True
+    assert len(captured) == 2
+    assert all("FROM request_aggregates\n" in q or "FROM request_aggregates " in q for q in captured)
+    assert all("dimension = 'status'" in q for q in captured)
+    assert all("domain='request_aggregate'" in q for q in captured)
+    assert all("slo_burn_5m" not in q and "slo_burn_hourly" not in q for q in captured)
+
+    captured.clear()
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    fired, *_ = evaluate_slo_burn_alert("svc-a", alert, _CaptureClient(), "Svc A")
+    assert fired is True
+    assert len(captured) == 2
+    assert all("FROM request_aggregates_v2" in q for q in captured)
+    assert all("dimension = 'status'" in q for q in captured)
+    assert all("domain='request_aggregate'" in q for q in captured)
+
+
+def test_slo_burn_request_aggregates_v2_parity_chdb(monkeypatch: pytest.MonkeyPatch):
+    chdb = pytest.importorskip("chdb")
+    import uuid
+
+    from tests.high_scale.conftest import clickhouse_single_node_ddl
+
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    session = chdb.session.Session()
+    session.query("CREATE DATABASE IF NOT EXISTS slo_parity")
+    session.query("USE slo_parity")
+    for stmt in clickhouse_single_node_ddl():
+        session.query(stmt)
+
+    now_row = json.loads(str(session.query("SELECT now('UTC') AS now_ts", "JSON")))["data"][0]["now_ts"]
+    now_dt = datetime.fromisoformat(now_row).replace(tzinfo=UTC)
+    t_5m = now_dt.replace(minute=(now_dt.minute // 5) * 5, second=10, microsecond=0) - timedelta(minutes=5)
+    t_20m = t_5m - timedelta(minutes=15)
+    t_2h = now_dt.replace(minute=10, second=0, microsecond=0) - timedelta(hours=2)
+
+    vis_batch = str(uuid.uuid4())
+    pend_batch = str(uuid.uuid4())
+    events = [
+        (t_5m, vis_batch, "visible", "200", 100),
+        (t_5m, vis_batch, "visible", "500", 10),
+        (t_5m, vis_batch, "visible", "503", 5),
+        (t_5m, pend_batch, "pending", "502", 500),
+        (t_20m, vis_batch, "visible", "404", 20),
+        (t_20m, vis_batch, "visible", "504", 5),
+        (t_2h, vis_batch, "visible", "200", 80),
+        (t_2h, vis_batch, "visible", "500", 20),
+        (t_2h, vis_batch, "visible", "not_a_code", 10),
+    ]
+    for ts, batch, state, status, count in events:
+        bkt = ts.replace(second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+        ts_str = ts.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        session.query(
+            f"INSERT INTO request_aggregates_v2 VALUES "
+            f"('svc-1', '{bkt}', 'status', '{status}', {count}, '{batch}', '{state}')"
+        )
+        # Also mirror cache dimension so query must filter dimension = 'status' to avoid double counting.
+        session.query(
+            f"INSERT INTO request_aggregates_v2 VALUES "
+            f"('svc-1', '{bkt}', 'cache', 'MISS', {count}, '{batch}', '{state}')"
+        )
+        fact_rows = ", ".join(
+            f"('svc-1', generateUUIDv4(), '{ts_str}', '{ts_str}', 'k', 'v', {i}, 't', '{batch}', '{state}', "
+            f"'US', '1.2.3.4', '/', map('status', '{status}'), map(), '{status}')"
+            for i in range(count)
+        )
+        session.query(
+            "INSERT INTO request_facts (service_id, event_id, event_timestamp, ingest_timestamp, "
+            "source_object_key, source_object_version, line_ordinal, transform_version, batch_id, "
+            f"publication_state, country, client_ip, url, custom_fields, cmcd, `_cf_status`) VALUES {fact_rows}"
+        )
+
+    session.query(
+        "INSERT INTO high_scale_batch_publications "
+        "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+        "quorum_acked, publication_state, manifest_version, updated_at) VALUES "
+        f"('{vis_batch}', 'svc-1', 'request_aggregate', 1, 'd1', 1, 1, 1, 'visible', 1, '{now_row}'), "
+        f"('{pend_batch}', 'svc-1', 'request_aggregate', 1, 'd2', 1, 0, 0, 'pending', 1, '{now_row}')"
+    )
+
+    executed: list[str] = []
+
+    class _ChdbClient:
+        def execute(self, sql: str, params=None):
+            rendered = sql
+            for k, v in (params or {}).items():
+                rendered = rendered.replace(f"{{{k}:String}}", f"'{v}'")
+            executed.append(rendered)
+            out = session.query(rendered, "JSON")
+            return json.loads(str(out))["data"]
+
+    alert = {"name": "SLO 99.9", "config": {"slo_objective": 0.999, "min_requests": 50}}
+    fired, _, payload, _ = evaluate_slo_burn_alert("svc-1", alert, _ChdbClient(), "Svc 1")
+    assert len(executed) == 2
+    assert fired is True and payload is not None and "Fast Burn" in payload["text"]
+
+    # Compare emitted SQL output directly against the reference fact-level computation.
+    agg_5m = json.loads(str(session.query(executed[0], "JSON")))["data"][0]
+    agg_hr = json.loads(str(session.query(executed[1], "JSON")))["data"][0]
+    ref_5m = json.loads(
+        str(
+            session.query(
+                """
+            SELECT
+                sumIf(1, toStartOfFiveMinutes(event_timestamp) >= toStartOfFiveMinutes(now() - INTERVAL 5 MINUTE)) AS req_5m,
+                if(req_5m > 0, countIf(toStartOfFiveMinutes(event_timestamp) >= toStartOfFiveMinutes(now() - INTERVAL 5 MINUTE) AND toInt32OrZero(`_cf_status`) >= 500) / req_5m, 0.0) AS err_rate_5m,
+                count() AS req_30m,
+                if(req_30m > 0, countIf(toInt32OrZero(`_cf_status`) >= 500) / req_30m, 0.0) AS err_rate_30m
+            FROM request_facts
+            WHERE service_id = 'svc-1'
+              AND publication_state = 'visible'
+              AND toStartOfFiveMinutes(event_timestamp) >= toStartOfFiveMinutes(now() - INTERVAL 30 MINUTE)
+            """,
+                "JSON",
+            )
+        )
+    )["data"][0]
+    ref_hr = json.loads(
+        str(
+            session.query(
+                """
+            SELECT
+                sumIf(1, toStartOfHour(event_timestamp) >= toStartOfHour(now() - INTERVAL 1 HOUR)) AS req_1h,
+                if(req_1h > 0, countIf(toStartOfHour(event_timestamp) >= toStartOfHour(now() - INTERVAL 1 HOUR) AND toInt32OrZero(`_cf_status`) >= 500) / req_1h, 0.0) AS err_rate_1h,
+                count() AS req_6h,
+                if(req_6h > 0, countIf(toInt32OrZero(`_cf_status`) >= 500) / req_6h, 0.0) AS err_rate_6h
+            FROM request_facts
+            WHERE service_id = 'svc-1'
+              AND publication_state = 'visible'
+              AND toStartOfHour(event_timestamp) >= toStartOfHour(now() - INTERVAL 6 HOUR)
+            """,
+                "JSON",
+            )
+        )
+    )["data"][0]
+    for col in ("req_5m", "req_30m"):
+        assert int(agg_5m[col]) == int(ref_5m[col])
+    for col in ("err_rate_5m", "err_rate_30m"):
+        assert float(agg_5m[col]) == pytest.approx(float(ref_5m[col]))
+    for col in ("req_1h", "req_6h"):
+        assert int(agg_hr[col]) == int(ref_hr[col])
+    for col in ("err_rate_1h", "err_rate_6h"):
+        assert float(agg_hr[col]) == pytest.approx(float(ref_hr[col]))
+
+    # Verify _preview_alert_series SQL executes accurately on chdb against request_aggregates_v2.
+    from unittest.mock import patch
+
+    from backend.routers import alerts as alerts_mod
+
+    class _PreviewChdbClient:
+        def execute(self, sql: str, params=None):
+            rendered = sql
+            for k, v in (params or {}).items():
+                if isinstance(v, datetime):
+                    ts = v.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                    rendered = rendered.replace(f"{{{k}:DateTime64(3)}}", f"toDateTime64('{ts}', 3, 'UTC')")
+                else:
+                    rendered = rendered.replace(f"{{{k}:String}}", f"'{v}'")
+            return json.loads(str(session.query(rendered, "JSON")))["data"]
+
+    preview_alert = Alert(
+        service_id="svc-1",
+        name="SLO 99.9",
+        alert_type="slo_burn",
+        config={"slo_objective": 0.999, "min_requests": 50},
+    )
+    with patch.object(alerts_mod, "_resolve_ch_client", return_value=_PreviewChdbClient()):
+        preview = alerts_mod._preview_alert_series("svc-1", {"name": "Svc 1"}, "svc_1", preview_alert, 4)
+    assert len(preview["times"]) == 3
+    assert preview["values"] == pytest.approx([20.0 / 110.0 * 100.0, 20.0, 15.0 / 115.0 * 100.0])
+
+
+def test_slo_preset_queries_request_facts_not_dead_mv():
+    from backend.core.sql_validator import validate_user_sql
+    from backend.routers.query import _HIGH_SCALE_PRESETS
+
+    preset = next(p for p in _HIGH_SCALE_PRESETS if p["name"] == "SLO 5m error budget burn")
+    assert "slo_burn_5m" not in preset["sql"]
+    assert "request_facts" in preset["sql"]
+    validate_user_sql(
+        preset["sql"],
+        session_id="s1",
+        service_id="svc-1",
+        allowed_tables=frozenset({"request_facts"}),
+        case_sensitive_ctes=True,
+    )
 
 
 def test_slo_burn_rejects_rows_without_request_counts():
