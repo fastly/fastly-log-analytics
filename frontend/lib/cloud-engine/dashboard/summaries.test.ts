@@ -2710,4 +2710,209 @@ describe("projected dashboard summaries", () => {
     ]);
     expect(warm.cards.edge_score_reason_ind?.total).toBe(3);
   });
+
+  it("uses planSummaryFirstRollup for rolling 24h windows spanning straddling day-compacts and clips uncovered or fallback hours without double-counting", async () => {
+    const day1Start = Date.UTC(2027, 0, 15, 0, 0, 0);
+    const day2Start = day1Start + 86_400_000;
+    const fromMs = day1Start + 12 * 3_600_000;
+    const toMs = day2Start + 12 * 3_600_000;
+    const from = new Date(fromMs).toISOString();
+    const to = new Date(toMs).toISOString();
+    const captured = ["timestamp", "status", "cache", "resp_bytes", "host"];
+    const marker = fixtureSourceMarker(captured);
+    const makeDayCompact = (dayPrefix: string, startMs: number, endMs: number, tsOffsets: number[], hostPrefix: string) => {
+      const buf = parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: tsOffsets.map((ms) => new Date(ms)) },
+          { name: "status", type: "INT32", data: tsOffsets.map(() => 200) },
+          { name: "cache", type: "STRING", data: tsOffsets.map(() => "HIT") },
+          { name: "resp_bytes", type: "INT64", data: tsOffsets.map(() => BigInt(100)) },
+          { name: "host", type: "STRING", data: tsOffsets.map((_, i) => `${hostPrefix}-${i}.example`) },
+          { name: "_fla_source_fields_v1", type: "STRING", data: tsOffsets.map(() => marker) },
+        ],
+      });
+      const key = `processed/request/${dayPrefix}compact=${Math.floor(startMs / 1000)}-${Math.floor(endMs / 1000)}-c2-n${tsOffsets.length}-0123456789abcdef.parquet`;
+      const file: ManifestFile = {
+        key,
+        start: new Date(startMs).toISOString(),
+        end: new Date(endMs).toISOString(),
+        size: buf.byteLength,
+        rows: tsOffsets.length,
+      };
+      return { file, buf };
+    };
+    const d1 = makeDayCompact(
+      "year=2027/month=01/day=15/",
+      day1Start,
+      day2Start,
+      [
+        day1Start + 11 * 3_600_000 + 1800_000, // outside [fromMs, toMs)
+        day1Start + 12 * 3_600_000 + 1800_000, // hour 12
+        day1Start + 23 * 3_600_000 + 1800_000, // hour 23
+      ],
+      "d1",
+    );
+    const d2 = makeDayCompact(
+      "year=2027/month=01/day=16/",
+      day2Start,
+      day2Start + 13 * 3_600_000, // straddles toMs
+      [
+        day2Start + 1800_000, // hour 00
+        day2Start + 11 * 3_600_000 + 1800_000, // hour 11
+        day2Start + 12 * 3_600_000 + 1800_000, // outside [fromMs, toMs)
+      ],
+      "d2",
+    );
+    const baseSummary = BUFFERS[INDEX.find((e) => e.kind === "window")!.key];
+    const makeHourBundle = async (dayPrefix: string, hour: number, eventMs?: number, host?: string) => {
+      const hStart = dayPrefix.includes("day=15")
+        ? day1Start + hour * 3_600_000
+        : day2Start + hour * 3_600_000;
+      const hEnd = hStart + 3_600_000;
+      const edited = await editSummaryRows(baseSummary, (rows) => {
+        const ovTemplate = rows.find((r) => r.bundle === "overview")!;
+        const tsTemplate = rows.find((r) => r.bundle === "time_series")!;
+        const dimTemplate = rows.find((r) => r.bundle === "dim_totals")!;
+        const ftTemplate = rows.find((r) => r.bundle === "field_totals")!;
+        const afTemplate = rows.find((r) => r.bundle === "all_fields")!;
+        const out: Record<string, unknown>[] = [
+          ...captured.map((field) => ({
+            ...dimTemplate,
+            bundle: "dim_totals",
+            field,
+            value: "ins_source",
+            truncated: false,
+          })),
+        ];
+        if (eventMs !== undefined && host !== undefined) {
+          const bucketMs = Math.floor(eventMs / 60_000) * 60_000;
+          out.push(
+            { ...ovTemplate, bucket: BigInt(bucketMs), requests: BigInt(1), hit_requests: BigInt(1), cache_state_v2_requests: BigInt(1) },
+            {
+              ...tsTemplate,
+              bucket: BigInt(bucketMs),
+              requests: BigInt(1),
+              status_4xx: BigInt(0),
+              status_5xx: BigInt(0),
+              hits: BigInt(1),
+              miss_requests: BigInt(0),
+              cache_total: BigInt(1),
+              cache_state_v2_requests: BigInt(1),
+              resp_bytes_sum: BigInt(100),
+            },
+            ...["status", "cache", "host"].map((field) => ({
+              ...ftTemplate,
+              bundle: "field_totals",
+              field,
+              value: "",
+              count: BigInt(1),
+              requests: BigInt(1),
+              truncated: false,
+            })),
+            { ...afTemplate, bundle: "all_fields", field: "status", value: "200", count: BigInt(1) },
+            { ...afTemplate, bundle: "all_fields", field: "cache", value: "HIT", count: BigInt(1) },
+            { ...afTemplate, bundle: "all_fields", field: "host", value: host, count: BigInt(1) },
+          );
+        }
+        return out;
+      });
+      const buf = await withSummaryLayout(edited);
+      const hh = String(hour).padStart(2, "0");
+      const key = `processed/summary_bundle/request/${dayPrefix}hour_bundle=${hh}-c1-n${eventMs !== undefined ? 1 : 0}-h${hh.repeat(8)}.parquet`;
+      const file: ManifestFile = {
+        key,
+        start: new Date(hStart).toISOString(),
+        end: new Date(hEnd).toISOString(),
+        size: buf.byteLength,
+        rows: eventMs !== undefined ? 1 : 0,
+        kind: "hour",
+        sources: 1,
+      };
+      return { file, buf };
+    };
+    const eventMap = new Map<string, [number, string]>([
+      ["15:12", [day1Start + 12 * 3_600_000 + 1800_000, "d1-1.example"]],
+      ["15:23", [day1Start + 23 * 3_600_000 + 1800_000, "d1-2.example"]],
+      ["16:00", [day2Start + 1800_000, "d2-0.example"]],
+      ["16:11", [day2Start + 11 * 3_600_000 + 1800_000, "d2-1.example"]],
+    ]);
+    const hourBundles: { file: ManifestFile; buf: ArrayBuffer }[] = [];
+    for (let h = 12; h < 24; h++) {
+      const ev = eventMap.get(`15:${h}`);
+      hourBundles.push(await makeHourBundle("year=2027/month=01/day=15/", h, ev?.[0], ev?.[1]));
+    }
+    for (let h = 0; h < 12; h++) {
+      const ev = eventMap.get(`16:${String(h).padStart(2, "0")}`);
+      hourBundles.push(await makeHourBundle("year=2027/month=01/day=16/", h, ev?.[0], ev?.[1]));
+    }
+    const rawFiles = [d1.file, d2.file];
+    const allBuffers: Record<string, ArrayBuffer> = {
+      [d1.file.key]: d1.buf,
+      [d2.file.key]: d2.buf,
+      ...Object.fromEntries(hourBundles.map((hb) => [hb.file.key, hb.buf])),
+    };
+    const rawBaseline = await runDashboard(fixtureSource([page(rawFiles)], allBuffers), { from, to });
+    expect(rawBaseline.totalRequests).toBe(4);
+    clearDashboardMemo();
+
+    // 1) All 24 interior hour_bundles present: zero raw day-compacts fetched despite neither raw file lying wholly inside [from, to).
+    const allSource = fixtureSource(
+      [page(rawFiles)],
+      allBuffers,
+      { json: [], files: [] },
+      [page(hourBundles.map((hb) => hb.file))],
+    );
+    const allCovered = await runDashboard(allSource, { from, to });
+    expect(allCovered.stats).toMatchObject({ summaryListing: "inline", summaryFiles: 24 });
+    expect(allSource.log.files.filter((k) => k === d1.file.key || k === d2.file.key)).toEqual([]);
+    expectMatchesRaw(allCovered, rawBaseline);
+    clearDashboardMemo();
+
+    // 2) Legacy server omitting inline summary_files still lists view=summary when straddling day-compacts overlap [from, to).
+    const legacyBase = fixtureSource(
+      [page(rawFiles)],
+      allBuffers,
+      { json: [], files: [] },
+      [page(hourBundles.map((hb) => hb.file))],
+    );
+    const legacySource = {
+      ...legacyBase,
+      async fetchJson(url: string, signal?: AbortSignal) {
+        const body = await legacyBase.fetchJson(url, signal);
+        return url.includes("view=summary") ? body : withoutInlineSummaries(body);
+      },
+    };
+    const legacyResult = await runDashboard(legacySource, { from, to });
+    expect(legacyResult.stats).toMatchObject({ summaryListing: "listed", summaryFiles: 24 });
+    expect(legacyBase.log.files.filter((k) => k === d1.file.key || k === d2.file.key)).toEqual([]);
+    expectMatchesRaw(legacyResult, rawBaseline);
+    clearDashboardMemo();
+
+    // 3) Missing hour_bundle=23 on day 1 reads day 1 clipped to [23:00, 24:00) without double-counting hour 12.
+    const withoutH23 = hourBundles.filter((hb) => !hb.file.key.includes("day=15/hour_bundle=23-"));
+    const gapSource = fixtureSource(
+      [page(rawFiles)],
+      allBuffers,
+      { json: [], files: [] },
+      [page(withoutH23.map((hb) => hb.file))],
+    );
+    const gapResult = await runDashboard(gapSource, { from, to });
+    expect(gapSource.log.files.filter((k) => k === d1.file.key)).toEqual([d1.file.key]);
+    expect(gapSource.log.files.filter((k) => k === d2.file.key)).toEqual([]);
+    expectMatchesRaw(gapResult, rawBaseline);
+    clearDashboardMemo();
+
+    // 4) Corrupt hour_bundle=12 on day 1 falls back to day 1 clipped to [12:00, 13:00) without double-counting hour 23.
+    const h12Key = hourBundles.find((hb) => hb.file.key.includes("day=15/hour_bundle=12-"))!.file.key;
+    const corruptSource = fixtureSource(
+      [page(rawFiles)],
+      { ...allBuffers, [h12Key]: new ArrayBuffer(8) },
+      { json: [], files: [] },
+      [page(hourBundles.map((hb) => hb.file))],
+    );
+    const corruptResult = await runDashboard(corruptSource, { from, to });
+    expect(corruptSource.log.files.filter((k) => k === d1.file.key)).toEqual([d1.file.key]);
+    expect(corruptSource.log.files.filter((k) => k === d2.file.key)).toEqual([]);
+    expectMatchesRaw(corruptResult, rawBaseline);
+  });
 });

@@ -342,6 +342,12 @@ const INSIGHTS_ROLLUP_RESIDUAL: RollupResidual = {
   ]),
 };
 
+/**
+ * Skip footer-tail probes on <=2 MiB bundles where two sequential round trips
+ * outweigh projection savings, while continuing to project large bundles.
+ */
+const INSIGHTS_WHOLE_BELOW_BYTES = 2 * 1024 * 1024;
+
 /** The summary groups and columns the /insights baseline reads. */
 export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
   groups: [
@@ -390,6 +396,7 @@ export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
     all_fields: SUMMARY_ALL_FIELDS,
     all_fields_ip: IP_SKETCH_FIELDS,
   },
+  wholeBelowBytes: INSIGHTS_WHOLE_BELOW_BYTES,
 });
 
 /** Narrower summary projection for /insights baseline (omits window-only oip, dims bytes/ost, and ip_win counters). */
@@ -435,6 +442,7 @@ export const INSIGHTS_BASELINE_SUMMARY_SPEC = defineSummarySpec({
     all_fields: SUMMARY_ALL_FIELDS,
     all_fields_ip: IP_SKETCH_FIELDS,
   },
+  wholeBelowBytes: INSIGHTS_WHOLE_BELOW_BYTES,
 });
 
 function sumTotalRequests(rollup: Rollup): number {

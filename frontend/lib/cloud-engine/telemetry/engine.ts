@@ -1,5 +1,4 @@
 import { isCdnHit } from "../dashboard/cdn-cache";
-import { createSharedRequests } from "../shared-request";
 import type { RunProgress } from "../dashboard/engine";
 import {
   fetchManifest,
@@ -309,8 +308,6 @@ function parseKey(key: string): ParsedKey | null {
   };
 }
 
-const sharedLiveReads = createSharedRequests<LiveReadResult>();
-
 async function readLiveUncoalesced(
   source: OpsSource,
   kind: OpsKind,
@@ -379,20 +376,126 @@ async function readLiveUncoalesced(
   throw new Error("Live log read exceeded the page limit");
 }
 
-function readLive(
+type InFlightLiveRead = {
+  scopeKey: string;
+  fromMs: number;
+  controller: AbortController;
+  users: number;
+  settled: boolean;
+  promise: Promise<LiveReadResult>;
+};
+
+const inFlightLiveReads = new Set<InFlightLiveRead>();
+
+function joinInFlightLiveRead(
+  entry: InFlightLiveRead,
+  signal: AbortSignal | undefined,
+): Promise<LiveReadResult> {
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason ?? new DOMException("Aborted", "AbortError"),
+    );
+  }
+  entry.users += 1;
+  let left = false;
+  const leave = () => {
+    if (left) return;
+    left = true;
+    entry.users -= 1;
+    if (entry.users === 0 && !entry.settled) {
+      inFlightLiveReads.delete(entry);
+      entry.controller.abort(
+        signal?.reason ?? new DOMException("Aborted", "AbortError"),
+      );
+    }
+  };
+  return new Promise<LiveReadResult>((resolve, reject) => {
+    const onAbort = () => {
+      leave();
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    entry.promise.then(
+      (value) => {
+        signal?.removeEventListener("abort", onAbort);
+        leave();
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal?.removeEventListener("abort", onAbort);
+        leave();
+        reject(err);
+      },
+    );
+  });
+}
+
+async function readLive(
   source: OpsSource,
   kind: OpsKind,
   fromMs: number,
   signal?: AbortSignal,
 ): Promise<LiveReadResult> {
-  if (!source.cacheScope) {
+  if (!source.cacheScope || !Number.isFinite(fromMs)) {
     return readLiveUncoalesced(source, kind, fromMs, signal);
   }
-  return sharedLiveReads(
-    `${source.cacheScope}\0${kind}\0${fromMs}`,
-    (sharedSignal) => readLiveUncoalesced(source, kind, fromMs, sharedSignal),
-    { signal },
-  );
+  const scopeKey = `${source.cacheScope}\0${kind}`;
+  // A narrower caller can reuse an in-flight wider-or-equal read when it is
+  // complete (not truncated); a wider caller can never reuse a narrower read
+  // because the server drops rows older than `since`.
+  let best: InFlightLiveRead | null = null;
+  for (const entry of inFlightLiveReads) {
+    if (
+      entry.settled ||
+      entry.controller.signal.aborted ||
+      entry.scopeKey !== scopeKey ||
+      entry.fromMs > fromMs
+    ) {
+      continue;
+    }
+    if (!best || entry.fromMs > best.fromMs) best = entry;
+  }
+  if (best) {
+    const result = await joinInFlightLiveRead(best, signal);
+    if (best.fromMs === fromMs) return result;
+    if (!result.truncated) {
+      return {
+        rows: result.rows.filter(
+          (row) => (parseTimestampMs(row.timestamp) ?? 0) >= fromMs,
+        ),
+        status: result.status,
+        truncated: false,
+        truncationReasons: [],
+      };
+    }
+    signal?.throwIfAborted();
+    return readLiveUncoalesced(source, kind, fromMs, signal);
+  }
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason ?? new DOMException("Aborted", "AbortError"),
+    );
+  }
+  const controller = new AbortController();
+  const created: InFlightLiveRead = {
+    scopeKey,
+    fromMs,
+    controller,
+    users: 0,
+    settled: false,
+    promise: undefined as unknown as Promise<LiveReadResult>,
+  };
+  created.promise = readLiveUncoalesced(
+    source,
+    kind,
+    fromMs,
+    controller.signal,
+  ).finally(() => {
+    created.settled = true;
+    inFlightLiveReads.delete(created);
+  });
+  inFlightLiveReads.add(created);
+  return joinInFlightLiveRead(created, signal);
 }
 
 async function mapLimit<T>(

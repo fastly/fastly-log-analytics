@@ -65,9 +65,13 @@ export function defineSummarySpec({ groups, columns, only = {}, fields, wholeBel
   };
 }
 
+const DEFAULT_WHOLE_BELOW_BYTES = 1024 * 1024;
+
 const effectiveWholeBelowBytes = (spec: SummarySpec): number =>
   spec.wholeBelowBytes !== undefined
-    ? Math.min(summaryProjectionLimits.wholeBelowBytes, spec.wholeBelowBytes)
+    ? summaryProjectionLimits.wholeBelowBytes === DEFAULT_WHOLE_BELOW_BYTES
+      ? spec.wholeBelowBytes
+      : Math.min(summaryProjectionLimits.wholeBelowBytes, spec.wholeBelowBytes)
     : summaryProjectionLimits.wholeBelowBytes;
 
 /**
@@ -75,7 +79,10 @@ const effectiveWholeBelowBytes = (spec: SummarySpec): number =>
  * `wholeBelowBytes` are read whole, as are files a projection would fetch
  * more than `wholeAboveShare` of. Mutable for tests.
  */
-export const summaryProjectionLimits = { wholeBelowBytes: 1024 * 1024, wholeAboveShare: 0.6 };
+export const summaryProjectionLimits = {
+  wholeBelowBytes: DEFAULT_WHOLE_BELOW_BYTES,
+  wholeAboveShare: 0.6,
+};
 
 const SUMMARY_TARGET_RANGES = 1;
 // Keep at 128 KiB: with targetRanges = 1, 256 KiB bridges unrelated bundle sections into multi-MB reads.
