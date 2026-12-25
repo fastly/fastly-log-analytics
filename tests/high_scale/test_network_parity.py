@@ -974,7 +974,8 @@ def test_network_page_query_consolidation_counts(monkeypatch: pytest.MonkeyPatch
     resp = network_health(
         svc, NetworkHealthRequest(start_time=start_s, end_time=end_s, bucket_seconds=3600, top_n=30), start_s, end_s
     )
-    assert len(health_client.calls) == 5
+    assert len(health_client.calls) == 6
+    assert len(health_client.matching("AS lat")) == 2
     assert resp.leaderboard[0].p95_rtt_us == 90000.0
     assert resp.leaderboard[0].p99_rtt_us == 120000.0
     assert resp.leaderboard[0].c_speed_mix == {"broadband": 0.8, "cable": 0.2}
@@ -1322,7 +1323,8 @@ def test_shielding_analysis_clamps_bounded_exact_shield_time_window(monkeypatch:
     assert _shielding_analysis(svc, start, end, None).has_data is True
     assert _shielding_analysis(svc, start, end, None).has_data is True
     assert len(client.matching("SELECT count() AS n")) == 1
-    assert "toUnixTimestamp(min(ts)) AS min_ts, toUnixTimestamp(max(ts)) AS max_ts" in client.calls[0][0]
+    ((probe_sql, _),) = client.matching("SELECT count() AS n")
+    assert "toUnixTimestamp(min(ts)) AS min_ts, toUnixTimestamp(max(ts)) AS max_ts" in probe_sql
     for join_sql, _ in client.matching("INNER JOIN"):
         assert "shield_prid_0" not in join_sql
         assert "cityHash64" not in join_sql

@@ -342,6 +342,198 @@ def _hs_window_rows_from_aggregates(
     return None if fetched is None else float(fetched)
 
 
+def _strict_nonneg_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = int(val)
+    except (ValueError, TypeError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _proto_clean_sql(expr: str) -> str:
+    return (
+        f"caseWithExpression({expr}, '3.0', 'HTTP/3', '3', 'HTTP/3', '2.0', 'HTTP/2', '2', 'HTTP/2', "
+        f"'1.1', 'HTTP/1.1', '1.0', 'HTTP/1.0', if(empty({expr}), 'Other', {expr}))"
+    )
+
+
+def _execute_request_aggregate_rollup(
+    client: Any,
+    service_id: str,
+    start: datetime | None,
+    end: datetime | None,
+    *,
+    outer_select: str,
+    inner_select: str,
+    where: str,
+    group_by: str = "",
+    order_by: str = "",
+    comment: str = "",
+) -> list[dict[str, Any]] | None:
+    if start is None or end is None:
+        return None
+    from backend.high_scale.aggregate_query import (
+        _hourly_edge_time_clause,
+        _is_partial_minute_window,
+        can_use_hourly_rollup,
+        hourly_rollup_params,
+        hourly_rollup_sql,
+    )
+    from backend.utils.date_utils import floor_utc_hour
+
+    if _is_partial_minute_window(start, end):
+        return None
+    start_utc, end_utc = ensure_utc(start), ensure_utc(end)
+    if start_utc >= end_utc:
+        return None
+    agg_table = request_aggregates_read_table()
+    prefix = f"/* {comment} */ " if comment else ""
+    grouping = f" GROUP BY {group_by}" if group_by else ""
+    ordering = f" ORDER BY {order_by}" if order_by else ""
+    try:
+        agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
+        raw_h_bounds = can_use_hourly_rollup(client, "request", start_utc, end_utc)
+        h_start_end: tuple[datetime, datetime] | None = None
+        if raw_h_bounds is not None:
+            cand_start, cand_end = raw_h_bounds[0], min(raw_h_bounds[1], floor_utc_hour(end_utc))
+            if cand_start < cand_end:
+                h_start_end = (cand_start, cand_end)
+        if h_start_end is not None:
+            h_start, h_end = h_start_end
+            edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
+            union_sql = hourly_rollup_sql(
+                client,
+                service_id,
+                select=inner_select,
+                where=where,
+                group_by=group_by,
+            )
+            if edge_clause is not None:
+                union_sql += (
+                    f" UNION ALL SELECT {inner_select} FROM {agg_table} "
+                    f"WHERE service_id={{service_id:String}} AND {where} "
+                    f"AND {edge_clause} AND {agg_fence}{grouping}"
+                )
+            sql = f"{prefix}SELECT {outer_select} FROM ({union_sql}){grouping}{ordering}"
+            return client.execute(
+                sql,
+                {
+                    "service_id": service_id,
+                    "start": start_utc,
+                    "end": end_utc,
+                    **hourly_rollup_params(h_start, h_end),
+                },
+            )
+        sql = (
+            f"{prefix}SELECT {inner_select} FROM {agg_table} "
+            f"WHERE service_id={{service_id:String}} AND {where} "
+            "AND bucket_start >= {start:DateTime64(3)} "
+            "AND bucket_start < {end:DateTime64(3)} "
+            f"AND {agg_fence}{grouping}{ordering}"
+        )
+        return client.execute(sql, {"service_id": service_id, "start": start_utc, "end": end_utc})
+    except Exception:
+        return None
+
+
+def _fetch_proto_rollup(
+    client: Any,
+    service_id: str,
+    start: datetime | None,
+    end: datetime | None,
+) -> tuple[list[dict[str, Any]], int] | None:
+    if start is None or end is None:
+        return None
+    from backend.high_scale.aggregate_query import _is_partial_minute_window
+
+    if _is_partial_minute_window(start, end):
+        return None
+    window_rows = _hs_window_rows_from_aggregates(client, service_id, start, end)
+    if window_rows is None or window_rows <= 0:
+        return None
+    expected_total = int(window_rows)
+    proto_expr = _proto_clean_sql("value")
+    rows = _execute_request_aggregate_rollup(
+        client,
+        service_id,
+        start,
+        end,
+        outer_select="proto_clean, sum(reqs) AS reqs",
+        inner_select=f"{proto_expr} AS proto_clean, sum(request_count) AS reqs",
+        where="dimension='proto'",
+        group_by="proto_clean",
+        order_by="reqs DESC",
+        comment="hs_network:proto_rollup",
+    )
+    if not rows:
+        return None
+    parsed: list[dict[str, Any]] = []
+    total = 0
+    for row in rows:
+        if "proto_clean" not in row or "reqs" not in row:
+            return None
+        cnt = _strict_nonneg_int(row.get("reqs"))
+        if cnt is None:
+            return None
+        parsed.append({"proto_clean": str(row["proto_clean"] or "Other"), "reqs": cnt})
+        total += cnt
+    if total <= 0 or total != expected_total:
+        return None
+    parsed.sort(key=lambda item: item["reqs"], reverse=True)
+    return parsed, expected_total
+
+
+def _shield_edge_rollup_proves_no_shields(
+    client: Any,
+    service_id: str,
+    start: datetime | None,
+    end: datetime | None,
+) -> bool:
+    if start is None or end is None:
+        return False
+    from backend.high_scale.aggregate_query import _is_partial_minute_window
+
+    if _is_partial_minute_window(start, end):
+        return False
+    window_rows = _hs_window_rows_from_aggregates(client, service_id, start, end)
+    if window_rows is None or window_rows <= 0:
+        return False
+    expected_total = int(window_rows)
+    rows = _execute_request_aggregate_rollup(
+        client,
+        service_id,
+        start,
+        end,
+        outer_select=(
+            "sum(edge_true_rows) AS edge_true_rows, "
+            "sum(edge_false_rows) AS edge_false_rows, "
+            "sum(total_edge_rows) AS total_edge_rows"
+        ),
+        inner_select=(
+            "sumIf(request_count, value = 'true') AS edge_true_rows, "
+            "sumIf(request_count, value = 'false') AS edge_false_rows, "
+            "sum(request_count) AS total_edge_rows"
+        ),
+        where="dimension='edge'",
+        comment="hs_network:shield_edge_rollup",
+    )
+    if not rows:
+        return False
+    row0 = rows[0]
+    edge_true = _strict_nonneg_int(row0.get("edge_true_rows"))
+    edge_false = _strict_nonneg_int(row0.get("edge_false_rows"))
+    edge_total = _strict_nonneg_int(row0.get("total_edge_rows"))
+    return (
+        edge_false == 0
+        and edge_true is not None
+        and edge_total is not None
+        and edge_true == expected_total
+        and edge_total == expected_total
+    )
+
+
 def _hs_estimated_window_rows(
     client: Any,
     service_id: str,
@@ -756,6 +948,7 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=True, rows=[]
         )
     is_real_ch = is_real_clickhouse_client(service.client)
+    filter_sql, filter_params = _filter_clause(service.service_id, filters)
     shield_where = f"{_BASE_WHERE} AND lower(custom_fields['edge']) IN ('false', '0') AND custom_fields['prid'] != ''"
     sh_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
     sh_join_stride = 1
@@ -792,6 +985,12 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             if len(cached_win) == 4 and isinstance(cached_win[3], tuple) and len(cached_win[3]) == 2:
                 shield_time_bounds = cached_win[3]
         else:
+            if not filter_sql and _shield_edge_rollup_proves_no_shields(service.client, service.service_id, start, end):
+                if use_shield_cache and shield_win_key is not None:
+                    _SHIELD_ACTIVE_CACHE[shield_win_key] = False
+                return ShieldingAnalysis(
+                    **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=None, rows=[]
+                )
             probe_stride = 1
             probe_sample = ""
             if (
@@ -859,7 +1058,6 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                     _SHIELD_ACTIVE_CACHE[shield_win_key] = cache_val
         if est_shield_rows > _SHIELD_EXACT_MAX_ROWS and sh_span_s >= 1800 and not os.getenv("PYTEST_CURRENT_TEST"):
             sh_join_stride = max(_network_sample_stride(sh_span_s), 10 if sh_span_s >= 21_600 else 4)
-    filter_sql, filter_params = _filter_clause(service.service_id, filters)
     params = {"service_id": service.service_id, "start": start, "end": end, **filter_params}
     hop_ms = "coalesce(toFloat64OrNull(custom_fields['ottfb']), toFloat64OrNull(custom_fields['ttfb']) * 1000000.0)"
     if is_real_ch:
@@ -1071,6 +1269,7 @@ def network_health(
         err_pct_expr = f"countIf({_STATUS} >= 500) * 100.0 / count() AS error_pct"
         map_only = sections is not None and len(sections) > 0 and set(sections) <= {"buckets", "cities", "map_buckets"}
         if is_real_ch:
+            nh_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
             sample_stride = _hs_effective_network_stride(
                 service.client, service.service_id, start, end, respect_pytest=True
             )
@@ -1263,25 +1462,64 @@ def network_health(
             if not map_only:
                 raw_heatmap_rows, raw_speed_rows, heatmap_sql = q_results["heatmap_pipeline"]
                 q_results["heatmap"] = raw_heatmap_rows
-            if sample_stride > 1 and not q_results.get("heatmap") and not q_results.get("map"):
-                fallback_specs: list[tuple[str, str]] = [("map", map_sql)]
-                if not map_only and heatmap_sql:
-                    fallback_specs.insert(0, ("heatmap", heatmap_sql))
-                if separate_metro:
+            section_strides = {"heatmap": sample_stride, "map": sample_stride, "metro": sample_stride}
+            if sample_stride > 1:
+                fallback_specs: list[tuple[str, str]] = []
+                if not map_only and heatmap_sql and not q_results.get("heatmap") and " AND 1=0" not in heatmap_sql:
+                    fallback_specs.append(("heatmap", heatmap_sql))
+                if not q_results.get("map"):
+                    fallback_specs.append(("map", map_sql))
+                if separate_metro and not q_results.get("metro"):
                     fallback_specs.append(("metro", metro_sql))
-                fallback_tasks = [
-                    (f"{name}_fallback", partial(service.client.execute, sql.replace(stride_sql, ""), params))
-                    for name, sql in fallback_specs
-                ]
-                fb_res = trace.run_parallel(
-                    fallback_tasks,
-                    source="fact",
-                    max_workers=len(fallback_tasks),
-                    thread_name_prefix="hs-net-health-fb",
-                )
-                for name, _ in fallback_specs:
-                    q_results[name] = fb_res.get(f"{name}_fallback", [])
-                sample_stride = 1
+                if fallback_specs:
+                    fb_stride = _burst_ordinal_fallback_stride(nh_span_s, sample_stride)
+                    if fb_stride > 1:
+                        ord_clause = f" AND line_ordinal % {fb_stride} = 0"
+                        ord_tasks = [
+                            (
+                                f"{name}_fallback",
+                                partial(service.client.execute, sql.replace(stride_sql, ord_clause), params),
+                            )
+                            for name, sql in fallback_specs
+                        ]
+                        ord_res = trace.run_parallel(
+                            ord_tasks,
+                            source="fact",
+                            max_workers=len(ord_tasks),
+                            thread_name_prefix="hs-net-health-fb",
+                        )
+                        still_empty: list[tuple[str, str]] = []
+                        for name, sql in fallback_specs:
+                            fb_rows = ord_res.get(f"{name}_fallback", [])
+                            if fb_rows:
+                                q_results[name] = fb_rows
+                                section_strides[name] = fb_stride
+                            else:
+                                still_empty.append((name, sql))
+                        fallback_specs = still_empty
+                    if fallback_specs:
+                        exact_tasks = [
+                            (f"{name}_fallback", partial(service.client.execute, sql.replace(stride_sql, ""), params))
+                            for name, sql in fallback_specs
+                        ]
+                        exact_res = trace.run_parallel(
+                            exact_tasks,
+                            source="fact",
+                            max_workers=len(exact_tasks),
+                            thread_name_prefix="hs-net-health-fb",
+                        )
+                        for name, _ in fallback_specs:
+                            q_results[name] = exact_res.get(f"{name}_fallback", [])
+                            section_strides[name] = 1
+            heatmap_stride = section_strides["heatmap"]
+            map_stride = section_strides["map"]
+            metro_stride = section_strides["metro"]
+            active_sections = ["map"]
+            if not map_only:
+                active_sections.append("heatmap")
+            if separate_metro:
+                active_sections.append("metro")
+            approx_stride = max((section_strides[name] for name in active_sections), default=1)
             shielding = q_results.get("shielding_analysis") if (not map_only and _want_shielding(sections)) else None
 
             def _unpack_rtt_quants(row: dict[str, Any], expect: int) -> dict[str, Any]:
@@ -1303,13 +1541,13 @@ def network_health(
             whole_asn_rows = [r for r in all_heatmap_rows if int(r.get("is_whole") or 0) == 1]
             raw_map_rows: list[dict[str, Any]] = []
             metro_rows = [
-                {**_unpack_rtt_quants(r, 2), "total_reqs": int(r.get("total_reqs") or 0) * sample_stride}
+                {**_unpack_rtt_quants(r, 2), "total_reqs": int(r.get("total_reqs") or 0) * metro_stride}
                 for r in q_results.get("metro", [])
             ]
             for row in q_results.get("map", []):
                 mr = _unpack_rtt_quants(row, 2)
                 if int(mr.get("is_metro") or 0):
-                    metro_rows.append({**mr, "total_reqs": int(mr["reqs"]) * sample_stride})
+                    metro_rows.append({**mr, "total_reqs": int(mr["reqs"]) * map_stride})
                 else:
                     raw_map_rows.append(mr)
             pct_acc: dict[int, list[float]] = {}
@@ -1361,7 +1599,7 @@ def network_health(
                 for cs, cnt in pairs:
                     if cs:
                         k_cs = (a_int, str(cs))
-                        speed_acc[k_cs] = speed_acc.get(k_cs, 0) + int(cnt) * sample_stride
+                        speed_acc[k_cs] = speed_acc.get(k_cs, 0) + int(cnt) * heatmap_stride
             pct_rows = whole_pct_rows or [
                 {
                     "asn": a_int,
@@ -1370,9 +1608,10 @@ def network_health(
                 }
                 for a_int, v in pct_acc.items()
             ]
-            if sample_stride > 1:
-                heatmap_rows = [{**r, "reqs": int(r.get("reqs") or 0) * sample_stride} for r in heatmap_rows]
-                raw_map_rows = [{**mr, "reqs": int(mr.get("reqs") or 0) * sample_stride} for mr in raw_map_rows]
+            if heatmap_stride > 1:
+                heatmap_rows = [{**r, "reqs": int(r.get("reqs") or 0) * heatmap_stride} for r in heatmap_rows]
+            if map_stride > 1:
+                raw_map_rows = [{**mr, "reqs": int(mr.get("reqs") or 0) * map_stride} for mr in raw_map_rows]
             coord_lookup: dict[tuple[str, str], tuple[Any, Any]] = {}
             for mr in raw_map_rows:
                 if _flt(mr.get("lat")) is not None and _flt(mr.get("lon")) is not None:
@@ -1709,7 +1948,7 @@ def network_health(
         want_map = not sections or bool(set(sections) & {"health", "map_buckets", "cities"})
         req_metric = str(getattr(req, "metric", "health_score") or "health_score")
         payload: dict[str, Any] = {
-            **_network_approximation(sample_stride if is_real_ch else 1, approximate_quantiles=is_real_ch),
+            **_network_approximation(approx_stride if is_real_ch else 1, approximate_quantiles=is_real_ch),
             "available": True,
             "has_data": bool(heatmap_rows or map_rows),
             "section_timings": trace.timings(),
@@ -2599,6 +2838,7 @@ def get_transport_metrics(
                     "s": normalize_cache_bound(start),
                     "e": normalize_cache_bound(end),
                     "f": serialize_filters_for_key(filters or {}),
+                    "t": request_aggregates_read_table(),
                 },
             )
             if (cached := _network_memo.get_with_telemetry(memo_key)) is not None:
@@ -2612,10 +2852,7 @@ def get_transport_metrics(
             filter_sql, filter_params = _filter_clause(service.service_id, filters)
             params = {"service_id": service.service_id, "start": start, "end": end, **filter_params}
             base_where = f"{_BASE_WHERE}{filter_sql}"
-            proto_clean_expr = (
-                "caseWithExpression(custom_fields['proto'], '3.0', 'HTTP/3', '3', 'HTTP/3', '2.0', 'HTTP/2', '2', 'HTTP/2', "
-                "'1.1', 'HTTP/1.1', '1.0', 'HTTP/1.0', if(empty(custom_fields['proto']), 'Other', custom_fields['proto']))"
-            )
+            proto_clean_expr = _proto_clean_sql("custom_fields['proto']")
             trace = HighScaleSections(service.service_id, "network.transport")
             tcp = "custom_fields['transport'] = 'tcp'"
             retrans_expr = (
@@ -2636,53 +2873,83 @@ def get_transport_metrics(
                     pop_fact_sink is not None
                     or (pop_fact_cache_key is not None and _pop_fact_cache.get(pop_fact_cache_key) is None)
                 )
-                # Group low-cardinality dimensions first so cache-state regexes and sumMap array allocations run on hundreds of groups instead of every row.
-                proto_clean_outer = (
-                    "caseWithExpression(proto, '3.0', 'HTTP/3', '3', 'HTTP/3', '2.0', 'HTTP/2', '2', 'HTTP/2', "
-                    "'1.1', 'HTTP/1.1', '1.0', 'HTTP/1.0', if(empty(proto), 'Other', proto))"
+                proto_rollup_result: tuple[list[dict[str, Any]], int] | None = None
+                if not filter_sql and start is not None and end is not None:
+                    from backend.high_scale.aggregate_query import _is_partial_minute_window
+
+                    if not _is_partial_minute_window(start, end):
+                        proto_rollup_result = trace.run(
+                            "protocols",
+                            lambda: _fetch_proto_rollup(service.client, service.service_id, start, end),
+                            source="projection",
+                        )
+                proto_rollup_rows, proto_window_rows = (
+                    proto_rollup_result if proto_rollup_result is not None else (None, None)
                 )
+                use_proto_rollup = proto_rollup_rows is not None
+                # Group low-cardinality dimensions first so cache-state regexes and sumMap array allocations run on hundreds of groups instead of every row.
+                proto_clean_outer = _proto_clean_sql("proto")
                 retrans_outer = (
                     "if(sum(non_tq) = 0 AND sum(unver) = 0, sum(rt_pos) * 100.0 / nullIf(sum(tcp_n), 0), NULL)"
                 )
-                if want_pop_fact:
-                    pop_hit_num, pop_hit_den = ch_ratio_predicates("hit_ratio", "cache")
-                    pop_select = (
-                        ", sumMap(if(pop != '', [pop], []), if(pop != '', [reqs], [])) AS pop_reqs_map, "
-                        f"sumMap(if(pop != '' AND {pop_hit_num}, [pop], []), if(pop != '' AND {pop_hit_num}, [reqs], [])) AS pop_hits_map, "
-                        f"sumMap(if(pop != '' AND {pop_hit_den}, [pop], []), if(pop != '' AND {pop_hit_den}, [reqs], [])) AS pop_cacheable_map, "
-                        "sumMap(if(pop != '', [pop], []), if(pop != '', [bytes], [])) AS pop_bytes_map"
+                if use_proto_rollup and not want_pop_fact:
+                    combined_sql = (
+                        f"WITH {_RTT} AS _rtt, {_PLOSS} AS _pl, "
+                        "toFloat64OrNull(custom_fields['delivery_rate']) AS _dr "
+                        "SELECT count() AS total_reqs, "
+                        "sum(toInt64OrZero(custom_fields['resp_bytes'])) AS total_bytes, "
+                        "quantilesTDigest(0.50, 0.90, 0.95, 0.99)(_rtt) AS rtt_quants, "
+                        f"{retrans_expr} AS avg_retrans, "
+                        "sum(_pl) / nullIf(count(_pl), 0) * 100.0 AS avg_ploss_pct, "
+                        "sum(_dr) / nullIf(count(_dr), 0) * 8.0 / 1e6 AS avg_del_rate_mbps "
+                        f"FROM request_facts PREWHERE {base_where}{hash_clause}"
                     )
-                    inner_dims = (
-                        "custom_fields['pop'] AS pop, custom_fields['cache'] AS cache, custom_fields['proto'] AS proto"
-                    )
-                    inner_group = "pop, cache, proto"
                 else:
-                    pop_select = ""
-                    inner_dims = "custom_fields['proto'] AS proto"
-                    inner_group = "proto"
-                combined_sql = (
-                    "SELECT sum(reqs) AS total_reqs, sum(bytes) AS total_bytes, "
-                    "quantilesTDigestMerge(0.50, 0.90, 0.95, 0.99)(rtt_st) AS rtt_quants, "
-                    f"{retrans_outer} AS avg_retrans, "
-                    "sum(pl_sum) / nullIf(sum(pl_cnt), 0) * 100.0 AS avg_ploss_pct, "
-                    "sum(dr_sum) / nullIf(sum(dr_cnt), 0) * 8.0 / 1e6 AS avg_del_rate_mbps, "
-                    f"sumMap([{proto_clean_outer}], [reqs]) AS proto_map{pop_select} "
-                    "FROM ("
-                    f"WITH {_RTT} AS _rtt, {_PLOSS} AS _pl, "
-                    "toFloat64OrNull(custom_fields['delivery_rate']) AS _dr "
-                    f"SELECT {inner_dims}, count() AS reqs, "
-                    "sum(toInt64OrZero(custom_fields['resp_bytes'])) AS bytes, "
-                    "quantilesTDigestState(0.50, 0.90, 0.95, 0.99)(_rtt) AS rtt_st, "
-                    "countIf(custom_fields['transport'] NOT IN ('tcp', 'quic')) AS non_tq, "
-                    f"countIf({tcp} AND bitAnd(capture_v1, {capture_mask('retrans_verified')}) = 0) AS unver, "
-                    f"countIf({tcp} AND toFloat64OrNull(trimBoth(custom_fields['retrans'])) > 0) AS rt_pos, "
-                    f"countIf({tcp}) AS tcp_n, "
-                    "sum(_pl) AS pl_sum, count(_pl) AS pl_cnt, "
-                    "sum(_dr) AS dr_sum, count(_dr) AS dr_cnt "
-                    f"FROM request_facts PREWHERE {base_where}{hash_clause} "
-                    f"GROUP BY {inner_group}"
-                    ")"
-                )
+                    if want_pop_fact:
+                        pop_hit_num, pop_hit_den = ch_ratio_predicates("hit_ratio", "cache")
+                        pop_select = (
+                            ", sumMap(if(pop != '', [pop], []), if(pop != '', [reqs], [])) AS pop_reqs_map, "
+                            f"sumMap(if(pop != '' AND {pop_hit_num}, [pop], []), if(pop != '' AND {pop_hit_num}, [reqs], [])) AS pop_hits_map, "
+                            f"sumMap(if(pop != '' AND {pop_hit_den}, [pop], []), if(pop != '' AND {pop_hit_den}, [reqs], [])) AS pop_cacheable_map, "
+                            "sumMap(if(pop != '', [pop], []), if(pop != '', [bytes], [])) AS pop_bytes_map"
+                        )
+                        if use_proto_rollup:
+                            inner_dims = "custom_fields['pop'] AS pop, custom_fields['cache'] AS cache"
+                            inner_group = "pop, cache"
+                        else:
+                            inner_dims = (
+                                "custom_fields['pop'] AS pop, custom_fields['cache'] AS cache, "
+                                "custom_fields['proto'] AS proto"
+                            )
+                            inner_group = "pop, cache, proto"
+                    else:
+                        pop_select = ""
+                        inner_dims = "custom_fields['proto'] AS proto"
+                        inner_group = "proto"
+                    proto_select = "" if use_proto_rollup else f", sumMap([{proto_clean_outer}], [reqs]) AS proto_map"
+                    combined_sql = (
+                        "SELECT sum(reqs) AS total_reqs, sum(bytes) AS total_bytes, "
+                        "quantilesTDigestMerge(0.50, 0.90, 0.95, 0.99)(rtt_st) AS rtt_quants, "
+                        f"{retrans_outer} AS avg_retrans, "
+                        "sum(pl_sum) / nullIf(sum(pl_cnt), 0) * 100.0 AS avg_ploss_pct, "
+                        "sum(dr_sum) / nullIf(sum(dr_cnt), 0) * 8.0 / 1e6 AS avg_del_rate_mbps"
+                        f"{proto_select}{pop_select} "
+                        "FROM ("
+                        f"WITH {_RTT} AS _rtt, {_PLOSS} AS _pl, "
+                        "toFloat64OrNull(custom_fields['delivery_rate']) AS _dr "
+                        f"SELECT {inner_dims}, count() AS reqs, "
+                        "sum(toInt64OrZero(custom_fields['resp_bytes'])) AS bytes, "
+                        "quantilesTDigestState(0.50, 0.90, 0.95, 0.99)(_rtt) AS rtt_st, "
+                        "countIf(custom_fields['transport'] NOT IN ('tcp', 'quic')) AS non_tq, "
+                        f"countIf({tcp} AND bitAnd(capture_v1, {capture_mask('retrans_verified')}) = 0) AS unver, "
+                        f"countIf({tcp} AND toFloat64OrNull(trimBoth(custom_fields['retrans'])) > 0) AS rt_pos, "
+                        f"countIf({tcp}) AS tcp_n, "
+                        "sum(_pl) AS pl_sum, count(_pl) AS pl_cnt, "
+                        "sum(_dr) AS dr_sum, count(_dr) AS dr_cnt "
+                        f"FROM request_facts PREWHERE {base_where}{hash_clause} "
+                        f"GROUP BY {inner_group}"
+                        ")"
+                    )
                 rows = trace.run("summary", lambda: service.client.execute(combined_sql, params), source="fact")
                 if scale_factor > 1 and hash_clause and (not rows or int(rows[0].get("total_reqs") or 0) == 0):
                     fb_stride = _burst_ordinal_fallback_stride(tr_span_s, scale_factor)
@@ -2729,20 +2996,36 @@ def get_transport_metrics(
                     if isinstance(quants, (list, tuple)) and len(quants) == 4
                     else [None, None, None, None]
                 )
+                raw_total_reqs = int(r_raw.get("total_reqs") or 0)
                 r = {
                     **r_raw,
-                    "total_reqs": int(r_raw.get("total_reqs") or 0) * scale_factor,
+                    "total_reqs": raw_total_reqs * scale_factor,
                     "total_bytes": int(r_raw.get("total_bytes") or 0) * scale_factor,
                     "rtt_p50": q_vals[0],
                     "rtt_p90": q_vals[1],
                     "rtt_p95": q_vals[2],
                     "rtt_p99": q_vals[3],
                 }
-                p_pairs = _unpack_sum_map(r_raw.get("proto_map"))
-                p_rows = [
-                    {"proto_clean": str(k), "reqs": int(v) * scale_factor}
-                    for k, v in sorted(p_pairs, key=lambda kv: int(kv[1]), reverse=True)
-                ]
+                if use_proto_rollup and proto_rollup_rows is not None:
+                    if scale_factor == 1 and proto_window_rows is not None and raw_total_reqs != proto_window_rows:
+                        proto_fb_sql = (
+                            f"SELECT {proto_clean_expr} AS proto_clean, count() AS reqs "
+                            f"FROM request_facts PREWHERE {base_where} "
+                            "GROUP BY proto_clean ORDER BY reqs DESC"
+                        )
+                        p_rows = trace.run(
+                            "protocols_fallback",
+                            lambda: service.client.execute(proto_fb_sql, params),
+                            source="fact",
+                        )
+                    else:
+                        p_rows = proto_rollup_rows
+                else:
+                    p_pairs = _unpack_sum_map(r_raw.get("proto_map"))
+                    p_rows = [
+                        {"proto_clean": str(k), "reqs": int(v) * scale_factor}
+                        for k, v in sorted(p_pairs, key=lambda kv: int(kv[1]), reverse=True)
+                    ]
             else:
                 sql = _ch_fact_query(
                     f"count() AS total_reqs, sum(toInt64OrZero(custom_fields['resp_bytes'])) AS total_bytes, "

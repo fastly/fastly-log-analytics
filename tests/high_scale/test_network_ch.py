@@ -150,6 +150,7 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
                 if "AS rtt_quants" in sql
                 and "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql
                 and "toStartOfInterval(event_timestamp, INTERVAL 18 SECOND)" not in sql
+                and "line_ordinal % 10 = 0" not in sql
                 else []
             )
         )
@@ -175,8 +176,14 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
         and not _RANGE_RE.search(s)
         and "line_ordinal" not in s
     ]
+    hm_ord_fallback = [
+        s
+        for s, _, _ in nh_client.calls
+        if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s and "line_ordinal % 10 = 0" in s
+    ]
     assert len(hm_sampled) == 1 and hm_sampled[0].count("toDateTime(") == 720
     assert "AND line_ordinal % 5 = 0" in hm_sampled[0]
+    assert len(hm_ord_fallback) == 1
     assert len(hm_fallback) == 1
     assert nh_resp.available is True
 
@@ -195,6 +202,447 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
     )
     tr_svc = HighScaleService(service_id="svc-tr-30d", client=tr_client, cursor_secret=b"s", request_watermark=None)
     get_transport_metrics(tr_svc, start_30d.isoformat(), end.isoformat(), {})
-    tr_sql = tr_client.calls[0][0]
+    tr_sql = next(s for s, _, _ in tr_client.calls if "FROM request_facts" in s)
     assert len(_parse_windows(tr_sql)) == 16
     assert "% 100" not in tr_sql
+
+
+def test_network_health_per_section_ordinal_and_exact_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import backend.high_scale.network as hs_network
+
+    hs_network._invalidate_network_caches("all")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    end = datetime(2026, 11, 25, 13, 0, tzinfo=UTC)
+    start_30d = end - timedelta(days=30)
+    b0 = int(start_30d.timestamp())
+
+    hm_row = {
+        "is_whole": 0,
+        "asn": 13335,
+        "bucket_ts": b0,
+        "reqs": 5,
+        "throughput_bps": 1000.0,
+        "rtt_avg_us": 20000.0,
+        "rtt_quants": [10000.0, 20000.0, 40000.0, 60000.0],
+        "rtt_baseline_us": 15000.0,
+        "rtt_congestion_us": 5000.0,
+        "avg_ploss": 0.0,
+        "rtt_jitter_us": 1000.0,
+        "error_pct": 0.0,
+        "speed_map": {},
+    }
+    map_row = {
+        "is_metro": 0,
+        "country": "US",
+        "city": "austin",
+        "region": "Texas",
+        "metro": "635",
+        "bucket_ts": b0,
+        "lat": "30.26",
+        "lon": "-97.74",
+        "rtt_quants": [10000.0, 20000.0],
+        "avg_ploss": 0.0,
+        "error_pct": 0.0,
+        "reqs": 7,
+    }
+    metro_row = {
+        "country": "US",
+        "city": "austin",
+        "region": "Texas",
+        "metro": "635",
+        "rtt_quants": [10000.0, 20000.0],
+        "avg_ploss": 0.0,
+        "error_pct": 0.0,
+        "total_reqs": 3,
+    }
+
+    # 1a: Only map is empty at stride=1000; map hits at line_ordinal % 10 = 0, heatmap stays at 1000x.
+    def _map_only_empty(sql: str, _p: dict) -> list[dict]:
+        if "FROM request_aggregates" in sql:
+            return [{"asn": 13335, "cnt": 1000}]
+        if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql:
+            return [hm_row]
+        if "AS lat" in sql and "line_ordinal % 10 = 0" in sql:
+            return [map_row]
+        return []
+
+    c1 = _RecordingCHClient(_map_only_empty)
+    s1 = HighScaleService(service_id="svc-nh-fb-map", client=c1, cursor_secret=b"s", request_watermark=None)
+    r1 = network_health(
+        s1,
+        NetworkHealthRequest(sections=["heatmap", "map_buckets"], bucket_seconds=3600),
+        start_30d.isoformat(),
+        end.isoformat(),
+    )
+    hm_calls = [s for s, _, _ in c1.calls if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s]
+    map_calls = [s for s, _, _ in c1.calls if "AS lat" in s]
+    assert len(hm_calls) == 1
+    assert len(map_calls) == 2
+    assert "line_ordinal % 10 = 0" in map_calls[1]
+    assert r1.heatmap[0].total_reqs == 5000
+    assert r1.map_buckets[0].cities[0].reqs == 70
+    assert r1.approx is True
+    assert "1/1000" in (r1.approx_note or "")
+
+    # 1b: Only heatmap is empty at stride=1000 and misses % 10; falls back unsampled (1x), map stays at 1000x.
+    hs_network._invalidate_network_caches("all")
+
+    def _hm_only_empty(sql: str, _p: dict) -> list[dict]:
+        if "FROM request_aggregates" in sql:
+            return [{"asn": 13335, "cnt": 1000}]
+        if "AS lat" in sql:
+            return [map_row]
+        if (
+            "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql
+            and "toStartOfInterval(" not in sql
+            and "line_ordinal" not in sql
+        ):
+            return [hm_row]
+        return []
+
+    c2 = _RecordingCHClient(_hm_only_empty)
+    s2 = HighScaleService(service_id="svc-nh-fb-hm", client=c2, cursor_secret=b"s", request_watermark=None)
+    r2 = network_health(
+        s2,
+        NetworkHealthRequest(sections=["heatmap", "map_buckets"], bucket_seconds=3600),
+        start_30d.isoformat(),
+        end.isoformat(),
+    )
+    hm_calls2 = [s for s, _, _ in c2.calls if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s]
+    map_calls2 = [s for s, _, _ in c2.calls if "AS lat" in s]
+    assert len(map_calls2) == 1
+    assert len(hm_calls2) == 3
+    assert "line_ordinal % 10 = 0" in hm_calls2[1]
+    assert "toStartOfInterval(" not in hm_calls2[2] and "line_ordinal" not in hm_calls2[2]
+    assert r2.heatmap[0].total_reqs == 5
+    assert r2.map_buckets[0].cities[0].reqs == 7000
+    assert "1/1000" in (r2.approx_note or "")
+
+    # 1c: separate_metro=True where only metro is empty at stride=1000; metro hits at line_ordinal % 10 = 0.
+    hs_network._invalidate_network_caches("all")
+
+    def _metro_only_empty(sql: str, _p: dict) -> list[dict]:
+        if "FROM request_aggregates" in sql:
+            return [{"asn": 13335, "cnt": 1000}]
+        if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql:
+            return [hm_row]
+        if "AS lat" in sql:
+            return [map_row]
+        if "AS total_reqs" in sql and "line_ordinal % 10 = 0" in sql:
+            return [metro_row]
+        return []
+
+    c3 = _RecordingCHClient(_metro_only_empty)
+    s3 = HighScaleService(service_id="svc-nh-fb-metro", client=c3, cursor_secret=b"s", request_watermark=None)
+    r3 = network_health(
+        s3,
+        NetworkHealthRequest(sections=["health", "map_buckets"], bucket_seconds=3600, map_asn="13335"),
+        start_30d.isoformat(),
+        end.isoformat(),
+    )
+    metro_calls3 = [s for s, _, _ in c3.calls if "AS total_reqs" in s]
+    hm_calls3 = [s for s, _, _ in c3.calls if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s]
+    map_calls3 = [s for s, _, _ in c3.calls if "AS lat" in s]
+    assert len(hm_calls3) == 1
+    assert len(map_calls3) == 1
+    assert len(metro_calls3) == 2
+    assert "line_ordinal % 10 = 0" in metro_calls3[1]
+    assert r3.metro_leaderboard[0].total_reqs == 30
+
+    # 1d: Both empty at stride=1000 and % 10, hit unsampled -> sample note cleared.
+    hs_network._invalidate_network_caches("all")
+
+    def _both_tiny(sql: str, _p: dict) -> list[dict]:
+        if "FROM request_aggregates" in sql:
+            return [{"asn": 13335, "cnt": 1000}]
+        if "toStartOfInterval(" in sql or "line_ordinal" in sql or _RANGE_RE.search(sql):
+            return []
+        if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql:
+            return [hm_row]
+        if "AS lat" in sql:
+            return [map_row]
+        return []
+
+    c4 = _RecordingCHClient(_both_tiny)
+    s4 = HighScaleService(service_id="svc-nh-fb-tiny", client=c4, cursor_secret=b"s", request_watermark=None)
+    r4 = network_health(
+        s4,
+        NetworkHealthRequest(sections=["heatmap", "map_buckets"], bucket_seconds=3600),
+        start_30d.isoformat(),
+        end.isoformat(),
+    )
+    assert r4.heatmap[0].total_reqs == 5
+    assert r4.map_buckets[0].cities[0].reqs == 7
+    assert "Request counts are sampled" not in (r4.approx_note or "")
+
+
+def test_transport_metrics_uses_proto_rollup_and_preserves_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import backend.high_scale.network as hs_network
+
+    hs_network._invalidate_network_caches("all")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    end = datetime(2026, 11, 25, 13, 0, tzinfo=UTC)
+    start_6h = end - timedelta(hours=6)
+
+    # 2a: Complete unfiltered proto rollup omits proto from request_facts and serves exact distribution.
+    def _proto_hit(sql: str, _p: dict) -> list[dict]:
+        if "/* hs_network:window_rows */" in sql:
+            return [{"total_rows": 1000}]
+        if "/* hs_network:proto_rollup */" in sql:
+            return [{"proto_clean": "HTTP/2", "reqs": 700}, {"proto_clean": "HTTP/3", "reqs": 300}]
+        if "FROM request_facts" in sql:
+            return [
+                {
+                    "total_reqs": 1000,
+                    "total_bytes": 50000,
+                    "rtt_quants": [10000.0, 20000.0, 30000.0, 40000.0],
+                    "avg_retrans": 0.1,
+                    "avg_ploss_pct": 0.05,
+                    "avg_del_rate_mbps": 12.5,
+                }
+            ]
+        return []
+
+    c_hit = _RecordingCHClient(_proto_hit)
+    s_hit = HighScaleService(service_id="svc-tr-proto-hit", client=c_hit, cursor_secret=b"s", request_watermark=None)
+    pop_cache_key = hs_network._pop_fact_key(s_hit, start_6h, end, {})
+    assert pop_cache_key is not None
+    hs_network._pop_fact_cache[pop_cache_key] = ([], 1)
+    res_hit = get_transport_metrics(s_hit, start_6h.isoformat(), end.isoformat(), {})
+    proto_6h_sql = next(s for s, _, _ in c_hit.calls if "/* hs_network:proto_rollup */" in s)
+    assert "request_aggregates_1h_v2" in proto_6h_sql
+    fact_sqls = [s for s, _, _ in c_hit.calls if "FROM request_facts" in s]
+    assert len(fact_sqls) == 1
+    assert "custom_fields['proto']" not in fact_sqls[0]
+    assert "proto_map" not in fact_sqls[0]
+    assert "GROUP BY pop" not in fact_sqls[0]
+    assert "GROUP BY proto" not in fact_sqls[0]
+    assert [(p.protocol, p.requests, p.share_pct) for p in res_hit.protocol_distribution] == [
+        ("HTTP/2", 700, 70.0),
+        ("HTTP/3", 300, 30.0),
+    ]
+    assert res_hit.total_requests == 1000
+
+    # 2b & 2c: Filtered or partial-minute windows never query proto rollup.
+    hs_network._invalidate_network_caches("all")
+    c_filt = _RecordingCHClient(
+        [
+            {
+                "total_reqs": 10,
+                "total_bytes": 1000,
+                "rtt_quants": [10000.0, 20000.0, 30000.0, 40000.0],
+                "avg_retrans": 0.0,
+                "avg_ploss_pct": 0.0,
+                "avg_del_rate_mbps": 5.0,
+                "proto_map": {"HTTP/2": 10},
+            }
+        ]
+    )
+    s_filt = HighScaleService(service_id="svc-tr-proto-filt", client=c_filt, cursor_secret=b"s", request_watermark=None)
+    get_transport_metrics(
+        s_filt, start_6h.isoformat(), end.isoformat(), {"country": {"mode": "include", "values": ["US"]}}
+    )
+    get_transport_metrics(s_filt, (start_6h + timedelta(seconds=30)).isoformat(), end.isoformat(), {})
+    assert not any("/* hs_network:proto_rollup */" in s for s, _, _ in c_filt.calls)
+    assert all("proto_map" in s for s, _, _ in c_filt.calls if "FROM request_facts" in s)
+
+    # 2d: Incomplete proto rollup falls back cleanly to single request_facts scan with proto_map.
+    hs_network._invalidate_network_caches("all")
+
+    def _proto_inc(sql: str, _p: dict) -> list[dict]:
+        if "/* hs_network:window_rows */" in sql:
+            return [{"total_rows": 1000}]
+        if "/* hs_network:proto_rollup */" in sql:
+            return [{"proto_clean": "HTTP/2", "reqs": 950}]
+        return [
+            {
+                "total_reqs": 1000,
+                "total_bytes": 50000,
+                "rtt_quants": [10000.0, 20000.0, 30000.0, 40000.0],
+                "avg_retrans": 0.1,
+                "avg_ploss_pct": 0.05,
+                "avg_del_rate_mbps": 12.5,
+                "proto_map": {"HTTP/2": 950, "Other": 50},
+            }
+        ]
+
+    c_inc = _RecordingCHClient(_proto_inc)
+    s_inc = HighScaleService(service_id="svc-tr-proto-inc", client=c_inc, cursor_secret=b"s", request_watermark=None)
+    res_inc = get_transport_metrics(s_inc, start_6h.isoformat(), end.isoformat(), {})
+    assert len([s for s, _, _ in c_inc.calls if "FROM request_facts" in s]) == 1
+    assert [(p.protocol, p.requests) for p in res_inc.protocol_distribution] == [("HTTP/2", 950), ("Other", 50)]
+
+    # 2e: Stale rollup (scale_factor==1 and total_reqs != window_rows) falls back to raw proto_sql.
+    hs_network._invalidate_network_caches("all")
+
+    def _proto_stale(sql: str, _p: dict) -> list[dict]:
+        if "/* hs_network:window_rows */" in sql:
+            return [{"total_rows": 1000}]
+        if "/* hs_network:proto_rollup */" in sql:
+            return [{"proto_clean": "HTTP/2", "reqs": 1000}]
+        if "AS proto_clean" in sql and "FROM request_facts" in sql:
+            return [{"proto_clean": "HTTP/3", "reqs": 1200}]
+        return [
+            {
+                "total_reqs": 1200,
+                "total_bytes": 50000,
+                "rtt_quants": [10000.0, 20000.0, 30000.0, 40000.0],
+                "avg_retrans": 0.1,
+                "avg_ploss_pct": 0.05,
+                "avg_del_rate_mbps": 12.5,
+            }
+        ]
+
+    c_stale = _RecordingCHClient(_proto_stale)
+    s_stale = HighScaleService(
+        service_id="svc-tr-proto-stale", client=c_stale, cursor_secret=b"s", request_watermark=None
+    )
+    res_stale = get_transport_metrics(s_stale, start_6h.isoformat(), end.isoformat(), {})
+    assert [(p.protocol, p.requests) for p in res_stale.protocol_distribution] == [("HTTP/3", 1200)]
+
+    # 2f: want_pop_fact=True with valid proto rollup drops proto from GROUP BY while keeping pop_reqs_map.
+    hs_network._invalidate_network_caches("all")
+    from concurrent.futures import Future
+
+    pop_fut: Future = Future()
+
+    def _proto_with_pop(sql: str, _p: dict) -> list[dict]:
+        if "/* hs_network:window_rows */" in sql:
+            return [{"total_rows": 1000}]
+        if "/* hs_network:proto_rollup */" in sql:
+            return [{"proto_clean": "HTTP/2", "reqs": 1000}]
+        return [
+            {
+                "total_reqs": 1000,
+                "total_bytes": 50000,
+                "rtt_quants": [10000.0, 20000.0, 30000.0, 40000.0],
+                "avg_retrans": 0.1,
+                "avg_ploss_pct": 0.05,
+                "avg_del_rate_mbps": 12.5,
+                "pop_reqs_map": {"SJC": 1000},
+                "pop_hits_map": {"SJC": 800},
+                "pop_cacheable_map": {"SJC": 1000},
+                "pop_bytes_map": {"SJC": 50000},
+            }
+        ]
+
+    c_pop = _RecordingCHClient(_proto_with_pop)
+    s_pop = HighScaleService(service_id="svc-tr-proto-pop", client=c_pop, cursor_secret=b"s", request_watermark=None)
+    res_pop = get_transport_metrics(s_pop, start_6h.isoformat(), end.isoformat(), {}, pop_fact_sink=pop_fut)
+    pop_fact_sql = next(s for s, _, _ in c_pop.calls if "FROM request_facts" in s)
+    assert "GROUP BY pop, cache" in pop_fact_sql
+    assert "custom_fields['proto']" not in pop_fact_sql
+    assert "proto_map" not in pop_fact_sql
+    assert pop_fut.result() == (
+        [{"pop": "SJC", "requests": 1000, "cache_hits": 800, "cache_cacheable": 1000, "bandwidth_bytes": 50000}],
+        1,
+    )
+    assert [(p.protocol, p.requests) for p in res_pop.protocol_distribution] == [("HTTP/2", 1000)]
+
+    # 2g: Sub-2h window hits minute table directly with a single GROUP BY clause.
+    hs_network._invalidate_network_caches("all")
+    start_1h = end - timedelta(hours=1)
+
+    def _proto_1h(sql: str, _p: dict) -> list[dict]:
+        if "/* hs_network:window_rows */" in sql:
+            return [{"total_rows": 1000}]
+        if "/* hs_network:proto_rollup */" in sql:
+            return [{"proto_clean": "HTTP/2", "reqs": 1000}]
+        return [
+            {
+                "total_reqs": 1000,
+                "total_bytes": 50000,
+                "rtt_quants": [10000.0, 20000.0, 30000.0, 40000.0],
+                "avg_retrans": 0.1,
+                "avg_ploss_pct": 0.05,
+                "avg_del_rate_mbps": 12.5,
+            }
+        ]
+
+    c_1h = _RecordingCHClient(_proto_1h)
+    s_1h = HighScaleService(service_id="svc-tr-proto-1h", client=c_1h, cursor_secret=b"s", request_watermark=None)
+    res_1h = get_transport_metrics(s_1h, start_1h.isoformat(), end.isoformat(), {})
+    proto_1h_sql = next(s for s, _, _ in c_1h.calls if "/* hs_network:proto_rollup */" in s)
+    assert "request_aggregates_1h_v2" not in proto_1h_sql
+    assert proto_1h_sql.count("GROUP BY proto_clean") == 1
+    assert "ORDER BY reqs DESC" in proto_1h_sql
+    assert [(p.protocol, p.requests) for p in res_1h.protocol_distribution] == [("HTTP/2", 1000)]
+
+
+def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import backend.high_scale.network as hs_network
+    from backend.high_scale._common import normalize_cache_bound
+    from backend.high_scale.network import _shielding_analysis
+    from backend.repositories.utils.response_cache import client_cache_token
+
+    hs_network._invalidate_network_caches("all")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    end = datetime(2026, 11, 25, 13, 0, tzinfo=UTC)
+    start_6h = end - timedelta(hours=6)
+
+    # 3a: Proves zero edge='false' rows -> zero request_facts queries, window cached False, service key untouched.
+    def _all_edge(sql: str, _p: dict) -> list[dict]:
+        if "/* hs_network:window_rows */" in sql:
+            return [{"total_rows": 5000}]
+        if "/* hs_network:shield_edge_rollup */" in sql:
+            return [{"edge_true_rows": 5000, "edge_false_rows": 0, "total_edge_rows": 5000}]
+        raise AssertionError(f"unexpected request_facts query: {sql}")
+
+    c_edge = _RecordingCHClient(_all_edge)
+    s_edge = HighScaleService(service_id="svc-sh-edge-only", client=c_edge, cursor_secret=b"s", request_watermark=None)
+    res_edge = _shielding_analysis(s_edge, start_6h, end, None)
+    assert res_edge.has_data is False
+    assert res_edge.edge_only is None
+    assert res_edge.rows == []
+    edge_6h_sql = next(s for s, _, _ in c_edge.calls if "/* hs_network:shield_edge_rollup */" in s)
+    assert "request_aggregates_1h_v2" in edge_6h_sql
+    assert not any("FROM request_facts" in s for s, _, _ in c_edge.calls)
+    win_key = (
+        s_edge.service_id,
+        client_cache_token(c_edge),
+        normalize_cache_bound(start_6h),
+        normalize_cache_bound(end),
+    )
+    assert hs_network._SHIELD_ACTIVE_CACHE[win_key] is False
+    assert (s_edge.service_id, client_cache_token(c_edge)) not in hs_network._SHIELD_ACTIVE_CACHE
+
+    # 3b: edge_false_rows > 0, incomplete rollup, or unknown edge values must fall back to request_facts probe.
+    for case_name, edge_row in (
+        ("has_shield", {"edge_true_rows": 4999, "edge_false_rows": 1, "total_edge_rows": 5000}),
+        ("incomplete", {"edge_true_rows": 4999, "edge_false_rows": 0, "total_edge_rows": 4999}),
+        ("unexpected_val", {"edge_true_rows": 4990, "edge_false_rows": 0, "total_edge_rows": 5000}),
+    ):
+        hs_network._invalidate_network_caches("all")
+
+        def _fallback_handler(sql: str, _p: dict, row: dict = edge_row) -> list[dict]:
+            if "/* hs_network:window_rows */" in sql:
+                return [{"total_rows": 5000}]
+            if "/* hs_network:shield_edge_rollup */" in sql:
+                return [row]
+            if "SELECT count() AS n" in sql:
+                return [{"n": 1, "prids": ["p1"]}]
+            return [
+                {"edge_pop": "SJC", "shield_pop": "IAD", "requests": 1, "p50_ms": 5.0, "p95_ms": 6.0, "p99_ms": 7.0}
+            ]
+
+        c_fb = _RecordingCHClient(_fallback_handler)
+        s_fb = HighScaleService(
+            service_id=f"svc-sh-fb-{case_name}", client=c_fb, cursor_secret=b"s", request_watermark=None
+        )
+        res_fb = _shielding_analysis(s_fb, start_6h, end, None)
+        assert res_fb.has_data is True, case_name
+        assert any("SELECT count() AS n" in s for s, _, _ in c_fb.calls), case_name
+
+    # 3c: Filtered or partial-minute windows never query shield_edge_rollup.
+    hs_network._invalidate_network_caches("all")
+    c_skip = _RecordingCHClient(lambda sql, _p: [{"n": 0}] if "SELECT count() AS n" in sql else [])
+    s_skip = HighScaleService(service_id="svc-sh-skip", client=c_skip, cursor_secret=b"s", request_watermark=None)
+    _shielding_analysis(s_skip, start_6h, end, {"country": {"mode": "include", "values": ["US"]}})
+    _shielding_analysis(s_skip, start_6h + timedelta(seconds=30), end, None)
+    assert not any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_skip.calls)
