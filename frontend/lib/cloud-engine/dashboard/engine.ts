@@ -37,6 +37,7 @@ import {
   CARD_FIELDS,
   customFieldsKey,
   integerScalar,
+  isDayCompactKey,
   normalizeDashboardValue,
   groupByCovers,
   planCoarsestFirst,
@@ -55,7 +56,11 @@ import {
 import {
   clearRollupQueryCache,
   hasCachedSummaryRollup,
+  mergeTimeIntervals,
+  planBundleCoverage,
+  planSummaryFirstRollup,
   readDashboardSummaryViaRollup,
+  type TimeInterval,
 } from "./rollup-query";
 import {
   defineSummarySpec,
@@ -1549,8 +1554,12 @@ async function collectAggregator(
   const fullCards = fields.length === cardFields.length && summaryEligibleFields;
   const canSupplementMissing = !hasFilters && !edgeOnly && searchQuery === undefined;
   const supplementReaders = new Map<string, ReturnType<typeof projectedReader>>();
-  const getSupplementReader = (suppCols: readonly string[]) => {
-    const cacheKey = [...suppCols].sort().join(",");
+  const getSupplementReader = (
+    suppCols: readonly string[],
+    rangeFromMs = fromMs,
+    rangeToMs = toMs,
+  ) => {
+    const cacheKey = `${rangeFromMs}:${rangeToMs}:${[...suppCols].sort().join(",")}`;
     let reader = supplementReaders.get(cacheKey);
     if (!reader) {
       const projSource: ProjectionSource = {
@@ -1561,7 +1570,7 @@ async function collectAggregator(
         projSource,
         suppCols,
         signal,
-        { fromMs, toMs },
+        { fromMs: rangeFromMs, toMs: rangeToMs },
       );
       supplementReaders.set(cacheKey, reader);
     }
@@ -1661,14 +1670,24 @@ async function collectAggregator(
   let files: ManifestFile[] = filesOverlapping(manifest.files, fromMs, toMs);
   let summaryUses: SummaryUse[] = [];
   const compactGroups: SummaryUse[][] = [];
+  const summaryFallbackIntervals = new Map<string, TimeInterval>();
+  const rawClipIntervals = new Map<string, readonly TimeInterval[]>();
   let summaryListing: FetchStats["summaryListing"];
+  const hasCompleteSummaryBundle = (
+    summaryFiles: readonly ManifestFile[] | undefined,
+  ) =>
+    summaryFiles !== undefined &&
+    planBundleCoverage(summaryFiles, fromMs, toMs).bundles.length > 0;
   const canUseSummaries =
     summaryEligibleFields &&
     toMs - fromMs >= SUMMARY_MIN_RANGE_MS &&
-    files.some(
+    (files.some(
       (file) =>
         Date.parse(file.start) >= fromMs && Date.parse(file.end) <= toMs,
-    );
+    ) ||
+      hasCompleteSummaryBundle(manifest.summaryFiles) ||
+      (manifest.summaryFiles === undefined &&
+        files.some((file) => isDayCompactKey(file.key))));
   let slicedListing: ManifestFile[] | null = null;
   if (((!hasFilters && !edgeOnly) || sliceable) && canUseSummaries) {
     const inlineSummaries =
@@ -1713,57 +1732,184 @@ async function collectAggregator(
       if (sliceable) {
         slicedListing = listing.files;
       } else {
-        const plan = planCoarsestFirst(files, listing.files, fromMs, toMs);
-        // An open hour's compacts the open bundle cannot prove it holds are answered by the
-        // window summaries their names tag, as rollups do (`planRollup`).
-        const used = new Set(plan.summaries.map((use) => use.file.key));
-        const compacted = planCompactsFromWindows(
-          plan.raw,
-          listing.files.filter((file) => !used.has(file.key)),
+        const MAX_WINDOWS_PER_DASHBOARD_COMPACT = 10;
+        const planInterval = (
+          ivRaw: ManifestFile[],
+          ivSummaries: ManifestFile[],
+          ivFromMs: number,
+          ivToMs: number,
+        ): {
+          summaries: SummaryUse[];
+          groups: SummaryUse[][];
+          raw: ManifestFile[];
+        } => {
+          const plan = planCoarsestFirst(ivRaw, ivSummaries, ivFromMs, ivToMs);
+          // An open hour's compacts the open bundle cannot prove it holds are answered by the
+          // window summaries their names tag, as rollups do (`planRollup`).
+          const used = new Set(plan.summaries.map((use) => use.file.key));
+          const compacted = planCompactsFromWindows(
+            plan.raw,
+            ivSummaries.filter((file) => !used.has(file.key)),
+            ivFromMs,
+            ivToMs,
+          );
+          const outSummaries = [...plan.summaries];
+          const outGroups: SummaryUse[][] = [];
+          const revertedRawKeys = new Set<string>();
+          for (const group of groupByCovers(compacted.summaries)) {
+            const unbundledCount = group.filter((u) =>
+              isUnbundledSummaryFile(u.file.key),
+            ).length;
+            if (
+              unbundledCount >
+              Math.max(1, group[0].covers.length) *
+                MAX_WINDOWS_PER_DASHBOARD_COMPACT
+            ) {
+              for (const use of group) {
+                for (const rawFile of use.covers) revertedRawKeys.add(rawFile.key);
+              }
+              continue;
+            }
+            if (group.length === 1) outSummaries.push(group[0]);
+            else outGroups.push(group);
+          }
+          let outRaw: ManifestFile[];
+          if (revertedRawKeys.size > 0) {
+            const activeCoveredKeys = new Set<string>([
+              ...outSummaries.flatMap((use) => use.covers.map((f) => f.key)),
+              ...outGroups.flat().flatMap((use) => use.covers.map((f) => f.key)),
+            ]);
+            const keptRawKeys = new Set(compacted.raw.map((file) => file.key));
+            const seen = new Set<string>();
+            outRaw = plan.raw.filter((file) => {
+              if (seen.has(file.key)) return false;
+              const keep =
+                keptRawKeys.has(file.key) ||
+                (revertedRawKeys.has(file.key) &&
+                  !activeCoveredKeys.has(file.key));
+              if (!keep) return false;
+              seen.add(file.key);
+              return true;
+            });
+          } else {
+            outRaw = compacted.raw;
+          }
+          return { summaries: outSummaries, groups: outGroups, raw: outRaw };
+        };
+
+        const summaryFirst = planSummaryFirstRollup(
+          files,
+          listing.files,
           fromMs,
           toMs,
+          { residualBytes: Infinity },
         );
-        const MAX_WINDOWS_PER_DASHBOARD_COMPACT = 10;
-        summaryUses = plan.summaries;
-        const revertedRawKeys = new Set<string>();
-        for (const group of groupByCovers(compacted.summaries)) {
-          const unbundledCount = group.filter((u) =>
-            isUnbundledSummaryFile(u.file.key),
-          ).length;
-          if (
-            unbundledCount >
-            Math.max(1, group[0].covers.length) *
-              MAX_WINDOWS_PER_DASHBOARD_COMPACT
-          ) {
-            for (const use of group) {
-              for (const rawFile of use.covers) revertedRawKeys.add(rawFile.key);
+        const acceptedBundles: ManifestFile[] = [];
+        if (summaryFirst) {
+          const candidates = summaryFirst.files.filter(
+            (use) =>
+              use.covers.length === 1 && use.covers[0].key === use.file.key,
+          );
+          for (const use of candidates) {
+            const b = use.file;
+            const bStart = Date.parse(b.start);
+            const bEnd = Date.parse(b.end);
+            const overlapping = filesOverlapping(files, bStart, bEnd);
+            const dayCompacts = overlapping.filter((f) => isDayCompactKey(f.key));
+            const nonDayCompacts = overlapping.filter(
+              (f) => !isDayCompactKey(f.key),
+            );
+            let accepted = false;
+            if (dayCompacts.length === 0) {
+              if (nonDayCompacts.length > 0) {
+                const check = planCoarsestFirst(
+                  nonDayCompacts,
+                  [b],
+                  bStart,
+                  bEnd,
+                );
+                accepted =
+                  check.raw.length === 0 && check.summaries.length === 1;
+              }
+            } else if (nonDayCompacts.length === 0) {
+              const allInteriorWithRows = dayCompacts.every(
+                (f) =>
+                  Date.parse(f.start) >= bStart &&
+                  Date.parse(f.end) <= bEnd &&
+                  typeof f.rows === "number",
+              );
+              accepted =
+                !allInteriorWithRows ||
+                typeof b.rows !== "number" ||
+                dayCompacts.reduce((sum, f) => sum + (f.rows ?? 0), 0) ===
+                  b.rows;
             }
-            continue;
+            if (accepted) {
+              acceptedBundles.push(b);
+              summaryUses.push({ file: b, covers: overlapping });
+              summaryFallbackIntervals.set(b.key, {
+                startMs: bStart,
+                endMs: bEnd,
+              });
+            }
           }
-          if (group.length === 1) summaryUses.push(group[0]);
-          else compactGroups.push(group);
         }
-        if (revertedRawKeys.size > 0) {
-          const activeCoveredKeys = new Set<string>([
-            ...summaryUses.flatMap((use) => use.covers.map((f) => f.key)),
-            ...compactGroups
-              .flat()
-              .flatMap((use) => use.covers.map((f) => f.key)),
-          ]);
-          const keptRawKeys = new Set(compacted.raw.map((file) => file.key));
-          const seen = new Set<string>();
-          files = plan.raw.filter((file) => {
-            if (seen.has(file.key)) return false;
-            const keep =
-              keptRawKeys.has(file.key) ||
-              (revertedRawKeys.has(file.key) &&
-                !activeCoveredKeys.has(file.key));
-            if (!keep) return false;
-            seen.add(file.key);
-            return true;
-          });
+        if (acceptedBundles.length === 0) {
+          const planned = planInterval(files, listing.files, fromMs, toMs);
+          summaryUses = planned.summaries;
+          compactGroups.push(...planned.groups);
+          files = planned.raw;
         } else {
-          files = compacted.raw;
+          const uncovered: TimeInterval[] = [];
+          let cursor = fromMs;
+          for (const b of acceptedBundles) {
+            const bStart = Date.parse(b.start);
+            const bEnd = Date.parse(b.end);
+            if (bStart > cursor) {
+              uncovered.push({ startMs: cursor, endMs: bStart });
+            }
+            cursor = Math.max(cursor, bEnd);
+          }
+          if (cursor < toMs) uncovered.push({ startMs: cursor, endMs: toMs });
+          const nextFiles = new Map<string, ManifestFile>();
+          const rawClipLists = new Map<string, TimeInterval[]>();
+          for (const iv of uncovered) {
+            const ivRaw = filesOverlapping(files, iv.startMs, iv.endMs);
+            if (ivRaw.length === 0) continue;
+            const ivSummaries = filesOverlapping(
+              listing.files,
+              iv.startMs,
+              iv.endMs,
+            );
+            const planned = planInterval(
+              ivRaw,
+              ivSummaries,
+              iv.startMs,
+              iv.endMs,
+            );
+            summaryUses.push(...planned.summaries);
+            compactGroups.push(...planned.groups);
+            for (const f of planned.raw) {
+              nextFiles.set(f.key, f);
+              const fStart = Date.parse(f.start);
+              const fEnd = Date.parse(f.end);
+              if (
+                acceptedBundles.some(
+                  (b) =>
+                    Date.parse(b.start) < fEnd && Date.parse(b.end) > fStart,
+                )
+              ) {
+                const list = rawClipLists.get(f.key) ?? [];
+                list.push(iv);
+                rawClipLists.set(f.key, list);
+              }
+            }
+          }
+          files = [...nextFiles.values()];
+          for (const [key, list] of rawClipLists) {
+            const merged = mergeTimeIntervals(list);
+            if (merged.length > 0) rawClipIntervals.set(key, merged);
+          }
         }
       }
     }
@@ -1774,7 +1920,9 @@ async function collectAggregator(
     !hasFilters &&
     !edgeOnly &&
     fullCards &&
+    rawClipIntervals.size === 0 &&
     Boolean(source.readRollup && source.writeRollup);
+  let usedClippedFallback = false;
   let listed = files.length + summaryUses.length;
   let memo: Memo | null = null;
   if (incremental) {
@@ -2164,6 +2312,8 @@ async function collectAggregator(
     summary?: SummaryUse;
     /** Its cached filtered result has rows outside the range: query clipped. */
     clipOnly?: boolean;
+    /** Explicit uncovered intervals to read from this file without double-counting bundled hours. */
+    clipIntervals?: readonly TimeInterval[];
   };
   const microFiles = new Set<string>();
   let microBytes = 0;
@@ -2366,8 +2516,21 @@ async function collectAggregator(
     if (cacheReady(resolved)) cachePool.push(resolved);
     else netPool.push(resolved);
   };
-  const classify = async (file: ManifestFile) => {
+  const classify = async (
+    file: ManifestFile,
+    clipIntervals = rawClipIntervals.get(file.key),
+  ) => {
     const scopedKey = scopedKeyOf(file.key);
+    if (clipIntervals) {
+      await addPending({
+        file,
+        scopedKey,
+        hadRollup: false,
+        clipOnly: true,
+        clipIntervals,
+      });
+      return;
+    }
     let clipOnly = false;
     if (filteredCaching) {
       const cached = await source.readFilteredResult!(filteredId(file)).catch(
@@ -2516,6 +2679,9 @@ async function collectAggregator(
           ? (decoded.missingFields?.filter((f) => fields.includes(f)) ?? [])
           : [];
         if (missing.length > 0 && summary.covers.length > 0) {
+          const clipIv = summaryFallbackIntervals.get(summary.file.key);
+          const suppFrom = clipIv?.startMs ?? fromMs;
+          const suppTo = clipIv?.endMs ?? toMs;
           const suppCols = [
             ...new Set([
               "timestamp",
@@ -2523,8 +2689,10 @@ async function collectAggregator(
               ...missing.map((f) => GENERATED_VIRTUAL_CSV_COLUMNS[f] ?? f),
             ]),
           ];
-          const suppAgg = new Aggregator(fromMs, toMs, missing);
-          const reader = source.fetchRange ? getSupplementReader(suppCols) : null;
+          const suppAgg = new Aggregator(suppFrom, suppTo, missing);
+          const reader = source.fetchRange
+            ? getSupplementReader(suppCols, suppFrom, suppTo)
+            : null;
           await runPool(
             summary.covers,
             async (cover) => {
@@ -2602,7 +2770,11 @@ async function collectAggregator(
     if (decoded && isSummaryUsableForFields(decoded)) {
       aggregator.mergeSummary(decoded);
       let rows = 0;
-      for (const file of summary.covers) rows += file.rows ?? 0;
+      if (summaryFallbackIntervals.has(summary.file.key)) {
+        rows = summary.file.rows ?? 0;
+      } else {
+        for (const file of summary.covers) rows += file.rows ?? 0;
+      }
       stats.rows += rows;
       next?.summaries.set(summary.file.key, {
         decoded,
@@ -2611,9 +2783,13 @@ async function collectAggregator(
       });
     } else {
       // Unreadable, retired, truncated, or another version: read its windows instead.
+      const clipIv = summaryFallbackIntervals.get(summary.file.key);
+      if (clipIv) usedClippedFallback = true;
       stats.listed += summary.covers.length;
       const orderedCovers = [...summary.covers].sort(compareFilesNewestFirst);
-      for (const file of orderedCovers) await classify(file);
+      for (const file of orderedCovers) {
+        await classify(file, clipIv ? [clipIv] : undefined);
+      }
       progress.toFetch = toFetch;
       progress.toDecode = toDecode;
     }
@@ -2623,11 +2799,13 @@ async function collectAggregator(
   const querySelective = (
     files: readonly ParquetAccess[],
     target: Aggregator,
+    qFromMs = fromMs,
+    qToMs = toMs,
   ) =>
     duckdb.queryParquetIntoAggregator(
       files,
-      fromMs,
-      toMs,
+      qFromMs,
+      qToMs,
       options.filters ?? [],
       target,
       {
@@ -2733,6 +2911,20 @@ async function collectAggregator(
     for (const wake of wholeWaiters.splice(0)) wake();
   };
 
+  const clippedReaders = new Map<string, ReturnType<typeof projectedReader>>();
+  const getClippedReader = (intervals: readonly TimeInterval[]) => {
+    const key = intervals.map((iv) => `${iv.startMs}-${iv.endMs}`).join(",");
+    let reader = clippedReaders.get(key);
+    if (!reader) {
+      reader = projectedReader(source, edgeColumns!, signal, {
+        fromMs: intervals[0].startMs,
+        toMs: intervals[intervals.length - 1].endMs,
+        intervals,
+      });
+      clippedReaders.set(key, reader);
+    }
+    return reader;
+  };
   const readPending = async (entry: PendingFile) => {
     assertActive();
     const { file, scopedKey, hadRollup, rollupMeta } = entry;
@@ -2772,7 +2964,9 @@ async function collectAggregator(
       // round trips per 32 KiB for a full-card scan; project columns or fetch whole
       // in the async pool instead.
       const useEdgeReader =
-        readEdge !== null && !insideRange(file) && spansRowGroups(file);
+        entry.clipIntervals !== undefined
+          ? edgeColumns !== null
+          : readEdge !== null && !insideRange(file) && spansRowGroups(file);
       const canProjectHttp =
         (readProjected !== null || useEdgeReader) &&
         Number.isSafeInteger(file.size) &&
@@ -2783,7 +2977,12 @@ async function collectAggregator(
       ) {
         access?.release?.();
         // A whole file the browser already holds costs no transfer.
-        const reader = useEdgeReader ? readEdge : readProjected;
+        const reader =
+          entry.clipIntervals && edgeColumns && source.fetchRange
+            ? getClippedReader(entry.clipIntervals)
+            : useEdgeReader
+              ? readEdge
+              : readProjected;
         const projected =
           reader && (!entry.local || !wholeReadable(file))
             ? await reader(file)
@@ -2849,6 +3048,7 @@ async function collectAggregator(
           buildFullRollup &&
           !hasFilters &&
           !edgeOnly &&
+          !entry.clipIntervals &&
           Boolean(source.writeRollup) &&
           Date.parse(file.start) >= fromMs &&
           Date.parse(file.end) <= toMs;
@@ -2856,7 +3056,10 @@ async function collectAggregator(
           ? new Aggregator(fromMs, toMs, cardFields)
           : aggregator;
         const whole =
-          filteredCaching && !entry.clipOnly && insideRange(file)
+          filteredCaching &&
+          !entry.clipOnly &&
+          !entry.clipIntervals &&
+          insideRange(file)
             ? new Aggregator(-Infinity, Infinity, fields)
             : null;
         let filtered: FilteredFileResult | null = null;
@@ -2880,6 +3083,11 @@ async function collectAggregator(
         } else if (completeRollup) {
           await querySelective([access], target);
           assertActive();
+        } else if (entry.clipIntervals) {
+          for (const iv of entry.clipIntervals) {
+            await querySelective([access], aggregator, iv.startMs, iv.endMs);
+            assertActive();
+          }
         } else {
           // Rows logged outside the file's window still need clipping.
           await queueSelective(access, file.size);
@@ -3020,7 +3228,13 @@ async function collectAggregator(
         }
       }
     }
-    if (buildFullRollup) {
+    if (entry.clipIntervals) {
+      for (const iv of entry.clipIntervals) {
+        const slice = new Aggregator(iv.startMs, iv.endMs, fields);
+        slice.add(decoded.rows, decoded.columns);
+        aggregator.mergeRollup(slice.toRollupData());
+      }
+    } else if (buildFullRollup) {
       let rollupToWrite: FileRollup | null = null;
       let rollupForFile = cachedRollup;
       if (!rollupForFile) {
@@ -3153,7 +3367,7 @@ async function collectAggregator(
   }
   generation.assertCurrent();
   signal?.throwIfAborted();
-  if (next) {
+  if (next && !usedClippedFallback) {
     aggregator.hasBytes =
       [...next.interior.values()].some((meta) => meta.hasBytes) ||
       [...next.boundary.values()].some((slice) => slice.data.hasBytes) ||

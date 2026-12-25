@@ -2511,6 +2511,120 @@ describe("tagged compact files (Rust parity)", () => {
     expect(liveCalls).toBe(1);
   });
 
+  it("coalesces concurrent narrower readLive onto an in-flight wider complete read and filters rows", async () => {
+    clearOpsDecodedCache();
+    const seenSince: string[] = [];
+    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const origJson = src.fetchJson;
+    const t0 = DAY_MS;
+    const t1 = DAY_MS + 6 * 3_600_000;
+    src.fetchJson = async <T,>(url: string, sig?: AbortSignal): Promise<T> => {
+      if (url.includes("/live")) {
+        const parsed = new URL(url, "http://x");
+        const since = parsed.searchParams.get("since") ?? "";
+        seenSince.push(since);
+        await new Promise((r) => setTimeout(r, 15));
+        return {
+          rows: [
+            { timestamp: t0 + 1000, event_id: "old", op: "GET" },
+            { timestamp: t1 + 1000, event_id: "new", op: "GET" },
+          ],
+          next_cursor: null,
+          truncated: false,
+        } as T;
+      }
+      return (await origJson(url, sig)) as T;
+    };
+    src.cacheScope = "live-superset-complete-scope";
+    const [wide, narrow] = await Promise.all([
+      readLogs(src, { kind: "fos_usage", from: new Date(t0).toISOString(), to: new Date(t1 + 3_600_000).toISOString() }),
+      readLogs(src, { kind: "fos_usage", from: new Date(t1).toISOString(), to: new Date(t1 + 3_600_000).toISOString() }),
+    ]);
+    expect(seenSince).toEqual([String(t0)]);
+    expect(wide.rows.map((r) => r.event_id)).toEqual(["new", "old"]);
+    expect(narrow.rows.map((r) => r.event_id)).toEqual(["new"]);
+    expect(narrow.liveTruncated).toBe(false);
+  });
+
+  it("falls back when an in-flight wider readLive truncates, and never reuses a narrower read for widening", async () => {
+    clearOpsDecodedCache();
+    const seenSince: string[] = [];
+    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const origJson = src.fetchJson;
+    const t0 = DAY_MS;
+    const t1 = DAY_MS + 6 * 3_600_000;
+    src.fetchJson = async <T,>(url: string, sig?: AbortSignal): Promise<T> => {
+      if (url.includes("/live")) {
+        const since = new URL(url, "http://x").searchParams.get("since") ?? "";
+        seenSince.push(since);
+        await new Promise((r) => setTimeout(r, 15));
+        if (Number(since) === t0) {
+          return {
+            rows: [{ timestamp: t1 + 2000, event_id: "w-only", op: "GET" }],
+            next_cursor: null,
+            truncated: true,
+          } as T;
+        }
+        return {
+          rows: [{ timestamp: t1 + 1000, event_id: "n-exact", op: "GET" }],
+          next_cursor: null,
+          truncated: false,
+        } as T;
+      }
+      return (await origJson(url, sig)) as T;
+    };
+    src.cacheScope = "live-superset-truncated-scope";
+    const [wide, narrow] = await Promise.all([
+      readLogs(src, { kind: "fos_usage", from: new Date(t0).toISOString(), to: new Date(t1 + 3_600_000).toISOString() }),
+      readLogs(src, { kind: "fos_usage", from: new Date(t1).toISOString(), to: new Date(t1 + 3_600_000).toISOString() }),
+    ]);
+    expect(seenSince).toEqual([String(t0), String(t1)]);
+    expect(wide.liveTruncated).toBe(true);
+    expect(narrow.rows.map((r) => r.event_id)).toEqual(["n-exact"]);
+    expect(narrow.liveTruncated).toBe(false);
+
+    // Reverse order (narrow starts first, then wide): wide must NOT reuse narrow.
+    clearOpsDecodedCache();
+    seenSince.length = 0;
+    const [narrowFirst, wideSecond] = await Promise.all([
+      readLogs(src, { kind: "fos_usage", from: new Date(t1).toISOString(), to: new Date(t1 + 3_600_000).toISOString() }),
+      readLogs(src, { kind: "fos_usage", from: new Date(t0).toISOString(), to: new Date(t1 + 3_600_000).toISOString() }),
+    ]);
+    expect(seenSince).toEqual([String(t1), String(t0)]);
+    expect(narrowFirst.rows.map((r) => r.event_id)).toEqual(["n-exact"]);
+    expect(wideSecond.rows.map((r) => r.event_id)).toEqual(["w-only"]);
+  });
+
+  it("keeps an in-flight wider readLive alive when a narrower waiter aborts", async () => {
+    clearOpsDecodedCache();
+    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const origJson = src.fetchJson;
+    const t0 = DAY_MS;
+    const t1 = DAY_MS + 6 * 3_600_000;
+    let wideAborted = false;
+    src.fetchJson = async <T,>(url: string, sig?: AbortSignal): Promise<T> => {
+      if (url.includes("/live")) {
+        sig?.addEventListener("abort", () => { wideAborted = true; }, { once: true });
+        await new Promise((r) => setTimeout(r, 25));
+        return {
+          rows: [{ timestamp: t0 + 1000, event_id: "kept", op: "GET" }],
+          next_cursor: null,
+          truncated: false,
+        } as T;
+      }
+      return (await origJson(url, sig)) as T;
+    };
+    src.cacheScope = "live-superset-abort-scope";
+    const narrowAbort = new AbortController();
+    const widePromise = readLogs(src, { kind: "fos_usage", from: new Date(t0).toISOString(), to: new Date(t1 + 3_600_000).toISOString() });
+    const narrowPromise = readLogs(src, { kind: "fos_usage", from: new Date(t1).toISOString(), to: new Date(t1 + 3_600_000).toISOString(), signal: narrowAbort.signal });
+    narrowAbort.abort();
+    await expect(narrowPromise).rejects.toThrow();
+    const wide = await widePromise;
+    expect(wideAborted).toBe(false);
+    expect(wide.rows.map((r) => r.event_id)).toEqual(["kept"]);
+  });
+
   it("caches and persists non-output-stripped today day-compacts when file span fits within [fromMs, toMs)", async () => {
     clearOpsDecodedCache();
     const baseTs = DAY_MS + 2 * 3_600_000;

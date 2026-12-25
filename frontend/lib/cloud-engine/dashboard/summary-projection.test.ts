@@ -789,4 +789,33 @@ describe("summary byte-range LRU cache", () => {
     expect(afterFail.downloadedBytes).toBeGreaterThan(0);
     expect(ranges.length).toBeGreaterThan(0);
   });
+
+  it("lets a spec raise wholeBelowBytes above the 1 MiB default while honoring explicit test overrides", async () => {
+    const twoMiBSpec = defineSummarySpec({
+      groups: ["overview", "time_series"],
+      columns: ["requests"],
+      wholeBelowBytes: 2 * 1024 * 1024,
+    });
+    const mediumSource = fakeSource(layoutBytes);
+    const mediumBundle = { ...manifestFile(layoutBytes), size: 1_500_000 };
+    const mediumRead = await readSummaryProjection(mediumSource, mediumBundle, twoMiBSpec);
+    expect(mediumRead.whole).toBe(true);
+    expect(mediumSource.net.whole).toEqual([KEY]);
+    expect(mediumSource.net.ranges).toEqual([]);
+
+    const largeSource = fakeSource(layoutBytes);
+    const largeBundle = { ...manifestFile(layoutBytes), size: 3 * 1024 * 1024 };
+    await expect(readSummaryProjection(largeSource, largeBundle, twoMiBSpec)).rejects.toThrow();
+    expect(largeSource.net.whole).toEqual([]);
+    expect(largeSource.net.ranges).toEqual([
+      [largeBundle.size - 256 * 1024, largeBundle.size],
+    ]);
+
+    Object.assign(summaryProjectionLimits, { wholeBelowBytes: 0, wholeAboveShare: 0.6 });
+    const overrideSource = fakeSource(layoutBytes);
+    const overrideRead = await readSummaryProjection(overrideSource, manifestFile(layoutBytes), twoMiBSpec);
+    expect(overrideRead.whole).toBe(false);
+    expect(overrideSource.net.whole).toEqual([]);
+    expect(overrideSource.net.ranges.length).toBeGreaterThan(0);
+  });
 });

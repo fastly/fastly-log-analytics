@@ -1963,8 +1963,8 @@ describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment",
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("ost_5xx_count") ?? [])]).toEqual(["dims"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("ost_total_count") ?? [])]).toEqual(["dims"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("count") ?? [])].sort()).toEqual(["all_fields", "field_totals", "ins_asn", "ins_ip", "ins_url"]);
-    expect(INSIGHTS_SUMMARY_SPEC.wholeBelowBytes).toBeUndefined();
-    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.wholeBelowBytes).toBeUndefined();
+    expect(INSIGHTS_SUMMARY_SPEC.wholeBelowBytes).toBe(2 * 1024 * 1024);
+    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.wholeBelowBytes).toBe(2 * 1024 * 1024);
   });
 
   const makeHourlyFixture = (alignedEnd: number, extraFiles: { fromMs: number; toMs: number; key: string }[] = []) => {
