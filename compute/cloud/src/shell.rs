@@ -1520,7 +1520,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         // `dataset=request` always sends `fork=1`, so allow it when the response
                         // is a single complete un-forked page.
                         let private_browser_cache = first_page_complete
-                            && ((dataset == "rum"
+                            && ((matches!(dataset.as_str(), "rum" | "cmcd_summary")
                                 && wanted("fork").is_none()
                                 && matches!(
                                     view.as_deref(),
@@ -6795,6 +6795,9 @@ mod tests {
             "/api/files?dataset=rum&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?dataset=rum&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?dataset=rum&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=cmcd_summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=cmcd_summary&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=cmcd_summary&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?dataset=request&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?dataset=request&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
             "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
@@ -6830,6 +6833,8 @@ mod tests {
             "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1&fresh=1",
             "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",
             "/api/files?dataset=rum&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",
+            "/api/files?dataset=cmcd_summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",
+            "/api/files?dataset=cmcd_summary&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
             "/api/files?dataset=ops:api_telemetry&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
         ] {
             let resp = fos_shell.handle(&bootstrap_request(uncached_files, Some(&cookie_hdr)));
