@@ -2761,13 +2761,17 @@ mod summary_bundles {
             .into_iter()
             .filter(|k| k.contains("open_bundle=08-"))
             .collect();
-        assert_eq!(open.len(), 1, "{:?}", fake.keys(CMCD_BUNDLES));
-        let covered = bundle::parse_name(&open[0]).unwrap().count;
-        assert!((6..=20).contains(&covered), "{}", open[0]);
+        // Superseded open bundles linger for RETIRE_GRACE_S; readers pick the widest valid one.
+        let latest = open
+            .iter()
+            .max_by_key(|k| bundle::parse_name(k).unwrap().count)
+            .unwrap_or_else(|| panic!("no open bundle: {:?}", fake.keys(CMCD_BUNDLES)));
+        let covered = bundle::parse_name(latest).unwrap().count;
+        assert_eq!(covered, 20, "{open:?}");
 
         // The open bundle stands in for the settled windows it names; the rest are read raw.
         let view = cmcd_view(&fake, BASE, now);
-        let mut expected = vec![("hour".to_owned(), open[0].clone(), covered as u64 * 5)];
+        let mut expected = vec![("hour".to_owned(), latest.clone(), covered as u64 * 5)];
         expected.extend(
             windows[covered..]
                 .iter()
@@ -2802,10 +2806,14 @@ mod summary_bundles {
             .into_iter()
             .filter(|k| k.contains("open_bundle=08-"))
             .collect();
-        assert_eq!(open.len(), 1, "{:?}", fake.keys(CMCD_BUNDLES));
-        let covered = bundle::parse_name(&open[0]).unwrap().count;
+        let latest = open
+            .iter()
+            .max_by_key(|k| bundle::parse_name(k).unwrap().count)
+            .unwrap_or_else(|| panic!("no open bundle: {:?}", fake.keys(CMCD_BUNDLES)));
+        let covered = bundle::parse_name(latest).unwrap().count;
+        assert_eq!(covered, 20, "{open:?}");
         let view = cmcd_view(&fake, BASE, now);
-        let mut expected = vec![("hour".to_owned(), open[0].clone(), covered as u64 * 5)];
+        let mut expected = vec![("hour".to_owned(), latest.clone(), covered as u64 * 5)];
         expected.extend(
             windows[covered..]
                 .iter()
