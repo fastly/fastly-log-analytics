@@ -46,6 +46,9 @@ pub struct StageRequest {
     /// Whether `storage_reconcile` should read `storage:reconcile` during this maintenance run.
     #[serde(default = "default_true")]
     pub allow_reconcile: bool,
+    /// Skip `summary_bundle` worker chaining while an ingest backlog is active.
+    #[serde(default)]
+    pub defer_bundle: bool,
 }
 
 fn valid(request: &StageRequest) -> bool {
@@ -253,6 +256,7 @@ pub fn handle_worker_stage<R: Runtime>(runtime: &R, request: &http::Request) -> 
         body.start,
         body.allow_history,
         body.allow_reconcile,
+        body.defer_bundle,
     );
     let maint_idle = outcome.idle;
     reply(

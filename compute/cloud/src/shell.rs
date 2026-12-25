@@ -1509,7 +1509,8 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                                     view.as_deref(),
                                     None | Some("raw") | Some("summary")
                                 ))
-                                || (dataset == "request" && view.as_deref() == Some("summary")));
+                                || (dataset == "request"
+                                    && matches!(view.as_deref(), Some("raw") | Some("summary"))));
                         let mut response = api_json(result);
                         if let Some(kind) = ops_cache_kind {
                             response = response
@@ -1947,17 +1948,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 }
             }
         }
-        let status = self.sync_status();
-        let bundle_health = status["bundle_health"]["status"]
-            .as_str()
-            .map(|s| json!({ "status": s }))
-            .unwrap_or(Value::Null);
-        let payload = json!({
-            "configured": status["configured"],
-            "request": status["request"],
-            "rum": status["rum"],
-            "bundle_health": bundle_health,
-        });
+        let payload = self.header_badge();
         let body = payload.to_string().into_bytes();
         if let (Some(key), Some(sid)) = (&cache_key, &sid) {
             let surrogate = crate::admin::status_surrogate(sid);
@@ -1970,6 +1961,77 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             );
         }
         (body, false)
+    }
+
+    fn header_badge(&self) -> Value {
+        let service = crate::admin::active_service(self.runtime).ok().flatten();
+        let configured = service.is_some();
+        let extents = service.as_ref().and_then(|service| {
+            crate::ingest::api::extents(self.runtime, service, std::time::Instant::now()).ok()
+        });
+        let snapshot = crate::admin::header_badge_snapshot(self.runtime, service.as_ref());
+        let (last_tick_at, _) = crate::admin::tick_timestamps_for(self.runtime, snapshot.last_tick);
+        let edge = |name: &str| extents.as_ref().map(|value| value[name].clone());
+        let latest_log_at = edge("latest_log_at");
+        let total_rows = edge("total_rows").unwrap_or(Value::Null);
+        let total_rows_partial = edge("total_rows_partial").unwrap_or(Value::Bool(false));
+        let last_sync_at = [
+            last_tick_at.as_deref(),
+            snapshot.last_ingest_at.as_deref(),
+            snapshot.latest_run_finished_at.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .map(str::to_owned);
+        let rum = match configured
+            .then(|| crate::ingest::rum_extents(self.runtime).ok().flatten())
+            .flatten()
+        {
+            Some(mut ext) => {
+                let merged_sync = [
+                    ext["last_sync_at"].as_str(),
+                    snapshot.last_rum_sync_at.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .max()
+                .map(str::to_owned);
+                if let Some(sync_at) = merged_sync {
+                    ext["last_sync_at"] = sync_at.into();
+                }
+                ext
+            }
+            None if configured
+                && service.as_ref().is_some_and(|svc| svc.rum.enabled)
+                && snapshot.last_rum_sync_at.is_some() =>
+            {
+                json!({
+                    "latest_log_at": Value::Null,
+                    "total_rows": 0,
+                    "last_sync_at": snapshot.last_rum_sync_at,
+                })
+            }
+            None => Value::Null,
+        };
+        let request = configured.then(|| {
+            json!({
+                "latest_log_at": latest_log_at,
+                "total_rows": total_rows,
+                "total_rows_partial": total_rows_partial,
+                "last_sync_at": last_sync_at,
+            })
+        });
+        let bundle_health = snapshot
+            .bundle_health_status
+            .map(|status| json!({ "status": status }))
+            .unwrap_or(Value::Null);
+        json!({
+            "configured": configured,
+            "request": request,
+            "rum": rum,
+            "bundle_health": bundle_health,
+        })
     }
 
     fn sync_status(&self) -> Value {
@@ -6404,6 +6466,26 @@ mod tests {
         );
         assert!(!badge_fresh.headers.contains_key("surrogate-control"));
         assert!(!badge_fresh.headers.contains_key("surrogate-key"));
+        let sync_status = admin_shell.handle(&bootstrap_request(
+            "/api/sync-status?fresh=true",
+            Some(&cookie_hdr),
+        ));
+        assert_eq!(sync_status.status, 200);
+        let badge_json: Value = serde_json::from_slice(&badge_fresh.body).unwrap();
+        let sync_json: Value = serde_json::from_slice(&sync_status.body).unwrap();
+        let mut badge_keys: Vec<_> = badge_json.as_object().unwrap().keys().cloned().collect();
+        badge_keys.sort();
+        assert_eq!(
+            badge_keys,
+            ["bundle_health", "configured", "request", "rum"]
+        );
+        assert_eq!(badge_json["configured"], sync_json["configured"]);
+        assert_eq!(badge_json["request"], sync_json["request"]);
+        assert_eq!(badge_json["rum"], sync_json["rum"]);
+        assert_eq!(
+            badge_json["bundle_health"]["status"],
+            sync_json["bundle_health"]["status"]
+        );
 
         let services = admin_shell.handle(&bootstrap_request("/api/services", Some(&cookie_hdr)));
         assert_eq!(services.status, 200);
@@ -6680,6 +6762,8 @@ mod tests {
             "/api/files?dataset=rum&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?dataset=rum&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?dataset=rum&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=request&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=request&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
             "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
@@ -6709,7 +6793,7 @@ mod tests {
 
         for uncached_files in [
             "/api/files?dataset=request&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
-            "/api/files?dataset=request&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=request&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",
             "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1&fresh=1",
             "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",
             "/api/files?dataset=rum&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",

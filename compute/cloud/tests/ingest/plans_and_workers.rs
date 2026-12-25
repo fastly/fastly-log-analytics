@@ -2957,6 +2957,62 @@ mod summary_bundles {
     }
 
     #[test]
+    fn defer_bundle_skips_worker_chaining_and_advances_maint_next() {
+        let fake = Fake::new(BASE + 6 * HOUR);
+        tick_runtime(&fake);
+        watermark(&fake, fake.now.get() as i64);
+        fake.kv.borrow_mut().insert(
+            ingest::retention::STATE_KEY.into(),
+            (
+                1,
+                json!({"last_sweep": {"at": fake.now.get(), "complete": true}}),
+            ),
+        );
+        for h in 0..4 {
+            seed_hour(&fake, BASE + h * HOUR, 80);
+        }
+        let body = serde_json::to_vec(&fastly_log_analytics::admin::stage::StageRequest {
+            service_id: SID.into(),
+            run_id: "run-defer".into(),
+            tick_id: String::new(),
+            trigger: "clock".into(),
+            actor: "clock".into(),
+            bucket: 0,
+            start: 4,
+            compact_only: false,
+            allow_history: false,
+            allow_reconcile: false,
+            defer_bundle: true,
+        })
+        .unwrap();
+        let request = fastly_log_analytics::http::Request {
+            method: "POST".into(),
+            path: fastly_log_analytics::admin::stage::PATH.into(),
+            headers: [("x-fla-worker-key".to_owned(), "fos-secret".to_owned())].into(),
+            body,
+        };
+        let response = fastly_log_analytics::admin::stage::handle_worker_stage(&fake, &request);
+        assert_eq!(response.status, 200);
+        let reply: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(reply["status"], "ok", "{reply}");
+        assert_eq!(reply["ran"], "summary_bundle", "{reply}");
+        assert_eq!(reply["next"], 5, "{reply}");
+        assert_eq!(reply["bundle_pending"], true, "{reply}");
+        assert_eq!(
+            reply["worker_executions_metrics"].as_array().unwrap().len(),
+            0,
+            "defer_bundle must not chain summary_bundle workers: {reply}"
+        );
+        let row = rows(&fake, LogKind::CronRuns)
+            .into_iter()
+            .rev()
+            .find(|r| r["cron_kind"] == "summary_bundle")
+            .expect("summary_bundle cron_runs row");
+        let details: Value = serde_json::from_str(row["details_json"].as_str().unwrap()).unwrap();
+        assert_eq!(details["passes"], 1, "{details}");
+    }
+
+    #[test]
     fn an_inline_bundle_pass_that_spends_its_vcpu_still_chains_every_worker_pass() {
         let fake = Fake::new(BASE + 6 * HOUR);
         tick_runtime(&fake);
@@ -4153,6 +4209,66 @@ fn admin_tick_skips_bundle_catchup_piggyback_when_ingest_is_due() {
     );
     run_tick(&fake_del);
     assert_eq!(fake_del.stage_runs.borrow().len(), 1);
+}
+
+#[test]
+fn admin_tick_skips_bundle_catchup_piggyback_when_rum_is_due() {
+    use fastly_log_analytics::admin::schedule;
+
+    let now = (BASE + 3600 + 12) as u64;
+    let fake = Fake::new(now as i64);
+    tick_runtime(&fake);
+    {
+        let mut kv = fake.kv.borrow_mut();
+        let (gen, mut svc) = kv[&format!("svc:{SID}")].clone();
+        svc["rum"]["enabled"] = json!(true);
+        svc["rum"]["log_period"] = json!(60);
+        kv.insert(format!("svc:{SID}"), (gen + 1, svc));
+        kv.insert(
+            "cron:state".into(),
+            (
+                1,
+                json!({
+                    "jobs": {
+                        "ingest": {
+                            "last_run": now,
+                            "last_success_period": schedule::ready_period(now, 60),
+                            "last_success_period_s": 60,
+                        },
+                        "rum": {
+                            "service_id": SID,
+                            "last_run": now - 60,
+                            "last_success_period": schedule::ready_rum_period(now - 60, 60),
+                            "last_success_period_s": 60,
+                        },
+                        "maint": {
+                            "last_run": now - 2,
+                            "more_pending": true,
+                            "retry_after": now,
+                        }
+                    }
+                }),
+            ),
+        );
+    }
+    run_tick(&fake);
+    assert!(
+        fake.stage_runs.borrow().is_empty(),
+        "bundle catch-up must not piggyback onto due RUM ingest: {:?}",
+        fake.stage_runs.borrow()
+    );
+    assert_eq!(
+        fake.kv.borrow()["cron:state"].1["jobs"]["maint"]["more_pending"],
+        true
+    );
+
+    fake.now.set(now + 1);
+    run_tick(&fake);
+    assert_eq!(
+        fake.stage_runs.borrow().len(),
+        1,
+        "bundle catch-up should run on the next non-ingest tick"
+    );
 }
 
 #[test]

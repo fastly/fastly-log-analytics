@@ -854,9 +854,9 @@ fn put_parts<R: Runtime>(
     may_put: &dyn Fn() -> Result<(), String>,
 ) -> Result<String, String> {
     use md5::{Digest, Md5};
-    let md5 = hex::encode(Md5::digest(&bytes));
     let id = store.multipart_create(key)?;
-    let uploaded = (|| {
+    let uploaded: Result<String, String> = (|| {
+        let mut hasher = Md5::new();
         let mut etags = Vec::new();
         let mut rest = bytes;
         let mut index = 0u32;
@@ -868,13 +868,15 @@ fn put_parts<R: Runtime>(
             } else {
                 std::mem::take(&mut rest)
             };
+            hasher.update(&chunk);
             index += 1;
             etags.push(store.multipart_part(key, &id, index, chunk)?);
         }
-        store.multipart_complete(key, &id, &etags)
+        store.multipart_complete(key, &id, &etags)?;
+        Ok(hex::encode(hasher.finalize()))
     })();
     match uploaded {
-        Ok(()) => Ok(md5),
+        Ok(md5) => Ok(md5),
         Err(error) => {
             store.multipart_abort(key, &id).map_err(|_| error.clone())?;
             Err(error)
@@ -1183,5 +1185,127 @@ mod tests {
             matches!(done, Done::Split),
             "expected Done::Split when cumulative Arrow memory exceeds budget"
         );
+    }
+
+    #[test]
+    fn put_parts_hashes_chunks_incrementally_and_matches_full_md5() {
+        use md5::{Digest, Md5};
+        use std::cell::RefCell;
+
+        struct MultipartRt {
+            parts: RefCell<Vec<usize>>,
+            completed: RefCell<Vec<u8>>,
+            aborted: std::cell::Cell<bool>,
+        }
+        impl SetupStores for MultipartRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+        impl Runtime for MultipartRt {
+            fn now(&self) -> u64 {
+                0
+            }
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<FosResponse, String> {
+                if request.method == "POST" && request.query == "uploads" {
+                    return Ok(FosResponse {
+                        status: 200,
+                        body: b"<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>".to_vec(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    });
+                }
+                if request.method == "POST" && request.query.starts_with("uploadId=") {
+                    *self.completed.borrow_mut() = request.body;
+                    return Ok(FosResponse {
+                        status: 200,
+                        body: b"<CompleteMultipartUploadResult/>".to_vec(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    });
+                }
+                if request.method == "DELETE" {
+                    self.aborted.set(true);
+                    return Ok(FosResponse {
+                        status: 204,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    });
+                }
+                Err("unexpected_fos".into())
+            }
+            fn admin_fos_etag(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                let etag = hex::encode(Md5::digest(&request.body));
+                self.parts.borrow_mut().push(request.body.len());
+                Ok((
+                    FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    },
+                    Some(format!("\"{etag}\"")),
+                ))
+            }
+        }
+
+        let total = PART_BYTES + 12_345;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let expected_md5 = hex::encode(Md5::digest(&payload));
+        let rt = MultipartRt {
+            parts: RefCell::new(Vec::new()),
+            completed: RefCell::new(Vec::new()),
+            aborted: std::cell::Cell::new(false),
+        };
+        let svc = worker_service("svc1", "us-east-1", "bucket-a", "").unwrap();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let got = put_parts(&store, "out.parquet", payload, &|| Ok(())).unwrap();
+        assert_eq!(got, expected_md5);
+        assert_eq!(*rt.parts.borrow(), vec![PART_BYTES, 12_345]);
+        assert!(!rt.aborted.get());
+        let completed = String::from_utf8(rt.completed.borrow().clone()).unwrap();
+        assert!(completed.contains("<PartNumber>1</PartNumber>"));
+        assert!(completed.contains("<PartNumber>2</PartNumber>"));
     }
 }

@@ -167,6 +167,8 @@ pub const RETRY_DELAY: Duration = Duration::from_millis(500);
 pub const RETRYABLE_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1_000);
 /// Largest object/PUT payload covered by [`RETRYABLE_ATTEMPT_TIMEOUT`] (4 MiB covers cursor/delta states).
 pub const RETRYABLE_PAYLOAD_LIMIT: usize = 4 * 1024 * 1024;
+/// Cap retryable PUT cloning at 1 MiB to bound peak Wasm memory during worker uploads.
+pub const RETRYABLE_PUT_PAYLOAD_LIMIT: usize = 1024 * 1024;
 
 /// Calls a job holds back for retrying idempotent GETs and PUTs after a transient answer, and
 /// the elapsed time past which a retry would no longer start.
@@ -387,7 +389,7 @@ impl<R: Runtime> Store<'_, R> {
         let md5 = hex::encode(digest);
         let content_md5 = base64::engine::general_purpose::STANDARD.encode(digest);
         let send = |body: Vec<u8>, can_retry: bool| -> Result<Sent, String> {
-            let small_payload = body.len() <= RETRYABLE_PAYLOAD_LIMIT;
+            let small_payload = body.len() <= RETRYABLE_PUT_PAYLOAD_LIMIT;
             let (response, etag) = match self.runtime.admin_fos_etag(FosRequest {
                 body,
                 timeout: self.attempt_timeout(can_retry, small_payload),
@@ -416,8 +418,8 @@ impl<R: Runtime> Store<'_, R> {
             }))
         };
         loop {
-            let can_retry =
-                retry.is_some_and(|r| r.spare.get() > 0) && body.len() <= RETRYABLE_PAYLOAD_LIMIT;
+            let can_retry = retry.is_some_and(|r| r.spare.get() > 0)
+                && body.len() <= RETRYABLE_PUT_PAYLOAD_LIMIT;
             let attempt = if can_retry {
                 body.clone()
             } else {
@@ -425,7 +427,7 @@ impl<R: Runtime> Store<'_, R> {
             };
             match send(attempt, can_retry)? {
                 Sent::Done(result) => return result,
-                Sent::Transient(_, wait) if self.retry_wait(retry, wait) => continue,
+                Sent::Transient(_, wait) if can_retry && self.retry_wait(retry, wait) => continue,
                 Sent::Transient(error, _) => return Err(error),
             }
         }
@@ -1149,5 +1151,124 @@ mod tests {
         );
         assert_eq!(rt_default.calls.get(), 2);
         assert_eq!(rt_default.remaining.get(), 0);
+    }
+
+    #[test]
+    fn put_verified_retrying_caps_clone_at_put_limit_without_empty_retry() {
+        use md5::{Digest, Md5};
+        use std::cell::RefCell;
+
+        struct PutRetryRt {
+            bodies: RefCell<Vec<Vec<u8>>>,
+        }
+        impl crate::setup::SetupStores for PutRetryRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(false)
+            }
+        }
+        impl Runtime for PutRetryRt {
+            fn now(&self) -> u64 {
+                0
+            }
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_wait(&self, _: u64) {}
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                let md5 = hex::encode(Md5::digest(&request.body));
+                let mut bodies = self.bodies.borrow_mut();
+                bodies.push(request.body);
+                if bodies.len() == 1 {
+                    Ok((
+                        FosResponse {
+                            status: 503,
+                            body: Vec::new(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        },
+                        None,
+                    ))
+                } else {
+                    Ok((
+                        FosResponse {
+                            status: 200,
+                            body: Vec::new(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        },
+                        Some(format!("\"{md5}\"")),
+                    ))
+                }
+            }
+        }
+
+        let svc = service();
+        let rt_large = PutRetryRt {
+            bodies: RefCell::new(Vec::new()),
+        };
+        let store_large = Store {
+            runtime: &rt_large,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let retry_large = Retry::new(1, WALL_STOP);
+        let large = vec![7u8; RETRYABLE_PUT_PAYLOAD_LIMIT + 1];
+        assert_eq!(
+            store_large.put_verified_retrying("large.parquet", large, Some(&retry_large)),
+            Err("put_http_503".to_owned())
+        );
+        assert_eq!(rt_large.bodies.borrow().len(), 1);
+        assert_eq!(retry_large.used(), 0);
+
+        let rt_small = PutRetryRt {
+            bodies: RefCell::new(Vec::new()),
+        };
+        let store_small = Store {
+            runtime: &rt_small,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let retry_small = Retry::new(1, WALL_STOP);
+        let small = b"retry-me".to_vec();
+        let expected_md5 = hex::encode(Md5::digest(&small));
+        assert_eq!(
+            store_small.put_verified_retrying("small.json", small.clone(), Some(&retry_small)),
+            Ok(expected_md5)
+        );
+        assert_eq!(*rt_small.bodies.borrow(), vec![small.clone(), small]);
+        assert_eq!(retry_small.used(), 1);
     }
 }
