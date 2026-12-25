@@ -903,6 +903,8 @@ struct LiveSourceCursor {
 /// Outbox keys fetched per list call while paging live sources. Listing one key per call spent
 /// half of a page's KV budget on listing; the keys ride in the cursor until they are read.
 const LIVE_LIST_PAGE: u32 = 50;
+/// Outbox keys fetched per parallel `admin_get_many` round inside `read_live_sources`.
+const LIVE_GET_BATCH: u32 = 8;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum LiveReadError {
@@ -1043,68 +1045,96 @@ fn read_live_sources(
                 .collect();
             continue;
         }
-        let key = state.key.as_deref().ok_or_else(invalid)?;
-        let record = runtime.admin_get(key)?;
-        calls += 1;
-        // A flushed source has moved to the durable log; the live view skips it.
-        let Some(record) = record else {
-            state.key = None;
-            state.offset = 0;
-            state.hash = None;
-            continue;
-        };
-        let body = record.value["ndjson"]
-            .as_str()
-            .ok_or("invalid_live_source")?;
-        bytes_read += body.len();
-        if state.offset > body.len() || !body.is_char_boundary(state.offset) {
-            return Err(LiveReadError::SourceChanged);
+        let calls_left = (crate::shell::KV_OP_BUDGET - LIVE_CALL_RESERVE).saturating_sub(calls);
+        let rt_left = crate::shell::kv_ops_remaining(runtime).saturating_sub(LIVE_CALL_RESERVE);
+        let rows_left = limit.saturating_sub(rows.len()).max(1);
+        let batch_limit = (calls_left.min(rt_left).min(LIVE_GET_BATCH) as usize).min(rows_left);
+        let first_key = state.key.take().ok_or_else(invalid)?;
+        let mut batch: Vec<(String, Option<String>)> = Vec::with_capacity(batch_limit);
+        batch.push((first_key, None));
+        while batch.len() < batch_limit && !state.pending.is_empty() {
+            let rest = state.pending.remove(0);
+            let candidate = format!("{stem}{rest}");
+            if outbox_bucket(&candidate, sid)
+                .is_some_and(|bucket| outbox_bucket_may_match_since(bucket, since))
+            {
+                batch.push((candidate, Some(rest)));
+            }
         }
-        // Sources only grow between pages, so extend one incremental SHA-256 over the
-        // unread slice instead of re-hashing the already-verified prefix a second time.
-        let start_offset = state.offset;
-        let mut hasher = Sha256::new();
-        if let Some(expected) = state.hash.as_ref() {
-            hasher.update(&body.as_bytes()[..start_offset]);
-            if expected != &hex::encode(hasher.clone().finalize()) {
+        let refs: Vec<&str> = batch.iter().map(|(key, _)| key.as_str()).collect();
+        let records = runtime.admin_get_many(&refs);
+        calls += batch.len() as u32;
+        let mut iter = batch.into_iter().zip(records);
+        while let Some(((key, _), record)) = iter.next() {
+            let record = record?;
+            // A flushed source has moved to the durable log; the live view skips it.
+            let Some(record) = record else {
+                state.key = None;
+                state.offset = 0;
+                state.hash = None;
+                continue;
+            };
+            state.key = Some(key);
+            let body = record.value["ndjson"]
+                .as_str()
+                .ok_or("invalid_live_source")?;
+            bytes_read += body.len();
+            if state.offset > body.len() || !body.is_char_boundary(state.offset) {
                 return Err(LiveReadError::SourceChanged);
             }
-        }
-        for line in body[state.offset..].split_inclusive('\n') {
-            if rows.len() >= limit || scanned_rows >= MAX_PAGE {
-                break;
-            }
-            state.offset += line.len();
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Value::Object(mut row) =
-                serde_json::from_str::<Value>(line).map_err(|_| "invalid_live_source")?
-            else {
-                return Err("invalid_live_source".into());
-            };
-            // Sources mix every kind; only lines of the asked kind spend the page, so a
-            // cron_runs read is not cut into dozens of pages by ingest_files rows. Bytes and
-            // calls still bound the work on the rest.
-            if row.get("kind").and_then(Value::as_str) == Some(kind.as_str()) {
-                scanned_rows += 1;
-                let timestamp = row
-                    .get("timestamp")
-                    .and_then(Value::as_i64)
-                    .ok_or("invalid_live_source")?;
-                if since.is_none_or(|since| timestamp >= since) {
-                    row.remove("kind");
-                    rows.push(Value::Object(row));
+            // Sources only grow between pages, so extend one incremental SHA-256 over the
+            // unread slice instead of re-hashing the already-verified prefix a second time.
+            let start_offset = state.offset;
+            let mut hasher = Sha256::new();
+            if let Some(expected) = state.hash.as_ref() {
+                hasher.update(&body.as_bytes()[..start_offset]);
+                if expected != &hex::encode(hasher.clone().finalize()) {
+                    return Err(LiveReadError::SourceChanged);
                 }
             }
-        }
-        if state.offset == body.len() {
-            state.key = None;
-            state.offset = 0;
-            state.hash = None;
-        } else {
-            hasher.update(&body.as_bytes()[start_offset..state.offset]);
-            state.hash = Some(hex::encode(hasher.finalize()));
+            for line in body[state.offset..].split_inclusive('\n') {
+                if rows.len() >= limit || scanned_rows >= MAX_PAGE {
+                    break;
+                }
+                state.offset += line.len();
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Value::Object(mut row) =
+                    serde_json::from_str::<Value>(line).map_err(|_| "invalid_live_source")?
+                else {
+                    return Err("invalid_live_source".into());
+                };
+                // Sources mix every kind; only lines of the asked kind spend the page, so a
+                // cron_runs read is not cut into dozens of pages by ingest_files rows. Bytes and
+                // calls still bound the work on the rest.
+                if row.get("kind").and_then(Value::as_str) == Some(kind.as_str()) {
+                    scanned_rows += 1;
+                    let timestamp = row
+                        .get("timestamp")
+                        .and_then(Value::as_i64)
+                        .ok_or("invalid_live_source")?;
+                    if since.is_none_or(|since| timestamp >= since) {
+                        row.remove("kind");
+                        rows.push(Value::Object(row));
+                    }
+                }
+            }
+            if state.offset == body.len() {
+                state.key = None;
+                state.offset = 0;
+                state.hash = None;
+            } else {
+                hasher.update(&body.as_bytes()[start_offset..state.offset]);
+                state.hash = Some(hex::encode(hasher.finalize()));
+            }
+            if rows.len() >= limit || scanned_rows >= MAX_PAGE || bytes_read >= LIVE_MAX_BYTES {
+                let remaining: Vec<String> = iter.filter_map(|((_, rest), _)| rest).collect();
+                if !remaining.is_empty() {
+                    state.pending.splice(0..0, remaining);
+                }
+                break;
+            }
         }
     }
 }
@@ -2221,5 +2251,206 @@ mod live_source_tests {
             .unwrap_err(),
             LiveReadError::SourceChanged
         );
+    }
+
+    #[test]
+    fn read_live_sources_batches_kv_gets_and_preserves_order_truncation_and_errors() {
+        #[derive(Default)]
+        struct BatchLiveRt {
+            inner: LiveRt,
+            batches: RefCell<Vec<Vec<String>>>,
+            errors: RefCell<BTreeMap<String, String>>,
+            extra_kv_ops: Cell<u32>,
+        }
+        impl SetupStores for BatchLiveRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for BatchLiveRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, b: bool) -> Result<Value, String> {
+                self.inner.checks(b)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn kv_ops(&self) -> u32 {
+                self.inner.kv_ops() + self.extra_kv_ops.get()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_get_many(&self, keys: &[&str]) -> Vec<Result<Option<Record>, String>> {
+                self.batches
+                    .borrow_mut()
+                    .push(keys.iter().map(|k| (*k).to_owned()).collect());
+                keys.iter()
+                    .map(|key| {
+                        self.inner.gets.borrow_mut().push((*key).to_owned());
+                        if let Some(err) = self.errors.borrow().get(*key) {
+                            return Err(err.clone());
+                        }
+                        Ok(self.inner.kv.borrow().get(*key).cloned())
+                    })
+                    .collect()
+            }
+            fn kv_list(
+                &self,
+                prefix: &str,
+                cursor: Option<&str>,
+                limit: u32,
+            ) -> Result<KvPage, String> {
+                self.inner.kv_list(prefix, cursor, limit)
+            }
+        }
+
+        let since_ms = 1_700_000_750_000i64;
+        let rt = BatchLiveRt::default();
+        let expired = outbox_key("svc1", 1_700_000_100, None);
+        rt.inner.put_ndjson(&expired, &line("exp", since_ms));
+        let mut expected_keys = Vec::new();
+        for i in 0..10 {
+            let key = outbox_key("svc1", 1_700_000_700 + i * 300, None);
+            rt.inner
+                .put_ndjson(&key, &line(&format!("e{i}"), since_ms + i as i64));
+            expected_keys.push(key);
+        }
+
+        let page = read_live(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(50),
+            Some(LIVE_SOURCE_CURSOR),
+        )
+        .unwrap();
+        assert!(page.next_cursor.is_none());
+        let ids: Vec<&str> = page
+            .rows
+            .iter()
+            .map(|r| r["event_id"].as_str().unwrap())
+            .collect();
+        let expected_ids: Vec<String> = (0..10).map(|i| format!("e{i}")).collect();
+        assert_eq!(
+            ids,
+            expected_ids.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            *rt.batches.borrow(),
+            vec![expected_keys[..8].to_vec(), expected_keys[8..].to_vec()]
+        );
+
+        // Mid-batch limit stops before unread keys, keeps them in state.pending, and does not
+        // surface an error from an unread key until the follow-up page reaches it.
+        let rt_trunc = BatchLiveRt::default();
+        let k0 = outbox_key("svc1", 1_700_000_700, None);
+        let k1 = outbox_key("svc1", 1_700_001_000, None);
+        let k2 = outbox_key("svc1", 1_700_001_300, None);
+        let k3 = outbox_key("svc1", 1_700_001_600, None);
+        rt_trunc.inner.put_ndjson(
+            &k0,
+            &format!("{}{}", line("a0", since_ms), line("a1", since_ms + 1)),
+        );
+        rt_trunc.inner.put_ndjson(&k1, &line("b0", since_ms + 2));
+        rt_trunc.inner.put_ndjson(&k2, &line("c0", since_ms + 3));
+        rt_trunc.inner.put_ndjson(&k3, &line("d0", since_ms + 4));
+        rt_trunc
+            .errors
+            .borrow_mut()
+            .insert(k1.clone(), "boom".into());
+
+        let p1 = read_live(
+            &rt_trunc,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(2),
+            Some(LIVE_SOURCE_CURSOR),
+        )
+        .unwrap();
+        assert_eq!(
+            p1.rows
+                .iter()
+                .map(|r| r["event_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["a0", "a1"]
+        );
+        let c1 = p1.next_cursor.unwrap();
+        let err = read_live(
+            &rt_trunc,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(2),
+            Some(&c1),
+        )
+        .unwrap_err();
+        assert_eq!(err, LiveReadError::Other("boom".into()));
+
+        rt_trunc.errors.borrow_mut().remove(&k1);
+        let p2 = read_live(
+            &rt_trunc,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(10),
+            Some(&c1),
+        )
+        .unwrap();
+        assert!(p2.next_cursor.is_none());
+        assert_eq!(
+            p2.rows
+                .iter()
+                .map(|r| r["event_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["b0", "c0", "d0"]
+        );
+
+        // Batch size respects KV_OP_BUDGET - LIVE_CALL_RESERVE.
+        let rt_budget = BatchLiveRt::default();
+        for key in &expected_keys {
+            rt_budget.inner.put_ndjson(key, &line("x", since_ms));
+        }
+        // Leave room for 1 list + 2 gets above LIVE_CALL_RESERVE.
+        rt_budget
+            .extra_kv_ops
+            .set(crate::shell::KV_OP_BUDGET - LIVE_CALL_RESERVE - 3);
+        let pb = read_live(
+            &rt_budget,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(50),
+            Some(LIVE_SOURCE_CURSOR),
+        )
+        .unwrap();
+        assert!(pb.next_cursor.is_some());
+        assert_eq!(rt_budget.batches.borrow().len(), 1);
+        assert_eq!(rt_budget.batches.borrow()[0].len(), 2);
     }
 }

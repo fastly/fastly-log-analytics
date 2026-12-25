@@ -3305,13 +3305,11 @@ pub(super) fn run<R: Runtime, A: Fold>(
         .unwrap_or_default();
     let orig_digest = state_sha256(&state)?;
     let orig_failed_partials = state.failed_partials.clone();
-    let orig_bundles = (!spec.catalog).then(|| {
-        (
-            state.open_bundles.clone(),
-            state.hours.clone(),
-            state.days.clone(),
-        )
-    });
+    let orig_bundles = (
+        state.open_bundles.clone(),
+        state.hours.clone(),
+        state.days.clone(),
+    );
     let now = ctx.now;
     // A bundle built last execution is published first, then the run goes on with the watermark
     // read after that commit. Publishing is idempotent, so a run that ends before saving the
@@ -4062,13 +4060,12 @@ pub(super) fn run<R: Runtime, A: Fold>(
         state.led = now;
         changed = true;
     }
-    if let Some((orig_open, orig_hours, orig_days)) = orig_bundles {
-        if state.open_bundles != orig_open || state.hours != orig_hours || state.days != orig_days {
-            let _ = runtime.core_cache_purge(&bundle_list_surrogate(
-                &store.service.service_id,
-                spec.dataset,
-            ));
-        }
+    let (orig_open, orig_hours, orig_days) = orig_bundles;
+    if state.open_bundles != orig_open || state.hours != orig_hours || state.days != orig_days {
+        let _ = runtime.core_cache_purge(&bundle_list_surrogate(
+            &store.service.service_id,
+            spec.dataset,
+        ));
     }
     let mut state_persisted = true;
     let mut wrote_state = false;
@@ -5287,6 +5284,7 @@ mod tests {
         remaining: Cell<u32>,
         vcpu: Cell<u64>,
         vcpu_on_put: Cell<Option<u64>>,
+        purged_tags: RefCell<Vec<String>>,
         now_s: u64,
     }
 
@@ -5302,6 +5300,7 @@ mod tests {
                 remaining: Cell::new(remaining),
                 vcpu: Cell::new(0),
                 vcpu_on_put: Cell::new(None),
+                purged_tags: RefCell::new(Vec::new()),
                 now_s,
             }
         }
@@ -5367,6 +5366,10 @@ mod tests {
         }
         fn admin_remaining_calls(&self) -> u32 {
             self.remaining.get()
+        }
+        fn core_cache_purge(&self, surrogate: &str) -> Result<(), crate::shell::CoreCacheError> {
+            self.purged_tags.borrow_mut().push(surrogate.to_owned());
+            Ok(())
         }
         fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
             self.spend()?;
@@ -8238,5 +8241,57 @@ mod tests {
         assert!(!r_err.cmcd_first);
         assert!(r_err.request.unwrap().is_err());
         assert!(r_err.cmcd.is_none());
+    }
+
+    #[test]
+    fn request_bundle_purges_bundle_list_surrogate_when_bundle_maps_change() {
+        let mut svc = test_service();
+        svc.log_period = 60;
+        svc.log_retention_days = 1;
+        svc.cmcd.enabled = false;
+        svc.rum.enabled = false;
+        let now_s = HOUR + 600;
+        let raw_key = format!("{}{}minute=05/r.json.gz", raw_prefix(&svc), hour_dir(HOUR));
+        let rt = RunRt::new(now_s as u64, 64);
+        rt.kv.borrow_mut().insert(
+            WATERMARK_KEY.to_owned(),
+            (1, serde_json::json!({ "key": raw_key, "run_id": "r1" })),
+        );
+        rt.kv.borrow_mut().insert(
+            STATE_KEY.to_owned(),
+            (
+                1,
+                serde_json::to_value(State {
+                    led: 0,
+                    next_hour: Some(HOUR),
+                    revisited_at: now_s,
+                    healed: now_s,
+                    hours: BTreeMap::from([(0, "expired".into())]),
+                    ..State::default()
+                })
+                .unwrap(),
+            ),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut cache = PassCache::default();
+        let first = bundle_datasets_with_pass_cache(&store, "ck", 2, 4, &mut cache).unwrap();
+        assert!(first.request.unwrap().is_ok());
+        assert_eq!(
+            rt.purged_tags.borrow().as_slice(),
+            &[bundle_list_surrogate(&svc.service_id, TABLE)]
+        );
+
+        rt.purged_tags.borrow_mut().clear();
+        rt.remaining.set(64);
+        let second = bundle_datasets_with_pass_cache(&store, "ck", 2, 4, &mut cache).unwrap();
+        assert!(second.request.unwrap().is_ok());
+        assert!(rt.purged_tags.borrow().is_empty());
     }
 }

@@ -928,6 +928,128 @@ fn hour_files<R: Runtime>(
     Ok((page, used))
 }
 
+fn bundle_list_ns(service: &Service, dataset: &str, bundles_root: &str) -> Option<String> {
+    (service.data_reset.is_none() && matches!(dataset, "request" | "cmcd_summary" | "rum")).then(
+        || {
+            let digest =
+                Sha256::digest(format!("{}\n{bundles_root}", service.fos_bucket).as_bytes());
+            hex::encode(&digest[..8])
+        },
+    )
+}
+
+fn bundle_list_cache_key(ns: &str, at: i64) -> String {
+    format!("fla-bundle-list:{ns}:{at}")
+}
+
+fn lookup_cached_bundle_list<R: Runtime>(runtime: &R, key: &str) -> Option<Vec<Object>> {
+    if cache_ops_remaining(runtime) <= CACHE_OPS_RESERVE {
+        return None;
+    }
+    let (body, _) = runtime.core_cache_lookup(key).ok()??;
+    serde_json::from_slice::<Vec<Object>>(&body).ok()
+}
+
+fn store_cached_bundle_list<R: Runtime>(
+    runtime: &R,
+    service: &Service,
+    dataset: &str,
+    key: &str,
+    bundles: &[Object],
+) {
+    if cache_ops_remaining(runtime) <= CACHE_OPS_RESERVE {
+        return;
+    }
+    if let Ok(body) = serde_json::to_vec(bundles) {
+        let surrogate = super::bundle::bundle_list_surrogate(&service.service_id, dataset);
+        let _ = runtime.core_cache_put(
+            key,
+            &[surrogate.as_str()],
+            BUNDLE_LIST_CACHE_TTL,
+            body,
+            Vec::new(),
+        );
+    }
+}
+
+/// Fetches uncached day-bundle listings in parallel rounds using [`Store::list_many`], staying
+/// within `calls - *used` backend calls and populating Core Cache only for completed days.
+fn fetch_bundle_days<R: Runtime>(
+    store: &Store<'_, R>,
+    dataset: &str,
+    bundles_root: &str,
+    bundle_ns: Option<&str>,
+    days: &[(usize, i64)],
+    used: &mut u32,
+    calls: u32,
+) -> std::collections::BTreeMap<usize, Result<(Vec<Object>, bool), String>> {
+    let mut results: std::collections::BTreeMap<usize, Result<(Vec<Object>, bool), String>> =
+        Default::default();
+    let mut accum: std::collections::BTreeMap<usize, (i64, Vec<Object>, Option<String>)> =
+        Default::default();
+    let mut prefixes: std::collections::BTreeMap<usize, String> = Default::default();
+    for &(day, at) in days {
+        prefixes.insert(day, format!("{bundles_root}{}", day_dir(at)));
+        accum.insert(day, (at, Vec::new(), None));
+    }
+    let mut pending: Vec<usize> = days.iter().map(|&(day, _)| day).collect();
+    while !pending.is_empty() {
+        let avail = calls.saturating_sub(*used) as usize;
+        if avail == 0 {
+            for day in pending.drain(..) {
+                let (_, objects, _) = accum.remove(&day).expect("accumulated");
+                results.insert(day, Ok((objects, false)));
+            }
+            break;
+        }
+        let round: Vec<usize> = pending.drain(..pending.len().min(avail)).collect();
+        let reqs: Vec<super::storage::ListRequest<'_>> = round
+            .iter()
+            .map(|day| super::storage::ListRequest {
+                prefix: prefixes[day].as_str(),
+                start_after: None,
+                token: accum[day].2.as_deref(),
+                max_keys: 1000,
+                delimiter: None,
+            })
+            .collect();
+        let pages = store.list_many(&reqs);
+        *used += reqs.len() as u32;
+        for (day, page) in round.into_iter().zip(pages) {
+            match page {
+                Ok(page) => {
+                    let entry = accum.get_mut(&day).expect("accumulated");
+                    entry.1.extend(page.objects);
+                    match page.next_token {
+                        Some(next) => {
+                            entry.2 = Some(next);
+                            pending.push(day);
+                        }
+                        None => {
+                            let (at, objects, _) = accum.remove(&day).expect("accumulated");
+                            if let Some(ns) = bundle_ns {
+                                store_cached_bundle_list(
+                                    store.runtime,
+                                    store.service,
+                                    dataset,
+                                    &bundle_list_cache_key(ns, at),
+                                    &objects,
+                                );
+                            }
+                            results.insert(day, Ok((objects, true)));
+                        }
+                    }
+                }
+                Err(err) => {
+                    accum.remove(&day);
+                    results.insert(day, Err(err));
+                }
+            }
+        }
+    }
+    results
+}
+
 fn inline_summary_files<R: Runtime>(
     store: &Store<'_, R>,
     (from, to): (i64, i64),
@@ -959,30 +1081,50 @@ fn inline_summary_files<R: Runtime>(
         (first_hour, last_hour),
         &mut calls,
     );
+    let bundle_ns = bundle_list_ns(service, "request", &bundles_root);
+    let mut bundles_by_day: std::collections::BTreeMap<usize, Vec<Object>> = Default::default();
+    let mut misses = Vec::new();
+    for day in 0..day_count {
+        let at = first_day + day as i64 * 86_400;
+        let cached = bundle_ns
+            .as_deref()
+            .and_then(|ns| lookup_cached_bundle_list(runtime, &bundle_list_cache_key(ns, at)));
+        match cached {
+            Some(bundles) => {
+                bundles_by_day.insert(day, bundles);
+            }
+            None => misses.push((day, at)),
+        }
+    }
     let mut used = 0;
-    let mut files = Vec::new();
-    let list_all = |prefix: &str, used: &mut u32, calls: u32| -> Option<Vec<Object>> {
-        let mut objects = Vec::new();
-        let mut next = None::<String>;
-        loop {
-            if *used >= calls {
+    if misses.len() > calls.saturating_sub(used) as usize {
+        return None;
+    }
+    if !misses.is_empty() {
+        let fetched = fetch_bundle_days(
+            store,
+            "request",
+            &bundles_root,
+            bundle_ns.as_deref(),
+            &misses,
+            &mut used,
+            calls,
+        );
+        for (day, result) in fetched {
+            let (bundles, done) = result.ok()?;
+            if !done {
                 return None;
             }
-            let page = store.list(prefix, None, next.as_deref(), 1000, None).ok()?;
-            *used += 1;
-            objects.extend(page.objects);
-            match page.next_token {
-                Some(n) => next = Some(n),
-                None => return Some(objects),
-            }
+            bundles_by_day.insert(day, bundles);
         }
-    };
+    }
+    let mut files = Vec::new();
     for day in 0..day_count {
-        if files.len() >= FILES_PAGE || used >= calls {
+        if files.len() >= FILES_PAGE {
             return None;
         }
         let at = first_day + day as i64 * 86_400;
-        let bundles = list_all(&format!("{bundles_root}{}", day_dir(at)), &mut used, calls)?;
+        let bundles = bundles_by_day.remove(&day)?;
         let day_first_hour = ((first_hour.max(at) - at) / 3600) as u32;
         let day_last_hour = ((last_hour.min(at + 86_400 - 3600) - at) / 3600) as u32;
         let mut raw_hours: std::collections::BTreeMap<u32, Vec<Object>> = Default::default();
@@ -1380,71 +1522,52 @@ fn summary_files<R: Runtime>(
         &mut calls,
         publication.as_ref(),
     );
-    let bundle_ns = (service.data_reset.is_none()
-        && matches!(kind.dataset, "cmcd_summary" | "rum"))
-    .then(|| {
-        let digest = Sha256::digest(format!("{}\n{bundles_root}", service.fos_bucket).as_bytes());
-        hex::encode(&digest[..8])
-    });
+    let bundle_ns = bundle_list_ns(service, kind.dataset, &bundles_root);
     let mut used = 0;
     let mut files = Vec::new();
-    let list_all = |prefix: &str, start_after: Option<&str>, used: &mut u32| {
-        let mut objects = Vec::new();
-        let mut next = None::<String>;
-        loop {
-            if *used >= calls {
-                return Ok((objects, false));
+    let mut prefetched: std::collections::BTreeMap<usize, Result<(Vec<Object>, bool), String>> =
+        Default::default();
+    while day < day_count && files.len() < FILES_PAGE {
+        if !prefetched.contains_key(&day) {
+            if used + 2 > calls {
+                break;
             }
-            let page = store
-                .list(prefix, start_after, next.as_deref(), 1000, None)
-                .map_err(failure)?;
-            *used += 1;
-            objects.extend(page.objects);
-            match page.next_token {
-                Some(n) => next = Some(n),
-                None => return Ok::<_, Failure>((objects, true)),
-            }
-        }
-    };
-    while day < day_count && files.len() < FILES_PAGE && used + 2 <= calls {
-        let at = first_day + day as i64 * 86_400;
-        let bundle_cache_key = bundle_ns
-            .as_deref()
-            .map(|ns| format!("fla-bundle-list:{ns}:{at}"));
-        let cached_bundles = bundle_cache_key.as_deref().and_then(|key| {
-            if cache_ops_remaining(runtime) <= CACHE_OPS_RESERVE {
-                return None;
-            }
-            let (body, _) = runtime.core_cache_lookup(key).ok()??;
-            serde_json::from_slice::<Vec<Object>>(&body).ok()
-        });
-        let (bundles, bundles_done) = match cached_bundles {
-            Some(bundles) => (bundles, true),
-            None => {
-                let (bundles, bundles_done) =
-                    list_all(&format!("{bundles_root}{}", day_dir(at)), None, &mut used)?;
-                if bundles_done {
-                    if let Some(key) = bundle_cache_key.as_deref() {
-                        if cache_ops_remaining(runtime) > CACHE_OPS_RESERVE {
-                            if let Ok(body) = serde_json::to_vec(&bundles) {
-                                let surrogate = bundle::bundle_list_surrogate(
-                                    &service.service_id,
-                                    kind.dataset,
-                                );
-                                let _ = runtime.core_cache_put(
-                                    key,
-                                    &[surrogate.as_str()],
-                                    BUNDLE_LIST_CACHE_TTL,
-                                    body,
-                                    Vec::new(),
-                                );
-                            }
-                        }
-                    }
+            let max_prefetch = (calls.saturating_sub(used) / 2) as usize;
+            let mut misses = Vec::new();
+            for d in day..day_count.min(day + max_prefetch) {
+                if prefetched.contains_key(&d) {
+                    continue;
                 }
-                (bundles, bundles_done)
+                let at = first_day + d as i64 * 86_400;
+                let cached = bundle_ns.as_deref().and_then(|ns| {
+                    lookup_cached_bundle_list(runtime, &bundle_list_cache_key(ns, at))
+                });
+                match cached {
+                    Some(bundles) => {
+                        prefetched.insert(d, Ok((bundles, true)));
+                    }
+                    None => misses.push((d, at)),
+                }
             }
-        };
+            if !misses.is_empty() {
+                prefetched.extend(fetch_bundle_days(
+                    &store,
+                    kind.dataset,
+                    &bundles_root,
+                    bundle_ns.as_deref(),
+                    &misses,
+                    &mut used,
+                    calls,
+                ));
+            }
+        } else if used + 1 > calls {
+            break;
+        }
+        let at = first_day + day as i64 * 86_400;
+        let (bundles, bundles_done) = prefetched
+            .remove(&day)
+            .expect("prefetched")
+            .map_err(failure)?;
         if !bundles_done {
             break;
         }
@@ -2429,6 +2552,7 @@ mod tests {
         cache_lookups: Cell<u32>,
         cache_puts: Cell<u32>,
         list_prefixes: RefCell<Vec<String>>,
+        fos_many_batches: RefCell<Vec<Vec<String>>>,
         kv_gets: RefCell<Vec<String>>,
         fresh_gets: RefCell<Vec<String>>,
         kv_list_limits: RefCell<Vec<u32>>,
@@ -2450,6 +2574,7 @@ mod tests {
                 cache_lookups: Cell::new(0),
                 cache_puts: Cell::new(0),
                 list_prefixes: RefCell::new(Vec::new()),
+                fos_many_batches: RefCell::new(Vec::new()),
                 kv_gets: RefCell::new(Vec::new()),
                 fresh_gets: RefCell::new(Vec::new()),
                 kv_list_limits: RefCell::new(Vec::new()),
@@ -2597,6 +2722,40 @@ mod tests {
             req: FosRequest<'_>,
         ) -> Result<(FosResponse, Option<String>), String> {
             Ok((self.admin_fos(req)?, None))
+        }
+        fn admin_fos_many(
+            &self,
+            requests: Vec<FosRequest<'_>>,
+        ) -> Vec<Result<FosResponse, String>> {
+            let prefixes: Vec<String> = requests
+                .iter()
+                .map(|req| {
+                    url::form_urlencoded::parse(req.query.as_bytes())
+                        .find(|(k, _)| k == "prefix")
+                        .map(|(_, v)| v.into_owned())
+                        .unwrap_or_default()
+                })
+                .collect();
+            self.fos_many_batches.borrow_mut().push(prefixes);
+            requests
+                .into_iter()
+                .map(|req| self.admin_fos(req))
+                .collect()
+        }
+        fn core_cache_purge(&self, surrogate: &str) -> Result<(), CoreCacheError> {
+            let doomed: Vec<String> = self
+                .cache_tags
+                .borrow()
+                .iter()
+                .filter(|(_, tags)| tags.iter().any(|t| t == surrogate))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in doomed {
+                self.cache.borrow_mut().remove(&key);
+                self.cache_tags.borrow_mut().remove(&key);
+                self.cache_ttls.borrow_mut().remove(&key);
+            }
+            Ok(())
         }
         fn cache_ops(&self) -> u32 {
             self.cache_ops.get()
@@ -3297,5 +3456,244 @@ mod tests {
         let explicit_day_files = explicit_day_res["files"].as_array().unwrap();
         assert_eq!(explicit_day_files.len(), 1);
         assert_eq!(explicit_day_files[0]["key"], db);
+    }
+
+    #[test]
+    fn request_summary_bundle_list_hits_core_cache_and_invalidates_on_purge() {
+        let now = 1_800_000_000u64;
+        let hour = hour_floor(now as i64 - 3 * 3600);
+        let day = day_start(hour);
+        let svc = test_service();
+        let prefix = scope(&svc);
+        let windows_root = super::super::summary::summary_prefix(&prefix, "request");
+        let bundles_root = super::super::bundle::bundle_prefix(&prefix, "request");
+        let digest = Sha256::digest(format!("bucket\n{bundles_root}").as_bytes());
+        let bundle_key = format!("fla-bundle-list:{}:{day}", hex::encode(&digest[..8]));
+        let raw_key = format!(
+            "{}processed/request/{}window={hour}-{}-r1-n5.parquet",
+            prefix,
+            hour_dir(hour),
+            hour + 60
+        );
+        let w = format!(
+            "{windows_root}{}summary={hour}-{}-r1-n5.parquet",
+            hour_dir(hour),
+            hour + 60
+        );
+        let secret = "secret-value-0123456789abcdef0123";
+
+        let rt = MockRt::new(now);
+        rt.keys.borrow_mut().insert(w.clone());
+        let first = summary_files(
+            &rt,
+            &svc,
+            (hour, hour + 3600),
+            secret,
+            None,
+            Instant::now(),
+            (REQUEST_SUMMARIES, true),
+        )
+        .expect("first request summary");
+        assert_eq!(first["files"].as_array().unwrap().len(), 1);
+        assert!(rt.cache.borrow().contains_key(&bundle_key));
+        let surrogate = super::super::bundle::bundle_list_surrogate(&svc.service_id, "request");
+        assert_eq!(
+            rt.cache_tags.borrow().get(&bundle_key).map(Vec::as_slice),
+            Some(&[surrogate.clone()][..])
+        );
+
+        rt.list_prefixes.borrow_mut().clear();
+        let second = summary_files(
+            &rt,
+            &svc,
+            (hour, hour + 3600),
+            secret,
+            None,
+            Instant::now(),
+            (REQUEST_SUMMARIES, true),
+        )
+        .expect("cached request summary");
+        assert_eq!(second["files"], first["files"]);
+        assert!(
+            !rt.list_prefixes
+                .borrow()
+                .iter()
+                .any(|p| p.starts_with(&bundles_root)),
+            "expected request bundle day list cache hit"
+        );
+
+        // Inline summaries reuse the exact same cached day-bundle listing.
+        rt.list_prefixes.borrow_mut().clear();
+        let store = open(&rt, &svc, Instant::now()).expect("store");
+        let inline_res = inline_summary_files(
+            &store,
+            (hour, hour + 3600),
+            &[Object {
+                key: raw_key,
+                size: 10,
+                last_modified: None,
+            }],
+        )
+        .expect("inline hit");
+        assert_eq!(Value::Array(inline_res), first["files"]);
+        assert!(!rt
+            .list_prefixes
+            .borrow()
+            .iter()
+            .any(|p| p.starts_with(&bundles_root)));
+
+        // Purging the request bundle surrogate invalidates Core Cache and forces a fresh LIST.
+        rt.core_cache_purge(&surrogate).expect("purge");
+        assert!(!rt.cache.borrow().contains_key(&bundle_key));
+        rt.list_prefixes.borrow_mut().clear();
+        let third = summary_files(
+            &rt,
+            &svc,
+            (hour, hour + 3600),
+            secret,
+            None,
+            Instant::now(),
+            (REQUEST_SUMMARIES, true),
+        )
+        .expect("after purge");
+        assert_eq!(third["files"], first["files"]);
+        assert!(rt
+            .list_prefixes
+            .borrow()
+            .iter()
+            .any(|p| p.starts_with(&bundles_root)));
+    }
+
+    #[test]
+    fn summary_files_and_inline_list_uncached_bundle_days_in_one_parallel_round() {
+        let now = 1_800_000_000u64;
+        let d0 = day_start(now as i64 - 5 * 86_400);
+        let d1 = d0 + 86_400;
+        let d2 = d1 + 86_400;
+        let from = d0 + 3600;
+        let to = d2 + 86_400;
+        let svc = test_service();
+        let prefix = scope(&svc);
+        let windows_root = super::super::summary::summary_prefix(&prefix, "request");
+        let cmcd_windows_root = super::super::cmcd_summary::cmcd_summary_prefix(&prefix, "request");
+        let bundles_root = super::super::bundle::bundle_prefix(&prefix, "request");
+        let cmcd_bundles_root = super::super::bundle::bundle_prefix(&prefix, "cmcd_summary");
+        let mut expected_prefixes = Vec::new();
+        let mut expected_cmcd_prefixes = Vec::new();
+        let mut expected_keys = Vec::new();
+        let rt_summary = MockRt::new(now);
+        let rt_inline = MockRt::new(now);
+        let rt_cmcd = MockRt::new(now);
+        let mut raw_objects = Vec::new();
+        for day in [d0, d1, d2] {
+            expected_prefixes.push(format!("{bundles_root}{}", day_dir(day)));
+            expected_cmcd_prefixes.push(format!("{cmcd_bundles_root}{}", day_dir(day)));
+            let h = day + 3600;
+            let w = format!(
+                "{windows_root}{}summary={h}-{}-r1-n5.parquet",
+                hour_dir(h),
+                h + 60
+            );
+            let cw = format!(
+                "{cmcd_windows_root}{}window={h}-{}-r1-n5.parquet",
+                hour_dir(h),
+                h + 60
+            );
+            let raw = format!(
+                "{prefix}processed/request/{}window={h}-{}-r1-n5.parquet",
+                hour_dir(h),
+                h + 60
+            );
+            rt_summary.keys.borrow_mut().insert(w.clone());
+            rt_inline.keys.borrow_mut().insert(w.clone());
+            rt_cmcd.keys.borrow_mut().insert(cw);
+            raw_objects.push(Object {
+                key: raw,
+                size: 10,
+                last_modified: None,
+            });
+            expected_keys.push(w);
+        }
+
+        let secret = "secret-value-0123456789abcdef0123";
+        let summary_res = summary_files(
+            &rt_summary,
+            &svc,
+            (from, to),
+            secret,
+            None,
+            Instant::now(),
+            (REQUEST_SUMMARIES, true),
+        )
+        .expect("summary");
+        let summary_keys: Vec<&str> = summary_res["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            summary_keys,
+            expected_keys.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            *rt_summary.fos_many_batches.borrow(),
+            vec![expected_prefixes.clone()]
+        );
+
+        let cmcd_query = encode_query(from, to, "cmcd_summary");
+        let cmcd_res = files(&rt_cmcd, &svc, &cmcd_query, Instant::now()).expect("cmcd");
+        assert_eq!(cmcd_res["files"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            *rt_cmcd.fos_many_batches.borrow(),
+            vec![expected_cmcd_prefixes]
+        );
+
+        let store_inline = open(&rt_inline, &svc, Instant::now()).expect("store");
+        let inline_res =
+            inline_summary_files(&store_inline, (from, to), &raw_objects).expect("inline");
+        let inline_keys: Vec<&str> = inline_res
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(inline_keys, summary_keys);
+        assert_eq!(
+            *rt_inline.fos_many_batches.borrow(),
+            vec![expected_prefixes]
+        );
+
+        // Tight budget (remaining=8 -> calls=6 -> Lister reserves 2 -> calls=4) with 4 uncached
+        // days prefetches at most calls / 2 = 2 days so day 0's window listing is never starved
+        // into a 503.
+        let d3 = d2 + 86_400;
+        let rt_tight = MockRt::new(now);
+        rt_tight.remaining_calls.set(8);
+        for day in [d0, d1, d2, d3] {
+            let h = day + 3600;
+            let w = format!(
+                "{windows_root}{}summary={h}-{}-r1-n5.parquet",
+                hour_dir(h),
+                h + 60
+            );
+            rt_tight.keys.borrow_mut().insert(w);
+        }
+        let tight_res = summary_files(
+            &rt_tight,
+            &svc,
+            (from, d3 + 86_400),
+            secret,
+            None,
+            Instant::now(),
+            (REQUEST_SUMMARIES, true),
+        )
+        .expect("tight page 1");
+        assert_eq!(tight_res["complete"], false);
+        assert!(tight_res["next_cursor"].is_string());
+        assert_eq!(
+            rt_tight.fos_many_batches.borrow().len(),
+            1,
+            "expected one bounded parallel prefetch round"
+        );
+        assert_eq!(rt_tight.fos_many_batches.borrow()[0].len(), 2);
     }
 }

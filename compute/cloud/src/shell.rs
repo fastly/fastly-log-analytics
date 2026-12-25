@@ -247,6 +247,11 @@ pub trait Runtime: SetupStores {
     fn admin_get_direct(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
         self.admin_get(key)
     }
+    /// Look up multiple keys, concurrently where the runtime supports async KV lookups; results
+    /// keep request order. The default calls [`Self::admin_get`] sequentially.
+    fn admin_get_many(&self, keys: &[&str]) -> Vec<Result<Option<crate::admin::Record>, String>> {
+        keys.iter().map(|key| self.admin_get(key)).collect()
+    }
     fn admin_get_fresh(
         &self,
         key: &str,
