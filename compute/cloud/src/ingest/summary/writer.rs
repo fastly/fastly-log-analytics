@@ -945,9 +945,9 @@ fn write_v3<'a>(
                 }
             }
             if let Some(raw_ct) = c.content_type.get(i, true) {
-                let base = raw_ct.split(';').next().unwrap_or(raw_ct).trim();
-                if !base.is_empty() {
-                    let ct = ascii_case(base, false);
+                let ct = compute_common::str::normalize_content_type(raw_ct);
+                if !ct.is_empty() {
+                    let ct = Cow::Borrowed(ct);
                     record_fv(CONTENT_TYPE_ROLLUP_IDX, &ct);
                     filtered[CONTENT_TYPE_ROLLUP_IDX]
                         .entry(ct)

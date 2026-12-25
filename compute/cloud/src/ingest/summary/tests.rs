@@ -1387,7 +1387,7 @@ mod accessor_tests {
             rows.get(&(
                 "content_type:cache".into(),
                 day_ms,
-                r#"["text/html","HIT"]"#.into()
+                r#"["html","HIT"]"#.into()
             )),
             Some(&(2, 2, 300, 2, 4_000.0, 2))
         );
@@ -1449,5 +1449,79 @@ mod accessor_tests {
         }
         assert_eq!(count, cap);
         assert_eq!(total, Some((34, true)));
+    }
+
+    #[test]
+    fn content_type_rollups_normalize_raw_mime_and_drop_sentinels() {
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![
+                        t0,
+                        t0 + 1_000,
+                        t0 + 2_000,
+                        t0 + 3_000,
+                        t0 + 4_000,
+                        t0 + 5_000,
+                    ])
+                    .with_timezone("UTC"),
+                ),
+            ),
+            (
+                "cache",
+                Arc::new(StringArray::from(vec![
+                    "HIT", "HIT", "MISS", "HIT", "HIT", "HIT",
+                ])),
+            ),
+            (
+                "content_type",
+                Arc::new(StringArray::from(vec![
+                    Some("Text/HTML; charset=utf-8"),
+                    Some("text/html"),
+                    Some("Application/JSON; charset=utf-8"),
+                    Some("-"),
+                    Some("(null)"),
+                    Some("unknown"),
+                ])),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut fr = BTreeMap::<String, i64>::new();
+        let mut fv = BTreeMap::<String, i64>::new();
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            for r in 0..b.num_rows() {
+                if bundle.value(r) == "filtered_rollups" && field.value(r) == "content_type" {
+                    fr.insert(value.value(r).to_owned(), reqs.value(r));
+                } else if bundle.value(r) == "filtered_value"
+                    && field.value(r) == "content_type:cache"
+                {
+                    fv.insert(value.value(r).to_owned(), reqs.value(r));
+                }
+            }
+        }
+        assert_eq!(fr, BTreeMap::from([("html".into(), 2), ("json".into(), 1)]));
+        assert_eq!(
+            fv,
+            BTreeMap::from([
+                (r#"["html","HIT"]"#.into(), 2),
+                (r#"["json","MISS"]"#.into(), 1),
+            ])
+        );
     }
 }

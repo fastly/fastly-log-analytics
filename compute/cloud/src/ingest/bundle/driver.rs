@@ -2,15 +2,15 @@ use super::{
     keys::{
         bundle_list_surrogate, bundle_prefix, day_bundle_key, day_dir, file_name, hour_bundle_key,
         name_rows, open_bundle_key, parse_name, parse_sub_name, partial_fp, sub_bundle_key,
-        NameKind, SubName, Unit, CLOSE_SLACK_S, CMCD_STATE_KEY, CMCD_TABLE, DAY_S,
-        DAY_VCPU_STOP_MS, DAY_WRITE_VCPU_STOP_MS, FINAL_FOLD_VCPU_STOP_MS,
+        NameKind, SubName, Unit, CLOSE_SLACK_S, CMCD_OPEN_BUNDLE_MIN, CMCD_STATE_KEY, CMCD_TABLE,
+        DAY_S, DAY_VCPU_STOP_MS, DAY_WRITE_VCPU_STOP_MS, FINAL_FOLD_VCPU_STOP_MS,
         FINAL_LINEAR_MEMORY_STOP_BYTES, FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB,
         HOUR_S, LINEAR_MEMORY_STOP_BYTES, LOOKBACK_DAYS, MAX_SOURCES, MERGE_VCPU_STOP_MS,
-        NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES, OPEN_BUNDLE_MIN, RETIRE_GRACE_S, REVISIT_INTERVAL_S,
-        REVISIT_S, RUM_OPEN_BUNDLE_MIN, RUM_STATE_KEY, RUM_TABLE, STAGE_CALL_RESERVE,
-        STAGE_VCPU_RESERVE_MS, STATE_KEY, TABLE, TREE_FINISH_VCPU_STOP_MS,
-        TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE,
-        WRITE_VCPU_STOP_MS,
+        NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES, OPEN_BUNDLE_MAX_NEW, OPEN_BUNDLE_MIN,
+        RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_OPEN_BUNDLE_MIN, RUM_STATE_KEY,
+        RUM_TABLE, SMALL_OPEN_BUNDLE_MAX_NEW, STAGE_CALL_RESERVE, STAGE_VCPU_RESERVE_MS, STATE_KEY,
+        TABLE, TREE_FINISH_VCPU_STOP_MS, TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP,
+        WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
     },
     merge::{Acc, Fold},
     partial_io::{
@@ -401,8 +401,20 @@ impl<R: Runtime> Ctx<'_, '_, R> {
     fn open_bundle_min(&self) -> usize {
         if self.bundles.ends_with(&format!("/{RUM_TABLE}/")) {
             RUM_OPEN_BUNDLE_MIN
+        } else if self.bundles.ends_with(&format!("/{CMCD_TABLE}/")) {
+            CMCD_OPEN_BUNDLE_MIN
         } else {
             OPEN_BUNDLE_MIN
+        }
+    }
+
+    fn open_bundle_max_new(&self) -> usize {
+        if self.bundles.ends_with(&format!("/{RUM_TABLE}/"))
+            || self.bundles.ends_with(&format!("/{CMCD_TABLE}/"))
+        {
+            SMALL_OPEN_BUNDLE_MAX_NEW
+        } else {
+            OPEN_BUNDLE_MAX_NEW
         }
     }
 
@@ -1262,13 +1274,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             .filter(|_| job.final_key.is_none())
             .map(|o| o.covered);
         let open_min = self.open_bundle_min();
+        let open_max_new = self.open_bundle_max_new();
         // While whole batches are waiting, spend the turn on folds rather than a snapshot
-        // per partial. Still refresh after three batches even if arrivals never slow down.
+        // per partial, but refresh at least every `open_max_new` windows during steady arrivals.
         let snapshot_due = |done: usize| {
             open_from.is_some_and(|published| {
                 let new = done.saturating_sub(published);
-                new >= open_min
-                    && (foldable.saturating_sub(done) < open_min || new >= 3 * MAX_SOURCES)
+                new >= open_min && (foldable.saturating_sub(done) < open_min || new >= open_max_new)
             })
         };
         if let Some(open_covered) = open_from {
@@ -9198,5 +9210,162 @@ mod tests {
         assert!(ctx.drop_missing(&mut state).unwrap());
         assert_eq!(rt.folder_lists.get(), 1);
         assert_eq!(ctx.referenced, Some(BTreeSet::from([file_key])));
+    }
+
+    #[test]
+    fn cmcd_open_bundle_refreshes_after_two_settled_windows() {
+        let svc = test_service();
+        let rt = GateRt::new(64);
+        let cmcd_windows = format!("{}processed/cmcd_summary/", scope(&svc));
+        let cmcd_bundles = format!("{}processed/summary_bundle/{CMCD_TABLE}/", scope(&svc));
+        for i in 0..2i64 {
+            let key = format!(
+                "{cmcd_windows}{}window={}-{}-p1s0-n1.parquet",
+                hour_dir(HOUR),
+                HOUR + i * 60,
+                HOUR + (i + 1) * 60
+            );
+            rt.objects.borrow_mut().insert(key, b"w".to_vec());
+        }
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = make_ctx(&store, 1, Head::default());
+        ctx.windows = cmcd_windows;
+        ctx.bundles = cmcd_bundles.clone();
+        ctx.marker = "window=";
+        let mut state = State::default();
+        let step = ctx
+            .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + HOUR_S, None, None)
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        let opens: Vec<String> = rt
+            .objects
+            .borrow()
+            .keys()
+            .filter(|k| k.starts_with(&cmcd_bundles) && k.contains("open_bundle="))
+            .cloned()
+            .collect();
+        assert_eq!(
+            opens.len(),
+            1,
+            "expected CMCD open_bundle after 2 windows: {opens:?}"
+        );
+        assert_eq!(parse_name(&opens[0]).unwrap().count, 2);
+
+        // Request hours still require OPEN_BUNDLE_MIN (6) settled windows.
+        let req_rt = GateRt::new(64);
+        for i in 0..2i64 {
+            req_rt
+                .objects
+                .borrow_mut()
+                .insert(win_key(i), b"w".to_vec());
+        }
+        let req_store = Store {
+            runtime: &req_rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut req_ctx = make_ctx(&req_store, 1, Head::default());
+        let mut req_state = State::default();
+        let step = req_ctx
+            .open_hour_with_check::<FakeFold>(&mut req_state, HOUR, HOUR + HOUR_S, None, None)
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert!(req_rt
+            .objects
+            .borrow()
+            .keys()
+            .all(|k| !k.contains("open_bundle=")));
+    }
+
+    #[test]
+    fn open_bundle_snapshot_due_caps_small_datasets_and_preserves_request_budget() {
+        let svc = test_service();
+        // Request hours stay at 3 * MAX_SOURCES (48) to preserve live-ingest PUT/latency headroom.
+        let req_rt = GateRt::new(64);
+        let req_windows: Vec<String> = (0..40).map(win_key).collect();
+        for key in &req_windows {
+            req_rt
+                .objects
+                .borrow_mut()
+                .insert(key.clone(), b"w".to_vec());
+        }
+        let req_store = Store {
+            runtime: &req_rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut req_ctx = make_ctx(&req_store, 1, Head::default());
+        let mut req_state = State::default();
+        for _ in 0..2 {
+            req_rt.remaining.set(64);
+            let step = req_ctx
+                .open_hour_with_check::<FakeFold>(&mut req_state, HOUR, HOUR + HOUR_S, None, None)
+                .unwrap();
+            assert!(matches!(step, Step::Pending));
+            assert!(req_rt
+                .objects
+                .borrow()
+                .keys()
+                .all(|k| !k.contains("open_bundle=")));
+        }
+
+        // CMCD/RUM hours refresh after the first batch once >= SMALL_OPEN_BUNDLE_MAX_NEW (8) fold.
+        for (table, marker) in [(CMCD_TABLE, "window="), (RUM_TABLE, "summary=")] {
+            let rt = GateRt::new(64);
+            let windows_prefix = format!("{}processed/{table}/", scope(&svc));
+            let bundles_prefix = format!("{}processed/summary_bundle/{table}/", scope(&svc));
+            for i in 0..30i64 {
+                let key = format!(
+                    "{windows_prefix}{}{marker}{}-{}-p1s0-n1.parquet",
+                    hour_dir(HOUR),
+                    HOUR + i * 60,
+                    HOUR + (i + 1) * 60
+                );
+                rt.objects.borrow_mut().insert(key, b"w".to_vec());
+            }
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let mut ctx = make_ctx(&store, 1, Head::default());
+            ctx.windows = windows_prefix;
+            ctx.bundles = bundles_prefix.clone();
+            ctx.marker = marker;
+            let mut state = State::default();
+            let step = ctx
+                .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + HOUR_S, None, None)
+                .unwrap();
+            assert!(matches!(step, Step::Pending));
+            let opens: Vec<String> = rt
+                .objects
+                .borrow()
+                .keys()
+                .filter(|k| k.starts_with(&bundles_prefix) && k.contains("open_bundle="))
+                .cloned()
+                .collect();
+            assert_eq!(
+                opens.len(),
+                1,
+                "expected {table} open_bundle refresh after first 16-window batch with 14 windows still waiting"
+            );
+            assert_eq!(parse_name(&opens[0]).unwrap().count, MAX_SOURCES);
+        }
     }
 }
