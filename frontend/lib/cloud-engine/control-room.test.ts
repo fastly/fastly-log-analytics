@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleCloudAnalyticalRequest, resetCloudMetadataCache, resetCloudPlatformBundleCache } from "./adapter";
 import {
+  CONTROL_ROOM_SCAN_BYTES,
   cloudControlRoomCorrelate,
   cloudControlRoomRecentErrors,
   cloudRealtimeSeed,
@@ -8,6 +9,7 @@ import {
   resetRealtimeCursors,
   setRealtimeCursor,
 } from "./control-room";
+import { getDuckDBEngine } from "./dashboard/duckdb";
 import { notifyDashboardCatalogChange, subscribeCatalogCommit } from "./dashboard/client";
 import { seedCloudMetadata } from "./metadata-cache";
 import { CloudBudgetError, ensureCloudRange } from "./range-loader";
@@ -351,5 +353,223 @@ describe("Cloud Control Room handlers", () => {
     );
     expect(corrRes.status).toBe(200);
     expect((await corrRes.json()).top).toEqual([{ value: "/proxy/0.0.0.0/status", count: 5 }]);
+  });
+
+  it("streams overlapping compacted file chunks within the 8 MiB budget and merges top-20 recent errors", async () => {
+    const latestIso = "2026-12-25T19:48:00.000Z";
+    const latestMs = Date.parse(latestIso);
+    const fromIso = new Date(latestMs - 300_000).toISOString();
+    const toIso = new Date(latestMs + 1000).toISOString();
+    seedCloudMetadata("/api/log-extents", JSON.stringify({ latest_log_at: latestIso }));
+
+    const files = [
+      { key: "processed/request/compact=1.parquet", bytes: 6.86 * 1024 * 1024 },
+      { key: "processed/request/compact=2.parquet", bytes: 6.86 * 1024 * 1024 },
+      { key: "processed/request/compact=3.parquet", bytes: 6.86 * 1024 * 1024 },
+      { key: "processed/request/compact=4.parquet", bytes: 6.86 * 1024 * 1024 },
+      { key: "processed/request/compact=5.parquet", bytes: 6.85 * 1024 * 1024 },
+    ];
+    const totalBytes = files.reduce((sum, f) => sum + f.bytes, 0);
+    expect(totalBytes).toBeGreaterThan(34 * 1024 * 1024);
+
+    const rowsByFile = new Map<string, Array<Record<string, unknown>>>(
+      files.map((file, fileIdx) => [
+        file.key,
+        Array.from({ length: 5 }, (_, rowIdx) => ({
+          ts_ms: latestMs - (rowIdx * files.length + fileIdx) * 1000,
+          status: rowIdx === 0 && fileIdx === 2 ? 503 : 502,
+          url: `/c${fileIdx + 1}/r${rowIdx}/203.0.113.${fileIdx + 1}`,
+          pop: `POP${fileIdx + 1}`,
+          client_ip: `198.51.100.${fileIdx + 1}`,
+        })),
+      ]),
+    );
+
+    const releases: Array<ReturnType<typeof vi.fn>> = [];
+    const evictSpy = vi.spyOn(getDuckDBEngine(), "evictUnpinned").mockResolvedValue(undefined);
+    vi.mocked(ensureCloudRange).mockImplementation(async (_from, _to, _signal, _datasets, options) => {
+      expect(options?.projection?.maxBytes).toBe(CONTROL_ROOM_SCAN_BYTES);
+      const fileKeys = options?.fileKeys;
+      if (!fileKeys) {
+        throw new CloudBudgetError(
+          "Cloud query range needs 34.3 MiB but the browser scan budget is 8.0 MiB",
+          { unit: "bytes", needed: Math.round(totalBytes), limit: CONTROL_ROOM_SCAN_BYTES },
+          files.map((f) => ({ from: fromIso, to: toIso, fileKeys: new Set([f.key]) })),
+        );
+      }
+      const key = [...fileKeys][0];
+      const file = files.find((f) => f.key === key)!;
+      expect(file.bytes).toBeLessThanOrEqual(CONTROL_ROOM_SCAN_BYTES);
+      const release = vi.fn();
+      releases.push(release);
+      return {
+        executeSql: async () => (key === files[0].key ? [] : rowsByFile.get(key) ?? []),
+        getPresentColumns: async () =>
+          key === files[0].key
+            ? new Set(["timestamp", "url"])
+            : new Set(["timestamp", "status", "url", "pop", "ip"]),
+        release,
+        assertCurrent: () => {},
+      } as never;
+    });
+
+    const res = await cloudControlRoomRecentErrors(
+      new Request("http://localhost/api/services/svc-1/control-room/recent-errors"),
+      "svc-1",
+      { maskIps: true, isNoPiiRole: false },
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      errors: Array<{ event_id: string; timestamp: string; status: number; url: string; pop: string; client_ip: string }>;
+      window_seconds: number;
+      latest_log_at: string;
+      budget_exceeded?: boolean;
+      window_truncated?: boolean;
+      truncated?: boolean;
+    };
+    expect(json.budget_exceeded).toBeUndefined();
+    expect(json.window_truncated).toBeUndefined();
+    expect(json.truncated).toBeUndefined();
+    expect(json.window_seconds).toBe(300);
+    expect(json.latest_log_at).toBe(latestIso);
+    expect(json.errors).toHaveLength(20);
+    expect(new Set(json.errors.map((e) => e.event_id)).size).toBe(20);
+    // compact=1 lacks status and is skipped without failing compact=2..5.
+    expect(json.errors[0]).toMatchObject({
+      status: 502,
+      url: "/c2/r0/0.0.0.0",
+      pop: "POP2",
+      client_ip: "198.51.100.xxx",
+    });
+    expect(json.errors[1]).toMatchObject({
+      status: 503,
+      url: "/c3/r0/0.0.0.0",
+      pop: "POP3",
+      client_ip: "198.51.100.xxx",
+    });
+    for (let i = 1; i < json.errors.length; i++) {
+      expect(Date.parse(json.errors[i - 1].timestamp)).toBeGreaterThanOrEqual(Date.parse(json.errors[i].timestamp));
+    }
+    expect(ensureCloudRange).toHaveBeenCalledTimes(6);
+    expect(releases).toHaveLength(5);
+    for (const release of releases) expect(release).toHaveBeenCalledTimes(1);
+    expect(evictSpy).toHaveBeenCalledTimes(5);
+  });
+
+  it("retries narrower windows ending at latest_log_at and marks window_truncated when 300s stays over budget", async () => {
+    const latestIso = "2026-12-25T19:48:00.000Z";
+    const latestMs = Date.parse(latestIso);
+    seedCloudMetadata("/api/log-extents", JSON.stringify({ latest_log_at: latestIso }));
+
+    const seenFroms: string[] = [];
+    vi.mocked(ensureCloudRange).mockImplementation(async (from) => {
+      seenFroms.push(from);
+      const spanSeconds = Math.round((latestMs - Date.parse(from)) / 1000);
+      if (spanSeconds > 60) {
+        throw new CloudBudgetError(
+          "single compact exceeds 8 MiB",
+          { unit: "bytes", needed: 10 * 1024 * 1024, limit: CONTROL_ROOM_SCAN_BYTES },
+        );
+      }
+      return {
+        executeSql: async () => [
+          { ts_ms: latestMs - 10_000, status: 504, url: "/slow", pop: "SJC", client_ip: "198.51.100.9" },
+        ],
+        getPresentColumns: async () => new Set(["timestamp", "status", "url", "pop", "ip"]),
+        release: vi.fn(),
+        assertCurrent: () => {},
+      } as never;
+    });
+
+    const res = await cloudControlRoomRecentErrors(
+      new Request("http://localhost/api/services/svc-1/control-room/recent-errors"),
+      "svc-1",
+      { maskIps: false, isNoPiiRole: false },
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      errors: Array<{ status: number; url: string }>;
+      window_seconds: number;
+      window_truncated?: boolean;
+      budget_exceeded?: boolean;
+    };
+    expect(seenFroms).toEqual([
+      new Date(latestMs - 300_000).toISOString(),
+      new Date(latestMs - 120_000).toISOString(),
+      new Date(latestMs - 60_000).toISOString(),
+    ]);
+    expect(json.window_seconds).toBe(60);
+    expect(json.window_truncated).toBe(true);
+    expect(json.budget_exceeded).toBeUndefined();
+    expect(json.errors).toMatchObject([{ status: 504, url: "/slow" }]);
+  });
+
+  it("caps chunk scans at 8 chunks and marks truncated without failing, and returns budget_exceeded when all windows fail", async () => {
+    const latestIso = "2026-12-25T19:48:00.000Z";
+    const latestMs = Date.parse(latestIso);
+    const fromIso = new Date(latestMs - 300_000).toISOString();
+    const toIso = new Date(latestMs + 1000).toISOString();
+    seedCloudMetadata("/api/log-extents", JSON.stringify({ latest_log_at: latestIso }));
+
+    const evictSpy = vi.spyOn(getDuckDBEngine(), "evictUnpinned").mockResolvedValue(undefined);
+    const tenChunks = Array.from({ length: 10 }, (_, idx) => ({
+      from: fromIso,
+      to: toIso,
+      fileKeys: new Set([`processed/request/compact=${idx + 1}.parquet`]),
+    }));
+    vi.mocked(ensureCloudRange).mockImplementation(async (_from, _to, _signal, _datasets, options) => {
+      if (!options?.fileKeys) {
+        throw new CloudBudgetError(
+          "10 overlapping compacts exceed 8 MiB",
+          { unit: "bytes", needed: 60 * 1024 * 1024, limit: CONTROL_ROOM_SCAN_BYTES },
+          tenChunks,
+        );
+      }
+      const key = [...options.fileKeys][0];
+      return {
+        executeSql: async () => [
+          { ts_ms: latestMs - 1000, status: 500, url: `/${key}`, pop: "IAD", client_ip: "198.51.100.1" },
+        ],
+        getPresentColumns: async () => new Set(["timestamp", "status", "url", "pop", "ip"]),
+        release: vi.fn(),
+        assertCurrent: () => {},
+      } as never;
+    });
+
+    const cappedRes = await cloudControlRoomRecentErrors(
+      new Request("http://localhost/api/services/svc-1/control-room/recent-errors"),
+      "svc-1",
+      { maskIps: false, isNoPiiRole: false },
+    );
+    expect(cappedRes.status).toBe(200);
+    const cappedJson = (await cappedRes.json()) as {
+      errors: unknown[];
+      window_seconds: number;
+      truncated?: boolean;
+      budget_exceeded?: boolean;
+    };
+    expect(cappedJson.window_seconds).toBe(300);
+    expect(cappedJson.truncated).toBe(true);
+    expect(cappedJson.budget_exceeded).toBeUndefined();
+    expect(cappedJson.errors).toHaveLength(8);
+    expect(ensureCloudRange).toHaveBeenCalledTimes(9);
+    expect(evictSpy).toHaveBeenCalledTimes(8);
+
+    vi.mocked(ensureCloudRange).mockClear();
+    vi.mocked(ensureCloudRange).mockRejectedValue(new CloudBudgetError("always over budget"));
+    const exhaustedRes = await cloudControlRoomRecentErrors(
+      new Request("http://localhost/api/services/svc-1/control-room/recent-errors"),
+      "svc-1",
+      { maskIps: false, isNoPiiRole: false },
+    );
+    expect(exhaustedRes.status).toBe(200);
+    expect(await exhaustedRes.json()).toEqual({
+      errors: [],
+      window_seconds: 0,
+      latest_log_at: latestIso,
+      lag_seconds: expect.any(Number),
+      budget_exceeded: true,
+    });
+    expect(ensureCloudRange).toHaveBeenCalledTimes(4);
   });
 });
