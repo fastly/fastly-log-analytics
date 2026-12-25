@@ -1164,10 +1164,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                             response = response.header("cache-control", "private, no-store");
                         } else if let Some(sid) = crate::admin::installed_service_id(self.runtime) {
                             response = response
-                                .header(
-                                    "cache-control",
-                                    "private, max-age=30, stale-while-revalidate=60",
-                                )
+                                .header("cache-control", "private, max-age=30")
                                 .header(
                                     "surrogate-control",
                                     "max-age=300, stale-while-revalidate=60",
@@ -1199,10 +1196,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                                     response.header("cache-control", "private, no-store")
                                 } else {
                                     response
-                                        .header(
-                                            "cache-control",
-                                            "private, max-age=300, stale-while-revalidate=60",
-                                        )
+                                        .header("cache-control", "private, max-age=300")
                                         .header(
                                             "surrogate-control",
                                             "max-age=1800, stale-while-revalidate=60",
@@ -1344,10 +1338,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         && !is_fresh_query(request)
                     {
                         response
-                            .header(
-                                "cache-control",
-                                "private, max-age=30, stale-while-revalidate=60",
-                            )
+                            .header("cache-control", "private, max-age=30")
                             .header(
                                 "surrogate-control",
                                 "max-age=300, stale-while-revalidate=60",
@@ -1457,10 +1448,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         let response = if is_fresh_query(request) {
                             response.header("cache-control", "private, no-store")
                         } else {
-                            response.header(
-                                "cache-control",
-                                "private, max-age=15, stale-while-revalidate=30",
-                            )
+                            response.header("cache-control", "private, max-age=15")
                         };
                         crate::http::with_etag(request, response)
                     } else {
@@ -1615,10 +1603,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                                 response.header("cache-control", "private, no-store")
                             } else {
                                 response
-                                    .header(
-                                        "cache-control",
-                                        "private, max-age=15, stale-while-revalidate=30",
-                                    )
+                                    .header("cache-control", "private, max-age=15")
                                     .header(
                                         "surrogate-control",
                                         "max-age=30, stale-while-revalidate=15",
@@ -1665,10 +1650,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     if fresh {
                         response = response.header("cache-control", "private, no-store");
                     } else {
-                        response = response.header(
-                            "cache-control",
-                            "private, max-age=15, stale-while-revalidate=30",
-                        );
+                        response = response.header("cache-control", "private, max-age=15");
                         if let Some(sid) = crate::admin::installed_service_id(self.runtime) {
                             response = response
                                 .header(
@@ -1704,12 +1686,9 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     let Some(sid) = sid.as_deref() else {
                         return resp;
                     };
-                    resp.header(
-                        "cache-control",
-                        "private, max-age=15, stale-while-revalidate=30",
-                    )
-                    .header("surrogate-control", "max-age=30, stale-while-revalidate=15")
-                    .header("surrogate-key", crate::admin::status_surrogate(sid))
+                    resp.header("cache-control", "private, max-age=15")
+                        .header("surrogate-control", "max-age=30, stale-while-revalidate=15")
+                        .header("surrogate-key", crate::admin::status_surrogate(sid))
                 };
                 let cache_key = sid
                     .as_deref()
@@ -2339,10 +2318,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         } else if user.role != Role::AnalystNoPii {
             if let Some(sid) = cached_sid.filter(|_| !shared["active_service_id"].is_null()) {
                 response = response
-                    .header(
-                        "cache-control",
-                        "private, max-age=30, stale-while-revalidate=60",
-                    )
+                    .header("cache-control", "private, max-age=30")
                     .header(
                         "surrogate-control",
                         "max-age=300, stale-while-revalidate=60",
@@ -2876,7 +2852,7 @@ fn catalog_cache_control_for(query_v: Option<&str>, build_sha: &str) -> &'static
     if !build_sha.is_empty() && build_sha != "uncommitted" && query_v == Some(build_sha) {
         "private, max-age=31536000, immutable"
     } else {
-        "private, max-age=3600, stale-while-revalidate=86400"
+        "private, max-age=3600"
     }
 }
 
@@ -6295,34 +6271,25 @@ mod tests {
         );
         assert_eq!(
             catalog_cache_control_for(Some("wrong"), "abc123def"),
-            "private, max-age=3600, stale-while-revalidate=86400"
+            "private, max-age=3600"
         );
         assert_eq!(
             catalog_cache_control_for(None, "abc123def"),
-            "private, max-age=3600, stale-while-revalidate=86400"
+            "private, max-age=3600"
         );
         assert_eq!(
             catalog_cache_control_for(Some("uncommitted"), "uncommitted"),
-            "private, max-age=3600, stale-while-revalidate=86400"
+            "private, max-age=3600"
         );
 
         for (path, expected_cc) in [
-            (
-                "/api/log-fields/catalog",
-                "private, max-age=3600, stale-while-revalidate=86400",
-            ),
+            ("/api/log-fields/catalog", "private, max-age=3600"),
             (
                 "/api/log-fields/catalog?v=mismatch",
-                "private, max-age=3600, stale-while-revalidate=86400",
+                "private, max-age=3600",
             ),
-            (
-                "/api/rum/versions",
-                "private, max-age=3600, stale-while-revalidate=86400",
-            ),
-            (
-                "/api/bot-sources/classifier",
-                "private, max-age=300, stale-while-revalidate=60",
-            ),
+            ("/api/rum/versions", "private, max-age=3600"),
+            ("/api/bot-sources/classifier", "private, max-age=300"),
         ] {
             let ok = shell.handle(&bootstrap_request(path, Some(&cookie_header)));
             assert_eq!(ok.status, 200, "{path}");
@@ -6416,7 +6383,7 @@ mod tests {
         assert_eq!(badge.status, 200);
         assert_eq!(
             badge.headers.get("cache-control").map(String::as_str),
-            Some("private, max-age=15, stale-while-revalidate=30")
+            Some("private, max-age=15")
         );
         assert_eq!(
             badge.headers.get("surrogate-control").map(String::as_str),
@@ -6442,7 +6409,7 @@ mod tests {
         assert_eq!(services.status, 200);
         assert_eq!(
             services.headers.get("cache-control").map(String::as_str),
-            Some("private, max-age=30, stale-while-revalidate=60")
+            Some("private, max-age=30")
         );
         assert_eq!(
             services
@@ -6487,7 +6454,7 @@ mod tests {
         assert_eq!(views.status, 200);
         assert_eq!(
             views.headers.get("cache-control").map(String::as_str),
-            Some("private, max-age=30, stale-while-revalidate=60")
+            Some("private, max-age=30")
         );
         assert_eq!(
             views.headers.get("surrogate-control").map(String::as_str),
@@ -6519,7 +6486,7 @@ mod tests {
         assert_eq!(classifier.status, 200);
         assert_eq!(
             classifier.headers.get("cache-control").map(String::as_str),
-            Some("private, max-age=300, stale-while-revalidate=60")
+            Some("private, max-age=300")
         );
         assert_eq!(
             classifier
@@ -6547,6 +6514,11 @@ mod tests {
         for admin_path in ["/api/sync-status", "/api/cron-runs"] {
             let ok = admin_shell.handle(&bootstrap_request(admin_path, Some(&cookie_hdr)));
             assert_eq!(ok.status, 200, "{admin_path}");
+            assert_eq!(
+                ok.headers.get("cache-control").map(String::as_str),
+                Some("private, max-age=15"),
+                "{admin_path}"
+            );
             assert_eq!(
                 ok.headers.get("surrogate-control").map(String::as_str),
                 Some("max-age=30, stale-while-revalidate=15"),
@@ -7086,7 +7058,7 @@ mod tests {
         assert!(shared.cookies().is_empty());
         assert_eq!(
             shared.headers.get("cache-control").map(String::as_str),
-            Some("private, max-age=30, stale-while-revalidate=60")
+            Some("private, max-age=30")
         );
         assert_eq!(
             shared.headers.get("surrogate-control").map(String::as_str),
