@@ -173,6 +173,98 @@ def test_request_aggregates_v2_encodes_identically_to_v1() -> None:
         encode_rowbinary("request_aggregates_v2", ["request_count"], [(-1,)])
 
 
+def test_request_facts_v2_encodes_all_111_columns_and_validates() -> None:
+    import ipaddress
+
+    from backend.high_scale.request_facts_v2_migration import REQUEST_FACTS_V2_COLUMNS
+
+    assert len(REQUEST_FACTS_V2_COLUMNS) == 111
+    assert can_encode_rowbinary("request_facts_v2", REQUEST_FACTS_V2_COLUMNS)
+    now = datetime(2026, 12, 22, 12, 0, 1, 234000, tzinfo=UTC)
+    values_by_col: dict[str, object] = {
+        "service_id": "svc",
+        "event_id": str(uuid.uuid4()),
+        "event_timestamp": now,
+        "ingest_timestamp": now,
+        "source_object_key": "raw/k.gz",
+        "source_object_version": "v1",
+        "line_ordinal": 7,
+        "transform_version": "t1",
+        "batch_id": str(uuid.uuid4()),
+        "country": "US",
+        "client_ip": ipaddress.IPv4Address("1.2.3.4"),
+        "url": "/ok",
+        "custom_fields": {"k": "v"},
+        "cmcd": {"sid": "s1"},
+        "capture_v1": 42,
+        "_cf__fla_encoding_captured_v1": 1,
+        "_cf__fla_insight_capture_v1": 9,
+        "_cf_status": 200,
+        "_cf_oretries": 2,
+        "_cf_asn": 13335,
+        "_cf_retrans": (1 << 64) - 1,
+        "_cf_edge_score_exec_us": -50,
+        "_cf_is_bot": 1,
+        "_cf_ttfb": float("nan"),
+    }
+    row = tuple(
+        values_by_col.get(
+            col,
+            None
+            if col
+            in {
+                "_cf_age",
+                "_cf_bytes",
+                "_cf_conn_requests",
+                "_cf_data_segs_out",
+                "_cf_ddos_detected",
+                "_cf_delivery_rate",
+                "_cf_edge",
+                "_cf_edge_score",
+                "_cf_edge_score_l1",
+                "_cf_edge_score_l2",
+                "_cf_edge_score_rtt_us",
+                "_cf_elapsed",
+                "_cf_hits",
+                "_cf_ipv6",
+                "_cf_is_ipv6",
+                "_cf_is_shield",
+                "_cf_is_ssl",
+                "_cf_lat",
+                "_cf_lon",
+                "_cf_metro",
+                "_cf_obytes",
+                "_cf_oconnect_ms",
+                "_cf_ost",
+                "_cf_ottfb",
+                "_cf_ottlb",
+                "_cf_ploss",
+                "_cf_req_bytes",
+                "_cf_req_header_bytes",
+                "_cf_req_is_range",
+                "_cf_resp_bytes",
+                "_cf_rtt_min",
+                "_cf_rtt_var",
+                "_cf_sample_prob",
+                "_cf_tcp_rtt",
+                "_cf_ttl",
+                "_cf_vcl_generation",
+                "_cf_waf",
+                "_cf_waf_ms",
+                "_cf_waf_resp",
+            }
+            else "",
+        )
+        for col in REQUEST_FACTS_V2_COLUMNS
+    )
+    body = encode_rowbinary("request_facts_v2", REQUEST_FACTS_V2_COLUMNS, [row])
+    assert len(body) > 100
+    with pytest.raises(ValueError, match="IPv6"):
+        encode_rowbinary("request_facts_v2", ["client_ip"], [("not-an-ip",)])
+    with pytest.raises(ValueError, match="UInt16"):
+        encode_rowbinary("request_facts_v2", ["_cf_status"], [(70000,)])
+
+
 def test_performance_minute_dimensions_v2_encodes_identically_to_v1() -> None:
     cols = [
         "service_id",

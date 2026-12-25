@@ -18,6 +18,18 @@ const DEFAULT_MAX_CHUNK_BYTES: usize = 17 * 512 * 1024;
 const DECOMPRESS_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_JSON_DEPTH: usize = 1024;
 
+const V2_TYPE_DROP: u8 = 0;
+const V2_TYPE_STRING: u8 = 1;
+const V2_TYPE_UINT32_DEFAULT_ZERO: u8 = 2;
+const V2_TYPE_BOOL_DEFAULT_ZERO: u8 = 3;
+const V2_TYPE_NULLABLE_UINT8: u8 = 4;
+const V2_TYPE_NULLABLE_UINT16: u8 = 5;
+const V2_TYPE_NULLABLE_UINT32: u8 = 6;
+const V2_TYPE_NULLABLE_UINT64: u8 = 7;
+const V2_TYPE_NULLABLE_INT64: u8 = 8;
+const V2_TYPE_NULLABLE_BOOL: u8 = 9;
+const V2_TYPE_NULLABLE_FLOAT64: u8 = 10;
+
 #[derive(Clone, Debug)]
 pub(crate) enum JsonValue {
     Null,
@@ -101,52 +113,121 @@ pub(crate) struct PreparedRow {
     waf_req_id: Option<String>,
 }
 
-pub struct HsFastPrepared {
-    service_id: String,
+pub(crate) struct PreparedSource {
     source_object_key: String,
     source_object_version: String,
-    transform_version: String,
     rows: Vec<PreparedRow>,
     waf_req_ids: Vec<String>,
     dead_letters: Vec<(u64, Vec<u8>, String)>,
     decoded_rows: usize,
     decoded_bytes: usize,
     log_lines: usize,
+    error: Option<String>,
 }
 
-impl HsFastPrepared {
+pub struct HsFastPreparedBatch {
+    service_id: String,
+    transform_version: String,
+    sources: Vec<PreparedSource>,
+    waf_req_ids: Vec<String>,
+    deferred_from_index: Option<usize>,
+}
+
+pub struct HsFastPrepared(HsFastPreparedBatch);
+
+fn write_dead_letters_json(out: &mut Vec<u8>, dead_letters: &[(u64, Vec<u8>, String)]) {
+    out.push(b'[');
+    for (idx, (ord, raw, reason)) in dead_letters.iter().enumerate() {
+        if idx > 0 {
+            out.push(b',');
+        }
+        out.push(b'[');
+        let mut nbuf = [0u8; 20];
+        out.extend_from_slice(format_u64_stack(*ord, &mut nbuf));
+        out.push(b',');
+        let b64 = encode_base64(raw);
+        write_json_str(out, &b64);
+        out.push(b',');
+        write_json_str(out, reason);
+        out.push(b']');
+    }
+    out.push(b']');
+}
+
+impl HsFastPreparedBatch {
     pub fn waf_ids_json(&self) -> Vec<u8> {
         serde_json::to_vec(&self.waf_req_ids).unwrap_or_else(|_| b"[]".to_vec())
     }
 
-    pub fn dead_letters_json(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.dead_letters.len() * 64 + 2);
-        out.push(b'[');
-        for (idx, (ord, raw, reason)) in self.dead_letters.iter().enumerate() {
-            if idx > 0 {
+    pub fn meta_json(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.sources.len() * 128 + 64);
+        let mut nbuf = [0u8; 20];
+        out.extend_from_slice(b"{\"deferred_from_index\":");
+        match self.deferred_from_index {
+            Some(idx) => out.extend_from_slice(format_u64_stack(idx as u64, &mut nbuf)),
+            None => out.extend_from_slice(b"null"),
+        }
+        out.extend_from_slice(b",\"sources\":[");
+        for (si, src) in self.sources.iter().enumerate() {
+            if si > 0 {
                 out.push(b',');
             }
+            out.extend_from_slice(b"{\"decoded_rows\":");
+            out.extend_from_slice(format_u64_stack(src.decoded_rows as u64, &mut nbuf));
+            out.extend_from_slice(b",\"accepted_rows\":");
+            out.extend_from_slice(format_u64_stack(src.rows.len() as u64, &mut nbuf));
+            out.extend_from_slice(b",\"quarantined_rows\":");
+            out.extend_from_slice(format_u64_stack(src.dead_letters.len() as u64, &mut nbuf));
+            out.extend_from_slice(b",\"decoded_bytes\":");
+            out.extend_from_slice(format_u64_stack(src.decoded_bytes as u64, &mut nbuf));
+            out.extend_from_slice(b",\"log_lines\":");
+            out.extend_from_slice(format_u64_stack(src.log_lines as u64, &mut nbuf));
+            out.extend_from_slice(b",\"error\":");
+            match src.error.as_deref() {
+                Some(err) => write_json_str(&mut out, err),
+                None => out.extend_from_slice(b"null"),
+            }
+            out.extend_from_slice(b",\"waf_req_ids\":");
             out.push(b'[');
-            let mut nbuf = [0u8; 20];
-            out.extend_from_slice(format_u64_stack(*ord, &mut nbuf));
-            out.push(b',');
-            let b64 = encode_base64(raw);
-            write_json_str(&mut out, &b64);
-            out.push(b',');
-            write_json_str(&mut out, reason);
-            out.push(b']');
+            for (wi, wid) in src.waf_req_ids.iter().enumerate() {
+                if wi > 0 {
+                    out.push(b',');
+                }
+                write_json_str(&mut out, wid);
+            }
+            out.extend_from_slice(b"],\"dead_letters\":");
+            write_dead_letters_json(&mut out, &src.dead_letters);
+            out.push(b'}');
         }
-        out.push(b']');
+        out.extend_from_slice(b"]}");
+        out
+    }
+}
+
+impl HsFastPrepared {
+    pub fn waf_ids_json(&self) -> Vec<u8> {
+        self.0.waf_ids_json()
+    }
+
+    pub fn dead_letters_json(&self) -> Vec<u8> {
+        let Some(src) = self.0.sources.first() else {
+            return b"[]".to_vec();
+        };
+        let mut out = Vec::with_capacity(src.dead_letters.len() * 64 + 2);
+        write_dead_letters_json(&mut out, &src.dead_letters);
         out
     }
 
     pub fn stats_json(&self) -> Vec<u8> {
+        let Some(src) = self.0.sources.first() else {
+            return b"{}".to_vec();
+        };
         serde_json::to_vec(&serde_json::json!({
-            "decoded_rows": self.decoded_rows,
-            "accepted_rows": self.rows.len(),
-            "quarantined_rows": self.dead_letters.len(),
-            "decoded_bytes": self.decoded_bytes,
-            "log_lines": self.log_lines,
+            "decoded_rows": src.decoded_rows,
+            "accepted_rows": src.rows.len(),
+            "quarantined_rows": src.dead_letters.len(),
+            "decoded_bytes": src.decoded_bytes,
+            "log_lines": src.log_lines,
         }))
         .unwrap_or_else(|_| b"{}".to_vec())
     }
@@ -1754,7 +1835,7 @@ fn compute_capture_masks(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn prepare_request_object(
+fn prepare_single_source(
     handle: &HsFastHandle,
     raw_payload: &[u8],
     max_decompressed_bytes: usize,
@@ -1762,7 +1843,7 @@ pub(crate) fn prepare_request_object(
     source_object_key: &str,
     source_object_version: &str,
     transform_version: &str,
-) -> Result<HsFastPrepared, PrepareError> {
+) -> Result<PreparedSource, PrepareError> {
     if service_id.is_empty()
         || source_object_key.is_empty()
         || source_object_version.is_empty()
@@ -1896,18 +1977,136 @@ pub(crate) fn prepare_request_object(
         });
     }
 
-    Ok(HsFastPrepared {
-        service_id: service_id.to_owned(),
+    Ok(PreparedSource {
         source_object_key: source_object_key.to_owned(),
         source_object_version: source_object_version.to_owned(),
-        transform_version: transform_version.to_owned(),
         rows,
         waf_req_ids,
         dead_letters,
         decoded_rows,
         decoded_bytes,
         log_lines,
+        error: None,
     })
+}
+
+pub(crate) fn prepare_request_batch(
+    handle: &HsFastHandle,
+    raw_concat: &[u8],
+    sources_meta: &[(String, String, usize, usize)],
+    max_batch_decoded_bytes: usize,
+    service_id: &str,
+    transform_version: &str,
+) -> Result<HsFastPreparedBatch, PrepareError> {
+    if service_id.is_empty() || transform_version.is_empty() {
+        return Err(PrepareError::PayloadError(
+            "event identity string fields must be non-empty strings".to_owned(),
+        ));
+    }
+    let limit = if max_batch_decoded_bytes == 0 {
+        DEFAULT_MAX_DECOMPRESSED_BYTES
+    } else {
+        max_batch_decoded_bytes
+    };
+    let n = sources_meta.len();
+    let mut sources: Vec<PreparedSource> = Vec::with_capacity(n);
+    let mut waf_seen: AHashSet<String> = AHashSet::new();
+    let mut waf_req_ids: Vec<String> = Vec::new();
+    let mut cumulative_decoded_bytes: usize = 0;
+    let mut deferred_from_index: Option<usize> = None;
+
+    for (k, (obj_key, obj_ver, offset, len)) in sources_meta.iter().enumerate() {
+        let remaining = limit.saturating_sub(cumulative_decoded_bytes);
+        if remaining == 0 {
+            if k == 0 {
+                return Err(PrepareError::PayloadError(
+                    "Decompressed payload exceeds maximum allowed size".to_owned(),
+                ));
+            }
+            deferred_from_index = Some(k);
+            break;
+        }
+        let raw_slice = &raw_concat[*offset..(*offset + *len)];
+        match prepare_single_source(
+            handle,
+            raw_slice,
+            remaining,
+            service_id,
+            obj_key,
+            obj_ver,
+            transform_version,
+        ) {
+            Ok(src) => {
+                cumulative_decoded_bytes =
+                    cumulative_decoded_bytes.saturating_add(src.decoded_bytes);
+                for wid in &src.waf_req_ids {
+                    if waf_seen.insert(wid.clone()) {
+                        waf_req_ids.push(wid.clone());
+                    }
+                }
+                sources.push(src);
+            }
+            Err(PrepareError::Fallback) => return Err(PrepareError::Fallback),
+            Err(PrepareError::PayloadError(msg)) => {
+                if n == 1 {
+                    return Err(PrepareError::PayloadError(msg));
+                }
+                if k > 0
+                    && msg == "Decompressed payload exceeds maximum allowed size"
+                    && sources.iter().any(|s| s.error.is_none())
+                {
+                    deferred_from_index = Some(k);
+                    break;
+                }
+                sources.push(PreparedSource {
+                    source_object_key: obj_key.clone(),
+                    source_object_version: obj_ver.clone(),
+                    rows: Vec::new(),
+                    waf_req_ids: Vec::new(),
+                    dead_letters: Vec::new(),
+                    decoded_rows: 0,
+                    decoded_bytes: 0,
+                    log_lines: 0,
+                    error: Some(msg),
+                });
+            }
+        }
+    }
+
+    Ok(HsFastPreparedBatch {
+        service_id: service_id.to_owned(),
+        transform_version: transform_version.to_owned(),
+        sources,
+        waf_req_ids,
+        deferred_from_index,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_request_object(
+    handle: &HsFastHandle,
+    raw_payload: &[u8],
+    max_decompressed_bytes: usize,
+    service_id: &str,
+    source_object_key: &str,
+    source_object_version: &str,
+    transform_version: &str,
+) -> Result<HsFastPrepared, PrepareError> {
+    let meta = [(
+        source_object_key.to_owned(),
+        source_object_version.to_owned(),
+        0usize,
+        raw_payload.len(),
+    )];
+    prepare_request_batch(
+        handle,
+        raw_payload,
+        &meta,
+        max_decompressed_bytes,
+        service_id,
+        transform_version,
+    )
+    .map(HsFastPrepared)
 }
 
 // ---------------------------------------------------------------------------
@@ -2185,11 +2384,105 @@ fn write_digest_row(
     hasher.update(&*buf);
 }
 
+fn parse_ch_ipv6_or_null(s: &str) -> Option<[u8; 16]> {
+    if s.is_empty() || !s.is_ascii() {
+        return None;
+    }
+    if let Ok(v4) = s.parse::<std::net::Ipv4Addr>() {
+        return Some(v4.to_ipv6_mapped().octets());
+    }
+    if let Ok(v6) = s.parse::<std::net::Ipv6Addr>() {
+        return Some(v6.octets());
+    }
+    // ClickHouse accepts leading zeros in ::ffff:a.b.c.d dotted tails.
+    if s.len() > 7 && s[..7].eq_ignore_ascii_case("::ffff:") {
+        let mut parts = s[7..].split('.');
+        let mut octets = [0u8; 4];
+        let mut ok = true;
+        for slot in &mut octets {
+            match parts.next() {
+                Some(p)
+                    if !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit()) =>
+                {
+                    match p.parse::<u8>() {
+                        Ok(v) => *slot = v,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && parts.next().is_none() {
+            return Some(std::net::Ipv4Addr::from(octets).to_ipv6_mapped().octets());
+        }
+    }
+    None
+}
+
+#[inline]
+fn parse_ch_u64_or_null(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.is_ascii() {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+#[inline]
+fn parse_ch_i64_or_null(s: &str) -> Option<i64> {
+    if s.is_empty() || !s.is_ascii() {
+        return None;
+    }
+    s.parse::<i64>().ok()
+}
+
+#[inline]
+fn parse_ch_f64_or_null(s: &str) -> Option<f64> {
+    if s.is_empty() || !s.is_ascii() {
+        return None;
+    }
+    let b = s.as_bytes();
+    if b[0].is_ascii_whitespace() || b[b.len() - 1].is_ascii_whitespace() {
+        return None;
+    }
+    if b.iter().any(|&c| c == b'_' || c == b'x' || c == b'X') {
+        return None;
+    }
+    s.parse::<f64>().ok()
+}
+
+#[inline]
+fn parse_ch_bool(s: &str) -> Option<u8> {
+    if s.eq_ignore_ascii_case("true")
+        || s == "1"
+        || s.eq_ignore_ascii_case("t")
+        || s.eq_ignore_ascii_case("yes")
+    {
+        Some(1)
+    } else if s.eq_ignore_ascii_case("false")
+        || s == "0"
+        || s.eq_ignore_ascii_case("f")
+        || s.eq_ignore_ascii_case("no")
+    {
+        Some(0)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_prepared_row_to_rb(
     rb: &mut Vec<u8>,
+    rb_v2: Option<&mut Vec<u8>>,
     handle: &HsFastHandle,
-    prepared: &HsFastPrepared,
+    service_id: &str,
+    transform_version: &str,
+    source: &PreparedSource,
     batch_uuid_rb: &[u8; 16],
     row: &PreparedRow,
     event_ms: i64,
@@ -2379,15 +2672,15 @@ fn encode_prepared_row_to_rb(
         }
     }
 
-    write_str(rb, &prepared.service_id);
+    write_str(rb, service_id);
     let event_uuid = sha1::uuid5_rowbinary(&handle.event_ns, b"event_id:", row.event_id.as_bytes());
     rb.extend_from_slice(&event_uuid);
     rb.extend_from_slice(&event_ms.to_le_bytes());
     rb.extend_from_slice(&ingest_ms.to_le_bytes());
-    write_str(rb, &prepared.source_object_key);
-    write_str(rb, &prepared.source_object_version);
+    write_str(rb, &source.source_object_key);
+    write_str(rb, &source.source_object_version);
     rb.extend_from_slice(&row.line_ordinal.to_le_bytes());
-    write_str(rb, &prepared.transform_version);
+    write_str(rb, transform_version);
     rb.extend_from_slice(batch_uuid_rb);
     rb.push(2u8); // publication_state = 'visible'
     rb.extend_from_slice(&row.mask.to_le_bytes());
@@ -2411,17 +2704,21 @@ fn encode_prepared_row_to_rb(
         }
     }
 
+    let mut cmcd_pairs: Vec<(&str, &str)> = Vec::new();
     if let Some(cm) = cmcd_obj {
-        let mut pairs: Vec<(&str, &str)> = Vec::with_capacity(cm.len());
+        cmcd_pairs.reserve(cm.len());
         for (ck, cv) in cm {
             match cv {
                 JsonValue::Null => continue,
-                JsonValue::Str(s) => pairs.push((ck.as_str(), s.as_str())),
+                JsonValue::Str(s) => cmcd_pairs.push((ck.as_str(), s.as_str())),
                 _ => return Err("bad_cmcd_val"),
             }
         }
-        write_varuint(rb, pairs.len());
-        for (ck, cv) in pairs {
+        if cmcd_pairs.len() > 1 {
+            cmcd_pairs.sort_unstable_by_key(|&(k, _)| k);
+        }
+        write_varuint(rb, cmcd_pairs.len());
+        for &(ck, cv) in &cmcd_pairs {
             write_str(rb, ck);
             write_str(rb, cv);
         }
@@ -2436,18 +2733,183 @@ fn encode_prepared_row_to_rb(
             rb.push(0u8);
         }
     }
+
+    if let Some(v2) = rb_v2 {
+        // Match request_facts_v2_migration.py _V1_EVENT_TIMESTAMP_SQL when ts_ms arrived as a string.
+        let v2_event_ms = if event_ms.rem_euclid(1000) == 0 {
+            let ts_ms_str = handle
+                .ts_ms_idx
+                .and_then(|i| promoted_vals[i].as_ref())
+                .map(OwnedFieldVal::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| unknown_map.get("ts_ms").map(OwnedFieldVal::as_str));
+            recover_request_timestamp_ms(event_ms, ts_ms_str.and_then(parse_ch_i64_or_null))
+        } else {
+            event_ms
+        };
+        // request_facts_v2_schema.sql places capture_v1 after cmcd and omits publication_state and _cf_ts_ms.
+        write_str(v2, service_id);
+        v2.extend_from_slice(&event_uuid);
+        v2.extend_from_slice(&v2_event_ms.to_le_bytes());
+        v2.extend_from_slice(&ingest_ms.to_le_bytes());
+        write_str(v2, &source.source_object_key);
+        write_str(v2, &source.source_object_version);
+        v2.extend_from_slice(&row.line_ordinal.to_le_bytes());
+        write_str(v2, transform_version);
+        v2.extend_from_slice(batch_uuid_rb);
+        write_str(v2, country);
+        if let Some(ip_octets) = parse_ch_ipv6_or_null(client_ip) {
+            v2.push(0u8);
+            v2.extend_from_slice(&ip_octets);
+        } else {
+            v2.push(1u8);
+        }
+        write_str(v2, url);
+
+        write_varuint(v2, unknown_map.len());
+        if unknown_map.len() > 1 {
+            for k in keys_buf.iter() {
+                write_str(v2, k);
+                write_str(v2, unknown_map[k.as_str()].as_str());
+            }
+        } else {
+            for (k, v) in unknown_map.iter() {
+                write_str(v2, k);
+                write_str(v2, v.as_str());
+            }
+        }
+
+        if cmcd_pairs.is_empty() {
+            v2.push(0u8);
+        } else {
+            write_varuint(v2, cmcd_pairs.len());
+            for &(ck, cv) in &cmcd_pairs {
+                write_str(v2, ck);
+                write_str(v2, cv);
+            }
+        }
+
+        v2.extend_from_slice(&row.mask.to_le_bytes());
+
+        for (slot, &v2_type) in promoted_vals.iter().zip(handle.promoted_v2_types.iter()) {
+            let s = slot.as_ref().map(OwnedFieldVal::as_str).unwrap_or("");
+            match v2_type {
+                V2_TYPE_DROP => {}
+                V2_TYPE_STRING => write_str(v2, s),
+                V2_TYPE_UINT32_DEFAULT_ZERO => {
+                    let val = parse_ch_u64_or_null(s)
+                        .and_then(|u| u32::try_from(u).ok())
+                        .unwrap_or(0);
+                    v2.extend_from_slice(&val.to_le_bytes());
+                }
+                V2_TYPE_BOOL_DEFAULT_ZERO => v2.push(parse_ch_bool(s).unwrap_or(0)),
+                V2_TYPE_NULLABLE_UINT8 => {
+                    match parse_ch_u64_or_null(s).and_then(|u| u8::try_from(u).ok()) {
+                        Some(x) => {
+                            v2.push(0u8);
+                            v2.push(x);
+                        }
+                        None => v2.push(1u8),
+                    }
+                }
+                V2_TYPE_NULLABLE_UINT16 => {
+                    match parse_ch_u64_or_null(s).and_then(|u| u16::try_from(u).ok()) {
+                        Some(x) => {
+                            v2.push(0u8);
+                            v2.extend_from_slice(&x.to_le_bytes());
+                        }
+                        None => v2.push(1u8),
+                    }
+                }
+                V2_TYPE_NULLABLE_UINT32 => {
+                    match parse_ch_u64_or_null(s).and_then(|u| u32::try_from(u).ok()) {
+                        Some(x) => {
+                            v2.push(0u8);
+                            v2.extend_from_slice(&x.to_le_bytes());
+                        }
+                        None => v2.push(1u8),
+                    }
+                }
+                V2_TYPE_NULLABLE_UINT64 => match parse_ch_u64_or_null(s) {
+                    Some(x) => {
+                        v2.push(0u8);
+                        v2.extend_from_slice(&x.to_le_bytes());
+                    }
+                    None => v2.push(1u8),
+                },
+                V2_TYPE_NULLABLE_INT64 => match parse_ch_i64_or_null(s) {
+                    Some(x) => {
+                        v2.push(0u8);
+                        v2.extend_from_slice(&x.to_le_bytes());
+                    }
+                    None => v2.push(1u8),
+                },
+                V2_TYPE_NULLABLE_BOOL => match parse_ch_bool(s) {
+                    Some(x) => {
+                        v2.push(0u8);
+                        v2.push(x);
+                    }
+                    None => v2.push(1u8),
+                },
+                V2_TYPE_NULLABLE_FLOAT64 => match parse_ch_f64_or_null(s) {
+                    Some(x) => {
+                        v2.push(0u8);
+                        v2.extend_from_slice(&x.to_le_bytes());
+                    }
+                    None => v2.push(1u8),
+                },
+                _ => return Err("bad_v2_type"),
+            }
+        }
+    }
     Ok(())
 }
 
-/// Finalizes a prepared object into a single length-prefixed binary envelope:
-/// `[meta_len: u32 LE][meta_json_utf8][zstd_chunk_0][zstd_chunk_1]...`
-pub(crate) fn finalize_request_object(
+fn write_chunks_meta(out: &mut Vec<u8>, chunk_meta: &[(usize, usize, usize)], nbuf: &mut [u8; 20]) {
+    out.push(b'[');
+    for (ci, &(rc, ub, zl)) in chunk_meta.iter().enumerate() {
+        if ci > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(b"{\"row_count\":");
+        out.extend_from_slice(format_u64_stack(rc as u64, nbuf));
+        out.extend_from_slice(b",\"uncomp_bytes\":");
+        out.extend_from_slice(format_u64_stack(ub as u64, nbuf));
+        out.extend_from_slice(b",\"zstd_len\":");
+        out.extend_from_slice(format_u64_stack(zl as u64, nbuf));
+        out.push(b'}');
+    }
+    out.push(b']');
+}
+
+/// Finalizes surviving `source_indices` into a single length-prefixed binary envelope:
+/// `[meta_len: u32 LE][meta_json_utf8][v1_zstd_chunk_0..][v2_zstd_chunk_0..]`
+pub(crate) fn finalize_request_batch(
     handle: &HsFastHandle,
-    prepared: &HsFastPrepared,
+    prepared: &HsFastPreparedBatch,
+    source_indices: &[usize],
     batch_uuid_raw: &[u8; 16],
     ngwaf_bytes: &[u8],
     max_chunk_bytes: usize,
+    emit_v2: bool,
 ) -> Result<Vec<u8>, &'static str> {
+    if emit_v2 && handle.promoted_v2_types.len() != handle.n_promoted {
+        return Err("missing_v2_types");
+    }
+    let mut seen_indices: AHashSet<usize> = AHashSet::with_capacity(source_indices.len());
+    let mut total_rows: usize = 0;
+    for &idx in source_indices {
+        let Some(src) = prepared.sources.get(idx) else {
+            return Err("source_index_out_of_bounds");
+        };
+        if src.error.is_some() {
+            return Err("source_has_error");
+        }
+        if !seen_indices.insert(idx) {
+            return Err("duplicate_source_index");
+        }
+        total_rows += src.rows.len();
+    }
     let ngwaf_map = parse_ngwaf_map(ngwaf_bytes)?;
     let chunk_limit = if max_chunk_bytes == 0 {
         DEFAULT_MAX_CHUNK_BYTES
@@ -2458,13 +2920,23 @@ pub(crate) fn finalize_request_object(
 
     let mut digest_hasher = Sha256::new();
     let mut digest_buf = Vec::with_capacity(2048);
-    let mut slim_json = Vec::with_capacity(prepared.rows.len() * 256 + 2);
+    let mut slim_json = Vec::with_capacity(total_rows * 256 + 2);
     slim_json.push(b'[');
 
-    let mut chunk_rb = Vec::with_capacity(chunk_limit.min(prepared.rows.len() * 640 + 1024));
+    let mut chunk_rb = Vec::with_capacity(chunk_limit.min(total_rows * 640 + 1024));
     let mut chunk_row_count: usize = 0;
     let mut chunk_meta: Vec<(usize, usize, usize)> = Vec::new();
     let mut zstd_blobs: Vec<u8> = Vec::new();
+
+    let mut chunk_rb_v2 = if emit_v2 {
+        Vec::with_capacity(chunk_limit.min(total_rows * 512 + 1024))
+    } else {
+        Vec::new()
+    };
+    let mut chunk_row_count_v2: usize = 0;
+    let mut chunk_meta_v2: Vec<(usize, usize, usize)> = Vec::new();
+    let mut zstd_blobs_v2: Vec<u8> = Vec::new();
+
     let mut min_ts_ms: Option<i64> = None;
     let mut max_ts_ms: Option<i64> = None;
 
@@ -2475,8 +2947,8 @@ pub(crate) fn finalize_request_object(
     let flush_chunk = |compressor: &mut zstd::bulk::Compressor<'static>,
                        rb_slice: &[u8],
                        rows_in_chunk: usize,
-                       zstd_blobs: &mut Vec<u8>,
-                       chunk_meta: &mut Vec<(usize, usize, usize)>|
+                       blobs: &mut Vec<u8>,
+                       meta: &mut Vec<(usize, usize, usize)>|
      -> Result<(), &'static str> {
         if rows_in_chunk == 0 {
             return Ok(());
@@ -2485,58 +2957,86 @@ pub(crate) fn finalize_request_object(
         compressor
             .compress_to_buffer(rb_slice, &mut comp)
             .map_err(|_| "zstd_compress_failed")?;
-        chunk_meta.push((rows_in_chunk, rb_slice.len(), comp.len()));
-        zstd_blobs.extend_from_slice(&comp);
+        meta.push((rows_in_chunk, rb_slice.len(), comp.len()));
+        blobs.extend_from_slice(&comp);
         Ok(())
     };
 
     let mut compressor = handle.compressor.lock().map_err(|_| "zstd_lock_poisoned")?;
-    for (idx, row) in prepared.rows.iter().enumerate() {
-        let Some(event_ms) = row.event_ms else {
-            return Err("bad_timestamp");
-        };
-        if row.ingest_invalid {
-            return Err("bad_ingest_timestamp");
-        }
-        let ingest_ms = row.ingest_ms.unwrap_or(event_ms);
-        min_ts_ms = Some(min_ts_ms.map_or(event_ms, |m| m.min(event_ms)));
-        max_ts_ms = Some(max_ts_ms.map_or(event_ms, |m| m.max(event_ms)));
+    let mut global_row_idx: usize = 0;
+    for &src_idx in source_indices {
+        let source = &prepared.sources[src_idx];
+        for row in &source.rows {
+            let Some(event_ms) = row.event_ms else {
+                return Err("bad_timestamp");
+            };
+            if row.ingest_invalid {
+                return Err("bad_ingest_timestamp");
+            }
+            let ingest_ms = row.ingest_ms.unwrap_or(event_ms);
+            min_ts_ms = Some(min_ts_ms.map_or(event_ms, |m| m.min(event_ms)));
+            max_ts_ms = Some(max_ts_ms.map_or(event_ms, |m| m.max(event_ms)));
 
-        let ngwaf = row.waf_req_id.as_deref().and_then(|wid| ngwaf_map.get(wid));
+            let ngwaf = row.waf_req_id.as_deref().and_then(|wid| ngwaf_map.get(wid));
 
-        if idx > 0 {
-            digest_hasher.update(b"\n");
-            slim_json.push(b',');
-        }
-        write_digest_row(&mut digest_hasher, &mut digest_buf, row, ngwaf);
-        write_slim_row(&mut slim_json, handle, row, ngwaf);
+            if global_row_idx > 0 {
+                digest_hasher.update(b"\n");
+                slim_json.push(b',');
+            }
+            global_row_idx += 1;
+            write_digest_row(&mut digest_hasher, &mut digest_buf, row, ngwaf);
+            write_slim_row(&mut slim_json, handle, row, ngwaf);
 
-        let row_start = chunk_rb.len();
-        encode_prepared_row_to_rb(
-            &mut chunk_rb,
-            handle,
-            prepared,
-            &batch_uuid_rb,
-            row,
-            event_ms,
-            ingest_ms,
-            ngwaf,
-            &mut promoted_vals,
-            &mut unknown_map,
-            &mut keys_buf,
-        )?;
-        if chunk_row_count > 0 && chunk_rb.len() > chunk_limit {
-            flush_chunk(
-                &mut compressor,
-                &chunk_rb[..row_start],
-                chunk_row_count,
-                &mut zstd_blobs,
-                &mut chunk_meta,
+            let row_start = chunk_rb.len();
+            let row_start_v2 = chunk_rb_v2.len();
+            encode_prepared_row_to_rb(
+                &mut chunk_rb,
+                if emit_v2 {
+                    Some(&mut chunk_rb_v2)
+                } else {
+                    None
+                },
+                handle,
+                &prepared.service_id,
+                &prepared.transform_version,
+                source,
+                &batch_uuid_rb,
+                row,
+                event_ms,
+                ingest_ms,
+                ngwaf,
+                &mut promoted_vals,
+                &mut unknown_map,
+                &mut keys_buf,
             )?;
-            chunk_rb.drain(..row_start);
-            chunk_row_count = 1;
-        } else {
-            chunk_row_count += 1;
+            if chunk_row_count > 0 && chunk_rb.len() > chunk_limit {
+                flush_chunk(
+                    &mut compressor,
+                    &chunk_rb[..row_start],
+                    chunk_row_count,
+                    &mut zstd_blobs,
+                    &mut chunk_meta,
+                )?;
+                chunk_rb.drain(..row_start);
+                chunk_row_count = 1;
+            } else {
+                chunk_row_count += 1;
+            }
+            if emit_v2 {
+                if chunk_row_count_v2 > 0 && chunk_rb_v2.len() > chunk_limit {
+                    flush_chunk(
+                        &mut compressor,
+                        &chunk_rb_v2[..row_start_v2],
+                        chunk_row_count_v2,
+                        &mut zstd_blobs_v2,
+                        &mut chunk_meta_v2,
+                    )?;
+                    chunk_rb_v2.drain(..row_start_v2);
+                    chunk_row_count_v2 = 1;
+                } else {
+                    chunk_row_count_v2 += 1;
+                }
+            }
         }
     }
     flush_chunk(
@@ -2546,6 +3046,15 @@ pub(crate) fn finalize_request_object(
         &mut zstd_blobs,
         &mut chunk_meta,
     )?;
+    if emit_v2 {
+        flush_chunk(
+            &mut compressor,
+            &chunk_rb_v2,
+            chunk_row_count_v2,
+            &mut zstd_blobs_v2,
+            &mut chunk_meta_v2,
+        )?;
+    }
     drop(compressor);
     slim_json.push(b']');
 
@@ -2557,12 +3066,13 @@ pub(crate) fn finalize_request_object(
         digest_hex[i * 2 + 1] = HEX[(b & 0x0f) as usize];
     }
 
-    let mut meta = Vec::with_capacity(slim_json.len() + chunk_meta.len() * 64 + 192);
+    let mut meta =
+        Vec::with_capacity(slim_json.len() + (chunk_meta.len() + chunk_meta_v2.len()) * 64 + 224);
     meta.extend_from_slice(b"{\"digest\":\"sha256:");
     meta.extend_from_slice(&digest_hex);
     meta.extend_from_slice(b"\",\"row_count\":");
     let mut nbuf = [0u8; 20];
-    meta.extend_from_slice(format_u64_stack(prepared.rows.len() as u64, &mut nbuf));
+    meta.extend_from_slice(format_u64_stack(total_rows as u64, &mut nbuf));
     meta.extend_from_slice(b",\"min_ts_ms\":");
     match min_ts_ms {
         Some(ms) => meta.extend_from_slice(format_i64_stack(ms, &mut nbuf)),
@@ -2573,27 +3083,39 @@ pub(crate) fn finalize_request_object(
         Some(ms) => meta.extend_from_slice(format_i64_stack(ms, &mut nbuf)),
         None => meta.extend_from_slice(b"null"),
     }
-    meta.extend_from_slice(b",\"chunks\":[");
-    for (ci, &(rc, ub, zl)) in chunk_meta.iter().enumerate() {
-        if ci > 0 {
-            meta.push(b',');
-        }
-        meta.extend_from_slice(b"{\"row_count\":");
-        meta.extend_from_slice(format_u64_stack(rc as u64, &mut nbuf));
-        meta.extend_from_slice(b",\"uncomp_bytes\":");
-        meta.extend_from_slice(format_u64_stack(ub as u64, &mut nbuf));
-        meta.extend_from_slice(b",\"zstd_len\":");
-        meta.extend_from_slice(format_u64_stack(zl as u64, &mut nbuf));
-        meta.push(b'}');
+    meta.extend_from_slice(b",\"chunks\":");
+    write_chunks_meta(&mut meta, &chunk_meta, &mut nbuf);
+    if emit_v2 {
+        meta.extend_from_slice(b",\"chunks_v2\":");
+        write_chunks_meta(&mut meta, &chunk_meta_v2, &mut nbuf);
     }
-    meta.extend_from_slice(b"],\"slim_rows\":");
+    meta.extend_from_slice(b",\"slim_rows\":");
     meta.extend_from_slice(&slim_json);
     meta.push(b'}');
 
     let meta_len = u32::try_from(meta.len()).map_err(|_| "meta_too_large")?;
-    let mut envelope = Vec::with_capacity(4 + meta.len() + zstd_blobs.len());
+    let mut envelope = Vec::with_capacity(4 + meta.len() + zstd_blobs.len() + zstd_blobs_v2.len());
     envelope.extend_from_slice(&meta_len.to_le_bytes());
     envelope.extend_from_slice(&meta);
     envelope.extend_from_slice(&zstd_blobs);
+    envelope.extend_from_slice(&zstd_blobs_v2);
     Ok(envelope)
+}
+
+pub(crate) fn finalize_request_object(
+    handle: &HsFastHandle,
+    prepared: &HsFastPrepared,
+    batch_uuid_raw: &[u8; 16],
+    ngwaf_bytes: &[u8],
+    max_chunk_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    finalize_request_batch(
+        handle,
+        &prepared.0,
+        &[0],
+        batch_uuid_raw,
+        ngwaf_bytes,
+        max_chunk_bytes,
+        false,
+    )
 }

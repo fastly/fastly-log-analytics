@@ -45,6 +45,7 @@ from backend.core.clickhouse.constants import (
     PERFORMANCE_DIMENSIONS_V2_TABLE,
     PUBLICATION_HEARTBEAT_S,
     REQUEST_AGGREGATES_V2_TABLE,
+    REQUEST_FACTS_V2_TABLE,
     Artifact,
     ClickHouseError,
     Dataset,
@@ -53,6 +54,7 @@ from backend.core.clickhouse.constants import (
     agg_v2_read_enabled,
     perf_dims_v2_dual_write_enabled,
     perf_dims_v2_read_enabled,
+    request_facts_v2_dual_write_enabled,
 )
 from backend.core.clickhouse.constants import (
     _SYSTEM_MATERIALIZED_CF_SPECS as _SYSTEM_MATERIALIZED_CF_SPECS,
@@ -149,6 +151,8 @@ _DOMAIN_TABLES: dict[str, tuple[str, ...]] = {
 
 def _domain_tables(domain: str) -> tuple[str, ...]:
     tables = _DOMAIN_TABLES.get(domain, ())
+    if domain == "request" and REQUEST_FACTS_V2_TABLE not in tables and request_facts_v2_dual_write_enabled():
+        return (*tables, REQUEST_FACTS_V2_TABLE)
     if (
         domain == "request_aggregate"
         and REQUEST_AGGREGATES_V2_TABLE not in tables
@@ -200,6 +204,8 @@ _BATCH_DERIVED_TABLES: Mapping[str, tuple[str, ...]] = {
 
 def _batch_derived_tables(table: str) -> tuple[str, ...]:
     targets = _BATCH_DERIVED_TABLES.get(table, ())
+    if table == "request_facts" and request_facts_v2_dual_write_enabled():
+        return (*targets, REQUEST_FACTS_V2_TABLE)
     if table == "request_aggregates" and agg_v2_dual_write_enabled():
         return (*targets, REQUEST_AGGREGATES_V2_TABLE)
     if table == "performance_minute_dimensions" and perf_dims_v2_dual_write_enabled():

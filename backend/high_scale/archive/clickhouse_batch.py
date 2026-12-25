@@ -34,6 +34,15 @@ from backend.core.clickhouse.constants import (
     PROMOTED_CF_COLUMNS,
     PROMOTED_CF_KEYS,
     PUBLICATION_HEARTBEAT_S,
+    REQUEST_FACTS_V2_TABLE,
+    request_facts_v2_dual_write_enabled,
+)
+from backend.core.clickhouse.rowbinary import (
+    _parse_ch_bool,
+    _parse_ch_f64_or_null,
+    _parse_ch_i64_or_null,
+    _parse_ch_ipv6_or_null,
+    _parse_ch_uint_or_null,
 )
 
 logger = structlog.get_logger("backend.high_scale.archive")
@@ -43,6 +52,18 @@ from backend.high_scale._common import _parse_iso_utc_cached, recover_request_ti
 from backend.high_scale._common import finite_float as _finite
 from backend.high_scale.archive.manifests import PublicationResult, build_cmcd_projection_key
 from backend.high_scale.capture import WAF_RULE_FIELDS, capture_masks, covers, insight_capture_mask
+from backend.high_scale.request_facts_v2_migration import (
+    _CF_BOOL_DEFAULT_ZERO,
+    _CF_NULLABLE_BOOL,
+    _CF_NULLABLE_FLOAT64,
+    _CF_NULLABLE_INT64,
+    _CF_NULLABLE_UINT8,
+    _CF_NULLABLE_UINT16,
+    _CF_NULLABLE_UINT32,
+    _CF_NULLABLE_UINT64,
+    _CF_UINT32_DEFAULT_ZERO,
+    REQUEST_FACTS_V2_COLUMNS,
+)
 
 _MV_QUERY_FILES: dict[str, str] = {
     "request_insight_hourly_v2_mv": "request_schema.sql",
@@ -53,6 +74,7 @@ _MV_QUERY_FILES: dict[str, str] = {
 _SCHEMA_FILES = [
     "publication_schema.sql",
     "request_schema.sql",
+    "request_facts_v2_schema.sql",
     "rum_schema.sql",
     "cmcd_schema.sql",
     "rum_aggregate_schema.sql",
@@ -416,7 +438,7 @@ def _insert_chunk_limits(
     batch_row_bytes_estimate: float | None = None,
 ) -> tuple[int, int | None]:
     chunk_rows = max(1, int(os.getenv("HIGH_SCALE_INSERT_CHUNK_ROWS", "15000")))
-    if table != "request_facts":
+    if table not in {"request_facts", "request_facts_v2"}:
         return chunk_rows, None
     max_chunk_bytes = max(
         1,
@@ -524,6 +546,147 @@ def _split_request_facts_rowbinary(
     return (raw_rb[:pos], mid), (raw_rb[pos:], row_count - mid)
 
 
+def _split_request_facts_v2_rowbinary(
+    raw_rb: bytes, row_count: int, promoted_v2_types: Sequence[int]
+) -> tuple[tuple[bytes, int], tuple[bytes, int]]:
+    """Split an uncompressed ``request_facts_v2`` RowBinary buffer cleanly at ``row_count // 2``."""
+    mid = row_count // 2
+    pos = 0
+    for _ in range(mid):
+        pos = _skip_rb_str(raw_rb, pos)  # service_id
+        pos += 16 + 8 + 8  # event_id, event_timestamp, ingest_timestamp
+        pos = _skip_rb_str(raw_rb, pos)  # source_object_key
+        pos = _skip_rb_str(raw_rb, pos)  # source_object_version
+        pos += 8  # line_ordinal
+        pos = _skip_rb_str(raw_rb, pos)  # transform_version
+        pos += 16  # batch_id
+        pos = _skip_rb_str(raw_rb, pos)  # country
+        pos += 1 if raw_rb[pos] else 17  # client_ip Nullable(IPv6)
+        pos = _skip_rb_str(raw_rb, pos)  # url
+        pos = _skip_rb_map(raw_rb, pos)  # custom_fields
+        pos = _skip_rb_map(raw_rb, pos)  # cmcd
+        pos += 4  # capture_v1
+        for v2_type in promoted_v2_types:
+            if v2_type == 0:
+                continue
+            if v2_type == 1:
+                pos = _skip_rb_str(raw_rb, pos)
+            elif v2_type == 2:
+                pos += 4
+            elif v2_type == 3:
+                pos += 1
+            elif v2_type in (4, 9):
+                pos += 1 if raw_rb[pos] else 2
+            elif v2_type == 5:
+                pos += 1 if raw_rb[pos] else 3
+            elif v2_type == 6:
+                pos += 1 if raw_rb[pos] else 5
+            elif v2_type in (7, 8, 10):
+                pos += 1 if raw_rb[pos] else 9
+            else:
+                raise ValueError(f"unknown request_facts_v2 column type code: {v2_type}")
+    return (raw_rb[:pos], mid), (raw_rb[pos:], row_count - mid)
+
+
+_V2_U32_DEFAULT_ZERO = frozenset(_CF_UINT32_DEFAULT_ZERO)
+_V2_BOOL_DEFAULT_ZERO = frozenset(_CF_BOOL_DEFAULT_ZERO)
+_V2_NULLABLE_U8 = frozenset(_CF_NULLABLE_UINT8)
+_V2_NULLABLE_U16 = frozenset(_CF_NULLABLE_UINT16)
+_V2_NULLABLE_U32 = frozenset(_CF_NULLABLE_UINT32)
+_V2_NULLABLE_U64 = frozenset(_CF_NULLABLE_UINT64)
+_V2_NULLABLE_I64 = frozenset(_CF_NULLABLE_INT64)
+_V2_NULLABLE_BOOL = frozenset(_CF_NULLABLE_BOOL)
+_V2_NULLABLE_F64 = frozenset(_CF_NULLABLE_FLOAT64)
+_V2_CF_COLUMNS = REQUEST_FACTS_V2_COLUMNS[15:]
+
+
+def _convert_v2_cf_value(col: str, raw: str) -> Any:
+    if col in _V2_U32_DEFAULT_ZERO:
+        val = _parse_ch_uint_or_null(raw, 0xFFFFFFFF)
+        return 0 if val is None else val
+    if col in _V2_BOOL_DEFAULT_ZERO:
+        val = _parse_ch_bool(raw)
+        return 0 if val is None else val
+    if col in _V2_NULLABLE_U8:
+        return _parse_ch_uint_or_null(raw, 0xFF)
+    if col in _V2_NULLABLE_U16:
+        return _parse_ch_uint_or_null(raw, 0xFFFF)
+    if col in _V2_NULLABLE_U32:
+        return _parse_ch_uint_or_null(raw, 0xFFFFFFFF)
+    if col in _V2_NULLABLE_U64:
+        return _parse_ch_uint_or_null(raw, 0xFFFFFFFFFFFFFFFF)
+    if col in _V2_NULLABLE_I64:
+        return _parse_ch_i64_or_null(raw)
+    if col in _V2_NULLABLE_BOOL:
+        return _parse_ch_bool(raw)
+    if col in _V2_NULLABLE_F64:
+        return _parse_ch_f64_or_null(raw)
+    return raw
+
+
+def _v1_request_rows_to_v2(v1_columns: Sequence[str], v1_rows: Sequence[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+    """Convert mapped ``request_facts`` tuples to typed ``request_facts_v2`` tuples."""
+    col_idx = {name: i for i, name in enumerate(v1_columns)}
+    i_svc = col_idx["service_id"]
+    i_eid = col_idx["event_id"]
+    i_ets = col_idx["event_timestamp"]
+    i_its = col_idx["ingest_timestamp"]
+    i_key = col_idx["source_object_key"]
+    i_ver = col_idx["source_object_version"]
+    i_ord = col_idx["line_ordinal"]
+    i_xf = col_idx["transform_version"]
+    i_bid = col_idx["batch_id"]
+    i_cap = col_idx["capture_v1"]
+    i_ctry = col_idx["country"]
+    i_ip = col_idx["client_ip"]
+    i_url = col_idx["url"]
+    i_cf = col_idx["custom_fields"]
+    i_cmcd = col_idx["cmcd"]
+    i_ts_ms = col_idx.get("_cf_ts_ms")
+    cf_plan = tuple((col, col_idx.get(col), col.removeprefix("_cf_")) for col in _V2_CF_COLUMNS)
+
+    out: list[tuple[Any, ...]] = []
+    for row in v1_rows:
+        cf_map = row[i_cf]
+        cf_v2 = dict(sorted(cf_map.items())) if len(cf_map) > 1 else cf_map
+        cmcd_map = row[i_cmcd]
+        cmcd_v2 = dict(sorted(cmcd_map.items())) if len(cmcd_map) > 1 else cmcd_map
+        event_ts = row[i_ets]
+        if isinstance(event_ts, datetime) and event_ts.microsecond == 0:
+            ts_ms_raw = row[i_ts_ms] if i_ts_ms is not None else ""
+            if not ts_ms_raw:
+                ts_ms_raw = cf_map.get("ts_ms", "")
+            parsed_ms = _parse_ch_i64_or_null(str(ts_ms_raw)) if ts_ms_raw else None
+            if parsed_ms is not None:
+                event_ts = recover_request_timestamp(event_ts, parsed_ms)
+        client_ip_raw = row[i_ip]
+        client_ip_v2 = _parse_ch_ipv6_or_null(client_ip_raw) if isinstance(client_ip_raw, str) else None
+        out.append(
+            (
+                row[i_svc],
+                row[i_eid],
+                event_ts,
+                row[i_its],
+                row[i_key],
+                row[i_ver],
+                row[i_ord],
+                row[i_xf],
+                row[i_bid],
+                row[i_ctry],
+                client_ip_v2,
+                row[i_url],
+                cf_v2,
+                cmcd_v2,
+                row[i_cap],
+                *(
+                    _convert_v2_cf_value(col, str(row[idx] if idx is not None else cf_map.get(raw_key, "")))
+                    for col, idx, raw_key in cf_plan
+                ),
+            )
+        )
+    return out
+
+
 def _decompress_zstd_chunk(payload: bytes) -> bytes:
     content_size = _zstd_content_size(payload)
     dctx = zstd.ZstdDecompressor()
@@ -587,6 +750,8 @@ class BaseClickHouseBatchAdapter:
         native_rb_encoder: Callable[[Sequence[dict[str, Any]]], tuple[bytes, datetime, datetime] | None] | None = None,
         pre_encoded: PreEncodedRequestFacts | None = None,
         secondary_tables: Sequence[str] = (),
+        v2_columns: Sequence[str] | None = None,
+        v2_mapped_rows: Sequence[tuple[Any, ...]] | None = None,
     ) -> InsertReceipt:
         expected = pre_encoded.row_count if pre_encoded is not None else len(batch.rows)
         batch_digest = pre_encoded.digest if pre_encoded is not None else batch.digest
@@ -623,6 +788,8 @@ class BaseClickHouseBatchAdapter:
             native_rb_encoder=native_rb_encoder,
             pre_encoded=pre_encoded,
             secondary_tables=secondary_tables,
+            v2_columns=v2_columns,
+            v2_mapped_rows=v2_mapped_rows,
         )
         self._run_before_visible(batch, table, batch_uuid)
         self._insert_publication(
@@ -650,6 +817,8 @@ class BaseClickHouseBatchAdapter:
         native_rb_encoder: Callable[[Sequence[dict[str, Any]]], tuple[bytes, datetime, datetime] | None] | None = None,
         pre_encoded: PreEncodedRequestFacts | None = None,
         secondary_tables: Sequence[str] = (),
+        v2_columns: Sequence[str] | None = None,
+        v2_mapped_rows: Sequence[tuple[Any, ...]] | None = None,
     ) -> tuple[int, int, int]:
         def _ensure_mapped() -> Sequence[tuple[Any, ...]]:
             nonlocal mapped_rows
@@ -982,7 +1151,163 @@ class BaseClickHouseBatchAdapter:
                 version=version,
                 last_publication_at=last_publication_at,
             )
+        if v2_columns is not None and table == "request_facts":
+            v2_bounds: tuple[datetime, datetime] | None = None
+            if pre_encoded is not None:
+                v2_bounds = (pre_encoded.min_ts, pre_encoded.max_ts + timedelta(milliseconds=999))
+            elif v2_mapped_rows and "event_timestamp" in v2_columns:
+                ti = v2_columns.index("event_timestamp")
+                ts_vals = [r[ti] for r in v2_mapped_rows if isinstance(r[ti], datetime)]
+                if ts_vals:
+                    v2_bounds = (min(ts_vals), max(ts_vals))
+            version, last_publication_at = self._sync_request_facts_v2(
+                columns=list(v2_columns),
+                batch=batch,
+                batch_uuid=batch_uuid,
+                expected=expected,
+                existing=existing,
+                version=version,
+                last_publication_at=last_publication_at,
+                batch_digest=batch_digest,
+                pre_encoded_chunks=pre_encoded.rb_zstd_chunks_v2 if pre_encoded is not None else None,
+                mapped_rows=v2_mapped_rows,
+                ts_bounds=v2_bounds,
+            )
         return version, expected, 0
+
+    def _sync_request_facts_v2(
+        self,
+        *,
+        columns: list[str],
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        expected: int,
+        existing: dict[str, Any] | None,
+        version: int,
+        last_publication_at: float | None,
+        batch_digest: str | None,
+        pre_encoded_chunks: Sequence[tuple[bytes, int]] | None,
+        mapped_rows: Sequence[tuple[Any, ...]] | None,
+        ts_bounds: tuple[datetime, datetime] | None,
+    ) -> tuple[int, float | None]:
+        v2_existing = (
+            0
+            if existing is None
+            else self._count_rows(
+                REQUEST_FACTS_V2_TABLE,
+                batch,
+                batch_uuid,
+                columns=columns,
+                ts_bounds=ts_bounds,
+            )
+        )
+        if v2_existing == expected:
+            return version, last_publication_at
+        if v2_existing != 0:
+            self._client.delete_batch_rows(REQUEST_FACTS_V2_TABLE, batch_uuid)
+            raise PartialInsert(v2_existing)
+
+        def _maybe_heartbeat() -> None:
+            nonlocal version, last_publication_at
+            if last_publication_at is None or _monotonic() - last_publication_at > PUBLICATION_HEARTBEAT_S:
+                version += 1
+                last_publication_at = _monotonic()
+                self._insert_publication(
+                    batch,
+                    batch_uuid,
+                    version=version,
+                    state="pending",
+                    visible_rows=0,
+                    batch_digest=batch_digest,
+                    expected_rows=expected,
+                )
+
+        if pre_encoded_chunks is not None:
+            insert_rb = getattr(self._client, "insert_rowbinary", None)
+            if not callable(insert_rb):
+                raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded v2 batches")
+            from backend.high_scale._native import PROMOTED_V2_TYPES
+
+            pending_pre: list[tuple[bytes, int]] = list(reversed(pre_encoded_chunks))
+            compressor = zstd.ZstdCompressor(level=1)
+            can_verify_by_summary = existing is None
+            verified_written_rows = 0
+            inserted_any = False
+            try:
+                while pending_pre:
+                    rb_zstd, chunk_rows = pending_pre.pop()
+                    _maybe_heartbeat()
+                    try:
+                        written = insert_rb(
+                            REQUEST_FACTS_V2_TABLE,
+                            columns,
+                            rb_zstd,
+                            chunk_rows,
+                            batch_ids={batch_uuid},
+                            compressed=True,
+                        )
+                    except Exception as exc:
+                        can_verify_by_summary = False
+                        if _is_memory_limit_error(exc) and chunk_rows > 1:
+                            raw_rb = _decompress_zstd_chunk(rb_zstd)
+                            (left_rb, left_n), (right_rb, right_n) = _split_request_facts_v2_rowbinary(
+                                raw_rb, chunk_rows, PROMOTED_V2_TYPES
+                            )
+                            logger.warning(
+                                "clickhouse.insert_chunk_split_oom",
+                                table=REQUEST_FACTS_V2_TABLE,
+                                batch_id=batch.batch_id,
+                                rows=chunk_rows,
+                                split_to=left_n,
+                            )
+                            pending_pre.append((compressor.compress(right_rb), right_n))
+                            pending_pre.append((compressor.compress(left_rb), left_n))
+                            continue
+                        raise
+                    if _written_rows_match(written, chunk_rows):
+                        verified_written_rows += written
+                    else:
+                        can_verify_by_summary = False
+                    inserted_any = True
+            except Exception:
+                if inserted_any:
+                    try:
+                        self._client.delete_batch_rows(REQUEST_FACTS_V2_TABLE, batch_uuid)
+                    except Exception:
+                        logger.debug("cleanup after request_facts_v2 insert failure failed", exc_info=True)
+                raise
+            v2_summary_verified = can_verify_by_summary and verified_written_rows == expected
+        else:
+            if mapped_rows is None:
+                raise ValueError("request_facts_v2 rows are required when dual-write is enabled")
+            effective_rows, _ = _insert_chunk_limits(REQUEST_FACTS_V2_TABLE)
+            version, last_publication_at, v2_summary_verified = self._insert_mapped_chunks(
+                target_table=REQUEST_FACTS_V2_TABLE,
+                cleanup_table=REQUEST_FACTS_V2_TABLE,
+                columns=columns,
+                mapped_rows=mapped_rows,
+                batch=batch,
+                batch_uuid=batch_uuid,
+                effective_rows=effective_rows,
+                version=version,
+                last_publication_at=last_publication_at,
+            )
+
+        v2_verified = (
+            expected
+            if existing is None and v2_summary_verified
+            else self._count_rows(
+                REQUEST_FACTS_V2_TABLE,
+                batch,
+                batch_uuid,
+                columns=columns,
+                ts_bounds=ts_bounds,
+            )
+        )
+        if v2_verified != expected:
+            self._client.delete_batch_rows(REQUEST_FACTS_V2_TABLE, batch_uuid)
+            raise PartialInsert(v2_verified)
+        return version, last_publication_at
 
     def insert(self, batch: HighScaleBatch) -> InsertReceipt:
         raise NotImplementedError
@@ -1628,6 +1953,7 @@ class PreEncodedRequestFacts:
     row_count: int
     min_ts: datetime
     max_ts: datetime
+    rb_zstd_chunks_v2: tuple[tuple[bytes, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1670,6 +1996,42 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         super().__init__(client)
         self._direct_cf_lock = threading.Lock()
         self._direct_cf_state: tuple[float, bool] | None = None
+        self._request_facts_v2_lock = threading.Lock()
+        self._request_facts_v2_state: tuple[float, bool] | None = None
+
+    def _request_facts_v2_ready(self) -> bool:
+        with self._request_facts_v2_lock:
+            if self._request_facts_v2_state is not None:
+                checked_at, ready = self._request_facts_v2_state
+                if ready or (_monotonic() - checked_at) < 30.0:
+                    return ready
+        execute = getattr(self._client, "execute", None)
+        if execute is None:
+            return False
+        ready = False
+        try:
+            rows = (
+                execute(
+                    "SELECT name FROM system.columns WHERE database = currentDatabase() AND table = 'request_facts_v2'"
+                )
+                or []
+            )
+            present = {str(r["name"]) for r in rows if isinstance(r, Mapping) and r.get("name")}
+            ready = all(col in present for col in REQUEST_FACTS_V2_COLUMNS)
+        except Exception:
+            ready = False
+        with self._request_facts_v2_lock:
+            self._request_facts_v2_state = (_monotonic(), ready)
+        return ready
+
+    def supports_request_facts_v2_dual_write(self) -> bool:
+        if not request_facts_v2_dual_write_enabled():
+            return False
+        if not self._request_facts_v2_ready():
+            raise RuntimeError(
+                "HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE is enabled but request_facts_v2 table is absent or incomplete"
+            )
+        return True
 
     def _direct_cf_columns_ready(self) -> bool:
         with self._direct_cf_lock:
@@ -1749,6 +2111,19 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
             if not callable(getattr(self._client, "insert_rowbinary", None)):
                 raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded batches")
             columns = [*_DOMAIN_COLUMNS["request"], *PROMOTED_CF_COLUMNS]
+            v2_cols: list[str] | None = None
+            if request_facts_v2_dual_write_enabled():
+                if not self._request_facts_v2_ready():
+                    raise RuntimeError(
+                        "HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE is enabled but request_facts_v2 table is absent or incomplete"
+                    )
+                if (
+                    not pre_encoded.rb_zstd_chunks_v2
+                    or any(n <= 0 for _, n in pre_encoded.rb_zstd_chunks_v2)
+                    or sum(n for _, n in pre_encoded.rb_zstd_chunks_v2) != pre_encoded.row_count
+                ):
+                    raise ValueError("pre-encoded request_facts_v2 payload is missing or invalid")
+                v2_cols = list(REQUEST_FACTS_V2_COLUMNS)
             return self._publish_table_rows(
                 table=table,
                 columns=columns,
@@ -1756,6 +2131,7 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
                 batch=batch,
                 batch_uuid=batch_uuid,
                 pre_encoded=pre_encoded,
+                v2_columns=v2_cols,
             )
         if not batch.rows:
             raise ValueError("high-scale batch must contain at least one row")
@@ -1763,7 +2139,12 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         columns = (
             [*_DOMAIN_COLUMNS["request"], *PROMOTED_CF_COLUMNS] if direct_cf else list(_DOMAIN_COLUMNS[batch.domain])
         )
-        if direct_cf and callable(getattr(self._client, "insert_rowbinary", None)):
+        v2_dual_write = batch.domain == "request" and request_facts_v2_dual_write_enabled()
+        if v2_dual_write and not self._request_facts_v2_ready():
+            raise RuntimeError(
+                "HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE is enabled but request_facts_v2 table is absent or incomplete"
+            )
+        if not v2_dual_write and direct_cf and callable(getattr(self._client, "insert_rowbinary", None)):
             from backend.high_scale._native import encode_request_facts_rb_zstd, native_available
 
             if native_available() and os.getenv("CLICKHOUSE_INSERT_FORMAT", "auto").strip().lower() != "json":
@@ -1781,12 +2162,17 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
                             batch.service_id, batch_uuid, chunk
                         ),
                     )
+        mapped_rows = _rows_for_domain(batch, batch_uuid, direct_cf=direct_cf)
+        v2_columns: list[str] | None = list(REQUEST_FACTS_V2_COLUMNS) if v2_dual_write else None
+        v2_mapped_rows = _v1_request_rows_to_v2(columns, mapped_rows) if v2_dual_write else None
         return self._publish_table_rows(
             table=table,
             columns=columns,
-            mapped_rows=_rows_for_domain(batch, batch_uuid, direct_cf=direct_cf),
+            mapped_rows=mapped_rows,
             batch=batch,
             batch_uuid=batch_uuid,
+            v2_columns=v2_columns,
+            v2_mapped_rows=v2_mapped_rows,
         )
 
 
@@ -2082,6 +2468,9 @@ class ClickHousePublication:
 
     def supports_pre_encoded_request_facts(self) -> bool:
         return isinstance(self._client, ClickHouseBatchAdapter) and self._client.supports_pre_encoded_request_facts()
+
+    def supports_request_facts_v2_dual_write(self) -> bool:
+        return isinstance(self._client, ClickHouseBatchAdapter) and self._client.supports_request_facts_v2_dual_write()
 
     def publish(
         self,

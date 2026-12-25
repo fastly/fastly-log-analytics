@@ -2259,6 +2259,61 @@ def test_domain_tables_and_stale_batch_probe_include_perf_dims_v2_when_flag_enab
 
 
 @pytest.mark.no_postgres
+def test_domain_tables_and_derived_cleanup_include_request_facts_v2_when_flag_enabled(settings, monkeypatch) -> None:
+    bid = "123e4567-e89b-12d3-a456-426614174000"
+    seen: list[str] = []
+    v2_present = False
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        sql = req.url.params.get("query") or query_form(req)["query"][0]
+        if "SELECT 1 AS found FROM `request_facts_v2`" in sql:
+            seen.append("probe:request_facts_v2")
+            return httpx.Response(200, json={"data": [{"found": 1}] if v2_present else []})
+        if "SELECT 1 AS found FROM `" in sql:
+            return httpx.Response(200, json={"data": []})
+        if "DELETE WHERE" in sql:
+            seen.append(f"delete:{sql.split('`')[1]}")
+            return httpx.Response(200, content=b"")
+        return httpx.Response(200, content=b"")
+
+    client = ch.ClickHouseClient(settings, transport=httpx.MockTransport(_handler))
+    try:
+        monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+        assert ch.request_facts_v2_dual_write_enabled() is False
+        assert ch._domain_tables("request") == ("request_facts",)
+        assert "request_facts_v2" not in ch._batch_derived_tables("request_facts")
+        client.delete_derived_batch_rows("request_facts", bid, service_id="svc-1")
+        assert seen == []
+
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "1")
+        assert ch.request_facts_v2_dual_write_enabled() is True
+        assert ch._domain_tables("request") == ("request_facts", "request_facts_v2")
+        assert ch._batch_derived_tables("request_facts")[-1] == "request_facts_v2"
+
+        client.delete_derived_batch_rows("request_facts", bid, service_id="svc-1")
+        assert seen == ["probe:request_facts_v2"]
+
+        seen.clear()
+        v2_present = True
+        client.delete_derived_batch_rows("request_facts", bid, service_id="svc-1")
+        assert seen == ["probe:request_facts_v2", "delete:request_facts_v2"]
+
+        seen.clear()
+        client.delete_batch_rows("request_facts", bid)
+        assert seen == [
+            "delete:request_facts",
+            "delete:request_insight_hourly_v2",
+            "delete:request_insight_hourly_v2_repair",
+            "delete:request_insight_hourly_v2_repair_marker",
+            "delete:slo_burn_5m",
+            "delete:slo_burn_hourly",
+            "delete:request_facts_v2",
+        ]
+    finally:
+        client.close()
+
+
+@pytest.mark.no_postgres
 def test_performance_minute_dimensions_v2_dual_write_delete_and_derived_cleanup(settings, monkeypatch) -> None:
     bid = "123e4567-e89b-12d3-a456-426614174000"
     seen: list[str] = []

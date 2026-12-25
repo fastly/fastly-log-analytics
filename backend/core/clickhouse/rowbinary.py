@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
+import re
 import struct
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -16,6 +18,7 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _PUB_STATE = {"pending": 1, "visible": 2}
 _ASSET_KIND = {"large": 1, "low_ttl": 2}
 _PACK_B = struct.Struct("<B").pack
+_PACK_H = struct.Struct("<H").pack
 _PACK_b = struct.Struct("<b").pack
 _PACK_i = struct.Struct("<i").pack
 _PACK_I = struct.Struct("<I").pack
@@ -96,6 +99,12 @@ def _enc_u8(out: bytearray, value: Any) -> None:
     out.extend(_PACK_B(value))
 
 
+def _enc_u16(out: bytearray, value: Any) -> None:
+    if isinstance(value, bool) or not isinstance(value, _INT_TYPE) or value < 0 or value > 0xFFFF:
+        raise ValueError("expected UInt16")
+    out.extend(_PACK_H(value))
+
+
 def _enc_u32(out: bytearray, value: Any) -> None:
     if isinstance(value, bool) or not isinstance(value, _INT_TYPE) or value < 0 or value > 0xFFFFFFFF:
         raise ValueError("expected UInt32")
@@ -119,6 +128,17 @@ def _enc_u64(out: bytearray, value: Any) -> None:
     if isinstance(value, bool) or not isinstance(value, _INT_TYPE) or value < 0 or value > 0xFFFFFFFFFFFFFFFF:
         raise ValueError("expected UInt64")
     out.extend(_PACK_Q(value))
+
+
+def _enc_i64(out: bytearray, value: Any) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, _INT_TYPE)
+        or value < -0x8000000000000000
+        or value > 0x7FFFFFFFFFFFFFFF
+    ):
+        raise ValueError("expected Int64")
+    out.extend(_PACK_q(value))
 
 
 def _enc_f64(out: bytearray, value: Any) -> None:
@@ -145,12 +165,135 @@ def _enc_nullable_f64(out: bytearray, value: Any) -> None:
     _enc_f64(out, value)
 
 
+_IPV4_MAPPED_PREFIX = b"\x00" * 10 + b"\xff\xff"
+_CH_UINT_RE = re.compile(r"\+?[0-9]+")
+_CH_INT_RE = re.compile(r"[+-]?[0-9]+")
+
+
+def _parse_ch_ipv6_or_null(value: str) -> bytes | None:
+    """Match ClickHouse ``toIPv6OrNull`` bytes, normalizing IPv4 to ``::ffff:a.b.c.d``."""
+    if not value or not value.isascii() or value[0].isspace() or value[-1].isspace():
+        return None
+    try:
+        return _IPV4_MAPPED_PREFIX + ipaddress.IPv4Address(value).packed
+    except ipaddress.AddressValueError:
+        pass
+    try:
+        return ipaddress.IPv6Address(value).packed
+    except ipaddress.AddressValueError:
+        pass
+    if len(value) > 7 and value[:7].lower() == "::ffff:":
+        parts = value[7:].split(".")
+        if len(parts) == 4 and all(p.isdigit() and len(p) <= 3 and int(p) <= 255 for p in parts):
+            return _IPV4_MAPPED_PREFIX + bytes(int(p) for p in parts)
+    return None
+
+
+def _parse_ch_uint_or_null(value: str, max_value: int) -> int | None:
+    if not value or not value.isascii() or _CH_UINT_RE.fullmatch(value) is None:
+        return None
+    parsed = int(value)
+    return parsed if 0 <= parsed <= max_value else None
+
+
+def _parse_ch_i64_or_null(value: str) -> int | None:
+    if not value or not value.isascii() or _CH_INT_RE.fullmatch(value) is None:
+        return None
+    parsed = int(value)
+    return parsed if -0x8000000000000000 <= parsed <= 0x7FFFFFFFFFFFFFFF else None
+
+
+def _parse_ch_f64_or_null(value: str) -> float | None:
+    if not value or not value.isascii() or value[0].isspace() or value[-1].isspace():
+        return None
+    if "_" in value or "x" in value.lower():
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def _parse_ch_bool(value: str) -> int | None:
+    low = value.lower()
+    if low in {"true", "1", "t", "yes"}:
+        return 1
+    if low in {"false", "0", "f", "no"}:
+        return 0
+    return None
+
+
+def _enc_nullable_u8(out: bytearray, value: Any) -> None:
+    if value is None:
+        out.append(1)
+        return
+    out.append(0)
+    _enc_u8(out, value)
+
+
+def _enc_nullable_u16(out: bytearray, value: Any) -> None:
+    if value is None:
+        out.append(1)
+        return
+    out.append(0)
+    _enc_u16(out, value)
+
+
 def _enc_nullable_u32(out: bytearray, value: Any) -> None:
     if value is None:
         out.append(1)
         return
     out.append(0)
     _enc_u32(out, value)
+
+
+def _enc_nullable_u64(out: bytearray, value: Any) -> None:
+    if value is None:
+        out.append(1)
+        return
+    out.append(0)
+    _enc_u64(out, value)
+
+
+def _enc_nullable_i64(out: bytearray, value: Any) -> None:
+    if value is None:
+        out.append(1)
+        return
+    out.append(0)
+    _enc_i64(out, value)
+
+
+def _enc_nullable_f64_ch(out: bytearray, value: Any) -> None:
+    if value is None:
+        out.append(1)
+        return
+    if isinstance(value, bool) or not isinstance(value, (_INT_TYPE, _FLOAT_TYPE)):
+        raise ValueError("expected Float64")
+    out.append(0)
+    out.extend(_PACK_d(float(value)))
+
+
+def _enc_nullable_ipv6(out: bytearray, value: Any) -> None:
+    if value is None:
+        out.append(1)
+        return
+    if isinstance(value, (bytes, bytearray)):
+        if len(value) != 16:
+            raise ValueError("expected 16-byte IPv6 value")
+        raw = bytes(value)
+    elif isinstance(value, ipaddress.IPv6Address):
+        raw = value.packed
+    elif isinstance(value, ipaddress.IPv4Address):
+        raw = _IPV4_MAPPED_PREFIX + value.packed
+    elif isinstance(value, str):
+        parsed = _parse_ch_ipv6_or_null(value)
+        if parsed is None:
+            raise ValueError("invalid IPv6 string")
+        raw = parsed
+    else:
+        raise ValueError("expected IPv6 value")
+    out.append(0)
+    out.extend(raw)
 
 
 def _enc_arr_f64(out: bytearray, value: Any) -> None:
@@ -214,6 +357,62 @@ _REQUEST_FACTS_TYPES: dict[str, _Encoder] = {
     "cmcd": _enc_map_str_str,
     **dict.fromkeys(PROMOTED_CF_COLUMNS, _enc_str),
 }
+
+_REQUEST_FACTS_V2_TYPES: dict[str, _Encoder] | None = None
+
+
+def _get_table_spec(table: str) -> dict[str, _Encoder] | None:
+    global _REQUEST_FACTS_V2_TYPES
+    if table == "request_facts_v2":
+        if _REQUEST_FACTS_V2_TYPES is None:
+            # Import lazily so backend.core.clickhouse finishes initializing before backend.high_scale loads.
+            from backend.high_scale.request_facts_v2_migration import (
+                _CF_BOOL_DEFAULT_ZERO,
+                _CF_KEEP_LC,
+                _CF_KEEP_STRING,
+                _CF_LC_TO_STRING,
+                _CF_NULLABLE_BOOL,
+                _CF_NULLABLE_FLOAT64,
+                _CF_NULLABLE_INT64,
+                _CF_NULLABLE_UINT8,
+                _CF_NULLABLE_UINT16,
+                _CF_NULLABLE_UINT32,
+                _CF_NULLABLE_UINT64,
+                _CF_UINT32_DEFAULT_ZERO,
+            )
+
+            _REQUEST_FACTS_V2_TYPES = {
+                "service_id": _enc_str,
+                "event_id": _enc_uuid,
+                "event_timestamp": _enc_dt64_ms,
+                "ingest_timestamp": _enc_dt64_ms,
+                "source_object_key": _enc_str,
+                "source_object_version": _enc_str,
+                "line_ordinal": _enc_u64,
+                "transform_version": _enc_str,
+                "batch_id": _enc_uuid,
+                "country": _enc_str,
+                "client_ip": _enc_nullable_ipv6,
+                "url": _enc_str,
+                "custom_fields": _enc_map_str_str,
+                "cmcd": _enc_map_str_str,
+                "capture_v1": _enc_u32,
+                **dict.fromkeys(_CF_LC_TO_STRING, _enc_str),
+                **dict.fromkeys(_CF_KEEP_STRING, _enc_str),
+                **dict.fromkeys(_CF_KEEP_LC, _enc_str),
+                **dict.fromkeys(_CF_UINT32_DEFAULT_ZERO, _enc_u32),
+                **dict.fromkeys(_CF_BOOL_DEFAULT_ZERO, _enc_u8),
+                **dict.fromkeys(_CF_NULLABLE_UINT8, _enc_nullable_u8),
+                **dict.fromkeys(_CF_NULLABLE_UINT16, _enc_nullable_u16),
+                **dict.fromkeys(_CF_NULLABLE_UINT32, _enc_nullable_u32),
+                **dict.fromkeys(_CF_NULLABLE_UINT64, _enc_nullable_u64),
+                **dict.fromkeys(_CF_NULLABLE_INT64, _enc_nullable_i64),
+                **dict.fromkeys(_CF_NULLABLE_BOOL, _enc_nullable_u8),
+                **dict.fromkeys(_CF_NULLABLE_FLOAT64, _enc_nullable_f64_ch),
+            }
+        return _REQUEST_FACTS_V2_TYPES
+    return _TABLE_ENCODERS.get(table)
+
 
 _REQUEST_AGGREGATES_TYPES: dict[str, _Encoder] = {
     "service_id": _enc_str,
@@ -428,13 +627,13 @@ _TABLE_ENCODERS: dict[str, dict[str, _Encoder]] = {
 
 
 def can_encode_rowbinary(table: str, columns: Sequence[str]) -> bool:
-    spec = _TABLE_ENCODERS.get(table)
+    spec = _get_table_spec(table)
     return spec is not None and all(c in spec for c in columns)
 
 
 def encode_rowbinary(table: str, columns: Sequence[str], rows: Sequence[tuple[Any, ...]]) -> bytes:
     """Encode ``rows`` for ``table`` into ClickHouse RowBinary wire format."""
-    spec = _TABLE_ENCODERS.get(table)
+    spec = _get_table_spec(table)
     if spec is None:
         raise ValueError(f"no RowBinary encoder for table {table}")
     encoders = tuple(spec[c] for c in columns)

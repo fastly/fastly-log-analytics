@@ -64,6 +64,15 @@ CLICKHOUSE_FACT_COLUMNS = (
 # logged and every request has a cache state, so an hour with any row of a batch has one of these: written first,
 # deleted last.
 ROLLUP_HOUR_DIMENSIONS = ("cache", "status")
+REQUEST_FACTS_TABLE = "request_facts"
+REQUEST_FACTS_V2_TABLE = "request_facts_v2"
+
+
+def request_facts_v2_dual_write_enabled() -> bool:
+    """True when ``request`` writes, deletes, and reap checks also cover ``request_facts_v2``."""
+    return _env_flag_enabled("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE")
+
+
 REQUEST_AGGREGATES_TABLE = "request_aggregates"
 REQUEST_AGGREGATES_V2_TABLE = "request_aggregates_v2"
 
@@ -120,6 +129,7 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
     {
         "high_scale_batch_publications",
         "request_facts",
+        "request_facts_v2",
         "request_aggregates",
         "request_aggregates_v2",
         "request_aggregates_1h_v2",

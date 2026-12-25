@@ -29,6 +29,21 @@ from backend.high_scale.capture import (
     PROXY_TYPE_OBSERVED,
     WAF_RULE_FIELDS,
 )
+from backend.high_scale.request_facts_v2_migration import (
+    _CF_BOOL_DEFAULT_ZERO,
+    _CF_KEEP_LC,
+    _CF_KEEP_STRING,
+    _CF_LC_TO_STRING,
+    _CF_NULLABLE_BOOL,
+    _CF_NULLABLE_FLOAT64,
+    _CF_NULLABLE_INT64,
+    _CF_NULLABLE_UINT8,
+    _CF_NULLABLE_UINT16,
+    _CF_NULLABLE_UINT32,
+    _CF_NULLABLE_UINT64,
+    _CF_UINT32_DEFAULT_ZERO,
+    DROPPED_V1_COLUMNS,
+)
 
 logger = logging.getLogger("backend.high_scale.native")
 
@@ -68,10 +83,60 @@ _DROP_SAFE_CORE_KEYS = (
     "domain",
     "ngwaf_bot_verification_state",
 )
+V2_TYPE_DROP = 0
+V2_TYPE_STRING = 1
+V2_TYPE_UINT32_DEFAULT_ZERO = 2
+V2_TYPE_BOOL_DEFAULT_ZERO = 3
+V2_TYPE_NULLABLE_UINT8 = 4
+V2_TYPE_NULLABLE_UINT16 = 5
+V2_TYPE_NULLABLE_UINT32 = 6
+V2_TYPE_NULLABLE_UINT64 = 7
+V2_TYPE_NULLABLE_INT64 = 8
+V2_TYPE_NULLABLE_BOOL = 9
+V2_TYPE_NULLABLE_FLOAT64 = 10
+
+
+def _build_promoted_v2_types() -> tuple[int, ...]:
+    col_type: dict[str, int] = {}
+    for col in DROPPED_V1_COLUMNS:
+        if col.startswith("_cf_"):
+            col_type[col] = V2_TYPE_DROP
+    for col in (*_CF_LC_TO_STRING, *_CF_KEEP_STRING, *_CF_KEEP_LC):
+        col_type[col] = V2_TYPE_STRING
+    for col in _CF_UINT32_DEFAULT_ZERO:
+        col_type[col] = V2_TYPE_UINT32_DEFAULT_ZERO
+    for col in _CF_BOOL_DEFAULT_ZERO:
+        col_type[col] = V2_TYPE_BOOL_DEFAULT_ZERO
+    for col in _CF_NULLABLE_UINT8:
+        col_type[col] = V2_TYPE_NULLABLE_UINT8
+    for col in _CF_NULLABLE_UINT16:
+        col_type[col] = V2_TYPE_NULLABLE_UINT16
+    for col in _CF_NULLABLE_UINT32:
+        col_type[col] = V2_TYPE_NULLABLE_UINT32
+    for col in _CF_NULLABLE_UINT64:
+        col_type[col] = V2_TYPE_NULLABLE_UINT64
+    for col in _CF_NULLABLE_INT64:
+        col_type[col] = V2_TYPE_NULLABLE_INT64
+    for col in _CF_NULLABLE_BOOL:
+        col_type[col] = V2_TYPE_NULLABLE_BOOL
+    for col in _CF_NULLABLE_FLOAT64:
+        col_type[col] = V2_TYPE_NULLABLE_FLOAT64
+    result: list[int] = []
+    for key in PROMOTED_CF_KEYS:
+        col = f"_cf_{key}"
+        if col not in col_type:
+            raise ValueError(f"missing request_facts_v2 type mapping for {col}")
+        result.append(col_type[col])
+    return tuple(result)
+
+
+PROMOTED_V2_TYPES: tuple[int, ...] = _build_promoted_v2_types()
+
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _LIB_EXT = ".dylib" if sys.platform == "darwin" else ".so"
 _BASE_CONFIG_DICT: dict[str, Any] = {
     "promoted_keys": list(PROMOTED_CF_KEYS),
+    "promoted_v2_types": list(PROMOTED_V2_TYPES),
     "presence_bits": list(_PRESENCE_BITS.items()),
     "insight_bits": list(_INSIGHT_BITS.items()),
     "core_keys": list(_CORE_FACT_KEYS),
@@ -116,7 +181,7 @@ def _find_library() -> Path | None:
     return None
 
 
-_HS_FAST_ABI_VERSION = 4
+_HS_FAST_ABI_VERSION = 5
 _DEFAULT_MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 _DEFAULT_MAX_CHUNK_BYTES = 17 * 512 * 1024
 _NGWAF_CORE_AND_EXTRA_PROJECTION_KEYS = (
@@ -231,41 +296,40 @@ def _bind_abi(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(ctypes.c_size_t),
     ]
     lib.hs_fast_encode_request_facts_v3.restype = ctypes.c_int32
-    lib.hs_fast_prepare_request_object_v4.argtypes = [
+    lib.hs_fast_prepare_request_batch_v5.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
         ctypes.c_size_t,
-        ctypes.c_size_t,
         ctypes.c_char_p,
         ctypes.c_size_t,
-        ctypes.c_char_p,
         ctypes.c_size_t,
         ctypes.c_char_p,
         ctypes.c_size_t,
         ctypes.c_char_p,
         ctypes.c_size_t,
         ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_size_t),
         ctypes.POINTER(ctypes.c_void_p),
         ctypes.POINTER(ctypes.c_size_t),
         ctypes.POINTER(ctypes.c_void_p),
         ctypes.POINTER(ctypes.c_size_t),
     ]
-    lib.hs_fast_prepare_request_object_v4.restype = ctypes.c_int32
-    lib.hs_fast_prepared_free.argtypes = [ctypes.c_void_p]
-    lib.hs_fast_prepared_free.restype = None
-    lib.hs_fast_finalize_request_object_v4.argtypes = [
+    lib.hs_fast_prepare_request_batch_v5.restype = ctypes.c_int32
+    lib.hs_fast_prepared_batch_free.argtypes = [ctypes.c_void_p]
+    lib.hs_fast_prepared_batch_free.restype = None
+    lib.hs_fast_finalize_request_batch_v5.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_size_t,
         ctypes.c_char_p,
         ctypes.c_char_p,
         ctypes.c_size_t,
         ctypes.c_size_t,
+        ctypes.c_uint8,
         ctypes.POINTER(ctypes.c_void_p),
         ctypes.POINTER(ctypes.c_size_t),
     ]
-    lib.hs_fast_finalize_request_object_v4.restype = ctypes.c_int32
+    lib.hs_fast_finalize_request_batch_v5.restype = ctypes.c_int32
 
 
 def _load_library() -> tuple[ctypes.CDLL, ctypes.c_void_p] | None:
@@ -483,8 +547,24 @@ def encode_request_facts_rb_zstd(
         lib.hs_fast_free(out_ptr, out_len.value)
 
 
-class PreparedRequestObject:
-    """Owns a native ``HsFastPrepared`` handle from Phase B step 1."""
+@dataclass(frozen=True)
+class PreparedSourceInfo:
+    """Per-source metadata returned by Phase B.2 multi-source prepare."""
+
+    source_object_key: str
+    source_object_version: str
+    waf_req_ids: tuple[str, ...]
+    dead_letters: tuple[tuple[int, bytes, str], ...]
+    decoded_rows: int
+    accepted_rows: int
+    quarantined_rows: int
+    decoded_bytes: int
+    log_lines: int
+    error: str | None = None
+
+
+class PreparedRequestBatch:
+    """Owns a native ``HsFastPreparedBatch`` handle from Phase B.2 step 1."""
 
     def __init__(
         self,
@@ -492,26 +572,18 @@ class PreparedRequestObject:
         lib: ctypes.CDLL,
         handle: ctypes.c_void_p,
         ptr: ctypes.c_void_p,
+        sources: tuple[PreparedSourceInfo, ...],
         waf_req_ids: tuple[str, ...],
-        dead_letters: tuple[tuple[int, bytes, str], ...],
-        decoded_rows: int,
-        accepted_rows: int,
-        quarantined_rows: int,
-        decoded_bytes: int,
-        log_lines: int,
+        deferred_from_index: int | None,
     ) -> None:
         self._lib = lib
         self._handle = handle
-        self._prepared_free = lib.hs_fast_prepared_free
+        self._prepared_free = lib.hs_fast_prepared_batch_free
         self._ptr: ctypes.c_void_p | None = ptr
         self._lock = threading.Lock()
+        self.sources = sources
         self.waf_req_ids = waf_req_ids
-        self.dead_letters = dead_letters
-        self.decoded_rows = decoded_rows
-        self.accepted_rows = accepted_rows
-        self.quarantined_rows = quarantined_rows
-        self.decoded_bytes = decoded_bytes
-        self.log_lines = log_lines
+        self.deferred_from_index = deferred_from_index
 
     def close(self) -> None:
         with self._lock:
@@ -520,7 +592,7 @@ class PreparedRequestObject:
         if ptr is not None and ptr.value:
             self._prepared_free(ptr)
 
-    def __enter__(self) -> PreparedRequestObject:
+    def __enter__(self) -> PreparedRequestBatch:
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -531,6 +603,30 @@ class PreparedRequestObject:
         if ptr is not None and ptr.value:
             self._ptr = None
             self._prepared_free(ptr)
+
+
+class PreparedRequestObject:
+    """Single-source wrapper over ``PreparedRequestBatch``."""
+
+    def __init__(self, batch: PreparedRequestBatch) -> None:
+        src = batch.sources[0]
+        self._batch = batch
+        self.waf_req_ids = batch.waf_req_ids
+        self.dead_letters = src.dead_letters
+        self.decoded_rows = src.decoded_rows
+        self.accepted_rows = src.accepted_rows
+        self.quarantined_rows = src.quarantined_rows
+        self.decoded_bytes = src.decoded_bytes
+        self.log_lines = src.log_lines
+
+    def close(self) -> None:
+        self._batch.close()
+
+    def __enter__(self) -> PreparedRequestObject:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 @dataclass(frozen=True)
@@ -544,6 +640,8 @@ class FinalizedRequestObject:
     min_ts: datetime | None
     max_ts: datetime | None
     slim_rows: list[dict[str, Any]]
+    rb_zstd_chunks_v2: tuple[tuple[bytes, int], ...] = ()
+    chunk_uncomp_bytes_v2: tuple[int, ...] = ()
 
 
 def _take_native_bytes(lib: ctypes.CDLL, ptr: ctypes.c_void_p, length: ctypes.c_size_t) -> bytes:
@@ -555,6 +653,110 @@ def _take_native_bytes(lib: ctypes.CDLL, ptr: ctypes.c_void_p, length: ctypes.c_
         lib.hs_fast_free(ptr, length.value)
 
 
+def prepare_request_batch(
+    sources: Sequence[tuple[str, str, bytes]],
+    *,
+    service_id: str,
+    transform_version: str,
+    max_batch_decoded_bytes: int = _DEFAULT_MAX_DECOMPRESSED_BYTES,
+) -> PreparedRequestBatch | None:
+    """Run Phase B.2 multi-source step 1 in Rust over one contiguous payload buffer.
+
+    Returns ``None`` when the native library is unavailable or any row needs Python fallback.
+    Raises ``ValueError`` on fatal single-source / source-0 payload errors.
+    """
+    loaded = _load_library()
+    if loaded is None:
+        return None
+    if not sources:
+        raise ValueError("sources must be non-empty")
+    if max_batch_decoded_bytes <= 0:
+        raise ValueError("max_batch_decoded_bytes must be positive")
+    lib, handle = loaded
+    service_b = service_id.encode("utf-8")
+    xform_b = transform_version.encode("utf-8")
+
+    sources_meta: list[list[Any]] = []
+    offset = 0
+    for obj_key, obj_ver, payload in sources:
+        sources_meta.append([obj_key, obj_ver, offset, len(payload)])
+        offset += len(payload)
+    raw_concat = sources[0][2] if len(sources) == 1 else b"".join(p for _, _, p in sources)
+    sources_meta_b = _fast_to_json(sources_meta)
+
+    out_prepared = ctypes.c_void_p()
+    out_waf_ptr = ctypes.c_void_p()
+    out_waf_len = ctypes.c_size_t()
+    out_meta_ptr = ctypes.c_void_p()
+    out_meta_len = ctypes.c_size_t()
+    rc = lib.hs_fast_prepare_request_batch_v5(
+        handle,
+        raw_concat if raw_concat else None,
+        len(raw_concat),
+        sources_meta_b,
+        len(sources_meta_b),
+        max_batch_decoded_bytes,
+        service_b,
+        len(service_b),
+        xform_b,
+        len(xform_b),
+        ctypes.byref(out_prepared),
+        ctypes.byref(out_waf_ptr),
+        ctypes.byref(out_waf_len),
+        ctypes.byref(out_meta_ptr),
+        ctypes.byref(out_meta_len),
+    )
+    if rc == 3:
+        err_bytes = _take_native_bytes(lib, out_meta_ptr, out_meta_len)
+        _take_native_bytes(lib, out_waf_ptr, out_waf_len)
+        msg = "invalid source payload"
+        if err_bytes:
+            parsed_err = _fast_from_json(err_bytes)
+            if isinstance(parsed_err, dict) and isinstance(parsed_err.get("error"), str):
+                msg = parsed_err["error"]
+        raise ValueError(msg)
+    if rc != 0 or not out_prepared.value:
+        _take_native_bytes(lib, out_waf_ptr, out_waf_len)
+        _take_native_bytes(lib, out_meta_ptr, out_meta_len)
+        if out_prepared.value:
+            lib.hs_fast_prepared_batch_free(out_prepared)
+        return None
+    waf_bytes = _take_native_bytes(lib, out_waf_ptr, out_waf_len)
+    meta_bytes = _take_native_bytes(lib, out_meta_ptr, out_meta_len)
+    waf_ids = tuple(_fast_from_json(waf_bytes))
+    meta = _fast_from_json(meta_bytes)
+    prepared_sources: list[PreparedSourceInfo] = []
+    for idx, entry in enumerate(meta["sources"]):
+        obj_key, obj_ver, _ = sources[idx]
+        dead_letters = tuple(
+            (int(ord_), base64.b64decode(b64), str(reason)) for ord_, b64, reason in entry["dead_letters"]
+        )
+        prepared_sources.append(
+            PreparedSourceInfo(
+                source_object_key=obj_key,
+                source_object_version=obj_ver,
+                waf_req_ids=tuple(entry["waf_req_ids"]),
+                dead_letters=dead_letters,
+                decoded_rows=int(entry["decoded_rows"]),
+                accepted_rows=int(entry["accepted_rows"]),
+                quarantined_rows=int(entry["quarantined_rows"]),
+                decoded_bytes=int(entry["decoded_bytes"]),
+                log_lines=int(entry["log_lines"]),
+                error=None if entry["error"] is None else str(entry["error"]),
+            )
+        )
+    deferred_raw = meta["deferred_from_index"]
+    deferred_from = None if deferred_raw is None else int(deferred_raw)
+    return PreparedRequestBatch(
+        lib=lib,
+        handle=handle,
+        ptr=out_prepared,
+        sources=tuple(prepared_sources),
+        waf_req_ids=waf_ids,
+        deferred_from_index=deferred_from,
+    )
+
+
 def prepare_request_object(
     raw_payload: bytes,
     *,
@@ -564,110 +766,48 @@ def prepare_request_object(
     transform_version: str,
     max_decompressed_bytes: int = _DEFAULT_MAX_DECOMPRESSED_BYTES,
 ) -> PreparedRequestObject | None:
-    """Run Phase B step 1 in Rust.
-
-    Returns ``None`` when the native library is unavailable or a row needs Python fallback.
-    Raises ``ValueError`` when the payload itself is corrupt or exceeds ``max_decompressed_bytes``.
-    """
-    loaded = _load_library()
-    if loaded is None:
-        return None
-    if max_decompressed_bytes <= 0:
-        raise ValueError("max_decompressed_bytes must be positive")
-    lib, handle = loaded
-    service_b = service_id.encode("utf-8")
-    obj_key_b = source_object_key.encode("utf-8")
-    obj_ver_b = source_object_version.encode("utf-8")
-    xform_b = transform_version.encode("utf-8")
-
-    out_prepared = ctypes.c_void_p()
-    out_waf_ptr = ctypes.c_void_p()
-    out_waf_len = ctypes.c_size_t()
-    out_dead_ptr = ctypes.c_void_p()
-    out_dead_len = ctypes.c_size_t()
-    out_stats_ptr = ctypes.c_void_p()
-    out_stats_len = ctypes.c_size_t()
-    rc = lib.hs_fast_prepare_request_object_v4(
-        handle,
-        raw_payload,
-        len(raw_payload),
-        max_decompressed_bytes,
-        service_b,
-        len(service_b),
-        obj_key_b,
-        len(obj_key_b),
-        obj_ver_b,
-        len(obj_ver_b),
-        xform_b,
-        len(xform_b),
-        ctypes.byref(out_prepared),
-        ctypes.byref(out_waf_ptr),
-        ctypes.byref(out_waf_len),
-        ctypes.byref(out_dead_ptr),
-        ctypes.byref(out_dead_len),
-        ctypes.byref(out_stats_ptr),
-        ctypes.byref(out_stats_len),
+    """Single-source wrapper around ``prepare_request_batch``."""
+    batch = prepare_request_batch(
+        [(source_object_key, source_object_version, raw_payload)],
+        service_id=service_id,
+        transform_version=transform_version,
+        max_batch_decoded_bytes=max_decompressed_bytes,
     )
-    if rc == 3:
-        err_bytes = _take_native_bytes(lib, out_stats_ptr, out_stats_len)
-        _take_native_bytes(lib, out_waf_ptr, out_waf_len)
-        _take_native_bytes(lib, out_dead_ptr, out_dead_len)
-        msg = "invalid source payload"
-        if err_bytes:
-            parsed_err = _fast_from_json(err_bytes)
-            if isinstance(parsed_err, dict) and isinstance(parsed_err.get("error"), str):
-                msg = parsed_err["error"]
-        raise ValueError(msg)
-    if rc != 0 or not out_prepared.value:
-        _take_native_bytes(lib, out_waf_ptr, out_waf_len)
-        _take_native_bytes(lib, out_dead_ptr, out_dead_len)
-        _take_native_bytes(lib, out_stats_ptr, out_stats_len)
-        if out_prepared.value:
-            lib.hs_fast_prepared_free(out_prepared)
+    if batch is None:
         return None
-    waf_bytes = _take_native_bytes(lib, out_waf_ptr, out_waf_len)
-    dead_bytes = _take_native_bytes(lib, out_dead_ptr, out_dead_len)
-    stats_bytes = _take_native_bytes(lib, out_stats_ptr, out_stats_len)
-    waf_ids = tuple(_fast_from_json(waf_bytes))
-    raw_dead = _fast_from_json(dead_bytes)
-    dead_letters = tuple((int(ord_), base64.b64decode(b64), str(reason)) for ord_, b64, reason in raw_dead)
-    stats = _fast_from_json(stats_bytes)
-    return PreparedRequestObject(
-        lib=lib,
-        handle=handle,
-        ptr=out_prepared,
-        waf_req_ids=waf_ids,
-        dead_letters=dead_letters,
-        decoded_rows=int(stats["decoded_rows"]),
-        accepted_rows=int(stats["accepted_rows"]),
-        quarantined_rows=int(stats["quarantined_rows"]),
-        decoded_bytes=int(stats["decoded_bytes"]),
-        log_lines=int(stats["log_lines"]),
-    )
+    return PreparedRequestObject(batch)
 
 
-def finalize_request_object(
-    prepared: PreparedRequestObject,
+def finalize_request_batch(
+    prepared: PreparedRequestBatch,
+    source_indices: Sequence[int],
     batch_uuid: str,
     *,
     ngwaf_bots: Mapping[str, tuple[Any, Any, Any]] | None = None,
     max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
+    emit_v2: bool = False,
 ) -> FinalizedRequestObject | None:
-    """Run Phase B step 2 in Rust, returning pre-split RowBinary+zstd chunks, digest, and slim dicts."""
+    """Run Phase B.2 step 2 in Rust for surviving ``source_indices`` without re-preparing."""
     ptr = prepared._ptr
     if ptr is None or not ptr.value:
-        raise ValueError("PreparedRequestObject is already closed")
+        raise ValueError("PreparedRequestBatch is already closed")
+    if not source_indices:
+        raise ValueError("source_indices must be non-empty")
+    indices_arr = (ctypes.c_size_t * len(source_indices))(*source_indices)
     batch_uuid_bytes = uuid.UUID(batch_uuid).bytes
     ngwaf_bytes = _fast_to_json({str(k): list(v) for k, v in ngwaf_bots.items()}) if ngwaf_bots else b""
     out_ptr = ctypes.c_void_p()
     out_len = ctypes.c_size_t()
-    rc = prepared._lib.hs_fast_finalize_request_object_v4(
+    rc = prepared._lib.hs_fast_finalize_request_batch_v5(
         prepared._handle,
         ptr,
+        indices_arr,
+        len(source_indices),
         batch_uuid_bytes,
         ngwaf_bytes if ngwaf_bytes else None,
         len(ngwaf_bytes),
         max(0, int(max_chunk_bytes)),
+        1 if emit_v2 else 0,
         ctypes.byref(out_ptr),
         ctypes.byref(out_len),
     )
@@ -690,6 +830,14 @@ def finalize_request_object(
         chunks.append((envelope[offset : offset + zlen], int(entry["row_count"])))
         uncomp_sizes.append(int(entry["uncomp_bytes"]))
         offset += zlen
+    chunks_v2: list[tuple[bytes, int]] = []
+    uncomp_sizes_v2: list[int] = []
+    if "chunks_v2" in meta:
+        for entry in meta["chunks_v2"]:
+            zlen = int(entry["zstd_len"])
+            chunks_v2.append((envelope[offset : offset + zlen], int(entry["row_count"])))
+            uncomp_sizes_v2.append(int(entry["uncomp_bytes"]))
+            offset += zlen
     if offset != len(envelope):
         return None
     min_ms = meta["min_ts_ms"]
@@ -702,4 +850,25 @@ def finalize_request_object(
         min_ts=None if min_ms is None else _EPOCH + timedelta(milliseconds=int(min_ms)),
         max_ts=None if max_ms is None else _EPOCH + timedelta(milliseconds=int(max_ms)),
         slim_rows=meta["slim_rows"],
+        rb_zstd_chunks_v2=tuple(chunks_v2),
+        chunk_uncomp_bytes_v2=tuple(uncomp_sizes_v2),
+    )
+
+
+def finalize_request_object(
+    prepared: PreparedRequestObject,
+    batch_uuid: str,
+    *,
+    ngwaf_bots: Mapping[str, tuple[Any, Any, Any]] | None = None,
+    max_chunk_bytes: int = _DEFAULT_MAX_CHUNK_BYTES,
+    emit_v2: bool = False,
+) -> FinalizedRequestObject | None:
+    """Single-source wrapper around ``finalize_request_batch``."""
+    return finalize_request_batch(
+        prepared._batch,
+        (0,),
+        batch_uuid,
+        ngwaf_bots=ngwaf_bots,
+        max_chunk_bytes=max_chunk_bytes,
+        emit_v2=emit_v2,
     )

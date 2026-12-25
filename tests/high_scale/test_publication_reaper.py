@@ -1388,6 +1388,46 @@ def test_clickhouse_batch_has_no_rows_dual_write_checks_v1_and_v2(monkeypatch: p
 
 
 @pytest.mark.no_postgres
+def test_clickhouse_batch_has_no_rows_request_facts_dual_write_checks_v1_and_v2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uuid import UUID
+
+    b1, b2, b3 = (str(UUID(int=i)) for i in (1, 2, 3))
+    calls: list[tuple[str, str]] = []
+    single_counts = {"request_facts": 0, "request_facts_v2": 0}
+    batch_present: dict[str, set[str]] = {"request_facts": {b1}, "request_facts_v2": {b2}}
+
+    class _Client:
+        def execute(self, sql: str, params: dict | None = None):  # noqa: ARG002
+            table = sql.split("`")[1]
+            calls.append((table, sql))
+            if "SELECT count() AS row_count" in sql:
+                return [{"row_count": single_counts[table]}]
+            return [{"batch_id": bid} for bid in sorted(batch_present[table]) if bid in sql]
+
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    assert checker("svc-r", "request", b3) is True
+    assert [t for t, _ in calls] == ["request_facts"]
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "1")
+    calls.clear()
+    assert checker("svc-r", "request", b3) is True
+    assert [t for t, _ in calls] == ["request_facts", "request_facts_v2"]
+
+    calls.clear()
+    single_counts["request_facts_v2"] = 3
+    assert checker("svc-r", "request", b3) is False
+    assert [t for t, _ in calls] == ["request_facts", "request_facts_v2"]
+
+    calls.clear()
+    assert checker.batch("svc-r", {"request": {b1, b2, b3}}) == frozenset({b3})  # type: ignore[attr-defined]
+    assert [t for t, _ in calls] == ["request_facts", "request_facts_v2"]
+
+
+@pytest.mark.no_postgres
 def test_clickhouse_batch_has_no_rows_perf_dims_dual_write_checks_v1_and_v2(monkeypatch: pytest.MonkeyPatch) -> None:
     from uuid import UUID
 

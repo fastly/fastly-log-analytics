@@ -22,9 +22,9 @@ if TYPE_CHECKING:
 
 from backend.core.clickhouse.constants import assets_rollup_write_enabled
 from backend.high_scale._native import (
-    finalize_request_object,
+    finalize_request_batch,
     native_available,
-    prepare_request_object,
+    prepare_request_batch,
 )
 from backend.high_scale.archive import (
     ArchiveManifest,
@@ -366,13 +366,15 @@ class HighScaleIngestController:
                 return None
 
             def _verify_and_renew_claims() -> None:
-                assert self._control is not None
+                control = self._control
+                if control is None:
+                    raise RuntimeError(f"missing control plane during claim fence for {service_id}/{domain}")
                 batch_tokens = tuple(tokens_by_key[key] for key in keys if key in tokens_by_key)
                 if len(batch_tokens) != len(keys):
                     raise _StaleSourceClaimError(
                         f"missing source claim tokens for {service_id}/{domain}: have {len(batch_tokens)} of {len(keys)}"
                     )
-                ok = getattr(self._control, "renew_and_verify_source_claims")(
+                ok = getattr(control, "renew_and_verify_source_claims")(
                     service_id,
                     domain,
                     batch_tokens,
@@ -388,37 +390,36 @@ class HighScaleIngestController:
 
             return _verify_and_renew_claims
 
-        # hs_fast Phase B hashes per object and cannot combine multi-source HighScaleBatch.digest values.
         ledger_pre_claimed = False
         if (
             self._defer_archive_flush
             and domain == "request"
-            and len(sources_payloads) == 1
             and native_available()
             and isinstance(self._serving, ClickHousePublication)
             and self._serving.supports_pre_encoded_request_facts()
         ):
-            descriptor, payload = sources_payloads[0]
             if self._control is None:
-                src_obj = self._ledger.discover(
-                    service_id,
-                    domain,
-                    descriptor.object_key,
-                    descriptor.checksum,
-                    size_bytes=len(payload),
-                    version=descriptor.version,
-                )
-                domain = src_obj.domain
-                if src_obj.status == "discovered":
-                    claim = self._ledger.claim(
+                for descriptor, payload in sources_payloads:
+                    src_obj = self._ledger.discover(
                         service_id,
+                        domain,
                         descriptor.object_key,
-                        self._worker_id,
-                        lease_seconds=int(self._lease_seconds),
-                        now=now,
+                        descriptor.checksum,
+                        size_bytes=len(payload),
+                        version=descriptor.version,
                     )
-                    if not claim.claimed:
-                        raise RuntimeError(f"source object {descriptor.object_key} is already claimed")
+                    if len(sources_payloads) == 1:
+                        domain = src_obj.domain
+                    if src_obj.status == "discovered":
+                        claim = self._ledger.claim(
+                            service_id,
+                            descriptor.object_key,
+                            self._worker_id,
+                            lease_seconds=int(self._lease_seconds),
+                            now=now,
+                        )
+                        if not claim.claimed:
+                            raise RuntimeError(f"source object {descriptor.object_key} is already claimed")
                 ledger_pre_claimed = True
             if domain == "request":
                 native_result = self._try_ingest_request_native(
@@ -433,7 +434,7 @@ class HighScaleIngestController:
                     observed=observed,
                     max_dead_letter_ratio=max_dead_letter_ratio,
                     released=released,
-                    claim_fence=_make_claim_fence((descriptor.object_key,)),
+                    make_claim_fence=_make_claim_fence,
                 )
                 if native_result is not None:
                     return native_result
@@ -995,71 +996,185 @@ class HighScaleIngestController:
         observed: datetime,
         max_dead_letter_ratio: float,
         released: set[str],
-        claim_fence: Callable[[], None] | None,
+        make_claim_fence: Callable[[tuple[str, ...]], Callable[[], None] | None],
     ) -> BatchIngestResult | None:
-        descriptor, payload = sources_payloads[0]
-        object_keys = (descriptor.object_key,)
+        if not isinstance(self._serving, ClickHousePublication):
+            raise RuntimeError("native request ingest requires ClickHousePublication")
+        emit_v2 = self._serving.supports_request_facts_v2_dual_write()
+        native_sources = [
+            (desc.object_key, desc.version or desc.checksum, payload) for desc, payload in sources_payloads
+        ]
         try:
-            prepared = prepare_request_object(
-                payload,
+            prepared = prepare_request_batch(
+                native_sources,
                 service_id=service_id,
-                source_object_key=descriptor.object_key,
-                source_object_version=descriptor.version or descriptor.checksum,
                 transform_version=self._transform_version,
-                max_decompressed_bytes=min(MAX_DECOMPRESSED_OBJECT_BYTES, HIGH_SCALE_BATCH_DECODED_MAX_BYTES),
+                max_batch_decoded_bytes=min(MAX_DECOMPRESSED_OBJECT_BYTES, HIGH_SCALE_BATCH_DECODED_MAX_BYTES),
             )
         except ValueError:
             return None
         if prepared is None:
             return None
 
-        publication_id = _build_ingest_publication_id(
-            service_id, domain, sources_payloads, self._schema_version, self._transform_version
-        )
-        batch_id = build_batch_id_from_manifest_id(publication_id)
-        batch_uuid = publication_batch_uuid(service_id, domain, str(owner_epoch), batch_id)
         max_chunk_bytes = max(
             1,
             int(os.getenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", str(_DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES))),
         )
         with prepared:
-            accepted_rows = prepared.accepted_rows
-            quarantined_rows = prepared.quarantined_rows
-            decoded_bytes = prepared.decoded_bytes
-            log_lines = prepared.log_lines
-            if decoded_bytes > HIGH_SCALE_BATCH_DECODED_MAX_BYTES:
-                return None
-            total_rows = accepted_rows + quarantined_rows
-            if total_rows > 0 and (quarantined_rows / total_rows) > max_dead_letter_ratio:
-                self._record_single_source_counts(
+            if prepared.deferred_from_index is not None:
+                deferred_descs = [desc for desc, _ in sources_payloads[prepared.deferred_from_index :]]
+                deferred_keys = tuple(desc.object_key for desc in deferred_descs)
+                logger.warning(
+                    "high-scale batch decoded byte budget reached; deferring remaining sources to a later batch",
+                    extra={
+                        "service_id": service_id,
+                        "domain": domain,
+                        "ingested": prepared.deferred_from_index,
+                        "deferred": len(deferred_keys),
+                    },
+                )
+                self._fail_deferred_sources(
                     service_id,
-                    descriptor.object_key,
-                    accepted_rows=accepted_rows,
-                    malformed_rows=quarantined_rows,
-                    decoded_bytes=decoded_bytes,
-                    log_lines=log_lines,
-                    owner_epoch=owner_epoch,
-                    use_batch_counts=use_batch_counts,
+                    deferred_keys,
+                    owner_epoch,
+                    "deferred: high-scale batch decoded byte budget reached",
+                    tokens_by_key,
+                    released=released,
                 )
-                raise ValueError(
-                    f"high-scale dead letter ratio {quarantined_rows}/{total_rows} exceeds maximum {max_dead_letter_ratio}"
+
+            corrupt_indices: list[int] = []
+            healthy_indices: list[int] = []
+            for idx, src in enumerate(prepared.sources):
+                if src.error is not None:
+                    corrupt_indices.append(idx)
+                else:
+                    healthy_indices.append(idx)
+
+            if corrupt_indices:
+                first_err = prepared.sources[corrupt_indices[0]].error or "invalid source payload"
+                if not healthy_indices:
+                    raise ValueError(first_err)
+                corrupt_keys = tuple(sources_payloads[idx][0].object_key for idx in corrupt_indices)
+                for c_key in corrupt_keys:
+                    logger.warning(
+                        "high-scale source decode failed; isolating object",
+                        extra={"service_id": service_id, "domain": domain, "object_key": c_key},
+                    )
+                self._fail_deferred_sources(
+                    service_id,
+                    corrupt_keys,
+                    owner_epoch,
+                    f"high-scale corrupt/oversized source isolated: {first_err}",
+                    tokens_by_key,
+                    released=released,
                 )
-            if accepted_rows == 0:
+
+            batch_counts = [
+                (
+                    sources_payloads[idx][0].object_key,
+                    prepared.sources[idx].accepted_rows,
+                    prepared.sources[idx].quarantined_rows,
+                    prepared.sources[idx].decoded_bytes,
+                    prepared.sources[idx].log_lines,
+                )
+                for idx in healthy_indices
+            ]
+            if use_batch_counts and batch_counts and self._control is not None:
+                getattr(self._control, "record_source_counts_batch")(
+                    service_id, batch_counts, expected_owner_epoch=owner_epoch
+                )
+            else:
+                for obj_key, acc, quar, dec_b, lines in batch_counts:
+                    self._record_single_source_counts(
+                        service_id,
+                        obj_key,
+                        accepted_rows=acc,
+                        malformed_rows=quar,
+                        decoded_bytes=dec_b,
+                        log_lines=lines,
+                        owner_epoch=owner_epoch,
+                        use_batch_counts=False,
+                    )
+
+            total_accepted = sum(prepared.sources[idx].accepted_rows for idx in healthy_indices)
+            total_quarantined = sum(prepared.sources[idx].quarantined_rows for idx in healthy_indices)
+            total_rows = total_accepted + total_quarantined
+            if total_rows > 0 and (total_quarantined / total_rows) > max_dead_letter_ratio:
+                isolated_healthy = False
+                if len(healthy_indices) > 1:
+                    kept_indices: list[int] = []
+                    poison_indices: list[int] = []
+                    for idx in healthy_indices:
+                        src = prepared.sources[idx]
+                        src_total = src.accepted_rows + src.quarantined_rows
+                        if src_total > 0 and (src.quarantined_rows / src_total) > max_dead_letter_ratio:
+                            poison_indices.append(idx)
+                        else:
+                            kept_indices.append(idx)
+                    if kept_indices:
+                        h_acc = sum(prepared.sources[idx].accepted_rows for idx in kept_indices)
+                        h_quar = sum(prepared.sources[idx].quarantined_rows for idx in kept_indices)
+                        h_tot = h_acc + h_quar
+                        if h_tot == 0 or (h_quar / h_tot) <= max_dead_letter_ratio:
+                            isolated_healthy = True
+                            poison_keys = tuple(sources_payloads[idx][0].object_key for idx in poison_indices)
+                            poison_err = f"high-scale poison-pill source isolated: dead letter ratio exceeds {max_dead_letter_ratio}"
+                            if self._control is not None and hasattr(self._control, "fail_sources_batch"):
+                                self._control.fail_sources_batch(
+                                    service_id,
+                                    poison_keys,
+                                    expected_owner_epoch=owner_epoch,
+                                    error=poison_err,
+                                    claim_tokens=tuple(tokens_by_key[k] for k in poison_keys if k in tokens_by_key),
+                                )
+                                released.update(poison_keys)
+                            elif self._control is None and hasattr(self._ledger, "mark_failed"):
+                                for p_key in poison_keys:
+                                    cur_src = self._ledger.source(service_id, p_key)
+                                    if cur_src is not None and cur_src.status == "claimed":
+                                        self._ledger.mark_failed(
+                                            service_id, p_key, cur_src.lease_generation, poison_err
+                                        )
+                                released.update(poison_keys)
+                            healthy_indices = kept_indices
+                            total_accepted = h_acc
+                            total_quarantined = h_quar
+                if not isolated_healthy:
+                    raise ValueError(
+                        f"high-scale dead letter ratio {total_quarantined}/{total_rows} exceeds maximum {max_dead_letter_ratio}"
+                    )
+
+            surviving_sources = [sources_payloads[idx] for idx in healthy_indices]
+            object_keys = tuple(desc.object_key for desc, _ in surviving_sources)
+            claim_fence = make_claim_fence(object_keys)
+            publication_id = _build_ingest_publication_id(
+                service_id, domain, surviving_sources, self._schema_version, self._transform_version
+            )
+            batch_id = build_batch_id_from_manifest_id(publication_id)
+            batch_uuid = publication_batch_uuid(service_id, domain, str(owner_epoch), batch_id)
+
+            if total_accepted == 0:
                 ngwaf_bots: dict[str, tuple[Any, Any, Any]] = {}
                 finalized = None
             else:
-                ngwaf_bots = _lookup_high_scale_ngwaf_bots_by_ids(prepared.waf_req_ids)
-                finalized = finalize_request_object(
+                surviving_waf_ids = list(
+                    dict.fromkeys(wid for idx in healthy_indices for wid in prepared.sources[idx].waf_req_ids)
+                )
+                ngwaf_bots = _lookup_high_scale_ngwaf_bots_by_ids(surviving_waf_ids)
+                finalized = finalize_request_batch(
                     prepared,
+                    healthy_indices,
                     batch_uuid,
                     ngwaf_bots=ngwaf_bots,
                     max_chunk_bytes=max_chunk_bytes,
+                    emit_v2=emit_v2,
                 )
                 if (
                     finalized is None
                     or finalized.min_ts is None
                     or finalized.max_ts is None
-                    or finalized.row_count != accepted_rows
+                    or finalized.row_count != total_accepted
+                    or (emit_v2 and sum(n for _, n in finalized.rb_zstd_chunks_v2) != total_accepted)
                 ):
                     return None
 
@@ -1068,16 +1183,6 @@ class HighScaleIngestController:
         )
         if current_owner.current_owner != "high_scale" or current_owner.owner_epoch != owner_epoch:
             raise RuntimeError(f"high-scale owner epoch changed during ingest for {service_id}")
-        self._record_single_source_counts(
-            service_id,
-            descriptor.object_key,
-            accepted_rows=accepted_rows,
-            malformed_rows=quarantined_rows,
-            decoded_bytes=decoded_bytes,
-            log_lines=log_lines,
-            owner_epoch=owner_epoch,
-            use_batch_counts=use_batch_counts,
-        )
 
         if finalized is None:
             try:
@@ -1090,36 +1195,37 @@ class HighScaleIngestController:
             self._mark_deferred_sources_appended(
                 service_id,
                 domain,
-                sources_payloads,
+                surviving_sources,
                 object_keys,
                 owner_epoch,
                 tokens_by_key,
                 next_cursor,
                 partition_id,
             )
-            self._cache_pending_payloads(service_id, domain, sources_payloads)
+            self._cache_pending_payloads(service_id, domain, surviving_sources)
             return BatchIngestResult(
                 None,
                 publication,
                 0,
-                quarantined_rows,
-                len(sources_payloads),
+                total_quarantined,
+                len(surviving_sources),
                 derived_publication_complete=True,
             )
 
-        assert finalized.min_ts is not None and finalized.max_ts is not None
+        if finalized.min_ts is None or finalized.max_ts is None:
+            raise RuntimeError("finalized native request batch is missing timestamp bounds")
         pre_encoded = PreEncodedRequestFacts(
             rb_zstd_chunks=finalized.rb_zstd_chunks,
             digest=finalized.digest,
             row_count=finalized.row_count,
             min_ts=finalized.min_ts,
             max_ts=finalized.max_ts,
+            rb_zstd_chunks_v2=finalized.rb_zstd_chunks_v2,
         )
         slim_rows = finalized.slim_rows
         try:
             if claim_fence is not None:
                 claim_fence()
-            assert isinstance(self._serving, ClickHousePublication)
             publication = self._serving.publish(
                 HighScaleBatch(
                     batch_id,
@@ -1166,7 +1272,7 @@ class HighScaleIngestController:
                 service_id=service_id,
                 domain=domain,
                 publication_id=publication_id,
-                sources_payloads=sources_payloads,
+                sources_payloads=surviving_sources,
                 per_source_decoded=(),
                 ngwaf_bots=ngwaf_bots,
                 object_keys=object_keys,
@@ -1179,15 +1285,15 @@ class HighScaleIngestController:
             return BatchIngestResult(
                 manifest,
                 publication,
-                accepted_rows,
-                quarantined_rows,
-                len(sources_payloads),
+                total_accepted,
+                total_quarantined,
+                len(surviving_sources),
                 derived_publication_complete=False,
             )
         self._mark_deferred_sources_appended(
             service_id,
             domain,
-            sources_payloads,
+            surviving_sources,
             object_keys,
             owner_epoch,
             tokens_by_key,
@@ -1195,13 +1301,13 @@ class HighScaleIngestController:
             partition_id,
         )
         # Keep only compressed payloads on the native path so decoded archive_rows/raw_json stay off the heap.
-        self._cache_pending_payloads(service_id, domain, sources_payloads)
+        self._cache_pending_payloads(service_id, domain, surviving_sources)
         return BatchIngestResult(
             None,
             publication,
-            accepted_rows,
-            quarantined_rows,
-            len(sources_payloads),
+            total_accepted,
+            total_quarantined,
+            len(surviving_sources),
             derived_publication_complete=True,
         )
 
