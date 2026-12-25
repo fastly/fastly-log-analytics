@@ -25,9 +25,11 @@ from backend.core.catalog import VALID_NAME_RE
 from backend.core.clickhouse.client import has_non_publication_subquery
 from backend.core.clickhouse.constants import (
     REQUEST_FACTS_V2_TABLE,
+    VALUE_SUMMARY_TABLE,
     performance_dimensions_read_table,
     request_aggregates_read_table,
     request_facts_read_table,
+    value_rollup_read_enabled,
 )
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
@@ -58,6 +60,7 @@ from backend.high_scale.origin import (
     _valid_utc_range,
     _watermark_epoch,
 )
+from backend.high_scale.value_rollup import ValueRollupResult, query_value_rollup_buckets
 from backend.models.analytics import PerformanceAggregatesResponse, ValueSummaryResponse
 from backend.repositories.utils.filters import iter_filter_specs, normalize_filter_key
 from backend.repositories.utils.response_cache import (
@@ -2693,6 +2696,7 @@ def value_summary(
 
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
+    use_value_rollup = value_rollup_read_enabled()
     wanted = sections or {"overview", "caching", "security", "bots", "performance", "network", "io"}
     filters = _active_filters(req)
     chart_interval = getattr(req, "chart_interval", "1 day") or "1 day"
@@ -2712,6 +2716,8 @@ def value_summary(
             "sec": sorted(wanted),
             "rt": table,
         }
+        if use_value_rollup:
+            key_payload["vt"] = VALUE_SUMMARY_TABLE
         if not filters and ({"security", "bots"} & wanted):
             key_payload["t"] = request_aggregates_read_table()
         cache_key = service_digest_key(service.service_id, key_payload)
@@ -3097,7 +3103,22 @@ def value_summary(
                 params,
             )
 
-        buckets = [] if skip_combined_buckets else trace.run("combined_buckets", _run_bucket_scan, source="fact")
+        rollup_result: ValueRollupResult | None = None
+        if use_value_rollup and not skip_combined_buckets and is_real_ch and not filters:
+            rollup_result = query_value_rollup_buckets(
+                service,
+                req_start_dt,
+                req_end_dt,
+                query_bucket_sec,
+                wanted,
+                trace=trace,
+            )
+        if rollup_result is not None:
+            buckets = rollup_result.buckets
+        elif skip_combined_buckets:
+            buckets = []
+        else:
+            buckets = trace.run("combined_buckets", _run_bucket_scan, source="fact")
 
         raw_buckets = buckets
         if use_hourly_for_reported and raw_buckets:
@@ -3182,7 +3203,9 @@ def value_summary(
                 }
         if "performance" in wanted and "performance_from_buckets" in shaped:
             pf = shaped["performance_from_buckets"]
-            if fold_p99:
+            if rollup_result is not None:
+                p99_val = rollup_result.p99_ms
+            elif fold_p99:
                 p99_val = _finite_float(raw_buckets[0].get("p99_ms")) if raw_buckets else None
             else:
                 p99_rows = trace.run("performance_p99", _run_p99, source="fact")
