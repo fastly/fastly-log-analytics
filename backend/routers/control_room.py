@@ -40,9 +40,8 @@ from backend.models.common import (
     RealtimeSeedResponse,
 )
 from backend.repositories.control_room import (
-    HIGH_SCALE_CORRELATE_CSV_TOP_VALUES,
-    HIGH_SCALE_CORRELATE_TOP_VALUES,
     RECENT_HIGH_SCALE_ERRORS,
+    high_scale_correlate_top_values_sql,
     recent_high_scale_error_events,
 )
 from backend.utils.auth import mask_ips_for
@@ -366,7 +365,7 @@ async def control_room_correlate(
     _enforce_live_stream_window(request)
     from backend.core import log_fields as field_registry
     from backend.high_scale._common import visible_publication_fence_sql
-    from backend.high_scale.aggregate_query import _FACT_DIMENSION_EXPRESSIONS
+    from backend.high_scale.aggregate_query import _fact_dimension_expressions
 
     state = getattr(request, "state", None)
     analyst_session = getattr(state, "analyst_session", None)
@@ -460,7 +459,7 @@ async def control_room_correlate(
         ):
             start = max(start, now_utc - timedelta(hours=float(tw_hours)))
     aggregate_dimension = field_registry.get_hs_field_dimensions().get(col, col)
-    dim_expr = _FACT_DIMENSION_EXPRESSIONS["request"].get(
+    dim_expr = _fact_dimension_expressions("request").get(
         aggregate_dimension,
         "custom_fields[{dimension:String}]",
     )
@@ -468,7 +467,7 @@ async def control_room_correlate(
     watermark.validate()
     csv_correlate_cols = frozenset({"waf_sig", "ngwaf_signals"})
     is_csv_dim = col in csv_correlate_cols or aggregate_dimension in csv_correlate_cols
-    template = HIGH_SCALE_CORRELATE_CSV_TOP_VALUES if is_csv_dim else HIGH_SCALE_CORRELATE_TOP_VALUES
+    template = high_scale_correlate_top_values_sql(csv=is_csv_dim)
     sql = template.replace("{dim_expr}", dim_expr).replace("{fence}", visible_publication_fence_sql("request"))
     params: dict[str, Any] = {
         "service_id": service_id,
@@ -519,8 +518,6 @@ async def control_room_correlate(
 
 
 __all__ = [
-    "HIGH_SCALE_CORRELATE_CSV_TOP_VALUES",
-    "HIGH_SCALE_CORRELATE_TOP_VALUES",
     "RECENT_HIGH_SCALE_ERRORS",
     "control_room_correlate",
     "control_room_error_stream",
