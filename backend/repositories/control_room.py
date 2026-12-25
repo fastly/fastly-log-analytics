@@ -56,8 +56,12 @@ LIMIT {limit:UInt32}
 
 def recent_high_scale_errors_sql(table: str | None = None) -> str:
     """Return the last-15-minute 4xx/5xx query for ``table`` (defaults to active request read table)."""
-    from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
-    from backend.high_scale._common import REQUEST_FACTS_V2_CLIENT_IP_SQL, visible_publication_fence_sql
+    from backend.core.clickhouse.constants import (
+        REQUEST_FACTS_V2_CLIENT_IP_SQL,
+        REQUEST_FACTS_V2_TABLE,
+        request_facts_read_table,
+        visible_publication_fence_sql,
+    )
 
     target = request_facts_read_table() if table is None else table
     if target != REQUEST_FACTS_V2_TABLE:

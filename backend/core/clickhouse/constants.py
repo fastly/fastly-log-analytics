@@ -139,6 +139,49 @@ def request_facts_read_table() -> str:
     return REQUEST_FACTS_V2_TABLE if request_facts_v2_read_enabled() else REQUEST_FACTS_TABLE
 
 
+_DOMAIN_IDENT_RE = re.compile(r"^[a-z0-9_]+$")
+_VISIBLE_BATCH_PUBLICATION_FENCE_SQL = (
+    "batch_id IN ("
+    "SELECT batch_id FROM high_scale_batch_publications "
+    "WHERE service_id={service_id:String} "
+    "GROUP BY domain, generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
+)
+VISIBLE_PUBLICATION_FENCE_SQL = f"publication_state='visible' AND {_VISIBLE_BATCH_PUBLICATION_FENCE_SQL}"
+# request_facts_v2 stores client_ip as Nullable(IPv6), where comparing against '' or match() raises ClickHouse type errors.
+REQUEST_FACTS_V2_CLIENT_IP_SQL = (
+    r"replaceRegexpOne(ifNull(IPv6NumToString(client_ip), ''), "
+    r"'^::ffff:([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$', '\1')"
+)
+
+
+def _uses_batch_only_publication_fence(domain: str | None, table: str | None) -> bool:
+    if table is not None:
+        return table == REQUEST_FACTS_V2_TABLE
+    return domain == "request" and request_facts_read_table() == REQUEST_FACTS_V2_TABLE
+
+
+def visible_rollup_publication_fence_sql(domain: str) -> str:
+    """Fence rollup rows by publication receipt."""
+    if not _DOMAIN_IDENT_RE.fullmatch(domain):
+        raise ValueError(f"Invalid publication domain identifier: {domain!r}")
+    return (
+        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+        f"WHERE service_id={{service_id:String}} AND domain='{domain}' "
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
+    )
+
+
+def visible_publication_fence_sql(
+    domain: str | None = None, *, client: Any = None, service_id: str | None = None, table: str | None = None
+) -> str:
+    """Return the publication-fence SQL predicate, optionally scoped to ``domain``."""
+    batch_only = _uses_batch_only_publication_fence(domain, table)
+    if domain is None:
+        return _VISIBLE_BATCH_PUBLICATION_FENCE_SQL if batch_only else VISIBLE_PUBLICATION_FENCE_SQL
+    batch_fence = visible_rollup_publication_fence_sql(domain)
+    return batch_fence if batch_only else f"publication_state='visible' AND {batch_fence}"
+
+
 REQUEST_AGGREGATES_TABLE = "request_aggregates"
 REQUEST_AGGREGATES_V2_TABLE = "request_aggregates_v2"
 

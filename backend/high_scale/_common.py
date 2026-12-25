@@ -33,7 +33,23 @@ from backend.core.catalog import (
     get_virtual_csv_columns,
     get_virtual_field_ids,
 )
-from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
+from backend.core.clickhouse.constants import (
+    _DOMAIN_IDENT_RE,
+    REQUEST_FACTS_V2_CLIENT_IP_SQL,
+    REQUEST_FACTS_V2_TABLE,
+    _uses_batch_only_publication_fence,
+    request_facts_read_table,
+    visible_rollup_publication_fence_sql,
+)
+from backend.core.clickhouse.constants import (
+    _VISIBLE_BATCH_PUBLICATION_FENCE_SQL as _VISIBLE_BATCH_PUBLICATION_FENCE_SQL,
+)
+from backend.core.clickhouse.constants import (
+    VISIBLE_PUBLICATION_FENCE_SQL as VISIBLE_PUBLICATION_FENCE_SQL,
+)
+from backend.core.clickhouse.constants import (
+    visible_publication_fence_sql as visible_publication_fence_sql,
+)
 from backend.core.sql_validator import SAFE_IDENT_RE
 from backend.repositories.utils.filters import filter_spec_attr, iter_filter_specs, normalize_filter_key
 from backend.utils.date_utils import ensure_utc, safe_iso
@@ -379,44 +395,6 @@ def _row_timestamp(row: Mapping[str, Any]) -> datetime | None:
     if isinstance(value, datetime):
         return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
     return None
-
-
-_DOMAIN_IDENT_RE = re.compile(r"^[a-z0-9_]+$")
-_VISIBLE_BATCH_PUBLICATION_FENCE_SQL = (
-    "batch_id IN ("
-    "SELECT batch_id FROM high_scale_batch_publications "
-    "WHERE service_id={service_id:String} "
-    "GROUP BY domain, generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
-)
-VISIBLE_PUBLICATION_FENCE_SQL = f"publication_state='visible' AND {_VISIBLE_BATCH_PUBLICATION_FENCE_SQL}"
-
-
-def _uses_batch_only_publication_fence(domain: str | None, table: str | None) -> bool:
-    if table is not None:
-        return table == REQUEST_FACTS_V2_TABLE
-    return domain == "request" and request_facts_read_table() == REQUEST_FACTS_V2_TABLE
-
-
-def visible_publication_fence_sql(
-    domain: str | None = None, *, client: Any = None, service_id: str | None = None, table: str | None = None
-) -> str:
-    """Return the publication-fence SQL predicate, optionally scoped to ``domain``."""
-    batch_only = _uses_batch_only_publication_fence(domain, table)
-    if domain is None:
-        return _VISIBLE_BATCH_PUBLICATION_FENCE_SQL if batch_only else VISIBLE_PUBLICATION_FENCE_SQL
-    batch_fence = visible_rollup_publication_fence_sql(domain)
-    return batch_fence if batch_only else f"publication_state='visible' AND {batch_fence}"
-
-
-def visible_rollup_publication_fence_sql(domain: str) -> str:
-    """Fence rollup rows by publication receipt."""
-    if not _DOMAIN_IDENT_RE.fullmatch(domain):
-        raise ValueError(f"Invalid publication domain identifier: {domain!r}")
-    return (
-        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
-        f"WHERE service_id={{service_id:String}} AND domain='{domain}' "
-        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
-    )
 
 
 def visible_literal_publication_fence_sql(service_id: str, domain: str) -> str:
@@ -805,11 +783,6 @@ def coerce_dashboard_card_value(field: str, norm_str: str) -> str | int | bool:
 
 
 _COLUMNS = {"client_ip": "client_ip", "ip": "client_ip", "country": "country", "url": "url"}
-# request_facts_v2 stores client_ip as Nullable(IPv6), where comparing against '' or match() raises ClickHouse type errors.
-REQUEST_FACTS_V2_CLIENT_IP_SQL = (
-    r"replaceRegexpOne(ifNull(IPv6NumToString(client_ip), ''), "
-    r"'^::ffff:([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$', '\1')"
-)
 # Typed (non-String) promoted _cf_* columns in backend/high_scale/sql/request_facts_v2_schema.sql.
 _V2_BOOL_NON_NULL_KEYS: frozenset[str] = frozenset({"_fla_encoding_captured_v1"})
 _V2_BOOL_NULL_KEYS: frozenset[str] = frozenset(
