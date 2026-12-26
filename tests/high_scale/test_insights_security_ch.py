@@ -269,7 +269,7 @@ def test_insights_batches_prune_window_partitions_and_precompute_image_predicate
         rollup_span=None,
         filter_clause="",
     )
-    assert lat_sql.count("GROUP BY custom_fields['city'] HAVING count() >= 10") == 1
+    assert lat_sql.count("GROUP BY custom_fields['city'], custom_fields['region'], country HAVING count() >= 10") == 1
     assert "event_timestamp >= {window_start:DateTime64(3)}" in lat_sql
 
     url_sql, _ = _build_url_perf({"latency_regression"}, present=present, rollup_span=None, filter_clause="")
