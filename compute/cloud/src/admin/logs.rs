@@ -2909,7 +2909,8 @@ fn reconcile_stage<R: Runtime>(store: &Store<'_, R>) -> (Option<StageRow>, Optio
     let mut row = StageRow::new("storage_reconcile", runtime.now());
     // Usage needs a recent complete inventory snapshot for live storage; one is taken on its own
     // every `RECONCILE_INTERVAL_S` (the retention sweep's 6 hours).
-    let next_at = match retention::scheduled_storage_reconcile_step_checked(store, TAIL) {
+    // Keep one extra call back so `storage_reconcile` stays within the 28-call cron budget.
+    let next_at = match retention::scheduled_storage_reconcile_step_checked(store, TAIL + 1) {
         Ok((Some(report), next_at)) => {
             if let Some(snapshot) = report.snapshot {
                 row.outcome = "done";
