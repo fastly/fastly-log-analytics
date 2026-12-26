@@ -10,11 +10,13 @@ export interface PricingTier {
   readonly rate: number;
 }
 
-const CDN_EGRESS_NEXT_TIER: Readonly<Record<number, number>> = {
+export const CDN_EGRESS_NEXT_TIER: Readonly<Record<number, number>> = {
+  0.08: 0.08,
   0.12: 0.08,
+  0.16: 0.12,
+  0.18: 0.18,
   0.19: 0.14,
   0.28: 0.24,
-  0.16: 0.12,
 };
 
 /**

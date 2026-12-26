@@ -1,8 +1,10 @@
 import { createWorkerRpcHost } from "../worker-rpc";
 import {
+  prefetchLive,
   readFosDeletions,
   readIngestLifecycle,
   readLogs,
+  type OpsKind,
   type ReadFosDeletionsOptions,
   type ReadIngestLifecycleOptions,
   type ReadLogsOptions,
@@ -36,6 +38,15 @@ type JobMessage =
       pageLoadId?: string | null;
       identity?: OpsIdentity;
       reportApiCalls?: boolean;
+    }
+  | {
+      id: number;
+      type?: string;
+      op: "prefetchLive";
+      options: { kind: OpsKind; fromMs: number; serviceId?: string };
+      pageLoadId?: string | null;
+      identity?: OpsIdentity;
+      reportApiCalls?: boolean;
     };
 
 self.onmessage = createWorkerRpcHost<JobMessage>(async (msg, ctx) => {
@@ -51,6 +62,11 @@ self.onmessage = createWorkerRpcHost<JobMessage>(async (msg, ctx) => {
     },
   );
   const signal = ctx.signal;
+  if (msg.op === "prefetchLive") {
+    await prefetchLive(source, msg.options.kind, msg.options.fromMs, signal);
+    ctx.post({ id: msg.id, type: "result", result: undefined });
+    return;
+  }
   const onProgress = (progress: unknown) => ctx.post({ id: msg.id, type: "progress", progress });
   const result =
     msg.op === "ingestLifecycle"

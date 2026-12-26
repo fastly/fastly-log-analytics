@@ -1,0 +1,170 @@
+{
+  "schema_version": 1,
+  "currency": "USD",
+  "default_billing_zone": "MBZ200",
+  "billing_zone_rates": {
+    "MBZ100": 0.08,
+    "MBZ200": 0.12,
+    "Global": 0.18
+  },
+  "cdn_egress_next_tier": {
+    "0.08": 0.08,
+    "0.12": 0.08,
+    "0.16": 0.12,
+    "0.18": 0.18,
+    "0.19": 0.14,
+    "0.28": 0.24
+  },
+  "min_billed_days": 30,
+  "free_secrets": 10,
+  "cdn_free_egress_gb_per_month": 100,
+  "cdn_free_requests_per_month": 1000000,
+  "rates": {
+    "storage_rate_per_gb_month": 0.02,
+    "class_a_rate_per_1k": 0.0025,
+    "class_b_rate_per_10k": 0.004,
+    "cdn_egress_rate_per_gb": 0.12,
+    "cdn_request_rate_per_10k": 0.01,
+    "compute_request_rate_per_million": 0.5,
+    "compute_vcpu_rate_per_million_ms": 0.05,
+    "compute_vcpu_free_ms_per_request": 20,
+    "compute_vcpu_excess_rate_per_second": 0.00005,
+    "compute_vcpu_rounding_ms": 10,
+    "kv_class_a_rate_per_million": 6.5,
+    "kv_class_b_rate_per_million": 0.55,
+    "kv_storage_rate_per_gb_month": 0.5,
+    "secret_rate_per_month": 5
+  },
+  "products": {
+    "storage": {
+      "rate_key": "storage_rate_per_gb_month",
+      "unit_size": 1,
+      "pricing_mode": "progressive",
+      "incurred_pricing_mode": "flat",
+      "tiers": [
+        { "up_to": 5, "rate": 0 },
+        { "up_to": 50000, "rate": 0.02 },
+        { "up_to": 500000, "rate": 0.018 },
+        { "up_to": null, "rate": 0.017 }
+      ]
+    },
+    "fos_class_a": {
+      "rate_key": "class_a_rate_per_1k",
+      "unit_size": 1000,
+      "pricing_mode": "flat_after_free",
+      "incurred_pricing_mode": "flat",
+      "tiers": [
+        { "up_to": 1000, "rate": 0 },
+        { "up_to": null, "rate": 0.0025 }
+      ]
+    },
+    "fos_class_b": {
+      "rate_key": "class_b_rate_per_10k",
+      "unit_size": 10000,
+      "pricing_mode": "flat_after_free",
+      "incurred_pricing_mode": "flat",
+      "tiers": [
+        { "up_to": 10000, "rate": 0 },
+        { "up_to": null, "rate": 0.004 }
+      ]
+    },
+    "cdn_egress": {
+      "rate_key": "cdn_egress_rate_per_gb",
+      "unit_size": 1,
+      "pricing_mode": "progressive",
+      "incurred_pricing_mode": "progressive",
+      "free_up_to": 100,
+      "first_paid_up_to": 10000,
+      "notes": "MBZ100 (0.08) and Global (0.18) stay flat past 10 TB because Fastly publishes no step-down for those zone rates."
+    },
+    "cdn_requests": {
+      "rate_key": "cdn_request_rate_per_10k",
+      "unit_size": 10000,
+      "pricing_mode": "progressive",
+      "incurred_pricing_mode": "progressive",
+      "tiers": [
+        { "up_to": 1000000, "rate": 0 },
+        { "up_to": 100000000, "rate": 0.01 },
+        { "up_to": null, "rate": 0.0095 }
+      ]
+    },
+    "compute_requests": {
+      "rate_key": "compute_request_rate_per_million",
+      "unit_size": 1000000,
+      "pricing_mode": "progressive",
+      "incurred_pricing_mode": "flat",
+      "tiers": [
+        { "up_to": 10000000, "rate": 0 },
+        { "up_to": 500000000, "rate": 0.5 },
+        { "up_to": 5000000000, "rate": 0.49 },
+        { "up_to": 20000000000, "rate": 0.48 },
+        { "up_to": 50000000000, "rate": 0.45 },
+        { "up_to": 125000000000, "rate": 0.4 },
+        { "up_to": 500000000000, "rate": 0.3 },
+        { "up_to": null, "rate": 0.2 }
+      ]
+    },
+    "compute_vcpu_ms": {
+      "rate_key": "compute_vcpu_rate_per_million_ms",
+      "unit_size": 1000000,
+      "pricing_mode": "progressive",
+      "incurred_pricing_mode": "flat",
+      "tiers": [
+        { "up_to": 100000000, "rate": 0 },
+        { "up_to": 5000000000, "rate": 0.05 },
+        { "up_to": 50000000000, "rate": 0.049 },
+        { "up_to": 200000000000, "rate": 0.048 },
+        { "up_to": 500000000000, "rate": 0.045 },
+        { "up_to": 1000000000000, "rate": 0.04 },
+        { "up_to": 5000000000000, "rate": 0.03 },
+        { "up_to": null, "rate": 0.02 }
+      ]
+    },
+    "kv_class_a": {
+      "rate_key": "kv_class_a_rate_per_million",
+      "unit_size": 1000000,
+      "pricing_mode": "progressive",
+      "incurred_pricing_mode": "flat",
+      "tiers": [
+        { "up_to": 100000, "rate": 0 },
+        { "up_to": 1000000, "rate": 6.5 },
+        { "up_to": 10000000, "rate": 6.0 },
+        { "up_to": null, "rate": 5.5 }
+      ]
+    },
+    "kv_class_b": {
+      "rate_key": "kv_class_b_rate_per_million",
+      "unit_size": 1000000,
+      "pricing_mode": "progressive",
+      "incurred_pricing_mode": "flat",
+      "tiers": [
+        { "up_to": 1000000, "rate": 0 },
+        { "up_to": 100000000, "rate": 0.55 },
+        { "up_to": 1000000000, "rate": 0.5 },
+        { "up_to": null, "rate": 0.45 }
+      ]
+    },
+    "kv_storage": {
+      "rate_key": "kv_storage_rate_per_gb_month",
+      "unit_size": 1,
+      "pricing_mode": "flat_after_free",
+      "incurred_pricing_mode": "flat_after_free",
+      "tiers": [
+        { "up_to": 1, "rate": 0 },
+        { "up_to": null, "rate": 0.5 }
+      ]
+    },
+    "secrets": {
+      "rate_key": "secret_rate_per_month",
+      "unit_size": 1,
+      "pricing_mode": "progressive",
+      "incurred_pricing_mode": "flat_after_free",
+      "tiers": [
+        { "up_to": 10, "rate": 0 },
+        { "up_to": 100, "rate": 5.0 },
+        { "up_to": 1000, "rate": 4.5 },
+        { "up_to": null, "rate": 4.0 }
+      ]
+    }
+  }
+}

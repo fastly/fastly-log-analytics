@@ -324,7 +324,8 @@ def query_value_rollup_buckets(
         "GROUP BY bucket ORDER BY bucket"
     )
     if edges:
-        assert edge_query_fn is not None
+        if edge_query_fn is None:
+            return None
         if trace is not None:
             par = trace.run_parallel(
                 [

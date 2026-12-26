@@ -89,7 +89,7 @@ def test_crawler_disparity_drops_empty_grouping_set_scales_baseline_and_uses_sub
 ) -> None:
     sql_sampled = _base_sql(DETECTIONS["crawler_disparity"], "crawler_disparity", baseline_hours=168.0)
     assert sql_sampled.count("FROM base") == 1
-    assert "GROUP BY GROUPING SETS ((bot_stem), (ref_stem, is_w, is_b))" in sql_sampled
+    assert "GROUP BY GROUPING SETS ((bot_stem), (ref_stem, is_w))" in sql_sampled
     assert "GROUP BY GROUPING SETS ((), " not in sql_sampled
     assert "HAVING (g_bot = 0 AND bot_stem != '' AND w_cnt >= 50) OR (g_ref = 0 AND ref_stem != '')" in sql_sampled
     assert "g_bot = 1 AND g_ref = 1" not in sql_sampled
@@ -100,7 +100,7 @@ def test_crawler_disparity_drops_empty_grouping_set_scales_baseline_and_uses_sub
         "coalesce(toInt64OrNull(custom_fields['resp_bytes']), toInt64(0)), toInt64(0)) AS bot_resp_bytes" in sql_sampled
     )
     assert (
-        "(NOT is_bot_ua AND ip != '' AND multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']))"
+        "if(NOT is_bot_ua AND ip != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0)"
         in sql_sampled
     )
     assert "site_totals AS (" not in sql_sampled

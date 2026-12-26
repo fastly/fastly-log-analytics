@@ -887,4 +887,101 @@ describe("readLogs request sharing", () => {
       { timestamp: Date.parse("2026-11-26T00:00:00.000Z"), status: "converted", raw_size: 400, rows: 20 },
     ]);
   });
+
+  it("prefetchLive dispatches op=prefetchLive with identity and optional serviceId, cancels on abort, skips aborted/non-finite calls, and keeps readIngestConvertedFiles barrier intact", async () => {
+    const { prefetchLive, readIngestConvertedFiles, readIngestLifecycle, readLogs } = await load();
+    const fromMs = Date.parse("2026-10-01T00:00:00.000Z");
+
+    // Non-finite fromMs and pre-aborted signals dispatch nothing.
+    await expect(prefetchLive("ingest_files", Number.NaN, identity)).resolves.toBeUndefined();
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      prefetchLive("ingest_files", fromMs, { ...identity, signal: preAborted.signal }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(MockWorker.instances).toHaveLength(0);
+
+    // Normal dispatch resolves void on result and propagates error on worker error.
+    const ok = prefetchLive("ingest_files", fromMs, { ...identity, serviceId: "svc-1" });
+    const worker = MockWorker.instances[0];
+    expect(worker.jobs()).toHaveLength(1);
+    expect(worker.jobs()[0]).toMatchObject({
+      op: "prefetchLive",
+      identity,
+      options: { kind: "ingest_files", fromMs, serviceId: "svc-1" },
+    });
+    worker.emit({ id: worker.jobs()[0].id, type: "result", result: undefined });
+    await expect(ok).resolves.toBeUndefined();
+
+    const failed = prefetchLive("ingest_files", fromMs, identity);
+    worker.emit({ id: worker.jobs()[1].id, type: "error", message: "prefetch failed" });
+    await expect(failed).rejects.toThrow("prefetch failed");
+
+    // Abort sends cancel message.
+    const ctrl = new AbortController();
+    const cancelled = prefetchLive("ingest_files", fromMs, { ...identity, signal: ctrl.signal });
+    const cancelJob = worker.jobs()[2];
+    ctrl.abort();
+    await expect(cancelled).rejects.toMatchObject({ name: "AbortError" });
+    expect(worker.cancels()).toEqual([{ id: cancelJob.id, type: "cancel" }]);
+
+    // Barrier intact: while storage_inventory and prefetchLive are both in flight,
+    // readIngestConvertedFiles still waits for storage_inventory to settle and joins
+    // the readIngestLifecycle fired immediately afterward.
+    const nextRange = {
+      from: "2026-11-01T00:00:00.000Z",
+      to: "2026-12-01T00:00:00.000Z",
+    };
+    const nextSub = {
+      from: "2026-11-24T00:00:00.000Z",
+      to: "2026-12-01T00:00:00.000Z",
+    };
+    const invPromise = readLogs("storage_inventory", nextRange, identity);
+    const invJob = worker.jobs()[3];
+    const pfPromise = prefetchLive("ingest_files", Date.parse(nextRange.from), identity);
+    const delayedLifecycle = invPromise.then(() =>
+      readIngestLifecycle(nextRange, {
+        ...identity,
+        minimumBilledDays: 30,
+        outputsFromMs: Date.parse("2026-11-30T23:55:00.000Z"),
+      }),
+    );
+    const racingConverted = readIngestConvertedFiles(nextSub, identity);
+    await new Promise((r) => setTimeout(r, 5));
+    expect(worker.jobs()).toHaveLength(5);
+    worker.emit({
+      id: invJob.id,
+      type: "result",
+      result: { kind: "storage_inventory", rows: [], files: 0, totalRows: 0, truncated: false, liveTruncated: false, provenance: "ops_parquet", observedAt: Date.parse("2026-12-01T00:00:00.000Z"), range: nextRange },
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(worker.jobs()).toHaveLength(6);
+    const lcJob = worker.jobs()[5];
+    expect(lcJob).toMatchObject({ op: "ingestLifecycle" });
+    worker.emit({
+      id: worker.jobs()[4].id,
+      type: "result",
+      result: undefined,
+    });
+    worker.emit({
+      id: lcJob.id,
+      type: "result",
+      result: {
+        intervals: [],
+        outputs: [],
+        deletedParquetKeys: [],
+        bytes: 0,
+        complete: true,
+        provenance: "cloud:ingest_files" as const,
+        liveTruncated: false,
+        convertedFiles: [
+          { timestamp: Date.parse("2026-11-26T00:00:00.000Z"), status: "converted" as const, raw_size: 400, rows: 20 },
+        ],
+      },
+    });
+    await Promise.all([pfPromise, delayedLifecycle]);
+    expect(await racingConverted).toEqual([
+      { timestamp: Date.parse("2026-11-26T00:00:00.000Z"), status: "converted", raw_size: 400, rows: 20 },
+    ]);
+  });
 });

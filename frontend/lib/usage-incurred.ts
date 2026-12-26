@@ -1,9 +1,23 @@
 import type { ComputeUsageResponse } from '@/lib/cloud-engine/usage/computeSeries'
 import { billedVcpuForExecutions, excessVcpuRate, priceCdnEgress, priceCdnRequests, priceKvStorageGb } from '@/lib/cloud-engine/usage/pricing'
-import { LIST_RATES } from '@/lib/cloud-engine/usage/rates'
+import { LIST_RATES, type PricingMode } from '@/lib/cloud-engine/usage/rates'
 
 export const CDN_FREE_EGRESS_GB_PER_MONTH = 100
 export const CDN_FREE_REQUESTS_PER_MONTH = 1_000_000
+
+/** Matches the current incurred-cost billing math (mirrored in `shared/pricing_manifest.json`). */
+export const INCURRED_PRICING_MODES = {
+  storage: 'flat',
+  fos_class_a: 'flat',
+  fos_class_b: 'flat',
+  cdn_egress: 'progressive',
+  cdn_requests: 'progressive',
+  compute_requests: 'flat',
+  compute_vcpu_ms: 'flat',
+  kv_class_a: 'flat',
+  kv_class_b: 'flat',
+  kv_storage: 'flat_after_free',
+} as const satisfies Record<string, PricingMode>
 
 export type FreeTierInfo = {
   egressGbUsed: number
