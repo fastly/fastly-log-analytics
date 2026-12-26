@@ -371,8 +371,8 @@ class ClickHouseClient:
             math.ceil(_PUB_FENCE_DELTA_MARGIN_S + pool_timeout_s + float(getattr(settings, "insert_timeout_s", 30.0))),
         )
         self._stale_batch_lock = threading.Lock()
-        self._empty_stale_batches: LRUCache[tuple[str, str, str, int], bool] = LRUCache(maxsize=4096)
-        self._non_empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=4096)
+        self._empty_stale_batches: LRUCache[tuple[str, str, str, int], bool] = LRUCache(maxsize=32768)
+        self._non_empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=32768)
         self._cf_materialized_cache: tuple[float, frozenset[str]] | None = None
         self._cf_materialized_refreshing: bool = False
         self._cf_materialized_flight: threading.Event | None = None
@@ -397,7 +397,7 @@ class ClickHouseClient:
             trust_env=False,
         )
 
-    _STALE_BATCH_PROBE_CHUNK_SIZE = 10000
+    _STALE_BATCH_PROBE_CHUNK_SIZE = 500
 
     def _filter_empty_stale_batches(self, service_id: str, domain: str, stale_versions: Mapping[str, int]) -> set[str]:
         valid_pairs: list[tuple[str, str]] = []
@@ -413,16 +413,11 @@ class ClickHouseClient:
                     continue
                 valid_pairs.append((bid, normalized))
         if valid_pairs and (tables := _domain_tables(domain)):
-            try:
-                non_empty: set[str] = set()
-                for start in range(0, len(valid_pairs), self._STALE_BATCH_PROBE_CHUNK_SIZE):
-                    param_batch_ids = (
-                        "["
-                        + ",".join(
-                            f"'{norm}'" for _, norm in valid_pairs[start : start + self._STALE_BATCH_PROBE_CHUNK_SIZE]
-                        )
-                        + "]"
-                    )
+            non_empty: set[str] = set()
+            for start in range(0, len(valid_pairs), self._STALE_BATCH_PROBE_CHUNK_SIZE):
+                chunk = valid_pairs[start : start + self._STALE_BATCH_PROBE_CHUNK_SIZE]
+                param_batch_ids = "[" + ",".join(f"'{norm}'" for _, norm in chunk) + "]"
+                try:
                     for tbl in tables:
                         prewhere = (
                             "PREWHERE dimension = 'status' AND batch_id IN {batch_ids:Array(UUID)}"
@@ -444,15 +439,21 @@ class ClickHouseClient:
                         for r in rows or []:
                             if b := str(r.get("batch_id") or ""):
                                 non_empty.add(b)
+                except Exception as exc:
+                    structlog.get_logger(__name__).warning(
+                        "clickhouse_empty_stale_batch_probe_failed",
+                        error=str(exc),
+                        ch_code=getattr(exc, "ch_code", None),
+                        chunk_size=len(chunk),
+                    )
+                    break
                 with self._stale_batch_lock:
-                    for raw_bid, norm_bid in valid_pairs:
+                    for raw_bid, norm_bid in chunk:
                         key = (service_id, domain, raw_bid)
                         if raw_bid not in non_empty and norm_bid not in non_empty:
                             self._empty_stale_batches[(*key, stale_versions[raw_bid])] = True
                         else:
                             self._non_empty_stale_batches[key] = True
-            except Exception as exc:
-                structlog.get_logger(__name__).debug("clickhouse_empty_stale_batch_probe_failed", error=str(exc))
         with self._stale_batch_lock:
             return {
                 bid
