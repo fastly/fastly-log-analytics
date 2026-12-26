@@ -1989,10 +1989,16 @@ describe("persistent Parquet store", () => {
       "processed/request/year=2026/month=11/day=26/hour=21/compact=1.parquet";
     const prefixlessBundle =
       "processed/summary_bundle/request/year=2026/month=11/day=26/day_bundle=1.parquet";
+    const longCatalog1Compact =
+      `processed/request/year=2026/month=12/day=25/hour=23/catalog1/${"a".repeat(64)}/compact=1-2-c32-n100-${"s".repeat(560)}.parquet`;
     expect(isDirectCdnParquetKey(prefixlessCompact)).toBe(true);
     expect(fileRequestPath(prefixlessCompact)).toBe(`/fos/${prefixlessCompact}`);
     expect(isDirectCdnParquetKey(prefixlessBundle)).toBe(true);
     expect(fileRequestPath(prefixlessBundle)).toBe(`/fos/${prefixlessBundle}`);
+    expect(longCatalog1Compact.length).toBeGreaterThan(512);
+    expect(longCatalog1Compact.length).toBeLessThanOrEqual(1024);
+    expect(isDirectCdnParquetKey(longCatalog1Compact)).toBe(true);
+    expect(fileRequestPath(longCatalog1Compact)).toBe(`/fos/${longCatalog1Compact}`);
 
     for (const rejected of [
       "pq/initial.parquet",

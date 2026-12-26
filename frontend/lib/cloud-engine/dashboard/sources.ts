@@ -655,7 +655,7 @@ const DIRECT_CDN_PARQUET_KEY =
 
 export function isDirectCdnParquetKey(key: string): boolean {
   return (
-    key.length <= 512 &&
+    key.length <= 1024 &&
     !key.includes("..") &&
     !key.includes("//") &&
     DIRECT_CDN_PARQUET_KEY.test(key)
