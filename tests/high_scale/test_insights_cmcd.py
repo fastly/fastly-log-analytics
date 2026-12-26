@@ -200,20 +200,22 @@ def test_crawler_disparity_single_scan_grouping_sets_and_sampled_guard() -> None
             ]
         if "/* insight:fields */" in q:
             return [{"fields": ALL_FIELDS}]
-        if "/* insight:crawler_disparity */" in q:
+        if "/* insight:crawler_disparity_candidates */" in q:
+            return [{"bot_stem": "gpt", "w_crawls": 5000}]
+        if "/* insight:crawler_disparity_bots */" in q:
             return [
                 {
-                    "label": "gptbot",
+                    "bot_stem": "gpt",
+                    "raw_tok": "gptbot",
+                    "ua_dom": "",
                     "w_crawls": 5000,
-                    "w_referrals": 2,
+                    "b_crawls": 100,
                     "w_bytes": 600_000_000,
-                    "crawls_per_referral": 2500.0,
-                    "baseline_crawls_per_referral": 100.0,
-                    "bytes_per_referral": 300_000_000.0,
-                    "baseline_bytes_per_referral": 10_000_000.0,
-                    "bandwidth_share_pct": 12.5,
+                    "b_bytes": 10_000_000,
                 }
             ]
+        if "/* insight:crawler_disparity_referrals */" in q:
+            return [{"bot_stem": "gpt", "w_referrals": 2, "b_referrals": 1}]
         return []
 
     client = _RecordingCHClient(_handler)

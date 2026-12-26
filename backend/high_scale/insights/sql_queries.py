@@ -234,7 +234,11 @@ def _row_filter_for_table(insight_id: str, row_filter: str, table: str) -> str:
 
 
 def _detection_sql_for_table(insight_id: str, body_sql: str, table: str) -> str:
-    if table != REQUEST_FACTS_V2_TABLE or insight_id != "shield_path_degradation":
+    if table != REQUEST_FACTS_V2_TABLE:
+        return body_sql
+    if insight_id == "ddos_detection_events":
+        return body_sql.replace("ddos_detected IN ('1', 'true', 'True', 'TRUE')", "ddos_detected = 1")
+    if insight_id != "shield_path_degradation":
         return body_sql
     return body_sql.replace(
         "SELECT custom_fields['prid'] AS prid, custom_fields['pop'] AS pop, "
@@ -1205,23 +1209,27 @@ DETECTIONS: dict[str, Detection] = {
             order_by="total DESC",
             limit=insight_result_limit("vary_fragmentation"),
         ),
-        row_filter=(
-            "resp_vary != '' AND (resp_vary = '*' "
-            "OR positionCaseInsensitive(resp_vary, 'cookie') > 0 "
-            "OR positionCaseInsensitive(resp_vary, 'user-agent') > 0)"
+        prewhere=(
+            f"{COLUMNS['resp_vary']} != '' AND ({COLUMNS['resp_vary']} = '*' "
+            f"OR positionCaseInsensitive({COLUMNS['resp_vary']}, 'cookie') > 0 "
+            f"OR positionCaseInsensitive({COLUMNS['resp_vary']}, 'user-agent') > 0)"
         ),
         window_only=True,
     ),
     "ddos_detection_events": Detection(
         ("timestamp", "ddos_detected"),
-        """ SELECT formatDateTime(toStartOfFiveMinutes(timestamp), '%Y-%m-%dT%H:%i:%SZ') AS bucket,
-            countIf(ddos_detected IN ('1', 'true', 'True', 'TRUE')) AS ddos_reqs,
-            count() AS total
-            FROM base
-            GROUP BY bucket
-            HAVING ddos_reqs >= 1
-            ORDER BY ddos_reqs DESC
-            LIMIT 15 """,
+        """ SELECT formatDateTime(bucket_ts, '%Y-%m-%dT%H:%i:%SZ') AS bucket, ddos_reqs, total
+            FROM (
+                SELECT toStartOfFiveMinutes(timestamp) AS bucket_ts,
+                    countIf(ddos_detected IN ('1', 'true', 'True', 'TRUE')) AS ddos_reqs,
+                    count() AS total
+                FROM base
+                GROUP BY bucket_ts
+                HAVING ddos_reqs >= 1
+                ORDER BY ddos_reqs DESC
+                LIMIT 15
+            )
+            ORDER BY ddos_reqs DESC """,
         window_only=True,
     ),
     "fastly_error_spike": Detection(
@@ -1241,7 +1249,7 @@ DETECTIONS: dict[str, Detection] = {
     "crawler_disparity": Detection(
         ("ua", "referer", "ip", "resp_bytes"),
         f""" , pre AS (SELECT ua, referer, ip, _sample_weight, is_w, is_b, is_bot_ua, bot_resp_bytes,
-            if(NOT is_bot_ua AND ip != '' AND ua != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0) AS is_ref_ua
+            if(NOT is_bot_ua AND ip != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0) AS is_ref_ua
         FROM base),
     tagged AS (SELECT ip, referer, bot_resp_bytes, _sample_weight, is_w, is_b, is_bot_ua,
             if(is_bot_ua, lower(ua), '') AS ua_lower,
@@ -1291,7 +1299,6 @@ DETECTIONS: dict[str, Detection] = {
     FROM combined c
     WHERE c.w_crawls >= 50 AND (c.w_referrals = 0 OR c.w_crawls * 1.0 / greatest(c.w_referrals, 1) >= 100.0 OR c.w_bytes * 1.0 / greatest(c.w_referrals, 1) >= 1048576.0)
     ORDER BY crawls_per_referral DESC, c.w_bytes DESC LIMIT 10 """,
-        row_filter="ua != ''",
         prewhere=f"{COLUMNS['ua']} != '' AND (({COLUMNS['referer']} != '' AND {COLUMNS['referer']} != '-') OR multiSearchAnyCaseInsensitive({COLUMNS['ua']}, {_CRAWLER_UA_NEEDLES}) OR multiSearchAnyCaseInsensitive({COLUMNS['ua']}, ['-user', '-externalfetcher']))",
         baseline_sampled=True,
         window_sampled=True,
@@ -1395,9 +1402,11 @@ def _base_sql(
             bot_rb = f"if(is_bot_ua AND {rb_raw} != '', coalesce(toInt64OrNull({rb_raw}), toInt64(0)), toInt64(0))"
         projection = (
             f"{ua_col} AS ua, {_column_expr('referer', target)} AS referer, {_column_expr('ip', target)} AS ip, "
-            f"if({ua_col} != '', multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES}), 0) AS is_bot_ua, "
+            f"multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES}) AS is_bot_ua, "
             f"{bot_rb} AS bot_resp_bytes"
         )
+    elif insight_id == "ddos_detection_events" and is_v2:
+        projection = "event_timestamp AS timestamp, `_cf_ddos_detected` AS ddos_detected"
     elif insight_id == "low_and_slow":
         projection = (
             f"{_column_expr('ip', target)} AS ip, {_column_expr('url', target)} AS url, "
@@ -1477,7 +1486,7 @@ def _base_sql(
         )
     elif prewhere_sql:
         row_filter = f" AND ({row_filter_sql})" if row_filter_sql else ""
-        if insight_id == "repeated_patterns" or (
+        if insight_id in ("repeated_patterns", "vary_fragmentation") or (
             window_start is not None
             and insight_id
             in (
@@ -1554,6 +1563,257 @@ def _base_sql(
     if constant_sample_weight:
         sql = sql.replace(f"sum({sample_weight_inline})", "count()")
     sql = sql.replace("__B_SCALE__", b_scale).replace("__W_SCALE__", w_scale).replace("__W_SAMPLE__", w_only_sample)
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def ddos_detection_events_buckets_sql(
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    table: str | None = None,
+) -> str:
+    """Phase 1: distinct 5-minute window buckets containing at least one DDoS-flagged request."""
+    target = request_facts_read_table() if table is None else table
+    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    ddos_pred = (
+        "`_cf_ddos_detected` = 1"
+        if target == REQUEST_FACTS_V2_TABLE
+        else "custom_fields['ddos_detected'] IN ('1', 'true', 'True', 'TRUE')"
+    )
+    sql = (
+        "/* insight:ddos_detection_events_buckets */ "
+        "SELECT DISTINCT toUInt64(toUnixTimestamp(toStartOfFiveMinutes(event_timestamp))) AS bucket_epoch "
+        f"FROM {target} PREWHERE {scope} "
+        "AND event_timestamp >= {window_start:DateTime64(3)} "
+        "AND event_timestamp < {window_end:DateTime64(3)} "
+        f"AND {ddos_pred}"
+    )
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def _crawler_sample_params(
+    *,
+    baseline_hours: float,
+    window_hours: float,
+    baseline_start: datetime | None,
+    window_start: datetime | None,
+    window_end: datetime | None,
+    row_sample_stride: int,
+    row_sample_exact: bool,
+) -> tuple[str, str, str, str]:
+    b_stride = baseline_sample_stride(baseline_hours)
+    b_scale = f" * {b_stride}" if b_stride > 1 else ""
+    base_w_stride = 1 if row_sample_exact else window_sample_stride(window_hours)
+    w_stride = max(base_w_stride, max(1, row_sample_stride))
+    w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    w_only_sample = (
+        build_pk_time_sample_clause(
+            w_stride=w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        if w_stride > 1
+        else ""
+    )
+    time_sample = build_pk_time_sample_clause(
+        b_stride=b_stride,
+        w_stride=w_stride,
+        window_only=False,
+        baseline_start=baseline_start,
+        window_start=window_start,
+        window_end=window_end,
+    )
+    return b_scale, w_scale, w_only_sample, time_sample
+
+
+def crawler_disparity_candidates_sql(
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    window_hours: float = 0.0,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    weight_counts: bool = False,
+    constant_sample_weight: bool = False,
+    row_sample_stride: int = 1,
+    row_sample_exact: bool = False,
+    table: str | None = None,
+) -> str:
+    """Phase 1: window-only bot stems meeting the crawl floor, without reading referer, IP, or bytes."""
+    target = request_facts_read_table() if table is None else table
+    ua_col = _column_expr("ua", target)
+    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    _, w_scale, w_only_sample, _ = _crawler_sample_params(
+        baseline_hours=0.0,
+        window_hours=window_hours,
+        baseline_start=None,
+        window_start=window_start,
+        window_end=window_end,
+        row_sample_stride=row_sample_stride,
+        row_sample_exact=row_sample_exact,
+    )
+    weighted = weight_counts and not constant_sample_weight
+    sw_proj = f", {_sample_weight_sql(target)} AS _sample_weight" if weighted else ""
+    sw_keep = ", _sample_weight" if weighted else ""
+    w_cnt_expr = "sum(_sample_weight)" if weighted else "count()"
+    sql = (
+        "/* insight:crawler_disparity_candidates */ "
+        f"SELECT bot_stem, {w_cnt_expr}{w_scale} AS w_crawls FROM ("
+        f"SELECT toLowCardinality({_BOT_STEM}) AS bot_stem{sw_keep} FROM ("
+        f"SELECT extract(lower({ua_col}), {_CRAWLER_TOKEN}) AS raw_tok{sw_proj} "
+        f"FROM {target} PREWHERE {scope} "
+        "AND event_timestamp >= {window_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
+        f"AND {ua_col} != '' AND multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES})"
+        ") WHERE raw_tok != '') WHERE bot_stem != '' GROUP BY bot_stem HAVING w_crawls >= 50"
+    )
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def crawler_disparity_bots_sql(
+    bot_in_sql: str,
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    baseline_hours: float = 0.0,
+    window_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    weight_counts: bool = False,
+    constant_sample_weight: bool = False,
+    row_sample_stride: int = 1,
+    row_sample_exact: bool = False,
+    table: str | None = None,
+) -> str:
+    """Phase 2a: window and baseline crawl counts, bytes, raw token, and UA domain for candidate bots."""
+    target = request_facts_read_table() if table is None else table
+    ua_col = _column_expr("ua", target)
+    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    b_scale, w_scale, _, time_sample = _crawler_sample_params(
+        baseline_hours=baseline_hours,
+        window_hours=window_hours,
+        baseline_start=baseline_start,
+        window_start=window_start,
+        window_end=window_end,
+        row_sample_stride=row_sample_stride,
+        row_sample_exact=row_sample_exact,
+    )
+    weighted = weight_counts and not constant_sample_weight
+    sw_proj = f", {_sample_weight_sql(target)} AS _sample_weight" if weighted else ""
+    sw_keep = ", _sample_weight" if weighted else ""
+    w_cnt_expr = "sumIf(_sample_weight, is_w)" if weighted else "countIf(is_w)"
+    b_cnt_expr = "sumIf(_sample_weight, NOT is_w)" if weighted else "countIf(NOT is_w)"
+    if target == REQUEST_FACTS_V2_TABLE:
+        bot_rb = "ifNull(toInt64(`_cf_resp_bytes`), toInt64(0))"
+    else:
+        rb_raw = "custom_fields['resp_bytes']"
+        bot_rb = f"if({rb_raw} != '', coalesce(toInt64OrNull({rb_raw}), toInt64(0)), toInt64(0))"
+    sql = (
+        "/* insight:crawler_disparity_bots */ "
+        "SELECT bot_stem, minIf(raw_tok, raw_tok != '') AS raw_tok, max(ua_dom) AS ua_dom, "
+        f"{w_cnt_expr}{w_scale} AS w_crawls, {b_cnt_expr}{b_scale} AS b_crawls, "
+        f"sumIf(bot_resp_bytes, is_w){w_scale} AS w_bytes, "
+        f"sumIf(bot_resp_bytes, NOT is_w){b_scale} AS b_bytes FROM ("
+        f"SELECT raw_tok, ua_dom, toLowCardinality({_BOT_STEM}) AS bot_stem, bot_resp_bytes, is_w{sw_keep} FROM ("
+        f"SELECT lower({ua_col}) AS ua_lower, "
+        f"extract(ua_lower, {_CRAWLER_TOKEN}) AS raw_tok, "
+        "if(position(ua_lower, 'http') > 0, extract(ua_lower, 'https?://(?:www\\\\.)?([^/.:;[:space:])]+)'), '') AS ua_dom, "
+        f"{bot_rb} AS bot_resp_bytes, "
+        f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w{sw_proj} "
+        f"FROM {target} PREWHERE {scope} "
+        "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} "
+        f"AND {ua_col} != '' AND multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES})"
+        f") WHERE raw_tok != '') WHERE {bot_in_sql} GROUP BY bot_stem HAVING w_crawls >= 50"
+    )
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def crawler_disparity_referrals_sql(
+    *,
+    cand_bots_arr: str,
+    cand_cons_arr: str,
+    cand_doms_arr: str,
+    cand_doms_non_empty_arr: str | None = None,
+    cand_cons_ge3_arr: str | None = None,
+    cand_bots_ge3_arr: str | None = None,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    baseline_hours: float = 0.0,
+    window_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+    row_sample_exact: bool = False,
+    table: str | None = None,
+) -> str:
+    """Phase 2b: unique referral IPs only for ``ref_stem`` values matching candidate bots."""
+    target = request_facts_read_table() if table is None else table
+    ua_col = _column_expr("ua", target)
+    ref_col = _column_expr("referer", target)
+    ip_col = _column_expr("ip", target)
+    ip_non_empty = "isNotNull(client_ip)" if target == REQUEST_FACTS_V2_TABLE else "client_ip != ''"
+    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    _, _, _, time_sample = _crawler_sample_params(
+        baseline_hours=baseline_hours,
+        window_hours=window_hours,
+        baseline_start=baseline_start,
+        window_start=window_start,
+        window_end=window_end,
+        row_sample_stride=row_sample_stride,
+        row_sample_exact=row_sample_exact,
+    )
+    match_clauses = [f"has({cand_bots_arr}, ref_stem)"]
+    if cand_doms_non_empty_arr:
+        match_clauses.append(f"has({cand_doms_non_empty_arr}, ref_stem)")
+    if cand_cons_ge3_arr:
+        match_clauses.append(f"has({cand_cons_ge3_arr}, ref_cons)")
+    if cand_bots_ge3_arr:
+        match_clauses.append(
+            "(length(ref_stem) >= 3 AND "
+            f"arrayExists(bs -> position(ref_stem, bs) > 0 OR position(bs, ref_stem) > 0, {cand_bots_ge3_arr}))"
+        )
+    match_expr = " OR ".join(match_clauses)
+    sql = (
+        "/* insight:crawler_disparity_referrals */ "
+        "WITH ref_rows AS ("
+        "SELECT ip, is_w, ref_stem, ref_cons FROM ("
+        "SELECT ip, is_w, ref_stem, replaceRegexpAll(ref_stem, '[aeiou]', '') AS ref_cons FROM ("
+        "SELECT ip, is_w, "
+        "if(ua_ref_tok != '', ua_ref_tok, "
+        "if(referer != '' AND referer != '-', splitByChar('.', lower(cutWWW(domain(referer))))[1], '')) AS ref_stem "
+        "FROM ("
+        f"SELECT {ip_col} AS ip, {ref_col} AS referer, "
+        "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
+        f"if(multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher']), "
+        f"lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS ua_ref_tok "
+        f"FROM {target} PREWHERE {scope} "
+        "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} "
+        f"AND {ua_col} != '' AND {ip_non_empty} "
+        f"AND (({ref_col} != '' AND {ref_col} != '-') "
+        f"OR multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher'])) "
+        f"WHERE NOT multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES})"
+        ")) WHERE ref_stem != '') WHERE "
+        f"({match_expr})), "
+        "ref_grp AS ("
+        "SELECT ref_stem, ref_cons, is_w, uniqCombinedState(ip) AS ip_state "
+        "FROM ref_rows GROUP BY ref_stem, ref_cons, is_w), "
+        "matched_bots AS ("
+        "SELECT b.1 AS bot_stem, is_w, ip_state FROM ref_grp "
+        f"ARRAY JOIN arrayZip({cand_bots_arr}, {cand_cons_arr}, {cand_doms_arr}) AS b "
+        "WHERE b.1 = ref_stem "
+        "OR (length(b.2) >= 3 AND b.2 = ref_cons) "
+        "OR (length(b.1) >= 3 AND length(ref_stem) >= 3 AND (position(ref_stem, b.1) > 0 OR position(b.1, ref_stem) > 0)) "
+        "OR (b.3 != '' AND b.3 = ref_stem)) "
+        "SELECT bot_stem, "
+        "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals, "
+        "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals "
+        "FROM matched_bots GROUP BY bot_stem"
+    )
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
 

@@ -3798,6 +3798,8 @@ class _InsightsClient:
                     "baseline_invalid_status": 0,
                 }
             ]
+        if name == "crawler_disparity_candidates":
+            return self._rows.get(name, [])
         if name.endswith("_candidates"):
             base = name.removesuffix("_candidates")
             if base in self._fail:
@@ -3962,7 +3964,7 @@ def test_every_detection_runs_and_query_is_visible_scoped_and_parameterized() ->
         assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
         assert "event_timestamp < {window_end:DateTime64(3)}" in sql
         window_only = (
-            qkey in {"batch_window_url", "batch_beaconing"}
+            qkey in {"batch_window_url", "batch_beaconing", "ddos_detection_events_buckets"}
             or qkey.endswith("_candidates")
             or (qkey in DETECTIONS and DETECTIONS[qkey].window_only)
             or qkey in {"repeated_patterns_fp", "impossible_distance"}
@@ -4017,18 +4019,215 @@ def test_crawler_disparity_guard_reads_only_window_rows() -> None:
     client = _InsightsClient()
     _run_insights(client)
     queries = client.queries()
-    sql, _ = queries["crawler_disparity"]
-    assert sql.count("FROM base") == 1
-    assert sql.count("FROM request_facts") == 1
-    assert "GROUP BY GROUPING SETS" in sql
-    assert "site_totals AS (" not in sql
+    assert "crawler_disparity_candidates" in queries
+    assert "crawler_disparity_bots" not in queries
+    assert "crawler_disparity_referrals" not in queries
     assert "crawler_disparity_site_totals" not in queries
-    assert "0.0 AS bandwidth_share_pct" in sql
-    assert "HAVING (g_bot = 0 AND bot_stem != '' AND w_cnt >= 50)" in sql
+    assert "crawler_disparity" not in queries
+    sql, _ = queries["crawler_disparity_candidates"]
+    assert sql.count("FROM request_facts") == 1
+    assert "referer" not in sql
+    assert "client_ip" not in sql
+    assert "resp_bytes" not in sql
     assert "event_timestamp >= {window_start:DateTime64(3)}" in sql
+    assert "event_timestamp >= {baseline_start:DateTime64(3)}" not in sql
     assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 4 = 0" not in sql
     assert "toDateTime(" in sql
-    assert "HAVING sum(cnt) >= 50" not in sql
+    assert "HAVING w_crawls >= 50" in sql
+    assert "multiSearchAnyCaseInsensitive(custom_fields['ua']" in sql
+
+
+def test_vary_fragmentation_and_ddos_detection_events_r55_sql_and_short_circuit() -> None:
+    from backend.high_scale.insights.sql_queries import (
+        DETECTIONS,
+        _base_sql,
+        crawler_disparity_bots_sql,
+        crawler_disparity_candidates_sql,
+        crawler_disparity_referrals_sql,
+        ddos_detection_events_buckets_sql,
+    )
+
+    end = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+    w_start = end - timedelta(hours=24)
+    b_start = w_start - timedelta(hours=168)
+
+    for table, expected_vary, expected_ddos_pred in (
+        ("request_facts", "`_cf_resp_vary`", "`_cf_ddos_detected` IN ('1', 'true', 'True', 'TRUE')"),
+        ("request_facts_v2", "`_cf_resp_vary`", "`_cf_ddos_detected` = 1"),
+    ):
+        vary_sql = _base_sql(
+            DETECTIONS["vary_fragmentation"],
+            "vary_fragmentation",
+            use_cf=True,
+            window_hours=24.0,
+            window_start=w_start,
+            window_end=end,
+            table=table,
+        )
+        vary_after_pre = vary_sql.split(f"FROM {table} PREWHERE ", 1)[1]
+        assert "event_timestamp >= {window_start:DateTime64(3)}" in vary_sql
+        assert f"event_timestamp < {{window_end:DateTime64(3)}} AND ({expected_vary} != ''" in vary_after_pre
+        assert (
+            vary_after_pre.index("service_id")
+            < vary_after_pre.index("event_timestamp")
+            < vary_after_pre.index(expected_vary)
+        )
+        assert DETECTIONS["vary_fragmentation"].row_filter == ""
+        vary_post_pred = vary_after_pre.split(f"AND ({expected_vary} != ''", 1)[1]
+        assert ")) WHERE " not in vary_post_pred.split("GROUP BY", 1)[0]
+
+        ddos_buckets = ddos_detection_events_buckets_sql(use_cf=True, table=table)
+        assert f"FROM {table} PREWHERE " in ddos_buckets
+        assert expected_ddos_pred in ddos_buckets
+        ddos_count = _base_sql(
+            DETECTIONS["ddos_detection_events"],
+            "ddos_detection_events",
+            use_cf=True,
+            window_hours=24.0,
+            window_start=w_start,
+            window_end=end,
+            table=table,
+        )
+        assert "GROUP BY bucket_ts" in ddos_count
+        assert "formatDateTime(bucket_ts, '%Y-%m-%dT%H:%i:%SZ') AS bucket" in ddos_count
+        assert ("countIf(ddos_detected = 1)" in ddos_count) == (table == "request_facts_v2")
+
+        cand_sql = crawler_disparity_candidates_sql(
+            use_cf=True,
+            window_hours=24.0,
+            window_start=w_start,
+            window_end=end,
+            weight_counts=True,
+            table=table,
+        )
+        assert "referer" not in cand_sql and "client_ip" not in cand_sql and "resp_bytes" not in cand_sql
+        assert "sum(_sample_weight)" in cand_sql
+
+        bots_sql = crawler_disparity_bots_sql(
+            "bot_stem IN JSONExtract({cand_bot_0:String}, 'Array(String)')",
+            use_cf=True,
+            baseline_hours=168.0,
+            window_hours=24.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=end,
+            weight_counts=True,
+            table=table,
+        )
+        assert "sumIf(_sample_weight, is_w)" in bots_sql
+        assert "sumIf(bot_resp_bytes, is_w)" in bots_sql
+        assert "sumIf(bot_resp_bytes * _sample_weight" not in bots_sql
+        assert "referer" not in bots_sql and "client_ip" not in bots_sql
+
+        refs_sql = crawler_disparity_referrals_sql(
+            cand_bots_arr="JSONExtract({b:String}, 'Array(String)')",
+            cand_cons_arr="JSONExtract({c:String}, 'Array(String)')",
+            cand_doms_arr="JSONExtract({d:String}, 'Array(String)')",
+            cand_doms_non_empty_arr="JSONExtract({dne:String}, 'Array(String)')",
+            cand_cons_ge3_arr="JSONExtract({c3:String}, 'Array(String)')",
+            cand_bots_ge3_arr="JSONExtract({b3:String}, 'Array(String)')",
+            use_cf=True,
+            baseline_hours=168.0,
+            window_hours=24.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=end,
+            table=table,
+        )
+        assert "uniqCombinedState(ip)" in refs_sql
+        assert "uniqCombinedMergeIf(ip_state, is_w)" in refs_sql
+        assert "multiSearchAny(" not in refs_sql.split("WHERE ref_stem != ''", 1)[1]
+        assert "arrayExists(bs -> position(ref_stem, bs) > 0 OR position(bs, ref_stem) > 0" in refs_sql
+        assert ("isNotNull(client_ip)" in refs_sql) == (table == "request_facts_v2")
+
+    # Empty DDoS buckets short-circuit skips the count query; populated buckets push [b, b+300) PK ranges.
+    empty_client = _InsightsClient()
+    _run_insights(empty_client)
+    empty_q = empty_client.queries()
+    assert "ddos_detection_events_buckets" in empty_q
+    assert "ddos_detection_events" not in empty_q
+
+    b0 = 1766707200
+    ddos_client = _InsightsClient(
+        rows={
+            "ddos_detection_events_buckets": [
+                {"bucket_epoch": b0},
+                {"bucket_epoch": b0 + 300},
+                {"bucket_epoch": b0 + 900},
+            ],
+            "ddos_detection_events": [{"bucket": "2025-12-26T00:00:00Z", "ddos_reqs": 5, "total": 100}],
+        }
+    )
+    ddos_cards = _insight_cards(_run_insights(ddos_client))
+    assert ddos_cards["ddos_detection_events"]["items"][0]["current_val"] == 5
+    ddos_sql, _ = ddos_client.queries()["ddos_detection_events"]
+    assert f"toDateTime({b0}, 'UTC')" in ddos_sql and f"toDateTime({b0 + 600}, 'UTC')" in ddos_sql
+    assert f"toDateTime({b0 + 900}, 'UTC')" in ddos_sql and f"toDateTime({b0 + 1200}, 'UTC')" in ddos_sql
+
+    # Full two-phase crawler_disparity merge respects HAVING, ORDER BY, LIMIT, and site totals.
+    crawler_client = _InsightsClient(
+        rows={
+            "crawler_disparity_candidates": [
+                {"bot_stem": "alpha", "w_crawls": 200},
+                {"bot_stem": "beta", "w_crawls": 120},
+                {"bot_stem": "skip", "w_crawls": 10},
+            ],
+            "crawler_disparity_bots": [
+                {
+                    "bot_stem": "alpha",
+                    "raw_tok": "alphabot",
+                    "ua_dom": "alpha",
+                    "w_crawls": 200,
+                    "b_crawls": 400,
+                    "w_bytes": 5000,
+                    "b_bytes": 10000,
+                },
+                {
+                    "bot_stem": "beta",
+                    "raw_tok": "betabot",
+                    "ua_dom": "beta",
+                    "w_crawls": 120,
+                    "b_crawls": 60,
+                    "w_bytes": 2000,
+                    "b_bytes": 1000,
+                },
+                {
+                    "bot_stem": "skip",
+                    "raw_tok": "skipbot",
+                    "ua_dom": "",
+                    "w_crawls": 10,
+                    "b_crawls": 0,
+                    "w_bytes": 100,
+                    "b_bytes": 0,
+                },
+            ],
+            "crawler_disparity_referrals": [
+                {"bot_stem": "alpha", "w_referrals": 1, "b_referrals": 2},
+                {"bot_stem": "beta", "w_referrals": 10, "b_referrals": 5},
+            ],
+            "crawler_disparity_site_totals": [{"site_resp_total": 100000}],
+        }
+    )
+    crawler_cards = _insight_cards(_run_insights(crawler_client))
+    items = crawler_cards["crawler_disparity"]["items"]
+    assert len(items) == 1
+    assert items[0]["meta"]["crawls"] == 200
+    assert items[0]["meta"]["referrals"] == 1
+    assert items[0]["meta"]["bandwidth_share_pct"] == 5.0
+    assert items[0]["baseline_val"] == 200.0
+    assert "crawler_disparity_site_totals" in crawler_client.queries()
+
+    # >64 disjoint DDoS buckets falls back to the un-restricted window scan without giant OR ASTs.
+    many_buckets = [{"bucket_epoch": b0 + i * 600} for i in range(65)]
+    many_client = _InsightsClient(
+        rows={
+            "ddos_detection_events_buckets": many_buckets,
+            "ddos_detection_events": [],
+        }
+    )
+    _run_insights(many_client)
+    many_sql, _ = many_client.queries()["ddos_detection_events"]
+    assert f"toDateTime({b0}, 'UTC')" not in many_sql
 
 
 class _RollupInsightsClient(_InsightsClient):
@@ -4081,6 +4280,11 @@ def _query_key_for(insight_id: str, queries: dict[str, tuple[str, dict[str, Any]
             return f"batch_{batch.name}"
         if f"batch_{batch.name}_candidates" in queries:
             return f"batch_{batch.name}_candidates"
+    if insight_id not in queries:
+        if insight_id == "crawler_disparity" and "crawler_disparity_candidates" in queries:
+            return "crawler_disparity_candidates"
+        if insight_id == "ddos_detection_events" and "ddos_detection_events_buckets" in queries:
+            return "ddos_detection_events_buckets"
     return insight_id
 
 
@@ -4529,7 +4733,7 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
         "impossible_distance",
         "low_and_slow",
         "vary_fragmentation",
-        "ddos_detection_events",
+        "ddos_detection_events_buckets",
     }  # type: ignore[union-attr]
 
     from backend.core.catalog import LOG_FIELD_CATALOG
@@ -5585,9 +5789,10 @@ def test_insights_weighted_fact_sql_scopes_sample_weight_and_propagates_ctes(mon
     queries = client.queries()
     timeout_sql = _base_sql(DETECTIONS["timeout_split"], "timeout_split", weight_counts=True)
 
+    crawler_sql = _base_sql(DETECTIONS["crawler_disparity"], "crawler_disparity", weight_counts=True)
     for insight_id, sql in (
         ("impossible_distance", queries["impossible_distance"][0]),
-        ("crawler_disparity", queries["crawler_disparity"][0]),
+        ("crawler_disparity", crawler_sql),
         ("stale_browser_version", queries["stale_browser_version"][0]),
         ("shield_path_degradation", queries["shield_path_degradation"][0]),
         ("timeout_split", timeout_sql),
@@ -5604,8 +5809,9 @@ def test_insights_weighted_fact_sql_scopes_sample_weight_and_propagates_ctes(mon
         segment = queries["impossible_distance"][0].split(cte_prefix, 1)[1].split(" FROM ", 1)[0]
         assert "_sample_weight" in segment
     for cte_prefix in ("pre AS (", "tagged AS (", "classified AS ("):
-        segment = queries["crawler_disparity"][0].split(cte_prefix, 1)[1].split(" FROM ", 1)[0]
+        segment = crawler_sql.split(cte_prefix, 1)[1].split(" FROM ", 1)[0]
         assert "_sample_weight" in segment
+    assert "sum(_sample_weight)" in queries["crawler_disparity_candidates"][0]
     assert "e._sample_weight AS _sample_weight" in queries["shield_path_degradation"][0]
     assert "_sample_weight" in timeout_sql.split("prepared AS (", 1)[1].split(" FROM ", 1)[0]
 

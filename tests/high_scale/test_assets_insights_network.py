@@ -470,8 +470,8 @@ def test_crawler_disparity_window_sampling_and_cutwww_domain_referer(monkeypatch
         None,
         force_refresh=True,
     )
-    crawler_q = next(q for q, _, _ in client.calls if "/* insight:crawler_disparity */" in q)
-    assert "sumIf(_sample_weight, is_w) * 4 AS w_cnt" in crawler_q
+    crawler_q = next(q for q, _, _ in client.calls if "/* insight:crawler_disparity_candidates */" in q)
+    assert "sum(_sample_weight) * 4 AS w_crawls" in crawler_q
 
 
 def test_batch_window_and_baseline_sampling_across_four_heavy_batches() -> None:

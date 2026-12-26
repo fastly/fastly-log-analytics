@@ -562,7 +562,7 @@ def test_insights_batches_window_sampling_and_candidate_prewhere_optimizations()
         for q, _, _ in eval_client.calls
         if (
             "/* insight:batch_" in q
-            or "/* insight:crawler_disparity */" in q
+            or "/* insight:crawler_disparity_candidates */" in q
             or "/* insight:stale_browser_version */" in q
             or "/* insight:shield_path_degradation */" in q
         )
@@ -576,7 +576,7 @@ def test_insights_batches_window_sampling_and_candidate_prewhere_optimizations()
         "/* insight:batch_latency_dim */",
         "/* insight:batch_url_perf_candidates */",
         "/* insight:batch_network_asn_candidates */",
-        "/* insight:crawler_disparity */",
+        "/* insight:crawler_disparity_candidates */",
     )
     for marker in sampled_markers:
         matched = [q for q in eval_client.calls if marker in q[0]]

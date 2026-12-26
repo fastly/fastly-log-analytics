@@ -964,59 +964,93 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
     rb_expr = "ifNull(toInt64(`_cf_resp_bytes`), 0)" if is_v2 else "toInt64OrZero(custom_fields['resp_bytes'])"
 
     def _build_bot_eff_sql(sample_clause: str) -> str:
-        has_ref_ua = (
-            "positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
-            "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0"
-        )
         if is_real_ch:
-            ref_cond = (
-                f"{ip_non_empty} AND ((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
-                f"OR {has_ref_ua}) AND NOT multiSearchAnyCaseInsensitive(custom_fields['ua'], "
+            has_ref_ua_expr = "multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher'])"
+            not_bot_expr = (
+                "NOT multiSearchAnyCaseInsensitive(ua, "
                 "['bot', 'crawler', 'spider', 'slurp', 'archiver', 'scraper', 'externalagent', 'extended', 'headless'])"
             )
-            ref_stem = (
-                f"ifNull(nullIf(if({has_ref_ua}, "
-                "lower(extract(custom_fields['ua'], '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), ''), ''), "
-                "lower(extract(custom_fields['referer'], '(?i)https?://(?:www\\\\.)?([^/.:;\\\\s]+)')))"
-            )
+            ua_extract_expr = "lower(extract(ua, '(?i)([a-z0-9]+)-(?:user|externalfetcher)'))"
+            ref_extract_expr = "lower(extract(referer, '(?i)https?://(?:www\\\\.)?([^/.:;\\\\s]+)'))"
         else:
-            ref_cond = (
-                f"{ip_non_empty} AND ((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
-                f"OR {has_ref_ua}) AND NOT match(lower(custom_fields['ua']), "
-                "'(bot|crawler|spider|slurp|archiver|scraper|externalagent|extended|headless)')"
+            has_ref_ua_expr = (
+                "toUInt8(positionCaseInsensitive(ua, '-user') > 0 "
+                "OR positionCaseInsensitive(ua, '-externalfetcher') > 0)"
             )
-            ref_stem = (
-                f"ifNull(nullIf(if({has_ref_ua}, "
-                "extract(lower(custom_fields['ua']), '([a-z0-9]+)-(?:user|externalfetcher)'), ''), ''), "
-                "extract(lower(custom_fields['referer']), 'https?://(?:www\\\\.)?([^/.:;\\\\s]+)'))"
+            not_bot_expr = (
+                "NOT match(lower(ua), '(bot|crawler|spider|slurp|archiver|scraper|externalagent|extended|headless)')"
             )
+            ua_extract_expr = "extract(lower(ua), '([a-z0-9]+)-(?:user|externalfetcher)')"
+            ref_extract_expr = "extract(lower(referer), 'https?://(?:www\\\\.)?([^/.:;\\\\s]+)')"
         return f"""
     SELECT kind, key, cnt, resp_bytes, site_cnt, site_resp_bytes
     FROM (
         SELECT
-            if(startsWith(pkey, '0'), 'ua', 'ref') AS kind,
-            substring(pkey, 2) AS key,
-            if(startsWith(pkey, '0'), cnt, ref_ips) AS cnt,
-            if(startsWith(pkey, '0'), resp_bytes, toInt64(0)) AS resp_bytes,
-            if(startsWith(pkey, '0'), sumIf(cnt, startsWith(pkey, '0')) OVER (), toUInt64(0)) AS site_cnt,
-            if(startsWith(pkey, '0'), ifNull(sumIf(resp_bytes, startsWith(pkey, '0')) OVER (), 0), toInt64(0)) AS site_resp_bytes,
-            row_number() OVER (PARTITION BY startsWith(pkey, '0'), substring(pkey, 2) != '' ORDER BY resp_bytes DESC, cnt DESC) AS rn
+            if(g_ua = 0, 'ua', 'ref') AS kind,
+            if(g_ua = 0, ua, ref_stem) AS key,
+            if(g_ua = 0, raw_cnt, ref_ips) AS cnt,
+            if(g_ua = 0, raw_resp_bytes, toInt64(0)) AS resp_bytes,
+            if(g_ua = 0, sumIf(raw_cnt, g_ua = 0) OVER (), toUInt64(0)) AS site_cnt,
+            if(g_ua = 0, ifNull(sumIf(raw_resp_bytes, g_ua = 0) OVER (), 0), toInt64(0)) AS site_resp_bytes,
+            row_number() OVER (PARTITION BY g_ua = 0, if(g_ua = 0, ua, ref_stem) != '' ORDER BY raw_resp_bytes DESC, raw_cnt DESC) AS rn
         FROM (
             SELECT
-                concat(if(is_ref = 0, '0', '1'), if(is_ref = 0, ua, ref_stem)) AS pkey,
-                count() AS cnt,
-                ifNull(sumIf(rb, is_ref = 0), 0) AS resp_bytes,
-                {uniq_fn}If(ip, is_ref = 1) AS ref_ips
+                grouping(ua) AS g_ua,
+                grouping(ref_stem) AS g_ref,
+                ua,
+                ref_stem,
+                count() AS raw_cnt,
+                ifNull(sum(rb), 0) AS raw_resp_bytes,
+                {uniq_fn}If(ip, ref_stem != '') AS ref_ips
             FROM (
                 SELECT
-                    custom_fields['ua'] AS ua,
-                    {rb_expr} AS rb,
-                    {ip_sel},
-                    if({ref_cond}, {ref_stem}, '') AS ref_stem
-                FROM {scope.table} {where_kw} __WHERE__{sample_clause}
+                    ua,
+                    rb,
+                    ip,
+                    if(ua_stem != '', ua_stem, if(is_ref_cand AND has_ref, {ref_extract_expr}, '')) AS ref_stem
+                FROM (
+                    SELECT
+                        ua,
+                        rb,
+                        ip,
+                        referer,
+                        has_ref,
+                        is_ref_cand,
+                        if(is_ref_cand AND has_ref_ua, {ua_extract_expr}, '') AS ua_stem
+                    FROM (
+                        SELECT
+                            ua,
+                            rb,
+                            ip,
+                            referer,
+                            has_ref,
+                            has_ref_ua,
+                            if(has_ip AND (has_ref OR has_ref_ua), if(ua != '', {not_bot_expr}, toUInt8(1)), toUInt8(0)) AS is_ref_cand
+                        FROM (
+                            SELECT
+                                ua,
+                                rb,
+                                ip,
+                                referer,
+                                has_ip,
+                                has_ref,
+                                if(has_ip AND ua != '', {has_ref_ua_expr}, toUInt8(0)) AS has_ref_ua
+                            FROM (
+                                SELECT
+                                    custom_fields['ua'] AS ua,
+                                    {rb_expr} AS rb,
+                                    {ip_sel},
+                                    custom_fields['referer'] AS referer,
+                                    {ip_non_empty} AS has_ip,
+                                    (custom_fields['referer'] != '' AND custom_fields['referer'] != '-') AS has_ref
+                                FROM {scope.table} {where_kw} __WHERE__{sample_clause}
+                            )
+                        )
+                    )
+                )
             )
-            ARRAY JOIN if(ref_stem != '', [toUInt8(0), toUInt8(1)], [toUInt8(0)]) AS is_ref
-            GROUP BY pkey
+            GROUP BY GROUPING SETS ((ua), (ref_stem))
+            HAVING g_ua = 0 OR (g_ref = 0 AND ref_stem != '')
         )
     )
     WHERE kind = 'ref' OR (key != '' AND rn <= 2000)

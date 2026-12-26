@@ -2048,16 +2048,19 @@ def test_filter_empty_stale_batches_chunks_large_uuid_sets(settings, monkeypatch
 
     def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
         calls.append((data["query"], dict(data)))
-        return [{"batch_id": bid} for bid in non_empty_bids if f"'{bid}'" in data["query"]]
+        raw = data.get("param_batch_ids", "")
+        return [{"batch_id": bid} for bid in non_empty_bids if f"'{bid}'" in raw]
 
     c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
     try:
         monkeypatch.setattr(c, "_request", _fake_request)
         empty = c._filter_empty_stale_batches("svc_alpha", "request", dict.fromkeys([*stale_bids, "not-a-uuid"], 1))
-        assert len(calls) == 3
-        assert all(f"toUUID('{bid}')" in sql for (sql, _), bid in zip(calls, stale_bids[::1000], strict=True))
-        assert all(len(sql.encode("utf-8")) < 65536 for sql, _ in calls)
-        assert all("not-a-uuid" not in sql for sql, _ in calls)
+        assert len(calls) == 1
+        sql, data = calls[0]
+        assert "PREWHERE batch_id IN {batch_ids:Array(UUID)}" in sql
+        assert len(sql.encode("utf-8")) < 512
+        assert "not-a-uuid" not in data["param_batch_ids"]
+        assert all(f"'{bid}'" in data["param_batch_ids"] for bid in (stale_bids[0], stale_bids[1500], stale_bids[2499]))
         assert empty == set(stale_bids) - non_empty_bids
     finally:
         c.close()
@@ -2085,7 +2088,7 @@ def test_request_aggregates_v2_uses_dimension_prewhere_and_dirty_marks(settings,
         c.close()
 
     assert len(probe_sqls) == 2
-    assert all(f"PREWHERE dimension = 'status' AND batch_id IN (toUUID('{bid}'))" in sql for sql in probe_sqls)
+    assert all("PREWHERE dimension = 'status' AND batch_id IN {batch_ids:Array(UUID)}" in sql for sql in probe_sqls)
     assert any("FROM `request_aggregates` " in sql for sql in probe_sqls)
     assert any("FROM `request_aggregates_v2` " in sql for sql in probe_sqls)
 
@@ -2158,7 +2161,7 @@ def test_stale_batch_probe_includes_agg_v2_when_flag_enabled(
     assert len(probe_sqls) == len(expected_tables)
     for table, sql in zip(expected_tables, probe_sqls, strict=True):
         assert f"FROM `{table}` " in sql
-        assert f"PREWHERE dimension = 'status' AND batch_id IN (toUUID('{bid}'))" in sql
+        assert "PREWHERE dimension = 'status' AND batch_id IN {batch_ids:Array(UUID)}" in sql
 
 
 @pytest.mark.no_postgres
@@ -2254,7 +2257,7 @@ def test_domain_tables_and_stale_batch_probe_include_perf_dims_v2_when_flag_enab
     assert len(probe_sqls) == len(expected_tables)
     for table, sql in zip(expected_tables, probe_sqls, strict=True):
         assert f"FROM `{table}` " in sql
-        assert f"PREWHERE batch_id IN (toUUID('{bid}'))" in sql
+        assert "PREWHERE batch_id IN {batch_ids:Array(UUID)}" in sql
         assert "dimension = 'status'" not in sql
 
 
@@ -2814,8 +2817,9 @@ def test_empty_stale_verdict_is_reprobed_when_the_batch_gets_a_newer_publication
     def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
         sql = data["query"]
         if "FROM `request_facts`" in sql:
-            probes.append(sql)
-            return [{"batch_id": bid} for bid in landed if f"'{bid}'" in sql]
+            raw = data.get("param_batch_ids", "")
+            probes.append(raw)
+            return [{"batch_id": bid} for bid in landed if f"'{bid}'" in raw]
         return [
             {"domain": "request", "batch_id": bid, "is_stale": 1, "latest_version": versions[bid]} for bid in stale_bids
         ]
