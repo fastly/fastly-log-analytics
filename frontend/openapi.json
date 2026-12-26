@@ -66110,6 +66110,17 @@
             ],
             "title": "Kv Class B Rate Per Million"
           },
+          "kv_storage_rate_per_gb_month": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Storage Rate Per Gb Month"
+          },
           "min_billed_days": {
             "anyOf": [
               {
@@ -66424,6 +66435,17 @@
               }
             ],
             "title": "Kv Class B Rate Per Million"
+          },
+          "kv_storage_rate_per_gb_month": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Storage Rate Per Gb Month"
           },
           "min_billed_days": {
             "anyOf": [
@@ -82273,6 +82295,17 @@
             ],
             "title": "Kv Class B Rate Per Million"
           },
+          "kv_storage_rate_per_gb_month": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Storage Rate Per Gb Month"
+          },
           "min_billed_days": {
             "anyOf": [
               {
@@ -82462,6 +82495,17 @@
               }
             ],
             "title": "Kv Class B Rate Per Million"
+          },
+          "kv_storage_rate_per_gb_month": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kv Storage Rate Per Gb Month"
           },
           "min_billed_days": {
             "anyOf": [

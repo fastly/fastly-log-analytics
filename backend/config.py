@@ -1367,6 +1367,7 @@ class _UsageLoggingConfigModel(BaseModel):
     compute_vcpu_rounding_ms: float = 10
     kv_class_a_rate_per_million: float = 6.5
     kv_class_b_rate_per_million: float = 0.55
+    kv_storage_rate_per_gb_month: float = 0.5
     min_billed_days: int = 30
     billing_zone: str = "MBZ200"
 

@@ -12990,6 +12990,8 @@ export interface components {
             kv_class_a_rate_per_million?: number | null;
             /** Kv Class B Rate Per Million */
             kv_class_b_rate_per_million?: number | null;
+            /** Kv Storage Rate Per Gb Month */
+            kv_storage_rate_per_gb_month?: number | null;
             /** Min Billed Days */
             min_billed_days?: number | null;
             /**
@@ -13091,6 +13093,8 @@ export interface components {
             kv_class_a_rate_per_million?: number | null;
             /** Kv Class B Rate Per Million */
             kv_class_b_rate_per_million?: number | null;
+            /** Kv Storage Rate Per Gb Month */
+            kv_storage_rate_per_gb_month?: number | null;
             /** Min Billed Days */
             min_billed_days?: number | null;
             /**
@@ -18098,6 +18102,8 @@ export interface components {
             kv_class_a_rate_per_million?: number | null;
             /** Kv Class B Rate Per Million */
             kv_class_b_rate_per_million?: number | null;
+            /** Kv Storage Rate Per Gb Month */
+            kv_storage_rate_per_gb_month?: number | null;
             /** Min Billed Days */
             min_billed_days?: number | null;
             /** Billing Zone */
@@ -18143,6 +18149,8 @@ export interface components {
             kv_class_a_rate_per_million?: number | null;
             /** Kv Class B Rate Per Million */
             kv_class_b_rate_per_million?: number | null;
+            /** Kv Storage Rate Per Gb Month */
+            kv_storage_rate_per_gb_month?: number | null;
             /** Min Billed Days */
             min_billed_days?: number | null;
             /** Billing Zone */

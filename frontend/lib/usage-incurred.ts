@@ -17,6 +17,7 @@ export const INCURRED_PRICING_MODES = {
   kv_class_a: 'flat',
   kv_class_b: 'flat',
   kv_storage: 'flat_after_free',
+  secrets: 'flat_after_free',
 } as const satisfies Record<string, PricingMode>
 
 export type FreeTierInfo = {

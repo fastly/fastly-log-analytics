@@ -166,6 +166,7 @@ describe("shared/pricing_manifest.json parity", () => {
       cdn_request_rate_per_10k: "rate_cdn_request_rate_per_10k",
       kv_class_a_rate_per_million: "rate_kv_class_a_rate_per_million",
       kv_class_b_rate_per_million: "rate_kv_class_b_rate_per_million",
+      kv_storage_rate_per_gb_month: "rate_kv_storage_rate_per_gb_month",
       secret_rate_per_month: "rate_secret_rate_per_month",
     };
     for (const [key, fnName] of Object.entries(fnMap)) {

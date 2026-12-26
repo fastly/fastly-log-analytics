@@ -10,6 +10,7 @@
 
 import { sqlEscape } from "@/lib/sqlBuilder";
 import { duckSqlString, getDuckDBEngine, interpolateSqlParams, type DuckDBReadContext, type DuckDBColumnType } from "./dashboard/duckdb";
+import { QueryConsolidator } from "./dashboard/consolidator";
 import { Hll } from "./dashboard/hll";
 import {
   BOT_UA_CLASSIFY_LIMIT,
@@ -1324,26 +1325,88 @@ export async function executeSecurityAggregates(
     tasks.push(runCoalescedSecurityDists(req, client, availableColumns, sections, response));
   }
 
+  const activeBreakdowns: CloudDimensionBreakdownSpec<SecuritySectionName, unknown>[] = [];
   for (const spec of Object.values(SECURITY_DIMENSION_BREAKDOWNS) as readonly CloudDimensionBreakdownSpec<SecuritySectionName, unknown>[]) {
     if (!sections.has(spec.section)) continue;
     if (spec.requireAvailableColumn && !availableColumns.has(spec.field)) {
       (response as Record<string, unknown>)[spec.section] = [];
       continue;
     }
+    activeBreakdowns.push(spec);
+  }
+  if (customSecurityClient === null && activeBreakdowns.length >= 2) {
     tasks.push(
       (async () => {
         const { whereSql, params } = buildBaseWhere(req, availableColumns);
         const ipCol = securityIpExpr(availableColumns);
-        const { sql, params: sqlParams } = buildDimensionBreakdownSql(spec, {
-          whereSql,
-          params,
-          ipCol,
-          availableColumns,
-        });
-        const rows = await client.query(sql, sqlParams, req.signal);
-        (response as Record<string, unknown>)[spec.section] = shapeDimensionBreakdownRows(spec, rows);
+        const needsIp = activeBreakdowns.some((spec) => spec.includeUniqIp);
+        const baseCols = [
+          ...(needsIp ? [`${ipCol} AS __sec_ip`] : []),
+          ...activeBreakdowns.map((spec) => `CAST(${spec.field} AS VARCHAR) AS __dim_${spec.section}`),
+        ];
+        const consolidator = new QueryConsolidator(client);
+        const shareSpecs = activeBreakdowns.filter((spec) => spec.includeSharePct);
+        if (shareSpecs.length > 0) {
+          const metrics: Record<string, string> = {};
+          for (const spec of shareSpecs) {
+            metrics[`tot_${spec.section}`] =
+              `COUNT(*) FILTER (WHERE __dim_${spec.section} IS NOT NULL AND __dim_${spec.section} != '')`;
+          }
+          consolidator.add({ key: "totals", dimensions: [], metrics });
+        }
+        for (const spec of activeBreakdowns) {
+          const dim = `__dim_${spec.section}`;
+          const metrics: Record<string, string> = { request_count: "COUNT(*)" };
+          if (spec.includeUniqIp) {
+            metrics.ip_count = "COUNT(DISTINCT __sec_ip)";
+          }
+          consolidator.add({
+            key: spec.section,
+            dimensions: [dim],
+            metrics,
+            having: `${dim} IS NOT NULL AND ${dim} != ''`,
+            orderBy: spec.tieBreakAsc ? `request_count DESC, ${dim} ASC` : "request_count DESC",
+            limit: spec.limit,
+          });
+        }
+        const fromWhere = `FROM (SELECT ${baseCols.join(", ")} FROM logs WHERE (${whereSql})) AS __sec_base`;
+        const grouped = await consolidator.execute(fromWhere, params, req.signal);
+        const totalsRow = grouped.totals?.[0] ?? {};
+        for (const spec of activeBreakdowns) {
+          const dim = `__dim_${spec.section}`;
+          const total = spec.includeSharePct ? toNum(totalsRow[`tot_${spec.section}`], 0) : 0;
+          const rows = (grouped[spec.section] ?? []).map((r) => {
+            const count = toNum(r.request_count, 0);
+            return {
+              [spec.keyField]: r[dim],
+              request_count: count,
+              ...(spec.includeUniqIp ? { ip_count: r.ip_count } : {}),
+              ...(spec.includeSharePct
+                ? { share_pct: total > 0 ? Math.round((count * 100.0 / total) * 100) / 100 : 0.0 }
+                : {}),
+            };
+          });
+          (response as Record<string, unknown>)[spec.section] = shapeDimensionBreakdownRows(spec, rows);
+        }
       })(),
     );
+  } else {
+    for (const spec of activeBreakdowns) {
+      tasks.push(
+        (async () => {
+          const { whereSql, params } = buildBaseWhere(req, availableColumns);
+          const ipCol = securityIpExpr(availableColumns);
+          const { sql, params: sqlParams } = buildDimensionBreakdownSql(spec, {
+            whereSql,
+            params,
+            ipCol,
+            availableColumns,
+          });
+          const rows = await client.query(sql, sqlParams, req.signal);
+          (response as Record<string, unknown>)[spec.section] = shapeDimensionBreakdownRows(spec, rows);
+        })(),
+      );
+    }
   }
 
   if (!coalesceDists && sections.has("fingerprint_coverage")) {
