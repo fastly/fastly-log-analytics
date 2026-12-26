@@ -182,6 +182,9 @@ def _scoring_source(
         score_expr = "`_cf_edge_score` AS edge_score, "
         l1_expr = "`_cf_edge_score_l1` AS edge_score_l1, "
         l2_expr = "`_cf_edge_score_l2` AS edge_score_l2, "
+        edge_sid_expr = "`_cf_edge_sid` AS edge_sid, "
+        compliance_col = "`_cf_edge_cookie_compliance`"
+        reason_expr = "nullIf(`_cf_edge_score_reason`, '') AS edge_score_reason, "
         rtt_expr = "`_cf_edge_score_rtt_us` AS edge_score_rtt_us, "
         exec_expr = "`_cf_edge_score_exec_us` AS edge_score_exec_us "
     else:
@@ -191,6 +194,9 @@ def _scoring_source(
         score_expr = "toFloat64OrNull(custom_fields['edge_score']) AS edge_score, "
         l1_expr = "toFloat64OrNull(custom_fields['edge_score_l1']) AS edge_score_l1, "
         l2_expr = "toFloat64OrNull(custom_fields['edge_score_l2']) AS edge_score_l2, "
+        edge_sid_expr = "custom_fields['edge_sid'] AS edge_sid, "
+        compliance_col = "custom_fields['edge_cookie_compliance']"
+        reason_expr = "nullIf(custom_fields['edge_score_reason'], '') AS edge_score_reason, "
         rtt_expr = "toInt64OrNull(custom_fields['edge_score_rtt_us']) AS edge_score_rtt_us, "
         exec_expr = "toInt64OrNull(custom_fields['edge_score_exec_us']) AS edge_score_exec_us "
     return (
@@ -203,17 +209,17 @@ def _scoring_source(
         "custom_fields['ua'] AS ua, "
         f"{status_expr}"
         f"{edge_expr}"
-        "custom_fields['edge_sid'] AS edge_sid, "
+        f"{edge_sid_expr}"
         f"{score_expr}"
         f"{l1_expr}"
         f"{l2_expr}"
         "transform("
-        "lower(trimBoth(custom_fields['edge_cookie_compliance'])), "
+        f"lower(trimBoth({compliance_col})), "
         "['', 'missin', 'unknow', 'tamper', 'expire'], "
         "[CAST(NULL, 'Nullable(String)'), 'missing', 'unknown', 'tampered', 'expired'], "
-        "CAST(lower(trimBoth(custom_fields['edge_cookie_compliance'])), 'Nullable(String)')"
+        f"CAST(lower(trimBoth({compliance_col})), 'Nullable(String)')"
         ") AS edge_cookie_compliance, "
-        "nullIf(custom_fields['edge_score_reason'], '') AS edge_score_reason, "
+        f"{reason_expr}"
         f"{rtt_expr}"
         f"{exec_expr}"
         f"FROM {table_name} "
@@ -1112,7 +1118,8 @@ def _composite_aggregates_rows(
             ]
             inner_select += ["edge_score", "_has_score"]
         if need_lat_health or need_reasons:
-            inner_with.append("custom_fields['edge_score_reason'] AS _reason_raw")
+            reason_col = "`_cf_edge_score_reason`" if is_v2 else "custom_fields['edge_score_reason']"
+            inner_with.append(f"{reason_col} AS _reason_raw")
         if need_lat_health:
             if is_v2:
                 prewhere_flags += ["ifNull(`_cf_edge` = 1, 0)", score_present]
@@ -1130,9 +1137,10 @@ def _composite_aggregates_rows(
                 edge_expr,
                 "(_edge OR _has_score) AS _is_edge",
             ]
+            sid_col = "`_cf_edge_sid`" if is_v2 else "custom_fields['edge_sid']"
             inner_select += [
                 "_is_edge",
-                "if(_has_score, custom_fields['edge_sid'], '') AS edge_sid",
+                f"if(_has_score, {sid_col}, '') AS edge_sid",
                 "(_is_edge AND _reason_raw != '' AND positionCaseInsensitive(_reason_raw, 'compute-unavailable') > 0) AS _is_unavail",
                 l2_expr,
             ]
@@ -1154,10 +1162,10 @@ def _composite_aggregates_rows(
             inner_select.append("_reasons")
 
         if need_comp:
-            prewhere_flags.append("custom_fields['edge_cookie_compliance'] != ''")
+            comp_col = "`_cf_edge_cookie_compliance`" if is_v2 else "custom_fields['edge_cookie_compliance']"
+            prewhere_flags.append(f"{comp_col} != ''")
             inner_with += [
-                "if(custom_fields['edge_cookie_compliance'] != '', "
-                "lower(trimBoth(custom_fields['edge_cookie_compliance'])), '') AS _comp_raw",
+                f"if({comp_col} != '', lower(trimBoth({comp_col})), '') AS _comp_raw",
                 "if(_comp_raw != '', "
                 "transform(_comp_raw, ['missin', 'unknow', 'tamper', 'expire'], "
                 "['missing', 'unknown', 'tampered', 'expired'], _comp_raw), '') AS compliance",
@@ -1726,11 +1734,9 @@ def _fetch_threshold_hist(
     *,
     labels_only: bool = False,
 ) -> dict[str, Any]:
-    score_present = (
-        "isNotNull(`_cf_edge_score`)"
-        if f" FROM {REQUEST_FACTS_V2_TABLE} " in src
-        else "custom_fields['edge_score'] != ''"
-    )
+    is_v2 = f" FROM {REQUEST_FACTS_V2_TABLE} " in src
+    score_present = "isNotNull(`_cf_edge_score`)" if is_v2 else "custom_fields['edge_score'] != ''"
+    sid_col = "`_cf_edge_sid`" if is_v2 else "custom_fields['edge_sid']"
     if labels_only:
         if not labeled_pairs:
             return {"good_bins": [0] * _THRESHOLD_BINS, "bad_bins": [0] * _THRESHOLD_BINS}
@@ -1738,7 +1744,7 @@ def _fetch_threshold_hist(
         if not params:
             return {"good_bins": [0] * _THRESHOLD_BINS, "bad_bins": [0] * _THRESHOLD_BINS}
         sids_in = ", ".join(f"{{{k}:String}}" for k in params)
-        filtered_src = _with_src_prewhere(src, score_present, f"custom_fields['edge_sid'] IN ({sids_in})")
+        filtered_src = _with_src_prewhere(src, score_present, f"{sid_col} IN ({sids_in})")
         sql = f"""
             SELECT
                 {_THRESHOLD_SCORE_BIN_SQL},
@@ -1766,7 +1772,7 @@ def _fetch_threshold_hist(
             bad_bins[idx] += int(r.get("bad_cnt") or 0)
         return {"good_bins": good_bins, "bad_bins": bad_bins}
 
-    filtered_src = _with_src_prewhere(src, score_present, "custom_fields['edge_sid'] != ''")
+    filtered_src = _with_src_prewhere(src, score_present, f"{sid_col} != ''")
     if labeled_pairs:
         good_cond, bad_cond, params = _label_sid_conditions(labeled_pairs)
         sql = f"""

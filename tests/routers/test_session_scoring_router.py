@@ -3677,3 +3677,102 @@ def test_scoring_analytics_and_threshold_preview_share_empty_histogram(monkeypat
     )
     assert len(sql_calls) == 1
     assert tp_p["total_scored_sessions"] == 2
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_scoring_v2_uses_materialized_edge_columns_while_v1_preserves_map(monkeypatch) -> None:
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    ts_pred = "timestamp >= now() - INTERVAL 24 HOUR"
+    captured: list[str] = []
+
+    def _capture_query(_sid: str, sql: str, _params=()) -> list[dict]:
+        captured.append(sql)
+        return []
+
+    monkeypatch.setattr(_sa, "query_logs", _capture_query)
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    v2_src = _sa._scoring_source("t", set(), ts_predicate=ts_pred)
+    captured.clear()
+    _sa._composite_aggregates_rows(
+        "svc1",
+        v2_src,
+        ts_pred,
+        "hour",
+        True,
+        True,
+        need_dist=True,
+        need_comp=True,
+        need_lat_health=True,
+        need_reasons=True,
+    )
+    _sa._fetch_threshold_hist("svc1", v2_src, ts_pred, [("sid-1", "bad")], labels_only=False)
+    _sa._fetch_threshold_hist("svc1", v2_src, ts_pred, [("sid-1", "bad")], labels_only=True)
+    assert len(captured) == 3
+    v2_comp_sql, v2_hist_sql, v2_label_sql = captured
+
+    assert "/* scoring:composite */" in v2_comp_sql
+    assert "FROM request_facts_v2 PREWHERE " in v2_comp_sql
+    assert "custom_fields[" not in v2_comp_sql
+    for col in (
+        "`_cf_edge_sid`",
+        "`_cf_edge_cookie_compliance`",
+        "`_cf_edge_score_reason`",
+        "isNotNull(`_cf_edge_score`)",
+    ):
+        assert col in v2_comp_sql
+    assert "`_cf_edge_cookie_compliance` != ''" in v2_comp_sql
+
+    for sql in (v2_hist_sql, v2_label_sql):
+        assert "FROM request_facts_v2 PREWHERE " in sql
+        assert "custom_fields['edge_" not in sql
+        for col in (
+            "`_cf_edge_sid`",
+            "`_cf_edge_cookie_compliance`",
+            "`_cf_edge_score_reason`",
+            "isNotNull(`_cf_edge_score`)",
+        ):
+            assert col in sql
+    assert "`_cf_edge_sid` != ''" in v2_hist_sql
+    assert "`_cf_edge_sid` IN ({bad_sid_0:String})" in v2_label_sql
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+    v1_src = _sa._scoring_source("t", set(), ts_predicate=ts_pred)
+    captured.clear()
+    _sa._composite_aggregates_rows(
+        "svc1",
+        v1_src,
+        ts_pred,
+        "hour",
+        True,
+        True,
+        need_dist=True,
+        need_comp=True,
+        need_lat_health=True,
+        need_reasons=True,
+    )
+    _sa._fetch_threshold_hist("svc1", v1_src, ts_pred, [("sid-1", "bad")], labels_only=False)
+    _sa._fetch_threshold_hist("svc1", v1_src, ts_pred, [("sid-1", "bad")], labels_only=True)
+    assert len(captured) == 3
+    v1_comp_sql, v1_hist_sql, v1_label_sql = captured
+
+    assert "FROM request_facts PREWHERE " in v1_comp_sql
+    for expr in (
+        "custom_fields['edge_sid']",
+        "custom_fields['edge_cookie_compliance']",
+        "custom_fields['edge_score_reason']",
+        "custom_fields['edge_score'] != ''",
+    ):
+        assert expr in v1_comp_sql
+    for col in ("`_cf_edge_sid`", "`_cf_edge_cookie_compliance`", "`_cf_edge_score_reason`"):
+        assert col not in v1_comp_sql
+        assert col not in v1_hist_sql
+        assert col not in v1_label_sql
+    assert "custom_fields['edge_sid'] != ''" in v1_hist_sql
+    assert "custom_fields['edge_sid'] IN ({bad_sid_0:String})" in v1_label_sql
+    for sql in (v1_hist_sql, v1_label_sql):
+        assert "custom_fields['edge_cookie_compliance']" in sql
+        assert "custom_fields['edge_score_reason']" in sql
+        assert "custom_fields['edge_score'] != ''" in sql
