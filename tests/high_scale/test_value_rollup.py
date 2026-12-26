@@ -8,7 +8,7 @@ import re
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -32,6 +32,8 @@ from backend.high_scale.archive.clickhouse_batch import _extract_custom_fields, 
 from backend.high_scale.ingest_controller.service import _ORIGIN_COLUMNS
 from backend.high_scale.performance import value_summary
 from backend.high_scale.value_rollup import (
+    MAX_GAP_MINUTES,
+    MAX_GAP_SPANS,
     VALUE_SUMMARY_SEMANTIC_VERSION,
     hist_percentiles_ms,
     hist_slot_midpoint_us,
@@ -761,7 +763,7 @@ def test_value_rollup_fails_closed_on_filtered_partial_incomplete_and_version(mo
         assert not any(VALUE_SUMMARY_TABLE in sql for sql in calls)
         assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
 
-    # 3. Missing minute in value_minute_summary falls back to raw.
+    # 3. Single missing minute (50% of 2-min window) stitches rollup + raw gap instead of full raw fallback.
     def _seed_missing_minute(sess: Any) -> None:
         bid = str(uuid4())
         events = _sample_batch_a()
@@ -775,8 +777,37 @@ def test_value_rollup_fails_closed_on_filtered_partial_incomplete_and_version(mo
 
     res, calls = _run_case(_seed_missing_minute)
     assert any("value:rollup_coverage" in sql for sql in calls)
-    assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
+    assert any("value:rollup_buckets" in sql for sql in calls)
+    assert any("value:rollup_edges" in sql for sql in calls)
+    assert not any("value:combined_buckets" in sql for sql in calls)
     assert res.overview is not None and res.overview.total_requests == 4
+
+    # 3b. >50% missing minutes (2 of 3 minutes) falls back to full raw scan.
+    def _seed_majority_missing(sess: Any) -> None:
+        bid = str(uuid4())
+        events = [
+            *_sample_batch_a(),
+            {
+                "timestamp": "2026-12-20T10:02:10Z",
+                "url": "/min2",
+                "cache": "HIT",
+                "status": "200",
+                "resp_bytes": "200",
+                "elapsed": "1500",
+            },
+        ]
+        only_min_0 = [ev for ev in events if str(ev["timestamp"]).startswith("2026-12-20T10:00:")]
+        _insert_publication(sess, bid, "request")
+        _insert_publication(sess, bid, "request_aggregate")
+        _insert_publication(sess, bid, "value_summary")
+        _insert_request_facts(sess, bid, events)
+        _insert_status_aggregates(sess, bid, events)
+        _insert_value_rollup(sess, bid, only_min_0)
+
+    res, calls = _run_case(_seed_majority_missing, end="2026-12-20T10:03:00Z")
+    assert any("value:rollup_coverage" in sql for sql in calls)
+    assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
+    assert res.overview is not None and res.overview.total_requests == 5
 
     # 4. Partial batch missing in the same minute (val_reqs < agg_reqs) falls back to raw.
     def _seed_short_minute(sess: Any) -> None:
@@ -997,10 +1028,9 @@ def test_value_rollup_narrows_top_bots_prewhere_and_parallelizes_residual_io(mon
                     return [
                         {
                             "val_rows": 2,
-                            "bad_sem_ver": 0,
-                            "uncovered_minutes": 0,
-                            "short_minutes": 0,
-                            "pending_value": 0,
+                            "covered_minutes": 2,
+                            "gap_minutes": 0,
+                            "gap_buckets": [],
                         }
                     ]
                 if "value:rollup_buckets" in sql:
@@ -1067,10 +1097,9 @@ def test_value_rollup_reuses_buckets_and_rollup_for_fastly_reported_window(monke
                 return [
                     {
                         "val_rows": 180,
-                        "bad_sem_ver": 0,
-                        "uncovered_minutes": 0,
-                        "short_minutes": 0,
-                        "pending_value": 0,
+                        "covered_minutes": 180,
+                        "gap_minutes": 0,
+                        "gap_buckets": [],
                     }
                 ]
             if "value:rollup_buckets" in sql:
@@ -1156,3 +1185,391 @@ def test_value_rollup_reuses_buckets_and_rollup_for_fastly_reported_window(monke
     )
     raw_rep_sql = next(sql for sql in calls if "value:fastly_reported_window" in sql)
     assert "FROM request_facts PREWHERE service_id={service_id:String}" in raw_rep_sql
+
+
+def test_query_value_rollup_gap_caps_and_all_gaps_return_none() -> None:
+    base = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+
+    class _CovClient:
+        def __init__(self, cov_row: dict[str, Any]) -> None:
+            self._cov_row = cov_row
+            self.calls: list[str] = []
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            self.calls.append(sql)
+            if "value:rollup_coverage" in sql:
+                return [self._cov_row]
+            if "value:rollup_buckets" in sql:
+                return [{"bucket": "2026-12-20 10:00:00", "total": 1}]
+            return []
+
+    def _ts(minute: int) -> int:
+        return int((base + timedelta(minutes=minute)).timestamp())
+
+    # All value_minute_summary minutes are gaps (covered_minutes == 0) -> return None cleanly.
+    c_all_gap = _CovClient({"val_rows": 2, "covered_minutes": 0, "gap_minutes": 2, "gap_buckets": [_ts(0), _ts(1)]})
+    assert (
+        query_value_rollup_buckets(
+            _make_service(c_all_gap),
+            base,
+            base + timedelta(minutes=6),
+            60,
+            {"overview"},
+            edge_query_fn=lambda _edges: [],
+        )
+        is None
+    )
+    assert len(c_all_gap.calls) == 1
+
+    # Gap with edge_query_fn=None fails closed.
+    c_no_edge = _CovClient({"val_rows": 3, "covered_minutes": 3, "gap_minutes": 1, "gap_buckets": [_ts(1)]})
+    assert (
+        query_value_rollup_buckets(_make_service(c_no_edge), base, base + timedelta(minutes=4), 60, {"overview"})
+        is None
+    )
+    assert len(c_no_edge.calls) == 1
+
+    # Gap > 50% of window minutes fails closed.
+    c_over_half = _CovClient(
+        {"val_rows": 2, "covered_minutes": 2, "gap_minutes": 3, "gap_buckets": [_ts(1), _ts(2), _ts(3)]}
+    )
+    assert (
+        query_value_rollup_buckets(
+            _make_service(c_over_half),
+            base,
+            base + timedelta(minutes=5),
+            60,
+            {"overview"},
+            edge_query_fn=lambda _edges: [],
+        )
+        is None
+    )
+
+    # Disjoint gap spans > MAX_GAP_SPANS fails closed.
+    many_gaps = [_ts(i * 2 + 1) for i in range(MAX_GAP_SPANS + 1)]
+    c_many_spans = _CovClient(
+        {"val_rows": 20, "covered_minutes": 20, "gap_minutes": len(many_gaps), "gap_buckets": many_gaps}
+    )
+    assert (
+        query_value_rollup_buckets(
+            _make_service(c_many_spans),
+            base,
+            base + timedelta(minutes=40),
+            60,
+            {"overview"},
+            edge_query_fn=lambda _edges: [],
+        )
+        is None
+    )
+
+    # gap_minutes > MAX_GAP_MINUTES and truncated gap_buckets fail closed.
+    c_too_many = _CovClient(
+        {"val_rows": 1000, "covered_minutes": 1000, "gap_minutes": MAX_GAP_MINUTES + 1, "gap_buckets": []}
+    )
+    assert (
+        query_value_rollup_buckets(
+            _make_service(c_too_many),
+            base,
+            base + timedelta(minutes=2000),
+            60,
+            {"overview"},
+            edge_query_fn=lambda _edges: [],
+        )
+        is None
+    )
+    c_trunc = _CovClient({"val_rows": 3, "covered_minutes": 3, "gap_minutes": 2, "gap_buckets": [_ts(1)]})
+    assert (
+        query_value_rollup_buckets(
+            _make_service(c_trunc),
+            base,
+            base + timedelta(minutes=5),
+            60,
+            {"overview"},
+            edge_query_fn=lambda _edges: [],
+        )
+        is None
+    )
+
+    # Contiguous gap minutes coalesce into [lo, hi) spans, exclude from rollup_buckets, and append after edges.
+    seen_spans: list[tuple[tuple[datetime, datetime], ...]] = []
+    c_ok = _CovClient(
+        {
+            "val_rows": 4,
+            "covered_minutes": 4,
+            "gap_minutes": 3,
+            "gap_buckets": [_ts(1), _ts(2), _ts(4)],
+        }
+    )
+    s_edge = base + timedelta(seconds=15)
+    e_edge = base + timedelta(minutes=7, seconds=30)
+    res = query_value_rollup_buckets(
+        _make_service(c_ok),
+        s_edge,
+        e_edge,
+        60,
+        {"overview"},
+        edge_query_fn=lambda spans: seen_spans.append(spans) or [],
+    )
+    assert res is not None
+    expected_gaps = (
+        (base + timedelta(minutes=1), base + timedelta(minutes=3)),
+        (base + timedelta(minutes=4), base + timedelta(minutes=5)),
+    )
+    assert res.gap_spans == expected_gaps
+    assert seen_spans == [
+        (
+            (s_edge, base + timedelta(minutes=1)),
+            (base + timedelta(minutes=7), e_edge),
+            *expected_gaps,
+        )
+    ]
+    bkt_sql = next(sql for sql in c_ok.calls if "value:rollup_buckets" in sql)
+    assert "AND NOT (" in bkt_sql
+    assert "2026-12-20 10:01:00" in bkt_sql and "2026-12-20 10:03:00" in bkt_sql
+    assert "2026-12-20 10:04:00" in bkt_sql and "2026-12-20 10:05:00" in bkt_sql
+
+
+def test_value_rollup_partial_coverage_gap_stitching_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.repositories import value as value_repo
+
+    def _ev(
+        ts: str,
+        *,
+        cache: str = "HIT",
+        resp_bytes: str = "1000",
+        elapsed: str = "12000",
+        waf: str = "1",
+        waf_resp: str = "200",
+        waf_sig: str = "",
+        proto: str = "HTTP/2",
+        is_ssl: str = "true",
+        is_ipv6: str = "true",
+        is_shield: str = "true",
+        bot_name: str = "",
+        ua: str = "curl/8.0",
+    ) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "timestamp": ts,
+            "url": f"/p/{ts}",
+            "cache": cache,
+            "status": "200",
+            "resp_bytes": resp_bytes,
+            "elapsed": elapsed,
+            "waf": waf,
+            "waf_resp": waf_resp,
+            "waf_sig": waf_sig,
+            "proto": proto,
+            "is_ssl": is_ssl,
+            "is_ipv6": is_ipv6,
+            "is_shield": is_shield,
+            "ua": ua,
+        }
+        if bot_name:
+            row["_bot_name"] = bot_name
+        return row
+
+    # 8-minute window 10:00..10:08 with 3 gap minutes (37.5% <= 50%) in 2 coalesced spans:
+    # - 10:00, 10:03, 10:05, 10:06, 10:07: fully covered (sem_ver=1)
+    # - 10:01: missing from value_minute_summary (coalesces with 10:02 into [10:01, 10:03))
+    # - 10:02: short minute (batch A in rollup, batch A + B in facts/agg -> excluded to avoid double count)
+    # - 10:04: mixed semantic_version (batch A sem_ver=1 + batch B sem_ver=2 -> excluded to avoid double count)
+    events_a = [
+        _ev(
+            "2026-12-20T10:00:20Z",
+            cache="HIT",
+            resp_bytes="1200",
+            elapsed="12000",
+            waf_sig="bot-analysis, verified-bot.googlebot",
+            proto="HTTP/3",
+            bot_name="Googlebot",
+        ),
+        _ev("2026-12-20T10:01:15Z", cache="MISS", resp_bytes="800", elapsed="80000", waf_resp="406", waf_sig="SQLI"),
+        _ev("2026-12-20T10:02:10Z", cache="HIT", resp_bytes="600", elapsed="4500", proto="1.1", is_ssl="false"),
+        _ev("2026-12-20T10:03:25Z", cache="PASS", resp_bytes="500", elapsed="0", is_ipv6="false", waf="0"),
+        _ev("2026-12-20T10:04:10Z", cache="HIT", resp_bytes="900", elapsed="15000", waf_sig="bot-analysis, xss"),
+        _ev("2026-12-20T10:05:30Z", cache="MISS", resp_bytes="1100", elapsed="42000", proto="HTTP/3"),
+        _ev("2026-12-20T10:06:40Z", cache="HIT", resp_bytes="700", elapsed="2500"),
+        _ev("2026-12-20T10:07:50Z", cache="SYNTH", resp_bytes="300", elapsed="500", proto="QUIC"),
+    ]
+    events_b_short = [
+        _ev(
+            "2026-12-20T10:02:40Z",
+            cache="MISS",
+            resp_bytes="1500",
+            elapsed="250000",
+            waf_resp="406",
+            waf_sig="SQLI",
+            bot_name="Bingbot",
+        ),
+    ]
+    events_b_badver = [
+        _ev("2026-12-20T10:04:45Z", cache="MISS", resp_bytes="2000", elapsed="120000", waf_resp="406", waf_sig="XSS"),
+    ]
+    all_events = [*events_a, *events_b_short, *events_b_badver]
+
+    with _isolated_chdb() as sess:
+        bid_a, bid_short, bid_bad = str(uuid4()), str(uuid4()), str(uuid4())
+        for bid, evs in ((bid_a, events_a), (bid_short, events_b_short), (bid_bad, events_b_badver)):
+            _insert_publication(sess, bid, "request", state="visible")
+            _insert_publication(sess, bid, "request_aggregate", state="visible")
+            _insert_request_facts(sess, bid, evs, state="visible")
+            _insert_status_aggregates(sess, bid, evs, state="visible")
+
+        _insert_publication(sess, bid_a, "value_summary", state="visible")
+        _insert_value_rollup(
+            sess,
+            bid_a,
+            [ev for ev in events_a if not str(ev["timestamp"]).startswith("2026-12-20T10:01:")],
+            state="visible",
+        )
+        _insert_publication(sess, bid_bad, "value_summary", state="visible")
+        _insert_value_rollup(sess, bid_bad, events_b_badver, state="visible", semantic_version=2)
+
+        monkeypatch.setattr(hs_perf, "_HS_PERF_CACHE_TTL", 0.0)
+        for start, end, interval in (
+            ("2026-12-20T10:00:00Z", "2026-12-20T10:08:00Z", "1 minute"),
+            ("2026-12-20T10:00:00Z", "2026-12-20T10:08:00Z", "1 hour"),
+            ("2026-12-20T10:00:15Z", "2026-12-20T10:08:00Z", "1 minute"),
+        ):
+            req = ValueSummaryRequest(filters={}, chart_interval=interval)
+            raw_client = _ChdbRealClient(sess)
+            monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "0")
+            raw_res = value_summary(_make_service(raw_client), req, start, end, sections=_ALL_VALUE_NO_IO)
+
+            rollup_client = _ChdbRealClient(sess)
+            monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "1")
+            rollup_res = value_summary(_make_service(rollup_client), req, start, end, sections=_ALL_VALUE_NO_IO)
+
+            assert rollup_res.overview == raw_res.overview
+            assert rollup_res.caching == raw_res.caching
+            assert rollup_res.security == raw_res.security
+            assert rollup_res.bots == raw_res.bots
+            assert rollup_res.network == raw_res.network
+            assert rollup_res.performance is not None and raw_res.performance is not None
+            assert rollup_res.performance.avg_hit_latency_ms == raw_res.performance.avg_hit_latency_ms
+            assert rollup_res.performance.avg_miss_latency_ms == raw_res.performance.avg_miss_latency_ms
+            assert rollup_res.performance.cache_accel_factor == raw_res.performance.cache_accel_factor
+            assert rollup_res.performance.total_requests == raw_res.performance.total_requests
+            assert rollup_res.performance.latency_time_series == raw_res.performance.latency_time_series
+
+            s_dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
+            e_dt = datetime.fromisoformat(end.replace("Z", "+00:00"))
+            exp_hist: dict[int, int] = {}
+            for ev in all_events:
+                ev_dt = datetime.fromisoformat(str(ev["timestamp"]).replace("Z", "+00:00"))
+                if s_dt <= ev_dt < e_dt and ev.get("elapsed") not in (None, ""):
+                    slot = log_hist_slot_u16(float(ev["elapsed"]))
+                    if slot is not None:
+                        exp_hist[slot] = exp_hist.get(slot, 0) + 1
+            exp_p50, exp_p95, exp_p99 = hist_percentiles_ms(exp_hist, (0.50, 0.95, 0.99))
+            assert exp_p99 is not None
+            assert rollup_res.performance.p99_latency_ms == round(exp_p99, 2)
+
+            bkt_sql = next(sql for sql in rollup_client.calls if "value:rollup_buckets" in sql)
+            edge_sql = next(sql for sql in rollup_client.calls if "value:rollup_edges" in sql)
+            assert not any("value:combined_buckets" in sql for sql in rollup_client.calls)
+            assert "AND NOT (" in bkt_sql
+            assert "2026-12-20 10:01:00" in bkt_sql and "2026-12-20 10:03:00" in bkt_sql
+            assert "2026-12-20 10:04:00" in bkt_sql and "2026-12-20 10:05:00" in bkt_sql
+            assert "elapsed_hist" in edge_sql
+
+            # Direct check on merged p50/p95/p99 via query_value_rollup_buckets.
+            if interval == "1 minute" and start == "2026-12-20T10:00:00Z":
+                ov_client = _ChdbRealClient(sess)
+                ov_res = value_summary(_make_service(ov_client), req, start, end, sections={"overview"})
+                assert ov_res.overview == raw_res.overview
+                ov_edge_sql = next(sql for sql in ov_client.calls if "value:rollup_edges" in sql)
+                assert "waf_blocked" in ov_edge_sql and "threats_cnt" not in ov_edge_sql
+
+                captured_spans: list[tuple[tuple[datetime, datetime], ...]] = []
+
+                def _direct_edge(spans: tuple[tuple[datetime, datetime], ...]) -> list[dict[str, Any]]:
+                    captured_spans.append(spans)
+                    preds = " OR ".join(
+                        f"(event_timestamp >= toDateTime64('{_date_value(lo)}', 3, 'UTC') "
+                        f"AND event_timestamp < toDateTime64('{_date_value(hi)}', 3, 'UTC'))"
+                        for lo, hi in spans
+                    )
+                    sql = (
+                        "SELECT toDateTime(intDiv(toUInt32(event_timestamp), 60) * 60, 'UTC') AS bucket, "
+                        "count() AS total, "
+                        "countIf(upper(custom_fields['cache']) LIKE 'HIT%') AS hit_cnt, "
+                        "countIf(upper(custom_fields['cache']) LIKE 'MISS%') AS miss_cnt, "
+                        "countIf(upper(custom_fields['cache']) = 'PASS') AS pass_cnt, "
+                        "countIf(upper(custom_fields['cache']) = 'SYNTH') AS synth_cnt, "
+                        "sumIf(toFloat64OrNull(custom_fields['elapsed']), upper(custom_fields['cache']) LIKE 'HIT%') AS sum_hit_elapsed, "
+                        "countIf(toFloat64OrNull(custom_fields['elapsed']) IS NOT NULL AND upper(custom_fields['cache']) LIKE 'HIT%') AS cnt_hit_elapsed, "
+                        "sumIf(toFloat64OrNull(custom_fields['elapsed']), upper(custom_fields['cache']) LIKE 'MISS%') AS sum_miss_elapsed, "
+                        "countIf(toFloat64OrNull(custom_fields['elapsed']) IS NOT NULL AND upper(custom_fields['cache']) LIKE 'MISS%') AS cnt_miss_elapsed, "
+                        "sumMapIf(map(toUInt16(if(isFinite(ifNull(toFloat64OrNull(custom_fields['elapsed']), -1.0)) AND ifNull(toFloat64OrNull(custom_fields['elapsed']), -1.0) > 0, "
+                        "least(2047, greatest(1, toInt64(floor((log(if(isFinite(ifNull(toFloat64OrNull(custom_fields['elapsed']), -1.0)) AND ifNull(toFloat64OrNull(custom_fields['elapsed']), -1.0) > 0, ifNull(toFloat64OrNull(custom_fields['elapsed']), -1.0), 100.0) / 100.0) "
+                        f"/ {math.log(600_000.0)!r}) * 672.0)) + 256)), 0)), toUInt64(1)), "
+                        "toUInt8(toFloat64OrNull(custom_fields['elapsed']) IS NOT NULL AND isFinite(ifNull(toFloat64OrNull(custom_fields['elapsed']), -1.0)))) AS elapsed_hist "
+                        f"FROM request_facts WHERE service_id = '{_SVC}' AND ({preds}) GROUP BY bucket ORDER BY bucket"
+                    )
+                    return _ChdbRealClient(sess).execute(sql)
+
+                direct = query_value_rollup_buckets(
+                    _make_service(_ChdbRealClient(sess)),
+                    s_dt,
+                    e_dt,
+                    60,
+                    {"performance"},
+                    edge_query_fn=_direct_edge,
+                )
+                assert direct is not None
+                assert captured_spans == [
+                    (
+                        (datetime(2026, 12, 20, 10, 1, tzinfo=UTC), datetime(2026, 12, 20, 10, 3, tzinfo=UTC)),
+                        (datetime(2026, 12, 20, 10, 4, tzinfo=UTC), datetime(2026, 12, 20, 10, 5, tzinfo=UTC)),
+                    )
+                ]
+                assert direct.p50_ms == pytest.approx(exp_p50)
+                assert direct.p95_ms == pytest.approx(exp_p95)
+                assert direct.p99_ms == pytest.approx(exp_p99)
+
+        # _reported_window_task falls back to raw facts when overlapping a gap span, and stays on rollup otherwise.
+        monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "1")
+        for rep_start, rep_end, expect_src, expect_table in (
+            ("2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z", "fact", "FROM request_facts"),
+            ("2026-12-20T10:05:00Z", "2026-12-20T10:07:00Z", "projection", f"FROM {VALUE_SUMMARY_TABLE}"),
+            ("2026-12-20T10:03:00Z", "2026-12-20T10:04:00Z", "projection", f"FROM {VALUE_SUMMARY_TABLE}"),
+        ):
+            monkeypatch.setattr(
+                value_repo,
+                "fetch_fastly_reported",
+                lambda *_a, rs=rep_start, re_ts=rep_end, **_kw: {
+                    "window_start": rs,
+                    "window_end": re_ts,
+                    "requests": 99,
+                    "bandwidth_bytes": 9900,
+                    "hit_requests": 50,
+                },
+            )
+            rep_client = _ChdbRealClient(sess)
+            rep_res = value_summary(
+                _make_service(rep_client),
+                ValueSummaryRequest(filters={}, chart_interval="1 hour"),
+                "2026-12-20T10:00:00Z",
+                "2026-12-20T10:08:00Z",
+                sections={"overview"},
+            )
+            rs_dt = datetime.fromisoformat(rep_start.replace("Z", "+00:00"))
+            re_dt = datetime.fromisoformat(rep_end.replace("Z", "+00:00"))
+            expected_reqs = sum(
+                1
+                for ev in all_events
+                if rs_dt <= datetime.fromisoformat(str(ev["timestamp"]).replace("Z", "+00:00")) < re_dt
+            )
+            expected_bytes = sum(
+                int(ev["resp_bytes"])
+                for ev in all_events
+                if rs_dt <= datetime.fromisoformat(str(ev["timestamp"]).replace("Z", "+00:00")) < re_dt
+            )
+            rep_sql = next(sql for sql in rep_client.calls if "value:fastly_reported_window" in sql)
+            assert expect_table in rep_sql
+            assert rep_res.fastly_reported is not None
+            assert rep_res.fastly_reported.logged_requests == expected_reqs
+            assert rep_res.fastly_reported.logged_bandwidth_bytes == expected_bytes
+            timings = {t["section"]: t for t in rep_res.section_timings}
+            assert timings["value_summary.fastly_reported_window"]["source"] == expect_src
