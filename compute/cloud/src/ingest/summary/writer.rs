@@ -2167,6 +2167,8 @@ fn write_v3<'a>(
         transport.requests,
         false,
     );
+    let mut by_connection: Vec<(&str, Transport)> = by_connection.into_iter().collect();
+    by_connection.sort_unstable_by_key(|(connection, _)| *connection);
     for (connection, values) in by_connection {
         values.push(out, bucket, "connection", connection);
     }
@@ -2209,14 +2211,16 @@ fn write_v3<'a>(
     }
     let ttl_total: i64 = ttl_buckets.values().sum();
     push_total(out, bucket, "urls", "ttl_bucket", ttl_total, false);
-    for (value, n) in &ttl_buckets {
+    let mut ttl_buckets: Vec<(&'static str, i64)> = ttl_buckets.into_iter().collect();
+    ttl_buckets.sort_unstable_by_key(|(value, _)| *value);
+    for (value, n) in ttl_buckets {
         out.push(&[
             (C::Bundle, V::S("urls")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("ttl_bucket")),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(*n)),
-            (C::CacheStateV2Requests, V::I(*n)),
+            (C::Requests, V::I(n)),
+            (C::CacheStateV2Requests, V::I(n)),
         ]);
     }
 

@@ -3125,4 +3125,390 @@ mod accessor_tests {
             );
         }
     }
+
+    #[test]
+    fn write_summary_is_byte_deterministic_across_repeated_calls() {
+        let n = 1_000usize;
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let statuses = [
+            200i64, 201, 301, 304, 400, 401, 403, 404, 429, 500, 502, 503,
+        ];
+        let caches = ["HIT", "MISS", "PASS", "HIT-STALE", "SYNTH", "ERROR", "   "];
+        let transports = ["tcp", "quic", ""];
+        let ttls = [
+            0.0f64, 10.0, 60.0, 120.0, 300.0, 1800.0, 3600.0, 7200.0, 86400.0, 604800.0,
+        ];
+        let pops = ["IAD", "SJC", "LHR", "FRA", "NRT", "ORD", "DFW", "AMS"];
+        let countries = ["US", "GB", "DE", "JP", "NL", "FR", "CA", "AU"];
+        let cities = [
+            "ashburn",
+            "san jose",
+            "london",
+            "frankfurt",
+            "tokyo",
+            "chicago",
+        ];
+        let protos = ["HTTP/1.1", "HTTP/2", "HTTP/3"];
+        let regions = ["us-east", "us-west", "eu-west", "ap-northeast"];
+        let cts = [
+            "text/html",
+            "application/javascript",
+            "application/json",
+            "image/png",
+            "text/css",
+        ];
+        let encs = ["gzip", "br", "identity", "NONE", "zstd"];
+        let uas = [
+            "Mozilla/5.0 Chrome/120.0.0.0",
+            "Mozilla/5.0 Chrome/135.0.0.0",
+            "curl/8.4.0",
+            "Googlebot/2.1",
+            "Mozilla/5.0 Firefox/130.0",
+        ];
+        let refs = [
+            "https://chatgpt.com/foo",
+            "https://www.google.com/search?q=hi",
+            "https://example.org/bar",
+            "https://perplexity.ai/x",
+            "-",
+            "",
+        ];
+        let c_types = ["4g", "3g", "wifi", "ethernet"];
+        let c_speeds = ["fast", "slow", "med"];
+        let ips: Vec<String> = (0..120)
+            .map(|i| format!("198.51.{}.{}", (i / 60) + 1, (i % 60) + 1))
+            .collect();
+        let urls: Vec<String> = (0..80)
+            .map(|i| match i % 5 {
+                0 => format!("/api/v1/item-{i}?token=abc"),
+                1 => format!("/assets/app-{i}.js"),
+                2 => format!("/.env-{i}"),
+                3 => format!("/page/{i}"),
+                _ => format!("/login/{i}"),
+            })
+            .collect();
+        let rids: Vec<String> = (0..n).map(|i| format!("r-{i}")).collect();
+        let prids: Vec<Option<String>> = (0..n)
+            .map(|i| (i % 2 == 1).then(|| format!("r-{}", i - 1)))
+            .collect();
+        let ja4s: Vec<String> = (0..20).map(|i| format!("t13d-{i:02}")).collect();
+        let ja3s: Vec<String> = (0..20).map(|i| format!("j3-{i:02}")).collect();
+
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "timestamp",
+                Arc::new(
+                    TimestampMillisecondArray::from(
+                        (0..n)
+                            .map(|i| t0 + (i as i64 * 3_500) % 3_600_000)
+                            .collect::<Vec<_>>(),
+                    )
+                    .with_timezone("UTC"),
+                ) as ArrayRef,
+            ),
+            (
+                "ip",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(ips[i % ips.len()].as_str()))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "status",
+                Arc::new(Int64Array::from(
+                    (0..n)
+                        .map(|i| Some(statuses[i % statuses.len()]))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "cache",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(caches[i % caches.len()]))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "cache_status",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| (i % 4 != 0).then_some(caches[(i + 1) % caches.len()]))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "transport",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(transports[i % transports.len()]))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "ttl",
+                Arc::new(Float64Array::from(
+                    (0..n)
+                        .map(|i| Some(ttls[i % ttls.len()]))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "edge",
+                Arc::new(BooleanArray::from(
+                    (0..n)
+                        .map(|i| if i % 7 == 0 { None } else { Some(i % 2 == 0) })
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "asn",
+                Arc::new(Int64Array::from(
+                    (0..n)
+                        .map(|i| Some(64500 + (i % 35) as i64))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "url",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(urls[i % urls.len()].as_str()))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "content_type",
+                Arc::new(StringArray::from(
+                    (0..n).map(|i| Some(cts[i % cts.len()])).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "content_encoding",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(encs[i % encs.len()]))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "resp_bytes",
+                Arc::new(Int64Array::from(
+                    (0..n)
+                        .map(|i| Some(((i * 97) % 50_000) as i64))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "pop",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(pops[i % pops.len()]))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "country",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(countries[i % countries.len()]))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "city",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(cities[i % cities.len()]))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "proto",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(protos[i % protos.len()]))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "server_region",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(regions[i % regions.len()]))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "metro",
+                Arc::new(Int64Array::from(
+                    (0..n)
+                        .map(|i| Some(((i % 6) + 1) as i64))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "referer",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(refs[i % refs.len()]))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "ua",
+                Arc::new(StringArray::from(
+                    (0..n).map(|i| Some(uas[i % uas.len()])).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "ja4",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(ja4s[i % ja4s.len()].as_str()))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "ja3",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(ja3s[i % ja3s.len()].as_str()))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "rid",
+                Arc::new(StringArray::from(
+                    (0..n).map(|i| Some(rids[i].as_str())).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "prid",
+                Arc::new(StringArray::from(
+                    prids.iter().map(|s| s.as_deref()).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "ttfb",
+                Arc::new(Float64Array::from(
+                    (0..n)
+                        .map(|i| Some(((i * 13) % 500) as f64 / 1000.0))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "elapsed",
+                Arc::new(Int64Array::from(
+                    (0..n)
+                        .map(|i| Some(((i * 29) % 900_000) as i64))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "ottfb",
+                Arc::new(Int64Array::from(
+                    (0..n)
+                        .map(|i| Some(((i * 17) % 250_000) as i64))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "ottlb",
+                Arc::new(Int64Array::from(
+                    (0..n)
+                        .map(|i| Some(((i * 19) % 400_000) as i64))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "tcp_rtt",
+                Arc::new(Float64Array::from(
+                    (0..n)
+                        .map(|i| Some(((i * 11) % 200) as f64))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "ploss",
+                Arc::new(Float64Array::from(
+                    (0..n)
+                        .map(|i| Some((i % 10) as f64 * 0.1))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "retrans",
+                Arc::new(Float64Array::from(
+                    (0..n).map(|i| Some((i % 3) as f64)).collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "c_type",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(c_types[i % c_types.len()]))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "c_speed",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| Some(c_speeds[i % c_speeds.len()]))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "waf",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| (i % 5 == 0).then_some("block"))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "waf_resp",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|i| (i % 5 == 0).then_some("403"))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+            (
+                "_fla_source_fields_v1",
+                Arc::new(StringArray::from(
+                    (0..n)
+                        .map(|_| Some("edge,pop,prid,rid,ottfb,ttfb,retrans"))
+                        .collect::<Vec<_>>(),
+                )),
+            ),
+        ])
+        .unwrap();
+
+        let batch_b = RecordBatch::try_from_iter(vec![
+            (
+                "timestamp",
+                Arc::new(TimestampMillisecondArray::from(vec![t0 + 4_000]).with_timezone("UTC"))
+                    as ArrayRef,
+            ),
+            ("asn", Arc::new(StringArray::from(vec![Some("64501")]))),
+            ("elapsed", Arc::new(Int64Array::from(vec![Some(5_000)]))),
+        ])
+        .unwrap();
+
+        let bytes_a = write_summary(&[&batch, &batch_b], start).unwrap();
+        for run in 1..8 {
+            let bytes_b = write_summary(&[&batch, &batch_b], start).unwrap();
+            let first_diff = bytes_a.iter().zip(&bytes_b).position(|(x, y)| x != y);
+            assert!(
+                bytes_a == bytes_b,
+                "write_summary differed on run {run}: len_a={} len_b={} first_diff={first_diff:?}",
+                bytes_a.len(),
+                bytes_b.len()
+            );
+        }
+    }
 }
