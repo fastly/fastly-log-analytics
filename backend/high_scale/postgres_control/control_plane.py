@@ -201,6 +201,7 @@ CREATE TABLE IF NOT EXISTS high_scale_insights_hour_history (
     earliest TIMESTAMPTZ, hour_total DOUBLE PRECISION, min_sample_prob DOUBLE PRECISION,
     invalid_status BIGINT, captured BIGINT, insight_mask BIGINT,
     requests BIGINT NOT NULL CHECK (requests >= 0),
+    minute_slices JSONB,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (service_id, del_gen, table_name, hour_epoch)
 );
@@ -229,6 +230,12 @@ BEGIN
         WHERE attrelid = 'high_scale_source_activity_hours'::regclass AND attname = 'log_lines' AND NOT attisdropped
     ) THEN
         ALTER TABLE high_scale_source_activity_hours ADD COLUMN IF NOT EXISTS log_lines BIGINT;
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'high_scale_insights_hour_history'::regclass AND attname = 'minute_slices' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE high_scale_insights_hour_history ADD COLUMN IF NOT EXISTS minute_slices JSONB;
     END IF;
     IF to_regclass('high_scale_source_objects_claim_idx') IS NULL THEN
         CREATE INDEX IF NOT EXISTS high_scale_source_objects_claim_idx ON high_scale_source_objects (service_id, status, lease_until);
