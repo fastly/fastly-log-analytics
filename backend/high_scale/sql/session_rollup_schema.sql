@@ -1,0 +1,20 @@
+-- 30-minute session gap buckets for unfiltered High-Scale session pagination.
+CREATE TABLE IF NOT EXISTS session_gap_buckets
+(
+    service_id LowCardinality(String),
+    gap_bucket DateTime('UTC') CODEC(Delta, ZSTD(1)),
+    has_ip UInt8,
+    client_ip IPv6 CODEC(ZSTD(1)),
+    ja4 String CODEC(ZSTD(1)),
+    batch_id UUID,
+    publication_state Enum8('pending' = 1, 'visible' = 2),
+    b_min_ms SimpleAggregateFunction(min, Int64),
+    b_max_ms SimpleAggregateFunction(max, Int64),
+    b_reqs SimpleAggregateFunction(sum, UInt64),
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+)
+ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{shard}/session_gap_buckets', '{replica}')
+PARTITION BY toYYYYMMDD(gap_bucket)
+ORDER BY (service_id, gap_bucket, has_ip, client_ip, ja4, batch_id, publication_state)
+TTL gap_bucket + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;

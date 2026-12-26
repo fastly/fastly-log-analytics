@@ -273,25 +273,32 @@ def _enc_nullable_f64_ch(out: bytearray, value: Any) -> None:
     out.extend(_PACK_d(float(value)))
 
 
+def _parse_ipv6_bytes(value: Any) -> bytes:
+    if isinstance(value, (bytes, bytearray)):
+        if len(value) != 16:
+            raise ValueError("expected 16-byte IPv6 value")
+        return bytes(value)
+    if isinstance(value, ipaddress.IPv6Address):
+        return value.packed
+    if isinstance(value, ipaddress.IPv4Address):
+        return _IPV4_MAPPED_PREFIX + value.packed
+    if isinstance(value, str):
+        parsed = _parse_ch_ipv6_or_null(value)
+        if parsed is None:
+            raise ValueError("invalid IPv6 string")
+        return parsed
+    raise ValueError("expected IPv6 value")
+
+
+def _enc_ipv6(out: bytearray, value: Any) -> None:
+    out.extend(_parse_ipv6_bytes(value))
+
+
 def _enc_nullable_ipv6(out: bytearray, value: Any) -> None:
     if value is None:
         out.append(1)
         return
-    if isinstance(value, (bytes, bytearray)):
-        if len(value) != 16:
-            raise ValueError("expected 16-byte IPv6 value")
-        raw = bytes(value)
-    elif isinstance(value, ipaddress.IPv6Address):
-        raw = value.packed
-    elif isinstance(value, ipaddress.IPv4Address):
-        raw = _IPV4_MAPPED_PREFIX + value.packed
-    elif isinstance(value, str):
-        parsed = _parse_ch_ipv6_or_null(value)
-        if parsed is None:
-            raise ValueError("invalid IPv6 string")
-        raw = parsed
-    else:
-        raise ValueError("expected IPv6 value")
+    raw = _parse_ipv6_bytes(value)
     out.append(0)
     out.extend(raw)
 
@@ -758,6 +765,18 @@ _TABLE_ENCODERS: dict[str, dict[str, _Encoder]] = {
         "bl_cnt_all": _enc_u64,
         "mtp_hist_v": _enc_map_u16_u64,
         "mtp_hist_all": _enc_map_u16_u64,
+        "batch_id": _enc_uuid,
+        "publication_state": _enc_pub_state,
+    },
+    "session_gap_buckets": {
+        "service_id": _enc_str,
+        "gap_bucket": _enc_dt_s,
+        "has_ip": _enc_u8,
+        "client_ip": _enc_ipv6,
+        "ja4": _enc_str,
+        "b_min_ms": _enc_i64,
+        "b_max_ms": _enc_i64,
+        "b_reqs": _enc_u64,
         "batch_id": _enc_uuid,
         "publication_state": _enc_pub_state,
     },

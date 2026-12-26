@@ -226,6 +226,7 @@ VALUE_SUMMARY_TABLE = "value_minute_summary"
 CMCD_SUMMARY_TABLE = "cmcd_minute_summary"
 CMCD_DIMS_TABLE = "cmcd_minute_dims"
 CMCD_SESSION_MINUTE_TABLE = "cmcd_session_minute"
+SESSION_GAP_BUCKETS_TABLE = "session_gap_buckets"
 
 
 def assets_rollup_write_enabled() -> bool:
@@ -258,6 +259,16 @@ def cmcd_rollup_read_enabled() -> bool:
     return _env_flag_enabled("HIGH_SCALE_CMCD_ROLLUP_READ")
 
 
+def session_rollup_write_enabled() -> bool:
+    """True when request projection writes publish ``session_gap_buckets``."""
+    return _env_flag_enabled("HIGH_SCALE_SESSION_ROLLUP_WRITE")
+
+
+def session_rollup_read_enabled() -> bool:
+    """True when unfiltered session reads may serve from ``session_gap_buckets``."""
+    return _env_flag_enabled("HIGH_SCALE_SESSION_ROLLUP_READ")
+
+
 CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
     {
         "high_scale_batch_publications",
@@ -280,6 +291,7 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
         "cmcd_minute_summary",
         "cmcd_minute_dims",
         "cmcd_session_minute",
+        "session_gap_buckets",
         "origin_minute_summary",
         "origin_minute_dimensions",
         "performance_minute_dimensions",
@@ -486,6 +498,11 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "bl_cnt_all",
         "mtp_hist_v",
         "mtp_hist_all",
+        "gap_bucket",
+        "has_ip",
+        "b_min_ms",
+        "b_max_ms",
+        "b_reqs",
         "component_count",
         "first_byte_count",
         "last_byte_count",

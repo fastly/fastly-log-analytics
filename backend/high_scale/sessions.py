@@ -12,14 +12,17 @@ from backend.core import json_compat
 from backend.core.clickhouse.client import has_non_publication_subquery
 from backend.core.clickhouse.constants import (
     REQUEST_FACTS_V2_TABLE,
+    SESSION_GAP_BUCKETS_TABLE,
     request_aggregates_read_table,
     request_facts_read_table,
+    session_rollup_read_enabled,
 )
 from backend.core.clickhouse.params import _date_value
 from backend.core.clickhouse.rowbinary import _parse_ch_ipv6_or_null
 from backend.high_scale._common import (
     REQUEST_FACTS_V2_CLIENT_IP_SQL,
     is_real_clickhouse_client,
+    normalize_cache_bound,
     parse_time_window,
     pk_range_or_expr,
     range_value,
@@ -27,6 +30,7 @@ from backend.high_scale._common import (
     request_timestamp_sql,
     visible_fact_clauses,
     visible_publication_fence_sql,
+    visible_rollup_publication_fence_sql,
 )
 from backend.high_scale._common import (
     REQUEST_TIMESTAMP_SQL as _REQUEST_TIMESTAMP,  # noqa: F401
@@ -62,6 +66,10 @@ _ja4_dict_cache: BoundedTTLCache[str, tuple[tuple[str, ...], bool, bool]] = Boun
     maxsize=256, ttl_seconds=60.0, name="high_scale.sessions._ja4_dict_cache"
 )
 _CacheRegistry.register("high_scale.sessions._ja4_dict_cache", _ja4_dict_cache)
+_session_rollup_visibility_cache: BoundedTTLCache[tuple[Any, ...], bool] = BoundedTTLCache(
+    maxsize=256, ttl_seconds=5.0, name="session_gap_buckets_visibility"
+)
+_CacheRegistry.register("high_scale.sessions._session_rollup_visibility_cache", _session_rollup_visibility_cache)
 
 
 def _invalidate_ja4_dict_cache(service_id: str = "") -> int:
@@ -76,7 +84,20 @@ def _invalidate_ja4_dict_cache(service_id: str = "") -> int:
     return len(keys)
 
 
+def _invalidate_session_rollup_visibility_cache(service_id: str = "") -> int:
+    if not service_id:
+        count = len(_session_rollup_visibility_cache)
+        _session_rollup_visibility_cache.clear()
+        return count
+    removed = 0
+    for key, _ in _session_rollup_visibility_cache.items():
+        if key and key[0] == service_id and _session_rollup_visibility_cache.delete(key):
+            removed += 1
+    return removed
+
+
 register_service_cache_invalidator(_invalidate_ja4_dict_cache)
+register_service_cache_invalidator(_invalidate_session_rollup_visibility_cache, on_ingest=True)
 
 
 def _watermark_cache_key(service: HighScaleService) -> tuple[Any, ...] | None:
@@ -126,6 +147,298 @@ _V4_MAPPED_MASK_SQL = "reinterpretAsUInt128(reinterpretAsFixedString(toIPv6('fff
 _V4_MAPPED_PREFIX_SQL = "reinterpretAsUInt128(reinterpretAsFixedString(toIPv6('::ffff:0.0.0.0')))"
 _FULL_CTE_SORTS = frozenset({"unique_urls", "median_rtt_ms"})
 _INDEX_FAST_SORTS = frozenset({"req_count", "session_start", "session_end", "ip", "ja4"})
+_GAP_BUCKET_SECONDS = 1800
+
+
+def _split_30m_window(
+    start_dt: datetime, end_dt: datetime
+) -> tuple[datetime, datetime, list[tuple[datetime, datetime]]]:
+    """Split ``[start_dt, end_dt)`` into aligned interior 30m buckets and disjoint raw edges."""
+    start_utc = ensure_utc(start_dt)
+    end_utc = ensure_utc(end_dt)
+    start_s = int(start_utc.timestamp())
+    end_s = int(end_utc.timestamp())
+    floor_start_s = start_s - (start_s % _GAP_BUCKET_SECONDS)
+    int_start_s = (
+        floor_start_s
+        if (start_s == floor_start_s and start_utc.microsecond == 0)
+        else floor_start_s + _GAP_BUCKET_SECONDS
+    )
+    int_end_s = end_s - (end_s % _GAP_BUCKET_SECONDS)
+    int_start = datetime.fromtimestamp(int_start_s, tz=UTC)
+    int_end = datetime.fromtimestamp(int_end_s, tz=UTC)
+    edges: list[tuple[datetime, datetime]] = []
+    if start_utc < int_start:
+        edges.append((start_utc, int_start))
+    if int_end < end_utc:
+        edges.append((int_end, end_utc))
+    return int_start, int_end, edges
+
+
+def _session_rollup_coverage_ok(service: HighScaleService, int_start: datetime, int_end: datetime) -> bool:
+    vis_key = (
+        service.service_id,
+        client_cache_token(service.client),
+        normalize_cache_bound(int_start),
+        normalize_cache_bound(int_end),
+    )
+    cached_vis = _session_rollup_visibility_cache.get(vis_key)
+    if cached_vis is False:
+        return False
+    include_visibility = cached_vis is None
+    sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets")
+    agg_table = request_aggregates_read_table()
+    agg_fence = visible_publication_fence_sql("request_aggregate")
+    select_cols = [
+        "sum(m_sess_reqs) AS sess_reqs",
+        "countIf(has_agg = 0 AND has_sess = 1) AS orphan_buckets",
+        "countIf(has_agg = 1 AND has_sess = 0) AS uncovered_buckets",
+        "countIf(has_agg = 1 AND m_sess_reqs < m_agg_reqs) AS short_buckets",
+    ]
+    if include_visibility:
+        select_cols.extend(
+            [
+                (
+                    f"(SELECT count() FROM (SELECT 1 FROM {SESSION_GAP_BUCKETS_TABLE} "
+                    "WHERE service_id={service_id:String} "
+                    "AND gap_bucket >= {sgb_start:DateTime64(3)} "
+                    "AND gap_bucket < {sgb_end:DateTime64(3)} "
+                    f"AND NOT (publication_state='visible' AND {sess_fence}) LIMIT 1)) AS s_unfenced"
+                ),
+                (
+                    "(SELECT count() FROM ("
+                    "SELECT 1 FROM high_scale_batch_publications "
+                    "WHERE service_id={service_id:String} "
+                    "AND domain = 'session_gap_buckets' "
+                    "AND updated_at >= now() - INTERVAL 300 SECOND "
+                    "AND {sgb_end:DateTime64(3)} >= now() - INTERVAL 300 SECOND "
+                    "GROUP BY domain, generation, batch_id "
+                    "HAVING argMax(publication_state, manifest_version) != 'visible' "
+                    "LIMIT 1)) AS pending_receipts"
+                ),
+            ]
+        )
+    cov_sql = f"""
+        /* sessions:rollup_coverage */
+        SELECT {", ".join(select_cols)}
+        FROM (
+            SELECT
+                gap_bucket,
+                max(has_sess) AS has_sess,
+                max(has_agg) AS has_agg,
+                sum(sess_reqs) AS m_sess_reqs,
+                sum(agg_reqs) AS m_agg_reqs
+            FROM (
+                SELECT
+                    toDateTime(gap_bucket, 'UTC') AS gap_bucket,
+                    toUInt8(1) AS has_sess,
+                    toUInt8(0) AS has_agg,
+                    toUInt64(sum(b_reqs)) AS sess_reqs,
+                    toUInt64(0) AS agg_reqs
+                FROM {SESSION_GAP_BUCKETS_TABLE}
+                WHERE service_id={{service_id:String}}
+                  AND publication_state='visible'
+                  AND {sess_fence}
+                  AND gap_bucket >= {{sgb_start:DateTime64(3)}}
+                  AND gap_bucket < {{sgb_end:DateTime64(3)}}
+                GROUP BY gap_bucket
+                UNION ALL
+                SELECT
+                    toStartOfInterval(toDateTime(bucket_start, 'UTC'), INTERVAL 1800 SECOND) AS gap_bucket,
+                    toUInt8(0) AS has_sess,
+                    toUInt8(1) AS has_agg,
+                    toUInt64(0) AS sess_reqs,
+                    toUInt64(sum(request_count)) AS agg_reqs
+                FROM {agg_table}
+                WHERE service_id={{service_id:String}}
+                  AND {agg_fence}
+                  AND bucket_start >= {{sgb_start:DateTime64(3)}}
+                  AND bucket_start < {{sgb_end:DateTime64(3)}}
+                  AND dimension = 'status'
+                GROUP BY gap_bucket
+            )
+            GROUP BY gap_bucket
+        )
+    """
+    cov_rows = service.client.execute(
+        cov_sql,
+        {"service_id": service.service_id, "sgb_start": int_start, "sgb_end": int_end},
+    )
+    if not cov_rows:
+        return False
+    cov = cov_rows[0]
+    if include_visibility:
+        vis_clean = int(cov.get("s_unfenced") or 0) == 0 and int(cov.get("pending_receipts") or 0) == 0
+        _session_rollup_visibility_cache[vis_key] = vis_clean
+        if not vis_clean:
+            return False
+    if any(int(cov.get(k) or 0) != 0 for k in ("orphan_buckets", "uncovered_buckets", "short_buckets")):
+        return False
+    return int(cov.get("sess_reqs") or 0) > 0
+
+
+def _build_session_rollup_cte(
+    service: HighScaleService,
+    *,
+    table: str,
+    req_ts_sql: str,
+    int_start: datetime,
+    int_end: datetime,
+    edges: list[tuple[datetime, datetime]],
+    is_real_ch: bool,
+) -> tuple[str, dict[str, Any]]:
+    sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets")
+    extra_params: dict[str, Any] = {"sgb_start": int_start, "sgb_end": int_end}
+    branches = [
+        f"""SELECT
+            has_ip,
+            client_ip AS client_ip_v6,
+            ja4,
+            intDiv(toInt64(toUnixTimestamp(gap_bucket)), 1800) AS gap_bucket_id,
+            toInt64(min(b_min_ms)) AS b_min_ms,
+            toInt64(max(b_max_ms)) AS b_max_ms,
+            toUInt64(sum(b_reqs)) AS b_reqs
+        FROM {SESSION_GAP_BUCKETS_TABLE}
+        WHERE service_id={{service_id:String}}
+          AND publication_state='visible'
+          AND {sess_fence}
+          AND gap_bucket >= {{sgb_start:DateTime64(3)}}
+          AND gap_bucket < {{sgb_end:DateTime64(3)}}
+        GROUP BY has_ip, client_ip, ja4, gap_bucket"""
+    ]
+    if edges:
+        is_v2 = table == REQUEST_FACTS_V2_TABLE
+        has_ip_expr = "toUInt8(isNotNull(client_ip))" if is_v2 else "toUInt8(isNotNull(toIPv6OrNull(client_ip)))"
+        ip_v6_expr = "ifNull(client_ip, toIPv6('::'))" if is_v2 else "ifNull(toIPv6OrNull(client_ip), toIPv6('::'))"
+        fact_clauses = visible_fact_clauses(
+            "request", client=service.client, service_id=service.service_id, table=table
+        )
+        for idx, (edge_start, edge_end) in enumerate(edges):
+            prefix = f"sgb_e{idx}"
+            extra_params[f"{prefix}_scan"] = edge_start.replace(microsecond=0)
+            extra_params[f"{prefix}_start"] = edge_start
+            extra_params[f"{prefix}_end"] = edge_end
+            has_subsec = bool(edge_start.microsecond or edge_end.microsecond)
+            edge_ts_expr = "event_timestamp" if (is_real_ch and not has_subsec) else req_ts_sql
+            edge_clauses = [
+                *fact_clauses,
+                f"event_timestamp >= {{{prefix}_scan:DateTime64(3)}}",
+                f"event_timestamp < {{{prefix}_end:DateTime64(3)}}",
+            ]
+            if edge_start.microsecond:
+                edge_clauses.append(f"{req_ts_sql} >= {{{prefix}_start:DateTime64(3)}}")
+            if edge_end.microsecond:
+                edge_clauses.append(f"{req_ts_sql} < {{{prefix}_end:DateTime64(3)}}")
+            edge_where = " AND ".join(edge_clauses)
+            eff_edge_where = (
+                service.client.rewrite_publication_fence(edge_where, extra_params)
+                if is_real_ch and hasattr(service.client, "rewrite_publication_fence")
+                else edge_where
+            )
+            filter_kw = "PREWHERE" if (is_real_ch and not has_non_publication_subquery(eff_edge_where)) else "WHERE"
+            branches.append(
+                f"""SELECT
+            {has_ip_expr} AS has_ip,
+            {ip_v6_expr} AS client_ip_v6,
+            custom_fields['ja4'] AS ja4,
+            intDiv(toInt64(toUnixTimestamp64Milli({edge_ts_expr})), 1800000) AS gap_bucket_id,
+            toInt64(min(toUnixTimestamp64Milli({edge_ts_expr}))) AS b_min_ms,
+            toInt64(max(toUnixTimestamp64Milli({edge_ts_expr}))) AS b_max_ms,
+            toUInt64(count()) AS b_reqs
+        FROM {table}
+        {filter_kw} {eff_edge_where if filter_kw == "PREWHERE" else edge_where}
+        GROUP BY has_ip, client_ip_v6, ja4, gap_bucket_id"""
+            )
+    ip_render_sql = (
+        "if("
+        "has_ip = 0, "
+        "'', "
+        "if("
+        f"bitAnd(reinterpretAsUInt128(reinterpretAsFixedString(client_ip_v6)), {_V4_MAPPED_MASK_SQL}) = {_V4_MAPPED_PREFIX_SQL}, "
+        "substring(IPv6NumToString(client_ip_v6), 8), "
+        "IPv6NumToString(client_ip_v6)"
+        "))"
+    )
+    cte = f"""
+    WITH gap_buckets AS (
+        {" UNION ALL ".join(branches)}
+    ),
+    pair_grouped AS (
+        SELECT
+            has_ip,
+            client_ip_v6,
+            ja4,
+            min(b_min_ms) AS p_min_ms,
+            max(b_max_ms) AS p_max_ms,
+            sum(b_reqs) AS p_reqs,
+            if(
+                intDiv(max(b_max_ms), 1000) - intDiv(min(b_min_ms), 1000) > 1800,
+                groupArray((b_min_ms, b_max_ms, b_reqs)),
+                CAST([], 'Array(Tuple(Int64, Int64, UInt64))')
+            ) AS raw_buckets
+        FROM gap_buckets
+        GROUP BY has_ip, client_ip_v6, ja4
+    ),
+    pair_sorted AS (
+        SELECT
+            *,
+            arraySort(x -> x.1, raw_buckets) AS sorted_b
+        FROM pair_grouped
+    ),
+    pair_sessions AS (
+        SELECT
+            *,
+            if(
+                intDiv(p_max_ms, 1000) - intDiv(p_min_ms, 1000) <= 1800,
+                [toUInt32(1)],
+                arrayFilter(
+                    i -> i = 1 OR toInt64(intDiv(sorted_b[i].1, 1000)) - toInt64(intDiv(sorted_b[i - 1].2, 1000)) > 1800,
+                    arrayEnumerate(sorted_b)
+                )
+            ) AS starts
+        FROM pair_sorted
+    ),
+    sessions_agg AS (
+        SELECT
+            {ip_render_sql} AS ip,
+            ja4,
+            fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(sorted_b[starts[sess_idx]].1)), 'UTC') AS session_start,
+            fromUnixTimestamp64Milli(if(
+                sess_idx = 0,
+                toInt64(p_max_ms),
+                toInt64(sorted_b[if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - 1, toInt64(length(sorted_b)))].2)
+            ), 'UTC') AS session_end,
+            if(
+                sess_idx = 0,
+                toUInt64(p_reqs),
+                toUInt64(arraySum(x -> x.3, arraySlice(
+                    sorted_b,
+                    greatest(toUInt64(starts[sess_idx]), 1),
+                    toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sorted_b)) - toInt64(starts[sess_idx]) + 1), 0))
+                )))
+            ) AS req_count,
+            CAST(NULL, 'Nullable(UInt64)') AS reqs_4xx,
+            CAST(NULL, 'Nullable(UInt64)') AS reqs_5xx,
+            toUInt64(0) AS total_bytes,
+            toUInt64(0) AS edge_count,
+            toUInt64(0) AS shield_count,
+            toUInt8(0) AS has_rtt_row,
+            toUInt8(0) AS has_edge_sid_row,
+            toUInt64(0) AS streaming_reqs,
+            if(sess_idx = 0, toUInt32(1), sess_idx) AS sid
+        FROM pair_sessions
+        ARRAY JOIN if(length(starts) <= 1, [toUInt32(0)], arrayEnumerate(starts)) AS sess_idx
+    ),
+    flagged_sessions AS (
+        SELECT
+            *,
+            if(req_count >= {{min_reqs_flag:UInt32}} OR {{min_4xx_pct_flag:Float64}} <= 0,
+                toUInt8(1), CAST(NULL, 'Nullable(UInt8)')) AS flagged,
+            (streaming_reqs > 0) AS is_streaming
+        FROM sessions_agg
+    )
+"""
+    return cte, extra_params
 
 
 def _v2_ip_to_ch_ipv6(value: str) -> str | None:
@@ -1276,6 +1589,7 @@ def sessions_endpoint(
             "fc": list(filter_clauses),
             "fp": sorted((k, str(v)) for k, v in filter_params.items()),
             "rt": table,
+            "sr": bool(session_rollup_read_enabled()),
         },
     )
     cached = _sessions_memo.get_with_telemetry(memo_key)
@@ -1355,7 +1669,75 @@ def sessions_endpoint(
         active_fields = set(svcconfig.active_log_field_ids(svc_cfg)) if svc_cfg is not None else None
         include_rtt = active_fields is None or ("tcp_rtt" in active_fields) or ("client_rtt_us" in active_fields)
         packed_ja4_values: list[str] | None = None
-        if is_real_ch:
+        used_session_rollup = False
+        count_cte = fast_cte
+        count_params = params
+        raw_page_rows = None
+        if session_rollup_read_enabled() and use_index_fast and not filter_clauses:
+            int_start, int_end, edges = _split_30m_window(start_dt, end_dt)
+            if int_start < int_end:
+                rollup_outer_select = (
+                    """
+    SELECT *,
+           count() OVER () AS total_sessions,
+           toUInt8(0) AS any_rtt,
+           toUInt8(0) AS any_ja4,
+           toUInt8(0) AS any_edge,
+           toUInt8(0) AS any_edge_sid,
+           toUInt8(0) AS any_cmcd
+    FROM flagged_sessions
+    """
+                    if svc_cfg is not None
+                    else """
+    SELECT *,
+           count() OVER () AS total_sessions,
+           toUInt8(0) AS any_rtt,
+           max(ja4 != '') OVER () AS any_ja4,
+           toUInt8(0) AS any_edge,
+           toUInt8(0) AS any_edge_sid,
+           toUInt8(0) AS any_cmcd
+    FROM flagged_sessions
+    """
+                )
+
+                def _try_rollup_page() -> list[Any] | None:
+                    nonlocal used_session_rollup, count_cte, count_params
+                    if not _session_rollup_coverage_ok(service, int_start, int_end):
+                        return None
+                    rollup_cte, rollup_extra = _build_session_rollup_cte(
+                        service,
+                        table=table,
+                        req_ts_sql=request_timestamp_expr,
+                        int_start=int_start,
+                        int_end=int_end,
+                        edges=edges,
+                        is_real_ch=is_real_ch,
+                    )
+                    rollup_params = {**params, **rollup_extra}
+                    rollup_page_sql = (
+                        "/* sessions:page */ "
+                        + rollup_cte
+                        + rollup_outer_select
+                        + f"ORDER BY {sort_by} {sort_dir}, ip ASC, ja4 ASC, session_start ASC, session_end ASC "
+                        "LIMIT {limit:UInt32} OFFSET {offset:UInt32}"
+                    )
+                    used_session_rollup = True
+                    count_cte = rollup_cte
+                    count_params = rollup_params
+                    return service.client.execute(
+                        rollup_page_sql, {**rollup_params, "limit": req.limit, "offset": (req.page - 1) * req.limit}
+                    )
+
+                if is_real_ch:
+                    with _sessions_ch_sem:
+                        if (cached_sem := _sessions_memo.get_with_telemetry(memo_key)) is not None:
+                            return cached_sem
+                        raw_page_rows = _try_rollup_page()
+                else:
+                    raw_page_rows = _try_rollup_page()
+        if raw_page_rows is not None:
+            pass
+        elif is_real_ch:
             with _sessions_ch_sem:
                 if (cached_sem := _sessions_memo.get_with_telemetry(memo_key)) is not None:
                     return cached_sem
@@ -1478,7 +1860,7 @@ def sessions_endpoint(
             total = int(rows[0]["total_sessions"])
         elif req.page > 1:
             counted = service.client.execute(
-                "/* sessions:count */ " + fast_cte + "SELECT count() AS total_sessions" + _FILTERED, params
+                "/* sessions:count */ " + count_cte + "SELECT count() AS total_sessions" + _FILTERED, count_params
             )
             total = int(counted[0]["total_sessions"]) if counted else 0
         else:
@@ -1499,8 +1881,9 @@ def sessions_endpoint(
             has_edge_sid = "edge_sid" in active_fields
             has_cmcd = svcconfig.is_cmcd_enabled(svc_cfg) or ("cmcd_sid" in active_fields)
         else:
+            post_enrich_flags = use_slim_index or used_session_rollup
             has_rtt = bool(first.get("any_rtt")) or (
-                use_slim_index and any(r.get("median_rtt_ms") is not None for r in rows)
+                post_enrich_flags and any(r.get("median_rtt_ms") is not None for r in rows)
             )
             has_ja4 = (
                 (bool(first.get("any_ja4")) or any(bool(r.get("ja4")) for r in rows))
@@ -1508,14 +1891,14 @@ def sessions_endpoint(
                 else bool(first.get("any_ja4"))
             )
             has_edge = bool(first.get("any_edge")) or (
-                use_slim_index
+                post_enrich_flags
                 and any((int(r.get("edge_count") or 0) + int(r.get("shield_count") or 0)) > 0 for r in rows)
             )
             has_edge_sid = bool(first.get("any_edge_sid")) or (
-                use_slim_index and any(bool(r.get("edge_sid")) for r in rows)
+                post_enrich_flags and any(bool(r.get("edge_sid")) for r in rows)
             )
             has_cmcd = bool(first.get("any_cmcd")) or (
-                use_slim_index and any(int(r.get("streaming_reqs") or 0) > 0 for r in rows)
+                post_enrich_flags and any(int(r.get("streaming_reqs") or 0) > 0 for r in rows)
             )
         result = shape_sessions_envelope(
             sessions,

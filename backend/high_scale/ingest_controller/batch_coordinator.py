@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 from backend.core.clickhouse.constants import (
     assets_rollup_write_enabled,
     cmcd_rollup_write_enabled,
+    session_rollup_write_enabled,
     value_rollup_write_enabled,
 )
 from backend.high_scale._native import (
@@ -1203,11 +1204,24 @@ class HighScaleIngestController:
                 emit_assets = False
                 emit_value = False
                 emit_cmcd_rollup = False
+                emit_session_rollup = False
                 finalized = None
             else:
                 emit_assets = assets_rollup_write_enabled()
                 emit_value = value_rollup_write_enabled()
                 emit_cmcd_rollup = cmcd_rollup_write_enabled()
+                want_session_rollup = session_rollup_write_enabled()
+                emit_session_rollup = want_session_rollup and can_use_derived_rb and native_abi_version() >= 9
+                if want_session_rollup and not emit_session_rollup:
+                    logger.warning(
+                        "high-scale session rollup writes require ABI v9 derived RowBinary; skipping rollup emit",
+                        extra={
+                            "service_id": service_id,
+                            "domain": domain,
+                            "emit_session_rollup": True,
+                            "native_abi_version": native_abi_version(),
+                        },
+                    )
                 surviving_waf_ids = list(
                     dict.fromkeys(wid for idx in healthy_indices for wid in prepared.sources[idx].waf_req_ids)
                 )
@@ -1224,6 +1238,7 @@ class HighScaleIngestController:
                     *(("assets_dims", "assets_hotspots") if emit_assets else ()),
                     *(("value_summary",) if emit_value else ()),
                     *(("cmcd_summary", "cmcd_dims", "cmcd_session_minute") if emit_cmcd_rollup else ()),
+                    *(("session_gap_buckets",) if emit_session_rollup else ()),
                     "cmcd",
                 )
                 finalized = None
@@ -1251,6 +1266,7 @@ class HighScaleIngestController:
                         omit_projections_json=True,
                         emit_value_rollup=emit_value,
                         emit_cmcd_rollup=emit_cmcd_rollup,
+                        emit_session_rollup=emit_session_rollup,
                     )
                     used_derived_rb = finalized is not None
                 elif emit_value or emit_cmcd_rollup:
@@ -1265,8 +1281,8 @@ class HighScaleIngestController:
                         },
                     )
                 if finalized is None:
-                    # Value/CMCD rollups have no JSON projection path and require derived_batch_uuids.
-                    if derived_batch_uuids is not None and (emit_value or emit_cmcd_rollup):
+                    # Value/CMCD/session rollups have no JSON projection path and require derived_batch_uuids.
+                    if derived_batch_uuids is not None and (emit_value or emit_cmcd_rollup or emit_session_rollup):
                         finalized = finalize_request_batch(
                             prepared,
                             healthy_indices,
@@ -1280,6 +1296,7 @@ class HighScaleIngestController:
                             omit_projections_json=False,
                             emit_value_rollup=emit_value,
                             emit_cmcd_rollup=emit_cmcd_rollup,
+                            emit_session_rollup=emit_session_rollup,
                         )
                         used_derived_rb = finalized is not None
                     else:
@@ -1301,15 +1318,16 @@ class HighScaleIngestController:
                     or finalized.row_count != total_accepted
                     or (emit_v2 and sum(n for _, n in finalized.rb_zstd_chunks_v2) != total_accepted)
                 ):
-                    if emit_value or emit_cmcd_rollup:
+                    if emit_value or emit_cmcd_rollup or emit_session_rollup:
                         logger.warning(
-                            "high-scale native finalize failed with value/cmcd rollup writes enabled; "
+                            "high-scale native finalize failed with value/cmcd/session rollup writes enabled; "
                             "falling back to Python without those rollups",
                             extra={
                                 "service_id": service_id,
                                 "domain": domain,
                                 "emit_value_rollup": emit_value,
                                 "emit_cmcd_rollup": emit_cmcd_rollup,
+                                "emit_session_rollup": emit_session_rollup,
                             },
                         )
                     return None

@@ -28,6 +28,7 @@ from backend.core.clickhouse.constants import (
     REQUEST_AGGREGATES_V2_TABLE,
     REQUEST_FACTS_V2_TABLE,
     ROLLUP_HOUR_DIMENSIONS,
+    SESSION_GAP_BUCKETS_TABLE,
     VALUE_SUMMARY_TABLE,
     agg_v2_dual_write_enabled,
     agg_v2_read_enabled,
@@ -867,6 +868,17 @@ _ORIGIN_COLUMNS: dict[str, tuple[str, tuple[str, ...]]] = {
             "mtp_hist_all",
         ),
     ),
+    "session_gap_buckets": (
+        SESSION_GAP_BUCKETS_TABLE,
+        (
+            "has_ip",
+            "client_ip",
+            "ja4",
+            "b_min_ms",
+            "b_max_ms",
+            "b_reqs",
+        ),
+    ),
 }
 
 
@@ -938,7 +950,8 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                             secondary_tables = (PERFORMANCE_DIMENSIONS_V2_TABLE,)
                 elif v2_write:
                     secondary_tables = (PERFORMANCE_DIMENSIONS_V2_TABLE,)
-            columns = ["service_id", "bucket_start", *metric_columns, "batch_id", "publication_state"]
+            time_col = "gap_bucket" if batch.domain == "session_gap_buckets" else "bucket_start"
+            columns = ["service_id", time_col, *metric_columns, "batch_id", "publication_state"]
             if pre_encoded is None:
                 defaults: dict[str, Any] = (
                     {
@@ -991,7 +1004,7 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                 mapped_rows = [
                     (
                         batch.service_id,
-                        _bucket_start(row["bucket_start"]),
+                        _bucket_start(row[time_col]),
                         *(row[col] if col not in defaults else row.get(col, defaults[col]) for col in metric_columns),
                         batch_uuid,
                         "visible",

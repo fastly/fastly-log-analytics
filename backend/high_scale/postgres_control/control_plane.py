@@ -112,6 +112,7 @@ _PUBLICATION_PARENT_DOMAINS: dict[str, str] = {
     "cmcd_summary": "request",
     "cmcd_dims": "request",
     "cmcd_session_minute": "request",
+    "session_gap_buckets": "request",
     "origin_summary": "request",
     "origin_dimensions": "request",
     "performance_summary": "request",
