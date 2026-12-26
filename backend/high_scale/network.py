@@ -872,6 +872,97 @@ def _burst_ordinal_fallback_stride(span_s: float, stride: int) -> int:
     return min(stride, 10) if stride > 1 and span_s > stride else 1
 
 
+_ACTIVE_MIN_MAX_WINDOWS = 64
+_ACTIVE_MIN_MAX_ROWS = 2048
+
+
+def _hs_active_minute_pk_clause(
+    client: Any,
+    service_id: str,
+    start: datetime | None,
+    end: datetime | None,
+) -> str:
+    """Return monotonic active-minute PK bounds from request aggregates, or ``''`` to fall back to a full scan."""
+    if start is None or end is None:
+        return ""
+    start_utc, end_utc = ensure_utc(start), ensure_utc(end)
+    if start_utc >= end_utc:
+        return ""
+    start_min = start_utc.replace(second=0, microsecond=0)
+    end_floor = end_utc.replace(second=0, microsecond=0)
+    end_min = end_floor if end_floor == end_utc else end_floor + timedelta(minutes=1)
+    if start_min >= end_min:
+        return ""
+    agg_table = request_aggregates_read_table()
+    try:
+        agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
+        sql = (
+            "/* hs_network:active_minutes */ "
+            "SELECT count() AS active_mins, "
+            "min(toUInt32(toUnixTimestamp(bucket_start))) AS min_ts, "
+            "max(toUInt32(toUnixTimestamp(bucket_start))) AS max_ts, "
+            f"arraySort(groupArray({_ACTIVE_MIN_MAX_ROWS})(toUInt32(toUnixTimestamp(bucket_start)))) AS mins "
+            "FROM ("
+            f"SELECT bucket_start FROM {agg_table} "
+            "PREWHERE service_id={service_id:String} "
+            "AND bucket_start >= {start_min:DateTime64(3)} AND bucket_start < {end_min:DateTime64(3)} "
+            "AND dimension='cache' "
+            f"WHERE {agg_fence} "
+            "GROUP BY bucket_start HAVING sum(request_count) > 0"
+            ")"
+        )
+        rows = client.execute(
+            sql,
+            {"service_id": service_id, "start_min": start_min, "end_min": end_min},
+        )
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    row0 = rows[0]
+    active_mins = _strict_nonneg_int(row0.get("active_mins"))
+    if not active_mins:
+        return ""
+    start_ts = _to_utc_epoch_s(start_utc)
+    end_ceil_ts = _to_utc_epoch_s(end_utc) + (1 if end_utc.microsecond else 0)
+    raw_mins = row0.get("mins")
+    spans: list[tuple[int, int]] = []
+    if active_mins <= _ACTIVE_MIN_MAX_ROWS and isinstance(raw_mins, (list, tuple)) and len(raw_mins) == active_mins:
+        parsed_mins: list[int] = []
+        for raw_m in raw_mins:
+            m_ts = _strict_nonneg_int(raw_m)
+            if m_ts is None:
+                parsed_mins = []
+                break
+            parsed_mins.append(m_ts)
+        if parsed_mins:
+            for m_ts in sorted(set(parsed_mins)):
+                lo = max(start_ts, m_ts)
+                hi = min(end_ceil_ts, m_ts + 60)
+                if hi <= lo:
+                    continue
+                if spans and lo <= spans[-1][1]:
+                    spans[-1] = (spans[-1][0], max(spans[-1][1], hi))
+                else:
+                    spans.append((lo, hi))
+            while len(spans) > _ACTIVE_MIN_MAX_WINDOWS:
+                best_idx = min(range(len(spans) - 1), key=lambda idx: spans[idx + 1][0] - spans[idx][1])
+                spans[best_idx : best_idx + 2] = [(spans[best_idx][0], spans[best_idx + 1][1])]
+    if not spans:
+        min_ts = _strict_nonneg_int(row0.get("min_ts"))
+        max_ts = _strict_nonneg_int(row0.get("max_ts"))
+        if min_ts is None or max_ts is None or max_ts < min_ts:
+            return ""
+        lo = max(start_ts, min_ts)
+        hi = min(end_ceil_ts, max_ts + 60)
+        if hi <= lo:
+            return ""
+        spans = [(lo, hi)]
+    if spans == [(start_ts, end_ceil_ts)]:
+        return ""
+    return _pk_range_or_clause(spans)
+
+
 def _network_time_sample_windows(stride: int, *, start: datetime, end: datetime) -> list[tuple[int, int]]:
     """Return disjoint ``[lo, hi)`` UTC epoch-second windows sampling ~1/``stride`` of ``[start, end)``."""
     if stride <= 1:
@@ -3054,22 +3145,22 @@ def network_quality(
                 by_asn = rollup_bars.get("asn") or _bar(asn_expr, "")
                 by_pop = rollup_bars.get("pop", [])
                 if region_hash and not region_rows and any(row["value"] == region_country for row in by_country):
-                    fb_stride = _burst_ordinal_fallback_stride(q_span_s, region_scale)
-                    if fb_stride > 1:
+                    active_clause = _hs_active_minute_pk_clause(service.client, service.service_id, start, end)
+                    if active_clause:
                         region_rows = trace.run(
                             "region_bars_fallback",
                             lambda: service.client.execute(
-                                _build_region_sql(f" AND line_ordinal % {fb_stride} = 0", fb_stride),
+                                _build_region_sql(active_clause, 1),
                                 params,
                             ),
                             source="fact",
                         )
-                        if not region_rows:
-                            region_rows = trace.run(
-                                "region_bars_fallback",
-                                lambda: service.client.execute(_build_region_sql("", 1), params),
-                                source="fact",
-                            )
+                    if not region_rows:
+                        region_rows = trace.run(
+                            "region_bars_fallback",
+                            lambda: service.client.execute(_build_region_sql("", 1), params),
+                            source="fact",
+                        )
                 by_region = [
                     {
                         "value": str(r["label"]),
@@ -3618,6 +3709,7 @@ def get_transport_metrics(
     filters: Any = None,
     *,
     pop_fact_sink: Future[tuple[list[dict[str, Any]], int] | None] | None = None,
+    suppress_pop_fact: bool = False,
 ) -> TransportMetrics:
     start, end = parse_time_window(start_time, end_time, utc=True)
     table = request_facts_read_table()
@@ -3671,11 +3763,12 @@ def get_transport_metrics(
                 f"nullIf(countIf({tcp}), 0), NULL)"
             )
             scale_factor = 1
-            if (
-                is_real_ch
-                and not filter_sql
-                and _network_v2_coverage_status(service.client, service.service_id, start, end) == "v2"
-            ):
+            tr_v2_cov = (
+                _network_v2_coverage_status(service.client, service.service_id, start, end)
+                if (is_real_ch and not filter_sql)
+                else "unavailable"
+            )
+            if tr_v2_cov == "v2":
                 _finish_pop_fact(None)
                 net_fence = visible_publication_fence_sql(
                     "network_dimensions", client=service.client, service_id=service.service_id
@@ -3735,7 +3828,6 @@ def get_transport_metrics(
                     )
                 ]
             elif is_real_ch:
-                tr_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
                 scale_factor = _hs_effective_network_stride(service.client, service.service_id, start, end)
                 hash_clause = _network_time_sample_clause(scale_factor, start=start, end=end)
                 if not hash_clause:
@@ -3743,9 +3835,14 @@ def get_transport_metrics(
                 pop_fact_cache_key = (
                     _pop_fact_key(service, start, end, filters, table=table) if not filter_sql else None
                 )
-                want_pop_fact = not filter_sql and (
-                    pop_fact_sink is not None
-                    or (pop_fact_cache_key is not None and _pop_fact_cache.get(pop_fact_cache_key) is None)
+                want_pop_fact = (
+                    not filter_sql
+                    and not suppress_pop_fact
+                    and tr_v2_cov != "legacy"
+                    and (
+                        pop_fact_sink is not None
+                        or (pop_fact_cache_key is not None and _pop_fact_cache.get(pop_fact_cache_key) is None)
+                    )
                 )
                 proto_rollup_result: tuple[list[dict[str, Any]], int] | None = None
                 if not filter_sql and start is not None and end is not None:
@@ -3831,13 +3928,13 @@ def get_transport_metrics(
                     )
                 rows = trace.run("summary", lambda: service.client.execute(combined_sql, params), source="fact")
                 if scale_factor > 1 and hash_clause and (not rows or int(rows[0].get("total_reqs") or 0) == 0):
-                    fb_stride = _burst_ordinal_fallback_stride(tr_span_s, scale_factor)
-                    if fb_stride > 1:
-                        scale_factor = fb_stride
+                    active_clause = _hs_active_minute_pk_clause(service.client, service.service_id, start, end)
+                    if active_clause:
+                        scale_factor = 1
                         rows = trace.run(
                             "summary_fallback",
                             lambda: service.client.execute(
-                                combined_sql.replace(hash_clause, f" AND line_ordinal % {fb_stride} = 0"),
+                                combined_sql.replace(hash_clause, active_clause),
                                 params,
                             ),
                             source="fact",
@@ -3970,10 +4067,13 @@ def network_bundle(
     sections = set(req.sections) if req.sections else None
     is_real_ch = is_real_clickhouse_client(service.client)
     memo_key: str | None = None
+    bundle_start: datetime | None = None
+    bundle_end: datetime | None = None
     if is_real_ch and start_time is not None and end_time is not None:
         from backend import config as svcconfig
 
-        start, end = parse_time_window(start_time, end_time, utc=True)
+        bundle_start, bundle_end = parse_time_window(start_time, end_time, utc=True)
+        start, end = bundle_start, bundle_end
         try:
             _svc_cfg = svcconfig.load_config(service.service_id) or {}
         except Exception:
@@ -4013,12 +4113,18 @@ def network_bundle(
         want_pop = sections is None or "pop_health" in sections
         want_transport = sections is None or "transport" in sections
         share_pop_rollup = is_real_ch and want_quality and want_pop and not getattr(req, "filters", None)
+        bundle_v2_cov = (
+            _network_v2_coverage_status(service.client, service.service_id, bundle_start, bundle_end)
+            if (share_pop_rollup and bundle_start is not None and bundle_end is not None)
+            else "unavailable"
+        )
         pop_rollup_fut: Future[dict[str, tuple[int, int, Any, Any]] | None] | None = (
-            Future() if share_pop_rollup else None
+            Future() if (share_pop_rollup and bundle_v2_cov not in ("v2", "incomplete")) else None
         )
         pop_fact_fut: Future[tuple[list[dict[str, Any]], int] | None] | None = (
-            Future() if (share_pop_rollup and want_transport) else None
+            Future() if (share_pop_rollup and want_transport and bundle_v2_cov == "unavailable") else None
         )
+        suppress_pop_fact = share_pop_rollup and bundle_v2_cov == "legacy"
         top_asn_fut: Future[list[int] | None] | None = (
             Future() if (is_real_ch and want_quality and want_health and not getattr(req, "filters", None)) else None
         )
@@ -4050,7 +4156,14 @@ def network_bundle(
             (
                 "transport",
                 want_transport,
-                lambda: get_transport_metrics(service, start_time, end_time, req.filters, pop_fact_sink=pop_fact_fut),
+                lambda: get_transport_metrics(
+                    service,
+                    start_time,
+                    end_time,
+                    req.filters,
+                    pop_fact_sink=pop_fact_fut,
+                    suppress_pop_fact=suppress_pop_fact,
+                ),
             ),
         )
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="hs-net-bundle") as pool:

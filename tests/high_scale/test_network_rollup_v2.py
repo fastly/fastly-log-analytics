@@ -1180,3 +1180,134 @@ def test_network_v2_coverage_populates_window_rows_cache_and_skips_region_scale(
         assert hs_network._cached_window_rows(client_leg, _SVC, s_dt, e_dt) == float(len(events))
         assert hs_network._hs_window_rows_from_aggregates(client_leg, _SVC, s_dt, e_dt) == float(len(events))
         assert client_leg.matching("/* hs_network:window_rows */") == []
+
+
+@pytest.mark.no_postgres
+def test_legacy_bundle_disables_want_pop_fact_with_exact_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    events = _sample_events()
+    legacy_rows = _build_v2_dim_rows(events, batch_id=_BID_2, sem_ver=1)
+    s_dt = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    e_dt = datetime(2026, 12, 25, 10, 3, tzinfo=UTC)
+
+    with Session() as db:
+        _seed_db(db, events, dim_rows=legacy_rows, batch_ids=(_BID_1, _BID_2))
+        client_bundle = _ChdbClient(db)
+        req = NetworkBundleRequest(start_time=_START, end_time=_END, bucket_seconds=60, top_n=10)
+        bundle = network_bundle(_svc(client_bundle), req, _START, _END)
+
+        _clear_caches()
+        client_solo = _ChdbClient(db)
+        solo_tr = get_transport_metrics(_svc(client_solo), _START, _END)
+        solo_pop = get_pop_health(_svc(client_solo), s_dt, e_dt)
+
+    assert bundle.transport is not None and bundle.pop_health is not None
+    assert bundle.transport.model_dump(exclude={"section_timings", "response_cache", "is_cached"}) == (
+        solo_tr.model_dump(exclude={"section_timings", "response_cache", "is_cached"})
+    )
+    assert [p.model_dump() for p in bundle.pop_health] == [p.model_dump() for p in solo_pop.data]
+    tr_fact_sqls = [s for s in client_bundle.matching("FROM request_facts") if "AS avg_retrans" in s]
+    assert len(tr_fact_sqls) == 1
+    assert "pop_reqs_map" not in tr_fact_sqls[0]
+    assert "pop_hits_map" not in tr_fact_sqls[0]
+    assert "pop_cacheable_map" not in tr_fact_sqls[0]
+    assert "pop_bytes_map" not in tr_fact_sqls[0]
+    assert "GROUP BY pop, cache" not in tr_fact_sqls[0]
+
+
+@pytest.mark.no_postgres
+def test_active_minute_pk_fallback_parity_and_empty_fallback_to_full_scan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    # 2-minute concentrated burst inside a 24h window chosen to miss the 16 PK sample slices.
+    burst_start = datetime(2026, 12, 25, 0, 10, 0, tzinfo=UTC)
+    end_dt = datetime(2026, 12, 26, 0, 0, 0, tzinfo=UTC)
+    start_dt = end_dt - timedelta(hours=24)
+    start_iso, end_iso = start_dt.isoformat(), end_dt.isoformat()
+    sample_windows = hs_network._network_time_sample_windows(20, start=start_dt, end=end_dt)
+    for offset_min in range(0, 1440, 2):
+        cand = start_dt + timedelta(minutes=offset_min)
+        c_lo, c_hi = int(cand.timestamp()), int((cand + timedelta(minutes=2)).timestamp())
+        if all(c_hi <= w_lo or c_lo >= w_hi for w_lo, w_hi in sample_windows):
+            burst_start = cand
+            break
+    burst_events = [
+        {
+            **ev,
+            "event_id": f"b-{idx}",
+            "timestamp": (burst_start + timedelta(seconds=(idx * 10) % 120)).isoformat(),
+        }
+        for idx, ev in enumerate(_sample_events())
+    ]
+    legacy_rows = _build_v2_dim_rows(burst_events, batch_id=_BID_2, sem_ver=1)
+    assert hs_network._network_time_sample_clause(20, start=start_dt, end=end_dt)
+
+    # (a) Active-minute PK fallback matches exact unsampled transport & region bars with no line_ordinal scan.
+    monkeypatch.setattr(hs_network, "_hs_effective_network_stride", lambda *_a, **_kw: 20)
+    with Session() as db:
+        _seed_db(db, burst_events, dim_rows=legacy_rows, batch_ids=(_BID_1, _BID_2))
+        client_active = _ChdbClient(db)
+        tr_active = get_transport_metrics(_svc(client_active), start_iso, end_iso)
+        nq_active = network_quality(_svc(client_active), NetworkQualityRequest(region_country="US"), start_iso, end_iso)
+
+        _clear_caches()
+        monkeypatch.setattr(hs_network, "_hs_effective_network_stride", lambda *_a, **_kw: 1)
+        client_exact = _ChdbClient(db)
+        tr_exact = get_transport_metrics(_svc(client_exact), start_iso, end_iso)
+        nq_exact = network_quality(_svc(client_exact), NetworkQualityRequest(region_country="US"), start_iso, end_iso)
+
+    assert tr_active.total_requests == tr_exact.total_requests == len(burst_events)
+    assert tr_active.bandwidth_bytes == tr_exact.bandwidth_bytes
+    assert tr_active.protocol_distribution == tr_exact.protocol_distribution
+    assert nq_active.by_region == nq_exact.by_region
+    assert client_active.matching("/* hs_network:active_minutes */")
+    assert not any("line_ordinal" in s for s in client_active.matching("FROM request_facts"))
+    assert any("event_timestamp >= toDateTime(" in s for s in client_active.matching("AS avg_retrans"))
+
+    # (b) Empty request_aggregates falls back straight to unsampled full scan without line_ordinal modulo.
+    _clear_caches()
+    monkeypatch.setattr(hs_network, "_hs_effective_network_stride", lambda *_a, **_kw: 20)
+    with Session() as db:
+        _seed_db(db, burst_events, dim_rows=legacy_rows, include_agg_rows=False, batch_ids=(_BID_1, _BID_2))
+        client_empty = _ChdbClient(db)
+        tr_empty = get_transport_metrics(_svc(client_empty), start_iso, end_iso)
+
+    assert tr_empty.total_requests == len(burst_events)
+    assert client_empty.matching("/* hs_network:active_minutes */")
+    assert not any("line_ordinal" in s for s in client_empty.matching("FROM request_facts"))
+
+    # (c) Stale request_aggregates pointing at an empty minute falls back straight to unsampled full scan.
+    _clear_caches()
+    wrong_min = (burst_start + timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+    with Session() as db:
+        _seed_db(
+            db,
+            burst_events,
+            dim_rows=legacy_rows,
+            include_agg_rows=False,
+            extra_agg_rows=[
+                {
+                    "service_id": _SVC,
+                    "bucket_start": wrong_min,
+                    "dimension": "cache",
+                    "value": "HIT",
+                    "request_count": len(burst_events),
+                    "batch_id": _BID_1,
+                    "publication_state": "visible",
+                }
+            ],
+            batch_ids=(_BID_1, _BID_2),
+        )
+        client_stale = _ChdbClient(db)
+        tr_stale = get_transport_metrics(_svc(client_stale), start_iso, end_iso)
+
+    assert tr_stale.total_requests == len(burst_events)
+    assert client_stale.matching("/* hs_network:active_minutes */")
+    assert not any("line_ordinal" in s for s in client_stale.matching("FROM request_facts"))

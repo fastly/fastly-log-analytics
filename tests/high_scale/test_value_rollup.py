@@ -1471,7 +1471,9 @@ def test_value_rollup_partial_coverage_gap_stitching_parity(monkeypatch: pytest.
             assert "AND NOT (" in bkt_sql
             assert "2026-12-20 10:01:00" in bkt_sql and "2026-12-20 10:03:00" in bkt_sql
             assert "2026-12-20 10:04:00" in bkt_sql and "2026-12-20 10:05:00" in bkt_sql
-            assert "elapsed_hist" in edge_sql
+            assert "elapsed_hist" not in edge_sql
+            assert "sumMapIf" not in edge_sql
+            assert any("value:rollup_edges_hist" in sql for sql in rollup_client.calls)
 
             # Direct check on merged p50/p95/p99 via query_value_rollup_buckets.
             if interval == "1 minute" and start == "2026-12-20T10:00:00Z":
@@ -1661,3 +1663,149 @@ def test_value_rollup_logs_gap_stitching_and_fallbacks(caplog: pytest.LogCapture
         is None
     )
     assert "reason=empty_rollup_buckets" in caplog.text
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_rollup_edges_narrow_histogram_matches_summapif_across_analyzer_modes(
+    monkeypatch: pytest.MonkeyPatch, enable_analyzer: int
+) -> None:
+    import threading
+
+    monkeypatch.setattr(hs_perf, "_HS_PERF_CACHE_TTL", 0.0)
+    monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "1")
+
+    def _ev(ts: str, *, cache: str, elapsed: str) -> dict[str, Any]:
+        return {
+            "timestamp": ts,
+            "url": f"/p/{ts}",
+            "cache": cache,
+            "status": "200",
+            "resp_bytes": "1000",
+            "elapsed": elapsed,
+        }
+
+    covered_events = [
+        _ev("2026-12-20T10:00:10Z", cache="HIT", elapsed="4000"),
+        _ev("2026-12-20T10:02:10Z", cache="MISS", elapsed="85000"),
+    ]
+    edge_and_gap_events = [
+        _ev("2026-12-20T10:01:02Z", cache="HIT", elapsed="0"),
+        _ev("2026-12-20T10:01:05Z", cache="HIT", elapsed="-5"),
+        _ev("2026-12-20T10:01:10Z", cache="HIT", elapsed="50"),
+        _ev("2026-12-20T10:01:15Z", cache="MISS", elapsed="100"),
+        _ev("2026-12-20T10:01:20Z", cache="PASS", elapsed="123456.78"),
+        _ev("2026-12-20T10:01:25Z", cache="MISS", elapsed="999999999"),
+        _ev("2026-12-20T10:01:30Z", cache="HIT", elapsed=""),
+        _ev("2026-12-20T10:01:35Z", cache="HIT", elapsed="not-a-num"),
+        _ev("2026-12-20T10:01:40Z", cache="HIT", elapsed="inf"),
+        _ev("2026-12-20T10:01:45Z", cache="HIT", elapsed="-inf"),
+        _ev("2026-12-20T10:01:50Z", cache="HIT", elapsed="nan"),
+        _ev("2026-12-20T10:03:05Z", cache="MISS", elapsed="5000"),
+    ]
+    all_events = [*covered_events, *edge_and_gap_events]
+
+    class _AnalyzerLockedClient(_ChdbRealClient):
+        def __init__(self, sess: Any, analyzer_mode: int) -> None:
+            super().__init__(sess)
+            self._lock = threading.Lock()
+            self._analyzer_mode = analyzer_mode
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            self.calls.append(sql)
+            bound = _bind_sql(sql, dict(params or {}))
+            with self._lock:
+                raw = str(
+                    self.sess.query(f"{bound} SETTINGS enable_analyzer = {self._analyzer_mode}", "JSONEachRow")
+                ).splitlines()
+            return [json.loads(line) for line in raw if line.strip()]
+
+    with _isolated_chdb() as sess:
+        bid_cov, bid_gap = str(uuid4()), str(uuid4())
+        for bid, evs in ((bid_cov, covered_events), (bid_gap, edge_and_gap_events)):
+            _insert_publication(sess, bid, "request", state="visible")
+            _insert_publication(sess, bid, "request_aggregate", state="visible")
+            _insert_request_facts(sess, bid, evs, state="visible")
+            _insert_status_aggregates(sess, bid, evs, state="visible")
+        _insert_publication(sess, bid_cov, "value_summary", state="visible")
+        _insert_value_rollup(sess, bid_cov, covered_events, state="visible")
+
+        start, end = "2026-12-20T10:00:00Z", "2026-12-20T10:03:30Z"
+        s_dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
+        e_dt = datetime.fromisoformat(end.replace("Z", "+00:00"))
+        req = ValueSummaryRequest(filters={}, chart_interval="1 minute")
+
+        narrow_client = _AnalyzerLockedClient(sess, enable_analyzer)
+        narrow_res = value_summary(_make_service(narrow_client), req, start, end, sections={"performance"})
+        assert narrow_res.performance is not None
+        assert any("value:rollup_edges_hist" in sql for sql in narrow_client.calls)
+        edge_sql = next(sql for sql in narrow_client.calls if "value:rollup_edges" in sql)
+        assert "sumMapIf" not in edge_sql and "elapsed_hist" not in edge_sql
+
+        el_expr = "toFloat64OrNull(custom_fields['elapsed'])"
+        el_nonnull = f"ifNull({el_expr}, -1.0)"
+        el_pos_finite = f"(isFinite({el_nonnull}) AND {el_nonnull} > 0)"
+        slot_sql = (
+            f"toUInt16(if({el_pos_finite}, "
+            f"least(2047, greatest(1, toInt64(floor((log(if({el_pos_finite}, {el_nonnull}, 100.0) / 100.0) "
+            f"/ {math.log(600_000.0)!r}) * 672.0)) + 256)), 0))"
+        )
+        hist_cond = f"toUInt8({el_expr} IS NOT NULL AND isFinite({el_nonnull}))"
+        spans_pred = (
+            "(event_timestamp >= toDateTime64('2026-12-20 10:01:00.000', 3, 'UTC') "
+            "AND event_timestamp < toDateTime64('2026-12-20 10:02:00.000', 3, 'UTC')) OR "
+            "(event_timestamp >= toDateTime64('2026-12-20 10:03:00.000', 3, 'UTC') "
+            "AND event_timestamp < toDateTime64('2026-12-20 10:03:30.000', 3, 'UTC'))"
+        )
+        ref_sql = (
+            "SELECT toDateTime(intDiv(toUInt32(event_timestamp), 60) * 60, 'UTC') AS bucket, "
+            f"sumMapIf(map({slot_sql}, toUInt64(1)), {hist_cond}) AS elapsed_hist "
+            f"FROM request_facts WHERE service_id = '{_SVC}' AND ({spans_pred}) GROUP BY bucket ORDER BY bucket"
+        )
+        ref_rows = _AnalyzerLockedClient(sess, enable_analyzer).execute(ref_sql)
+        ref_by_bucket = {
+            r["bucket"]: {int(k): int(v) for k, v in (r["elapsed_hist"] or {}).items() if int(v) > 0} for r in ref_rows
+        }
+        hist_sql = next(sql for sql in narrow_client.calls if "value:rollup_edges_hist" in sql)
+        narrow_rows = _AnalyzerLockedClient(sess, enable_analyzer).execute(
+            hist_sql,
+            {
+                "service_id": _SVC,
+                "edge_0_s": datetime(2026, 12, 20, 10, 3, tzinfo=UTC),
+                "edge_0_e": datetime(2026, 12, 20, 10, 3, 30, tzinfo=UTC),
+                "edge_1_s": datetime(2026, 12, 20, 10, 1, tzinfo=UTC),
+                "edge_1_e": datetime(2026, 12, 20, 10, 2, tzinfo=UTC),
+            },
+        )
+        narrow_by_bucket: dict[str, dict[int, int]] = {}
+        for nr in narrow_rows:
+            bkt = narrow_by_bucket.setdefault(nr["bucket"], {})
+            bkt[int(nr["slot"])] = bkt.get(int(nr["slot"]), 0) + int(nr["cnt"])
+        assert narrow_by_bucket == ref_by_bucket
+
+        exp_hist: dict[int, int] = {}
+        for ev in all_events:
+            ev_dt = datetime.fromisoformat(str(ev["timestamp"]).replace("Z", "+00:00"))
+            if s_dt <= ev_dt < e_dt and ev.get("elapsed") not in (None, ""):
+                try:
+                    val = float(ev["elapsed"])
+                except ValueError:
+                    continue
+                slot = log_hist_slot_u16(val)
+                if slot is not None:
+                    exp_hist[slot] = exp_hist.get(slot, 0) + 1
+        ref_merged = merge_elapsed_hist(ref_rows)
+        for ev in covered_events:
+            slot = log_hist_slot_u16(float(ev["elapsed"]))
+            assert slot is not None
+            ref_merged[slot] = ref_merged.get(slot, 0) + 1
+        assert ref_merged == exp_hist
+        ref_p50, ref_p95, ref_p99 = hist_percentiles_ms(ref_merged, (0.50, 0.95, 0.99))
+        exp_p50, exp_p95, exp_p99 = hist_percentiles_ms(exp_hist, (0.50, 0.95, 0.99))
+        assert (ref_p50, ref_p95, ref_p99) == (exp_p50, exp_p95, exp_p99)
+        assert exp_p99 is not None
+        assert narrow_res.performance.p99_latency_ms == round(exp_p99, 2)
+
+        # Non-performance section skips value:rollup_edges_hist.
+        ov_client = _AnalyzerLockedClient(sess, enable_analyzer)
+        value_summary(_make_service(ov_client), req, start, end, sections={"overview"})
+        assert not any("value:rollup_edges_hist" in sql for sql in ov_client.calls)
