@@ -620,16 +620,30 @@ function setCachedBaselineRollup(key: string, result: RollupResult | null, revis
 const isoFloor = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString();
 const isoCeil = (ms: number) => new Date(Math.ceil(ms / 1000) * 1000).toISOString();
 
+function bundleIntervals(bundles: readonly ManifestFile[]): TimeInterval[] {
+  const out: TimeInterval[] = [];
+  for (const b of bundles) {
+    const startMs = Date.parse(b.start);
+    const endMs = Date.parse(b.end);
+    if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs) {
+      out.push({ startMs, endMs });
+    }
+  }
+  return out;
+}
+
 async function fetchUncoveredRawFiles(
   source: Pick<Parameters<typeof queryRollup>[0], "fetchJson">,
   uncoveredIntervals: readonly TimeInterval[],
   signal?: AbortSignal,
+  coveredIntervals?: readonly TimeInterval[],
 ): Promise<ManifestFile[] | null> {
   const uncoveredGroups = coalesceUncoveredIntervals(
     uncoveredIntervals,
     UNCOVERED_COALESCE_MAX_SPAN_MS,
     UNCOVERED_COALESCE_MAX_GAP_MS,
     UNCOVERED_COALESCE_MAX_ADJACENT_GAP_MS,
+    coveredIntervals,
   );
   if (!uncoveredGroups.length) return [];
   const fetchRawInterval = async (startMs: number, endMs: number): Promise<ManifestFile[] | null> => {
@@ -686,7 +700,12 @@ async function buildSummaryFirstManifest(
   if (coverage.uncovered.length && coverage.bundles.length) {
     prefetchSummaryRollups(source, coverage.bundles, spec ?? undefined, signal);
   }
-  const rawFiles = await fetchUncoveredRawFiles(source, coverage.uncovered, signal);
+  const rawFiles = await fetchUncoveredRawFiles(
+    source,
+    coverage.uncovered,
+    signal,
+    bundleIntervals(coverage.bundles),
+  );
   if (!rawFiles) return null;
   return {
     raw: { files: filesOverlapping(rawFiles, fromMs, toMs), complete: true },
@@ -778,7 +797,12 @@ async function querySummaryFirstWithRecovery(
     const clipped = options?.clipIntervals ? options.clipIntervals(needed) : needed;
     const toFetch = subtractTimeIntervals(clipped, fetchedIntervals);
     if (toFetch.length) {
-      const fetchedRaw = await fetchUncoveredRawFiles(source, toFetch, signal);
+      const fetchedRaw = await fetchUncoveredRawFiles(
+        source,
+        toFetch,
+        signal,
+        bundleIntervals(coverage.bundles),
+      );
       if (!fetchedRaw) return { result: null, manifest: curManifest };
       for (const f of fetchedRaw) rawByKey.set(f.key, f);
       fetchedIntervals = mergeTimeIntervals([...fetchedIntervals, ...toFetch]);
@@ -1765,15 +1789,24 @@ export type CoalescedUncoveredGroup = {
  * Coalesces nearby uncovered intervals into bounded `[minStart, maxEnd]` spans
  * (at most `maxSpanMs`, default 24h, and `maxGapMs`, default unbounded, 12h in
  * `fetchUncoveredRawFiles`; near-adjacent spans crossing `maxSpanMs` still merge
- * when total bridged gap stays within `maxAdjacentBridgedMs`).
+ * when total bridged gap stays within `maxAdjacentBridgedMs`). When
+ * `coveredIntervals` is given, gaps overlapping any covered bundle are never bridged.
  */
 export function coalesceUncoveredIntervals(
   intervals: readonly TimeInterval[],
   maxSpanMs = UNCOVERED_COALESCE_MAX_SPAN_MS,
   maxGapMs = Number.POSITIVE_INFINITY,
   maxAdjacentBridgedMs = 0,
+  coveredIntervals?: readonly TimeInterval[],
 ): CoalescedUncoveredGroup[] {
   const merged = mergeTimeIntervals(intervals);
+  const mergedCovered = coveredIntervals?.length ? mergeTimeIntervals(coveredIntervals) : [];
+  let ci = 0;
+  const gapHitsCovered = (gapStart: number, gapEnd: number): boolean => {
+    if (gapEnd <= gapStart || !mergedCovered.length) return false;
+    while (ci < mergedCovered.length && mergedCovered[ci].endMs <= gapStart) ci++;
+    return ci < mergedCovered.length && mergedCovered[ci].startMs < gapEnd;
+  };
   const groups: CoalescedUncoveredGroup[] = [];
   let bridgedMs = 0;
   for (const iv of merged) {
@@ -1782,7 +1815,8 @@ export function coalesceUncoveredIntervals(
     if (
       prev &&
       gapMs <= maxGapMs &&
-      (iv.endMs - prev.startMs <= maxSpanMs || bridgedMs + gapMs <= maxAdjacentBridgedMs)
+      (iv.endMs - prev.startMs <= maxSpanMs || bridgedMs + gapMs <= maxAdjacentBridgedMs) &&
+      !gapHitsCovered(prev.endMs, iv.startMs)
     ) {
       prev.endMs = Math.max(prev.endMs, iv.endMs);
       prev.intervals.push(iv);
@@ -1977,7 +2011,12 @@ export async function insightsFromRollup(
         prefetchSummaryRollups(source, bCoverage.bundles, baselineSpec ?? undefined, signal);
       }
     }
-    const allRaw = await fetchUncoveredRawFiles(source, uncovered, signal);
+    const allRaw = await fetchUncoveredRawFiles(
+      source,
+      uncovered,
+      signal,
+      bundleIntervals([...bCoverage.bundles, ...wCoverage.bundles]),
+    );
     if (!allRaw) return { wRes: null, bRes: null, summaries: allSummaries };
 
     const windowManifest: PrefetchedRollupManifest = {

@@ -84,6 +84,16 @@ _WINDOW_ROWS_MISS: object = object()
 _network_v2_cov_cache: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=30.0)
 CacheRegistry.register("high_scale.network.v2_coverage", _network_v2_cov_cache)
 _NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION = 2
+_TOP_ASN_WAIT_TIMEOUT_S = 5.0
+
+
+def _await_top_asn_fut(top_asn_fut: Future[list[int] | None] | None) -> list[int] | None:
+    if top_asn_fut is None:
+        return None
+    try:
+        return top_asn_fut.result(timeout=_TOP_ASN_WAIT_TIMEOUT_S)
+    except TimeoutError:
+        return None
 
 
 def _invalidate_network_caches(_service_id: str) -> int:
@@ -407,7 +417,7 @@ def _network_v2_coverage_status(
     start: datetime | None,
     end: datetime | None,
 ) -> str:
-    """Return ``'v2'`` when every minute is covered at semantic_version >= 2, ``'incomplete'`` when known partial/legacy, or ``'unavailable'``."""
+    """Return ``'v2'`` when fully v2-covered, ``'legacy'`` when v1/mixed rows cover active minutes without v2 gaps, ``'incomplete'`` when missing/partial, or ``'unavailable'``."""
     if not is_real_clickhouse_client(client) or start is None or end is None:
         return "unavailable"
     from backend.high_scale.aggregate_query import _is_partial_minute_window
@@ -441,7 +451,8 @@ def _network_v2_coverage_status(
                 "SELECT "
                 "sum(d_legacy) AS dim_legacy, "
                 "sum(summary_rows) AS summary_rows, "
-                "countIf(has_agg = 1 AND (has_v2 = 0 OR agg_status_reqs > net_reqs OR agg_cache_reqs > net_reqs)) AS uncovered_minutes "
+                "countIf(has_agg = 1 AND (has_v2 = 0 OR agg_status_reqs > net_reqs OR agg_cache_reqs > net_reqs)) AS uncovered_minutes, "
+                "countIf(has_agg = 1 AND d_legacy = 0 AND (has_v2 = 0 OR agg_status_reqs > net_reqs OR agg_cache_reqs > net_reqs)) AS legacy_uncovered_minutes "
                 "FROM ("
                 "SELECT bucket_start, "
                 "sum(d_legacy) AS d_legacy, "
@@ -498,7 +509,13 @@ def _network_v2_coverage_status(
             dim_legacy = int(row0.get("dim_legacy") or 0)
             summary_rows = int(row0.get("summary_rows") or 0)
             uncovered_minutes = int(row0.get("uncovered_minutes") or 0)
-            status = "v2" if (dim_legacy == 0 and summary_rows > 0 and uncovered_minutes == 0) else "incomplete"
+            legacy_uncovered_minutes = int(row0.get("legacy_uncovered_minutes", uncovered_minutes) or 0)
+            if dim_legacy == 0 and summary_rows > 0 and uncovered_minutes == 0:
+                status = "v2"
+            elif dim_legacy > 0 and legacy_uncovered_minutes == 0:
+                status = "legacy"
+            else:
+                status = "incomplete"
             _network_v2_cov_cache[cache_key] = status
             return status
         except Exception:
@@ -1645,7 +1662,7 @@ def network_health(
             )
 
             def _resolve_top_asns_and_heatmap_v2() -> list[dict[str, Any]]:
-                shared_asns = top_asn_fut.result(timeout=5.0) if top_asn_fut is not None else None
+                shared_asns = _await_top_asn_fut(top_asn_fut)
                 local_top_asns = [asn for asn in shared_asns or [] if asn > 0][:top_n]
                 if not local_top_asns:
                     top_asn_sql = (
@@ -1855,7 +1872,7 @@ def network_health(
                 local_top_asns: list[int] = []
                 local_speed_rows: list[dict[str, Any]] | None = None
                 if not filter_sql and start is not None and end is not None:
-                    shared_asns = top_asn_fut.result(timeout=5.0) if top_asn_fut is not None else None
+                    shared_asns = _await_top_asn_fut(top_asn_fut)
                     local_top_asns = [asn for asn in shared_asns or [] if asn > 0][:top_n]
                     if not local_top_asns:
                         from backend.high_scale.aggregate_query import (
