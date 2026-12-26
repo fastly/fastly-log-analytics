@@ -539,7 +539,50 @@ describe("assetsFromRollup", () => {
       onRollupTelemetry: (t: RollupTelemetry) => recipeEvents.push(t),
     };
     await assetsFromRollup("/api/assets/aggregates", body(), recipeSource);
-    expect(recipeEvents.some((e) => e.rejectedReason === "asset_recipe" && e.rejectedCount >= 1 && e.replanCount >= 1)).toBe(true);
+    expect(
+      recipeEvents.some(
+        (e) =>
+          e.rejectedReason === "asset_recipe" &&
+          e.rejectedCount >= 1 &&
+          e.replanCount >= 1 &&
+          (e.rejectedCounts?.asset_recipe ?? 0) >= 1 &&
+          (e.rejectedKinds?.summary ?? 0) >= 1,
+      ),
+    ).toBe(true);
+
+    const statusRecipeBuffers = { ...net.buffers };
+    statusRecipeBuffers[targetWin.key] = await withSummaryLayout(await editSummaryRows(
+      statusRecipeBuffers[targetWin.key],
+      (rows) => rows.filter((row) => !(
+        row.field === "asset_status" && (row.bundle === "assets" || (row.bundle === "dim_totals" && row.value === "assets"))
+      )),
+    ));
+    const statusRecipeEvents: RollupTelemetry[] = [];
+    const statusRecipeSource = {
+      ...fixtureSource(
+        [fixturePage(net.files("raw"))],
+        statusRecipeBuffers,
+        { json: [], files: [] },
+        [fixturePage([{ ...targetWin, size: statusRecipeBuffers[targetWin.key].byteLength }, ...allWindows.slice(1)])],
+      ),
+      cacheScope: "assets-telemetry-status-recipe",
+      onRollupTelemetry: (t: RollupTelemetry) => statusRecipeEvents.push(t),
+    };
+    await assetsFromRollup(
+      "/api/assets/aggregates",
+      body({ filters: { status: { mode: "include", values: ["200"] } } }),
+      statusRecipeSource,
+    );
+    expect(
+      statusRecipeEvents.some(
+        (e) =>
+          e.rejectedReason === "asset_status_recipe" &&
+          e.rejectedCount >= 1 &&
+          e.replanCount >= 1 &&
+          (e.rejectedCounts?.asset_status_recipe ?? 0) >= 1 &&
+          (e.rejectedKinds?.summary ?? 0) >= 1,
+      ),
+    ).toBe(true);
 
     const coverageBuffers = { ...net.buffers };
     coverageBuffers[targetWin.key] = await withSummaryLayout(await editSummaryRows(coverageBuffers[targetWin.key], (rows) => [
@@ -558,7 +601,16 @@ describe("assetsFromRollup", () => {
       onRollupTelemetry: (t: RollupTelemetry) => coverageEvents.push(t),
     };
     await assetsFromRollup("/api/assets/aggregates", body({ active_log_field_ids: ["ttl", "resp_header_content_encoding"] }), coverageSource);
-    expect(coverageEvents.some((e) => e.rejectedReason === "source_coverage" && e.rejectedCount >= 1 && e.replanCount >= 1)).toBe(true);
+    expect(
+      coverageEvents.some(
+        (e) =>
+          e.rejectedReason === "source_coverage" &&
+          e.rejectedCount >= 1 &&
+          e.replanCount >= 1 &&
+          (e.rejectedCounts?.source_coverage ?? 0) >= 1 &&
+          (e.rejectedKinds?.summary ?? 0) >= 1,
+      ),
+    ).toBe(true);
 
     const missingBase = fixtureSource(
       [fixturePage(net.files("raw"))],
@@ -577,7 +629,16 @@ describe("assetsFromRollup", () => {
       onRollupTelemetry: (t: RollupTelemetry) => missingEvents.push(t),
     };
     await assetsFromRollup("/api/assets/aggregates", body(), missingSource);
-    expect(missingEvents.some((e) => e.rejectedReason === "missing_parts" && e.rejectedCount >= 1 && e.replanCount >= 1)).toBe(true);
+    expect(
+      missingEvents.some(
+        (e) =>
+          e.rejectedReason === "missing_parts" &&
+          e.rejectedCount >= 1 &&
+          e.replanCount >= 1 &&
+          (e.rejectedCounts?.missing_parts ?? 0) >= 1 &&
+          (e.rejectedKinds?.summary ?? 0) >= 1,
+      ),
+    ).toBe(true);
   });
 
   it("answers uniform pre-capture summaries without raw scans when active_log_field_ids is omitted", async () => {

@@ -598,37 +598,47 @@ def test_network_long_range_burst_fallbacks_use_ordinal_sampling_and_cache_pop_f
     assert pop_res.data[0].requests == 5000
     assert any(v[1] == 10 for v in hs_network._pop_fact_cache.values())
 
+    burst_ts = int((end - timedelta(hours=1)).timestamp())
+
     def _tr_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "FROM network_minute_dimensions" in sql and "/* network:v2_coverage */" not in sql:
             return []
-        if "toDateTime(" in sql:
-            return [{"total_reqs": 0}]
-        if "line_ordinal % 10 = 0" in sql:
+        if "/* hs_network:active_minutes */" in sql:
+            return [{"active_mins": 2, "min_ts": burst_ts, "max_ts": burst_ts + 60, "mins": [burst_ts, burst_ts + 60]}]
+        if f"toDateTime({burst_ts}, 'UTC')" in sql and f"toDateTime({burst_ts + 120}, 'UTC')" in sql:
             return [
                 {
-                    "total_reqs": 300,
-                    "total_bytes": 30000,
+                    "total_reqs": 3000,
+                    "total_bytes": 300000,
                     "rtt_quants": [10000.0, 20000.0, 25000.0, 30000.0],
                     "avg_retrans": 0.1,
                     "avg_ploss_pct": 0.0,
                     "avg_del_rate_mbps": 12.0,
-                    "proto_map": {"HTTP/2": 300},
-                    "pop_reqs_map": {"SJC": 300},
-                    "pop_hits_map": {"SJC": 150},
-                    "pop_cacheable_map": {"SJC": 300},
-                    "pop_bytes_map": {"SJC": 30000},
+                    "proto_map": {"HTTP/2": 3000},
+                    "pop_reqs_map": {"SJC": 3000},
+                    "pop_hits_map": {"SJC": 1500},
+                    "pop_cacheable_map": {"SJC": 3000},
+                    "pop_bytes_map": {"SJC": 300000},
                 }
             ]
-        raise AssertionError(f"summary_fallback should try line_ordinal % 10 before unsampled full scan: {sql}")
+        if "toDateTime(" in sql:
+            return [{"total_reqs": 0}]
+        raise AssertionError(f"summary_fallback should try active-minute PK bounds before unsampled full scan: {sql}")
 
     tr_client = FakeRealCHClient(_tr_handler)
     tr_svc = SimpleNamespace(service_id="svc-burst-tr", client=tr_client)
     tr_res = hs_network.get_transport_metrics(tr_svc, start_30d.isoformat(), end.isoformat())  # type: ignore[arg-type]
     tr_cov = [s for s, _, _ in tr_client.calls if "/* network:v2_coverage */" in s]
-    tr_data = [s for s, _, _ in tr_client.calls if "/* network:v2_coverage */" not in s]
+    tr_data = [
+        s
+        for s, _, _ in tr_client.calls
+        if "/* network:v2_coverage */" not in s and "/* hs_network:active_minutes */" not in s
+    ]
     assert len(tr_cov) == 1
     assert len(tr_data) == 2
-    assert "AND line_ordinal % 10 = 0" in tr_data[1]
+    assert f"toDateTime({burst_ts}, 'UTC')" in tr_data[1]
+    assert f"toDateTime({burst_ts + 120}, 'UTC')" in tr_data[1]
+    assert "line_ordinal" not in tr_data[1]
     assert hs_network._pop_fact_cache
     assert tr_res.total_requests == 3000
     assert tr_res.bandwidth_bytes == 300000

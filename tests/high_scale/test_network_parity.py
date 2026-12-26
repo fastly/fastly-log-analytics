@@ -1137,23 +1137,26 @@ def test_network_quality_region_retries_unsampled_when_sampled_window_misses_tra
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     monkeypatch.setattr(network_mod, "_hs_window_small_enough_for_exact", lambda *a, **kw: False)
     start_s, end_s = "2026-08-15T00:00:00Z", "2026-09-14T00:00:00Z"
+    burst_ts = int(datetime(2026, 8, 20, 12, 0, tzinfo=UTC).timestamp())
 
-    def responder_ordinal_hits(sql: str, params: dict[str, Any]):
+    def responder_active_hits(sql: str, params: dict[str, Any]):
         if "FROM network_minute_dimensions" in sql:
             return [
                 {"dimension": "country", "label": "US", "rtt_ms": 20.0, "reqs": 1000},
                 {"dimension": "asn", "label": "15169", "rtt_ms": 20.0, "reqs": 1000},
                 {"dimension": "pop", "label": "IAD", "rtt_ms": 20.0, "reqs": 1000},
             ]
-        if "'region' AS dimension" in sql and "line_ordinal % 10 = 0" in sql:
+        if "/* hs_network:active_minutes */" in sql:
+            return [{"active_mins": 1, "min_ts": burst_ts, "max_ts": burst_ts, "mins": [burst_ts]}]
+        if "'region' AS dimension" in sql and f"toDateTime({burst_ts}, 'UTC')" in sql:
             return [{"dimension": "region", "label": "CA", "rtt_ms": 15.0, "reqs": 420}]
         if "cache_state" in sql:
             return [{"rtt_ms": 20.0, "ttfb_ms": 40.0, "cache_state": "HIT"}] * 50
         return []
 
-    client_ord = _RecordingClient(responder_ordinal_hits)
+    client_ord = _RecordingClient(responder_active_hits)
     svc_ord = HighScaleService(
-        service_id="svc-region-ordinal", client=client_ord, cursor_secret=b"secret", request_watermark=None
+        service_id="svc-region-active", client=client_ord, cursor_secret=b"secret", request_watermark=None
     )
     resp_ord = network_quality(svc_ord, NetworkQualityRequest(), start_s, end_s)
 
@@ -1171,8 +1174,10 @@ def test_network_quality_region_retries_unsampled_when_sampled_window_misses_tra
     assert len(ord_queries) == 2
     ord_followups = ord_queries[1:]
     assert len(ord_followups) == 1
-    assert "line_ordinal % 10 = 0" in ord_followups[0]
-    assert "toUInt64(count() * 10) AS reqs" in ord_followups[0]
+    assert f"toDateTime({burst_ts}, 'UTC')" in ord_followups[0]
+    assert f"toDateTime({burst_ts + 60}, 'UTC')" in ord_followups[0]
+    assert "line_ordinal" not in ord_followups[0]
+    assert "toUInt64(count() * 1) AS reqs" in ord_followups[0]
     assert [(r.value, r.reqs) for r in resp_ord.by_region] == [("CA", 420)]
 
     _clear_network_caches()
@@ -1184,7 +1189,9 @@ def test_network_quality_region_retries_unsampled_when_sampled_window_misses_tra
                 {"dimension": "asn", "label": "15169", "rtt_ms": 20.0, "reqs": 1000},
                 {"dimension": "pop", "label": "IAD", "rtt_ms": 20.0, "reqs": 1000},
             ]
-        if "'region' AS dimension" in sql and "line_ordinal % 10 = 0" not in sql and "OR (" not in sql:
+        if "/* hs_network:active_minutes */" in sql:
+            return [{"active_mins": 1, "min_ts": burst_ts, "max_ts": burst_ts, "mins": [burst_ts]}]
+        if "'region' AS dimension" in sql and "event_timestamp >= toDateTime(" not in sql:
             return [{"dimension": "region", "label": "NV", "rtt_ms": 18.0, "reqs": 95}]
         if "cache_state" in sql:
             return [{"rtt_ms": 20.0, "ttfb_ms": 40.0, "cache_state": "HIT"}] * 50
@@ -1200,7 +1207,8 @@ def test_network_quality_region_retries_unsampled_when_sampled_window_misses_tra
     assert len(exact_queries) == 3
     exact_followups = exact_queries[1:]
     assert len(exact_followups) == 2
-    assert "line_ordinal % 10 = 0" in exact_followups[0]
+    assert f"toDateTime({burst_ts}, 'UTC')" in exact_followups[0]
+    assert "line_ordinal" not in exact_followups[0]
     assert "toUInt64(count() * 1) AS reqs" in exact_followups[1]
     assert "OR (" not in exact_followups[1]
     assert "line_ordinal %" not in exact_followups[1]

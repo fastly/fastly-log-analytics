@@ -1740,3 +1740,251 @@ def test_cmcd_rollup_eligible_window_alignment_edges() -> None:
     assert hs_cmcd_rollup._eligible_window(base, base + timedelta(minutes=2, microseconds=1), 60) is False
     assert hs_cmcd_rollup._eligible_window(base, base + timedelta(minutes=2), 30) is False
     assert hs_cmcd_rollup._eligible_window(base, base + timedelta(minutes=2), 90) is False
+
+
+def test_cmcd_rollup_fallback_reason_logging_names_failing_fields(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from backend.core.request_telemetry import HighScaleSections
+
+    caplog.set_level(logging.INFO, logger="backend.high_scale.cmcd_rollup")
+    base = datetime(2026, 12, 25, 21, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=2)
+
+    class _StubClient:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self._rows = rows
+
+        def execute(self, _sql: str, _params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            return self._rows
+
+    def _call(
+        rows: list[dict[str, Any]],
+        *,
+        start: datetime = base,
+        stop: datetime = end,
+        bucket_seconds: int = 60,
+        sections: set[str] | None = None,
+    ) -> dict[str, Any] | None:
+        svc = make_ch_test_service(_StubClient(rows), _SERVICE_ID, b"s" * 32)
+        return hs_cmcd_rollup.try_cmcd_rollup_aggregates(
+            svc,
+            CmcdRequest(bucket_seconds=bucket_seconds, top_n=10),
+            start,
+            stop,
+            sections,
+            cmcd_available=True,
+            trace=HighScaleSections(_SERVICE_ID, "cmcd"),
+            format_bucket_ts=hs_cmcd._format_bucket_ts,
+            pad_fn=hs_cmcd._pad,
+            round_fn=hs_cmcd._round,
+            sessions_ts_fn=hs_cmcd._sessions_ts,
+            asn_names_fn=hs_cmcd._asn_names,
+            duration_buckets=hs_cmcd._DURATION_BUCKETS,
+            bitrate_ladder_tiers=hs_cmcd._BITRATE_LADDER_TIERS,
+        )
+
+    for start_t, stop_t, bs, expected_reason in (
+        (end, base, 60, "invalid_window"),
+        (base + timedelta(seconds=5), end, 60, "unaligned_window"),
+        (base, end, 30, "invalid_bucket_seconds"),
+    ):
+        caplog.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
+        assert _call([], start=start_t, stop=stop_t, bucket_seconds=bs) is None
+        msg = "\n".join(r.getMessage() for r in caplog.records)
+        assert f"reason={expected_reason}" in msg and f"failed=['{expected_reason}']" in msg
+
+    caplog.clear()
+    hs_cmcd_rollup._visibility_cache.clear()
+    assert _call([]) is None
+    assert "reason=empty_coverage" in caplog.text and "failed=['cov_rows']" in caplog.text
+
+    caplog.clear()
+    hs_cmcd_rollup._visibility_cache.clear()
+    assert _call([{"s_unfenced": 0, "d_unfenced": 2, "m_unfenced": 0}]) is None
+    assert "reason=unfenced_rows" in caplog.text and "failed=['d_unfenced']" in caplog.text
+    assert "d_unfenced=2" in caplog.text
+
+    # Second call with same client token hits dirty visibility cache and logs unfenced_cached.
+    caplog.clear()
+    dirty_client = _StubClient([])
+    dirty_svc = make_ch_test_service(dirty_client, _SERVICE_ID, b"s" * 32)
+    vis_key = (
+        _SERVICE_ID,
+        hs_cmcd_rollup.client_cache_token(dirty_client),
+        hs_cmcd_rollup.normalize_cache_bound(base),
+        hs_cmcd_rollup.normalize_cache_bound(end),
+    )
+    hs_cmcd_rollup._visibility_cache[vis_key] = False
+    assert (
+        hs_cmcd_rollup.try_cmcd_rollup_aggregates(
+            dirty_svc,
+            CmcdRequest(bucket_seconds=60),
+            base,
+            end,
+            {"overview"},
+            cmcd_available=True,
+            trace=HighScaleSections(_SERVICE_ID, "cmcd"),
+            format_bucket_ts=hs_cmcd._format_bucket_ts,
+            pad_fn=hs_cmcd._pad,
+            round_fn=hs_cmcd._round,
+            sessions_ts_fn=hs_cmcd._sessions_ts,
+            asn_names_fn=hs_cmcd._asn_names,
+            duration_buckets=hs_cmcd._DURATION_BUCKETS,
+            bitrate_ladder_tiers=hs_cmcd._BITRATE_LADDER_TIERS,
+        )
+        is None
+    )
+    assert "reason=unfenced_cached" in caplog.text and "failed=['visibility_cache']" in caplog.text
+
+    base_cov = {
+        "s_unfenced": 0,
+        "d_unfenced": 0,
+        "m_unfenced": 0,
+        "orphan_minutes": 0,
+        "uncovered_minutes": 0,
+        "bad_ver": 0,
+        "missing_dim_minutes": 0,
+        "missing_session_minutes": 0,
+        "events": 5,
+        "presence_bits": 0,
+    }
+    for bad_field in (
+        "orphan_minutes",
+        "uncovered_minutes",
+        "bad_ver",
+        "missing_dim_minutes",
+        "missing_session_minutes",
+    ):
+        caplog.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
+        assert _call([{**base_cov, bad_field: 1}]) is None
+        assert "reason=coverage_incomplete" in caplog.text
+        assert f"failed=['{bad_field}']" in caplog.text
+        assert f"{bad_field}=1" in caplog.text
+
+    caplog.clear()
+    hs_cmcd_rollup._visibility_cache.clear()
+    assert _call([{**base_cov, "events": 0}]) is None
+    assert "reason=no_events" in caplog.text and "failed=['events']" in caplog.text
+
+    # Direct call without raw_top_content_fn fails closed with explicit missing_sid_with_cid reason.
+    caplog.clear()
+    hs_cmcd_rollup._visibility_cache.clear()
+    assert (
+        _call(
+            [{**base_cov, "presence_bits": hs_cmcd_rollup.PRES_MISSING_SID | hs_cmcd_rollup.PRES_CID}],
+            sections={"overview", "top_content"},
+        )
+        is None
+    )
+    assert "reason=missing_sid_with_cid" in caplog.text
+    assert "PRES_MISSING_SID" in caplog.text and "PRES_CID" in caplog.text and "top_content" in caplog.text
+
+
+@pytest.mark.parametrize("with_ot", [True, False])
+def test_cmcd_rollup_partial_top_content_raw_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture, with_ot: bool
+) -> None:
+    import logging
+
+    caplog.set_level(logging.INFO, logger="backend.high_scale.cmcd_rollup")
+    base = datetime(2026, 12, 25, 22, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=2)
+    ot_v = {"ot": "v"} if with_ot else {}
+    ot_a = {"ot": "a"} if with_ot else {}
+    wires = [
+        {
+            "timestamp": (base + timedelta(seconds=5)).isoformat(),
+            "country": "US",
+            "asn": 13335,
+            "cmcd": {
+                "sid": "s1",
+                "cid": "vid1",
+                **ot_v,
+                "sf": "h",
+                "st": "v",
+                "br": "1000",
+                "bl": "2000",
+                "mtp": "4000",
+                "tb": "2000",
+                "bs": "false",
+                "su": "1",
+            },
+        },
+        # sid-less row with cid must contribute to raw top_content avg_bitrate/avg_buffer_length.
+        {
+            "timestamp": (base + timedelta(seconds=15)).isoformat(),
+            "country": "US",
+            "asn": 13335,
+            "cmcd": {
+                "cid": "vid1",
+                **ot_v,
+                "st": "v",
+                "br": "5000",
+                "bl": "6000",
+                "mtp": "8000",
+                "tb": "10000",
+                "bs": "true",
+                "su": "0",
+            },
+        },
+        # Audio-only cid stays present in top_content with None metrics when ot is present.
+        {
+            "timestamp": (base + timedelta(minutes=1, seconds=5)).isoformat(),
+            "country": "GB",
+            "asn": 20940,
+            "cmcd": {"sid": "s2", "cid": "aud1", **ot_a, "st": "l", "br": "200", "bl": "1000"},
+        },
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, f"m-partial-{with_ot}", wires)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=60, top_n=10)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        hs_cmcd._memo.cache.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
+        client.calls.clear()
+        caplog.clear()
+        roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+
+        data_sqls = [sql for sql, _ in client.calls if "cmcd_rollup:coverage" not in sql]
+        assert any(CMCD_SUMMARY_TABLE in sql for sql in data_sqls)
+        assert any(CMCD_DIMS_TABLE in sql for sql in data_sqls)
+        assert not any(CMCD_SESSION_MINUTE_TABLE in sql for sql in data_sqls)
+        raw_data_sqls = [sql for sql in data_sqls if "cmcd_projection_facts" in sql]
+        assert len(raw_data_sqls) == 1
+        assert "/* cmcd:top_content_raw */" in raw_data_sqls[0]
+        assert "reason=partial_top_content_raw" in caplog.text
+        assert "raw_sections=['top_content']" in caplog.text
+
+        CmcdAggregatesResponse.model_validate(roll_res)
+        assert roll_res["top_content"] == raw_res["top_content"]
+        assert roll_res["overview"] == {
+            **raw_res["overview"],
+            "median_throughput": roll_res["overview"]["median_throughput"],
+        }
+        _assert_close_or_eq(roll_res["overview"]["median_throughput"], raw_res["overview"]["median_throughput"])
+        assert roll_res["overview"]["active_sessions"] is None
+        assert roll_res["bitrate_ts"] == raw_res["bitrate_ts"]
+        assert roll_res["startup_ts"] == raw_res["startup_ts"]
+        assert roll_res["bitrate_ladder"] == raw_res["bitrate_ladder"]
+        assert roll_res["stream_type_dist"] == raw_res["stream_type_dist"]
+        if with_ot:
+            assert roll_res["object_type_dist"] == raw_res["object_type_dist"]
+        else:
+            assert "object_type_dist" not in roll_res
+        for omitted in (
+            "sessions_ts",
+            "session_duration_dist",
+            "rebuffer_by_country",
+            "rebuffer_by_asn",
+            "streaming_format_dist",
+        ):
+            assert omitted not in roll_res

@@ -13,6 +13,7 @@ import {
   type OpsSource,
 } from "./engine";
 import { clearOpsManifestCache, deleteDecodedParquet } from "./decoded-cache";
+import { compactTag } from "../parquet-key";
 import type { ManifestFile } from "../dashboard/manifest";
 import type { RunProgress } from "../dashboard/engine";
 
@@ -568,6 +569,103 @@ describe("tagged compact files (Rust parity)", () => {
     const result = await readLogs(src, "fos_usage", range);
     expect(log.files).toEqual([w1]);
     expect(result.stats.ignoredCompact).toBe(1);
+  });
+
+  it("skips a superseded parent day-folder compact and its windows in readLogs without double-counting", async () => {
+    const w1 = windowKey(10, a, 1);
+    const w2 = windowKey(10, a + 5, 1);
+    const w3 = windowKey(10, a + 10, 1);
+    const parentName = `compact=${a}-${a + 9}-c2-n2-${[
+      compactTag(w1.slice(w1.lastIndexOf("/") + 1), true),
+      compactTag(w2.slice(w2.lastIndexOf("/") + 1), true),
+    ].sort().join("")}.parquet`;
+    const parent = `${DIR}${parentName}`;
+    const childTags = [
+      compactTag(parentName, true),
+      compactTag(w3.slice(w3.lastIndexOf("/") + 1), true),
+    ].sort().join("");
+    const child = `${DIR}compact=${a}-${a + 14}-c2-n3-${childTags}.parquet`;
+    const { src, log } = source({
+      live: noLive,
+      manifest: [
+        {
+          files: [entry(w1, 1), entry(w2, 1), entry(w3, 1), entry(parent, 2), entry(child, 3)],
+          next_cursor: null,
+        },
+      ],
+      files: {
+        [child]: await parquet([row(1, "a"), row(6, "b"), row(11, "c")]),
+      },
+    });
+    const result = await readLogs(src, { kind: "fos_usage", ...range, dedupe: false });
+    expect(log.files).toEqual([child]);
+    expect(result.rows).toHaveLength(3);
+    expect(result.stats.ignoredCompact).toBe(0);
+    expect(result.stats.skippedCovered).toBe(4);
+  });
+
+  it("falls back to reading the superseded parent day-folder compact when the child fails row-count validation", async () => {
+    const w1 = windowKey(10, a, 1);
+    const parentName = `compact=${a}-${a + 4}-c1-n1-${compactTag(w1.slice(w1.lastIndexOf("/") + 1), true)}.parquet`;
+    const parent = `${DIR}${parentName}`;
+    const child = `${DIR}compact=${a}-${a + 9}-c1-n2-${compactTag(parentName, true)}.parquet`;
+    const { src, log } = source({
+      live: noLive,
+      manifest: [{ files: [entry(parent, 1), entry(child, 2)], next_cursor: null }],
+      files: {
+        [child]: await parquet([row(1, "corrupt")]),
+        [parent]: await parquet([row(1, "parent")]),
+      },
+    });
+    const result = await readLogs(src, { kind: "fos_usage", ...range, dedupe: false });
+    expect(log.files).toEqual([child, parent]);
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0].event_id).toBe("parent");
+    expect(result.stats.ignoredCompact).toBe(1);
+    expect(result.stats.skippedCovered).toBe(0);
+  });
+
+  it("skips a superseded parent day-folder compact and its windows in readCompactedOpsFold (readFosDeletions)", async () => {
+    clearOpsDecodedCache();
+    const baseTs = DAY_MS + 10 * 3_600_000;
+    const w1 = windowKey(10, a, 1);
+    const parentName = `compact=${a}-${a + 4}-c1-n1-${compactTag(w1.slice(w1.lastIndexOf("/") + 1), true)}.parquet`;
+    const parent = `${DIR}${parentName}`;
+    const child = `${DIR}compact=${a}-${a + 9}-c1-n2-${compactTag(parentName, true)}.parquet`;
+    const mkFosBuf = (count: number) => parquetWriteBuffer({
+      columnData: [
+        {
+          name: "timestamp",
+          type: "TIMESTAMP",
+          data: Array.from({ length: count }, (_, i) => new Date(baseTs + (i + 1) * 1000)),
+        },
+        { name: "op", type: "STRING", data: Array.from({ length: count }, () => "DELETE") },
+        { name: "dataset", type: "STRING", data: Array.from({ length: count }, () => "pq_request") },
+        { name: "bytes_deleted", type: "INT64", data: Array.from({ length: count }, () => BigInt(1024)) },
+        { name: "bytes_deleted_complete", type: "BOOLEAN", data: Array.from({ length: count }, () => true) },
+      ],
+      codec: "SNAPPY",
+    });
+    const childBuf = mkFosBuf(2);
+    const { src, log } = source({
+      live: noLive,
+      manifest: [
+        {
+          files: [
+            { ...entry(w1, 1), start: "2026-10-29T10:00:00Z", end: "2026-10-29T10:05:00Z" },
+            { ...entry(parent, 1), start: "2026-10-29T10:00:00Z", end: "2026-10-29T10:10:00Z" },
+            { ...entry(child, 2), start: "2026-10-29T10:00:00Z", end: "2026-10-29T10:15:00Z", size: childBuf.byteLength },
+          ],
+          next_cursor: null,
+        },
+      ],
+      files: { [child]: childBuf },
+    });
+    const res = await readFosDeletions(src, range);
+    expect(log.files).toEqual([child]);
+    expect(res.rows).toHaveLength(2);
+    expect(res.stats?.ignoredCompact).toBe(0);
+    expect(res.stats?.skippedCovered).toBe(2);
   });
 
   it("evicts a cached tagged compact that is missing from the manifest", async () => {

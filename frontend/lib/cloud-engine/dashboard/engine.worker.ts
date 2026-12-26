@@ -177,11 +177,37 @@ const rollupSource = (cacheScope: string | undefined, serviceId: string | undefi
 
 const roundTelemetryMs = (ms: number) => Math.max(0, Math.round(ms * 10) / 10);
 
+const mergeCountMap = <K extends string>(
+  target: Partial<Record<K, number>> | undefined,
+  source: Partial<Record<K, number>> | undefined,
+): Partial<Record<K, number>> | undefined => {
+  if (!source) return target;
+  const next: Partial<Record<K, number>> = target ? { ...target } : {};
+  for (const [key, value] of Object.entries(source) as [K, number | undefined][]) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) continue;
+    next[key] = (next[key] ?? 0) + value;
+  }
+  return Object.keys(next).length > 0 ? next : target;
+};
+
 const createRollupTelemetryCollector = () => {
   let total: RollupTelemetry | null = null;
   const record = (sample: RollupTelemetry) => {
+    const sampleCounts = mergeCountMap(undefined, sample.rejectedCounts);
+    const sampleKinds = mergeCountMap(undefined, sample.rejectedKinds);
     if (!total) {
-      total = { ...sample };
+      total = {
+        planMs: sample.planMs,
+        cacheLookupMs: sample.cacheLookupMs,
+        fetchWaitMs: sample.fetchWaitMs,
+        decodeMs: sample.decodeMs,
+        mergeMs: sample.mergeMs,
+        replanCount: sample.replanCount,
+        rejectedCount: sample.rejectedCount,
+        rejectedReason: sample.rejectedReason,
+        ...(sampleCounts ? { rejectedCounts: sampleCounts } : {}),
+        ...(sampleKinds ? { rejectedKinds: sampleKinds } : {}),
+      };
       return;
     }
     total.planMs = roundTelemetryMs(total.planMs + sample.planMs);
@@ -192,6 +218,10 @@ const createRollupTelemetryCollector = () => {
     total.replanCount += sample.replanCount;
     total.rejectedCount += sample.rejectedCount;
     total.rejectedReason ??= sample.rejectedReason;
+    const nextCounts = mergeCountMap(total.rejectedCounts, sampleCounts);
+    if (nextCounts) total.rejectedCounts = nextCounts;
+    const nextKinds = mergeCountMap(total.rejectedKinds, sampleKinds);
+    if (nextKinds) total.rejectedKinds = nextKinds;
   };
   return { record, snapshot: () => total };
 };

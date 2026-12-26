@@ -944,7 +944,7 @@ def test_burst_ordinal_fallback_stride_keeps_sampling_for_6h_and_24h_windows() -
     assert fb(0, 5) == 1
 
 
-def test_transport_6h_burst_fallback_uses_ordinal_stride_5_and_skips_protocols_fallback(
+def test_transport_6h_burst_fallback_uses_active_minutes_before_full_scan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clear_network_caches()
@@ -957,32 +957,35 @@ def test_transport_6h_burst_fallback_uses_ordinal_stride_5_and_skips_protocols_f
     )
     end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
     start_6h = end - timedelta(hours=6)
+    burst_ts = int((end - timedelta(minutes=30)).timestamp())
 
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* hs_network:window_rows */" in sql:
             return [{"total_rows": 5_000_000}]
         if "/* hs_network:proto_rollup */" in sql:
             return [{"proto_clean": "HTTP/2", "reqs": 5_000_000}]
+        if "/* hs_network:active_minutes */" in sql:
+            return [{"active_mins": 2, "min_ts": burst_ts, "max_ts": burst_ts + 60, "mins": [burst_ts, burst_ts + 60]}]
         if "AS proto_clean" in sql and "FROM request_facts" in sql:
-            raise AssertionError(f"protocols_fallback must not run when ordinal fallback keeps scale_factor=5: {sql}")
-        if "line_ordinal % 5 = 0" in sql:
+            raise AssertionError(f"protocols_fallback must not run when active-minute fallback is exact: {sql}")
+        if f"toDateTime({burst_ts}, 'UTC')" in sql and f"toDateTime({burst_ts + 120}, 'UTC')" in sql:
             return [
                 {
-                    "total_reqs": 999_900,
-                    "total_bytes": 99_990_000,
+                    "total_reqs": 5_000_000,
+                    "total_bytes": 500_000_000,
                     "rtt_quants": [10_000.0, 20_000.0, 30_000.0, 40_000.0],
                     "avg_retrans": 0.1,
                     "avg_ploss_pct": 0.0,
                     "avg_del_rate_mbps": 12.0,
-                    "pop_reqs_map": {"SJC": 999_900},
-                    "pop_hits_map": {"SJC": 500_000},
-                    "pop_cacheable_map": {"SJC": 999_900},
-                    "pop_bytes_map": {"SJC": 99_990_000},
+                    "pop_reqs_map": {"SJC": 5_000_000},
+                    "pop_hits_map": {"SJC": 2_500_000},
+                    "pop_cacheable_map": {"SJC": 5_000_000},
+                    "pop_bytes_map": {"SJC": 500_000_000},
                 }
             ]
         if "event_timestamp >= toDateTime(" in sql:
             return [{"total_reqs": 0}]
-        raise AssertionError(f"summary_fallback should try line_ordinal % 5 before unsampled full scan: {sql}")
+        raise AssertionError(f"summary_fallback should try active-minute PK bounds before full scan: {sql}")
 
     try:
         client = FakeRealCHClient(_handler)
@@ -991,11 +994,53 @@ def test_transport_6h_burst_fallback_uses_ordinal_stride_5_and_skips_protocols_f
         fact_calls = [s for s, _, _ in client.calls if "FROM request_facts" in s]
         assert len(fact_calls) == 2
         assert "event_timestamp >= toDateTime(" in fact_calls[0]
-        assert "AND line_ordinal % 5 = 0" in fact_calls[1]
-        assert res.total_requests == 4_999_500
-        assert res.approx is True
-        assert res.approx_note is not None and "1/5" in res.approx_note
+        assert f"toDateTime({burst_ts}, 'UTC')" in fact_calls[1]
+        assert f"toDateTime({burst_ts + 120}, 'UTC')" in fact_calls[1]
+        assert "line_ordinal" not in fact_calls[1]
+        assert res.total_requests == 5_000_000
+        assert res.approx_note is None or "sampled at" not in res.approx_note
         assert [(p.protocol, p.requests) for p in res.protocol_distribution] == [("HTTP/2", 5_000_000)]
+
+        # When active_minutes returns empty, skip line_ordinal modulo and fall back straight to full scan.
+        clear_network_caches()
+        hs_network._pop_fact_cache.clear()
+        hs_dashboard._header_metrics_cache._cache.clear()
+
+        def _empty_active_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+            if "/* hs_network:window_rows */" in sql:
+                return [{"total_rows": 5_000_000}]
+            if "/* hs_network:proto_rollup */" in sql:
+                return [{"proto_clean": "HTTP/2", "reqs": 5_000_000}]
+            if "/* hs_network:active_minutes */" in sql:
+                return [{"active_mins": 0, "min_ts": 0, "max_ts": 0, "mins": []}]
+            if "line_ordinal" in sql:
+                raise AssertionError(f"summary_fallback must not run line_ordinal modulo scan: {sql}")
+            if "event_timestamp >= toDateTime(" in sql:
+                return [{"total_reqs": 0}]
+            return [
+                {
+                    "total_reqs": 5_000_000,
+                    "total_bytes": 500_000_000,
+                    "rtt_quants": [10_000.0, 20_000.0, 30_000.0, 40_000.0],
+                    "avg_retrans": 0.1,
+                    "avg_ploss_pct": 0.0,
+                    "avg_del_rate_mbps": 12.0,
+                    "pop_reqs_map": {"SJC": 5_000_000},
+                    "pop_hits_map": {"SJC": 2_500_000},
+                    "pop_cacheable_map": {"SJC": 5_000_000},
+                    "pop_bytes_map": {"SJC": 500_000_000},
+                }
+            ]
+
+        client_empty = FakeRealCHClient(_empty_active_handler)
+        svc_empty = make_ch_test_service(client_empty, "svc-tr-6h-burst-empty", b"secret")
+        res_empty = get_transport_metrics(svc_empty, start_6h.isoformat(), end.isoformat())
+        fact_calls_empty = [s for s, _, _ in client_empty.calls if "FROM request_facts" in s]
+        assert len(fact_calls_empty) == 2
+        assert "event_timestamp >= toDateTime(" in fact_calls_empty[0]
+        assert "event_timestamp >= toDateTime(" not in fact_calls_empty[1]
+        assert "line_ordinal" not in fact_calls_empty[1]
+        assert res_empty.total_requests == 5_000_000
     finally:
         hs_dashboard._header_metrics_cache._cache.clear()
         hs_network._pop_fact_cache.clear()

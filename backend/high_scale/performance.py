@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from backend.core.cache_state import Outcome
     from backend.high_scale.ingest_controller import HighScaleService
 
+import contextvars
 import hashlib
 import heapq
 import logging
@@ -3151,19 +3152,6 @@ def value_summary(
                             "sum(_ua_cnt) AS ua_cnt",
                         ]
                     )
-            emit_edge_hist = for_rollup_edge and "performance" in wanted
-            if emit_edge_hist:
-                el_nonnull = "ifNull(_elapsed_us, -1.0)"
-                el_pos_finite = f"(isFinite({el_nonnull}) AND {el_nonnull} > 0)"
-                slot_sql = (
-                    f"toUInt16(if({el_pos_finite}, "
-                    f"least(2047, greatest(1, toInt64(floor((log(if({el_pos_finite}, {el_nonnull}, 100.0) / 100.0) "
-                    f"/ {_LN_600K!r}) * 672.0)) + 256)), 0))"
-                )
-                hist_cond = f"toUInt8(_elapsed_us IS NOT NULL AND isFinite({el_nonnull}))"
-                inner_cols.append(f"sumMapIf(map({slot_sql}, toUInt64(1)), {hist_cond}) AS {p}elapsed_hist")
-                if need_cache:
-                    outer_cols.append("sumMap(_elapsed_hist) AS elapsed_hist")
             if fold_p99 and not for_rollup_edge:
                 inner_cols.append("quantileTDigestState(0.99)(_elapsed_us) AS _p99_state")
             inner_with_sql = f"WITH {', '.join(inner_with)} " if inner_with else ""
@@ -3200,6 +3188,47 @@ def value_summary(
                 )
             return service.client.execute(sql, eff_params)
 
+        from datetime import datetime as _dt_cls
+
+        def _edge_hist_bucket_key(raw_bkt: Any) -> _dt_cls | str:
+            b_dt = raw_bkt if isinstance(raw_bkt, _dt_cls) else parse_iso_utc(str(raw_bkt or ""))
+            return ensure_utc(b_dt) if b_dt is not None else str(raw_bkt or "")
+
+        def _run_edge_hist_scan(
+            prewhere_sql: str,
+            edge_where_parts: list[str],
+            scan_params: dict[str, Any],
+        ) -> dict[datetime | str, dict[int, int]]:
+            el_expr = _elapsed_us_expr(table)
+            el_nonnull = "ifNull(_elapsed_us, -1.0)"
+            el_pos_finite = f"(isFinite({el_nonnull}) AND {el_nonnull} > 0)"
+            slot_sql = (
+                f"toUInt16(if({el_pos_finite}, "
+                f"least(2047, greatest(1, toInt64(floor((log(if({el_pos_finite}, {el_nonnull}, 100.0) / 100.0) "
+                f"/ {_LN_600K!r}) * 672.0)) + 256)), 0))"
+            )
+            where_parts = [*edge_where_parts, "_elapsed_us IS NOT NULL", f"isFinite({el_nonnull})"]
+            hist_sql = (
+                f"/* value:rollup_edges_hist */ WITH {el_expr} AS _elapsed_us "
+                "SELECT "
+                f"toDateTime(intDiv(toUInt32(event_timestamp), {query_bucket_sec}) * {query_bucket_sec}, 'UTC') AS bucket, "
+                f"{slot_sql} AS slot, count() AS cnt "
+                f"FROM {table} PREWHERE {prewhere_sql} "
+                f"WHERE {' AND '.join(where_parts)} "
+                "GROUP BY bucket, slot"
+            )
+            hist_by_bucket: dict[datetime | str, dict[int, int]] = {}
+            for hr in service.client.execute(hist_sql, scan_params):
+                raw_slot = hr.get("slot")
+                cnt = int(hr.get("cnt") or 0)
+                if raw_slot is None or cnt <= 0:
+                    continue
+                key = _edge_hist_bucket_key(hr.get("bucket"))
+                bkt_hist = hist_by_bucket.setdefault(key, {})
+                slot = int(raw_slot)
+                bkt_hist[slot] = bkt_hist.get(slot, 0) + cnt
+            return hist_by_bucket
+
         def _run_edge_bucket_scan(edges: tuple[tuple[datetime, datetime], ...]) -> list[dict[str, Any]]:
             edge_params = {k: v for k, v in params.items() if k not in ("start", "end")}
             edge_time_parts: list[str] = []
@@ -3218,12 +3247,37 @@ def value_summary(
             else:
                 edge_where_parts.append(eff_pub_fence)
             edge_where_clause = f" WHERE {' AND '.join(edge_where_parts)}" if edge_where_parts else ""
-            return _run_bucket_scan(
-                prewhere_sql=" AND ".join(edge_prewhere_clauses),
-                where_clause=edge_where_clause,
-                scan_params=edge_params,
-                for_rollup_edge=True,
-            )
+            edge_prewhere = " AND ".join(edge_prewhere_clauses)
+            if "performance" not in wanted:
+                return _run_bucket_scan(
+                    prewhere_sql=edge_prewhere,
+                    where_clause=edge_where_clause,
+                    scan_params=edge_params,
+                    for_rollup_edge=True,
+                )
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-val-edge") as pool:
+                rows_fut = pool.submit(
+                    contextvars.copy_context().run,
+                    lambda: _run_bucket_scan(
+                        prewhere_sql=edge_prewhere,
+                        where_clause=edge_where_clause,
+                        scan_params=edge_params,
+                        for_rollup_edge=True,
+                    ),
+                )
+                hist_fut = pool.submit(
+                    contextvars.copy_context().run,
+                    _run_edge_hist_scan,
+                    edge_prewhere,
+                    edge_where_parts,
+                    edge_params,
+                )
+                edge_rows = rows_fut.result()
+                hist_by_bucket = hist_fut.result()
+            return [
+                {**row, "elapsed_hist": hist_by_bucket.get(_edge_hist_bucket_key(row.get("bucket")), {})}
+                for row in edge_rows
+            ]
 
         def _run_p99() -> list[dict[str, Any]]:
             return service.client.execute(

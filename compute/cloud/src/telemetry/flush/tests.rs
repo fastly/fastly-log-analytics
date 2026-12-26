@@ -852,11 +852,27 @@ fn a_flush_crossing_an_hour_mid_run_stays_within_budget() {
         let steady = flush(budget, None);
         assert_eq!(steady.0, FlushStatus::Committed, "budget {budget}");
         for reads in 1..6 {
-            assert_eq!(
-                flush(budget, Some((reads, start + 1))),
-                steady,
-                "budget {budget}, clock moved after {reads} reads"
-            );
+            let jumped = flush(budget, Some((reads, start + 1)));
+            if reads <= 2 {
+                // Jumping before `scan` reads an extra minute (+12 cache ops), which can keep
+                // outbox draining below the burst cap while still keeping the same file groups.
+                assert_eq!(
+                    (jumped.0, jumped.2),
+                    (steady.0, steady.2),
+                    "budget {budget}, clock moved after {reads} reads"
+                );
+                assert!(
+                    jumped.1 <= steady.1,
+                    "budget {budget}, clock moved after {reads} reads: {} > {}",
+                    jumped.1,
+                    steady.1
+                );
+            } else {
+                assert_eq!(
+                    jumped, steady,
+                    "budget {budget}, clock moved after {reads} reads"
+                );
+            }
         }
     }
 }
@@ -6876,4 +6892,488 @@ fn log_flush_defers_invalid_cursor_without_mutating_kv() {
         .borrow()
         .iter()
         .any(|ev| { ev["event"] == "log_flush.cursor_invalid" && ev["generation"] == "2" }));
+}
+
+#[test]
+fn auth_prefetch_batches_lazily_defers_errors_and_handles_missing_and_cache_cap() {
+    struct AuthBatchRt {
+        inner: Rt,
+        batches: RefCell<Vec<Vec<String>>>,
+        err_key: RefCell<Option<String>>,
+        missing_key: RefCell<Option<String>>,
+        vcpu: Cell<u64>,
+        vcpu_on_batch: Cell<Option<u64>>,
+        kv_ops: Cell<u32>,
+    }
+    impl SetupStores for AuthBatchRt {
+        fn config_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.config_present(k)
+        }
+        fn secret_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.secret_present(k)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for AuthBatchRt {
+        fn config(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.config(k)
+        }
+        fn secret(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.secret(k)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn checks(&self, b: bool) -> Result<Value, String> {
+            self.inner.checks(b)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.inner.admin_get(key)
+        }
+        fn admin_get_many(&self, keys: &[&str]) -> Vec<Result<Option<Record>, String>> {
+            self.batches
+                .borrow_mut()
+                .push(keys.iter().map(|k| (*k).to_owned()).collect());
+            if let Some(v) = self.vcpu_on_batch.get() {
+                self.vcpu.set(v);
+            }
+            let err_key = self.err_key.borrow();
+            let missing_key = self.missing_key.borrow();
+            keys.iter()
+                .map(|&key| {
+                    if err_key.as_deref() == Some(key) {
+                        self.inner.charge();
+                        return Err("boom".into());
+                    }
+                    if missing_key.as_deref() == Some(key) {
+                        self.inner.charge();
+                        return Ok(None);
+                    }
+                    self.inner.admin_get(key)
+                })
+                .collect()
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.inner.admin_cas(key, generation, value)
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(req)
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.inner.admin_elapsed(started)
+        }
+        fn cache_ops(&self) -> u32 {
+            self.inner.cache_ops()
+        }
+        fn kv_ops(&self) -> u32 {
+            self.kv_ops.get()
+        }
+        fn vcpu_ms(&self) -> u64 {
+            self.vcpu.get()
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.inner.core_cache_lookup(key)
+        }
+        fn core_cache_replace(
+            &self,
+            key: &str,
+            surrogates: &[&str],
+            ttl: Duration,
+            update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+        ) -> Result<(), CoreCacheError> {
+            self.inner.core_cache_replace(key, surrogates, ttl, update)
+        }
+        fn core_cache_purge(&self, surrogate: &str) -> Result<(), CoreCacheError> {
+            self.inner.core_cache_purge(surrogate)
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.inner.kv_delete(key)
+        }
+    }
+
+    let seed = || {
+        let rt = AuthBatchRt {
+            inner: Rt::new(),
+            batches: RefCell::new(Vec::new()),
+            err_key: RefCell::new(None),
+            missing_key: RefCell::new(None),
+            vcpu: Cell::new(0),
+            vcpu_on_batch: Cell::new(None),
+            kv_ops: Cell::new(0),
+        };
+        for seq in 0..12u64 {
+            rt.inner.put_kv(
+                &format!("audit:{seq:020}"),
+                json!({"actor": "a", "at": NOW_S - 60, "event": format!("ev{seq}")}),
+            );
+        }
+        rt
+    };
+    let cursor = Cursor::default();
+    let skip = BTreeSet::new();
+
+    // 1. Probe serves 0..=2; remaining 9 keys batch at AUTH_PREFETCH_BATCH (8) then 1.
+    let rt1 = seed();
+    let mut kept1 = Kept::default();
+    let c1 = collect(
+        &rt1,
+        SID,
+        &cursor,
+        &skip,
+        0,
+        &mut kept1,
+        Some(vec![]),
+        NOW_S,
+    )
+    .unwrap();
+    assert_eq!(c1.txn.auth_keys.len(), 12);
+    assert_eq!(
+        c1.rows
+            .iter()
+            .filter(|(k, _)| *k == LogKind::AdminAudit)
+            .count(),
+        12
+    );
+    let b1 = rt1.batches.borrow();
+    assert_eq!(b1.len(), 2);
+    assert_eq!(b1[0].len(), AUTH_PREFETCH_BATCH);
+    assert_eq!(b1[0][0], format!("audit:{:020}", 3));
+    assert_eq!(b1[0][7], format!("audit:{:020}", 10));
+    assert_eq!(b1[1], vec![format!("audit:{:020}", 11)]);
+
+    // 2. Error at seq 5 is deferred until seq 5 is consumed in ascending order.
+    let rt2 = seed();
+    *rt2.err_key.borrow_mut() = Some(format!("audit:{:020}", 5));
+    rt2.vcpu_on_batch.set(Some(FLUSH_VCPU_SOFT_MS));
+    let mut kept2 = Kept::default();
+    let c2 = collect(
+        &rt2,
+        SID,
+        &cursor,
+        &skip,
+        0,
+        &mut kept2,
+        Some(vec![]),
+        NOW_S,
+    )
+    .unwrap();
+    assert_eq!(c2.txn.auth_keys.len(), 4);
+    assert!(c2.txn.left);
+    rt2.vcpu.set(0);
+    rt2.vcpu_on_batch.set(None);
+    let mut kept2b = Kept::default();
+    let err = collect(
+        &rt2,
+        SID,
+        &cursor,
+        &skip,
+        0,
+        &mut kept2b,
+        Some(vec![]),
+        NOW_S,
+    )
+    .err()
+    .expect("error must surface once seq 5 is consumed");
+    assert_eq!(err, "boom");
+
+    // 3. Ok(None) preserves contiguous auth_keys archiving with 0 rows for the missing seq.
+    let rt3 = seed();
+    *rt3.missing_key.borrow_mut() = Some(format!("audit:{:020}", 4));
+    let mut kept3 = Kept::default();
+    let c3 = collect(
+        &rt3,
+        SID,
+        &cursor,
+        &skip,
+        0,
+        &mut kept3,
+        Some(vec![]),
+        NOW_S,
+    )
+    .unwrap();
+    assert_eq!(c3.txn.auth_keys.len(), 12);
+    assert_eq!(c3.txn.auth_keys[4], format!("audit:{:020}", 4));
+    assert_eq!(
+        c3.rows
+            .iter()
+            .filter(|(k, _)| *k == LogKind::AdminAudit)
+            .count(),
+        11
+    );
+
+    // 4. cache_cap == 0 falls back to batch size 1 to avoid deadlock.
+    let rt4 = seed();
+    rt4.inner.cache_ops.set(CACHE_OP_BUDGET);
+    let mut kept4 = Kept::default();
+    let c4 = collect(
+        &rt4,
+        SID,
+        &cursor,
+        &skip,
+        0,
+        &mut kept4,
+        Some(vec![]),
+        NOW_S,
+    )
+    .unwrap();
+    assert_eq!(c4.txn.auth_keys.len(), 12);
+    assert!(rt4.batches.borrow().iter().all(|b| b.len() == 1));
+    assert_eq!(rt4.batches.borrow().len(), 9);
+
+    // 5. kv_cap == 0 stops auth class without issuing admin_get_many.
+    let rt5 = seed();
+    // Leave kv_spare(0, false) == 1 (KV_OP_BUDGET - kv_ops - kv_after(0, false) == 1).
+    rt5.kv_ops
+        .set(crate::shell::KV_OP_BUDGET - (POST_COLLECT_CALLS + 2 + 1));
+    let mut kept5 = Kept::default();
+    let c5 = collect(
+        &rt5,
+        SID,
+        &cursor,
+        &skip,
+        0,
+        &mut kept5,
+        Some(vec![]),
+        NOW_S,
+    )
+    .unwrap();
+    assert_eq!(c5.txn.auth_keys.len(), 3);
+    assert!(c5.txn.left);
+    assert!(rt5.batches.borrow().is_empty());
+}
+
+#[test]
+fn outbox_burst_scales_with_headroom_and_cache_ops_guard() {
+    struct GuardRt {
+        inner: Rt,
+        kv_ops: Cell<u32>,
+    }
+    impl SetupStores for GuardRt {
+        fn config_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.config_present(k)
+        }
+        fn secret_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.secret_present(k)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for GuardRt {
+        fn config(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.config(k)
+        }
+        fn secret(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.secret(k)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn checks(&self, b: bool) -> Result<Value, String> {
+            self.inner.checks(b)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.inner.admin_get(key)
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.inner.admin_cas(key, generation, value)
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(req)
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.inner.admin_elapsed(started)
+        }
+        fn cache_ops(&self) -> u32 {
+            self.inner.cache_ops()
+        }
+        fn kv_ops(&self) -> u32 {
+            self.kv_ops.get()
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.inner.core_cache_lookup(key)
+        }
+        fn core_cache_replace(
+            &self,
+            key: &str,
+            surrogates: &[&str],
+            ttl: Duration,
+            update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+        ) -> Result<(), CoreCacheError> {
+            self.inner.core_cache_replace(key, surrogates, ttl, update)
+        }
+        fn core_cache_purge(&self, surrogate: &str) -> Result<(), CoreCacheError> {
+            self.inner.core_cache_purge(surrogate)
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.inner.kv_delete(key)
+        }
+    }
+
+    let make_outbox = |distinct_hours: bool| -> (GuardRt, Vec<String>) {
+        let rt = GuardRt {
+            inner: Rt::new(),
+            kv_ops: Cell::new(0),
+        };
+        let base = outbox_bucket_start(NOW_S) - 4 * OUTBOX_BUCKET_S;
+        let mut keys = Vec::new();
+        for i in 0..18u64 {
+            let key = outbox_key(SID, base - i * OUTBOX_BUCKET_S, None);
+            let ts_ms = if distinct_hours {
+                ((NOW_S - (10 + i) * 3600) * 1000) as i64
+            } else {
+                ((NOW_S - 60) * 1000) as i64
+            };
+            let line = json!({
+                "kind": "cron_runs",
+                "timestamp": ts_ms,
+                "stage": format!("t{i}"),
+            })
+            .to_string();
+            rt.inner
+                .put_kv(&key, json!({"ndjson": format!("{line}\n")}));
+            keys.push(key);
+        }
+        (rt, keys)
+    };
+    let cursor = Cursor {
+        audit_seq: Some(u64::MAX),
+        ..Cursor::default()
+    };
+    let skip = BTreeSet::new();
+
+    // 1. Full headroom + <= 4 groups bursts to MAX_OUTBOX_BATCH_BURST (16).
+    let (rt_burst, keys_burst) = make_outbox(false);
+    let mut kept = Kept::default();
+    let c_burst = collect(
+        &rt_burst,
+        SID,
+        &cursor,
+        &skip,
+        0,
+        &mut kept,
+        Some(keys_burst),
+        NOW_S,
+    )
+    .unwrap();
+    assert_eq!(c_burst.txn.outbox_keys.len(), MAX_OUTBOX_BATCH_BURST);
+    assert!(c_burst.txn.left);
+
+    // 2. Tight cache_ops (below FLUSH_CACHE_RESERVE + 2*(8+1)) caps at MAX_OUTBOX_BATCH (8) without starving.
+    let (rt_cache, keys_cache) = make_outbox(false);
+    // CACHE_OP_BUDGET - (FLUSH_CACHE_RESERVE + 10) leaves FLUSH_CACHE_RESERVE + 10 remaining (< 28).
+    rt_cache
+        .inner
+        .cache_ops
+        .set(CACHE_OP_BUDGET - (FLUSH_CACHE_RESERVE + 10));
+    let mut kept = Kept::default();
+    let c_cache = collect(
+        &rt_cache,
+        SID,
+        &cursor,
+        &skip,
+        0,
+        &mut kept,
+        Some(keys_cache),
+        NOW_S,
+    )
+    .unwrap();
+    assert_eq!(c_cache.txn.outbox_keys.len(), MAX_OUTBOX_BATCH);
+    assert!(c_cache.txn.left);
+
+    // 3. Tight kv_spare (< 10 at deletes == 8) caps at MAX_OUTBOX_BATCH (8).
+    let (rt_kv, keys_kv) = make_outbox(false);
+    // At deletes = 8, kv_after = 3 + 8 + 2 = 13; leave 9 spare -> kv_ops = KV_OP_BUDGET - 22.
+    rt_kv
+        .kv_ops
+        .set(crate::shell::KV_OP_BUDGET - (POST_COLLECT_CALLS + MAX_OUTBOX_BATCH as u32 + 2 + 9));
+    let mut kept = Kept::default();
+    let c_kv = collect(
+        &rt_kv,
+        SID,
+        &cursor,
+        &skip,
+        0,
+        &mut kept,
+        Some(keys_kv),
+        NOW_S,
+    )
+    .unwrap();
+    assert_eq!(c_kv.txn.outbox_keys.len(), MAX_OUTBOX_BATCH);
+    assert!(c_kv.txn.left);
+
+    // 4. >= 5 groups caps at MAX_OUTBOX_BATCH (8).
+    let (rt_grp, keys_grp) = make_outbox(true);
+    let mut kept = Kept::default();
+    let c_grp = collect(
+        &rt_grp,
+        SID,
+        &cursor,
+        &skip,
+        0,
+        &mut kept,
+        Some(keys_grp),
+        NOW_S,
+    )
+    .unwrap();
+    assert_eq!(c_grp.txn.outbox_keys.len(), MAX_OUTBOX_BATCH);
+    assert!(c_grp.txn.left);
 }

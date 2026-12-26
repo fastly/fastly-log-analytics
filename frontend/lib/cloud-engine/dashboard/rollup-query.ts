@@ -66,6 +66,22 @@ function isHourBundle(file: ManifestFile): boolean {
   return (file.kind === "hour" || file.key.includes("/hour_bundle=")) && !file.key.includes("/open_bundle=");
 }
 
+function rollupBundleKind(file: ManifestFile): RollupBundleKind {
+  if (isDayBundle(file)) return "day";
+  if (file.key.includes("/open_bundle=")) return "open";
+  if (isHourBundle(file)) return "hour";
+  return "summary";
+}
+
+function formatCountMap(counts: Partial<Record<string, number>>): string {
+  return (
+    Object.entries(counts)
+      .filter(([, count]) => typeof count === "number" && count > 0)
+      .map(([key, count]) => `${key}=${count}`)
+      .join(",") || "unknown"
+  );
+}
+
 function preferBundle(a: ManifestFile, b: ManifestFile): ManifestFile {
   const aSources = a.sources ?? 0;
   const bSources = b.sources ?? 0;
@@ -1772,7 +1788,13 @@ export type RollupResult = {
   missingRanges?: Map<string, { startMs: number; endMs: number }>;
 };
 
-export type RollupRejectedReason = "asset_recipe" | "source_coverage" | "missing_parts";
+export type RollupRejectedReason =
+  | "asset_recipe"
+  | "asset_status_recipe"
+  | "source_coverage"
+  | "missing_parts";
+
+export type RollupBundleKind = "day" | "hour" | "open" | "summary";
 
 export type RollupTelemetry = {
   planMs: number;
@@ -1783,6 +1805,8 @@ export type RollupTelemetry = {
   replanCount: number;
   rejectedCount: number;
   rejectedReason: RollupRejectedReason | null;
+  rejectedCounts?: Partial<Record<RollupRejectedReason, number>>;
+  rejectedKinds?: Partial<Record<RollupBundleKind, number>>;
 };
 
 type RollupTelemetryCollector = {
@@ -1794,6 +1818,8 @@ type RollupTelemetryCollector = {
   replanCount: number;
   rejectedCount: number;
   rejectedReason: RollupRejectedReason | null;
+  rejectedCounts: Partial<Record<RollupRejectedReason, number>>;
+  rejectedKinds: Partial<Record<RollupBundleKind, number>>;
 };
 
 const perfNow = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
@@ -1807,16 +1833,22 @@ const sumIntervalsMs = (intervals: readonly TimeInterval[]) => {
 const recordInterval = (list: TimeInterval[], startMs: number, endMs: number) => {
   if (endMs > startMs) list.push({ startMs, endMs });
 };
-const snapshotTelemetry = (collector: RollupTelemetryCollector): RollupTelemetry => ({
-  planMs: roundTelemetryMs(collector.planMs),
-  cacheLookupMs: roundTelemetryMs(sumIntervalsMs(collector.cacheIntervals)),
-  fetchWaitMs: roundTelemetryMs(sumIntervalsMs(collector.fetchIntervals)),
-  decodeMs: roundTelemetryMs(collector.decodeMs),
-  mergeMs: roundTelemetryMs(collector.mergeMs),
-  replanCount: collector.replanCount,
-  rejectedCount: collector.rejectedCount,
-  rejectedReason: collector.rejectedReason,
-});
+const snapshotTelemetry = (collector: RollupTelemetryCollector): RollupTelemetry => {
+  const hasRejectedCounts = Object.keys(collector.rejectedCounts).length > 0;
+  const hasRejectedKinds = Object.keys(collector.rejectedKinds).length > 0;
+  return {
+    planMs: roundTelemetryMs(collector.planMs),
+    cacheLookupMs: roundTelemetryMs(sumIntervalsMs(collector.cacheIntervals)),
+    fetchWaitMs: roundTelemetryMs(sumIntervalsMs(collector.fetchIntervals)),
+    decodeMs: roundTelemetryMs(collector.decodeMs),
+    mergeMs: roundTelemetryMs(collector.mergeMs),
+    replanCount: collector.replanCount,
+    rejectedCount: collector.rejectedCount,
+    rejectedReason: collector.rejectedReason,
+    ...(hasRejectedCounts ? { rejectedCounts: { ...collector.rejectedCounts } } : {}),
+    ...(hasRejectedKinds ? { rejectedKinds: { ...collector.rejectedKinds } } : {}),
+  };
+};
 
 type RollupSource = Pick<FileSource, "fetchJson"> & SummaryProjectionSource & {
   onRollupTelemetry?: (telemetry: RollupTelemetry) => void;
@@ -1854,6 +1886,8 @@ export function rollupCacheEpoch(): number {
 type SharedRollup = SharedWork<RollupResult | null> & {
   rejected?: string[];
   rejectedReason?: RollupRejectedReason | null;
+  rejectedCounts?: Partial<Record<RollupRejectedReason, number>>;
+  rejectedKinds?: Partial<Record<RollupBundleKind, number>>;
 };
 const decoded = new Map<string, SharedWork<Rollup | null>>();
 const mergedResults = new Map<string, RollupResult>();
@@ -2840,8 +2874,12 @@ export function queryRollup(
       promise: undefined as unknown as Promise<RollupResult | null>,
     };
     const rejected: string[] = [];
+    const rejectedCounts: Partial<Record<RollupRejectedReason, number>> = {};
+    const rejectedKinds: Partial<Record<RollupBundleKind, number>> = {};
     created.rejected = rejected;
     created.rejectedReason = null;
+    created.rejectedCounts = rejectedCounts;
+    created.rejectedKinds = rejectedKinds;
     created.promise = runRollup(
       source,
       range.fromMs,
@@ -2855,7 +2893,13 @@ export function queryRollup(
       range.acceptPartId,
       (keys) => rejected.push(...keys),
       range.describeRejection,
-      (reason) => { created.rejectedReason ??= reason; },
+      (reason, count, kind) => {
+        if (reason) {
+          created.rejectedReason ??= reason;
+          rejectedCounts[reason] = (rejectedCounts[reason] ?? 0) + count;
+        }
+        if (kind) rejectedKinds[kind] = (rejectedKinds[kind] ?? 0) + count;
+      },
       range.rejectWithoutReplan,
     ).finally(() => {
       created.settled = true;
@@ -2876,6 +2920,8 @@ export function queryRollup(
       onSummaryRejected?.(sharedRef.rejected);
     }
     if (joinedExisting && source.onRollupTelemetry && !signal?.aborted) {
+      const hasRejectedCounts = result === null && Object.keys(sharedRef.rejectedCounts ?? {}).length > 0;
+      const hasRejectedKinds = result === null && Object.keys(sharedRef.rejectedKinds ?? {}).length > 0;
       source.onRollupTelemetry({
         planMs: 0,
         cacheLookupMs: 0,
@@ -2885,6 +2931,8 @@ export function queryRollup(
         replanCount: 0,
         rejectedCount: result === null ? sharedRef.rejected?.length ?? 0 : 0,
         rejectedReason: result === null ? sharedRef.rejectedReason ?? null : null,
+        ...(hasRejectedCounts ? { rejectedCounts: { ...sharedRef.rejectedCounts } } : {}),
+        ...(hasRejectedKinds ? { rejectedKinds: { ...sharedRef.rejectedKinds } } : {}),
       });
     }
     return result;
@@ -2904,7 +2952,7 @@ async function runRollup(
   acceptPartId?: string,
   onRejected?: (keys: readonly string[]) => void,
   describeRejection?: (part: Rollup) => RollupRejectedReason | null,
-  onRejectedReason?: (reason: RollupRejectedReason) => void,
+  onRejectedReason?: (reason: RollupRejectedReason | null, count: number, kind?: RollupBundleKind) => void,
   rejectWithoutReplan?: boolean,
 ): Promise<RollupResult | null> {
   const assertRollupActive = () => {
@@ -2925,14 +2973,22 @@ async function runRollup(
         replanCount: 0,
         rejectedCount: 0,
         rejectedReason: null,
+        rejectedCounts: {},
+        rejectedKinds: {},
       }
     : undefined;
-  const noteRejection = (reason: RollupRejectedReason, count = 1) => {
+  const noteRejection = (reason: RollupRejectedReason | null, count = 1, kind?: RollupBundleKind) => {
     if (telemetry) {
       telemetry.rejectedCount += count;
-      telemetry.rejectedReason ??= reason;
+      if (reason) {
+        telemetry.rejectedReason ??= reason;
+        telemetry.rejectedCounts[reason] = (telemetry.rejectedCounts[reason] ?? 0) + count;
+      }
+      if (kind) {
+        telemetry.rejectedKinds[kind] = (telemetry.rejectedKinds[kind] ?? 0) + count;
+      }
     }
-    onRejectedReason?.(reason);
+    onRejectedReason?.(reason, count, kind);
   };
   try {
     const from = new Date(Math.floor(fromMs / 1000) * 1000).toISOString();
@@ -3038,6 +3094,8 @@ async function runRollup(
       const missingInPass: string[] = [];
       const rejectedInPass: string[] = [];
       const summaryFirstRejected: string[] = [];
+      const passRejectedReasons: Partial<Record<RollupRejectedReason, number>> = {};
+      const passRejectedKinds: Partial<Record<RollupBundleKind, number>> = {};
       const execute = async (): Promise<RollupResult | null> => {
         const readResidualSafe = () => {
           if (!residual || !plan.residual?.length) return Promise.resolve({ ok: true as const, value: null });
@@ -3074,7 +3132,14 @@ async function runRollup(
           missingInPass.push(error.key);
         }
         if (missingInPass.length > 0) {
-          noteRejection("missing_parts", missingInPass.length);
+          const fileByKey = new Map(plan.files.map((use) => [use.file.key, use.file]));
+          for (const key of missingInPass) {
+            const file = fileByKey.get(key);
+            const kind = file ? rollupBundleKind(file) : "summary";
+            passRejectedReasons.missing_parts = (passRejectedReasons.missing_parts ?? 0) + 1;
+            passRejectedKinds[kind] = (passRejectedKinds[kind] ?? 0) + 1;
+            noteRejection("missing_parts", 1, kind);
+          }
           if (manifest?.summaryFirst) {
             console.warn(`fla: summary ${missingInPass[0]} is listed but missing in summary-first mode; falling back`);
             summaryFirstRejected.push(...missingInPass);
@@ -3086,25 +3151,29 @@ async function runRollup(
         const decodedParts = settledParts.map((entry) => (entry as PromiseFulfilledResult<Rollup | null>).value);
         assertSharedActive();
         if (decodedParts.some((part) => part === null)) {
-          let nullCount = 0;
           for (let i = 0; i < decodedParts.length; i++) {
             if (decodedParts[i] === null) {
-              nullCount += 1;
-              if (manifest?.summaryFirst) summaryFirstRejected.push(plan.files[i].file.key);
+              const file = plan.files[i].file;
+              if (manifest?.summaryFirst) summaryFirstRejected.push(file.key);
+              noteRejection("missing_parts", 1, rollupBundleKind(file));
             }
           }
-          noteRejection("missing_parts", nullCount);
           return null;
         }
         if (acceptPart) {
           for (let i = 0; i < decodedParts.length; i++) {
             if (!acceptPart(decodedParts[i]!)) {
-              const fileKey = plan.files[i].file.key;
+              const file = plan.files[i].file;
+              const fileKey = file.key;
               if (!missing.has(fileKey)) {
+                const kind = rollupBundleKind(file);
                 rejectedInPass.push(fileKey);
                 const reason = describeRejection?.(decodedParts[i]!) ?? null;
-                if (reason) noteRejection(reason);
-                else if (telemetry) telemetry.rejectedCount += 1;
+                if (reason) {
+                  passRejectedReasons[reason] = (passRejectedReasons[reason] ?? 0) + 1;
+                }
+                passRejectedKinds[kind] = (passRejectedKinds[kind] ?? 0) + 1;
+                noteRejection(reason, 1, kind);
               }
             }
           }
@@ -3190,8 +3259,13 @@ async function runRollup(
       const result = await raceAbort(pending);
       if (shouldReplan) {
         if (telemetry) telemetry.replanCount += 1;
+        const totalRejected = missingInPass.length + rejectedInPass.length;
+        if (totalRejected > 0) {
+          console.warn(
+            `fla: rollup replan acceptPartId=${acceptPartId ?? "none"} count=${totalRejected} reasons=${formatCountMap(passRejectedReasons)} kinds=${formatCountMap(passRejectedKinds)}`,
+          );
+        }
         for (const key of missingInPass) {
-          console.warn(`fla: summary ${key} is listed but missing; planning without it`);
           missing.add(key);
         }
         for (const key of rejectedInPass) {

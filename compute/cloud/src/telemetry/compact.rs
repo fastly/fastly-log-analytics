@@ -22,6 +22,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const CHUNK_SOURCES: usize = 24;
+const FOS_USAGE_CHUNK_SOURCES: usize = 48;
+const FOS_USAGE_OPEN_DAY_MIN_SOURCES: usize = 6;
 const STATE_KEY: &str = "logs:compact_state";
 const CHECKED_CACHE_KEY: &str = "fla:compact:checked:v1";
 const CHECKED_SURROGATE: &str = "fla-compact-checked";
@@ -44,6 +46,11 @@ const DRAIN_CALLS: u32 = 3;
 /// `MAX_CHUNK_ROWS` keep peak heap well under the 128 MiB Compute limit.
 pub const MAX_CHUNK_BYTES: u64 = 1024 * 1024;
 pub const MAX_CHUNK_ROWS: u64 = 8_000;
+/// Kept per-kind because `cron_runs` rows may be up to 128 KiB each; chunks stay capped by
+/// `MAX_CHUNK_BYTES`.
+const FOS_USAGE_MAX_CHUNK_ROWS: u64 = 16_000;
+const FOS_USAGE_OPEN_DAY_MIN_BYTES: u64 = 256 * 1024;
+const FOS_USAGE_OPEN_DAY_MIN_ROWS: u64 = 2_000;
 /// Stop starting work this far into the execution; the Compute limit is 60 s.
 pub const WALL_STOP: std::time::Duration = std::time::Duration::from_secs(40);
 /// Stop starting another chunk once this much vCPU is spent in the execution.
@@ -464,7 +471,42 @@ fn save_checked(runtime: &impl Runtime, checked: &BTreeMap<String, i64>) {
     }
 }
 
-fn below_open_day_threshold(windows: &[Window], now: i64) -> bool {
+fn open_day_min_sources(kind: LogKind) -> usize {
+    match kind {
+        LogKind::FosUsage => FOS_USAGE_OPEN_DAY_MIN_SOURCES,
+        _ => CHUNK_SOURCES,
+    }
+}
+
+fn open_day_min_bytes(kind: LogKind) -> u64 {
+    match kind {
+        LogKind::FosUsage => FOS_USAGE_OPEN_DAY_MIN_BYTES,
+        _ => MAX_CHUNK_BYTES,
+    }
+}
+
+fn open_day_min_rows(kind: LogKind) -> u64 {
+    match kind {
+        LogKind::FosUsage => FOS_USAGE_OPEN_DAY_MIN_ROWS,
+        _ => MAX_CHUNK_ROWS,
+    }
+}
+
+fn chunk_sources(kind: LogKind) -> usize {
+    match kind {
+        LogKind::FosUsage => FOS_USAGE_CHUNK_SOURCES,
+        _ => CHUNK_SOURCES,
+    }
+}
+
+fn max_chunk_rows(kind: LogKind) -> u64 {
+    match kind {
+        LogKind::FosUsage => FOS_USAGE_MAX_CHUNK_ROWS,
+        _ => MAX_CHUNK_ROWS,
+    }
+}
+
+fn below_open_day_threshold(kind: LogKind, windows: &[Window], now: i64) -> bool {
     let cutoff = now.max(0) as u64;
     let mut count = 0usize;
     let mut total_bytes = 0u64;
@@ -481,7 +523,9 @@ fn below_open_day_threshold(windows: &[Window], now: i64) -> bool {
             total_rows += w.rows;
         }
     }
-    count < CHUNK_SOURCES && total_bytes < MAX_CHUNK_BYTES && total_rows < MAX_CHUNK_ROWS
+    count < open_day_min_sources(kind)
+        && total_bytes < open_day_min_bytes(kind)
+        && total_rows < open_day_min_rows(kind)
 }
 
 fn day_label(day: i64) -> String {
@@ -565,10 +609,12 @@ fn enqueue(
 /// Up to `cap` uncovered windows in start order whose compressed bytes and declared rows stay
 /// within the chunk limits. A window over a limit by itself, or one that cannot be paired within
 /// them, is left as a loose window, which readers still read.
-fn next_chunk(uncovered: &[Window], cap: usize) -> Vec<Window> {
+fn next_chunk(kind: LogKind, uncovered: &[Window], cap: usize) -> Vec<Window> {
+    let max_rows = max_chunk_rows(kind);
+    let max_sources = chunk_sources(kind);
     let mut sorted: Vec<Window> = uncovered
         .iter()
-        .filter(|w| w.size <= MAX_CHUNK_BYTES && w.rows <= MAX_CHUNK_ROWS)
+        .filter(|w| w.size <= MAX_CHUNK_BYTES && w.rows <= max_rows)
         .cloned()
         .collect();
     sorted.sort_by(|x, y| (x.start, &x.key).cmp(&(y.start, &y.key)));
@@ -576,11 +622,11 @@ fn next_chunk(uncovered: &[Window], cap: usize) -> Vec<Window> {
         let (mut bytes, mut rows) = (0, 0);
         let chunk: Vec<Window> = sorted[from..]
             .iter()
-            .take(cap.min(CHUNK_SOURCES))
+            .take(cap.min(max_sources))
             .take_while(|w| {
                 bytes += w.size;
                 rows += w.rows;
-                bytes <= MAX_CHUNK_BYTES && rows <= MAX_CHUNK_ROWS
+                bytes <= MAX_CHUNK_BYTES && rows <= max_rows
             })
             .cloned()
             .collect();
@@ -734,7 +780,7 @@ fn compact_day<R: Runtime>(
             let analysis = analyze(objects);
             if analysis.covered.is_empty()
                 && (analysis.uncovered.len() < 2
-                    || (is_open_day && below_open_day_threshold(&analysis.uncovered, now)))
+                    || (is_open_day && below_open_day_threshold(kind, &analysis.uncovered, now)))
             {
                 return Ok(Some(DayOutcome::Done));
             }
@@ -809,9 +855,9 @@ fn compact_day<R: Runtime>(
                 });
                 let total_bytes: u64 = uncovered.iter().map(|w| w.size).sum();
                 let total_rows: u64 = uncovered.iter().map(|w| w.rows).sum();
-                if uncovered.len() < CHUNK_SOURCES
-                    && total_bytes < MAX_CHUNK_BYTES
-                    && total_rows < MAX_CHUNK_ROWS
+                if uncovered.len() < open_day_min_sources(kind)
+                    && total_bytes < open_day_min_bytes(kind)
+                    && total_rows < open_day_min_rows(kind)
                 {
                     return Ok(Some(DayOutcome::Done));
                 }
@@ -823,13 +869,13 @@ fn compact_day<R: Runtime>(
                 report.stopped = Some(reason);
                 return Ok(Some(DayOutcome::Budget));
             }
-            let Some(cap) = (2..=uncovered.len().min(CHUNK_SOURCES))
+            let Some(cap) = (2..=uncovered.len().min(chunk_sources(kind)))
                 .rev()
                 .find(|n| room(*n as u32 + 2))
             else {
                 return Ok(Some(DayOutcome::Budget));
             };
-            let chunk = next_chunk(&uncovered, cap);
+            let chunk = next_chunk(kind, &uncovered, cap);
             if chunk.len() < 2 {
                 return Ok(Some(DayOutcome::Done));
             }
@@ -1132,7 +1178,7 @@ pub fn log_compact<R: Runtime>(
             }
         }
     }
-    // Pass 2: open days (`> closed_last`) compact full batches (`>= CHUNK_SOURCES`) without advancing `done`.
+    // Pass 2: open days (`> closed_last`) compact per-kind open-day batches without advancing `done`.
     if !budget_hit {
         'open: for kind in LogKind::ALL {
             if kind == LogKind::CronTicks
@@ -1238,14 +1284,14 @@ pub(in crate::telemetry) mod tests {
         let by_bytes: Vec<Window> = (0..5)
             .map(|i| window(i, MAX_CHUNK_BYTES / 3 + 1, 10))
             .collect();
-        assert_eq!(next_chunk(&by_bytes, 24).len(), 2);
+        assert_eq!(next_chunk(LogKind::ApiTelemetry, &by_bytes, 24).len(), 2);
         let by_rows: Vec<Window> = (0..5)
             .map(|i| window(i, 10, MAX_CHUNK_ROWS / 3 + 1))
             .collect();
-        assert_eq!(next_chunk(&by_rows, 24).len(), 2);
+        assert_eq!(next_chunk(LogKind::ApiTelemetry, &by_rows, 24).len(), 2);
         let small: Vec<Window> = (0..30).map(|i| window(i, 10, 10)).collect();
-        assert_eq!(next_chunk(&small, 24).len(), 24);
-        assert_eq!(next_chunk(&small, 5).len(), 5);
+        assert_eq!(next_chunk(LogKind::ApiTelemetry, &small, 24).len(), 24);
+        assert_eq!(next_chunk(LogKind::ApiTelemetry, &small, 5).len(), 5);
     }
 
     #[test]
@@ -1255,25 +1301,131 @@ pub(in crate::telemetry) mod tests {
             window(2, 10, 10),
             window(3, 10, 10),
         ];
-        let chunk = next_chunk(&windows, 24);
+        let chunk = next_chunk(LogKind::ApiTelemetry, &windows, 24);
         assert_eq!(
             chunk.iter().map(|w| w.start).collect::<Vec<_>>(),
             vec![2, 3]
         );
-        assert!(next_chunk(&windows[..2], 24).is_empty());
+        assert!(next_chunk(LogKind::ApiTelemetry, &windows[..2], 24).is_empty());
         let wide = vec![
             window(1, 10, MAX_CHUNK_ROWS),
             window(2, 10, 1),
             window(3, 10, 1),
         ];
         assert_eq!(
-            next_chunk(&wide, 24)
+            next_chunk(LogKind::ApiTelemetry, &wide, 24)
                 .iter()
                 .map(|w| w.start)
                 .collect::<Vec<_>>(),
             vec![2, 3],
             "a window that cannot be paired is skipped, not retried forever"
         );
+    }
+
+    #[test]
+    fn fos_usage_thresholds_and_caps_stay_per_kind() {
+        assert_eq!(open_day_min_sources(LogKind::FosUsage), 6);
+        assert_eq!(open_day_min_bytes(LogKind::FosUsage), 256 * 1024);
+        assert_eq!(open_day_min_rows(LogKind::FosUsage), 2_000);
+        assert_eq!(chunk_sources(LogKind::FosUsage), 48);
+        assert_eq!(max_chunk_rows(LogKind::FosUsage), 16_000);
+        for kind in LogKind::ALL {
+            if kind == LogKind::FosUsage {
+                continue;
+            }
+            assert_eq!(open_day_min_sources(kind), CHUNK_SOURCES, "{kind:?}");
+            assert_eq!(open_day_min_bytes(kind), MAX_CHUNK_BYTES, "{kind:?}");
+            assert_eq!(open_day_min_rows(kind), MAX_CHUNK_ROWS, "{kind:?}");
+            assert_eq!(chunk_sources(kind), CHUNK_SOURCES, "{kind:?}");
+            assert_eq!(max_chunk_rows(kind), MAX_CHUNK_ROWS, "{kind:?}");
+        }
+
+        let now = 20_000 * DAY_S + 8 * 3600;
+        let old_min = (now as u64) / 60 - 40;
+        let young_min = (now as u64) / 60 - 4;
+        let mut five_old_five_young: Vec<Window> =
+            (0..5).map(|i| window(old_min + i, 10, 10)).collect();
+        five_old_five_young.extend((0..5).map(|i| window(young_min + i, 10, 10)));
+        assert!(below_open_day_threshold(
+            LogKind::FosUsage,
+            &five_old_five_young,
+            now
+        ));
+
+        let six_old: Vec<Window> = (0..6).map(|i| window(old_min + i, 10, 10)).collect();
+        assert!(!below_open_day_threshold(LogKind::FosUsage, &six_old, now));
+        for kind in [LogKind::CronRuns, LogKind::ApiTelemetry] {
+            assert!(below_open_day_threshold(kind, &six_old, now), "{kind:?}");
+        }
+        let twenty_four_old: Vec<Window> = (0..24).map(|i| window(old_min + i, 10, 10)).collect();
+        for kind in [LogKind::CronRuns, LogKind::ApiTelemetry] {
+            assert!(
+                !below_open_day_threshold(kind, &twenty_four_old, now),
+                "{kind:?}"
+            );
+        }
+
+        let below_bytes = vec![
+            window(old_min, 128 * 1024 - 1, 1),
+            window(old_min + 1, 128 * 1024, 1),
+        ];
+        let at_bytes = vec![
+            window(old_min, 128 * 1024, 1),
+            window(old_min + 1, 128 * 1024, 1),
+        ];
+        assert!(below_open_day_threshold(
+            LogKind::FosUsage,
+            &below_bytes,
+            now
+        ));
+        assert!(!below_open_day_threshold(LogKind::FosUsage, &at_bytes, now));
+        for kind in [LogKind::CronRuns, LogKind::ApiTelemetry] {
+            assert!(below_open_day_threshold(kind, &at_bytes, now), "{kind:?}");
+        }
+
+        let below_rows = vec![window(old_min, 10, 999), window(old_min + 1, 10, 1_000)];
+        let at_rows = vec![window(old_min, 10, 1_000), window(old_min + 1, 10, 1_000)];
+        assert!(below_open_day_threshold(
+            LogKind::FosUsage,
+            &below_rows,
+            now
+        ));
+        assert!(!below_open_day_threshold(LogKind::FosUsage, &at_rows, now));
+        for kind in [LogKind::CronRuns, LogKind::ApiTelemetry] {
+            assert!(below_open_day_threshold(kind, &at_rows, now), "{kind:?}");
+        }
+
+        let many: Vec<Window> = (0..55).map(|i| window(i, 10, 10)).collect();
+        assert_eq!(next_chunk(LogKind::FosUsage, &many, 55).len(), 48);
+        assert_eq!(next_chunk(LogKind::CronRuns, &many, 55).len(), 24);
+        assert_eq!(next_chunk(LogKind::ApiTelemetry, &many, 55).len(), 24);
+
+        let fos_bytes: Vec<Window> = (0..5)
+            .map(|i| window(i, MAX_CHUNK_BYTES / 3 + 1, 10))
+            .collect();
+        assert_eq!(next_chunk(LogKind::FosUsage, &fos_bytes, 48).len(), 2);
+
+        let pair_8k = vec![window(1, 10, 8_000), window(2, 10, 8_000)];
+        assert_eq!(next_chunk(LogKind::FosUsage, &pair_8k, 48).len(), 2);
+        assert!(next_chunk(LogKind::CronRuns, &pair_8k, 48).is_empty());
+        assert!(next_chunk(LogKind::ApiTelemetry, &pair_8k, 48).is_empty());
+
+        let three_6k: Vec<Window> = (0..3).map(|i| window(i, 10, 6_000)).collect();
+        assert_eq!(next_chunk(LogKind::FosUsage, &three_6k, 48).len(), 2);
+        assert!(next_chunk(LogKind::CronRuns, &three_6k, 48).is_empty());
+
+        let fos_over_row = vec![window(1, 10, 16_001), window(2, 10, 10), window(3, 10, 10)];
+        assert_eq!(
+            next_chunk(LogKind::FosUsage, &fos_over_row, 48)
+                .iter()
+                .map(|w| w.start)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+
+        let non_fos_over_row = vec![window(1, 10, 4_001), window(2, 10, 4_001)];
+        assert!(next_chunk(LogKind::CronRuns, &non_fos_over_row, 48).is_empty());
+        assert!(next_chunk(LogKind::ApiTelemetry, &non_fos_over_row, 48).is_empty());
     }
 
     #[test]
@@ -2267,6 +2419,244 @@ pub(in crate::telemetry) mod tests {
             assert!(rep2.errors.is_empty(), "{:?}", rep2.errors);
             assert_eq!(rep2.chunks, 2);
             assert_eq!(rt2.queue_reads.get(), 1);
+        }
+
+        fn seed_fos_state_checked_other_kinds(rt: &OpenDayRt, today: i64, now: u64) {
+            let mut done = serde_json::Map::new();
+            let mut checked = serde_json::Map::new();
+            for k in LogKind::ALL {
+                done.insert(k.as_str().into(), json!(today - 1));
+                if k != LogKind::FosUsage {
+                    for d in (today - 2)..=today {
+                        checked.insert(format!("{}:{}", k.as_str(), day_label(d)), json!(now));
+                    }
+                }
+            }
+            rt.kv.borrow_mut().insert(
+                STATE_KEY.into(),
+                (1, json!({"done": done, "checked": checked})),
+            );
+        }
+
+        fn put_fos_window_rows(
+            rt: &OpenDayRt,
+            day: i64,
+            start_min: u64,
+            tag_id: usize,
+            rows: &[Value],
+        ) -> (String, usize) {
+            let folder = day_folder_of(day);
+            let key = format!(
+                "processed/ops/fos_usage/{folder}hour=00/window={start_min}-{}-t{tag_id:03}-n{}.parquet",
+                start_min + 1,
+                rows.len()
+            );
+            let bytes = schema::to_parquet(LogKind::FosUsage, rows).unwrap();
+            let len = bytes.len();
+            rt.bucket.borrow_mut().insert(key.clone(), bytes);
+            (key, len)
+        }
+
+        fn put_fos_window(rt: &OpenDayRt, day: i64, start_min: u64, tag_id: usize) -> String {
+            let row = json!({
+                "timestamp": (start_min * 60_000) as i64,
+                "event_id": format!("fos-{tag_id}"),
+                "service_id": "svc",
+                "severity": "info",
+                "op": "GET",
+                "op_class": "B",
+                "op_count": 1,
+                "status_code": 200
+            });
+            put_fos_window_rows(rt, day, start_min, tag_id, &[row]).0
+        }
+
+        fn pseudo_random_alnum(mut seed: u64, len: usize) -> String {
+            const ALPHABET: &[u8] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+            let mut out = String::with_capacity(len);
+            for _ in 0..len {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                out.push(ALPHABET[(seed as usize) % ALPHABET.len()] as char);
+            }
+            out
+        }
+
+        #[test]
+        fn fos_usage_open_day_skips_five_old_and_compacts_at_six_up_to_48_sources() {
+            let day = 20_000i64;
+            let now = (day * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let svc = test_service();
+
+            let rt_five = OpenDayRt::new(now);
+            seed_fos_state_checked_other_kinds(&rt_five, day, now);
+            for i in 0..5 {
+                put_fos_window(&rt_five, day, base_min + i * 2, i as usize);
+            }
+            let recent_min = now / 60 - 4;
+            for j in 0..5 {
+                put_fos_window(&rt_five, day, recent_min + j, 100 + j as usize);
+            }
+            let store_five = Store {
+                runtime: &rt_five,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let rep_five =
+                log_compact(&store_five, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!(rep_five.chunks, 0);
+            assert!(rt_five
+                .bucket
+                .borrow()
+                .keys()
+                .all(|k| !k.contains("/compact=")));
+            let state_five: State =
+                serde_json::from_value(rt_five.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+            assert_eq!(state_five.done.get("fos_usage"), Some(&(day - 1)));
+
+            let rt_six = OpenDayRt::new(now);
+            seed_fos_state_checked_other_kinds(&rt_six, day, now);
+            for i in 0..6 {
+                put_fos_window(&rt_six, day, base_min + i * 2, i as usize);
+            }
+            for j in 0..2 {
+                put_fos_window(&rt_six, day, recent_min + j, 100 + j as usize);
+            }
+            let store_six = Store {
+                runtime: &rt_six,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let rep_six =
+                log_compact(&store_six, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_six.errors.is_empty(), "{:?}", rep_six.errors);
+            assert_eq!(rep_six.chunks, 1);
+            assert_eq!(rep_six.sources, 6);
+            let state_six: State =
+                serde_json::from_value(rt_six.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+            assert_eq!(state_six.done.get("fos_usage"), Some(&(day - 1)));
+
+            let rt_fifty = OpenDayRt::new(now);
+            seed_fos_state_checked_other_kinds(&rt_fifty, day, now);
+            for i in 0..50 {
+                put_fos_window(&rt_fifty, day, base_min + i * 2, i as usize);
+            }
+            let store_fifty = Store {
+                runtime: &rt_fifty,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let rep_fifty =
+                log_compact(&store_fifty, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_fifty.errors.is_empty(), "{:?}", rep_fifty.errors);
+            assert_eq!(rep_fifty.chunks, 1);
+            assert_eq!(rep_fifty.sources, 48);
+            let state_fifty: State =
+                serde_json::from_value(rt_fifty.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+            assert_eq!(state_fifty.done.get("fos_usage"), Some(&(day - 1)));
+        }
+
+        #[test]
+        fn fos_usage_open_day_compacts_at_256k_bytes_and_2000_rows() {
+            let day = 20_000i64;
+            let now = (day * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let svc = test_service();
+
+            let rt_rows = OpenDayRt::new(now);
+            seed_fos_state_checked_other_kinds(&rt_rows, day, now);
+            let mut row_bytes = 0usize;
+            for w in 0..2 {
+                let rows: Vec<Value> = (0..1_000)
+                    .map(|i| {
+                        json!({
+                            "timestamp": ((base_min + w * 2) * 60_000) as i64 + i,
+                            "event_id": format!("fos-r-{w}-{i}"),
+                            "service_id": "svc",
+                            "severity": "info",
+                            "op": "GET",
+                            "op_class": "B",
+                            "op_count": 1,
+                            "status_code": 200
+                        })
+                    })
+                    .collect();
+                row_bytes +=
+                    put_fos_window_rows(&rt_rows, day, base_min + w * 2, w as usize, &rows).1;
+            }
+            assert!(
+                (row_bytes as u64) < 256 * 1024,
+                "row-threshold fixture should stay below 256 KiB, got {row_bytes}"
+            );
+            let store_rows = Store {
+                runtime: &rt_rows,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let rep_rows =
+                log_compact(&store_rows, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_rows.errors.is_empty(), "{:?}", rep_rows.errors);
+            assert_eq!(rep_rows.chunks, 1);
+            assert_eq!(rep_rows.sources, 2);
+            assert_eq!(rep_rows.rows, 2_000);
+            let state_rows: State =
+                serde_json::from_value(rt_rows.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+            assert_eq!(state_rows.done.get("fos_usage"), Some(&(day - 1)));
+
+            let rt_bytes = OpenDayRt::new(now);
+            seed_fos_state_checked_other_kinds(&rt_bytes, day, now);
+            let mut total_bytes = 0usize;
+            for w in 0..2 {
+                let row = json!({
+                    "timestamp": ((base_min + w * 2) * 60_000) as i64,
+                    "event_id": format!("fos-b-{w}"),
+                    "service_id": "svc",
+                    "severity": "info",
+                    "op": "GET",
+                    "op_class": "B",
+                    "op_count": 1,
+                    "sample_key": pseudo_random_alnum(0x9e37_79b9_7f4a_7c15 ^ (w + 1), 200_000),
+                    "status_code": 200
+                });
+                total_bytes +=
+                    put_fos_window_rows(&rt_bytes, day, base_min + w * 2, w as usize, &[row]).1;
+            }
+            assert!(
+                (total_bytes as u64) >= 256 * 1024 && (total_bytes as u64) <= MAX_CHUNK_BYTES,
+                "byte-threshold fixture should be in [256 KiB, 1 MiB], got {total_bytes}"
+            );
+            let store_bytes = Store {
+                runtime: &rt_bytes,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let rep_bytes =
+                log_compact(&store_bytes, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_bytes.errors.is_empty(), "{:?}", rep_bytes.errors);
+            assert_eq!(rep_bytes.chunks, 1);
+            assert_eq!(rep_bytes.sources, 2);
+            assert_eq!(rep_bytes.rows, 2);
+            let state_bytes: State =
+                serde_json::from_value(rt_bytes.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+            assert_eq!(state_bytes.done.get("fos_usage"), Some(&(day - 1)));
         }
     }
 }

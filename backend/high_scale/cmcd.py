@@ -467,6 +467,64 @@ def cmcd_aggregates(
     return _memo.result(_compute(), state="bypass")
 
 
+def _fetch_raw_top_content(
+    service: HighScaleService,
+    req: CmcdRequest,
+    start: datetime,
+    end: datetime,
+    *,
+    live_ch: bool,
+    has_video_filter: bool,
+) -> list[dict[str, Any]]:
+    from_table, asn_expr, prewhere, where, params = _cmcd_scope(
+        service, req, start, end, live_ch=live_ch, sample_stride=1
+    )
+    use_mat = _use_materialized_cmcd_cols(service.client, from_table)
+    prewhere_clause = f"\n    PREWHERE {prewhere}" if prewhere else ""
+    cols = ("sid_h", "ot", "cid", "br", "bl") if has_video_filter else ("sid_h", "cid", "br", "bl")
+    events_sql = _events_sql(
+        cols,
+        from_table=from_table,
+        asn_expr=asn_expr,
+        prewhere_clause=prewhere_clause,
+        where=where,
+        use_mat=use_mat,
+    )
+    if has_video_filter:
+        br_inner = f"sumIf(br, {_VIDEO} AND br IS NOT NULL) AS sum_br, countIf({_VIDEO} AND br IS NOT NULL) AS br_reqs"
+        bl_inner = f"sumIf(bl, {_VIDEO} AND bl IS NOT NULL) AS sum_bl, countIf({_VIDEO} AND bl IS NOT NULL) AS bl_reqs"
+        br_outer = "toNullable(sum(sum_br) / nullIf(sum(br_reqs), 0)) AS avg_br"
+        bl_outer = "toNullable(sum(sum_bl) / nullIf(sum(bl_reqs), 0)) AS avg_bl"
+        br_key, bl_key = "avg_br", "avg_bl"
+    else:
+        br_inner = "sumIf(br, br IS NOT NULL) AS sum_br_all, countIf(br IS NOT NULL) AS br_reqs_all"
+        bl_inner = "sumIf(bl, bl IS NOT NULL) AS sum_bl_all, countIf(bl IS NOT NULL) AS bl_reqs_all"
+        br_outer = "toNullable(sum(sum_br_all) / nullIf(sum(br_reqs_all), 0)) AS avg_br_all"
+        bl_outer = "toNullable(sum(sum_bl_all) / nullIf(sum(bl_reqs_all), 0)) AS avg_bl_all"
+        br_key, bl_key = "avg_br_all", "avg_bl_all"
+    sql = (
+        "/* cmcd:top_content_raw */ SELECT cid AS k, toUInt64(count()) AS session_count, "
+        f"{br_outer}, {bl_outer} FROM ("
+        f"SELECT cid, sid_h, {br_inner}, {bl_inner} "
+        f"FROM ({events_sql}) WHERE cid != '' GROUP BY cid, sid_h"
+        ") GROUP BY cid ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
+    )
+    rows = sorted(
+        service.client.execute(sql, params),
+        key=lambda r: (-int(r["session_count"]), str(r["k"])),
+    )
+    return [
+        {
+            "content_id": row["k"],
+            "session_count": None,
+            "rebuffer_rate": None,
+            "avg_bitrate": _round(row.get(br_key)),
+            "avg_buffer_length": _round(row.get(bl_key)),
+        }
+        for row in rows
+    ]
+
+
 def _cmcd_aggregates_compute(
     service: HighScaleService,
     req: CmcdRequest,
@@ -492,6 +550,7 @@ def _cmcd_aggregates_compute(
     else:
         cmcd_available = True
 
+    live_ch = _is_live_clickhouse_client(service.client)
     trace = HighScaleSections(service.service_id, "cmcd")
     if cmcd_rollup_read_enabled():
         prewhere_filters, where_filters, _, _ = _filter_clauses(
@@ -515,10 +574,17 @@ def _cmcd_aggregates_compute(
                 asn_names_fn=_asn_names,
                 duration_buckets=_DURATION_BUCKETS,
                 bitrate_ladder_tiers=_BITRATE_LADDER_TIERS,
+                raw_top_content_fn=lambda has_video_filter: _fetch_raw_top_content(
+                    service,
+                    req,
+                    start,
+                    end,
+                    live_ch=live_ch,
+                    has_video_filter=has_video_filter,
+                ),
             )
             if rollup_result is not None:
                 return rollup_result
-    live_ch = _is_live_clickhouse_client(service.client)
     sample_stride = _cmcd_sample_stride((end - start).total_seconds()) if (live_ch and allow_sampling) else 1
     from_table, asn_expr, prewhere, where, params = _cmcd_scope(
         service, req, start, end, live_ch=live_ch, sample_stride=sample_stride
