@@ -490,7 +490,7 @@ def _evaluate(
                     cached_hour_entries[h] = cached_h
                 else:
                     pg_miss_hours.append(h)
-            if pg_miss_hours:
+            if is_real_ch and pg_miss_hours:
                 from backend.high_scale.postgres_control.insights_hour_cache import load_insights_hour_history
 
                 pg_entries = load_insights_hour_history(service.service_id, del_gen, table, pg_miss_hours)
@@ -503,6 +503,8 @@ def _evaluate(
                         ] = pg_h
                     else:
                         missing_completed_hours.add(h)
+            else:
+                missing_completed_hours.update(pg_miss_hours)
         else:
             for h in range(first_full_h, last_full_h_end, 3600):
                 if h == w_split_h:
@@ -717,9 +719,10 @@ def _evaluate(
                     entry
                 )
                 fresh_hour_entries[h] = entry
-            from backend.high_scale.postgres_control.insights_hour_cache import store_insights_hour_history
+            if is_real_ch:
+                from backend.high_scale.postgres_control.insights_hour_cache import store_insights_hour_history
 
-            store_insights_hour_history(service.service_id, del_gen, table, fresh_hour_entries)
+                store_insights_hour_history(service.service_id, del_gen, table, fresh_hour_entries)
         if not cached_hour_entries:
             return rows
         combined_hours: dict[int, tuple[int, Any]] = {

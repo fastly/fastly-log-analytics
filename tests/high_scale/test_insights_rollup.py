@@ -2774,6 +2774,9 @@ def test_insights_hour_history_pg_cache_roundtrip_guards_and_fallback(
     }
 
     class _FakeCH:
+        def __init__(self) -> None:
+            self._http = SimpleNamespace(_transport=object())
+
         def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
             del params
             if "/* insight:hour_requests */" in sql:

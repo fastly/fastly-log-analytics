@@ -372,6 +372,7 @@ _PER_TEST_RESET_TABLES = (
     "remote_share_audit_logs",
     "share_settings",
     "service_configs",
+    "high_scale_insights_hour_history",
 )
 
 
@@ -418,6 +419,19 @@ def isolate_metadata_db(tmp_path, monkeypatch, request):
                 pass
     elif os.environ.get("METADATA_DSN") and "e2e_security" not in str(request.node.fspath):
         request.getfixturevalue("_pg_worker_schema")
+        # Clear durable hour-history cache rows leaked by fake real-CH doubles in no_postgres modules.
+        try:
+            import backend.core.metadata.base as pg_connection
+
+            _pg_con = pg_connection.get_pg_thread_connection()
+            if _pg_con.execute("SELECT 1 FROM high_scale_insights_hour_history LIMIT 1").fetchone():
+                _pg_con.execute("TRUNCATE TABLE high_scale_insights_hour_history")
+            _pg_con.commit()
+        except Exception:
+            try:
+                _pg_con.rollback()
+            except Exception:
+                pass
 
     metadata_db._clear_ingested_filenames_cache()
     svcconfig.invalidate_config_cache()
