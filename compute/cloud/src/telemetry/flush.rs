@@ -756,8 +756,8 @@ fn read_source_with(
             }
         }
         SourceId::Outbox(key) => {
-            if let Some(record) = runtime.admin_get(key)? {
-                for line in record.value["ndjson"].as_str().unwrap_or_default().lines() {
+            if let Some(record) = runtime.admin_get_raw(key)? {
+                for line in record.body.lines() {
                     let Ok(Value::Object(mut row)) = serde_json::from_str::<Value>(line) else {
                         continue;
                     };

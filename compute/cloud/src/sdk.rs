@@ -1502,6 +1502,136 @@ impl Runtime for FastlyRuntime {
             },
         )
     }
+    fn admin_get_raw(&self, key: &str) -> Result<Option<crate::admin::RawRecord>, String> {
+        let kv = self.kv.as_ref().ok_or("kv_store_unavailable")?;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            self.charge_kv_class_b()?;
+            match kv.lookup(key) {
+                Ok(response) => return self.finish_kv_lookup_raw(response),
+                Err(fastly::kv_store::KVStoreError::ItemNotFound) => return Ok(None),
+                Err(_) if attempt == 0 && self.kv_ops.get() < crate::shell::KV_OP_BUDGET => {
+                    continue
+                }
+                Err(_) => break,
+            }
+        }
+        self.raw_kv_lookup_fallback(key)
+    }
+    fn admin_get_raw_many(
+        &self,
+        keys: &[&str],
+    ) -> Vec<Result<Option<crate::admin::RawRecord>, String>> {
+        let Some(kv) = self.kv.as_ref() else {
+            return keys
+                .iter()
+                .map(|_| Err("kv_store_unavailable".into()))
+                .collect();
+        };
+        enum Launch {
+            Handle(fastly::kv_store::PendingLookupHandle),
+            Done(Result<Option<crate::admin::RawRecord>, String>),
+            Failed,
+        }
+        let mut results: Vec<Option<Result<Option<crate::admin::RawRecord>, String>>> =
+            (0..keys.len()).map(|_| None).collect();
+        let mut pending: Vec<usize> = (0..keys.len()).collect();
+        let mut fallbacks = Vec::new();
+        for attempt in 0..2 {
+            if pending.is_empty() {
+                break;
+            }
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let mut launched = Vec::with_capacity(pending.len());
+            for idx in pending.drain(..) {
+                let key = keys[idx];
+                if let Err(err) = self.charge_kv_class_b() {
+                    launched.push((idx, Launch::Done(Err(err))));
+                    continue;
+                }
+                let launch = match kv.build_lookup().execute_async(key) {
+                    Ok(handle) => Launch::Handle(handle),
+                    Err(fastly::kv_store::KVStoreError::ItemNotFound) => Launch::Done(Ok(None)),
+                    Err(_) => Launch::Failed,
+                };
+                launched.push((idx, launch));
+            }
+            let mut failed = Vec::new();
+            for (idx, launch) in launched {
+                match launch {
+                    Launch::Done(res) => results[idx] = Some(res),
+                    Launch::Failed => failed.push(idx),
+                    Launch::Handle(handle) => match kv.pending_lookup_wait(handle) {
+                        Ok(response) => results[idx] = Some(self.finish_kv_lookup_raw(response)),
+                        Err(fastly::kv_store::KVStoreError::ItemNotFound) => {
+                            results[idx] = Some(Ok(None));
+                        }
+                        Err(_) => failed.push(idx),
+                    },
+                }
+            }
+            if attempt == 0 && self.kv_ops.get() < crate::shell::KV_OP_BUDGET {
+                pending = failed;
+            } else {
+                fallbacks = failed;
+            }
+        }
+        for idx in fallbacks {
+            results[idx] = Some(self.raw_kv_lookup_fallback(keys[idx]));
+        }
+        results
+            .into_iter()
+            .map(|item| item.unwrap_or_else(|| Err("admin_state_lookup_failed".into())))
+            .collect()
+    }
+    fn admin_cas_raw(
+        &self,
+        key: &str,
+        generation: Option<&str>,
+        body: &str,
+    ) -> Result<bool, String> {
+        use fastly::kv_store::{InsertMode, KVStoreError};
+        self.req_kv_memo.invalidate(key);
+        let now = compute_common::runtime::now_ms;
+        if let Some(&last) = self.admin_writes.borrow().get(key) {
+            let delay = crate::admin::kv_write_delay_ms(last, now())?;
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+        }
+        let kv = self.kv.as_ref().ok_or("kv_store_unavailable")?;
+        let parsed_gen = match generation {
+            Some(g) => Some(g.parse::<u64>().map_err(|_| "invalid_generation")?),
+            None => None,
+        };
+        for attempt in 0..3 {
+            match attempt {
+                1 => std::thread::sleep(std::time::Duration::from_millis(1_150)),
+                2 => std::thread::sleep(std::time::Duration::from_millis(1_500)),
+                _ => {}
+            }
+            self.charge_kv_class_a()?;
+            let mut builder = kv.build_insert();
+            builder = match parsed_gen {
+                Some(g) => builder.if_generation_match(g),
+                None => builder.mode(InsertMode::Add),
+            };
+            match builder.execute(key, body.as_bytes()) {
+                Ok(()) => {
+                    self.admin_writes.borrow_mut().insert(key.into(), now());
+                    return Ok(true);
+                }
+                Err(KVStoreError::ItemPreconditionFailed) => return Ok(false),
+                Err(_) if attempt < 2 => continue,
+                Err(_) => return Err("admin_state_write_failed".into()),
+            }
+        }
+        Err("admin_state_write_failed".into())
+    }
     fn admin_cas(
         &self,
         key: &str,
@@ -2988,6 +3118,23 @@ fn cdn_response(
 }
 
 impl FastlyRuntime {
+    fn finish_kv_lookup_raw(
+        &self,
+        mut response: fastly::kv_store::LookupResponse,
+    ) -> Result<Option<crate::admin::RawRecord>, String> {
+        let generation = response.current_generation().to_string();
+        let bytes = read_bounded(
+            response.take_body(),
+            KV_VALUE_MAX_BYTES,
+            "backend_response_too_large",
+            "backend_body_unavailable",
+        )?;
+        Ok(Some(crate::admin::RawRecord {
+            generation,
+            body: decode_outbox_body(&bytes)?,
+        }))
+    }
+
     fn finish_kv_lookup(
         &self,
         key: &str,
@@ -3055,6 +3202,54 @@ impl FastlyRuntime {
             self.kv_core_cache_put(key, None);
         }
         Ok(None)
+    }
+
+    fn raw_kv_lookup_fallback(&self, key: &str) -> Result<Option<crate::admin::RawRecord>, String> {
+        if self.budget.remaining() <= 1 {
+            return Err("admin_state_lookup_failed".into());
+        }
+        let Some(token) = self.kv_rest_token() else {
+            return Err("admin_state_lookup_failed".into());
+        };
+        let store = self.required("kv_store_id")?;
+        let path = format!(
+            "/resources/stores/kv/{store}/keys/{}",
+            crate::admin::transport::encode_kv_key(key)
+        );
+        self.budget.charge()?;
+        self.kv_ops.set(self.kv_ops.get().saturating_add(1));
+        self.record_kv_class(false);
+        let mut response = bounded_send_with_timeout(
+            Request::get(format!("https://api.fastly.com{path}"))
+                .with_header("fastly-key", token)
+                .with_header("cache-control", "no-cache, no-store, max-age=0")
+                .with_header("pragma", "no-cache"),
+            "api_fastly",
+            STATE_CONFIRMATION_TIMEOUT,
+        )?;
+        let status = response.get_status().as_u16();
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            return Err("admin_state_lookup_failed".into());
+        }
+        let generation = response
+            .get_header_str("generation")
+            .ok_or("admin_state_generation_missing")?
+            .parse::<u64>()
+            .map_err(|_| "admin_state_generation_invalid")?
+            .to_string();
+        let bytes = read_bounded(
+            response.take_body(),
+            KV_VALUE_MAX_BYTES,
+            "backend_response_too_large",
+            "backend_body_unavailable",
+        )?;
+        Ok(Some(crate::admin::RawRecord {
+            generation,
+            body: decode_outbox_body(&bytes)?,
+        }))
     }
 
     fn kv_lookup_fallback(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
@@ -3430,6 +3625,21 @@ fn read_bounded(
         }
         bytes.extend_from_slice(&buffer[..count]);
     }
+}
+
+#[derive(serde::Deserialize)]
+struct LegacyOutbox {
+    ndjson: String,
+}
+
+fn decode_outbox_body(bytes: &[u8]) -> Result<String, String> {
+    let trimmed = bytes.trim_ascii_start();
+    if trimmed.starts_with(b"{\"ndjson\":") || trimmed.starts_with(b"{\"_kv_written_ms\":") {
+        if let Ok(legacy) = serde_json::from_slice::<LegacyOutbox>(bytes) {
+            return Ok(legacy.ndjson);
+        }
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|_| "invalid_live_source".into())
 }
 
 fn bounded_json(body: fastly::Body) -> Result<Value, String> {
@@ -3840,7 +4050,21 @@ mod req_kv_memo_tests {
 
 #[cfg(test)]
 mod cas_and_cdn_tests {
-    use super::{coordination_key_label, validate_cdn_body_length};
+    use super::{coordination_key_label, decode_outbox_body, validate_cdn_body_length};
+
+    #[test]
+    fn decode_outbox_body_reads_raw_ndjson_and_legacy_json_wrappers() {
+        let raw = "{\"kind\":\"cron_runs\",\"timestamp\":1}\n{\"kind\":\"ingest_files\",\"timestamp\":2}\n";
+        assert_eq!(decode_outbox_body(raw.as_bytes()).unwrap(), raw);
+        let legacy = format!(r#"{{"ndjson":{}}}"#, serde_json::json!(raw));
+        assert_eq!(decode_outbox_body(legacy.as_bytes()).unwrap(), raw);
+        let legacy_ts = format!(
+            r#"{{"_kv_written_ms":123,"ndjson":{}}}"#,
+            serde_json::json!(raw)
+        );
+        assert_eq!(decode_outbox_body(legacy_ts.as_bytes()).unwrap(), raw);
+        assert!(decode_outbox_body(&[0xff, 0xfe]).is_err());
+    }
 
     #[test]
     fn coordination_key_label_maps_known_and_unknown_keys() {

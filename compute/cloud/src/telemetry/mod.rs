@@ -31,7 +31,6 @@ use crate::admin::Record;
 use crate::shell::{CoreCacheEntry, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -655,12 +654,12 @@ pub fn append_outbox_reserving(
         let suffix = (roll > 0).then(|| roll.to_string());
         let key = outbox_key(sid, bucket, suffix.as_deref());
         call();
-        let Ok(current) = runtime.admin_get(&key) else {
+        let Ok(current) = runtime.admin_get_raw(&key) else {
             break;
         };
         let existing = current
             .as_ref()
-            .and_then(|record| record.value["ndjson"].as_str())
+            .map(|record| record.body.as_str())
             .unwrap_or_default();
         if existing.len() + 1 + ndjson.len() > OUTBOX_VALUE_CAP {
             if roll >= OUTBOX_MAX_ROLLS {
@@ -676,7 +675,7 @@ pub fn append_outbox_reserving(
         };
         let generation = current.as_ref().map(|record| record.generation.as_str());
         call();
-        match runtime.admin_cas(&key, generation, &json!({ "ndjson": merged })) {
+        match runtime.admin_cas_raw(&key, generation, &merged) {
             Ok(true) => return Ok(()),
             Ok(false) if losses < OUTBOX_RETRIES => losses += 1,
             _ => break,
@@ -691,13 +690,13 @@ pub fn append_outbox_reserving(
             format!("x{first_id}_{idx}")
         };
         let key = outbox_key(sid, bucket, Some(&suffix));
-        match runtime.admin_cas(&key, None, &json!({ "ndjson": chunk })) {
+        match runtime.admin_cas_raw(&key, None, chunk) {
             Ok(true) => {}
             Ok(false) => {
                 if runtime.admin_remaining_calls() < reserve + (chunks.len() - idx) as u32
                     || runtime
-                        .admin_get(&key)?
-                        .is_none_or(|existing| existing.value["ndjson"].as_str() != Some(chunk))
+                        .admin_get_raw(&key)?
+                        .is_none_or(|existing| existing.body != chunk)
                 {
                     return Err("outbox_key_exists".into());
                 }
@@ -1081,6 +1080,12 @@ fn line_may_match_kind(line: &str, kind: LogKind) -> bool {
     line_may_match_any_kind(line, &[kind])
 }
 
+fn fnv1a64_extend(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().copied().fold(hash, |h, byte| {
+        (h ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
 fn read_live_sources_inner(
     runtime: &impl Runtime,
     sid: &str,
@@ -1163,7 +1168,7 @@ fn read_live_sources_inner(
             }
         }
         let refs: Vec<&str> = batch.iter().map(|(key, _)| key.as_str()).collect();
-        let records = runtime.admin_get_many(&refs);
+        let records = runtime.admin_get_raw_many(&refs);
         calls += batch.len() as u32;
         let mut iter = batch.into_iter().zip(records);
         while let Some(((key, _), record)) = iter.next() {
@@ -1176,21 +1181,19 @@ fn read_live_sources_inner(
                 continue;
             };
             state.key = Some(key);
-            let body = record.value["ndjson"]
-                .as_str()
-                .ok_or("invalid_live_source")?;
+            let body = record.body.as_str();
             bytes_read += body.len();
             max_bucket_bytes = max_bucket_bytes.max(body.len());
             if state.offset > body.len() || !body.is_char_boundary(state.offset) {
                 return Err(LiveReadError::SourceChanged);
             }
-            // Sources only grow between pages, so extend one incremental SHA-256 over the
-            // unread slice instead of re-hashing the already-verified prefix a second time.
+            // Sources only grow between pages; resume FNV-1a from the verified prefix hash
+            // instead of running software SHA-256 on every continuation page.
             let start_offset = state.offset;
-            let mut hasher = Sha256::new();
+            let prefix_hash =
+                fnv1a64_extend(0xcbf2_9ce4_8422_2325_u64, &body.as_bytes()[..start_offset]);
             if let Some(expected) = state.hash.as_ref() {
-                hasher.update(&body.as_bytes()[..start_offset]);
-                if expected != &hex::encode(hasher.clone().finalize()) {
+                if expected != &format!("{prefix_hash:016x}") {
                     return Err(LiveReadError::SourceChanged);
                 }
             }
@@ -1233,8 +1236,9 @@ fn read_live_sources_inner(
                 state.offset = 0;
                 state.hash = None;
             } else {
-                hasher.update(&body.as_bytes()[start_offset..state.offset]);
-                state.hash = Some(hex::encode(hasher.finalize()));
+                let next_hash =
+                    fnv1a64_extend(prefix_hash, &body.as_bytes()[start_offset..state.offset]);
+                state.hash = Some(format!("{next_hash:016x}"));
             }
             if emitted_rows >= limit || scanned_rows >= MAX_PAGE || bytes_read >= LIVE_MAX_BYTES {
                 let remaining: Vec<String> = iter.filter_map(|((_, rest), _)| rest).collect();
@@ -1860,13 +1864,9 @@ pub fn read_live(
                     truncation_reason = Some("bytes_limit");
                     break;
                 }
-                if let Some(record) = runtime.admin_get(&key)? {
-                    bytes_read += record.value["ndjson"].as_str().map_or(0, str::len);
-                    push_lines(
-                        &mut rows,
-                        record.value["ndjson"].as_str().unwrap_or_default(),
-                        Some(kind),
-                    );
+                if let Some(record) = runtime.admin_get_raw(&key)? {
+                    bytes_read += record.body.len();
+                    push_lines(&mut rows, &record.body, Some(kind));
                 }
             }
         }
@@ -2640,6 +2640,26 @@ mod live_source_tests {
                     })
                     .collect()
             }
+            fn admin_get_raw_many(
+                &self,
+                keys: &[&str],
+            ) -> Vec<Result<Option<crate::admin::RawRecord>, String>> {
+                self.admin_get_many(keys)
+                    .into_iter()
+                    .map(|res| {
+                        res.map(|opt| {
+                            opt.and_then(|record| {
+                                record.value["ndjson"].as_str().map(|body| {
+                                    crate::admin::RawRecord {
+                                        generation: record.generation,
+                                        body: body.to_owned(),
+                                    }
+                                })
+                            })
+                        })
+                    })
+                    .collect()
+            }
             fn kv_list(
                 &self,
                 prefix: &str,
@@ -2833,6 +2853,26 @@ mod live_source_tests {
                     .map(|key| {
                         self.inner.gets.borrow_mut().push((*key).to_owned());
                         Ok(self.inner.kv.borrow().get(*key).cloned())
+                    })
+                    .collect()
+            }
+            fn admin_get_raw_many(
+                &self,
+                keys: &[&str],
+            ) -> Vec<Result<Option<crate::admin::RawRecord>, String>> {
+                self.admin_get_many(keys)
+                    .into_iter()
+                    .map(|res| {
+                        res.map(|opt| {
+                            opt.and_then(|record| {
+                                record.value["ndjson"].as_str().map(|body| {
+                                    crate::admin::RawRecord {
+                                        generation: record.generation,
+                                        body: body.to_owned(),
+                                    }
+                                })
+                            })
+                        })
                     })
                     .collect()
             }

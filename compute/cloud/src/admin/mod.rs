@@ -26,8 +26,8 @@ use base64::Engine;
 pub use fos::{canonical_path as fos_path, signed_headers as fos_headers};
 use model::*;
 pub use model::{
-    valid_bucket, valid_prefix, valid_service_id, Capture, CronRun, DataReset, Job, Record,
-    ResetPhase, RetiredCustomField, Service, REGIONS,
+    valid_bucket, valid_prefix, valid_service_id, Capture, CronRun, DataReset, Job, RawRecord,
+    Record, ResetPhase, RetiredCustomField, Service, REGIONS,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
