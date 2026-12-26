@@ -100,7 +100,7 @@ def test_crawler_disparity_drops_empty_grouping_set_scales_baseline_and_uses_sub
         "coalesce(toInt64OrNull(custom_fields['resp_bytes']), toInt64(0)), toInt64(0)) AS bot_resp_bytes" in sql_sampled
     )
     assert (
-        "if(NOT is_bot_ua AND ip != '' AND ua != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0)"
+        "if(NOT is_bot_ua AND ip != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0)"
         in sql_sampled
     )
     assert "site_totals AS (" not in sql_sampled
@@ -132,20 +132,22 @@ def test_crawler_disparity_drops_empty_grouping_set_scales_baseline_and_uses_sub
                 ]
             if "/* insight:fields */" in q:
                 return [{"fields": ALL_FIELDS}]
-            if with_bot and "/* insight:crawler_disparity */" in q:
+            if with_bot and "/* insight:crawler_disparity_candidates */" in q:
+                return [{"bot_stem": "gpt", "w_crawls": 1200}]
+            if with_bot and "/* insight:crawler_disparity_bots */" in q:
                 return [
                     {
-                        "label": "gptbot",
+                        "bot_stem": "gpt",
+                        "raw_tok": "gptbot",
+                        "ua_dom": "",
                         "w_crawls": 1200,
-                        "w_referrals": 1,
+                        "b_crawls": 100,
                         "w_bytes": 250,
-                        "crawls_per_referral": 1200.0,
-                        "baseline_crawls_per_referral": 100.0,
-                        "bytes_per_referral": 250.0,
-                        "baseline_bytes_per_referral": 50.0,
-                        "bandwidth_share_pct": 0.0,
+                        "b_bytes": 50,
                     }
                 ]
+            if with_bot and "/* insight:crawler_disparity_referrals */" in q:
+                return [{"bot_stem": "gpt", "w_referrals": 1, "b_referrals": 1}]
             if with_bot and "/* insight:crawler_disparity_site_totals */" in q:
                 return [{"site_resp_total": 1000}]
             return []

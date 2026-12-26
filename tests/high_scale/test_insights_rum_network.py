@@ -80,7 +80,7 @@ def test_raw_standalone_detections_are_not_fused_into_group_raw_standalone(monke
 
     sqls = [sql for sql, _, _ in client.calls]
     assert not any("/* insight:group_raw_standalone */" in s for s in sqls)
-    assert any("/* insight:crawler_disparity */" in s for s in sqls)
+    assert any("/* insight:crawler_disparity_candidates */" in s for s in sqls)
     assert any("/* insight:stale_browser_version */" in s for s in sqls)
     assert any("/* insight:shield_path_degradation */" in s for s in sqls)
 

@@ -1788,8 +1788,17 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
     assert f"FROM {ROLLUP_TABLE} WHERE " in coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_TABLE)
     scoped_sql = coverage_sql_for_spans([(1000, 4600), (8200, 11800)], table=ROLLUP_TABLE, scoped_effective=True)
     assert "WITH latest_markers AS (" in scoped_sql
-    assert "FROM request_insight_hourly_v2_repair_marker FINAL WHERE service_id={service_id:String}" in scoped_sql
+    assert "FROM request_insight_hourly_v2_repair_marker FINAL" not in scoped_sql
+    assert (
+        "SELECT service_id, bucket_start, batch_id, max(repair_generation) AS repair_generation "
+        "FROM request_insight_hourly_v2_repair_marker WHERE service_id={service_id:String}" in scoped_sql
+    )
+    assert "GROUP BY service_id, bucket_start, batch_id" in scoped_sql
     assert "FROM request_insight_hourly_v2_repair FINAL WHERE " in scoped_sql
+    assert (
+        "AND (service_id, bucket_start, batch_id) IN ("
+        "SELECT service_id, bucket_start, batch_id FROM latest_markers)" in scoped_sql
+    )
     assert scoped_sql.count("toDateTime(1000, 'UTC')") == 3
     with pytest.raises(ValueError, match="Unsupported rollup coverage table"):
         coverage_sql_for_spans([(1000, 4600)], table="request_facts")
@@ -1873,7 +1882,13 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
         if mode == "has_marker":
             assert "WITH latest_markers AS (" in cov_sql_seen
             assert "FROM request_insight_hourly_v2_repair FINAL WHERE " in cov_sql_seen
-            assert "FROM request_insight_hourly_v2_repair_marker FINAL WHERE " in cov_sql_seen
+            assert "FROM request_insight_hourly_v2_repair_marker FINAL" not in cov_sql_seen
+            assert "max(repair_generation) AS repair_generation" in cov_sql_seen
+            assert "GROUP BY service_id, bucket_start, batch_id" in cov_sql_seen
+            assert (
+                "AND (service_id, bucket_start, batch_id) IN ("
+                "SELECT service_id, bucket_start, batch_id FROM latest_markers)" in cov_sql_seen
+            )
             assert f"FROM {ROLLUP_BASE_TABLE} WHERE " in cov_sql_seen
         else:
             assert f"FROM {expected_table} WHERE " in cov_sql_seen
@@ -2061,18 +2076,20 @@ assert f"FROM {ROLLUP_BASE_TABLE} WHERE " in clean_cov_sql
 clean_err_params = next(p for q, p in clean_calls if "/* insight:error_spikes */" in q)
 assert (clean_err_params["rollup_start"], clean_err_params["rollup_end"]) == (b_start, w_start)
 
-# (b) Add two repair generations at 11:00 (gen 1 stale=99, gen 2 latest=7 vs base=5).
+# (b) Add two repair generations at 11:00 (gen 1 stale=99, gen 2 latest=7 duplicated twice vs base=5).
 for shape in ROLLUP_SHAPES:
     session.query(
         "INSERT INTO request_insight_hourly_v2_repair "
         "(service_id, bucket_start, shape, batch_id, publication_state, url, country, request_count, row_count, repair_generation, source_checksum) VALUES "
         f"('svc-cov', '2026-11-25 11:00:00', '{shape}', '{b_rep}', 'visible', '/', 'US', 99.0, 99, 1, 'r1'), "
+        f"('svc-cov', '2026-11-25 11:00:00', '{shape}', '{b_rep}', 'visible', '/', 'US', 7.0, 7, 2, 'r2'), "
         f"('svc-cov', '2026-11-25 11:00:00', '{shape}', '{b_rep}', 'visible', '/', 'US', 7.0, 7, 2, 'r2')"
     )
 session.query(
     "INSERT INTO request_insight_hourly_v2_repair_marker "
     "(service_id, bucket_start, batch_id, repair_generation, source_checksum) VALUES "
     f"('svc-cov', '2026-11-25 11:00:00', '{b_rep}', 1, 'r1'), "
+    f"('svc-cov', '2026-11-25 11:00:00', '{b_rep}', 2, 'r2'), "
     f"('svc-cov', '2026-11-25 11:00:00', '{b_rep}', 2, 'r2')"
 )
 
@@ -2086,7 +2103,13 @@ repaired_calls = _eval_with_chdb(
 repaired_cov_sql = next(q for q, _ in repaired_calls if "/* insight:rollup_coverage */" in q)
 assert "WITH latest_markers AS (" in repaired_cov_sql
 assert "FROM request_insight_hourly_v2_repair FINAL WHERE " in repaired_cov_sql
-assert "FROM request_insight_hourly_v2_repair_marker FINAL WHERE " in repaired_cov_sql
+assert "FROM request_insight_hourly_v2_repair_marker FINAL" not in repaired_cov_sql
+assert "max(repair_generation) AS repair_generation" in repaired_cov_sql
+assert "GROUP BY service_id, bucket_start, batch_id" in repaired_cov_sql
+assert (
+    "AND (service_id, bucket_start, batch_id) IN ("
+    "SELECT service_id, bucket_start, batch_id FROM latest_markers)" in repaired_cov_sql
+)
 repaired_err_params = next(p for q, p in repaired_calls if "/* insight:error_spikes */" in q)
 assert (repaired_err_params["rollup_start"], repaired_err_params["rollup_end"]) == (b_start, w_start)
 

@@ -90,20 +90,22 @@ def test_crawler_disparity_samples_site_resp_total_on_large_windows_and_keeps_fi
                 ]
             if "/* insight:fields */" in sql:
                 return [{"fields": ["ua", "referer", "ip", "resp_bytes", "country"]}]
-            if return_bot["enabled"] and "/* insight:crawler_disparity */" in sql:
+            if return_bot["enabled"] and "/* insight:crawler_disparity_candidates */" in sql:
+                return [{"bot_stem": "gpt", "w_crawls": 500}]
+            if return_bot["enabled"] and "/* insight:crawler_disparity_bots */" in sql:
                 return [
                     {
-                        "label": "gptbot",
+                        "bot_stem": "gpt",
+                        "raw_tok": "gptbot",
+                        "ua_dom": "",
                         "w_crawls": 500,
-                        "w_referrals": 0,
+                        "b_crawls": 0,
                         "w_bytes": 250,
-                        "crawls_per_referral": 500.0,
-                        "baseline_crawls_per_referral": 0.0,
-                        "bytes_per_referral": 250.0,
-                        "baseline_bytes_per_referral": 0.0,
-                        "bandwidth_share_pct": 0.0,
+                        "b_bytes": 0,
                     }
                 ]
+            if return_bot["enabled"] and "/* insight:crawler_disparity_referrals */" in sql:
+                return []
             if return_bot["enabled"] and "/* insight:crawler_disparity_site_totals */" in sql:
                 return [{"site_resp_total": 1000}]
             return []

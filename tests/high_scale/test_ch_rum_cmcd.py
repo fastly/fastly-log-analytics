@@ -83,20 +83,22 @@ def test_crawler_disparity_tightens_row_filter_and_computes_bot_needle_once() ->
             ]
         if "/* insight:fields */" in q:
             return [{"fields": ALL_FIELDS}]
-        if "/* insight:crawler_disparity */" in q:
+        if "/* insight:crawler_disparity_candidates */" in q:
+            return [{"bot_stem": "claude", "w_crawls": 1200}]
+        if "/* insight:crawler_disparity_bots */" in q:
             return [
                 {
-                    "label": "claudebot",
+                    "bot_stem": "claude",
+                    "raw_tok": "claudebot",
+                    "ua_dom": "",
                     "w_crawls": 1200,
-                    "w_referrals": 1,
+                    "b_crawls": 80,
                     "w_bytes": 120_000_000,
-                    "crawls_per_referral": 1200.0,
-                    "baseline_crawls_per_referral": 80.0,
-                    "bytes_per_referral": 120_000_000.0,
-                    "baseline_bytes_per_referral": 5_000_000.0,
-                    "bandwidth_share_pct": 8.0,
+                    "b_bytes": 5_000_000,
                 }
             ]
+        if "/* insight:crawler_disparity_referrals */" in q:
+            return [{"bot_stem": "claude", "w_referrals": 1, "b_referrals": 1}]
         return []
 
     client = _RecordingCHClient(_handler)

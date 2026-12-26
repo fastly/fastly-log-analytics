@@ -80,7 +80,7 @@ from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 from backend.utils.date_utils import ceil_utc_hour, floor_utc_hour, parse_iso_utc
 
-from .batches import DetectionBatch, plan_execution
+from .batches import DetectionBatch, _candidate_in_clause, plan_execution
 from .rollup import (
     ROLLUP_BASE_TABLE,
     ROLLUP_DETECTIONS,
@@ -101,7 +101,11 @@ from .sql_queries import (
     _pk_range_or_expr,
     build_pk_time_sample_clause,
     compression_snapshot_sql,
+    crawler_disparity_bots_sql,
+    crawler_disparity_candidates_sql,
+    crawler_disparity_referrals_sql,
     crawler_disparity_site_total_sql,
+    ddos_detection_events_buckets_sql,
     rewrite_materialized_cf,
 )
 
@@ -1315,25 +1319,222 @@ def _evaluate(
             except Exception as exc:
                 return [_error_card(definition, _failure_message(exc))]
 
-        if definition.id == "crawler_disparity" and not (shape and span):
-            site_total_sql = crawler_disparity_site_total_sql(
-                window_hours=window_hours,
-                window_start=window_start,
-                window_end=now,
-                row_sample_stride=row_sample_stride,
-                row_sample_exact=is_row_sample_exact,
+        def _apply_filter(raw_sql: str) -> str:
+            if not filter_clause:
+                return raw_sql
+            return raw_sql.replace(
+                "AND event_timestamp < {window_end:DateTime64(3)}",
+                f"AND event_timestamp < {{window_end:DateTime64(3)}} AND ({filter_clause})",
+            )
+
+        if definition.id == "ddos_detection_events" and not (shape and span):
+            buckets_sql = rewrite_materialized_cf(
+                _apply_filter(ddos_detection_events_buckets_sql(table=table)),
+                query_params,
+                use_cf=use_cf,
                 table=table,
             )
-            if filter_clause:
-                site_total_sql = site_total_sql.replace(
-                    "AND event_timestamp < {window_end:DateTime64(3)}",
-                    f"AND event_timestamp < {{window_end:DateTime64(3)}} AND ({filter_clause})",
-                )
-            site_total_sql = rewrite_materialized_cf(site_total_sql, query_params, use_cf=use_cf, table=table)
+
+            def _run_ddos() -> list[tuple[str, dict[str, Any]]]:
+                try:
+                    bucket_rows = trace.run(
+                        "ddos_detection_events_buckets",
+                        lambda: _exec(buckets_sql, query_params),
+                        source="fact",
+                    )
+                    if not bucket_rows:
+                        return _finish([])
+                    epochs = sorted(
+                        {int(str(r["bucket_epoch"])) for r in bucket_rows if r.get("bucket_epoch") is not None}
+                    )
+                    if not epochs:
+                        return _finish([])
+                    spans: list[tuple[int, int]] = []
+                    for ep in epochs:
+                        if spans and ep <= spans[-1][1]:
+                            spans[-1] = (spans[-1][0], max(spans[-1][1], ep + 300))
+                        else:
+                            spans.append((ep, ep + 300))
+                    count_sql = (
+                        sql.replace(
+                            "AND event_timestamp < {window_end:DateTime64(3)}",
+                            f"AND event_timestamp < {{window_end:DateTime64(3)}} AND {_pk_range_or_expr(spans)}",
+                            1,
+                        )
+                        if len(spans) <= 64
+                        else sql
+                    )
+                    raw_rows = trace.run(definition.id, lambda: _exec(count_sql, query_params), source=source)
+                except Exception as exc:
+                    return [_error_card(definition, _failure_message(exc))]
+                return _finish(raw_rows)
+
+            return _QueryUnit(
+                key=definition.id,
+                sql=sql,
+                query_params=query_params,
+                source=source,
+                finish=_finish,
+                on_error=lambda exc: [_error_card(definition, _failure_message(exc))],
+                run_fn=_run_ddos,
+            )
+
+        if definition.id == "crawler_disparity" and not (shape and span):
+            cand_sql = rewrite_materialized_cf(
+                _apply_filter(
+                    crawler_disparity_candidates_sql(
+                        window_hours=window_hours,
+                        window_start=window_start,
+                        window_end=now,
+                        weight_counts=(not unsampled_real_ch),
+                        constant_sample_weight=unsampled_real_ch,
+                        row_sample_stride=row_sample_stride,
+                        row_sample_exact=is_row_sample_exact,
+                        table=table,
+                    )
+                ),
+                query_params,
+                use_cf=use_cf,
+                table=table,
+            )
+            site_total_sql = rewrite_materialized_cf(
+                _apply_filter(
+                    crawler_disparity_site_total_sql(
+                        window_hours=window_hours,
+                        window_start=window_start,
+                        window_end=now,
+                        row_sample_stride=row_sample_stride,
+                        row_sample_exact=is_row_sample_exact,
+                        table=table,
+                    )
+                ),
+                query_params,
+                use_cf=use_cf,
+                table=table,
+            )
+
+            def _arr_sql(values: list[str], prefix: str, out_params: dict[str, Any]) -> str:
+                return _candidate_in_clause("__ARR__", values, prefix, out_params).removeprefix("__ARR__ IN ")
 
             def _run_crawler() -> list[tuple[str, dict[str, Any]]]:
                 try:
-                    raw_rows = trace.run(definition.id, lambda: _exec(sql, query_params), source=source)
+                    cand_rows = trace.run(
+                        "crawler_disparity_candidates",
+                        lambda: _exec(cand_sql, query_params),
+                        source="fact",
+                    )
+                    cand_stems = sorted({str(r.get("bot_stem") or "") for r in cand_rows if r.get("bot_stem")})
+                    if not cand_stems:
+                        return _finish([])
+                    bot_params: dict[str, Any] = {}
+                    bot_in_sql = _candidate_in_clause("bot_stem", cand_stems, "cand_bot", bot_params)
+                    bots_merged = {**query_params, **bot_params}
+                    bots_sql = rewrite_materialized_cf(
+                        _apply_filter(
+                            crawler_disparity_bots_sql(
+                                bot_in_sql,
+                                baseline_hours=baseline_hours,
+                                window_hours=window_hours,
+                                baseline_start=baseline_start,
+                                window_start=window_start,
+                                window_end=now,
+                                weight_counts=(not unsampled_real_ch),
+                                constant_sample_weight=unsampled_real_ch,
+                                row_sample_stride=row_sample_stride,
+                                row_sample_exact=is_row_sample_exact,
+                                table=table,
+                            )
+                        ),
+                        bots_merged,
+                        use_cf=use_cf,
+                        table=table,
+                    )
+                    bot_rows = trace.run(
+                        "crawler_disparity_bots",
+                        lambda: _exec(bots_sql, bots_merged),
+                        source="fact",
+                    )
+                    if not bot_rows:
+                        return _finish([])
+                    ordered_bots = [str(r.get("bot_stem") or "") for r in bot_rows]
+                    ordered_cons = [re.sub(r"[aeiou]", "", s) for s in ordered_bots]
+                    ordered_doms = [str(r.get("ua_dom") or "") for r in bot_rows]
+                    doms_non_empty = sorted({d for d in ordered_doms if d})
+                    cons_ge3 = sorted({c for c in ordered_cons if len(c) >= 3})
+                    bots_ge3 = sorted({s for s in ordered_bots if len(s) >= 3})
+                    ref_params: dict[str, Any] = {}
+                    refs_sql = rewrite_materialized_cf(
+                        _apply_filter(
+                            crawler_disparity_referrals_sql(
+                                cand_bots_arr=_arr_sql(ordered_bots, "cand_ref_bot", ref_params),
+                                cand_cons_arr=_arr_sql(ordered_cons, "cand_ref_cons", ref_params),
+                                cand_doms_arr=_arr_sql(ordered_doms, "cand_ref_dom", ref_params),
+                                cand_doms_non_empty_arr=(
+                                    _arr_sql(doms_non_empty, "cand_ref_dom_ne", ref_params) if doms_non_empty else None
+                                ),
+                                cand_cons_ge3_arr=(
+                                    _arr_sql(cons_ge3, "cand_ref_cons3", ref_params) if cons_ge3 else None
+                                ),
+                                cand_bots_ge3_arr=(
+                                    _arr_sql(bots_ge3, "cand_ref_bot3", ref_params) if bots_ge3 else None
+                                ),
+                                baseline_hours=baseline_hours,
+                                window_hours=window_hours,
+                                baseline_start=baseline_start,
+                                window_start=window_start,
+                                window_end=now,
+                                row_sample_stride=row_sample_stride,
+                                row_sample_exact=is_row_sample_exact,
+                                table=table,
+                            )
+                        ),
+                        {**query_params, **ref_params},
+                        use_cf=use_cf,
+                        table=table,
+                    )
+                    ref_rows = trace.run(
+                        "crawler_disparity_referrals",
+                        lambda: _exec(refs_sql, {**query_params, **ref_params}),
+                        source="fact",
+                    )
+                    ref_by_bot = {
+                        str(r.get("bot_stem") or ""): (
+                            int(r.get("w_referrals") or 0),
+                            int(r.get("b_referrals") or 0),
+                        )
+                        for r in ref_rows
+                    }
+                    raw_rows: list[dict[str, Any]] = []
+                    for bot_row in bot_rows:
+                        stem = str(bot_row.get("bot_stem") or "")
+                        w_crawls = float(bot_row.get("w_crawls") or 0)
+                        if w_crawls < 50:
+                            continue
+                        b_crawls = float(bot_row.get("b_crawls") or 0)
+                        w_bytes = float(bot_row.get("w_bytes") or 0)
+                        b_bytes = float(bot_row.get("b_bytes") or 0)
+                        w_refs, b_refs = ref_by_bot.get(stem, (0, 0))
+                        crawls_per_ref = w_crawls / max(w_refs, 1)
+                        bytes_per_ref = w_bytes / max(w_refs, 1)
+                        if w_refs == 0 or crawls_per_ref >= 100.0 or bytes_per_ref >= 1048576.0:
+                            raw_rows.append(
+                                {
+                                    "label": bot_row.get("raw_tok") or "",
+                                    "w_crawls": w_crawls,
+                                    "w_referrals": w_refs,
+                                    "w_bytes": w_bytes,
+                                    "crawls_per_referral": crawls_per_ref,
+                                    "baseline_crawls_per_referral": b_crawls / max(b_refs, 1),
+                                    "bytes_per_referral": bytes_per_ref,
+                                    "baseline_bytes_per_referral": b_bytes / max(b_refs, 1),
+                                    "bandwidth_share_pct": 0.0,
+                                }
+                            )
+                    raw_rows.sort(
+                        key=lambda r: (float(r["crawls_per_referral"]), float(r["w_bytes"])),
+                        reverse=True,
+                    )
+                    raw_rows = raw_rows[:10]
                     if raw_rows:
                         total_rows = trace.run(
                             "crawler_disparity_site_totals",
