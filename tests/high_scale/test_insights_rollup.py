@@ -1786,6 +1786,11 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
     assert "bucket_start >= toDateTime(1000, 'UTC') AND bucket_start < toDateTime(4600, 'UTC')" in multi_span_sql
     assert f"FROM {ROLLUP_BASE_TABLE} WHERE " in coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_BASE_TABLE)
     assert f"FROM {ROLLUP_TABLE} WHERE " in coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_TABLE)
+    scoped_sql = coverage_sql_for_spans([(1000, 4600), (8200, 11800)], table=ROLLUP_TABLE, scoped_effective=True)
+    assert "WITH latest_markers AS (" in scoped_sql
+    assert "FROM request_insight_hourly_v2_repair_marker FINAL WHERE service_id={service_id:String}" in scoped_sql
+    assert "FROM request_insight_hourly_v2_repair FINAL WHERE " in scoped_sql
+    assert scoped_sql.count("toDateTime(1000, 'UTC')") == 3
     with pytest.raises(ValueError, match="Unsupported rollup coverage table"):
         coverage_sql_for_spans([(1000, 4600)], table="request_facts")
 
@@ -1865,7 +1870,13 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
             "max_span": w_start,
         }
         cov_sql_seen = next(q for q, _ in calls if "/* insight:rollup_coverage */" in q)
-        assert f"FROM {expected_table} WHERE " in cov_sql_seen
+        if mode == "has_marker":
+            assert "WITH latest_markers AS (" in cov_sql_seen
+            assert "FROM request_insight_hourly_v2_repair FINAL WHERE " in cov_sql_seen
+            assert "FROM request_insight_hourly_v2_repair_marker FINAL WHERE " in cov_sql_seen
+            assert f"FROM {ROLLUP_BASE_TABLE} WHERE " in cov_sql_seen
+        else:
+            assert f"FROM {expected_table} WHERE " in cov_sql_seen
         err_params = next(p for q, p in calls if "/* insight:error_spikes */" in q)
         assert (err_params["rollup_start"], err_params["rollup_end"]) == (b_start, w_start)
 
@@ -2073,15 +2084,21 @@ repaired_calls = _eval_with_chdb(
     eval_end=end,
 )
 repaired_cov_sql = next(q for q, _ in repaired_calls if "/* insight:rollup_coverage */" in q)
-assert f"FROM {ROLLUP_TABLE} WHERE " in repaired_cov_sql
+assert "WITH latest_markers AS (" in repaired_cov_sql
+assert "FROM request_insight_hourly_v2_repair FINAL WHERE " in repaired_cov_sql
+assert "FROM request_insight_hourly_v2_repair_marker FINAL WHERE " in repaired_cov_sql
 repaired_err_params = next(p for q, p in repaired_calls if "/* insight:error_spikes */" in q)
 assert (repaired_err_params["rollup_start"], repaired_err_params["rollup_end"]) == (b_start, w_start)
 
-# Direct _effective parity across analyzer 0 and 1 sees repaired count 7 at 11:00 (not base 5 or stale 99).
+# Direct _effective and scoped parity across analyzer 0 and 1 sees repaired count 7 at 11:00 (not base 5 or stale 99).
 for analyzer in (0, 1):
     base_rows = _sorted_cov(_query_rows(coverage_sql_for_spans(spans, table=ROLLUP_BASE_TABLE), cov_params, analyzer))
     eff_rows = _sorted_cov(_query_rows(coverage_sql_for_spans(spans, table=ROLLUP_TABLE), cov_params, analyzer))
+    scoped_rows = _sorted_cov(
+        _query_rows(coverage_sql_for_spans(spans, table=ROLLUP_TABLE, scoped_effective=True), cov_params, analyzer)
+    )
     assert base_rows != eff_rows
+    assert scoped_rows == eff_rows
     h10_rows = [r for r in eff_rows if r[1] == h10]
     h11_rows = [r for r in eff_rows if r[1] == h11]
     assert len(h10_rows) == len(ROLLUP_SHAPES) and all(r[2] == 5 for r in h10_rows)
