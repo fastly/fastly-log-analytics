@@ -64,6 +64,21 @@ import {
   GENERATED_INSIGHT_SUMMARY_CONTRACT,
   type GeneratedInsightSummaryRequirement,
 } from "../generated/catalogMeta.generated";
+import { createSharedRequests } from "./shared-request";
+
+const sharedFetchRawIntervalsByClient = new WeakMap<
+  object,
+  ReturnType<typeof createSharedRequests<ManifestFile[] | null>>
+>();
+
+function getSharedFetchRawInterval(fetchJson: object) {
+  let shared = sharedFetchRawIntervalsByClient.get(fetchJson);
+  if (!shared) {
+    shared = createSharedRequests<ManifestFile[] | null>();
+    sharedFetchRawIntervalsByClient.set(fetchJson, shared);
+  }
+  return shared;
+}
 
 /**
  * How an /insights response whose baseline came from v3 summaries differs from
@@ -633,7 +648,7 @@ function bundleIntervals(bundles: readonly ManifestFile[]): TimeInterval[] {
 }
 
 async function fetchUncoveredRawFiles(
-  source: Pick<Parameters<typeof queryRollup>[0], "fetchJson">,
+  source: Pick<Parameters<typeof queryRollup>[0], "fetchJson"> & { cacheScope?: string },
   uncoveredIntervals: readonly TimeInterval[],
   signal?: AbortSignal,
   coveredIntervals?: readonly TimeInterval[],
@@ -646,19 +661,27 @@ async function fetchUncoveredRawFiles(
     coveredIntervals,
   );
   if (!uncoveredGroups.length) return [];
-  const fetchRawInterval = async (startMs: number, endMs: number): Promise<ManifestFile[] | null> => {
-    try {
-      const raw = await fetchManifest(
-        source.fetchJson,
-        isoFloor(startMs),
-        isoCeil(endMs),
-        signal,
-      );
-      return raw.complete ? raw.files : null;
-    } catch (error) {
-      if (error instanceof IncompleteManifestError) return null;
-      throw error;
-    }
+  const sharedFetchRawInterval = getSharedFetchRawInterval(source.fetchJson);
+  const scope = source.cacheScope ?? "";
+  const fetchRawInterval = (startMs: number, endMs: number): Promise<ManifestFile[] | null> => {
+    return sharedFetchRawInterval(
+      `${scope}|${isoFloor(startMs)}|${isoCeil(endMs)}`,
+      async (sharedSignal) => {
+        try {
+          const raw = await fetchManifest(
+            source.fetchJson,
+            isoFloor(startMs),
+            isoCeil(endMs),
+            sharedSignal,
+          );
+          return raw.complete ? raw.files : null;
+        } catch (error) {
+          if (error instanceof IncompleteManifestError) return null;
+          throw error;
+        }
+      },
+      { signal },
+    );
   };
   const groupResults = await Promise.all(
     uncoveredGroups.map(async (group) => {

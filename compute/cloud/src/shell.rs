@@ -1549,6 +1549,12 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                                 && value.get("next_cursor").is_none_or(Value::is_null)
                                 && value.get("forks").is_none_or(Value::is_null)
                         });
+                        let is_fork_or_cursor_response = result.as_ref().is_ok_and(|value| {
+                            value["complete"].is_boolean()
+                                && (wanted("cursor").is_some()
+                                    || value.get("forks").is_some_and(Value::is_array))
+                        });
+
                         let first_page_complete = unforked_complete
                             && wanted("cursor").is_none()
                             && wanted("since_generation").is_none()
@@ -1563,16 +1569,19 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         // Browser-only: bundle/compaction commits only purge local Core Cache,
                         // not the front CDN edge, so never emit Surrogate-Control/Surrogate-Key.
                         // `dataset=request` always sends `fork=1`, so allow it when the response
-                        // is a single complete un-forked page.
-                        let private_browser_cache = first_page_complete
-                            && ((matches!(dataset.as_str(), "rum" | "cmcd_summary")
+                        // is a single complete un-forked page or a valid fork/cursor snapshot.
+                        let private_browser_cache = wanted("since_generation").is_none()
+                            && !is_fresh_query(request)
+                            && ((first_page_complete
+                                && matches!(dataset.as_str(), "rum" | "cmcd_summary")
                                 && wanted("fork").is_none()
                                 && matches!(
                                     view.as_deref(),
                                     None | Some("raw") | Some("summary")
                                 ))
                                 || (dataset == "request"
-                                    && matches!(view.as_deref(), Some("raw") | Some("summary"))));
+                                    && matches!(view.as_deref(), Some("raw") | Some("summary"))
+                                    && (first_page_complete || is_fork_or_cursor_response)));
                         let mut response = api_json(result);
                         if let Some(kind) = ops_cache_kind {
                             response = response
@@ -6872,9 +6881,45 @@ mod tests {
             );
         }
 
+        let multi_day_fork = fos_shell.handle(&bootstrap_request(
+            "/api/files?dataset=request&view=raw&from=2026-10-20T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
+            Some(&cookie_hdr),
+        ));
+        assert_eq!(multi_day_fork.status, 200);
+        assert_eq!(
+            multi_day_fork
+                .headers
+                .get("cache-control")
+                .map(String::as_str),
+            Some("private, max-age=30")
+        );
+        assert!(!multi_day_fork.headers.contains_key("surrogate-control"));
+        let fork_body: Value = serde_json::from_slice(&multi_day_fork.body).unwrap();
+        if let Some(cursor) = fork_body["forks"]
+            .as_array()
+            .and_then(|forks| forks.first())
+            .and_then(|f| f["cursor"].as_str().or_else(|| f.as_str()))
+        {
+            let encoded =
+                percent_encoding::utf8_percent_encode(cursor, percent_encoding::NON_ALPHANUMERIC);
+            let child = fos_shell.handle(&bootstrap_request(
+                &format!(
+                    "/api/files?dataset=request&view=raw&from=2026-10-20T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1&cursor={encoded}"
+                ),
+                Some(&cookie_hdr),
+            ));
+            assert_eq!(child.status, 200);
+            assert_eq!(
+                child.headers.get("cache-control").map(String::as_str),
+                Some("private, max-age=30")
+            );
+            assert!(!child.headers.contains_key("surrogate-control"));
+        }
+
         for uncached_files in [
             "/api/files?dataset=request&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?dataset=request&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",
+            "/api/files?dataset=request&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&since_generation=1",
             "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1&fresh=1",
             "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",
             "/api/files?dataset=rum&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",
@@ -7018,7 +7063,7 @@ mod tests {
             .is_some_and(|f| !f.is_empty()));
         assert_eq!(
             forked_resp.headers.get("cache-control").map(String::as_str),
-            Some("private, no-store")
+            Some("private, max-age=30")
         );
         assert!(!forked_resp.headers.contains_key("surrogate-control"));
         assert!(!forked_resp.headers.contains_key("surrogate-key"));
@@ -7085,8 +7130,10 @@ mod tests {
         assert!(cursor_body["next_cursor"].is_null());
         assert_eq!(
             cursor_resp.headers.get("cache-control").map(String::as_str),
-            Some("private, no-store")
+            Some("private, max-age=30")
         );
+        assert!(!cursor_resp.headers.contains_key("surrogate-control"));
+        assert!(!cursor_resp.headers.contains_key("surrogate-key"));
     }
 
     #[test]

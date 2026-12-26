@@ -6050,3 +6050,29 @@ describe("fastly_error_spike summary rollup", () => {
     }
   });
 });
+
+  it("coalesces concurrent identical dataset=request listing calls to issue only 1 fetch per interval", async () => {
+    let fetchCount = 0;
+    const src = {
+      fetchJson: async (path: string, options?: RequestInit) => {
+        if (path.includes("/api/files") && !path.includes("view=summary")) {
+          fetchCount++;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          return { files: [], complete: true };
+        }
+        return { complete: true, files: [] };
+      },
+      fetchFile: async () => ({ bytes: new ArrayBuffer(0), cached: false }),
+      cacheScope: "test",
+    };
+    const req = {
+      service_id: "s1",
+      start: "2026-12-01T00:00:00Z",
+      end: "2026-12-01T01:00:00Z",
+    };
+    const signal = new AbortController().signal;
+    await Promise.all(
+      Array.from({ length: 5 }).map(() => insightsFromRollup(withSettings(req), [], src, signal))
+    );
+    expect(fetchCount).toBe(2); // 1 for window, 1 for baseline
+  });
