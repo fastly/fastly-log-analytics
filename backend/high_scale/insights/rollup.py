@@ -369,21 +369,32 @@ def coverage_sql_for_spans(
     """Like ``coverage_sql`` but hashes each ``batch_id`` once per hour and prunes to uncached spans."""
     if table not in (ROLLUP_TABLE, ROLLUP_BASE_TABLE):
         raise ValueError(f"Unsupported rollup coverage table: {table!r}")
-    scope = " AND ".join(visible_fact_clauses("request", table=table))
+    scope_clauses = visible_fact_clauses("request", table=table)
+    scope = " AND ".join(scope_clauses)
+    non_pk_scope = " AND ".join(c for c in scope_clauses if c != "service_id={service_id:String}")
     span_clause = (
         f" AND {pk_range_or_expr(list(hour_spans), column='bucket_start')}"
         if hour_spans and len(hour_spans) > 1
         else ""
     )
+    shapes_sql = ", ".join(f"'{shape}'" for shape in ROLLUP_SHAPES)
+    pk_prewhere = (
+        f"service_id={{service_id:String}} AND shape IN ({shapes_sql}) "
+        "AND bucket_start >= {coverage_start:DateTime64(3)} "
+        f"AND bucket_start < {{coverage_end:DateTime64(3)}}{span_clause}"
+    )
     if scoped_effective and table == ROLLUP_TABLE:
-        base_scope = " AND ".join(visible_fact_clauses("request", table=ROLLUP_BASE_TABLE))
-        # Aggregate repair_marker without FINAL (PK + version only) while keeping FINAL on
-        # repair so duplicate inserts at the same generation cannot double-count.
+        base_scope_clauses = visible_fact_clauses("request", table=ROLLUP_BASE_TABLE)
+        base_non_pk_scope = " AND ".join(c for c in base_scope_clauses if c != "service_id={service_id:String}")
+        # Aggregate repair_marker without FINAL (PK + version only) and join it once against
+        # base UNION ALL repair FINAL so duplicate inserts at the same generation cannot double-count.
+        # has_marker distinguishes a real generation-0 marker from an unmatched LEFT JOIN row.
         return (
             "/* insight:rollup_coverage */ WITH latest_markers AS ("
-            "SELECT service_id, bucket_start, batch_id, max(repair_generation) AS repair_generation "
+            "SELECT service_id, bucket_start, batch_id, max(repair_generation) AS repair_generation, "
+            "toUInt8(1) AS has_marker "
             f"FROM {ROLLUP_REPAIR_MARKER_TABLE} "
-            "WHERE service_id={service_id:String} "
+            "PREWHERE service_id={service_id:String} "
             "AND bucket_start >= {coverage_start:DateTime64(3)} "
             f"AND bucket_start < {{coverage_end:DateTime64(3)}}{span_clause} "
             "GROUP BY service_id, bucket_start, batch_id"
@@ -391,30 +402,36 @@ def coverage_sql_for_spans(
             "sum(batch_rows) AS covered_rows, sum(cityHash64(batch_id) * batch_rows) AS batch_checksum "
             "FROM (SELECT shape, toUInt32(toUnixTimestamp(bucket_start)) AS hour, batch_id, "
             "sum(row_count) AS batch_rows FROM ("
-            "SELECT shape, bucket_start, batch_id, row_count FROM ("
-            "SELECT service_id, shape, bucket_start, batch_id, row_count "
-            f"FROM {ROLLUP_BASE_TABLE} WHERE {base_scope} "
-            "AND bucket_start >= {coverage_start:DateTime64(3)} "
-            f"AND bucket_start < {{coverage_end:DateTime64(3)}}{span_clause}"
-            ") AS b WHERE (b.service_id, b.bucket_start, b.batch_id) NOT IN ("
-            "SELECT service_id, bucket_start, batch_id FROM latest_markers) "
+            "SELECT u.shape AS shape, u.bucket_start AS bucket_start, u.batch_id AS batch_id, "
+            "u.row_count AS row_count FROM ("
+            "SELECT service_id, bucket_start, batch_id, toUInt64(0) AS repair_generation, "
+            "toUInt8(0) AS is_repair, shape, row_count "
+            f"FROM {ROLLUP_BASE_TABLE} PREWHERE {pk_prewhere} WHERE {base_non_pk_scope} "
             "UNION ALL "
-            "SELECT r.shape, r.bucket_start, r.batch_id, r.row_count FROM ("
-            "SELECT service_id, bucket_start, batch_id, repair_generation, shape, row_count "
-            f"FROM {ROLLUP_REPAIR_TABLE} FINAL WHERE {scope} "
-            "AND bucket_start >= {coverage_start:DateTime64(3)} "
-            f"AND bucket_start < {{coverage_end:DateTime64(3)}}{span_clause}"
-            ") AS r INNER JOIN latest_markers AS m "
-            "ON r.service_id = m.service_id AND r.bucket_start = m.bucket_start "
-            "AND r.batch_id = m.batch_id AND r.repair_generation = m.repair_generation"
+            "SELECT service_id, bucket_start, batch_id, repair_generation, "
+            "toUInt8(1) AS is_repair, shape, row_count "
+            f"FROM {ROLLUP_REPAIR_TABLE} FINAL PREWHERE {pk_prewhere} WHERE {non_pk_scope}"
+            ") AS u LEFT JOIN latest_markers AS m "
+            "ON u.service_id = m.service_id AND u.bucket_start = m.bucket_start AND u.batch_id = m.batch_id "
+            "WHERE (u.is_repair = 0 AND ifNull(m.has_marker, 0) = 0) "
+            "OR (u.is_repair = 1 AND m.has_marker = 1 AND u.repair_generation = m.repair_generation)"
             ") GROUP BY shape, hour, batch_id) GROUP BY shape, hour"
+        )
+    if table == ROLLUP_BASE_TABLE:
+        return (
+            "/* insight:rollup_coverage */ SELECT shape, hour, "
+            "sum(batch_rows) AS covered_rows, sum(cityHash64(batch_id) * batch_rows) AS batch_checksum "
+            "FROM (SELECT shape, toUInt32(toUnixTimestamp(bucket_start)) AS hour, batch_id, "
+            "sum(row_count) AS batch_rows "
+            f"FROM {table} PREWHERE {pk_prewhere} WHERE {non_pk_scope} "
+            "GROUP BY shape, hour, batch_id) GROUP BY shape, hour"
         )
     return (
         "/* insight:rollup_coverage */ SELECT shape, hour, "
         "sum(batch_rows) AS covered_rows, sum(cityHash64(batch_id) * batch_rows) AS batch_checksum "
         "FROM (SELECT shape, toUInt32(toUnixTimestamp(bucket_start)) AS hour, batch_id, "
         "sum(row_count) AS batch_rows "
-        f"FROM {table} WHERE {scope} "
+        f"FROM {table} WHERE {scope} AND shape IN ({shapes_sql}) "
         "AND bucket_start >= {coverage_start:DateTime64(3)} AND bucket_start < {coverage_end:DateTime64(3)}"
         f"{span_clause} GROUP BY shape, hour, batch_id) GROUP BY shape, hour"
     )

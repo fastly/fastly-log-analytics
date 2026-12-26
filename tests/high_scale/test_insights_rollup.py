@@ -1779,25 +1779,40 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
         "AND bucket_start >= {min_span:DateTime64(3)} "
         "AND bucket_start < {max_span:DateTime64(3)} LIMIT 1" in marker_sql
     )
+    shapes_sql = ", ".join(f"'{shape}'" for shape in ROLLUP_SHAPES)
+    expected_pk_prewhere = (
+        f"PREWHERE service_id={{service_id:String}} AND shape IN ({shapes_sql}) "
+        "AND bucket_start >= {coverage_start:DateTime64(3)} "
+        "AND bucket_start < {coverage_end:DateTime64(3)}"
+    )
     single_span_sql = coverage_sql_for_spans([(1000, 4600)])
     assert f"FROM {ROLLUP_TABLE} WHERE " in single_span_sql
+    assert f"AND shape IN ({shapes_sql}) " in single_span_sql
+    assert "PREWHERE " not in single_span_sql
     assert "toDateTime(" not in single_span_sql
     multi_span_sql = coverage_sql_for_spans([(1000, 4600), (8200, 11800)])
     assert "bucket_start >= toDateTime(1000, 'UTC') AND bucket_start < toDateTime(4600, 'UTC')" in multi_span_sql
-    assert f"FROM {ROLLUP_BASE_TABLE} WHERE " in coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_BASE_TABLE)
+    base_single_sql = coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_BASE_TABLE)
+    assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere} WHERE " in base_single_sql
     assert f"FROM {ROLLUP_TABLE} WHERE " in coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_TABLE)
     scoped_sql = coverage_sql_for_spans([(1000, 4600), (8200, 11800)], table=ROLLUP_TABLE, scoped_effective=True)
     assert "WITH latest_markers AS (" in scoped_sql
+    assert scoped_sql.count("latest_markers") == 2
+    assert "NOT IN" not in scoped_sql
+    assert "INNER JOIN" not in scoped_sql
+    assert "LEFT JOIN latest_markers AS m" in scoped_sql
     assert "FROM request_insight_hourly_v2_repair_marker FINAL" not in scoped_sql
     assert (
-        "SELECT service_id, bucket_start, batch_id, max(repair_generation) AS repair_generation "
-        "FROM request_insight_hourly_v2_repair_marker WHERE service_id={service_id:String}" in scoped_sql
+        "SELECT service_id, bucket_start, batch_id, max(repair_generation) AS repair_generation, "
+        "toUInt8(1) AS has_marker "
+        "FROM request_insight_hourly_v2_repair_marker PREWHERE service_id={service_id:String}" in scoped_sql
     )
     assert "GROUP BY service_id, bucket_start, batch_id" in scoped_sql
-    assert "FROM request_insight_hourly_v2_repair FINAL WHERE " in scoped_sql
+    assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere}" in scoped_sql
+    assert f"FROM request_insight_hourly_v2_repair FINAL {expected_pk_prewhere}" in scoped_sql
     assert (
-        "AND (service_id, bucket_start, batch_id) IN ("
-        "SELECT service_id, bucket_start, batch_id FROM latest_markers)" not in scoped_sql
+        "WHERE (u.is_repair = 0 AND ifNull(m.has_marker, 0) = 0) "
+        "OR (u.is_repair = 1 AND m.has_marker = 1 AND u.repair_generation = m.repair_generation)" in scoped_sql
     )
     assert scoped_sql.count("toDateTime(1000, 'UTC')") == 3
     with pytest.raises(ValueError, match="Unsupported rollup coverage table"):
@@ -1881,17 +1896,18 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
         cov_sql_seen = next(q for q, _ in calls if "/* insight:rollup_coverage */" in q)
         if mode == "has_marker":
             assert "WITH latest_markers AS (" in cov_sql_seen
-            assert "FROM request_insight_hourly_v2_repair FINAL WHERE " in cov_sql_seen
+            assert cov_sql_seen.count("latest_markers") == 2
+            assert "LEFT JOIN latest_markers AS m" in cov_sql_seen
+            assert f"FROM request_insight_hourly_v2_repair FINAL {expected_pk_prewhere}" in cov_sql_seen
             assert "FROM request_insight_hourly_v2_repair_marker FINAL" not in cov_sql_seen
             assert "max(repair_generation) AS repair_generation" in cov_sql_seen
             assert "GROUP BY service_id, bucket_start, batch_id" in cov_sql_seen
-            assert (
-                "AND (service_id, bucket_start, batch_id) IN ("
-                "SELECT service_id, bucket_start, batch_id FROM latest_markers)" not in cov_sql_seen
-            )
-            assert f"FROM {ROLLUP_BASE_TABLE} WHERE " in cov_sql_seen
+            assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere}" in cov_sql_seen
+        elif expected_table == ROLLUP_BASE_TABLE:
+            assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere} WHERE " in cov_sql_seen
         else:
             assert f"FROM {expected_table} WHERE " in cov_sql_seen
+            assert f"AND shape IN ({shapes_sql}) " in cov_sql_seen
         err_params = next(p for q, p in calls if "/* insight:error_spikes */" in q)
         assert (err_params["rollup_start"], err_params["rollup_end"]) == (b_start, w_start)
 
@@ -1960,8 +1976,11 @@ def _bind(sql: str, params: dict) -> str:
     return bound
 
 
-def _query_rows(sql: str, params: dict, analyzer: int = 1) -> list[dict]:
-    res = session.query(f"{_bind(sql, params)} SETTINGS enable_analyzer = {analyzer}", "JSONEachRow")
+def _query_rows(sql: str, params: dict, analyzer: int = 1, *, join_use_nulls: int = 0) -> list[dict]:
+    res = session.query(
+        f"{_bind(sql, params)} SETTINGS enable_analyzer = {analyzer}, join_use_nulls = {join_use_nulls}",
+        "JSONEachRow",
+    )
     return [json.loads(line) for line in str(res).splitlines() if line.strip()]
 
 
@@ -2072,7 +2091,7 @@ clean_calls = _eval_with_chdb(
 clean_marker_sql = next(q for q, _ in clean_calls if "/* insight:rollup_repair_markers */" in q)
 assert "FINAL" not in clean_marker_sql
 clean_cov_sql = next(q for q, _ in clean_calls if "/* insight:rollup_coverage */" in q)
-assert f"FROM {ROLLUP_BASE_TABLE} WHERE " in clean_cov_sql
+assert f"FROM {ROLLUP_BASE_TABLE} PREWHERE service_id={{service_id:String}} AND shape IN (" in clean_cov_sql
 clean_err_params = next(p for q, p in clean_calls if "/* insight:error_spikes */" in q)
 assert (clean_err_params["rollup_start"], clean_err_params["rollup_end"]) == (b_start, w_start)
 
@@ -2102,14 +2121,12 @@ repaired_calls = _eval_with_chdb(
 )
 repaired_cov_sql = next(q for q, _ in repaired_calls if "/* insight:rollup_coverage */" in q)
 assert "WITH latest_markers AS (" in repaired_cov_sql
-assert "FROM request_insight_hourly_v2_repair FINAL WHERE " in repaired_cov_sql
+assert repaired_cov_sql.count("latest_markers") == 2
+assert "LEFT JOIN latest_markers AS m" in repaired_cov_sql
+assert "FROM request_insight_hourly_v2_repair FINAL PREWHERE service_id={service_id:String} AND shape IN (" in repaired_cov_sql
 assert "FROM request_insight_hourly_v2_repair_marker FINAL" not in repaired_cov_sql
 assert "max(repair_generation) AS repair_generation" in repaired_cov_sql
 assert "GROUP BY service_id, bucket_start, batch_id" in repaired_cov_sql
-assert (
-    "AND (service_id, bucket_start, batch_id) IN ("
-    "SELECT service_id, bucket_start, batch_id FROM latest_markers)" not in repaired_cov_sql
-)
 repaired_err_params = next(p for q, p in repaired_calls if "/* insight:error_spikes */" in q)
 assert (repaired_err_params["rollup_start"], repaired_err_params["rollup_end"]) == (b_start, w_start)
 
@@ -2136,9 +2153,58 @@ h10_calls = _eval_with_chdb(
     eval_end=w_start,
 )
 h10_cov_sql = next(q for q, _ in h10_calls if "/* insight:rollup_coverage */" in q)
-assert f"FROM {ROLLUP_BASE_TABLE} WHERE " in h10_cov_sql
+assert f"FROM {ROLLUP_BASE_TABLE} PREWHERE service_id={{service_id:String}} AND shape IN (" in h10_cov_sql
 h10_err_params = next(p for q, p in h10_calls if "/* insight:error_spikes */" in q)
 assert (h10_err_params["rollup_start"], h10_err_params["rollup_end"]) == (b_start, datetime(2026, 11, 25, 11, 0, tzinfo=UTC))
+
+# (c) Verify unknown shape exclusion, orphan repair exclusion, generation-0 marker handling,
+# and join_use_nulls=1 parity across analyzer 0 and 1.
+b_gen0 = "00000000-0000-0000-0000-000000000404"
+b_orphan = "00000000-0000-0000-0000-000000000405"
+for bid in (b_gen0, b_orphan):
+    session.query(
+        "INSERT INTO high_scale_batch_publications "
+        "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, quorum_acked, publication_state, manifest_version) "
+        f"VALUES ('{bid}', 'svc-cov', 'request', 1, 'd', 4, 4, 1, 'visible', 2)"
+    )
+session.query(
+    "INSERT INTO request_insight_hourly_v2 "
+    "(service_id, bucket_start, shape, batch_id, publication_state, url, country, request_count, row_count) VALUES "
+    f"('svc-cov', '2026-11-25 10:00:00', 'legacy_unused_shape', '{b_ok}', 'visible', '/', 'US', 99.0, 99), "
+    f"('svc-cov', '2026-11-25 11:00:00', 'url_status', '{b_gen0}', 'visible', '/', 'US', 3.0, 3), "
+    f"('svc-cov', '2026-11-25 11:00:00', 'url_status', '{b_orphan}', 'visible', '/', 'US', 2.0, 2)"
+)
+session.query(
+    "INSERT INTO request_insight_hourly_v2_repair "
+    "(service_id, bucket_start, shape, batch_id, publication_state, url, country, request_count, row_count, repair_generation, source_checksum) VALUES "
+    f"('svc-cov', '2026-11-25 11:00:00', 'url_status', '{b_gen0}', 'visible', '/', 'US', 4.0, 4, 0, 'g0'), "
+    f"('svc-cov', '2026-11-25 11:00:00', 'url_status', '{b_gen0}', 'visible', '/', 'US', 4.0, 4, 0, 'g0'), "
+    f"('svc-cov', '2026-11-25 11:00:00', 'url_status', '{b_orphan}', 'visible', '/', 'US', 88.0, 88, 1, 'orph')"
+)
+session.query(
+    "INSERT INTO request_insight_hourly_v2_repair_marker "
+    "(service_id, bucket_start, batch_id, repair_generation, source_checksum) VALUES "
+    f"('svc-cov', '2026-11-25 11:00:00', '{b_gen0}', 0, 'g0')"
+)
+for analyzer in (0, 1):
+    for nulls in (0, 1):
+        eff_c = _sorted_cov(
+            _query_rows(coverage_sql_for_spans(spans, table=ROLLUP_TABLE), cov_params, analyzer, join_use_nulls=nulls)
+        )
+        scoped_c = _sorted_cov(
+            _query_rows(
+                coverage_sql_for_spans(spans, table=ROLLUP_TABLE, scoped_effective=True),
+                cov_params,
+                analyzer,
+                join_use_nulls=nulls,
+            )
+        )
+        assert scoped_c == eff_c, (analyzer, nulls, scoped_c, eff_c)
+        assert all(r[0] in ROLLUP_SHAPES for r in scoped_c)
+        # h11 url_status has b_rep=7 (repaired gen 2 deduped) + b_gen0=4 (repaired gen 0 deduped) + b_orphan=2 (base).
+        h11_url_status = [r for r in scoped_c if r[1] == h11 and r[0] == "url_status"]
+        assert len(h11_url_status) == 1 and h11_url_status[0][2] == 13, h11_url_status
+        assert len([r for r in scoped_c if r[1] == h10]) == len(ROLLUP_SHAPES)
 
 print("CHDB_COVERAGE_REPAIR_FAST_PATH_OK")
 """
