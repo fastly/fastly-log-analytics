@@ -3769,9 +3769,11 @@ def test_r46_hs_insights_queries_shape_and_chdb_parity() -> None:
         window_end=now,
     )
     assert (
-        "if(NOT is_bot_ua AND ip != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0) AS is_ref_ua"
+        "if(NOT is_bot_ua AND ip != '' AND ua != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0) AS is_ref_ua"
         in crawler_sql
     )
+    assert "if(custom_fields['ua'] != '', multiSearchAnyCaseInsensitive(custom_fields['ua'], " in crawler_sql
+    assert ") AS is_bot_ua" in crawler_sql
     assert "toLowCardinality(if(is_bot_ua AND raw_tok != ''," in crawler_sql
     assert "toLowCardinality(if(ua_ref_tok != '', ua_ref_tok," in crawler_sql
     assert "WHERE bot_stem != '' OR ref_stem != ''" in crawler_sql
