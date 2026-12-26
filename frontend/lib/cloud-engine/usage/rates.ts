@@ -4,11 +4,21 @@ export const UNIT_WINDOW_DAYS = 7;
 export function estimateWindow(to = Math.floor(Date.now() / 60_000) * 60_000) {
   return { from: to - UNIT_WINDOW_DAYS * DAY_MS, to };
 }
+export type PricingMode = "progressive" | "flat_after_free" | "flat";
+
+export const DEFAULT_BILLING_ZONE = "MBZ200" as const;
+
+export const BILLING_ZONE_RATES = {
+  MBZ100: 0.08,
+  MBZ200: 0.12,
+  Global: 0.18,
+} as const;
+
 export const FREE_SECRETS = 10;
 
 /**
  * Published Fastly marginal list rates,
- * single-sourced across `summary.ts` and `estimate.ts`.
+ * mirrored from `shared/pricing_manifest.json` (checked by `pricing.test.ts`).
  */
 export const LIST_RATES = {
   storage_rate_per_gb_month: 0.02,

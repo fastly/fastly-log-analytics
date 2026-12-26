@@ -1342,6 +1342,14 @@ def get_ngwaf_workspace_id(service_id: str) -> str | None:
 _USAGE_LOGGING_CONFIG_PATH = SYSTEM_DATA_DIR / "usage_logging.json"
 
 
+# Canonical defaults mirrored from shared/pricing_manifest.json (verified by test_pricing_manifest.py).
+BILLING_ZONE_RATES: dict[str, float] = {
+    "MBZ100": 0.08,
+    "MBZ200": 0.12,
+    "Global": 0.18,
+}
+
+
 class _UsageLoggingConfigModel(BaseModel):
     model_config = ConfigDict(extra="allow")
 

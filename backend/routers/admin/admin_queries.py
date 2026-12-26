@@ -376,7 +376,7 @@ def update_usage_logging_settings(body: UsageLoggingUpdateBody) -> UsageLoggingC
 
     if "billing_zone" in updates and updates["billing_zone"] is not None:
         zone = str(updates["billing_zone"])
-        allowed_zones = ("MBZ100", "MBZ200", "Global")
+        allowed_zones = tuple(svcconfig.BILLING_ZONE_RATES)
         if zone not in allowed_zones:
             raise HTTPException(
                 status_code=400,
@@ -386,8 +386,7 @@ def update_usage_logging_settings(body: UsageLoggingUpdateBody) -> UsageLoggingC
                 },
             )
         if "cdn_egress_rate_per_gb" not in updates:
-            zone_rates = {"MBZ100": 0.08, "MBZ200": 0.12, "Global": 0.18}
-            updates["cdn_egress_rate_per_gb"] = zone_rates[zone]
+            updates["cdn_egress_rate_per_gb"] = svcconfig.BILLING_ZONE_RATES[zone]
 
     current = svcconfig.load_usage_logging_config()
     current.update(updates)
@@ -416,9 +415,10 @@ def usage_log_endpoint(
     from backend.utils.date_utils import parse_date_window
 
     ul_cfg = svcconfig.load_usage_logging_config()
-    rate_a = float(ul_cfg.get("class_a_rate_per_1k", 0.005))
-    rate_b = float(ul_cfg.get("class_b_rate_per_10k", 0.01))
-    rate_cdn = float(ul_cfg.get("cdn_egress_rate_per_gb", 0.12))
+    defaults = svcconfig._USAGE_LOGGING_DEFAULTS
+    rate_a = float(ul_cfg.get("class_a_rate_per_1k", defaults["class_a_rate_per_1k"]))
+    rate_b = float(ul_cfg.get("class_b_rate_per_10k", defaults["class_b_rate_per_10k"]))
+    rate_cdn = float(ul_cfg.get("cdn_egress_rate_per_gb", defaults["cdn_egress_rate_per_gb"]))
 
     start_str, end_str = parse_date_window(start, end)
     service_id = service_id_from_source(source, prefer_name=True)
