@@ -21,10 +21,10 @@ use super::schema::{
     SOURCE_CAPTURE_PROOF, SUMMARY_VERSION, TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS,
 };
 use crate::ingest::arrow::{cell, col};
-use crate::ingest::cache_state::{self, Outcome};
+use crate::ingest::cache_state::{self, CacheState, Outcome};
 use crate::ingest::convert::{self, FastMap};
 use crate::ingest::hist::Hist;
-use crate::ingest::hll::{hash as hll_hash, Hll};
+use crate::ingest::hll::{entry as hll_entry, hash as hll_hash, Hll, HllBuilder};
 use crate::ingest::request_plan;
 use arrow_array::{Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
@@ -291,20 +291,30 @@ fn ref_stems(r: &Rows) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// /fastly-value's cache class of `COALESCE(NULLIF(cache_status, ''), cache, '')` by classified
-/// outcome: `HIT`, `MISS`, `PASS`, `SYNTH` (synthetic) or `ERROR`, '' when empty, else `OTHER`.
-fn cache_class(cache: &str) -> &'static str {
-    if cache_state::trim(cache).is_empty() {
-        return "";
+const CACHE_CLASSES: [&str; 7] = ["", "HIT", "MISS", "PASS", "SYNTH", "ERROR", "OTHER"];
+const PROTO_BUCKETS: [&str; 5] = ["", "HTTP/3", "HTTP/2", "HTTP/1.1", "Other"];
+const BOOL_STATES: [&str; 2] = ["false", "true"];
+
+/// /fastly-value's cache class index into [`CACHE_CLASSES`] of
+/// `COALESCE(NULLIF(cache_status, ''), cache, '')` using a precomputed [`CacheState`].
+#[inline]
+fn cache_class_idx(raw: Option<&str>, state: CacheState) -> u8 {
+    match raw {
+        Some(s) if !cache_state::trim(s).is_empty() => match state.outcome {
+            Outcome::Hit => 1,
+            Outcome::Miss => 2,
+            Outcome::Pass => 3,
+            Outcome::Synthetic => 4,
+            Outcome::Error => 5,
+            Outcome::Other => 6,
+        },
+        _ => 0,
     }
-    match cache_state::classify(Some(cache)).outcome {
-        Outcome::Hit => "HIT",
-        Outcome::Miss => "MISS",
-        Outcome::Pass => "PASS",
-        Outcome::Synthetic => "SYNTH",
-        Outcome::Error => "ERROR",
-        Outcome::Other => "OTHER",
-    }
+}
+
+#[inline]
+fn cache_class_of(raw: Option<&str>, state: CacheState) -> &'static str {
+    CACHE_CLASSES[cache_class_idx(raw, state) as usize]
 }
 
 /// The sample order: FNV-1a 64 of the request id (or of the row's timestamp, URL, IP and
@@ -474,61 +484,161 @@ fn series_row<'b>(out: &mut Out, bucket: i64, field: &str, value: &str, s: &Seri
 type SampleAt = (i64, i64, usize, usize);
 
 #[derive(Default)]
-struct FilteredValueBucket<'a> {
-    by_bucket: FastMap<i64, FastMap<(Cow<'a, str>, &'static str), ValueAgg>>,
+struct CacheValueAgg {
+    requests: i64,
+    bytes: (i64, i64),
+    elapsed: (f64, i64),
+}
+
+impl CacheValueAgg {
+    #[inline]
+    fn add(&mut self, body: Option<f64>, elapsed: Option<f64>) {
+        self.requests += 1;
+        if let Some(b) = body {
+            self.bytes.0 += b as i64;
+            self.bytes.1 += 1;
+        }
+        if let Some(e) = elapsed {
+            self.elapsed.0 += e;
+            self.elapsed.1 += 1;
+        }
+    }
+}
+
+#[derive(Default)]
+struct FilteredDayValue {
+    cache: Vec<(u8, CacheValueAgg)>,
+    shield: [i64; 7],
+    tls: [i64; 2],
+    ipv6: [i64; 2],
+}
+
+#[derive(Default)]
+struct FilteredEntry {
+    agg: FilteredAgg,
+    days: Vec<(i64, FilteredDayValue)>,
+    steps: Vec<(i64, [i64; 5])>,
+}
+
+#[derive(Default)]
+struct FvMeta {
+    counts: FastMap<i64, usize>,
     overflow: bool,
     overflow_reqs: i64,
 }
 
-impl<'a> FilteredValueBucket<'a> {
-    #[allow(clippy::too_many_arguments)]
-    fn add(
-        &mut self,
-        bucket: i64,
-        filter_val: Cow<'a, str>,
-        dim_val: &'static str,
-        cap: usize,
-        body: Option<f64>,
-        elapsed: Option<f64>,
-        with_metrics: bool,
-    ) {
-        let map = self.by_bucket.entry(bucket).or_default();
-        let key = (filter_val, dim_val);
-        if let Some(entry) = map.get_mut(&key) {
-            if with_metrics {
-                entry.add_body(body);
-                if let Some(e) = elapsed {
-                    entry.elapsed.0 += e;
-                    entry.elapsed.1 += 1;
-                }
-            } else {
-                entry.requests += 1;
-            }
-            return;
-        }
-        if map.len() >= cap {
+impl FvMeta {
+    #[inline]
+    fn admit(&mut self, bucket: i64, cap: usize) -> bool {
+        let count = self.counts.entry(bucket).or_default();
+        if *count >= cap {
             self.overflow = true;
             self.overflow_reqs += 1;
-            return;
+            return false;
         }
-        let mut entry = ValueAgg::default();
-        if with_metrics {
-            entry.add_body(body);
-            if let Some(e) = elapsed {
-                entry.elapsed.0 += e;
-                entry.elapsed.1 += 1;
-            }
-        } else {
-            entry.requests += 1;
-        }
-        map.insert(key, entry);
+        *count += 1;
+        true
     }
 }
 
-type FilteredRollupMaps<'a> = [FastMap<Cow<'a, str>, FilteredAgg>; FILTERED_ROLLUP_FIELDS.len()];
+struct FilteredState<'a> {
+    entries: [FastMap<Key<'a>, FilteredEntry>; FILTERED_ROLLUP_FIELDS.len()],
+    fv_meta: [[FvMeta; FILTERED_VALUE_METRICS.len()]; FILTERED_ROLLUP_FIELDS.len()],
+}
 
-type FilteredValueMaps<'a> =
-    [[FilteredValueBucket<'a>; FILTERED_VALUE_METRICS.len()]; FILTERED_ROLLUP_FIELDS.len()];
+impl<'a> Default for FilteredState<'a> {
+    fn default() -> Self {
+        Self {
+            entries: Default::default(),
+            fv_meta: std::array::from_fn(|_| std::array::from_fn(|_| FvMeta::default())),
+        }
+    }
+}
+
+impl FilteredEntry {
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn add_fv(
+        &mut self,
+        day: i64,
+        step: i64,
+        cache_idx: u8,
+        is_shield: bool,
+        proto_idx: u8,
+        tls_idx: Option<u8>,
+        ipv6_idx: Option<u8>,
+        body_opt: Option<f64>,
+        tp_elapsed: Option<f64>,
+        caps: &[usize; FILTERED_VALUE_METRICS.len()],
+        meta: &mut [FvMeta; FILTERED_VALUE_METRICS.len()],
+    ) {
+        if let Some((_, dv)) = self.days.iter_mut().find(|(b, _)| *b == day) {
+            if let Some((_, c)) = dv.cache.iter_mut().find(|(ci, _)| *ci == cache_idx) {
+                c.add(body_opt, tp_elapsed);
+            } else if meta[0].admit(day, caps[0]) {
+                let mut c = CacheValueAgg::default();
+                c.add(body_opt, tp_elapsed);
+                dv.cache.push((cache_idx, c));
+            }
+            if is_shield {
+                let c = &mut dv.shield[cache_idx as usize];
+                if *c > 0 || meta[1].admit(day, caps[1]) {
+                    *c += 1;
+                }
+            }
+            if let Some(ti) = tls_idx {
+                let c = &mut dv.tls[ti as usize];
+                if *c > 0 || meta[3].admit(day, caps[3]) {
+                    *c += 1;
+                }
+            }
+            if let Some(ii) = ipv6_idx {
+                let c = &mut dv.ipv6[ii as usize];
+                if *c > 0 || meta[4].admit(day, caps[4]) {
+                    *c += 1;
+                }
+            }
+        } else {
+            let mut dv = FilteredDayValue::default();
+            let mut any = false;
+            if meta[0].admit(day, caps[0]) {
+                let mut c = CacheValueAgg::default();
+                c.add(body_opt, tp_elapsed);
+                dv.cache.push((cache_idx, c));
+                any = true;
+            }
+            if is_shield && meta[1].admit(day, caps[1]) {
+                dv.shield[cache_idx as usize] = 1;
+                any = true;
+            }
+            if let Some(ti) = tls_idx {
+                if meta[3].admit(day, caps[3]) {
+                    dv.tls[ti as usize] = 1;
+                    any = true;
+                }
+            }
+            if let Some(ii) = ipv6_idx {
+                if meta[4].admit(day, caps[4]) {
+                    dv.ipv6[ii as usize] = 1;
+                    any = true;
+                }
+            }
+            if any {
+                self.days.push((day, dv));
+            }
+        }
+        if let Some((_, counts)) = self.steps.iter_mut().find(|(b, _)| *b == step) {
+            let c = &mut counts[proto_idx as usize];
+            if *c > 0 || meta[2].admit(step, caps[2]) {
+                *c += 1;
+            }
+        } else if meta[2].admit(step, caps[2]) {
+            let mut counts = [0i64; 5];
+            counts[proto_idx as usize] = 1;
+            self.steps.push((step, counts));
+        }
+    }
+}
 
 type NetSeriesCityKey<'a> = (i64, (u8, Option<&'a str>, &'a str));
 
@@ -567,30 +677,30 @@ impl<'a> FilteredNetMaps<'a> {
     }
 }
 
-fn filtered_proto_bucket(raw: Option<&str>) -> &'static str {
+fn filtered_proto_bucket_idx(raw: Option<&str>) -> u8 {
     let trimmed = raw.unwrap_or("").trim();
     if trimmed.is_empty() || trimmed == "-" || trimmed.eq_ignore_ascii_case("null") {
-        return "";
+        return 0;
     }
     if starts_with_ci(trimmed, "HTTP/3")
         || trimmed.eq_ignore_ascii_case("H3")
         || matches!(trimmed, "3" | "3.0")
     {
-        "HTTP/3"
+        1
     } else if trimmed.eq_ignore_ascii_case("HTTP/2")
         || trimmed.eq_ignore_ascii_case("HTTP/2.0")
         || trimmed.eq_ignore_ascii_case("H2")
         || matches!(trimmed, "2" | "2.0")
     {
-        "HTTP/2"
+        2
     } else if trimmed.eq_ignore_ascii_case("HTTP/1.1") || trimmed == "1.1" {
-        "HTTP/1.1"
+        3
     } else {
-        "Other"
+        4
     }
 }
 
-fn filtered_tls_state(col: Option<FieldCol<'_>>, i: usize) -> Option<&'static str> {
+fn filtered_tls_state_idx(col: Option<FieldCol<'_>>, i: usize) -> Option<u8> {
     match col? {
         FieldCol::S(a) => {
             if !a.is_valid(i) {
@@ -598,36 +708,32 @@ fn filtered_tls_state(col: Option<FieldCol<'_>>, i: usize) -> Option<&'static st
             }
             let raw = a.value(i);
             if raw.is_empty() {
-                return Some("false");
+                return Some(0);
             }
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed == "-" || trimmed.eq_ignore_ascii_case("null") {
                 None
             } else {
-                Some("true")
+                Some(1)
             }
         }
-        FieldCol::B(a) => a
-            .is_valid(i)
-            .then(|| if a.value(i) { "true" } else { "false" }),
+        FieldCol::B(a) => a.is_valid(i).then(|| u8::from(a.value(i))),
         _ => None,
     }
 }
 
-fn filtered_bool_state(col: Option<FieldCol<'_>>, i: usize) -> Option<&'static str> {
+fn filtered_bool_state_idx(col: Option<FieldCol<'_>>, i: usize) -> Option<u8> {
     match col? {
-        FieldCol::B(a) => a
-            .is_valid(i)
-            .then(|| if a.value(i) { "true" } else { "false" }),
+        FieldCol::B(a) => a.is_valid(i).then(|| u8::from(a.value(i))),
         FieldCol::S(a) => {
             if !a.is_valid(i) {
                 return None;
             }
             let trimmed = a.value(i).trim();
             if trimmed.eq_ignore_ascii_case("true") {
-                Some("true")
+                Some(1)
             } else if trimmed.eq_ignore_ascii_case("false") {
-                Some("false")
+                Some(0)
             } else {
                 None
             }
@@ -646,12 +752,7 @@ fn write_v3<'a>(
     out: &mut Out,
     filter_cols: &[[Option<FieldCol<'a>>; FILTERED_ROLLUP_FIELDS.len()]],
     status_pivot: Option<&Pivot<'_>>,
-) -> (
-    Vec<SampleAt>,
-    FilteredRollupMaps<'a>,
-    FilteredValueMaps<'a>,
-    FilteredNetMaps<'a>,
-) {
+) -> (Vec<SampleAt>, FilteredState<'a>, FilteredNetMaps<'a>) {
     const FIELD_DIMS: [&str; 5] = ["pop", "oip", "edge", "backend", "region"];
     let mut dims: Vec<FastMap<DimKey, Dim>> = DIMS.iter().map(|_| FastMap::default()).collect();
     let dim_at = |name: &str| DIMS.iter().position(|d| *d == name).expect("a dim");
@@ -664,7 +765,7 @@ fn write_v3<'a>(
     let field_at = FIELD_DIMS.map(dim_at);
     let mut overall: BTreeMap<i64, Series> = BTreeMap::new();
     let mut by_proto: FastMap<(i64, Cow<str>), Series> = FastMap::default();
-    let mut by_asn: FastMap<(i64, Cow<str>), Series> = FastMap::default();
+    let mut by_asn: FastMap<(i64, i64), Series> = FastMap::default();
     let mut header_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
     let mut bot_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
     let mut conn_reuse_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
@@ -684,17 +785,14 @@ fn write_v3<'a>(
     let mut origin_pops: FastMap<Cow<str>, Origin> = FastMap::default();
     let mut origin_series: FastMap<(i64, Cow<str>), OriginSeries> = FastMap::default();
     let mut by_url: FastMap<Cow<str>, UrlAgg> = FastMap::default();
-    let mut by_raw_asn: FastMap<Cow<str>, UrlAgg> = FastMap::default();
+    let mut by_raw_asn: FastMap<Key<'a>, UrlAgg> = FastMap::default();
     let mut ttl_buckets: FastMap<&'static str, i64> = FastMap::default();
     let mut map_cells: FastMap<(i64, Option<&str>, &str), MapCell> = FastMap::default();
     let mut metro_cells: FastMap<(i64, Option<&str>, &str), MapCell> = FastMap::default();
     let mut quality = Quality::default();
     let mut quality_regions: FastMap<(&str, &str), Quality> = FastMap::default();
     let mut quality_asns: FastMap<i64, Quality> = FastMap::default();
-    let mut filtered: [FastMap<Cow<str>, FilteredAgg>; FILTERED_ROLLUP_FIELDS.len()] =
-        Default::default();
-    let mut filtered_value: FilteredValueMaps<'a> =
-        std::array::from_fn(|_| std::array::from_fn(|_| FilteredValueBucket::default()));
+    let mut filtered_state = FilteredState::default();
     let mut net_maps = FilteredNetMaps::default();
     let mut pivot_to_net: Vec<Option<u8>> = Vec::new();
     if let Some(pivot) = status_pivot {
@@ -741,7 +839,6 @@ fn write_v3<'a>(
             let ts = r.ts.value(i);
             let step = ts.div_euclid(SERIES_STEP_MS) * SERIES_STEP_MS;
             let status = cell(r.status, i);
-            let cache = cell(r.cache, i);
             let ttfb = cell(r.ttfb, i);
             let elapsed = cell(r.elapsed, i);
             let ottfb = cell(r.ottfb, i);
@@ -751,7 +848,7 @@ fn write_v3<'a>(
             let n = Net {
                 status,
                 s5: status.is_some_and(|s| (500..=599).contains(&s)),
-                cache: cache_state::classify(cache),
+                cache: r.cache_state(i),
                 bytes: cell(r.resp_bytes, i).unwrap_or(0),
                 lat_us: ottfb.map(|v| v as f64).or_else(|| ttfb.map(|t| t * 1e6)),
                 ost: cell(r.ost, i),
@@ -811,10 +908,7 @@ fn write_v3<'a>(
                 .entry((step, Cow::Borrowed(n.proto)))
                 .or_default()
                 .add(&n, false);
-            by_asn
-                .entry((step, Cow::Owned(n.asn.to_string())))
-                .or_default()
-                .add(&n, true);
+            by_asn.entry((step, n.asn)).or_default().add(&n, true);
             if let Some(city) = city {
                 map_cells.entry((step, country, city)).or_default().add(&n);
                 if n.metro.is_some() {
@@ -874,7 +968,8 @@ fn write_v3<'a>(
             let path = asset_path(url.unwrap_or(""));
             let encoding = c.encoding.get(i, true);
             let asset_type = url_asset_type(path);
-            let cache_key = ascii_case(c.cache.get(i, true).unwrap_or("UNKNOWN"), true);
+            let (cache_raw, cache_state_net) = r.net_cache_state(i, true);
+            let cache_key = ascii_case(cache_raw.unwrap_or("UNKNOWN"), true);
             let enc_norm = encoding_norm(encoding);
             let is_comp = encoding_compressed(encoding);
             let is_cmpr = url_compressible(path);
@@ -932,7 +1027,7 @@ fn write_v3<'a>(
                 .or_default()
                 .add(0, None, None, None, retrans);
             let day = ts.div_euclid(DAY_MS) * DAY_MS;
-            let cache_cls = c.cache.get(i, true).map_or("", cache_class);
+            let cache_cls_idx = cache_class_idx(cache_raw, cache_state_net);
             let body_opt = c.body.get(i);
             let tp_elapsed = c.tp_elapsed.get(i);
             let (net_status, net_status_overflow) = match status_pivot {
@@ -1072,83 +1167,50 @@ fn write_v3<'a>(
                 }
             }
             let is_shield = edge == Some(false);
-            let proto_bkt = filtered_proto_bucket(c.proto.get(i, true));
-            let tls_state = filtered_tls_state(tls_col, i);
-            let ipv6_state = filtered_bool_state(ipv6_col, i);
-            let mut record_fv = |k: usize, val: &Cow<'a, str>| {
-                filtered_value[k][0].add(
-                    day,
-                    val.clone(),
-                    cache_cls,
-                    fv_caps[k][0],
-                    body_opt,
-                    tp_elapsed,
-                    true,
-                );
-                if is_shield {
-                    filtered_value[k][1].add(
-                        day,
-                        val.clone(),
-                        cache_cls,
-                        fv_caps[k][1],
-                        None,
-                        None,
-                        false,
-                    );
-                }
-                filtered_value[k][2].add(
-                    step,
-                    val.clone(),
-                    proto_bkt,
-                    fv_caps[k][2],
-                    None,
-                    None,
-                    false,
-                );
-                if let Some(tls_s) = tls_state {
-                    filtered_value[k][3].add(
-                        day,
-                        val.clone(),
-                        tls_s,
-                        fv_caps[k][3],
-                        None,
-                        None,
-                        false,
-                    );
-                }
-                if let Some(ip6_s) = ipv6_state {
-                    filtered_value[k][4].add(
-                        day,
-                        val.clone(),
-                        ip6_s,
-                        fv_caps[k][4],
-                        None,
-                        None,
-                        false,
-                    );
-                }
-            };
+            let proto_idx = filtered_proto_bucket_idx(c.proto.get(i, true));
+            let tls_idx = filtered_tls_state_idx(tls_col, i);
+            let ipv6_idx = filtered_bool_state_idx(ipv6_col, i);
             for (k, col) in filter_cols.iter().enumerate() {
                 if let Some(col) = col {
                     col.for_each_key(i, true, |key| {
-                        let rendered = key.render();
-                        record_fv(k, &rendered);
-                        filtered[k]
-                            .entry(rendered)
-                            .or_default()
-                            .add(&n, elapsed, rate);
+                        let entry = filtered_state.entries[k].entry(key).or_default();
+                        entry.agg.add(&n, elapsed, rate);
+                        entry.add_fv(
+                            day,
+                            step,
+                            cache_cls_idx,
+                            is_shield,
+                            proto_idx,
+                            tls_idx,
+                            ipv6_idx,
+                            body_opt,
+                            tp_elapsed,
+                            &fv_caps[k],
+                            &mut filtered_state.fv_meta[k],
+                        );
                     });
                 }
             }
             if let Some(raw_ct) = c.content_type.get(i, true) {
                 let ct = compute_common::str::normalize_content_type(raw_ct);
                 if !ct.is_empty() {
-                    let ct = Cow::Borrowed(ct);
-                    record_fv(CONTENT_TYPE_ROLLUP_IDX, &ct);
-                    filtered[CONTENT_TYPE_ROLLUP_IDX]
-                        .entry(ct)
-                        .or_default()
-                        .add(&n, elapsed, rate);
+                    let entry = filtered_state.entries[CONTENT_TYPE_ROLLUP_IDX]
+                        .entry(Key::S(ct))
+                        .or_default();
+                    entry.agg.add(&n, elapsed, rate);
+                    entry.add_fv(
+                        day,
+                        step,
+                        cache_cls_idx,
+                        is_shield,
+                        proto_idx,
+                        tls_idx,
+                        ipv6_idx,
+                        body_opt,
+                        tp_elapsed,
+                        &fv_caps[CONTENT_TYPE_ROLLUP_IDX],
+                        &mut filtered_state.fv_meta[CONTENT_TYPE_ROLLUP_IDX],
+                    );
                 }
             }
             if let Some(latency) = origin_lat {
@@ -1205,10 +1267,7 @@ fn write_v3<'a>(
             }
             if let Some(col) = &asn_col {
                 col.for_each_key(i, false, |key| {
-                    by_raw_asn
-                        .entry(key.render())
-                        .or_default()
-                        .add(None, elapsed_lat);
+                    by_raw_asn.entry(key).or_default().add(None, elapsed_lat);
                 });
             }
             if let Some(ttl) = c.ttl.get(i) {
@@ -1295,6 +1354,10 @@ fn write_v3<'a>(
         series_row(out, *step, "proto", value, s);
     }
     drop(proto);
+    let by_asn: FastMap<(i64, Cow<str>), Series> = by_asn
+        .into_iter()
+        .map(|((step, asn), s)| ((step, Cow::Owned(asn.to_string())), s))
+        .collect();
     let (asn, total, truncated) = top_timed(by_asn, |s| s.requests, SERIES_ASN_K);
     push_total(out, bucket, "series5", "asn", total, truncated);
     for (step, value, s) in &asn {
@@ -1475,7 +1538,23 @@ fn write_v3<'a>(
     for (value, u) in &kept_urls {
         u.push(out, bucket, "url", value);
     }
-    let (kept_asns, asn_total, asn_truncated) = top_urls(by_raw_asn, DIM_K, 10);
+    let mut by_raw_asn_str: FastMap<Cow<'a, str>, UrlAgg> =
+        FastMap::with_capacity_and_hasher(by_raw_asn.len(), Default::default());
+    for (k, v) in by_raw_asn {
+        match by_raw_asn_str.entry(k.render()) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(v);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let u = e.get_mut();
+                u.requests += v.requests;
+                u.lat.merge(&v.lat);
+                u.elapsed.merge(&v.elapsed);
+                u.elapsed_sum += v.elapsed_sum;
+            }
+        }
+    }
+    let (kept_asns, asn_total, asn_truncated) = top_urls(by_raw_asn_str, DIM_K, 10);
     push_total(out, bucket, "urls", "asn", asn_total, asn_truncated);
     for (value, u) in &kept_asns {
         u.push(out, bucket, "asn", value);
@@ -1514,7 +1593,7 @@ fn write_v3<'a>(
         }
     }
 
-    (sample.into_sorted_vec(), filtered, filtered_value, net_maps)
+    (sample.into_sorted_vec(), filtered_state, net_maps)
 }
 
 fn ttl_bucket(ttl: f64) -> &'static str {
@@ -1530,31 +1609,117 @@ fn ttl_bucket(ttl: f64) -> &'static str {
 }
 
 fn write_filtered_rollups(
-    mut filtered: [FastMap<Cow<'_, str>, FilteredAgg>; FILTERED_ROLLUP_FIELDS.len()],
+    entries: &[FastMap<Key<'_>, FilteredEntry>; FILTERED_ROLLUP_FIELDS.len()],
     bucket: i64,
     out: &mut Out,
 ) {
     for (k, &field) in FILTERED_ROLLUP_FIELDS.iter().enumerate() {
-        let map = std::mem::take(&mut filtered[k]);
-        let (kept, total, truncated) = top_untimed(map, |a| a.requests, filtered_rollup_cap(field));
+        let map = &entries[k];
+        let total: i64 = map.values().map(|e| e.agg.requests).sum();
+        let cap = filtered_rollup_cap(field);
+        let truncated = map.len() > cap;
+        let kept = top_keys(
+            map.iter()
+                .map(|(&key, e)| (key, e.agg.requests, key.render().into_owned())),
+            cap,
+        );
         push_total(out, bucket, "filtered_rollups", field, total, truncated);
-        for (value, agg) in &kept {
-            agg.push(out, bucket, field, value);
+        for (key, value) in &kept {
+            map[key].agg.push(out, bucket, field, value);
         }
     }
 }
 
-fn write_filtered_value(mut filtered_value: FilteredValueMaps<'_>, bucket: i64, out: &mut Out) {
+fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out: &mut Out) {
     for k in 0..FILTERED_ROLLUP_FIELDS.len() {
+        let rendered: Vec<(Cow<'_, str>, FilteredEntry)> = filtered_state.entries[k]
+            .drain()
+            .map(|(key, entry)| (key.render(), entry))
+            .collect();
         for (m, &metric) in FILTERED_VALUE_METRICS.iter().enumerate() {
             let field = FILTERED_VALUE_FIELDS[k * FILTERED_VALUE_METRICS.len() + m];
-            let entry = std::mem::take(&mut filtered_value[k][m]);
+            let meta = &filtered_state.fv_meta[k][m];
             let mut flat: FastMap<(i64, Cow<'_, str>), ValueAgg> = FastMap::default();
-            for (bkt, map) in entry.by_bucket {
-                for ((filter_val, dim_val), agg) in map {
-                    let key = serde_json::to_string(&(filter_val.as_ref(), dim_val))
-                        .expect("strings serialize");
-                    flat.insert((bkt, Cow::Owned(key)), agg);
+            for (filter_val, entry) in &rendered {
+                match m {
+                    0 => {
+                        for (bkt, dv) in &entry.days {
+                            for &(ci, ref agg) in &dv.cache {
+                                let key = serde_json::to_string(&(
+                                    filter_val.as_ref(),
+                                    CACHE_CLASSES[ci as usize],
+                                ))
+                                .expect("strings serialize");
+                                let dst = flat.entry((*bkt, Cow::Owned(key))).or_default();
+                                dst.requests += agg.requests;
+                                dst.bytes.0 += agg.bytes.0;
+                                dst.bytes.1 += agg.bytes.1;
+                                dst.elapsed.0 += agg.elapsed.0;
+                                dst.elapsed.1 += agg.elapsed.1;
+                            }
+                        }
+                    }
+                    1 => {
+                        for (bkt, dv) in &entry.days {
+                            for (ci, &reqs) in dv.shield.iter().enumerate() {
+                                if reqs > 0 {
+                                    let key = serde_json::to_string(&(
+                                        filter_val.as_ref(),
+                                        CACHE_CLASSES[ci],
+                                    ))
+                                    .expect("strings serialize");
+                                    flat.entry((*bkt, Cow::Owned(key))).or_default().requests +=
+                                        reqs;
+                                }
+                            }
+                        }
+                    }
+                    2 => {
+                        for (bkt, counts) in &entry.steps {
+                            for (pi, &reqs) in counts.iter().enumerate() {
+                                if reqs > 0 {
+                                    let key = serde_json::to_string(&(
+                                        filter_val.as_ref(),
+                                        PROTO_BUCKETS[pi],
+                                    ))
+                                    .expect("strings serialize");
+                                    flat.entry((*bkt, Cow::Owned(key))).or_default().requests +=
+                                        reqs;
+                                }
+                            }
+                        }
+                    }
+                    3 => {
+                        for (bkt, dv) in &entry.days {
+                            for (ti, &reqs) in dv.tls.iter().enumerate() {
+                                if reqs > 0 {
+                                    let key = serde_json::to_string(&(
+                                        filter_val.as_ref(),
+                                        BOOL_STATES[ti],
+                                    ))
+                                    .expect("strings serialize");
+                                    flat.entry((*bkt, Cow::Owned(key))).or_default().requests +=
+                                        reqs;
+                                }
+                            }
+                        }
+                    }
+                    4 => {
+                        for (bkt, dv) in &entry.days {
+                            for (ii, &reqs) in dv.ipv6.iter().enumerate() {
+                                if reqs > 0 {
+                                    let key = serde_json::to_string(&(
+                                        filter_val.as_ref(),
+                                        BOOL_STATES[ii],
+                                    ))
+                                    .expect("strings serialize");
+                                    flat.entry((*bkt, Cow::Owned(key))).or_default().requests +=
+                                        reqs;
+                                }
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
                 }
             }
             let cap = filtered_value_cap(field);
@@ -1564,8 +1729,8 @@ fn write_filtered_value(mut filtered_value: FilteredValueMaps<'_>, bucket: i64, 
                 bucket,
                 "filtered_value",
                 field,
-                total + entry.overflow_reqs,
-                truncated || entry.overflow,
+                total + meta.overflow_reqs,
+                truncated || meta.overflow,
             );
             let with_metrics = metric == "cache";
             for (bkt, value, v) in &kept {
@@ -1786,38 +1951,52 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
 }
 
 fn write_asset_urls(rows: &[Rows], bucket: i64, out: &mut Out) {
-    type AssetUrlKey<'a> = (Cow<'a, str>, Cow<'a, str>, Cow<'a, str>);
+    type AssetUrlKey<'a> = (&'a str, &'a str, Cow<'a, str>);
     let mut large: FastMap<AssetUrlKey<'_>, AssetUrl> = FastMap::default();
     let mut low: FastMap<AssetUrlKey<'_>, AssetUrl> = FastMap::default();
     for r in rows {
         let c = &r.net;
         for i in r.live() {
-            let asset_url: Cow<'_, str> = Cow::Owned(c.url.get(i, false).unwrap_or("/").to_owned());
-            let kind: Cow<'_, str> = Cow::Borrowed(asset_type(
-                c.asset_type.get(i, true),
-                c.content_type.get(i, false),
-                Some(asset_url.as_ref()),
-            ));
-            let encoding: Cow<'_, str> = Cow::Owned(
-                ascii_case(c.encoding.get(i, true).unwrap_or("unknown"), false).into_owned(),
-            );
-            let normalized_cache: Cow<'_, str> =
-                Cow::Owned(ascii_case(c.cache.get(i, false).unwrap_or("OTHER"), true).into_owned());
-            let large_key = (asset_url.clone(), kind.clone(), encoding);
-            if matches!(large_key.2.as_ref(), "none" | "identity")
-                && matches!(large_key.1.as_ref(), "JavaScript" | "CSS" | "HTML" | "JSON")
-            {
-                let entry = large.entry(large_key).or_default();
-                entry.large_requests += 1;
-                entry.large_bytes += c.body.get(i).unwrap_or(0.0) as i64;
-                if let Some(status) = cell(r.status, i) {
-                    entry.large_status =
-                        Some(entry.large_status.map_or(status, |min| min.min(status)));
+            let url = c.url.get(i, false).unwrap_or("/");
+            let raw_enc = c.encoding.get(i, true).unwrap_or("unknown");
+            let match_enc = if raw_enc.eq_ignore_ascii_case("none") {
+                Some("none")
+            } else if raw_enc.eq_ignore_ascii_case("identity") {
+                Some("identity")
+            } else {
+                None
+            };
+            let mut kind: Option<&str> = None;
+            if let Some(enc) = match_enc {
+                let k = *kind.get_or_insert_with(|| {
+                    asset_type(
+                        c.asset_type.get(i, true),
+                        c.content_type.get(i, false),
+                        Some(url),
+                    )
+                });
+                if matches!(k, "JavaScript" | "CSS" | "HTML" | "JSON") {
+                    let entry = large.entry((url, k, Cow::Borrowed(enc))).or_default();
+                    entry.large_requests += 1;
+                    entry.large_bytes += c.body.get(i).unwrap_or(0.0) as i64;
+                    if let Some(status) = cell(r.status, i) {
+                        entry.large_status =
+                            Some(entry.large_status.map_or(status, |min| min.min(status)));
+                    }
                 }
             }
-            if !cache_state::classify(Some(&normalized_cache)).is_hit() {
-                if let Some(ttl) = c.ttl.get(i).filter(|ttl| *ttl < 3600.0) {
-                    let entry = low.entry((asset_url, kind, normalized_cache)).or_default();
+            if let Some(ttl) = c.ttl.get(i).filter(|ttl| *ttl < 3600.0) {
+                let (raw_cache, cache_state) = r.net_cache_state(i, false);
+                if !cache_state.is_hit() {
+                    let k = *kind.get_or_insert_with(|| {
+                        asset_type(
+                            c.asset_type.get(i, true),
+                            c.content_type.get(i, false),
+                            Some(url),
+                        )
+                    });
+                    let normalized_cache = ascii_case(raw_cache.unwrap_or("OTHER"), true);
+                    let entry = low.entry((url, k, normalized_cache)).or_default();
                     entry.low_requests += 1;
                     entry.low_ttl += ttl;
                 }
@@ -1856,8 +2035,8 @@ fn write_asset_urls(rows: &[Rows], bucket: i64, out: &mut Out) {
         );
         push_total(out, bucket, "asset_urls", field, total, truncated);
         for ((url, kind, value), a) in ranked {
-            let key = serde_json::to_string(&[url.as_ref(), kind.as_ref(), value.as_ref()])
-                .expect("strings serialize");
+            let key =
+                serde_json::to_string(&[url, kind, value.as_ref()]).expect("strings serialize");
             let requests = if field == "large" {
                 a.large_requests
             } else {
@@ -1958,7 +2137,8 @@ fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
                 }
             }
 
-            let class = c.cache.get(i, true).map_or("", cache_class);
+            let (cache_raw, cache_state_net) = r.net_cache_state(i, true);
+            let class = cache_class_of(cache_raw, cache_state_net);
             let body = c.body.get(i);
             let edge = cell(r.edge, i);
             let v = values[0].entry((day, Cow::Borrowed(class))).or_default();
@@ -2383,7 +2563,7 @@ fn write_insight_status_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
 }
 
 /// The /insights and /shielding URL/IP/route rows (`ins_url`, `ins_ip`, and `shield_routes`), in [`GROUPS`] order.
-fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
+fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out) {
     let mut ins_urls: FastMap<Cow<str>, InsUrlAgg> = FastMap::default();
     let mut ins_url_pcr: FastMap<Cow<str>, InsUrlPcrAgg> = FastMap::default();
     let mut ins_ips: FastMap<Cow<str>, InsIpAgg> = FastMap::default();
@@ -2398,14 +2578,15 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut ip_sh: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
     let mut rfd_ja4: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
     let mut rfd_ja3: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
+    let mut asn_entries: FastMap<i64, u32> = FastMap::default();
     for r in rows {
         let url_col = FieldCol::resolve(r.batch, "url");
         for i in r.live() {
             let status = cell(r.status, i);
-            let cache = cell(r.cache, i);
             if let Some(col) = &url_col {
+                let err = i64::from(status.is_some_and(|s| s >= 400));
                 let s5 = i64::from(status.is_some_and(|s| s >= 500));
-                let state = cache_state::classify(cache);
+                let state = r.cache_state(i);
                 let hit = i64::from(state.is_hit());
                 let miss = i64::from(state.outcome == Outcome::Miss);
                 let pass = i64::from(state.outcome == Outcome::Pass);
@@ -2436,6 +2617,7 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
                     }
                     let u = ins_urls.entry(rendered).or_default();
                     u.requests += 1;
+                    u.errors += err;
                     u.s5 += s5;
                     u.hit += hit;
                     u.miss += miss;
@@ -2443,6 +2625,10 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
                 });
             }
             let ip = cell(r.ip, i).filter(|s| !s.is_empty());
+            let ip_entry = ip.map(|_| {
+                debug_assert_ne!(r.ip_id[i], NO_IP);
+                ip_entries[r.ip_id[i] as usize]
+            });
             if let Some(ip_s) = ip {
                 if !r.net.header.0.is_empty() {
                     let rsa = ins_ip_rsa.entry(Cow::Borrowed(ip_s)).or_default();
@@ -2453,52 +2639,58 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
                     }
                 }
             }
-            if cell(r.ja4, i).is_some_and(|s| !s.is_empty()) {
+            let ja4 = cell(r.ja4, i).filter(|s| !s.is_empty());
+            let ja3 = r.net.ja3.get(i, true);
+            if ja4.is_some() {
                 fp_cov_ja4 += 1;
             }
-            if r.net.ja3.get(i, true).is_some() {
+            if ja3.is_some() {
                 fp_cov_ja3 += 1;
             }
             if let Some(ua) = cell(r.ua, i).filter(|s| !s.is_empty()) {
                 if let Some(major) = stale_chrome_major(ua) {
                     let sb = stale_browsers.entry(major).or_default();
                     sb.requests += 1;
-                    if let Some(ip_s) = ip {
+                    if let Some(entry) = ip_entry {
                         sb.sketch_a
-                            .get_or_insert_with(Hll::default)
-                            .add_hash(hll_hash(ip_s));
+                            .get_or_insert_with(HllBuilder::default)
+                            .push_entry(entry);
                     }
                 }
             }
-            let p_type = r.net.p_type.get(i, true);
-            if p_type != Some("hosting") {
-                let asn_key = r.net.asn.get(i).map(|v| (v as i64).to_string());
-                if let Some(fp) = cell(r.ja4, i).filter(|s| !s.is_empty()) {
+            if (ja4.is_some() || ja3.is_some()) && r.net.p_type.get(i, true) != Some("hosting") {
+                let asn_entry = r.net.asn.get(i).map(|v| {
+                    let asn = v as i64;
+                    *asn_entries
+                        .entry(asn)
+                        .or_insert_with(|| hll_entry(hll_hash(&asn.to_string())))
+                });
+                if let Some(fp) = ja4 {
                     let agg = rfd_ja4.entry(Cow::Borrowed(fp)).or_default();
                     agg.requests += 1;
-                    if let Some(ip_s) = ip {
+                    if let Some(entry) = ip_entry {
                         agg.sketch_a
-                            .get_or_insert_with(Hll::default)
-                            .add_hash(hll_hash(ip_s));
+                            .get_or_insert_with(HllBuilder::default)
+                            .push_entry(entry);
                     }
-                    if let Some(asn_s) = asn_key.as_deref() {
+                    if let Some(entry) = asn_entry {
                         agg.sketch_b
-                            .get_or_insert_with(Hll::default)
-                            .add_hash(hll_hash(asn_s));
+                            .get_or_insert_with(HllBuilder::default)
+                            .push_entry(entry);
                     }
                 }
-                if let Some(fp) = r.net.ja3.get(i, true) {
+                if let Some(fp) = ja3 {
                     let agg = rfd_ja3.entry(Cow::Borrowed(fp)).or_default();
                     agg.requests += 1;
-                    if let Some(ip_s) = ip {
+                    if let Some(entry) = ip_entry {
                         agg.sketch_a
-                            .get_or_insert_with(Hll::default)
-                            .add_hash(hll_hash(ip_s));
+                            .get_or_insert_with(HllBuilder::default)
+                            .push_entry(entry);
                     }
-                    if let Some(asn_s) = asn_key.as_deref() {
+                    if let Some(entry) = asn_entry {
                         agg.sketch_b
-                            .get_or_insert_with(Hll::default)
-                            .add_hash(hll_hash(asn_s));
+                            .get_or_insert_with(HllBuilder::default)
+                            .push_entry(entry);
                     }
                 }
             }
@@ -2508,13 +2700,15 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
             let win = ins_ip_win.entry(Cow::Borrowed(ip)).or_default();
             win.total_reqs += 1;
             let raw_url = r.net.plain_url.get(i, true);
+            let mut url_e: Option<u32> = None;
+            let mut url_entry = |u: &str| *url_e.get_or_insert_with(|| hll_entry(hll_hash(u)));
             // ASCII case fold differs from RE2's Unicode `i` only for U+212A and U+017F.
             if raw_url.is_some_and(|url| AUTH_TOKENS.iter().any(|tok| contains_ci(url, tok))) {
                 win.auth_attempts += 1;
                 if let Some(u) = raw_url.filter(|u| !u.is_empty()) {
                     win.auth_paths
-                        .get_or_insert_with(Hll::default)
-                        .add_hash(hll_hash(u));
+                        .get_or_insert_with(HllBuilder::default)
+                        .push_entry(url_entry(u));
                 }
                 if matches!(status, Some(401 | 403)) {
                     win.denied += 1;
@@ -2526,16 +2720,16 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
                 ins_ips.entry(Cow::Borrowed(ip)).or_default().c404 += 1;
                 if let Some(u) = raw_url.filter(|u| !u.is_empty()) {
                     win.not_found_paths
-                        .get_or_insert_with(Hll::default)
-                        .add_hash(hll_hash(u));
+                        .get_or_insert_with(HllBuilder::default)
+                        .push_entry(url_entry(u));
                 }
             }
             if let Some(u) = raw_url.filter(|u| is_new_probe_url(u)) {
                 let ls = ip_ls.entry(Cow::Borrowed(ip)).or_default();
                 ls.requests += 1;
                 ls.sketch
-                    .get_or_insert_with(Hll::default)
-                    .add_hash(hll_hash(u));
+                    .get_or_insert_with(HllBuilder::default)
+                    .push_entry(url_entry(u));
                 ls.hist.add(r.ts.value(i).div_euclid(1000));
             }
             if let Some(u) = raw_url.filter(|u| is_deep_url(u)) {
@@ -2548,8 +2742,8 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
                     let odc = ip_odc.entry(Cow::Borrowed(ip)).or_default();
                     odc.requests += 1;
                     odc.sketch_a
-                        .get_or_insert_with(Hll::default)
-                        .add_hash(hll_hash(u));
+                        .get_or_insert_with(HllBuilder::default)
+                        .push_entry(url_entry(u));
                 }
             }
             if let Some(cr) = r.net.conn_requests.get(i).filter(|&v| v > 0.0) {
@@ -2562,31 +2756,14 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
                 let sh = ip_sh.entry(Cow::Borrowed(ip)).or_default();
                 sh.requests += 1;
                 sh.sketch_a
-                    .get_or_insert_with(Hll::default)
-                    .add_hash(hll_hash(sid));
+                    .get_or_insert_with(HllBuilder::default)
+                    .push_hash(hll_hash(sid));
             }
         }
     }
 
     let (kept, total, truncated) = top_untimed(ins_urls, |u| u.requests, INS_URL_K);
     push_total(out, bucket, "ins_url", "url", total, truncated);
-    // Error tracking must not grow with the unbounded pre-cut URL cardinality.
-    let mut url_errors: FastMap<&str, i64> =
-        kept.iter().map(|(value, _)| (value.as_ref(), 0)).collect();
-    for r in rows {
-        let Some(col) = FieldCol::resolve(r.batch, "url") else {
-            continue;
-        };
-        for &i in &r.live_rows {
-            if cell(r.status, i).is_some_and(|status| status >= 400) {
-                col.for_each_key(i, false, |key| {
-                    if let Some(count) = url_errors.get_mut(key.render().as_ref()) {
-                        *count += r.row_weight(i) as i64;
-                    }
-                });
-            }
-        }
-    }
     push_total(out, bucket, "ins_source", "!probe_url:errors_v1", 0, false);
     for (value, u) in &kept {
         out.push(&[
@@ -2596,7 +2773,7 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
             (C::Value, V::S(value)),
             (C::Requests, V::I(u.requests)),
             (C::CacheStateV2Requests, V::I(u.requests)),
-            (C::Errors, V::I(url_errors[value.as_ref()])),
+            (C::Errors, V::I(u.errors)),
             (C::Status5xx, V::I(u.s5)),
             (C::HitRequests, V::I(u.hit)),
             (C::MissRequests, V::I(u.miss)),
@@ -2645,14 +2822,14 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
         INS_IP_K,
     );
     push_total(out, bucket, "ins_ip", "ip_win", total_win, truncated_win);
-    for (value, x) in &ranked_win {
-        let auth_blob = x.auth_paths.as_ref().map(Hll::to_bytes);
-        let nf_blob = x.not_found_paths.as_ref().map(Hll::to_bytes);
+    for (value, x) in ranked_win {
+        let auth_blob = x.auth_paths.map(HllBuilder::to_bytes);
+        let nf_blob = x.not_found_paths.map(HllBuilder::to_bytes);
         let mut row = vec![
             (C::Bundle, V::S("ins_ip")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("ip_win")),
-            (C::Value, V::S(value)),
+            (C::Value, V::S(&value)),
             (C::Requests, V::I(x.denied + x.c404)),
             (C::Errors, V::I(x.denied)),
             (C::Count, V::I(x.c404)),
@@ -2690,14 +2867,14 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
     ] {
         let (kept, total, truncated) = top_untimed(map, |x| x.requests, INS_IP_K);
         push_total(out, bucket, "ins_ip", field, total, truncated);
-        for (value, x) in &kept {
-            let blob_a = x.sketch_a.as_ref().map(Hll::to_bytes);
-            let blob_b = x.sketch_b.as_ref().map(Hll::to_bytes);
+        for (value, x) in kept {
+            let blob_a = x.sketch_a.map(HllBuilder::to_bytes);
+            let blob_b = x.sketch_b.map(HllBuilder::to_bytes);
             let mut row = vec![
                 (C::Bundle, V::S("ins_ip")),
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(field)),
-                (C::Value, V::S(value)),
+                (C::Value, V::S(&value)),
                 (C::Requests, V::I(x.requests)),
             ];
             if let Some(b) = blob_a.as_deref() {
@@ -2713,14 +2890,14 @@ fn write_insights(rows: &[Rows], bucket: i64, out: &mut Out) {
     for (field, map) in [("ip_ls", ip_ls), ("ip_ca", ip_ca)] {
         let (kept, total, truncated) = top_untimed(map, |x| x.requests, INS_IP_K);
         push_total(out, bucket, "ins_ip", field, total, truncated);
-        for (value, x) in &kept {
-            let blob = x.sketch.as_ref().map(Hll::to_bytes);
+        for (value, x) in kept {
+            let blob = x.sketch.map(HllBuilder::to_bytes);
             let h_blob = x.hist.to_bytes();
             let mut row = vec![
                 (C::Bundle, V::S("ins_ip")),
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(field)),
-                (C::Value, V::S(value)),
+                (C::Value, V::S(&value)),
                 (C::Requests, V::I(x.requests)),
             ];
             if field == "ip_ca" {
@@ -3056,7 +3233,7 @@ fn write_shield_routes(rows: &[Rows], bucket: i64, out: &mut Out) {
         }
     }
 
-    let mut routes: FastMap<Cow<str>, ShieldRouteAgg> = FastMap::default();
+    let mut routes: FastMap<(&str, &str), ShieldRouteAgg> = FastMap::default();
     for r in rows {
         for i in r.live() {
             if leg(cell(r.edge, i)) != "true" {
@@ -3071,8 +3248,7 @@ fn write_shield_routes(rows: &[Rows], bucket: i64, out: &mut Out) {
             let e_pop = r.net.pop.get(i, false).unwrap_or("");
             let e_us = cell(r.ottfb, i).or_else(|| ttfb_us(cell(r.ttfb, i)));
             for &(s_pop, s_us) in matched {
-                let key = serde_json::to_string(&(e_pop, s_pop)).expect("strings serialize");
-                let agg = routes.entry(Cow::Owned(key)).or_default();
+                let agg = routes.entry((e_pop, s_pop)).or_default();
                 agg.requests += 1;
                 if let (Some(e), Some(s)) = (e_us, s_us) {
                     let delta = e - s;
@@ -3085,6 +3261,15 @@ fn write_shield_routes(rows: &[Rows], bucket: i64, out: &mut Out) {
         }
     }
 
+    let routes: FastMap<Cow<str>, ShieldRouteAgg> = routes
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                Cow::Owned(serde_json::to_string(&k).expect("strings serialize")),
+                v,
+            )
+        })
+        .collect();
     let (kept, total, truncated) = top_untimed(routes, |x| x.requests, SHIELD_ROUTE_K);
     push_total(out, bucket, "shield_routes", "route", total, truncated);
     for (value, x) in &kept {
@@ -3114,6 +3299,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         .iter()
         .filter_map(|b| Rows::new(b, &mut ip_table))
         .collect();
+    let ip_entries = ip_table.into_entries();
     let common_fields = insight_source_coverage_common(&rows);
     let shield_fields = common_fields
         .as_ref()
@@ -3137,7 +3323,9 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     } else {
         schema()
     };
-    let pq_writer = convert::SummaryBatchWriter::try_new(
+    // Fast Zstd level -1 cuts summary CPU while staying fully decoder-compatible; data windows
+    // and bundles keep level 1.
+    let pq_writer = convert::SummaryBatchWriter::try_new_with_zstd_level(
         out_schema,
         vec![
             KeyValue::new("flp_summary".into(), SUMMARY_VERSION.to_string()),
@@ -3147,6 +3335,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             ),
         ],
         true,
+        -1,
     )?;
     let mut out = Out::with_sink(OutSink::new(pq_writer, MAX_SUMMARY_RG_ROWS, sink_legs));
 
@@ -3173,7 +3362,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                     h.add(v);
                 }
             }
-            let state = cache_state::classify(cache);
+            let state = r.cache_state(i);
             let minute_cache = cache.map(|c| (c, state));
             let minute = r.ts.value(i).div_euclid(60_000);
             minutes
@@ -3255,7 +3444,8 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             }
         }
     }
-    let (ip_hll, ip_distinct) = ip_table.sketch_all();
+    let ip_distinct = ip_entries.len() as u64;
+    let ip_hll = Hll::from_entries(ip_entries.clone());
     let ip_blob = ip_hll.to_bytes();
     let mut row = vec![
         (C::Bundle, V::S("overview")),
@@ -3309,7 +3499,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         for (s, value) in p.values.iter().enumerate() {
             let at = Some((p.field, value.as_ref()));
             let requests: i64 = p.minutes[s].values().map(|m| m.requests).sum();
-            let (hll, _) = sketch_ids(&mut p.ips[s], &ip_table.entries);
+            let (hll, _) = sketch_ids(&mut p.ips[s], &ip_entries);
             out.push(&[
                 (C::Bundle, V::S("slice_overview")),
                 (C::Bucket, V::I(bucket)),
@@ -3464,7 +3654,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 bucket,
                 field,
                 sketched,
-                &ip_table.entries,
+                &ip_entries,
                 &mut ref_aggs,
             );
             continue;
@@ -3493,13 +3683,12 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             bucket,
             field,
             sketched,
-            &ip_table.entries,
+            &ip_entries,
             &mut aggs,
         );
     }
 
     drop(aggs);
-    drop(ip_table);
     let mut sessions: FastMap<(&str, Option<&str>), Session> = FastMap::default();
     for r in &rows {
         for i in r.live() {
@@ -3565,15 +3754,16 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     drop(sessions);
 
     let status_pivot = slices.pivots.iter().find(|p| p.field == "status");
-    let (sample, filtered, filtered_value, filtered_net) =
+    let (sample, filtered_state, filtered_net) =
         write_v3(&rows, bucket, &mut out, &slices.cols, status_pivot);
     write_ext(&rows, bucket, &mut out);
-    write_insights(&rows, bucket, &mut out);
+    write_insights(&rows, &ip_entries, bucket, &mut out);
+    drop(ip_entries);
     write_asset_urls(&rows, bucket, &mut out);
     write_insights_lat_asn(&rows, bucket, &mut out);
     write_shield_routes(&rows, bucket, &mut out);
-    write_filtered_rollups(filtered, bucket, &mut out);
-    write_filtered_value(filtered_value, bucket, &mut out);
+    write_filtered_rollups(&filtered_state.entries, bucket, &mut out);
+    write_filtered_value(filtered_state, bucket, &mut out);
     write_filtered_net(filtered_net, bucket, &mut out);
     write_sample(&rows, sample, &mut out);
     write_insight_source_coverage(common_fields.as_ref(), bucket, &mut out);
