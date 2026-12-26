@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import sys
 import threading
 from datetime import UTC, datetime, timedelta
@@ -15,10 +16,12 @@ from backend.core.clickhouse.constants import (
     request_facts_read_table,
 )
 from backend.core.clickhouse.params import _date_value
+from backend.core.clickhouse.rowbinary import _parse_ch_ipv6_or_null
 from backend.high_scale._common import (
     REQUEST_FACTS_V2_CLIENT_IP_SQL,
     is_real_clickhouse_client,
     parse_time_window,
+    pk_range_or_expr,
     range_value,
     request_filter_clauses,
     request_timestamp_sql,
@@ -48,13 +51,14 @@ from backend.repositories.utils.response_shaping import (
 )
 from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
+from backend.utils.date_utils import ensure_utc
 
 if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
 
 _sessions_memo = ResponseMemo(ttl=30.0, maxsize=128)
 _CacheRegistry.register("high_scale.sessions._response_cache", _sessions_memo.cache)
-_ja4_dict_cache: BoundedTTLCache[str, tuple[tuple[str, ...], bool]] = BoundedTTLCache(
+_ja4_dict_cache: BoundedTTLCache[str, tuple[tuple[str, ...], bool, bool]] = BoundedTTLCache(
     maxsize=256, ttl_seconds=60.0, name="high_scale.sessions._ja4_dict_cache"
 )
 _CacheRegistry.register("high_scale.sessions._ja4_dict_cache", _ja4_dict_cache)
@@ -112,9 +116,63 @@ _HELPER_COLUMNS = (
 )
 _DETAIL_LIMIT = 500
 _MAX_PACKED_JA4 = 256
+_MAX_ENRICH_TIME_WINDOWS = 16
 _IPV6_TRUE_VALUES_SQL = "('true', '1', 't', 'yes')"
+# Constant-folded via toIPv6 so byte order matches reinterpretAsUInt128 on any host endianness.
+_V4_MAPPED_MASK_SQL = "reinterpretAsUInt128(reinterpretAsFixedString(toIPv6('ffff:ffff:ffff:ffff:ffff:ffff::')))"
+_V4_MAPPED_PREFIX_SQL = "reinterpretAsUInt128(reinterpretAsFixedString(toIPv6('::ffff:0.0.0.0')))"
 _FULL_CTE_SORTS = frozenset({"unique_urls", "median_rtt_ms"})
 _INDEX_FAST_SORTS = frozenset({"req_count", "session_start", "session_end", "ip", "ja4"})
+
+
+def _v2_ip_to_ch_ipv6(value: str) -> str | None:
+    """Parse an IPv4/IPv6 string into canonical ClickHouse ``toIPv6`` text (IPv4 as ``::ffff:a.b.c.d``)."""
+    packed = _parse_ch_ipv6_or_null(value)
+    if packed is None:
+        return None
+    addr = ipaddress.IPv6Address(packed)
+    if addr.ipv4_mapped is not None:
+        return f"::ffff:{addr.ipv4_mapped}"
+    return str(addr)
+
+
+def _merged_enrich_time_windows(
+    intervals: list[tuple[int, int]], *, max_windows: int = _MAX_ENRICH_TIME_WINDOWS
+) -> list[tuple[int, int]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
+    for lo, hi in ordered[1:]:
+        if lo <= merged[-1][1] + 60:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi])
+    while len(merged) > max_windows:
+        best_idx = min(range(len(merged) - 1), key=lambda i: merged[i + 1][0] - merged[i][1])
+        merged[best_idx][1] = max(merged[best_idx][1], merged[best_idx + 1][1])
+        del merged[best_idx + 1]
+    return [(lo, hi) for lo, hi in merged]
+
+
+def _build_ja4_dict_facts_sql(table: str, eff_where: str) -> str:
+    if table == REQUEST_FACTS_V2_TABLE:
+        v6_expr = (
+            "bitAnd("
+            "reinterpretAsUInt128(reinterpretAsFixedString(ifNull(client_ip, toIPv6('::')))), "
+            f"{_V4_MAPPED_MASK_SQL}) != {_V4_MAPPED_PREFIX_SQL} "
+            "OR client_ip = toIPv6('::ffff:0.0.0.0')"
+        )
+        fb_expr = "client_ip IS NULL OR client_ip = toIPv6('::')"
+    else:
+        v6_expr = "position(client_ip, ':') > 0 OR client_ip = '0.0.0.0'"
+        fb_expr = "client_ip = '' OR client_ip = '::'"
+    return (
+        "/* sessions:ja4_dict */ SELECT custom_fields['ja4'] AS ja4, "
+        f"max(toUInt8({v6_expr})) AS has_ipv6, "
+        f"max(toUInt8({fb_expr})) AS has_fallback_ip "
+        f"FROM {table} PREWHERE {eff_where} GROUP BY ja4 LIMIT {_MAX_PACKED_JA4 + 1}"
+    )
 
 
 def _build_ja4_dict_rollup_sql(
@@ -243,9 +301,6 @@ def _build_packed_sessions_page_sql(
         v4_shift = j_bits + g_bits
         unknown_jg = unknown_jid << g_bits
         if is_v2:
-            # Constant-folded via toIPv6 so byte order matches reinterpretAsUInt128 on any host endianness.
-            v4_mapped_mask = "reinterpretAsUInt128(reinterpretAsFixedString(toIPv6('ffff:ffff:ffff:ffff:ffff:ffff::')))"
-            v4_mapped_prefix = "reinterpretAsUInt128(reinterpretAsFixedString(toIPv6('::ffff:0.0.0.0')))"
             gap_buckets_with = (
                 "\n        WITH\n"
                 "            ifNull(client_ip, toIPv6('::')) AS _ip_nn,\n"
@@ -256,7 +311,7 @@ def _build_packed_sessions_page_sql(
                 f"                AND event_timestamp < toDateTime({max_s}, 'UTC')"
             )
             ip128_expr = "_ip128_raw"
-            is_v4_expr = f"bitAnd(_ip128_raw, {v4_mapped_mask}) = {v4_mapped_prefix}"
+            is_v4_expr = f"bitAnd(_ip128_raw, {_V4_MAPPED_MASK_SQL}) = {_V4_MAPPED_PREFIX_SQL}"
         else:
             gap_buckets_with = (
                 "\n        WITH\n"
@@ -327,6 +382,8 @@ def _build_packed_sessions_page_sql(
         ip_expr = f"IPv4NumToString(toUInt32(bitShiftRight(pk, {j_bits})))"
         jid_expr = f"bitAnd(pk, {j_mask})"
         needs_fallback_expr = f"toUInt8(bitShiftRight(pk, {j_bits}) = 0 OR bitAnd(pk, {j_mask}) = {unknown_jid})"
+    empty_jid = ja4_values.index("") if "" in ja4_values else None
+    any_ja4_expr = f"max(toUInt8(jid != {empty_jid})) OVER ()" if empty_jid is not None else "toUInt8(1)"
     sql = f"""/* sessions:page */
     WITH gap_buckets AS ({gap_buckets_with}
         SELECT{gap_buckets_select},
@@ -450,7 +507,7 @@ def _build_packed_sessions_page_sql(
         is_streaming,
         count() OVER () AS total_sessions,
         toUInt8(0) AS any_rtt,
-        toUInt8(0) AS any_ja4,
+        {any_ja4_expr} AS any_ja4,
         toUInt8(0) AS any_edge,
         toUInt8(0) AS any_edge_sid,
         toUInt8(0) AS any_cmcd,
@@ -917,17 +974,18 @@ def _enrich_paginated_sessions(
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
     req_ts_sql = request_timestamp_sql(target) if request_timestamp is None else request_timestamp
-    ip_expr = REQUEST_FACTS_V2_CLIENT_IP_SQL if is_v2 else "client_ip"
     pk_idxs: list[int] = []
     pk_ips: list[str] = []
     pk_ja4s: list[str] = []
     pk_starts: list[str] = []
     pk_ends: list[str] = []
+    intervals: list[tuple[int, int]] = []
     enrich_params: dict[str, Any] = dict(params)
     min_start: datetime | None = None
     max_end: datetime | None = None
     unique_ips: list[str] = []
     seen_ips: set[str] = set()
+    has_null_ip = False
     for idx, row in enumerate(rows):
         row.setdefault("asn", None)
         row.setdefault("country", "")
@@ -938,21 +996,39 @@ def _enrich_paginated_sessions(
         s_dt, e_dt = _as_dt(row.get("session_start")), _as_dt(row.get("session_end"))
         if s_dt is None or e_dt is None:
             continue
-        if min_start is None or s_dt < min_start:
-            min_start = s_dt
-        if max_end is None or e_dt > max_end:
-            max_end = e_dt
         ip_val = str(row.get("ip") or "")
+        if is_v2:
+            if ip_val == "":
+                pk_ip_val = ""
+            else:
+                pk_ip_v6 = _v2_ip_to_ch_ipv6(ip_val)
+                if pk_ip_v6 is None:
+                    continue
+                pk_ip_val = pk_ip_v6
+        else:
+            pk_ip_val = ip_val
+        s_utc, e_utc = ensure_utc(s_dt), ensure_utc(e_dt)
+        if min_start is None or s_utc < min_start:
+            min_start = s_utc
+        if max_end is None or e_utc > max_end:
+            max_end = e_utc
+        e_utc_excl = e_utc + timedelta(milliseconds=1)
+        lo_s = int(s_utc.replace(microsecond=0).timestamp())
+        hi_s = int(e_utc_excl.replace(microsecond=0).timestamp()) + (1 if e_utc_excl.microsecond else 0)
+        if hi_s > lo_s:
+            intervals.append((lo_s, hi_s))
         ja4_val = str(row.get("ja4") or "")
-        if ip_val not in seen_ips:
-            seen_ips.add(ip_val)
-            unique_ips.append(ip_val)
+        if is_v2 and pk_ip_val == "":
+            has_null_ip = True
+        elif pk_ip_val not in seen_ips:
+            seen_ips.add(pk_ip_val)
+            unique_ips.append(pk_ip_val)
         pk_idxs.append(idx)
-        pk_ips.append(ip_val)
+        pk_ips.append(pk_ip_val)
         pk_ja4s.append(ja4_val)
         pk_starts.append(_date_value(s_dt))
         pk_ends.append(_date_value(e_dt))
-    if not pk_idxs or not unique_ips:
+    if not pk_idxs or (not unique_ips and not has_null_ip):
         return
     if min_start is not None:
         enrich_params["start_time"] = min_start
@@ -964,14 +1040,44 @@ def _enrich_paginated_sessions(
     enrich_params["en_ja4s"] = json_compat.dumps(pk_ja4s).decode("utf-8")
     enrich_params["en_starts"] = json_compat.dumps(pk_starts).decode("utf-8")
     enrich_params["en_ends"] = json_compat.dumps(pk_ends).decode("utf-8")
-    enrich_params["en_uips"] = json_compat.dumps(unique_ips).decode("utf-8")
+    if is_v2:
+        # Match raw Nullable(IPv6) literals so ClickHouse evaluates idx_client_ip bloom filter.
+        uip_v6_literals = ", ".join(f"toIPv6('{v6}')" for v6 in unique_ips)
+        if unique_ips and has_null_ip:
+            uip_in = f"(isNull(client_ip) OR client_ip IN ({uip_v6_literals}))"
+        elif has_null_ip:
+            uip_in = "isNull(client_ip)"
+        elif len(unique_ips) == 1:
+            uip_in = f"client_ip = toIPv6('{unique_ips[0]}')"
+        else:
+            uip_in = f"client_ip IN ({uip_v6_literals})"
+        if has_null_ip:
+            pk_ip_select = "toIPv6OrNull(t.2) AS pk_ip,"
+            pk_join_on = (
+                "ifNull(client_ip, toIPv6('::')) = ifNull(pk.pk_ip, toIPv6('::')) "
+                "AND isNull(client_ip) = isNull(pk.pk_ip) AND custom_fields['ja4'] = pk.pk_ja4"
+            )
+        else:
+            pk_ip_select = "toIPv6(t.2) AS pk_ip,"
+            pk_join_on = "client_ip = pk.pk_ip AND custom_fields['ja4'] = pk.pk_ja4"
+    else:
+        enrich_params["en_uips"] = json_compat.dumps(unique_ips).decode("utf-8")
+        uip_in = "client_ip IN JSONExtract({en_uips:String}, 'Array(String)')"
+        pk_ip_select = "t.2 AS pk_ip,"
+        pk_join_on = "client_ip = pk.pk_ip AND custom_fields['ja4'] = pk.pk_ja4"
+    merged_windows = _merged_enrich_time_windows(intervals)
+    time_windows_sql = ""
+    if len(merged_windows) >= 2:
+        full_span = merged_windows[-1][1] - merged_windows[0][0]
+        covered_span = sum(hi - lo for lo, hi in merged_windows)
+        if full_span > 0 and covered_span * 4 < full_span * 3:
+            time_windows_sql = f" AND {pk_range_or_expr(merged_windows)}"
     is_real_ch = is_real_clickhouse_client(service.client)
     use_prewhere = is_real_ch and not has_non_publication_subquery(where)
-    uip_in = f"{ip_expr} IN JSONExtract({{en_uips:String}}, 'Array(String)')"
     enrich_filter_sql = (
-        f"PREWHERE {where} AND {uip_in} WHERE {req_ts_sql} >= pk.pk_start AND {req_ts_sql} <= pk.pk_end "
+        f"PREWHERE {where} AND {uip_in}{time_windows_sql} WHERE {req_ts_sql} >= pk.pk_start AND {req_ts_sql} <= pk.pk_end "
         if use_prewhere
-        else f"WHERE {where} AND {uip_in} AND {req_ts_sql} >= pk.pk_start AND {req_ts_sql} <= pk.pk_end "
+        else f"WHERE {where} AND {uip_in}{time_windows_sql} AND {req_ts_sql} >= pk.pk_start AND {req_ts_sql} <= pk.pk_end "
     )
     rtt_expr = "toFloat64(`_cf_tcp_rtt`)" if is_v2 else "toFloat64OrNull(custom_fields['tcp_rtt'])"
     asn_expr = "toInt32(`_cf_asn`)" if is_v2 else "toInt32OrNull(custom_fields['asn'])"
@@ -993,7 +1099,7 @@ def _enrich_paginated_sessions(
         "WITH page_keys AS ("
         "    SELECT"
         "        t.1 AS pk_idx,"
-        "        t.2 AS pk_ip,"
+        f"        {pk_ip_select}"
         "        t.3 AS pk_ja4,"
         "        toDateTime64(t.4, 3, 'UTC') AS pk_start,"
         "        toDateTime64(t.5, 3, 'UTC') AS pk_end "
@@ -1023,7 +1129,7 @@ def _enrich_paginated_sessions(
         "        cmcd['sid'] AS en_cmcd_sid "
         f"    FROM {target} "
         "    INNER JOIN page_keys AS pk "
-        f"        ON {ip_expr} = pk.pk_ip AND custom_fields['ja4'] = pk.pk_ja4 "
+        f"        ON {pk_join_on} "
         f"    {enrich_filter_sql}"
         ") "
         "SELECT "
@@ -1250,25 +1356,43 @@ def sessions_endpoint(
                 if (cached_sem := _sessions_memo.get_with_telemetry(memo_key)) is not None:
                     return cached_sem
                 raw_page_rows = None
-                if use_slim_index and cte is fast_cte and not precise_bounds:
+                if use_slim_index and cte is fast_cte and (not precise_bounds or table == REQUEST_FACTS_V2_TABLE):
                     has_ipv6 = False
+                    skip_packed = False
                     ja4_disabled = active_fields is not None and "ja4" not in active_fields
                     if ja4_disabled:
                         ja4_values = [""]
                     else:
                         start_utc = start_dt.astimezone(UTC)
                         end_utc = end_dt.astimezone(UTC)
-                        use_rollup_ja4 = not filter_clauses and start_utc.second == 0 and end_utc.second == 0
+                        # Rollup buckets are minute-aligned; cover rolling windows with [floor, ceil).
+                        use_rollup_ja4 = not filter_clauses
+                        rollup_start = start_utc.replace(second=0, microsecond=0)
+                        rollup_end = (
+                            end_utc
+                            if end_utc.second == 0 and end_utc.microsecond == 0
+                            else end_utc.replace(second=0, microsecond=0) + timedelta(minutes=1)
+                        )
                         ja4_cache_key = service_digest_key(
                             service.service_id,
                             {
                                 "ep": "hs_sessions_ja4_dict",
                                 "cid": client_cache_token(service.client),
                                 "wm": _watermark_cache_key(service),
-                                "s": start_dt.replace(microsecond=0).isoformat()
-                                if start_time
-                                else start_dt.strftime("%Y-%m-%dT%H:%M"),
-                                "e": end_dt.isoformat() if end_time else end_dt.strftime("%Y-%m-%dT%H:%M"),
+                                "s": (
+                                    rollup_start.isoformat()
+                                    if use_rollup_ja4
+                                    else (
+                                        start_dt.replace(microsecond=0).isoformat()
+                                        if start_time
+                                        else start_dt.strftime("%Y-%m-%dT%H:%M")
+                                    )
+                                ),
+                                "e": (
+                                    rollup_end.isoformat()
+                                    if use_rollup_ja4
+                                    else (end_dt.isoformat() if end_time else end_dt.strftime("%Y-%m-%dT%H:%M"))
+                                ),
                                 "fc": list(filter_clauses),
                                 "fp": sorted((k, str(v)) for k, v in filter_params.items()),
                                 "t": request_aggregates_read_table() if use_rollup_ja4 else table,
@@ -1276,11 +1400,11 @@ def sessions_endpoint(
                         )
                         cached_ja4 = _ja4_dict_cache.get(ja4_cache_key)
                         if cached_ja4 is not None:
-                            cached_values, has_ipv6 = cached_ja4
+                            cached_values, has_ipv6, skip_packed = cached_ja4
                             ja4_values = list(cached_values)
                         elif use_rollup_ja4:
                             ja4_dict_sql, ja4_dict_params = _build_ja4_dict_rollup_sql(
-                                service.client, service.service_id, start_utc, end_utc
+                                service.client, service.service_id, rollup_start, rollup_end
                             )
                             ja4_rows = service.client.execute(ja4_dict_sql, ja4_dict_params)
                             ja4_set = {""}
@@ -1291,25 +1415,28 @@ def sessions_endpoint(
                                     ja4_set.add(str(r.get("ja4") or ""))
                             ja4_values = sorted(ja4_set)
                             if ja4_rows:
-                                _ja4_dict_cache.set(ja4_cache_key, (tuple(ja4_values), has_ipv6))
+                                _ja4_dict_cache.set(ja4_cache_key, (tuple(ja4_values), has_ipv6, False))
                         else:
-                            ja4_dict_sql = (
-                                f"/* sessions:ja4_dict */ SELECT custom_fields['ja4'] AS ja4 "
-                                f"FROM {table} PREWHERE {eff_where} GROUP BY ja4 LIMIT {_MAX_PACKED_JA4 + 1}"
-                            )
+                            ja4_dict_sql = _build_ja4_dict_facts_sql(table, eff_where)
                             ja4_rows = service.client.execute(ja4_dict_sql, params)
                             ja4_values = sorted({str(r.get("ja4") or "") for r in ja4_rows})
+                            has_ipv6 = any(int(r.get("has_ipv6") or 0) for r in ja4_rows)
+                            skip_packed = any(int(r.get("has_fallback_ip") or 0) for r in ja4_rows)
                             if ja4_values:
-                                _ja4_dict_cache.set(ja4_cache_key, (tuple(ja4_values), False))
-                    packed = _build_packed_sessions_page_sql(
-                        eff_where,
-                        ja4_values=ja4_values,
-                        base_s=int(start_dt.replace(microsecond=0).timestamp()),
-                        end_s=int(end_dt.timestamp()) + 1,
-                        sort_by=sort_by,
-                        sort_dir=sort_dir,
-                        allow_ipv6=has_ipv6,
-                        table=table,
+                                _ja4_dict_cache.set(ja4_cache_key, (tuple(ja4_values), has_ipv6, skip_packed))
+                    packed = (
+                        None
+                        if skip_packed
+                        else _build_packed_sessions_page_sql(
+                            eff_where,
+                            ja4_values=ja4_values,
+                            base_s=int(start_dt.replace(microsecond=0).timestamp()),
+                            end_s=int(end_dt.timestamp()) + 1,
+                            sort_by=sort_by,
+                            sort_dir=sort_dir,
+                            allow_ipv6=has_ipv6,
+                            table=table,
+                        )
                     )
                     if packed is not None:
                         packed_sql, ja4_params = packed
@@ -1365,7 +1492,9 @@ def sessions_endpoint(
                 use_slim_index and any(r.get("median_rtt_ms") is not None for r in rows)
             )
             has_ja4 = (
-                any(v != "" for v in packed_ja4_values) if packed_ja4_values is not None else bool(first.get("any_ja4"))
+                (bool(first.get("any_ja4")) or any(bool(r.get("ja4")) for r in rows))
+                if packed_ja4_values is not None
+                else bool(first.get("any_ja4"))
             )
             has_edge = bool(first.get("any_edge")) or (
                 use_slim_index
@@ -1377,14 +1506,6 @@ def sessions_endpoint(
             has_cmcd = bool(first.get("any_cmcd")) or (
                 use_slim_index and any(int(r.get("streaming_reqs") or 0) > 0 for r in rows)
             )
-            if use_slim_index and rows and not has_cmcd:
-                cmcd_probe = service.client.execute(
-                    "SELECT 1 AS c FROM cmcd_projection_facts WHERE service_id = {service_id:String} "
-                    "AND event_timestamp >= {start_time:DateTime64(3)} "
-                    "AND event_timestamp < {end_time:DateTime64(3)} AND cmcd['sid'] != '' LIMIT 1",
-                    params,
-                )
-                has_cmcd = bool(cmcd_probe)
         result = shape_sessions_envelope(
             sessions,
             total=total,
@@ -1438,21 +1559,31 @@ def sessions_detail(
         )
         if (cached := _sessions_memo.get_with_telemetry(memo_key)) is not None:
             return cached
-    clauses = [
-        *visible_fact_clauses("request", table=table),
-        f"{ip_expr} = {{ip:String}}",
-        "event_timestamp >= {scan_start:DateTime64(3)}",
-        "event_timestamp <= {end_time:DateTime64(3)}",
-        "precise_timestamp >= {start_time:DateTime64(3)}",
-        "precise_timestamp <= {end_time:DateTime64(3)}",
-    ]
     params: dict[str, Any] = {
         "service_id": service.service_id,
         "start_time": start_dt,
         "scan_start": start_dt.replace(microsecond=0),
         "end_time": end_dt,
-        "ip": ip,
     }
+    if is_v2:
+        if ip == "":
+            ip_clause = "isNull(client_ip)"
+        elif (ip_v6 := _v2_ip_to_ch_ipv6(ip)) is not None:
+            ip_clause = "client_ip = toIPv6({ip_v6:String})"
+            params["ip_v6"] = ip_v6
+        else:
+            ip_clause = "0 = 1"
+    else:
+        ip_clause = "client_ip = {ip:String}"
+        params["ip"] = ip
+    clauses = [
+        *visible_fact_clauses("request", table=table),
+        ip_clause,
+        "event_timestamp >= {scan_start:DateTime64(3)}",
+        "event_timestamp <= {end_time:DateTime64(3)}",
+        "precise_timestamp >= {start_time:DateTime64(3)}",
+        "precise_timestamp <= {end_time:DateTime64(3)}",
+    ]
     if ja4_filter is not None:
         clauses.append("custom_fields['ja4'] = {ja4:String}")
         params["ja4"] = ja4_filter

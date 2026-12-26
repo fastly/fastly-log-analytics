@@ -1420,16 +1420,556 @@ def test_sessions_ja4_dict_keeps_facts_when_filtered_or_partial_minute(monkeypat
     )
     flt_sql = next(sql for sql, _, _ in client_flt.calls if "sessions:ja4_dict" in sql)
     assert "FROM request_facts PREWHERE " in flt_sql
+    assert "AS has_ipv6" in flt_sql
+    assert "AS has_fallback_ip" in flt_sql
 
     client_sec = FakeRealCHClient(lambda _sql, _params: [], pending=pending)
     hs_sessions.sessions_endpoint(
         SimpleNamespace(service_id="svc-ja4-sec", client=client_sec),  # type: ignore[arg-type]
         SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc"),
         "2026-09-15T00:00:30Z",
+        "2026-09-15T01:00:15Z",
+    )
+    sec_sql, sec_params = next((sql, params) for sql, params, _ in client_sec.calls if "sessions:ja4_dict" in sql)
+    assert "FROM request_aggregates_v2 " in sec_sql
+    assert "FROM request_facts" not in sec_sql
+    assert sec_params["start"] == datetime(2026, 9, 15, 0, 0, 0, tzinfo=UTC)
+    assert sec_params["end"] == datetime(2026, 9, 15, 1, 1, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("v2_enabled", [False, True])
+def test_sessions_ja4_dict_facts_detects_ipv6_and_fallback_without_triple_scan(
+    monkeypatch: pytest.MonkeyPatch, v2_enabled: bool
+) -> None:
+    from backend.high_scale import sessions as hs_sessions
+
+    hs_sessions._ja4_dict_cache.clear()
+    hs_sessions._sessions_memo.cache.clear()
+    hs_sessions._sessions_memo._telemetry_cache.clear()
+    if v2_enabled:
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    else:
+        monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+    pending = PendingBatchSnapshot(datetime(2026, 9, 15, 2, tzinfo=UTC), {})
+    seen_v6: list[str] = []
+
+    def _v6_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "sessions:ja4_dict" in sql:
+            seen_v6.append("ja4_dict")
+            return [{"ja4": "j1", "has_ipv6": 1, "has_fallback_ip": 0}]
+        if "needs_fallback_row" in sql:
+            seen_v6.append("packed")
+            return [
+                {
+                    "ip": "2001:db8::1",
+                    "jid": 0,
+                    "session_start": "2026-09-15 00:00:00.000",
+                    "session_end": "2026-09-15 00:00:00.000",
+                    "req_count": 1,
+                    "total_sessions": 1,
+                    "any_ja4": 1,
+                    "needs_fallback": 0,
+                }
+            ]
+        if "sessions:page" in sql:
+            seen_v6.append("general")
+            return []
+        if "sessions:enrich" in sql:
+            seen_v6.append("enrich")
+            return [{"row_idx": 0, "en_unique_urls": 1, "en_country": "US"}]
+        return []
+
+    client_v6 = FakeRealCHClient(_v6_handler, pending=pending)
+    res_v6 = hs_sessions.sessions_endpoint(
+        SimpleNamespace(service_id=f"svc-flt-v6-{v2_enabled}", client=client_v6),  # type: ignore[arg-type]
+        SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc", filters={"country": ["US"]}),
+        "2026-09-15T00:00:00Z",
         "2026-09-15T01:00:00Z",
     )
-    sec_sql = next(sql for sql, _, _ in client_sec.calls if "sessions:ja4_dict" in sql)
-    assert "FROM request_facts PREWHERE " in sec_sql
+    assert seen_v6 == ["ja4_dict", "packed", "enrich"]
+    packed_sql = next(sql for sql, _, _ in client_v6.calls if "needs_fallback_row" in sql)
+    assert "ip128" in packed_sql and "AS jg" in packed_sql
+    assert res_v6["sessions"][0]["ip"] == "2001:db8::1"
+
+    seen_fb: list[str] = []
+
+    def _fb_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "sessions:ja4_dict" in sql:
+            seen_fb.append("ja4_dict")
+            return [{"ja4": "j1", "has_ipv6": 1, "has_fallback_ip": 1}]
+        if "needs_fallback_row" in sql:
+            seen_fb.append("packed")
+            return []
+        if "sessions:page" in sql:
+            seen_fb.append("general")
+            return []
+        return []
+
+    svc_fb = SimpleNamespace(
+        service_id=f"svc-flt-fb-{v2_enabled}", client=FakeRealCHClient(_fb_handler, pending=pending)
+    )
+    hs_sessions.sessions_endpoint(
+        svc_fb,  # type: ignore[arg-type]
+        SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc", filters={"country": ["US"]}),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    assert seen_fb == ["ja4_dict", "general"]
+    seen_fb.clear()
+    # Different sort misses _sessions_memo but reuses cached skip_packed=True.
+    hs_sessions.sessions_endpoint(
+        svc_fb,  # type: ignore[arg-type]
+        SessionsRequest(limit=10, sort_by="req_count", sort_dir="desc", filters={"country": ["US"]}),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    assert seen_fb == ["general"]
+
+
+def test_sessions_ja4_dict_facts_ipv6_and_fallback_detection_in_chdb() -> None:
+    import json
+    from uuid import uuid4
+
+    chdb = pytest.importorskip("chdb.session")
+    from backend.high_scale import sessions as hs_sessions
+
+    db_name = f"hs_ja4_fb_{uuid4().hex[:12]}"
+    with chdb.Session() as db:
+        db.query(f"SET session_timezone='UTC'; CREATE DATABASE {db_name}; USE {db_name}")
+        try:
+            db.query(
+                """
+                CREATE TABLE request_facts (
+                    service_id String, event_timestamp DateTime64(3, 'UTC'),
+                    client_ip String, custom_fields Map(String, String)
+                ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp);
+                CREATE TABLE request_facts_v2 (
+                    service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'),
+                    client_ip Nullable(IPv6), custom_fields Map(String, String)
+                ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp);
+                INSERT INTO request_facts VALUES
+                    ('v4', '2026-09-15 00:00:10.000', '1.2.3.4', {'ja4': 'j1'}),
+                    ('z4', '2026-09-15 00:00:10.000', '0.0.0.0', {'ja4': 'j1'}),
+                    ('v6', '2026-09-15 00:00:10.000', '2001:db8::1', {'ja4': 'j1'}),
+                    ('empty', '2026-09-15 00:00:10.000', '', {'ja4': 'j1'}),
+                    ('unspec', '2026-09-15 00:00:10.000', '::', {'ja4': 'j1'});
+                INSERT INTO request_facts_v2 VALUES
+                    ('v4', '2026-09-15 00:00:10.000', toIPv6OrNull('1.2.3.4'), {'ja4': 'j1'}),
+                    ('v4m', '2026-09-15 00:00:10.000', toIPv6OrNull('::ffff:1.2.3.4'), {'ja4': 'j1'}),
+                    ('z4', '2026-09-15 00:00:10.000', toIPv6OrNull('0.0.0.0'), {'ja4': 'j1'}),
+                    ('v6', '2026-09-15 00:00:10.000', toIPv6OrNull('2001:db8::1'), {'ja4': 'j1'}),
+                    ('null', '2026-09-15 00:00:10.000', NULL, {'ja4': 'j1'}),
+                    ('unspec', '2026-09-15 00:00:10.000', toIPv6OrNull('::'), {'ja4': 'j1'});
+                """
+            )
+            cases = [
+                ("request_facts", "v4", 0, 0),
+                ("request_facts", "z4", 1, 0),
+                ("request_facts", "v6", 1, 0),
+                ("request_facts", "empty", 0, 1),
+                ("request_facts", "unspec", 1, 1),
+                ("request_facts_v2", "v4", 0, 0),
+                ("request_facts_v2", "v4m", 0, 0),
+                ("request_facts_v2", "z4", 1, 0),
+                ("request_facts_v2", "v6", 1, 0),
+                ("request_facts_v2", "null", 1, 1),
+                ("request_facts_v2", "unspec", 1, 1),
+            ]
+            for tbl, sid, exp_v6, exp_fb in cases:
+                sql = hs_sessions._build_ja4_dict_facts_sql(tbl, f"service_id = '{sid}'")
+                rows = json.loads(str(db.query(sql, "JSON")))["data"]
+                assert len(rows) == 1, (tbl, sid, rows)
+                assert (int(rows[0]["has_ipv6"]), int(rows[0]["has_fallback_ip"])) == (exp_v6, exp_fb), (tbl, sid, rows)
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+def test_sessions_rolling_window_uses_rollup_and_keeps_exact_any_ja4_in_chdb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from uuid import uuid4
+
+    chdb = pytest.importorskip("chdb.session")
+    from backend.core.clickhouse.params import _date_value
+    from backend.high_scale import sessions as hs_sessions
+
+    hs_sessions._ja4_dict_cache.clear()
+    hs_sessions._sessions_memo.cache.clear()
+    hs_sessions._sessions_memo._telemetry_cache.clear()
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    monkeypatch.setattr(hs_sessions, "is_real_clickhouse_client", lambda _c: True)
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: None)
+
+    db_name = f"hs_roll_ja4_{uuid4().hex[:12]}"
+    vis = "00000000-0000-4000-8000-000000000001"
+    with chdb.Session() as db:
+        db.query(f"SET session_timezone='UTC'; CREATE DATABASE {db_name}; USE {db_name}")
+        try:
+            db.query(
+                f"""
+                CREATE TABLE high_scale_batch_publications
+                    (service_id String, domain String, generation String, batch_id UUID,
+                     publication_state String, manifest_version UInt64)
+                    ENGINE = ReplacingMergeTree(manifest_version)
+                    ORDER BY (service_id, domain, generation, batch_id);
+                CREATE TABLE request_aggregates_v2
+                    (service_id LowCardinality(String), bucket_start DateTime('UTC'),
+                     dimension LowCardinality(String), value String, request_count UInt64,
+                     batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2))
+                    ENGINE = MergeTree()
+                    ORDER BY (service_id, dimension, bucket_start, value, batch_id);
+                CREATE TABLE request_facts_v2 (
+                    service_id LowCardinality(String),
+                    event_timestamp DateTime64(3, 'UTC'),
+                    batch_id UUID,
+                    country LowCardinality(String),
+                    client_ip Nullable(IPv6),
+                    url String,
+                    custom_fields Map(String, String),
+                    cmcd Map(String, String),
+                    `_cf_tcp_rtt` Nullable(UInt32),
+                    `_cf_edge` Nullable(UInt8),
+                    `_cf_resp_bytes` Nullable(UInt64),
+                    `_cf_status` Nullable(UInt16),
+                    `_cf_asn` Nullable(UInt32)
+                ) ENGINE = MergeTree()
+                ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp);
+                INSERT INTO high_scale_batch_publications VALUES
+                    ('svc', 'request', '1', '{vis}', 'visible', 1),
+                    ('svc', 'request_aggregate', '1', '{vis}', 'visible', 1);
+                INSERT INTO request_aggregates_v2 VALUES
+                    ('svc', '2026-09-15 00:00:00', 'ja4', 'outside_ja4', 1, '{vis}', 'visible'),
+                    ('svc', '2026-09-15 00:10:00', 'is_ipv6', 'true', 1, '{vis}', 'visible');
+                INSERT INTO request_facts_v2 VALUES
+                    ('svc', '2026-09-15 00:00:10.000', '{vis}', 'US', toIPv6OrNull('1.2.3.4'), '/outside', {{'ja4':'outside_ja4','status':'200'}}, {{}}, NULL, 1, 10, 200, 64500),
+                    ('svc', '2026-09-15 00:05:00.250', '{vis}', 'US', toIPv6OrNull('2001:db8::1'), '/inside', {{'ja4':'','status':'200'}}, {{}}, 5000, 1, 100, 200, 64500);
+                """
+            )
+
+            class _Client:
+                def __init__(self) -> None:
+                    self.calls: list[str] = []
+
+                def rewrite_publication_fence(self, sql: str, _params: dict[str, Any] | None = None) -> str:
+                    marker = (
+                        "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+                        "WHERE service_id={service_id:String} AND domain='request' "
+                        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
+                    )
+                    return sql.replace(marker, f"batch_id = toUUID('{vis}')")
+
+                def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                    self.calls.append(sql)
+                    bound = {
+                        k: _date_value(v) if isinstance(v, datetime) else str(v) for k, v in (params or {}).items()
+                    }
+                    raw = str(db.query(sql, "JSON", params=bound)).strip()
+                    return json.loads(raw)["data"] if raw else []
+
+            client = _Client()
+            res = hs_sessions.sessions_endpoint(
+                SimpleNamespace(service_id="svc", client=client),  # type: ignore[arg-type]
+                SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc"),
+                "2026-09-15T00:00:30.100Z",
+                "2026-09-15T01:00:15.500Z",
+            )
+            assert any("sessions:ja4_dict" in q and "request_aggregates_v2" in q for q in client.calls)
+            assert any("needs_fallback_row" in q and "ip128" in q for q in client.calls)
+            assert not any("sessions:page" in q and "needs_fallback_row" not in q for q in client.calls)
+            assert not any("cmcd_projection_facts" in q for q in client.calls)
+            assert len(res["sessions"]) == 1
+            assert res["sessions"][0]["ip"] == "2001:db8::1"
+            assert res["sessions"][0]["ja4"] == ""
+            assert res["has_ja4"] is False
+            assert res["has_cmcd"] is False
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+def test_sessions_v2_enrich_and_detail_use_raw_ipv6_predicates_in_chdb(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from uuid import uuid4
+
+    chdb = pytest.importorskip("chdb.session")
+    from backend.core.clickhouse.params import _date_value
+    from backend.high_scale import sessions as hs_sessions
+    from backend.models.analytics import SessionDetailRequest
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    db_name = f"hs_v2_ip_bf_{uuid4().hex[:12]}"
+    vis = "00000000-0000-4000-8000-000000000001"
+    with chdb.Session() as db:
+        db.query(f"SET session_timezone='UTC'; CREATE DATABASE {db_name}; USE {db_name}")
+        try:
+            db.query(
+                f"""
+                CREATE TABLE high_scale_batch_publications
+                    (service_id String, domain String, generation String, batch_id UUID,
+                     publication_state String, manifest_version UInt64)
+                    ENGINE = ReplacingMergeTree(manifest_version)
+                    ORDER BY (service_id, domain, generation, batch_id);
+                CREATE TABLE request_facts_v2 (
+                    service_id LowCardinality(String),
+                    event_timestamp DateTime64(3, 'UTC'),
+                    batch_id UUID,
+                    country LowCardinality(String),
+                    client_ip Nullable(IPv6),
+                    url String,
+                    custom_fields Map(String, String),
+                    cmcd Map(String, String),
+                    `_cf_elapsed` Nullable(UInt64),
+                    `_cf_tcp_rtt` Nullable(UInt32),
+                    `_cf_edge` Nullable(UInt8),
+                    `_cf_resp_bytes` Nullable(UInt64),
+                    `_cf_status` Nullable(UInt16),
+                    `_cf_asn` Nullable(UInt32),
+                    INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 4
+                ) ENGINE = MergeTree()
+                ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp);
+                INSERT INTO high_scale_batch_publications VALUES ('svc', 'request', '1', '{vis}', 'visible', 1);
+                INSERT INTO request_facts_v2 VALUES
+                    ('svc', '2026-09-15 00:01:00.000', '{vis}', 'US', toIPv6OrNull('1.2.3.4'), '/v4', {{'ja4':'j1','ua':'A'}}, {{}}, 1000, 5000, 1, 100, 200, 64500),
+                    ('svc', '2026-09-15 00:02:00.000', '{vis}', 'CA', toIPv6OrNull('0.0.0.0'), '/z4', {{'ja4':'j1','ua':'B'}}, {{}}, 1000, 6000, 1, 100, 200, 64501),
+                    ('svc', '2026-09-15 00:03:00.000', '{vis}', 'GB', toIPv6OrNull('2001:db8::1'), '/v6', {{'ja4':'j1','ua':'C'}}, {{}}, 1000, 7000, 1, 100, 200, 64502),
+                    ('svc', '2026-09-15 00:04:00.000', '{vis}', 'DE', toIPv6OrNull('::'), '/unspec', {{'ja4':'j1','ua':'D'}}, {{}}, 1000, 8000, 0, 100, 404, 64503),
+                    ('svc', '2026-09-15 00:05:00.000', '{vis}', 'FR', NULL, '/null', {{'ja4':'j1','ua':'E'}}, {{}}, 1000, 9000, 1, 100, 500, 64504);
+                """
+            )
+
+            class _Client:
+                def __init__(self) -> None:
+                    self.calls: list[tuple[str, dict[str, Any]]] = []
+
+                def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                    self.calls.append((sql, dict(params or {})))
+                    bound = {
+                        k: _date_value(v) if isinstance(v, datetime) else str(v) for k, v in (params or {}).items()
+                    }
+                    raw = str(db.query(sql, "JSON", params=bound)).strip()
+                    return json.loads(raw)["data"] if raw else []
+
+            client = _Client()
+            svc = SimpleNamespace(service_id="svc", client=client)
+            start, end = "2026-09-15T00:00:00Z", "2026-09-15T01:00:00Z"
+            expected_detail = [
+                ("1.2.3.4", ["/v4"], "1.2.3.4"),
+                ("::ffff:1.2.3.4", ["/v4"], "1.2.3.4"),
+                ("0.0.0.0", ["/z4"], "0.0.0.0"),
+                ("2001:db8::1", ["/v6"], "2001:db8::1"),
+                ("2001:0DB8::1", ["/v6"], "2001:db8::1"),
+                ("::", ["/unspec"], "::"),
+                ("", ["/null"], ""),
+                ("not-an-ip", [], ""),
+                (" 1.2.3.4 ", [], ""),
+                ("1.2.3.4'; DROP TABLE request_facts_v2; --", [], ""),
+            ]
+            for ip_in, exp_urls, exp_ip_out in expected_detail:
+                client.calls.clear()
+                det = hs_sessions.sessions_detail(svc, SessionDetailRequest(), start, end, ip_in, "j1")  # type: ignore[arg-type]
+                sql, q_params = client.calls[0]
+                where_sql = sql.split("\n    WHERE ", 1)[1]
+                assert "replaceRegexpOne" not in where_sql and "IPv6NumToString" not in where_sql
+                assert [r["url"] for r in det["data"]] == exp_urls, (ip_in, det)
+                if exp_urls:
+                    assert det["data"][0]["ip"] == exp_ip_out
+                if ip_in == "":
+                    assert "isNull(client_ip)" in where_sql
+                elif exp_urls:
+                    assert "client_ip = toIPv6({ip_v6:String})" in where_sql
+                    assert "ip_v6" in q_params
+                else:
+                    assert "0 = 1" in where_sql
+
+            # Enrich: single IPv4 uses raw equality without regex or unused en_uips.
+            client.calls.clear()
+            single_row = [
+                {
+                    "ip": "1.2.3.4",
+                    "ja4": "j1",
+                    "session_start": "2026-09-15T00:01:00Z",
+                    "session_end": "2026-09-15T00:01:00Z",
+                    "req_count": 1,
+                }
+            ]
+            hs_sessions._enrich_paginated_sessions(
+                svc,  # type: ignore[arg-type]
+                single_row,
+                "service_id={service_id:String}",
+                {"service_id": "svc"},
+                table="request_facts_v2",
+            )
+            single_sql, single_params = client.calls[0]
+            assert "replaceRegexpOne" not in single_sql and "IPv6NumToString" not in single_sql
+            assert "client_ip = toIPv6('::ffff:1.2.3.4')" in single_sql
+            assert "client_ip = pk.pk_ip" in single_sql
+            assert "en_uips" not in single_params
+            assert single_row[0]["country"] == "US" and single_row[0]["ua"] == "A"
+
+            # Enrich: mixed IPv4 + IPv6 + unspecified '::' + NULL '' must never conflate '::' and NULL.
+            client.calls.clear()
+            mixed_rows = [
+                {
+                    "ip": "1.2.3.4",
+                    "ja4": "j1",
+                    "session_start": "2026-09-15T00:01:00Z",
+                    "session_end": "2026-09-15T00:01:00Z",
+                    "req_count": 1,
+                },
+                {
+                    "ip": "2001:db8::1",
+                    "ja4": "j1",
+                    "session_start": "2026-09-15T00:03:00Z",
+                    "session_end": "2026-09-15T00:03:00Z",
+                    "req_count": 1,
+                },
+                {
+                    "ip": "::",
+                    "ja4": "j1",
+                    "session_start": "2026-09-15T00:04:00Z",
+                    "session_end": "2026-09-15T00:04:00Z",
+                    "req_count": 1,
+                },
+                {
+                    "ip": "",
+                    "ja4": "j1",
+                    "session_start": "2026-09-15T00:05:00Z",
+                    "session_end": "2026-09-15T00:05:00Z",
+                    "req_count": 1,
+                },
+            ]
+            hs_sessions._enrich_paginated_sessions(
+                svc,  # type: ignore[arg-type]
+                mixed_rows,
+                "service_id={service_id:String}",
+                {"service_id": "svc"},
+                table="request_facts_v2",
+            )
+            mixed_sql, _ = client.calls[0]
+            assert "replaceRegexpOne" not in mixed_sql and "IPv6NumToString" not in mixed_sql
+            assert (
+                "(isNull(client_ip) OR client_ip IN (toIPv6('::ffff:1.2.3.4'), toIPv6('2001:db8::1'), toIPv6('::')))"
+                in mixed_sql
+            )
+            assert [(r["country"], r["ua"]) for r in mixed_rows] == [
+                ("US", "A"),
+                ("GB", "C"),
+                ("DE", "D"),
+                ("FR", "E"),
+            ]
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+def test_enrich_paginated_sessions_prunes_distant_time_windows() -> None:
+    from backend.high_scale import sessions as hs_sessions
+
+    client = FakeRealCHClient(lambda _sql, _p: [])
+    distant_rows = [
+        {
+            "ip": "203.0.113.10",
+            "ja4": "j1",
+            "session_start": "2026-09-08T12:00:00Z",
+            "session_end": "2026-09-08T12:05:00Z",
+            "req_count": 5,
+        },
+        {
+            "ip": "203.0.113.11",
+            "ja4": "j1",
+            "session_start": datetime(2026, 9, 15, 11, 55, 0),
+            "session_end": datetime(2026, 9, 15, 12, 0, 0),
+            "req_count": 5,
+        },
+    ]
+    hs_sessions._enrich_paginated_sessions(
+        SimpleNamespace(service_id="svc-win", client=client),  # type: ignore[arg-type]
+        distant_rows,
+        "service_id={service_id:String}",
+        {"service_id": "svc-win"},
+    )
+    distant_sql, distant_params = client.calls[0][0], client.calls[0][1]
+    assert "event_timestamp >= toDateTime(" in distant_sql and " OR (" in distant_sql
+    assert distant_params["scan_start"] == datetime(2026, 9, 8, 12, 0, 0, tzinfo=UTC)
+    assert distant_params["end_time"] == datetime(2026, 9, 15, 12, 0, 0, 1000, tzinfo=UTC)
+
+    # Naive UTC timestamp must not shift by local timezone.
+    lo_expected = int(datetime(2026, 9, 15, 11, 55, 0, tzinfo=UTC).timestamp())
+    assert f"toDateTime({lo_expected}, 'UTC')" in distant_sql
+
+    # Adjacent cluster does not add an OR disjunction.
+    client.calls.clear()
+    close_rows = [
+        {
+            "ip": "203.0.113.10",
+            "ja4": "j1",
+            "session_start": "2026-09-15T11:50:00Z",
+            "session_end": "2026-09-15T11:55:00Z",
+            "req_count": 5,
+        },
+        {
+            "ip": "203.0.113.11",
+            "ja4": "j1",
+            "session_start": "2026-09-15T11:56:00Z",
+            "session_end": "2026-09-15T12:00:00Z",
+            "req_count": 5,
+        },
+    ]
+    hs_sessions._enrich_paginated_sessions(
+        SimpleNamespace(service_id="svc-win", client=client),  # type: ignore[arg-type]
+        close_rows,
+        "service_id={service_id:String}",
+        {"service_id": "svc-win"},
+    )
+    assert " OR (" not in client.calls[0][0]
+
+    # Many disjoint windows are capped to _MAX_ENRICH_TIME_WINDOWS.
+    many_intervals = [(i * 3600, i * 3600 + 60) for i in range(40)]
+    merged = hs_sessions._merged_enrich_time_windows(many_intervals)
+    assert len(merged) == hs_sessions._MAX_ENRICH_TIME_WINDOWS
+    assert merged[0][0] == 0 and merged[-1][1] == 39 * 3600 + 60
+
+
+def test_sessions_skips_cmcd_projection_facts_probe_when_cfg_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale import sessions as hs_sessions
+
+    hs_sessions._ja4_dict_cache.clear()
+    hs_sessions._sessions_memo.cache.clear()
+    hs_sessions._sessions_memo._telemetry_cache.clear()
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: None)
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "cmcd_projection_facts" in sql:
+            raise AssertionError(f"unexpected cmcd_projection_facts probe: {sql}")
+        if "sessions:ja4_dict" in sql:
+            return [{"ja4": "j1", "has_ipv6": 0}]
+        if "needs_fallback_row" in sql:
+            return [
+                {
+                    "ip": "203.0.113.10",
+                    "jid": 1,
+                    "session_start": "2026-09-15 00:00:00.000",
+                    "session_end": "2026-09-15 00:01:00.000",
+                    "req_count": 2,
+                    "total_sessions": 1,
+                    "any_ja4": 1,
+                    "needs_fallback": 0,
+                }
+            ]
+        if "sessions:enrich" in sql:
+            return [{"row_idx": 0, "en_unique_urls": 1, "en_country": "US", "en_streaming_reqs": 0}]
+        return []
+
+    pending = PendingBatchSnapshot(datetime(2026, 9, 15, 2, tzinfo=UTC), {})
+    client = FakeRealCHClient(_handler, pending=pending)
+    res = hs_sessions.sessions_endpoint(
+        SimpleNamespace(service_id="svc-no-cmcd-probe", client=client),  # type: ignore[arg-type]
+        SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc"),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    assert not any("cmcd_projection_facts" in sql for sql, _, _ in client.calls)
+    assert res["has_cmcd"] is False
 
 
 def test_sessions_ja4_dict_rollup_parity_in_chdb(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
