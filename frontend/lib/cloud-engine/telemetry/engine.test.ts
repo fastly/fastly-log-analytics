@@ -3686,19 +3686,32 @@ describe("tagged compact files (Rust parity)", () => {
     expect(url.pathname).toBe("/api/logs/live");
     expect(url.searchParams.get("kinds")).toBe("cron_runs,ingest_files");
     expect(url.searchParams.get("since")).toBe(String(t0));
-    // Mixed slim/full batch must omit slim=1 so full details are fetched.
-    expect(url.searchParams.get("slim")).toBeNull();
+    // Non-cron ingest_files does not block slim=1 when cron_runs opts into slim.
+    expect(url.searchParams.get("slim")).toBe("1");
     expect(cron.rows.map((r) => r.event_id)).toEqual(["c-new"]);
     expect(ingest.bytes).toBe(128);
 
-    // Settled cache was warmed at minFromMs with full details, serving both t0 and non-slim callers.
-    const cronWide = await readLogs(src, {
+    // Settled cache was warmed at minFromMs with slim=1 for cron_runs, so slim callers reuse it
+    // while non-slim callers must fetch full details.
+    const cronWideSlim = await readLogs(src, {
+      kind: "cron_runs",
+      from: new Date(t0).toISOString(),
+      to: new Date(t2).toISOString(),
+      slim: true,
+    });
+    expect(liveUrls).toHaveLength(1);
+    expect(cronWideSlim.rows.map((r) => r.event_id)).toEqual(["c-new", "c-old"]);
+
+    const cronWideFull = await readLogs(src, {
       kind: "cron_runs",
       from: new Date(t0).toISOString(),
       to: new Date(t2).toISOString(),
     });
-    expect(liveUrls).toHaveLength(1);
-    expect(cronWide.rows.map((r) => r.event_id)).toEqual(["c-new", "c-old"]);
+    expect(liveUrls).toHaveLength(2);
+    const fullUrl = new URL(liveUrls[1], "http://x");
+    expect(fullUrl.pathname).toBe("/api/logs/cron_runs/live");
+    expect(fullUrl.searchParams.get("slim")).toBeNull();
+    expect(cronWideFull.rows).toEqual([]);
 
     // Truncation must be preserved when slicing an entry whose fromMs > minFromMs.
     clearOpsDecodedCache();
