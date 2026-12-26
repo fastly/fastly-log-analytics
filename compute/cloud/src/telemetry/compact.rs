@@ -662,32 +662,85 @@ fn next_chunk(kind: LogKind, uncovered: &[Window], cap: usize) -> Vec<Window> {
     Vec::new()
 }
 
-fn read_rows(
+fn read_batches(
     store: &Store<'_, impl Runtime>,
     cdn_key: &str,
     kind: LogKind,
     key: &str,
-) -> Result<(Vec<Value>, u64), String> {
+) -> Result<(Vec<arrow_array::RecordBatch>, u64), String> {
     let bytes = store
         .get(cdn_key, key, CDN_READ_LIMIT)?
         .ok_or_else(|| format!("compact_source_missing:{key}"))?;
     let size = bytes.len() as u64;
-    Ok((schema::from_parquet(kind, bytes)?, size))
+    Ok((schema::read_batches(kind, bytes)?, size))
 }
 
-fn ts_ms(row: &Value) -> i64 {
-    row["timestamp"].as_i64().unwrap_or(0)
-}
+fn merge_order(_kind: LogKind, batches: &[arrow_array::RecordBatch]) -> Vec<(u32, u32)> {
+    use arrow_array::{Array, StringArray, TimestampMillisecondArray};
+    use std::collections::HashSet;
 
-fn merge(rows: Vec<Value>) -> Vec<Value> {
-    let mut rows = rows;
-    rows.sort_by(|a, b| {
-        (ts_ms(a), a["event_id"].as_str().unwrap_or_default())
-            .cmp(&(ts_ms(b), b["event_id"].as_str().unwrap_or_default()))
+    let cols: Vec<(Option<&TimestampMillisecondArray>, Option<&StringArray>)> = batches
+        .iter()
+        .map(|b| {
+            let ts = b
+                .column_by_name("timestamp")
+                .and_then(|a| a.as_any().downcast_ref::<TimestampMillisecondArray>());
+            let eid = b
+                .column_by_name("event_id")
+                .and_then(|a| a.as_any().downcast_ref::<StringArray>());
+            (ts, eid)
+        })
+        .collect();
+    fn ts_of<'a>(
+        cols: &[(
+            Option<&'a TimestampMillisecondArray>,
+            Option<&'a StringArray>,
+        )],
+        bi: u32,
+        ri: u32,
+    ) -> i64 {
+        cols[bi as usize]
+            .0
+            .filter(|a| a.is_valid(ri as usize))
+            .map_or(0, |a| a.value(ri as usize))
+    }
+    fn eid_of<'a>(
+        cols: &[(
+            Option<&'a TimestampMillisecondArray>,
+            Option<&'a StringArray>,
+        )],
+        bi: u32,
+        ri: u32,
+    ) -> &'a str {
+        cols[bi as usize]
+            .1
+            .filter(|a| a.is_valid(ri as usize))
+            .map_or("", |a| a.value(ri as usize))
+    }
+
+    let total_rows: usize = batches.iter().map(arrow_array::RecordBatch::num_rows).sum();
+    let mut entries: Vec<(i64, u32, u32)> = Vec::with_capacity(total_rows);
+    for (bi, batch) in batches.iter().enumerate() {
+        let bi = u32::try_from(bi).expect("batch index fits u32");
+        for ri in 0..batch.num_rows() {
+            let ri = u32::try_from(ri).expect("row index fits u32");
+            entries.push((ts_of(&cols, bi, ri), bi, ri));
+        }
+    }
+    entries.sort_unstable_by(|&(ta, ba, ra), &(tb, bb, rb)| {
+        (ta, eid_of(&cols, ba, ra), ba, ra).cmp(&(tb, eid_of(&cols, bb, rb), bb, rb))
     });
-    let mut seen = BTreeSet::new();
-    rows.retain(|row| seen.insert(row["event_id"].as_str().unwrap_or_default().to_owned()));
-    rows
+
+    // Deduplicate on `event_id` alone so cross-timestamp duplicates keep the earliest row.
+    let mut seen: HashSet<&str, ahash::RandomState> =
+        HashSet::with_capacity_and_hasher(entries.len(), ahash::RandomState::new());
+    let mut order = Vec::with_capacity(entries.len());
+    for &(_, bi, ri) in &entries {
+        if seen.insert(eid_of(&cols, bi, ri)) {
+            order.push((bi, ri));
+        }
+    }
+    order
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1028,7 +1081,7 @@ fn compact_day<R: Runtime>(
             if chunk_key_len(&prefix, &chunk) > crate::ingest::api::MAX_KEY_BYTES {
                 return Ok(Some(DayOutcome::Done));
             }
-            let mut rows = Vec::new();
+            let mut batches = Vec::new();
             let mut fetched = 0usize;
             let mut stopped_early = false;
             for window in &chunk {
@@ -1040,7 +1093,7 @@ fn compact_day<R: Runtime>(
                     }
                     return Ok(Some(DayOutcome::Budget));
                 }
-                let (decoded, size) = read_rows(store, cdn_key, kind, &window.key)?;
+                let (decoded, size) = read_batches(store, cdn_key, kind, &window.key)?;
                 report.bytes_read += size;
                 if heap_over(runtime) {
                     drop(decoded);
@@ -1051,17 +1104,18 @@ fn compact_day<R: Runtime>(
                     }
                     return Ok(Some(DayOutcome::Budget));
                 }
-                rows.extend(decoded);
+                batches.extend(decoded);
                 fetched += 1;
             }
             if stopped_early {
                 chunk.truncate(fetched);
             }
-            let rows = merge(rows);
+            let order = merge_order(kind, &batches);
+            let merged_rows = order.len() as u64;
             let a = chunk.iter().map(|w| w.start).min().unwrap();
             let b = chunk.iter().map(|w| w.end).max().unwrap();
             let names: Vec<String> = chunk.iter().map(|w| w.key.clone()).collect();
-            let key = compact_key(&prefix, a, b, &names, rows.len() as u64);
+            let key = compact_key(&prefix, a, b, &names, merged_rows);
             if key.len() > crate::ingest::api::MAX_KEY_BYTES {
                 return Ok(Some(if stopped_early {
                     DayOutcome::Budget
@@ -1086,7 +1140,9 @@ fn compact_day<R: Runtime>(
                     "compact_tag_collision:{key}"
                 ))));
             }
-            let body = schema::to_parquet(kind, &rows)?;
+            let body = schema::write_merged_batches(kind, &batches, &order)?;
+            drop(order);
+            drop(batches);
             let written = body.len() as u64;
             store.put(&key, body)?;
             if let Some(objects) = cached_objects.as_mut() {
@@ -1098,7 +1154,7 @@ fn compact_day<R: Runtime>(
             }
             report.chunks += 1;
             report.sources += chunk.len() as u64;
-            report.rows += rows.len() as u64;
+            report.rows += merged_rows;
             report.bytes_written += written;
             if !delete_or_enqueue(
                 store,
@@ -1443,21 +1499,91 @@ pub(in crate::telemetry) mod tests {
 
     #[test]
     fn merge_orders_by_time_then_event_id_and_keeps_the_first_duplicate() {
-        let rows = vec![
-            json!({"timestamp": 2, "event_id": "b", "n": 0}),
-            json!({"timestamp": 1, "event_id": "z", "n": 1}),
-            json!({"timestamp": 2, "event_id": "a", "n": 2}),
-            json!({"event_id": "c", "n": 3}),
-            json!({"timestamp": 2, "event_id": "a", "n": 4}),
-            json!({"timestamp": 1, "n": 5}),
-            json!({"timestamp": 1, "event_id": "", "n": 6}),
-            json!({"timestamp": 3, "event_id": "z", "n": 7}),
+        use arrow_array::{Int64Array, RecordBatch, StringArray, TimestampMillisecondArray};
+        use arrow_schema::{DataType, Field, Schema, TimeUnit};
+        use std::sync::Arc;
+
+        let batch_schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("event_id", DataType::Utf8, true),
+            Field::new("n", DataType::Int64, false),
+        ]));
+        let make_batch = |ts: Vec<Option<i64>>, eid: Vec<Option<&str>>, n: Vec<i64>| {
+            RecordBatch::try_new(
+                batch_schema.clone(),
+                vec![
+                    Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")),
+                    Arc::new(StringArray::from(eid)),
+                    Arc::new(Int64Array::from(n)),
+                ],
+            )
+            .unwrap()
+        };
+        let batches = vec![
+            make_batch(
+                vec![Some(2), Some(1), Some(2), None],
+                vec![Some("b"), Some("z"), Some("a"), Some("c")],
+                vec![0, 1, 2, 3],
+            ),
+            make_batch(
+                vec![Some(2), Some(1), Some(1), Some(3)],
+                vec![Some("a"), None, Some(""), Some("z")],
+                vec![4, 5, 6, 7],
+            ),
+            make_batch(
+                vec![Some(2), Some(0), Some(0)],
+                vec![Some("a"), Some("m"), Some("m")],
+                vec![8, 9, 10],
+            ),
         ];
-        let order: Vec<u64> = merge(rows)
-            .iter()
-            .map(|row| row["n"].as_u64().unwrap())
-            .collect();
-        assert_eq!(order, [3, 5, 1, 2, 0]);
+        let picked = |batches: &[RecordBatch], order: &[(u32, u32)]| -> Vec<i64> {
+            order
+                .iter()
+                .map(|&(b, r)| {
+                    batches[b as usize]
+                        .column_by_name("n")
+                        .unwrap()
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .value(r as usize)
+                })
+                .collect()
+        };
+        let first_two = merge_order(LogKind::ApiTelemetry, &batches[..2]);
+        assert_eq!(picked(&batches[..2], &first_two), [3, 5, 1, 2, 0]);
+
+        let all = merge_order(LogKind::ApiTelemetry, &batches);
+        assert_eq!(picked(&batches, &all), [3, 9, 5, 1, 2, 0]);
+
+        // Missing or wrong-typed timestamp normalizes to 0 and event_id normalizes to "".
+        let wrong_typed = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("timestamp", DataType::Utf8, true),
+                Field::new("event_id", DataType::Int64, true),
+                Field::new("n", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec![Some("999")])),
+                Arc::new(Int64Array::from(vec![Some(123)])),
+                Arc::new(Int64Array::from(vec![10])),
+            ],
+        )
+        .unwrap();
+        let zero_ts = make_batch(vec![Some(0)], vec![Some("d")], vec![20]);
+        let missing_cols = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![30]))],
+        )
+        .unwrap();
+        let fallback_batches = vec![wrong_typed, zero_ts, missing_cols];
+        let fallback_order = merge_order(LogKind::ApiTelemetry, &fallback_batches);
+        assert_eq!(fallback_order, [(0, 0), (1, 0)]);
+        assert_eq!(picked(&fallback_batches, &fallback_order), [10, 20]);
     }
 
     fn window(start: u64, size: u64, rows: u64) -> Window {

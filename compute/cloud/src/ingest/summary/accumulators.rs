@@ -7,13 +7,13 @@ use super::schema::{
 use crate::ingest::arrow::col;
 use crate::ingest::cache_state::{self, CacheState, Outcome};
 use crate::ingest::convert::FastMap;
-use crate::ingest::hist::{self, Hist};
+use crate::ingest::hist::{self, AccumHist, Hist, DENSE_PROMOTE_AT};
 use crate::ingest::hll::{hash as hll_hash, Hll, HllBuilder};
 use arrow_array::{
     Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
     TimestampMillisecondArray,
 };
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, cell::Cell, collections::BTreeMap};
 
 pub(super) const NO_IP: u32 = u32::MAX;
 
@@ -897,6 +897,60 @@ pub(super) fn add_lat(hists: &mut [Hist], lat: &Lat, which: &[usize]) {
     }
 }
 
+const MAX_DENSE_HISTS: usize = 256;
+
+thread_local! {
+    static DENSE_BUDGET_LEFT: Cell<usize> = const { Cell::new(MAX_DENSE_HISTS) };
+}
+
+#[derive(Default)]
+struct BudgetedHist(AccumHist);
+
+impl BudgetedHist {
+    #[inline]
+    fn add_slot(&mut self, v: i64, s: i16) {
+        match &mut self.0 {
+            AccumHist::Dense(_) => {
+                let mut unused = 0;
+                self.0.add_slot_budget(v, s, &mut unused);
+            }
+            AccumHist::Sparse(h) if h.buckets.len() < DENSE_PROMOTE_AT => {
+                h.add_slot(v, s);
+            }
+            AccumHist::Sparse(_) => {
+                DENSE_BUDGET_LEFT.with(|b| {
+                    let mut left = b.get();
+                    self.0.add_slot_budget(v, s, &mut left);
+                    b.set(left);
+                });
+            }
+        }
+    }
+
+    #[inline]
+    fn to_bytes(&self) -> Option<Vec<u8>> {
+        self.0.to_bytes()
+    }
+}
+
+impl Drop for BudgetedHist {
+    fn drop(&mut self) {
+        if matches!(self.0, AccumHist::Dense(_)) {
+            DENSE_BUDGET_LEFT.with(|b| {
+                b.set(b.get().saturating_add(1).min(MAX_DENSE_HISTS));
+            });
+        }
+    }
+}
+
+fn add_lat_budgeted(hists: &mut [BudgetedHist], lat: &Lat, which: &[usize]) {
+    for (h, &k) in hists.iter_mut().zip(which) {
+        if let Some((v, slot)) = lat[k] {
+            h.add_slot(v, slot);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Dim<'a> {
     pub(super) requests: i64,
@@ -987,7 +1041,7 @@ pub(super) struct FilteredAgg {
     pub(super) retrans: i64,
     pub(super) elapsed: (f64, i64),
     pub(super) delivery: (f64, i64),
-    pub(super) hists: [Hist; 5],
+    hists: [BudgetedHist; 5],
 }
 
 impl FilteredAgg {
@@ -1034,11 +1088,11 @@ impl FilteredAgg {
             self.delivery.0 += d;
             self.delivery.1 += 1;
         }
-        add_lat(&mut self.hists, &n.lat, &[0, 1, 2, 3, 4]);
+        add_lat_budgeted(&mut self.hists, &n.lat, &[0, 1, 2, 3, 4]);
     }
 
     pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
-        let blobs = self.hists.each_ref().map(Hist::to_bytes);
+        let blobs = self.hists.each_ref().map(BudgetedHist::to_bytes);
         let mut row = vec![
             (C::Bundle, V::S("filtered_rollups")),
             (C::Bucket, V::I(bucket)),
@@ -1601,6 +1655,108 @@ pub(super) fn asset_type<'a>(
     }
 }
 
+const SLICE_DENSE_THRESHOLD: usize = 8;
+const MAX_DENSE_SLICES: usize = 64;
+
+const _: () = assert!(PIVOT_FIELDS.len() == 1);
+const _: () = assert!(PIVOT_K <= MAX_DENSE_SLICES);
+
+pub(super) enum Slices {
+    Sparse(Vec<(u16, i64)>),
+    Dense(Vec<i64>),
+}
+
+impl Default for Slices {
+    fn default() -> Self {
+        Self::Sparse(Vec::new())
+    }
+}
+
+pub(super) enum SlicesDrain<'a> {
+    Sparse(std::vec::Drain<'a, (u16, i64)>),
+    Dense(std::iter::Enumerate<std::vec::Drain<'a, i64>>),
+}
+
+impl Iterator for SlicesDrain<'_> {
+    type Item = (u32, i64);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Sparse(iter) => iter.next().map(|(s, n)| (slice_id(0, s), n)),
+            Self::Dense(iter) => {
+                for (s, n) in iter.by_ref() {
+                    if n != 0 {
+                        return Some((slice_id(0, s as u16), n));
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+impl Slices {
+    #[inline]
+    pub(super) fn inc(&mut self, slot: u16) {
+        match self {
+            Self::Sparse(entries) => {
+                if let Some((_, n)) = entries.iter_mut().find(|(s, _)| *s == slot) {
+                    *n += 1;
+                    return;
+                }
+                let idx = usize::from(slot);
+                if entries.len() >= SLICE_DENSE_THRESHOLD
+                    && idx < MAX_DENSE_SLICES
+                    && entries
+                        .iter()
+                        .all(|&(s, _)| usize::from(s) < MAX_DENSE_SLICES)
+                {
+                    let max_idx = entries
+                        .iter()
+                        .map(|&(s, _)| usize::from(s))
+                        .fold(idx, usize::max);
+                    let len = (max_idx + 1).next_power_of_two().min(MAX_DENSE_SLICES);
+                    let mut counts = vec![0i64; len];
+                    for &(s, n) in entries.iter() {
+                        counts[usize::from(s)] = n;
+                    }
+                    counts[idx] = 1;
+                    *self = Self::Dense(counts);
+                } else {
+                    entries.push((slot, 1));
+                }
+            }
+            Self::Dense(counts) => {
+                let idx = usize::from(slot);
+                if idx >= MAX_DENSE_SLICES {
+                    let mut sparse: Vec<(u16, i64)> = counts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &n)| (n != 0).then_some((i as u16, n)))
+                        .collect();
+                    sparse.push((slot, 1));
+                    *self = Self::Sparse(sparse);
+                    return;
+                }
+                if idx >= counts.len() {
+                    let len = (idx + 1).next_power_of_two().min(MAX_DENSE_SLICES);
+                    counts.resize(len, 0);
+                }
+                counts[idx] += 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn drain(&mut self, _: std::ops::RangeFull) -> SlicesDrain<'_> {
+        match self {
+            Self::Sparse(entries) => SlicesDrain::Sparse(entries.drain(..)),
+            Self::Dense(counts) => SlicesDrain::Dense(counts.drain(..).enumerate()),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FieldAgg {
     pub(super) count: i64,
@@ -1608,15 +1764,17 @@ pub(super) struct FieldAgg {
     pub(super) ips: Vec<u32>,
     /// Counts per pivot slice, keyed by [`slice_id`]: one hash lookup counts a key for the field
     /// and for its slices.
-    pub(super) slices: Vec<(u32, i64)>,
+    pub(super) slices: Slices,
 }
 
 pub(super) fn slice_id(pivot: usize, slot: u16) -> u32 {
     ((pivot as u32) << 16) | u32::from(slot)
 }
 
+#[cfg(test)]
 pub(super) type RowSlots = [u16; PIVOT_FIELDS.len()];
 
+#[cfg(test)]
 #[inline]
 pub(super) fn count_key<'a>(
     aggs: &mut FastMap<Key<'a>, FieldAgg>,
@@ -1626,14 +1784,9 @@ pub(super) fn count_key<'a>(
 ) {
     let agg = aggs.entry(key).or_default();
     agg.count += 1;
-    for (p, &slot) in slots.iter().enumerate() {
-        if slot != NO_SLICE {
-            let id = slice_id(p, slot);
-            match agg.slices.iter_mut().find(|(s, _)| *s == id) {
-                Some((_, n)) => *n += 1,
-                None => agg.slices.push((id, 1)),
-            }
-        }
+    let slot = slots[0];
+    if slot != NO_SLICE {
+        agg.slices.inc(slot);
     }
     if ip_id != NO_IP {
         agg.ip_rows += 1;
@@ -1755,8 +1908,8 @@ pub(super) struct FilteredNetAgg<'a> {
     pub(super) delivery: (f64, i64),
     pub(super) throughput: (f64, i64),
     pub(super) label: Option<&'a str>,
-    pub(super) rtt_hist: Hist,
-    pub(super) ttfb_hist: Hist,
+    rtt_hist: BudgetedHist,
+    ttfb_hist: BudgetedHist,
 }
 
 impl<'a> FilteredNetAgg<'a> {
@@ -1956,7 +2109,7 @@ pub(super) struct FilteredNetSeriesAgg<'a> {
     pub(super) geo: Option<(f64, f64, i64)>,
     pub(super) label: Option<&'a str>,
     pub(super) metro: Option<i64>,
-    pub(super) rtt_hist: Hist,
+    rtt_hist: BudgetedHist,
 }
 
 impl<'a> FilteredNetSeriesAgg<'a> {
@@ -2281,7 +2434,31 @@ impl SpaceSaving {
 
 #[cfg(test)]
 mod tests {
-    use super::asset_type;
+    use super::*;
+
+    fn test_net(lat: Lat) -> Net<'static> {
+        Net {
+            status: Some(200),
+            s5: false,
+            cache: cache_state::classify(Some("HIT")),
+            bytes: 128,
+            lat_us: Some(1_000.0),
+            ost: None,
+            rtt: None,
+            ploss: None,
+            cwnd: None,
+            rttvar: None,
+            retrans: false,
+            geo: None,
+            metro: None,
+            as_name: None,
+            country: "US",
+            city: "NYC",
+            proto: "h2",
+            asn: 12345,
+            lat,
+        }
+    }
 
     #[test]
     fn asset_type_accepts_canonical_labels_and_legacy_mime_prefixes() {
@@ -2311,5 +2488,148 @@ mod tests {
             asset_type(Some("Custom"), Some("js"), Some("/a.js")),
             "Custom"
         );
+    }
+
+    #[test]
+    fn slices_promote_sparse_to_dense_and_preserve_drain_parity() {
+        let mut aggs: FastMap<Key<'_>, FieldAgg> = FastMap::default();
+        let mut expected: BTreeMap<u32, i64> = BTreeMap::new();
+        let key = Key::S("ok");
+        let first_eight = [0u16, 3, 7, 12, 19, 31, 45, 63];
+        for &slot in &first_eight {
+            count_key(&mut aggs, key, NO_IP, &[slot]);
+            *expected.entry(slice_id(0, slot)).or_default() += 1;
+        }
+        count_key(&mut aggs, key, NO_IP, &[3]);
+        *expected.entry(slice_id(0, 3)).or_default() += 1;
+        count_key(&mut aggs, key, NO_IP, &[NO_SLICE]);
+        assert!(matches!(
+            aggs[&key].slices,
+            Slices::Sparse(ref v) if v.len() == SLICE_DENSE_THRESHOLD
+        ));
+
+        for &slot in &[5u16, 5, 22, 63] {
+            count_key(&mut aggs, key, NO_IP, &[slot]);
+            *expected.entry(slice_id(0, slot)).or_default() += 1;
+        }
+        assert!(matches!(
+            aggs[&key].slices,
+            Slices::Dense(ref v) if v.len() <= MAX_DENSE_SLICES
+        ));
+
+        let drained: BTreeMap<u32, i64> = aggs.get_mut(&key).unwrap().slices.drain(..).collect();
+        assert_eq!(drained, expected);
+        assert!(drained.values().all(|&n| n != 0));
+
+        count_key(&mut aggs, key, NO_IP, &[2]);
+        let reused: Vec<(u32, i64)> = aggs.get_mut(&key).unwrap().slices.drain(..).collect();
+        assert_eq!(reused, vec![(slice_id(0, 2), 1)]);
+
+        let mut pre_oor = Slices::default();
+        let mut pre_expected: BTreeMap<u32, i64> = BTreeMap::new();
+        for slot in [0u16, 1, 2, 3, 4, 5, 6, 7, 64] {
+            pre_oor.inc(slot);
+            *pre_expected.entry(slice_id(0, slot)).or_default() += 1;
+        }
+        assert!(matches!(pre_oor, Slices::Sparse(ref v) if v.len() == 9));
+        let pre_drained: BTreeMap<u32, i64> = pre_oor.drain(..).collect();
+        assert_eq!(pre_drained, pre_expected);
+
+        let mut mid_oor = Slices::default();
+        let mut mid_expected: BTreeMap<u32, i64> = BTreeMap::new();
+        for slot in [0u16, 1, 2, 3, 4, 5, 6, 64, 7] {
+            mid_oor.inc(slot);
+            *mid_expected.entry(slice_id(0, slot)).or_default() += 1;
+        }
+        assert!(matches!(mid_oor, Slices::Sparse(ref v) if v.len() == 9));
+        let mid_drained: BTreeMap<u32, i64> = mid_oor.drain(..).collect();
+        assert_eq!(mid_drained, mid_expected);
+
+        let mut post_oor = Slices::default();
+        let mut post_expected: BTreeMap<u32, i64> = BTreeMap::new();
+        for slot in 0u16..9 {
+            post_oor.inc(slot);
+            *post_expected.entry(slice_id(0, slot)).or_default() += 1;
+        }
+        assert!(matches!(post_oor, Slices::Dense(_)));
+        post_oor.inc(64);
+        *post_expected.entry(slice_id(0, 64)).or_default() += 1;
+        assert!(matches!(post_oor, Slices::Sparse(_)));
+        let post_drained: BTreeMap<u32, i64> = post_oor.drain(..).collect();
+        assert_eq!(post_drained, post_expected);
+    }
+
+    #[test]
+    fn filtered_aggs_budgeted_hist_promotes_matches_hist_and_releases_budget() {
+        let start_budget = DENSE_BUDGET_LEFT.with(Cell::get);
+        assert_eq!(start_budget, MAX_DENSE_HISTS);
+
+        let mut samples: Vec<i64> = (0..20).map(|i| hist::BOUNDS[i * 25]).collect();
+        samples.extend([0, 50, 80_000_000, hist::BOUNDS[0], hist::BOUNDS[25]]);
+
+        {
+            let mut filtered = FilteredAgg::default();
+            let mut net_dim = FilteredNetAgg::default();
+            let mut net_tx = FilteredNetAgg::default();
+            let mut series = FilteredNetSeriesAgg::default();
+            let mut map_agg = FilteredNetSeriesAgg::default();
+            let mut plain = Hist::default();
+
+            for &v in &samples {
+                let p = lat(Some(v));
+                plain.add_slot(v, p.unwrap().1);
+                let n = test_net([p, p, p, p, p]);
+                filtered.add(&n, None, None);
+                net_dim.add_dim(&n, false, true);
+                net_tx.add_transport(128, p, None, None, None);
+                series.add_series(&n, false);
+                map_agg.add_map(&n);
+            }
+
+            let expected = plain.to_bytes();
+            for h in &filtered.hists {
+                assert!(matches!(h.0, AccumHist::Dense(_)));
+                assert_eq!(h.to_bytes(), expected);
+            }
+            assert!(matches!(net_dim.rtt_hist.0, AccumHist::Dense(_)));
+            assert!(matches!(net_dim.ttfb_hist.0, AccumHist::Dense(_)));
+            assert!(matches!(net_tx.rtt_hist.0, AccumHist::Dense(_)));
+            assert!(matches!(series.rtt_hist.0, AccumHist::Dense(_)));
+            assert!(matches!(map_agg.rtt_hist.0, AccumHist::Dense(_)));
+            assert_eq!(net_dim.rtt_hist.to_bytes(), expected);
+            assert_eq!(net_dim.ttfb_hist.to_bytes(), expected);
+            assert_eq!(net_tx.rtt_hist.to_bytes(), expected);
+            assert_eq!(series.rtt_hist.to_bytes(), expected);
+            assert_eq!(map_agg.rtt_hist.to_bytes(), expected);
+            assert_eq!(DENSE_BUDGET_LEFT.with(Cell::get), start_budget - 10);
+        }
+        assert_eq!(DENSE_BUDGET_LEFT.with(Cell::get), start_budget);
+
+        {
+            let mut aggs: Vec<FilteredNetSeriesAgg<'_>> = (0..MAX_DENSE_HISTS)
+                .map(|_| {
+                    let mut s = FilteredNetSeriesAgg::default();
+                    for &v in &samples {
+                        let p = lat(Some(v));
+                        s.add_series(&test_net([p, p, p, p, p]), false);
+                    }
+                    assert!(matches!(s.rtt_hist.0, AccumHist::Dense(_)));
+                    s
+                })
+                .collect();
+            assert_eq!(DENSE_BUDGET_LEFT.with(Cell::get), 0);
+
+            let mut overflow = FilteredNetSeriesAgg::default();
+            let mut plain = Hist::default();
+            for &v in &samples {
+                let p = lat(Some(v));
+                plain.add_slot(v, p.unwrap().1);
+                overflow.add_series(&test_net([p, p, p, p, p]), false);
+            }
+            assert!(matches!(overflow.rtt_hist.0, AccumHist::Sparse(_)));
+            assert_eq!(overflow.rtt_hist.to_bytes(), plain.to_bytes());
+            aggs.push(overflow);
+        }
+        assert_eq!(DENSE_BUDGET_LEFT.with(Cell::get), start_budget);
     }
 }

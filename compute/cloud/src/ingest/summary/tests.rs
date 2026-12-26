@@ -1072,7 +1072,7 @@ mod accessor_tests {
 
     #[test]
     fn write_summary_streams_multiple_row_groups_and_keeps_shield_join_on_row_zero() {
-        use super::super::schema::{MAX_SUMMARY_RG_ROWS, SHIELD_JOIN, SHIELD_LEG_BYTES};
+        use super::super::schema::{SHIELD_JOIN, SHIELD_LEG_BYTES, WINDOW_SUMMARY_RG_ROWS};
         use bytes::Bytes;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         let start = 1_700_000_000;
@@ -1088,11 +1088,20 @@ mod accessor_tests {
             }
         }
         let marker = format!("{}:", hex::encode(bits));
-        // 1,200 distinct URLs/IPs pushes summary output well past MAX_SUMMARY_RG_ROWS (4,096).
-        let n = 1_200;
+        // 2,000 distinct values across 9 summary fields yields >23,000 rows, exceeding WINDOW_SUMMARY_RG_ROWS (16,384).
+        let n = 2_000;
         let ts: Vec<i64> = (0..n).map(|i| start * 1000 + i as i64).collect();
         let urls: Vec<String> = (0..n).map(|i| format!("/p/{i}")).collect();
-        let ips: Vec<String> = (0..n).map(|i| format!("198.51.100.{}", i % 250)).collect();
+        let ips: Vec<String> = (0..n)
+            .map(|i| format!("198.51.{}.{}", i / 250, i % 250))
+            .collect();
+        let hosts: Vec<String> = (0..n).map(|i| format!("h{i}.example.com")).collect();
+        let uas: Vec<String> = (0..n).map(|i| format!("ua-{i}")).collect();
+        let ja4s: Vec<String> = (0..n).map(|i| format!("t13d{i:06x}")).collect();
+        let ja3s: Vec<String> = (0..n).map(|i| format!("ja3-{i}")).collect();
+        let digests: Vec<String> = (0..n).map(|i| format!("d-{i}")).collect();
+        let backends: Vec<String> = (0..n).map(|i| format!("b-{i}")).collect();
+        let p_descs: Vec<String> = (0..n).map(|i| format!("p-{i}")).collect();
         let rids: Vec<String> = (0..n).map(|i| format!("rid-{i}")).collect();
         let prids: Vec<String> = (0..n).map(|i| format!("prid-{i}")).collect();
         let pops: Vec<&str> = vec!["SJC"; n];
@@ -1107,6 +1116,13 @@ mod accessor_tests {
             ),
             ("url", Arc::new(StringArray::from(urls))),
             ("ip", Arc::new(StringArray::from(ips))),
+            ("host", Arc::new(StringArray::from(hosts))),
+            ("ua", Arc::new(StringArray::from(uas))),
+            ("ja4", Arc::new(StringArray::from(ja4s))),
+            ("ja3", Arc::new(StringArray::from(ja3s))),
+            ("digest", Arc::new(StringArray::from(digests))),
+            ("backend", Arc::new(StringArray::from(backends))),
+            ("p_desc", Arc::new(StringArray::from(p_descs))),
             ("rid", Arc::new(StringArray::from(rids))),
             ("prid", Arc::new(StringArray::from(prids))),
             ("pop", Arc::new(StringArray::from(pops))),
@@ -1129,8 +1145,8 @@ mod accessor_tests {
         );
         for rg in meta.row_groups() {
             assert!(
-                rg.num_rows() <= MAX_SUMMARY_RG_ROWS as i64,
-                "row group exceeded MAX_SUMMARY_RG_ROWS: {}",
+                rg.num_rows() <= WINDOW_SUMMARY_RG_ROWS as i64,
+                "row group exceeded WINDOW_SUMMARY_RG_ROWS: {}",
                 rg.num_rows()
             );
         }
@@ -2535,5 +2551,578 @@ mod accessor_tests {
         }
         assert!(want_dense.is_dense());
         assert_eq!(got_dense.as_deref(), Some(want_dense.to_bytes().as_slice()));
+    }
+
+    #[test]
+    fn url_token_flags_match_reference_tokens() {
+        use super::super::accumulators::contains_ci;
+        use super::super::writer::url_token_flags;
+
+        const AUTH_TOKENS: [&str; 21] = [
+            "login",
+            "signin",
+            "sign-in",
+            "log-in",
+            "auth",
+            "oauth",
+            "openid",
+            "token",
+            "sso",
+            "saml",
+            "session",
+            "account",
+            "password",
+            "passwd",
+            "passwrd",
+            "credential",
+            "xmlrpc",
+            "mfa",
+            "otp",
+            "2fa",
+            "verify",
+        ];
+        const NEW_PROBE_TOKENS: [&str; 20] = [
+            "admin",
+            ".env",
+            ".git",
+            "wp-",
+            "phpmyadmin",
+            "config",
+            "backup",
+            "shell",
+            "passwd",
+            "xmlrpc",
+            "actuator",
+            "console",
+            "cgi-bin",
+            ".php",
+            ".asp",
+            "../../",
+            "swagger",
+            "api-docs",
+            "graphql",
+            "debug",
+        ];
+        let expected_flags = |url: &str| -> u8 {
+            let auth = AUTH_TOKENS.iter().any(|tok| contains_ci(url, tok));
+            let probe = !url.is_empty() && NEW_PROBE_TOKENS.iter().any(|tok| contains_ci(url, tok));
+            u8::from(auth) | (u8::from(probe) << 1)
+        };
+        let mixed_case = |tok: &str| -> String {
+            tok.chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if i % 2 == 0 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        };
+
+        let mut cases: Vec<String> = vec![
+            "".into(),
+            "a".into(),
+            "ab".into(),
+            "abc".into(),
+            "ss".into(),
+            "mf".into(),
+            "ot".into(),
+            "2f".into(),
+            "wp".into(),
+            ".e".into(),
+            "...".into(),
+            "sso".into(),
+            "SSO".into(),
+            "mfa".into(),
+            "MFA".into(),
+            "otp".into(),
+            "OTP".into(),
+            "2fa".into(),
+            "2FA".into(),
+            "wp-".into(),
+            "WP-".into(),
+            "passwd".into(),
+            "PaSsWd".into(),
+            "xmlrpc".into(),
+            "XmLrPc".into(),
+            "/admin/login".into(),
+            "/wp-login.php".into(),
+            "/wp-config".into(),
+            "/config/token".into(),
+            "/oauth/sign-in".into(),
+            "/password/passwd/passwrd".into(),
+            "../../.env".into(),
+            "/api-docs/swagger/graphql".into(),
+            "/shell/debug/.git/backup/cgi-bin".into(),
+            "logi\x7fn".into(),
+            "log\0in".into(),
+            "/.en".into(),
+            "/adm".into(),
+            ".././".into(),
+            "a/b/c".into(),
+            "xadminx".into(),
+            "xtokenx".into(),
+            "xverifyx".into(),
+            "\u{00e9}".into(),
+            "\u{00e9}\u{00e9}\u{00e9}".into(),
+            "/caf\u{00e9}/login".into(),
+            "/caf\u{00e9}/admin".into(),
+            "/\u{00c9}SSO".into(),
+            "/\u{212a}ey".into(),
+            "/\u{017f}so".into(),
+            "/\u{017f}hell".into(),
+            "/\u{00e9}\u{00e9}passwd".into(),
+            "/\u{1f600}/xmlrpc".into(),
+            "/lo\u{00e9}gin".into(),
+            "/\u{00e9}wp-admin".into(),
+        ];
+        for tok in AUTH_TOKENS.iter().chain(NEW_PROBE_TOKENS.iter()) {
+            cases.push((*tok).to_owned());
+            cases.push(format!("/x/{tok}/y"));
+            cases.push(format!("/x/{}/y", tok.to_ascii_uppercase()));
+            cases.push(format!("/x/{}/y", mixed_case(tok)));
+        }
+        // Follow a long matching URL with short non-matching ones to catch stale scratch bytes.
+        cases.push("/password/admin/cgi-bin/actuator/swagger".into());
+        cases.push("".into());
+        cases.push("abc".into());
+        cases.push("/plain".into());
+
+        let mut scratch = b"dirty-prefix-0123456789".to_vec();
+        for url in &cases {
+            let got = url_token_flags(url, &mut scratch);
+            let want = expected_flags(url);
+            assert_eq!(got, want, "url_token_flags mismatch for {url:?}");
+        }
+        assert_eq!(url_token_flags("passwd", &mut scratch), 0b11);
+        assert_eq!(url_token_flags("xmlrpc", &mut scratch), 0b11);
+        assert_eq!(url_token_flags("PaSsWd", &mut scratch), 0b11);
+        assert_eq!(url_token_flags("XmLrPc", &mut scratch), 0b11);
+    }
+
+    #[test]
+    fn write_summary_decoded_table_parity_for_fields_status_pivots_and_ref_stem() {
+        use super::super::schema::REF_STEM;
+        use super::super::writer::ref_stem;
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        assert_eq!(
+            ref_stem(Some("198.51.100.1"), Some("Mozilla/5.0"), Some("")),
+            None
+        );
+        assert_eq!(
+            ref_stem(Some("198.51.100.1"), Some("Mozilla/5.0"), Some("-")),
+            None
+        );
+        assert_eq!(
+            ref_stem(Some("198.51.100.1"), Some("Mozilla/5.0"), None),
+            None
+        );
+        assert_eq!(
+            ref_stem(
+                Some("198.51.100.1"),
+                Some("\u{0130}-Agent/1.0"),
+                Some("https://www.CAF\u{00c9}.example/path")
+            )
+            .as_deref(),
+            Some("caf\u{00e9}")
+        );
+        assert_eq!(
+            ref_stem(
+                Some("198.51.100.1"),
+                Some("KELVIN\u{212a}-USER/1.0"),
+                Some("-")
+            )
+            .as_deref(),
+            Some("kelvink")
+        );
+        assert_eq!(
+            ref_stem(
+                Some("198.51.100.1"),
+                Some("Mozilla/5.0 \u{0130}"),
+                Some("-")
+            ),
+            None
+        );
+        assert_eq!(
+            ref_stem(
+                Some(""),
+                Some("ChatGPT-User/1.0"),
+                Some("https://example.com/")
+            ),
+            None
+        );
+
+        let start = 1_700_000_120i64;
+        let t0 = start * 1000;
+        let batch1 = RecordBatch::try_from_iter(vec![
+            (
+                "timestamp",
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![
+                        t0,
+                        t0 + 1,
+                        t0 + 2,
+                        t0 + 3,
+                        t0 + 4,
+                        t0 + 5,
+                    ])
+                    .with_timezone("UTC"),
+                ) as ArrayRef,
+            ),
+            (
+                "ip",
+                Arc::new(StringArray::from(vec![
+                    Some("198.51.100.1"),
+                    Some("198.51.100.2"),
+                    Some("198.51.100.3"),
+                    Some("198.51.100.4"),
+                    Some("198.51.100.5"),
+                    Some("198.51.100.6"),
+                ])),
+            ),
+            (
+                "status",
+                Arc::new(Int64Array::from(vec![
+                    Some(200),
+                    Some(404),
+                    None,
+                    Some(200),
+                    Some(500),
+                    Some(404),
+                ])),
+            ),
+            (
+                "edge",
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(false),
+                    None,
+                    Some(true),
+                    Some(false),
+                    None,
+                ])),
+            ),
+            (
+                "cache",
+                Arc::new(StringArray::from(vec![
+                    Some("HIT"),
+                    Some(""),
+                    None,
+                    Some("MISS"),
+                    Some("HIT"),
+                    Some(""),
+                ])),
+            ),
+            (
+                "proto",
+                Arc::new(StringArray::from(vec![
+                    Some("HTTP/2"),
+                    Some("HTTP/3"),
+                    Some("HTTP/2"),
+                    None,
+                    Some(""),
+                    Some("HTTP/2"),
+                ])),
+            ),
+            (
+                "ua",
+                Arc::new(StringArray::from(vec![
+                    Some("Mozilla/5.0"),
+                    Some("Mozilla/5.0"),
+                    Some("Mozilla/5.0"),
+                    Some("ChatGPT-User/1.0"),
+                    Some("Perplexity-ExternalFetcher/1.0"),
+                    Some("\u{0130}-Agent/1.0"),
+                ])),
+            ),
+            (
+                "referer",
+                Arc::new(StringArray::from(vec![
+                    Some(""),
+                    Some("-"),
+                    None,
+                    Some(""),
+                    Some("-"),
+                    Some("https://www.CAF\u{00c9}.example/path"),
+                ])),
+            ),
+            (
+                "mixed_bool_str",
+                Arc::new(StringArray::from(vec![
+                    Some("true"),
+                    Some("false"),
+                    Some(""),
+                    None,
+                    Some("alpha"),
+                    Some("true"),
+                ])),
+            ),
+            (
+                "mixed_num",
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    Some(0),
+                    Some(-7),
+                    None,
+                    Some(1),
+                    Some(0),
+                ])),
+            ),
+        ])
+        .unwrap();
+        let batch2 = RecordBatch::try_from_iter(vec![
+            (
+                "timestamp",
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![
+                        t0 + 6,
+                        t0 + 7,
+                        t0 + 8,
+                        t0 + 9,
+                        t0 + 10,
+                        t0 + 11,
+                    ])
+                    .with_timezone("UTC"),
+                ) as ArrayRef,
+            ),
+            (
+                "ip",
+                Arc::new(StringArray::from(vec![
+                    Some("198.51.100.7"),
+                    Some("198.51.100.8"),
+                    Some("198.51.100.9"),
+                    Some("198.51.100.10"),
+                    Some("198.51.100.11"),
+                    Some(""),
+                ])),
+            ),
+            (
+                "status",
+                Arc::new(Int64Array::from(vec![
+                    Some(200),
+                    Some(200),
+                    Some(404),
+                    Some(200),
+                    Some(500),
+                    Some(200),
+                ])),
+            ),
+            (
+                "edge",
+                Arc::new(BooleanArray::from(vec![
+                    Some(false),
+                    Some(true),
+                    Some(true),
+                    Some(false),
+                    None,
+                    Some(true),
+                ])),
+            ),
+            (
+                "cache",
+                Arc::new(StringArray::from(vec![
+                    Some("HIT"),
+                    None,
+                    Some("HIT"),
+                    Some("MISS"),
+                    Some("PASS"),
+                    Some("HIT"),
+                ])),
+            ),
+            (
+                "proto",
+                Arc::new(StringArray::from(vec![
+                    Some("HTTP/2"),
+                    Some("HTTP/3"),
+                    Some("HTTP/2"),
+                    Some("HTTP/2"),
+                    Some("HTTP/3"),
+                    None,
+                ])),
+            ),
+            (
+                "ua",
+                Arc::new(StringArray::from(vec![
+                    Some("Mozilla/5.0 \u{0130}"),
+                    Some("Mozilla/5.0 \u{0130}"),
+                    Some("Mozilla/5.0"),
+                    Some("Bot\u{00e9}-User/1.0"),
+                    Some("KELVIN\u{212a}-USER/1.0"),
+                    Some("ChatGPT-User/1.0"),
+                ])),
+            ),
+            (
+                "referer",
+                Arc::new(StringArray::from(vec![
+                    Some("-"),
+                    Some(""),
+                    Some("https://www.EXAMPLE.com/x"),
+                    Some("https://example.com/"),
+                    Some("-"),
+                    Some("https://example.com/"),
+                ])),
+            ),
+            (
+                "mixed_bool_str",
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(false),
+                    None,
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                ])),
+            ),
+            (
+                "mixed_num",
+                Arc::new(Float64Array::from(vec![
+                    Some(1.0),
+                    Some(-0.0),
+                    Some(0.0),
+                    Some(f64::NAN),
+                    Some(f64::INFINITY),
+                    None,
+                ])),
+            ),
+        ])
+        .unwrap();
+
+        let parquet = write_summary(&[&batch1, &batch2], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut field_totals: BTreeMap<String, i64> = BTreeMap::new();
+        let mut all_fields: BTreeMap<String, Vec<(String, i64)>> = BTreeMap::new();
+        let mut pivot_total = None;
+        let mut slice_totals: BTreeMap<(String, String), i64> = BTreeMap::new();
+        let mut slice_fields: BTreeMap<(String, String), Vec<(String, i64)>> = BTreeMap::new();
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let pivot = col::<StringArray>(&b, "pivot").unwrap();
+            let pivot_value = col::<StringArray>(&b, "pivot_value").unwrap();
+            let count = col::<Int64Array>(&b, "count").unwrap();
+            for r in 0..b.num_rows() {
+                match bundle.value(r) {
+                    "pivot_totals" if pivot.value(r) == "status" => {
+                        pivot_total = Some(count.value(r));
+                    }
+                    "field_totals" => {
+                        field_totals.insert(field.value(r).to_owned(), count.value(r));
+                    }
+                    "all_fields" => {
+                        all_fields
+                            .entry(field.value(r).to_owned())
+                            .or_default()
+                            .push((value.value(r).to_owned(), count.value(r)));
+                    }
+                    "slice_totals" if pivot.value(r) == "status" => {
+                        slice_totals.insert(
+                            (pivot_value.value(r).to_owned(), field.value(r).to_owned()),
+                            count.value(r),
+                        );
+                    }
+                    "slice_fields" if pivot.value(r) == "status" => {
+                        slice_fields
+                            .entry((pivot_value.value(r).to_owned(), field.value(r).to_owned()))
+                            .or_default()
+                            .push((value.value(r).to_owned(), count.value(r)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        assert_eq!(pivot_total, Some(11));
+        for (f, total, rows) in [
+            ("status", 11, vec![("200", 6), ("404", 3), ("500", 2)]),
+            ("edge", 9, vec![("true", 5), ("false", 4)]),
+            (
+                "cache",
+                10,
+                vec![("HIT", 5), ("", 2), ("MISS", 2), ("PASS", 1)],
+            ),
+            ("proto", 10, vec![("HTTP/2", 6), ("HTTP/3", 3), ("", 1)]),
+            (
+                "mixed_bool_str",
+                10,
+                vec![
+                    ("true", 3),
+                    ("false", 2),
+                    ("true", 2),
+                    ("", 1),
+                    ("alpha", 1),
+                    ("false", 1),
+                ],
+            ),
+            (
+                "mixed_num",
+                8,
+                vec![("0", 2), ("0", 2), ("1", 2), ("-7", 1), ("1", 1)],
+            ),
+            (
+                REF_STEM,
+                5,
+                vec![
+                    ("caf\u{00e9}", 1),
+                    ("chatgpt", 1),
+                    ("example", 1),
+                    ("kelvink", 1),
+                    ("perplexity", 1),
+                ],
+            ),
+        ] {
+            assert_eq!(field_totals.get(f), Some(&total), "field_totals[{f}]");
+            let want: Vec<(String, i64)> =
+                rows.into_iter().map(|(v, n)| (v.to_owned(), n)).collect();
+            assert_eq!(all_fields.get(f), Some(&want), "all_fields[{f}]");
+        }
+
+        for (pv, f, total, rows) in [
+            ("200", "edge", 6, vec![("true", 4), ("false", 2)]),
+            ("404", "edge", 2, vec![("false", 1), ("true", 1)]),
+            ("500", "edge", 1, vec![("false", 1)]),
+            ("200", "cache", 5, vec![("HIT", 3), ("MISS", 2)]),
+            ("404", "cache", 3, vec![("", 2), ("HIT", 1)]),
+            ("500", "cache", 2, vec![("HIT", 1), ("PASS", 1)]),
+            ("200", "proto", 4, vec![("HTTP/2", 3), ("HTTP/3", 1)]),
+            ("404", "proto", 3, vec![("HTTP/2", 2), ("HTTP/3", 1)]),
+            ("500", "proto", 2, vec![("", 1), ("HTTP/3", 1)]),
+            (
+                "200",
+                "mixed_bool_str",
+                5,
+                vec![("true", 3), ("false", 1), ("true", 1)],
+            ),
+            ("404", "mixed_bool_str", 2, vec![("false", 1), ("true", 1)]),
+            ("500", "mixed_bool_str", 2, vec![("alpha", 1), ("false", 1)]),
+            ("200", "mixed_num", 3, vec![("0", 1), ("1", 1), ("1", 1)]),
+            ("404", "mixed_num", 3, vec![("0", 2), ("0", 1)]),
+            ("500", "mixed_num", 1, vec![("1", 1)]),
+            ("200", REF_STEM, 1, vec![("chatgpt", 1)]),
+            ("404", REF_STEM, 2, vec![("caf\u{00e9}", 1), ("example", 1)]),
+            ("500", REF_STEM, 2, vec![("kelvink", 1), ("perplexity", 1)]),
+        ] {
+            let key = (pv.to_owned(), f.to_owned());
+            assert_eq!(
+                slice_totals.get(&key),
+                Some(&total),
+                "slice_totals[({pv}, {f})]"
+            );
+            let want: Vec<(String, i64)> =
+                rows.into_iter().map(|(v, n)| (v.to_owned(), n)).collect();
+            assert_eq!(
+                slice_fields.get(&key),
+                Some(&want),
+                "slice_fields[({pv}, {f})]"
+            );
+        }
     }
 }

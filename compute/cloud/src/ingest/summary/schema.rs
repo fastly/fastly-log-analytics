@@ -17,6 +17,8 @@ pub const SUMMARY_VERSION: &str = "3";
 /// Cap summary Parquet row groups strictly below ArrowWriter's 65,536 auto-split threshold so
 /// 111-column null-padding stays small on Wasm heap and `flp_summary_layout` matches 1:1.
 pub(in crate::ingest) const MAX_SUMMARY_RG_ROWS: usize = 4_096;
+/// Row-group cap for per-window summaries; separate from `MAX_SUMMARY_RG_ROWS` to preserve day-bundle merge headroom.
+pub(in crate::ingest) const WINDOW_SUMMARY_RG_ROWS: usize = 16_384;
 /// Values kept per field per window in `all_fields`.
 pub const TOP_K: usize = 2000;
 /// Values per field that also get an IP-spread sketch (fla's hourly `TOP_K`).

@@ -1,13 +1,13 @@
 //! Summary Parquet writers and classification/normalization helpers.
 
 use super::accumulators::{
-    asset_type, contains_ci, count_key, ends_with_ci, lat, leg, min_opt, rank, sketch_ids,
-    starts_with_ci, top, top_untimed, top_urls, ttfb_us, Asset, AssetUrl, Dim, DimKey, FieldAgg,
-    FieldCol, FilterSlices, FilteredAgg, FilteredNetAgg, FilteredNetSeriesAgg, InsAsnAgg,
-    InsAsnHealthAgg, InsIpAgg, InsIpHistAgg, InsIpRsaAgg, InsIpWinAgg, InsLatAgg, InsSketchAgg,
-    InsUrlAgg, InsUrlPcrAgg, IpTable, Key, MapCell, Minute, Net, Num, Origin, OriginRow,
-    OriginSeries, Overview, Pivot, Quality, RowSlots, Rows, Series, Session, ShieldRouteAgg, Tally,
-    Transport, UrlAgg, ValueAgg, NO_IP, NO_SLICE,
+    asset_type, contains_ci, ends_with_ci, lat, leg, min_opt, rank, sketch_ids, starts_with_ci,
+    top, top_untimed, top_urls, ttfb_us, Asset, AssetUrl, Dim, DimKey, FieldAgg, FieldCol,
+    FilterSlices, FilteredAgg, FilteredNetAgg, FilteredNetSeriesAgg, InsAsnAgg, InsAsnHealthAgg,
+    InsIpAgg, InsIpHistAgg, InsIpRsaAgg, InsIpWinAgg, InsLatAgg, InsSketchAgg, InsUrlAgg,
+    InsUrlPcrAgg, IpTable, Key, MapCell, Minute, Net, Num, Origin, OriginRow, OriginSeries,
+    Overview, Pivot, Quality, Rows, Series, Session, ShieldRouteAgg, Slices, Tally, Transport,
+    UrlAgg, ValueAgg, NO_IP, NO_SLICE,
 };
 use super::schema::{
     fields, filtered_net_cap, filtered_net_series_cap, filtered_rollup_cap, filtered_value_cap,
@@ -15,10 +15,10 @@ use super::schema::{
     ASSET_STATUS_K, ASSET_URL_K, C, CONTENT_TYPE_ROLLUP_IDX, DAY_MS, DIMS, DIM_HISTS, DIM_K,
     FILTERED_NET_GROUP_FIELDS, FILTERED_NET_SERIES_FIELDS, FILTERED_NET_STATUS_K,
     FILTERED_ROLLUP_FIELDS, FILTERED_VALUE_FIELDS, FILTERED_VALUE_METRICS, HEADER_IP_K, HIST_COLS,
-    INS_ASN_K, INS_IP_K, INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, MAX_SUMMARY_RG_ROWS, METRO_CITY,
-    MINUTE_MS, PIVOT_FIELDS, REF_STEM, SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS,
-    SESSION_K, SHIELD_JOIN, SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K,
-    SOURCE_CAPTURE_PROOF, SUMMARY_VERSION, TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS,
+    INS_ASN_K, INS_IP_K, INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, METRO_CITY, MINUTE_MS, PIVOT_FIELDS,
+    REF_STEM, SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_JOIN,
+    SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K, SOURCE_CAPTURE_PROOF, SUMMARY_VERSION,
+    TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS, WINDOW_SUMMARY_RG_ROWS,
 };
 use crate::ingest::arrow::{cell, col};
 use crate::ingest::cache_state::{self, CacheState, Outcome};
@@ -26,7 +26,7 @@ use crate::ingest::convert::{self, FastMap};
 use crate::ingest::hist::Hist;
 use crate::ingest::hll::{entry as hll_entry, hash as hll_hash, Hll, HllBuilder};
 use crate::ingest::request_plan;
-use arrow_array::{Array, RecordBatch, StringArray};
+use arrow_array::{Array, BooleanArray, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::file::metadata::KeyValue;
 use sha2::{Digest, Sha256};
@@ -261,37 +261,419 @@ pub fn ref_stem(ip: Option<&str>, ua: Option<&str>, referer: Option<&str>) -> Op
     (!stem.is_empty()).then_some(stem)
 }
 
-fn ref_stems(r: &Rows) -> Vec<(usize, String)> {
+fn lower_into<'s, 'b>(s: &'s str, scratch: &'b mut String) -> &'b str
+where
+    's: 'b,
+{
+    if s.is_ascii() {
+        if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+            return s;
+        }
+        scratch.clear();
+        scratch.push_str(s);
+        scratch.make_ascii_lowercase();
+        scratch.as_str()
+    } else {
+        scratch.clear();
+        scratch.push_str(&s.to_lowercase());
+        scratch.as_str()
+    }
+}
+
+fn for_each_ref_stem(
+    r: &Rows,
+    uniform: bool,
+    ua_scratch: &mut String,
+    ref_scratch: &mut String,
+    mut on_stem: impl FnMut(usize, &str),
+) {
     let referer = &r.net.referer;
     if r.ip.is_none() || (referer.0.is_empty() && r.ua.is_none()) {
-        return Vec::new();
+        return;
     }
     let has_referer = !referer.0.is_empty();
-    r.live()
-        .filter_map(|i| {
-            let ip = cell(r.ip, i)?;
-            if ip.is_empty() {
-                return None;
+    let ip_arr = r.ip.expect("checked non-none");
+    let ip_no_nulls = ip_arr.null_count() == 0;
+    let ua_arr = r.ua;
+    let ua_no_nulls = ua_arr.is_some_and(|a| a.null_count() == 0);
+    let mut visit = |i: usize| {
+        if !ip_no_nulls && !ip_arr.is_valid(i) {
+            return;
+        }
+        if ip_arr.value(i).is_empty() {
+            return;
+        }
+        let ua = match ua_arr {
+            Some(a) if ua_no_nulls || a.is_valid(i) => a.value(i),
+            _ => "",
+        };
+        let ref_val = if has_referer {
+            referer.get(i, false).unwrap_or("")
+        } else {
+            ""
+        };
+        let ref_empty = matches!(ref_val, "" | "-");
+        if ref_empty && ua.is_ascii() && !ua.as_bytes().contains(&b'-') {
+            return;
+        }
+        let ua_l = lower_into(ua, ua_scratch);
+        let fetcher = ua_l.contains("-user") || ua_l.contains("-externalfetcher");
+        if (!fetcher && ref_empty) || NOT_HUMAN.iter().any(|w| ua_l.contains(w)) {
+            return;
+        }
+        let agent = if fetcher { agent_stem(ua_l) } else { "" };
+        if !agent.is_empty() {
+            on_stem(i, agent);
+        } else if !ref_empty {
+            let ref_l = lower_into(ref_val, ref_scratch);
+            let stem = referer_stem(ref_l);
+            if !stem.is_empty() {
+                on_stem(i, stem);
             }
-            let ua = cell(r.ua, i);
-            let ref_val = if has_referer {
-                referer.get(i, false)
-            } else {
-                None
-            };
-            if ref_val.unwrap_or("").is_empty() || ref_val == Some("-") {
-                let u = ua.unwrap_or("");
-                if u.is_ascii() && !contains_ci(u, "-user") && !contains_ci(u, "-externalfetcher") {
-                    return None;
-                }
-            }
-            let stem = ref_stem(Some(ip), ua, ref_val)?;
-            Some((i, stem))
-        })
-        .collect()
+        }
+    };
+    if uniform {
+        for &i in &r.live_rows {
+            visit(i);
+        }
+    } else {
+        for i in r.live() {
+            visit(i);
+        }
+    }
 }
 
 const CACHE_CLASSES: [&str; 7] = ["", "HIT", "MISS", "PASS", "SYNTH", "ERROR", "OTHER"];
+const _: () = assert!(CACHE_CLASSES.len() == 7);
+const _: () = assert!(PIVOT_FIELDS.len() == 1);
+const EDGE_ROLLUP_IDX: usize = {
+    let target = b"edge";
+    let mut i = 0;
+    let mut found = usize::MAX;
+    while i < FILTERED_ROLLUP_FIELDS.len() {
+        let cand = FILTERED_ROLLUP_FIELDS[i].as_bytes();
+        if cand.len() == target.len() {
+            let mut j = 0;
+            let mut eq = true;
+            while j < cand.len() {
+                if cand[j] != target[j] {
+                    eq = false;
+                    break;
+                }
+                j += 1;
+            }
+            if eq {
+                found = i;
+                break;
+            }
+        }
+        i += 1;
+    }
+    assert!(found != usize::MAX, "FILTERED_ROLLUP_FIELDS missing edge");
+    found
+};
+const NET_CONNECTIONS: [&str; 3] = ["tcp", "quic", "Unknown"];
+const KEY_CACHE_LEN: usize = 16;
+const KEY_CACHE_MASK: usize = KEY_CACHE_LEN - 1;
+const NO_ENTRY: u32 = u32::MAX;
+
+#[inline]
+fn key_slot(key: &Key<'_>) -> usize {
+    let h = match key {
+        Key::S(s) => {
+            let b = s.as_bytes();
+            let len = b.len();
+            if len == 0 {
+                0
+            } else {
+                len.wrapping_mul(31)
+                    .wrapping_add(usize::from(b[0]))
+                    .wrapping_add(usize::from(b[len - 1]).wrapping_mul(7))
+                    .wrapping_add(usize::from(b[len >> 1]).wrapping_mul(13))
+            }
+        }
+        Key::I(v) => (*v as u64 ^ ((*v as u64) >> 17)) as usize,
+        Key::B(b) => usize::from(*b),
+        Key::F(bits) => (*bits ^ (*bits >> 17)) as usize,
+    };
+    h & KEY_CACHE_MASK
+}
+
+#[inline]
+fn dim_key_slot(key: &DimKey<'_>) -> usize {
+    match key {
+        DimKey::K(k) => key_slot(k),
+        DimKey::City(country, city) => {
+            (key_slot(&Key::S(country)).wrapping_mul(5) ^ key_slot(&Key::S(city))) & KEY_CACHE_MASK
+        }
+    }
+}
+
+#[inline]
+fn update_field_agg_slot(agg: &mut FieldAgg, ip_id: u32, slot: u16) {
+    agg.count += 1;
+    if slot != NO_SLICE {
+        agg.slices.inc(slot);
+    }
+    if ip_id != NO_IP {
+        agg.ip_rows += 1;
+        if agg.ips.last() != Some(&ip_id) {
+            agg.ips.push(ip_id);
+        }
+    }
+}
+
+#[inline]
+fn add_ref_stem_agg(aggs: &mut FastMap<String, FieldAgg>, stem: &str, ip_id: u32, slot: u16) {
+    if let Some(agg) = aggs.get_mut(stem) {
+        update_field_agg_slot(agg, ip_id, slot);
+    } else {
+        let mut agg = FieldAgg::default();
+        update_field_agg_slot(&mut agg, ip_id, slot);
+        aggs.insert(stem.to_owned(), agg);
+    }
+}
+
+struct KeyTable<'a> {
+    entries: Vec<(Key<'a>, FieldAgg)>,
+    index: FastMap<Key<'a>, u32>,
+    cache: [(Key<'a>, u32); KEY_CACHE_LEN],
+    prev: (Key<'a>, u32),
+}
+
+impl<'a> Default for KeyTable<'a> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: FastMap::default(),
+            cache: [(Key::B(false), NO_ENTRY); KEY_CACHE_LEN],
+            prev: (Key::B(false), NO_ENTRY),
+        }
+    }
+}
+
+impl<'a> KeyTable<'a> {
+    #[inline]
+    fn record(&mut self, key: Key<'a>, ip_id: u32, slot: u16) {
+        let idx = if self.prev.1 != NO_ENTRY && self.prev.0 == key {
+            self.prev.1
+        } else {
+            let cslot = key_slot(&key);
+            let cached = self.cache[cslot];
+            let idx = if cached.1 != NO_ENTRY && cached.0 == key {
+                cached.1
+            } else if let Some(&idx) = self.index.get(&key) {
+                self.cache[cslot] = (key, idx);
+                idx
+            } else {
+                let idx = self.entries.len() as u32;
+                debug_assert!(self.entries.len() < NO_ENTRY as usize);
+                self.entries.push((key, FieldAgg::default()));
+                self.index.insert(key, idx);
+                self.cache[cslot] = (key, idx);
+                idx
+            };
+            self.prev = (key, idx);
+            idx
+        };
+        update_field_agg_slot(&mut self.entries[idx as usize].1, ip_id, slot);
+    }
+
+    fn drain_into(&mut self, out: &mut FastMap<Key<'a>, FieldAgg>) {
+        if self.entries.is_empty() {
+            return;
+        }
+        for (k, agg) in self.entries.drain(..) {
+            out.insert(k, agg);
+        }
+        self.index.clear();
+        self.cache = [(Key::B(false), NO_ENTRY); KEY_CACHE_LEN];
+        self.prev = (Key::B(false), NO_ENTRY);
+    }
+}
+
+struct DimTable<'a> {
+    entries: Vec<(DimKey<'a>, Dim<'a>)>,
+    index: FastMap<DimKey<'a>, u32>,
+    cache: [(DimKey<'a>, u32); KEY_CACHE_LEN],
+    prev: (DimKey<'a>, u32),
+}
+
+impl<'a> Default for DimTable<'a> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            index: FastMap::default(),
+            cache: [(DimKey::K(Key::B(false)), NO_ENTRY); KEY_CACHE_LEN],
+            prev: (DimKey::K(Key::B(false)), NO_ENTRY),
+        }
+    }
+}
+
+impl<'a> DimTable<'a> {
+    #[inline]
+    fn get_or_insert_mut(&mut self, key: DimKey<'a>) -> &mut Dim<'a> {
+        let idx = if self.prev.1 != NO_ENTRY && self.prev.0 == key {
+            self.prev.1
+        } else {
+            let cslot = dim_key_slot(&key);
+            let cached = self.cache[cslot];
+            let idx = if cached.1 != NO_ENTRY && cached.0 == key {
+                cached.1
+            } else if let Some(&idx) = self.index.get(&key) {
+                self.cache[cslot] = (key, idx);
+                idx
+            } else {
+                let idx = self.entries.len() as u32;
+                debug_assert!(self.entries.len() < NO_ENTRY as usize);
+                self.entries.push((key, Dim::default()));
+                self.index.insert(key, idx);
+                self.cache[cslot] = (key, idx);
+                idx
+            };
+            self.prev = (key, idx);
+            idx
+        };
+        &mut self.entries[idx as usize].1
+    }
+
+    fn into_map(self) -> FastMap<DimKey<'a>, Dim<'a>> {
+        self.entries.into_iter().collect()
+    }
+}
+
+fn scan_col_into_table<'a>(
+    col: FieldCol<'a>,
+    r: &Rows<'a>,
+    uniform: bool,
+    sketched: bool,
+    status_slots: Option<&[u16]>,
+    table: &mut KeyTable<'a>,
+) {
+    let mut emit = |i: usize, key: Key<'a>| {
+        let ip_id = if sketched { r.ip_id[i] } else { NO_IP };
+        let slot = status_slots.map_or(NO_SLICE, |s| s[i]);
+        table.record(key, ip_id, slot);
+    };
+    macro_rules! for_rows {
+        ($i:ident, $body:block) => {
+            if uniform {
+                for &$i in &r.live_rows $body
+            } else {
+                for $i in r.live() $body
+            }
+        };
+    }
+    match col {
+        FieldCol::S(a) => {
+            if a.null_count() == 0 {
+                for_rows!(i, {
+                    emit(i, Key::S(a.value(i)));
+                });
+            } else {
+                for_rows!(i, {
+                    if a.is_valid(i) {
+                        emit(i, Key::S(a.value(i)));
+                    }
+                });
+            }
+        }
+        FieldCol::CsvSplit(a) => {
+            if a.null_count() == 0 {
+                for_rows!(i, {
+                    for s in a
+                        .value(i)
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        emit(i, Key::S(s));
+                    }
+                });
+            } else {
+                for_rows!(i, {
+                    if a.is_valid(i) {
+                        for s in a
+                            .value(i)
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            emit(i, Key::S(s));
+                        }
+                    }
+                });
+            }
+        }
+        FieldCol::I(a) => {
+            if a.null_count() == 0 {
+                for_rows!(i, {
+                    emit(i, Key::I(a.value(i)));
+                });
+            } else {
+                for_rows!(i, {
+                    if a.is_valid(i) {
+                        emit(i, Key::I(a.value(i)));
+                    }
+                });
+            }
+        }
+        FieldCol::B(a) => {
+            if a.null_count() == 0 {
+                for_rows!(i, {
+                    emit(i, Key::B(a.value(i)));
+                });
+            } else {
+                for_rows!(i, {
+                    if a.is_valid(i) {
+                        emit(i, Key::B(a.value(i)));
+                    }
+                });
+            }
+        }
+        FieldCol::F(a) => {
+            if a.null_count() == 0 {
+                for_rows!(i, {
+                    let v = a.value(i);
+                    if v.is_finite() {
+                        emit(i, Key::F(if v == 0.0 { 0.0f64 } else { v }.to_bits()));
+                    }
+                });
+            } else {
+                for_rows!(i, {
+                    if a.is_valid(i) {
+                        let v = a.value(i);
+                        if v.is_finite() {
+                            emit(i, Key::F(if v == 0.0 { 0.0f64 } else { v }.to_bits()));
+                        }
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[inline]
+fn cached_net_agg<'a, K: Copy + Eq + std::hash::Hash>(
+    cache: &mut Option<(K, FilteredNetAgg<'a>)>,
+    map: &mut FastMap<K, FilteredNetAgg<'a>>,
+    key: K,
+    update: impl FnOnce(&mut FilteredNetAgg<'a>),
+) {
+    if let Some((k, agg)) = cache.as_mut() {
+        if *k != key {
+            let prev_key = std::mem::replace(k, key);
+            let next_agg = map.remove(&key).unwrap_or_default();
+            let prev_agg = std::mem::replace(agg, next_agg);
+            map.insert(prev_key, prev_agg);
+        }
+        update(agg);
+    } else {
+        let mut agg = map.remove(&key).unwrap_or_default();
+        update(&mut agg);
+        *cache = Some((key, agg));
+    }
+}
 const PROTO_BUCKETS: [&str; 5] = ["", "HTTP/3", "HTTP/2", "HTTP/1.1", "Other"];
 const BOOL_STATES: [&str; 2] = ["false", "true"];
 
@@ -507,7 +889,8 @@ impl CacheValueAgg {
 
 #[derive(Default)]
 struct FilteredDayValue {
-    cache: Vec<(u8, CacheValueAgg)>,
+    cache: [CacheValueAgg; 7],
+    cache_present: u8,
     shield: [i64; 7],
     tls: [i64; 2],
     ipv6: [i64; 2],
@@ -543,6 +926,8 @@ impl FvMeta {
 
 struct FilteredState<'a> {
     entries: [FastMap<Key<'a>, FilteredEntry>; FILTERED_ROLLUP_FIELDS.len()],
+    status_entries: Vec<(Cow<'a, str>, FilteredEntry)>,
+    edge_entries: [Option<FilteredEntry>; 2],
     fv_meta: [[FvMeta; FILTERED_VALUE_METRICS.len()]; FILTERED_ROLLUP_FIELDS.len()],
 }
 
@@ -550,6 +935,8 @@ impl<'a> Default for FilteredState<'a> {
     fn default() -> Self {
         Self {
             entries: Default::default(),
+            status_entries: Vec::new(),
+            edge_entries: [None, None],
             fv_meta: std::array::from_fn(|_| std::array::from_fn(|_| FvMeta::default())),
         }
     }
@@ -572,13 +959,18 @@ impl FilteredEntry {
         caps: &[usize; FILTERED_VALUE_METRICS.len()],
         meta: &mut [FvMeta; FILTERED_VALUE_METRICS.len()],
     ) {
-        if let Some((_, dv)) = self.days.iter_mut().find(|(b, _)| *b == day) {
-            if let Some((_, c)) = dv.cache.iter_mut().find(|(ci, _)| *ci == cache_idx) {
-                c.add(body_opt, tp_elapsed);
+        let day_slot = if self.days.last().is_some_and(|(b, _)| *b == day) {
+            self.days.last_mut()
+        } else {
+            self.days.iter_mut().find(|(b, _)| *b == day)
+        };
+        if let Some((_, dv)) = day_slot {
+            let bit = 1u8 << cache_idx;
+            if dv.cache_present & bit != 0 {
+                dv.cache[cache_idx as usize].add(body_opt, tp_elapsed);
             } else if meta[0].admit(day, caps[0]) {
-                let mut c = CacheValueAgg::default();
-                c.add(body_opt, tp_elapsed);
-                dv.cache.push((cache_idx, c));
+                dv.cache_present |= bit;
+                dv.cache[cache_idx as usize].add(body_opt, tp_elapsed);
             }
             if is_shield {
                 let c = &mut dv.shield[cache_idx as usize];
@@ -602,9 +994,8 @@ impl FilteredEntry {
             let mut dv = FilteredDayValue::default();
             let mut any = false;
             if meta[0].admit(day, caps[0]) {
-                let mut c = CacheValueAgg::default();
-                c.add(body_opt, tp_elapsed);
-                dv.cache.push((cache_idx, c));
+                dv.cache_present = 1u8 << cache_idx;
+                dv.cache[cache_idx as usize].add(body_opt, tp_elapsed);
                 any = true;
             }
             if is_shield && meta[1].admit(day, caps[1]) {
@@ -627,7 +1018,12 @@ impl FilteredEntry {
                 self.days.push((day, dv));
             }
         }
-        if let Some((_, counts)) = self.steps.iter_mut().find(|(b, _)| *b == step) {
+        let step_slot = if self.steps.last().is_some_and(|(b, _)| *b == step) {
+            self.steps.last_mut()
+        } else {
+            self.steps.iter_mut().find(|(b, _)| *b == step)
+        };
+        if let Some((_, counts)) = step_slot {
             let c = &mut counts[proto_idx as usize];
             if *c > 0 || meta[2].admit(step, caps[2]) {
                 *c += 1;
@@ -642,20 +1038,20 @@ impl FilteredEntry {
 
 type NetSeriesCityKey<'a> = (i64, (u8, Option<&'a str>, &'a str));
 
-#[derive(Default)]
 struct FilteredNetMaps<'a> {
     statuses: Vec<String>,
     country: FastMap<(u8, &'a str), FilteredNetAgg<'a>>,
     asn: FastMap<(u8, i64), FilteredNetAgg<'a>>,
     pop: FastMap<(u8, Cow<'a, str>), FilteredNetAgg<'a>>,
     proto: FastMap<(u8, &'a str), FilteredNetAgg<'a>>,
-    q_overall: FastMap<u8, FilteredNetAgg<'a>>,
+    q_overall: [Option<FilteredNetAgg<'a>>; FILTERED_NET_STATUS_K],
     q_region: FastMap<(u8, &'a str, &'a str), FilteredNetAgg<'a>>,
     q_asn: FastMap<(u8, i64), FilteredNetAgg<'a>>,
-    t_overall: FastMap<u8, FilteredNetAgg<'a>>,
+    t_overall: [Option<FilteredNetAgg<'a>>; FILTERED_NET_STATUS_K],
     t_proto: FastMap<(u8, &'a str), FilteredNetAgg<'a>>,
-    t_connection: FastMap<(u8, &'static str), FilteredNetAgg<'a>>,
-    s_overall: FastMap<(i64, u8), FilteredNetSeriesAgg<'a>>,
+    t_connection: [[Option<FilteredNetAgg<'a>>; 3]; FILTERED_NET_STATUS_K],
+    s_overall_steps: Vec<i64>,
+    s_overall: Vec<[Option<FilteredNetSeriesAgg<'a>>; FILTERED_NET_STATUS_K]>,
     s_asn: FastMap<(i64, (u8, i64)), FilteredNetSeriesAgg<'a>>,
     s_city: FastMap<NetSeriesCityKey<'a>, FilteredNetSeriesAgg<'a>>,
     s_metro_city: FastMap<NetSeriesCityKey<'a>, FilteredNetSeriesAgg<'a>>,
@@ -665,7 +1061,51 @@ struct FilteredNetMaps<'a> {
     series_overflow_reqs: [i64; FILTERED_NET_SERIES_FIELDS.len()],
 }
 
+impl<'a> Default for FilteredNetMaps<'a> {
+    fn default() -> Self {
+        Self {
+            statuses: Vec::new(),
+            country: FastMap::default(),
+            asn: FastMap::default(),
+            pop: FastMap::default(),
+            proto: FastMap::default(),
+            q_overall: std::array::from_fn(|_| None),
+            q_region: FastMap::default(),
+            q_asn: FastMap::default(),
+            t_overall: std::array::from_fn(|_| None),
+            t_proto: FastMap::default(),
+            t_connection: std::array::from_fn(|_| std::array::from_fn(|_| None)),
+            s_overall_steps: Vec::new(),
+            s_overall: Vec::new(),
+            s_asn: FastMap::default(),
+            s_city: FastMap::default(),
+            s_metro_city: FastMap::default(),
+            net_overflow: [false; FILTERED_NET_GROUP_FIELDS.len()],
+            net_overflow_reqs: [0; FILTERED_NET_GROUP_FIELDS.len()],
+            series_overflow: [false; FILTERED_NET_SERIES_FIELDS.len()],
+            series_overflow_reqs: [0; FILTERED_NET_SERIES_FIELDS.len()],
+        }
+    }
+}
+
 impl<'a> FilteredNetMaps<'a> {
+    #[inline]
+    fn s_overall_slot(&mut self, step: i64) -> usize {
+        if let Some(&last) = self.s_overall_steps.last() {
+            if last == step {
+                return self.s_overall_steps.len() - 1;
+            }
+        }
+        if let Some(pos) = self.s_overall_steps.iter().position(|&s| s == step) {
+            pos
+        } else {
+            let pos = self.s_overall_steps.len();
+            self.s_overall_steps.push(step);
+            self.s_overall.push(std::array::from_fn(|_| None));
+            pos
+        }
+    }
+
     fn mark_net_overflow(&mut self, idx: usize) {
         self.net_overflow[idx] = true;
         self.net_overflow_reqs[idx] += 1;
@@ -751,16 +1191,20 @@ fn write_v3<'a>(
     bucket: i64,
     out: &mut Out,
     filter_cols: &[[Option<FieldCol<'a>>; FILTERED_ROLLUP_FIELDS.len()]],
-    status_pivot: Option<&Pivot<'_>>,
+    status_pivot: Option<&Pivot<'a>>,
 ) -> (Vec<SampleAt>, FilteredState<'a>, FilteredNetMaps<'a>) {
     const FIELD_DIMS: [&str; 5] = ["pop", "oip", "edge", "backend", "region"];
-    let mut dims: Vec<FastMap<DimKey, Dim>> = DIMS.iter().map(|_| FastMap::default()).collect();
+    debug_assert_eq!(FIELD_DIMS[0], "pop");
+    debug_assert_eq!(FIELD_DIMS[2], "edge");
+    let mut dims: Vec<DimTable<'a>> = DIMS.iter().map(|_| DimTable::default()).collect();
+    let mut edge_dims: [Option<Dim<'a>>; 2] = [None, None];
     let dim_at = |name: &str| DIMS.iter().position(|d| *d == name).expect("a dim");
-    let (country_at, asn_at, city_at, proto_at) = (
+    let (country_at, asn_at, city_at, proto_at, edge_at) = (
         dim_at("country"),
         dim_at("asn"),
         dim_at("city"),
         dim_at("proto"),
+        dim_at("edge"),
     );
     let field_at = FIELD_DIMS.map(dim_at);
     let mut overall: BTreeMap<i64, Series> = BTreeMap::new();
@@ -793,7 +1237,15 @@ fn write_v3<'a>(
     let mut quality_regions: FastMap<(&str, &str), Quality> = FastMap::default();
     let mut quality_asns: FastMap<i64, Quality> = FastMap::default();
     let mut filtered_state = FilteredState::default();
+    let mut status_entries: Vec<Option<FilteredEntry>> = status_pivot
+        .map(|p| (0..p.values.len()).map(|_| None).collect())
+        .unwrap_or_default();
     let mut net_maps = FilteredNetMaps::default();
+    let mut last_country: Option<((u8, &'a str), FilteredNetAgg<'a>)> = None;
+    let mut last_proto: Option<((u8, &'a str), FilteredNetAgg<'a>)> = None;
+    let mut last_asn: Option<((u8, i64), FilteredNetAgg<'a>)> = None;
+    let mut last_proto_bucket: Option<(&'a str, u8)> = None;
+    let mut last_ct: Option<(&'a str, &'static str)> = None;
     let mut pivot_to_net: Vec<Option<u8>> = Vec::new();
     if let Some(pivot) = status_pivot {
         pivot_to_net.reserve(pivot.values.len());
@@ -822,10 +1274,20 @@ fn write_v3<'a>(
         let mut retrans_captured = false;
         let field_cols = FIELD_DIMS.map(|d| FieldCol::resolve(r.batch, d));
         let filter_cols = &filter_cols[at];
-        let (url_col, asn_col, pop_col, tls_col, ipv6_col) = (
+        let pop_col = field_cols[0];
+        let pop_str_col: Option<(&StringArray, bool)> = match pop_col {
+            Some(FieldCol::S(a)) => Some((a, a.null_count() == 0)),
+            _ => None,
+        };
+        let edge_bool_col: Option<(&BooleanArray, bool)> = match field_cols[2] {
+            Some(FieldCol::B(a)) => Some((a, a.null_count() == 0)),
+            _ => None,
+        };
+        let edge_filter_no_nulls =
+            matches!(filter_cols[EDGE_ROLLUP_IDX], Some(FieldCol::B(a)) if a.null_count() == 0);
+        let (url_col, asn_col, tls_col, ipv6_col) = (
             FieldCol::resolve(r.batch, "url"),
             FieldCol::resolve(r.batch, "asn"),
-            FieldCol::resolve(r.batch, "pop"),
             FieldCol::resolve(r.batch, "tls"),
             FieldCol::resolve(r.batch, "is_ipv6"),
         );
@@ -845,6 +1307,15 @@ fn write_v3<'a>(
             let rtt = c.rtt.get(i).map(|v| v.round() as i64);
             let as_name = c.as_name.get(i, false);
             let (country, city) = (c.country.get(i, false), c.city.get(i, false));
+            let region = country.map(|_| c.region.get(i, false).unwrap_or("Unknown"));
+            let pop_single: Option<&str> = pop_str_col.and_then(|(a, no_nulls)| {
+                if no_nulls || a.is_valid(i) {
+                    let s = a.value(i);
+                    (!s.is_empty()).then_some(s)
+                } else {
+                    None
+                }
+            });
             let n = Net {
                 status,
                 s5: status.is_some_and(|s| (500..=599).contains(&s)),
@@ -876,31 +1347,48 @@ fn write_v3<'a>(
                 ],
             };
 
-            for (k, col) in field_at.iter().zip(&field_cols) {
-                if let Some(col) = col {
-                    col.for_each_key(i, true, |key| {
+            for (fi, (k, col)) in field_at.iter().zip(&field_cols).enumerate() {
+                if fi == 0 && pop_str_col.is_some() {
+                    if let Some(p) = pop_single {
                         dims[*k]
-                            .entry(DimKey::K(key))
-                            .or_default()
+                            .get_or_insert_mut(DimKey::K(Key::S(p)))
+                            .add(&n, false, false);
+                    }
+                } else if fi == 2 && edge_bool_col.is_some() {
+                    if let Some((a, no_nulls)) = edge_bool_col {
+                        if no_nulls || a.is_valid(i) {
+                            edge_dims[usize::from(a.value(i))]
+                                .get_or_insert_with(Dim::default)
+                                .add(&n, false, false);
+                        }
+                    }
+                } else if let Some(col) = col {
+                    col.for_each_key(i, true, |key| {
+                        if fi == 2 {
+                            if let Key::B(b) = key {
+                                edge_dims[usize::from(b)]
+                                    .get_or_insert_with(Dim::default)
+                                    .add(&n, false, false);
+                                return;
+                            }
+                        }
+                        dims[*k]
+                            .get_or_insert_mut(DimKey::K(key))
                             .add(&n, false, false);
                     });
                 }
             }
             dims[country_at]
-                .entry(DimKey::K(Key::S(n.country)))
-                .or_default()
+                .get_or_insert_mut(DimKey::K(Key::S(n.country)))
                 .add(&n, false, false);
             dims[asn_at]
-                .entry(DimKey::K(Key::I(n.asn)))
-                .or_default()
+                .get_or_insert_mut(DimKey::K(Key::I(n.asn)))
                 .add(&n, false, true);
             dims[city_at]
-                .entry(DimKey::City(n.country, n.city))
-                .or_default()
+                .get_or_insert_mut(DimKey::City(n.country, n.city))
                 .add(&n, true, false);
             dims[proto_at]
-                .entry(DimKey::K(Key::S(n.proto)))
-                .or_default()
+                .get_or_insert_mut(DimKey::K(Key::S(n.proto)))
                 .add(&n, false, false);
 
             overall.entry(step).or_default().add(&n, false);
@@ -924,10 +1412,8 @@ fn write_v3<'a>(
                 quality.throughput.0 += c.body.get(i).unwrap_or(0.0) * 8.0 / e;
                 quality.throughput.1 += 1;
             }
-            if let Some(country) = country {
-                let q = quality_regions
-                    .entry((country, c.region.get(i, false).unwrap_or("Unknown")))
-                    .or_default();
+            if let (Some(country), Some(region)) = (country, region) {
+                let q = quality_regions.entry((country, region)).or_default();
                 q.requests += 1;
                 if let Some(r) = n.rtt {
                     q.rtt.0 += r;
@@ -1014,10 +1500,10 @@ fn write_v3<'a>(
                 .entry(Cow::Borrowed(transport_proto))
                 .or_default()
                 .add(body, t_rtt, n.ploss, rate, raw_retrans);
-            let connection = match cell(connection, i) {
-                Some("tcp") => "tcp",
-                Some("quic") => "quic",
-                _ => "Unknown",
+            let (conn_idx, connection) = match cell(connection, i) {
+                Some("tcp") => (0usize, "tcp"),
+                Some("quic") => (1usize, "quic"),
+                _ => (2usize, "Unknown"),
             };
             let retrans = (connection == "tcp" && retrans_captured)
                 .then(|| c.captured_retrans.counter(i))
@@ -1055,17 +1541,25 @@ fn write_v3<'a>(
                 _ => (None, false),
             };
             if let Some(sid) = net_status {
-                net_maps
-                    .country
-                    .entry((sid, n.country))
-                    .or_default()
-                    .add_dim(&n, false, false);
-                net_maps
-                    .asn
-                    .entry((sid, n.asn))
-                    .or_default()
-                    .add_dim(&n, true, false);
-                if let Some(pop_col) = &field_cols[0] {
+                let sid_idx = usize::from(sid);
+                cached_net_agg(
+                    &mut last_country,
+                    &mut net_maps.country,
+                    (sid, n.country),
+                    |agg| agg.add_dim(&n, false, false),
+                );
+                cached_net_agg(&mut last_asn, &mut net_maps.asn, (sid, n.asn), |agg| {
+                    agg.add_dim(&n, true, false)
+                });
+                if pop_str_col.is_some() {
+                    if let Some(p) = pop_single {
+                        net_maps
+                            .pop
+                            .entry((sid, Cow::Borrowed(p)))
+                            .or_default()
+                            .add_dim(&n, false, true);
+                    }
+                } else if let Some(pop_col) = &pop_col {
                     pop_col.for_each_key(i, true, |key| {
                         net_maps
                             .pop
@@ -1074,18 +1568,16 @@ fn write_v3<'a>(
                             .add_dim(&n, false, true);
                     });
                 }
-                net_maps
-                    .proto
-                    .entry((sid, n.proto))
-                    .or_default()
-                    .add_dim(&n, false, false);
-                net_maps
-                    .q_overall
-                    .entry(sid)
-                    .or_default()
+                cached_net_agg(
+                    &mut last_proto,
+                    &mut net_maps.proto,
+                    (sid, n.proto),
+                    |agg| agg.add_dim(&n, false, false),
+                );
+                net_maps.q_overall[sid_idx]
+                    .get_or_insert_with(FilteredNetAgg::default)
                     .add_q_overall(tp_elapsed, body_opt);
-                if let Some(country) = country {
-                    let region = c.region.get(i, false).unwrap_or("Unknown");
+                if let (Some(country), Some(region)) = (country, region) {
                     net_maps
                         .q_region
                         .entry((sid, country, region))
@@ -1099,27 +1591,20 @@ fn write_v3<'a>(
                         n.as_name,
                     );
                 }
-                net_maps.t_overall.entry(sid).or_default().add_transport(
-                    body,
-                    t_rtt,
-                    n.ploss,
-                    rate,
-                    raw_retrans,
-                );
+                net_maps.t_overall[sid_idx]
+                    .get_or_insert_with(FilteredNetAgg::default)
+                    .add_transport(body, t_rtt, n.ploss, rate, raw_retrans);
                 net_maps
                     .t_proto
                     .entry((sid, transport_proto))
                     .or_default()
                     .add_transport(body, t_rtt, n.ploss, rate, raw_retrans);
-                net_maps
-                    .t_connection
-                    .entry((sid, connection))
-                    .or_default()
+                net_maps.t_connection[sid_idx][conn_idx]
+                    .get_or_insert_with(FilteredNetAgg::default)
                     .add_transport(0, None, None, None, retrans);
-                net_maps
-                    .s_overall
-                    .entry((step, sid))
-                    .or_default()
+                let step_idx = net_maps.s_overall_slot(step);
+                net_maps.s_overall[step_idx][sid_idx]
+                    .get_or_insert_with(FilteredNetSeriesAgg::default)
                     .add_series(&n, false);
                 net_maps
                     .s_asn
@@ -1143,7 +1628,11 @@ fn write_v3<'a>(
             } else if net_status_overflow {
                 net_maps.mark_net_overflow(0);
                 net_maps.mark_net_overflow(1);
-                if let Some(pop_col) = &field_cols[0] {
+                if pop_str_col.is_some() {
+                    if pop_single.is_some() {
+                        net_maps.mark_net_overflow(2);
+                    }
+                } else if let Some(pop_col) = &pop_col {
                     pop_col.for_each_key(i, true, |_| net_maps.mark_net_overflow(2));
                 }
                 net_maps.mark_net_overflow(3);
@@ -1167,11 +1656,86 @@ fn write_v3<'a>(
                 }
             }
             let is_shield = edge == Some(false);
-            let proto_idx = filtered_proto_bucket_idx(c.proto.get(i, true));
+            let proto_idx = match c.proto.get(i, true) {
+                Some(raw) => match last_proto_bucket {
+                    Some((prev, idx)) if prev == raw => idx,
+                    _ => {
+                        let idx = filtered_proto_bucket_idx(Some(raw));
+                        last_proto_bucket = Some((raw, idx));
+                        idx
+                    }
+                },
+                None => 0,
+            };
             let tls_idx = filtered_tls_state_idx(tls_col, i);
             let ipv6_idx = filtered_bool_state_idx(ipv6_col, i);
-            for (k, col) in filter_cols.iter().enumerate() {
-                if let Some(col) = col {
+            if let Some(pivot) = status_pivot {
+                if let Some(col) = filter_cols[0] {
+                    let slot = pivot.slot[at][i];
+                    if slot != NO_SLICE {
+                        let idx = usize::from(slot);
+                        if !pivot.values[idx].is_empty() {
+                            let entry =
+                                status_entries[idx].get_or_insert_with(FilteredEntry::default);
+                            entry.agg.add(&n, elapsed, rate);
+                            entry.add_fv(
+                                day,
+                                step,
+                                cache_cls_idx,
+                                is_shield,
+                                proto_idx,
+                                tls_idx,
+                                ipv6_idx,
+                                body_opt,
+                                tp_elapsed,
+                                &fv_caps[0],
+                                &mut filtered_state.fv_meta[0],
+                            );
+                        }
+                    } else if pivot.truncated {
+                        col.for_each_key(i, true, |key| {
+                            let entry = filtered_state.entries[0].entry(key).or_default();
+                            entry.agg.add(&n, elapsed, rate);
+                            entry.add_fv(
+                                day,
+                                step,
+                                cache_cls_idx,
+                                is_shield,
+                                proto_idx,
+                                tls_idx,
+                                ipv6_idx,
+                                body_opt,
+                                tp_elapsed,
+                                &fv_caps[0],
+                                &mut filtered_state.fv_meta[0],
+                            );
+                        });
+                    }
+                }
+            } else if let Some(col) = filter_cols[0] {
+                col.for_each_key(i, true, |key| {
+                    let entry = filtered_state.entries[0].entry(key).or_default();
+                    entry.agg.add(&n, elapsed, rate);
+                    entry.add_fv(
+                        day,
+                        step,
+                        cache_cls_idx,
+                        is_shield,
+                        proto_idx,
+                        tls_idx,
+                        ipv6_idx,
+                        body_opt,
+                        tp_elapsed,
+                        &fv_caps[0],
+                        &mut filtered_state.fv_meta[0],
+                    );
+                });
+            }
+            for k in 1..FILTERED_ROLLUP_FIELDS.len() {
+                if k == EDGE_ROLLUP_IDX {
+                    continue;
+                }
+                if let Some(col) = filter_cols[k] {
                     col.for_each_key(i, true, |key| {
                         let entry = filtered_state.entries[k].entry(key).or_default();
                         entry.agg.add(&n, elapsed, rate);
@@ -1191,8 +1755,62 @@ fn write_v3<'a>(
                     });
                 }
             }
+            if let Some(col) = filter_cols[EDGE_ROLLUP_IDX] {
+                if let FieldCol::B(a) = col {
+                    if edge_filter_no_nulls || a.is_valid(i) {
+                        let entry = filtered_state.edge_entries[usize::from(a.value(i))]
+                            .get_or_insert_with(FilteredEntry::default);
+                        entry.agg.add(&n, elapsed, rate);
+                        entry.add_fv(
+                            day,
+                            step,
+                            cache_cls_idx,
+                            is_shield,
+                            proto_idx,
+                            tls_idx,
+                            ipv6_idx,
+                            body_opt,
+                            tp_elapsed,
+                            &fv_caps[EDGE_ROLLUP_IDX],
+                            &mut filtered_state.fv_meta[EDGE_ROLLUP_IDX],
+                        );
+                    }
+                } else {
+                    col.for_each_key(i, true, |key| {
+                        let entry = if let Key::B(b) = key {
+                            filtered_state.edge_entries[usize::from(b)]
+                                .get_or_insert_with(FilteredEntry::default)
+                        } else {
+                            filtered_state.entries[EDGE_ROLLUP_IDX]
+                                .entry(key)
+                                .or_default()
+                        };
+                        entry.agg.add(&n, elapsed, rate);
+                        entry.add_fv(
+                            day,
+                            step,
+                            cache_cls_idx,
+                            is_shield,
+                            proto_idx,
+                            tls_idx,
+                            ipv6_idx,
+                            body_opt,
+                            tp_elapsed,
+                            &fv_caps[EDGE_ROLLUP_IDX],
+                            &mut filtered_state.fv_meta[EDGE_ROLLUP_IDX],
+                        );
+                    });
+                }
+            }
             if let Some(raw_ct) = c.content_type.get(i, true) {
-                let ct = compute_common::str::normalize_content_type(raw_ct);
+                let ct = match last_ct {
+                    Some((prev, val)) if prev == raw_ct => val,
+                    _ => {
+                        let val = compute_common::str::normalize_content_type(raw_ct);
+                        last_ct = Some((raw_ct, val));
+                        val
+                    }
+                };
                 if !ct.is_empty() {
                     let entry = filtered_state.entries[CONTENT_TYPE_ROLLUP_IDX]
                         .entry(Key::S(ct))
@@ -1228,7 +1846,14 @@ fn write_v3<'a>(
                     .entry(Cow::Borrowed(leg(edge)))
                     .or_default()
                     .add(&o, false);
-                if let Some(col) = &pop_col {
+                if pop_str_col.is_some() {
+                    if let Some(p) = pop_single {
+                        origin_pops
+                            .entry(Cow::Borrowed(p))
+                            .or_default()
+                            .add(&o, false);
+                    }
+                } else if let Some(col) = &pop_col {
                     col.for_each_key(i, true, |key| {
                         origin_pops.entry(key.render()).or_default().add(&o, false);
                     });
@@ -1287,12 +1912,35 @@ fn write_v3<'a>(
         }
     }
 
+    if let Some((k, agg)) = last_country.take() {
+        net_maps.country.insert(k, agg);
+    }
+    if let Some((k, agg)) = last_proto.take() {
+        net_maps.proto.insert(k, agg);
+    }
+    if let Some((k, agg)) = last_asn.take() {
+        net_maps.asn.insert(k, agg);
+    }
+    if let Some(pivot) = status_pivot {
+        filtered_state.status_entries = status_entries
+            .into_iter()
+            .enumerate()
+            .filter_map(|(slot, entry)| Some((pivot.values[slot].clone(), entry?)))
+            .collect();
+    }
+
     for (k, dim) in DIMS.iter().enumerate() {
-        let map = std::mem::take(&mut dims[k]);
-        let total: i64 = map.values().map(|d| d.requests).sum();
-        let truncated = map.len() > DIM_K;
+        let mut values: FastMap<DimKey, Dim> = std::mem::take(&mut dims[k]).into_map();
+        if k == edge_at {
+            for (idx, d) in edge_dims.iter_mut().enumerate() {
+                if let Some(d) = d.take() {
+                    values.insert(DimKey::K(Key::B(idx == 1)), d);
+                }
+            }
+        }
+        let total: i64 = values.values().map(|d| d.requests).sum();
+        let truncated = values.len() > DIM_K;
         let mut ranked: Vec<(DimKey, i64, String)> = Vec::new();
-        let mut values: FastMap<DimKey, Dim> = map;
         for (key, d) in &values {
             ranked.push((*key, d.requests, key.render().into_owned()));
         }
@@ -1608,34 +2256,57 @@ fn ttl_bucket(ttl: f64) -> &'static str {
     }
 }
 
-fn write_filtered_rollups(
-    entries: &[FastMap<Key<'_>, FilteredEntry>; FILTERED_ROLLUP_FIELDS.len()],
-    bucket: i64,
-    out: &mut Out,
-) {
+fn write_filtered_rollups(filtered_state: &FilteredState<'_>, bucket: i64, out: &mut Out) {
     for (k, &field) in FILTERED_ROLLUP_FIELDS.iter().enumerate() {
-        let map = &entries[k];
-        let total: i64 = map.values().map(|e| e.agg.requests).sum();
+        let map = &filtered_state.entries[k];
+        let mut total: i64 = map.values().map(|e| e.agg.requests).sum();
+        let mut count = map.len();
+        let mut ranked_items: Vec<(Cow<'_, str>, &FilteredAgg)> =
+            map.iter().map(|(&key, e)| (key.render(), &e.agg)).collect();
+        if k == 0 {
+            for (val, e) in &filtered_state.status_entries {
+                total += e.agg.requests;
+                count += 1;
+                ranked_items.push((Cow::Borrowed(val.as_ref()), &e.agg));
+            }
+        } else if k == EDGE_ROLLUP_IDX {
+            for (idx, entry) in filtered_state.edge_entries.iter().enumerate() {
+                if let Some(e) = entry {
+                    total += e.agg.requests;
+                    count += 1;
+                    ranked_items.push((Cow::Borrowed(BOOL_STATES[idx]), &e.agg));
+                }
+            }
+        }
         let cap = filtered_rollup_cap(field);
-        let truncated = map.len() > cap;
-        let kept = top_keys(
-            map.iter()
-                .map(|(&key, e)| (key, e.agg.requests, key.render().into_owned())),
+        let truncated = count > cap;
+        rank(
+            &mut ranked_items,
+            |a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(&b.0)),
             cap,
         );
         push_total(out, bucket, "filtered_rollups", field, total, truncated);
-        for (key, value) in &kept {
-            map[key].agg.push(out, bucket, field, value);
+        for (value, agg) in &ranked_items {
+            agg.push(out, bucket, field, value);
         }
     }
 }
 
 fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out: &mut Out) {
     for k in 0..FILTERED_ROLLUP_FIELDS.len() {
-        let rendered: Vec<(Cow<'_, str>, FilteredEntry)> = filtered_state.entries[k]
+        let mut rendered: Vec<(Cow<'_, str>, FilteredEntry)> = filtered_state.entries[k]
             .drain()
             .map(|(key, entry)| (key.render(), entry))
             .collect();
+        if k == 0 {
+            rendered.append(&mut filtered_state.status_entries);
+        } else if k == EDGE_ROLLUP_IDX {
+            for (idx, entry) in filtered_state.edge_entries.iter_mut().enumerate() {
+                if let Some(entry) = entry.take() {
+                    rendered.push((Cow::Borrowed(BOOL_STATES[idx]), entry));
+                }
+            }
+        }
         for (m, &metric) in FILTERED_VALUE_METRICS.iter().enumerate() {
             let field = FILTERED_VALUE_FIELDS[k * FILTERED_VALUE_METRICS.len() + m];
             let meta = &filtered_state.fv_meta[k][m];
@@ -1644,12 +2315,14 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
                 match m {
                     0 => {
                         for (bkt, dv) in &entry.days {
-                            for &(ci, ref agg) in &dv.cache {
-                                let key = serde_json::to_string(&(
-                                    filter_val.as_ref(),
-                                    CACHE_CLASSES[ci as usize],
-                                ))
-                                .expect("strings serialize");
+                            for (ci, &cache_class) in CACHE_CLASSES.iter().enumerate() {
+                                if dv.cache_present & (1u8 << ci) == 0 {
+                                    continue;
+                                }
+                                let agg = &dv.cache[ci];
+                                let key =
+                                    serde_json::to_string(&(filter_val.as_ref(), cache_class))
+                                        .expect("strings serialize");
                                 let dst = flat.entry((*bkt, Cow::Owned(key))).or_default();
                                 dst.requests += agg.requests;
                                 dst.bytes.0 += agg.bytes.0;
@@ -1810,6 +2483,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         t_overall,
         t_proto,
         t_connection,
+        s_overall_steps,
         s_overall,
         s_asn,
         s_city,
@@ -1819,6 +2493,36 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         series_overflow,
         series_overflow_reqs,
     } = net_maps;
+    let q_overall: FastMap<u8, FilteredNetAgg<'_>> = q_overall
+        .into_iter()
+        .enumerate()
+        .filter_map(|(sid, agg)| Some((sid as u8, agg?)))
+        .collect();
+    let t_overall: FastMap<u8, FilteredNetAgg<'_>> = t_overall
+        .into_iter()
+        .enumerate()
+        .filter_map(|(sid, agg)| Some((sid as u8, agg?)))
+        .collect();
+    let t_connection: FastMap<(u8, &'static str), FilteredNetAgg<'_>> = t_connection
+        .into_iter()
+        .enumerate()
+        .flat_map(|(sid, by_conn)| {
+            by_conn
+                .into_iter()
+                .enumerate()
+                .filter_map(move |(ci, agg)| Some(((sid as u8, NET_CONNECTIONS[ci]), agg?)))
+        })
+        .collect();
+    let s_overall: FastMap<(i64, u8), FilteredNetSeriesAgg<'_>> = s_overall_steps
+        .into_iter()
+        .zip(s_overall)
+        .flat_map(|(step, by_sid)| {
+            by_sid
+                .into_iter()
+                .enumerate()
+                .filter_map(move |(sid, agg)| Some(((step, sid as u8), agg?)))
+        })
+        .collect();
     let s = |sid: u8| statuses[sid as usize].as_str();
     let pair =
         |sid: u8, dim: &str| serde_json::to_string(&(s(sid), dim)).expect("strings serialize");
@@ -2390,8 +3094,147 @@ const NEW_PROBE_TOKENS: [&str; 20] = [
     "debug",
 ];
 
-fn is_new_probe_url(url: &str) -> bool {
-    !url.is_empty() && NEW_PROBE_TOKENS.iter().any(|tok| contains_ci(url, tok))
+const URL_FLAG_AUTH: u8 = 1;
+const URL_FLAG_PROBE: u8 = 2;
+
+const FIRST_BYTE_MASK: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < AUTH_TOKENS.len() {
+        table[AUTH_TOKENS[i].as_bytes()[0] as usize] |= URL_FLAG_AUTH;
+        i += 1;
+    }
+    let mut i = 0;
+    while i < NEW_PROBE_TOKENS.len() {
+        table[NEW_PROBE_TOKENS[i].as_bytes()[0] as usize] |= URL_FLAG_PROBE;
+        i += 1;
+    }
+    table
+};
+
+/// Bit 0 = matches `AUTH_TOKENS`, bit 1 = matches `NEW_PROBE_TOKENS` (ASCII case-insensitive,
+/// non-ASCII bytes untouched).
+pub(super) fn url_token_flags(url: &str, scratch: &mut Vec<u8>) -> u8 {
+    let raw = url.as_bytes();
+    if raw.len() < 3 {
+        return 0;
+    }
+    let bytes = if raw.iter().any(u8::is_ascii_uppercase) {
+        scratch.clear();
+        scratch.extend(raw.iter().map(u8::to_ascii_lowercase));
+        scratch.as_slice()
+    } else {
+        raw
+    };
+    let mut flags = 0u8;
+    let limit = bytes.len() - 2;
+    for i in 0..limit {
+        let mask = FIRST_BYTE_MASK[bytes[i] as usize];
+        if mask & !flags == 0 {
+            continue;
+        }
+        let rest = &bytes[i..];
+        let matched = match bytes[i] {
+            b'.' => {
+                u8::from(
+                    rest.starts_with(b".env")
+                        || rest.starts_with(b".git")
+                        || rest.starts_with(b".php")
+                        || rest.starts_with(b".asp")
+                        || rest.starts_with(b"../../"),
+                ) * URL_FLAG_PROBE
+            }
+            b'2' => u8::from(rest.starts_with(b"2fa")) * URL_FLAG_AUTH,
+            b'a' => {
+                let mut m = 0;
+                if flags & URL_FLAG_AUTH == 0
+                    && (rest.starts_with(b"auth") || rest.starts_with(b"account"))
+                {
+                    m |= URL_FLAG_AUTH;
+                }
+                if flags & URL_FLAG_PROBE == 0
+                    && (rest.starts_with(b"admin")
+                        || rest.starts_with(b"actuator")
+                        || rest.starts_with(b"api-docs"))
+                {
+                    m |= URL_FLAG_PROBE;
+                }
+                m
+            }
+            b'b' => u8::from(rest.starts_with(b"backup")) * URL_FLAG_PROBE,
+            b'c' => {
+                let mut m = 0;
+                if flags & URL_FLAG_AUTH == 0 && rest.starts_with(b"credential") {
+                    m |= URL_FLAG_AUTH;
+                }
+                if flags & URL_FLAG_PROBE == 0
+                    && (rest.starts_with(b"config")
+                        || rest.starts_with(b"console")
+                        || rest.starts_with(b"cgi-bin"))
+                {
+                    m |= URL_FLAG_PROBE;
+                }
+                m
+            }
+            b'd' => u8::from(rest.starts_with(b"debug")) * URL_FLAG_PROBE,
+            b'g' => u8::from(rest.starts_with(b"graphql")) * URL_FLAG_PROBE,
+            b'l' => {
+                u8::from(rest.starts_with(b"login") || rest.starts_with(b"log-in")) * URL_FLAG_AUTH
+            }
+            b'm' => u8::from(rest.starts_with(b"mfa")) * URL_FLAG_AUTH,
+            b'o' => {
+                u8::from(
+                    rest.starts_with(b"oauth")
+                        || rest.starts_with(b"openid")
+                        || rest.starts_with(b"otp"),
+                ) * URL_FLAG_AUTH
+            }
+            b'p' => {
+                if rest.starts_with(b"passwd") {
+                    URL_FLAG_AUTH | URL_FLAG_PROBE
+                } else {
+                    let mut m = 0;
+                    if flags & URL_FLAG_AUTH == 0
+                        && (rest.starts_with(b"password") || rest.starts_with(b"passwrd"))
+                    {
+                        m |= URL_FLAG_AUTH;
+                    }
+                    if flags & URL_FLAG_PROBE == 0 && rest.starts_with(b"phpmyadmin") {
+                        m |= URL_FLAG_PROBE;
+                    }
+                    m
+                }
+            }
+            b's' => {
+                let mut m = 0;
+                if flags & URL_FLAG_AUTH == 0
+                    && (rest.starts_with(b"signin")
+                        || rest.starts_with(b"sign-in")
+                        || rest.starts_with(b"sso")
+                        || rest.starts_with(b"saml")
+                        || rest.starts_with(b"session"))
+                {
+                    m |= URL_FLAG_AUTH;
+                }
+                if flags & URL_FLAG_PROBE == 0
+                    && (rest.starts_with(b"shell") || rest.starts_with(b"swagger"))
+                {
+                    m |= URL_FLAG_PROBE;
+                }
+                m
+            }
+            b't' => u8::from(rest.starts_with(b"token")) * URL_FLAG_AUTH,
+            b'v' => u8::from(rest.starts_with(b"verify")) * URL_FLAG_AUTH,
+            b'w' => u8::from(rest.starts_with(b"wp-")) * URL_FLAG_PROBE,
+            b'x' if rest.starts_with(b"xmlrpc") => URL_FLAG_AUTH | URL_FLAG_PROBE,
+            _ => 0,
+        };
+        flags |= matched;
+        if flags == URL_FLAG_AUTH | URL_FLAG_PROBE {
+            return flags;
+        }
+    }
+    flags
 }
 
 fn is_deep_url(url: &str) -> bool {
@@ -2589,6 +3432,9 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
     let mut rfd_ja4: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
     let mut rfd_ja3: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
     let mut asn_entries: FastMap<i64, u32> = FastMap::default();
+    let mut url_scratch: Vec<u8> = Vec::new();
+    let mut url_flags: FastMap<&str, u8> = FastMap::default();
+    let mut last_url: Option<(&str, u8)> = None;
     for r in rows {
         let url_col = FieldCol::resolve(r.batch, "url");
         for i in r.live() {
@@ -2710,10 +3556,23 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
             let win = ins_ip_win.entry(Cow::Borrowed(ip)).or_default();
             win.total_reqs += 1;
             let raw_url = r.net.plain_url.get(i, true);
+            let url_tok_flags = match raw_url {
+                Some(url) if url.len() >= 3 => match last_url {
+                    Some((prev, f)) if prev == url => f,
+                    _ => {
+                        let f = *url_flags
+                            .entry(url)
+                            .or_insert_with(|| url_token_flags(url, &mut url_scratch));
+                        last_url = Some((url, f));
+                        f
+                    }
+                },
+                _ => 0,
+            };
             let mut url_e: Option<u32> = None;
             let mut url_entry = |u: &str| *url_e.get_or_insert_with(|| hll_entry(hll_hash(u)));
             // ASCII case fold differs from RE2's Unicode `i` only for U+212A and U+017F.
-            if raw_url.is_some_and(|url| AUTH_TOKENS.iter().any(|tok| contains_ci(url, tok))) {
+            if url_tok_flags & URL_FLAG_AUTH != 0 {
                 win.auth_attempts += 1;
                 if let Some(u) = raw_url.filter(|u| !u.is_empty()) {
                     win.auth_paths
@@ -2734,7 +3593,7 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
                         .push_entry(url_entry(u));
                 }
             }
-            if let Some(u) = raw_url.filter(|u| is_new_probe_url(u)) {
+            if let Some(u) = raw_url.filter(|_| url_tok_flags & URL_FLAG_PROBE != 0) {
                 let ls = ip_ls.entry(Cow::Borrowed(ip)).or_default();
                 ls.requests += 1;
                 ls.sketch
@@ -2772,6 +3631,7 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
         }
     }
 
+    drop(url_flags);
     let (kept, total, truncated) = top_untimed(ins_urls, |u| u.requests, INS_URL_K);
     push_total(out, bucket, "ins_url", "url", total, truncated);
     push_total(out, bucket, "ins_source", "!probe_url:errors_v1", 0, false);
@@ -3347,7 +4207,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         true,
         -1,
     )?;
-    let mut out = Out::with_sink(OutSink::new(pq_writer, MAX_SUMMARY_RG_ROWS, sink_legs));
+    let mut out = Out::with_sink(OutSink::new(pq_writer, WINDOW_SUMMARY_RG_ROWS, sink_legs));
 
     let mut ov = Overview::default();
     let mut ov_hists: [Hist; 5] = Default::default();
@@ -3640,22 +4500,45 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             ]);
         }
     }
+    const SMALL_INT_CAP: usize = 1024;
+    let uniform_live: Vec<bool> = rows
+        .iter()
+        .map(|r| r.sample_prob.is_none() || r.live_rows.iter().all(|&i| r.row_weight(i) == 1))
+        .collect();
+    let mut key_table: KeyTable = KeyTable::default();
+    let mut small_counts: Vec<i64> = Vec::new();
+    let mut small_touched: Vec<u16> = Vec::new();
+    let mut small_slices: Vec<Vec<(u16, i64)>> = Vec::new();
     for field in fields().iter().copied().chain(extra) {
         let sketched = ip_sketch.contains(&field);
         if field == REF_STEM {
-            let stems: Vec<Vec<(usize, String)>> = rows.iter().map(ref_stems).collect();
-            let mut ref_aggs: FastMap<Key, FieldAgg> = FastMap::default();
-            for (b, (r, stems)) in rows.iter().zip(&stems).enumerate() {
-                let slots = |i: usize| -> RowSlots {
-                    if has_pivots {
-                        std::array::from_fn(|p| pivots[p].slot[b][i])
-                    } else {
-                        [NO_SLICE; PIVOT_FIELDS.len()]
-                    }
-                };
-                for (i, stem) in stems {
-                    count_key(&mut ref_aggs, Key::S(stem), r.ip_id[*i], &slots(*i));
-                }
+            let mut ref_by_stem: FastMap<String, FieldAgg> = FastMap::default();
+            let mut ua_scratch = String::new();
+            let mut ref_scratch = String::new();
+            for (b, r) in rows.iter().enumerate() {
+                let status_slots: Option<&[u16]> = has_pivots.then(|| pivots[0].slot[b].as_slice());
+                for_each_ref_stem(
+                    r,
+                    uniform_live[b],
+                    &mut ua_scratch,
+                    &mut ref_scratch,
+                    |i, stem| {
+                        let ip_id = if sketched { r.ip_id[i] } else { NO_IP };
+                        let slot = status_slots.map_or(NO_SLICE, |s| s[i]);
+                        add_ref_stem_agg(&mut ref_by_stem, stem, ip_id, slot);
+                    },
+                );
+            }
+            let mut stem_keys: Vec<String> = Vec::with_capacity(ref_by_stem.len());
+            let mut stem_vals: Vec<FieldAgg> = Vec::with_capacity(ref_by_stem.len());
+            for (k, v) in ref_by_stem {
+                stem_keys.push(k);
+                stem_vals.push(v);
+            }
+            let mut ref_aggs: FastMap<Key, FieldAgg> =
+                FastMap::with_capacity_and_hasher(stem_keys.len(), Default::default());
+            for (k, v) in stem_keys.iter().zip(stem_vals) {
+                ref_aggs.insert(Key::S(k.as_str()), v);
             }
             emit_field(
                 &mut out,
@@ -3669,22 +4552,166 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             );
             continue;
         }
-        for (b, r) in rows.iter().enumerate() {
-            let Some(col) = FieldCol::resolve(r.batch, field) else {
-                continue;
+        let resolved: Vec<(usize, FieldCol<'_>)> = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(b, r)| Some((b, FieldCol::resolve(r.batch, field)?)))
+            .collect();
+        if resolved.is_empty() {
+            emit_field(
+                &mut out,
+                pivots,
+                has_pivots,
+                bucket,
+                field,
+                sketched,
+                &ip_entries,
+                &mut aggs,
+            );
+            continue;
+        }
+        let all_bool = !sketched && resolved.iter().all(|(_, c)| matches!(c, FieldCol::B(_)));
+        let all_int = !sketched && resolved.iter().all(|(_, c)| matches!(c, FieldCol::I(_)));
+        if all_bool {
+            let mut counts = [0i64; 2];
+            let mut slice_counts: Vec<[i64; 2]> = if has_pivots {
+                vec![[0i64; 2]; pivots[0].values.len()]
+            } else {
+                Vec::new()
             };
-            let slots = |i: usize| -> RowSlots {
-                if has_pivots {
-                    std::array::from_fn(|p| pivots[p].slot[b][i])
+            for (b, col) in resolved {
+                let FieldCol::B(a) = col else { unreachable!() };
+                let r = &rows[b];
+                let no_nulls = a.null_count() == 0;
+                let status_slots: Option<&[u16]> = has_pivots.then(|| pivots[0].slot[b].as_slice());
+                let mut visit = |i: usize| {
+                    if no_nulls || a.is_valid(i) {
+                        let idx = usize::from(a.value(i));
+                        counts[idx] += 1;
+                        if let Some(s) = status_slots {
+                            let slot = s[i];
+                            if slot != NO_SLICE {
+                                slice_counts[usize::from(slot)][idx] += 1;
+                            }
+                        }
+                    }
+                };
+                if uniform_live[b] {
+                    for &i in &r.live_rows {
+                        visit(i);
+                    }
                 } else {
-                    [NO_SLICE; PIVOT_FIELDS.len()]
+                    for i in r.live() {
+                        visit(i);
+                    }
                 }
-            };
-            for i in r.live() {
-                let ip_id = if sketched { r.ip_id[i] } else { NO_IP };
-                let row = slots(i);
-                col.for_each_key(i, false, |key| count_key(&mut aggs, key, ip_id, &row));
             }
+            for (idx, &count) in counts.iter().enumerate() {
+                if count > 0 {
+                    let slices = if has_pivots {
+                        Slices::Sparse(
+                            slice_counts
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(slot, sc)| {
+                                    (sc[idx] > 0).then_some((slot as u16, sc[idx]))
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        Slices::default()
+                    };
+                    aggs.insert(
+                        Key::B(idx == 1),
+                        FieldAgg {
+                            count,
+                            ip_rows: 0,
+                            ips: Vec::new(),
+                            slices,
+                        },
+                    );
+                }
+            }
+        } else if all_int {
+            if small_counts.is_empty() {
+                small_counts.resize(SMALL_INT_CAP, 0);
+            }
+            if has_pivots && small_slices.is_empty() {
+                small_slices.resize_with(SMALL_INT_CAP, Vec::new);
+            }
+            for (b, col) in resolved {
+                let FieldCol::I(a) = col else { unreachable!() };
+                let r = &rows[b];
+                let no_nulls = a.null_count() == 0;
+                let status_slots: Option<&[u16]> = has_pivots.then(|| pivots[0].slot[b].as_slice());
+                let mut visit = |i: usize| {
+                    if no_nulls || a.is_valid(i) {
+                        let v = a.value(i);
+                        if (0..SMALL_INT_CAP as i64).contains(&v) {
+                            let idx = v as usize;
+                            if small_counts[idx] == 0 {
+                                small_touched.push(idx as u16);
+                            }
+                            small_counts[idx] += 1;
+                            if let Some(s) = status_slots {
+                                let slot = s[i];
+                                if slot != NO_SLICE {
+                                    let sl = &mut small_slices[idx];
+                                    match sl.iter_mut().find(|(sc, _)| *sc == slot) {
+                                        Some((_, n)) => *n += 1,
+                                        None => sl.push((slot, 1)),
+                                    }
+                                }
+                            }
+                        } else {
+                            let slot = status_slots.map_or(NO_SLICE, |s| s[i]);
+                            key_table.record(Key::I(v), NO_IP, slot);
+                        }
+                    }
+                };
+                if uniform_live[b] {
+                    for &i in &r.live_rows {
+                        visit(i);
+                    }
+                } else {
+                    for i in r.live() {
+                        visit(i);
+                    }
+                }
+            }
+            for idx in small_touched.drain(..) {
+                let u = idx as usize;
+                let count = std::mem::take(&mut small_counts[u]);
+                let slices = if has_pivots {
+                    Slices::Sparse(small_slices[u].drain(..).collect())
+                } else {
+                    Slices::default()
+                };
+                aggs.insert(
+                    Key::I(i64::from(idx)),
+                    FieldAgg {
+                        count,
+                        ip_rows: 0,
+                        ips: Vec::new(),
+                        slices,
+                    },
+                );
+            }
+            key_table.drain_into(&mut aggs);
+        } else {
+            for (b, col) in resolved {
+                let r = &rows[b];
+                let status_slots: Option<&[u16]> = has_pivots.then(|| pivots[0].slot[b].as_slice());
+                scan_col_into_table(
+                    col,
+                    r,
+                    uniform_live[b],
+                    sketched,
+                    status_slots,
+                    &mut key_table,
+                );
+            }
+            key_table.drain_into(&mut aggs);
         }
         emit_field(
             &mut out,
@@ -3698,6 +4725,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         );
     }
 
+    drop(key_table);
     drop(aggs);
     let mut sessions: FastMap<(&str, Option<&str>), Session> = FastMap::default();
     for r in &rows {
@@ -3772,7 +4800,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     write_asset_urls(&rows, bucket, &mut out);
     write_insights_lat_asn(&rows, bucket, &mut out);
     write_shield_routes(&rows, bucket, &mut out);
-    write_filtered_rollups(&filtered_state.entries, bucket, &mut out);
+    write_filtered_rollups(&filtered_state, bucket, &mut out);
     write_filtered_value(filtered_state, bucket, &mut out);
     write_filtered_net(filtered_net, bucket, &mut out);
     write_sample(&rows, sample, &mut out);
