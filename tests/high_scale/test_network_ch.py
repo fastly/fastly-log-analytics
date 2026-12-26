@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -589,12 +590,27 @@ def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
     start_6h = end - timedelta(hours=6)
     start_8d = end - timedelta(days=8)
 
+    def _hour_rows(start: datetime, specs: list[tuple[int, int, int, int]]) -> list[dict]:
+        return [
+            {
+                "bucket_ts": int((start + timedelta(hours=offset)).timestamp()),
+                "bucket_s": 3600,
+                "cache_rows": cache_n,
+                "edge_true_rows": true_n,
+                "edge_false_rows": false_n,
+                "total_edge_rows": total_n,
+            }
+            for offset, cache_n, true_n, false_n, total_n in (
+                (i, c, t, f, tot) for i, (c, t, f, tot) in enumerate(specs)
+            )
+        ]
+
     # 3a: Warm <20d window_rows (as populated by network_health) proves zero edge='false' rows -> zero request_facts queries.
     def _all_edge(sql: str, _p: dict) -> list[dict]:
         if "/* hs_network:window_rows */" in sql:
             return [{"total_rows": 5000}]
         if "/* hs_network:shield_edge_rollup */" in sql:
-            return [{"edge_true_rows": 5000, "edge_false_rows": 0, "total_edge_rows": 5000}]
+            return _hour_rows(start_6h, [(1000, 1000, 0, 1000)] * 5)
         raise AssertionError(f"unexpected request_facts query: {sql}")
 
     c_edge = _RecordingCHClient(_all_edge)
@@ -606,6 +622,7 @@ def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
     assert res_edge.rows == []
     edge_6h_sql = next(s for s, _, _ in c_edge.calls if "/* hs_network:shield_edge_rollup */" in s)
     assert "request_aggregates_1h_v2" in edge_6h_sql
+    assert "dimension IN ('cache', 'edge')" in edge_6h_sql
     assert not any("FROM request_facts" in s for s, _, _ in c_edge.calls)
     win_key = (
         s_edge.service_id,
@@ -637,7 +654,7 @@ def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
     assert not any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_cold_6h.calls)
     assert len(c_cold_6h.calls) == 1
 
-    # 3a-known-shield: Service already known to have shields skips edge rollup check.
+    # 3a-known-shield: Service already known to have shields skips edge rollup check on <=7d windows.
     hs_network._invalidate_network_caches("all")
     c_known = _RecordingCHClient(
         lambda sql, _p: (
@@ -658,19 +675,20 @@ def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
     assert _shielding_analysis(s_known, start_6h, end, None).has_data is True
     assert not any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_known.calls)
 
-    # 3b: edge_false_rows > 0, incomplete rollup, or unknown edge values must fall back to request_facts probe.
-    for case_name, edge_row in (
-        ("has_shield", {"edge_true_rows": 4999, "edge_false_rows": 1, "total_edge_rows": 5000}),
-        ("incomplete", {"edge_true_rows": 4999, "edge_false_rows": 0, "total_edge_rows": 4999}),
-        ("unexpected_val", {"edge_true_rows": 4990, "edge_false_rows": 0, "total_edge_rows": 5000}),
+    # 3b: >=50% active, mismatched cache total, incomplete/unknown edge rows fall back to full request_facts probe.
+    for case_name, edge_rows in (
+        ("has_shield_ge_50pct", _hour_rows(start_6h, [(1000, 999, 1, 1000)] * 3 + [(1000, 1000, 0, 1000)] * 2)),
+        ("cache_total_mismatch", _hour_rows(start_6h, [(999, 999, 0, 999)] * 5)),
+        ("incomplete_all", _hour_rows(start_6h, [(1000, 999, 0, 999)] * 5)),
+        ("unexpected_val_all", _hour_rows(start_6h, [(1000, 990, 0, 1000)] * 5)),
     ):
         hs_network._invalidate_network_caches("all")
 
-        def _fallback_handler(sql: str, _p: dict, row: dict = edge_row) -> list[dict]:
+        def _fallback_handler(sql: str, _p: dict, rows: list[dict] = edge_rows) -> list[dict]:
             if "/* hs_network:window_rows */" in sql:
                 return [{"total_rows": 5000}]
             if "/* hs_network:shield_edge_rollup */" in sql:
-                return [row]
+                return rows
             if "SELECT count() AS n" in sql:
                 return [{"n": 1, "prids": ["p1"]}]
             return [
@@ -685,7 +703,8 @@ def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
         res_fb = _shielding_analysis(s_fb, start_6h, end, None)
         assert res_fb.has_data is True, case_name
         assert any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_fb.calls), case_name
-        assert any("SELECT count() AS n" in s for s, _, _ in c_fb.calls), case_name
+        probe_sql = next(s for s, _, _ in c_fb.calls if "SELECT count() AS n" in s)
+        assert "event_timestamp >= toDateTime(" not in probe_sql, case_name
 
     # 3c: Filtered or partial-minute windows never query shield_edge_rollup even when window_rows is warm or >7d.
     hs_network._invalidate_network_caches("all")
@@ -701,6 +720,309 @@ def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
     _shielding_analysis(s_skip, start_6h, end, {"country": {"mode": "include", "values": ["US"]}})
     _shielding_analysis(s_skip, start_8d + timedelta(seconds=30), end, None)
     assert not any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_skip.calls)
+
+
+def test_shielding_analysis_rollup_windows_skip_stride_probe_and_keep_unknown_buckets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import backend.high_scale.network as hs_network
+    from backend.high_scale.network import _shielding_analysis
+    from backend.repositories.utils.response_cache import client_cache_token
+
+    hs_network._invalidate_network_caches("all")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    end = datetime(2026, 11, 25, 13, 0, tzinfo=UTC)
+    start_30d = end - timedelta(days=30)
+    active_h = start_30d + timedelta(days=5)
+    incomplete_h = start_30d + timedelta(days=20)
+    active_ts = int(active_h.timestamp())
+    incomplete_ts = int(incomplete_h.timestamp())
+
+    # Known-active service on >7d still narrows probe & join via rollup windows and skips stride=50.
+    rollup_rows = [
+        {
+            "bucket_ts": int((start_30d + timedelta(hours=h)).timestamp()),
+            "bucket_s": 3600,
+            "cache_rows": 1000,
+            "edge_true_rows": 990 if h == 120 else (999 if h == 480 else 1000),
+            "edge_false_rows": 10 if h == 120 else 0,
+            "total_edge_rows": 999 if h == 480 else 1000,
+        }
+        for h in range(0, 720, 24)
+    ]
+    total_cache = len(rollup_rows) * 1000
+    assert rollup_rows[5]["bucket_ts"] == active_ts
+    assert rollup_rows[20]["bucket_ts"] == incomplete_ts
+
+    def _sparse_handler(sql: str, _p: dict) -> list[dict]:
+        if "/* hs_network:window_rows */" in sql:
+            return [{"total_rows": total_cache}]
+        if "/* hs_network:shield_edge_rollup */" in sql:
+            return rollup_rows
+        if "SELECT count() AS n" in sql:
+            return [{"n": 10_001, "prids": []}]
+        return [{"edge_pop": "SJC", "shield_pop": "IAD", "requests": 1000, "p50_ms": 5.0, "p95_ms": 6.0, "p99_ms": 7.0}]
+
+    client = _RecordingCHClient(_sparse_handler)
+    svc = HighScaleService(service_id="svc-sh-win-sparse", client=client, cursor_secret=b"s", request_watermark=None)
+    hs_network._SHIELD_ACTIVE_CACHE[(svc.service_id, client_cache_token(client))] = True
+    res = _shielding_analysis(svc, start_30d, end, None)
+    assert res.has_data is True
+
+    probe_calls = [s for s, _, _ in client.calls if "SELECT count() AS n" in s]
+    assert len(probe_calls) == 1
+    assert "LIMIT 10001" in probe_calls[0]
+    assert f"event_timestamp >= toDateTime({active_ts}, 'UTC')" in probe_calls[0]
+    assert f"event_timestamp >= toDateTime({incomplete_ts}, 'UTC')" in probe_calls[0]
+
+    join_sql = next(s for s, _, _ in client.calls if "INNER JOIN" in s)
+    edge_part, shield_part = join_sql.split("INNER JOIN", 1)
+    assert f"event_timestamp >= toDateTime({active_ts}, 'UTC')" in shield_part
+    assert f"event_timestamp >= toDateTime({incomplete_ts}, 'UTC')" in shield_part
+    assert f"event_timestamp >= toDateTime({active_ts - 60}, 'UTC')" in edge_part
+    assert f"event_timestamp >= toDateTime({incomplete_ts - 60}, 'UTC')" in edge_part
+    assert "cityHash64(custom_fields['prid']) %" in shield_part
+    assert "cityHash64(custom_fields['rid']) %" in edge_part
+
+    # >64 disjoint windows whose collapsed spans reach >=50% fall back to unwindowed probe.
+    hs_network._invalidate_network_caches("all")
+    start_130h = end - timedelta(hours=130)
+    many_rows = [
+        {
+            "bucket_ts": int((start_130h + timedelta(hours=h)).timestamp()),
+            "bucket_s": 3600,
+            "cache_rows": 100,
+            "edge_true_rows": 99 if h % 2 == 0 else 100,
+            "edge_false_rows": 1 if h % 2 == 0 else 0,
+            "total_edge_rows": 100,
+        }
+        for h in range(130)
+    ]
+    # 65 active even hours collapsed to 64 merges one 1h gap -> 66h/130h >= 50%.
+    c_dense = _RecordingCHClient(
+        lambda sql, _p: [{"total_rows": 13_000}] if "/* hs_network:window_rows */" in sql else many_rows
+    )
+    assert hs_network._shield_edge_rollup_windows(c_dense, "svc-sh-collapse-50", start_130h, end) == (False, None)
+
+    # Dense rollup windows (active_s * stride > span_s * 2) intersect time-sample windows and rescale by active_s / sampled_s.
+    hs_network._invalidate_network_caches("all")
+    start_10d = end - timedelta(days=10)
+    dense_rows = [
+        {
+            "bucket_ts": int((start_10d + timedelta(hours=h)).timestamp()),
+            "bucket_s": 3600,
+            "cache_rows": 1000,
+            "edge_true_rows": 900 if h < 100 else 1000,
+            "edge_false_rows": 100 if h < 100 else 0,
+            "total_edge_rows": 1000,
+        }
+        for h in range(240)
+    ]
+    c_int = _RecordingCHClient(
+        lambda sql, _p: (
+            [{"total_rows": 240_000}]
+            if "/* hs_network:window_rows */" in sql
+            else (
+                dense_rows
+                if "/* hs_network:shield_edge_rollup */" in sql
+                else (
+                    [{"n": 10_001}]
+                    if "SELECT count() AS n" in sql
+                    else [
+                        {
+                            "edge_pop": "SJC",
+                            "shield_pop": "IAD",
+                            "requests": 500,
+                            "p50_ms": 5.0,
+                            "p95_ms": 6.0,
+                            "p99_ms": 7.0,
+                        }
+                    ]
+                )
+            )
+        )
+    )
+    s_int = HighScaleService(service_id="svc-sh-win-dense", client=c_int, cursor_secret=b"s", request_watermark=None)
+    assert _shielding_analysis(s_int, start_10d, end, None).has_data is True
+    int_join = next(s for s, _, _ in c_int.calls if "INNER JOIN" in s)
+    assert "cityHash64" not in int_join
+    assert "count() * 1 AS requests" not in int_join
+
+
+def test_shielding_analysis_rollup_windows_chdb_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("chdb")
+    import json
+    import re
+
+    from chdb.session import Session
+
+    import backend.high_scale.network as hs_network
+    from backend.high_scale.network import _shielding_analysis
+
+    def _bind(sql: str, params: dict[str, Any]) -> str:
+        def _repl(match: re.Match[str]) -> str:
+            key, ch_type = match.group(1), match.group(2)
+            val = params[key]
+            if isinstance(val, datetime):
+                formatted = val.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                return f"toDateTime64('{formatted}', 3, 'UTC')"
+            escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
+            return f"'{escaped}'" if ch_type == "String" else str(val)
+
+        return re.sub(r"\{([A-Za-z0-9_]+):([A-Za-z0-9()]+)\}", _repl, sql)
+
+    hs_network._invalidate_network_caches("all")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    start = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+    end = datetime(2026, 9, 11, 0, 0, tzinfo=UTC)
+    shield_hr = datetime(2026, 9, 3, 4, 0, tzinfo=UTC)
+    incomplete_hr = datetime(2026, 9, 8, 9, 0, tzinfo=UTC)
+    # Include a boundary shield at 04:00:10 whose parent edge row landed 30s earlier at 03:59:40.
+    fact_rows = [
+        "('svc-sh-rup', '2026-09-03 03:59:40', 1, 'visible', map('edge', 'true', 'rid', 'p-bnd', 'pop', 'SJC', 'ottfb', '30000'))",
+        "('svc-sh-rup', '2026-09-03 04:00:10', 1, 'visible', map('edge', 'false', 'prid', 'p-bnd', 'pop', 'IAD', 'ottfb', '10000'))",
+        "('svc-sh-rup', '2026-09-08 09:10:00', 1, 'visible', map('edge', 'true', 'rid', 'p-inc', 'pop', 'CHI', 'ottfb', '25000'))",
+        "('svc-sh-rup', '2026-09-08 09:10:05', 1, 'visible', map('edge', 'false', 'prid', 'p-inc', 'pop', 'IAD', 'ottfb', '15000'))",
+    ]
+    for h_off in (1, 100, 200):
+        ts = (start + timedelta(hours=h_off, minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+        fact_rows.append(
+            f"('svc-sh-rup', '{ts}', 1, 'visible', map('edge', 'true', 'rid', 'e-{h_off}', 'pop', 'JFK', 'ottfb', '5000'))"
+        )
+    # Rollup intentionally omits edge dimension on incomplete_hr (09-08 09:00) so it stays active/unknown.
+    agg_rows = [
+        "('svc-sh-rup', '2026-09-01 01:05:00', 'cache', 'HIT', 1, 1, 'visible')",
+        "('svc-sh-rup', '2026-09-01 01:05:00', 'edge', 'true', 1, 1, 'visible')",
+        "('svc-sh-rup', '2026-09-03 03:59:00', 'cache', 'MISS', 1, 1, 'visible')",
+        "('svc-sh-rup', '2026-09-03 03:59:00', 'edge', 'true', 1, 1, 'visible')",
+        "('svc-sh-rup', '2026-09-03 04:00:00', 'cache', 'MISS', 1, 1, 'visible')",
+        "('svc-sh-rup', '2026-09-03 04:00:00', 'edge', 'false', 1, 1, 'visible')",
+        "('svc-sh-rup', '2026-09-05 04:05:00', 'cache', 'HIT', 1, 1, 'visible')",
+        "('svc-sh-rup', '2026-09-05 04:05:00', 'edge', 'true', 1, 1, 'visible')",
+        "('svc-sh-rup', '2026-09-08 09:10:00', 'cache', 'MISS', 2, 1, 'visible')",
+        "('svc-sh-rup', '2026-09-09 08:05:00', 'cache', 'HIT', 1, 1, 'visible')",
+        "('svc-sh-rup', '2026-09-09 08:05:00', 'edge', 'true', 1, 1, 'visible')",
+    ]
+
+    with Session() as db:
+        db.query("SET max_threads=1; SET session_timezone='UTC'; SET date_time_input_format='best_effort'")
+        db.query(
+            """
+            CREATE TABLE high_scale_batch_publications
+                (service_id String, domain String, generation String, batch_id UInt64,
+                 publication_state String, manifest_version UInt64)
+                ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES
+                ('svc-sh-rup', 'request', '1', 1, 'visible', 1),
+                ('svc-sh-rup', 'request_aggregate', '1', 1, 'visible', 1);
+            CREATE TABLE request_facts
+                (service_id String, event_timestamp DateTime64(3), batch_id UInt64,
+                 publication_state String, custom_fields Map(String, String))
+                ENGINE = MergeTree ORDER BY (service_id, event_timestamp);
+            CREATE TABLE request_aggregates
+                (service_id String, bucket_start DateTime('UTC'), dimension String, value String,
+                 request_count UInt64, batch_id UInt64, publication_state String)
+                ENGINE = MergeTree ORDER BY (service_id, dimension, bucket_start);
+            CREATE TABLE request_aggregates_1h_v2
+                (service_id String, bucket_start DateTime('UTC'), dimension String, value String,
+                 request_count UInt64, generation UInt64)
+                ENGINE = MergeTree ORDER BY (service_id, dimension, bucket_start, generation, value);
+            CREATE TABLE request_aggregates_1h_v2_marker
+                (service_id String, bucket_start DateTime('UTC'), generation UInt64, built_at UInt64)
+                ENGINE = ReplacingMergeTree(generation) ORDER BY (service_id, bucket_start);
+            CREATE TABLE request_aggregates_1h_v2_dirty
+                (service_id String, bucket_start DateTime('UTC'), dirty_at UInt64)
+                ENGINE = ReplacingMergeTree(dirty_at) ORDER BY (service_id, bucket_start);
+            """
+        )
+        db.query(f"INSERT INTO request_facts VALUES {', '.join(fact_rows)}")
+        db.query(f"INSERT INTO request_aggregates VALUES {', '.join(agg_rows)}")
+        # Seal the first 24 hours into request_aggregates_1h_v2 so the UNION ALL hourly + live path executes.
+        db.query(
+            """
+            INSERT INTO request_aggregates_1h_v2
+            SELECT service_id, toStartOfHour(bucket_start), dimension, value, sum(request_count), 1
+            FROM request_aggregates
+            WHERE bucket_start < toDateTime('2026-09-02 00:00:00', 'UTC')
+            GROUP BY service_id, toStartOfHour(bucket_start), dimension, value;
+            INSERT INTO request_aggregates_1h_v2_marker VALUES ('svc-sh-rup', '2026-09-01 01:00:00', 1, 100);
+            """
+        )
+
+        def _db_handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            out = str(db.query(_bind(sql, params), "JSONEachRow"))
+            return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+        baseline_client = _RecordingCHClient(
+            lambda sql, params: [] if "/* hs_network:shield_edge_rollup */" in sql else _db_handler(sql, params)
+        )
+        baseline_svc = HighScaleService(
+            service_id="svc-sh-rup", client=baseline_client, cursor_secret=b"s", request_watermark=None
+        )
+        baseline_res = _shielding_analysis(baseline_svc, start, end, None)
+
+        hs_network._invalidate_network_caches("all")
+        win_client = _RecordingCHClient(_db_handler)
+        win_svc = HighScaleService(
+            service_id="svc-sh-rup", client=win_client, cursor_secret=b"s", request_watermark=None
+        )
+        win_res = _shielding_analysis(win_svc, start, end, None)
+
+    assert win_res.has_data is True
+    assert win_res.rows == baseline_res.rows
+    assert {(r.edge_pop, r.shield_pop, r.requests) for r in win_res.rows} == {
+        ("SJC", "IAD", 1),
+        ("CHI", "IAD", 1),
+    }
+    probe_sql = next(s for s, _, _ in win_client.calls if "SELECT count() AS n" in s)
+    assert f"toDateTime({int(shield_hr.timestamp())}, 'UTC')" in probe_sql
+    assert f"toDateTime({int(incomplete_hr.timestamp())}, 'UTC')" in probe_sql
+    assert "toDateTime(" in probe_sql
+    # Direct minute-level path on <=24h window also skips clean minutes while keeping incomplete minutes.
+    hs_network._invalidate_network_caches("all")
+    monkeypatch.setattr("backend.high_scale.aggregate_query.can_use_hourly_rollup", lambda *_a, **_kw: None)
+    with Session() as db:
+        db.query("SET max_threads=1; SET session_timezone='UTC'; SET date_time_input_format='best_effort'")
+        db.query(
+            """
+            CREATE TABLE high_scale_batch_publications
+                (service_id String, domain String, generation String, batch_id UInt64,
+                 publication_state String, manifest_version UInt64)
+                ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES ('svc-sh-min', 'request_aggregate', '1', 1, 'visible', 1);
+            CREATE TABLE request_aggregates
+                (service_id String, bucket_start DateTime('UTC'), dimension String, value String,
+                 request_count UInt64, batch_id UInt64, publication_state String)
+                ENGINE = MergeTree ORDER BY (service_id, dimension, bucket_start);
+            INSERT INTO request_aggregates VALUES
+                ('svc-sh-min', '2026-09-03 01:00:00', 'cache', 'HIT', 10, 1, 'visible'),
+                ('svc-sh-min', '2026-09-03 01:00:00', 'edge', 'true', 10, 1, 'visible'),
+                ('svc-sh-min', '2026-09-03 02:15:00', 'cache', 'MISS', 5, 1, 'visible'),
+                ('svc-sh-min', '2026-09-03 02:15:00', 'edge', 'false', 5, 1, 'visible'),
+                ('svc-sh-min', '2026-09-03 05:30:00', 'cache', 'HIT', 3, 1, 'visible');
+            """
+        )
+        m_start = datetime(2026, 9, 3, 0, 0, tzinfo=UTC)
+        m_end = datetime(2026, 9, 4, 0, 0, tzinfo=UTC)
+        m_client = _RecordingCHClient(
+            lambda sql, params: [
+                json.loads(line)
+                for line in str(db.query(_bind(sql, params), "JSONEachRow")).splitlines()
+                if line.strip()
+            ]
+        )
+        no_sh, m_wins = hs_network._shield_edge_rollup_windows(m_client, "svc-sh-min", m_start, m_end)
+    assert no_sh is False
+    assert m_wins == (
+        (
+            int(datetime(2026, 9, 3, 2, 15, tzinfo=UTC).timestamp()),
+            int(datetime(2026, 9, 3, 2, 16, tzinfo=UTC).timestamp()),
+        ),
+        (
+            int(datetime(2026, 9, 3, 5, 30, tzinfo=UTC).timestamp()),
+            int(datetime(2026, 9, 3, 5, 31, tzinfo=UTC).timestamp()),
+        ),
+    )
 
 
 def _estimated_window_rows(windows: list[tuple[int, int]], minute_counts: dict[int, int]) -> float:
