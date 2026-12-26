@@ -928,3 +928,30 @@ def test_sessions_rollup_coverage_visibility_and_fallbacks(monkeypatch: pytest.M
         )
         assert res_orphan["total"] == 1
         assert not any("/* sessions:page */" in s and SESSION_GAP_BUCKETS_TABLE in s for s in client.calls)
+
+        # Active live ingest (pending receipt, no unfenced rows) in a clean 23:00-23:30 bucket
+        # should STILL SERVE rollup reads.
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "live-ok-b",
+            [
+                {
+                    "ts": datetime(2026, 12, 20, 23, 5, tzinfo=UTC),
+                    "client_ip": "198.51.100.6",
+                    "ja4": "j6",
+                    "status": 200,
+                }
+            ],
+        )
+        pend_bid = publication_batch_uuid(
+            _SERVICE_ID, "session_gap_buckets", "1", build_batch_id_from_manifest_id("live-pend:session_gap_buckets")
+        )
+        _insert_receipt(db, _SERVICE_ID, "session_gap_buckets", pend_bid, "pending")
+        _clear_caches()
+        client.calls.clear()
+        res_live = sessions.sessions_endpoint(
+            svc, SessionsRequest(sort_by="req_count"), "2026-12-20T23:00:00Z", "2026-12-20T23:30:00Z"
+        )
+        assert res_live["total"] == 1
+        assert any("/* sessions:page */" in s and SESSION_GAP_BUCKETS_TABLE in s for s in client.calls)
