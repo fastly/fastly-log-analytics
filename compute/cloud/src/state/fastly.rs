@@ -1,6 +1,6 @@
 use super::projection::{Kv, KvRecord, ProjectedStore};
 use super::{parse_kv_meta, StateError};
-use ::fastly::kv_store::{InsertMode, KVStore, KVStoreError};
+use ::fastly::kv_store::{InsertMode, KVStore, KVStoreError, LookupResponse, PendingLookupHandle};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -107,6 +107,32 @@ impl SdkKv {
         self.kv_ops.set(used.saturating_add(1));
         Ok(())
     }
+    fn finish_lookup(
+        &self,
+        key: &str,
+        mut response: LookupResponse,
+        root_gen: Option<&str>,
+    ) -> KvRecord {
+        let generation = response.current_generation().to_string();
+        let (revision, written_ms) = response
+            .metadata()
+            .map(|b| parse_kv_meta(&b))
+            .unwrap_or((None, None));
+        if let Some(ts) = written_ms {
+            self.writes.borrow_mut().insert(key.into(), ts);
+        }
+        let value = response.take_body_bytes();
+        if key == "auth:state" {
+            *self.last_root_gen.borrow_mut() = Some(generation.clone());
+        } else {
+            cache_projection_marker_store(key, root_gen, &value);
+        }
+        KvRecord {
+            generation,
+            revision,
+            value,
+        }
+    }
 }
 impl Kv for SdkKv {
     fn get(&self, key: &str) -> Result<Option<KvRecord>, StateError> {
@@ -124,26 +150,8 @@ impl Kv for SdkKv {
             }
             self.charge_kv_op()?;
             match store.lookup(key) {
-                Ok(mut response) => {
-                    let generation = response.current_generation().to_string();
-                    let (revision, written_ms) = response
-                        .metadata()
-                        .map(|b| parse_kv_meta(&b))
-                        .unwrap_or((None, None));
-                    if let Some(ts) = written_ms {
-                        self.writes.borrow_mut().insert(key.into(), ts);
-                    }
-                    let value = response.take_body_bytes();
-                    if key == "auth:state" {
-                        *self.last_root_gen.borrow_mut() = Some(generation.clone());
-                    } else {
-                        cache_projection_marker_store(key, root_gen.as_deref(), &value);
-                    }
-                    return Ok(Some(KvRecord {
-                        generation,
-                        revision,
-                        value,
-                    }));
+                Ok(response) => {
+                    return Ok(Some(self.finish_lookup(key, response, root_gen.as_deref())));
                 }
                 Err(KVStoreError::ItemNotFound) => {
                     if key == "auth:state" {
@@ -158,6 +166,90 @@ impl Kv for SdkKv {
             }
         }
         Err(StateError("KV lookup failed".into()))
+    }
+    fn get_many(&self, keys: &[&str]) -> Vec<Result<Option<KvRecord>, StateError>> {
+        if keys.is_empty() {
+            return Vec::new();
+        }
+        let root_gen = (!keys.contains(&"auth:state"))
+            .then(|| self.last_root_gen.borrow().clone())
+            .flatten();
+        let mut results: Vec<Result<Option<KvRecord>, StateError>> =
+            vec![Err(StateError("KV lookup failed".into())); keys.len()];
+        let mut pending = Vec::with_capacity(keys.len());
+        for (idx, &key) in keys.iter().enumerate() {
+            if let Some(record) = cache_projection_marker_lookup(key, root_gen.as_deref()) {
+                results[idx] = Ok(Some(record));
+            } else {
+                pending.push(idx);
+            }
+        }
+        if pending.is_empty() {
+            return results;
+        }
+        let Some(store) = self.store.as_ref() else {
+            for idx in pending {
+                results[idx] = Err(StateError("fla_state is not linked".into()));
+            }
+            return results;
+        };
+        enum Launch {
+            Handle(PendingLookupHandle),
+            Done(Result<Option<KvRecord>, StateError>),
+            Failed,
+        }
+        for attempt in 0..2 {
+            if pending.is_empty() {
+                break;
+            }
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let mut launched = Vec::with_capacity(pending.len());
+            for idx in pending.drain(..) {
+                let key = keys[idx];
+                if let Err(err) = self.charge_kv_op() {
+                    launched.push((idx, Launch::Done(Err(err))));
+                    continue;
+                }
+                let launch = match store.build_lookup().execute_async(key) {
+                    Ok(handle) => Launch::Handle(handle),
+                    Err(KVStoreError::ItemNotFound) => {
+                        if key == "auth:state" {
+                            *self.last_root_gen.borrow_mut() = None;
+                        }
+                        Launch::Done(Ok(None))
+                    }
+                    Err(_) => Launch::Failed,
+                };
+                launched.push((idx, launch));
+            }
+            let mut failed = Vec::new();
+            for (idx, launch) in launched {
+                let key = keys[idx];
+                match launch {
+                    Launch::Done(res) => results[idx] = res,
+                    Launch::Failed => failed.push(idx),
+                    Launch::Handle(handle) => match store.pending_lookup_wait(handle) {
+                        Ok(response) => {
+                            results[idx] =
+                                Ok(Some(self.finish_lookup(key, response, root_gen.as_deref())));
+                        }
+                        Err(KVStoreError::ItemNotFound) => {
+                            if key == "auth:state" {
+                                *self.last_root_gen.borrow_mut() = None;
+                            }
+                            results[idx] = Ok(None);
+                        }
+                        Err(_) => failed.push(idx),
+                    },
+                }
+            }
+            if attempt == 0 && self.kv_ops.get() < crate::shell::KV_OP_BUDGET {
+                pending = failed;
+            }
+        }
+        results
     }
     fn put(
         &self,

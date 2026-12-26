@@ -591,52 +591,72 @@ fn state_saved_before_login_tracking_still_loads_and_keeps_its_record_shape() {
     );
 }
 
-#[test]
-fn authenticate_full_reads_auth_kv_once_per_request_and_imports_cli_edits() {
+#[derive(Clone, Default)]
+struct CountingKv {
+    inner: KvMemory,
+    gets: Arc<Mutex<Vec<String>>>,
+    batches: Arc<Mutex<Vec<Vec<String>>>>,
+    puts: Arc<Mutex<Vec<String>>>,
+    fail_get_key: Arc<Mutex<Option<String>>>,
+}
+impl Kv for CountingKv {
+    fn get(&self, key: &str) -> Result<Option<KvRecord>, StateError> {
+        self.gets.lock().unwrap().push(key.to_owned());
+        if self.fail_get_key.lock().unwrap().as_deref() == Some(key) {
+            return Err(StateError("injected lookup failure".into()));
+        }
+        self.inner.get(key)
+    }
+    fn get_many(&self, keys: &[&str]) -> Vec<Result<Option<KvRecord>, StateError>> {
+        self.batches
+            .lock()
+            .unwrap()
+            .push(keys.iter().map(|k| (*k).to_owned()).collect());
+        keys.iter().map(|key| self.get(key)).collect()
+    }
+    fn put(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &[u8],
+        revision: Option<u64>,
+    ) -> Result<bool, StateError> {
+        self.puts.lock().unwrap().push(key.to_owned());
+        self.inner.put(key, expected, value, revision)
+    }
+}
+
+fn signed_cookie(cfg: &fastly_log_analytics::auth::AuthConfig, sub: &str, role: &str) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    use fastly_log_analytics::auth::{AuthConfig, AuthService};
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
+    let payload = serde_json::json!({
+        "sub": sub,
+        "role": role,
+        "policy_version": 0,
+        "exp": 200,
+    });
+    let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
+    let mut mac = Hmac::<Sha256>::new_from_slice(&cfg.session_key).unwrap();
+    mac.update(body.as_bytes());
+    format!(
+        "{body}.{}",
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    )
+}
 
-    #[derive(Clone)]
-    struct CountingKv {
-        inner: KvMemory,
-        gets: Arc<Mutex<Vec<String>>>,
-        puts: Arc<Mutex<Vec<String>>>,
-    }
-    impl Kv for CountingKv {
-        fn get(&self, key: &str) -> Result<Option<KvRecord>, StateError> {
-            self.gets.lock().unwrap().push(key.to_owned());
-            self.inner.get(key)
-        }
-        fn put(
-            &self,
-            key: &str,
-            expected: Option<&str>,
-            value: &[u8],
-            revision: Option<u64>,
-        ) -> Result<bool, StateError> {
-            self.puts.lock().unwrap().push(key.to_owned());
-            self.inner.put(key, expected, value, revision)
-        }
-    }
+#[test]
+fn authenticate_full_reads_auth_kv_once_per_request_and_imports_cli_edits() {
+    use fastly_log_analytics::auth::{AuthConfig, AuthService};
 
     let kv = KvMemory::default();
     let _ = initial(kv.clone());
     let cfg = AuthConfig::new("https://logs.example.com", vec![42; 32], None).unwrap();
-    let body =
-        URL_SAFE_NO_PAD.encode(br#"{"sub":"one","role":"admin","policy_version":0,"exp":200}"#);
-    let mut mac = Hmac::<Sha256>::new_from_slice(&cfg.session_key).unwrap();
-    mac.update(body.as_bytes());
-    let cookie = format!(
-        "{body}.{}",
-        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
-    );
+    let cookie = signed_cookie(&cfg, "one", "admin");
 
     let counting = CountingKv {
         inner: kv.clone(),
-        gets: Arc::new(Mutex::new(Vec::new())),
-        puts: Arc::new(Mutex::new(Vec::new())),
+        ..Default::default()
     };
     let req = ProjectedStore::new(counting.clone(), 101);
     let (authed, _, _) = AuthService::new(&req, &cfg)
@@ -644,14 +664,20 @@ fn authenticate_full_reads_auth_kv_once_per_request_and_imports_cli_edits() {
         .unwrap();
     assert_eq!(authed.id, "one");
     assert_eq!(
+        *counting.batches.lock().unwrap(),
+        vec![vec!["auth:state".to_owned(), "user:one".to_owned()]]
+    );
+    // Warm marker hit skips repair and re-read; SdkKv's Core Cache layer is wasm32-only.
+    assert_eq!(
         *counting.gets.lock().unwrap(),
         vec![
             "auth:state".to_owned(),
-            "auth:projection:00000000000000000001".to_owned(),
             "user:one".to_owned(),
+            "auth:projection:00000000000000000001".to_owned(),
         ]
     );
     assert!(counting.puts.lock().unwrap().is_empty());
+    assert_eq!(req.calls(), 3);
 
     // An out-of-band CLI edit to user:one still imports cleanly even with load_user_and_state.
     let prev = kv.get("user:one").unwrap().unwrap();
@@ -670,4 +696,382 @@ fn authenticate_full_reads_auth_kv_once_per_request_and_imports_cli_edits() {
         .authenticate_full(&cookie, 102)
         .unwrap();
     assert_eq!(imported.display_name, "CLI Renamed Owner");
+    assert_eq!(
+        ProjectedStore::new(kv.clone(), 103)
+            .load()
+            .unwrap()
+            .state
+            .users["one"]
+            .display_name,
+        "CLI Renamed Owner"
+    );
+    assert!(kv.get("audit:00000000000000000000").unwrap().is_some());
+}
+
+#[test]
+fn load_user_and_state_discards_prefetched_user_when_projection_is_repaired() {
+    let kv = KvMemory::default();
+    let store = initial(kv.clone());
+    let mut current = store.load().unwrap();
+    current.state.users.get_mut("one").unwrap().display_name = "Repaired Owner".into();
+    *kv.fail_key.lock().unwrap() = Some("user:one".into());
+    assert!(store
+        .compare_and_swap(current.generation.as_deref(), &current.state)
+        .is_err());
+    *kv.fail_key.lock().unwrap() = None;
+
+    // Pre-repair user:one is still on rev 1 with display_name "Owner".
+    let pre_repair: User =
+        serde_json::from_slice(&kv.get("user:one").unwrap().unwrap().value).unwrap();
+    assert_eq!(pre_repair.display_name, "Owner");
+    assert!(kv
+        .get("auth:projection:00000000000000000002")
+        .unwrap()
+        .is_none());
+
+    let counting = CountingKv {
+        inner: kv.clone(),
+        ..Default::default()
+    };
+    let req = ProjectedStore::new(counting.clone(), 101);
+    let (repaired_user, state) = req.load_user_and_state("one").unwrap().unwrap();
+    assert_eq!(repaired_user.display_name, "Repaired Owner");
+    assert_eq!(state.users["one"].display_name, "Repaired Owner");
+    assert_eq!(
+        *counting.batches.lock().unwrap(),
+        vec![vec!["auth:state".to_owned(), "user:one".to_owned()]]
+    );
+    assert_eq!(
+        *counting.gets.lock().unwrap(),
+        vec![
+            "auth:state".to_owned(),
+            "user:one".to_owned(),
+            "auth:projection:00000000000000000002".to_owned(),
+            "user:one".to_owned(),
+            "user:one".to_owned(),
+        ]
+    );
+    assert_eq!(
+        *counting.puts.lock().unwrap(),
+        vec![
+            "user:one".to_owned(),
+            "auth:projection:00000000000000000002".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn load_user_and_state_reuses_preloaded_snapshot_without_rereading_root() {
+    let kv = KvMemory::default();
+    let _ = initial(kv.clone());
+    let counting = CountingKv {
+        inner: kv,
+        ..Default::default()
+    };
+    let req = ProjectedStore::new(counting.clone(), 101);
+    let _ = req.load().unwrap();
+    counting.gets.lock().unwrap().clear();
+    counting.batches.lock().unwrap().clear();
+
+    let (loaded, state) = req.load_user_and_state("one").unwrap().unwrap();
+    assert_eq!(loaded.id, "one");
+    assert_eq!(state.users["one"].id, "one");
+    assert!(counting.batches.lock().unwrap().is_empty());
+    assert_eq!(*counting.gets.lock().unwrap(), vec!["user:one".to_owned()]);
+    assert!(counting.puts.lock().unwrap().is_empty());
+}
+
+#[test]
+fn load_user_and_state_fails_closed_for_unknown_revoked_and_invalid_user_ids() {
+    use fastly_log_analytics::auth::{AuthConfig, AuthService, Error};
+
+    let kv = KvMemory::default();
+    let store = initial(kv.clone());
+    let cfg = AuthConfig::new("https://logs.example.com", vec![42; 32], None).unwrap();
+
+    // Unknown user fails closed as Unauthorized even if its speculative lookup errors.
+    let counting = CountingKv {
+        inner: kv.clone(),
+        fail_get_key: Arc::new(Mutex::new(Some("user:unknown".into()))),
+        ..Default::default()
+    };
+    let req = ProjectedStore::new(counting.clone(), 101);
+    assert_eq!(
+        AuthService::new(&req, &cfg)
+            .authenticate_full(&signed_cookie(&cfg, "unknown", "admin"), 101)
+            .unwrap_err(),
+        Error::Unauthorized
+    );
+    assert_eq!(
+        *counting.batches.lock().unwrap(),
+        vec![vec!["auth:state".to_owned(), "user:unknown".to_owned()]]
+    );
+    assert!(counting.puts.lock().unwrap().is_empty());
+
+    // Revoked user fails closed as Unauthorized.
+    let mut current = store.load().unwrap();
+    current.state.users.get_mut("one").unwrap().revoked = true;
+    assert!(store
+        .compare_and_swap(current.generation.as_deref(), &current.state)
+        .unwrap());
+    let revoked_req = ProjectedStore::new(kv.clone(), 102);
+    assert_eq!(
+        AuthService::new(&revoked_req, &cfg)
+            .authenticate_full(&signed_cookie(&cfg, "one", "admin"), 102)
+            .unwrap_err(),
+        Error::Unauthorized
+    );
+
+    // Invalid user IDs are rejected before issuing any KV lookup.
+    let oversized = "a".repeat(257);
+    for bad in [
+        "",
+        "../auth:state",
+        "one:two",
+        "one\r\n",
+        "one/two",
+        "one two",
+        "one.two",
+        oversized.as_str(),
+    ] {
+        let probe = CountingKv {
+            inner: kv.clone(),
+            ..Default::default()
+        };
+        let req = ProjectedStore::new(probe.clone(), 103);
+        assert!(req.load_user_and_state(bad).unwrap().is_none());
+        assert_eq!(
+            AuthService::new(&req, &cfg)
+                .authenticate_full(&signed_cookie(&cfg, bad, "admin"), 103)
+                .unwrap_err(),
+            Error::Unauthorized
+        );
+        assert!(probe.batches.lock().unwrap().is_empty());
+        assert!(probe.gets.lock().unwrap().is_empty());
+        assert_eq!(req.calls(), 0);
+    }
+}
+
+#[test]
+fn load_user_and_state_enforces_call_limit_before_batch_lookup() {
+    let kv = KvMemory::default();
+    let _ = initial(kv.clone());
+    let counting = CountingKv {
+        inner: kv.clone(),
+        ..Default::default()
+    };
+    let store = ProjectedStore::new(counting.clone(), 101);
+    let current = store.load().unwrap();
+    for _ in 0..20 {
+        let _ = store.load_user("one").unwrap();
+    }
+    assert_eq!(store.calls(), 22);
+
+    // Advance auth:state out of band so the CAS put fails with a generation mismatch and
+    // clears self.snapshot while leaving exactly 1 call of budget remaining (23 of 24).
+    let root = kv.get("auth:state").unwrap().unwrap();
+    assert!(kv
+        .put("auth:state", Some(&root.generation), &root.value, Some(2))
+        .unwrap());
+    assert!(!store
+        .compare_and_swap(current.generation.as_deref(), &current.state)
+        .unwrap());
+    assert_eq!(store.calls(), 23);
+
+    counting.batches.lock().unwrap().clear();
+    counting.gets.lock().unwrap().clear();
+    assert_eq!(
+        store
+            .load_user_and_state("one")
+            .err()
+            .expect("expected error"),
+        StateError("KV request budget exhausted".into())
+    );
+    assert!(counting.batches.lock().unwrap().is_empty());
+    assert!(counting.gets.lock().unwrap().is_empty());
+    assert_eq!(store.calls(), 23);
+}
+
+#[test]
+fn load_user_and_state_short_get_many_fails_closed_without_panicking() {
+    use fastly_log_analytics::auth::{AuthConfig, AuthService, Error};
+
+    struct ShortBatchKv {
+        inner: KvMemory,
+        len: usize,
+    }
+    impl Kv for ShortBatchKv {
+        fn get(&self, key: &str) -> Result<Option<KvRecord>, StateError> {
+            self.inner.get(key)
+        }
+        fn get_many(&self, keys: &[&str]) -> Vec<Result<Option<KvRecord>, StateError>> {
+            keys.iter()
+                .take(self.len)
+                .map(|key| self.inner.get(key))
+                .collect()
+        }
+        fn put(
+            &self,
+            key: &str,
+            expected: Option<&str>,
+            value: &[u8],
+            revision: Option<u64>,
+        ) -> Result<bool, StateError> {
+            self.inner.put(key, expected, value, revision)
+        }
+    }
+
+    let kv = KvMemory::default();
+    let _ = initial(kv.clone());
+    let cfg = AuthConfig::new("https://logs.example.com", vec![42; 32], None).unwrap();
+    let cookie = signed_cookie(&cfg, "one", "admin");
+    for len in [0, 1] {
+        let req = ProjectedStore::new(
+            ShortBatchKv {
+                inner: kv.clone(),
+                len,
+            },
+            101,
+        );
+        assert_eq!(
+            req.load_user_and_state("one")
+                .err()
+                .expect("expected error"),
+            StateError("KV lookup missing result".into())
+        );
+        let auth_req = ProjectedStore::new(
+            ShortBatchKv {
+                inner: kv.clone(),
+                len,
+            },
+            101,
+        );
+        assert_eq!(
+            AuthService::new(&auth_req, &cfg)
+                .authenticate_full(&cookie, 101)
+                .unwrap_err(),
+            Error::Storage
+        );
+    }
+}
+
+#[test]
+fn load_user_and_state_valid_user_lookup_error_fails_closed_as_storage() {
+    use fastly_log_analytics::auth::{AuthConfig, AuthService, Error};
+
+    let kv = KvMemory::default();
+    let _ = initial(kv.clone());
+    let cfg = AuthConfig::new("https://logs.example.com", vec![42; 32], None).unwrap();
+    let counting = CountingKv {
+        inner: kv.clone(),
+        fail_get_key: Arc::new(Mutex::new(Some("user:one".into()))),
+        ..Default::default()
+    };
+    let req = ProjectedStore::new(counting.clone(), 101);
+    assert_eq!(
+        req.load_user_and_state("one")
+            .err()
+            .expect("expected error"),
+        StateError("injected lookup failure".into())
+    );
+    assert_eq!(
+        *counting.batches.lock().unwrap(),
+        vec![vec!["auth:state".to_owned(), "user:one".to_owned()]]
+    );
+    assert!(counting.puts.lock().unwrap().is_empty());
+
+    let auth_req = ProjectedStore::new(
+        CountingKv {
+            inner: kv,
+            fail_get_key: Arc::new(Mutex::new(Some("user:one".into()))),
+            ..Default::default()
+        },
+        101,
+    );
+    assert_eq!(
+        AuthService::new(&auth_req, &cfg)
+            .authenticate_full(&signed_cookie(&cfg, "one", "admin"), 101)
+            .unwrap_err(),
+        Error::Storage
+    );
+}
+
+#[test]
+fn load_user_and_state_rejects_cross_revision_batch_skew() {
+    use fastly_log_analytics::auth::{AuthConfig, AuthService, Error};
+
+    struct SkewedBatchKv {
+        inner: KvMemory,
+        root: KvRecord,
+        user: KvRecord,
+    }
+    impl Kv for SkewedBatchKv {
+        fn get(&self, key: &str) -> Result<Option<KvRecord>, StateError> {
+            self.inner.get(key)
+        }
+        fn get_many(&self, keys: &[&str]) -> Vec<Result<Option<KvRecord>, StateError>> {
+            keys.iter()
+                .map(|&key| match key {
+                    "auth:state" => Ok(Some(self.root.clone())),
+                    "user:one" => Ok(Some(self.user.clone())),
+                    other => self.inner.get(other),
+                })
+                .collect()
+        }
+        fn put(
+            &self,
+            key: &str,
+            expected: Option<&str>,
+            value: &[u8],
+            revision: Option<u64>,
+        ) -> Result<bool, StateError> {
+            self.inner.put(key, expected, value, revision)
+        }
+    }
+
+    let kv = KvMemory::default();
+    let store = initial(kv.clone());
+    let root_rev1 = kv.get("auth:state").unwrap().unwrap();
+    let user_rev1 = kv.get("user:one").unwrap().unwrap();
+
+    let mut current = store.load().unwrap();
+    current.state.users.get_mut("one").unwrap().display_name = "Updated Owner".into();
+    assert!(store
+        .compare_and_swap(current.generation.as_deref(), &current.state)
+        .unwrap());
+    let root_rev2 = kv.get("auth:state").unwrap().unwrap();
+    let user_rev2 = kv.get("user:one").unwrap().unwrap();
+
+    let cfg = AuthConfig::new("https://logs.example.com", vec![42; 32], None).unwrap();
+    let cookie = signed_cookie(&cfg, "one", "admin");
+    for (root, user) in [(&root_rev2, &user_rev1), (&root_rev1, &user_rev2)] {
+        let req = ProjectedStore::new(
+            SkewedBatchKv {
+                inner: kv.clone(),
+                root: root.clone(),
+                user: user.clone(),
+            },
+            101,
+        );
+        assert_eq!(
+            req.load_user_and_state("one")
+                .err()
+                .expect("expected error"),
+            StateError("user projection revision mismatch".into())
+        );
+        let auth_req = ProjectedStore::new(
+            SkewedBatchKv {
+                inner: kv.clone(),
+                root: root.clone(),
+                user: user.clone(),
+            },
+            101,
+        );
+        assert_eq!(
+            AuthService::new(&auth_req, &cfg)
+                .authenticate_full(&cookie, 101)
+                .unwrap_err(),
+            Error::Storage
+        );
+    }
 }
