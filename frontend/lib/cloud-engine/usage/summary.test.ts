@@ -1276,7 +1276,7 @@ describe("usage-logging settings sharing", () => {
     const { fetcher, pending } = deferredFetch();
     const reads = Promise.all([
       fetchUsageSettings(),
-      fetchUsageSettings(),
+      fetchUsageSettings(undefined, "svc-a"),
       fetchUsageInput(7, identity, read),
       fetchUsageInput(7, identity, read),
     ]);

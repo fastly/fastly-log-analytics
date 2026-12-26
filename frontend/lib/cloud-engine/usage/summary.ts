@@ -574,16 +574,17 @@ export async function fetchIngestDeletedBytes(
 /** Readers of the usage-logging settings share one request per user. */
 const readUsageLogging = async (
   signal?: AbortSignal,
-  serviceId?: string,
+  _serviceId?: string,
 ): Promise<unknown> => {
   const startOpsEpoch = currentOpsCacheEpoch();
   const resets = settingsResets;
   assertOpsEpoch(startOpsEpoch, signal);
+  // /api/admin/usage-logging is user-scoped (no service_id query param); omit serviceId from
+  // the cache key so callers with and without serviceId share one in-flight/cached request.
   const key = JSON.stringify([
     resets,
     dashboardCacheIdentity(),
     activeOpsUser(),
-    serviceId ?? "",
   ]);
   const cached = settledSettings;
   if (cached?.key === key && Date.now() - cached.at < SETTINGS_TTL_MS) {
