@@ -1,12 +1,13 @@
 //! Summary Parquet writers and classification/normalization helpers.
 
 use super::accumulators::{
-    asset_type, contains_ci, lat, leg, min_opt, rank, sketch_ids, starts_with_ci, top_untimed,
-    top_urls, ttfb_us, AnyNum, Asset, AssetUrl, BudgetedHist, Dim, DimKey, FieldAgg, FieldCol,
-    FilterSlices, FilteredAgg, FilteredNetAgg, FilteredNetSeriesAgg, InsAsnAgg, InsAsnHealthAgg,
-    InsIpAgg, InsIpHistAgg, InsIpRsaAgg, InsIpWinAgg, InsLatAgg, InsSketchAgg, InsUrlAgg,
-    InsUrlPcrAgg, IpTable, Key, MapCell, Minute, Net, Num, Origin, OriginRow, OriginSeries,
-    Overview, Pivot, Quality, Rows, Series, Session, ShieldRouteAgg, Slices, Tally, Transport,
+    asset_type, contains_ci, lat, leg, min_opt, rank, sketch_ids, starts_with_ci, top_elapsed,
+    top_untimed, top_urls, ttfb_us, AnyNum, Asset, AssetUrl, BudgetedHist, Dim, DimKey, ElapsedAgg,
+    FieldAgg, FieldCol, FilterSlices, FilteredAgg, FilteredNetBase, FilteredNetFull,
+    FilteredNetRtt, FilteredNetSeriesAgg, InsAsnAgg, InsAsnHealthAgg, InsIpAgg, InsIpHistAgg,
+    InsIpRsaAgg, InsIpWinAgg, InsLatAgg, InsSketchAgg, InsUrlAgg, InsUrlPcrAgg, IpTable, Key,
+    MapCell, Minute, Net, Num, Origin, OriginRow, OriginSeries, OriginSlim, Overview, Pivot,
+    Quality, Rows, Series, Session, ShieldRouteAgg, Slices, Tally, Transport, TransportBase,
     UrlAgg, ValueAgg, NO_IP, NO_SLICE,
 };
 use super::schema::{
@@ -1358,13 +1359,13 @@ fn cmp_i64_decimal(a: i64, b: i64) -> std::cmp::Ordering {
 }
 
 fn top_urls_i64(
-    map: FastMap<i64, UrlAgg>,
+    map: FastMap<i64, ElapsedAgg>,
     keep: usize,
     min_requests: i64,
-) -> (Vec<(String, UrlAgg)>, i64, bool) {
+) -> (Vec<(String, ElapsedAgg)>, i64, bool) {
     let total = map.values().map(|u| u.requests).sum();
     let truncated = map.len() > keep;
-    let mut items: Vec<(i64, UrlAgg)> = map.into_iter().collect();
+    let mut items: Vec<(i64, ElapsedAgg)> = map.into_iter().collect();
     if items.len() <= keep {
         items.sort_by(|a, b| {
             b.1.requests
@@ -1391,8 +1392,7 @@ fn top_urls_i64(
             } else {
                 (u.elapsed_sum / e_cnt as f64) as i64
             };
-            let t_max = if u.lat.is_empty() { 0 } else { u.lat.max() };
-            (u.requests, e_max, e_avg, t_max)
+            (u.requests, e_max, e_avg, 0)
         })
         .collect();
     let mut selected = vec![false; items.len()];
@@ -1457,7 +1457,7 @@ fn top_urls_i64(
             selected[idx] = true;
         }
     }
-    let mut kept: Vec<(i64, UrlAgg)> = items
+    let mut kept: Vec<(i64, ElapsedAgg)> = items
         .into_iter()
         .zip(selected)
         .filter_map(|(item, keep)| keep.then_some(item))
@@ -1791,16 +1791,16 @@ type NetSeriesCityKey<'a> = (i64, (u8, Option<&'a str>, &'a str));
 
 struct FilteredNetMaps<'a> {
     statuses: Vec<String>,
-    country: FastMap<(u8, &'a str), FilteredNetAgg<'a>>,
-    asn: FastMap<(u8, i64), FilteredNetAgg<'a>>,
-    pop: FastMap<(u8, Cow<'a, str>), FilteredNetAgg<'a>>,
-    proto: FastMap<(u8, &'a str), FilteredNetAgg<'a>>,
-    q_overall: [Option<FilteredNetAgg<'a>>; FILTERED_NET_STATUS_K],
-    q_region: FastMap<(u8, &'a str, &'a str), FilteredNetAgg<'a>>,
-    q_asn: FastMap<(u8, i64), FilteredNetAgg<'a>>,
-    t_overall: [Option<FilteredNetAgg<'a>>; FILTERED_NET_STATUS_K],
-    t_proto: FastMap<(u8, &'a str), FilteredNetAgg<'a>>,
-    t_connection: [[Option<FilteredNetAgg<'a>>; 3]; FILTERED_NET_STATUS_K],
+    country: FastMap<(u8, &'a str), FilteredNetRtt<'a>>,
+    asn: FastMap<(u8, i64), FilteredNetRtt<'a>>,
+    pop: FastMap<(u8, Cow<'a, str>), FilteredNetFull<'a>>,
+    proto: FastMap<(u8, &'a str), FilteredNetRtt<'a>>,
+    q_overall: [Option<FilteredNetBase<'a>>; FILTERED_NET_STATUS_K],
+    q_region: FastMap<(u8, &'a str, &'a str), FilteredNetBase<'a>>,
+    q_asn: FastMap<(u8, i64), FilteredNetBase<'a>>,
+    t_overall: [Option<FilteredNetRtt<'a>>; FILTERED_NET_STATUS_K],
+    t_proto: FastMap<(u8, &'a str), FilteredNetRtt<'a>>,
+    t_connection: [[Option<FilteredNetBase<'a>>; 3]; FILTERED_NET_STATUS_K],
     s_overall_steps: Vec<i64>,
     s_overall: Vec<[Option<FilteredNetSeriesAgg<'a>>; FILTERED_NET_STATUS_K]>,
     s_asn: FastMap<(i64, (u8, i64)), FilteredNetSeriesAgg<'a>>,
@@ -1971,15 +1971,15 @@ fn write_v3<'a>(
     let mut sample: std::collections::BinaryHeap<SampleAt> =
         std::collections::BinaryHeap::with_capacity(SAMPLE_K + 1);
     let mut by_transport: FastMap<Cow<str>, Transport> = FastMap::default();
-    let mut by_connection: [Option<Transport>; 3] = [None, None, None];
+    let mut by_connection: [Option<TransportBase>; 3] = [None, None, None];
     let mut origin_all = Origin::default();
-    let mut origin_legs: [Option<Origin>; ORIGIN_LEGS.len()] = [None, None, None];
-    let mut origin_pops: FastMap<Cow<str>, Origin> = FastMap::default();
+    let mut origin_legs: [Option<OriginSlim>; ORIGIN_LEGS.len()] = [None, None, None];
+    let mut origin_pops: FastMap<Cow<str>, OriginSlim> = FastMap::default();
     let mut origin_series: Vec<(i64, [OriginSeries; ORIGIN_LEGS.len()])> = Vec::new();
     let mut last_origin_minute: Option<(i64, usize)> = None;
     let mut by_url: FastMap<Cow<str>, UrlAgg> = FastMap::default();
-    let mut by_raw_asn_i: FastMap<i64, UrlAgg> = FastMap::default();
-    let mut by_raw_asn: FastMap<Key<'a>, UrlAgg> = FastMap::default();
+    let mut by_raw_asn_i: FastMap<i64, ElapsedAgg> = FastMap::default();
+    let mut by_raw_asn: FastMap<Key<'a>, ElapsedAgg> = FastMap::default();
     let mut ttl_buckets: [i64; 4] = [0; 4];
     let mut city_cells: PairedCityCells<'_> = FastMap::default();
     let mut quality = Quality::default();
@@ -2298,8 +2298,8 @@ fn write_v3<'a>(
                 .then(|| c.captured_retrans.counter(i))
                 .flatten();
             by_connection[conn_idx]
-                .get_or_insert_with(Transport::default)
-                .add(0, None, None, None, retrans);
+                .get_or_insert_with(TransportBase::default)
+                .add_retrans(retrans);
             let day = ts.div_euclid(DAY_MS) * DAY_MS;
             let cache_cls_idx = cache_class_idx(cache_raw, cache_state_net);
             let (net_status, net_status_overflow) = match status_pivot {
@@ -2337,19 +2337,19 @@ fn write_v3<'a>(
                     .country
                     .entry((sid, n.country))
                     .or_default()
-                    .add_dim(&n, false, false);
+                    .add_dim(&n, false);
                 net_maps
                     .asn
                     .entry((sid, n.asn))
                     .or_default()
-                    .add_dim(&n, true, false);
+                    .add_dim(&n, true);
                 if pop_str_col.is_some() {
                     if let Some(p) = pop_single {
                         net_maps
                             .pop
                             .entry((sid, Cow::Borrowed(p)))
                             .or_default()
-                            .add_dim(&n, false, true);
+                            .add_dim(&n);
                     }
                 } else {
                     for key in &pop_keys {
@@ -2357,16 +2357,16 @@ fn write_v3<'a>(
                             .pop
                             .entry((sid, key.render()))
                             .or_default()
-                            .add_dim(&n, false, true);
+                            .add_dim(&n);
                     }
                 }
                 net_maps
                     .proto
                     .entry((sid, n.proto))
                     .or_default()
-                    .add_dim(&n, false, false);
+                    .add_dim(&n, false);
                 net_maps.q_overall[sid_idx]
-                    .get_or_insert_with(FilteredNetAgg::default)
+                    .get_or_insert_with(FilteredNetBase::default)
                     .add_q_overall(tp_elapsed, body_opt);
                 if let (Some(country), Some(region)) = (country, region) {
                     net_maps
@@ -2383,7 +2383,7 @@ fn write_v3<'a>(
                     );
                 }
                 net_maps.t_overall[sid_idx]
-                    .get_or_insert_with(FilteredNetAgg::default)
+                    .get_or_insert_with(FilteredNetRtt::default)
                     .add_transport(body, t_rtt, n.ploss, rate, raw_retrans);
                 net_maps
                     .t_proto
@@ -2391,8 +2391,8 @@ fn write_v3<'a>(
                     .or_default()
                     .add_transport(body, t_rtt, n.ploss, rate, raw_retrans);
                 net_maps.t_connection[sid_idx][conn_idx]
-                    .get_or_insert_with(FilteredNetAgg::default)
-                    .add_transport(0, None, None, None, retrans);
+                    .get_or_insert_with(FilteredNetBase::default)
+                    .add_t_connection(retrans);
                 let step_idx = net_maps.s_overall_slot(step);
                 net_maps.s_overall[step_idx][sid_idx]
                     .get_or_insert_with(FilteredNetSeriesAgg::default)
@@ -2761,20 +2761,17 @@ fn write_v3<'a>(
                     overhead: elapsed.zip(ottlb).map(|(e, l)| e - l),
                     obytes: c.obytes.get(i).map(|v| v.round() as i64),
                 };
-                origin_all.add_with_ottlb_slot(&o, true, n.lat[4].map(|(_, s)| s));
+                origin_all.add_with_ottlb_slot(&o, n.lat[4].map(|(_, s)| s));
                 origin_legs[leg_idx]
-                    .get_or_insert_with(Origin::default)
-                    .add(&o, false);
+                    .get_or_insert_with(OriginSlim::default)
+                    .add(&o);
                 if pop_str_col.is_some() {
                     if let Some(p) = pop_single {
-                        origin_pops
-                            .entry(Cow::Borrowed(p))
-                            .or_default()
-                            .add(&o, false);
+                        origin_pops.entry(Cow::Borrowed(p)).or_default().add(&o);
                     }
                 } else {
                     for key in &pop_keys {
-                        origin_pops.entry(key.render()).or_default().add(&o, false);
+                        origin_pops.entry(key.render()).or_default().add(&o);
                     }
                 }
             }
@@ -2835,11 +2832,11 @@ fn write_v3<'a>(
             }
             if asn_is_plain {
                 if let Some(a) = raw_asn {
-                    by_raw_asn_i.entry(a).or_default().add(None, elapsed_lat);
+                    by_raw_asn_i.entry(a).or_default().add(elapsed_lat);
                 }
             } else if let Some(col) = &asn_col {
                 col.for_each_key(i, false, |key| {
-                    by_raw_asn.entry(key).or_default().add(None, elapsed_lat);
+                    by_raw_asn.entry(key).or_default().add(elapsed_lat);
                 });
             }
             if let Some(ttl) = c.ttl.get(i) {
@@ -3192,26 +3189,26 @@ fn write_v3<'a>(
     let mut transport_entries: Vec<_> = by_transport.iter().collect();
     transport_entries.sort_unstable_by(|(a, _), (b, _)| a.as_ref().cmp(b.as_ref()));
     for (_, t) in transport_entries {
-        transport.requests += t.requests;
-        transport.bytes += t.bytes;
+        transport.base.requests += t.base.requests;
+        transport.base.bytes += t.base.bytes;
         transport.rtt.merge(&t.rtt);
-        transport.ploss.0 += t.ploss.0;
-        transport.ploss.1 += t.ploss.1;
-        transport.delivery.0 += t.delivery.0;
-        transport.delivery.1 += t.delivery.1;
-        transport.retrans += t.retrans;
-        transport.retrans_samples += t.retrans_samples;
+        transport.base.ploss.0 += t.base.ploss.0;
+        transport.base.ploss.1 += t.base.ploss.1;
+        transport.base.delivery.0 += t.base.delivery.0;
+        transport.base.delivery.1 += t.base.delivery.1;
+        transport.base.retrans += t.base.retrans;
+        transport.base.retrans_samples += t.base.retrans_samples;
     }
     push_total(
         out,
         bucket,
         "transport",
         "overall",
-        transport.requests,
+        transport.base.requests,
         false,
     );
     transport.push(out, bucket, "overall", "", &mut hist_bufs[0]);
-    let (kept, total, truncated) = top_untimed(by_transport, |t| t.requests, DIM_K);
+    let (kept, total, truncated) = top_untimed(by_transport, |t| t.base.requests, DIM_K);
     push_total(out, bucket, "transport", "proto", total, truncated);
     for (value, t) in &kept {
         t.push(out, bucket, "proto", value, &mut hist_bufs[0]);
@@ -3223,20 +3220,27 @@ fn write_v3<'a>(
         bucket,
         "transport",
         "connection",
-        transport.requests,
+        transport.base.requests,
         false,
     );
     for (idx, connection) in CONNECTION_ORDER {
         if let Some(values) = &by_connection[idx] {
-            values.push(out, bucket, "connection", connection, &mut hist_bufs[0]);
+            values.push(out, bucket, "connection", connection);
         }
     }
 
     let mut origin_bufs: [Vec<u8>; 4] = Default::default();
-    push_total(out, bucket, "origin", "overall", origin_all.requests, false);
-    origin_all.push(out, bucket, "overall", "", true, &mut origin_bufs);
+    push_total(
+        out,
+        bucket,
+        "origin",
+        "overall",
+        origin_all.base.requests,
+        false,
+    );
+    origin_all.push(out, bucket, "overall", "", &mut origin_bufs);
     let origin_total: i64 = origin_legs.iter().flatten().map(|o| o.requests).sum();
-    let mut origin_kept: Vec<(&'static str, &Origin)> = ORIGIN_LEGS
+    let mut origin_kept: Vec<(&'static str, &OriginSlim)> = ORIGIN_LEGS
         .iter()
         .zip(&origin_legs)
         .filter_map(|(&name, o)| Some((name, o.as_ref()?)))
@@ -3248,12 +3252,12 @@ fn write_v3<'a>(
     );
     push_total(out, bucket, "origin", "edge", origin_total, false);
     for (value, o) in origin_kept {
-        o.push(out, bucket, "edge", value, false, &mut origin_bufs);
+        o.push(out, bucket, "edge", value, &mut origin_bufs[0]);
     }
     let (kept, total, truncated) = top_untimed(origin_pops, |o| o.requests, DIM_K);
     push_total(out, bucket, "origin", "pop", total, truncated);
     for (value, o) in &kept {
-        o.push(out, bucket, "pop", value, false, &mut origin_bufs);
+        o.push(out, bucket, "pop", value, &mut origin_bufs[0]);
     }
 
     let mut url_bufs: [Vec<u8>; 2] = Default::default();
@@ -3266,23 +3270,20 @@ fn write_v3<'a>(
         let (kept_asns, asn_total, asn_truncated) = top_urls_i64(by_raw_asn_i, DIM_K, 10);
         push_total(out, bucket, "urls", "asn", asn_total, asn_truncated);
         for (value, u) in &kept_asns {
-            u.push(out, bucket, "asn", value, &mut url_bufs);
+            u.push(out, bucket, "asn", value, &mut url_bufs[1]);
         }
     } else {
-        let mut by_raw_asn_str: FastMap<Cow<'a, str>, UrlAgg> = FastMap::with_capacity_and_hasher(
-            by_raw_asn.len() + by_raw_asn_i.len(),
-            Default::default(),
-        );
-        let mut merge_into = |k: Cow<'a, str>, v: UrlAgg| match by_raw_asn_str.entry(k) {
+        let mut by_raw_asn_str: FastMap<Cow<'a, str>, ElapsedAgg> =
+            FastMap::with_capacity_and_hasher(
+                by_raw_asn.len() + by_raw_asn_i.len(),
+                Default::default(),
+            );
+        let mut merge_into = |k: Cow<'a, str>, v: ElapsedAgg| match by_raw_asn_str.entry(k) {
             Entry::Vacant(e) => {
                 e.insert(v);
             }
             Entry::Occupied(mut e) => {
-                let u = e.get_mut();
-                u.requests += v.requests;
-                u.lat.merge(&v.lat);
-                u.elapsed.merge(&v.elapsed);
-                u.elapsed_sum += v.elapsed_sum;
+                e.get_mut().merge(&v);
             }
         };
         for (a, v) in by_raw_asn_i {
@@ -3291,10 +3292,10 @@ fn write_v3<'a>(
         for (k, v) in by_raw_asn {
             merge_into(k.render(), v);
         }
-        let (kept_asns, asn_total, asn_truncated) = top_urls(by_raw_asn_str, DIM_K, 10);
+        let (kept_asns, asn_total, asn_truncated) = top_elapsed(by_raw_asn_str, DIM_K, 10);
         push_total(out, bucket, "urls", "asn", asn_total, asn_truncated);
         for (value, u) in &kept_asns {
-            u.push(out, bucket, "asn", value, &mut url_bufs);
+            u.push(out, bucket, "asn", value, &mut url_bufs[1]);
         }
     }
     let ttl_total: i64 = ttl_buckets.iter().sum();
@@ -3516,24 +3517,21 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_filtered_net_field<'a, K>(
+fn emit_filtered_net_field<K, T>(
     out: &mut Out,
     bucket: i64,
     field: &str,
-    items: impl IntoIterator<Item = (K, FilteredNetAgg<'a>)>,
+    items: impl IntoIterator<Item = (K, T)>,
     overflow: bool,
     overflow_reqs: i64,
     hist_bufs: &mut [Vec<u8>; 2],
     arena: &mut String,
+    requests: impl Fn(&T) -> i64,
+    push: impl Fn(&T, &mut Out, i64, &str, &str, &mut [Vec<u8>; 2]),
     format_key: impl Fn(&K, &mut String),
 ) {
-    let (rows, kept, total, truncated) = top_rendered_items_into(
-        items,
-        |a| a.requests,
-        filtered_net_cap(field),
-        arena,
-        format_key,
-    );
+    let (rows, kept, total, truncated) =
+        top_rendered_items_into(items, requests, filtered_net_cap(field), arena, format_key);
     push_total(
         out,
         bucket,
@@ -3543,9 +3541,14 @@ fn emit_filtered_net_field<'a, K>(
         truncated || overflow,
     );
     for (row_idx, start, end) in kept {
-        rows[row_idx]
-            .1
-            .push(out, bucket, field, &arena[start..end], hist_bufs);
+        push(
+            &rows[row_idx].1,
+            out,
+            bucket,
+            field,
+            &arena[start..end],
+            hist_bufs,
+        );
     }
 }
 
@@ -3648,6 +3651,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow_reqs[0],
         &mut hist_bufs,
         &mut key_arena,
+        |a| a.base.requests,
+        FilteredNetRtt::push,
         |&(sid, v), buf| append_json_pair(buf, s(sid), v),
     );
     emit_filtered_net_field(
@@ -3659,6 +3664,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow_reqs[1],
         &mut hist_bufs,
         &mut key_arena,
+        |a| a.base.requests,
+        FilteredNetRtt::push,
         |&(sid, v), buf| append_json_pair_i64(buf, s(sid), v),
     );
     emit_filtered_net_field(
@@ -3670,6 +3677,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow_reqs[2],
         &mut hist_bufs,
         &mut key_arena,
+        |a| a.rtt.base.requests,
+        FilteredNetFull::push,
         |(sid, v), buf| append_json_pair(buf, s(*sid), v.as_ref()),
     );
     emit_filtered_net_field(
@@ -3681,6 +3690,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow_reqs[3],
         &mut hist_bufs,
         &mut key_arena,
+        |a| a.base.requests,
+        FilteredNetRtt::push,
         |&(sid, v), buf| append_json_pair(buf, s(sid), v),
     );
     emit_filtered_net_field(
@@ -3692,6 +3703,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow_reqs[4],
         &mut hist_bufs,
         &mut key_arena,
+        |a| a.requests,
+        FilteredNetBase::push,
         |&sid, buf| append_json_pair(buf, s(sid), ""),
     );
     emit_filtered_net_field(
@@ -3703,6 +3716,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow_reqs[5],
         &mut hist_bufs,
         &mut key_arena,
+        |a| a.requests,
+        FilteredNetBase::push,
         |&(sid, c, r), buf| append_json_triple_opt(buf, s(sid), Some(c), r),
     );
     emit_filtered_net_field(
@@ -3714,6 +3729,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow_reqs[6],
         &mut hist_bufs,
         &mut key_arena,
+        |a| a.requests,
+        FilteredNetBase::push,
         |&(sid, v), buf| append_json_pair_i64(buf, s(sid), v),
     );
     emit_filtered_net_field(
@@ -3725,6 +3742,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow_reqs[7],
         &mut hist_bufs,
         &mut key_arena,
+        |a| a.base.requests,
+        FilteredNetRtt::push,
         |&sid, buf| append_json_pair(buf, s(sid), ""),
     );
     emit_filtered_net_field(
@@ -3736,6 +3755,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow_reqs[8],
         &mut hist_bufs,
         &mut key_arena,
+        |a| a.base.requests,
+        FilteredNetRtt::push,
         |&(sid, v), buf| append_json_pair(buf, s(sid), v),
     );
     emit_filtered_net_field(
@@ -3747,6 +3768,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow_reqs[9],
         &mut hist_bufs,
         &mut key_arena,
+        |a| a.requests,
+        FilteredNetBase::push,
         |&(sid, v), buf| append_json_pair(buf, s(sid), v),
     );
     emit_filtered_net_series_field(

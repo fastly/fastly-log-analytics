@@ -1,14 +1,21 @@
 use super::projection::{Kv, KvRecord, ProjectedStore};
 use super::{parse_kv_meta, StateError};
+use crate::sdk::CacheOpsCounters;
 use ::fastly::kv_store::{InsertMode, KVStore, KVStoreError, LookupResponse, PendingLookupHandle};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const AUTH_PROJ_SURROGATE_KEY: &str = "fla-auth-proj";
+// Normal auth mutations rotate `root_gen` in the cache key; 300s bounds the blind window for
+// out-of-band KV repairs without purging `fla-auth-proj` manually.
+const AUTH_PROJ_MARKER_TTL: Duration = Duration::from_secs(300);
 
 pub struct SdkKv {
     store: Option<KVStore>,
     kv_ops: Rc<Cell<u32>>,
+    cache_ops: CacheOpsCounters,
     writes: RefCell<BTreeMap<String, u64>>,
     last_root_gen: RefCell<Option<String>>,
 }
@@ -24,8 +31,15 @@ fn auth_proj_cache_key(key: &str, root_gen: &str) -> ::fastly::cache::core::Cach
     )
 }
 
-fn cache_projection_marker_lookup(key: &str, root_gen: Option<&str>) -> Option<KvRecord> {
+fn cache_projection_marker_lookup(
+    key: &str,
+    root_gen: Option<&str>,
+    cache_ops: &CacheOpsCounters,
+) -> Option<KvRecord> {
     let root_gen = root_gen.filter(|_| key.starts_with("auth:projection:"))?;
+    if !cache_ops.charge_lookup() {
+        return None;
+    }
     let found = ::fastly::cache::core::lookup(auth_proj_cache_key(key, root_gen))
         .execute()
         .ok()??;
@@ -50,24 +64,33 @@ fn cache_projection_marker_lookup(key: &str, root_gen: Option<&str>) -> Option<K
     })
 }
 
-fn cache_projection_marker_store(key: &str, root_gen: Option<&str>, value: &[u8]) {
+fn cache_projection_marker_store(
+    key: &str,
+    root_gen: Option<&str>,
+    value: &[u8],
+    cache_ops: &CacheOpsCounters,
+) {
     if value != b"true" {
         return;
     }
     let Some(root_gen) = root_gen.filter(|_| key.starts_with("auth:projection:")) else {
         return;
     };
+    if !cache_ops.charge_replace() {
+        return;
+    }
     use ::fastly::cache::core::{self, ReplaceStrategy};
+    // Idempotent "true" marker: Immediate avoids stalling cold-POP auth reads behind one writer.
     let Ok(replace) = core::replace(auth_proj_cache_key(key, root_gen))
-        .replace_strategy(ReplaceStrategy::Wait)
+        .replace_strategy(ReplaceStrategy::Immediate)
         .begin()
     else {
         return;
     };
     let Ok(mut stream) = replace
         .known_length(value.len() as u64)
-        .surrogate_keys(["fla-auth-proj"])
-        .execute(std::time::Duration::from_secs(3600))
+        .surrogate_keys([AUTH_PROJ_SURROGATE_KEY])
+        .execute(AUTH_PROJ_MARKER_TTL)
     else {
         return;
     };
@@ -78,9 +101,12 @@ fn cache_projection_marker_store(key: &str, root_gen: Option<&str>, value: &[u8]
 
 impl FastlyState {
     pub fn open() -> Result<Self, StateError> {
-        Self::open_with_kv_ops(Rc::new(Cell::new(0)))
+        Self::open_with_counters(Rc::new(Cell::new(0)), CacheOpsCounters::default())
     }
-    pub fn open_with_kv_ops(kv_ops: Rc<Cell<u32>>) -> Result<Self, StateError> {
+    pub fn open_with_counters(
+        kv_ops: Rc<Cell<u32>>,
+        cache_ops: CacheOpsCounters,
+    ) -> Result<Self, StateError> {
         let store =
             KVStore::open("fla_state").map_err(|_| StateError("KV store link failed".into()))?;
         let now = SystemTime::now()
@@ -91,6 +117,7 @@ impl FastlyState {
             SdkKv {
                 store,
                 kv_ops,
+                cache_ops,
                 writes: RefCell::new(BTreeMap::new()),
                 last_root_gen: RefCell::new(None),
             },
@@ -125,7 +152,7 @@ impl SdkKv {
         if key == "auth:state" {
             *self.last_root_gen.borrow_mut() = Some(generation.clone());
         } else {
-            cache_projection_marker_store(key, root_gen, &value);
+            cache_projection_marker_store(key, root_gen, &value, &self.cache_ops);
         }
         KvRecord {
             generation,
@@ -137,7 +164,9 @@ impl SdkKv {
 impl Kv for SdkKv {
     fn get(&self, key: &str) -> Result<Option<KvRecord>, StateError> {
         let root_gen = self.last_root_gen.borrow().clone();
-        if let Some(record) = cache_projection_marker_lookup(key, root_gen.as_deref()) {
+        if let Some(record) =
+            cache_projection_marker_lookup(key, root_gen.as_deref(), &self.cache_ops)
+        {
             return Ok(Some(record));
         }
         let store = self
@@ -178,7 +207,9 @@ impl Kv for SdkKv {
             vec![Err(StateError("KV lookup failed".into())); keys.len()];
         let mut pending = Vec::with_capacity(keys.len());
         for (idx, &key) in keys.iter().enumerate() {
-            if let Some(record) = cache_projection_marker_lookup(key, root_gen.as_deref()) {
+            if let Some(record) =
+                cache_projection_marker_lookup(key, root_gen.as_deref(), &self.cache_ops)
+            {
                 results[idx] = Ok(Some(record));
             } else {
                 pending.push(idx);

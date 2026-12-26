@@ -123,6 +123,33 @@ fn resolve_admin_get_many<'a>(
         .collect()
 }
 
+#[derive(Clone, Default)]
+pub struct CacheOpsCounters {
+    ops: Rc<std::cell::Cell<u32>>,
+    lookups: Rc<std::cell::Cell<u32>>,
+    replaces: Rc<std::cell::Cell<u32>>,
+}
+
+impl CacheOpsCounters {
+    fn charge(&self, kind: &std::cell::Cell<u32>) -> bool {
+        let used = self.ops.get();
+        if used >= crate::shell::CACHE_OP_BUDGET {
+            return false;
+        }
+        self.ops.set(used.saturating_add(1));
+        kind.set(kind.get().saturating_add(1));
+        true
+    }
+
+    pub fn charge_lookup(&self) -> bool {
+        self.charge(&self.lookups)
+    }
+
+    pub fn charge_replace(&self) -> bool {
+        self.charge(&self.replaces)
+    }
+}
+
 pub struct FastlyRuntime {
     config: Option<ConfigStore>,
     secrets: SecretStore,
@@ -142,12 +169,12 @@ pub struct FastlyRuntime {
     admin_writes: RefCell<BTreeMap<String, u64>>,
     usage: crate::telemetry::usage::UsageAgg,
     api_log: crate::telemetry::api::ApiLog,
-    cache_ops: std::cell::Cell<u32>,
+    cache_ops: Rc<std::cell::Cell<u32>>,
     kv_ops: Rc<std::cell::Cell<u32>>,
     kv_class_a: std::cell::Cell<u32>,
     kv_class_b: std::cell::Cell<u32>,
-    cache_lookups: std::cell::Cell<u32>,
-    cache_replaces: std::cell::Cell<u32>,
+    cache_lookups: Rc<std::cell::Cell<u32>>,
+    cache_replaces: Rc<std::cell::Cell<u32>>,
     purges: std::cell::Cell<u32>,
     worker_sent: std::cell::Cell<u32>,
     /// Speculative CDN reads sent by [`Runtime::admin_cdn_get_many`] whose answers are not read
@@ -161,6 +188,13 @@ impl FastlyRuntime {
     }
     pub fn kv_ops_counter(&self) -> Rc<std::cell::Cell<u32>> {
         self.kv_ops.clone()
+    }
+    pub fn cache_ops_counters(&self) -> CacheOpsCounters {
+        CacheOpsCounters {
+            ops: self.cache_ops.clone(),
+            lookups: self.cache_lookups.clone(),
+            replaces: self.cache_replaces.clone(),
+        }
     }
     pub fn open() -> Result<Self, String> {
         let secrets = SecretStore::open("fla_secrets").map_err(|_| "secret_store_unavailable")?;

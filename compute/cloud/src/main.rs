@@ -116,7 +116,10 @@ fn main() -> Result<(), fastly::Error> {
                     None,
                 )
             } else {
-                let state = FastlyState::open_with_kv_ops(runtime.kv_ops_counter())?;
+                let state = FastlyState::open_with_counters(
+                    runtime.kv_ops_counter(),
+                    runtime.cache_ops_counters(),
+                )?;
                 let shell = Shell::new(&runtime, &state, fastly_log_analytics::ASSETS);
                 match shell.prepare_clock(&input) {
                     // The work's own outcome is recorded in cron_runs and admin events.

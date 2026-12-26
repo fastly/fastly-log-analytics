@@ -10,6 +10,8 @@ import pytest
 from backend.high_scale._common import visible_fact_clauses
 from backend.high_scale.insights.sql_queries import (
     _CRAWLER_UA_NEEDLES,
+    DETECTIONS,
+    _base_sql,
     _column_expr,
     crawler_disparity_referrals_sql,
     rewrite_materialized_cf,
@@ -59,7 +61,7 @@ def _old_crawler_disparity_referrals_sql(
         "SELECT ip, is_w, ref_stem, replaceRegexpAll(ref_stem, '[aeiou]', '') AS ref_cons FROM ("
         "SELECT ip, is_w, "
         "if(ua_ref_tok != '', ua_ref_tok, "
-        "if(referer != '' AND referer != '-', splitByChar('.', lower(cutWWW(domain(referer))))[1], '')) AS ref_stem "
+        "if(referer != '' AND referer != '-', splitByChar('.', domainWithoutWWW(lower(domain(referer))))[1], '')) AS ref_stem "
         "FROM ("
         f"SELECT {ip_col} AS ip, {ref_col} AS referer, "
         "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
@@ -355,3 +357,123 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "arrayStringConcat(JSONExtract({cb3:String}, 'Array(String)'), char(0))" in sql_full
     assert "if(if(`_cf_referer` != '' AND `_cf_referer` != '-'," in sql_full
     assert "has(JSONExtract({cc3:String}, 'Array(String)'), translate(ref_stem, 'aeiou', ''))" in sql_full
+    assert "cutWWW(" not in sql_min
+    assert "cutWWW(" not in sql_full
+    assert "domainWithoutWWW(lower(domain(referer)))" in sql_min
+    assert "domainWithoutWWW(lower(domain(referer)))" in sql_full
+
+
+@pytest.mark.parametrize("table,use_cf", [("request_facts", False), ("request_facts_v2", True)])
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_crawler_disparity_strips_www_prefix_from_referer_domains(
+    table: str,
+    use_cf: bool,
+    enable_analyzer: int,
+) -> None:
+    chdb_session = pytest.importorskip("chdb.session")
+    sess = chdb_session.Session()
+    sess.query("SET session_timezone = 'UTC'")
+    sess.query(
+        "CREATE TABLE high_scale_batch_publications ("
+        "service_id String, domain String, generation UInt64, batch_id UUID, "
+        "publication_state String, manifest_version UInt64"
+        ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+    )
+    sess.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{_BID}', 'visible', 1)")
+    sess.query(
+        "CREATE TABLE request_facts ("
+        "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+        "publication_state Enum8('pending' = 1, 'visible' = 2), client_ip String, "
+        "custom_fields Map(String, String)"
+        ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+    )
+    sess.query(
+        "CREATE TABLE request_facts_v2 ("
+        "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+        "publication_state Enum8('pending' = 1, 'visible' = 2), client_ip Nullable(IPv6), "
+        "_cf_ua LowCardinality(String) DEFAULT '', _cf_referer String DEFAULT '', "
+        "_cf_resp_bytes Nullable(Int64) DEFAULT NULL"
+        ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+    )
+
+    w_ts = "2026-12-26 09:00:00.000"
+    ref_rows: list[tuple[str, str, str]] = [
+        ("198.51.100.1", "Mozilla/5.0 Chrome/131.0", "https://www.google.com/search"),
+        ("198.51.100.2", "Mozilla/5.0 Chrome/131.0", "https://WWW.GOOGLE.COM/search"),
+        ("198.51.100.3", "Mozilla/5.0 Chrome/131.0", "https://google.com/search"),
+        ("198.51.100.4", "Mozilla/5.0 Chrome/131.0", "www.perplexity.ai/search"),
+        ("198.51.100.5", "Mozilla/5.0 Chrome/131.0", "https://WwW.ChatGPT.Com/chat"),
+        ("198.51.100.6", "Mozilla/5.0 Chrome/131.0", "http://www.anthropic.co.uk/bar"),
+        ("198.51.100.7", "Mozilla/5.0 Chrome/131.0", "https://www2.claude.com/"),
+        ("198.51.100.8", "Mozilla/5.0 Chrome/131.0", "https://sub.www.claude.com/"),
+        ("198.51.100.9", "Mozilla/5.0 Chrome/131.0", ""),
+        ("198.51.100.10", "Mozilla/5.0 Chrome/131.0", "-"),
+        ("198.51.100.11", "Mozilla/5.0 Chrome/131.0", "not a url"),
+        ("198.51.100.12", "Mozilla/5.0 Chrome/131.0", "https://www./"),
+        ("198.51.100.13", "Mozilla/5.0 Chrome/131.0", "https://www/"),
+    ]
+    bot_rows = [(f"198.51.100.{100 + i}", "Googlebot/2.1 (+https://google.com/bot)", "") for i in range(55)]
+    v1_vals: list[str] = []
+    v2_vals: list[str] = []
+    for ip, ua, ref in [*ref_rows, *bot_rows]:
+        ua_lit = _ch_sql_literal(ua)
+        ref_lit = _ch_sql_literal(ref)
+        ip_lit = _ch_sql_literal(ip)
+        v1_vals.append(
+            f"('svc1', '{w_ts}', '{_BID}', 'visible', {ip_lit}, "
+            f"map('ua', {ua_lit}, 'referer', {ref_lit}, 'resp_bytes', '100000'))"
+        )
+        v2_vals.append(f"('svc1', '{w_ts}', '{_BID}', 'visible', toIPv6OrNull({ip_lit}), {ua_lit}, {ref_lit}, 100000)")
+    sess.query("INSERT INTO request_facts VALUES " + ", ".join(v1_vals))
+    sess.query("INSERT INTO request_facts_v2 VALUES " + ", ".join(v2_vals))
+
+    ordered_bots = ["google", "perplexity", "chatgpt", "anthropic", "claude", "www2", "sub"]
+    ordered_cons = [re.sub(r"[aeiou]", "", s) for s in ordered_bots]
+    ordered_doms = [""] * len(ordered_bots)
+    params: dict[str, Any] = {
+        "service_id": "svc1",
+        "baseline_start": _B_START.strftime("%Y-%m-%d %H:%M:%S.000"),
+        "window_start": _W_START.strftime("%Y-%m-%d %H:%M:%S.000"),
+        "window_end": _END.strftime("%Y-%m-%d %H:%M:%S.000"),
+        "cb": json.dumps(ordered_bots),
+        "cc": json.dumps(ordered_cons),
+        "cd": json.dumps(ordered_doms),
+        "cc3": json.dumps(sorted({c for c in ordered_cons if len(c) >= 3})),
+        "cb3": json.dumps(sorted({b for b in ordered_bots if len(b) >= 3})),
+    }
+
+    ref_sql = crawler_disparity_referrals_sql(
+        cand_bots_arr="JSONExtract({cb:String}, 'Array(String)')",
+        cand_cons_arr="JSONExtract({cc:String}, 'Array(String)')",
+        cand_doms_arr="JSONExtract({cd:String}, 'Array(String)')",
+        cand_cons_ge3_arr="JSONExtract({cc3:String}, 'Array(String)')",
+        cand_bots_ge3_arr="JSONExtract({cb3:String}, 'Array(String)')",
+        use_cf=use_cf,
+        params=params,
+        table=table,
+    )
+    by_bot = {b: (w, bl) for b, w, bl in _run_ch_sql(sess, ref_sql, params, enable_analyzer=enable_analyzer)}
+    assert by_bot["google"] == (3, 0)
+    assert by_bot["perplexity"] == (1, 0)
+    assert by_bot["chatgpt"] == (1, 0)
+    assert by_bot["anthropic"] == (1, 0)
+    assert by_bot["www2"] == (1, 0)
+    assert by_bot["sub"] == (1, 0)
+    assert "claude" not in by_bot
+
+    single_sql = _base_sql(
+        DETECTIONS["crawler_disparity"],
+        "crawler_disparity",
+        use_cf=use_cf,
+        constant_sample_weight=True,
+        table=table,
+    )
+    assert "cutWWW(" not in single_sql
+    assert "domainWithoutWWW(lower(domain(referer)))" in single_sql
+    raw_out = str(
+        sess.query(f"{single_sql} SETTINGS enable_analyzer={enable_analyzer}", "JSONEachRow", params=params)
+    ).strip()
+    assert raw_out
+    single_rows = [json.loads(line) for line in raw_out.splitlines() if line.strip()]
+    google_row = next(r for r in single_rows if r["label"] == "googlebot")
+    assert int(google_row["w_referrals"]) == 3
