@@ -5830,3 +5830,809 @@ fn due_flush_leaves_kv_coord_put_headroom_and_stale_cursor_sets_retry_due() {
     assert_eq!(recovered.status, FlushStatus::Committed);
     assert_eq!(string_rows(&rt2, "cron_runs").len(), 2);
 }
+
+#[test]
+fn outbox_collection_stops_immediately_on_take_rejection() {
+    struct CountingRawRt<'a> {
+        inner: &'a Rt,
+        raw_gets: Cell<u32>,
+    }
+    impl SetupStores for CountingRawRt<'_> {
+        fn config_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.config_present(k)
+        }
+        fn secret_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.secret_present(k)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for CountingRawRt<'_> {
+        fn config(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.config(k)
+        }
+        fn secret(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.secret(k)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn checks(&self, b: bool) -> Result<Value, String> {
+            self.inner.checks(b)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.inner.admin_get(key)
+        }
+        fn admin_get_raw(&self, key: &str) -> Result<Option<crate::admin::RawRecord>, String> {
+            self.raw_gets.set(self.raw_gets.get() + 1);
+            let record = self.inner.admin_get(key)?;
+            Ok(record.and_then(|r| {
+                r.value["ndjson"]
+                    .as_str()
+                    .map(|body| crate::admin::RawRecord {
+                        generation: r.generation,
+                        body: body.to_owned(),
+                    })
+            }))
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.inner.admin_cas(key, generation, value)
+        }
+        fn admin_cas_gen(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<(bool, Option<String>), String> {
+            self.inner.admin_cas_gen(key, generation, value)
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.inner.kv_delete(key)
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(req)
+        }
+        fn core_cache_lookup(
+            &self,
+            key: &str,
+        ) -> Result<Option<crate::shell::CoreCacheEntry>, crate::shell::CoreCacheError> {
+            self.inner.core_cache_lookup(key)
+        }
+        fn core_cache_put(
+            &self,
+            key: &str,
+            surrogates: &[&str],
+            ttl: Duration,
+            body: Vec<u8>,
+            meta: Vec<u8>,
+        ) -> Result<(), crate::shell::CoreCacheError> {
+            self.inner.core_cache_put(key, surrogates, ttl, body, meta)
+        }
+        fn core_cache_purge(&self, key: &str) -> Result<(), crate::shell::CoreCacheError> {
+            self.inner.core_cache_purge(key)
+        }
+        fn cache_ops(&self) -> u32 {
+            self.inner.cache_ops()
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.inner.admin_elapsed(started)
+        }
+    }
+
+    let rt = Rt::new();
+    rt.set_cursor(NOW_MIN - 2);
+    let base_bucket = outbox_bucket_start(NOW_S) - 20 * OUTBOX_BUCKET_S;
+    let first_lines: String = (0..MAX_GROUPS as i64)
+        .map(|h| {
+            let ts = (NOW_S as i64 - (h + 1) * 3_600) * 1_000;
+            format!(
+                "{}\n",
+                json!({"kind":"cron_runs","timestamp":ts,"event_id":format!("g{h}"),"service_id":SID,"severity":"info","cron_kind":"request_ingest"})
+            )
+        })
+        .collect();
+    rt.put_kv(
+        &outbox_key(SID, base_bucket, None),
+        json!({"ndjson": first_lines}),
+    );
+    for i in 1..15u64 {
+        let ts = (NOW_S as i64 - (MAX_GROUPS as i64 + i as i64 + 1) * 3_600) * 1_000;
+        let line = json!({"kind":"cron_runs","timestamp":ts,"event_id":format!("x{i}"),"service_id":SID,"severity":"info","cron_kind":"request_ingest"}).to_string();
+        rt.put_kv(
+            &outbox_key(SID, base_bucket + i * OUTBOX_BUCKET_S, None),
+            json!({"ndjson": line}),
+        );
+    }
+
+    let counting = CountingRawRt {
+        inner: &rt,
+        raw_gets: Cell::new(0),
+    };
+    let report = log_flush(
+        &counting,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        true,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(report.status, FlushStatus::Committed);
+    assert!(report.behind);
+    assert_eq!(
+        counting.raw_gets.get(),
+        2,
+        "must close Outbox class on first !take instead of reading remaining backlog"
+    );
+    assert_eq!(string_rows(&rt, "cron_runs").len(), MAX_GROUPS);
+}
+
+#[test]
+fn collect_vcpu_soft_stop_fires_without_multiple_of_eight_included() {
+    struct SlowCollectRt<'a> {
+        inner: &'a Rt,
+        raw_gets: Cell<u32>,
+        vcpu: Cell<u64>,
+    }
+    impl SetupStores for SlowCollectRt<'_> {
+        fn config_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.config_present(k)
+        }
+        fn secret_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.secret_present(k)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for SlowCollectRt<'_> {
+        fn config(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.config(k)
+        }
+        fn secret(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.secret(k)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn checks(&self, b: bool) -> Result<Value, String> {
+            self.inner.checks(b)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.inner.admin_get(key)
+        }
+        fn admin_get_raw(&self, key: &str) -> Result<Option<crate::admin::RawRecord>, String> {
+            self.raw_gets.set(self.raw_gets.get() + 1);
+            self.vcpu.set(FLUSH_VCPU_SOFT_MS);
+            let record = self.inner.admin_get(key)?;
+            Ok(record.and_then(|r| {
+                r.value["ndjson"]
+                    .as_str()
+                    .map(|body| crate::admin::RawRecord {
+                        generation: r.generation,
+                        body: body.to_owned(),
+                    })
+            }))
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.inner.admin_cas(key, generation, value)
+        }
+        fn admin_cas_gen(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<(bool, Option<String>), String> {
+            self.inner.admin_cas_gen(key, generation, value)
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.inner.kv_delete(key)
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(req)
+        }
+        fn core_cache_lookup(
+            &self,
+            key: &str,
+        ) -> Result<Option<crate::shell::CoreCacheEntry>, crate::shell::CoreCacheError> {
+            self.inner.core_cache_lookup(key)
+        }
+        fn core_cache_put(
+            &self,
+            key: &str,
+            surrogates: &[&str],
+            ttl: Duration,
+            body: Vec<u8>,
+            meta: Vec<u8>,
+        ) -> Result<(), crate::shell::CoreCacheError> {
+            self.inner.core_cache_put(key, surrogates, ttl, body, meta)
+        }
+        fn core_cache_purge(&self, key: &str) -> Result<(), crate::shell::CoreCacheError> {
+            self.inner.core_cache_purge(key)
+        }
+        fn cache_ops(&self) -> u32 {
+            self.inner.cache_ops()
+        }
+        fn vcpu_ms(&self) -> u64 {
+            self.vcpu.get()
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.inner.admin_elapsed(started)
+        }
+    }
+
+    let rt = Rt::new();
+    rt.set_cursor(NOW_MIN - 2);
+    let base_bucket = outbox_bucket_start(NOW_S) - 12 * OUTBOX_BUCKET_S;
+    for i in 0..8u64 {
+        rt.put_kv(
+            &outbox_key(SID, base_bucket + i * OUTBOX_BUCKET_S, None),
+            cron_line(&format!("s{i}")),
+        );
+    }
+    let slow = SlowCollectRt {
+        inner: &rt,
+        raw_gets: Cell::new(0),
+        vcpu: Cell::new(0),
+    };
+    let report = log_flush(
+        &slow,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        true,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(report.status, FlushStatus::Committed);
+    assert!(report.behind);
+    assert_eq!(
+        slow.raw_gets.get(),
+        1,
+        "must stop after the first included source crosses FLUSH_VCPU_SOFT_MS"
+    );
+    assert_eq!(string_rows(&rt, "cron_runs").len(), 1);
+}
+
+#[test]
+fn collect_guards_native_kv_reads_with_kv_ops_remaining() {
+    struct KvBudgetRt<'a> {
+        inner: &'a Rt,
+        kv_ops: Cell<u32>,
+        auth_reads: Cell<u32>,
+        outbox_reads: Cell<u32>,
+    }
+    impl SetupStores for KvBudgetRt<'_> {
+        fn config_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.config_present(k)
+        }
+        fn secret_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.secret_present(k)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for KvBudgetRt<'_> {
+        fn config(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.config(k)
+        }
+        fn secret(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.secret(k)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn checks(&self, b: bool) -> Result<Value, String> {
+            self.inner.checks(b)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.kv_ops.set(self.kv_ops.get() + 1);
+            if key.starts_with("audit:") {
+                self.auth_reads.set(self.auth_reads.get() + 1);
+            }
+            self.inner.admin_get(key)
+        }
+        fn admin_get_raw(&self, key: &str) -> Result<Option<crate::admin::RawRecord>, String> {
+            self.kv_ops.set(self.kv_ops.get() + 1);
+            self.outbox_reads.set(self.outbox_reads.get() + 1);
+            let record = self.inner.admin_get(key)?;
+            Ok(record.and_then(|r| {
+                r.value["ndjson"]
+                    .as_str()
+                    .map(|body| crate::admin::RawRecord {
+                        generation: r.generation,
+                        body: body.to_owned(),
+                    })
+            }))
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.kv_ops.set(self.kv_ops.get() + 1);
+            self.inner.admin_cas(key, generation, value)
+        }
+        fn admin_cas_gen(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<(bool, Option<String>), String> {
+            self.kv_ops.set(self.kv_ops.get() + 1);
+            self.inner.admin_cas_gen(key, generation, value)
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.kv_ops.set(self.kv_ops.get() + 1);
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.kv_ops.set(self.kv_ops.get() + 1);
+            self.inner.kv_delete(key)
+        }
+        fn kv_ops(&self) -> u32 {
+            self.kv_ops.get()
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(req)
+        }
+        fn core_cache_lookup(
+            &self,
+            key: &str,
+        ) -> Result<Option<crate::shell::CoreCacheEntry>, crate::shell::CoreCacheError> {
+            self.inner.core_cache_lookup(key)
+        }
+        fn core_cache_put(
+            &self,
+            key: &str,
+            surrogates: &[&str],
+            ttl: Duration,
+            body: Vec<u8>,
+            meta: Vec<u8>,
+        ) -> Result<(), crate::shell::CoreCacheError> {
+            self.inner.core_cache_put(key, surrogates, ttl, body, meta)
+        }
+        fn core_cache_purge(&self, key: &str) -> Result<(), crate::shell::CoreCacheError> {
+            self.inner.core_cache_purge(key)
+        }
+        fn cache_ops(&self) -> u32 {
+            self.inner.cache_ops()
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.inner.admin_elapsed(started)
+        }
+    }
+
+    let rt = Rt::new();
+    rt.set_cursor(NOW_MIN - 2);
+    let base_bucket = outbox_bucket_start(NOW_S) - 8 * OUTBOX_BUCKET_S;
+    for i in 0..4u64 {
+        rt.put_kv(
+            &outbox_key(SID, base_bucket + i * OUTBOX_BUCKET_S, None),
+            cron_line(&format!("o{i}")),
+        );
+    }
+    for seq in 0..10u64 {
+        rt.put_kv(
+            &format!("audit:{seq:020}"),
+            json!({"time": NOW_S - 60, "action": "login", "actor": "a@example.com"}),
+        );
+    }
+    let budgeted = KvBudgetRt {
+        inner: &rt,
+        // Start with 13 KV ops left: load_cursor (1) + outbox list (1) + 3 audit probes (3)
+        // + audit list (1) = 6, leaving 7 (`kv_after = 5`, `kv_spare = 2`). Round 0 reads 1
+        // outbox key (leaving 6, `kv_after = 6`, `kv_spare = 0`), so remaining outbox and
+        // unprefetched Auth keys both stop before exceeding KV_OP_BUDGET.
+        kv_ops: Cell::new(crate::shell::KV_OP_BUDGET - 13),
+        auth_reads: Cell::new(0),
+        outbox_reads: Cell::new(0),
+    };
+    let report = log_flush(
+        &budgeted,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        true,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(report.status, FlushStatus::Committed);
+    assert!(report.behind);
+    assert_eq!(
+        budgeted.outbox_reads.get(),
+        1,
+        "must stop reading Outbox keys once kv_ops_remaining headroom is low"
+    );
+    assert_eq!(
+        budgeted.auth_reads.get(),
+        3,
+        "must not issue unprefetched native KV Auth reads once kv_ops_remaining headroom is low"
+    );
+    assert_eq!(rt.cursor().audit_seq, Some(2));
+    assert_eq!(string_rows(&rt, "cron_runs").len(), 1);
+    assert!(budgeted.kv_ops.get() <= crate::shell::KV_OP_BUDGET);
+}
+
+#[test]
+fn claim_412_recovers_via_fresh_cursor_without_looping_busy() {
+    struct StalePopRt<'a> {
+        inner: &'a Rt,
+        token: Option<&'static str>,
+        stale_gen: String,
+        stale_val: Value,
+        serve_stale_local: Cell<bool>,
+        fresh_result: RefCell<Option<Result<Option<Record>, String>>>,
+        fresh_calls: Cell<u32>,
+        cas_attempts: RefCell<Vec<Option<String>>>,
+    }
+    impl SetupStores for StalePopRt<'_> {
+        fn config_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.config_present(k)
+        }
+        fn secret_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.secret_present(k)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for StalePopRt<'_> {
+        fn config(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.config(k)
+        }
+        fn secret(&self, k: &str) -> Result<Option<String>, String> {
+            if k == "fastly_token" {
+                return Ok(self.token.map(str::to_owned));
+            }
+            self.inner.secret(k)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn checks(&self, b: bool) -> Result<Value, String> {
+            self.inner.checks(b)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            if key == cursor_key(SID) && self.serve_stale_local.get() {
+                return Ok(Some(Record {
+                    generation: self.stale_gen.clone(),
+                    value: self.stale_val.clone(),
+                }));
+            }
+            self.inner.admin_get(key)
+        }
+        fn admin_get_fresh(&self, key: &str, _token: &str) -> Result<Option<Record>, String> {
+            if key == cursor_key(SID) {
+                self.fresh_calls.set(self.fresh_calls.get() + 1);
+                if let Some(res) = self.fresh_result.borrow_mut().take() {
+                    return res;
+                }
+            }
+            self.inner.admin_get(key)
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.inner.admin_cas(key, generation, value)
+        }
+        fn admin_cas_gen(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<(bool, Option<String>), String> {
+            if key == cursor_key(SID) {
+                self.cas_attempts
+                    .borrow_mut()
+                    .push(generation.map(str::to_owned));
+            }
+            let committed = self.inner.admin_cas(key, generation, value)?;
+            let next_gen = committed
+                .then(|| self.inner.kv.borrow().get(key).map(|(g, _)| g.to_string()))
+                .flatten();
+            Ok((committed, next_gen))
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.inner.kv_delete(key)
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(req)
+        }
+        fn core_cache_lookup(
+            &self,
+            key: &str,
+        ) -> Result<Option<crate::shell::CoreCacheEntry>, crate::shell::CoreCacheError> {
+            self.inner.core_cache_lookup(key)
+        }
+        fn core_cache_put(
+            &self,
+            key: &str,
+            surrogates: &[&str],
+            ttl: Duration,
+            body: Vec<u8>,
+            meta: Vec<u8>,
+        ) -> Result<(), crate::shell::CoreCacheError> {
+            self.inner.core_cache_put(key, surrogates, ttl, body, meta)
+        }
+        fn core_cache_purge(&self, key: &str) -> Result<(), crate::shell::CoreCacheError> {
+            self.inner.core_cache_purge(key)
+        }
+        fn cache_ops(&self) -> u32 {
+            self.inner.cache_ops()
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.inner.admin_elapsed(started)
+        }
+    }
+
+    // 1. Same logical cursor, newer generation (POP-local stale gen with missing kv_coord):
+    // refreshes once and retries CAS directly to commit on the same run.
+    let make_outbox_rt = || {
+        let rt = Rt::new();
+        let stale_val =
+            json!({"scan_min": NOW_MIN - 2, "cache_min": NOW_MIN - 2, "last_flush_s": NOW_S - 400});
+        rt.kv
+            .borrow_mut()
+            .insert(cursor_key(SID), (2, stale_val.clone()));
+        let base_bucket = outbox_bucket_start(NOW_S) - 2 * OUTBOX_BUCKET_S;
+        for i in 0..2u64 {
+            rt.put_kv(
+                &outbox_key(SID, base_bucket - i * OUTBOX_BUCKET_S, None),
+                cron_line(&format!("f{i}")),
+            );
+        }
+        rt.cache_ops.set(51);
+        (rt, stale_val)
+    };
+    let (rt1, stale_val1) = make_outbox_rt();
+    let stale_pop1 = StalePopRt {
+        inner: &rt1,
+        token: Some("tok"),
+        stale_gen: "1".into(),
+        stale_val: stale_val1,
+        serve_stale_local: Cell::new(true),
+        fresh_result: RefCell::new(None),
+        fresh_calls: Cell::new(0),
+        cas_attempts: RefCell::new(Vec::new()),
+    };
+    let rep1 = log_flush_reserving(
+        &stale_pop1,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        false,
+        Instant::now(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(rep1.status, FlushStatus::Committed);
+    assert_eq!(rep1.busy_reason, None);
+    assert_eq!(stale_pop1.fresh_calls.get(), 1);
+    assert_eq!(
+        stale_pop1.cas_attempts.borrow().as_slice(),
+        &[Some("1".into()), Some("2".into())]
+    );
+    assert_eq!(string_rows(&rt1, "cron_runs").len(), 2);
+
+    // 2. Diverged stale cursor (gen 1 older than unleased gen 2): restarts once with gen 2.
+    let (rt2, stale_val2) = make_outbox_rt();
+    let fresh_val2 = json!({"scan_min": NOW_MIN - 2, "cache_min": NOW_MIN - 2, "last_flush_s": NOW_S - 500, "txn_id": "prev"});
+    rt2.kv.borrow_mut().insert(cursor_key(SID), (2, fresh_val2));
+    let stale_pop2 = StalePopRt {
+        inner: &rt2,
+        token: Some("tok"),
+        stale_gen: "1".into(),
+        stale_val: stale_val2,
+        serve_stale_local: Cell::new(true),
+        fresh_result: RefCell::new(None),
+        fresh_calls: Cell::new(0),
+        cas_attempts: RefCell::new(Vec::new()),
+    };
+    let rep2 = log_flush_reserving(
+        &stale_pop2,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        false,
+        Instant::now(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(rep2.status, FlushStatus::Committed);
+    assert_eq!(rep2.busy_reason, None);
+    assert_eq!(stale_pop2.fresh_calls.get(), 1);
+    assert_eq!(
+        stale_pop2.cas_attempts.borrow().as_slice(),
+        &[Some("1".into()), Some("2".into())]
+    );
+    assert_eq!(string_rows(&rt2, "cron_runs").len(), 2);
+
+    // 3. Held lease on fresh generation reports Busy("lease_held").
+    let (rt3, stale_val3) = make_outbox_rt();
+    let leased_val = json!({"scan_min": NOW_MIN - 2, "cache_min": NOW_MIN - 2, "lease_expires_at": NOW_S + 60, "active_txn": {"txn_id": "other"}});
+    let stale_pop3 = StalePopRt {
+        inner: &rt3,
+        token: Some("tok"),
+        stale_gen: "1".into(),
+        stale_val: stale_val3,
+        serve_stale_local: Cell::new(true),
+        fresh_result: RefCell::new(Some(Ok(Some(Record {
+            generation: "2".into(),
+            value: leased_val,
+        })))),
+        fresh_calls: Cell::new(0),
+        cas_attempts: RefCell::new(Vec::new()),
+    };
+    let rep3 = log_flush_reserving(
+        &stale_pop3,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        false,
+        Instant::now(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(rep3.status, FlushStatus::Busy);
+    assert_eq!(rep3.busy_reason, Some("lease_held"));
+
+    // 4. Without token, 412 reports Busy("cas_conflict").
+    let (rt4, stale_val4) = make_outbox_rt();
+    let stale_pop4 = StalePopRt {
+        inner: &rt4,
+        token: None,
+        stale_gen: "1".into(),
+        stale_val: stale_val4,
+        serve_stale_local: Cell::new(true),
+        fresh_result: RefCell::new(None),
+        fresh_calls: Cell::new(0),
+        cas_attempts: RefCell::new(Vec::new()),
+    };
+    let rep4 = log_flush_reserving(
+        &stale_pop4,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        false,
+        Instant::now(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(rep4.status, FlushStatus::Busy);
+    assert_eq!(rep4.busy_reason, Some("cas_conflict"));
+
+    // 5. Stale REST confirmation returns Deferred("stale_confirmation") with retry due timestamp.
+    let (rt5, stale_val5) = make_outbox_rt();
+    let stale_pop5 = StalePopRt {
+        inner: &rt5,
+        token: Some("tok"),
+        stale_gen: "1".into(),
+        stale_val: stale_val5,
+        serve_stale_local: Cell::new(true),
+        fresh_result: RefCell::new(Some(Err(STALE_CONFIRMATION_ERR.into()))),
+        fresh_calls: Cell::new(0),
+        cas_attempts: RefCell::new(Vec::new()),
+    };
+    let rep5 = log_flush_reserving(
+        &stale_pop5,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        false,
+        Instant::now(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(rep5.status, FlushStatus::Deferred);
+    assert_eq!(rep5.busy_reason, Some("stale_confirmation"));
+    assert_eq!(
+        rep5.next_due_at,
+        Some(NOW_S + crate::admin::schedule::BUSY_RETRY_S)
+    );
+}

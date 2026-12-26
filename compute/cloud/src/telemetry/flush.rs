@@ -253,6 +253,7 @@ pub enum FlushStatus {
 #[derive(Debug, Default, PartialEq)]
 pub struct FlushReport {
     pub status: FlushStatus,
+    pub busy_reason: Option<&'static str>,
     pub lookups: u64,
     pub scanned_minutes: u64,
     pub rows: u64,
@@ -1364,6 +1365,12 @@ fn collect(
             .admin_remaining_calls()
             .saturating_sub(after(groups, deletes, svc))
     };
+    let kv_after = |deletes: usize, svc: bool| {
+        reserve + POST_COLLECT_CALLS + if svc { SVC_TRIM_CALLS } else { 0 } + deletes as u32 + 2
+    };
+    let kv_spare = |deletes: usize, svc: bool| {
+        crate::shell::kv_ops_remaining(runtime).saturating_sub(kv_after(deletes, svc))
+    };
     let mut svc = None;
     let mut svc_effective_archived = cursor.svc_outbox_archived;
     let mut svc_virtual_base: Option<u64> = None;
@@ -1378,7 +1385,7 @@ fn collect(
     queues[0].extend(outbox.into_iter().map(SourceId::Outbox));
     queues[1].extend(buckets.into_iter().map(SourceId::Bucket));
     queues[2].extend(auth.into_iter().map(|(_, key)| SourceId::Auth(key)));
-    if spare(1, 0, true) > 1 {
+    if spare(1, 0, true) > 1 && kv_spare(0, true) > 1 {
         if let Some(record) = runtime.admin_get(&format!("svc:{sid}"))? {
             let base = record.value["_audit_outbox_base"].as_u64().unwrap_or(0);
             let entries = record.value["_audit_outbox"].as_array();
@@ -1454,10 +1461,7 @@ fn collect(
             if !open[class] {
                 continue;
             }
-            if included > 0
-                && included.is_multiple_of(8)
-                && runtime.vcpu_ms().saturating_sub(vcpu_start) >= FLUSH_VCPU_SOFT_MS
-            {
+            if included > 0 && runtime.vcpu_ms().saturating_sub(vcpu_start) >= FLUSH_VCPU_SOFT_MS {
                 open = [false; CLASSES];
                 left = true;
                 break;
@@ -1484,10 +1488,16 @@ fn collect(
                 }
                 // The read and the key's later delete; a new group is checked once read.
                 SourceId::Outbox(_) => {
-                    deletes < MAX_OUTBOX_BATCH && spare(groups.len(), deletes, has_svc) >= 2
+                    deletes < MAX_OUTBOX_BATCH
+                        && spare(groups.len(), deletes, has_svc) >= 2
+                        && kv_spare(deletes, has_svc) >= 2
                 }
                 SourceId::Svc(..) => spare(groups.len(), deletes, has_svc) >= 1,
-                SourceId::Auth(_) => auth_prefetched || spare(groups.len(), deletes, has_svc) >= 2,
+                SourceId::Auth(_) => {
+                    auth_prefetched
+                        || (spare(groups.len(), deletes, has_svc) >= 2
+                            && kv_spare(deletes, has_svc) >= 2)
+                }
             };
             let mut take = fits;
             let mut source_rows = Vec::new();
@@ -1527,9 +1537,10 @@ fn collect(
             }
             if !take {
                 left = true;
-                if matches!(source, SourceId::Auth(_) | SourceId::Svc(..))
-                    || !matches!(source, SourceId::Bucket(_)) && !fits
-                {
+                if matches!(
+                    source,
+                    SourceId::Outbox(_) | SourceId::Auth(_) | SourceId::Svc(..)
+                ) {
                     open[class] = false;
                 }
                 continue;
@@ -2024,6 +2035,60 @@ pub fn log_flush(
     log_flush_reserving(runtime, sid, target, settings, manual, started, 0)
 }
 
+enum ConflictRefresh {
+    Skipped,
+    Stale,
+    Unavailable,
+    Fresh(Record),
+}
+
+fn mark_busy(runtime: &impl Runtime, report: &mut FlushReport, reason: &'static str) {
+    report.status = FlushStatus::Busy;
+    report.busy_reason = Some(reason);
+    runtime.admin_event(json!({
+        "event": "log_flush.busy",
+        "level": "warn",
+        "reason": reason,
+        "cache_ops": runtime.cache_ops(),
+        "kv_ops": runtime.kv_ops(),
+    }));
+}
+
+fn mark_stale_deferred(runtime: &impl Runtime, report: &mut FlushReport) {
+    report.status = FlushStatus::Deferred;
+    report.busy_reason = Some("stale_confirmation");
+    report.next_due_at = Some(
+        runtime
+            .now()
+            .saturating_add(crate::admin::schedule::BUSY_RETRY_S),
+    );
+}
+
+fn refresh_cursor_after_conflict(
+    runtime: &impl Runtime,
+    sid: &str,
+    stale_record: &Option<Record>,
+    reserve: u32,
+) -> ConflictRefresh {
+    if runtime.admin_remaining_calls() <= reserve {
+        return ConflictRefresh::Skipped;
+    }
+    let Some(token) = runtime
+        .secret("fastly_token")
+        .ok()
+        .flatten()
+        .filter(|t| !t.is_empty())
+    else {
+        return ConflictRefresh::Skipped;
+    };
+    match runtime.admin_get_fresh_with_local(&cursor_key(sid), &token, Some(stale_record.clone())) {
+        Ok(Some(fresh)) => ConflictRefresh::Fresh(fresh),
+        Ok(None) => ConflictRefresh::Unavailable,
+        Err(err) if err == STALE_CONFIRMATION_ERR => ConflictRefresh::Stale,
+        Err(_) => ConflictRefresh::Unavailable,
+    }
+}
+
 /// Like [`log_flush`], leaving `reserve` backend calls for the rest of the tick.
 pub fn log_flush_reserving(
     runtime: &impl Runtime,
@@ -2043,473 +2108,558 @@ pub fn log_flush_reserving(
         report.status = FlushStatus::Deferred;
         return Ok(report);
     }
-    let now = runtime.now();
-    let load_cursor = || -> Result<(Option<Record>, Cursor), String> {
-        let record = runtime.admin_get(&cursor_key(sid))?;
-        let mut cursor: Cursor = parse(&record);
-        if record.is_none() {
-            // A first flush looks back only as far as `read_live` shows unflushed rows without a
-            // cursor, so nothing visible disappears and the budgeted scan can catch up.
-            let closed_end = (now / 60).saturating_sub(2);
-            cursor.scan_min = closed_end.saturating_sub(MAX_SCAN_MIN);
-            cursor.cache_min = cursor.scan_min;
-            cursor.global_end = closed_end;
-        }
-        Ok((record, cursor))
-    };
-    let (mut cursor_record, mut cursor) = match load_cursor() {
-        Ok(loaded) => loaded,
-        Err(err) if err == STALE_CONFIRMATION_ERR => {
-            report.status = FlushStatus::Deferred;
-            report.next_due_at = Some(
-                runtime
-                    .now()
-                    .saturating_add(crate::admin::schedule::BUSY_RETRY_S),
-            );
-            return Ok(report);
-        }
-        Err(err) => return Err(err),
-    };
+    let flush_vcpu_start = runtime.vcpu_ms();
+    let mut preloaded_cursor: Option<(Option<Record>, Cursor)> = None;
+    let mut did_scan = false;
     let mut resumed_committed = false;
 
-    if let Some(txn) = cursor.active_txn.clone() {
-        if cursor.is_lease_held(now) {
-            report.status = FlushStatus::Busy;
-            return Ok(report);
-        }
-        if runtime.admin_remaining_calls() < 3 {
-            report.status = FlushStatus::Deferred;
-            return Ok(report);
-        }
-        let lease_now = runtime.now();
-        let expires_at = lease_now.saturating_add(LEASE_SECONDS);
-        let owner = runtime
-            .random()
-            .map(hex::encode)
-            .unwrap_or_else(|_| format!("{lease_now}-{}", txn.txn_id));
-        let mut claimed_cursor = cursor.clone();
-        claimed_cursor.lease_owner = Some(owner.clone());
-        claimed_cursor.lease_expires_at = expires_at;
-        let Some(prev_gen) = cursor_record.as_ref().map(|r| r.generation.as_str()) else {
-            report.status = FlushStatus::Busy;
-            return Ok(report);
+    for attempt in 0..2u8 {
+        let now = runtime.now();
+        let load_cursor = || -> Result<(Option<Record>, Cursor), String> {
+            let record = runtime.admin_get(&cursor_key(sid))?;
+            let mut cursor: Cursor = parse(&record);
+            if record.is_none() {
+                // A first flush looks back only as far as `read_live` shows unflushed rows without a
+                // cursor, so nothing visible disappears and the budgeted scan can catch up.
+                let closed_end = (now / 60).saturating_sub(2);
+                cursor.scan_min = closed_end.saturating_sub(MAX_SCAN_MIN);
+                cursor.cache_min = cursor.scan_min;
+                cursor.global_end = closed_end;
+            }
+            Ok((record, cursor))
         };
-        let (claimed, maybe_gen) =
-            runtime.admin_cas_gen(&cursor_key(sid), Some(prev_gen), &to_value(&claimed_cursor))?;
-        if !claimed {
-            report.status = FlushStatus::Busy;
-            return Ok(report);
-        }
-        let lease = Lease::new(runtime, expires_at, owner, maybe_gen);
-        let mut live_cursor = claimed_cursor;
-        let mut live_txn = txn;
-        let outcome: Result<bool, String> = (|| {
-            // If `cursor.txn_id` already matches `active_txn.txn_id`, step 4 completed earlier.
-            let already_committed =
-                !live_txn.txn_id.is_empty() && live_cursor.txn_id == live_txn.txn_id;
-            let mut missing_outputs = BTreeSet::new();
-            let mut all_present = already_committed || live_txn.outputs.is_empty();
-            if !all_present {
-                let mut found_missing = false;
-                for key in &live_txn.outputs {
-                    if !lease.can_mutate(started) {
-                        report.status = FlushStatus::Stopped;
-                        return Ok(false);
+        let (mut cursor_record, mut cursor) = match preloaded_cursor.take() {
+            Some(loaded) => loaded,
+            None => match load_cursor() {
+                Ok(loaded) => loaded,
+                Err(err) if err == STALE_CONFIRMATION_ERR => {
+                    mark_stale_deferred(runtime, &mut report);
+                    return Ok(report);
+                }
+                Err(err) => return Err(err),
+            },
+        };
+
+        if let Some(txn) = cursor.active_txn.clone() {
+            if cursor.is_lease_held(now) {
+                mark_busy(runtime, &mut report, "lease_held");
+                return Ok(report);
+            }
+            if runtime.admin_remaining_calls() < 3 {
+                report.status = FlushStatus::Deferred;
+                return Ok(report);
+            }
+            let lease_now = runtime.now();
+            let expires_at = lease_now.saturating_add(LEASE_SECONDS);
+            let owner = runtime
+                .random()
+                .map(hex::encode)
+                .unwrap_or_else(|_| format!("{lease_now}-{}", txn.txn_id));
+            let mut claimed_cursor = cursor.clone();
+            claimed_cursor.lease_owner = Some(owner.clone());
+            claimed_cursor.lease_expires_at = expires_at;
+            let Some(prev_gen) = cursor_record.as_ref().map(|r| r.generation.as_str()) else {
+                mark_busy(runtime, &mut report, "missing_cursor");
+                return Ok(report);
+            };
+            let (claimed, maybe_gen) = runtime.admin_cas_gen(
+                &cursor_key(sid),
+                Some(prev_gen),
+                &to_value(&claimed_cursor),
+            )?;
+            if !claimed {
+                match refresh_cursor_after_conflict(runtime, sid, &cursor_record, reserve) {
+                    ConflictRefresh::Fresh(fresh) => {
+                        let fresh_cursor: Cursor = parse(&Some(fresh.clone()));
+                        if fresh_cursor.is_lease_held(runtime.now()) {
+                            mark_busy(runtime, &mut report, "lease_held");
+                            return Ok(report);
+                        }
+                        if fresh.generation == prev_gen {
+                            mark_stale_deferred(runtime, &mut report);
+                            return Ok(report);
+                        }
+                        if attempt == 0
+                            && runtime.admin_remaining_calls().saturating_sub(reserve) >= 4
+                            && crate::shell::kv_ops_remaining(runtime) >= 4
+                            && runtime.vcpu_ms().saturating_sub(flush_vcpu_start)
+                                < FLUSH_VCPU_SOFT_MS
+                        {
+                            preloaded_cursor = Some((Some(fresh), fresh_cursor));
+                            continue;
+                        }
+                        mark_busy(runtime, &mut report, "cas_conflict");
+                        return Ok(report);
                     }
-                    if runtime.admin_remaining_calls() < 2 {
-                        report.status = FlushStatus::Deferred;
-                        return Ok(false);
+                    ConflictRefresh::Stale => {
+                        mark_stale_deferred(runtime, &mut report);
+                        return Ok(report);
                     }
-                    if !head_file(runtime, target, key)? {
-                        found_missing = true;
-                        missing_outputs.insert(key.clone());
+                    ConflictRefresh::Skipped | ConflictRefresh::Unavailable => {
+                        mark_busy(runtime, &mut report, "cas_conflict");
+                        return Ok(report);
                     }
                 }
-                all_present = !found_missing;
             }
-            if !all_present {
-                let mut verified_svc: Option<Value> = None;
-                let stale_svc = if live_txn.svc_range.0 < live_txn.svc_range.1 {
-                    let svc_rec = runtime.admin_get(&format!("svc:{sid}"))?;
-                    if txn_svc_matches(&live_txn, svc_rec.as_ref().map(|r| &r.value)) {
-                        verified_svc = svc_rec.map(|r| r.value);
-                        false
-                    } else {
-                        true
-                    }
-                } else {
-                    false
-                };
-                if stale_svc {
-                    if !lease.can_mutate(started) {
-                        report.status = FlushStatus::Stopped;
-                        return Ok(false);
-                    }
-                    let delete_calls = live_txn.outputs.len().div_ceil(1000) as u32;
-                    let cur_get_calls = u32::from(lease.known_gen().is_none());
-                    if runtime.admin_remaining_calls() < delete_calls + cur_get_calls + 1 {
-                        report.status = FlushStatus::Deferred;
-                        return Ok(false);
-                    }
-                    delete_files(runtime, target, &live_txn.outputs)?;
-                    if !lease.can_mutate(started) {
-                        report.status = FlushStatus::Stopped;
-                        return Ok(false);
-                    }
-                    live_cursor.active_txn = None;
-                    live_cursor.lease_owner = None;
-                    live_cursor.lease_expires_at = 0;
-                    match commit_cursor_update(runtime, sid, &live_cursor, &lease, started)? {
-                        CursorCommit::Committed => return Ok(true),
-                        CursorCommit::Stopped => {
+            let lease = Lease::new(runtime, expires_at, owner, maybe_gen);
+            let mut live_cursor = claimed_cursor;
+            let mut live_txn = txn;
+            let outcome: Result<bool, String> = (|| {
+                // If `cursor.txn_id` already matches `active_txn.txn_id`, step 4 completed earlier.
+                let already_committed =
+                    !live_txn.txn_id.is_empty() && live_cursor.txn_id == live_txn.txn_id;
+                let mut missing_outputs = BTreeSet::new();
+                let mut all_present = already_committed || live_txn.outputs.is_empty();
+                if !all_present {
+                    let mut found_missing = false;
+                    for key in &live_txn.outputs {
+                        if !lease.can_mutate(started) {
                             report.status = FlushStatus::Stopped;
                             return Ok(false);
                         }
-                        CursorCommit::Deferred => {
+                        if runtime.admin_remaining_calls() < 2 {
                             report.status = FlushStatus::Deferred;
-                            report.next_due_at = Some(
-                                runtime
-                                    .now()
-                                    .saturating_add(crate::admin::schedule::BUSY_RETRY_S),
-                            );
                             return Ok(false);
                         }
-                        CursorCommit::Fenced => {
-                            report.status = FlushStatus::Busy;
-                            return Ok(false);
+                        if !head_file(runtime, target, key)? {
+                            found_missing = true;
+                            missing_outputs.insert(key.clone());
                         }
                     }
+                    all_present = !found_missing;
                 }
-                let files = build_files(
-                    target.ops_prefix,
-                    live_txn.start_min,
-                    &live_txn.txn_id,
-                    live_txn.keep_idle,
-                    read_txn_rows_with(runtime, sid, &live_txn, verified_svc.as_ref())?,
-                );
-                if !put_txn_files(
+                if !all_present {
+                    let mut verified_svc: Option<Value> = None;
+                    let stale_svc = if live_txn.svc_range.0 < live_txn.svc_range.1 {
+                        let svc_rec = runtime.admin_get(&format!("svc:{sid}"))?;
+                        if txn_svc_matches(&live_txn, svc_rec.as_ref().map(|r| &r.value)) {
+                            verified_svc = svc_rec.map(|r| r.value);
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if stale_svc {
+                        if !lease.can_mutate(started) {
+                            report.status = FlushStatus::Stopped;
+                            return Ok(false);
+                        }
+                        let delete_calls = live_txn.outputs.len().div_ceil(1000) as u32;
+                        let cur_get_calls = u32::from(lease.known_gen().is_none());
+                        if runtime.admin_remaining_calls() < delete_calls + cur_get_calls + 1 {
+                            report.status = FlushStatus::Deferred;
+                            return Ok(false);
+                        }
+                        delete_files(runtime, target, &live_txn.outputs)?;
+                        if !lease.can_mutate(started) {
+                            report.status = FlushStatus::Stopped;
+                            return Ok(false);
+                        }
+                        live_cursor.active_txn = None;
+                        live_cursor.lease_owner = None;
+                        live_cursor.lease_expires_at = 0;
+                        match commit_cursor_update(runtime, sid, &live_cursor, &lease, started)? {
+                            CursorCommit::Committed => return Ok(true),
+                            CursorCommit::Stopped => {
+                                report.status = FlushStatus::Stopped;
+                                return Ok(false);
+                            }
+                            CursorCommit::Deferred => {
+                                report.status = FlushStatus::Deferred;
+                                report.next_due_at = Some(
+                                    runtime
+                                        .now()
+                                        .saturating_add(crate::admin::schedule::BUSY_RETRY_S),
+                                );
+                                return Ok(false);
+                            }
+                            CursorCommit::Fenced => {
+                                mark_busy(runtime, &mut report, "fenced");
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    let files = build_files(
+                        target.ops_prefix,
+                        live_txn.start_min,
+                        &live_txn.txn_id,
+                        live_txn.keep_idle,
+                        read_txn_rows_with(runtime, sid, &live_txn, verified_svc.as_ref())?,
+                    );
+                    if !put_txn_files(
+                        runtime,
+                        target,
+                        files,
+                        Some(&missing_outputs),
+                        &lease,
+                        started,
+                        &mut report,
+                    )? {
+                        return Ok(false);
+                    }
+                }
+                finish_active_txn(
                     runtime,
-                    target,
-                    files,
-                    Some(&missing_outputs),
+                    sid,
+                    &mut live_cursor,
+                    &mut live_txn,
+                    settings,
+                    &mut report,
+                    reserve,
                     &lease,
                     started,
-                    &mut report,
-                )? {
-                    return Ok(false);
-                }
-            }
-            finish_active_txn(
-                runtime,
-                sid,
-                &mut live_cursor,
-                &mut live_txn,
-                settings,
-                &mut report,
-                reserve,
-                &lease,
-                started,
-                None,
-            )?;
-            Ok(false)
-        })();
-        lease.release_cursor(sid, &live_cursor);
-        let abandoned = outcome?;
-        if !abandoned && report.status != FlushStatus::Committed {
-            return Ok(report);
-        }
-        if runtime.admin_remaining_calls().saturating_sub(reserve) < FIXED_CALLS + 4 {
-            return Ok(report);
-        }
-        resumed_committed = !abandoned && report.status == FlushStatus::Committed;
-        report.status = FlushStatus::NotDue;
-        (cursor_record, cursor) = match load_cursor() {
-            Ok(loaded) => loaded,
-            Err(err) if err == STALE_CONFIRMATION_ERR => {
-                report.status = FlushStatus::Deferred;
-                report.next_due_at = Some(
-                    runtime
-                        .now()
-                        .saturating_add(crate::admin::schedule::BUSY_RETRY_S),
-                );
+                    None,
+                )?;
+                Ok(false)
+            })();
+            lease.release_cursor(sid, &live_cursor);
+            let abandoned = outcome?;
+            if !abandoned && report.status != FlushStatus::Committed {
                 return Ok(report);
             }
-            Err(err) => return Err(err),
-        };
-    }
-
-    if cursor.is_lease_held(runtime.now()) {
-        report.status = FlushStatus::Busy;
-        return Ok(report);
-    }
-
-    let old_cache_min = cursor.cache_min;
-    let generation = cursor_record
-        .as_ref()
-        .map(|record| record.generation.clone());
-    let fresh = cursor_record.is_none();
-    let skip = BTreeSet::new();
-
-    let dev_telemetry = super::effective_dev_telemetry(runtime);
-    // Keep scan sleep within one Core Cache scan budget (~46 ops after caller and reserve):
-    // 3 kinds × 4 shards = 12 ops/min (3 min in dev); 1 kind × 4 shards = 4 ops/min (10 min in prod).
-    let max_scan_sleep_s = if dev_telemetry {
-        180u64
-    } else {
-        u64::from(settings.flush_min_interval_s).min(600)
-    };
-    let floor_scan_max_lag = if dev_telemetry { 2u64 } else { 9u64 };
-    let closed_end = (now / 60).saturating_sub(2);
-    let has_ready_purge = cursor.purge_due.iter().any(|(_, hour, _)| {
-        hour.saturating_mul(60).saturating_add(59) <= closed_end.max(cursor.cache_min)
-    });
-    let floor_at = cursor
-        .last_flush_s
-        .saturating_add(u64::from(settings.flush_min_interval_s));
-    if !manual
-        && !cursor.behind
-        && !fresh
-        && !has_ready_purge
-        && now < floor_at
-        && closed_end.saturating_sub(cursor.scan_min) <= floor_scan_max_lag
-    {
-        if resumed_committed {
-            report.status = FlushStatus::Committed;
-        }
-        report.next_due_at = Some(floor_at.min(now.saturating_add(max_scan_sleep_s)));
-        return Ok(report);
-    }
-
-    // Buckets the scan finds are kept in memory, so only already-pending ones cost a second
-    // lookup; a due flush reserves just those, the scan takes the rest.
-    let collect_ops = if check_due(&cursor, &[], sid, now, settings, manual).due {
-        (cursor.pending.nonempty.len() as u32).clamp(COLLECT_MIN_OPS, COLLECT_DUE_OPS)
-    } else {
-        COLLECT_MIN_OPS
-    };
-    let scan_budget = cache_ops_remaining(runtime)
-        .saturating_sub(FLUSH_CACHE_RESERVE)
-        .saturating_sub(collect_ops);
-    let mut kept = Kept::default();
-    let scan_kinds: &[LogKind] = if dev_telemetry {
-        &CACHE_KINDS
-    } else {
-        &[LogKind::PlatformErrors]
-    };
-    let scanned = scan(
-        runtime,
-        sid,
-        &mut cursor,
-        scan_kinds,
-        scan_budget,
-        &mut kept,
-    );
-    report.lookups = scanned.lookups;
-    report.scanned_minutes = scanned.minutes;
-    let hint_eligible = !manual
-        && !cursor.behind
-        && !fresh
-        && cursor.pending.rows < u64::from(settings.flush_max_rows)
-        && settings.flush_max_age_s > 0
-        && !check_due(&cursor, &[], sid, now, settings, manual).due;
-    let cached_hint = if hint_eligible && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE {
-        read_outbox_hint(runtime, sid).filter(|hint| {
-            let age_ok = match hint.oldest_s {
-                Some(oldest) => now.saturating_sub(oldest) < u64::from(settings.flush_max_age_s),
-                None => hint.depth == 0,
+            if runtime.admin_remaining_calls().saturating_sub(reserve) < FIXED_CALLS + 4 {
+                return Ok(report);
+            }
+            resumed_committed = !abandoned && report.status == FlushStatus::Committed;
+            report.status = FlushStatus::NotDue;
+            (cursor_record, cursor) = match load_cursor() {
+                Ok(loaded) => loaded,
+                Err(err) if err == STALE_CONFIRMATION_ERR => {
+                    mark_stale_deferred(runtime, &mut report);
+                    return Ok(report);
+                }
+                Err(err) => return Err(err),
             };
-            let poll_s = outbox_poll_s(hint.depth).min(u64::from(settings.flush_max_age_s));
-            hint.depth < OUTBOX_DUE_BATCH as u64
-                && cursor.pending.rows.saturating_add(hint.depth)
-                    < u64::from(settings.flush_max_rows)
-                && age_ok
-                && now >= hint.listed_at
-                && now.saturating_sub(hint.listed_at) < poll_s
-        })
-    } else {
-        None
-    };
-    let (listed, due, outbox_depth) = if let Some(hint) = cached_hint {
-        let mut due = check_due(&cursor, &[], sid, now, settings, manual);
-        due.oldest_s = due.oldest_s.into_iter().chain(hint.oldest_s).min();
-        (None, due, hint.depth)
-    } else {
-        let (listed, more) = list_keys(runtime, &outbox_stem(sid), 1)?;
-        let outbox_page = closed_outbox(listed.clone(), sid, now, &skip);
-        let depth = outbox_page.len() as u64;
-        let due = check_due(&cursor, &outbox_page, sid, now, settings, manual);
-        if !due.due
-            && !more
-            && depth < OUTBOX_DUE_BATCH as u64
-            && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE
-        {
-            let outbox_oldest_s = outbox_page
-                .iter()
-                .filter_map(|key| outbox_bucket(key, sid))
-                .min();
-            store_outbox_hint(
-                runtime,
-                sid,
-                &OutboxHint {
-                    listed_at: now,
-                    depth,
-                    oldest_s: outbox_oldest_s,
-                },
-                settings.flush_max_age_s,
-            );
         }
-        // A complete first page is the whole outbox; `collect` reuses it instead of listing again.
-        ((!more).then_some(listed), due, depth)
-    };
-    report.oldest_pending_s = due.oldest_s;
-    report.outbox_depth = outbox_depth;
-    if !due.due {
-        let max_cache_min = cursor.cache_min;
-        let purged = purge_ready_up_to(runtime, &mut cursor, max_cache_min);
-        report.purged = purged;
-        let stored: Cursor = parse(&cursor_record);
-        let mut without_scan = cursor.clone();
-        without_scan.scan_min = stored.scan_min;
-        without_scan.cache_min = stored.cache_min;
-        let max_scan_lag = if dev_telemetry { 4u64 } else { 12u64 };
-        let scan_only_advance = !fresh
-            && purged == 0
-            && matches!(scanned.stop, ScanStop::Done)
-            && without_scan == stored
-            && closed_end.saturating_sub(stored.scan_min) < max_scan_lag;
-        if !scan_only_advance
-            && (fresh || cursor != stored)
-            && stored.active_txn.is_none()
-            && !stored.is_lease_held(runtime.now())
-        {
-            cursor.lease_owner = None;
-            cursor.lease_expires_at = 0;
-            runtime.admin_cas(&cursor_key(sid), generation.as_deref(), &to_value(&cursor))?;
-        }
-        if resumed_committed {
-            report.status = FlushStatus::Committed;
-        }
-        report.next_due_at = Some(if cursor.scan_min < closed_end {
-            now.saturating_add(crate::admin::schedule::FLUSH_WAKE_S)
-        } else if let Some(oldest) = due.oldest_s.filter(|_| cursor.pending.rows > 0) {
-            oldest
-                .saturating_add(u64::from(settings.flush_max_age_s))
-                .max(floor_at)
-                .min(now.saturating_add(max_scan_sleep_s))
-                .max(now.saturating_add(1))
-        } else {
-            floor_at
-                .max(now.saturating_add(u64::from(settings.flush_min_interval_s)))
-                .min(now.saturating_add(max_scan_sleep_s))
-        });
-        return Ok(report);
-    }
 
-    let avail = runtime.admin_remaining_calls().saturating_sub(reserve);
-    if avail < FIXED_CALLS + 1 {
-        report.status = FlushStatus::Deferred;
-        return Ok(report);
-    }
-    let Collected {
-        mut txn,
-        rows,
-        audit_keys,
-    } = collect(
-        runtime, sid, &cursor, &skip, reserve, &mut kept, listed, now,
-    )?;
-    drop(kept);
-    report.outbox_depth = txn.notes.outbox_depth;
-    txn.txn_id = txn_id(sid, &txn);
-    let mut all_rows = note_rows(sid, &txn);
-    all_rows.extend(rows);
-    let prepared = build_files(
-        target.ops_prefix,
-        txn.start_min,
-        &txn.txn_id,
-        txn.keep_idle,
-        all_rows,
-    );
-    txn.outputs = prepared.iter().map(|(key, _, _)| key.clone()).collect();
-    // Step 2: purge only hours already past the previously committed `cache_min`.
-    report.purged = purge_ready_up_to(runtime, &mut cursor, old_cache_min);
-    let committed_scan_min = cursor.scan_min;
-    let timed_out = over_wall_time(runtime, started);
-    let lease_now = runtime.now();
-    let expires_at = lease_now.saturating_add(LEASE_SECONDS);
-    let mut claimed_cursor = cursor.clone();
-    claimed_cursor.active_txn = Some(txn.clone());
-    let owner = if timed_out {
-        claimed_cursor.lease_owner = None;
-        claimed_cursor.lease_expires_at = 0;
-        String::new()
-    } else {
-        let owner = runtime
-            .random()
-            .map(hex::encode)
-            .unwrap_or_else(|_| format!("{lease_now}-{}", txn.txn_id));
-        claimed_cursor.lease_owner = Some(owner.clone());
-        claimed_cursor.lease_expires_at = expires_at;
-        owner
-    };
-    // Step 3: atomically claim the lease and save `active_txn` inside `logs:cursor:{sid}`.
-    let (claimed, maybe_gen1) = runtime.admin_cas_gen(
-        &cursor_key(sid),
-        generation.as_deref(),
-        &to_value(&claimed_cursor),
-    )?;
-    if !claimed {
-        report.status = FlushStatus::Busy;
-        report.next_due_at = Some(if cursor.scan_min < closed_end {
-            now.saturating_add(crate::admin::schedule::FLUSH_WAKE_S)
+        if cursor.is_lease_held(runtime.now()) {
+            mark_busy(runtime, &mut report, "lease_held");
+            return Ok(report);
+        }
+
+        let old_cache_min = cursor.cache_min;
+        let stored: Cursor = parse(&cursor_record);
+        let generation = cursor_record
+            .as_ref()
+            .map(|record| record.generation.clone());
+        let fresh = cursor_record.is_none();
+        let skip = BTreeSet::new();
+
+        let dev_telemetry = super::effective_dev_telemetry(runtime);
+        // Keep scan sleep within one Core Cache scan budget (~46 ops after caller and reserve):
+        // 3 kinds × 4 shards = 12 ops/min (3 min in dev); 1 kind × 4 shards = 4 ops/min (10 min in prod).
+        let max_scan_sleep_s = if dev_telemetry {
+            180u64
         } else {
-            floor_at
-                .max(now.saturating_add(u64::from(settings.flush_min_interval_s)))
-                .min(now.saturating_add(max_scan_sleep_s))
+            u64::from(settings.flush_min_interval_s).min(600)
+        };
+        let floor_scan_max_lag = if dev_telemetry { 2u64 } else { 9u64 };
+        let closed_end = (now / 60).saturating_sub(2);
+        let has_ready_purge = cursor.purge_due.iter().any(|(_, hour, _)| {
+            hour.saturating_mul(60).saturating_add(59) <= closed_end.max(cursor.cache_min)
         });
-        return Ok(report);
-    }
-    if timed_out {
-        report.status = FlushStatus::Stopped;
-        return Ok(report);
-    }
-    let lease = Lease::new(runtime, expires_at, owner, maybe_gen1);
-    let outcome: Result<(), String> = (|| {
-        // Step 4: upload Parquet outputs.
-        if put_txn_files(
-            runtime,
-            target,
-            prepared,
-            None,
-            &lease,
-            started,
-            &mut report,
-        )? {
-            // Steps 5-6: delete outbox keys, trim svc outbox, then commit next_cursor clearing
-            // `active_txn` and the lease.
-            finish_active_txn(
+        let floor_at = cursor
+            .last_flush_s
+            .saturating_add(u64::from(settings.flush_min_interval_s));
+        if !manual
+            && !cursor.behind
+            && !fresh
+            && !has_ready_purge
+            && now < floor_at
+            && closed_end.saturating_sub(cursor.scan_min) <= floor_scan_max_lag
+        {
+            if resumed_committed {
+                report.status = FlushStatus::Committed;
+            }
+            report.next_due_at = Some(floor_at.min(now.saturating_add(max_scan_sleep_s)));
+            return Ok(report);
+        }
+
+        let mut kept = Kept::default();
+        let scanned = if did_scan {
+            Scanned {
+                lookups: 0,
+                minutes: 0,
+                stop: ScanStop::Budget,
+            }
+        } else {
+            // Buckets the scan finds are kept in memory, so only already-pending ones cost a second
+            // lookup; a due flush reserves just those, the scan takes the rest.
+            let collect_ops = if check_due(&cursor, &[], sid, now, settings, manual).due {
+                (cursor.pending.nonempty.len() as u32).clamp(COLLECT_MIN_OPS, COLLECT_DUE_OPS)
+            } else {
+                COLLECT_MIN_OPS
+            };
+            let scan_budget = cache_ops_remaining(runtime)
+                .saturating_sub(FLUSH_CACHE_RESERVE)
+                .saturating_sub(collect_ops);
+            let scan_kinds: &[LogKind] = if dev_telemetry {
+                &CACHE_KINDS
+            } else {
+                &[LogKind::PlatformErrors]
+            };
+            did_scan = true;
+            let scanned = scan(
                 runtime,
                 sid,
-                &mut claimed_cursor,
-                &mut txn,
-                settings,
-                &mut report,
-                reserve,
+                &mut cursor,
+                scan_kinds,
+                scan_budget,
+                &mut kept,
+            );
+            report.lookups = scanned.lookups;
+            report.scanned_minutes = scanned.minutes;
+            scanned
+        };
+        let hint_eligible = !manual
+            && !cursor.behind
+            && !fresh
+            && cursor.pending.rows < u64::from(settings.flush_max_rows)
+            && settings.flush_max_age_s > 0
+            && !check_due(&cursor, &[], sid, now, settings, manual).due;
+        let cached_hint = if hint_eligible && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE {
+            read_outbox_hint(runtime, sid).filter(|hint| {
+                let age_ok = match hint.oldest_s {
+                    Some(oldest) => {
+                        now.saturating_sub(oldest) < u64::from(settings.flush_max_age_s)
+                    }
+                    None => hint.depth == 0,
+                };
+                let poll_s = outbox_poll_s(hint.depth).min(u64::from(settings.flush_max_age_s));
+                hint.depth < OUTBOX_DUE_BATCH as u64
+                    && cursor.pending.rows.saturating_add(hint.depth)
+                        < u64::from(settings.flush_max_rows)
+                    && age_ok
+                    && now >= hint.listed_at
+                    && now.saturating_sub(hint.listed_at) < poll_s
+            })
+        } else {
+            None
+        };
+        let (listed, due, outbox_depth) = if let Some(hint) = cached_hint {
+            let mut due = check_due(&cursor, &[], sid, now, settings, manual);
+            due.oldest_s = due.oldest_s.into_iter().chain(hint.oldest_s).min();
+            (None, due, hint.depth)
+        } else {
+            let (listed, more) = list_keys(runtime, &outbox_stem(sid), 1)?;
+            let outbox_page = closed_outbox(listed.clone(), sid, now, &skip);
+            let depth = outbox_page.len() as u64;
+            let due = check_due(&cursor, &outbox_page, sid, now, settings, manual);
+            if !due.due
+                && !more
+                && depth < OUTBOX_DUE_BATCH as u64
+                && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE
+            {
+                let outbox_oldest_s = outbox_page
+                    .iter()
+                    .filter_map(|key| outbox_bucket(key, sid))
+                    .min();
+                store_outbox_hint(
+                    runtime,
+                    sid,
+                    &OutboxHint {
+                        listed_at: now,
+                        depth,
+                        oldest_s: outbox_oldest_s,
+                    },
+                    settings.flush_max_age_s,
+                );
+            }
+            // A complete first page is the whole outbox; `collect` reuses it instead of listing again.
+            ((!more).then_some(listed), due, depth)
+        };
+        report.oldest_pending_s = due.oldest_s;
+        report.outbox_depth = outbox_depth;
+        if !due.due {
+            let max_cache_min = cursor.cache_min;
+            let purged = purge_ready_up_to(runtime, &mut cursor, max_cache_min);
+            report.purged += purged;
+            let mut without_scan = cursor.clone();
+            without_scan.scan_min = stored.scan_min;
+            without_scan.cache_min = stored.cache_min;
+            let max_scan_lag = if dev_telemetry { 4u64 } else { 12u64 };
+            let scan_only_advance = !fresh
+                && purged == 0
+                && matches!(scanned.stop, ScanStop::Done)
+                && without_scan == stored
+                && closed_end.saturating_sub(stored.scan_min) < max_scan_lag;
+            if !scan_only_advance
+                && (fresh || cursor != stored)
+                && stored.active_txn.is_none()
+                && !stored.is_lease_held(runtime.now())
+            {
+                cursor.lease_owner = None;
+                cursor.lease_expires_at = 0;
+                runtime.admin_cas(&cursor_key(sid), generation.as_deref(), &to_value(&cursor))?;
+            }
+            if resumed_committed {
+                report.status = FlushStatus::Committed;
+            }
+            report.next_due_at = Some(if cursor.scan_min < closed_end {
+                now.saturating_add(crate::admin::schedule::FLUSH_WAKE_S)
+            } else if let Some(oldest) = due.oldest_s.filter(|_| cursor.pending.rows > 0) {
+                oldest
+                    .saturating_add(u64::from(settings.flush_max_age_s))
+                    .max(floor_at)
+                    .min(now.saturating_add(max_scan_sleep_s))
+                    .max(now.saturating_add(1))
+            } else {
+                floor_at
+                    .max(now.saturating_add(u64::from(settings.flush_min_interval_s)))
+                    .min(now.saturating_add(max_scan_sleep_s))
+            });
+            return Ok(report);
+        }
+
+        let avail = runtime.admin_remaining_calls().saturating_sub(reserve);
+        if avail < FIXED_CALLS + 1 {
+            report.status = FlushStatus::Deferred;
+            return Ok(report);
+        }
+        let Collected {
+            mut txn,
+            rows,
+            audit_keys,
+        } = collect(
+            runtime, sid, &cursor, &skip, reserve, &mut kept, listed, now,
+        )?;
+        drop(kept);
+        report.outbox_depth = txn.notes.outbox_depth;
+        txn.txn_id = txn_id(sid, &txn);
+        let mut all_rows = note_rows(sid, &txn);
+        all_rows.extend(rows);
+        let prepared = build_files(
+            target.ops_prefix,
+            txn.start_min,
+            &txn.txn_id,
+            txn.keep_idle,
+            all_rows,
+        );
+        txn.outputs = prepared.iter().map(|(key, _, _)| key.clone()).collect();
+        // Step 2: purge only hours already past the previously committed `cache_min`.
+        report.purged += purge_ready_up_to(runtime, &mut cursor, old_cache_min);
+        let committed_scan_min = cursor.scan_min;
+        let timed_out = over_wall_time(runtime, started);
+        let lease_now = runtime.now();
+        let expires_at = lease_now.saturating_add(LEASE_SECONDS);
+        let mut claimed_cursor = cursor.clone();
+        claimed_cursor.active_txn = Some(txn.clone());
+        let owner = if timed_out {
+            claimed_cursor.lease_owner = None;
+            claimed_cursor.lease_expires_at = 0;
+            String::new()
+        } else {
+            let owner = runtime
+                .random()
+                .map(hex::encode)
+                .unwrap_or_else(|_| format!("{lease_now}-{}", txn.txn_id));
+            claimed_cursor.lease_owner = Some(owner.clone());
+            claimed_cursor.lease_expires_at = expires_at;
+            owner
+        };
+        // Step 3: atomically claim the lease and save `active_txn` inside `logs:cursor:{sid}`.
+        let (mut claimed, mut maybe_gen1) = runtime.admin_cas_gen(
+            &cursor_key(sid),
+            generation.as_deref(),
+            &to_value(&claimed_cursor),
+        )?;
+        if !claimed {
+            match refresh_cursor_after_conflict(runtime, sid, &cursor_record, reserve) {
+                ConflictRefresh::Fresh(fresh_record) => {
+                    let fresh_cursor: Cursor = parse(&Some(fresh_record.clone()));
+                    if fresh_cursor.is_lease_held(runtime.now()) {
+                        mark_busy(runtime, &mut report, "lease_held");
+                        report.next_due_at =
+                            Some(now.saturating_add(crate::admin::schedule::BUSY_RETRY_S));
+                        return Ok(report);
+                    }
+                    if fresh_record.generation == generation.as_deref().unwrap_or("") {
+                        mark_stale_deferred(runtime, &mut report);
+                        return Ok(report);
+                    }
+                    if fresh_cursor == stored
+                        && runtime.admin_remaining_calls() >= reserve.saturating_add(2)
+                    {
+                        (claimed, maybe_gen1) = runtime.admin_cas_gen(
+                            &cursor_key(sid),
+                            Some(&fresh_record.generation),
+                            &to_value(&claimed_cursor),
+                        )?;
+                    } else if attempt == 0
+                        && runtime.admin_remaining_calls().saturating_sub(reserve)
+                            >= FIXED_CALLS + 1
+                        && crate::shell::kv_ops_remaining(runtime) >= 8
+                        && runtime.vcpu_ms().saturating_sub(flush_vcpu_start) < FLUSH_VCPU_SOFT_MS
+                    {
+                        preloaded_cursor = Some((Some(fresh_record), fresh_cursor));
+                        continue;
+                    }
+                }
+                ConflictRefresh::Stale => {
+                    mark_stale_deferred(runtime, &mut report);
+                    return Ok(report);
+                }
+                ConflictRefresh::Skipped | ConflictRefresh::Unavailable => {}
+            }
+        }
+        if !claimed {
+            mark_busy(runtime, &mut report, "cas_conflict");
+            report.next_due_at = Some(if cursor.scan_min < closed_end {
+                now.saturating_add(crate::admin::schedule::FLUSH_WAKE_S)
+            } else {
+                floor_at
+                    .max(now.saturating_add(u64::from(settings.flush_min_interval_s)))
+                    .min(now.saturating_add(max_scan_sleep_s))
+            });
+            return Ok(report);
+        }
+        if timed_out {
+            report.status = FlushStatus::Stopped;
+            return Ok(report);
+        }
+        let lease = Lease::new(runtime, expires_at, owner, maybe_gen1);
+        let outcome: Result<(), String> = (|| {
+            // Step 4: upload Parquet outputs.
+            if put_txn_files(
+                runtime,
+                target,
+                prepared,
+                None,
                 &lease,
                 started,
-                audit_keys,
-            )?;
+                &mut report,
+            )? {
+                // Steps 5-6: delete outbox keys, trim svc outbox, then commit next_cursor clearing
+                // `active_txn` and the lease.
+                finish_active_txn(
+                    runtime,
+                    sid,
+                    &mut claimed_cursor,
+                    &mut txn,
+                    settings,
+                    &mut report,
+                    reserve,
+                    &lease,
+                    started,
+                    audit_keys,
+                )?;
+            }
+            Ok(())
+        })();
+        lease.release_cursor(sid, &claimed_cursor);
+        outcome?;
+        if report.status == FlushStatus::Committed && !report.behind {
+            report.next_due_at = Some(if committed_scan_min < closed_end {
+                now.saturating_add(crate::admin::schedule::FLUSH_WAKE_S)
+            } else {
+                now.saturating_add(u64::from(settings.flush_min_interval_s).min(max_scan_sleep_s))
+            });
         }
-        Ok(())
-    })();
-    lease.release_cursor(sid, &claimed_cursor);
-    outcome?;
-    if report.status == FlushStatus::Committed && !report.behind {
-        report.next_due_at = Some(if committed_scan_min < closed_end {
-            now.saturating_add(crate::admin::schedule::FLUSH_WAKE_S)
-        } else {
-            now.saturating_add(u64::from(settings.flush_min_interval_s).min(max_scan_sleep_s))
-        });
+        return Ok(report);
     }
+    mark_busy(runtime, &mut report, "cas_conflict");
     Ok(report)
 }
 

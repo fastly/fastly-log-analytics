@@ -138,7 +138,7 @@ pub struct FastlyRuntime {
     bundle_map: RefCell<BTreeMap<String, String>>,
     kv_cache: RefCell<BTreeMap<String, Option<crate::admin::Record>>>,
     req_kv_memo: ReqKvMemo,
-    kv_coord_mem: RefCell<BTreeMap<String, KvCoordState>>,
+    kv_coord_mem: RefCell<BTreeMap<String, Option<KvCoordState>>>,
     admin_writes: RefCell<BTreeMap<String, u64>>,
     usage: crate::telemetry::usage::UsageAgg,
     api_log: crate::telemetry::api::ApiLog,
@@ -308,22 +308,31 @@ impl FastlyRuntime {
             return None;
         }
         if let Some(cached) = self.kv_coord_mem.borrow().get(key).cloned() {
-            return Some(cached);
+            return cached;
         }
-        if self.cache_ops.get() + 8 >= crate::shell::CACHE_OP_BUDGET {
+        if !kv_coord_cache_allowed(self.cache_ops.get()) {
             return None;
         }
         let cache_key = Self::kv_coord_cache_key(key);
-        let Ok(Some((body, meta))) = self.core_cache_lookup(&cache_key) else {
-            return None;
+        let (body, meta) = match self.core_cache_lookup(&cache_key) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => {
+                self.kv_coord_mem.borrow_mut().insert(key.to_owned(), None);
+                return None;
+            }
+            Err(_) => return None,
         };
         if meta != b"coord" {
+            self.kv_coord_mem.borrow_mut().insert(key.to_owned(), None);
             return None;
         }
-        let state: KvCoordState = serde_json::from_slice(&body).ok()?;
+        let Ok(state) = serde_json::from_slice::<KvCoordState>(&body) else {
+            self.kv_coord_mem.borrow_mut().insert(key.to_owned(), None);
+            return None;
+        };
         self.kv_coord_mem
             .borrow_mut()
-            .insert(key.to_owned(), state.clone());
+            .insert(key.to_owned(), Some(state.clone()));
         Some(state)
     }
 
@@ -333,8 +342,8 @@ impl FastlyRuntime {
         }
         self.kv_coord_mem
             .borrow_mut()
-            .insert(key.to_owned(), state.clone());
-        if self.cache_ops.get() + 8 >= crate::shell::CACHE_OP_BUDGET {
+            .insert(key.to_owned(), Some(state.clone()));
+        if !kv_coord_cache_allowed(self.cache_ops.get()) {
             return;
         }
         let Ok(body) = serde_json::to_vec(state) else {
@@ -3131,7 +3140,7 @@ impl FastlyRuntime {
         )?;
         Ok(Some(crate::admin::RawRecord {
             generation,
-            body: decode_outbox_body(&bytes)?,
+            body: decode_outbox_body(bytes)?,
         }))
     }
 
@@ -3248,7 +3257,7 @@ impl FastlyRuntime {
         )?;
         Ok(Some(crate::admin::RawRecord {
             generation,
-            body: decode_outbox_body(&bytes)?,
+            body: decode_outbox_body(bytes)?,
         }))
     }
 
@@ -3632,14 +3641,18 @@ struct LegacyOutbox {
     ndjson: String,
 }
 
-fn decode_outbox_body(bytes: &[u8]) -> Result<String, String> {
+fn kv_coord_cache_allowed(cache_ops: u32) -> bool {
+    cache_ops + 2 < crate::shell::CACHE_OP_BUDGET
+}
+
+fn decode_outbox_body(bytes: Vec<u8>) -> Result<String, String> {
     let trimmed = bytes.trim_ascii_start();
     if trimmed.starts_with(b"{\"ndjson\":") || trimmed.starts_with(b"{\"_kv_written_ms\":") {
-        if let Ok(legacy) = serde_json::from_slice::<LegacyOutbox>(bytes) {
+        if let Ok(legacy) = serde_json::from_slice::<LegacyOutbox>(&bytes) {
             return Ok(legacy.ndjson);
         }
     }
-    String::from_utf8(bytes.to_vec()).map_err(|_| "invalid_live_source".into())
+    String::from_utf8(bytes).map_err(|_| "invalid_live_source".into())
 }
 
 fn bounded_json(body: fastly::Body) -> Result<Value, String> {
@@ -4050,20 +4063,36 @@ mod req_kv_memo_tests {
 
 #[cfg(test)]
 mod cas_and_cdn_tests {
-    use super::{coordination_key_label, decode_outbox_body, validate_cdn_body_length};
+    use super::{
+        coordination_key_label, decode_outbox_body, kv_coord_cache_allowed,
+        validate_cdn_body_length,
+    };
 
     #[test]
     fn decode_outbox_body_reads_raw_ndjson_and_legacy_json_wrappers() {
         let raw = "{\"kind\":\"cron_runs\",\"timestamp\":1}\n{\"kind\":\"ingest_files\",\"timestamp\":2}\n";
-        assert_eq!(decode_outbox_body(raw.as_bytes()).unwrap(), raw);
+        let raw_bytes = raw.as_bytes().to_vec();
+        let raw_ptr = raw_bytes.as_ptr();
+        let decoded = decode_outbox_body(raw_bytes).unwrap();
+        assert_eq!(decoded, raw);
+        assert_eq!(decoded.as_ptr(), raw_ptr);
         let legacy = format!(r#"{{"ndjson":{}}}"#, serde_json::json!(raw));
-        assert_eq!(decode_outbox_body(legacy.as_bytes()).unwrap(), raw);
+        assert_eq!(decode_outbox_body(legacy.into_bytes()).unwrap(), raw);
         let legacy_ts = format!(
             r#"{{"_kv_written_ms":123,"ndjson":{}}}"#,
             serde_json::json!(raw)
         );
-        assert_eq!(decode_outbox_body(legacy_ts.as_bytes()).unwrap(), raw);
-        assert!(decode_outbox_body(&[0xff, 0xfe]).is_err());
+        assert_eq!(decode_outbox_body(legacy_ts.into_bytes()).unwrap(), raw);
+        assert!(decode_outbox_body(vec![0xff, 0xfe]).is_err());
+    }
+
+    #[test]
+    fn kv_coord_cache_allowed_keeps_coordination_active_until_two_ops_left() {
+        assert!(kv_coord_cache_allowed(0));
+        assert!(kv_coord_cache_allowed(56));
+        assert!(kv_coord_cache_allowed(61));
+        assert!(!kv_coord_cache_allowed(62));
+        assert!(!kv_coord_cache_allowed(63));
     }
 
     #[test]
