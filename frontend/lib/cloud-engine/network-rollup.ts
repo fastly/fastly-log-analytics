@@ -405,9 +405,17 @@ function healthFromRollup(result: RollupResult, params: NetworkQueryParams) {
     error: boolean;
   } | undefined;
   if (wantsShielding) {
-    if (!result.rollup.present?.has("series5/origin") || result.rollup.truncated.has("series5/origin")) return null;
-    const shieldReqs = sumAggs(result.rollup.series.get("origin")?.get("false")?.values() ?? []).requests;
-    if (shieldReqs > 0) return null;
+    const hasNoPridProof =
+      result.rollup.present?.has("ins_source/!prid:none_v1") === true &&
+      !result.rollup.groups?.get("shield_routes")?.get("route")?.size;
+    if (
+      !hasNoPridProof &&
+      (!result.rollup.present?.has("series5/origin") ||
+        result.rollup.truncated.has("series5/origin") ||
+        sumAggs(result.rollup.series.get("origin")?.get("false")?.values() ?? []).requests > 0)
+    ) {
+      return null;
+    }
     shieldingAnalysis = {
       has_data: false,
       requires_fields: [],
@@ -1117,7 +1125,7 @@ export const POP_HEALTH_SUMMARY_SPEC = defineSummarySpec({
 });
 
 export const SHIELDING_PREFLIGHT_SUMMARY_SPEC = defineSummarySpec({
-  groups: ["series5", "dims", "dim_totals", "shield_routes"],
+  groups: ["series5", "dims", "dim_totals", "shield_routes", "ins_source"],
   columns: ["requests", "rtt_count", "ploss_count", "cwnd_count", "rttvar_count", "retrans_count", "overhead_hist"],
   only: {
     overhead_hist: ["shield_routes"],
@@ -1131,6 +1139,7 @@ export const SHIELDING_PREFLIGHT_SUMMARY_SPEC = defineSummarySpec({
     series5: ["origin"],
     dims: ["country"],
     shield_routes: ["route", "!complete_v2"],
+    ins_source: ["!prid:none_v1"],
   },
   wholeBelowBytes: 512 * 1024,
 });
@@ -1145,6 +1154,16 @@ export type ShieldingPartial = {
 export function isShieldingPartial(value: unknown): value is ShieldingPartial {
   return typeof value === "object" && value !== null && "shielding_partial" in value && value.shielding_partial === true;
 }
+
+const SHIELDING_PREFLIGHT_QUERY_RESIDUAL = {
+  ...SHIELDING_PREFLIGHT_RESIDUAL,
+  id: `${SHIELDING_PREFLIGHT_RESIDUAL.id}-prid-v1`,
+  keys: new Set([
+    ...SHIELDING_PREFLIGHT_RESIDUAL.keys,
+    "ins_source/!prid:none_v1",
+    "shield_routes/route",
+  ]),
+};
 
 async function standaloneShielding(
   params: NetworkQueryParams,
@@ -1172,9 +1191,11 @@ async function standaloneShielding(
         console.warn(`fla: summary ${file.key} is listed but missing; planning shielding without it`);
         return null;
       });
-      if (part?.present?.has("series5/origin") && !part.truncated.has("series5/origin")
-        && !sumAggs(part.series.get("origin")?.get("false")?.values() ?? []).requests
-        && !part.groups?.get("shield_routes")?.get("route")?.size) return "empty" as const;
+      const noShieldRows =
+        part?.present?.has("ins_source/!prid:none_v1") === true ||
+        (part?.present?.has("series5/origin") && !part.truncated.has("series5/origin")
+          && !sumAggs(part.series.get("origin")?.get("false")?.values() ?? []).requests);
+      if (noShieldRows && !part?.groups?.get("shield_routes")?.get("route")?.size) return "empty" as const;
       return part && certifiedShieldRoutes(part) ? part : null;
     }));
     signal?.throwIfAborted();
@@ -1205,7 +1226,7 @@ async function standaloneShielding(
   }
   if (spans.length === plan.raw.length) {
     const result = await queryRollup(source, {
-      fromMs, toMs, signal, spec, residual: SHIELDING_PREFLIGHT_RESIDUAL,
+      fromMs, toMs, signal, spec, residual: SHIELDING_PREFLIGHT_QUERY_RESIDUAL,
       manifest: { ...manifest, summaries: { ...manifest.summaries, files: summaries } },
     });
     return result && healthFromRollup(result, params);

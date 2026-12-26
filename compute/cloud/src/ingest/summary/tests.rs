@@ -233,6 +233,122 @@ mod map_metro_tests {
         assert_eq!(observed, [true, true, true, false, false, false]);
     }
 
+    fn has_prid_none_marker(parquet: Vec<u8>) -> bool {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        reader.into_iter().any(|batch| {
+            let batch = batch.unwrap();
+            let bundle = col::<StringArray>(&batch, "bundle").unwrap();
+            let field = col::<StringArray>(&batch, "field").unwrap();
+            let value = col::<StringArray>(&batch, "value").unwrap();
+            (0..batch.num_rows()).any(|i| {
+                bundle.value(i) == "dim_totals"
+                    && field.value(i) == "!prid:none_v1"
+                    && value.value(i) == "ins_source"
+            })
+        })
+    }
+
+    #[test]
+    fn shield_leg_coverage_emits_prid_none_only_when_no_live_shield_prid_exists() {
+        let start: i64 = 1_800_000_000;
+        let t0 = start * 1000;
+        let make_batch = |ts: Vec<Option<i64>>,
+                          edges: Vec<Option<bool>>,
+                          prids: Vec<Option<&str>>,
+                          probs: Option<Vec<Option<f64>>>,
+                          markers: Option<Vec<Option<&str>>>| {
+            let mut cols: Vec<(&str, ArrayRef)> = vec![
+                (
+                    "timestamp",
+                    Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")),
+                ),
+                ("edge", Arc::new(BooleanArray::from(edges))),
+                ("prid", Arc::new(StringArray::from(prids))),
+            ];
+            if let Some(p) = probs {
+                cols.push(("sample_prob", Arc::new(Float64Array::from(p))));
+            }
+            if let Some(m) = markers {
+                cols.push(("_fla_source_fields_v1", Arc::new(StringArray::from(m))));
+            }
+            RecordBatch::try_from_iter(cols).unwrap()
+        };
+
+        let none_batch = make_batch(
+            vec![Some(t0), Some(t0 + 1), Some(t0 + 2), Some(t0 + 3)],
+            vec![Some(true), None, Some(false), Some(false)],
+            vec![Some("p-edge"), Some("p-null-edge"), None, Some("")],
+            None,
+            None,
+        );
+        assert!(has_prid_none_marker(
+            write_summary(&[&none_batch], start).unwrap()
+        ));
+
+        let present_batch = make_batch(
+            vec![Some(t0), Some(t0 + 1)],
+            vec![Some(true), Some(false)],
+            vec![Some("p-edge"), Some("p-shield")],
+            None,
+            None,
+        );
+        assert!(!has_prid_none_marker(
+            write_summary(&[&present_batch], start).unwrap()
+        ));
+
+        let dead_shield_batch = make_batch(
+            vec![Some(t0), None],
+            vec![Some(true), Some(false)],
+            vec![None, Some("p-dead")],
+            None,
+            None,
+        );
+        assert!(has_prid_none_marker(
+            write_summary(&[&dead_shield_batch], start).unwrap()
+        ));
+
+        let empty_batch = make_batch(vec![], vec![], vec![], None, None);
+        assert!(has_prid_none_marker(
+            write_summary(&[&empty_batch], start).unwrap()
+        ));
+        assert!(has_prid_none_marker(write_summary(&[], start).unwrap()));
+
+        let sampled_none = make_batch(
+            vec![Some(t0), Some(t0 + 1)],
+            vec![Some(true), Some(false)],
+            vec![Some("p-edge"), Some("")],
+            Some(vec![Some(0.5), Some(0.5)]),
+            None,
+        );
+        assert!(has_prid_none_marker(
+            write_summary(&[&sampled_none], start).unwrap()
+        ));
+
+        let sampled_present = make_batch(
+            vec![Some(t0), Some(t0 + 1)],
+            vec![Some(true), Some(false)],
+            vec![Some("p-edge"), Some("p-shield")],
+            Some(vec![Some(0.5), Some(0.5)]),
+            Some(vec![Some(":"), Some(":")]),
+        );
+        assert!(!has_prid_none_marker(
+            write_summary(&[&sampled_present], start).unwrap()
+        ));
+
+        let minimal_batch = RecordBatch::try_from_iter(vec![(
+            "timestamp",
+            Arc::new(TimestampMillisecondArray::from(vec![Some(t0)]).with_timezone("UTC"))
+                as ArrayRef,
+        )])
+        .unwrap();
+        assert!(has_prid_none_marker(
+            write_summary(&[&minimal_batch], start).unwrap()
+        ));
+    }
+
     #[test]
     fn verified_bot_tags_are_split_trimmed_and_case_insensitive() {
         assert_eq!(
