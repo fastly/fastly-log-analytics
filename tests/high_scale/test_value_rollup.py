@@ -813,7 +813,8 @@ def test_value_rollup_fails_closed_on_filtered_partial_incomplete_and_version(mo
         assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
         assert res.overview is not None and res.overview.total_requests == 4
 
-    # 6. Recent pending batch in value_minute_summary falls back to raw.
+    # 6. Recent unrelated pending batch in value_minute_summary is fenced out by publication visibility
+    # and still serves the visible rollup rows instead of forcing raw fallback during live ingest.
     def _seed_recent_pending(sess: Any) -> None:
         _seed_full(sess)
         pbid = str(uuid4())
@@ -822,7 +823,8 @@ def test_value_rollup_fails_closed_on_filtered_partial_incomplete_and_version(mo
 
     res, calls = _run_case(_seed_recent_pending)
     assert any("value:rollup_coverage" in sql for sql in calls)
-    assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
+    assert any("value:rollup_buckets" in sql for sql in calls)
+    assert not any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
     assert res.overview is not None and res.overview.total_requests == 4
 
     # 7. Empty rollup tables while raw facts exist fall back to raw.
