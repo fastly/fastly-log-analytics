@@ -568,6 +568,10 @@ describe("origin cloud-engine module (F18)", () => {
         SELECT 'origin-parity', 1700000000000, epoch_ms(1700000000000), 'MISS', 900000, 601, '146.75.77.51', '', 'example.test'
         FROM range(10)
       `);
+      await engine.executeSql(`
+        INSERT INTO requests (scoped_key, ts_ms, "timestamp", cache, ottfb, ost, oip, url, host)
+        VALUES ('origin-parity', 1700000000000, epoch_ms(1700000000000), 'HIT', 5000, NULL, NULL, '/cached', 'example.test')
+      `);
 
       const aggRes = await handleOriginRequest(
         new Request("https://example.test/api/origin/aggregates", {
@@ -588,6 +592,12 @@ describe("origin cloud-engine module (F18)", () => {
       expect(agg.summary.origin_error_rate).toBeCloseTo(1 / 110, 4);
       expect(agg.ip_health.rows[0].oip).toBe("146.75.77.51");
       expect(agg.ip_health.rows[0].error_pct).toBe(0.9);
+      // NULL ost rows must be excluded from status_codes while out-of-range ost=601 maps to -1.
+      expect(agg.status_codes.rows.map((r: { status: number; count: number }) => [r.status, r.count])).toEqual([
+        [200, 99],
+        [-1, 10],
+        [502, 1],
+      ]);
     } finally {
       await engine.reset();
     }

@@ -983,7 +983,7 @@ export async function queryOriginAggregates(
       );
     }
     if (wantStatus) {
-      baseExprs.push(`CASE WHEN "ost" BETWEEN 100 AND 599 THEN "ost" ELSE -1 END AS __ost_bucket`);
+      baseExprs.push(`CASE WHEN "ost" IS NULL THEN NULL WHEN "ost" BETWEEN 100 AND 599 THEN "ost" ELSE -1 END AS __ost_bucket`);
     }
     if (wantPath || (wantTimeseries && tsEdge)) {
       baseExprs.push('"edge" AS __edge');
