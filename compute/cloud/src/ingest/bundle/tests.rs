@@ -1080,6 +1080,7 @@ fn a_pruned_hour_writes_the_same_bundle() {
     assert!(acc.sessions.len() == summary::SESSION_K && acc.fields["url"].truncated);
     assert!(acc.groups[group_index("ins_source").unwrap()].contains_key("!c_type_mix:exact_v1"));
     assert!(acc.groups[group_index("ins_source").unwrap()].contains_key("!probe_url:errors_v1"));
+    assert!(acc.groups[group_index("ins_source").unwrap()].contains_key("!prid:none_v1"));
     let partial = acc.encode_partial();
     let bundle = acc.write(1_800_000_000, Some(Unit::Hour), "hour").unwrap();
     let source_group = group_index("ins_source").unwrap();
@@ -1087,18 +1088,21 @@ fn a_pruned_hour_writes_the_same_bundle() {
     day.fold(bundle.clone(), 1).unwrap();
     assert!(day.groups[source_group].contains_key("!c_type_mix:exact_v1"));
     assert!(day.groups[source_group].contains_key("!probe_url:errors_v1"));
+    assert!(day.groups[source_group].contains_key("!prid:none_v1"));
     let day_bundle = day.write(1_800_000_000, Some(Unit::Day), "day").unwrap();
     let mut compacted = Acc::new(Unit::Day);
     compacted.fold(day_bundle, 1).unwrap();
     assert!(compacted.groups[source_group].contains_key("!c_type_mix:exact_v1"));
     assert!(compacted.groups[source_group].contains_key("!probe_url:errors_v1"));
+    assert!(compacted.groups[source_group].contains_key("!prid:none_v1"));
     assert!(compacted.groups[group_index("assets").unwrap()].contains_key("asset_status"));
     assert_eq!(
         content_hash(&bundle),
-        "e601d750279d5186148ba001b5d14b303d9c05f6efa9963d1f3274a2fc856171"
+        "db57a19f99cbdf7c1984e2df98feb7d8b4b65dcb472c837f4cf68fa087cab2e8"
     );
     let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
     assert!(resumed.groups[source_group].contains_key("!probe_url:errors_v1"));
+    assert!(resumed.groups[source_group].contains_key("!prid:none_v1"));
     assert_eq!(
         resumed
             .write(1_800_000_000, Some(Unit::Hour), "hour")
