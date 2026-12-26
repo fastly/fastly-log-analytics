@@ -2125,26 +2125,32 @@ def crawler_disparity_referrals_sql(
     match_clauses = [f"has({cand_bots_arr}, ref_stem)"]
     if cand_doms_non_empty_arr:
         match_clauses.append(f"has({cand_doms_non_empty_arr}, ref_stem)")
-    if cand_cons_ge3_arr:
-        match_clauses.append(f"has({cand_cons_ge3_arr}, ref_cons)")
-    if cand_bots_ge3_arr:
-        match_clauses.append(
-            "(length(ref_stem) >= 3 AND "
-            f"arrayExists(bs -> position(ref_stem, bs) > 0 OR position(bs, ref_stem) > 0, {cand_bots_ge3_arr}))"
+    ge3_clauses: list[str] = []
+    if cand_cons_ge3_arr and cand_cons_ge3_arr.strip() != "[]":
+        ge3_clauses.append(f"has({cand_cons_ge3_arr}, translate(ref_stem, 'aeiou', ''))")
+    if cand_bots_ge3_arr and cand_bots_ge3_arr.strip() != "[]":
+        ge3_clauses.append(
+            f"(multiSearchAny(ref_stem, {cand_bots_ge3_arr}) "
+            f"OR (length(ref_stem) <= arrayMax(arrayMap(bs -> length(bs), {cand_bots_ge3_arr})) "
+            f"AND if(position(ref_stem, char(0)) = 0, "
+            f"position(arrayStringConcat({cand_bots_ge3_arr}, char(0)), ref_stem) > 0, "
+            f"arrayExists(bs -> position(bs, ref_stem) > 0, {cand_bots_ge3_arr}))))"
         )
+    if ge3_clauses:
+        match_clauses.append(f"(length(ref_stem) >= 3 AND ({' OR '.join(ge3_clauses)}))")
     match_expr = " OR ".join(match_clauses)
     sql = (
         "/* insight:crawler_disparity_referrals */ "
         "WITH ref_rows AS ("
-        "SELECT ip, is_w, ref_stem, ref_cons FROM ("
-        "SELECT ip, is_w, ref_stem, replaceRegexpAll(ref_stem, '[aeiou]', '') AS ref_cons FROM ("
+        "SELECT ip, is_w, ref_stem FROM ("
         "SELECT ip, is_w, "
         "if(ua_ref_tok != '', ua_ref_tok, "
         "if(referer != '' AND referer != '-', splitByChar('.', lower(cutWWW(domain(referer))))[1], '')) AS ref_stem "
         "FROM ("
         f"SELECT {ip_col} AS ip, {ref_col} AS referer, "
         "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
-        f"if(multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher']), "
+        f"if(if({ref_col} != '' AND {ref_col} != '-', "
+        f"multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher']), 1), "
         f"lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS ua_ref_tok "
         f"FROM {target} PREWHERE {scope} "
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
@@ -2153,13 +2159,15 @@ def crawler_disparity_referrals_sql(
         f"AND (({ref_col} != '' AND {ref_col} != '-') "
         f"OR multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher'])) "
         f"WHERE NOT multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES})"
-        ")) WHERE ref_stem != '') WHERE "
+        ")) WHERE ref_stem != '' AND "
         f"({match_expr})), "
         "ref_grp AS ("
-        "SELECT ref_stem, ref_cons, is_w, uniqCombinedState(ip) AS ip_state "
-        "FROM ref_rows GROUP BY ref_stem, ref_cons, is_w), "
+        "SELECT ref_stem, is_w, uniqCombinedState(ip) AS ip_state "
+        "FROM ref_rows GROUP BY ref_stem, is_w), "
         "matched_bots AS ("
-        "SELECT b.1 AS bot_stem, is_w, ip_state FROM ref_grp "
+        "SELECT b.1 AS bot_stem, is_w, ip_state FROM ("
+        "SELECT ref_stem, translate(ref_stem, 'aeiou', '') AS ref_cons, is_w, ip_state FROM ref_grp"
+        ") "
         f"ARRAY JOIN arrayZip({cand_bots_arr}, {cand_cons_arr}, {cand_doms_arr}) AS b "
         "WHERE b.1 = ref_stem "
         "OR (length(b.2) >= 3 AND b.2 = ref_cons) "
