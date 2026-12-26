@@ -20,6 +20,12 @@ pub struct Record {
     pub value: Value,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawRecord {
+    pub generation: String,
+    pub body: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RetiredCustomField {
     pub name: String,

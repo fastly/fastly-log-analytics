@@ -3036,6 +3036,8 @@ def test_scoring_composite_single_scan_and_partial_flags_in_chdb(monkeypatch) ->
                 sql = rewrite_materialized_cf_sql(captured[0]).replace("{service_id:String}", "'svc1'")
                 assert "custom_fields[" not in sql
                 assert "UNION ALL" not in sql
+                if nlh:
+                    assert "quantilesIf(" in sql and "quantileIf(" not in sql
                 if not nlh:
                     assert "`_cf_edge`" not in sql and "lat_bucket" not in sql
                 if not nc:
@@ -3047,15 +3049,25 @@ def test_scoring_composite_single_scan_and_partial_flags_in_chdb(monkeypatch) ->
                     tot = next(
                         r for r in rows if int(r["g_dist"]) == 1 and int(r["g_comp"]) == 1 and int(r["g_lat"]) == 1
                     )
+                    assert not any(k.endswith("_q") for k in tot)
                     assert int(tot["total_edge_rows"]) == 3 and int(tot["scored_rows"]) == 2
                     assert int(tot["distinct_sids"]) == 2 and int(tot["scorer_errors"]) == 1
                     assert int(tot["l2_evaluated"]) == 2 and int(tot["l2_high_count"]) == 1
+                    assert float(tot["p50_score"]) == pytest.approx(45.0)
+                    assert float(tot["p95_score"]) == pytest.approx(76.5)
+                    assert int(tot["rtt_p50_us"]) == 500
+                    assert int(tot["rtt_p95_us"]) == 679
+                    assert int(tot["rtt_p99_us"]) == 696
                     assert int(tot["rtt_max_us"]) == 700
+                    assert int(tot["exec_p50_us"]) == 100
+                    assert int(tot["exec_p95_us"]) == 118
                     lat = next(
                         r for r in rows if int(r["g_dist"]) == 1 and int(r["g_comp"]) == 1 and int(r["g_lat"]) == 0
                     )
                     assert int(lat["fail_open_count"]) == 2 and int(lat["total_count"]) == 3
                     assert int(lat["rtt_p50_us"]) == 500
+                    assert int(lat["lat_exec_p50_us"]) == 90
+                    assert int(lat["lat_exec_p95_us"]) == 117
                     comp = {
                         r["compliance"]: int(r["comp_count"])
                         for r in rows
@@ -3071,6 +3083,35 @@ def test_scoring_composite_single_scan_and_partial_flags_in_chdb(monkeypatch) ->
                         if int(r["g_dist"]) == 0 and int(r["dist_count"]) > 0
                     }
                     assert dist == {"0-25": 1, "75-100": 1}
+
+    # Empty-set quantilesIf unpacking must return NULL (never nan or ClickHouse Code 70).
+    empty_src = _sa._scoring_source(
+        "t",
+        set(),
+        ts_predicate=(
+            "timestamp >= toDateTime64('2026-12-02 00:00:00', 3, 'UTC') "
+            "AND timestamp < toDateTime64('2026-12-02 06:00:00', 3, 'UTC')"
+        ),
+    )
+    captured.clear()
+    _sa._composite_aggregates_rows(
+        "svc1", empty_src, "ts", "hour", True, True, need_dist=True, need_comp=True, need_lat_health=True
+    )
+    empty_sql = rewrite_materialized_cf_sql(captured[0]).replace("{service_id:String}", "'svc1'")
+    empty_rows = [json.loads(line) for line in str(sess.query(empty_sql, "JSONEachRow")).splitlines() if line]
+    empty_tot = next(r for r in empty_rows if int(r["g_dist"]) == 1 and int(r["g_comp"]) == 1 and int(r["g_lat"]) == 1)
+    for col in (
+        "p50_score",
+        "p95_score",
+        "rtt_p50_us",
+        "rtt_p95_us",
+        "rtt_p99_us",
+        "exec_p50_us",
+        "exec_p95_us",
+        "lat_exec_p50_us",
+        "lat_exec_p95_us",
+    ):
+        assert empty_tot[col] is None
 
 
 @pytest.mark.no_postgres
@@ -3198,7 +3239,39 @@ def test_scoring_composite_fused_reasons_and_narrow_top_flagged_parity_in_chdb(m
         assert [r["edge_sid"] for r in all_top] == ["s3", "s2", "s1"]
         assert all_top[2]["edge_cookie_compliance"] == "missing"
 
+        # _fetch_session_events pushes edge_sid IN (...) into PREWHERE so rewrite hits _cf_edge_sid / skip index.
+        evt_captured: list[tuple[str, dict]] = []
+
+        def _exec_evts(_sid: str, sql: str, params=()):
+            bound = dict(params) if isinstance(params, dict) else {}
+            evt_captured.append((sql, bound))
+            rewritten = rewrite_materialized_cf_sql(sql, bound).replace("{service_id:String}", "'svc1'")
+            for k, v in bound.items():
+                rewritten = rewritten.replace(f"{{{k}:String}}", f"'{v}'")
+            assert "custom_fields[" not in rewritten
+            assert "PREWHERE " in rewritten and "`_cf_edge_sid` IN (" in rewritten
+            return [json.loads(line) for line in str(sess.query(rewritten, "JSONEachRow")).splitlines() if line]
+
+        monkeypatch.setattr(_sa, "query_logs", _exec_evts)
+        monkeypatch.setattr(_sa, "_table_columns", lambda _sid: set())
+        grouped = _sa._fetch_session_events("svc1", ["s1", "s3"], ts_predicate=ts_pred)
+        assert sorted(grouped.keys()) == ["s1", "s3"]
+        assert evt_captured and "PREWHERE " in evt_captured[0][0]
+        assert "custom_fields['edge_sid'] IN ({sid_0:String}, {sid_1:String})" in evt_captured[0][0]
+
     monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+
+
+@pytest.mark.no_postgres
+def test_scoring_sql_drops_redundant_nullif_inside_ornull() -> None:
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    src = _sa._scoring_source("t", set(), ts_predicate="timestamp >= now() - INTERVAL 24 HOUR")
+    assert "toFloat64OrNull(nullIf(" not in src
+    assert "toInt64OrNull(nullIf(" not in src
+    assert "toFloat64OrNull(custom_fields['edge_score'])" in src
+    assert "toInt64OrNull(custom_fields['edge_score_rtt_us'])" in src
+    assert "toInt64OrNull(custom_fields['edge_score_exec_us'])" in src
 
 
 @pytest.mark.no_postgres

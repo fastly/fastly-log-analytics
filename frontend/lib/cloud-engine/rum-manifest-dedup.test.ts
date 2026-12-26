@@ -306,7 +306,7 @@ describe("RUM concurrent analytics + live-events manifest deduplication", () => 
     expect(fetches).toBe(1);
   });
 
-  it("does not eagerly prefetch dataset=rum&view=raw on the main thread before rollupAnswer for defer_resources=1", async () => {
+  it("prefetches dataset=rum&view=raw once on the main thread and forwards it to rollupAnswer for defer_resources=1", async () => {
     const rollupAnswer = await import("./rollup-answer");
     const rollupSpy = vi.spyOn(rollupAnswer, "answerFromRollup").mockResolvedValue({
       no_data: false,
@@ -316,9 +316,9 @@ describe("RUM concurrent analytics + live-events manifest deduplication", () => 
       slowest_urls: [],
       slowest_networks: [],
     });
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      throw new Error(`Unexpected fetch before rollup worker: ${String(input)}`);
-    });
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL) =>
+      Response.json({ files: [], next_cursor: null, complete: true }),
+    );
     vi.stubGlobal("fetch", fetchMock);
 
     try {
@@ -328,9 +328,12 @@ describe("RUM concurrent analytics + live-events manifest deduplication", () => 
         ),
       );
       expect(res?.status).toBe(200);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(String(fetchMock.mock.calls[0]?.[0])).toContain("dataset=rum&view=raw");
       expect(rollupSpy).toHaveBeenCalledTimes(1);
-      expect(rollupSpy.mock.calls[0]?.[4]).toBeUndefined();
-      expect(fetchMock).not.toHaveBeenCalled();
+      expect(rollupSpy.mock.calls[0]?.[4]).toEqual({
+        rawManifest: { files: [], complete: true },
+      });
     } finally {
       rollupSpy.mockRestore();
     }

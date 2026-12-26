@@ -185,11 +185,11 @@ def _scoring_source(
         ip_expr = "client_ip AS ip, "
         status_expr = "toInt32OrZero(custom_fields['status']) AS status, "
         edge_expr = "(lower(custom_fields['edge']) IN ('1', 'true')) AS edge, "
-        score_expr = "toFloat64OrNull(nullIf(custom_fields['edge_score'], '')) AS edge_score, "
-        l1_expr = "toFloat64OrNull(nullIf(custom_fields['edge_score_l1'], '')) AS edge_score_l1, "
-        l2_expr = "toFloat64OrNull(nullIf(custom_fields['edge_score_l2'], '')) AS edge_score_l2, "
-        rtt_expr = "toInt64OrNull(nullIf(custom_fields['edge_score_rtt_us'], '')) AS edge_score_rtt_us, "
-        exec_expr = "toInt64OrNull(nullIf(custom_fields['edge_score_exec_us'], '')) AS edge_score_exec_us "
+        score_expr = "toFloat64OrNull(custom_fields['edge_score']) AS edge_score, "
+        l1_expr = "toFloat64OrNull(custom_fields['edge_score_l1']) AS edge_score_l1, "
+        l2_expr = "toFloat64OrNull(custom_fields['edge_score_l2']) AS edge_score_l2, "
+        rtt_expr = "toInt64OrNull(custom_fields['edge_score_rtt_us']) AS edge_score_rtt_us, "
+        exec_expr = "toInt64OrNull(custom_fields['edge_score_exec_us']) AS edge_score_exec_us "
     return (
         "("
         "SELECT "
@@ -376,7 +376,6 @@ def _fetch_session_events(
     if not sids:
         return {}
     where_ts = ts_predicate or f"timestamp >= now() - INTERVAL {int(since_days)} DAY"
-    src = _scoring_source(_safe_table_name(service_id), _table_columns(service_id), ts_predicate=where_ts)
     params: dict[str, str] = {}
     sid_placeholders: list[str] = []
     for idx, raw_sid in enumerate(sids):
@@ -384,6 +383,12 @@ def _fetch_session_events(
         params[key] = str(raw_sid)
         sid_placeholders.append(f"{{{key}:String}}")
     sids_in = ", ".join(sid_placeholders)
+    src = _scoring_source(
+        _safe_table_name(service_id),
+        _table_columns(service_id),
+        ts_predicate=where_ts,
+        extra_prewhere=(f"custom_fields['edge_sid'] IN ({sids_in})",),
+    )
     per_sid_cap = int(limit_per_sid)
     sql = f"""
         SELECT edge_sid, ts, url, status, ip, ua,
@@ -667,8 +672,8 @@ def _top_flagged_rows(service_id: str, src: str, ts_pred: str, limit: int) -> li
                     timestamp,
                     edge_sid,
                     edge_score,
-                    toFloat64OrNull(nullIf(_l1_raw, '')) AS edge_score_l1,
-                    toFloat64OrNull(nullIf(_l2_raw, '')) AS edge_score_l2,
+                    toFloat64OrNull(_l1_raw) AS edge_score_l1,
+                    toFloat64OrNull(_l2_raw) AS edge_score_l2,
                     transform(
                         _comp_norm,
                         ['', 'missin', 'unknow', 'tamper', 'expire'],
@@ -682,7 +687,7 @@ def _top_flagged_rows(service_id: str, src: str, ts_pred: str, limit: int) -> li
                     toInt32OrZero(_status_raw) AS status,
                     country
                 FROM (
-                    WITH toFloat64OrNull(nullIf(custom_fields['edge_score'], '')) AS _score
+                    WITH toFloat64OrNull(custom_fields['edge_score']) AS _score
                     SELECT
                         event_timestamp AS timestamp,
                         custom_fields['edge_sid'] AS edge_sid,
@@ -1010,7 +1015,7 @@ def _composite_aggregates_rows(
             score_expr = (
                 "`_cf_edge_score` AS edge_score"
                 if is_v2
-                else "toFloat64OrNull(nullIf(custom_fields['edge_score'], '')) AS edge_score"
+                else "toFloat64OrNull(custom_fields['edge_score']) AS edge_score"
             )
             inner_with += [
                 score_expr,
@@ -1029,9 +1034,9 @@ def _composite_aggregates_rows(
             else:
                 prewhere_flags += ["lower(custom_fields['edge']) IN ('1', 'true')", score_present]
                 edge_expr = "(lower(custom_fields['edge']) IN ('1', 'true')) AS _edge"
-                l2_expr = "if(_has_score, toFloat64OrNull(nullIf(custom_fields['edge_score_l2'], '')), CAST(NULL, 'Nullable(Float64)')) AS _l2"
-                rtt_expr = "if(_is_edge, toInt64OrNull(nullIf(custom_fields['edge_score_rtt_us'], '')), CAST(NULL, 'Nullable(Int64)')) AS _rtt"
-                exec_expr = "if(_is_edge, toInt64OrNull(nullIf(custom_fields['edge_score_exec_us'], '')), CAST(NULL, 'Nullable(Int64)')) AS _exec"
+                l2_expr = "if(_has_score, toFloat64OrNull(custom_fields['edge_score_l2']), CAST(NULL, 'Nullable(Float64)')) AS _l2"
+                rtt_expr = "if(_is_edge, toInt64OrNull(custom_fields['edge_score_rtt_us']), CAST(NULL, 'Nullable(Int64)')) AS _rtt"
+                exec_expr = "if(_is_edge, toInt64OrNull(custom_fields['edge_score_exec_us']), CAST(NULL, 'Nullable(Int64)')) AS _exec"
             inner_with += [
                 edge_expr,
                 "(_edge OR _has_score) AS _is_edge",
@@ -1093,8 +1098,7 @@ def _composite_aggregates_rows(
                 "countIf(_has_score) AS scored_rows",
                 "uniqExactIf(edge_sid, _has_score AND edge_sid != '') AS distinct_sids",
                 "avgIf(edge_score, _has_score) AS avg_score",
-                "quantileIf(0.5)(edge_score, _has_score) AS p50_score",
-                "quantileIf(0.95)(edge_score, _has_score) AS p95_score",
+                "quantilesIf(0.5, 0.95)(edge_score, _has_score) AS _score_q",
                 "maxIf(edge_score, _has_score) AS max_score",
                 "countIf(_has_score AND _is_unavail) AS scorer_errors",
                 "countIf(_has_score AND _l2 IS NOT NULL) AS l2_evaluated",
@@ -1102,17 +1106,13 @@ def _composite_aggregates_rows(
             ]
             if has_rtt:
                 select_parts += [
-                    "CAST(quantileIf(0.5)(_rtt, _rtt IS NOT NULL AND _is_edge) AS Nullable(Int64)) AS rtt_p50_us",
-                    "CAST(quantileIf(0.95)(_rtt, _rtt IS NOT NULL AND _is_edge) AS Nullable(Int64)) AS rtt_p95_us",
-                    "CAST(quantileIf(0.99)(_rtt, _rtt IS NOT NULL AND _is_edge) AS Nullable(Int64)) AS rtt_p99_us",
+                    "quantilesIf(0.5, 0.95, 0.99)(_rtt, _rtt IS NOT NULL AND _is_edge) AS _rtt_q",
                     "maxIf(_rtt, _rtt IS NOT NULL AND _is_edge) AS rtt_max_us",
                 ]
             if has_exec:
                 select_parts += [
-                    "CAST(quantileIf(0.5)(_exec, _has_score AND _exec IS NOT NULL) AS Nullable(Int64)) AS exec_p50_us",
-                    "CAST(quantileIf(0.95)(_exec, _has_score AND _exec IS NOT NULL) AS Nullable(Int64)) AS exec_p95_us",
-                    "CAST(quantileIf(0.5)(_exec, _exec IS NOT NULL AND _is_edge) AS Nullable(Int64)) AS lat_exec_p50_us",
-                    "CAST(quantileIf(0.95)(_exec, _exec IS NOT NULL AND _is_edge) AS Nullable(Int64)) AS lat_exec_p95_us",
+                    "quantilesIf(0.5, 0.95)(_exec, _has_score AND _exec IS NOT NULL) AS _exec_q",
+                    "quantilesIf(0.5, 0.95)(_exec, _exec IS NOT NULL AND _is_edge) AS _lat_exec_q",
                 ]
             grouping_sets += ["(lat_bucket)", "()"]
         if need_reasons:
@@ -1122,7 +1122,7 @@ def _composite_aggregates_rows(
 
         dedup_prewhere = list(dict.fromkeys(prewhere_flags))
         dedup_outer = list(dict.fromkeys(outer_where))
-        sql = f"""/* scoring:composite */
+        grouped_sql = f"""
             SELECT {", ".join(select_parts)}
             FROM (
                 WITH {", ".join(inner_with)}
@@ -1133,6 +1133,49 @@ def _composite_aggregates_rows(
             WHERE {" OR ".join(dedup_outer)}
             GROUP BY GROUPING SETS ({", ".join(grouping_sets)})
         """
+        if need_lat_health:
+            outer_select: list[str] = ["g_dist", "g_comp", "g_lat"]
+            if need_dist or need_comp:
+                outer_select.append("hour")
+            outer_select.append("lat_bucket")
+            if need_dist:
+                outer_select += ["bucket", "dist_count"]
+            if need_comp:
+                outer_select += ["compliance", "comp_count"]
+            outer_select += [
+                "scored_count",
+                "fail_open_count",
+                "total_count",
+                "total_edge_rows",
+                "scored_rows",
+                "distinct_sids",
+                "avg_score",
+                "if(isNaN(_score_q[1]), CAST(NULL, 'Nullable(Float64)'), _score_q[1]) AS p50_score",
+                "if(isNaN(_score_q[2]), CAST(NULL, 'Nullable(Float64)'), _score_q[2]) AS p95_score",
+                "max_score",
+                "scorer_errors",
+                "l2_evaluated",
+                "l2_high_count",
+            ]
+            if has_rtt:
+                outer_select += [
+                    "if(isFinite(_rtt_q[1]), toInt64(_rtt_q[1]), CAST(NULL, 'Nullable(Int64)')) AS rtt_p50_us",
+                    "if(isFinite(_rtt_q[2]), toInt64(_rtt_q[2]), CAST(NULL, 'Nullable(Int64)')) AS rtt_p95_us",
+                    "if(isFinite(_rtt_q[3]), toInt64(_rtt_q[3]), CAST(NULL, 'Nullable(Int64)')) AS rtt_p99_us",
+                    "rtt_max_us",
+                ]
+            if has_exec:
+                outer_select += [
+                    "if(isFinite(_exec_q[1]), toInt64(_exec_q[1]), CAST(NULL, 'Nullable(Int64)')) AS exec_p50_us",
+                    "if(isFinite(_exec_q[2]), toInt64(_exec_q[2]), CAST(NULL, 'Nullable(Int64)')) AS exec_p95_us",
+                    "if(isFinite(_lat_exec_q[1]), toInt64(_lat_exec_q[1]), CAST(NULL, 'Nullable(Int64)')) AS lat_exec_p50_us",
+                    "if(isFinite(_lat_exec_q[2]), toInt64(_lat_exec_q[2]), CAST(NULL, 'Nullable(Int64)')) AS lat_exec_p95_us",
+                ]
+            if need_reasons:
+                outer_select.append("reason_map")
+            sql = f"/* scoring:composite */\nSELECT {', '.join(outer_select)}\nFROM ({grouped_sql})"
+        else:
+            sql = f"/* scoring:composite */{grouped_sql}"
         return query_logs(service_id, sql)
 
     edge_cond = "(edge = 1 OR edge_score IS NOT NULL)"

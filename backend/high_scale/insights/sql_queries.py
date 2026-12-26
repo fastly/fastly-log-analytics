@@ -1269,12 +1269,14 @@ DETECTIONS: dict[str, Detection] = {
         HAVING (g_bot = 0 AND bot_stem != '' AND w_cnt >= 50) OR (g_ref = 0 AND ref_stem != '')),
     with_bots AS (SELECT g_ref, ref_stem, replaceRegexpAll(ref_stem, '[aeiou]', '') AS ref_cons,
             is_w, (NOT is_w) AS is_b, ip_state,
+            row_number() OVER () AS rn,
+            min(g_ref) OVER () AS min_g_ref,
             groupArrayIf((bot_stem, replaceRegexpAll(bot_stem, '[aeiou]', ''), raw_tok, ua_dom, w_cnt, b_cnt, w_b, b_b), g_bot = 0 AND bot_stem != '' AND w_cnt >= 50) OVER () AS bots
         FROM gs),
     expanded AS (SELECT g_ref, ref_stem, ref_cons, is_w, is_b, ip_state,
             b.1 AS bot_stem, b.2 AS bot_cons, b.3 AS raw_tok, b.4 AS ua_dom,
             b.5 AS w_crawls, b.6 AS b_crawls, b.7 AS w_bytes, b.8 AS b_bytes
-        FROM with_bots ARRAY JOIN bots AS b),
+        FROM (SELECT g_ref, ref_stem, ref_cons, is_w, is_b, ip_state, bots FROM with_bots WHERE length(bots) > 0 AND (g_ref = 0 OR (min_g_ref = 1 AND rn = 1))) AS wb ARRAY JOIN bots AS b),
     combined AS (SELECT bot_stem, any(raw_tok) AS raw_tok, any(w_crawls) AS w_crawls, any(b_crawls) AS b_crawls,
             any(w_bytes) AS w_bytes, any(b_bytes) AS b_bytes,
             uniqCombinedMergeIf(ip_state, g_ref = 0 AND ref_stem != '' AND toBool(is_w) AND (bot_stem = ref_stem OR (length(bot_cons) >= 3 AND bot_cons = ref_cons) OR (length(bot_stem) >= 3 AND length(ref_stem) >= 3 AND (position(ref_stem, bot_stem) > 0 OR position(bot_stem, ref_stem) > 0)) OR (ua_dom != '' AND ua_dom = ref_stem))) AS w_referrals,

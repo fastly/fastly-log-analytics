@@ -1118,6 +1118,8 @@ def _build_latency_dim(
         dims.append("reg")
     if "city_latency_regressions" in active:
         city_col = COLUMNS["city"]
+        region_col = COLUMNS["region"]
+        country_col = COLUMNS["country"]
         city_win_from = _window_from(
             filter_clause=filter_clause,
             prewhere_clause=f"{city_col} != '' AND {elapsed_non_empty}",
@@ -1127,12 +1129,16 @@ def _build_latency_dim(
             table=table,
         )
         city_count = f"count(){w_scale}" if w_stride > 1 else "count()"
-        win_cities = f"SELECT {city_col} {city_win_from} GROUP BY {city_col} HAVING {city_count} >= 10"
+        city_tuple = f"({city_col}, {region_col}, {country_col})"
+        win_cities = (
+            f"SELECT {city_col}, {region_col}, {country_col} {city_win_from} "
+            f"GROUP BY {city_col}, {region_col}, {country_col} HAVING {city_count} >= 10"
+        )
         proj.extend(
             [
-                ("city", f"if({city_col} != '' AND {city_col} IN ({win_cities}), {city_col}, '')"),
-                ("region_raw", COLUMNS["region"]),
-                ("country_raw", COLUMNS["country"]),
+                ("city", f"if({city_col} != '' AND {city_tuple} IN ({win_cities}), {city_col}, '')"),
+                ("region_raw", region_col),
+                ("country_raw", country_col),
             ]
         )
         dims.append("city")
@@ -1424,7 +1430,7 @@ def _build_ip_outlier_candidates(
     ip_expr = _column_expr("ip", table)
     ip_not_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
     stride = max(1, row_sample_stride)
-    ip_hash_pre = f"{ip_not_empty} AND cityHash64({ip_expr}) % {stride} = 0" if stride > 1 else ""
+    ip_pre = f"{ip_not_empty} AND cityHash64({ip_expr}) % {stride} = 0" if stride > 1 else ip_not_empty
     non_empty = (
         "(isNotNull(`_cf_req_header_bytes`) OR isNotNull(`_cf_conn_requests`))"
         if is_v2
@@ -1432,14 +1438,15 @@ def _build_ip_outlier_candidates(
     )
     ip_out_win_from = _window_from(
         filter_clause=filter_clause,
-        row_filter=f"{ip_not_empty} AND {non_empty}",
-        prewhere_clause=ip_hash_pre,
+        row_filter=non_empty,
+        prewhere_clause=ip_pre,
         table=table,
     )
+    conn_expr = _column_expr("conn_requests", table)
     return (
         f"/* insight:batch_ip_outlier_candidates */ SELECT {ip_expr} AS k {ip_out_win_from} "
         f"GROUP BY {ip_expr} HAVING countIf({_column_expr('req_header_bytes', table)} > 0) >= 3 "
-        f"OR countIf({_column_expr('conn_requests', table)} > 0) >= 5 "
+        f"OR (countIf({conn_expr} > 0) >= 5 AND max({conn_expr}) >= 50) "
         f"LIMIT {_IP_OUTLIER_CANDIDATE_LIMIT + 1}"
     )
 
@@ -1492,8 +1499,8 @@ def _build_ip_outlier(
     elif prewhere_clause:
         row_filter = non_empty_pred
     else:
-        row_filter = non_empty_pred if ip_hash_pre else f"{ip_not_empty} AND {non_empty_pred}"
-        prewhere_clause = ip_hash_pre
+        row_filter = non_empty_pred
+        prewhere_clause = ip_hash_pre or ip_not_empty
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
     w_stride = _window_sample_stride(window_hours)
@@ -2253,7 +2260,9 @@ def _build_network_asn_candidates(
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     w_count = f"count(){w_scale}"
     asn_str = "ifNull(toString(`_cf_asn`), '')" if is_v2 else "custom_fields['asn']"
+    asn_not_empty = "isNotNull(`_cf_asn`)" if is_v2 else "custom_fields['asn'] != ''"
     metro_col = _column_expr("metro", table)
+    metro_not_empty = "isNotNull(`_cf_metro`)" if is_v2 else f"{metro_col} != ''"
     has_nah = "network_asn_health" in active
     has_amp = "asn_metro_performance" in active
     has_mdd = "metro_delivery_degradation" in active
@@ -2378,9 +2387,17 @@ def _build_network_asn_candidates(
         sets.append("(metro)")
         havings.append("(g_asn = 1 AND g_metro = 0 AND mdd_cnt >= 20)")
 
+    pre_parts: list[str] = []
+    if has_nah or (has_amp and not has_mdd):
+        pre_parts.append(asn_not_empty)
+    if has_mdd:
+        pre_parts.append(metro_not_empty)
+    win_prewhere = " OR ".join(pre_parts)
+
     win_from = _window_from(
         filter_clause=filter_clause,
         row_filter=" OR ".join(row_conds),
+        prewhere_clause=win_prewhere,
         sample_stride=w_stride,
         window_start=window_start,
         window_end=window_end,
@@ -2562,7 +2579,7 @@ def _build_network_asn(
     def _win_asns_sql() -> str:
         asn_win_from = _window_from(
             filter_clause=filter_clause,
-            row_filter=asn_not_empty,
+            prewhere_clause=asn_not_empty,
             sample_stride=w_stride,
             window_start=window_start,
             window_end=window_end,
@@ -2573,7 +2590,7 @@ def _build_network_asn(
     def _win_metros_sql() -> str:
         metro_win_from = _window_from(
             filter_clause=filter_clause,
-            row_filter=metro_not_empty,
+            prewhere_clause=metro_not_empty,
             sample_stride=w_stride,
             window_start=window_start,
             window_end=window_end,

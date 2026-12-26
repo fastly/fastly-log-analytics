@@ -252,6 +252,33 @@ pub trait Runtime: SetupStores {
     fn admin_get_many(&self, keys: &[&str]) -> Vec<Result<Option<crate::admin::Record>, String>> {
         keys.iter().map(|key| self.admin_get(key)).collect()
     }
+    /// Read an outbox key's NDJSON body without wrapping it in a JSON `Value` tree.
+    fn admin_get_raw(&self, key: &str) -> Result<Option<crate::admin::RawRecord>, String> {
+        Ok(self.admin_get(key)?.and_then(|record| {
+            record.value["ndjson"]
+                .as_str()
+                .map(|body| crate::admin::RawRecord {
+                    generation: record.generation,
+                    body: body.to_owned(),
+                })
+        }))
+    }
+    /// Batched variant of [`Self::admin_get_raw`]; results keep request order.
+    fn admin_get_raw_many(
+        &self,
+        keys: &[&str],
+    ) -> Vec<Result<Option<crate::admin::RawRecord>, String>> {
+        keys.iter().map(|key| self.admin_get_raw(key)).collect()
+    }
+    /// Conditional CAS for raw NDJSON outbox values, avoiding JSON string escaping.
+    fn admin_cas_raw(
+        &self,
+        key: &str,
+        generation: Option<&str>,
+        body: &str,
+    ) -> Result<bool, String> {
+        self.admin_cas(key, generation, &json!({ "ndjson": body }))
+    }
     fn admin_get_fresh(
         &self,
         key: &str,
