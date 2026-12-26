@@ -100,7 +100,7 @@ def test_crawler_disparity_drops_empty_grouping_set_scales_baseline_and_uses_sub
         "coalesce(toInt64OrNull(custom_fields['resp_bytes']), toInt64(0)), toInt64(0)) AS bot_resp_bytes" in sql_sampled
     )
     assert (
-        "if(NOT is_bot_ua AND ip != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0)"
+        "if(NOT is_bot_ua AND ip != '' AND ua != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0)"
         in sql_sampled
     )
     assert "site_totals AS (" not in sql_sampled
