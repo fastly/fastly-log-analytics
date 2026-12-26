@@ -182,9 +182,27 @@ def test_security_bot_efficiency_and_proxies_optimize_prewhere_and_string_filter
 
     bot_sql = next(sql for sql, _ in client.calls if "/* hs_security:bot_efficiency */" in sql)
     assert bot_sql.count("FROM request_facts") == 1
-    assert "multiSearchAnyCaseInsensitive(custom_fields['ua']" in bot_sql
-    assert "NOT match(lower(custom_fields['ua'])" not in bot_sql
-    assert "lower(extract(custom_fields['referer']" in bot_sql
+    assert "GROUP BY GROUPING SETS ((ua), (ref_stem))" in bot_sql
+    assert "ARRAY JOIN" not in bot_sql
+    assert "concat(" not in bot_sql
+    assert "grouping(ua) AS g_ua" in bot_sql
+    assert "grouping(ref_stem) AS g_ref" in bot_sql
+    assert "HAVING g_ua = 0 OR (g_ref = 0 AND ref_stem != '')" in bot_sql
+    assert "sumIf(raw_cnt, g_ua = 0) OVER ()" in bot_sql
+    assert "ifNull(sumIf(raw_resp_bytes, g_ua = 0) OVER (), 0)" in bot_sql
+    assert "uniqCombined64If(ip, ref_stem != '') AS ref_ips" in bot_sql
+    assert bot_sql.count("'-user', '-externalfetcher'") == 1
+    assert bot_sql.count("'bot', 'crawler', 'spider'") == 1
+    assert bot_sql.count("extract(ua,") == 1
+    assert bot_sql.count("extract(referer,") == 1
+    assert (
+        "if(has_ip AND ua != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), toUInt8(0)) AS has_ref_ua"
+        in bot_sql
+    )
+    assert "if(has_ip AND (has_ref OR has_ref_ua), if(ua != '', NOT multiSearchAnyCaseInsensitive(ua," in bot_sql
+    assert "if(is_ref_cand AND has_ref_ua, lower(extract(ua," in bot_sql
+    assert "if(ua_stem != '', ua_stem, if(is_ref_cand AND has_ref, lower(extract(referer," in bot_sql
+    assert "NOT match(lower(ua)" not in bot_sql
     assert "FROM request_facts PREWHERE " in bot_sql
     assert "PREWHERE service_id={service_id:String}" in bot_sql
 
@@ -407,11 +425,21 @@ def test_security_bot_efficiency_single_pass_chdb_parity(
                 referer="https://www.ignoredbot2.com/",
                 resp_bytes="400000",
             ),
-            # -user / -externalfetcher prefix extraction and empty-prefix fallback to referer.
-            _insert_row(6, ip="198.51.100.14", ua="ChatGPT-User/1.0", referer="", resp_bytes="300000"),
+            # -user / -externalfetcher prefix extraction (preferred over referer) and empty-prefix fallback to referer.
+            _insert_row(
+                6, ip="198.51.100.14", ua="ChatGPT-User/1.0", referer="https://www.other.com/x", resp_bytes="300000"
+            ),
             _insert_row(7, ip="198.51.100.15", ua="Claude-ExternalFetcher/1.0", referer="-", resp_bytes="250000"),
             _insert_row(
                 8, ip="198.51.100.16", ua="Mozilla/5.0 -user", referer="https://www.fallback.org/p", resp_bytes="200000"
+            ),
+            # Bot UA with -user suffix still excluded from ref, kept in ua and site_*.
+            _insert_row(
+                15,
+                ip="198.51.100.22",
+                ua="MyBot-User/1.0",
+                referer="https://www.ignoredbot3.com/",
+                resp_bytes="120000",
             ),
             # Empty client_ip excluded from ref, kept in ua and site_*.
             _insert_row(9, ip="", ua="Perplexity-User/1.0", referer="https://www.noip.org/p", resp_bytes="150000"),
@@ -572,3 +600,107 @@ def test_security_bot_efficiency_single_pass_chdb_parity(
         site_row = [("site", "", int(ref_ua_row["site_cnt"]), int(ref_ua_row["site_resp_bytes"]))]
         ref_tagged = site_row + [(str(r["kind"]), str(r["key"]), int(r["cnt"]), int(r["resp_bytes"])) for r in ref_rows]
         assert fused_summary == summarize_bot_efficiency_rows(ref_tagged)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_security_bot_efficiency_grouping_sets_low_cardinality_and_empty_ua(
+    monkeypatch: pytest.MonkeyPatch,
+    enable_analyzer: int,
+) -> None:
+    import json
+
+    from backend.core.clickhouse.client import rewrite_materialized_cf_sql
+    from tests.high_scale.test_request_facts_v2_migration import _isolated_chdb
+
+    monkeypatch.setattr(security, "visible_publication_fence_sql", lambda *_a, **_kw: "1=1")
+    monkeypatch.setattr(security, "is_real_clickhouse_client", lambda _c: True)
+
+    start = datetime(2026, 12, 20, 11, 0, tzinfo=UTC)
+    end = datetime(2026, 12, 20, 14, 0, tzinfo=UTC)
+
+    def _render(sql: str, params: dict[str, Any]) -> str:
+        rendered = rewrite_materialized_cf_sql(sql, params, table="request_facts")
+        for k, v in params.items():
+            if isinstance(v, datetime):
+                lit = f"toDateTime64('{v.astimezone(UTC).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+                rendered = rendered.replace(f"{{{k}:DateTime64(3)}}", lit)
+            else:
+                esc = str(v).replace("\\", "\\\\").replace("'", "\\'")
+                rendered = rendered.replace(f"{{{k}:String}}", f"'{esc}'")
+        return rendered
+
+    with _isolated_chdb() as db:
+        db.query(f"SET enable_analyzer = {enable_analyzer}")
+        db.query("DROP TABLE IF EXISTS request_facts")
+        db.query(
+            """
+            CREATE TABLE request_facts (
+                service_id String,
+                event_timestamp DateTime64(3, 'UTC'),
+                client_ip String,
+                `_cf_ua` LowCardinality(String) DEFAULT '',
+                `_cf_referer` LowCardinality(String) DEFAULT '',
+                `_cf_resp_bytes` LowCardinality(String) DEFAULT ''
+            ) ENGINE = MergeTree ORDER BY (service_id, event_timestamp)
+            """
+        )
+
+        class _LcClient(ClickHouseClient):
+            def __init__(self) -> None:
+                self._http = SimpleNamespace(_transport=object())
+                self.last_sql = ""
+
+            def execute(self, query: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                self.last_sql = _render(query, dict(params or {}))
+                raw = db.query(self.last_sql, fmt="JSONEachRow").bytes().decode("utf-8")
+                return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+        client = _LcClient()
+        scope = security._scope(_service(client), SimpleNamespace(filters={}), start.isoformat(), end.isoformat())
+        # Empty table returns no rows.
+        assert security._bot_efficiency(_service(client), scope) == []
+        assert "`_cf_ua` AS ua" in client.last_sql
+        assert "ARRAY JOIN" not in client.last_sql
+
+        # Empty-UA-only + empty-IP rows: site totals include all rows, ref excludes empty IP, ua output omits key=''.
+        db.query(
+            """
+            INSERT INTO request_facts VALUES
+            ('svc-insights-sec', toDateTime64('2026-12-20 12:00:00', 3, 'UTC'), '198.51.100.1', '', 'https://www.openai.com/chat', '900'),
+            ('svc-insights-sec', toDateTime64('2026-12-20 12:01:00', 3, 'UTC'), '', '', 'https://www.openai.com/chat', '100')
+            """
+        )
+        rows = client.execute(client.last_sql.replace("/* hs_security:bot_efficiency */ ", ""))
+        assert [
+            (r["kind"], r["key"], int(r["cnt"]), int(r["resp_bytes"]), int(r["site_cnt"]), int(r["site_resp_bytes"]))
+            for r in rows
+        ] == [("ref", "openai", 1, 0, 0, 0)]
+        # Verify ua stays LowCardinality(String) inside the GROUPING SETS query.
+        type_raw = (
+            db.query(
+                "SELECT toTypeName(ua) AS t FROM ("
+                "SELECT grouping(ua) AS g_ua, ua, ref_stem "
+                "FROM (SELECT `_cf_ua` AS ua, `_cf_referer` AS ref_stem FROM request_facts) "
+                "GROUP BY GROUPING SETS ((ua), (ref_stem))"
+                ") LIMIT 1",
+                fmt="JSONEachRow",
+            )
+            .bytes()
+            .decode("utf-8")
+        )
+        assert json.loads(type_raw)["t"] == "LowCardinality(String)"
+
+        # Add a bot UA row: site_resp_bytes must include the empty-UA rows (900 + 100 + 500 = 1500).
+        db.query(
+            """
+            INSERT INTO request_facts VALUES
+            ('svc-insights-sec', toDateTime64('2026-12-20 12:02:00', 3, 'UTC'), '198.51.100.2', 'GPTBot/1.0', 'https://www.openai.com/x', '500')
+            """
+        )
+        summary = security._bot_efficiency(_service(client), scope)
+        assert len(summary) == 1
+        assert summary[0]["request_count"] == 1
+        assert summary[0]["resp_bytes"] == 500
+        assert summary[0]["bandwidth_pct"] == round(500 * 100.0 / 1500, 2)
+        assert summary[0]["referrals"] == 1
