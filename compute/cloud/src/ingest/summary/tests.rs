@@ -1524,4 +1524,462 @@ mod accessor_tests {
             ])
         );
     }
+
+    #[test]
+    fn filtered_net_roundtrips_all_fields_keys_and_column_semantics() {
+        use super::super::schema::{
+            filtered_net_cap, filtered_net_series_cap, schema, FILTERED_NET_FIELDS,
+            FILTERED_NET_GROUP_FIELDS, FILTERED_NET_SERIES_FIELDS, FILTERED_NET_STATUS_K,
+            SERIES_STEP_MS,
+        };
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(schema().fields().len(), 111);
+        assert_eq!(FILTERED_NET_FIELDS, ["status"]);
+        assert_eq!(FILTERED_NET_STATUS_K, 16);
+        assert_eq!(FILTERED_NET_GROUP_FIELDS.len(), 10);
+        assert_eq!(FILTERED_NET_SERIES_FIELDS.len(), 4);
+        for f in [
+            "status:country",
+            "status:asn",
+            "status:pop",
+            "status:q_region",
+            "status:q_asn",
+        ] {
+            assert_eq!(filtered_net_cap(f), 1600, "{f}");
+        }
+        assert_eq!(filtered_net_cap("status:proto"), 128);
+        assert_eq!(filtered_net_cap("status:t_proto"), 128);
+        assert_eq!(filtered_net_cap("status:t_connection"), 48);
+        assert_eq!(filtered_net_cap("status:q_overall"), 16);
+        assert_eq!(filtered_net_cap("status:t_overall"), 16);
+        assert_eq!(filtered_net_series_cap("status:overall"), 16);
+        assert_eq!(filtered_net_series_cap("status:asn"), 300);
+        assert_eq!(filtered_net_series_cap("status:city"), 400);
+        assert_eq!(filtered_net_series_cap("status:metro_city"), 400);
+
+        let slot = crate::catalog::data()["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|field| field["id"] == "retrans")
+            .unwrap()["wire_slot"]
+            .as_u64()
+            .unwrap() as usize;
+        let mut bits = [0u8; 32];
+        bits[slot / 8] |= 1 << (slot % 8);
+        let retrans_marker = format!("{}:", hex::encode(bits));
+
+        let start = 1_800_000_000i64;
+        let step0 = (start * 1000).div_euclid(SERIES_STEP_MS) * SERIES_STEP_MS;
+        let step1 = step0 + SERIES_STEP_MS;
+
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![
+                        step0 + 1_000,
+                        step0 + 2_000,
+                        step1 + 1_000,
+                    ])
+                    .with_timezone("UTC"),
+                ),
+            ),
+            (
+                "status",
+                Arc::new(Int64Array::from(vec![Some(200), Some(200), Some(404)])),
+            ),
+            (
+                "cache",
+                Arc::new(StringArray::from(vec![
+                    Some("HIT"),
+                    Some("MISS"),
+                    Some("MISS"),
+                ])),
+            ),
+            (
+                "country",
+                Arc::new(StringArray::from(vec![Some("US"), None, Some("DE")])),
+            ),
+            (
+                "region",
+                Arc::new(StringArray::from(vec![Some("CA"), None, Some("BE")])),
+            ),
+            (
+                "city",
+                Arc::new(StringArray::from(vec![
+                    Some("San Jose"),
+                    Some("London"),
+                    Some("Berlin"),
+                ])),
+            ),
+            (
+                "metro",
+                Arc::new(Int64Array::from(vec![Some(807), None, Some(0)])),
+            ),
+            (
+                "lat",
+                Arc::new(Float64Array::from(vec![Some(37.3), Some(51.5), Some(52.5)])),
+            ),
+            (
+                "lon",
+                Arc::new(Float64Array::from(vec![
+                    Some(-121.9),
+                    Some(-0.1),
+                    Some(13.4),
+                ])),
+            ),
+            (
+                "asn",
+                Arc::new(Int64Array::from(vec![
+                    Some(13335),
+                    Some(13335),
+                    Some(64512),
+                ])),
+            ),
+            (
+                "as_name",
+                Arc::new(StringArray::from(vec![
+                    Some("Cloudflare"),
+                    Some("BetaNet"),
+                    Some("PeerNet"),
+                ])),
+            ),
+            (
+                "pop",
+                Arc::new(StringArray::from(vec![Some("SJC"), Some(""), Some("FRA")])),
+            ),
+            (
+                "proto",
+                Arc::new(StringArray::from(vec![
+                    Some("HTTP/2"),
+                    Some("HTTP/3"),
+                    Some("HTTP/2"),
+                ])),
+            ),
+            (
+                "transport",
+                Arc::new(StringArray::from(vec![
+                    Some("tcp"),
+                    Some("quic"),
+                    Some("tcp"),
+                ])),
+            ),
+            (
+                "retrans",
+                Arc::new(Int64Array::from(vec![Some(2), Some(0), None])),
+            ),
+            (
+                "_fla_source_fields_v1",
+                Arc::new(StringArray::from(vec![
+                    Some(retrans_marker.as_str()),
+                    Some(retrans_marker.as_str()),
+                    Some(retrans_marker.as_str()),
+                ])),
+            ),
+            (
+                "tcp_rtt",
+                Arc::new(Int64Array::from(vec![
+                    Some(10_000),
+                    Some(20_000),
+                    Some(30_000),
+                ])),
+            ),
+            (
+                "ttfb",
+                Arc::new(Float64Array::from(vec![
+                    Some(0.015),
+                    Some(0.025),
+                    Some(0.04),
+                ])),
+            ),
+            (
+                "client_ploss",
+                Arc::new(Float64Array::from(vec![Some(0.02), None, Some(0.05)])),
+            ),
+            (
+                "client_tcpi_rttvar",
+                Arc::new(Float64Array::from(vec![Some(500.0), Some(700.0), None])),
+            ),
+            (
+                "client_cwnd",
+                Arc::new(Float64Array::from(vec![Some(10.0), Some(20.0), Some(30.0)])),
+            ),
+            (
+                "delivery_rate",
+                Arc::new(Float64Array::from(vec![
+                    Some(1000.0),
+                    Some(2000.0),
+                    Some(3000.0),
+                ])),
+            ),
+            (
+                "resp_bytes",
+                Arc::new(Int64Array::from(vec![Some(1000), Some(2000), Some(500)])),
+            ),
+            (
+                "elapsed",
+                Arc::new(Int64Array::from(vec![Some(1000), Some(2000), Some(1000)])),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        type NetKey = (String, String, i64, String);
+        #[derive(Debug, PartialEq)]
+        struct NetRow {
+            requests: i64,
+            count: Option<i64>,
+            retrans: Option<i64>,
+            hits: Option<i64>,
+            misses: Option<i64>,
+            bytes: Option<i64>,
+            label: Option<String>,
+            has_rtt_hist: bool,
+            has_ttfb_hist: bool,
+        }
+        let mut net_rows: BTreeMap<NetKey, NetRow> = BTreeMap::new();
+        let mut totals: BTreeMap<(String, String), (i64, bool)> = BTreeMap::new();
+
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let bucket = col::<TimestampMillisecondArray>(&b, "bucket").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let v2 = col::<Int64Array>(&b, "cache_state_v2_requests").unwrap();
+            let count = col::<Int64Array>(&b, "count").unwrap();
+            let retrans = col::<Int64Array>(&b, "retrans_count").unwrap();
+            let hits = col::<Int64Array>(&b, "cache_hits").unwrap();
+            let misses = col::<Int64Array>(&b, "miss_requests").unwrap();
+            let bytes = col::<Int64Array>(&b, "resp_bytes_sum").unwrap();
+            let label = col::<StringArray>(&b, "label").unwrap();
+            let rtt_hist = col::<arrow_array::BinaryArray>(&b, "rtt_hist").unwrap();
+            let ttfb_hist = col::<arrow_array::BinaryArray>(&b, "ttfb_hist").unwrap();
+            let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
+            for r in 0..b.num_rows() {
+                match bundle.value(r) {
+                    "dim_totals"
+                        if matches!(value.value(r), "filtered_net" | "filtered_net_series") =>
+                    {
+                        totals.insert(
+                            (value.value(r).to_owned(), field.value(r).to_owned()),
+                            (reqs.value(r), trunc.is_valid(r) && trunc.value(r)),
+                        );
+                    }
+                    bname @ ("filtered_net" | "filtered_net_series") => {
+                        assert_eq!(v2.value(r), reqs.value(r), "{bname} {}", field.value(r));
+                        if !(bname == "filtered_net" && field.value(r) == "status:pop") {
+                            assert!(
+                                !ttfb_hist.is_valid(r),
+                                "ttfb_hist must only be set on filtered_net/status:pop, got {bname}/{}",
+                                field.value(r)
+                            );
+                        }
+                        net_rows.insert(
+                            (
+                                bname.to_owned(),
+                                field.value(r).to_owned(),
+                                bucket.value(r),
+                                value.value(r).to_owned(),
+                            ),
+                            NetRow {
+                                requests: reqs.value(r),
+                                count: count.is_valid(r).then(|| count.value(r)),
+                                retrans: retrans.is_valid(r).then(|| retrans.value(r)),
+                                hits: hits.is_valid(r).then(|| hits.value(r)),
+                                misses: misses.is_valid(r).then(|| misses.value(r)),
+                                bytes: bytes.is_valid(r).then(|| bytes.value(r)),
+                                label: label.is_valid(r).then(|| label.value(r).to_owned()),
+                                has_rtt_hist: rtt_hist.is_valid(r),
+                                has_ttfb_hist: ttfb_hist.is_valid(r),
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let win_ms = start * 1000;
+        for f in FILTERED_NET_GROUP_FIELDS {
+            assert_eq!(
+                totals.get(&("filtered_net".into(), f.into())).map(|t| t.1),
+                Some(false),
+                "missing/truncated filtered_net/{f}"
+            );
+        }
+        for f in FILTERED_NET_SERIES_FIELDS {
+            assert_eq!(
+                totals
+                    .get(&("filtered_net_series".into(), f.into()))
+                    .map(|t| t.1),
+                Some(false),
+                "missing/truncated filtered_net_series/{f}"
+            );
+        }
+
+        let get_net = |field: &str, key: &str| {
+            net_rows
+                .get(&("filtered_net".into(), field.into(), win_ms, key.into()))
+                .unwrap_or_else(|| panic!("missing filtered_net/{field}/{key}"))
+        };
+        let us = get_net("status:country", r#"["200","US"]"#);
+        assert_eq!(
+            (us.requests, us.hits, us.misses, us.bytes),
+            (1, Some(1), Some(0), Some(1000))
+        );
+        assert!(us.has_rtt_hist && !us.has_ttfb_hist);
+        assert_eq!(
+            get_net("status:country", r#"["200","Unknown"]"#).requests,
+            1
+        );
+
+        let asn = get_net("status:asn", r#"["200","13335"]"#);
+        assert_eq!(asn.requests, 2);
+        assert_eq!(asn.label.as_deref(), Some("BetaNet"));
+        assert!(!asn.has_ttfb_hist);
+
+        let pop = get_net("status:pop", r#"["200","SJC"]"#);
+        assert_eq!(pop.requests, 1);
+        assert!(pop.has_rtt_hist && pop.has_ttfb_hist);
+        assert!(!net_rows.contains_key(&(
+            "filtered_net".into(),
+            "status:pop".into(),
+            win_ms,
+            r#"["200",""]"#.into()
+        )));
+
+        assert_eq!(get_net("status:proto", r#"["200","HTTP/2"]"#).requests, 1);
+        assert_eq!(get_net("status:proto", r#"["200","HTTP/3"]"#).requests, 1);
+        assert_eq!(get_net("status:q_overall", r#"["200",""]"#).requests, 2);
+        assert_eq!(
+            get_net("status:q_region", r#"["200","US","CA"]"#).requests,
+            1
+        );
+
+        let q_asn = get_net("status:q_asn", r#"["200","13335"]"#);
+        assert_eq!(q_asn.requests, 2);
+        assert_eq!(q_asn.label.as_deref(), Some("BetaNet"));
+
+        assert_eq!(get_net("status:t_overall", r#"["200",""]"#).requests, 2);
+        assert_eq!(get_net("status:t_proto", r#"["200","HTTP/2"]"#).requests, 1);
+        let tcp = get_net("status:t_connection", r#"["200","tcp"]"#);
+        assert_eq!(
+            (tcp.requests, tcp.count, tcp.retrans),
+            (1, Some(1), Some(1))
+        );
+        let quic = get_net("status:t_connection", r#"["200","quic"]"#);
+        assert_eq!(
+            (quic.requests, quic.count, quic.retrans),
+            (1, Some(0), Some(0))
+        );
+        let tcp_404 = get_net("status:t_connection", r#"["404","tcp"]"#);
+        assert_eq!(
+            (tcp_404.requests, tcp_404.count, tcp_404.retrans),
+            (1, Some(0), Some(0))
+        );
+
+        let get_series = |field: &str, bkt: i64, key: &str| {
+            net_rows
+                .get(&("filtered_net_series".into(), field.into(), bkt, key.into()))
+                .unwrap_or_else(|| panic!("missing filtered_net_series/{field}/{key}"))
+        };
+        assert_eq!(
+            get_series("status:overall", step0, r#"["200",""]"#).requests,
+            2
+        );
+        assert_eq!(
+            get_series("status:overall", step1, r#"["404",""]"#).requests,
+            1
+        );
+        assert_eq!(
+            get_series("status:asn", step0, r#"["200","13335"]"#)
+                .label
+                .as_deref(),
+            Some("BetaNet")
+        );
+        let san_jose = get_series("status:city", step0, r#"["200","US","San Jose"]"#);
+        assert_eq!(san_jose.label.as_deref(), Some("807"));
+        let london = get_series("status:city", step0, r#"["200",null,"London"]"#);
+        assert_eq!(london.label, None);
+        assert_eq!(
+            get_series("status:metro_city", step0, r#"["200","US","San Jose"]"#).requests,
+            1
+        );
+        assert!(!net_rows.contains_key(&(
+            "filtered_net_series".into(),
+            "status:metro_city".into(),
+            step0,
+            r#"["200",null,"London"]"#.into()
+        )));
+        assert!(!net_rows.contains_key(&(
+            "filtered_net_series".into(),
+            "status:metro_city".into(),
+            step1,
+            r#"["404","DE","Berlin"]"#.into()
+        )));
+    }
+
+    #[test]
+    fn filtered_net_caps_statuses_at_k_and_marks_truncated() {
+        use super::super::schema::FILTERED_NET_STATUS_K;
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let mut ts = Vec::new();
+        let mut statuses = Vec::new();
+        let mut countries = Vec::new();
+        for s in 0..(FILTERED_NET_STATUS_K as i64 + 1) {
+            ts.push(t0 + s * 1_000);
+            statuses.push(200 + s);
+            countries.push("US");
+        }
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")),
+            ),
+            ("status", Arc::new(Int64Array::from(statuses))),
+            ("country", Arc::new(StringArray::from(countries))),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut count = 0usize;
+        let mut total = None;
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
+            for r in 0..b.num_rows() {
+                if bundle.value(r) == "filtered_net" && field.value(r) == "status:country" {
+                    count += 1;
+                } else if bundle.value(r) == "dim_totals"
+                    && value.value(r) == "filtered_net"
+                    && field.value(r) == "status:country"
+                {
+                    total = Some((reqs.value(r), trunc.is_valid(r) && trunc.value(r)));
+                }
+            }
+        }
+        assert_eq!(count, FILTERED_NET_STATUS_K);
+        assert_eq!(total, Some((FILTERED_NET_STATUS_K as i64 + 1, true)));
+    }
 }

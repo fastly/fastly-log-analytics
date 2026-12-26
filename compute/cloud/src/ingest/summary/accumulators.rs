@@ -1667,6 +1667,305 @@ impl ValueAgg {
 }
 
 #[derive(Default)]
+pub(super) struct FilteredNetAgg<'a> {
+    pub(super) requests: i64,
+    pub(super) count: i64,
+    pub(super) s5: i64,
+    pub(super) hits: i64,
+    pub(super) misses: i64,
+    pub(super) bytes: i64,
+    pub(super) rtt: (i64, i64),
+    pub(super) ploss: (f64, i64),
+    pub(super) cwnd: (f64, i64),
+    pub(super) rttvar: (f64, i64),
+    pub(super) retrans: i64,
+    pub(super) delivery: (f64, i64),
+    pub(super) throughput: (f64, i64),
+    pub(super) label: Option<&'a str>,
+    pub(super) rtt_hist: Hist,
+    pub(super) ttfb_hist: Hist,
+}
+
+impl<'a> FilteredNetAgg<'a> {
+    pub(super) fn add_dim(&mut self, n: &Net<'a>, with_label: bool, with_ttfb: bool) {
+        self.requests += 1;
+        self.s5 += i64::from(n.s5);
+        self.hits += i64::from(n.cache.is_hit());
+        self.misses += i64::from(n.cache.outcome == Outcome::Miss);
+        self.bytes += n.bytes;
+        if let Some(r) = n.rtt {
+            self.rtt.0 += r;
+            self.rtt.1 += 1;
+        }
+        if let Some(p) = n.ploss {
+            self.ploss.0 += p;
+            self.ploss.1 += 1;
+        }
+        if let Some(c) = n.cwnd {
+            self.cwnd.0 += c;
+            self.cwnd.1 += 1;
+        }
+        if let Some(v) = n.rttvar {
+            self.rttvar.0 += v;
+            self.rttvar.1 += 1;
+        }
+        self.retrans += i64::from(n.retrans);
+        if with_label {
+            self.label = min_opt(self.label, n.as_name);
+        }
+        if let Some((v, slot)) = n.lat[2] {
+            self.rtt_hist.add_slot(v, slot);
+        }
+        if with_ttfb {
+            if let Some((v, slot)) = n.lat[0] {
+                self.ttfb_hist.add_slot(v, slot);
+            }
+        }
+    }
+
+    pub(super) fn add_q_overall(&mut self, tp_elapsed: Option<f64>, body: Option<f64>) {
+        self.requests += 1;
+        if let Some(e) = tp_elapsed.filter(|e| *e > 0.0) {
+            self.throughput.0 += body.unwrap_or(0.0) * 8.0 / e;
+            self.throughput.1 += 1;
+        }
+    }
+
+    pub(super) fn add_q_region(&mut self, rtt: Option<i64>) {
+        self.requests += 1;
+        if let Some(r) = rtt {
+            self.rtt.0 += r;
+            self.rtt.1 += 1;
+        }
+    }
+
+    pub(super) fn add_q_asn(
+        &mut self,
+        client_ploss: Option<f64>,
+        client_rttvar: Option<f64>,
+        as_name: Option<&'a str>,
+    ) {
+        self.requests += 1;
+        if let Some(p) = client_ploss {
+            self.ploss.0 += p;
+            self.ploss.1 += 1;
+        }
+        if let Some(v) = client_rttvar {
+            self.rttvar.0 += v;
+            self.rttvar.1 += 1;
+        }
+        self.label = min_opt(self.label, as_name);
+    }
+
+    pub(super) fn add_transport(
+        &mut self,
+        bytes: i64,
+        rtt: Option<(i64, i16)>,
+        ploss: Option<f64>,
+        rate: Option<f64>,
+        retrans: Option<f64>,
+    ) {
+        self.requests += 1;
+        self.bytes += bytes;
+        if let Some((v, slot)) = rtt {
+            self.rtt_hist.add_slot(v, slot);
+        }
+        if let Some(p) = ploss {
+            self.ploss.0 += p;
+            self.ploss.1 += 1;
+        }
+        if let Some(r) = rate {
+            self.delivery.0 += r;
+            self.delivery.1 += 1;
+        }
+        self.retrans += i64::from(retrans.is_some_and(|v| v > 0.0));
+        self.count += i64::from(retrans.is_some());
+    }
+
+    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
+        let mut row = vec![
+            (C::Bundle, V::S("filtered_net")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.requests)),
+            (C::CacheStateV2Requests, V::I(self.requests)),
+        ];
+        match field {
+            "status:country" | "status:asn" | "status:pop" | "status:proto" => {
+                let rtt_blob = self.rtt_hist.to_bytes();
+                let ttfb_blob = (field == "status:pop")
+                    .then(|| self.ttfb_hist.to_bytes())
+                    .flatten();
+                row.extend([
+                    (C::Status5xx, V::I(self.s5)),
+                    (C::CacheHits, V::I(self.hits)),
+                    (C::MissRequests, V::I(self.misses)),
+                    (C::RespBytesSum, V::I(self.bytes)),
+                    (C::RttSum, V::I(self.rtt.0)),
+                    (C::RttCount, V::I(self.rtt.1)),
+                    (C::PlossSum, V::F(self.ploss.0)),
+                    (C::PlossCount, V::I(self.ploss.1)),
+                    (C::CwndSum, V::F(self.cwnd.0)),
+                    (C::CwndCount, V::I(self.cwnd.1)),
+                    (C::RttvarSum, V::F(self.rttvar.0)),
+                    (C::RttvarCount, V::I(self.rttvar.1)),
+                    (C::RetransCount, V::I(self.retrans)),
+                ]);
+                if field == "status:asn" {
+                    row.push((C::Label, opt_s(self.label)));
+                }
+                if let Some(b) = rtt_blob.as_deref() {
+                    row.push((C::RttHist, V::Bin(b)));
+                }
+                if let Some(b) = ttfb_blob.as_deref() {
+                    row.push((C::TtfbHist, V::Bin(b)));
+                }
+                out.push(&row);
+                return;
+            }
+            "status:q_overall" => {
+                row.extend([
+                    (C::ThroughputSum, V::F(self.throughput.0)),
+                    (C::ThroughputCount, V::I(self.throughput.1)),
+                ]);
+            }
+            "status:q_region" => {
+                row.extend([
+                    (C::RttSum, V::I(self.rtt.0)),
+                    (C::RttCount, V::I(self.rtt.1)),
+                ]);
+            }
+            "status:q_asn" => {
+                row.extend([
+                    (C::RttvarSum, V::F(self.rttvar.0)),
+                    (C::RttvarCount, V::I(self.rttvar.1)),
+                    (C::PlossSum, V::F(self.ploss.0)),
+                    (C::PlossCount, V::I(self.ploss.1)),
+                    (C::Label, opt_s(self.label)),
+                ]);
+            }
+            "status:t_overall" | "status:t_proto" => {
+                let rtt_blob = self.rtt_hist.to_bytes();
+                row.extend([
+                    (C::RespBytesSum, V::I(self.bytes)),
+                    (C::PlossSum, V::F(self.ploss.0)),
+                    (C::PlossCount, V::I(self.ploss.1)),
+                    (C::DeliveryRateSum, V::F(self.delivery.0)),
+                    (C::DeliveryRateCount, V::I(self.delivery.1)),
+                    (C::RetransCount, V::I(self.retrans)),
+                    (C::Count, V::I(self.count)),
+                ]);
+                if let Some(b) = rtt_blob.as_deref() {
+                    row.push((C::RttHist, V::Bin(b)));
+                }
+                out.push(&row);
+                return;
+            }
+            "status:t_connection" => {
+                row.extend([
+                    (C::RetransCount, V::I(self.retrans)),
+                    (C::Count, V::I(self.count)),
+                ]);
+            }
+            _ => {}
+        }
+        out.push(&row);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FilteredNetSeriesAgg<'a> {
+    pub(super) requests: i64,
+    pub(super) s5: i64,
+    pub(super) rtt: (i64, i64),
+    pub(super) ploss: (f64, i64),
+    pub(super) geo: Option<(f64, f64, i64)>,
+    pub(super) label: Option<&'a str>,
+    pub(super) metro: Option<i64>,
+    pub(super) rtt_hist: Hist,
+}
+
+impl<'a> FilteredNetSeriesAgg<'a> {
+    pub(super) fn add_series(&mut self, n: &Net<'a>, with_label: bool) {
+        self.requests += 1;
+        self.s5 += i64::from(n.s5);
+        if let Some(r) = n.rtt {
+            self.rtt.0 += r;
+            self.rtt.1 += 1;
+        }
+        if let Some(p) = n.ploss {
+            self.ploss.0 += p;
+            self.ploss.1 += 1;
+        }
+        if with_label {
+            self.label = min_opt(self.label, n.as_name);
+        }
+        if let Some((v, slot)) = n.lat[2] {
+            self.rtt_hist.add_slot(v, slot);
+        }
+    }
+
+    pub(super) fn add_map(&mut self, n: &Net<'a>) {
+        self.requests += 1;
+        self.s5 += i64::from(n.s5);
+        if let Some(r) = n.rtt {
+            self.rtt.0 += r;
+            self.rtt.1 += 1;
+        }
+        if let Some(p) = n.ploss {
+            self.ploss.0 += p;
+            self.ploss.1 += 1;
+        }
+        let g = self.geo.get_or_insert((0.0, 0.0, 0));
+        if let Some((la, lo)) = n.geo {
+            g.0 += la;
+            g.1 += lo;
+            g.2 += 1;
+        }
+        self.metro = min_opt(self.metro, n.metro);
+        if let Some((v, slot)) = n.lat[2] {
+            self.rtt_hist.add_slot(v, slot);
+        }
+    }
+
+    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
+        let rtt_blob = self.rtt_hist.to_bytes();
+        let metro = self.metro.map(|m| m.to_string());
+        let mut row = vec![
+            (C::Bundle, V::S("filtered_net_series")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.requests)),
+            (C::CacheStateV2Requests, V::I(self.requests)),
+            (C::Status5xx, V::I(self.s5)),
+            (C::RttSum, V::I(self.rtt.0)),
+            (C::RttCount, V::I(self.rtt.1)),
+            (C::PlossSum, V::F(self.ploss.0)),
+            (C::PlossCount, V::I(self.ploss.1)),
+        ];
+        match field {
+            "status:asn" => row.push((C::Label, opt_s(self.label))),
+            "status:city" | "status:metro_city" => {
+                let (la, lo, n) = self.geo.unwrap_or((0.0, 0.0, 0));
+                row.extend([
+                    (C::LatSum, V::F(la)),
+                    (C::LonSum, V::F(lo)),
+                    (C::GeoCount, V::I(n)),
+                    (C::Label, opt_s(metro.as_deref())),
+                ]);
+            }
+            _ => {}
+        }
+        if let Some(b) = rtt_blob.as_deref() {
+            row.push((C::RttHist, V::Bin(b)));
+        }
+        out.push(&row);
+    }
+}
+
+#[derive(Default)]
 pub(super) struct InsUrlPcrAgg {
     pub(super) requests: i64,
     pub(super) uncompressed: i64,

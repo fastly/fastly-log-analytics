@@ -375,6 +375,47 @@ const FILTERED_ROLLUPS_COLS: &[(C, Op)] = &[
     (C::OttlbHist, Merge),
 ];
 
+const FILTERED_NET_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::Count, Sum),
+    (C::Status5xx, Sum),
+    (C::CacheHits, Sum),
+    (C::MissRequests, Sum),
+    (C::RespBytesSum, Sum),
+    (C::RttSum, Sum),
+    (C::RttCount, Sum),
+    (C::PlossSum, Sum),
+    (C::PlossCount, Sum),
+    (C::CwndSum, Sum),
+    (C::CwndCount, Sum),
+    (C::RttvarSum, Sum),
+    (C::RttvarCount, Sum),
+    (C::RetransCount, Sum),
+    (C::DeliveryRateSum, Sum),
+    (C::DeliveryRateCount, Sum),
+    (C::ThroughputSum, Sum),
+    (C::ThroughputCount, Sum),
+    (C::Label, Min),
+    (C::RttHist, Merge),
+    (C::TtfbHist, Merge),
+];
+
+const FILTERED_NET_SERIES_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::Status5xx, Sum),
+    (C::RttSum, Sum),
+    (C::RttCount, Sum),
+    (C::PlossSum, Sum),
+    (C::PlossCount, Sum),
+    (C::LatSum, Sum),
+    (C::LonSum, Sum),
+    (C::GeoCount, Sum),
+    (C::Label, Min),
+    (C::RttHist, Merge),
+];
+
 /// A bundle of `(field, value)` rows that sum per value (and, when `timed`, per bucket), cut to
 /// the values with the most requests (`cols[0]`) and counted in `dim_totals`.
 pub(super) struct Group {
@@ -400,7 +441,7 @@ const ORIGIN_SERIES_COLS: &[(C, Op)] = &[
     (C::MissRequests, Sum),
 ];
 
-pub(super) const GROUPS: [Group; 24] = [
+pub(super) const GROUPS: [Group; 26] = [
     Group {
         name: "dims",
         cols: DIM_COLS,
@@ -616,6 +657,20 @@ pub(super) const GROUPS: [Group; 24] = [
         fields: &summary::FILTERED_VALUE_FIELDS,
         gated: &summary::FILTERED_VALUE_FIELDS,
     },
+    Group {
+        name: "filtered_net",
+        cols: FILTERED_NET_COLS,
+        timed: false,
+        fields: &summary::FILTERED_NET_GROUP_FIELDS,
+        gated: &summary::FILTERED_NET_GROUP_FIELDS,
+    },
+    Group {
+        name: "filtered_net_series",
+        cols: FILTERED_NET_SERIES_COLS,
+        timed: true,
+        fields: &summary::FILTERED_NET_SERIES_FIELDS,
+        gated: &summary::FILTERED_NET_SERIES_FIELDS,
+    },
 ];
 
 #[inline]
@@ -645,6 +700,8 @@ pub(super) fn group_index(name: &str) -> Option<usize> {
         "filtered_rollups" => Some(21),
         "ins_source" => Some(22),
         "filtered_value" => Some(23),
+        "filtered_net" => Some(24),
+        "filtered_net_series" => Some(25),
         _ => None,
     }
 }
@@ -669,6 +726,8 @@ impl Group {
             ("shield_routes", _) => summary::SHIELD_ROUTE_K,
             ("filtered_rollups", field) => summary::filtered_rollup_cap(field),
             ("filtered_value", field) => summary::filtered_value_cap(field),
+            ("filtered_net", field) => summary::filtered_net_cap(field),
+            ("filtered_net_series", field) => summary::filtered_net_series_cap(field),
             _ => summary::DIM_K,
         }
     }
@@ -1803,7 +1862,8 @@ const INSIGHTS_GROUPS: &[&str] = &["crawler_ua", "ins_url", "ins_ip", "ins_lat",
 /// Consumer-grouped row-group sections for the `GROUPS` + `sample` tail of a bundle:
 /// groups read exclusively by one page share a row group to avoid extra 111-column footers,
 /// while distinct consumers (`origin`, `urls`, `value`, `shield_routes`, `filtered_rollups`,
-/// `filtered_value`, `ins_source`, `asset_urls`) stay isolated. Ordered for `OPT3d`: `write()`
+/// `filtered_value`, `filtered_net` + `filtered_net_series`, `ins_source`, `asset_urls`) stay
+/// isolated. Ordered for `OPT3d`: `write()`
 /// splits at index 2 (`value`, `BIN_ASSET_GROUPS`) before `overview`/`FIELD_GROUPS` and at
 /// `len - 1` (`asset_urls`) after `SLICE_GROUPS`/`sessions`.
 const GROUP_SECTIONS: &[&[&str]] = &[
@@ -1820,6 +1880,7 @@ const GROUP_SECTIONS: &[&[&str]] = &[
     INSIGHTS_GROUPS,
     &["filtered_rollups"],
     &["filtered_value"],
+    &["filtered_net", "filtered_net_series"],
     SECURITY_GROUPS,
     &["asset_urls"],
 ];
@@ -3351,6 +3412,32 @@ mod layout_tests {
         fill_group(&mut acc, "shield_routes", "route", 100, 1, base_ms);
         fill_group(&mut acc, "filtered_rollups", "status", 100, 1, base_ms);
         fill_group(&mut acc, "filtered_value", "status:cache", 10, 2, base_ms);
+        fill_group(&mut acc, "filtered_net", "status:country", 20, 1, base_ms);
+        fill_group(&mut acc, "filtered_net", "status:pop", 20, 1, base_ms);
+        fill_group(
+            &mut acc,
+            "filtered_net",
+            "status:t_connection",
+            4,
+            1,
+            base_ms,
+        );
+        fill_group(
+            &mut acc,
+            "filtered_net_series",
+            "status:overall",
+            2,
+            2,
+            base_ms,
+        );
+        fill_group(
+            &mut acc,
+            "filtered_net_series",
+            "status:city",
+            10,
+            2,
+            base_ms,
+        );
 
         let src_idx = group_index("ins_source").unwrap();
         let src_fields = &mut acc.groups[src_idx];
@@ -3466,7 +3553,7 @@ mod layout_tests {
         let meta = ArrowReaderMetadata::load(&pq, Default::default()).unwrap();
         let rgs = parse_layout_rgs(&meta).expect("flp_summary_layout");
         assert_eq!(rgs.len(), meta.metadata().num_row_groups());
-        assert_eq!(rgs.len(), 18);
+        assert_eq!(rgs.len(), 19);
         assert!(
             footer < 256 * 1024,
             "footer {footer} exceeds 256 KiB FOOTER_PROBE_BYTES"
@@ -3492,6 +3579,14 @@ mod layout_tests {
             .find(|names| names.iter().any(|n| n == "proxy"))
             .expect("proxy rg");
         assert!(!proxy_rg.iter().any(|n| n == "sample"));
+        let filtered_net_rg = rgs
+            .iter()
+            .find(|names| names.iter().any(|n| n == "filtered_net"))
+            .expect("filtered_net rg");
+        assert_eq!(
+            filtered_net_rg,
+            &vec!["filtered_net".to_owned(), "filtered_net_series".to_owned()]
+        );
 
         let specs = [
             Spec {
@@ -3893,6 +3988,39 @@ mod layout_tests {
                 ],
                 only: &[],
             },
+            Spec {
+                name: "filtered-net",
+                groups: &["filtered_net", "filtered_net_series", "dim_totals"],
+                columns: &[
+                    "requests",
+                    "cache_state_v2_requests",
+                    "count",
+                    "status_5xx",
+                    "cache_hits",
+                    "miss_requests",
+                    "resp_bytes_sum",
+                    "rtt_sum",
+                    "rtt_count",
+                    "ploss_sum",
+                    "ploss_count",
+                    "cwnd_sum",
+                    "cwnd_count",
+                    "rttvar_sum",
+                    "rttvar_count",
+                    "retrans_count",
+                    "delivery_rate_sum",
+                    "delivery_rate_count",
+                    "throughput_sum",
+                    "throughput_count",
+                    "lat_sum",
+                    "lon_sum",
+                    "geo_count",
+                    "label",
+                    "rtt_hist",
+                    "ttfb_hist",
+                ],
+                only: &[],
+            },
         ];
 
         for spec in &specs {
@@ -3903,7 +4031,8 @@ mod layout_tests {
                 | "/insights"
                 | "shielding-preflight"
                 | "filtered-rollups"
-                | "filtered-value" => {
+                | "filtered-value"
+                | "filtered-net" => {
                     for forbidden in [
                         "origin",
                         "bins",
@@ -3924,6 +4053,8 @@ mod layout_tests {
                         "shield_routes",
                         "filtered_rollups",
                         "filtered_value",
+                        "filtered_net",
+                        "filtered_net_series",
                         "asset_urls",
                     ] {
                         if !spec.groups.contains(&forbidden) {
