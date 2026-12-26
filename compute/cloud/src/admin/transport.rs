@@ -220,6 +220,20 @@ pub fn should_use_alternate_kv_path(coordinated: bool, coord: Option<&KvCoordSta
         && coord.is_some_and(|c| c.dead_generation.is_some() || !c.dead_generations.is_empty())
 }
 
+/// Whether a KV REST `GET` that returned `status` and `api_generation` should probe remaining
+/// encoded path variants to escape a cache node pinned on a known-dead generation.
+pub fn should_retry_kv_rest_on_dead_gen(
+    coordinated: bool,
+    coord: Option<&KvCoordState>,
+    status: u16,
+    api_generation: &str,
+) -> bool {
+    coordinated
+        && status == 200
+        && !api_generation.is_empty()
+        && coord.is_some_and(|c| c.is_dead(api_generation))
+}
+
 /// Picks the fresher of `api` and `local` for a coordinated KV key, falling back to an
 /// authoritative REST CAS commit recorded in `coord` when every read candidate is dead or older,
 /// and rejecting confirmation when every candidate is dead with no live REST commit.
@@ -1288,6 +1302,43 @@ pub fn encode(value: &str) -> String {
 pub fn encode_kv_key(value: &str) -> String {
     percent_encoding::utf8_percent_encode(value, KV_KEY_URI_SET).to_string()
 }
+
+pub fn encode_kv_key_lower(value: &str) -> String {
+    let encoded = encode(value);
+    let bytes = encoded.as_bytes();
+    let mut out = String::with_capacity(encoded.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            out.push('%');
+            out.push((bytes[i + 1] as char).to_ascii_lowercase());
+            out.push((bytes[i + 2] as char).to_ascii_lowercase());
+            i += 3;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+pub fn kv_rest_path_variants(key: &str, start_alternate: bool) -> Vec<(&'static str, String)> {
+    let primary = ("primary", encode_kv_key(key));
+    let alternate = ("alternate", encode(key));
+    let lower = ("lower", encode_kv_key_lower(key));
+    let ordered = if start_alternate {
+        [alternate, primary, lower]
+    } else {
+        [primary, alternate, lower]
+    };
+    let mut variants: Vec<(&'static str, String)> = Vec::with_capacity(3);
+    for (label, encoded) in ordered {
+        if !variants.iter().any(|(_, existing)| existing == &encoded) {
+            variants.push((label, encoded));
+        }
+    }
+    variants
+}
 pub fn list(value: &Value) -> Result<&Vec<Value>, Error> {
     value
         .as_array()
@@ -1797,6 +1848,85 @@ mod tests {
     fn encode_kv_key_preserves_colons_while_escaping_slashes_and_spaces() {
         assert_eq!(super::encode_kv_key("ingest:watermark"), "ingest:watermark");
         assert_eq!(super::encode_kv_key("a/b c%d:e"), "a%2Fb%20c%25d:e");
+    }
+
+    #[test]
+    fn encode_kv_key_lower_uses_lowercase_hex_and_preserves_literal_case() {
+        assert_eq!(
+            super::encode_kv_key_lower("Logs:Cursor/Ab c%D"),
+            "Logs%3aCursor%2fAb%20c%25D"
+        );
+        assert_eq!(
+            super::encode_kv_key_lower("plain-key_1.2~3"),
+            "plain-key_1.2~3"
+        );
+    }
+
+    #[test]
+    fn kv_rest_path_variants_orders_and_deduplicates() {
+        assert_eq!(
+            super::kv_rest_path_variants("logs:cursor:abc", true),
+            vec![
+                ("alternate", "logs%3Acursor%3Aabc".into()),
+                ("primary", "logs:cursor:abc".into()),
+                ("lower", "logs%3acursor%3aabc".into()),
+            ]
+        );
+        assert_eq!(
+            super::kv_rest_path_variants("logs:cursor:abc", false),
+            vec![
+                ("primary", "logs:cursor:abc".into()),
+                ("alternate", "logs%3Acursor%3Aabc".into()),
+                ("lower", "logs%3acursor%3aabc".into()),
+            ]
+        );
+        assert_eq!(
+            super::kv_rest_path_variants("plain-key_1.2~3", true),
+            vec![("alternate", "plain-key_1.2~3".into())]
+        );
+        assert_eq!(
+            super::kv_rest_path_variants("a/b", false),
+            vec![("primary", "a%2Fb".into()), ("lower", "a%2fb".into())]
+        );
+    }
+
+    #[test]
+    fn should_retry_kv_rest_on_dead_gen_matches_only_coordinated_dead_200() {
+        let mut coord = super::KvCoordState::default();
+        coord.record_dead("100", 1_000);
+        assert!(super::should_retry_kv_rest_on_dead_gen(
+            true,
+            Some(&coord),
+            200,
+            "100"
+        ));
+        assert!(!super::should_retry_kv_rest_on_dead_gen(
+            false,
+            Some(&coord),
+            200,
+            "100"
+        ));
+        assert!(!super::should_retry_kv_rest_on_dead_gen(
+            true,
+            Some(&coord),
+            404,
+            "100"
+        ));
+        assert!(!super::should_retry_kv_rest_on_dead_gen(
+            true,
+            Some(&coord),
+            200,
+            "101"
+        ));
+        assert!(!super::should_retry_kv_rest_on_dead_gen(
+            true,
+            Some(&coord),
+            200,
+            ""
+        ));
+        assert!(!super::should_retry_kv_rest_on_dead_gen(
+            true, None, 200, "100"
+        ));
     }
 
     #[test]

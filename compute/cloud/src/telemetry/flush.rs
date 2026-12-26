@@ -319,11 +319,12 @@ fn store_outbox_hint(runtime: &impl Runtime, sid: &str, hint: &OutboxHint, ttl_s
     }
 }
 
-fn parse<T: for<'de> Deserialize<'de> + Default>(record: &Option<Record>) -> T {
-    record
-        .as_ref()
-        .and_then(|record| Deserialize::deserialize(&record.value).ok())
-        .unwrap_or_default()
+fn parse_cursor(record: &Option<Record>) -> Result<Cursor, String> {
+    match record {
+        None => Ok(Cursor::default()),
+        Some(record) => Cursor::deserialize(&record.value)
+            .map_err(|err| format!("cursor_deserialize_failed:{err}")),
+    }
 }
 
 fn to_value<T: Serialize>(value: &T) -> Value {
@@ -1041,7 +1042,9 @@ impl<'a, R: Runtime> Lease<'a, R> {
                 let Ok(Some(record)) = self.runtime.admin_get(&key) else {
                     return;
                 };
-                let cursor: Cursor = parse(&Some(record.clone()));
+                let Ok(cursor) = parse_cursor(&Some(record.clone())) else {
+                    return;
+                };
                 if cursor.lease_owner.as_deref() != Some(self.owner.as_str())
                     || !self.is_unexpired()
                 {
@@ -2064,6 +2067,40 @@ fn mark_stale_deferred(runtime: &impl Runtime, report: &mut FlushReport) {
     );
 }
 
+fn mark_invalid_cursor(
+    runtime: &impl Runtime,
+    sid: &str,
+    record: Option<&Record>,
+    error: &str,
+    report: &mut FlushReport,
+) {
+    report.status = FlushStatus::Deferred;
+    report.busy_reason = Some("invalid_cursor");
+    report.next_due_at = Some(
+        runtime
+            .now()
+            .saturating_add(crate::admin::schedule::BUSY_RETRY_S),
+    );
+    runtime.admin_event(json!({
+        "event": "log_flush.cursor_invalid",
+        "level": "error",
+        "sid": sid,
+        "generation": record.map(|r| r.generation.as_str()),
+        "error": error,
+        "cache_ops": runtime.cache_ops(),
+        "kv_ops": runtime.kv_ops(),
+    }));
+}
+
+enum LoadCursorError {
+    Stale,
+    Invalid {
+        record: Option<Record>,
+        error: String,
+    },
+    Other(String),
+}
+
 fn refresh_cursor_after_conflict(
     runtime: &impl Runtime,
     sid: &str,
@@ -2115,9 +2152,18 @@ pub fn log_flush_reserving(
 
     for attempt in 0..2u8 {
         let now = runtime.now();
-        let load_cursor = || -> Result<(Option<Record>, Cursor), String> {
-            let record = runtime.admin_get(&cursor_key(sid))?;
-            let mut cursor: Cursor = parse(&record);
+        let load_cursor = || -> Result<(Option<Record>, Cursor), LoadCursorError> {
+            let record = runtime.admin_get(&cursor_key(sid)).map_err(|err| {
+                if err == STALE_CONFIRMATION_ERR {
+                    LoadCursorError::Stale
+                } else {
+                    LoadCursorError::Other(err)
+                }
+            })?;
+            let mut cursor = match parse_cursor(&record) {
+                Ok(cursor) => cursor,
+                Err(error) => return Err(LoadCursorError::Invalid { record, error }),
+            };
             if record.is_none() {
                 // A first flush looks back only as far as `read_live` shows unflushed rows without a
                 // cursor, so nothing visible disappears and the budgeted scan can catch up.
@@ -2132,11 +2178,15 @@ pub fn log_flush_reserving(
             Some(loaded) => loaded,
             None => match load_cursor() {
                 Ok(loaded) => loaded,
-                Err(err) if err == STALE_CONFIRMATION_ERR => {
+                Err(LoadCursorError::Stale) => {
                     mark_stale_deferred(runtime, &mut report);
                     return Ok(report);
                 }
-                Err(err) => return Err(err),
+                Err(LoadCursorError::Invalid { record, error }) => {
+                    mark_invalid_cursor(runtime, sid, record.as_ref(), &error, &mut report);
+                    return Ok(report);
+                }
+                Err(LoadCursorError::Other(err)) => return Err(err),
             },
         };
 
@@ -2170,7 +2220,19 @@ pub fn log_flush_reserving(
             if !claimed {
                 match refresh_cursor_after_conflict(runtime, sid, &cursor_record, reserve) {
                     ConflictRefresh::Fresh(fresh) => {
-                        let fresh_cursor: Cursor = parse(&Some(fresh.clone()));
+                        let fresh_cursor = match parse_cursor(&Some(fresh.clone())) {
+                            Ok(cursor) => cursor,
+                            Err(error) => {
+                                mark_invalid_cursor(
+                                    runtime,
+                                    sid,
+                                    Some(&fresh),
+                                    &error,
+                                    &mut report,
+                                );
+                                return Ok(report);
+                            }
+                        };
                         if fresh_cursor.is_lease_held(runtime.now()) {
                             mark_busy(runtime, &mut report, "lease_held");
                             return Ok(report);
@@ -2326,11 +2388,15 @@ pub fn log_flush_reserving(
             report.status = FlushStatus::NotDue;
             (cursor_record, cursor) = match load_cursor() {
                 Ok(loaded) => loaded,
-                Err(err) if err == STALE_CONFIRMATION_ERR => {
+                Err(LoadCursorError::Stale) => {
                     mark_stale_deferred(runtime, &mut report);
                     return Ok(report);
                 }
-                Err(err) => return Err(err),
+                Err(LoadCursorError::Invalid { record, error }) => {
+                    mark_invalid_cursor(runtime, sid, record.as_ref(), &error, &mut report);
+                    return Ok(report);
+                }
+                Err(LoadCursorError::Other(err)) => return Err(err),
             };
         }
 
@@ -2340,7 +2406,13 @@ pub fn log_flush_reserving(
         }
 
         let old_cache_min = cursor.cache_min;
-        let stored: Cursor = parse(&cursor_record);
+        let stored = match parse_cursor(&cursor_record) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                mark_invalid_cursor(runtime, sid, cursor_record.as_ref(), &error, &mut report);
+                return Ok(report);
+            }
+        };
         let generation = cursor_record
             .as_ref()
             .map(|record| record.generation.clone());
@@ -2568,7 +2640,19 @@ pub fn log_flush_reserving(
         if !claimed {
             match refresh_cursor_after_conflict(runtime, sid, &cursor_record, reserve) {
                 ConflictRefresh::Fresh(fresh_record) => {
-                    let fresh_cursor: Cursor = parse(&Some(fresh_record.clone()));
+                    let fresh_cursor = match parse_cursor(&Some(fresh_record.clone())) {
+                        Ok(cursor) => cursor,
+                        Err(error) => {
+                            mark_invalid_cursor(
+                                runtime,
+                                sid,
+                                Some(&fresh_record),
+                                &error,
+                                &mut report,
+                            );
+                            return Ok(report);
+                        }
+                    };
                     if fresh_cursor.is_lease_held(runtime.now()) {
                         mark_busy(runtime, &mut report, "lease_held");
                         report.next_due_at =
@@ -2671,7 +2755,7 @@ pub fn clear_cache(
 ) -> Result<(), ClearError> {
     let failed = |error: String| ClearError::Failed(error);
     let record = runtime.admin_get(&cursor_key(sid)).map_err(failed)?;
-    let mut cursor: Cursor = parse(&record);
+    let mut cursor = parse_cursor(&record).map_err(failed)?;
     if cursor.active_txn.is_some() || cursor.is_lease_held(runtime.now()) {
         return Err(ClearError::Busy);
     }
