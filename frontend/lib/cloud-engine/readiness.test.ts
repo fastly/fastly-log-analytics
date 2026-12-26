@@ -214,6 +214,47 @@ it("reports failed local API responses as errors without exposing response bodie
   }
 });
 
+it("forwards allowlisted detail.error codes from failed JSON responses without consuming the body or leaking unknown codes", async () => {
+  setCloudModeRuntime(true);
+  const events: Array<Record<string, unknown>> = [];
+  const listener = (event: Event) => events.push((event as CustomEvent<Record<string, unknown>>).detail);
+  window.addEventListener("fla:cloud-query", listener);
+  try {
+    const headBehind = Response.json(
+      { detail: { error: "catalog_head_behind", message: "sentinel-private-message" } },
+      { status: 503 },
+    );
+    expect(await measureCloudQuery("api./api/timeseries", async () => headBehind)).toBe(headBehind);
+    expect(headBehind.bodyUsed).toBe(false);
+    expect(await headBehind.json()).toEqual({
+      detail: { error: "catalog_head_behind", message: "sentinel-private-message" },
+    });
+
+    const unavailable = Response.json(
+      { detail: { error: "catalog_discovery_unavailable", message: "sentinel-private-message" } },
+      { status: 503 },
+    );
+    await measureCloudQuery("api./api/dashboard/aggregates", async () => unavailable);
+
+    const unknown = Response.json(
+      { detail: { error: "sentinel_private_code" } },
+      { status: 503 },
+    );
+    await measureCloudQuery("api./api/origin/aggregates", async () => unknown);
+
+    const errors = events.filter((event) => event.state === "error");
+    expect(errors).toMatchObject([
+      { status: 503, error: "HTTP 503", code: "catalog_head_behind" },
+      { status: 503, error: "HTTP 503", code: "catalog_discovery_unavailable" },
+      { status: 503, error: "HTTP 503" },
+    ]);
+    expect(errors[2]).not.toHaveProperty("code");
+    expect(JSON.stringify(events)).not.toContain("sentinel");
+  } finally {
+    window.removeEventListener("fla:cloud-query", listener);
+  }
+});
+
 it("names an over-budget scan without exposing its response body", async () => {
   setCloudModeRuntime(true);
   const events: unknown[] = [];

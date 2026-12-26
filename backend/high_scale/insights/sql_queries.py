@@ -460,6 +460,7 @@ def build_pk_time_sample_clause(
 _PROBE_SUBSTRINGS_SQL = "[" + ", ".join(clickhouse_string_literal(p) for p in NEW_PROBES) + "]"
 _PROBE_PREWHERE = f"multiSearchAnyCaseInsensitive(url, {_PROBE_SUBSTRINGS_SQL})"
 _URL_IS_PROBE_PREWHERE = "url_is_probe = 1"
+_LOW_AND_SLOW_CANDIDATE_LIMIT = 2000
 
 
 @dataclass(frozen=True)
@@ -1408,10 +1409,7 @@ def _base_sql(
     elif insight_id == "ddos_detection_events" and is_v2:
         projection = "event_timestamp AS timestamp, `_cf_ddos_detected` AS ddos_detected"
     elif insight_id == "low_and_slow":
-        projection = (
-            f"{_column_expr('ip', target)} AS ip, {_column_expr('url', target)} AS url, "
-            "toUnixTimestamp(event_timestamp) AS sec"
-        )
+        projection = f"{_column_expr('ip', target)} AS ip, {_column_expr('url', target)} AS url, event_timestamp"
     elif insight_id == "network_asn_health":
         if is_v2:
             ploss_expr = "`_cf_ploss`"
@@ -1539,6 +1537,11 @@ def _base_sql(
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{where_clause}"
         )
     det_sql = _detection_sql_for_table(insight_id, detection.sql, target)
+    if insight_id == "low_and_slow":
+        det_sql = det_sql.replace(
+            "toInt64(max(sec) - min(sec))",
+            "toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp)))",
+        )
     body_sql = weight_clickhouse_counts(det_sql) if weight_counts else det_sql
     body_sql = body_sql.replace("__CAND_FILTER__", cand_filter_fallback)
     if "__SHIELD_PREWHERE__" in body_sql:
@@ -1563,6 +1566,79 @@ def _base_sql(
     if constant_sample_weight:
         sql = sql.replace(f"sum({sample_weight_inline})", "count()")
     sql = sql.replace("__B_SCALE__", b_scale).replace("__W_SCALE__", w_scale).replace("__W_SAMPLE__", w_only_sample)
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def low_and_slow_candidates_sql(
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    row_sample_stride: int = 1,
+    weight_counts: bool = False,
+    constant_sample_weight: bool = False,
+    table: str | None = None,
+    has_url_is_probe: bool = False,
+) -> str:
+    """Phase 1: window-only candidate IPs meeting hit and time-span floors without reading ``url``."""
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
+    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    ip_col = _column_expr("ip", target)
+    ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
+    probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
+    entity_sample = f" AND cityHash64({ip_col}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
+    weighted = weight_counts and not constant_sample_weight
+    hits_expr = f"sum({_sample_weight_sql(target)})" if weighted else "count()"
+    sql = (
+        "/* insight:low_and_slow_candidates */ "
+        f"SELECT {ip_col} AS ip FROM {target} PREWHERE {scope} "
+        "AND event_timestamp >= {window_start:DateTime64(3)} "
+        "AND event_timestamp < {window_end:DateTime64(3)}"
+        f"{probe_col_pre} AND {ip_non_empty}{entity_sample} "
+        f"GROUP BY ip HAVING {hits_expr} >= 5 "
+        "AND toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp))) >= 600 "
+        f"LIMIT {_LOW_AND_SLOW_CANDIDATE_LIMIT + 1}"
+    )
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def low_and_slow_sql(
+    ip_in_sql: str,
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    row_sample_stride: int = 1,
+    weight_counts: bool = False,
+    constant_sample_weight: bool = False,
+    table: str | None = None,
+    has_url_is_probe: bool = False,
+) -> str:
+    """Phase 2: probe-filtered low-and-slow scan restricted to candidate IPs."""
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
+    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    ip_col = _column_expr("ip", target)
+    url_col = _column_expr("url", target)
+    probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
+    probe_where = f" WHERE ({_PROBE_PREWHERE})"
+    entity_sample = f" AND cityHash64({ip_col}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
+    weighted = weight_counts and not constant_sample_weight
+    weight_proj = f", {_sample_weight_sql(target)} AS _sample_weight" if weighted else ""
+    hits_expr = "sum(_sample_weight)" if weighted else "count()"
+    span_expr = "toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp)))"
+    sql = (
+        "/* insight:low_and_slow */ WITH base AS ("
+        f"SELECT {ip_col} AS ip, {url_col} AS url, event_timestamp{weight_proj} "
+        f"FROM {target} PREWHERE {scope} "
+        "AND event_timestamp >= {window_start:DateTime64(3)} "
+        "AND event_timestamp < {window_end:DateTime64(3)}"
+        f"{probe_col_pre} AND {ip_in_sql}{entity_sample}{probe_where}) "
+        f"SELECT ip, {hits_expr} AS hits, uniqCombined(url) AS distinct_paths, "
+        f"{span_expr} AS span_s, round({hits_expr} * 1.0 / nullIf({span_expr}, 0), 5) AS rps "
+        "FROM base GROUP BY ip "
+        f"HAVING hits >= 5 AND distinct_paths >= 3 AND span_s >= 600 AND {hits_expr} * 1.0 / nullIf(span_s, 0) < 0.2 "
+        "ORDER BY distinct_paths DESC, span_s DESC LIMIT 15"
+    )
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
 

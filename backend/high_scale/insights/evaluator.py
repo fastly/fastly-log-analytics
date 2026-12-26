@@ -80,7 +80,7 @@ from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 from backend.utils.date_utils import ceil_utc_hour, floor_utc_hour, parse_iso_utc
 
-from .batches import DetectionBatch, _candidate_in_clause, plan_execution
+from .batches import DetectionBatch, _candidate_in_clause, _ip_candidate_in_clause, plan_execution
 from .rollup import (
     ROLLUP_BASE_TABLE,
     ROLLUP_DETECTIONS,
@@ -94,6 +94,7 @@ from .rollup import (
     rollup_base_sql,
 )
 from .sql_queries import (
+    _LOW_AND_SLOW_CANDIDATE_LIMIT,
     COMPRESSION_SCAN_MAX_ROWS,
     Detection,
     _base_sql,
@@ -106,6 +107,8 @@ from .sql_queries import (
     crawler_disparity_referrals_sql,
     crawler_disparity_site_total_sql,
     ddos_detection_events_buckets_sql,
+    low_and_slow_candidates_sql,
+    low_and_slow_sql,
     rewrite_materialized_cf,
 )
 
@@ -493,20 +496,26 @@ def _evaluate(
             "groupArray(h_min_prob) AS hour_min_probs, "
             "groupArray(h_invalid_status) AS hour_invalid_status FROM ("
             "SELECT toUInt32(toUnixTimestamp(hour_bucket)) AS hour, "
-            "h_earliest, h_total, h_win_total, h_min_prob, h_rows, h_checksum, "
-            "h_invalid_status, h_win_invalid_status, h_captured, h_win_captured, h_mask, h_win_mask FROM ("
-            "SELECT toStartOfHour(event_timestamp) AS hour_bucket, "
-            "min(event_timestamp) AS h_earliest, "
-            "sum(_w) AS h_total, "
-            "sumIf(_w, _in_w) AS h_win_total, "
-            "min(_sp) AS h_min_prob, "
-            "groupBitAnd(capture_v1) AS h_captured, "
-            "groupBitAndIf(capture_v1, _in_w) AS h_win_captured, "
-            "groupBitAnd(_imask) AS h_mask, "
-            "groupBitAndIf(_imask, _in_w) AS h_win_mask, "
-            "countIf(_bad_st) AS h_invalid_status, "
-            "countIf(_bad_st AND _in_w) AS h_win_invalid_status, "
-            "count() AS h_rows, sum(cityHash64(batch_id)) AS h_checksum "
+            "min(b_earliest) AS h_earliest, sum(b_total) AS h_total, sum(b_win_total) AS h_win_total, "
+            "min(b_min_prob) AS h_min_prob, sum(b_rows) AS h_rows, "
+            "sum(cityHash64(batch_id) * b_rows) AS h_checksum, "
+            "sum(b_invalid_status) AS h_invalid_status, sum(b_win_invalid_status) AS h_win_invalid_status, "
+            "groupBitAnd(b_captured) AS h_captured, "
+            "groupBitAndIf(b_win_captured, b_win_rows > 0) AS h_win_captured, "
+            "groupBitAnd(b_mask) AS h_mask, "
+            "groupBitAndIf(b_win_mask, b_win_rows > 0) AS h_win_mask FROM ("
+            "SELECT toStartOfHour(event_timestamp) AS hour_bucket, batch_id, "
+            "min(event_timestamp) AS b_earliest, "
+            "sum(_w) AS b_total, "
+            "sumIf(_w, _in_w) AS b_win_total, "
+            "min(_sp) AS b_min_prob, "
+            "groupBitAnd(capture_v1) AS b_captured, "
+            "groupBitAndIf(capture_v1, _in_w) AS b_win_captured, "
+            "groupBitAnd(_imask) AS b_mask, "
+            "groupBitAndIf(_imask, _in_w) AS b_win_mask, "
+            "countIf(_bad_st) AS b_invalid_status, "
+            "countIf(_bad_st AND _in_w) AS b_win_invalid_status, "
+            "count() AS b_rows, countIf(_in_w) AS b_win_rows "
             "FROM ("
             "SELECT event_timestamp, batch_id, capture_v1, "
             "event_timestamp >= {window_start:DateTime64(3)} AS _in_w, "
@@ -515,7 +524,7 @@ def _evaluate(
             f"{insight_mask} AS _imask, "
             f"{bad_status}"
             f"FROM {table} PREWHERE {scope} AND {in_range_expr}"
-            ") GROUP BY hour_bucket))"
+            ") GROUP BY hour_bucket, batch_id) GROUP BY hour_bucket)"
         )
     else:
         history_sql = (
@@ -539,7 +548,7 @@ def _evaluate(
         )
     history_sql = rewrite_materialized_cf(history_sql, params, use_cf=use_cf, table=table)
     hist_settings: Mapping[str, str] | None = (
-        {**(query_settings or {}), "max_threads": "4", "optimize_aggregation_in_order": "1"}
+        {"optimize_aggregation_in_order": "1", **(query_settings or {})}
         if (
             is_real_ch
             and not os.getenv("PYTEST_CURRENT_TEST")
@@ -1379,6 +1388,70 @@ def _evaluate(
                 run_fn=_run_ddos,
             )
 
+        if definition.id == "low_and_slow" and not (shape and span):
+            ls_cand_sql = rewrite_materialized_cf(
+                _apply_filter(
+                    low_and_slow_candidates_sql(
+                        row_sample_stride=row_sample_stride,
+                        weight_counts=(not unsampled_real_ch),
+                        constant_sample_weight=unsampled_real_ch,
+                        table=table,
+                        has_url_is_probe=probe_col_ready,
+                    )
+                ),
+                query_params,
+                use_cf=use_cf,
+                table=table,
+            )
+
+            def _run_low_and_slow() -> list[tuple[str, dict[str, Any]]]:
+                try:
+                    cand_rows = trace.run(
+                        "low_and_slow_candidates",
+                        lambda: _exec(ls_cand_sql, query_params),
+                        source="fact",
+                    )
+                    if not cand_rows:
+                        return _finish([])
+                    if len(cand_rows) > _LOW_AND_SLOW_CANDIDATE_LIMIT:
+                        raw_rows = trace.run(definition.id, lambda: _exec(sql, query_params), source=source)
+                    else:
+                        cand_ips = sorted({str(r.get("ip") or "") for r in cand_rows if r.get("ip")})
+                        if not cand_ips:
+                            return _finish([])
+                        ip_params: dict[str, Any] = {}
+                        ip_in_sql = _ip_candidate_in_clause(cand_ips, "cand_ls_ip", ip_params, is_v2=is_v2)
+                        phase2_params = {**query_params, **ip_params}
+                        phase2_sql = rewrite_materialized_cf(
+                            _apply_filter(
+                                low_and_slow_sql(
+                                    ip_in_sql,
+                                    row_sample_stride=row_sample_stride,
+                                    weight_counts=(not unsampled_real_ch),
+                                    constant_sample_weight=unsampled_real_ch,
+                                    table=table,
+                                    has_url_is_probe=probe_col_ready,
+                                )
+                            ),
+                            phase2_params,
+                            use_cf=use_cf,
+                            table=table,
+                        )
+                        raw_rows = trace.run(definition.id, lambda: _exec(phase2_sql, phase2_params), source=source)
+                except Exception as exc:
+                    return [_error_card(definition, _failure_message(exc))]
+                return _finish(raw_rows)
+
+            return _QueryUnit(
+                key=definition.id,
+                sql=sql,
+                query_params=query_params,
+                source=source,
+                finish=_finish,
+                on_error=lambda exc: [_error_card(definition, _failure_message(exc))],
+                run_fn=_run_low_and_slow,
+            )
+
         if definition.id == "crawler_disparity" and not (shape and span):
             cand_sql = rewrite_materialized_cf(
                 _apply_filter(
@@ -1654,6 +1727,127 @@ def _evaluate(
                     parsed = batch.parse_candidates(active_ids, cand_rows) if batch.parse_candidates else None
                     if parsed is None:
                         return _finish([])
+                    if (
+                        batch.name == "ip_outlier"
+                        and parsed.get("ip") is not None
+                        and "rs_ips" in parsed
+                        and window_start is not None
+                        and baseline_hours > 0
+                    ):
+                        from .batches import (
+                            _build_ip_outlier_baseline,
+                            _build_ip_outlier_finalists,
+                            _ip_outlier_finalists,
+                            _merge_ip_outlier_phase3,
+                        )
+
+                        base_spec = _build_ip_outlier_baseline(
+                            active_ids,
+                            cand_rows,
+                            filter_clause=filter_clause,
+                            baseline_hours=baseline_hours,
+                            baseline_start=baseline_start,
+                            window_start=window_start,
+                        )
+                        if base_spec is None:
+                            return _finish([])
+                        base_sql, base_cand_params = base_spec
+                        base_merged = {**query_params, **base_cand_params}
+                        base_sql = rewrite_materialized_cf(base_sql, base_merged, use_cf=use_cf, table=table)
+                        base_rows = trace.run(
+                            "batch_ip_outlier_baseline",
+                            lambda: _exec(base_sql, base_merged),
+                            source="fact",
+                        )
+                        rs_fin, ca_fin = _ip_outlier_finalists(active_ids, cand_rows, base_rows)
+                        if not rs_fin and not ca_fin:
+                            return _finish([])
+                        fin_spec = _build_ip_outlier_finalists(
+                            rs_fin,
+                            ca_fin,
+                            filter_clause=filter_clause,
+                            baseline_hours=baseline_hours,
+                            baseline_start=baseline_start,
+                            window_start=window_start,
+                        )
+                        if fin_spec is None:
+                            return _finish([])
+                        fin_sql, fin_cand_params = fin_spec
+                        fin_merged = {**query_params, **fin_cand_params}
+                        fin_sql = rewrite_materialized_cf(fin_sql, fin_merged, use_cf=use_cf, table=table)
+                        fin_rows = trace.run(
+                            "batch_ip_outlier",
+                            lambda: _exec(fin_sql, fin_merged),
+                            source="fact",
+                        )
+                        return _finish(_merge_ip_outlier_phase3(cand_rows, fin_rows, rs_fin, ca_fin))
+                    if (
+                        batch.name == "network_asn"
+                        and any("w_total" in r for r in cand_rows)
+                        and window_start is not None
+                        and baseline_hours > 0
+                    ):
+                        from .batches import _build_network_asn_phase2_specs, _merge_network_asn_phase2
+
+                        phase2_specs, overflow_ids = _build_network_asn_phase2_specs(
+                            active_ids,
+                            cand_rows,
+                            filter_clause=filter_clause,
+                            baseline_hours=baseline_hours,
+                            baseline_start=baseline_start,
+                            window_start=window_start,
+                        )
+                        base_by_det: dict[str, list[dict[str, Any]]] = {}
+                        nasn_tags = {
+                            "network_asn_health": "batch_network_asn_nah_baseline",
+                            "asn_metro_performance": "batch_network_asn_amp_baseline",
+                            "metro_delivery_degradation": "batch_network_asn_mdd_baseline",
+                        }
+                        if len(phase2_specs) == 1:
+                            det_id, (b_sql, b_params) = next(iter(phase2_specs.items()))
+                            b_merged = {**query_params, **b_params}
+                            b_sql = rewrite_materialized_cf(b_sql, b_merged, use_cf=use_cf, table=table)
+                            base_by_det[det_id] = trace.run(
+                                nasn_tags[det_id], lambda: _exec(b_sql, b_merged), source="fact"
+                            )
+                        elif phase2_specs:
+
+                            def _run_nasn_base(
+                                det_id: str, b_sql: str, b_params: dict[str, Any]
+                            ) -> tuple[str, list[dict[str, Any]]]:
+                                b_merged = {**query_params, **b_params}
+                                rewritten = rewrite_materialized_cf(b_sql, b_merged, use_cf=use_cf, table=table)
+                                return det_id, trace.run(
+                                    nasn_tags[det_id], lambda: _exec(rewritten, b_merged), source="fact"
+                                )
+
+                            with ThreadPoolExecutor(
+                                max_workers=len(phase2_specs), thread_name_prefix="hs-nasn-base"
+                            ) as bpool:
+                                futs = [
+                                    bpool.submit(
+                                        contextvars.copy_context().run, _run_nasn_base, det_id, b_sql, b_params
+                                    )
+                                    for det_id, (b_sql, b_params) in phase2_specs.items()
+                                ]
+                                for fut in futs:
+                                    det_id, rows_det = fut.result()
+                                    base_by_det[det_id] = rows_det
+                        merged_rows = _merge_network_asn_phase2(cand_rows, base_by_det)
+                        if overflow_ids:
+                            ov_params: dict[str, Any] = {}
+                            ov_sql, ov_src = batch.build_sql(
+                                overflow_ids,
+                                **build_kwargs,
+                                candidates=parsed,
+                                candidate_params=ov_params,
+                            )
+                            ov_merged = {**query_params, **ov_params}
+                            ov_sql = rewrite_materialized_cf(ov_sql, ov_merged, use_cf=use_cf, table=table)
+                            merged_rows.extend(
+                                trace.run("batch_network_asn", lambda: _exec(ov_sql, ov_merged), source=ov_src)
+                            )
+                        return _finish(merged_rows)
                     cand_params: dict[str, Any] = {}
                     built_sql, built_source = batch.build_sql(
                         active_ids,
@@ -1777,6 +1971,64 @@ def _evaluate(
 
         sql, source = batch.build_sql(active_ids, **build_kwargs)
         sql = rewrite_materialized_cf(sql, query_params, use_cf=use_cf, table=table)
+        if batch.name == "latency_dim" and "region_latency" in active_ids:
+
+            def _run_latency_dim() -> list[tuple[str, dict[str, Any]]]:
+                try:
+                    raw_rows = trace.run("batch_latency_dim", lambda: _exec(sql, query_params), source=source)
+                    if raw_rows and "ottfb" in window_captured & enabled_set:
+                        from .batches import _build_region_latency_ottfb
+
+                        regressed = [
+                            str(row[0])
+                            for row in batch.extract_rows(
+                                raw_rows,
+                                {"region_latency"},
+                                window_hours=window_hours,
+                                baseline_hours=baseline_hours,
+                            ).get("region_latency", [])
+                        ]
+                        ottfb_spec = _build_region_latency_ottfb(
+                            regressed,
+                            filter_clause=filter_clause,
+                            window_hours=window_hours,
+                            window_start=window_start,
+                            window_end=now,
+                            row_sample_stride=row_sample_stride,
+                        )
+                        if ottfb_spec is not None:
+                            ottfb_sql, ottfb_params = ottfb_spec
+                            ottfb_merged = {**query_params, **ottfb_params}
+                            ottfb_sql = rewrite_materialized_cf(ottfb_sql, ottfb_merged, use_cf=use_cf, table=table)
+                            ottfb_rows = trace.run(
+                                "region_latency_ottfb",
+                                lambda: _exec(ottfb_sql, ottfb_merged),
+                                source="fact",
+                            )
+                            ottfb_by_reg = {
+                                str(r.get("server_region") or ""): r.get("ottfb_p95")
+                                for r in ottfb_rows
+                                if r.get("server_region")
+                            }
+                            raw_rows = [
+                                {**r, "ottfb_p95": ottfb_by_reg.get(str(r.get("server_region") or ""))}
+                                if int(r.get("g_reg") or 0) == 0 and str(r.get("server_region") or "") in ottfb_by_reg
+                                else r
+                                for r in raw_rows
+                            ]
+                except Exception as exc:
+                    return _on_error(exc)
+                return _finish(raw_rows)
+
+            return _QueryUnit(
+                key=f"batch_{batch.name}",
+                sql=sql,
+                query_params=query_params,
+                source=source,
+                finish=_finish,
+                on_error=_on_error,
+                run_fn=_run_latency_dim,
+            )
         return _QueryUnit(
             key=f"batch_{batch.name}",
             sql=sql,

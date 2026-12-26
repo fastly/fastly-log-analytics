@@ -3557,6 +3557,31 @@ function failureReason(failure: unknown): string {
   return message ? `${kind}: ${message}` : kind;
 }
 
+const SAFE_RESPONSE_ERROR_CODES = new Set([
+  "catalog_head_behind",
+  "catalog_discovery_unavailable",
+  "catalog_discovery_too_large",
+  "catalog_resync_required",
+  "unknown_filter_field",
+  "invalid_uri_encoding",
+  "cloud_scan_budget_exceeded",
+  "upstream_request_failed",
+  "source_coverage",
+]);
+
+async function responseErrorCode(response: Response): Promise<string | null> {
+  if (response.bodyUsed) return null;
+  const contentType = response.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().includes("json")) return null;
+  try {
+    const body = (await response.clone().json()) as { detail?: { error?: unknown } } | null;
+    const raw = body && typeof body === "object" ? body.detail?.error : undefined;
+    return typeof raw === "string" && SAFE_RESPONSE_ERROR_CODES.has(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function measureCloudQuery<T>(
   section: string,
   query: () => Promise<T>,
@@ -3580,9 +3605,12 @@ export async function measureCloudQuery<T>(
   try {
     const data = await query();
     const failed = data instanceof Response && !data.ok;
+    const code = failed ? await responseErrorCode(data) : null;
     globalThis.dispatchEvent(new CustomEvent("fla:cloud-query", {
       detail: { ...detail, state: failed ? "error" : "success", totalRows: rowCount(data),
-        status: data instanceof Response ? data.status : null, ...(failed ? { error: failureReason(data) } : {}) },
+        status: data instanceof Response ? data.status : null,
+        ...(failed ? { error: failureReason(data) } : {}),
+        ...(code ? { code } : {}) },
     }));
     return data;
   } catch (error) {

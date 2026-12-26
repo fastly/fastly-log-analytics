@@ -5,7 +5,12 @@ import type { CronRun } from '@/app/logs/_sections/useLogsPageState'
 
 const mockStart = vi.fn()
 const mockStop = vi.fn()
+const mockQueryOpsLogs = vi.fn()
 let mockCloudMode = true
+
+vi.mock('@/lib/cloud-engine/telemetry/client', () => ({
+  queryOpsLogs: (...args: unknown[]) => mockQueryOpsLogs(...args),
+}))
 
 vi.mock('@/hooks/useSSE', () => ({
   useSSE: () => ({
@@ -67,6 +72,7 @@ describe('CronLiveLog in Cloud mode', () => {
   beforeEach(() => {
     mockStart.mockClear()
     mockStop.mockClear()
+    mockQueryOpsLogs.mockReset()
     mockCloudMode = true
   })
 
@@ -85,6 +91,7 @@ describe('CronLiveLog in Cloud mode', () => {
     )
 
     expect(mockStart).not.toHaveBeenCalled()
+    expect(mockQueryOpsLogs).not.toHaveBeenCalled()
     expect(screen.queryByText('Failed to stream logs.')).toBeNull()
     expect(screen.getByText(/request_ingest: more work queued/)).toBeTruthy()
     expect(screen.getByText(/listed=99/)).toBeTruthy()
@@ -92,6 +99,39 @@ describe('CronLiveLog in Cloud mode', () => {
     expect(screen.getByText(/rows=412/)).toBeTruthy()
     expect(screen.getByText(/shard=0.*status=ok/)).toBeTruthy()
     expect(screen.getByText(/shard=1.*status=error/)).toBeTruthy()
+  })
+
+  it('hydrates full details_json on demand when opened with a slim Cloud cron run', async () => {
+    mockQueryOpsLogs.mockResolvedValueOnce({
+      rows: [{
+        run_id: 'cron-1795554422-abc-request_ingest',
+        cron_kind: 'request_ingest',
+        started_at: Date.parse('2026-11-24T21:07:02.000Z'),
+        details_json: JSON.stringify({
+          execution_metrics: { heap_mib: 47 },
+          worker_executions_metrics: [
+            { kind: 'request_ingest', shard: '2', status: 'ok', duration_ms: 48, vcpu_ms: 4, calls: 2 },
+          ],
+        }),
+      }],
+    })
+    const job = makeCloudRun({ details_json: JSON.stringify({ worker_vcpu_ms: 40 }) })
+    render(<CronLiveLog runId={job.id} job={job} terminalMode />)
+    expect(await screen.findByText(/heap=47MiB/)).toBeTruthy()
+    expect(screen.getByText(/shard=2.*status=ok/)).toBeTruthy()
+    expect(mockQueryOpsLogs).toHaveBeenCalledTimes(1)
+    expect(mockQueryOpsLogs).toHaveBeenCalledWith(
+      'cron_runs',
+      {
+        from: '2026-11-24T21:07:01.000Z',
+        to: '2026-11-24T21:07:03.155Z',
+      },
+      expect.objectContaining({
+        signal: expect.any(AbortSignal),
+        columns: ['run_id', 'event_id', 'cron_kind', 'started_at', 'details_json'],
+      }),
+    )
+    expect(mockQueryOpsLogs.mock.calls[0][2].slim).toBeUndefined()
   })
 
   it('still streams /api/cron-runs/cloud-tick/stream for manual Cloud ticks', () => {

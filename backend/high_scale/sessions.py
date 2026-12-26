@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import sys
 import threading
 from datetime import UTC, datetime, timedelta
@@ -61,6 +62,7 @@ if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
 
 _sessions_memo = ResponseMemo(ttl=30.0, maxsize=128)
+logger = logging.getLogger(__name__)
 _CacheRegistry.register("high_scale.sessions._response_cache", _sessions_memo.cache)
 _ja4_dict_cache: BoundedTTLCache[str, tuple[tuple[str, ...], bool, bool]] = BoundedTTLCache(
     maxsize=256, ttl_seconds=60.0, name="high_scale.sessions._ja4_dict_cache"
@@ -148,6 +150,90 @@ _V4_MAPPED_PREFIX_SQL = "reinterpretAsUInt128(reinterpretAsFixedString(toIPv6(':
 _FULL_CTE_SORTS = frozenset({"unique_urls", "median_rtt_ms"})
 _INDEX_FAST_SORTS = frozenset({"req_count", "session_start", "session_end", "ip", "ja4"})
 _GAP_BUCKET_SECONDS = 1800
+_MAX_SESSION_GAP_SPANS = 16
+_MAX_SESSION_GAP_BUCKETS = 24
+
+
+def _coalesce_30m_spans(buckets: list[datetime]) -> tuple[tuple[datetime, datetime], ...]:
+    half_hour = timedelta(seconds=_GAP_BUCKET_SECONDS)
+    spans: list[tuple[datetime, datetime]] = []
+    for dt in sorted(set(buckets)):
+        if spans and spans[-1][1] == dt:
+            spans[-1] = (spans[-1][0], dt + half_hour)
+        else:
+            spans.append((dt, dt + half_hour))
+    return tuple(spans)
+
+
+def _parse_session_gap_buckets(
+    cov: dict[str, Any], int_start: datetime, int_end: datetime
+) -> tuple[tuple[datetime, ...], tuple[tuple[datetime, datetime], ...]] | None:
+    gap_count = int(cov.get("gap_count") or 0)
+    if gap_count == 0:
+        return (), ()
+    window_buckets = int((int_end - int_start).total_seconds() // _GAP_BUCKET_SECONDS)
+    if gap_count < 0 or gap_count > _MAX_SESSION_GAP_BUCKETS or gap_count * 2 > window_buckets:
+        return None
+    raw_buckets = cov.get("gap_buckets")
+    if not isinstance(raw_buckets, list) or len(raw_buckets) != gap_count:
+        return None
+    parsed: list[datetime] = []
+    for raw in raw_buckets:
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return None
+        if raw % _GAP_BUCKET_SECONDS != 0:
+            return None
+        dt = datetime.fromtimestamp(raw, tz=UTC)
+        if not (int_start <= dt < int_end):
+            return None
+        parsed.append(dt)
+    unique = sorted(set(parsed))
+    if len(unique) != gap_count:
+        return None
+    spans = _coalesce_30m_spans(unique)
+    if len(spans) > _MAX_SESSION_GAP_SPANS:
+        return None
+    return tuple(unique), spans
+
+
+def _session_gap_exclude_sql(gap_buckets: tuple[datetime, ...]) -> str:
+    if not gap_buckets:
+        return ""
+    literals = ", ".join(f"toDateTime('{dt:%Y-%m-%d %H:%M:%S}', 'UTC')" for dt in gap_buckets)
+    return f" AND gap_bucket NOT IN ({literals})"
+
+
+def _log_session_rollup(
+    service_id: str,
+    reason: str,
+    int_start: datetime,
+    int_end: datetime,
+    *,
+    gap_buckets: tuple[datetime, ...] = (),
+    gap_spans: tuple[tuple[datetime, datetime], ...] = (),
+    s_unfenced: int | None = None,
+    gap_count: int | None = None,
+    covered_buckets: int | None = None,
+    orphan_buckets: int | None = None,
+    uncovered_buckets: int | None = None,
+    short_buckets: int | None = None,
+) -> None:
+    logger.info(
+        "sessions_rollup service=%s reason=%s window=%s..%s covered=%s gap_count=%s "
+        "orphan=%s uncovered=%s short=%s s_unfenced=%s gap_buckets=%s gap_spans=%s",
+        service_id,
+        reason,
+        int_start.isoformat(),
+        int_end.isoformat(),
+        covered_buckets,
+        gap_count if gap_count is not None else len(gap_buckets),
+        orphan_buckets,
+        uncovered_buckets,
+        short_buckets,
+        s_unfenced,
+        [dt.isoformat() for dt in gap_buckets],
+        [[lo.isoformat(), hi.isoformat()] for lo, hi in gap_spans],
+    )
 
 
 def _split_30m_window(
@@ -175,7 +261,9 @@ def _split_30m_window(
     return int_start, int_end, edges
 
 
-def _session_rollup_coverage_ok(service: HighScaleService, int_start: datetime, int_end: datetime) -> bool:
+def _session_rollup_coverage(
+    service: HighScaleService, int_start: datetime, int_end: datetime
+) -> tuple[tuple[datetime, ...], tuple[tuple[datetime, datetime], ...]] | None:
     vis_key = (
         service.service_id,
         client_cache_token(service.client),
@@ -184,16 +272,22 @@ def _session_rollup_coverage_ok(service: HighScaleService, int_start: datetime, 
     )
     cached_vis = _session_rollup_visibility_cache.get(vis_key)
     if cached_vis is False:
-        return False
+        _log_session_rollup(service.service_id, "unfenced_cached", int_start, int_end)
+        return None
     include_visibility = cached_vis is None
     sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets")
     agg_table = request_aggregates_read_table()
     agg_fence = visible_publication_fence_sql("request_aggregate")
+    gap_cond = "(has_agg = 0 AND has_sess = 1) OR (has_agg = 1 AND (has_sess = 0 OR m_sess_reqs < m_agg_reqs))"
     select_cols = [
-        "sum(m_sess_reqs) AS sess_reqs",
+        "sumIf(m_sess_reqs, NOT (" + gap_cond + ")) AS sess_reqs",
+        f"countIf(has_sess = 1 AND NOT ({gap_cond})) AS covered_buckets",
         "countIf(has_agg = 0 AND has_sess = 1) AS orphan_buckets",
         "countIf(has_agg = 1 AND has_sess = 0) AS uncovered_buckets",
-        "countIf(has_agg = 1 AND m_sess_reqs < m_agg_reqs) AS short_buckets",
+        "countIf(has_agg = 1 AND has_sess = 1 AND m_sess_reqs < m_agg_reqs) AS short_buckets",
+        f"countIf({gap_cond}) AS gap_count",
+        f"arraySort(groupArrayIf({_MAX_SESSION_GAP_BUCKETS})("
+        f"toUInt32(toUnixTimestamp(gap_bucket)), {gap_cond})) AS gap_buckets",
     ]
     if include_visibility:
         select_cols.extend(
@@ -254,16 +348,68 @@ def _session_rollup_coverage_ok(service: HighScaleService, int_start: datetime, 
         {"service_id": service.service_id, "sgb_start": int_start, "sgb_end": int_end},
     )
     if not cov_rows:
-        return False
+        _log_session_rollup(service.service_id, "empty_coverage", int_start, int_end)
+        return None
     cov = cov_rows[0]
+    s_unfenced = int(cov.get("s_unfenced") or 0) if include_visibility else 0
     if include_visibility:
-        vis_clean = int(cov.get("s_unfenced") or 0) == 0
+        vis_clean = s_unfenced == 0
         _session_rollup_visibility_cache[vis_key] = vis_clean
         if not vis_clean:
-            return False
-    if any(int(cov.get(k) or 0) != 0 for k in ("orphan_buckets", "uncovered_buckets", "short_buckets")):
-        return False
-    return int(cov.get("sess_reqs") or 0) > 0
+            _log_session_rollup(service.service_id, "unfenced_rows", int_start, int_end, s_unfenced=s_unfenced)
+            return None
+    covered_buckets = int(cov.get("covered_buckets") or 0)
+    orphan_buckets = int(cov.get("orphan_buckets") or 0)
+    uncovered_buckets = int(cov.get("uncovered_buckets") or 0)
+    short_buckets = int(cov.get("short_buckets") or 0)
+    gap_count = int(cov.get("gap_count") or 0)
+    sess_reqs = int(cov.get("sess_reqs") or 0)
+    if covered_buckets <= 0 or sess_reqs <= 0:
+        _log_session_rollup(
+            service.service_id,
+            "no_covered_buckets",
+            int_start,
+            int_end,
+            s_unfenced=s_unfenced,
+            covered_buckets=covered_buckets,
+            gap_count=gap_count,
+            orphan_buckets=orphan_buckets,
+            uncovered_buckets=uncovered_buckets,
+            short_buckets=short_buckets,
+        )
+        return None
+    parsed = _parse_session_gap_buckets(cov, int_start, int_end)
+    if parsed is None:
+        _log_session_rollup(
+            service.service_id,
+            "gap_limit_exceeded",
+            int_start,
+            int_end,
+            s_unfenced=s_unfenced,
+            covered_buckets=covered_buckets,
+            gap_count=gap_count,
+            orphan_buckets=orphan_buckets,
+            uncovered_buckets=uncovered_buckets,
+            short_buckets=short_buckets,
+        )
+        return None
+    gap_buckets, gap_spans = parsed
+    if gap_buckets:
+        _log_session_rollup(
+            service.service_id,
+            "stitching_gaps",
+            int_start,
+            int_end,
+            gap_buckets=gap_buckets,
+            gap_spans=gap_spans,
+            s_unfenced=s_unfenced,
+            covered_buckets=covered_buckets,
+            gap_count=gap_count,
+            orphan_buckets=orphan_buckets,
+            uncovered_buckets=uncovered_buckets,
+            short_buckets=short_buckets,
+        )
+    return gap_buckets, gap_spans
 
 
 def _build_session_rollup_cte(
@@ -275,9 +421,12 @@ def _build_session_rollup_cte(
     int_end: datetime,
     edges: list[tuple[datetime, datetime]],
     is_real_ch: bool,
+    gap_buckets: tuple[datetime, ...] = (),
+    gap_spans: tuple[tuple[datetime, datetime], ...] = (),
 ) -> tuple[str, dict[str, Any]]:
     sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets")
     extra_params: dict[str, Any] = {"sgb_start": int_start, "sgb_end": int_end}
+    gap_exclude_sql = _session_gap_exclude_sql(gap_buckets)
     branches = [
         f"""SELECT
             has_ip,
@@ -292,17 +441,18 @@ def _build_session_rollup_cte(
           AND publication_state='visible'
           AND {sess_fence}
           AND gap_bucket >= {{sgb_start:DateTime64(3)}}
-          AND gap_bucket < {{sgb_end:DateTime64(3)}}
+          AND gap_bucket < {{sgb_end:DateTime64(3)}}{gap_exclude_sql}
         GROUP BY has_ip, client_ip, ja4, gap_bucket"""
     ]
-    if edges:
+    raw_spans = [*edges, *gap_spans]
+    if raw_spans:
         is_v2 = table == REQUEST_FACTS_V2_TABLE
         has_ip_expr = "toUInt8(isNotNull(client_ip))" if is_v2 else "toUInt8(isNotNull(toIPv6OrNull(client_ip)))"
         ip_v6_expr = "ifNull(client_ip, toIPv6('::'))" if is_v2 else "ifNull(toIPv6OrNull(client_ip), toIPv6('::'))"
         fact_clauses = visible_fact_clauses(
             "request", client=service.client, service_id=service.service_id, table=table
         )
-        for idx, (edge_start, edge_end) in enumerate(edges):
+        for idx, (edge_start, edge_end) in enumerate(raw_spans):
             prefix = f"sgb_e{idx}"
             extra_params[f"{prefix}_scan"] = edge_start.replace(microsecond=0)
             extra_params[f"{prefix}_start"] = edge_start
@@ -1691,8 +1841,10 @@ def sessions_endpoint(
 
                 def _try_rollup_page() -> list[Any] | None:
                     nonlocal used_session_rollup, count_cte, count_params
-                    if not _session_rollup_coverage_ok(service, int_start, int_end):
+                    coverage = _session_rollup_coverage(service, int_start, int_end)
+                    if coverage is None:
                         return None
+                    gap_buckets, gap_spans = coverage
                     rollup_cte, rollup_extra = _build_session_rollup_cte(
                         service,
                         table=table,
@@ -1701,6 +1853,8 @@ def sessions_endpoint(
                         int_end=int_end,
                         edges=edges,
                         is_real_ch=is_real_ch,
+                        gap_buckets=gap_buckets,
+                        gap_spans=gap_spans,
                     )
                     rollup_params = {**params, **rollup_extra}
                     rollup_page_sql = (

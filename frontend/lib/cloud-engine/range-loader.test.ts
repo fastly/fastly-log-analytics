@@ -3009,8 +3009,14 @@ describe("Cloud first-page analytical range loading", () => {
     });
     vi.stubGlobal("dispatchEvent", target.dispatchEvent.bind(target));
     vi.stubGlobal("location", { origin: "http://localhost", pathname: "/query", search: "" });
-    source.fetchJson.mockReset().mockResolvedValue({
-      files: [], next_cursor: null, complete: true, catalog_generation: 7,
+    source.fetchJson.mockReset().mockImplementation(async (url: string) => {
+      const params = new URL(url, "http://localhost").searchParams;
+      return {
+        files: [], next_cursor: null, complete: true, catalog_generation: 7,
+        ...(params.has("since_generation") ? {
+          base_generation: Number(params.get("since_generation")), changes: [], summary_partitions: [],
+        } : {}),
+      };
     });
     const entries = new Map<string, Response>();
     let release!: () => void;
@@ -3093,10 +3099,10 @@ describe("Cloud first-page analytical range loading", () => {
     }
     if (entry !== "range") {
       expect(events.filter((event) => event.section === "api./api/query")).toMatchObject([
-        { state: "pending" }, { state: "error", status: 503 },
+        { state: "pending" }, { state: "error", status: 503, code: "catalog_head_behind" },
       ]);
     }
-    expect(source.fetchJson).toHaveBeenCalledTimes(1);
+    expect(source.fetchJson).toHaveBeenCalledTimes(3);
     expect(source.fetchFile).not.toHaveBeenCalled();
     expect(source.fetchRange).not.toHaveBeenCalled();
   });
@@ -3146,7 +3152,7 @@ describe("Cloud first-page analytical range loading", () => {
         throw new ManifestRequestError(503, "catalog_discovery_unavailable");
       return {
         files: [], summary_files: [], next_cursor: null, complete: true,
-        catalog_generation: isRaw && rawRequests === 1 ? 7 : 8,
+        catalog_generation: isRaw && !fallback ? 7 : 8,
         ...(params.has("since_generation") ? {
           base_generation: Number(params.get("since_generation")), changes: [], summary_partitions: [],
         } : {}),
@@ -3235,14 +3241,14 @@ describe("Cloud first-page analytical range loading", () => {
       }
       if (!fallback) {
         expect(events.filter((event) => event.section === `api.${publicPath}`)).toMatchObject([
-          { state: "pending" }, { state: "error", status: 503 },
+          { state: "pending" }, { state: "error", status: 503, code: "catalog_head_behind" },
         ]);
       }
-      expect(requests).toBe(fallback ? 2 : path === "/api/insights/rollup" ? 2 : path === "/api/insights" ? 2 : 1);
-      expect(rawRequests).toBe(fallback ? 2 : 1);
+      expect(requests).toBe(fallback ? 2 : path === "/api/insights/rollup" ? 4 : path === "/api/insights" ? 4 : 3);
+      expect(rawRequests).toBe(fallback ? 2 : 3);
       if (path === "/api/insights/rollup") {
         expect(source.fetchJson.mock.calls.map(([url]) => new URL(url, "http://localhost").searchParams.get("view") ?? "raw"))
-          .toEqual(["summary", "raw"]);
+          .toEqual(["summary", "raw", "raw", "raw"]);
       }
       expect(source.fetchFile).not.toHaveBeenCalled();
       expect(source.fetchRange).not.toHaveBeenCalled();

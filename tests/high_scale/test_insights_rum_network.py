@@ -372,10 +372,10 @@ def test_r26_crawler_request_size_and_low_and_slow_sql_optimizations() -> None:
     assert "event_timestamp >= {window_start:DateTime64(3)}" in ls_prewhere
     assert _PROBE_PREWHERE not in ls_prewhere
     assert _PROBE_PREWHERE in ls_where
-    assert "toUnixTimestamp(event_timestamp) AS sec" in ls_sql
+    assert "toUnixTimestamp(event_timestamp) AS sec" not in ls_sql
     assert "toInt64(toUnixTimestamp(event_timestamp))" not in ls_sql
-    assert "toInt64(max(sec) - min(sec)) AS span_s" in ls_sql
-    assert "nullIf(toInt64(max(sec) - min(sec)), 0)" in ls_sql
+    assert "toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp))) AS span_s" in ls_sql
+    assert "nullIf(toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp))), 0)" in ls_sql
     assert (
         "HAVING hits >= 5 AND distinct_paths >= 3 AND span_s >= 600 AND count() * 1.0 / nullIf(span_s, 0) < 0.2"
         in ls_sql

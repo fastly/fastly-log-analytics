@@ -675,20 +675,19 @@ def test_evaluation_and_curves_when_min_samples_met(client, with_config):
 @pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
 def test_threshold_preview_bucketing_and_extremes(client, with_config):
     with_config[LOG_SVC] = {"service_id": LOG_SVC, "scoring": {"enabled": True}}
-    aggregate_row = {
-        "total": 6,
-        "flagged_total": 4,
-        "flagged_good": 1,
-        "flagged_bad": 2,
-        "passed_good": 1,
-        "passed_bad": 1,
-    }
+    hist_rows = [
+        {"score_bin": 10, "cnt": 1, "good_cnt": 1, "bad_cnt": 0},
+        {"score_bin": 30, "cnt": 1, "good_cnt": 0, "bad_cnt": 1},
+        {"score_bin": 50, "cnt": 1, "good_cnt": 1, "bad_cnt": 0},
+        {"score_bin": 80, "cnt": 2, "good_cnt": 0, "bad_cnt": 2},
+        {"score_bin": 90, "cnt": 1, "good_cnt": 0, "bad_cnt": 0},
+    ]
     fake_labels = [{"sid": f"bad{i}", "label": "bad"} for i in (1, 2, 3)] + [
         {"sid": f"good{i}", "label": "good"} for i in (1, 2)
     ]
 
     with (
-        _patch_query_logs([aggregate_row]),
+        _patch_query_logs(hist_rows),
         _patch_labels(fake_labels, {"good": 2, "bad": 3, "neutral": 0}),
         patch("backend.routers.session_scoring._bust_analytics_cache"),
     ):
@@ -698,18 +697,14 @@ def test_threshold_preview_bucketing_and_extremes(client, with_config):
     assert body["passed"]["good"] == 1 and body["passed"]["bad"] == 1
     assert abs(body["precision"] - 2 / 3) < 0.01 and abs(body["recall"] - 2 / 3) < 0.01
 
-    _provisioned_cols = [{"column_name": c} for c in ("edge", *tuple(_SCORING_COLUMNS))]
     call_count = {"n": 0}
 
     def _route_query(_service_id, sql, *_args, **_kwargs):
-        if sql.strip().upper().startswith("DESCRIBE"):
-            return _provisioned_cols
         call_count["n"] += 1
-        return (
-            [{"total": 2, "flagged_total": 2, "passed_total": 0}]
-            if call_count["n"] == 1
-            else [{"total": 2, "flagged_total": 1, "passed_total": 1}]
-        )
+        return [
+            {"score_bin": 0, "cnt": 1},
+            {"score_bin": 100, "cnt": 1},
+        ]
 
     with (
         patch("backend.routers.session_scoring.scoring_analytics.query_logs", side_effect=_route_query),
@@ -717,9 +712,9 @@ def test_threshold_preview_bucketing_and_extremes(client, with_config):
     ):
         _ss._analytics_cache.clear()
         r_low = client.get(f"/api/services/{LOG_SVC}/scoring/threshold-preview?threshold=0")
-        _ss._analytics_cache.clear()
         r_high = client.get(f"/api/services/{LOG_SVC}/scoring/threshold-preview?threshold=100")
 
+    assert call_count["n"] == 1
     assert r_low.json()["flagged"]["total"] == 2
     assert r_high.json()["flagged"]["total"] == 1 and r_high.json()["passed"]["unlabeled"] == 1
 
@@ -2750,11 +2745,15 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     top_sqls = [s for s in sql_calls if "ORDER BY edge_score DESC" in s]
     reason_sqls = [s for s in sql_calls if "ARRAY JOIN" in s]
     assert len(comp_sqls) == 1
-    assert "GROUP BY GROUPING SETS (" in comp_sqls[0]
+    assert "GROUP BY lat_bucket" in comp_sqls[0]
+    assert "GROUP BY GROUPING SETS (" not in comp_sqls[0]
     assert "UNION ALL" not in comp_sqls[0]
-    assert "countIf(_is_edge AND _is_unavail) AS fail_open_count" in comp_sqls[0]
-    assert "sumMap(_reasons," in comp_sqls[0]
-    assert "AS reason_map" in comp_sqls[0]
+    assert "countIf(_is_edge AND _is_unavail) AS _fail_open_count" in comp_sqls[0]
+    assert "uniqExactIfState(" in comp_sqls[0] and "uniqExactIfMerge(" in comp_sqls[0]
+    assert "quantilesIfState(" in comp_sqls[0] and "quantilesIfMerge(" in comp_sqls[0]
+    assert "sumMapState(_reasons," in comp_sqls[0]
+    assert "sumMapMerge(_reason_st) AS reason_map" in comp_sqls[0]
+    assert "if(_comp_raw != '', transform(" in comp_sqls[0]
     assert "PREWHERE " in comp_sqls[0]
     assert "custom_fields['edge_score'] != ''" in comp_sqls[0]
     assert "custom_fields['edge_cookie_compliance'] != ''" in comp_sqls[0]
@@ -3037,14 +3036,32 @@ def test_scoring_composite_single_scan_and_partial_flags_in_chdb(monkeypatch) ->
                 assert "custom_fields[" not in sql
                 assert "UNION ALL" not in sql
                 if nlh:
-                    assert "quantilesIf(" in sql and "quantileIf(" not in sql
+                    assert "quantilesIfState(" in sql and "quantilesIfMerge(" in sql
+                    assert "uniqExactIfState(" in sql and "uniqExactIfMerge(" in sql
+                    assert "GROUP BY lat_bucket" in sql and "GROUPING SETS" not in sql
+                    assert "quantileIf(" not in sql
                 if not nlh:
                     assert "`_cf_edge`" not in sql and "lat_bucket" not in sql
                 if not nc:
                     assert "_cf_edge_cookie_compliance" not in sql
+                else:
+                    assert "if(_comp_raw != '', transform(" in sql
                 explain = str(sess.query("EXPLAIN actions = 0 " + sql, "TSV"))
                 assert explain.count("ReadFromMergeTree (default.request_facts)") == 1
-                rows = [json.loads(line) for line in str(sess.query(sql, "JSONEachRow")).splitlines() if line]
+                raw_rows = [json.loads(line) for line in str(sess.query(sql, "JSONEachRow")).splitlines() if line]
+                rows = (
+                    _sa._unpack_composite_staged_row(
+                        raw_rows[0],
+                        need_dist=nd,
+                        need_comp=nc,
+                        need_lat_health=nlh,
+                        need_reasons=False,
+                        has_rtt=hr,
+                        has_exec=he,
+                    )
+                    if raw_rows and any(k in raw_rows[0] for k in ("_lat_rows", "_dist_rows", "_comp_rows"))
+                    else raw_rows
+                )
                 if bucket == "hour" and nd and nc and nlh and hr and he:
                     tot = next(
                         r for r in rows if int(r["g_dist"]) == 1 and int(r["g_comp"]) == 1 and int(r["g_lat"]) == 1
@@ -3101,15 +3118,16 @@ def test_scoring_composite_single_scan_and_partial_flags_in_chdb(monkeypatch) ->
     empty_rows = [json.loads(line) for line in str(sess.query(empty_sql, "JSONEachRow")).splitlines() if line]
     empty_tot = next(r for r in empty_rows if int(r["g_dist"]) == 1 and int(r["g_comp"]) == 1 and int(r["g_lat"]) == 1)
     for col in (
+        "avg_score",
+        "max_score",
         "p50_score",
         "p95_score",
         "rtt_p50_us",
         "rtt_p95_us",
         "rtt_p99_us",
+        "rtt_max_us",
         "exec_p50_us",
         "exec_p95_us",
-        "lat_exec_p50_us",
-        "lat_exec_p95_us",
     ):
         assert empty_tot[col] is None
 
@@ -3285,14 +3303,8 @@ def test_scoring_threshold_preview_skips_list_labels_when_zero_and_splits_cache_
         _sa,
         "query_logs",
         lambda _sid, _sql, _params=(): [
-            {
-                "total": 10,
-                "flagged_total": 4,
-                "flagged_good": 1,
-                "flagged_bad": 2,
-                "passed_good": 1,
-                "passed_bad": 1,
-            }
+            {"score_bin": 20, "cnt": 6, "good_cnt": 1, "bad_cnt": 1},
+            {"score_bin": 60, "cnt": 4, "good_cnt": 1, "bad_cnt": 2},
         ],
     )
     list_calls = 0
@@ -3311,23 +3323,14 @@ def test_scoring_threshold_preview_skips_list_labels_when_zero_and_splits_cache_
     assert list_calls == 0
     assert res_zero["flagged"]["unlabeled"] == 4
 
-    # (n_good=1, n_bad=2) and (n_good=2, n_bad=1) share the same sum (3) but must not share a cache entry.
+    # (n_good=1, n_bad=2) and (n_good=2, n_bad=1) share the same sum (3) but must not share label cache entries.
     _ss._analytics_cache.clear()
     ch_calls = 0
 
     def _counting_query(_sid: str, _sql: str, _params=()):
         nonlocal ch_calls
         ch_calls += 1
-        return [
-            {
-                "total": 10,
-                "flagged_total": 4,
-                "flagged_good": 0,
-                "flagged_bad": ch_calls,
-                "passed_good": 0,
-                "passed_bad": 0,
-            }
-        ]
+        return [{"score_bin": 80, "cnt": 4, "good_cnt": 0, "bad_cnt": ch_calls}, {"score_bin": 10, "cnt": 6}]
 
     monkeypatch.setattr(_sa, "query_logs", _counting_query)
     monkeypatch.setattr("backend.scoring.counts_by_label", lambda _sid: {"good": 1, "bad": 2, "neutral": 0})
@@ -3338,10 +3341,15 @@ def test_scoring_threshold_preview_skips_list_labels_when_zero_and_splits_cache_
     second = _ss.scoring_threshold_preview(
         request=_fake_request(None), service_id="svc-tp-key", threshold=50, since_hours=24
     )
+    # Slider drag with warm histogram + labels must hit neither ClickHouse nor list_labels.
+    drag = _ss.scoring_threshold_preview(
+        request=_fake_request(None), service_id="svc-tp-key", threshold=75, since_hours=24
+    )
     assert ch_calls == 2
     assert list_calls == 2
     assert first["flagged"]["bad"] == 1
     assert second["flagged"]["bad"] == 2
+    assert drag["flagged"]["bad"] == 2 and drag["_is_cached"] is True
 
 
 @pytest.mark.no_postgres
@@ -3391,7 +3399,7 @@ def test_scoring_analytics_composite_promotes_debug_queries(monkeypatch) -> None
     assert len(top_hits) == 1
     assert res["health"]["_debug_queries"] == comp_hits
 
-    # Partial warm cache still promotes cached child _debug_queries alongside newly executed agg.
+    # Partial warm cache promotes only newly executed queries and never replays stale cached child queries.
     for prefix in ("score-distribution", "compliance-breakdown", "latency-timeseries"):
         for k in [k for k in list(_ss._analytics_cache.keys()) if k and k[0] == prefix]:
             del _ss._analytics_cache[k]
@@ -3400,7 +3408,15 @@ def test_scoring_analytics_composite_promotes_debug_queries(monkeypatch) -> None
     warm_promoted = warm_res.get("_debug_queries")
     assert isinstance(warm_promoted, list)
     assert any("scoring:composite" in q["sql"] for q in warm_promoted)
-    assert any("ORDER BY edge_score DESC" in q["sql"] for q in warm_promoted)
+    assert not any("ORDER BY edge_score DESC" in q["sql"] for q in warm_promoted)
+    assert "_debug_queries" not in warm_res["top_flagged"]
+
+    # Full warm cache hit omits replayed _debug_queries so page_query_ms stays 0ms.
+    _QUERIES.set([])
+    full_warm = _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-dbg", since_hours=24)
+    assert full_warm.get("_debug_queries") == []
+    assert full_warm["health"]["_is_cached"] is True
+    assert "_debug_queries" not in full_warm["health"]
 
     # Disabled DEBUG_RESPONSES must omit _debug_queries from the composite response.
     monkeypatch.delenv("DEBUG_RESPONSES", raising=False)
@@ -3408,3 +3424,162 @@ def test_scoring_analytics_composite_promotes_debug_queries(monkeypatch) -> None
     _QUERIES.set([])
     no_dbg = _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-dbg", since_hours=24)
     assert "_debug_queries" not in no_dbg
+
+
+@pytest.mark.no_postgres
+def test_query_logs_does_not_double_record_clickhouse_client_telemetry(monkeypatch):
+    from backend.core.clickhouse import ClickHouseClient
+    from backend.routers.session_scoring import scoring_analytics as _sa
+    from backend.utils.telemetry import clear_queries, get_queries, track_query
+
+    monkeypatch.setattr(_sa, "_enforce_scoring_service_scope", lambda *_a, **_kw: None)
+    monkeypatch.setattr(_sa, "get_source_for_service", lambda _sid: {"name": _sid})
+
+    class _RealLikeCH(ClickHouseClient):
+        def __init__(self) -> None:
+            pass
+
+        def execute(self, sql: str, params=None, *, settings=None, rewrite_cf=True):
+            track_query({"sql": sql, "time_ms": 12.5, "engine": "ClickHouse", "clickhouse": {"source": "fact"}})
+            return [{"ok": 1}]
+
+    clear_queries()
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda _sid: SimpleNamespace(client=_RealLikeCH())),
+    )
+    assert _sa.query_logs("svc-ch", "SELECT 1") == [{"ok": 1}]
+    assert len(get_queries()) == 1
+    assert get_queries()[0]["clickhouse"]["source"] == "fact"
+
+    # Non-CH client that tracks itself also does not double-append.
+    clear_queries()
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(
+            resolve=lambda _sid: SimpleNamespace(
+                client=SimpleNamespace(
+                    execute=lambda sql, _p=None: (
+                        track_query({"sql": sql, "time_ms": 3.0, "engine": "ClickHouse"}),
+                        [{"ok": 2}],
+                    )[1]
+                )
+            )
+        ),
+    )
+    assert _sa.query_logs("svc-ch", "SELECT 2") == [{"ok": 2}]
+    assert len(get_queries()) == 1
+
+    # Non-CH fake without track_query keeps the fallback append.
+    clear_queries()
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(
+            resolve=lambda _sid: SimpleNamespace(client=SimpleNamespace(execute=lambda _s, _p=None: [{"ok": 3}]))
+        ),
+    )
+    assert _sa.query_logs("svc-ch", "SELECT 3") == [{"ok": 3}]
+    assert len(get_queries()) == 1
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_scoring_threshold_preview_histogram_chdb_parity(monkeypatch) -> None:
+    import json
+
+    chdb = pytest.importorskip("chdb")
+    from backend.core.clickhouse.client import rewrite_materialized_cf_sql
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    sess = chdb.session.Session()
+    bid = "33333333-3333-3333-3333-333333333333"
+    sess.query("DROP TABLE IF EXISTS high_scale_batch_publications")
+    sess.query("DROP TABLE IF EXISTS request_facts_v2")
+    try:
+        sess.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        sess.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{bid}', 'visible', 1)")
+        sess.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "client_ip Nullable(IPv6), url String, country LowCardinality(String), "
+            "custom_fields Map(String, String), capture_v1 UInt32 DEFAULT 0, "
+            "_cf_ua String DEFAULT '', _cf_status Nullable(UInt16), _cf_edge Nullable(UInt8), "
+            "_cf_edge_cookie_compliance LowCardinality(String) DEFAULT '', "
+            "_cf_edge_score Nullable(Float64), _cf_edge_score_exec_us Nullable(Int64), "
+            "_cf_edge_score_l1 Nullable(Float64), _cf_edge_score_l2 Nullable(Float64), "
+            "_cf_edge_score_reason LowCardinality(String) DEFAULT '', "
+            "_cf_edge_score_rtt_us Nullable(Int64), _cf_edge_sid String DEFAULT ''"
+            ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+        )
+        sess.query(
+            "INSERT INTO request_facts_v2 "
+            "(service_id, event_timestamp, batch_id, client_ip, url, country, custom_fields, capture_v1, "
+            "_cf_edge_score, _cf_edge_sid) VALUES "
+            f"('svc1', '2026-12-01 01:00:00', '{bid}', toIPv6('198.51.100.1'), '/a', 'US', map(), 31, 49.99, 's-frac'), "
+            f"('svc1', '2026-12-01 01:01:00', '{bid}', toIPv6('198.51.100.1'), '/b', 'US', map(), 31, 50.0, 's-50'), "
+            f"('svc1', '2026-12-01 01:02:00', '{bid}', toIPv6('198.51.100.1'), '/c', 'US', map(), 31, -5.2, 's-neg'), "
+            f"('svc1', '2026-12-01 01:03:00', '{bid}', toIPv6('198.51.100.1'), '/d', 'US', map(), 31, 105.5, 's-high'), "
+            f"('svc1', '2026-12-01 01:04:00', '{bid}', toIPv6('198.51.100.1'), '/e', 'US', map(), 31, 0.0, 's-zero'), "
+            f"('svc1', '2026-12-01 01:05:00', '{bid}', toIPv6('198.51.100.1'), '/f', 'US', map(), 31, nan, 's-nan')"
+        )
+        ts_pred = (
+            "timestamp >= toDateTime64('2026-12-01 00:00:00', 3, 'UTC') "
+            "AND timestamp < toDateTime64('2026-12-01 06:00:00', 3, 'UTC')"
+        )
+
+        def _exec(_sid: str, sql: str, params=()):
+            bound = dict(params) if isinstance(params, dict) else {}
+            rw = rewrite_materialized_cf_sql(sql, bound).replace("{service_id:String}", "'svc1'")
+            for k, v in bound.items():
+                rw = rw.replace(f"{{{k}:String}}", f"'{v}'")
+            assert "custom_fields[" not in rw
+            return [json.loads(line) for line in str(sess.query(rw, "JSONEachRow")).splitlines() if line]
+
+        monkeypatch.setattr(_sa, "query_logs", _exec)
+        src = _sa._scoring_source("t", set(), ts_predicate=ts_pred)
+        pairs = [
+            ("s-frac", "good"),
+            ("s-50", "bad"),
+            ("s-neg", "good"),
+            ("s-high", "bad"),
+            ("s-zero", "good"),
+            ("s-nan", "good"),
+        ]
+        hist = _sa._fetch_threshold_hist("svc1", src, ts_pred, pairs)
+        label_hist = _sa._fetch_threshold_hist("svc1", src, ts_pred, pairs, labels_only=True)
+        assert label_hist["good_bins"] == hist["good_bins"]
+        assert label_hist["bad_bins"] == hist["bad_bins"]
+        assert _sa._fetch_threshold_hist("svc1", src, ts_pred, [("s-zero", "neutral")], labels_only=True) == {
+            "good_bins": [0] * 102,
+            "bad_bins": [0] * 102,
+        }
+        expected_scores = [
+            (49.99, "good"),
+            (50.0, "bad"),
+            (-5.2, "good"),
+            (105.5, "bad"),
+            (0.0, "good"),
+            (float("nan"), "good"),
+        ]
+        for t in (0, 49, 50, 75, 99, 100):
+            got = _sa._slice_threshold_hist(
+                hist["total_bins"], hist["nan_total"], hist["good_bins"], hist["bad_bins"], t
+            )
+            assert got == {
+                "total": len(expected_scores),
+                "flagged_total": sum(1 for x, _ in expected_scores if x >= t),
+                "flagged_good": sum(1 for x, lbl in expected_scores if x >= t and lbl == "good"),
+                "flagged_bad": sum(1 for x, lbl in expected_scores if x >= t and lbl == "bad"),
+                "passed_good": sum(1 for x, lbl in expected_scores if x < t and lbl == "good"),
+                "passed_bad": sum(1 for x, lbl in expected_scores if x < t and lbl == "bad"),
+            }
+    finally:
+        sess.query("DROP TABLE IF EXISTS request_facts_v2")
+        sess.query("DROP TABLE IF EXISTS high_scale_batch_publications")
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)

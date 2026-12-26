@@ -171,11 +171,16 @@ describe("closed-hour manifest cache", () => {
       }
       return originalPut(url, value);
     }) as unknown as Cache["put"];
-    const fetchJson = Object.assign(vi.fn(async (url: string) => ({
-      files: [original], complete: true, next_cursor: null, catalog_generation: 7,
-      ...(new URL(url, "http://local").searchParams.get("summaries") === "1"
-        ? { summary_files: [] } : {}),
-    })), { manifestCacheScope: () => scope });
+    const fetchJson = Object.assign(vi.fn(async (url: string) => {
+      const params = new URL(url, "http://local").searchParams;
+      return {
+        files: [original], complete: true, next_cursor: null, catalog_generation: 7,
+        ...(params.get("summaries") === "1" ? { summary_files: [] } : {}),
+        ...(params.has("since_generation") ? {
+          base_generation: Number(params.get("since_generation")), changes: [], summary_partitions: [],
+        } : {}),
+      };
+    }), { manifestCacheScope: () => scope });
     observeManifestCommit(fetchJson, { type: "ready", generation: 7 });
     const old = fetchManifest(
       fetchJson, iso(T0), iso(T0 + H), undefined, undefined, undefined, summaries,
@@ -199,7 +204,7 @@ describe("closed-hour manifest cache", () => {
         ? { status: "rejected", reason: { status: 503, code: "catalog_head_behind" } }
         : { status: "fulfilled", value: { files: [original], catalogGeneration: 7 } });
     }
-    expect(fetchJson).toHaveBeenCalledTimes(1);
+    expect(fetchJson).toHaveBeenCalledTimes(advanced ? 3 : 1);
   });
 
   it.each([
@@ -225,7 +230,7 @@ describe("closed-hour manifest cache", () => {
       }
       return {
         files: [fresh], summary_files: [], next_cursor: null, complete: true,
-        catalog_generation: request === 1 ? 7 : 8,
+        catalog_generation: headBehind ? 7 : request === 1 ? 7 : 8,
       };
     }), { manifestCacheScope: () => JSON.stringify(["failed-owner-floor", narrowed, headBehind]) });
     observeManifestCommit(fetchJson, { type: "ready", generation: 8 });
@@ -242,7 +247,7 @@ describe("closed-hour manifest cache", () => {
     expect(rawResult).toMatchObject(headBehind
       ? { status: "rejected", reason: { status: 503, code: "catalog_head_behind" } }
       : { status: "fulfilled", value: { files: [fresh], catalogGeneration: 8 } });
-    expect(fetchJson).toHaveBeenCalledTimes(headBehind ? 1 : 2);
+    expect(fetchJson).toHaveBeenCalledTimes(headBehind ? 3 : 2);
   });
 
   it("falls back when a covering listing lacks summaries before checking its generation", async () => {
@@ -332,11 +337,11 @@ describe("closed-hour manifest cache", () => {
       release();
     }
     const old = await before;
-    if (event === "commit") expect(old).toBeInstanceOf(ManifestRequestError);
+    if (event === "commit") expect(old).toMatchObject({ catalogGeneration: 8 });
     else expect(old).toMatchObject({ catalogGeneration: 7 });
     await expect(fetchManifest(fetchJson, iso(T0), iso(T0 + 2 * H)))
       .resolves.toMatchObject({ catalogGeneration: 8 });
-    expect(fetchJson).toHaveBeenCalledTimes(2);
+    expect(fetchJson).toHaveBeenCalledTimes(event === "commit" ? 3 : 2);
   });
 
   it("does not restore an older delta base when pre-refresh discovery finishes last", async () => {
@@ -2611,5 +2616,96 @@ describe("forked catalog listing", () => {
     const tie = await fetchManifest(tieFetch, iso(T0 + H), iso(T0 + 3 * H), undefined, "request", "summary");
     expect(tie.files).toEqual([hb(1, "narrow"), hb(2, "narrow")]);
     expect(tieFetch).not.toHaveBeenCalled();
+  });
+
+  it("retries HTTP 200 stale catalog_generation listings with [250, 1000]ms backoff and succeeds when generation catches up", async () => {
+    vi.useFakeTimers();
+    const flush = async () => {
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    };
+    try {
+      const fresh = file(T0 + H / 2);
+      let calls = 0;
+      const fetchJson = Object.assign(
+        vi.fn(async () => ({
+          files: [fresh],
+          next_cursor: null,
+          complete: true,
+          catalog_generation: ++calls < 3 ? 7 : 8,
+        })),
+        { manifestCacheScope: () => "stale-200-retry-succeed" },
+      );
+      observeManifestCommit(fetchJson, { type: "ready", generation: 8 });
+      const pending = fetchManifest(fetchJson, iso(T0), iso(T0 + H));
+      await flush();
+      expect(calls).toBe(1);
+      await vi.advanceTimersByTimeAsync(249);
+      expect(calls).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await flush();
+      expect(calls).toBe(2);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(calls).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(pending).resolves.toMatchObject({ files: [fresh], catalogGeneration: 8 });
+      expect(calls).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops retrying stale catalog_generation after [250, 1000]ms and throws catalog_head_behind", async () => {
+    vi.useFakeTimers();
+    const flush = async () => {
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    };
+    try {
+      let calls = 0;
+      const fetchJson = Object.assign(
+        vi.fn(async () => {
+          calls += 1;
+          return {
+            files: [file(T0 + H / 2)],
+            next_cursor: null,
+            complete: true,
+            catalog_generation: 7,
+          };
+        }),
+        { manifestCacheScope: () => "stale-200-retry-exhaust" },
+      );
+      observeManifestCommit(fetchJson, { type: "ready", generation: 8 });
+      const pending = fetchManifest(fetchJson, iso(T0), iso(T0 + H));
+      const settled = expect(pending).rejects.toMatchObject({
+        status: 503,
+        code: "catalog_head_behind",
+      });
+      await flush();
+      expect(calls).toBe(1);
+      await vi.advanceTimersByTimeAsync(250);
+      await flush();
+      expect(calls).toBe(2);
+      await vi.advanceTimersByTimeAsync(1000);
+      await settled;
+      expect(calls).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not double-retry catalog_head_behind thrown directly by fetchJson", async () => {
+    let calls = 0;
+    const fetchJson = Object.assign(
+      vi.fn(async () => {
+        calls += 1;
+        throw new ManifestRequestError(503, "catalog_head_behind");
+      }),
+      { manifestCacheScope: () => "upstream-503-no-double-retry" },
+    );
+    observeManifestCommit(fetchJson, { type: "ready", generation: 8 });
+    await expect(fetchManifest(fetchJson, iso(T0), iso(T0 + H))).rejects.toMatchObject({
+      status: 503,
+      code: "catalog_head_behind",
+    });
+    expect(calls).toBe(1);
   });
 });

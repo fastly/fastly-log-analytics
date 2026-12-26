@@ -2258,23 +2258,34 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
 
     class _RealBatchFakeClient(_BatchFakeClient):
         def __init__(self, *, with_crawler_row: bool = True) -> None:
-            rows: dict[str, list[dict[str, Any]]] = {"batch_origin_perf": [{"ok": 1}]}
+            rows: dict[str, list[dict[str, Any]]] = {
+                "batch_origin_perf": [{"ok": 1}],
+                "low_and_slow": [{"ip": "198.51.100.1"}],
+            }
             if with_crawler_row:
-                rows["crawler_disparity"] = [
+                rows["crawler_disparity_candidates"] = [{"bot_stem": "gptbot", "w_crawls": 100}]
+                rows["crawler_disparity_bots"] = [
                     {
-                        "label": "gptbot",
+                        "bot_stem": "gptbot",
+                        "raw_tok": "gptbot",
+                        "ua_dom": "",
                         "w_crawls": 100,
-                        "w_referrals": 0,
+                        "b_crawls": 0,
                         "w_bytes": 1000,
-                        "crawls_per_referral": 100.0,
-                        "baseline_crawls_per_referral": 0.0,
-                        "bytes_per_referral": 1000.0,
-                        "baseline_bytes_per_referral": 0.0,
-                        "bandwidth_share_pct": 0.0,
+                        "b_bytes": 0,
                     }
                 ]
             super().__init__(rows=rows)
             self._http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            if "/* insight:crawler_disparity_candidates */" in sql:
+                self.calls.append((sql, params or {}))
+                return self._rows.get("crawler_disparity_candidates", [])
+            if "/* insight:low_and_slow_candidates */" in sql:
+                self.calls.append((sql, params or {}))
+                return [{"ip": row["ip"]} for row in self._rows.get("low_and_slow", []) if row.get("ip")]
+            return super().execute(sql, params)
 
     def _run_window(
         client: _RealBatchFakeClient,
@@ -2306,13 +2317,18 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         assert "toDateTime(" not in shield_exact
         assert "sumIf(_sample_weight, is_w) AS w_cnt" in shield_exact
 
-        crawler_exact = exact_q["crawler_disparity"][0]
+        crawler_exact_cand = exact_q["crawler_disparity_candidates"][0]
+        crawler_exact_bots = exact_q["crawler_disparity_bots"][0]
+        crawler_exact_refs = exact_q["crawler_disparity_referrals"][0]
         crawler_exact_site = (
             exact_q["crawler_disparity_site_totals"][0].split("AS site_resp_total")[0].rsplit("greatest(", 1)[1]
         )
+        assert "toDateTime(" not in crawler_exact_cand
+        assert "toDateTime(" not in crawler_exact_refs
         assert "toDateTime(" not in crawler_exact_site
-        assert "sumIf(_sample_weight, is_w) AS w_cnt" in crawler_exact
-        assert "sumIf(bot_resp_bytes, is_w AND is_bot_ua) AS w_b" in crawler_exact
+        assert "sum(_sample_weight) AS w_crawls" in crawler_exact_cand
+        assert "sumIf(_sample_weight, is_w) AS w_crawls" in crawler_exact_bots
+        assert "sumIf(bot_resp_bytes, is_w) AS w_bytes" in crawler_exact_bots
 
         low_exact = exact_q["low_and_slow"][0]
         assert "toDateTime(" not in low_exact
@@ -2321,7 +2337,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         lat_exact = exact_q["batch_latency_dim"][0]
         assert "toDateTime(" not in lat_exact
         assert "countIf(is_w) AS w_total" in lat_exact
-        assert "if(countIf(dim = 1 AND is_w AND ottfb IS NOT NULL) >= 20," in lat_exact
+        assert "ottfb" not in lat_exact.split("CAST(NULL AS Nullable(Float64)) AS ottfb_p95", 1)[0]
 
         orig_exact = exact_q["batch_origin_perf"][0]
         assert "toDateTime(" not in orig_exact
@@ -2334,13 +2350,15 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         exact_24h_q = _run_window(exact_24h_client, "svc-rem-row-exact-24h", window_hours=24.0)
         assert "toDateTime(" not in exact_24h_q["shield_path_degradation"][0]
         assert "sumIf(_sample_weight, is_w) AS w_cnt" in exact_24h_q["shield_path_degradation"][0]
-        assert "sumIf(_sample_weight, is_w) AS w_cnt" in exact_24h_q["crawler_disparity"][0]
-        assert "sumIf(bot_resp_bytes, is_w AND is_bot_ua) AS w_b" in exact_24h_q["crawler_disparity"][0]
+        assert "sumIf(_sample_weight, is_w) AS w_crawls" in exact_24h_q["crawler_disparity_bots"][0]
+        assert "sumIf(bot_resp_bytes, is_w) AS w_bytes" in exact_24h_q["crawler_disparity_bots"][0]
 
-        # Empty crawler result skips the site_totals full scan.
+        # Empty crawler result skips bots, referrals, and site_totals scans.
         empty_crawler_client = _RealBatchFakeClient(with_crawler_row=False)
         _seed(empty_crawler_client, "svc-rem-row-empty-crawler", total_rows=1_000_000, earliest=start_24h, latest=end)
         empty_crawler_q = _run_window(empty_crawler_client, "svc-rem-row-empty-crawler", window_hours=24.0)
+        assert "crawler_disparity_bots" not in empty_crawler_q
+        assert "crawler_disparity_referrals" not in empty_crawler_q
         assert "crawler_disparity_site_totals" not in empty_crawler_q
 
         # (c) 21M est rows in 1h escalates to stride=20 across all 5 targets
@@ -2357,14 +2375,18 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         assert sum(int(b) - int(a) for a, b in shield_base_wins) == 180
         assert "sumIf(_sample_weight, is_w) * 20 AS w_cnt" in shield_sql
 
-        crawler_sql = dense_q["crawler_disparity"][0]
+        crawler_cand_sql = dense_q["crawler_disparity_candidates"][0]
+        crawler_bots_sql = dense_q["crawler_disparity_bots"][0]
+        crawler_refs_sql = dense_q["crawler_disparity_referrals"][0]
         crawler_site = dense_q["crawler_disparity_site_totals"][0]
         crawler_site_wins = _RANGE_RE_INS.findall(crawler_site)
         assert crawler_site_wins
         assert sum(int(b) - int(a) for a, b in crawler_site_wins) == 180
         assert ") * 20, 1)" in crawler_site
-        assert "sumIf(_sample_weight, is_w) * 20 AS w_cnt" in crawler_sql
-        assert "sumIf(bot_resp_bytes, is_w AND is_bot_ua) * 20 AS w_b" in crawler_sql
+        assert "sum(_sample_weight) * 20 AS w_crawls" in crawler_cand_sql
+        assert "sumIf(_sample_weight, is_w) * 20 AS w_crawls" in crawler_bots_sql
+        assert "sumIf(bot_resp_bytes, is_w) * 20 AS w_bytes" in crawler_bots_sql
+        assert "toDateTime(" in crawler_refs_sql
 
         low_sql = dense_q["low_and_slow"][0]
         assert "toDateTime(" not in low_sql
@@ -2376,7 +2398,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         assert len(lat_wins) == 2 and lat_wins[0] == lat_wins[1]
         assert int(lat_wins[0][1]) - int(lat_wins[0][0]) == 180
         assert "countIf(is_w) * 20 AS w_total" in lat_sql
-        assert "if(countIf(dim = 1 AND is_w AND ottfb IS NOT NULL) * 20 >= 20," in lat_sql
+        assert "CAST(NULL AS Nullable(Float64)) AS ottfb_p95" in lat_sql
 
         orig_sql = dense_q["batch_origin_perf"][0]
         orig_wins = _RANGE_RE_INS.findall(orig_sql)
@@ -2395,7 +2417,11 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
             row_sample_stride=20,
         )
         assert "countIf(is_w) * 20 AS w_total" in lat_max_20
-        assert "if(countIf(dim = 1 AND is_w AND ottfb IS NOT NULL) * 20 >= 20," in lat_max_20
+        assert "CAST(NULL AS Nullable(Float64)) AS ottfb_p95" in lat_max_20
+        ottfb_20 = batches._build_region_latency_ottfb(
+            ["us-east"], filter_clause="", window_hours=24.0, row_sample_stride=20
+        )
+        assert ottfb_20 is not None and "HAVING count() * 20 >= 20" in ottfb_20[0]
 
         lat_max_12, _ = batches._build_latency_dim(
             {"pop_latency_regression", "region_latency"},
@@ -2614,7 +2640,7 @@ def test_remaining_insights_row_count_sampling_chdb_equivalence() -> None:
         assert float(crawler_scaled[0]["w_crawls"]) == pytest.approx(280.0)
         assert float(crawler_scaled[0]["w_bytes"]) == pytest.approx(140_000.0)
 
-        # batch_latency_dim (includes ottfb_p95 threshold scaling fix)
+        # batch_latency_dim drops ottfb from the main scan; region_latency_ottfb fetches it on regressed regions.
         lat_exact_sql, _ = batches._build_latency_dim(
             {"region_latency"}, present=set(ALL_FIELDS), rollup_span=None, filter_clause="", row_sample_stride=1
         )
@@ -2627,7 +2653,17 @@ def test_remaining_insights_row_count_sampling_chdb_equivalence() -> None:
         assert lat_rows_out[0]["server_region"] == "us-east-1"
         assert int(lat_rows_out[0]["w_total"]) == 40
         assert int(lat_rows_out[0]["b_total"]) == 50
-        assert float(lat_rows_out[0]["ottfb_p95"]) == pytest.approx(250.0)
+        assert lat_rows_out[0]["ottfb_p95"] is None
+        ottfb_spec = batches._build_region_latency_ottfb(
+            ["us-east-1"],
+            filter_clause="",
+            window_start=start,
+            window_end=end,
+            row_sample_stride=20,
+        )
+        assert ottfb_spec is not None
+        ottfb_out = client.execute(ottfb_spec[0], {**params, **ottfb_spec[1]})
+        assert len(ottfb_out) == 1 and float(ottfb_out[0]["ottfb_p95"]) == pytest.approx(250.0)
 
         # batch_origin_perf
         orig_exact_sql, _ = batches._build_origin_perf(
@@ -3600,7 +3636,7 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
         assert expected_col in one_select
         assert ":Array(String)}" not in one_sql
 
-    # latency_dim uses constant UInt8 ARRAY JOIN, non-Nullable elapsed, and quantileIf(0.95).
+    # latency_dim uses constant UInt8 ARRAY JOIN, pure-LC guard ahead of elapsed, and drops ottfb from main scan.
     lat_all, _ = _build_latency_dim(
         {"pop_latency_regression", "region_latency", "city_latency_regressions"},
         present=present,
@@ -3612,25 +3648,25 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
     assert "GROUPING SETS" not in lat_all
     assert "arrayFilter(" not in lat_all
     assert "quantileTDigestIf(" not in lat_all
+    assert "custom_fields['ottfb']" not in lat_all
+    assert "CAST(NULL AS Nullable(Float64)) AS ottfb_p95" in lat_all
+    assert (
+        "(custom_fields['pop'] != '' OR custom_fields['server_region'] != '' OR custom_fields['city'] != '') "
+        "AND custom_fields['elapsed'] != ''"
+    ) in lat_all
     assert ", expanded AS (SELECT dim, multiIf(dim = 0, pop, dim = 1, server_region, city) AS key" in lat_all
     assert "ARRAY JOIN [toUInt8(0), toUInt8(1), toUInt8(2)] AS dim" in lat_all
     assert "WHERE multiIf(dim = 0, pop != '', dim = 1, server_region != '', city != '')" in lat_all
     assert "assumeNotNull(elapsed) AS elapsed" in lat_all
     assert "if(dim = 2, region_raw, toLowCardinality('')) AS r_raw" in lat_all
     assert "if(dim = 2, country_raw, toLowCardinality('')) AS c_raw" in lat_all
-    gated_ottfb = (
-        "if(event_timestamp >= {window_start:DateTime64(3)} "
-        "AND custom_fields['server_region'] != '' AND custom_fields['ottfb'] != '', "
-        "toFloat64OrNull(custom_fields['ottfb']), NULL) AS ottfb"
+    city_win_sub = (
+        lat_all.split("win_cities", 1)[0]
+        if "win_cities" in lat_all
+        else lat_all.split("GROUP BY custom_fields['city']", 1)[0]
     )
-    assert gated_ottfb in lat_all
-    assert (
-        "PREWHERE " in lat_all.split("win_cities", 1)[0]
-        or "custom_fields['city'] != '' AND custom_fields['elapsed'] != ''" in lat_all
-    )
+    assert "custom_fields['city'] != ''" in city_win_sub
     assert "FROM expanded GROUP BY dim, key, r_raw, c_raw" in lat_all
-    assert "if(dim = 1, if(countIf(dim = 1 AND is_w AND ottfb IS NOT NULL) * 4 >= 20," in lat_all
-    assert "quantileIf(0.95)(ottfb, dim = 1 AND is_w AND ottfb IS NOT NULL)" in lat_all
     assert "quantileIf(0.95)(elapsed, is_w) / 1000.0 AS w_p95" in lat_all
     assert "quantileIf(0.95)(elapsed, is_b) / 1000.0 AS b_p95" in lat_all
     assert ":Array(String)}" not in lat_all
@@ -3644,19 +3680,18 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
     assert "GROUPING SETS" not in lat_two
     assert "arrayFilter(" not in lat_two
     assert "quantileTDigestIf(" not in lat_two
-    assert gated_ottfb in lat_two
-    assert "if(dim = 1, if(countIf(dim = 1 AND is_w AND ottfb IS NOT NULL) >= 20," in lat_two
+    assert "custom_fields['ottfb']" not in lat_two
+    assert "CAST(NULL AS Nullable(Float64)) AS ottfb_p95" in lat_two
     assert "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS dim" in lat_two
     assert "if(dim = 0, pop, server_region) AS key" in lat_two
     assert "FROM expanded GROUP BY dim, key" in lat_two
 
     lat_reg, _ = _build_latency_dim({"region_latency"}, present=present, rollup_span=None, filter_clause="")
     assert "ARRAY JOIN" not in lat_reg and "WHERE server_region != '' GROUP BY server_region" in lat_reg
-    assert gated_ottfb in lat_reg
+    assert "custom_fields['ottfb']" not in lat_reg
+    assert "CAST(NULL AS Nullable(Float64)) AS ottfb_p95" in lat_reg
     assert "quantileTDigestIf(" not in lat_reg
     assert "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95" in lat_reg
-    assert "if(countIf(is_w AND ottfb IS NOT NULL) >= 20," in lat_reg
-    assert "quantileIf(0.95)(ottfb, is_w AND ottfb IS NOT NULL)" in lat_reg
 
     lat_city, _ = _build_latency_dim({"city_latency_regressions"}, present=present, rollup_span=None, filter_clause="")
     assert "ARRAY JOIN" not in lat_city and "WHERE city != '' GROUP BY city, region, country" in lat_city
@@ -3769,10 +3804,10 @@ def test_r46_hs_insights_queries_shape_and_chdb_parity() -> None:
         window_end=now,
     )
     assert (
-        "if(NOT is_bot_ua AND ip != '' AND ua != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0) AS is_ref_ua"
+        "if(NOT is_bot_ua AND ip != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0) AS is_ref_ua"
         in crawler_sql
     )
-    assert "if(custom_fields['ua'] != '', multiSearchAnyCaseInsensitive(custom_fields['ua'], " in crawler_sql
+    assert "multiSearchAnyCaseInsensitive(custom_fields['ua'], " in crawler_sql
     assert ") AS is_bot_ua" in crawler_sql
     assert "toLowCardinality(if(is_bot_ua AND raw_tok != ''," in crawler_sql
     assert "toLowCardinality(if(ua_ref_tok != '', ua_ref_tok," in crawler_sql
@@ -4026,7 +4061,13 @@ def test_r46_hs_insights_queries_shape_and_chdb_parity() -> None:
         assert set(lat_out) == {(0, 1, 1), (1, 0, 1), (1, 1, 0)}
         assert lat_out[(0, 1, 1)]["pop"] == "IAD" and lat_out[(0, 1, 1)]["ottfb_p95"] is None
         assert lat_out[(1, 0, 1)]["server_region"] == "us-east"
-        assert float(lat_out[(1, 0, 1)]["ottfb_p95"]) == pytest.approx(250.0)
+        assert lat_out[(1, 0, 1)]["ottfb_p95"] is None
+        ottfb_spec = batches._build_region_latency_ottfb(
+            ["us-east"], filter_clause="", window_hours=1.0, window_start=w_start, window_end=now
+        )
+        assert ottfb_spec is not None
+        ottfb_rows = client.execute(ottfb_spec[0], {**params, **ottfb_spec[1]})
+        assert len(ottfb_rows) == 1 and float(ottfb_rows[0]["ottfb_p95"]) == pytest.approx(250.0)
         assert lat_out[(1, 1, 0)]["city"] == "Ashburn" and lat_out[(1, 1, 0)]["ottfb_p95"] is None
 
         # Test all 3 dims + all 2-dim subsets + overflow win_asns fallback in batch_network_asn.
@@ -4138,7 +4179,8 @@ def test_r53_hs_insight_query_optimizations(monkeypatch: pytest.MonkeyPatch) -> 
         cand_pre, cand_rest = cand_sql.split("event_timestamp < {window_end:DateTime64(3)}", 1)[1].split(" WHERE ", 1)
         assert f"AND ({ip_pred})" in cand_pre
         assert ip_pred not in cand_rest.split(" GROUP BY ", 1)[0]
-        assert f"(countIf({conn_expr} > 0) >= 5 AND max({conn_expr}) >= 50)" in cand_sql
+        assert "(ca_w_total >= 5 AND max_reqs >= 50)" in cand_sql
+        assert f"maxIf({conn_expr}, {conn_expr} > 0) AS max_reqs" in cand_sql
 
         fb_sql, _ = _build_ip_outlier(
             {"request_size_anomaly", "connection_abuse"},
@@ -4211,3 +4253,322 @@ def test_r53_hs_insight_query_optimizations(monkeypatch: pytest.MonkeyPatch) -> 
         "FROM (SELECT g_ref, ref_stem, ref_cons, is_w, is_b, ip_state, bots FROM with_bots "
         "WHERE length(bots) > 0 AND (g_ref = 0 OR (min_g_ref = 1 AND rn = 1))) AS wb ARRAY JOIN bots AS b"
     ) in expanded_seg
+
+
+def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.insights.batches import (
+        _build_ip_outlier_baseline,
+        _build_ip_outlier_candidates,
+        _build_ip_outlier_finalists,
+        _build_latency_dim,
+        _build_network_asn_candidates,
+        _build_network_asn_phase2_specs,
+        _build_region_latency_ottfb,
+        _ip_outlier_finalists,
+        _merge_ip_outlier_phase3,
+        _merge_network_asn_phase2,
+        _parse_ip_outlier_candidates,
+    )
+
+    present = set(ALL_FIELDS)
+    now = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=24)
+    b_start = w_start - timedelta(hours=168)
+
+    # 1. low_and_slow 2-phase SQL (v1 and v2 with url_is_probe).
+    for flag, has_probe, expected_ip_pre in (
+        ("false", False, "client_ip != ''"),
+        ("true", True, "url_is_probe = 1 AND isNotNull(client_ip)"),
+    ):
+        table = "request_facts_v2" if flag == "true" else "request_facts"
+        ls_c = sql_queries.low_and_slow_candidates_sql(table=table, has_url_is_probe=has_probe)
+        assert "LIMIT 2001" in ls_c
+        assert "toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp))) >= 600" in ls_c
+        assert "< 0.2" not in ls_c
+        assert expected_ip_pre in ls_c
+        if flag == "false":
+            assert "url" not in ls_c
+        ls_p2 = sql_queries.low_and_slow_sql(
+            "client_ip IN JSONExtract({cand_ls_ip_0:String}, 'Array(String)')",
+            table=table,
+            has_url_is_probe=has_probe,
+        )
+        assert "toUnixTimestamp(event_timestamp) AS sec" not in ls_p2
+        assert "toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp)))" in ls_p2
+        if has_probe:
+            assert "url_is_probe = 1" in ls_p2
+        assert sql_queries._PROBE_PREWHERE in ls_p2.split(" WHERE (", 1)[1]
+
+    # 2. low_and_slow evaluator short-circuit + fallback when >2000 candidates.
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ALL_FIELDS)
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
+
+    class _R56Client(_BatchFakeClient):
+        def __init__(self, ls_cands: list[dict[str, Any]], lat_rows: list[dict[str, Any]] | None = None) -> None:
+            rows: dict[str, list[dict[str, Any]]] = {}
+            if lat_rows is not None:
+                rows["batch_latency_dim"] = lat_rows
+            super().__init__(rows=rows)
+            self._ls_cands = ls_cands
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            if "/* insight:low_and_slow_candidates */" in sql:
+                self.calls.append((sql, params or {}))
+                return self._ls_cands
+            return super().execute(sql, params)
+
+    empty_ls_client = _R56Client([], lat_rows=[])
+    evaluator._evaluate(
+        SimpleNamespace(service_id="svc-r56-empty", client=empty_ls_client),  # type: ignore[arg-type]
+        24.0,
+        168.0,
+        None,
+        now.isoformat(),
+        False,
+        "",
+        {},
+        frozenset(ALL_FIELDS),
+        bypass_history_cache=True,
+    )
+    empty_q = empty_ls_client.queries()
+    assert "low_and_slow_candidates" in empty_q and "low_and_slow" not in empty_q
+    assert "region_latency_ottfb" not in empty_q
+
+    ov_ls_client = _R56Client([{"ip": f"198.51.100.{i % 250}"} for i in range(2001)])
+    evaluator._evaluate(
+        SimpleNamespace(service_id="svc-r56-ov", client=ov_ls_client),  # type: ignore[arg-type]
+        24.0,
+        168.0,
+        None,
+        now.isoformat(),
+        False,
+        "",
+        {},
+        frozenset(ALL_FIELDS),
+        bypass_history_cache=True,
+    )
+    assert "client_ip IN JSONExtract(" not in ov_ls_client.queries()["low_and_slow"][0]
+
+    # 3. latency_dim pure-LC guard precedes elapsed; win_cities omits elapsed; ottfb follow-up only when regressed.
+    for flag, lc_guard, el_guard in (
+        (
+            "false",
+            "(custom_fields['pop'] != '' OR custom_fields['server_region'] != '' OR custom_fields['city'] != '')",
+            "custom_fields['elapsed'] != ''",
+        ),
+        (
+            "true",
+            "(custom_fields['pop'] != '' OR custom_fields['server_region'] != '' OR custom_fields['city'] != '')",
+            "isNotNull(`_cf_elapsed`)",
+        ),
+    ):
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", flag)
+        lat_sql, _ = _build_latency_dim(
+            {"pop_latency_regression", "region_latency", "city_latency_regressions"},
+            present=present,
+            rollup_span=None,
+            filter_clause="",
+            baseline_hours=168.0,
+            window_hours=24.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=now,
+        )
+        assert f"{lc_guard} AND {el_guard}" in lat_sql
+        assert "ottfb" not in lat_sql.split("CAST(NULL AS Nullable(Float64)) AS ottfb_p95", 1)[0]
+        city_sub = lat_sql.split("IN (SELECT custom_fields['city']", 1)[1].split("GROUP BY ", 1)[0]
+        assert el_guard not in city_sub
+        assert _build_region_latency_ottfb([], filter_clause="") is None
+        ottfb_spec = _build_region_latency_ottfb(["us-east"], filter_clause="", window_hours=24.0)
+        assert ottfb_spec is not None and "/* insight:region_latency_ottfb */" in ottfb_spec[0]
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
+    reg_client = _R56Client(
+        [],
+        lat_rows=[
+            {
+                "g_pop": 1,
+                "g_reg": 0,
+                "g_city": 1,
+                "pop": "",
+                "server_region": "us-east",
+                "city": "",
+                "region": "",
+                "country": "",
+                "w_p95": 500.0,
+                "b_p95": 100.0,
+                "w_total": 30,
+                "b_total": 60,
+                "ottfb_p95": None,
+            }
+        ],
+    )
+    evaluator._evaluate(
+        SimpleNamespace(service_id="svc-r56-reg", client=reg_client),  # type: ignore[arg-type]
+        24.0,
+        168.0,
+        None,
+        now.isoformat(),
+        False,
+        "",
+        {},
+        frozenset(ALL_FIELDS),
+        bypass_history_cache=True,
+    )
+    assert "region_latency_ottfb" in reg_client.queries()
+
+    # 4. history query aggregates by (hour_bucket, batch_id) and preserves caller/default max_threads.
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr("backend.high_scale.insights.evaluator.is_real_clickhouse_client", lambda _c: True)
+
+    class _SettingsClient:
+        def __init__(self) -> None:
+            self.hist_settings: list[Any] = []
+            self.hist_sql: str = ""
+
+        def execute(
+            self, sql: str, params: dict[str, Any] | None = None, *, settings: dict[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            if "/* insight:history */" in sql:
+                self.hist_sql = sql
+                self.hist_settings.append(settings)
+                return [{"earliest": None, "window_total": 0, "hours": []}]
+            return []
+
+    for q_settings, expected_mt in ((None, None), ({"max_threads": "8"}, "8"), ({"max_threads": "3"}, "3")):
+        sc = _SettingsClient()
+        evaluator._evaluate(
+            SimpleNamespace(service_id=f"svc-r56-mt-{expected_mt}", client=sc),  # type: ignore[arg-type]
+            1.0,
+            24.0,
+            None,
+            now.isoformat(),
+            False,
+            "",
+            {},
+            frozenset(ALL_FIELDS),
+            query_settings=q_settings,
+            bypass_history_cache=True,
+        )
+        assert "GROUP BY hour_bucket, batch_id) GROUP BY hour_bucket)" in sc.hist_sql
+        assert "sum(cityHash64(batch_id) * b_rows) AS h_checksum" in sc.hist_sql
+        assert sc.hist_settings[0].get("optimize_aggregation_in_order") == "1"
+        assert sc.hist_settings[0].get("max_threads") == expected_mt
+
+    # 5. batch_ip_outlier 3-phase: w_stride scaling, empty detector column skipping, exact tail filter, Phase 3.
+    for flag, rs_col, ca_col in (
+        ("false", "req_header_bytes", "conn_requests"),
+        ("true", "_cf_req_header_bytes", "_cf_conn_requests"),
+    ):
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", flag)
+        io_c = _build_ip_outlier_candidates(
+            {"request_size_anomaly", "connection_abuse"},
+            present=present,
+            rollup_span=None,
+            filter_clause="",
+            window_hours=24.0,
+            window_start=w_start,
+            window_end=now,
+        )
+        assert "countIf(" in io_c and ") * 4 AS rs_w_total" in io_c and ") * 4 AS ca_w_total" in io_c
+        rs_only_win = [{"k": "198.51.100.1", "rs_w_total": 4, "max_bytes": 900.0, "avg_bytes": 500.0}]
+        parsed_rs = _parse_ip_outlier_candidates({"request_size_anomaly", "connection_abuse"}, rs_only_win)
+        assert parsed_rs is not None and parsed_rs["rs_ips"] == ["198.51.100.1"] and parsed_rs["ca_ips"] == []
+        rs_b = _build_ip_outlier_baseline(
+            {"request_size_anomaly", "connection_abuse"},
+            rs_only_win,
+            filter_clause="",
+            baseline_hours=168.0,
+            baseline_start=b_start,
+            window_start=w_start,
+        )
+        assert rs_b is not None
+        assert rs_col in rs_b[0] and ca_col not in rs_b[0]
+        assert "quantile" not in rs_b[0] and "TDigest" not in rs_b[0]
+        assert _ip_outlier_finalists(
+            {"request_size_anomaly", "connection_abuse"},
+            rs_only_win,
+            [{"ip": "198.51.100.1", "rs_b_total": 20, "rs_b_hi": 2}],
+        ) == ([], [])
+        rs_fin, ca_fin = _ip_outlier_finalists(
+            {"request_size_anomaly", "connection_abuse"},
+            rs_only_win,
+            [{"ip": "198.51.100.1", "rs_b_total": 20, "rs_b_hi": 1}],
+        )
+        assert rs_fin == ["198.51.100.1"] and ca_fin == []
+        fin_spec = _build_ip_outlier_finalists(
+            rs_fin, ca_fin, filter_clause="", baseline_hours=168.0, baseline_start=b_start, window_start=w_start
+        )
+        assert fin_spec is not None and "quantileExactIf(0.95)" in fin_spec[0] and ca_col not in fin_spec[0]
+        merged_io = _merge_ip_outlier_phase3(
+            rs_only_win, [{"ip": "198.51.100.1", "rs_b_p95": 100.0, "rs_b_total": 20}], rs_fin, ca_fin
+        )
+        assert merged_io[0]["max_bytes"] == 900.0 and merged_io[0]["rs_b_p95"] == 100.0
+
+    # 6. batch_network_asn 2-phase: mdd median in Phase 1, native UInt32/UInt16 v2, exact (asn, metro) zip, split nah.
+    win_nasn = [
+        {
+            "kind": "nah_asn",
+            "k": "15169",
+            "k2": "",
+            "w_total": 60,
+            "w_ploss": 0.05,
+            "w_jitter": 100.0,
+            "w_retrans": 0.1,
+        },
+        {"kind": "amp", "k": "7922", "k2": "501", "w_total": 25, "amp_w_med": 80.0},
+        {"kind": "mdd_metro", "k": "502", "w_total": 30, "mdd_w_med": 20000.0},
+    ]
+    for flag in ("false", "true"):
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", flag)
+        cand_nasn = _build_network_asn_candidates(
+            {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"},
+            present=present,
+            rollup_span=None,
+            filter_clause="",
+            window_hours=24.0,
+            window_start=w_start,
+            window_end=now,
+        )
+        assert "quantileIf(0.50)(delivery_rate, is_mdd) AS mdd_rate" in cand_nasn
+        specs, ov = _build_network_asn_phase2_specs(
+            {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"},
+            win_nasn,
+            filter_clause="",
+            baseline_hours=168.0,
+            baseline_start=b_start,
+            window_start=w_start,
+        )
+        assert not ov and set(specs) == {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"}
+        nah_sql, _ = specs["network_asn_health"]
+        amp_sql, _ = specs["asn_metro_performance"]
+        mdd_sql, _ = specs["metro_delivery_degradation"]
+        assert "ploss" in nah_sql
+        if flag == "true":
+            assert "`_cf_rtt_var`" not in nah_sql and "`_cf_retrans`" not in nah_sql
+        else:
+            assert "custom_fields['rtt_var']" not in nah_sql and "custom_fields['retrans']" not in nah_sql
+        assert "quantileTDigest" not in amp_sql and "quantileTDigest" not in mdd_sql
+        assert "arrayZip(" in amp_sql
+        assert "event_timestamp < {window_start:DateTime64(3)}" in nah_sql
+        if flag == "true":
+            assert "toString(" not in nah_sql and "toString(" not in amp_sql and "toString(" not in mdd_sql
+            assert "'Array(UInt32)'" in nah_sql and "'Array(UInt32)'" in amp_sql and "'Array(UInt16)'" in amp_sql
+            assert "'Array(UInt16)'" in mdd_sql
+        else:
+            amp_pre, amp_where = amp_sql.split(" PREWHERE ", 1)[1].rsplit(" WHERE ", 1)
+            mdd_pre, mdd_where = mdd_sql.split(" PREWHERE ", 1)[1].rsplit(" WHERE ", 1)
+            assert "tcp_rtt" not in amp_pre and "custom_fields['tcp_rtt'] != ''" in amp_where
+            assert "delivery_rate" not in mdd_pre and "custom_fields['delivery_rate'] != ''" in mdd_where
+    merged_nasn = _merge_network_asn_phase2(
+        win_nasn,
+        {
+            "network_asn_health": [
+                {"asn_str": "15169", "b_ploss": 0.0, "b_jitter": None, "b_retrans": None, "nah_b_total": 120}
+            ],
+            "asn_metro_performance": [{"asn_str": "7922", "metro": "501", "amp_b_med": 40.0, "amp_b_total": 60}],
+            "metro_delivery_degradation": [{"metro": "502", "mdd_b_med": 50000.0, "mdd_b_total": 60}],
+        },
+    )
+    assert len(merged_nasn) == 3

@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useEffect, useRef } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Database, RefreshCw, Loader2, ChevronDown, X } from 'lucide-react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { cn } from '@/lib/utils'
@@ -10,7 +10,21 @@ import type { CronRun } from './useLogsPageState'
 
 type ConsoleLine = { _id?: string; type: string; message?: string; file_name?: string; [key: string]: unknown }
 
-function formatCloudCronRunLines(job?: CronRun): ConsoleLine[] {
+function parseDetailsJson(raw: unknown): Record<string, unknown> | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  try {
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+  } catch {
+    return null
+  }
+}
+
+function hasFullCronDetails(details: Record<string, unknown> | null): boolean {
+  return Boolean(details && ('execution_metrics' in details || 'worker_executions_metrics' in details))
+}
+
+function formatCloudCronRunLines(job?: CronRun, detailsOverride?: string | null): ConsoleLine[] {
   if (!job) {
     return [{ _id: 'cloud-empty', type: 'status', message: 'No details recorded for this Cloud cron run.' }]
   }
@@ -47,14 +61,7 @@ function formatCloudCronRunLines(job?: CronRun): ConsoleLine[] {
   const resourceBits: string[] = []
   if (typeof raw.backend_requests_used === 'number') resourceBits.push(`backend_calls=${raw.backend_requests_used}`)
   if (typeof raw.kv_ops === 'number') resourceBits.push(`kv_ops=${raw.kv_ops}`)
-  let details: Record<string, unknown> | null = null
-  if (typeof raw.details_json === 'string' && raw.details_json.trim()) {
-    try {
-      const parsed = JSON.parse(raw.details_json)
-      if (parsed && typeof parsed === 'object') details = parsed as Record<string, unknown>
-    } catch {
-    }
-  }
+  const details = parseDetailsJson(detailsOverride ?? raw.details_json)
   const exec = details?.execution_metrics as Record<string, unknown> | undefined
   if (exec && typeof exec.heap_mib === 'number') resourceBits.push(`heap=${exec.heap_mib}MiB`)
   if (resourceBits.length > 0) {
@@ -107,7 +114,49 @@ export function CronLiveLog({
   const { lines: sseLines, status: sseStatus, start, stop } = useSSE()
   const startedForRunId = useRef<number | string | undefined>(undefined)
   const doneFiredForRunId = useRef<number | string | undefined>(undefined)
+  const [fullDetails, setFullDetails] = useState<{ runId: number | string; detailsJson: string } | null>(null)
   const { full, abbr } = useDateFormat()
+
+  const rawJob = job as Record<string, unknown> | undefined
+  const jobStartedAt = typeof job?.started_at === 'string' ? job.started_at : null
+  const jobDurationS = typeof job?.duration_s === 'number' && Number.isFinite(job.duration_s) ? job.duration_s : 0
+  const jobTask = typeof job?.task === 'string' ? job.task : null
+  const jobRunId = typeof rawJob?.run_id === 'string' && rawJob.run_id ? rawJob.run_id : null
+  const jobEventId = typeof rawJob?.event_id === 'string' && rawJob.event_id ? rawJob.event_id : null
+  const jobDetailsJson = typeof rawJob?.details_json === 'string' ? rawJob.details_json : null
+
+  useEffect(() => {
+    if (!isPersistedCloudRun || !jobStartedAt || runId === undefined) return
+    if (hasFullCronDetails(parseDetailsJson(jobDetailsJson))) return
+    const startedMs = Date.parse(jobStartedAt)
+    if (!Number.isFinite(startedMs)) return
+    const durationMs = Math.max(0, Math.round(jobDurationS * 1000))
+    const controller = new AbortController()
+    const from = new Date(startedMs - 1000).toISOString()
+    const to = new Date(startedMs + durationMs + 1000).toISOString()
+    void import('@/lib/cloud-engine/telemetry/client')
+      .then(({ queryOpsLogs }) =>
+        queryOpsLogs('cron_runs', { from, to }, {
+          signal: controller.signal,
+          columns: ['run_id', 'event_id', 'cron_kind', 'started_at', 'details_json'],
+        }),
+      )
+      .then((res) => {
+        if (controller.signal.aborted) return
+        const match = res.rows.find((row) =>
+          (jobRunId && row.run_id === jobRunId) ||
+          (jobEventId && row.event_id === jobEventId) ||
+          (jobTask && row.cron_kind === jobTask && Number(row.started_at) === startedMs),
+        )
+        if (match && typeof match.details_json === 'string' && match.details_json.trim()) {
+          setFullDetails({ runId, detailsJson: match.details_json })
+        }
+      })
+      .catch(() => {})
+    return () => {
+      controller.abort()
+    }
+  }, [isPersistedCloudRun, runId, jobStartedAt, jobDurationS, jobTask, jobRunId, jobEventId, jobDetailsJson])
 
   useEffect(() => {
     if (isPersistedCloudRun) return
@@ -124,7 +173,8 @@ export function CronLiveLog({
     }
   }, [isPersistedCloudRun, runId, start, stop])
 
-  const lines: ConsoleLine[] = isPersistedCloudRun ? formatCloudCronRunLines(job) : (sseLines as ConsoleLine[])
+  const detailsOverride = fullDetails && fullDetails.runId === runId ? fullDetails.detailsJson : null
+  const lines: ConsoleLine[] = isPersistedCloudRun ? formatCloudCronRunLines(job, detailsOverride) : (sseLines as ConsoleLine[])
   const status = isPersistedCloudRun ? 'done' : sseStatus
 
   useEffect(() => {

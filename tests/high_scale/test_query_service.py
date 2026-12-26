@@ -3800,6 +3800,8 @@ class _InsightsClient:
             ]
         if name == "crawler_disparity_candidates":
             return self._rows.get(name, [])
+        if name == "low_and_slow_candidates":
+            return [{"ip": row["ip"]} for row in self._rows.get("low_and_slow", []) if row.get("ip")]
         if name.endswith("_candidates"):
             base = name.removesuffix("_candidates")
             if base in self._fail:
@@ -3995,7 +3997,7 @@ def test_probe_detections_filter_in_a_time_free_prewhere(insight_id: str) -> Non
 
     # ClickHouse's query condition cache keys on the exact filter; a PREWHERE free of the
     # moving time bounds lets later evaluations skip granules that never matched the regex.
-    client = _InsightsClient()
+    client = _InsightsClient({"low_and_slow": [{"ip": "203.0.113.10"}]})
     _run_insights(client)
     sql, _ = client.queries()[insight_id]
     if insight_id == "new_probe_urls":
@@ -4004,9 +4006,13 @@ def test_probe_detections_filter_in_a_time_free_prewhere(insight_id: str) -> Non
         assert prewhere.group(1) == _PROBE_PREWHERE
         assert sql.count("{probe_regex:String}") == 1
     else:
+        cand_sql, _ = client.queries()["low_and_slow_candidates"]
+        assert "url" not in cand_sql
+        assert "LIMIT 2001" in cand_sql
         ls_pre, ls_where = sql.split("FROM request_facts PREWHERE ", 1)[1].split(" WHERE (", 1)
         assert "service_id={service_id:String}" in ls_pre
         assert "event_timestamp >= {window_start:DateTime64(3)}" in ls_pre
+        assert "client_ip IN JSONExtract(" in ls_pre
         assert _PROBE_PREWHERE not in ls_pre
         assert "multiSearchAnyCaseInsensitive" not in ls_pre
         assert _PROBE_PREWHERE in ls_where
@@ -4283,6 +4289,8 @@ def _query_key_for(insight_id: str, queries: dict[str, tuple[str, dict[str, Any]
     if insight_id not in queries:
         if insight_id == "crawler_disparity" and "crawler_disparity_candidates" in queries:
             return "crawler_disparity_candidates"
+        if insight_id == "low_and_slow" and "low_and_slow_candidates" in queries:
+            return "low_and_slow_candidates"
         if insight_id == "ddos_detection_events" and "ddos_detection_events_buckets" in queries:
             return "ddos_detection_events_buckets"
     return insight_id
@@ -4294,7 +4302,7 @@ def test_insights_read_fully_matched_baseline_hours_from_the_rollup() -> None:
     assert all(card["severity"] == "clean" for card in cards.values())
     queries = client.queries()
     history_sql, params = queries["history"]
-    assert "sum(cityHash64(batch_id)) AS h_checksum" in history_sql and "GROUP BY hour" in history_sql
+    assert "sum(cityHash64(batch_id) * b_rows) AS h_checksum" in history_sql and "GROUP BY hour" in history_sql
     expected = (_ceil_hour(params["baseline_start"]), _floor_hour(params["window_start"]))
     coverage_sql, coverage_params = queries["rollup_coverage"]
     assert (coverage_params["coverage_start"], coverage_params["coverage_end"]) == expected
@@ -4731,7 +4739,7 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
         "batch_window_url",
         "origin_ip_failure",
         "impossible_distance",
-        "low_and_slow",
+        "low_and_slow_candidates",
         "vary_fragmentation",
         "ddos_detection_events_buckets",
     }  # type: ignore[union-attr]

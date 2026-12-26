@@ -3766,7 +3766,7 @@ pub fn worker(request: &crate::http::Request, runtime: &FastlyRuntime) -> crate:
 
 #[cfg(test)]
 mod platform_metrics_tests {
-    use super::fetch_platform_metrics;
+    use super::{fetch_platform_metrics, read_bounded};
     use serde_json::json;
     use std::cell::RefCell;
 

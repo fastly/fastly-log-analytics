@@ -55,7 +55,7 @@ fn unpropagated_writes_fail_explicitly_without_guessing_a_generation() {
     let context = admin::transport::Context::new(&platform);
     context.confirm_with_token("fixture-token");
     context.cas("probe", None, &json!({"state":"new"})).unwrap();
-    let error = context.get("probe").err().expect("unconfirmed write");
+    let error = context.get("probe").expect_err("unconfirmed write");
     assert_eq!((error.status, error.code), (503, "state_propagating"));
     assert_eq!(platform.adapter.records()["probe"].value["state"], "new");
 }
@@ -74,7 +74,7 @@ fn post_write_confirmation_rejects_another_writers_record() {
         .adapter
         .cas("probe", Some(&generation), &json!({"state":"theirs"}))
         .unwrap());
-    let error = context.get("probe").err().expect("concurrent write");
+    let error = context.get("probe").expect_err("concurrent write");
     assert_eq!((error.status, error.code), (409, "generation_conflict"));
     assert_eq!(platform.adapter.records()["probe"].value["state"], "theirs");
 }
