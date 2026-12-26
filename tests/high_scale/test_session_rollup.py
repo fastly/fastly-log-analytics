@@ -1209,7 +1209,7 @@ def test_packed_sessions_sql_assume_bounds_enforced_chdb_parity(monkeypatch: pyt
         end = base + timedelta(hours=1)
         base_s = int(base.timestamp())
         end_s = int(end.timestamp()) + 1
-        _seed_batch(
+        bids = _seed_batch(
             db,
             _SERVICE_ID,
             "pk-b",
@@ -1264,11 +1264,17 @@ def test_packed_sessions_sql_assume_bounds_enforced_chdb_parity(monkeypatch: pyt
             if allow_ipv6 and table == "request_facts":
                 assert "IPv6NumToString(_ip16) = client_ip" in e_sql
 
+            common_params = {
+                "min_reqs_flag": sessions._DEFAULT_MIN_REQS_FLAG,
+                "min_4xx_pct_flag": sessions._DEFAULT_MIN_4XX_PCT_FLAG,
+                "limit": 20,
+                "offset": 0,
+            }
             g_rows = _query_json(
-                db, _render_sql(rewrite_materialized_cf_sql(g_sql, g_params), {**g_params, "limit": 20, "offset": 0})
+                db, _render_sql(rewrite_materialized_cf_sql(g_sql, g_params), {**g_params, **common_params})
             )
             e_rows = _query_json(
-                db, _render_sql(rewrite_materialized_cf_sql(e_sql, e_params), {**e_params, "limit": 20, "offset": 0})
+                db, _render_sql(rewrite_materialized_cf_sql(e_sql, e_params), {**e_params, **common_params})
             )
             assert e_rows == g_rows
 
@@ -1279,6 +1285,18 @@ def test_packed_sessions_sql_assume_bounds_enforced_chdb_parity(monkeypatch: pyt
         monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
         monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
         svc, client = _make_service(db)
+        vis_batch = bids["request"]
+        fence_marker = (
+            "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+            "WHERE service_id={service_id:String} AND domain='request' "
+            "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
+        )
+        monkeypatch.setattr(
+            client,
+            "rewrite_publication_fence",
+            lambda sql, _p=None: sql.replace(fence_marker, f"batch_id = toUUID('{vis_batch}')"),
+            raising=False,
+        )
 
         _clear_caches()
         client.calls.clear()
@@ -1286,6 +1304,7 @@ def test_packed_sessions_sql_assume_bounds_enforced_chdb_parity(monkeypatch: pyt
             svc, SessionsRequest(sort_by="session_start", sort_dir="desc"), base.isoformat(), end.isoformat()
         )
         page_exact = next(s for s in client.calls if "/* sessions:page */" in s)
+        assert "needs_fallback" in page_exact
         assert "max_s" not in page_exact
         assert "event_timestamp < toDateTime(" not in page_exact
 
@@ -1298,4 +1317,5 @@ def test_packed_sessions_sql_assume_bounds_enforced_chdb_parity(monkeypatch: pyt
             end.isoformat(),
         )
         page_precise = next(s for s in client.calls if "/* sessions:page */" in s)
+        assert "needs_fallback" in page_precise
         assert "event_timestamp < toDateTime(" in page_precise
