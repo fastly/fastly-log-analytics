@@ -14,6 +14,7 @@ from backend.high_scale.network import (
     network_quality,
 )
 from backend.models.analytics import NetworkHealthRequest, NetworkQualityRequest
+from backend.models.common import FilterSpec
 from tests.high_scale._ch_test_helpers import RecordingCHClient as _RecordingCHClient
 from tests.high_scale._ch_test_helpers import clear_network_caches as _clear_network_caches
 
@@ -700,3 +701,235 @@ def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
     _shielding_analysis(s_skip, start_6h, end, {"country": {"mode": "include", "values": ["US"]}})
     _shielding_analysis(s_skip, start_8d + timedelta(seconds=30), end, None)
     assert not any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_skip.calls)
+
+
+def _estimated_window_rows(windows: list[tuple[int, int]], minute_counts: dict[int, int]) -> float:
+    est = 0.0
+    for w_lo, w_hi in windows:
+        for m_ts, cnt in minute_counts.items():
+            ov = min(w_hi, m_ts + 60) - max(w_lo, m_ts)
+            if ov > 0:
+                est += ov * (cnt / 60.0)
+    return est
+
+
+def test_network_budgeted_sample_clause_handles_burst_skew_skips_empty_and_falls_back() -> None:
+    from backend.high_scale import network as hs_network
+
+    end = datetime(2026, 12, 26, 0, 0, tzinfo=UTC)
+    start_24h = end - timedelta(hours=24)
+    start_ts = int(start_24h.timestamp())
+    burst_hour_ts = start_ts + 10 * 3600
+
+    # R59 worst-case skew: 2 minutes in hour 10 hold 3.4M rows; 1,438 quiet minutes hold 1K each.
+    skewed: dict[int, int] = {start_ts + m * 60: 1_000 for m in range(1440)}
+    skewed[burst_hour_ts] = 1_700_000
+    skewed[burst_hour_ts + 60] = 1_700_000
+    total_skewed = sum(skewed.values())
+    p_expected = min(1.0, 1.0 / 20.0, 1_500_000 / total_skewed)
+
+    clause, eff_stride = hs_network._network_budgeted_sample_clause(
+        20, bucket_seconds=3600, start=start_24h, end=end, minute_counts=skewed, max_rows=1_500_000
+    )
+    windows = _parse_windows(clause)
+    assert windows and "line_ordinal" not in clause
+    assert eff_stride == pytest.approx(1.0 / p_expected)
+    est_rows = _estimated_window_rows(windows, skewed)
+    assert est_rows == pytest.approx(total_skewed * p_expected, rel=0.05)
+    assert est_rows <= 1_500_000
+
+    # Unequal heavy spikes inside the same hour still split to keep estimated rows near p * R_total.
+    unequal = {start_ts + m * 60: 1_000 for m in range(1440)}
+    unequal[burst_hour_ts] = 3_000_000
+    unequal[burst_hour_ts + 60] = 400_000
+    clause_u, eff_u = hs_network._network_budgeted_sample_clause(
+        20, bucket_seconds=3600, start=start_24h, end=end, minute_counts=unequal, max_rows=1_500_000
+    )
+    windows_u = _parse_windows(clause_u)
+    assert eff_u == 20.0
+    assert _estimated_window_rows(windows_u, unequal) == pytest.approx(sum(unequal.values()) / 20.0, rel=0.05)
+
+    # Empty minutes are skipped completely: every window stays strictly inside active minutes.
+    sparse = {burst_hour_ts: 1_800_000, burst_hour_ts + 1200: 1_800_000}
+    clause_sp, eff_sp = hs_network._network_budgeted_sample_clause(
+        20, bucket_seconds=3600, start=start_24h, end=end, minute_counts=sparse, max_rows=1_500_000
+    )
+    windows_sp = _parse_windows(clause_sp)
+    assert windows_sp and eff_sp == 20.0
+    assert all(any(m_ts <= w_lo < w_hi <= m_ts + 60 for m_ts in sparse) for w_lo, w_hi in windows_sp)
+    assert _estimated_window_rows(windows_sp, sparse) == pytest.approx(sum(sparse.values()) / 20.0)
+
+    # When max_rows / R_total binds tighter than 1 / stride, effective_stride reflects the tighter probability.
+    dense_45m = {start_ts + m * 60: 31_250 for m in range(1440)}  # R_total = 45,000,000
+    clause_cap, eff_cap = hs_network._network_budgeted_sample_clause(
+        5, bucket_seconds=3600, start=start_24h, end=end, minute_counts=dense_45m, max_rows=1_500_000
+    )
+    windows_cap = _parse_windows(clause_cap)
+    assert eff_cap == 30.0
+    assert "line_ordinal" not in clause_cap
+    assert _estimated_window_rows(windows_cap, dense_45m) <= 1_500_000
+
+    # When p * 60 < 1, adds ordinal factor so uniform inclusion probability still respects max_rows.
+    dense_150m = {start_ts + m * 60: 104_167 for m in range(1440)}  # R_total ~= 150M
+    clause_ord, eff_ord = hs_network._network_budgeted_sample_clause(
+        100, bucket_seconds=3600, start=start_24h, end=end, minute_counts=dense_150m, max_rows=1_500_000
+    )
+    windows_ord = _parse_windows(clause_ord)
+    assert eff_ord == 120.0
+    assert clause_ord.endswith(" AND line_ordinal % 2 = 0")
+    assert (_estimated_window_rows(windows_ord, dense_150m) / 2.0) <= 1_500_000
+
+    # Fallbacks keep exact _network_time_sample_clause output and float(stride).
+    for label, fb_bs, fb_start, fb_counts in (
+        ("none", 3600, start_24h, None),
+        ("empty", 3600, start_24h, {}),
+        ("many_buckets", 300, start_24h, skewed),
+        ("over_24h", 7200, end - timedelta(hours=25), skewed),
+    ):
+        fb_clause, fb_eff = hs_network._network_budgeted_sample_clause(
+            20, bucket_seconds=fb_bs, start=fb_start, end=end, minute_counts=fb_counts, max_rows=1_500_000
+        )
+        assert fb_clause == _network_time_sample_clause(20, bucket_seconds=fb_bs, start=fb_start, end=end), label
+        assert fb_eff == 20.0, label
+
+    # Small window with stride=1 stays exact; R_total > max_rows with stride=1 still samples.
+    assert hs_network._network_budgeted_sample_clause(
+        1, bucket_seconds=3600, start=start_24h, end=end, minute_counts={burst_hour_ts: 500}, max_rows=1_500_000
+    ) == ("", 1.0)
+    c_s1, eff_s1 = hs_network._network_budgeted_sample_clause(
+        1, bucket_seconds=3600, start=start_24h, end=end, minute_counts={burst_hour_ts: 3_000_000}, max_rows=1_500_000
+    )
+    assert c_s1 and eff_s1 == 2.0
+
+
+def test_network_health_seeds_window_rows_and_scales_by_effective_stride(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale import network as hs_network
+
+    _clear_network_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    end = datetime(2026, 12, 26, 0, 0, tzinfo=UTC)
+    start_24h = end - timedelta(hours=24)
+    start_ts = int(start_24h.timestamp())
+    # 45M rows total: _hs_effective_network_stride picks sample_stride=50 (ceil tier),
+    # so p=min(1.0, 1/50, 1.5M/45M)=1/50, quantized to k/60=1/60 => effective_stride=60.0.
+    minute_rows = [{"minute_ts": start_ts + m * 60, "row_count": 31_250} for m in range(1440)]
+
+    def _handler(sql: str, _p: dict) -> list[dict]:
+        if "/* hs_network:window_rows */" in sql:
+            return minute_rows if "AS minute_ts" in sql else [{"total_rows": 45_000_000}]
+        if "/* hs_network:bucket_rows */" in sql:
+            return minute_rows
+        if "FROM request_aggregates" in sql:
+            return [{"asn": 7922, "cnt": 1000}]
+        if "AS throughput_bps" in sql:
+            return [
+                {
+                    "is_whole": 0,
+                    "asn": 7922,
+                    "bucket_ts": start_ts,
+                    "reqs": 10,
+                    "throughput_bps": 1_000_000.0,
+                    "rtt_avg_us": 20_000.0,
+                    "rtt_quants": [10_000.0, 20_000.0, 30_000.0, 40_000.0],
+                    "rtt_baseline_us": 10_000.0,
+                    "rtt_congestion_us": 10_000.0,
+                    "avg_ploss": 0.0,
+                    "rtt_jitter_us": 500.0,
+                    "error_pct": 0.0,
+                    "speed_map": {"broadband": 7, "mobile": 3},
+                }
+            ]
+        if "AS lat" in sql and "AS rtt_quants" in sql:
+            return [
+                {
+                    "is_metro": 0,
+                    "country": "US",
+                    "city": "San Jose",
+                    "region": "CA",
+                    "metro": "",
+                    "bucket_ts": start_ts,
+                    "lat": "37.33",
+                    "lon": "-121.89",
+                    "rtt_quants": [10_000.0, 20_000.0],
+                    "avg_ploss": 0.0,
+                    "error_pct": 0.0,
+                    "reqs": 4,
+                }
+            ]
+        if "GROUP BY asn, c_speed" in sql:
+            return [{"asn": 7922, "c_speed": "broadband", "cnt": 5}]
+        return []
+
+    captured_speed_mix: list[tuple[int, str, int]] = []
+    orig_build_mix = hs_network.build_asn_speed_mix
+
+    def _spy_build_mix(items: object) -> dict:
+        rows = list(items)  # type: ignore[call-overload]
+        captured_speed_mix.extend(rows)
+        return orig_build_mix(rows)
+
+    monkeypatch.setattr(hs_network, "build_asn_speed_mix", _spy_build_mix)
+
+    # Without hourly rollup: single /* hs_network:window_rows */ query returns minute rows and seeds both caches.
+    monkeypatch.setattr("backend.high_scale.aggregate_query.can_use_hourly_rollup", lambda *_a: None)
+    client = _RecordingCHClient(_handler)
+    svc = HighScaleService(service_id="svc-nh-budgeted", client=client, cursor_secret=b"s", request_watermark=None)
+    resp = network_health(
+        svc,
+        NetworkHealthRequest(bucket_seconds=3600, top_n=10, sections=["health"]),
+        start_24h.isoformat(),
+        end.isoformat(),
+    )
+    assert len([s for s, _, _ in client.calls if "/* hs_network:window_rows */" in s]) == 1
+    assert not [s for s, _, _ in client.calls if "/* hs_network:bucket_rows */" in s]
+    assert hs_network._cached_window_rows(client, svc.service_id, start_24h, end) == 45_000_000.0
+    assert resp.heatmap[0].total_reqs == 600  # 10 * 60.0 (not 10 * 50)
+    assert resp.map_buckets[0].cities[0].reqs == 240  # 4 * 60.0 (not 4 * 50)
+    assert resp.approx_note is not None and "sampled at 1/60" in resp.approx_note
+    assert sorted(captured_speed_mix) == [(7922, "broadband", 420), (7922, "mobile", 180)]
+    assert resp.leaderboard[0].c_speed_mix == {"broadband": 0.7, "mobile": 0.3}
+
+    # Filtered request hits raw_speed_rows path and scales cnt by effective_stride (60.0).
+    _clear_network_caches()
+    captured_speed_mix.clear()
+    client_f = _RecordingCHClient(_handler)
+    svc_f = HighScaleService(
+        service_id="svc-nh-budgeted-f", client=client_f, cursor_secret=b"s", request_watermark=None
+    )
+    resp_f = network_health(
+        svc_f,
+        NetworkHealthRequest(
+            bucket_seconds=3600,
+            top_n=10,
+            sections=["health"],
+            filters={"country": FilterSpec(mode="include", values=["US"])},
+        ),
+        start_24h.isoformat(),
+        end.isoformat(),
+    )
+    assert resp_f.heatmap[0].total_reqs == 600
+    assert captured_speed_mix == [(7922, "broadband", 300)]  # 5 * 60.0 (not 5 * 50)
+    assert resp_f.leaderboard[0].c_speed_mix == {"broadband": 1.0}
+
+    # Hourly rollup enabled (default prod path): window_rows uses total_rows, then bucket_rows fetches skew counts.
+    monkeypatch.undo()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(hs_network, "build_asn_speed_mix", _spy_build_mix)
+    _clear_network_caches()
+    captured_speed_mix.clear()
+    client_hr = _RecordingCHClient(_handler)
+    svc_hr = HighScaleService(
+        service_id="svc-nh-budgeted-hr", client=client_hr, cursor_secret=b"s", request_watermark=None
+    )
+    resp_hr = network_health(
+        svc_hr,
+        NetworkHealthRequest(bucket_seconds=3600, top_n=10, sections=["health"]),
+        start_24h.isoformat(),
+        end.isoformat(),
+    )
+    assert len([s for s, _, _ in client_hr.calls if "/* hs_network:window_rows */" in s]) == 1
+    assert len([s for s, _, _ in client_hr.calls if "/* hs_network:bucket_rows */" in s]) == 1
+    assert resp_hr.heatmap[0].total_reqs == 600
+    assert resp_hr.map_buckets[0].cities[0].reqs == 240

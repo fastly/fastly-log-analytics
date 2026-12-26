@@ -80,6 +80,8 @@ _SHIELD_ACTIVE_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds
 CacheRegistry.register("high_scale.network._SHIELD_ACTIVE_CACHE", _SHIELD_ACTIVE_CACHE)
 _window_rows_cache: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=30.0)
 CacheRegistry.register("high_scale.network.window_rows", _window_rows_cache)
+_bucket_rows_cache: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=30.0)
+CacheRegistry.register("high_scale.network.bucket_rows", _bucket_rows_cache)
 _WINDOW_ROWS_MISS: object = object()
 _network_v2_cov_cache: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=30.0)
 CacheRegistry.register("high_scale.network.v2_coverage", _network_v2_cov_cache)
@@ -104,6 +106,7 @@ def _invalidate_network_caches(_service_id: str) -> int:
         + len(_pop_fact_cache)
         + len(_SHIELD_ACTIVE_CACHE)
         + len(_window_rows_cache)
+        + len(_bucket_rows_cache)
         + len(_network_v2_cov_cache)
     )
     _network_model_cache.clear()
@@ -112,6 +115,7 @@ def _invalidate_network_caches(_service_id: str) -> int:
     _pop_fact_cache.clear()
     _SHIELD_ACTIVE_CACHE.clear()
     _window_rows_cache.clear()
+    _bucket_rows_cache.clear()
     _network_v2_cov_cache.clear()
     return n
 
@@ -369,6 +373,30 @@ def _hs_window_rows_from_aggregates(
                         **hourly_rollup_params(h_start, h_end),
                     },
                 )
+            elif 0 < (ensure_utc(end) - ensure_utc(start)).total_seconds() <= 86400.0:
+                sql = (
+                    "/* hs_network:window_rows */ "
+                    "SELECT toUInt32(toUnixTimestamp(toStartOfMinute(bucket_start))) AS minute_ts, "
+                    "sum(request_count) AS row_count "
+                    f"FROM {agg_table} "
+                    "PREWHERE service_id={service_id:String} "
+                    "AND bucket_start >= {start:DateTime64(3)} "
+                    "AND bucket_start < {end:DateTime64(3)} "
+                    "AND dimension='cache' "
+                    f"WHERE {agg_fence} "
+                    "GROUP BY minute_ts "
+                    "HAVING row_count > 0 "
+                    "ORDER BY minute_ts ASC "
+                    "LIMIT 1441"
+                )
+                rows = client.execute(sql, {"service_id": service_id, "start": start_min, "end": end_min})
+                counts = _parse_bucket_rows(rows)
+                if counts is not None:
+                    total = float(sum(counts.values()))
+                    _window_rows_cache[cache_key] = total
+                    _bucket_rows_cache[cache_key] = counts
+                    return total
+                _bucket_rows_cache[cache_key] = _WINDOW_ROWS_MISS
             else:
                 sql = (
                     "/* hs_network:window_rows */ "
@@ -396,6 +424,88 @@ def _hs_window_rows_from_aggregates(
 
     fetched, _ = coalesce(f"hs_net_win_rows:{cache_key}", _fetch)
     return None if fetched is None else float(fetched)
+
+
+def _parse_bucket_rows(rows: list[dict[str, Any]] | None) -> dict[int, int] | None:
+    if not rows:
+        return None
+    counts: dict[int, int] = {}
+    valid_any = False
+    for row in rows:
+        if "minute_ts" not in row or "row_count" not in row:
+            continue
+        m_ts = _strict_nonneg_int(row["minute_ts"])
+        cnt = _strict_nonneg_int(row["row_count"])
+        if m_ts is None or cnt is None:
+            continue
+        valid_any = True
+        if cnt > 0:
+            counts[m_ts] = counts.get(m_ts, 0) + cnt
+    return counts if valid_any else None
+
+
+def _hs_bucket_rows_from_aggregates(
+    client: Any,
+    service_id: str,
+    start: datetime,
+    end: datetime,
+    *,
+    bucket_seconds: int,
+) -> dict[int, int] | None:
+    if bucket_seconds <= 0:
+        return None
+    start_utc, end_utc = ensure_utc(start), ensure_utc(end)
+    span_s = (end_utc - start_utc).total_seconds()
+    if span_s <= 0 or span_s > 86400.0:
+        return None
+    key_info = _window_rows_cache_key(client, service_id, start_utc, end_utc)
+    if key_info is None:
+        return None
+    cache_key, start_min, end_min, agg_table = key_info
+    if _window_rows_cache.get(cache_key) is _WINDOW_ROWS_MISS:
+        return None
+    cached_mins = _bucket_rows_cache.get(cache_key)
+    if cached_mins is not None and _window_rows_cache.get(cache_key) is not None:
+        return None if cached_mins is _WINDOW_ROWS_MISS else dict(cached_mins)
+
+    def _fetch() -> dict[int, int] | None:
+        if _window_rows_cache.get(cache_key) is _WINDOW_ROWS_MISS:
+            return None
+        inner = _bucket_rows_cache.get(cache_key)
+        if inner is not None and _window_rows_cache.get(cache_key) is not None:
+            return None if inner is _WINDOW_ROWS_MISS else dict(inner)
+        try:
+            agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
+            sql = (
+                "/* hs_network:bucket_rows */ "
+                "SELECT toUInt32(toUnixTimestamp(toStartOfMinute(bucket_start))) AS minute_ts, "
+                "sum(request_count) AS row_count "
+                f"FROM {agg_table} "
+                "PREWHERE service_id={service_id:String} "
+                "AND bucket_start >= {start:DateTime64(3)} "
+                "AND bucket_start < {end:DateTime64(3)} "
+                "AND dimension='cache' "
+                f"WHERE {agg_fence} "
+                "GROUP BY minute_ts "
+                "HAVING row_count > 0 "
+                "ORDER BY minute_ts ASC "
+                "LIMIT 1441"
+            )
+            rows = client.execute(sql, {"service_id": service_id, "start": start_min, "end": end_min})
+            counts = _parse_bucket_rows(rows)
+            if counts is None:
+                if _window_rows_cache.get(cache_key) is None:
+                    _window_rows_cache[cache_key] = _WINDOW_ROWS_MISS
+                _bucket_rows_cache[cache_key] = _WINDOW_ROWS_MISS
+                return None
+            _window_rows_cache[cache_key] = float(sum(counts.values()))
+            _bucket_rows_cache[cache_key] = counts
+            return dict(counts)
+        except Exception:
+            return None
+
+    fetched, _ = coalesce(f"hs_net_bkt_rows:{cache_key}", _fetch)
+    return None if fetched is None else dict(fetched)
 
 
 def _weighted_sketch_q_sql(col: str, quantiles: str) -> str:
@@ -809,13 +919,18 @@ def _network_dim_sample_stride(span_s: float) -> int:
     return 1
 
 
-def _network_approximation(sample_stride: int, *, approximate_quantiles: bool) -> dict[str, Any]:
+def _network_approximation(sample_stride: int | float, *, approximate_quantiles: bool) -> dict[str, Any]:
     notes: list[str] = []
     if approximate_quantiles:
         notes.append("RTT percentiles use approximate quantiles.")
     if sample_stride > 1:
+        stride_txt = (
+            str(int(round(sample_stride)))
+            if abs(sample_stride - round(sample_stride)) < 1e-6
+            else f"{sample_stride:.2f}"
+        )
         notes.append(
-            f"Request counts are sampled at 1/{sample_stride} and scaled; health metrics are estimated from that sample."
+            f"Request counts are sampled at 1/{stride_txt} and scaled; health metrics are estimated from that sample."
         )
     if not notes:
         return {"_approx": False}
@@ -1107,6 +1222,219 @@ def _network_time_sample_clause(
 
     windows = _network_time_sample_windows(stride, start=start, end=end)
     return _pk_range_or_clause(windows) if windows else ""
+
+
+_BUDGETED_MAX_WINDOWS = 64
+
+
+def _n_buckets_for_clause(start: datetime, end: datetime, bucket_seconds: int) -> int:
+    if bucket_seconds <= 0:
+        return 0
+    start_ts, end_ts = _to_utc_epoch_s(start), _to_utc_epoch_s(end)
+    if end_ts <= start_ts:
+        return 0
+    first_b = (start_ts // bucket_seconds) * bucket_seconds
+    last_b = ((end_ts - 1) // bucket_seconds) * bucket_seconds
+    return ((last_b - first_b) // bucket_seconds) + 1
+
+
+def _active_seconds_slice(
+    segments: list[tuple[int, int, float]],
+    offset_s: int,
+    length_s: int,
+) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    remaining = length_s
+    skip = offset_s
+    for lo, hi, _cnt in segments:
+        dur = hi - lo
+        if skip >= dur:
+            skip -= dur
+            continue
+        start_s = lo + skip
+        skip = 0
+        take = min(remaining, hi - start_s)
+        if take > 0:
+            if out and start_s <= out[-1][1]:
+                out[-1] = (out[-1][0], max(out[-1][1], start_s + take))
+            else:
+                out.append((start_s, start_s + take))
+            remaining -= take
+            if remaining <= 0:
+                break
+    return out
+
+
+def _stratum_sample(
+    segments: list[tuple[int, int, float]],
+    seed: int,
+    p_time: float,
+) -> tuple[list[tuple[int, int]], float, float]:
+    s_dur = sum(hi - lo for lo, hi, _ in segments)
+    s_rows = sum(cnt for _, _, cnt in segments)
+    if s_dur <= 0:
+        return [], 0.0, 0.0
+    win_s = min(s_dur, int(math.floor(s_dur * p_time + 1e-9)))
+    if win_s <= 0:
+        return [], 0.0, s_rows * p_time
+    slack = s_dur - win_s
+    offset = ((seed * 13) % 60) * slack // 60 if slack > 0 else 0
+    chosen = _active_seconds_slice(segments, offset, win_s)
+    est = 0.0
+    for w_lo, w_hi in chosen:
+        for lo, hi, cnt in segments:
+            ov = min(w_hi, hi) - max(w_lo, lo)
+            if ov > 0:
+                est += ov * (cnt / (hi - lo))
+    return chosen, est, s_rows * p_time
+
+
+def _merge_sorted_windows(windows: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not windows:
+        return []
+    ordered = sorted(windows)
+    merged = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        if lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _network_budgeted_sample_clause(
+    stride: int,
+    *,
+    bucket_seconds: int | None = None,
+    start: datetime | None = None,
+    end: datetime | None = None,
+    minute_counts: Mapping[int, int] | None = None,
+    max_rows: int = _HS_EXACT_MAX_ROWS,
+) -> tuple[str, float]:
+    """Density-stratified PK range clause with uniform inclusion probability across active buckets."""
+    fallback_stride = float(max(1, stride))
+    if bucket_seconds is None or bucket_seconds <= 0 or start is None or end is None or not minute_counts:
+        clause = _network_time_sample_clause(stride, bucket_seconds=bucket_seconds, start=start, end=end)
+        return clause, (fallback_stride if clause else 1.0)
+    start_ts, end_ts = _to_utc_epoch_s(start), _to_utc_epoch_s(end)
+    span_s = end_ts - start_ts
+    n_buckets = _n_buckets_for_clause(start, end, bucket_seconds)
+    if span_s <= 0 or span_s > 86400 or n_buckets <= 0 or n_buckets > 25 or max_rows <= 0:
+        clause = _network_time_sample_clause(stride, bucket_seconds=bucket_seconds, start=start, end=end)
+        return clause, (fallback_stride if clause else 1.0)
+    if span_s <= max(1, stride):
+        return "", 1.0
+
+    first_b = (start_ts // bucket_seconds) * bucket_seconds
+    by_bucket: dict[int, list[tuple[int, int, float]]] = {}
+    r_total = 0.0
+    for raw_m_ts, raw_cnt in sorted(minute_counts.items()):
+        m_cnt = int(raw_cnt)
+        if m_cnt <= 0:
+            continue
+        m_lo = max(start_ts, int(raw_m_ts))
+        m_hi = min(end_ts, int(raw_m_ts) + 60)
+        if m_hi <= m_lo:
+            continue
+        idx_lo = (m_lo - first_b) // bucket_seconds
+        idx_hi = ((m_hi - 1) - first_b) // bucket_seconds
+        for idx in range(idx_lo, idx_hi + 1):
+            b_lo = max(start_ts, first_b + idx * bucket_seconds)
+            b_hi = min(end_ts, first_b + (idx + 1) * bucket_seconds)
+            ov_lo = max(m_lo, b_lo)
+            ov_hi = min(m_hi, b_hi)
+            if ov_hi <= ov_lo:
+                continue
+            w_cnt = float(m_cnt) * (ov_hi - ov_lo) / 60.0
+            by_bucket.setdefault(idx, []).append((ov_lo, ov_hi, w_cnt))
+            r_total += w_cnt
+    if r_total <= 0.0 or not by_bucket:
+        clause = _network_time_sample_clause(stride, bucket_seconds=bucket_seconds, start=start, end=end)
+        return clause, (fallback_stride if clause else 1.0)
+
+    p = min(1.0, 1.0 / max(1, stride), max_rows / r_total)
+    if p >= 1.0:
+        return "", 1.0
+
+    # Quantize time sampling to k/60 so every full active minute shares identical inclusion probability.
+    if p * 60.0 + 1e-9 >= 1.0:
+        ord_stride = 1
+        k = int(math.floor(p * 60.0 + 1e-9))
+        if k >= 60:
+            return "", 1.0
+        p_time = k / 60.0
+    else:
+        ord_stride = max(2, math.ceil((1.0 / 60.0) / p - 1e-12))
+        k = 1
+        p_time = 1.0 / 60.0
+
+    strata: list[tuple[int, list[tuple[int, int, float]]]] = [
+        (b_idx, sorted(segs)) for b_idx, segs in sorted(by_bucket.items())
+    ]
+    blocked: set[int] = set()
+    # Split high-skew strata by mean density so burst spikes stay near target_rows without skipping quiet minutes.
+    while True:
+        best_idx = -1
+        best_err = 0.0
+        for s_pos, (seed, segs) in enumerate(strata):
+            if s_pos in blocked or len(segs) < 2:
+                continue
+            _chosen, est_rows, target_rows = _stratum_sample(segs, seed, p_time)
+            err = abs(est_rows - target_rows)
+            if err <= max(1.0, 0.20 * target_rows):
+                continue
+            rates = [cnt / (hi - lo) for lo, hi, cnt in segs]
+            if max(rates) <= min(rates) * 1.1:
+                blocked.add(s_pos)
+                continue
+            if err > best_err:
+                best_err = err
+                best_idx = s_pos
+        if best_idx < 0:
+            break
+        seed, segs = strata[best_idx]
+        s_dur = sum(hi - lo for lo, hi, _ in segs)
+        avg_rate = sum(cnt for _, _, cnt in segs) / s_dur
+        above = [seg for seg in segs if seg[2] / (seg[1] - seg[0]) > avg_rate]
+        below = [seg for seg in segs if seg[2] / (seg[1] - seg[0]) <= avg_rate]
+        if (
+            not above
+            or not below
+            or sum(hi - lo for lo, hi, _ in above) * p_time + 1e-9 < 1.0
+            or sum(hi - lo for lo, hi, _ in below) * p_time + 1e-9 < 1.0
+        ):
+            blocked.add(best_idx)
+            continue
+        candidate = list(strata)
+        candidate[best_idx : best_idx + 1] = [(seed, above), (seed + 1009, below)]
+        cand_windows: list[tuple[int, int]] = []
+        for c_seed, c_segs in candidate:
+            c_w, _, _ = _stratum_sample(c_segs, c_seed, p_time)
+            cand_windows.extend(c_w)
+        if len(_merge_sorted_windows(cand_windows)) > _BUDGETED_MAX_WINDOWS:
+            break
+        strata = candidate
+        blocked = {i if i < best_idx else i + 1 for i in blocked if i != best_idx}
+
+    all_windows: list[tuple[int, int]] = []
+    for seed, segs in strata:
+        w, _, _ = _stratum_sample(segs, seed, p_time)
+        all_windows.extend(w)
+    merged = _merge_sorted_windows(all_windows)
+    if not merged:
+        return "", 1.0
+
+    raw_eff_stride = (60.0 / k) * ord_stride
+    if len(strata) == 1:
+        sole_dur = sum(hi - lo for lo, hi, _ in strata[0][1])
+        sole_win = sum(w_hi - w_lo for w_lo, w_hi in merged)
+        if sole_dur < 60 and sole_win > 0:
+            raw_eff_stride = (sole_dur / sole_win) * ord_stride
+    effective_stride = (
+        float(round(raw_eff_stride)) if abs(raw_eff_stride - round(raw_eff_stride)) < 1e-6 else raw_eff_stride
+    )
+    ord_sql = f" AND line_ordinal % {ord_stride} = 0" if ord_stride > 1 else ""
+    return f"{_pk_range_or_clause(merged)}{ord_sql}", effective_stride
 
 
 def _ch_bucket_expr(bucket_seconds: int) -> str:
@@ -1902,7 +2230,7 @@ def network_health(
                 max_workers=len(v2_tasks),
                 thread_name_prefix="hs-net-health-v2",
             )
-            approx_stride = 1
+            approx_stride: int | float = 1
             shielding = v2_results.get("shielding_analysis") if (not map_only and _want_shielding(sections)) else None
 
             def _unpack_v2_quants(row: dict[str, Any], expect: int) -> dict[str, Any]:
@@ -1979,9 +2307,33 @@ def network_health(
             sample_stride = _hs_effective_network_stride(
                 service.client, service.service_id, start, end, respect_pytest=True
             )
-            stride_sql = _network_time_sample_clause(sample_stride, bucket_seconds=bs, start=start, end=end)
+            minute_counts: dict[int, int] | None = None
+            if (
+                sample_stride > 1
+                and start is not None
+                and end is not None
+                and 0.0 < nh_span_s <= 86400.0
+                and 0 < _n_buckets_for_clause(start, end, bs) <= 25
+            ):
+                key_info = _window_rows_cache_key(service.client, service.service_id, start, end)
+                cached_mins = _bucket_rows_cache.get(key_info[0]) if key_info is not None else None
+                cached_total = _cached_window_rows(service.client, service.service_id, start, end)
+                if cached_mins is not None and cached_total is not None:
+                    minute_counts = None if cached_mins is _WINDOW_ROWS_MISS else dict(cached_mins)
+                elif cached_total is not None and cached_total > _HS_EXACT_MAX_ROWS:
+                    minute_counts = _hs_bucket_rows_from_aggregates(
+                        service.client, service.service_id, start, end, bucket_seconds=bs
+                    )
+            stride_sql, effective_stride = _network_budgeted_sample_clause(
+                sample_stride,
+                bucket_seconds=bs,
+                start=start,
+                end=end,
+                minute_counts=minute_counts,
+            )
             if not stride_sql:
                 sample_stride = 1
+                effective_stride = 1.0
             rtt_prewhere = f"{base_where}{filter_sql}{stride_sql} AND {_rtt_prewhere_cond(table)}"
             lat_any_expr = (
                 "anyIf(ifNull(toString(`_cf_lat`), ''), isNotNull(`_cf_lat`)) AS lat, "
@@ -2183,7 +2535,11 @@ def network_health(
             if not map_only:
                 raw_heatmap_rows, raw_speed_rows, heatmap_sql = q_results["heatmap_pipeline"]
                 q_results["heatmap"] = raw_heatmap_rows
-            section_strides = {"heatmap": sample_stride, "map": sample_stride, "metro": sample_stride}
+            section_strides: dict[str, int | float] = {
+                "heatmap": effective_stride,
+                "map": effective_stride,
+                "metro": effective_stride,
+            }
             if sample_stride > 1:
                 fallback_specs: list[tuple[str, str]] = []
                 if not map_only and heatmap_sql and not q_results.get("heatmap") and " AND 1=0" not in heatmap_sql:
@@ -2262,17 +2618,17 @@ def network_health(
             whole_asn_rows = [r for r in all_heatmap_rows if int(r.get("is_whole") or 0) == 1]
             raw_map_rows = []
             metro_rows = [
-                {**_unpack_rtt_quants(r, 2), "total_reqs": int(r.get("total_reqs") or 0) * metro_stride}
+                {**_unpack_rtt_quants(r, 2), "total_reqs": int(round(int(r.get("total_reqs") or 0) * metro_stride))}
                 for r in q_results.get("metro", [])
             ]
             for row in q_results.get("map", []):
                 mr = _unpack_rtt_quants(row, 2)
                 if int(mr.get("is_metro") or 0):
-                    metro_rows.append({**mr, "total_reqs": int(mr["reqs"]) * map_stride})
+                    metro_rows.append({**mr, "total_reqs": int(round(int(mr["reqs"]) * map_stride))})
                 else:
                     raw_map_rows.append(mr)
             pct_acc = {}
-            speed_acc = {}
+            speed_acc_f: dict[tuple[int, str], float] = {}
             asn_whole_scores_raw = {}
             whole_pct_rows = []
             for wr in whole_asn_rows:
@@ -2320,7 +2676,7 @@ def network_health(
                 for cs, cnt in pairs:
                     if cs:
                         k_cs = (a_int, str(cs))
-                        speed_acc[k_cs] = speed_acc.get(k_cs, 0) + int(cnt) * heatmap_stride
+                        speed_acc_f[k_cs] = speed_acc_f.get(k_cs, 0.0) + int(cnt) * heatmap_stride
             pct_rows = whole_pct_rows or [
                 {
                     "asn": a_int,
@@ -2330,9 +2686,13 @@ def network_health(
                 for a_int, v in pct_acc.items()
             ]
             if heatmap_stride > 1:
-                heatmap_rows = [{**r, "reqs": int(r.get("reqs") or 0) * heatmap_stride} for r in heatmap_rows]
+                heatmap_rows = [
+                    {**r, "reqs": int(round(int(r.get("reqs") or 0) * heatmap_stride))} for r in heatmap_rows
+                ]
             if map_stride > 1:
-                raw_map_rows = [{**mr, "reqs": int(mr.get("reqs") or 0) * map_stride} for mr in raw_map_rows]
+                raw_map_rows = [
+                    {**mr, "reqs": int(round(int(mr.get("reqs") or 0) * map_stride))} for mr in raw_map_rows
+                ]
             coord_lookup = {}
             for mr in raw_map_rows:
                 if _flt(mr.get("lat")) is not None and _flt(mr.get("lon")) is not None:
@@ -2353,10 +2713,14 @@ def network_health(
             ]
             if raw_speed_rows is not None:
                 speed_rows = [
-                    {**r, "cnt": int(r.get("cnt") or 0) * sample_stride} for r in raw_speed_rows if r.get("c_speed")
+                    {**r, "cnt": int(round(int(r.get("cnt") or 0) * effective_stride))}
+                    for r in raw_speed_rows
+                    if r.get("c_speed")
                 ]
             else:
-                speed_rows = [{"asn": a_int, "c_speed": cs, "cnt": cnt} for (a_int, cs), cnt in speed_acc.items()]
+                speed_rows = [
+                    {"asn": a_int, "c_speed": cs, "cnt": int(round(cnt))} for (a_int, cs), cnt in speed_acc_f.items()
+                ]
         else:
             top_asn_subquery = (
                 f"SELECT {asn_expr} FROM {table} "

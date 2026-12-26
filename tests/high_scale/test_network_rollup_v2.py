@@ -1311,3 +1311,110 @@ def test_active_minute_pk_fallback_parity_and_empty_fallback_to_full_scan(
     assert tr_stale.total_requests == len(burst_events)
     assert client_stale.matching("/* hs_network:active_minutes */")
     assert not any("line_ordinal" in s for s in client_stale.matching("FROM request_facts"))
+
+
+@pytest.mark.no_postgres
+def test_hs_bucket_rows_from_aggregates_fences_and_seeds_window_rows_cache() -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    start_dt = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    end_dt = start_dt + timedelta(hours=2)
+    m0 = start_dt.strftime("%Y-%m-%d %H:%M:%S")
+    m1 = (start_dt + timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S")
+    m_zero = (start_dt + timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
+    m_out = (end_dt + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+    events = _sample_events()
+    legacy_rows = _build_v2_dim_rows(events, batch_id=_BID_2, sem_ver=1)
+
+    with Session() as db:
+        _seed_db(
+            db,
+            events,
+            dim_rows=legacy_rows,
+            include_agg_rows=False,
+            extra_agg_rows=[
+                {
+                    "service_id": _SVC,
+                    "bucket_start": m0,
+                    "dimension": "cache",
+                    "value": "HIT",
+                    "request_count": 2_000_000,
+                    "batch_id": _BID_1,
+                    "publication_state": "visible",
+                },
+                {
+                    "service_id": _SVC,
+                    "bucket_start": m0,
+                    "dimension": "cache",
+                    "value": "MISS",
+                    "request_count": 500_000,
+                    "batch_id": _BID_1,
+                    "publication_state": "visible",
+                },
+                {
+                    "service_id": _SVC,
+                    "bucket_start": m0,
+                    "dimension": "asn",
+                    "value": "13335",
+                    "request_count": 999_999,
+                    "batch_id": _BID_1,
+                    "publication_state": "visible",
+                },
+                {
+                    "service_id": _SVC,
+                    "bucket_start": m1,
+                    "dimension": "cache",
+                    "value": "HIT",
+                    "request_count": 100_000,
+                    "batch_id": _BID_1,
+                    "publication_state": "visible",
+                },
+                {
+                    "service_id": _SVC,
+                    "bucket_start": m_zero,
+                    "dimension": "cache",
+                    "value": "HIT",
+                    "request_count": 0,
+                    "batch_id": _BID_1,
+                    "publication_state": "visible",
+                },
+                {
+                    "service_id": _SVC,
+                    "bucket_start": m1,
+                    "dimension": "cache",
+                    "value": "HIT",
+                    "request_count": 777_777,
+                    "batch_id": "00000000-0000-4000-8000-0000000000ff",
+                    "publication_state": "pending",
+                },
+                {
+                    "service_id": _SVC,
+                    "bucket_start": m_out,
+                    "dimension": "cache",
+                    "value": "HIT",
+                    "request_count": 555_555,
+                    "batch_id": _BID_1,
+                    "publication_state": "visible",
+                },
+            ],
+            batch_ids=(_BID_1, _BID_2),
+        )
+        client = _ChdbClient(db)
+        counts = hs_network._hs_bucket_rows_from_aggregates(client, _SVC, start_dt, end_dt, bucket_seconds=3600)
+        assert counts == {
+            int(start_dt.timestamp()): 2_500_000,
+            int((start_dt + timedelta(minutes=15)).timestamp()): 100_000,
+        }
+        assert hs_network._cached_window_rows(client, _SVC, start_dt, end_dt) == 2_600_000.0
+        assert hs_network._hs_window_rows_from_aggregates(client, _SVC, start_dt, end_dt) == 2_600_000.0
+        assert len(client.matching("/* hs_network:bucket_rows */")) == 1
+        assert client.matching("/* hs_network:window_rows */") == []
+
+        assert (
+            hs_network._hs_bucket_rows_from_aggregates(
+                client, _SVC, start_dt, start_dt + timedelta(hours=25), bucket_seconds=3600
+            )
+            is None
+        )
+        assert len(client.matching("/* hs_network:bucket_rows */")) == 1
