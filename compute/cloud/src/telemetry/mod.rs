@@ -1251,6 +1251,38 @@ fn read_live_sources_inner(
     }
 }
 
+fn slim_cron_run_row(row: &mut Value) {
+    let Some(map) = row.as_object_mut() else {
+        return;
+    };
+    let is_reconcile = map.get("cron_kind").and_then(Value::as_str) == Some("storage_reconcile");
+    let Some(details_val) = map.get_mut("details_json") else {
+        return;
+    };
+    let Some(raw) = details_val.as_str().filter(|s| !s.is_empty() && *s != "{}") else {
+        return;
+    };
+    let Ok(Value::Object(mut details)) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    let mut trimmed = Map::new();
+    for key in ["worker_vcpu_ms", "passes"] {
+        if let Some(value) = details.remove(key) {
+            trimmed.insert(key.to_owned(), value);
+        }
+    }
+    if is_reconcile {
+        if let Some(value) = details.remove("datasets") {
+            trimmed.insert("datasets".to_owned(), value);
+        }
+    }
+    *details_val = Value::String(if trimmed.is_empty() {
+        "{}".to_owned()
+    } else {
+        Value::Object(trimmed).to_string()
+    });
+}
+
 fn read_live_sources(
     runtime: &impl Runtime,
     sid: &str,
@@ -1258,6 +1290,7 @@ fn read_live_sources(
     since: Option<i64>,
     limit: usize,
     cursor: &str,
+    slim: bool,
 ) -> Result<LivePage, LiveReadError> {
     let invalid = || LiveReadError::from("invalid_live_source_cursor");
     if kind.tier() != Tier::Outbox || cursor.len() > 16 * 1024 {
@@ -1286,10 +1319,20 @@ fn read_live_sources(
         return Err(invalid());
     }
     let mut rows = Vec::new();
-    let finished =
-        read_live_sources_inner(runtime, sid, &[kind], since, limit, &mut state, |_, row| {
-            rows.push(row)
-        })?;
+    let finished = read_live_sources_inner(
+        runtime,
+        sid,
+        &[kind],
+        since,
+        limit,
+        &mut state,
+        |_, mut row| {
+            if slim && kind == LogKind::CronRuns {
+                slim_cron_run_row(&mut row);
+            }
+            rows.push(row);
+        },
+    )?;
     if finished {
         return Ok(LivePage {
             rows,
@@ -1328,6 +1371,7 @@ fn read_live_sources_multi(
     since: Option<i64>,
     limit: usize,
     cursor: &str,
+    slim: bool,
 ) -> Result<MultiLivePage, LiveReadError> {
     let invalid = || LiveReadError::from("invalid_live_source_cursor");
     if kinds.is_empty()
@@ -1394,7 +1438,10 @@ fn read_live_sources_multi(
         since,
         limit,
         &mut state,
-        |kind, row| {
+        |kind, mut row| {
+            if slim && kind == LogKind::CronRuns {
+                slim_cron_run_row(&mut row);
+            }
             rows_by_kind
                 .entry(kind.as_str().to_owned())
                 .or_default()
@@ -1766,6 +1813,18 @@ pub fn read_live_multi(
     limit: Option<usize>,
     cursor: Option<&str>,
 ) -> Result<MultiLivePage, LiveReadError> {
+    read_live_multi_with_slim(runtime, sid, kinds, since, limit, cursor, false)
+}
+
+pub fn read_live_multi_with_slim(
+    runtime: &impl Runtime,
+    sid: &str,
+    kinds: &[LogKind],
+    since: Option<i64>,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+    slim: bool,
+) -> Result<MultiLivePage, LiveReadError> {
     let since = normalize_since(since);
     let limit = page_limit(limit);
     read_live_sources_multi(
@@ -1775,6 +1834,7 @@ pub fn read_live_multi(
         since,
         limit,
         cursor.unwrap_or(LIVE_SOURCE_CURSOR),
+        slim,
     )
 }
 
@@ -1785,6 +1845,18 @@ pub fn read_live(
     since: Option<i64>,
     limit: Option<usize>,
     cursor: Option<&str>,
+) -> Result<LivePage, LiveReadError> {
+    read_live_with_slim(runtime, sid, kind, since, limit, cursor, false)
+}
+
+pub fn read_live_with_slim(
+    runtime: &impl Runtime,
+    sid: &str,
+    kind: LogKind,
+    since: Option<i64>,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+    slim: bool,
 ) -> Result<LivePage, LiveReadError> {
     if kind == LogKind::StorageInventory {
         return Ok(LivePage::default());
@@ -1800,7 +1872,7 @@ pub fn read_live(
         return Err("invalid_live_source_cursor".into());
     }
     if let Some(cursor) = cursor.filter(|cursor| cursor.starts_with(LIVE_SOURCE_CURSOR)) {
-        return read_live_sources(runtime, sid, kind, since, limit, cursor);
+        return read_live_sources(runtime, sid, kind, since, limit, cursor, slim);
     }
     if let Some(cursor) = cursor.filter(|cursor| cursor.starts_with(LIVE_CACHE_CURSOR)) {
         return read_live_cache(runtime, sid, kind, since, limit, cursor);
@@ -1892,6 +1964,11 @@ pub fn read_live(
     let next_cursor = more
         .then(|| rows.last().map(|row| encode_cursor(&sort_key(row))))
         .flatten();
+    if slim && kind == LogKind::CronRuns {
+        for row in &mut rows {
+            slim_cron_run_row(row);
+        }
+    }
     Ok(LivePage {
         rows,
         next_cursor,
@@ -3059,5 +3136,184 @@ mod live_source_tests {
                 "expected error for malformed line: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn read_live_slim_trims_cron_details_only_when_opted_in() {
+        let rt = LiveRt::default();
+        let since_ms = 1_700_000_750_000i64;
+        let key = outbox_key("svc1", 1_700_000_700, None);
+        let ingest_details = json!({
+            "worker_vcpu_ms": 42,
+            "passes": 3,
+            "datasets": {"request": {"bytes": 99}},
+            "worker_executions_metrics": [{"shard": "0", "vcpu_ms": 42}],
+            "execution_metrics": {"calls": 10},
+            "stage_execution_metrics": {"parse_ms": 5},
+        });
+        let reconcile_details = json!({
+            "worker_vcpu_ms": 7,
+            "passes": 1,
+            "datasets": {"request": {"bytes": 1234}},
+            "worker_executions_metrics": [{"shard": "1", "vcpu_ms": 7}],
+            "execution_metrics": {"calls": 2},
+        });
+        let metrics_only = json!({
+            "worker_executions_metrics": [{"shard": "2", "vcpu_ms": 9}],
+            "execution_metrics": {"calls": 4},
+        });
+        let other_details = json!({
+            "worker_executions_metrics": [{"keep": true}],
+            "raw_key": "k1",
+        });
+        let body = [
+            json!({
+                "kind": "cron_runs",
+                "event_id": "ingest",
+                "timestamp": since_ms,
+                "cron_kind": "request_ingest",
+                "outcome": "done",
+                "vcpu_ms": 15,
+                "details_json": ingest_details.to_string(),
+            }),
+            json!({
+                "kind": "cron_runs",
+                "event_id": "reconcile",
+                "timestamp": since_ms + 1,
+                "cron_kind": "storage_reconcile",
+                "outcome": "done",
+                "details_json": reconcile_details.to_string(),
+            }),
+            json!({
+                "kind": "cron_runs",
+                "event_id": "metrics-only",
+                "timestamp": since_ms + 2,
+                "cron_kind": "request_ingest",
+                "details_json": metrics_only.to_string(),
+            }),
+            json!({
+                "kind": "cron_runs",
+                "event_id": "no-details",
+                "timestamp": since_ms + 3,
+                "cron_kind": "request_ingest",
+            }),
+            json!({
+                "kind": "cron_runs",
+                "event_id": "bad-json",
+                "timestamp": since_ms + 4,
+                "cron_kind": "request_ingest",
+                "details_json": "{not-json",
+            }),
+            json!({
+                "kind": "ingest_files",
+                "event_id": "file-1",
+                "timestamp": since_ms + 5,
+                "details_json": other_details.to_string(),
+            }),
+        ]
+        .into_iter()
+        .map(|row| row.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+        rt.put_ndjson(&key, &body);
+
+        let full = read_live_with_slim(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(50),
+            Some(LIVE_SOURCE_CURSOR),
+            false,
+        )
+        .unwrap();
+        let full_by_id: BTreeMap<&str, &Value> = full
+            .rows
+            .iter()
+            .map(|r| (r["event_id"].as_str().unwrap(), r))
+            .collect();
+        assert_eq!(
+            serde_json::from_str::<Value>(full_by_id["ingest"]["details_json"].as_str().unwrap())
+                .unwrap(),
+            ingest_details
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                full_by_id["reconcile"]["details_json"].as_str().unwrap()
+            )
+            .unwrap(),
+            reconcile_details
+        );
+
+        let assert_slim_cron = |rows: &[Value]| {
+            let by_id: BTreeMap<&str, &Value> = rows
+                .iter()
+                .map(|r| (r["event_id"].as_str().unwrap(), r))
+                .collect();
+            assert_eq!(by_id["ingest"]["cron_kind"], "request_ingest");
+            assert_eq!(by_id["ingest"]["outcome"], "done");
+            assert_eq!(by_id["ingest"]["vcpu_ms"], 15);
+            assert_eq!(
+                serde_json::from_str::<Value>(by_id["ingest"]["details_json"].as_str().unwrap())
+                    .unwrap(),
+                json!({"worker_vcpu_ms": 42, "passes": 3})
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(by_id["reconcile"]["details_json"].as_str().unwrap())
+                    .unwrap(),
+                json!({"worker_vcpu_ms": 7, "passes": 1, "datasets": {"request": {"bytes": 1234}}})
+            );
+            assert_eq!(by_id["metrics-only"]["details_json"], "{}");
+            assert!(!by_id["no-details"]
+                .as_object()
+                .unwrap()
+                .contains_key("details_json"));
+            assert_eq!(by_id["bad-json"]["details_json"], "{not-json");
+        };
+
+        let slim_source = read_live_with_slim(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(50),
+            Some(LIVE_SOURCE_CURSOR),
+            true,
+        )
+        .unwrap();
+        assert_slim_cron(&slim_source.rows);
+
+        let slim_legacy = read_live_with_slim(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(50),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_slim_cron(&slim_legacy.rows);
+
+        let slim_multi = read_live_multi_with_slim(
+            &rt,
+            "svc1",
+            &[LogKind::CronRuns, LogKind::IngestFiles],
+            Some(since_ms),
+            Some(50),
+            Some(LIVE_SOURCE_CURSOR),
+            true,
+        )
+        .unwrap();
+        assert_slim_cron(&slim_multi.rows_by_kind["cron_runs"]);
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                slim_multi.rows_by_kind["ingest_files"][0]["details_json"]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap(),
+            other_details
+        );
     }
 }
