@@ -3417,7 +3417,7 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
     assert "if(is_nah AND _ploss != '', toFloat64OrNull(_ploss), NULL) AS ploss" in nasn_sql
     assert "if(is_nah AND _rtt_var != '', toFloat64OrNull(_rtt_var), NULL) AS rtt_var" in nasn_sql
     assert "if(is_nah AND _retrans != '', toFloat64OrNull(_retrans), NULL) AS retrans" in nasn_sql
-    assert "if(is_mdd, toFloat64OrNull(_delivery_rate), NULL) AS delivery_rate" in nasn_sql
+    assert "if(is_mdd, toFloat64OrZero(_delivery_rate), 0.0) AS delivery_rate" in nasn_sql
     assert ":Array(String)}" not in nasn_sql
     for v in cand_p.values():
         _parameter(v)
@@ -3483,14 +3483,21 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
     raw_select = all_sql.split("WITH raw AS (SELECT ", 1)[1].split(" FROM request_facts", 1)[0]
     for pname in ("cand_nah_asn_0", "cand_amp_asn_0", "cand_amp_metro_0", "cand_mdd_metro_0"):
         assert raw_select.count(pname) == 1
-    assert "if(is_nah OR is_amp, _asn, '') AS asn_str" in all_sql
-    assert "if(is_amp OR is_mdd, _metro, '') AS metro" in all_sql
-    assert "if(is_amp, toFloat64OrNull(_tcp_rtt), NULL) AS tcp_rtt" in all_sql
-    assert "if(is_mdd, toFloat64OrNull(_delivery_rate), NULL) AS delivery_rate" in all_sql
+    assert "if(dim IN (0, 1), _asn_eff, toLowCardinality('')) AS asn_str" in all_sql
+    assert "if(dim IN (1, 2), _metro_eff, toLowCardinality('')) AS metro" in all_sql
+    assert "if(is_amp, toFloat64OrZero(_tcp_rtt), 0.0) AS tcp_rtt" in all_sql
+    assert "if(is_mdd, toFloat64OrZero(_delivery_rate), 0.0) AS delivery_rate" in all_sql
+    assert "GROUPING SETS" not in all_sql
+    assert "ARRAY JOIN [toUInt8(0), toUInt8(1), toUInt8(2)] AS dim" in all_sql
     assert "quantileTDigestIf(" not in all_sql
-    assert "quantileIf(0.95)(rtt_var, is_w AND asn_str != '') AS w_jitter" in all_sql
-    assert "countIf(is_w) * 4 AS nah_w_total" in all_sql
-    assert "countIf(is_b) * 8 AS nah_b_total" in all_sql
+    assert "quantileIf(0.95)(rtt_var, dim = 0 AND is_w) AS w_jitter" in all_sql
+    assert "quantileIf(0.50)(p50_val, dim > 0 AND is_w) AS _p50_w" in all_sql
+    assert "quantileIf(0.50)(p50_val, dim > 0 AND is_b) AS _p50_b" in all_sql
+    assert "countIf(is_w) * 4 AS _w_total" in all_sql
+    assert "countIf(is_b) * 8 AS _b_total" in all_sql
+    assert "_w_total AS nah_w_total" in all_sql
+    assert "_w_total AS amp_w_total" in all_sql
+    assert "_w_total AS mdd_w_total" in all_sql
     assert "PREWHERE " in all_sql
 
     # Combined asn overflow with bounded per-detector lists still avoids win_asns and keeps HAVING guards.
@@ -3516,7 +3523,7 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
         window_end=now,
     )
     assert "GROUP BY custom_fields['asn']" not in ov_sql
-    assert "if(is_nah OR is_amp, _asn, '') AS asn_str" in ov_sql
+    assert "if(dim IN (0, 1), _asn_eff, toLowCardinality('')) AS asn_str" in ov_sql
     assert "asn_str IN JSONExtract({cand_nah_asn_0:String}, 'Array(String)')" in ov_sql
     assert "asn_str IN JSONExtract({cand_amp_asn_0:String}, 'Array(String)')" in ov_sql
 
@@ -3543,7 +3550,9 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
         window_end=now,
     )
     assert "if(_asn != '' AND _asn IN (" in part_sql
-    assert "if(is_amp OR is_mdd, _metro, '') AS metro" in part_sql
+    assert "if(dim IN (1, 2), _metro_eff, toLowCardinality('')) AS metro" in part_sql
+    assert "is_nah AND _asn_eff != ''" in part_sql
+    assert "is_amp AND tcp_rtt > 0 AND _asn_eff != ''" in part_sql
     assert ":Array(String)}" not in part_sql
 
     # Single active detector with bounded detailed candidates skips raw CTE and JSONExtract in SELECT.
@@ -3591,7 +3600,7 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
         assert expected_col in one_select
         assert ":Array(String)}" not in one_sql
 
-    # latency_dim drops empty pop/server_region/city rows via expanded ARRAY JOIN CTE and guards ottfb_p95 to dim = 1.
+    # latency_dim uses constant UInt8 ARRAY JOIN, non-Nullable elapsed, and quantileIf(0.95).
     lat_all, _ = _build_latency_dim(
         {"pop_latency_regression", "region_latency", "city_latency_regressions"},
         present=present,
@@ -3601,20 +3610,29 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
         window_hours=24.0,
     )
     assert "GROUPING SETS" not in lat_all
-    assert ", expanded AS (SELECT k.1 AS dim, k.2 AS key, k.3 AS r_raw, k.4 AS c_raw" in lat_all
-    assert "ARRAY JOIN arrayFilter(x -> x.2 != '', [" in lat_all
+    assert "arrayFilter(" not in lat_all
+    assert "quantileTDigestIf(" not in lat_all
+    assert ", expanded AS (SELECT dim, multiIf(dim = 0, pop, dim = 1, server_region, city) AS key" in lat_all
+    assert "ARRAY JOIN [toUInt8(0), toUInt8(1), toUInt8(2)] AS dim" in lat_all
+    assert "WHERE multiIf(dim = 0, pop != '', dim = 1, server_region != '', city != '')" in lat_all
+    assert "assumeNotNull(elapsed) AS elapsed" in lat_all
+    assert "if(dim = 2, region_raw, toLowCardinality('')) AS r_raw" in lat_all
+    assert "if(dim = 2, country_raw, toLowCardinality('')) AS c_raw" in lat_all
     gated_ottfb = (
         "if(event_timestamp >= {window_start:DateTime64(3)} "
         "AND custom_fields['server_region'] != '' AND custom_fields['ottfb'] != '', "
         "toFloat64OrNull(custom_fields['ottfb']), NULL) AS ottfb"
     )
     assert gated_ottfb in lat_all
-    assert "(toUInt8(0), pop, toLowCardinality(''), toLowCardinality(''))" in lat_all
-    assert "(toUInt8(1), server_region, toLowCardinality(''), toLowCardinality(''))" in lat_all
-    assert "(toUInt8(2), city, region_raw, country_raw)" in lat_all
+    assert (
+        "PREWHERE " in lat_all.split("win_cities", 1)[0]
+        or "custom_fields['city'] != '' AND custom_fields['elapsed'] != ''" in lat_all
+    )
     assert "FROM expanded GROUP BY dim, key, r_raw, c_raw" in lat_all
     assert "if(dim = 1, if(countIf(dim = 1 AND is_w AND ottfb IS NOT NULL) * 4 >= 20," in lat_all
-    assert "quantileTDigestIf(0.95)(ottfb, dim = 1 AND is_w AND ottfb IS NOT NULL)" in lat_all
+    assert "quantileIf(0.95)(ottfb, dim = 1 AND is_w AND ottfb IS NOT NULL)" in lat_all
+    assert "quantileIf(0.95)(elapsed, is_w) / 1000.0 AS w_p95" in lat_all
+    assert "quantileIf(0.95)(elapsed, is_b) / 1000.0 AS b_p95" in lat_all
     assert ":Array(String)}" not in lat_all
 
     lat_two, _ = _build_latency_dim(
@@ -3624,19 +3642,25 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
         filter_clause="",
     )
     assert "GROUPING SETS" not in lat_two
+    assert "arrayFilter(" not in lat_two
+    assert "quantileTDigestIf(" not in lat_two
     assert gated_ottfb in lat_two
     assert "if(dim = 1, if(countIf(dim = 1 AND is_w AND ottfb IS NOT NULL) >= 20," in lat_two
-    assert "(toUInt8(0), pop), (toUInt8(1), server_region)" in lat_two
+    assert "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS dim" in lat_two
+    assert "if(dim = 0, pop, server_region) AS key" in lat_two
     assert "FROM expanded GROUP BY dim, key" in lat_two
 
     lat_reg, _ = _build_latency_dim({"region_latency"}, present=present, rollup_span=None, filter_clause="")
     assert "ARRAY JOIN" not in lat_reg and "WHERE server_region != '' GROUP BY server_region" in lat_reg
     assert gated_ottfb in lat_reg
+    assert "quantileTDigestIf(" not in lat_reg
+    assert "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95" in lat_reg
     assert "if(countIf(is_w AND ottfb IS NOT NULL) >= 20," in lat_reg
-    assert "quantileTDigestIf(0.95)(ottfb, is_w AND ottfb IS NOT NULL)" in lat_reg
+    assert "quantileIf(0.95)(ottfb, is_w AND ottfb IS NOT NULL)" in lat_reg
 
     lat_city, _ = _build_latency_dim({"city_latency_regressions"}, present=present, rollup_span=None, filter_clause="")
     assert "ARRAY JOIN" not in lat_city and "WHERE city != '' GROUP BY city, region, country" in lat_city
+    assert "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95" in lat_city
 
 
 def test_r23_hs_insight_tier2_sql_shape() -> None:
@@ -3721,3 +3745,366 @@ def test_r23_hs_insight_tier2_sql_shape() -> None:
     assert "IN (SELECT extract(custom_fields['ua']" in stale_where
     assert "chrome_version != ''" not in stale_where
     assert "toInt32OrZero(chrome_version)" not in stale_where
+
+
+def test_r46_hs_insights_queries_shape_and_chdb_parity() -> None:
+    from chdb.session import Session
+
+    from backend.high_scale.insights.batches import _build_latency_dim, _build_network_asn
+    from tests.high_scale._ch_test_helpers import EmbeddedInsightClient
+    from tests.high_scale.test_schema import SERVICE, _Fixture
+
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    b_start = w_start - timedelta(hours=2)
+
+    # 1. SQL shape invariants for crawler_disparity and low_and_slow.
+    crawler_sql = sql_queries._base_sql(
+        sql_queries.DETECTIONS["crawler_disparity"],
+        "crawler_disparity",
+        baseline_hours=2.0,
+        window_hours=1.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+    )
+    assert (
+        "if(NOT is_bot_ua AND ip != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0) AS is_ref_ua"
+        in crawler_sql
+    )
+    assert "toLowCardinality(if(is_bot_ua AND raw_tok != ''," in crawler_sql
+    assert "toLowCardinality(if(ua_ref_tok != '', ua_ref_tok," in crawler_sql
+    assert "WHERE bot_stem != '' OR ref_stem != ''" in crawler_sql
+    assert "GROUP BY GROUPING SETS ((bot_stem), (ref_stem, is_w))" in crawler_sql
+    assert "(NOT is_w) AS is_b" in crawler_sql.split("with_bots AS (", 1)[1].split("expanded AS (", 1)[0]
+    assert "WHERE (custom_fields['ua'] != '')" not in crawler_sql.split(", pre AS (", 1)[0]
+
+    ls_sql_exact = sql_queries._base_sql(
+        sql_queries.DETECTIONS["low_and_slow"],
+        "low_and_slow",
+        baseline_hours=2.0,
+        window_hours=1.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+        weight_counts=False,
+        constant_sample_weight=True,
+        row_sample_stride=1,
+    )
+    ls_base_sel, ls_rest = ls_sql_exact.split(" FROM request_facts PREWHERE ", 1)
+    ls_pre, ls_where = ls_rest.split(" WHERE (", 1)
+    assert "_sample_weight" not in ls_base_sel
+    assert " AS is_b" not in ls_base_sel and " AS is_w" not in ls_base_sel
+    assert "client_ip != ''" in ls_pre
+    assert "ip != ''" not in ls_where
+
+    # 2. chdb parity across all 4 queries.
+    fx = _Fixture()
+    rows: list[dict[str, Any]] = []
+
+    # crawler_disparity: 55 window GPTBot crawls (55 KB), 1 baseline GPTBot crawl, 1 window + 1 baseline referral via referer,
+    # 1 window referral via -user UA, plus dead rows with no bot stem and no referer domain.
+    for i in range(110):
+        rows.append(
+            fx.request(
+                w_start + timedelta(seconds=i + 1),
+                "/doc",
+                ua="GPTBot/1.0 (+https://openai.com/gptbot)",
+                resp_bytes="1000",
+                ip=f"198.51.100.{i % 5 + 1}",
+            )
+        )
+    rows.append(
+        fx.request(
+            b_start + timedelta(minutes=10),
+            "/doc",
+            ua="GPTBot/1.0 (+https://openai.com/gptbot)",
+            resp_bytes="2000",
+            ip="198.51.100.99",
+        )
+    )
+    rows.append(
+        fx.request(
+            w_start + timedelta(minutes=5),
+            "/landing",
+            ua="Mozilla/5.0",
+            referer="https://openai.com/search",
+            ip="203.0.113.10",
+        )
+    )
+    rows.append(
+        fx.request(
+            b_start + timedelta(minutes=20),
+            "/landing",
+            ua="Mozilla/5.0",
+            referer="https://openai.com/old",
+            ip="203.0.113.11",
+        )
+    )
+    rows.append(
+        fx.request(
+            b_start + timedelta(minutes=25),
+            "/landing",
+            ua="GPT-User/1.0",
+            referer="",
+            ip="203.0.113.12",
+        )
+    )
+    rows.append(
+        fx.request(
+            w_start + timedelta(minutes=6),
+            "/dead",
+            ua="CustomAgent-User/1.0",
+            referer="-",
+            ip="",
+        )
+    )
+    rows.append(
+        fx.request(
+            w_start + timedelta(minutes=7),
+            "/dead",
+            ua="Mozilla/5.0",
+            referer="/relative",
+            ip="203.0.113.13",
+        )
+    )
+
+    # batch_latency_dim: pop/region/city regressions + baseline-only city + empty dims.
+    for i in range(50):
+        rows.append(
+            fx.request(
+                b_start + timedelta(minutes=1 + i),
+                "/lat",
+                pop="IAD",
+                server_region="us-east",
+                city="Ashburn",
+                region="VA",
+                country="US",
+                elapsed="100000",
+            )
+        )
+        rows.append(
+            fx.request(
+                b_start + timedelta(minutes=1 + i),
+                "/lat",
+                pop="",
+                server_region="",
+                city="OldCity",
+                region="TX",
+                country="US",
+                elapsed="100000",
+            )
+        )
+    for i in range(25):
+        rows.append(
+            fx.request(
+                w_start + timedelta(seconds=10 + i),
+                "/lat",
+                pop="IAD",
+                server_region="us-east",
+                city="Ashburn",
+                region="VA",
+                country="US",
+                elapsed="700000",
+                ottfb="250000",
+            )
+        )
+
+    # batch_network_asn: nah (ASN 15169 with valid 0.0 baseline ploss/retrans), amp (ASN 7922, metro 501, US),
+    # mdd (metro 502), plus non-US amp row and zero/invalid tcp_rtt & delivery_rate rows that must be dropped.
+    for i in range(100):
+        rows.append(
+            fx.request(
+                b_start + timedelta(seconds=i + 1),
+                "/n",
+                asn="15169",
+                ploss="0",
+                rtt_var="1000",
+                retrans="0",
+                country="US",
+            )
+        )
+    for i in range(55):
+        rows.append(
+            fx.request(
+                w_start + timedelta(seconds=i + 1),
+                "/n",
+                asn="15169",
+                ploss="0.05",
+                rtt_var="5000",
+                retrans="1.0",
+                country="US",
+            )
+        )
+    for i in range(50):
+        rows.append(
+            fx.request(
+                b_start + timedelta(seconds=200 + i),
+                "/a",
+                asn="7922",
+                metro="501",
+                tcp_rtt="20000",
+                country="US",
+            )
+        )
+    for i in range(25):
+        rows.append(
+            fx.request(
+                w_start + timedelta(seconds=200 + i),
+                "/a",
+                asn="7922",
+                metro="501",
+                tcp_rtt="60000",
+                country="US",
+            )
+        )
+    rows.extend(
+        [
+            fx.request(w_start + timedelta(seconds=300), "/a", asn="7922", metro="501", tcp_rtt="0", country="US"),
+            fx.request(w_start + timedelta(seconds=301), "/a", asn="7922", metro="501", tcp_rtt="bad", country="US"),
+            fx.request(w_start + timedelta(seconds=302), "/a", asn="7922", metro="501", tcp_rtt="900000", country="CA"),
+        ]
+    )
+    for i in range(50):
+        rows.append(
+            fx.request(b_start + timedelta(seconds=400 + i), "/m", metro="502", delivery_rate="100000", country="US")
+        )
+    for i in range(25):
+        rows.append(
+            fx.request(w_start + timedelta(seconds=400 + i), "/m", metro="502", delivery_rate="20000", country="US")
+        )
+    rows.extend(
+        [
+            fx.request(w_start + timedelta(seconds=500), "/m", metro="502", delivery_rate="0", country="US"),
+            fx.request(w_start + timedelta(seconds=501), "/m", metro="502", delivery_rate="bad", country="US"),
+        ]
+    )
+
+    # low_and_slow: valid prober + empty-IP probe rows that PREWHERE must exclude.
+    for i, path in enumerate(("/admin/1", "/.env", "/.git/config", "/wp-login.php", "/phpmyadmin/")):
+        rows.append(fx.request(w_start + timedelta(minutes=i * 5), path, ip="198.51.120.7"))
+        rows.append(fx.request(w_start + timedelta(minutes=i * 5), path, ip=""))
+
+    fx.insert("request_facts", "request", rows)
+    present = set(ALL_FIELDS)
+    params = {
+        "service_id": SERVICE,
+        "baseline_start": b_start,
+        "window_start": w_start,
+        "window_end": now,
+        "baseline_hours": 2.0,
+        "window_hours": 1.0,
+    }
+
+    with Session() as db:
+        db.query("SET session_timezone='UTC'; SET date_time_input_format='best_effort'; SET max_threads=1")
+        db.query(fx.seed)
+        client = EmbeddedInsightClient(db)
+
+        crawler_out = client.execute(crawler_sql, params)
+        assert len(crawler_out) == 1
+        assert crawler_out[0]["label"] == "gptbot"
+        assert float(crawler_out[0]["w_crawls"]) == pytest.approx(110.0)
+        assert float(crawler_out[0]["w_referrals"]) == pytest.approx(1.0)
+        assert float(crawler_out[0]["w_bytes"]) == pytest.approx(110_000.0)
+        assert float(crawler_out[0]["baseline_crawls_per_referral"]) == pytest.approx(0.5)
+
+        lat_sql, _ = _build_latency_dim(
+            {"pop_latency_regression", "region_latency", "city_latency_regressions"},
+            present=present,
+            rollup_span=None,
+            filter_clause="",
+            baseline_hours=2.0,
+            window_hours=1.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=now,
+        )
+        lat_out = {(int(r["g_pop"]), int(r["g_reg"]), int(r["g_city"])): r for r in client.execute(lat_sql, params)}
+        assert set(lat_out) == {(0, 1, 1), (1, 0, 1), (1, 1, 0)}
+        assert lat_out[(0, 1, 1)]["pop"] == "IAD" and lat_out[(0, 1, 1)]["ottfb_p95"] is None
+        assert lat_out[(1, 0, 1)]["server_region"] == "us-east"
+        assert float(lat_out[(1, 0, 1)]["ottfb_p95"]) == pytest.approx(250.0)
+        assert lat_out[(1, 1, 0)]["city"] == "Ashburn" and lat_out[(1, 1, 0)]["ottfb_p95"] is None
+
+        # Test all 3 dims + all 2-dim subsets + overflow win_asns fallback in batch_network_asn.
+        for active_set, expected_keys in (
+            (
+                {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"},
+                {(0, 1, "15169", ""), (0, 0, "7922", "501"), (1, 0, "", "502")},
+            ),
+            ({"network_asn_health", "asn_metro_performance"}, {(0, 1, "15169", ""), (0, 0, "7922", "501")}),
+            ({"network_asn_health", "metro_delivery_degradation"}, {(0, 1, "15169", ""), (1, 0, "", "502")}),
+            ({"asn_metro_performance", "metro_delivery_degradation"}, {(0, 0, "7922", "501"), (1, 0, "", "502")}),
+        ):
+            c_params: dict[str, Any] = {}
+            cands = {
+                "asn": ["15169", "7922"],
+                "metro": ["501", "502"],
+                "nah_asn": ["15169"] if "network_asn_health" in active_set else [],
+                "amp_asn": ["7922"] if "asn_metro_performance" in active_set else [],
+                "amp_metro": ["501"] if "asn_metro_performance" in active_set else [],
+                "mdd_metro": ["502"] if "metro_delivery_degradation" in active_set else [],
+            }
+            nasn_sql, _ = _build_network_asn(
+                active_set,
+                present=present,
+                rollup_span=None,
+                filter_clause="",
+                baseline_hours=2.0,
+                window_hours=1.0,
+                candidates=cands,
+                candidate_params=c_params,
+                baseline_start=b_start,
+                window_start=w_start,
+                window_end=now,
+            )
+            got = {
+                (int(r["g_asn"]), int(r["g_metro"]), str(r["asn_str"]), str(r["metro"])): r
+                for r in client.execute(nasn_sql, {**params, **c_params})
+            }
+            assert set(got) == expected_keys
+            if (0, 1, "15169", "") in got:
+                assert int(got[(0, 1, "15169", "")]["nah_w_total"]) == 55
+                assert int(got[(0, 1, "15169", "")]["nah_b_total"]) == 100
+                assert float(got[(0, 1, "15169", "")]["b_ploss"]) == pytest.approx(0.0)
+                assert float(got[(0, 1, "15169", "")]["w_ploss"]) == pytest.approx(0.05)
+            if (0, 0, "7922", "501") in got:
+                assert int(got[(0, 0, "7922", "501")]["amp_w_total"]) == 25
+                assert int(got[(0, 0, "7922", "501")]["amp_b_total"]) == 50
+                assert float(got[(0, 0, "7922", "501")]["amp_w_med"]) == pytest.approx(60.0)
+            if (1, 0, "", "502") in got:
+                assert int(got[(1, 0, "", "502")]["mdd_w_total"]) == 25
+                assert int(got[(1, 0, "", "502")]["mdd_b_total"]) == 50
+                assert float(got[(1, 0, "", "502")]["mdd_w_med"]) == pytest.approx(20000.0)
+
+        ov_params: dict[str, Any] = {}
+        ov_sql, _ = _build_network_asn(
+            {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"},
+            present=present,
+            rollup_span=None,
+            filter_clause="",
+            baseline_hours=2.0,
+            window_hours=1.0,
+            candidates={
+                "asn": None,
+                "metro": None,
+                "nah_asn": None,
+                "amp_asn": None,
+                "amp_metro": None,
+                "mdd_metro": None,
+            },
+            candidate_params=ov_params,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=now,
+        )
+        ov_got = {
+            (int(r["g_asn"]), int(r["g_metro"]), str(r["asn_str"]), str(r["metro"]))
+            for r in client.execute(ov_sql, {**params, **ov_params})
+        }
+        assert ov_got == {(0, 1, "15169", ""), (0, 0, "7922", "501"), (1, 0, "", "502")}
+
+        low_out = client.execute(ls_sql_exact, params)
+        assert [r["ip"] for r in low_out] == ["198.51.120.7"]
+        assert int(low_out[0]["hits"]) == 5

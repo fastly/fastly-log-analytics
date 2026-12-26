@@ -1240,33 +1240,34 @@ DETECTIONS: dict[str, Detection] = {
     "crawler_disparity": Detection(
         ("ua", "referer", "ip", "resp_bytes"),
         f""" , pre AS (SELECT ua, referer, ip, _sample_weight, is_w, is_b, is_bot_ua, bot_resp_bytes,
-            (NOT is_bot_ua AND ip != '' AND multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher'])) AS is_ref_ua
+            if(NOT is_bot_ua AND ip != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0) AS is_ref_ua
         FROM base),
     tagged AS (SELECT ip, referer, bot_resp_bytes, _sample_weight, is_w, is_b, is_bot_ua,
             if(is_bot_ua, lower(ua), '') AS ua_lower,
             toLowCardinality(if(is_bot_ua, extract(ua_lower, {_CRAWLER_TOKEN}), '')) AS raw_tok,
-            if(is_bot_ua AND position(ua_lower, 'http') > 0, extract(ua_lower, 'https?://(?:www\\.)?([^/.:;[:space:])]+)'), '') AS ua_dom,
-            if(NOT is_bot_ua AND ip != '' AND is_ref_ua,
-                lower(extract(ua, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS ua_ref_tok
+            toLowCardinality(if(is_bot_ua AND position(ua_lower, 'http') > 0, extract(ua_lower, 'https?://(?:www\\.)?([^/.:;[:space:])]+)'), '')) AS ua_dom,
+            toLowCardinality(if(NOT is_bot_ua AND ip != '' AND is_ref_ua,
+                lower(extract(ua, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')) AS ua_ref_tok
         FROM pre),
     classified AS (SELECT ip, bot_resp_bytes, _sample_weight, is_w, is_b, is_bot_ua, raw_tok, ua_dom,
-            if(is_bot_ua AND raw_tok != '', {_BOT_STEM}, '') AS bot_stem,
-            if(ua_ref_tok != '', ua_ref_tok,
+            toLowCardinality(if(is_bot_ua AND raw_tok != '', {_BOT_STEM}, '')) AS bot_stem,
+            toLowCardinality(if(ua_ref_tok != '', ua_ref_tok,
                 if(NOT is_bot_ua AND ip != '' AND referer != '' AND referer != '-',
-                    splitByChar('.', lower(cutWWW(domain(referer))))[1], '')) AS ref_stem
+                    splitByChar('.', lower(cutWWW(domain(referer))))[1], ''))) AS ref_stem
         FROM tagged),
     gs AS (SELECT grouping(bot_stem) AS g_bot, grouping(ref_stem) AS g_ref,
-            bot_stem, ref_stem, is_w, is_b,
+            bot_stem, ref_stem, is_w,
             minIf(raw_tok, raw_tok != '') AS raw_tok, max(ua_dom) AS ua_dom,
             countIf(is_w)__W_SCALE__ AS w_cnt, countIf(is_b)__B_SCALE__ AS b_cnt,
             sumIf(bot_resp_bytes, is_w AND is_bot_ua)__W_SCALE__ AS w_b,
             sumIf(bot_resp_bytes, is_b AND is_bot_ua)__B_SCALE__ AS b_b,
             uniqCombinedStateIf(ip, ref_stem != '') AS ip_state
         FROM classified
-        GROUP BY GROUPING SETS ((bot_stem), (ref_stem, is_w, is_b))
+        WHERE bot_stem != '' OR ref_stem != ''
+        GROUP BY GROUPING SETS ((bot_stem), (ref_stem, is_w))
         HAVING (g_bot = 0 AND bot_stem != '' AND w_cnt >= 50) OR (g_ref = 0 AND ref_stem != '')),
     with_bots AS (SELECT g_ref, ref_stem, replaceRegexpAll(ref_stem, '[aeiou]', '') AS ref_cons,
-            is_w, is_b, ip_state,
+            is_w, (NOT is_w) AS is_b, ip_state,
             groupArrayIf((bot_stem, replaceRegexpAll(bot_stem, '[aeiou]', ''), raw_tok, ua_dom, w_cnt, b_cnt, w_b, b_b), g_bot = 0 AND bot_stem != '' AND w_cnt >= 50) OVER () AS bots
         FROM gs),
     expanded AS (SELECT g_ref, ref_stem, ref_cons, is_w, is_b, ip_state,
@@ -1482,7 +1483,9 @@ def _base_sql(
                 "network_asn_health",
             )
         ):
-            where_filter = f" WHERE ({row_filter_sql})" if row_filter_sql else ""
+            where_filter = (
+                "" if insight_id == "crawler_disparity" else (f" WHERE ({row_filter_sql})" if row_filter_sql else "")
+            )
             pre_order = (
                 f" AND ({prewhere_sql}){cand_prewhere}"
                 if insight_id == "request_size_anomaly"
@@ -1496,18 +1499,15 @@ def _base_sql(
         elif insight_id == "low_and_slow":
             ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
             entity_sample = (
-                f" AND {ip_non_empty} AND cityHash64({_column_expr('ip', target)}) % {max(1, row_sample_stride)} = 0"
+                f" AND cityHash64({_column_expr('ip', target)}) % {max(1, row_sample_stride)} = 0"
                 if row_sample_stride > 1
                 else ""
             )
-            # Filter scope, window bounds, and client_ip hash in PREWHERE before ZSTD url substring scanning.
-            where_parts = [f"({prewhere_sql})"]
-            if row_filter_sql:
-                where_parts.append(f"({row_filter_sql})")
+            # Filter scope, window bounds, non-empty IP, and client_ip hash in PREWHERE before ZSTD url scanning.
             from_clause = (
                 f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
-                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{entity_sample}"
-                f" WHERE {' AND '.join(where_parts)}"
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} AND {ip_non_empty}{entity_sample}"
+                f" WHERE ({prewhere_sql})"
             )
         else:
             from_clause = (
@@ -1529,11 +1529,17 @@ def _base_sql(
         )
         body_sql = body_sql.replace("__SHIELD_PREWHERE__", shield_prewhere)
     sample_weight_sql = "1.0" if constant_sample_weight else sample_weight_inline
+    extra_base_cols = (
+        (f", {sample_weight_sql} AS _sample_weight" if weight_counts else "")
+        if insight_id == "low_and_slow"
+        else (
+            f", {sample_weight_sql} AS _sample_weight, "
+            "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
+            "event_timestamp >= {window_start:DateTime64(3)} AS is_w"
+        )
+    )
     sql = (
-        f"/* insight:{insight_id} */ WITH {lead_cte}base AS (SELECT {projection}, "
-        f"{sample_weight_sql} AS _sample_weight, "
-        "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
-        "event_timestamp >= {window_start:DateTime64(3)} AS is_w "
+        f"/* insight:{insight_id} */ WITH {lead_cte}base AS (SELECT {projection}{extra_base_cols} "
         f"{from_clause}) {body_sql}"
     )
     if constant_sample_weight:
