@@ -881,7 +881,10 @@ fn load_user_and_state_enforces_call_limit_before_batch_lookup() {
     counting.batches.lock().unwrap().clear();
     counting.gets.lock().unwrap().clear();
     assert_eq!(
-        store.load_user_and_state("one").unwrap_err(),
+        store
+            .load_user_and_state("one")
+            .err()
+            .expect("expected error"),
         StateError("KV request budget exhausted".into())
     );
     assert!(counting.batches.lock().unwrap().is_empty());
@@ -931,7 +934,9 @@ fn load_user_and_state_short_get_many_fails_closed_without_panicking() {
             101,
         );
         assert_eq!(
-            req.load_user_and_state("one").unwrap_err(),
+            req.load_user_and_state("one")
+                .err()
+                .expect("expected error"),
             StateError("KV lookup missing result".into())
         );
         let auth_req = ProjectedStore::new(
@@ -964,7 +969,9 @@ fn load_user_and_state_valid_user_lookup_error_fails_closed_as_storage() {
     };
     let req = ProjectedStore::new(counting.clone(), 101);
     assert_eq!(
-        req.load_user_and_state("one").unwrap_err(),
+        req.load_user_and_state("one")
+            .err()
+            .expect("expected error"),
         StateError("injected lookup failure".into())
     );
     assert_eq!(
@@ -1047,7 +1054,9 @@ fn load_user_and_state_rejects_cross_revision_batch_skew() {
             101,
         );
         assert_eq!(
-            req.load_user_and_state("one").unwrap_err(),
+            req.load_user_and_state("one")
+                .err()
+                .expect("expected error"),
             StateError("user projection revision mismatch".into())
         );
         let auth_req = ProjectedStore::new(
