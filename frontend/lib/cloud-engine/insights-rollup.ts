@@ -658,6 +658,21 @@ function bundleIntervals(bundles: readonly ManifestFile[]): TimeInterval[] {
   return out;
 }
 
+function filterFilesToIntervals(
+  files: ManifestFile[],
+  intervals: readonly TimeInterval[],
+): ManifestFile[] {
+  const kept = new Map<string, ManifestFile>();
+  for (const iv of intervals) {
+    const fromMs = Math.floor(iv.startMs / 1000) * 1000;
+    const toMs = Math.ceil(iv.endMs / 1000) * 1000;
+    for (const f of filesOverlapping(files, fromMs, toMs)) {
+      kept.set(f.key, f);
+    }
+  }
+  return [...kept.values()];
+}
+
 async function fetchUncoveredRawFiles(
   source: Pick<Parameters<typeof queryRollup>[0], "fetchJson"> & { cacheScope?: string },
   uncoveredIntervals: readonly TimeInterval[],
@@ -670,6 +685,7 @@ async function fetchUncoveredRawFiles(
     UNCOVERED_COALESCE_MAX_GAP_MS,
     UNCOVERED_COALESCE_MAX_ADJACENT_GAP_MS,
     coveredIntervals,
+    UNCOVERED_COALESCE_MAX_COVERED_GAP_MS,
   );
   if (!uncoveredGroups.length) return [];
   const sharedFetchRawInterval = getSharedFetchRawInterval(source.fetchJson);
@@ -719,7 +735,11 @@ async function fetchUncoveredRawFiles(
   const groupResults = await Promise.all(
     uncoveredGroups.map(async (group) => {
       const coalescedFiles = await fetchRawInterval(group.startMs, group.endMs);
-      if (coalescedFiles !== null) return coalescedFiles;
+      if (coalescedFiles !== null) {
+        return group.intervals.length > 1
+          ? filterFilesToIntervals(coalescedFiles, group.intervals)
+          : coalescedFiles;
+      }
       if (group.intervals.length <= 1) return null;
       const individual = await Promise.all(
         group.intervals.map((iv) => fetchRawInterval(iv.startMs, iv.endMs)),
@@ -1852,6 +1872,7 @@ const ALIGN_MIN_WINDOW_HOURS = 6;
 const UNCOVERED_COALESCE_MAX_SPAN_MS = DAY_MS;
 const UNCOVERED_COALESCE_MAX_GAP_MS = 12 * HOUR_MS;
 const UNCOVERED_COALESCE_MAX_ADJACENT_GAP_MS = 2 * HOUR_MS;
+const UNCOVERED_COALESCE_MAX_COVERED_GAP_MS = 4 * HOUR_MS;
 
 export type CoalescedUncoveredGroup = {
   startMs: number;
@@ -1862,9 +1883,12 @@ export type CoalescedUncoveredGroup = {
 /**
  * Coalesces nearby uncovered intervals into bounded `[minStart, maxEnd]` spans
  * (at most `maxSpanMs`, default 24h, and `maxGapMs`, default unbounded, 12h in
- * `fetchUncoveredRawFiles`; near-adjacent spans crossing `maxSpanMs` still merge
- * when total bridged gap stays within `maxAdjacentBridgedMs`). When
- * `coveredIntervals` is given, gaps overlapping any covered bundle are never bridged.
+ * `fetchUncoveredRawFiles`; near-adjacent unbundled spans crossing `maxSpanMs`
+ * still merge when total bridged gap stays within `maxAdjacentBridgedMs`). When
+ * `coveredIntervals` is given, gaps overlapping covered intervals are bridged
+ * only when the gap stays within `maxCoveredGapMs` (default 0, 4h in
+ * `fetchUncoveredRawFiles`), within `maxSpanMs`, and never across a day-sized
+ * covered interval (`>= 24h`).
  */
 export function coalesceUncoveredIntervals(
   intervals: readonly TimeInterval[],
@@ -1872,25 +1896,37 @@ export function coalesceUncoveredIntervals(
   maxGapMs = Number.POSITIVE_INFINITY,
   maxAdjacentBridgedMs = 0,
   coveredIntervals?: readonly TimeInterval[],
+  maxCoveredGapMs = 0,
 ): CoalescedUncoveredGroup[] {
   const merged = mergeTimeIntervals(intervals);
   const mergedCovered = coveredIntervals?.length ? mergeTimeIntervals(coveredIntervals) : [];
   let ci = 0;
-  const gapHitsCovered = (gapStart: number, gapEnd: number): boolean => {
-    if (gapEnd <= gapStart || !mergedCovered.length) return false;
+  const inspectCoveredGap = (gapStart: number, gapEnd: number): { hit: boolean; blocked: boolean } => {
+    if (gapEnd <= gapStart || !mergedCovered.length) return { hit: false, blocked: false };
     while (ci < mergedCovered.length && mergedCovered[ci].endMs <= gapStart) ci++;
-    return ci < mergedCovered.length && mergedCovered[ci].startMs < gapEnd;
+    if (ci >= mergedCovered.length || mergedCovered[ci].startMs >= gapEnd) {
+      return { hit: false, blocked: false };
+    }
+    if (gapEnd - gapStart > maxCoveredGapMs) return { hit: true, blocked: true };
+    for (let j = ci; j < mergedCovered.length && mergedCovered[j].startMs < gapEnd; j++) {
+      if (mergedCovered[j].endMs - mergedCovered[j].startMs >= DAY_MS) {
+        return { hit: true, blocked: true };
+      }
+    }
+    return { hit: true, blocked: false };
   };
   const groups: CoalescedUncoveredGroup[] = [];
   let bridgedMs = 0;
   for (const iv of merged) {
     const prev = groups[groups.length - 1];
     const gapMs = prev ? iv.startMs - prev.endMs : 0;
+    const coveredGap = prev ? inspectCoveredGap(prev.endMs, iv.startMs) : { hit: false, blocked: false };
     if (
       prev &&
       gapMs <= maxGapMs &&
-      (iv.endMs - prev.startMs <= maxSpanMs || bridgedMs + gapMs <= maxAdjacentBridgedMs) &&
-      !gapHitsCovered(prev.endMs, iv.startMs)
+      !coveredGap.blocked &&
+      (iv.endMs - prev.startMs <= maxSpanMs
+        || (!coveredGap.hit && bridgedMs + gapMs <= maxAdjacentBridgedMs))
     ) {
       prev.endMs = Math.max(prev.endMs, iv.endMs);
       prev.intervals.push(iv);

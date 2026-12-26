@@ -2706,6 +2706,65 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     expect(touchingWithAdjacentBundle).toHaveLength(1);
     expect(touchingWithAdjacentBundle[0].startMs).toBe(base);
     expect(touchingWithAdjacentBundle[0].endMs).toBe(base + 4 * HOUR);
+
+    // With maxCoveredGapMs, 9 scattered gaps across 24h separated by 1-2h hour_bundles coalesce into 1 span.
+    const scatteredHours = [0, 3, 6, 9, 12, 15, 18, 21, 23];
+    const scatteredUncovered = scatteredHours.map((h) => ({ startMs: base + h * HOUR, endMs: base + (h + 1) * HOUR }));
+    const scatteredCovered = Array.from({ length: 24 }, (_, h) => h)
+      .filter((h) => !scatteredHours.includes(h))
+      .map((h) => ({ startMs: base + h * HOUR, endMs: base + (h + 1) * HOUR }));
+    const coalescedDay = coalesceUncoveredIntervals(
+      scatteredUncovered,
+      DAY,
+      12 * HOUR,
+      2 * HOUR,
+      scatteredCovered,
+      4 * HOUR,
+    );
+    expect(coalescedDay).toHaveLength(1);
+    expect(coalescedDay[0].startMs).toBe(base);
+    expect(coalescedDay[0].endMs).toBe(base + DAY);
+    expect(coalescedDay[0].intervals).toEqual(scatteredUncovered);
+
+    // Covered gaps wider than maxCoveredGapMs, day-sized covered intervals, and >maxSpanMs bridges stay split.
+    const wideCoveredGap = coalesceUncoveredIntervals(
+      [
+        { startMs: base, endMs: base + HOUR },
+        { startMs: base + 6 * HOUR, endMs: base + 7 * HOUR },
+      ],
+      DAY,
+      12 * HOUR,
+      2 * HOUR,
+      [{ startMs: base + HOUR, endMs: base + 6 * HOUR }],
+      4 * HOUR,
+    );
+    expect(wideCoveredGap).toHaveLength(2);
+
+    const hugeCoveredLimitAcrossDay = coalesceUncoveredIntervals(
+      [
+        { startMs: base + 23 * HOUR, endMs: base + DAY },
+        { startMs: base + 2 * DAY, endMs: base + 2 * DAY + HOUR },
+      ],
+      48 * HOUR,
+      Number.POSITIVE_INFINITY,
+      2 * HOUR,
+      [{ startMs: base + DAY, endMs: base + 2 * DAY }],
+      48 * HOUR,
+    );
+    expect(hugeCoveredLimitAcrossDay).toHaveLength(2);
+
+    const coveredAcrossMaxSpan = coalesceUncoveredIntervals(
+      [
+        { startMs: base, endMs: base + 23 * HOUR },
+        { startMs: base + DAY, endMs: base + DAY + 4 * HOUR },
+      ],
+      DAY,
+      12 * HOUR,
+      2 * HOUR,
+      [{ startMs: base + 23 * HOUR, endMs: base + DAY }],
+      4 * HOUR,
+    );
+    expect(coveredAcrossMaxSpan).toHaveLength(2);
   });
 
   it("coalesces near-adjacent uncovered raw intervals across an unbundled 24h boundary into one listing", async () => {
@@ -2784,7 +2843,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     ]);
   });
 
-  it("does not bridge uncovered gaps across covered hour_bundle or day_bundle ranges", async () => {
+  it("bridges short covered hour_bundle gaps within 24h while keeping wide and day_bundle gaps split", async () => {
     const END = Date.UTC(2025, 0, 9, 0, 0, 0);
     const day2 = Date.UTC(2025, 0, 2, 0, 0, 0);
     const day8 = Date.UTC(2025, 0, 8, 0, 0, 0);
@@ -2820,19 +2879,95 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     expect(result!.window_total_requests).toBe(22 * perHourReqs + 2 * 2);
 
     expect(summaryCalls).toHaveLength(1);
-    // [day2+1h..2h), [day2+3h..4h), [day2+18h..19h), [day8+2h..3h), [day8+16h..17h) -> 5 bounded listings, never bridging covered bundles.
-    expect(rawCalls).toHaveLength(5);
+    // The 1h covered gap at day2+2h..3h coalesces [day2+1h..2h) and [day2+3h..4h) into [day2+1h..4h);
+    // the 14h, multi-day, and 13h covered stretches stay split -> 4 bounded listings.
+    expect(rawCalls).toHaveLength(4);
     const ranges = rawCalls.map((url) => {
       const p = new URL(url, "http://x").searchParams;
       return [p.get("from"), p.get("to")];
     }).sort();
     expect(ranges).toEqual([
-      [new Date(day2 + 1 * HOUR).toISOString(), new Date(day2 + 2 * HOUR).toISOString()],
-      [new Date(day2 + 3 * HOUR).toISOString(), new Date(day2 + 4 * HOUR).toISOString()],
+      [new Date(day2 + 1 * HOUR).toISOString(), new Date(day2 + 4 * HOUR).toISOString()],
       [new Date(day2 + 18 * HOUR).toISOString(), new Date(day2 + 19 * HOUR).toISOString()],
       [new Date(day8 + 2 * HOUR).toISOString(), new Date(day8 + 3 * HOUR).toISOString()],
       [new Date(day8 + 16 * HOUR).toISOString(), new Date(day8 + 17 * HOUR).toISOString()],
     ]);
+  });
+
+  it("coalesces 9 scattered uncovered hours across 24h into one listing and filters out bridged covered raw files", async () => {
+    const END = Date.UTC(2025, 0, 5, 0, 0, 0);
+    const day2 = Date.UTC(2025, 0, 2, 0, 0, 0);
+    const missingHourStartsMs = [0, 3, 6, 9, 12, 15, 18, 21, 23].map((h) => day2 + h * HOUR);
+    const sentinelKey = `processed/request/sentinel-covered-${day2 + HOUR}.parquet`;
+    const runWithSentinel = async (injectSentinel: boolean) => {
+      const { src: baseSrc, rawCalls } = makeMultiDayServer({
+        endMs: END,
+        dayCount: 4,
+        missingHourStartsMs,
+        omitInlineSummaries: true,
+        rawTruncatedOverMs: 48 * HOUR,
+      });
+      const fetchedKeys: string[] = [];
+      let derivedIdentity: string | undefined;
+      const src = {
+        ...baseSrc,
+        cacheScope: `coalesced-filter-${injectSentinel}-${Math.random().toString(36).slice(2)}`,
+        async fetchJson(url: string) {
+          const res = await baseSrc.fetchJson(url) as {
+            files: { key: string; start: string; end: string; size: number; rows: number }[];
+            next_cursor: string | null;
+            complete: boolean;
+          };
+          const params = new URL(url, "http://x").searchParams;
+          if (injectSentinel && params.get("view") !== "summary") {
+            return {
+              ...res,
+              files: [
+                ...res.files,
+                {
+                  key: sentinelKey,
+                  start: new Date(day2 + HOUR).toISOString(),
+                  end: new Date(day2 + 2 * HOUR).toISOString(),
+                  size: 128,
+                  rows: 10,
+                },
+              ],
+            };
+          }
+          return res;
+        },
+        async fetchFile(key: string) {
+          fetchedKeys.push(key);
+          return baseSrc.fetchFile(key);
+        },
+        async writeDerivedFile(_key: string, identity: string) {
+          derivedIdentity = identity.split("|").pop();
+        },
+      };
+      const result = await insightsFromRollup(
+        withSettings({
+          ...body,
+          clamp_end: new Date(END).toISOString(),
+          window_size_hrs: 24,
+          baseline_hours: 72,
+          earliest_log_at: new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString(),
+        }),
+        [],
+        src,
+        signal,
+      );
+      await flushIdleWrites();
+      return { result, rawCalls, fetchedKeys, derivedIdentity };
+    };
+    const [clean, bridged] = await Promise.all([runWithSentinel(false), runWithSentinel(true)]);
+    expect(bridged.result).not.toBeNull();
+    expect(bridged.rawCalls).toHaveLength(1);
+    const p = new URL(bridged.rawCalls[0], "http://x").searchParams;
+    expect(p.get("from")).toBe(new Date(day2).toISOString());
+    expect(p.get("to")).toBe(new Date(day2 + DAY).toISOString());
+    expect(bridged.fetchedKeys).not.toContain(sentinelKey);
+    expect(bridged.derivedIdentity).toBeDefined();
+    expect(bridged.derivedIdentity).toBe(clean.derivedIdentity);
   });
 
   it("falls back to individual gap listings when a coalesced span truncates, and to null if a single gap truncates", async () => {
