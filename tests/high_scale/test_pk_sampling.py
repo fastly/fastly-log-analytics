@@ -9,7 +9,19 @@ import pytest
 
 from backend.high_scale import dashboard as hs_dashboard
 from backend.high_scale import network as hs_network
-from backend.high_scale.insights.sql_queries import _pk_range_windows, build_pk_time_sample_clause
+from backend.high_scale.insights.sql_queries import (
+    DETECTIONS,
+    INSIGHTS_BASELINE_MAX_ROWS,
+    _base_sql,
+    _pk_range_windows,
+    build_baseline_sample_plan,
+    build_pk_time_sample_clause,
+    crawler_disparity_bots_sql,
+    crawler_disparity_referrals_sql,
+    crawler_disparity_site_total_sql,
+    density_pk_range_windows,
+    format_sample_weight_scale,
+)
 from backend.high_scale.network import (
     _hs_estimated_window_rows,
     _network_row_count_stride,
@@ -1101,3 +1113,320 @@ def test_network_health_6h_skips_duplicate_ordinal_fallback() -> None:
     finally:
         hs_dashboard._header_metrics_cache._cache.clear()
         clear_network_caches()
+
+
+def _est_rows_from_hourly(hour_counts: dict[int, int], windows: list[tuple[int, int]]) -> float:
+    total = 0.0
+    for lo, hi in windows:
+        first_h = (lo // 3600) * 3600
+        last_h = ((hi - 1) // 3600) * 3600
+        for h in range(first_h, last_h + 1, 3600):
+            ov = min(hi, h + 3600) - max(lo, h)
+            if ov > 0:
+                total += hour_counts[h] * (ov / 3600.0)
+    return total
+
+
+def test_density_pk_range_windows_caps_burst_skew_and_matches_exact_weight() -> None:
+    start = datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
+    end = start + timedelta(hours=24)
+    start_ts = int(start.timestamp())
+    end_ts = int(end.timestamp())
+    # R59-shaped burst: 6 hours (25% of wall time) hold 36.12M rows (54.7% of 66M).
+    hour_counts = {start_ts + h * 3600: (6_020_000 if h >= 18 else 1_660_000) for h in range(24)}
+    c_total = sum(hour_counts.values())
+    assert c_total == 66_000_000
+
+    windows, weight = density_pk_range_windows(
+        start_ts, end_ts, stride=4, hour_counts=hour_counts, max_rows=INSIGHTS_BASELINE_MAX_ROWS
+    )
+    assert 1 <= len(windows) <= 16
+    assert all(start_ts <= a < b <= end_ts for a, b in windows)
+    assert all(windows[i][1] < windows[i + 1][0] for i in range(len(windows) - 1))
+    assert all(b - a >= 60 for a, b in windows)
+
+    sampled_est = _est_rows_from_hourly(hour_counts, windows)
+    assert sampled_est <= INSIGHTS_BASELINE_MAX_ROWS * 1.05
+    assert weight == pytest.approx(max(1.0, c_total / sampled_est), rel=1e-9)
+
+    # Without max_rows, targets C_total / stride with exact Horvitz-Thompson weight.
+    uncapped_windows, uncapped_weight = density_pk_range_windows(
+        start_ts, end_ts, stride=4, hour_counts=hour_counts, max_rows=None
+    )
+    uncapped_est = _est_rows_from_hourly(hour_counts, uncapped_windows)
+    assert uncapped_est == pytest.approx(c_total / 4.0, rel=0.02)
+    assert uncapped_weight == pytest.approx(c_total / uncapped_est, rel=1e-9)
+
+    exact_windows, exact_weight = density_pk_range_windows(
+        start_ts, end_ts, stride=1, hour_counts=hour_counts, max_rows=INSIGHTS_BASELINE_MAX_ROWS
+    )
+    assert (exact_windows, exact_weight) == ([], 1.0)
+
+
+def test_density_pk_range_windows_fallbacks_and_window_caps() -> None:
+    end = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+    end_ts = int(end.timestamp())
+    b_start = end - timedelta(days=14)
+    w_start = end - timedelta(hours=24)
+    b_ts = int(b_start.timestamp())
+    w_ts = int(w_start.timestamp())
+
+    expected_fallback = (_pk_range_windows(b_ts, w_ts, 8), 8.0)
+    assert density_pk_range_windows(b_ts, w_ts, 8, hour_counts=None) == expected_fallback
+    partial = {h: 1000 for h in range(b_ts + 3600, w_ts, 3600)}
+    assert density_pk_range_windows(b_ts, w_ts, 8, hour_counts=partial) == expected_fallback
+    zeros = {h: 0 for h in range(b_ts, w_ts, 3600)}
+    assert density_pk_range_windows(b_ts, w_ts, 8, hour_counts=zeros) == expected_fallback
+
+    burst_14d = {h: (4_000_000 if h >= w_ts - 6 * 3600 else 50_000) for h in range(b_ts, w_ts, 3600)}
+    plan = build_baseline_sample_plan(b_start, w_start, 8, hour_counts=burst_14d, max_rows=INSIGHTS_BASELINE_MAX_ROWS)
+    assert 1 <= len(plan[0]) <= 16
+    clause = build_pk_time_sample_clause(
+        b_stride=8,
+        w_stride=4,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=end,
+        baseline_sample_plan=plan,
+    )
+    combined = _parse_windows(clause)
+    assert len(combined) <= 22
+    assert clause.count(" OR ") <= 21
+    for win in plan[0]:
+        assert win in combined
+
+
+def test_density_baseline_sample_plan_excludes_rollup_span() -> None:
+    b_start = datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
+    w_start = b_start + timedelta(hours=24)
+    b_ts = int(b_start.timestamp())
+    rollup_start = b_start + timedelta(hours=2)
+    rollup_end = b_start + timedelta(hours=20)
+    r_s_ts = int(rollup_start.timestamp())
+    r_e_ts = int(rollup_end.timestamp())
+
+    # Massive burst inside rollup-covered hours must be ignored completely when planning raw tails.
+    hour_counts = {}
+    for h in range(24):
+        ts = b_ts + h * 3600
+        if r_s_ts <= ts < r_e_ts:
+            hour_counts[ts] = 50_000_000
+        elif ts >= r_e_ts:
+            hour_counts[ts] = 4_000_000
+        else:
+            hour_counts[ts] = 1_000_000
+
+    plan = build_baseline_sample_plan(
+        b_start,
+        w_start,
+        stride=4,
+        hour_counts=hour_counts,
+        rollup_span=(rollup_start, rollup_end),
+        max_rows=INSIGHTS_BASELINE_MAX_ROWS,
+    )
+    windows, weight = plan
+    assert 1 <= len(windows) <= 16
+    assert all(b <= r_s_ts or a >= r_e_ts for a, b in windows)
+    uncovered_total = 2 * 1_000_000 + 4 * 4_000_000
+    sampled_est = _est_rows_from_hourly(hour_counts, list(windows))
+    assert weight == pytest.approx(max(1.0, uncovered_total / sampled_est), rel=1e-9)
+
+    full_cov_plan = build_baseline_sample_plan(
+        b_start,
+        w_start,
+        stride=4,
+        hour_counts=hour_counts,
+        rollup_span=(b_start, w_start),
+        max_rows=INSIGHTS_BASELINE_MAX_ROWS,
+    )
+    assert full_cov_plan == ((), 1.0)
+    assert (
+        build_pk_time_sample_clause(
+            b_stride=4,
+            w_stride=1,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=w_start + timedelta(hours=24),
+            rollup_span=(b_start, w_start),
+            baseline_sample_plan=full_cov_plan,
+        )
+        == " AND event_timestamp >= {window_start:DateTime64(3)}"
+    )
+
+
+def test_baseline_sample_plan_lockstep_across_sql_queries_and_batches() -> None:
+    from backend.high_scale.insights import batches
+
+    b_start = datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
+    w_start = b_start + timedelta(hours=24)
+    w_end = w_start + timedelta(hours=6)
+    b_ts = int(b_start.timestamp())
+    hour_counts = {b_ts + h * 3600: (6_020_000 if h >= 18 else 1_660_000) for h in range(24)}
+    plan = build_baseline_sample_plan(
+        b_start, w_start, stride=4, hour_counts=hour_counts, max_rows=INSIGHTS_BASELINE_MAX_ROWS
+    )
+    expected_windows = list(plan[0])
+    expected_scale = format_sample_weight_scale(plan[1])
+    expected_num = expected_scale.removeprefix(" * ")
+    assert expected_scale.startswith(" * ") and expected_num != "4"
+
+    # Standalone _base_sql
+    stale_sql = _base_sql(
+        DETECTIONS["stale_browser_version"],
+        "stale_browser_version",
+        baseline_hours=24.0,
+        window_hours=6.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=w_end,
+        baseline_sample_plan=plan,
+    )
+    assert _parse_windows(stale_sql) == expected_windows
+    assert expected_scale in stale_sql
+
+    # crawler_disparity bots / referrals / site_total
+    bots_sql = crawler_disparity_bots_sql(
+        "bot_stem IN ('google')",
+        baseline_hours=24.0,
+        window_hours=6.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=w_end,
+        baseline_sample_plan=plan,
+    )
+    assert _parse_windows(bots_sql) == expected_windows
+    assert "AS b_crawls" in bots_sql and expected_scale in bots_sql
+    refs_sql = crawler_disparity_referrals_sql(
+        cand_bots_arr="['google']",
+        cand_cons_arr="['ggl']",
+        cand_doms_arr="['google']",
+        baseline_hours=24.0,
+        window_hours=6.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=w_end,
+        baseline_sample_plan=plan,
+    )
+    assert _parse_windows(refs_sql) == expected_windows
+    site_sql = crawler_disparity_site_total_sql(
+        window_hours=6.0, window_start=w_start, window_end=w_end, baseline_sample_plan=plan
+    )
+    assert expected_scale not in site_sql
+
+    # batches.py helpers: _baseline_pk_sample_clause, _base_cte, _build_ip_abuse_baseline_legacy_referer, _build_latency_dim
+    w_val, b_scale, clause = batches._baseline_pk_sample_clause(24.0, b_start, w_start, baseline_sample_plan=plan)
+    assert w_val == plan[1]
+    assert b_scale == expected_scale
+    assert _parse_windows(clause) == expected_windows
+
+    cte_sql, _ = batches._base_cte(
+        "misc",
+        [("cache", "custom_fields['cache']")],
+        weighted=True,
+        baseline_sample_stride=4,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=w_end,
+        baseline_sample_plan=plan,
+    )
+    assert _parse_windows(cte_sql) == expected_windows
+    assert f"toFloat64({expected_num})" in cte_sql
+
+    leg_spec = batches._build_ip_abuse_baseline_legacy_referer(
+        [{"ip": "203.0.113.9", "od_b_legacy_rows": 3}],
+        filter_clause="",
+        baseline_hours=24.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        baseline_sample_plan=plan,
+    )
+    assert leg_spec is not None
+    assert _parse_windows(leg_spec[0]) == expected_windows
+    assert expected_scale in leg_spec[0]
+
+    lat_sql, _ = batches._build_latency_dim(
+        {"pop_latency_regression", "region_latency"},
+        present={"pop", "server_region", "elapsed"},
+        rollup_span=None,
+        filter_clause="",
+        baseline_hours=24.0,
+        window_hours=6.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=w_end,
+        baseline_sample_plan=plan,
+    )
+    assert _parse_windows(lat_sql) == expected_windows
+    assert expected_scale in lat_sql
+
+
+def test_evaluator_threads_single_density_plan_from_hour_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from backend.high_scale.capture import ALL_CAPTURED, insight_capture_mask
+    from backend.high_scale.insights import evaluator
+    from tests.high_scale._ch_test_helpers import ALL_FIELDS
+
+    end = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+    w_start = end - timedelta(hours=6)
+    b_start = w_start - timedelta(hours=24)
+    b_ts = int(b_start.timestamp())
+    hour_counts = {b_ts + h * 3600: (6_020_000 if h >= 18 else 1_660_000) for h in range(24)}
+    expected_windows, expected_weight = density_pk_range_windows(
+        b_ts, int(w_start.timestamp()), stride=4, hour_counts=hour_counts, max_rows=INSIGHTS_BASELINE_MAX_ROWS
+    )
+    expected_scale = format_sample_weight_scale(expected_weight)
+    expected_num = expected_scale.removeprefix(" * ")
+    assert expected_num != "4"
+
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: list(ALL_FIELDS))
+    monkeypatch.setattr("backend.utils.pop_utils.get_pop_lat_lon_map", lambda: {"SJC": (37.36, -121.93)})
+    monkeypatch.setattr(evaluator, "_window", lambda *_a, **_kw: (b_start, w_start, end))
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    evaluator._INSIGHTS_HOUR_COVERAGE_CACHE.clear()
+
+    recorded: dict[str, str] = {}
+
+    class _FakeCH:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            del params
+            marker = re.search(r"/\* insight:(\w+) \*/", sql)
+            if not marker:
+                return []
+            name = marker.group(1)
+            recorded[name] = sql
+            if name == "hour_requests":
+                return [{"hour": h, "requests": cnt} for h, cnt in hour_counts.items()]
+            if name == "history":
+                return [
+                    {
+                        "earliest": b_start - timedelta(hours=2),
+                        "window_total": 5000,
+                        "min_sample_prob": 1.0,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "captured": ALL_CAPTURED,
+                        "window_captured": ALL_CAPTURED,
+                        "insight_mask": insight_capture_mask(ALL_FIELDS),
+                        "window_mask": insight_capture_mask(ALL_FIELDS),
+                        "hours": list(hour_counts),
+                        "hour_rows": [10] * len(hour_counts),
+                        "hour_checksums": [str(h * 7) for h in hour_counts],
+                    }
+                ]
+            return []
+
+    service = SimpleNamespace(service_id="svc-density-eval", client=_FakeCH())
+    evaluator._evaluate(service, 6.0, 24.0, None, None, False, "", {}, frozenset(ALL_FIELDS))  # type: ignore[arg-type]
+
+    assert "hour_requests" in recorded
+    for key in ("stale_browser_version", "batch_latency_dim"):
+        assert key in recorded, f"missing query {key}; got {sorted(recorded)}"
+        assert _parse_windows(recorded[key]) == expected_windows, key
+        assert expected_scale in recorded[key], key
+    assert "batch_misc" in recorded
+    assert _parse_windows(recorded["batch_misc"]) == expected_windows
+    assert f"toFloat64({expected_num})" in recorded["batch_misc"]

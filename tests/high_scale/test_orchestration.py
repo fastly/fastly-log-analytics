@@ -5900,30 +5900,70 @@ def test_worker_system_cleanups_uses_shared_slot_gate(monkeypatch: pytest.Monkey
     from backend.high_scale.worker import HighScaleWorkerLoop
 
     cleanup_calls: list[str] = []
-    ch_calls: list[object] = []
+    ch_calls: list[tuple[object, bool]] = []
+    slot_calls: list[tuple[str, str, float]] = []
 
     class _GateControl:
         def __init__(self) -> None:
-            self.slots = iter([False, True])
+            self.decisions: dict[str, bool] = {}
 
         def try_acquire_discovery_slot(self, service_id: str, domain: str, *, min_interval_seconds: float) -> bool:
-            assert domain == "__system_cleanup__" and min_interval_seconds == 300.0
-            return next(self.slots)
+            slot_calls.append((service_id, domain, min_interval_seconds))
+            return self.decisions[domain]
 
+    control = _GateControl()
     monkeypatch.setattr("backend.utils.telemetry.run_usage_log_cleanup", lambda sid: cleanup_calls.append(sid))
     monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: object())
-    monkeypatch.setattr("backend.core.clickhouse.maintain_clickhouse_system_tables", lambda client: ch_calls.append(client))
+    monkeypatch.setattr(
+        "backend.core.clickhouse.maintain_clickhouse_system_tables",
+        lambda client, *, apply_ttl=True: ch_calls.append((client, apply_ttl)),
+    )
 
     loop = HighScaleWorkerLoop(
         coordinators=(("svc-clean", MagicMock()),),
-        control_plane=_GateControl(),
+        control_plane=control,
     )
+    control.decisions = {"__system_cleanup__": False}
     loop._run_system_cleanups()
     assert cleanup_calls == [] and ch_calls == []
+    assert slot_calls == [("svc-clean", "__system_cleanup__", 300.0)]
 
+    slot_calls.clear()
     loop._last_system_cleanup = 0.0
+    control.decisions = {"__system_cleanup__": True, "__ch_system_cleanup__": False}
     loop._run_system_cleanups()
-    assert cleanup_calls == ["svc-clean"] and len(ch_calls) == 1
+    assert cleanup_calls == ["svc-clean"] and ch_calls == []
+    assert slot_calls == [
+        ("svc-clean", "__system_cleanup__", 300.0),
+        ("svc-clean", "__ch_system_cleanup__", 3600.0),
+    ]
+
+    slot_calls.clear()
+    cleanup_calls.clear()
+    loop._last_system_cleanup = 0.0
+    control.decisions = {
+        "__system_cleanup__": True,
+        "__ch_system_cleanup__": True,
+        "__ch_ttl_maintenance__": False,
+    }
+    loop._run_system_cleanups()
+    assert cleanup_calls == ["svc-clean"] and len(ch_calls) == 1 and ch_calls[0][1] is False
+    assert slot_calls == [
+        ("svc-clean", "__system_cleanup__", 300.0),
+        ("svc-clean", "__ch_system_cleanup__", 3600.0),
+        ("svc-clean", "__ch_ttl_maintenance__", 86400.0),
+    ]
+
+    slot_calls.clear()
+    ch_calls.clear()
+    loop._last_system_cleanup = 0.0
+    control.decisions = {
+        "__system_cleanup__": True,
+        "__ch_system_cleanup__": True,
+        "__ch_ttl_maintenance__": True,
+    }
+    loop._run_system_cleanups()
+    assert len(ch_calls) == 1 and ch_calls[0][1] is True
 
 
 @pytest.mark.no_postgres

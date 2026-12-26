@@ -78,9 +78,42 @@ class _RecordingClient(EmbeddedInsightClient):
         return super().execute(sql, params, settings=settings)
 
 
+_ORIGIN_TEST_VIEWS = ("request_insight_hourly_v2_effective",)
+_ORIGIN_TEST_TABLES = (
+    "high_scale_batch_publications",
+    "request_facts",
+    "request_aggregates",
+    "request_aggregates_v2",
+    "request_aggregates_1h_v2",
+    "request_aggregates_1h_v2_marker",
+    "request_aggregates_1h_v2_dirty",
+    "request_insight_hourly_v2",
+    "request_insight_hourly_v2_repair",
+    "request_insight_hourly_v2_repair_marker",
+    "origin_minute_summary",
+    "origin_minute_dimensions",
+)
+
+
+def _drop_db_objects(db: Any) -> None:
+    for view in _ORIGIN_TEST_VIEWS:
+        db.query(f"DROP VIEW IF EXISTS {view}")
+    for table in _ORIGIN_TEST_TABLES:
+        db.query(f"DROP TABLE IF EXISTS {table}")
+
+
+def _close_db(db: Any) -> None:
+    try:
+        _drop_db_objects(db)
+    finally:
+        db.close()
+
+
 def _init_db(tmp_path: Path, service_id: str) -> Any:
+    del tmp_path, service_id
     chdb = pytest.importorskip("chdb.session")
-    db = chdb.Session(str(tmp_path))
+    db = chdb.Session()
+    _drop_db_objects(db)
     db.query("SET session_timezone='UTC', date_time_input_format='best_effort'")
     for fname in ("publication_schema.sql", "request_schema.sql", "origin_schema.sql"):
         ddl = prepare_schema_sql((SQL_ROOT / fname).read_text("utf-8"), replicated=False)
@@ -406,7 +439,7 @@ def test_origin_mixed_legacy_and_v2_30d_scopes_facts_scan_and_matches_full_v2(tm
             sections=_ALL_SECTIONS,
         )
     finally:
-        db.close()
+        _close_db(db)
 
     assert _strip_timing(mixed) == _strip_timing(pure)
     assert mixed["summary"]["_approx"] is True
@@ -514,7 +547,7 @@ def test_origin_mixed_capture_zero_in_legacy_or_v2_suppresses_window(tmp_path: P
             assert res["has_data"] is False, sid
             assert all(not res[s]["has_data"] for s in ("summary", "timeseries", "slow_urls", "status_codes")), sid
     finally:
-        db.close()
+        _close_db(db)
 
 
 def test_origin_mixed_full_window_legacy_uses_exact_facts_path(tmp_path: Path) -> None:
@@ -543,7 +576,7 @@ def test_origin_mixed_full_window_legacy_uses_exact_facts_path(tmp_path: Path) -
             sections={"summary", "slow_urls"},
         )
     finally:
-        db.close()
+        _close_db(db)
 
     assert res["summary"]["has_data"] is True
     assert res["summary"]["_approx"] is False
@@ -611,7 +644,7 @@ def test_origin_single_table_legacy_leaves_clean_table_on_wave1(tmp_path: Path) 
             sections=_ALL_SECTIONS,
         )
     finally:
-        db.close()
+        _close_db(db)
 
     assert _strip_timing(r_sum) == _strip_timing(r_pure)
     assert _strip_timing(r_dim) == _strip_timing(r_pure)
@@ -702,7 +735,7 @@ def test_origin_mixed_majority_legacy_routes_to_exact_facts(tmp_path: Path) -> N
             sections={"summary", "timeseries"},
         )
     finally:
-        db.close()
+        _close_db(db)
 
     assert r_half["summary"]["_approx"] is False
     assert r_half["summary"]["total_misses"] == r_half_pure["summary"]["total_misses"]
@@ -766,7 +799,7 @@ def test_origin_hybrid_summary_ts_reuses_sketch_without_fifth_sum_map(
             sections={"summary", "timeseries"},
         )
     finally:
-        db.close()
+        _close_db(db)
 
     assert _strip_timing(r_mix) == _strip_timing(r_pure)
     hyb_sqls = [s for s in c_mix.calls if "origin:summary_ts" in s and "request_facts" in s]
@@ -820,7 +853,7 @@ def test_origin_dimensions_batch_inlines_low_count_legacy_url_span(tmp_path: Pat
             sections={"slow_urls", "status_codes", "path_breakdown", "pop_latency", "ip_health"},
         )
     finally:
-        db.close()
+        _close_db(db)
 
     assert _strip_timing(r_mix) == _strip_timing(r_pure)
     assert [r["url"] for r in r_mix["slow_urls"]["rows"]] == ["/threshold"]
@@ -877,7 +910,7 @@ def test_origin_facts_summary_ts_reuses_exact_quantiles_with_full_parity(
         ref_sum = _facts_summary(svc, scope)
         ref_ts = _facts_timeseries(svc, scope, req)
     finally:
-        db.close()
+        _close_db(db)
 
     assert combined_sum == ref_sum
     assert combined_ts == ref_ts
@@ -1048,7 +1081,7 @@ def test_origin_facts_dimensions_batch_grouping_sets_without_empty_set_parity(tm
             assert "GROUP BY GROUPING SETS (" in sql
             assert ", ()" not in sql
     finally:
-        db.close()
+        _close_db(db)
 
 
 def test_origin_legacy_precheck_skips_projection_and_caches_per_table(tmp_path: Path) -> None:
@@ -1151,7 +1184,7 @@ def test_origin_legacy_precheck_skips_projection_and_caches_per_table(tmp_path: 
         r_san = origin_aggregates(svc_v2, req, base.isoformat(), end.isoformat(), sections=_ALL_SECTIONS)
         assert r_san["summary"]["_approx"] is True
     finally:
-        db.close()
+        _close_db(db)
 
 
 def test_origin_partial_minute_splits_projection_and_edge_facts(tmp_path: Path) -> None:
@@ -1249,7 +1282,7 @@ def test_origin_partial_minute_splits_projection_and_edge_facts(tmp_path: Path) 
         assert any("origin:facts_summary_ts" in s for s in c_narrow.calls)
         assert any("origin:facts_dimensions_batch" in s for s in c_narrow.calls)
     finally:
-        db.close()
+        _close_db(db)
 
 
 def test_origin_legacy_requests_caches_completed_hours_and_detects_gaps(tmp_path: Path) -> None:
@@ -1348,7 +1381,7 @@ def test_origin_legacy_requests_caches_completed_hours_and_detects_gaps(tmp_path
         assert g2["has_data"] is False
         assert sum("origin:legacy_requests" in s for s in c_gap.calls) == 1
     finally:
-        db.close()
+        _close_db(db)
 
 
 @pytest.mark.parametrize("analyzer", [0, 1])
@@ -1414,7 +1447,7 @@ def test_origin_facts_summary_ts_two_level_state_merge_parity_chdb(tmp_path: Pat
         assert cap0_sum["has_data"] is False
         assert cap0_ts["has_data"] is False
     finally:
-        db.close()
+        _close_db(db)
 
     combined_sqls = [s for s in client.calls if "origin:facts_summary_ts" in s]
     assert combined_sqls
@@ -1563,7 +1596,7 @@ def test_origin_facts_dimensions_batch_split_eligible_parity_chdb(tmp_path: Path
                 svc_cap0, scope_cap0, dimensions=subset, min_requests=10, slow_limit=5, pop_limit=5, ip_limit=5
             ) == {dim: [] for dim in subset}
     finally:
-        db.close()
+        _close_db(db)
 
     batch_sqls = [s for s in client.calls if "origin:facts_dimensions_batch" in s]
     assert batch_sqls

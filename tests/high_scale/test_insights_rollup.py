@@ -218,9 +218,12 @@ class _BackfillClient:
     def __init__(self, raw: dict[datetime, dict[str, int]], rolled: dict[datetime, dict[str, dict[str, int]]]) -> None:
         self.raw, self.rolled = raw, rolled
         self.calls: list[str] = []
+        self.call_params: list[dict] = []
         self.writes: list[tuple[str, dict]] = []
+        self.write_settings: list[dict[str, str] | None] = []
         self.pending_repairs: dict[tuple[datetime, str, int], dict[str, int]] = {}
         self.dirty_at: dict[datetime, int] = {}
+        self.built_at: dict[datetime, int] = {}
         self.on_dirty_read: Callable[[int], None] | None = None
         self._dirty_reads = 0
 
@@ -233,29 +236,52 @@ class _BackfillClient:
     ) -> list[dict]:
         params = params or {}
         self.calls.append(sql)
+        self.call_params.append(dict(params))
         assert params["service_id"] == "svc-1" and "svc-1" not in sql
         if "FROM request_aggregates_1h_v2_dirty" in sql:
             self._dirty_reads += 1
             if self.on_dirty_read is not None:
                 self.on_dirty_read(self._dirty_reads)
+            if "dirty_start" in params:
+                start, end = params["dirty_start"], params["dirty_end"]
+                return [
+                    {"hour": hour.isoformat(), "dirty_at": value}
+                    for hour, value in self.dirty_at.items()
+                    if start <= hour < end
+                ]
             hour = params["h_start"]
             return [{"dirty_at": self.dirty_at.get(hour, 0)}]
-        if "range_start" in params:
-            start, end = params["range_start"], params["range_end"]
+        if "range_start" in params or "range_start_0" in params:
+            if "range_start" in params:
+                intervals = [(params["range_start"], params["range_end"])]
+            else:
+                intervals = []
+                idx = 0
+                while f"range_start_{idx}" in params:
+                    intervals.append((params[f"range_start_{idx}"], params[f"range_end_{idx}"]))
+                    idx += 1
             if "FROM request_facts" in sql:
+                include_checksum = "sipHash64" in sql
                 return [
                     {
                         "hour": hour.isoformat(),
                         "batch_id": batch_id,
                         "row_count": str(count),
-                        "source_checksum": f"rows:{count}",
+                        **({"source_checksum": f"rows:{count}"} if include_checksum else {}),
                     }
                     for hour, batches in self.raw.items()
-                    if start <= hour < end
+                    if any(start <= hour < end for start, end in intervals)
                     for batch_id, count in batches.items()
                 ]
+            start, end = intervals[0]
             return [
-                {"hour": hour.isoformat(), "batch_id": batch_id, "shape": shape, "row_count": count}
+                {
+                    "hour": hour.isoformat(),
+                    "batch_id": batch_id,
+                    "shape": shape,
+                    "row_count": count,
+                    "built_at": self.built_at.get(hour, 0),
+                }
                 for hour, batches in self.rolled.items()
                 if start <= hour < end
                 for batch_id, shapes in batches.items()
@@ -271,6 +297,7 @@ class _BackfillClient:
         ]
         if sql.startswith("INSERT"):
             self.writes.append((sql, params))
+            self.write_settings.append(settings)
             hour = params["hour_start"]
             generation = int(params["repair_generation"])
             if "repair_marker" in sql:
@@ -439,6 +466,121 @@ def test_seal_recent_hours_batches_source_checksum_verification() -> None:
     ]
     assert len(verify_reads) == 2
     assert len(client.writes) == 2
+
+
+def _covered_hours(params: dict[str, Any]) -> set[datetime]:
+    if "range_start" in params:
+        intervals = [(params["range_start"], params["range_end"])]
+    else:
+        intervals = []
+        idx = 0
+        while f"range_start_{idx}" in params:
+            intervals.append((params[f"range_start_{idx}"], params[f"range_end_{idx}"]))
+            idx += 1
+    covered: set[datetime] = set()
+    for start, end in intervals:
+        cur = start
+        while cur < end:
+            covered.add(cur)
+            cur += timedelta(hours=1)
+    return covered
+
+
+def test_plan_hours_clean_fast_path_skips_siphash64_only_when_clean() -> None:
+    clean_h = _HOUR
+    dirty_h = _HOUR - timedelta(hours=1)
+    unmarked_h = _HOUR - timedelta(hours=2)
+    mismatch_h = _HOUR - timedelta(hours=3)
+    missing_h = _HOUR - timedelta(hours=4)
+    orphan_h = _HOUR - timedelta(hours=5)
+
+    client = _BackfillClient(
+        raw={
+            clean_h: {_A: 5},
+            dirty_h: {_A: 5},
+            unmarked_h: {_A: 5},
+            mismatch_h: {_A: 5},
+            missing_h: {_A: 5, _B: 2},
+            orphan_h: {_A: 5},
+        },
+        rolled={
+            clean_h: {_A: _full(5)},
+            dirty_h: {_A: _full(5)},
+            unmarked_h: {_A: _full(5)},
+            mismatch_h: {_A: {**_full(5), "geo": 4}},
+            missing_h: {_A: _full(5)},
+            orphan_h: {_A: _full(5), _D: _full(1)},
+        },
+    )
+    client.built_at = {clean_h: 5000, dirty_h: 5000, mismatch_h: 5000, missing_h: 5000, orphan_h: 5000}
+    client.dirty_at = {clean_h: 4999, dirty_h: 5000, mismatch_h: 100, missing_h: 100, orphan_h: 100}
+
+    hours = [clean_h, dirty_h, unmarked_h, mismatch_h, missing_h, orphan_h]
+    plans = {p.hour: p for p in rollup_backfill.plan_hours(client, "svc-1", hours)}
+
+    stage1_hours = set()
+    stage2_hours = set()
+    for sql, params in zip(client.calls, client.call_params, strict=True):
+        if "FROM request_facts" not in sql:
+            continue
+        if "sipHash64" in sql:
+            stage2_hours |= _covered_hours(params)
+        else:
+            stage1_hours |= _covered_hours(params)
+
+    assert stage1_hours == {clean_h, mismatch_h, missing_h, orphan_h}
+    assert stage2_hours == {dirty_h, unmarked_h, mismatch_h, missing_h, orphan_h}
+    assert plans[clean_h].ok == [_A] and not plans[clean_h].to_insert and not plans[clean_h].to_delete
+    assert plans[mismatch_h].mismatched == [_A]
+    assert plans[missing_h].missing == [_B]
+    assert plans[orphan_h].orphan == [_D]
+    assert plans[dirty_h].ok == [_A]
+    assert plans[unmarked_h].ok == [_A]
+
+
+def test_plan_hours_all_clean_skips_siphash64_completely() -> None:
+    h1, h2 = _HOUR, _HOUR - timedelta(hours=1)
+    client = _BackfillClient(
+        raw={h1: {_A: 5}, h2: {_B: 8}},
+        rolled={h1: {_A: _full(5)}, h2: {_B: _full(8)}},
+    )
+    client.built_at = {h1: 9000, h2: 9000}
+    client.dirty_at = {h1: 8999}
+    plans = rollup_backfill.plan_hours(client, "svc-1", [h1, h2])
+    assert [p.ok for p in plans] == [[_A], [_B]]
+    assert not any("sipHash64" in sql for sql in client.calls)
+
+
+def test_plan_hours_chunks_46h_and_repair_insert_sets_max_execution_time() -> None:
+    client_46 = _BackfillClient(raw={_HOUR: {_A: 5}}, rolled={_HOUR: {_A: _full(5)}})
+    hours_46 = rollup_backfill.hours_to_check(_HOUR + timedelta(hours=2, minutes=40), days=2, skip_recent_hours=2)
+    assert len(hours_46) == 46
+    plans_46 = rollup_backfill.plan_hours(client_46, "svc-1", hours_46)
+    assert [p.hour for p in plans_46] == hours_46
+    range_reads_46 = [sql for sql in client_46.calls if "range_start" in sql or "GROUP BY hour, batch_id" in sql]
+    assert len(range_reads_46) == 4
+
+    client_22 = _BackfillClient(raw={_HOUR: {_A: 5}}, rolled={_HOUR: {_A: _full(5)}})
+    hours_22 = rollup_backfill.hours_to_check(_HOUR + timedelta(hours=2, minutes=40), days=1, skip_recent_hours=2)
+    assert len(hours_22) == 22
+    rollup_backfill.plan_hours(client_22, "svc-1", hours_22)
+    range_reads_22 = [sql for sql in client_22.calls if "range_start" in sql or "GROUP BY hour, batch_id" in sql]
+    assert len(range_reads_22) == 2
+
+    with pytest.raises(ValueError, match="chunk_hours"):
+        rollup_backfill.plan_hours(client_22, "svc-1", hours_22, chunk_hours=0)
+
+    repair_client = _BackfillClient(raw={_HOUR: {_A: 3}}, rolled={})
+    plan = rollup_backfill.HourPlan(hour=_HOUR, missing=[_A], source_checksums={_A: "v2:3:1:1"})
+    rollup_backfill.apply_hour(repair_client, "svc-1", plan, batch_size=10, repair_generation=5)
+    assert len(repair_client.writes) == 2
+    repair_settings, marker_settings = repair_client.write_settings
+    assert repair_settings is not None
+    assert repair_settings["max_execution_time"] == "120"
+    assert "insert_deduplication_token" in repair_settings
+    assert marker_settings is not None
+    assert "max_execution_time" not in marker_settings
+    assert "insert_deduplication_token" in marker_settings
 
 
 def test_apply_hour_chdb_multibatch_repair_and_siphash64() -> None:
@@ -2539,8 +2681,9 @@ def test_insights_hour_history_pg_cache_roundtrip_guards_and_fallback(
                 }
 
     class _FakePgResult:
-        def __init__(self, rows: list[dict[str, Any]]) -> None:
+        def __init__(self, rows: list[dict[str, Any]], rowcount: int = 0) -> None:
             self._rows = rows
+            self.rowcount = rowcount
 
         def fetchall(self) -> list[dict[str, Any]]:
             return self._rows
@@ -2571,7 +2714,18 @@ def test_insights_hour_history_pg_cache_roundtrip_guards_and_fallback(
                 return _FailWriteCursor(self._store)
             return _FakePgCursor(self._store)
 
-        def execute(self, sql: str, params: tuple[Any, ...]) -> _FakePgResult:
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _FakePgResult:
+            if sql.startswith("DELETE FROM high_scale_insights_hour_history"):
+                if self._fail_writes:
+                    raise RuntimeError("pg delete blip")
+                if "WHERE service_id = %s" in sql:
+                    (sid,) = params
+                    keys = [k for k in self._store if k[0] == sid]
+                else:
+                    keys = list(self._store)
+                for key in keys:
+                    del self._store[key]
+                return _FakePgResult([], rowcount=len(keys))
             if self._fail_reads:
                 raise RuntimeError("pg read blip")
             assert "hour_epoch = ANY(%s)" in sql
@@ -2591,10 +2745,15 @@ def test_insights_hour_history_pg_cache_roundtrip_guards_and_fallback(
             self.calls += 1
             yield _FakePgConn(self.store, fail_reads=self.fail_reads, fail_writes=self.fail_writes)
 
+    from backend.core.metadata import pg_pool as pg_pool_mod
+    from backend.repositories.utils.response_cache import invalidate_service_cache
+
     pool = _FakePgPool()
+    pool_before = pg_pool_mod._pool
     monkeypatch.setenv("METADATA_DSN", "postgresql://fake/test")
     monkeypatch.setattr(insights_hour_cache, "get_pg_pool", lambda: pool)
     monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.list_configs", lambda: [])
     monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: list(ALL_FIELDS))
     monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
     hs_eval._INSIGHTS_HISTORY_CACHE.clear()
@@ -2750,9 +2909,22 @@ def test_insights_hour_history_pg_cache_roundtrip_guards_and_fallback(
     assert "pg write failed" in caplog.text
     pool.fail_writes = False
 
-    # 8. METADATA_DSN unset skips PG completely.
+    # 8. scope="ingest" keeps PG rows; scope="all" deletes only that service's rows.
+    other_sid = "svc-other-pg-hour"
+    insights_hour_cache.store_insights_hour_history(
+        other_sid, del_gen, "request_facts", {h1: {"empty": True, "requests": 0}}
+    )
+    invalidate_service_cache(sid, scope="ingest")
+    assert h1 in insights_hour_cache.load_insights_hour_history(sid, del_gen, "request_facts", [h1])
+    invalidate_service_cache(sid)
+    assert insights_hour_cache.load_insights_hour_history(sid, del_gen, "request_facts", [h1, h2, h3]) == {}
+    assert h1 in insights_hour_cache.load_insights_hour_history(other_sid, del_gen, "request_facts", [h1])
+
+    # 9. METADATA_DSN unset skips PG completely.
     monkeypatch.delenv("METADATA_DSN", raising=False)
     calls_before = pool.calls
     assert insights_hour_cache.load_insights_hour_history(sid, del_gen, "request_facts", [h1]) == {}
     insights_hour_cache.store_insights_hour_history(sid, del_gen, "request_facts", {h1: {"empty": True, "requests": 0}})
+    assert insights_hour_cache.delete_insights_hour_history(other_sid) == 0
     assert pool.calls == calls_before
+    assert pg_pool_mod._pool is pool_before

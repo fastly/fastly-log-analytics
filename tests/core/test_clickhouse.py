@@ -677,6 +677,43 @@ def test_statistics_and_client_phases_and_section_identity(clients, monkeypatch)
     assert obs.query_id == transmitted[0] and obs.server_elapsed_ms == pytest.approx(4)
 
 
+@pytest.mark.no_postgres
+def test_clickhouse_operation_logs_ch_code_without_secrets(clients, monkeypatch):
+    events = []
+    monkeypatch.setattr(ch.logger, "info", lambda event, **kw: events.append((event, kw)))
+    with pytest.raises(ch.ClickHouseError):
+        clients(
+            lambda _: httpx.Response(
+                500,
+                headers={"X-ClickHouse-Exception-Code": "241"},
+                text="Code: 241, DB::Exception: SECRET_VALUE",
+            )
+        ).execute("SELECT {s:String}", {"s": "SECRET_VALUE"})
+    event, stats = events[-1]
+    assert event == "clickhouse.operation"
+    assert stats["status_code"] == 500 and stats["ch_code"] == 241
+    assert "SECRET_VALUE" not in str(events)
+
+    with pytest.raises(ch.ClickHouseError):
+        clients(lambda _: httpx.Response(500, text="Code: 159, SECRET_BODY")).execute("SELECT 1")
+    event, stats = events[-1]
+    assert event == "clickhouse.operation"
+    assert stats["status_code"] == 500 and stats["ch_code"] == 159
+    assert "SECRET_BODY" not in str(events)
+
+    with pytest.raises(ch.ClickHouseError):
+        clients(lambda _: httpx.Response(200, headers={"X-ClickHouse-Exception-Code": "159"})).execute("SELECT 1")
+    event, stats = events[-1]
+    assert event == "clickhouse.operation"
+    assert stats["status_code"] == 200 and stats["ch_code"] == 159
+
+    with pytest.raises(ch.ClickHouseError):
+        clients(lambda _: httpx.Response(413, text="Request Entity Too Large")).execute("SELECT 1")
+    event, stats = events[-1]
+    assert event == "clickhouse.operation"
+    assert stats["status_code"] == 413 and stats["ch_code"] is None
+
+
 @pytest.mark.parametrize("value", [None, True, "1", -1, float("nan"), float("inf"), 10**500])
 def test_server_elapsed_validation(value):
     assert ch._server_elapsed_ms(value) is None
@@ -1404,12 +1441,15 @@ def test_schema_ddl_postgres_manifest_and_validation(monkeypatch):
         assert any(f"CREATE TABLE IF NOT EXISTS clickhouse_{name} (" in s for s in statements)
 
     monkeypatch.setenv("METADATA_DSN", "postgresql://placeholder")
+    all_system_tables = [{"name": tbl, "engine_full": ""} for tbl in schema._SYSTEM_LOG_TTL_TABLES]
     cl2 = MagicMock()
+    cl2.execute.side_effect = lambda sql: all_system_tables if "FROM system.tables" in sql else []
     schema.maintain_clickhouse_system_tables(cl2)
-    assert cl2.execute.call_count == 15  # 3 truncates + 11 TTL alters + 1 orphan table listing
+    assert cl2.execute.call_count == 15  # 1 system.tables read + 3 truncates + 11 TTL alters
     cl_trunc_only = MagicMock()
+    cl_trunc_only.execute.side_effect = lambda sql: all_system_tables if "FROM system.tables" in sql else []
     schema.maintain_clickhouse_system_tables(cl_trunc_only, apply_ttl=False)
-    assert cl_trunc_only.execute.call_count == 3
+    assert cl_trunc_only.execute.call_count == 4  # 1 system.tables read + 3 truncates
 
     cl = MagicMock()
     with (
@@ -1466,42 +1506,63 @@ def test_schema_ddl_postgres_manifest_and_validation(monkeypatch):
 
 @pytest.mark.no_postgres
 def test_maintain_clickhouse_system_tables_ttls_and_orphans():
+    table_rows = [
+        {"name": "asynchronous_metric_log", "engine_full": "MergeTree ORDER BY event_date"},
+        {"name": "text_log", "engine_full": "MergeTree ORDER BY event_date"},
+        {"name": "query_log", "engine_full": "MergeTree ORDER BY event_date"},
+        {"name": "part_log", "engine_full": "MergeTree ORDER BY event_date"},
+        {"name": "error_log", "engine_full": "MergeTree ORDER BY event_date TTL event_date + INTERVAL 1 DAY"},
+        {"name": "trace_log", "engine_full": "MergeTree ORDER BY event_date"},
+        {"name": "metric_log", "engine_full": "MergeTree ORDER BY event_date TTL event_date + toIntervalDay(1)"},
+        {"name": "query_views_log", "engine_full": "MergeTree ORDER BY event_date"},
+        {"name": "background_schedule_pool_log", "engine_full": "MergeTree ORDER BY event_date"},
+        {"name": "query_log_0", "engine_full": "MergeTree ORDER BY event_date"},
+        {"name": "background_schedule_pool_log_2", "engine_full": "MergeTree ORDER BY event_date"},
+        {"name": "users_0", "engine_full": "MergeTree ORDER BY name"},
+        {"name": "query_log_0; DROP TABLE users", "engine_full": "MergeTree ORDER BY event_date"},
+    ]
     cl = MagicMock()
     cl.execute.side_effect = lambda sql: (
-        [
-            {"name": "query_log_0"},
-            {"name": "background_schedule_pool_log_2"},
-            {"name": "query_log"},
-            {"name": "users_0"},
-            {"name": "query_log_0; DROP TABLE users"},
-        ]
-        if sql.startswith("SELECT name FROM system.tables")
-        else []
+        table_rows if sql == "SELECT name, engine_full FROM system.tables WHERE database = 'system'" else []
     )
     schema.maintain_clickhouse_system_tables(cl)
     executed = [call.args[0] for call in cl.execute.call_args_list]
+    assert executed.count("SELECT name, engine_full FROM system.tables WHERE database = 'system'") == 1
+    truncated = [sql for sql in executed if sql.startswith("TRUNCATE TABLE")]
+    assert truncated == [
+        "TRUNCATE TABLE IF EXISTS system.trace_log",
+        "TRUNCATE TABLE IF EXISTS system.metric_log",
+    ]
+    altered = [sql for sql in executed if sql.startswith("ALTER TABLE")]
     for tbl in (
         "asynchronous_metric_log",
         "text_log",
         "query_log",
         "part_log",
-        "error_log",
         "trace_log",
-        "metric_log",
-        "processors_profile_log",
         "query_views_log",
-        "query_metric_log",
         "background_schedule_pool_log",
     ):
-        assert f"ALTER TABLE system.{tbl} MODIFY TTL event_date + INTERVAL 1 DAY" in executed
+        assert f"ALTER TABLE system.{tbl} MODIFY TTL event_date + INTERVAL 1 DAY" in altered
+    for skipped_tbl in ("metric_log", "error_log", "processors_profile_log", "query_metric_log"):
+        assert f"ALTER TABLE system.{skipped_tbl} MODIFY TTL event_date + INTERVAL 1 DAY" not in altered
     dropped = [sql for sql in executed if sql.startswith("DROP TABLE")]
     assert dropped == [
         "DROP TABLE IF EXISTS system.query_log_0",
         "DROP TABLE IF EXISTS system.background_schedule_pool_log_2",
     ]
+
     cl_trunc_only = MagicMock()
+    cl_trunc_only.execute.side_effect = lambda sql: (
+        table_rows if sql == "SELECT name, engine_full FROM system.tables WHERE database = 'system'" else []
+    )
     schema.maintain_clickhouse_system_tables(cl_trunc_only, apply_ttl=False)
-    assert cl_trunc_only.execute.call_count == 3
+    trunc_only_sql = [call.args[0] for call in cl_trunc_only.execute.call_args_list]
+    assert trunc_only_sql == [
+        "SELECT name, engine_full FROM system.tables WHERE database = 'system'",
+        "TRUNCATE TABLE IF EXISTS system.trace_log",
+        "TRUNCATE TABLE IF EXISTS system.metric_log",
+    ]
 
 
 def _fake_store() -> tuple[PostgresControlPlane, MagicMock, MagicMock]:

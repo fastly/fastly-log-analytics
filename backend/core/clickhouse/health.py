@@ -582,10 +582,29 @@ _ORPHAN_SYSTEM_LOG_PATTERN = (
 _ORPHAN_SYSTEM_LOG_RE = re.compile(_ORPHAN_SYSTEM_LOG_PATTERN)
 
 
+_PROFILER_SYSTEM_TABLES = ("trace_log", "processors_profile_log", "metric_log")
+_SYSTEM_LOG_TTL_PRESENT_RE = re.compile(
+    r"TTL\s+event_date\s*\+\s*(?:toIntervalDay\(1\)|INTERVAL\s+1\s+DAY)",
+    re.IGNORECASE,
+)
+
+
 def maintain_clickhouse_system_tables(client: ClickHouseClient, *, apply_ttl: bool = True) -> None:
     """Ensure internal system tables do not accumulate unbounded parts and trigger merge OOMs."""
     log = logging.getLogger("backend.core.clickhouse")
-    for profiler_tbl in ("trace_log", "processors_profile_log", "metric_log"):
+    try:
+        rows = client.execute("SELECT name, engine_full FROM system.tables WHERE database = 'system'")
+    except Exception as e:
+        log.debug("Failed to inspect system.tables: %s", e)
+        return
+    system_tables = {
+        row["name"]: str(row.get("engine_full") or "")
+        for row in rows or ()
+        if isinstance(row, dict) and isinstance(row.get("name"), str)
+    }
+    for profiler_tbl in _PROFILER_SYSTEM_TABLES:
+        if profiler_tbl not in system_tables:
+            continue
         try:
             client.execute(f"TRUNCATE TABLE IF EXISTS system.{profiler_tbl}")
         except Exception as e:
@@ -595,24 +614,20 @@ def maintain_clickhouse_system_tables(client: ClickHouseClient, *, apply_ttl: bo
         return
 
     for tbl in _SYSTEM_LOG_TTL_TABLES:
+        engine_full = system_tables.get(tbl)
+        if engine_full is None or _SYSTEM_LOG_TTL_PRESENT_RE.search(engine_full):
+            continue
         try:
             client.execute(f"ALTER TABLE system.{tbl} MODIFY TTL event_date + INTERVAL 1 DAY")
         except Exception as e:
             log.debug("Failed to alter TTL on system.%s: %s", tbl, e)
 
-    try:
-        rows = client.execute(
-            f"SELECT name FROM system.tables WHERE database = 'system' AND match(name, '{_ORPHAN_SYSTEM_LOG_PATTERN}')"
-        )
-        for row in rows or ():
-            name = row.get("name") if isinstance(row, dict) else None
-            if isinstance(name, str) and _ORPHAN_SYSTEM_LOG_RE.fullmatch(name):
-                try:
-                    client.execute(f"DROP TABLE IF EXISTS system.{name}")
-                except Exception as e:
-                    log.debug("Failed to drop orphan system.%s: %s", name, e)
-    except Exception as e:
-        log.debug("Failed to list orphan rotated system log tables: %s", e)
+    for name in system_tables:
+        if _ORPHAN_SYSTEM_LOG_RE.fullmatch(name):
+            try:
+                client.execute(f"DROP TABLE IF EXISTS system.{name}")
+            except Exception as e:
+                log.debug("Failed to drop orphan system.%s: %s", name, e)
 
 
 def create_clickhouse_schema(client: ClickHouseClient) -> None:

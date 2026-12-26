@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import re
-from collections.abc import Mapping
+from bisect import bisect_right
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
@@ -350,15 +352,64 @@ def window_sample_stride(window_hours: float) -> int:
 _to_utc_epoch_s = to_utc_epoch_s
 
 
-def _pk_range_windows(start_ts: int, end_ts: int, stride: int) -> list[tuple[int, int]]:
+INSIGHTS_BASELINE_MAX_ROWS = 8_000_000
+_INSIGHTS_MIN_SLICE_ROWS = 50_000
+_INSIGHTS_MIN_SLICE_S = 60
+BaselineSamplePlan = tuple[Sequence[tuple[int, int]], float]
+
+
+def _format_sample_weight_num(weight: float) -> str:
+    if weight <= 1.0:
+        return "1"
+    if float(weight).is_integer():
+        return str(int(weight))
+    return f"{weight:.6f}".rstrip("0").rstrip(".")
+
+
+def format_sample_weight_scale(weight: float) -> str:
+    """Format a scalar baseline weight multiplier for SQL count scaling (empty when <= 1.0)."""
+    return f" * {_format_sample_weight_num(weight)}" if weight > 1.0 else ""
+
+
+def _uncovered_spans(
+    start_ts: int,
+    end_ts: int,
+    exclude_span: tuple[datetime, datetime] | None,
+) -> list[tuple[int, int]]:
+    if end_ts <= start_ts:
+        return []
+    if exclude_span is not None:
+        r_s_ts = _to_utc_epoch_s(exclude_span[0])
+        r_e_ts = _to_utc_epoch_s(exclude_span[1])
+        if r_s_ts < r_e_ts:
+            spans: list[tuple[int, int]] = []
+            uncovered_hi = min(end_ts, r_s_ts)
+            uncovered_lo = max(start_ts, r_e_ts)
+            if start_ts < uncovered_hi:
+                spans.append((start_ts, uncovered_hi))
+            if uncovered_lo < end_ts:
+                spans.append((uncovered_lo, end_ts))
+            return spans
+    return [(start_ts, end_ts)]
+
+
+def _pk_range_windows(
+    start_ts: int,
+    end_ts: int,
+    stride: int,
+    *,
+    max_windows: int = 16,
+) -> list[tuple[int, int]]:
     """Split ``[start_ts, end_ts)`` into monotonic PK range slices covering ``~1 / stride`` of the span."""
     span_s = end_ts - start_ts
-    if stride <= 1 or span_s <= 0:
+    if stride <= 1 or span_s <= 0 or max_windows <= 0:
         return []
     if span_s <= stride:
         return [(start_ts, min(end_ts, start_ts + 1))]
     target_sampled_s = max(1, span_s // stride)
-    n_windows = min(16, max(1, span_s // 14400), max(1, target_sampled_s // 120)) if target_sampled_s >= 120 else 1
+    n_windows = (
+        min(max_windows, max(1, span_s // 14400), max(1, target_sampled_s // 120)) if target_sampled_s >= 120 else 1
+    )
     step_s = span_s // n_windows
     win_s = max(1, target_sampled_s // n_windows)
     windows: list[tuple[int, int]] = []
@@ -375,6 +426,217 @@ def _pk_range_windows(start_ts: int, end_ts: int, stride: int) -> list[tuple[int
     return windows
 
 
+def _est_rows(segments: Sequence[tuple[int, int, float]], lo: int, hi: int) -> float:
+    total = 0.0
+    for seg_lo, seg_hi, seg_rows in segments:
+        if seg_hi <= lo:
+            continue
+        if seg_lo >= hi:
+            break
+        ov = min(hi, seg_hi) - max(lo, seg_lo)
+        if ov > 0:
+            total += seg_rows * (ov / float(seg_hi - seg_lo))
+    return total
+
+
+def _density_windows_for_span(
+    lo: int,
+    hi: int,
+    segments: list[tuple[int, int, float]],
+    k_strata: int,
+    span_budget: float,
+) -> list[tuple[int, int]]:
+    if not segments or k_strata <= 0 or hi <= lo:
+        return []
+    cum: list[float] = [0.0]
+    for _, _, seg_rows in segments:
+        cum.append(cum[-1] + seg_rows)
+    c_span = cum[-1]
+    if c_span <= 0.0:
+        return []
+
+    def _inv_cdf(mass: float) -> float:
+        if mass <= 0.0:
+            return float(segments[0][0])
+        if mass >= c_span:
+            return float(segments[-1][1])
+        idx = bisect_right(cum, mass) - 1
+        idx = max(0, min(idx, len(segments) - 1))
+        seg_lo, seg_hi, seg_rows = segments[idx]
+        frac = (mass - cum[idx]) / seg_rows
+        return float(seg_lo) + (seg_hi - seg_lo) * frac
+
+    stratum_mass = c_span / float(k_strata)
+    slice_mass = min(stratum_mass, span_budget / float(k_strata))
+    windows: list[tuple[int, int]] = []
+    prev_s_hi = lo
+    for i in range(k_strata):
+        m_lo = i * stratum_mass
+        m_hi = c_span if i == k_strata - 1 else (i + 1) * stratum_mass
+        s_lo = max(prev_s_hi, lo if i == 0 else max(lo, int(math.floor(_inv_cdf(m_lo)))))
+        s_hi = hi if i == k_strata - 1 else min(hi, int(math.ceil(_inv_cdf(m_hi))))
+        if s_hi <= s_lo:
+            continue
+        slack_m = max(0.0, (m_hi - m_lo) - slice_mass)
+        offset_m = (((i * 13) % 24) / 24.0) * slack_m
+        w_m_lo = m_lo + offset_m
+        w_m_hi = min(m_hi, w_m_lo + slice_mass)
+        w_lo = int(math.floor(_inv_cdf(w_m_lo)))
+        w_hi = int(math.ceil(_inv_cdf(w_m_hi)))
+        w_lo = max(s_lo, min(w_lo, s_hi - 1))
+        w_hi = min(s_hi, max(w_hi, w_lo + 1))
+        min_dur = min(_INSIGHTS_MIN_SLICE_S, s_hi - s_lo)
+        if w_hi - w_lo < min_dur:
+            w_hi = min(s_hi, w_lo + min_dur)
+            w_lo = max(s_lo, w_hi - min_dur)
+        if windows and w_lo <= windows[-1][1]:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], w_hi))
+        else:
+            windows.append((w_lo, w_hi))
+        prev_s_hi = s_hi
+    return windows
+
+
+def _fallback_windows_for_spans(spans: Sequence[tuple[int, int]], stride: int) -> tuple[list[tuple[int, int]], float]:
+    if not spans or stride <= 1:
+        return [], 1.0 if stride <= 1 else float(stride)
+    if len(spans) == 1:
+        lo, hi = spans[0]
+        return _pk_range_windows(lo, hi, stride), float(stride)
+    total_s = sum(max(0, hi - lo) for lo, hi in spans)
+    if total_s <= 0:
+        return [], float(stride)
+    cap = 16
+    alloc = [1] * len(spans)
+    remaining = cap - len(spans)
+    if remaining >= 0:
+        while remaining > 0:
+            best = max(range(len(spans)), key=lambda idx: (spans[idx][1] - spans[idx][0]) / float(alloc[idx]))
+            alloc[best] += 1
+            remaining -= 1
+    else:
+        alloc = [1 if idx < cap else 0 for idx in range(len(spans))]
+    windows: list[tuple[int, int]] = []
+    for (lo, hi), max_w in zip(spans, alloc, strict=True):
+        if hi > lo and max_w > 0:
+            windows.extend(_pk_range_windows(lo, hi, stride, max_windows=max_w))
+    return windows, float(stride)
+
+
+def _density_windows_for_spans(
+    spans: Sequence[tuple[int, int]],
+    stride: int,
+    *,
+    hour_counts: Mapping[int, int] | None,
+    max_rows: int | None = None,
+) -> tuple[list[tuple[int, int]], float]:
+    valid_spans = [(lo, hi) for lo, hi in spans if hi > lo]
+    if stride <= 1:
+        return [], 1.0
+    if not valid_spans or hour_counts is None:
+        return _fallback_windows_for_spans(valid_spans, stride)
+
+    per_span: list[tuple[int, int, float, int, list[tuple[int, int, float]]]] = []
+    all_segments: list[tuple[int, int, float]] = []
+    c_total = 0.0
+    total_active_hours = 0
+    for lo, hi in valid_spans:
+        first_h = (lo // 3600) * 3600
+        last_h = ((hi - 1) // 3600) * 3600
+        segs: list[tuple[int, int, float]] = []
+        c_span = 0.0
+        active_h = 0
+        for h in range(first_h, last_h + 1, 3600):
+            if h not in hour_counts:
+                return _fallback_windows_for_spans(valid_spans, stride)
+            raw_c = hour_counts[h]
+            if raw_c < 0:
+                return _fallback_windows_for_spans(valid_spans, stride)
+            seg_lo = max(lo, h)
+            seg_hi = min(hi, h + 3600)
+            if seg_hi <= seg_lo:
+                continue
+            seg_rows = float(raw_c) * ((seg_hi - seg_lo) / 3600.0)
+            if seg_rows > 0.0:
+                segs.append((seg_lo, seg_hi, seg_rows))
+                all_segments.append((seg_lo, seg_hi, seg_rows))
+                c_span += seg_rows
+                active_h += 1
+        if c_span > 0.0:
+            per_span.append((lo, hi, c_span, active_h, segs))
+            c_total += c_span
+            total_active_hours += active_h
+
+    if c_total <= 0.0 or not per_span:
+        return _fallback_windows_for_spans(valid_spans, stride)
+
+    target_rows = c_total / float(stride)
+    budget = min(float(max_rows), target_rows) if max_rows is not None and max_rows > 0 else target_rows
+    if budget >= c_total:
+        return list(valid_spans), 1.0
+
+    k_total = min(16, max(1, total_active_hours), max(1, int(budget // _INSIGHTS_MIN_SLICE_ROWS)))
+    windows: list[tuple[int, int]] = []
+    if len(per_span) == 1:
+        lo, hi, _, _, segs = per_span[0]
+        windows = _density_windows_for_span(lo, hi, segs, k_total, budget)
+    elif k_total < len(per_span):
+        lo, hi, c_span, _, segs = max(per_span, key=lambda sp: sp[2])
+        windows = _density_windows_for_span(lo, hi, segs, k_total, min(c_span, budget))
+    else:
+        alloc = [1] * len(per_span)
+        remaining = k_total - len(per_span)
+        while remaining > 0:
+            candidates = [idx for idx, sp in enumerate(per_span) if alloc[idx] < sp[3]]
+            if not candidates:
+                break
+            best = max(candidates, key=lambda idx: per_span[idx][2] / float(alloc[idx]))
+            alloc[best] += 1
+            remaining -= 1
+        for (lo, hi, c_span, _, segs), k_span in zip(per_span, alloc, strict=True):
+            span_budget = min(c_span, budget * (c_span / c_total))
+            windows.extend(_density_windows_for_span(lo, hi, segs, k_span, span_budget))
+
+    if not windows:
+        return _fallback_windows_for_spans(valid_spans, stride)
+    sampled_est_rows = sum(_est_rows(all_segments, w_lo, w_hi) for w_lo, w_hi in windows)
+    if sampled_est_rows <= 0.0:
+        return _fallback_windows_for_spans(valid_spans, stride)
+    effective_weight = max(1.0, c_total / sampled_est_rows)
+    return windows, effective_weight
+
+
+def density_pk_range_windows(
+    start_ts: int,
+    end_ts: int,
+    stride: int,
+    *,
+    hour_counts: Mapping[int, int] | None,
+    max_rows: int | None = None,
+) -> tuple[list[tuple[int, int]], float]:
+    """Equal-row-mass stratified PK windows and Horvitz-Thompson weight for ``[start_ts, end_ts)``."""
+    return _density_windows_for_spans([(start_ts, end_ts)], stride, hour_counts=hour_counts, max_rows=max_rows)
+
+
+def build_baseline_sample_plan(
+    baseline_start: datetime,
+    window_start: datetime,
+    stride: int,
+    *,
+    hour_counts: Mapping[int, int] | None,
+    rollup_span: tuple[datetime, datetime] | None = None,
+    max_rows: int | None = INSIGHTS_BASELINE_MAX_ROWS,
+) -> BaselineSamplePlan:
+    """Compute one immutable baseline ``(windows, effective_weight)`` over uncovered raw sub-spans."""
+    if stride <= 1:
+        return (), 1.0
+    uncovered = _uncovered_spans(_to_utc_epoch_s(baseline_start), _to_utc_epoch_s(window_start), rollup_span)
+    if not uncovered:
+        return (), 1.0
+    windows, weight = _density_windows_for_spans(uncovered, stride, hour_counts=hour_counts, max_rows=max_rows)
+    return tuple(windows), weight
+
+
 _pk_range_or_expr = pk_range_or_expr
 
 
@@ -388,12 +650,30 @@ def build_pk_time_sample_clause(
     window_end: datetime | None = None,
     rollup_span: tuple[datetime, datetime] | None = None,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> str:
     """Build a granule-skipping PK time-sample PREWHERE suffix (falling back to modulo when bounds are omitted)."""
-    b_eff = 1 if window_only else b_stride
-    if b_eff <= 1 and w_stride <= 1:
+    use_b_plan = baseline_sample_plan is not None and not window_only
+    b_eff = 1 if (window_only or use_b_plan) else b_stride
+    b_plan_windows = list(baseline_sample_plan[0]) if (use_b_plan and baseline_sample_plan is not None) else []
+    b_plan_weight = baseline_sample_plan[1] if (use_b_plan and baseline_sample_plan is not None) else 1.0
+    b_full_unsampled = bool(
+        use_b_plan
+        and b_plan_weight <= 1.0
+        and baseline_start is not None
+        and window_start is not None
+        and b_plan_windows
+        == _uncovered_spans(_to_utc_epoch_s(baseline_start), _to_utc_epoch_s(window_start), rollup_span)
+    )
+    b_plan_active = bool(use_b_plan and b_plan_windows and not b_full_unsampled)
+    b_active = b_plan_active or b_eff > 1
+    if not b_active and w_stride <= 1:
+        if use_b_plan and not b_plan_windows and rollup_span is not None:
+            return " AND event_timestamp >= {window_start:DateTime64(3)}"
         return ""
-    have_bounds = window_start is not None and window_end is not None and (b_eff <= 1 or baseline_start is not None)
+    have_bounds = (w_stride <= 1 or (window_start is not None and window_end is not None)) and (
+        b_eff <= 1 or (baseline_start is not None and window_start is not None)
+    )
     if not have_bounds:
         if w_stride > 1 and b_eff > 1:
             return (
@@ -406,44 +686,27 @@ def build_pk_time_sample_clause(
             return f" AND (event_timestamp < {{window_start:DateTime64(3)}} OR intDiv(toUnixTimestamp(event_timestamp), 300) % {w_stride} = 0)"
         return f" AND (event_timestamp >= {{window_start:DateTime64(3)}} OR intDiv(toUnixTimestamp(event_timestamp), 300) % {b_eff} = 0)"
 
-    if window_start is None or window_end is None:
-        raise ValueError("window_start and window_end are required when bounds are present")
-    w_ts = _to_utc_epoch_s(window_start)
-    e_ts = _to_utc_epoch_s(window_end)
     w_windows: list[tuple[int, int]] = []
     if w_stride > 1:
-        if window_rollup_span is not None and _to_utc_epoch_s(window_rollup_span[0]) < _to_utc_epoch_s(
-            window_rollup_span[1]
-        ):
-            wr_s = _to_utc_epoch_s(window_rollup_span[0])
-            wr_e = _to_utc_epoch_s(window_rollup_span[1])
-            uncovered_w_hi = min(e_ts, wr_s)
-            uncovered_w_lo = max(w_ts, wr_e)
-            if w_ts < uncovered_w_hi:
-                w_windows.extend(_pk_range_windows(w_ts, uncovered_w_hi, w_stride))
-            if uncovered_w_lo < e_ts:
-                w_windows.extend(_pk_range_windows(uncovered_w_lo, e_ts, w_stride))
-        else:
-            w_windows = _pk_range_windows(w_ts, e_ts, w_stride)
+        if window_start is None or window_end is None:
+            raise ValueError("window_start and window_end are required when window sampling is active")
+        w_ts = _to_utc_epoch_s(window_start)
+        e_ts = _to_utc_epoch_s(window_end)
+        for lo, hi in _uncovered_spans(w_ts, e_ts, window_rollup_span):
+            w_windows.extend(_pk_range_windows(lo, hi, w_stride))
 
     b_windows: list[tuple[int, int]] = []
-    if b_eff > 1:
-        if baseline_start is None:
-            raise ValueError("baseline_start is required when baseline sampling is active")
+    if b_plan_active:
+        b_windows = b_plan_windows
+    elif b_eff > 1:
+        if baseline_start is None or window_start is None:
+            raise ValueError("baseline_start and window_start are required when baseline sampling is active")
         b_ts = _to_utc_epoch_s(baseline_start)
-        if rollup_span is not None and _to_utc_epoch_s(rollup_span[0]) < _to_utc_epoch_s(rollup_span[1]):
-            r_s_ts = _to_utc_epoch_s(rollup_span[0])
-            r_e_ts = _to_utc_epoch_s(rollup_span[1])
-            uncovered_hi = min(w_ts, r_s_ts)
-            uncovered_lo = max(b_ts, r_e_ts)
-            if b_ts < uncovered_hi:
-                b_windows.extend(_pk_range_windows(b_ts, uncovered_hi, b_eff))
-            if uncovered_lo < w_ts:
-                b_windows.extend(_pk_range_windows(uncovered_lo, w_ts, b_eff))
-        else:
-            b_windows = _pk_range_windows(b_ts, w_ts, b_eff)
+        w_ts = _to_utc_epoch_s(window_start)
+        for lo, hi in _uncovered_spans(b_ts, w_ts, rollup_span):
+            b_windows.extend(_pk_range_windows(lo, hi, b_eff))
 
-    if w_stride > 1 and b_eff > 1:
+    if w_stride > 1 and b_active:
         combined = b_windows + w_windows
         return f" AND {_pk_range_or_expr(combined)}" if combined else ""
     if w_stride > 1 and window_only:
@@ -1338,6 +1601,7 @@ def _base_sql(
     row_sample_exact: bool = False,
     table: str | None = None,
     has_url_is_probe: bool = False,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> str:
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
@@ -1347,10 +1611,15 @@ def _base_sql(
     lower = "{window_start:DateTime64(3)}" if detection.window_only else "{baseline_start:DateTime64(3)}"
     scope = " AND ".join(visible_fact_clauses("request", table=target))
     sample_weight_inline = _sample_weight_sql(target)
-    b_stride = (
-        baseline_sample_stride(baseline_hours) if (detection.baseline_sampled and not detection.window_only) else 1
-    )
-    b_scale = f" * {b_stride}" if b_stride > 1 else ""
+    eff_b_plan = baseline_sample_plan if (detection.baseline_sampled and not detection.window_only) else None
+    if eff_b_plan is not None:
+        b_stride = 1
+        b_scale = format_sample_weight_scale(eff_b_plan[1])
+    else:
+        b_stride = (
+            baseline_sample_stride(baseline_hours) if (detection.baseline_sampled and not detection.window_only) else 1
+        )
+        b_scale = f" * {b_stride}" if b_stride > 1 else ""
     if detection.window_sampled:
         base_w_stride = 1 if row_sample_exact else window_sample_stride(window_hours)
         w_stride = max(base_w_stride, max(1, row_sample_stride))
@@ -1374,6 +1643,7 @@ def _base_sql(
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
+        baseline_sample_plan=eff_b_plan,
     )
     lead_cte = ""
     cand_filter_fallback = ""
@@ -1676,9 +1946,14 @@ def _crawler_sample_params(
     window_end: datetime | None,
     row_sample_stride: int,
     row_sample_exact: bool,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, str, str, str]:
-    b_stride = baseline_sample_stride(baseline_hours)
-    b_scale = f" * {b_stride}" if b_stride > 1 else ""
+    if baseline_sample_plan is not None:
+        b_stride = 1
+        b_scale = format_sample_weight_scale(baseline_sample_plan[1])
+    else:
+        b_stride = baseline_sample_stride(baseline_hours)
+        b_scale = f" * {b_stride}" if b_stride > 1 else ""
     base_w_stride = 1 if row_sample_exact else window_sample_stride(window_hours)
     w_stride = max(base_w_stride, max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
@@ -1699,6 +1974,7 @@ def _crawler_sample_params(
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
+        baseline_sample_plan=baseline_sample_plan,
     )
     return b_scale, w_scale, w_only_sample, time_sample
 
@@ -1762,6 +2038,7 @@ def crawler_disparity_bots_sql(
     row_sample_stride: int = 1,
     row_sample_exact: bool = False,
     table: str | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> str:
     """Phase 2a: window and baseline crawl counts, bytes, raw token, and UA domain for candidate bots."""
     target = request_facts_read_table() if table is None else table
@@ -1775,6 +2052,7 @@ def crawler_disparity_bots_sql(
         window_end=window_end,
         row_sample_stride=row_sample_stride,
         row_sample_exact=row_sample_exact,
+        baseline_sample_plan=baseline_sample_plan,
     )
     weighted = weight_counts and not constant_sample_weight
     sw_proj = f", {_sample_weight_sql(target)} AS _sample_weight" if weighted else ""
@@ -1825,6 +2103,7 @@ def crawler_disparity_referrals_sql(
     row_sample_stride: int = 1,
     row_sample_exact: bool = False,
     table: str | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> str:
     """Phase 2b: unique referral IPs only for ``ref_stem`` values matching candidate bots."""
     target = request_facts_read_table() if table is None else table
@@ -1841,6 +2120,7 @@ def crawler_disparity_referrals_sql(
         window_end=window_end,
         row_sample_stride=row_sample_stride,
         row_sample_exact=row_sample_exact,
+        baseline_sample_plan=baseline_sample_plan,
     )
     match_clauses = [f"has({cand_bots_arr}, ref_stem)"]
     if cand_doms_non_empty_arr:
@@ -1903,8 +2183,10 @@ def crawler_disparity_site_total_sql(
     row_sample_stride: int = 1,
     row_sample_exact: bool = False,
     table: str | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> str:
     """Window egress byte total used only when ``crawler_disparity`` returns candidate rows."""
+    del baseline_sample_plan
     target = request_facts_read_table() if table is None else table
     base_w_stride = 1 if row_sample_exact else window_sample_stride(window_hours)
     w_stride = max(base_w_stride, max(1, row_sample_stride))

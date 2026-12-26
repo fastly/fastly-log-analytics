@@ -32,12 +32,16 @@ from .sql_queries import (
     _P95,
     _PASS,
     COLUMNS,
+    BaselineSamplePlan,
     _column_expr,
+    _format_sample_weight_num,
     _pk_range_or_expr,
     _pk_range_windows,
     _sample_weight_sql,
+    _uncovered_spans,
     baseline_sample_stride,
     build_pk_time_sample_clause,
+    format_sample_weight_scale,
     to_utc_epoch_s,
     window_sample_stride,
 )
@@ -173,11 +177,38 @@ def _uint_candidate_in_clause(
     return f"{col_expr} IN {arr_sql}"
 
 
+def _baseline_weight_and_scale(
+    baseline_hours: float,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+) -> tuple[int, float, str]:
+    if baseline_sample_plan is not None:
+        b_weight = baseline_sample_plan[1]
+        return 1, b_weight, format_sample_weight_scale(b_weight)
+    b_stride = _baseline_sample_stride(baseline_hours)
+    return b_stride, float(b_stride), (f" * {b_stride}" if b_stride > 1 else "")
+
+
 def _baseline_pk_sample_clause(
     baseline_hours: float,
     baseline_start: datetime | None,
     window_start: datetime | None,
-) -> tuple[int, str, str]:
+    *,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+) -> tuple[float, str, str]:
+    if baseline_sample_plan is not None:
+        b_windows = list(baseline_sample_plan[0])
+        b_weight = baseline_sample_plan[1]
+        b_scale = format_sample_weight_scale(b_weight)
+        if not b_windows:
+            return b_weight, b_scale, ""
+        if (
+            b_weight <= 1.0
+            and baseline_start is not None
+            and window_start is not None
+            and b_windows == _uncovered_spans(to_utc_epoch_s(baseline_start), to_utc_epoch_s(window_start), None)
+        ):
+            return 1.0, "", ""
+        return b_weight, b_scale, f" AND {_pk_range_or_expr(b_windows)}"
     b_stride = _baseline_sample_stride(baseline_hours)
     b_scale = f" * {b_stride}" if b_stride > 1 else ""
     if b_stride <= 1:
@@ -236,6 +267,7 @@ def _base_cte(
     window_end: datetime | None = None,
     cte_name: str = "base",
     table: str | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     target = request_facts_read_table() if table is None else table
     fact_scope = " AND ".join(visible_fact_clauses("request", table=target))
@@ -249,7 +281,8 @@ def _base_cte(
         extra_where_parts.append(f"({row_filter})")
     raw_where = f" WHERE {' AND '.join(extra_where_parts)}" if extra_where_parts else ""
     raw_proj = ", ".join(f"{expr} AS {alias}" for alias, expr in projections)
-    b_sample = baseline_sample_stride if not window_only else 1
+    eff_b_plan = None if window_only else baseline_sample_plan
+    b_sample = baseline_sample_stride if (not window_only and eff_b_plan is None) else 1
     use_b_rollup = bool(rollup_shape and rollup_span and not filter_clause and not window_only)
     use_w_rollup = bool(rollup_shape and window_rollup_span and not filter_clause and not window_only)
     use_mixed_rollup = use_b_rollup or use_w_rollup
@@ -264,7 +297,7 @@ def _base_cte(
         if uncovered_w_s <= 7200:
             w_sample = 1
     baseline_sample = build_pk_time_sample_clause(
-        b_stride=b_sample,
+        b_stride=baseline_sample_stride if not window_only else 1,
         w_stride=w_sample,
         window_only=window_only,
         baseline_start=baseline_start,
@@ -272,17 +305,19 @@ def _base_cte(
         window_end=window_end,
         rollup_span=rollup_span if use_b_rollup else None,
         window_rollup_span=window_rollup_span if use_w_rollup else None,
+        baseline_sample_plan=eff_b_plan,
     )
-    if w_sample > 1 and b_sample > 1:
-        stride_weight = (
-            f"if(event_timestamp < {{window_start:DateTime64(3)}}, toFloat64({b_sample}), toFloat64({w_sample}))"
-        )
+    b_weight = eff_b_plan[1] if eff_b_plan is not None else float(b_sample)
+    b_weight_active = b_weight > 1.0
+    b_weight_sql = f"toFloat64({_format_sample_weight_num(b_weight)})"
+    if w_sample > 1 and b_weight_active:
+        stride_weight = f"if(event_timestamp < {{window_start:DateTime64(3)}}, {b_weight_sql}, toFloat64({w_sample}))"
     elif w_sample > 1 and window_only:
         stride_weight = f"toFloat64({w_sample})"
     elif w_sample > 1:
         stride_weight = f"if(event_timestamp >= {{window_start:DateTime64(3)}}, toFloat64({w_sample}), toFloat64(1))"
-    elif b_sample > 1:
-        stride_weight = f"if(event_timestamp < {{window_start:DateTime64(3)}}, toFloat64({b_sample}), toFloat64(1))"
+    elif b_weight_active:
+        stride_weight = f"if(event_timestamp < {{window_start:DateTime64(3)}}, {b_weight_sql}, toFloat64(1))"
     else:
         stride_weight = "toFloat64(1)"
     raw_weight = f"({stride_weight}) * ({_sample_weight_sql(target)}) AS n"
@@ -418,6 +453,7 @@ def _build_misc(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
@@ -463,6 +499,7 @@ def _build_misc(
         window_start=window_start,
         window_end=window_end,
         table=table,
+        baseline_sample_plan=baseline_sample_plan,
     )
     sets: list[str] = []
     if "cache_hit_cliff" in active or "http3_fallback" in active:
@@ -641,6 +678,7 @@ def _build_geo(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     has_country = "new_country_traffic" in active
@@ -668,6 +706,7 @@ def _build_geo(
         window_start=window_start,
         window_end=window_end,
         table=table,
+        baseline_sample_plan=baseline_sample_plan,
     )
     use_sets = has_country and bool(city_ids)
     g_city = "grouping(city)" if use_sets else ("toUInt8(0)" if city_ids else "toUInt8(1)")
@@ -766,6 +805,7 @@ def _build_asn(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     proj: list[tuple[str, str]] = [("asn", _column_expr("asn", table))]
@@ -788,6 +828,7 @@ def _build_asn(
         window_start=window_start,
         window_end=window_end,
         table=table,
+        baseline_sample_plan=baseline_sample_plan,
     )
     host_cols = (
         "sumIf(n, is_w AND p_type = 'hosting') AS w_hosting, "
@@ -869,6 +910,7 @@ def _build_url_cache(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     b_stride = _baseline_sample_stride(baseline_hours)
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
@@ -887,6 +929,7 @@ def _build_url_cache(
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
+        baseline_sample_plan=baseline_sample_plan,
     )
     sql = (
         f"{cte} SELECT url, "
@@ -1173,6 +1216,7 @@ def _build_latency_dim(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
@@ -1186,8 +1230,7 @@ def _build_latency_dim(
         lc_guards.append(f"{COLUMNS['city']} != ''")
     lc_guard_sql = lc_guards[0] if len(lc_guards) == 1 else (f"({' OR '.join(lc_guards)})" if lc_guards else "")
     prewhere_clause = f"{lc_guard_sql} AND {elapsed_non_empty}" if lc_guard_sql else elapsed_non_empty
-    b_stride = _baseline_sample_stride(baseline_hours)
-    b_scale = f" * {b_stride}" if b_stride > 1 else ""
+    b_stride, _, b_scale = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     proj: list[tuple[str, str]] = [("elapsed", _column_expr("elapsed", table))]
@@ -1237,6 +1280,7 @@ def _build_latency_dim(
         window_start=window_start,
         window_end=window_end,
         table=table,
+        baseline_sample_plan=baseline_sample_plan,
     )
     use_array_join = len(dims) > 1
     has_city = "city" in dims
@@ -1467,6 +1511,7 @@ def _build_url_perf(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
@@ -1475,8 +1520,7 @@ def _build_url_perf(
         ("url", COLUMNS["url"]),
         ("elapsed", _column_expr("elapsed", table)),
     ]
-    b_stride = _baseline_sample_stride(baseline_hours)
-    b_scale = f" * {b_stride}" if b_stride > 1 else ""
+    b_stride, _, b_scale = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     url_cands = candidates.get("url") if candidates is not None else None
@@ -1498,6 +1542,7 @@ def _build_url_perf(
         window_start=window_start,
         window_end=window_end,
         table=table,
+        baseline_sample_plan=baseline_sample_plan,
     )
     base_filter = "" if cand_clause else "WHERE url != '' "
     sql = (
@@ -1656,6 +1701,7 @@ def _build_ip_outlier_baseline(
     baseline_hours: float = 0.0,
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
     """Phase 2: baseline-only exact integer tail counts (zero quantile/T-Digest)."""
     if baseline_hours <= 0:
@@ -1667,7 +1713,9 @@ def _build_ip_outlier_baseline(
     is_v2 = table == REQUEST_FACTS_V2_TABLE
     ip_expr = _column_expr("ip", table)
     fact_scope = " AND ".join(visible_fact_clauses("request", table=table))
-    _, _, sample_clause = _baseline_pk_sample_clause(baseline_hours, baseline_start, window_start)
+    _, _, sample_clause = _baseline_pk_sample_clause(
+        baseline_hours, baseline_start, window_start, baseline_sample_plan=baseline_sample_plan
+    )
     all_ips = sorted(set(rs_by_ip) | set(ca_by_ip))
     params: dict[str, Any] = {}
     ip_pre = _ip_candidate_in_clause(all_ips, "io_b_ip", params, is_v2=is_v2)
@@ -1762,6 +1810,7 @@ def _build_ip_outlier_finalists(
     baseline_hours: float = 0.0,
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
     """Phase 3: baseline-only exact p95 quantile on finalist IPs via ``idx_client_ip``."""
     all_finalists = sorted(set(rs_finalists) | set(ca_finalists))
@@ -1771,7 +1820,9 @@ def _build_ip_outlier_finalists(
     is_v2 = table == REQUEST_FACTS_V2_TABLE
     ip_expr = _column_expr("ip", table)
     fact_scope = " AND ".join(visible_fact_clauses("request", table=table))
-    _, b_scale, sample_clause = _baseline_pk_sample_clause(baseline_hours, baseline_start, window_start)
+    _, b_scale, sample_clause = _baseline_pk_sample_clause(
+        baseline_hours, baseline_start, window_start, baseline_sample_plan=baseline_sample_plan
+    )
     params: dict[str, Any] = {}
     ip_pre = _ip_candidate_in_clause(all_finalists, "io_f_ip", params, is_v2=is_v2)
 
@@ -1862,6 +1913,7 @@ def _build_ip_outlier(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
@@ -1898,8 +1950,7 @@ def _build_ip_outlier(
     else:
         row_filter = non_empty_pred
         prewhere_clause = ip_hash_pre or ip_not_empty
-    b_stride = _baseline_sample_stride(baseline_hours)
-    b_scale = f" * {b_stride}" if b_stride > 1 else ""
+    b_stride, _, b_scale = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
     w_stride = _window_sample_stride(window_hours)
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     cte, source = _base_cte(
@@ -1914,6 +1965,7 @@ def _build_ip_outlier(
         window_start=window_start,
         window_end=window_end,
         table=table,
+        baseline_sample_plan=baseline_sample_plan,
     )
     sql = (
         f"{cte} SELECT ip, "
@@ -2161,6 +2213,7 @@ def _build_ip_abuse(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
@@ -2183,8 +2236,7 @@ def _build_ip_abuse(
     )
 
     proj = _ip_abuse_projections(eff_active, table=table)
-    b_stride = _baseline_sample_stride(baseline_hours)
-    b_scale = f" * {b_stride}" if b_stride > 1 else ""
+    b_stride, _, b_scale = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
     sel = ["ip"]
     pre_having = _ip_abuse_pre_having(eff_active, is_v2=is_v2)
     having: list[str] = []
@@ -2306,6 +2358,7 @@ def _build_ip_abuse(
         window_start=window_start,
         window_end=window_end,
         table=table,
+        baseline_sample_plan=baseline_sample_plan,
     )
     sql = f"{cte} SELECT {', '.join(sel)} FROM base GROUP BY ip HAVING {' OR '.join(having)}"
     return sql, source
@@ -2319,6 +2372,7 @@ def _build_ip_abuse_baseline(
     baseline_hours: float = 0.0,
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
     """Enrich window-qualifying `ip_abuse` IPs with `[baseline_start, window_start)` metrics."""
     qual_ips = sorted({str(r.get("ip") or "") for r in win_rows if r.get("ip")})
@@ -2351,7 +2405,9 @@ def _build_ip_abuse_baseline(
 
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
-    b_stride, b_scale, sample_clause = _baseline_pk_sample_clause(baseline_hours, baseline_start, window_start)
+    b_stride, b_scale, sample_clause = _baseline_pk_sample_clause(
+        baseline_hours, baseline_start, window_start, baseline_sample_plan=baseline_sample_plan
+    )
     base_params: dict[str, Any] = {}
     ip_pre = _ip_candidate_in_clause(qual_ips, "qual_ip", base_params, is_v2=is_v2)
     lowcard_pre = _ip_abuse_lowcard_prewhere(base_active, is_v2=is_v2)
@@ -2428,6 +2484,7 @@ def _build_ip_abuse_baseline_legacy_referer(
     baseline_hours: float = 0.0,
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
     """Resolve exact baseline legacy deep-crawl counts only for IPs with `capture_v1 = 0` baseline rows."""
     legacy_ips = sorted({str(r.get("ip") or "") for r in rows if r.get("ip") and _int(r.get("od_b_legacy_rows")) > 0})
@@ -2436,18 +2493,12 @@ def _build_ip_abuse_baseline_legacy_referer(
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
     ip_expr = _column_expr("ip", table)
-    b_stride = _baseline_sample_stride(baseline_hours)
-    b_scale = f" * {b_stride}" if b_stride > 1 else ""
+    _, b_scale, sample_clause = _baseline_pk_sample_clause(
+        baseline_hours, baseline_start, window_start, baseline_sample_plan=baseline_sample_plan
+    )
     params: dict[str, Any] = {}
     ip_pre = _ip_candidate_in_clause(legacy_ips, "leg_b_ip", params, is_v2=is_v2)
     fact_scope = " AND ".join(visible_fact_clauses("request", table=table))
-    sample_clause = ""
-    if b_stride > 1:
-        if baseline_start is not None and window_start is not None:
-            b_windows = _pk_range_windows(to_utc_epoch_s(baseline_start), to_utc_epoch_s(window_start), b_stride)
-            sample_clause = f" AND {_pk_range_or_expr(b_windows)}" if b_windows else ""
-        else:
-            sample_clause = f" AND intDiv(toUnixTimestamp(event_timestamp), 300) % {b_stride} = 0"
     where_parts = ([f"({filter_clause})"] if filter_clause else []) + [_DEEP_URL_PATH]
     sql = (
         f"/* insight:batch_ip_abuse_baseline_legacy_referer */ SELECT {ip_expr} AS ip, "
@@ -2557,6 +2608,7 @@ def _build_origin_perf(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
@@ -2565,8 +2617,7 @@ def _build_origin_perf(
         ("url", COLUMNS["url"]),
         ("oconnect_ms", _column_expr("oconnect_ms", table)),
     ]
-    b_stride = _baseline_sample_stride(baseline_hours)
-    b_scale = f" * {b_stride}" if b_stride > 1 else ""
+    b_stride, _, b_scale = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     cte, source = _base_cte(
@@ -2581,6 +2632,7 @@ def _build_origin_perf(
         window_start=window_start,
         window_end=window_end,
         table=table,
+        baseline_sample_plan=baseline_sample_plan,
     )
     read_ms = "greatest(ottfb / 1000.0 - oconnect_ms, 0)"
     has_conn = "oconnect_ms IS NOT NULL"
@@ -2881,6 +2933,7 @@ def _build_network_asn_phase2_specs(
     baseline_hours: float = 0.0,
     baseline_start: datetime | None = None,
     window_start: datetime | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[dict[str, tuple[str, dict[str, Any]]], set[str]]:
     """Build narrow baseline-only Phase 2 queries for non-empty non-overflow ``network_asn`` detectors."""
     if baseline_hours <= 0:
@@ -2894,7 +2947,9 @@ def _build_network_asn_phase2_specs(
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
     fact_scope = " AND ".join(visible_fact_clauses("request", table=table))
-    _, b_scale, sample_clause = _baseline_pk_sample_clause(baseline_hours, baseline_start, window_start)
+    _, b_scale, sample_clause = _baseline_pk_sample_clause(
+        baseline_hours, baseline_start, window_start, baseline_sample_plan=baseline_sample_plan
+    )
     base_range = (
         f"PREWHERE {fact_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
         f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause}"
@@ -3254,6 +3309,7 @@ def _build_network_asn(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     proj: list[tuple[str, str]] = []
     sets: list[str] = []
@@ -3283,8 +3339,7 @@ def _build_network_asn(
             effective_active.discard("asn_metro_performance")
             effective_active.discard("metro_delivery_degradation")
 
-    b_stride = _baseline_sample_stride(baseline_hours)
-    b_scale = f" * {b_stride}" if b_stride > 1 else ""
+    b_stride, _, b_scale = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     win_count = f"count() * {w_stride}" if w_stride > 1 else "count()"
@@ -3481,6 +3536,7 @@ def _build_network_asn(
             window_end=window_end,
             cte_name="raw",
             table=table,
+            baseline_sample_plan=baseline_sample_plan,
         )
         base_select = ", ".join(alias if expr == alias else f"{expr} AS {alias}" for alias, expr in base_proj)
 
@@ -3791,6 +3847,7 @@ def _build_network_asn(
             window_start=window_start,
             window_end=window_end,
             table=table,
+            baseline_sample_plan=baseline_sample_plan,
         )
     g_asn = "grouping(asn_str)" if has_asn else "toUInt8(1)"
     g_metro = "grouping(metro)" if has_metro else "toUInt8(1)"
@@ -4040,6 +4097,7 @@ def _build_fingerprint_spread(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     fp = _fp_col(present) or "ja4"
     has_fp = bool(active & {"botnet_grouping", "residential_fingerprint_dispersion"})
@@ -4049,7 +4107,7 @@ def _build_fingerprint_spread(
             has_fp = False
         if has_cipher and candidates.get("cipher") == []:
             has_cipher = False
-    b_stride = _baseline_sample_stride(baseline_hours)
+    b_stride, _, _ = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
     w_stride = _window_sample_stride(window_hours) if window_hours >= 168.0 else 1
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     stride = max(1, row_sample_stride)
@@ -4128,6 +4186,7 @@ def _build_fingerprint_spread(
         window_start=window_start,
         window_end=window_end,
         table=table,
+        baseline_sample_plan=baseline_sample_plan,
     )
     use_sets = has_fp and has_cipher
     g_fp = f"grouping({fp})" if use_sets else ("toUInt8(0)" if has_fp else "toUInt8(1)")

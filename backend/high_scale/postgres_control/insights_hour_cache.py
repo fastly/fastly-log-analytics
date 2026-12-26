@@ -42,6 +42,9 @@ _UPSERT_SQL = (
     "updated_at = clock_timestamp()"
 )
 
+_DELETE_SERVICE_SQL = "DELETE FROM high_scale_insights_hour_history WHERE service_id = %s"
+_DELETE_ALL_SQL = "DELETE FROM high_scale_insights_hour_history"
+
 
 def _col(row: Mapping[str, Any] | Sequence[Any], key: str, index: int) -> Any:
     return row[key] if isinstance(row, Mapping) else row[index]
@@ -182,3 +185,24 @@ def store_insights_hour_history(
             type(exc).__name__,
             _short_err(exc),
         )
+
+
+def delete_insights_hour_history(service_id: str) -> int:
+    """Best-effort delete of persisted hour-history rows for one service (or all when empty)."""
+    if not is_postgres():
+        return 0
+    try:
+        with get_pg_pool().connection(timeout=_POOL_TIMEOUT_SECONDS) as conn:
+            if service_id:
+                cur = conn.execute(_DELETE_SERVICE_SQL, (service_id,))
+            else:
+                cur = conn.execute(_DELETE_ALL_SQL)
+            return max(int(cur.rowcount or 0), 0)
+    except Exception as exc:
+        logger.warning(
+            "insights hour-history pg delete failed service_id=%s err_type=%s err=%s",
+            service_id,
+            type(exc).__name__,
+            _short_err(exc),
+        )
+        return 0
