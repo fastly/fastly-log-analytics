@@ -512,18 +512,32 @@ async function usage(
     basis = "derived_cron_counters";
   }
   const service = params.get("service_id") ?? request.headers.get("x-service-id");
-  const rows = source.filter((row) => row.timestamp >= Date.parse(start) && row.timestamp <= Date.parse(end)).map((row) => ({
-    id: id(JSON.stringify(row)), timestamp: new Date(row.timestamp).toISOString(),
-    service_id: service, operation_class: row.op_class === "CDN_HIT" ? "CDN" : row.op_class,
-    operation_type: row.op, url: row.dataset, bytes: row.bytes_in + row.bytes_out,
-    duration_ms: null, function_name: row.caller, process_context: row.caller,
-    status: null, estimated_cost: row.est_cost_usd, count: row.op_count,
-  })).filter((row) => (!params.get("usage_type") ||
-    params.get("usage_type") === "FOS" && row.operation_class !== "CDN" ||
-    row.operation_class === params.get("usage_type")?.replace("FOS-", "")) &&
-    (!params.get("operation_type") || row.operation_type === params.get("operation_type")) &&
-    (!params.get("process_context") || row.process_context === params.get("process_context")))
-    .sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+  const usageType = params.get("usage_type");
+  const mapped = source
+    .filter((row) => row.timestamp >= Date.parse(start) && row.timestamp <= Date.parse(end))
+    .map((row) => {
+      const cdnCache = row.cdn_cache;
+      const cdnServed = row.op_class === "CDN_HIT" || cdnCache === "HIT" || cdnCache === "MISS";
+      return {
+        cdnServed,
+        cdnBytes: typeof row.bytes_out === "number" ? row.bytes_out : row.bytes_in + row.bytes_out,
+        entry: {
+          id: id(JSON.stringify(row)), timestamp: new Date(row.timestamp).toISOString(),
+          service_id: service, operation_class: row.op_class === "CDN_HIT" ? "CDN" : row.op_class,
+          operation_type: row.op, url: row.dataset, bytes: row.bytes_in + row.bytes_out,
+          duration_ms: null, function_name: row.caller, process_context: row.caller,
+          status: null, estimated_cost: row.est_cost_usd, count: row.op_count,
+        },
+      };
+    })
+    .filter(({ entry: row, cdnServed }) => (!usageType ||
+      usageType === "FOS" && row.operation_class !== "CDN" ||
+      usageType === "CDN" && cdnServed ||
+      row.operation_class === usageType.replace("FOS-", "")) &&
+      (!params.get("operation_type") || row.operation_type === params.get("operation_type")) &&
+      (!params.get("process_context") || row.process_context === params.get("process_context")))
+    .sort((a, b) => b.entry.timestamp.localeCompare(a.entry.timestamp));
+  const rows = mapped.map((item) => item.entry);
   if (url.pathname.endsWith("/export")) {
     const columns = ["timestamp", "service_id", "operation_class", "operation_type", "url", "bytes", "function_name", "process_context", "estimated_cost", "count"] as const;
     const plainNumRe = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
@@ -549,7 +563,7 @@ async function usage(
     estimated_cost_class_a: 0, estimated_cost_class_b: 0, estimated_cost_cdn: 0, estimated_cost_total: 0,
     class_a_breakdown: {} as Record<string, number>, class_b_breakdown: {} as Record<string, number>,
   };
-  for (const row of rows) {
+  for (const { entry: row, cdnServed, cdnBytes } of mapped) {
     aggregate.estimated_cost_total += row.estimated_cost;
     if (row.operation_class === "CDN") {
       aggregate.total_cdn_downloads += row.count;
@@ -562,6 +576,10 @@ async function usage(
       else { aggregate.total_class_b += row.count; aggregate.estimated_cost_class_b += row.estimated_cost; }
       const breakdown = a ? aggregate.class_a_breakdown : aggregate.class_b_breakdown;
       breakdown[row.operation_type] = (breakdown[row.operation_type] ?? 0) + row.count;
+      if (cdnServed) {
+        aggregate.total_cdn_downloads += row.count;
+        aggregate.total_cdn_bytes += cdnBytes;
+      }
     }
   }
   const pageSize = positive(params, "page_size", 50, 10000);

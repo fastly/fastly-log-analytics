@@ -487,15 +487,22 @@ const BILLING_MAX_SPAN_S: u64 = 31 * 86_400;
 const COMPUTE_BILLING_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 const COMPUTE_BILLING_PARTIAL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
+fn is_billing_partial(billing: &Value) -> bool {
+    billing["empty"].as_bool() == Some(true)
+        || billing.get("scorer_unavailable").is_some()
+        || billing["roles"].as_object().is_some_and(|roles| {
+            roles.values().any(|role| {
+                role["available"].as_bool() == Some(false)
+                    && role["reason"].as_str() != Some("not_configured")
+            })
+        })
+}
+
 fn apply_billing_cache_headers(response: Response, billing: &Value) -> Response {
     if billing["available"].as_bool() == Some(false) {
         return response.header("cache-control", "private, no-store");
     }
-    let max_age = if billing.get("scorer_unavailable").is_some() {
-        30
-    } else {
-        120
-    };
+    let max_age = if is_billing_partial(billing) { 30 } else { 120 };
     response
         .header("cache-control", format!("private, max-age={max_age}"))
         .header("surrogate-control", format!("max-age={max_age}"))
@@ -510,11 +517,16 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
         return fail(400, "invalid_range");
     };
     let (from, to) = (from / 1000, to.div_ceil(1000));
-    if from >= to || to - from > BILLING_MAX_SPAN_S {
+    let Ok((granularity, _)) = crate::telemetry::usage::billing_granularity(from, to) else {
         return fail(400, "invalid_range");
-    }
+    };
+    let by = if granularity == "daily" {
+        "day"
+    } else {
+        "hour"
+    };
     let scope = runtime.compute_service_id().unwrap_or_default();
-    let cache_key = format!("billing-v1:{scope}:{}:{}", from / 60, to / 60);
+    let cache_key = format!("billing-v1:{scope}:{granularity}:{}:{}", from / 60, to / 60);
     if crate::shell::cache_ops_remaining(runtime) > 2 {
         if let Ok(Some((body, _))) = runtime.core_cache_lookup(&cache_key) {
             if let Ok(billing) = serde_json::from_slice::<Value>(&body) {
@@ -527,7 +539,7 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
     match runtime.compute_billing(from, to) {
         Ok(billing) => {
             if crate::shell::cache_ops_remaining(runtime) > 2 {
-                let ttl = if billing.get("scorer_unavailable").is_some() {
+                let ttl = if is_billing_partial(&billing) {
                     COMPUTE_BILLING_PARTIAL_CACHE_TTL
                 } else {
                     COMPUTE_BILLING_CACHE_TTL
@@ -546,12 +558,27 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
             outcome.response = apply_billing_cache_headers(outcome.response, &billing);
             outcome
         }
+        Err(error) if error == "platform_metrics_empty" => {
+            let payload = json!({
+                "available": true,
+                "empty": true,
+                "reason": "platform_metrics_empty",
+                "from": from,
+                "to": to,
+                "by": by,
+                "services": [],
+            });
+            let mut outcome = done(payload.clone(), None);
+            outcome.response = apply_billing_cache_headers(outcome.response, &payload);
+            outcome
+        }
         Err(error) => done(
             json!({
                 "available": false,
                 "reason": error,
                 "from": from,
                 "to": to,
+                "by": by,
                 "services": [],
             }),
             None,
@@ -6258,6 +6285,92 @@ mod tests {
         assert!(!err_resp.response.headers.contains_key("surrogate-control"));
         assert!(!err_resp.response.headers.contains_key("surrogate-key"));
         assert!(err_rt.cache.borrow().is_empty());
+
+        let empty_rt = BillingRt {
+            base: TestRt::default(),
+            reply: RefCell::new(Err("platform_metrics_empty".into())),
+            calls: std::cell::Cell::new(0),
+            cache: RefCell::new(BTreeMap::new()),
+            ttls: RefCell::new(BTreeMap::new()),
+        };
+        let empty_resp = compute_billing(&empty_rt, query);
+        assert_eq!(empty_resp.response.status, 200);
+        assert_eq!(
+            empty_resp
+                .response
+                .headers
+                .get("surrogate-control")
+                .map(String::as_str),
+            Some("max-age=30")
+        );
+        let empty_body: Value = serde_json::from_slice(&empty_resp.response.body).unwrap();
+        assert_eq!(empty_body["available"], true);
+        assert_eq!(empty_body["empty"], true);
+        assert_eq!(empty_body["reason"], "platform_metrics_empty");
+        assert_eq!(empty_body["by"], "hour");
+        assert_eq!(empty_body["services"], json!([]));
+
+        let role_partial_rt = BillingRt {
+            base: TestRt::default(),
+            reply: RefCell::new(Ok(json!({
+                "available": true,
+                "services": [],
+                "roles": {"worker": {"available": false, "reason": "platform_metrics_status_502"}}
+            }))),
+            calls: std::cell::Cell::new(0),
+            cache: RefCell::new(BTreeMap::new()),
+            ttls: RefCell::new(BTreeMap::new()),
+        };
+        let role_partial = compute_billing(&role_partial_rt, query);
+        assert_eq!(
+            role_partial
+                .response
+                .headers
+                .get("surrogate-control")
+                .map(String::as_str),
+            Some("max-age=30")
+        );
+
+        let unconfigured_front_rt = BillingRt {
+            base: TestRt::default(),
+            reply: RefCell::new(Ok(json!({
+                "available": true,
+                "services": [],
+                "roles": {"front": {"available": false, "reason": "not_configured"}}
+            }))),
+            calls: std::cell::Cell::new(0),
+            cache: RefCell::new(BTreeMap::new()),
+            ttls: RefCell::new(BTreeMap::new()),
+        };
+        let unconfigured_front = compute_billing(&unconfigured_front_rt, query);
+        assert_eq!(
+            unconfigured_front
+                .response
+                .headers
+                .get("surrogate-control")
+                .map(String::as_str),
+            Some("max-age=120")
+        );
+
+        let daily_query = format!(
+            "from={}&to={}",
+            1_700_000_000_000u64,
+            (1_700_000_000u64 + 45 * 86_400) * 1000
+        );
+        let daily_err = compute_billing(&err_rt, &daily_query);
+        assert_eq!(daily_err.response.status, 200);
+        let daily_body: Value = serde_json::from_slice(&daily_err.response.body).unwrap();
+        assert_eq!(daily_body["by"], "day");
+
+        let too_long_query = format!(
+            "from={}&to={}",
+            1_700_000_000_000u64,
+            (1_700_000_000u64 + 367 * 86_400) * 1000
+        );
+        assert_eq!(
+            compute_billing(&full_rt, &too_long_query).response.status,
+            400
+        );
     }
 
     #[test]
