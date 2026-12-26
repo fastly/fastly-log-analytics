@@ -4141,8 +4141,11 @@ def test_vary_fragmentation_and_ddos_detection_events_r55_sql_and_short_circuit(
         )
         assert "uniqCombinedState(ip)" in refs_sql
         assert "uniqCombinedMergeIf(ip_state, is_w)" in refs_sql
-        assert "multiSearchAny(" not in refs_sql.split("WHERE ref_stem != ''", 1)[1]
-        assert "arrayExists(bs -> position(ref_stem, bs) > 0 OR position(bs, ref_stem) > 0" in refs_sql
+        assert "replaceRegexpAll(" not in refs_sql
+        assert "GROUP BY ref_stem, is_w" in refs_sql
+        assert "translate(ref_stem, 'aeiou', '')" in refs_sql
+        assert "multiSearchAny(ref_stem, JSONExtract({b3:String}, 'Array(String)'))" in refs_sql
+        assert "arrayStringConcat(JSONExtract({b3:String}, 'Array(String)'), char(0))" in refs_sql
         assert ("isNotNull(client_ip)" in refs_sql) == (table == "request_facts_v2")
 
     # Empty DDoS buckets short-circuit skips the count query; populated buckets push [b, b+300) PK ranges.

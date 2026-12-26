@@ -1,0 +1,357 @@
+from __future__ import annotations
+
+import json
+import re
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from backend.high_scale._common import visible_fact_clauses
+from backend.high_scale.insights.sql_queries import (
+    _CRAWLER_UA_NEEDLES,
+    _column_expr,
+    crawler_disparity_referrals_sql,
+    rewrite_materialized_cf,
+)
+
+pytestmark = pytest.mark.no_postgres
+
+_END = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+_W_START = _END - timedelta(hours=6)
+_B_START = _W_START - timedelta(hours=24)
+_BID = "11111111-1111-1111-1111-111111111111"
+_BID_HIDDEN = "22222222-2222-2222-2222-222222222222"
+
+
+def _old_crawler_disparity_referrals_sql(
+    *,
+    cand_bots_arr: str,
+    cand_cons_arr: str,
+    cand_doms_arr: str,
+    cand_doms_non_empty_arr: str | None = None,
+    cand_cons_ge3_arr: str | None = None,
+    cand_bots_ge3_arr: str | None = None,
+    use_cf: bool = False,
+    params: dict[str, Any] | None = None,
+    table: str = "request_facts",
+) -> str:
+    ua_col = _column_expr("ua", table)
+    ref_col = _column_expr("referer", table)
+    ip_col = _column_expr("ip", table)
+    ip_non_empty = "isNotNull(client_ip)" if table == "request_facts_v2" else "client_ip != ''"
+    scope = " AND ".join(visible_fact_clauses("request", table=table))
+    match_clauses = [f"has({cand_bots_arr}, ref_stem)"]
+    if cand_doms_non_empty_arr:
+        match_clauses.append(f"has({cand_doms_non_empty_arr}, ref_stem)")
+    if cand_cons_ge3_arr:
+        match_clauses.append(f"has({cand_cons_ge3_arr}, ref_cons)")
+    if cand_bots_ge3_arr:
+        match_clauses.append(
+            "(length(ref_stem) >= 3 AND "
+            f"arrayExists(bs -> position(ref_stem, bs) > 0 OR position(bs, ref_stem) > 0, {cand_bots_ge3_arr}))"
+        )
+    match_expr = " OR ".join(match_clauses)
+    sql = (
+        "/* insight:crawler_disparity_referrals */ "
+        "WITH ref_rows AS ("
+        "SELECT ip, is_w, ref_stem, ref_cons FROM ("
+        "SELECT ip, is_w, ref_stem, replaceRegexpAll(ref_stem, '[aeiou]', '') AS ref_cons FROM ("
+        "SELECT ip, is_w, "
+        "if(ua_ref_tok != '', ua_ref_tok, "
+        "if(referer != '' AND referer != '-', splitByChar('.', lower(cutWWW(domain(referer))))[1], '')) AS ref_stem "
+        "FROM ("
+        f"SELECT {ip_col} AS ip, {ref_col} AS referer, "
+        "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
+        f"if(multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher']), "
+        f"lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS ua_ref_tok "
+        f"FROM {table} PREWHERE {scope} "
+        "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+        "AND event_timestamp < {window_end:DateTime64(3)} "
+        f"AND {ua_col} != '' AND {ip_non_empty} "
+        f"AND (({ref_col} != '' AND {ref_col} != '-') "
+        f"OR multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher'])) "
+        f"WHERE NOT multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES})"
+        ")) WHERE ref_stem != '') WHERE "
+        f"({match_expr})), "
+        "ref_grp AS ("
+        "SELECT ref_stem, ref_cons, is_w, uniqCombinedState(ip) AS ip_state "
+        "FROM ref_rows GROUP BY ref_stem, ref_cons, is_w), "
+        "matched_bots AS ("
+        "SELECT b.1 AS bot_stem, is_w, ip_state FROM ref_grp "
+        f"ARRAY JOIN arrayZip({cand_bots_arr}, {cand_cons_arr}, {cand_doms_arr}) AS b "
+        "WHERE b.1 = ref_stem "
+        "OR (length(b.2) >= 3 AND b.2 = ref_cons) "
+        "OR (length(b.1) >= 3 AND length(ref_stem) >= 3 AND (position(ref_stem, b.1) > 0 OR position(b.1, ref_stem) > 0)) "
+        "OR (b.3 != '' AND b.3 = ref_stem)) "
+        "SELECT bot_stem, "
+        "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals, "
+        "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals "
+        "FROM matched_bots GROUP BY bot_stem"
+    )
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=table)
+
+
+def _ch_sql_literal(value: str) -> str:
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'").replace("\x00", "\\0") + "'"
+
+
+def _build_session() -> Any:
+    chdb_session = pytest.importorskip("chdb.session")
+    sess = chdb_session.Session()
+    sess.query("SET session_timezone = 'UTC'")
+    sess.query(
+        "CREATE TABLE high_scale_batch_publications ("
+        "service_id String, domain String, generation UInt64, batch_id UUID, "
+        "publication_state String, manifest_version UInt64"
+        ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+    )
+    sess.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{_BID}', 'visible', 1)")
+    sess.query(
+        "CREATE TABLE request_facts ("
+        "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+        "publication_state Enum8('pending' = 1, 'visible' = 2), client_ip String, "
+        "custom_fields Map(String, String), _cf_ua String DEFAULT '', _cf_referer String DEFAULT ''"
+        ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+    )
+    sess.query(
+        "CREATE TABLE request_facts_v2 ("
+        "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+        "publication_state Enum8('pending' = 1, 'visible' = 2), client_ip Nullable(IPv6), "
+        "_cf_ua LowCardinality(String) DEFAULT '', _cf_referer String DEFAULT ''"
+        ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+    )
+
+    w_ts = "2026-12-26 09:00:00.000"
+    w_ts2 = "2026-12-26 10:00:00.000"
+    b_ts = "2026-12-25 18:00:00.000"
+    # Rows exercise: exact bot, domain, consonant match, short (<3B) stem, ref substring of bot,
+    # bot substring of ref (longer than max_bot_len), UTF-8 multi-byte stems, NUL-byte referrer,
+    # -user/-externalfetcher priority & casing, excluded crawler UAs, empty IP, hidden batch.
+    rows: list[tuple[str, str, str, str, str, str]] = [
+        # (ts, batch_id, pub_state, ip, ua, referer)
+        (w_ts, _BID, "visible", "192.0.2.1", "Mozilla/5.0 Chrome/131.0", "https://google.com/search"),
+        (w_ts2, _BID, "visible", "192.0.2.1", "Mozilla/5.0 Chrome/131.0", "https://google.com/other"),
+        (b_ts, _BID, "visible", "192.0.2.2", "Mozilla/5.0 Chrome/131.0", "https://google.com/old"),
+        # Domain match where ua_dom != bot_stem (anthropic -> claudeai)
+        (w_ts, _BID, "visible", "192.0.2.3", "Mozilla/5.0 Chrome/131.0", "https://claudeai.com/chat"),
+        # Consonant match (google -> ggl; gaogelo -> ggl)
+        (w_ts, _BID, "visible", "192.0.2.4", "Mozilla/5.0 Chrome/131.0", "https://gaogelo.example/x"),
+        (b_ts, _BID, "visible", "192.0.2.5", "Mozilla/5.0 Chrome/131.0", "https://geeglu.example/y"),
+        # ref_stem substring of bot (length(bs) > length(ref_stem), >= 3)
+        (w_ts, _BID, "visible", "192.0.2.6", "Mozilla/5.0 Chrome/131.0", "https://plexity.example/p"),
+        # bot substring of ref_stem with ref_stem longer than max_bot_len
+        (
+            w_ts,
+            _BID,
+            "visible",
+            "192.0.2.7",
+            "Mozilla/5.0 Chrome/131.0",
+            "https://superlongperplexityreferraldomain.example/p",
+        ),
+        # Short (<3B) stem: exact matches 'ai', must NOT match substring/consonant of longer bots
+        (w_ts, _BID, "visible", "192.0.2.8", "Mozilla/5.0 Chrome/131.0", "https://ai.example/"),
+        (w_ts, _BID, "visible", "192.0.2.9", "Mozilla/5.0 Chrome/131.0", "https://go.example/"),
+        # UTF-8 multi-byte referrer matching UTF-8 bot stem by byte position/length
+        (w_ts, _BID, "visible", "192.0.2.10", "Mozilla/5.0 Chrome/131.0", "https://aé.example/"),
+        (w_ts, _BID, "visible", "192.0.2.11", "Mozilla/5.0 Chrome/131.0", "https://cafébar.example/"),
+        (w_ts, _BID, "visible", "192.0.2.12", "Mozilla/5.0 Chrome/131.0", "https://日本語aeiou.example/"),
+        # -User and -EXTERNALFETCHER variants with empty, '-', and non-empty referer (UA token wins)
+        (w_ts, _BID, "visible", "192.0.2.13", "ChatGPT-User/1.0", ""),
+        (w_ts, _BID, "visible", "192.0.2.14", "Claude-EXTERNALFETCHER/2.0", "-"),
+        (w_ts, _BID, "visible", "192.0.2.15", "Google-User/1.0", "https://unrelated.example/"),
+        (b_ts, _BID, "visible", "192.0.2.16", "Perplexity-User/1.0", ""),
+        # Crawler UA must be excluded even with -user or matching referer
+        (w_ts, _BID, "visible", "192.0.2.17", "Googlebot-User/1.0", "https://google.com/"),
+        (w_ts, _BID, "visible", "192.0.2.18", "SomeCrawler/1.0", "https://google.com/"),
+        # Non-matching referrer
+        (w_ts, _BID, "visible", "192.0.2.19", "Mozilla/5.0 Chrome/131.0", "https://facebook.com/"),
+        # Empty IP and non-visible row must be excluded
+        (w_ts, _BID, "visible", "", "Mozilla/5.0 Chrome/131.0", "https://google.com/"),
+        (w_ts, _BID_HIDDEN, "pending", "192.0.2.20", "Mozilla/5.0 Chrome/131.0", "https://google.com/"),
+        # NUL-byte token inside UA-extracted vs non-matching boundary across bots
+        (w_ts, _BID, "visible", "192.0.2.21", "Mozilla/5.0 Chrome/131.0", "https://a\x00p.example/"),
+        (w_ts, _BID, "visible", "192.0.2.22", "Mozilla/5.0 Chrome/131.0", "https://byte\x00sp.example/"),
+    ]
+    v1_vals = []
+    v2_vals = []
+    for ts, bid, state, ip, ua, ref in rows:
+        ua_lit = _ch_sql_literal(ua)
+        ref_lit = _ch_sql_literal(ref)
+        ip_lit = _ch_sql_literal(ip)
+        v1_vals.append(
+            f"('svc1', '{ts}', '{bid}', '{state}', {ip_lit}, "
+            f"map('ua', {ua_lit}, 'referer', {ref_lit}), {ua_lit}, {ref_lit})"
+        )
+        v2_ip = f"toIPv6OrNull({ip_lit})" if ip else "NULL"
+        v2_vals.append(f"('svc1', '{ts}', '{bid}', '{state}', {v2_ip}, {ua_lit}, {ref_lit})")
+    sess.query("INSERT INTO request_facts VALUES " + ", ".join(v1_vals))
+    sess.query("INSERT INTO request_facts_v2 VALUES " + ", ".join(v2_vals))
+    return sess
+
+
+def _run_ch_sql(sess: Any, sql: str, params: dict[str, Any], *, enable_analyzer: int) -> list[tuple[str, int, int]]:
+    out = str(
+        sess.query(
+            f"{sql} SETTINGS enable_analyzer={enable_analyzer}",
+            "JSONEachRow",
+            params=params,
+        )
+    ).strip()
+    if not out:
+        return []
+    parsed = [json.loads(line) for line in out.splitlines() if line.strip()]
+    return sorted((str(r["bot_stem"]), int(r["w_referrals"]), int(r["b_referrals"])) for r in parsed)
+
+
+@pytest.mark.parametrize(
+    "table,use_cf", [("request_facts", False), ("request_facts", True), ("request_facts_v2", True)]
+)
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+@pytest.mark.parametrize(
+    "case",
+    ["all_match_paths", "no_cons_ge3", "no_bots_ge3", "empty_runtime_arrays", "multi_chunk_bots"],
+)
+def test_crawler_disparity_referrals_chdb_parity(
+    table: str,
+    use_cf: bool,
+    enable_analyzer: int,
+    case: str,
+) -> None:
+    sess = _build_session()
+    ordered_bots = [
+        "google",
+        "anthropic",
+        "perplexity",
+        "chatgpt",
+        "claude",
+        "ai",
+        "café",
+        "aébc",
+        "日本語",
+        "byte\x00spider",
+    ]
+    ordered_cons = [re.sub(r"[aeiou]", "", s) for s in ordered_bots]
+    ordered_doms = [
+        "",
+        "claudeai",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+    ]
+    doms_non_empty = sorted({d for d in ordered_doms if d})
+    cons_ge3 = sorted({c for c in ordered_cons if len(c) >= 3})
+    bots_ge3 = sorted({s for s in ordered_bots if len(s) >= 3})
+
+    params: dict[str, Any] = {
+        "service_id": "svc1",
+        "baseline_start": _B_START.strftime("%Y-%m-%d %H:%M:%S.000"),
+        "window_start": _W_START.strftime("%Y-%m-%d %H:%M:%S.000"),
+        "window_end": _END.strftime("%Y-%m-%d %H:%M:%S.000"),
+        "cb": json.dumps(ordered_bots),
+        "cc": json.dumps(ordered_cons),
+        "cd": json.dumps(ordered_doms),
+        "cdne": json.dumps(doms_non_empty),
+        "cc3": json.dumps([] if case == "empty_runtime_arrays" else cons_ge3),
+        "cb3": json.dumps([] if case == "empty_runtime_arrays" else bots_ge3),
+    }
+
+    cand_bots_arr = "JSONExtract({cb:String}, 'Array(String)')"
+    cand_cons_arr = "JSONExtract({cc:String}, 'Array(String)')"
+    cand_doms_arr = "JSONExtract({cd:String}, 'Array(String)')"
+    cand_doms_ne_arr = "JSONExtract({cdne:String}, 'Array(String)')"
+
+    cand_cons_ge3_arr: str | None = "JSONExtract({cc3:String}, 'Array(String)')"
+    cand_bots_ge3_arr: str | None = "JSONExtract({cb3:String}, 'Array(String)')"
+    if case == "no_cons_ge3":
+        cand_cons_ge3_arr = None
+    elif case == "no_bots_ge3":
+        cand_bots_ge3_arr = None
+    elif case == "multi_chunk_bots":
+        mid = len(bots_ge3) // 2
+        params["cb3_0"] = json.dumps(bots_ge3[:mid])
+        params["cb3_1"] = json.dumps(bots_ge3[mid:])
+        cand_bots_ge3_arr = (
+            "arrayConcat(JSONExtract({cb3_0:String}, 'Array(String)'), JSONExtract({cb3_1:String}, 'Array(String)'))"
+        )
+
+    old_sql = _old_crawler_disparity_referrals_sql(
+        cand_bots_arr=cand_bots_arr,
+        cand_cons_arr=cand_cons_arr,
+        cand_doms_arr=cand_doms_arr,
+        cand_doms_non_empty_arr=cand_doms_ne_arr,
+        cand_cons_ge3_arr=cand_cons_ge3_arr,
+        cand_bots_ge3_arr=cand_bots_ge3_arr,
+        use_cf=use_cf,
+        params=params,
+        table=table,
+    )
+    new_sql = crawler_disparity_referrals_sql(
+        cand_bots_arr=cand_bots_arr,
+        cand_cons_arr=cand_cons_arr,
+        cand_doms_arr=cand_doms_arr,
+        cand_doms_non_empty_arr=cand_doms_ne_arr,
+        cand_cons_ge3_arr=cand_cons_ge3_arr,
+        cand_bots_ge3_arr=cand_bots_ge3_arr,
+        use_cf=use_cf,
+        params=params,
+        table=table,
+    )
+
+    old_rows = _run_ch_sql(sess, old_sql, params, enable_analyzer=enable_analyzer)
+    new_rows = _run_ch_sql(sess, new_sql, params, enable_analyzer=enable_analyzer)
+    assert new_rows == old_rows
+    if case == "all_match_paths":
+        by_bot = {b: (w, bl) for b, w, bl in new_rows}
+        # google: 192.0.2.1 (exact, deduped), 192.0.2.4 (cons), 192.0.2.15 (Google-User overrides referer); baseline: 192.0.2.2, 192.0.2.5
+        assert by_bot["google"] == (3, 2)
+        assert by_bot["anthropic"] == (1, 0)
+        assert by_bot["chatgpt"] == (1, 0)
+        assert by_bot["claude"] == (2, 0)
+        assert by_bot["perplexity"] == (2, 1)
+        assert by_bot["ai"] == (1, 0)
+        assert by_bot["café"] == (1, 0)
+        assert by_bot["aébc"] == (1, 0)
+        assert by_bot["日本語"] == (1, 0)
+        assert by_bot["byte\x00spider"] == (1, 0)
+
+
+def test_crawler_disparity_referrals_structural_optimizations() -> None:
+    sql_min = crawler_disparity_referrals_sql(
+        cand_bots_arr="['google']",
+        cand_cons_arr="['ggl']",
+        cand_doms_arr="['']",
+        cand_cons_ge3_arr=None,
+        cand_bots_ge3_arr="[]",
+        table="request_facts",
+    )
+    assert "replaceRegexpAll(" not in sql_min
+    assert "GROUP BY ref_stem, is_w" in sql_min
+    assert "multiSearchAny(ref_stem," not in sql_min
+    assert "arrayStringConcat(" not in sql_min
+    ref_rows_min = sql_min.split("ref_grp AS (", 1)[0]
+    assert "translate(" not in ref_rows_min
+    assert "if(if(custom_fields['referer'] != '' AND custom_fields['referer'] != '-'," in sql_min
+
+    sql_full = crawler_disparity_referrals_sql(
+        cand_bots_arr="JSONExtract({cb:String}, 'Array(String)')",
+        cand_cons_arr="JSONExtract({cc:String}, 'Array(String)')",
+        cand_doms_arr="JSONExtract({cd:String}, 'Array(String)')",
+        cand_doms_non_empty_arr="JSONExtract({cdne:String}, 'Array(String)')",
+        cand_cons_ge3_arr="JSONExtract({cc3:String}, 'Array(String)')",
+        cand_bots_ge3_arr="JSONExtract({cb3:String}, 'Array(String)')",
+        use_cf=True,
+        table="request_facts_v2",
+    )
+    assert "replaceRegexpAll(" not in sql_full
+    assert "GROUP BY ref_stem, is_w" in sql_full
+    assert "multiSearchAny(ref_stem, JSONExtract({cb3:String}, 'Array(String)'))" in sql_full
+    assert "arrayMax(arrayMap(bs -> length(bs), JSONExtract({cb3:String}, 'Array(String)')))" in sql_full
+    assert "arrayStringConcat(JSONExtract({cb3:String}, 'Array(String)'), char(0))" in sql_full
+    assert "if(if(`_cf_referer` != '' AND `_cf_referer` != '-'," in sql_full
+    assert "has(JSONExtract({cc3:String}, 'Array(String)'), translate(ref_stem, 'aeiou', ''))" in sql_full
