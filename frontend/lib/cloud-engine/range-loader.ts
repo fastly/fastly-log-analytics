@@ -492,7 +492,7 @@ export async function ensureCloudRange(
       filters?: readonly RowGroupFilterPredicate[];
       /** Fetch files up to this size whole-first when total candidates fit `byteLimit`, avoiding footer probes and range fan-out across multi-pass scans (e.g. /sessions). */
       preferWholeUpToBytes?: number;
-      /** Skip the `closedHourUpToBytes` whole-file override so narrow projections read footer + column ranges instead. */
+      /** Skip the `closedHourUpToBytes` whole-file override for initial reads while keeping the `MAX_PASS1_FALLBACK_RANGES` whole-file fallback. */
       preferRanges?: boolean;
       maxBytes?: number;
       maxFiles?: number;
@@ -817,7 +817,7 @@ export async function ensureCloudRange(
         // Keep ranged Pass 2 reads when cached Pass 1 bytes already cover at least as much as the uncovered delta.
         if (cachedSavedBytes > 0 && cachedSavedBytes >= plannedBytes) return false;
         return targetPlan.ranges.length > MAX_PASS1_FALLBACK_RANGES
-          && readsWholeFirst(file, projectionNow, projection?.columns ?? null, projection?.preferRanges);
+          && readsWholeFirst(file, projectionNow, projection?.columns ?? null);
       };
       const planWholeFallback = (file: typeof files[number], plan: ParquetProjection) => {
         const plannedRangeBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);

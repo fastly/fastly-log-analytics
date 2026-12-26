@@ -32,9 +32,11 @@ import { insightsBaselineFromRollup, insightsFromRollup } from "./insights-rollu
 import { clearRollupQueryCache, emptyAgg, mergeRollups } from "./dashboard/rollup-query";
 import { dashboardManifestCacheScope } from "./dashboard/sources";
 import {
+  MAX_PASS1_FALLBACK_RANGES,
   parquetFooterIdentity,
   planParquetProjection,
   readWholeParquetFooter,
+  shouldFallbackToWhole,
   wholeReadLimits,
 } from "./dashboard/parquet-projection";
 import { derivedWholeIdentity, wholeFileIdentity } from "./dashboard/projected-read";
@@ -4581,10 +4583,10 @@ describe("Cloud first-page analytical range loading", () => {
     read.release?.();
   });
 
-  it("projects 6 control-room columns via range reads on a ~5.5 MiB compact= file when preferRanges is true", async () => {
+  it("projects 6 control-room columns via range reads on a ~5.5 MiB compact= file when preferRanges is true and ranges stay <= MAX_PASS1_FALLBACK_RANGES", async () => {
     Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
-    const rgRows = 170;
-    const rowGroups = 18;
+    const rgRows = 220;
+    const rowGroups = 14;
     const totalRows = rgRows * rowGroups;
     const startMs = Date.parse("2026-11-25T08:00:00Z");
     const endMs = startMs + totalRows * 1000;
@@ -4611,7 +4613,8 @@ describe("Cloud first-page analytical range loading", () => {
     const cols = ["timestamp", "ts_ms", "status", "url", "pop", "ip"];
     const footer = await readWholeParquetFooter(bytes);
     const plan = planParquetProjection(footer, new Set(cols));
-    expect(plan.ranges.length).toBeGreaterThan(15);
+    expect(plan.ranges.length).toBeGreaterThan(1);
+    expect(plan.ranges.length).toBeLessThanOrEqual(MAX_PASS1_FALLBACK_RANGES);
     const plannedBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
     expect(plannedBytes).toBeLessThan(bytes.byteLength * 0.25);
 
@@ -4706,5 +4709,92 @@ describe("Cloud first-page analytical range loading", () => {
     expect(source.fetchFile).toHaveBeenCalledTimes(1);
     expect(source.fetchRange).not.toHaveBeenCalled();
     defaultRead.release?.();
+  });
+
+  it("falls back to whole-file tail-stitch under preferRanges when a <= 6 MiB compact= file has > MAX_PASS1_FALLBACK_RANGES post-coalesce sparse ranges", async () => {
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    const cols = ["timestamp", "ts_ms", "status", "url", "pop", "ip"];
+    const startMs = Date.parse("2026-11-25T08:00:00Z");
+    const makeRand = () => {
+      let seed = 101;
+      return (len: number) => Array.from({ length: len }, () => {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        return String.fromCharCode(33 + (seed % 90));
+      }).join("");
+    };
+
+    const cases = [
+      { name: "18rg-5m", rgRows: 170, rowGroups: 18, urlLen: 0, payloadLen: 1750, maxSize: DEFAULT_WHOLE_READ_LIMITS.closedHourUpToBytes },
+      { name: "24rg-3m-pass1-fallback", rgRows: 60, rowGroups: 24, urlLen: 550, payloadLen: 1750, maxSize: 4 * 1024 * 1024 },
+    ];
+
+    for (const tc of cases) {
+      await getDuckDBEngine().reset();
+      resetRangeLoaderCache();
+      const randStr = makeRand();
+      const totalRows = tc.rgRows * tc.rowGroups;
+      const endMs = startMs + totalRows * 1000;
+      const bytes = parquetWriteBuffer({
+        codec: "UNCOMPRESSED",
+        rowGroupSize: tc.rgRows,
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(startMs + i * 1000)) },
+          { name: "ts_ms", type: "INT64", data: Array.from({ length: totalRows }, (_, i) => BigInt(startMs + i * 1000)) },
+          { name: "status", type: "INT32", data: Array.from({ length: totalRows }, (_, i) => (i % 10 === 0 ? 503 : 200)) },
+          { name: "url", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => (tc.urlLen > 0 ? randStr(tc.urlLen) : `/api/${i % 7}`)) },
+          { name: "pop", type: "STRING", data: Array.from({ length: totalRows }, () => "SJC") },
+          { name: "ip", type: "STRING", data: Array.from({ length: totalRows }, () => "198.51.100.7") },
+          { name: "wide_payload", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(tc.payloadLen)) },
+        ],
+      });
+      expect(bytes.byteLength).toBeLessThanOrEqual(tc.maxSize);
+      const footer = await readWholeParquetFooter(bytes);
+      const plan = planParquetProjection(footer, new Set(cols));
+      const plannedBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+      expect(plan.ranges.length).toBeGreaterThan(MAX_PASS1_FALLBACK_RANGES);
+      expect(shouldFallbackToWhole(plan, bytes.byteLength, plannedBytes)).toBe(false);
+
+      const entry: ManifestFile = {
+        key: `processed/request/year=2026/month=11/day=25/hour=08/compact=${tc.name}.parquet`,
+        start: new Date(startMs).toISOString(),
+        end: new Date(endMs).toISOString(),
+        size: bytes.byteLength,
+        rows: totalRows,
+        etag: `"etag-${tc.name}"`,
+      };
+      vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
+
+      const calls: { start: number; end: number }[] = [];
+      source.fetchRange.mockClear();
+      source.fetchFile.mockClear();
+      source.fetchRange.mockImplementation(async (_entry: ManifestFile, start: number, end: number) => {
+        calls.push({ start, end });
+        return bytes.slice(start, end);
+      });
+      source.fetchFile.mockImplementation(async () => ({ bytes: bytes.slice(0), cached: false }));
+
+      const read = await ensureCloudRange(
+        new Date(startMs).toISOString(),
+        new Date(endMs).toISOString(),
+        signal,
+        ["request"],
+        {
+          serviceId: "fixture-service",
+          projection: {
+            columns: cols,
+            maxBytes: 8 * 1024 * 1024,
+            maxFiles: 256,
+            preferRanges: true,
+          },
+        },
+      );
+      expect(source.fetchFile).not.toHaveBeenCalled();
+      expect(calls).toHaveLength(2);
+      expect(calls[0].end).toBe(bytes.byteLength);
+      expect(calls[1]).toEqual({ start: 0, end: calls[0].start });
+      expect(await read.executeSql("SELECT count(*)::INT AS n, count(*) FILTER (WHERE status = 503)::INT AS errs FROM requests"))
+        .toEqual([{ n: totalRows, errs: totalRows / 10 }]);
+      read.release?.();
+    }
   });
 });
