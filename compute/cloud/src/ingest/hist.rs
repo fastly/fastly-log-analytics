@@ -992,7 +992,6 @@ impl AccumHist {
     }
 
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_empty(&self) -> bool {
         match self {
             Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.is_empty(),
@@ -1001,7 +1000,6 @@ impl AccumHist {
     }
 
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn max(&self) -> i64 {
         match self {
             Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.max,
@@ -1017,7 +1015,6 @@ impl AccumHist {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn encode_into(&self, out: &mut Vec<u8>) -> bool {
         match self {
             Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.encode_into(out),

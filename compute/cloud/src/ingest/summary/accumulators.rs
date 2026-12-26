@@ -1,7 +1,7 @@
 //! Row accessors, per-window accumulators, and [`SpaceSaving`] sketch for summary Parquet.
 
 use super::schema::{
-    filtered_rollup_cap, opt_s, push_hists, virtual_csv_source, Out, C, DIM_HISTS,
+    filtered_rollup_cap, opt_s, push_hist_bufs, virtual_csv_source, Out, RowBuf, C, DIM_HISTS,
     FILTERED_ROLLUP_FIELDS, HIST_COLS, PIVOT_FIELDS, PIVOT_K, SLOW_URL_RESERVE, V,
 };
 use crate::ingest::arrow::col;
@@ -45,21 +45,16 @@ impl<'a> IpTable<'a> {
         (hash_id, exact_id)
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn intern(&mut self, ip: &'a str) -> u32 {
         self.intern_both(ip).0
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn exact_id(&self, ip: &str) -> Option<u32> {
         self.by_str.get(ip).map(|&(_, exact_id)| exact_id)
     }
 
-    pub(super) fn into_entries(self) -> Vec<u32> {
-        self.entries
-    }
-
-    #[allow(dead_code)]
     pub(super) fn into_entries_and_strs(self) -> (Vec<u32>, Vec<&'a str>) {
         (self.entries, self.ip_strs)
     }
@@ -173,7 +168,6 @@ impl<'a> Rows<'a> {
         })
     }
 
-    #[allow(dead_code)]
     #[inline]
     pub(super) fn ip_exact_id(&self, i: usize) -> u32 {
         if self.ip_exact_ids.is_empty() {
@@ -413,7 +407,8 @@ impl Minute {
         minute: i64,
         pivot: Option<(&str, &str)>,
     ) {
-        let mut row = vec![
+        let mut row: RowBuf<'_, 16> = RowBuf::new();
+        row.extend_from_slice(&[
             (C::Bundle, V::S(bundle)),
             (C::Bucket, V::I(minute * 60_000)),
             (C::Requests, V::I(self.requests)),
@@ -426,12 +421,12 @@ impl Minute {
             (C::RespBytesSum, V::I(self.resp_bytes)),
             (C::TtfbSum, V::F(self.ttfb_sum)),
             (C::TtfbCount, V::I(self.ttfb_count)),
-        ];
+        ]);
         if let Some((field, value)) = pivot {
-            row.push((C::Pivot, V::S(field)));
-            row.push((C::PivotValue, V::S(value)));
+            row.push(C::Pivot, V::S(field));
+            row.push(C::PivotValue, V::S(value));
         }
-        out.push(&row);
+        out.push(row.as_slice());
     }
 }
 
@@ -911,14 +906,6 @@ pub(super) fn lat(v: Option<i64>) -> Option<(i64, i16)> {
     v.map(|v| (v, hist::slot(v)))
 }
 
-pub(super) fn add_lat(hists: &mut [Hist], lat: &Lat, which: &[usize]) {
-    for (h, &k) in hists.iter_mut().zip(which) {
-        if let Some((v, slot)) = lat[k] {
-            h.add_slot(v, slot);
-        }
-    }
-}
-
 const MAX_DENSE_HISTS: usize = 512;
 
 thread_local! {
@@ -975,8 +962,23 @@ impl BudgetedHist {
     }
 
     #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn max(&self) -> i64 {
+        self.0.max()
+    }
+
+    #[inline]
     pub(super) fn count(&self) -> u64 {
         self.0.count()
+    }
+
+    #[inline]
+    pub(super) fn encode_into(&self, out: &mut Vec<u8>) -> bool {
+        self.0.encode_into(out)
     }
 
     #[inline]
@@ -1021,7 +1023,7 @@ pub(super) struct Dim<'a> {
     pub(super) retrans: i64,
     pub(super) geo: Option<(f64, f64, i64)>,
     pub(super) label: Option<&'a str>,
-    pub(super) hists: [Hist; 4],
+    pub(super) hists: [BudgetedHist; 4],
 }
 
 impl<'a> Dim<'a> {
@@ -1068,7 +1070,7 @@ impl<'a> Dim<'a> {
         if label {
             self.label = min_opt(self.label, n.as_name);
         }
-        add_lat(&mut self.hists, &n.lat, &DIM_HISTS);
+        add_lat_budgeted(&mut self.hists, &n.lat, &DIM_HISTS);
     }
 }
 
@@ -1143,9 +1145,20 @@ impl FilteredAgg {
         add_lat_budgeted(&mut self.hists, &n.lat, &[0, 1, 2, 3, 4]);
     }
 
-    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
-        let blobs = self.hists.each_ref().map(BudgetedHist::to_bytes);
-        let mut row = vec![
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        hist_bufs: &mut [Vec<u8>; 5],
+    ) {
+        for (h, buf) in self.hists.iter().zip(hist_bufs.iter_mut()) {
+            buf.clear();
+            h.encode_into(buf);
+        }
+        let mut row: RowBuf<'_, 40> = RowBuf::new();
+        row.extend_from_slice(&[
             (C::Bundle, V::S("filtered_rollups")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
@@ -1178,9 +1191,9 @@ impl FilteredAgg {
             (C::ElapsedCount, V::I(self.elapsed.1)),
             (C::DeliveryRateSum, V::F(self.delivery.0)),
             (C::DeliveryRateCount, V::I(self.delivery.1)),
-        ];
-        push_hists(&mut row, &HIST_COLS, &blobs);
-        out.push(&row);
+        ]);
+        push_hist_bufs(&mut row, &HIST_COLS, hist_bufs.as_slice());
+        out.push(row.as_slice());
     }
 }
 
@@ -1192,7 +1205,7 @@ pub(super) struct Series<'a> {
     pub(super) rtt: (i64, i64),
     pub(super) ploss: (f64, i64),
     pub(super) label: Option<&'a str>,
-    pub(super) hists: [Hist; 5],
+    pub(super) hists: [BudgetedHist; 5],
 }
 
 impl<'a> Series<'a> {
@@ -1211,7 +1224,7 @@ impl<'a> Series<'a> {
         if label {
             self.label = min_opt(self.label, n.as_name);
         }
-        add_lat(&mut self.hists, &n.lat, &[0, 1, 2, 3, 4]);
+        add_lat_budgeted(&mut self.hists, &n.lat, &[0, 1, 2, 3, 4]);
     }
 }
 
@@ -1271,9 +1284,18 @@ impl Transport {
         self.retrans_samples += i64::from(retrans.is_some());
     }
 
-    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
-        let rtt = self.rtt.to_bytes();
-        let mut row = vec![
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        rtt_buf: &mut Vec<u8>,
+    ) {
+        rtt_buf.clear();
+        let has_rtt = self.rtt.encode_into(rtt_buf);
+        let mut row: RowBuf<'_, 16> = RowBuf::new();
+        row.extend_from_slice(&[
             (C::Bundle, V::S("transport")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
@@ -1286,9 +1308,11 @@ impl Transport {
             (C::DeliveryRateCount, V::I(self.delivery.1)),
             (C::RetransCount, V::I(self.retrans)),
             (C::Count, V::I(self.retrans_samples)),
-        ];
-        push_hists(&mut row, &[C::RttHist], std::slice::from_ref(&rtt));
-        out.push(&row);
+        ]);
+        if has_rtt {
+            row.push(C::RttHist, V::Bin(rtt_buf.as_slice()));
+        }
+        out.push(row.as_slice());
     }
 }
 
@@ -1323,10 +1347,19 @@ impl MapCell {
         }
     }
 
-    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
-        let rtt = self.rtt.to_bytes();
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        rtt_buf: &mut Vec<u8>,
+    ) {
+        rtt_buf.clear();
+        let has_rtt = self.rtt.encode_into(rtt_buf);
         let metro = self.metro.map(|m| m.to_string());
-        let mut row = vec![
+        let mut row: RowBuf<'_, 16> = RowBuf::new();
+        row.extend_from_slice(&[
             (C::Bundle, V::S("series5")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
@@ -1340,9 +1373,11 @@ impl MapCell {
             (C::LonSum, V::F(self.geo.1)),
             (C::GeoCount, V::I(self.geo.2)),
             (C::Label, opt_s(metro.as_deref())),
-        ];
-        push_hists(&mut row, &[C::RttHist], std::slice::from_ref(&rtt));
-        out.push(&row);
+        ]);
+        if has_rtt {
+            row.push(C::RttHist, V::Bin(rtt_buf.as_slice()));
+        }
+        out.push(row.as_slice());
     }
 }
 
@@ -1443,31 +1478,45 @@ impl Origin {
         }
     }
 
-    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str, full: bool) {
-        let mut row = vec![
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        full: bool,
+        hist_bufs: &mut [Vec<u8>; 4],
+    ) {
+        for (h, buf) in [&self.lat, &self.ottlb, &self.overhead, &self.obytes]
+            .into_iter()
+            .zip(hist_bufs.iter_mut())
+        {
+            buf.clear();
+            h.encode_into(buf);
+        }
+        let mut row: RowBuf<'_, 16> = RowBuf::new();
+        row.extend_from_slice(&[
             (C::Bundle, V::S("origin")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
             (C::Requests, V::I(self.requests)),
             (C::CacheStateV2Requests, V::I(self.requests)),
-        ];
+        ]);
         if full {
-            row.extend([
+            row.extend_from_slice(&[
                 (C::MissRequests, V::I(self.miss)),
                 (C::PassRequests, V::I(self.pass)),
                 (C::Ost5xxCount, V::I(self.ost5)),
                 (C::OstTotalCount, V::I(self.ost)),
             ]);
         }
-        let blobs =
-            [&self.lat, &self.ottlb, &self.overhead, &self.obytes].map(BudgetedHist::to_bytes);
-        push_hists(
+        push_hist_bufs(
             &mut row,
             &[C::TtfbHist, C::OttlbHist, C::OverheadHist, C::ObytesHist],
-            &blobs,
+            hist_bufs.as_slice(),
         );
-        out.push(&row);
+        out.push(row.as_slice());
     }
 }
 
@@ -1476,8 +1525,8 @@ impl Origin {
 #[derive(Default)]
 pub(super) struct UrlAgg {
     pub(super) requests: i64,
-    pub(super) lat: Hist,
-    pub(super) elapsed: Hist,
+    pub(super) lat: BudgetedHist,
+    pub(super) elapsed: BudgetedHist,
     pub(super) elapsed_sum: f64,
 }
 
@@ -1493,8 +1542,23 @@ impl UrlAgg {
         }
     }
 
-    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
-        let mut row = vec![
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        hist_bufs: &mut [Vec<u8>; 2],
+    ) {
+        for (h, buf) in [&self.lat, &self.elapsed]
+            .into_iter()
+            .zip(hist_bufs.iter_mut())
+        {
+            buf.clear();
+            h.encode_into(buf);
+        }
+        let mut row: RowBuf<'_, 12> = RowBuf::new();
+        row.extend_from_slice(&[
             (C::Bundle, V::S("urls")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
@@ -1503,10 +1567,13 @@ impl UrlAgg {
             (C::CacheStateV2Requests, V::I(self.requests)),
             (C::ElapsedSum, V::F(self.elapsed_sum)),
             (C::ElapsedCount, V::I(self.elapsed.count() as i64)),
-        ];
-        let blobs = [&self.lat, &self.elapsed].map(Hist::to_bytes);
-        push_hists(&mut row, &[C::TtfbHist, C::ElapsedHist], &blobs);
-        out.push(&row);
+        ]);
+        push_hist_bufs(
+            &mut row,
+            &[C::TtfbHist, C::ElapsedHist],
+            hist_bufs.as_slice(),
+        );
+        out.push(row.as_slice());
     }
 }
 
@@ -1516,8 +1583,8 @@ impl UrlAgg {
 pub(super) struct OriginSeries {
     pub(super) requests: i64,
     pub(super) miss: i64,
-    pub(super) lat: Hist,
-    pub(super) ottlb: Hist,
+    pub(super) lat: BudgetedHist,
+    pub(super) ottlb: BudgetedHist,
 }
 
 /// `requests` per value of one untimed field, cut to the `keep` with the most: `(total,
@@ -1564,7 +1631,7 @@ pub(super) fn top_urls<'a>(
             let e_max = if u.elapsed.is_empty() {
                 0
             } else {
-                u.elapsed.max
+                u.elapsed.max()
             };
             let e_cnt = u.elapsed.count();
             let e_avg = if e_cnt == 0 {
@@ -1572,7 +1639,7 @@ pub(super) fn top_urls<'a>(
             } else {
                 (u.elapsed_sum / e_cnt as f64) as i64
             };
-            let t_max = if u.lat.is_empty() { 0 } else { u.lat.max };
+            let t_max = if u.lat.is_empty() { 0 } else { u.lat.max() };
             (u.requests, e_max, e_avg, t_max)
         })
         .collect();
@@ -1730,7 +1797,10 @@ const _: () = assert!(PIVOT_FIELDS.len() == 1);
 const _: () = assert!(PIVOT_K <= MAX_DENSE_SLICES);
 // `Vec` is 24 bytes with no multi-variant niche on 64-bit rustc, so `Slices` stays 32 bytes
 // with `One` added while keeping `Sparse(Vec<_>)` and `Dense(Vec<_>)` intact.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Slices>() == 32);
+#[cfg(target_pointer_width = "32")]
+const _: () = assert!(std::mem::size_of::<Slices>() <= 24);
 
 pub(super) enum Slices {
     One(u16, i64),
@@ -1922,36 +1992,37 @@ impl ValueAgg {
     }
 
     pub(super) fn push(&self, out: &mut Out, day: i64, field: &str, value: &str) {
-        let mut row = vec![
+        let mut row: RowBuf<'_, 12> = RowBuf::new();
+        row.extend_from_slice(&[
             (C::Bundle, V::S("value")),
             (C::Bucket, V::I(day)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
             (C::Requests, V::I(self.requests)),
             (C::CacheStateV2Requests, V::I(self.requests)),
-        ];
+        ]);
         match field {
-            "cache" => row.extend([
+            "cache" => row.extend_from_slice(&[
                 (C::RespBytesSum, V::I(self.bytes.0)),
                 (C::Count, V::I(self.bytes.1)),
                 (C::ElapsedSum, V::F(self.elapsed.0)),
                 (C::ElapsedCount, V::I(self.elapsed.1)),
             ]),
-            "io" => row.extend([
+            "io" => row.extend_from_slice(&[
                 (C::RespBytesSum, V::I(self.bytes.0)),
                 (C::Count, V::I(self.bytes.1)),
             ]),
-            "io_both" => row.extend([
+            "io_both" => row.extend_from_slice(&[
                 (C::IoInSum, V::I(self.io.0)),
                 (C::IoOutSum, V::I(self.io.1)),
             ]),
-            "io_pair" => row.extend([
+            "io_pair" => row.extend_from_slice(&[
                 (C::RatioSum, V::F(self.ratio.0)),
                 (C::RatioCount, V::I(self.ratio.1)),
             ]),
             _ => {}
         }
-        out.push(&row);
+        out.push(row.as_slice());
     }
 
     pub(super) fn push_filtered_value(
@@ -1962,23 +2033,24 @@ impl ValueAgg {
         value: &str,
         with_metrics: bool,
     ) {
-        let mut row = vec![
+        let mut row: RowBuf<'_, 12> = RowBuf::new();
+        row.extend_from_slice(&[
             (C::Bundle, V::S("filtered_value")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
             (C::Requests, V::I(self.requests)),
             (C::CacheStateV2Requests, V::I(self.requests)),
-        ];
+        ]);
         if with_metrics {
-            row.extend([
+            row.extend_from_slice(&[
                 (C::RespBytesSum, V::I(self.bytes.0)),
                 (C::Count, V::I(self.bytes.1)),
                 (C::ElapsedSum, V::F(self.elapsed.0)),
                 (C::ElapsedCount, V::I(self.elapsed.1)),
             ]);
         }
-        out.push(&row);
+        out.push(row.as_slice());
     }
 }
 
@@ -2098,22 +2170,34 @@ impl<'a> FilteredNetAgg<'a> {
         self.count += i64::from(retrans.is_some());
     }
 
-    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
-        let mut row = vec![
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        hist_bufs: &mut [Vec<u8>; 2],
+    ) {
+        let mut row: RowBuf<'_, 24> = RowBuf::new();
+        row.extend_from_slice(&[
             (C::Bundle, V::S("filtered_net")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
             (C::Requests, V::I(self.requests)),
             (C::CacheStateV2Requests, V::I(self.requests)),
-        ];
+        ]);
         match field {
             "status:country" | "status:asn" | "status:pop" | "status:proto" => {
-                let rtt_blob = self.rtt_hist.to_bytes();
-                let ttfb_blob = (field == "status:pop")
-                    .then(|| self.ttfb_hist.to_bytes())
-                    .flatten();
-                row.extend([
+                hist_bufs[0].clear();
+                let has_rtt = self.rtt_hist.encode_into(&mut hist_bufs[0]);
+                let has_ttfb = if field == "status:pop" {
+                    hist_bufs[1].clear();
+                    self.ttfb_hist.encode_into(&mut hist_bufs[1])
+                } else {
+                    false
+                };
+                row.extend_from_slice(&[
                     (C::Status5xx, V::I(self.s5)),
                     (C::CacheHits, V::I(self.hits)),
                     (C::MissRequests, V::I(self.misses)),
@@ -2129,31 +2213,31 @@ impl<'a> FilteredNetAgg<'a> {
                     (C::RetransCount, V::I(self.retrans)),
                 ]);
                 if field == "status:asn" {
-                    row.push((C::Label, opt_s(self.label)));
+                    row.push(C::Label, opt_s(self.label));
                 }
-                if let Some(b) = rtt_blob.as_deref() {
-                    row.push((C::RttHist, V::Bin(b)));
+                if has_rtt {
+                    row.push(C::RttHist, V::Bin(hist_bufs[0].as_slice()));
                 }
-                if let Some(b) = ttfb_blob.as_deref() {
-                    row.push((C::TtfbHist, V::Bin(b)));
+                if has_ttfb {
+                    row.push(C::TtfbHist, V::Bin(hist_bufs[1].as_slice()));
                 }
-                out.push(&row);
+                out.push(row.as_slice());
                 return;
             }
             "status:q_overall" => {
-                row.extend([
+                row.extend_from_slice(&[
                     (C::ThroughputSum, V::F(self.throughput.0)),
                     (C::ThroughputCount, V::I(self.throughput.1)),
                 ]);
             }
             "status:q_region" => {
-                row.extend([
+                row.extend_from_slice(&[
                     (C::RttSum, V::I(self.rtt.0)),
                     (C::RttCount, V::I(self.rtt.1)),
                 ]);
             }
             "status:q_asn" => {
-                row.extend([
+                row.extend_from_slice(&[
                     (C::RttvarSum, V::F(self.rttvar.0)),
                     (C::RttvarCount, V::I(self.rttvar.1)),
                     (C::PlossSum, V::F(self.ploss.0)),
@@ -2162,8 +2246,9 @@ impl<'a> FilteredNetAgg<'a> {
                 ]);
             }
             "status:t_overall" | "status:t_proto" => {
-                let rtt_blob = self.rtt_hist.to_bytes();
-                row.extend([
+                hist_bufs[0].clear();
+                let has_rtt = self.rtt_hist.encode_into(&mut hist_bufs[0]);
+                row.extend_from_slice(&[
                     (C::RespBytesSum, V::I(self.bytes)),
                     (C::PlossSum, V::F(self.ploss.0)),
                     (C::PlossCount, V::I(self.ploss.1)),
@@ -2172,21 +2257,21 @@ impl<'a> FilteredNetAgg<'a> {
                     (C::RetransCount, V::I(self.retrans)),
                     (C::Count, V::I(self.count)),
                 ]);
-                if let Some(b) = rtt_blob.as_deref() {
-                    row.push((C::RttHist, V::Bin(b)));
+                if has_rtt {
+                    row.push(C::RttHist, V::Bin(hist_bufs[0].as_slice()));
                 }
-                out.push(&row);
+                out.push(row.as_slice());
                 return;
             }
             "status:t_connection" => {
-                row.extend([
+                row.extend_from_slice(&[
                     (C::RetransCount, V::I(self.retrans)),
                     (C::Count, V::I(self.count)),
                 ]);
             }
             _ => {}
         }
-        out.push(&row);
+        out.push(row.as_slice());
     }
 }
 
@@ -2245,10 +2330,19 @@ impl<'a> FilteredNetSeriesAgg<'a> {
         }
     }
 
-    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
-        let rtt_blob = self.rtt_hist.to_bytes();
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        rtt_buf: &mut Vec<u8>,
+    ) {
+        rtt_buf.clear();
+        let has_rtt = self.rtt_hist.encode_into(rtt_buf);
         let metro = self.metro.map(|m| m.to_string());
-        let mut row = vec![
+        let mut row: RowBuf<'_, 20> = RowBuf::new();
+        row.extend_from_slice(&[
             (C::Bundle, V::S("filtered_net_series")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
@@ -2260,12 +2354,12 @@ impl<'a> FilteredNetSeriesAgg<'a> {
             (C::RttCount, V::I(self.rtt.1)),
             (C::PlossSum, V::F(self.ploss.0)),
             (C::PlossCount, V::I(self.ploss.1)),
-        ];
+        ]);
         match field {
-            "status:asn" => row.push((C::Label, opt_s(self.label))),
+            "status:asn" => row.push(C::Label, opt_s(self.label)),
             "status:city" | "status:metro_city" => {
                 let (la, lo, n) = self.geo.unwrap_or((0.0, 0.0, 0));
-                row.extend([
+                row.extend_from_slice(&[
                     (C::LatSum, V::F(la)),
                     (C::LonSum, V::F(lo)),
                     (C::GeoCount, V::I(n)),
@@ -2274,10 +2368,10 @@ impl<'a> FilteredNetSeriesAgg<'a> {
             }
             _ => {}
         }
-        if let Some(b) = rtt_blob.as_deref() {
-            row.push((C::RttHist, V::Bin(b)));
+        if has_rtt {
+            row.push(C::RttHist, V::Bin(rtt_buf.as_slice()));
         }
-        out.push(&row);
+        out.push(row.as_slice());
     }
 }
 
@@ -2349,18 +2443,29 @@ impl InsLatAgg {
         }
     }
 
-    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
-        let blobs = [self.elapsed.to_bytes()];
-        let mut row = vec![
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        elapsed_buf: &mut Vec<u8>,
+    ) {
+        elapsed_buf.clear();
+        let has_elapsed = self.elapsed.encode_into(elapsed_buf);
+        let mut row: RowBuf<'_, 8> = RowBuf::new();
+        row.extend_from_slice(&[
             (C::Bundle, V::S("ins_lat")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
             (C::Requests, V::I(self.requests)),
             (C::ElapsedCount, V::I(self.elapsed.count() as i64)),
-        ];
-        push_hists(&mut row, &[C::ElapsedHist], &blobs);
-        out.push(&row);
+        ]);
+        if has_elapsed {
+            row.push(C::ElapsedHist, V::Bin(elapsed_buf.as_slice()));
+        }
+        out.push(row.as_slice());
     }
 }
 

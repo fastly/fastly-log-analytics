@@ -2,28 +2,28 @@
 
 use super::accumulators::{
     asset_type, contains_ci, lat, leg, min_opt, rank, sketch_ids, starts_with_ci, top_untimed,
-    top_urls, ttfb_us, AnyNum, Asset, AssetUrl, Dim, DimKey, FieldAgg, FieldCol, FilterSlices,
-    FilteredAgg, FilteredNetAgg, FilteredNetSeriesAgg, InsAsnAgg, InsAsnHealthAgg, InsIpAgg,
-    InsIpHistAgg, InsIpRsaAgg, InsIpWinAgg, InsLatAgg, InsSketchAgg, InsUrlAgg, InsUrlPcrAgg,
-    IpTable, Key, MapCell, Minute, Net, Num, Origin, OriginRow, OriginSeries, Overview, Pivot,
-    Quality, Rows, Series, Session, ShieldRouteAgg, Slices, Tally, Transport, UrlAgg, ValueAgg,
-    NO_IP, NO_SLICE,
+    top_urls, ttfb_us, AnyNum, Asset, AssetUrl, BudgetedHist, Dim, DimKey, FieldAgg, FieldCol,
+    FilterSlices, FilteredAgg, FilteredNetAgg, FilteredNetSeriesAgg, InsAsnAgg, InsAsnHealthAgg,
+    InsIpAgg, InsIpHistAgg, InsIpRsaAgg, InsIpWinAgg, InsLatAgg, InsSketchAgg, InsUrlAgg,
+    InsUrlPcrAgg, IpTable, Key, MapCell, Minute, Net, Num, Origin, OriginRow, OriginSeries,
+    Overview, Pivot, Quality, Rows, Series, Session, ShieldRouteAgg, Slices, Tally, Transport,
+    UrlAgg, ValueAgg, NO_IP, NO_SLICE,
 };
 use super::schema::{
     fields, filtered_net_cap, filtered_net_series_cap, filtered_rollup_cap, filtered_value_cap,
-    ip_sketch_fields, opt_s, push_hists, schema, value_keep, Out, OutSink, ASSET_RULE_VERSION,
-    ASSET_STATUS_K, ASSET_URL_K, C, CONTENT_TYPE_ROLLUP_IDX, DAY_MS, DIMS, DIM_HISTS, DIM_K,
-    FILTERED_NET_GROUP_FIELDS, FILTERED_NET_SERIES_FIELDS, FILTERED_NET_STATUS_K,
-    FILTERED_ROLLUP_FIELDS, FILTERED_VALUE_FIELDS, FILTERED_VALUE_METRICS, HEADER_IP_K, HIST_COLS,
-    INS_ASN_K, INS_IP_K, INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, METRO_CITY, MINUTE_MS, PIVOT_FIELDS,
-    REF_STEM, SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_JOIN,
-    SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K, SLOW_URL_RESERVE, SOURCE_CAPTURE_PROOF,
-    SUMMARY_VERSION, TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS, WINDOW_SUMMARY_RG_ROWS,
+    ip_sketch_fields, opt_s, push_hist_bufs, push_hist_slices, schema, value_keep, Out, OutSink,
+    RowBuf, ASSET_RULE_VERSION, ASSET_STATUS_K, ASSET_URL_K, C, CONTENT_TYPE_ROLLUP_IDX, DAY_MS,
+    DIMS, DIM_HISTS, DIM_K, FILTERED_NET_GROUP_FIELDS, FILTERED_NET_SERIES_FIELDS,
+    FILTERED_NET_STATUS_K, FILTERED_ROLLUP_FIELDS, FILTERED_VALUE_FIELDS, FILTERED_VALUE_METRICS,
+    HEADER_IP_K, HIST_COLS, INS_ASN_K, INS_IP_K, INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, METRO_CITY,
+    MINUTE_MS, PIVOT_FIELDS, REF_STEM, SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS,
+    SESSION_K, SHIELD_JOIN, SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K, SLOW_URL_RESERVE,
+    SOURCE_CAPTURE_PROOF, SUMMARY_VERSION, TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS,
+    WINDOW_SUMMARY_RG_ROWS,
 };
 use crate::ingest::arrow::{cell, col};
 use crate::ingest::cache_state::{self, CacheState, Outcome};
 use crate::ingest::convert::{self, FastMap};
-use crate::ingest::hist::Hist;
 use crate::ingest::hll::{entry as hll_entry, hash as hll_hash, Hll, HllBuilder};
 use crate::ingest::request_plan;
 use arrow_array::{Array, RecordBatch, StringArray};
@@ -1167,7 +1167,7 @@ fn top_urls_i64(
             let e_max = if u.elapsed.is_empty() {
                 0
             } else {
-                u.elapsed.max
+                u.elapsed.max()
             };
             let e_cnt = u.elapsed.count();
             let e_avg = if e_cnt == 0 {
@@ -1175,7 +1175,7 @@ fn top_urls_i64(
             } else {
                 (u.elapsed_sum / e_cnt as f64) as i64
             };
-            let t_max = if u.lat.is_empty() { 0 } else { u.lat.max };
+            let t_max = if u.lat.is_empty() { 0 } else { u.lat.max() };
             (u.requests, e_max, e_avg, t_max)
         })
         .collect();
@@ -1320,9 +1320,20 @@ fn emit_fixed_bins<const N: usize>(
     }
 }
 
-fn series_row<'b>(out: &mut Out, bucket: i64, field: &str, value: &str, s: &Series<'b>) {
-    let blobs = s.hists.each_ref().map(Hist::to_bytes);
-    let mut row = vec![
+fn series_row<'b>(
+    out: &mut Out,
+    bucket: i64,
+    field: &str,
+    value: &str,
+    s: &Series<'b>,
+    hist_bufs: &mut [Vec<u8>; 5],
+) {
+    for (h, buf) in s.hists.iter().zip(hist_bufs.iter_mut()) {
+        buf.clear();
+        h.encode_into(buf);
+    }
+    let mut row: RowBuf<'_, 20> = RowBuf::new();
+    row.extend_from_slice(&[
         (C::Bundle, V::S("series5")),
         (C::Bucket, V::I(bucket)),
         (C::FieldName, V::S(field)),
@@ -1336,9 +1347,9 @@ fn series_row<'b>(out: &mut Out, bucket: i64, field: &str, value: &str, s: &Seri
         (C::PlossSum, V::F(s.ploss.0)),
         (C::PlossCount, V::I(s.ploss.1)),
         (C::Label, opt_s(s.label)),
-    ];
-    push_hists(&mut row, &HIST_COLS, &blobs);
-    out.push(&row);
+    ]);
+    push_hist_bufs(&mut row, &HIST_COLS, hist_bufs.as_slice());
+    out.push(row.as_slice());
 }
 
 /// `(sample_key, timestamp, batch, row)` of a `sample` row.
@@ -2571,6 +2582,8 @@ fn write_v3<'a>(
             .collect();
     }
 
+    let mut hist_bufs: [Vec<u8>; 5] = Default::default();
+    let dim_cols = DIM_HISTS.map(|h| HIST_COLS[h]);
     for (k, dim) in DIMS.iter().enumerate() {
         let mut values: Vec<(DimKey<'a>, Dim<'a>)> = std::mem::take(&mut dims[k].entries);
         drop(std::mem::take(&mut dims[k].index));
@@ -2611,8 +2624,12 @@ fn write_v3<'a>(
         };
         push_total(out, bucket, "dims", dim, total, truncated);
         for (value, d) in &kept {
-            let blobs = d.hists.each_ref().map(Hist::to_bytes);
-            let mut row = vec![
+            for (h, buf) in d.hists.iter().zip(&mut hist_bufs) {
+                buf.clear();
+                h.encode_into(buf);
+            }
+            let mut row: RowBuf<'_, 36> = RowBuf::new();
+            row.extend_from_slice(&[
                 (C::Bundle, V::S("dims")),
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(dim)),
@@ -2638,17 +2655,16 @@ fn write_v3<'a>(
                 (C::RttvarCount, V::I(d.rttvar.1)),
                 (C::RetransCount, V::I(d.retrans)),
                 (C::Label, opt_s(d.label)),
-            ];
+            ]);
             if let Some((la, lo, n)) = d.geo {
-                row.extend([
+                row.extend_from_slice(&[
                     (C::LatSum, V::F(la)),
                     (C::LonSum, V::F(lo)),
                     (C::GeoCount, V::I(n)),
                 ]);
             }
-            let cols = DIM_HISTS.map(|h| HIST_COLS[h]);
-            push_hists(&mut row, &cols, &blobs);
-            out.push(&row);
+            push_hist_bufs(&mut row, &dim_cols, &hist_bufs[..4]);
+            out.push(row.as_slice());
         }
     }
     drop(dims);
@@ -2674,20 +2690,20 @@ fn write_v3<'a>(
     let total: i64 = overall.values().map(|s| s.requests).sum();
     push_total(out, bucket, "series5", "overall", total, false);
     for (step, s) in &overall {
-        series_row(out, *step, "overall", "", s);
+        series_row(out, *step, "overall", "", s, &mut hist_bufs);
     }
     drop(overall);
     let (proto, total, truncated) = top_timed(by_proto, |s| s.requests, DIM_K);
     push_total(out, bucket, "series5", "proto", total, truncated);
     for (step, value, s) in &proto {
-        series_row(out, *step, "proto", value, s);
+        series_row(out, *step, "proto", value, s, &mut hist_bufs);
     }
     drop(proto);
     let (labels, asn, total, truncated) =
         top_timed_deferred(by_asn, |s| s.requests, SERIES_ASN_K, |a| a.to_string());
     push_total(out, bucket, "series5", "asn", total, truncated);
     for (rank_idx, step, s) in &asn {
-        series_row(out, *step, "asn", &labels[*rank_idx], s);
+        series_row(out, *step, "asn", &labels[*rank_idx], s, &mut hist_bufs);
     }
     drop(asn);
     let mut map_cells: CityCellRows<'_> = Vec::with_capacity(city_cells.len());
@@ -2707,7 +2723,7 @@ fn write_v3<'a>(
         );
         push_total(out, bucket, "series5", field, total, truncated);
         for (rank_idx, step, cell) in &cities {
-            cell.push(out, *step, field, &labels[*rank_idx]);
+            cell.push(out, *step, field, &labels[*rank_idx], &mut hist_bufs[0]);
         }
     }
     // Accumulated per minute; the five-minute rows merge them.
@@ -2764,8 +2780,12 @@ fn write_v3<'a>(
                 if s.requests == 0 {
                     continue;
                 }
-                let blobs = [&s.lat, &s.ottlb].map(Hist::to_bytes);
-                let mut row = vec![
+                for (h, buf) in [&s.lat, &s.ottlb].into_iter().zip(&mut hist_bufs) {
+                    buf.clear();
+                    h.encode_into(buf);
+                }
+                let mut row: RowBuf<'_, 12> = RowBuf::new();
+                row.extend_from_slice(&[
                     (C::Bundle, V::S(name)),
                     (C::Bucket, V::I(*step)),
                     (C::FieldName, V::S("origin")),
@@ -2773,9 +2793,9 @@ fn write_v3<'a>(
                     (C::Requests, V::I(s.requests)),
                     (C::CacheStateV2Requests, V::I(s.requests)),
                     (C::MissRequests, V::I(s.miss)),
-                ];
-                push_hists(&mut row, &[C::TtfbHist, C::OttlbHist], &blobs);
-                out.push(&row);
+                ]);
+                push_hist_bufs(&mut row, &[C::TtfbHist, C::OttlbHist], &hist_bufs[..2]);
+                out.push(row.as_slice());
             }
         }
     }
@@ -2905,11 +2925,11 @@ fn write_v3<'a>(
         transport.requests,
         false,
     );
-    transport.push(out, bucket, "overall", "");
+    transport.push(out, bucket, "overall", "", &mut hist_bufs[0]);
     let (kept, total, truncated) = top_untimed(by_transport, |t| t.requests, DIM_K);
     push_total(out, bucket, "transport", "proto", total, truncated);
     for (value, t) in &kept {
-        t.push(out, bucket, "proto", value);
+        t.push(out, bucket, "proto", value, &mut hist_bufs[0]);
     }
     drop(kept);
 
@@ -2923,12 +2943,13 @@ fn write_v3<'a>(
     );
     for (idx, connection) in CONNECTION_ORDER {
         if let Some(values) = &by_connection[idx] {
-            values.push(out, bucket, "connection", connection);
+            values.push(out, bucket, "connection", connection, &mut hist_bufs[0]);
         }
     }
 
+    let mut origin_bufs: [Vec<u8>; 4] = Default::default();
     push_total(out, bucket, "origin", "overall", origin_all.requests, false);
-    origin_all.push(out, bucket, "overall", "", true);
+    origin_all.push(out, bucket, "overall", "", true, &mut origin_bufs);
     let origin_total: i64 = origin_legs.iter().flatten().map(|o| o.requests).sum();
     let mut origin_kept: Vec<(&'static str, &Origin)> = ORIGIN_LEGS
         .iter()
@@ -2942,24 +2963,25 @@ fn write_v3<'a>(
     );
     push_total(out, bucket, "origin", "edge", origin_total, false);
     for (value, o) in origin_kept {
-        o.push(out, bucket, "edge", value, false);
+        o.push(out, bucket, "edge", value, false, &mut origin_bufs);
     }
     let (kept, total, truncated) = top_untimed(origin_pops, |o| o.requests, DIM_K);
     push_total(out, bucket, "origin", "pop", total, truncated);
     for (value, o) in &kept {
-        o.push(out, bucket, "pop", value, false);
+        o.push(out, bucket, "pop", value, false, &mut origin_bufs);
     }
 
+    let mut url_bufs: [Vec<u8>; 2] = Default::default();
     let (kept_urls, url_total, url_truncated) = top_urls(by_url, URL_K, 5);
     push_total(out, bucket, "urls", "url", url_total, url_truncated);
     for (value, u) in &kept_urls {
-        u.push(out, bucket, "url", value);
+        u.push(out, bucket, "url", value, &mut url_bufs);
     }
     if by_raw_asn.is_empty() {
         let (kept_asns, asn_total, asn_truncated) = top_urls_i64(by_raw_asn_i, DIM_K, 10);
         push_total(out, bucket, "urls", "asn", asn_total, asn_truncated);
         for (value, u) in &kept_asns {
-            u.push(out, bucket, "asn", value);
+            u.push(out, bucket, "asn", value, &mut url_bufs);
         }
     } else {
         let mut by_raw_asn_str: FastMap<Cow<'a, str>, UrlAgg> = FastMap::with_capacity_and_hasher(
@@ -2987,7 +3009,7 @@ fn write_v3<'a>(
         let (kept_asns, asn_total, asn_truncated) = top_urls(by_raw_asn_str, DIM_K, 10);
         push_total(out, bucket, "urls", "asn", asn_total, asn_truncated);
         for (value, u) in &kept_asns {
-            u.push(out, bucket, "asn", value);
+            u.push(out, bucket, "asn", value, &mut url_bufs);
         }
     }
     let ttl_total: i64 = ttl_buckets.iter().sum();
@@ -3043,6 +3065,7 @@ fn ttl_bucket_idx(ttl: f64) -> usize {
 }
 
 fn write_filtered_rollups(filtered_state: &FilteredState<'_>, bucket: i64, out: &mut Out) {
+    let mut hist_bufs: [Vec<u8>; 5] = Default::default();
     for (k, &field) in FILTERED_ROLLUP_FIELDS.iter().enumerate() {
         let map = &filtered_state.entries[k];
         let mut total: i64 = map.values().map(|e| e.agg.requests).sum();
@@ -3082,7 +3105,7 @@ fn write_filtered_rollups(filtered_state: &FilteredState<'_>, bucket: i64, out: 
         );
         push_total(out, bucket, "filtered_rollups", field, total, truncated);
         for (value, agg) in &ranked_items {
-            agg.push(out, bucket, field, value);
+            agg.push(out, bucket, field, value, &mut hist_bufs);
         }
     }
 }
@@ -3215,6 +3238,7 @@ fn emit_filtered_net_field<'a, K>(
     items: impl IntoIterator<Item = (K, FilteredNetAgg<'a>)>,
     overflow: bool,
     overflow_reqs: i64,
+    hist_bufs: &mut [Vec<u8>; 2],
     format_key: impl Fn(&K) -> String,
 ) {
     let (kept, total, truncated) =
@@ -3228,7 +3252,7 @@ fn emit_filtered_net_field<'a, K>(
         truncated || overflow,
     );
     for (value, agg) in &kept {
-        agg.push(out, bucket, field, value);
+        agg.push(out, bucket, field, value, hist_bufs);
     }
 }
 
@@ -3240,6 +3264,7 @@ fn emit_filtered_net_series_field<'a, K: Copy + Eq + std::hash::Hash>(
     items: impl IntoIterator<Item = ((i64, K), FilteredNetSeriesAgg<'a>)>,
     overflow: bool,
     overflow_reqs: i64,
+    rtt_buf: &mut Vec<u8>,
     format_key: impl Fn(&K) -> String,
 ) {
     let (labels, kept, total, truncated) = top_timed_deferred(
@@ -3257,7 +3282,7 @@ fn emit_filtered_net_series_field<'a, K: Copy + Eq + std::hash::Hash>(
         truncated || overflow,
     );
     for (rank_idx, step, agg) in &kept {
-        agg.push(out, *step, field, &labels[*rank_idx]);
+        agg.push(out, *step, field, &labels[*rank_idx], rtt_buf);
     }
 }
 
@@ -3318,6 +3343,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
             s_metro_city.push((k, m));
         }
     }
+    let mut hist_bufs: [Vec<u8>; 2] = Default::default();
     let s = |sid: u8| statuses[sid as usize].as_str();
     let pair =
         |sid: u8, dim: &str| serde_json::to_string(&(s(sid), dim)).expect("strings serialize");
@@ -3328,6 +3354,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         country,
         net_overflow[0],
         net_overflow_reqs[0],
+        &mut hist_bufs,
         |&(sid, v)| pair(sid, v),
     );
     emit_filtered_net_field(
@@ -3337,6 +3364,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         asn,
         net_overflow[1],
         net_overflow_reqs[1],
+        &mut hist_bufs,
         |&(sid, v)| pair(sid, &v.to_string()),
     );
     emit_filtered_net_field(
@@ -3346,6 +3374,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         pop,
         net_overflow[2],
         net_overflow_reqs[2],
+        &mut hist_bufs,
         |(sid, v)| pair(*sid, v.as_ref()),
     );
     emit_filtered_net_field(
@@ -3355,6 +3384,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         proto,
         net_overflow[3],
         net_overflow_reqs[3],
+        &mut hist_bufs,
         |&(sid, v)| pair(sid, v),
     );
     emit_filtered_net_field(
@@ -3364,6 +3394,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         q_overall,
         net_overflow[4],
         net_overflow_reqs[4],
+        &mut hist_bufs,
         |&sid| pair(sid, ""),
     );
     emit_filtered_net_field(
@@ -3373,6 +3404,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         q_region,
         net_overflow[5],
         net_overflow_reqs[5],
+        &mut hist_bufs,
         |&(sid, c, r)| serde_json::to_string(&(s(sid), c, r)).expect("strings serialize"),
     );
     emit_filtered_net_field(
@@ -3382,6 +3414,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         q_asn,
         net_overflow[6],
         net_overflow_reqs[6],
+        &mut hist_bufs,
         |&(sid, v)| pair(sid, &v.to_string()),
     );
     emit_filtered_net_field(
@@ -3391,6 +3424,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         t_overall,
         net_overflow[7],
         net_overflow_reqs[7],
+        &mut hist_bufs,
         |&sid| pair(sid, ""),
     );
     emit_filtered_net_field(
@@ -3400,6 +3434,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         t_proto,
         net_overflow[8],
         net_overflow_reqs[8],
+        &mut hist_bufs,
         |&(sid, v)| pair(sid, v),
     );
     emit_filtered_net_field(
@@ -3409,6 +3444,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         t_connection,
         net_overflow[9],
         net_overflow_reqs[9],
+        &mut hist_bufs,
         |&(sid, v)| pair(sid, v),
     );
     emit_filtered_net_series_field(
@@ -3418,6 +3454,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         s_overall,
         series_overflow[0],
         series_overflow_reqs[0],
+        &mut hist_bufs[0],
         |&sid| pair(sid, ""),
     );
     emit_filtered_net_series_field(
@@ -3427,6 +3464,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         s_asn,
         series_overflow[1],
         series_overflow_reqs[1],
+        &mut hist_bufs[0],
         |&(sid, v)| pair(sid, &v.to_string()),
     );
     emit_filtered_net_series_field(
@@ -3436,6 +3474,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         s_city_all,
         series_overflow[2],
         series_overflow_reqs[2],
+        &mut hist_bufs[0],
         |&(sid, c, city)| serde_json::to_string(&(s(sid), c, city)).expect("strings serialize"),
     );
     emit_filtered_net_series_field(
@@ -3445,6 +3484,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         s_metro_city,
         series_overflow[3],
         series_overflow_reqs[3],
+        &mut hist_bufs[0],
         |&(sid, c, city)| serde_json::to_string(&(s(sid), c, city)).expect("strings serialize"),
     );
 }
@@ -3541,23 +3581,24 @@ fn write_asset_urls(rows: &[Rows], bucket: i64, out: &mut Out) {
             } else {
                 a.low_requests
             };
-            let mut row = vec![
+            let mut row: RowBuf<'_, 10> = RowBuf::new();
+            row.extend_from_slice(&[
                 (C::Bundle, V::S("asset_urls")),
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(field)),
                 (C::Value, V::S(&key)),
                 (C::Requests, V::I(requests)),
                 (C::CacheStateV2Requests, V::I(requests)),
-            ];
+            ]);
             if field == "large" {
-                row.extend([
+                row.extend_from_slice(&[
                     (C::RespBytesSum, V::I(a.large_bytes)),
                     (C::StatusMin, a.large_status.map_or(V::Null, V::I)),
                 ]);
             } else {
-                row.push((C::TtlSum, V::F(a.low_ttl)));
+                row.push(C::TtlSum, V::F(a.low_ttl));
             }
-            out.push(&row);
+            out.push(row.as_slice());
         }
     }
 }
@@ -4490,7 +4531,8 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
     for (value, x) in ranked_win {
         let auth_blob = x.auth_paths.map(HllBuilder::to_bytes);
         let nf_blob = x.not_found_paths.map(HllBuilder::to_bytes);
-        let mut row = vec![
+        let mut row: RowBuf<'_, 12> = RowBuf::new();
+        row.extend_from_slice(&[
             (C::Bundle, V::S("ins_ip")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("ip_win")),
@@ -4500,14 +4542,14 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
             (C::Count, V::I(x.c404)),
             (C::AuthAttempts, V::I(x.auth_attempts)),
             (C::IpTotalReqs, V::I(x.total_reqs)),
-        ];
+        ]);
         if let Some(b) = auth_blob.as_deref() {
-            row.push((C::AuthPathSketch, V::Bin(b)));
+            row.push(C::AuthPathSketch, V::Bin(b));
         }
         if let Some(b) = nf_blob.as_deref() {
-            row.push((C::NotFoundPathSketch, V::Bin(b)));
+            row.push(C::NotFoundPathSketch, V::Bin(b));
         }
-        out.push(&row);
+        out.push(row.as_slice());
     }
 
     let stale_map: FastMap<Cow<str>, InsSketchAgg> = stale_browsers
@@ -4535,46 +4577,50 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
         for (value, x) in kept {
             let blob_a = x.sketch_a.map(HllBuilder::to_bytes);
             let blob_b = x.sketch_b.map(HllBuilder::to_bytes);
-            let mut row = vec![
+            let mut row: RowBuf<'_, 8> = RowBuf::new();
+            row.extend_from_slice(&[
                 (C::Bundle, V::S("ins_ip")),
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(field)),
                 (C::Value, V::S(&value)),
                 (C::Requests, V::I(x.requests)),
-            ];
+            ]);
             if let Some(b) = blob_a.as_deref() {
-                row.push((C::AuthPathSketch, V::Bin(b)));
+                row.push(C::AuthPathSketch, V::Bin(b));
             }
             if let Some(b) = blob_b.as_deref() {
-                row.push((C::NotFoundPathSketch, V::Bin(b)));
+                row.push(C::NotFoundPathSketch, V::Bin(b));
             }
-            out.push(&row);
+            out.push(row.as_slice());
         }
     }
 
+    let mut hist_buf = Vec::new();
     for (field, map) in [("ip_ls", ip_ls), ("ip_ca", ip_ca)] {
         let (kept, total, truncated) = top_untimed(map, |x| x.requests, INS_IP_K);
         push_total(out, bucket, "ins_ip", field, total, truncated);
         for (value, x) in kept {
             let blob = x.sketch.map(HllBuilder::to_bytes);
-            let h_blob = x.hist.to_bytes();
-            let mut row = vec![
+            hist_buf.clear();
+            let has_hist = x.hist.encode_into(&mut hist_buf);
+            let mut row: RowBuf<'_, 10> = RowBuf::new();
+            row.extend_from_slice(&[
                 (C::Bundle, V::S("ins_ip")),
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(field)),
                 (C::Value, V::S(&value)),
                 (C::Requests, V::I(x.requests)),
-            ];
+            ]);
             if field == "ip_ca" {
-                row.push((C::ElapsedSum, V::F(x.sum)));
+                row.push(C::ElapsedSum, V::F(x.sum));
             }
             if let Some(b) = blob.as_deref() {
-                row.push((C::AuthPathSketch, V::Bin(b)));
+                row.push(C::AuthPathSketch, V::Bin(b));
             }
-            if let Some(h) = h_blob.as_deref() {
-                row.push((C::ElapsedHist, V::Bin(h)));
+            if has_hist {
+                row.push(C::ElapsedHist, V::Bin(hist_buf.as_slice()));
             }
-            out.push(&row);
+            out.push(row.as_slice());
         }
     }
 
@@ -4718,6 +4764,7 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
         }
     }
 
+    let mut elapsed_buf = Vec::new();
     let (kept_cities, total, truncated) = top_rendered_items(
         cities,
         |x| x.requests,
@@ -4726,19 +4773,19 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
     );
     push_total(out, bucket, "ins_lat", "city", total, truncated);
     for (value, x) in &kept_cities {
-        x.push(out, bucket, "city", value);
+        x.push(out, bucket, "city", value, &mut elapsed_buf);
     }
 
     let (kept_pops, total, truncated) = top_untimed(pops, |x| x.requests, DIM_K);
     push_total(out, bucket, "ins_lat", "pop", total, truncated);
     for (value, x) in &kept_pops {
-        x.push(out, bucket, "pop", value);
+        x.push(out, bucket, "pop", value, &mut elapsed_buf);
     }
 
     let (kept_regions, total, truncated) = top_untimed(server_regions, |x| x.requests, DIM_K);
     push_total(out, bucket, "ins_lat", "server_region", total, truncated);
     for (value, x) in &kept_regions {
-        x.push(out, bucket, "server_region", value);
+        x.push(out, bucket, "server_region", value, &mut elapsed_buf);
     }
 
     let mut ottfb_map: FastMap<Cow<str>, InsLatAgg> = FastMap::default();
@@ -4748,7 +4795,7 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
     let (kept_ottfb, total, truncated) = top_untimed(ottfb_map, |x| x.requests, DIM_K);
     push_total(out, bucket, "ins_lat", "ottfb", total, truncated);
     for (value, x) in &kept_ottfb {
-        x.push(out, bucket, "ottfb", value);
+        x.push(out, bucket, "ottfb", value, &mut elapsed_buf);
     }
 
     let mut timeout_map: FastMap<Cow<str>, InsLatAgg> = FastMap::default();
@@ -4761,14 +4808,14 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
     let (kept_ts, total, truncated) = top_untimed(timeout_map, |x| x.requests, DIM_K);
     push_total(out, bucket, "ins_lat", "timeout_split", total, truncated);
     for (value, x) in &kept_ts {
-        x.push(out, bucket, "timeout_split", value);
+        x.push(out, bucket, "timeout_split", value, &mut elapsed_buf);
     }
 
     let (kept_metros, total, truncated) =
         top_rendered_items(metro_dr, |x| x.requests, DIM_K, |m| m.to_string());
     push_total(out, bucket, "ins_lat", "metro_dr", total, truncated);
     for (value, x) in &kept_metros {
-        x.push(out, bucket, "metro_dr", value);
+        x.push(out, bucket, "metro_dr", value, &mut elapsed_buf);
     }
 
     let (kept_asn_metro, total, truncated) = top_rendered_items(
@@ -4779,7 +4826,7 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
     );
     push_total(out, bucket, "ins_lat", "asn_metro", total, truncated);
     for (value, x) in &kept_asn_metro {
-        x.push(out, bucket, "asn_metro", value);
+        x.push(out, bucket, "asn_metro", value, &mut elapsed_buf);
     }
 
     let (kept_asns, total, truncated) = top_untimed(asns, |x| x.requests, INS_ASN_K);
@@ -4922,18 +4969,23 @@ fn write_shield_routes(rows: &[Rows], bucket: i64, out: &mut Out) {
         .collect();
     let (kept, total, truncated) = top_untimed(routes, |x| x.requests, SHIELD_ROUTE_K);
     push_total(out, bucket, "shield_routes", "route", total, truncated);
+    let mut overhead_buf = Vec::new();
     for (value, x) in &kept {
-        let mut row = vec![
+        overhead_buf.clear();
+        let has_overhead = x.overhead.encode_into(&mut overhead_buf);
+        let mut row: RowBuf<'_, 8> = RowBuf::new();
+        row.extend_from_slice(&[
             (C::Bundle, V::S("shield_routes")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("route")),
             (C::Value, V::S(value)),
             (C::Requests, V::I(x.requests)),
             (C::Errors, V::I(x.errors)),
-        ];
-        let blobs = [&x.overhead].map(Hist::to_bytes);
-        push_hists(&mut row, &[C::OverheadHist], &blobs);
-        out.push(&row);
+        ]);
+        if has_overhead {
+            row.push(C::OverheadHist, V::Bin(overhead_buf.as_slice()));
+        }
+        out.push(row.as_slice());
     }
 }
 
@@ -4949,7 +5001,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         .iter()
         .filter_map(|b| Rows::new(b, &mut ip_table))
         .collect();
-    let ip_entries = ip_table.into_entries();
+    let (ip_entries, ip_strs) = ip_table.into_entries_and_strs();
     let common_fields = insight_source_coverage_common(&rows);
     let shield_fields = common_fields
         .as_ref()
@@ -4990,7 +5042,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     let mut out = Out::with_sink(OutSink::new(pq_writer, WINDOW_SUMMARY_RG_ROWS, sink_legs));
 
     let mut ov = Overview::default();
-    let mut ov_hists: [Hist; 5] = Default::default();
+    let mut ov_hists: [BudgetedHist; 5] = Default::default();
     let mut minutes: BTreeMap<i64, Minute> = BTreeMap::new();
     let mut slices = FilterSlices::new(&rows);
     let pivots = &mut slices.pivots;
@@ -5097,7 +5149,8 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     let ip_distinct = ip_entries.len() as u64;
     let ip_hll = Hll::from_entries(ip_entries.clone());
     let ip_blob = ip_hll.to_bytes();
-    let mut row = vec![
+    let mut row: RowBuf<'_, 40> = RowBuf::new();
+    row.extend_from_slice(&[
         (C::Bundle, V::S("overview")),
         (C::Bucket, V::I(bucket)),
         (C::Requests, V::I(ov.requests)),
@@ -5130,10 +5183,11 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         (C::IpSketch, V::Bin(&ip_blob)),
         (C::IpCountObserved, V::I(ip_distinct as i64)),
         (C::SampleCapped, V::B(ip_distinct >= IP_SAMPLE_CAP)),
-    ];
-    let blobs = ov_hists.each_ref().map(Hist::to_bytes);
-    push_hists(&mut row, &HIST_COLS, &blobs);
-    out.push(&row);
+    ]);
+    let blobs = ov_hists.each_ref().map(BudgetedHist::to_bytes);
+    push_hist_slices(&mut row, &HIST_COLS, &blobs);
+    out.push(row.as_slice());
+    drop(ov_hists);
     for (minute, m) in &minutes {
         m.push(&mut out, "time_series", *minute, None);
     }
@@ -5174,78 +5228,58 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     extra.sort_unstable();
     let has_pivots = pivots.iter().any(|p| !p.values.is_empty());
     let ip_sketch = ip_sketch_fields();
-    #[allow(clippy::too_many_arguments)]
-    fn emit_field(
+    fn emit_slice_ranked(
         out: &mut Out,
-        pivots: &[Pivot<'_>],
-        has_pivots: bool,
+        bucket: i64,
+        pivot_field: &str,
+        pivot_value: &str,
+        field: &str,
+        mut ranked: Vec<(Cow<'_, str>, i64)>,
+    ) {
+        let total: i64 = ranked.iter().map(|(_, n)| n).sum();
+        if total == 0 {
+            return;
+        }
+        let truncated = ranked.len() > TOP_K;
+        rank(
+            &mut ranked,
+            |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
+            TOP_K,
+        );
+        out.push(&[
+            (C::Bundle, V::S("slice_totals")),
+            (C::Bucket, V::I(bucket)),
+            (C::Pivot, V::S(pivot_field)),
+            (C::PivotValue, V::S(pivot_value)),
+            (C::FieldName, V::S(field)),
+            (C::Count, V::I(total)),
+            (C::Truncated, V::B(truncated)),
+        ]);
+        for (v, n) in &ranked {
+            out.push(&[
+                (C::Bundle, V::S("slice_fields")),
+                (C::Bucket, V::I(bucket)),
+                (C::Pivot, V::S(pivot_field)),
+                (C::PivotValue, V::S(pivot_value)),
+                (C::FieldName, V::S(field)),
+                (C::Value, V::S(v)),
+                (C::Count, V::I(*n)),
+            ]);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_ranked_field(
+        out: &mut Out,
         bucket: i64,
         field: &str,
         sketched: bool,
         ip_entries: &[u32],
-        entries: &mut Vec<(Key<'_>, FieldAgg)>,
+        total: i64,
+        truncated: bool,
+        mut ranked: Vec<(Cow<'_, str>, FieldAgg)>,
         hll_buf: &mut Vec<u8>,
     ) {
-        if has_pivots {
-            let mut sliced: Vec<Vec<Vec<(Key, i64)>>> = pivots
-                .iter()
-                .map(|p| vec![Vec::new(); p.values.len()])
-                .collect();
-            for (key, agg) in entries.iter_mut() {
-                for (id, n) in agg.slices.drain(..) {
-                    sliced[(id >> 16) as usize][(id & 0xffff) as usize].push((*key, n));
-                }
-            }
-            for (p, sliced) in pivots.iter().zip(sliced) {
-                for (value, counts) in p.values.iter().zip(sliced) {
-                    let total: i64 = counts.iter().map(|(_, n)| n).sum();
-                    if total == 0 {
-                        continue;
-                    }
-                    let truncated = counts.len() > TOP_K;
-                    let mut ranked: Vec<(Cow<str>, i64)> =
-                        counts.into_iter().map(|(k, n)| (k.render(), n)).collect();
-                    rank(
-                        &mut ranked,
-                        |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
-                        TOP_K,
-                    );
-                    out.push(&[
-                        (C::Bundle, V::S("slice_totals")),
-                        (C::Bucket, V::I(bucket)),
-                        (C::Pivot, V::S(p.field)),
-                        (C::PivotValue, V::S(value)),
-                        (C::FieldName, V::S(field)),
-                        (C::Count, V::I(total)),
-                        (C::Truncated, V::B(truncated)),
-                    ]);
-                    for (v, n) in &ranked {
-                        out.push(&[
-                            (C::Bundle, V::S("slice_fields")),
-                            (C::Bucket, V::I(bucket)),
-                            (C::Pivot, V::S(p.field)),
-                            (C::PivotValue, V::S(value)),
-                            (C::FieldName, V::S(field)),
-                            (C::Value, V::S(v)),
-                            (C::Count, V::I(*n)),
-                        ]);
-                    }
-                }
-            }
-        }
-        let total: i64 = entries.iter().map(|(_, a)| a.count).sum();
-        let truncated = entries.len() > TOP_K;
-        let mut ranked: Vec<(Cow<'_, str>, FieldAgg)> = if entries.len() <= TOP_K {
-            entries.drain(..).map(|(k, v)| (k.render(), v)).collect()
-        } else {
-            let mut counts: Vec<i64> = entries.iter().map(|(_, a)| a.count).collect();
-            let (_, &mut cutoff, _) = counts.select_nth_unstable_by(TOP_K - 1, |a, b| b.cmp(a));
-            entries
-                .drain(..)
-                .filter(|(_, a)| a.count >= cutoff)
-                .map(|(k, v)| (k.render(), v))
-                .collect()
-        };
         rank(
             &mut ranked,
             |a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)),
@@ -5299,6 +5333,125 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 (C::SampleCapped, V::B(observed >= IP_SAMPLE_CAP)),
             ]);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_ip_field<'a>(
+        out: &mut Out,
+        pivots: &[Pivot<'_>],
+        has_pivots: bool,
+        bucket: i64,
+        field: &str,
+        sketched: bool,
+        ip_entries: &[u32],
+        ip_strs: &[&'a str],
+        ip_aggs: &mut [FieldAgg],
+        hll_buf: &mut Vec<u8>,
+    ) {
+        if has_pivots {
+            type SliceCounts<'b> = Vec<(Cow<'b, str>, i64)>;
+            let mut sliced: Vec<Vec<SliceCounts<'a>>> = pivots
+                .iter()
+                .map(|p| vec![Vec::new(); p.values.len()])
+                .collect();
+            for (id, agg) in ip_aggs.iter_mut().enumerate() {
+                if agg.count == 0 {
+                    continue;
+                }
+                let s = ip_strs[id];
+                for (slice_key, n) in agg.slices.drain(..) {
+                    sliced[(slice_key >> 16) as usize][(slice_key & 0xffff) as usize]
+                        .push((Cow::Borrowed(s), n));
+                }
+            }
+            for (p, sliced) in pivots.iter().zip(sliced) {
+                for (value, counts) in p.values.iter().zip(sliced) {
+                    emit_slice_ranked(out, bucket, p.field, value, field, counts);
+                }
+            }
+        }
+        let mut total = 0i64;
+        let mut present = 0usize;
+        for agg in ip_aggs.iter() {
+            if agg.count > 0 {
+                total += agg.count;
+                present += 1;
+            }
+        }
+        let truncated = present > TOP_K;
+        let ranked: Vec<(Cow<'a, str>, FieldAgg)> = if present <= TOP_K {
+            ip_aggs
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(id, agg)| {
+                    (agg.count > 0).then(|| (Cow::Borrowed(ip_strs[id]), std::mem::take(agg)))
+                })
+                .collect()
+        } else {
+            let mut counts: Vec<i64> = ip_aggs
+                .iter()
+                .filter_map(|a| (a.count > 0).then_some(a.count))
+                .collect();
+            let (_, &mut cutoff, _) = counts.select_nth_unstable_by(TOP_K - 1, |a, b| b.cmp(a));
+            ip_aggs
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(id, agg)| {
+                    (agg.count >= cutoff).then(|| (Cow::Borrowed(ip_strs[id]), std::mem::take(agg)))
+                })
+                .collect()
+        };
+        emit_ranked_field(
+            out, bucket, field, sketched, ip_entries, total, truncated, ranked, hll_buf,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_field(
+        out: &mut Out,
+        pivots: &[Pivot<'_>],
+        has_pivots: bool,
+        bucket: i64,
+        field: &str,
+        sketched: bool,
+        ip_entries: &[u32],
+        entries: &mut Vec<(Key<'_>, FieldAgg)>,
+        hll_buf: &mut Vec<u8>,
+    ) {
+        if has_pivots {
+            let mut sliced: Vec<Vec<Vec<(Key, i64)>>> = pivots
+                .iter()
+                .map(|p| vec![Vec::new(); p.values.len()])
+                .collect();
+            for (key, agg) in entries.iter_mut() {
+                for (id, n) in agg.slices.drain(..) {
+                    sliced[(id >> 16) as usize][(id & 0xffff) as usize].push((*key, n));
+                }
+            }
+            for (p, sliced) in pivots.iter().zip(sliced) {
+                for (value, counts) in p.values.iter().zip(sliced) {
+                    let rendered: Vec<(Cow<'_, str>, i64)> =
+                        counts.into_iter().map(|(k, n)| (k.render(), n)).collect();
+                    emit_slice_ranked(out, bucket, p.field, value, field, rendered);
+                }
+            }
+        }
+        let total: i64 = entries.iter().map(|(_, a)| a.count).sum();
+        let truncated = entries.len() > TOP_K;
+        let ranked: Vec<(Cow<'_, str>, FieldAgg)> = if entries.len() <= TOP_K {
+            entries.drain(..).map(|(k, v)| (k.render(), v)).collect()
+        } else {
+            let mut counts: Vec<i64> = entries.iter().map(|(_, a)| a.count).collect();
+            let (_, &mut cutoff, _) = counts.select_nth_unstable_by(TOP_K - 1, |a, b| b.cmp(a));
+            entries
+                .drain(..)
+                .filter(|(_, a)| a.count >= cutoff)
+                .map(|(k, v)| (k.render(), v))
+                .collect()
+        };
+        emit_ranked_field(
+            out, bucket, field, sketched, ip_entries, total, truncated, ranked, hll_buf,
+        );
     }
     const SMALL_INT_CAP: usize = 1024;
     let uniform_live: Vec<bool> = rows
@@ -5368,6 +5521,48 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 sketched,
                 &ip_entries,
                 &mut key_table.entries,
+                &mut hll_buf,
+            );
+            continue;
+        }
+        let all_ip_str = field == "ip" && resolved.iter().all(|(_, c)| matches!(c, FieldCol::S(_)));
+        if all_ip_str {
+            let mut ip_aggs: Vec<FieldAgg> = Vec::new();
+            ip_aggs.resize_with(ip_strs.len(), FieldAgg::default);
+            for (b, col) in resolved {
+                let FieldCol::S(a) = col else { unreachable!() };
+                let r = &rows[b];
+                let no_nulls = a.null_count() == 0;
+                let status_slots: Option<&[u16]> = has_pivots.then(|| pivots[0].slot[b].as_slice());
+                let mut visit = |i: usize| {
+                    if no_nulls || a.is_valid(i) {
+                        let exact_id = r.ip_exact_id(i);
+                        debug_assert_ne!(exact_id, NO_IP);
+                        let ip_id = if sketched { r.ip_id[i] } else { NO_IP };
+                        let slot = status_slots.map_or(NO_SLICE, |s| s[i]);
+                        update_field_agg_slot(&mut ip_aggs[exact_id as usize], ip_id, slot);
+                    }
+                };
+                if uniform_live[b] {
+                    for &i in &r.live_rows {
+                        visit(i);
+                    }
+                } else {
+                    for i in r.live() {
+                        visit(i);
+                    }
+                }
+            }
+            emit_ip_field(
+                &mut out,
+                pivots,
+                has_pivots,
+                bucket,
+                field,
+                sketched,
+                &ip_entries,
+                &ip_strs,
+                &mut ip_aggs,
                 &mut hll_buf,
             );
             continue;
@@ -5530,6 +5725,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         key_table.clear();
     }
 
+    drop(ip_strs);
     drop(key_table);
     let mut sessions: FastMap<(&str, Option<&str>), Session> = FastMap::default();
     for r in &rows {

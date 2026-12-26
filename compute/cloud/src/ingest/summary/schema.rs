@@ -892,10 +892,14 @@ impl<'a, const N: usize> RowBuf<'a, N> {
     }
 }
 
-pub(super) fn push_hists<'b>(row: &mut Vec<(C, V<'b>)>, cols: &[C], blobs: &'b [Option<Vec<u8>>]) {
-    for (&c, blob) in cols.iter().zip(blobs) {
-        if let Some(b) = blob {
-            row.push((c, V::Bin(b)));
+pub(super) fn push_hist_bufs<'b, const N: usize>(
+    row: &mut RowBuf<'b, N>,
+    cols: &[C],
+    bufs: &'b [Vec<u8>],
+) {
+    for (&c, b) in cols.iter().zip(bufs) {
+        if !b.is_empty() {
+            row.push(c, V::Bin(b));
         }
     }
 }
@@ -1162,7 +1166,11 @@ mod tests {
             (C::Bucket, V::I(1_700_000_000_000)),
             (C::Requests, V::I(7)),
         ];
-        push_hists(&mut vec_row, &HIST_COLS, &blobs);
+        for (&c, blob) in HIST_COLS.iter().zip(&blobs) {
+            if let Some(b) = blob {
+                vec_row.push((c, V::Bin(b)));
+            }
+        }
 
         let mut stack_row: RowBuf<'_, 8> = RowBuf::new();
         stack_row.extend_from_slice(&[
@@ -1172,13 +1180,24 @@ mod tests {
         stack_row.push(C::Requests, V::I(7));
         push_hist_slices(&mut stack_row, &HIST_COLS, &blobs);
 
+        let bufs: [Vec<u8>; 5] = blobs.clone().map(Option::unwrap_or_default);
+        let mut buf_row: RowBuf<'_, 8> = RowBuf::new();
+        buf_row.extend_from_slice(&[
+            (C::Bundle, V::S("overview")),
+            (C::Bucket, V::I(1_700_000_000_000)),
+        ]);
+        buf_row.push(C::Requests, V::I(7));
+        push_hist_bufs(&mut buf_row, &HIST_COLS, &bufs);
+
         let mut out = Out::new();
         out.push(&vec_row);
         out.push(stack_row.as_slice());
+        out.push(buf_row.as_slice());
         let batch = out.finish().unwrap();
-        assert_eq!(batch.num_rows(), 2);
+        assert_eq!(batch.num_rows(), 3);
         for col in batch.columns() {
             assert_eq!(col.slice(0, 1).as_ref(), col.slice(1, 1).as_ref());
+            assert_eq!(col.slice(0, 1).as_ref(), col.slice(2, 1).as_ref());
         }
     }
 }
