@@ -2692,6 +2692,9 @@ fn bundle_stage<R: Runtime>(
                 if !pass_cache.open_partials.is_empty() {
                     body["open_partials"] = json!(&pass_cache.open_partials);
                 }
+                if !pass_cache.day_partials.is_empty() {
+                    body["day_partials"] = json!(&pass_cache.day_partials);
+                }
                 if !pass_cache.closed_present.is_empty() {
                     body["closed_present"] = json!(&pass_cache.closed_present);
                 }
@@ -2744,6 +2747,7 @@ fn bundle_stage<R: Runtime>(
                 pass_cache.record_worker_idle(&next);
                 pass_cache.open_checks = next.open_checks;
                 pass_cache.open_partials = next.open_partials;
+                pass_cache.day_partials = next.day_partials;
                 pass_cache.closed_present = next.closed_present;
                 pass_cache.attempted_datasets = next.attempted_datasets;
                 pass_cache.last_led = next.last_led;
@@ -3054,7 +3058,7 @@ mod tests {
         for value in [
             json!({"request": {"Err": "x"}, "cmcd": null, "rum": null, "cmcd_first": true}),
             json!({"request": null, "cmcd": null, "rum": null, "cmcd_first": false, "open_checks": {"cmcd_summary": {"1800000000": {"marker": "r1", "next_settle_at": 1800000360}}}}),
-            json!({"request": null, "cmcd": null, "rum": null, "cmcd_first": false, "open_partials": {"request": {"1800000000": ["p1"]}}, "closed_present": {"cmcd_summary": {"1799971200": [1799971200]}}}),
+            json!({"request": null, "cmcd": null, "rum": null, "cmcd_first": false, "open_partials": {"request": {"1800000000": ["p1"]}}, "day_partials": {"request": {"1799971200": ["dp1"]}}, "closed_present": {"cmcd_summary": {"1799971200": [1799971200]}}}),
             json!({"request": {"Ok": 1, "Err": 2}, "cmcd": null, "rum": null, "cmcd_first": true}),
             json!({"request": "Ok", "cmcd": null, "rum": null, "cmcd_first": true}),
             json!({"request": 7, "cmcd": null, "rum": null, "cmcd_first": true}),
@@ -4254,6 +4258,9 @@ mod tests {
         let expected_partials = json!({
             "request": { hour.to_string(): ["partial=c1.parquet"] },
         });
+        let expected_day_partials = json!({
+            "request": { day.to_string(): ["partial=sub-L0-s0-c4-n4-h0000000000000001.parquet"] },
+        });
         let expected_closed = json!({
             "request": { prev_day.to_string(): [prev_day] },
         });
@@ -4276,6 +4283,7 @@ mod tests {
                         "rum": null,
                         "cmcd_first": true,
                         "open_partials": expected_partials.clone(),
+                        "day_partials": expected_day_partials.clone(),
                         "closed_present": expected_closed.clone(),
                         "last_led": {"request": 50, "cmcd_summary": 0},
                         "last_pending": {"request": true, "cmcd_summary": false},
@@ -4392,6 +4400,7 @@ mod tests {
         assert_eq!(bodies[0]["idle_datasets"], json!(["cmcd_summary"]));
         assert_eq!(bodies[1]["idle_datasets"], json!(["cmcd_summary"]));
         assert_eq!(bodies[1]["open_partials"], expected_partials);
+        assert_eq!(bodies[1]["day_partials"], expected_day_partials);
         assert_eq!(bodies[1]["closed_present"], expected_closed);
         assert_eq!(
             bodies[1]["last_led"],

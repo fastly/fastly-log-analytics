@@ -4449,6 +4449,7 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
         trigger_heap_on_source_n: Cell<Option<usize>>,
         source_gets: Cell<usize>,
         trigger_heap_on_partial_get: Cell<bool>,
+        set_remaining_on_source_n: Cell<Option<(usize, u32)>>,
     }
     impl SetupStores for MockRt {
         fn config_present(&self, _: &str) -> Result<bool, String> {
@@ -4567,6 +4568,11 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
                 if self.trigger_heap_on_source_n.get() == Some(n) {
                     self.heap_mib.set(Some(HEAP_STOP_MIB));
                 }
+                if let Some((target_n, rem_after)) = self.set_remaining_on_source_n.get() {
+                    if n == target_n {
+                        self.remaining.set(rem_after);
+                    }
+                }
             }
             match self.objects.borrow().get(&key) {
                 Some(body) => Ok(FosResponse {
@@ -4623,6 +4629,7 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
         trigger_heap_on_source_n: Cell::new(Some(OPEN_BUNDLE_MIN)),
         source_gets: Cell::new(0),
         trigger_heap_on_partial_get: Cell::new(false),
+        set_remaining_on_source_n: Cell::new(None),
     };
     let store1 = Store {
         runtime: &rt1,
@@ -4697,6 +4704,7 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
         trigger_heap_on_source_n: Cell::new(None),
         source_gets: Cell::new(0),
         trigger_heap_on_partial_get: Cell::new(true),
+        set_remaining_on_source_n: Cell::new(None),
     };
     let store2 = Store {
         runtime: &rt2,
@@ -4752,6 +4760,7 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
         trigger_heap_on_source_n: Cell::new(None),
         source_gets: Cell::new(0),
         trigger_heap_on_partial_get: Cell::new(true),
+        set_remaining_on_source_n: Cell::new(None),
     };
     let store3 = Store {
         runtime: &rt3,
@@ -4784,7 +4793,7 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
     let step3 = ctx3
         .build::<TrackFold>(
             Job {
-                sources: open_sources,
+                sources: open_sources.clone(),
                 partials: vec![partial_key],
                 final_key: None,
                 folder: folder.to_owned(),
@@ -4798,6 +4807,163 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
     assert!(matches!(step3, Step::Pending));
     assert_eq!(ctx3.report.stopped, Some("heap"));
     assert!(!DECODE_PACKED_CALLED.load(Ordering::SeqCst));
+
+    // 4. `open_due` without room for partial PUT + open_bundle PUT + state write (or +1 delete
+    //    when an older partial exists) forces `keep_for_open = false` so `encode_packed_owned`
+    //    runs instead of keeping `acc` live through `encode_packed_ref`.
+    ENCODE_REF_CALLED.store(false, Ordering::SeqCst);
+    ENCODE_OWNED_CALLED.store(false, Ordering::SeqCst);
+    let rt4 = MockRt {
+        objects: RefCell::new(open_objects.clone()),
+        remaining: Cell::new(OPEN_BUNDLE_MIN as u32 + 4),
+        heap_mib: Cell::new(Some(40)),
+        trigger_heap_on_source_n: Cell::new(None),
+        source_gets: Cell::new(0),
+        trigger_heap_on_partial_get: Cell::new(false),
+        set_remaining_on_source_n: Cell::new(Some((OPEN_BUNDLE_MIN, 2))),
+    };
+    let store4 = Store {
+        runtime: &rt4,
+        service: &svc,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut ctx4 = Ctx {
+        store: &store4,
+        cdn_key: "cdn",
+        reserve: 0,
+        windows: "processed/summary/".into(),
+        bundles: "processed/summary_bundles/".into(),
+        marker: "summary=",
+        now: 1_800_003_600,
+        present: HashMap::new(),
+        prefetched_lists: HashMap::new(),
+        report: BundleReport::default(),
+        catalog: Head::default(),
+        catalog_day_cache: HashMap::new(),
+        publication: None,
+        referenced: None,
+        vcpu_seen: 0,
+    };
+    let mut state4 = State::default();
+    let step4 = ctx4
+        .build::<TrackFold>(
+            Job {
+                sources: open_sources.clone(),
+                partials: Vec::new(),
+                final_key: None,
+                folder: folder.to_owned(),
+                start: 1_800_000_000,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            Some(Open {
+                state: &mut state4,
+                covered: 0,
+                settled: 1_800_003_600,
+                cached_partials: false,
+            }),
+        )
+        .unwrap();
+    assert!(matches!(step4, Step::Pending));
+    assert_eq!(ctx4.report.partials, 1);
+    assert_eq!(ctx4.report.stopped, Some("call_budget"));
+    assert!(ENCODE_OWNED_CALLED.load(Ordering::SeqCst));
+    assert!(!ENCODE_REF_CALLED.load(Ordering::SeqCst));
+    assert!(!rt4
+        .objects
+        .borrow()
+        .keys()
+        .any(|k| k.contains("open_bundle=")));
+
+    // With a previous partial (delete_stale may consume 1 call), room(3) also forces owned encode.
+    let prior_n = OPEN_BUNDLE_MIN - 1;
+    let mut prior_acc = Acc::fresh(Unit::Hour);
+    for i in 0..prior_n {
+        prior_acc
+            .fold_source(window((i as i64) * 60, false))
+            .unwrap();
+    }
+    let prior_names: Vec<&str> = open_sources[..prior_n]
+        .iter()
+        .map(|k| file_name(k))
+        .collect();
+    let prior_fp = super::keys::partial_fp(&Acc::layout(), prior_names);
+    let existing_partial = format!(
+        "{folder}partial=c{prior_n}-n{}-h{prior_fp:016x}.parquet",
+        prior_n * 3
+    );
+    let prior_body = prior_acc
+        .encode_packed_owned(PARTIAL_PART_LIMIT)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let mut objs5 = open_objects;
+    objs5.insert(existing_partial.clone(), prior_body);
+    ENCODE_REF_CALLED.store(false, Ordering::SeqCst);
+    ENCODE_OWNED_CALLED.store(false, Ordering::SeqCst);
+    let rt5 = MockRt {
+        objects: RefCell::new(objs5),
+        // Pass room(5) pre-gate and fold tail (5), then simulate retry leaving 3 (< 4).
+        remaining: Cell::new(6),
+        heap_mib: Cell::new(Some(40)),
+        trigger_heap_on_source_n: Cell::new(None),
+        source_gets: Cell::new(0),
+        trigger_heap_on_partial_get: Cell::new(false),
+        set_remaining_on_source_n: Cell::new(Some((1, 3))),
+    };
+    let store5 = Store {
+        runtime: &rt5,
+        service: &svc,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut ctx5 = Ctx {
+        store: &store5,
+        cdn_key: "cdn",
+        reserve: 0,
+        windows: "processed/summary/".into(),
+        bundles: "processed/summary_bundles/".into(),
+        marker: "summary=",
+        now: 1_800_003_600,
+        present: HashMap::new(),
+        prefetched_lists: HashMap::new(),
+        report: BundleReport::default(),
+        catalog: Head::default(),
+        catalog_day_cache: HashMap::new(),
+        publication: None,
+        referenced: None,
+        vcpu_seen: 0,
+    };
+    let mut state5 = State::default();
+    let step5 = ctx5
+        .build::<TrackFold>(
+            Job {
+                sources: open_sources,
+                partials: vec![existing_partial],
+                final_key: None,
+                folder: folder.to_owned(),
+                start: 1_800_000_000,
+                unit: Unit::Hour,
+                coverage: None,
+            },
+            Some(Open {
+                state: &mut state5,
+                covered: 0,
+                settled: 1_800_003_600,
+                cached_partials: false,
+            }),
+        )
+        .unwrap();
+    assert!(matches!(step5, Step::Pending));
+    assert_eq!(ctx5.report.partials, 1);
+    assert_eq!(ctx5.report.stopped, Some("call_budget"));
+    assert!(ENCODE_OWNED_CALLED.load(Ordering::SeqCst));
+    assert!(!ENCODE_REF_CALLED.load(Ordering::SeqCst));
 }
 
 #[test]
