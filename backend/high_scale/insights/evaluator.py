@@ -733,7 +733,7 @@ def _evaluate(
                 spans.append((h, h + 3600))
         return spans
 
-    def _coverage_table_for_range(min_span: datetime, max_span: datetime) -> str:
+    def _coverage_table_for_range(min_span: datetime, max_span: datetime) -> tuple[str, bool]:
         marker_sql = repair_marker_exists_sql()
         marker_params = {
             "service_id": service.service_id,
@@ -749,8 +749,8 @@ def _evaluate(
                 exc,
                 ROLLUP_TABLE,
             )
-            return ROLLUP_TABLE
-        return ROLLUP_TABLE if has_markers else ROLLUP_BASE_TABLE
+            return ROLLUP_TABLE, False
+        return (ROLLUP_TABLE, True) if has_markers else (ROLLUP_BASE_TABLE, False)
 
     def read_coverage(
         cache_key: tuple[Any, ...] | None,
@@ -763,8 +763,10 @@ def _evaluate(
         hour_cs_map: dict[int, str],
         marker: str = "/* insight:rollup_coverage */",
     ) -> list[dict[str, Any]]:
-        cov_table = _coverage_table_for_range(cov_params["coverage_start"], cov_params["coverage_end"])
-        cov_sql = coverage_sql_for_spans(cov_spans, table=cov_table)
+        cov_table, scoped_effective = _coverage_table_for_range(
+            cov_params["coverage_start"], cov_params["coverage_end"]
+        )
+        cov_sql = coverage_sql_for_spans(cov_spans, table=cov_table, scoped_effective=scoped_effective)
         if marker != "/* insight:rollup_coverage */":
             cov_sql = cov_sql.replace("/* insight:rollup_coverage */", marker, 1)
         try:
