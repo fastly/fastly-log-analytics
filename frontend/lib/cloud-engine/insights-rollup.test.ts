@@ -2195,6 +2195,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     dayCount?: number;
     missingLastHourBundle?: boolean;
     missingHourStartsMs?: number[];
+    unbundledHourStartsMs?: number[];
     omitInlineSummaries?: boolean;
     rawTruncatedOverMs?: number;
     summaryIncomplete?: boolean;
@@ -2217,10 +2218,14 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     });
     const tailStartMs = options.endMs - HOUR;
     const missingHours = new Set(options.missingHourStartsMs ?? []);
+    const unbundledHours = new Set(options.unbundledHourStartsMs ?? []);
     if (options.missingLastHourBundle) missingHours.add(tailStartMs);
 
     const dayHasMissingHour = (dayStart: number) => {
       for (const h of missingHours) {
+        if (h >= dayStart && h < dayStart + DAY) return true;
+      }
+      for (const h of unbundledHours) {
         if (h >= dayStart && h < dayStart + DAY) return true;
       }
       return false;
@@ -2282,6 +2287,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
           });
           continue;
         }
+        if (unbundledHours.has(hStart)) continue;
         const hh = String(h).padStart(2, "0");
         const hKey = `processed/summary_bundle/request/year=${y}/month=${m}/day=${day}/hour_bundle=${hh}-c4-n800-h0000000000000002.parquet`;
         hourBundles.push({
@@ -2652,9 +2658,93 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       2 * HOUR,
     );
     expect(widerGap).toHaveLength(2);
+
+    // Never bridge uncovered intervals across a covered day_bundle (even with large maxSpanMs/unbounded maxGapMs).
+    const acrossDayBundle = coalesceUncoveredIntervals(
+      [
+        { startMs: base + 23 * HOUR, endMs: base + DAY },
+        { startMs: base + 2 * DAY, endMs: base + 2 * DAY + HOUR },
+      ],
+      48 * HOUR,
+      Number.POSITIVE_INFINITY,
+      2 * HOUR,
+      [{ startMs: base + DAY, endMs: base + 2 * DAY }],
+    );
+    expect(acrossDayBundle).toHaveLength(2);
+    expect(acrossDayBundle.map((g) => [g.startMs, g.endMs])).toEqual([
+      [base + 23 * HOUR, base + DAY],
+      [base + 2 * DAY, base + 2 * DAY + HOUR],
+    ]);
+
+    // Never bridge across a covered hour_bundle, while truly adjacent unbundled intervals still coalesce.
+    const acrossHourBundle = coalesceUncoveredIntervals(
+      [
+        { startMs: base, endMs: base + 23 * HOUR },
+        { startMs: base + DAY, endMs: base + DAY + 4 * HOUR },
+      ],
+      DAY,
+      12 * HOUR,
+      2 * HOUR,
+      [{ startMs: base + 23 * HOUR, endMs: base + DAY }],
+    );
+    expect(acrossHourBundle).toHaveLength(2);
+    expect(acrossHourBundle.map((g) => [g.startMs, g.endMs])).toEqual([
+      [base, base + 23 * HOUR],
+      [base + DAY, base + DAY + 4 * HOUR],
+    ]);
+
+    const touchingWithAdjacentBundle = coalesceUncoveredIntervals(
+      [
+        { startMs: base, endMs: base + 2 * HOUR },
+        { startMs: base + 2 * HOUR, endMs: base + 4 * HOUR },
+      ],
+      DAY,
+      12 * HOUR,
+      2 * HOUR,
+      [{ startMs: base + 4 * HOUR, endMs: base + 5 * HOUR }],
+    );
+    expect(touchingWithAdjacentBundle).toHaveLength(1);
+    expect(touchingWithAdjacentBundle[0].startMs).toBe(base);
+    expect(touchingWithAdjacentBundle[0].endMs).toBe(base + 4 * HOUR);
   });
 
-  it("coalesces near-adjacent uncovered raw intervals across a 24h boundary into one listing", async () => {
+  it("coalesces near-adjacent uncovered raw intervals across an unbundled 24h boundary into one listing", async () => {
+    const END = Date.UTC(2025, 0, 5, 0, 0, 0);
+    const day2 = Date.UTC(2025, 0, 2, 0, 0, 0);
+    const day3 = Date.UTC(2025, 0, 3, 0, 0, 0);
+    const missingHourStartsMs = [
+      ...Array.from({ length: 23 }, (_, h) => day2 + h * HOUR),
+      ...Array.from({ length: 4 }, (_, h) => day3 + h * HOUR),
+    ];
+    const { src, rawCalls, summaryCalls } = makeMultiDayServer({
+      endMs: END,
+      dayCount: 4,
+      missingHourStartsMs,
+      unbundledHourStartsMs: [day2 + 23 * HOUR],
+      omitInlineSummaries: true,
+      rawTruncatedOverMs: 48 * HOUR,
+    });
+    const result = await insightsFromRollup(
+      withSettings({
+        ...body,
+        clamp_end: new Date(END).toISOString(),
+        window_size_hrs: 24,
+        baseline_hours: 72,
+        earliest_log_at: new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString(),
+      }),
+      [],
+      src,
+      signal,
+    );
+    expect(result).not.toBeNull();
+    expect(summaryCalls).toHaveLength(1);
+    expect(rawCalls).toHaveLength(1);
+    const p = new URL(rawCalls[0], "http://x").searchParams;
+    expect(p.get("from")).toBe(new Date(day2).toISOString());
+    expect(p.get("to")).toBe(new Date(day3 + 4 * HOUR).toISOString());
+  });
+
+  it("does not bridge uncovered raw intervals across a covered hour_bundle into a >26h raw listing", async () => {
     const END = Date.UTC(2025, 0, 5, 0, 0, 0);
     const day2 = Date.UTC(2025, 0, 2, 0, 0, 0);
     const day3 = Date.UTC(2025, 0, 3, 0, 0, 0);
@@ -2683,13 +2773,18 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     );
     expect(result).not.toBeNull();
     expect(summaryCalls).toHaveLength(1);
-    expect(rawCalls).toHaveLength(1);
-    const p = new URL(rawCalls[0], "http://x").searchParams;
-    expect(p.get("from")).toBe(new Date(day2).toISOString());
-    expect(p.get("to")).toBe(new Date(day3 + 4 * HOUR).toISOString());
+    expect(rawCalls).toHaveLength(2);
+    const ranges = rawCalls.map((url) => {
+      const p = new URL(url, "http://x").searchParams;
+      return [p.get("from"), p.get("to")];
+    }).sort();
+    expect(ranges).toEqual([
+      [new Date(day2).toISOString(), new Date(day2 + 23 * HOUR).toISOString()],
+      [new Date(day3).toISOString(), new Date(day3 + 4 * HOUR).toISOString()],
+    ]);
   });
 
-  it("coalesces nearby uncovered gaps without bridging across >12h of covered bundles", async () => {
+  it("does not bridge uncovered gaps across covered hour_bundle or day_bundle ranges", async () => {
     const END = Date.UTC(2025, 0, 9, 0, 0, 0);
     const day2 = Date.UTC(2025, 0, 2, 0, 0, 0);
     const day8 = Date.UTC(2025, 0, 8, 0, 0, 0);
@@ -2725,14 +2820,15 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     expect(result!.window_total_requests).toBe(22 * perHourReqs + 2 * 2);
 
     expect(summaryCalls).toHaveLength(1);
-    // [day2+1h..4h), [day2+18h..19h), [day8+2h..3h), [day8+16h..17h) -> 4 bounded listings, never bridging >12h of bundles.
-    expect(rawCalls).toHaveLength(4);
+    // [day2+1h..2h), [day2+3h..4h), [day2+18h..19h), [day8+2h..3h), [day8+16h..17h) -> 5 bounded listings, never bridging covered bundles.
+    expect(rawCalls).toHaveLength(5);
     const ranges = rawCalls.map((url) => {
       const p = new URL(url, "http://x").searchParams;
       return [p.get("from"), p.get("to")];
     }).sort();
     expect(ranges).toEqual([
-      [new Date(day2 + 1 * HOUR).toISOString(), new Date(day2 + 4 * HOUR).toISOString()],
+      [new Date(day2 + 1 * HOUR).toISOString(), new Date(day2 + 2 * HOUR).toISOString()],
+      [new Date(day2 + 3 * HOUR).toISOString(), new Date(day2 + 4 * HOUR).toISOString()],
       [new Date(day2 + 18 * HOUR).toISOString(), new Date(day2 + 19 * HOUR).toISOString()],
       [new Date(day8 + 2 * HOUR).toISOString(), new Date(day8 + 3 * HOUR).toISOString()],
       [new Date(day8 + 16 * HOUR).toISOString(), new Date(day8 + 17 * HOUR).toISOString()],
@@ -2742,12 +2838,21 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
   it("falls back to individual gap listings when a coalesced span truncates, and to null if a single gap truncates", async () => {
     const END = Date.UTC(2025, 0, 9, 0, 0, 0);
     const day8 = Date.UTC(2025, 0, 8, 0, 0, 0);
-    const { src, rawCalls, summaryCalls } = makeMultiDayServer({
+    const { src: baseSrc, rawCalls, summaryCalls } = makeMultiDayServer({
       endMs: END,
-      missingHourStartsMs: [day8 + 2 * HOUR, day8 + 4 * HOUR],
+      missingHourStartsMs: [day8 + 3 * HOUR],
       omitInlineSummaries: true,
       rawTruncatedOverMs: 2 * HOUR,
     });
+    const corruptSrc = {
+      ...baseSrc,
+      async fetchFile(key: string) {
+        if (key.includes("hour_bundle=02-") || key.includes("hour_bundle=04-")) {
+          throw new MissingCloudFileError(key);
+        }
+        return baseSrc.fetchFile(key);
+      },
+    };
     const result = await insightsFromRollup(
       withSettings({
         ...body,
@@ -2757,13 +2862,21 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
         earliest_log_at: new Date(END - 14 * DAY).toISOString(),
       }),
       [],
-      src,
+      corruptSrc,
       signal,
     );
     expect(result).not.toBeNull();
     expect(summaryCalls).toHaveLength(1);
-    // 1 coalesced attempt (truncated) + 2 individual 1h fallbacks = 3 raw calls.
-    expect(rawCalls).toHaveLength(3);
+    // 1 initial missing-hour fetch ([03..04)) + 1 coalesced retry ([02..05), truncated) + 2 individual 1h fallbacks = 4 raw calls.
+    expect(rawCalls).toHaveLength(4);
+    expect(rawCalls.slice(1).map((url) => {
+      const p = new URL(url, "http://x").searchParams;
+      return [p.get("from"), p.get("to")];
+    })).toEqual([
+      [new Date(day8 + 2 * HOUR).toISOString(), new Date(day8 + 5 * HOUR).toISOString()],
+      [new Date(day8 + 2 * HOUR).toISOString(), new Date(day8 + 3 * HOUR).toISOString()],
+      [new Date(day8 + 4 * HOUR).toISOString(), new Date(day8 + 5 * HOUR).toISOString()],
+    ]);
 
     const { src: truncSrc } = makeMultiDayServer({
       endMs: END,
