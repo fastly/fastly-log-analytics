@@ -1812,9 +1812,7 @@ def _create_dup_orphan_chdb(session) -> None:
 
 
 @pytest.mark.no_postgres
-def test_duplicate_orphan_checker_chdb_verifies_receipts_rows_and_fence(
-    tmp_path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_duplicate_orphan_checker_chdb_verifies_receipts_rows_and_fence(monkeypatch: pytest.MonkeyPatch) -> None:
     from uuid import UUID
 
     from backend.high_scale._common import visible_publication_fence_sql
@@ -1823,8 +1821,10 @@ def test_duplicate_orphan_checker_chdb_verifies_receipts_rows_and_fence(
     monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
     monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
 
-    session = chdb.Session(str(tmp_path))
+    session = chdb.Session()
     try:
+        for table in ("high_scale_batch_publications", "request_facts", "request_facts_v2"):
+            session.query(f"DROP TABLE IF EXISTS {table}")
         _create_dup_orphan_chdb(session)
         b_vis_1, b_vis_2, b_other_svc, b_other_pend = (str(UUID(int=i)) for i in (1, 2, 3, 4))
         b_dup_ok, b_missing_one, b_only_in_pend, b_only_other_svc = (str(UUID(int=i)) for i in (10, 11, 12, 13))
@@ -1965,16 +1965,20 @@ def test_duplicate_orphan_checker_chdb_verifies_receipts_rows_and_fence(
         )
         assert [r["bid"] for r in v2_visible] == [b_vis_1]
     finally:
+        for table in ("high_scale_batch_publications", "request_facts", "request_facts_v2"):
+            session.query(f"DROP TABLE IF EXISTS {table}")
         session.close()
 
 
 @pytest.mark.no_postgres
-def test_duplicate_orphan_checker_chdb_rejects_null_and_empty_string_event_ids(tmp_path) -> None:
+def test_duplicate_orphan_checker_chdb_rejects_null_and_empty_string_event_ids() -> None:
     from uuid import UUID
 
     chdb = pytest.importorskip("chdb.session")
-    session = chdb.Session(str(tmp_path))
+    session = chdb.Session()
     try:
+        for table in ("high_scale_batch_publications", "request_facts"):
+            session.query(f"DROP TABLE IF EXISTS {table}")
         session.query(
             "CREATE TABLE high_scale_batch_publications ("
             "batch_id String, service_id LowCardinality(String), domain LowCardinality(String), "
@@ -2015,6 +2019,8 @@ def test_duplicate_orphan_checker_chdb_rejects_null_and_empty_string_event_ids(t
         assert checker("svc-a", "request", "1", b_empty) is False
         assert checker("svc-a", "request", "1", b_blank) is False
     finally:
+        for table in ("high_scale_batch_publications", "request_facts"):
+            session.query(f"DROP TABLE IF EXISTS {table}")
         session.close()
 
 
