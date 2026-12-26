@@ -1183,7 +1183,7 @@ def test_network_v2_coverage_populates_window_rows_cache_and_skips_region_scale(
 
 
 @pytest.mark.no_postgres
-def test_legacy_bundle_disables_want_pop_fact_with_exact_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_legacy_bundle_shares_pop_fact_with_exact_parity(monkeypatch: pytest.MonkeyPatch) -> None:
     from chdb.session import Session
 
     _clear_caches()
@@ -1211,11 +1211,11 @@ def test_legacy_bundle_disables_want_pop_fact_with_exact_parity(monkeypatch: pyt
     assert [p.model_dump() for p in bundle.pop_health] == [p.model_dump() for p in solo_pop.data]
     tr_fact_sqls = [s for s in client_bundle.matching("FROM request_facts") if "AS avg_retrans" in s]
     assert len(tr_fact_sqls) == 1
-    assert "pop_reqs_map" not in tr_fact_sqls[0]
-    assert "pop_hits_map" not in tr_fact_sqls[0]
-    assert "pop_cacheable_map" not in tr_fact_sqls[0]
-    assert "pop_bytes_map" not in tr_fact_sqls[0]
-    assert "GROUP BY pop, cache" not in tr_fact_sqls[0]
+    assert "pop_reqs_map" in tr_fact_sqls[0]
+    assert "pop_hits_map" in tr_fact_sqls[0]
+    assert "pop_cacheable_map" in tr_fact_sqls[0]
+    assert "pop_bytes_map" in tr_fact_sqls[0]
+    assert [s for s in client_bundle.matching("FROM request_facts") if "AS cache_hits" in s] == []
 
 
 @pytest.mark.no_postgres
