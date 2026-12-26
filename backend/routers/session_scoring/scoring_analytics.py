@@ -1668,6 +1668,38 @@ _THRESHOLD_SCORE_BIN_SQL = (
 )
 
 
+def _threshold_total_cache_key(service_id: str, sh: int, win_disc: str | None, rt: str) -> tuple:
+    return ("threshold-preview-hist", service_id, sh, win_disc, rt)
+
+
+def _health_row_proves_no_scored_sids(row: dict[str, Any]) -> bool:
+    if "scored_rows" not in row:
+        return False
+    if int(row.get("scored_rows") or 0) == 0:
+        return True
+    return "distinct_sids" in row and int(row.get("distinct_sids") or 0) == 0
+
+
+def _has_empty_scoring_health(service_id: str, sh: int, win_disc: str | None, rt: str) -> bool:
+    for is_analyst in (False, True):
+        entry = _get_fresh_cached_entry(("scoring-health", service_id, sh, win_disc, is_analyst, rt))
+        if entry is not None and _health_row_proves_no_scored_sids(entry):
+            return True
+    return False
+
+
+def _empty_threshold_total_hist() -> dict[str, Any]:
+    return {"total_bins": [0] * _THRESHOLD_BINS, "nan_total": 0}
+
+
+def _empty_threshold_label_hist() -> dict[str, Any]:
+    return {"good_bins": [0] * _THRESHOLD_BINS, "bad_bins": [0] * _THRESHOLD_BINS}
+
+
+def _is_empty_threshold_total(entry: dict[str, Any]) -> bool:
+    return sum(entry["total_bins"]) == 0 and int(entry.get("nan_total") or 0) == 0
+
+
 def _label_sid_conditions(labeled_pairs: list[tuple[str, str]]) -> tuple[str, str, dict[str, str]]:
     params: dict[str, str] = {}
     good_placeholders: list[str] = []
@@ -2038,6 +2070,17 @@ def scoring_analytics_composite(
                 _apply_reason_rows(health_row, _reason_rows_from_map(raw_reason_map))
 
             elapsed_ms = round((_time.perf_counter() - t0) * 1000, 2)
+            # Zero scored rows or zero non-empty scored edge_sids guarantees an empty 102-bin histogram.
+            if need_lat_health and (not agg_rows or _health_row_proves_no_scored_sids(health_row)):
+                k_total = _threshold_total_cache_key(service_id, sh, win_disc, rt)
+                if _get_fresh_cached_entry(k_total) is None:
+                    _store_cached_entry(
+                        k_total,
+                        _empty_threshold_total_hist(),
+                        elapsed_ms=elapsed_ms,
+                        debug_queries=[],
+                        debug_calls=[],
+                    )
             # Run top-flagged after agg finishes so Q1 never competes for CH threads,
             # and skip Q1 entirely when agg proves there are zero scored rows.
             if cached_top is not None:
@@ -2544,11 +2587,21 @@ def scoring_threshold_preview(
 
     n_good, n_bad, _ = _label_counts(service_id)
     has_labels = n_good > 0 or n_bad > 0
-    k_total = ("threshold-preview-hist", service_id, sh, win_disc, rt)
+    k_total = _threshold_total_cache_key(service_id, sh, win_disc, rt)
     k_label = ("threshold-preview-label-hist", service_id, sh, (n_good, n_bad), win_disc, rt)
 
     def _load_hist_pair() -> tuple[dict[str, Any], dict[str, Any] | None, bool, list[dict[str, Any]], list[Any]]:
         raw_total = _get_fresh_cached_entry(k_total)
+        if raw_total is None and _has_empty_scoring_health(service_id, sh, win_disc, rt):
+            raw_total = _store_cached_entry(
+                k_total,
+                _empty_threshold_total_hist(),
+                elapsed_ms=0.0,
+                debug_queries=[],
+                debug_calls=[],
+            )
+        if raw_total is not None and _is_empty_threshold_total(raw_total):
+            return raw_total, (_empty_threshold_label_hist() if has_labels else None), True, [], []
         raw_label = _get_fresh_cached_entry(k_label) if has_labels else None
         if raw_total is not None and (not has_labels or raw_label is not None):
             return raw_total, raw_label, True, [], []
@@ -2574,16 +2627,19 @@ def scoring_threshold_preview(
                 debug_calls=added_c,
             )
             if has_labels:
-                raw_label = _store_cached_entry(
-                    k_label,
-                    {
-                        "good_bins": fetched.get("good_bins") or [0] * _THRESHOLD_BINS,
-                        "bad_bins": fetched.get("bad_bins") or [0] * _THRESHOLD_BINS,
-                    },
-                    elapsed_ms=elapsed_ms,
-                    debug_queries=added_q,
-                    debug_calls=added_c,
-                )
+                if _is_empty_threshold_total(raw_total):
+                    raw_label = _empty_threshold_label_hist()
+                else:
+                    raw_label = _store_cached_entry(
+                        k_label,
+                        {
+                            "good_bins": fetched.get("good_bins") or [0] * _THRESHOLD_BINS,
+                            "bad_bins": fetched.get("bad_bins") or [0] * _THRESHOLD_BINS,
+                        },
+                        elapsed_ms=elapsed_ms,
+                        debug_queries=added_q,
+                        debug_calls=added_c,
+                    )
             return raw_total, raw_label, False, added_q, added_c
 
         label_fetched = _fetch_threshold_hist(service_id, src, ts_pred, labeled_pairs, labels_only=True)

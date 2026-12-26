@@ -3583,3 +3583,97 @@ def test_scoring_threshold_preview_histogram_chdb_parity(monkeypatch) -> None:
         sess.query("DROP TABLE IF EXISTS request_facts_v2")
         sess.query("DROP TABLE IF EXISTS high_scale_batch_publications")
     monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_scoring_analytics_and_threshold_preview_share_empty_histogram(monkeypatch) -> None:
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    monkeypatch.setattr(_sa, "_enforce_scoring_service_scope", lambda *_a, **_kw: None)
+    monkeypatch.setattr(_sa, "_table_columns", lambda _sid: set())
+    monkeypatch.setattr(_sa, "l2_enforce_readiness_block", lambda _sid: {"available": False})
+    monkeypatch.setattr("backend.scoring.counts_by_label", lambda _sid: {"good": 2, "bad": 3, "neutral": 0})
+    list_calls = 0
+
+    def _counting_labels(_sid: str, limit: int = 500):
+        nonlocal list_calls
+        list_calls += 1
+        return [{"sid": "s1", "label": "bad"}]
+
+    monkeypatch.setattr("backend.scoring.list_labels", _counting_labels)
+    sql_calls: list[str] = []
+
+    def _zero_scored_query(_sid: str, sql: str, _params=()):
+        sql_calls.append(sql)
+        if "scoring:composite" in sql:
+            return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 4, "scored_rows": 0, "distinct_sids": 0}]
+        return []
+
+    monkeypatch.setattr(_sa, "query_logs", _zero_scored_query)
+    _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-share-0", since_hours=24)
+    sql_calls.clear()
+    tp0 = _ss.scoring_threshold_preview(
+        request=_fake_request(None), service_id="svc-share-0", threshold=50, since_hours=24
+    )
+    assert sql_calls == []
+    assert list_calls == 0
+    assert tp0["total_scored_sessions"] == 0
+    assert tp0["flagged"] == {"total": 0, "good": 0, "bad": 0, "unlabeled": 0}
+    assert tp0["passed"] == {"good": 0, "bad": 0, "unlabeled": 0}
+
+    # Different window (since_hours=12) must remain isolated and query ClickHouse.
+    _ss.scoring_threshold_preview(request=_fake_request(None), service_id="svc-share-0", threshold=50, since_hours=12)
+    assert len(sql_calls) == 1
+    assert list_calls == 1
+
+    # scored_rows > 0 with distinct_sids == 0 still runs top_flagged yet shares the empty histogram.
+    _ss._analytics_cache.clear()
+    sql_calls.clear()
+    list_calls = 0
+
+    def _sidless_scored_query(_sid: str, sql: str, _params=()):
+        sql_calls.append(sql)
+        if "scoring:composite" in sql:
+            return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 5, "scored_rows": 5, "distinct_sids": 0}]
+        return []
+
+    monkeypatch.setattr(_sa, "query_logs", _sidless_scored_query)
+    _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-share-nosid", since_hours=24)
+    assert any("ORDER BY edge_score DESC" in s for s in sql_calls)
+    sql_calls.clear()
+    tp_nosid = _ss.scoring_threshold_preview(
+        request=_fake_request(None), service_id="svc-share-nosid", threshold=50, since_hours=24
+    )
+    assert sql_calls == []
+    assert list_calls == 0
+    assert tp_nosid["total_scored_sessions"] == 0
+
+    # Standalone analyst scoring-health with scored_rows=0 short-circuits admin threshold-preview.
+    _ss._analytics_cache.clear()
+    rt = _sa.request_facts_read_table()
+    _sa._store_cached_entry(("scoring-health", "svc-share-h", 24, None, True, rt), {"scored_rows": 0})
+    sql_calls.clear()
+    list_calls = 0
+    tp_h = _ss.scoring_threshold_preview(
+        request=_fake_request(None), service_id="svc-share-h", threshold=50, since_hours=24
+    )
+    assert sql_calls == []
+    assert list_calls == 0
+    assert tp_h["total_scored_sessions"] == 0
+
+    # Partial health entry missing distinct_sids must NOT falsely short-circuit threshold-preview.
+    _ss._analytics_cache.clear()
+    _sa._store_cached_entry(("scoring-health", "svc-share-partial", 24, None, False, rt), {"scored_rows": 12})
+    monkeypatch.setattr(
+        _sa,
+        "query_logs",
+        lambda _sid, sql, _params=(): (
+            sql_calls.append(sql) or [{"score_bin": 80, "cnt": 2, "good_cnt": 0, "bad_cnt": 1}]
+        ),
+    )
+    tp_p = _ss.scoring_threshold_preview(
+        request=_fake_request(None), service_id="svc-share-partial", threshold=50, since_hours=24
+    )
+    assert len(sql_calls) == 1
+    assert tp_p["total_scored_sessions"] == 2

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
@@ -45,6 +46,7 @@ PRES_MISSING_SID = 1 << 12
 
 _DIMS_REQUIRED_MASK = PRES_OT | PRES_SF | PRES_ST
 _APPROX_NOTE = "Throughput percentiles use approximate quantiles."
+logger = logging.getLogger(__name__)
 _VISIBILITY_CACHE_TTL_S = 5.0
 _visibility_cache: BoundedTTLCache[tuple[Any, ...], bool] = BoundedTTLCache(
     maxsize=256,
@@ -230,16 +232,65 @@ def _scalar_float(val: Any) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
-def _eligible_window(start: datetime, end: datetime, bucket_seconds: int) -> bool:
+def _ineligible_window_reason(start: datetime, end: datetime, bucket_seconds: int) -> str | None:
     if start >= end:
-        return False
+        return "invalid_window"
     # Partial edge minutes fall back to raw because raw hashes sid with cityHash64 while
     # cmcd_session_minute uses blake2b_64_be, so cross-minute session dedup cannot stitch safely.
     if start.second or start.microsecond or end.second or end.microsecond:
-        return False
+        return "unaligned_window"
     if bucket_seconds < 60 or bucket_seconds % 60 != 0:
-        return False
-    return True
+        return "invalid_bucket_seconds"
+    return None
+
+
+def _eligible_window(start: datetime, end: datetime, bucket_seconds: int) -> bool:
+    return _ineligible_window_reason(start, end, bucket_seconds) is None
+
+
+def _log_cmcd_rollup(
+    service_id: str,
+    reason: str,
+    start: datetime,
+    end: datetime,
+    *,
+    bucket_seconds: int,
+    failed: Iterable[str] = (),
+    events: int | None = None,
+    presence_bits: int | None = None,
+    s_unfenced: int | None = None,
+    d_unfenced: int | None = None,
+    m_unfenced: int | None = None,
+    orphan_minutes: int | None = None,
+    uncovered_minutes: int | None = None,
+    bad_ver: int | None = None,
+    missing_dim_minutes: int | None = None,
+    missing_session_minutes: int | None = None,
+    raw_sections: Iterable[str] = (),
+) -> None:
+    logger.info(
+        "cmcd_rollup service=%s reason=%s window=%s..%s bucket_seconds=%d failed=%s "
+        "events=%s presence_bits=%s s_unfenced=%s d_unfenced=%s m_unfenced=%s "
+        "orphan_minutes=%s uncovered_minutes=%s bad_ver=%s "
+        "missing_dim_minutes=%s missing_session_minutes=%s raw_sections=%s",
+        service_id,
+        reason,
+        start.isoformat(),
+        end.isoformat(),
+        bucket_seconds,
+        list(failed),
+        events,
+        presence_bits,
+        s_unfenced,
+        d_unfenced,
+        m_unfenced,
+        orphan_minutes,
+        uncovered_minutes,
+        bad_ver,
+        missing_dim_minutes,
+        missing_session_minutes,
+        list(raw_sections),
+    )
 
 
 def try_cmcd_rollup_aggregates(
@@ -261,10 +312,20 @@ def try_cmcd_rollup_aggregates(
     asn_names_fn: Callable[[str, list[int]], dict[int, str]],
     duration_buckets: Mapping[int, str],
     bitrate_ladder_tiers: Mapping[int, str],
+    raw_top_content_fn: Callable[[bool], list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any] | None:
     """Serve unfiltered, minute-aligned CMCD aggregates from rollups, or return ``None`` to fall back."""
     bucket_seconds = int(req.bucket_seconds)
-    if not _eligible_window(start, end, bucket_seconds):
+    ineligible_reason = _ineligible_window_reason(start, end, bucket_seconds)
+    if ineligible_reason is not None:
+        _log_cmcd_rollup(
+            service.service_id,
+            ineligible_reason,
+            start,
+            end,
+            bucket_seconds=bucket_seconds,
+            failed=[ineligible_reason],
+        )
         return None
 
     execute = service.client.execute
@@ -286,6 +347,14 @@ def try_cmcd_rollup_aggregates(
     )
     cached_vis = _visibility_cache.get(vis_key)
     if cached_vis is False:
+        _log_cmcd_rollup(
+            service.service_id,
+            "unfenced_cached",
+            start,
+            end,
+            bucket_seconds=bucket_seconds,
+            failed=["visibility_cache"],
+        )
         return None
     include_visibility = cached_vis is None
     cov_rows = trace.run(
@@ -295,28 +364,87 @@ def try_cmcd_rollup_aggregates(
         activity="overhead",
     )
     if not cov_rows:
+        _log_cmcd_rollup(
+            service.service_id,
+            "empty_coverage",
+            start,
+            end,
+            bucket_seconds=bucket_seconds,
+            failed=["cov_rows"],
+        )
         return None
     cov = cov_rows[0]
+    s_unfenced = int(cov.get("s_unfenced") or 0) if include_visibility else None
+    d_unfenced = int(cov.get("d_unfenced") or 0) if include_visibility else None
+    m_unfenced = int(cov.get("m_unfenced") or 0) if include_visibility else None
     if include_visibility:
-        vis_clean = all(int(cov.get(k) or 0) == 0 for k in ("s_unfenced", "d_unfenced", "m_unfenced"))
+        failed_vis = [k for k in ("s_unfenced", "d_unfenced", "m_unfenced") if int(cov.get(k) or 0) != 0]
+        vis_clean = not failed_vis
         _visibility_cache[vis_key] = vis_clean
         if not vis_clean:
+            _log_cmcd_rollup(
+                service.service_id,
+                "unfenced_rows",
+                start,
+                end,
+                bucket_seconds=bucket_seconds,
+                failed=failed_vis,
+                s_unfenced=s_unfenced,
+                d_unfenced=d_unfenced,
+                m_unfenced=m_unfenced,
+            )
             return None
-    if any(
-        int(cov.get(k) or 0) != 0
-        for k in (
-            "orphan_minutes",
-            "uncovered_minutes",
-            "bad_ver",
-            "missing_dim_minutes",
-            "missing_session_minutes",
-        )
-    ):
-        return None
-    if int(cov.get("events") or 0) <= 0:
-        return None
-
+    cov_fields = (
+        "orphan_minutes",
+        "uncovered_minutes",
+        "bad_ver",
+        "missing_dim_minutes",
+        "missing_session_minutes",
+    )
+    cov_counts = {k: int(cov.get(k) or 0) for k in cov_fields}
+    failed_cov = [k for k in cov_fields if cov_counts[k] != 0]
+    events = int(cov.get("events") or 0)
     pres = int(cov.get("presence_bits") or 0)
+    if failed_cov:
+        _log_cmcd_rollup(
+            service.service_id,
+            "coverage_incomplete",
+            start,
+            end,
+            bucket_seconds=bucket_seconds,
+            failed=failed_cov,
+            events=events,
+            presence_bits=pres,
+            s_unfenced=s_unfenced,
+            d_unfenced=d_unfenced,
+            m_unfenced=m_unfenced,
+            orphan_minutes=cov_counts["orphan_minutes"],
+            uncovered_minutes=cov_counts["uncovered_minutes"],
+            bad_ver=cov_counts["bad_ver"],
+            missing_dim_minutes=cov_counts["missing_dim_minutes"],
+            missing_session_minutes=cov_counts["missing_session_minutes"],
+        )
+        return None
+    if events <= 0:
+        _log_cmcd_rollup(
+            service.service_id,
+            "no_events",
+            start,
+            end,
+            bucket_seconds=bucket_seconds,
+            failed=["events"],
+            events=events,
+            presence_bits=pres,
+            s_unfenced=s_unfenced,
+            d_unfenced=d_unfenced,
+            m_unfenced=m_unfenced,
+            orphan_minutes=cov_counts["orphan_minutes"],
+            uncovered_minutes=cov_counts["uncovered_minutes"],
+            bad_ver=cov_counts["bad_ver"],
+            missing_dim_minutes=cov_counts["missing_dim_minutes"],
+            missing_session_minutes=cov_counts["missing_session_minutes"],
+        )
+        return None
     sessions_known = not bool(pres & PRES_MISSING_SID)
     has = {
         "bl": bool(pres & PRES_BL),
@@ -358,19 +486,66 @@ def try_cmcd_rollup_aggregates(
     # Raw cmcd.py top_content does not filter sid != '' — sid-less rows with cid != '' contribute
     # to avg_bitrate, avg_buffer_length, and session_count ordering. cmcd_session_minute drops all
     # sid='' rows at ingest (cmcd_rollup.rs), and v1 presence_bits ORs PRES_MISSING_SID and PRES_CID
-    # independently, so we must fall back to raw whenever both bits are set.
-    if not sessions_known and req_content and has["cid"]:
-        return None
+    # independently, so top_content must read raw whenever both bits are set while unaffected
+    # summary/dims sections can still come from rollups.
+    defer_top_content = not sessions_known and req_content and has["cid"]
+    need_summary = want_overview or any(
+        req_ts[k] for k in ("buffer_health_ts", "bitrate_ts", "throughput_ts", "startup_ts")
+    )
+    dim_names: list[str] = []
+    if req_ot and has["ot"]:
+        dim_names.append("'ot'")
+    if req_ladder and has["br"]:
+        dim_names.append("'ladder'")
+    if req_st and has["st"]:
+        dim_names.append("'st'")
+    if defer_top_content:
+        if raw_top_content_fn is None or not (need_summary or dim_names):
+            _log_cmcd_rollup(
+                service.service_id,
+                "missing_sid_with_cid",
+                start,
+                end,
+                bucket_seconds=bucket_seconds,
+                failed=["PRES_MISSING_SID", "PRES_CID", "top_content"],
+                events=events,
+                presence_bits=pres,
+                s_unfenced=s_unfenced,
+                d_unfenced=d_unfenced,
+                m_unfenced=m_unfenced,
+                orphan_minutes=cov_counts["orphan_minutes"],
+                uncovered_minutes=cov_counts["uncovered_minutes"],
+                bad_ver=cov_counts["bad_ver"],
+                missing_dim_minutes=cov_counts["missing_dim_minutes"],
+                missing_session_minutes=cov_counts["missing_session_minutes"],
+                raw_sections=["top_content"],
+            )
+            return None
+        _log_cmcd_rollup(
+            service.service_id,
+            "partial_top_content_raw",
+            start,
+            end,
+            bucket_seconds=bucket_seconds,
+            failed=["PRES_MISSING_SID", "PRES_CID", "top_content"],
+            events=events,
+            presence_bits=pres,
+            s_unfenced=s_unfenced,
+            d_unfenced=d_unfenced,
+            m_unfenced=m_unfenced,
+            orphan_minutes=cov_counts["orphan_minutes"],
+            uncovered_minutes=cov_counts["uncovered_minutes"],
+            bad_ver=cov_counts["bad_ver"],
+            missing_dim_minutes=cov_counts["missing_dim_minutes"],
+            missing_session_minutes=cov_counts["missing_session_minutes"],
+            raw_sections=["top_content"],
+        )
 
     sum_where = _rollup_where("cmcd_summary")
     dim_where = _rollup_where("cmcd_dims")
     sess_where = _rollup_where("cmcd_session_minute")
 
     tasks: list[tuple[str, Callable[[], dict[str, Any]]]] = []
-
-    need_summary = want_overview or any(
-        req_ts[k] for k in ("buffer_health_ts", "bitrate_ts", "throughput_ts", "startup_ts")
-    )
     if need_summary:
         need_ts_group = any(req_ts[k] for k in ("buffer_health_ts", "bitrate_ts", "throughput_ts", "startup_ts"))
         sel = [
@@ -445,13 +620,6 @@ def try_cmcd_rollup_aggregates(
 
         tasks.append(("summary", _run_summary))
 
-    dim_names: list[str] = []
-    if req_ot and has["ot"]:
-        dim_names.append("'ot'")
-    if req_ladder and has["br"]:
-        dim_names.append("'ladder'")
-    if req_st and has["st"]:
-        dim_names.append("'st'")
     if dim_names:
         dims_sql = (
             "/* cmcd_rollup:dims */ SELECT dimension, value, "
@@ -565,18 +733,21 @@ def try_cmcd_rollup_aggregates(
         bl_sum_col, bl_cnt_col, bl_alias = "bl_sum_all", "bl_cnt_all", "avg_bl_all"
 
     if req_content and has["cid"]:
-        content_sql = (
-            "/* cmcd_rollup:top_content */ SELECT cid AS k, toUInt64(count()) AS session_count, "
-            "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
-            f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias} "
-            "FROM (SELECT cid, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
-            f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
-            f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
-            f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND cid != '' "
-            "GROUP BY cid, sid_h) GROUP BY cid ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
-        )
-        tasks.append(("top_content", lambda: {"_content_rows": execute(content_sql, params)}))
+        if defer_top_content and raw_top_content_fn is not None:
+            tasks.append(("top_content_raw", lambda: {"_top_content_raw": raw_top_content_fn(has_video_filter)}))
+        else:
+            content_sql = (
+                "/* cmcd_rollup:top_content */ SELECT cid AS k, toUInt64(count()) AS session_count, "
+                "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
+                f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
+                f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias} "
+                "FROM (SELECT cid, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
+                f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
+                f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
+                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND cid != '' "
+                "GROUP BY cid, sid_h) GROUP BY cid ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
+            )
+            tasks.append(("top_content", lambda: {"_content_rows": execute(content_sql, params)}))
 
     if req_country and has_country and has_bs_effective and sessions_known:
         if has_video_filter:
@@ -649,7 +820,7 @@ def try_cmcd_rollup_aggregates(
     raw_results: dict[str, Any] = {}
     parallel_out = trace.run_parallel(
         tasks,
-        source="projection",
+        source=lambda key: "projected_fact" if key == "top_content_raw" else "projection",
         activity="compute",
         max_workers=8,
     )
@@ -754,20 +925,23 @@ def try_cmcd_rollup_aggregates(
         return row.get(col) if has_video_filter else row.get(f"{col}_all")
 
     if req_content and has["cid"]:
-        c_rows = sorted(
-            raw_results.get("_content_rows") or [],
-            key=lambda r: (-int(r["session_count"]), str(r["k"])),
-        )
-        result["top_content"] = [
-            {
-                "content_id": row["k"],
-                "session_count": int(row["session_count"]),
-                "rebuffer_rate": round_fn(row.get("rebuffer_rate")) if has_bs_effective else None,
-                "avg_bitrate": round_fn(_pick(row, "avg_br")),
-                "avg_buffer_length": round_fn(_pick(row, "avg_bl")),
-            }
-            for row in c_rows
-        ]
+        if defer_top_content:
+            result["top_content"] = list(raw_results.get("_top_content_raw") or [])
+        else:
+            c_rows = sorted(
+                raw_results.get("_content_rows") or [],
+                key=lambda r: (-int(r["session_count"]), str(r["k"])),
+            )
+            result["top_content"] = [
+                {
+                    "content_id": row["k"],
+                    "session_count": int(row["session_count"]),
+                    "rebuffer_rate": round_fn(row.get("rebuffer_rate")) if has_bs_effective else None,
+                    "avg_bitrate": round_fn(_pick(row, "avg_br")),
+                    "avg_buffer_length": round_fn(_pick(row, "avg_bl")),
+                }
+                for row in c_rows
+            ]
 
     if req_country and has_country and has_bs_effective and sessions_known:
         co_rows = sorted(

@@ -43,6 +43,7 @@ from backend.models.analytics import SessionDetailRequest, SessionsRequest
 from backend.repositories.utils.response_cache import (
     ResponseMemo,
     client_cache_token,
+    coalesce,
     register_service_cache_invalidator,
     service_digest_key,
 )
@@ -72,6 +73,11 @@ _session_rollup_visibility_cache: BoundedTTLCache[tuple[Any, ...], bool] = Bound
     maxsize=256, ttl_seconds=5.0, name="session_gap_buckets_visibility"
 )
 _CacheRegistry.register("high_scale.sessions._session_rollup_visibility_cache", _session_rollup_visibility_cache)
+_COV_MISS = object()
+_session_rollup_coverage_cache: BoundedTTLCache[tuple[Any, ...], Any] = BoundedTTLCache(
+    maxsize=256, ttl_seconds=5.0, name="session_gap_buckets_coverage"
+)
+_CacheRegistry.register("high_scale.sessions._session_rollup_coverage_cache", _session_rollup_coverage_cache)
 
 
 def _invalidate_ja4_dict_cache(service_id: str = "") -> int:
@@ -98,8 +104,21 @@ def _invalidate_session_rollup_visibility_cache(service_id: str = "") -> int:
     return removed
 
 
+def _invalidate_session_rollup_coverage_cache(service_id: str = "") -> int:
+    if not service_id:
+        count = len(_session_rollup_coverage_cache)
+        _session_rollup_coverage_cache.clear()
+        return count
+    removed = 0
+    for key, _ in _session_rollup_coverage_cache.items():
+        if key and key[0] == service_id and _session_rollup_coverage_cache.delete(key):
+            removed += 1
+    return removed
+
+
 register_service_cache_invalidator(_invalidate_ja4_dict_cache)
 register_service_cache_invalidator(_invalidate_session_rollup_visibility_cache, on_ingest=True)
+register_service_cache_invalidator(_invalidate_session_rollup_coverage_cache, on_ingest=True)
 
 
 def _watermark_cache_key(service: HighScaleService) -> tuple[Any, ...] | None:
@@ -270,38 +289,57 @@ def _session_rollup_coverage(
         normalize_cache_bound(int_start),
         normalize_cache_bound(int_end),
     )
+    cov_key = (*vis_key, _watermark_cache_key(service))
     cached_vis = _session_rollup_visibility_cache.get(vis_key)
     if cached_vis is False:
         _log_session_rollup(service.service_id, "unfenced_cached", int_start, int_end)
         return None
-    include_visibility = cached_vis is None
-    sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets")
-    agg_table = request_aggregates_read_table()
-    agg_fence = visible_publication_fence_sql("request_aggregate")
-    gap_cond = "(has_agg = 0 AND has_sess = 1) OR (has_agg = 1 AND (has_sess = 0 OR m_sess_reqs < m_agg_reqs))"
-    select_cols = [
-        "sumIf(m_sess_reqs, NOT (" + gap_cond + ")) AS sess_reqs",
-        f"countIf(has_sess = 1 AND NOT ({gap_cond})) AS covered_buckets",
-        "countIf(has_agg = 0 AND has_sess = 1) AS orphan_buckets",
-        "countIf(has_agg = 1 AND has_sess = 0) AS uncovered_buckets",
-        "countIf(has_agg = 1 AND has_sess = 1 AND m_sess_reqs < m_agg_reqs) AS short_buckets",
-        f"countIf({gap_cond}) AS gap_count",
-        f"arraySort(groupArrayIf({_MAX_SESSION_GAP_BUCKETS})("
-        f"toUInt32(toUnixTimestamp(gap_bucket)), {gap_cond})) AS gap_buckets",
-    ]
-    if include_visibility:
-        select_cols.extend(
-            [
-                (
-                    f"(SELECT count() FROM (SELECT 1 FROM {SESSION_GAP_BUCKETS_TABLE} "
-                    "WHERE service_id={service_id:String} "
-                    "AND gap_bucket >= {sgb_start:DateTime64(3)} "
-                    "AND gap_bucket < {sgb_end:DateTime64(3)} "
-                    f"AND NOT (publication_state='visible' AND {sess_fence}) LIMIT 1)) AS s_unfenced"
-                ),
-            ]
-        )
-    cov_sql = f"""
+    if cached_vis is True:
+        cached_cov = _session_rollup_coverage_cache.get(cov_key)
+        if cached_cov is _COV_MISS:
+            return None
+        if cached_cov is not None:
+            return cached_cov
+
+    def _fetch() -> tuple[tuple[datetime, ...], tuple[tuple[datetime, datetime], ...]] | None:
+        inner_vis = _session_rollup_visibility_cache.get(vis_key)
+        if inner_vis is False:
+            _log_session_rollup(service.service_id, "unfenced_cached", int_start, int_end)
+            return None
+        if inner_vis is True:
+            inner_cov = _session_rollup_coverage_cache.get(cov_key)
+            if inner_cov is _COV_MISS:
+                return None
+            if inner_cov is not None:
+                return inner_cov
+        include_visibility = inner_vis is None
+        sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets")
+        agg_table = request_aggregates_read_table()
+        agg_fence = visible_publication_fence_sql("request_aggregate")
+        gap_cond = "(has_agg = 0 AND has_sess = 1) OR (has_agg = 1 AND (has_sess = 0 OR m_sess_reqs < m_agg_reqs))"
+        select_cols = [
+            "sumIf(m_sess_reqs, NOT (" + gap_cond + ")) AS sess_reqs",
+            f"countIf(has_sess = 1 AND NOT ({gap_cond})) AS covered_buckets",
+            "countIf(has_agg = 0 AND has_sess = 1) AS orphan_buckets",
+            "countIf(has_agg = 1 AND has_sess = 0) AS uncovered_buckets",
+            "countIf(has_agg = 1 AND has_sess = 1 AND m_sess_reqs < m_agg_reqs) AS short_buckets",
+            f"countIf({gap_cond}) AS gap_count",
+            f"arraySort(groupArrayIf({_MAX_SESSION_GAP_BUCKETS})("
+            f"toUInt32(toUnixTimestamp(gap_bucket)), {gap_cond})) AS gap_buckets",
+        ]
+        if include_visibility:
+            select_cols.extend(
+                [
+                    (
+                        f"(SELECT count() FROM (SELECT 1 FROM {SESSION_GAP_BUCKETS_TABLE} "
+                        "WHERE service_id={service_id:String} "
+                        "AND gap_bucket >= {sgb_start:DateTime64(3)} "
+                        "AND gap_bucket < {sgb_end:DateTime64(3)} "
+                        f"AND NOT (publication_state='visible' AND {sess_fence}) LIMIT 1)) AS s_unfenced"
+                    ),
+                ]
+            )
+        cov_sql = f"""
         /* sessions:rollup_coverage */
         SELECT {", ".join(select_cols)}
         FROM (
@@ -343,73 +381,81 @@ def _session_rollup_coverage(
             GROUP BY gap_bucket
         )
     """
-    cov_rows = service.client.execute(
-        cov_sql,
-        {"service_id": service.service_id, "sgb_start": int_start, "sgb_end": int_end},
-    )
-    if not cov_rows:
-        _log_session_rollup(service.service_id, "empty_coverage", int_start, int_end)
-        return None
-    cov = cov_rows[0]
-    s_unfenced = int(cov.get("s_unfenced") or 0) if include_visibility else 0
-    if include_visibility:
-        vis_clean = s_unfenced == 0
-        _session_rollup_visibility_cache[vis_key] = vis_clean
-        if not vis_clean:
-            _log_session_rollup(service.service_id, "unfenced_rows", int_start, int_end, s_unfenced=s_unfenced)
+        cov_rows = service.client.execute(
+            cov_sql,
+            {"service_id": service.service_id, "sgb_start": int_start, "sgb_end": int_end},
+        )
+        if not cov_rows:
+            _log_session_rollup(service.service_id, "empty_coverage", int_start, int_end)
+            _session_rollup_coverage_cache[cov_key] = _COV_MISS
             return None
-    covered_buckets = int(cov.get("covered_buckets") or 0)
-    orphan_buckets = int(cov.get("orphan_buckets") or 0)
-    uncovered_buckets = int(cov.get("uncovered_buckets") or 0)
-    short_buckets = int(cov.get("short_buckets") or 0)
-    gap_count = int(cov.get("gap_count") or 0)
-    sess_reqs = int(cov.get("sess_reqs") or 0)
-    if covered_buckets <= 0 or sess_reqs <= 0:
-        _log_session_rollup(
-            service.service_id,
-            "no_covered_buckets",
-            int_start,
-            int_end,
-            s_unfenced=s_unfenced,
-            covered_buckets=covered_buckets,
-            gap_count=gap_count,
-            orphan_buckets=orphan_buckets,
-            uncovered_buckets=uncovered_buckets,
-            short_buckets=short_buckets,
-        )
-        return None
-    parsed = _parse_session_gap_buckets(cov, int_start, int_end)
-    if parsed is None:
-        _log_session_rollup(
-            service.service_id,
-            "gap_limit_exceeded",
-            int_start,
-            int_end,
-            s_unfenced=s_unfenced,
-            covered_buckets=covered_buckets,
-            gap_count=gap_count,
-            orphan_buckets=orphan_buckets,
-            uncovered_buckets=uncovered_buckets,
-            short_buckets=short_buckets,
-        )
-        return None
-    gap_buckets, gap_spans = parsed
-    if gap_buckets:
-        _log_session_rollup(
-            service.service_id,
-            "stitching_gaps",
-            int_start,
-            int_end,
-            gap_buckets=gap_buckets,
-            gap_spans=gap_spans,
-            s_unfenced=s_unfenced,
-            covered_buckets=covered_buckets,
-            gap_count=gap_count,
-            orphan_buckets=orphan_buckets,
-            uncovered_buckets=uncovered_buckets,
-            short_buckets=short_buckets,
-        )
-    return gap_buckets, gap_spans
+        cov = cov_rows[0]
+        s_unfenced = int(cov.get("s_unfenced") or 0) if include_visibility else 0
+        if include_visibility:
+            vis_clean = s_unfenced == 0
+            _session_rollup_visibility_cache[vis_key] = vis_clean
+            if not vis_clean:
+                _session_rollup_coverage_cache.pop(cov_key, None)
+                _log_session_rollup(service.service_id, "unfenced_rows", int_start, int_end, s_unfenced=s_unfenced)
+                return None
+        covered_buckets = int(cov.get("covered_buckets") or 0)
+        orphan_buckets = int(cov.get("orphan_buckets") or 0)
+        uncovered_buckets = int(cov.get("uncovered_buckets") or 0)
+        short_buckets = int(cov.get("short_buckets") or 0)
+        gap_count = int(cov.get("gap_count") or 0)
+        sess_reqs = int(cov.get("sess_reqs") or 0)
+        if covered_buckets <= 0 or sess_reqs <= 0:
+            _log_session_rollup(
+                service.service_id,
+                "no_covered_buckets",
+                int_start,
+                int_end,
+                s_unfenced=s_unfenced,
+                covered_buckets=covered_buckets,
+                gap_count=gap_count,
+                orphan_buckets=orphan_buckets,
+                uncovered_buckets=uncovered_buckets,
+                short_buckets=short_buckets,
+            )
+            _session_rollup_coverage_cache[cov_key] = _COV_MISS
+            return None
+        parsed = _parse_session_gap_buckets(cov, int_start, int_end)
+        if parsed is None:
+            _log_session_rollup(
+                service.service_id,
+                "gap_limit_exceeded",
+                int_start,
+                int_end,
+                s_unfenced=s_unfenced,
+                covered_buckets=covered_buckets,
+                gap_count=gap_count,
+                orphan_buckets=orphan_buckets,
+                uncovered_buckets=uncovered_buckets,
+                short_buckets=short_buckets,
+            )
+            _session_rollup_coverage_cache[cov_key] = _COV_MISS
+            return None
+        gap_buckets, gap_spans = parsed
+        if gap_buckets:
+            _log_session_rollup(
+                service.service_id,
+                "stitching_gaps",
+                int_start,
+                int_end,
+                gap_buckets=gap_buckets,
+                gap_spans=gap_spans,
+                s_unfenced=s_unfenced,
+                covered_buckets=covered_buckets,
+                gap_count=gap_count,
+                orphan_buckets=orphan_buckets,
+                uncovered_buckets=uncovered_buckets,
+                short_buckets=short_buckets,
+            )
+        _session_rollup_coverage_cache[cov_key] = (gap_buckets, gap_spans)
+        return gap_buckets, gap_spans
+
+    result, _ = coalesce(f"hs_sess_cov:{cov_key}", _fetch)
+    return result
 
 
 def _build_session_rollup_cte(
@@ -727,6 +773,7 @@ def _build_packed_sessions_page_sql(
     sort_dir: str,
     allow_ipv6: bool = False,
     table: str | None = None,
+    assume_bounds_enforced: bool = False,
 ) -> tuple[str, dict[str, Any]] | None:
     """Pack session GROUP BY keys into fixed-width integers when all bits fit.
 
@@ -763,24 +810,44 @@ def _build_packed_sessions_page_sql(
                 "            reinterpretAsUInt128(reinterpretAsFixedString(_ip_nn)) AS _ip128_raw"
             )
             in_range_sql = (
-                f"event_timestamp >= toDateTime({base_s}, 'UTC')\n"
-                f"                AND event_timestamp < toDateTime({max_s}, 'UTC')"
+                ""
+                if assume_bounds_enforced
+                else (
+                    f"event_timestamp >= toDateTime({base_s}, 'UTC')\n"
+                    f"                AND event_timestamp < toDateTime({max_s}, 'UTC')"
+                )
             )
             ip128_expr = "_ip128_raw"
             is_v4_expr = f"bitAnd(_ip128_raw, {_V4_MAPPED_MASK_SQL}) = {_V4_MAPPED_PREFIX_SQL}"
         else:
+            range_prefix = (
+                ""
+                if assume_bounds_enforced
+                else (
+                    f"            event_timestamp >= toDateTime({base_s}, 'UTC')\n"
+                    f"                AND event_timestamp < toDateTime({max_s}, 'UTC')\n"
+                    "                AND "
+                )
+            )
+            in_range_cond = "(_is_v4 OR IPv6NumToString(_ip16) = client_ip)"
             gap_buckets_with = (
                 "\n        WITH\n"
                 "            position(client_ip, ':') = 0 AS _is_v4,\n"
                 "            IPv6StringToNumOrDefault(client_ip) AS _ip16,\n"
-                f"            event_timestamp >= toDateTime({base_s}, 'UTC')\n"
-                f"                AND event_timestamp < toDateTime({max_s}, 'UTC')\n"
-                "                AND (_is_v4 OR IPv6NumToString(_ip16) = client_ip) AS _in_range"
+                f"{range_prefix if range_prefix else '            '}{in_range_cond} AS _in_range"
             )
             in_range_sql = "_in_range"
             ip128_expr = "reinterpretAsUInt128(_ip16)"
             is_v4_expr = "_is_v4"
-        gap_buckets_select = f"""
+        jg_expr = f"""toUInt32(bitOr(
+                    bitShiftLeft(toUInt64({is_v4_expr}), {v4_shift}),
+                    bitOr(
+                        bitShiftLeft(toUInt64(transform(custom_fields['ja4'], [{ja4_keys_sql}], [{ja4_ids_sql}], {unknown_jid})), {g_bits}),
+                        toUInt64(intDiv(toInt64(toUnixTimestamp(event_timestamp)) - {base_s}, 1800))
+                    )
+                ))"""
+        if in_range_sql:
+            gap_buckets_select = f"""
             if(
                 {in_range_sql},
                 {ip128_expr},
@@ -788,15 +855,13 @@ def _build_packed_sessions_page_sql(
             ) AS ip128,
             if(
                 {in_range_sql},
-                toUInt32(bitOr(
-                    bitShiftLeft(toUInt64({is_v4_expr}), {v4_shift}),
-                    bitOr(
-                        bitShiftLeft(toUInt64(transform(custom_fields['ja4'], [{ja4_keys_sql}], [{ja4_ids_sql}], {unknown_jid})), {g_bits}),
-                        toUInt64(intDiv(toInt64(toUnixTimestamp(event_timestamp)) - {base_s}, 1800))
-                    )
-                )),
+                {jg_expr},
                 toUInt32({unknown_jg})
             ) AS jg"""
+        else:
+            gap_buckets_select = f"""
+            {ip128_expr} AS ip128,
+            {jg_expr} AS jg"""
         gap_buckets_group = "ip128, jg"
         pair_key_select = f"ip128,\n            bitShiftRight(jg, {g_bits}) AS pjf"
         pair_key_group = "ip128, pjf"
@@ -818,17 +883,21 @@ def _build_packed_sessions_page_sql(
             if is_v2
             else "IPv4StringToNumOrDefault(client_ip)"
         )
-        gap_buckets_select = f"""
-            if(
-                event_timestamp >= toDateTime({base_s}, 'UTC')
-                AND event_timestamp < toDateTime({max_s}, 'UTC'),
-                bitOr(
+        k_expr = f"""bitOr(
                     bitShiftLeft(toUInt64({ipv4_num_expr}), {ip_shift}),
                     bitOr(
                         bitShiftLeft(toUInt64(transform(custom_fields['ja4'], [{ja4_keys_sql}], [{ja4_ids_sql}], {unknown_jid})), {g_bits}),
                         toUInt64(intDiv(toInt64(toUnixTimestamp(event_timestamp)) - {base_s}, 1800))
                     )
-                ),
+                )"""
+        if assume_bounds_enforced:
+            gap_buckets_select = f"\n            {k_expr} AS k"
+        else:
+            gap_buckets_select = f"""
+            if(
+                event_timestamp >= toDateTime({base_s}, 'UTC')
+                AND event_timestamp < toDateTime({max_s}, 'UTC'),
+                {k_expr},
                 toUInt64({unknown_key})
             ) AS k"""
         gap_buckets_group = "k"
@@ -1972,6 +2041,7 @@ def sessions_endpoint(
                             sort_dir=sort_dir,
                             allow_ipv6=has_ipv6,
                             table=table,
+                            assume_bounds_enforced=not precise_bounds,
                         )
                     )
                     if packed is not None:

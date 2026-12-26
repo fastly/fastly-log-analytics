@@ -336,6 +336,7 @@ def _make_service(db: Any) -> tuple[HighScaleService, _ChdbClient]:
 def _clear_caches() -> None:
     sessions._sessions_memo.cache.clear()
     sessions._session_rollup_visibility_cache.clear()
+    sessions._session_rollup_coverage_cache.clear()
 
 
 def test_defaults_and_registry_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1106,3 +1107,195 @@ def test_sessions_rollup_partial_gap_stitching_and_logging_parity(
             assert "reason=stitching_gaps" in log_text
             assert "gap_buckets=" in log_text and "gap_spans=" in log_text and "s_unfenced=0" in log_text
             assert "198.51.100." not in log_text and "j1" not in log_text
+
+
+def test_sessions_rollup_coverage_cache_hit_watermark_and_invalidation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dataclasses import replace
+
+    from backend.repositories.utils.response_cache import invalidate_service_cache
+    from backend.utils.bounded_cache import CacheRegistry
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+    with _isolated_chdb() as (db, _name):
+        _setup_tables(db)
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "cov-ok",
+            [{"ts": datetime(2026, 12, 20, 19, 5, tzinfo=UTC), "client_ip": "198.51.100.1", "ja4": "j1"}],
+        )
+        svc, client = _make_service(db)
+        _clear_caches()
+        int_start = datetime(2026, 12, 20, 19, 0, tzinfo=UTC)
+        int_end = datetime(2026, 12, 20, 19, 30, tzinfo=UTC)
+
+        # First call populates both visibility and coverage caches.
+        client.calls.clear()
+        assert sessions._session_rollup_coverage(svc, int_start, int_end) == ((), ())
+        assert len(client.calls) == 1
+        assert len(sessions._session_rollup_visibility_cache) == 1
+        assert len(sessions._session_rollup_coverage_cache) == 1
+
+        # Warm hit skips coverage SQL completely.
+        client.calls.clear()
+        assert sessions._session_rollup_coverage(svc, int_start, int_end) == ((), ())
+        assert client.calls == []
+
+        # Watermark change misses coverage cache even while visibility stays warm.
+        bumped_svc = HighScaleService(
+            service_id=_SERVICE_ID,
+            client=client,  # type: ignore[arg-type]
+            cursor_secret=b"test-secret",
+            request_watermark=replace(svc.request_watermark, last_visible_event_id="e2"),  # type: ignore[arg-type]
+        )
+        client.calls.clear()
+        assert sessions._session_rollup_coverage(bumped_svc, int_start, int_end) == ((), ())
+        assert len(client.calls) == 1
+        assert "s_unfenced" not in client.calls[0]
+
+        # Invalidation for another service preserves entries; matching service clears them.
+        invalidate_service_cache("other-service", scope="ingest")
+        client.calls.clear()
+        assert sessions._session_rollup_coverage(bumped_svc, int_start, int_end) == ((), ())
+        assert client.calls == []
+
+        invalidate_service_cache(_SERVICE_ID, scope="ingest")
+        assert len(sessions._session_rollup_coverage_cache) == 0
+        assert len(sessions._session_rollup_visibility_cache) == 0
+        client.calls.clear()
+        assert sessions._session_rollup_coverage(svc, int_start, int_end) == ((), ())
+        assert len(client.calls) == 1 and "s_unfenced" in client.calls[0]
+
+        # Non-visibility miss (_COV_MISS) is cached and avoids repeating coverage SQL.
+        miss_start = datetime(2026, 12, 20, 20, 0, tzinfo=UTC)
+        miss_end = datetime(2026, 12, 20, 20, 30, tzinfo=UTC)
+        client.calls.clear()
+        assert sessions._session_rollup_coverage(svc, miss_start, miss_end) is None
+        assert len(client.calls) == 1
+        client.calls.clear()
+        assert sessions._session_rollup_coverage(svc, miss_start, miss_end) is None
+        assert client.calls == []
+
+        # Visibility failure evicts any stale coverage entry for the same window.
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "cov-pend",
+            [{"ts": datetime(2026, 12, 20, 19, 10, tzinfo=UTC), "client_ip": "198.51.100.2", "ja4": "j2"}],
+            sess_state="pending",
+        )
+        sessions._session_rollup_visibility_cache.clear()
+        assert len(sessions._session_rollup_coverage_cache) >= 1
+        client.calls.clear()
+        assert sessions._session_rollup_coverage(svc, int_start, int_end) is None
+        assert any("s_unfenced" in s for s in client.calls)
+        vis_key = (
+            _SERVICE_ID,
+            sessions.client_cache_token(client),
+            sessions.normalize_cache_bound(int_start),
+            sessions.normalize_cache_bound(int_end),
+        )
+        assert (*vis_key, sessions._watermark_cache_key(svc)) not in sessions._session_rollup_coverage_cache
+
+        assert CacheRegistry.clear("high_scale.sessions._session_rollup_coverage_cache") is True
+        assert len(sessions._session_rollup_coverage_cache) == 0
+
+
+def test_packed_sessions_sql_assume_bounds_enforced_chdb_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    with _isolated_chdb() as (db, _name):
+        _setup_tables(db)
+        base = datetime(2026, 12, 20, 19, 0, tzinfo=UTC)
+        end = base + timedelta(hours=1)
+        base_s = int(base.timestamp())
+        end_s = int(end.timestamp()) + 1
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "pk-b",
+            [
+                {"ts": base + timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "j1"},
+                {"ts": base + timedelta(minutes=40), "client_ip": "198.51.100.1", "ja4": "j1"},
+                {"ts": base + timedelta(minutes=10), "client_ip": "2001:db8::1", "ja4": "j2"},
+            ],
+        )
+
+        for table, allow_ipv6 in (
+            ("request_facts_v2", True),
+            ("request_facts", True),
+            ("request_facts_v2", False),
+            ("request_facts", False),
+        ):
+            where = (
+                f"service_id = '{_SERVICE_ID}' "
+                f"AND event_timestamp >= toDateTime({base_s}, 'UTC') "
+                f"AND event_timestamp < toDateTime({end_s}, 'UTC')"
+            )
+            guarded = sessions._build_packed_sessions_page_sql(
+                where,
+                ja4_values=["", "j1", "j2"],
+                base_s=base_s,
+                end_s=end_s,
+                sort_by="session_start",
+                sort_dir="desc",
+                allow_ipv6=allow_ipv6,
+                table=table,
+                assume_bounds_enforced=False,
+            )
+            enforced = sessions._build_packed_sessions_page_sql(
+                where,
+                ja4_values=["", "j1", "j2"],
+                base_s=base_s,
+                end_s=end_s,
+                sort_by="session_start",
+                sort_dir="desc",
+                allow_ipv6=allow_ipv6,
+                table=table,
+                assume_bounds_enforced=True,
+            )
+            assert guarded is not None and enforced is not None
+            g_sql, g_params = guarded
+            e_sql, e_params = enforced
+            assert "max_s" not in e_sql
+            assert e_sql.count("event_timestamp >= toDateTime(") == 1
+            assert g_sql.count("event_timestamp >= toDateTime(") == (
+                3 if (allow_ipv6 and table == "request_facts_v2") else 2
+            )
+            if allow_ipv6 and table == "request_facts":
+                assert "IPv6NumToString(_ip16) = client_ip" in e_sql
+
+            g_rows = _query_json(
+                db, _render_sql(rewrite_materialized_cf_sql(g_sql, g_params), {**g_params, "limit": 20, "offset": 0})
+            )
+            e_rows = _query_json(
+                db, _render_sql(rewrite_materialized_cf_sql(e_sql, e_params), {**e_params, "limit": 20, "offset": 0})
+            )
+            assert e_rows == g_rows
+
+        # sessions_endpoint omits redundant bounds when not precise_bounds and retains them when precise_bounds.
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+        monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+        monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
+        svc, client = _make_service(db)
+
+        _clear_caches()
+        client.calls.clear()
+        sessions.sessions_endpoint(
+            svc, SessionsRequest(sort_by="session_start", sort_dir="desc"), base.isoformat(), end.isoformat()
+        )
+        page_exact = next(s for s in client.calls if "/* sessions:page */" in s)
+        assert "max_s" not in page_exact
+        assert "event_timestamp < toDateTime(" not in page_exact
+
+        _clear_caches()
+        client.calls.clear()
+        sessions.sessions_endpoint(
+            svc,
+            SessionsRequest(sort_by="session_start", sort_dir="desc"),
+            (base + timedelta(milliseconds=250)).isoformat(),
+            end.isoformat(),
+        )
+        page_precise = next(s for s in client.calls if "/* sessions:page */" in s)
+        assert "event_timestamp < toDateTime(" in page_precise
