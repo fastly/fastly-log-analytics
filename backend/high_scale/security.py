@@ -23,6 +23,7 @@ from backend.core.clickhouse.constants import (
 from backend.core.request_telemetry import HighScaleSections, clickhouse_source
 from backend.high_scale._common import (
     _VCL_ENUM_DECODE_MAP,
+    _VIRTUAL_CSV_COLUMNS,
     REQUEST_FACTS_V2_CLIENT_IP_SQL,
     _bucket_case,
     is_real_clickhouse_client,
@@ -40,6 +41,7 @@ from backend.high_scale._common import (
 )
 from backend.high_scale.breakdowns import (
     DimensionBreakdownSpec,
+    _breakdown_sql_col,
     build_coalesced_breakdown_branch,
     build_standalone_breakdown_sql,
     shape_coalesced_breakdown_rows,
@@ -343,6 +345,7 @@ def _query_sec_agg_rollup(
     *,
     bucket_seconds: int = 3600,
     tag: str = "security_agg_rollup",
+    include_total_rows: bool = False,
 ) -> dict[str, Any]:
     from backend.high_scale.aggregate_query import (
         _hourly_edge_time_clause,
@@ -441,6 +444,7 @@ def _query_sec_agg_rollup(
         rows = service.client.execute(f"/* hs_security:{tag} */ {sql}", {**scope.params, **extra_params})
 
     total_rows = 0
+    saw_cache = False
     tls_pop = 0
     p_counts: dict[str, int] = defaultdict(int)
     ipv6_by_hour: dict[int, list[int]] = {}
@@ -449,6 +453,7 @@ def _query_sec_agg_rollup(
         dim = str(r.get("dimension") or "")
         cnt = int(r.get("cnt") or 0)
         if dim == "cache":
+            saw_cache = True
             total_rows += cnt
         elif dim == "tls_ciphers_sha":
             tls_pop += cnt
@@ -471,6 +476,8 @@ def _query_sec_agg_rollup(
     out: dict[str, Any] = {}
     if want_fp:
         out["fingerprint_coverage"] = {"tls_ciphers_sha": (tls_pop / total_rows) if total_rows > 0 else 0.0}
+        if include_total_rows and (saw_cache or not rows):
+            out["_total_rows"] = total_rows
     if want_proxy:
         out["proxy_dist"] = [
             {"type": k, "count": v} for k, v in sorted(p_counts.items(), key=lambda kv: kv[1], reverse=True) if v > 0
@@ -494,9 +501,19 @@ def _sec_combined_agg_rollup(
     sec_base_key: str | None,
     *,
     bucket_seconds: int = 3600,
+    include_total_rows: bool = False,
 ) -> dict[str, Any]:
-    bundle = _query_sec_agg_rollup(service, scope, wanted, bucket_seconds=bucket_seconds)
+    bundle = _query_sec_agg_rollup(
+        service,
+        scope,
+        wanted,
+        bucket_seconds=bucket_seconds,
+        include_total_rows=include_total_rows,
+    )
+    total_rows = bundle.pop("_total_rows", None)
     _populate_sec_memo_bundle(sec_base_key, bundle)
+    if include_total_rows and total_rows is not None:
+        bundle["_total_rows"] = total_rows
     return bundle
 
 
@@ -1431,6 +1448,8 @@ def _sec_combined_tls_ips(
     stride: int = 1,
     breakdown_sections: tuple[str, ...] | None = None,
     include_ciphers: bool | None = None,
+    fold_overview: bool = False,
+    include_unenriched_vb: bool = False,
 ) -> dict[str, Any]:
     pk_sample = _security_pk_sample_clause(scope, stride)
     sections_to_query: tuple[str, ...]
@@ -1442,6 +1461,119 @@ def _sec_combined_tls_ips(
     if not specs:
         specs = [SECURITY_BREAKDOWN_SPECS["tls_fingerprints"]]
     include_v3_col = any(spec.include_share_pct for spec in specs)
+    if fold_overview and all(_VIRTUAL_CSV_COLUMNS.get(spec.cf_key) is None for spec in specs):
+        h_countifs, h_aliases = _flat_bucket_countifs("_h", _REQ_HEADER_BUCKETS, _REQ_HEADER_LAST, "h_b")
+        c_countifs, c_aliases = _flat_bucket_countifs(
+            "_c", _CONN_REUSE_BUCKETS, _CONN_REUSE_LAST, "c_b", min_exclusive=0
+        )
+        is_v2 = _is_v2_table(scope.table)
+        ip_expr = REQUEST_FACTS_V2_CLIENT_IP_SQL if is_v2 else "client_ip"
+        ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
+        unenriched_inner = (
+            ", custom_fields['ngwaf_bot'] = '' AND position(custom_fields['waf_sig'], 'VERIFIED-BOT') > 0 "
+            "AS _has_unenriched_vb"
+            if include_unenriched_vb
+            else ""
+        )
+        unenriched_select = (
+            "countIf(_has_unenriched_vb) AS unenriched_vb" if include_unenriched_vb else "toUInt64(0) AS unenriched_vb"
+        )
+        dim_inner = ", ".join(
+            f"{_breakdown_sql_col(spec, table=scope.table)} AS _d_{i}" for i, spec in enumerate(specs)
+        )
+        dim_pass = ", ".join(f"_d_{i}" for i in range(len(specs)))
+        g_dim_selects = ", ".join(f"grouping(_d_{i}) AS g_d_{i}" for i in range(len(specs)))
+        all_g_d_one = " AND ".join(f"g_d_{i} = 1" for i in range(len(specs)))
+        g_sets = ", ".join([*(f"(_d_{i})" for i in range(len(specs))), "(_ip_k)", "()"])
+        kind_arms = ", ".join([*(f"g_d_{i} = 0, '{spec.kind_tag}'" for i, spec in enumerate(specs)), "g_ip = 0, 'ip'"])
+        k_arms = ", ".join([*(f"g_d_{i} = 0, _d_{i}" for i in range(len(specs))), "g_ip = 0, _ip_k"])
+        v1_arms = ", ".join(
+            [
+                *(
+                    f"g_d_{i} = 0, "
+                    + (f"toUInt64(uniqCombined64If(_ip, _d_{i} != ''))" if spec.include_uniq_ip else "toUInt64(0)")
+                    for i, spec in enumerate(specs)
+                ),
+                "g_ip = 0, toUInt64(ifNull(maxIf(_h, _ip_k != ''), 0))",
+            ]
+        )
+        having_parts = [
+            f"({all_g_d_one} AND g_ip = 1)",
+            "(g_ip = 0 AND _ip_k != '')",
+            *(f"(g_d_{i} = 0 AND _d_{i} != '')" for i in range(len(specs))),
+        ]
+        share_tags = [f"'{spec.kind_tag}'" for spec in specs if spec.include_share_pct]
+        asc_tags = [f"'{spec.kind_tag}'" for spec in specs if spec.tie_break_asc]
+        v3_window = (
+            f"if(kind IN ({', '.join(share_tags)}), toUInt64(sum(v2) OVER (PARTITION BY kind)), toUInt64(0)) AS v3, "
+            if share_tags
+            else ""
+        )
+        v3_outer = ", v3" if share_tags else ""
+        order_tie = f", if(kind IN ({', '.join(asc_tags)}), k, '') ASC" if asc_tags else ""
+        limit_where = " OR ".join(
+            [
+                "kind = 'ov'",
+                "(kind = 'ip' AND rn <= 10)",
+                *(f"(kind = '{spec.kind_tag}' AND rn <= {spec.limit})" for spec in specs),
+            ]
+        )
+        ov_cols = ", ".join([*(a for a, _ in h_aliases), *(a for a, _ in c_aliases), "unenriched_vb"])
+        sql = (
+            f"SELECT kind, k, v1, v2{v3_outer}, {ov_cols} FROM ("
+            f"SELECT kind, k, v1, v2, {v3_window}"
+            f"row_number() OVER (PARTITION BY kind ORDER BY if(kind = 'ip', v1, v2) DESC{order_tie}) AS rn, "
+            f"{ov_cols} FROM ("
+            f"SELECT {g_dim_selects}, grouping(_ip_k) AS g_ip, "
+            f"multiIf({kind_arms}, 'ov') AS kind, "
+            f"multiIf({k_arms}, '') AS k, "
+            f"multiIf({v1_arms}, toUInt64(0)) AS v1, "
+            f"if(g_ip = 0 OR ({all_g_d_one}), toUInt64(0), toUInt64(count())) AS v2, "
+            f"{h_countifs}, {c_countifs}, {unenriched_select} "
+            "FROM ("
+            f"SELECT _ip, _h, _c, if(_has_ip AND isNotNull(_h), _ip, '') AS _ip_k, {dim_pass}"
+            f"{', _has_unenriched_vb' if include_unenriched_vb else ''} FROM ("
+            f"SELECT {ip_expr} AS _ip, {ip_non_empty} AS _has_ip, "
+            f"{_req_header_bytes_expr(scope.table)} AS _h, "
+            f"{_conn_requests_expr(scope.table)} AS _c, "
+            f"{dim_inner}{unenriched_inner} "
+            f"FROM {scope.table} PREWHERE __WHERE__{pk_sample})) "
+            f"GROUP BY GROUPING SETS ({g_sets}) "
+            f"HAVING {' OR '.join(having_parts)})) "
+            f"WHERE {limit_where}"
+        )
+        rows = _run(service, scope, "tls_and_ips", sql)
+        ips = [
+            shape_security_top_ip_header_row(r["k"], r["v1"], mask_ips=mask_ips)
+            for r in rows
+            if str(r.get("kind") or "") == "ip"
+        ]
+        ips.sort(key=lambda x: x["max_header"], reverse=True)
+        h_counts: dict[str, int] = defaultdict(int)
+        c_counts: dict[str, int] = defaultdict(int)
+        unenriched_vb = 0
+        for r in rows:
+            if str(r.get("kind") or "") != "ov":
+                continue
+            unenriched_vb += int(r.get("unenriched_vb") or 0)
+            for alias, label in h_aliases:
+                if cnt := int(r.get(alias) or 0):
+                    h_counts[label] += cnt * stride
+            for alias, label in c_aliases:
+                if cnt := int(r.get(alias) or 0):
+                    c_counts[label] += cnt * stride
+        h_order = [*(lbl for _, lbl in _REQ_HEADER_BUCKETS), _REQ_HEADER_LAST]
+        c_order = [*(lbl for _, lbl in _CONN_REUSE_BUCKETS), _CONN_REUSE_LAST]
+        folded_bundle: dict[str, Any] = {
+            "top_ips_header": ips,
+            "req_size_dist": [{"bucket": b, "count": h_counts[b]} for b in h_order if h_counts.get(b, 0) > 0],
+            "conn_reuse_dist": [{"bucket": b, "count": c_counts[b]} for b in c_order if c_counts.get(b, 0) > 0],
+        }
+        for spec in specs:
+            folded_bundle[spec.section] = shape_coalesced_breakdown_rows(spec, rows, stride=stride)
+        _populate_sec_memo_bundle(sec_base_key, folded_bundle)
+        folded_bundle["_unenriched_vb"] = unenriched_vb
+        return folded_bundle
     parts = [
         build_coalesced_breakdown_branch(spec, pk_sample=pk_sample, include_v3_col=include_v3_col, table=scope.table)
         for spec in specs
@@ -1653,6 +1785,13 @@ def security_aggregates(
             else ()
         )
         coalesced_breakdown_set = frozenset(coalesced_breakdowns)
+        fold_overview_in_tls_ips = (
+            use_combined_tls_ips
+            and use_combined_overview
+            and agg_eligible
+            and not fold_vb_in_overview
+            and all(_VIRTUAL_CSV_COLUMNS.get(SECURITY_BREAKDOWN_SPECS[s].cf_key) is None for s in coalesced_breakdowns)
+        )
         need_budget = use_combined_tls_ips or use_combined_overview or want("bot_efficiency") or want("proxies")
         need_stride = (
             need_budget
@@ -1662,6 +1801,29 @@ def security_aggregates(
                 for spec in SECURITY_BREAKDOWN_SPECS.values()
             )
         )
+        trace = HighScaleSections(service.service_id, "security")
+        res: dict[str, Any] = {}
+        prefetch_agg_rollup = (
+            need_stride and is_real_ch and use_combined_agg_rollup and "fingerprint_coverage" in wanted_agg_rollup
+        )
+        prefetched_total_rows: int | None = None
+        if prefetch_agg_rollup:
+            agg_bundle = trace.run(
+                "_combined_agg_rollup",
+                lambda: _sec_combined_agg_rollup(
+                    service,
+                    scope,
+                    wanted_agg_rollup,
+                    sec_base_key,
+                    bucket_seconds=bucket_seconds,
+                    include_total_rows=True,
+                ),
+                source="projection",
+            )
+            raw_total = agg_bundle.pop("_total_rows", None)
+            if raw_total is not None:
+                prefetched_total_rows = int(raw_total)
+            res.update(agg_bundle)
         span_s = (
             (scope.end - scope.start).total_seconds() if (scope.start is not None and scope.end is not None) else 0.0
         )
@@ -1676,11 +1838,23 @@ def security_aggregates(
             else 1
         )
         if need_stride and is_real_ch:
-            from backend.high_scale.network import _hs_estimated_window_rows, _network_row_count_stride
-
-            est_rows = _hs_estimated_window_rows(
-                service.client, service.service_id, scope.start, scope.end, query_aggregates=True
+            from backend.high_scale.network import (
+                _hs_estimated_window_rows,
+                _network_row_count_stride,
+                _window_rows_cache,
+                _window_rows_cache_key,
             )
+
+            if prefetched_total_rows is not None:
+                est_rows: float | None = float(prefetched_total_rows)
+                if (
+                    key_info := _window_rows_cache_key(service.client, service.service_id, scope.start, scope.end)
+                ) is not None:
+                    _window_rows_cache[key_info[0]] = est_rows
+            else:
+                est_rows = _hs_estimated_window_rows(
+                    service.client, service.service_id, scope.start, scope.end, query_aggregates=True
+                )
             if est_rows is not None:
                 row_stride = _network_row_count_stride(est_rows)
                 if row_stride > 1:
@@ -1701,6 +1875,8 @@ def security_aggregates(
                     sec_base_key,
                     stride=stride,
                     breakdown_sections=coalesced_breakdowns,
+                    fold_overview=fold_overview_in_tls_ips,
+                    include_unenriched_vb=include_unenriched_vb and fold_overview_in_tls_ips,
                 ),
             ),
             *(
@@ -1713,7 +1889,7 @@ def security_aggregates(
             ),
             (
                 "_combined_agg_rollup",
-                use_combined_agg_rollup,
+                use_combined_agg_rollup and not prefetch_agg_rollup,
                 lambda: _sec_combined_agg_rollup(
                     service,
                     scope,
@@ -1724,7 +1900,7 @@ def security_aggregates(
             ),
             (
                 "_combined_overview",
-                use_combined_overview,
+                use_combined_overview and not fold_overview_in_tls_ips,
                 lambda: _sec_combined_overview(
                     service,
                     scope,
@@ -1819,8 +1995,6 @@ def security_aggregates(
             if w
         ]
 
-        trace = HighScaleSections(service.service_id, "security")
-
         def source_for(key: str) -> Literal["fact", "projection", "mixed", "unknown"]:
             if key == "ngwaf_configured":
                 return "unknown"
@@ -1838,7 +2012,6 @@ def security_aggregates(
                 else "fact"
             )
 
-        res: dict[str, Any] = {}
         unenriched_vb = 0
         for k, val in trace.run_parallel(
             tasks,
@@ -1856,6 +2029,12 @@ def security_aggregates(
                 for ok in overview_keys:
                     if ok in val and want(ok):
                         res[ok] = val[ok]
+            elif k == "_combined_tls_ips" and fold_overview_in_tls_ips:
+                unenriched_vb = int(val.pop("_unenriched_vb", 0) or 0)
+                for bk, bv in val.items():
+                    if bk in ("req_size_dist", "conn_reuse_dist") and not want(bk):
+                        continue
+                    res[bk] = bv
             elif k in ("_combined_agg_rollup", "_combined_ngwaf", "_combined_tls_ips"):
                 res.update(val)
             else:

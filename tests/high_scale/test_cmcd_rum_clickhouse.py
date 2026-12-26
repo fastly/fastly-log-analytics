@@ -43,6 +43,7 @@ def _stub_and_clear_caches(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hs_cmcd, "_asn_names", lambda _sid, _asns: {7922: "Comcast"})
     hs_cmcd._memo.cache.clear()
     hs_rum._rum_memo.cache.clear()
+    hs_rum._rum_probe_memo.cache.clear()
 
 
 def test_cmcd_sample_stride_tiers() -> None:
@@ -755,37 +756,33 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
                     "error_rate": 16.666,
                     "page_rn": 1,
                 },
-            ]
-        if "/* rum_analytics_vitals */" in sql:
-            return [{"metric_name": "lcp", "p75": 2200.0, "total": 10, "good": 8, "ni": 2, "poor": 0}]
-        if "/* rum_analytics_environments */" in sql:
-            return [
                 {
-                    "env_browser": "Chrome",
-                    "env_os": "Unknown",
-                    "env_device": "Unknown",
-                    "beacons": 10,
-                    "g_browser": 0,
-                    "g_os": 1,
-                    "g_device": 1,
+                    "kind": "vital",
+                    "bucket": "1970-01-01 00:00:00",
+                    "path": "lcp",
+                    "v_p75": 2200.0,
+                    "v_total": 10,
+                    "v_good": 8,
+                    "v_ni": 2,
+                    "v_poor": 0,
                 },
                 {
-                    "env_browser": "Unknown",
-                    "env_os": "macOS",
-                    "env_device": "Unknown",
-                    "beacons": 10,
-                    "g_browser": 1,
-                    "g_os": 0,
-                    "g_device": 1,
+                    "kind": "env_browser",
+                    "bucket": "1970-01-01 00:00:00",
+                    "path": "Chrome",
+                    "views": 10,
                 },
                 {
-                    "env_browser": "Unknown",
-                    "env_os": "Unknown",
-                    "env_device": "Desktop",
-                    "beacons": 10,
-                    "g_browser": 1,
-                    "g_os": 1,
-                    "g_device": 0,
+                    "kind": "env_os",
+                    "bucket": "1970-01-01 00:00:00",
+                    "path": "macOS",
+                    "views": 10,
+                },
+                {
+                    "kind": "env_device",
+                    "bucket": "1970-01-01 00:00:00",
+                    "path": "Desktop",
+                    "views": 10,
                 },
             ]
         if "/* rum_analytics_exceptions */" in sql:
@@ -822,13 +819,11 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
             },
         )
 
-    assert len(client.calls) == 7
+    assert len(client.calls) == 5
     markers = {re.search(r"/\* (\w+) \*/", sql).group(1) for sql, _, _ in client.calls}  # type: ignore[union-attr]
     assert markers == {
         "rum_analytics_sample_rate_probe",
         "rum_analytics_counts_trends_pages",
-        "rum_analytics_vitals",
-        "rum_analytics_environments",
         "rum_analytics_exceptions",
         "rum_analytics_slowest_rids",
         "rum_analytics_slowest",
@@ -856,13 +851,15 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
             assert "metric_name != 'ttlb'" in sql
 
     rate_probe_sql = next(sql for sql, _, _ in client.calls if "rum_analytics_sample_rate_probe" in sql)
-    assert "'ttlb' AS kind" in rate_probe_sql
+    assert rate_probe_sql.count("FROM rum_vitals_facts") == 1
+    assert "if(metric_name = 'ttlb', 'ttlb', 'vitals') AS kind" in rate_probe_sql
 
     ctp_sql = next(sql for sql, _, _ in client.calls if "rum_analytics_counts_trends_pages" in sql)
     assert "uniqCombined64(" in ctp_sql and "maxMapIf(" not in ctp_sql
-    env_sql = next(sql for sql, _, _ in client.calls if "rum_analytics_environments" in sql)
-    assert "uniqCombined64(" in env_sql and "maxMapIf(" not in env_sql
-    assert "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" in ctp_sql
+    assert (
+        "GROUP BY GROUPING SETS ((bucket_col), (pathname), (), "
+        "(src, metric_name_l), (src, browser), (src, os), (src, device))" in ctp_sql
+    )
     assert "cityHash64(" in ctp_sql
     assert "WHERE kind != 'page' OR page_rn <= 5" in ctp_sql
 
