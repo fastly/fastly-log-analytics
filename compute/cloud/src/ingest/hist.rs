@@ -94,6 +94,7 @@ const OVER: i16 = i16::MAX;
 /// `min`/`max` are clamped to `±LIMIT` so their zigzag fits a JS number exactly; slots are not.
 const LIMIT: i64 = (1 << 52) - 1;
 pub(crate) const DENSE_PROMOTE_AT: usize = 16;
+pub(crate) const DENSE_PROMOTE_MIN_COUNT: u32 = 64;
 
 const SLOT_LUT_LEN: usize = 20 * 64;
 
@@ -657,13 +658,13 @@ pub(crate) struct DenseHist {
     pub(crate) over: u64,
     pub(crate) min: i64,
     pub(crate) max: i64,
-    pub(crate) counts: Box<[u64; BUCKETS]>,
+    pub(crate) counts: Box<[u32; BUCKETS]>,
     pub(crate) extra: Vec<Bucket>,
 }
 
 impl DenseHist {
     fn from_hist(h: Hist) -> Box<Self> {
-        let mut counts: Box<[u64; BUCKETS]> = vec![0u64; BUCKETS]
+        let mut counts: Box<[u32; BUCKETS]> = vec![0u32; BUCKETS]
             .into_boxed_slice()
             .try_into()
             .expect("vec length equals BUCKETS");
@@ -672,9 +673,15 @@ impl DenseHist {
             let s = b.slot();
             if (0..BUCKETS as i16).contains(&s) {
                 let c = &mut counts[s as usize];
-                *c = c.saturating_add(b.count()).min(MAX_BUCKET_COUNT);
+                let total = u64::from(*c).saturating_add(b.count());
+                if total <= u64::from(u32::MAX) {
+                    *c = total as u32;
+                } else {
+                    *c = u32::MAX;
+                    Self::add_extra(&mut extra, s, total - u64::from(u32::MAX));
+                }
             } else {
-                extra.push(b);
+                Self::add_extra(&mut extra, s, b.count());
             }
         }
         Box::new(Self {
@@ -687,8 +694,25 @@ impl DenseHist {
         })
     }
 
+    fn add_extra(extra: &mut Vec<Bucket>, s: i16, n: u64) {
+        match extra.binary_search_by_key(&s, |b| b.slot()) {
+            Ok(at) => extra[at].add_saturating(n),
+            Err(at) => {
+                let next_len = extra.len() + 1;
+                grow_buckets(extra, next_len);
+                extra.insert(at, Bucket::new(s, n));
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_overflow(extra: &mut Vec<Bucket>, s: i16, n: u64) {
+        Self::add_extra(extra, s, n);
+    }
+
     #[inline]
-    fn add_slot(&mut self, v: i64, s: i16) {
+    pub(crate) fn add_slot(&mut self, v: i64, s: i16) {
         let v = v.clamp(-LIMIT, LIMIT);
         self.min = self.min.min(v);
         self.max = self.max.max(v);
@@ -697,16 +721,13 @@ impl DenseHist {
             OVER => self.over = self.over.saturating_add(1),
             s if (0..BUCKETS as i16).contains(&s) => {
                 let c = &mut self.counts[s as usize];
-                *c = c.saturating_add(1).min(MAX_BUCKET_COUNT);
-            }
-            _ => match self.extra.binary_search_by_key(&s, |b| b.slot()) {
-                Ok(at) => self.extra[at].add_saturating(1),
-                Err(at) => {
-                    let next_len = self.extra.len() + 1;
-                    grow_buckets(&mut self.extra, next_len);
-                    self.extra.insert(at, Bucket::new(s, 1));
+                if let Some(next) = c.checked_add(1) {
+                    *c = next;
+                } else {
+                    Self::add_overflow(&mut self.extra, s, 1);
                 }
-            },
+            }
+            _ => Self::add_extra(&mut self.extra, s, 1),
         }
     }
 
@@ -717,11 +738,47 @@ impl DenseHist {
             && self.counts.iter().all(|&c| c == 0)
     }
 
+    /// Visits all non-zero buckets in ascending slot order, summing `counts[i]` with any
+    /// overflow entries stored in `extra` and clamping each bucket to `MAX_BUCKET_COUNT`.
+    #[inline]
+    fn for_each_bucket(&self, mut f: impl FnMut(i16, u64)) {
+        let mut ei = 0;
+        while ei < self.extra.len() && self.extra[ei].slot() < 0 {
+            let b = self.extra[ei];
+            f(b.slot(), b.count());
+            ei += 1;
+        }
+        for (i, &c) in self.counts.iter().enumerate() {
+            let slot = i as i16;
+            let mut extra_count = 0u64;
+            while ei < self.extra.len() && self.extra[ei].slot() == slot {
+                extra_count = extra_count.saturating_add(self.extra[ei].count());
+                ei += 1;
+            }
+            let total = u64::from(c)
+                .saturating_add(extra_count)
+                .min(MAX_BUCKET_COUNT);
+            if total != 0 {
+                f(slot, total);
+            }
+        }
+        while ei < self.extra.len() {
+            let b = self.extra[ei];
+            f(b.slot(), b.count());
+            ei += 1;
+        }
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        let mut total = self.under.saturating_add(self.over);
+        self.for_each_bucket(|_, c| total = total.saturating_add(c));
+        total
+    }
+
     pub(crate) fn encode_into(&self, out: &mut Vec<u8>) -> bool {
         if self.is_empty() {
             return false;
         }
-        let neg_end = self.extra.partition_point(|b| b.slot() < 0);
         let non_zero = self.counts.iter().filter(|&&c| c != 0).count();
         out.reserve(12 + (self.extra.len() + non_zero) * 4);
         out.push(VERSION_V3);
@@ -729,35 +786,18 @@ impl DenseHist {
         varint::put(out, self.over);
         varint::put(out, zigzag(self.min));
         varint::put(out, zigzag(self.max));
-        for b in &self.extra[..neg_end] {
-            varint::put(out, zigzag(i64::from(b.slot())));
-            varint::put(out, b.count());
-        }
-        for (i, &c) in self.counts.iter().enumerate() {
-            if c != 0 {
-                varint::put(out, zigzag(i as i64));
-                varint::put(out, c.min(MAX_BUCKET_COUNT));
-            }
-        }
-        for b in &self.extra[neg_end..] {
-            varint::put(out, zigzag(i64::from(b.slot())));
-            varint::put(out, b.count());
-        }
+        self.for_each_bucket(|slot, total| {
+            varint::put(out, zigzag(i64::from(slot)));
+            varint::put(out, total);
+        });
         true
     }
 
     #[cfg(test)]
     pub(crate) fn into_hist(self) -> Hist {
-        let neg_end = self.extra.partition_point(|b| b.slot() < 0);
         let non_zero = self.counts.iter().filter(|&&c| c != 0).count();
         let mut buckets = Vec::with_capacity(self.extra.len() + non_zero);
-        buckets.extend_from_slice(&self.extra[..neg_end]);
-        for (i, &c) in self.counts.iter().enumerate() {
-            if c != 0 {
-                buckets.push(Bucket::new(i as i16, c));
-            }
-        }
-        buckets.extend_from_slice(&self.extra[neg_end..]);
+        self.for_each_bucket(|slot, total| buckets.push(Bucket::new(slot, total)));
         Hist {
             under: self.under,
             over: self.over,
@@ -770,13 +810,17 @@ impl DenseHist {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AccumHist {
-    Sparse(Hist),
+    Sparse { hist: Hist, obs: u32 },
+    SparseCapped(Hist),
     Dense(Box<DenseHist>),
 }
 
 impl Default for AccumHist {
     fn default() -> Self {
-        Self::Sparse(Hist::default())
+        Self::Sparse {
+            hist: Hist::default(),
+            obs: 0,
+        }
     }
 }
 
@@ -784,34 +828,50 @@ impl AccumHist {
     #[inline]
     pub(crate) fn add_slot_budget(&mut self, v: i64, s: i16, dense_left: &mut usize) {
         match self {
-            Self::Sparse(h) => {
-                if h.buckets.len() >= DENSE_PROMOTE_AT
-                    && *dense_left > 0
-                    && (0..BUCKETS as i16).contains(&s)
-                {
-                    let mut dense = DenseHist::from_hist(std::mem::take(h));
-                    *dense_left -= 1;
-                    dense.add_slot(v, s);
-                    *self = Self::Dense(dense);
-                } else {
-                    h.add_slot(v, s);
+            Self::Sparse { hist, obs } => {
+                let next_obs = obs.saturating_add(1);
+                *obs = next_obs;
+                if next_obs >= DENSE_PROMOTE_MIN_COUNT && hist.buckets.len() >= DENSE_PROMOTE_AT {
+                    if *dense_left == 0 {
+                        let mut h = std::mem::take(hist);
+                        h.add_slot(v, s);
+                        *self = Self::SparseCapped(h);
+                        return;
+                    }
+                    if (0..BUCKETS as i16).contains(&s) {
+                        let mut dense = DenseHist::from_hist(std::mem::take(hist));
+                        *dense_left -= 1;
+                        dense.add_slot(v, s);
+                        *self = Self::Dense(dense);
+                        return;
+                    }
                 }
+                hist.add_slot(v, s);
             }
+            Self::SparseCapped(h) => h.add_slot(v, s),
             Self::Dense(d) => d.add_slot(v, s),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn count(&self) -> u64 {
+        match self {
+            Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.count(),
+            Self::Dense(d) => d.count(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn encode_into(&self, out: &mut Vec<u8>) -> bool {
         match self {
-            Self::Sparse(h) => h.encode_into(out),
+            Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.encode_into(out),
             Self::Dense(d) => d.encode_into(out),
         }
     }
 
     pub(crate) fn to_bytes(&self) -> Option<Vec<u8>> {
         match self {
-            Self::Sparse(h) => h.to_bytes(),
+            Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.to_bytes(),
             Self::Dense(d) => {
                 let mut out = Vec::new();
                 d.encode_into(&mut out).then_some(out)
@@ -822,7 +882,7 @@ impl AccumHist {
     #[cfg(test)]
     pub(crate) fn into_hist(self) -> Hist {
         match self {
-            Self::Sparse(h) => h,
+            Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist,
             Self::Dense(d) => d.into_hist(),
         }
     }
@@ -1078,27 +1138,35 @@ mod tests {
 
     #[test]
     fn accum_hist_promotes_with_budget_and_matches_hist_bytes() {
+        assert_eq!(std::mem::size_of::<[u32; BUCKETS]>(), 2688);
+        assert_eq!(std::mem::size_of::<AccumHist>(), 64);
+
+        fn push_pair(acc: &mut AccumHist, plain: &mut Hist, v: i64, s: i16, left: &mut usize) {
+            acc.add_slot_budget(v, s, left);
+            plain.add_slot(v, s);
+        }
+
         let mut capped = AccumHist::default();
         let mut plain_capped = Hist::default();
         let mut zero_left = 0usize;
         for i in 0..24i64 {
             let v = BOUNDS[i as usize * 10];
-            let s = slot(v);
-            capped.add_slot_budget(v, s, &mut zero_left);
-            plain_capped.add_slot(v, s);
+            push_pair(&mut capped, &mut plain_capped, v, slot(v), &mut zero_left);
         }
-        assert!(matches!(capped, AccumHist::Sparse(_)));
+        assert!(matches!(capped, AccumHist::Sparse { .. }));
+        for _ in 24..DENSE_PROMOTE_MIN_COUNT as i64 {
+            let v = BOUNDS[0];
+            push_pair(&mut capped, &mut plain_capped, v, slot(v), &mut zero_left);
+        }
+        assert!(matches!(capped, AccumHist::SparseCapped(_)));
         assert_eq!(zero_left, 0);
         assert_eq!(capped.to_bytes(), plain_capped.to_bytes());
+        assert_eq!(capped.count(), plain_capped.count());
         assert_eq!(capped.into_hist(), plain_capped);
 
         let mut acc = AccumHist::default();
         let mut plain = Hist::default();
         let mut dense_left = 1usize;
-        fn push_pair(acc: &mut AccumHist, plain: &mut Hist, v: i64, s: i16, left: &mut usize) {
-            acc.add_slot_budget(v, s, left);
-            plain.add_slot(v, s);
-        }
         push_pair(&mut acc, &mut plain, 25, -10, &mut dense_left);
         push_pair(
             &mut acc,
@@ -1111,7 +1179,9 @@ mod tests {
             let v = BOUNDS[i * 20];
             push_pair(&mut acc, &mut plain, v, slot(v), &mut dense_left);
         }
-        assert!(matches!(acc, AccumHist::Sparse(ref h) if h.buckets.len() == DENSE_PROMOTE_AT));
+        assert!(
+            matches!(acc, AccumHist::Sparse { ref hist, obs: 16 } if hist.buckets.len() == DENSE_PROMOTE_AT)
+        );
         assert_eq!(dense_left, 1);
 
         push_pair(&mut acc, &mut plain, 0, UNDER, &mut dense_left);
@@ -1125,7 +1195,19 @@ mod tests {
             BUCKETS as i16 + 9,
             &mut dense_left,
         );
-        assert!(matches!(acc, AccumHist::Sparse(_)));
+        assert!(matches!(acc, AccumHist::Sparse { obs: 21, .. }));
+        assert_eq!(dense_left, 1);
+
+        let v0 = BOUNDS[0];
+        let s0 = slot(v0);
+        for _ in 21..(DENSE_PROMOTE_MIN_COUNT as usize - 1) {
+            push_pair(&mut acc, &mut plain, v0, s0, &mut dense_left);
+        }
+        assert!(matches!(acc, AccumHist::Sparse { obs: 63, .. }));
+        assert_eq!(dense_left, 1);
+
+        push_pair(&mut acc, &mut plain, 12, -50, &mut dense_left);
+        assert!(matches!(acc, AccumHist::Sparse { obs: 64, .. }));
         assert_eq!(dense_left, 1);
 
         let trigger_v = BOUNDS[400];
@@ -1161,6 +1243,7 @@ mod tests {
         assert!(plain.encode_into(&mut plain_bytes));
         assert_eq!(acc_bytes, plain_bytes);
         assert_eq!(acc.to_bytes(), plain.to_bytes());
+        assert_eq!(acc.count(), plain.count());
         assert_eq!(acc.into_hist(), plain);
 
         let empty_dense = AccumHist::Dense(DenseHist::from_hist(Hist::default()));
@@ -1168,20 +1251,118 @@ mod tests {
         assert!(!empty_dense.encode_into(&mut empty_out));
         assert!(empty_out.is_empty());
         assert_eq!(empty_dense.to_bytes(), None);
+        assert_eq!(empty_dense.count(), 0);
         assert!(empty_dense.into_hist().is_empty());
 
         let mut clamped = DenseHist::from_hist(Hist::default());
         clamped.min = BOUNDS[7];
         clamped.max = BOUNDS[7];
-        clamped.counts[7] = u64::MAX;
+        clamped.counts[7] = u32::MAX;
+        clamped.extra.push(Bucket::new(7, MAX_BUCKET_COUNT));
         let clamped_acc = AccumHist::Dense(clamped);
         let mut clamped_out = Vec::new();
         assert!(clamped_acc.encode_into(&mut clamped_out));
         let decoded = Hist::from_bytes(&clamped_out).unwrap();
         assert_eq!(decoded.buckets, vec![Bucket::new(7, MAX_BUCKET_COUNT)]);
+        assert_eq!(clamped_acc.count(), MAX_BUCKET_COUNT);
         assert_eq!(
             clamped_acc.into_hist().buckets,
             vec![Bucket::new(7, MAX_BUCKET_COUNT)]
         );
+    }
+
+    #[test]
+    fn dense_hist_u32_overflow_matches_hist_bit_identically() {
+        let target_count = u64::from(u32::MAX) + 5;
+        let v = BOUNDS[7];
+        let over_s = BUCKETS as i16 + 5;
+
+        let mut dense = DenseHist::from_hist(Hist {
+            under: 1,
+            over: 2,
+            min: 25,
+            max: 80_000_000,
+            buckets: vec![Bucket::new(-10, 3), Bucket::new(over_s, 4)],
+        });
+        dense.counts[7] = u32::MAX - 2;
+        for _ in 0..7 {
+            dense.add_slot(v, 7);
+        }
+        assert_eq!(dense.counts[7], u32::MAX);
+        assert_eq!(
+            dense.extra,
+            vec![
+                Bucket::new(-10, 3),
+                Bucket::new(7, 5),
+                Bucket::new(over_s, 4),
+            ]
+        );
+
+        let plain = Hist {
+            under: 1,
+            over: 2,
+            min: 25,
+            max: 80_000_000,
+            buckets: vec![
+                Bucket::new(-10, 3),
+                Bucket::new(7, target_count),
+                Bucket::new(over_s, 4),
+            ],
+        };
+        let mut dense_bytes = Vec::new();
+        let mut plain_bytes = Vec::new();
+        assert!(dense.encode_into(&mut dense_bytes));
+        assert!(plain.encode_into(&mut plain_bytes));
+        assert_eq!(dense_bytes, plain_bytes);
+        assert_eq!(dense.count(), plain.count());
+        assert_eq!(dense.into_hist(), plain);
+
+        let mut promoted = DenseHist::from_hist(plain.clone());
+        assert_eq!(promoted.counts[7], u32::MAX);
+        assert_eq!(
+            promoted.extra,
+            vec![
+                Bucket::new(-10, 3),
+                Bucket::new(7, 5),
+                Bucket::new(over_s, 4),
+            ]
+        );
+        promoted.add_slot(v, 7);
+        promoted.add_slot(v, 7);
+        let mut plain_plus = plain;
+        plain_plus.add_slot(v, 7);
+        plain_plus.add_slot(v, 7);
+        let mut promoted_bytes = Vec::new();
+        let mut plain_plus_bytes = Vec::new();
+        assert!(promoted.encode_into(&mut promoted_bytes));
+        assert!(plain_plus.encode_into(&mut plain_plus_bytes));
+        assert_eq!(promoted_bytes, plain_plus_bytes);
+        assert_eq!(promoted.count(), plain_plus.count());
+        assert_eq!(promoted.into_hist(), plain_plus);
+
+        let mut sat = DenseHist::from_hist(Hist {
+            under: 0,
+            over: 0,
+            min: v,
+            max: v,
+            buckets: vec![Bucket::new(7, MAX_BUCKET_COUNT)],
+        });
+        for _ in 0..3 {
+            sat.add_slot(v, 7);
+        }
+        let sat_plain = Hist {
+            under: 0,
+            over: 0,
+            min: v,
+            max: v,
+            buckets: vec![Bucket::new(7, MAX_BUCKET_COUNT)],
+        };
+        let mut sat_bytes = Vec::new();
+        let mut sat_plain_bytes = Vec::new();
+        assert!(sat.encode_into(&mut sat_bytes));
+        assert!(sat_plain.encode_into(&mut sat_plain_bytes));
+        assert_eq!(sat_bytes, sat_plain_bytes);
+        assert_eq!(sat.count(), MAX_BUCKET_COUNT);
+        assert_eq!(sat.into_hist(), sat_plain);
     }
 }
