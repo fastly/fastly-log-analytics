@@ -1374,8 +1374,9 @@ fn collect(
     let mut effective_svc_base: u64 = 0;
     let mut svc_epoch_archived_in_kv: usize = 0;
     let mut queues: [std::collections::VecDeque<SourceId>; CLASSES] = Default::default();
-    queues[0].extend(buckets.into_iter().map(SourceId::Bucket));
-    queues[1].extend(outbox.into_iter().map(SourceId::Outbox));
+    // Schedule Outbox ahead of Bucket so continuous telemetry cannot starve old outbox drains.
+    queues[0].extend(outbox.into_iter().map(SourceId::Outbox));
+    queues[1].extend(buckets.into_iter().map(SourceId::Bucket));
     queues[2].extend(auth.into_iter().map(|(_, key)| SourceId::Auth(key)));
     if spare(1, 0, true) > 1 {
         if let Some(record) = runtime.admin_get(&format!("svc:{sid}"))? {

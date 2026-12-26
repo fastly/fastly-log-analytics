@@ -1241,7 +1241,7 @@ DETECTIONS: dict[str, Detection] = {
     "crawler_disparity": Detection(
         ("ua", "referer", "ip", "resp_bytes"),
         f""" , pre AS (SELECT ua, referer, ip, _sample_weight, is_w, is_b, is_bot_ua, bot_resp_bytes,
-            if(NOT is_bot_ua AND ip != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0) AS is_ref_ua
+            if(NOT is_bot_ua AND ip != '' AND ua != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), 0) AS is_ref_ua
         FROM base),
     tagged AS (SELECT ip, referer, bot_resp_bytes, _sample_weight, is_w, is_b, is_bot_ua,
             if(is_bot_ua, lower(ua), '') AS ua_lower,
@@ -1393,7 +1393,7 @@ def _base_sql(
             bot_rb = f"if(is_bot_ua AND {rb_raw} != '', coalesce(toInt64OrNull({rb_raw}), toInt64(0)), toInt64(0))"
         projection = (
             f"{ua_col} AS ua, {_column_expr('referer', target)} AS referer, {_column_expr('ip', target)} AS ip, "
-            f"multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES}) AS is_bot_ua, "
+            f"if({ua_col} != '', multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES}), 0) AS is_bot_ua, "
             f"{bot_rb} AS bot_resp_bytes"
         )
     elif insight_id == "low_and_slow":

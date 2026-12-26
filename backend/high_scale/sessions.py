@@ -205,17 +205,6 @@ def _session_rollup_coverage_ok(service: HighScaleService, int_start: datetime, 
                     "AND gap_bucket < {sgb_end:DateTime64(3)} "
                     f"AND NOT (publication_state='visible' AND {sess_fence}) LIMIT 1)) AS s_unfenced"
                 ),
-                (
-                    "(SELECT count() FROM ("
-                    "SELECT 1 FROM high_scale_batch_publications "
-                    "WHERE service_id={service_id:String} "
-                    "AND domain = 'session_gap_buckets' "
-                    "AND updated_at >= now() - INTERVAL 300 SECOND "
-                    "AND {sgb_end:DateTime64(3)} >= now() - INTERVAL 300 SECOND "
-                    "GROUP BY domain, generation, batch_id "
-                    "HAVING argMax(publication_state, manifest_version) != 'visible' "
-                    "LIMIT 1)) AS pending_receipts"
-                ),
             ]
         )
     cov_sql = f"""
@@ -268,7 +257,7 @@ def _session_rollup_coverage_ok(service: HighScaleService, int_start: datetime, 
         return False
     cov = cov_rows[0]
     if include_visibility:
-        vis_clean = int(cov.get("s_unfenced") or 0) == 0 and int(cov.get("pending_receipts") or 0) == 0
+        vis_clean = int(cov.get("s_unfenced") or 0) == 0
         _session_rollup_visibility_cache[vis_key] = vis_clean
         if not vis_clean:
             return False

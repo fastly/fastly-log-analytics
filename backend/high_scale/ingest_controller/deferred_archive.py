@@ -44,7 +44,11 @@ from backend.high_scale.query_service import DecodeResult, decode_source_object
 logger = logging.getLogger("backend.high_scale.ingest_controller")
 
 HIGH_SCALE_PAGE_MAX_BYTES = 64 * 1024 * 1024
-HIGH_SCALE_BATCH_DECODED_MAX_BYTES = 64 * 1024 * 1024
+try:
+    _env_batch_max = int(os.environ.get("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", 64 * 1024 * 1024))
+except ValueError:
+    _env_batch_max = 64 * 1024 * 1024
+HIGH_SCALE_BATCH_DECODED_MAX_BYTES = max(1, min(_env_batch_max, MAX_DECOMPRESSED_OBJECT_BYTES))
 HIGH_SCALE_SNAPSHOT_DEFAULT_MAX_OBJECTS = 500
 HIGH_SCALE_SNAPSHOT_DEFAULT_MAX_BYTES = 32 * 1024 * 1024
 HIGH_SCALE_SNAPSHOT_CACHE_DEFAULT_MAX_BYTES = 32 * 1024 * 1024
