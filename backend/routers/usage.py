@@ -33,7 +33,7 @@ from backend.models.admin import (
     UsageOperationsResponse,
     UsageRumBreakdownResponse,
 )
-from backend.models.admin.operations import UsageComputePoint, UsageComputeResponse
+from backend.models.admin.operations import UsageAvailability, UsageComputePoint, UsageComputeResponse
 from backend.models.common import DEFAULT_ERROR_RESPONSES
 from backend.repositories import assets as repo
 from backend.repositories.utils.response_cache import (
@@ -60,6 +60,33 @@ usage_router = APIRouter(
 router = usage_router
 
 _USAGE_CACHE_CONTROL = "private, max-age=30, stale-while-revalidate=120"
+
+
+def _build_availability(
+    *,
+    complete: bool,
+    reason: str | None = None,
+    provenance: list[str] | None = None,
+    unavailable: bool = False,
+) -> UsageAvailability:
+    prov = list(provenance or [])
+    if complete and reason is None:
+        return UsageAvailability(status="ok", complete=True, reason=None, provenance=prov)
+    status: Literal["partial", "unavailable"] = "unavailable" if unavailable else "partial"
+    return UsageAvailability(status=status, complete=False, reason=reason, provenance=prov)
+
+
+def _normalize_bucket_ts(value: str, granularity: str) -> str:
+    """Normalize naive UTC bucket strings to RFC3339 ``Z`` (daily stays ``YYYY-MM-DD``)."""
+    if not value or granularity == "day" or value.endswith("Z"):
+        return value
+    if len(value) == 13 and value[10] == "T":
+        return f"{value}:00:00Z"
+    if len(value) == 16 and value[10] == "T":
+        return f"{value}:00Z"
+    if len(value) == 19 and value[10] == "T":
+        return f"{value}Z"
+    return value
 
 
 def _set_usage_cache_control(response: Response) -> None:
@@ -506,6 +533,7 @@ async def prefill(source: dict[str, Any] = Depends(get_source)) -> PrefillRespon
                 api_key,
             )
         except Exception:
+            logger.warning("prefill: Fastly stats request failed for %s", svc_id or "account", exc_info=True)
             return None
 
     cached_status = svcconfig.get_status(source["name"]) or {}
@@ -896,20 +924,24 @@ def usage_current_storage(
             except Exception:
                 high_scale_service = None
                 archive_storage_complete = False
-                logger.debug("usage_current_storage: archive applicability failed (ignored)", exc_info=True)
+                logger.warning("usage_current_storage: archive applicability failed for %s", service_id, exc_info=True)
 
             # High-Scale counts stored raw files of any age, so its window only selects deleted ones still billed.
             query_days = MIN_BILLING_DAYS if delete_after or high_scale_service is not None else retention_days
             retention_start_str = (now - timedelta(days=query_days)).strftime("%Y-%m-%d %H:%M:%S")
 
-            def _read_quarantine() -> int:
+            def _read_quarantine() -> tuple[int, bool]:
                 try:
                     from backend.core.metadata.ingest_log import get_quarantine_storage_total
 
-                    return get_quarantine_storage_total(src["name"])
+                    return get_quarantine_storage_total(src["name"]), True
                 except Exception:
-                    logger.debug("usage_current_storage: get_quarantine_storage_total failed (ignored)", exc_info=True)
-                    return 0
+                    logger.warning(
+                        "usage_current_storage: get_quarantine_storage_total failed for %s",
+                        src["name"],
+                        exc_info=True,
+                    )
+                    return 0, False
 
             def _read_storage_stats() -> dict[str, Any]:
                 from backend.core.metadata import pg_pool
@@ -939,7 +971,9 @@ def usage_current_storage(
                             True,
                         )
                     except Exception:
-                        logger.debug("usage_current_storage: archive summary failed (ignored)", exc_info=True)
+                        logger.warning(
+                            "usage_current_storage: archive summary failed for %s", service_id, exc_info=True
+                        )
                         return 0, 0, 0, 0, 0, False
 
                 return _swr_storage_fetch(
@@ -962,7 +996,9 @@ def usage_current_storage(
                             service_id, start_dt, end_dt, minimum_days=MIN_BILLING_DAYS
                         )
                     except Exception:
-                        logger.debug("usage_current_storage: storage_billing_summary failed", exc_info=True)
+                        logger.warning(
+                            "usage_current_storage: storage_billing_summary failed for %s", service_id, exc_info=True
+                        )
                         return 0.0, 0.0, 0.0, False, ["high-scale:postgres_unavailable"]
 
                 return _swr_storage_fetch(
@@ -973,9 +1009,9 @@ def usage_current_storage(
                     should_cache=lambda res: "high-scale:postgres_unavailable" not in res[4],
                 )
 
-            def _read_metadata_bundle() -> int:
+            def _read_metadata_bundle() -> tuple[int, bool]:
                 try:
-                    return _read_quarantine() if cached_insp is None else 0
+                    return _read_quarantine() if cached_insp is None else (0, True)
                 finally:
                     try:
                         from backend.core.metadata import pg_pool
@@ -1012,7 +1048,7 @@ def usage_current_storage(
                     archive_bytes = archive_objects = archive_expired_bytes = 0
                     archive_rum_bytes = archive_rum_objects = 0
                 pg_billing_res = fut_pg_billing.result() if fut_pg_billing is not None else None
-                quarantine_from_db = fut_meta.result()
+                quarantine_from_db, quarantine_ok = fut_meta.result()
 
             total_files = stats["total_files"]
             total_bytes = stats["total_bytes"]
@@ -1043,7 +1079,9 @@ def usage_current_storage(
                         rum_bytes = get_rum_storage_stats_window(src["name"], retention_start_str, retention_end_str)
                         rum_from_meta = True
                     except Exception:
-                        logger.debug("usage_current_storage: metadata rum_bytes failed (ignored)", exc_info=True)
+                        logger.warning(
+                            "usage_current_storage: metadata rum_bytes failed for %s", src["name"], exc_info=True
+                        )
 
                 if not rum_from_meta:
                     try:
@@ -1056,14 +1094,17 @@ def usage_current_storage(
                             for obj in page.get("Contents", []):
                                 rum_bytes += obj.get("Size", 0)
                     except Exception:
-                        logger.debug("usage_current_storage: step failed (ignored)", exc_info=True)
+                        logger.warning(
+                            "usage_current_storage: FOS RUM storage listing failed for %s", src["name"], exc_info=True
+                        )
 
-                _STORAGE_INSPECTION_CACHE[cache_key] = (
-                    storage_bytes,
-                    storage_files,
-                    quarantine_bytes,
-                    rum_bytes,
-                )
+                if quarantine_ok:
+                    _STORAGE_INSPECTION_CACHE[cache_key] = (
+                        storage_bytes,
+                        storage_files,
+                        quarantine_bytes,
+                        rum_bytes,
+                    )
 
             if "rum_bytes" in stats:
                 rum_bytes = int(stats["rum_bytes"])
@@ -1099,6 +1140,7 @@ def usage_current_storage(
             storage_intervals: list[StorageBillingInterval] = []
 
             storage_reads_ok = False
+            pg_unavailable = False
             if high_scale_service is not None and isinstance(pg_billing_res, tuple) and len(pg_billing_res) == 5:
                 pg_live, pg_deleted, pg_min, pg_complete, pg_provenance = pg_billing_res
                 pg_unavailable = "high-scale:postgres_unavailable" in pg_provenance
@@ -1123,6 +1165,33 @@ def usage_current_storage(
                 storage_billing_provenance = (
                     ["metadata_ledgers"] if storage_billing_complete else ["metadata_ledgers_incomplete"]
                 )
+
+            storage_reasons: list[str] = []
+            if high_scale_service is not None and isinstance(pg_billing_res, tuple) and len(pg_billing_res) == 5:
+                if pg_unavailable:
+                    storage_reasons.append("postgres_unavailable")
+                if end_ms < start_ms:
+                    storage_reasons.append("invalid_window")
+                elif not pg_billing_res[3] and not pg_unavailable:
+                    storage_reasons.append("storage_billing_incomplete")
+            if not archive_storage_complete:
+                storage_reasons.append(
+                    "archive_summary_unavailable" if high_scale_service is not None else "archive_applicability_failed"
+                )
+            if not quarantine_ok:
+                storage_reasons.append("quarantine_unavailable")
+            if not storage_billing_complete and not storage_reasons:
+                storage_reasons.append("storage_billing_incomplete")
+            storage_unavailable = bool(
+                (high_scale_service is not None and pg_unavailable and not archive_storage_complete)
+                or (high_scale_service is None and not archive_storage_complete)
+            )
+            storage_availability = _build_availability(
+                complete=storage_billing_complete and not storage_reasons,
+                reason=",".join(storage_reasons) if storage_reasons else None,
+                provenance=storage_billing_provenance,
+                unavailable=storage_unavailable,
+            )
 
             payload: dict[str, Any] = {
                 "debug_queries": debug_queries,
@@ -1160,8 +1229,9 @@ def usage_current_storage(
                 "raw_logs_deleted": bool(delete_after),
                 "start": start_str,
                 "end": end_str,
+                "availability": storage_availability.model_dump(),
             }
-            if storage_reads_ok:
+            if storage_reads_ok and quarantine_ok:
                 _USAGE_RESPONSE_MEMO.put(storage_memo_key, payload)
                 if rolling_key is not None:
                     _USAGE_ROLLING_STORAGE_CACHE[rolling_key] = dict(payload)
@@ -1209,7 +1279,7 @@ def _scorer_kv_operation_buckets(
     start_str: str,
     end_str: str,
     granularity: str,
-) -> dict[str, dict[str, int]] | None:
+) -> tuple[dict[str, dict[str, int]] | None, str | None]:
     """Fetch hourly/daily KV Store Class A/B ops for the session-scoring Compute service, if enabled."""
     from datetime import UTC, datetime
 
@@ -1218,10 +1288,11 @@ def _scorer_kv_operation_buckets(
     cfg = svcconfig.load_config(service_id) or {}
     scorer_id = str((cfg.get("scoring") or {}).get("scoring_service_id") or "")
     if not scorer_id:
-        return None
+        return None, None
     token = api_key_or_mock(get_fastly_api_key(str(source.get("logging_service_id") or service_id)))
     if not token:
-        return None
+        logger.warning("usage_operations: missing Fastly API key for scorer KV metrics on %s", scorer_id)
+        return None, "scorer_kv_missing_token"
     _, _, from_epoch, to_epoch = window_to_epoch(start_str, end_str)
     try:
         rows = _fastly_api(
@@ -1233,11 +1304,11 @@ def _scorer_kv_operation_buckets(
             token,
         ).get("data", [])
     except Exception:
-        logger.debug("usage_operations: scorer KV metrics request failed for %s", scorer_id, exc_info=True)
-        return None
+        logger.warning("usage_operations: scorer KV metrics request failed for %s", scorer_id, exc_info=True)
+        return None, "scorer_kv_metrics_failed"
     if not rows:
-        return None
-    fmt = "%Y-%m-%dT%H:00" if granularity == "hour" else "%Y-%m-%d"
+        return None, None
+    fmt = "%Y-%m-%dT%H:00:00Z" if granularity == "hour" else "%Y-%m-%d"
     buckets: dict[str, dict[str, int]] = {}
     for row in rows:
         if row.get("start_time") is None:
@@ -1246,7 +1317,7 @@ def _scorer_kv_operation_buckets(
         entry = buckets.setdefault(key, {"kv_class_a": 0, "kv_class_b": 0})
         entry["kv_class_a"] += int(float(row.get("kv_store_class_a_operations") or 0))
         entry["kv_class_b"] += int(float(row.get("kv_store_class_b_operations") or 0))
-    return buckets or None
+    return (buckets or None), None
 
 
 @usage_router.get(
@@ -1298,7 +1369,8 @@ def usage_operations(
                 service_id, start_str, end_str, cast(Literal["hour", "day"], granularity)
             )
         except Exception:
-            logger.debug("usage_operations: local usage_log query failed", exc_info=True)
+            logger.warning("usage_operations: local usage_log query failed for %s", service_id, exc_info=True)
+            ops_reason = "usage_log_unavailable"
             return {
                 "data": [],
                 "total_class_a": 0,
@@ -1306,16 +1378,20 @@ def usage_operations(
                 "granularity": granularity,
                 "source": "local",
                 "complete": False,
+                "reason": ops_reason,
                 "provenance": [],
                 "note": "Local Object Storage operation ledger is unavailable for this service.",
                 "fos_fields_found": [],
+                "availability": _build_availability(
+                    complete=False, reason=ops_reason, provenance=[], unavailable=True
+                ).model_dump(),
             }
 
-        data_points = list(local["data"])
+        data_points = [{**p, "date": _normalize_bucket_ts(str(p["date"]), granularity)} for p in local["data"]]
         provenance = ["high-scale:usage_log"]
         fos_fields_found = ["usage_log.class_a", "usage_log.class_b"]
         note = "Measured from this service's local Object Storage operation ledger."
-        kv_buckets = _scorer_kv_operation_buckets(service_id, src, start_str, end_str, granularity)
+        kv_buckets, kv_reason = _scorer_kv_operation_buckets(service_id, src, start_str, end_str, granularity)
         if kv_buckets is not None:
             by_date: dict[str, dict[str, Any]] = {str(p["date"]): dict(p) for p in data_points}
             for date_key, kv in kv_buckets.items():
@@ -1326,18 +1402,29 @@ def usage_operations(
             provenance.append("fastly:platform-metrics")
             fos_fields_found.extend(["kv_store_class_a_operations", "kv_store_class_b_operations"])
             note += " Includes session-scoring Compute KV Store operations from Fastly Platform Metrics."
+        elif kv_reason is not None:
+            note += " Session-scoring Compute KV Store operations could not be fetched from Fastly Platform Metrics."
         if clamped_from_sub_hour:
             note += f" Granularity '{requested_by}' normalized to '{granularity}'."
+        ops_complete = kv_reason is None
+        ops_availability = _build_availability(
+            complete=ops_complete,
+            reason=kv_reason,
+            provenance=provenance,
+            unavailable=False,
+        )
         payload = {
             "data": data_points,
             "total_class_a": local["total_class_a"],
             "total_class_b": local["total_class_b"],
             "granularity": granularity,
             "source": "local",
-            "complete": True,
+            "complete": ops_complete,
+            "reason": kv_reason,
             "provenance": provenance,
             "note": note,
             "fos_fields_found": fos_fields_found,
+            "availability": ops_availability.model_dump(),
         }
         if payload.get("complete") is not False and (payload["total_class_a"] != 0 or payload["total_class_b"] != 0):
             _USAGE_RESPONSE_MEMO.put(ops_memo_key, payload)
@@ -1534,10 +1621,17 @@ def usage_bandwidth(
                         reason = "fastly_auth_failed" if is_fastly_auth_error(e) else "tail_minute_failed"
                         logger.warning("usage_bandwidth: tail minute fetch failed for %s: %s", cdn_svc, e)
 
-        fmt = "%Y-%m-%dT%H:00" if by == "hour" else "%Y-%m-%dT%H:%M" if by == "minute" else "%Y-%m-%d"
+        fmt = "%Y-%m-%dT%H:00:00Z" if by == "hour" else "%Y-%m-%dT%H:%M:00Z" if by == "minute" else "%Y-%m-%d"
         points = [{"time": datetime.fromtimestamp(ts, tz=UTC).strftime(fmt), **v} for ts, v in sorted(agg.items())]
         covered_from = min(agg) if agg else from_ts if complete else None
         covered_to = max(agg) + bucket_seconds if agg else to_ts if complete else None
+        bw_provenance = ["fastly:platform-metrics"] if primary_ok else []
+        bw_availability = _build_availability(
+            complete=complete,
+            reason=reason,
+            provenance=bw_provenance,
+            unavailable=not primary_ok,
+        )
         result_payload = {
             "data": points,
             "total_bytes": sum(v["bandwidth_bytes"] for v in agg.values()),
@@ -1548,6 +1642,7 @@ def usage_bandwidth(
             "reason": reason,
             "covered_from": covered_from,
             "covered_to": covered_to,
+            "availability": bw_availability.model_dump(),
         }
         return result_payload
 
@@ -1675,9 +1770,16 @@ def usage_log_activity(
             if by in ("minute", "hour", "day"):
                 activity_reason = "fastly_api_key_missing" if not api_key else "logging_service_id_missing"
 
+        res["data"] = [{**p, "time": _normalize_bucket_ts(str(p["time"]), by)} for p in res.get("data", [])]
+        local_provenance = (
+            ["high-scale:source_objects"]
+            if get_high_scale_service_registry().resolve(service_id) is not None
+            else ["metadata_ledgers"]
+        )
+        overlay_ok = False
         if payload is not None:
             try:
-                fmt = "%Y-%m-%dT%H:00" if by == "hour" else "%Y-%m-%dT%H:%M" if by == "minute" else "%Y-%m-%d"
+                fmt = "%Y-%m-%dT%H:00:00Z" if by == "hour" else "%Y-%m-%dT%H:%M:00Z" if by == "minute" else "%Y-%m-%d"
                 stats_lookup: dict[str, int] = {}
                 log_records_lookup: dict[str, int] = {}
                 for record in payload.get("data", []):
@@ -1714,6 +1816,7 @@ def usage_log_activity(
                 res["data"] = new_data
                 res["total_api_requests"] = total_api_requests
                 res["total_fastly_log_records"] = total_log_records
+                overlay_ok = True
 
             except Exception as exc:
                 activity_reason = "platform_metrics_parse_failed"
@@ -1723,6 +1826,13 @@ def usage_log_activity(
 
         if activity_reason is not None:
             res["reason"] = activity_reason
+        act_provenance = [*local_provenance, "fastly:platform-metrics"] if overlay_ok else local_provenance
+        res["availability"] = _build_availability(
+            complete=activity_reason is None,
+            reason=activity_reason,
+            provenance=act_provenance,
+            unavailable=False,
+        ).model_dump()
 
         if _is_cacheable_activity(res):
             clean = _strip_activity_cache_meta(res)
@@ -1804,6 +1914,9 @@ def usage_rum_breakdown(
             class_a_rate_per_1k=0.0,
             average_beacons_per_day=0.0,
             note="Service not found.",
+            availability=_build_availability(
+                complete=False, reason="service_not_found", provenance=[], unavailable=True
+            ),
         )
         return empty_resp
 
@@ -1840,6 +1953,7 @@ def usage_rum_breakdown(
         cacheable = True
         covered_from, covered_to = float(from_ts), float(to_ts)
         older_days_expired = False
+        rum_failed = False
         if hs_service is not None:
             # High-scale ingest records RUM in ClickHouse facts only; it never writes ``ingested_files``.
             from backend.high_scale.rum import RUM_FACT_RETENTION_DAYS, rum_beacons_by_date
@@ -1866,8 +1980,12 @@ def usage_rum_breakdown(
                     else:
                         cacheable = False
             except Exception:
+                logger.warning(
+                    "usage_rum_breakdown: metadata RUM breakdown query failed for %s", service_id, exc_info=True
+                )
                 beacons_by_date = {}
                 cacheable = False
+                rum_failed = True
             ops_by_date = {date: (count, count) for date, count in beacons_by_date.items()}
 
         data: list[RumBreakdownPoint] = []
@@ -1909,10 +2027,30 @@ def usage_rum_breakdown(
                 "This estimate assumes current beacon volume; actual costs depend on user traffic. "
                 "These operations are also included in the total FOS Class A operations shown elsewhere."
             )
+            if rum_failed:
+                note += " RUM beacon history is unavailable for this service."
         if clamped_from_sub_hour:
             note += (
                 f" The chart interval you selected ({requested_by}) was adjusted to daily granularity "
                 "for RUM data (FOS doesn't provide sub-daily beacon breakdown)."
+            )
+
+        if rum_failed:
+            rum_availability = _build_availability(
+                complete=False, reason="rum_metadata_unavailable", provenance=[], unavailable=True
+            )
+        elif hs_service is not None:
+            rum_availability = _build_availability(
+                complete=not older_days_expired,
+                reason="retention_window_truncated" if older_days_expired else None,
+                provenance=["high-scale:rum_facts"],
+                unavailable=False,
+            )
+        else:
+            rum_availability = _build_availability(
+                complete=True,
+                reason=None,
+                provenance=["metadata_ledgers"],
             )
 
         payload: dict[str, Any] = {
@@ -1923,6 +2061,7 @@ def usage_rum_breakdown(
             "class_a_rate_per_1k": class_a_rate,
             "average_beacons_per_day": round(avg_beacons_per_day, 2),
             "note": note,
+            "availability": rum_availability.model_dump(),
         }
         if cacheable:
             _USAGE_RESPONSE_MEMO.put(rum_memo_key, payload)
@@ -1969,11 +2108,33 @@ def _logged_scorer_compute(
         )
         from_epoch = int(policy_start.timestamp())
         if from_epoch >= to_epoch:
-            return UsageComputeResponse.with_telemetry(source="unavailable", reason="sampling_history", scope="scorer")
+            return UsageComputeResponse.with_telemetry(
+                source="unavailable",
+                reason="sampling_history",
+                scope="scorer",
+                availability=_build_availability(
+                    complete=False, reason="sampling_history", provenance=[], unavailable=True
+                ),
+            )
         hours = _logged_scorer_hours(service_id, from_epoch, to_epoch)
     except Exception:
-        logger.warning("[usage] logged scorer request count failed for %s", service_id)
-        return UsageComputeResponse.with_telemetry(source="unavailable", reason=reason, scope="scorer")
+        logger.warning(
+            "[usage] logged scorer request count failed for %s (upstream_reason=%s)",
+            service_id,
+            reason,
+            exc_info=True,
+        )
+        return UsageComputeResponse.with_telemetry(
+            source="unavailable",
+            reason=reason,
+            scope="scorer",
+            availability=_build_availability(
+                complete=False,
+                reason=f"{reason}:logged_count_failed",
+                provenance=[],
+                unavailable=True,
+            ),
+        )
     sample_rate = int((cfg.get("provisioning") or {}).get("sample_rate", cfg.get("sample_rate")) or 100)
     # Sampled logging keeps sample_rate% of requests; scale back up to the requests the scorer served.
     scale = 100 / sample_rate if 0 < sample_rate < 100 else 1
@@ -1989,6 +2150,9 @@ def _logged_scorer_compute(
         covered_from=_iso_epoch(hours[0][0]) if hours else None,
         covered_to=_iso_epoch(hours[-1][0] + 3600) if hours else None,
         data=points,
+        availability=_build_availability(
+            complete=False, reason=reason, provenance=["high-scale:request_facts"], unavailable=False
+        ),
     )
 
 
@@ -2014,7 +2178,11 @@ def usage_compute(
     cfg = svcconfig.load_config(service_id) or {}
     scorer_id = str((cfg.get("scoring") or {}).get("scoring_service_id") or "")
     if not scorer_id:
-        return UsageComputeResponse.with_telemetry(source="not_applicable", data=[])
+        return UsageComputeResponse.with_telemetry(
+            source="not_applicable",
+            data=[],
+            availability=_build_availability(complete=True, reason=None, provenance=[]),
+        )
     _, _, from_epoch, to_epoch = window_to_epoch(start_time, end_time)
     token = api_key_or_mock(get_fastly_api_key(str(source.get("logging_service_id") or service_id)))
     if not token:
@@ -2022,7 +2190,7 @@ def usage_compute(
     try:
         rows = _fastly_api(scorer_id, "hour", from_epoch, to_epoch, SCORER_BILLING_METRICS, token).get("data", [])
     except Exception:
-        logger.warning("[usage] scorer Compute metrics request failed for %s", scorer_id)
+        logger.warning("[usage] scorer Compute metrics request failed for %s", scorer_id, exc_info=True)
         return _logged_scorer_compute(service_id, cfg, from_epoch, to_epoch, "request_failed")
 
     _iso = _iso_epoch
@@ -2030,7 +2198,14 @@ def usage_compute(
         ((int(row["start_time"]), row) for row in rows if row.get("start_time") is not None), key=lambda h: h[0]
     )
     if not hours:
-        return UsageComputeResponse.with_telemetry(source="unavailable", reason="no_metrics", scope="scorer")
+        return UsageComputeResponse.with_telemetry(
+            source="unavailable",
+            reason="no_metrics",
+            scope="scorer",
+            availability=_build_availability(
+                complete=False, reason="no_metrics", provenance=["fastly:platform-metrics"], unavailable=True
+            ),
+        )
 
     def _total(field: str) -> float:
         return sum(float(row.get(field) or 0) for _, row in hours)
@@ -2059,4 +2234,5 @@ def usage_compute(
             )
             for start, row in hours
         ],
+        availability=_build_availability(complete=True, reason=None, provenance=["fastly:platform-metrics"]),
     )

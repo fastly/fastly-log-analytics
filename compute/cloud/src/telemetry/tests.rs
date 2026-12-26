@@ -2469,3 +2469,236 @@ fn live_read_error_preserves_wire_strings() {
         "invalid_live_source_cursor"
     );
 }
+
+#[test]
+fn parse_outbox_kinds_validates_and_canonicalizes() {
+    assert_eq!(
+        parse_outbox_kinds("ingest_files,cron_runs,cron_runs").unwrap(),
+        vec![LogKind::CronRuns, LogKind::IngestFiles]
+    );
+    assert_eq!(
+        parse_outbox_kinds("storage_inventory,cron_runs").unwrap(),
+        vec![LogKind::CronRuns, LogKind::StorageInventory]
+    );
+    assert_eq!(
+        parse_outbox_kinds("cron_runs").unwrap(),
+        vec![LogKind::CronRuns]
+    );
+    for bad in [
+        "",
+        " ",
+        "cron_runs,",
+        ",cron_runs",
+        "cron_runs,,ingest_files",
+        "cron_runs,unknown_kind",
+        "fos_usage",
+        "cron_runs,fos_usage",
+        "admin_audit",
+        "api_telemetry",
+        "platform_errors",
+        "cron_ticks",
+        "cron_runs,platform_errors",
+    ] {
+        assert!(
+            parse_outbox_kinds(bad).is_err(),
+            "expected error for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn read_live_multi_lists_and_gets_mixed_outbox_buckets_once() {
+    let rt = Rt::on_shield();
+    let since_ms = 1_700_000_750_000i64;
+    for n in 0..4u64 {
+        let key = outbox_key("global", 1_700_000_700 + n * 300, None);
+        let body = format!(
+            "{}\n{}\n{}\n",
+            json!({"kind":"cron_runs","timestamp":since_ms + n as i64,"event_id":format!("c{n}")}),
+            json!({"kind":"ingest_files","timestamp":since_ms + n as i64,"event_id":format!("i{n}")}),
+            json!({"kind":"platform_errors","timestamp":since_ms + n as i64,"event_id":format!("p{n}")}),
+        );
+        rt.put_kv(&key, json!({"ndjson": body}));
+    }
+    rt.gets.set(0);
+    let page = read_live_multi(
+        &rt,
+        "global",
+        &[
+            LogKind::IngestFiles,
+            LogKind::CronRuns,
+            LogKind::StorageInventory,
+        ],
+        Some(since_ms),
+        Some(MAX_PAGE),
+        Some(LIVE_SOURCE_CURSOR),
+    )
+    .unwrap();
+    assert!(page.next_cursor.is_none());
+    assert!(!page.truncated);
+    // 1 kv_list + 4 bucket GETs — shared across all requested outbox kinds.
+    assert_eq!(rt.gets.get(), 5);
+    assert_eq!(page.rows_by_kind.len(), 3);
+    assert_eq!(
+        page.rows_by_kind["cron_runs"]
+            .iter()
+            .map(|r| r["event_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["c0", "c1", "c2", "c3"]
+    );
+    assert_eq!(
+        page.rows_by_kind["ingest_files"]
+            .iter()
+            .map(|r| r["event_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["i0", "i1", "i2", "i3"]
+    );
+    assert!(page.rows_by_kind["storage_inventory"].is_empty());
+
+    // storage_inventory-only multi read performs zero KV ops.
+    rt.gets.set(0);
+    let inv_only = read_live_multi(
+        &rt,
+        "global",
+        &[LogKind::StorageInventory],
+        Some(since_ms),
+        Some(MAX_PAGE),
+        Some(LIVE_SOURCE_CURSOR),
+    )
+    .unwrap();
+    assert_eq!(rt.gets.get(), 0);
+    assert!(inv_only.next_cursor.is_none());
+    assert!(!inv_only.truncated);
+    assert_eq!(inv_only.rows_by_kind.len(), 1);
+    assert!(inv_only.rows_by_kind["storage_inventory"].is_empty());
+}
+
+#[test]
+fn read_live_multi_pages_prunes_expired_binds_cursor_and_detects_rewrite() {
+    let rt = Rt::on_shield();
+    let since_ms = 1_700_000_750_000i64;
+    let expired = outbox_key("global", 1_700_000_100, None);
+    let active = outbox_key("global", 1_700_000_700, None);
+    rt.put_kv(
+        &expired,
+        json!({"ndjson": format!("{}\n", json!({"kind":"cron_runs","timestamp":since_ms,"event_id":"exp"}))}),
+    );
+    let body = format!(
+        "{}\n{}\n{}\n",
+        json!({"kind":"cron_runs","timestamp":since_ms + 1,"event_id":"c1"}),
+        json!({"kind":"ingest_files","timestamp":since_ms + 2,"event_id":"i1"}),
+        json!({"kind":"cron_runs","timestamp":since_ms + 3,"event_id":"c2"}),
+    );
+    rt.put_kv(&active, json!({"ndjson": body}));
+
+    let kinds = [LogKind::CronRuns, LogKind::IngestFiles];
+    rt.gets.set(0);
+    let p1 = read_live_multi(
+        &rt,
+        "global",
+        &kinds,
+        Some(since_ms),
+        Some(2),
+        Some(LIVE_SOURCE_CURSOR),
+    )
+    .unwrap();
+    // 1 list + 1 active GET; expired bucket skipped.
+    assert_eq!(rt.gets.get(), 2);
+    assert_eq!(p1.rows_by_kind["cron_runs"].len(), 1);
+    assert_eq!(p1.rows_by_kind["ingest_files"].len(), 1);
+    let cursor = p1.next_cursor.expect("continuation cursor");
+    assert!(cursor.starts_with("source-multi-v1:"));
+
+    // Reject mismatched kinds, sid, since, or wrong cursor prefix.
+    assert!(read_live_multi(
+        &rt,
+        "global",
+        &[LogKind::CronRuns],
+        Some(since_ms),
+        Some(2),
+        Some(&cursor)
+    )
+    .is_err());
+    assert!(read_live_multi(&rt, "other", &kinds, Some(since_ms), Some(2), Some(&cursor)).is_err());
+    assert!(read_live_multi(
+        &rt,
+        "global",
+        &kinds,
+        Some(since_ms + 1),
+        Some(2),
+        Some(&cursor)
+    )
+    .is_err());
+    assert!(read_live(
+        &rt,
+        "global",
+        LogKind::CronRuns,
+        Some(since_ms),
+        Some(2),
+        Some(&cursor)
+    )
+    .is_err());
+
+    // Append-only growth continues cleanly.
+    rt.put_kv(
+        &active,
+        json!({"ndjson": format!("{body}{}\n", json!({"kind":"ingest_files","timestamp":since_ms + 4,"event_id":"i2"}))}),
+    );
+    let p2 = read_live_multi(
+        &rt,
+        "global",
+        &kinds,
+        Some(since_ms),
+        Some(5),
+        Some(&cursor),
+    )
+    .unwrap();
+    assert!(p2.next_cursor.is_none());
+    assert_eq!(
+        p2.rows_by_kind["cron_runs"]
+            .iter()
+            .map(|r| r["event_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["c2"]
+    );
+    assert_eq!(
+        p2.rows_by_kind["ingest_files"]
+            .iter()
+            .map(|r| r["event_id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["i2"]
+    );
+
+    // Rewriting verified prefix yields SourceChanged.
+    rt.put_kv(
+        &active,
+        json!({"ndjson": format!("{}\n{body}", json!({"kind":"cron_runs","timestamp":since_ms,"event_id":"rewritten"}))}),
+    );
+    assert_eq!(
+        read_live_multi(
+            &rt,
+            "global",
+            &kinds,
+            Some(since_ms),
+            Some(2),
+            Some(&cursor)
+        )
+        .unwrap_err(),
+        LiveReadError::SourceChanged
+    );
+
+    // Flushed bucket is skipped cleanly.
+    rt.kv.borrow_mut().remove(&active);
+    let flushed = read_live_multi(
+        &rt,
+        "global",
+        &kinds,
+        Some(since_ms),
+        Some(2),
+        Some(&cursor),
+    )
+    .unwrap();
+    assert!(flushed.next_cursor.is_none());
+    assert!(flushed.rows_by_kind["cron_runs"].is_empty());
+    assert!(flushed.rows_by_kind["ingest_files"].is_empty());
+}

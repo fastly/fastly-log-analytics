@@ -7,15 +7,16 @@ use crate::derived_rb::{
     DerivedRbOutput,
 };
 use crate::projections::ProjectionAccumulator;
+use crate::session_rollup::SessionRollupAccumulator;
 use crate::sha1;
 use crate::value_rollup::ValueRollupAccumulator;
 use crate::{
     format_i64_stack, format_u64_stack, is_cmcd_key, parse_raw_retrans_with_depth, write_str,
     write_varuint, HsFastHandle, FINALIZE_FLAG_EMIT_ASSETS_ROLLUP, FINALIZE_FLAG_EMIT_CMCD_ROLLUP,
-    FINALIZE_FLAG_EMIT_DERIVED_RB, FINALIZE_FLAG_EMIT_PROJECTIONS, FINALIZE_FLAG_EMIT_V2,
-    FINALIZE_FLAG_EMIT_VALUE_ROLLUP, FINALIZE_FLAG_OMIT_PROJECTIONS_JSON, FLAG_CORE,
-    FLAG_IGNORE_NESTED, FLAG_IS_CLIENT_IP, FLAG_IS_CONTENT_ENCODING, FLAG_IS_PTYPE, FLAG_WAF,
-    NO_PROMOTED,
+    FINALIZE_FLAG_EMIT_DERIVED_RB, FINALIZE_FLAG_EMIT_PROJECTIONS,
+    FINALIZE_FLAG_EMIT_SESSION_ROLLUP, FINALIZE_FLAG_EMIT_V2, FINALIZE_FLAG_EMIT_VALUE_ROLLUP,
+    FINALIZE_FLAG_OMIT_PROJECTIONS_JSON, FLAG_CORE, FLAG_IGNORE_NESTED, FLAG_IS_CLIENT_IP,
+    FLAG_IS_CONTENT_ENCODING, FLAG_IS_PTYPE, FLAG_WAF, NO_PROMOTED,
 };
 use ahash::{AHashMap, AHashSet};
 use flate2::bufread::GzDecoder;
@@ -2259,7 +2260,7 @@ fn write_digest_row(
     hasher.update(&*buf);
 }
 
-fn parse_ch_ipv6_or_null(s: &str) -> Option<[u8; 16]> {
+pub(crate) fn parse_ch_ipv6_or_null(s: &str) -> Option<[u8; 16]> {
     if s.is_empty() || !s.is_ascii() {
         return None;
     }
@@ -2366,6 +2367,7 @@ fn encode_prepared_row_to_rb(
     promoted_vals: &mut [Option<OwnedFieldVal>],
     unknown_map: &mut AHashMap<String, OwnedFieldVal>,
     keys_buf: &mut Vec<String>,
+    session_rollup_acc: Option<&mut SessionRollupAccumulator>,
 ) -> Result<(), &'static str> {
     let country = match row.event.get("country") {
         None | Some(JsonValue::Null) => "",
@@ -2609,9 +2611,9 @@ fn encode_prepared_row_to_rb(
         }
     }
 
-    if let Some(v2) = rb_v2 {
+    let effective_event_ms = if rb_v2.is_some() || session_rollup_acc.is_some() {
         // Match request_facts_v2_migration.py _V1_EVENT_TIMESTAMP_SQL when ts_ms arrived as a string.
-        let v2_event_ms = if event_ms.rem_euclid(1000) == 0 {
+        if event_ms.rem_euclid(1000) == 0 {
             let ts_ms_str = handle
                 .ts_ms_idx
                 .and_then(|i| promoted_vals[i].as_ref())
@@ -2621,11 +2623,29 @@ fn encode_prepared_row_to_rb(
             recover_request_timestamp_ms(event_ms, ts_ms_str.and_then(parse_ch_i64_or_null))
         } else {
             event_ms
+        }
+    } else {
+        event_ms
+    };
+    if let Some(sacc) = session_rollup_acc {
+        let ja4 = match handle.key_meta.get("ja4").map(|km| km.promoted_idx) {
+            Some(idx) if idx != NO_PROMOTED => promoted_vals[idx as usize]
+                .as_ref()
+                .map(OwnedFieldVal::as_str)
+                .unwrap_or(""),
+            _ => unknown_map
+                .get("ja4")
+                .map(OwnedFieldVal::as_str)
+                .unwrap_or(""),
         };
+        sacc.push_row(client_ip, ja4, effective_event_ms);
+    }
+
+    if let Some(v2) = rb_v2 {
         // request_facts_v2_schema.sql places capture_v1 after cmcd and omits publication_state and _cf_ts_ms.
         write_str(v2, service_id);
         v2.extend_from_slice(&event_uuid);
-        v2.extend_from_slice(&v2_event_ms.to_le_bytes());
+        v2.extend_from_slice(&effective_event_ms.to_le_bytes());
         v2.extend_from_slice(&ingest_ms.to_le_bytes());
         write_str(v2, &source.source_object_key);
         write_str(v2, &source.source_object_version);
@@ -2778,6 +2798,7 @@ pub(crate) fn finalize_request_batch(
     let omit_proj_json = emit_derived_rb && (flags & FINALIZE_FLAG_OMIT_PROJECTIONS_JSON) != 0;
     let emit_value_rollup = emit_derived_rb && (flags & FINALIZE_FLAG_EMIT_VALUE_ROLLUP) != 0;
     let emit_cmcd_rollup = emit_derived_rb && (flags & FINALIZE_FLAG_EMIT_CMCD_ROLLUP) != 0;
+    let emit_session_rollup = emit_derived_rb && (flags & FINALIZE_FLAG_EMIT_SESSION_ROLLUP) != 0;
     if emit_v2 && handle.promoted_v2_types.len() != handle.n_promoted {
         return Err("missing_v2_types");
     }
@@ -2855,6 +2876,9 @@ pub(crate) fn finalize_request_batch(
             || derived_uuids.contains_key("cmcd_dims")
             || derived_uuids.contains_key("cmcd_session_minute"));
     let mut cmcd_rollup_acc = want_cmcd_rollup.then(CmcdRollupAccumulator::new);
+    let mut session_rollup_acc = (emit_session_rollup
+        && derived_uuids.contains_key("session_gap_buckets"))
+    .then(SessionRollupAccumulator::new);
 
     let mut chunk_rb = Vec::with_capacity(chunk_limit.min(total_rows * 640 + 1024));
     let mut chunk_row_count: usize = 0;
@@ -2965,6 +2989,7 @@ pub(crate) fn finalize_request_batch(
                 &mut promoted_vals,
                 &mut unknown_map,
                 &mut keys_buf,
+                session_rollup_acc.as_mut(),
             )?;
             if chunk_row_count > 0 && chunk_rb.len() > chunk_limit {
                 flush_chunk(
@@ -3040,6 +3065,13 @@ pub(crate) fn finalize_request_batch(
                 zstd_level,
                 &mut derived_outputs,
             )?;
+        }
+        if let Some(sacc) = session_rollup_acc {
+            if let Some(sess_uuid) = derived_uuids.get("session_gap_buckets") {
+                if let Some(sess_out) = sacc.finish(&prepared.service_id, sess_uuid, zstd_level)? {
+                    derived_outputs.push(sess_out);
+                }
+            }
         }
     }
 

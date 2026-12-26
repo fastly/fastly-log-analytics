@@ -2612,7 +2612,7 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     _ss._reconstruct_labeled_sessions_cache.clear()
     sql_calls: list[str] = []
     session_event_calls = 0
-    barrier = threading.Barrier(4, timeout=2.0)
+    barrier = threading.Barrier(2, timeout=2.0)
 
     def _fake_query_logs(_sid: str, sql: str, _params=()):
         nonlocal session_event_calls
@@ -2662,14 +2662,11 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
                     "scorer_errors": 1,
                     "l2_evaluated": 10,
                     "l2_high_count": 2,
+                    "reason_map": [["cookie-missing"], [4]],
                 },
             ]
         if "ORDER BY edge_score DESC" in sql:
-            barrier.wait()
             return [{"timestamp": "2026-12-11 10:00:00", "edge_sid": "s1", "edge_score": 95}]
-        if "ARRAY JOIN" in sql:
-            barrier.wait()
-            return [{"reason": "cookie-missing", "count": 4}]
         if "WHERE edge_sid IN" in sql:
             session_event_calls += 1
             barrier.wait()
@@ -2706,7 +2703,7 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
         result = _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
 
-    assert len(sql_calls) == 4
+    assert len(sql_calls) == 3
     assert session_event_calls == 1
     assert result["top_flagged"]["rows"][0]["edge_sid"] == "s1"
     assert result["score_distribution"]["rows"] == [{"hour": "2026-12-11 10:00:00", "bucket": "75-100", "count": 12}]
@@ -2714,6 +2711,7 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     assert result["latency_timeseries"]["rows"][0]["fail_open_count"] == 1
     assert result["health"]["scored_rows"] == 12
     assert result["health"]["top_reasons"] == [{"reason": "cookie-missing", "count": 4}]
+    assert "reason_map" not in result["health"]
     assert result["evaluation"]["has_min_samples"] is True
 
     # Individual endpoints must hit the populated analytics cache without issuing extra CH queries.
@@ -2741,7 +2739,7 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
         with pytest.raises(RuntimeError, match="composite ch failed"):
             _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
 
-    # Guard fail_open_count with _is_edge and keep composite in a single PREWHERE GROUPING SETS scan.
+    # Guard fail_open_count with _is_edge, fuse reasons via sumMap (no ARRAY JOIN), and keep narrow top-flagged.
     _ss._analytics_cache.clear()
     _ss._reconstruct_labeled_sessions_cache.clear()
     sql_calls.clear()
@@ -2755,17 +2753,18 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     assert "GROUP BY GROUPING SETS (" in comp_sqls[0]
     assert "UNION ALL" not in comp_sqls[0]
     assert "countIf(_is_edge AND _is_unavail) AS fail_open_count" in comp_sqls[0]
+    assert "sumMap(_reasons," in comp_sqls[0]
+    assert "AS reason_map" in comp_sqls[0]
     assert "PREWHERE " in comp_sqls[0]
     assert "custom_fields['edge_score'] != ''" in comp_sqls[0]
     assert "custom_fields['edge_cookie_compliance'] != ''" in comp_sqls[0]
     assert "lower(custom_fields['edge']) IN ('1', 'true')" in comp_sqls[0]
     assert not any("scoring:composite_" in s for s in sql_calls)
+    assert not reason_sqls
     assert top_sqls and "PREWHERE " in top_sqls[0] and "custom_fields['edge_score'] != ''" in top_sqls[0]
-    assert (
-        reason_sqls and "PREWHERE " in reason_sqls[0] and "custom_fields['edge_score_reason'] != ''" in reason_sqls[0]
-    )
+    assert "edge_score_rtt_us" not in top_sqls[0] and "edge_score_exec_us" not in top_sqls[0]
 
-    # Drop dist/comp/lat cache entries while keeping scoring-health cached: reasons query must be skipped.
+    # Drop dist/comp/lat cache entries while keeping scoring-health cached: sumMap reasons must be skipped.
     for prefix in ("score-distribution", "compliance-breakdown", "latency-timeseries"):
         for k in [k for k in list(_ss._analytics_cache.keys()) if k and k[0] == prefix]:
             del _ss._analytics_cache[k]
@@ -2780,24 +2779,28 @@ def test_scoring_analytics_composite_coalesces_aggregates_and_runs_concurrently(
     monkeypatch.setattr(_sa, "query_logs", _warm_health_query_logs)
     with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
         _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
-    assert any("scoring:composite" in s for s in warm_sql_calls)
+    warm_comp_sqls = [s for s in warm_sql_calls if "scoring:composite" in s]
+    assert warm_comp_sqls and "reason_map" not in warm_comp_sqls[0]
     assert not any("ARRAY JOIN" in s for s in warm_sql_calls)
 
-    # Even with scored_rows == 0, an error in reasons query must propagate.
+    # When agg reports scored_rows == 0, Q1 (top_flagged) must be skipped completely.
     _ss._analytics_cache.clear()
     _ss._reconstruct_labeled_sessions_cache.clear()
+    zero_sql_calls: list[str] = []
 
-    def _reasons_boom(_sid: str, sql: str, _params=()):
-        if "ARRAY JOIN" in sql:
-            raise RuntimeError("reasons ch failed")
+    def _zero_scored_query_logs(_sid: str, sql: str, _params=()):
+        zero_sql_calls.append(sql)
         if "scoring:composite" in sql:
-            return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 0, "scored_rows": 0}]
+            return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 10, "scored_rows": 0}]
         return []
 
-    monkeypatch.setattr(_sa, "query_logs", _reasons_boom)
-    with _patch_labels(fake_labels, {"good": 3, "bad": 3, "neutral": 0}):
-        with pytest.raises(RuntimeError, match="reasons ch failed"):
-            _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
+    monkeypatch.setattr(_sa, "query_logs", _zero_scored_query_logs)
+    with _patch_labels([], {"good": 0, "bad": 0, "neutral": 0}):
+        zero_res = _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-comp", since_hours=24)
+    assert zero_res["top_flagged"]["rows"] == []
+    assert len([s for s in zero_sql_calls if "scoring:composite" in s]) == 1
+    assert not any("ORDER BY edge_score DESC" in s for s in zero_sql_calls)
+    assert not any("ARRAY JOIN" in s for s in zero_sql_calls)
 
 
 @pytest.mark.no_postgres
@@ -2848,11 +2851,18 @@ def test_scoring_analytics_composite_deduplicates_eval_and_records_timings(monke
             counts["ch_reconstruct"] += 1
             return list(reconstruct_rows)
         if "scoring:composite" in sql:
-            return [{"g_dist": 1, "g_comp": 1, "g_lat": 1, "total_edge_rows": 6, "scored_rows": 6}]
+            return [
+                {
+                    "g_dist": 1,
+                    "g_comp": 1,
+                    "g_lat": 1,
+                    "total_edge_rows": 6,
+                    "scored_rows": 6,
+                    "reason_map": [["cookie-missing"], [6]],
+                }
+            ]
         if "ORDER BY edge_score DESC" in sql:
             return []
-        if "ARRAY JOIN" in sql:
-            return [{"reason": "cookie-missing", "count": 6}]
         raise AssertionError(f"Unexpected SQL: {sql}")
 
     def _strip_meta(payload: dict) -> dict:
@@ -2881,12 +2891,12 @@ def test_scoring_analytics_composite_deduplicates_eval_and_records_timings(monke
             "ch_reconstruct": 1,
             "load_matrix": 1,
         }
+        assert comp["health"]["top_reasons"] == [{"reason": "cookie-missing", "count": 6}]
 
         comp_sections = {t["section"] for t in comp["_section_timings"]}
         assert {
             "top_flagged",
             "agg",
-            "reasons",
             "l2_enforce",
             "evaluation_pair",
             "scoring-eval:label-counts",
@@ -2896,6 +2906,7 @@ def test_scoring_analytics_composite_deduplicates_eval_and_records_timings(monke
             "scoring-eval:compute-overall",
             "scoring-eval:compute-per-reason",
         }.issubset(comp_sections)
+        assert "reasons" not in comp_sections
         assert {t["section"] for t in comp["evaluation"]["_section_timings"]} >= {
             "scoring-eval:label-counts",
             "scoring-eval:load-matrix",
@@ -3060,3 +3071,267 @@ def test_scoring_composite_single_scan_and_partial_flags_in_chdb(monkeypatch) ->
                         if int(r["g_dist"]) == 0 and int(r["dist_count"]) > 0
                     }
                     assert dist == {"0-25": 1, "75-100": 1}
+
+
+@pytest.mark.no_postgres
+def test_scoring_composite_fused_reasons_and_narrow_top_flagged_parity_in_chdb(monkeypatch) -> None:
+    import json
+
+    chdb = pytest.importorskip("chdb")
+    from backend.core.clickhouse.client import rewrite_materialized_cf_sql
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    ts_pred = (
+        "timestamp >= toDateTime64('2026-12-01 00:00:00', 3, 'UTC') "
+        "AND timestamp < toDateTime64('2026-12-01 06:00:00', 3, 'UTC')"
+    )
+    bid = "22222222-2222-2222-2222-222222222222"
+
+    for is_v2 in (False, True):
+        sess = chdb.session.Session()
+        sess.query("DROP TABLE IF EXISTS high_scale_batch_publications")
+        sess.query("DROP TABLE IF EXISTS request_facts")
+        sess.query("DROP TABLE IF EXISTS request_facts_v2")
+        sess.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        sess.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{bid}', 'visible', 1)")
+        if is_v2:
+            monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+            sess.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "client_ip Nullable(IPv6), url String, country LowCardinality(String), "
+                "custom_fields Map(String, String), capture_v1 UInt32 DEFAULT 0, "
+                "_cf_ua String DEFAULT '', _cf_status Nullable(UInt16), _cf_edge Nullable(UInt8), "
+                "_cf_edge_cookie_compliance LowCardinality(String) DEFAULT '', "
+                "_cf_edge_score Nullable(Float64), _cf_edge_score_exec_us Nullable(Int64), "
+                "_cf_edge_score_l1 Nullable(Float64), _cf_edge_score_l2 Nullable(Float64), "
+                "_cf_edge_score_reason LowCardinality(String) DEFAULT '', "
+                "_cf_edge_score_rtt_us Nullable(Int64), _cf_edge_sid String DEFAULT ''"
+                ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+            )
+            sess.query(
+                "INSERT INTO request_facts_v2 VALUES "
+                f"('svc1', '2026-12-01 01:00:00.000', '{bid}', toIPv6('198.51.100.1'), '/a', 'US', map(), 31, 'ua1', 200, 1, 'missin', 80.0, 120, 40.0, 60.0, 'cookie-missing, , cookie-missing, compute-unavailable-503 ', 500, 's1'), "
+                f"('svc1', '2026-12-01 01:05:00.000', '{bid}', toIPv6('198.51.100.2'), '/b', 'CA', map(), 31, 'ua2', 403, 1, 'tamper', 80.0, 80, 30.0, 50.0, 'internal-error-keys, cookie-missing', 300, 's2'), "
+                f"('svc1', '2026-12-01 01:10:00.000', '{bid}', toIPv6('198.51.100.3'), '/c', 'GB', map(), 31, 'ua3', 200, 1, 'expire', 95.0, 90, 50.0, 45.0, '   ', 700, 's3'), "
+                f"('svc1', '2026-12-01 01:15:00.000', '{bid}', toIPv6('198.51.100.4'), '/d', 'DE', map(), 31, 'ua4', 200, 1, 'ok', NULL, NULL, NULL, NULL, 'should-ignore-unscored', 400, 's4')"
+            )
+        else:
+            monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+            sess.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending' = 1, 'visible' = 2), client_ip String, url String, "
+                "country LowCardinality(String), custom_fields Map(String, String), capture_v1 UInt32 DEFAULT 0, "
+                "_cf_ua LowCardinality(String) DEFAULT '', _cf_status LowCardinality(String) DEFAULT '', "
+                "_cf_edge LowCardinality(String) DEFAULT '', "
+                "_cf_edge_cookie_compliance LowCardinality(String) DEFAULT '', "
+                "_cf_edge_score String DEFAULT '', _cf_edge_score_exec_us String DEFAULT '', "
+                "_cf_edge_score_l1 String DEFAULT '', _cf_edge_score_l2 String DEFAULT '', "
+                "_cf_edge_score_reason LowCardinality(String) DEFAULT '', "
+                "_cf_edge_score_rtt_us String DEFAULT '', _cf_edge_sid LowCardinality(String) DEFAULT ''"
+                ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+            )
+            sess.query(
+                "INSERT INTO request_facts VALUES "
+                f"('svc1', '2026-12-01 01:00:00.000', '{bid}', 'visible', '198.51.100.1', '/a', 'US', map(), 31, 'ua1', '200', '1', 'missin', '80', '120', '40', '60', 'cookie-missing, , cookie-missing, compute-unavailable-503 ', '500', 's1'), "
+                f"('svc1', '2026-12-01 01:05:00.000', '{bid}', 'visible', '198.51.100.2', '/b', 'CA', map(), 31, 'ua2', '403', '1', 'tamper', '80', '80', '30', '50', 'internal-error-keys, cookie-missing', '300', 's2'), "
+                f"('svc1', '2026-12-01 01:10:00.000', '{bid}', 'visible', '198.51.100.3', '/c', 'GB', map(), 31, 'ua3', '200', '1', 'expire', '95', '90', '50', '45', '   ', '700', 's3'), "
+                f"('svc1', '2026-12-01 01:15:00.000', '{bid}', 'visible', '198.51.100.4', '/d', 'DE', map(), 31, 'ua4', '200', '1', 'ok', '', '', '', '', 'should-ignore-unscored', '400', 's4')"
+            )
+
+        def _exec(_sid: str, sql: str, _params=()):
+            rewritten = rewrite_materialized_cf_sql(sql).replace("{service_id:String}", "'svc1'")
+            assert "custom_fields[" not in rewritten
+            return [json.loads(line) for line in str(sess.query(rewritten, "JSONEachRow")).splitlines() if line]
+
+        monkeypatch.setattr(_sa, "query_logs", _exec)
+        src = _sa._scoring_source("t", set(), ts_predicate=ts_pred)
+
+        # Fused Q2+Q3 matches _build_reason_sql exactly and uses a single ReadFromMergeTree scan.
+        comp_captured: list[str] = []
+        monkeypatch.setattr(
+            _sa,
+            "query_logs",
+            lambda sid, sql, params=(): (comp_captured.append(sql), _exec(sid, sql, params))[1],
+        )
+        comp_rows = _sa._composite_aggregates_rows("svc1", src, ts_pred, "hour", True, True, need_reasons=True)
+        comp_sql = rewrite_materialized_cf_sql(comp_captured[0]).replace("{service_id:String}", "'svc1'")
+        target_tbl = "request_facts_v2" if is_v2 else "request_facts"
+        explain = str(sess.query("EXPLAIN actions = 0 " + comp_sql, "TSV"))
+        assert explain.count(f"ReadFromMergeTree (default.{target_tbl})") == 1
+        tot = next(r for r in comp_rows if int(r["g_dist"]) == 1 and int(r["g_comp"]) == 1 and int(r["g_lat"]) == 1)
+        fused_reasons = _sa._reason_rows_from_map(tot.get("reason_map"))
+        legacy_reasons = _exec("svc1", _sa._build_reason_sql(src, ts_pred))
+        legacy_sorted = sorted(
+            [{"reason": r["reason"], "count": int(r["count"])} for r in legacy_reasons],
+            key=lambda r: (-r["count"], r["reason"]),
+        )
+        assert (
+            fused_reasons
+            == legacy_sorted
+            == [
+                {"reason": "cookie-missing", "count": 3},
+                {"reason": "compute-unavailable-503", "count": 1},
+                {"reason": "internal-error-keys", "count": 1},
+            ]
+        )
+        health_stub: dict[str, Any] = {}
+        _sa._apply_reason_rows(health_stub, fused_reasons)
+        assert health_stub["fail_open_breakdown"] == [
+            {"reason": "compute-unavailable-503", "count": 1},
+            {"reason": "internal-error-keys", "count": 1},
+        ]
+
+        # Narrowed _top_flagged_rows preserves score DESC, timestamp DESC tie-breaking, and alias normalization.
+        top = _sa._top_flagged_rows("svc1", src, ts_pred, 2)
+        assert [r["edge_sid"] for r in top] == ["s3", "s2"]
+        assert [r["edge_cookie_compliance"] for r in top] == ["expired", "tampered"]
+        assert top[0]["ip"] == "198.51.100.3"
+        assert top[1]["status"] == 403
+        all_top = _sa._top_flagged_rows("svc1", src, ts_pred, 10)
+        assert [r["edge_sid"] for r in all_top] == ["s3", "s2", "s1"]
+        assert all_top[2]["edge_cookie_compliance"] == "missing"
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_scoring_threshold_preview_skips_list_labels_when_zero_and_splits_cache_key(monkeypatch) -> None:
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    monkeypatch.setattr(_sa, "_enforce_scoring_service_scope", lambda *_a, **_kw: None)
+    monkeypatch.setattr(_sa, "_table_columns", lambda _sid: set())
+    monkeypatch.setattr(
+        _sa,
+        "query_logs",
+        lambda _sid, _sql, _params=(): [
+            {
+                "total": 10,
+                "flagged_total": 4,
+                "flagged_good": 1,
+                "flagged_bad": 2,
+                "passed_good": 1,
+                "passed_bad": 1,
+            }
+        ],
+    )
+    list_calls = 0
+
+    def _counting_list_labels(_sid: str, limit: int = 500):
+        nonlocal list_calls
+        list_calls += 1
+        return [{"sid": "s1", "label": "bad"}]
+
+    monkeypatch.setattr("backend.scoring.list_labels", _counting_list_labels)
+    monkeypatch.setattr("backend.scoring.counts_by_label", lambda _sid: {"good": 0, "bad": 0, "neutral": 5})
+
+    res_zero = _ss.scoring_threshold_preview(
+        request=_fake_request(None), service_id="svc-tp", threshold=50, since_hours=24
+    )
+    assert list_calls == 0
+    assert res_zero["flagged"]["unlabeled"] == 4
+
+    # (n_good=1, n_bad=2) and (n_good=2, n_bad=1) share the same sum (3) but must not share a cache entry.
+    _ss._analytics_cache.clear()
+    ch_calls = 0
+
+    def _counting_query(_sid: str, _sql: str, _params=()):
+        nonlocal ch_calls
+        ch_calls += 1
+        return [
+            {
+                "total": 10,
+                "flagged_total": 4,
+                "flagged_good": 0,
+                "flagged_bad": ch_calls,
+                "passed_good": 0,
+                "passed_bad": 0,
+            }
+        ]
+
+    monkeypatch.setattr(_sa, "query_logs", _counting_query)
+    monkeypatch.setattr("backend.scoring.counts_by_label", lambda _sid: {"good": 1, "bad": 2, "neutral": 0})
+    first = _ss.scoring_threshold_preview(
+        request=_fake_request(None), service_id="svc-tp-key", threshold=50, since_hours=24
+    )
+    monkeypatch.setattr("backend.scoring.counts_by_label", lambda _sid: {"good": 2, "bad": 1, "neutral": 0})
+    second = _ss.scoring_threshold_preview(
+        request=_fake_request(None), service_id="svc-tp-key", threshold=50, since_hours=24
+    )
+    assert ch_calls == 2
+    assert list_calls == 2
+    assert first["flagged"]["bad"] == 1
+    assert second["flagged"]["bad"] == 2
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_scoring_analytics_composite_promotes_debug_queries(monkeypatch) -> None:
+    from backend.routers.session_scoring import scoring_analytics as _sa
+    from backend.utils.telemetry.metrics import _QUERIES
+
+    monkeypatch.setattr(_sa, "_enforce_scoring_service_scope", lambda *_a, **_kw: None)
+    monkeypatch.setattr(_sa, "_table_columns", lambda _sid: set())
+    monkeypatch.setattr(_sa, "l2_enforce_readiness_block", lambda _sid: {"available": False})
+    monkeypatch.setattr("backend.scoring.counts_by_label", lambda _sid: {"good": 0, "bad": 0, "neutral": 0})
+
+    def _fake_client_exec(sql: str, _params=None):
+        if "scoring:composite" in sql:
+            return [
+                {
+                    "g_dist": 1,
+                    "g_comp": 1,
+                    "g_lat": 1,
+                    "total_edge_rows": 5,
+                    "scored_rows": 2,
+                    "reason_map": [["cookie-missing"], [2]],
+                }
+            ]
+        if "ORDER BY edge_score DESC" in sql:
+            return [{"timestamp": "2026-12-11 10:00:00", "edge_sid": "s1", "edge_score": 90}]
+        return []
+
+    fake_hs = SimpleNamespace(client=SimpleNamespace(execute=_fake_client_exec))
+    monkeypatch.setattr(_sa, "get_source_for_service", lambda _sid: {"name": _sid})
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda _sid: fake_hs),
+    )
+
+    monkeypatch.setenv("DEBUG_RESPONSES", "1")
+    _QUERIES.set([])
+    _ss._analytics_cache.clear()
+    res = _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-dbg", since_hours=24)
+    promoted = res.get("_debug_queries")
+    assert isinstance(promoted, list) and len(promoted) == 2
+    comp_hits = [q for q in promoted if "scoring:composite" in q["sql"]]
+    top_hits = [q for q in promoted if "ORDER BY edge_score DESC" in q["sql"]]
+    assert len(comp_hits) == 1
+    assert len(top_hits) == 1
+    assert res["health"]["_debug_queries"] == comp_hits
+
+    # Partial warm cache still promotes cached child _debug_queries alongside newly executed agg.
+    for prefix in ("score-distribution", "compliance-breakdown", "latency-timeseries"):
+        for k in [k for k in list(_ss._analytics_cache.keys()) if k and k[0] == prefix]:
+            del _ss._analytics_cache[k]
+    _QUERIES.set([])
+    warm_res = _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-dbg", since_hours=24)
+    warm_promoted = warm_res.get("_debug_queries")
+    assert isinstance(warm_promoted, list)
+    assert any("scoring:composite" in q["sql"] for q in warm_promoted)
+    assert any("ORDER BY edge_score DESC" in q["sql"] for q in warm_promoted)
+
+    # Disabled DEBUG_RESPONSES must omit _debug_queries from the composite response.
+    monkeypatch.delenv("DEBUG_RESPONSES", raising=False)
+    _ss._analytics_cache.clear()
+    _QUERIES.set([])
+    no_dbg = _ss.scoring_analytics_composite(request=_fake_request(None), service_id="svc-dbg", since_hours=24)
+    assert "_debug_queries" not in no_dbg

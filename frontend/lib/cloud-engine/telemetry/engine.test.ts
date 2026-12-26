@@ -3348,4 +3348,275 @@ describe("tagged compact files (Rust parity)", () => {
     expect(recovered.bytes).toBe(512);
     clearOpsDecodedCache();
   });
+
+  it("coalesces concurrent OUTBOX_KINDS readLive calls on the same (cacheScope, since) into one /api/logs/live request and warms settledLiveReads", async () => {
+    clearOpsDecodedCache();
+    const liveUrls: string[] = [];
+    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const manifest = src.fetchJson.bind(src);
+    const t0 = DAY_MS;
+    const t1 = DAY_MS + DAY_MS;
+    src.cacheScope = "multi-live-coalesce-scope";
+    src.fetchJson = async <T,>(url: string, sig?: AbortSignal): Promise<T> => {
+      if (url.startsWith("/api/logs/")) {
+        liveUrls.push(url);
+        const parsed = new URL(url, "http://x");
+        if (parsed.pathname === "/api/logs/live") {
+          const cursor = parsed.searchParams.get("cursor");
+          if (cursor === "source-v1") {
+            return {
+              rows_by_kind: {
+                cron_runs: [{ timestamp: t0 + 1000, event_id: "c1" }],
+                ingest_files: [
+                  {
+                    timestamp: t0 + 1000,
+                    event_id: "i1",
+                    raw_key: "raw/a.zst",
+                    raw_size: 256,
+                    status: "raw_deleted",
+                    raw_deleted: true,
+                    raw_deleted_at: t0 + 2000,
+                    state_version: 2,
+                  },
+                ],
+                storage_inventory: [],
+              },
+              next_cursor: "source-multi-v1:p2",
+              truncated: false,
+            } as T;
+          }
+          return {
+            rows_by_kind: {
+              cron_runs: [{ timestamp: t0 + 2000, event_id: "c2" }],
+              ingest_files: [],
+              storage_inventory: [],
+            },
+            next_cursor: null,
+            truncated: false,
+          } as T;
+        }
+      }
+      return (await manifest(url, sig)) as T;
+    };
+    const isoRange = { from: new Date(t0).toISOString(), to: new Date(t1).toISOString() };
+    const [cron, ingest, inv] = await Promise.all([
+      readLogs(src, { kind: "cron_runs", ...isoRange }),
+      readIngestLifecycle(src, isoRange),
+      readLogs(src, { kind: "storage_inventory", ...isoRange }),
+    ]);
+    expect(liveUrls).toHaveLength(2);
+    const first = new URL(liveUrls[0], "http://x");
+    expect(first.pathname).toBe("/api/logs/live");
+    expect(first.searchParams.get("kinds")).toBe("cron_runs,ingest_files,storage_inventory");
+    expect(first.searchParams.get("cursor")).toBe("source-v1");
+    expect(new URL(liveUrls[1], "http://x").searchParams.get("cursor")).toBe("source-multi-v1:p2");
+    expect(cron.rows.map((r) => r.event_id)).toEqual(["c2", "c1"]);
+    expect(ingest.bytes).toBe(256);
+    expect(inv.rows).toEqual([]);
+
+    // All fetched kinds are now warm in settledLiveReads.
+    const [cronWarm, ingestWarm, invWarm] = await Promise.all([
+      readLogs(src, { kind: "cron_runs", ...isoRange }),
+      readIngestLifecycle(src, isoRange),
+      readLogs(src, { kind: "storage_inventory", ...isoRange }),
+    ]);
+    expect(liveUrls).toHaveLength(2);
+    expect(cronWarm.rows.map((r) => r.event_id)).toEqual(["c2", "c1"]);
+    expect(ingestWarm.bytes).toBe(256);
+    expect(invWarm.rows).toEqual([]);
+    clearOpsDecodedCache();
+  });
+
+  it("falls back to single-kind /api/logs/<kind>/live on 404 and isolates per-kind failures", async () => {
+    clearOpsDecodedCache();
+    const liveUrls: string[] = [];
+    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const manifest = src.fetchJson.bind(src);
+    const t0 = DAY_MS;
+    const t1 = DAY_MS + DAY_MS;
+    src.cacheScope = "multi-live-404-scope";
+    src.fetchJson = async <T,>(url: string, sig?: AbortSignal): Promise<T> => {
+      if (url.startsWith("/api/logs/")) {
+        liveUrls.push(url);
+        const parsed = new URL(url, "http://x");
+        if (parsed.pathname === "/api/logs/live") {
+          throw new Error("Not found. (404)");
+        }
+        if (parsed.pathname === "/api/logs/cron_runs/live") {
+          return {
+            rows: [{ timestamp: t0 + 1000, event_id: "c-fallback" }],
+            next_cursor: null,
+            truncated: false,
+          } as T;
+        }
+        if (parsed.pathname === "/api/logs/ingest_files/live") {
+          throw new Error("boom (500)");
+        }
+      }
+      return (await manifest(url, sig)) as T;
+    };
+    const isoRange = { from: new Date(t0).toISOString(), to: new Date(t1).toISOString() };
+    const [cronRes, ingestRes] = await Promise.allSettled([
+      readLogs(src, { kind: "cron_runs", ...isoRange }),
+      readIngestLifecycle(src, isoRange),
+    ]);
+    expect(liveUrls.map((u) => new URL(u, "http://x").pathname).sort()).toEqual([
+      "/api/logs/cron_runs/live",
+      "/api/logs/ingest_files/live",
+      "/api/logs/live",
+    ]);
+    expect(cronRes.status).toBe("fulfilled");
+    if (cronRes.status === "fulfilled") {
+      expect(cronRes.value.rows.map((r) => r.event_id)).toEqual(["c-fallback"]);
+    }
+    expect(ingestRes.status).toBe("rejected");
+
+    // cron_runs warmed settledLiveReads despite ingest_files failing.
+    const cronWarm = await readLogs(src, { kind: "cron_runs", ...isoRange });
+    expect(cronWarm.rows.map((r) => r.event_id)).toEqual(["c-fallback"]);
+    expect(liveUrls).toHaveLength(3);
+    clearOpsDecodedCache();
+  });
+
+  it("restarts /api/logs/live from source-v1 on 409 and does not cache truncated results", async () => {
+    clearOpsDecodedCache();
+    const cursors: (string | null)[] = [];
+    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const manifest = src.fetchJson.bind(src);
+    const t0 = DAY_MS;
+    const t1 = DAY_MS + DAY_MS;
+    let attempt = 0;
+    src.cacheScope = "multi-live-409-scope";
+    src.fetchJson = async <T,>(url: string, sig?: AbortSignal): Promise<T> => {
+      if (url.startsWith("/api/logs/live")) {
+        const cursor = new URL(url, "http://x").searchParams.get("cursor");
+        cursors.push(cursor);
+        if (cursor === "source-v1") {
+          attempt += 1;
+          return {
+            rows_by_kind: {
+              cron_runs: [{ timestamp: t0 + 1000, event_id: `c-${attempt}` }],
+              ingest_files: [],
+            },
+            next_cursor: "source-multi-v1:p2",
+            truncated: false,
+          } as T;
+        }
+        if (attempt === 1) throw new Error("Live log source changed. (409)");
+        return {
+          rows_by_kind: {
+            cron_runs: [{ timestamp: t0 + 2000, event_id: "c-end" }],
+            ingest_files: [],
+          },
+          next_cursor: null,
+          truncated: true,
+        } as T;
+      }
+      return (await manifest(url, sig)) as T;
+    };
+    const isoRange = { from: new Date(t0).toISOString(), to: new Date(t1).toISOString() };
+    const [cron] = await Promise.all([
+      readLogs(src, { kind: "cron_runs", ...isoRange }),
+      readIngestLifecycle(src, isoRange),
+    ]);
+    expect(cursors).toEqual([
+      "source-v1",
+      "source-multi-v1:p2",
+      "source-v1",
+      "source-multi-v1:p2",
+    ]);
+    expect(cron.liveTruncated).toBe(true);
+    expect(cron.rows.map((r) => r.event_id)).toEqual(["c-end", "c-2"]);
+
+    // Truncated multi-kind read must not populate settledLiveReads.
+    await Promise.all([
+      readLogs(src, { kind: "cron_runs", ...isoRange }),
+      readIngestLifecycle(src, isoRange),
+    ]);
+    expect(cursors).toHaveLength(6);
+    clearOpsDecodedCache();
+  });
+
+  it("handles aborts cleanly before and after multi-kind dispatch and isolates non-outbox/different-since calls", async () => {
+    clearOpsDecodedCache();
+    const liveUrls: string[] = [];
+    let release!: () => void;
+    let gate = new Promise<void>((r) => { release = r; });
+    let batchAborted = false;
+    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const manifest = src.fetchJson.bind(src);
+    const t0 = DAY_MS;
+    const t1 = DAY_MS + 3_600_000;
+    const t2 = DAY_MS + 2 * 3_600_000;
+    src.cacheScope = "multi-live-abort-scope";
+    src.fetchJson = async <T,>(url: string, sig?: AbortSignal): Promise<T> => {
+      if (url.startsWith("/api/logs/")) {
+        liveUrls.push(url);
+        sig?.addEventListener("abort", () => { batchAborted = true; }, { once: true });
+        await gate;
+        if (sig?.aborted) throw new DOMException("Aborted", "AbortError");
+        if (url.startsWith("/api/logs/live")) {
+          return {
+            rows_by_kind: {
+              cron_runs: [{ timestamp: t0 + 1000, event_id: "c-alive" }],
+              ingest_files: [],
+            },
+            next_cursor: null,
+            truncated: false,
+          } as T;
+        }
+        return { rows: [], next_cursor: null, truncated: false } as T;
+      }
+      return (await manifest(url, sig)) as T;
+    };
+
+    // Abort one kind before microtask dispatch: remaining kind drops to single-kind.
+    gate = Promise.resolve();
+    const preAbort = new AbortController();
+    const pDrop = prefetchLive(src, "cron_runs", t0, preAbort.signal);
+    const pKeep = prefetchLive(src, "ingest_files", t0);
+    preAbort.abort();
+    await expect(pDrop).rejects.toMatchObject({ name: "AbortError" });
+    await pKeep;
+    expect(liveUrls.map((u) => new URL(u, "http://x").pathname)).toEqual([
+      "/api/logs/ingest_files/live",
+    ]);
+
+    // Abort one kind after dispatch: shared multi-kind request stays alive for the other kind.
+    clearOpsDecodedCache();
+    liveUrls.length = 0;
+    gate = new Promise<void>((r) => { release = r; });
+    const postAbort = new AbortController();
+    const pPostDrop = prefetchLive(src, "ingest_files", t0, postAbort.signal);
+    const pPostKeep = readLogs(src, {
+      kind: "cron_runs",
+      from: new Date(t0).toISOString(),
+      to: new Date(t2).toISOString(),
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(liveUrls.map((u) => new URL(u, "http://x").pathname)).toEqual(["/api/logs/live"]);
+    postAbort.abort();
+    await expect(pPostDrop).rejects.toMatchObject({ name: "AbortError" });
+    expect(batchAborted).toBe(false);
+    release();
+    const kept = await pPostKeep;
+    expect(kept.rows.map((r) => r.event_id)).toEqual(["c-alive"]);
+
+    // Different `since` windows and non-outbox kinds are not merged into `/api/logs/live`.
+    clearOpsDecodedCache();
+    liveUrls.length = 0;
+    gate = Promise.resolve();
+    await Promise.all([
+      prefetchLive(src, "cron_runs", t0),
+      prefetchLive(src, "ingest_files", t1),
+      prefetchLive(src, "fos_usage", t0),
+    ]);
+    expect(liveUrls.map((u) => new URL(u, "http://x").pathname).sort()).toEqual([
+      "/api/logs/cron_runs/live",
+      "/api/logs/fos_usage/live",
+      "/api/logs/ingest_files/live",
+    ]);
+    clearOpsDecodedCache();
+  });
 });

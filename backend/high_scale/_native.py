@@ -184,8 +184,8 @@ def _find_library() -> Path | None:
     return None
 
 
-_HS_FAST_ABI_VERSION = 8
-_SUPPORTED_ABI_VERSIONS = (6, 7, 8)
+_HS_FAST_ABI_VERSION = 9
+_SUPPORTED_ABI_VERSIONS = (6, 7, 8, 9)
 FINALIZE_FLAG_EMIT_V2 = 1 << 0
 FINALIZE_FLAG_EMIT_PROJECTIONS = 1 << 1
 FINALIZE_FLAG_EMIT_ASSETS_ROLLUP = 1 << 2
@@ -193,6 +193,7 @@ FINALIZE_FLAG_EMIT_DERIVED_RB = 1 << 3
 FINALIZE_FLAG_OMIT_PROJECTIONS_JSON = 1 << 4
 FINALIZE_FLAG_EMIT_VALUE_ROLLUP = 1 << 5
 FINALIZE_FLAG_EMIT_CMCD_ROLLUP = 1 << 6
+FINALIZE_FLAG_EMIT_SESSION_ROLLUP = 1 << 7
 _DEFAULT_MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 _DEFAULT_MAX_CHUNK_BYTES = 17 * 512 * 1024
 _NGWAF_CORE_AND_EXTRA_PROJECTION_KEYS = (
@@ -481,6 +482,9 @@ def _bind_abi(lib: ctypes.CDLL, abi_version: int = _HS_FAST_ABI_VERSION) -> None
     if abi_version >= 8:
         lib.hs_fast_finalize_request_batch_v8.argtypes = lib.hs_fast_finalize_request_batch_v7.argtypes
         lib.hs_fast_finalize_request_batch_v8.restype = ctypes.c_int32
+    if abi_version >= 9:
+        lib.hs_fast_finalize_request_batch_v9.argtypes = lib.hs_fast_finalize_request_batch_v7.argtypes
+        lib.hs_fast_finalize_request_batch_v9.restype = ctypes.c_int32
 
 
 def _load_library() -> tuple[ctypes.CDLL, ctypes.c_void_p] | None:
@@ -1001,6 +1005,7 @@ def finalize_request_batch(
     omit_projections_json: bool = False,
     emit_value_rollup: bool = False,
     emit_cmcd_rollup: bool = False,
+    emit_session_rollup: bool = False,
 ) -> FinalizedRequestObject | None:
     """Run Phase B/C/D step 2 in Rust for surviving ``source_indices`` without re-preparing."""
     ptr = prepared._ptr
@@ -1013,11 +1018,13 @@ def finalize_request_batch(
         raise ValueError("derived_batch_uuids requires emit_projections=True")
     if omit_projections_json and not want_derived:
         raise ValueError("omit_projections_json requires derived_batch_uuids")
-    if (emit_value_rollup or emit_cmcd_rollup) and not want_derived:
-        raise ValueError("emit_value_rollup/emit_cmcd_rollup require derived_batch_uuids")
+    if (emit_value_rollup or emit_cmcd_rollup or emit_session_rollup) and not want_derived:
+        raise ValueError("emit_value_rollup/emit_cmcd_rollup/emit_session_rollup require derived_batch_uuids")
     if (want_derived or omit_projections_json) and prepared._abi_version < 7:
         return None
     if (emit_value_rollup or emit_cmcd_rollup) and prepared._abi_version < 8:
+        return None
+    if emit_session_rollup and prepared._abi_version < 9:
         return None
     indices_arr = (ctypes.c_size_t * len(source_indices))(*source_indices)
     batch_uuid_bytes = uuid.UUID(batch_uuid).bytes
@@ -1037,6 +1044,8 @@ def finalize_request_batch(
         flags |= FINALIZE_FLAG_EMIT_VALUE_ROLLUP
     if emit_cmcd_rollup:
         flags |= FINALIZE_FLAG_EMIT_CMCD_ROLLUP
+    if emit_session_rollup:
+        flags |= FINALIZE_FLAG_EMIT_SESSION_ROLLUP
     out_ptr = ctypes.c_void_p()
     out_len = ctypes.c_size_t()
     if prepared._abi_version >= 7:
@@ -1044,7 +1053,9 @@ def finalize_request_batch(
             _fast_to_json({str(k): str(v) for k, v in derived_batch_uuids.items()}) if derived_batch_uuids else b""
         )
         fn = (
-            prepared._lib.hs_fast_finalize_request_batch_v8
+            prepared._lib.hs_fast_finalize_request_batch_v9
+            if prepared._abi_version >= 9
+            else prepared._lib.hs_fast_finalize_request_batch_v8
             if prepared._abi_version >= 8
             else prepared._lib.hs_fast_finalize_request_batch_v7
         )
@@ -1188,6 +1199,7 @@ def finalize_request_object(
     omit_projections_json: bool = False,
     emit_value_rollup: bool = False,
     emit_cmcd_rollup: bool = False,
+    emit_session_rollup: bool = False,
 ) -> FinalizedRequestObject | None:
     """Single-source wrapper around ``finalize_request_batch``."""
     return finalize_request_batch(
@@ -1203,4 +1215,5 @@ def finalize_request_object(
         omit_projections_json=omit_projections_json,
         emit_value_rollup=emit_value_rollup,
         emit_cmcd_rollup=emit_cmcd_rollup,
+        emit_session_rollup=emit_session_rollup,
     )

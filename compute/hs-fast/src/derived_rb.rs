@@ -26,6 +26,7 @@ pub(crate) const KNOWN_DERIVED_DOMAINS: &[&str] = &[
     "cmcd_summary",
     "cmcd_dims",
     "cmcd_session_minute",
+    "session_gap_buckets",
 ];
 
 thread_local! {

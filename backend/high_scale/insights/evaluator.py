@@ -44,6 +44,7 @@ from backend.high_scale._common import (
 from backend.high_scale._common import format_iso_utc_or_empty as _iso_or_empty
 from backend.high_scale.aggregate_query import hourly_rollup_params, hourly_rollup_sql
 from backend.high_scale.capture import captured_fields
+from backend.high_scale.request_facts_v2_migration import url_is_probe_column_ready
 from backend.models.analytics import CacheCollapseDetailResponse, InsightsResponse
 from backend.repositories.insights import InsightDefinition, registry  # noqa: F401  (registers the detections)
 from backend.repositories.insights.shaping import (
@@ -124,6 +125,7 @@ _INSIGHTS_HISTORY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seco
 _INSIGHTS_HOUR_HISTORY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=4096, ttl_seconds=24 * 3600)
 _INSIGHTS_COVERAGE_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=900)
 _INSIGHTS_HOUR_COVERAGE_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=4096, ttl_seconds=900)
+_URL_IS_PROBE_READY_CACHE: BoundedTTLCache = BoundedTTLCache(maxsize=16, ttl_seconds=60)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_CACHE", _INSIGHTS_CACHE)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_TELEMETRY_CACHE", _INSIGHTS_TELEMETRY_CACHE)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_PARTIAL_CACHE", _INSIGHTS_PARTIAL_CACHE)
@@ -131,6 +133,7 @@ _CacheRegistry.register("high_scale.insights._INSIGHTS_HISTORY_CACHE", _INSIGHTS
 _CacheRegistry.register("high_scale.insights._INSIGHTS_HOUR_HISTORY_CACHE", _INSIGHTS_HOUR_HISTORY_CACHE)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_COVERAGE_CACHE", _INSIGHTS_COVERAGE_CACHE)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_HOUR_COVERAGE_CACHE", _INSIGHTS_HOUR_COVERAGE_CACHE)
+_CacheRegistry.register("high_scale.insights._URL_IS_PROBE_READY_CACHE", _URL_IS_PROBE_READY_CACHE)
 
 
 def _clear_service(service_id: str, *caches: BoundedTTLCache) -> int:
@@ -197,6 +200,22 @@ def _use_materialized_cf(client: Any) -> bool:
     if callable(checker):
         return bool(checker())
     return bool(getattr(client, "_enable_cf_rewrite_in_tests", False))
+
+
+def _has_url_is_probe(client: Any, *, table: str) -> bool:
+    """Cached, fail-closed check for ``request_facts_v2.url_is_probe`` readiness."""
+    if table != REQUEST_FACTS_V2_TABLE or not is_real_clickhouse_client(client):
+        return False
+    cache_key = (client_cache_token(client), table)
+    cached = _URL_IS_PROBE_READY_CACHE.get(cache_key)
+    if cached is not None:
+        return bool(cached)
+    try:
+        ready = url_is_probe_column_ready(client, table=table)
+    except Exception:
+        ready = False
+    _URL_IS_PROBE_READY_CACHE[cache_key] = ready
+    return ready
 
 
 def _failure_message(exc: Exception) -> str:
@@ -1111,6 +1130,14 @@ def _evaluate(
         )
         return clause, stride
 
+    url_is_probe_ready_val: bool | None = None
+
+    def _url_is_probe_ready() -> bool:
+        nonlocal url_is_probe_ready_val
+        if url_is_probe_ready_val is None:
+            url_is_probe_ready_val = _has_url_is_probe(service.client, table=table)
+        return url_is_probe_ready_val
+
     def _prepare_standalone(definition: InsightDefinition, detection: Detection) -> _QueryUnit:
         if definition.id == "payload_compression_regression":
             compression_sample_clause, compression_stride = _compression_sample_clause()
@@ -1215,6 +1242,7 @@ def _evaluate(
         span = rollup_spans.get(shape) if shape else None
         query_params = params
         source: Literal["fact", "mixed"] = "fact"
+        probe_col_ready = _url_is_probe_ready() if definition.id in ("low_and_slow", "new_probe_urls") else False
         if shape and span:
             row_sampled_rollup_ids = {"error_spikes", "new_probe_urls"}
             sql = rollup_base_sql(
@@ -1225,6 +1253,7 @@ def _evaluate(
                 window_start=window_start,
                 window_end=now,
                 table=table,
+                has_url_is_probe=probe_col_ready,
             )
             query_params = {**params, "rollup_start": span[0], "rollup_end": span[1]}
             source = "mixed"
@@ -1269,6 +1298,7 @@ def _evaluate(
                 row_sample_stride=row_sample_stride if definition.id in row_sampled_ids else 1,
                 row_sample_exact=is_row_sample_exact,
                 table=table,
+                has_url_is_probe=probe_col_ready,
             )
         if filter_clause:
             sql = sql.replace(

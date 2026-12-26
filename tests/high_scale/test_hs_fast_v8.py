@@ -303,7 +303,7 @@ def test_v8_network_retrans_bit_value_and_cmcd_rollups_parity_and_chdb(
 ) -> None:
     if not native_available():
         pytest.skip("libhs_fast not built")
-    assert native_abi_version() == 8
+    assert native_abi_version() >= 8
 
     base = datetime(2026, 12, 25, 10, 15, 0, tzinfo=UTC)
     wires: list[dict[str, Any]] = [

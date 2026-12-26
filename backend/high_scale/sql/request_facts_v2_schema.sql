@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS request_facts_v2
     country LowCardinality(String),
     client_ip Nullable(IPv6) CODEC(ZSTD(1)),
     url String CODEC(ZSTD(1)),
+    url_is_probe UInt8 MATERIALIZED toUInt8(multiSearchAnyCaseInsensitive(url, ['admin', '.env', '.git', 'wp-', 'phpmyadmin', 'config', 'backup', 'shell', 'passwd', 'xmlrpc', 'actuator', 'console', 'cgi-bin', '.php', '.asp', '../../', 'swagger', 'api-docs', 'graphql', 'debug'])) CODEC(ZSTD(1)),
     custom_fields Map(String, String),
     cmcd Map(String, String),
     capture_v1 UInt32 DEFAULT 0 CODEC(ZSTD(1)),

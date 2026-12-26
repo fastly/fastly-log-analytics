@@ -18,7 +18,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
-from backend.high_scale._common import REQUEST_TIMESTAMP_SQL
+from backend.high_scale._common import REQUEST_TIMESTAMP_SQL, clickhouse_string_literal
+from backend.repositories.insights.shaping import NEW_PROBES
 from backend.utils.date_utils import ceil_utc_hour, ensure_utc, floor_utc_hour, iso_z, parse_iso_utc
 
 SOURCE_TABLE = "request_facts"
@@ -248,6 +249,178 @@ def _build_row_hash_sql(*, normalized_v1: bool) -> str:
 
 _V1_ROW_HASH_SQL = _build_row_hash_sql(normalized_v1=True)
 _V2_ROW_HASH_SQL = _build_row_hash_sql(normalized_v1=False)
+
+URL_IS_PROBE_COLUMN = "url_is_probe"
+_URL_IS_PROBE_EXPR_RES = (
+    re.compile(r"^toUInt8\(\s*multiSearchAnyCaseInsensitive\(\s*`?url`?\s*,\s*\[(.*)\]\s*\)\s*\)$", re.DOTALL),
+    re.compile(
+        r"^CAST\(\s*multiSearchAnyCaseInsensitive\(\s*`?url`?\s*,\s*\[(.*)\]\s*\)\s*,\s*'UInt8'\s*\)$",
+        re.DOTALL,
+    ),
+    re.compile(
+        r"^CAST\(\s*multiSearchAnyCaseInsensitive\(\s*`?url`?\s*,\s*\[(.*)\]\s*\)\s+AS\s+UInt8\s*\)$",
+        re.DOTALL,
+    ),
+)
+_SQL_SIMPLE_ESCAPES: dict[str, str] = {"\\": "\\", "'": "'", "n": "\n", "r": "\r", "t": "\t", "0": "\0"}
+
+
+def _build_url_is_probe_expr_sql(needles: Sequence[str] | None = None) -> str:
+    items = NEW_PROBES if needles is None else needles
+    needles_sql = "[" + ", ".join(clickhouse_string_literal(p) for p in items) + "]"
+    return f"toUInt8(multiSearchAnyCaseInsensitive(url, {needles_sql}))"
+
+
+def _build_url_is_probe_alter_sql(action: Literal["ADD", "MODIFY"], needles: Sequence[str] | None = None) -> str:
+    verb = "ADD COLUMN IF NOT EXISTS" if action == "ADD" else "MODIFY COLUMN"
+    return f"ALTER TABLE {TARGET_TABLE} {verb} {URL_IS_PROBE_COLUMN} UInt8 MATERIALIZED {_build_url_is_probe_expr_sql(needles)} CODEC(ZSTD(1))"
+
+
+URL_IS_PROBE_EXPR_SQL = _build_url_is_probe_expr_sql()
+URL_IS_PROBE_ADD_COLUMN_SQL = _build_url_is_probe_alter_sql("ADD")
+URL_IS_PROBE_MODIFY_COLUMN_SQL = _build_url_is_probe_alter_sql("MODIFY")
+URL_IS_PROBE_MATERIALIZE_SQL = f"ALTER TABLE {TARGET_TABLE} MATERIALIZE COLUMN {URL_IS_PROBE_COLUMN}"
+
+
+def _parse_sql_string_list(raw: str) -> frozenset[str] | None:
+    literals: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        while i < n and raw[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        if raw[i] != "'":
+            return None
+        i += 1
+        chars: list[str] = []
+        closed = False
+        while i < n:
+            ch = raw[i]
+            if ch == "\\":
+                i += 1
+                if i >= n or raw[i] not in _SQL_SIMPLE_ESCAPES:
+                    return None
+                chars.append(_SQL_SIMPLE_ESCAPES[raw[i]])
+                i += 1
+                continue
+            if ch == "'":
+                closed = True
+                i += 1
+                break
+            chars.append(ch)
+            i += 1
+        if not closed:
+            return None
+        literals.append("".join(chars))
+        while i < n and raw[i].isspace():
+            i += 1
+        if i < n:
+            if raw[i] != ",":
+                return None
+            i += 1
+            while i < n and raw[i].isspace():
+                i += 1
+            if i >= n:
+                return None
+    return frozenset(literals)
+
+
+def url_is_probe_expr_covers_needles(default_expr: str, needles: Sequence[str] | None = None) -> bool:
+    """Return True iff ``default_expr`` evaluates ``multiSearchAnyCaseInsensitive(url, [...])`` covering ``needles``."""
+    stripped = default_expr.strip()
+    inner: str | None = None
+    for pattern in _URL_IS_PROBE_EXPR_RES:
+        match = pattern.fullmatch(stripped)
+        if match is not None:
+            inner = match.group(1)
+            break
+    if inner is None:
+        return False
+    parsed = _parse_sql_string_list(inner)
+    if parsed is None:
+        return False
+    expected = NEW_PROBES if needles is None else needles
+    return all(needle in parsed for needle in expected)
+
+
+def url_is_probe_column_ready(client: _MigrationClient, *, table: str = TARGET_TABLE) -> bool:
+    """Return True when ``request_facts_v2.url_is_probe`` covers ``NEW_PROBES`` with no in-flight mutation."""
+    if table != TARGET_TABLE:
+        return False
+    try:
+        rows = client.execute(
+            "SELECT type, default_kind, default_expression FROM system.columns "
+            f"WHERE database = currentDatabase() AND table = '{TARGET_TABLE}' AND name = '{URL_IS_PROBE_COLUMN}'"
+        )
+        if len(rows) != 1:
+            return False
+        row = rows[0]
+        if (
+            str(row.get("type") or "") != "UInt8"
+            or str(row.get("default_kind") or "") != "MATERIALIZED"
+            or not url_is_probe_expr_covers_needles(str(row.get("default_expression") or ""))
+        ):
+            return False
+        mut_rows = client.execute(
+            "SELECT count() AS pending FROM system.mutations "
+            f"WHERE database = currentDatabase() AND table = '{TARGET_TABLE}' "
+            f"AND is_done = 0 AND command LIKE '%{URL_IS_PROBE_COLUMN}%'"
+        )
+        return len(mut_rows) == 1 and _require_uint(mut_rows[0], "pending") == 0
+    except Exception:
+        return False
+
+
+def ensure_url_is_probe_column(client: _MigrationClient, *, materialize: bool = False) -> bool:
+    """Ensure ``request_facts_v2.url_is_probe`` exists and covers ``NEW_PROBES``.
+
+    Returns True when an ``ALTER TABLE`` statement was executed, False when already up to date
+    or when ``request_facts_v2`` does not exist yet.
+    """
+    rows = client.execute(
+        "SELECT name, type, default_kind, default_expression FROM system.columns "
+        f"WHERE database = currentDatabase() AND table = '{TARGET_TABLE}' "
+        f"AND name IN ('url', '{URL_IS_PROBE_COLUMN}')"
+    )
+    by_name = {str(r["name"]): r for r in rows if r.get("name")}
+    if "url" not in by_name:
+        return False
+    if URL_IS_PROBE_COLUMN not in by_name:
+        client.execute(_build_url_is_probe_alter_sql("ADD"))
+        if materialize:
+            client.execute(URL_IS_PROBE_MATERIALIZE_SQL)
+        return True
+    col = by_name[URL_IS_PROBE_COLUMN]
+    col_type = str(col.get("type") or "")
+    default_kind = str(col.get("default_kind") or "")
+    if col_type != "UInt8" or default_kind != "MATERIALIZED":
+        raise ValueError(
+            f"existing {TARGET_TABLE}.{URL_IS_PROBE_COLUMN} has incompatible definition: "
+            f"type={col_type!r} default_kind={default_kind!r}"
+        )
+    if not url_is_probe_expr_covers_needles(str(col.get("default_expression") or "")):
+        client.execute(_build_url_is_probe_alter_sql("MODIFY"))
+        if materialize:
+            client.execute(URL_IS_PROBE_MATERIALIZE_SQL)
+        return True
+    if materialize:
+        active_rows = client.execute(
+            "SELECT count() AS n FROM system.parts "
+            f"WHERE database = currentDatabase() AND table = '{TARGET_TABLE}' AND active = 1"
+        )
+        part_rows = client.execute(
+            "SELECT count() AS n FROM system.parts_columns "
+            f"WHERE database = currentDatabase() AND table = '{TARGET_TABLE}' "
+            f"AND active = 1 AND column = '{URL_IS_PROBE_COLUMN}'"
+        )
+        active_parts = _require_uint(active_rows[0], "n") if len(active_rows) == 1 else 0
+        with_col = _require_uint(part_rows[0], "n") if len(part_rows) == 1 else 0
+        if active_parts > 0 and with_col < active_parts:
+            client.execute(URL_IS_PROBE_MATERIALIZE_SQL)
+            return True
+    return False
 
 
 class _MigrationClient(Protocol):

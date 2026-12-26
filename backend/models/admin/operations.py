@@ -221,6 +221,13 @@ class IncurredCostSummary(BaseModel):
     telemetryUsd: float | None = None
 
 
+class UsageAvailability(BaseModel):
+    status: Literal["ok", "partial", "unavailable"]
+    complete: bool
+    reason: str | None = None
+    provenance: list[str] = Field(default_factory=list)
+
+
 class CurrentStorageResponse(BaseResponse):
     live_bytes: int
     live_files: int
@@ -263,6 +270,7 @@ class CurrentStorageResponse(BaseResponse):
     compute_billed_vcpu_ms: float | None = None
     kv_ops: int | None = None
     incurred: IncurredCostSummary | None = None
+    availability: UsageAvailability | None = None
 
 
 class UsageComputePoint(BaseModel):
@@ -295,6 +303,7 @@ class UsageComputeResponse(BaseResponse):
     covered_from: str | None = None
     covered_to: str | None = None
     data: list[UsageComputePoint] = Field(default_factory=list)
+    availability: UsageAvailability | None = None
 
 
 class UsageOperationsPoint(BaseModel):
@@ -314,7 +323,9 @@ class UsageOperationsResponse(BaseResponse):
     fos_fields_found: list[str]
     source: Literal["local", "fastly"] = "local"
     complete: bool = True
+    reason: str | None = None
     provenance: list[str] = Field(default_factory=list)
+    availability: UsageAvailability | None = None
 
 
 class UsageBandwidthPoint(BaseModel):
@@ -333,6 +344,7 @@ class UsageBandwidthResponse(BaseResponse):
     reason: str | None = None
     covered_from: int | None = None
     covered_to: int | None = None
+    availability: UsageAvailability | None = None
 
 
 class UsageLogActivityPoint(BaseModel):
@@ -354,6 +366,7 @@ class UsageLogActivityResponse(BaseResponse):
     total_fastly_log_records: int | None = None
     granularity: str
     reason: str | None = None
+    availability: UsageAvailability | None = None
 
 
 class RumBreakdownPoint(BaseModel):
@@ -371,3 +384,4 @@ class UsageRumBreakdownResponse(BaseResponse):
     class_a_rate_per_1k: float | None = None
     average_beacons_per_day: float
     note: str
+    availability: UsageAvailability | None = None

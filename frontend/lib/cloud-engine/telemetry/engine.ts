@@ -241,6 +241,14 @@ type LivePage = {
   status?: LiveStatus;
 };
 
+type MultiLivePage = {
+  rows_by_kind?: Record<string, Record<string, unknown>[]>;
+  next_cursor: string | null;
+  truncated?: boolean;
+  truncation_reason?: string | null;
+  status?: LiveStatus;
+};
+
 type LiveReadResult = {
   rows: Record<string, unknown>[];
   status: LiveStatus | null;
@@ -254,6 +262,16 @@ const LIVE_CACHE_CURSOR = "cache-v1";
 const CACHE_KINDS = ["fos_usage", "api_telemetry", "platform_errors"] as const;
 const MAX_LIVE_RESTARTS = 2;
 const MAX_LIVE_PAGES = 50;
+
+function isOutboxKind(kind: OpsKind): boolean {
+  return (OUTBOX_KINDS as readonly OpsKind[]).includes(kind);
+}
+
+function appendTruncationReason(reasons: string[], reason: unknown): void {
+  if (typeof reason === "string" && reason.length > 0 && !reasons.includes(reason)) {
+    reasons.push(reason);
+  }
+}
 export const OPS_FETCH_CONCURRENCY = 32;
 const CONCURRENCY = OPS_FETCH_CONCURRENCY;
 const MINUTE_MS = 60_000;
@@ -323,7 +341,7 @@ async function readLiveUncoalesced(
   let status: LiveStatus | null = null;
   let truncated = false;
   let truncationReasons: string[] = [];
-  const sourceWalk = (OUTBOX_KINDS as readonly OpsKind[]).includes(kind);
+  const sourceWalk = isOutboxKind(kind);
   const cacheWalk = (CACHE_KINDS as readonly OpsKind[]).includes(kind);
   let cursor: string | null = sourceWalk
     ? LIVE_SOURCE_CURSOR
@@ -366,17 +384,93 @@ async function readLiveUncoalesced(
     rows.push(...body.rows);
     status ??= body.status ?? null;
     if (body.truncated) truncated = true;
-    if (
-      typeof body.truncation_reason === "string" &&
-      body.truncation_reason.length > 0 &&
-      !truncationReasons.includes(body.truncation_reason)
-    ) {
-      truncationReasons.push(body.truncation_reason);
-    }
+    appendTruncationReason(truncationReasons, body.truncation_reason);
     cursor = body.next_cursor;
     if (!cursor) return { rows, status, truncated, truncationReasons };
     if (seen.has(cursor)) throw new Error("Live log cursor repeated");
     seen.add(cursor);
+  }
+  throw new Error("Live log read exceeded the page limit");
+}
+
+async function readLiveMultiUncoalesced(
+  source: OpsSource,
+  kinds: readonly OpsKind[],
+  fromMs: number,
+  signal?: AbortSignal,
+): Promise<Map<OpsKind, LiveReadResult> | null> {
+  const initRows = () =>
+    new Map<OpsKind, Record<string, unknown>[]>(kinds.map((kind) => [kind, []]));
+  let rowsByKind = initRows();
+  let status: LiveStatus | null = null;
+  let truncated = false;
+  let truncationReasons: string[] = [];
+  let cursor: string = LIVE_SOURCE_CURSOR;
+  let seen = new Set<string>();
+  let restarts = 0;
+  for (let page = 0; page < MAX_LIVE_PAGES; page++) {
+    const params = new URLSearchParams({
+      kinds: kinds.join(","),
+      since: String(fromMs),
+      limit: String(LIVE_LIMIT),
+      cursor,
+    });
+    let body: MultiLivePage;
+    try {
+      body = (await source.fetchJson(
+        `/api/logs/live?${params}`,
+        signal,
+      )) as MultiLivePage;
+    } catch (error) {
+      if (
+        page === 0 &&
+        error instanceof Error &&
+        /\(404\)$/.test(error.message)
+      ) {
+        return null;
+      }
+      if (
+        restarts < MAX_LIVE_RESTARTS &&
+        error instanceof Error &&
+        /\(409\)$/.test(error.message)
+      ) {
+        restarts += 1;
+        rowsByKind = initRows();
+        seen = new Set();
+        truncated = false;
+        truncationReasons = [];
+        cursor = LIVE_SOURCE_CURSOR;
+        continue;
+      }
+      throw error;
+    }
+    const grouped = body.rows_by_kind ?? {};
+    for (const kind of kinds) {
+      const part = grouped[kind];
+      if (Array.isArray(part) && part.length > 0) {
+        rowsByKind.get(kind)!.push(...part);
+      }
+    }
+    status ??= body.status ?? null;
+    if (body.truncated) truncated = true;
+    appendTruncationReason(truncationReasons, body.truncation_reason);
+    const nextCursor = body.next_cursor;
+    if (!nextCursor) {
+      return new Map(
+        kinds.map((kind) => [
+          kind,
+          {
+            rows: rowsByKind.get(kind)!,
+            status,
+            truncated,
+            truncationReasons: [...truncationReasons],
+          },
+        ]),
+      );
+    }
+    if (seen.has(nextCursor)) throw new Error("Live log cursor repeated");
+    seen.add(nextCursor);
+    cursor = nextCursor;
   }
   throw new Error("Live log read exceeded the page limit");
 }
@@ -388,7 +482,25 @@ type InFlightLiveRead = {
   controller: AbortController;
   users: number;
   settled: boolean;
+  leave?: (reason?: unknown) => void;
   promise: Promise<LiveReadResult>;
+};
+
+type MultiBatchEntry = InFlightLiveRead & {
+  kind: OpsKind;
+  resolve: (result: LiveReadResult) => void;
+  reject: (err: unknown) => void;
+};
+
+type PendingMultiBatch = {
+  key: string;
+  source: OpsSource;
+  fromMs: number;
+  gen: number;
+  controller: AbortController;
+  dispatched: boolean;
+  finished: boolean;
+  entries: Map<OpsKind, MultiBatchEntry>;
 };
 
 type SettledLiveRead = {
@@ -401,8 +513,181 @@ type SettledLiveRead = {
 const LIVE_READ_TTL_MS = 15_000;
 const MAX_SETTLED_LIVE_READS = 32;
 const inFlightLiveReads = new Set<InFlightLiveRead>();
+const pendingMultiBatches = new Map<string, PendingMultiBatch>();
 const settledLiveReads = new Map<string, SettledLiveRead>();
 let liveCacheGeneration = 0;
+
+function totalBatchUsers(batch: PendingMultiBatch): number {
+  let total = 0;
+  for (const entry of batch.entries.values()) total += entry.users;
+  return total;
+}
+
+function settleBatchOk(
+  batch: PendingMultiBatch,
+  entry: MultiBatchEntry,
+  result: LiveReadResult,
+): void {
+  entry.settled = true;
+  inFlightLiveReads.delete(entry);
+  if (
+    !result.truncated &&
+    !batch.controller.signal.aborted &&
+    batch.gen === liveCacheGeneration
+  ) {
+    storeSettledLiveRead(entry.scopeKey, batch.fromMs, result);
+  }
+  entry.resolve(result);
+}
+
+function settleBatchErr(entry: MultiBatchEntry, err: unknown): void {
+  entry.settled = true;
+  inFlightLiveReads.delete(entry);
+  entry.reject(err);
+}
+
+function flushMultiBatch(batch: PendingMultiBatch): void {
+  if (batch.dispatched) return;
+  batch.dispatched = true;
+  pendingMultiBatches.delete(batch.key);
+  const active = [...batch.entries.values()]
+    .filter((entry) => entry.users > 0)
+    .sort((a, b) => a.kind.localeCompare(b.kind));
+  batch.entries = new Map(active.map((entry) => [entry.kind, entry]));
+  if (active.length === 0) {
+    batch.finished = true;
+    return;
+  }
+  if (active.length === 1) {
+    const [only] = active;
+    readLiveUncoalesced(batch.source, only.kind, batch.fromMs, batch.controller.signal)
+      .then(
+        (result) => {
+          batch.finished = true;
+          settleBatchOk(batch, only, result);
+        },
+        (err: unknown) => {
+          batch.finished = true;
+          settleBatchErr(only, err);
+        },
+      );
+    return;
+  }
+  const kinds = active.map((entry) => entry.kind);
+  readLiveMultiUncoalesced(batch.source, kinds, batch.fromMs, batch.controller.signal)
+    .then(
+      async (results) => {
+        if (results) {
+          batch.finished = true;
+          for (const entry of active) {
+            settleBatchOk(batch, entry, results.get(entry.kind)!);
+          }
+          return;
+        }
+        if (batch.controller.signal.aborted) {
+          batch.finished = true;
+          const reason =
+            batch.controller.signal.reason ?? new DOMException("Aborted", "AbortError");
+          for (const entry of active) settleBatchErr(entry, reason);
+          return;
+        }
+        // Older Compute without /api/logs/live: fall back to single-kind endpoints.
+        let remaining = active.length;
+        await Promise.all(
+          active.map((entry) =>
+            readLiveUncoalesced(
+              batch.source,
+              entry.kind,
+              batch.fromMs,
+              batch.controller.signal,
+            ).then(
+              (result) => {
+                remaining -= 1;
+                if (remaining === 0) batch.finished = true;
+                settleBatchOk(batch, entry, result);
+              },
+              (err: unknown) => {
+                remaining -= 1;
+                if (remaining === 0) batch.finished = true;
+                settleBatchErr(entry, err);
+              },
+            ),
+          ),
+        );
+      },
+      (err: unknown) => {
+        batch.finished = true;
+        for (const entry of active) settleBatchErr(entry, err);
+      },
+    );
+}
+
+function enqueueOutboxLiveRead(
+  source: OpsSource,
+  kind: OpsKind,
+  scopeKey: string,
+  fromMs: number,
+): InFlightLiveRead {
+  const batchKey = `${source.cacheScope}\0${fromMs}\0${liveCacheGeneration}`;
+  let batch = pendingMultiBatches.get(batchKey);
+  if (!batch) {
+    batch = {
+      key: batchKey,
+      source,
+      fromMs,
+      gen: liveCacheGeneration,
+      controller: new AbortController(),
+      dispatched: false,
+      finished: false,
+      entries: new Map(),
+    };
+    pendingMultiBatches.set(batchKey, batch);
+    const scheduled = batch;
+    queueMicrotask(() => flushMultiBatch(scheduled));
+  }
+  const existing = batch.entries.get(kind);
+  if (existing) return existing;
+  let resolve!: (result: LiveReadResult) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<LiveReadResult>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  const activeBatch = batch;
+  const entry: MultiBatchEntry = {
+    kind,
+    scopeKey,
+    fromMs,
+    gen: batch.gen,
+    controller: batch.controller,
+    users: 0,
+    settled: false,
+    promise,
+    resolve,
+    reject,
+    leave: (reason?: unknown) => {
+      if (!activeBatch.dispatched) {
+        entry.settled = true;
+        inFlightLiveReads.delete(entry);
+        activeBatch.entries.delete(kind);
+        if (activeBatch.entries.size === 0) {
+          pendingMultiBatches.delete(activeBatch.key);
+        }
+        return;
+      }
+      entry.settled = true;
+      inFlightLiveReads.delete(entry);
+      if (!activeBatch.finished && totalBatchUsers(activeBatch) === 0) {
+        activeBatch.controller.abort(
+          reason ?? new DOMException("Aborted", "AbortError"),
+        );
+      }
+    },
+  };
+  batch.entries.set(kind, entry);
+  inFlightLiveReads.add(entry);
+  return entry;
+}
 
 function clearSettledLiveReads(): void {
   liveCacheGeneration += 1;
@@ -480,11 +765,15 @@ function joinInFlightLiveRead(
     if (left) return;
     left = true;
     entry.users -= 1;
-    if (entry.users === 0 && !entry.settled) {
-      inFlightLiveReads.delete(entry);
-      entry.controller.abort(
-        signal?.reason ?? new DOMException("Aborted", "AbortError"),
-      );
+    if (entry.users === 0) {
+      if (entry.leave) {
+        entry.leave(signal?.reason);
+      } else if (!entry.settled) {
+        inFlightLiveReads.delete(entry);
+        entry.controller.abort(
+          signal?.reason ?? new DOMException("Aborted", "AbortError"),
+        );
+      }
     }
   };
   return new Promise<LiveReadResult>((resolve, reject) => {
@@ -550,6 +839,10 @@ async function readLive(
     }
     signal?.throwIfAborted();
     return readLiveUncoalesced(source, kind, fromMs, signal);
+  }
+  if (isOutboxKind(kind)) {
+    const created = enqueueOutboxLiveRead(source, kind, scopeKey, fromMs);
+    return joinInFlightLiveRead(created, signal);
   }
   const controller = new AbortController();
   const created: InFlightLiveRead = {

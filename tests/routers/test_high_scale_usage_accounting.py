@@ -787,13 +787,17 @@ def test_usage_operations_merges_scorer_kv_store_operations(monkeypatch):
         source={"name": "svc-kv-ops", "service_id": "svc-kv-ops"},
     )
     by_date = {p.date: p for p in resp.data}
-    assert by_date["2026-12-23T10:00"].class_a == 12
-    assert by_date["2026-12-23T10:00"].kv_class_a == 3
-    assert by_date["2026-12-23T10:00"].kv_class_b == 120
-    assert by_date["2026-12-22T10:00"].class_a == 0
-    assert by_date["2026-12-22T10:00"].kv_class_b == 900
+    assert by_date["2026-12-23T10:00:00Z"].class_a == 12
+    assert by_date["2026-12-23T10:00:00Z"].kv_class_a == 3
+    assert by_date["2026-12-23T10:00:00Z"].kv_class_b == 120
+    assert by_date["2026-12-22T10:00:00Z"].class_a == 0
+    assert by_date["2026-12-22T10:00:00Z"].kv_class_b == 900
     assert "fastly:platform-metrics" in resp.provenance
     assert "kv_store_class_b_operations" in resp.fos_fields_found
+    assert resp.availability is not None
+    assert resp.availability.status == "ok"
+    assert resp.availability.complete is True
+    assert resp.availability.reason is None
 
 
 def test_usage_bandwidth_ignores_cdn_service_matching_logged_service(monkeypatch):
@@ -825,6 +829,10 @@ def test_usage_bandwidth_ignores_cdn_service_matching_logged_service(monkeypatch
     assert resp.complete is False
     assert resp.reason == "cdn_service_id_matches_logged_service"
     assert resp.data == []
+    assert resp.availability is not None
+    assert resp.availability.status == "unavailable"
+    assert resp.availability.complete is False
+    assert resp.availability.reason == "cdn_service_id_matches_logged_service"
 
 
 def _frozen_datetime(fixed_now: datetime):
@@ -1015,9 +1023,13 @@ def test_usage_bandwidth_hour_stitches_current_utc_hour_minutes_without_double_c
     assert resp.complete is True
     assert resp.reason is None
     assert {p.time: (p.bandwidth_bytes, p.requests) for p in resp.data} == {
-        "2026-12-25T14:00": (500, 5),
-        "2026-12-25T15:00": (200, 3),
+        "2026-12-25T14:00:00Z": (500, 5),
+        "2026-12-25T15:00:00Z": (200, 3),
     }
+    assert resp.availability is not None
+    assert resp.availability.status == "ok"
+    assert resp.availability.complete is True
+    assert resp.availability.reason is None
     assert resp.total_bytes == 700
     assert resp.total_requests == 8
 
@@ -1108,6 +1120,11 @@ def test_usage_log_activity_warns_and_returns_reason_on_platform_metrics_failure
         )
     assert resp.total_rows == 12
     assert resp.reason == "platform_metrics_failed"
+    assert [p.time for p in resp.data] == ["2026-12-20T10:00:00Z"]
+    assert resp.availability is not None
+    assert resp.availability.status == "partial"
+    assert resp.availability.complete is False
+    assert resp.availability.reason == "platform_metrics_failed"
     assert any(r.levelno == logging.WARNING and "log_activity" in r.getMessage() for r in caplog.records)
 
 
@@ -1480,3 +1497,207 @@ def test_log_accounting_unseals_dirty_legacy_or_unmigrated_hours(monkeypatch, sc
     assert counts == {h0.strftime("%Y-%m-%dT%H"): 16}
     assert any("FROM request_facts" in q for q in executed)
     assert not any("request_insight_hourly_v2_effective" in q for q in executed)
+
+
+@pytest.mark.no_postgres
+def test_usage_current_storage_warns_and_reports_availability_on_partial_failures(monkeypatch, caplog):
+    import logging
+
+    from backend import config as svcconfig
+    from backend.high_scale import postgres_control
+    from backend.repositories.utils.response_cache import invalidate_service_cache
+    from backend.routers import usage as usage_router
+
+    class _Reg:
+        def resolve(self, sid: str):
+            return SimpleNamespace(service_id=sid)
+
+    class _BadPG:
+        def source_storage_window(self, sid, start, end):
+            return {"files": 1, "bytes": 100, "rum_bytes": 0}
+
+        def archive_storage_summary(self, sid):
+            raise RuntimeError("archive boom")
+
+        def storage_billing_summary(self, sid, start, end, *, minimum_days=30):
+            raise RuntimeError("pg boom")
+
+    src = {"name": "svc-avail-err", "service_id": "svc-avail-err", "bucket": "b", "prefix": ""}
+    invalidate_service_cache("svc-avail-err")
+    usage_router._STORAGE_INSPECTION_CACHE.clear()
+    monkeypatch.setattr(usage_router, "get_high_scale_service_registry", lambda: _Reg())
+    monkeypatch.setattr(postgres_control, "PostgresControlPlane", _BadPG)
+    monkeypatch.setattr(svcconfig, "load_config", lambda _n: {})
+    monkeypatch.setattr(svcconfig, "get_status", lambda _n: {"storage_bytes": 0, "storage_files": 0})
+    monkeypatch.setattr(
+        "backend.core.metadata.ingest_log.get_quarantine_storage_total",
+        lambda _n: (_ for _ in ()).throw(RuntimeError("quarantine boom")),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=usage_router.logger.name):
+        resp = usage_router.usage_current_storage(
+            start="2026-12-20T10:00:00Z",
+            end="2026-12-20T11:00:00Z",
+            source=src,
+        )
+
+    assert resp.availability is not None
+    assert resp.availability.status == "unavailable"
+    assert resp.availability.complete is False
+    assert resp.availability.reason == "postgres_unavailable,archive_summary_unavailable,quarantine_unavailable"
+    assert (src["name"], src["bucket"], src["prefix"]) not in usage_router._STORAGE_INSPECTION_CACHE
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("archive summary failed" in m for m in messages)
+    assert any("storage_billing_summary failed" in m for m in messages)
+    assert any("get_quarantine_storage_total failed" in m for m in messages)
+    invalidate_service_cache("svc-avail-err")
+
+
+@pytest.mark.no_postgres
+def test_usage_operations_warns_and_sets_reason_on_ledger_and_kv_failures(monkeypatch, caplog):
+    import logging
+
+    from backend.core.metadata import fos_usage
+    from backend.repositories.utils.response_cache import invalidate_service_cache
+    from backend.routers import usage as usage_router
+
+    invalidate_service_cache("svc-ops-err")
+    monkeypatch.setattr(
+        fos_usage,
+        "get_usage_operation_buckets",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("ledger down")),
+    )
+    with caplog.at_level(logging.WARNING, logger=usage_router.logger.name):
+        down = usage_router.usage_operations(
+            start="2026-12-20T10:00:00Z",
+            end="2026-12-20T11:00:00Z",
+            by="hour",
+            source={"name": "svc-ops-err", "service_id": "svc-ops-err"},
+        )
+    assert down.complete is False
+    assert down.reason == "usage_log_unavailable"
+    assert down.availability is not None
+    assert down.availability.status == "unavailable"
+    assert down.availability.complete is False
+    assert down.availability.reason == "usage_log_unavailable"
+    assert any("local usage_log query failed" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
+    caplog.clear()
+    invalidate_service_cache("svc-ops-kv-err")
+    monkeypatch.setattr(
+        fos_usage,
+        "get_usage_operation_buckets",
+        lambda *_a, **_kw: {
+            "data": [{"date": "2026-12-20T10:00", "class_a": 5, "class_b": 2}],
+            "total_class_a": 5,
+            "total_class_b": 2,
+        },
+    )
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {"scoring": {"scoring_service_id": "scorer-err"}})
+    monkeypatch.setattr(usage_router, "get_fastly_api_key", lambda _sid: "tok-kv")
+    monkeypatch.setattr(usage_router, "api_key_or_mock", lambda t: t)
+    monkeypatch.setattr(
+        usage_router,
+        "_fastly_api",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("fastly kv boom")),
+    )
+    with caplog.at_level(logging.WARNING, logger=usage_router.logger.name):
+        partial = usage_router.usage_operations(
+            start="2026-12-20T10:00:00Z",
+            end="2026-12-20T11:00:00Z",
+            by="hour",
+            source={"name": "svc-ops-kv-err", "service_id": "svc-ops-kv-err"},
+        )
+    assert partial.complete is False
+    assert partial.reason == "scorer_kv_metrics_failed"
+    assert [p.date for p in partial.data] == ["2026-12-20T10:00:00Z"]
+    assert partial.availability is not None
+    assert partial.availability.status == "partial"
+    assert partial.availability.complete is False
+    assert partial.availability.reason == "scorer_kv_metrics_failed"
+    assert any(
+        "scorer KV metrics request failed" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+    )
+
+
+@pytest.mark.no_postgres
+def test_usage_rum_breakdown_and_prefill_warn_on_failures_and_normalize_buckets(monkeypatch, caplog):
+    import asyncio
+    import logging
+
+    from backend import config as svcconfig
+    from backend.core import metadata as metadata_db
+    from backend.high_scale import rum as hs_rum
+    from backend.repositories.utils.response_cache import invalidate_service_cache
+    from backend.routers import usage as usage_router
+
+    invalidate_service_cache("svc-rum-fail")
+    usage_router._RUM_BREAKDOWN_CACHE.clear()
+    monkeypatch.setattr(
+        usage_router, "get_high_scale_service_registry", lambda: SimpleNamespace(resolve=lambda _s: None)
+    )
+    monkeypatch.setattr(svcconfig, "load_usage_logging_config", lambda: {"class_a_rate_per_1k": 0.01})
+    monkeypatch.setattr(
+        metadata_db,
+        "get_rum_beacons_by_date",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("rum db down")),
+    )
+    with caplog.at_level(logging.WARNING, logger=usage_router.logger.name):
+        rum_err = usage_router.usage_rum_breakdown(
+            start="2026-12-20T00:00:00Z",
+            end="2026-12-21T00:00:00Z",
+            by="day",
+            source={"name": "svc-rum-fail", "service_id": "svc-rum-fail"},
+        )
+    assert rum_err.availability is not None
+    assert rum_err.availability.status == "unavailable"
+    assert rum_err.availability.complete is False
+    assert rum_err.availability.reason == "rum_metadata_unavailable"
+    assert "unavailable" in rum_err.note
+    assert any(
+        "metadata RUM breakdown query failed" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+    )
+
+    invalidate_service_cache("svc-rum-trunc")
+    monkeypatch.setattr(
+        usage_router,
+        "get_high_scale_service_registry",
+        lambda: SimpleNamespace(resolve=lambda sid: SimpleNamespace(service_id=sid)),
+    )
+    monkeypatch.setattr(hs_rum, "rum_beacons_by_date", lambda *_a, **_kw: {"2026-12-20": (10, 1)})
+    rum_trunc = usage_router.usage_rum_breakdown(
+        start="2025-01-01T00:00:00Z",
+        end="2026-12-21T00:00:00Z",
+        by="day",
+        source={"name": "svc-rum-trunc", "service_id": "svc-rum-trunc"},
+    )
+    assert rum_trunc.availability is not None
+    assert rum_trunc.availability.status == "partial"
+    assert rum_trunc.availability.complete is False
+    assert rum_trunc.availability.reason == "retention_window_truncated"
+
+    caplog.clear()
+    monkeypatch.setattr(
+        usage_router,
+        "_compute_prefill_rates",
+        lambda *_a, **_kw: ({"rum_retention_days": 30}, {}),
+    )
+    monkeypatch.setattr(usage_router, "_compute_prefill_metadata_averages", lambda *_a, **_kw: (None, None))
+    monkeypatch.setattr(usage_router, "get_fastly_api_key", lambda *_a: "tok-prefill")
+    monkeypatch.setattr(usage_router, "api_key_or_mock", lambda k: k)
+    monkeypatch.setattr(svcconfig, "get_status", lambda *_a: {})
+    monkeypatch.setattr(
+        usage_router,
+        "_fastly_api",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("fastly stats boom")),
+    )
+    with caplog.at_level(logging.WARNING, logger=usage_router.logger.name):
+        asyncio.run(usage_router.prefill({"name": "svc-prefill-warn", "service_id": "svc-prefill-warn"}))
+    assert any("Fastly stats request failed" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
+    assert usage_router._normalize_bucket_ts("2026-12-20T10", "hour") == "2026-12-20T10:00:00Z"
+    assert usage_router._normalize_bucket_ts("2026-12-20T10:00", "hour") == "2026-12-20T10:00:00Z"
+    assert usage_router._normalize_bucket_ts("2026-12-20T10:05", "minute") == "2026-12-20T10:05:00Z"
+    assert usage_router._normalize_bucket_ts("2026-12-20T10:05:42", "second") == "2026-12-20T10:05:42Z"
+    assert usage_router._normalize_bucket_ts("2026-12-20T10:05:42Z", "second") == "2026-12-20T10:05:42Z"
+    assert usage_router._normalize_bucket_ts("2026-12-20", "day") == "2026-12-20"

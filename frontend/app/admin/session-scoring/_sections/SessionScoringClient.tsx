@@ -237,9 +237,10 @@ export function SessionScoringClient() {
   const statusLoading = !effectiveServiceId ? (bootstrapPending || servicesLoading) : configComposite.isLoading
   // Overview cards (threshold, exclude-regex, enforce code) read config keys too,
   // so mounting them before the config composite seeds those keys refetches each.
-  const overviewLoading = !effectiveServiceId
+  const analyticsLoading = !effectiveServiceId
     ? (bootstrapPending || servicesLoading)
-    : configComposite.isLoading || (!attachedFieldsOff && analyticsComposite.isLoading)
+    : !attachedFieldsOff && analyticsComposite.isLoading
+  const overviewLoading = statusLoading || analyticsLoading
   const isStatusRefreshing = configComposite.isFetching && !statusLoading
   const isOverviewRefreshing = analyticsComposite.isFetching && !overviewLoading
   const isRefreshing = isStatusRefreshing || isOverviewRefreshing
@@ -342,7 +343,7 @@ export function SessionScoringClient() {
               )}
               data-testid="admin-session-scoring-overview-reservation"
             >
-              {overviewLoading || !effectiveServiceId ? (
+              {statusLoading || !effectiveServiceId ? (
                 <div className="space-y-6" aria-busy="true">
                   <Skeleton className="h-[240px] w-full rounded-xl" />
                   <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
@@ -366,34 +367,67 @@ export function SessionScoringClient() {
                 </CalloutBanner>
               ) : (
                 <>
-                  <ScoringHealthCard serviceId={effectiveServiceId} sinceHours={sinceHours} />
-                  <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-                    <ScorerLatencyChart serviceId={effectiveServiceId} sinceHours={sinceHours} />
-                    <ScorerErrorsChart serviceId={effectiveServiceId} sinceHours={sinceHours} />
-                  </div>
-                  <ScorerFailOpenBreakdownCard serviceId={effectiveServiceId} sinceHours={sinceHours} />
-                  {!isAttached && (
+                  {analyticsLoading ? (
                     <>
-                      <ThresholdSlider serviceId={effectiveServiceId} sinceHours={sinceHours} />
-                      <L2EnforcementCard serviceId={effectiveServiceId} sinceHours={sinceHours} />
-                      <ExcludeRegexCard serviceId={effectiveServiceId} />
+                      <Skeleton className="h-[240px] w-full rounded-xl" />
+                      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+                        <Skeleton className="h-80 w-full rounded-xl" />
+                        <Skeleton className="h-80 w-full rounded-xl" />
+                      </div>
+                      <Skeleton className="h-48 w-full rounded-xl" />
+                    </>
+                  ) : (
+                    <>
+                      <ScoringHealthCard serviceId={effectiveServiceId} sinceHours={sinceHours} />
+                      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+                        <ScorerLatencyChart serviceId={effectiveServiceId} sinceHours={sinceHours} />
+                        <ScorerErrorsChart serviceId={effectiveServiceId} sinceHours={sinceHours} />
+                      </div>
+                      <ScorerFailOpenBreakdownCard serviceId={effectiveServiceId} sinceHours={sinceHours} />
                     </>
                   )}
-                  <RocPrCurves serviceId={effectiveServiceId} sinceHours={sinceHours} />
-                  <PerReasonAucCard serviceId={effectiveServiceId} />
-                  <TopFlaggedTable
-                    serviceId={effectiveServiceId}
-                    sinceHours={sinceHours}
-                    enrichmentPartial={Boolean(
-                      (analyticsComposite.data as { enrichment_partial?: boolean } | undefined)?.enrichment_partial ??
-                        (analyticsComposite.data?.top_flagged as { enrichment_partial?: boolean } | null | undefined)
-                          ?.enrichment_partial,
-                    )}
-                  />
-                  <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-                    <ScoreDistChart serviceId={effectiveServiceId} sinceHours={sinceHours} />
-                    <ComplianceChart serviceId={effectiveServiceId} sinceHours={sinceHours} />
-                  </div>
+                  {!isAttached && (
+                    <ThresholdSlider serviceId={effectiveServiceId} sinceHours={sinceHours} />
+                  )}
+                  {analyticsLoading ? (
+                    <>
+                      {!isAttached && (
+                        <>
+                          <Skeleton className="h-72 w-full rounded-xl" />
+                          <Skeleton className="h-64 w-full rounded-xl" />
+                        </>
+                      )}
+                      <Skeleton className="h-64 w-full rounded-xl" />
+                      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+                        <Skeleton className="h-80 w-full rounded-xl" />
+                        <Skeleton className="h-80 w-full rounded-xl" />
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      {!isAttached && (
+                        <>
+                          <L2EnforcementCard serviceId={effectiveServiceId} sinceHours={sinceHours} />
+                          <ExcludeRegexCard serviceId={effectiveServiceId} />
+                        </>
+                      )}
+                      <RocPrCurves serviceId={effectiveServiceId} sinceHours={sinceHours} />
+                      <PerReasonAucCard serviceId={effectiveServiceId} />
+                      <TopFlaggedTable
+                        serviceId={effectiveServiceId}
+                        sinceHours={sinceHours}
+                        enrichmentPartial={Boolean(
+                          (analyticsComposite.data as { enrichment_partial?: boolean } | undefined)?.enrichment_partial ??
+                            (analyticsComposite.data?.top_flagged as { enrichment_partial?: boolean } | null | undefined)
+                              ?.enrichment_partial,
+                        )}
+                      />
+                      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+                        <ScoreDistChart serviceId={effectiveServiceId} sinceHours={sinceHours} />
+                        <ComplianceChart serviceId={effectiveServiceId} sinceHours={sinceHours} />
+                      </div>
+                    </>
+                  )}
                 </>
               )}
             </div>

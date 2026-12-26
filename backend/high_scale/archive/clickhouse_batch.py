@@ -83,6 +83,7 @@ _SCHEMA_FILES = [
     "rum_aggregate_schema.sql",
     "cmcd_aggregate_schema.sql",
     "cmcd_rollup_schema.sql",
+    "session_rollup_schema.sql",
     "origin_schema.sql",
     "network_schema.sql",
     "security_schema.sql",
