@@ -184,9 +184,12 @@ def test_schema_has_111_columns_zero_drift_and_no_comment_semicolons() -> None:
 
     expected_cols = [c for c in v1_cols if c not in mig.DROPPED_V1_COLUMNS]
     assert len(v1_cols) == 113
-    assert len(v2_cols) == 111
-    assert v2_cols == expected_cols
-    assert list(mig.REQUEST_FACTS_V2_COLUMNS) == v2_cols
+    assert len(v2_cols) == 112
+    assert mig.URL_IS_PROBE_COLUMN in v2_cols
+    non_mat_v2_cols = [c for c in v2_cols if c != mig.URL_IS_PROBE_COLUMN]
+    assert non_mat_v2_cols == expected_cols
+    assert len(mig.REQUEST_FACTS_V2_COLUMNS) == 111
+    assert list(mig.REQUEST_FACTS_V2_COLUMNS) == non_mat_v2_cols
 
     v2_cf_cols = [c for c in v2_cols if c.startswith("_cf_")]
     assert len(v2_cf_cols) == 96
@@ -197,9 +200,13 @@ def test_schema_has_111_columns_zero_drift_and_no_comment_semicolons() -> None:
     assert "idx_client_ip" in v2_indexes
 
     with _isolated_chdb() as db:
-        described = {r["name"]: r["type"] for r in _query_json(db, f"DESCRIBE TABLE {mig.TARGET_TABLE}")}
-        assert len(described) == 111
+        desc_rows = _query_json(db, f"DESCRIBE TABLE {mig.TARGET_TABLE}")
+        described = {r["name"]: r["type"] for r in desc_rows}
+        assert len(described) == 112
         assert list(described) == v2_cols
+        assert described["url_is_probe"] == "UInt8"
+        probe_meta = next(r for r in desc_rows if r["name"] == "url_is_probe")
+        assert probe_meta["default_type"] == "MATERIALIZED"
         assert described["client_ip"] == "Nullable(IPv6)"
         assert described["_cf__fla_insight_capture_v1"] == "UInt32"
         assert described["_cf__fla_encoding_captured_v1"] == "UInt8"

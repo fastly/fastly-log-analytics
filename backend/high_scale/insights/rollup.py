@@ -21,6 +21,7 @@ from backend.high_scale._common import pk_range_or_expr, v2_typed_cf_string_expr
 from backend.utils.date_utils import ceil_utc_hour, ensure_utc, floor_utc_hour
 
 from .sql_queries import (
+    _URL_IS_PROBE_PREWHERE,
     COLUMNS,
     Detection,
     _column_expr,
@@ -237,6 +238,7 @@ def rollup_base_sql(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     table: str | None = None,
+    has_url_is_probe: bool = False,
 ) -> str:
     """Like ``_base_sql`` but baseline hours in [rollup_start, rollup_end) come from the rollup.
 
@@ -290,11 +292,14 @@ def rollup_base_sql(
     )
     probe_cte = ""
     if is_probe_urls:
+        use_url_probe_col = target == REQUEST_FACTS_V2_TABLE and has_url_is_probe
+        lead_prewhere = f" PREWHERE {_URL_IS_PROBE_PREWHERE}" if use_url_probe_col else raw_prewhere
+        lead_probe_where = f" AND ({raw_prewhere_expr})" if use_url_probe_col and raw_prewhere_expr else ""
         probe_cte = (
-            f"probe_w_urls AS (SELECT DISTINCT url FROM {target}{raw_prewhere} "
+            f"probe_w_urls AS (SELECT DISTINCT url FROM {target}{lead_prewhere} "
             f"WHERE {scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
             "AND event_timestamp >= ({window_start:DateTime64(3)} - INTERVAL 2 HOUR) "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_time_sample}{row_filter} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_time_sample}{lead_probe_where}{row_filter} "
             "GROUP BY url HAVING sumIf(toUInt64(1), event_timestamp >= {window_start:DateTime64(3)}) > 0 "
             "AND sumIf(toUInt64(1), event_timestamp < {window_start:DateTime64(3)}) = 0), "
         )

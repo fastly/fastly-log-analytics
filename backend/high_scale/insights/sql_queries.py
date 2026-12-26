@@ -455,6 +455,7 @@ def build_pk_time_sample_clause(
 
 _PROBE_SUBSTRINGS_SQL = "[" + ", ".join(clickhouse_string_literal(p) for p in NEW_PROBES) + "]"
 _PROBE_PREWHERE = f"multiSearchAnyCaseInsensitive(url, {_PROBE_SUBSTRINGS_SQL})"
+_URL_IS_PROBE_PREWHERE = "url_is_probe = 1"
 
 
 @dataclass(frozen=True)
@@ -1326,6 +1327,7 @@ def _base_sql(
     row_sample_stride: int = 1,
     row_sample_exact: bool = False,
     table: str | None = None,
+    has_url_is_probe: bool = False,
 ) -> str:
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
@@ -1441,11 +1443,14 @@ def _base_sql(
             "CAST(NULL, 'Nullable(Int32)')) AS status"
         )
         row_filter = f" AND ({row_filter_sql})" if row_filter_sql else ""
+        use_url_probe_col = is_v2 and has_url_is_probe
+        lead_prewhere = _URL_IS_PROBE_PREWHERE if use_url_probe_col else prewhere_sql
+        lead_probe_where = f" AND ({prewhere_sql})" if use_url_probe_col else ""
         lead_cte = (
-            f"probe_w_urls AS (SELECT DISTINCT url FROM {target} PREWHERE {prewhere_sql} "
+            f"probe_w_urls AS (SELECT DISTINCT url FROM {target} PREWHERE {lead_prewhere} "
             f"WHERE {scope} AND event_timestamp >= {lower} "
             "AND event_timestamp >= ({window_start:DateTime64(3)} - INTERVAL 2 HOUR) "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} AND url != ''{row_filter} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{lead_probe_where} AND url != ''{row_filter} "
             "GROUP BY url HAVING sumIf(toUInt64(1), event_timestamp >= {window_start:DateTime64(3)}) > 0 "
             "AND sumIf(toUInt64(1), event_timestamp < {window_start:DateTime64(3)}) = 0), "
         )
@@ -1503,10 +1508,12 @@ def _base_sql(
                 if row_sample_stride > 1
                 else ""
             )
+            probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
             # Filter scope, window bounds, non-empty IP, and client_ip hash in PREWHERE before ZSTD url scanning.
             from_clause = (
                 f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
-                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} AND {ip_non_empty}{entity_sample}"
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
+                f"{probe_col_pre} AND {ip_non_empty}{entity_sample}"
                 f" WHERE ({prewhere_sql})"
             )
         else:
