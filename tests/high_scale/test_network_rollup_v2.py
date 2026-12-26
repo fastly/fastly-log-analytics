@@ -7,6 +7,7 @@ import math
 import re
 import threading
 from collections import defaultdict
+from concurrent.futures import Future
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,12 +16,14 @@ from typing import Any
 import pytest
 
 from backend.core.cache_state import classify as classify_cache_state
+from backend.high_scale import network as hs_network
 from backend.high_scale._common import sketch
 from backend.high_scale.capture import capture_mask
 from backend.high_scale.ingest_controller import HighScaleService
 from backend.high_scale.network import (
     _invalidate_network_caches,
     _network_memo,
+    _network_v2_coverage_status,
     get_pop_health,
     get_transport_metrics,
     network_bundle,
@@ -863,7 +866,7 @@ def test_network_v2_weighted_sketch_merges_skewed_minutes(monkeypatch: pytest.Mo
 
 
 @pytest.mark.no_postgres
-@pytest.mark.parametrize("gap_mode", ["legacy_sem_ver", "missing_minute", "partial_batch"])
+@pytest.mark.parametrize("gap_mode", ["missing_minute", "partial_batch", "mixed_missing_minute", "mixed_partial_v2"])
 def test_network_v2_partial_coverage_falls_back_to_raw(monkeypatch: pytest.MonkeyPatch, gap_mode: str) -> None:
     from chdb.session import Session
 
@@ -872,17 +875,33 @@ def test_network_v2_partial_coverage_falls_back_to_raw(monkeypatch: pytest.Monke
     events = _sample_events()
     v2_rows = _build_v2_dim_rows(events, batch_id=_BID_1, sem_ver=2)
     extra_agg: list[dict[str, Any]] = []
-    if gap_mode == "legacy_sem_ver":
+    if gap_mode == "missing_minute":
+        dim_rows = [r for r in v2_rows if not r["bucket_start"].startswith("2026-12-25 10:02:")]
+        batch_ids: tuple[str, ...] = (_BID_1,)
+    elif gap_mode == "partial_batch":
+        dim_rows = v2_rows
+        extra_agg.append(
+            {
+                "service_id": _SVC,
+                "bucket_start": "2026-12-25 10:00:00",
+                "dimension": "status",
+                "value": "200",
+                "request_count": 100,
+                "batch_id": _BID_2,
+                "publication_state": "visible",
+            }
+        )
+        batch_ids = (_BID_1, _BID_2)
+    elif gap_mode == "mixed_missing_minute":
+        m0_rows = _build_v2_dim_rows([e for e in events if "10:00:" in e["timestamp"]], batch_id=_BID_1, sem_ver=2)
+        m1_legacy = _build_v2_dim_rows([e for e in events if "10:01:" in e["timestamp"]], batch_id=_BID_2, sem_ver=1)
+        dim_rows = m0_rows + m1_legacy
+        batch_ids = (_BID_1, _BID_2)
+    else:
         m0_rows = _build_v2_dim_rows([e for e in events if "10:00:" in e["timestamp"]], batch_id=_BID_1, sem_ver=2)
         m1_legacy = _build_v2_dim_rows([e for e in events if "10:01:" in e["timestamp"]], batch_id=_BID_2, sem_ver=1)
         m2_rows = _build_v2_dim_rows([e for e in events if "10:02:" in e["timestamp"]], batch_id=_BID_1, sem_ver=2)
         dim_rows = m0_rows + m1_legacy + m2_rows
-        batch_ids: tuple[str, ...] = (_BID_1, _BID_2)
-    elif gap_mode == "missing_minute":
-        dim_rows = [r for r in v2_rows if not r["bucket_start"].startswith("2026-12-25 10:02:")]
-        batch_ids = (_BID_1,)
-    else:
-        dim_rows = v2_rows
         extra_agg.append(
             {
                 "service_id": _SVC,
@@ -899,6 +918,9 @@ def test_network_v2_partial_coverage_falls_back_to_raw(monkeypatch: pytest.Monke
     with Session() as db:
         _seed_db(db, events, dim_rows=dim_rows, extra_agg_rows=extra_agg, batch_ids=batch_ids)
         client = _ChdbClient(db)
+        cov = _network_v2_coverage_status(
+            client, _SVC, datetime(2026, 12, 25, 10, 0, tzinfo=UTC), datetime(2026, 12, 25, 10, 3, tzinfo=UTC)
+        )
         tr = get_transport_metrics(_svc(client), _START, _END)
         pop = get_pop_health(
             _svc(client), datetime(2026, 12, 25, 10, 0, tzinfo=UTC), datetime(2026, 12, 25, 10, 3, tzinfo=UTC)
@@ -908,16 +930,157 @@ def test_network_v2_partial_coverage_falls_back_to_raw(monkeypatch: pytest.Monke
         )
         nq = network_quality(_svc(client), NetworkQualityRequest(region_country="US"), _START, _END)
 
+    assert cov == "incomplete"
     assert tr.total_requests == len(events)
     assert sum(p.requests for p in pop.data) == len(events)
     assert nh.has_data is True
     assert sum(r["reqs"] for r in nq.by_country) == sum(1 for e in events if e.get("tcp_rtt"))
     assert client.matching("/* network:v2_coverage */")
     assert client.matching("FROM request_facts"), f"{gap_mode} must fall back to request_facts"
+    assert not client.matching("FROM network_minute_dimensions") or all(
+        "/* network:v2_coverage */" in sql for sql in client.matching("FROM network_minute_dimensions")
+    )
     assert not client.matching("/* hs_network:transport_v2 */")
     assert not client.matching("/* hs_network:pop_v2 */")
     assert not client.matching("/* hs_network:quality_v2 */")
     assert not client.matching("/* hs_network:heatmap_v2 */")
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("mode", ["all_v1", "mixed_by_minute", "mixed_same_minute"])
+def test_network_v2_legacy_and_mixed_windows_stay_on_v1_rollups(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    events = _sample_events()
+    if mode == "all_v1":
+        dim_rows = _build_v2_dim_rows(events, batch_id=_BID_2, sem_ver=1)
+        batch_ids: tuple[str, ...] = (_BID_1, _BID_2)
+    elif mode == "mixed_by_minute":
+        m0_rows = _build_v2_dim_rows([e for e in events if "10:00:" in e["timestamp"]], batch_id=_BID_1, sem_ver=2)
+        m1_legacy = _build_v2_dim_rows([e for e in events if "10:01:" in e["timestamp"]], batch_id=_BID_2, sem_ver=1)
+        m2_rows = _build_v2_dim_rows([e for e in events if "10:02:" in e["timestamp"]], batch_id=_BID_1, sem_ver=2)
+        dim_rows = m0_rows + m1_legacy + m2_rows
+        batch_ids = (_BID_1, _BID_2)
+    else:
+        m0_events = [e for e in events if "10:00:" in e["timestamp"]]
+        m0_legacy = _build_v2_dim_rows(m0_events[:3], batch_id=_BID_2, sem_ver=1)
+        m0_v2 = _build_v2_dim_rows(m0_events[3:], batch_id=_BID_1, sem_ver=2)
+        rest_v2 = _build_v2_dim_rows([e for e in events if "10:00:" not in e["timestamp"]], batch_id=_BID_1, sem_ver=2)
+        dim_rows = m0_legacy + m0_v2 + rest_v2
+        batch_ids = (_BID_1, _BID_2)
+
+    s_dt, e_dt = datetime(2026, 12, 25, 10, 0, tzinfo=UTC), datetime(2026, 12, 25, 10, 3, tzinfo=UTC)
+    with Session() as db:
+        _seed_db(db, events, dim_rows=dim_rows, batch_ids=batch_ids)
+        client = _ChdbClient(db)
+        cov = _network_v2_coverage_status(client, _SVC, s_dt, e_dt)
+        tr = get_transport_metrics(_svc(client), _START, _END)
+        client.calls.clear()
+        pop = get_pop_health(_svc(client), s_dt, e_dt)
+        pop_calls = list(client.calls)
+        client.calls.clear()
+        nh = network_health(
+            _svc(client), NetworkHealthRequest(start_time=_START, end_time=_END, bucket_seconds=60), _START, _END
+        )
+        nh_calls = list(client.calls)
+        client.calls.clear()
+        nq = network_quality(_svc(client), NetworkQualityRequest(region_country="US"), _START, _END)
+        nq_calls = list(client.calls)
+
+    assert cov == "legacy"
+    assert tr.total_requests == len(events)
+    assert sum(p.requests for p in pop.data) == len(events)
+    assert nh.has_data is True
+    assert sum(r["reqs"] for r in nq.by_country) == sum(1 for e in events if e.get("tcp_rtt"))
+    assert any("FROM network_minute_dimensions" in s for s, _ in pop_calls)
+    assert not any("quantileTDigest" in s for s, _ in pop_calls)
+    assert any("FROM network_minute_dimensions" in s for s, _ in nq_calls)
+    assert not any("/* hs_network:pop_v2 */" in s for s, _ in pop_calls)
+    assert not any("/* hs_network:quality_v2 */" in s for s, _ in nq_calls)
+    assert not any("/* hs_network:heatmap_v2 */" in s for s, _ in nh_calls)
+    for sql, _ in nq_calls:
+        if "FROM request_facts" in sql:
+            assert "cache_state" in sql or "'region' AS dimension" in sql, (
+                f"Unexpected raw bar scan in legacy network_quality: {sql}"
+            )
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("use_v2", [False, True])
+def test_network_health_falls_back_when_top_asn_fut_times_out(monkeypatch: pytest.MonkeyPatch, use_v2: bool) -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(hs_network, "_TOP_ASN_WAIT_TIMEOUT_S", 0.05)
+    events = _sample_events()
+    dim_rows = _build_v2_dim_rows(events, batch_id=_BID_1, sem_ver=2 if use_v2 else 1)
+    top_asn_fut: Future[list[int] | None] = Future()
+
+    with Session() as db:
+        _seed_db(db, events, dim_rows=dim_rows, batch_ids=(_BID_1,))
+        client = _ChdbClient(db)
+        resp = network_health(
+            _svc(client),
+            NetworkHealthRequest(start_time=_START, end_time=_END, bucket_seconds=60, top_n=10),
+            _START,
+            _END,
+            top_asn_fut=top_asn_fut,
+        )
+
+    assert not top_asn_fut.done()
+    top_asn_fut.set_result([13335])
+    assert resp.has_data is True
+    assert resp.leaderboard
+    if use_v2:
+        assert client.matching("/* hs_network:top_asns_v2 */")
+        assert client.matching("/* hs_network:heatmap_v2 */")
+    else:
+        assert client.matching("dimension='asn'")
+
+
+@pytest.mark.no_postgres
+def test_network_bundle_succeeds_when_quality_exceeds_top_asn_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(hs_network, "_TOP_ASN_WAIT_TIMEOUT_S", 0.05)
+    events = _sample_events()
+    m0_rows = _build_v2_dim_rows([e for e in events if "10:00:" in e["timestamp"]], batch_id=_BID_1, sem_ver=2)
+    m1_legacy = _build_v2_dim_rows([e for e in events if "10:01:" in e["timestamp"]], batch_id=_BID_2, sem_ver=1)
+    m2_rows = _build_v2_dim_rows([e for e in events if "10:02:" in e["timestamp"]], batch_id=_BID_1, sem_ver=2)
+    release_quality = threading.Event()
+    quality_delayed = False
+    delay_lock = threading.Lock()
+
+    class _SlowQualityChdbClient(_ChdbClient):
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            nonlocal quality_delayed
+            if "dimension IN ('country', 'asn', 'pop')" in sql and "/* network:v2_coverage */" not in sql:
+                with delay_lock:
+                    should_wait = not quality_delayed
+                    quality_delayed = True
+                if should_wait:
+                    assert release_quality.wait(timeout=3.0), "health never fell back from top_asn timeout"
+            if "dimension='asn'" in sql:
+                release_quality.set()
+            return super().execute(sql, params)
+
+    with Session() as db:
+        _seed_db(db, events, dim_rows=m0_rows + m1_legacy + m2_rows, batch_ids=(_BID_1, _BID_2))
+        client = _SlowQualityChdbClient(db)
+        req = NetworkBundleRequest(start_time=_START, end_time=_END, bucket_seconds=60, top_n=10)
+        resp = network_bundle(_svc(client), req, _START, _END)
+
+    assert resp.health is not None and resp.health.has_data is True
+    assert resp.quality is not None and sum(r["reqs"] for r in resp.quality.by_country) == sum(
+        1 for e in events if e.get("tcp_rtt")
+    )
+    assert resp.pop_health is not None and sum(p.requests for p in resp.pop_health) == len(events)
+    assert resp.transport is not None and resp.transport.total_requests == len(events)
 
 
 @pytest.mark.no_postgres
