@@ -390,7 +390,8 @@ async function readLiveUncoalesced(
     if (seen.has(cursor)) throw new Error("Live log cursor repeated");
     seen.add(cursor);
   }
-  throw new Error("Live log read exceeded the page limit");
+  appendTruncationReason(truncationReasons, "page_limit");
+  return { rows, status, truncated: true, truncationReasons };
 }
 
 async function readLiveMultiUncoalesced(
@@ -472,7 +473,18 @@ async function readLiveMultiUncoalesced(
     seen.add(nextCursor);
     cursor = nextCursor;
   }
-  throw new Error("Live log read exceeded the page limit");
+  appendTruncationReason(truncationReasons, "page_limit");
+  return new Map(
+    kinds.map((kind) => [
+      kind,
+      {
+        rows: rowsByKind.get(kind)!,
+        status,
+        truncated: true,
+        truncationReasons: [...truncationReasons],
+      },
+    ]),
+  );
 }
 
 type InFlightLiveRead = {

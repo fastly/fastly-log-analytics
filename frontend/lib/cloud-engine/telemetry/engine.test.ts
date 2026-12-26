@@ -3619,4 +3619,73 @@ describe("tagged compact files (Rust parity)", () => {
     ]);
     clearOpsDecodedCache();
   });
+
+  it("marks live reads truncated with page_limit instead of throwing when exceeding 50 pages", async () => {
+    clearOpsDecodedCache();
+    let singleCalls = 0;
+    const singleSrc: OpsSource = {
+      cacheScope: "page-limit-single",
+      cachedKeys: async () => [],
+      evict: async () => {},
+      fetchFile: async () => new Uint8Array(),
+      fetchJson: async (url: string) => {
+        if (url.startsWith("/api/files")) {
+          return { files: [], next_cursor: null, complete: true };
+        }
+        singleCalls += 1;
+        return {
+          rows: [{ event_id: `s-${singleCalls}`, timestamp: 1_700_000_000_000 }],
+          next_cursor: `source-v1:p${singleCalls}`,
+          truncated: false,
+        };
+      },
+    } as unknown as OpsSource;
+    const singleRes = await readLogs(singleSrc, "ingest_files", {
+      from: "2023-11-14T22:13:20.000Z",
+      to: "2023-11-14T23:13:20.000Z",
+    });
+    expect(singleCalls).toBe(50);
+    expect(singleRes.liveTruncated).toBe(true);
+    expect(singleRes.liveTruncationReasons).toContain("page_limit");
+    expect(singleRes.rows).toHaveLength(50);
+
+    clearOpsDecodedCache();
+    let multiCalls = 0;
+    const multiSrc: OpsSource = {
+      cacheScope: "page-limit-multi",
+      cachedKeys: async () => [],
+      evict: async () => {},
+      fetchFile: async () => new Uint8Array(),
+      fetchJson: async (url: string) => {
+        if (url.startsWith("/api/files")) {
+          return { files: [], next_cursor: null, complete: true };
+        }
+        multiCalls += 1;
+        return {
+          rows_by_kind: {
+            ingest_files: [{ event_id: `m-${multiCalls}`, timestamp: 1_700_000_000_000 }],
+            cron_runs: [],
+          },
+          next_cursor: `source-multi-v1:p${multiCalls}`,
+          truncated: false,
+        };
+      },
+    } as unknown as OpsSource;
+    const [r1, r2] = await Promise.all([
+      readLogs(multiSrc, "ingest_files", {
+        from: "2023-11-14T22:13:20.000Z",
+        to: "2023-11-14T23:13:20.000Z",
+      }),
+      readLogs(multiSrc, "cron_runs", {
+        from: "2023-11-14T22:13:20.000Z",
+        to: "2023-11-14T23:13:20.000Z",
+      }),
+    ]);
+    expect(multiCalls).toBe(50);
+    expect(r1.liveTruncated).toBe(true);
+    expect(r1.liveTruncationReasons).toContain("page_limit");
+    expect(r2.liveTruncated).toBe(true);
+    expect(r2.liveTruncationReasons).toContain("page_limit");
+    clearOpsDecodedCache();
+  });
 });
