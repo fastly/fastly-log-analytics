@@ -59,6 +59,48 @@ fn fos_cursor_digest(key: &str) -> Option<&str> {
     (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
 }
 
+fn catalog_coverage_digest(key: &str) -> Option<&str> {
+    let digest = key.rsplit('/').next()?.strip_suffix(".json")?;
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
+}
+
+fn coverage_cache_key(service: &crate::admin::Service, digest: &str) -> String {
+    format!(
+        "fla-cat-cov:{}:{}:{digest}",
+        service.service_id, service.fos_bucket
+    )
+}
+
+fn load_cached_coverage<R: Runtime>(store: &Store<'_, R>, key: &str) -> Option<Vec<u8>> {
+    let digest = catalog_coverage_digest(key)?;
+    if crate::shell::cache_ops_remaining(store.runtime) <= CURSOR_CACHE_RESERVE {
+        return None;
+    }
+    let cache_key = coverage_cache_key(store.service, digest);
+    let (body, _) = store.runtime.core_cache_lookup(&cache_key).ok()??;
+    (body.len() <= COVERAGE_LIMIT).then_some(body)
+}
+
+fn store_cached_coverage<R: Runtime>(store: &Store<'_, R>, key: &str, bytes: &[u8]) {
+    let Some(digest) = catalog_coverage_digest(key) else {
+        return;
+    };
+    if bytes.len() > COVERAGE_LIMIT
+        || crate::shell::cache_ops_remaining(store.runtime) <= CURSOR_CACHE_RESERVE
+    {
+        return;
+    }
+    let cache_key = coverage_cache_key(store.service, digest);
+    let surrogate = format!("fla-cat-cov-{}", store.service.service_id);
+    let _ = store.runtime.core_cache_put(
+        &cache_key,
+        &[surrogate.as_str()],
+        std::time::Duration::from_secs(SNAPSHOT_SECONDS),
+        bytes.to_vec(),
+        Vec::new(),
+    );
+}
+
 pub(super) fn save_ephemeral_cursor<R: Runtime>(
     store: &Store<'_, R>,
     key_prefix: &str,
@@ -522,14 +564,134 @@ fn fetch<R: Runtime>(
     .ok_or_else(|| "catalog_object_not_visible".into())
 }
 
-fn can_fast_skip_day_hour(state: &State, include_summaries: bool, hour: i64) -> bool {
-    state.day_hours.contains_key(&hour)
+fn can_fast_skip_with_coverage(
+    state: &State,
+    include_summaries: bool,
+    day_hours: &BTreeMap<i64, Reference>,
+    day_hour_counts: &BTreeMap<i64, u64>,
+    hour: i64,
+) -> bool {
+    day_hours.contains_key(&hour)
         && (state.summary || (include_summaries && state.empty_raw_hours.contains(&hour)))
-        && state
-            .day_hour_counts
+        && day_hour_counts
             .get(&hour)
             .copied()
             .is_some_and(|cnt| cnt > 0 && state.summary_counts.get(&hour).copied() == Some(cnt))
+}
+
+fn can_fast_skip_day_hour(state: &State, include_summaries: bool, hour: i64) -> bool {
+    can_fast_skip_with_coverage(
+        state,
+        include_summaries,
+        &state.day_hours,
+        &state.day_hour_counts,
+        hour,
+    )
+}
+
+fn day_bundle_all_fast_skip(
+    day: &State,
+    include_summaries: bool,
+    coverage: &bundles::Coverage,
+) -> bool {
+    !day.hours.is_empty()
+        && day.hours.iter().all(|(hour, _)| {
+            can_fast_skip_with_coverage(
+                day,
+                include_summaries,
+                &coverage.hours,
+                &coverage.hour_window_counts,
+                *hour,
+            )
+        })
+}
+
+fn prefetch_day_bundle_fast_skip<R: Runtime>(
+    store: &Store<'_, R>,
+    days: &[State],
+    include_summaries: bool,
+    prefetched: &mut Prefetched,
+) -> Vec<bool> {
+    let mut fast_skip = vec![false; days.len()];
+    let mut parsed_keys = BTreeSet::new();
+    let mut failed_keys = BTreeSet::new();
+    let mut missing: Vec<(usize, String)> = Vec::new();
+    for (idx, day) in days.iter().enumerate() {
+        let Some(reference) = &day.day_bundle else {
+            continue;
+        };
+        if parsed_keys.contains(&reference.key) {
+            if let Some(Ok(Some(bytes))) = prefetched.get(&reference.key) {
+                if let Ok(coverage) = bundles::parse(bytes) {
+                    fast_skip[idx] = day_bundle_all_fast_skip(day, include_summaries, &coverage);
+                    continue;
+                }
+            }
+        }
+        if let Some(bytes) = load_cached_coverage(store, &reference.key) {
+            if let Ok(coverage) = bundles::parse(&bytes) {
+                fast_skip[idx] = day_bundle_all_fast_skip(day, include_summaries, &coverage);
+                parsed_keys.insert(reference.key.clone());
+                prefetched.insert(reference.key.clone(), Ok(Some(bytes)));
+                continue;
+            }
+        }
+        missing.push((idx, reference.key.clone()));
+    }
+    let missing_reqs: Vec<(String, usize)> = {
+        let mut seen = BTreeSet::new();
+        missing
+            .iter()
+            .filter(|(_, key)| seen.insert(key.as_str()))
+            .map(|(_, key)| (key.clone(), COVERAGE_LIMIT))
+            .collect()
+    };
+    let mut next_req = 0usize;
+    for (idx, key) in missing {
+        if failed_keys.contains(&key) {
+            continue;
+        }
+        if parsed_keys.contains(&key) {
+            if let Some(Ok(Some(bytes))) = prefetched.get(&key) {
+                if let Ok(coverage) = bundles::parse(bytes) {
+                    fast_skip[idx] =
+                        day_bundle_all_fast_skip(&days[idx], include_summaries, &coverage);
+                }
+            }
+            continue;
+        }
+        if !admitted(store)
+            || !(already_sent(store, prefetched, &key) || store.runtime.admin_remaining_calls() > 3)
+        {
+            break;
+        }
+        while next_req < missing_reqs.len() && missing_reqs[next_req].0 != key {
+            next_req += 1;
+        }
+        let tail = (next_req + 1).min(missing_reqs.len());
+        let bytes = match fetch(store, prefetched, &key, COVERAGE_LIMIT, 3, || {
+            missing_reqs[tail..].to_vec()
+        }) {
+            Ok(bytes) => bytes,
+            Err(err) if err == "backend_budget_exhausted" => break,
+            Err(_) => {
+                failed_keys.insert(key);
+                continue;
+            }
+        };
+        match bundles::parse(&bytes) {
+            Ok(coverage) => {
+                store_cached_coverage(store, &key, &bytes);
+                fast_skip[idx] = day_bundle_all_fast_skip(&days[idx], include_summaries, &coverage);
+                parsed_keys.insert(key.clone());
+                prefetched.insert(key, Ok(Some(bytes)));
+            }
+            Err(_) => {
+                failed_keys.insert(key);
+            }
+        }
+    }
+    fast_skip
 }
 
 /// The bundle and head-block reads the walk makes from the current hour on, in walk order,
@@ -938,18 +1100,35 @@ fn walk<R: Runtime>(
         }
         if !state.day_bundle_ready {
             if let Some(reference) = &state.day_bundle {
-                if !affordable(prefetched, &reference.key) {
-                    break;
-                }
-                let bytes = fetch(
-                    store,
-                    prefetched,
-                    &reference.key,
-                    COVERAGE_LIMIT,
-                    reserve,
-                    || upcoming(&state, include_summaries, summary_bounds),
-                )?;
+                let (bytes, from_cache) = match prefetched.remove(&reference.key) {
+                    Some(result) => (
+                        result?.ok_or_else(|| "catalog_object_not_visible".to_owned())?,
+                        true,
+                    ),
+                    None => match load_cached_coverage(store, &reference.key) {
+                        Some(cached) => (cached, true),
+                        None => {
+                            if !affordable(prefetched, &reference.key) {
+                                break;
+                            }
+                            (
+                                fetch(
+                                    store,
+                                    prefetched,
+                                    &reference.key,
+                                    COVERAGE_LIMIT,
+                                    reserve,
+                                    || upcoming(&state, include_summaries, summary_bounds),
+                                )?,
+                                false,
+                            )
+                        }
+                    },
+                };
                 let coverage = bundles::parse(&bytes)?;
+                if !from_cache {
+                    store_cached_coverage(store, &reference.key, &bytes);
+                }
                 state.day_hours = coverage.hours;
                 state.day_hour_counts = coverage.hour_window_counts;
                 if !state.day_bundle_listed {
@@ -1401,8 +1580,10 @@ fn forked_page_with_mode<R: Runtime>(
             )
             .map(Start::Page);
         }
-        drop(day_bytes);
+        let mut day_bytes_kept = Some(day_bytes);
         if summary {
+            let fast_skip =
+                prefetch_day_bundle_fast_skip(store, &days, include_summaries, &mut prefetched);
             let mut bundled_shards = Vec::new();
             let mut current_bundled: Option<(State, BTreeSet<i64>, usize)> = None;
             let flush_bundled = |current: &mut Option<(State, BTreeSet<i64>, usize)>,
@@ -1433,9 +1614,13 @@ fn forked_page_with_mode<R: Runtime>(
             unbundled.empty_raw_hours.clear();
             unbundled.skip_hours.clear();
             unbundled.hours.clear();
-            for ((day_ts, day_key), day) in non_empty_days.into_iter().zip(days) {
+            for ((day_ts, day_key), (day, is_fast_skip)) in non_empty_days
+                .into_iter()
+                .zip(days.into_iter().zip(fast_skip))
+            {
                 if day.day_bundle.is_some() {
-                    let next_cost = 2 + day.hours.len();
+                    let hour_reads = if is_fast_skip { 0 } else { day.hours.len() };
+                    let next_cost = 2 + hour_reads;
                     if let Some((shard, kept_days, cost)) = current_bundled.as_mut() {
                         if *cost + next_cost <= MAX_BUNDLED_SHARD_CALLS {
                             shard.days.push((day_ts, day_key));
@@ -1445,7 +1630,7 @@ fn forked_page_with_mode<R: Runtime>(
                         }
                     }
                     flush_bundled(&mut current_bundled, &mut bundled_shards);
-                    let first_cost = 1 + day.hours.len();
+                    let first_cost = 1 + hour_reads;
                     current_bundled = Some((day, BTreeSet::from([day_ts]), first_cost));
                 } else {
                     flush_bundled(&mut current_bundled, &mut bundled_shards);
@@ -1492,6 +1677,7 @@ fn forked_page_with_mode<R: Runtime>(
                     .unwrap_or(i64::MAX)
             });
         } else {
+            day_bytes_kept = None;
             let max_forks = MAX_HOUR_FORKS.max(days.len());
             let mut size = total.div_ceil(max_forks).max(min_hours);
             while days
@@ -1537,6 +1723,35 @@ fn forked_page_with_mode<R: Runtime>(
                 }
             }
         }
+        if shards.len() <= 1 {
+            let state = match shards.pop() {
+                Some(state) => state,
+                None => State {
+                    days: Vec::new(),
+                    ..base
+                },
+            };
+            if let Some(day_bytes) = day_bytes_kept {
+                let needed_days: BTreeSet<&str> =
+                    state.days.iter().map(|(_, k)| k.as_str()).collect();
+                for (key, bytes) in day_bytes {
+                    if needed_days.contains(key.as_str()) {
+                        prefetched.insert(key, Ok(Some(bytes)));
+                    }
+                }
+            }
+            return walk(
+                store,
+                state,
+                include_summaries,
+                summary_bounds,
+                &mut prefetched,
+                3,
+                mode,
+            )
+            .map(Start::Page);
+        }
+        drop(day_bytes_kept);
     }
     if shards.len() <= 1 {
         let state = match shards.pop() {
@@ -5493,5 +5708,498 @@ mod tests {
         up_state.hours.clear();
         compact_state_for_cursor(&mut up_state);
         assert!(up_state.day_hour_counts.is_empty());
+    }
+
+    #[test]
+    fn summary_fork_packs_fast_skippable_day_bundles() {
+        use crate::shell::{CoreCacheEntry, CoreCacheError};
+        use std::cell::Cell;
+
+        struct CachedBudgetMockRt {
+            inner: MockRt,
+            remaining: Cell<u32>,
+            gets: RefCell<Vec<String>>,
+            cache: RefCell<BTreeMap<String, Vec<u8>>>,
+            cache_puts: Cell<u32>,
+        }
+        impl SetupStores for CachedBudgetMockRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for CachedBudgetMockRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, r: bool) -> Result<Value, String> {
+                self.inner.checks(r)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_get_fresh(&self, key: &str, token: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get_fresh(key, token)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.inner.admin_cas(k, g, v)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                let rem = self.remaining.get();
+                if rem == 0 {
+                    return Err("backend_budget_exhausted".into());
+                }
+                self.remaining.set(rem - 1);
+                if request.method == "GET" {
+                    self.gets
+                        .borrow_mut()
+                        .push(request.key.trim_start_matches('/').to_owned());
+                }
+                self.inner.admin_fos(request)
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                let rem = self.remaining.get();
+                if rem == 0 {
+                    return Err("backend_budget_exhausted".into());
+                }
+                self.remaining.set(rem - 1);
+                if request.method == "GET" {
+                    self.gets
+                        .borrow_mut()
+                        .push(request.key.trim_start_matches('/').to_owned());
+                }
+                self.inner.admin_fos_etag(request)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn core_cache_put(
+                &self,
+                key: &str,
+                _surrogate_keys: &[&str],
+                _ttl: std::time::Duration,
+                body: Vec<u8>,
+                _meta: Vec<u8>,
+            ) -> Result<(), CoreCacheError> {
+                self.cache_puts.set(self.cache_puts.get() + 1);
+                self.cache.borrow_mut().insert(key.to_owned(), body);
+                Ok(())
+            }
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                Ok(self
+                    .cache
+                    .borrow()
+                    .get(key)
+                    .map(|b| (b.clone(), Vec::new())))
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum DayMode {
+            FastSkip,
+            Legacy,
+            StaleLastHour,
+            Unbundled(i64),
+        }
+
+        let svc = test_service();
+        let day0 = day_start(BASE);
+        let build_fixture = |spec: &[DayMode], generation: u64| {
+            let mut objects = BTreeMap::new();
+            let mut days = BTreeMap::new();
+            let mut day_bundles = BTreeMap::new();
+            let mut hour_bundles = BTreeMap::new();
+            let mut expected = BTreeSet::new();
+            for (idx, mode) in spec.iter().enumerate() {
+                let day = day0 + (idx as i64) * 86_400;
+                let (hour_count, bundled) = match *mode {
+                    DayMode::Unbundled(h) => (h, false),
+                    _ => (24, true),
+                };
+                let mut hours = BTreeMap::new();
+                let mut summary_counts = BTreeMap::new();
+                let mut day_hb = BTreeMap::new();
+                let mut db_counts = BTreeMap::new();
+                for h in 0..hour_count {
+                    let hour = day + h * 3600;
+                    let win_key = format!(
+                        "processed/summary/request/{}summary={}-{}-p1s0-n10.parquet",
+                        crate::ingest::hour_dir(hour),
+                        hour,
+                        hour + 60
+                    );
+                    let hb_key = format!(
+                        "processed/summary_bundle/request/{}hour_bundle={h:02}-c1-n10-h{:016x}.parquet",
+                        crate::ingest::day_dir(day),
+                        hour
+                    );
+                    let cov = bundles::Coverage {
+                        file: Output {
+                            key: hb_key.clone(),
+                            rows: 10,
+                            bytes: 512,
+                            ..Default::default()
+                        },
+                        start: hour,
+                        end: hour + 3600,
+                        windows: BTreeSet::from([win_key]),
+                        hours: BTreeMap::new(),
+                        hour_window_counts: BTreeMap::new(),
+                        built_generation: generation,
+                    };
+                    let cov_bytes = serde_json::to_vec(&cov).unwrap();
+                    let cov_key = format!(
+                        "processed/_catalog/{}.json",
+                        compute_common::crypto::sha256_hex(&cov_bytes)
+                    );
+                    objects.insert(cov_key.clone(), cov_bytes);
+                    hours.insert(
+                        hour,
+                        Reference {
+                            key: format!("processed/_catalog/blk-{day}-{h:02}.json"),
+                            generation,
+                        },
+                    );
+                    let sc = if matches!(*mode, DayMode::StaleLastHour) && h == hour_count - 1 {
+                        2
+                    } else {
+                        1
+                    };
+                    summary_counts.insert(hour, sc);
+                    if !matches!(*mode, DayMode::Legacy) {
+                        db_counts.insert(hour, 1);
+                    }
+                    let hb_ref = Reference {
+                        key: cov_key,
+                        generation,
+                    };
+                    day_hb.insert(hour, hb_ref.clone());
+                    hour_bundles.insert(hour, hb_ref);
+                    if !bundled {
+                        expected.insert(hb_key);
+                    }
+                }
+                let day_index = Day {
+                    version: VERSION,
+                    service_id: Some(svc.service_id.clone()),
+                    hours,
+                    summary_counts,
+                    ..Default::default()
+                };
+                let day_bytes = serde_json::to_vec(&day_index).unwrap();
+                let day_key = format!(
+                    "processed/_catalog/{}.json",
+                    compute_common::crypto::sha256_hex(&day_bytes)
+                );
+                objects.insert(day_key.clone(), day_bytes);
+                days.insert(day, day_key);
+                if bundled {
+                    let db_file_key = format!(
+                        "processed/summary_bundle/request/{}day_bundle={}-c{hour_count}-n{}-h{:016x}.parquet",
+                        crate::ingest::day_dir(day),
+                        day,
+                        hour_count * 10,
+                        day
+                    );
+                    let db_cov = bundles::Coverage {
+                        file: Output {
+                            key: db_file_key.clone(),
+                            rows: (hour_count * 10) as u64,
+                            bytes: 4096,
+                            ..Default::default()
+                        },
+                        start: day,
+                        end: day + 86_400,
+                        windows: BTreeSet::new(),
+                        hours: day_hb,
+                        hour_window_counts: db_counts,
+                        built_generation: generation,
+                    };
+                    let db_bytes = serde_json::to_vec(&db_cov).unwrap();
+                    let db_key = format!(
+                        "processed/_catalog/{}.json",
+                        compute_common::crypto::sha256_hex(&db_bytes)
+                    );
+                    objects.insert(db_key.clone(), db_bytes);
+                    day_bundles.insert(
+                        day,
+                        Reference {
+                            key: db_key,
+                            generation,
+                        },
+                    );
+                    expected.insert(db_file_key);
+                }
+            }
+            let end = day0 + (spec.len() as i64) * 86_400;
+            let head = Head {
+                version: VERSION,
+                generation,
+                days,
+                day_bundles,
+                hour_bundles,
+                recent: vec![super::super::Event {
+                    cursor: generation.to_string(),
+                    generation,
+                    committed_at: None,
+                    manifest: None,
+                }],
+                ..Default::default()
+            };
+            let rt = CachedBudgetMockRt {
+                inner: MockRt {
+                    now: (end + 3600) as u64,
+                    kv: RefCell::new(BTreeMap::from([(
+                        WATERMARK_KEY.into(),
+                        json!({ "catalog": head }),
+                    )])),
+                    objects: RefCell::new(objects),
+                },
+                remaining: Cell::new(32),
+                gets: RefCell::new(Vec::new()),
+                cache: RefCell::new(BTreeMap::new()),
+                cache_puts: Cell::new(0),
+            };
+            (rt, end, expected)
+        };
+
+        // 1) Five fast-skippable 24h bundled days pack into 1 shard walked inline (Start::Page),
+        //    reusing prefetched day_bundle coverages (10 GETs cold: 5 day indexes + 5 day_bundles,
+        //    5 GETs warm from Core Cache: 5 day indexes only).
+        let (rt, end, expected) = build_fixture(&[DayMode::FastSkip; 5], 13);
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let Start::Page(page) = forked_page(&store, day0, end, true, false, (day0, end)).unwrap()
+        else {
+            panic!("expected 5 fast-skippable bundled days to pack into 1 Start::Page");
+        };
+        assert!(page.next.is_none());
+        assert_eq!(page.generation, 13);
+        let got: BTreeSet<String> = page
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(rt.gets.borrow().len(), 10);
+        assert_eq!(rt.cache_puts.get(), 5);
+
+        rt.remaining.set(32);
+        rt.gets.borrow_mut().clear();
+        let Start::Page(warm_page) =
+            forked_page(&store, day0, end, true, false, (day0, end)).unwrap()
+        else {
+            panic!("expected warm 5 fast-skippable bundled days to return Start::Page");
+        };
+        assert!(warm_page.next.is_none());
+        assert_eq!(rt.gets.borrow().len(), 5);
+        assert_eq!(rt.cache_puts.get(), 5);
+
+        // 2) Five fast-skippable bundled days + 1 unbundled 12h day emit 2 forks (not 6).
+        //    Walking the bundled shard hits Core Cache (5 GETs) and also fits cold (10 GETs).
+        let (rt_mix, end_mix, expected_mix) = build_fixture(
+            &[
+                DayMode::FastSkip,
+                DayMode::FastSkip,
+                DayMode::FastSkip,
+                DayMode::FastSkip,
+                DayMode::FastSkip,
+                DayMode::Unbundled(12),
+            ],
+            15,
+        );
+        let store_mix = Store {
+            runtime: &rt_mix,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let Start::Forks {
+            tokens: mix_tokens, ..
+        } = forked_page(&store_mix, day0, end_mix, true, false, (day0, end_mix)).unwrap()
+        else {
+            panic!("expected Start::Forks for 5 fast-skippable bundled days + unbundled day");
+        };
+        assert_eq!(mix_tokens.len(), 2);
+        let mix_key = mix_tokens[0].split('#').next().unwrap();
+        let mix_shards: Vec<State> =
+            serde_json::from_slice(&rt_mix.inner.objects.borrow()[mix_key]).unwrap();
+        assert_eq!(mix_shards[0].days.len(), 4);
+        assert!(mix_shards[0].day_bundle.is_some());
+        assert_eq!(mix_shards[1].hours.len(), 12);
+        assert!(mix_shards[1].day_bundle.is_none());
+
+        rt_mix.remaining.set(32);
+        rt_mix.gets.borrow_mut().clear();
+        let p0_warm = pinned_page_precise(
+            &store_mix,
+            day0,
+            end_mix,
+            true,
+            false,
+            Some(&mix_tokens[0]),
+            None,
+            (day0, end_mix),
+        )
+        .unwrap();
+        assert!(p0_warm.next.is_none());
+        // 1 forks JSON GET + 4 day index GETs; all 5 day_bundles served from Core Cache.
+        assert_eq!(rt_mix.gets.borrow().len(), 5);
+
+        rt_mix.cache.borrow_mut().clear();
+        rt_mix.remaining.set(32);
+        rt_mix.gets.borrow_mut().clear();
+        let p0_cold = pinned_page_precise(
+            &store_mix,
+            day0,
+            end_mix,
+            true,
+            false,
+            Some(&mix_tokens[0]),
+            None,
+            (day0, end_mix),
+        )
+        .unwrap();
+        assert!(p0_cold.next.is_none());
+        // 1 forks JSON GET + 4 day index GETs + 5 day_bundle GETs; 0 hour_bundle GETs.
+        assert_eq!(rt_mix.gets.borrow().len(), 10);
+        let mut mix_seen: BTreeSet<String> = p0_cold
+            .files
+            .into_iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect();
+        rt_mix.remaining.set(32);
+        let p1 = pinned_page_precise(
+            &store_mix,
+            day0,
+            end_mix,
+            true,
+            false,
+            Some(&mix_tokens[1]),
+            None,
+            (day0, end_mix),
+        )
+        .unwrap();
+        assert!(p1.next.is_none());
+        mix_seen.extend(
+            p1.files
+                .into_iter()
+                .map(|f| f["key"].as_str().unwrap().to_owned()),
+        );
+        assert_eq!(mix_seen, expected_mix);
+
+        // 3) Five legacy 24h day_bundles without hour_window_counts still split into 5 forks.
+        let (rt_leg, end_leg, _) = build_fixture(&[DayMode::Legacy; 5], 17);
+        let store_leg = Store {
+            runtime: &rt_leg,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let Start::Forks {
+            tokens: leg_tokens, ..
+        } = forked_page(&store_leg, day0, end_leg, true, false, (day0, end_leg)).unwrap()
+        else {
+            panic!("expected 5 legacy day_bundles to emit Start::Forks");
+        };
+        assert_eq!(leg_tokens.len(), 5);
+
+        // 4) Stale hour_window_counts (late summary on 1 hour) keeps conservative split cost.
+        //    Use 3 days (72h > SUMMARY_MIN_HOURS_PER_FORK = 48) so forked_page actually forks.
+        let (rt_stale, end_stale, _) = build_fixture(&[DayMode::StaleLastHour; 3], 19);
+        let store_stale = Store {
+            runtime: &rt_stale,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let Start::Forks {
+            tokens: stale_tokens,
+            ..
+        } = forked_page(
+            &store_stale,
+            day0,
+            end_stale,
+            true,
+            false,
+            (day0, end_stale),
+        )
+        .unwrap()
+        else {
+            panic!("expected stale day_bundles to split conservatively");
+        };
+        assert_eq!(stale_tokens.len(), 3);
+        assert_eq!(rt_stale.cache_puts.get(), 3);
+
+        // 5) Tight budget stops coverage prefetch and falls back to conservative splitting
+        //    without failing forked_page.
+        let (rt_tight, end_tight, _) = build_fixture(&[DayMode::FastSkip; 5], 21);
+        // 5 day indexes + 1 forks PUT + reserve(3) = 9 calls; leave 0 room for coverage prefetch.
+        rt_tight.remaining.set(8);
+        let store_tight = Store {
+            runtime: &rt_tight,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let Start::Forks {
+            tokens: tight_tokens,
+            ..
+        } = forked_page(
+            &store_tight,
+            day0,
+            end_tight,
+            true,
+            false,
+            (day0, end_tight),
+        )
+        .unwrap()
+        else {
+            panic!("expected budget-limited prefetch to fall back to conservative Start::Forks");
+        };
+        assert_eq!(tight_tokens.len(), 5);
     }
 }
