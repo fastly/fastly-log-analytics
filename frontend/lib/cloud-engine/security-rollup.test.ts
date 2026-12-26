@@ -1898,3 +1898,146 @@ describe("security +status:<val> PIVOT_FIELDS slices", () => {
     expect(out?.ipv6_adoption).toEqual([{ time: new Date(d0).toISOString(), pct: 50 }]);
   });
 });
+
+describe("security-rollup fallback diagnostics", () => {
+  afterEach(() => {
+    clearSecurityRollupCache();
+    vi.restoreAllMocks();
+  });
+
+  it("logs exact deduplicated gate names for querySecurityRollup and securityFromRollup fallbacks", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const t0 = Date.UTC(2027, 0, 20, 0, 0, 0);
+    const t1 = t0 + HOUR;
+    const t2 = t1 + HOUR;
+    const sumKey = "processed/summary_bundle/request/year=2027/month=01/day=20/hour_bundle=00-c1-n1-h1.parquet";
+    const sumBuf = summaryParquet(WINDOW_ROWS[0].slice(0, 1));
+    const sumFile: ManifestFile = {
+      key: sumKey,
+      start: new Date(t0).toISOString(),
+      end: new Date(t1).toISOString(),
+      size: sumBuf.byteLength,
+      rows: 1,
+      kind: "hour",
+      sources: 1,
+    };
+    const rawFile = (size: number): ManifestFile => ({
+      key: "raw/hour01.parquet",
+      start: new Date(t1).toISOString(),
+      end: new Date(t2).toISOString(),
+      size,
+      rows: 1,
+    });
+    const src = fixtureSource([], { [sumKey]: sumBuf });
+
+    expect(await querySecurityRollup(src, {
+      fromMs: t0,
+      toMs: t2,
+      manifest: {
+        raw: { files: [rawFile(1024)], complete: false },
+        summaries: { files: [sumFile], complete: true },
+      },
+    })).toBeNull();
+    expect(await querySecurityRollup(src, {
+      fromMs: t0,
+      toMs: t2,
+      manifest: {
+        raw: { files: [rawFile(1024)], complete: false },
+        summaries: { files: [sumFile], complete: true },
+      },
+    })).toBeNull();
+
+    expect(await querySecurityRollup(src, {
+      fromMs: t0,
+      toMs: t2,
+      manifest: {
+        raw: { files: [rawFile(64 * 1024 * 1024 + 1)], complete: true },
+        summaries: { files: [sumFile], complete: true },
+      },
+    })).toBeNull();
+
+    expect(await querySecurityRollup(src, {
+      fromMs: t0,
+      toMs: t2,
+      manifest: {
+        raw: { files: [], complete: true },
+        summaries: { files: [], complete: true },
+      },
+    })).toBeNull();
+
+    expect(await securityFromRollup(
+      PATH,
+      { start_time: new Date(t1).toISOString(), end_time: new Date(t0).toISOString(), sections: ["proxy_dist"] },
+      src,
+    )).toBeNull();
+
+    const messages = warn.mock.calls.map(([msg]) => String(msg));
+    expect(messages).toHaveLength(4);
+    expect(messages[0]).toContain("manifest_incomplete");
+    expect(messages[1]).toContain("residual_budget");
+    expect(messages[2]).toContain("plan_null");
+    expect(messages[3]).toContain("invalid_range");
+  });
+
+  it("logs exact gate names for securityAggregatesFromRollup fallbacks", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const t0 = Date.UTC(2027, 0, 21, 0, 0, 0);
+    const t1 = t0 + HOUR;
+    const baseSummary = (await decodeSecuritySummary(
+      summaryParquet([
+        { ts: t0 + 60_000, ip: "10.0.0.1", tls: "fp-1", cipher: "c1", hdr: 100, conn: 1, v6: true, ptype: "vpn", waf: null },
+      ]),
+    ))!;
+    const makeRollup = (summary = baseSummary): SecurityRollup => ({
+      files: [{ key: "processed/summary_bundle/request/hour_bundle=00.parquet", summary }],
+      dataFromMs: t0,
+      dataThroughMs: t1,
+    });
+    const reqBase = { start_time: new Date(t0).toISOString(), end_time: new Date(t1).toISOString() };
+
+    const tlsTruncated = {
+      ...baseSummary,
+      fields: new Map(baseSummary.fields),
+      totals: new Map(baseSummary.totals),
+    };
+    tlsTruncated.fields.set("tls_ciphers_sha", new Map([["fp-1", 1]]));
+    tlsTruncated.totals.set("tls_ciphers_sha", { count: 1, truncated: true });
+    expect(await securityAggregatesFromRollup(makeRollup(tlsTruncated), { ...reqBase, sections: ["fingerprint_coverage"] })).toBeNull();
+
+    const badConn = { ...baseSummary, fields: new Map(baseSummary.fields), groups: new Set(baseSummary.groups) };
+    badConn.groups.delete("bins/conn_reuse");
+    badConn.fields.set("conn_requests", new Map([["not-a-number", 1]]));
+    expect(await securityAggregatesFromRollup(makeRollup(badConn), { ...reqBase, sections: ["conn_reuse_dist"] })).toBeNull();
+
+    const badIpv6 = { ...baseSummary, totals: new Map(baseSummary.totals) };
+    badIpv6.totals.set("is_ipv6", { count: 1, truncated: true });
+    expect(await securityAggregatesFromRollup(makeRollup(badIpv6), { ...reqBase, sections: ["ipv6_adoption"] })).toBeNull();
+
+    expect(await securityAggregatesFromRollup(makeRollup(), { ...reqBase, sections: ["verified_bots_ts"], bucket_seconds: 120 })).toBeNull();
+    expect(await securityAggregatesFromRollup(makeRollup(), { ...reqBase, sections: ["bot_efficiency"] })).toBeNull();
+    expect(await securityAggregatesFromRollup(makeRollup(), { ...reqBase, sections: ["proxies"] })).toBeNull();
+
+    const customProxy = { ...baseSummary, totals: new Map(baseSummary.totals) };
+    customProxy.totals.set("proxy_type", { count: 1, truncated: false });
+    expect(await securityAggregatesFromRollup(makeRollup(customProxy), { ...reqBase, sections: ["proxy_dist"] })).toBeNull();
+
+    const customClientIp = { ...baseSummary, totals: new Map(baseSummary.totals) };
+    customClientIp.totals.set("client_ip", { count: 1, truncated: false });
+    expect(await securityAggregatesFromRollup(makeRollup(customClientIp), { ...reqBase, sections: ["top_ips_header"] })).toBeNull();
+
+    const missingRefStem = { ...baseSummary, groups: new Set([...baseSummary.groups, "bot_ua/ua"]), totals: new Map(baseSummary.totals) };
+    missingRefStem.totals.delete("_ref_stem");
+    expect(await securityAggregatesFromRollup(makeRollup(missingRefStem), { ...reqBase, sections: ["bot_efficiency"] })).toBeNull();
+
+    const messages = warn.mock.calls.map(([msg]) => String(msg));
+    expect(messages.some((m) => m.includes("(tls_populated)"))).toBe(true);
+    expect(messages.some((m) => m.includes("(conn_reuse)"))).toBe(true);
+    expect(messages.some((m) => m.includes("(ipv6)"))).toBe(true);
+    expect(messages.some((m) => m.includes("(verified_bots)"))).toBe(true);
+    expect(messages.some((m) => m.includes("(bot_ua)"))).toBe(true);
+    expect(messages.some((m) => m.includes("(proxy_sample:missing_group)"))).toBe(true);
+    expect(messages.some((m) => m.includes("(custom_field:proxy_type)"))).toBe(true);
+    expect(messages.some((m) => m.includes("(custom_field:client_ip)"))).toBe(true);
+    expect(messages.some((m) => m.includes("(ref_stem)"))).toBe(true);
+  });
+});

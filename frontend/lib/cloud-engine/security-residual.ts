@@ -108,7 +108,7 @@ export function clearSecurityResidualCache(): void {
 }
 
 /** Maximum total listed bytes of unsummarized raw files rolled up on the client for /security. */
-export const SECURITY_RESIDUAL_MAX_BYTES = 32 * 1024 * 1024;
+export const SECURITY_RESIDUAL_MAX_BYTES = 64 * 1024 * 1024;
 
 const CUSTOM_FALLBACK_COLUMNS = [
   "client_ip",
