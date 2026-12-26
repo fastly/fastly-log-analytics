@@ -6210,3 +6210,125 @@ def test_deferred_request_native_phase_b_derived_failure_pins_and_retry_reuses_v
     # Visible facts must be reused without a second RowBinary insert.
     assert len(inserted_chunks) == 1
     assert agg_attempts > 1
+
+
+@pytest.mark.no_postgres
+def test_deferred_request_native_fallback_preserves_rollup_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from backend.core.clickhouse.constants import (
+        ASSETS_DIMS_TABLE,
+        ASSETS_HOTSPOTS_TABLE,
+        CMCD_DIMS_TABLE,
+        CMCD_SESSION_MINUTE_TABLE,
+        CMCD_SUMMARY_TABLE,
+        VALUE_SUMMARY_TABLE,
+    )
+    from backend.high_scale import _native
+    from backend.high_scale.archive.clickhouse_batch import ClickHouseBatchAdapter
+    from backend.high_scale.ingest_controller import batch_coordinator as bc_mod
+    from backend.high_scale.ingest_controller.service import AggregateBatchAdapter
+
+    if not _native.native_available() or _native.native_abi_version() < 8:
+        pytest.skip("libhs_fast ABI v8 not built")
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "false")
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_WRITE", "1")
+    monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_WRITE", "1")
+    monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_WRITE", "1")
+    monkeypatch.setenv("CLICKHOUSE_INSERT_FORMAT", "auto")
+
+    inserted_chunks: list[tuple[bytes, int]] = []
+    pub_rows: list[tuple[object, ...]] = []
+    rb_tables: list[str] = []
+    http_client = _make_direct_cf_http_client(inserted_chunks=inserted_chunks, pub_rows=pub_rows)
+    base_insert_rb = http_client.insert_rowbinary.side_effect
+
+    def _recording_insert_rb(table: str, cols: list[str], data: bytes, n: int, **kw: object) -> int:
+        rb_tables.append(table)
+        return base_insert_rb(table, cols, data, n, **kw)
+
+    http_client.insert_rowbinary.side_effect = _recording_insert_rb
+
+    control = _LeaseFencedFakeControl()
+    manifests = InMemoryBatchManifestStore()
+    controller = HighScaleIngestController(
+        control_plane=control,  # type: ignore[arg-type]
+        archive=ArchivePublication(InMemoryObjectStore()),
+        serving=ClickHousePublication(manifests, ClickHouseBatchAdapter(http_client)),
+        aggregates=ClickHousePublication(manifests, AggregateBatchAdapter(http_client)),
+        worker_id="worker-a",
+        defer_archive_flush=True,
+        snapshot_cache_max_bytes=1024 * 1024,
+    )
+
+    wire = {
+        "timestamp": "2026-12-20T19:17:30Z",
+        "ts_ms": 1797794250000,
+        "url": "/assets/app.js",
+        "country": "US",
+        "region": "CA",
+        "asn": 13335,
+        "status": 200,
+        "cache": "HIT",
+        "ttfb": 0.02,
+        "elapsed": 12000.0,
+        "resp_bytes": 4096,
+        "content_type": "application/javascript",
+        "proto": "HTTP/2",
+        "is_ssl": True,
+        "is_ipv6": False,
+        "cmcd": {"sid": "s-1", "cid": "c-1", "br": "1200", "ot": "v", "bl": "5000", "mtp": "3000"},
+        "cmcd_version": 1,
+    }
+    payload = (json.dumps(wire) + "\n").encode("utf-8")
+    desc = SourceObjectDescriptor("raw/request/rollup-fallback.log", "sha256:rfb", len(payload), "v1")
+    token = control.seed_claim(desc.object_key, generation=1)
+
+    calls: list[dict[str, object]] = []
+    real_finalize = bc_mod.finalize_request_batch
+
+    def _fail_omit_json_once(*args: object, **kwargs: object) -> object:
+        calls.append(dict(kwargs))
+        if kwargs.get("omit_projections_json"):
+            return None
+        return real_finalize(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bc_mod, "finalize_request_batch", _fail_omit_json_once)
+    res = controller.ingest_batch(
+        service_id="svc-1",
+        domain="request",
+        sources_payloads=[(desc, payload)],
+        claim_tokens=(token,),
+    )
+
+    assert res.derived_publication_complete is True
+    assert len(calls) == 2
+    assert calls[0].get("omit_projections_json") is True
+    assert calls[0].get("emit_assets_rollup") is True
+    assert calls[0].get("emit_value_rollup") is True
+    assert calls[0].get("emit_cmcd_rollup") is True
+    assert calls[0].get("derived_batch_uuids")
+    assert calls[1].get("omit_projections_json") is False
+    assert calls[1].get("emit_assets_rollup") is True
+    assert calls[1].get("emit_value_rollup") is True
+    assert calls[1].get("emit_cmcd_rollup") is True
+    assert calls[1].get("derived_batch_uuids") == calls[0]["derived_batch_uuids"]
+
+    visible_domains = {str(row[2]) for row in pub_rows if row[8] == "visible"}
+    assert {
+        "assets_dims",
+        "assets_hotspots",
+        "value_summary",
+        "cmcd_summary",
+        "cmcd_dims",
+        "cmcd_session_minute",
+    } <= visible_domains
+    assert {
+        ASSETS_DIMS_TABLE,
+        ASSETS_HOTSPOTS_TABLE,
+        VALUE_SUMMARY_TABLE,
+        CMCD_SUMMARY_TABLE,
+        CMCD_DIMS_TABLE,
+        CMCD_SESSION_MINUTE_TABLE,
+    } <= set(rb_tables)

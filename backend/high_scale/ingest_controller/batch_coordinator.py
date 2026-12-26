@@ -1227,6 +1227,7 @@ class HighScaleIngestController:
                     "cmcd",
                 )
                 finalized = None
+                derived_batch_uuids: dict[str, str] | None = None
                 if can_use_derived_rb:
                     derived_batch_uuids = {
                         dom: publication_batch_uuid(
@@ -1252,17 +1253,46 @@ class HighScaleIngestController:
                         emit_cmcd_rollup=emit_cmcd_rollup,
                     )
                     used_derived_rb = finalized is not None
-                if finalized is None:
-                    finalized = finalize_request_batch(
-                        prepared,
-                        healthy_indices,
-                        batch_uuid,
-                        ngwaf_bots=ngwaf_bots,
-                        max_chunk_bytes=max_chunk_bytes,
-                        emit_v2=emit_v2,
-                        emit_projections=True,
-                        emit_assets_rollup=emit_assets,
+                elif emit_value or emit_cmcd_rollup:
+                    logger.warning(
+                        "high-scale value/cmcd rollup writes require ABI v8 derived RowBinary; skipping rollup emit",
+                        extra={
+                            "service_id": service_id,
+                            "domain": domain,
+                            "emit_value_rollup": emit_value,
+                            "emit_cmcd_rollup": emit_cmcd_rollup,
+                            "native_abi_version": native_abi_version(),
+                        },
                     )
+                if finalized is None:
+                    # Value/CMCD rollups have no JSON projection path and require derived_batch_uuids.
+                    if derived_batch_uuids is not None and (emit_value or emit_cmcd_rollup):
+                        finalized = finalize_request_batch(
+                            prepared,
+                            healthy_indices,
+                            batch_uuid,
+                            ngwaf_bots=ngwaf_bots,
+                            max_chunk_bytes=max_chunk_bytes,
+                            emit_v2=emit_v2,
+                            emit_projections=True,
+                            emit_assets_rollup=emit_assets,
+                            derived_batch_uuids=derived_batch_uuids,
+                            omit_projections_json=False,
+                            emit_value_rollup=emit_value,
+                            emit_cmcd_rollup=emit_cmcd_rollup,
+                        )
+                        used_derived_rb = finalized is not None
+                    else:
+                        finalized = finalize_request_batch(
+                            prepared,
+                            healthy_indices,
+                            batch_uuid,
+                            ngwaf_bots=ngwaf_bots,
+                            max_chunk_bytes=max_chunk_bytes,
+                            emit_v2=emit_v2,
+                            emit_projections=True,
+                            emit_assets_rollup=emit_assets,
+                        )
                 if (
                     finalized is None
                     or finalized.min_ts is None
@@ -1271,6 +1301,17 @@ class HighScaleIngestController:
                     or finalized.row_count != total_accepted
                     or (emit_v2 and sum(n for _, n in finalized.rb_zstd_chunks_v2) != total_accepted)
                 ):
+                    if emit_value or emit_cmcd_rollup:
+                        logger.warning(
+                            "high-scale native finalize failed with value/cmcd rollup writes enabled; "
+                            "falling back to Python without those rollups",
+                            extra={
+                                "service_id": service_id,
+                                "domain": domain,
+                                "emit_value_rollup": emit_value,
+                                "emit_cmcd_rollup": emit_cmcd_rollup,
+                            },
+                        )
                     return None
 
         current_owner = (
