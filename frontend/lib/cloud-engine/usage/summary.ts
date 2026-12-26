@@ -1761,6 +1761,7 @@ export type UsageLogReader = (
     rangeProject?: boolean;
     dedupe?: boolean;
     sort?: boolean;
+    slim?: boolean;
   },
 ) => Promise<{
   rows: Record<string, unknown>[];
@@ -1969,6 +1970,7 @@ export async function fetchUsageInput(
               columns: CRON_RUN_USAGE_COLUMNS,
               rangeProject: true,
               sort: false,
+              slim: true,
             }),
     ),
   ]);
@@ -2099,7 +2101,7 @@ export async function fetchUsageKindWithCoverage<K extends UsageKind>(
         : kind === "api_telemetry"
           ? { columns: API_TELEMETRY_COLUMNS, sort: false }
           : kind === "cron_runs"
-            ? { columns: CRON_RUN_USAGE_COLUMNS, sort: false }
+            ? { columns: CRON_RUN_USAGE_COLUMNS, sort: false, slim: true }
             : {}),
     },
   );
