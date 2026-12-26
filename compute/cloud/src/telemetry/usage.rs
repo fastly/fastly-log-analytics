@@ -866,64 +866,72 @@ fn discover_attached_scorer(
     service_id: &str,
     mut fetch: impl FnMut(&str, &str) -> Result<Value, String>,
 ) -> Result<String, String> {
-    let unavailable = || String::from("attached_scorer_discovery_unavailable");
+    let api_error = || String::from("scorer_discovery_api_error");
     let sid = crate::admin::transport::encode(service_id);
-    let monitored = fetch(&format!("/service/{sid}/details"), "").map_err(|_| unavailable())?;
-    let customer = monitored["customer_id"].as_str().ok_or_else(unavailable)?;
+    let monitored = fetch(&format!("/service/{sid}/details"), "").map_err(|_| api_error())?;
+    let customer = monitored["customer_id"].as_str().ok_or_else(api_error)?;
     let version = monitored["active_version"]["number"]
         .as_u64()
-        .ok_or_else(unavailable)?;
+        .ok_or_else(api_error)?;
     let base = format!("/service/{sid}/version/{version}");
-    let backends = fetch(&format!("{base}/backend"), "").map_err(|_| unavailable())?;
+    let backends = fetch(&format!("{base}/backend"), "").map_err(|_| api_error())?;
     let backend = backends
         .as_array()
-        .ok_or_else(unavailable)?
+        .ok_or_else(api_error)?
         .iter()
         .find(|b| b["name"].as_str() == Some("session_scorer"))
         .and_then(|b| b["address"].as_str())
         .filter(|s| !s.is_empty())
-        .ok_or_else(unavailable)?;
-    let vcl = fetch(&format!("{base}/generated_vcl"), "").map_err(|_| unavailable())?;
-    if !vcl["content"].as_str().is_some_and(|s| {
-        s.lines()
-            .any(|line| line.trim() == "set req.backend = F_session_scorer;")
-    }) {
-        return Err(unavailable());
+        .ok_or_else(|| String::from("scorer_backend_absent"))?;
+    let vcl = fetch(&format!("{base}/generated_vcl"), "").map_err(|_| api_error())?;
+    let vcl_content = vcl["content"].as_str().ok_or_else(api_error)?;
+    if !vcl_content
+        .lines()
+        .any(|line| line.trim() == "set req.backend = F_session_scorer;")
+    {
+        return Err(String::from("scorer_vcl_missing"));
     }
     let expected_name = format!("Session Scoring Service for {service_id}");
     let query = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("name", &expected_name)
         .finish();
-    let scorer = fetch("/service/search", &query).map_err(|_| unavailable())?;
-    if scorer["name"].as_str() != Some(&expected_name)
-        || scorer["customer_id"].as_str() != Some(customer)
-    {
-        return Err(unavailable());
+    let scorer = fetch("/service/search", &query).map_err(|err| {
+        if err == "scorer_service_not_found" {
+            err
+        } else {
+            api_error()
+        }
+    })?;
+    if scorer["name"].as_str() != Some(&expected_name) {
+        return Err(String::from("scorer_service_not_found"));
+    }
+    if scorer["customer_id"].as_str() != Some(customer) {
+        return Err(String::from("scorer_customer_mismatch"));
     }
     let scorer_id = scorer["id"]
         .as_str()
         .filter(|s| !s.is_empty() && *s != service_id)
-        .ok_or_else(unavailable)?;
+        .ok_or_else(|| String::from("scorer_service_not_found"))?;
     let encoded = crate::admin::transport::encode(scorer_id);
-    let details = fetch(&format!("/service/{encoded}/details"), "").map_err(|_| unavailable())?;
+    let details = fetch(&format!("/service/{encoded}/details"), "").map_err(|_| api_error())?;
     if details["customer_id"].as_str() != Some(customer) {
-        return Err(unavailable());
+        return Err(String::from("scorer_customer_mismatch"));
     }
     let scorer_version = details["active_version"]["number"]
         .as_u64()
-        .ok_or_else(unavailable)?;
+        .ok_or_else(api_error)?;
     let domains = fetch(
         &format!("/service/{encoded}/version/{scorer_version}/domain"),
         "",
     )
-    .map_err(|_| unavailable())?;
+    .map_err(|_| api_error())?;
     if !domains
         .as_array()
-        .ok_or_else(unavailable)?
+        .ok_or_else(api_error)?
         .iter()
         .any(|d| d["name"].as_str() == Some(backend))
     {
-        return Err(unavailable());
+        return Err(String::from("scorer_domain_mismatch"));
     }
     Ok(scorer_id.to_owned())
 }
@@ -958,6 +966,9 @@ pub(crate) fn scorer_billing_target(
                 timeout: crate::admin::transport::FASTLY_API_TIMEOUT,
             })?;
             if !(200..300).contains(&response.status) {
+                if path == "/service/search" && response.status == 404 {
+                    return Err("scorer_service_not_found".into());
+                }
                 return Err("scorer_discovery_api_error".into());
             }
             Ok(response.body)
@@ -1162,12 +1173,20 @@ pub(crate) fn assemble_compute_billing(
 
     let all_empty = queried_metrics_roles > 0 && empty_metrics_roles == queried_metrics_roles;
     let nothing_succeeded = services.is_empty() && secret_store.is_none() && !all_empty;
+    let status = if nothing_succeeded {
+        "unavailable"
+    } else if first_error.is_some() || (!all_empty && empty_metrics_roles > 0) {
+        "partial"
+    } else {
+        "ok"
+    };
     let by = if granularity == "daily" {
         "day"
     } else {
         "hour"
     };
     let mut billing = json!({
+        "status": status,
         "available": !nothing_succeeded,
         "from": from,
         "to": to,
@@ -1302,8 +1321,130 @@ mod billing_tests {
             })
         };
         assert_eq!(run("score.example", true).unwrap(), "scorer");
-        assert!(run("another.example", true).is_err());
-        assert!(run("score.example", false).is_err());
+        assert_eq!(
+            run("another.example", true),
+            Err("scorer_domain_mismatch".into())
+        );
+        assert_eq!(
+            run("score.example", false),
+            Err("scorer_vcl_missing".into())
+        );
+    }
+
+    #[test]
+    fn attached_scorer_reports_specific_discovery_error_codes() {
+        let missing_backend = super::discover_attached_scorer("customer-service", |path, _| {
+            Ok(match path {
+                "/service/customer-service/details" => json!({
+                    "customer_id": "customer", "active_version": {"number": 7}
+                }),
+                "/service/customer-service/version/7/backend" => {
+                    json!([{"name": "other_backend", "address": "other.example"}])
+                }
+                _ => panic!("unexpected API path {path}"),
+            })
+        });
+        assert_eq!(missing_backend, Err("scorer_backend_absent".into()));
+
+        let missing_vcl = super::discover_attached_scorer("customer-service", |path, _| {
+            Ok(match path {
+                "/service/customer-service/details" => json!({
+                    "customer_id": "customer", "active_version": {"number": 7}
+                }),
+                "/service/customer-service/version/7/backend" => {
+                    json!([{"name": "session_scorer", "address": "score.example"}])
+                }
+                "/service/customer-service/version/7/generated_vcl" => {
+                    json!({"content": "sub vcl_recv {}"})
+                }
+                _ => panic!("unexpected API path {path}"),
+            })
+        });
+        assert_eq!(missing_vcl, Err("scorer_vcl_missing".into()));
+
+        let search_not_found =
+            super::discover_attached_scorer("customer-service", |path, _| match path {
+                "/service/customer-service/details" => Ok(json!({
+                    "customer_id": "customer", "active_version": {"number": 7}
+                })),
+                "/service/customer-service/version/7/backend" => {
+                    Ok(json!([{"name": "session_scorer", "address": "score.example"}]))
+                }
+                "/service/customer-service/version/7/generated_vcl" => {
+                    Ok(json!({"content": "set req.backend = F_session_scorer;"}))
+                }
+                "/service/search" => Err("scorer_service_not_found".into()),
+                _ => panic!("unexpected API path {path}"),
+            });
+        assert_eq!(search_not_found, Err("scorer_service_not_found".into()));
+
+        let customer_mismatch = super::discover_attached_scorer("customer-service", |path, _| {
+            Ok(match path {
+                "/service/customer-service/details" => json!({
+                    "customer_id": "customer", "active_version": {"number": 7}
+                }),
+                "/service/customer-service/version/7/backend" => {
+                    json!([{"name": "session_scorer", "address": "score.example"}])
+                }
+                "/service/customer-service/version/7/generated_vcl" => {
+                    json!({"content": "set req.backend = F_session_scorer;"})
+                }
+                "/service/search" => json!({
+                    "id": "scorer",
+                    "name": "Session Scoring Service for customer-service",
+                    "customer_id": "other-customer"
+                }),
+                _ => panic!("unexpected API path {path}"),
+            })
+        });
+        assert_eq!(customer_mismatch, Err("scorer_customer_mismatch".into()));
+
+        let details_customer_mismatch =
+            super::discover_attached_scorer("customer-service", |path, _| {
+                Ok(match path {
+                    "/service/customer-service/details" => json!({
+                        "customer_id": "customer", "active_version": {"number": 7}
+                    }),
+                    "/service/customer-service/version/7/backend" => {
+                        json!([{"name": "session_scorer", "address": "score.example"}])
+                    }
+                    "/service/customer-service/version/7/generated_vcl" => {
+                        json!({"content": "set req.backend = F_session_scorer;"})
+                    }
+                    "/service/search" => json!({
+                        "id": "scorer",
+                        "name": "Session Scoring Service for customer-service",
+                        "customer_id": "customer"
+                    }),
+                    "/service/scorer/details" => json!({
+                        "customer_id": "other-customer", "active_version": {"number": 3}
+                    }),
+                    _ => panic!("unexpected API path {path}"),
+                })
+            });
+        assert_eq!(
+            details_customer_mismatch,
+            Err("scorer_customer_mismatch".into())
+        );
+
+        let wrong_name = super::discover_attached_scorer("customer-service", |path, _| {
+            Ok(match path {
+                "/service/customer-service/details" => json!({
+                    "customer_id": "customer", "active_version": {"number": 7}
+                }),
+                "/service/customer-service/version/7/backend" => {
+                    json!([{"name": "session_scorer", "address": "score.example"}])
+                }
+                "/service/customer-service/version/7/generated_vcl" => {
+                    json!({"content": "set req.backend = F_session_scorer;"})
+                }
+                "/service/search" => json!({
+                    "id": "scorer", "name": "Other Service", "customer_id": "customer"
+                }),
+                _ => panic!("unexpected API path {path}"),
+            })
+        });
+        assert_eq!(wrong_name, Err("scorer_service_not_found".into()));
     }
 
     #[test]
@@ -1313,7 +1454,7 @@ mod billing_tests {
                 "customer-service",
                 |_, _| Err("request_failed".into()),
             );
-        assert!(result.is_err());
+        assert_eq!(result, Err("scorer_discovery_api_error".into()));
     }
 
     #[test]
@@ -1829,6 +1970,7 @@ mod billing_tests {
             Err("secret_store_status_403".into()),
             Some((None, Err("attached_scorer_discovery_unavailable".into()))),
         );
+        assert_eq!(partial["status"], "partial");
         assert_eq!(partial["available"], true);
         assert_eq!(partial["by"], "day");
         assert_eq!(partial["services"].as_array().unwrap().len(), 1);
@@ -1877,6 +2019,7 @@ mod billing_tests {
             Ok(("store-1".into(), 1)),
             None,
         );
+        assert_eq!(empty["status"], "ok");
         assert_eq!(empty["available"], true);
         assert_eq!(empty["empty"], true);
         assert_eq!(empty["reason"], "platform_metrics_empty");
@@ -1890,5 +2033,84 @@ mod billing_tests {
             json!({"available": false, "empty": true, "reason": "platform_metrics_empty"})
         );
         assert_eq!(empty["roles"]["secrets"], json!({"available": true}));
+
+        let unavailable = assemble_compute_billing(
+            1_793_469_600,
+            1_793_470_500,
+            "hourly",
+            3_600,
+            vec![RoleBillingInput {
+                role: "app",
+                service_id: Some("app-id".into()),
+                result: Err("platform_metrics_status_503".into()),
+            }],
+            Err("secret_store_status_503".into()),
+            None,
+        );
+        assert_eq!(unavailable["status"], "unavailable");
+        assert_eq!(unavailable["available"], false);
+        assert_eq!(unavailable["reason"], "platform_metrics_status_503");
+
+        let ok = assemble_compute_billing(
+            1_793_469_600,
+            1_793_470_500,
+            "hourly",
+            3_600,
+            vec![
+                RoleBillingInput {
+                    role: "app",
+                    service_id: Some("app-id".into()),
+                    result: Ok(json!({"data": [{
+                        "timestamp": "2026-10-31T18:00:00Z",
+                        "compute_requests": 1,
+                        "compute_execution_time_ms": 1,
+                        "compute_request_time_billed_ms": 1,
+                        "bandwidth": 1,
+                        "kv_store_class_a_operations": 0,
+                        "kv_store_class_b_operations": 0,
+                    }]})),
+                },
+                RoleBillingInput {
+                    role: "front",
+                    service_id: None,
+                    result: Err("not_configured".into()),
+                },
+            ],
+            Ok(("store-1".into(), 1)),
+            None,
+        );
+        assert_eq!(ok["status"], "ok");
+        assert_eq!(ok["available"], true);
+
+        let mixed_empty = assemble_compute_billing(
+            1_793_469_600,
+            1_793_470_500,
+            "hourly",
+            3_600,
+            vec![
+                RoleBillingInput {
+                    role: "app",
+                    service_id: Some("app-id".into()),
+                    result: Ok(json!({"data": [{
+                        "timestamp": "2026-10-31T18:00:00Z",
+                        "compute_requests": 1,
+                        "compute_execution_time_ms": 1,
+                        "compute_request_time_billed_ms": 1,
+                        "bandwidth": 1,
+                        "kv_store_class_a_operations": 0,
+                        "kv_store_class_b_operations": 0,
+                    }]})),
+                },
+                RoleBillingInput {
+                    role: "worker",
+                    service_id: Some("worker-id".into()),
+                    result: Ok(json!({"data": []})),
+                },
+            ],
+            Ok(("store-1".into(), 1)),
+            None,
+        );
+        assert_eq!(mixed_empty["status"], "partial");
+        assert_eq!(mixed_empty["available"], true);
     }
 }

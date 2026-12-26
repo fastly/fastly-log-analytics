@@ -499,7 +499,9 @@ fn is_billing_partial(billing: &Value) -> bool {
 }
 
 fn apply_billing_cache_headers(response: Response, billing: &Value) -> Response {
-    if billing["available"].as_bool() == Some(false) {
+    if billing["available"].as_bool() == Some(false)
+        || billing["status"].as_str() == Some("unavailable")
+    {
         return response.header("cache-control", "private, no-store");
     }
     let max_age = if is_billing_partial(billing) { 30 } else { 120 };
@@ -560,6 +562,7 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
         }
         Err(error) if error == "platform_metrics_empty" => {
             let payload = json!({
+                "status": "ok",
                 "available": true,
                 "empty": true,
                 "reason": "platform_metrics_empty",
@@ -567,22 +570,27 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
                 "to": to,
                 "by": by,
                 "services": [],
+                "roles": {},
             });
             let mut outcome = done(payload.clone(), None);
             outcome.response = apply_billing_cache_headers(outcome.response, &payload);
             outcome
         }
-        Err(error) => done(
-            json!({
+        Err(error) => {
+            let payload = json!({
+                "status": "unavailable",
                 "available": false,
                 "reason": error,
                 "from": from,
                 "to": to,
                 "by": by,
                 "services": [],
-            }),
-            None,
-        ),
+                "roles": {},
+            });
+            let mut outcome = done(payload.clone(), None);
+            outcome.response = apply_billing_cache_headers(outcome.response, &payload);
+            outcome
+        }
     }
 }
 
@@ -773,14 +781,35 @@ fn logged_traffic(runtime: &impl Runtime) -> Outcome {
                 vcpu_start: 0,
             });
             let catalog_stats = (store.is_some() && service.data_reset.is_none())
-                .then(|| {
-                    runtime
-                        .admin_get(crate::ingest::WATERMARK_KEY)
-                        .ok()
-                        .flatten()
-                        .and_then(|rec| crate::ingest::catalog::head(&rec.value).ok())
-                        .filter(|head| head.version == crate::ingest::catalog::VERSION)
-                        .map(|head| head.statistics)
+                .then(|| match runtime.admin_get(crate::ingest::WATERMARK_KEY) {
+                    Ok(Some(rec)) => match crate::ingest::catalog::head(&rec.value) {
+                        Ok(head) if head.version == crate::ingest::catalog::VERSION => {
+                            Some(head.statistics)
+                        }
+                        Ok(head) => {
+                            runtime.admin_event(json!({
+                                "event": "logged_traffic.catalog_fallback",
+                                "reason": "catalog_version_mismatch",
+                                "version": head.version,
+                            }));
+                            None
+                        }
+                        Err(reason) => {
+                            runtime.admin_event(json!({
+                                "event": "logged_traffic.catalog_fallback",
+                                "reason": reason,
+                            }));
+                            None
+                        }
+                    },
+                    Ok(None) => None,
+                    Err(_) => {
+                        runtime.admin_event(json!({
+                            "event": "logged_traffic.catalog_fallback",
+                            "reason": "watermark_read_failed",
+                        }));
+                        None
+                    }
                 })
                 .flatten();
             let sample = sample_rate as f64 / 100.0;
@@ -6285,6 +6314,13 @@ mod tests {
         );
         assert!(!err_resp.response.headers.contains_key("surrogate-control"));
         assert!(!err_resp.response.headers.contains_key("surrogate-key"));
+        let err_body: Value = serde_json::from_slice(&err_resp.response.body).unwrap();
+        assert_eq!(err_body["status"], "unavailable");
+        assert_eq!(err_body["available"], false);
+        assert_eq!(err_body["reason"], "upstream_down");
+        assert_eq!(err_body["by"], "hour");
+        assert_eq!(err_body["services"], json!([]));
+        assert_eq!(err_body["roles"], json!({}));
         assert!(err_rt.cache.borrow().is_empty());
 
         let empty_rt = BillingRt {
@@ -6305,11 +6341,13 @@ mod tests {
             Some("max-age=30")
         );
         let empty_body: Value = serde_json::from_slice(&empty_resp.response.body).unwrap();
+        assert_eq!(empty_body["status"], "ok");
         assert_eq!(empty_body["available"], true);
         assert_eq!(empty_body["empty"], true);
         assert_eq!(empty_body["reason"], "platform_metrics_empty");
         assert_eq!(empty_body["by"], "hour");
         assert_eq!(empty_body["services"], json!([]));
+        assert_eq!(empty_body["roles"], json!({}));
 
         let role_partial_rt = BillingRt {
             base: TestRt::default(),
@@ -6361,6 +6399,7 @@ mod tests {
         let daily_err = compute_billing(&err_rt, &daily_query);
         assert_eq!(daily_err.response.status, 200);
         let daily_body: Value = serde_json::from_slice(&daily_err.response.body).unwrap();
+        assert_eq!(daily_body["status"], "unavailable");
         assert_eq!(daily_body["by"], "day");
 
         let too_long_query = format!(
