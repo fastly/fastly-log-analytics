@@ -278,7 +278,7 @@ async function cronHistory(
       scopeKey,
       fromMs,
       toMs,
-      read: queryOpsLogs("cron_runs", range, { signal: controller.signal, columns: CRON_RUN_LOGS_COLUMNS })
+      read: queryOpsLogs("cron_runs", range, { signal: controller.signal, columns: CRON_RUN_LOGS_COLUMNS, slim: true })
         .then((res) => {
           if (
             entryOpsEpoch === currentOpsCacheEpoch() &&

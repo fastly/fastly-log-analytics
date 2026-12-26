@@ -9,6 +9,7 @@ import {
 import { CARD_FIELDS } from "./summaries";
 import { isCatalogHeadBehindError, ManifestRequestError } from "../manifest-error";
 import { CloudBudgetError } from "./budget";
+import { FETCH_RETRY_DELAYS_MS, sleepWithAbort } from "../fetch-retry";
 
 export { ManifestRequestError } from "../manifest-error";
 
@@ -639,6 +640,54 @@ export async function fetchCatalogManifest(
     signal: AbortSignal,
   ) => Promise<Manifest>,
 ): Promise<Manifest> {
+  let remainingDelays: readonly number[] = FETCH_RETRY_DELAYS_MS;
+  for (;;) {
+    try {
+      return await fetchCatalogManifestAttempt(
+        fetchJson,
+        from,
+        to,
+        signal,
+        dataset,
+        view,
+        summaries,
+        loadSnapshot,
+        remainingDelays,
+      );
+    } catch (error) {
+      if (
+        !(error instanceof SharedCatalogHeadBehindError) ||
+        signal?.aborted ||
+        remainingDelays.length === 0
+      ) {
+        if (error instanceof SharedCatalogHeadBehindError) {
+          throw new ManifestRequestError(503, "catalog_head_behind");
+        }
+        throw error;
+      }
+      await sleepWithAbort(remainingDelays[0], signal);
+      remainingDelays = remainingDelays.slice(1);
+    }
+  }
+}
+
+class SharedCatalogHeadBehindError extends Error {}
+
+async function fetchCatalogManifestAttempt(
+  fetchJson: FetchJson,
+  from: string,
+  to: string,
+  signal: AbortSignal | undefined,
+  dataset: string | undefined,
+  view: ListView | undefined,
+  summaries: boolean | undefined,
+  loadSnapshot: (
+    budget: ManifestBudget,
+    fresh: boolean,
+    signal: AbortSignal,
+  ) => Promise<Manifest>,
+  retryDelays: readonly number[],
+): Promise<Manifest> {
   const callEpoch = epoch;
   const callIdentity = scope(fetchJson);
   if (pendingStoreInvalidation) {
@@ -707,7 +756,7 @@ export async function fetchCatalogManifest(
       manifest.catalogGeneration !== undefined &&
       manifest.catalogGeneration < required
     )
-      throw new ManifestRequestError(503, "catalog_head_behind");
+      throw new SharedCatalogHeadBehindError();
   };
   const now = Date.now();
   for (const candidate of [shareKey, withSummaries]) {
@@ -785,7 +834,12 @@ export async function fetchCatalogManifest(
         manifest = await join(shared, signal);
       } catch (error) {
         signal?.throwIfAborted();
-        if (isCatalogHeadBehindError(error)) throw error;
+        if (isCatalogHeadBehindError(error)) {
+          if (shared.readIdentity !== readIdentity) {
+            throw new SharedCatalogHeadBehindError();
+          }
+          throw error;
+        }
         // A failed summaries listing may still leave raw listing possible.
         if (!isAbort(error) && candidate === shareKey) throw error;
         continue;
@@ -817,7 +871,12 @@ export async function fetchCatalogManifest(
           manifest = shared.persisting ?? await join(shared, signal);
         } catch (error) {
           signal?.throwIfAborted();
-          if (isCatalogHeadBehindError(error)) throw error;
+          if (isCatalogHeadBehindError(error)) {
+            if (shared.readIdentity !== readIdentity) {
+              throw new SharedCatalogHeadBehindError();
+            }
+            throw error;
+          }
           if (!isAbort(error) && candidateKey === key) throw error;
           continue;
         }
@@ -913,6 +972,7 @@ export async function fetchCatalogManifest(
     view,
     summaries,
     loadSnapshot,
+    retryDelays,
   )
     .then((manifest) => {
       const reqNow = requirements.get(identity);
@@ -1002,6 +1062,7 @@ async function fetchCatalogManifestUncached(
     fresh: boolean,
     signal: AbortSignal,
   ) => Promise<Manifest>,
+  retryDelays: readonly number[],
 ): Promise<Manifest> {
   const { signal } = shared.controller;
   const isCurrent = () => shared.readIdentity === catalogReadIdentity(fetchJson);
@@ -1069,59 +1130,79 @@ async function fetchCatalogManifestUncached(
       MAX_DELTA_STRIP_MS
       ? base
       : undefined;
-  const budget: ManifestBudget = { bytes: 0, identities: new Set() };
+  let activeDeltaBase = deltaBase;
   let resynced = false;
-  let result: Manifest;
-  try {
-    result = deltaBase
-      ? await delta(
-          fetchJson,
-          deltaBase,
-          from,
-          to,
-          signal,
-          dataset,
-          view,
-          summaries,
-          budget,
-        )
-      : await loadSnapshot(budget, false, signal);
-  } catch (error) {
-    const isAbort =
-      signal?.aborted ||
-      (error instanceof DOMException && error.name === "AbortError") ||
-      (error instanceof Error && error.name === "AbortError");
-    if (
-      !deltaBase ||
-      isAbort ||
-      isCatalogHeadBehindError(error) ||
-      error instanceof CloudBudgetError
-    ) {
-      throw error;
-    }
-    if (isCurrent()) {
-      snapshots.delete(key);
-      persistedMeta.delete(key);
-      if (persisted) queueStoreInvalidation(key, () => deleteManifestSnapshot(key));
+  let result!: Manifest;
+  let generation: number | undefined;
+  for (let attempt = 0; ; attempt += 1) {
+    const budget: ManifestBudget = { bytes: 0, identities: new Set() };
+    try {
+      result = activeDeltaBase
+        ? await delta(
+            fetchJson,
+            activeDeltaBase,
+            from,
+            to,
+            signal,
+            dataset,
+            view,
+            summaries,
+            budget,
+          )
+        : await loadSnapshot(budget, resynced, signal);
+    } catch (error) {
+      const isAbort =
+        signal?.aborted ||
+        (error instanceof DOMException && error.name === "AbortError") ||
+        (error instanceof Error && error.name === "AbortError");
+      if (
+        !activeDeltaBase ||
+        isAbort ||
+        isCatalogHeadBehindError(error) ||
+        error instanceof CloudBudgetError
+      ) {
+        throw error;
+      }
+      if (isCurrent()) {
+        snapshots.delete(key);
+        persistedMeta.delete(key);
+        if (persisted) queueStoreInvalidation(key, () => deleteManifestSnapshot(key));
+      }
+      signal?.throwIfAborted();
+      activeDeltaBase = undefined;
+      resynced = true;
+      result = await loadSnapshot(budget, true, signal);
+      if (!result.complete || result.catalogGeneration === undefined)
+        throw new Error("Catalog resync snapshot is incomplete or unversioned");
     }
     signal?.throwIfAborted();
-    result = await loadSnapshot(budget, true, signal);
-    if (!result.complete || result.catalogGeneration === undefined)
-      throw new Error("Catalog resync snapshot is incomplete or unversioned");
-    resynced = true;
+    if (
+      startEpoch !== epoch ||
+      scope(fetchJson) !== identity ||
+      (incremental && reset !== (requirements.get(identity)?.reset ?? 0))
+    )
+      throw new Error("File manifest cache identity changed during discovery");
+    generation = result.catalogGeneration;
+    if (incremental && generation !== undefined && result.complete) {
+      const minimum = requirements.get(identity)?.generation;
+      if (minimum !== undefined && generation < minimum) {
+        if (attempt < retryDelays.length && !signal.aborted) {
+          await sleepWithAbort(retryDelays[attempt], signal);
+          signal.throwIfAborted();
+          if (
+            startEpoch !== epoch ||
+            scope(fetchJson) !== identity ||
+            reset !== (requirements.get(identity)?.reset ?? 0)
+          )
+            throw new Error("File manifest cache identity changed during discovery");
+          continue;
+        }
+        throw new ManifestRequestError(503, "catalog_head_behind");
+      }
+    }
+    break;
   }
-  signal?.throwIfAborted();
-  if (
-    startEpoch !== epoch ||
-    scope(fetchJson) !== identity ||
-    (incremental && reset !== (requirements.get(identity)?.reset ?? 0))
-  )
-    throw new Error("File manifest cache identity changed during discovery");
-  const generation = result.catalogGeneration;
   if (incremental && generation !== undefined && result.complete) {
-    const minimum = requirements.get(identity)?.generation;
-    if (minimum !== undefined && generation < minimum)
-      throw new ManifestRequestError(503, "catalog_head_behind");
     if (
       startEpoch !== epoch ||
       scope(fetchJson) !== identity ||
