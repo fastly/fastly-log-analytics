@@ -498,21 +498,27 @@ fn save_checked(runtime: &impl Runtime, checked: &BTreeMap<String, i64>) {
 
 fn open_day_min_sources(kind: LogKind) -> usize {
     match kind {
-        LogKind::FosUsage => FOS_USAGE_OPEN_DAY_MIN_SOURCES,
+        LogKind::FosUsage | LogKind::ApiTelemetry | LogKind::IngestFiles => {
+            FOS_USAGE_OPEN_DAY_MIN_SOURCES
+        }
         _ => CHUNK_SOURCES,
     }
 }
 
 fn open_day_min_bytes(kind: LogKind) -> u64 {
     match kind {
-        LogKind::FosUsage => FOS_USAGE_OPEN_DAY_MIN_BYTES,
+        LogKind::FosUsage | LogKind::ApiTelemetry | LogKind::IngestFiles => {
+            FOS_USAGE_OPEN_DAY_MIN_BYTES
+        }
         _ => MAX_CHUNK_BYTES,
     }
 }
 
 fn open_day_min_rows(kind: LogKind) -> u64 {
     match kind {
-        LogKind::FosUsage => FOS_USAGE_OPEN_DAY_MIN_ROWS,
+        LogKind::FosUsage | LogKind::ApiTelemetry | LogKind::IngestFiles => {
+            FOS_USAGE_OPEN_DAY_MIN_ROWS
+        }
         _ => MAX_CHUNK_ROWS,
     }
 }
@@ -1641,13 +1647,20 @@ pub(in crate::telemetry) mod tests {
 
     #[test]
     fn fos_usage_thresholds_and_caps_stay_per_kind() {
-        assert_eq!(open_day_min_sources(LogKind::FosUsage), 6);
-        assert_eq!(open_day_min_bytes(LogKind::FosUsage), 256 * 1024);
-        assert_eq!(open_day_min_rows(LogKind::FosUsage), 2_000);
-        assert_eq!(chunk_sources(LogKind::FosUsage), 24);
-        assert_eq!(max_chunk_rows(LogKind::FosUsage), 8_000);
+        let lower_open_day = [
+            LogKind::FosUsage,
+            LogKind::ApiTelemetry,
+            LogKind::IngestFiles,
+        ];
+        for kind in lower_open_day {
+            assert_eq!(open_day_min_sources(kind), 6, "{kind:?}");
+            assert_eq!(open_day_min_bytes(kind), 256 * 1024, "{kind:?}");
+            assert_eq!(open_day_min_rows(kind), 2_000, "{kind:?}");
+            assert_eq!(chunk_sources(kind), 24, "{kind:?}");
+            assert_eq!(max_chunk_rows(kind), 8_000, "{kind:?}");
+        }
         for kind in LogKind::ALL {
-            if kind == LogKind::FosUsage {
+            if lower_open_day.contains(&kind) {
                 continue;
             }
             assert_eq!(open_day_min_sources(kind), CHUNK_SOURCES, "{kind:?}");
@@ -1663,19 +1676,22 @@ pub(in crate::telemetry) mod tests {
         let mut five_old_five_young: Vec<Window> =
             (0..5).map(|i| window(old_min + i, 10, 10)).collect();
         five_old_five_young.extend((0..5).map(|i| window(young_min + i, 10, 10)));
-        assert!(below_open_day_threshold(
-            LogKind::FosUsage,
-            &five_old_five_young,
-            now
-        ));
+        for kind in lower_open_day {
+            assert!(
+                below_open_day_threshold(kind, &five_old_five_young, now),
+                "{kind:?}"
+            );
+        }
 
         let six_old: Vec<Window> = (0..6).map(|i| window(old_min + i, 10, 10)).collect();
-        assert!(!below_open_day_threshold(LogKind::FosUsage, &six_old, now));
-        for kind in [LogKind::CronRuns, LogKind::ApiTelemetry] {
+        for kind in lower_open_day {
+            assert!(!below_open_day_threshold(kind, &six_old, now), "{kind:?}");
+        }
+        for kind in [LogKind::CronRuns, LogKind::AdminAudit] {
             assert!(below_open_day_threshold(kind, &six_old, now), "{kind:?}");
         }
         let twenty_four_old: Vec<Window> = (0..24).map(|i| window(old_min + i, 10, 10)).collect();
-        for kind in [LogKind::CronRuns, LogKind::ApiTelemetry] {
+        for kind in [LogKind::CronRuns, LogKind::AdminAudit] {
             assert!(
                 !below_open_day_threshold(kind, &twenty_four_old, now),
                 "{kind:?}"
@@ -1690,25 +1706,24 @@ pub(in crate::telemetry) mod tests {
             window(old_min, 128 * 1024, 1),
             window(old_min + 1, 128 * 1024, 1),
         ];
-        assert!(below_open_day_threshold(
-            LogKind::FosUsage,
-            &below_bytes,
-            now
-        ));
-        assert!(!below_open_day_threshold(LogKind::FosUsage, &at_bytes, now));
-        for kind in [LogKind::CronRuns, LogKind::ApiTelemetry] {
+        for kind in lower_open_day {
+            assert!(
+                below_open_day_threshold(kind, &below_bytes, now),
+                "{kind:?}"
+            );
+            assert!(!below_open_day_threshold(kind, &at_bytes, now), "{kind:?}");
+        }
+        for kind in [LogKind::CronRuns, LogKind::AdminAudit] {
             assert!(below_open_day_threshold(kind, &at_bytes, now), "{kind:?}");
         }
 
         let below_rows = vec![window(old_min, 10, 999), window(old_min + 1, 10, 1_000)];
         let at_rows = vec![window(old_min, 10, 1_000), window(old_min + 1, 10, 1_000)];
-        assert!(below_open_day_threshold(
-            LogKind::FosUsage,
-            &below_rows,
-            now
-        ));
-        assert!(!below_open_day_threshold(LogKind::FosUsage, &at_rows, now));
-        for kind in [LogKind::CronRuns, LogKind::ApiTelemetry] {
+        for kind in lower_open_day {
+            assert!(below_open_day_threshold(kind, &below_rows, now), "{kind:?}");
+            assert!(!below_open_day_threshold(kind, &at_rows, now), "{kind:?}");
+        }
+        for kind in [LogKind::CronRuns, LogKind::AdminAudit] {
             assert!(below_open_day_threshold(kind, &at_rows, now), "{kind:?}");
         }
 
@@ -2163,16 +2178,16 @@ pub(in crate::telemetry) mod tests {
         }
 
         #[test]
-        fn open_day_skips_under_24_old_windows_and_young_windows() {
+        fn open_day_skips_under_6_old_windows_and_young_windows() {
             let day = 20_000i64;
             let now = (day * DAY_S + 8 * 3600) as u64;
             let rt = OpenDayRt::new(now);
             seed_state_checked_other_kinds(&rt, day, now);
             let base_min = (day * DAY_S) as u64 / 60;
-            for i in 0..23 {
+            for i in 0..5 {
                 put_api_window(&rt, day, base_min + i * 2, i as usize);
             }
-            // Add 5 young windows (< 5m old) so total >= 24, but old windows == 23 < 24.
+            // Add 5 young windows (< 5m old) so total >= 6, but old windows == 5 < 6.
             let recent_min = now / 60 - 2;
             for j in 0..5 {
                 put_api_window(&rt, day, recent_min, 100 + j);

@@ -731,6 +731,55 @@ impl DenseHist {
         }
     }
 
+    fn add_bucket_count(&mut self, s: i16, n: u64) {
+        if n == 0 {
+            return;
+        }
+        if (0..BUCKETS as i16).contains(&s) {
+            let c = &mut self.counts[s as usize];
+            let sum = u64::from(*c).saturating_add(n);
+            if let Ok(next) = u32::try_from(sum) {
+                *c = next;
+            } else {
+                *c = u32::MAX;
+                Self::add_overflow(&mut self.extra, s, sum - u64::from(u32::MAX));
+            }
+        } else {
+            Self::add_extra(&mut self.extra, s, n);
+        }
+    }
+
+    fn merge_hist(&mut self, other: &Hist) {
+        if other.is_empty() {
+            return;
+        }
+        self.under = self.under.saturating_add(other.under);
+        self.over = self.over.saturating_add(other.over);
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+        for b in &other.buckets {
+            self.add_bucket_count(b.slot(), b.count());
+        }
+    }
+
+    fn merge_dense(&mut self, other: &DenseHist) {
+        if other.is_empty() {
+            return;
+        }
+        self.under = self.under.saturating_add(other.under);
+        self.over = self.over.saturating_add(other.over);
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+        for (i, &c) in other.counts.iter().enumerate() {
+            if c != 0 {
+                self.add_bucket_count(i as i16, u64::from(c));
+            }
+        }
+        for b in &other.extra {
+            self.add_bucket_count(b.slot(), b.count());
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.under == 0
             && self.over == 0
@@ -850,6 +899,31 @@ impl AccumHist {
             }
             Self::SparseCapped(h) => h.add_slot(v, s),
             Self::Dense(d) => d.add_slot(v, s),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn merge(&mut self, other: &AccumHist) {
+        match (self, other) {
+            (Self::Dense(d), Self::Dense(o)) => d.merge_dense(o),
+            (Self::Dense(d), Self::Sparse { hist, .. } | Self::SparseCapped(hist)) => {
+                d.merge_hist(hist);
+            }
+            (
+                Self::Sparse { hist, .. } | Self::SparseCapped(hist),
+                Self::Sparse { hist: o, .. } | Self::SparseCapped(o),
+            ) => {
+                hist.merge(o);
+            }
+            (Self::Sparse { hist, .. } | Self::SparseCapped(hist), Self::Dense(o)) => {
+                if !o.is_empty() {
+                    let mut buckets = Vec::with_capacity(
+                        o.extra.len() + o.counts.iter().filter(|&&c| c != 0).count(),
+                    );
+                    o.for_each_bucket(|slot, total| buckets.push(Bucket::new(slot, total)));
+                    hist.merge_parts([o.under, o.over], [o.min, o.max], &buckets);
+                }
+            }
         }
     }
 

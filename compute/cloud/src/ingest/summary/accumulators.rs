@@ -251,22 +251,6 @@ pub(super) fn rank<T>(
     items.sort_unstable_by(order);
 }
 
-/// The `keep` most counted values, ties by rendered value ascending.
-/// Drains `map`, which keeps its capacity for the next field.
-pub(super) fn top<'a, T>(
-    map: &mut FastMap<Key<'a>, T>,
-    count: impl Fn(&T) -> i64,
-    keep: usize,
-) -> Vec<(Cow<'a, str>, T)> {
-    let mut ranked: Vec<_> = map.drain().map(|(k, v)| (k.render(), v)).collect();
-    rank(
-        &mut ranked,
-        |a, b| count(&b.1).cmp(&count(&a.1)).then_with(|| a.0.cmp(&b.0)),
-        keep,
-    );
-    ranked
-}
-
 /// One column resolved and downcast once per batch outside the row loop. All-null columns resolve
 /// to `None` so callers skip scanning the batch entirely.
 #[derive(Clone, Copy)]
@@ -942,6 +926,11 @@ impl BudgetedHist {
                 b.set(left);
             });
         }
+    }
+
+    #[inline]
+    pub(super) fn merge(&mut self, other: &BudgetedHist) {
+        self.0.merge(&other.0);
     }
 
     #[inline]
