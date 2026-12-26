@@ -671,6 +671,8 @@ def _execute_request_aggregate_rollup(
     group_by: str = "",
     order_by: str = "",
     comment: str = "",
+    edge_inner_select: str | None = None,
+    direct_inner_select: str | None = None,
 ) -> list[dict[str, Any]] | None:
     if start is None or end is None:
         return None
@@ -692,6 +694,8 @@ def _execute_request_aggregate_rollup(
     prefix = f"/* {comment} */ " if comment else ""
     grouping = f" GROUP BY {group_by}" if group_by else ""
     ordering = f" ORDER BY {order_by}" if order_by else ""
+    edge_sel = edge_inner_select if edge_inner_select is not None else inner_select
+    direct_sel = direct_inner_select if direct_inner_select is not None else inner_select
     try:
         agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
         raw_h_bounds = can_use_hourly_rollup(client, "request", start_utc, end_utc)
@@ -712,7 +716,7 @@ def _execute_request_aggregate_rollup(
             )
             if edge_clause is not None:
                 union_sql += (
-                    f" UNION ALL SELECT {inner_select} FROM {agg_table} "
+                    f" UNION ALL SELECT {edge_sel} FROM {agg_table} "
                     f"WHERE service_id={{service_id:String}} AND {where} "
                     f"AND {edge_clause} AND {agg_fence}{grouping}"
                 )
@@ -727,7 +731,7 @@ def _execute_request_aggregate_rollup(
                 },
             )
         sql = (
-            f"{prefix}SELECT {inner_select} FROM {agg_table} "
+            f"{prefix}SELECT {direct_sel} FROM {agg_table} "
             f"WHERE service_id={{service_id:String}} AND {where} "
             "AND bucket_start >= {start:DateTime64(3)} "
             "AND bucket_start < {end:DateTime64(3)} "
@@ -785,53 +789,123 @@ def _fetch_proto_rollup(
     return parsed, expected_total
 
 
-def _shield_edge_rollup_proves_no_shields(
+def _shield_edge_rollup_windows(
     client: Any,
     service_id: str,
     start: datetime | None,
     end: datetime | None,
-) -> bool:
+) -> tuple[bool, tuple[tuple[int, int], ...] | None]:
+    """Return ``(no_shields, active_windows)`` from ``dimension IN ('cache', 'edge')`` rollups.
+
+    A bucket is skipped only when ``cache_rows > 0``, ``edge_false_rows == 0``, and both
+    ``edge_true_rows`` and ``total_edge_rows`` equal ``cache_rows``. Partial, legacy, missing,
+    or unexpected-value buckets stay in ``active_windows``; coverage ``>= 50%`` returns ``None``.
+    """
     if start is None or end is None:
-        return False
+        return False, None
     from backend.high_scale.aggregate_query import _is_partial_minute_window
 
     if _is_partial_minute_window(start, end):
-        return False
+        return False, None
+    start_utc, end_utc = ensure_utc(start), ensure_utc(end)
+    if start_utc >= end_utc:
+        return False, None
     window_rows = _hs_window_rows_from_aggregates(client, service_id, start, end)
     if window_rows is None or window_rows <= 0:
-        return False
+        return False, None
     expected_total = int(window_rows)
+    counts_sql = (
+        "sumIf(request_count, dimension = 'cache') AS cache_rows, "
+        "sumIf(request_count, dimension = 'edge' AND value = 'true') AS edge_true_rows, "
+        "sumIf(request_count, dimension = 'edge' AND value = 'false') AS edge_false_rows, "
+        "sumIf(request_count, dimension = 'edge') AS total_edge_rows"
+    )
+    hourly_inner = f"toUInt32(toUnixTimestamp(bucket_start)) AS bucket_ts, toUInt16(3600) AS bucket_s, {counts_sql}"
+    minute_inner = f"toUInt32(toUnixTimestamp(bucket_start)) AS bucket_ts, toUInt16(60) AS bucket_s, {counts_sql}"
+    direct_inner = (
+        f"toUInt32(toUnixTimestamp(toStartOfHour(bucket_start))) AS bucket_ts, toUInt16(3600) AS bucket_s, {counts_sql}"
+        if (end_utc - start_utc).total_seconds() > 86400.0
+        else minute_inner
+    )
     rows = _execute_request_aggregate_rollup(
         client,
         service_id,
         start,
         end,
         outer_select=(
+            "bucket_ts, max(bucket_s) AS bucket_s, "
+            "sum(cache_rows) AS cache_rows, "
             "sum(edge_true_rows) AS edge_true_rows, "
             "sum(edge_false_rows) AS edge_false_rows, "
             "sum(total_edge_rows) AS total_edge_rows"
         ),
-        inner_select=(
-            "sumIf(request_count, value = 'true') AS edge_true_rows, "
-            "sumIf(request_count, value = 'false') AS edge_false_rows, "
-            "sum(request_count) AS total_edge_rows"
-        ),
-        where="dimension='edge'",
+        inner_select=hourly_inner,
+        edge_inner_select=minute_inner,
+        direct_inner_select=direct_inner,
+        where="dimension IN ('cache', 'edge')",
+        group_by="bucket_ts",
+        order_by="bucket_ts",
         comment="hs_network:shield_edge_rollup",
     )
     if not rows:
-        return False
-    row0 = rows[0]
-    edge_true = _strict_nonneg_int(row0.get("edge_true_rows"))
-    edge_false = _strict_nonneg_int(row0.get("edge_false_rows"))
-    edge_total = _strict_nonneg_int(row0.get("total_edge_rows"))
-    return (
-        edge_false == 0
-        and edge_true is not None
-        and edge_total is not None
-        and edge_true == expected_total
-        and edge_total == expected_total
-    )
+        return False, None
+    start_ts = _to_utc_epoch_s(start_utc)
+    end_ceil_ts = _to_utc_epoch_s(end_utc) + (1 if end_utc.microsecond else 0)
+    span_s = end_ceil_ts - start_ts
+    if span_s <= 0:
+        return False, None
+    total_cache = 0
+    total_edge_true = 0
+    total_edge_false = 0
+    total_edge = 0
+    raw_active: list[tuple[int, int]] = []
+    for row in rows:
+        bucket_ts = _strict_nonneg_int(row.get("bucket_ts"))
+        bucket_s = _strict_nonneg_int(row.get("bucket_s"))
+        cache_rows = _strict_nonneg_int(row.get("cache_rows"))
+        edge_true = _strict_nonneg_int(row.get("edge_true_rows"))
+        edge_false = _strict_nonneg_int(row.get("edge_false_rows"))
+        edge_total = _strict_nonneg_int(row.get("total_edge_rows"))
+        if (
+            bucket_ts is None
+            or bucket_ts <= 0
+            or bucket_s not in (60, 3600)
+            or cache_rows is None
+            or edge_true is None
+            or edge_false is None
+            or edge_total is None
+        ):
+            return False, None
+        total_cache += cache_rows
+        total_edge_true += edge_true
+        total_edge_false += edge_false
+        total_edge += edge_total
+        if cache_rows == 0 and edge_total == 0:
+            continue
+        if edge_false == 0 and cache_rows > 0 and edge_true == cache_rows and edge_total == cache_rows:
+            continue
+        lo = max(start_ts, bucket_ts)
+        hi = min(end_ceil_ts, bucket_ts + bucket_s)
+        if hi > lo:
+            raw_active.append((lo, hi))
+    if total_cache != expected_total:
+        return False, None
+    if total_edge_false == 0 and total_edge_true == expected_total and total_edge == expected_total and not raw_active:
+        return True, None
+    if not raw_active:
+        return False, None
+    raw_active.sort()
+    merged: list[tuple[int, int]] = []
+    for lo, hi in raw_active:
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    collapsed = _collapse_shield_windows(merged)
+    covered_s = sum(hi - lo for lo, hi in collapsed)
+    if covered_s <= 0 or covered_s * 2 >= span_s:
+        return False, None
+    return False, collapsed
 
 
 def _hs_estimated_window_rows(
@@ -1721,6 +1795,24 @@ def _collapse_shield_windows(windows: list[tuple[int, int]]) -> tuple[tuple[int,
     return tuple(merged)
 
 
+def _intersect_windows(left: list[tuple[int, int]], right: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    i = j = 0
+    while i < len(left) and j < len(right):
+        lo = max(left[i][0], right[j][0])
+        hi = min(left[i][1], right[j][1])
+        if hi > lo:
+            if out and lo <= out[-1][1]:
+                out[-1] = (out[-1][0], max(out[-1][1], hi))
+            else:
+                out.append((lo, hi))
+        if left[i][1] < right[j][1]:
+            i += 1
+        else:
+            j += 1
+    return out
+
+
 def _shielding_analysis(service: HighScaleService, start: datetime, end: datetime, filters: Any) -> ShieldingAnalysis:
     if _is_service_edge_only(service.service_id):
         return ShieldingAnalysis(
@@ -1790,20 +1882,23 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
         else:
             shield_active = _SHIELD_ACTIVE_CACHE.get(shield_cache_key) if use_shield_cache else None
             cached_win_rows = _cached_window_rows(service.client, service.service_id, start, end)
-            if (
-                not filter_sql
-                and shield_active is not True
-                and (sh_span_s > 604800 or (cached_win_rows is not None and cached_win_rows > 0))
-                and _shield_edge_rollup_proves_no_shields(service.client, service.service_id, start, end)
+            rollup_windows: tuple[tuple[int, int], ...] | None = None
+            if not filter_sql and (
+                sh_span_s > 604800
+                or (shield_active is not True and cached_win_rows is not None and cached_win_rows > 0)
             ):
-                if use_shield_cache and shield_win_key is not None:
-                    _SHIELD_ACTIVE_CACHE[shield_win_key] = False
-                return ShieldingAnalysis(
-                    **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=None, rows=[]
-                )
+                no_shields, rollup_windows = _shield_edge_rollup_windows(service.client, service.service_id, start, end)
+                if no_shields:
+                    if use_shield_cache and shield_win_key is not None:
+                        _SHIELD_ACTIVE_CACHE[shield_win_key] = False
+                    return ShieldingAnalysis(
+                        **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=None, rows=[]
+                    )
             probe_stride = 1
             probe_sample = ""
-            if (
+            if rollup_windows is not None:
+                probe_sample = _pk_range_or_clause(list(rollup_windows))
+            elif (
                 use_shield_cache
                 and sh_span_s > 604800
                 and not _hs_window_small_enough_for_exact(
@@ -1853,12 +1948,18 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                 )
             est_shield_rows = probed_n * probe_stride
             if probe_stride == 1 and probed_n < probe_limit:
-                shield_time_windows = raw_windows
+                if raw_windows is not None and rollup_windows is not None:
+                    tightened = _intersect_windows(list(raw_windows), list(rollup_windows))
+                    shield_time_windows = _collapse_shield_windows(tightened) if tightened else rollup_windows
+                else:
+                    shield_time_windows = raw_windows if raw_windows is not None else rollup_windows
                 # Keep the exact IN list capped at 500: with bloom_filter(0.01), >500 keys exceed 99% false-positive rate.
                 if isinstance(raw_prids, (list, tuple)) and 1 <= len(raw_prids) <= 500:
                     cleaned_prids = tuple(str(p) for p in raw_prids if p)
                     if len(cleaned_prids) == len(raw_prids):
                         shield_prids = cleaned_prids
+            elif rollup_windows is not None:
+                shield_time_windows = rollup_windows
             if use_shield_cache:
                 _SHIELD_ACTIVE_CACHE[shield_cache_key] = True
                 if shield_win_key is not None:
@@ -1892,30 +1993,78 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
         edge_hash = ""
         shield_hash = ""
         sh_count_scale: int | float = 1
+
+        def _apply_window_filters(windows: list[tuple[int, int]], *, min_ts: int, max_ts: int) -> tuple[str, str]:
+            s_filter = ""
+            e_filter = ""
+            if windows:
+                if windows != [(min_ts, max_ts)]:
+                    s_filter = _pk_range_or_clause(windows)
+                e_windows = _pad_and_merge_windows(
+                    windows,
+                    pad_s=_SHIELD_EDGE_PAD_SECONDS,
+                    min_ts=min_ts,
+                    max_ts=max_ts,
+                )
+                if e_windows and e_windows != [(min_ts, max_ts)]:
+                    e_filter = _pk_range_or_clause(e_windows)
+            return s_filter, e_filter
+
         if sh_join_stride > 1:
+            start_ts = _to_utc_epoch_s(start) if start is not None else 0
+            end_utc = ensure_utc(end) if end is not None else None
+            end_ts = _to_utc_epoch_s(end_utc) if end_utc is not None else 0
+            end_ceil_ts = end_ts + (1 if end_utc is not None and end_utc.microsecond else 0)
+            span_s = end_ts - start_ts
             shield_windows = (
                 _network_time_sample_windows(sh_join_stride, start=start, end=end)
                 if start is not None and end is not None
                 else []
             )
-            start_ts = _to_utc_epoch_s(start) if start is not None else 0
-            end_ts = _to_utc_epoch_s(end) if end is not None else 0
-            span_s = end_ts - start_ts
-            sampled_s = sum(hi - lo for lo, hi in shield_windows)
-            if shield_windows and span_s > 0 and sampled_s > 0 and span_s / sampled_s <= sh_join_stride * 2:
-                edge_windows = _pad_and_merge_windows(
-                    shield_windows, pad_s=_SHIELD_EDGE_PAD_SECONDS, min_ts=start_ts, max_ts=end_ts
+            if shield_time_windows is not None and start is not None and end is not None:
+                clamped_windows = _pad_and_merge_windows(
+                    list(shield_time_windows), pad_s=0, min_ts=start_ts, max_ts=end_ceil_ts
                 )
-                shield_time_filter = _pk_range_or_clause(shield_windows)
-                edge_time_filter = _pk_range_or_clause(edge_windows)
-                raw_scale = span_s / sampled_s
-                sh_count_scale = (
-                    int(round(raw_scale)) if abs(raw_scale - round(raw_scale)) < 1e-6 else round(raw_scale, 4)
-                )
+                active_s = sum(hi - lo for lo, hi in clamped_windows)
+                intersected = _intersect_windows(shield_windows, clamped_windows) if shield_windows else []
+                sampled_s = sum(hi - lo for lo, hi in intersected)
+                if (
+                    clamped_windows
+                    and active_s * sh_join_stride > (end_ceil_ts - start_ts) * 2
+                    and intersected
+                    and sampled_s > 0
+                    and active_s / sampled_s <= sh_join_stride * 2
+                ):
+                    shield_time_filter, edge_time_filter = _apply_window_filters(
+                        intersected, min_ts=start_ts, max_ts=end_ceil_ts
+                    )
+                    raw_scale = active_s / sampled_s
+                    sh_count_scale = (
+                        int(round(raw_scale)) if abs(raw_scale - round(raw_scale)) < 1e-6 else round(raw_scale, 4)
+                    )
+                else:
+                    shield_time_filter, edge_time_filter = _apply_window_filters(
+                        clamped_windows, min_ts=start_ts, max_ts=end_ceil_ts
+                    )
+                    edge_hash = f" AND cityHash64(custom_fields['rid']) % {sh_join_stride} = 0"
+                    shield_hash = f" AND cityHash64(custom_fields['prid']) % {sh_join_stride} = 0"
+                    sh_count_scale = sh_join_stride
             else:
-                edge_hash = f" AND cityHash64(custom_fields['rid']) % {sh_join_stride} = 0"
-                shield_hash = f" AND cityHash64(custom_fields['prid']) % {sh_join_stride} = 0"
-                sh_count_scale = sh_join_stride
+                sampled_s = sum(hi - lo for lo, hi in shield_windows)
+                if shield_windows and span_s > 0 and sampled_s > 0 and span_s / sampled_s <= sh_join_stride * 2:
+                    edge_windows = _pad_and_merge_windows(
+                        shield_windows, pad_s=_SHIELD_EDGE_PAD_SECONDS, min_ts=start_ts, max_ts=end_ts
+                    )
+                    shield_time_filter = _pk_range_or_clause(shield_windows)
+                    edge_time_filter = _pk_range_or_clause(edge_windows)
+                    raw_scale = span_s / sampled_s
+                    sh_count_scale = (
+                        int(round(raw_scale)) if abs(raw_scale - round(raw_scale)) < 1e-6 else round(raw_scale, 4)
+                    )
+                else:
+                    edge_hash = f" AND cityHash64(custom_fields['rid']) % {sh_join_stride} = 0"
+                    shield_hash = f" AND cityHash64(custom_fields['prid']) % {sh_join_stride} = 0"
+                    sh_count_scale = sh_join_stride
         elif shield_time_windows is not None and start is not None and end is not None:
             start_ts = _to_utc_epoch_s(start)
             end_utc = ensure_utc(end)
@@ -1923,17 +2072,9 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             clamped_windows = _pad_and_merge_windows(
                 list(shield_time_windows), pad_s=0, min_ts=start_ts, max_ts=end_ceil_ts
             )
-            if clamped_windows:
-                if clamped_windows != [(start_ts, end_ceil_ts)]:
-                    shield_time_filter = _pk_range_or_clause(clamped_windows)
-                edge_windows = _pad_and_merge_windows(
-                    clamped_windows,
-                    pad_s=_SHIELD_EDGE_PAD_SECONDS,
-                    min_ts=start_ts,
-                    max_ts=end_ceil_ts,
-                )
-                if edge_windows and edge_windows != [(start_ts, end_ceil_ts)]:
-                    edge_time_filter = _pk_range_or_clause(edge_windows)
+            shield_time_filter, edge_time_filter = _apply_window_filters(
+                clamped_windows, min_ts=start_ts, max_ts=end_ceil_ts
+            )
         edge_hop_ms = (
             "coalesce(toFloat64(e.edge_ottfb), e.edge_ttfb * 1000000.0)"
             if is_v2
