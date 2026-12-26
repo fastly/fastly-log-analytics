@@ -762,4 +762,26 @@ describe("DuckDB browser assets", () => {
     }
     await engine.reset();
   });
+
+  it("compiles wildcard globs with LIKE ESCAPE and preserves escaping, case sensitivity, and newlines", async () => {
+    const sql = compileFiltersToSql([{ field: "url", mode: "include", value: "/a*b%c_d\\e.f+g" }]);
+    expect(sql).toContain("LIKE '/a%b\\%c\\_d\\\\e.f+g' ESCAPE '\\'");
+    expect(sql).not.toContain("regexp_matches");
+
+    const engine = fixtureEngine(new DuckDBAnalyticalEngine());
+    try {
+      await engine.executeSql(
+        `INSERT INTO requests (scoped_key, ts_ms, url) VALUES
+          ('k1', 1, '/a1\n2b%c_d\\e.f+g'),
+          ('k2', 2, '/aXbXcYd\\e.f+g'),
+          ('k3', 3, '/A12B%c_d\\e.f+g')`,
+      );
+      const rows = await engine.executeSql<{ scoped_key: string }>(
+        `SELECT scoped_key FROM requests WHERE ${sql}`,
+      );
+      expect(rows.map((r) => r.scoped_key.split(":")[0])).toEqual(["k1"]);
+    } finally {
+      await engine.reset();
+    }
+  });
 });

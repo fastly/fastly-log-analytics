@@ -211,10 +211,6 @@ const quoteDuckIdent = (s: string): string => {
 };
 const sqlIdent = quoteDuckIdent;
 
-function escapeRegex(value: string): string {
-  return value.replace(/[.+?^${}()|[\]\\]/g, "\\$&");
-}
-
 /** SQL twin of `filterText`: DOUBLE 3600 renders as "3600", not "3600.0". */
 function filterTextSql(colSql: string, type: DuckDBColumnType): string {
   if (type !== "DOUBLE") return `CAST(${colSql} AS VARCHAR)`;
@@ -262,9 +258,12 @@ function compileTextExprMatcherSql(
     }
     return `${textExpr} = ${sqlString(pattern)}`;
   }
-  const regexSource =
-    "^" + pattern.split("*").map(escapeRegex).join(".*") + "$";
-  return `regexp_matches(${textExpr}, ${sqlString(regexSource)}, 's')`;
+  const likePattern = pattern
+    .replace(/\\/g, "\\\\")
+    .replace(/%/g, "\\%")
+    .replace(/_/g, "\\_")
+    .replace(/\*/g, "%");
+  return `${textExpr} LIKE ${sqlString(likePattern)} ESCAPE '\\'`;
 }
 
 function compileMatcherSql(
@@ -1099,7 +1098,8 @@ export class DuckDBAnalyticalEngine extends ParquetBindingStore {
         const relation = parquetRelation(
           group,
           [{ names: group.names, fromMs, toMs }],
-          [...aggregator.fields, ...filters.map((filter) => filter.field),
+          ["status", "cache", "resp_bytes", ...(options.edgeOnly ? ["edge"] : []),
+            ...aggregator.fields, ...filters.map((filter) => filter.field),
             ...(options.sourceCoverageFields ?? []), ...(options.captureSourceCoverageFields ?? []),
             ...(options.sourceCoverageFields?.length || options.captureSourceCoverageFields?.length
               ? ["_fla_source_fields_v1"] : [])],
@@ -1159,7 +1159,8 @@ export class DuckDBAnalyticalEngine extends ParquetBindingStore {
           const relation = parquetRelation(
             group,
             parts,
-            [...fields, ...filters.map((filter) => filter.field),
+            ["status", "cache", "resp_bytes", ...(options.edgeOnly ? ["edge"] : []),
+              ...fields, ...filters.map((filter) => filter.field),
               ...(options.sourceCoverageFields ?? []),
               ...(options.sourceCoverageFields?.length ? ["_fla_source_fields_v1"] : [])],
             customTypes,
@@ -1781,13 +1782,7 @@ function parquetRelation(
     : tsType.includes("CHAR")
       ? `epoch_ms(TRY_CAST("timestamp" AS TIMESTAMP))::BIGINT`
       : `CAST("timestamp" AS BIGINT)`;
-  const needed = new Set([
-    "status",
-    "cache",
-    "resp_bytes",
-    "edge",
-    ...fields.map((f) => GENERATED_VIRTUAL_CSV_COLUMNS[f] ?? f),
-  ]);
+  const needed = new Set(fields.map((f) => GENERATED_VIRTUAL_CSV_COLUMNS[f] ?? f));
   const columns = [...needed].flatMap((field) => {
     const type = field === "_fla_source_fields_v1" ? "VARCHAR" : FIELD_DUCKDB_TYPES[field] ?? customTypes.get(field);
     if (!type) return [];

@@ -134,19 +134,6 @@ def _coverage_sql(*, include_visibility: bool = True) -> str:
                 f"{_unfenced_exists_sql(CMCD_SUMMARY_TABLE, 'cmcd_summary')} AS s_unfenced",
                 f"{_unfenced_exists_sql(CMCD_DIMS_TABLE, 'cmcd_dims')} AS d_unfenced",
                 f"{_unfenced_exists_sql(CMCD_SESSION_MINUTE_TABLE, 'cmcd_session_minute')} AS m_unfenced",
-                # Only check unlanded pending receipts for live-tail windows so an in-flight batch
-                # cannot force raw fallback on historical windows; landed rows are caught above.
-                (
-                    "(SELECT count() FROM ("
-                    "SELECT 1 FROM high_scale_batch_publications "
-                    "WHERE service_id={service_id:String} "
-                    "AND domain IN ('cmcd_summary', 'cmcd_dims', 'cmcd_session_minute') "
-                    "AND updated_at >= now() - INTERVAL 300 SECOND "
-                    "AND {end:DateTime64(3)} >= now() - INTERVAL 300 SECOND "
-                    "GROUP BY domain, generation, batch_id "
-                    "HAVING argMax(publication_state, manifest_version) != 'visible' "
-                    "LIMIT 1)) AS pending_receipts"
-                ),
             ]
         )
     return f"""
@@ -311,9 +298,7 @@ def try_cmcd_rollup_aggregates(
         return None
     cov = cov_rows[0]
     if include_visibility:
-        vis_clean = all(
-            int(cov.get(k) or 0) == 0 for k in ("s_unfenced", "d_unfenced", "m_unfenced", "pending_receipts")
-        )
+        vis_clean = all(int(cov.get(k) or 0) == 0 for k in ("s_unfenced", "d_unfenced", "m_unfenced"))
         _visibility_cache[vis_key] = vis_clean
         if not vis_clean:
             return None

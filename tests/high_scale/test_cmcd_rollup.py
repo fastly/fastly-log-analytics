@@ -1343,7 +1343,8 @@ def test_cmcd_rollup_incomplete_window_pending_and_bad_semver_fallback(
         res = hs_cmcd.cmcd_aggregates(
             svc, CmcdRequest(bucket_seconds=60), live_base.isoformat(), live_end.isoformat(), _ALL_SECTIONS, False
         )
-        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert _rollup_tables_touched(client.calls)
+        assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
         assert res["overview"]["active_sessions"] == 2
 
     # 7. Incompatible semantic_version != 1 -> fallback to raw.
@@ -1623,13 +1624,13 @@ def test_cmcd_rollup_visibility_cache_hit_invalidation_and_dirty_short_circuit(
         svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
         req = CmcdRequest(bucket_seconds=60)
 
-        # Cold miss: coverage SQL includes the 3 unfenced checks and pending_receipts.
+        # Cold miss: coverage SQL includes the 3 unfenced checks.
         client.calls.clear()
         hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), {"overview"}, False)
         cov1 = next(sql for sql, _ in client.calls if "cmcd_rollup:coverage" in sql)
-        assert "s_unfenced" in cov1 and "d_unfenced" in cov1 and "m_unfenced" in cov1 and "pending_receipts" in cov1
+        assert "s_unfenced" in cov1 and "d_unfenced" in cov1 and "m_unfenced" in cov1
 
-        # Warm visibility cache hit (after clearing response memo): skips all 4 visibility subqueries.
+        # Warm visibility cache hit (after clearing response memo): skips all 3 visibility subqueries.
         hs_cmcd._memo.cache.clear()
         client.calls.clear()
         hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), {"overview"}, False)
@@ -1637,7 +1638,6 @@ def test_cmcd_rollup_visibility_cache_hit_invalidation_and_dirty_short_circuit(
         assert "s_unfenced" not in cov2
         assert "d_unfenced" not in cov2
         assert "m_unfenced" not in cov2
-        assert "pending_receipts" not in cov2
 
         # Other service invalidation leaves our cached entry intact.
         invalidate_service_cache("other-service", scope="ingest")

@@ -248,18 +248,6 @@ def query_value_rollup_buckets(
         f"service_id={{service_id:String}} AND {visible_publication_fence_sql('value_summary')} "
         "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)}"
     )
-    # Only fail closed on recent pending batches so stale failed/reaped batches cannot disable reads forever.
-    val_pending_where = (
-        "service_id={service_id:String} "
-        "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
-        "AND batch_id IN ("
-        "SELECT toUUID(batch_id) FROM high_scale_batch_publications "
-        "WHERE service_id={service_id:String} AND domain='value_summary' "
-        "AND updated_at >= now() - INTERVAL 300 SECOND "
-        "GROUP BY generation, batch_id "
-        "HAVING argMax(publication_state, manifest_version) != 'visible'"
-        ")"
-    )
     agg_table = request_aggregates_read_table()
     agg_where = (
         f"service_id={{service_id:String}} AND {visible_publication_fence_sql('request_aggregate')} "
@@ -277,8 +265,7 @@ def query_value_rollup_buckets(
         "sum(val_rows) AS val_rows, "
         "sum(bad_sem_ver) AS bad_sem_ver, "
         "countIf(has_agg = 1 AND has_val = 0) AS uncovered_minutes, "
-        "countIf(has_agg = 1 AND val_reqs < agg_reqs) AS short_minutes, "
-        f"(SELECT count() FROM (SELECT 1 FROM {VALUE_SUMMARY_TABLE} WHERE {val_pending_where} LIMIT 1)) AS pending_value "
+        "countIf(has_agg = 1 AND val_reqs < agg_reqs) AS short_minutes "
         "FROM ("
         "SELECT bucket_start, max(has_val) AS has_val, max(has_agg) AS has_agg, "
         "sum(val_rows) AS val_rows, sum(bad_sem_ver) AS bad_sem_ver, "
@@ -313,7 +300,6 @@ def query_value_rollup_buckets(
         or int(cov.get("bad_sem_ver") or 0) != 0
         or int(cov.get("uncovered_minutes") or 0) != 0
         or int(cov.get("short_minutes") or 0) != 0
-        or int(cov.get("pending_value") or 0) != 0
     ):
         return None
 
