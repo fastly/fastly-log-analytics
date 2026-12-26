@@ -381,7 +381,7 @@ class ClickHouseClient:
             trust_env=False,
         )
 
-    _STALE_BATCH_PROBE_CHUNK_SIZE = 1000
+    _STALE_BATCH_PROBE_CHUNK_SIZE = 10000
 
     def _filter_empty_stale_batches(self, service_id: str, domain: str, stale_versions: Mapping[str, int]) -> set[str]:
         valid_pairs: list[tuple[str, str]] = []
@@ -400,15 +400,18 @@ class ClickHouseClient:
             try:
                 non_empty: set[str] = set()
                 for start in range(0, len(valid_pairs), self._STALE_BATCH_PROBE_CHUNK_SIZE):
-                    quoted = ", ".join(
-                        f"toUUID('{norm}')"
-                        for _, norm in valid_pairs[start : start + self._STALE_BATCH_PROBE_CHUNK_SIZE]
+                    param_batch_ids = (
+                        "["
+                        + ",".join(
+                            f"'{norm}'" for _, norm in valid_pairs[start : start + self._STALE_BATCH_PROBE_CHUNK_SIZE]
+                        )
+                        + "]"
                     )
                     for tbl in tables:
                         prewhere = (
-                            f"PREWHERE dimension = 'status' AND batch_id IN ({quoted})"
+                            "PREWHERE dimension = 'status' AND batch_id IN {batch_ids:Array(UUID)}"
                             if tbl in {"request_aggregates", "request_aggregates_v2"}
-                            else f"PREWHERE batch_id IN ({quoted})"
+                            else "PREWHERE batch_id IN {batch_ids:Array(UUID)}"
                         )
                         rows = self._request(
                             "execute",
@@ -417,6 +420,7 @@ class ClickHouseClient:
                                     f"SELECT DISTINCT batch_id FROM `{tbl}` "
                                     f"{prewhere} WHERE service_id = {{service_id:String}}"
                                 ),
+                                "param_batch_ids": param_batch_ids,
                                 "param_service_id": _parameter(service_id),
                             },
                             settings=None,
