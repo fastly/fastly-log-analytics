@@ -11,11 +11,18 @@ from backend.core.clickhouse.constants import (
     CMCD_DIMS_TABLE,
     CMCD_SESSION_MINUTE_TABLE,
     CMCD_SUMMARY_TABLE,
+    request_aggregates_read_table,
 )
 from backend.core.request_telemetry import HighScaleSections
-from backend.high_scale._common import visible_rollup_publication_fence_sql
+from backend.high_scale._common import (
+    normalize_cache_bound,
+    visible_publication_fence_sql,
+    visible_rollup_publication_fence_sql,
+)
 from backend.models.analytics import CmcdRequest
+from backend.repositories.utils.response_cache import client_cache_token, register_service_cache_invalidator
 from backend.repositories.utils.response_shaping import CMCD_TS_DEFAULTS, enrich_asn_rows
+from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
 
 if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
@@ -38,6 +45,28 @@ PRES_MISSING_SID = 1 << 12
 
 _DIMS_REQUIRED_MASK = PRES_OT | PRES_SF | PRES_ST
 _APPROX_NOTE = "Throughput percentiles use approximate quantiles."
+_VISIBILITY_CACHE_TTL_S = 5.0
+_visibility_cache: BoundedTTLCache[tuple[Any, ...], bool] = BoundedTTLCache(
+    maxsize=256,
+    ttl_seconds=_VISIBILITY_CACHE_TTL_S,
+    name="cmcd_rollup_visibility",
+)
+CacheRegistry.register("high_scale.cmcd_rollup._visibility_cache", _visibility_cache)
+
+
+def _invalidate_visibility_cache(service_id: str) -> int:
+    if not service_id:
+        count = len(_visibility_cache)
+        _visibility_cache.clear()
+        return count
+    removed = 0
+    for key, _ in _visibility_cache.items():
+        if key and key[0] == service_id and _visibility_cache.delete(key):
+            removed += 1
+    return removed
+
+
+register_service_cache_invalidator(_invalidate_visibility_cache, on_ingest=True)
 
 
 def _hist_mids_sql(col: str) -> str:
@@ -68,43 +97,62 @@ def _unfenced_exists_sql(table: str, domain: str) -> str:
     )
 
 
-def _coverage_sql() -> str:
+def _coverage_sql(*, include_visibility: bool = True) -> str:
     sum_where = _rollup_where("cmcd_summary", sem_ver_filter=False)
     dim_where = _rollup_where("cmcd_dims", sem_ver_filter=False)
     sess_where = _rollup_where("cmcd_session_minute", sem_ver_filter=False)
+    agg_table = request_aggregates_read_table()
+    agg_where = (
+        f"service_id={{service_id:String}} AND {visible_publication_fence_sql('request_aggregate')} "
+        "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)}"
+    )
+    select_cols = [
+        "sum(m_events) AS events",
+        "groupBitOr(m_pres) AS presence_bits",
+        "countIf(has_sum = 0 AND (has_dim = 1 OR has_sess = 1)) AS orphan_minutes",
+        "countIf(has_agg = 1 AND has_sum = 0) AS uncovered_minutes",
+        "sum(m_bad_ver) AS bad_ver",
+        (
+            "countIf("
+            "has_sum = 1 "
+            "AND (bitAnd(m_pres, {dims_mask:UInt32}) != 0 OR m_ot_empty_br_sum > 0) "
+            "AND has_dim = 0"
+            ") AS missing_dim_minutes"
+        ),
+        (
+            "countIf("
+            "has_sum = 1 "
+            "AND m_events > 0 "
+            "AND bitAnd(m_pres, {missing_sid_bit:UInt32}) = 0 "
+            "AND has_sess = 0"
+            ") AS missing_session_minutes"
+        ),
+    ]
+    if include_visibility:
+        select_cols.extend(
+            [
+                f"{_unfenced_exists_sql(CMCD_SUMMARY_TABLE, 'cmcd_summary')} AS s_unfenced",
+                f"{_unfenced_exists_sql(CMCD_DIMS_TABLE, 'cmcd_dims')} AS d_unfenced",
+                f"{_unfenced_exists_sql(CMCD_SESSION_MINUTE_TABLE, 'cmcd_session_minute')} AS m_unfenced",
+                # Only check unlanded pending receipts for live-tail windows so an in-flight batch
+                # cannot force raw fallback on historical windows; landed rows are caught above.
+                (
+                    "(SELECT count() FROM ("
+                    "SELECT 1 FROM high_scale_batch_publications "
+                    "WHERE service_id={service_id:String} "
+                    "AND domain IN ('cmcd_summary', 'cmcd_dims', 'cmcd_session_minute') "
+                    "AND updated_at >= now() - INTERVAL 300 SECOND "
+                    "AND {end:DateTime64(3)} >= now() - INTERVAL 300 SECOND "
+                    "GROUP BY domain, generation, batch_id "
+                    "HAVING argMax(publication_state, manifest_version) != 'visible' "
+                    "LIMIT 1)) AS pending_receipts"
+                ),
+            ]
+        )
     return f"""
         /* cmcd_rollup:coverage */
         SELECT
-            sum(m_events) AS events,
-            groupBitOr(m_pres) AS presence_bits,
-            countIf(has_sum = 1 AND m_events > 0) AS summary_minutes,
-            countIf(has_sum = 0) AS orphan_minutes,
-            sum(m_bad_ver) AS bad_ver,
-            countIf(
-                has_sum = 1
-                AND (bitAnd(m_pres, {{dims_mask:UInt32}}) != 0 OR m_ot_empty_br_sum > 0)
-                AND has_dim = 0
-            ) AS missing_dim_minutes,
-            countIf(
-                has_sum = 1
-                AND m_events > 0
-                AND bitAnd(m_pres, {{missing_sid_bit:UInt32}}) = 0
-                AND has_sess = 0
-            ) AS missing_session_minutes,
-            {_unfenced_exists_sql(CMCD_SUMMARY_TABLE, "cmcd_summary")} AS s_unfenced,
-            {_unfenced_exists_sql(CMCD_DIMS_TABLE, "cmcd_dims")} AS d_unfenced,
-            {_unfenced_exists_sql(CMCD_SESSION_MINUTE_TABLE, "cmcd_session_minute")} AS m_unfenced,
-            (
-                SELECT count() FROM (
-                    SELECT 1 FROM high_scale_batch_publications
-                    WHERE service_id={{service_id:String}}
-                      AND domain IN ('cmcd_summary', 'cmcd_dims', 'cmcd_session_minute')
-                      AND updated_at >= now() - INTERVAL 300 SECOND
-                    GROUP BY domain, generation, batch_id
-                    HAVING argMax(publication_state, manifest_version) != 'visible'
-                    LIMIT 1
-                )
-            ) AS pending_receipts
+            {", ".join(select_cols)}
         FROM (
             SELECT
                 bucket_start,
@@ -114,6 +162,7 @@ def _coverage_sql() -> str:
                 max(has_sum) AS has_sum,
                 max(has_dim) AS has_dim,
                 max(has_sess) AS has_sess,
+                max(has_agg) AS has_agg,
                 sum(bad_ver) AS m_bad_ver
             FROM (
                 SELECT
@@ -124,6 +173,7 @@ def _coverage_sql() -> str:
                     toUInt8(1) AS has_sum,
                     toUInt8(0) AS has_dim,
                     toUInt8(0) AS has_sess,
+                    toUInt8(0) AS has_agg,
                     countIf(semantic_version != {{sem_ver:UInt8}}) AS bad_ver
                 FROM {CMCD_SUMMARY_TABLE}
                 WHERE {sum_where}
@@ -132,7 +182,7 @@ def _coverage_sql() -> str:
                 SELECT
                     bucket_start,
                     toUInt64(0), toUInt32(0), toFloat64(0),
-                    toUInt8(0), toUInt8(1), toUInt8(0),
+                    toUInt8(0), toUInt8(1), toUInt8(0), toUInt8(0),
                     countIf(semantic_version != {{sem_ver:UInt8}})
                 FROM {CMCD_DIMS_TABLE}
                 WHERE {dim_where}
@@ -141,10 +191,19 @@ def _coverage_sql() -> str:
                 SELECT
                     bucket_start,
                     toUInt64(0), toUInt32(0), toFloat64(0),
-                    toUInt8(0), toUInt8(0), toUInt8(1),
+                    toUInt8(0), toUInt8(0), toUInt8(1), toUInt8(0),
                     countIf(semantic_version != {{sem_ver:UInt8}})
                 FROM {CMCD_SESSION_MINUTE_TABLE}
                 WHERE {sess_where}
+                GROUP BY bucket_start
+                UNION ALL
+                SELECT
+                    bucket_start,
+                    toUInt64(0), toUInt32(0), toFloat64(0),
+                    toUInt8(0), toUInt8(0), toUInt8(0), toUInt8(1),
+                    toUInt64(0)
+                FROM {agg_table}
+                WHERE {agg_where} AND dimension = 'status'
                 GROUP BY bucket_start
             )
             GROUP BY bucket_start
@@ -184,14 +243,16 @@ def _scalar_float(val: Any) -> float | None:
     return parsed if math.isfinite(parsed) else None
 
 
-def _eligible_window(start: datetime, end: datetime, bucket_seconds: int) -> int | None:
+def _eligible_window(start: datetime, end: datetime, bucket_seconds: int) -> bool:
     if start >= end:
-        return None
+        return False
+    # Partial edge minutes fall back to raw because raw hashes sid with cityHash64 while
+    # cmcd_session_minute uses blake2b_64_be, so cross-minute session dedup cannot stitch safely.
     if start.second or start.microsecond or end.second or end.microsecond:
-        return None
+        return False
     if bucket_seconds < 60 or bucket_seconds % 60 != 0:
-        return None
-    return int((end - start).total_seconds()) // 60
+        return False
+    return True
 
 
 def try_cmcd_rollup_aggregates(
@@ -216,8 +277,7 @@ def try_cmcd_rollup_aggregates(
 ) -> dict[str, Any] | None:
     """Serve unfiltered, minute-aligned CMCD aggregates from rollups, or return ``None`` to fall back."""
     bucket_seconds = int(req.bucket_seconds)
-    expected_minutes = _eligible_window(start, end, bucket_seconds)
-    if expected_minutes is None or expected_minutes <= 0:
+    if not _eligible_window(start, end, bucket_seconds):
         return None
 
     execute = service.client.execute
@@ -231,30 +291,44 @@ def try_cmcd_rollup_aggregates(
         "dims_mask": _DIMS_REQUIRED_MASK,
         "missing_sid_bit": PRES_MISSING_SID,
     }
+    vis_key = (
+        service.service_id,
+        client_cache_token(service.client),
+        normalize_cache_bound(start),
+        normalize_cache_bound(end),
+    )
+    cached_vis = _visibility_cache.get(vis_key)
+    if cached_vis is False:
+        return None
+    include_visibility = cached_vis is None
     cov_rows = trace.run(
         "rollup_coverage",
-        lambda: execute(_coverage_sql(), params),
+        lambda: execute(_coverage_sql(include_visibility=include_visibility), params),
         source="projection",
         activity="overhead",
     )
     if not cov_rows:
         return None
     cov = cov_rows[0]
+    if include_visibility:
+        vis_clean = all(
+            int(cov.get(k) or 0) == 0 for k in ("s_unfenced", "d_unfenced", "m_unfenced", "pending_receipts")
+        )
+        _visibility_cache[vis_key] = vis_clean
+        if not vis_clean:
+            return None
     if any(
         int(cov.get(k) or 0) != 0
         for k in (
             "orphan_minutes",
+            "uncovered_minutes",
             "bad_ver",
             "missing_dim_minutes",
             "missing_session_minutes",
-            "s_unfenced",
-            "d_unfenced",
-            "m_unfenced",
-            "pending_receipts",
         )
     ):
         return None
-    if int(cov.get("events") or 0) <= 0 or int(cov.get("summary_minutes") or 0) != expected_minutes:
+    if int(cov.get("events") or 0) <= 0:
         return None
 
     pres = int(cov.get("presence_bits") or 0)
@@ -296,7 +370,10 @@ def try_cmcd_rollup_aggregates(
     req_ladder = wanted("bitrate_ladder")
     req_st = wanted("stream_type_dist")
 
-    # cmcd_session_minute skips empty-sid rows, so top_content cannot match raw when PRES_MISSING_SID is set.
+    # Raw cmcd.py top_content does not filter sid != '' — sid-less rows with cid != '' contribute
+    # to avg_bitrate, avg_buffer_length, and session_count ordering. cmcd_session_minute drops all
+    # sid='' rows at ingest (cmcd_rollup.rs), and v1 presence_bits ORs PRES_MISSING_SID and PRES_CID
+    # independently, so we must fall back to raw whenever both bits are set.
     if not sessions_known and req_content and has["cid"]:
         return None
 
@@ -505,10 +582,10 @@ def try_cmcd_rollup_aggregates(
         country_sql = (
             "/* cmcd_rollup:rebuffer_by_country */ SELECT country AS k, toUInt64(count()) AS session_count, "
             "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            "toNullable(sumIf(median_mtp * mtp_reqs, median_mtp IS NOT NULL) "
-            "/ nullIf(sumIf(mtp_reqs, median_mtp IS NOT NULL), 0)) AS median_mtp, "
-            "toNullable(sumIf(median_mtp_all * mtp_reqs_all, median_mtp_all IS NOT NULL) "
-            "/ nullIf(sumIf(mtp_reqs_all, median_mtp_all IS NOT NULL), 0)) AS median_mtp_all "
+            "toNullable(sumIf(median_mtp * mtp_reqs, mtp_reqs > 0 AND isFinite(median_mtp)) "
+            "/ nullIf(sumIf(mtp_reqs, mtp_reqs > 0 AND isFinite(median_mtp)), 0)) AS median_mtp, "
+            "toNullable(sumIf(median_mtp_all * mtp_reqs_all, mtp_reqs_all > 0 AND isFinite(median_mtp_all)) "
+            "/ nullIf(sumIf(mtp_reqs_all, mtp_reqs_all > 0 AND isFinite(median_mtp_all)), 0)) AS median_mtp_all "
             "FROM (SELECT country, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
             f"quantileTDigestWeightedArray(0.5)({mtp_v_mids}, mapValues(mtp_hist_v)) AS median_mtp, "
             "sum(arraySum(mapValues(mtp_hist_v))) AS mtp_reqs, "

@@ -24,11 +24,14 @@ from backend.core.clickhouse.constants import (
 )
 from backend.core.clickhouse.rowbinary import encode_rowbinary
 from backend.high_scale import cmcd as hs_cmcd
+from backend.high_scale import cmcd_rollup as hs_cmcd_rollup
 from backend.high_scale._native import finalize_request_batch, native_available, prepare_request_batch
 from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql, publication_batch_uuid
 from backend.high_scale.archive.manifests import build_batch_id_from_manifest_id, build_cmcd_projection_key
 from backend.high_scale.ingest_controller.service import _ORIGIN_COLUMNS
 from backend.models.analytics import CmcdAggregatesResponse, CmcdRequest
+from backend.repositories.utils.response_cache import invalidate_service_cache
+from backend.utils.bounded_cache import CacheRegistry
 from tests.high_scale._ch_test_helpers import ALL_FIELDS, make_ch_test_service
 
 pytestmark = pytest.mark.no_postgres
@@ -69,7 +72,12 @@ def _isolated_chdb() -> Iterator[tuple[Any, str]]:
         db.query(f"CREATE DATABASE {db_name}")
         db.query(f"USE {db_name}")
         try:
-            for filename in ("publication_schema.sql", "cmcd_schema.sql", "cmcd_rollup_schema.sql"):
+            for filename in (
+                "publication_schema.sql",
+                "request_schema.sql",
+                "cmcd_schema.sql",
+                "cmcd_rollup_schema.sql",
+            ):
                 ddl = prepare_schema_sql((SQL_ROOT / filename).read_text("utf-8"), replicated=False)
                 cleaned = "\n".join(line for line in ddl.splitlines() if not line.lstrip().startswith("--"))
                 for stmt in cleaned.split(";"):
@@ -472,6 +480,34 @@ def _insert_domain_rows(
     _insert_publication(db, service_id, dom, batch_uuid, state=pub_state, rows=len(rows))
 
 
+def _insert_request_agg_minutes(
+    db: Any,
+    service_id: str,
+    minutes: dict[datetime, int],
+    *,
+    batch_id: str | None = None,
+    row_state: str = "visible",
+    pub_state: str = "visible",
+) -> str:
+    bid = batch_id or str(uuid4())
+    if not minutes:
+        return bid
+    values: list[str] = []
+    for bkt, count in sorted(minutes.items()):
+        utc_bkt = bkt.astimezone(UTC).replace(second=0, microsecond=0)
+        values.append(
+            f"('{service_id}', toDateTime('{utc_bkt:%Y-%m-%d %H:%M:%S}', 'UTC'), "
+            f"'status', '200', {int(count)}, '{bid}', '{row_state}')"
+        )
+    db.query(
+        "INSERT INTO request_aggregates "
+        "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
+        + ", ".join(values)
+    )
+    _insert_publication(db, service_id, "request_aggregate", bid, state=pub_state, rows=len(minutes))
+    return bid
+
+
 def _ingest_batch(
     db: Any,
     tmp_path: Path,
@@ -480,9 +516,23 @@ def _ingest_batch(
     wires: list[dict[str, Any]],
     *,
     emit_domains: tuple[str, ...] = _CMCD_DOMAINS,
+    emit_request_agg: bool = True,
     pub_states: dict[str, str] | None = None,
     row_states: dict[str, str] | None = None,
 ) -> dict[str, str]:
+    if emit_request_agg and wires:
+        agg_minutes: dict[datetime, int] = {}
+        for wire in wires:
+            ts = datetime.fromisoformat(str(wire["timestamp"]).replace("Z", "+00:00")).astimezone(UTC)
+            bkt = ts.replace(second=0, microsecond=0)
+            agg_minutes[bkt] = agg_minutes.get(bkt, 0) + 1
+        _insert_request_agg_minutes(
+            db,
+            service_id,
+            agg_minutes,
+            row_state=(row_states or {}).get("request_aggregate", (row_states or {}).get("cmcd", "visible")),
+            pub_state=(pub_states or {}).get("request_aggregate", (pub_states or {}).get("cmcd", "visible")),
+        )
     uuids = _domain_uuids(service_id, manifest_id)
     if native_available():
         req_uuid = str(uuid4())
@@ -740,6 +790,7 @@ def _stub_and_clear(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda _sid, _asns: {13335: "Cloudflare", 20940: "Akamai", 7922: "Comcast", 12322: "Free"},
     )
     hs_cmcd._memo.cache.clear()
+    hs_cmcd_rollup._visibility_cache.clear()
 
 
 def _assert_close_or_eq(got: float | None, expected: float | None, rel_tol: float = 0.03) -> None:
@@ -1093,15 +1144,14 @@ def test_cmcd_rollup_filtered_and_non_aligned_fallback(monkeypatch: pytest.Monke
 
         # url filter -> request_facts (not rollup)
         client.calls.clear()
-        with pytest.raises(Exception):
-            hs_cmcd.cmcd_aggregates(
-                svc,
-                CmcdRequest(bucket_seconds=60, filters={"url": {"mode": "include", "values": ["/seg/1.ts"]}}),
-                base.isoformat(),
-                end.isoformat(),
-                {"overview"},
-                False,
-            )
+        hs_cmcd.cmcd_aggregates(
+            svc,
+            CmcdRequest(bucket_seconds=60, filters={"url": {"mode": "include", "values": ["/seg/1.ts"]}}),
+            base.isoformat(),
+            end.isoformat(),
+            {"overview"},
+            False,
+        )
         assert any("request_facts" in sql for sql, _ in client.calls)
         assert _rollup_tables_touched(client.calls) == set()
 
@@ -1247,16 +1297,51 @@ def test_cmcd_rollup_incomplete_window_pending_and_bad_semver_fallback(
         assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
         assert res["overview"]["active_sessions"] == 2
 
-    # 6. Recent pending receipt in high_scale_batch_publications (even without rollup rows) -> fallback.
+    # 6. Unlanded pending receipt in high_scale_batch_publications does NOT force raw fallback on a historical window,
+    #    but DOES force raw fallback on a live-tail window (end >= now() - 300s).
     with _isolated_chdb() as (db, _):
-        _ingest_batch(db, tmp_path, _SERVICE_ID, "inflight-m0", m0)
-        _ingest_batch(db, tmp_path, _SERVICE_ID, "inflight-m1", m1)
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "inflight-hist-m0", m0)
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "inflight-hist-m1", m1)
         _insert_publication(db, _SERVICE_ID, "cmcd_dims", str(uuid4()), state="pending", updated_at=datetime.now(UTC))
         client = _ChdbClient(db)
         svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
         hs_cmcd._memo.cache.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
         res = hs_cmcd.cmcd_aggregates(
             svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), _ALL_SECTIONS, False
+        )
+        assert _rollup_tables_touched(client.calls)
+        assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert res["overview"]["active_sessions"] == 2
+
+    live_end = datetime.now(UTC).replace(second=0, microsecond=0) + timedelta(minutes=1)
+    live_base = live_end - timedelta(minutes=2)
+    live_m0 = [
+        {
+            "timestamp": (live_base + timedelta(seconds=5)).isoformat(),
+            "country": "US",
+            "asn": 13335,
+            "cmcd": {"sid": "l1", "cid": "c1", "ot": "v", "br": "1500", "bl": "3000"},
+        }
+    ]
+    live_m1 = [
+        {
+            "timestamp": (live_base + timedelta(minutes=1, seconds=5)).isoformat(),
+            "country": "US",
+            "asn": 13335,
+            "cmcd": {"sid": "l2", "cid": "c2", "ot": "v", "br": "2500", "bl": "5000"},
+        }
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "inflight-live-m0", live_m0)
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "inflight-live-m1", live_m1)
+        _insert_publication(db, _SERVICE_ID, "cmcd_dims", str(uuid4()), state="pending", updated_at=datetime.now(UTC))
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        hs_cmcd._memo.cache.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), live_base.isoformat(), live_end.isoformat(), _ALL_SECTIONS, False
         )
         assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
         assert res["overview"]["active_sessions"] == 2
@@ -1360,3 +1445,259 @@ def test_cmcd_rollup_verifies_blake2b_sid_h_and_weighted_country_median(
             roll_res["rebuffer_by_country"][0]["median_throughput"],
             raw_res["rebuffer_by_country"][0]["median_throughput"],
         )
+
+
+def test_cmcd_rollup_country_median_ignores_empty_mtp_hist_nan(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    base = datetime(2026, 12, 25, 16, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=1)
+    wires_video = [
+        {
+            "timestamp": (base + timedelta(seconds=1)).isoformat(),
+            "country": "US",
+            "cmcd": {"sid": "v-with-mtp", "ot": "v", "mtp": "4000", "bl": "1000", "bs": "false"},
+        },
+        {
+            "timestamp": (base + timedelta(seconds=2)).isoformat(),
+            "country": "US",
+            "cmcd": {"sid": "v-no-mtp", "ot": "v", "bl": "1000", "bs": "true"},
+        },
+        {
+            "timestamp": (base + timedelta(seconds=3)).isoformat(),
+            "country": "US",
+            "cmcd": {"sid": "a-only", "ot": "a", "mtp": "9000", "bl": "1000", "bs": "false"},
+        },
+        {
+            "timestamp": (base + timedelta(seconds=4)).isoformat(),
+            "country": "FR",
+            "cmcd": {"sid": "fr-no-mtp", "ot": "v", "bl": "1000", "bs": "false"},
+        },
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m-nan-v", wires_video)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), {"rebuffer_by_country"}, False
+        )
+        country_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:rebuffer_by_country" in sql)
+        assert "mtp_reqs > 0 AND isFinite(median_mtp)" in country_sql
+        assert "mtp_reqs_all > 0 AND isFinite(median_mtp_all)" in country_sql
+        by_country = {r["country"]: r for r in res["rebuffer_by_country"]}
+        assert by_country["US"]["session_count"] == 3
+        _assert_close_or_eq(by_country["US"]["median_throughput"], 4000.0)
+        assert by_country["FR"]["median_throughput"] is None
+
+    wires_no_ot = [
+        {
+            "timestamp": (base + timedelta(seconds=1)).isoformat(),
+            "country": "US",
+            "cmcd": {"sid": "n1", "mtp": "6000", "bl": "1000"},
+        },
+        {
+            "timestamp": (base + timedelta(seconds=2)).isoformat(),
+            "country": "US",
+            "cmcd": {"sid": "n2", "bl": "1000"},
+        },
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m-nan-all", wires_no_ot)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        hs_cmcd._memo.cache.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), {"rebuffer_by_country"}, False
+        )
+        by_country = {r["country"]: r for r in res["rebuffer_by_country"]}
+        assert by_country["US"]["session_count"] == 2
+        _assert_close_or_eq(by_country["US"]["median_throughput"], 6000.0)
+
+
+def test_cmcd_rollup_sparse_idle_minute_and_uncovered_agg_minute(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    base = datetime(2026, 12, 25, 17, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=3)
+    m0 = [
+        {
+            "timestamp": (base + timedelta(seconds=5)).isoformat(),
+            "country": "US",
+            "cmcd": {"sid": "sp1", "cid": "c1", "ot": "v", "br": "1500", "bl": "3000", "bs": "false"},
+        }
+    ]
+    m2 = [
+        {
+            "timestamp": (base + timedelta(minutes=2, seconds=5)).isoformat(),
+            "country": "US",
+            "cmcd": {"sid": "sp2", "cid": "c1", "ot": "v", "br": "2500", "bl": "5000", "bs": "true"},
+        }
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "sp-m0", m0)
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "sp-m2", m2)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=60)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_res = hs_cmcd.cmcd_aggregates(
+            svc, req, base.isoformat(), end.isoformat(), {"overview", "sessions_ts"}, False
+        )
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        client.calls.clear()
+        roll_res = hs_cmcd.cmcd_aggregates(
+            svc, req, base.isoformat(), end.isoformat(), {"overview", "sessions_ts"}, False
+        )
+        assert _rollup_tables_touched(client.calls)
+        assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert roll_res["overview"] == raw_res["overview"]
+        assert roll_res["sessions_ts"] == raw_res["sessions_ts"]
+        assert len(roll_res["sessions_ts"]) == 3
+        assert roll_res["sessions_ts"][1]["concurrent_sessions"] == 0
+
+        # Once minute 1 has request_aggregates without cmcd_minute_summary, fail closed to raw.
+        _insert_request_agg_minutes(db, _SERVICE_ID, {base + timedelta(minutes=1): 5})
+        hs_cmcd._memo.cache.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
+        client.calls.clear()
+        fb_res = hs_cmcd.cmcd_aggregates(
+            svc, req, base.isoformat(), end.isoformat(), {"overview", "sessions_ts"}, False
+        )
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert fb_res["overview"] == raw_res["overview"]
+
+
+def test_cmcd_rollup_pres_missing_sid_with_cid_matches_raw_semantics(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    base = datetime(2026, 12, 25, 18, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=1)
+    # Raw cmcd.py does not filter sid != '' in top_content, so dropping the sid='' row would
+    # silently return avg_bitrate=1000.0 instead of 3000.0.
+    wires = [
+        {
+            "timestamp": (base + timedelta(seconds=5)).isoformat(),
+            "cmcd": {"sid": "s1", "cid": "c1", "br": "1000", "bl": "2000"},
+        },
+        {
+            "timestamp": (base + timedelta(seconds=10)).isoformat(),
+            "cmcd": {"cid": "c1", "br": "5000", "bl": "6000"},
+        },
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m-mixed-sid-cid", wires)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), {"top_content"}, False
+        )
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        assert res["top_content"] == [
+            {
+                "content_id": "c1",
+                "session_count": None,
+                "rebuffer_rate": None,
+                "avg_bitrate": 3000.0,
+                "avg_buffer_length": 4000.0,
+            }
+        ]
+
+
+def test_cmcd_rollup_visibility_cache_hit_invalidation_and_dirty_short_circuit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    base = datetime(2026, 12, 25, 19, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=1)
+    wires = [
+        {
+            "timestamp": (base + timedelta(seconds=5)).isoformat(),
+            "cmcd": {"sid": "vc1", "cid": "c1", "ot": "v", "br": "1500", "bl": "3000"},
+        }
+    ]
+    monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m-vis", wires)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=60)
+
+        # Cold miss: coverage SQL includes the 3 unfenced checks and pending_receipts.
+        client.calls.clear()
+        hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), {"overview"}, False)
+        cov1 = next(sql for sql, _ in client.calls if "cmcd_rollup:coverage" in sql)
+        assert "s_unfenced" in cov1 and "d_unfenced" in cov1 and "m_unfenced" in cov1 and "pending_receipts" in cov1
+
+        # Warm visibility cache hit (after clearing response memo): skips all 4 visibility subqueries.
+        hs_cmcd._memo.cache.clear()
+        client.calls.clear()
+        hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), {"overview"}, False)
+        cov2 = next(sql for sql, _ in client.calls if "cmcd_rollup:coverage" in sql)
+        assert "s_unfenced" not in cov2
+        assert "d_unfenced" not in cov2
+        assert "m_unfenced" not in cov2
+        assert "pending_receipts" not in cov2
+
+        # Other service invalidation leaves our cached entry intact.
+        invalidate_service_cache("other-service", scope="ingest")
+        hs_cmcd._memo.cache.clear()
+        client.calls.clear()
+        hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), {"overview"}, False)
+        cov3 = next(sql for sql, _ in client.calls if "cmcd_rollup:coverage" in sql)
+        assert "s_unfenced" not in cov3
+
+        # Ingest invalidation for this service forces visibility re-check.
+        invalidate_service_cache(_SERVICE_ID, scope="ingest")
+        hs_cmcd._memo.cache.clear()
+        client.calls.clear()
+        hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), {"overview"}, False)
+        cov4 = next(sql for sql, _ in client.calls if "cmcd_rollup:coverage" in sql)
+        assert "s_unfenced" in cov4
+
+        # CacheRegistry clear also resets the visibility cache.
+        assert CacheRegistry.clear("high_scale.cmcd_rollup._visibility_cache") is True
+        assert len(hs_cmcd_rollup._visibility_cache) == 0
+
+    # Dirty visibility result short-circuits before issuing coverage SQL until invalidated.
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(
+            db,
+            tmp_path,
+            _SERVICE_ID,
+            "m-vis-dirty",
+            wires,
+            pub_states={"cmcd_summary": "pending"},
+        )
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        hs_cmcd._memo.cache.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
+        client.calls.clear()
+        hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), {"overview"}, False
+        )
+        assert any("cmcd_rollup:coverage" in sql for sql, _ in client.calls)
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+
+        hs_cmcd._memo.cache.clear()
+        client.calls.clear()
+        hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), {"overview"}, False
+        )
+        assert not any("cmcd_rollup:coverage" in sql for sql, _ in client.calls)
+        assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+
+
+def test_cmcd_rollup_eligible_window_alignment_edges() -> None:
+    base = datetime(2026, 12, 25, 20, 0, tzinfo=UTC)
+    assert hs_cmcd_rollup._eligible_window(base, base + timedelta(minutes=2), 60) is True
+    assert hs_cmcd_rollup._eligible_window(base, base + timedelta(minutes=10), 300) is True
+    assert hs_cmcd_rollup._eligible_window(base, base, 60) is False
+    assert hs_cmcd_rollup._eligible_window(base + timedelta(minutes=1), base, 60) is False
+    assert hs_cmcd_rollup._eligible_window(base + timedelta(seconds=1), base + timedelta(minutes=2), 60) is False
+    assert hs_cmcd_rollup._eligible_window(base + timedelta(microseconds=500), base + timedelta(minutes=2), 60) is False
+    assert hs_cmcd_rollup._eligible_window(base, base + timedelta(minutes=2, seconds=30), 60) is False
+    assert hs_cmcd_rollup._eligible_window(base, base + timedelta(minutes=2, microseconds=1), 60) is False
+    assert hs_cmcd_rollup._eligible_window(base, base + timedelta(minutes=2), 30) is False
+    assert hs_cmcd_rollup._eligible_window(base, base + timedelta(minutes=2), 90) is False
