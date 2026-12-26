@@ -20,7 +20,7 @@ from backend.high_scale.postgres_control import (
 from backend.utils.date_utils import ceil_utc_hour, floor_utc_hour
 from backend.utils.telemetry import clear_queries, process_context_scope
 
-from .rollup_backfill import MAX_DAYS, apply_hour, plan_hour, plan_hours, source_batch_checksum
+from .rollup_backfill import MAX_DAYS, apply_hour, plan_hour, plan_hours, source_batch_checksums
 
 MIGRATION_ID = INSIGHTS_MIGRATION_ID
 _logger = structlog.get_logger(__name__)
@@ -612,12 +612,15 @@ class RollupMigrationWorker:
 
         changed = 0
         fence()
-        for plan in plan_hours(self.client, service_id, hours):
+        for plan in plan_hours(self.client, service_id, hours, chunk_hours=4):
             if not plan.to_delete and not plan.to_insert:
                 continue
 
-            def read_source_checksum(batch_id: str) -> str:
-                return source_batch_checksum(self.client, service_id, plan.hour, batch_id)
+            def read_source_checksums(
+                batch_ids: Sequence[str],
+                hour_start: datetime = plan.hour,
+            ) -> dict[str, str]:
+                return source_batch_checksums(self.client, service_id, hour_start, batch_ids)
 
             apply_hour(
                 self.client,
@@ -626,7 +629,7 @@ class RollupMigrationWorker:
                 batch_size=100,
                 repair_generation=self.store.next_repair_generation(),
                 before_mutation=fence,
-                source_checksum_reader=read_source_checksum,
+                source_checksums_reader=read_source_checksums,
             )
             fence()
             verified = plan_hour(self.client, service_id, plan.hour)

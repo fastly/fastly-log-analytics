@@ -947,6 +947,83 @@ def test_per_operation_timeouts_and_server_deadline(settings, operation):
         c.close()
 
 
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("query_timeout_s", "max_exec", "expected_http"),
+    [
+        (10, "1", 10.0),
+        (4, "1", 6.0),
+        (4, "120", 125.0),
+        (4, "300", 300.0),
+    ],
+)
+def test_max_execution_time_setting_extends_http_timeout_bounded(settings, query_timeout_s, max_exec, expected_http):
+    settings = replace(settings, connect_timeout_s=2, query_timeout_s=query_timeout_s, insert_timeout_s=8)
+    seen: list[httpx.Request] = []
+
+    def handler(request):
+        seen.append(request)
+        return response()
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        c.execute(
+            "SELECT 1",
+            settings={"max_execution_time": max_exec},
+        )
+    finally:
+        c.close()
+
+    assert len(seen) == 1
+    assert seen[0].url.params["max_execution_time"] == max_exec
+    assert seen[0].extensions["timeout"] == {
+        "connect": 2,
+        "pool": 0.05,
+        "read": expected_http,
+        "write": expected_http,
+    }
+
+
+@pytest.mark.no_postgres
+def test_max_execution_time_extends_retry_timeout_and_direct_request_ignores_invalid(settings):
+    settings = replace(settings, connect_timeout_s=2, query_timeout_s=4, insert_timeout_s=8)
+    seen: list[httpx.Request] = []
+    retry_next = True
+
+    class _RetryTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal retry_next
+            seen.append(request)
+            if retry_next:
+                retry_next = False
+                return httpx.Response(
+                    500,
+                    headers={"X-ClickHouse-Exception-Code": "452"},
+                    text="enable_analyzer required",
+                )
+            return response()
+
+    c = ch.ClickHouseClient(settings, transport=_RetryTransport())
+    try:
+        c.execute(
+            "SELECT 1",
+            settings={
+                "max_execution_time": "120",
+                "additional_table_filters": "{'request_facts': 'service_id IN (SELECT 1)'}",
+            },
+        )
+        assert len(seen) == 2
+        for req in seen:
+            assert req.url.params["max_execution_time"] == "120"
+            assert req.extensions["timeout"] == {"connect": 2, "pool": 0.05, "read": 125.0, "write": 125.0}
+
+        seen.clear()
+        c._request("execute", data={"query": "SELECT 1"}, settings={"max_execution_time": "0"})
+        assert seen[0].extensions["timeout"] == {"connect": 2, "pool": 0.05, "read": 4.0, "write": 4.0}
+    finally:
+        c.close()
+
+
 @pytest.mark.parametrize("header", ['{"read_rows":"10","read_bytes":"100"}', "invalid", "null"])
 def test_summary_headers_and_settings_and_credential_redaction(clients, monkeypatch, header):
     recorded = []
@@ -976,9 +1053,15 @@ def test_query_settings_and_credential_redaction(clients):
     assert params["additional_table_filters"] == filters and params["max_result_rows"] == "11"
     assert params["insert_deduplication_token"] == "repair-token"
 
-    for name in ("readonly", "max_memory_usage", "max_execution_time", "query_id", "database", "not_a_setting"):
+    for name in ("readonly", "max_memory_usage", "query_id", "database", "not_a_setting"):
         with pytest.raises(ValueError, match="setting"):
             clients(lambda req: pytest.fail("rejected")).execute("SELECT 1", settings={name: "1"})
+
+    for bad_timeout in ("0", "-1", "300.1", "301", "nan", "inf", "-inf", "abc", "1_00", " 120 ", "1e2"):
+        with pytest.raises(ValueError, match="max_execution_time"):
+            clients(lambda req: pytest.fail("rejected")).execute(
+                "SELECT 1", settings={"max_execution_time": bad_timeout}
+            )
 
     token = telemetry._QUERIES.set([])
     try:
