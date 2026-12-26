@@ -17,33 +17,51 @@ use std::{borrow::Cow, cell::Cell, collections::BTreeMap};
 
 pub(super) const NO_IP: u32 = u32::MAX;
 
-/// Window-wide dictionary of distinct IP hashes (`u64`) mapped to dense `u32` IDs and their
-/// precomputed HLL sparse entries, avoiding repeated MD5 hashing and 8-byte sorting across
-/// the 42 `all_fields` passes.
+/// Window-wide dictionary of distinct IP strings and hashes (`u64`) mapped to dense `u32` IDs:
+/// `hash_id` indexes `entries` (HLL sparse entries, deduplicated by 64-bit MD5 hash), while
+/// `exact_id` indexes `ip_strs` (exact byte-equivalent `&'a str` values, collision-free).
 #[derive(Default)]
 pub(super) struct IpTable<'a> {
-    pub(super) by_str: FastMap<&'a str, u32>,
+    pub(super) by_str: FastMap<&'a str, (u32, u32)>,
     pub(super) by_hash: FastMap<u64, u32>,
     pub(super) entries: Vec<u32>,
+    pub(super) ip_strs: Vec<&'a str>,
 }
 
 impl<'a> IpTable<'a> {
-    pub(super) fn intern(&mut self, ip: &'a str) -> u32 {
-        if let Some(&id) = self.by_str.get(ip) {
-            return id;
+    pub(super) fn intern_both(&mut self, ip: &'a str) -> (u32, u32) {
+        if let Some(&ids) = self.by_str.get(ip) {
+            return ids;
         }
         let h = hll_hash(ip);
-        let id = *self.by_hash.entry(h).or_insert_with(|| {
+        let hash_id = *self.by_hash.entry(h).or_insert_with(|| {
             let next = self.entries.len() as u32;
             self.entries.push(crate::ingest::hll::entry(h));
             next
         });
-        self.by_str.insert(ip, id);
-        id
+        let exact_id = self.ip_strs.len() as u32;
+        self.ip_strs.push(ip);
+        self.by_str.insert(ip, (hash_id, exact_id));
+        (hash_id, exact_id)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn intern(&mut self, ip: &'a str) -> u32 {
+        self.intern_both(ip).0
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn exact_id(&self, ip: &str) -> Option<u32> {
+        self.by_str.get(ip).map(|&(_, exact_id)| exact_id)
     }
 
     pub(super) fn into_entries(self) -> Vec<u32> {
         self.entries
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn into_entries_and_strs(self) -> (Vec<u32>, Vec<&'a str>) {
+        (self.entries, self.ip_strs)
     }
 }
 
@@ -54,6 +72,7 @@ pub(super) struct Rows<'a> {
     pub(super) sample_prob: Option<&'a Float64Array>,
     pub(super) ip: Option<&'a StringArray>,
     pub(super) ip_id: Vec<u32>,
+    ip_exact_ids: Vec<u32>,
     pub(super) cache: Option<&'a StringArray>,
     cache_states: Vec<CacheState>,
     net_cache_states: Vec<CacheState>,
@@ -82,10 +101,18 @@ impl<'a> Rows<'a> {
         let live_rows: Vec<usize> = (0..ts.len()).filter(|&i| ts.is_valid(i)).collect();
         let ip: Option<&StringArray> = col(batch, "ip");
         let mut ip_id = vec![NO_IP; batch.num_rows()];
+        let mut ip_exact_ids = Vec::new();
         if let Some(ip_arr) = ip {
             for &i in &live_rows {
                 if ip_arr.is_valid(i) {
-                    ip_id[i] = ip_table.intern(ip_arr.value(i));
+                    let (hash_id, exact_id) = ip_table.intern_both(ip_arr.value(i));
+                    ip_id[i] = hash_id;
+                    if !ip_exact_ids.is_empty() {
+                        ip_exact_ids[i] = exact_id;
+                    } else if hash_id != exact_id {
+                        ip_exact_ids = ip_id.clone();
+                        ip_exact_ids[i] = exact_id;
+                    }
                 }
             }
         }
@@ -122,6 +149,7 @@ impl<'a> Rows<'a> {
             sample_prob: col(batch, "sample_prob"),
             ip,
             ip_id,
+            ip_exact_ids,
             cache,
             cache_states,
             net_cache_states,
@@ -143,6 +171,16 @@ impl<'a> Rows<'a> {
             net,
             batch,
         })
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(super) fn ip_exact_id(&self, i: usize) -> u32 {
+        if self.ip_exact_ids.is_empty() {
+            self.ip_id[i]
+        } else {
+            self.ip_exact_ids[i]
+        }
     }
 
     #[inline]
@@ -908,7 +946,10 @@ impl BudgetedHist {
                 return;
             }
             AccumHist::Sparse { hist, obs } => {
-                if obs.saturating_add(1) >= DENSE_PROMOTE_MIN_COUNT
+                // `AccumHist::add_slot_budget` only promotes on in-range slots, so skip TLS on
+                // out-of-range (`UNDER`, `OVER`, negative, `>= BUCKETS`) observations.
+                if (0..hist::BUCKETS as i16).contains(&s)
+                    && obs.saturating_add(1) >= DENSE_PROMOTE_MIN_COUNT
                     && hist.buckets.len() >= DENSE_PROMOTE_AT
                 {
                     true
@@ -1687,8 +1728,12 @@ const MAX_DENSE_SLICES: usize = 64;
 
 const _: () = assert!(PIVOT_FIELDS.len() == 1);
 const _: () = assert!(PIVOT_K <= MAX_DENSE_SLICES);
+// `Vec` is 24 bytes with no multi-variant niche on 64-bit rustc, so `Slices` stays 32 bytes
+// with `One` added while keeping `Sparse(Vec<_>)` and `Dense(Vec<_>)` intact.
+const _: () = assert!(std::mem::size_of::<Slices>() == 32);
 
 pub(super) enum Slices {
+    One(u16, i64),
     Sparse(Vec<(u16, i64)>),
     Dense(Vec<i64>),
 }
@@ -1700,6 +1745,7 @@ impl Default for Slices {
 }
 
 pub(super) enum SlicesDrain<'a> {
+    One(Option<(u16, i64)>),
     Sparse(std::vec::Drain<'a, (u16, i64)>),
     Dense(std::iter::Enumerate<std::vec::Drain<'a, i64>>),
 }
@@ -1710,6 +1756,7 @@ impl Iterator for SlicesDrain<'_> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
+            Self::One(pair) => pair.take().map(|(s, n)| (slice_id(0, s), n)),
             Self::Sparse(iter) => iter.next().map(|(s, n)| (slice_id(0, s), n)),
             Self::Dense(iter) => {
                 for (s, n) in iter.by_ref() {
@@ -1727,7 +1774,18 @@ impl Slices {
     #[inline]
     pub(super) fn inc(&mut self, slot: u16) {
         match self {
+            Self::One(s0, n0) => {
+                if *s0 == slot {
+                    *n0 += 1;
+                } else {
+                    *self = Self::Sparse(vec![(*s0, *n0), (slot, 1)]);
+                }
+            }
             Self::Sparse(entries) => {
+                if entries.is_empty() {
+                    *self = Self::One(slot, 1);
+                    return;
+                }
                 if let Some((_, n)) = entries.iter_mut().find(|(s, _)| *s == slot) {
                     *n += 1;
                     return;
@@ -1778,6 +1836,11 @@ impl Slices {
     #[inline]
     pub(super) fn drain(&mut self, _: std::ops::RangeFull) -> SlicesDrain<'_> {
         match self {
+            Self::One(s, n) => {
+                let pair = (*s, *n);
+                *self = Self::default();
+                SlicesDrain::One(Some(pair))
+            }
             Self::Sparse(entries) => SlicesDrain::Sparse(entries.drain(..)),
             Self::Dense(counts) => SlicesDrain::Dense(counts.drain(..).enumerate()),
         }
@@ -2717,5 +2780,230 @@ mod tests {
         assert_eq!(a.overhead.to_bytes(), b.overhead.to_bytes());
         assert_eq!(a.obytes.to_bytes(), b.obytes.to_bytes());
         assert_eq!(a.ottlb.count(), 4);
+    }
+
+    #[test]
+    fn slices_one_to_sparse_to_dense_and_drain_semantics() {
+        assert_eq!(std::mem::size_of::<Slices>(), 32);
+
+        let mut s = Slices::default();
+        assert!(s.drain(..).next().is_none());
+
+        s.inc(7);
+        assert!(matches!(s, Slices::One(7, 1)));
+        s.inc(7);
+        assert!(matches!(s, Slices::One(7, 2)));
+
+        let drained: Vec<(u32, i64)> = s.drain(..).collect();
+        assert_eq!(drained, vec![(slice_id(0, 7), 2)]);
+        assert!(matches!(s, Slices::Sparse(ref v) if v.is_empty()));
+
+        s.inc(9);
+        assert!(matches!(s, Slices::One(9, 1)));
+        drop(s.drain(..));
+        assert!(s.drain(..).next().is_none());
+
+        s.inc(7);
+        s.inc(7);
+        s.inc(3);
+        assert!(matches!(s, Slices::Sparse(ref v) if v == &[(7, 2), (3, 1)]));
+        s.inc(7);
+        let mut expected: BTreeMap<u32, i64> = [(slice_id(0, 7), 3), (slice_id(0, 3), 1)].into();
+        for slot in [0u16, 1, 2, 4, 5, 6] {
+            s.inc(slot);
+            *expected.entry(slice_id(0, slot)).or_default() += 1;
+        }
+        assert!(matches!(s, Slices::Sparse(ref v) if v.len() == SLICE_DENSE_THRESHOLD));
+        s.inc(8);
+        *expected.entry(slice_id(0, 8)).or_default() += 1;
+        assert!(matches!(s, Slices::Dense(_)));
+        let actual: BTreeMap<u32, i64> = s.drain(..).collect();
+        assert_eq!(actual, expected);
+
+        let mut oor = Slices::default();
+        oor.inc(64);
+        assert!(matches!(oor, Slices::One(64, 1)));
+        assert_eq!(
+            oor.drain(..).collect::<Vec<_>>(),
+            vec![(slice_id(0, 64), 1)]
+        );
+
+        oor.inc(64);
+        let mut oor_expected: BTreeMap<u32, i64> = [(slice_id(0, 64), 1)].into();
+        for slot in 0u16..8 {
+            oor.inc(slot);
+            *oor_expected.entry(slice_id(0, slot)).or_default() += 1;
+        }
+        assert!(matches!(oor, Slices::Sparse(ref v) if v.len() == 9));
+        assert_eq!(oor.drain(..).collect::<BTreeMap<_, _>>(), oor_expected);
+
+        let mut single_sparse = Slices::Sparse(vec![(5, 2)]);
+        single_sparse.inc(5);
+        single_sparse.inc(9);
+        assert!(matches!(
+            single_sparse,
+            Slices::Sparse(ref v) if v == &[(5, 3), (9, 1)]
+        ));
+        assert_eq!(
+            single_sparse.drain(..).collect::<Vec<_>>(),
+            vec![(slice_id(0, 5), 3), (slice_id(0, 9), 1)]
+        );
+    }
+
+    #[test]
+    fn ip_table_keeps_exact_ids_collision_free_and_preserves_hash_ids() {
+        use arrow_array::ArrayRef;
+        use std::sync::Arc;
+
+        let t0 = 1_800_000_000_000i64;
+        let batch = |ts: Vec<Option<i64>>, ips: Vec<Option<&str>>| {
+            RecordBatch::try_from_iter(vec![
+                (
+                    "timestamp",
+                    Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")) as ArrayRef,
+                ),
+                ("ip", Arc::new(StringArray::from(ips)) as ArrayRef),
+            ])
+            .unwrap()
+        };
+
+        let b0 = batch(vec![Some(t0)], vec![Some("1.0.0.1")]);
+        let b1 = batch(
+            vec![
+                Some(t0),
+                None,
+                Some(t0 + 1),
+                Some(t0 + 2),
+                Some(t0 + 3),
+                Some(t0 + 4),
+            ],
+            vec![
+                Some("1.0.0.1"),
+                Some("8.8.8.8"),
+                Some("2.0.0.2"),
+                Some("3.0.0.3"),
+                None,
+                Some("1.0.0.1"),
+            ],
+        );
+        let b2 = batch(
+            vec![Some(t0), Some(t0 + 1), Some(t0 + 2), Some(t0 + 3)],
+            vec![Some("1.0.0.1"), Some("2.0.0.2"), None, Some("1.0.0.1")],
+        );
+        let b3 = batch(
+            vec![Some(t0), Some(t0 + 1)],
+            vec![Some("1.0.0.1"), Some("1.0.0.1")],
+        );
+
+        let mut table = IpTable::default();
+        let r0 = Rows::new(&b0, &mut table).unwrap();
+        assert_eq!(r0.ip_id, vec![0]);
+        assert!(r0.ip_exact_ids.is_empty());
+        assert_eq!(r0.ip_exact_id(0), 0);
+
+        // Simulate a 64-bit MD5 collision between "2.0.0.2" and "1.0.0.1" (hash_id 0).
+        table.by_hash.insert(hll_hash("2.0.0.2"), 0);
+
+        let r1 = Rows::new(&b1, &mut table).unwrap();
+        assert_eq!(r1.ip_id, vec![0, NO_IP, 0, 1, NO_IP, 0]);
+        let r1_exact: Vec<u32> = (0..6).map(|i| r1.ip_exact_id(i)).collect();
+        assert_eq!(r1_exact, vec![0, NO_IP, 1, 2, NO_IP, 0]);
+
+        let r2 = Rows::new(&b2, &mut table).unwrap();
+        assert_eq!(r2.ip_id, vec![0, 0, NO_IP, 0]);
+        let r2_exact: Vec<u32> = (0..4).map(|i| r2.ip_exact_id(i)).collect();
+        assert_eq!(r2_exact, vec![0, 1, NO_IP, 0]);
+
+        let r3 = Rows::new(&b3, &mut table).unwrap();
+        assert_eq!(r3.ip_id, vec![0, 0]);
+        assert!(r3.ip_exact_ids.is_empty());
+        assert_eq!(r3.ip_exact_id(0), 0);
+        assert_eq!(r3.ip_exact_id(1), 0);
+
+        assert_eq!(table.intern("2.0.0.2"), 0);
+        assert_eq!(table.intern_both("2.0.0.2"), (0, 1));
+        assert_eq!(table.exact_id("1.0.0.1"), Some(0));
+        assert_eq!(table.exact_id("2.0.0.2"), Some(1));
+        assert_eq!(table.exact_id("3.0.0.3"), Some(2));
+        assert_eq!(table.exact_id("8.8.8.8"), None);
+
+        let (entries, ip_strs) = table.into_entries_and_strs();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(ip_strs, vec!["1.0.0.1", "2.0.0.2", "3.0.0.3"]);
+    }
+
+    #[test]
+    fn budgeted_hist_add_slot_skips_promotion_on_out_of_range_slots() {
+        struct RestoreBudget(usize);
+        impl Drop for RestoreBudget {
+            fn drop(&mut self) {
+                DENSE_BUDGET_LEFT.with(|b| b.set(self.0));
+            }
+        }
+
+        let start_budget = DENSE_BUDGET_LEFT.with(Cell::get);
+        let _restore = RestoreBudget(start_budget);
+        let seed_hist = || {
+            let mut h = BudgetedHist::default();
+            let mut plain = Hist::default();
+            for i in 0..DENSE_PROMOTE_AT {
+                let v = hist::BOUNDS[i * 10];
+                let s = hist::slot(v);
+                h.add_slot(v, s);
+                plain.add_slot(v, s);
+            }
+            for _ in DENSE_PROMOTE_AT..(DENSE_PROMOTE_MIN_COUNT as usize - 1) {
+                let v = hist::BOUNDS[0];
+                h.add_slot(v, 0);
+                plain.add_slot(v, 0);
+            }
+            (h, plain)
+        };
+
+        let oor = [
+            (0i64, hist::slot(0)),
+            (50i64, hist::slot(50)),
+            (80_000_000i64, hist::slot(80_000_000)),
+            (80_000_000i64, i16::MAX),
+        ];
+
+        {
+            let (mut h, mut plain) = seed_hist();
+            assert!(matches!(
+                h.0,
+                AccumHist::Sparse { obs, .. } if obs == DENSE_PROMOTE_MIN_COUNT - 1
+            ));
+            for &(v, s) in &oor {
+                h.add_slot(v, s);
+                plain.add_slot(v, s);
+            }
+            assert!(matches!(
+                h.0,
+                AccumHist::Sparse { obs, .. } if obs == DENSE_PROMOTE_MIN_COUNT - 1 + oor.len() as u32
+            ));
+            assert_eq!(DENSE_BUDGET_LEFT.with(Cell::get), start_budget);
+            assert_eq!(h.to_bytes(), plain.to_bytes());
+
+            let v = hist::BOUNDS[0];
+            h.add_slot(v, 0);
+            plain.add_slot(v, 0);
+            assert!(matches!(h.0, AccumHist::Dense(_)));
+            assert_eq!(DENSE_BUDGET_LEFT.with(Cell::get), start_budget - 1);
+            assert_eq!(h.to_bytes(), plain.to_bytes());
+        }
+        assert_eq!(DENSE_BUDGET_LEFT.with(Cell::get), start_budget);
+
+        let (mut capped, mut plain) = seed_hist();
+        DENSE_BUDGET_LEFT.with(|b| b.set(0));
+        for &(v, s) in &oor {
+            capped.add_slot(v, s);
+            plain.add_slot(v, s);
+        }
+        assert!(matches!(capped.0, AccumHist::Sparse { .. }));
+        let v = hist::BOUNDS[0];
+        capped.add_slot(v, 0);
+        plain.add_slot(v, 0);
+        assert!(matches!(capped.0, AccumHist::SparseCapped(_)));
+        assert_eq!(capped.to_bytes(), plain.to_bytes());
     }
 }

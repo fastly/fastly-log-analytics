@@ -17,8 +17,8 @@ use super::schema::{
     FILTERED_ROLLUP_FIELDS, FILTERED_VALUE_FIELDS, FILTERED_VALUE_METRICS, HEADER_IP_K, HIST_COLS,
     INS_ASN_K, INS_IP_K, INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, METRO_CITY, MINUTE_MS, PIVOT_FIELDS,
     REF_STEM, SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_JOIN,
-    SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K, SOURCE_CAPTURE_PROOF, SUMMARY_VERSION,
-    TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS, WINDOW_SUMMARY_RG_ROWS,
+    SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K, SLOW_URL_RESERVE, SOURCE_CAPTURE_PROOF,
+    SUMMARY_VERSION, TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS, WINDOW_SUMMARY_RG_ROWS,
 };
 use crate::ingest::arrow::{cell, col};
 use crate::ingest::cache_state::{self, CacheState, Outcome};
@@ -1132,6 +1132,133 @@ fn top_timed_deferred<K: Copy + Eq + std::hash::Hash, T>(
 }
 
 #[inline]
+fn cmp_i64_decimal(a: i64, b: i64) -> std::cmp::Ordering {
+    if a == b {
+        return std::cmp::Ordering::Equal;
+    }
+    let mut ab = [0u8; 24];
+    let mut bb = [0u8; 24];
+    fmt_i64_ascii(a, &mut ab).cmp(fmt_i64_ascii(b, &mut bb))
+}
+
+fn top_urls_i64(
+    map: FastMap<i64, UrlAgg>,
+    keep: usize,
+    min_requests: i64,
+) -> (Vec<(String, UrlAgg)>, i64, bool) {
+    let total = map.values().map(|u| u.requests).sum();
+    let truncated = map.len() > keep;
+    let mut items: Vec<(i64, UrlAgg)> = map.into_iter().collect();
+    if items.len() <= keep {
+        items.sort_by(|a, b| {
+            b.1.requests
+                .cmp(&a.1.requests)
+                .then_with(|| cmp_i64_decimal(a.0, b.0))
+        });
+        return (
+            items.into_iter().map(|(k, u)| (k.to_string(), u)).collect(),
+            total,
+            false,
+        );
+    }
+    let metrics: Vec<(i64, i64, i64, i64)> = items
+        .iter()
+        .map(|(_, u)| {
+            let e_max = if u.elapsed.is_empty() {
+                0
+            } else {
+                u.elapsed.max
+            };
+            let e_cnt = u.elapsed.count();
+            let e_avg = if e_cnt == 0 {
+                0
+            } else {
+                (u.elapsed_sum / e_cnt as f64) as i64
+            };
+            let t_max = if u.lat.is_empty() { 0 } else { u.lat.max };
+            (u.requests, e_max, e_avg, t_max)
+        })
+        .collect();
+    let mut selected = vec![false; items.len()];
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    let reserve = SLOW_URL_RESERVE.min(keep);
+    let eligible_reserve = reserve / 2;
+    let unconditional_reserve = reserve - eligible_reserve;
+    for cmp_kind in 0..3 {
+        for (eligible_only, limit) in [(true, eligible_reserve), (false, unconditional_reserve)] {
+            let cmp = |&i: &usize, &j: &usize| -> std::cmp::Ordering {
+                let a = metrics[i];
+                let b = metrics[j];
+                let a_elig = if eligible_only {
+                    a.0 > min_requests
+                } else if cmp_kind < 2 {
+                    a.1 > 0
+                } else {
+                    a.3 > 0
+                };
+                let b_elig = if eligible_only {
+                    b.0 > min_requests
+                } else if cmp_kind < 2 {
+                    b.1 > 0
+                } else {
+                    b.3 > 0
+                };
+                let ord = match cmp_kind {
+                    0 => b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)),
+                    1 => b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)),
+                    _ => b.3.cmp(&a.3).then_with(|| b.1.cmp(&a.1)),
+                };
+                b_elig
+                    .cmp(&a_elig)
+                    .then(ord)
+                    .then_with(|| b.0.cmp(&a.0))
+                    .then_with(|| cmp_i64_decimal(items[i].0, items[j].0))
+            };
+            if limit > 0 && limit < order.len() {
+                order.select_nth_unstable_by(limit - 1, cmp);
+            }
+            for &idx in order.iter().take(limit) {
+                selected[idx] = true;
+            }
+        }
+    }
+    let already_selected = selected.iter().filter(|&&s| s).count();
+    let remaining_quota = keep.saturating_sub(already_selected);
+    if remaining_quota > 0 {
+        let mut unselected: Vec<usize> = (0..items.len()).filter(|&i| !selected[i]).collect();
+        let cmp = |&i: &usize, &j: &usize| {
+            let a = metrics[i];
+            let b = metrics[j];
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| cmp_i64_decimal(items[i].0, items[j].0))
+        };
+        if remaining_quota < unselected.len() {
+            unselected.select_nth_unstable_by(remaining_quota - 1, cmp);
+        }
+        for &idx in unselected.iter().take(remaining_quota) {
+            selected[idx] = true;
+        }
+    }
+    let mut kept: Vec<(i64, UrlAgg)> = items
+        .into_iter()
+        .zip(selected)
+        .filter_map(|(item, keep)| keep.then_some(item))
+        .collect();
+    kept.sort_by(|a, b| {
+        b.1.requests
+            .cmp(&a.1.requests)
+            .then_with(|| cmp_i64_decimal(a.0, b.0))
+    });
+    (
+        kept.into_iter().map(|(k, u)| (k.to_string(), u)).collect(),
+        total,
+        truncated,
+    )
+}
+
+#[inline]
 fn step_bin_slot<'a, const N: usize>(
     bins: &'a mut Vec<(i64, [i64; N])>,
     last: &mut Option<(i64, usize)>,
@@ -1581,6 +1708,7 @@ fn write_v3<'a>(
     let mut origin_series: Vec<(i64, [OriginSeries; ORIGIN_LEGS.len()])> = Vec::new();
     let mut last_origin_minute: Option<(i64, usize)> = None;
     let mut by_url: FastMap<Cow<str>, UrlAgg> = FastMap::default();
+    let mut by_raw_asn_i: FastMap<i64, UrlAgg> = FastMap::default();
     let mut by_raw_asn: FastMap<Key<'a>, UrlAgg> = FastMap::default();
     let mut ttl_buckets: [i64; 4] = [0; 4];
     let mut city_cells: PairedCityCells<'_> = FastMap::default();
@@ -2337,7 +2465,7 @@ fn write_v3<'a>(
                     overhead: elapsed.zip(ottlb).map(|(e, l)| e - l),
                     obytes: c.obytes.get(i).map(|v| v.round() as i64),
                 };
-                origin_all.add(&o, true);
+                origin_all.add_with_ottlb_slot(&o, true, n.lat[4].map(|(_, s)| s));
                 origin_legs[leg_idx]
                     .get_or_insert_with(Origin::default)
                     .add(&o, false);
@@ -2411,10 +2539,7 @@ fn write_v3<'a>(
             }
             if asn_is_plain {
                 if let Some(a) = raw_asn {
-                    by_raw_asn
-                        .entry(Key::I(a))
-                        .or_default()
-                        .add(None, elapsed_lat);
+                    by_raw_asn_i.entry(a).or_default().add(None, elapsed_lat);
                 }
             } else if let Some(col) = &asn_col {
                 col.for_each_key(i, false, |key| {
@@ -2458,10 +2583,10 @@ fn write_v3<'a>(
         }
         let total: i64 = values.iter().map(|(_, d)| d.requests).sum();
         let truncated = values.len() > DIM_K;
-        let kept: Vec<(String, Dim<'a>)> = if values.len() <= DIM_K {
-            let mut ranked: Vec<(String, Dim<'a>)> = values
+        let kept: Vec<(Cow<'a, str>, Dim<'a>)> = if values.len() <= DIM_K {
+            let mut ranked: Vec<(Cow<'a, str>, Dim<'a>)> = values
                 .into_iter()
-                .map(|(key, d)| (key.render().into_owned(), d))
+                .map(|(key, d)| (key.render(), d))
                 .collect();
             rank(
                 &mut ranked,
@@ -2472,10 +2597,10 @@ fn write_v3<'a>(
         } else {
             let mut counts: Vec<i64> = values.iter().map(|(_, d)| d.requests).collect();
             let (_, &mut cutoff, _) = counts.select_nth_unstable_by(DIM_K - 1, |a, b| b.cmp(a));
-            let mut ranked: Vec<(String, Dim<'a>)> = values
+            let mut ranked: Vec<(Cow<'a, str>, Dim<'a>)> = values
                 .into_iter()
                 .filter(|(_, d)| d.requests >= cutoff)
-                .map(|(key, d)| (key.render().into_owned(), d))
+                .map(|(key, d)| (key.render(), d))
                 .collect();
             rank(
                 &mut ranked,
@@ -2558,14 +2683,11 @@ fn write_v3<'a>(
         series_row(out, *step, "proto", value, s);
     }
     drop(proto);
-    let by_asn: FastMap<(i64, Cow<str>), Series> = by_asn
-        .into_iter()
-        .map(|((step, asn), s)| ((step, Cow::Owned(asn.to_string())), s))
-        .collect();
-    let (asn, total, truncated) = top_timed(by_asn, |s| s.requests, SERIES_ASN_K);
+    let (labels, asn, total, truncated) =
+        top_timed_deferred(by_asn, |s| s.requests, SERIES_ASN_K, |a| a.to_string());
     push_total(out, bucket, "series5", "asn", total, truncated);
-    for (step, value, s) in &asn {
-        series_row(out, *step, "asn", value, s);
+    for (rank_idx, step, s) in &asn {
+        series_row(out, *step, "asn", &labels[*rank_idx], s);
     }
     drop(asn);
     let mut map_cells: CityCellRows<'_> = Vec::with_capacity(city_cells.len());
@@ -2833,26 +2955,40 @@ fn write_v3<'a>(
     for (value, u) in &kept_urls {
         u.push(out, bucket, "url", value);
     }
-    let mut by_raw_asn_str: FastMap<Cow<'a, str>, UrlAgg> =
-        FastMap::with_capacity_and_hasher(by_raw_asn.len(), Default::default());
-    for (k, v) in by_raw_asn {
-        match by_raw_asn_str.entry(k.render()) {
-            std::collections::hash_map::Entry::Vacant(e) => {
+    if by_raw_asn.is_empty() {
+        let (kept_asns, asn_total, asn_truncated) = top_urls_i64(by_raw_asn_i, DIM_K, 10);
+        push_total(out, bucket, "urls", "asn", asn_total, asn_truncated);
+        for (value, u) in &kept_asns {
+            u.push(out, bucket, "asn", value);
+        }
+    } else {
+        let mut by_raw_asn_str: FastMap<Cow<'a, str>, UrlAgg> = FastMap::with_capacity_and_hasher(
+            by_raw_asn.len() + by_raw_asn_i.len(),
+            Default::default(),
+        );
+        let mut merge_into = |k: Cow<'a, str>, v: UrlAgg| match by_raw_asn_str.entry(k) {
+            Entry::Vacant(e) => {
                 e.insert(v);
             }
-            std::collections::hash_map::Entry::Occupied(mut e) => {
+            Entry::Occupied(mut e) => {
                 let u = e.get_mut();
                 u.requests += v.requests;
                 u.lat.merge(&v.lat);
                 u.elapsed.merge(&v.elapsed);
                 u.elapsed_sum += v.elapsed_sum;
             }
+        };
+        for (a, v) in by_raw_asn_i {
+            merge_into(Cow::Owned(a.to_string()), v);
         }
-    }
-    let (kept_asns, asn_total, asn_truncated) = top_urls(by_raw_asn_str, DIM_K, 10);
-    push_total(out, bucket, "urls", "asn", asn_total, asn_truncated);
-    for (value, u) in &kept_asns {
-        u.push(out, bucket, "asn", value);
+        for (k, v) in by_raw_asn {
+            merge_into(k.render(), v);
+        }
+        let (kept_asns, asn_total, asn_truncated) = top_urls(by_raw_asn_str, DIM_K, 10);
+        push_total(out, bucket, "urls", "asn", asn_total, asn_truncated);
+        for (value, u) in &kept_asns {
+            u.push(out, bucket, "asn", value);
+        }
     }
     let ttl_total: i64 = ttl_buckets.iter().sum();
     push_total(out, bucket, "urls", "ttl_bucket", ttl_total, false);
@@ -2873,23 +3009,21 @@ fn write_v3<'a>(
 
     push_total(out, bucket, "quality", "overall", quality.requests, false);
     quality.push(out, bucket, "overall", "");
-    let regions: FastMap<Cow<str>, Quality> = quality_regions
-        .into_iter()
-        .map(|(key, q)| {
-            let key = serde_json::to_string(&key).expect("strings serialize");
-            (Cow::Owned(key), q)
-        })
-        .collect();
-    let asns: FastMap<Cow<str>, Quality> = quality_asns
-        .into_iter()
-        .map(|(asn, q)| (Cow::Owned(asn.to_string()), q))
-        .collect();
-    for (field, map) in [("asn", asns), ("region", regions)] {
-        let (kept, total, truncated) = top_untimed(map, |q| q.requests, DIM_K);
-        push_total(out, bucket, "quality", field, total, truncated);
-        for (value, q) in &kept {
-            q.push(out, bucket, field, value);
-        }
+    let (kept_asns, total, truncated) =
+        top_rendered_items(quality_asns, |q| q.requests, DIM_K, |asn| asn.to_string());
+    push_total(out, bucket, "quality", "asn", total, truncated);
+    for (value, q) in &kept_asns {
+        q.push(out, bucket, "asn", value);
+    }
+    let (kept_regions, total, truncated) = top_rendered_items(
+        quality_regions,
+        |q| q.requests,
+        DIM_K,
+        |key| serde_json::to_string(key).expect("strings serialize"),
+    );
+    push_total(out, bucket, "quality", "region", total, truncated);
+    for (value, q) in &kept_regions {
+        q.push(out, bucket, "region", value);
     }
 
     (sample.into_sorted_vec(), filtered_state, net_maps)
@@ -2978,20 +3112,24 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
         for (m, &metric) in FILTERED_VALUE_METRICS.iter().enumerate() {
             let field = FILTERED_VALUE_FIELDS[k * FILTERED_VALUE_METRICS.len() + m];
             let meta = &filtered_state.fv_meta[k][m];
-            let mut flat: FastMap<(i64, Cow<'_, str>), ValueAgg> = FastMap::default();
+            let classes: &[&str] = match m {
+                0 | 1 => &CACHE_CLASSES,
+                2 => &PROTO_BUCKETS,
+                3 | 4 => &BOOL_STATES,
+                _ => unreachable!(),
+            };
+            let mut flat: FastMap<(i64, (&str, u8)), ValueAgg> = FastMap::default();
             for (filter_val, entry) in &rendered {
+                let fv = filter_val.as_ref();
                 match m {
                     0 => {
                         for (bkt, dv) in &entry.days {
-                            for (ci, &cache_class) in CACHE_CLASSES.iter().enumerate() {
+                            for ci in 0..CACHE_CLASSES.len() {
                                 if dv.cache_present & (1u8 << ci) == 0 {
                                     continue;
                                 }
                                 let agg = &dv.cache[ci];
-                                let key =
-                                    serde_json::to_string(&(filter_val.as_ref(), cache_class))
-                                        .expect("strings serialize");
-                                let dst = flat.entry((*bkt, Cow::Owned(key))).or_default();
+                                let dst = flat.entry((*bkt, (fv, ci as u8))).or_default();
                                 dst.requests += agg.requests;
                                 dst.bytes.0 += agg.bytes.0;
                                 dst.bytes.1 += agg.bytes.1;
@@ -3004,12 +3142,7 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
                         for (bkt, dv) in &entry.days {
                             for (ci, &reqs) in dv.shield.iter().enumerate() {
                                 if reqs > 0 {
-                                    let key = serde_json::to_string(&(
-                                        filter_val.as_ref(),
-                                        CACHE_CLASSES[ci],
-                                    ))
-                                    .expect("strings serialize");
-                                    flat.entry((*bkt, Cow::Owned(key))).or_default().requests +=
+                                    flat.entry((*bkt, (fv, ci as u8))).or_default().requests +=
                                         reqs;
                                 }
                             }
@@ -3019,12 +3152,7 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
                         for (bkt, counts) in &entry.steps {
                             for (pi, &reqs) in counts.iter().enumerate() {
                                 if reqs > 0 {
-                                    let key = serde_json::to_string(&(
-                                        filter_val.as_ref(),
-                                        PROTO_BUCKETS[pi],
-                                    ))
-                                    .expect("strings serialize");
-                                    flat.entry((*bkt, Cow::Owned(key))).or_default().requests +=
+                                    flat.entry((*bkt, (fv, pi as u8))).or_default().requests +=
                                         reqs;
                                 }
                             }
@@ -3034,12 +3162,7 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
                         for (bkt, dv) in &entry.days {
                             for (ti, &reqs) in dv.tls.iter().enumerate() {
                                 if reqs > 0 {
-                                    let key = serde_json::to_string(&(
-                                        filter_val.as_ref(),
-                                        BOOL_STATES[ti],
-                                    ))
-                                    .expect("strings serialize");
-                                    flat.entry((*bkt, Cow::Owned(key))).or_default().requests +=
+                                    flat.entry((*bkt, (fv, ti as u8))).or_default().requests +=
                                         reqs;
                                 }
                             }
@@ -3049,12 +3172,7 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
                         for (bkt, dv) in &entry.days {
                             for (ii, &reqs) in dv.ipv6.iter().enumerate() {
                                 if reqs > 0 {
-                                    let key = serde_json::to_string(&(
-                                        filter_val.as_ref(),
-                                        BOOL_STATES[ii],
-                                    ))
-                                    .expect("strings serialize");
-                                    flat.entry((*bkt, Cow::Owned(key))).or_default().requests +=
+                                    flat.entry((*bkt, (fv, ii as u8))).or_default().requests +=
                                         reqs;
                                 }
                             }
@@ -3064,7 +3182,15 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
                 }
             }
             let cap = filtered_value_cap(field);
-            let (kept, total, truncated) = top_timed(flat, |v| v.requests, cap);
+            let (labels, kept, total, truncated) = top_timed_deferred(
+                flat,
+                |v| v.requests,
+                cap,
+                |&(fv, ci)| {
+                    serde_json::to_string(&(fv, classes[usize::from(ci)]))
+                        .expect("strings serialize")
+                },
+            );
             push_total(
                 out,
                 bucket,
@@ -3074,8 +3200,8 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
                 truncated || meta.overflow,
             );
             let with_metrics = metric == "cache";
-            for (bkt, value, v) in &kept {
-                v.push_filtered_value(out, *bkt, field, value, with_metrics);
+            for (rank_idx, bkt, v) in &kept {
+                v.push_filtered_value(out, *bkt, field, &labels[*rank_idx], with_metrics);
             }
         }
     }
@@ -5012,6 +5138,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         m.push(&mut out, "time_series", *minute, None);
     }
     drop(minutes);
+    let mut hll_buf: Vec<u8> = Vec::new();
     for p in pivots.iter_mut() {
         out.push(&[
             (C::Bundle, V::S("pivot_totals")),
@@ -5024,13 +5151,15 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             let at = Some((p.field, value.as_ref()));
             let requests: i64 = p.minutes[s].values().map(|m| m.requests).sum();
             let (hll, _) = sketch_ids(&mut p.ips[s], &ip_entries);
+            hll_buf.clear();
+            hll.encode_into(&mut hll_buf);
             out.push(&[
                 (C::Bundle, V::S("slice_overview")),
                 (C::Bucket, V::I(bucket)),
                 (C::Pivot, V::S(p.field)),
                 (C::PivotValue, V::S(value)),
                 (C::Requests, V::I(requests)),
-                (C::IpSketch, V::Bin(&hll.to_bytes())),
+                (C::IpSketch, V::Bin(hll_buf.as_slice())),
             ]);
             for (minute, m) in &p.minutes[s] {
                 m.push(&mut out, "slice_ts", *minute, at);
@@ -5055,6 +5184,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         sketched: bool,
         ip_entries: &[u32],
         entries: &mut Vec<(Key<'_>, FieldAgg)>,
+        hll_buf: &mut Vec<u8>,
     ) {
         if has_pivots {
             let mut sliced: Vec<Vec<Vec<(Key, i64)>>> = pivots
@@ -5156,13 +5286,15 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 continue;
             }
             let (hll, observed) = sketch_ids(&mut agg.ips, ip_entries);
+            hll_buf.clear();
+            hll.encode_into(hll_buf);
             out.push(&[
                 (C::Bundle, V::S("all_fields_ip")),
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(field)),
                 (C::Value, V::S(value)),
                 (C::Count, V::I(agg.ip_rows)),
-                (C::IpSketch, V::Bin(&hll.to_bytes())),
+                (C::IpSketch, V::Bin(hll_buf.as_slice())),
                 (C::IpCountObserved, V::I(observed as i64)),
                 (C::SampleCapped, V::B(observed >= IP_SAMPLE_CAP)),
             ]);
@@ -5217,6 +5349,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 sketched,
                 &ip_entries,
                 &mut ref_entries,
+                &mut hll_buf,
             );
             continue;
         }
@@ -5235,6 +5368,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 sketched,
                 &ip_entries,
                 &mut key_table.entries,
+                &mut hll_buf,
             );
             continue;
         }
@@ -5391,6 +5525,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             sketched,
             &ip_entries,
             &mut key_table.entries,
+            &mut hll_buf,
         );
         key_table.clear();
     }

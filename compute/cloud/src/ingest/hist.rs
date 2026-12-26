@@ -569,6 +569,47 @@ impl Hist {
         }
     }
 
+    fn merge_dense(&mut self, other: &DenseHist) {
+        if other.is_empty() {
+            return;
+        }
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+        self.under = self.under.saturating_add(other.under);
+        self.over = self.over.saturating_add(other.over);
+        let mine = &self.buckets;
+        let (mut a, mut fresh) = (0, 0);
+        other.for_each_bucket(|s, _| {
+            while a < mine.len() && mine[a].slot() < s {
+                a += 1;
+            }
+            if a == mine.len() || mine[a].slot() != s {
+                fresh += 1;
+            }
+        });
+        let mut a = self.buckets.len();
+        let target = a + fresh;
+        grow_buckets(&mut self.buckets, target);
+        self.buckets.resize(target, Bucket::ZERO);
+        let mut at = self.buckets.len();
+        other.for_each_bucket_rev(|s, total| {
+            let mut y = Bucket::new(s, total);
+            while a > 0 && self.buckets[a - 1].slot() > s {
+                at -= 1;
+                a -= 1;
+                if at != a {
+                    self.buckets[at] = self.buckets[a];
+                }
+            }
+            at -= 1;
+            if a > 0 && self.buckets[a - 1].slot() == s {
+                a -= 1;
+                y.add_saturating(self.buckets[a].count());
+            }
+            self.buckets[at] = y;
+        });
+    }
+
     /// Appends the v3 wire encoding to `out` when non-empty, returning `false` otherwise.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> bool {
         if self.is_empty() {
@@ -818,6 +859,35 @@ impl DenseHist {
         }
     }
 
+    #[inline]
+    fn for_each_bucket_rev(&self, mut f: impl FnMut(i16, u64)) {
+        let mut ei = self.extra.len();
+        while ei > 0 && self.extra[ei - 1].slot() >= BUCKETS as i16 {
+            ei -= 1;
+            let b = self.extra[ei];
+            f(b.slot(), b.count());
+        }
+        for (i, &c) in self.counts.iter().enumerate().rev() {
+            let slot = i as i16;
+            let mut extra_count = 0u64;
+            while ei > 0 && self.extra[ei - 1].slot() == slot {
+                ei -= 1;
+                extra_count = extra_count.saturating_add(self.extra[ei].count());
+            }
+            let total = u64::from(c)
+                .saturating_add(extra_count)
+                .min(MAX_BUCKET_COUNT);
+            if total != 0 {
+                f(slot, total);
+            }
+        }
+        while ei > 0 {
+            ei -= 1;
+            let b = self.extra[ei];
+            f(b.slot(), b.count());
+        }
+    }
+
     pub(crate) fn count(&self) -> u64 {
         let mut total = self.under.saturating_add(self.over);
         self.for_each_bucket(|_, c| total = total.saturating_add(c));
@@ -916,14 +986,26 @@ impl AccumHist {
                 hist.merge(o);
             }
             (Self::Sparse { hist, .. } | Self::SparseCapped(hist), Self::Dense(o)) => {
-                if !o.is_empty() {
-                    let mut buckets = Vec::with_capacity(
-                        o.extra.len() + o.counts.iter().filter(|&&c| c != 0).count(),
-                    );
-                    o.for_each_bucket(|slot, total| buckets.push(Bucket::new(slot, total)));
-                    hist.merge_parts([o.under, o.over], [o.min, o.max], &buckets);
-                }
+                hist.merge_dense(o);
             }
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.is_empty(),
+            Self::Dense(d) => d.is_empty(),
+        }
+    }
+
+    #[inline]
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn max(&self) -> i64 {
+        match self {
+            Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.max,
+            Self::Dense(d) => d.max,
         }
     }
 
@@ -935,7 +1017,7 @@ impl AccumHist {
         }
     }
 
-    #[cfg(test)]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn encode_into(&self, out: &mut Vec<u8>) -> bool {
         match self {
             Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.encode_into(out),
@@ -1438,5 +1520,186 @@ mod tests {
         assert_eq!(sat_bytes, sat_plain_bytes);
         assert_eq!(sat.count(), MAX_BUCKET_COUNT);
         assert_eq!(sat.into_hist(), sat_plain);
+    }
+
+    fn accum_variants(h: &Hist) -> [AccumHist; 3] {
+        [
+            AccumHist::Sparse {
+                hist: h.clone(),
+                obs: 0,
+            },
+            AccumHist::SparseCapped(h.clone()),
+            AccumHist::Dense(DenseHist::from_hist(h.clone())),
+        ]
+    }
+
+    #[test]
+    fn accum_hist_is_empty_and_max_match_hist() {
+        let mut hists = vec![Hist::default()];
+        let mut under_only = Hist::default();
+        under_only.add(-5);
+        hists.push(under_only);
+
+        let mut over_only = Hist::default();
+        over_only.add(LIMIT + 50);
+        hists.push(over_only);
+
+        let mut neg_slot = Hist::default();
+        neg_slot.add(25);
+        hists.push(neg_slot);
+
+        let mut in_range = Hist::default();
+        in_range.add(BOUNDS[42]);
+        hists.push(in_range);
+
+        let mut overflow_slot = Hist::default();
+        overflow_slot.add(80_000_000);
+        hists.push(overflow_slot);
+
+        let mut all_kinds = Hist::default();
+        for v in [
+            -(LIMIT + 10),
+            0,
+            12,
+            BOUNDS[0],
+            BOUNDS[BUCKETS - 1],
+            90_000_000,
+            LIMIT + 10,
+        ] {
+            all_kinds.add(v);
+        }
+        hists.push(all_kinds);
+
+        for h in &hists {
+            for acc in accum_variants(h) {
+                assert_eq!(acc.is_empty(), h.is_empty());
+                assert_eq!(acc.max(), h.max);
+            }
+        }
+    }
+
+    #[test]
+    fn accum_hist_encode_into_matches_to_bytes_all_variants() {
+        let empty = Hist::default();
+        for acc in accum_variants(&empty) {
+            let mut out = vec![0xAA, 0xBB];
+            assert!(!acc.encode_into(&mut out));
+            assert_eq!(out, vec![0xAA, 0xBB]);
+            assert_eq!(acc.to_bytes(), None);
+        }
+
+        let mut populated = Hist::default();
+        for v in [
+            -10,
+            0,
+            15,
+            BOUNDS[0],
+            BOUNDS[17],
+            BOUNDS[BUCKETS - 1],
+            70_000_000,
+            LIMIT + 99,
+        ] {
+            populated.add(v);
+        }
+        let expected = populated.to_bytes().unwrap();
+        for acc in accum_variants(&populated) {
+            let mut out = vec![0xAA, 0xBB];
+            assert!(acc.encode_into(&mut out));
+            assert_eq!(&out[..2], &[0xAA, 0xBB]);
+            assert_eq!(&out[2..], expected.as_slice());
+            assert_eq!(acc.to_bytes().as_deref(), Some(expected.as_slice()));
+        }
+    }
+
+    #[test]
+    fn accum_hist_merge_matches_hist_all_variant_pairs() {
+        let over_s = BUCKETS as i16 + 5;
+        let overflow_count = u64::from(u32::MAX) + 5;
+        let samples = [
+            Hist::default(),
+            Hist {
+                under: 2,
+                over: 3,
+                min: -LIMIT,
+                max: LIMIT,
+                buckets: Vec::new(),
+            },
+            Hist {
+                under: 1,
+                over: 0,
+                min: 10,
+                max: 2_000,
+                buckets: vec![Bucket::new(-50, 2), Bucket::new(0, 3), Bucket::new(10, 4)],
+            },
+            Hist {
+                under: 0,
+                over: 4,
+                min: 20,
+                max: 90_000_000,
+                buckets: vec![
+                    Bucket::new(-10, 5),
+                    Bucket::new(5, 6),
+                    Bucket::new(10, 7),
+                    Bucket::new(20, 8),
+                    Bucket::new(BUCKETS as i16 - 1, 9),
+                    Bucket::new(over_s, 11),
+                ],
+            },
+            Hist {
+                under: 0,
+                over: 0,
+                min: BOUNDS[7],
+                max: 120_000_000,
+                buckets: vec![
+                    Bucket::new(7, overflow_count),
+                    Bucket::new(10, MAX_BUCKET_COUNT - 2),
+                    Bucket::new(over_s + 3, 2),
+                ],
+            },
+            Hist {
+                under: 0,
+                over: 0,
+                min: BOUNDS[7],
+                max: BOUNDS[10],
+                buckets: vec![Bucket::new(7, 12), Bucket::new(10, 5)],
+            },
+        ];
+
+        for lhs_h in &samples {
+            for rhs_h in &samples {
+                let mut expected = lhs_h.clone();
+                expected.merge(rhs_h);
+                let expected_bytes = expected.to_bytes();
+                let rhs_variants = accum_variants(rhs_h);
+                for (li, mut lhs) in accum_variants(lhs_h).into_iter().enumerate() {
+                    let was_sparse = matches!(lhs, AccumHist::Sparse { .. });
+                    let was_capped = matches!(lhs, AccumHist::SparseCapped(_));
+                    for rhs in &rhs_variants {
+                        let mut actual = lhs.clone();
+                        actual.merge(rhs);
+                        if was_sparse {
+                            assert!(matches!(actual, AccumHist::Sparse { .. }));
+                        } else if was_capped {
+                            assert!(matches!(actual, AccumHist::SparseCapped(_)));
+                        }
+                        assert_eq!(actual.is_empty(), expected.is_empty());
+                        assert_eq!(actual.max(), expected.max);
+                        assert_eq!(actual.count(), expected.count());
+                        assert_eq!(actual.to_bytes(), expected_bytes);
+                        let mut encoded = Vec::new();
+                        assert_eq!(actual.encode_into(&mut encoded), expected_bytes.is_some());
+                        assert_eq!(
+                            (!encoded.is_empty()).then_some(encoded),
+                            expected_bytes,
+                            "li={li}"
+                        );
+                        assert_eq!(actual.into_hist(), expected);
+                    }
+                    lhs.merge(&rhs_variants[2]);
+                    assert_eq!(lhs.to_bytes(), expected_bytes);
+                    assert_eq!(lhs.into_hist(), expected);
+                }
+            }
+        }
     }
 }

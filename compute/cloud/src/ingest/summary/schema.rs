@@ -608,39 +608,6 @@ impl OutSink {
             err: None,
         }
     }
-
-    fn write(&mut self, mut batch: RecordBatch) {
-        if self.err.is_some() || batch.num_rows() == 0 {
-            return;
-        }
-        if self.has_shield_join {
-            let mut fields = batch.schema().fields().to_vec();
-            fields.push(Arc::new(Field::new(SHIELD_JOIN, DataType::Binary, true)));
-            let mut arrays = batch.columns().to_vec();
-            let col: ArrayRef = if let Some(legs) = self.first_shield_legs.take() {
-                let mut b = BinaryBuilder::with_capacity(batch.num_rows(), legs.len());
-                b.append_value(legs);
-                b.append_nulls(batch.num_rows() - 1);
-                Arc::new(b.finish())
-            } else {
-                Arc::new(arrow_array::new_null_array(
-                    &DataType::Binary,
-                    batch.num_rows(),
-                ))
-            };
-            arrays.push(col);
-            match RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays) {
-                Ok(b) => batch = b,
-                Err(_) => {
-                    self.err = Some("summary_batch".into());
-                    return;
-                }
-            }
-        }
-        if let Err(e) = self.writer.write_row_group(&batch) {
-            self.err = Some(e);
-        }
-    }
 }
 
 pub(in crate::ingest) struct Out {
@@ -663,6 +630,17 @@ impl Col {
             Col::Bool(b) => b.append_nulls(n),
             Col::Ts(b) => b.append_nulls(n),
             Col::Bin(b) => b.append_nulls(n),
+        }
+    }
+
+    fn finish_array(&mut self) -> ArrayRef {
+        match self {
+            Col::Utf8(b) => Arc::new(b.finish()),
+            Col::I64(b) => Arc::new(b.finish()),
+            Col::F64(b) => Arc::new(b.finish()),
+            Col::Bool(b) => Arc::new(b.finish()),
+            Col::Ts(b) => Arc::new(b.finish()),
+            Col::Bin(b) => Arc::new(b.finish()),
         }
     }
 }
@@ -701,50 +679,52 @@ impl Out {
         }
     }
 
-    fn take_batch(&mut self) -> Result<RecordBatch, String> {
-        let rows = std::mem::take(&mut self.rows);
-        let lens = std::mem::replace(&mut self.lens, [0; NCOLS]);
-        let mut cols = std::mem::replace(&mut self.cols, Self::empty_cols());
-        for (col, len) in cols.iter_mut().zip(lens) {
-            col.append_nulls(rows - len);
-        }
-        let arrays: Vec<ArrayRef> = cols
-            .into_iter()
-            .map(|col| -> ArrayRef {
-                match col {
-                    Col::Utf8(mut b) => Arc::new(b.finish()),
-                    Col::I64(mut b) => Arc::new(b.finish()),
-                    Col::F64(mut b) => Arc::new(b.finish()),
-                    Col::Bool(mut b) => Arc::new(b.finish()),
-                    Col::Ts(mut b) => Arc::new(b.finish()),
-                    Col::Bin(mut b) => Arc::new(b.finish()),
-                }
-            })
-            .collect();
-        RecordBatch::try_new(schema(), arrays).map_err(|_| "summary_batch".into())
-    }
-
     pub(in crate::ingest) fn flush(&mut self) {
-        if self.rows == 0 || self.sink.is_none() {
+        let Some(sink) = self.sink.as_mut() else {
+            return;
+        };
+        if self.rows == 0 {
             return;
         }
-        if self.sink.as_ref().is_some_and(|s| s.err.is_some()) {
+        if sink.err.is_some() {
             self.rows = 0;
             self.lens = [0; NCOLS];
             self.cols = Self::empty_cols();
             return;
         }
-        let batch = match self.take_batch() {
-            Ok(b) => b,
-            Err(e) => {
-                if let Some(s) = self.sink.as_mut() {
-                    s.err = Some(e);
+        let rows = std::mem::take(&mut self.rows);
+        let lens = std::mem::replace(&mut self.lens, [0; NCOLS]);
+        let cols = &mut self.cols;
+        let has_shield_join = sink.has_shield_join;
+        let first_shield_legs = &mut sink.first_shield_legs;
+        let res = sink.writer.write_row_group_with(rows, |idx, field| {
+            if idx < NCOLS {
+                if lens[idx] == 0 {
+                    return Ok(arrow_array::new_null_array(field.data_type(), rows));
                 }
-                return;
+                let owed = rows - lens[idx];
+                if owed > 0 {
+                    cols[idx].append_nulls(owed);
+                }
+                Ok(cols[idx].finish_array())
+            } else if idx == NCOLS && has_shield_join {
+                if let Some(legs) = first_shield_legs.take() {
+                    let mut b = BinaryBuilder::with_capacity(rows, legs.len());
+                    b.append_value(legs);
+                    if rows > 1 {
+                        b.append_nulls(rows - 1);
+                    }
+                    Ok(Arc::new(b.finish()))
+                } else {
+                    Ok(arrow_array::new_null_array(field.data_type(), rows))
+                }
+            } else {
+                Err("summary_batch".into())
             }
-        };
-        if let Some(sink) = self.sink.as_mut() {
-            sink.write(batch);
+        });
+        if let Err(e) = res {
+            sink.err = Some(e);
+            self.cols = Self::empty_cols();
         }
     }
 
@@ -770,32 +750,44 @@ impl Out {
             let owed = self.rows - self.lens[c];
             let pushed = match (&mut self.cols[c], value) {
                 (Col::Utf8(b), V::S(s)) => {
-                    b.append_nulls(owed);
+                    if owed > 0 {
+                        b.append_nulls(owed);
+                    }
                     b.append_value(s);
                     true
                 }
                 (Col::I64(b), V::I(i)) => {
-                    b.append_nulls(owed);
+                    if owed > 0 {
+                        b.append_nulls(owed);
+                    }
                     b.append_value(i);
                     true
                 }
                 (Col::F64(b), V::F(f)) => {
-                    b.append_nulls(owed);
+                    if owed > 0 {
+                        b.append_nulls(owed);
+                    }
                     b.append_value(f);
                     true
                 }
                 (Col::Bool(b), V::B(x)) => {
-                    b.append_nulls(owed);
+                    if owed > 0 {
+                        b.append_nulls(owed);
+                    }
                     b.append_value(x);
                     true
                 }
                 (Col::Ts(b), V::I(i)) => {
-                    b.append_nulls(owed);
+                    if owed > 0 {
+                        b.append_nulls(owed);
+                    }
                     b.append_value(i);
                     true
                 }
                 (Col::Bin(b), V::Bin(x)) => {
-                    b.append_nulls(owed);
+                    if owed > 0 {
+                        b.append_nulls(owed);
+                    }
                     b.append_value(x);
                     true
                 }
@@ -824,24 +816,24 @@ impl Out {
     }
 
     pub(in crate::ingest) fn finish(mut self) -> Result<RecordBatch, String> {
-        for (col, len) in self.cols.iter_mut().zip(self.lens) {
-            col.append_nulls(self.rows - len);
-        }
+        let schema = schema();
         let arrays: Vec<ArrayRef> = self
             .cols
-            .into_iter()
-            .map(|col| -> ArrayRef {
-                match col {
-                    Col::Utf8(mut b) => Arc::new(b.finish()),
-                    Col::I64(mut b) => Arc::new(b.finish()),
-                    Col::F64(mut b) => Arc::new(b.finish()),
-                    Col::Bool(mut b) => Arc::new(b.finish()),
-                    Col::Ts(mut b) => Arc::new(b.finish()),
-                    Col::Bin(mut b) => Arc::new(b.finish()),
+            .iter_mut()
+            .zip(self.lens)
+            .zip(schema.fields())
+            .map(|((col, len), field)| {
+                if len == 0 {
+                    return arrow_array::new_null_array(field.data_type(), self.rows);
                 }
+                let owed = self.rows - len;
+                if owed > 0 {
+                    col.append_nulls(owed);
+                }
+                col.finish_array()
             })
             .collect();
-        RecordBatch::try_new(schema(), arrays).map_err(|_| "summary_batch".into())
+        RecordBatch::try_new(schema, arrays).map_err(|_| "summary_batch".into())
     }
 }
 
@@ -871,10 +863,51 @@ pub(super) fn virtual_csv_source(field: &str) -> Option<&'static str> {
         .copied()
 }
 
+pub(super) struct RowBuf<'a, const N: usize> {
+    buf: [(C, V<'a>); N],
+    len: usize,
+}
+
+impl<'a, const N: usize> RowBuf<'a, N> {
+    pub(super) fn new() -> Self {
+        Self {
+            buf: [(C::Bundle, V::Null); N],
+            len: 0,
+        }
+    }
+
+    pub(super) fn push(&mut self, c: C, v: V<'a>) {
+        self.buf[self.len] = (c, v);
+        self.len += 1;
+    }
+
+    pub(super) fn extend_from_slice(&mut self, items: &[(C, V<'a>)]) {
+        let end = self.len + items.len();
+        self.buf[self.len..end].copy_from_slice(items);
+        self.len = end;
+    }
+
+    pub(super) fn as_slice(&self) -> &[(C, V<'a>)] {
+        &self.buf[..self.len]
+    }
+}
+
 pub(super) fn push_hists<'b>(row: &mut Vec<(C, V<'b>)>, cols: &[C], blobs: &'b [Option<Vec<u8>>]) {
     for (&c, blob) in cols.iter().zip(blobs) {
         if let Some(b) = blob {
             row.push((c, V::Bin(b)));
+        }
+    }
+}
+
+pub(super) fn push_hist_slices<'b, const N: usize>(
+    row: &mut RowBuf<'b, N>,
+    cols: &[C],
+    blobs: &'b [Option<Vec<u8>>],
+) {
+    for (&c, blob) in cols.iter().zip(blobs) {
+        if let Some(b) = blob {
+            row.push(c, V::Bin(b));
         }
     }
 }
@@ -911,3 +944,241 @@ pub(in crate::ingest) const SOURCE_CAPTURE_PROOF: &str = "!capture:bounded_v1";
 pub(in crate::ingest) const SHIELD_JOIN: &str = "shield_join_v1";
 pub(in crate::ingest) const SHIELD_LEG_BYTES: usize = 24;
 pub(in crate::ingest) const SHIELD_JOIN_LIMIT: usize = 65_536 * SHIELD_LEG_BYTES;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Array, BinaryArray, StringArray, TimestampMillisecondArray};
+    use bytes::Bytes;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    fn append_shield_join(batch: RecordBatch, legs: Option<&[u8]>) -> RecordBatch {
+        let mut fields = batch.schema().fields().to_vec();
+        fields.push(Arc::new(Field::new(SHIELD_JOIN, DataType::Binary, true)));
+        let mut arrays = batch.columns().to_vec();
+        let col: ArrayRef = if let Some(legs) = legs {
+            let mut b = BinaryBuilder::with_capacity(batch.num_rows(), legs.len());
+            b.append_value(legs);
+            if batch.num_rows() > 1 {
+                b.append_nulls(batch.num_rows() - 1);
+            }
+            Arc::new(b.finish())
+        } else {
+            arrow_array::new_null_array(&DataType::Binary, batch.num_rows())
+        };
+        arrays.push(col);
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
+    }
+
+    #[test]
+    fn null_array_preserves_utc_timezone() {
+        let ts_ty = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
+        let arr = arrow_array::new_null_array(&ts_ty, 3);
+        assert_eq!(arr.data_type(), &ts_ty);
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr.null_count(), 3);
+
+        let empty = arrow_array::new_null_array(&ts_ty, 0);
+        assert_eq!(empty.data_type(), &ts_ty);
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.null_count(), 0);
+    }
+
+    #[test]
+    fn out_flush_streams_row_groups_byte_identically_to_record_batch() {
+        let ts_ty = DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()));
+        let legs = vec![7u8; SHIELD_LEG_BYTES];
+        let mut fields = schema().fields().to_vec();
+        fields.push(Arc::new(Field::new(SHIELD_JOIN, DataType::Binary, true)));
+        let out_schema = Arc::new(Schema::new(fields));
+
+        let rows: Vec<Vec<(C, V<'_>)>> = vec![
+            vec![
+                (C::Bundle, V::S("overview")),
+                (C::Bucket, V::I(1_700_000_000_000)),
+                (C::Requests, V::I(10)),
+                (C::Truncated, V::B(false)),
+                (C::TtfbSum, V::F(1.5)),
+            ],
+            vec![(C::Bundle, V::S("time_series")), (C::Requests, V::I(20))],
+            vec![
+                (C::Bundle, V::S("all_fields")),
+                (C::FieldName, V::S("status")),
+                (C::Value, V::S("200")),
+                (C::Count, V::I(5)),
+                (C::IpSketch, V::Bin(b"sk")),
+            ],
+            vec![
+                (C::Bundle, V::S("all_fields")),
+                (C::Value, V::S("404")),
+                (C::Count, V::I(3)),
+                (C::Truncated, V::B(true)),
+                (C::TtfbSum, V::F(2.5)),
+            ],
+            vec![
+                (C::Bundle, V::S("overview")),
+                (C::Bucket, V::I(1_700_000_060_000)),
+                (C::Requests, V::I(30)),
+            ],
+        ];
+
+        let stream_writer = crate::ingest::convert::SummaryBatchWriter::try_new_with_zstd_level(
+            out_schema.clone(),
+            vec![],
+            true,
+            -1,
+        )
+        .unwrap();
+        let mut streamed_out = Out::with_sink(OutSink::new(stream_writer, 2, Some(legs.clone())));
+        for row in &rows {
+            streamed_out.push(row);
+        }
+        let streamed = streamed_out.finish_writer().unwrap();
+
+        let mut ref_writer = crate::ingest::convert::SummaryBatchWriter::try_new_with_zstd_level(
+            out_schema,
+            vec![],
+            true,
+            -1,
+        )
+        .unwrap();
+        for (rg_idx, chunk) in rows.chunks(2).enumerate() {
+            let mut rg = Out::new();
+            for row in chunk {
+                rg.push(row);
+            }
+            let batch = append_shield_join(
+                rg.finish().unwrap(),
+                (rg_idx == 0).then_some(legs.as_slice()),
+            );
+            ref_writer.write_row_group(&batch).unwrap();
+        }
+        let reference = ref_writer.finish().unwrap();
+
+        assert_eq!(streamed, reference);
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(streamed)).unwrap();
+        assert_eq!(reader.metadata().num_row_groups(), 3);
+        assert_eq!(
+            reader
+                .schema()
+                .field_with_name("bucket")
+                .unwrap()
+                .data_type(),
+            &ts_ty
+        );
+        assert_eq!(
+            reader
+                .schema()
+                .field_with_name(SHIELD_JOIN)
+                .unwrap()
+                .data_type(),
+            &DataType::Binary
+        );
+        let mut row_idx = 0usize;
+        for part in reader.build().unwrap() {
+            let batch = part.unwrap();
+            let bundles = batch
+                .column_by_name("bundle")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let buckets = batch
+                .column_by_name("bucket")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<TimestampMillisecondArray>()
+                .unwrap();
+            let joins = batch
+                .column_by_name(SHIELD_JOIN)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<BinaryArray>()
+                .unwrap();
+            for r in 0..batch.num_rows() {
+                assert!(!bundles.is_null(r));
+                match row_idx {
+                    0 => {
+                        assert_eq!(buckets.value(r), 1_700_000_000_000);
+                        assert_eq!(joins.value(r), legs.as_slice());
+                    }
+                    4 => {
+                        assert_eq!(buckets.value(r), 1_700_000_060_000);
+                        assert!(joins.is_null(r));
+                    }
+                    _ => {
+                        assert!(buckets.is_null(r));
+                        assert!(joins.is_null(r));
+                    }
+                }
+                row_idx += 1;
+            }
+        }
+        assert_eq!(row_idx, 5);
+    }
+
+    #[test]
+    fn out_flush_error_resets_builders_cleanly() {
+        let mut fields = schema().fields().to_vec();
+        fields.push(Arc::new(Field::new(SHIELD_JOIN, DataType::Binary, true)));
+        fields.push(Arc::new(Field::new("extra", DataType::Int64, true)));
+        let bad_writer = crate::ingest::convert::SummaryBatchWriter::try_new_with_zstd_level(
+            Arc::new(Schema::new(fields)),
+            vec![],
+            true,
+            -1,
+        )
+        .unwrap();
+        let mut out = Out::with_sink(OutSink::new(
+            bad_writer,
+            10,
+            Some(vec![1u8; SHIELD_LEG_BYTES]),
+        ));
+        out.push(&[(C::Bundle, V::S("overview")), (C::Bucket, V::I(123))]);
+        out.flush();
+        assert!(out.is_empty());
+        assert_eq!(out.lens, [0; NCOLS]);
+        assert_eq!(out.cols.len(), NCOLS);
+        assert_eq!(
+            out.sink.as_ref().and_then(|s| s.err.as_deref()),
+            Some("summary_batch")
+        );
+        out.push(&[(C::Bundle, V::S("overview")), (C::Bucket, V::I(456))]);
+        assert_eq!(out.finish_writer().unwrap_err(), "summary_batch");
+    }
+
+    #[test]
+    fn row_buf_and_push_hist_slices_match_vec_push_hists() {
+        let blobs: [Option<Vec<u8>>; 5] = [
+            Some(vec![1, 2, 3]),
+            None,
+            Some(vec![4, 5]),
+            None,
+            Some(vec![6]),
+        ];
+        let mut vec_row: Vec<(C, V<'_>)> = vec![
+            (C::Bundle, V::S("overview")),
+            (C::Bucket, V::I(1_700_000_000_000)),
+            (C::Requests, V::I(7)),
+        ];
+        push_hists(&mut vec_row, &HIST_COLS, &blobs);
+
+        let mut stack_row: RowBuf<'_, 8> = RowBuf::new();
+        stack_row.extend_from_slice(&[
+            (C::Bundle, V::S("overview")),
+            (C::Bucket, V::I(1_700_000_000_000)),
+        ]);
+        stack_row.push(C::Requests, V::I(7));
+        push_hist_slices(&mut stack_row, &HIST_COLS, &blobs);
+
+        let mut out = Out::new();
+        out.push(&vec_row);
+        out.push(stack_row.as_slice());
+        let batch = out.finish().unwrap();
+        assert_eq!(batch.num_rows(), 2);
+        for col in batch.columns() {
+            assert_eq!(col.slice(0, 1).as_ref(), col.slice(1, 1).as_ref());
+        }
+    }
+}
