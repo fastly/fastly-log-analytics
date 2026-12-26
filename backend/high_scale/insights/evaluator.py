@@ -158,7 +158,11 @@ def _invalidate_history_on_ingest(service_id: str) -> int:
 
 
 def _invalidate_finished_hours(service_id: str) -> int:
-    return _clear_service(service_id, _INSIGHTS_HOUR_HISTORY_CACHE, _INSIGHTS_HOUR_COVERAGE_CACHE)
+    from backend.high_scale.postgres_control.insights_hour_cache import delete_insights_hour_history
+
+    return _clear_service(
+        service_id, _INSIGHTS_HOUR_HISTORY_CACHE, _INSIGHTS_HOUR_COVERAGE_CACHE
+    ) + delete_insights_hour_history(service_id)
 
 
 register_service_cache_invalidator(_invalidate_history_on_ingest)

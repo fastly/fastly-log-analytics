@@ -2539,8 +2539,9 @@ def test_insights_hour_history_pg_cache_roundtrip_guards_and_fallback(
                 }
 
     class _FakePgResult:
-        def __init__(self, rows: list[dict[str, Any]]) -> None:
+        def __init__(self, rows: list[dict[str, Any]], rowcount: int = 0) -> None:
             self._rows = rows
+            self.rowcount = rowcount
 
         def fetchall(self) -> list[dict[str, Any]]:
             return self._rows
@@ -2571,7 +2572,18 @@ def test_insights_hour_history_pg_cache_roundtrip_guards_and_fallback(
                 return _FailWriteCursor(self._store)
             return _FakePgCursor(self._store)
 
-        def execute(self, sql: str, params: tuple[Any, ...]) -> _FakePgResult:
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _FakePgResult:
+            if sql.startswith("DELETE FROM high_scale_insights_hour_history"):
+                if self._fail_writes:
+                    raise RuntimeError("pg delete blip")
+                if "WHERE service_id = %s" in sql:
+                    (sid,) = params
+                    keys = [k for k in self._store if k[0] == sid]
+                else:
+                    keys = list(self._store)
+                for key in keys:
+                    del self._store[key]
+                return _FakePgResult([], rowcount=len(keys))
             if self._fail_reads:
                 raise RuntimeError("pg read blip")
             assert "hour_epoch = ANY(%s)" in sql
@@ -2591,10 +2603,15 @@ def test_insights_hour_history_pg_cache_roundtrip_guards_and_fallback(
             self.calls += 1
             yield _FakePgConn(self.store, fail_reads=self.fail_reads, fail_writes=self.fail_writes)
 
+    from backend.core.metadata import pg_pool as pg_pool_mod
+    from backend.repositories.utils.response_cache import invalidate_service_cache
+
     pool = _FakePgPool()
+    pool_before = pg_pool_mod._pool
     monkeypatch.setenv("METADATA_DSN", "postgresql://fake/test")
     monkeypatch.setattr(insights_hour_cache, "get_pg_pool", lambda: pool)
     monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.list_configs", lambda: [])
     monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: list(ALL_FIELDS))
     monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
     hs_eval._INSIGHTS_HISTORY_CACHE.clear()
@@ -2750,9 +2767,22 @@ def test_insights_hour_history_pg_cache_roundtrip_guards_and_fallback(
     assert "pg write failed" in caplog.text
     pool.fail_writes = False
 
-    # 8. METADATA_DSN unset skips PG completely.
+    # 8. scope="ingest" keeps PG rows; scope="all" deletes only that service's rows.
+    other_sid = "svc-other-pg-hour"
+    insights_hour_cache.store_insights_hour_history(
+        other_sid, del_gen, "request_facts", {h1: {"empty": True, "requests": 0}}
+    )
+    invalidate_service_cache(sid, scope="ingest")
+    assert h1 in insights_hour_cache.load_insights_hour_history(sid, del_gen, "request_facts", [h1])
+    invalidate_service_cache(sid)
+    assert insights_hour_cache.load_insights_hour_history(sid, del_gen, "request_facts", [h1, h2, h3]) == {}
+    assert h1 in insights_hour_cache.load_insights_hour_history(other_sid, del_gen, "request_facts", [h1])
+
+    # 9. METADATA_DSN unset skips PG completely.
     monkeypatch.delenv("METADATA_DSN", raising=False)
     calls_before = pool.calls
     assert insights_hour_cache.load_insights_hour_history(sid, del_gen, "request_facts", [h1]) == {}
     insights_hour_cache.store_insights_hour_history(sid, del_gen, "request_facts", {h1: {"empty": True, "requests": 0}})
+    assert insights_hour_cache.delete_insights_hour_history(other_sid) == 0
     assert pool.calls == calls_before
+    assert pg_pool_mod._pool is pool_before
