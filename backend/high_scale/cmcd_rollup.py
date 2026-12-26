@@ -708,7 +708,8 @@ def try_cmcd_rollup_aggregates(
 
     uncovered_has_events = False
     if uncovered_spans:
-        assert raw_gap_probe_fn is not None
+        if raw_gap_probe_fn is None:
+            raise RuntimeError("raw_gap_probe_fn must be provided when uncovered_spans is non-empty")
         gap_probe = trace.run(
             "gap_probe",
             lambda: raw_gap_probe_fn(uncovered_spans),
