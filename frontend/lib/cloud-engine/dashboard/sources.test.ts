@@ -24,7 +24,7 @@ import {
 import { FILTERED_CACHE_NAME } from "./filtered-cache";
 import { rangedReadsOnly } from "./test-fixtures";
 import { MissingCloudFileError } from "./file-errors";
-import { invalidateManifestRecent, observeManifestCommit } from "./manifest";
+import { fetchManifest, invalidateManifestRecent, observeManifestCommit } from "./manifest";
 import {
   STORE_META_CACHE,
   readStoreError,
@@ -3582,5 +3582,62 @@ describe("transient HTTP retries in fetchRange and fetchFile", () => {
     expect(inits[1].cache).toBeUndefined();
     expect(inits[2].url).toContain("/api/file?");
     expect(inits[2].cache).toBe("no-store");
+  });
+
+  it("passes cache: 'no-store' on fetchJson only when fresh=1, including stale catalog_generation retries", async () => {
+    vi.useFakeTimers();
+    const flush = async () => {
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    };
+    try {
+      const seen: Array<{ url: URL; cache: RequestCache | undefined }> = [];
+      const from = "2026-01-10T00:00:00.000Z";
+      const to = "2026-01-10T01:00:00.000Z";
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = new URL(String(input), "http://localhost");
+          seen.push({ url, cache: init?.cache });
+          if (url.searchParams.get("fresh") === "1") {
+            return Response.json({
+              files: [{ key: "fresh.parquet", start: from, end: to, size: 10, rows: 1 }],
+              next_cursor: null,
+              complete: true,
+              catalog_generation: 8,
+            });
+          }
+          return Response.json({
+            files: [{ key: "stale.parquet", start: from, end: to, size: 10, rows: 1 }],
+            next_cursor: null,
+            complete: true,
+            catalog_generation: 7,
+          });
+        }),
+      );
+      const source = browserSource("");
+
+      await source.fetchJson(`/api/files?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&refresh=1`);
+      expect(seen[0].cache).toBeUndefined();
+
+      seen.length = 0;
+      observeManifestCommit(source.fetchJson, { type: "ready", generation: 8 });
+      const pending = fetchManifest(source.fetchJson, from, to);
+      await flush();
+      expect(seen).toHaveLength(1);
+      expect(seen[0].url.searchParams.get("fresh")).toBeNull();
+      expect(seen[0].cache).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(250);
+      await flush();
+      expect(seen).toHaveLength(2);
+      expect(seen[1].url.searchParams.get("fresh")).toBe("1");
+      expect(seen[1].cache).toBe("no-store");
+      await expect(pending).resolves.toMatchObject({
+        files: [expect.objectContaining({ key: "fresh.parquet" })],
+        catalogGeneration: 8,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -1195,6 +1195,8 @@ async function fetchCatalogManifestUncached(
             reset !== (requirements.get(identity)?.reset ?? 0)
           )
             throw new Error("File manifest cache identity changed during discovery");
+          resynced = true;
+          activeDeltaBase = undefined;
           continue;
         }
         throw new ManifestRequestError(503, "catalog_head_behind");
