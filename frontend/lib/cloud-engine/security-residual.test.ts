@@ -6,7 +6,13 @@ import { wholeFileIdentity } from "./dashboard/projected-read";
 import type { SummaryProjectionSource } from "./dashboard/summary-projection";
 import { LARGE_WHOLE_MIN_BYTES } from "./fetch-lanes";
 import { toFiniteNumber } from "./residual-primitives";
-import { readSecurityResidual, readTlsPopulatedForIntervals, toNum } from "./security-residual";
+import {
+  readSecurityResidual,
+  readTlsPopulatedForIntervals,
+  SECURITY_RESIDUAL_MAX_BYTES,
+  toNum,
+} from "./security-residual";
+import { planSummaryFirstRollup } from "./dashboard/rollup-query";
 
 const INVALID_DATE = new Date(Number.NaN);
 
@@ -125,5 +131,40 @@ describe("security-residual whole-file cache identity", () => {
       expectedEtag: file.etag,
     });
     expect(calls).toEqual([`hasFile:${file.key}`, `fetchFile:${file.key}`]);
+  });
+});
+
+describe("SECURITY_RESIDUAL_MAX_BYTES", () => {
+  it("matches the 64 MiB residual budget and keeps 32-64 MiB residual plans summary-first", () => {
+    expect(SECURITY_RESIDUAL_MAX_BYTES).toBe(64 * 1024 * 1024);
+
+    const t0 = Date.UTC(2026, 11, 22, 10, 0, 0);
+    const t1 = t0 + 3_600_000;
+    const t2 = t1 + 3_600_000;
+    const sumKey = "processed/summary_bundle/request/year=2026/month=12/day=22/hour_bundle=10-c1-n10-h1.parquet";
+    const summaryFiles: ManifestFile[] = [
+      { key: sumKey, start: new Date(t0).toISOString(), end: new Date(t1).toISOString(), size: 1024, rows: 10, kind: "hour", sources: 1 },
+    ];
+    const residualBytes = 40 * 1024 * 1024;
+    const rawFiles: ManifestFile[] = [
+      { key: "raw/hour10.parquet", start: new Date(t0).toISOString(), end: new Date(t1).toISOString(), size: 2048, rows: 10 },
+      { key: "raw/hour11.parquet", start: new Date(t1).toISOString(), end: new Date(t2).toISOString(), size: residualBytes, rows: 100 },
+    ];
+
+    const plan = planSummaryFirstRollup(rawFiles, summaryFiles, t0, t2, {
+      residualBytes: SECURITY_RESIDUAL_MAX_BYTES,
+    });
+    expect(plan).not.toBeNull();
+    expect(plan!.files.map((use) => use.file.key)).toEqual([sumKey]);
+    expect(plan!.residual?.map((file) => file.key)).toEqual(["raw/hour11.parquet"]);
+
+    const overBudget = planSummaryFirstRollup(
+      [rawFiles[0], { ...rawFiles[1], size: SECURITY_RESIDUAL_MAX_BYTES + 1 }],
+      summaryFiles,
+      t0,
+      t2,
+      { residualBytes: SECURITY_RESIDUAL_MAX_BYTES },
+    );
+    expect(overBudget).toBeNull();
   });
 });

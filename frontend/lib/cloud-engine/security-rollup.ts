@@ -694,7 +694,20 @@ export function clearSecurityRollupCache(): void {
   inflightSecurityQueries.clear();
   decoded.clear();
   rawSummaryFiles.clear();
+  warnedSecurityFallbacks.clear();
   clearSecurityResidualCache();
+}
+
+const MAX_WARNED_FALLBACKS = 256;
+const warnedSecurityFallbacks = new Set<string>();
+
+function warnSecurityFallback(gate: string, info?: string): void {
+  if (warnedSecurityFallbacks.has(gate)) return;
+  if (warnedSecurityFallbacks.size >= MAX_WARNED_FALLBACKS) {
+    warnedSecurityFallbacks.clear();
+  }
+  warnedSecurityFallbacks.add(gate);
+  console.warn(`fla: /security summary fallback (${gate}${info ? `: ${info}` : ""}); reading raw Parquet`);
 }
 
 export function getOrLaunchSharedWork<T>(
@@ -872,7 +885,10 @@ async function executeSecurityRollupQuery(
         );
     controller.signal.throwIfAborted();
     if (callEpoch !== securityRollupEpoch) throw abortError();
-    if (!raw.complete || !summaries.complete) return null;
+    if (!raw.complete || !summaries.complete) {
+      warnSecurityFallback("manifest_incomplete", `raw=${raw.complete},summaries=${summaries.complete}`);
+      return null;
+    }
     const assertActive = () => {
       controller.signal.throwIfAborted();
       if (callEpoch !== securityRollupEpoch) throw abortError();
@@ -881,7 +897,22 @@ async function executeSecurityRollupQuery(
     for (;;) {
       const usable = summaries.files.filter((file) => !missing.has(file.key));
       const plan = planSummaryFirstRollup([...raw.files], usable, fromMs, toMs, { residualBytes: SECURITY_RESIDUAL_MAX_BYTES });
-      if (!plan || plan.files.length === 0) return null;
+      if (!plan) {
+        const unbounded = planSummaryFirstRollup([...raw.files], usable, fromMs, toMs, {
+          residualBytes: Number.MAX_SAFE_INTEGER,
+        });
+        const unboundedBytes = unbounded?.residual?.reduce((sum, file) => sum + (file.size >= 0 ? file.size : Infinity), 0) ?? 0;
+        if (unbounded && unboundedBytes > SECURITY_RESIDUAL_MAX_BYTES) {
+          warnSecurityFallback("residual_budget", `${unboundedBytes}>${SECURITY_RESIDUAL_MAX_BYTES}`);
+        } else {
+          warnSecurityFallback("plan_null");
+        }
+        return null;
+      }
+      if (plan.files.length === 0) {
+        warnSecurityFallback("plan_empty");
+        return null;
+      }
       const unbundledCount = plan.files.filter(
         (use) => !isDayBundle(use.file.key) && !isHourBundle(use.file.key),
       ).length;
@@ -916,7 +947,11 @@ async function executeSecurityRollupQuery(
         continue;
       }
       assertActive();
-      if (parts.some((part) => part === null)) return null;
+      const nullParts = parts.filter((part) => part === null).length;
+      if (nullParts > 0) {
+        warnSecurityFallback("decode_null", `${nullParts}/${parts.length}`);
+        return null;
+      }
       return {
         files: [
           ...plan.files.map((use, i) => ({ key: use.file.key, summary: parts[i]!, covers: use.covers })),
@@ -1288,13 +1323,22 @@ export async function securityAggregatesFromRollup(
   const sections = expandSecuritySections(body.sections);
   const statusFilter = statusPivotFilter(body);
   if (hasFilterValues(body.filters, body.custom_filters)) {
-    if (statusFilter === null) return null;
-    if ([...sections].some((section) => !STATUS_PIVOT_SECTIONS.has(section))) return null;
+    if (statusFilter === null) {
+      warnSecurityFallback("unsupported_filter");
+      return null;
+    }
+    if ([...sections].some((section) => !STATUS_PIVOT_SECTIONS.has(section))) {
+      warnSecurityFallback("status_pivot_section");
+      return null;
+    }
   }
   // Raw prefers a custom `client_ip` over `ip` and `proxy_type` over `p_type`; summaries hold only the latter.
   const hasCustomField = (field: string) => rollup.files.some(({ summary }) => summary.totals.has(field));
   const dataRollup = statusFilter === null ? rollup : statusSliceRollup(rollup, statusFilter);
-  if (!dataRollup) return null;
+  if (!dataRollup) {
+    warnSecurityFallback("status_slice");
+    return null;
+  }
   const effectiveTlsFallback = statusFilter === null ? rawTlsFallback : undefined;
   const out: SecurityAggregatesResponse = {
     rdns_verification_available: false,
@@ -1304,7 +1348,10 @@ export async function securityAggregatesFromRollup(
   const requests = dataRollup.files.reduce((n, { summary }) => n + summary.requests, 0);
   const maskIps = Boolean(body.mask_ips);
   const rowSections = ["top_ips_header", "wellknown_bots", "bot_efficiency", "proxies"] as const;
-  if (rowSections.some((section) => sections.has(section)) && hasCustomField("client_ip")) return null;
+  if (rowSections.some((section) => sections.has(section)) && hasCustomField("client_ip")) {
+    warnSecurityFallback("custom_field:client_ip");
+    return null;
+  }
 
   const breakdownHelpers = {
     hasCustomField,
@@ -1322,7 +1369,10 @@ export async function securityAggregatesFromRollup(
       dataRollup.files,
       breakdownHelpers,
     );
-    if (rows === null) return null;
+    if (rows === null) {
+      warnSecurityFallback(`breakdown:${spec.section}`);
+      return null;
+    }
     breakdownOut[spec.section] = rows;
   }
 
@@ -1342,7 +1392,10 @@ export async function securityAggregatesFromRollup(
     }
     if (truncatedEntries.length > 0) {
       const recovered = await effectiveTlsFallback?.(truncatedEntries);
-      if (recovered === null || recovered === undefined) return null;
+      if (recovered === null || recovered === undefined) {
+        warnSecurityFallback("tls_populated");
+        return null;
+      }
       populated += recovered;
     }
     out.fingerprint_coverage = { tls_ciphers_sha: requests > 0 ? populated / requests : 0.0 };
@@ -1355,19 +1408,28 @@ export async function securityAggregatesFromRollup(
 
   if (sections.has("conn_reuse_dist")) {
     const dist = connReuseDist(dataRollup);
-    if (!dist) return null;
+    if (!dist) {
+      warnSecurityFallback("conn_reuse");
+      return null;
+    }
     out.conn_reuse_dist = dist.items;
     if (dist.lowerBound) lowerBound.push("conn_reuse_dist");
   }
 
   if (sections.has("ipv6_adoption")) {
     const points = ipv6Adoption(dataRollup);
-    if (!points) return null;
+    if (!points) {
+      warnSecurityFallback("ipv6");
+      return null;
+    }
     out.ipv6_adoption = points;
   }
 
   if (sections.has("proxy_dist")) {
-    if (hasCustomField("proxy_type")) return null;
+    if (hasCustomField("proxy_type")) {
+      warnSecurityFallback("custom_field:proxy_type");
+      return null;
+    }
     const merged = new Map<string, number>();
     for (const [rawType, count] of sumFields(dataRollup, "p_type")) {
       if (rawType === "") continue;
@@ -1382,7 +1444,10 @@ export async function securityAggregatesFromRollup(
 
   if (sections.has("verified_bots_ts")) {
     const points = verifiedBotsTs(dataRollup, body.bucket_seconds);
-    if (!points) return null;
+    if (!points) {
+      warnSecurityFallback("verified_bots");
+      return null;
+    }
     out.verified_bots_ts = points;
     if (dataRollup.files.some(({ summary }) => summary.binsCut.has("verified_bot"))) lowerBound.push("verified_bots_ts");
   }
@@ -1390,12 +1455,18 @@ export async function securityAggregatesFromRollup(
   // The top 10 are exact even when a file kept only its top IPs: an IP in the
   // overall top 10 is in the top of the file holding its largest header.
   if (sections.has("top_ips_header")) {
-    if (!everyGroup(dataRollup, "header_ip/ip")) return null;
+    if (!everyGroup(dataRollup, "header_ip/ip")) {
+      warnSecurityFallback("header_ip");
+      return null;
+    }
     out.top_ips_header = topIpsHeader(dataRollup, maskIps);
   }
 
   const needsUa = sections.has("wellknown_bots") || sections.has("bot_efficiency");
-  if (needsUa && !everyGroup(dataRollup, "bot_ua/ua")) return null;
+  if (needsUa && !everyGroup(dataRollup, "bot_ua/ua")) {
+    warnSecurityFallback("bot_ua");
+    return null;
+  }
   const botUa = needsUa ? mergedBotUa(dataRollup) : new Map();
   const uaCut = groupCut(dataRollup, "bot_ua/ua");
   let botsPromise: Promise<WellKnownBot[]> | undefined;
@@ -1407,7 +1478,10 @@ export async function securityAggregatesFromRollup(
   }
 
   if (sections.has("bot_efficiency")) {
-    if (!dataRollup.files.every(({ summary }) => summary.totals.has(REF_STEM))) return null;
+    if (!dataRollup.files.every(({ summary }) => summary.totals.has(REF_STEM))) {
+      warnSecurityFallback("ref_stem");
+      return null;
+    }
     out.bot_efficiency = await botEfficiency(dataRollup, botUa, await getBots());
     approximate.push("bot_efficiency.referrals");
     if (uaCut) lowerBound.push("bot_efficiency");
@@ -1422,9 +1496,15 @@ export async function securityAggregatesFromRollup(
   }
 
   if (sections.has("proxies")) {
-    if (!everyGroup(dataRollup, "proxy/sample")) return null;
+    if (!everyGroup(dataRollup, "proxy/sample")) {
+      warnSecurityFallback("proxy_sample:missing_group");
+      return null;
+    }
     const { rows, exact } = proxySample(dataRollup);
-    if (!exact) return null;
+    if (!exact) {
+      warnSecurityFallback("proxy_sample:truncated");
+      return null;
+    }
     Object.assign(out, shapeSecurityProxiesFromRawRows(rows, maskIps));
   }
 
@@ -1537,7 +1617,10 @@ export async function securityFromRollup(
   if (!securityRollupEligible(path, body)) return null;
   const fromMs = parseEpochMs(body.start_time ?? undefined);
   const toMs = parseEpochMs(body.end_time ?? undefined);
-  if (fromMs === null || toMs === null || fromMs >= toMs) return null;
+  if (fromMs === null || toMs === null || fromMs >= toMs) {
+    warnSecurityFallback("invalid_range");
+    return null;
+  }
   const threatIntel = THREAT_INTEL_PATH.test(path);
   const expanded = threatIntel ? null : expandSecuritySections(body.sections);
   const [rollup] = await Promise.all([

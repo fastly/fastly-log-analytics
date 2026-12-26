@@ -1238,6 +1238,7 @@ def _projection_percentile_batch(
     end_time: str | None,
     sort_column: str,
     edges: _MinuteEdges | None = None,
+    include_legacy: bool = True,
 ) -> dict[str, list[dict[str, Any]]]:
     """Compute top-N URL and ASN latency percentiles in one ``performance_minute_dimensions`` scan."""
     prewhere_clauses = ["service_id={service_id:String}"]
@@ -1255,7 +1256,8 @@ def _projection_percentile_batch(
     proj_prewhere = " AND ".join(prewhere_clauses)
     proj_where = visible_publication_fence_sql("performance_dimensions")
     params["limit"] = _TOP_N
-    params["dimensions_semantic_version"] = DIMENSIONS_SEMANTIC_VERSION
+    if include_legacy:
+        params["dimensions_semantic_version"] = DIMENSIONS_SEMANTIC_VERSION
     perf_table = performance_dimensions_read_table()
     stage1_proj = (
         f"SELECT dimension, value, latency_count FROM {perf_table} PREWHERE {proj_prewhere} WHERE {proj_where}"
@@ -1322,6 +1324,28 @@ def _projection_percentile_batch(
     p50_expr = _hist_nearest_rank_q_us_sql("0.5", "q_arr[1]")
     p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
     p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
+    if include_legacy:
+        leg_cte = (
+            "leg AS ("
+            "  SELECT dimension, "
+            "  count() AS legacy_rows, "
+            "  minMap([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)]) AS legacy_lo_map, "
+            "  maxMap([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)]) AS legacy_hi_map "
+            f"  FROM {perf_table} "
+            f"  PREWHERE {proj_prewhere} "
+            f"  WHERE {proj_where} AND semantic_version < {{dimensions_semantic_version:UInt8}} "
+            "  GROUP BY dimension"
+            "), "
+        )
+        final_select = (
+            "SELECT dimension, ranked.value AS value, ranked.req_count AS req_count, "
+            "ranked.avg_ms AS avg_ms, ranked.p50_ms AS p50_ms, ranked.p95_ms AS p95_ms, ranked.p99_ms AS p99_ms, "
+            "leg.legacy_rows AS legacy_rows, leg.legacy_lo_map AS legacy_lo_map, leg.legacy_hi_map AS legacy_hi_map "
+            "FROM ranked FULL OUTER JOIN leg USING (dimension) "
+        )
+    else:
+        leg_cte = ""
+        final_select = "SELECT dimension, value, req_count, avg_ms, p50_ms, p95_ms, p99_ms FROM ranked "
     rows = service.client.execute(
         "/* perf:top_dims */ "
         "WITH "
@@ -1329,16 +1353,7 @@ def _projection_percentile_batch(
         f"  SELECT dimension, value FROM {stage1_source} "
         f"  GROUP BY dimension, value HAVING sum(latency_count) > {min_reqs_expr}"
         "), "
-        "leg AS ("
-        "  SELECT dimension, "
-        "  count() AS legacy_rows, "
-        "  minMap([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)]) AS legacy_lo_map, "
-        "  maxMap([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)]) AS legacy_hi_map "
-        f"  FROM {perf_table} "
-        f"  PREWHERE {proj_prewhere} "
-        f"  WHERE {proj_where} AND semantic_version < {{dimensions_semantic_version:UInt8}} "
-        "  GROUP BY dimension"
-        "), "
+        f"{leg_cte}"
         "ranked AS ("
         "  SELECT dimension, value, req_count, "
         "  round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
@@ -1358,10 +1373,7 @@ def _projection_percentile_batch(
         f"  ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
         "  LIMIT {limit:UInt32} BY dimension"
         ") "
-        "SELECT dimension, ranked.value AS value, ranked.req_count AS req_count, "
-        "ranked.avg_ms AS avg_ms, ranked.p50_ms AS p50_ms, ranked.p95_ms AS p95_ms, ranked.p99_ms AS p99_ms, "
-        "leg.legacy_rows AS legacy_rows, leg.legacy_lo_map AS legacy_lo_map, leg.legacy_hi_map AS legacy_hi_map "
-        "FROM ranked FULL OUTER JOIN leg USING (dimension) "
+        f"{final_select}"
         f"ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr}",
         params,
     )
@@ -2302,6 +2314,7 @@ def performance_aggregates(
         dim_wanted = [d for d, sec in (("url", "top_urls"), ("asn", "top_asns")) if sec in wanted]
         eff_start, eff_end = _effective_proj_bounds(start_time, end_time, edges)
         pre_dim_windows: dict[str, list[tuple[datetime, datetime]]] = {}
+        precheck_ran = False
         if (
             is_real_ch
             and facts_where_params is None
@@ -2313,6 +2326,7 @@ def performance_aggregates(
             pre_dim_windows = _legacy_dim_windows_cached(
                 service, start_time, end_time, dimensions=dim_wanted, edges=edges, trace=trace
             )
+            precheck_ran = True
         legacy_pre_dims = [d for d in dim_wanted if pre_dim_windows.get(d)]
         batch_top_facts = is_real_ch and facts_where_params is not None and {"top_urls", "top_asns"} <= wanted
         batch_top_proj = (
@@ -2382,6 +2396,7 @@ def performance_aggregates(
                         end_time=end_time,
                         sort_column=sort_column,
                         edges=edges,
+                        include_legacy=not precheck_ran,
                     ),
                 )
             )

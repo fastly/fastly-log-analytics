@@ -187,6 +187,7 @@ def test_network_bundle_shares_top_asns_between_quality_and_health(monkeypatch: 
         "FROM request_aggregates" in sql
         and "/* hs_network:window_rows */" not in sql
         and "/* network:v2_coverage */" not in sql
+        and "/* hs_network:active_minutes */" not in sql
         for sql, _ in client.calls
     )
     heatmap_sql = next(sql for sql, _ in client.calls if "AS throughput_bps" in sql)

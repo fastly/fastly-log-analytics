@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable, Iterable, Mapping
-from datetime import datetime
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from backend.core.clickhouse.constants import (
@@ -29,6 +29,8 @@ if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
 
 CMCD_ROLLUP_SEMANTIC_VERSION = 1
+MAX_GAP_SPANS = 16
+MAX_GAP_MINUTES = 720
 
 PRES_BL = 1 << 0
 PRES_BR = 1 << 1
@@ -108,27 +110,22 @@ def _coverage_sql(*, include_visibility: bool = True) -> str:
         f"service_id={{service_id:String}} AND {visible_publication_fence_sql('request_aggregate')} "
         "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)}"
     )
+    uncovered_cond = "has_agg = 1 AND has_sum = 0"
+    missing_dim_cond = (
+        "has_sum = 1 AND (bitAnd(m_pres, {dims_mask:UInt32}) != 0 OR m_ot_empty_br_sum > 0) AND has_dim = 0"
+    )
+    missing_sess_cond = "has_sum = 1 AND m_events > 0 AND bitAnd(m_pres, {missing_sid_bit:UInt32}) = 0 AND has_sess = 0"
     select_cols = [
         "sum(m_events) AS events",
         "groupBitOr(m_pres) AS presence_bits",
         "countIf(has_sum = 0 AND (has_dim = 1 OR has_sess = 1)) AS orphan_minutes",
-        "countIf(has_agg = 1 AND has_sum = 0) AS uncovered_minutes",
+        f"countIf({uncovered_cond}) AS uncovered_minutes",
         "sum(m_bad_ver) AS bad_ver",
-        (
-            "countIf("
-            "has_sum = 1 "
-            "AND (bitAnd(m_pres, {dims_mask:UInt32}) != 0 OR m_ot_empty_br_sum > 0) "
-            "AND has_dim = 0"
-            ") AS missing_dim_minutes"
-        ),
-        (
-            "countIf("
-            "has_sum = 1 "
-            "AND m_events > 0 "
-            "AND bitAnd(m_pres, {missing_sid_bit:UInt32}) = 0 "
-            "AND has_sess = 0"
-            ") AS missing_session_minutes"
-        ),
+        f"countIf({missing_dim_cond}) AS missing_dim_minutes",
+        f"countIf({missing_sess_cond}) AS missing_session_minutes",
+        f"arraySort(groupArrayIf({MAX_GAP_MINUTES})(toUInt32(toUnixTimestamp(bucket_start)), {uncovered_cond})) AS uncovered_buckets",
+        f"arraySort(groupArrayIf({MAX_GAP_MINUTES})(toUInt32(toUnixTimestamp(bucket_start)), {missing_dim_cond})) AS missing_dim_buckets",
+        f"arraySort(groupArrayIf({MAX_GAP_MINUTES})(toUInt32(toUnixTimestamp(bucket_start)), {missing_sess_cond})) AS missing_sess_buckets",
     ]
     if include_visibility:
         select_cols.extend(
@@ -248,6 +245,174 @@ def _eligible_window(start: datetime, end: datetime, bucket_seconds: int) -> boo
     return _ineligible_window_reason(start, end, bucket_seconds) is None
 
 
+def _parse_gap_spans(
+    raw_buckets: Any, expected_count: int, start: datetime, end: datetime
+) -> tuple[tuple[datetime, datetime], ...] | None:
+    if expected_count == 0:
+        return ()
+    window_minutes = int((end - start).total_seconds() // 60)
+    if expected_count < 0 or expected_count > MAX_GAP_MINUTES or expected_count * 2 > window_minutes:
+        return None
+    if not isinstance(raw_buckets, list) or len(raw_buckets) != expected_count:
+        return None
+    parsed: list[datetime] = []
+    for raw in raw_buckets:
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return None
+        dt = datetime.fromtimestamp(raw, UTC)
+        if dt.second != 0 or dt.microsecond != 0 or not (start <= dt < end):
+            return None
+        parsed.append(dt)
+    unique = sorted(set(parsed))
+    if len(unique) != expected_count:
+        return None
+    one_min = timedelta(minutes=1)
+    spans: list[tuple[datetime, datetime]] = []
+    for dt in unique:
+        if spans and spans[-1][1] == dt:
+            spans[-1] = (spans[-1][0], dt + one_min)
+        else:
+            spans.append((dt, dt + one_min))
+    if len(spans) > MAX_GAP_SPANS:
+        return None
+    return tuple(spans)
+
+
+def _merge_spans(
+    spans_a: Sequence[tuple[datetime, datetime]],
+    spans_b: Sequence[tuple[datetime, datetime]],
+) -> tuple[tuple[datetime, datetime], ...]:
+    items = sorted((*spans_a, *spans_b), key=lambda pair: (pair[0], pair[1]))
+    merged: list[tuple[datetime, datetime]] = []
+    for lo, hi in items:
+        if lo >= hi:
+            continue
+        if merged and merged[-1][1] >= lo:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return tuple(merged)
+
+
+def _span_minutes(spans: Sequence[tuple[datetime, datetime]]) -> int:
+    return sum(int((hi - lo).total_seconds() // 60) for lo, hi in spans)
+
+
+def _span_pred_sql(col: str, spans: Sequence[tuple[datetime, datetime]], *, dt64: bool = False) -> str:
+    if dt64:
+        preds = [
+            f"({col} >= toDateTime64('{lo:%Y-%m-%d %H:%M:%S}.000', 3, 'UTC') "
+            f"AND {col} < toDateTime64('{hi:%Y-%m-%d %H:%M:%S}.000', 3, 'UTC'))"
+            for lo, hi in spans
+        ]
+    else:
+        preds = [
+            f"({col} >= toDateTime('{lo:%Y-%m-%d %H:%M:%S}', 'UTC') "
+            f"AND {col} < toDateTime('{hi:%Y-%m-%d %H:%M:%S}', 'UTC'))"
+            for lo, hi in spans
+        ]
+    return preds[0] if len(preds) == 1 else f"({' OR '.join(preds)})"
+
+
+def _span_exclude_sql(col: str, spans: Sequence[tuple[datetime, datetime]]) -> str:
+    return f" AND NOT {_span_pred_sql(col, spans)}" if spans else ""
+
+
+def _span_bucket_ranges(
+    spans: Sequence[tuple[datetime, datetime]],
+    bucket_seconds: int,
+    window_start: datetime,
+    window_end: datetime,
+) -> tuple[tuple[datetime, datetime], ...]:
+    raw_ranges: list[tuple[datetime, datetime]] = []
+    for lo, hi in spans:
+        lo_epoch = int(lo.timestamp())
+        hi_last_epoch = int(hi.timestamp()) - 1
+        b_start_epoch = (lo_epoch // bucket_seconds) * bucket_seconds
+        b_end_epoch = ((hi_last_epoch // bucket_seconds) + 1) * bucket_seconds
+        b_start = max(datetime.fromtimestamp(b_start_epoch, UTC), window_start)
+        b_end = min(datetime.fromtimestamp(b_end_epoch, UTC), window_end)
+        if b_start < b_end:
+            raw_ranges.append((b_start, b_end))
+    return _merge_spans(raw_ranges, ())
+
+
+def _bucket_epochs_in_spans(
+    ranges: Sequence[tuple[datetime, datetime]],
+    bucket_seconds: int,
+) -> set[int]:
+    epochs: set[int] = set()
+    for lo, hi in ranges:
+        cur = (int(lo.timestamp()) // bucket_seconds) * bucket_seconds
+        end_epoch = int(hi.timestamp())
+        while cur < end_epoch:
+            epochs.add(cur)
+            cur += bucket_seconds
+    return epochs
+
+
+def _merge_additive_rows(
+    base: Mapping[str, Any],
+    extra: Mapping[str, Any],
+) -> dict[str, Any]:
+    int_keys = (
+        "events",
+        "bs_true_cnt",
+        "su_true_cnt",
+        "br_cnt_v",
+        "br_cnt_all",
+        "bl_cnt_v",
+        "bl_cnt_all",
+        "util_cnt_v",
+        "util_cnt_all",
+    )
+    float_keys = (
+        "br_sum_v",
+        "br_sum_all",
+        "bl_sum_v",
+        "bl_sum_all",
+        "util_sum_v",
+        "util_sum_all",
+    )
+    merged = dict(base)
+    for key in int_keys:
+        if key in base or key in extra:
+            merged[key] = int(base.get(key) or 0) + int(extra.get(key) or 0)
+    for key in float_keys:
+        if key in base or key in extra:
+            merged[key] = float(base.get(key) or 0.0) + float(extra.get(key) or 0.0)
+    return merged
+
+
+def _merge_dim_rows(
+    rollup_rows: Sequence[Mapping[str, Any]],
+    gap_rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    if not gap_rows:
+        return [dict(r) for r in rollup_rows]
+    merged: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in (*rollup_rows, *gap_rows):
+        dim = str(row.get("dimension") or "")
+        val = str(row.get("value") or "")
+        key = (dim, val)
+        acc = merged.get(key)
+        if acc is None:
+            merged[key] = {
+                "dimension": dim,
+                "value": val,
+                "request_count": int(row.get("request_count") or 0),
+                "bs_true_cnt": int(row.get("bs_true_cnt") or 0),
+                "br_sum": float(row.get("br_sum") or 0.0),
+                "br_cnt": int(row.get("br_cnt") or 0),
+            }
+        else:
+            acc["request_count"] += int(row.get("request_count") or 0)
+            acc["bs_true_cnt"] += int(row.get("bs_true_cnt") or 0)
+            acc["br_sum"] += float(row.get("br_sum") or 0.0)
+            acc["br_cnt"] += int(row.get("br_cnt") or 0)
+    return list(merged.values())
+
+
 def _log_cmcd_rollup(
     service_id: str,
     reason: str,
@@ -266,13 +431,14 @@ def _log_cmcd_rollup(
     bad_ver: int | None = None,
     missing_dim_minutes: int | None = None,
     missing_session_minutes: int | None = None,
+    gap_spans: Sequence[tuple[datetime, datetime]] = (),
     raw_sections: Iterable[str] = (),
 ) -> None:
     logger.info(
         "cmcd_rollup service=%s reason=%s window=%s..%s bucket_seconds=%d failed=%s "
         "events=%s presence_bits=%s s_unfenced=%s d_unfenced=%s m_unfenced=%s "
         "orphan_minutes=%s uncovered_minutes=%s bad_ver=%s "
-        "missing_dim_minutes=%s missing_session_minutes=%s raw_sections=%s",
+        "missing_dim_minutes=%s missing_session_minutes=%s gap_spans=%s raw_sections=%s",
         service_id,
         reason,
         start.isoformat(),
@@ -289,6 +455,7 @@ def _log_cmcd_rollup(
         bad_ver,
         missing_dim_minutes,
         missing_session_minutes,
+        [[lo.isoformat(), hi.isoformat()] for lo, hi in gap_spans],
         list(raw_sections),
     )
 
@@ -313,6 +480,23 @@ def try_cmcd_rollup_aggregates(
     duration_buckets: Mapping[int, str],
     bitrate_ladder_tiers: Mapping[int, str],
     raw_top_content_fn: Callable[[bool], list[dict[str, Any]]] | None = None,
+    raw_gap_probe_fn: Callable[[tuple[tuple[datetime, datetime], ...]], dict[str, Any]] | None = None,
+    raw_gap_summary_fn: (
+        Callable[
+            [tuple[tuple[datetime, datetime], ...], bool, dict[str, bool], bool, int, bool],
+            dict[str, Any],
+        ]
+        | None
+    ) = None,
+    raw_gap_quantiles_fn: (
+        Callable[
+            [tuple[tuple[datetime, datetime], ...], bool, dict[str, bool], int],
+            list[dict[str, Any]],
+        ]
+        | None
+    ) = None,
+    raw_gap_dims_fn: (Callable[[tuple[tuple[datetime, datetime], ...], list[str]], list[dict[str, Any]]] | None) = None,
+    raw_non_additive_fn: Callable[[set[str]], dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     """Serve unfiltered, minute-aligned CMCD aggregates from rollups, or return ``None`` to fall back."""
     bucket_seconds = int(req.bucket_seconds)
@@ -405,7 +589,8 @@ def try_cmcd_rollup_aggregates(
     failed_cov = [k for k in cov_fields if cov_counts[k] != 0]
     events = int(cov.get("events") or 0)
     pres = int(cov.get("presence_bits") or 0)
-    if failed_cov:
+    hard_failed = [k for k in ("orphan_minutes", "bad_ver") if cov_counts[k] != 0]
+    if hard_failed:
         _log_cmcd_rollup(
             service.service_id,
             "coverage_incomplete",
@@ -425,6 +610,143 @@ def try_cmcd_rollup_aggregates(
             missing_session_minutes=cov_counts["missing_session_minutes"],
         )
         return None
+    gap_fields = ("uncovered_minutes", "missing_dim_minutes", "missing_session_minutes")
+    failed_gap = [k for k in gap_fields if cov_counts[k] != 0]
+    uncovered_spans: tuple[tuple[datetime, datetime], ...] = ()
+    missing_dim_spans: tuple[tuple[datetime, datetime], ...] = ()
+    missing_sess_spans: tuple[tuple[datetime, datetime], ...] = ()
+    all_gap_spans: tuple[tuple[datetime, datetime], ...] = ()
+    if failed_gap:
+        gap_callbacks_ok = (
+            raw_gap_probe_fn is not None
+            and raw_gap_summary_fn is not None
+            and raw_gap_quantiles_fn is not None
+            and raw_gap_dims_fn is not None
+            and raw_non_additive_fn is not None
+        )
+        bucket_keys = {
+            "uncovered_minutes": "uncovered_buckets",
+            "missing_dim_minutes": "missing_dim_buckets",
+            "missing_session_minutes": "missing_sess_buckets",
+        }
+        if not gap_callbacks_ok or any(bucket_keys[k] not in cov for k in failed_gap):
+            _log_cmcd_rollup(
+                service.service_id,
+                "coverage_incomplete",
+                start,
+                end,
+                bucket_seconds=bucket_seconds,
+                failed=failed_cov,
+                events=events,
+                presence_bits=pres,
+                s_unfenced=s_unfenced,
+                d_unfenced=d_unfenced,
+                m_unfenced=m_unfenced,
+                orphan_minutes=cov_counts["orphan_minutes"],
+                uncovered_minutes=cov_counts["uncovered_minutes"],
+                bad_ver=cov_counts["bad_ver"],
+                missing_dim_minutes=cov_counts["missing_dim_minutes"],
+                missing_session_minutes=cov_counts["missing_session_minutes"],
+            )
+            return None
+        parsed_unc = _parse_gap_spans(cov.get("uncovered_buckets"), cov_counts["uncovered_minutes"], start, end)
+        parsed_dim = _parse_gap_spans(cov.get("missing_dim_buckets"), cov_counts["missing_dim_minutes"], start, end)
+        parsed_sess = _parse_gap_spans(
+            cov.get("missing_sess_buckets"), cov_counts["missing_session_minutes"], start, end
+        )
+        window_minutes = int((end - start).total_seconds() // 60)
+        if parsed_unc is None or parsed_dim is None or parsed_sess is None:
+            _log_cmcd_rollup(
+                service.service_id,
+                "gap_limit_exceeded",
+                start,
+                end,
+                bucket_seconds=bucket_seconds,
+                failed=failed_gap,
+                events=events,
+                presence_bits=pres,
+                s_unfenced=s_unfenced,
+                d_unfenced=d_unfenced,
+                m_unfenced=m_unfenced,
+                orphan_minutes=cov_counts["orphan_minutes"],
+                uncovered_minutes=cov_counts["uncovered_minutes"],
+                bad_ver=cov_counts["bad_ver"],
+                missing_dim_minutes=cov_counts["missing_dim_minutes"],
+                missing_session_minutes=cov_counts["missing_session_minutes"],
+            )
+            return None
+        uncovered_spans = parsed_unc
+        missing_dim_spans = parsed_dim
+        missing_sess_spans = parsed_sess
+        all_gap_spans = _merge_spans(_merge_spans(uncovered_spans, missing_dim_spans), missing_sess_spans)
+        total_gap_minutes = _span_minutes(all_gap_spans)
+        if (
+            total_gap_minutes > MAX_GAP_MINUTES
+            or total_gap_minutes * 2 > window_minutes
+            or len(all_gap_spans) > MAX_GAP_SPANS
+        ):
+            _log_cmcd_rollup(
+                service.service_id,
+                "gap_limit_exceeded",
+                start,
+                end,
+                bucket_seconds=bucket_seconds,
+                failed=failed_gap,
+                events=events,
+                presence_bits=pres,
+                s_unfenced=s_unfenced,
+                d_unfenced=d_unfenced,
+                m_unfenced=m_unfenced,
+                orphan_minutes=cov_counts["orphan_minutes"],
+                uncovered_minutes=cov_counts["uncovered_minutes"],
+                bad_ver=cov_counts["bad_ver"],
+                missing_dim_minutes=cov_counts["missing_dim_minutes"],
+                missing_session_minutes=cov_counts["missing_session_minutes"],
+                gap_spans=all_gap_spans,
+            )
+            return None
+
+    uncovered_has_events = False
+    if uncovered_spans:
+        assert raw_gap_probe_fn is not None
+        gap_probe = trace.run(
+            "gap_probe",
+            lambda: raw_gap_probe_fn(uncovered_spans),
+            source="projected_fact",
+            activity="overhead",
+        )
+        gap_events = int(gap_probe.get("events") or 0)
+        if gap_events > 0:
+            uncovered_has_events = True
+            events += gap_events
+            pres |= int(gap_probe.get("presence_bits") or 0)
+        else:
+            uncovered_spans = ()
+
+    dim_gap_spans = _merge_spans(uncovered_spans, missing_dim_spans)
+    sess_gap_spans = _merge_spans(uncovered_spans, missing_sess_spans)
+    sess_gap_active = bool(sess_gap_spans)
+    if failed_gap and not uncovered_has_events and not dim_gap_spans and not sess_gap_active:
+        _log_cmcd_rollup(
+            service.service_id,
+            "gap_empty_served_from_rollup",
+            start,
+            end,
+            bucket_seconds=bucket_seconds,
+            failed=failed_gap,
+            events=events,
+            presence_bits=pres,
+            s_unfenced=s_unfenced,
+            d_unfenced=d_unfenced,
+            m_unfenced=m_unfenced,
+            orphan_minutes=cov_counts["orphan_minutes"],
+            uncovered_minutes=cov_counts["uncovered_minutes"],
+            bad_ver=cov_counts["bad_ver"],
+            missing_dim_minutes=cov_counts["missing_dim_minutes"],
+            missing_session_minutes=cov_counts["missing_session_minutes"],
+            gap_spans=all_gap_spans,
+        )
+
     if events <= 0:
         _log_cmcd_rollup(
             service.service_id,
@@ -495,10 +817,34 @@ def try_cmcd_rollup_aggregates(
     dim_names: list[str] = []
     if req_ot and has["ot"]:
         dim_names.append("'ot'")
-    if req_ladder and has["br"]:
+    if req_ladder and has["br"] and not (sess_gap_active and sessions_known):
         dim_names.append("'ladder'")
-    if req_st and has["st"]:
+    if req_st and has["st"] and not (sess_gap_active and sessions_known):
         dim_names.append("'st'")
+
+    raw_non_additive_sections: set[str] = set()
+    if sess_gap_active and sessions_known:
+        if want_overview:
+            raw_non_additive_sections.add("overview")
+        if req_ts["sessions_ts"]:
+            raw_non_additive_sections.add("sessions_ts")
+        if want_duration_dist:
+            raw_non_additive_sections.add("session_duration_dist")
+        if req_content and has["cid"]:
+            raw_non_additive_sections.add("top_content")
+        if req_country and has_country and has_bs_effective:
+            raw_non_additive_sections.add("rebuffer_by_country")
+        if req_asn and has_asn and has_bs_effective:
+            raw_non_additive_sections.add("rebuffer_by_asn")
+        if req_sf and has["sf"]:
+            raw_non_additive_sections.add("streaming_format_dist")
+        if req_ladder and has["br"]:
+            raw_non_additive_sections.add("bitrate_ladder")
+        if req_st and has["st"]:
+            raw_non_additive_sections.add("stream_type_dist")
+    elif uncovered_has_events and want_overview and has["mtp"]:
+        raw_non_additive_sections.add("overview")
+
     if defer_top_content:
         if raw_top_content_fn is None or not (need_summary or dim_names):
             _log_cmcd_rollup(
@@ -518,6 +864,7 @@ def try_cmcd_rollup_aggregates(
                 bad_ver=cov_counts["bad_ver"],
                 missing_dim_minutes=cov_counts["missing_dim_minutes"],
                 missing_session_minutes=cov_counts["missing_session_minutes"],
+                gap_spans=all_gap_spans,
                 raw_sections=["top_content"],
             )
             return None
@@ -538,12 +885,49 @@ def try_cmcd_rollup_aggregates(
             bad_ver=cov_counts["bad_ver"],
             missing_dim_minutes=cov_counts["missing_dim_minutes"],
             missing_session_minutes=cov_counts["missing_session_minutes"],
+            gap_spans=all_gap_spans,
             raw_sections=["top_content"],
         )
 
-    sum_where = _rollup_where("cmcd_summary")
-    dim_where = _rollup_where("cmcd_dims")
+    if uncovered_has_events or dim_gap_spans or sess_gap_active:
+        stitched_raw_sections = sorted(raw_non_additive_sections)
+        if dim_gap_spans and dim_names:
+            stitched_raw_sections.append("dims_gap")
+        if uncovered_has_events and need_summary:
+            stitched_raw_sections.append("summary_gap")
+        _log_cmcd_rollup(
+            service.service_id,
+            "partial_gap_stitched",
+            start,
+            end,
+            bucket_seconds=bucket_seconds,
+            failed=failed_gap,
+            events=events,
+            presence_bits=pres,
+            s_unfenced=s_unfenced,
+            d_unfenced=d_unfenced,
+            m_unfenced=m_unfenced,
+            orphan_minutes=cov_counts["orphan_minutes"],
+            uncovered_minutes=cov_counts["uncovered_minutes"],
+            bad_ver=cov_counts["bad_ver"],
+            missing_dim_minutes=cov_counts["missing_dim_minutes"],
+            missing_session_minutes=cov_counts["missing_session_minutes"],
+            gap_spans=all_gap_spans,
+            raw_sections=stitched_raw_sections,
+        )
+
+    sum_where = _rollup_where("cmcd_summary") + _span_exclude_sql("bucket_start", uncovered_spans)
+    dim_where = _rollup_where("cmcd_dims") + _span_exclude_sql("bucket_start", dim_gap_spans)
     sess_where = _rollup_where("cmcd_session_minute")
+    need_ts_quantiles = bool((req_ts["buffer_health_ts"] and has["bl"]) or (req_ts["throughput_ts"] and has["mtp"]))
+    gap_bucket_ranges = (
+        _span_bucket_ranges(uncovered_spans, bucket_seconds, start, end)
+        if uncovered_has_events and need_ts_quantiles
+        else ()
+    )
+    gap_bucket_epochs = _bucket_epochs_in_spans(gap_bucket_ranges, bucket_seconds) if gap_bucket_ranges else set()
+    fold_gap_quantiles = bool(gap_bucket_ranges and gap_bucket_ranges == uncovered_spans)
+    rollup_q_filter = f"NOT {_span_pred_sql('bucket_start', gap_bucket_ranges)}" if gap_bucket_ranges else ""
 
     tasks: list[tuple[str, Callable[[], dict[str, Any]]]] = []
     if need_summary:
@@ -573,11 +957,17 @@ def try_cmcd_rollup_aggregates(
                 "sum(util_sum) AS util_sum_all",
                 "sum(util_cnt) AS util_cnt_all",
             ]
+        q_cond_v = f"ot = 'v' AND {rollup_q_filter}" if rollup_q_filter else "ot = 'v'"
+        q_cond_all = rollup_q_filter
         if req_ts["buffer_health_ts"] and has["bl"]:
             bl_mids = _hist_mids_sql("bl_hist")
             if has_video_filter:
                 sel.append(
-                    f"quantilesTDigestWeightedArrayIf(0.5, 0.95)({bl_mids}, mapValues(bl_hist), ot = 'v') AS _bl_q"
+                    f"quantilesTDigestWeightedArrayIf(0.5, 0.95)({bl_mids}, mapValues(bl_hist), {q_cond_v}) AS _bl_q"
+                )
+            elif q_cond_all:
+                sel.append(
+                    f"quantilesTDigestWeightedArrayIf(0.5, 0.95)({bl_mids}, mapValues(bl_hist), {q_cond_all}) AS _bl_q_all"
                 )
             else:
                 sel.append(f"quantilesTDigestWeightedArray(0.5, 0.95)({bl_mids}, mapValues(bl_hist)) AS _bl_q_all")
@@ -585,13 +975,17 @@ def try_cmcd_rollup_aggregates(
             mtp_mids = _hist_mids_sql("mtp_hist")
             if has_video_filter:
                 sel.append(
-                    f"quantilesTDigestWeightedArrayIf(0.5, 0.95, 0.99)({mtp_mids}, mapValues(mtp_hist), ot = 'v') AS _mtp_q"
+                    f"quantilesTDigestWeightedArrayIf(0.5, 0.95, 0.99)({mtp_mids}, mapValues(mtp_hist), {q_cond_v}) AS _mtp_q"
+                )
+            elif q_cond_all:
+                sel.append(
+                    f"quantilesTDigestWeightedArrayIf(0.5, 0.95, 0.99)({mtp_mids}, mapValues(mtp_hist), {q_cond_all}) AS _mtp_q_all"
                 )
             else:
                 sel.append(
                     f"quantilesTDigestWeightedArray(0.5, 0.95, 0.99)({mtp_mids}, mapValues(mtp_hist)) AS _mtp_q_all"
                 )
-        elif want_overview and has["mtp"]:
+        elif want_overview and has["mtp"] and not uncovered_has_events:
             mtp_mids = _hist_mids_sql("mtp_hist")
             if has_video_filter:
                 sel.append(
@@ -605,10 +999,11 @@ def try_cmcd_rollup_aggregates(
             group_sql = "GROUP BY bucket_ts ORDER BY bucket_ts"
         else:
             group_sql = ""
+        bucket_col_sql = "bucket_start, " if rollup_q_filter else ""
         summary_sql = (
             f"/* cmcd_rollup:summary */ SELECT {', '.join(sel)} FROM ("
             "SELECT toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
-            "ot, events, bs_true_cnt, su_true_cnt, br_sum, br_cnt, bl_sum, bl_cnt, util_sum, util_cnt, bl_hist, mtp_hist "
+            f"{bucket_col_sql}ot, events, bs_true_cnt, su_true_cnt, br_sum, br_cnt, bl_sum, bl_cnt, util_sum, util_cnt, bl_hist, mtp_hist "
             f"FROM {CMCD_SUMMARY_TABLE} WHERE {sum_where}) {group_sql}"
         )
 
@@ -619,6 +1014,34 @@ def try_cmcd_rollup_aggregates(
             return {"_summary_overall": overall, "_summary_ts": ts_rows}
 
         tasks.append(("summary", _run_summary))
+        if uncovered_has_events and raw_gap_summary_fn is not None:
+            tasks.append(
+                (
+                    "gap_summary",
+                    lambda: raw_gap_summary_fn(
+                        uncovered_spans,
+                        has_video_filter,
+                        req_ts,
+                        want_overview,
+                        bucket_seconds,
+                        fold_gap_quantiles,
+                    ),
+                )
+            )
+        if gap_bucket_ranges and not fold_gap_quantiles and raw_gap_quantiles_fn is not None:
+            tasks.append(
+                (
+                    "gap_quantiles",
+                    lambda: {
+                        "_gap_quantile_rows": raw_gap_quantiles_fn(
+                            gap_bucket_ranges,
+                            has_video_filter,
+                            req_ts,
+                            bucket_seconds,
+                        )
+                    },
+                )
+            )
 
     if dim_names:
         dims_sql = (
@@ -629,8 +1052,15 @@ def try_cmcd_rollup_aggregates(
             "GROUP BY dimension, value"
         )
         tasks.append(("dims", lambda: {"_dim_rows": execute(dims_sql, params)}))
+        if dim_gap_spans and raw_gap_dims_fn is not None:
+            tasks.append(("gap_dims", lambda: {"_gap_dim_rows": raw_gap_dims_fn(dim_gap_spans, dim_names)}))
 
-    if sessions_known and (req_ts["sessions_ts"] or want_overview):
+    if raw_non_additive_sections and raw_non_additive_fn is not None:
+        tasks.append(
+            ("raw_non_additive", lambda: {"_raw_non_additive": raw_non_additive_fn(raw_non_additive_sections)})
+        )
+
+    if sessions_known and not sess_gap_active and (req_ts["sessions_ts"] or want_overview):
         if req_ts["sessions_ts"]:
             sess_ts_sql = (
                 "/* cmcd_rollup:sessions_ts */ SELECT bucket_ts, toUInt64(count()) AS concurrent_sessions, "
@@ -663,7 +1093,7 @@ def try_cmcd_rollup_aggregates(
 
         tasks.append(("sessions_ts", _run_sessions_ts))
 
-    if sessions_known and (want_overview or req_ts["sessions_ts"] or want_duration_dist):
+    if sessions_known and not sess_gap_active and (want_overview or req_ts["sessions_ts"] or want_duration_dist):
         life_branches: list[str] = []
         if want_overview:
             life_branches.append(
@@ -732,7 +1162,7 @@ def try_cmcd_rollup_aggregates(
         br_sum_col, br_cnt_col, br_alias = "br_sum_all", "br_cnt_all", "avg_br_all"
         bl_sum_col, bl_cnt_col, bl_alias = "bl_sum_all", "bl_cnt_all", "avg_bl_all"
 
-    if req_content and has["cid"]:
+    if req_content and has["cid"] and not (sess_gap_active and sessions_known):
         if defer_top_content and raw_top_content_fn is not None:
             tasks.append(("top_content_raw", lambda: {"_top_content_raw": raw_top_content_fn(has_video_filter)}))
         else:
@@ -749,7 +1179,7 @@ def try_cmcd_rollup_aggregates(
             )
             tasks.append(("top_content", lambda: {"_content_rows": execute(content_sql, params)}))
 
-    if req_country and has_country and has_bs_effective and sessions_known:
+    if req_country and has_country and has_bs_effective and sessions_known and not sess_gap_active:
         if has_video_filter:
             mtp_col, mtp_alias, req_alias = "mtp_hist_v", "median_mtp", "mtp_reqs"
         else:
@@ -768,7 +1198,7 @@ def try_cmcd_rollup_aggregates(
         )
         tasks.append(("rebuffer_by_country", lambda: {"_country_rows": execute(country_sql, params)}))
 
-    if req_asn and has_asn and has_bs_effective and sessions_known:
+    if req_asn and has_asn and has_bs_effective and sessions_known and not sess_gap_active:
         asn_sql = (
             "/* cmcd_rollup:rebuffer_by_asn */ SELECT toString(asn) AS k, toUInt64(count()) AS session_count, "
             "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
@@ -782,9 +1212,9 @@ def try_cmcd_rollup_aggregates(
         )
         tasks.append(("rebuffer_by_asn", lambda: {"_asn_rows": execute(asn_sql, params)}))
 
-    need_sf_sess = req_sf and has["sf"] and sessions_known
-    need_st_sess = req_st and has["st"] and sessions_known
-    need_ladder_sess = req_ladder and has["br"] and sessions_known
+    need_sf_sess = req_sf and has["sf"] and sessions_known and not sess_gap_active
+    need_st_sess = req_st and has["st"] and sessions_known and not sess_gap_active
+    need_ladder_sess = req_ladder and has["br"] and sessions_known and not sess_gap_active
     if need_sf_sess or need_st_sess or need_ladder_sess:
         sdim_branches: list[str] = []
         if need_sf_sess:
@@ -820,7 +1250,11 @@ def try_cmcd_rollup_aggregates(
     raw_results: dict[str, Any] = {}
     parallel_out = trace.run_parallel(
         tasks,
-        source=lambda key: "projected_fact" if key == "top_content_raw" else "projection",
+        source=lambda key: (
+            "projected_fact"
+            if key in ("top_content_raw", "gap_summary", "gap_quantiles", "gap_dims", "raw_non_additive")
+            else "projection"
+        ),
         activity="compute",
         max_workers=8,
     )
@@ -833,17 +1267,41 @@ def try_cmcd_rollup_aggregates(
         "_approx": True,
         "_approx_note": _APPROX_NOTE,
     }
+    raw_non_add = raw_results.get("_raw_non_additive") or {}
 
     sum_overall = raw_results.get("_summary_overall") or {}
+    if "_gap_summary_overall" in raw_results:
+        sum_overall = _merge_additive_rows(sum_overall, raw_results["_gap_summary_overall"] or {})
     sum_ts_rows: list[dict[str, Any]] = raw_results.get("_summary_ts") or []
-    by_sum_bucket = {format_bucket_ts(r["bucket_ts"]): r for r in sum_ts_rows}
+    by_sum_bucket: dict[str, dict[str, Any]] = {format_bucket_ts(r["bucket_ts"]): dict(r) for r in sum_ts_rows}
+    for g_row in raw_results.get("_gap_summary_ts") or []:
+        b_key = format_bucket_ts(g_row["bucket_ts"])
+        if b_key in by_sum_bucket:
+            merged_row = _merge_additive_rows(by_sum_bucket[b_key], g_row)
+            if fold_gap_quantiles and int(g_row["bucket_ts"]) in gap_bucket_epochs:
+                for q_name in ("_bl_q", "_bl_q_all", "_mtp_q", "_mtp_q_all"):
+                    if q_name in g_row:
+                        merged_row[q_name] = g_row[q_name]
+            by_sum_bucket[b_key] = merged_row
+        else:
+            by_sum_bucket[b_key] = dict(g_row)
+    for q_row in raw_results.get("_gap_quantile_rows") or []:
+        b_key = format_bucket_ts(q_row["bucket_ts"])
+        target_row = by_sum_bucket.setdefault(b_key, {"bucket_ts": q_row["bucket_ts"]})
+        for q_name in ("_bl_q", "_bl_q_all", "_mtp_q", "_mtp_q_all"):
+            if q_name in q_row:
+                target_row[q_name] = q_row[q_name]
 
     if req_ts["sessions_ts"] and sessions_known:
-        sessions_map = sessions_ts_fn(raw_results.get("_sess_ts") or [], raw_results.get("_new_sessions") or {})
-        if not has_bs_effective:
-            for entry in sessions_map.values():
-                entry["rebuffer_session_pct"] = None
-        result["sessions_ts"] = pad_fn(start, end, bucket_seconds, sessions_map, CMCD_TS_DEFAULTS["sessions_ts"])
+        if sess_gap_active:
+            if "sessions_ts" in raw_non_add:
+                result["sessions_ts"] = raw_non_add["sessions_ts"]
+        else:
+            sessions_map = sessions_ts_fn(raw_results.get("_sess_ts") or [], raw_results.get("_new_sessions") or {})
+            if not has_bs_effective:
+                for entry in sessions_map.values():
+                    entry["rebuffer_session_pct"] = None
+            result["sessions_ts"] = pad_fn(start, end, bucket_seconds, sessions_map, CMCD_TS_DEFAULTS["sessions_ts"])
 
     if req_ts["buffer_health_ts"] and has["bl"]:
         q_col = "_bl_q" if has_video_filter else "_bl_q_all"
@@ -918,14 +1376,20 @@ def try_cmcd_rollup_aggregates(
             CMCD_TS_DEFAULTS["startup_ts"],
         )
 
-    if sessions_known and "session_duration_dist" in raw_results:
-        result["session_duration_dist"] = raw_results["session_duration_dist"]
+    if sessions_known:
+        if sess_gap_active and want_duration_dist and "session_duration_dist" in raw_non_add:
+            result["session_duration_dist"] = raw_non_add["session_duration_dist"]
+        elif "session_duration_dist" in raw_results:
+            result["session_duration_dist"] = raw_results["session_duration_dist"]
 
     def _pick(row: Mapping[str, Any], col: str) -> Any:
         return row.get(col) if has_video_filter else row.get(f"{col}_all")
 
     if req_content and has["cid"]:
-        if defer_top_content:
+        if sess_gap_active and sessions_known:
+            if "top_content" in raw_non_add:
+                result["top_content"] = raw_non_add["top_content"]
+        elif defer_top_content:
             result["top_content"] = list(raw_results.get("_top_content_raw") or [])
         else:
             c_rows = sorted(
@@ -944,39 +1408,47 @@ def try_cmcd_rollup_aggregates(
             ]
 
     if req_country and has_country and has_bs_effective and sessions_known:
-        co_rows = sorted(
-            raw_results.get("_country_rows") or [],
-            key=lambda r: (-int(r["session_count"]), str(r["k"])),
-        )
-        result["rebuffer_by_country"] = [
-            {
-                "country": row["k"],
-                "rebuffer_rate": round_fn(row.get("rebuffer_rate")),
-                "session_count": int(row["session_count"]),
-                "median_throughput": round_fn(_pick(row, "median_mtp")),
-            }
-            for row in co_rows
-        ]
+        if sess_gap_active:
+            if "rebuffer_by_country" in raw_non_add:
+                result["rebuffer_by_country"] = raw_non_add["rebuffer_by_country"]
+        else:
+            co_rows = sorted(
+                raw_results.get("_country_rows") or [],
+                key=lambda r: (-int(r["session_count"]), str(r["k"])),
+            )
+            result["rebuffer_by_country"] = [
+                {
+                    "country": row["k"],
+                    "rebuffer_rate": round_fn(row.get("rebuffer_rate")),
+                    "session_count": int(row["session_count"]),
+                    "median_throughput": round_fn(_pick(row, "median_mtp")),
+                }
+                for row in co_rows
+            ]
 
     if req_asn and has_asn and has_bs_effective and sessions_known:
-        a_rows = sorted(
-            raw_results.get("_asn_rows") or [],
-            key=lambda r: (-int(r["session_count"]), int(r["k"])),
-        )
-        result["rebuffer_by_asn"] = [
-            {
-                "asn": int(row["k"]),
-                "label": "",
-                "rebuffer_rate": round_fn(row.get("rebuffer_rate")),
-                "session_count": int(row["session_count"]),
-                "avg_bitrate": round_fn(_pick(row, "avg_br")),
-                "avg_buffer_length": round_fn(_pick(row, "avg_bl")),
-            }
-            for row in a_rows
-        ]
+        if sess_gap_active:
+            if "rebuffer_by_asn" in raw_non_add:
+                result["rebuffer_by_asn"] = raw_non_add["rebuffer_by_asn"]
+        else:
+            a_rows = sorted(
+                raw_results.get("_asn_rows") or [],
+                key=lambda r: (-int(r["session_count"]), int(r["k"])),
+            )
+            result["rebuffer_by_asn"] = [
+                {
+                    "asn": int(row["k"]),
+                    "label": "",
+                    "rebuffer_rate": round_fn(row.get("rebuffer_rate")),
+                    "session_count": int(row["session_count"]),
+                    "avg_bitrate": round_fn(_pick(row, "avg_br")),
+                    "avg_buffer_length": round_fn(_pick(row, "avg_bl")),
+                }
+                for row in a_rows
+            ]
 
     dim_by_kind: dict[str, list[dict[str, Any]]] = {}
-    for row in raw_results.get("_dim_rows") or []:
+    for row in _merge_dim_rows(raw_results.get("_dim_rows") or [], raw_results.get("_gap_dim_rows") or []):
         dim_by_kind.setdefault(str(row.get("dimension") or ""), []).append(row)
     sess_by_kind: dict[str, dict[str, int]] = {}
     for row in raw_results.get("_sdim_rows") or []:
@@ -994,89 +1466,123 @@ def try_cmcd_rollup_aggregates(
         ]
 
     if req_sf and has["sf"] and sessions_known:
-        sf_items = sorted(sess_by_kind.get("sf", {}).items(), key=lambda kv: (-kv[1], kv[0]))
-        result["streaming_format_dist"] = [{"streaming_format": key, "session_count": count} for key, count in sf_items]
+        if sess_gap_active:
+            if "streaming_format_dist" in raw_non_add:
+                result["streaming_format_dist"] = raw_non_add["streaming_format_dist"]
+        else:
+            sf_items = sorted(sess_by_kind.get("sf", {}).items(), key=lambda kv: (-kv[1], kv[0]))
+            result["streaming_format_dist"] = [
+                {"streaming_format": key, "session_count": count} for key, count in sf_items
+            ]
 
     if req_ladder and has["br"]:
-        all_ladder = dim_by_kind.get("ladder", [])
-        if has_video_filter:
-            filtered_ladder = [r for r in all_ladder if not str(r["value"]).startswith("all:")]
+        if sess_gap_active and sessions_known:
+            if "bitrate_ladder" in raw_non_add:
+                result["bitrate_ladder"] = raw_non_add["bitrate_ladder"]
         else:
-            pref_all = [r for r in all_ladder if str(r["value"]).startswith("all:")]
-            filtered_ladder = pref_all if pref_all else all_ladder
-        ladder_rows = sorted(
-            filtered_ladder,
-            key=lambda r: int(str(r["value"]).removeprefix("all:")),
-        )
-        ladder_sess = sess_by_kind.get("ladder", {})
-        result["bitrate_ladder"] = [
-            {
-                "tier": bitrate_ladder_tiers[int(str(row["value"]).removeprefix("all:"))],
-                "request_count": int(row.get("request_count") or 0),
-                "session_count": ladder_sess.get(str(row["value"]), 0) if sessions_known else None,
-                "avg_bitrate": round_fn(_safe_ratio(row.get("br_sum"), row.get("br_cnt"))),
-                "rebuffer_rate": (
-                    round_fn(int(row.get("bs_true_cnt") or 0) * 100.0 / int(row["request_count"]))
-                    if has_bs_effective and int(row.get("request_count") or 0) > 0
-                    else None
-                ),
-            }
-            for row in ladder_rows
-            if int(str(row["value"]).removeprefix("all:")) in bitrate_ladder_tiers
-        ]
+            all_ladder = dim_by_kind.get("ladder", [])
+            if has_video_filter:
+                filtered_ladder = [r for r in all_ladder if not str(r["value"]).startswith("all:")]
+            else:
+                pref_all = [r for r in all_ladder if str(r["value"]).startswith("all:")]
+                filtered_ladder = pref_all if pref_all else all_ladder
+            ladder_rows = sorted(
+                filtered_ladder,
+                key=lambda r: int(str(r["value"]).removeprefix("all:")),
+            )
+            ladder_sess = sess_by_kind.get("ladder", {})
+            result["bitrate_ladder"] = [
+                {
+                    "tier": bitrate_ladder_tiers[int(str(row["value"]).removeprefix("all:"))],
+                    "request_count": int(row.get("request_count") or 0),
+                    "session_count": ladder_sess.get(str(row["value"]), 0) if sessions_known else None,
+                    "avg_bitrate": round_fn(_safe_ratio(row.get("br_sum"), row.get("br_cnt"))),
+                    "rebuffer_rate": (
+                        round_fn(int(row.get("bs_true_cnt") or 0) * 100.0 / int(row["request_count"]))
+                        if has_bs_effective and int(row.get("request_count") or 0) > 0
+                        else None
+                    ),
+                }
+                for row in ladder_rows
+                if int(str(row["value"]).removeprefix("all:")) in bitrate_ladder_tiers
+            ]
 
     if req_st and has["st"]:
-        st_sess = sess_by_kind.get("st", {})
-        st_rows = sorted(
-            dim_by_kind.get("st", []),
-            key=lambda r: (-(st_sess.get(str(r["value"]), 0) if sessions_known else 0), str(r["value"])),
-        )
-        result["stream_type_dist"] = [
-            {
-                "stream_type": row["value"],
-                "session_count": st_sess.get(str(row["value"]), 0) if sessions_known else None,
-                "request_count": int(row.get("request_count") or 0),
-            }
-            for row in st_rows
-        ]
+        if sess_gap_active and sessions_known:
+            if "stream_type_dist" in raw_non_add:
+                result["stream_type_dist"] = raw_non_add["stream_type_dist"]
+        else:
+            st_sess = sess_by_kind.get("st", {})
+            st_rows = sorted(
+                dim_by_kind.get("st", []),
+                key=lambda r: (-(st_sess.get(str(r["value"]), 0) if sessions_known else 0), str(r["value"])),
+            )
+            result["stream_type_dist"] = [
+                {
+                    "stream_type": row["value"],
+                    "session_count": st_sess.get(str(row["value"]), 0) if sessions_known else None,
+                    "request_count": int(row.get("request_count") or 0),
+                }
+                for row in st_rows
+            ]
 
     if want_overview:
-        sess_overall = raw_results.get("_sess_overall") or {}
-        raw_sessions = int(sess_overall.get("session_count") or 0)
-        rebuffer_sessions = int(sess_overall.get("rebuffer_sessions") or 0)
-        rebuffer_rate = (rebuffer_sessions * 100.0 / raw_sessions) if raw_sessions > 0 else None
-        if want_duration_dist and "_dur_rows" in raw_results:
-            dur_rows = raw_results["_dur_rows"]
-            dur_cnt = sum(int(r.get("all_dur_cnt") or 0) for r in dur_rows)
-            avg_duration = (
-                (sum(float(r.get("all_dur_sum") or 0.0) for r in dur_rows) / dur_cnt) if dur_cnt > 0 else None
-            )
-        else:
-            pos_cnt = int(sess_overall.get("pos_dur_cnt") or 0)
-            avg_duration = (float(sess_overall.get("pos_dur_sum") or 0.0) / pos_cnt) if pos_cnt > 0 else None
         br_s, br_c = ("br_sum_v", "br_cnt_v") if has_video_filter else ("br_sum_all", "br_cnt_all")
         bl_s, bl_c = ("bl_sum_v", "bl_cnt_v") if has_video_filter else ("bl_sum_all", "bl_cnt_all")
-        if req_ts["throughput_ts"] and has["mtp"]:
-            q_col = "_mtp_q" if has_video_filter else "_mtp_q_all"
-            med_mtp = _q_item(sum_overall, q_col, 0)
+        if sess_gap_active and sessions_known and "overview" in raw_non_add:
+            raw_ov = raw_non_add["overview"]
+            result["overview"] = {
+                "active_sessions": raw_ov.get("active_sessions"),
+                "rebuffer_rate": raw_ov.get("rebuffer_rate"),
+                "avg_bitrate": (
+                    round_fn(_safe_ratio(sum_overall.get(br_s), sum_overall.get(br_c))) if has["br"] else None
+                ),
+                "avg_buffer_length": (
+                    round_fn(_safe_ratio(sum_overall.get(bl_s), sum_overall.get(bl_c))) if has["bl"] else None
+                ),
+                "median_throughput": raw_ov.get("median_throughput") if has["mtp"] else None,
+                "peak_viewers": raw_ov.get("peak_viewers"),
+                "avg_session_duration": raw_ov.get("avg_session_duration"),
+            }
         else:
-            m_col = "_med_mtp_v" if has_video_filter else "_med_mtp_all"
-            med_mtp = _scalar_float(sum_overall.get(m_col))
-        result["overview"] = {
-            "active_sessions": raw_sessions if sessions_known else None,
-            "rebuffer_rate": round_fn(rebuffer_rate) if sessions_known and has_bs_effective else None,
-            "avg_bitrate": round_fn(_safe_ratio(sum_overall.get(br_s), sum_overall.get(br_c))) if has["br"] else None,
-            "avg_buffer_length": (
-                round_fn(_safe_ratio(sum_overall.get(bl_s), sum_overall.get(bl_c))) if has["bl"] else None
-            ),
-            "median_throughput": round_fn(med_mtp) if has["mtp"] else None,
-            "peak_viewers": int(raw_results.get("_peak_viewers") or 0) if sessions_known else None,
-            "avg_session_duration": (
-                int(round(float(avg_duration))) if sessions_known and avg_duration is not None else None
-            ),
-        }
+            sess_overall = raw_results.get("_sess_overall") or {}
+            raw_sessions = int(sess_overall.get("session_count") or 0)
+            rebuffer_sessions = int(sess_overall.get("rebuffer_sessions") or 0)
+            rebuffer_rate = (rebuffer_sessions * 100.0 / raw_sessions) if raw_sessions > 0 else None
+            if want_duration_dist and "_dur_rows" in raw_results:
+                dur_rows = raw_results["_dur_rows"]
+                dur_cnt = sum(int(r.get("all_dur_cnt") or 0) for r in dur_rows)
+                avg_duration = (
+                    (sum(float(r.get("all_dur_sum") or 0.0) for r in dur_rows) / dur_cnt) if dur_cnt > 0 else None
+                )
+            else:
+                pos_cnt = int(sess_overall.get("pos_dur_cnt") or 0)
+                avg_duration = (float(sess_overall.get("pos_dur_sum") or 0.0) / pos_cnt) if pos_cnt > 0 else None
+            if uncovered_has_events:
+                med_mtp = (raw_non_add.get("overview") or {}).get("median_throughput") if has["mtp"] else None
+            elif req_ts["throughput_ts"] and has["mtp"]:
+                q_col = "_mtp_q" if has_video_filter else "_mtp_q_all"
+                med_mtp = _q_item(sum_overall, q_col, 0)
+            else:
+                m_col = "_med_mtp_v" if has_video_filter else "_med_mtp_all"
+                med_mtp = _scalar_float(sum_overall.get(m_col))
+            result["overview"] = {
+                "active_sessions": raw_sessions if sessions_known else None,
+                "rebuffer_rate": round_fn(rebuffer_rate) if sessions_known and has_bs_effective else None,
+                "avg_bitrate": (
+                    round_fn(_safe_ratio(sum_overall.get(br_s), sum_overall.get(br_c))) if has["br"] else None
+                ),
+                "avg_buffer_length": (
+                    round_fn(_safe_ratio(sum_overall.get(bl_s), sum_overall.get(bl_c))) if has["bl"] else None
+                ),
+                "median_throughput": round_fn(med_mtp) if has["mtp"] else None,
+                "peak_viewers": int(raw_results.get("_peak_viewers") or 0) if sessions_known else None,
+                "avg_session_duration": (
+                    int(round(float(avg_duration))) if sessions_known and avg_duration is not None else None
+                ),
+            }
 
-    if "rebuffer_by_asn" in result:
+    if "rebuffer_by_asn" in result and not (sess_gap_active and sessions_known):
         trace.run(
             "asn_labels",
             lambda: enrich_asn_rows(

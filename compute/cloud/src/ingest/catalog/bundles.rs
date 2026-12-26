@@ -294,10 +294,13 @@ pub fn publish<R: Runtime>(
     coverage: &Coverage,
     reserve: u32,
 ) -> Result<PublishOutcome, String> {
-    publish_with_watermark(store, coverage, reserve, None).map(|(outcome, _)| outcome)
+    publish_with_watermark(store, coverage, reserve, None, None).map(|(outcome, _)| outcome)
 }
 
 /// Like [`publish`], reusing `watermark` when the caller already fetched [`WATERMARK_KEY`].
+/// `coverage_files` maps immutable coverage reference keys to their `file.key` so retiring
+/// replaced or superseded open bundles skips redundant GETs; the `is_open` closed-hour race check
+/// still loads the closed coverage to verify `built_generation` and bounds.
 /// Returns `(outcome, Some(record))` when [`WATERMARK_KEY`] was not mutated by a CAS or when
 /// `admin_cas_gen` returned the committed generation, or `(outcome, None)` when a CAS conflicted
 /// or omitted the new generation.
@@ -306,6 +309,7 @@ pub fn publish_with_watermark<R: Runtime>(
     coverage: &Coverage,
     reserve: u32,
     watermark: Option<&crate::admin::Record>,
+    coverage_files: Option<&BTreeMap<String, String>>,
 ) -> Result<(PublishOutcome, Option<crate::admin::Record>), String> {
     let runtime = store.runtime;
     let min_calls = if watermark.is_some() { 5 } else { 6 };
@@ -406,14 +410,20 @@ pub fn publish_with_watermark<R: Runtime>(
             Some(record),
         ));
     }
-    let replaced = previous
-        .get(&coverage.start)
-        .map(|reference| load_reserving(store, reference, reserve))
-        .transpose()?;
-    if replaced
-        .as_ref()
-        .is_some_and(|old| old.file.key == coverage.file.key)
-    {
+    let lookup_file = |reference: &Reference| -> Option<&str> {
+        coverage_files
+            .and_then(|files| files.get(&reference.key))
+            .map(String::as_str)
+            .filter(|file| !file.is_empty())
+    };
+    let replaced_file = match previous.get(&coverage.start) {
+        Some(reference) => Some(match lookup_file(reference) {
+            Some(file) => file.to_owned(),
+            None => load_reserving(store, reference, reserve)?.file.key,
+        }),
+        None => None,
+    };
+    if replaced_file.as_deref() == Some(coverage.file.key.as_str()) {
         return Ok((PublishOutcome::Published(root), Some(record)));
     }
     let generation = root
@@ -454,9 +464,9 @@ pub fn publish_with_watermark<R: Runtime>(
     } else {
         super::super::compaction::DELETE_GRACE_S
     };
-    if let Some(old) = replaced {
+    if let Some(old_file) = replaced_file {
         root.bundle_retired
-            .insert(old.file.key, runtime.now().saturating_add(grace));
+            .insert(old_file, runtime.now().saturating_add(grace));
     }
     if is_day {
         root.day_bundles.insert(coverage.start, reference);
@@ -464,18 +474,22 @@ pub fn publish_with_watermark<R: Runtime>(
         root.open_bundles.insert(coverage.start, reference);
     } else {
         if let Some(open_ref) = root.open_bundles.remove(&coverage.start) {
-            // An open bundle whose coverage is gone has nothing left to retire.
-            match load_reserving(store, &open_ref, reserve) {
-                Ok(open_cov) => {
-                    root.bundle_retired.insert(
-                        open_cov.file.key,
-                        runtime
-                            .now()
-                            .saturating_add(super::super::bundle::RETIRE_GRACE_S as u64),
-                    );
-                }
-                Err(error) if error == "catalog_object_not_visible" => {}
-                Err(error) => return Err(error),
+            let open_file = match lookup_file(&open_ref) {
+                Some(file) => Some(file.to_owned()),
+                // An open bundle whose coverage is gone has nothing left to retire.
+                None => match load_reserving(store, &open_ref, reserve) {
+                    Ok(open_cov) => Some(open_cov.file.key),
+                    Err(error) if error == "catalog_object_not_visible" => None,
+                    Err(error) => return Err(error),
+                },
+            };
+            if let Some(file) = open_file {
+                root.bundle_retired.insert(
+                    file,
+                    runtime
+                        .now()
+                        .saturating_add(super::super::bundle::RETIRE_GRACE_S as u64),
+                );
             }
         }
         root.hour_bundles.insert(coverage.start, reference);
@@ -1711,7 +1725,8 @@ mod tests {
         rt.gets.set(0);
         // Budget gate with supplied watermark defers at reserve + 4 and preserves record.
         rt.remaining.set(4);
-        let (outcome, returned) = publish_with_watermark(&store, &cov, 0, Some(&supplied)).unwrap();
+        let (outcome, returned) =
+            publish_with_watermark(&store, &cov, 0, Some(&supplied), None).unwrap();
         assert!(matches!(outcome, PublishOutcome::Deferred));
         assert_eq!(returned.as_ref().map(|r| r.generation.as_str()), Some("1"));
         assert_eq!(rt.gets.get(), 0);
@@ -1719,7 +1734,8 @@ mod tests {
         // CAS conflict returns None so caller drops stale generation.
         rt.remaining.set(20);
         rt.conflict.set(true);
-        let (outcome, returned) = publish_with_watermark(&store, &cov, 0, Some(&supplied)).unwrap();
+        let (outcome, returned) =
+            publish_with_watermark(&store, &cov, 0, Some(&supplied), None).unwrap();
         assert!(matches!(outcome, PublishOutcome::Deferred));
         assert!(returned.is_none());
         assert_eq!(rt.gets.get(), 0);
@@ -1727,7 +1743,8 @@ mod tests {
         // Successful CAS skips admin_get(WATERMARK_KEY) and returns None.
         rt.conflict.set(false);
         rt.remaining.set(20);
-        let (outcome, returned) = publish_with_watermark(&store, &cov, 0, Some(&supplied)).unwrap();
+        let (outcome, returned) =
+            publish_with_watermark(&store, &cov, 0, Some(&supplied), None).unwrap();
         let committed = match outcome {
             PublishOutcome::Published(h) => h,
             _ => panic!("expected Published"),
@@ -1740,7 +1757,8 @@ mod tests {
         let updated = rt.admin_get(WATERMARK_KEY).unwrap().unwrap();
         rt.gets.set(0);
         let cas_before = rt.cas_calls.get();
-        let (outcome, returned) = publish_with_watermark(&store, &cov, 0, Some(&updated)).unwrap();
+        let (outcome, returned) =
+            publish_with_watermark(&store, &cov, 0, Some(&updated), None).unwrap();
         assert!(matches!(outcome, PublishOutcome::Published(_)));
         assert_eq!(returned.as_ref().map(|r| r.generation.as_str()), Some("2"));
         assert_eq!(rt.gets.get(), 0);
@@ -1758,7 +1776,7 @@ mod tests {
             "b".repeat(64)
         );
         let (outcome, returned) =
-            publish_with_watermark(&store, &cov_gen, 0, Some(&updated)).unwrap();
+            publish_with_watermark(&store, &cov_gen, 0, Some(&updated), None).unwrap();
         let committed = match outcome {
             PublishOutcome::Published(h) => h,
             _ => panic!("expected Published"),
@@ -1766,6 +1784,297 @@ mod tests {
         assert_eq!(committed.generation, 3);
         assert_eq!(returned.as_ref().map(|r| r.generation.as_str()), Some("3"));
         assert_eq!(rt.gets.get(), 0);
+    }
+
+    #[test]
+    fn publish_reuses_coverage_files_for_retire_but_keeps_is_open_race_check() {
+        struct FilesRt {
+            kv: RefCell<BTreeMap<String, (u64, Value)>>,
+            objects: RefCell<BTreeMap<String, Vec<u8>>>,
+            fos_gets: RefCell<Vec<String>>,
+            remaining: Cell<u32>,
+        }
+        impl SetupStores for FilesRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for FilesRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_800_003_600
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                Ok(self.kv.borrow().get(key).map(|(g, v)| Record {
+                    generation: g.to_string(),
+                    value: v.clone(),
+                }))
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|(g, _)| g.to_string()).as_deref() != expected {
+                    return Ok(false);
+                }
+                let next = kv.get(key).map_or(1, |(g, _)| g + 1);
+                kv.insert(key.to_owned(), (next, value.clone()));
+                Ok(true)
+            }
+            fn admin_cas_gen(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &Value,
+            ) -> Result<(bool, Option<String>), String> {
+                let ok = self.admin_cas(key, expected, value)?;
+                let gen_id = ok.then(|| self.kv.borrow()[key].0.to_string());
+                Ok((ok, gen_id))
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                use md5::Digest;
+                let key = request.key.trim_start_matches('/').to_owned();
+                match request.method {
+                    "GET" => {
+                        self.fos_gets.borrow_mut().push(key.clone());
+                        Ok(match self.objects.borrow().get(&key) {
+                            Some(body) => FosResponse {
+                                status: 200,
+                                body: body.clone(),
+                                cdn_cache: None,
+                                retry_after: None,
+                            },
+                            None => FosResponse {
+                                status: 404,
+                                body: Vec::new(),
+                                cdn_cache: None,
+                                retry_after: None,
+                            },
+                        })
+                    }
+                    "PUT" => {
+                        let etag = format!("\"{}\"", hex::encode(md5::Md5::digest(&request.body)));
+                        self.objects.borrow_mut().insert(key, request.body);
+                        Ok(FosResponse {
+                            status: 200,
+                            body: Vec::new(),
+                            cdn_cache: Some(etag),
+                            retry_after: None,
+                        })
+                    }
+                    other => Err(format!("unexpected method {other}")),
+                }
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                let resp = self.admin_fos(request)?;
+                let etag = resp.cdn_cache.clone();
+                Ok((resp, etag))
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+        }
+
+        let svc = test_service();
+        let day = day_start(1_800_000_000);
+        let hour = day + 8 * 3600;
+        let old_hour_ref = Reference {
+            key: "processed/_catalog/old-hour.json".into(),
+            generation: 1,
+        };
+        let old_open_ref = Reference {
+            key: "processed/_catalog/old-open.json".into(),
+            generation: 1,
+        };
+        let old_hour_file = format!(
+            "processed/summary_bundle/request/sha256={}/year=2027/month=01/day=15/hour_bundle=08-c1-n1-h01.parquet",
+            "1".repeat(64)
+        );
+        let old_open_file = format!(
+            "processed/summary_bundle/request/sha256={}/year=2027/month=01/day=15/open_bundle=08-1800000000000-c1-n1-h01.parquet",
+            "2".repeat(64)
+        );
+        let make_cov = |file_key: String, built_generation: u64| Coverage {
+            file: Output {
+                key: file_key,
+                rows: 1,
+                bytes: 10,
+                md5: "md5".into(),
+                metadata: None,
+            },
+            start: hour,
+            end: hour + 3600,
+            windows: BTreeSet::new(),
+            hours: BTreeMap::new(),
+            hour_window_counts: BTreeMap::new(),
+            built_generation,
+        };
+        let initial_head = Head {
+            version: VERSION,
+            generation: 2,
+            recent: vec![Event {
+                cursor: String::new(),
+                generation: 2,
+                committed_at: None,
+                manifest: None,
+            }],
+            days: BTreeMap::from([(day, "processed/_catalog/day-1.json".into())]),
+            hour_bundles: BTreeMap::from([(hour, old_hour_ref.clone())]),
+            open_bundles: BTreeMap::from([(hour, old_open_ref.clone())]),
+            ..Default::default()
+        };
+        let rt = FilesRt {
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.to_owned(),
+                (1, json!({ "catalog": initial_head })),
+            )])),
+            objects: RefCell::new(BTreeMap::new()),
+            fos_gets: RefCell::new(Vec::new()),
+            remaining: Cell::new(20),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let wm = rt.admin_get(WATERMARK_KEY).unwrap().unwrap();
+        let new_hour_cov = make_cov(
+            format!(
+                "processed/summary_bundle/request/sha256={}/year=2027/month=01/day=15/hour_bundle=08-c2-n2-h02.parquet",
+                "3".repeat(64)
+            ),
+            2,
+        );
+
+        // Cache hit skips both replaced and open_bundles GETs and retires the cached files.
+        let coverage_files = BTreeMap::from([
+            (old_hour_ref.key.clone(), old_hour_file.clone()),
+            (old_open_ref.key.clone(), old_open_file.clone()),
+        ]);
+        let (outcome, _) =
+            publish_with_watermark(&store, &new_hour_cov, 0, Some(&wm), Some(&coverage_files))
+                .unwrap();
+        let committed = match outcome {
+            PublishOutcome::Published(h) => h,
+            _ => panic!("expected Published"),
+        };
+        assert!(
+            rt.fos_gets.borrow().is_empty(),
+            "{:?}",
+            rt.fos_gets.borrow()
+        );
+        assert!(committed.bundle_retired.contains_key(&old_hour_file));
+        assert!(committed.bundle_retired.contains_key(&old_open_file));
+
+        // Cache miss and empty entry both fall back to load_reserving.
+        let fallback_files = BTreeMap::from([(old_open_ref.key.clone(), String::new())]);
+        rt.objects.borrow_mut().insert(
+            old_hour_ref.key.clone(),
+            serde_json::to_vec(&make_cov(old_hour_file.clone(), 1)).unwrap(),
+        );
+        rt.objects.borrow_mut().insert(
+            old_open_ref.key.clone(),
+            serde_json::to_vec(&make_cov(old_open_file.clone(), 1)).unwrap(),
+        );
+        rt.kv.borrow_mut().insert(
+            WATERMARK_KEY.to_owned(),
+            (1, json!({ "catalog": initial_head })),
+        );
+        rt.fos_gets.borrow_mut().clear();
+        let (outcome, _) =
+            publish_with_watermark(&store, &new_hour_cov, 0, Some(&wm), Some(&fallback_files))
+                .unwrap();
+        assert!(matches!(outcome, PublishOutcome::Published(_)));
+        assert_eq!(
+            *rt.fos_gets.borrow(),
+            vec![old_hour_ref.key.clone(), old_open_ref.key.clone()]
+        );
+
+        // is_open closed-hour race check still fetches and validates closed coverage even on hit.
+        let open_cov = make_cov(
+            format!(
+                "processed/summary_bundle/request/sha256={}/year=2027/month=01/day=15/open_bundle=08-1800000000000-c2-n2-h02.parquet",
+                "4".repeat(64)
+            ),
+            0,
+        );
+        let race_head = Head {
+            version: VERSION,
+            generation: 2,
+            recent: vec![Event {
+                cursor: String::new(),
+                generation: 2,
+                committed_at: None,
+                manifest: None,
+            }],
+            days: BTreeMap::from([(day, "processed/_catalog/day-1.json".into())]),
+            hour_bundles: BTreeMap::from([(
+                hour,
+                Reference {
+                    key: old_hour_ref.key.clone(),
+                    generation: 2,
+                },
+            )]),
+            ..Default::default()
+        };
+        rt.kv.borrow_mut().insert(
+            WATERMARK_KEY.to_owned(),
+            (1, json!({ "catalog": race_head })),
+        );
+        // Invalid closed coverage (built_generation >= reference.generation) must still be caught.
+        rt.objects.borrow_mut().insert(
+            old_hour_ref.key.clone(),
+            serde_json::to_vec(&make_cov(old_hour_file.clone(), 2)).unwrap(),
+        );
+        let race_wm = rt.admin_get(WATERMARK_KEY).unwrap().unwrap();
+        rt.fos_gets.borrow_mut().clear();
+        let err = match publish_with_watermark(
+            &store,
+            &open_cov,
+            0,
+            Some(&race_wm),
+            Some(&coverage_files),
+        ) {
+            Ok(_) => panic!("expected invalid closed coverage error"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "catalog_bundle_not_active");
+        assert_eq!(*rt.fos_gets.borrow(), vec![old_hour_ref.key]);
     }
 
     #[test]

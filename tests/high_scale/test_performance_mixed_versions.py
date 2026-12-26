@@ -1141,3 +1141,76 @@ def test_performance_legacy_precheck_skips_dims_scan_and_caches_per_dim(
         assert sum("perf:legacy_precheck" in s for s in c_v2.calls) == 3
     finally:
         db.close()
+
+
+def test_performance_top_dims_skips_leg_cte_after_clean_precheck_with_parity(tmp_path: Path) -> None:
+    from backend.high_scale.performance import _perf_legacy_precheck_cache
+
+    _perf_memo.cache.clear()
+    _perf_legacy_precheck_cache.clear()
+    base = datetime(2027, 1, 2, 10, 0, tzinfo=UTC)
+    start = base + timedelta(seconds=30)
+    end = base + timedelta(hours=3, minutes=5, seconds=30)
+    rows = [
+        *[_event(base + timedelta(minutes=10 + i), "/a", asn="64501", elapsed=20_000.0 + i * 500) for i in range(12)],
+        *[_event(base + timedelta(minutes=40 + i), "/b", asn="64502", elapsed=50_000.0 + i * 500) for i in range(12)],
+        _event(base + timedelta(seconds=45), "/a", asn="64501", elapsed=10_000.0),
+    ]
+    db = _init_db(tmp_path / "skip-leg-perf")
+    try:
+        _seed_dataset(db, "svc-clean", rows, skip_projection_minutes={base})
+        req = PerformanceRequest(sort_by="p95")
+
+        c_pre = _RecordingClient(db, real_ch=True)
+        svc_clean = make_ch_test_service(c_pre, "svc-clean", b"")
+        r_pre = performance_aggregates(
+            svc_clean, req, start.isoformat(), end.isoformat(), sections={"top_urls", "top_asns"}
+        )
+        assert any("perf:legacy_precheck" in s for s in c_pre.calls)
+        top_sql = next(s for s in c_pre.calls if "perf:top_dims */" in s)
+        assert "leg AS (" not in top_sql
+        assert "FULL OUTER JOIN leg" not in top_sql
+        assert "dimensions_semantic_version" not in top_sql
+
+        # Direct include_legacy=True preserves leg CTE and matches data rows.
+        c_with = _RecordingClient(db, real_ch=True)
+        with_leg = _projection_percentile_batch(
+            make_ch_test_service(c_with, "svc-clean", b""),
+            dimensions=["url", "asn"],
+            start_time=start.isoformat(),
+            end_time=end.isoformat(),
+            sort_column="p95_ms",
+            include_legacy=True,
+        )
+        c_without = _RecordingClient(db, real_ch=True)
+        without_leg = _projection_percentile_batch(
+            make_ch_test_service(c_without, "svc-clean", b""),
+            dimensions=["url", "asn"],
+            start_time=start.isoformat(),
+            end_time=end.isoformat(),
+            sort_column="p95_ms",
+            include_legacy=False,
+        )
+        with_sql = next(s for s in c_with.calls if "perf:top_dims */" in s)
+        without_sql = next(s for s in c_without.calls if "perf:top_dims */" in s)
+        assert "leg AS (" in with_sql and "FULL OUTER JOIN leg USING (dimension)" in with_sql
+        assert "leg AS (" not in without_sql and "FULL OUTER JOIN leg" not in without_sql
+        keep = ("dimension", "value", "req_count", "avg_ms", "p50_ms", "p95_ms", "p99_ms")
+        for dim in ("url", "asn"):
+            assert [{k: row[k] for k in keep} for row in without_leg[dim]] == [
+                {k: row[k] for k in keep} for row in with_leg[dim]
+            ]
+        assert [r.url for r in r_pre.top_urls] == ["/b", "/a"]
+        assert [r.asn for r in r_pre.top_asns] == [64502, 64501]
+
+        # When start/end are omitted, precheck does not run so leg CTE must remain enabled.
+        _perf_memo.cache.clear()
+        c_open = _RecordingClient(db, real_ch=True)
+        performance_aggregates(
+            make_ch_test_service(c_open, "svc-clean", b""), req, None, None, sections={"top_urls", "top_asns"}
+        )
+        assert not any("perf:legacy_precheck" in s for s in c_open.calls)
+        open_sql = next(s for s in c_open.calls if "perf:top_dims */" in s)
+        assert "leg AS (" in open_sql and "FULL OUTER JOIN leg USING (dimension)" in open_sql
+    finally:
+        db.close()

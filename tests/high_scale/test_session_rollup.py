@@ -964,11 +964,26 @@ def test_sessions_rollup_gap_bucket_caps_and_parse() -> None:
     def _ts(slot: int) -> int:
         return int((base + timedelta(minutes=30 * slot)).timestamp())
 
+    assert sessions._MAX_SESSION_GAP_BUCKETS == 4
+    assert sessions._MAX_SESSION_GAP_SPANS == 4
     assert sessions._parse_session_gap_buckets(
         {"gap_count": 0, "gap_buckets": []}, base, base + timedelta(hours=2)
     ) == (
         (),
         (),
+    )
+    # 4 buckets (2h) fits in a 24h window; 5 buckets (2.5h) exceeds the raw-stitch cap.
+    four = [_ts(i) for i in range(4)]
+    assert sessions._parse_session_gap_buckets(
+        {"gap_count": 4, "gap_buckets": four}, base, base + timedelta(hours=24)
+    ) == (
+        tuple(base + timedelta(minutes=30 * i) for i in range(4)),
+        ((base, base + timedelta(hours=2)),),
+    )
+    five = [_ts(i) for i in range(5)]
+    assert (
+        sessions._parse_session_gap_buckets({"gap_count": 5, "gap_buckets": five}, base, base + timedelta(hours=24))
+        is None
     )
     # >50% of window falls back.
     assert (
@@ -1100,13 +1115,158 @@ def test_sessions_rollup_partial_gap_stitching_and_logging_parity(
 
             page_sql = next(s for s in client.calls if "/* sessions:page */" in s)
             assert SESSION_GAP_BUCKETS_TABLE in page_sql
+            assert "PREWHERE service_id={service_id:String}" in page_sql
             assert "gap_bucket NOT IN (" in page_sql
+            import re
+
+            assert re.search(
+                r"FROM\s+session_gap_buckets\s+"
+                r"PREWHERE\s+service_id=\{service_id:String\}\s+"
+                r"AND\s+gap_bucket\s*>=\s*\{sgb_start:DateTime64\(3\)\}\s+"
+                r"AND\s+gap_bucket\s*<\s*\{sgb_end:DateTime64\(3\)\}.*?"
+                r"AND\s+publication_state='visible'\s+"
+                r"WHERE\s+",
+                page_sql,
+                re.DOTALL,
+            )
             for bad_ts in ("2026-12-20 20:00:00", "2026-12-20 20:30:00", "2026-12-20 21:00:00"):
                 assert bad_ts in page_sql
             log_text = "\n".join(r.getMessage() for r in caplog.records)
             assert "reason=stitching_gaps" in log_text
             assert "gap_buckets=" in log_text and "gap_spans=" in log_text and "s_unfenced=0" in log_text
             assert "198.51.100." not in log_text and "j1" not in log_text
+
+
+def test_sessions_rollup_gap_cap_falls_back_to_packed_and_coalesces_adjacent_edge(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    caplog.set_level(logging.INFO, logger="backend.high_scale.sessions")
+    with _isolated_chdb() as (db, _name):
+        _setup_tables(db)
+        base = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+        # 12 interior 30m buckets (6h window): 7 covered, 5 gap buckets (2.5h > cap of 4 buckets / 2h).
+        ok_rows = [
+            {"ts": base + timedelta(minutes=30 * slot + 5), "client_ip": "198.51.100.1", "ja4": "j1"}
+            for slot in range(12)
+            if slot < 7
+        ]
+        gap_rows = [
+            {"ts": base + timedelta(minutes=30 * slot + 10), "client_ip": "198.51.100.2", "ja4": "j2"}
+            for slot in range(7, 12)
+        ]
+        bids = _seed_batch(db, _SERVICE_ID, "cap-ok", ok_rows)
+        _seed_batch(db, _SERVICE_ID, "cap-gap", gap_rows, emit_session_rollup=False)
+        edge_rows = [
+            {"ts": base - timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "j1"},
+            {"ts": base + timedelta(hours=6, minutes=5), "client_ip": "198.51.100.1", "ja4": "j1"},
+        ]
+        _seed_batch(db, _SERVICE_ID, "cap-edge", edge_rows)
+
+        svc, client = _make_service(db)
+        monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+        monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
+        fence_marker = (
+            "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+            "WHERE service_id={service_id:String} AND domain='request' "
+            "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
+        )
+        vis_batches = ", ".join(
+            f"toUUID('{b}')"
+            for b in (
+                bids["request"],
+                publication_batch_uuid(_SERVICE_ID, "request", "1", build_batch_id_from_manifest_id("cap-gap:request")),
+                publication_batch_uuid(
+                    _SERVICE_ID, "request", "1", build_batch_id_from_manifest_id("cap-edge:request")
+                ),
+            )
+        )
+        monkeypatch.setattr(
+            client,
+            "rewrite_publication_fence",
+            lambda sql, _p=None: sql.replace(fence_marker, f"batch_id IN ({vis_batches})"),
+            raising=False,
+        )
+
+        # 5 gap buckets exceeds _MAX_SESSION_GAP_BUCKETS (4): must fall back to packed raw query with exact parity.
+        req = SessionsRequest(sort_by="req_count", sort_dir="desc")
+        start_s = base.isoformat()
+        end_s = (base + timedelta(hours=6)).isoformat()
+        _clear_caches()
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+        raw_res = sessions.sessions_endpoint(svc, req, start_s, end_s)
+
+        _clear_caches()
+        client.calls.clear()
+        caplog.clear()
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+        fallback_res = sessions.sessions_endpoint(svc, req, start_s, end_s)
+        assert fallback_res == raw_res
+        page_sql = next(s for s in client.calls if "/* sessions:page */" in s)
+        assert SESSION_GAP_BUCKETS_TABLE not in page_sql
+        assert "needs_fallback" in page_sql
+        assert "reason=gap_limit_exceeded" in "\n".join(r.getMessage() for r in caplog.records)
+
+        # Adjacent edge + gap span coalesces into one raw request_facts branch (2 total branches instead of 3).
+        # Window [18:50, 21:10) has interior 19:00..21:00 (4 buckets): 19:00 is a gap (1 <= 4, 1*2 <= 4),
+        # and 19:30, 20:00, 20:30 are covered. Leading edge [18:50, 19:00) touches [19:00, 19:30).
+        adj_start = datetime(2026, 12, 20, 18, 50, tzinfo=UTC)
+        adj_end = datetime(2026, 12, 20, 21, 10, tzinfo=UTC)
+        adj_ok_bids = _seed_batch(
+            db,
+            _SERVICE_ID,
+            "adj-ok",
+            [
+                {"ts": datetime(2026, 12, 20, 18, 55, tzinfo=UTC), "client_ip": "198.51.100.3", "ja4": "j3"},
+                {"ts": datetime(2026, 12, 20, 19, 35, tzinfo=UTC), "client_ip": "198.51.100.3", "ja4": "j3"},
+                {"ts": datetime(2026, 12, 20, 20, 5, tzinfo=UTC), "client_ip": "198.51.100.3", "ja4": "j3"},
+                {"ts": datetime(2026, 12, 20, 20, 35, tzinfo=UTC), "client_ip": "198.51.100.3", "ja4": "j3"},
+                {"ts": datetime(2026, 12, 20, 21, 5, tzinfo=UTC), "client_ip": "198.51.100.3", "ja4": "j3"},
+            ],
+        )
+        adj_gap_bids = _seed_batch(
+            db,
+            _SERVICE_ID,
+            "adj-gap",
+            [{"ts": datetime(2026, 12, 20, 19, 10, tzinfo=UTC), "client_ip": "198.51.100.4", "ja4": "j4"}],
+            emit_session_rollup=False,
+        )
+        adj_vis = f"toUUID('{adj_ok_bids['request']}'), toUUID('{adj_gap_bids['request']}')"
+        monkeypatch.setattr(
+            client,
+            "rewrite_publication_fence",
+            lambda sql, _p=None: sql.replace(fence_marker, f"batch_id IN ({adj_vis})"),
+            raising=False,
+        )
+        _clear_caches()
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+        adj_raw = sessions.sessions_endpoint(svc, req, adj_start.isoformat(), adj_end.isoformat())
+
+        _clear_caches()
+        client.calls.clear()
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+        adj_stitched = sessions.sessions_endpoint(svc, req, adj_start.isoformat(), adj_end.isoformat())
+        assert adj_stitched == adj_raw
+        adj_page_sql = next(s for s in client.calls if "/* sessions:page */" in s)
+        assert adj_page_sql.count("FROM request_facts_v2") == 2
+        assert adj_page_sql.count("UNION ALL") == 2
+
+    # v1 subsecond edge + adjacent whole-second gap stays separate when is_real_ch=True.
+    v1_cte, _ = sessions._build_session_rollup_cte(
+        svc,
+        table="request_facts",
+        req_ts_sql=sessions.request_timestamp_sql("request_facts"),
+        int_start=datetime(2026, 12, 20, 19, 0, tzinfo=UTC),
+        int_end=datetime(2026, 12, 20, 21, 0, tzinfo=UTC),
+        edges=[(datetime(2026, 12, 20, 18, 50, 0, 250000, tzinfo=UTC), datetime(2026, 12, 20, 19, 0, tzinfo=UTC))],
+        is_real_ch=True,
+        gap_buckets=(datetime(2026, 12, 20, 19, 0, tzinfo=UTC),),
+        gap_spans=((datetime(2026, 12, 20, 19, 0, tzinfo=UTC), datetime(2026, 12, 20, 19, 30, tzinfo=UTC)),),
+    )
+    assert v1_cte.count("FROM request_facts") == 2
 
 
 def test_sessions_rollup_coverage_cache_hit_watermark_and_invalidation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1209,7 +1369,7 @@ def test_packed_sessions_sql_assume_bounds_enforced_chdb_parity(monkeypatch: pyt
         end = base + timedelta(hours=1)
         base_s = int(base.timestamp())
         end_s = int(end.timestamp()) + 1
-        _seed_batch(
+        bids = _seed_batch(
             db,
             _SERVICE_ID,
             "pk-b",
@@ -1264,11 +1424,17 @@ def test_packed_sessions_sql_assume_bounds_enforced_chdb_parity(monkeypatch: pyt
             if allow_ipv6 and table == "request_facts":
                 assert "IPv6NumToString(_ip16) = client_ip" in e_sql
 
+            common_params = {
+                "min_reqs_flag": sessions._DEFAULT_MIN_REQS_FLAG,
+                "min_4xx_pct_flag": sessions._DEFAULT_MIN_4XX_PCT_FLAG,
+                "limit": 20,
+                "offset": 0,
+            }
             g_rows = _query_json(
-                db, _render_sql(rewrite_materialized_cf_sql(g_sql, g_params), {**g_params, "limit": 20, "offset": 0})
+                db, _render_sql(rewrite_materialized_cf_sql(g_sql, g_params), {**g_params, **common_params})
             )
             e_rows = _query_json(
-                db, _render_sql(rewrite_materialized_cf_sql(e_sql, e_params), {**e_params, "limit": 20, "offset": 0})
+                db, _render_sql(rewrite_materialized_cf_sql(e_sql, e_params), {**e_params, **common_params})
             )
             assert e_rows == g_rows
 
@@ -1279,6 +1445,18 @@ def test_packed_sessions_sql_assume_bounds_enforced_chdb_parity(monkeypatch: pyt
         monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
         monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
         svc, client = _make_service(db)
+        vis_batch = bids["request"]
+        fence_marker = (
+            "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+            "WHERE service_id={service_id:String} AND domain='request' "
+            "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
+        )
+        monkeypatch.setattr(
+            client,
+            "rewrite_publication_fence",
+            lambda sql, _p=None: sql.replace(fence_marker, f"batch_id = toUUID('{vis_batch}')"),
+            raising=False,
+        )
 
         _clear_caches()
         client.calls.clear()
@@ -1286,6 +1464,7 @@ def test_packed_sessions_sql_assume_bounds_enforced_chdb_parity(monkeypatch: pyt
             svc, SessionsRequest(sort_by="session_start", sort_dir="desc"), base.isoformat(), end.isoformat()
         )
         page_exact = next(s for s in client.calls if "/* sessions:page */" in s)
+        assert "needs_fallback" in page_exact
         assert "max_s" not in page_exact
         assert "event_timestamp < toDateTime(" not in page_exact
 
@@ -1298,4 +1477,5 @@ def test_packed_sessions_sql_assume_bounds_enforced_chdb_parity(monkeypatch: pyt
             end.isoformat(),
         )
         page_precise = next(s for s in client.calls if "/* sessions:page */" in s)
+        assert "needs_fallback" in page_precise
         assert "event_timestamp < toDateTime(" in page_precise

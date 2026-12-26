@@ -134,6 +134,29 @@ def _capture_read_site_sqls() -> dict[str, list[str]]:
         ),
     )
     _run(
+        "projection_percentile_batch_no_legacy_no_edges",
+        lambda s: hs_perf._projection_percentile_batch(
+            s,
+            dimensions=["url", "asn"],
+            start_time=start,
+            end_time=end,
+            sort_column="p50_ms",
+            include_legacy=False,
+        ),
+    )
+    _run(
+        "projection_percentile_batch_no_legacy_with_edges",
+        lambda s: hs_perf._projection_percentile_batch(
+            s,
+            dimensions=["url", "asn"],
+            start_time=start,
+            end_time=end,
+            sort_column="p50_ms",
+            edges=edges,
+            include_legacy=False,
+        ),
+    )
+    _run(
         "projection_percentile_rows",
         lambda s: hs_perf._projection_percentile_rows(
             s,
@@ -186,6 +209,8 @@ def test_all_perf_dims_read_sites_switch_cleanly_between_v1_and_v2(monkeypatch: 
         "hybrid_dim_percentile_batch": 1,
         "projection_percentile_batch_no_edges": 3,
         "projection_percentile_batch_with_edges": 3,
+        "projection_percentile_batch_no_legacy_no_edges": 2,
+        "projection_percentile_batch_no_legacy_with_edges": 2,
         "projection_percentile_rows": 1,
     }
     assert set(off) == set(on) == set(expected_min_refs)

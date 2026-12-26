@@ -335,7 +335,7 @@ function splitTimeChunks(fromIso: string, toIso: string): CloudRangeChunk[] | un
   ];
 }
 
-function packFileChunks<T extends ManifestFile>(
+export function packFileChunks<T extends ManifestFile>(
   list: readonly T[],
   byteOf: (file: T) => number,
   fileLimit: number,
@@ -349,6 +349,9 @@ function packFileChunks<T extends ManifestFile>(
       || (Date.parse(a.end) || 0) - (Date.parse(b.end) || 0)
       || a.key.localeCompare(b.key),
   );
+  const parentFromMs = Date.parse(fallbackFrom);
+  const parentToMs = Date.parse(fallbackTo);
+  const hasParentBounds = Number.isFinite(parentFromMs) && Number.isFinite(parentToMs) && parentFromMs < parentToMs;
   const chunks: CloudRangeChunk[] = [];
   let cur: T[] = [];
   let curBytes = 0;
@@ -356,8 +359,15 @@ function packFileChunks<T extends ManifestFile>(
     if (cur.length === 0) return;
     const starts = cur.map((f) => Date.parse(f.start)).filter(Number.isFinite);
     const ends = cur.map((f) => Date.parse(f.end)).filter(Number.isFinite);
-    const from = starts.length ? new Date(Math.min(...starts)).toISOString() : fallbackFrom;
-    const to = ends.length ? new Date(Math.max(...ends)).toISOString() : fallbackTo;
+    let fromMs = starts.length ? Math.min(...starts) : parentFromMs;
+    let toMs = ends.length ? Math.max(...ends) : parentToMs;
+    if (hasParentBounds) {
+      fromMs = Math.max(parentFromMs, fromMs);
+      toMs = Math.min(parentToMs, toMs);
+    }
+    const valid = Number.isFinite(fromMs) && Number.isFinite(toMs) && fromMs < toMs;
+    const from = valid ? new Date(fromMs).toISOString() : fallbackFrom;
+    const to = valid ? new Date(toMs).toISOString() : fallbackTo;
     chunks.push({ from, to, fileKeys: new Set(cur.map((f) => f.key)) });
     cur = [];
     curBytes = 0;

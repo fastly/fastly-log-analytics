@@ -1,6 +1,13 @@
 // @vitest-environment node
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CloudBudgetError, cloudFileSource, ensureCloudRange, resetRangeLoaderCache, scopedFetchJson } from "./range-loader";
+import {
+  CloudBudgetError,
+  cloudFileSource,
+  ensureCloudRange,
+  packFileChunks,
+  resetRangeLoaderCache,
+  scopedFetchJson,
+} from "./range-loader";
 import {
   clearManifestCache,
   fetchManifest,
@@ -4878,5 +4885,71 @@ describe("Cloud first-page analytical range loading", () => {
     expect(wholeCalls).not.toContain(files[1].key);
     expect(await read2.executeSql("SELECT count(*)::INT AS count FROM requests")).toEqual([{ count: totalRows }]);
     read2.release?.();
+  });
+});
+
+describe("packFileChunks", () => {
+  const parentFrom = "2026-12-26T00:00:00.000Z";
+  const parentTo = "2026-12-27T00:00:00.000Z";
+  const mkFile = (key: string, start: string, end: string, size = 100): ManifestFile => ({
+    key,
+    start,
+    end,
+    size,
+    rows: 10,
+  });
+
+  it("clamps straddling chunk bounds to [fallbackFrom, fallbackTo] while leaving interior chunks untouched", () => {
+    const files: ManifestFile[] = [
+      mkFile("f-left", "2026-12-25T23:30:00.000Z", "2026-12-26T00:30:00.000Z"),
+      mkFile("f-mid", "2026-12-26T02:00:00.000Z", "2026-12-26T03:00:00.000Z"),
+      mkFile("f-right", "2026-12-26T23:30:00.000Z", "2026-12-27T00:30:00.000Z"),
+    ];
+    const chunks = packFileChunks(files, (f) => f.size, 1, 1000, parentFrom, parentTo);
+    expect(chunks).toHaveLength(3);
+    expect(chunks![0].from).toBe(parentFrom);
+    expect(chunks![0].to).toBe("2026-12-26T00:30:00.000Z");
+    expect(chunks![1].from).toBe("2026-12-26T02:00:00.000Z");
+    expect(chunks![1].to).toBe("2026-12-26T03:00:00.000Z");
+    expect(chunks![2].from).toBe("2026-12-26T23:30:00.000Z");
+    expect(chunks![2].to).toBe(parentTo);
+  });
+
+  it("clamps a chunk straddling both edges and handles degenerate/invalid bounds safely", () => {
+    const both = packFileChunks(
+      [
+        mkFile("f-span", "2026-12-25T22:00:00.000Z", "2026-12-27T02:00:00.000Z"),
+        mkFile("f-before", "2026-12-25T20:00:00.000Z", "2026-12-25T21:00:00.000Z"),
+        mkFile("f-after", "2026-12-27T01:00:00.000Z", "2026-12-27T02:00:00.000Z"),
+        mkFile("f-nan", "not-a-date", "also-bad"),
+      ],
+      (f) => f.size,
+      1,
+      1000,
+      parentFrom,
+      parentTo,
+    );
+    expect(both).toHaveLength(4);
+    for (const chunk of both!) {
+      expect(chunk.from).toBe(parentFrom);
+      expect(chunk.to).toBe(parentTo);
+    }
+
+    const invertedParent = packFileChunks(
+      [
+        mkFile("f1", "2026-12-26T01:00:00.000Z", "2026-12-26T02:00:00.000Z"),
+        mkFile("f2", "not-a-date", "2026-12-26T03:00:00.000Z"),
+      ],
+      (f) => f.size,
+      1,
+      1000,
+      parentTo,
+      parentFrom,
+    );
+    expect(invertedParent).toHaveLength(2);
+    expect(invertedParent![0].from).toBe(parentTo);
+    expect(invertedParent![0].to).toBe(parentFrom);
+    expect(invertedParent![1].from).toBe("2026-12-26T01:00:00.000Z");
+    expect(invertedParent![1].to).toBe("2026-12-26T02:00:00.000Z");
   });
 });

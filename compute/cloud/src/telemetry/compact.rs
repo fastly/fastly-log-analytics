@@ -22,7 +22,8 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const CHUNK_SOURCES: usize = 24;
-const FOS_USAGE_CHUNK_SOURCES: usize = 48;
+/// Matches the single-tick `bereq` cap with `reserve = 5` and `LIST`, keeping keys below `MAX_KEY_BYTES`.
+const FOS_USAGE_CHUNK_SOURCES: usize = 24;
 const FOS_USAGE_OPEN_DAY_MIN_SOURCES: usize = 6;
 const STATE_KEY: &str = "logs:compact_state";
 const CHECKED_CACHE_KEY: &str = "fla:compact:checked:v1";
@@ -46,9 +47,9 @@ const DRAIN_CALLS: u32 = 3;
 /// `MAX_CHUNK_ROWS` keep peak heap well under the 128 MiB Compute limit.
 pub const MAX_CHUNK_BYTES: u64 = 1024 * 1024;
 pub const MAX_CHUNK_ROWS: u64 = 8_000;
-/// Kept per-kind because `cron_runs` rows may be up to 128 KiB each; chunks stay capped by
-/// `MAX_CHUNK_BYTES`.
-const FOS_USAGE_MAX_CHUNK_ROWS: u64 = 16_000;
+/// Matches `MAX_CHUNK_ROWS`: repetitive ZSTD `fos_usage` rows `<= MAX_CHUNK_BYTES` can still expand
+/// to tens of MiB of `serde_json` maps above the observed ~65 MiB baseline.
+const FOS_USAGE_MAX_CHUNK_ROWS: u64 = 8_000;
 const FOS_USAGE_OPEN_DAY_MIN_BYTES: u64 = 256 * 1024;
 const FOS_USAGE_OPEN_DAY_MIN_ROWS: u64 = 2_000;
 /// Stop starting work this far into the execution; the Compute limit is 60 s.
@@ -90,6 +91,7 @@ pub struct Coverage {
 struct Window {
     key: String,
     start: u64,
+    end: u64,
     size: u64,
     rows: u64,
 }
@@ -100,6 +102,7 @@ struct CompactFile {
     b: u64,
     nsrc: u64,
     rows: u64,
+    size: u64,
     tags: Option<Tags>,
 }
 
@@ -194,6 +197,7 @@ fn parse_compact(key: &str) -> Option<CompactFile> {
         b,
         nsrc,
         rows,
+        size: 0,
         tags,
     })
 }
@@ -215,6 +219,14 @@ fn hour_folder(key: &str) -> Option<&str> {
         .next()
         .filter(|last| last.starts_with("hour="))
         .map(|_| folder)
+}
+
+fn is_fos_usage_day_folder(key: &str) -> bool {
+    if hour_folder(key).is_some() {
+        return false;
+    }
+    let folder = day_folder(key);
+    folder.starts_with("processed/ops/fos_usage/") || folder.contains("/processed/ops/fos_usage/")
 }
 
 struct Valid {
@@ -246,10 +258,12 @@ fn analyze(objects: &[Object]) -> Analysis {
                 .push(Window {
                     key: object.key.clone(),
                     start,
+                    end: start,
                     size: object.size,
                     rows: parse_rows(&object.key),
                 });
-        } else if let Some(file) = parse_compact(&object.key) {
+        } else if let Some(mut file) = parse_compact(&object.key) {
+            file.size = object.size;
             compacts.push(file);
         }
     }
@@ -304,15 +318,26 @@ fn analyze(objects: &[Object]) -> Analysis {
         .valid
         .iter()
         .map(|merged| {
-            let (Some(own), Some(tags)) = (hour_folder(&merged.file.key), &merged.file.tags) else {
+            let Some(tags) = &merged.file.tags else {
                 return Vec::new();
             };
+            let own_hour = hour_folder(&merged.file.key);
+            let is_fos_day = is_fos_usage_day_folder(&merged.file.key);
+            if own_hour.is_none() && !is_fos_day {
+                return Vec::new();
+            }
+            let own_day = day_folder(&merged.file.key);
             analysis
                 .valid
                 .iter()
                 .map(|other| &other.file.key)
                 .filter(|key| {
-                    **key != merged.file.key && hour_folder(key) == Some(own) && tags.contains(key)
+                    **key != merged.file.key
+                        && tags.contains(key)
+                        && match own_hour {
+                            Some(hour) => hour_folder(key) == Some(hour),
+                            None => is_fos_usage_day_folder(key) && day_folder(key) == own_day,
+                        }
                 })
                 .cloned()
                 .collect()
@@ -736,6 +761,50 @@ fn delete_or_enqueue<R: Runtime>(
     Ok(true)
 }
 
+fn phase2_candidates(
+    analysis: &Analysis,
+    unverified: &BTreeSet<String>,
+    queue_keys: &[String],
+    kind: LogKind,
+) -> Vec<Window> {
+    let max_rows = max_chunk_rows(kind);
+    analysis
+        .valid
+        .iter()
+        .filter(|v| {
+            v.sources.is_empty()
+                && v.replaced.is_empty()
+                && !analysis.superseded.contains(&v.file.key)
+                && !unverified.contains(&v.file.key)
+                && !queue_keys.contains(&v.file.key)
+                && v.file.size <= MAX_CHUNK_BYTES
+                && v.file.rows <= max_rows
+        })
+        .map(|v| Window {
+            key: v.file.key.clone(),
+            start: v.file.a,
+            end: v.file.b,
+            size: v.file.size,
+            rows: v.file.rows,
+        })
+        .collect()
+}
+
+fn chunk_key_len(prefix: &str, chunk: &[Window]) -> usize {
+    let a = chunk.iter().map(|w| w.start).min().unwrap_or(0);
+    let b = chunk.iter().map(|w| w.end).max().unwrap_or(0);
+    let rows: u64 = chunk.iter().map(|w| w.rows).sum();
+    let names: Vec<String> = chunk.iter().map(|w| w.key.clone()).collect();
+    compact_key(prefix, a, b, &names, rows).len()
+}
+
+fn heap_over(runtime: &impl Runtime) -> bool {
+    runtime.heap_mib().is_some_and(|m| m >= HEAP_STOP_MIB)
+        || runtime
+            .linear_memory_high_water_bytes()
+            .is_some_and(|b| b >= LINEAR_MEMORY_STOP_BYTES)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compact_day<R: Runtime>(
     store: &Store<'_, R>,
@@ -759,6 +828,7 @@ fn compact_day<R: Runtime>(
         kind.as_str(),
         day_folder_of(day)
     );
+    let phase2_enabled = !is_open_day && kind == LogKind::FosUsage;
     let mut unverified = BTreeSet::new();
     let mut cached_objects: Option<Vec<crate::ingest::storage::Object>> = None;
     let mut cached_queue: Option<Queue> = None;
@@ -778,10 +848,26 @@ fn compact_day<R: Runtime>(
                 }
             };
             let analysis = analyze(objects);
-            if analysis.covered.is_empty()
-                && (analysis.uncovered.len() < 2
-                    || (is_open_day && below_open_day_threshold(kind, &analysis.uncovered, now)))
-            {
+            let has_tier1_verify = analysis
+                .valid
+                .iter()
+                .any(|v| !v.sources.is_empty() && !unverified.contains(&v.file.key));
+            let has_tier2_verify = phase2_enabled
+                && analysis
+                    .valid
+                    .iter()
+                    .any(|v| !v.replaced.is_empty() && !unverified.contains(&v.file.key));
+            let has_phase1_work = analysis.uncovered.len() >= 2
+                && !(is_open_day && below_open_day_threshold(kind, &analysis.uncovered, now));
+            let has_phase2_work = phase2_enabled
+                && next_chunk(
+                    kind,
+                    &phase2_candidates(&analysis, &unverified, &[], kind),
+                    chunk_sources(kind),
+                )
+                .len()
+                    >= 2;
+            if !has_tier1_verify && !has_tier2_verify && !has_phase1_work && !has_phase2_work {
                 return Ok(Some(DayOutcome::Done));
             }
             if cached_queue.is_none() {
@@ -793,7 +879,7 @@ fn compact_day<R: Runtime>(
             }
             let verify_target = {
                 let queue_keys = &cached_queue.as_ref().unwrap().keys;
-                analysis
+                let tier1 = analysis
                     .valid
                     .iter()
                     .find(|v| {
@@ -801,7 +887,51 @@ fn compact_day<R: Runtime>(
                             && !unverified.contains(&v.file.key)
                             && !v.sources.iter().all(|w| queue_keys.contains(&w.key))
                     })
-                    .map(|v| (v.file.key.clone(), v.file.rows, v.sources.clone()))
+                    .map(|v| (v.file.key.clone(), v.file.rows, v.sources.clone()));
+                tier1.or_else(|| {
+                    if !phase2_enabled {
+                        return None;
+                    }
+                    let has_children: BTreeSet<&str> = analysis
+                        .valid
+                        .iter()
+                        .filter(|v| !v.sources.is_empty() || !v.replaced.is_empty())
+                        .map(|v| v.file.key.as_str())
+                        .collect();
+                    let compact_by_key: BTreeMap<&str, &CompactFile> = analysis
+                        .valid
+                        .iter()
+                        .map(|v| (v.file.key.as_str(), &v.file))
+                        .collect();
+                    analysis
+                        .valid
+                        .iter()
+                        .find(|v| {
+                            !v.replaced.is_empty()
+                                && !unverified.contains(&v.file.key)
+                                && !v.replaced.iter().all(|k| queue_keys.contains(k))
+                                && v.replaced
+                                    .iter()
+                                    .all(|r| !has_children.contains(r.as_str()))
+                        })
+                        .map(|v| {
+                            let targets = v
+                                .replaced
+                                .iter()
+                                .map(|k| {
+                                    let file = compact_by_key[k.as_str()];
+                                    Window {
+                                        key: file.key.clone(),
+                                        start: file.a,
+                                        end: file.b,
+                                        size: file.size,
+                                        rows: file.rows,
+                                    }
+                                })
+                                .collect();
+                            (v.file.key.clone(), v.file.rows, targets)
+                        })
+                })
             };
             if let Some((file_key, file_rows, sources)) = verify_target {
                 drop(analysis);
@@ -835,17 +965,18 @@ fn compact_day<R: Runtime>(
                 }
                 return Ok(None);
             }
-            let mut uncovered: Vec<Window> = {
+            let mut phase1: Vec<Window> = {
                 let queue_keys = &cached_queue.as_ref().unwrap().keys;
                 analysis
                     .uncovered
-                    .into_iter()
+                    .iter()
                     .filter(|w| !queue_keys.contains(&w.key))
+                    .cloned()
                     .collect()
             };
             if is_open_day {
                 let cutoff = now.max(0) as u64;
-                uncovered.retain(|w| {
+                phase1.retain(|w| {
                     let start_s = if w.start < 1_000_000_000 && cutoff >= 1_000_000_000 {
                         w.start.saturating_mul(60)
                     } else {
@@ -853,46 +984,108 @@ fn compact_day<R: Runtime>(
                     };
                     start_s.saturating_add(OPEN_DAY_WINDOW_AGE_S) <= cutoff
                 });
-                let total_bytes: u64 = uncovered.iter().map(|w| w.size).sum();
-                let total_rows: u64 = uncovered.iter().map(|w| w.rows).sum();
-                if uncovered.len() < open_day_min_sources(kind)
+                let total_bytes: u64 = phase1.iter().map(|w| w.size).sum();
+                let total_rows: u64 = phase1.iter().map(|w| w.rows).sum();
+                if phase1.len() < open_day_min_sources(kind)
                     && total_bytes < open_day_min_bytes(kind)
                     && total_rows < open_day_min_rows(kind)
                 {
-                    return Ok(Some(DayOutcome::Done));
+                    phase1.clear();
                 }
             }
-            if uncovered.len() < 2 {
+            let phase2 = if phase2_enabled {
+                let queue_keys = &cached_queue.as_ref().unwrap().keys;
+                phase2_candidates(&analysis, &unverified, queue_keys, kind)
+            } else {
+                Vec::new()
+            };
+            let candidates = if next_chunk(kind, &phase1, chunk_sources(kind)).len() >= 2 {
+                phase1
+            } else if next_chunk(kind, &phase2, chunk_sources(kind)).len() >= 2 {
+                phase2
+            } else {
                 return Ok(Some(DayOutcome::Done));
-            }
+            };
             if let Some(reason) = stop() {
                 report.stopped = Some(reason);
                 return Ok(Some(DayOutcome::Budget));
             }
-            let Some(cap) = (2..=uncovered.len().min(chunk_sources(kind)))
+            let Some(cap) = (2..=candidates.len().min(chunk_sources(kind)))
                 .rev()
                 .find(|n| room(*n as u32 + 2))
             else {
                 return Ok(Some(DayOutcome::Budget));
             };
-            let chunk = next_chunk(kind, &uncovered, cap);
+            let mut chunk = next_chunk(kind, &candidates, cap);
             if chunk.len() < 2 {
                 return Ok(Some(DayOutcome::Done));
             }
+            while chunk.len() > 2
+                && chunk_key_len(&prefix, &chunk) > crate::ingest::api::MAX_KEY_BYTES
+            {
+                chunk.pop();
+            }
+            if chunk_key_len(&prefix, &chunk) > crate::ingest::api::MAX_KEY_BYTES {
+                return Ok(Some(DayOutcome::Done));
+            }
             let mut rows = Vec::new();
+            let mut fetched = 0usize;
+            let mut stopped_early = false;
             for window in &chunk {
                 if let Some(reason @ ("wall_time" | "heap")) = stop() {
                     report.stopped = Some(reason);
+                    if fetched >= 2 && room(2) {
+                        stopped_early = true;
+                        break;
+                    }
                     return Ok(Some(DayOutcome::Budget));
                 }
                 let (decoded, size) = read_rows(store, cdn_key, kind, &window.key)?;
                 report.bytes_read += size;
+                if heap_over(runtime) {
+                    drop(decoded);
+                    report.stopped = Some("heap");
+                    if fetched >= 2 && room(2) {
+                        stopped_early = true;
+                        break;
+                    }
+                    return Ok(Some(DayOutcome::Budget));
+                }
                 rows.extend(decoded);
+                fetched += 1;
+            }
+            if stopped_early {
+                chunk.truncate(fetched);
             }
             let rows = merge(rows);
-            let (a, b) = (chunk[0].start, chunk[chunk.len() - 1].start);
+            let a = chunk.iter().map(|w| w.start).min().unwrap();
+            let b = chunk.iter().map(|w| w.end).max().unwrap();
             let names: Vec<String> = chunk.iter().map(|w| w.key.clone()).collect();
             let key = compact_key(&prefix, a, b, &names, rows.len() as u64);
+            if key.len() > crate::ingest::api::MAX_KEY_BYTES {
+                return Ok(Some(if stopped_early {
+                    DayOutcome::Budget
+                } else {
+                    DayOutcome::Done
+                }));
+            }
+            if !matches!(
+                parse_compact(&key).and_then(|f| f.tags),
+                Some(Tags::Current64(tags)) if tags.len() == names.len()
+            ) {
+                return Ok(Some(DayOutcome::Blocked(format!(
+                    "compact_key_invalid:{key}"
+                ))));
+            }
+            let source_set: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+            if objects
+                .iter()
+                .any(|o| !source_set.contains(o.key.as_str()) && names_source(&key, &o.key))
+            {
+                return Ok(Some(DayOutcome::Blocked(format!(
+                    "compact_tag_collision:{key}"
+                ))));
+            }
             let body = schema::to_parquet(kind, &rows)?;
             let written = body.len() as u64;
             store.put(&key, body)?;
@@ -919,7 +1112,8 @@ fn compact_day<R: Runtime>(
                 report,
                 deferred,
                 room,
-            )? {
+            )? || stopped_early
+            {
                 return Ok(Some(DayOutcome::Budget));
             }
             Ok(None)
@@ -1069,11 +1263,7 @@ pub fn log_compact<R: Runtime>(
             Some("wall_time")
         } else if runtime.vcpu_ms() >= VCPU_STOP_MS {
             Some("vcpu")
-        } else if runtime.heap_mib().is_some_and(|m| m >= HEAP_STOP_MIB)
-            || runtime
-                .linear_memory_high_water_bytes()
-                .is_some_and(|b| b >= LINEAR_MEMORY_STOP_BYTES)
-        {
+        } else if heap_over(runtime) {
             Some("heap")
         } else {
             None
@@ -1274,6 +1464,7 @@ pub(in crate::telemetry) mod tests {
         Window {
             key: format!("w{start}"),
             start,
+            end: start,
             size,
             rows,
         }
@@ -1327,8 +1518,8 @@ pub(in crate::telemetry) mod tests {
         assert_eq!(open_day_min_sources(LogKind::FosUsage), 6);
         assert_eq!(open_day_min_bytes(LogKind::FosUsage), 256 * 1024);
         assert_eq!(open_day_min_rows(LogKind::FosUsage), 2_000);
-        assert_eq!(chunk_sources(LogKind::FosUsage), 48);
-        assert_eq!(max_chunk_rows(LogKind::FosUsage), 16_000);
+        assert_eq!(chunk_sources(LogKind::FosUsage), 24);
+        assert_eq!(max_chunk_rows(LogKind::FosUsage), 8_000);
         for kind in LogKind::ALL {
             if kind == LogKind::FosUsage {
                 continue;
@@ -1396,27 +1587,32 @@ pub(in crate::telemetry) mod tests {
         }
 
         let many: Vec<Window> = (0..55).map(|i| window(i, 10, 10)).collect();
-        assert_eq!(next_chunk(LogKind::FosUsage, &many, 55).len(), 48);
+        assert_eq!(next_chunk(LogKind::FosUsage, &many, 55).len(), 24);
         assert_eq!(next_chunk(LogKind::CronRuns, &many, 55).len(), 24);
         assert_eq!(next_chunk(LogKind::ApiTelemetry, &many, 55).len(), 24);
 
         let fos_bytes: Vec<Window> = (0..5)
             .map(|i| window(i, MAX_CHUNK_BYTES / 3 + 1, 10))
             .collect();
-        assert_eq!(next_chunk(LogKind::FosUsage, &fos_bytes, 48).len(), 2);
+        assert_eq!(next_chunk(LogKind::FosUsage, &fos_bytes, 24).len(), 2);
+
+        let pair_4k = vec![window(1, 10, 4_000), window(2, 10, 4_000)];
+        assert_eq!(next_chunk(LogKind::FosUsage, &pair_4k, 24).len(), 2);
+        let pair_4001 = vec![window(1, 10, 4_001), window(2, 10, 4_000)];
+        assert!(next_chunk(LogKind::FosUsage, &pair_4001, 24).is_empty());
 
         let pair_8k = vec![window(1, 10, 8_000), window(2, 10, 8_000)];
-        assert_eq!(next_chunk(LogKind::FosUsage, &pair_8k, 48).len(), 2);
-        assert!(next_chunk(LogKind::CronRuns, &pair_8k, 48).is_empty());
-        assert!(next_chunk(LogKind::ApiTelemetry, &pair_8k, 48).is_empty());
+        assert!(next_chunk(LogKind::FosUsage, &pair_8k, 24).is_empty());
+        assert!(next_chunk(LogKind::CronRuns, &pair_8k, 24).is_empty());
+        assert!(next_chunk(LogKind::ApiTelemetry, &pair_8k, 24).is_empty());
 
         let three_6k: Vec<Window> = (0..3).map(|i| window(i, 10, 6_000)).collect();
-        assert_eq!(next_chunk(LogKind::FosUsage, &three_6k, 48).len(), 2);
-        assert!(next_chunk(LogKind::CronRuns, &three_6k, 48).is_empty());
+        assert!(next_chunk(LogKind::FosUsage, &three_6k, 24).is_empty());
+        assert!(next_chunk(LogKind::CronRuns, &three_6k, 24).is_empty());
 
-        let fos_over_row = vec![window(1, 10, 16_001), window(2, 10, 10), window(3, 10, 10)];
+        let fos_over_row = vec![window(1, 10, 8_001), window(2, 10, 10), window(3, 10, 10)];
         assert_eq!(
-            next_chunk(LogKind::FosUsage, &fos_over_row, 48)
+            next_chunk(LogKind::FosUsage, &fos_over_row, 24)
                 .iter()
                 .map(|w| w.start)
                 .collect::<Vec<_>>(),
@@ -1424,8 +1620,8 @@ pub(in crate::telemetry) mod tests {
         );
 
         let non_fos_over_row = vec![window(1, 10, 4_001), window(2, 10, 4_001)];
-        assert!(next_chunk(LogKind::CronRuns, &non_fos_over_row, 48).is_empty());
-        assert!(next_chunk(LogKind::ApiTelemetry, &non_fos_over_row, 48).is_empty());
+        assert!(next_chunk(LogKind::CronRuns, &non_fos_over_row, 24).is_empty());
+        assert!(next_chunk(LogKind::ApiTelemetry, &non_fos_over_row, 24).is_empty());
     }
 
     #[test]
@@ -2485,7 +2681,7 @@ pub(in crate::telemetry) mod tests {
         }
 
         #[test]
-        fn fos_usage_open_day_skips_five_old_and_compacts_at_six_up_to_48_sources() {
+        fn fos_usage_open_day_skips_five_old_and_compacts_at_six_up_to_24_sources() {
             let day = 20_000i64;
             let now = (day * DAY_S + 8 * 3600) as u64;
             let base_min = (day * DAY_S) as u64 / 60;
@@ -2545,27 +2741,36 @@ pub(in crate::telemetry) mod tests {
                 serde_json::from_value(rt_six.kv.borrow()[STATE_KEY].1.clone()).unwrap();
             assert_eq!(state_six.done.get("fos_usage"), Some(&(day - 1)));
 
-            let rt_fifty = OpenDayRt::new(now);
-            seed_fos_state_checked_other_kinds(&rt_fifty, day, now);
-            for i in 0..50 {
-                put_fos_window(&rt_fifty, day, base_min + i * 2, i as usize);
+            let rt_twenty_six = OpenDayRt::new(now);
+            seed_fos_state_checked_other_kinds(&rt_twenty_six, day, now);
+            for i in 0..26 {
+                put_fos_window(&rt_twenty_six, day, base_min + i * 2, i as usize);
             }
-            let store_fifty = Store {
-                runtime: &rt_fifty,
+            let store_twenty_six = Store {
+                runtime: &rt_twenty_six,
                 service: &svc,
                 access_key: "ak".into(),
                 secret_key: "sk".into(),
                 started: Instant::now(),
                 vcpu_start: 0,
             };
-            let rep_fifty =
-                log_compact(&store_fifty, "ck", &OperationalLogSettings::default(), 3).unwrap();
-            assert!(rep_fifty.errors.is_empty(), "{:?}", rep_fifty.errors);
-            assert_eq!(rep_fifty.chunks, 1);
-            assert_eq!(rep_fifty.sources, 48);
-            let state_fifty: State =
-                serde_json::from_value(rt_fifty.kv.borrow()[STATE_KEY].1.clone()).unwrap();
-            assert_eq!(state_fifty.done.get("fos_usage"), Some(&(day - 1)));
+            let rep_twenty_six = log_compact(
+                &store_twenty_six,
+                "ck",
+                &OperationalLogSettings::default(),
+                3,
+            )
+            .unwrap();
+            assert!(
+                rep_twenty_six.errors.is_empty(),
+                "{:?}",
+                rep_twenty_six.errors
+            );
+            assert_eq!(rep_twenty_six.chunks, 1);
+            assert_eq!(rep_twenty_six.sources, 24);
+            let state_twenty_six: State =
+                serde_json::from_value(rt_twenty_six.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+            assert_eq!(state_twenty_six.done.get("fos_usage"), Some(&(day - 1)));
         }
 
         #[test]
@@ -2657,6 +2862,1550 @@ pub(in crate::telemetry) mod tests {
             let state_bytes: State =
                 serde_json::from_value(rt_bytes.kv.borrow()[STATE_KEY].1.clone()).unwrap();
             assert_eq!(state_bytes.done.get("fos_usage"), Some(&(day - 1)));
+        }
+
+        struct StepBRt {
+            inner: OpenDayRt,
+            usage: crate::telemetry::usage::UsageAgg,
+            queue_reads: Cell<u32>,
+            get_keys: RefCell<Vec<String>>,
+            put_keys: RefCell<Vec<String>>,
+            delete_batches: RefCell<Vec<Vec<String>>>,
+        }
+
+        impl StepBRt {
+            fn new(now: u64) -> Self {
+                Self {
+                    inner: OpenDayRt::new(now),
+                    usage: crate::telemetry::usage::UsageAgg::default(),
+                    queue_reads: Cell::new(0),
+                    get_keys: RefCell::new(Vec::new()),
+                    put_keys: RefCell::new(Vec::new()),
+                    delete_batches: RefCell::new(Vec::new()),
+                }
+            }
+
+            fn deleted_usage_row(&self) -> Value {
+                self.usage
+                    .drain_rows(&crate::auth::settings::UsageLogging::default())
+                    .into_iter()
+                    .find(|row| row["op"] == "DELETE_OBJECTS")
+                    .expect("expected DELETE_OBJECTS usage row")
+            }
+        }
+
+        impl SetupStores for StepBRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+
+        impl Runtime for StepBRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.inner.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.inner.admin_remaining_calls()
+            }
+            fn usage_agg(&self) -> Option<&crate::telemetry::usage::UsageAgg> {
+                Some(&self.usage)
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                if key.starts_with(QUEUE_PREFIX) {
+                    self.queue_reads.set(self.queue_reads.get() + 1);
+                }
+                self.inner.admin_get(key)
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                self.inner.admin_cas(key, generation, value)
+            }
+            fn kv_delete(&self, key: &str) -> Result<(), String> {
+                self.inner.kv_delete(key)
+            }
+            fn kv_list(&self, p: &str, c: Option<&str>, l: u32) -> Result<KvPage, String> {
+                self.inner.kv_list(p, c, l)
+            }
+            fn admin_fos(&self, r: FosRequest<'_>) -> Result<FosResponse, String> {
+                if r.method == "PUT" {
+                    self.put_keys.borrow_mut().push(r.key.to_owned());
+                } else if r.method == "POST"
+                    && r.query == "delete"
+                    && !self.inner.fail_deletes.get()
+                {
+                    let xml = String::from_utf8(r.body.clone()).unwrap();
+                    let keys: Vec<String> = xml
+                        .split("<Key>")
+                        .skip(1)
+                        .map(|part| part.split("</Key>").next().unwrap().to_owned())
+                        .collect();
+                    self.delete_batches.borrow_mut().push(keys);
+                }
+                self.inner.admin_fos(r)
+            }
+            fn admin_cdn_get(
+                &self,
+                sid: &str,
+                key: &str,
+                cdn_key: &str,
+                max_bytes: usize,
+                timeout: std::time::Duration,
+            ) -> Result<FosResponse, String> {
+                self.get_keys.borrow_mut().push(key.to_owned());
+                self.inner
+                    .admin_cdn_get(sid, key, cdn_key, max_bytes, timeout)
+            }
+            fn core_cache_lookup(&self, k: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                self.inner.core_cache_lookup(k)
+            }
+            fn core_cache_replace(
+                &self,
+                k: &str,
+                s: &[&str],
+                t: std::time::Duration,
+                u: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+            ) -> Result<(), CoreCacheError> {
+                self.inner.core_cache_replace(k, s, t, u)
+            }
+        }
+
+        fn seed_closed_kind_state(rt: &OpenDayRt, target: LogKind, today: i64, day: i64, now: u64) {
+            let mut done = serde_json::Map::new();
+            let mut checked = serde_json::Map::new();
+            for k in LogKind::ALL {
+                if k == target {
+                    done.insert(k.as_str().into(), json!(day - 1));
+                    checked.insert(format!("{}:{}", k.as_str(), day_label(today)), json!(now));
+                } else {
+                    done.insert(k.as_str().into(), json!(today - 1));
+                    for d in (today - 2)..=today {
+                        checked.insert(format!("{}:{}", k.as_str(), day_label(d)), json!(now));
+                    }
+                }
+            }
+            rt.kv.borrow_mut().insert(
+                STATE_KEY.into(),
+                (1, json!({"done": done, "checked": checked})),
+            );
+        }
+
+        fn fos_row(ts_ms: i64, event_id: &str) -> Value {
+            json!({
+                "timestamp": ts_ms,
+                "event_id": event_id,
+                "service_id": "svc",
+                "severity": "info",
+                "op": "GET",
+                "op_class": "B",
+                "op_count": 1,
+                "status_code": 200
+            })
+        }
+
+        fn put_fos_compact(
+            rt: &OpenDayRt,
+            day_prefix: &str,
+            a: u64,
+            b: u64,
+            sources: &[String],
+            rows: &[Value],
+        ) -> (String, usize) {
+            let key = compact_key(day_prefix, a, b, sources, rows.len() as u64);
+            let bytes = schema::to_parquet(LogKind::FosUsage, rows).unwrap();
+            let len = bytes.len();
+            rt.bucket.borrow_mut().insert(key.clone(), bytes);
+            (key, len)
+        }
+
+        fn put_api_compact(
+            rt: &OpenDayRt,
+            day_prefix: &str,
+            a: u64,
+            b: u64,
+            sources: &[String],
+            rows: &[Value],
+        ) -> (String, usize) {
+            let key = compact_key(day_prefix, a, b, sources, rows.len() as u64);
+            let bytes = schema::to_parquet(LogKind::ApiTelemetry, rows).unwrap();
+            let len = bytes.len();
+            rt.bucket.borrow_mut().insert(key.clone(), bytes);
+            (key, len)
+        }
+
+        fn fake_store<'a, R: Runtime>(rt: &'a R, svc: &'a Service) -> Store<'a, R> {
+            Store {
+                runtime: rt,
+                service: svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            }
+        }
+
+        #[test]
+        fn fos_usage_day_folder_supersession_leaves_other_day_folders_independent() {
+            let day = "processed/ops/fos_usage/year=2027/month=01/day=15/";
+            let scoped_day = "acct/processed/ops/fos_usage/year=2027/month=01/day=15/";
+            let other_day = "processed/ops/fos_usage/year=2027/month=01/day=16/";
+            let fos_hour = format!("{day}hour=00/");
+            let api_day = "processed/ops/api_telemetry/year=2027/month=01/day=15/";
+            assert!(is_fos_usage_day_folder(&format!(
+                "{day}compact=1-2-c1-n1.parquet"
+            )));
+            assert!(is_fos_usage_day_folder(&format!(
+                "{scoped_day}compact=1-2-c1-n1.parquet"
+            )));
+            assert!(!is_fos_usage_day_folder(&format!(
+                "{fos_hour}compact=1-2-c1-n1.parquet"
+            )));
+            assert!(!is_fos_usage_day_folder(&format!(
+                "{api_day}compact=1-2-c1-n1.parquet"
+            )));
+            assert!(!is_fos_usage_day_folder(
+                "r/year=2027/month=01/day=15/compact=1-2-c1-n1.parquet"
+            ));
+
+            let w1 = format!("{fos_hour}window=100-101-x-n1.parquet");
+            let w2 = format!("{fos_hour}window=102-103-x-n1.parquet");
+            let w3 = format!("{fos_hour}window=104-105-x-n1.parquet");
+            let c1 = compact_key(day, 100, 102, &[w1.clone(), w2.clone()], 2);
+            let c2 = compact_key(day, 104, 104, std::slice::from_ref(&w3), 1);
+            let merged = compact_key(day, 100, 104, &[c1.clone(), c2.clone()], 3);
+            let all = [&w1, &w2, &w3, &c1, &c2, &merged].map(|k| k.to_owned());
+            assert_eq!(visible(&all, &[]), BTreeSet::from([merged.clone()]));
+            let objects: Vec<Object> = all
+                .iter()
+                .map(|key| Object {
+                    key: key.clone(),
+                    size: 100,
+                    last_modified: None,
+                })
+                .collect();
+            let (valid, uncovered) = covering(&objects);
+            assert!(uncovered.is_empty());
+            let mut covered_by_merged = valid.iter().find(|(k, _)| k == &merged).unwrap().1.clone();
+            covered_by_merged.sort();
+            let mut expected = vec![c1.clone(), c2.clone()];
+            expected.sort();
+            assert_eq!(covered_by_merged, expected);
+
+            // Different day folder and hour folder under fos_usage stay independent.
+            let c_other_day = compact_key(other_day, 100, 104, std::slice::from_ref(&c1), 2);
+            assert_eq!(
+                visible(&[c1.clone(), c_other_day.clone()], &[]),
+                BTreeSet::from([c1.clone(), c_other_day])
+            );
+            let c_hour = compact_key(&fos_hour, 100, 104, std::slice::from_ref(&w1), 1);
+            let c_day_targeting_hour = compact_key(day, 100, 104, std::slice::from_ref(&c_hour), 1);
+            assert_eq!(
+                visible(&[c_hour.clone(), c_day_targeting_hour.clone()], &[]),
+                BTreeSet::from([c_hour, c_day_targeting_hour])
+            );
+
+            // Non-fos_usage operational day folder stays independent.
+            let a1 = compact_key(api_day, 100, 102, std::slice::from_ref(&w1), 1);
+            let a2 = compact_key(api_day, 100, 102, std::slice::from_ref(&a1), 1);
+            assert_eq!(
+                visible(&[a1.clone(), a2.clone()], &[]),
+                BTreeSet::from([a1, a2])
+            );
+        }
+
+        #[test]
+        fn fos_usage_phase2_preserves_overlapping_span_enforces_compact_rows_and_records_delete_sizes(
+        ) {
+            let today = 20_000i64;
+            let day = today - 1;
+            let now = (today * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let prefix = format!("processed/ops/fos_usage/{}", day_folder_of(day));
+            let svc = test_service();
+
+            // Overlapping [a, b] and non-zero usage bytes_deleted.
+            let rt = StepBRt::new(now);
+            seed_closed_kind_state(&rt.inner, LogKind::FosUsage, today, day, now);
+            let (c1, c1_len) = put_fos_compact(
+                &rt.inner,
+                &prefix,
+                100,
+                300,
+                &["window=100-101-a-n1.parquet".into()],
+                &[
+                    fos_row((base_min * 60_000) as i64, "ov-1"),
+                    fos_row(((base_min + 1) * 60_000) as i64, "ov-2"),
+                ],
+            );
+            let (c2, c2_len) = put_fos_compact(
+                &rt.inner,
+                &prefix,
+                150,
+                200,
+                &["window=150-151-b-n1.parquet".into()],
+                &[
+                    fos_row(((base_min + 2) * 60_000) as i64, "ov-3"),
+                    fos_row(((base_min + 3) * 60_000) as i64, "ov-4"),
+                ],
+            );
+            let store = fake_store(&rt, &svc);
+            let rep = log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+            assert_eq!(
+                (rep.chunks, rep.sources, rep.rows, rep.deleted),
+                (1, 2, 4, 2)
+            );
+            let remaining: Vec<String> = rt.inner.bucket.borrow().keys().cloned().collect();
+            assert_eq!(remaining.len(), 1);
+            let parsed = parse_compact_name(&remaining[0]).unwrap();
+            assert_eq!(
+                (parsed.a, parsed.b, parsed.sources, parsed.rows),
+                (100, 300, 2, 4)
+            );
+            assert!(names_source(&remaining[0], &c1));
+            assert!(names_source(&remaining[0], &c2));
+            let deleted_row = rt.deleted_usage_row();
+            assert_eq!(
+                deleted_row["bytes_deleted"],
+                json!((c1_len + c2_len) as u64)
+            );
+            assert_eq!(deleted_row["bytes_deleted_complete"], json!(true));
+
+            // CompactFile.rows enforces FOS_USAGE_MAX_CHUNK_ROWS (parse_rows() returns 0 on tagged compacts).
+            let rt_cap = StepBRt::new(now);
+            seed_closed_kind_state(&rt_cap.inner, LogKind::FosUsage, today, day, now);
+            let rows_a: Vec<Value> = (0..4_001)
+                .map(|i| fos_row((base_min * 60_000) as i64 + i, &format!("ca-{i}")))
+                .collect();
+            let rows_b: Vec<Value> = (0..4_000)
+                .map(|i| fos_row(((base_min + 1) * 60_000) as i64 + i, &format!("cb-{i}")))
+                .collect();
+            let (big1, big1_len) = put_fos_compact(
+                &rt_cap.inner,
+                &prefix,
+                100,
+                200,
+                &["window=100-101-r1-n4001.parquet".into()],
+                &rows_a,
+            );
+            let (big2, big2_len) = put_fos_compact(
+                &rt_cap.inner,
+                &prefix,
+                150,
+                250,
+                &["window=150-151-r2-n4000.parquet".into()],
+                &rows_b,
+            );
+            assert!(big1_len as u64 <= MAX_CHUNK_BYTES && big2_len as u64 <= MAX_CHUNK_BYTES);
+            assert_eq!(parse_rows(&big1), 0);
+            assert_eq!(parse_rows(&big2), 0);
+            let store_cap = fake_store(&rt_cap, &svc);
+            let rep_cap =
+                log_compact(&store_cap, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_cap.errors.is_empty(), "{:?}", rep_cap.errors);
+            assert_eq!(rep_cap.chunks, 0);
+            assert_eq!(rt_cap.queue_reads.get(), 0);
+            assert_eq!(rt_cap.inner.bucket.borrow().len(), 2);
+        }
+
+        #[test]
+        fn fos_usage_verify_target_is_strictly_bottom_up_for_windows_and_compacts() {
+            let today = 20_000i64;
+            let day = today - 1;
+            let now = (today * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let prefix = format!("processed/ops/fos_usage/{}", day_folder_of(day));
+            let svc = test_service();
+
+            // W1 -> C1 -> C2: while C1 still has listed W1 (queued), C2 must not verify/delete C1.
+            let rt_wc = StepBRt::new(now);
+            seed_closed_kind_state(&rt_wc.inner, LogKind::FosUsage, today, day, now);
+            let w1 = put_fos_window(&rt_wc.inner, day, base_min, 1);
+            let (c1, _) = put_fos_compact(
+                &rt_wc.inner,
+                &prefix,
+                base_min,
+                base_min,
+                std::slice::from_ref(&w1),
+                &[fos_row((base_min * 60_000) as i64, "fos-1")],
+            );
+            let (c2, _) = put_fos_compact(
+                &rt_wc.inner,
+                &prefix,
+                base_min,
+                base_min,
+                std::slice::from_ref(&c1),
+                &[fos_row((base_min * 60_000) as i64, "fos-1")],
+            );
+            rt_wc.inner.fail_deletes.set(true);
+            let store_wc = fake_store(&rt_wc, &svc);
+            let rep_fail =
+                log_compact(&store_wc, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_fail.errors.is_empty(), "{:?}", rep_fail.errors);
+            assert!(rt_wc.inner.bucket.borrow().contains_key(&w1));
+            assert!(rt_wc.inner.bucket.borrow().contains_key(&c1));
+            assert!(rt_wc.inner.bucket.borrow().contains_key(&c2));
+            let queue_key = format!("{QUEUE_PREFIX}fos_usage:{}", day_label(day));
+            assert_eq!(
+                rt_wc.inner.kv.borrow()[&queue_key].1["keys"],
+                json!([w1]),
+                "only W1 should be queued while C1 still has listed sources"
+            );
+
+            // Once deletes recover, drain removes W1 and revisit verifies C2 and deletes C1.
+            rt_wc.inner.fail_deletes.set(false);
+            rt_wc.inner.remaining.set(200);
+            log_compact(&store_wc, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(!rt_wc.inner.bucket.borrow().contains_key(&w1));
+            assert!(rt_wc.inner.bucket.borrow().contains_key(&c1));
+
+            rt_wc.inner.now.set(now + REVISIT_INTERVAL_S as u64);
+            rt_wc.inner.remaining.set(200);
+            let rep_revisit =
+                log_compact(&store_wc, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_revisit.errors.is_empty(), "{:?}", rep_revisit.errors);
+            assert_eq!(
+                rt_wc
+                    .inner
+                    .bucket
+                    .borrow()
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                vec![c2]
+            );
+
+            // C0 -> C1 -> C2: Tier 2 verifies C1 and deletes C0 before verifying C2 and deleting C1.
+            let rt_cc = StepBRt::new(now);
+            seed_closed_kind_state(&rt_cc.inner, LogKind::FosUsage, today, day, now);
+            let (c0, c0_len) = put_fos_compact(
+                &rt_cc.inner,
+                &prefix,
+                100,
+                101,
+                &["window=100-101-z-n1.parquet".into()],
+                &[fos_row((base_min * 60_000) as i64, "cc-1")],
+            );
+            let (c1, c1_len) = put_fos_compact(
+                &rt_cc.inner,
+                &prefix,
+                100,
+                102,
+                std::slice::from_ref(&c0),
+                &[fos_row((base_min * 60_000) as i64, "cc-1")],
+            );
+            let (c2, _) = put_fos_compact(
+                &rt_cc.inner,
+                &prefix,
+                100,
+                103,
+                std::slice::from_ref(&c1),
+                &[fos_row((base_min * 60_000) as i64, "cc-1")],
+            );
+            let store_cc = fake_store(&rt_cc, &svc);
+            let rep_cc =
+                log_compact(&store_cc, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_cc.errors.is_empty(), "{:?}", rep_cc.errors);
+            assert_eq!(
+                rt_cc.delete_batches.borrow().clone(),
+                vec![vec![c0.clone()], vec![c1.clone()]]
+            );
+            assert_eq!(
+                rt_cc
+                    .inner
+                    .bucket
+                    .borrow()
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                vec![c2]
+            );
+            let deleted_row = rt_cc.deleted_usage_row();
+            assert_eq!(
+                deleted_row["bytes_deleted"],
+                json!((c0_len + c1_len) as u64)
+            );
+            assert_eq!(deleted_row["bytes_deleted_complete"], json!(true));
+
+            // C0 -> C1 (bad row count) -> C2: C2 must not verify or delete C1 while C1 still has C0.
+            let rt_cc_bad = StepBRt::new(now);
+            seed_closed_kind_state(&rt_cc_bad.inner, LogKind::FosUsage, today, day, now);
+            let (bc0, _) = put_fos_compact(
+                &rt_cc_bad.inner,
+                &prefix,
+                100,
+                101,
+                &["window=100-101-z-n1.parquet".into()],
+                &[fos_row((base_min * 60_000) as i64, "cb-1")],
+            );
+            let bc1 = compact_key(&prefix, 100, 102, std::slice::from_ref(&bc0), 99);
+            let bc1_bytes = schema::to_parquet(
+                LogKind::FosUsage,
+                &[fos_row((base_min * 60_000) as i64, "cb-1")],
+            )
+            .unwrap();
+            rt_cc_bad
+                .inner
+                .bucket
+                .borrow_mut()
+                .insert(bc1.clone(), bc1_bytes);
+            let (bc2, _) = put_fos_compact(
+                &rt_cc_bad.inner,
+                &prefix,
+                100,
+                103,
+                std::slice::from_ref(&bc1),
+                &[fos_row((base_min * 60_000) as i64, "cb-1")],
+            );
+            let store_cc_bad = fake_store(&rt_cc_bad, &svc);
+            let rep_cc_bad =
+                log_compact(&store_cc_bad, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(
+                rep_cc_bad
+                    .errors
+                    .iter()
+                    .any(|e| e == &format!("compact_rows_mismatch:{bc1}")),
+                "{:?}",
+                rep_cc_bad.errors
+            );
+            assert_eq!(rep_cc_bad.deleted, 0);
+            assert!(rt_cc_bad.inner.bucket.borrow().contains_key(&bc0));
+            assert!(rt_cc_bad.inner.bucket.borrow().contains_key(&bc1));
+            assert!(rt_cc_bad.inner.bucket.borrow().contains_key(&bc2));
+        }
+
+        #[test]
+        fn fos_usage_phase2_resumes_after_crash_or_delete_failure_and_rejects_row_mismatch() {
+            let today = 20_000i64;
+            let day = today - 1;
+            let now = (today * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let prefix = format!("processed/ops/fos_usage/{}", day_folder_of(day));
+            let queue_key = format!("{QUEUE_PREFIX}fos_usage:{}", day_label(day));
+            let svc = test_service();
+
+            // Crash resume: C3 already PUT replacing C1 and C2, queue empty.
+            let rt_crash = StepBRt::new(now);
+            seed_closed_kind_state(&rt_crash.inner, LogKind::FosUsage, today, day, now);
+            let (c1, c1_len) = put_fos_compact(
+                &rt_crash.inner,
+                &prefix,
+                100,
+                101,
+                &["window=100-101-a-n1.parquet".into()],
+                &[fos_row((base_min * 60_000) as i64, "cr-1")],
+            );
+            let (c2, c2_len) = put_fos_compact(
+                &rt_crash.inner,
+                &prefix,
+                102,
+                103,
+                &["window=102-103-b-n1.parquet".into()],
+                &[fos_row(((base_min + 1) * 60_000) as i64, "cr-2")],
+            );
+            let (c3, _) = put_fos_compact(
+                &rt_crash.inner,
+                &prefix,
+                100,
+                103,
+                &[c1.clone(), c2.clone()],
+                &[
+                    fos_row((base_min * 60_000) as i64, "cr-1"),
+                    fos_row(((base_min + 1) * 60_000) as i64, "cr-2"),
+                ],
+            );
+            let store_crash = fake_store(&rt_crash, &svc);
+            let rep_crash =
+                log_compact(&store_crash, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_crash.errors.is_empty(), "{:?}", rep_crash.errors);
+            assert_eq!(rep_crash.chunks, 0);
+            assert_eq!(rep_crash.deleted, 2);
+            assert_eq!(
+                rt_crash
+                    .inner
+                    .bucket
+                    .borrow()
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                vec![c3]
+            );
+            let crash_usage = rt_crash.deleted_usage_row();
+            assert_eq!(
+                crash_usage["bytes_deleted"],
+                json!((c1_len + c2_len) as u64)
+            );
+
+            // Delete failure resume: queues real sizes and drains on next run.
+            let rt_fail = StepBRt::new(now);
+            rt_fail.inner.fail_deletes.set(true);
+            seed_closed_kind_state(&rt_fail.inner, LogKind::FosUsage, today, day, now);
+            let (f1, f1_len) = put_fos_compact(
+                &rt_fail.inner,
+                &prefix,
+                200,
+                201,
+                &["window=200-201-a-n1.parquet".into()],
+                &[fos_row((base_min * 60_000) as i64, "df-1")],
+            );
+            let (f2, f2_len) = put_fos_compact(
+                &rt_fail.inner,
+                &prefix,
+                202,
+                203,
+                &["window=202-203-b-n1.parquet".into()],
+                &[fos_row(((base_min + 1) * 60_000) as i64, "df-2")],
+            );
+            let store_fail = fake_store(&rt_fail, &svc);
+            let rep1 =
+                log_compact(&store_fail, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!((rep1.chunks, rep1.deleted), (1, 0));
+            assert!(rep1.more_pending);
+            assert_eq!(
+                rt_fail.inner.kv.borrow()[&queue_key].1["sizes"],
+                json!([f1_len as u64, f2_len as u64])
+            );
+            rt_fail.inner.fail_deletes.set(false);
+            rt_fail.inner.remaining.set(200);
+            let rep2 =
+                log_compact(&store_fail, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!(rep2.deleted, 2);
+            assert!(!rt_fail.inner.bucket.borrow().contains_key(&f1));
+            assert!(!rt_fail.inner.bucket.borrow().contains_key(&f2));
+            assert!(!rt_fail.inner.kv.borrow().contains_key(&queue_key));
+
+            // Row-count mismatch: C3 claiming 99 rows is rejected; C1/C2 stay untouched.
+            let rt_bad = StepBRt::new(now);
+            seed_closed_kind_state(&rt_bad.inner, LogKind::FosUsage, today, day, now);
+            let (b1, _) = put_fos_compact(
+                &rt_bad.inner,
+                &prefix,
+                300,
+                301,
+                &["window=300-301-a-n1.parquet".into()],
+                &[fos_row((base_min * 60_000) as i64, "mm-1")],
+            );
+            let (b2, _) = put_fos_compact(
+                &rt_bad.inner,
+                &prefix,
+                302,
+                303,
+                &["window=302-303-b-n1.parquet".into()],
+                &[fos_row(((base_min + 1) * 60_000) as i64, "mm-2")],
+            );
+            let bad_key = compact_key(&prefix, 300, 303, &[b1.clone(), b2.clone()], 99);
+            let bad_bytes = schema::to_parquet(
+                LogKind::FosUsage,
+                &[fos_row((base_min * 60_000) as i64, "mm-1")],
+            )
+            .unwrap();
+            rt_bad
+                .inner
+                .bucket
+                .borrow_mut()
+                .insert(bad_key.clone(), bad_bytes);
+            let store_bad = fake_store(&rt_bad, &svc);
+            let rep_bad =
+                log_compact(&store_bad, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(
+                rep_bad
+                    .errors
+                    .iter()
+                    .any(|e| e == &format!("compact_rows_mismatch:{bad_key}")),
+                "{:?}",
+                rep_bad.errors
+            );
+            assert_eq!(rep_bad.chunks, 0);
+            assert_eq!(rep_bad.deleted, 0);
+            assert!(rt_bad.inner.bucket.borrow().contains_key(&b1));
+            assert!(rt_bad.inner.bucket.borrow().contains_key(&b2));
+        }
+
+        #[test]
+        fn fos_usage_phase2_respects_max_chunk_bytes_and_max_key_bytes_without_looping() {
+            let today = 20_000i64;
+            let day = today - 1;
+            let now = (today * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let prefix = format!("processed/ops/fos_usage/{}", day_folder_of(day));
+            let svc = test_service();
+
+            // Two compacts each > MAX_CHUNK_BYTES / 2 cannot pair.
+            let rt_bytes = StepBRt::new(now);
+            seed_closed_kind_state(&rt_bytes.inner, LogKind::FosUsage, today, day, now);
+            for w in 0..2 {
+                let mut rows = Vec::new();
+                for j in 0..4 {
+                    rows.push(json!({
+                        "timestamp": ((base_min + w) * 60_000) as i64 + j,
+                        "event_id": format!("mb-{w}-{j}"),
+                        "service_id": "svc",
+                        "severity": "info",
+                        "op": "GET",
+                        "op_class": "B",
+                        "op_count": 1,
+                        "sample_key": pseudo_random_alnum(0x517c_c1b7_2722_0a95 ^ (w * 10 + j as u64 + 1), 200_000),
+                        "status_code": 200
+                    }));
+                }
+                let (_, len) = put_fos_compact(
+                    &rt_bytes.inner,
+                    &prefix,
+                    100 + w,
+                    100 + w,
+                    &[format!("window={}-x-n4.parquet", 100 + w)],
+                    &rows,
+                );
+                assert!(
+                    (len as u64) > MAX_CHUNK_BYTES / 2 && (len as u64) <= MAX_CHUNK_BYTES,
+                    "expected fixture size in (512 KiB, 1 MiB], got {len}"
+                );
+            }
+            let store_bytes = fake_store(&rt_bytes, &svc);
+            let rep_bytes =
+                log_compact(&store_bytes, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_bytes.errors.is_empty(), "{:?}", rep_bytes.errors);
+            assert_eq!(rep_bytes.chunks, 0);
+            assert_eq!(rt_bytes.queue_reads.get(), 0);
+
+            // Long fos_prefix where 4 compacts exceed MAX_KEY_BYTES, while 3 fit: trims cleanly.
+            let sample_prefix = format!("processed/ops/fos_usage/{}", day_folder_of(day));
+            let base_key_len = compact_key(
+                &sample_prefix,
+                100,
+                103,
+                &[
+                    "c1.parquet".into(),
+                    "c2.parquet".into(),
+                    "c3.parquet".into(),
+                    "c4.parquet".into(),
+                ],
+                4,
+            )
+            .len();
+            let mut trim_svc = test_service();
+            // Need base_key_len + fos_prefix.len() + 1 > 1024, and with 3 tags (-16) <= 1024.
+            trim_svc.fos_prefix = "p".repeat(crate::ingest::api::MAX_KEY_BYTES - base_key_len + 4);
+            let trim_prefix = format!(
+                "{}processed/ops/fos_usage/{}",
+                crate::ingest::scope(&trim_svc),
+                day_folder_of(day)
+            );
+            let rt_trim = StepBRt::new(now);
+            seed_closed_kind_state(&rt_trim.inner, LogKind::FosUsage, today, day, now);
+            for i in 0..4u64 {
+                put_fos_compact(
+                    &rt_trim.inner,
+                    &trim_prefix,
+                    100 + i,
+                    100 + i,
+                    &[format!("window={}-s-n1.parquet", 100 + i)],
+                    &[fos_row(
+                        ((base_min + i) * 60_000) as i64,
+                        &format!("tr-{i}"),
+                    )],
+                );
+            }
+            let store_trim = fake_store(&rt_trim, &trim_svc);
+            let rep_trim =
+                log_compact(&store_trim, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_trim.errors.is_empty(), "{:?}", rep_trim.errors);
+            assert_eq!(rep_trim.chunks, 2);
+            assert_eq!(rt_trim.inner.bucket.borrow().len(), 1);
+            let final_key = rt_trim.inner.bucket.borrow().keys().next().unwrap().clone();
+            assert!(final_key.len() <= crate::ingest::api::MAX_KEY_BYTES);
+
+            // Very long fos_prefix where even 2 compacts exceed MAX_KEY_BYTES: no GETs, no PUTs, Done.
+            let mut long_svc = test_service();
+            long_svc.fos_prefix = "p".repeat(950);
+            let long_prefix = format!(
+                "{}processed/ops/fos_usage/{}",
+                crate::ingest::scope(&long_svc),
+                day_folder_of(day)
+            );
+            let rt_long = StepBRt::new(now);
+            seed_closed_kind_state(&rt_long.inner, LogKind::FosUsage, today, day, now);
+            for i in 0..2u64 {
+                put_fos_compact(
+                    &rt_long.inner,
+                    &long_prefix,
+                    100 + i,
+                    100 + i,
+                    &[format!("window={}-s-n1.parquet", 100 + i)],
+                    &[fos_row(
+                        ((base_min + i) * 60_000) as i64,
+                        &format!("lg-{i}"),
+                    )],
+                );
+            }
+            let store_long = fake_store(&rt_long, &long_svc);
+            let rep_long =
+                log_compact(&store_long, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_long.errors.is_empty(), "{:?}", rep_long.errors);
+            assert_eq!(rep_long.chunks, 0);
+            assert!(!rep_long.more_pending);
+            assert!(rt_long.get_keys.borrow().is_empty());
+            assert!(rt_long.put_keys.borrow().is_empty());
+
+            // Post-merge MAX_KEY_BYTES guard: pre-check fits at exact 1024 bytes (-n2), merged rows=10 pushes to 1025.
+            let two_key_len = compact_key(
+                &sample_prefix,
+                100,
+                101,
+                &["c1.parquet".into(), "c2.parquet".into()],
+                2,
+            )
+            .len();
+            let mut edge_svc = test_service();
+            edge_svc.fos_prefix = "p".repeat(crate::ingest::api::MAX_KEY_BYTES - two_key_len - 1);
+            let edge_prefix = format!(
+                "{}processed/ops/fos_usage/{}",
+                crate::ingest::scope(&edge_svc),
+                day_folder_of(day)
+            );
+            let rt_edge = StepBRt::new(now);
+            seed_closed_kind_state(&rt_edge.inner, LogKind::FosUsage, today, day, now);
+            let five_rows_a: Vec<Value> = (0..5)
+                .map(|i| fos_row((base_min * 60_000) as i64 + i, &format!("ea-{i}")))
+                .collect();
+            let five_rows_b: Vec<Value> = (0..5)
+                .map(|i| fos_row(((base_min + 1) * 60_000) as i64 + i, &format!("eb-{i}")))
+                .collect();
+            let edge_c1 = compact_key(
+                &edge_prefix,
+                100,
+                100,
+                &["window=100-101-a-n1.parquet".into()],
+                1,
+            );
+            let edge_c2 = compact_key(
+                &edge_prefix,
+                101,
+                101,
+                &["window=101-102-b-n1.parquet".into()],
+                1,
+            );
+            assert_eq!(
+                compact_key(
+                    &edge_prefix,
+                    100,
+                    101,
+                    &[edge_c1.clone(), edge_c2.clone()],
+                    2
+                )
+                .len(),
+                crate::ingest::api::MAX_KEY_BYTES
+            );
+            rt_edge.inner.bucket.borrow_mut().insert(
+                edge_c1,
+                schema::to_parquet(LogKind::FosUsage, &five_rows_a).unwrap(),
+            );
+            rt_edge.inner.bucket.borrow_mut().insert(
+                edge_c2,
+                schema::to_parquet(LogKind::FosUsage, &five_rows_b).unwrap(),
+            );
+            let store_edge = fake_store(&rt_edge, &edge_svc);
+            let rep_edge =
+                log_compact(&store_edge, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_edge.errors.is_empty(), "{:?}", rep_edge.errors);
+            assert_eq!(rep_edge.chunks, 0);
+            assert!(rt_edge.put_keys.borrow().is_empty());
+        }
+
+        #[test]
+        fn fos_usage_phase2_handles_legacy_untagged_ignored_untagged_and_collision_guard() {
+            let today = 20_000i64;
+            let day = today - 1;
+            let now = (today * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let prefix = format!("processed/ops/fos_usage/{}", day_folder_of(day));
+            let svc = test_service();
+
+            // Valid legacy untagged compact (windows gone) coalesces safely into a tagged compact.
+            let rt_legacy = StepBRt::new(now);
+            seed_closed_kind_state(&rt_legacy.inner, LogKind::FosUsage, today, day, now);
+            let legacy_key = format!("{prefix}compact=100-101-c2-n2.parquet");
+            rt_legacy.inner.bucket.borrow_mut().insert(
+                legacy_key.clone(),
+                schema::to_parquet(
+                    LogKind::FosUsage,
+                    &[
+                        fos_row((base_min * 60_000) as i64, "lg-1"),
+                        fos_row(((base_min + 1) * 60_000) as i64, "lg-2"),
+                    ],
+                )
+                .unwrap(),
+            );
+            let (tagged_key, _) = put_fos_compact(
+                &rt_legacy.inner,
+                &prefix,
+                102,
+                103,
+                &["window=102-103-b-n1.parquet".into()],
+                &[fos_row(((base_min + 2) * 60_000) as i64, "tg-1")],
+            );
+            let store_legacy = fake_store(&rt_legacy, &svc);
+            let rep_legacy =
+                log_compact(&store_legacy, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_legacy.errors.is_empty(), "{:?}", rep_legacy.errors);
+            assert_eq!((rep_legacy.chunks, rep_legacy.deleted), (1, 2));
+            let merged_key = rt_legacy
+                .inner
+                .bucket
+                .borrow()
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            assert!(names_source(&merged_key, &legacy_key));
+            assert!(names_source(&merged_key, &tagged_key));
+
+            // Ignored untagged compact is never merged or deleted.
+            let rt_ignored = StepBRt::new(now);
+            seed_closed_kind_state(&rt_ignored.inner, LogKind::FosUsage, today, day, now);
+            let ignored_key = format!("{prefix}compact=100-105-c2-n2.parquet");
+            rt_ignored.inner.bucket.borrow_mut().insert(
+                ignored_key.clone(),
+                schema::to_parquet(
+                    LogKind::FosUsage,
+                    &[fos_row((base_min * 60_000) as i64, "ig-1")],
+                )
+                .unwrap(),
+            );
+            let partial_w = put_fos_window(&rt_ignored.inner, day, 102, 1);
+            let (other_c, _) = put_fos_compact(
+                &rt_ignored.inner,
+                &prefix,
+                200,
+                201,
+                &["window=200-201-b-n1.parquet".into()],
+                &[fos_row(((base_min + 2) * 60_000) as i64, "ig-2")],
+            );
+            let store_ignored = fake_store(&rt_ignored, &svc);
+            let rep_ignored =
+                log_compact(&store_ignored, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_ignored.errors.is_empty(), "{:?}", rep_ignored.errors);
+            assert_eq!(rep_ignored.chunks, 0);
+            assert!(rt_ignored.inner.bucket.borrow().contains_key(&ignored_key));
+            assert!(rt_ignored.inner.bucket.borrow().contains_key(&partial_w));
+            assert!(rt_ignored.inner.bucket.borrow().contains_key(&other_c));
+
+            // Post-merge tag collision guard blocks PUT when another listed object shares the tag.
+            let rt_col = StepBRt::new(now);
+            seed_closed_kind_state(&rt_col.inner, LogKind::FosUsage, today, day, now);
+            let w0 = format!("{prefix}hour=00/window=100-101-same-n1.parquet");
+            let w1_dup = format!("{prefix}hour=01/window=100-101-same-n1.parquet");
+            let w2 = format!("{prefix}hour=00/window=102-103-other-n1.parquet");
+            for (k, id) in [(&w0, "c0"), (&w1_dup, "c1"), (&w2, "c2")] {
+                rt_col.inner.bucket.borrow_mut().insert(
+                    k.clone(),
+                    schema::to_parquet(
+                        LogKind::FosUsage,
+                        &[fos_row((base_min * 60_000) as i64, id)],
+                    )
+                    .unwrap(),
+                );
+            }
+            let queue_key = format!("{QUEUE_PREFIX}fos_usage:{}", day_label(day));
+            rt_col.inner.kv.borrow_mut().insert(
+                queue_key,
+                (1, json!({"keys": [w1_dup], "sizes": [1], "at": now})),
+            );
+            let store_col = fake_store(&rt_col, &svc);
+            let rep_col =
+                log_compact(&store_col, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!(rep_col.chunks, 0);
+            assert!(rt_col.put_keys.borrow().is_empty());
+            assert!(
+                rep_col
+                    .errors
+                    .iter()
+                    .any(|e| e.starts_with("compact_tag_collision:")),
+                "{:?}",
+                rep_col.errors
+            );
+
+            // Two sources with identical file_name in the same chunk fail parse_compact_name guard.
+            let rt_dup = StepBRt::new(now);
+            seed_closed_kind_state(&rt_dup.inner, LogKind::FosUsage, today, day, now);
+            for (k, id) in [(&w0, "d0"), (&w1_dup, "d1")] {
+                rt_dup.inner.bucket.borrow_mut().insert(
+                    k.clone(),
+                    schema::to_parquet(
+                        LogKind::FosUsage,
+                        &[fos_row((base_min * 60_000) as i64, id)],
+                    )
+                    .unwrap(),
+                );
+            }
+            let store_dup = fake_store(&rt_dup, &svc);
+            let rep_dup =
+                log_compact(&store_dup, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert_eq!(rep_dup.chunks, 0);
+            assert!(rt_dup.put_keys.borrow().is_empty());
+            assert!(
+                rep_dup
+                    .errors
+                    .iter()
+                    .any(|e| e.starts_with("compact_key_invalid:")),
+                "{:?}",
+                rep_dup.errors
+            );
+        }
+
+        #[test]
+        fn fos_usage_closed_day_already_coalesced_skips_queue_reads() {
+            let today = 20_000i64;
+            let day = today - 1;
+            let now = (today * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let prefix = format!("processed/ops/fos_usage/{}", day_folder_of(day));
+            let svc = test_service();
+
+            // Single compact with no windows or replaced compacts.
+            let rt_one = StepBRt::new(now);
+            seed_closed_kind_state(&rt_one.inner, LogKind::FosUsage, today, day, now);
+            put_fos_compact(
+                &rt_one.inner,
+                &prefix,
+                100,
+                105,
+                &["window=100-101-a-n1.parquet".into()],
+                &[fos_row((base_min * 60_000) as i64, "co-1")],
+            );
+            let store_one = fake_store(&rt_one, &svc);
+            let rep_one =
+                log_compact(&store_one, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_one.errors.is_empty(), "{:?}", rep_one.errors);
+            assert_eq!(rep_one.chunks, 0);
+            assert_eq!(rt_one.queue_reads.get(), 0);
+
+            // Single compact plus one late window still does not read the queue.
+            let rt_plus_one = StepBRt::new(now);
+            seed_closed_kind_state(&rt_plus_one.inner, LogKind::FosUsage, today, day, now);
+            put_fos_compact(
+                &rt_plus_one.inner,
+                &prefix,
+                100,
+                105,
+                &["window=100-101-a-n1.parquet".into()],
+                &[fos_row((base_min * 60_000) as i64, "co-2")],
+            );
+            put_fos_window(&rt_plus_one.inner, day, base_min + 10, 9);
+            let store_plus_one = fake_store(&rt_plus_one, &svc);
+            let rep_plus_one =
+                log_compact(&store_plus_one, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_plus_one.errors.is_empty(), "{:?}", rep_plus_one.errors);
+            assert_eq!(rep_plus_one.chunks, 0);
+            assert_eq!(rt_plus_one.queue_reads.get(), 0);
+        }
+
+        #[test]
+        fn non_fos_usage_closed_days_and_fos_usage_open_days_skip_phase2_and_tier2() {
+            let today = 20_000i64;
+            let day = today - 1;
+            let now = (today * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let api_prefix = format!("processed/ops/api_telemetry/{}", day_folder_of(day));
+            let svc = test_service();
+
+            // Closed api_telemetry day with two compacts (and one replacing the other) is untouched.
+            let rt_api = StepBRt::new(now);
+            seed_closed_kind_state(&rt_api.inner, LogKind::ApiTelemetry, today, day, now);
+            let api_row = |id: &str| {
+                json!({
+                    "timestamp": (base_min * 60_000) as i64,
+                    "event_id": id,
+                    "service_id": "svc",
+                    "severity": "info",
+                    "method": "GET",
+                    "status_code": 200
+                })
+            };
+            let (a1, _) = put_api_compact(
+                &rt_api.inner,
+                &api_prefix,
+                100,
+                101,
+                &["window=100-101-a-n1.parquet".into()],
+                &[api_row("a-1")],
+            );
+            let (a2, _) = put_api_compact(
+                &rt_api.inner,
+                &api_prefix,
+                102,
+                103,
+                &["window=102-103-b-n1.parquet".into()],
+                &[api_row("a-2")],
+            );
+            let (a3, _) = put_api_compact(
+                &rt_api.inner,
+                &api_prefix,
+                100,
+                103,
+                std::slice::from_ref(&a1),
+                &[api_row("a-1")],
+            );
+            let store_api = fake_store(&rt_api, &svc);
+            let rep_api =
+                log_compact(&store_api, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_api.errors.is_empty(), "{:?}", rep_api.errors);
+            assert_eq!(rep_api.chunks, 0);
+            assert_eq!(rep_api.deleted, 0);
+            assert_eq!(rt_api.queue_reads.get(), 0);
+            assert!(rt_api.inner.bucket.borrow().contains_key(&a1));
+            assert!(rt_api.inner.bucket.borrow().contains_key(&a2));
+            assert!(rt_api.inner.bucket.borrow().contains_key(&a3));
+
+            // Open fos_usage day with two compacts (and one replacing the other) skips Phase 2 and Tier 2.
+            let open_prefix = format!("processed/ops/fos_usage/{}", day_folder_of(today));
+            let rt_open = StepBRt::new(now);
+            seed_fos_state_checked_other_kinds(&rt_open.inner, today, now);
+            let (o1, _) = put_fos_compact(
+                &rt_open.inner,
+                &open_prefix,
+                100,
+                101,
+                &["window=100-101-a-n1.parquet".into()],
+                &[fos_row(today * DAY_S * 1000, "o-1")],
+            );
+            let (o2, _) = put_fos_compact(
+                &rt_open.inner,
+                &open_prefix,
+                102,
+                103,
+                &["window=102-103-b-n1.parquet".into()],
+                &[fos_row(today * DAY_S * 1000 + 1, "o-2")],
+            );
+            let (o3, _) = put_fos_compact(
+                &rt_open.inner,
+                &open_prefix,
+                100,
+                103,
+                std::slice::from_ref(&o1),
+                &[fos_row(today * DAY_S * 1000, "o-1")],
+            );
+            let store_open = fake_store(&rt_open, &svc);
+            let rep_open =
+                log_compact(&store_open, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_open.errors.is_empty(), "{:?}", rep_open.errors);
+            assert_eq!(rep_open.chunks, 0);
+            assert_eq!(rep_open.deleted, 0);
+            assert_eq!(rt_open.queue_reads.get(), 0);
+            assert!(rt_open.inner.bucket.borrow().contains_key(&o1));
+            assert!(rt_open.inner.bucket.borrow().contains_key(&o2));
+            assert!(rt_open.inner.bucket.borrow().contains_key(&o3));
+        }
+
+        #[test]
+        fn fos_usage_closed_day_revisit_coalesces_two_late_windows_into_existing_compact() {
+            let today = 20_000i64;
+            let day = today - 1;
+            let now = (today * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let prefix = format!("processed/ops/fos_usage/{}", day_folder_of(day));
+            let svc = test_service();
+
+            let rt = StepBRt::new(now);
+            let mut done = serde_json::Map::new();
+            let mut checked = serde_json::Map::new();
+            for k in LogKind::ALL {
+                done.insert(k.as_str().into(), json!(today - 1));
+                for d in (today - 2)..=today {
+                    let at = if k == LogKind::FosUsage && d == day {
+                        now - REVISIT_INTERVAL_S as u64
+                    } else {
+                        now
+                    };
+                    checked.insert(format!("{}:{}", k.as_str(), day_label(d)), json!(at));
+                }
+            }
+            rt.inner.kv.borrow_mut().insert(
+                STATE_KEY.into(),
+                (1, json!({"done": done, "checked": checked})),
+            );
+            put_fos_compact(
+                &rt.inner,
+                &prefix,
+                base_min,
+                base_min + 2,
+                &["window=100-101-a-n1.parquet".into()],
+                &[fos_row((base_min * 60_000) as i64, "rv-old")],
+            );
+            put_fos_window(&rt.inner, day, base_min + 10, 1);
+            put_fos_window(&rt.inner, day, base_min + 12, 2);
+
+            let store = fake_store(&rt, &svc);
+            let rep = log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+            // Chunk 1 compacts the 2 late windows; chunk 2 coalesces the new compact with the existing one.
+            assert_eq!((rep.chunks, rep.deleted), (2, 4));
+            let remaining: Vec<String> = rt.inner.bucket.borrow().keys().cloned().collect();
+            assert_eq!(remaining.len(), 1);
+            let parsed = parse_compact_name(&remaining[0]).unwrap();
+            assert_eq!(
+                (parsed.a, parsed.b, parsed.sources, parsed.rows),
+                (base_min, base_min + 12, 2, 3)
+            );
+        }
+
+        struct MidChunkStopRt {
+            inner: StepBRt,
+            elapsed: Cell<std::time::Duration>,
+            vcpu_ms: Cell<u64>,
+            trip_wall_after: Option<usize>,
+            trip_heap_after: Option<usize>,
+            trip_linear_after: Option<usize>,
+            trip_vcpu_after: Option<usize>,
+            set_remaining_on_trip: Option<u32>,
+        }
+
+        impl MidChunkStopRt {
+            fn new(now: u64) -> Self {
+                Self {
+                    inner: StepBRt::new(now),
+                    elapsed: Cell::new(std::time::Duration::ZERO),
+                    vcpu_ms: Cell::new(0),
+                    trip_wall_after: None,
+                    trip_heap_after: None,
+                    trip_linear_after: None,
+                    trip_vcpu_after: None,
+                    set_remaining_on_trip: None,
+                }
+            }
+        }
+
+        impl SetupStores for MidChunkStopRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+
+        impl Runtime for MidChunkStopRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.inner.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.inner.admin_remaining_calls()
+            }
+            fn admin_elapsed(&self, _started: Instant) -> std::time::Duration {
+                self.elapsed.get()
+            }
+            fn vcpu_ms(&self) -> u64 {
+                self.vcpu_ms.get()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                self.inner.inner.heap_mib()
+            }
+            fn linear_memory_high_water_bytes(&self) -> Option<u64> {
+                self.inner.inner.linear_memory_high_water_bytes()
+            }
+            fn usage_agg(&self) -> Option<&crate::telemetry::usage::UsageAgg> {
+                self.inner.usage_agg()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                self.inner.admin_cas(key, generation, value)
+            }
+            fn kv_delete(&self, key: &str) -> Result<(), String> {
+                self.inner.kv_delete(key)
+            }
+            fn kv_list(&self, p: &str, c: Option<&str>, l: u32) -> Result<KvPage, String> {
+                self.inner.kv_list(p, c, l)
+            }
+            fn admin_fos(&self, r: FosRequest<'_>) -> Result<FosResponse, String> {
+                self.inner.admin_fos(r)
+            }
+            fn admin_cdn_get(
+                &self,
+                sid: &str,
+                key: &str,
+                cdn_key: &str,
+                max_bytes: usize,
+                timeout: std::time::Duration,
+            ) -> Result<FosResponse, String> {
+                let res = self
+                    .inner
+                    .admin_cdn_get(sid, key, cdn_key, max_bytes, timeout);
+                let count = self.inner.get_keys.borrow().len();
+                let mut tripped = false;
+                if self.trip_wall_after == Some(count) {
+                    self.elapsed.set(WALL_STOP);
+                    tripped = true;
+                }
+                if self.trip_heap_after == Some(count) {
+                    self.inner.inner.heap_mib.set(Some(HEAP_STOP_MIB));
+                    tripped = true;
+                }
+                if self.trip_linear_after == Some(count) {
+                    self.inner
+                        .inner
+                        .linear_memory_high_water_bytes
+                        .set(Some(LINEAR_MEMORY_STOP_BYTES));
+                    tripped = true;
+                }
+                if self.trip_vcpu_after == Some(count) {
+                    self.vcpu_ms.set(VCPU_STOP_MS);
+                    tripped = true;
+                }
+                if tripped {
+                    if let Some(rem) = self.set_remaining_on_trip {
+                        self.inner.inner.remaining.set(rem);
+                    }
+                }
+                res
+            }
+            fn core_cache_lookup(&self, k: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                self.inner.core_cache_lookup(k)
+            }
+            fn core_cache_replace(
+                &self,
+                k: &str,
+                s: &[&str],
+                t: std::time::Duration,
+                u: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+            ) -> Result<(), CoreCacheError> {
+                self.inner.core_cache_replace(k, s, t, u)
+            }
+        }
+
+        #[test]
+        fn compact_day_mid_chunk_wall_time_stop_flushes_fetched_prefix_when_at_least_two() {
+            let today = 20_000i64;
+            let day = today - 1;
+            let now = (today * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let svc = test_service();
+
+            // k = 2 before w2 read: flushes [w0, w1] and leaves w2..w4 untouched.
+            let mut rt = MidChunkStopRt::new(now);
+            rt.trip_wall_after = Some(2);
+            seed_closed_kind_state(&rt.inner.inner, LogKind::FosUsage, today, day, now);
+            let windows: Vec<String> = (0..5)
+                .map(|i| put_fos_window(&rt.inner.inner, day, base_min + i * 2, i as usize))
+                .collect();
+            let store = fake_store(&rt, &svc);
+            let rep = log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+            assert_eq!(rep.stopped, Some("wall_time"));
+            assert!(rep.more_pending);
+            assert_eq!(
+                (rep.chunks, rep.sources, rep.rows, rep.deleted),
+                (1, 2, 2, 2)
+            );
+            assert_eq!(rt.inner.get_keys.borrow().len(), 2);
+            let bucket = rt.inner.inner.bucket.borrow();
+            assert_eq!(bucket.len(), 4);
+            let compact = bucket.keys().find(|k| k.contains("/compact=")).unwrap();
+            let parsed = parse_compact_name(compact).unwrap();
+            assert_eq!(
+                (parsed.a, parsed.b, parsed.sources, parsed.rows),
+                (base_min, base_min + 2, 2, 2)
+            );
+            assert!(names_source(compact, &windows[0]));
+            assert!(names_source(compact, &windows[1]));
+            assert!(!names_source(compact, &windows[2]));
+            for w in &windows[2..] {
+                assert!(bucket.contains_key(w), "expected untouched {w}");
+            }
+            let state: State =
+                serde_json::from_value(rt.inner.inner.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+            assert_eq!(state.done.get("fos_usage"), Some(&(day - 1)));
+
+            // k = 1 before w1 read: does not write a 1-file compact.
+            let mut rt_one = MidChunkStopRt::new(now);
+            rt_one.trip_wall_after = Some(1);
+            seed_closed_kind_state(&rt_one.inner.inner, LogKind::FosUsage, today, day, now);
+            for i in 0..5 {
+                put_fos_window(&rt_one.inner.inner, day, base_min + i * 2, i as usize);
+            }
+            let store_one = fake_store(&rt_one, &svc);
+            let rep_one =
+                log_compact(&store_one, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_one.errors.is_empty(), "{:?}", rep_one.errors);
+            assert_eq!(rep_one.stopped, Some("wall_time"));
+            assert!(rep_one.more_pending);
+            assert_eq!(
+                (rep_one.chunks, rep_one.sources, rep_one.deleted),
+                (0, 0, 0)
+            );
+            assert!(rt_one.inner.put_keys.borrow().is_empty());
+            assert_eq!(rt_one.inner.inner.bucket.borrow().len(), 5);
+
+            // k = 2 without room(2): does not flush past caller reserve.
+            let mut rt_tight = MidChunkStopRt::new(now);
+            rt_tight.trip_wall_after = Some(2);
+            rt_tight.set_remaining_on_trip = Some(4);
+            seed_closed_kind_state(&rt_tight.inner.inner, LogKind::FosUsage, today, day, now);
+            for i in 0..5 {
+                put_fos_window(&rt_tight.inner.inner, day, base_min + i * 2, i as usize);
+            }
+            let store_tight = fake_store(&rt_tight, &svc);
+            let rep_tight =
+                log_compact(&store_tight, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_tight.errors.is_empty(), "{:?}", rep_tight.errors);
+            assert_eq!(rep_tight.stopped, Some("wall_time"));
+            assert!(rep_tight.more_pending);
+            assert_eq!(
+                (rep_tight.chunks, rep_tight.sources, rep_tight.deleted),
+                (0, 0, 0)
+            );
+            assert!(rt_tight.inner.put_keys.borrow().is_empty());
+            assert_eq!(rt_tight.inner.inner.remaining.get(), 4);
+            assert_eq!(rt_tight.inner.inner.bucket.borrow().len(), 5);
+        }
+
+        #[test]
+        fn compact_day_mid_chunk_heap_stop_drops_last_read_and_flushes_prior_sources() {
+            let today = 20_000i64;
+            let day = today - 1;
+            let now = (today * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let svc = test_service();
+
+            // Heap spike during w2 read: drops w2 rows and flushes [w0, w1].
+            let mut rt = MidChunkStopRt::new(now);
+            rt.trip_heap_after = Some(3);
+            seed_closed_kind_state(&rt.inner.inner, LogKind::FosUsage, today, day, now);
+            let windows: Vec<String> = (0..5)
+                .map(|i| put_fos_window(&rt.inner.inner, day, base_min + i * 2, i as usize))
+                .collect();
+            let store = fake_store(&rt, &svc);
+            let rep = log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+            assert_eq!(rep.stopped, Some("heap"));
+            assert!(rep.more_pending);
+            assert_eq!(
+                (rep.chunks, rep.sources, rep.rows, rep.deleted),
+                (1, 2, 2, 2)
+            );
+            assert_eq!(rt.inner.get_keys.borrow().len(), 3);
+            let bucket = rt.inner.inner.bucket.borrow();
+            assert_eq!(bucket.len(), 4);
+            let compact = bucket.keys().find(|k| k.contains("/compact=")).unwrap();
+            assert!(names_source(compact, &windows[0]));
+            assert!(names_source(compact, &windows[1]));
+            assert!(!names_source(compact, &windows[2]));
+            for w in &windows[2..] {
+                assert!(bucket.contains_key(w), "expected untouched {w}");
+            }
+            let state: State =
+                serde_json::from_value(rt.inner.inner.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+            assert_eq!(state.done.get("fos_usage"), Some(&(day - 1)));
+
+            // Heap spike during w1 read: dropping w1 leaves 1 file, so no compact is written.
+            let mut rt_one = MidChunkStopRt::new(now);
+            rt_one.trip_heap_after = Some(2);
+            seed_closed_kind_state(&rt_one.inner.inner, LogKind::FosUsage, today, day, now);
+            for i in 0..5 {
+                put_fos_window(&rt_one.inner.inner, day, base_min + i * 2, i as usize);
+            }
+            let store_one = fake_store(&rt_one, &svc);
+            let rep_one =
+                log_compact(&store_one, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_one.errors.is_empty(), "{:?}", rep_one.errors);
+            assert_eq!(rep_one.stopped, Some("heap"));
+            assert!(rep_one.more_pending);
+            assert_eq!(
+                (rep_one.chunks, rep_one.sources, rep_one.deleted),
+                (0, 0, 0)
+            );
+            assert!(rt_one.inner.put_keys.borrow().is_empty());
+            assert_eq!(rt_one.inner.inner.bucket.borrow().len(), 5);
+
+            // Linear-memory spike during w2 read is still caught even if vcpu_ms also trips.
+            let mut rt_lin = MidChunkStopRt::new(now);
+            rt_lin.trip_linear_after = Some(3);
+            rt_lin.trip_vcpu_after = Some(3);
+            seed_closed_kind_state(&rt_lin.inner.inner, LogKind::FosUsage, today, day, now);
+            let lin_windows: Vec<String> = (0..5)
+                .map(|i| put_fos_window(&rt_lin.inner.inner, day, base_min + i * 2, i as usize))
+                .collect();
+            let store_lin = fake_store(&rt_lin, &svc);
+            let rep_lin =
+                log_compact(&store_lin, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep_lin.errors.is_empty(), "{:?}", rep_lin.errors);
+            assert_eq!(rep_lin.stopped, Some("heap"));
+            assert!(rep_lin.more_pending);
+            assert_eq!(
+                (
+                    rep_lin.chunks,
+                    rep_lin.sources,
+                    rep_lin.rows,
+                    rep_lin.deleted
+                ),
+                (1, 2, 2, 2)
+            );
+            assert_eq!(rt_lin.inner.get_keys.borrow().len(), 3);
+            let lin_bucket = rt_lin.inner.inner.bucket.borrow();
+            let lin_compact = lin_bucket.keys().find(|k| k.contains("/compact=")).unwrap();
+            assert!(names_source(lin_compact, &lin_windows[0]));
+            assert!(names_source(lin_compact, &lin_windows[1]));
+            assert!(!names_source(lin_compact, &lin_windows[2]));
         }
     }
 }
