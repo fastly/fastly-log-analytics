@@ -1330,7 +1330,7 @@ export async function networkFromRollup(
               return false;
             },
             acceptPartId: `filtered-net:${requiredFilteredKeys.join(",")}`,
-            rejectWithoutReplan: true,
+            rejectWithoutReplan: "all",
           }
         : {}),
     }),
