@@ -197,8 +197,6 @@ class HighScaleWorkerLoop:
         self._deletion_thread: Thread | None = None
         self._last_deletion_sweep = 0.0
         self._last_system_cleanup = 0.0
-        self._last_ch_system_cleanup = 0.0
-        self._last_ch_ttl_maintenance = 0.0
         self._publication_retry_interval_seconds = publication_retry_interval_seconds
         self._publication_retry_limit = publication_retry_limit
         self._last_publication_retry: float | None = None
@@ -423,28 +421,33 @@ class HighScaleWorkerLoop:
                     _worker_logger.debug("periodic usage log cleanup failed", extra={"service_id": service_id})
             if not ran_any_cleanup:
                 return
-            if self._last_ch_system_cleanup > 0.0 and (now - self._last_ch_system_cleanup) < 3600.0:
-                return
             try:
                 import inspect
 
                 from backend.core.clickhouse import get_clickhouse_client, maintain_clickhouse_system_tables
 
                 client = get_clickhouse_client()
-                if client is not None:
-                    apply_ttl = self._last_ch_ttl_maintenance == 0.0 or (now - self._last_ch_ttl_maintenance) >= 86400.0
-                    sig_params: Mapping[str, Any]
-                    try:
-                        sig_params = inspect.signature(maintain_clickhouse_system_tables).parameters
-                    except (TypeError, ValueError):
-                        sig_params = {}
-                    if "apply_ttl" in sig_params:
-                        maintain_clickhouse_system_tables(client, apply_ttl=apply_ttl)
-                    else:
-                        maintain_clickhouse_system_tables(client)
-                    self._last_ch_system_cleanup = now
-                    if apply_ttl:
-                        self._last_ch_ttl_maintenance = now
+                if client is None:
+                    return
+                apply_ttl = True
+                if control is not None and has_slot_gate:
+                    ch_service_id = min(service_id for service_id, _ in self._coordinators)
+                    if not control.try_acquire_discovery_slot(
+                        ch_service_id, "__ch_system_cleanup__", min_interval_seconds=3600.0
+                    ):
+                        return
+                    apply_ttl = control.try_acquire_discovery_slot(
+                        ch_service_id, "__ch_ttl_maintenance__", min_interval_seconds=86400.0
+                    )
+                sig_params: Mapping[str, Any]
+                try:
+                    sig_params = inspect.signature(maintain_clickhouse_system_tables).parameters
+                except (TypeError, ValueError):
+                    sig_params = {}
+                if "apply_ttl" in sig_params:
+                    maintain_clickhouse_system_tables(client, apply_ttl=apply_ttl)
+                else:
+                    maintain_clickhouse_system_tables(client)
             except Exception:
                 _worker_logger.debug("periodic clickhouse system tables maintenance failed")
 

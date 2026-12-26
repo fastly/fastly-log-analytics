@@ -1248,6 +1248,7 @@ class ClickHouseClient:
             "query_id": query_id,
             "outcome": "error",
             "status_code": None,
+            "ch_code": None,
             "rows_read": 0,
             "bytes_read": 0,
             "rows_written": 0,
@@ -1379,6 +1380,7 @@ class ClickHouseClient:
                 if ch_code is None:
                     if m_ch_code := re.search(r"\bCode:\s*(\d+)\b", response.text):
                         ch_code = int(m_ch_code.group(1))
+                stats["ch_code"] = ch_code
                 raise ClickHouseError(
                     "server error", query_id=query_id, status_code=response.status_code, ch_code=ch_code
                 )
