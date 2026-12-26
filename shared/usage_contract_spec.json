@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "envelope": {
+    "required_boolean_fields": ["_is_cached"],
+    "forbidden_legacy_fields": ["debug_queries", "debug_calls", "section_timings"]
+  },
+  "timestamps": {
+    "rfc3339_utc_z_regex": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$",
+    "date_utc_regex": "^\\d{4}-\\d{2}-\\d{2}$"
+  },
+  "storage_billing": {
+    "tolerance": 1e-9,
+    "total_field": "total_billed_gb_hours",
+    "component_fields": [
+      "live_billed_gb_hours",
+      "deleted_billed_gb_hours",
+      "minimum_billed_gb_hours"
+    ]
+  },
+  "availability": {
+    "statuses": ["ok", "partial", "unavailable"],
+    "ok_status": "ok",
+    "incomplete_statuses": ["partial", "unavailable"],
+    "required_provenance_type": "string[]"
+  },
+  "endpoints": {
+    "/api/usage/current-storage": {
+      "availability_field": true,
+      "utc_z_fields": ["start", "end", "observed_at"],
+      "storage_sum_invariant": true
+    },
+    "/api/usage/operations": {
+      "availability_field": true,
+      "bucket_array": "data",
+      "bucket_timestamp_field": "date",
+      "daily_allows_rfc3339_z": true,
+      "incomplete_requires_reason": true
+    },
+    "/api/usage/bandwidth": {
+      "availability_field": true,
+      "bucket_array": "data",
+      "bucket_timestamp_field": "time",
+      "daily_allows_rfc3339_z": true,
+      "incomplete_requires_reason": true
+    },
+    "/api/usage/log-activity": {
+      "availability_field": true,
+      "bucket_array": "data",
+      "bucket_timestamp_field": "time",
+      "daily_allows_rfc3339_z": true
+    },
+    "/api/usage/compute": {
+      "availability_field": true,
+      "bucket_array": "data",
+      "bucket_array_optional_when_unavailable": true,
+      "bucket_timestamp_field": "time",
+      "utc_z_fields": ["covered_from", "covered_to"],
+      "unavailable_source_requires_reason": true
+    },
+    "/api/usage/prefill/rates": {
+      "availability_field": false
+    },
+    "/api/usage/prefill": {
+      "availability_field": false
+    },
+    "/api/usage/rum-breakdown": {
+      "availability_field": true,
+      "bucket_array": "data",
+      "bucket_timestamp_field": "date",
+      "daily_date_only": true
+    }
+  }
+}
