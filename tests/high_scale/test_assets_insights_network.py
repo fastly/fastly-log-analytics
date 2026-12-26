@@ -404,7 +404,7 @@ def test_assets_combined_sql_parity_with_cache_state_and_ttl_guards() -> None:
     assert ("/bad-ttl.js", 200) in large_urls
 
 
-def test_crawler_disparity_window_sampling_and_cutwww_domain_referer(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_crawler_disparity_window_sampling_and_domain_without_www_referer(monkeypatch: pytest.MonkeyPatch) -> None:
     assert window_sample_stride(0.0) == 1
     assert window_sample_stride(12.0) == 1
     assert window_sample_stride(24.0) == 4
@@ -423,7 +423,8 @@ def test_crawler_disparity_window_sampling_and_cutwww_domain_referer(monkeypatch
     assert "sumIf(bot_resp_bytes, is_w AND is_bot_ua) * 4 AS w_b" in sql_24h_168h
     assert "countIf(is_b) * 8 AS b_cnt" in sql_24h_168h
     assert "sumIf(bot_resp_bytes, is_b AND is_bot_ua) * 8 AS b_b" in sql_24h_168h
-    assert "splitByChar('.', lower(cutWWW(domain(referer))))[1]" in sql_24h_168h
+    assert "splitByChar('.', domainWithoutWWW(lower(domain(referer))))[1]" in sql_24h_168h
+    assert "cutWWW(" not in sql_24h_168h
     assert "extract(referer," not in sql_24h_168h
     assert "__W_SCALE__" not in sql_24h_168h
     assert "__B_SCALE__" not in sql_24h_168h

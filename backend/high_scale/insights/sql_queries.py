@@ -1526,7 +1526,7 @@ DETECTIONS: dict[str, Detection] = {
             toLowCardinality(if(is_bot_ua AND raw_tok != '', {_BOT_STEM}, '')) AS bot_stem,
             toLowCardinality(if(ua_ref_tok != '', ua_ref_tok,
                 if(NOT is_bot_ua AND ip != '' AND referer != '' AND referer != '-',
-                    splitByChar('.', lower(cutWWW(domain(referer))))[1], ''))) AS ref_stem
+                    splitByChar('.', domainWithoutWWW(lower(domain(referer))))[1], ''))) AS ref_stem
         FROM tagged),
     gs AS (SELECT grouping(bot_stem) AS g_bot, grouping(ref_stem) AS g_ref,
             bot_stem, ref_stem, is_w,
@@ -2145,7 +2145,7 @@ def crawler_disparity_referrals_sql(
         "SELECT ip, is_w, ref_stem FROM ("
         "SELECT ip, is_w, "
         "if(ua_ref_tok != '', ua_ref_tok, "
-        "if(referer != '' AND referer != '-', splitByChar('.', lower(cutWWW(domain(referer))))[1], '')) AS ref_stem "
+        "if(referer != '' AND referer != '-', splitByChar('.', domainWithoutWWW(lower(domain(referer))))[1], '')) AS ref_stem "
         "FROM ("
         f"SELECT {ip_col} AS ip, {ref_col} AS referer, "
         "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
