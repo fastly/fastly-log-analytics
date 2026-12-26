@@ -119,4 +119,108 @@ describe('UsageStatCards operations cards', () => {
     expect(classB.getByText('45.6K')).toBeTruthy()
     expect(classB.getByText('Unavailable')).toBeTruthy()
   })
+
+  it('labels partial storage in amber instead of green and surfaces incomplete object counts and bytes', () => {
+    const { rerender } = render(
+      <UsageStatCards
+        {...baseProps}
+        storage={{
+          _is_cached: false,
+          live_bytes: 1000,
+          live_files: 1,
+          deleted_bytes: 0,
+          deleted_bytes_complete: false,
+          deleted_bytes_provenance: 'fos_usage_incomplete',
+          quarantine_bytes: 0,
+          total_billed_bytes: 1000,
+          total_billed_gb_hours: 0,
+          live_billed_gb_hours: 0,
+          deleted_billed_gb_hours: 0,
+          minimum_billed_gb_hours: 0,
+          storage_billing_complete: false,
+          storage_billing_provenance: ['high-scale:incomplete_lifecycle'],
+          incomplete_rows: 138,
+          incomplete_bytes: 69_700,
+          archive_bytes: 0,
+          archive_objects: 0,
+          archive_expired_bytes: 0,
+          compaction_deleted_bytes: 0,
+          total_files: 1,
+          total_bytes: 1000,
+          rum_bytes: 0,
+          regular_log_bytes: 0,
+          processed_request_bytes: 0,
+          processed_rum_bytes: 0,
+          processed_objects: 0,
+          raw_logs_deleted: true,
+          start: '2026-12-01T00:00:00Z',
+          end: '2026-12-02T00:00:00Z',
+        }}
+      />,
+    )
+
+    const storageCard = cardByTitle('Storage Impact (Period)')
+    const headline = storageCard.getByText('0.00 GB-hrs')
+    expect(headline.className).not.toContain('text-green-600')
+    expect(headline.className).toContain('text-amber')
+    expect(storageCard.getByText('Partial (138 missing objects, 69.7 KB)')).toBeTruthy()
+    expect(cardByTitle('Estimated Incurred Cost').getByText(/Partial storage cost — 138 missing objects, 69\.7 KB/)).toBeTruthy()
+
+    rerender(
+      <UsageStatCards
+        {...baseProps}
+        storage={{
+          _is_cached: false,
+          live_bytes: 1000,
+          live_files: 1,
+          deleted_bytes: 0,
+          deleted_bytes_complete: false,
+          deleted_bytes_provenance: 'cloud:fos_usage',
+          quarantine_bytes: 0,
+          total_billed_bytes: 1000,
+          total_billed_gb_hours: 4.25,
+          live_billed_gb_hours: 4.25,
+          deleted_billed_gb_hours: 0,
+          minimum_billed_gb_hours: 0,
+          storage_billing_complete: false,
+          storage_billing_provenance: ['cloud:fos_usage'],
+          archive_bytes: 0,
+          archive_objects: 0,
+          archive_expired_bytes: 0,
+          compaction_deleted_bytes: 0,
+          total_files: 1,
+          total_bytes: 1000,
+          rum_bytes: 0,
+          regular_log_bytes: 0,
+          processed_request_bytes: 0,
+          processed_rum_bytes: 0,
+          processed_objects: 0,
+          raw_logs_deleted: true,
+          start: '2026-12-01T00:00:00Z',
+          end: '2026-12-02T00:00:00Z',
+        }}
+      />,
+    )
+
+    const fallbackStorageCard = cardByTitle('Storage Impact (Period)')
+    expect(fallbackStorageCard.getByText('4.25 GB-hrs').className).not.toContain('text-green-600')
+    expect(fallbackStorageCard.getByText('Partial — incomplete lifecycle data')).toBeTruthy()
+  })
+
+  it('explains $0.00 CDN delivery when usage is within the prorated free tier', () => {
+    render(
+      <UsageStatCards
+        {...baseProps}
+        highScale
+        localStorageGbHours={10}
+        bandwidthComplete
+        totalBwGB={1.25}
+        totalCdnRequests={500}
+        coveredDays={7}
+      />,
+    )
+
+    const costCard = cardByTitle('Estimated Incurred Cost')
+    expect(costCard.getByText('$0.00 (within prorated free tier: 1.25 / 23.3 GB)')).toBeTruthy()
+  })
 })

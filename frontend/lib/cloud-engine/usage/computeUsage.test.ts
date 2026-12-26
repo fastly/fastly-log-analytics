@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { computeUsage, resetComputeBillingCache } from "./computeUsage";
+import { computeUsage, resetComputeBillingCache, usageComputeBillingWithStatus } from "./computeUsage";
 import { rollupComputeByDay, type ComputePoint } from "./computeSeries";
 import type { ComputeBilling } from "./summary";
 
@@ -138,7 +138,58 @@ describe("computeUsage", () => {
     expect(fetchBilling).not.toHaveBeenCalled();
   });
 
-  it("reports Platform Metrics as unavailable instead of failing when the read fails", async () => {
+  it("preserves the backend error reason instead of collapsing it to stats_unavailable", async () => {
+    const fetchBilling = vi.fn(async () => {
+      throw new Error("platform_metrics_empty");
+    });
+
+    expect(
+      await computeUsage({ from, to: from + HOUR }, undefined, fetchBilling),
+    ).toEqual({
+      source: "unavailable",
+      reason: "platform_metrics_empty",
+    });
+
+    const withStatus = await usageComputeBillingWithStatus(
+      { from, to: from + HOUR },
+      undefined,
+      fetchBilling,
+    );
+    expect(withStatus).toEqual({
+      billing: null,
+      status: "unavailable",
+      reason: "platform_metrics_empty",
+      unavailable_reason: "platform_metrics_empty",
+    });
+  });
+
+  it("preserves structured status and reason for >31d ranges and falls back cleanly on unstructured errors", async () => {
+    const overRange = await usageComputeBillingWithStatus(
+      { from, to: from + 32 * 24 * HOUR },
+      undefined,
+      vi.fn(async () => billing()),
+    );
+    expect(overRange).toEqual({
+      billing: null,
+      status: "unavailable",
+      reason: "range_over_31_days",
+      unavailable_reason: "range_over_31_days",
+    });
+
+    const unstructured = await computeUsage(
+      { from, to: from + HOUR },
+      undefined,
+      vi.fn(async () => {
+        throw new Error("Failed to fetch token=secret-value");
+      }),
+    );
+    expect(unstructured).toEqual({
+      source: "unavailable",
+      reason: "stats_unavailable",
+    });
+  });
+
+  it("reports Platform Metrics as unavailable with its code when the read fails", async () => {
     const fetchBilling = vi.fn(async () => {
       throw new Error("compute_billing_unavailable");
     });
@@ -147,7 +198,7 @@ describe("computeUsage", () => {
       await computeUsage({ from, to: from + HOUR }, undefined, fetchBilling),
     ).toEqual({
       source: "unavailable",
-      reason: "stats_unavailable",
+      reason: "compute_billing_unavailable",
     });
   });
 });

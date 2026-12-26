@@ -40,9 +40,22 @@ const billingKey = (
     Math.floor(range.to / 60_000),
   ]);
 
-type BillingRead =
-  | { billing: ComputeBilling }
-  | { billing: null; reason: "invalid_range" | "range_over_31_days" | "stats_unavailable" };
+export type ComputeBillingResult =
+  | { billing: ComputeBilling; status: "ok"; reason: null; unavailable_reason: null }
+  | { billing: null; status: "unavailable"; reason: string; unavailable_reason: string };
+
+const SAFE_REASON_CODE = /^[a-z0-9_:-]+$/i;
+const HTTP_STATUS_SUFFIX = /\((\d{3})\)$/;
+
+function extractBillingReason(err: unknown): string {
+  if (err instanceof Error) {
+    const trimmed = err.message.trim();
+    if (trimmed && SAFE_REASON_CODE.test(trimmed)) return trimmed;
+    const statusMatch = HTTP_STATUS_SUFFIX.exec(trimmed);
+    if (statusMatch) return `http_${statusMatch[1]}`;
+  }
+  return "stats_unavailable";
+}
 
 async function readBilling(
   range: { from: number; to: number },
@@ -50,10 +63,12 @@ async function readBilling(
   fetchBilling: typeof fetchComputeBilling,
   scope: "full" | "compute",
   serviceId?: string,
-): Promise<BillingRead> {
-  if (!(range.to > range.from)) return { billing: null, reason: "invalid_range" };
+): Promise<ComputeBillingResult> {
+  if (!(range.to > range.from)) {
+    return { billing: null, status: "unavailable", reason: "invalid_range", unavailable_reason: "invalid_range" };
+  }
   if (range.to - range.from > MAX_SPAN_MS) {
-    return { billing: null, reason: "range_over_31_days" };
+    return { billing: null, status: "unavailable", reason: "range_over_31_days", unavailable_reason: "range_over_31_days" };
   }
   const startEpoch = billingCacheEpoch;
   const key = billingKey(range, scope, serviceId);
@@ -62,7 +77,7 @@ async function readBilling(
     if (now - entry.at >= BILLING_TTL_MS) settledBilling.delete(k);
   }
   const cached = settledBilling.get(key);
-  if (cached) return { billing: cached.value };
+  if (cached) return { billing: cached.value, status: "ok", reason: null, unavailable_reason: null };
   try {
     const billing = await sharedBilling(
       key,
@@ -75,10 +90,22 @@ async function readBilling(
     if (startEpoch === billingCacheEpoch) {
       settledBilling.set(key, { at: Date.now(), value: billing });
     }
-    return { billing };
-  } catch {
-    return { billing: null, reason: "stats_unavailable" };
+    return { billing, status: "ok", reason: null, unavailable_reason: null };
+  } catch (err) {
+    const reason = extractBillingReason(err);
+    return { billing: null, status: "unavailable", reason, unavailable_reason: reason };
   }
+}
+
+/** Fastly Platform Metrics totals for the range with structured availability metadata. */
+export async function usageComputeBillingWithStatus(
+  range: { from: number; to: number },
+  signal?: AbortSignal,
+  fetchBilling: typeof fetchComputeBilling = fetchComputeBilling,
+  serviceId?: string,
+): Promise<ComputeBillingResult> {
+  const scope = fetchBilling === fetchComputeBilling ? "full" : "compute";
+  return readBilling(range, signal, fetchBilling, scope, serviceId);
 }
 
 /** Fastly Platform Metrics totals for the range, or null when they can't be read for it. */

@@ -30,13 +30,62 @@ import {
 } from './UsageHelp'
 
 export type OperationsUsageData =
-  operations['usage_operations_api_usage_operations_get']['responses'][200]['content']['application/json']
+  operations['usage_operations_api_usage_operations_get']['responses'][200]['content']['application/json'] & {
+    reason?: string | null
+    unavailable_reason?: string | null
+  }
 export type BandwidthUsageData =
-  operations['usage_bandwidth_api_usage_bandwidth_get']['responses'][200]['content']['application/json']
+  operations['usage_bandwidth_api_usage_bandwidth_get']['responses'][200]['content']['application/json'] & {
+    reason?: string | null
+    unavailable_reason?: string | null
+  }
 export type LogActivityData =
-  operations['usage_log_activity_api_usage_log_activity_get']['responses'][200]['content']['application/json']
+  operations['usage_log_activity_api_usage_log_activity_get']['responses'][200]['content']['application/json'] & {
+    complete?: boolean
+    reason?: string | null
+    unavailable_reason?: string | null
+  }
 export type RumBreakdownData =
   operations['usage_rum_breakdown_api_usage_rum_breakdown_get']['responses'][200]['content']['application/json']
+
+const REASON_LABELS: Readonly<Record<string, string>> = {
+  range_over_31_days: "Fastly Platform Metrics covers ranges of up to 31 days",
+  platform_metrics_empty: "No completed Fastly Platform Metrics hours in this range yet",
+  platform_metrics_unavailable: "Fastly Platform Metrics unavailable",
+  stats_unavailable: "Fastly Platform Metrics unavailable",
+  compute_billing_unavailable: "Compute billing unavailable",
+  cdn_service_id_missing: "Front CDN service ID is not configured",
+  attached_scorer_discovery_unavailable: "Attached session scorer discovery unavailable",
+  invalid_range: "Selected time range is invalid",
+}
+
+export function formatUsageReason(reason?: string | null): string | null {
+  if (typeof reason !== 'string') return null
+  const trimmed = reason.trim()
+  if (!trimmed) return null
+  const label = REASON_LABELS[trimmed]
+  return label ? `${label} (${trimmed})` : `${trimmed.replaceAll('_', ' ')} (${trimmed})`
+}
+
+function StatusNotice({ message, centered = false }: { message: string; centered?: boolean }) {
+  return centered ? (
+    <div
+      role="status"
+      className="flex h-full items-center justify-center p-4 text-center text-xs text-amber-700 dark:text-amber-500"
+    >
+      <div className="max-w-sm rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2">
+        {message}
+      </div>
+    </div>
+  ) : (
+    <div
+      role="status"
+      className="mb-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] leading-tight text-amber-700 dark:text-amber-500"
+    >
+      {message}
+    </div>
+  )
+}
 
 export const FosOperationsHelp = ({ note }: { note?: string }) => (
   <div className="space-y-4">
@@ -410,7 +459,36 @@ export function UsageChartsGrid({
   }, [logActivity?.data, accent])
 
   const opsIncomplete = !ops || ops.complete === false
+  const opsReasonText =
+    !loadingOps && !errorOps && ops?.complete === false
+      ? formatUsageReason(ops.reason ?? ops.unavailable_reason) ?? (ops.note || 'Local Object Storage operation telemetry is unavailable for this period')
+      : null
   const bwIncomplete = !bw || bw.complete === false || !Number.isFinite(coveredDays) || coveredDays <= 0
+  const bwNotice =
+    !loadingBw && !errorBw && bw && bw.complete === false
+      ? formatUsageReason(bw.reason ?? bw.unavailable_reason) ?? 'CDN bandwidth telemetry is incomplete for this range.'
+      : null
+  const costPartialNotes = [
+    ...(opsReasonText ? [`FOS operations omitted: ${opsReasonText}`] : []),
+    ...(bwNotice ? [`CDN egress omitted: ${bwNotice}`] : []),
+  ]
+  const activityMissingSeries = logActivity
+    ? [
+        ...(logActivity.total_api_requests == null ? ['API requests'] : []),
+        ...(logActivity.total_fastly_log_records == null ? ['Fastly log records'] : []),
+      ]
+    : []
+  const activityReasonText =
+    !loadingActivity && !errorActivity && logActivity
+      ? formatUsageReason(logActivity.reason ?? logActivity.unavailable_reason) ??
+        (logActivity.complete === false
+          ? 'Log activity telemetry is incomplete for this range.'
+          : activityMissingSeries.length > 0 && (logActivity.data?.length ?? 0) > 0
+            ? `Overlay unavailable: ${activityMissingSeries.join(', ')}.`
+            : null)
+      : null
+  const activityUnavailableCentered =
+    !loadingActivity && !errorActivity && logActivity?.complete === false && !(logActivity.data?.length)
   const { costDates, costOpsY, costEgressY, costTickFormat } = buildEstimatedCostSeries({
     effectiveInterval,
     opsIncomplete,
@@ -476,9 +554,17 @@ export function UsageChartsGrid({
   // Cloud's session scorer is a third Compute service beside app and worker.
   const cloudScorerSeries = !scorerCompute && computePoints.some((p) => p.scorer_requests != null)
   const scorerColor = CHART_COLORS.warning
+  const computeUnavailableText =
+    compute?.source === 'unavailable'
+      ? formatUsageReason(compute.reason) ?? 'Fastly Platform Metrics unavailable'
+      : null
+  const scorerUnavailableText =
+    compute?.source === 'fastly'
+      ? formatUsageReason((compute as { scorer_unavailable?: string | null }).scorer_unavailable)
+      : null
   const computeDescription =
-    compute?.source === 'unavailable' && compute.reason === 'range_over_31_days'
-      ? 'Fastly Platform Metrics Compute figures cover ranges of up to 31 days'
+    compute?.source === 'unavailable'
+      ? computeUnavailableText!
       : compute?.source === 'logged'
         ? 'Logged scorer preflights, one Compute request each; Fastly stats were unavailable, so vCPU is not shown'
         : scorerCompute
@@ -611,12 +697,21 @@ export function UsageChartsGrid({
         isLoading={loadingOps}
         isFetching={fetchingOps}
         error={errorOps as AnalyticsCardError | null}
-        isEmpty={opsDates.length === 0}
+        isEmpty={opsDates.length === 0 && !opsReasonText}
         className="h-[360px]"
         contentClassName="p-2"
         helpContent={<FosOperationsHelp note={ops?.note} />}
       >
-        <PlotlyChart data={opsData} layout={opsLayout} height="100%" />
+        {opsDates.length === 0 && opsReasonText ? (
+          <StatusNotice centered message={`FOS operations unavailable — ${opsReasonText}`} />
+        ) : (
+          <div className="flex h-full flex-col">
+            {opsReasonText && <StatusNotice message={`Partial FOS operations — ${opsReasonText}`} />}
+            <div className="min-h-0 flex-1">
+              <PlotlyChart data={opsData} layout={opsLayout} height="100%" />
+            </div>
+          </div>
+        )}
       </AnalyticsCard>
 
       <AnalyticsCard
@@ -626,12 +721,21 @@ export function UsageChartsGrid({
         isLoading={loadingBw}
         isFetching={fetchingBw}
         error={errorBw as AnalyticsCardError | null}
-        isEmpty={bwTimes.length === 0}
+        isEmpty={bwTimes.length === 0 && !bwNotice}
         className="h-[360px]"
         contentClassName="p-2"
         helpContent={<CdnBandwidthHelp />}
       >
-        <PlotlyChart data={bwData} layout={bwLayout} height="100%" />
+        {bwTimes.length === 0 && bwNotice ? (
+          <StatusNotice centered message={`CDN bandwidth unavailable — ${bwNotice}`} />
+        ) : (
+          <div className="flex h-full flex-col">
+            {bwNotice && <StatusNotice message={`Partial CDN bandwidth — ${bwNotice}`} />}
+            <div className="min-h-0 flex-1">
+              <PlotlyChart data={bwData} layout={bwLayout} height="100%" />
+            </div>
+          </div>
+        )}
       </AnalyticsCard>
 
       <AnalyticsCard
@@ -641,12 +745,21 @@ export function UsageChartsGrid({
         isLoading={loadingOps || loadingBw}
         isFetching={fetchingOps || fetchingBw}
         error={(errorOps ?? errorBw) as AnalyticsCardError | null}
-        isEmpty={costDates.length === 0}
+        isEmpty={costDates.length === 0 && costPartialNotes.length === 0}
         className="h-[360px]"
         contentClassName="p-2"
         helpContent={<EstimatedCostChartHelp />}
       >
-        <PlotlyChart data={costChartData} layout={costLayout} height="100%" />
+        {costDates.length === 0 && costPartialNotes.length > 0 ? (
+          <StatusNotice centered message={costPartialNotes.join(' · ')} />
+        ) : (
+          <div className="flex h-full flex-col">
+            {costPartialNotes.length > 0 && <StatusNotice message={costPartialNotes.join(' · ')} />}
+            <div className="min-h-0 flex-1">
+              <PlotlyChart data={costChartData} layout={costLayout} height="100%" />
+            </div>
+          </div>
+        )}
       </AnalyticsCard>
 
       <AnalyticsCard
@@ -656,12 +769,21 @@ export function UsageChartsGrid({
         isLoading={loadingActivity}
         isFetching={fetchingActivity}
         error={errorActivity as AnalyticsCardError | null}
-        isEmpty={!logActivity?.data || logActivity.data.length === 0}
+        isEmpty={(!logActivity?.data || logActivity.data.length === 0) && !activityUnavailableCentered}
         className="h-[360px]"
         contentClassName="p-2"
         helpContent={<LogActivityHelp />}
       >
-        <PlotlyChart data={logProcData} layout={baseLayout} height="100%" />
+        {activityUnavailableCentered && activityReasonText ? (
+          <StatusNotice centered message={`Log activity unavailable — ${activityReasonText}`} />
+        ) : (
+          <div className="flex h-full flex-col">
+            {activityReasonText && <StatusNotice message={activityReasonText} />}
+            <div className="min-h-0 flex-1">
+              <PlotlyChart data={logProcData} layout={baseLayout} height="100%" />
+            </div>
+          </div>
+        )}
       </AnalyticsCard>
 
       {effectiveShowCompute && (
@@ -673,12 +795,23 @@ export function UsageChartsGrid({
             isLoading={loadingCompute}
             isFetching={fetchingCompute}
             error={errorCompute as AnalyticsCardError | null}
-            isEmpty={computePoints.length === 0}
+            isEmpty={computePoints.length === 0 && !computeUnavailableText}
             className="h-[360px]"
             contentClassName="p-2"
             helpContent={<ComputeRequestsHelp scorer={scorerCompute} />}
           >
-            <PlotlyChart data={computeRequestsData} layout={opsLayout} height="100%" />
+            {computePoints.length === 0 && computeUnavailableText ? (
+              <StatusNotice centered message={`Compute metrics unavailable — ${computeUnavailableText}`} />
+            ) : (
+              <div className="flex h-full flex-col">
+                {scorerUnavailableText && (
+                  <StatusNotice message={`Session scorer unavailable — ${scorerUnavailableText}`} />
+                )}
+                <div className="min-h-0 flex-1">
+                  <PlotlyChart data={computeRequestsData} layout={opsLayout} height="100%" />
+                </div>
+              </div>
+            )}
           </AnalyticsCard>
 
           <AnalyticsCard
@@ -688,12 +821,25 @@ export function UsageChartsGrid({
             isLoading={loadingCompute}
             isFetching={fetchingCompute}
             error={errorCompute as AnalyticsCardError | null}
-            isEmpty={computeVcpuPoints.length === 0}
+            isEmpty={computeVcpuPoints.length === 0 && !computeUnavailableText && compute?.source !== 'logged'}
             className="h-[360px]"
             contentClassName="p-2"
             helpContent={<ComputeVcpuHelp scorer={scorerCompute} />}
           >
-            <PlotlyChart data={computeVcpuData} layout={computeVcpuLayout} height="100%" />
+            {computeVcpuPoints.length === 0 && computeUnavailableText ? (
+              <StatusNotice centered message={`Compute vCPU unavailable — ${computeUnavailableText}`} />
+            ) : computeVcpuPoints.length === 0 && compute?.source === 'logged' ? (
+              <StatusNotice centered message="Compute vCPU is not logged; Fastly stats were unavailable." />
+            ) : (
+              <div className="flex h-full flex-col">
+                {scorerUnavailableText && (
+                  <StatusNotice message={`Session scorer unavailable — ${scorerUnavailableText}`} />
+                )}
+                <div className="min-h-0 flex-1">
+                  <PlotlyChart data={computeVcpuData} layout={computeVcpuLayout} height="100%" />
+                </div>
+              </div>
+            )}
           </AnalyticsCard>
         </>
       )}

@@ -2182,13 +2182,15 @@ export interface ScorerBilling {
 }
 
 export function parseComputeBilling(raw: unknown): ComputeBilling {
-  const body = raw as { available?: unknown; reason?: unknown; services?: unknown };
+  const body = raw as { available?: unknown; reason?: unknown; unavailable_reason?: unknown; services?: unknown };
   if (body?.available === false) {
-    throw new Error(
+    const reason =
       typeof body.reason === "string" && body.reason.length > 0
         ? body.reason
-        : "compute_billing_unavailable",
-    );
+        : typeof body.unavailable_reason === "string" && body.unavailable_reason.length > 0
+          ? body.unavailable_reason
+          : "compute_billing_unavailable";
+    throw new Error(reason);
   }
   if (!Array.isArray(body?.services)) {
     throw new Error("Malformed billing response: services");

@@ -2,6 +2,18 @@ import type { ComputeUsageResponse } from '@/lib/cloud-engine/usage/computeSerie
 import { billedVcpuForExecutions, excessVcpuRate, priceCdnEgress, priceCdnRequests, priceKvStorageGb } from '@/lib/cloud-engine/usage/pricing'
 import { LIST_RATES } from '@/lib/cloud-engine/usage/rates'
 
+export const CDN_FREE_EGRESS_GB_PER_MONTH = 100
+export const CDN_FREE_REQUESTS_PER_MONTH = 1_000_000
+
+export type FreeTierInfo = {
+  egressGbUsed: number
+  egressGbAllowance: number
+  requestsUsed: number | null
+  requestsAllowance: number
+  withinEgressFreeTier: boolean
+  withinRequestsFreeTier: boolean
+}
+
 export type IncurredCostLine = {
   id: 'storage' | 'ops' | 'delivery' | 'compute' | 'kv' | 'scorer_compute' | 'scorer_kv' | 'secrets' | 'config'
   label: string
@@ -11,6 +23,7 @@ export type IncurredCostLine = {
   source: 'fastly' | 'logged' | 'none'
   /** Priced components shown under the line's total (CDN delivery: egress and requests). */
   parts?: Array<{ label: string; usd: number }>
+  freeTier?: FreeTierInfo
 }
 
 export interface HighScaleRates {
@@ -83,6 +96,16 @@ export function pricePeriodEgress(gb: number, days: number, rate: number): numbe
   return priceCdnEgress(gb / months, rate) * months
 }
 
+/** Monthly CDN free-tier allowances prorated over the measured period. */
+export function proratedCdnFreeTier(days: number): { egressGb: number; requests: number } | null {
+  if (!Number.isFinite(days) || days <= 0) return null
+  const months = billingMonths(days)
+  return {
+    egressGb: CDN_FREE_EGRESS_GB_PER_MONTH * months,
+    requests: CDN_FREE_REQUESTS_PER_MONTH * months,
+  }
+}
+
 export function incurredDeliveryLine(input: {
   gb: number | null
   requests: number | null
@@ -101,6 +124,7 @@ export function incurredDeliveryLine(input: {
     requests / months,
     rates.cdn_request_rate_per_10k ?? LIST_RATES.cdn_request_rate_per_10k,
   ) * months
+  const allowance = proratedCdnFreeTier(days)!
   return {
     id: 'delivery',
     label,
@@ -111,6 +135,14 @@ export function incurredDeliveryLine(input: {
       { label: 'Egress', usd: egressUsd },
       { label: 'Requests', usd: requestsUsd },
     ],
+    freeTier: {
+      egressGbUsed: gb,
+      egressGbAllowance: allowance.egressGb,
+      requestsUsed: requests,
+      requestsAllowance: allowance.requests,
+      withinEgressFreeTier: gb <= allowance.egressGb,
+      withinRequestsFreeTier: requests <= allowance.requests,
+    },
   }
 }
 
