@@ -523,3 +523,86 @@ def test_batch_beaconing_trailing_subwindow_prunes_old_rows_and_keeps_1h_full() 
     assert [r["entity"] for r in res_sampled] == [keep_ip]
     assert float(res_sampled[0]["avg_interval"]) == pytest.approx(60.0)
     assert float(res_sampled[0]["modal_frac"]) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    ("v2_read", "probe_ready", "expect_two_phase"),
+    [
+        ("false", False, False),
+        ("true", False, False),
+        ("true", True, True),
+    ],
+)
+def test_low_and_slow_skips_phase1_unless_v2_probe_column_ready(
+    monkeypatch: pytest.MonkeyPatch,
+    v2_read: str,
+    probe_ready: bool,
+    expect_two_phase: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    now = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", v2_read)
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: list(ALL_FIELDS))
+    monkeypatch.setattr(evaluator, "_has_url_is_probe", lambda _client, table: probe_ready)
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    evaluator._INSIGHTS_HOUR_COVERAGE_CACHE.clear()
+    evaluator._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+
+    seen: list[str] = []
+
+    class _FakeCH:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            del params
+            seen.append(sql)
+            if "/* insight:history */" in sql:
+                return [
+                    {
+                        "earliest": now - timedelta(hours=24),
+                        "window_total": 100,
+                        "min_sample_prob": 1.0,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "captured": ALL_CAPTURED,
+                        "window_captured": ALL_CAPTURED,
+                        "insight_mask": insight_capture_mask(ALL_FIELDS),
+                        "window_mask": insight_capture_mask(ALL_FIELDS),
+                    }
+                ]
+            if "/* insight:low_and_slow_candidates */" in sql:
+                return [{"ip": "198.51.100.7"}]
+            if "/* insight:low_and_slow */" in sql:
+                return [{"ip": "198.51.100.7", "hits": 5, "distinct_paths": 5, "span_s": 3600, "rps": 0.00139}]
+            return []
+
+    svc = SimpleNamespace(service_id=f"svc-ls-{v2_read}-{int(probe_ready)}", client=_FakeCH())
+    result, _ = evaluator._evaluate(
+        svc,  # type: ignore[arg-type]
+        24.0,
+        168.0,
+        None,
+        now.isoformat(),
+        False,
+        "",
+        {},
+        frozenset(ALL_FIELDS),
+        bypass_history_cache=True,
+    )
+    cand_calls = [s for s in seen if "/* insight:low_and_slow_candidates */" in s]
+    main_calls = [s for s in seen if "/* insight:low_and_slow */" in s]
+    assert bool(cand_calls) is expect_two_phase
+    assert len(main_calls) == 1
+    assert f" WHERE ({sql_queries._PROBE_PREWHERE})" in main_calls[0]
+    if expect_two_phase:
+        assert "url_is_probe = 1" in cand_calls[0]
+        assert "client_ip IN arrayFilter(" in main_calls[0]
+        assert "JSONExtract(" in main_calls[0]
+        assert "url_is_probe = 1" in main_calls[0]
+    else:
+        assert "client_ip IN arrayFilter(" not in main_calls[0]
+        assert "JSONExtract(" not in main_calls[0]
+        assert "url_is_probe = 1" not in main_calls[0]
+    card = next(c for c in result["insights"] if c["id"] == "low_and_slow")
+    assert card["items"] and card["items"][0]["label"] == "198.51.100.7"

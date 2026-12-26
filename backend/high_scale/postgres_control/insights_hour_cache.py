@@ -1,0 +1,184 @@
+"""Durable PostgreSQL backing for finished-hour High-Scale insights history entries."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
+from typing import Any
+
+from backend.core.metadata.base import get_pg_pool, is_postgres
+
+logger = logging.getLogger("backend.high_scale.postgres_control.insights_hour_cache")
+
+_POOL_TIMEOUT_SECONDS = 2.0
+
+_SELECT_SQL = (
+    "SELECT hour_epoch, empty, row_count, batch_checksum, earliest, hour_total, "
+    "min_sample_prob, invalid_status, captured, insight_mask, requests "
+    "FROM high_scale_insights_hour_history "
+    "WHERE service_id = %s AND del_gen = %s AND table_name = %s AND hour_epoch = ANY(%s)"
+)
+
+_UPSERT_SQL = (
+    "INSERT INTO high_scale_insights_hour_history ("
+    "service_id, del_gen, table_name, hour_epoch, empty, row_count, batch_checksum, "
+    "earliest, hour_total, min_sample_prob, invalid_status, captured, insight_mask, "
+    "requests, updated_at"
+    ") VALUES ("
+    "%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, clock_timestamp()"
+    ") "
+    "ON CONFLICT (service_id, del_gen, table_name, hour_epoch) DO UPDATE SET "
+    "empty = EXCLUDED.empty, "
+    "row_count = EXCLUDED.row_count, "
+    "batch_checksum = EXCLUDED.batch_checksum, "
+    "earliest = EXCLUDED.earliest, "
+    "hour_total = EXCLUDED.hour_total, "
+    "min_sample_prob = EXCLUDED.min_sample_prob, "
+    "invalid_status = EXCLUDED.invalid_status, "
+    "captured = EXCLUDED.captured, "
+    "insight_mask = EXCLUDED.insight_mask, "
+    "requests = EXCLUDED.requests, "
+    "updated_at = clock_timestamp()"
+)
+
+
+def _col(row: Mapping[str, Any] | Sequence[Any], key: str, index: int) -> Any:
+    return row[key] if isinstance(row, Mapping) else row[index]
+
+
+def _parse_utc_dt(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    if isinstance(value, str) and value.strip():
+        try:
+            dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    return None
+
+
+def _short_err(exc: Exception) -> str:
+    msg = str(exc).splitlines()
+    return msg[0][:200] if msg else ""
+
+
+def load_insights_hour_history(
+    service_id: str,
+    del_gen: int,
+    table_name: str,
+    hours: Sequence[int],
+) -> dict[int, dict[str, Any]]:
+    """Load persisted hour-history rows keyed by UTC hour epoch; returns {} when PG is unset or fails."""
+    hour_list = [int(h) for h in hours]
+    if not hour_list or not is_postgres():
+        return {}
+    try:
+        with get_pg_pool().connection(timeout=_POOL_TIMEOUT_SECONDS) as conn:
+            rows = conn.execute(_SELECT_SQL, (service_id, int(del_gen), table_name, hour_list)).fetchall()
+    except Exception as exc:
+        logger.warning(
+            "insights hour-history pg read failed service_id=%s del_gen=%s table=%s hours=%d err_type=%s err=%s",
+            service_id,
+            del_gen,
+            table_name,
+            len(hour_list),
+            type(exc).__name__,
+            _short_err(exc),
+        )
+        return {}
+    loaded: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        hour_epoch = int(_col(row, "hour_epoch", 0))
+        empty = bool(_col(row, "empty", 1))
+        requests = int(_col(row, "requests", 10))
+        if empty:
+            loaded[hour_epoch] = {"empty": True, "requests": requests}
+            continue
+        raw_checksum = _col(row, "batch_checksum", 3)
+        raw_prob = _col(row, "min_sample_prob", 6)
+        raw_invalid = _col(row, "invalid_status", 7)
+        loaded[hour_epoch] = {
+            "empty": False,
+            "row_count": int(_col(row, "row_count", 2) or 0),
+            "batch_checksum": str(raw_checksum) if raw_checksum is not None else "0",
+            "earliest": _parse_utc_dt(_col(row, "earliest", 4)),
+            "hour_total": float(_col(row, "hour_total", 5) or 0.0),
+            "min_sample_prob": float(raw_prob) if raw_prob is not None else 1.0,
+            "invalid_status": int(raw_invalid) if raw_invalid is not None else None,
+            "captured": int(_col(row, "captured", 8) or 0),
+            "insight_mask": int(_col(row, "insight_mask", 9) or 0),
+            "requests": requests,
+        }
+    return loaded
+
+
+def store_insights_hour_history(
+    service_id: str,
+    del_gen: int,
+    table_name: str,
+    entries: Mapping[int, Mapping[str, Any]],
+) -> None:
+    """Best-effort upsert of finished hour-history entries; logs and returns on PG failure."""
+    if not entries or not is_postgres():
+        return
+    params: list[tuple[Any, ...]] = []
+    for hour_epoch, entry in sorted(entries.items()):
+        requests = int(entry["requests"])
+        empty = bool(entry.get("empty"))
+        if empty:
+            params.append(
+                (
+                    service_id,
+                    int(del_gen),
+                    table_name,
+                    int(hour_epoch),
+                    True,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    requests,
+                )
+            )
+            continue
+        raw_checksum = entry.get("batch_checksum")
+        raw_prob = entry.get("min_sample_prob")
+        raw_invalid = entry.get("invalid_status")
+        params.append(
+            (
+                service_id,
+                int(del_gen),
+                table_name,
+                int(hour_epoch),
+                False,
+                int(entry.get("row_count") or 0),
+                str(raw_checksum) if raw_checksum is not None else "0",
+                _parse_utc_dt(entry.get("earliest")),
+                float(entry.get("hour_total") or 0.0),
+                float(raw_prob) if raw_prob is not None else 1.0,
+                int(raw_invalid) if raw_invalid is not None else None,
+                int(entry.get("captured") or 0),
+                int(entry.get("insight_mask") or 0),
+                requests,
+            )
+        )
+    try:
+        with get_pg_pool().connection(timeout=_POOL_TIMEOUT_SECONDS) as conn:
+            with conn.transaction(), conn.cursor() as cur:
+                cur.executemany(_UPSERT_SQL, params)
+    except Exception as exc:
+        logger.warning(
+            "insights hour-history pg write failed service_id=%s del_gen=%s table=%s hours=%d err_type=%s err=%s",
+            service_id,
+            del_gen,
+            table_name,
+            len(params),
+            type(exc).__name__,
+            _short_err(exc),
+        )

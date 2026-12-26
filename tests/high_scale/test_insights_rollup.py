@@ -2480,3 +2480,281 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
     finally:
         hs_eval._INSIGHTS_HOUR_HISTORY_CACHE.clear()
         hs_eval._INSIGHTS_HOUR_COVERAGE_CACHE.clear()
+
+
+def test_insights_hour_history_pg_cache_roundtrip_guards_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    from contextlib import contextmanager
+
+    from backend.core.clickhouse import client as ch_client_mod
+    from backend.high_scale.capture import ALL_CAPTURED, insight_capture_mask
+    from backend.high_scale.insights import evaluator as hs_eval
+    from backend.high_scale.postgres_control import SCHEMA_DDL, insights_hour_cache
+    from backend.repositories.utils.response_cache import client_cache_token
+    from tests.high_scale._ch_test_helpers import ALL_FIELDS
+
+    assert "CREATE TABLE IF NOT EXISTS high_scale_insights_hour_history" in SCHEMA_DDL
+    assert "PRIMARY KEY (service_id, del_gen, table_name, hour_epoch)" in SCHEMA_DDL
+
+    class _FakePgCursor:
+        def __init__(self, store: dict[tuple[str, int, str, int], dict[str, Any]]) -> None:
+            self._store = store
+
+        def __enter__(self) -> _FakePgCursor:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def executemany(self, _sql: str, rows: list[tuple[Any, ...]]) -> None:
+            for (
+                sid,
+                dg,
+                tbl,
+                h_ep,
+                empty,
+                row_count,
+                batch_checksum,
+                earliest,
+                hour_total,
+                min_sample_prob,
+                invalid_status,
+                captured,
+                insight_mask,
+                requests,
+            ) in rows:
+                self._store[(sid, dg, tbl, h_ep)] = {
+                    "hour_epoch": h_ep,
+                    "empty": empty,
+                    "row_count": row_count,
+                    "batch_checksum": batch_checksum,
+                    "earliest": earliest,
+                    "hour_total": hour_total,
+                    "min_sample_prob": min_sample_prob,
+                    "invalid_status": invalid_status,
+                    "captured": captured,
+                    "insight_mask": insight_mask,
+                    "requests": requests,
+                }
+
+    class _FakePgResult:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[dict[str, Any]]:
+            return self._rows
+
+    class _FakePgConn:
+        def __init__(
+            self,
+            store: dict[tuple[str, int, str, int], dict[str, Any]],
+            *,
+            fail_reads: bool = False,
+            fail_writes: bool = False,
+        ) -> None:
+            self._store = store
+            self._fail_reads = fail_reads
+            self._fail_writes = fail_writes
+
+        @contextmanager
+        def transaction(self) -> Iterator[None]:
+            yield
+
+        def cursor(self) -> _FakePgCursor:
+            if self._fail_writes:
+
+                class _FailWriteCursor(_FakePgCursor):
+                    def executemany(self, _sql: str, _rows: list[tuple[Any, ...]]) -> None:
+                        raise RuntimeError("pg write blip")
+
+                return _FailWriteCursor(self._store)
+            return _FakePgCursor(self._store)
+
+        def execute(self, sql: str, params: tuple[Any, ...]) -> _FakePgResult:
+            if self._fail_reads:
+                raise RuntimeError("pg read blip")
+            assert "hour_epoch = ANY(%s)" in sql
+            sid, dg, tbl, hours = params
+            return _FakePgResult([self._store[(sid, dg, tbl, h)] for h in hours if (sid, dg, tbl, h) in self._store])
+
+    class _FakePgPool:
+        def __init__(self) -> None:
+            self.store: dict[tuple[str, int, str, int], dict[str, Any]] = {}
+            self.fail_reads = False
+            self.fail_writes = False
+            self.calls = 0
+
+        @contextmanager
+        def connection(self, *, timeout: float | None = None) -> Iterator[_FakePgConn]:
+            assert timeout is not None and timeout > 0
+            self.calls += 1
+            yield _FakePgConn(self.store, fail_reads=self.fail_reads, fail_writes=self.fail_writes)
+
+    pool = _FakePgPool()
+    monkeypatch.setenv("METADATA_DSN", "postgresql://fake/test")
+    monkeypatch.setattr(insights_hour_cache, "get_pg_pool", lambda: pool)
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: list(ALL_FIELDS))
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
+    hs_eval._INSIGHTS_HISTORY_CACHE.clear()
+    hs_eval._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+    hs_eval._INSIGHTS_COVERAGE_CACHE.clear()
+    hs_eval._INSIGHTS_HOUR_COVERAGE_CACHE.clear()
+
+    # Exact hour-aligned window/baseline starts with a 30m partial tail so cached completed hours prune cleanly.
+    now = datetime(2026, 12, 26, 12, 30, tzinfo=UTC)
+    h1 = int(datetime(2026, 12, 26, 9, 0, tzinfo=UTC).timestamp())
+    h2 = int(datetime(2026, 12, 26, 10, 0, tzinfo=UTC).timestamp())
+    h3 = int(datetime(2026, 12, 26, 11, 0, tzinfo=UTC).timestamp())
+    big_cs = "18446744073709551615"
+    state: dict[str, Any] = {
+        "req_counts": {h1: 10, h2: 0, h3: 5},
+        "req_fail": False,
+        "history_sqls": [],
+    }
+
+    class _FakeCH:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            del params
+            if "/* insight:hour_requests */" in sql:
+                if state["req_fail"]:
+                    raise RuntimeError("totals down")
+                return [{"hour": h, "requests": cnt} for h, cnt in state["req_counts"].items() if cnt]
+            if "/* insight:history */" in sql:
+                state["history_sqls"].append(sql)
+                if "toDateTime(" not in sql:
+                    populated = [h1, h3]
+                elif "{baseline_start:DateTime64(3)}" in sql:
+                    populated = [h1]
+                else:
+                    populated = []
+                return [
+                    {
+                        "earliest": datetime.fromtimestamp(h1, UTC) if populated else now - timedelta(minutes=10),
+                        "window_total": float(sum(state["req_counts"][h] for h in populated if h >= h2)),
+                        "min_sample_prob": 1.0,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "captured": ALL_CAPTURED,
+                        "window_captured": ALL_CAPTURED,
+                        "insight_mask": insight_capture_mask(ALL_FIELDS),
+                        "window_mask": insight_capture_mask(ALL_FIELDS),
+                        "hours": populated,
+                        "hour_rows": [state["req_counts"][h] for h in populated],
+                        "hour_checksums": [big_cs if h == h1 else "42" for h in populated],
+                        "hour_earliest": [datetime.fromtimestamp(h, UTC).isoformat() for h in populated],
+                        "hour_totals": [float(state["req_counts"][h]) for h in populated],
+                        "hour_min_probs": [1.0 for _ in populated],
+                        "hour_invalid_status": [0 for _ in populated],
+                        "hour_captured": [ALL_CAPTURED for _ in populated],
+                        "hour_masks": [insight_capture_mask(ALL_FIELDS) for _ in populated],
+                    }
+                ]
+            return []
+
+    sid = "svc-pg-hour-cache"
+    client = _FakeCH()
+    tok = client_cache_token(client)
+    svc = SimpleNamespace(service_id=sid, client=client)
+    del_gen = ch_client_mod.batch_delete_generation()
+
+    # 1. Cold run writes through to PG (populated + empty hours, preserving UInt64 checksum).
+    hs_eval._evaluate(svc, 2.5, 1.0, None, now.isoformat(), False, "", {}, frozenset(ALL_FIELDS))  # type: ignore[arg-type]
+    assert pool.store[(sid, del_gen, "request_facts", h1)]["batch_checksum"] == big_cs
+    assert pool.store[(sid, del_gen, "request_facts", h1)]["earliest"] == datetime.fromtimestamp(h1, UTC)
+    assert pool.store[(sid, del_gen, "request_facts", h2)]["empty"] is True
+    assert pool.store[(sid, del_gen, "request_facts", h2)]["requests"] == 0
+    assert pool.store[(sid, del_gen, "request_facts", h3)]["requests"] == 5
+
+    # 2. Clear in-memory caches (simulates pod restart); PG read-through skips raw scan for matched hours.
+    hs_eval._INSIGHTS_HISTORY_CACHE.clear()
+    hs_eval._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+    calls_before = pool.calls
+    hs_eval._evaluate(svc, 2.5, 1.0, None, now.isoformat(), False, "", {}, frozenset(ALL_FIELDS))  # type: ignore[arg-type]
+    assert pool.calls == calls_before + 1
+    assert hs_eval._INSIGHTS_HOUR_HISTORY_CACHE[(sid, tok, del_gen, h1)]["batch_checksum"] == big_cs
+    assert hs_eval._INSIGHTS_HOUR_HISTORY_CACHE[(sid, tok, del_gen, h2)] == {"empty": True, "requests": 0}
+    assert f"event_timestamp >= toDateTime({h3 + 3600}, 'UTC')" in state["history_sqls"][-1]
+    assert "{baseline_start:DateTime64(3)}" not in state["history_sqls"][-1]
+
+    # 3. requests mismatch in PG forces raw re-scan for that hour and overwrites PG via upsert.
+    pool.store[(sid, del_gen, "request_facts", h1)]["requests"] = 999
+    hs_eval._INSIGHTS_HISTORY_CACHE.clear()
+    hs_eval._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+    hs_eval._evaluate(svc, 2.5, 1.0, None, now.isoformat(), False, "", {}, frozenset(ALL_FIELDS))  # type: ignore[arg-type]
+    mismatch_sql = state["history_sqls"][-1]
+    assert "{baseline_start:DateTime64(3)}" in mismatch_sql
+    assert f"event_timestamp < toDateTime({h1 + 3600}, 'UTC')" in mismatch_sql
+    assert f"event_timestamp >= toDateTime({h3 + 3600}, 'UTC')" in mismatch_sql
+    assert pool.store[(sid, del_gen, "request_facts", h1)]["requests"] == 10
+
+    # 4. hour_requests is None never trusts PG entries.
+    state["req_fail"] = True
+    hs_eval._INSIGHTS_HISTORY_CACHE.clear()
+    hs_eval._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+    calls_before = pool.calls
+    hs_eval._evaluate(svc, 2.5, 1.0, None, now.isoformat(), False, "", {}, frozenset(ALL_FIELDS))  # type: ignore[arg-type]
+    assert pool.calls == calls_before
+    state["req_fail"] = False
+
+    # 5. bypass_history_cache=True ignores PG reads and only writes fresh results back.
+    hs_eval._INSIGHTS_HISTORY_CACHE.clear()
+    hs_eval._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+    calls_before = pool.calls
+    hs_eval._evaluate(
+        svc,  # type: ignore[arg-type]
+        2.5,
+        1.0,
+        None,
+        now.isoformat(),
+        False,
+        "",
+        {},
+        frozenset(ALL_FIELDS),
+        bypass_history_cache=True,
+    )
+    assert pool.calls == calls_before + 1
+
+    # 6. del_gen and table_name isolation.
+    assert insights_hour_cache.load_insights_hour_history(sid, del_gen + 1, "request_facts", [h1]) == {}
+    assert insights_hour_cache.load_insights_hour_history(sid, del_gen, "request_facts_v2", [h1]) == {}
+    assert h1 in insights_hour_cache.load_insights_hour_history(sid, del_gen, "request_facts", [h1])
+
+    # 7. PG read/write blips log warnings and never break evaluation.
+    pool.fail_reads = True
+    hs_eval._INSIGHTS_HISTORY_CACHE.clear()
+    hs_eval._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+    with caplog.at_level(logging.WARNING):
+        hs_eval._evaluate(svc, 2.5, 1.0, None, now.isoformat(), False, "", {}, frozenset(ALL_FIELDS))  # type: ignore[arg-type]
+    assert "pg read failed" in caplog.text
+    pool.fail_reads = False
+
+    caplog.clear()
+    pool.fail_writes = True
+    hs_eval._INSIGHTS_HISTORY_CACHE.clear()
+    hs_eval._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+    with caplog.at_level(logging.WARNING):
+        hs_eval._evaluate(
+            svc,  # type: ignore[arg-type]
+            2.5,
+            1.0,
+            None,
+            now.isoformat(),
+            False,
+            "",
+            {},
+            frozenset(ALL_FIELDS),
+            bypass_history_cache=True,
+        )
+    assert "pg write failed" in caplog.text
+    pool.fail_writes = False
+
+    # 8. METADATA_DSN unset skips PG completely.
+    monkeypatch.delenv("METADATA_DSN", raising=False)
+    calls_before = pool.calls
+    assert insights_hour_cache.load_insights_hour_history(sid, del_gen, "request_facts", [h1]) == {}
+    insights_hour_cache.store_insights_hour_history(sid, del_gen, "request_facts", {h1: {"empty": True, "requests": 0}})
+    assert pool.calls == calls_before

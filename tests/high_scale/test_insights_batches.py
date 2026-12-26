@@ -4299,10 +4299,11 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
             assert "url_is_probe = 1" in ls_p2
         assert sql_queries._PROBE_PREWHERE in ls_p2.split(" WHERE (", 1)[1]
 
-    # 2. low_and_slow evaluator short-circuit + fallback when >2000 candidates.
+    # 2. low_and_slow v2 two-phase short-circuit + fallback when >2000 candidates; v1 skips Phase 1.
     monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
     monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ALL_FIELDS)
-    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    monkeypatch.setattr(evaluator, "_has_url_is_probe", lambda _client, table: table == "request_facts_v2")
 
     class _R56Client(_BatchFakeClient):
         def __init__(self, ls_cands: list[dict[str, Any]], lat_rows: list[dict[str, Any]] | None = None) -> None:
@@ -4348,7 +4349,26 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         frozenset(ALL_FIELDS),
         bypass_history_cache=True,
     )
-    assert "client_ip IN JSONExtract(" not in ov_ls_client.queries()["low_and_slow"][0]
+    assert "client_ip IN arrayFilter(" not in ov_ls_client.queries()["low_and_slow"][0]
+    assert "IN JSONExtract(" not in ov_ls_client.queries()["low_and_slow"][0]
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
+    v1_ls_client = _R56Client([{"ip": "198.51.100.1"}])
+    evaluator._evaluate(
+        SimpleNamespace(service_id="svc-r56-v1", client=v1_ls_client),  # type: ignore[arg-type]
+        24.0,
+        168.0,
+        None,
+        now.isoformat(),
+        False,
+        "",
+        {},
+        frozenset(ALL_FIELDS),
+        bypass_history_cache=True,
+    )
+    v1_q = v1_ls_client.queries()
+    assert "low_and_slow_candidates" not in v1_q
+    assert f" WHERE ({sql_queries._PROBE_PREWHERE})" in v1_q["low_and_slow"][0]
 
     # 3. latency_dim pure-LC guard precedes elapsed; win_cities omits elapsed; ottfb follow-up only when regressed.
     for flag, lc_guard, el_guard in (
