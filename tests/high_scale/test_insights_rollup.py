@@ -1797,23 +1797,19 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
     assert f"FROM {ROLLUP_TABLE} WHERE " in coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_TABLE)
     scoped_sql = coverage_sql_for_spans([(1000, 4600), (8200, 11800)], table=ROLLUP_TABLE, scoped_effective=True)
     assert "WITH latest_markers AS (" in scoped_sql
-    assert scoped_sql.count("latest_markers") == 2
-    assert "NOT IN" not in scoped_sql
-    assert "INNER JOIN" not in scoped_sql
-    assert "LEFT JOIN latest_markers AS m" in scoped_sql
+    assert scoped_sql.count("latest_markers") == 3
+    assert "LEFT JOIN" not in scoped_sql
+    assert "has_marker" not in scoped_sql
+    assert "NOT IN (" in scoped_sql
+    assert "INNER JOIN latest_markers AS m" in scoped_sql
     assert "FROM request_insight_hourly_v2_repair_marker FINAL" not in scoped_sql
     assert (
-        "SELECT service_id, bucket_start, batch_id, max(repair_generation) AS repair_generation, "
-        "toUInt8(1) AS has_marker "
+        "SELECT service_id, bucket_start, batch_id, max(repair_generation) AS repair_generation "
         "FROM request_insight_hourly_v2_repair_marker PREWHERE service_id={service_id:String}" in scoped_sql
     )
     assert "GROUP BY service_id, bucket_start, batch_id" in scoped_sql
     assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere}" in scoped_sql
     assert f"FROM request_insight_hourly_v2_repair FINAL {expected_pk_prewhere}" in scoped_sql
-    assert (
-        "WHERE (u.is_repair = 0 AND ifNull(m.has_marker, 0) = 0) "
-        "OR (u.is_repair = 1 AND m.has_marker = 1 AND u.repair_generation = m.repair_generation)" in scoped_sql
-    )
     assert scoped_sql.count("toDateTime(1000, 'UTC')") == 3
     with pytest.raises(ValueError, match="Unsupported rollup coverage table"):
         coverage_sql_for_spans([(1000, 4600)], table="request_facts")
@@ -1896,8 +1892,9 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
         cov_sql_seen = next(q for q, _ in calls if "/* insight:rollup_coverage */" in q)
         if mode == "has_marker":
             assert "WITH latest_markers AS (" in cov_sql_seen
-            assert cov_sql_seen.count("latest_markers") == 2
-            assert "LEFT JOIN latest_markers AS m" in cov_sql_seen
+            assert cov_sql_seen.count("latest_markers") == 3
+            assert "LEFT JOIN" not in cov_sql_seen
+            assert "INNER JOIN latest_markers AS m" in cov_sql_seen
             assert f"FROM request_insight_hourly_v2_repair FINAL {expected_pk_prewhere}" in cov_sql_seen
             assert "FROM request_insight_hourly_v2_repair_marker FINAL" not in cov_sql_seen
             assert "max(repair_generation) AS repair_generation" in cov_sql_seen
@@ -2121,8 +2118,9 @@ repaired_calls = _eval_with_chdb(
 )
 repaired_cov_sql = next(q for q, _ in repaired_calls if "/* insight:rollup_coverage */" in q)
 assert "WITH latest_markers AS (" in repaired_cov_sql
-assert repaired_cov_sql.count("latest_markers") == 2
-assert "LEFT JOIN latest_markers AS m" in repaired_cov_sql
+assert repaired_cov_sql.count("latest_markers") == 3
+assert "LEFT JOIN" not in repaired_cov_sql
+assert "INNER JOIN latest_markers AS m" in repaired_cov_sql
 assert "FROM request_insight_hourly_v2_repair FINAL PREWHERE service_id={service_id:String} AND shape IN (" in repaired_cov_sql
 assert "FROM request_insight_hourly_v2_repair_marker FINAL" not in repaired_cov_sql
 assert "max(repair_generation) AS repair_generation" in repaired_cov_sql
