@@ -10,6 +10,9 @@ import pytest
 
 from scripts import check_security_invariants as gate
 
+# Keep subprocess `pytest --collect-only` calls serialized on one xdist worker so parallel workers do not starve CPU.
+pytestmark = pytest.mark.xdist_group("security_invariants_gate")
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = REPO_ROOT / "scripts" / "security_invariants.json"
 SCRIPT_PATH = REPO_ROOT / "scripts" / "check_security_invariants.py"
@@ -17,6 +20,21 @@ SCRIPT_PATH = REPO_ROOT / "scripts" / "check_security_invariants.py"
 
 def _load_real_manifest() -> dict:
     return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+
+
+def _minimal_manifest(*, family: str, section: str, node_id: str) -> dict:
+    real = _load_real_manifest()["invariants"]
+    invariants: dict[str, dict] = {}
+    for name, entry in real.items():
+        if name == family:
+            invariants[name] = {section: [node_id]}
+        elif entry.get("rust"):
+            invariants[name] = {"rust": [entry["rust"][0]]}
+        else:
+            # Keep non-mutated families valid via a tiny single-file pytest entry only if no rust entry exists.
+            first_key = "pytest" if entry.get("pytest") else "e2e_security"
+            invariants[name] = {first_key: [entry[first_key][0]]}
+    return {"version": 1, "invariants": invariants}
 
 
 def _write_manifest(tmp_path: Path, data: dict) -> Path:
@@ -34,6 +52,7 @@ def _run_cli(manifest_path: Path, root: Path = REPO_ROOT) -> subprocess.Complete
     )
 
 
+@pytest.mark.timeout(120)
 def test_real_security_invariants_manifest_passes() -> None:
     res = _run_cli(MANIFEST_PATH)
     assert res.returncode == 0, res.stderr
@@ -42,9 +61,9 @@ def test_real_security_invariants_manifest_passes() -> None:
 
 
 def test_gate_fails_closed_on_missing_or_substring_pytest_node_id(tmp_path: Path) -> None:
-    data = _load_real_manifest()
     # Replace an exact node ID with a prefix that would falsely match under substring checks.
     bad_id = "tests/core/test_vcl_traceparent_pii.py::test_pii_scrub"
+    data = _load_real_manifest()
     data["invariants"]["url_scrub_redaction"]["pytest"] = [bad_id]
     manifest = _write_manifest(tmp_path, data)
 
@@ -63,18 +82,23 @@ def test_gate_fails_closed_on_missing_or_substring_pytest_node_id(tmp_path: Path
     )
     assert any(bad_id in err for err in errors), errors
 
-    res = _run_cli(manifest)
+    minimal_manifest = _write_manifest(
+        tmp_path,
+        _minimal_manifest(family="url_scrub_redaction", section="pytest", node_id=bad_id),
+    )
+    res = _run_cli(minimal_manifest)
     assert res.returncode == 1
     assert bad_id in res.stderr
 
 
 def test_gate_fails_closed_on_missing_e2e_security_node_id(tmp_path: Path) -> None:
-    data = _load_real_manifest()
     bad_id = "tests/e2e_security/test_tier1_authorized_contracts.py::test_f1_mtls_renamed"
-    data["invariants"]["mtls_admin_gateway"]["e2e_security"].append(bad_id)
-    manifest = _write_manifest(tmp_path, data)
+    minimal_manifest = _write_manifest(
+        tmp_path,
+        _minimal_manifest(family="mtls_admin_gateway", section="e2e_security", node_id=bad_id),
+    )
 
-    res = _run_cli(manifest)
+    res = _run_cli(minimal_manifest)
     assert res.returncode == 1
     assert bad_id in res.stderr
 
