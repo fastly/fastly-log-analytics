@@ -1233,6 +1233,22 @@ describe("networkFromRollup", () => {
         source([win], { [win.key]: makeOriginBuf(3) }),
       ),
     ).toBeNull();
+
+    // ins_source is the intersection of live rows, so !source_coverage:complete_v1 without prid
+    // cannot prove zero prid rows when series5/origin reports shield-leg requests.
+    const mixedCoverageBuf = await editSummaryRows(makeOriginBuf(3), (rows) => [
+      ...rows,
+      { bundle: "dim_totals", bucket: t, field: "!source_coverage:complete_v1", value: "ins_source", requests: BigInt(0), truncated: false },
+      { bundle: "dim_totals", bucket: t, field: "!capture:bounded_v1", value: "ins_source", requests: BigInt(0), truncated: false },
+      { bundle: "dim_totals", bucket: t, field: "edge", value: "ins_source", requests: BigInt(0), truncated: false },
+    ]);
+    expect(
+      await networkFromRollup(
+        "/api/network-health",
+        { start_time: win.start, end_time: win.end, sections: ["shielding_analysis"] },
+        source([win], { [win.key]: mixedCoverageBuf }),
+      ),
+    ).toBeNull();
   });
 
   it("replans only the legacy hour missing series5/metro_city or transport in a mixed 2-hour bundle", async () => {
@@ -2629,5 +2645,90 @@ describe("filtered_net status-filtered network rollups", () => {
     expect(result).toBeNull();
     expect(src.log.files).toEqual([w0.key]);
     expect(fetchRange).not.toHaveBeenCalled();
+  });
+
+  it("emits one redacted console.warn listing missing filtered_net keys on acceptPart rejection", async () => {
+    const w0 = WINDOWS[0];
+    const w1 = WINDOWS[1];
+    const droppedBuf = await editSummaryRows(
+      buildFilteredNetSummary({
+        startMs: Date.parse(w0.start),
+        includeFilteredNet: false,
+        includeFilteredNetSeries: false,
+      }),
+      (rows) => [
+        ...rows,
+        {
+          bundle: "dim_totals",
+          bucket: new Date(w0.start),
+          field: "!sampling:unsampled_v2",
+          value: "ins_source",
+          requests: BigInt(0),
+          truncated: false,
+        },
+      ],
+    );
+    const droppedBuf1 = await editSummaryRows(
+      buildFilteredNetSummary({
+        startMs: Date.parse(w1.start),
+        includeFilteredNet: false,
+        includeFilteredNetSeries: false,
+      }),
+      (rows) => [
+        ...rows,
+        {
+          bundle: "dim_totals",
+          bucket: new Date(w1.start),
+          field: "!sampling:unsampled_v2",
+          value: "ins_source",
+          requests: BigInt(0),
+          truncated: false,
+        },
+      ],
+    );
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const src = {
+        ...fixtureSource(
+          [fixturePage(RAW.slice(0, 2))],
+          { [w0.key]: droppedBuf, [w1.key]: droppedBuf1 },
+          { json: [], files: [] },
+          [fixturePage([w0, w1])],
+        ),
+        cacheScope: "filtered-net-warn-missing-keys",
+      };
+      const result = await networkFromRollup(
+        "/api/network/bundle",
+        {
+          start_time: w0.start,
+          end_time: w1.end,
+          bucket_seconds: 900,
+          top_n: 30,
+          sections: ["summary", "pop_health", "transport"],
+          filters: status200,
+        },
+        src,
+      );
+      expect(result).toBeNull();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const message = String(warnSpy.mock.calls[0][0]);
+      expect(message).toContain("fla: filtered_net rejected part path=/api/network/bundle missing=");
+      for (const key of [
+        "filtered_net/status:country",
+        "filtered_net/status:asn",
+        "filtered_net_series/status:overall",
+        "filtered_net_series/status:asn",
+        "filtered_net/status:pop",
+        "filtered_net/status:t_overall",
+        "filtered_net/status:t_proto",
+      ]) {
+        expect(message).toContain(key);
+      }
+      expect(message).not.toContain(w0.key);
+      expect(message).not.toContain(w1.key);
+      expect(message).not.toContain("200");
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });

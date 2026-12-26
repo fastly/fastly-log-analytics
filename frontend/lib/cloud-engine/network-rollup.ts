@@ -1278,6 +1278,7 @@ export async function networkFromRollup(
     return standaloneShielding(params, source, fromMs, toMs, effectiveSpec ?? undefined, signal, options?.rollupManifest);
   }
   const requiredFilteredKeys = statusFilter !== null ? requiredFilteredNetKeys(path, params) : [];
+  let warnedFilteredReject = false;
   let [result] = await Promise.all([
     queryRollup(source, {
       fromMs,
@@ -1288,10 +1289,25 @@ export async function networkFromRollup(
       ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
       ...(statusFilter !== null
         ? {
-            acceptPart: (part: RollupResult["rollup"]) =>
-              Boolean(part.present?.size) &&
-              (!part.loaded || (part.loaded.has("filtered_net") && part.loaded.has("filtered_net_series"))) &&
-              requiredFilteredKeys.every((key) => part.present?.has(key) === true),
+            acceptPart: (part: RollupResult["rollup"]) => {
+              const missing: string[] = [];
+              if (!part.present?.size) missing.push("present");
+              if (part.loaded) {
+                if (!part.loaded.has("filtered_net")) missing.push("loaded:filtered_net");
+                if (!part.loaded.has("filtered_net_series")) missing.push("loaded:filtered_net_series");
+              }
+              if (part.present?.size) {
+                for (const key of requiredFilteredKeys) {
+                  if (part.present.has(key) !== true && !missing.includes(key)) missing.push(key);
+                }
+              }
+              if (missing.length === 0) return true;
+              if (!warnedFilteredReject) {
+                warnedFilteredReject = true;
+                console.warn(`fla: filtered_net rejected part path=${path} missing=${missing.join(",")}`);
+              }
+              return false;
+            },
             acceptPartId: `filtered-net:${requiredFilteredKeys.join(",")}`,
             rejectWithoutReplan: true,
           }
