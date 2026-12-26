@@ -2274,6 +2274,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/logs/live": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Unflushed operational log rows for multiple kinds */
+        get: operations["get__api_logs_live"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/logs/{kind}/live": {
         parameters: {
             query?: never;
@@ -6426,6 +6443,47 @@ export interface operations {
                         more_pending: boolean;
                         datasets: unknown;
                         backend_calls: number;
+                    };
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get__api_logs_live: {
+        parameters: {
+            query: {
+                kinds: string;
+                since?: number;
+                limit?: number;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Newest-first page of live rows grouped by kind */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        rows_by_kind: {
+                            [key: string]: {
+                                [key: string]: unknown;
+                            }[];
+                        };
+                        next_cursor: string | null;
                     };
                 };
             };

@@ -500,6 +500,7 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "mtp_hist_all",
         "gap_bucket",
         "has_ip",
+        "ja4",
         "b_min_ms",
         "b_max_ms",
         "b_reqs",
