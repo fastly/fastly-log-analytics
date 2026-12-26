@@ -1,6 +1,7 @@
 import { sqlEscape } from "@/lib/sqlBuilder";
 import { arrowValueToJs, getDuckDBEngine, type DuckDBColumnType, type DuckDBReadContext } from "./dashboard/duckdb";
 import { compileFiltersToSql } from "./dashboard/duckdb";
+import { QueryConsolidator } from "./dashboard/consolidator";
 import { TDigest } from "./dashboard/tdigest";
 import { cacheNoOriginSql, cacheOutcomeInSql } from "./cache-state";
 import { extractFilterFieldNames, filtersPayloadToPredicates } from "./query-params";
@@ -929,29 +930,273 @@ export async function queryOriginAggregates(
   const coverage = rangeSources(ORIGIN_SOURCES);
   await observeOriginSources(coverage, executor, actualCols, table, where, signal);
 
-  if (want("summary") && coverage.has("ottfb")) {
-    const sql = buildOriginSummarySql(table, where, actualCols);
-    const rows = await executor.query(sql, signal);
-    out.summary = shapeOriginSummaryRow(rows[0]);
-  }
-
+  const wantSummary = want("summary") && coverage.has("ottfb");
   const tsMetric = body.timeseries_metric ?? "ttfb";
   const tsSplit = body.split_by_leg ?? false;
-  if (
+  const tsLatExpr =
+    tsMetric === "ttlb"
+      ? actualCols.has("ottlb")
+        ? '"ottlb"'
+        : null
+      : originLatencyUsExpr(actualCols, null);
+  const wantTimeseries =
     want("timeseries")
     && coverage.has("ottfb")
     && (tsMetric !== "ttlb" || coverage.has("ottlb"))
     && (!tsSplit || coverage.has("edge"))
-  ) {
-    const sql = buildOriginTimeseriesSql(table, where, actualCols, {
-      metric: tsMetric,
-      percentile: body.timeseries_percentile ?? "p95",
-      bucketMinutes: body.bucket_minutes ?? 5,
-      splitByLeg: tsSplit,
+    && tsLatExpr !== null;
+  const wantStatus = want("status_codes") && coverage.has("ost") && actualCols.has("ost");
+  const latVal = originLatencyUsExpr(actualCols, null);
+  const wantPath = want("path_breakdown") && coverage.has("ottfb") && coverage.has("edge") && actualCols.has("edge") && latVal !== null;
+  const popActiveFieldsPromise = want("pop_latency")
+    ? cloudActiveLogFieldIds(body.service_id, signal ?? new AbortController().signal)
+    : null;
+  const wantPop = want("pop_latency") && coverage.has("ottfb") && coverage.has("pop") && actualCols.has("pop") && latVal !== null;
+
+  const coreCount = [wantSummary, wantTimeseries, wantStatus, wantPath, wantPop].filter(Boolean).length;
+  if (coreCount >= 2 && latVal !== null) {
+    const baseExprs: string[] = [`${latVal} AS __lat`];
+    const hasCache = actualCols.has("cache");
+    const hasCacheStatus = actualCols.has("cache_status");
+    const hasOttlb = actualCols.has("ottlb");
+    const hasElapsed = actualCols.has("elapsed");
+    const hasOst = actualCols.has("ost");
+    const hasObytes = actualCols.has("obytes");
+    if (hasCache) baseExprs.push('"cache" AS __cache');
+    else if (hasCacheStatus) baseExprs.push('"cache_status" AS __cache_status');
+    if (hasOttlb) baseExprs.push('"ottlb" AS __ottlb');
+    if (hasElapsed) baseExprs.push('"elapsed" AS __elapsed');
+    if (hasOst) baseExprs.push('"ost" AS __ost');
+    if (hasObytes) baseExprs.push('"obytes" AS __obytes');
+
+    const bucketMinutes = Math.max(1, Math.trunc(body.bucket_minutes ?? 5));
+    const tsPercentile = body.timeseries_percentile ?? "p95";
+    const tsAggExpr =
+      tsPercentile === "p50"
+        ? "MEDIAN(__ts_lat) FILTER (WHERE __ts_lat IS NOT NULL)"
+        : `QUANTILE_CONT(__ts_lat, ${tsPercentile === "p99" ? 0.99 : 0.95}) FILTER (WHERE __ts_lat IS NOT NULL)`;
+    const tsEdge = Boolean(tsSplit && actualCols.has("edge"));
+    if (wantTimeseries && tsLatExpr !== null) {
+      baseExprs.push(
+        `time_bucket(INTERVAL '${bucketMinutes} minutes', EPOCH_MS(CAST("ts_ms" AS BIGINT))) AS __ts_bucket`,
+        `${tsLatExpr} AS __ts_lat`,
+      );
+    }
+    if (wantStatus) {
+      baseExprs.push(`CASE WHEN "ost" BETWEEN 100 AND 599 THEN "ost" ELSE -1 END AS __ost_bucket`);
+    }
+    if (wantPath || (wantTimeseries && tsEdge)) {
+      baseExprs.push('"edge" AS __edge');
+    }
+    if (wantPop) {
+      baseExprs.push('"pop" AS __pop');
+    }
+
+    const consolidator = new QueryConsolidator({
+      query: (sql, _params, sig) => executor.query(sql, sig),
     });
-    if (sql) {
+    if (wantSummary) {
+      consolidator.add({
+        key: "summary",
+        dimensions: [],
+        metrics: {
+          requests: "COUNT(*) FILTER (WHERE __lat IS NOT NULL)",
+          total_misses: hasCache
+            ? `COUNT(*) FILTER (WHERE __lat IS NOT NULL AND ${cacheOutcomeInSql("__cache", ["miss"])})`
+            : "0",
+          total_passes: hasCache
+            ? `COUNT(*) FILTER (WHERE __lat IS NOT NULL AND ${cacheOutcomeInSql("__cache", ["pass"])})`
+            : "0",
+          ottfb_p50_ms: "QUANTILE_CONT(__lat, [0.5, 0.75, 0.95, 0.99]) FILTER (WHERE __lat IS NOT NULL)[1] / 1000.0",
+          ottfb_p75_ms: "QUANTILE_CONT(__lat, [0.5, 0.75, 0.95, 0.99]) FILTER (WHERE __lat IS NOT NULL)[2] / 1000.0",
+          ottfb_p95_ms: "QUANTILE_CONT(__lat, [0.5, 0.75, 0.95, 0.99]) FILTER (WHERE __lat IS NOT NULL)[3] / 1000.0",
+          ottfb_p99_ms: "QUANTILE_CONT(__lat, [0.5, 0.75, 0.95, 0.99]) FILTER (WHERE __lat IS NOT NULL)[4] / 1000.0",
+          ottlb_p50_ms: hasOttlb
+            ? "QUANTILE_CONT(__ottlb, [0.5, 0.95]) FILTER (WHERE __lat IS NOT NULL)[1] / 1000.0"
+            : "NULL",
+          ottlb_p95_ms: hasOttlb
+            ? "QUANTILE_CONT(__ottlb, [0.5, 0.95]) FILTER (WHERE __lat IS NOT NULL)[2] / 1000.0"
+            : "NULL",
+          cdn_overhead_p50_ms: hasElapsed && hasOttlb
+            ? "MEDIAN(__elapsed - __ottlb) FILTER (WHERE __lat IS NOT NULL) / 1000.0"
+            : "NULL",
+          origin_error_rate: hasOst
+            ? "COUNT(*) FILTER (WHERE __lat IS NOT NULL AND __ost >= 500 AND __ost < 600) * 1.0 / NULLIF(COUNT(*) FILTER (WHERE __lat IS NOT NULL AND __ost IS NOT NULL), 0)"
+            : "NULL",
+          obytes_p50: hasObytes ? "MEDIAN(__obytes) FILTER (WHERE __lat IS NOT NULL)" : "NULL",
+        },
+      });
+    }
+    if (wantTimeseries) {
+      const tsCacheCol = hasCache ? "__cache" : hasCacheStatus ? "__cache_status" : null;
+      consolidator.add({
+        key: "timeseries",
+        dimensions: tsEdge ? ["__ts_bucket", "__edge"] : ["__ts_bucket"],
+        metrics: {
+          ts_requests: "COUNT(*) FILTER (WHERE __ts_lat IS NOT NULL)",
+          miss_count: tsCacheCol
+            ? `COUNT(*) FILTER (WHERE __ts_lat IS NOT NULL AND ${cacheOutcomeInSql(tsCacheCol, ["miss"])})`
+            : "0",
+          value: `${tsAggExpr} / 1000.0`,
+        },
+        having: "ts_requests > 0",
+        orderBy: "__ts_bucket ASC",
+      });
+    }
+    if (wantStatus) {
+      consolidator.add({
+        key: "status_codes",
+        dimensions: ["__ost_bucket"],
+        metrics: {
+          count: "COUNT(*) FILTER (WHERE __ost IS NOT NULL)",
+        },
+        having: "__ost_bucket IS NOT NULL",
+        orderBy: "count DESC",
+      });
+    }
+    if (wantPath) {
+      consolidator.add({
+        key: "path_breakdown",
+        dimensions: ["__edge"],
+        metrics: {
+          requests: "COUNT(*) FILTER (WHERE __lat IS NOT NULL)",
+          p50_ms: "QUANTILE_CONT(__lat, [0.5, 0.95]) FILTER (WHERE __lat IS NOT NULL)[1] / 1000.0",
+          p95_ms: "QUANTILE_CONT(__lat, [0.5, 0.95]) FILTER (WHERE __lat IS NOT NULL)[2] / 1000.0",
+        },
+        having: "requests > 0",
+      });
+    }
+    if (wantPop) {
+      const safePopLimit = Math.max(1, Math.min(100, Math.trunc(body.pop_latency_limit ?? 30)));
+      consolidator.add({
+        key: "pop_latency",
+        dimensions: ["__pop"],
+        metrics: {
+          requests: "COUNT(*) FILTER (WHERE __lat IS NOT NULL)",
+          p50_ms: "QUANTILE_CONT(__lat, [0.5, 0.95]) FILTER (WHERE __lat IS NOT NULL)[1] / 1000.0",
+          p95_ms: "QUANTILE_CONT(__lat, [0.5, 0.95]) FILTER (WHERE __lat IS NOT NULL)[2] / 1000.0",
+        },
+        having: "requests > 0 AND __pop IS NOT NULL AND __pop != ''",
+        orderBy: "p95_ms DESC",
+        limit: safePopLimit,
+      });
+    }
+
+    const fromWhere = `FROM (SELECT ${baseExprs.join(", ")} FROM ${table} WHERE ${where}) AS __origin_base`;
+    const [grouped, activeFields] = await Promise.all([
+      consolidator.execute(fromWhere, [], signal),
+      popActiveFieldsPromise ?? Promise.resolve(null),
+    ]);
+    if (wantSummary) {
+      out.summary = shapeOriginSummaryRow(grouped.summary?.[0] as OriginSqlRow | undefined);
+    }
+    if (wantTimeseries) {
+      const tsRows = (grouped.timeseries ?? []).map((r) => ({
+        ts: r.__ts_bucket,
+        miss_count: r.miss_count,
+        value: r.value,
+        ...(tsEdge ? { edge: r.__edge } : {}),
+      })) as OriginSqlRow[];
+      out.timeseries = shapeOriginTimeseriesRows(tsRows, tsEdge);
+    }
+    if (wantStatus) {
+      const stRows = (grouped.status_codes ?? []).map((r) => ({
+        status: r.__ost_bucket,
+        count: r.count,
+      })) as OriginSqlRow[];
+      out.status_codes = shapeOriginStatusCodesRows(stRows);
+    }
+    if (wantPath) {
+      const pathRows = (grouped.path_breakdown ?? []).map((r) => ({
+        edge: r.__edge,
+        requests: r.requests,
+        p50_ms: r.p50_ms,
+        p95_ms: r.p95_ms,
+      })) as OriginSqlRow[];
+      out.path_breakdown = shapeOriginPathBreakdownRows(pathRows);
+    }
+    if (want("pop_latency")) {
+      const requiresGroupC = activeFields ? !activeFields.has("edge") : false;
+      if (wantPop) {
+        const popRows = (grouped.pop_latency ?? []).map((r) => ({
+          pop: r.__pop,
+          requests: r.requests,
+          p50_ms: r.p50_ms,
+          p95_ms: r.p95_ms,
+        })) as OriginSqlRow[];
+        out.pop_latency = shapeOriginPopLatencyRows(popRows, { requiresGroupC });
+      } else {
+        out.pop_latency = {
+          has_data: false,
+          requires_group_c: requiresGroupC,
+          median_p95_ms: 0,
+          rows: [],
+        };
+      }
+    }
+  } else {
+    if (wantSummary) {
+      const sql = buildOriginSummarySql(table, where, actualCols);
       const rows = await executor.query(sql, signal);
-      out.timeseries = shapeOriginTimeseriesRows(rows, tsSplit);
+      out.summary = shapeOriginSummaryRow(rows[0]);
+    }
+
+    if (wantTimeseries) {
+      const sql = buildOriginTimeseriesSql(table, where, actualCols, {
+        metric: tsMetric,
+        percentile: body.timeseries_percentile ?? "p95",
+        bucketMinutes: body.bucket_minutes ?? 5,
+        splitByLeg: tsSplit,
+      });
+      if (sql) {
+        const rows = await executor.query(sql, signal);
+        out.timeseries = shapeOriginTimeseriesRows(rows, tsSplit);
+      }
+    }
+
+    if (wantStatus) {
+      const sql = buildOriginStatusCodesSql(table, where, actualCols);
+      if (sql) {
+        const rows = await executor.query(sql, signal);
+        out.status_codes = shapeOriginStatusCodesRows(rows);
+      }
+    }
+
+    if (wantPath) {
+      const sql = buildOriginPathBreakdownSql(table, where, actualCols);
+      if (sql) {
+        const rows = await executor.query(sql, signal);
+        out.path_breakdown = shapeOriginPathBreakdownRows(rows);
+      }
+    }
+
+    if (want("pop_latency")) {
+      const activeFields = await (popActiveFieldsPromise ?? cloudActiveLogFieldIds(
+        body.service_id,
+        signal ?? new AbortController().signal,
+      ));
+      const requiresGroupC = !activeFields.has("edge");
+      const sql = wantPop
+        ? buildOriginPopLatencySql(
+          table,
+          where,
+          actualCols,
+          body.pop_latency_limit ?? 30,
+        )
+        : null;
+      if (sql) {
+        const rows = await executor.query(sql, signal);
+        out.pop_latency = shapeOriginPopLatencyRows(rows, {
+          requiresGroupC,
+        });
+      } else {
+        out.pop_latency = {
+          has_data: false,
+          requires_group_c: requiresGroupC,
+          median_p95_ms: 0,
+          rows: [],
+        };
+      }
     }
   }
 
@@ -965,51 +1210,6 @@ export async function queryOriginAggregates(
       body.slow_urls_limit ?? 20,
       signal,
     );
-  }
-
-  if (want("status_codes") && coverage.has("ost")) {
-    const sql = buildOriginStatusCodesSql(table, where, actualCols);
-    if (sql) {
-      const rows = await executor.query(sql, signal);
-      out.status_codes = shapeOriginStatusCodesRows(rows);
-    }
-  }
-
-  if (want("path_breakdown") && coverage.has("ottfb") && coverage.has("edge")) {
-    const sql = buildOriginPathBreakdownSql(table, where, actualCols);
-    if (sql) {
-      const rows = await executor.query(sql, signal);
-      out.path_breakdown = shapeOriginPathBreakdownRows(rows);
-    }
-  }
-
-  if (want("pop_latency")) {
-    const activeFields = await cloudActiveLogFieldIds(
-      body.service_id,
-      signal ?? new AbortController().signal,
-    );
-    const requiresGroupC = !activeFields.has("edge");
-    const sql = coverage.has("ottfb") && coverage.has("pop")
-      ? buildOriginPopLatencySql(
-        table,
-        where,
-        actualCols,
-        body.pop_latency_limit ?? 30,
-      )
-      : null;
-    if (sql) {
-      const rows = await executor.query(sql, signal);
-      out.pop_latency = shapeOriginPopLatencyRows(rows, {
-        requiresGroupC,
-      });
-    } else {
-      out.pop_latency = {
-        has_data: false,
-        requires_group_c: requiresGroupC,
-        median_p95_ms: 0,
-        rows: [],
-      };
-    }
   }
 
   if (want("ip_health") && coverage.has("ottfb") && coverage.has("ost") && coverage.has("oip")) {
