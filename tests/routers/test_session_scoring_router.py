@@ -3494,76 +3494,92 @@ def test_scoring_threshold_preview_histogram_chdb_parity(monkeypatch) -> None:
     monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
     sess = chdb.session.Session()
     bid = "33333333-3333-3333-3333-333333333333"
-    sess.query(
-        "CREATE TABLE high_scale_batch_publications ("
-        "service_id String, domain String, generation UInt64, batch_id UUID, "
-        "publication_state String, manifest_version UInt64"
-        ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
-    )
-    sess.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{bid}', 'visible', 1)")
-    sess.query(
-        "CREATE TABLE request_facts_v2 ("
-        "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
-        "client_ip Nullable(IPv6), url String, country LowCardinality(String), "
-        "custom_fields Map(String, String), capture_v1 UInt32 DEFAULT 0, "
-        "_cf_edge_score Nullable(Float64), _cf_edge_sid String DEFAULT ''"
-        ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
-    )
-    sess.query(
-        "INSERT INTO request_facts_v2 VALUES "
-        f"('svc1', '2026-12-01 01:00:00', '{bid}', toIPv6('198.51.100.1'), '/a', 'US', map(), 31, 49.99, 's-frac'), "
-        f"('svc1', '2026-12-01 01:01:00', '{bid}', toIPv6('198.51.100.1'), '/b', 'US', map(), 31, 50.0, 's-50'), "
-        f"('svc1', '2026-12-01 01:02:00', '{bid}', toIPv6('198.51.100.1'), '/c', 'US', map(), 31, -5.2, 's-neg'), "
-        f"('svc1', '2026-12-01 01:03:00', '{bid}', toIPv6('198.51.100.1'), '/d', 'US', map(), 31, 105.5, 's-high'), "
-        f"('svc1', '2026-12-01 01:04:00', '{bid}', toIPv6('198.51.100.1'), '/e', 'US', map(), 31, 0.0, 's-zero'), "
-        f"('svc1', '2026-12-01 01:05:00', '{bid}', toIPv6('198.51.100.1'), '/f', 'US', map(), 31, nan, 's-nan')"
-    )
-    ts_pred = (
-        "timestamp >= toDateTime64('2026-12-01 00:00:00', 3, 'UTC') "
-        "AND timestamp < toDateTime64('2026-12-01 06:00:00', 3, 'UTC')"
-    )
+    sess.query("DROP TABLE IF EXISTS high_scale_batch_publications")
+    sess.query("DROP TABLE IF EXISTS request_facts_v2")
+    try:
+        sess.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        sess.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{bid}', 'visible', 1)")
+        sess.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "client_ip Nullable(IPv6), url String, country LowCardinality(String), "
+            "custom_fields Map(String, String), capture_v1 UInt32 DEFAULT 0, "
+            "_cf_ua String DEFAULT '', _cf_status Nullable(UInt16), _cf_edge Nullable(UInt8), "
+            "_cf_edge_cookie_compliance LowCardinality(String) DEFAULT '', "
+            "_cf_edge_score Nullable(Float64), _cf_edge_score_exec_us Nullable(Int64), "
+            "_cf_edge_score_l1 Nullable(Float64), _cf_edge_score_l2 Nullable(Float64), "
+            "_cf_edge_score_reason LowCardinality(String) DEFAULT '', "
+            "_cf_edge_score_rtt_us Nullable(Int64), _cf_edge_sid String DEFAULT ''"
+            ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+        )
+        sess.query(
+            "INSERT INTO request_facts_v2 "
+            "(service_id, event_timestamp, batch_id, client_ip, url, country, custom_fields, capture_v1, "
+            "_cf_edge_score, _cf_edge_sid) VALUES "
+            f"('svc1', '2026-12-01 01:00:00', '{bid}', toIPv6('198.51.100.1'), '/a', 'US', map(), 31, 49.99, 's-frac'), "
+            f"('svc1', '2026-12-01 01:01:00', '{bid}', toIPv6('198.51.100.1'), '/b', 'US', map(), 31, 50.0, 's-50'), "
+            f"('svc1', '2026-12-01 01:02:00', '{bid}', toIPv6('198.51.100.1'), '/c', 'US', map(), 31, -5.2, 's-neg'), "
+            f"('svc1', '2026-12-01 01:03:00', '{bid}', toIPv6('198.51.100.1'), '/d', 'US', map(), 31, 105.5, 's-high'), "
+            f"('svc1', '2026-12-01 01:04:00', '{bid}', toIPv6('198.51.100.1'), '/e', 'US', map(), 31, 0.0, 's-zero'), "
+            f"('svc1', '2026-12-01 01:05:00', '{bid}', toIPv6('198.51.100.1'), '/f', 'US', map(), 31, nan, 's-nan')"
+        )
+        ts_pred = (
+            "timestamp >= toDateTime64('2026-12-01 00:00:00', 3, 'UTC') "
+            "AND timestamp < toDateTime64('2026-12-01 06:00:00', 3, 'UTC')"
+        )
 
-    def _exec(_sid: str, sql: str, params=()):
-        bound = dict(params) if isinstance(params, dict) else {}
-        rw = rewrite_materialized_cf_sql(sql, bound).replace("{service_id:String}", "'svc1'")
-        for k, v in bound.items():
-            rw = rw.replace(f"{{{k}:String}}", f"'{v}'")
-        return [json.loads(line) for line in str(sess.query(rw, "JSONEachRow")).splitlines() if line]
+        def _exec(_sid: str, sql: str, params=()):
+            bound = dict(params) if isinstance(params, dict) else {}
+            rw = rewrite_materialized_cf_sql(sql, bound).replace("{service_id:String}", "'svc1'")
+            for k, v in bound.items():
+                rw = rw.replace(f"{{{k}:String}}", f"'{v}'")
+            assert "custom_fields[" not in rw
+            return [json.loads(line) for line in str(sess.query(rw, "JSONEachRow")).splitlines() if line]
 
-    monkeypatch.setattr(_sa, "query_logs", _exec)
-    src = _sa._scoring_source("t", set(), ts_predicate=ts_pred)
-    pairs = [
-        ("s-frac", "good"),
-        ("s-50", "bad"),
-        ("s-neg", "good"),
-        ("s-high", "bad"),
-        ("s-zero", "good"),
-        ("s-nan", "good"),
-    ]
-    hist = _sa._fetch_threshold_hist("svc1", src, ts_pred, pairs)
-    label_hist = _sa._fetch_threshold_hist("svc1", src, ts_pred, pairs, labels_only=True)
-    assert label_hist["good_bins"] == hist["good_bins"]
-    assert label_hist["bad_bins"] == hist["bad_bins"]
-    assert _sa._fetch_threshold_hist("svc1", src, ts_pred, [("s-zero", "neutral")], labels_only=True) == {
-        "good_bins": [0] * 102,
-        "bad_bins": [0] * 102,
-    }
-    expected_scores = [
-        (49.99, "good"),
-        (50.0, "bad"),
-        (-5.2, "good"),
-        (105.5, "bad"),
-        (0.0, "good"),
-        (float("nan"), "good"),
-    ]
-    for t in (0, 49, 50, 75, 99, 100):
-        got = _sa._slice_threshold_hist(hist["total_bins"], hist["nan_total"], hist["good_bins"], hist["bad_bins"], t)
-        assert got == {
-            "total": len(expected_scores),
-            "flagged_total": sum(1 for x, _ in expected_scores if x >= t),
-            "flagged_good": sum(1 for x, lbl in expected_scores if x >= t and lbl == "good"),
-            "flagged_bad": sum(1 for x, lbl in expected_scores if x >= t and lbl == "bad"),
-            "passed_good": sum(1 for x, lbl in expected_scores if x < t and lbl == "good"),
-            "passed_bad": sum(1 for x, lbl in expected_scores if x < t and lbl == "bad"),
+        monkeypatch.setattr(_sa, "query_logs", _exec)
+        src = _sa._scoring_source("t", set(), ts_predicate=ts_pred)
+        pairs = [
+            ("s-frac", "good"),
+            ("s-50", "bad"),
+            ("s-neg", "good"),
+            ("s-high", "bad"),
+            ("s-zero", "good"),
+            ("s-nan", "good"),
+        ]
+        hist = _sa._fetch_threshold_hist("svc1", src, ts_pred, pairs)
+        label_hist = _sa._fetch_threshold_hist("svc1", src, ts_pred, pairs, labels_only=True)
+        assert label_hist["good_bins"] == hist["good_bins"]
+        assert label_hist["bad_bins"] == hist["bad_bins"]
+        assert _sa._fetch_threshold_hist("svc1", src, ts_pred, [("s-zero", "neutral")], labels_only=True) == {
+            "good_bins": [0] * 102,
+            "bad_bins": [0] * 102,
         }
+        expected_scores = [
+            (49.99, "good"),
+            (50.0, "bad"),
+            (-5.2, "good"),
+            (105.5, "bad"),
+            (0.0, "good"),
+            (float("nan"), "good"),
+        ]
+        for t in (0, 49, 50, 75, 99, 100):
+            got = _sa._slice_threshold_hist(
+                hist["total_bins"], hist["nan_total"], hist["good_bins"], hist["bad_bins"], t
+            )
+            assert got == {
+                "total": len(expected_scores),
+                "flagged_total": sum(1 for x, _ in expected_scores if x >= t),
+                "flagged_good": sum(1 for x, lbl in expected_scores if x >= t and lbl == "good"),
+                "flagged_bad": sum(1 for x, lbl in expected_scores if x >= t and lbl == "bad"),
+                "passed_good": sum(1 for x, lbl in expected_scores if x < t and lbl == "good"),
+                "passed_bad": sum(1 for x, lbl in expected_scores if x < t and lbl == "bad"),
+            }
+    finally:
+        sess.query("DROP TABLE IF EXISTS request_facts_v2")
+        sess.query("DROP TABLE IF EXISTS high_scale_batch_publications")
     monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
