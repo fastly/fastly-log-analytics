@@ -18,6 +18,9 @@ pub struct KvRecord {
 /// `None` requires insert-only; `Some` requires an exact generation-match write.
 pub trait Kv {
     fn get(&self, key: &str) -> Result<Option<KvRecord>, StateError>;
+    fn get_many(&self, keys: &[&str]) -> Vec<Result<Option<KvRecord>, StateError>> {
+        keys.iter().map(|key| self.get(key)).collect()
+    }
     fn put(
         &self,
         key: &str,
@@ -25,6 +28,14 @@ pub trait Kv {
         value: &[u8],
         revision: Option<u64>,
     ) -> Result<bool, StateError>;
+}
+
+fn is_valid_user_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -84,6 +95,18 @@ impl<K: Kv> ProjectedStore<K> {
         self.charge()?;
         self.kv.get(key)
     }
+    fn get_many(
+        &self,
+        keys: &[&str],
+    ) -> Result<Vec<Result<Option<KvRecord>, StateError>>, StateError> {
+        let count = u32::try_from(keys.len())
+            .map_err(|_| StateError("KV request budget exhausted".into()))?;
+        if self.calls.get().saturating_add(count) > CALL_LIMIT {
+            return Err(StateError("KV request budget exhausted".into()));
+        }
+        self.calls.set(self.calls.get() + count);
+        Ok(self.kv.get_many(keys))
+    }
     fn put(
         &self,
         key: &str,
@@ -102,7 +125,11 @@ impl<K: Kv> ProjectedStore<K> {
         format!("auth:projection:{revision:020}")
     }
     fn read_snapshot(&self) -> Result<Snapshot, StateError> {
-        let snapshot = match self.get(ROOT)? {
+        let root = self.get(ROOT)?;
+        Ok(self.finish_snapshot(root)?.0)
+    }
+    fn finish_snapshot(&self, root: Option<KvRecord>) -> Result<(Snapshot, bool), StateError> {
+        let snapshot = match root {
             Some(record) => Snapshot {
                 generation: Some(record.generation),
                 envelope: serde_json::from_slice(&record.value)
@@ -113,15 +140,17 @@ impl<K: Kv> ProjectedStore<K> {
                 envelope: Envelope::default(),
             },
         };
+        let mut repaired = false;
         if snapshot.envelope.revision > 0
             && self
                 .get(&Self::marker(snapshot.envelope.revision))?
                 .is_none()
         {
             self.materialize(&snapshot.envelope)?;
+            repaired = true;
         }
         *self.snapshot.borrow_mut() = Some(snapshot.clone());
-        Ok(snapshot)
+        Ok((snapshot, repaired))
     }
     fn materialize(&self, envelope: &Envelope) -> Result<(), StateError> {
         for change in &envelope.pending {
@@ -271,31 +300,21 @@ impl<K: Kv> ProjectedStore<K> {
         }
         Ok(state)
     }
-}
-
-impl<K: Kv> StateStore for ProjectedStore<K> {
-    fn load(&self) -> Result<VersionedState, StateError> {
-        let cached = self.snapshot.borrow().clone();
-        let snapshot = match cached {
-            Some(snapshot) => snapshot,
-            None => self.read_snapshot()?,
-        };
-        let state = Self::compact_loaded_state(snapshot.envelope.state)?;
-        Ok(VersionedState {
-            generation: snapshot.generation,
-            state,
-        })
-    }
-    fn load_user(&self, id: &str) -> Result<Option<User>, StateError> {
-        let cached = self.snapshot.borrow().clone();
-        let snapshot = match cached {
-            Some(snapshot) => snapshot,
-            None => self.read_snapshot()?,
-        };
+    fn load_user_from_snapshot(
+        &self,
+        id: &str,
+        user_key: &str,
+        snapshot: Snapshot,
+        prefetched: Option<Result<Option<KvRecord>, StateError>>,
+    ) -> Result<Option<User>, StateError> {
         let Some(canonical) = snapshot.envelope.state.users.get(id) else {
             return Ok(None);
         };
-        let Some(record) = self.get(&format!("user:{id}"))? else {
+        let record_opt = match prefetched {
+            Some(result) => result?,
+            None => self.get(user_key)?,
+        };
+        let Some(record) = record_opt else {
             return Ok(None);
         };
         let user: User = match serde_json::from_slice(&record.value) {
@@ -316,7 +335,7 @@ impl<K: Kv> StateStore for ProjectedStore<K> {
         // A lookup can be stale. Prove this is still the primary's CLI edit
         // before importing it into the authoritative coordination record.
         if !self.put(
-            &format!("user:{id}"),
+            user_key,
             Some(&record.generation),
             &record.value,
             record.revision,
@@ -351,8 +370,55 @@ impl<K: Kv> StateStore for ProjectedStore<K> {
         }
         Ok(Some(user))
     }
+}
+
+impl<K: Kv> StateStore for ProjectedStore<K> {
+    fn load(&self) -> Result<VersionedState, StateError> {
+        let cached = self.snapshot.borrow().clone();
+        let snapshot = match cached {
+            Some(snapshot) => snapshot,
+            None => self.read_snapshot()?,
+        };
+        let state = Self::compact_loaded_state(snapshot.envelope.state)?;
+        Ok(VersionedState {
+            generation: snapshot.generation,
+            state,
+        })
+    }
+    fn load_user(&self, id: &str) -> Result<Option<User>, StateError> {
+        if !is_valid_user_id(id) {
+            return Ok(None);
+        }
+        let cached = self.snapshot.borrow().clone();
+        let snapshot = match cached {
+            Some(snapshot) => snapshot,
+            None => self.read_snapshot()?,
+        };
+        let user_key = format!("user:{id}");
+        self.load_user_from_snapshot(id, &user_key, snapshot, None)
+    }
     fn load_user_and_state(&self, id: &str) -> Result<Option<(User, AuthState)>, StateError> {
-        let Some(user) = self.load_user(id)? else {
+        if !is_valid_user_id(id) {
+            return Ok(None);
+        }
+        let user_key = format!("user:{id}");
+        let cached = self.snapshot.borrow().clone();
+        let (snapshot, prefetched_user) = match cached {
+            Some(snapshot) => (snapshot, None),
+            None => {
+                let mut results = self.get_many(&[ROOT, &user_key])?.into_iter();
+                let root = results
+                    .next()
+                    .unwrap_or_else(|| Err(StateError("KV lookup missing result".into())))?;
+                let user_result = results
+                    .next()
+                    .unwrap_or_else(|| Err(StateError("KV lookup missing result".into())));
+                let (snapshot, repaired) = self.finish_snapshot(root)?;
+                (snapshot, (!repaired).then_some(user_result))
+            }
+        };
+        let Some(user) = self.load_user_from_snapshot(id, &user_key, snapshot, prefetched_user)?
+        else {
             return Ok(None);
         };
         let cached = self.snapshot.borrow().clone();
