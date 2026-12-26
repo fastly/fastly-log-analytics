@@ -72,6 +72,10 @@ const MAX_COLLECT_ROWS: usize = 5_000;
 const OUTBOX_DUE_BATCH: usize = 2;
 /// Maximum closed outbox buckets drained in one flush so backlogs still catch up quickly.
 const MAX_OUTBOX_BATCH: usize = 8;
+/// Expanded outbox drain limit when group count, call budget, KV budget, and cache budget have headroom.
+const MAX_OUTBOX_BATCH_BURST: usize = 16;
+/// Maximum contiguous `audit:<seq>` keys prefetched per `admin_get_many` call inside `collect`.
+const AUTH_PREFETCH_BATCH: usize = 8;
 pub const FLUSH_VCPU_SOFT_MS: u64 = 700;
 /// Cursor entries held in KV; scanning pauses at the cap (cache TTL still bounds data loss and
 /// expiry is counted) so a stalled flush cannot grow the cursor value without bound.
@@ -1307,7 +1311,7 @@ fn collect(
             + if svc { SVC_TRIM_CALLS } else { 0 }
             + (groups + deletes) as u32
     };
-    let mut prefetched_auth: BTreeMap<String, Record> = BTreeMap::new();
+    let mut prefetched_auth: BTreeMap<String, Result<Option<Record>, String>> = BTreeMap::new();
     let mut auth_list_deferred = false;
     let (mut auth, all_audit_keys): (Vec<(u64, String)>, Option<Vec<String>>) =
         match cursor.audit_seq {
@@ -1332,7 +1336,7 @@ fn collect(
                     let key = format!("audit:{seq:020}");
                     match runtime.admin_get(&key) {
                         Ok(Some(record)) => {
-                            prefetched_auth.insert(key.clone(), record);
+                            prefetched_auth.insert(key.clone(), Ok(Some(record)));
                             auth.push((seq, key));
                             if offset == 2 {
                                 found_burst = true;
@@ -1491,7 +1495,19 @@ fn collect(
                 }
                 // The read and the key's later delete; a new group is checked once read.
                 SourceId::Outbox(_) => {
-                    deletes < MAX_OUTBOX_BATCH
+                    let outbox_cap = if groups.len() <= 4
+                        && spare(groups.len(), deletes, has_svc) >= 10
+                        && kv_spare(deletes, has_svc) >= 10
+                    {
+                        MAX_OUTBOX_BATCH_BURST
+                    } else {
+                        MAX_OUTBOX_BATCH
+                    };
+                    let cache_ok = deletes < MAX_OUTBOX_BATCH
+                        || cache_ops_remaining(runtime)
+                            >= FLUSH_CACHE_RESERVE + 2 * (deletes as u32 + 1);
+                    deletes < outbox_cap
+                        && cache_ok
                         && spare(groups.len(), deletes, has_svc) >= 2
                         && kv_spare(deletes, has_svc) >= 2
                 }
@@ -1508,15 +1524,58 @@ fn collect(
                 if matches!(source, SourceId::Bucket(_)) && !in_kept {
                     unkept_lookups += 1;
                 }
+                if let SourceId::Auth(key) = &source {
+                    if !prefetched_auth.contains_key(key) {
+                        let call_cap =
+                            spare(groups.len(), deletes, has_svc).saturating_sub(1) as usize;
+                        let kv_cap = kv_spare(deletes, has_svc).saturating_sub(1) as usize;
+                        let cache_cap = cache_ops_remaining(runtime)
+                            .saturating_sub(FLUSH_CACHE_RESERVE)
+                            as usize;
+                        let cache_batch = if cache_cap == 0 { 1 } else { cache_cap };
+                        let batch_cap = AUTH_PREFETCH_BATCH
+                            .min(call_cap)
+                            .min(kv_cap)
+                            .min(cache_batch);
+                        let mut batch_keys = vec![key.clone()];
+                        for next_src in &queues[class] {
+                            if batch_keys.len() >= batch_cap {
+                                break;
+                            }
+                            match next_src {
+                                SourceId::Auth(next_key)
+                                    if !prefetched_auth.contains_key(next_key) =>
+                                {
+                                    batch_keys.push(next_key.clone());
+                                }
+                                _ => break,
+                            }
+                        }
+                        let key_refs: Vec<&str> = batch_keys.iter().map(String::as_str).collect();
+                        let fetched = runtime.admin_get_many(&key_refs);
+                        for (k, res) in batch_keys.into_iter().zip(fetched) {
+                            prefetched_auth.insert(k, res);
+                        }
+                    }
+                }
                 source_rows = match &source {
-                    SourceId::Auth(key) if prefetched_auth.contains_key(key) => prefetched_auth
-                        .get(key)
-                        .and_then(|record| {
-                            auth_seq(key).map(|seq| {
+                    SourceId::Auth(key) => match prefetched_auth.get(key) {
+                        Some(Ok(Some(record))) => auth_seq(key)
+                            .map(|seq| {
                                 vec![(LogKind::AdminAudit, auth_audit_row(sid, seq, &record.value))]
                             })
-                        })
-                        .unwrap_or_default(),
+                            .unwrap_or_default(),
+                        Some(Ok(None)) => Vec::new(),
+                        Some(Err(err)) => return Err(err.clone()),
+                        None => read_source_with(
+                            runtime,
+                            sid,
+                            &source,
+                            kept,
+                            svc.as_ref(),
+                            txn.svc_virtual_base,
+                        )?,
+                    },
                     _ => read_source_with(
                         runtime,
                         sid,

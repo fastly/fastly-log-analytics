@@ -2701,6 +2701,12 @@ fn bundle_stage<R: Runtime>(
                 if !pass_cache.attempted_datasets.is_empty() {
                     body["attempted_datasets"] = json!(&pass_cache.attempted_datasets);
                 }
+                if !pass_cache.last_led.is_empty() {
+                    body["last_led"] = json!(&pass_cache.last_led);
+                }
+                if !pass_cache.last_pending.is_empty() {
+                    body["last_pending"] = json!(&pass_cache.last_pending);
+                }
                 let requests = [(crate::ingest::worker::PATH.to_owned(), body)];
                 let reply = runtime
                     .worker_dispatch(&requests, wall + COMPACT_REPLY_MARGIN)
@@ -2740,6 +2746,8 @@ fn bundle_stage<R: Runtime>(
                 pass_cache.open_partials = next.open_partials;
                 pass_cache.closed_present = next.closed_present;
                 pass_cache.attempted_datasets = next.attempted_datasets;
+                pass_cache.last_led = next.last_led;
+                pass_cache.last_pending = next.last_pending;
                 let mut progressed = false;
                 if let Some(res) = next.request {
                     match res {
@@ -4269,6 +4277,8 @@ mod tests {
                         "cmcd_first": true,
                         "open_partials": expected_partials.clone(),
                         "closed_present": expected_closed.clone(),
+                        "last_led": {"request": 50, "cmcd_summary": 0},
+                        "last_pending": {"request": true, "cmcd_summary": false},
                     },
                 }),
                 json!({
@@ -4383,6 +4393,14 @@ mod tests {
         assert_eq!(bodies[1]["idle_datasets"], json!(["cmcd_summary"]));
         assert_eq!(bodies[1]["open_partials"], expected_partials);
         assert_eq!(bodies[1]["closed_present"], expected_closed);
+        assert_eq!(
+            bodies[1]["last_led"],
+            json!({"request": 50, "cmcd_summary": 0})
+        );
+        assert_eq!(
+            bodies[1]["last_pending"],
+            json!({"request": true, "cmcd_summary": false})
+        );
     }
 
     #[test]
