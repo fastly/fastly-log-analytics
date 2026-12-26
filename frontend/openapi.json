@@ -47469,6 +47469,16 @@
                 "type": "null"
               }
             ]
+          },
+          "availability": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageAvailability"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -81228,6 +81238,47 @@
         ],
         "title": "UaMonocultureMeta"
       },
+      "UsageAvailability": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "ok",
+              "partial",
+              "unavailable"
+            ],
+            "title": "Status"
+          },
+          "complete": {
+            "type": "boolean",
+            "title": "Complete"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "provenance": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Provenance"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "complete"
+        ],
+        "title": "UsageAvailability"
+      },
       "UsageBandwidthPoint": {
         "properties": {
           "time": {
@@ -81366,6 +81417,16 @@
               }
             ],
             "title": "Covered To"
+          },
+          "availability": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageAvailability"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -81597,6 +81658,16 @@
             },
             "type": "array",
             "title": "Data"
+          },
+          "availability": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageAvailability"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -81755,6 +81826,16 @@
               }
             ],
             "title": "Reason"
+          },
+          "availability": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageAvailability"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -82577,12 +82658,33 @@
             "title": "Complete",
             "default": true
           },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
           "provenance": {
             "items": {
               "type": "string"
             },
             "type": "array",
             "title": "Provenance"
+          },
+          "availability": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageAvailability"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",
@@ -82687,6 +82789,16 @@
           "note": {
             "type": "string",
             "title": "Note"
+          },
+          "availability": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsageAvailability"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "type": "object",

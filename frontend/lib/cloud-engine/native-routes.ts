@@ -75,6 +75,7 @@ export const NATIVE_ROUTES: ReadonlyArray<readonly [string, string]> = [
   ["POST", "/api/admin/logs/clear-cache"],
   ["POST", "/api/admin/logs/delete-history"],
   ["POST", "/api/admin/logs/sweep"],
+  ["GET", "/api/logs/live"],
   ["GET", "/api/logs/{kind}/live"],
   ["POST", "/api/telemetry/query"],
   ["GET", "/api/admin/versions"],

@@ -1338,7 +1338,7 @@ def test_usage_operations_prefers_local_service_log_over_platform(client):
         assert body["total_class_a"] == 7
         assert body["total_class_b"] == 3
         assert body["data"] == [
-            {"date": "2026-11-22T12:00", "class_a": 7, "class_b": 3, "kv_class_a": None, "kv_class_b": None}
+            {"date": "2026-11-22T12:00:00Z", "class_a": 7, "class_b": 3, "kv_class_a": None, "kv_class_b": None}
         ]
         platform.assert_not_called()
     finally:
@@ -1390,9 +1390,9 @@ def test_usage_operations_merges_hourly_rollup_and_boundary_rows(client):
         assert h_body["total_class_a"] == 14
         assert h_body["total_class_b"] == 11
         assert h_body["data"] == [
-            {"date": "2026-11-22T10:00", "class_a": 4, "class_b": 0, "kv_class_a": None, "kv_class_b": None},
-            {"date": "2026-11-22T11:00", "class_a": 10, "class_b": 5, "kv_class_a": None, "kv_class_b": None},
-            {"date": "2026-11-22T12:00", "class_a": 0, "class_b": 6, "kv_class_a": None, "kv_class_b": None},
+            {"date": "2026-11-22T10:00:00Z", "class_a": 4, "class_b": 0, "kv_class_a": None, "kv_class_b": None},
+            {"date": "2026-11-22T11:00:00Z", "class_a": 10, "class_b": 5, "kv_class_a": None, "kv_class_b": None},
+            {"date": "2026-11-22T12:00:00Z", "class_a": 0, "class_b": 6, "kv_class_a": None, "kv_class_b": None},
         ]
         assert r_day.status_code == 200
         d_body = r_day.json()
@@ -1486,9 +1486,9 @@ def test_usage_operations_dense_buckets_excludes_reconciliation_and_boundary_fal
         assert h_body["total_class_a"] == 5
         assert h_body["total_class_b"] == 0
         assert h_body["data"] == [
-            {"date": "2026-11-15T10:00", "class_a": 5, "class_b": 0, "kv_class_a": None, "kv_class_b": None},
-            {"date": "2026-11-15T11:00", "class_a": 0, "class_b": 0, "kv_class_a": None, "kv_class_b": None},
-            {"date": "2026-11-15T12:00", "class_a": 0, "class_b": 0, "kv_class_a": None, "kv_class_b": None},
+            {"date": "2026-11-15T10:00:00Z", "class_a": 5, "class_b": 0, "kv_class_a": None, "kv_class_b": None},
+            {"date": "2026-11-15T11:00:00Z", "class_a": 0, "class_b": 0, "kv_class_a": None, "kv_class_b": None},
+            {"date": "2026-11-15T12:00:00Z", "class_a": 0, "class_b": 0, "kv_class_a": None, "kv_class_b": None},
         ]
 
         r_day = client.get(
@@ -1667,8 +1667,8 @@ def test_usage_log_activity_reads_the_high_scale_source_ledger_in_the_exact_wind
     assert r.status_code == 200
     body = r.json()
     assert [{k: p[k] for k in ("time", "row_count", "bytes")} for p in body["data"]] == [
-        {"time": "2026-11-07T10:00", "row_count": 12, "bytes": 120},
-        {"time": "2026-11-07T12:00", "row_count": 30, "bytes": 300},
+        {"time": "2026-11-07T10:00:00Z", "row_count": 12, "bytes": 120},
+        {"time": "2026-11-07T12:00:00Z", "row_count": 30, "bytes": 300},
     ]
     assert (body["total_rows"], body["total_bytes"], body["granularity"]) == (42, 420, "hour")
     assert mock_activity.call_args_list[0].args == (

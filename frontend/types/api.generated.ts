@@ -7152,6 +7152,7 @@ export interface components {
             /** Kv Ops */
             kv_ops?: number | null;
             incurred?: components["schemas"]["IncurredCostSummary"] | null;
+            availability?: components["schemas"]["UsageAvailability"] | null;
         };
         /**
          * CustomCard
@@ -17703,6 +17704,20 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
+        /** UsageAvailability */
+        UsageAvailability: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "ok" | "partial" | "unavailable";
+            /** Complete */
+            complete: boolean;
+            /** Reason */
+            reason?: string | null;
+            /** Provenance */
+            provenance?: string[];
+        };
         /** UsageBandwidthPoint */
         UsageBandwidthPoint: {
             /** Time */
@@ -17758,6 +17773,7 @@ export interface components {
             covered_from?: number | null;
             /** Covered To */
             covered_to?: number | null;
+            availability?: components["schemas"]["UsageAvailability"] | null;
         };
         /** UsageComputePoint */
         UsageComputePoint: {
@@ -17875,6 +17891,7 @@ export interface components {
             covered_to?: string | null;
             /** Data */
             data?: components["schemas"]["UsageComputePoint"][];
+            availability?: components["schemas"]["UsageAvailability"] | null;
         };
         /** UsageLogActivityPoint */
         UsageLogActivityPoint: {
@@ -17925,6 +17942,7 @@ export interface components {
             granularity: string;
             /** Reason */
             reason?: string | null;
+            availability?: components["schemas"]["UsageAvailability"] | null;
         };
         /** UsageLogAggregate */
         UsageLogAggregate: {
@@ -18192,8 +18210,11 @@ export interface components {
              * @default true
              */
             complete: boolean;
+            /** Reason */
+            reason?: string | null;
             /** Provenance */
             provenance?: string[];
+            availability?: components["schemas"]["UsageAvailability"] | null;
         };
         /** UsageRumBreakdownResponse */
         UsageRumBreakdownResponse: {
@@ -18231,6 +18252,7 @@ export interface components {
             average_beacons_per_day: number;
             /** Note */
             note: string;
+            availability?: components["schemas"]["UsageAvailability"] | null;
         };
         /**
          * UxEventPayload

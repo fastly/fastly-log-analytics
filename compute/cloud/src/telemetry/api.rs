@@ -261,8 +261,9 @@ pub fn is_exempt(method: &str, normalized_path: &str, status: u16) -> bool {
     match method {
         "GET" => {
             status == 200
-                && normalized_path.starts_with("/api/logs/")
-                && normalized_path.ends_with("/live")
+                && (normalized_path == "/api/logs/live"
+                    || (normalized_path.starts_with("/api/logs/")
+                        && normalized_path.ends_with("/live")))
         }
         "POST" => normalized_path == "/api/telemetry/query" && matches!(status, 200 | 204),
         _ => false,
