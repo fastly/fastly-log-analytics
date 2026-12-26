@@ -410,6 +410,12 @@ _TTL_BOUNDARY_GRACE = timedelta(minutes=10)
 # 8.5 MiB (target ~7.65 MiB with 0.90 safety factor) plus the 15,000-row cap stays Compact under 512 MiB
 # for realistic 450 B–2.3 KiB rows while keeping Code: 241 binary-split fallback for adversarial maps.
 _DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES = 17 * 512 * 1024
+
+try:
+    HIGH_SCALE_INSERT_CHUNK_CONCURRENCY = max(1, min(8, int(os.getenv("HIGH_SCALE_INSERT_CHUNK_CONCURRENCY", "1"))))
+except ValueError:
+    HIGH_SCALE_INSERT_CHUNK_CONCURRENCY = 1
+
 _ESTIMATED_REQUEST_FACTS_ROW_BYTES = 1024
 _MIN_REQUEST_FACTS_ROW_BYTES = 256
 _MAX_REQUEST_FACTS_ROW_BYTES = 65536
@@ -1022,47 +1028,127 @@ class BaseClickHouseBatchAdapter:
                     if not callable(insert_rb):
                         raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded batches")
                     pending_pre: list[tuple[bytes, int]] = list(reversed(_pre_encoded_chunks(pre_encoded)))
-                    compressor = zstd.ZstdCompressor(level=1)
                     n_promoted = len(PROMOTED_CF_COLUMNS)
-                    while pending_pre:
-                        rb_zstd, chunk_rows = pending_pre.pop()
-                        if table == "request_facts":
-                            uncomp_bytes = _zstd_content_size(rb_zstd)
-                            if uncomp_bytes is not None:
-                                self._record_request_facts_row_bytes(uncomp_bytes, chunk_rows)
-                        _maybe_heartbeat()
-                        try:
-                            written = insert_rb(
-                                table,
-                                columns,
-                                rb_zstd,
-                                chunk_rows,
-                                batch_ids={batch_uuid},
-                                compressed=True,
-                            )
-                        except Exception as exc:
-                            can_verify_by_summary = False
-                            if table == "request_facts" and _is_memory_limit_error(exc) and chunk_rows > 1:
-                                raw_rb = _decompress_zstd_chunk(rb_zstd)
-                                (left_rb, left_n), (right_rb, right_n) = _split_request_facts_rowbinary(
-                                    raw_rb, chunk_rows, n_promoted
+
+                    if HIGH_SCALE_INSERT_CHUNK_CONCURRENCY > 1 and len(pending_pre) > 1:
+                        state_lock = threading.Lock()
+                        worker_exception: Exception | None = None
+                        insert_fn: Callable[..., Any] = insert_rb
+
+                        def process_chunk(rb_zstd: bytes, chunk_rows: int) -> None:
+                            nonlocal can_verify_by_summary, verified_written_rows, inserted_any
+                            if table == "request_facts":
+                                uncomp_bytes = _zstd_content_size(rb_zstd)
+                                if uncomp_bytes is not None:
+                                    with state_lock:
+                                        self._record_request_facts_row_bytes(uncomp_bytes, chunk_rows)
+                            while True:
+                                with state_lock:
+                                    if worker_exception is not None:
+                                        return
+                                    _maybe_heartbeat()
+                                try:
+                                    written = insert_fn(
+                                        table,
+                                        columns,
+                                        rb_zstd,
+                                        chunk_rows,
+                                        batch_ids={batch_uuid},
+                                        compressed=True,
+                                    )
+                                    with state_lock:
+                                        if _written_rows_match(written, chunk_rows):
+                                            verified_written_rows += written
+                                        else:
+                                            can_verify_by_summary = False
+                                        inserted_any = True
+                                    break
+                                except Exception as exc:
+                                    with state_lock:
+                                        can_verify_by_summary = False
+                                    if table == "request_facts" and _is_memory_limit_error(exc) and chunk_rows > 1:
+                                        raw_rb = _decompress_zstd_chunk(rb_zstd)
+                                        (left_rb, left_n), (right_rb, right_n) = _split_request_facts_rowbinary(
+                                            raw_rb, chunk_rows, n_promoted
+                                        )
+                                        logger.warning(
+                                            "clickhouse.insert_chunk_split_oom",
+                                            table=table,
+                                            batch_id=batch.batch_id,
+                                            rows=chunk_rows,
+                                            split_to=left_n,
+                                        )
+                                        compressor = zstd.ZstdCompressor(level=1)
+                                        with state_lock:
+                                            pending_pre.append((compressor.compress(right_rb), right_n))
+                                        rb_zstd, chunk_rows = compressor.compress(left_rb), left_n
+                                        continue
+                                    raise
+
+                        with ThreadPoolExecutor(max_workers=HIGH_SCALE_INSERT_CHUNK_CONCURRENCY) as executor:
+                            while True:
+                                with state_lock:
+                                    if worker_exception is not None or not pending_pre:
+                                        break
+                                    items = pending_pre[:]
+                                    pending_pre.clear()
+
+                                futures = [executor.submit(process_chunk, rb, n) for rb, n in items]
+                                for f in futures:
+                                    try:
+                                        f.result()
+                                    except Exception as exc:
+                                        with state_lock:
+                                            if worker_exception is None:
+                                                worker_exception = exc
+
+                                with state_lock:
+                                    if not pending_pre:
+                                        break
+                        if worker_exception is not None:
+                            raise worker_exception
+
+                    else:
+                        compressor = zstd.ZstdCompressor(level=1)
+                        while pending_pre:
+                            rb_zstd, chunk_rows = pending_pre.pop()
+                            if table == "request_facts":
+                                uncomp_bytes = _zstd_content_size(rb_zstd)
+                                if uncomp_bytes is not None:
+                                    self._record_request_facts_row_bytes(uncomp_bytes, chunk_rows)
+                            _maybe_heartbeat()
+                            try:
+                                written = insert_rb(
+                                    table,
+                                    columns,
+                                    rb_zstd,
+                                    chunk_rows,
+                                    batch_ids={batch_uuid},
+                                    compressed=True,
                                 )
-                                logger.warning(
-                                    "clickhouse.insert_chunk_split_oom",
-                                    table=table,
-                                    batch_id=batch.batch_id,
-                                    rows=chunk_rows,
-                                    split_to=left_n,
-                                )
-                                pending_pre.append((compressor.compress(right_rb), right_n))
-                                pending_pre.append((compressor.compress(left_rb), left_n))
-                                continue
-                            raise
-                        if _written_rows_match(written, chunk_rows):
-                            verified_written_rows += written
-                        else:
-                            can_verify_by_summary = False
-                        inserted_any = True
+                            except Exception as exc:
+                                can_verify_by_summary = False
+                                if table == "request_facts" and _is_memory_limit_error(exc) and chunk_rows > 1:
+                                    raw_rb = _decompress_zstd_chunk(rb_zstd)
+                                    (left_rb, left_n), (right_rb, right_n) = _split_request_facts_rowbinary(
+                                        raw_rb, chunk_rows, n_promoted
+                                    )
+                                    logger.warning(
+                                        "clickhouse.insert_chunk_split_oom",
+                                        table=table,
+                                        batch_id=batch.batch_id,
+                                        rows=chunk_rows,
+                                        split_to=left_n,
+                                    )
+                                    pending_pre.append((compressor.compress(right_rb), right_n))
+                                    pending_pre.append((compressor.compress(left_rb), left_n))
+                                    continue
+                                raise
+                            if _written_rows_match(written, chunk_rows):
+                                verified_written_rows += written
+                            else:
+                                can_verify_by_summary = False
+                            inserted_any = True
                 elif native_rb_encoder is not None and mapped_rows is None:
                     insert_rb = getattr(self._client, "insert_rowbinary", None)
                     pending_rows: list[Sequence[dict[str, Any]]] = [()] if not batch.rows else []
