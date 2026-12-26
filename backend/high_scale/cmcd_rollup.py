@@ -379,37 +379,51 @@ def try_cmcd_rollup_aggregates(
             "sum(events) AS events",
             "sum(bs_true_cnt) AS bs_true_cnt",
             "sum(su_true_cnt) AS su_true_cnt",
-            "sumIf(br_sum, ot = 'v') AS br_sum_v",
-            "sumIf(br_cnt, ot = 'v') AS br_cnt_v",
-            "sum(br_sum) AS br_sum_all",
-            "sum(br_cnt) AS br_cnt_all",
-            "sumIf(bl_sum, ot = 'v') AS bl_sum_v",
-            "sumIf(bl_cnt, ot = 'v') AS bl_cnt_v",
-            "sum(bl_sum) AS bl_sum_all",
-            "sum(bl_cnt) AS bl_cnt_all",
-            "sumIf(util_sum, ot = 'v') AS util_sum_v",
-            "sumIf(util_cnt, ot = 'v') AS util_cnt_v",
-            "sum(util_sum) AS util_sum_all",
-            "sum(util_cnt) AS util_cnt_all",
         ]
+        if has_video_filter:
+            sel += [
+                "sumIf(br_sum, ot = 'v') AS br_sum_v",
+                "sumIf(br_cnt, ot = 'v') AS br_cnt_v",
+                "sumIf(bl_sum, ot = 'v') AS bl_sum_v",
+                "sumIf(bl_cnt, ot = 'v') AS bl_cnt_v",
+                "sumIf(util_sum, ot = 'v') AS util_sum_v",
+                "sumIf(util_cnt, ot = 'v') AS util_cnt_v",
+            ]
+        else:
+            sel += [
+                "sum(br_sum) AS br_sum_all",
+                "sum(br_cnt) AS br_cnt_all",
+                "sum(bl_sum) AS bl_sum_all",
+                "sum(bl_cnt) AS bl_cnt_all",
+                "sum(util_sum) AS util_sum_all",
+                "sum(util_cnt) AS util_cnt_all",
+            ]
         if req_ts["buffer_health_ts"] and has["bl"]:
             bl_mids = _hist_mids_sql("bl_hist")
-            sel += [
-                f"quantilesTDigestWeightedArrayIf(0.5, 0.95)({bl_mids}, mapValues(bl_hist), ot = 'v') AS _bl_q",
-                f"quantilesTDigestWeightedArray(0.5, 0.95)({bl_mids}, mapValues(bl_hist)) AS _bl_q_all",
-            ]
+            if has_video_filter:
+                sel.append(
+                    f"quantilesTDigestWeightedArrayIf(0.5, 0.95)({bl_mids}, mapValues(bl_hist), ot = 'v') AS _bl_q"
+                )
+            else:
+                sel.append(f"quantilesTDigestWeightedArray(0.5, 0.95)({bl_mids}, mapValues(bl_hist)) AS _bl_q_all")
         if req_ts["throughput_ts"] and has["mtp"]:
             mtp_mids = _hist_mids_sql("mtp_hist")
-            sel += [
-                f"quantilesTDigestWeightedArrayIf(0.5, 0.95, 0.99)({mtp_mids}, mapValues(mtp_hist), ot = 'v') AS _mtp_q",
-                f"quantilesTDigestWeightedArray(0.5, 0.95, 0.99)({mtp_mids}, mapValues(mtp_hist)) AS _mtp_q_all",
-            ]
+            if has_video_filter:
+                sel.append(
+                    f"quantilesTDigestWeightedArrayIf(0.5, 0.95, 0.99)({mtp_mids}, mapValues(mtp_hist), ot = 'v') AS _mtp_q"
+                )
+            else:
+                sel.append(
+                    f"quantilesTDigestWeightedArray(0.5, 0.95, 0.99)({mtp_mids}, mapValues(mtp_hist)) AS _mtp_q_all"
+                )
         elif want_overview and has["mtp"]:
             mtp_mids = _hist_mids_sql("mtp_hist")
-            sel += [
-                f"quantileTDigestWeightedArrayIf(0.5)({mtp_mids}, mapValues(mtp_hist), ot = 'v') AS _med_mtp_v",
-                f"quantileTDigestWeightedArray(0.5)({mtp_mids}, mapValues(mtp_hist)) AS _med_mtp_all",
-            ]
+            if has_video_filter:
+                sel.append(
+                    f"quantileTDigestWeightedArrayIf(0.5)({mtp_mids}, mapValues(mtp_hist), ot = 'v') AS _med_mtp_v"
+                )
+            else:
+                sel.append(f"quantileTDigestWeightedArray(0.5)({mtp_mids}, mapValues(mtp_hist)) AS _med_mtp_all")
         if need_ts_group and want_overview:
             group_sql = "GROUP BY GROUPING SETS ((bucket_ts), ()) ORDER BY is_overall, bucket_ts"
         elif need_ts_group:
@@ -562,20 +576,19 @@ def try_cmcd_rollup_aggregates(
         tasks.append(("top_content", lambda: {"_content_rows": execute(content_sql, params)}))
 
     if req_country and has_country and has_bs_effective and sessions_known:
-        mtp_v_mids = _hist_mids_sql("mtp_hist_v")
-        mtp_all_mids = _hist_mids_sql("mtp_hist_all")
+        if has_video_filter:
+            mtp_col, mtp_alias, req_alias = "mtp_hist_v", "median_mtp", "mtp_reqs"
+        else:
+            mtp_col, mtp_alias, req_alias = "mtp_hist_all", "median_mtp_all", "mtp_reqs_all"
+        mtp_mids = _hist_mids_sql(mtp_col)
         country_sql = (
             "/* cmcd_rollup:rebuffer_by_country */ SELECT country AS k, toUInt64(count()) AS session_count, "
             "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            "toNullable(sumIf(median_mtp * mtp_reqs, mtp_reqs > 0 AND isFinite(median_mtp)) "
-            "/ nullIf(sumIf(mtp_reqs, mtp_reqs > 0 AND isFinite(median_mtp)), 0)) AS median_mtp, "
-            "toNullable(sumIf(median_mtp_all * mtp_reqs_all, mtp_reqs_all > 0 AND isFinite(median_mtp_all)) "
-            "/ nullIf(sumIf(mtp_reqs_all, mtp_reqs_all > 0 AND isFinite(median_mtp_all)), 0)) AS median_mtp_all "
+            f"toNullable(sumIf({mtp_alias} * {req_alias}, {req_alias} > 0 AND isFinite({mtp_alias})) "
+            f"/ nullIf(sumIf({req_alias}, {req_alias} > 0 AND isFinite({mtp_alias})), 0)) AS {mtp_alias} "
             "FROM (SELECT country, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
-            f"quantileTDigestWeightedArray(0.5)({mtp_v_mids}, mapValues(mtp_hist_v)) AS median_mtp, "
-            "sum(arraySum(mapValues(mtp_hist_v))) AS mtp_reqs, "
-            f"quantileTDigestWeightedArray(0.5)({mtp_all_mids}, mapValues(mtp_hist_all)) AS median_mtp_all, "
-            "sum(arraySum(mapValues(mtp_hist_all))) AS mtp_reqs_all "
+            f"quantileTDigestWeightedArray(0.5)({mtp_mids}, mapValues({mtp_col})) AS {mtp_alias}, "
+            f"sum(arraySum(mapValues({mtp_col}))) AS {req_alias} "
             f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND country != '' "
             "GROUP BY country, sid_h) GROUP BY country ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
         )
@@ -615,16 +628,24 @@ def try_cmcd_rollup_aggregates(
                 f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND st != '' GROUP BY st"
             )
         if need_ladder_sess:
-            for tier in sorted(bitrate_ladder_tiers):
-                bit = (1 << (tier - 1)) if has_video_filter else (1 << (tier + 4))
-                key = str(tier) if has_video_filter else f"all:{tier}"
+            tiers = sorted(bitrate_ladder_tiers)
+            if tiers:
+                agg_cols = []
+                pair_exprs = []
+                for idx, tier in enumerate(tiers):
+                    bit = (1 << (tier - 1)) if has_video_filter else (1 << (tier + 4))
+                    key = str(tier) if has_video_filter else f"all:{tier}"
+                    agg_cols.append(f"toUInt64(uniqExactIf(sid_h, bitAnd(ladder_mask, {bit}) != 0)) AS _l{idx}")
+                    pair_exprs.append(f"('{key}', _l{idx})")
                 sdim_branches.append(
-                    f"SELECT 'ladder' AS kind, '{key}' AS k, "
-                    f"toUInt64(uniqExactIf(sid_h, bitAnd(ladder_mask, {bit}) != 0)) AS session_count "
-                    f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where}"
+                    f"SELECT 'ladder' AS kind, pair.1 AS k, pair.2 AS session_count "
+                    f"FROM (SELECT {', '.join(agg_cols)} "
+                    f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where}) "
+                    f"ARRAY JOIN [{', '.join(pair_exprs)}] AS pair"
                 )
-        sdim_sql = "/* cmcd_rollup:session_dims */ " + " UNION ALL ".join(sdim_branches)
-        tasks.append(("session_dims", lambda: {"_sdim_rows": execute(sdim_sql, params)}))
+        if sdim_branches:
+            sdim_sql = "/* cmcd_rollup:session_dims */ " + " UNION ALL ".join(sdim_branches)
+            tasks.append(("session_dims", lambda: {"_sdim_rows": execute(sdim_sql, params)}))
 
     raw_results: dict[str, Any] = {}
     parallel_out = trace.run_parallel(

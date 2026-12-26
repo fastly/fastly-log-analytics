@@ -2800,9 +2800,10 @@ def value_summary(
         )
         _info_waf_prefix_re = "^(verified-bot|suspected-(bad-)?bot|site)[.][a-z0-9_.-]+$"
         _has_attack_waf_sig = (
+            f"if(custom_fields['waf_sig'] IN ({_info_waf_exact}), 0, "
             f"arrayExists(x -> x != '' AND x NOT IN ({_info_waf_exact}) "
             f"AND NOT match(x, '{_info_waf_prefix_re}'), "
-            "arrayMap(t -> lower(trim(BOTH ' \\t\\n\\v\\f\\r' FROM t)), splitByChar(',', custom_fields['waf_sig'])))"
+            "arrayMap(t -> lower(trim(BOTH ' \\t\\n\\v\\f\\r' FROM t)), splitByChar(',', custom_fields['waf_sig']))))"
         )
         proto_expr = f"upper(trimBoth({_single_cf_or_coalesce('proto', 'protocol')}))"
         tls_expr = f"lower(trimBoth({_single_cf_or_coalesce('tls_version', 'tls')}))"
@@ -3122,7 +3123,7 @@ def value_summary(
                 if need_cache:
                     outer_cols.append("sumMap(_elapsed_hist) AS elapsed_hist")
             if fold_p99 and not for_rollup_edge:
-                inner_cols.append("quantileTDigestState(0.99)(_elapsed_us / 1000.0) AS _p99_state")
+                inner_cols.append("quantileTDigestState(0.99)(_elapsed_us) AS _p99_state")
             inner_with_sql = f"WITH {', '.join(inner_with)} " if inner_with else ""
             if need_cache:
                 inner_sql = (
@@ -3137,7 +3138,7 @@ def value_summary(
                     ]
                     final_cols = [
                         *outer_aliases,
-                        "quantileTDigestMerge(0.99)(_bucket_p99_state) OVER () AS p99_ms",
+                        "quantileTDigestMerge(0.99)(_bucket_p99_state) OVER () / 1000.0 AS p99_ms",
                     ]
                     sql = (
                         f"/* {tag} */ SELECT {', '.join(final_cols)} "

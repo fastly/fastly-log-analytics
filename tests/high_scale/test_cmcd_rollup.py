@@ -874,6 +874,17 @@ def test_cmcd_rollup_chdb_parity_all_sections_multi_minute_multi_batch(
             assert "publication_state='visible'" in sql
             assert "high_scale_batch_publications" in sql
             assert "cityHash64" not in sql
+        summary_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:summary" in sql)
+        for col in ("br_sum_v", "bl_sum_v", "util_sum_v", "_bl_q", "_mtp_q"):
+            assert re.search(rf"\b{col}\b", summary_sql), col
+        for col in ("br_sum_all", "bl_sum_all", "util_sum_all", "_bl_q_all", "_mtp_q_all", "_med_mtp_all"):
+            assert re.search(rf"\b{col}\b", summary_sql) is None, col
+        country_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:rebuffer_by_country" in sql)
+        assert "mtp_hist_v" in country_sql and re.search(r"\bmedian_mtp\b", country_sql)
+        assert "mtp_hist_all" not in country_sql and re.search(r"\bmedian_mtp_all\b", country_sql) is None
+        sdim_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:session_dims" in sql)
+        assert sdim_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
+        assert "ARRAY JOIN" in sdim_sql
 
         CmcdAggregatesResponse.model_validate(roll_res)
         assert roll_res["has_data"] is True
@@ -936,6 +947,9 @@ def test_cmcd_rollup_chdb_parity_all_sections_multi_minute_multi_batch(
         roll_ov = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), {"overview"}, False)
         assert _rollup_tables_touched(client.calls)
         assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        ov_summary_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:summary" in sql)
+        assert re.search(r"\b_med_mtp_v\b", ov_summary_sql)
+        assert re.search(r"\b_med_mtp_all\b", ov_summary_sql) is None
         for key in (
             "active_sessions",
             "rebuffer_rate",
@@ -998,6 +1012,14 @@ def test_cmcd_rollup_chdb_parity_no_ot_uses_all_prefix_and_bl_without_bs(
         client.calls.clear()
         roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
         assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
+        summary_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:summary" in sql)
+        for col in ("br_sum_all", "bl_sum_all", "util_sum_all", "_bl_q_all", "_mtp_q_all"):
+            assert re.search(rf"\b{col}\b", summary_sql), col
+        for col in ("br_sum_v", "bl_sum_v", "util_sum_v", "_bl_q", "_mtp_q", "_med_mtp_v"):
+            assert re.search(rf"\b{col}\b", summary_sql) is None, col
+        sdim_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:session_dims" in sql)
+        assert sdim_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
+        assert "ARRAY JOIN" in sdim_sql
         assert roll_res["overview"]["rebuffer_rate"] == 0.0
         assert roll_res["overview"]["active_sessions"] == raw_res["overview"]["active_sessions"]
         assert roll_res["overview"]["avg_bitrate"] == raw_res["overview"]["avg_bitrate"]
@@ -1483,7 +1505,8 @@ def test_cmcd_rollup_country_median_ignores_empty_mtp_hist_nan(monkeypatch: pyte
         )
         country_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:rebuffer_by_country" in sql)
         assert "mtp_reqs > 0 AND isFinite(median_mtp)" in country_sql
-        assert "mtp_reqs_all > 0 AND isFinite(median_mtp_all)" in country_sql
+        assert "mtp_reqs_all" not in country_sql
+        assert "median_mtp_all" not in country_sql
         by_country = {r["country"]: r for r in res["rebuffer_by_country"]}
         assert by_country["US"]["session_count"] == 3
         _assert_close_or_eq(by_country["US"]["median_throughput"], 4000.0)
@@ -1511,6 +1534,10 @@ def test_cmcd_rollup_country_median_ignores_empty_mtp_hist_nan(monkeypatch: pyte
         res = hs_cmcd.cmcd_aggregates(
             svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), {"rebuffer_by_country"}, False
         )
+        country_sql_all = next(sql for sql, _ in client.calls if "cmcd_rollup:rebuffer_by_country" in sql)
+        assert "mtp_reqs_all > 0 AND isFinite(median_mtp_all)" in country_sql_all
+        assert "mtp_hist_v" not in country_sql_all
+        assert re.search(r"\bmedian_mtp\b", country_sql_all) is None
         by_country = {r["country"]: r for r in res["rebuffer_by_country"]}
         assert by_country["US"]["session_count"] == 2
         _assert_close_or_eq(by_country["US"]["median_throughput"], 6000.0)

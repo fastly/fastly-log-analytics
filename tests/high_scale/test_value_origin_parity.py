@@ -1366,7 +1366,8 @@ def test_value_summary_hoists_elapsed_us_without_roundtrip(
         assert "_elapsed_us" not in sql
         assert "toFloat64OrNull(custom_fields['elapsed'])" not in sql
     if expect_p99:
-        assert "quantileTDigestState(0.99)(_elapsed_us / 1000.0) AS _p99_state" in sql
+        assert "quantileTDigestState(0.99)(_elapsed_us) AS _p99_state" in sql
+        assert "quantileTDigestMerge(0.99)(_bucket_p99_state) OVER () / 1000.0 AS p99_ms" in sql
     else:
         assert "_p99_state" not in sql
 
@@ -1622,6 +1623,7 @@ def test_value_summary_waf_sig_split_parity_chdb() -> None:
 
             def execute(self, sql: str, params: dict | None = None) -> list[dict[str, Any]]:
                 if "value:combined_buckets" in sql:
+                    assert "custom_fields['waf_sig'] IN (" in sql
                     assert "splitByChar(',', custom_fields['waf_sig'])" in sql
                     assert "splitByRegexp" not in sql
                     out = str(db.query(_bind(sql, params or {}), "JSONEachRow"))
