@@ -22,6 +22,7 @@ _RUST_FN_MAP = {
     "cdn_request_rate_per_10k": "rate_cdn_request_rate_per_10k",
     "kv_class_a_rate_per_million": "rate_kv_class_a_rate_per_million",
     "kv_class_b_rate_per_million": "rate_kv_class_b_rate_per_million",
+    "kv_storage_rate_per_gb_month": "rate_kv_storage_rate_per_gb_month",
     "secret_rate_per_month": "rate_secret_rate_per_month",
 }
 
@@ -38,8 +39,9 @@ def test_backend_config_and_admin_queries_match_pricing_manifest() -> None:
     assert defaults["billing_zone"] == manifest["default_billing_zone"]
     assert defaults["min_billed_days"] == manifest["min_billed_days"]
     for key, value in manifest["rates"].items():
-        if key in defaults:
-            assert defaults[key] == value, key
+        if key == "secret_rate_per_month":
+            continue
+        assert defaults[key] == value, key
 
     admin_src = (_REPO_ROOT / "backend" / "routers" / "admin" / "admin_queries.py").read_text(encoding="utf-8")
     assert "svcconfig.BILLING_ZONE_RATES" in admin_src

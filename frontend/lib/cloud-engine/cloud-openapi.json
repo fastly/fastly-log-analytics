@@ -8025,6 +8025,11 @@
             "exclusiveMinimum": 0,
             "default": 0.55
           },
+          "kv_storage_rate_per_gb_month": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "default": 0.5
+          },
           "secret_rate_per_month": {
             "type": "number",
             "exclusiveMinimum": 0,
@@ -8130,6 +8135,10 @@
             "exclusiveMinimum": 0
           },
           "kv_class_b_rate_per_million": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          },
+          "kv_storage_rate_per_gb_month": {
             "type": "number",
             "exclusiveMinimum": 0
           },

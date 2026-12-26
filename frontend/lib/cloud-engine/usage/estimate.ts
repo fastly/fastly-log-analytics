@@ -186,6 +186,7 @@ export const LIST_PRICE_RATES: EstimateRates = {
   compute_vcpu_rounding_ms: LIST_RATES.compute_vcpu_rounding_ms,
   kv_class_a_rate_per_million: LIST_RATES.kv_class_a_rate_per_million,
   kv_class_b_rate_per_million: LIST_RATES.kv_class_b_rate_per_million,
+  kv_storage_rate_per_gb_month: LIST_RATES.kv_storage_rate_per_gb_month,
   secret_rate_per_month: LIST_RATES.secret_rate_per_month,
 };
 

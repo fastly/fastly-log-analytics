@@ -47,6 +47,7 @@ class _BillingRatesMixin(BaseModel):
     compute_vcpu_rounding_ms: float | None = None
     kv_class_a_rate_per_million: float | None = None
     kv_class_b_rate_per_million: float | None = None
+    kv_storage_rate_per_gb_month: float | None = None
     min_billed_days: int | float | None = None
     billing_zone: str | None = None
 

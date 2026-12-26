@@ -22,6 +22,7 @@ RUN --mount=type=cache,target=/root/.npm npm ci
 
 # Copy shared catalogs alongside the workspace root (next.config.ts sets turbopack.root one level up)
 COPY catalog_data/ /workspace/catalog_data/
+COPY shared/pricing_manifest.json /workspace/shared/pricing_manifest.json
 COPY frontend/ .
 
 ENV NEXT_TELEMETRY_DISABLED=1

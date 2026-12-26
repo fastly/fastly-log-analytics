@@ -4024,6 +4024,8 @@ export interface components {
             kv_class_a_rate_per_million: number;
             /** @default 0.55 */
             kv_class_b_rate_per_million: number;
+            /** @default 0.5 */
+            kv_storage_rate_per_gb_month: number;
             /** @default 5 */
             secret_rate_per_month: number;
             /**
@@ -4053,6 +4055,7 @@ export interface components {
             cdn_request_rate_per_10k?: number;
             kv_class_a_rate_per_million?: number;
             kv_class_b_rate_per_million?: number;
+            kv_storage_rate_per_gb_month?: number;
             secret_rate_per_month?: number;
             /** @enum {string} */
             query_debug_visibility?: "disabled" | "admins" | "analysts" | "both";

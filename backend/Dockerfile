@@ -156,6 +156,7 @@ COPY --from=scorer-builder --chown=app:app /session-scorer.tar.gz ./compute/scor
 COPY --from=scorer-builder /libhs_fast.so /usr/local/lib/libhs_fast.so
 
 COPY --chown=app:app catalog_data/ ./catalog_data/
+COPY --chown=app:app shared/pricing_manifest.json ./shared/pricing_manifest.json
 # backend/core/fos_client.py resolves bundled ASN org names from this frontend asset.
 COPY --chown=app:app frontend/public/geo/asn-names.tsv ./frontend/public/geo/
 COPY --chown=app:app backend/ ./backend/

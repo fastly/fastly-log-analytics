@@ -36,6 +36,9 @@ pub struct UsageLogging {
     /// KV Store Class B (reads), USD per million.
     #[serde(default = "rate_kv_class_b_rate_per_million")]
     pub kv_class_b_rate_per_million: f64,
+    /// KV Store storage, USD per GB-month.
+    #[serde(default = "rate_kv_storage_rate_per_gb_month")]
+    pub kv_storage_rate_per_gb_month: f64,
     /// Secret Store, USD per secret per month.
     #[serde(default = "rate_secret_rate_per_month")]
     pub secret_rate_per_month: f64,
@@ -96,6 +99,10 @@ fn rate_kv_class_b_rate_per_million() -> f64 {
     0.55
 }
 
+fn rate_kv_storage_rate_per_gb_month() -> f64 {
+    0.5
+}
+
 fn rate_secret_rate_per_month() -> f64 {
     5.0
 }
@@ -118,6 +125,7 @@ impl Default for UsageLogging {
             cdn_request_rate_per_10k: rate_cdn_request_rate_per_10k(),
             kv_class_a_rate_per_million: rate_kv_class_a_rate_per_million(),
             kv_class_b_rate_per_million: rate_kv_class_b_rate_per_million(),
+            kv_storage_rate_per_gb_month: rate_kv_storage_rate_per_gb_month(),
             secret_rate_per_month: rate_secret_rate_per_month(),
             query_debug_visibility: default_debug_visibility(),
             api_call_debug_visibility: default_debug_visibility(),
@@ -140,6 +148,7 @@ impl UsageLogging {
             self.cdn_request_rate_per_10k,
             self.kv_class_a_rate_per_million,
             self.kv_class_b_rate_per_million,
+            self.kv_storage_rate_per_gb_month,
             self.secret_rate_per_month,
         ]
         .iter()
@@ -246,6 +255,7 @@ impl<S: StateStore> AuthService<'_, S> {
                     "cdn_request_rate_per_10k" => &mut next.cdn_request_rate_per_10k,
                     "kv_class_a_rate_per_million" => &mut next.kv_class_a_rate_per_million,
                     "kv_class_b_rate_per_million" => &mut next.kv_class_b_rate_per_million,
+                    "kv_storage_rate_per_gb_month" => &mut next.kv_storage_rate_per_gb_month,
                     "secret_rate_per_month" => &mut next.secret_rate_per_month,
                     _ => return Err(Error::InvalidInput),
                 };
