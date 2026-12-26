@@ -300,6 +300,10 @@ export type Rollup = {
   value?: Map<string, Map<string, Map<number, RollupValue>>>;
   /** `filtered_value` rows: `"{filter_field}:{metric}"` → JSON `[filter_value, dim_value]` → bucket start ms → sums. */
   filteredValue?: Map<string, Map<string, Map<number, RollupValue>>>;
+  /** `filtered_net` rows: `"{filter_field}:{dim}"` → JSON `[status, dim_val]` or `[status, country, region]` → sums. */
+  filteredNet?: Map<string, Map<string, RollupAgg>>;
+  /** `filtered_net_series` rows: `"{filter_field}:{dim}"` → JSON `[status, dim_val]` or `[status, country_or_null, city]` → bucket start ms → sums. */
+  filteredNetSeries?: Map<string, Map<string, Map<number, RollupAgg>>>;
   /** `value` `dim_totals` counts: field → requests over every value, kept or cut. */
   valueTotals?: Map<string, number>;
   /** `bins` `dim_totals` counts: field → requests (e.g. `verified_bot`). */
@@ -381,7 +385,7 @@ export type RollupSample = {
   rttUs: number | null;
 };
 
-const KEYED_GROUPS = new Set(["transport", "origin", "urls", "quality", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes", "filtered_rollups", "crawler_ua"]);
+const KEYED_GROUPS = new Set(["transport", "origin", "urls", "quality", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes", "filtered_rollups", "filtered_net", "filtered_net_series", "crawler_ua"]);
 
 /**
  * One field of a `transport`, `origin`, `urls` or `quality` group, or null when
@@ -747,6 +751,8 @@ function guard(rollup: Rollup, loaded: ReadonlySet<string> | undefined): Rollup 
   unloaded("series1", "series1");
   unloaded("value", "value");
   unloaded("filteredValue", "filtered_value");
+  unloaded("filteredNet", "filtered_net");
+  unloaded("filteredNetSeries", "filtered_net_series");
   unloaded("valueTotals", "value", "dim_totals");
   unloaded("binsTotals", "dim_totals");
   unloaded("fieldIpSketches", "all_fields_ip");
@@ -1178,6 +1184,24 @@ export async function decodeRollup(
               if (target) addAgg(target, agg);
               else byBucket.set(t, sumAggs([agg]));
             }
+          } else if (g === "filtered_net") {
+            const root = (rollup.filteredNet ??= new Map());
+            const byVal = root.get(name) ?? new Map<string, RollupAgg>();
+            root.set(name, byVal);
+            const target = byVal.get(valKey);
+            if (target) addAgg(target, agg);
+            else byVal.set(valKey, sumAggs([agg]));
+          } else if (g === "filtered_net_series") {
+            const t = bucketMs(bucket[i]);
+            if (t === null) return null;
+            const root = (rollup.filteredNetSeries ??= new Map());
+            const byVal = root.get(name) ?? new Map<string, Map<number, RollupAgg>>();
+            root.set(name, byVal);
+            const byBucket = byVal.get(valKey) ?? new Map<number, RollupAgg>();
+            byVal.set(valKey, byBucket);
+            const target = byBucket.get(t);
+            if (target) addAgg(target, agg);
+            else byBucket.set(t, sumAggs([agg]));
           }
         }
     }
@@ -1476,6 +1500,25 @@ function mergeKept(
   if (filteredSeries) {
     const target = (out.filteredSeries ??= new Map());
     addSeries(target, filteredSeries, (field) => keep(`filtered_rollups/${field}`));
+  }
+  const filteredNet = own(rollup, "filteredNet");
+  if (filteredNet) {
+    const target = (out.filteredNet ??= new Map());
+    for (const [field, values] of filteredNet) {
+      if (!keep(`filtered_net/${field}`)) continue;
+      const byVal = target.get(field) ?? new Map<string, RollupAgg>();
+      target.set(field, byVal);
+      for (const [value, agg] of values) {
+        const into = byVal.get(value) ?? emptyAgg();
+        byVal.set(value, into);
+        addAgg(into, agg);
+      }
+    }
+  }
+  const filteredNetSeries = own(rollup, "filteredNetSeries");
+  if (filteredNetSeries) {
+    const target = (out.filteredNetSeries ??= new Map());
+    addSeries(target, filteredNetSeries, (field) => keep(`filtered_net_series/${field}`));
   }
 }
 
@@ -1931,6 +1974,8 @@ type EncodedRollup = {
   samples?: [string, number, string | null, number | null, number | null, number | null, (number | null)?][];
   value?: [string, [string, [number, Record<string, number | null>][]][]][];
   filteredValue?: [string, [string, [number, Record<string, number | null>][]][]][];
+  filteredNet?: [string, [string, EncodedAgg][]][];
+  filteredNetSeries?: [string, [string, [number, EncodedAgg][]][]][];
   valueTotals?: [string, number | null][];
   binsTotals?: [string, number | null][];
 };
@@ -2182,6 +2227,17 @@ export function serializeDecodedRollup(rollup: Rollup): ArrayBuffer {
       ]),
     ]);
   }
+  const filteredNet = own(rollup, "filteredNet");
+  if (filteredNet && filteredNet.size > 0) {
+    payload.filteredNet = [...filteredNet].map(([field, values]) => [
+      field,
+      [...values].map(([v, agg]) => [v, encodeAgg(agg)]),
+    ]);
+  }
+  const filteredNetSeries = own(rollup, "filteredNetSeries");
+  if (filteredNetSeries && filteredNetSeries.size > 0) {
+    payload.filteredNetSeries = encodeSeriesMap(filteredNetSeries);
+  }
   const valueTotals = own(rollup, "valueTotals");
   if (valueTotals && valueTotals.size > 0) {
     payload.valueTotals = [...valueTotals].map(([k, n]) => [k, encodeNum(n)]);
@@ -2353,6 +2409,16 @@ export function deserializeDecodedRollup(
     }
     rollup.filteredValue = fvMap;
   }
+  if (raw.filteredNet) {
+    const fnMap = new Map<string, Map<string, RollupAgg>>();
+    for (const [field, values] of raw.filteredNet) {
+      const vMap = new Map<string, RollupAgg>();
+      for (const [v, agg] of values) vMap.set(v, decodeAgg(agg));
+      fnMap.set(field, vMap);
+    }
+    rollup.filteredNet = fnMap;
+  }
+  if (raw.filteredNetSeries) rollup.filteredNetSeries = decodeSeriesMap(raw.filteredNetSeries);
   if (raw.valueTotals) {
     rollup.valueTotals = new Map(raw.valueTotals.map(([k, n]) => [k, decodeNum(n)]));
   }
@@ -3255,6 +3321,8 @@ export function markCacheClassified(rollup: Rollup): Rollup {
   for (const fields of rollup.groups?.values() ?? []) for (const values of fields.values()) for (const agg of values.values()) mark(agg);
   for (const values of rollup.value?.values() ?? []) for (const days of values.values()) for (const sums of days.values()) mark(sums);
   for (const values of rollup.filteredValue?.values() ?? []) for (const buckets of values.values()) for (const sums of buckets.values()) mark(sums);
+  for (const values of rollup.filteredNet?.values() ?? []) for (const agg of values.values()) mark(agg);
+  markKeyed(rollup.filteredNetSeries);
   if (rollup.overview) mark(rollup.overview);
   if (rollup.waterfall) mark(rollup.waterfall);
   return rollup;

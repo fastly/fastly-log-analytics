@@ -38,7 +38,7 @@ import {
 } from "./network";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
 import { NETWORK_RESIDUAL, POP_HEALTH_RESIDUAL, SHIELDING_PREFLIGHT_RESIDUAL } from "./network-residual";
-import { hasFilterValues } from "./rollup-sections";
+import { hasFilterValues, singleLowCardFilter } from "./rollup-sections";
 import { formatAsnDisplayLabel, formatCityCountryLabel, loadAsnNames } from "./asn-names";
 import { resolveCountryName } from "@/lib/format";
 
@@ -778,10 +778,36 @@ function hasAnyNetworkFilter(params: NetworkQueryParams): boolean {
   );
 }
 
+function filteredNetworkStatus(params: NetworkQueryParams): string | null {
+  if (
+    params.filter_country ||
+    params.filter_pop ||
+    (params.filter_asn !== undefined && params.filter_asn !== "")
+  ) {
+    return null;
+  }
+  if (!hasFilterValues(params.filters, params.custom_filters)) return null;
+  const range =
+    params.start_time !== undefined || params.end_time !== undefined ? params : undefined;
+  const filter = singleLowCardFilter(params.filters, params.custom_filters, range, {
+    requireHourAlignment: false,
+  });
+  return filter?.field === "status" ? filter.value : null;
+}
+
 /** Whether summaries may answer this read at all, before any range or listing is resolved. */
 export function networkRollupEligible(path: string, params: NetworkQueryParams): boolean {
   if (params.network_residual || params.quality_parts?.length) return false;
-  if (hasAnyNetworkFilter(params)) return false;
+  if (hasAnyNetworkFilter(params)) {
+    if (filteredNetworkStatus(params) === null) return false;
+    if (path === "/api/network/bundle") return canServeBundleFromRollup(params.sections, params.map_asn);
+    if (path === "/api/network-health") {
+      return Boolean(params.sections?.length) && params.sections!.every((section) =>
+        HEALTH_SECTIONS.has(section) ||
+        (MAP_SECTIONS.has(section) && (!params.map_asn || params.map_asn === "all")));
+    }
+    return path === "/api/network-quality";
+  }
   if (path === "/api/network/bundle") return canServeBundleFromRollup(params.sections, params.map_asn);
   if (path === "/api/network-health") return canServeHealthFromRollup(params.sections, params.map_asn);
   return path === "/api/network-quality";
@@ -841,6 +867,229 @@ export const NETWORK_SUMMARY_SPEC = defineSummarySpec({
   },
   wholeBelowBytes: 512 * 1024,
 });
+
+export const FILTERED_NETWORK_SUMMARY_SPEC = defineSummarySpec({
+  groups: ["filtered_net", "filtered_net_series", "dim_totals", "ins_source"],
+  columns: [
+    "label", "requests", "count", "status_5xx", "cache_hits", "miss_requests", CACHE_V2_COLUMN,
+    "resp_bytes_sum", "rtt_sum", "rtt_count", "ploss_sum", "ploss_count", "cwnd_sum", "cwnd_count",
+    "rttvar_sum", "rttvar_count", "retrans_count", "lat_sum", "lon_sum", "geo_count",
+    "delivery_rate_sum", "delivery_rate_count", "throughput_sum", "throughput_count",
+    "rtt_hist", "ttfb_hist",
+  ],
+  only: {
+    label: ["filtered_net", "filtered_net_series"],
+    requests: ["filtered_net", "filtered_net_series"],
+    count: ["filtered_net"],
+    status_5xx: ["filtered_net", "filtered_net_series"],
+    cache_hits: ["filtered_net"],
+    miss_requests: ["filtered_net"],
+    [CACHE_V2_COLUMN]: ["filtered_net", "filtered_net_series"],
+    resp_bytes_sum: ["filtered_net"],
+    rtt_sum: ["filtered_net", "filtered_net_series"],
+    rtt_count: ["filtered_net", "filtered_net_series"],
+    ploss_sum: ["filtered_net", "filtered_net_series"],
+    ploss_count: ["filtered_net", "filtered_net_series"],
+    cwnd_sum: ["filtered_net"],
+    cwnd_count: ["filtered_net"],
+    rttvar_sum: ["filtered_net"],
+    rttvar_count: ["filtered_net"],
+    retrans_count: ["filtered_net"],
+    lat_sum: ["filtered_net_series"],
+    lon_sum: ["filtered_net_series"],
+    geo_count: ["filtered_net_series"],
+    delivery_rate_sum: ["filtered_net"],
+    delivery_rate_count: ["filtered_net"],
+    throughput_sum: ["filtered_net"],
+    throughput_count: ["filtered_net"],
+    rtt_hist: ["filtered_net", "filtered_net_series"],
+    ttfb_hist: ["filtered_net"],
+  },
+  fields: {
+    filtered_net: [
+      "status:country", "status:asn", "status:pop", "status:proto",
+      "status:q_overall", "status:q_region", "status:q_asn",
+      "status:t_overall", "status:t_proto", "status:t_connection",
+    ],
+    filtered_net_series: [
+      "status:overall", "status:asn", "status:city", "status:metro_city",
+    ],
+    ins_source: ["!sampling:unsampled_v2"],
+  },
+  wholeBelowBytes: 512 * 1024,
+});
+
+type FilteredKeyKind = "pair" | "triple_str" | "triple_nullable";
+
+const FILTERED_NET_MAPPINGS = [
+  ["status:country", "dims", "country", "pair"],
+  ["status:asn", "dims", "asn", "pair"],
+  ["status:pop", "dims", "pop", "pair"],
+  ["status:proto", "dims", "proto", "pair"],
+  ["status:q_overall", "quality", "overall", "pair"],
+  ["status:q_region", "quality", "region", "triple_str"],
+  ["status:q_asn", "quality", "asn", "pair"],
+  ["status:t_overall", "transport", "overall", "pair"],
+  ["status:t_proto", "transport", "proto", "pair"],
+  ["status:t_connection", "transport", "connection", "pair"],
+] as const satisfies readonly (readonly [string, "dims" | "quality" | "transport", string, FilteredKeyKind])[];
+
+const FILTERED_NET_SERIES_MAPPINGS = [
+  ["status:overall", "overall", "pair"],
+  ["status:asn", "asn", "pair"],
+  ["status:city", "city", "triple_nullable"],
+  ["status:metro_city", "metro_city", "triple_nullable"],
+] as const satisfies readonly (readonly [string, string, FilteredKeyKind])[];
+
+function decodeFilteredNetKey(rawKey: string, status: string, kind: FilteredKeyKind): string | null | false {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawKey);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(parsed) || typeof parsed[0] !== "string") return false;
+  if (kind === "pair") {
+    if (parsed.length !== 2 || typeof parsed[1] !== "string") return false;
+    return parsed[0] === status ? parsed[1] : null;
+  }
+  if (parsed.length !== 3 || typeof parsed[2] !== "string") return false;
+  if (kind === "triple_str") {
+    if (typeof parsed[1] !== "string") return false;
+  } else if (parsed[1] !== null && typeof parsed[1] !== "string") {
+    return false;
+  }
+  return parsed[0] === status ? JSON.stringify([parsed[1], parsed[2]]) : null;
+}
+
+function projectFilteredNetRollup(
+  result: RollupResult,
+  status: string,
+  path: string,
+  params: NetworkQueryParams,
+): RollupResult | null {
+  const { rollup } = result;
+  if (rollup.loaded && (!rollup.loaded.has("filtered_net") || !rollup.loaded.has("filtered_net_series"))) {
+    return null;
+  }
+  const sourcePresent = rollup.present;
+  if (!sourcePresent?.size) return null;
+
+  const sections = params.sections ?? [];
+  const isBundle = path === "/api/network/bundle";
+  const isQuality = path === "/api/network-quality";
+  const wantsCoreHealth = !isQuality && sections.some((section) => HEALTH_SECTIONS.has(section) && (isBundle || section !== "buckets"));
+  const wantsMap = !isQuality && sections.some((section) => MAP_SECTIONS.has(section));
+  const wantsPop = isBundle && sections.includes("pop_health");
+  const wantsTransport = isBundle && sections.includes("transport");
+  const wantsQuality = isQuality || (isBundle && sections.includes("quality"));
+
+  const required: string[] = [];
+  if (wantsCoreHealth) {
+    required.push(
+      "filtered_net/status:country",
+      "filtered_net/status:asn",
+      "filtered_net_series/status:overall",
+      "filtered_net_series/status:asn",
+    );
+  }
+  if (wantsMap && !wantsCoreHealth) {
+    required.push("filtered_net_series/status:overall", "filtered_net_series/status:city");
+  }
+  if (wantsPop) required.push("filtered_net/status:pop");
+  if (wantsTransport) required.push("filtered_net/status:t_overall", "filtered_net/status:t_proto");
+  if (wantsQuality) {
+    required.push(
+      "filtered_net/status:country",
+      "filtered_net/status:asn",
+      "filtered_net/status:pop",
+      "filtered_net/status:proto",
+      "filtered_net_series/status:overall",
+    );
+  }
+  if (required.some((key) => !sourcePresent.has(key))) return null;
+
+  const dims = new Map<string, Map<string, RollupAgg>>();
+  const series = new Map<string, Map<string, Map<number, RollupAgg>>>();
+  const groups = new Map<string, Map<string, Map<string, RollupAgg>>>();
+  const present = new Set<string>();
+  const truncated = new Set<string>();
+  const missingRanges = new Map<string, { startMs: number; endMs: number }>();
+
+  if (sourcePresent.has(UNSAMPLED_SOURCE_COVERAGE)) {
+    present.add(UNSAMPLED_SOURCE_COVERAGE);
+  }
+
+  for (const [srcField, dstGroup, dstField, kind] of FILTERED_NET_MAPPINGS) {
+    const srcKey = `filtered_net/${srcField}`;
+    const dstKey = `${dstGroup}/${dstField}`;
+    if (!sourcePresent.has(srcKey)) {
+      const span = result.missingRanges?.get(srcKey);
+      if (span) missingRanges.set(dstKey, span);
+      continue;
+    }
+    present.add(dstKey);
+    if (rollup.truncated.has(srcKey)) truncated.add(dstKey);
+    let target: Map<string, RollupAgg>;
+    if (dstGroup === "dims") {
+      target = new Map<string, RollupAgg>();
+      dims.set(dstField, target);
+    } else {
+      const fields = groups.get(dstGroup) ?? new Map<string, Map<string, RollupAgg>>();
+      groups.set(dstGroup, fields);
+      target = new Map<string, RollupAgg>();
+      fields.set(dstField, target);
+    }
+    for (const [rawKey, agg] of rollup.filteredNet?.get(srcField) ?? []) {
+      const projectedKey = decodeFilteredNetKey(rawKey, status, kind);
+      if (projectedKey === false) return null;
+      if (projectedKey === null) continue;
+      const prev = target.get(projectedKey);
+      target.set(projectedKey, prev ? sumAggs([prev, agg]) : agg);
+    }
+  }
+
+  for (const [srcField, dstField, kind] of FILTERED_NET_SERIES_MAPPINGS) {
+    const srcKey = `filtered_net_series/${srcField}`;
+    const dstKey = `series5/${dstField}`;
+    if (!sourcePresent.has(srcKey)) {
+      const span = result.missingRanges?.get(srcKey);
+      if (span) missingRanges.set(dstKey, span);
+      continue;
+    }
+    present.add(dstKey);
+    if (rollup.truncated.has(srcKey)) truncated.add(dstKey);
+    const target = new Map<string, Map<number, RollupAgg>>();
+    series.set(dstField, target);
+    for (const [rawKey, buckets] of rollup.filteredNetSeries?.get(srcField) ?? []) {
+      const projectedKey = decodeFilteredNetKey(rawKey, status, kind);
+      if (projectedKey === false) return null;
+      if (projectedKey === null) continue;
+      const dstBuckets = target.get(projectedKey) ?? new Map<number, RollupAgg>();
+      target.set(projectedKey, dstBuckets);
+      for (const [t, agg] of buckets) {
+        const prev = dstBuckets.get(t);
+        dstBuckets.set(t, prev ? sumAggs([prev, agg]) : agg);
+      }
+    }
+  }
+
+  return {
+    rollup: {
+      dims,
+      series,
+      seriesStepMs: rollup.seriesStepMs,
+      fields: new Map(),
+      groups,
+      truncated,
+      present,
+      samples: [],
+    },
+    dataFromMs: result.dataFromMs,
+    dataThroughMs: result.dataThroughMs,
+    missingRanges,
+  };
+}
 
 export const POP_HEALTH_SUMMARY_SPEC = defineSummarySpec({
   groups: ["dims", "dim_totals"],
@@ -1015,8 +1264,11 @@ export async function networkFromRollup(
     path === "/api/network-health" &&
     params.sections?.length === 1 &&
     params.sections[0] === "shielding_analysis";
+  const statusFilter = filteredNetworkStatus(params);
   // Reuse NETWORK_SUMMARY_SPEC for standalone shielding so it hits the warm projection and decoded rollup from bundleQuery.
-  const effectiveSpec = spec === undefined ? NETWORK_SUMMARY_SPEC : spec;
+  const effectiveSpec = spec === undefined
+    ? (statusFilter !== null ? FILTERED_NETWORK_SUMMARY_SPEC : NETWORK_SUMMARY_SPEC)
+    : spec;
   if (shieldingPreflight) {
     return standaloneShielding(params, source, fromMs, toMs, effectiveSpec ?? undefined, signal, options?.rollupManifest);
   }
@@ -1026,13 +1278,18 @@ export async function networkFromRollup(
       toMs,
       signal,
       spec: effectiveSpec ?? undefined,
-      residual: NETWORK_RESIDUAL,
+      ...(statusFilter === null ? { residual: NETWORK_RESIDUAL } : {}),
       ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
     }),
     loadAsnNames(),
   ]);
   if (!result) return null;
-  const mixedKeys = missingMixedNetworkKeys(result, path, params);
+  if (statusFilter !== null) {
+    const projected = projectFilteredNetRollup(result, statusFilter, path, params);
+    if (!projected) return null;
+    result = projected;
+  }
+  const mixedKeys = statusFilter === null ? missingMixedNetworkKeys(result, path, params) : [];
   if (mixedKeys.length > 0) {
     const replanned = await queryRollup(source, {
       fromMs,
@@ -1070,6 +1327,7 @@ export async function networkFromRollup(
     if (sections.includes("transport") && transport === null) return null;
     let pops = sections.includes("pop_health") ? popHealthFromRollup(result) : null;
     if (sections.includes("pop_health") && pops === null) {
+      if (statusFilter !== null) return null;
       // Reuse Pass 1's spec (NETWORK_SUMMARY_SPEC is a strict superset of POP_HEALTH_SUMMARY_SPEC)
       // so decoded summary rollups and projections stay warm instead of re-fetching under a second spec id.
       const popsResult = await queryRollup(source, {

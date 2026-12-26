@@ -11,8 +11,10 @@ import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import type { ManifestFile } from "./dashboard/manifest";
 import {
   decodeRollup,
+  deserializeDecodedRollup,
   markCacheClassified,
   mergeRollups,
+  serializeDecodedRollup,
   type Rollup,
   type RollupResult,
 } from "./dashboard/rollup-query";
@@ -28,9 +30,11 @@ import { handleNetworkRequest, queryNetworkHealth, queryNetworkQuality, queryPop
 import { NETWORK_RESIDUAL, POP_HEALTH_RESIDUAL, SHIELDING_PREFLIGHT_RESIDUAL } from "./network-residual";
 import {
   canServeHealthFromRollup,
+  FILTERED_NETWORK_SUMMARY_SPEC,
   isNetworkPartial,
   mapFromRollup,
   mergeNetworkPartial,
+  NETWORK_SUMMARY_SPEC,
   networkFromRollup,
   networkHealthFromRollup,
   networkRollupEligible,
@@ -1261,4 +1265,850 @@ describe("networkFromRollup", () => {
     for (const f of h0Raw) expect(s.log.files).toContain(f.key);
     for (const f of h1Raw) expect(s.log.files).not.toContain(f.key);
   });
+});
+
+describe("filtered_net status-filtered network rollups", () => {
+  const status200 = { status: { mode: "include" as const, values: ["200"] } };
+  const status404 = { status: { mode: "include" as const, values: ["404"] } };
+  const win = WINDOWS[0];
+  const t0 = Date.parse(win.start);
+  const t1 = t0 + 300_000;
+  const unifiedSections = [
+    ...SECTIONS,
+    "cities",
+    "map_buckets",
+    "pop_health",
+    "quality",
+    "transport",
+  ];
+
+  function buildFilteredNetSummary(opts: {
+    startMs?: number;
+    includeUnsampledProof?: boolean;
+    stalePopV2?: boolean;
+    truncatedFields?: readonly string[];
+    omitFields?: readonly string[];
+    includeStatus404?: boolean;
+    includeFilteredNet?: boolean;
+    includeFilteredNetSeries?: boolean;
+  } = {}): ArrayBuffer {
+    const startMs = opts.startMs ?? t0;
+    const t = new Date(startMs);
+    const tNext = new Date(startMs + 300_000);
+    const truncatedSet = new Set(opts.truncatedFields ?? []);
+    const omitSet = new Set(opts.omitFields ?? []);
+    const includeNet = opts.includeFilteredNet ?? true;
+    const includeSeries = opts.includeFilteredNetSeries ?? true;
+    const include404 = opts.includeStatus404 ?? true;
+
+    const rtt20 = new Histogram();
+    rtt20.add(20_000, 10);
+    const rtt20Bytes = rtt20.toBytes()!;
+    const rtt40 = new Histogram();
+    rtt40.add(40_000, 10);
+    const rtt40Bytes = rtt40.toBytes()!;
+    const rtt60 = new Histogram();
+    rtt60.add(60_000, 6);
+    const rtt60Bytes = rtt60.toBytes()!;
+    const rtt200 = new Histogram();
+    rtt200.add(200_000, 5);
+    const rtt200Bytes = rtt200.toBytes()!;
+    const ttfb50 = new Histogram();
+    ttfb50.add(50_000, 10);
+    const ttfb50Bytes = ttfb50.toBytes()!;
+
+    type Row = {
+      bundle: string;
+      bucket: Date;
+      field: string;
+      value: string;
+      requests: number;
+      cache_state_v2_requests?: number;
+      count?: number;
+      status_5xx?: number;
+      cache_hits?: number;
+      miss_requests?: number;
+      resp_bytes_sum?: number;
+      rtt_sum?: number;
+      rtt_count?: number;
+      ploss_sum?: number;
+      ploss_count?: number;
+      cwnd_sum?: number;
+      cwnd_count?: number;
+      rttvar_sum?: number;
+      rttvar_count?: number;
+      retrans_count?: number;
+      delivery_rate_sum?: number;
+      delivery_rate_count?: number;
+      throughput_sum?: number;
+      throughput_count?: number;
+      lat_sum?: number;
+      lon_sum?: number;
+      geo_count?: number;
+      label?: string | null;
+      truncated?: boolean | null;
+      rtt_hist?: Uint8Array | null;
+      ttfb_hist?: Uint8Array | null;
+    };
+
+    const rows: Row[] = [];
+    const addTotal = (bundle: string, field: string, requests: number) => {
+      if (omitSet.has(`${bundle}/${field}`)) return;
+      rows.push({
+        bundle: "dim_totals",
+        bucket: t,
+        field,
+        value: bundle,
+        requests,
+        truncated: truncatedSet.has(`${bundle}/${field}`),
+      });
+    };
+    const addRow = (row: Row) => {
+      if (omitSet.has(`${row.bundle}/${row.field}`)) return;
+      rows.push(row);
+    };
+
+    if (opts.includeUnsampledProof !== false) {
+      rows.push({
+        bundle: "dim_totals",
+        bucket: t,
+        field: "!sampling:unsampled_v2",
+        value: "ins_source",
+        requests: 0,
+        truncated: false,
+      });
+    }
+
+    if (includeNet) {
+      for (const field of [
+        "status:country",
+        "status:asn",
+        "status:pop",
+        "status:proto",
+        "status:q_overall",
+        "status:q_region",
+        "status:q_asn",
+        "status:t_overall",
+        "status:t_proto",
+        "status:t_connection",
+      ]) {
+        addTotal("filtered_net", field, include404 ? 15 : 10);
+      }
+      addRow({
+        bundle: "filtered_net",
+        bucket: t,
+        field: "status:country",
+        value: JSON.stringify(["200", "US"]),
+        requests: 10,
+        cache_state_v2_requests: 10,
+        status_5xx: 0,
+        rtt_sum: 200_000,
+        rtt_count: 10,
+        ploss_sum: 0.1,
+        ploss_count: 10,
+        cwnd_sum: 100,
+        cwnd_count: 10,
+        rttvar_sum: 20_000,
+        rttvar_count: 10,
+        retrans_count: 1,
+        rtt_hist: rtt20Bytes,
+      });
+      addRow({
+        bundle: "filtered_net",
+        bucket: t,
+        field: "status:asn",
+        value: JSON.stringify(["200", "13335"]),
+        requests: 10,
+        cache_state_v2_requests: 10,
+        status_5xx: 0,
+        rtt_sum: 200_000,
+        rtt_count: 10,
+        ploss_sum: 0.1,
+        ploss_count: 10,
+        cwnd_sum: 100,
+        cwnd_count: 10,
+        label: "CLOUDFLARENET",
+        rtt_hist: rtt20Bytes,
+      });
+      addRow({
+        bundle: "filtered_net",
+        bucket: t,
+        field: "status:pop",
+        value: JSON.stringify(["200", "IAD"]),
+        requests: 10,
+        cache_state_v2_requests: opts.stalePopV2 ? 9 : 10,
+        status_5xx: 0,
+        cache_hits: 6,
+        miss_requests: 4,
+        resp_bytes_sum: 50_000,
+        rtt_sum: 200_000,
+        rtt_count: 10,
+        ploss_sum: 0.1,
+        ploss_count: 10,
+        rtt_hist: rtt20Bytes,
+        ttfb_hist: ttfb50Bytes,
+      });
+      addRow({
+        bundle: "filtered_net",
+        bucket: t,
+        field: "status:proto",
+        value: JSON.stringify(["200", "HTTP/2"]),
+        requests: 10,
+        cache_state_v2_requests: 10,
+        rtt_sum: 200_000,
+        rtt_count: 10,
+      });
+      addRow({
+        bundle: "filtered_net",
+        bucket: t,
+        field: "status:q_overall",
+        value: JSON.stringify(["200", ""]),
+        requests: 10,
+        cache_state_v2_requests: 10,
+        throughput_sum: 125.5,
+        throughput_count: 10,
+      });
+      addRow({
+        bundle: "filtered_net",
+        bucket: t,
+        field: "status:q_region",
+        value: JSON.stringify(["200", "US", "VA"]),
+        requests: 6,
+        cache_state_v2_requests: 6,
+        rtt_sum: 120_000,
+        rtt_count: 6,
+      });
+      addRow({
+        bundle: "filtered_net",
+        bucket: t,
+        field: "status:q_region",
+        value: JSON.stringify(["200", "CA", "ON"]),
+        requests: 4,
+        cache_state_v2_requests: 4,
+        rtt_sum: 80_000,
+        rtt_count: 4,
+      });
+      addRow({
+        bundle: "filtered_net",
+        bucket: t,
+        field: "status:q_asn",
+        value: JSON.stringify(["200", "13335"]),
+        requests: 6,
+        cache_state_v2_requests: 6,
+        ploss_sum: 0.06,
+        ploss_count: 6,
+        rttvar_sum: 12_000,
+        rttvar_count: 6,
+      });
+      addRow({
+        bundle: "filtered_net",
+        bucket: t,
+        field: "status:t_overall",
+        value: JSON.stringify(["200", ""]),
+        requests: 10,
+        cache_state_v2_requests: 10,
+        resp_bytes_sum: 50_000,
+        ploss_sum: 0.1,
+        ploss_count: 10,
+        delivery_rate_sum: 12_500_000,
+        delivery_rate_count: 10,
+        rtt_hist: rtt20Bytes,
+      });
+      addRow({
+        bundle: "filtered_net",
+        bucket: t,
+        field: "status:t_proto",
+        value: JSON.stringify(["200", "HTTP/2"]),
+        requests: 6,
+        cache_state_v2_requests: 6,
+      });
+      addRow({
+        bundle: "filtered_net",
+        bucket: t,
+        field: "status:t_proto",
+        value: JSON.stringify(["200", "HTTP/3"]),
+        requests: 4,
+        cache_state_v2_requests: 4,
+      });
+      addRow({
+        bundle: "filtered_net",
+        bucket: t,
+        field: "status:t_connection",
+        value: JSON.stringify(["200", "tcp"]),
+        requests: 6,
+        cache_state_v2_requests: 6,
+        count: 6,
+        retrans_count: 1,
+      });
+      addRow({
+        bundle: "filtered_net",
+        bucket: t,
+        field: "status:t_connection",
+        value: JSON.stringify(["200", "quic"]),
+        requests: 4,
+        cache_state_v2_requests: 4,
+        count: 0,
+        retrans_count: 0,
+      });
+
+      if (include404) {
+        addRow({
+          bundle: "filtered_net",
+          bucket: t,
+          field: "status:country",
+          value: JSON.stringify(["404", "DE"]),
+          requests: 5,
+          cache_state_v2_requests: 5,
+          rtt_sum: 1_000_000,
+          rtt_count: 5,
+          rtt_hist: rtt200Bytes,
+        });
+        addRow({
+          bundle: "filtered_net",
+          bucket: t,
+          field: "status:asn",
+          value: JSON.stringify(["404", "64512"]),
+          requests: 5,
+          cache_state_v2_requests: 5,
+          rtt_sum: 1_000_000,
+          rtt_count: 5,
+          rtt_hist: rtt200Bytes,
+        });
+        addRow({
+          bundle: "filtered_net",
+          bucket: t,
+          field: "status:pop",
+          value: JSON.stringify(["404", "FRA"]),
+          requests: 5,
+          cache_state_v2_requests: 5,
+          resp_bytes_sum: 25_000,
+          rtt_sum: 1_000_000,
+          rtt_count: 5,
+          rtt_hist: rtt200Bytes,
+        });
+        addRow({
+          bundle: "filtered_net",
+          bucket: t,
+          field: "status:t_overall",
+          value: JSON.stringify(["404", ""]),
+          requests: 5,
+          cache_state_v2_requests: 5,
+          resp_bytes_sum: 25_000,
+          rtt_hist: rtt200Bytes,
+        });
+      }
+    }
+
+    if (includeSeries) {
+      for (const field of ["status:overall", "status:asn", "status:city", "status:metro_city"]) {
+        addTotal("filtered_net_series", field, include404 ? 15 : 10);
+      }
+      addRow({
+        bundle: "filtered_net_series",
+        bucket: t,
+        field: "status:overall",
+        value: JSON.stringify(["200", ""]),
+        requests: 6,
+        cache_state_v2_requests: 6,
+        status_5xx: 0,
+        rtt_sum: 120_000,
+        rtt_count: 6,
+        ploss_sum: 0.06,
+        ploss_count: 6,
+        rtt_hist: rtt20Bytes,
+      });
+      addRow({
+        bundle: "filtered_net_series",
+        bucket: tNext,
+        field: "status:overall",
+        value: JSON.stringify(["200", ""]),
+        requests: 4,
+        cache_state_v2_requests: 4,
+        status_5xx: 0,
+        rtt_sum: 80_000,
+        rtt_count: 4,
+        ploss_sum: 0.04,
+        ploss_count: 4,
+        rtt_hist: rtt20Bytes,
+      });
+      addRow({
+        bundle: "filtered_net_series",
+        bucket: t,
+        field: "status:asn",
+        value: JSON.stringify(["200", "13335"]),
+        requests: 10,
+        cache_state_v2_requests: 10,
+        status_5xx: 0,
+        rtt_sum: 200_000,
+        rtt_count: 10,
+        ploss_sum: 0.1,
+        ploss_count: 10,
+        rtt_hist: rtt20Bytes,
+      });
+      addRow({
+        bundle: "filtered_net_series",
+        bucket: t,
+        field: "status:city",
+        value: JSON.stringify(["200", "US", "Ashburn"]),
+        requests: 6,
+        cache_state_v2_requests: 6,
+        status_5xx: 0,
+        rtt_sum: 360_000,
+        rtt_count: 6,
+        ploss_sum: 0.06,
+        ploss_count: 6,
+        lat_sum: 6 * 39.04,
+        lon_sum: 6 * -77.49,
+        geo_count: 6,
+        label: "511",
+        rtt_hist: rtt60Bytes,
+      });
+      addRow({
+        bundle: "filtered_net_series",
+        bucket: t,
+        field: "status:city",
+        value: JSON.stringify(["200", null, "Mystery"]),
+        requests: 4,
+        cache_state_v2_requests: 4,
+        status_5xx: 0,
+        rtt_sum: 80_000,
+        rtt_count: 4,
+        ploss_sum: 0.04,
+        ploss_count: 4,
+        lat_sum: 0,
+        lon_sum: 0,
+        geo_count: 0,
+        label: null,
+        rtt_hist: rtt40Bytes,
+      });
+      addRow({
+        bundle: "filtered_net_series",
+        bucket: t,
+        field: "status:metro_city",
+        value: JSON.stringify(["200", "US", "Ashburn"]),
+        requests: 6,
+        cache_state_v2_requests: 6,
+        status_5xx: 0,
+        rtt_sum: 360_000,
+        rtt_count: 6,
+        ploss_sum: 0.06,
+        ploss_count: 6,
+        label: "511",
+        rtt_hist: rtt60Bytes,
+      });
+      if (include404) {
+        addRow({
+          bundle: "filtered_net_series",
+          bucket: t,
+          field: "status:overall",
+          value: JSON.stringify(["404", ""]),
+          requests: 5,
+          cache_state_v2_requests: 5,
+          rtt_sum: 1_000_000,
+          rtt_count: 5,
+          rtt_hist: rtt200Bytes,
+        });
+      }
+    }
+
+    const intCol = (name: string, pick: (row: Row) => number | undefined) => ({
+      name,
+      type: "INT64" as const,
+      data: rows.map((row) => {
+        const value = pick(row);
+        return value === undefined ? null : BigInt(value);
+      }),
+    });
+    const dblCol = (name: string, pick: (row: Row) => number | undefined) => ({
+      name,
+      type: "DOUBLE" as const,
+      data: rows.map((row) => pick(row) ?? null),
+    });
+
+    return parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+        { name: "bucket", type: "TIMESTAMP", data: rows.map((r) => r.bucket) },
+        { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+        { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+        { name: "label", type: "STRING", data: rows.map((r) => r.label ?? null) },
+        { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated ?? null) },
+        intCol("requests", (r) => r.requests),
+        intCol("cache_state_v2_requests", (r) => r.cache_state_v2_requests),
+        intCol("count", (r) => r.count),
+        intCol("status_5xx", (r) => r.status_5xx),
+        intCol("cache_hits", (r) => r.cache_hits),
+        intCol("miss_requests", (r) => r.miss_requests),
+        intCol("resp_bytes_sum", (r) => r.resp_bytes_sum),
+        intCol("rtt_sum", (r) => r.rtt_sum),
+        intCol("rtt_count", (r) => r.rtt_count),
+        dblCol("ploss_sum", (r) => r.ploss_sum),
+        intCol("ploss_count", (r) => r.ploss_count),
+        intCol("cwnd_sum", (r) => r.cwnd_sum),
+        intCol("cwnd_count", (r) => r.cwnd_count),
+        intCol("rttvar_sum", (r) => r.rttvar_sum),
+        intCol("rttvar_count", (r) => r.rttvar_count),
+        intCol("retrans_count", (r) => r.retrans_count),
+        dblCol("delivery_rate_sum", (r) => r.delivery_rate_sum),
+        intCol("delivery_rate_count", (r) => r.delivery_rate_count),
+        dblCol("throughput_sum", (r) => r.throughput_sum),
+        intCol("throughput_count", (r) => r.throughput_count),
+        dblCol("lat_sum", (r) => r.lat_sum),
+        dblCol("lon_sum", (r) => r.lon_sum),
+        intCol("geo_count", (r) => r.geo_count),
+        { name: "rtt_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.rtt_hist ?? null) },
+        { name: "ttfb_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.ttfb_hist ?? null) },
+      ],
+    });
+  }
+
+  const singleSource = (buf: ArrayBuffer, file: ManifestFile = win) =>
+    fixtureSource([fixturePage([RAW[0]])], { [file.key]: buf }, { json: [], files: [] }, [fixturePage([file])]);
+
+  it("keeps unfiltered NETWORK_SUMMARY_SPEC free of filtered_net groups and configures FILTERED_NETWORK_SUMMARY_SPEC", () => {
+    expect(NETWORK_SUMMARY_SPEC.groups.has("filtered_net")).toBe(false);
+    expect(NETWORK_SUMMARY_SPEC.groups.has("filtered_net_series")).toBe(false);
+    expect([...FILTERED_NETWORK_SUMMARY_SPEC.groups].sort()).toEqual([
+      "dim_totals",
+      "filtered_net",
+      "filtered_net_series",
+      "ins_source",
+    ]);
+    expect([...(FILTERED_NETWORK_SUMMARY_SPEC.fields?.get("filtered_net") ?? [])].sort()).toEqual([
+      "status:asn",
+      "status:country",
+      "status:pop",
+      "status:proto",
+      "status:q_asn",
+      "status:q_overall",
+      "status:q_region",
+      "status:t_connection",
+      "status:t_overall",
+      "status:t_proto",
+    ]);
+    expect([...(FILTERED_NETWORK_SUMMARY_SPEC.fields?.get("filtered_net_series") ?? [])].sort()).toEqual([
+      "status:asn",
+      "status:city",
+      "status:metro_city",
+      "status:overall",
+    ]);
+    expect([...(FILTERED_NETWORK_SUMMARY_SPEC.fields?.get("ins_source") ?? [])]).toEqual([
+      "!sampling:unsampled_v2",
+    ]);
+  });
+
+  it("accepts only single exact status include filters and rejects all other filters and modes", () => {
+    const unalignedRange = {
+      start_time: new Date(t0 + 60_000).toISOString(),
+      end_time: new Date(t1 + 120_000).toISOString(),
+    };
+    expect(networkRollupEligible("/api/network-health", { ...unalignedRange, sections: SECTIONS, filters: status200 })).toBe(true);
+    expect(networkRollupEligible("/api/network-health", { ...unalignedRange, sections: MAP, map_asn: "all", filters: status200 })).toBe(true);
+    expect(networkRollupEligible("/api/network-quality", { ...unalignedRange, filters: status200 })).toBe(true);
+    expect(networkRollupEligible("/api/network/bundle", { ...unalignedRange, sections: unifiedSections, filters: status200 })).toBe(true);
+
+    // Rejected filters, flags, and sections
+    for (const params of [
+      { sections: SECTIONS, filters: { proto: { mode: "include" as const, values: ["HTTP/2"] } } },
+      { sections: SECTIONS, filters: { country: { mode: "include" as const, values: ["US"] } } },
+      { sections: SECTIONS, filters: { pop: { mode: "include" as const, values: ["IAD"] } } },
+      { sections: SECTIONS, filters: { asn: { mode: "include" as const, values: ["13335"] } } },
+      { sections: SECTIONS, filters: status200, filter_country: "US" },
+      { sections: SECTIONS, filters: status200, filter_pop: "IAD" },
+      { sections: SECTIONS, filters: status200, filter_asn: 13335 },
+      { sections: SECTIONS, filters: status200, custom_filters: { tier: { mode: "include" as const, values: ["paid"] } } },
+      { sections: SECTIONS, filters: { ...status200, country: { mode: "include" as const, values: ["US"] } } },
+      { sections: SECTIONS, filters: { status: { mode: "include" as const, values: ["200", "404"] } } },
+      { sections: SECTIONS, filters: { status: { mode: "exclude" as const, values: ["200"] } } },
+      { sections: SECTIONS, filters: { status: { mode: "include" as const, values: ["2*"] } } },
+      { sections: SECTIONS, filters: status200, network_residual: true },
+      { sections: SECTIONS, filters: status200, quality_parts: ["region" as const] },
+      { sections: MAP, map_asn: "13335", filters: status200 },
+      { sections: ["shielding_analysis"], filters: status200 },
+      { sections: SECTIONS, filters: status200, start_time: win.end, end_time: win.start },
+    ] as Parameters<typeof networkRollupEligible>[1][]) {
+      expect(networkRollupEligible("/api/network-health", params), JSON.stringify(params)).toBe(false);
+    }
+    expect(networkRollupEligible("/api/network/bundle", { sections: ["shielding_analysis"], filters: status200 })).toBe(false);
+    expect(networkRollupEligible("/api/network-quality", { filters: status200, network_residual: true })).toBe(false);
+    expect(networkRollupEligible("/api/network-quality", { filters: { proto: { mode: "include", values: ["HTTP/2"] } } })).toBe(false);
+  });
+
+  it("serves status:200 health, map, quality, pop_health, transport, and bundle from filtered_net* without mixing 404 rows", async () => {
+    const buf = buildFilteredNetSummary();
+    const params = { start_time: win.start, end_time: win.end, bucket_seconds: 900, top_n: 30, region_country: "US", filters: status200 };
+
+    const health = await networkFromRollup(
+      "/api/network-health",
+      { ...params, sections: [...SECTIONS, ...MAP] },
+      singleSource(buf),
+    ) as Record<string, unknown>;
+    expect(health).not.toBeNull();
+    expect(health.summary).toMatchObject({ total_requests: 10, avg_rtt_ms: 20, avg_ploss_pct: 1 });
+    expect(health.by_country).toMatchObject([{ country: "US", reqs: 10, total_reqs: 10 }]);
+    expect(health.by_asn).toMatchObject([{ asn: 13335, as_name: expect.stringContaining("CLOUDFLARENET"), reqs: 10 }]);
+    expect(health.metro_leaderboard).toMatchObject([{ raw_city: "Ashburn", country: "US", total_reqs: 6 }]);
+    expect(health.cities).toMatchObject([
+      { name: "Ashburn", lat: 39.04, lon: -77.49 },
+      { name: "Mystery", lat: null, lon: null },
+    ]);
+    expect((health.map_buckets as Array<{ cities: Array<Record<string, unknown>> }>)[0].cities).toMatchObject([
+      { reqs: 6, country: "US", metro_code: 511 },
+      { reqs: 4, country: null, metro_code: null },
+    ]);
+
+    const quality = await networkFromRollup("/api/network-quality", params, singleSource(buf)) as Record<string, unknown>;
+    expect(isNetworkPartial(quality)).toBe(false);
+    expect(quality.scatter).toEqual([]);
+    expect((quality.rollup as { approximate: string[] }).approximate).toEqual(["scatter"]);
+    expect(quality.summary).toMatchObject({ total_requests: 10, avg_throughput_mbps: 12.55, avg_cwnd: 10, avg_rtt_ms: 20, avg_rttvar_ms: 2, retrans_rate_pct: 10 });
+    expect(quality.by_region).toMatchObject([{ value: "VA", reqs: 6, rtt_ms: 20 }]);
+    expect(quality.by_asn).toMatchObject([{ asn: 13335, requests: 10, avg_ploss_pct: 1, avg_rttvar_ms: 2 }]);
+    expect(quality.by_pop).toMatchObject([{ pop: "IAD", reqs: 10, rtt_ms: 20 }]);
+
+    const bundle = await networkFromRollup(
+      "/api/network/bundle",
+      { ...params, sections: unifiedSections },
+      singleSource(buf),
+    ) as unknown as {
+      health: { summary: { total_requests: number }; cities: unknown[] };
+      pop_health: Array<Record<string, unknown>>;
+      quality: { scatter: unknown[]; summary: { total_requests: number } };
+      transport: Record<string, unknown>;
+    };
+    expect(bundle.health.summary.total_requests).toBe(10);
+    expect(bundle.health.cities).toHaveLength(2);
+    expect(bundle.pop_health).toMatchObject([{ pop: "IAD", requests: 10, cache_hits: 6, cache_cacheable: 10, cache_hit_rate: 60 }]);
+    expect(bundle.quality.scatter).toEqual([]);
+    expect(bundle.quality.summary.total_requests).toBe(10);
+    expect(bundle.transport).toMatchObject({
+      total_requests: 10,
+      bandwidth_bytes: 50_000,
+      retrans_rate_pct: 16.67,
+      packet_loss_pct: 1,
+      delivery_rate_mbps: 10,
+    });
+    expect(bundle.transport.protocol_distribution).toMatchObject([
+      { protocol: "HTTP/2", requests: 6 },
+      { protocol: "HTTP/3", requests: 4 },
+    ]);
+
+    // Unsampled proof absent -> retrans_rate_pct stays null.
+    const noProofBundle = await networkFromRollup(
+      "/api/network/bundle",
+      { ...params, sections: ["transport"] },
+      singleSource(buildFilteredNetSummary({ includeUnsampledProof: false })),
+    ) as { transport: { retrans_rate_pct: number | null } };
+    expect(noProofBundle.transport.retrans_rate_pct).toBeNull();
+
+    // Non-matching status with valid dim_totals returns empty results rather than falling back to 200/404.
+    const empty404 = await networkFromRollup(
+      "/api/network/bundle",
+      { ...params, filters: status404, sections: ["summary", "pop_health", "quality", "transport"] },
+      singleSource(buildFilteredNetSummary({ includeStatus404: false })),
+    ) as { health: { has_data: boolean; summary: { total_requests: number } }; pop_health: unknown[]; quality: { summary: { total_requests: number } }; transport: { total_requests: number } };
+    expect(empty404.health.has_data).toBe(false);
+    expect(empty404.health.summary.total_requests).toBe(0);
+    expect(empty404.pop_health).toEqual([]);
+    expect(empty404.quality.summary.total_requests).toBe(0);
+    expect(empty404.transport.total_requests).toBe(0);
+  });
+
+  it("surfaces TRUNCATION_BOUNDS and lower bounds across truncated filtered_net* fields", async () => {
+    const buf = buildFilteredNetSummary({
+      truncatedFields: [
+        "filtered_net/status:country",
+        "filtered_net/status:asn",
+        "filtered_net/status:pop",
+        "filtered_net/status:q_region",
+        "filtered_net/status:q_asn",
+        "filtered_net/status:t_proto",
+        "filtered_net/status:t_connection",
+        "filtered_net_series/status:asn",
+        "filtered_net_series/status:city",
+        "filtered_net_series/status:metro_city",
+      ],
+    });
+    const params = { start_time: win.start, end_time: win.end, bucket_seconds: 900, region_country: "US", filters: status200 };
+    const bundle = await networkFromRollup(
+      "/api/network/bundle",
+      { ...params, sections: unifiedSections },
+      singleSource(buf),
+    ) as {
+      health: { rollup: { lower_bound: string[] } };
+      quality: { rollup: { lower_bound: string[] } };
+      transport: { retrans_rate_pct: number | null; rollup: { lower_bound: string[] } };
+    };
+    expect(bundle.health.rollup.lower_bound.toSorted()).toEqual([
+      "by_asn",
+      "by_country",
+      "by_region",
+      "cities",
+      "heatmap",
+      "leaderboard",
+      "map_buckets",
+      "metro_leaderboard",
+    ]);
+    expect(bundle.quality.rollup.lower_bound.toSorted()).toEqual([
+      "by_asn",
+      "by_country",
+      "by_pop",
+      "by_region",
+    ]);
+    expect(bundle.transport.rollup.lower_bound).toEqual(["protocol_distribution"]);
+    expect(bundle.transport.retrans_rate_pct).toBeNull();
+  });
+
+  it("returns null on stale pop cache_state_v2_requests, legacy summaries, or mixed legacy coverage", async () => {
+    const params = { start_time: win.start, end_time: win.end, bucket_seconds: 900, sections: unifiedSections, filters: status200 };
+
+    // Stale cache_state_v2_requests on status:pop must NOT run unfiltered POP_HEALTH_RESIDUAL.
+    expect(
+      await networkFromRollup(
+        "/api/network/bundle",
+        params,
+        singleSource(buildFilteredNetSummary({ stalePopV2: true })),
+      ),
+    ).toBeNull();
+
+    // Legacy summary missing filtered_net and/or filtered_net_series returns null.
+    expect(
+      await networkFromRollup(
+        "/api/network/bundle",
+        params,
+        singleSource(buildFilteredNetSummary({ includeFilteredNet: false, includeFilteredNetSeries: false })),
+      ),
+    ).toBeNull();
+    expect(
+      await networkFromRollup(
+        "/api/network/bundle",
+        params,
+        singleSource(buildFilteredNetSummary({ includeFilteredNetSeries: false })),
+      ),
+    ).toBeNull();
+    expect(
+      await networkFromRollup(
+        "/api/network-quality",
+        { start_time: win.start, end_time: win.end, filters: status200 },
+        singleSource(buildFilteredNetSummary({ includeFilteredNet: false, includeFilteredNetSeries: false })),
+      ),
+    ).toBeNull();
+
+    // Mixed range: window 0 has filtered_net*, window 1 is legacy -> null.
+    const w0 = WINDOWS[0];
+    const w1 = WINDOWS[1];
+    const mixedSource = fixtureSource(
+      [fixturePage(RAW.slice(0, 2))],
+      {
+        [w0.key]: buildFilteredNetSummary({ startMs: Date.parse(w0.start) }),
+        [w1.key]: buildFilteredNetSummary({ startMs: Date.parse(w1.start), includeFilteredNet: false, includeFilteredNetSeries: false }),
+      },
+      { json: [], files: [] },
+      [fixturePage([w0, w1])],
+    );
+    expect(
+      await networkFromRollup(
+        "/api/network/bundle",
+        { start_time: w0.start, end_time: w1.end, bucket_seconds: 900, sections: unifiedSections, filters: status200 },
+        mixedSource,
+      ),
+    ).toBeNull();
+
+    // Missing city or quality rows on filtered bundle omit those fields cleanly so NetworkClient can fall back.
+    const partialMapBundle = await networkFromRollup(
+      "/api/network/bundle",
+      { start_time: win.start, end_time: win.end, bucket_seconds: 900, sections: ["summary", "cities", "map_buckets", "quality"], filters: status200 },
+      singleSource(buildFilteredNetSummary({
+        omitFields: ["filtered_net_series/status:city", "filtered_net/status:q_region"],
+      })),
+    ) as { health: { cities?: unknown; map_buckets?: unknown }; quality: unknown };
+    expect(partialMapBundle.health.cities).toBeUndefined();
+    expect(partialMapBundle.health.map_buckets).toBeUndefined();
+    expect(partialMapBundle.quality).toBeNull();
+  });
+
+  it("round-trips filteredNet and filteredNetSeries through serializeDecodedRollup and mergeRollups", async () => {
+    const w0 = WINDOWS[0];
+    const w1 = WINDOWS[1];
+    const d0 = (await decodeRollup(buildFilteredNetSummary({ startMs: Date.parse(w0.start) }), 300_000, FILTERED_NETWORK_SUMMARY_SPEC))!;
+    const d1 = (await decodeRollup(buildFilteredNetSummary({ startMs: Date.parse(w1.start) }), 300_000, FILTERED_NETWORK_SUMMARY_SPEC))!;
+    const rt0 = deserializeDecodedRollup(serializeDecodedRollup(d0), FILTERED_NETWORK_SUMMARY_SPEC)!;
+    const rt1 = deserializeDecodedRollup(serializeDecodedRollup(d1), FILTERED_NETWORK_SUMMARY_SPEC)!;
+    const merged = mergeRollups([rt0, rt1]);
+    expect(merged.filteredNet?.get("status:country")?.get(JSON.stringify(["200", "US"]))?.requests).toBe(20);
+    expect(merged.filteredNetSeries?.get("status:city")?.get(JSON.stringify(["200", "US", "Ashburn"]))?.size).toBe(2);
+    expect(merged.present?.has("filtered_net/status:country")).toBe(true);
+    expect(merged.present?.has("filtered_net_series/status:city")).toBe(true);
+    expect(merged.present?.has("ins_source/!sampling:unsampled_v2")).toBe(true);
+  });
+
+  it("matches raw DuckDB status:200 counts and sums across health, pop_health, and transport", async () => {
+    const engine = new ParquetEngine();
+    const lease = engine.lease([]);
+    try {
+      await lease.ingestFile(RAW[0].key, `${RAW[0].key}.parquet`, BUFFERS[RAW[0].key], undefined, undefined, "request", {
+        deferView: true,
+      });
+      await lease.publishView();
+      const rawParams = {
+        engine: lease.readContext(),
+        start_time: Date.parse(RAW[0].start),
+        end_time: Date.parse(RAW[0].end),
+        bucket_seconds: 900,
+        top_n: 30,
+        filters: status200,
+      };
+      const rawHealth = await queryNetworkHealth({ ...rawParams, sections: SECTIONS });
+      const rawTransport = (await handleNetworkRequest("/api/network/bundle", { ...rawParams, sections: ["transport"] }) as unknown as {
+        transport: { total_requests: number; bandwidth_bytes: unknown };
+      }).transport;
+      expect(rawHealth.summary.total_requests).toBeGreaterThan(0);
+
+      // Build matching filtered_net rows directly from rawHealth & rawTransport so projection is verified end-to-end.
+      const t = new Date(RAW[0].start);
+      const rtt = new Histogram();
+      rtt.add(Math.max(1, Math.round((rawHealth.summary.avg_rtt_ms ?? 10) * 1000)), rawHealth.summary.total_requests);
+      const rttBytes = rtt.toBytes()!;
+      const rows: Array<[string, string, string, number, number]> = [
+        ["dim_totals", "country", "filtered_net", rawHealth.summary.total_requests, 0],
+        ["dim_totals", "asn", "filtered_net", rawHealth.summary.total_requests, 0],
+        ["dim_totals", "overall", "filtered_net_series", rawHealth.summary.total_requests, 0],
+        ["dim_totals", "asn", "filtered_net_series", rawHealth.summary.total_requests, 0],
+        ["dim_totals", "metro_city", "filtered_net_series", 0, 0],
+        ["dim_totals", "t_overall", "filtered_net", rawTransport.total_requests, 0],
+        ["dim_totals", "t_proto", "filtered_net", rawTransport.total_requests, 0],
+        ["filtered_net", "status:country", JSON.stringify(["200", "US"]), rawHealth.summary.total_requests, 0],
+        ["filtered_net", "status:asn", JSON.stringify(["200", "13335"]), rawHealth.summary.total_requests, 0],
+        ["filtered_net_series", "status:overall", JSON.stringify(["200", ""]), rawHealth.summary.total_requests, 0],
+        ["filtered_net_series", "status:asn", JSON.stringify(["200", "13335"]), rawHealth.summary.total_requests, 0],
+        ["filtered_net", "status:t_overall", JSON.stringify(["200", ""]), rawTransport.total_requests, Number(String(rawTransport.bandwidth_bytes ?? 0).replaceAll('"', ""))],
+        ["filtered_net", "status:t_proto", JSON.stringify(["200", "HTTP/2"]), rawTransport.total_requests, 0],
+      ];
+      const buf = parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: rows.map((r) => r[0]) },
+          { name: "bucket", type: "TIMESTAMP", data: rows.map(() => t) },
+          { name: "field", type: "STRING", data: rows.map((r) => (r[0] === "dim_totals" ? `status:${r[1]}` : r[1])) },
+          { name: "value", type: "STRING", data: rows.map((r) => r[2]) },
+          { name: "requests", type: "INT64", data: rows.map((r) => BigInt(r[3])) },
+          { name: "resp_bytes_sum", type: "INT64", data: rows.map((r) => BigInt(r[4])) },
+          { name: "truncated", type: "BOOLEAN", data: rows.map((r) => (r[0] === "dim_totals" ? false : null)) },
+          { name: "rtt_hist", type: "BYTE_ARRAY", data: rows.map((r) => (r[0] === "dim_totals" ? null : rttBytes)) },
+        ],
+      });
+      const served = await networkFromRollup(
+        "/api/network/bundle",
+        { start_time: RAW[0].start, end_time: RAW[0].end, bucket_seconds: 900, sections: [...SECTIONS, "transport"], filters: status200 },
+        fixtureSource([fixturePage([RAW[0]])], { [WINDOWS[0].key]: buf }, { json: [], files: [] }, [fixturePage([WINDOWS[0]])]),
+      ) as { health: { summary: { total_requests: number } }; transport: { total_requests: number; bandwidth_bytes: number } };
+      expect(served.health.summary.total_requests).toBe(rawHealth.summary.total_requests);
+      expect(served.transport.total_requests).toBe(rawTransport.total_requests);
+      expect(served.transport.bandwidth_bytes).toBe(Number(String(rawTransport.bandwidth_bytes ?? 0).replaceAll('"', "")));
+    } finally {
+      lease.release();
+      await engine.reset();
+    }
+  }, 60_000);
 });
