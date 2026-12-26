@@ -2802,6 +2802,8 @@ export function queryRollup(
     manifest?: PrefetchedRollupManifest;
     acceptPart?: (part: Rollup) => boolean;
     acceptPartId?: string;
+    /** Return null instead of replanning rejected summaries as raw residual reads. */
+    rejectWithoutReplan?: boolean;
     /** Optional classifier invoked when `acceptPart` returns false. */
     describeRejection?: (part: Rollup) => RollupRejectedReason | null;
     /** Receives summary keys that caused a summary-first query to return null. */
@@ -2854,6 +2856,7 @@ export function queryRollup(
       (keys) => rejected.push(...keys),
       range.describeRejection,
       (reason) => { created.rejectedReason ??= reason; },
+      range.rejectWithoutReplan,
     ).finally(() => {
       created.settled = true;
       activeRollupControllers.delete(controller);
@@ -2902,6 +2905,7 @@ async function runRollup(
   onRejected?: (keys: readonly string[]) => void,
   describeRejection?: (part: Rollup) => RollupRejectedReason | null,
   onRejectedReason?: (reason: RollupRejectedReason) => void,
+  rejectWithoutReplan?: boolean,
 ): Promise<RollupResult | null> {
   const assertRollupActive = () => {
     signal.throwIfAborted();
@@ -3107,6 +3111,9 @@ async function runRollup(
           if (rejectedInPass.length > 0) {
             if (manifest?.summaryFirst) {
               summaryFirstRejected.push(...rejectedInPass);
+              return null;
+            }
+            if (rejectWithoutReplan) {
               return null;
             }
             shouldReplan = true;

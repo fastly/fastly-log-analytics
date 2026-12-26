@@ -879,9 +879,15 @@ export async function ensureCloudRange(
         const isSmallWhole = (file: typeof unknown[number]) =>
           Number.isSafeInteger(file.size) && file.size > 0 && file.size <= wholeReadLimits.anyUpToBytes;
         const smallCandidates = unknown.filter(isSmallWhole);
-        const largeCandidates = earlyAbortOnBudget || requiredAnyColumns
+        const allowRequiredAnyWhole = requiredAnyColumns !== null && preferWholeUpToBytes > 0;
+        const largeCandidates = earlyAbortOnBudget || (requiredAnyColumns && !allowRequiredAnyWhole)
           ? []
-          : unknown.filter((file) => !isSmallWhole(file) && shouldReadWholeFirst(file, now));
+          : unknown.filter((file) =>
+              !isSmallWhole(file) &&
+              (allowRequiredAnyWhole
+                ? file.size <= preferWholeUpToBytes &&
+                  readsWholeFirst(file, now, projection?.columns ?? null, projection?.preferRanges)
+                : shouldReadWholeFirst(file, now)));
         const hasWideProjectionFile =
           !requiredAnyColumns &&
           !earlyAbortOnBudget &&

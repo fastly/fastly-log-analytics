@@ -1814,16 +1814,20 @@ export function browserSource(
       const path = fileDisplayPath(file.key);
       const headers = fileHeaders(options, file.etag, `bytes=${start}-${end - 1}`);
       const begin = performance.now();
+      const reqPath = fileRequestPath(file.key);
+      // Immutable byte ranges carry a strong ETag and Cache-Control: immutable on /api/file
+      // and /fos/, so letting the HTTP cache store them shares 206 spans across main and worker.
+      const immutableRange = Boolean(file.etag) && (reqPath.startsWith("/api/file?") || reqPath.startsWith("/fos/"));
       const entry: InFlightShared<ArrayBuffer> = {
         controller,
         waiters: 0,
         complete: false,
         promise: (async () => {
           const response = await fetchHttpRetrying(
-            `${baseUrl}${fileRequestPath(file.key)}`,
+            `${baseUrl}${reqPath}`,
             {
               credentials: "same-origin",
-              cache: "no-store",
+              ...(immutableRange ? {} : { cache: "no-store" as const }),
               signal: controller.signal,
               ...(priority ? { priority } : {}),
               ...(headers ? { headers } : {}),

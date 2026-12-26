@@ -5,7 +5,7 @@ import { Hll } from "./dashboard/hll";
 import { fetchManifest, type Manifest, type ManifestFile } from "./dashboard/manifest";
 import { readColumns } from "./dashboard/parquet";
 import { projectedReader, wholeFileIdentity } from "./dashboard/projected-read";
-import type { queryRollup } from "./dashboard/rollup-query";
+import { planBundleCoverage, type queryRollup } from "./dashboard/rollup-query";
 import { mapLimit } from "./dashboard/sources";
 import { fetchLanes, rawLaneForBytes } from "./fetch-lanes";
 
@@ -1066,14 +1066,17 @@ async function loadMergedRumSummary(
 
   const listFrom = new Date(Math.floor(fromMs / 1000) * 1000).toISOString();
   const listTo = new Date(Math.ceil(toMs / 1000) * 1000).toISOString();
-  const rawPromise = options?.rawManifest?.complete
-    ? Promise.resolve(options.rawManifest)
-    : fetchManifest(source.fetchJson, listFrom, listTo, params.signal, "rum", "raw");
-  const [raw, summaries] = await Promise.all([
-    rawPromise,
-    fetchManifest(source.fetchJson, listFrom, listTo, params.signal, "rum", "summary"),
-  ]);
-  if (!raw.complete || !summaries.complete) return null;
+  const summaries = await fetchManifest(source.fetchJson, listFrom, listTo, params.signal, "rum", "summary");
+  if (!summaries.complete) return null;
+  let rawManifest: Manifest | null = options?.rawManifest?.complete ? options.rawManifest : null;
+  let rawPromise: Promise<Manifest> | null = rawManifest ? Promise.resolve(rawManifest) : null;
+  const loadRaw = async (): Promise<Manifest> => {
+    if (!rawPromise) {
+      rawPromise = fetchManifest(source.fetchJson, listFrom, listTo, params.signal, "rum", "raw");
+    }
+    rawManifest = await rawPromise;
+    return rawManifest;
+  };
 
   const summaryByKey = new Map(summaries.files.map((file) => [file.key, file]));
   const decoded = new Map<string, Promise<RumSummary | null>>();
@@ -1098,7 +1101,14 @@ async function loadMergedRumSummary(
     for (;;) {
       const available = [...summaryByKey.values()].filter((file) => !cutShort.has(file.key));
       const selected = selectRumSummaryFiles(available, fromMs, toMs);
-      const plan = selected && splitRumRange(raw.files, selected, fromMs, toMs);
+      if (!selected) return null;
+      if (!rawManifest && planBundleCoverage(available, fromMs, toMs).uncovered.length > 0) {
+        const loadedRaw = await loadRaw();
+        if (!loadedRaw.complete) return null;
+      }
+      const plan = rawManifest
+        ? splitRumRange(rawManifest.files, selected, fromMs, toMs)
+        : { summaries: selected, residual: [] as ManifestFile[] };
       if (!plan) return null;
       if (plan.summaries.length === 0) return plan.residual.length ? null : emptyRumSummary();
       if (plan.residual.reduce((sum, file) => sum + file.size, 0) > RESIDUAL_MAX_BYTES) return null;

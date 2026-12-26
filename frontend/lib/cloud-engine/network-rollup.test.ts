@@ -2589,4 +2589,45 @@ describe("filtered_net status-filtered network rollups", () => {
       await engine.reset();
     }
   }, 60_000);
+
+  it("skips residual raw fetches when a summary lacks filtered_net", async () => {
+    const w0 = WINDOWS[0];
+    const r0 = RAW[0];
+    const r1 = RAW[1];
+    const legacyBuf = buildFilteredNetSummary({
+      startMs: Date.parse(w0.start),
+      includeFilteredNet: false,
+      includeFilteredNetSeries: false,
+    });
+    const fetchRange = vi.fn(async () => {
+      throw new Error("residual range fetch must not run for legacy summaries without filtered_net");
+    });
+    const src = {
+      ...fixtureSource(
+        [fixturePage([r0, r1])],
+        { [w0.key]: legacyBuf },
+        { json: [], files: [] },
+        [fixturePage([w0])],
+      ),
+      cacheScope: "filtered-net-no-wasted-residual",
+      fetchRange,
+    };
+
+    const result = await networkFromRollup(
+      "/api/network/bundle",
+      {
+        start_time: r0.start,
+        end_time: r1.end,
+        bucket_seconds: 900,
+        top_n: 30,
+        region_country: "US",
+        sections: unifiedSections,
+        filters: status200,
+      },
+      src,
+    );
+    expect(result).toBeNull();
+    expect(src.log.files).toEqual([w0.key]);
+    expect(fetchRange).not.toHaveBeenCalled();
+  });
 });

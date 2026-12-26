@@ -66,15 +66,26 @@ import {
 } from "../generated/catalogMeta.generated";
 import { createSharedRequests } from "./shared-request";
 
-const sharedFetchRawIntervalsByClient = new WeakMap<
-  object,
-  ReturnType<typeof createSharedRequests<ManifestFile[] | null>>
->();
+const RAW_INTERVAL_CACHE_MAX = 32;
+type RawIntervalCacheEntry = { expiresAt: number; files: ManifestFile[] };
+type SharedRawIntervalClient = {
+  inflight: ReturnType<typeof createSharedRequests<ManifestFile[] | null>>;
+  completed: Map<string, RawIntervalCacheEntry>;
+};
+type RawListingMemo = {
+  files: Map<string, ManifestFile>;
+  fetchedIntervals: TimeInterval[];
+};
 
-function getSharedFetchRawInterval(fetchJson: object) {
+const sharedFetchRawIntervalsByClient = new WeakMap<object, SharedRawIntervalClient>();
+
+function getSharedFetchRawInterval(fetchJson: object): SharedRawIntervalClient {
   let shared = sharedFetchRawIntervalsByClient.get(fetchJson);
   if (!shared) {
-    shared = createSharedRequests<ManifestFile[] | null>();
+    shared = {
+      inflight: createSharedRequests<ManifestFile[] | null>(),
+      completed: new Map(),
+    };
     sharedFetchRawIntervalsByClient.set(fetchJson, shared);
   }
   return shared;
@@ -663,9 +674,20 @@ async function fetchUncoveredRawFiles(
   if (!uncoveredGroups.length) return [];
   const sharedFetchRawInterval = getSharedFetchRawInterval(source.fetchJson);
   const scope = source.cacheScope ?? "";
+  const epoch = rollupCacheEpoch();
   const fetchRawInterval = (startMs: number, endMs: number): Promise<ManifestFile[] | null> => {
-    return sharedFetchRawInterval(
-      `${scope}|${isoFloor(startMs)}|${isoCeil(endMs)}`,
+    const key = `${epoch}|${scope}|${isoFloor(startMs)}|${isoCeil(endMs)}`;
+    const cached = sharedFetchRawInterval.completed.get(key);
+    if (cached) {
+      if (Date.now() < cached.expiresAt) {
+        sharedFetchRawInterval.completed.delete(key);
+        sharedFetchRawInterval.completed.set(key, cached);
+        return Promise.resolve(cached.files.slice());
+      }
+      sharedFetchRawInterval.completed.delete(key);
+    }
+    return sharedFetchRawInterval.inflight(
+      key,
       async (sharedSignal) => {
         try {
           const raw = await fetchManifest(
@@ -674,7 +696,18 @@ async function fetchUncoveredRawFiles(
             isoCeil(endMs),
             sharedSignal,
           );
-          return raw.complete ? raw.files : null;
+          if (!raw.complete) return null;
+          if (epoch === rollupCacheEpoch()) {
+            if (sharedFetchRawInterval.completed.has(key)) sharedFetchRawInterval.completed.delete(key);
+            sharedFetchRawInterval.completed.set(key, {
+              expiresAt: Date.now() + BASELINE_ROLLUP_CACHE_TTL_MS,
+              files: raw.files.slice(),
+            });
+            while (sharedFetchRawInterval.completed.size > RAW_INTERVAL_CACHE_MAX) {
+              sharedFetchRawInterval.completed.delete(sharedFetchRawInterval.completed.keys().next().value!);
+            }
+          }
+          return raw.files;
         } catch (error) {
           if (error instanceof IncompleteManifestError) return null;
           throw error;
@@ -773,6 +806,7 @@ async function querySummaryFirstWithRecovery(
     acceptPart?: (part: Rollup) => boolean;
     acceptPartId?: string;
     initialFetchedIntervals?: readonly TimeInterval[];
+    rawListing?: RawListingMemo;
   },
 ): Promise<{ result: RollupResult | null; manifest: PrefetchedRollupManifest }> {
   const excluded = new Set<string>();
@@ -820,14 +854,31 @@ async function querySummaryFirstWithRecovery(
     const clipped = options?.clipIntervals ? options.clipIntervals(needed) : needed;
     const toFetch = subtractTimeIntervals(clipped, fetchedIntervals);
     if (toFetch.length) {
-      const fetchedRaw = await fetchUncoveredRawFiles(
-        source,
-        toFetch,
-        signal,
-        bundleIntervals(coverage.bundles),
-      );
-      if (!fetchedRaw) return { result: null, manifest: curManifest };
-      for (const f of fetchedRaw) rawByKey.set(f.key, f);
+      const missingToFetch = options?.rawListing
+        ? subtractTimeIntervals(toFetch, options.rawListing.fetchedIntervals)
+        : toFetch;
+      if (options?.rawListing && missingToFetch.length < toFetch.length) {
+        for (const f of options.rawListing.files.values()) rawByKey.set(f.key, f);
+      }
+      if (missingToFetch.length) {
+        const fetchedRaw = await fetchUncoveredRawFiles(
+          source,
+          missingToFetch,
+          signal,
+          bundleIntervals(coverage.bundles),
+        );
+        if (!fetchedRaw) return { result: null, manifest: curManifest };
+        for (const f of fetchedRaw) {
+          rawByKey.set(f.key, f);
+          options?.rawListing?.files.set(f.key, f);
+        }
+        if (options?.rawListing) {
+          options.rawListing.fetchedIntervals = mergeTimeIntervals([
+            ...options.rawListing.fetchedIntervals,
+            ...missingToFetch,
+          ]);
+        }
+      }
       fetchedIntervals = mergeTimeIntervals([...fetchedIntervals, ...toFetch]);
     }
     curManifest = {
@@ -1881,6 +1932,7 @@ export async function insightsFromRollup(
     }
     return clipped;
   };
+  const rawListing: RawListingMemo = { files: new Map(), fetchedIntervals: [] };
   const fetchPair = async (
     fromStart: number,
     fromWindow: number,
@@ -2034,13 +2086,19 @@ export async function insightsFromRollup(
         prefetchSummaryRollups(source, bCoverage.bundles, baselineSpec ?? undefined, signal);
       }
     }
-    const allRaw = await fetchUncoveredRawFiles(
-      source,
-      uncovered,
-      signal,
-      bundleIntervals([...bCoverage.bundles, ...wCoverage.bundles]),
-    );
-    if (!allRaw) return { wRes: null, bRes: null, summaries: allSummaries };
+    const missingUncovered = subtractTimeIntervals(uncovered, rawListing.fetchedIntervals);
+    if (missingUncovered.length) {
+      const fetchedRaw = await fetchUncoveredRawFiles(
+        source,
+        missingUncovered,
+        signal,
+        bundleIntervals([...bCoverage.bundles, ...wCoverage.bundles]),
+      );
+      if (!fetchedRaw) return { wRes: null, bRes: null, summaries: allSummaries };
+      for (const f of fetchedRaw) rawListing.files.set(f.key, f);
+      rawListing.fetchedIntervals = mergeTimeIntervals([...rawListing.fetchedIntervals, ...missingUncovered]);
+    }
+    const allRaw = [...rawListing.files.values()];
 
     const windowManifest: PrefetchedRollupManifest = {
       raw: { files: filesOverlapping(allRaw, fromWindow, toEnd), complete: true },
@@ -2077,6 +2135,7 @@ export async function insightsFromRollup(
       const initial = await querySummaryFirstWithRecovery(source, qFrom, qTo, qSpec, qManifest, signal, {
         clipIntervals: clipPreHistory,
         initialFetchedIntervals: initialFetched,
+        rawListing,
       });
       if (!initial.result || initial.result.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE)
         || !initial.result.missingRanges?.has(UNSAMPLED_INSIGHT_COVERAGE)) {
@@ -2087,6 +2146,7 @@ export async function insightsFromRollup(
         acceptPart: (part) => part.present?.has(UNSAMPLED_INSIGHT_COVERAGE) === true,
         acceptPartId: "ins-unsampled-v2",
         initialFetchedIntervals: initialFetched,
+        rawListing,
       });
       return certified.result ? certified : initial;
     };

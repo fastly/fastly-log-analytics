@@ -64,6 +64,8 @@ export function isScoringScanRoute(subPath: string): boolean {
   return CLOUD_SCORING_SCAN_ROUTES.has(subPath) || /^sessions\/[^/]+\/events$/.test(subPath);
 }
 
+const SCORING_WHOLE_FIRST_MAX_BYTES = 2 * 1024 * 1024;
+
 export interface AttachScoringScanContext {
   request: Request;
   pathname: string;
@@ -95,7 +97,10 @@ export function attachScoringScan(
               projection: {
                 columns: [...columns],
                 ...(ctx.scoringRequireAny.length > 0
-                  ? { requireAnyColumns: [...ctx.scoringRequireAny] }
+                  ? {
+                      requireAnyColumns: [...ctx.scoringRequireAny],
+                      preferWholeUpToBytes: SCORING_WHOLE_FIRST_MAX_BYTES,
+                    }
                   : {}),
                 ...(ctx.rowGroupFilters.length ? { filters: [...ctx.rowGroupFilters] } : {}),
               },
