@@ -336,6 +336,19 @@ def bump_batch_delete_generation() -> int:
         return _BATCH_DELETE_GENERATION
 
 
+_MAX_QUERY_EXECUTION_TIME_S = 300.0
+_DECIMAL_SETTING_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+
+
+def _parse_max_execution_time(value: str) -> float:
+    if not _DECIMAL_SETTING_RE.fullmatch(value):
+        raise ValueError("ClickHouse query setting 'max_execution_time' must be a number in (0, 300]")
+    parsed = float(value)
+    if not math.isfinite(parsed) or not 0 < parsed <= _MAX_QUERY_EXECUTION_TIME_S:
+        raise ValueError("ClickHouse query setting 'max_execution_time' must be a number in (0, 300]")
+    return parsed
+
+
 class ClickHouseClient:
     """One reusable HTTP pool; bounded admission also applies to injected transports."""
 
@@ -993,6 +1006,8 @@ class ClickHouseClient:
                 raise ValueError("ClickHouse query setting 'schema_inference_mode' must be 'default' or 'union'")
             if name == "optimize_read_in_order" and value not in {"0", "1"}:
                 raise ValueError("ClickHouse query setting 'optimize_read_in_order' must be '0' or '1'")
+            if name == "max_execution_time":
+                _parse_max_execution_time(value)
         if re.search(r"\{[^{}]+:\s*Identifier\s*\}", sql, re.IGNORECASE):
             raise ValueError("ClickHouse identifier parameters are forbidden")
         sql = self.rewrite_publication_fence(sql, params, rewrite_cf=rewrite_cf)
@@ -1289,6 +1304,7 @@ class ClickHouseClient:
                 self._active += 1
                 active = True
             timeout = self._settings.insert_timeout_s if operation == "insert" else self._settings.query_timeout_s
+            http_timeout = float(timeout)
             query = {
                 "database": self._settings.database,
                 "query_id": query_id,
@@ -1309,6 +1325,11 @@ class ClickHouseClient:
             }
             if settings:
                 query.update(settings)
+                raw_max_exec = settings.get("max_execution_time")
+                if isinstance(raw_max_exec, str) and _DECIMAL_SETTING_RE.fullmatch(raw_max_exec):
+                    parsed_max_exec = float(raw_max_exec)
+                    if math.isfinite(parsed_max_exec) and parsed_max_exec > 0:
+                        http_timeout = max(http_timeout, min(parsed_max_exec + 5.0, _MAX_QUERY_EXECUTION_TIME_S))
                 if (
                     "additional_table_filters" in settings
                     and " IN (SELECT " in str(settings["additional_table_filters"])
@@ -1340,7 +1361,7 @@ class ClickHouseClient:
                     content=content,
                     headers=headers,
                     timeout=httpx.Timeout(
-                        timeout, connect=self._settings.connect_timeout_s, pool=self._settings.pool_timeout_s
+                        http_timeout, connect=self._settings.connect_timeout_s, pool=self._settings.pool_timeout_s
                     ),
                 )
                 if (
@@ -1360,7 +1381,7 @@ class ClickHouseClient:
                         content=content,
                         headers=headers,
                         timeout=httpx.Timeout(
-                            timeout, connect=self._settings.connect_timeout_s, pool=self._settings.pool_timeout_s
+                            http_timeout, connect=self._settings.connect_timeout_s, pool=self._settings.pool_timeout_s
                         ),
                     )
             finally:

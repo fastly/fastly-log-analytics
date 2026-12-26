@@ -28,7 +28,7 @@ from backend.high_scale._common import v2_typed_cf_string_expr
 from backend.high_scale.hourly_rollup import HOURLY_V2_DIRTY_TABLE
 from backend.utils.date_utils import floor_utc_hour
 
-from .rollup import ROLLUP_INSERT_COLUMNS, ROLLUP_SHAPES, ROLLUP_TABLE, rollup_select_sql
+from .rollup import ROLLUP_BASE_TABLE, ROLLUP_INSERT_COLUMNS, ROLLUP_SHAPES, rollup_select_sql
 
 ROLLUP_REPAIR_TABLE = "request_insight_hourly_v2_repair"
 ROLLUP_REPAIR_MARKER_TABLE = "request_insight_hourly_v2_repair_marker"
@@ -117,6 +117,63 @@ def _plan_from_rows(hour: datetime, raw_rows: Sequence[dict], rollup_rows: Seque
     return plan
 
 
+def _effective_rollup_query_sql(
+    start_param: str,
+    end_param: str,
+    *,
+    include_hour: bool,
+    include_built_at: bool,
+) -> str:
+    """Query effective rollup slices from base + repair tables with one filtered marker scan."""
+    hour_select = "hour, " if include_hour else ""
+    base_hour_select = "b.bucket_start AS hour, " if include_hour else ""
+    repair_hour_select = "r.bucket_start AS hour, " if include_hour else ""
+    group_by = "hour, batch_id, shape" if include_hour else "batch_id, shape"
+    built_at_marker = ", argMax(built_at, repair_generation) AS built_at" if include_built_at else ""
+    built_at_select = ", max(built_at) AS built_at" if include_built_at else ""
+    built_at_base = ", toUInt64(0) AS built_at" if include_built_at else ""
+    built_at_repair = ", m.built_at AS built_at" if include_built_at else ""
+    time_filter = f"bucket_start >= {{{start_param}:DateTime64(3)}} AND bucket_start < {{{end_param}:DateTime64(3)}}"
+    b_time_filter = (
+        f"b.bucket_start >= {{{start_param}:DateTime64(3)}} AND b.bucket_start < {{{end_param}:DateTime64(3)}}"
+    )
+    return (
+        "WITH latest_markers AS ("
+        "SELECT service_id, bucket_start, batch_id, "
+        "max(repair_generation) AS latest_generation, "
+        f"argMax(source_checksum, repair_generation) AS source_checksum{built_at_marker} "
+        f"FROM {ROLLUP_REPAIR_MARKER_TABLE} "
+        f"PREWHERE service_id={{service_id:String}} AND {time_filter} "
+        "GROUP BY service_id, bucket_start, batch_id"
+        ") "
+        f"SELECT {hour_select}toString(batch_id) AS batch_id, shape, "
+        f"sum(row_count) AS row_count, any(source_checksum) AS source_checksum{built_at_select} "
+        "FROM ("
+        f"SELECT {base_hour_select}b.batch_id AS batch_id, b.shape AS shape, "
+        f"b.row_count AS row_count, '' AS source_checksum{built_at_base} "
+        f"FROM {ROLLUP_BASE_TABLE} AS b "
+        f"WHERE b.service_id={{service_id:String}} AND {b_time_filter} "
+        "AND (b.service_id, b.bucket_start, b.batch_id) NOT IN ("
+        "SELECT service_id, bucket_start, batch_id FROM latest_markers"
+        ") "
+        "UNION ALL "
+        f"SELECT {repair_hour_select}r.batch_id AS batch_id, r.shape AS shape, "
+        f"r.row_count AS row_count, m.source_checksum AS source_checksum{built_at_repair} "
+        "FROM ("
+        "SELECT service_id, bucket_start, batch_id, shape, row_count, repair_generation "
+        f"FROM {ROLLUP_REPAIR_TABLE} FINAL "
+        f"WHERE service_id={{service_id:String}} AND {time_filter}"
+        ") AS r "
+        "INNER JOIN latest_markers AS m "
+        "ON r.service_id = m.service_id "
+        "AND r.bucket_start = m.bucket_start "
+        "AND r.batch_id = m.batch_id "
+        "AND r.repair_generation = m.latest_generation"
+        ") "
+        f"GROUP BY {group_by}"
+    )
+
+
 def plan_hour(client: _Client, service_id: str, hour: datetime, *, table: str | None = None) -> HourPlan:
     target = request_facts_read_table() if table is None else table
     params = {"service_id": service_id, "hour_start": hour, "hour_end": hour + timedelta(hours=1)}
@@ -127,15 +184,7 @@ def plan_hour(client: _Client, service_id: str, hour: datetime, *, table: str | 
         params,
     )
     rollup_rows = client.execute(
-        "SELECT toString(r.batch_id) AS batch_id, r.shape, sum(r.row_count) AS row_count, "
-        "any(m.source_checksum) AS source_checksum "
-        f"FROM {ROLLUP_TABLE} AS r "
-        "LEFT JOIN (SELECT service_id, bucket_start, batch_id, source_checksum "
-        f"FROM {ROLLUP_REPAIR_MARKER_TABLE} FINAL) AS m "
-        "ON r.service_id=m.service_id AND r.bucket_start=m.bucket_start AND r.batch_id=m.batch_id "
-        "WHERE r.service_id={service_id:String} "
-        "AND r.bucket_start >= {hour_start:DateTime64(3)} AND r.bucket_start < {hour_end:DateTime64(3)} "
-        "GROUP BY batch_id, shape",
+        _effective_rollup_query_sql("hour_start", "hour_end", include_hour=False, include_built_at=False),
         params,
     )
     return _plan_from_rows(hour, raw_rows, rollup_rows)
@@ -279,16 +328,7 @@ def _plan_chunk(
         "range_end": chunk_end,
     }
     rollup_rows = client.execute(
-        f"SELECT r.bucket_start AS hour, toString(r.batch_id) AS batch_id, r.shape, "
-        "sum(r.row_count) AS row_count, any(m.source_checksum) AS source_checksum, "
-        "max(ifNull(m.built_at, 0)) AS built_at "
-        f"FROM {ROLLUP_TABLE} AS r "
-        "LEFT JOIN (SELECT service_id, bucket_start, batch_id, source_checksum, built_at "
-        f"FROM {ROLLUP_REPAIR_MARKER_TABLE} FINAL) AS m "
-        "ON r.service_id=m.service_id AND r.bucket_start=m.bucket_start AND r.batch_id=m.batch_id "
-        "WHERE r.service_id={service_id:String} "
-        "AND r.bucket_start >= {range_start:DateTime64(3)} AND r.bucket_start < {range_end:DateTime64(3)} "
-        "GROUP BY hour, batch_id, shape",
+        _effective_rollup_query_sql("range_start", "range_end", include_hour=True, include_built_at=True),
         chunk_params,
     )
     rolled_by_hour: dict[datetime, list[dict]] = {}
@@ -358,7 +398,7 @@ def plan_hours(
     hours: Sequence[datetime],
     *,
     table: str | None = None,
-    chunk_hours: int = 24,
+    chunk_hours: int = 4,
 ) -> list[HourPlan]:
     """Plan retained-history hours in bounded chunks, skipping sipHash64 for clean sealed hours."""
     if chunk_hours < 1:

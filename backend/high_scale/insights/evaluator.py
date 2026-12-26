@@ -327,6 +327,73 @@ def _hour_history_key(service_id: str, client_tok: int, del_gen: int, hour: int,
     return (*base, ("rt", table)) if table == REQUEST_FACTS_V2_TABLE else base
 
 
+_UINT64_MASK = (1 << 64) - 1
+
+
+def _valid_minute_slices(entry: Mapping[str, Any], hour_epoch: int) -> list[dict[str, Any]] | None:
+    """Validate per-minute slice stats for one completed hour; return None on any gap or mismatch."""
+    raw = entry.get("minute_slices")
+    if not isinstance(raw, list) or not raw:
+        return None
+    expected_rows = int(entry.get("row_count") or 0)
+    expected_invalid = entry.get("invalid_status")
+    seen_minutes: set[int] = set()
+    total_rows = 0
+    total_invalid = 0
+    all_have_invalid = True
+    validated: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            return None
+        try:
+            m_ts = int(item["minute"])
+            m_rows = int(item["row_count"])
+            m_total = float(item["total"])
+            m_cap = int(item["captured"])
+            m_msk = int(item["insight_mask"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if m_ts < hour_epoch or m_ts >= hour_epoch + 3600 or (m_ts % 60) != 0:
+            return None
+        if m_ts in seen_minutes or m_rows <= 0:
+            return None
+        raw_inv = item.get("invalid_status")
+        try:
+            m_inv = int(raw_inv) if raw_inv is not None else None
+        except (TypeError, ValueError):
+            return None
+        if m_inv is not None and m_inv < 0:
+            return None
+        raw_prob = item.get("min_sample_prob")
+        try:
+            m_prob = float(raw_prob) if raw_prob is not None else 1.0
+        except (TypeError, ValueError):
+            return None
+        seen_minutes.add(m_ts)
+        total_rows += m_rows
+        if m_inv is None:
+            all_have_invalid = False
+        else:
+            total_invalid += m_inv
+        validated.append(
+            {
+                "minute": m_ts,
+                "row_count": m_rows,
+                "total": m_total,
+                "min_sample_prob": m_prob,
+                "invalid_status": m_inv,
+                "captured": m_cap,
+                "insight_mask": m_msk,
+                "earliest": item.get("earliest"),
+            }
+        )
+    if total_rows != expected_rows:
+        return None
+    if expected_invalid is not None and all_have_invalid and total_invalid != int(expected_invalid):
+        return None
+    return validated
+
+
 def _hour_coverage_key(
     service_id: str, client_tok: int, del_gen: int, hour: int, raw_count: int, raw_cs: str, table: str
 ) -> tuple[Any, ...]:
@@ -435,7 +502,9 @@ def _evaluate(
     first_req_h = (b_ts // 3600) * 3600
     last_full_h_end = (e_ts // 3600) * 3600
     w_split_h = (w_ts // 3600) * 3600 if (w_ts % 3600) != 0 or window_start.microsecond else None
+    w_split_minute_aligned = w_split_h is not None and (w_ts % 60) == 0 and window_start.microsecond == 0
     cached_hour_entries: dict[int, dict[str, Any]] = {}
+    validated_split_slices: dict[int, list[dict[str, Any]]] = {}
     missing_completed_hours: set[int] = set()
     hour_requests: dict[int, int] | None = None
     if use_rollup and first_full_h < last_full_h_end:
@@ -477,17 +546,27 @@ def _evaluate(
             span_sample_plans[span] = cached_plan
         return cached_plan
 
+    def _accept_cached_hour(h: int, entry: dict[str, Any] | None) -> bool:
+        if entry is None or hour_requests is None or entry.get("requests") != hour_requests.get(h, 0):
+            return False
+        if h == w_split_h and not entry.get("empty"):
+            slices = _valid_minute_slices(entry, h)
+            if slices is None:
+                return False
+            validated_split_slices[h] = slices
+        return True
+
     if use_rollup and first_full_h < last_full_h_end:
         if not bypass_history_cache and hour_requests is not None:
             pg_miss_hours: list[int] = []
             for h in range(first_full_h, last_full_h_end, 3600):
-                if h == w_split_h:
+                if h == w_split_h and not w_split_minute_aligned:
                     continue
                 cached_h = _INSIGHTS_HOUR_HISTORY_CACHE.get(
                     _hour_history_key(service.service_id, client_tok, del_gen, h, table)
                 )
-                if cached_h is not None and cached_h.get("requests") == hour_requests.get(h, 0):
-                    cached_hour_entries[h] = cached_h
+                if _accept_cached_hour(h, cached_h):
+                    cached_hour_entries[h] = cached_h  # type: ignore[assignment]
                 else:
                     pg_miss_hours.append(h)
             if is_real_ch and pg_miss_hours:
@@ -496,18 +575,18 @@ def _evaluate(
                 pg_entries = load_insights_hour_history(service.service_id, del_gen, table, pg_miss_hours)
                 for h in pg_miss_hours:
                     pg_h = pg_entries.get(h)
-                    if pg_h is not None and pg_h.get("requests") == hour_requests.get(h, 0):
-                        cached_hour_entries[h] = pg_h
+                    if _accept_cached_hour(h, pg_h):
+                        cached_hour_entries[h] = pg_h  # type: ignore[assignment]
                         _INSIGHTS_HOUR_HISTORY_CACHE[
                             _hour_history_key(service.service_id, client_tok, del_gen, h, table)
-                        ] = pg_h
+                        ] = pg_h  # type: ignore[assignment]
                     else:
                         missing_completed_hours.add(h)
             else:
                 missing_completed_hours.update(pg_miss_hours)
         else:
             for h in range(first_full_h, last_full_h_end, 3600):
-                if h == w_split_h:
+                if h == w_split_h and not w_split_minute_aligned:
                     continue
                 missing_completed_hours.add(h)
 
@@ -625,6 +704,94 @@ def _evaluate(
             return service.client.execute(history_sql, params, settings=hist_settings)
         return _exec(history_sql, params)
 
+    def _fetch_minute_slices(split_h: int, whole_hour: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+        slice_sql = (
+            "/* insight:history_minute_slices */ SELECT "
+            "toUInt32(toUnixTimestamp(minute_bucket)) AS minute, "
+            "min(b_earliest) AS m_earliest, "
+            "sum(b_total) AS m_total, "
+            "min(b_min_prob) AS m_min_prob, "
+            "sum(b_rows) AS m_rows, "
+            "sum(cityHash64(batch_id) * b_rows) AS m_checksum, "
+            "sum(b_invalid_status) AS m_invalid_status, "
+            "groupBitAnd(b_captured) AS m_captured, "
+            "groupBitAnd(b_mask) AS m_mask FROM ("
+            "SELECT toStartOfMinute(event_timestamp) AS minute_bucket, batch_id, "
+            "min(event_timestamp) AS b_earliest, "
+            "sum(_w) AS b_total, "
+            "min(_sp) AS b_min_prob, "
+            "count() AS b_rows, "
+            "countIf(_bad_st) AS b_invalid_status, "
+            "groupBitAnd(capture_v1) AS b_captured, "
+            "groupBitAnd(_imask) AS b_mask FROM ("
+            "SELECT event_timestamp, batch_id, capture_v1, "
+            f"{sample_prob} AS _sp, "
+            "if(_sp = 1.0, 1.0, 1.0 / _sp) AS _w, "
+            f"{insight_mask} AS _imask, "
+            f"{bad_status}"
+            f"FROM {table} PREWHERE {scope} "
+            f"AND event_timestamp >= toDateTime({split_h}, 'UTC') "
+            f"AND event_timestamp < toDateTime({split_h + 3600}, 'UTC')"
+            ") GROUP BY minute_bucket, batch_id) GROUP BY minute_bucket ORDER BY minute"
+        )
+        slice_sql = rewrite_materialized_cf(slice_sql, params, use_cf=use_cf, table=table)
+        try:
+            raw_rows = (
+                service.client.execute(slice_sql, params, settings=hist_settings)
+                if hist_settings is not None
+                else _exec(slice_sql, params)
+            )
+        except Exception as exc:
+            logger.warning("insights minute slices unavailable for %s hour=%s: %s", service.service_id, split_h, exc)
+            return None
+        if not raw_rows:
+            return None
+        expected_rows = int(whole_hour["row_count"])
+        expected_cs = int(whole_hour["batch_checksum"]) & _UINT64_MASK
+        seen_rows = 0
+        seen_cs = 0
+        built: list[dict[str, Any]] = []
+        for item in raw_rows:
+            m_rows = int(item.get("m_rows") or 0)
+            if m_rows <= 0:
+                continue
+            seen_rows += m_rows
+            seen_cs = (seen_cs + int(item.get("m_checksum") or 0)) & _UINT64_MASK
+            m_dt = _parse_dt(item.get("m_earliest"))
+            raw_inv = item.get("m_invalid_status")
+            raw_prob = item.get("m_min_prob")
+            built.append(
+                {
+                    "minute": int(item["minute"]),
+                    "row_count": m_rows,
+                    "total": float(item.get("m_total") or 0.0),
+                    "min_sample_prob": float(raw_prob) if raw_prob is not None else 1.0,
+                    "invalid_status": int(raw_inv) if raw_inv is not None else None,
+                    "captured": int(item.get("m_captured") or 0),
+                    "insight_mask": int(item.get("m_mask") or 0),
+                    "earliest": m_dt.isoformat() if m_dt is not None else None,
+                }
+            )
+        if seen_rows != expected_rows or seen_cs != expected_cs:
+            logger.warning(
+                "insights minute slices mismatch for %s hour=%s rows=%d/%d checksum=%d/%d",
+                service.service_id,
+                split_h,
+                seen_rows,
+                expected_rows,
+                seen_cs,
+                expected_cs,
+            )
+            return None
+        return _valid_minute_slices(
+            {
+                "row_count": expected_rows,
+                "invalid_status": whole_hour.get("invalid_status"),
+                "minute_slices": built,
+            },
+            split_h,
+        )
+
     def _check_has_prior() -> bool:
         if history_floor is not None and history_floor >= baseline_start:
             return False
@@ -714,7 +881,17 @@ def _evaluate(
         if hour_requests is not None and missing_completed_hours:
             fresh_hour_entries: dict[int, dict[str, Any]] = {}
             for h in missing_completed_hours:
-                entry = {**returned_by_h.get(h, {"empty": True}), "requests": hour_requests.get(h, 0)}
+                raw_h = returned_by_h.get(h)
+                entry = {**(raw_h if raw_h is not None else {"empty": True}), "requests": hour_requests.get(h, 0)}
+                if (
+                    h == w_split_h
+                    and w_split_minute_aligned
+                    and raw_h is not None
+                    and int(raw_h.get("row_count") or 0) > 0
+                ):
+                    slices = _fetch_minute_slices(h, raw_h)
+                    if slices is not None:
+                        entry["minute_slices"] = slices
                 _INSIGHTS_HOUR_HISTORY_CACHE[_hour_history_key(service.service_id, client_tok, del_gen, h, table)] = (
                     entry
                 )
@@ -739,7 +916,7 @@ def _evaluate(
         range_mask = int(row.get("insight_mask") or 0)
         window_mask = int(row.get("window_mask") or 0)
         for h, cached_h in cached_hour_entries.items():
-            if cached_h.get("empty"):
+            if h in returned_by_h or cached_h.get("empty"):
                 continue
             hour_mask = int(cached_h.get("captured") or 0)
             hour_insight_mask = int(cached_h.get("insight_mask") or 0)
@@ -753,7 +930,57 @@ def _evaluate(
             if cand_dt is not None and (earliest_dt is None or cand_dt < earliest_dt):
                 earliest_dt = cand_dt
                 earliest_val = cached_h.get("earliest")
-            if h >= w_ts:
+            if h == w_split_h:
+                slices = validated_split_slices[h]
+                has_w_rows = False
+                w_slice_total = 0.0
+                w_slice_win_invalid: int | None = 0
+                w_slice_base_invalid: int | None = 0
+                w_slice_captured = 0
+                w_slice_mask = 0
+                for sl in slices:
+                    m_ts = int(sl["minute"])
+                    m_inv = sl["invalid_status"]
+                    if m_ts >= w_ts:
+                        w_slice_total += float(sl["total"])
+                        w_slice_win_invalid = (
+                            w_slice_win_invalid + int(m_inv)
+                            if w_slice_win_invalid is not None and m_inv is not None
+                            else None
+                        )
+                        if int(sl["row_count"]) > 0:
+                            m_cap = int(sl["captured"])
+                            m_msk = int(sl["insight_mask"])
+                            if has_w_rows:
+                                w_slice_captured &= m_cap
+                                w_slice_mask &= m_msk
+                            else:
+                                w_slice_captured, w_slice_mask = m_cap, m_msk
+                                has_w_rows = True
+                    else:
+                        w_slice_base_invalid = (
+                            w_slice_base_invalid + int(m_inv)
+                            if w_slice_base_invalid is not None and m_inv is not None
+                            else None
+                        )
+                if has_w_rows:
+                    if window_total_val:
+                        window_captured &= w_slice_captured
+                        window_mask &= w_slice_mask
+                    else:
+                        window_captured, window_mask = w_slice_captured, w_slice_mask
+                    window_total_val += w_slice_total
+                window_invalid = (
+                    int(window_invalid) + w_slice_win_invalid
+                    if window_invalid is not None and w_slice_win_invalid is not None
+                    else None
+                )
+                baseline_invalid = (
+                    int(baseline_invalid) + w_slice_base_invalid
+                    if baseline_invalid is not None and w_slice_base_invalid is not None
+                    else None
+                )
+            elif h >= w_ts:
                 if window_total_val:
                     window_captured &= hour_mask
                     window_mask &= hour_insight_mask

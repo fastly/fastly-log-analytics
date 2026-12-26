@@ -89,9 +89,9 @@ def test_seal_recent_hours_batches_reads_and_respects_open_hour_fallback() -> No
     assert report.rewritten == 1
     assert report.scanned == 22
     assert report.skipped_clean == 21
-    # Batched planning uses two aggregate reads across the whole window rather than two per hour.
+    # Batched planning uses 4-hour chunks (6 chunks × 2 aggregate reads = 12 for 22 hours).
     range_reads = [sql for sql in client.calls if "range_start" in sql or "GROUP BY hour, batch_id" in sql]
-    assert len(range_reads) == 2
+    assert len(range_reads) == 12
     assert open_hour not in {p.hour for p in report.plans}
     assert any("request_insight_hourly_v2_repair_marker" in sql for sql, _ in client.writes)
 
@@ -320,7 +320,7 @@ class _BackfillClient:
                 for b, n in self.raw.get(hour, {}).items()
                 if not targets or b in targets
             ]
-        assert "FROM request_insight_hourly" in sql
+        assert "FROM request_insight_hourly_v2" in sql and "request_insight_hourly_v2_effective" not in sql
         return [
             {"batch_id": b, "shape": shape, "row_count": n}
             for b, shapes in self.rolled.get(hour, {}).items()
@@ -558,14 +558,14 @@ def test_plan_hours_chunks_46h_and_repair_insert_sets_max_execution_time() -> No
     plans_46 = rollup_backfill.plan_hours(client_46, "svc-1", hours_46)
     assert [p.hour for p in plans_46] == hours_46
     range_reads_46 = [sql for sql in client_46.calls if "range_start" in sql or "GROUP BY hour, batch_id" in sql]
-    assert len(range_reads_46) == 4
+    assert len(range_reads_46) == 24
 
     client_22 = _BackfillClient(raw={_HOUR: {_A: 5}}, rolled={_HOUR: {_A: _full(5)}})
     hours_22 = rollup_backfill.hours_to_check(_HOUR + timedelta(hours=2, minutes=40), days=1, skip_recent_hours=2)
     assert len(hours_22) == 22
     rollup_backfill.plan_hours(client_22, "svc-1", hours_22)
     range_reads_22 = [sql for sql in client_22.calls if "range_start" in sql or "GROUP BY hour, batch_id" in sql]
-    assert len(range_reads_22) == 2
+    assert len(range_reads_22) == 12
 
     with pytest.raises(ValueError, match="chunk_hours"):
         rollup_backfill.plan_hours(client_22, "svc-1", hours_22, chunk_hours=0)
@@ -581,6 +581,281 @@ def test_plan_hours_chunks_46h_and_repair_insert_sets_max_execution_time() -> No
     assert marker_settings is not None
     assert "max_execution_time" not in marker_settings
     assert "insert_deduplication_token" in marker_settings
+
+
+def test_effective_rollup_query_avoids_effective_view_and_matches_chdb_semantics() -> None:
+    chunk_sql = rollup_backfill._effective_rollup_query_sql(
+        "range_start", "range_end", include_hour=True, include_built_at=True
+    )
+    hour_sql = rollup_backfill._effective_rollup_query_sql(
+        "hour_start", "hour_end", include_hour=False, include_built_at=False
+    )
+    for sql, start_p, end_p in (
+        (chunk_sql, "range_start", "range_end"),
+        (hour_sql, "hour_start", "hour_end"),
+    ):
+        assert "request_insight_hourly_v2_effective" not in sql
+        assert sql.count("WITH latest_markers AS (") == 1
+        assert sql.count("request_insight_hourly_v2_repair_marker") == 1
+        assert "request_insight_hourly_v2_repair_marker FINAL" not in sql
+        assert (
+            "PREWHERE service_id={service_id:String} "
+            f"AND bucket_start >= {{{start_p}:DateTime64(3)}} "
+            f"AND bucket_start < {{{end_p}:DateTime64(3)}}" in sql
+        )
+        assert "argMax(source_checksum, repair_generation) AS source_checksum" in sql
+        assert f"FROM {ROLLUP_BASE_TABLE} AS b" in sql
+        assert "FROM request_insight_hourly_v2_repair FINAL" in sql
+    assert "argMax(built_at, repair_generation) AS built_at" in chunk_sql
+    assert "built_at" not in hour_sql
+
+    script = r"""
+import json
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+
+import chdb
+
+from backend.high_scale.insights import rollup_backfill
+from tests.high_scale.conftest import clickhouse_single_node_ddl
+
+session = chdb.session.Session()
+session.query("CREATE DATABASE IF NOT EXISTS fla_r64_eff")
+session.query("USE fla_r64_eff")
+for stmt in clickhouse_single_node_ddl():
+    session.query(stmt)
+
+b_base = str(UUID(int=1))
+b_rep = str(UUID(int=2))
+b_gen0 = str(UUID(int=3))
+b_orphan = str(UUID(int=4))
+
+session.query(
+    "INSERT INTO request_insight_hourly_v2 "
+    "(service_id, bucket_start, shape, batch_id, publication_state, url, country, request_count, row_count) VALUES "
+    f"('svc-1', '2026-11-05 09:00:00', 'url_status', '{b_base}', 'visible', '/', 'US', 5.0, 5), "
+    f"('svc-1', '2026-11-05 09:00:00', 'url_status', '{b_rep}', 'visible', '/', 'US', 10.0, 10), "
+    f"('svc-1', '2026-11-05 09:00:00', 'url_status', '{b_gen0}', 'visible', '/', 'US', 3.0, 3), "
+    f"('svc-1', '2026-11-05 09:00:00', 'url_status', '{b_orphan}', 'visible', '/', 'US', 4.0, 4), "
+    f"('svc-1', '2026-11-05 08:00:00', 'url_status', '{b_base}', 'visible', '/', 'US', 99.0, 99), "
+    f"('svc-other', '2026-11-05 09:00:00', 'url_status', '{b_base}', 'visible', '/', 'US', 88.0, 88)"
+)
+session.query(
+    "INSERT INTO request_insight_hourly_v2_repair "
+    "(service_id, bucket_start, shape, batch_id, publication_state, url, country, request_count, row_count, repair_generation, source_checksum) VALUES "
+    f"('svc-1', '2026-11-05 09:00:00', 'url_status', '{b_rep}', 'visible', '/', 'US', 99.0, 99, 1, 'v2:stale'), "
+    f"('svc-1', '2026-11-05 09:00:00', 'url_status', '{b_rep}', 'visible', '/', 'US', 7.0, 7, 2, 'v2:new'), "
+    f"('svc-1', '2026-11-05 09:00:00', 'url_status', '{b_rep}', 'visible', '/', 'US', 7.0, 7, 2, 'v2:new'), "
+    f"('svc-1', '2026-11-05 09:00:00', 'url_status', '{b_gen0}', 'visible', '/', 'US', 6.0, 6, 0, 'v2:g0'), "
+    f"('svc-1', '2026-11-05 09:00:00', 'url_status', '{b_gen0}', 'visible', '/', 'US', 6.0, 6, 0, 'v2:g0')"
+)
+session.query(
+    "INSERT INTO request_insight_hourly_v2_repair_marker "
+    "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+    f"('svc-1', '2026-11-05 09:00:00', '{b_rep}', 1, 'v2:stale', 100), "
+    f"('svc-1', '2026-11-05 09:00:00', '{b_rep}', 2, 'v2:new', 5000), "
+    f"('svc-1', '2026-11-05 09:00:00', '{b_gen0}', 0, 'v2:g0', 0), "
+    f"('svc-1', '2026-11-05 09:00:00', '{b_orphan}', 3, 'absent', 0), "
+    f"('svc-1', '2026-11-05 08:00:00', '{b_base}', 9, 'v2:out', 9999), "
+    f"('svc-other', '2026-11-05 09:00:00', '{b_base}', 9, 'v2:other', 9999)"
+)
+
+def _bind(sql: str, start_p: str, end_p: str) -> str:
+    return (
+        sql.replace("{service_id:String}", "'svc-1'")
+        .replace(f"{{{start_p}:DateTime64(3)}}", "toDateTime64('2026-11-05 09:00:00', 3, 'UTC')")
+        .replace(f"{{{end_p}:DateTime64(3)}}", "toDateTime64('2026-11-05 10:00:00', 3, 'UTC')")
+    )
+
+def _norm(rows: list[dict], *, with_built_at: bool) -> list[tuple]:
+    return sorted(
+        (
+            str(r["batch_id"]),
+            str(r["shape"]),
+            int(str(r["row_count"])),
+            str(r.get("source_checksum") or ""),
+            *( [int(str(r.get("built_at") or 0))] if with_built_at else [] ),
+        )
+        for r in rows
+    )
+
+old_chunk_sql = _bind(
+    "SELECT r.bucket_start AS hour, toString(r.batch_id) AS batch_id, r.shape, "
+    "sum(r.row_count) AS row_count, any(m.source_checksum) AS source_checksum, "
+    "max(ifNull(m.built_at, 0)) AS built_at "
+    "FROM request_insight_hourly_v2_effective AS r "
+    "LEFT JOIN (SELECT service_id, bucket_start, batch_id, source_checksum, built_at "
+    "FROM request_insight_hourly_v2_repair_marker FINAL) AS m "
+    "ON r.service_id=m.service_id AND r.bucket_start=m.bucket_start AND r.batch_id=m.batch_id "
+    "WHERE r.service_id={service_id:String} "
+    "AND r.bucket_start >= {range_start:DateTime64(3)} AND r.bucket_start < {range_end:DateTime64(3)} "
+    "GROUP BY hour, batch_id, shape",
+    "range_start",
+    "range_end",
+)
+new_chunk_sql = _bind(
+    rollup_backfill._effective_rollup_query_sql("range_start", "range_end", include_hour=True, include_built_at=True),
+    "range_start",
+    "range_end",
+)
+new_hour_sql = _bind(
+    rollup_backfill._effective_rollup_query_sql("hour_start", "hour_end", include_hour=False, include_built_at=False),
+    "hour_start",
+    "hour_end",
+)
+
+def _run(sql: str, analyzer: int) -> list[dict]:
+    res = session.query(f"{sql} SETTINGS enable_analyzer = {analyzer}", "JSONEachRow")
+    return [json.loads(line) for line in str(res).splitlines() if line.strip()]
+
+expected_chunk = _norm(_run(old_chunk_sql, 1), with_built_at=True)
+assert expected_chunk == [
+    (b_base, "url_status", 5, "", 0),
+    (b_rep, "url_status", 7, "v2:new", 5000),
+    (b_gen0, "url_status", 6, "v2:g0", 0),
+], expected_chunk
+expected_hour = [row[:4] for row in expected_chunk]
+for analyzer in (0, 1):
+    assert _norm(_run(new_chunk_sql, analyzer), with_built_at=True) == expected_chunk, analyzer
+    assert _norm(_run(new_hour_sql, analyzer), with_built_at=False) == expected_hour, analyzer
+print("CHDB_R64_EFFECTIVE_PARITY_OK")
+"""
+    _run_chdb_script(script, marker="CHDB_R64_EFFECTIVE_PARITY_OK")
+
+
+def test_migration_repair_hours_chunks_4h_and_batches_source_checksums() -> None:
+    from backend.high_scale.insights.rollup_migration import (
+        MIGRATION_ID,
+        MigrationConfig,
+        MigrationLease,
+        MigrationState,
+        RollupMigrationWorker,
+        SettledWatermark,
+        _LeaseGuard,
+    )
+
+    now = datetime(2026, 12, 1, 12, tzinfo=UTC)
+    hours = [now - timedelta(hours=offset) for offset in range(12, 2, -1)]
+    target_hour = hours[0]
+    raw = {target_hour: {_A: 5, _B: 7, _C: 2}}
+    client = _BackfillClient(raw=raw, rolled={})
+
+    class _MinimalStore:
+        def __init__(self) -> None:
+            self.gen = 0
+            self.wm = SettledWatermark("svc-1", "request", now, 1)
+
+        def claim(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def renew(self, lease: MigrationLease, **_kw: Any) -> MigrationLease:
+            return lease
+
+        def save(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def fail(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def status(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def configured_membership(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+        def next_repair_generation(self) -> int:
+            self.gen += 1
+            return self.gen
+
+        def settled_watermark(self, *_a: Any, **_kw: Any) -> SettledWatermark:
+            return self.wm
+
+    store = _MinimalStore()
+    state = MigrationState(
+        service_id="svc-1",
+        migration_id=MIGRATION_ID,
+        status="running",
+        cursor_hour=hours[0],
+        audit_hour=hours[0],
+        next_run_at=now,
+    )
+    lease = MigrationLease(state=state, owner="pod-a", generation=1)
+    guard = _LeaseGuard(store, lease, lease_seconds=300, clock=lambda: now)
+    worker = RollupMigrationWorker(
+        client,
+        store,
+        ["svc-1"],
+        owner="pod-a",
+        config=MigrationConfig(retention_days=1, immutable_delay_hours=2, max_hours_per_run=24),
+        clock=lambda: now,
+    )
+    changed = worker._repair_hours("svc-1", hours, guard, store.wm)
+    assert changed == 1
+
+    # 10 hours chunked into [4, 4, 2] -> 3 rollup chunk reads and 3 stage2 chunk reads.
+    chunk_spans = [
+        (params["range_end"] - params["range_start"]) // timedelta(hours=1)
+        for sql, params in zip(client.calls, client.call_params, strict=True)
+        if "range_start" in params and "FROM request_insight_hourly_v2" in sql
+    ]
+    assert chunk_spans == [4, 4, 2]
+
+    # Batched source_batch_checksums uses IN (...) twice (before insert + before marker), never singular batch_id=.
+    batched_checksum_reads = [
+        sql
+        for sql in client.calls
+        if sql.startswith("SELECT ") and "FROM request_facts" in sql and "batch_id IN (" in sql
+    ]
+    singular_checksum_reads = [
+        sql for sql in client.calls if "FROM request_facts" in sql and "batch_id=toUUID({batch_id:String})" in sql
+    ]
+    assert len(batched_checksum_reads) == 2
+    assert singular_checksum_reads == []
+
+    # Post-apply verification uses plan_hour without the effective view.
+    verify_reads = [
+        sql
+        for sql, params in zip(client.calls, client.call_params, strict=True)
+        if "hour_start" in params and "FROM request_insight_hourly_v2" in sql
+    ]
+    assert len(verify_reads) == 1
+    assert "request_insight_hourly_v2_effective" not in verify_reads[0]
+
+
+def test_apply_hour_works_with_real_clickhouse_client_and_extends_http_timeout() -> None:
+    observed: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        observed.append(request)
+        if "request_aggregates_1h_v2_dirty" in request.content.decode("utf-8", errors="ignore"):
+            return httpx.Response(200, json={"data": [{"dirty_at": 0}]})
+        return httpx.Response(200, content=b"")
+
+    cfg = ClickHouseConfig(
+        host="localhost",
+        port=8123,
+        database="analytics",
+        user="default",
+        password="",
+        secure=False,
+        connect_timeout_s=2,
+        query_timeout_s=30,
+        pool_timeout_s=1,
+    )
+    client = ClickHouseClient(cfg, transport=httpx.MockTransport(handler))
+    try:
+        plan = rollup_backfill.HourPlan(hour=_HOUR, missing=[_A], source_checksums={_A: "v2:3:1:1"})
+        rollup_backfill.apply_hour(client, "svc-1", plan, batch_size=10, repair_generation=5)
+    finally:
+        client.close()
+
+    assert len(observed) == 4
+    repair_req = observed[1]
+    marker_req = observed[3]
+    assert repair_req.url.params["max_execution_time"] == "120"
+    assert repair_req.extensions["timeout"] == {"connect": 2, "pool": 1, "read": 125.0, "write": 125.0}
+    assert float(marker_req.url.params["max_execution_time"]) == 30.0
+    assert marker_req.extensions["timeout"] == {"connect": 2, "pool": 1, "read": 30.0, "write": 30.0}
 
 
 def test_apply_hour_chdb_multibatch_repair_and_siphash64() -> None:

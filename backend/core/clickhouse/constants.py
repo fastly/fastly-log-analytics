@@ -549,11 +549,13 @@ CLICKHOUSE_TABLE_COLUMNS = {
 _DDL_PASSWORD = re.compile(r"(\bIDENTIFIED\s+WITH\s+\w+\s+BY\s+)'(?:[^'\\]|\\.|'')*'", re.IGNORECASE)
 
 # Per-query settings callers may add. They travel as HTTP settings, never as SQL text where a user
-# comment could swallow them. Read settings may only narrow work; the insert token only deduplicates retries.
+# comment could swallow them. Read settings may only narrow work; the insert token only deduplicates retries;
+# max_execution_time is bounded to (0, 300] seconds in ClickHouseClient.execute().
 _QUERY_SETTINGS = frozenset(
     {
         "additional_table_filters",
         "date_time_input_format",
+        "max_execution_time",
         "max_result_rows",
         "result_overflow_mode",
         "max_rows_to_read",
