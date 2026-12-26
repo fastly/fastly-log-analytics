@@ -7,7 +7,7 @@ use super::schema::{
 use crate::ingest::arrow::col;
 use crate::ingest::cache_state::{self, CacheState, Outcome};
 use crate::ingest::convert::FastMap;
-use crate::ingest::hist::{self, AccumHist, Hist, DENSE_PROMOTE_AT};
+use crate::ingest::hist::{self, AccumHist, Hist, DENSE_PROMOTE_AT, DENSE_PROMOTE_MIN_COUNT};
 use crate::ingest::hll::{hash as hll_hash, Hll, HllBuilder};
 use arrow_array::{
     Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
@@ -249,22 +249,6 @@ pub(super) fn rank<T>(
         items.truncate(keep);
     }
     items.sort_unstable_by(order);
-}
-
-/// The `keep` most counted values, ties by rendered value ascending.
-/// Drains `map`, which keeps its capacity for the next field.
-pub(super) fn top<'a, T>(
-    map: &mut FastMap<Key<'a>, T>,
-    count: impl Fn(&T) -> i64,
-    keep: usize,
-) -> Vec<(Cow<'a, str>, T)> {
-    let mut ranked: Vec<_> = map.drain().map(|(k, v)| (k.render(), v)).collect();
-    rank(
-        &mut ranked,
-        |a, b| count(&b.1).cmp(&count(&a.1)).then_with(|| a.0.cmp(&b.0)),
-        keep,
-    );
-    ranked
 }
 
 /// One column resolved and downcast once per batch outside the row loop. All-null columns resolve
@@ -897,38 +881,65 @@ pub(super) fn add_lat(hists: &mut [Hist], lat: &Lat, which: &[usize]) {
     }
 }
 
-const MAX_DENSE_HISTS: usize = 256;
+const MAX_DENSE_HISTS: usize = 512;
 
 thread_local! {
     static DENSE_BUDGET_LEFT: Cell<usize> = const { Cell::new(MAX_DENSE_HISTS) };
 }
 
 #[derive(Default)]
-struct BudgetedHist(AccumHist);
+pub(super) struct BudgetedHist(AccumHist);
 
 impl BudgetedHist {
     #[inline]
-    fn add_slot(&mut self, v: i64, s: i16) {
-        match &mut self.0 {
-            AccumHist::Dense(_) => {
-                let mut unused = 0;
-                self.0.add_slot_budget(v, s, &mut unused);
+    pub(super) fn add(&mut self, v: i64) {
+        self.add_slot(v, hist::slot(v));
+    }
+
+    #[inline]
+    pub(super) fn add_slot(&mut self, v: i64, s: i16) {
+        let try_promote = match &mut self.0 {
+            AccumHist::Dense(d) => {
+                d.add_slot(v, s);
+                return;
             }
-            AccumHist::Sparse(h) if h.buckets.len() < DENSE_PROMOTE_AT => {
+            AccumHist::SparseCapped(h) => {
                 h.add_slot(v, s);
+                return;
             }
-            AccumHist::Sparse(_) => {
-                DENSE_BUDGET_LEFT.with(|b| {
-                    let mut left = b.get();
-                    self.0.add_slot_budget(v, s, &mut left);
-                    b.set(left);
-                });
+            AccumHist::Sparse { hist, obs } => {
+                if obs.saturating_add(1) >= DENSE_PROMOTE_MIN_COUNT
+                    && hist.buckets.len() >= DENSE_PROMOTE_AT
+                {
+                    true
+                } else {
+                    *obs = obs.saturating_add(1);
+                    hist.add_slot(v, s);
+                    return;
+                }
             }
+        };
+        if try_promote {
+            DENSE_BUDGET_LEFT.with(|b| {
+                let mut left = b.get();
+                self.0.add_slot_budget(v, s, &mut left);
+                b.set(left);
+            });
         }
     }
 
     #[inline]
-    fn to_bytes(&self) -> Option<Vec<u8>> {
+    pub(super) fn merge(&mut self, other: &BudgetedHist) {
+        self.0.merge(&other.0);
+    }
+
+    #[inline]
+    pub(super) fn count(&self) -> u64 {
+        self.0.count()
+    }
+
+    #[inline]
+    pub(super) fn to_bytes(&self) -> Option<Vec<u8>> {
         self.0.to_bytes()
     }
 }
@@ -1186,7 +1197,7 @@ pub(super) struct AssetUrl {
 pub(super) struct Transport {
     pub(super) requests: i64,
     pub(super) bytes: i64,
-    pub(super) rtt: Hist,
+    pub(super) rtt: BudgetedHist,
     pub(super) ploss: (f64, i64),
     pub(super) delivery: (f64, i64),
     pub(super) retrans: i64,
@@ -1249,7 +1260,7 @@ pub(super) struct MapCell {
     pub(super) ploss: (f64, i64),
     pub(super) geo: (f64, f64, i64),
     pub(super) metro: Option<i64>,
-    pub(super) rtt: Hist,
+    pub(super) rtt: BudgetedHist,
 }
 
 impl MapCell {
@@ -1346,14 +1357,23 @@ pub(super) struct Origin {
     pub(super) pass: i64,
     pub(super) ost5: i64,
     pub(super) ost: i64,
-    pub(super) lat: Hist,
-    pub(super) ottlb: Hist,
-    pub(super) overhead: Hist,
-    pub(super) obytes: Hist,
+    pub(super) lat: BudgetedHist,
+    pub(super) ottlb: BudgetedHist,
+    pub(super) overhead: BudgetedHist,
+    pub(super) obytes: BudgetedHist,
 }
 
 impl Origin {
     pub(super) fn add(&mut self, o: &OriginRow, full: bool) {
+        self.add_with_ottlb_slot(o, full, None);
+    }
+
+    pub(super) fn add_with_ottlb_slot(
+        &mut self,
+        o: &OriginRow,
+        full: bool,
+        ottlb_slot: Option<i16>,
+    ) {
         self.requests += 1;
         self.lat.add_slot(o.lat.0, o.lat.1);
         if !full {
@@ -1365,8 +1385,14 @@ impl Origin {
             self.ost += 1;
             self.ost5 += i64::from((500..600).contains(&s));
         }
+        if let Some(v) = o.ottlb {
+            if let Some(s) = ottlb_slot {
+                self.ottlb.add_slot(v, s);
+            } else {
+                self.ottlb.add(v);
+            }
+        }
         for (h, v) in [
-            (&mut self.ottlb, o.ottlb),
             (&mut self.overhead, o.overhead),
             (&mut self.obytes, o.obytes),
         ] {
@@ -1393,7 +1419,8 @@ impl Origin {
                 (C::OstTotalCount, V::I(self.ost)),
             ]);
         }
-        let blobs = [&self.lat, &self.ottlb, &self.overhead, &self.obytes].map(Hist::to_bytes);
+        let blobs =
+            [&self.lat, &self.ottlb, &self.overhead, &self.obytes].map(BudgetedHist::to_bytes);
         push_hists(
             &mut row,
             &[C::TtfbHist, C::OttlbHist, C::OverheadHist, C::ObytesHist],
@@ -2248,7 +2275,7 @@ pub(super) struct InsIpHistAgg {
 #[derive(Default)]
 pub(super) struct InsLatAgg {
     pub(super) requests: i64,
-    pub(super) elapsed: Hist,
+    pub(super) elapsed: BudgetedHist,
 }
 
 impl InsLatAgg {
@@ -2566,6 +2593,10 @@ mod tests {
 
         let mut samples: Vec<i64> = (0..20).map(|i| hist::BOUNDS[i * 25]).collect();
         samples.extend([0, 50, 80_000_000, hist::BOUNDS[0], hist::BOUNDS[25]]);
+        let mut full_samples = samples.clone();
+        while full_samples.len() < DENSE_PROMOTE_MIN_COUNT as usize {
+            full_samples.push(hist::BOUNDS[0]);
+        }
 
         {
             let mut filtered = FilteredAgg::default();
@@ -2576,6 +2607,23 @@ mod tests {
             let mut plain = Hist::default();
 
             for &v in &samples {
+                let p = lat(Some(v));
+                plain.add_slot(v, p.unwrap().1);
+                let n = test_net([p, p, p, p, p]);
+                filtered.add(&n, None, None);
+                net_dim.add_dim(&n, false, true);
+                net_tx.add_transport(128, p, None, None, None);
+                series.add_series(&n, false);
+                map_agg.add_map(&n);
+            }
+
+            for h in &filtered.hists {
+                assert!(matches!(h.0, AccumHist::Sparse { .. }));
+            }
+            assert!(matches!(net_dim.rtt_hist.0, AccumHist::Sparse { .. }));
+            assert_eq!(DENSE_BUDGET_LEFT.with(Cell::get), start_budget);
+
+            for &v in &full_samples[samples.len()..] {
                 let p = lat(Some(v));
                 plain.add_slot(v, p.unwrap().1);
                 let n = test_net([p, p, p, p, p]);
@@ -2609,7 +2657,7 @@ mod tests {
             let mut aggs: Vec<FilteredNetSeriesAgg<'_>> = (0..MAX_DENSE_HISTS)
                 .map(|_| {
                     let mut s = FilteredNetSeriesAgg::default();
-                    for &v in &samples {
+                    for &v in &full_samples {
                         let p = lat(Some(v));
                         s.add_series(&test_net([p, p, p, p, p]), false);
                     }
@@ -2621,15 +2669,53 @@ mod tests {
 
             let mut overflow = FilteredNetSeriesAgg::default();
             let mut plain = Hist::default();
-            for &v in &samples {
+            for &v in &full_samples {
                 let p = lat(Some(v));
                 plain.add_slot(v, p.unwrap().1);
                 overflow.add_series(&test_net([p, p, p, p, p]), false);
             }
-            assert!(matches!(overflow.rtt_hist.0, AccumHist::Sparse(_)));
+            assert!(matches!(overflow.rtt_hist.0, AccumHist::SparseCapped(_)));
             assert_eq!(overflow.rtt_hist.to_bytes(), plain.to_bytes());
             aggs.push(overflow);
         }
         assert_eq!(DENSE_BUDGET_LEFT.with(Cell::get), start_budget);
+    }
+
+    #[test]
+    fn origin_add_with_ottlb_slot_matches_add() {
+        let mut a = Origin::default();
+        let mut b = Origin::default();
+        let cases = [
+            (Some(0), true),
+            (Some(50), true),
+            (Some(hist::BOUNDS[40]), true),
+            (Some(80_000_000), true),
+            (None, true),
+            (Some(hist::BOUNDS[10]), false),
+        ];
+        for (ottlb, full) in cases {
+            let ottlb_slot = lat(ottlb).map(|(_, s)| s);
+            let o = OriginRow {
+                lat: lat(Some(hist::BOUNDS[5])).unwrap(),
+                miss: true,
+                pass: false,
+                ost: Some(502),
+                ottlb,
+                overhead: ottlb.map(|v| v + 100),
+                obytes: Some(2048),
+            };
+            a.add(&o, full);
+            b.add_with_ottlb_slot(&o, full, ottlb_slot);
+        }
+        assert_eq!(a.requests, b.requests);
+        assert_eq!(a.miss, b.miss);
+        assert_eq!(a.pass, b.pass);
+        assert_eq!(a.ost, b.ost);
+        assert_eq!(a.ost5, b.ost5);
+        assert_eq!(a.lat.to_bytes(), b.lat.to_bytes());
+        assert_eq!(a.ottlb.to_bytes(), b.ottlb.to_bytes());
+        assert_eq!(a.overhead.to_bytes(), b.overhead.to_bytes());
+        assert_eq!(a.obytes.to_bytes(), b.obytes.to_bytes());
+        assert_eq!(a.ottlb.count(), 4);
     }
 }

@@ -3709,7 +3709,6 @@ def get_transport_metrics(
     filters: Any = None,
     *,
     pop_fact_sink: Future[tuple[list[dict[str, Any]], int] | None] | None = None,
-    suppress_pop_fact: bool = False,
 ) -> TransportMetrics:
     start, end = parse_time_window(start_time, end_time, utc=True)
     table = request_facts_read_table()
@@ -3835,14 +3834,9 @@ def get_transport_metrics(
                 pop_fact_cache_key = (
                     _pop_fact_key(service, start, end, filters, table=table) if not filter_sql else None
                 )
-                want_pop_fact = (
-                    not filter_sql
-                    and not suppress_pop_fact
-                    and tr_v2_cov != "legacy"
-                    and (
-                        pop_fact_sink is not None
-                        or (pop_fact_cache_key is not None and _pop_fact_cache.get(pop_fact_cache_key) is None)
-                    )
+                want_pop_fact = not filter_sql and (
+                    pop_fact_sink is not None
+                    or (pop_fact_cache_key is not None and _pop_fact_cache.get(pop_fact_cache_key) is None)
                 )
                 proto_rollup_result: tuple[list[dict[str, Any]], int] | None = None
                 if not filter_sql and start is not None and end is not None:
@@ -4122,9 +4116,8 @@ def network_bundle(
             Future() if (share_pop_rollup and bundle_v2_cov not in ("v2", "incomplete")) else None
         )
         pop_fact_fut: Future[tuple[list[dict[str, Any]], int] | None] | None = (
-            Future() if (share_pop_rollup and want_transport and bundle_v2_cov == "unavailable") else None
+            Future() if (share_pop_rollup and want_transport and bundle_v2_cov not in ("v2", "incomplete")) else None
         )
-        suppress_pop_fact = share_pop_rollup and bundle_v2_cov == "legacy"
         top_asn_fut: Future[list[int] | None] | None = (
             Future() if (is_real_ch and want_quality and want_health and not getattr(req, "filters", None)) else None
         )
@@ -4156,14 +4149,7 @@ def network_bundle(
             (
                 "transport",
                 want_transport,
-                lambda: get_transport_metrics(
-                    service,
-                    start_time,
-                    end_time,
-                    req.filters,
-                    pop_fact_sink=pop_fact_fut,
-                    suppress_pop_fact=suppress_pop_fact,
-                ),
+                lambda: get_transport_metrics(service, start_time, end_time, req.filters, pop_fact_sink=pop_fact_fut),
             ),
         )
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="hs-net-bundle") as pool:

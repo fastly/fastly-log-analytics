@@ -1,13 +1,13 @@
 //! Summary Parquet writers and classification/normalization helpers.
 
 use super::accumulators::{
-    asset_type, contains_ci, ends_with_ci, lat, leg, min_opt, rank, sketch_ids, starts_with_ci,
-    top, top_untimed, top_urls, ttfb_us, Asset, AssetUrl, Dim, DimKey, FieldAgg, FieldCol,
-    FilterSlices, FilteredAgg, FilteredNetAgg, FilteredNetSeriesAgg, InsAsnAgg, InsAsnHealthAgg,
-    InsIpAgg, InsIpHistAgg, InsIpRsaAgg, InsIpWinAgg, InsLatAgg, InsSketchAgg, InsUrlAgg,
-    InsUrlPcrAgg, IpTable, Key, MapCell, Minute, Net, Num, Origin, OriginRow, OriginSeries,
-    Overview, Pivot, Quality, Rows, Series, Session, ShieldRouteAgg, Slices, Tally, Transport,
-    UrlAgg, ValueAgg, NO_IP, NO_SLICE,
+    asset_type, contains_ci, lat, leg, min_opt, rank, sketch_ids, starts_with_ci, top_untimed,
+    top_urls, ttfb_us, AnyNum, Asset, AssetUrl, Dim, DimKey, FieldAgg, FieldCol, FilterSlices,
+    FilteredAgg, FilteredNetAgg, FilteredNetSeriesAgg, InsAsnAgg, InsAsnHealthAgg, InsIpAgg,
+    InsIpHistAgg, InsIpRsaAgg, InsIpWinAgg, InsLatAgg, InsSketchAgg, InsUrlAgg, InsUrlPcrAgg,
+    IpTable, Key, MapCell, Minute, Net, Num, Origin, OriginRow, OriginSeries, Overview, Pivot,
+    Quality, Rows, Series, Session, ShieldRouteAgg, Slices, Tally, Transport, UrlAgg, ValueAgg,
+    NO_IP, NO_SLICE,
 };
 use super::schema::{
     fields, filtered_net_cap, filtered_net_series_cap, filtered_rollup_cap, filtered_value_cap,
@@ -26,36 +26,80 @@ use crate::ingest::convert::{self, FastMap};
 use crate::ingest::hist::Hist;
 use crate::ingest::hll::{entry as hll_entry, hash as hll_hash, Hll, HllBuilder};
 use crate::ingest::request_plan;
-use arrow_array::{Array, BooleanArray, RecordBatch, StringArray};
+use arrow_array::{Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use parquet::file::metadata::KeyValue;
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{hash_map::Entry, BTreeMap, BTreeSet},
     sync::Arc,
 };
 
+const HEADER_BINS: [&str; 6] = [
+    "0-256B", "256B-1KB", "1KB-4KB", "4KB-8KB", "8KB-32KB", ">32KB",
+];
+const CONN_REUSE_BINS: [&str; 5] = ["1 (New)", "2-5", "6-20", "21-100", ">100"];
+const ORIGIN_LEGS: [&str; 3] = ["", "false", "true"];
+const TTL_BUCKET_ORDER: [(usize, &str); 4] =
+    [(2, "1h - 1d"), (1, "1m - 1h"), (0, "< 60s"), (3, "> 1d")];
+const CONNECTION_ORDER: [(usize, &str); 3] = [(2, "Unknown"), (1, "quic"), (0, "tcp")];
+const CANONICAL_CONTENT_TYPES: [&str; 14] = [
+    "", "html", "json", "js", "css", "image", "video", "audio", "font", "xml", "text", "binary",
+    "form", "other",
+];
+
 /// `security.ts` `buildReqHeaderBucketCaseSql`.
-fn header_bin(bytes: f64) -> &'static str {
+#[inline]
+fn header_bin_idx(bytes: f64) -> usize {
     match bytes {
-        b if b <= 256.0 => "0-256B",
-        b if b <= 1024.0 => "256B-1KB",
-        b if b <= 4096.0 => "1KB-4KB",
-        b if b <= 8192.0 => "4KB-8KB",
-        b if b <= 32768.0 => "8KB-32KB",
-        _ => ">32KB",
+        b if b <= 256.0 => 0,
+        b if b <= 1024.0 => 1,
+        b if b <= 4096.0 => 2,
+        b if b <= 8192.0 => 3,
+        b if b <= 32768.0 => 4,
+        _ => 5,
     }
 }
 
 /// `security.ts` `SECURITY_CONN_REUSE_BUCKETS`.
-fn conn_reuse_bin(requests: f64) -> &'static str {
+#[inline]
+fn conn_reuse_bin_idx(requests: f64) -> usize {
     match requests {
-        n if n <= 1.0 => "1 (New)",
-        n if n <= 5.0 => "2-5",
-        n if n <= 20.0 => "6-20",
-        n if n <= 100.0 => "21-100",
-        _ => ">100",
+        n if n <= 1.0 => 0,
+        n if n <= 5.0 => 1,
+        n if n <= 20.0 => 2,
+        n if n <= 100.0 => 3,
+        _ => 4,
+    }
+}
+
+#[inline]
+fn origin_leg_idx(edge: Option<bool>) -> usize {
+    match edge {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    }
+}
+
+#[inline]
+fn content_type_idx(ct: &str) -> Option<usize> {
+    match ct {
+        "html" => Some(1),
+        "json" => Some(2),
+        "js" => Some(3),
+        "css" => Some(4),
+        "image" => Some(5),
+        "video" => Some(6),
+        "audio" => Some(7),
+        "font" => Some(8),
+        "xml" => Some(9),
+        "text" => Some(10),
+        "binary" => Some(11),
+        "form" => Some(12),
+        "other" => Some(13),
+        _ => None,
     }
 }
 
@@ -64,60 +108,171 @@ pub(super) fn asset_path(url: &str) -> &str {
     url.split(['?', '#']).next().unwrap_or_default()
 }
 
+#[inline]
+fn classify_url_ext(path: &str) -> (&'static str, bool) {
+    let Some((_, ext)) = path.rsplit_once('.') else {
+        return ("API/Dynamic", false);
+    };
+    let len = ext.len();
+    if !(2..=5).contains(&len) {
+        return ("API/Dynamic", false);
+    }
+    let b = ext.as_bytes();
+    match len {
+        2 => {
+            if b.eq_ignore_ascii_case(b"js") {
+                ("JavaScript/CSS", true)
+            } else if b.eq_ignore_ascii_case(b"gz") || b.eq_ignore_ascii_case(b"7z") {
+                ("Documents", false)
+            } else if b.eq_ignore_ascii_case(b"ts") {
+                ("Video", false)
+            } else {
+                ("API/Dynamic", false)
+            }
+        }
+        3 => {
+            if b.eq_ignore_ascii_case(b"png")
+                || b.eq_ignore_ascii_case(b"jpg")
+                || b.eq_ignore_ascii_case(b"gif")
+                || b.eq_ignore_ascii_case(b"ico")
+            {
+                ("Images", false)
+            } else if b.eq_ignore_ascii_case(b"svg") {
+                ("Images", true)
+            } else if b.eq_ignore_ascii_case(b"mjs") || b.eq_ignore_ascii_case(b"css") {
+                ("JavaScript/CSS", true)
+            } else if b.eq_ignore_ascii_case(b"pdf")
+                || b.eq_ignore_ascii_case(b"doc")
+                || b.eq_ignore_ascii_case(b"xls")
+                || b.eq_ignore_ascii_case(b"ppt")
+                || b.eq_ignore_ascii_case(b"txt")
+                || b.eq_ignore_ascii_case(b"csv")
+                || b.eq_ignore_ascii_case(b"zip")
+                || b.eq_ignore_ascii_case(b"tar")
+                || b.eq_ignore_ascii_case(b"tgz")
+                || b.eq_ignore_ascii_case(b"rar")
+            {
+                ("Documents", false)
+            } else if b.eq_ignore_ascii_case(b"ttf")
+                || b.eq_ignore_ascii_case(b"otf")
+                || b.eq_ignore_ascii_case(b"eot")
+            {
+                ("Fonts", false)
+            } else if b.eq_ignore_ascii_case(b"mp4") || b.eq_ignore_ascii_case(b"m4s") {
+                ("Video", false)
+            } else {
+                ("API/Dynamic", false)
+            }
+        }
+        4 => {
+            if b.eq_ignore_ascii_case(b"jpeg") || b.eq_ignore_ascii_case(b"webp") {
+                ("Images", false)
+            } else if b.eq_ignore_ascii_case(b"html") || b.eq_ignore_ascii_case(b"json") {
+                ("API/Dynamic", true)
+            } else if b.eq_ignore_ascii_case(b"docx")
+                || b.eq_ignore_ascii_case(b"xlsx")
+                || b.eq_ignore_ascii_case(b"pptx")
+            {
+                ("Documents", false)
+            } else if b.eq_ignore_ascii_case(b"woff") {
+                ("Fonts", false)
+            } else if b.eq_ignore_ascii_case(b"m3u8") || b.eq_ignore_ascii_case(b"webm") {
+                ("Video", false)
+            } else {
+                ("API/Dynamic", false)
+            }
+        }
+        5 => {
+            if b.eq_ignore_ascii_case(b"woff2") {
+                ("Fonts", false)
+            } else {
+                ("API/Dynamic", false)
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(test)]
 pub(super) fn url_asset_type(path: &str) -> &'static str {
-    let ends = |exts: &[&str]| exts.iter().any(|ext| ends_with_ci(path, ext));
-    if ends(&[".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico"]) {
-        "Images"
-    } else if ends(&[
-        ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".csv", ".zip", ".tar",
-        ".gz", ".tgz", ".rar", ".7z",
-    ]) {
-        "Documents"
-    } else if ends(&[".js", ".mjs", ".css"]) {
-        "JavaScript/CSS"
-    } else if ends(&[".woff", ".woff2", ".ttf", ".otf", ".eot"]) {
-        "Fonts"
-    } else if ends(&[".m3u8", ".ts", ".mp4", ".m4s", ".webm"]) {
-        "Video"
-    } else {
-        "API/Dynamic"
-    }
+    classify_url_ext(path).0
 }
 
+#[cfg(test)]
 pub(super) fn url_compressible(path: &str) -> bool {
-    [".js", ".mjs", ".css", ".svg", ".html", ".json"]
-        .iter()
-        .any(|ext| ends_with_ci(path, ext))
+    classify_url_ext(path).1
 }
 
-pub(super) fn encoding_norm(encoding: Option<&str>) -> &str {
-    match encoding.unwrap_or("") {
-        "" => "uncompressed",
-        e if contains_ci(e, "br") => "br",
-        e if contains_ci(e, "gzip") => "gzip",
-        e if contains_ci(e, "zstd") => "zstd",
-        e => e,
+#[inline]
+fn classify_encoding(encoding: Option<&str>) -> (&str, bool) {
+    let e = encoding.unwrap_or("");
+    if e.is_empty() {
+        return ("uncompressed", false);
+    }
+    match e.len() {
+        2 if e.eq_ignore_ascii_case("br") => return ("br", true),
+        4 if e.eq_ignore_ascii_case("gzip") => return ("gzip", true),
+        4 if e.eq_ignore_ascii_case("zstd") => return ("zstd", true),
+        7 if e.eq_ignore_ascii_case("deflate") => return (e, true),
+        _ => {}
+    }
+    let b = e.as_bytes();
+    let mut has_gzip = false;
+    let mut has_zstd = false;
+    for i in 0..b.len() {
+        let c = b[i].to_ascii_lowercase();
+        if c == b'b' && b.len() - i >= 2 && b[i + 1].eq_ignore_ascii_case(&b'r') {
+            return ("br", false);
+        }
+        if !has_gzip && c == b'g' && b.len() - i >= 4 && b[i..i + 4].eq_ignore_ascii_case(b"gzip") {
+            has_gzip = true;
+        } else if !has_zstd
+            && c == b'z'
+            && b.len() - i >= 4
+            && b[i..i + 4].eq_ignore_ascii_case(b"zstd")
+        {
+            has_zstd = true;
+        }
+    }
+    if has_gzip {
+        ("gzip", false)
+    } else if has_zstd {
+        ("zstd", false)
+    } else {
+        (e, false)
     }
 }
 
+#[cfg(test)]
+pub(super) fn encoding_norm(encoding: Option<&str>) -> &str {
+    classify_encoding(encoding).0
+}
+
+#[cfg(test)]
 pub(super) fn encoding_compressed(encoding: Option<&str>) -> bool {
-    let e = encoding.unwrap_or("");
-    ["gzip", "br", "deflate", "zstd"]
-        .iter()
-        .any(|c| e.eq_ignore_ascii_case(c))
+    classify_encoding(encoding).1
+}
+
+#[inline]
+fn for_each_verified_bot<'a>(sig: &'a str, mut on_bot: impl FnMut(&'a str)) {
+    const PREFIX: &str = "VERIFIED-BOT.";
+    for tag in sig.split(',') {
+        let tag = tag.trim();
+        if let Some((prefix, name)) = tag.split_at_checked(PREFIX.len()) {
+            if prefix.eq_ignore_ascii_case(PREFIX) && !name.is_empty() {
+                on_bot(name);
+            }
+        }
+    }
 }
 
 /// Verified bots as /security counts them: each comma-delimited `VERIFIED-BOT.*`
 /// tag, matched case-insensitively and named without its prefix.
+#[cfg(test)]
 pub(super) fn verified_bots(sig: &str) -> Vec<&str> {
-    const PREFIX: &str = "VERIFIED-BOT.";
-    sig.split(',')
-        .map(str::trim)
-        .filter_map(|tag| {
-            let (prefix, name) = tag.split_at_checked(PREFIX.len())?;
-            (prefix.eq_ignore_ascii_case(PREFIX) && !name.is_empty()).then_some(name)
-        })
-        .collect()
+    let mut out = Vec::new();
+    for_each_verified_bot(sig, |name| out.push(name));
+    out
 }
 
 /// `s` lowercased like DuckDB's `lower`, borrowed when it already is.
@@ -375,7 +530,15 @@ const EDGE_ROLLUP_IDX: usize = {
 const NET_CONNECTIONS: [&str; 3] = ["tcp", "quic", "Unknown"];
 const KEY_CACHE_LEN: usize = 16;
 const KEY_CACHE_MASK: usize = KEY_CACHE_LEN - 1;
+const KEY_CACHE_MAX_ENTRIES: usize = 256;
 const NO_ENTRY: u32 = u32::MAX;
+const _: () = assert!(
+    CONTENT_TYPE_ROLLUP_IDX != 0 && CONTENT_TYPE_ROLLUP_IDX != EDGE_ROLLUP_IDX,
+    "content_type rollup index must be distinct from status and edge"
+);
+const _: () = assert!(ORIGIN_LEGS.len() <= DIM_K);
+const _: () = assert!(HEADER_BINS.len() <= DIM_K);
+const _: () = assert!(CONN_REUSE_BINS.len() <= DIM_K);
 
 #[inline]
 fn key_slot(key: &Key<'_>) -> usize {
@@ -439,6 +602,7 @@ struct KeyTable<'a> {
     index: FastMap<Key<'a>, u32>,
     cache: [(Key<'a>, u32); KEY_CACHE_LEN],
     prev: (Key<'a>, u32),
+    bypass_cache: bool,
 }
 
 impl<'a> Default for KeyTable<'a> {
@@ -448,29 +612,41 @@ impl<'a> Default for KeyTable<'a> {
             index: FastMap::default(),
             cache: [(Key::B(false), NO_ENTRY); KEY_CACHE_LEN],
             prev: (Key::B(false), NO_ENTRY),
+            bypass_cache: false,
         }
     }
 }
 
 impl<'a> KeyTable<'a> {
     #[inline]
+    fn set_bypass_cache(&mut self, bypass: bool) {
+        self.bypass_cache = bypass;
+    }
+
+    #[inline]
     fn record(&mut self, key: Key<'a>, ip_id: u32, slot: u16) {
         let idx = if self.prev.1 != NO_ENTRY && self.prev.0 == key {
             self.prev.1
         } else {
-            let cslot = key_slot(&key);
-            let cached = self.cache[cslot];
-            let idx = if cached.1 != NO_ENTRY && cached.0 == key {
-                cached.1
-            } else if let Some(&idx) = self.index.get(&key) {
-                self.cache[cslot] = (key, idx);
-                idx
+            let use_cache = !self.bypass_cache && self.entries.len() <= KEY_CACHE_MAX_ENTRIES;
+            let cslot = if use_cache { key_slot(&key) } else { 0 };
+            let idx = if use_cache && self.cache[cslot].1 != NO_ENTRY && self.cache[cslot].0 == key
+            {
+                self.cache[cslot].1
             } else {
-                let idx = self.entries.len() as u32;
-                debug_assert!(self.entries.len() < NO_ENTRY as usize);
-                self.entries.push((key, FieldAgg::default()));
-                self.index.insert(key, idx);
-                self.cache[cslot] = (key, idx);
+                let idx = match self.index.entry(key) {
+                    Entry::Occupied(e) => *e.get(),
+                    Entry::Vacant(e) => {
+                        let idx = self.entries.len() as u32;
+                        debug_assert!(self.entries.len() < NO_ENTRY as usize);
+                        self.entries.push((key, FieldAgg::default()));
+                        e.insert(idx);
+                        idx
+                    }
+                };
+                if use_cache {
+                    self.cache[cslot] = (key, idx);
+                }
                 idx
             };
             self.prev = (key, idx);
@@ -479,16 +655,14 @@ impl<'a> KeyTable<'a> {
         update_field_agg_slot(&mut self.entries[idx as usize].1, ip_id, slot);
     }
 
-    fn drain_into(&mut self, out: &mut FastMap<Key<'a>, FieldAgg>) {
-        if self.entries.is_empty() {
-            return;
+    fn clear(&mut self) {
+        self.entries.clear();
+        if !self.index.is_empty() || self.prev.1 != NO_ENTRY {
+            self.index.clear();
+            self.cache = [(Key::B(false), NO_ENTRY); KEY_CACHE_LEN];
+            self.prev = (Key::B(false), NO_ENTRY);
         }
-        for (k, agg) in self.entries.drain(..) {
-            out.insert(k, agg);
-        }
-        self.index.clear();
-        self.cache = [(Key::B(false), NO_ENTRY); KEY_CACHE_LEN];
-        self.prev = (Key::B(false), NO_ENTRY);
+        self.bypass_cache = false;
     }
 }
 
@@ -516,29 +690,31 @@ impl<'a> DimTable<'a> {
         let idx = if self.prev.1 != NO_ENTRY && self.prev.0 == key {
             self.prev.1
         } else {
-            let cslot = dim_key_slot(&key);
-            let cached = self.cache[cslot];
-            let idx = if cached.1 != NO_ENTRY && cached.0 == key {
-                cached.1
-            } else if let Some(&idx) = self.index.get(&key) {
-                self.cache[cslot] = (key, idx);
-                idx
+            let use_cache = self.entries.len() <= KEY_CACHE_MAX_ENTRIES;
+            let cslot = if use_cache { dim_key_slot(&key) } else { 0 };
+            let idx = if use_cache && self.cache[cslot].1 != NO_ENTRY && self.cache[cslot].0 == key
+            {
+                self.cache[cslot].1
             } else {
-                let idx = self.entries.len() as u32;
-                debug_assert!(self.entries.len() < NO_ENTRY as usize);
-                self.entries.push((key, Dim::default()));
-                self.index.insert(key, idx);
-                self.cache[cslot] = (key, idx);
+                let idx = match self.index.entry(key) {
+                    Entry::Occupied(e) => *e.get(),
+                    Entry::Vacant(e) => {
+                        let idx = self.entries.len() as u32;
+                        debug_assert!(self.entries.len() < NO_ENTRY as usize);
+                        self.entries.push((key, Dim::default()));
+                        e.insert(idx);
+                        idx
+                    }
+                };
+                if use_cache {
+                    self.cache[cslot] = (key, idx);
+                }
                 idx
             };
             self.prev = (key, idx);
             idx
         };
         &mut self.entries[idx as usize].1
-    }
-
-    fn into_map(self) -> FastMap<DimKey<'a>, Dim<'a>> {
-        self.entries.into_iter().collect()
     }
 }
 
@@ -653,27 +829,6 @@ fn scan_col_into_table<'a>(
     }
 }
 
-#[inline]
-fn cached_net_agg<'a, K: Copy + Eq + std::hash::Hash>(
-    cache: &mut Option<(K, FilteredNetAgg<'a>)>,
-    map: &mut FastMap<K, FilteredNetAgg<'a>>,
-    key: K,
-    update: impl FnOnce(&mut FilteredNetAgg<'a>),
-) {
-    if let Some((k, agg)) = cache.as_mut() {
-        if *k != key {
-            let prev_key = std::mem::replace(k, key);
-            let next_agg = map.remove(&key).unwrap_or_default();
-            let prev_agg = std::mem::replace(agg, next_agg);
-            map.insert(prev_key, prev_agg);
-        }
-        update(agg);
-    } else {
-        let mut agg = map.remove(&key).unwrap_or_default();
-        update(&mut agg);
-        *cache = Some((key, agg));
-    }
-}
 const PROTO_BUCKETS: [&str; 5] = ["", "HTTP/3", "HTTP/2", "HTTP/1.1", "Other"];
 const BOOL_STATES: [&str; 2] = ["false", "true"];
 
@@ -699,6 +854,43 @@ fn cache_class_of(raw: Option<&str>, state: CacheState) -> &'static str {
     CACHE_CLASSES[cache_class_idx(raw, state) as usize]
 }
 
+#[inline]
+fn fmt_u64_ascii(mut v: u64, buf: &mut [u8; 24]) -> &[u8] {
+    let mut pos = buf.len();
+    if v == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while v > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    &buf[pos..]
+}
+
+#[inline]
+fn fmt_i64_ascii(v: i64, buf: &mut [u8; 24]) -> &[u8] {
+    let mut pos = buf.len();
+    let mut mag = v.unsigned_abs();
+    if mag == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while mag > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+    }
+    if v < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    &buf[pos..]
+}
+
 /// The sample order: FNV-1a 64 of the request id (or of the row's timestamp, URL, IP and
 /// position), halved to fit an `i64`.
 pub(super) fn sample_key(
@@ -710,9 +902,24 @@ pub(super) fn sample_key(
 ) -> i64 {
     let h = match req_id {
         Some(id) => compute_common::crypto::fnv1a64(id.bytes()),
-        None => compute_common::crypto::fnv1a64(
-            format!("{ts}|{}|{}|{at}", url.unwrap_or(""), ip.unwrap_or("")).into_bytes(),
-        ),
+        None => {
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            let mut feed = |bytes: &[u8]| {
+                for &b in bytes {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            };
+            let mut ts_buf = [0u8; 24];
+            feed(fmt_i64_ascii(ts, &mut ts_buf));
+            feed(b"|");
+            feed(url.unwrap_or("").as_bytes());
+            feed(b"|");
+            feed(ip.unwrap_or("").as_bytes());
+            feed(b"|");
+            let mut at_buf = [0u8; 24];
+            feed(fmt_u64_ascii(at as u64, &mut at_buf));
+            h
+        }
     };
     (h >> 1) as i64
 }
@@ -841,6 +1048,151 @@ fn top_timed<'a, T>(
     )
 }
 
+fn top_rendered_items<K, T>(
+    items: impl IntoIterator<Item = (K, T)>,
+    requests: impl Fn(&T) -> i64,
+    keep: usize,
+    mut format_key: impl FnMut(&K) -> String,
+) -> (Vec<(String, T)>, i64, bool) {
+    let rows: Vec<(K, T)> = items.into_iter().collect();
+    let total: i64 = rows.iter().map(|(_, v)| requests(v)).sum();
+    let truncated = rows.len() > keep;
+    let mut kept: Vec<(String, T)> = if keep == 0 || rows.is_empty() {
+        Vec::new()
+    } else if rows.len() <= keep {
+        rows.into_iter().map(|(k, v)| (format_key(&k), v)).collect()
+    } else {
+        let mut counts: Vec<i64> = rows.iter().map(|(_, v)| requests(v)).collect();
+        let (_, &mut cutoff, _) = counts.select_nth_unstable_by(keep - 1, |a, b| b.cmp(a));
+        rows.into_iter()
+            .filter(|(_, v)| requests(v) >= cutoff)
+            .map(|(k, v)| (format_key(&k), v))
+            .collect()
+    };
+    rank(
+        &mut kept,
+        |a, b| {
+            requests(&b.1)
+                .cmp(&requests(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        },
+        keep,
+    );
+    (kept, total, truncated)
+}
+
+type DeferredTimedRows<T> = (Vec<String>, Vec<(usize, i64, T)>, i64, bool);
+type CityCellKey<'a> = (Option<&'a str>, &'a str);
+type PairedCityCells<'a> = FastMap<(i64, Option<&'a str>, &'a str), (MapCell, Option<MapCell>)>;
+type CityCellRows<'a> = Vec<((i64, CityCellKey<'a>), MapCell)>;
+
+fn top_timed_deferred<K: Copy + Eq + std::hash::Hash, T>(
+    items: impl IntoIterator<Item = ((i64, K), T)>,
+    requests: impl Fn(&T) -> i64,
+    keep: usize,
+    mut format_key: impl FnMut(&K) -> String,
+) -> DeferredTimedRows<T> {
+    let rows: Vec<((i64, K), T)> = items.into_iter().collect();
+    let mut totals: FastMap<K, i64> = FastMap::default();
+    for ((_, k), v) in &rows {
+        *totals.entry(*k).or_default() += requests(v);
+    }
+    let total: i64 = totals.values().sum();
+    let truncated = totals.len() > keep;
+    let kept_keys: Vec<(K, String)> = if keep == 0 || totals.is_empty() {
+        Vec::new()
+    } else if totals.len() <= keep {
+        top_keys(
+            totals.into_iter().map(|(k, n)| (k, n, format_key(&k))),
+            keep,
+        )
+    } else {
+        let mut counts: Vec<i64> = totals.values().copied().collect();
+        let (_, &mut cutoff, _) = counts.select_nth_unstable_by(keep - 1, |a, b| b.cmp(a));
+        top_keys(
+            totals
+                .into_iter()
+                .filter(|&(_, n)| n >= cutoff)
+                .map(|(k, n)| (k, n, format_key(&k))),
+            keep,
+        )
+    };
+    let order: FastMap<K, usize> = kept_keys
+        .iter()
+        .enumerate()
+        .map(|(at, (k, _))| (*k, at))
+        .collect();
+    let mut kept: Vec<(usize, i64, T)> = rows
+        .into_iter()
+        .filter_map(|((step, k), v)| Some((*order.get(&k)?, step, v)))
+        .collect();
+    kept.sort_unstable_by_key(|r| (r.0, r.1));
+    let labels = kept_keys.into_iter().map(|(_, s)| s).collect();
+    (labels, kept, total, truncated)
+}
+
+#[inline]
+fn step_bin_slot<'a, const N: usize>(
+    bins: &'a mut Vec<(i64, [i64; N])>,
+    last: &mut Option<(i64, usize)>,
+    step: i64,
+) -> &'a mut [i64; N] {
+    if let Some((prev_step, idx)) = *last {
+        if prev_step == step {
+            return &mut bins[idx].1;
+        }
+    }
+    let idx = if let Some(pos) = bins.iter().position(|(s, _)| *s == step) {
+        pos
+    } else {
+        let pos = bins.len();
+        bins.push((step, [0; N]));
+        pos
+    };
+    *last = Some((step, idx));
+    &mut bins[idx].1
+}
+
+fn emit_fixed_bins<const N: usize>(
+    out: &mut Out,
+    bucket: i64,
+    field: &str,
+    labels: &[&str; N],
+    mut bins: Vec<(i64, [i64; N])>,
+) {
+    let mut totals = [0i64; N];
+    for (_, counts) in &bins {
+        for (i, &c) in counts.iter().enumerate() {
+            totals[i] += c;
+        }
+    }
+    let total: i64 = totals.iter().sum();
+    let mut order: Vec<usize> = (0..N).filter(|&i| totals[i] > 0).collect();
+    order.sort_unstable_by(|&a, &b| {
+        totals[b]
+            .cmp(&totals[a])
+            .then_with(|| labels[a].cmp(labels[b]))
+    });
+    bins.sort_unstable_by_key(|(step, _)| *step);
+    push_total(out, bucket, "bins", field, total, false);
+    for i in order {
+        let value = labels[i];
+        for (step, counts) in &bins {
+            let n = counts[i];
+            if n == 0 {
+                continue;
+            }
+            out.push(&[
+                (C::Bundle, V::S("bins")),
+                (C::Bucket, V::I(*step)),
+                (C::FieldName, V::S(field)),
+                (C::Value, V::S(value)),
+                (C::Requests, V::I(n)),
+            ]);
+        }
+    }
+}
+
 fn series_row<'b>(out: &mut Out, bucket: i64, field: &str, value: &str, s: &Series<'b>) {
     let blobs = s.hists.each_ref().map(Hist::to_bytes);
     let mut row = vec![
@@ -927,6 +1279,7 @@ impl FvMeta {
 struct FilteredState<'a> {
     entries: [FastMap<Key<'a>, FilteredEntry>; FILTERED_ROLLUP_FIELDS.len()],
     status_entries: Vec<(Cow<'a, str>, FilteredEntry)>,
+    content_type_entries: [Option<FilteredEntry>; CANONICAL_CONTENT_TYPES.len()],
     edge_entries: [Option<FilteredEntry>; 2],
     fv_meta: [[FvMeta; FILTERED_VALUE_METRICS.len()]; FILTERED_ROLLUP_FIELDS.len()],
 }
@@ -936,6 +1289,7 @@ impl<'a> Default for FilteredState<'a> {
         Self {
             entries: Default::default(),
             status_entries: Vec::new(),
+            content_type_entries: std::array::from_fn(|_| None),
             edge_entries: [None, None],
             fv_meta: std::array::from_fn(|_| std::array::from_fn(|_| FvMeta::default())),
         }
@@ -1053,8 +1407,8 @@ struct FilteredNetMaps<'a> {
     s_overall_steps: Vec<i64>,
     s_overall: Vec<[Option<FilteredNetSeriesAgg<'a>>; FILTERED_NET_STATUS_K]>,
     s_asn: FastMap<(i64, (u8, i64)), FilteredNetSeriesAgg<'a>>,
-    s_city: FastMap<NetSeriesCityKey<'a>, FilteredNetSeriesAgg<'a>>,
-    s_metro_city: FastMap<NetSeriesCityKey<'a>, FilteredNetSeriesAgg<'a>>,
+    s_city:
+        FastMap<NetSeriesCityKey<'a>, (FilteredNetSeriesAgg<'a>, Option<FilteredNetSeriesAgg<'a>>)>,
     net_overflow: [bool; FILTERED_NET_GROUP_FIELDS.len()],
     net_overflow_reqs: [i64; FILTERED_NET_GROUP_FIELDS.len()],
     series_overflow: [bool; FILTERED_NET_SERIES_FIELDS.len()],
@@ -1079,7 +1433,6 @@ impl<'a> Default for FilteredNetMaps<'a> {
             s_overall: Vec::new(),
             s_asn: FastMap::default(),
             s_city: FastMap::default(),
-            s_metro_city: FastMap::default(),
             net_overflow: [false; FILTERED_NET_GROUP_FIELDS.len()],
             net_overflow_reqs: [0; FILTERED_NET_GROUP_FIELDS.len()],
             series_overflow: [false; FILTERED_NET_SERIES_FIELDS.len()],
@@ -1207,32 +1560,30 @@ fn write_v3<'a>(
         dim_at("edge"),
     );
     let field_at = FIELD_DIMS.map(dim_at);
-    let mut overall: BTreeMap<i64, Series> = BTreeMap::new();
     let mut by_proto: FastMap<(i64, Cow<str>), Series> = FastMap::default();
     let mut by_asn: FastMap<(i64, i64), Series> = FastMap::default();
-    let mut header_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
+    let mut header_bins: Vec<(i64, [i64; HEADER_BINS.len()])> = Vec::new();
+    let mut last_header_step: Option<(i64, usize)> = None;
     let mut bot_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
-    let mut conn_reuse_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
-    // `[asset_type, cache, encoding_norm, compressed, compressible, rule_version]`.
-    let mut assets: FastMap<(&str, Cow<str>, &str, bool, bool), Asset> = FastMap::default();
+    let mut conn_reuse_bins: Vec<(i64, [i64; CONN_REUSE_BINS.len()])> = Vec::new();
+    let mut last_conn_reuse_step: Option<(i64, usize)> = None;
     // `[status, asset_type, cache, encoding_norm, compressed, compressible, rule_version]`.
     type AssetStatusKey<'k> = (Option<i64>, &'k str, Cow<'k, str>, &'k str, bool, bool);
     let mut assets_by_status: FastMap<AssetStatusKey<'_>, Asset> = FastMap::default();
     // Max-heap of the smallest sample keys: (key, ts, batch, row).
     let mut sample: std::collections::BinaryHeap<SampleAt> =
         std::collections::BinaryHeap::with_capacity(SAMPLE_K + 1);
-    let mut transport = Transport::default();
     let mut by_transport: FastMap<Cow<str>, Transport> = FastMap::default();
-    let mut by_connection: FastMap<&str, Transport> = FastMap::default();
+    let mut by_connection: [Option<Transport>; 3] = [None, None, None];
     let mut origin_all = Origin::default();
-    let mut origin_legs: FastMap<Cow<str>, Origin> = FastMap::default();
+    let mut origin_legs: [Option<Origin>; ORIGIN_LEGS.len()] = [None, None, None];
     let mut origin_pops: FastMap<Cow<str>, Origin> = FastMap::default();
-    let mut origin_series: FastMap<(i64, Cow<str>), OriginSeries> = FastMap::default();
+    let mut origin_series: Vec<(i64, [OriginSeries; ORIGIN_LEGS.len()])> = Vec::new();
+    let mut last_origin_minute: Option<(i64, usize)> = None;
     let mut by_url: FastMap<Cow<str>, UrlAgg> = FastMap::default();
     let mut by_raw_asn: FastMap<Key<'a>, UrlAgg> = FastMap::default();
-    let mut ttl_buckets: FastMap<&'static str, i64> = FastMap::default();
-    let mut map_cells: FastMap<(i64, Option<&str>, &str), MapCell> = FastMap::default();
-    let mut metro_cells: FastMap<(i64, Option<&str>, &str), MapCell> = FastMap::default();
+    let mut ttl_buckets: [i64; 4] = [0; 4];
+    let mut city_cells: PairedCityCells<'_> = FastMap::default();
     let mut quality = Quality::default();
     let mut quality_regions: FastMap<(&str, &str), Quality> = FastMap::default();
     let mut quality_asns: FastMap<i64, Quality> = FastMap::default();
@@ -1241,11 +1592,8 @@ fn write_v3<'a>(
         .map(|p| (0..p.values.len()).map(|_| None).collect())
         .unwrap_or_default();
     let mut net_maps = FilteredNetMaps::default();
-    let mut last_country: Option<((u8, &'a str), FilteredNetAgg<'a>)> = None;
-    let mut last_proto: Option<((u8, &'a str), FilteredNetAgg<'a>)> = None;
-    let mut last_asn: Option<((u8, i64), FilteredNetAgg<'a>)> = None;
     let mut last_proto_bucket: Option<(&'a str, u8)> = None;
-    let mut last_ct: Option<(&'a str, &'static str)> = None;
+    let mut last_ct: Option<(&'a str, Option<usize>)> = None;
     let mut pivot_to_net: Vec<Option<u8>> = Vec::new();
     if let Some(pivot) = status_pivot {
         pivot_to_net.reserve(pivot.values.len());
@@ -1279,10 +1627,30 @@ fn write_v3<'a>(
             Some(FieldCol::S(a)) => Some((a, a.null_count() == 0)),
             _ => None,
         };
-        let edge_bool_col: Option<(&BooleanArray, bool)> = match field_cols[2] {
-            Some(FieldCol::B(a)) => Some((a, a.null_count() == 0)),
-            _ => None,
-        };
+        let pop_filter_same = matches!(
+            (pop_str_col, filter_cols[2]),
+            (Some((a, _)), Some(FieldCol::S(b))) if std::ptr::eq(a, b)
+        );
+        let edge_bool_is_redge = matches!(
+            field_cols[2],
+            Some(FieldCol::B(b)) if r.edge.is_some_and(|a| std::ptr::eq(a, b))
+        );
+        let edge_filter_is_redge = matches!(
+            filter_cols[EDGE_ROLLUP_IDX],
+            Some(FieldCol::B(b)) if r.edge.is_some_and(|a| std::ptr::eq(a, b))
+        );
+        let status_filter_is_rstatus = matches!(
+            filter_cols[0],
+            Some(FieldCol::I(b)) if r.status.is_some_and(|a| std::ptr::eq(a, b))
+        );
+        let country_is_plain = matches!(
+            (c.country.0.as_slice(), filter_cols[3]),
+            ([a], Some(FieldCol::S(b))) if std::ptr::eq(*a, b)
+        );
+        let proto_is_filter_col = matches!(
+            (c.proto.0.as_slice(), filter_cols[4]),
+            ([a], Some(FieldCol::S(b))) if std::ptr::eq(*a, b)
+        );
         let edge_filter_no_nulls =
             matches!(filter_cols[EDGE_ROLLUP_IDX], Some(FieldCol::B(a)) if a.null_count() == 0);
         let (url_col, asn_col, tls_col, ipv6_col) = (
@@ -1290,6 +1658,17 @@ fn write_v3<'a>(
             FieldCol::resolve(r.batch, "asn"),
             FieldCol::resolve(r.batch, "tls"),
             FieldCol::resolve(r.batch, "is_ipv6"),
+        );
+        let url_is_plain = matches!(
+            (c.url.0.as_slice(), url_col),
+            ([a], Some(FieldCol::S(b))) if std::ptr::eq(*a, b)
+        );
+        let asn_is_plain = matches!(
+            (c.asn.0.as_slice(), asn_col),
+            ([(AnyNum::I(a), scale)], Some(FieldCol::I(b)))
+                if *scale == 1.0
+                    && r.asn.is_some_and(|ra| std::ptr::eq(ra, b))
+                    && std::ptr::eq(*a, b)
         );
         for i in r.live() {
             let marker = cell(source, i);
@@ -1301,6 +1680,7 @@ fn write_v3<'a>(
             let ts = r.ts.value(i);
             let step = ts.div_euclid(SERIES_STEP_MS) * SERIES_STEP_MS;
             let status = cell(r.status, i);
+            let edge = cell(r.edge, i);
             let ttfb = cell(r.ttfb, i);
             let elapsed = cell(r.elapsed, i);
             let ottfb = cell(r.ottfb, i);
@@ -1308,6 +1688,17 @@ fn write_v3<'a>(
             let as_name = c.as_name.get(i, false);
             let (country, city) = (c.country.get(i, false), c.city.get(i, false));
             let region = country.map(|_| c.region.get(i, false).unwrap_or("Unknown"));
+            let proto_raw = c.proto.get(i, false);
+            let raw_retrans = c.retrans.get(i);
+            let body_opt = c.body.get(i);
+            let body = body_opt.map_or(0, |v| v as i64);
+            let tp_elapsed = c.tp_elapsed.get(i);
+            let raw_asn = if asn_is_plain { cell(r.asn, i) } else { None };
+            let asn_val = if asn_is_plain {
+                raw_asn.unwrap_or(0)
+            } else {
+                c.asn.get(i).map_or(0, |v| v as i64)
+            };
             let pop_single: Option<&str> = pop_str_col.and_then(|(a, no_nulls)| {
                 if no_nulls || a.is_valid(i) {
                     let s = a.value(i);
@@ -1327,7 +1718,7 @@ fn write_v3<'a>(
                 ploss: c.ploss.get(i),
                 cwnd: c.cwnd.get(i),
                 rttvar: c.rttvar.get(i),
-                retrans: c.retrans.get(i).is_some_and(|v| v > 0.0),
+                retrans: raw_retrans.is_some_and(|v| v > 0.0),
                 geo: c.lat.get(i).zip(c.lon.get(i)),
                 metro: c.metro.get(i).and_then(|v| {
                     let n = v.trunc();
@@ -1336,8 +1727,8 @@ fn write_v3<'a>(
                 as_name,
                 country: country.unwrap_or("Unknown"),
                 city: city.unwrap_or("Unknown"),
-                proto: c.proto.get(i, false).unwrap_or("Other"),
-                asn: c.asn.get(i).map_or(0, |v| v as i64),
+                proto: proto_raw.unwrap_or("Other"),
+                asn: asn_val,
                 lat: [
                     lat(ttfb_us(ttfb)),
                     lat(elapsed),
@@ -1354,13 +1745,11 @@ fn write_v3<'a>(
                             .get_or_insert_mut(DimKey::K(Key::S(p)))
                             .add(&n, false, false);
                     }
-                } else if fi == 2 && edge_bool_col.is_some() {
-                    if let Some((a, no_nulls)) = edge_bool_col {
-                        if no_nulls || a.is_valid(i) {
-                            edge_dims[usize::from(a.value(i))]
-                                .get_or_insert_with(Dim::default)
-                                .add(&n, false, false);
-                        }
+                } else if fi == 2 && edge_bool_is_redge {
+                    if let Some(b) = edge {
+                        edge_dims[usize::from(b)]
+                            .get_or_insert_with(Dim::default)
+                            .add(&n, false, false);
                     }
                 } else if let Some(col) = col {
                     col.for_each_key(i, true, |key| {
@@ -1391,25 +1780,22 @@ fn write_v3<'a>(
                 .get_or_insert_mut(DimKey::K(Key::S(n.proto)))
                 .add(&n, false, false);
 
-            overall.entry(step).or_default().add(&n, false);
             by_proto
                 .entry((step, Cow::Borrowed(n.proto)))
                 .or_default()
                 .add(&n, false);
             by_asn.entry((step, n.asn)).or_default().add(&n, true);
             if let Some(city) = city {
-                map_cells.entry((step, country, city)).or_default().add(&n);
+                let (all, metro) = city_cells.entry((step, country, city)).or_default();
+                all.add(&n);
                 if n.metro.is_some() {
-                    metro_cells
-                        .entry((step, country, city))
-                        .or_default()
-                        .add(&n);
+                    metro.get_or_insert_with(MapCell::default).add(&n);
                 }
             }
 
             quality.requests += 1;
-            if let Some(e) = c.tp_elapsed.get(i).filter(|e| *e > 0.0) {
-                quality.throughput.0 += c.body.get(i).unwrap_or(0.0) * 8.0 / e;
+            if let Some(e) = tp_elapsed.filter(|e| *e > 0.0) {
+                quality.throughput.0 += body_opt.unwrap_or(0.0) * 8.0 / e;
                 quality.throughput.1 += 1;
             }
             if let (Some(country), Some(region)) = (country, region) {
@@ -1435,47 +1821,34 @@ fn write_v3<'a>(
             }
 
             if let Some(h) = c.header.get(i) {
-                *header_bins
-                    .entry((step, Cow::Borrowed(header_bin(h))))
-                    .or_default() += 1;
+                step_bin_slot(&mut header_bins, &mut last_header_step, step)[header_bin_idx(h)] +=
+                    1;
             }
             if let Some(cr) = c.conn_requests.get(i).filter(|&v| v.is_finite() && v > 0.0) {
-                *conn_reuse_bins
-                    .entry((step, Cow::Borrowed(conn_reuse_bin(cr))))
-                    .or_default() += 1;
+                step_bin_slot(&mut conn_reuse_bins, &mut last_conn_reuse_step, step)
+                    [conn_reuse_bin_idx(cr)] += 1;
             }
             if let Some(sig) = cell(c.waf_sig, i) {
-                for bot in verified_bots(sig) {
+                for_each_verified_bot(sig, |bot| {
                     *bot_bins.entry((step, Cow::Borrowed(bot))).or_default() += 1;
-                }
+                });
             }
 
             let url = c.url.get(i, false);
             let path = asset_path(url.unwrap_or(""));
             let encoding = c.encoding.get(i, true);
-            let asset_type = url_asset_type(path);
+            let (asset_type, is_cmpr) = classify_url_ext(path);
             let (cache_raw, cache_state_net) = r.net_cache_state(i, true);
             let cache_key = ascii_case(cache_raw.unwrap_or("UNKNOWN"), true);
-            let enc_norm = encoding_norm(encoding);
-            let is_comp = encoding_compressed(encoding);
-            let is_cmpr = url_compressible(path);
-            let body_bytes = c.body.get(i).map_or(0, |v| v as i64);
+            let (enc_norm, is_comp) = classify_encoding(encoding);
             let ttfb_ms = c.ttfb_ms.get(i).unwrap_or(0.0);
             let origin = c.origin_ms.get(i).unwrap_or(0.0);
             let origin_req = i64::from(origin > 0.0);
-            let a = assets
-                .entry((asset_type, cache_key.clone(), enc_norm, is_comp, is_cmpr))
-                .or_default();
-            a.requests += 1;
-            a.bytes += body_bytes;
-            a.ttfb_ms += ttfb_ms;
-            a.origin_ms += origin;
-            a.origin_requests += origin_req;
             let s = assets_by_status
                 .entry((status, asset_type, cache_key, enc_norm, is_comp, is_cmpr))
                 .or_default();
             s.requests += 1;
-            s.bytes += body_bytes;
+            s.bytes += body;
             s.ttfb_ms += ttfb_ms;
             s.origin_ms += origin;
             s.origin_requests += origin_req;
@@ -1486,36 +1859,29 @@ fn write_v3<'a>(
             } else {
                 lat(n.lat_us.map(|v| v.round() as i64))
             };
-            let edge = cell(r.edge, i);
             let elapsed_lat = n.lat[1];
-            let (body, t_rtt, rate) = (
-                c.body.get(i).map_or(0, |v| v as i64),
+            let (t_rtt, rate) = (
                 lat(c.transport_rtt.get(i).map(|v| v.round() as i64)),
                 c.delivery.get(i),
             );
             let transport_proto = c.transport_proto.get(i, false).unwrap_or("Unknown");
-            let raw_retrans = c.retrans.get(i);
-            transport.add(body, t_rtt, n.ploss, rate, raw_retrans);
             by_transport
                 .entry(Cow::Borrowed(transport_proto))
                 .or_default()
                 .add(body, t_rtt, n.ploss, rate, raw_retrans);
-            let (conn_idx, connection) = match cell(connection, i) {
-                Some("tcp") => (0usize, "tcp"),
-                Some("quic") => (1usize, "quic"),
-                _ => (2usize, "Unknown"),
+            let conn_idx = match cell(connection, i) {
+                Some("tcp") => 0usize,
+                Some("quic") => 1usize,
+                _ => 2usize,
             };
-            let retrans = (connection == "tcp" && retrans_captured)
+            let retrans = (conn_idx == 0 && retrans_captured)
                 .then(|| c.captured_retrans.counter(i))
                 .flatten();
-            by_connection
-                .entry(connection)
-                .or_default()
+            by_connection[conn_idx]
+                .get_or_insert_with(Transport::default)
                 .add(0, None, None, None, retrans);
             let day = ts.div_euclid(DAY_MS) * DAY_MS;
             let cache_cls_idx = cache_class_idx(cache_raw, cache_state_net);
-            let body_opt = c.body.get(i);
-            let tp_elapsed = c.tp_elapsed.get(i);
             let (net_status, net_status_overflow) = match status_pivot {
                 Some(pivot) if filter_cols[0].is_some() => {
                     let slot = pivot.slot[at][i];
@@ -1529,10 +1895,15 @@ fn write_v3<'a>(
                             (None, true)
                         }
                     } else if pivot.truncated {
-                        let mut has_non_empty = false;
-                        if let Some(col) = filter_cols[0] {
-                            col.for_each_key(i, true, |_| has_non_empty = true);
-                        }
+                        let has_non_empty = if status_filter_is_rstatus {
+                            status.is_some()
+                        } else {
+                            let mut found = false;
+                            if let Some(col) = filter_cols[0] {
+                                col.for_each_key(i, true, |_| found = true);
+                            }
+                            found
+                        };
                         (None, has_non_empty)
                     } else {
                         (None, false)
@@ -1542,15 +1913,16 @@ fn write_v3<'a>(
             };
             if let Some(sid) = net_status {
                 let sid_idx = usize::from(sid);
-                cached_net_agg(
-                    &mut last_country,
-                    &mut net_maps.country,
-                    (sid, n.country),
-                    |agg| agg.add_dim(&n, false, false),
-                );
-                cached_net_agg(&mut last_asn, &mut net_maps.asn, (sid, n.asn), |agg| {
-                    agg.add_dim(&n, true, false)
-                });
+                net_maps
+                    .country
+                    .entry((sid, n.country))
+                    .or_default()
+                    .add_dim(&n, false, false);
+                net_maps
+                    .asn
+                    .entry((sid, n.asn))
+                    .or_default()
+                    .add_dim(&n, true, false);
                 if pop_str_col.is_some() {
                     if let Some(p) = pop_single {
                         net_maps
@@ -1568,12 +1940,11 @@ fn write_v3<'a>(
                             .add_dim(&n, false, true);
                     });
                 }
-                cached_net_agg(
-                    &mut last_proto,
-                    &mut net_maps.proto,
-                    (sid, n.proto),
-                    |agg| agg.add_dim(&n, false, false),
-                );
+                net_maps
+                    .proto
+                    .entry((sid, n.proto))
+                    .or_default()
+                    .add_dim(&n, false, false);
                 net_maps.q_overall[sid_idx]
                     .get_or_insert_with(FilteredNetAgg::default)
                     .add_q_overall(tp_elapsed, body_opt);
@@ -1612,16 +1983,14 @@ fn write_v3<'a>(
                     .or_default()
                     .add_series(&n, true);
                 if let Some(city) = city {
-                    net_maps
+                    let (all, metro) = net_maps
                         .s_city
                         .entry((step, (sid, country, city)))
-                        .or_default()
-                        .add_map(&n);
+                        .or_default();
+                    all.add_map(&n);
                     if n.metro.is_some() {
-                        net_maps
-                            .s_metro_city
-                            .entry((step, (sid, country, city)))
-                            .or_default()
+                        metro
+                            .get_or_insert_with(FilteredNetSeriesAgg::default)
                             .add_map(&n);
                     }
                 }
@@ -1656,7 +2025,12 @@ fn write_v3<'a>(
                 }
             }
             let is_shield = edge == Some(false);
-            let proto_idx = match c.proto.get(i, true) {
+            let proto_non_empty = match proto_raw {
+                Some("") if c.proto.0.len() > 1 => c.proto.get(i, true),
+                Some("") => None,
+                other => other,
+            };
+            let proto_idx = match proto_non_empty {
                 Some(raw) => match last_proto_bucket {
                     Some((prev, idx)) if prev == raw => idx,
                     _ => {
@@ -1693,24 +2067,62 @@ fn write_v3<'a>(
                             );
                         }
                     } else if pivot.truncated {
-                        col.for_each_key(i, true, |key| {
-                            let entry = filtered_state.entries[0].entry(key).or_default();
-                            entry.agg.add(&n, elapsed, rate);
-                            entry.add_fv(
-                                day,
-                                step,
-                                cache_cls_idx,
-                                is_shield,
-                                proto_idx,
-                                tls_idx,
-                                ipv6_idx,
-                                body_opt,
-                                tp_elapsed,
-                                &fv_caps[0],
-                                &mut filtered_state.fv_meta[0],
-                            );
-                        });
+                        if status_filter_is_rstatus {
+                            if let Some(s) = status {
+                                let entry = filtered_state.entries[0].entry(Key::I(s)).or_default();
+                                entry.agg.add(&n, elapsed, rate);
+                                entry.add_fv(
+                                    day,
+                                    step,
+                                    cache_cls_idx,
+                                    is_shield,
+                                    proto_idx,
+                                    tls_idx,
+                                    ipv6_idx,
+                                    body_opt,
+                                    tp_elapsed,
+                                    &fv_caps[0],
+                                    &mut filtered_state.fv_meta[0],
+                                );
+                            }
+                        } else {
+                            col.for_each_key(i, true, |key| {
+                                let entry = filtered_state.entries[0].entry(key).or_default();
+                                entry.agg.add(&n, elapsed, rate);
+                                entry.add_fv(
+                                    day,
+                                    step,
+                                    cache_cls_idx,
+                                    is_shield,
+                                    proto_idx,
+                                    tls_idx,
+                                    ipv6_idx,
+                                    body_opt,
+                                    tp_elapsed,
+                                    &fv_caps[0],
+                                    &mut filtered_state.fv_meta[0],
+                                );
+                            });
+                        }
                     }
+                }
+            } else if status_filter_is_rstatus {
+                if let Some(s) = status {
+                    let entry = filtered_state.entries[0].entry(Key::I(s)).or_default();
+                    entry.agg.add(&n, elapsed, rate);
+                    entry.add_fv(
+                        day,
+                        step,
+                        cache_cls_idx,
+                        is_shield,
+                        proto_idx,
+                        tls_idx,
+                        ipv6_idx,
+                        body_opt,
+                        tp_elapsed,
+                        &fv_caps[0],
+                        &mut filtered_state.fv_meta[0],
+                    );
                 }
             } else if let Some(col) = filter_cols[0] {
                 col.for_each_key(i, true, |key| {
@@ -1732,7 +2144,67 @@ fn write_v3<'a>(
                 });
             }
             for k in 1..FILTERED_ROLLUP_FIELDS.len() {
-                if k == EDGE_ROLLUP_IDX {
+                if k == EDGE_ROLLUP_IDX || k == CONTENT_TYPE_ROLLUP_IDX {
+                    continue;
+                }
+                if k == 2 && pop_filter_same {
+                    if let Some(p) = pop_single {
+                        let entry = filtered_state.entries[2].entry(Key::S(p)).or_default();
+                        entry.agg.add(&n, elapsed, rate);
+                        entry.add_fv(
+                            day,
+                            step,
+                            cache_cls_idx,
+                            is_shield,
+                            proto_idx,
+                            tls_idx,
+                            ipv6_idx,
+                            body_opt,
+                            tp_elapsed,
+                            &fv_caps[2],
+                            &mut filtered_state.fv_meta[2],
+                        );
+                    }
+                    continue;
+                }
+                if k == 3 && country_is_plain {
+                    if let Some(cv) = country.filter(|s| !s.is_empty()) {
+                        let entry = filtered_state.entries[3].entry(Key::S(cv)).or_default();
+                        entry.agg.add(&n, elapsed, rate);
+                        entry.add_fv(
+                            day,
+                            step,
+                            cache_cls_idx,
+                            is_shield,
+                            proto_idx,
+                            tls_idx,
+                            ipv6_idx,
+                            body_opt,
+                            tp_elapsed,
+                            &fv_caps[3],
+                            &mut filtered_state.fv_meta[3],
+                        );
+                    }
+                    continue;
+                }
+                if k == 4 && proto_is_filter_col {
+                    if let Some(pv) = proto_raw.filter(|s| !s.is_empty()) {
+                        let entry = filtered_state.entries[4].entry(Key::S(pv)).or_default();
+                        entry.agg.add(&n, elapsed, rate);
+                        entry.add_fv(
+                            day,
+                            step,
+                            cache_cls_idx,
+                            is_shield,
+                            proto_idx,
+                            tls_idx,
+                            ipv6_idx,
+                            body_opt,
+                            tp_elapsed,
+                            &fv_caps[4],
+                            &mut filtered_state.fv_meta[4],
+                        );
+                    }
                     continue;
                 }
                 if let Some(col) = filter_cols[k] {
@@ -1755,7 +2227,26 @@ fn write_v3<'a>(
                     });
                 }
             }
-            if let Some(col) = filter_cols[EDGE_ROLLUP_IDX] {
+            if edge_filter_is_redge {
+                if let Some(b) = edge {
+                    let entry = filtered_state.edge_entries[usize::from(b)]
+                        .get_or_insert_with(FilteredEntry::default);
+                    entry.agg.add(&n, elapsed, rate);
+                    entry.add_fv(
+                        day,
+                        step,
+                        cache_cls_idx,
+                        is_shield,
+                        proto_idx,
+                        tls_idx,
+                        ipv6_idx,
+                        body_opt,
+                        tp_elapsed,
+                        &fv_caps[EDGE_ROLLUP_IDX],
+                        &mut filtered_state.fv_meta[EDGE_ROLLUP_IDX],
+                    );
+                }
+            } else if let Some(col) = filter_cols[EDGE_ROLLUP_IDX] {
                 if let FieldCol::B(a) = col {
                     if edge_filter_no_nulls || a.is_valid(i) {
                         let entry = filtered_state.edge_entries[usize::from(a.value(i))]
@@ -1803,18 +2294,22 @@ fn write_v3<'a>(
                 }
             }
             if let Some(raw_ct) = c.content_type.get(i, true) {
-                let ct = match last_ct {
+                let ct_idx = match last_ct {
                     Some((prev, val)) if prev == raw_ct => val,
                     _ => {
-                        let val = compute_common::str::normalize_content_type(raw_ct);
+                        let norm = compute_common::str::normalize_content_type(raw_ct);
+                        let val = content_type_idx(norm);
+                        debug_assert!(
+                            norm.is_empty() || val.is_some(),
+                            "unmapped content_type {norm:?}"
+                        );
                         last_ct = Some((raw_ct, val));
                         val
                     }
                 };
-                if !ct.is_empty() {
-                    let entry = filtered_state.entries[CONTENT_TYPE_ROLLUP_IDX]
-                        .entry(Key::S(ct))
-                        .or_default();
+                if let Some(idx) = ct_idx {
+                    let entry = filtered_state.content_type_entries[idx]
+                        .get_or_insert_with(FilteredEntry::default);
                     entry.agg.add(&n, elapsed, rate);
                     entry.add_fv(
                         day,
@@ -1831,6 +2326,7 @@ fn write_v3<'a>(
                     );
                 }
             }
+            let leg_idx = origin_leg_idx(edge);
             if let Some(latency) = origin_lat {
                 let o = OriginRow {
                     lat: latency,
@@ -1842,9 +2338,8 @@ fn write_v3<'a>(
                     obytes: c.obytes.get(i).map(|v| v.round() as i64),
                 };
                 origin_all.add(&o, true);
-                origin_legs
-                    .entry(Cow::Borrowed(leg(edge)))
-                    .or_default()
+                origin_legs[leg_idx]
+                    .get_or_insert_with(Origin::default)
                     .add(&o, false);
                 if pop_str_col.is_some() {
                     if let Some(p) = pop_single {
@@ -1859,12 +2354,23 @@ fn write_v3<'a>(
                     });
                 }
             }
-            let s = origin_series
-                .entry((
-                    ts.div_euclid(MINUTE_MS) * MINUTE_MS,
-                    Cow::Borrowed(leg(edge)),
-                ))
-                .or_default();
+            let minute = ts.div_euclid(MINUTE_MS) * MINUTE_MS;
+            let os_idx = match last_origin_minute {
+                Some((prev_min, idx)) if prev_min == minute => idx,
+                _ => {
+                    let idx =
+                        if let Some(pos) = origin_series.iter().position(|(m, _)| *m == minute) {
+                            pos
+                        } else {
+                            let pos = origin_series.len();
+                            origin_series.push((minute, Default::default()));
+                            pos
+                        };
+                    last_origin_minute = Some((minute, idx));
+                    idx
+                }
+            };
+            let s = &mut origin_series[os_idx].1[leg_idx];
             s.requests += 1;
             if let Some((v, slot)) = origin_lat {
                 s.lat.add_slot(v, slot);
@@ -1875,7 +2381,20 @@ fn write_v3<'a>(
             if let Some((v, slot)) = n.lat[4] {
                 s.ottlb.add_slot(v, slot);
             }
-            if let Some(col) = &url_col {
+            if url_is_plain {
+                if let Some(u) = url {
+                    let trimmed = u.trim();
+                    let url_key = if trimmed.len() == u.len() {
+                        Cow::Borrowed(u)
+                    } else {
+                        Cow::Owned(trimmed.to_owned())
+                    };
+                    by_url
+                        .entry(url_key)
+                        .or_default()
+                        .add(origin_lat, elapsed_lat);
+                }
+            } else if let Some(col) = &url_col {
                 col.for_each_key(i, false, |key| {
                     let rendered = key.render();
                     let trimmed = rendered.trim();
@@ -1890,13 +2409,20 @@ fn write_v3<'a>(
                         .add(origin_lat, elapsed_lat);
                 });
             }
-            if let Some(col) = &asn_col {
+            if asn_is_plain {
+                if let Some(a) = raw_asn {
+                    by_raw_asn
+                        .entry(Key::I(a))
+                        .or_default()
+                        .add(None, elapsed_lat);
+                }
+            } else if let Some(col) = &asn_col {
                 col.for_each_key(i, false, |key| {
                     by_raw_asn.entry(key).or_default().add(None, elapsed_lat);
                 });
             }
             if let Some(ttl) = c.ttl.get(i) {
-                *ttl_buckets.entry(ttl_bucket(ttl)).or_default() += 1;
+                ttl_buckets[ttl_bucket_idx(ttl)] += 1;
             }
 
             if ttfb.is_some() {
@@ -1912,15 +2438,6 @@ fn write_v3<'a>(
         }
     }
 
-    if let Some((k, agg)) = last_country.take() {
-        net_maps.country.insert(k, agg);
-    }
-    if let Some((k, agg)) = last_proto.take() {
-        net_maps.proto.insert(k, agg);
-    }
-    if let Some((k, agg)) = last_asn.take() {
-        net_maps.asn.insert(k, agg);
-    }
     if let Some(pivot) = status_pivot {
         filtered_state.status_entries = status_entries
             .into_iter()
@@ -1930,24 +2447,45 @@ fn write_v3<'a>(
     }
 
     for (k, dim) in DIMS.iter().enumerate() {
-        let mut values: FastMap<DimKey, Dim> = std::mem::take(&mut dims[k]).into_map();
+        let mut values: Vec<(DimKey<'a>, Dim<'a>)> = std::mem::take(&mut dims[k].entries);
+        drop(std::mem::take(&mut dims[k].index));
         if k == edge_at {
             for (idx, d) in edge_dims.iter_mut().enumerate() {
                 if let Some(d) = d.take() {
-                    values.insert(DimKey::K(Key::B(idx == 1)), d);
+                    values.push((DimKey::K(Key::B(idx == 1)), d));
                 }
             }
         }
-        let total: i64 = values.values().map(|d| d.requests).sum();
+        let total: i64 = values.iter().map(|(_, d)| d.requests).sum();
         let truncated = values.len() > DIM_K;
-        let mut ranked: Vec<(DimKey, i64, String)> = Vec::new();
-        for (key, d) in &values {
-            ranked.push((*key, d.requests, key.render().into_owned()));
-        }
-        let kept = top_keys(ranked.into_iter(), DIM_K);
+        let kept: Vec<(String, Dim<'a>)> = if values.len() <= DIM_K {
+            let mut ranked: Vec<(String, Dim<'a>)> = values
+                .into_iter()
+                .map(|(key, d)| (key.render().into_owned(), d))
+                .collect();
+            rank(
+                &mut ranked,
+                |a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(&b.0)),
+                DIM_K,
+            );
+            ranked
+        } else {
+            let mut counts: Vec<i64> = values.iter().map(|(_, d)| d.requests).collect();
+            let (_, &mut cutoff, _) = counts.select_nth_unstable_by(DIM_K - 1, |a, b| b.cmp(a));
+            let mut ranked: Vec<(String, Dim<'a>)> = values
+                .into_iter()
+                .filter(|(_, d)| d.requests >= cutoff)
+                .map(|(key, d)| (key.render().into_owned(), d))
+                .collect();
+            rank(
+                &mut ranked,
+                |a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(&b.0)),
+                DIM_K,
+            );
+            ranked
+        };
         push_total(out, bucket, "dims", dim, total, truncated);
-        for (key, value) in &kept {
-            let d = values.remove(key).expect("a ranked key");
+        for (value, d) in &kept {
             let blobs = d.hists.each_ref().map(Hist::to_bytes);
             let mut row = vec![
                 (C::Bundle, V::S("dims")),
@@ -1990,6 +2528,24 @@ fn write_v3<'a>(
     }
     drop(dims);
 
+    let mut overall: BTreeMap<i64, Series> = BTreeMap::new();
+    let mut proto_refs: Vec<_> = by_proto.iter().collect();
+    proto_refs.sort_unstable_by(|((sa, pa), _), ((sb, pb), _)| {
+        sa.cmp(sb).then_with(|| pa.as_ref().cmp(pb.as_ref()))
+    });
+    for ((step, _), s) in proto_refs {
+        let dst = overall.entry(*step).or_default();
+        dst.requests += s.requests;
+        dst.s5 += s.s5;
+        dst.bytes += s.bytes;
+        dst.rtt.0 += s.rtt.0;
+        dst.rtt.1 += s.rtt.1;
+        dst.ploss.0 += s.ploss.0;
+        dst.ploss.1 += s.ploss.1;
+        for (dh, sh) in dst.hists.iter_mut().zip(&s.hists) {
+            dh.merge(sh);
+        }
+    }
     let total: i64 = overall.values().map(|s| s.requests).sum();
     push_total(out, bucket, "series5", "overall", total, false);
     for (step, s) in &overall {
@@ -2012,73 +2568,135 @@ fn write_v3<'a>(
         series_row(out, *step, "asn", value, s);
     }
     drop(asn);
+    let mut map_cells: CityCellRows<'_> = Vec::with_capacity(city_cells.len());
+    let mut metro_cells: CityCellRows<'_> = Vec::new();
+    for ((step, country, city), (all, metro)) in city_cells {
+        map_cells.push(((step, (country, city)), all));
+        if let Some(m) = metro {
+            metro_cells.push(((step, (country, city)), m));
+        }
+    }
     for (field, cells) in [("city", map_cells), (METRO_CITY, metro_cells)] {
-        let cells: FastMap<(i64, Cow<str>), MapCell> = cells
-            .into_iter()
-            .map(|((step, country, city), cell)| {
-                let key = serde_json::to_string(&(country, city)).expect("strings serialize");
-                ((step, Cow::Owned(key)), cell)
-            })
-            .collect();
-        let (cities, total, truncated) = top_timed(cells, |c| c.requests, SERIES_CITY_K);
+        let (labels, cities, total, truncated) = top_timed_deferred(
+            cells,
+            |c| c.requests,
+            SERIES_CITY_K,
+            |k| serde_json::to_string(k).expect("strings serialize"),
+        );
         push_total(out, bucket, "series5", field, total, truncated);
-        for (step, value, cell) in &cities {
-            cell.push(out, *step, field, value);
+        for (rank_idx, step, cell) in &cities {
+            cell.push(out, *step, field, &labels[*rank_idx]);
         }
     }
     // Accumulated per minute; the five-minute rows merge them.
-    let mut origin_series5: FastMap<(i64, Cow<str>), OriginSeries> = FastMap::default();
-    for ((minute, value), s) in &origin_series {
+    let mut origin_series5: Vec<(i64, [OriginSeries; ORIGIN_LEGS.len()])> = Vec::new();
+    let mut last_step5: Option<(i64, usize)> = None;
+    for (minute, by_leg) in &origin_series {
         let step = minute.div_euclid(SERIES_STEP_MS) * SERIES_STEP_MS;
-        let into = origin_series5.entry((step, value.clone())).or_default();
-        into.requests += s.requests;
-        into.miss += s.miss;
-        into.lat.merge(&s.lat);
-        into.ottlb.merge(&s.ottlb);
+        let dst = match last_step5 {
+            Some((prev_step, idx)) if prev_step == step => &mut origin_series5[idx].1,
+            _ => {
+                let idx = if let Some(pos) = origin_series5.iter().position(|(s, _)| *s == step) {
+                    pos
+                } else {
+                    let pos = origin_series5.len();
+                    origin_series5.push((step, Default::default()));
+                    pos
+                };
+                last_step5 = Some((step, idx));
+                &mut origin_series5[idx].1
+            }
+        };
+        for (li, s) in by_leg.iter().enumerate() {
+            if s.requests > 0 {
+                let into = &mut dst[li];
+                into.requests += s.requests;
+                into.miss += s.miss;
+                into.lat.merge(&s.lat);
+                into.ottlb.merge(&s.ottlb);
+            }
+        }
     }
-    for (name, series) in [("series5", origin_series5), ("series1", origin_series)] {
-        let (legs, total, truncated) = top_timed(series, |s| s.requests, DIM_K);
-        push_total(out, bucket, name, "origin", total, truncated);
-        for (step, value, s) in &legs {
-            let blobs = [&s.lat, &s.ottlb].map(Hist::to_bytes);
-            let mut row = vec![
-                (C::Bundle, V::S(name)),
-                (C::Bucket, V::I(*step)),
-                (C::FieldName, V::S("origin")),
-                (C::Value, V::S(value)),
-                (C::Requests, V::I(s.requests)),
-                (C::CacheStateV2Requests, V::I(s.requests)),
-                (C::MissRequests, V::I(s.miss)),
-            ];
-            push_hists(&mut row, &[C::TtfbHist, C::OttlbHist], &blobs);
-            out.push(&row);
+    for (name, mut series) in [("series5", origin_series5), ("series1", origin_series)] {
+        let mut leg_totals = [0i64; ORIGIN_LEGS.len()];
+        for (_, by_leg) in &series {
+            for (li, s) in by_leg.iter().enumerate() {
+                leg_totals[li] += s.requests;
+            }
+        }
+        let total: i64 = leg_totals.iter().sum();
+        let mut leg_order: Vec<usize> = (0..ORIGIN_LEGS.len())
+            .filter(|&li| leg_totals[li] > 0)
+            .collect();
+        leg_order.sort_unstable_by(|&a, &b| {
+            leg_totals[b]
+                .cmp(&leg_totals[a])
+                .then_with(|| ORIGIN_LEGS[a].cmp(ORIGIN_LEGS[b]))
+        });
+        series.sort_unstable_by_key(|(step, _)| *step);
+        push_total(out, bucket, name, "origin", total, false);
+        for li in leg_order {
+            let value = ORIGIN_LEGS[li];
+            for (step, by_leg) in &series {
+                let s = &by_leg[li];
+                if s.requests == 0 {
+                    continue;
+                }
+                let blobs = [&s.lat, &s.ottlb].map(Hist::to_bytes);
+                let mut row = vec![
+                    (C::Bundle, V::S(name)),
+                    (C::Bucket, V::I(*step)),
+                    (C::FieldName, V::S("origin")),
+                    (C::Value, V::S(value)),
+                    (C::Requests, V::I(s.requests)),
+                    (C::CacheStateV2Requests, V::I(s.requests)),
+                    (C::MissRequests, V::I(s.miss)),
+                ];
+                push_hists(&mut row, &[C::TtfbHist, C::OttlbHist], &blobs);
+                out.push(&row);
+            }
         }
     }
 
-    for (field, bins) in [
-        ("req_header_size", header_bins),
-        ("verified_bot", bot_bins),
-        ("conn_reuse", conn_reuse_bins),
-    ] {
-        let (kept, total, truncated) = top_timed(bins, |n| *n, DIM_K);
-        push_total(out, bucket, "bins", field, total, truncated);
-        for (step, value, n) in &kept {
-            out.push(&[
-                (C::Bundle, V::S("bins")),
-                (C::Bucket, V::I(*step)),
-                (C::FieldName, V::S(field)),
-                (C::Value, V::S(value)),
-                (C::Requests, V::I(*n)),
-            ]);
-        }
+    emit_fixed_bins(out, bucket, "req_header_size", &HEADER_BINS, header_bins);
+    let (kept, total, truncated) = top_timed(bot_bins, |n| *n, DIM_K);
+    push_total(out, bucket, "bins", "verified_bot", total, truncated);
+    for (step, value, n) in &kept {
+        out.push(&[
+            (C::Bundle, V::S("bins")),
+            (C::Bucket, V::I(*step)),
+            (C::FieldName, V::S("verified_bot")),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(*n)),
+        ]);
     }
+    emit_fixed_bins(out, bucket, "conn_reuse", &CONN_REUSE_BINS, conn_reuse_bins);
 
+    let mut status_refs: Vec<_> = assets_by_status.iter().collect();
+    status_refs.sort_unstable_by_key(|(k, _)| k.0);
+    let mut assets: FastMap<(&str, &str, &str, bool, bool), Asset> = FastMap::default();
+    for ((_, asset_type, cache_key, enc_norm, is_comp, is_cmpr), s) in status_refs {
+        let a = assets
+            .entry((
+                *asset_type,
+                cache_key.as_ref(),
+                *enc_norm,
+                *is_comp,
+                *is_cmpr,
+            ))
+            .or_default();
+        a.requests += s.requests;
+        a.bytes += s.bytes;
+        a.ttfb_ms += s.ttfb_ms;
+        a.origin_ms += s.origin_ms;
+        a.origin_requests += s.origin_requests;
+    }
     let total: i64 = assets.values().map(|a| a.requests).sum();
     let truncated = assets.len() > DIM_K;
     let kept = top_asset_keys(&assets, DIM_K, |k| {
         serde_json::to_string(&(
             k.0,
-            k.1.as_ref(),
+            k.1,
             k.2,
             u8::from(k.3),
             u8::from(k.4),
@@ -2143,6 +2761,20 @@ fn write_v3<'a>(
     drop(status_kept);
     drop(assets_by_status);
 
+    let mut transport = Transport::default();
+    let mut transport_entries: Vec<_> = by_transport.iter().collect();
+    transport_entries.sort_unstable_by(|(a, _), (b, _)| a.as_ref().cmp(b.as_ref()));
+    for (_, t) in transport_entries {
+        transport.requests += t.requests;
+        transport.bytes += t.bytes;
+        transport.rtt.merge(&t.rtt);
+        transport.ploss.0 += t.ploss.0;
+        transport.ploss.1 += t.ploss.1;
+        transport.delivery.0 += t.delivery.0;
+        transport.delivery.1 += t.delivery.1;
+        transport.retrans += t.retrans;
+        transport.retrans_samples += t.retrans_samples;
+    }
     push_total(
         out,
         bucket,
@@ -2167,20 +2799,33 @@ fn write_v3<'a>(
         transport.requests,
         false,
     );
-    let mut by_connection: Vec<(&str, Transport)> = by_connection.into_iter().collect();
-    by_connection.sort_unstable_by_key(|(connection, _)| *connection);
-    for (connection, values) in by_connection {
-        values.push(out, bucket, "connection", connection);
+    for (idx, connection) in CONNECTION_ORDER {
+        if let Some(values) = &by_connection[idx] {
+            values.push(out, bucket, "connection", connection);
+        }
     }
 
     push_total(out, bucket, "origin", "overall", origin_all.requests, false);
     origin_all.push(out, bucket, "overall", "", true);
-    for (field, map) in [("edge", origin_legs), ("pop", origin_pops)] {
-        let (kept, total, truncated) = top_untimed(map, |o| o.requests, DIM_K);
-        push_total(out, bucket, "origin", field, total, truncated);
-        for (value, o) in &kept {
-            o.push(out, bucket, field, value, false);
-        }
+    let origin_total: i64 = origin_legs.iter().flatten().map(|o| o.requests).sum();
+    let mut origin_kept: Vec<(&'static str, &Origin)> = ORIGIN_LEGS
+        .iter()
+        .zip(&origin_legs)
+        .filter_map(|(&name, o)| Some((name, o.as_ref()?)))
+        .collect();
+    rank(
+        &mut origin_kept,
+        |a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(b.0)),
+        DIM_K,
+    );
+    push_total(out, bucket, "origin", "edge", origin_total, false);
+    for (value, o) in origin_kept {
+        o.push(out, bucket, "edge", value, false);
+    }
+    let (kept, total, truncated) = top_untimed(origin_pops, |o| o.requests, DIM_K);
+    push_total(out, bucket, "origin", "pop", total, truncated);
+    for (value, o) in &kept {
+        o.push(out, bucket, "pop", value, false);
     }
 
     let (kept_urls, url_total, url_truncated) = top_urls(by_url, URL_K, 5);
@@ -2209,11 +2854,13 @@ fn write_v3<'a>(
     for (value, u) in &kept_asns {
         u.push(out, bucket, "asn", value);
     }
-    let ttl_total: i64 = ttl_buckets.values().sum();
+    let ttl_total: i64 = ttl_buckets.iter().sum();
     push_total(out, bucket, "urls", "ttl_bucket", ttl_total, false);
-    let mut ttl_buckets: Vec<(&'static str, i64)> = ttl_buckets.into_iter().collect();
-    ttl_buckets.sort_unstable_by_key(|(value, _)| *value);
-    for (value, n) in ttl_buckets {
+    for (idx, value) in TTL_BUCKET_ORDER {
+        let n = ttl_buckets[idx];
+        if n == 0 {
+            continue;
+        }
         out.push(&[
             (C::Bundle, V::S("urls")),
             (C::Bucket, V::I(bucket)),
@@ -2248,15 +2895,16 @@ fn write_v3<'a>(
     (sample.into_sorted_vec(), filtered_state, net_maps)
 }
 
-fn ttl_bucket(ttl: f64) -> &'static str {
+#[inline]
+fn ttl_bucket_idx(ttl: f64) -> usize {
     if ttl < 60.0 {
-        "< 60s"
+        0
     } else if ttl < 3600.0 {
-        "1m - 1h"
+        1
     } else if ttl < 86400.0 {
-        "1h - 1d"
+        2
     } else {
-        "> 1d"
+        3
     }
 }
 
@@ -2272,6 +2920,15 @@ fn write_filtered_rollups(filtered_state: &FilteredState<'_>, bucket: i64, out: 
                 total += e.agg.requests;
                 count += 1;
                 ranked_items.push((Cow::Borrowed(val.as_ref()), &e.agg));
+            }
+        } else if k == CONTENT_TYPE_ROLLUP_IDX {
+            debug_assert!(map.is_empty());
+            for (idx, entry) in filtered_state.content_type_entries.iter().enumerate() {
+                if let Some(e) = entry {
+                    total += e.agg.requests;
+                    count += 1;
+                    ranked_items.push((Cow::Borrowed(CANONICAL_CONTENT_TYPES[idx]), &e.agg));
+                }
             }
         } else if k == EDGE_ROLLUP_IDX {
             for (idx, entry) in filtered_state.edge_entries.iter().enumerate() {
@@ -2304,6 +2961,13 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
             .collect();
         if k == 0 {
             rendered.append(&mut filtered_state.status_entries);
+        } else if k == CONTENT_TYPE_ROLLUP_IDX {
+            debug_assert!(rendered.is_empty());
+            for (idx, entry) in filtered_state.content_type_entries.iter_mut().enumerate() {
+                if let Some(entry) = entry.take() {
+                    rendered.push((Cow::Borrowed(CANONICAL_CONTENT_TYPES[idx]), entry));
+                }
+            }
         } else if k == EDGE_ROLLUP_IDX {
             for (idx, entry) in filtered_state.edge_entries.iter_mut().enumerate() {
                 if let Some(entry) = entry.take() {
@@ -2418,20 +3082,17 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_filtered_net_field<K>(
+fn emit_filtered_net_field<'a, K>(
     out: &mut Out,
     bucket: i64,
     field: &str,
-    map: FastMap<K, FilteredNetAgg<'_>>,
+    items: impl IntoIterator<Item = (K, FilteredNetAgg<'a>)>,
     overflow: bool,
     overflow_reqs: i64,
-    format_key: impl Fn(K) -> String,
+    format_key: impl Fn(&K) -> String,
 ) {
-    let string_map: FastMap<Cow<'_, str>, FilteredNetAgg<'_>> = map
-        .into_iter()
-        .map(|(k, v)| (Cow::Owned(format_key(k)), v))
-        .collect();
-    let (kept, total, truncated) = top_untimed(string_map, |a| a.requests, filtered_net_cap(field));
+    let (kept, total, truncated) =
+        top_rendered_items(items, |a| a.requests, filtered_net_cap(field), format_key);
     push_total(
         out,
         bucket,
@@ -2446,21 +3107,21 @@ fn emit_filtered_net_field<K>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_filtered_net_series_field<K>(
+fn emit_filtered_net_series_field<'a, K: Copy + Eq + std::hash::Hash>(
     out: &mut Out,
     bucket: i64,
     field: &str,
-    map: FastMap<(i64, K), FilteredNetSeriesAgg<'_>>,
+    items: impl IntoIterator<Item = ((i64, K), FilteredNetSeriesAgg<'a>)>,
     overflow: bool,
     overflow_reqs: i64,
-    format_key: impl Fn(K) -> String,
+    format_key: impl Fn(&K) -> String,
 ) {
-    let string_map: FastMap<(i64, Cow<'_, str>), FilteredNetSeriesAgg<'_>> = map
-        .into_iter()
-        .map(|((step, k), v)| ((step, Cow::Owned(format_key(k))), v))
-        .collect();
-    let (kept, total, truncated) =
-        top_timed(string_map, |a| a.requests, filtered_net_series_cap(field));
+    let (labels, kept, total, truncated) = top_timed_deferred(
+        items,
+        |a| a.requests,
+        filtered_net_series_cap(field),
+        format_key,
+    );
     push_total(
         out,
         bucket,
@@ -2469,8 +3130,8 @@ fn emit_filtered_net_series_field<K>(
         total + overflow_reqs,
         truncated || overflow,
     );
-    for (step, value, agg) in &kept {
-        agg.push(out, *step, field, value);
+    for (rank_idx, step, agg) in &kept {
+        agg.push(out, *step, field, &labels[*rank_idx]);
     }
 }
 
@@ -2491,23 +3152,20 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         s_overall,
         s_asn,
         s_city,
-        s_metro_city,
         net_overflow,
         net_overflow_reqs,
         series_overflow,
         series_overflow_reqs,
     } = net_maps;
-    let q_overall: FastMap<u8, FilteredNetAgg<'_>> = q_overall
+    let q_overall = q_overall
         .into_iter()
         .enumerate()
-        .filter_map(|(sid, agg)| Some((sid as u8, agg?)))
-        .collect();
-    let t_overall: FastMap<u8, FilteredNetAgg<'_>> = t_overall
+        .filter_map(|(sid, agg)| Some((sid as u8, agg?)));
+    let t_overall = t_overall
         .into_iter()
         .enumerate()
-        .filter_map(|(sid, agg)| Some((sid as u8, agg?)))
-        .collect();
-    let t_connection: FastMap<(u8, &'static str), FilteredNetAgg<'_>> = t_connection
+        .filter_map(|(sid, agg)| Some((sid as u8, agg?)));
+    let t_connection = t_connection
         .into_iter()
         .enumerate()
         .flat_map(|(sid, by_conn)| {
@@ -2515,9 +3173,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
                 .into_iter()
                 .enumerate()
                 .filter_map(move |(ci, agg)| Some(((sid as u8, NET_CONNECTIONS[ci]), agg?)))
-        })
-        .collect();
-    let s_overall: FastMap<(i64, u8), FilteredNetSeriesAgg<'_>> = s_overall_steps
+        });
+    let s_overall = s_overall_steps
         .into_iter()
         .zip(s_overall)
         .flat_map(|(step, by_sid)| {
@@ -2525,8 +3182,16 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
                 .into_iter()
                 .enumerate()
                 .filter_map(move |(sid, agg)| Some(((step, sid as u8), agg?)))
-        })
-        .collect();
+        });
+    let mut s_city_all: Vec<(NetSeriesCityKey<'_>, FilteredNetSeriesAgg<'_>)> =
+        Vec::with_capacity(s_city.len());
+    let mut s_metro_city: Vec<(NetSeriesCityKey<'_>, FilteredNetSeriesAgg<'_>)> = Vec::new();
+    for (k, (all, metro)) in s_city {
+        s_city_all.push((k, all));
+        if let Some(m) = metro {
+            s_metro_city.push((k, m));
+        }
+    }
     let s = |sid: u8| statuses[sid as usize].as_str();
     let pair =
         |sid: u8, dim: &str| serde_json::to_string(&(s(sid), dim)).expect("strings serialize");
@@ -2537,7 +3202,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         country,
         net_overflow[0],
         net_overflow_reqs[0],
-        |(sid, v)| pair(sid, v),
+        |&(sid, v)| pair(sid, v),
     );
     emit_filtered_net_field(
         out,
@@ -2546,7 +3211,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         asn,
         net_overflow[1],
         net_overflow_reqs[1],
-        |(sid, v)| pair(sid, &v.to_string()),
+        |&(sid, v)| pair(sid, &v.to_string()),
     );
     emit_filtered_net_field(
         out,
@@ -2555,7 +3220,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         pop,
         net_overflow[2],
         net_overflow_reqs[2],
-        |(sid, v)| pair(sid, v.as_ref()),
+        |(sid, v)| pair(*sid, v.as_ref()),
     );
     emit_filtered_net_field(
         out,
@@ -2564,7 +3229,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         proto,
         net_overflow[3],
         net_overflow_reqs[3],
-        |(sid, v)| pair(sid, v),
+        |&(sid, v)| pair(sid, v),
     );
     emit_filtered_net_field(
         out,
@@ -2573,7 +3238,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         q_overall,
         net_overflow[4],
         net_overflow_reqs[4],
-        |sid| pair(sid, ""),
+        |&sid| pair(sid, ""),
     );
     emit_filtered_net_field(
         out,
@@ -2582,7 +3247,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         q_region,
         net_overflow[5],
         net_overflow_reqs[5],
-        |(sid, c, r)| serde_json::to_string(&(s(sid), c, r)).expect("strings serialize"),
+        |&(sid, c, r)| serde_json::to_string(&(s(sid), c, r)).expect("strings serialize"),
     );
     emit_filtered_net_field(
         out,
@@ -2591,7 +3256,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         q_asn,
         net_overflow[6],
         net_overflow_reqs[6],
-        |(sid, v)| pair(sid, &v.to_string()),
+        |&(sid, v)| pair(sid, &v.to_string()),
     );
     emit_filtered_net_field(
         out,
@@ -2600,7 +3265,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         t_overall,
         net_overflow[7],
         net_overflow_reqs[7],
-        |sid| pair(sid, ""),
+        |&sid| pair(sid, ""),
     );
     emit_filtered_net_field(
         out,
@@ -2609,7 +3274,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         t_proto,
         net_overflow[8],
         net_overflow_reqs[8],
-        |(sid, v)| pair(sid, v),
+        |&(sid, v)| pair(sid, v),
     );
     emit_filtered_net_field(
         out,
@@ -2618,7 +3283,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         t_connection,
         net_overflow[9],
         net_overflow_reqs[9],
-        |(sid, v)| pair(sid, v),
+        |&(sid, v)| pair(sid, v),
     );
     emit_filtered_net_series_field(
         out,
@@ -2627,7 +3292,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         s_overall,
         series_overflow[0],
         series_overflow_reqs[0],
-        |sid| pair(sid, ""),
+        |&sid| pair(sid, ""),
     );
     emit_filtered_net_series_field(
         out,
@@ -2636,16 +3301,16 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         s_asn,
         series_overflow[1],
         series_overflow_reqs[1],
-        |(sid, v)| pair(sid, &v.to_string()),
+        |&(sid, v)| pair(sid, &v.to_string()),
     );
     emit_filtered_net_series_field(
         out,
         bucket,
         "status:city",
-        s_city,
+        s_city_all,
         series_overflow[2],
         series_overflow_reqs[2],
-        |(sid, c, city)| serde_json::to_string(&(s(sid), c, city)).expect("strings serialize"),
+        |&(sid, c, city)| serde_json::to_string(&(s(sid), c, city)).expect("strings serialize"),
     );
     emit_filtered_net_series_field(
         out,
@@ -2654,7 +3319,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         s_metro_city,
         series_overflow[3],
         series_overflow_reqs[3],
-        |(sid, c, city)| serde_json::to_string(&(s(sid), c, city)).expect("strings serialize"),
+        |&(sid, c, city)| serde_json::to_string(&(s(sid), c, city)).expect("strings serialize"),
     );
 }
 
@@ -3927,16 +4592,12 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
         }
     }
 
-    let cities_json: FastMap<Cow<str>, InsLatAgg> = cities
-        .into_iter()
-        .map(|(k, v)| {
-            (
-                Cow::Owned(serde_json::to_string(&k).expect("strings serialize")),
-                v,
-            )
-        })
-        .collect();
-    let (kept_cities, total, truncated) = top_untimed(cities_json, |x| x.requests, SERIES_CITY_K);
+    let (kept_cities, total, truncated) = top_rendered_items(
+        cities,
+        |x| x.requests,
+        SERIES_CITY_K,
+        |k| serde_json::to_string(k).expect("strings serialize"),
+    );
     push_total(out, bucket, "ins_lat", "city", total, truncated);
     for (value, x) in &kept_cities {
         x.push(out, bucket, "city", value);
@@ -3977,26 +4638,19 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
         x.push(out, bucket, "timeout_split", value);
     }
 
-    let metro_map: FastMap<Cow<str>, InsLatAgg> = metro_dr
-        .into_iter()
-        .map(|(m, v)| (Cow::Owned(m.to_string()), v))
-        .collect();
-    let (kept_metros, total, truncated) = top_untimed(metro_map, |x| x.requests, DIM_K);
+    let (kept_metros, total, truncated) =
+        top_rendered_items(metro_dr, |x| x.requests, DIM_K, |m| m.to_string());
     push_total(out, bucket, "ins_lat", "metro_dr", total, truncated);
     for (value, x) in &kept_metros {
         x.push(out, bucket, "metro_dr", value);
     }
 
-    let asn_metro_map: FastMap<Cow<str>, InsLatAgg> = asn_metro
-        .into_iter()
-        .map(|(k, v)| {
-            (
-                Cow::Owned(serde_json::to_string(&k).expect("ints serialize")),
-                v,
-            )
-        })
-        .collect();
-    let (kept_asn_metro, total, truncated) = top_untimed(asn_metro_map, |x| x.requests, DIM_K);
+    let (kept_asn_metro, total, truncated) = top_rendered_items(
+        asn_metro,
+        |x| x.requests,
+        DIM_K,
+        |k| serde_json::to_string(k).expect("ints serialize"),
+    );
     push_total(out, bucket, "ins_lat", "asn_metro", total, truncated);
     for (value, x) in &kept_asn_metro {
         x.push(out, bucket, "asn_metro", value);
@@ -4033,16 +4687,12 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
         ]);
     }
 
-    let c_type_map: FastMap<Cow<str>, i64> = c_type_mix
-        .into_iter()
-        .map(|(k, n)| {
-            (
-                Cow::Owned(serde_json::to_string(&k).expect("strings serialize")),
-                n,
-            )
-        })
-        .collect();
-    let (kept_ct, total, truncated) = top_untimed(c_type_map, |n| *n, DIM_K);
+    let (kept_ct, total, truncated) = top_rendered_items(
+        c_type_mix,
+        |n| *n,
+        DIM_K,
+        |k| serde_json::to_string(k).expect("strings serialize"),
+    );
     push_total(out, bucket, "ins_asn", "c_type_mix", total, truncated);
     if rows.iter().all(|r| {
         r.live_rows.is_empty()
@@ -4395,7 +5045,6 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     extra.sort_unstable();
     let has_pivots = pivots.iter().any(|p| !p.values.is_empty());
     let ip_sketch = ip_sketch_fields();
-    let mut aggs: FastMap<Key, FieldAgg> = FastMap::default();
     #[allow(clippy::too_many_arguments)]
     fn emit_field(
         out: &mut Out,
@@ -4405,14 +5054,14 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         field: &str,
         sketched: bool,
         ip_entries: &[u32],
-        aggs: &mut FastMap<Key<'_>, FieldAgg>,
+        entries: &mut Vec<(Key<'_>, FieldAgg)>,
     ) {
         if has_pivots {
             let mut sliced: Vec<Vec<Vec<(Key, i64)>>> = pivots
                 .iter()
                 .map(|p| vec![Vec::new(); p.values.len()])
                 .collect();
-            for (key, agg) in aggs.iter_mut() {
+            for (key, agg) in entries.iter_mut() {
                 for (id, n) in agg.slices.drain(..) {
                     sliced[(id >> 16) as usize][(id & 0xffff) as usize].push((*key, n));
                 }
@@ -4454,9 +5103,24 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 }
             }
         }
-        let total: i64 = aggs.values().map(|a| a.count).sum();
-        let truncated = aggs.len() > TOP_K;
-        let mut ranked = top(aggs, |a| a.count, TOP_K);
+        let total: i64 = entries.iter().map(|(_, a)| a.count).sum();
+        let truncated = entries.len() > TOP_K;
+        let mut ranked: Vec<(Cow<'_, str>, FieldAgg)> = if entries.len() <= TOP_K {
+            entries.drain(..).map(|(k, v)| (k.render(), v)).collect()
+        } else {
+            let mut counts: Vec<i64> = entries.iter().map(|(_, a)| a.count).collect();
+            let (_, &mut cutoff, _) = counts.select_nth_unstable_by(TOP_K - 1, |a, b| b.cmp(a));
+            entries
+                .drain(..)
+                .filter(|(_, a)| a.count >= cutoff)
+                .map(|(k, v)| (k.render(), v))
+                .collect()
+        };
+        rank(
+            &mut ranked,
+            |a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)),
+            TOP_K,
+        );
         out.push(&[
             (C::Bundle, V::S("field_totals")),
             (C::Bucket, V::I(bucket)),
@@ -4539,11 +5203,11 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 stem_keys.push(k);
                 stem_vals.push(v);
             }
-            let mut ref_aggs: FastMap<Key, FieldAgg> =
-                FastMap::with_capacity_and_hasher(stem_keys.len(), Default::default());
-            for (k, v) in stem_keys.iter().zip(stem_vals) {
-                ref_aggs.insert(Key::S(k.as_str()), v);
-            }
+            let mut ref_entries: Vec<(Key<'_>, FieldAgg)> = stem_keys
+                .iter()
+                .zip(stem_vals)
+                .map(|(k, v)| (Key::S(k.as_str()), v))
+                .collect();
             emit_field(
                 &mut out,
                 pivots,
@@ -4552,7 +5216,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 field,
                 sketched,
                 &ip_entries,
-                &mut ref_aggs,
+                &mut ref_entries,
             );
             continue;
         }
@@ -4570,7 +5234,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 field,
                 sketched,
                 &ip_entries,
-                &mut aggs,
+                &mut key_table.entries,
             );
             continue;
         }
@@ -4625,7 +5289,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                     } else {
                         Slices::default()
                     };
-                    aggs.insert(
+                    key_table.entries.push((
                         Key::B(idx == 1),
                         FieldAgg {
                             count,
@@ -4633,7 +5297,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                             ips: Vec::new(),
                             slices,
                         },
-                    );
+                    ));
                 }
             }
         } else if all_int {
@@ -4691,7 +5355,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 } else {
                     Slices::default()
                 };
-                aggs.insert(
+                key_table.entries.push((
                     Key::I(i64::from(idx)),
                     FieldAgg {
                         count,
@@ -4699,10 +5363,12 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                         ips: Vec::new(),
                         slices,
                     },
-                );
+                ));
             }
-            key_table.drain_into(&mut aggs);
         } else {
+            key_table.set_bypass_cache(
+                sketched || matches!(field, "ip" | "url" | "ua" | "digest" | "referer"),
+            );
             for (b, col) in resolved {
                 let r = &rows[b];
                 let status_slots: Option<&[u16]> = has_pivots.then(|| pivots[0].slot[b].as_slice());
@@ -4715,7 +5381,6 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                     &mut key_table,
                 );
             }
-            key_table.drain_into(&mut aggs);
         }
         emit_field(
             &mut out,
@@ -4725,12 +5390,12 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             field,
             sketched,
             &ip_entries,
-            &mut aggs,
+            &mut key_table.entries,
         );
+        key_table.clear();
     }
 
     drop(key_table);
-    drop(aggs);
     let mut sessions: FastMap<(&str, Option<&str>), Session> = FastMap::default();
     for r in &rows {
         for i in r.live() {
@@ -4814,4 +5479,224 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     write_insight_shield_leg_coverage(&rows, bucket, &mut out);
 
     out.finish_writer()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_url_ext_covers_all_types_and_compressibility() {
+        let cases = [
+            ("", "API/Dynamic", false),
+            ("/", "API/Dynamic", false),
+            ("/noext", "API/Dynamic", false),
+            ("/trailing.", "API/Dynamic", false),
+            ("/a.js/", "API/Dynamic", false),
+            ("/a.woff22", "API/Dynamic", false),
+            (".js", "JavaScript/CSS", true),
+            ("/a.b.MJS", "JavaScript/CSS", true),
+            ("/s.css", "JavaScript/CSS", true),
+            ("/i.PNG", "Images", false),
+            ("/i.jpg", "Images", false),
+            ("/i.JPEG", "Images", false),
+            ("/i.gif", "Images", false),
+            ("/i.SVG", "Images", true),
+            ("/i.webp", "Images", false),
+            ("/i.ico", "Images", false),
+            ("/d.pdf", "Documents", false),
+            ("/d.doc", "Documents", false),
+            ("/d.docx", "Documents", false),
+            ("/d.xls", "Documents", false),
+            ("/d.xlsx", "Documents", false),
+            ("/d.ppt", "Documents", false),
+            ("/d.pptx", "Documents", false),
+            ("/d.txt", "Documents", false),
+            ("/d.csv", "Documents", false),
+            ("/d.zip", "Documents", false),
+            ("/d.tar", "Documents", false),
+            ("/d.gz", "Documents", false),
+            ("/d.tgz", "Documents", false),
+            ("/d.rar", "Documents", false),
+            ("/d.7z", "Documents", false),
+            ("/f.woff", "Fonts", false),
+            ("/f.WOFF2", "Fonts", false),
+            ("/f.ttf", "Fonts", false),
+            ("/f.otf", "Fonts", false),
+            ("/f.eot", "Fonts", false),
+            ("/v.m3u8", "Video", false),
+            ("/v.ts", "Video", false),
+            ("/v.mp4", "Video", false),
+            ("/v.m4s", "Video", false),
+            ("/v.webm", "Video", false),
+            ("/p.html", "API/Dynamic", true),
+            ("/p.JSON", "API/Dynamic", true),
+        ];
+        for (path, want_type, want_cmpr) in cases {
+            assert_eq!(classify_url_ext(path), (want_type, want_cmpr), "{path}");
+        }
+    }
+
+    #[test]
+    fn classify_encoding_preserves_priority_and_compression_flag() {
+        let cases = [
+            (None, "uncompressed", false),
+            (Some(""), "uncompressed", false),
+            (Some("br"), "br", true),
+            (Some("BR"), "br", true),
+            (Some("gzip"), "gzip", true),
+            (Some("GZIP"), "gzip", true),
+            (Some("zstd"), "zstd", true),
+            (Some("ZSTD"), "zstd", true),
+            (Some("Deflate"), "Deflate", true),
+            (Some("gzip, br"), "br", false),
+            (Some("gzip, zstd"), "gzip", false),
+            (Some("brgzip"), "br", false),
+            (Some("zstd, br"), "br", false),
+            (Some("identity"), "identity", false),
+            (Some("b"), "b", false),
+        ];
+        for (enc, want_norm, want_comp) in cases {
+            assert_eq!(classify_encoding(enc), (want_norm, want_comp), "{enc:?}");
+        }
+    }
+
+    #[test]
+    fn sample_key_matches_formatted_fnv1a64() {
+        for ts in [i64::MIN, -1, 0, 1_700_000_000_000, i64::MAX] {
+            for url in [None, Some(""), Some("/foo/bar?a=1&b=2")] {
+                for ip in [None, Some(""), Some("198.51.100.7")] {
+                    for at in [0usize, 42, usize::MAX] {
+                        let expected = (compute_common::crypto::fnv1a64(
+                            format!("{ts}|{}|{}|{at}", url.unwrap_or(""), ip.unwrap_or(""))
+                                .into_bytes(),
+                        ) >> 1) as i64;
+                        assert_eq!(sample_key(None, ts, url, ip, at), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn content_type_idx_and_fixed_orders_match_contract() {
+        assert_eq!(content_type_idx(""), None);
+        for (idx, &label) in CANONICAL_CONTENT_TYPES.iter().enumerate().skip(1) {
+            assert_eq!(compute_common::str::normalize_content_type(label), label);
+            assert_eq!(content_type_idx(label), Some(idx), "{label}");
+        }
+        assert!(CONNECTION_ORDER.windows(2).all(|w| w[0].1 < w[1].1));
+        assert_eq!(CONNECTION_ORDER.len(), NET_CONNECTIONS.len());
+        for (idx, label) in CONNECTION_ORDER {
+            assert_eq!(NET_CONNECTIONS[idx], label);
+        }
+        assert!(TTL_BUCKET_ORDER.windows(2).all(|w| w[0].1 < w[1].1));
+        assert_eq!(
+            [
+                ttl_bucket_idx(59.9),
+                ttl_bucket_idx(60.0),
+                ttl_bucket_idx(3600.0),
+                ttl_bucket_idx(86400.0),
+            ],
+            [0, 1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn top_rendered_items_and_top_timed_deferred_only_format_cutoff_eligible_keys() {
+        let mut formatted = Vec::new();
+        let items = vec![(1i64, 10i64), (2, 5), (10, 5), (3, 5), (4, 1)];
+        let (kept, total, truncated) = top_rendered_items(
+            items,
+            |n| *n,
+            2,
+            |k| {
+                formatted.push(*k);
+                k.to_string()
+            },
+        );
+        assert_eq!(total, 26);
+        assert!(truncated);
+        assert_eq!(kept, vec![("1".to_owned(), 10), ("10".to_owned(), 5)]);
+        assert!(!formatted.contains(&4));
+
+        let mut timed_formatted = Vec::new();
+        let timed = vec![
+            ((300_000i64, 1i64), 6i64),
+            ((0, 1), 4),
+            ((0, 2), 5),
+            ((0, 10), 5),
+            ((0, 3), 5),
+            ((0, 4), 1),
+        ];
+        let (labels, rows, total, truncated) = top_timed_deferred(
+            timed,
+            |n| *n,
+            2,
+            |k| {
+                timed_formatted.push(*k);
+                k.to_string()
+            },
+        );
+        assert_eq!(total, 26);
+        assert!(truncated);
+        assert_eq!(labels, vec!["1".to_owned(), "10".to_owned()]);
+        assert_eq!(rows, vec![(0, 0, 4), (0, 300_000, 6), (1, 0, 5)]);
+        assert!(!timed_formatted.contains(&4));
+    }
+
+    #[test]
+    fn key_table_and_dim_table_handle_high_cardinality_and_bypass() {
+        for bypass in [false, true] {
+            let mut kt = KeyTable::default();
+            kt.set_bypass_cache(bypass);
+            let mut expected: FastMap<i64, i64> = FastMap::default();
+            for n in 0..400i64 {
+                kt.record(Key::I(n), NO_IP, NO_SLICE);
+                *expected.entry(n).or_default() += 1;
+                if n % 3 == 0 {
+                    kt.record(Key::I(n), NO_IP, NO_SLICE);
+                    *expected.entry(n).or_default() += 1;
+                }
+            }
+            kt.record(Key::I(10), NO_IP, NO_SLICE);
+            kt.record(Key::I(10), NO_IP, NO_SLICE);
+            *expected.entry(10).or_default() += 2;
+            assert_eq!(kt.entries.len(), expected.len());
+            for (k, agg) in &kt.entries {
+                let Key::I(v) = *k else { unreachable!() };
+                assert_eq!(agg.count, expected[&v]);
+            }
+            kt.clear();
+            assert!(kt.entries.is_empty());
+            assert!(kt.index.is_empty());
+        }
+
+        let mut dt = DimTable::default();
+        for n in 0..320i64 {
+            dt.get_or_insert_mut(DimKey::K(Key::I(n))).requests += 1;
+            if n < 50 {
+                dt.get_or_insert_mut(DimKey::K(Key::I(n))).requests += 2;
+            }
+        }
+        assert_eq!(dt.entries.len(), 320);
+        assert_eq!(
+            dt.entries
+                .iter()
+                .find(|(k, _)| *k == DimKey::K(Key::I(49)))
+                .unwrap()
+                .1
+                .requests,
+            3
+        );
+        assert_eq!(
+            dt.entries
+                .iter()
+                .find(|(k, _)| *k == DimKey::K(Key::I(50)))
+                .unwrap()
+                .1
+                .requests,
+            1
+        );
+    }
 }

@@ -167,10 +167,21 @@ async function listPages(
   view: ListView | undefined,
   includeSummaries?: boolean,
   budget?: ManifestBudget,
+  fresh = false,
 ): Promise<Listing> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      return await listOnce(fetchJson, from, to, signal, dataset, view, includeSummaries, budget);
+      return await listOnce(
+        fetchJson,
+        from,
+        to,
+        signal,
+        dataset,
+        view,
+        includeSummaries,
+        budget,
+        fresh,
+      );
     } catch (error) {
       if (!(error instanceof CursorExpired)) throw error;
       if (attempt === 2) throw error.cause instanceof Error ? error.cause : error;
@@ -196,6 +207,7 @@ async function listOnce(
   view: ListView | undefined,
   includeSummaries?: boolean,
   budget?: ManifestBudget,
+  fresh = false,
 ): Promise<Listing> {
   const files = new Map<string, ManifestFile>();
   let hint: CacheHint | null | undefined;
@@ -215,6 +227,7 @@ async function listOnce(
     if (dataset) params.set("dataset", dataset);
     if (view) params.set("view", view);
     if (includeSummaries) params.set("summaries", "1");
+    if (fresh) params.set("fresh", "1");
     if (cursor) params.set("cursor", cursor);
     else if (forkable) params.set("fork", "1");
     let body: ManifestPage;
@@ -376,6 +389,7 @@ async function fetchSnapshot(
         view,
         includeSummaries,
         budget,
+        fresh,
       );
       return {
         files: listing.files,
@@ -488,6 +502,7 @@ async function fetchSnapshot(
       view,
       includeSummaries,
       budget,
+      fresh,
     );
     const manifest: Manifest = {
       files: listing.files,
@@ -582,6 +597,7 @@ async function fetchSnapshot(
     view,
     includeSummaries,
     budget,
+    fresh,
   );
   if (listing.complete && baseIdentity === catalogBaseIdentity(fetchJson))
     remember(listing.hint, listing.files, fromMs, toMs, scopeKey);

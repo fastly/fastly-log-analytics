@@ -874,23 +874,23 @@ def test_cmcd_rollup_chdb_parity_all_sections_multi_minute_multi_batch(
             assert "publication_state='visible'" in sql
             assert "high_scale_batch_publications" in sql
             assert "cityHash64" not in sql
-        summary_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:summary" in sql)
+        assert len(client.calls) == 4
+        summary_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:summary_and_dims" in sql)
         for col in ("br_sum_v", "bl_sum_v", "util_sum_v", "_bl_q", "_mtp_q"):
             assert re.search(rf"\b{col}\b", summary_sql), col
         for col in ("br_sum_all", "bl_sum_all", "util_sum_all", "_bl_q_all", "_mtp_q_all", "_med_mtp_all"):
             assert re.search(rf"\b{col}\b", summary_sql) is None, col
-        country_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:rebuffer_by_country" in sql)
-        assert "mtp_hist_v" in country_sql and re.search(r"\bmedian_mtp\b", country_sql)
-        assert "mtp_hist_all" not in country_sql and re.search(r"\bmedian_mtp_all\b", country_sql) is None
-        for tag in ("cmcd_rollup:top_content", "cmcd_rollup:rebuffer_by_asn"):
-            sess_sql = next(sql for sql, _ in client.calls if tag in sql)
-            for col in ("br_sum_v", "br_cnt_v", "bl_sum_v", "bl_cnt_v", "avg_br", "avg_bl"):
-                assert re.search(rf"\b{col}\b", sess_sql), (tag, col)
-            for col in ("br_sum_all", "br_cnt_all", "bl_sum_all", "bl_cnt_all", "avg_br_all", "avg_bl_all"):
-                assert re.search(rf"\b{col}\b", sess_sql) is None, (tag, col)
-        sdim_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:session_dims" in sql)
-        assert sdim_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
-        assert "ARRAY JOIN" in sdim_sql
+        life_ts_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:sessions_life_ts" in sql)
+        assert life_ts_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 1
+        assert "groupBitOr(ladder_mask)" in life_ts_sql
+        bd_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:session_breakdowns" in sql)
+        assert "mtp_hist_v" in bd_sql and re.search(r"\bmedian_mtp\b", bd_sql)
+        assert "mtp_hist_all" not in bd_sql and re.search(r"\bmedian_mtp_all\b", bd_sql) is None
+        for col in ("br_sum_v", "br_cnt_v", "bl_sum_v", "bl_cnt_v", "avg_br", "avg_bl"):
+            assert re.search(rf"\b{col}\b", bd_sql), col
+        for col in ("br_sum_all", "br_cnt_all", "bl_sum_all", "bl_cnt_all", "avg_br_all", "avg_bl_all"):
+            assert re.search(rf"\b{col}\b", bd_sql) is None, col
+        assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
 
         CmcdAggregatesResponse.model_validate(roll_res)
         assert roll_res["has_data"] is True
@@ -1018,20 +1018,21 @@ def test_cmcd_rollup_chdb_parity_no_ot_uses_all_prefix_and_bl_without_bs(
         client.calls.clear()
         roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
         assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
-        summary_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:summary" in sql)
+        assert len(client.calls) == 4
+        summary_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:summary_and_dims" in sql)
         for col in ("br_sum_all", "bl_sum_all", "util_sum_all", "_bl_q_all", "_mtp_q_all"):
             assert re.search(rf"\b{col}\b", summary_sql), col
         for col in ("br_sum_v", "bl_sum_v", "util_sum_v", "_bl_q", "_mtp_q", "_med_mtp_v"):
             assert re.search(rf"\b{col}\b", summary_sql) is None, col
-        for tag in ("cmcd_rollup:top_content", "cmcd_rollup:rebuffer_by_asn"):
-            sess_sql = next(sql for sql, _ in client.calls if tag in sql)
-            for col in ("br_sum_all", "br_cnt_all", "bl_sum_all", "bl_cnt_all", "avg_br_all", "avg_bl_all"):
-                assert re.search(rf"\b{col}\b", sess_sql), (tag, col)
-            for col in ("br_sum_v", "br_cnt_v", "bl_sum_v", "bl_cnt_v", "avg_br", "avg_bl"):
-                assert re.search(rf"\b{col}\b", sess_sql) is None, (tag, col)
-        sdim_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:session_dims" in sql)
-        assert sdim_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
-        assert "ARRAY JOIN" in sdim_sql
+        life_ts_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:sessions_life_ts" in sql)
+        assert life_ts_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 1
+        assert "groupBitOr(ladder_mask)" in life_ts_sql
+        bd_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:session_breakdowns" in sql)
+        for col in ("br_sum_all", "br_cnt_all", "bl_sum_all", "bl_cnt_all", "avg_br_all", "avg_bl_all"):
+            assert re.search(rf"\b{col}\b", bd_sql), col
+        for col in ("br_sum_v", "br_cnt_v", "bl_sum_v", "bl_cnt_v", "avg_br", "avg_bl"):
+            assert re.search(rf"\b{col}\b", bd_sql) is None, col
+        assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
         assert roll_res["overview"]["rebuffer_rate"] == 0.0
         assert roll_res["overview"]["active_sessions"] == raw_res["overview"]["active_sessions"]
         assert roll_res["overview"]["avg_bitrate"] == raw_res["overview"]["avg_bitrate"]
@@ -2123,8 +2124,7 @@ def test_cmcd_rollup_partial_gap_stitch_head_tail_and_straddling_bucket_parity(
         roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
 
         sqls = [sql for sql, _ in client.calls]
-        assert any("cmcd_rollup:summary" in sql for sql in sqls)
-        assert any("cmcd_rollup:dims" in sql for sql in sqls)
+        assert any("cmcd_rollup:summary_and_dims" in sql for sql in sqls)
         assert any("cmcd_rollup:gap_probe" in sql for sql in sqls)
         assert any("cmcd_rollup:gap_summary" in sql for sql in sqls)
         assert any("cmcd_rollup:gap_dims" in sql for sql in sqls)
@@ -2190,10 +2190,12 @@ def test_cmcd_rollup_idle_uncovered_minute_and_missing_dim_only_stitch(
         caplog.clear()
         roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
         sqls = [sql for sql, _ in client.calls]
+        assert len(sqls) == 5
         assert any("cmcd_rollup:gap_probe" in sql for sql in sqls)
         assert not any("cmcd_rollup:gap_summary" in sql for sql in sqls)
         assert not any("cmcd_rollup:gap_dims" in sql for sql in sqls)
-        assert any("cmcd_rollup:sessions_ts" in sql for sql in sqls)
+        assert any("cmcd_rollup:sessions_life_ts" in sql for sql in sqls)
+        assert any("cmcd_rollup:session_breakdowns" in sql for sql in sqls)
         assert "reason=gap_empty_served_from_rollup" in caplog.text
         assert roll_res["overview"] == {
             **raw_res["overview"],
@@ -2222,10 +2224,12 @@ def test_cmcd_rollup_idle_uncovered_minute_and_missing_dim_only_stitch(
         caplog.clear()
         roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
         sqls = [sql for sql, _ in client.calls]
+        assert len(sqls) == 5
         assert any("cmcd_rollup:gap_dims" in sql for sql in sqls)
         assert not any("cmcd_rollup:gap_probe" in sql for sql in sqls)
         assert not any("cmcd_rollup:gap_summary" in sql for sql in sqls)
-        assert any("cmcd_rollup:sessions_ts" in sql for sql in sqls)
+        assert any("cmcd_rollup:sessions_life_ts" in sql for sql in sqls)
+        assert any("cmcd_rollup:session_breakdowns" in sql for sql in sqls)
         assert "reason=partial_gap_stitched" in caplog.text
         assert roll_res["object_type_dist"] == raw_res["object_type_dist"]
         assert roll_res["bitrate_ladder"] == raw_res["bitrate_ladder"]

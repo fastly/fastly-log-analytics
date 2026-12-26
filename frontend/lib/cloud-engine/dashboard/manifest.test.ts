@@ -2708,4 +2708,150 @@ describe("forked catalog listing", () => {
     });
     expect(calls).toBe(1);
   });
+
+  it("resets delta base and sends fresh=1 on stale catalog_generation retry, succeeding when caught up", async () => {
+    vi.useFakeTimers();
+    const flush = async () => {
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    };
+    try {
+      const seenUrls: URL[] = [];
+      const baseFile = file(T0 + H / 2);
+      const freshFile = file(T0 + 2 * H + H / 2);
+      let phase: "seed" | "stale-delta" | "fresh-snapshot" = "seed";
+      const fetchJson = Object.assign(
+        vi.fn(async (input: string) => {
+          const url = new URL(input, "http://x");
+          seenUrls.push(url);
+          if (phase === "seed") {
+            return {
+              files: [baseFile],
+              next_cursor: null,
+              complete: true,
+              catalog_generation: 7,
+              cache: { gen: 7, from: iso(T0), before: iso(T0 + 2 * H) },
+            };
+          }
+          if (url.searchParams.has("since_generation")) {
+            return {
+              files: [],
+              changes: [],
+              summary_partitions: [],
+              base_generation: 7,
+              catalog_generation: 7,
+              next_cursor: null,
+              complete: true,
+            };
+          }
+          if (url.searchParams.get("fresh") === "1") {
+            phase = "fresh-snapshot";
+            return {
+              files: [baseFile, freshFile],
+              next_cursor: null,
+              complete: true,
+              catalog_generation: 8,
+            };
+          }
+          return {
+            files: [baseFile],
+            next_cursor: null,
+            complete: true,
+            catalog_generation: 7,
+          };
+        }),
+        { manifestCacheScope: () => "stale-delta-fresh-retry-succeed" },
+      );
+
+      await fetchManifest(fetchJson, iso(T0), iso(T0 + 2 * H));
+      seenUrls.length = 0;
+      phase = "stale-delta";
+      observeManifestCommit(fetchJson, { type: "commit", generation: 8 });
+
+      const pending = fetchManifest(fetchJson, iso(T0), iso(T0 + 3 * H));
+      await flush();
+      expect(seenUrls).toHaveLength(1);
+      expect(seenUrls[0].searchParams.get("since_generation")).toBe("7");
+      expect(seenUrls[0].searchParams.get("fresh")).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(250);
+      await flush();
+      expect(seenUrls).toHaveLength(2);
+      expect(seenUrls[1].searchParams.get("since_generation")).toBeNull();
+      expect(seenUrls[1].searchParams.get("fresh")).toBe("1");
+      expect(seenUrls[1].searchParams.get("from")).toBe(iso(T0));
+      expect(seenUrls[1].searchParams.get("to")).toBe(iso(T0 + 3 * H));
+      await expect(pending).resolves.toMatchObject({
+        files: [baseFile, freshFile],
+        catalogGeneration: 8,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("throws catalog_head_behind after bounded fresh=1 retries when delta and snapshots stay stale", async () => {
+    vi.useFakeTimers();
+    const flush = async () => {
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    };
+    try {
+      const seenUrls: URL[] = [];
+      const baseFile = file(T0 + H / 2);
+      let seeded = false;
+      const fetchJson = Object.assign(
+        vi.fn(async (input: string) => {
+          const url = new URL(input, "http://x");
+          seenUrls.push(url);
+          if (seeded && url.searchParams.has("since_generation")) {
+            return {
+              files: [],
+              changes: [],
+              summary_partitions: [],
+              base_generation: 7,
+              catalog_generation: 7,
+              next_cursor: null,
+              complete: true,
+            };
+          }
+          return {
+            files: [baseFile],
+            next_cursor: null,
+            complete: true,
+            catalog_generation: 7,
+            cache: { gen: 7, from: iso(T0), before: iso(T0 + 2 * H) },
+          };
+        }),
+        { manifestCacheScope: () => "stale-delta-fresh-retry-exhaust" },
+      );
+
+      await fetchManifest(fetchJson, iso(T0), iso(T0 + 2 * H));
+      seeded = true;
+      seenUrls.length = 0;
+      observeManifestCommit(fetchJson, { type: "commit", generation: 8 });
+
+      const pending = fetchManifest(fetchJson, iso(T0), iso(T0 + 3 * H));
+      const settled = expect(pending).rejects.toMatchObject({
+        status: 503,
+        code: "catalog_head_behind",
+      });
+      await flush();
+      expect(seenUrls).toHaveLength(1);
+      expect(seenUrls[0].searchParams.get("since_generation")).toBe("7");
+      expect(seenUrls[0].searchParams.get("fresh")).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(250);
+      await flush();
+      expect(seenUrls).toHaveLength(2);
+      expect(seenUrls[1].searchParams.get("since_generation")).toBeNull();
+      expect(seenUrls[1].searchParams.get("fresh")).toBe("1");
+
+      await vi.advanceTimersByTimeAsync(1000);
+      await settled;
+      expect(seenUrls).toHaveLength(3);
+      expect(seenUrls[2].searchParams.get("since_generation")).toBeNull();
+      expect(seenUrls[2].searchParams.get("fresh")).toBe("1");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

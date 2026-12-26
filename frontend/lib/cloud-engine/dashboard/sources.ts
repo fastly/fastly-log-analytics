@@ -1701,9 +1701,16 @@ export function browserSource(
             for (let attempt = 0; ; attempt += 1) {
               const start =
                 typeof performance !== "undefined" ? performance.now() : Date.now();
+              const noStore =
+                url.includes("?") &&
+                new URL(
+                  url,
+                  globalThis.location?.origin ?? "http://localhost",
+                ).searchParams.get("fresh") === "1";
               const response = await fetchRetrying(baseUrl + url, {
                 credentials: "same-origin",
                 ...(headers ? { headers } : {}),
+                ...(noStore ? { cache: "no-store" as const } : {}),
                 signal: controller.signal,
               });
               const end =
