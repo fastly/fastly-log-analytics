@@ -3145,4 +3145,121 @@ describe("tagged compact files (Rust parity)", () => {
     expect(listQueries).toHaveLength(2);
     expect(wideLogs.rows.map((r) => r.event_id)).toEqual(["del-2"]);
   });
+
+  it("reuses complete settled live reads within TTL for equal or narrower windows, skips truncated reads, and clears on clearOpsDecodedCache", async () => {
+    clearOpsDecodedCache();
+    let nowMs = DAY_MS + 12 * 3_600_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    const seenSince: string[] = [];
+    let truncateNext = false;
+    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const origJson = src.fetchJson;
+    const t0 = DAY_MS;
+    const t1 = DAY_MS + 6 * 3_600_000;
+    src.fetchJson = async <T,>(url: string, sig?: AbortSignal): Promise<T> => {
+      if (url.includes("/live")) {
+        const since = new URL(url, "http://x").searchParams.get("since") ?? "";
+        seenSince.push(since);
+        return {
+          rows: [
+            { timestamp: t0 + 1000, event_id: "old", op: "GET" },
+            { timestamp: t1 + 1000, event_id: "new", op: "GET" },
+          ],
+          next_cursor: null,
+          truncated: truncateNext,
+        } as T;
+      }
+      return (await origJson(url, sig)) as T;
+    };
+    src.cacheScope = "live-settled-cache-scope";
+
+    try {
+      const wide = await readLogs(src, {
+        kind: "fos_usage",
+        from: new Date(t0).toISOString(),
+        to: new Date(t1 + 3_600_000).toISOString(),
+      });
+      const narrow = await readLogs(src, {
+        kind: "fos_usage",
+        from: new Date(t1).toISOString(),
+        to: new Date(t1 + 3_600_000).toISOString(),
+      });
+      expect(seenSince).toEqual([String(t0)]);
+      expect(wide.rows.map((r) => r.event_id)).toEqual(["new", "old"]);
+      expect(narrow.rows.map((r) => r.event_id)).toEqual(["new"]);
+
+      // Expired entry refetches.
+      nowMs += 15_001;
+      await readLogs(src, {
+        kind: "fos_usage",
+        from: new Date(t1).toISOString(),
+        to: new Date(t1 + 3_600_000).toISOString(),
+      });
+      expect(seenSince).toEqual([String(t0), String(t1)]);
+
+      // Wider request never reuses a narrower settled entry.
+      await readLogs(src, {
+        kind: "fos_usage",
+        from: new Date(t0).toISOString(),
+        to: new Date(t1 + 3_600_000).toISOString(),
+      });
+      expect(seenSince).toEqual([String(t0), String(t1), String(t0)]);
+
+      // clearOpsDecodedCache clears settled live reads.
+      clearOpsDecodedCache();
+      truncateNext = true;
+      await readLogs(src, {
+        kind: "fos_usage",
+        from: new Date(t0).toISOString(),
+        to: new Date(t1 + 3_600_000).toISOString(),
+      });
+      expect(seenSince).toHaveLength(4);
+
+      // Truncated reads are never cached.
+      truncateNext = false;
+      await readLogs(src, {
+        kind: "fos_usage",
+        from: new Date(t1).toISOString(),
+        to: new Date(t1 + 3_600_000).toISOString(),
+      });
+      expect(seenSince).toHaveLength(5);
+    } finally {
+      nowSpy.mockRestore();
+      clearOpsDecodedCache();
+    }
+  });
+
+  it("prevents an in-flight live read started before clearOpsDecodedCache from repopulating settled cache", async () => {
+    clearOpsDecodedCache();
+    let liveCalls = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const origJson = src.fetchJson;
+    src.fetchJson = async <T,>(url: string, sig?: AbortSignal): Promise<T> => {
+      if (url.includes("/live")) {
+        liveCalls += 1;
+        if (liveCalls === 1) await firstGate;
+        return {
+          rows: [{ timestamp: DAY_MS + 1000, event_id: `e-${liveCalls}`, op: "GET" }],
+          next_cursor: null,
+          truncated: false,
+        } as T;
+      }
+      return (await origJson(url, sig)) as T;
+    };
+    src.cacheScope = "live-settled-gen-scope";
+    const reqRange = { from: new Date(DAY_MS).toISOString(), to: new Date(DAY_MS + DAY_MS).toISOString() };
+    const first = readLogs(src, { kind: "fos_usage", ...reqRange });
+    await new Promise((r) => setTimeout(r, 5));
+    clearOpsDecodedCache();
+    releaseFirst();
+    await first;
+    const second = await readLogs(src, { kind: "fos_usage", ...reqRange });
+    expect(liveCalls).toBe(2);
+    expect(second.rows.map((r) => r.event_id)).toEqual(["e-2"]);
+    clearOpsDecodedCache();
+  });
 });

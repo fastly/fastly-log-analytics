@@ -36,11 +36,24 @@ import {
 } from './UsageHelp'
 
 const formatVcpu = (ms: number) => (ms < 1000 ? `${Math.round(ms)}ms` : formatDuration(ms / 1000))
+const formatAllowanceGb = (gb: number) => (gb < 10 ? gb.toFixed(2) : gb.toFixed(1))
+
+function partialStorageDetail(incompleteRows?: number | null, incompleteBytes?: number | null): string | null {
+  const hasRows = typeof incompleteRows === 'number' && Number.isFinite(incompleteRows) && incompleteRows > 0
+  const hasBytes = typeof incompleteBytes === 'number' && Number.isFinite(incompleteBytes) && incompleteBytes >= 0
+  if (!hasRows && !hasBytes) return null
+  const parts: string[] = []
+  if (hasRows) parts.push(`${formatCount(incompleteRows)} missing ${incompleteRows === 1 ? 'object' : 'objects'}`)
+  if (hasBytes) parts.push(formatDecimalBytes(incompleteBytes))
+  return parts.join(', ')
+}
 
 export type StorageUsageData =
   operations['usage_current_storage_api_usage_current_storage_get']['responses'][200]['content']['application/json'] & {
     storage_billing_complete?: boolean
     storage_billing_provenance?: string[]
+    incomplete_rows?: number | null
+    incomplete_bytes?: number | null
     live_billed_gb_hours?: number
     deleted_billed_gb_hours?: number
     minimum_billed_gb_hours?: number
@@ -185,6 +198,11 @@ export function UsageStatCards({
   const resolvedLocalGbHours = localStorageGbHours ?? storage?.total_billed_gb_hours ?? null
   const storageIncomplete = (storageBillingComplete ?? storage?.storage_billing_complete) === false
   const storageProvenance = storageBillingProvenance ?? storage?.storage_billing_provenance
+  const incompleteDetail = partialStorageDetail(storage?.incomplete_rows, storage?.incomplete_bytes)
+  const partialStorageLabel = incompleteDetail
+    ? `Partial (${incompleteDetail})`
+    : 'Partial — incomplete lifecycle data'
+  const partialCostDetail = incompleteDetail ?? 'incomplete lifecycle data'
   const opsIncomplete = operationsComplete === false
   const loadingCost = loadingOps || loadingStorage || loadingBw || (highScale && loadingCompute)
   const opsUnavailable = Boolean(errorOps) || opsIncomplete
@@ -431,12 +449,18 @@ export function UsageStatCards({
         <div className="flex flex-col items-end">
           {line.usd == null ? (
             <strong className="text-muted-foreground">n/a</strong>
+          ) : line.usd === 0 && line.freeTier?.withinEgressFreeTier && line.freeTier?.withinRequestsFreeTier ? (
+            <strong className="text-foreground">
+              {`${fmtUSD(line.usd)} (within prorated free tier: ${line.freeTier.egressGbUsed.toFixed(2)} / ${formatAllowanceGb(line.freeTier.egressGbAllowance)} GB)`}
+            </strong>
           ) : (
             <strong className="text-foreground">{fmtUSD(line.usd)}</strong>
           )}
           {line.usd != null && line.parts?.map((part) => (
             <span key={part.label} className="text-[10px] text-muted-foreground">
-              {`${part.label} ${fmtUSD(part.usd)}`}
+              {line.usd! > 0 && part.label === 'Egress' && part.usd === 0 && line.freeTier?.withinEgressFreeTier
+                ? `${part.label} ${fmtUSD(part.usd)} (within prorated free tier: ${line.freeTier.egressGbUsed.toFixed(2)} / ${formatAllowanceGb(line.freeTier.egressGbAllowance)} GB)`
+                : `${part.label} ${fmtUSD(part.usd)}`}
             </span>
           ))}
           <span className="text-[9px] uppercase tracking-tighter text-muted-foreground">{line.detail}</span>
@@ -585,6 +609,18 @@ export function UsageStatCards({
         value={
           errorStorage || resolvedLocalGbHours == null ? (
             <span className="text-muted-foreground">—</span>
+          ) : storageIncomplete ? (
+            <div className="flex flex-col gap-0.5">
+              <span className="text-amber-700 dark:text-amber-500">
+                {resolvedLocalGbHours.toFixed(2)} GB-hrs
+              </span>
+              <span
+                role="status"
+                className="text-[11px] font-medium leading-tight text-amber-700 dark:text-amber-500"
+              >
+                {partialStorageLabel}
+              </span>
+            </div>
           ) : (
             <span className="text-green-600">
               {resolvedLocalGbHours.toFixed(2)} GB-hrs
@@ -805,10 +841,10 @@ export function UsageStatCards({
                 {storageIncomplete && (
                   <div
                     role="status"
-                    title={`Partial storage cost — incomplete lifecycle data${storageProvenance && storageProvenance.length > 0 ? ` (${storageProvenance.join(', ')})` : ''}.`}
+                    title={`Partial storage cost — ${partialCostDetail}${storageProvenance && storageProvenance.length > 0 ? ` (${storageProvenance.join(', ')})` : ''}.`}
                     className="text-[10px] leading-tight text-amber-700 dark:text-amber-500 mt-0.5 max-w-[240px] truncate"
                   >
-                    Partial storage cost — incomplete lifecycle data
+                    {`Partial storage cost — ${partialCostDetail}`}
                     {storageProvenance && storageProvenance.length > 0
                       ? ` (${storageProvenance.join(', ')})`
                       : ''}.

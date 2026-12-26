@@ -7058,6 +7058,10 @@ export interface components {
             storage_billing_complete: boolean;
             /** Storage Billing Provenance */
             storage_billing_provenance?: string[];
+            /** Incomplete Rows */
+            incomplete_rows?: number | null;
+            /** Incomplete Bytes */
+            incomplete_bytes?: number | null;
             /**
              * Live Billed Gb Hours
              * @default 0
@@ -17748,6 +17752,8 @@ export interface components {
              * @default false
              */
             complete: boolean;
+            /** Reason */
+            reason?: string | null;
             /** Covered From */
             covered_from?: number | null;
             /** Covered To */
@@ -17917,6 +17923,8 @@ export interface components {
             total_fastly_log_records?: number | null;
             /** Granularity */
             granularity: string;
+            /** Reason */
+            reason?: string | null;
         };
         /** UsageLogAggregate */
         UsageLogAggregate: {

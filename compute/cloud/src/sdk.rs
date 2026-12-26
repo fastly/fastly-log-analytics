@@ -6,7 +6,7 @@ use crate::{
     checks::{self, CheckApi, CheckProbe, Environment},
     setup::SetupStores,
     shell::{CoreCacheEntry, CoreCacheError, KvPage, Runtime},
-    telemetry::usage::fetch_platform_metrics,
+    telemetry::usage::{fetch_platform_entity_metrics, fetch_platform_metrics},
 };
 use base64::Engine as _;
 use fastly::{ConfigStore, KVStore, Request, SecretStore};
@@ -750,6 +750,190 @@ impl FastlyRuntime {
         Err("admin_state_cas_confirm_failed".into())
     }
 
+    fn build_admin_api_request(input: &crate::admin::ApiRequest<'_>) -> Result<Request, String> {
+        if !input.path.starts_with('/')
+            || input.path.contains("..")
+            || input.path.contains(['\r', '\n', '?'])
+            || input.query.contains(['\r', '\n', '#', ' ', '?'])
+        {
+            return Err("api_path_invalid".into());
+        }
+        let url = if input.query.is_empty() {
+            format!("https://api.fastly.com{}", input.path)
+        } else {
+            format!("https://api.fastly.com{}?{}", input.path, input.query)
+        };
+        let mut request = Request::new(input.method, url)
+            .with_header("fastly-key", input.token)
+            .with_header("accept", "application/json")
+            .with_header("cache-control", "no-cache");
+        if let Some(ref body) = input.body {
+            if input.path.starts_with("/resources/")
+                && !input.path.starts_with("/resources/stores/config/")
+            {
+                request = request
+                    .with_header("content-type", "application/json")
+                    .with_body(body.to_string());
+            } else {
+                let mut form = url::form_urlencoded::Serializer::new(String::new());
+                for (key, value) in body.as_object().ok_or("invalid_api_body")? {
+                    if value.is_null() {
+                        continue;
+                    }
+                    form.append_pair(
+                        key,
+                        value
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| value.to_string())
+                            .as_str(),
+                    );
+                }
+                request = request
+                    .with_header("content-type", "application/x-www-form-urlencoded")
+                    .with_body(form.finish());
+            }
+        }
+        Ok(request)
+    }
+
+    fn send_admin_api_many(
+        &self,
+        requests: Vec<crate::admin::ApiRequest<'_>>,
+    ) -> Vec<Result<crate::admin::ApiResponse, String>> {
+        let mut results: Vec<Option<Result<crate::admin::ApiResponse, String>>> =
+            std::iter::repeat_with(|| None)
+                .take(requests.len())
+                .collect();
+        let mut meta = Vec::with_capacity(requests.len());
+        let mut pending = Vec::new();
+        for (index, input) in requests.into_iter().enumerate() {
+            let started = Instant::now();
+            let timeout = input.timeout.min(FASTLY_API_TIMEOUT);
+            let method = input.method;
+            let path = input.path.to_owned();
+            let token = input.token.to_owned();
+            let mut stage = "budget";
+            let sent: Result<_, String> = (|| {
+                if timeout.is_zero() {
+                    return Err("backend_deadline".into());
+                }
+                self.budget.charge()?;
+                if method == "POST" && path.contains("/purge/") {
+                    self.purges.set(self.purges.get().saturating_add(1));
+                }
+                stage = "request";
+                let request = Self::build_admin_api_request(&input)?;
+                stage = "headers";
+                request
+                    .with_pass(true)
+                    .send_async("api_fastly")
+                    .map_err(|error| send_error_category(&error, "backend_send_failed").into())
+            })();
+            match sent {
+                Ok(req) => pending.push((index, req, started, timeout)),
+                Err(err) => {
+                    self.api_log.record(
+                        method,
+                        &path,
+                        None,
+                        started.elapsed().as_millis() as u64,
+                        Some(&err),
+                        &token,
+                    );
+                    println!(
+                        "{}",
+                        json!({"event":"admin.external.call","level":"error","method":method,"resource":api_resource(&path),"status":Value::Null,"stage":stage,"error":err,"timeout_ms":timeout.as_millis(),"duration_ms":started.elapsed().as_millis()})
+                    );
+                    results[index] = Some(Err(err));
+                }
+            }
+            meta.push((method, path, token, started, timeout));
+        }
+
+        while !pending.is_empty() {
+            let mut waiting = Vec::new();
+            let mut min_wait = std::time::Duration::from_millis(10);
+            for (index, req, started, timeout) in pending {
+                let (method, ref path, ref token, _, _) = meta[index];
+                if started.elapsed() >= timeout {
+                    let err = String::from("backend_deadline");
+                    self.api_log.record(
+                        method,
+                        path,
+                        None,
+                        started.elapsed().as_millis() as u64,
+                        Some(&err),
+                        token,
+                    );
+                    println!(
+                        "{}",
+                        json!({"event":"admin.external.call","level":"error","method":method,"resource":api_resource(path),"status":Value::Null,"stage":"headers","error":err,"timeout_ms":timeout.as_millis(),"duration_ms":started.elapsed().as_millis()})
+                    );
+                    results[index] = Some(Err(err));
+                    continue;
+                }
+                match req.poll() {
+                    fastly::http::request::PollResult::Done(done) => {
+                        let mut stage = "headers";
+                        let mut status = None;
+                        let result: Result<_, String> = done
+                            .map_err(|error| {
+                                send_error_category(&error, "backend_poll_failed").into()
+                            })
+                            .and_then(|mut response| {
+                                let response_status = response.get_status().as_u16();
+                                status = Some(response_status);
+                                let retry_after = crate::admin::transport::parse_retry_after(
+                                    response.get_header_str("retry-after"),
+                                );
+                                stage = "body";
+                                let value = if (200..300).contains(&response_status) {
+                                    bounded_json(response.take_body())?
+                                } else {
+                                    Value::Null
+                                };
+                                if started.elapsed() >= timeout {
+                                    return Err("backend_deadline".into());
+                                }
+                                Ok(crate::admin::ApiResponse {
+                                    status: response_status,
+                                    body: value,
+                                    retry_after,
+                                })
+                            });
+                        self.api_log.record(
+                            method,
+                            path,
+                            status,
+                            started.elapsed().as_millis() as u64,
+                            result.as_ref().err().map(String::as_str),
+                            token,
+                        );
+                        println!(
+                            "{}",
+                            json!({"event":"admin.external.call","level":if result.is_err() {"error"} else {"info"},"method":method,"resource":api_resource(path),"status":status,"stage":stage,"error":result.as_ref().err(),"timeout_ms":timeout.as_millis(),"duration_ms":started.elapsed().as_millis()})
+                        );
+                        results[index] = Some(result);
+                    }
+                    fastly::http::request::PollResult::Pending(req) => {
+                        min_wait = min_wait.min(timeout.saturating_sub(started.elapsed()));
+                        waiting.push((index, req, started, timeout));
+                    }
+                }
+            }
+            pending = waiting;
+            if !pending.is_empty() {
+                std::thread::sleep(min_wait);
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|entry| entry.unwrap_or_else(|| Err(String::from("backend_deadline"))))
+            .collect()
+    }
+
     fn raw_admin_api(
         &self,
         input: crate::admin::ApiRequest<'_>,
@@ -764,49 +948,7 @@ impl FastlyRuntime {
                 self.purges.set(self.purges.get().saturating_add(1));
             }
             stage = "request";
-            if !input.path.starts_with('/')
-                || input.path.contains("..")
-                || input.path.contains(['\r', '\n', '?'])
-                || input.query.contains(['\r', '\n', '#', ' ', '?'])
-            {
-                return Err("api_path_invalid".into());
-            }
-            let url = if input.query.is_empty() {
-                format!("https://api.fastly.com{}", input.path)
-            } else {
-                format!("https://api.fastly.com{}?{}", input.path, input.query)
-            };
-            let mut request = Request::new(input.method, url)
-                .with_header("fastly-key", input.token)
-                .with_header("accept", "application/json")
-                .with_header("cache-control", "no-cache");
-            if let Some(body) = input.body {
-                if input.path.starts_with("/resources/")
-                    && !input.path.starts_with("/resources/stores/config/")
-                {
-                    request = request
-                        .with_header("content-type", "application/json")
-                        .with_body(body.to_string());
-                } else {
-                    let mut form = url::form_urlencoded::Serializer::new(String::new());
-                    for (key, value) in body.as_object().ok_or("invalid_api_body")? {
-                        if value.is_null() {
-                            continue;
-                        }
-                        form.append_pair(
-                            key,
-                            value
-                                .as_str()
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| value.to_string())
-                                .as_str(),
-                        );
-                    }
-                    request = request
-                        .with_header("content-type", "application/x-www-form-urlencoded")
-                        .with_body(form.finish());
-                }
-            }
+            let request = Self::build_admin_api_request(&input)?;
             stage = "headers";
             let mut response = bounded_send_with_timeout(
                 request,
@@ -1936,18 +2078,67 @@ impl Runtime for FastlyRuntime {
     }
     fn compute_billing(&self, from: u64, to: u64) -> Result<Value, String> {
         let token = self.secret("fastly_token")?.ok_or("missing_api_token")?;
-        let mut services = Vec::new();
-        for (role, key) in [("app", "fla_service_id"), ("worker", "worker_service_id")] {
-            let id = self.required(key)?;
-            let mut service = json!({"role": role, "service_id": id});
-            let body = fetch_platform_metrics(
-                &id,
-                from,
-                to,
+        let (granularity, bucket_seconds) = crate::telemetry::usage::billing_granularity(from, to)?;
+        let app_id = self.required("fla_service_id");
+        let worker_id = self.required("worker_service_id");
+        let front_id = match self.config("front_service_id") {
+            Ok(Some(id)) if !id.is_empty() => Ok(id),
+            Ok(_) => Err(String::from("not_configured")),
+            Err(reason) => Err(reason),
+        };
+        let scorer_target = crate::telemetry::usage::scorer_billing_target(self);
+
+        let mut metric_roles: Vec<(&'static str, String, &[&str])> = Vec::with_capacity(3);
+        let app_idx = app_id.as_ref().ok().map(|id| {
+            let idx = metric_roles.len();
+            metric_roles.push(("app", id.clone(), &crate::telemetry::usage::BILLING_FIELDS));
+            idx
+        });
+        let worker_idx = worker_id.as_ref().ok().map(|id| {
+            let idx = metric_roles.len();
+            metric_roles.push((
+                "worker",
+                id.clone(),
                 &crate::telemetry::usage::BILLING_FIELDS,
-                None,
-                |path, query| {
-                    self.admin_api(crate::admin::ApiRequest {
+            ));
+            idx
+        });
+        let front_idx = front_id.as_ref().ok().map(|id| {
+            let idx = metric_roles.len();
+            metric_roles.push((
+                "front",
+                id.clone(),
+                &crate::telemetry::usage::FRONT_QUERY_FIELDS,
+            ));
+            idx
+        });
+        let metric_targets: Vec<(&str, &[&str])> = metric_roles
+            .iter()
+            .map(|(_, id, fields)| (id.as_str(), *fields))
+            .collect();
+
+        let scorer_verify_paths = match (&scorer_target, &app_id) {
+            (Ok(Some((scorer_id, scorer_token))), Ok(app)) => Some((
+                format!("/service/{}/details", crate::admin::transport::encode(app)),
+                format!(
+                    "/service/{}/details",
+                    crate::admin::transport::encode(scorer_id)
+                ),
+                scorer_token.clone(),
+            )),
+            _ => None,
+        };
+        let mut first_round = true;
+        let mut scorer_verify_res: Option<(Result<Value, String>, Result<Value, String>)> = None;
+        let mut metric_results = crate::telemetry::usage::batch_fetch_platform_entity_metrics(
+            &metric_targets,
+            granularity,
+            from,
+            to,
+            |batch| {
+                let mut requests: Vec<crate::admin::ApiRequest<'_>> = batch
+                    .iter()
+                    .map(|(path, query)| crate::admin::ApiRequest {
                         method: "GET",
                         path,
                         query,
@@ -1955,129 +2146,139 @@ impl Runtime for FastlyRuntime {
                         body: None,
                         timeout: FASTLY_API_TIMEOUT,
                     })
-                },
-            )?;
-            for field in crate::telemetry::usage::BILLING_FIELDS {
-                crate::telemetry::usage::record_billing_field(&mut service, field, &body)?;
-            }
-            services.push(service);
-        }
-        if let Some(front_id) = self.config("front_service_id")?.filter(|s| !s.is_empty()) {
-            let fields = [
-                "bandwidth",
-                "requests",
-                "kv_store_class_a_operations",
-                "kv_store_class_b_operations",
-            ];
-            let body =
-                fetch_platform_metrics(&front_id, from, to, &fields, None, |path, query| {
-                    self.admin_api(crate::admin::ApiRequest {
-                        method: "GET",
-                        path,
-                        query,
-                        token: &token,
-                        body: None,
-                        timeout: FASTLY_API_TIMEOUT,
-                    })
-                })?;
-            let (total, first, last, buckets) =
-                crate::telemetry::usage::billing_stats_field_buckets(&body, "bandwidth")?;
-            let mut service = json!({
-                "role": "front",
-                "service_id": front_id,
-                "bandwidth": total,
-                "bandwidth_buckets": buckets,
-                "covered_from": first,
-                "covered_to": last.map(|start| start + 3600),
-            });
-            for field in crate::telemetry::usage::FRONT_BILLING_FIELDS {
-                if matches!(
-                    field,
-                    "requests" | "kv_store_class_a_operations" | "kv_store_class_b_operations"
-                ) {
-                    let (total, _, _, buckets) =
-                        crate::telemetry::usage::billing_stats_field_buckets(&body, field)?;
-                    let bucket_key = match field {
-                        "requests" => "requests_buckets",
-                        "kv_store_class_a_operations" => "kv_class_a_buckets",
-                        _ => "kv_class_b_buckets",
-                    };
-                    service[field] = total.into();
-                    service[bucket_key] = buckets.into();
-                } else {
-                    service[field] = crate::telemetry::usage::sum_stats_field(&body, field)?
-                        .0
-                        .into();
-                }
-            }
-            services.push(service);
-        }
-        let store = self.required("secret_store_id")?;
-        let secrets = self.reconcile_secret_bundle(&store, &token)?;
-        // The session scorer is its own Compute service; a failed read leaves the rest billable.
-        let mut scorer_unavailable = None;
-        let target = crate::telemetry::usage::scorer_billing_target(self);
-        if let Err(reason) = &target {
-            scorer_unavailable = Some(reason.clone());
-        }
-        if let Ok(Some((scorer_id, scorer_token))) = target {
-            let account = |id: &str, scorer_credential: bool| {
-                let path = format!("/service/{}/details", crate::admin::transport::encode(id));
-                let response = self.admin_api(crate::admin::ApiRequest {
-                    method: "GET",
-                    path: &path,
-                    query: "",
-                    token: if scorer_credential {
-                        &scorer_token
-                    } else {
-                        &token
-                    },
-                    body: None,
-                    timeout: FASTLY_API_TIMEOUT,
-                })?;
-                if !(200..300).contains(&response.status) {
-                    return Err(String::from("scorer_account_unavailable"));
-                }
-                Ok(response.body)
-            };
-            let scorer = crate::telemetry::usage::verify_scorer_account(
-                &self.required("fla_service_id")?,
-                &scorer_id,
-                account,
-            )
-            .and_then(|()| {
-                fetch_platform_metrics(
-                    &scorer_id,
-                    from,
-                    to,
-                    &crate::telemetry::usage::BILLING_FIELDS,
-                    None,
-                    |path, query| {
-                        self.admin_api(crate::admin::ApiRequest {
+                    .collect();
+                let attached_verify = if first_round {
+                    first_round = false;
+                    if let Some((ref app_path, ref scorer_path, ref scorer_token)) =
+                        scorer_verify_paths
+                    {
+                        requests.push(crate::admin::ApiRequest {
                             method: "GET",
-                            path,
-                            query,
-                            token: &scorer_token,
+                            path: app_path,
+                            query: "",
+                            token: &token,
                             body: None,
                             timeout: FASTLY_API_TIMEOUT,
+                        });
+                        requests.push(crate::admin::ApiRequest {
+                            method: "GET",
+                            path: scorer_path,
+                            query: "",
+                            token: scorer_token,
+                            body: None,
+                            timeout: FASTLY_API_TIMEOUT,
+                        });
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let mut responses = self.send_admin_api_many(requests);
+                if attached_verify {
+                    let parse = |res: Result<crate::admin::ApiResponse, String>| {
+                        res.and_then(|resp| {
+                            if (200..300).contains(&resp.status) {
+                                Ok(resp.body)
+                            } else {
+                                Err(String::from("scorer_account_unavailable"))
+                            }
                         })
-                    },
-                )
-            })
-            .and_then(|body| crate::telemetry::usage::scorer_billing_service(&scorer_id, &body));
-            match scorer {
-                Ok(service) => services.push(service),
-                Err(reason) => scorer_unavailable = Some(reason),
-            }
-        }
-        let mut billing = json!({
-            "from": from, "to": to, "by": "hour", "services": services,
-            "secret_store": {"store_id": store, "secrets": secrets},
+                    };
+                    let scorer_resp = responses
+                        .pop()
+                        .unwrap_or_else(|| Err(String::from("scorer_account_unavailable")));
+                    let app_resp = responses
+                        .pop()
+                        .unwrap_or_else(|| Err(String::from("scorer_account_unavailable")));
+                    scorer_verify_res = Some((parse(app_resp), parse(scorer_resp)));
+                }
+                responses
+            },
+        );
+        let mut take_metric =
+            |idx: Option<usize>, id_res: Result<String, String>| match (idx, id_res) {
+                (Some(i), Ok(id)) => (
+                    Some(id),
+                    std::mem::replace(
+                        &mut metric_results[i],
+                        Err(String::from("platform_metrics_missing")),
+                    ),
+                ),
+                (_, Err(reason)) => (None, Err(reason)),
+                (None, Ok(_)) => (None, Err(String::from("platform_metrics_missing"))),
+            };
+        let (app_sid, app_res) = take_metric(app_idx, app_id);
+        let (worker_sid, worker_res) = take_metric(worker_idx, worker_id);
+        let (front_sid, front_res) = take_metric(front_idx, front_id);
+
+        let secrets = self.required("secret_store_id").and_then(|store| {
+            self.reconcile_secret_bundle(&store, &token)
+                .map(|count| (store, count))
         });
-        if let Some(reason) = scorer_unavailable {
-            billing["scorer_unavailable"] = reason.into();
-        }
-        Ok(billing)
+
+        let scorer = match scorer_target {
+            Ok(None) => None,
+            Err(reason) => Some((None, Err(reason))),
+            Ok(Some((scorer_id, scorer_token))) => {
+                let verified = match scorer_verify_res {
+                    Some((app_det, scorer_det)) => {
+                        crate::telemetry::usage::verify_scorer_account_responses(
+                            app_det, scorer_det,
+                        )
+                    }
+                    None => Err(String::from("scorer_account_unavailable")),
+                };
+                let result = verified.and_then(|()| {
+                    fetch_platform_entity_metrics(
+                        &scorer_id,
+                        granularity,
+                        from,
+                        to,
+                        &crate::telemetry::usage::BILLING_FIELDS,
+                        None,
+                        |path, query| {
+                            self.admin_api(crate::admin::ApiRequest {
+                                method: "GET",
+                                path,
+                                query,
+                                token: &scorer_token,
+                                body: None,
+                                timeout: FASTLY_API_TIMEOUT,
+                            })
+                        },
+                    )
+                });
+                Some((Some(scorer_id), result))
+            }
+        };
+
+        Ok(crate::telemetry::usage::assemble_compute_billing(
+            from,
+            to,
+            granularity,
+            bucket_seconds,
+            vec![
+                crate::telemetry::usage::RoleBillingInput {
+                    role: "app",
+                    service_id: app_sid,
+                    result: app_res,
+                },
+                crate::telemetry::usage::RoleBillingInput {
+                    role: "worker",
+                    service_id: worker_sid,
+                    result: worker_res,
+                },
+                crate::telemetry::usage::RoleBillingInput {
+                    role: "front",
+                    service_id: front_sid,
+                    result: front_res,
+                },
+            ],
+            secrets,
+            scorer,
+        ))
     }
     fn logged_traffic(&self, service_id: &str, from: u64, to: u64) -> Result<Value, String> {
         let token = self.secret("fastly_token")?.ok_or("missing_api_token")?;

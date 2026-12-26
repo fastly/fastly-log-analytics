@@ -232,6 +232,8 @@ class CurrentStorageResponse(BaseResponse):
     total_billed_gb_hours: float = 0.0
     storage_billing_complete: bool = False
     storage_billing_provenance: list[str] = Field(default_factory=list)
+    incomplete_rows: int | None = None
+    incomplete_bytes: int | None = None
     live_billed_gb_hours: float = 0.0
     deleted_billed_gb_hours: float = 0.0
     minimum_billed_gb_hours: float = 0.0
@@ -328,6 +330,7 @@ class UsageBandwidthResponse(BaseResponse):
     total_log_bytes: int
     granularity: str
     complete: bool = False
+    reason: str | None = None
     covered_from: int | None = None
     covered_to: int | None = None
 
@@ -350,6 +353,7 @@ class UsageLogActivityResponse(BaseResponse):
     total_api_requests: int | None = None
     total_fastly_log_records: int | None = None
     granularity: str
+    reason: str | None = None
 
 
 class RumBreakdownPoint(BaseModel):

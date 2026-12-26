@@ -45,6 +45,14 @@ export type CloudUsageOperationsResponse = Omit<ApiSchemas["UsageOperationsRespo
   data: CloudUsageOperationsPoint[];
 };
 
+export type CloudUsageBandwidthResponse = ApiSchemas["UsageBandwidthResponse"] & {
+  reason?: string | null;
+};
+
+export type CloudUsageLogActivityResponse = ApiSchemas["UsageLogActivityResponse"] & {
+  reason?: string | null;
+};
+
 export type CloudPrefillResponse = Omit<ApiSchemas["PrefillResponse"], "cloud_measured"> & {
   cloud_measured?: MeasuredEstimate | null;
 };
@@ -80,6 +88,7 @@ export interface BuildCloudUsageEndpointsArgs {
   billing?: ComputeBilling | null;
   cdnBandwidthByHour?: Array<{ t: number; bytes: number }>;
   cdnRequestsByHour?: Array<{ t: number; requests: number }>;
+  cdnStatsReason?: string | null;
   omitIntervals?: boolean;
   prefillEstimate?: MeasuredEstimate | null;
   estimatedBytesPerLine?: number | null;
@@ -121,6 +130,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
     billing = null,
     cdnBandwidthByHour,
     cdnRequestsByHour,
+    cdnStatsReason = null,
     omitIntervals = false,
     prefillEstimate = null,
     estimatedBytesPerLine = null,
@@ -158,7 +168,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
       const deletedBytes = sb?.deletedBytes ?? 0;
       const billedGbHours =
         sb && !sb.summary.complete ? null : (sb?.summary.totalGbHours ?? 0);
-      const billedGbHoursWire = billedGbHours ?? 0;
+      const totalBilledGbHours = sb?.summary.totalGbHours ?? 0;
       const archiveBytes = (sb?.impact.processedRequestBytes ?? 0) + (sb?.impact.processedRumBytes ?? 0);
       const archiveObjects = sb?.impact.processedObjects ?? 0;
       const observedAtMs = sb?.observedAt ?? summary.storage.snapshotAt;
@@ -186,7 +196,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         deleted_bytes_provenance: sb?.deletedBytesProvenance ?? "unknown",
         quarantine_bytes: sb?.quarantineBytes ?? 0,
         total_billed_bytes: liveBytes + deletedBytes,
-        total_billed_gb_hours: billedGbHoursWire,
+        total_billed_gb_hours: totalBilledGbHours,
         storage_billing_complete: sb?.summary.complete ?? false,
         storage_billing_provenance: sb?.summary.provenance ?? [],
         live_billed_gb_hours: sb?.summary.liveGbHours ?? 0,
@@ -227,23 +237,15 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
     },
 
     operations(): CloudUsageOperationsResponse {
-      const coverage = input.telemetryCoverage;
-      const provenance = [
-        derivedFos ? "cron_runs" : "fos_usage",
-        ...(coverage?.api_telemetry === false ? ["api_telemetry_incomplete"] : []),
-        ...(coverage?.cron_runs === false ? ["cron_runs_incomplete"] : []),
-      ];
       const complete =
         input.settings.enabled &&
         !derivedFos &&
-        coverage?.fos_usage === true &&
-        coverage.api_telemetry !== false &&
-        coverage.cron_runs !== false;
+        input.telemetryCoverage?.fos_usage === true;
       return {
         _is_cached: false,
         source: "local",
         complete,
-        provenance,
+        provenance: [derivedFos ? "cron_runs" : "fos_usage"],
         granularity: by,
         note: derivedFos
           ? "Estimated from cron runs because the Object Storage operation ledger is empty."
@@ -268,12 +270,13 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
       };
     },
 
-    bandwidth(): ApiSchemas["UsageBandwidthResponse"] {
+    bandwidth(): CloudUsageBandwidthResponse {
       const data = hasCdnStats ? points.map((p) => ({
         time: new Date(p.t).toISOString(),
         bandwidth_bytes: p.bytesOut,
         requests: p.requests,
       })) : [];
+      const reason = hasCdnStats ? null : (cdnStatsReason ?? "platform_metrics_unavailable");
       return {
         _is_cached: false,
         total_bytes: data.reduce((sum, p) => sum + p.bandwidth_bytes, 0),
@@ -283,11 +286,12 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         complete: hasCdnStats,
         covered_from: hasCdnStats ? Math.floor(fromMs / 1000) : null,
         covered_to: hasCdnStats ? Math.floor(toMs / 1000) : null,
+        ...(reason ? { reason } : {}),
         data,
       };
     },
 
-    logActivity(): ApiSchemas["UsageLogActivityResponse"] {
+    logActivity(): CloudUsageLogActivityResponse {
       const data = points.map((p) => ({
         time: new Date(p.t).toISOString(),
         row_count: p.logLines,
@@ -297,6 +301,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
       }));
       const totalRows = data.reduce((sum, p) => sum + p.row_count, 0);
       const totalBytes = data.reduce((sum, p) => sum + p.bytes, 0);
+      const reason = !hasCdnRequests && cdnStatsReason ? cdnStatsReason : null;
       return {
         _is_cached: false,
         data,
@@ -304,6 +309,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         total_bytes: totalBytes,
         total_api_requests: hasCdnRequests ? points.reduce((sum, p) => sum + p.requests, 0) : null,
         total_fastly_log_records: null,
+        ...(reason ? { reason } : {}),
         granularity: by,
       };
     },

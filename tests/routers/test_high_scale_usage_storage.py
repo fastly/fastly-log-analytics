@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from backend import config as svcconfig
 from backend.high_scale import postgres_control
 from backend.repositories.utils.response_cache import ResponseMemo, invalidate_service_cache
@@ -394,3 +396,80 @@ def test_storage_billing_summaries_multi_batches_source_and_archive_queries():
     assert out[windows[0]] == (11.5, 1.5, 2.25, True, ["high-scale:archive_manifests", "high-scale:source_objects"])
     assert out[windows[1]][3] is False
     assert out[windows[2]] == (33.5, 3.5, 4.25, True, ["high-scale:archive_manifests", "high-scale:source_objects"])
+
+
+@pytest.mark.no_postgres
+def test_storage_billing_summary_and_current_storage_expose_incomplete_rows_and_bytes(monkeypatch):
+    from backend.high_scale.postgres_control import PostgresControlPlane
+
+    now = datetime(2026, 12, 25, 12, 0, 0, tzinfo=UTC)
+    start = now - timedelta(hours=24)
+    executed_sql: list[tuple[str, tuple]] = []
+
+    class _Conn:
+        @contextmanager
+        def transaction(self):
+            yield self
+
+        def execute(self, sql: str, params=None):
+            executed_sql.append((sql, tuple(params or ())))
+            res = MagicMock()
+            if "high_scale_source_objects" in sql:
+                res.fetchone.return_value = (1.0, 2.0, 3.0, 138, None, 71373)
+                res.fetchall.return_value = [(0, 1.0, 2.0, 3.0, 138, None, 71373)]
+            else:
+                res.fetchone.return_value = (0.5, 0.25, 0.1, 2, 1024)
+                res.fetchall.return_value = [(0, 0.5, 0.25, 0.1, 2, 1024)]
+            return res
+
+    class _Pool:
+        @contextmanager
+        def connection(self, timeout=None):
+            yield _Conn()
+
+    cp = PostgresControlPlane(pool=_Pool())
+    summary = cp.storage_billing_summary("svc-inc", start, now)
+    assert summary == (1.5, 2.25, 3.1, False, ["high-scale:archive_manifests", "high-scale:source_objects"])
+    assert summary.incomplete_rows == 140
+    assert summary.incomplete_bytes == 72397
+
+    multi = cp.storage_billing_summaries_multi("svc-inc", [(start, now)])
+    assert multi[(start, now)][3] is False
+    assert multi[(start, now)].incomplete_rows == 140
+    assert multi[(start, now)].incomplete_bytes == 72397
+
+    select_queries = [(s, p) for s, p in executed_sql if "SELECT " in s]
+    assert len(select_queries) == 4
+    for sql, params in select_queries:
+        assert sql.count("%s") == len(params)
+    assert any("incomplete_bytes" in s and "source_missing" in s for s, _ in select_queries)
+    assert any("unknown_bytes" in s and "source_missing" in s for s, _ in select_queries)
+
+    invalidate_service_cache("svc-inc")
+    usage._STORAGE_INSPECTION_CACHE.clear()
+
+    class _FakePG:
+        def source_storage_window(self, sid, s, e):
+            return {"files": 1, "bytes": 100, "rum_bytes": 0}
+
+        def archive_storage_summary(self, sid):
+            return {"live_bytes": 0, "live_objects": 0, "expired_30d_bytes": 0, "live_rum_bytes": 0}
+
+        def storage_billing_summary(self, sid, s, e, *, minimum_days=30):
+            return summary
+
+    monkeypatch.setattr(usage, "get_high_scale_service_registry", lambda: _hs_reg({"svc-inc"}))
+    monkeypatch.setattr(postgres_control, "PostgresControlPlane", _FakePG)
+    monkeypatch.setattr(svcconfig, "load_config", lambda _n: {})
+    monkeypatch.setattr(svcconfig, "get_status", lambda _n: {"storage_bytes": 0, "storage_files": 0})
+    monkeypatch.setattr("backend.core.metadata.ingest_log.get_quarantine_storage_total", lambda _n: 0)
+
+    resp = usage.usage_current_storage(
+        start=start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        end=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        source={"name": "svc-inc", "service_id": "svc-inc", "bucket": "b", "prefix": ""},
+    )
+    assert resp.storage_billing_complete is False
+    assert resp.incomplete_rows == 140
+    assert resp.incomplete_bytes == 72397
+    invalidate_service_cache("svc-inc")

@@ -295,7 +295,11 @@ export function UsagePageContent({
   })
 
   // Stat cards need rates immediately, even when the estimator is offscreen.
-  const { data: prefillRates } = useQuery({
+  const {
+    data: prefillRates,
+    isError: prefillRatesFailed,
+    error: errorPrefillRates,
+  } = useQuery({
     queryKey: queryKeys.usage.prefillRates(activeServiceId),
     queryFn: async ({ signal }) => {
       return unwrapClient(client.GET('/api/usage/prefill/rates', { signal, headers: serviceHeaders }))
@@ -341,11 +345,14 @@ export function UsagePageContent({
   }
   type PrefillRatesWire = components['schemas']['PrefillRatesResponse'] & {
     compute_request_rate_per_million?: number | null
+    reason?: string | null
+    unavailable_reason?: string | null
   }
 
   const prefill = prefillFull ?? prefillRates
   const prefillFullWire = prefillFull as PrefillWire | undefined
   const prefillRatesWire = prefillRates as PrefillRatesWire | undefined
+  const prefillRatesReason = prefillRatesWire?.reason ?? prefillRatesWire?.unavailable_reason ?? null
   const cloudPrefill: Partial<MeasuredEstimate> | undefined = prefillFullWire?.cloud_measured ?? (
     prefillFullWire?.inputs
       ? {
@@ -435,6 +442,21 @@ export function UsagePageContent({
 
   return (
     <>
+      {prefillRatesFailed ? (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          {`Configured billing rates unavailable — using default list rates${errorPrefillRates instanceof Error && errorPrefillRates.message ? ` (${errorPrefillRates.message})` : ''}.`}
+        </div>
+      ) : prefillRatesReason ? (
+        <div
+          role="status"
+          className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-500"
+        >
+          {`Billing rates incomplete (${prefillRatesReason}) — using default list rates where missing.`}
+        </div>
+      ) : null}
       <UsageStatCards
         storage={storageWithMeta}
         loadingStorage={loadingStorage}

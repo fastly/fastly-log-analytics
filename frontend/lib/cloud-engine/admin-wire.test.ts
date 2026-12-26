@@ -585,6 +585,45 @@ describe("Cloud administrative wire parity", () => {
     }));
   });
 
+  it("counts CDN misses in CDN egress without breaking FOS Class B counts or double-counting cost", async () => {
+    const timestamp = Date.parse("2026-01-01T00:00:00Z");
+    const rows = [
+      { timestamp, event_id: "h1", op: "GET", op_class: "CDN_HIT", op_count: 4, dataset: "pq_request",
+        caller: "browser", cdn_cache: "HIT", bytes_in: 0, bytes_out: 400, est_cost_usd: 0 },
+      { timestamp: timestamp + 1, event_id: "m1", op: "GET", op_class: "B", op_count: 3, dataset: "pq_request",
+        caller: "api:file", cdn_cache: "MISS", bytes_in: 0, bytes_out: 300, est_cost_usd: 0.0003 },
+      { timestamp: timestamp + 2, event_id: "d1", op: "GET", op_class: "B", op_count: 2, dataset: "raw_request",
+        caller: "cron:ingest", cdn_cache: "DIRECT", bytes_in: 0, bytes_out: 200, est_cost_usd: 0.0002 },
+    ];
+    vi.mocked(queryOpsLogs).mockResolvedValue({
+      kind: "fos_usage", from: "2026-01-01T00:00:00Z", to: "2026-01-02T00:00:00Z",
+      rows, oldestLiveMs: null, status: null,
+      stats: { listed: 1, read: 1, cached: 0, cdnHits: 0, skippedCovered: 0, ignoredCompact: 0, evicted: 0, liveRows: 0 },
+    });
+    const params = "?start=2026-01-01T00:00:00Z&end=2026-01-02T00:00:00Z";
+    const all = await (await cloudAdminWire(request(`/api/admin/usage-log${params}`)))!.json();
+    expect(all.aggregate).toMatchObject({
+      total_class_a: 0,
+      total_class_b: 5,
+      total_cdn_downloads: 7,
+      total_cdn_bytes: 700,
+      total_fos_bytes: 500,
+      estimated_cost_class_b: 0.0005,
+      estimated_cost_cdn: 0,
+      estimated_cost_total: 0.0005,
+      class_b_breakdown: { GET: 5 },
+    });
+
+    const cdnOnly = await (await cloudAdminWire(request(`/api/admin/usage-log${params}&usage_type=CDN`)))!.json();
+    expect(cdnOnly.total).toBe(2);
+    expect(cdnOnly.aggregate).toMatchObject({
+      total_class_b: 3,
+      total_cdn_downloads: 7,
+      total_cdn_bytes: 700,
+      estimated_cost_total: 0.0003,
+    });
+  });
+
   it("returns usage rows when cursor_unavailable is the only live truncation reason", async () => {
     const timestamp = Date.parse("2026-01-01T00:00:00Z");
     vi.mocked(queryOpsLogs).mockResolvedValueOnce({

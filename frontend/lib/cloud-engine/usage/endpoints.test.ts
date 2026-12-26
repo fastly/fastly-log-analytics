@@ -311,6 +311,56 @@ describe("buildCloudUsageEndpoints", () => {
     ).toBe(0);
   });
 
+  it("preserves total_billed_gb_hours as live + deleted + minimum when storage billing is incomplete", () => {
+    const summary = summarizeUsage(fixtureUsageInput);
+    const storageSummary = {
+      liveGbHours: 2,
+      deletedGbHours: 1.5,
+      minimumBilledGbHours: 3,
+      totalGbHours: 6.5,
+      complete: false,
+      provenance: ["cloud:fos_usage"],
+    };
+    const storage = buildCloudUsageEndpoints({
+      fromMs,
+      toMs,
+      by: "day",
+      input: fixtureUsageInput,
+      summary,
+      storageBilling: {
+        intervals: [],
+        summary: storageSummary,
+        observedAt: toMs,
+        deletedBytes: 0,
+        deletedBytesComplete: false,
+        deletedBytesProvenance: "fos_usage_incomplete",
+        impact: storageImpactBreakdown({ live: [], ingestDeleted: [], fosRows: [], window: { from: fromMs, to: toMs } }),
+      },
+    }).currentStorage();
+    expect(storage).toMatchObject({
+      storage_billing_complete: false,
+      live_billed_gb_hours: 2,
+      deleted_billed_gb_hours: 1.5,
+      minimum_billed_gb_hours: 3,
+      total_billed_gb_hours: 6.5,
+    });
+    expect(storage.seven_line_table?.find((line) => line.id === "storage")?.usd).toBeNull();
+  });
+
+  it("does not gate operations completeness on api_telemetry or cron_runs coverage", () => {
+    const input = {
+      ...fixtureUsageInput,
+      settings: { ...fixtureUsageInput.settings, enabled: true },
+      telemetryCoverage: { fos_usage: true, api_telemetry: false, cron_runs: false },
+    };
+    const ops = buildCloudUsageEndpoints({
+      fromMs, toMs, by: "day", input, summary: summarizeUsage(input),
+    }).operations();
+    expect(ops.complete).toBe(true);
+    expect(ops.provenance).toEqual(["fos_usage"]);
+    expect(ops.fos_fields_found).toEqual(["fos_usage.class_a", "fos_usage.class_b"]);
+  });
+
   it("reports missing CDN stats as unavailable rather than local bandwidth", () => {
     const summary = summarizeUsage(fixtureUsageInput);
     const bandwidth = buildCloudUsageEndpoints({
@@ -328,6 +378,28 @@ describe("buildCloudUsageEndpoints", () => {
       complete: false,
       covered_from: null,
       covered_to: null,
+      reason: "platform_metrics_unavailable",
+    });
+  });
+
+  it("forwards explicit CDN stats unavailable reason on bandwidth and logActivity", () => {
+    const summary = summarizeUsage(fixtureUsageInput);
+    const endpoints = buildCloudUsageEndpoints({
+      fromMs,
+      toMs,
+      by: "day",
+      input: fixtureUsageInput,
+      summary,
+      cdnStatsReason: "platform_metrics_empty",
+    });
+
+    expect(endpoints.bandwidth()).toMatchObject({
+      complete: false,
+      reason: "platform_metrics_empty",
+    });
+    expect(endpoints.logActivity()).toMatchObject({
+      total_api_requests: null,
+      reason: "platform_metrics_empty",
     });
   });
 });

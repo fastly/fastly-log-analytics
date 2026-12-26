@@ -11,7 +11,7 @@ import {
 import {
   computeUsage,
   currentBillingCacheEpoch,
-  usageComputeBilling,
+  usageComputeBillingWithStatus,
 } from "./usage/computeUsage";
 import { fetchEstimatePrefill } from "./usage/estimatePrefill";
 import * as usageEndpoints from "./usage/endpoints";
@@ -79,13 +79,69 @@ type CachedUsageEndpoints = {
   summary: unknown;
   storageBilling: unknown;
   billing: unknown;
+  cdnStatsReason: string | null;
   endpoints: ReturnType<typeof usageEndpoints.buildCloudUsageEndpoints>;
 };
 const USAGE_ENDPOINTS_CACHE_MAX = 8;
 const usageEndpointsCache = new Map<string, CachedUsageEndpoints>();
 
+type InFlightStorageBilling = {
+  controller: AbortController;
+  users: number;
+  settled: boolean;
+  promise: Promise<CloudStorageBillingResult>;
+};
+const inFlightStorageBilling = new Map<string, InFlightStorageBilling>();
+
+function joinInFlightStorageBilling(
+  key: string,
+  entry: InFlightStorageBilling,
+  signal: AbortSignal,
+): Promise<CloudStorageBillingResult> {
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason ?? new DOMException("Aborted", "AbortError"),
+    );
+  }
+  entry.users += 1;
+  let left = false;
+  const leave = () => {
+    if (left) return;
+    left = true;
+    entry.users -= 1;
+    if (entry.users === 0 && !entry.settled) {
+      if (inFlightStorageBilling.get(key) === entry) {
+        inFlightStorageBilling.delete(key);
+      }
+      entry.controller.abort(
+        signal.reason ?? new DOMException("Aborted", "AbortError"),
+      );
+    }
+  };
+  return new Promise<CloudStorageBillingResult>((resolve, reject) => {
+    const onAbort = () => {
+      leave();
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    entry.promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        leave();
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        leave();
+        reject(err);
+      },
+    );
+  });
+}
+
 export function resetUsageEndpointsCache(): void {
   usageEndpointsCache.clear();
+  inFlightStorageBilling.clear();
 }
 
 type CloudStorageBillingResult = {
@@ -515,26 +571,64 @@ export async function dispatchCloudUsageRequest(
     );
   }
 
-  // Shares the Compute and front CDN stats read; resolves to null on failure.
-  const costBilling = usageComputeBilling({ from: fromMs, to: toMs }, request.signal, usageServiceId || undefined);
+  // Shares the Compute and front CDN stats read; carries structured reason when unavailable.
+  const costBilling = usageComputeBillingWithStatus(
+    { from: fromMs, to: toMs },
+    request.signal,
+    undefined,
+    usageServiceId || undefined,
+  );
   const summaryRef: { current?: ReturnType<typeof fetchUsageSummary> } = {};
   const omitIntervals =
     searchParams.get("include_intervals") === "0" ||
     searchParams.get("include_intervals") === "false";
   // Start the extended lifecycle reads before fetchUsageSummary so their settings.then()
   // registers the wider fos_usage read first and fetchUsageSummary slices from it.
-  const storageBillingRead =
-    pathname === "/api/usage/current-storage"
-      ? storageBillingIntervals(
-          now,
-          fromMs,
-          toMs,
-          () => summaryRef.current!,
-          request.signal,
-          checkUsageEpoch,
-          omitIntervals,
-        )
-      : null;
+  let storageBillingRead: Promise<CloudStorageBillingResult> | null = null;
+  if (pathname === "/api/usage/current-storage") {
+    const storageIdentity = currentOpsIdentity();
+    const storageBillingKey = JSON.stringify([
+      storageIdentity.user,
+      storageIdentity.role,
+      usageServiceId,
+      entryMetaEpoch,
+      startOpsEpoch,
+      fromMs,
+      toMs,
+      omitIntervals,
+    ]);
+    let entry = inFlightStorageBilling.get(storageBillingKey);
+    if (!entry || entry.settled || entry.controller.signal.aborted) {
+      const controller = new AbortController();
+      const created: InFlightStorageBilling = {
+        controller,
+        users: 0,
+        settled: false,
+        promise: undefined as unknown as Promise<CloudStorageBillingResult>,
+      };
+      created.promise = storageBillingIntervals(
+        now,
+        fromMs,
+        toMs,
+        () => summaryRef.current!,
+        controller.signal,
+        () => assertOpsEpoch(startOpsEpoch, controller.signal),
+        omitIntervals,
+      ).finally(() => {
+        created.settled = true;
+        if (inFlightStorageBilling.get(storageBillingKey) === created) {
+          inFlightStorageBilling.delete(storageBillingKey);
+        }
+      });
+      inFlightStorageBilling.set(storageBillingKey, created);
+      entry = created;
+    }
+    storageBillingRead = joinInFlightStorageBilling(
+      storageBillingKey,
+      entry,
+      request.signal,
+    );
+  }
   storageBillingRead?.catch(() => {});
   const summaryRead = fetchUsageSummary({
     from: fromMs,
@@ -553,8 +647,10 @@ export async function dispatchCloudUsageRequest(
       : toMs - fromMs <= 2 * 86_400_000
         ? "hour"
         : "day";
-  const resolvedBilling = await costBilling;
+  const billingRes = await costBilling;
   checkUsageEpoch();
+  const resolvedBilling = billingRes.billing;
+  const cdnStatsReason = billingRes.reason;
   const resolvedStorageBilling = storageBillingRead ? await storageBillingRead : null;
   checkUsageEpoch();
   const endpointsCacheKey = JSON.stringify([
@@ -575,7 +671,8 @@ export async function dispatchCloudUsageRequest(
     cachedEndpoints.input === input &&
     cachedEndpoints.summary === summary &&
     cachedEndpoints.storageBilling === resolvedStorageBilling &&
-    cachedEndpoints.billing === resolvedBilling
+    cachedEndpoints.billing === resolvedBilling &&
+    cachedEndpoints.cdnStatsReason === cdnStatsReason
   ) {
     usageEndpointsCache.delete(endpointsCacheKey);
     usageEndpointsCache.set(endpointsCacheKey, cachedEndpoints);
@@ -591,6 +688,7 @@ export async function dispatchCloudUsageRequest(
       billing: resolvedBilling,
       cdnBandwidthByHour: resolvedBilling?.cdnBandwidthByHour,
       cdnRequestsByHour: resolvedBilling?.cdnRequestsByHour,
+      cdnStatsReason,
       omitIntervals,
     });
     if (usageEndpointsCache.has(endpointsCacheKey)) {
@@ -601,6 +699,7 @@ export async function dispatchCloudUsageRequest(
       summary,
       storageBilling: resolvedStorageBilling,
       billing: resolvedBilling,
+      cdnStatsReason,
       endpoints,
     });
     while (usageEndpointsCache.size > USAGE_ENDPOINTS_CACHE_MAX) {

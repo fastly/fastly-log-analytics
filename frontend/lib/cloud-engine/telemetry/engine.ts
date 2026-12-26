@@ -36,7 +36,7 @@ import {
 import {
   INGEST_DAY_FOLD_PREFIX,
   OpsRangeUnsupportedError,
-  clearOpsDecodedCache,
+  clearOpsDecodedCache as clearOpsDecodedCacheBase,
   deleteDecodedParquet,
   getCachedIngestFold,
   loadDecodedParquet,
@@ -64,7 +64,12 @@ import {
   type IngestLifecycleResult,
 } from "./ingest-lifecycle";
 
-export { OpsRangeUnsupportedError, clearOpsDecodedCache };
+export { OpsRangeUnsupportedError };
+
+export function clearOpsDecodedCache(): void {
+  clearSettledLiveReads();
+  clearOpsDecodedCacheBase();
+}
 
 export { fnv1a32 };
 export type {
@@ -379,13 +384,86 @@ async function readLiveUncoalesced(
 type InFlightLiveRead = {
   scopeKey: string;
   fromMs: number;
+  gen: number;
   controller: AbortController;
   users: number;
   settled: boolean;
   promise: Promise<LiveReadResult>;
 };
 
+type SettledLiveRead = {
+  scopeKey: string;
+  fromMs: number;
+  at: number;
+  result: LiveReadResult;
+};
+
+const LIVE_READ_TTL_MS = 15_000;
+const MAX_SETTLED_LIVE_READS = 32;
 const inFlightLiveReads = new Set<InFlightLiveRead>();
+const settledLiveReads = new Map<string, SettledLiveRead>();
+let liveCacheGeneration = 0;
+
+function clearSettledLiveReads(): void {
+  liveCacheGeneration += 1;
+  settledLiveReads.clear();
+}
+
+function findSettledLiveRead(
+  scopeKey: string,
+  fromMs: number,
+): SettledLiveRead | null {
+  const now = Date.now();
+  let bestKey: string | null = null;
+  let best: SettledLiveRead | null = null;
+  for (const [key, entry] of settledLiveReads) {
+    if (now - entry.at >= LIVE_READ_TTL_MS) {
+      settledLiveReads.delete(key);
+      continue;
+    }
+    if (entry.scopeKey !== scopeKey || entry.fromMs > fromMs) continue;
+    if (!best || entry.fromMs > best.fromMs) {
+      bestKey = key;
+      best = entry;
+    }
+  }
+  if (best && bestKey !== null) {
+    settledLiveReads.delete(bestKey);
+    settledLiveReads.set(bestKey, best);
+  }
+  return best;
+}
+
+function storeSettledLiveRead(
+  scopeKey: string,
+  fromMs: number,
+  result: LiveReadResult,
+): void {
+  const key = `${scopeKey}\0${fromMs}`;
+  settledLiveReads.delete(key);
+  while (settledLiveReads.size >= MAX_SETTLED_LIVE_READS) {
+    const oldest = settledLiveReads.keys().next().value;
+    if (oldest === undefined) break;
+    settledLiveReads.delete(oldest);
+  }
+  settledLiveReads.set(key, { scopeKey, fromMs, at: Date.now(), result });
+}
+
+function sliceLiveResult(
+  result: LiveReadResult,
+  sourceFromMs: number,
+  fromMs: number,
+): LiveReadResult {
+  if (sourceFromMs === fromMs) return result;
+  return {
+    rows: result.rows.filter(
+      (row) => (parseTimestampMs(row.timestamp) ?? 0) >= fromMs,
+    ),
+    status: result.status,
+    truncated: false,
+    truncationReasons: [],
+  };
+}
 
 function joinInFlightLiveRead(
   entry: InFlightLiveRead,
@@ -439,8 +517,17 @@ async function readLive(
   if (!source.cacheScope || !Number.isFinite(fromMs)) {
     return readLiveUncoalesced(source, kind, fromMs, signal);
   }
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason ?? new DOMException("Aborted", "AbortError"),
+    );
+  }
   const scopeKey = `${source.cacheScope}\0${kind}`;
-  // A narrower caller can reuse an in-flight wider-or-equal read when it is
+  const settled = findSettledLiveRead(scopeKey, fromMs);
+  if (settled) {
+    return sliceLiveResult(settled.result, settled.fromMs, fromMs);
+  }
+  // A narrower caller can reuse an in-flight or settled wider-or-equal read when it is
   // complete (not truncated); a wider caller can never reuse a narrower read
   // because the server drops rows older than `since`.
   let best: InFlightLiveRead | null = null;
@@ -459,27 +546,16 @@ async function readLive(
     const result = await joinInFlightLiveRead(best, signal);
     if (best.fromMs === fromMs) return result;
     if (!result.truncated) {
-      return {
-        rows: result.rows.filter(
-          (row) => (parseTimestampMs(row.timestamp) ?? 0) >= fromMs,
-        ),
-        status: result.status,
-        truncated: false,
-        truncationReasons: [],
-      };
+      return sliceLiveResult(result, best.fromMs, fromMs);
     }
     signal?.throwIfAborted();
     return readLiveUncoalesced(source, kind, fromMs, signal);
-  }
-  if (signal?.aborted) {
-    return Promise.reject(
-      signal.reason ?? new DOMException("Aborted", "AbortError"),
-    );
   }
   const controller = new AbortController();
   const created: InFlightLiveRead = {
     scopeKey,
     fromMs,
+    gen: liveCacheGeneration,
     controller,
     users: 0,
     settled: false,
@@ -490,10 +566,21 @@ async function readLive(
     kind,
     fromMs,
     controller.signal,
-  ).finally(() => {
-    created.settled = true;
-    inFlightLiveReads.delete(created);
-  });
+  )
+    .then((result) => {
+      if (
+        !result.truncated &&
+        !controller.signal.aborted &&
+        created.gen === liveCacheGeneration
+      ) {
+        storeSettledLiveRead(scopeKey, fromMs, result);
+      }
+      return result;
+    })
+    .finally(() => {
+      created.settled = true;
+      inFlightLiveReads.delete(created);
+    });
   inFlightLiveReads.add(created);
   return joinInFlightLiveRead(created, signal);
 }

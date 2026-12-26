@@ -10,16 +10,146 @@ use std::{
 /// Listed sizes kept per generation, so the last 10,000 survive: one Delete Data round lists ten
 /// 1,000-key pages before deleting them.
 const MAX_SIZES: usize = 10_000;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(test, target_arch = "wasm32"))]
 const MAX_PLATFORM_METRICS_PAGES: u32 = 4;
 
-#[cfg(target_arch = "wasm32")]
+pub(crate) const BILLING_HOURLY_MAX_SPAN_S: u64 = 31 * 86_400;
+pub(crate) const BILLING_DAILY_MAX_SPAN_S: u64 = 366 * 86_400;
+
+pub(crate) fn billing_granularity(from: u64, to: u64) -> Result<(&'static str, u64), &'static str> {
+    if from >= to || to - from > BILLING_DAILY_MAX_SPAN_S {
+        return Err("invalid_range");
+    }
+    if to - from > BILLING_HOURLY_MAX_SPAN_S {
+        Ok(("daily", 86_400))
+    } else {
+        Ok(("hourly", 3_600))
+    }
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
 fn platform_metrics_time(timestamp: u64) -> Result<String, String> {
     let timestamp = i64::try_from(timestamp).map_err(|_| "platform_metrics_time_invalid")?;
     time::OffsetDateTime::from_unix_timestamp(timestamp)
         .map_err(|_| "platform_metrics_time_invalid")?
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|_| "platform_metrics_time_invalid".into())
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+struct PlatformMetricsRequest {
+    path: String,
+    base_query: String,
+    bucket_seconds: u64,
+    first_bucket: u64,
+    last_bucket: u64,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+fn platform_metrics_request(
+    entity_id: Option<&str>,
+    granularity: &str,
+    from: u64,
+    to: u64,
+    metrics: &[&str],
+    group_by: Option<&str>,
+) -> Result<PlatformMetricsRequest, String> {
+    if metrics.is_empty() {
+        return Err("platform_metrics_fields_empty".into());
+    }
+    if from >= to {
+        return Err("platform_metrics_range_invalid".into());
+    }
+    let bucket_seconds = match granularity {
+        "hourly" => 3_600,
+        "daily" => 86_400,
+        _ => return Err("platform_metrics_granularity_invalid".into()),
+    };
+    if group_by.is_some_and(|group_by| !matches!(group_by, "region" | "datacenter")) {
+        return Err("platform_metrics_group_invalid".into());
+    }
+    let path = entity_id.map_or_else(
+        || format!("/metrics/v2/platform/aggregate/{granularity}"),
+        |entity_id| {
+            format!(
+                "/metrics/v2/platform/entities/{}/{granularity}",
+                crate::admin::transport::encode(entity_id)
+            )
+        },
+    );
+    let mut base_query = format!(
+        "from={}&to={}&metric={}",
+        platform_metrics_time(from)?,
+        platform_metrics_time(to)?,
+        metrics.join(",")
+    );
+    if let Some(group_by) = group_by {
+        base_query.push_str("&group_by=");
+        base_query.push_str(group_by);
+    }
+    base_query.push_str("&limit=10000");
+    let first_bucket = from - from % bucket_seconds;
+    let last_bucket = (to - 1) - (to - 1) % bucket_seconds;
+    Ok(PlatformMetricsRequest {
+        path,
+        base_query,
+        bucket_seconds,
+        first_bucket,
+        last_bucket,
+    })
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+fn parse_platform_metrics_page(
+    response: crate::admin::ApiResponse,
+    req: &PlatformMetricsRequest,
+    group_by: Option<&str>,
+    cursors: &mut BTreeSet<String>,
+    row_keys: &mut BTreeSet<(u64, Option<String>)>,
+    rows: &mut Vec<Value>,
+) -> Result<Option<String>, String> {
+    if response.status != 200 {
+        return Err(format!("platform_metrics_status_{}", response.status));
+    }
+    let page = response.body["data"]
+        .as_array()
+        .ok_or("platform_metrics_shape")?;
+    for row in page {
+        let timestamp = row["timestamp"]
+            .as_str()
+            .ok_or("platform_metrics_timestamp_invalid")?;
+        let parsed =
+            time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| "platform_metrics_timestamp_invalid")?;
+        let start = u64::try_from(parsed.unix_timestamp())
+            .map_err(|_| "platform_metrics_timestamp_invalid")?;
+        if start % req.bucket_seconds != 0 || start < req.first_bucket || start > req.last_bucket {
+            return Err("platform_metrics_timestamp_out_of_window".into());
+        }
+        let group = match group_by {
+            Some(group_by) => Some(
+                row.get(group_by)
+                    .and_then(Value::as_str)
+                    .filter(|group| !group.trim().is_empty())
+                    .ok_or("platform_metrics_group_missing")?
+                    .to_owned(),
+            ),
+            None => None,
+        };
+        if !row_keys.insert((start, group)) {
+            return Err("platform_metrics_duplicate_timestamp".into());
+        }
+        rows.push(row.clone());
+    }
+    match response.body.get("next_cursor") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(next)) if !next.is_empty() && cursors.insert(next.clone()) => {
+            Ok(Some(next.clone()))
+        }
+        Some(Value::String(_)) => Err("platform_metrics_pagination_loop".into()),
+        Some(_) => Err("platform_metrics_pagination_invalid".into()),
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -65,104 +195,33 @@ fn fetch_platform_metrics_inner(
     group_by: Option<&str>,
     mut fetch: impl FnMut(&str, &str) -> Result<crate::admin::ApiResponse, String>,
 ) -> Result<Value, String> {
-    if metrics.is_empty() {
-        return Err("platform_metrics_fields_empty".into());
-    }
-    if from >= to {
-        return Err("platform_metrics_range_invalid".into());
-    }
-    let bucket_seconds = match granularity {
-        "hourly" => 3_600,
-        "daily" => 86_400,
-        _ => return Err("platform_metrics_granularity_invalid".into()),
-    };
-    if group_by.is_some_and(|group_by| !matches!(group_by, "region" | "datacenter")) {
-        return Err("platform_metrics_group_invalid".into());
-    }
-    let path = entity_id.map_or_else(
-        || format!("/metrics/v2/platform/aggregate/{granularity}"),
-        |entity_id| {
-            format!(
-                "/metrics/v2/platform/entities/{}/{granularity}",
-                crate::admin::transport::encode(entity_id)
-            )
-        },
-    );
-    let mut base_query = format!(
-        "from={}&to={}&metric={}",
-        platform_metrics_time(from)?,
-        platform_metrics_time(to)?,
-        metrics.join(",")
-    );
-    if let Some(group_by) = group_by {
-        base_query.push_str("&group_by=");
-        base_query.push_str(group_by);
-    }
-    base_query.push_str("&limit=10000");
+    let req = platform_metrics_request(entity_id, granularity, from, to, metrics, group_by)?;
     let mut cursor = None::<String>;
     let mut cursors = BTreeSet::new();
     let mut row_keys = BTreeSet::new();
     let mut rows = Vec::new();
-    let first_bucket = from - from % bucket_seconds;
-    let last_bucket = (to - 1) - (to - 1) % bucket_seconds;
     let mut pages = 0;
     loop {
         let query = cursor.as_ref().map_or_else(
-            || base_query.clone(),
+            || req.base_query.clone(),
             |next| {
                 format!(
-                    "{base_query}&cursor={}",
+                    "{}&cursor={}",
+                    req.base_query,
                     crate::admin::transport::encode(next)
                 )
             },
         );
-        let response = fetch(&path, &query)?;
+        let response = fetch(&req.path, &query)?;
         pages += 1;
-        if response.status != 200 {
-            return Err(format!("platform_metrics_status_{}", response.status));
-        }
-        let page = response.body["data"]
-            .as_array()
-            .ok_or("platform_metrics_shape")?;
-        for row in page {
-            let timestamp = row["timestamp"]
-                .as_str()
-                .ok_or("platform_metrics_timestamp_invalid")?;
-            let parsed = time::OffsetDateTime::parse(
-                timestamp,
-                &time::format_description::well_known::Rfc3339,
-            )
-            .map_err(|_| "platform_metrics_timestamp_invalid")?;
-            let start = u64::try_from(parsed.unix_timestamp())
-                .map_err(|_| "platform_metrics_timestamp_invalid")?;
-            if start % bucket_seconds != 0 || start < first_bucket || start > last_bucket {
-                return Err("platform_metrics_timestamp_out_of_window".into());
-            }
-            let group = match group_by {
-                Some(group_by) => Some(
-                    row.get(group_by)
-                        .and_then(Value::as_str)
-                        .filter(|group| !group.trim().is_empty())
-                        .ok_or("platform_metrics_group_missing")?
-                        .to_owned(),
-                ),
-                None => None,
-            };
-            if !row_keys.insert((start, group)) {
-                return Err("platform_metrics_duplicate_timestamp".into());
-            }
-            rows.push(row.clone());
-        }
-        cursor = match response.body.get("next_cursor") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(next)) if !next.is_empty() && cursors.insert(next.clone()) => {
-                Some(next.clone())
-            }
-            Some(Value::String(_)) => {
-                return Err("platform_metrics_pagination_loop".into());
-            }
-            Some(_) => return Err("platform_metrics_pagination_invalid".into()),
-        };
+        cursor = parse_platform_metrics_page(
+            response,
+            &req,
+            group_by,
+            &mut cursors,
+            &mut row_keys,
+            &mut rows,
+        )?;
         if cursor.is_none() {
             break;
         }
@@ -171,6 +230,109 @@ fn fetch_platform_metrics_inner(
         }
     }
     Ok(json!({"data": rows}))
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn batch_fetch_platform_entity_metrics(
+    targets: &[(&str, &[&str])],
+    granularity: &str,
+    from: u64,
+    to: u64,
+    mut fetch_batch: impl FnMut(&[(String, String)]) -> Vec<Result<crate::admin::ApiResponse, String>>,
+) -> Vec<Result<Value, String>> {
+    struct State {
+        req: PlatformMetricsRequest,
+        cursor: Option<String>,
+        cursors: BTreeSet<String>,
+        row_keys: BTreeSet<(u64, Option<String>)>,
+        rows: Vec<Value>,
+        pages: u32,
+        done: bool,
+    }
+
+    let mut states: Vec<Result<State, String>> = targets
+        .iter()
+        .map(|(entity_id, metrics)| {
+            platform_metrics_request(Some(entity_id), granularity, from, to, metrics, None).map(
+                |req| State {
+                    req,
+                    cursor: None,
+                    cursors: BTreeSet::new(),
+                    row_keys: BTreeSet::new(),
+                    rows: Vec::new(),
+                    pages: 0,
+                    done: false,
+                },
+            )
+        })
+        .collect();
+
+    loop {
+        let mut active_indices = Vec::new();
+        let mut batch = Vec::new();
+        for (idx, state) in states.iter().enumerate() {
+            if let Ok(state) = state {
+                if !state.done {
+                    let query = state.cursor.as_ref().map_or_else(
+                        || state.req.base_query.clone(),
+                        |next| {
+                            format!(
+                                "{}&cursor={}",
+                                state.req.base_query,
+                                crate::admin::transport::encode(next)
+                            )
+                        },
+                    );
+                    active_indices.push(idx);
+                    batch.push((state.req.path.clone(), query));
+                }
+            }
+        }
+        if active_indices.is_empty() {
+            break;
+        }
+        let mut responses = fetch_batch(&batch).into_iter();
+        for idx in active_indices {
+            let reason = match responses.next() {
+                Some(Ok(response)) => {
+                    if let Ok(state) = &mut states[idx] {
+                        state.pages += 1;
+                        match parse_platform_metrics_page(
+                            response,
+                            &state.req,
+                            None,
+                            &mut state.cursors,
+                            &mut state.row_keys,
+                            &mut state.rows,
+                        ) {
+                            Ok(Some(_)) if state.pages >= MAX_PLATFORM_METRICS_PAGES => {
+                                String::from("platform_metrics_page_limit")
+                            }
+                            Ok(Some(next)) => {
+                                state.cursor = Some(next);
+                                continue;
+                            }
+                            Ok(None) => {
+                                state.done = true;
+                                continue;
+                            }
+                            Err(reason) => reason,
+                        }
+                    } else {
+                        continue;
+                    }
+                }
+                Some(Err(reason)) => reason,
+                None => String::from("platform_metrics_batch_mismatch"),
+            };
+            states[idx] = Err(reason);
+        }
+    }
+
+    states
+        .into_iter()
+        .map(|state| state.map(|s| json!({"data": s.rows})))
+        .collect()
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -632,6 +794,14 @@ pub const FRONT_BILLING_FIELDS: [&str; 3] = [
     "kv_store_class_b_operations",
 ];
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) const FRONT_QUERY_FIELDS: [&str; 4] = [
+    "bandwidth",
+    "requests",
+    "kv_store_class_a_operations",
+    "kv_store_class_b_operations",
+];
+
 pub fn compute_billing(runtime: &impl Runtime, from: u64, to: u64) -> Value {
     match runtime.compute_billing(from, to) {
         Ok(mut billing) => {
@@ -663,13 +833,12 @@ pub fn sum_stats_field(
 pub type StatsBuckets = (f64, Option<u64>, Option<u64>, Vec<Value>);
 
 #[cfg(any(test, target_arch = "wasm32"))]
-pub(crate) fn verify_scorer_account(
-    app_id: &str,
-    scorer_id: &str,
-    mut fetch: impl FnMut(&str, bool) -> Result<Value, String>,
+pub(crate) fn verify_scorer_account_responses(
+    app: Result<Value, String>,
+    scorer: Result<Value, String>,
 ) -> Result<(), String> {
-    let app = fetch(app_id, false).map_err(|_| "scorer_account_unavailable")?;
-    let scorer = fetch(scorer_id, true).map_err(|_| "scorer_account_unavailable")?;
+    let app = app.map_err(|_| "scorer_account_unavailable")?;
+    let scorer = scorer.map_err(|_| "scorer_account_unavailable")?;
     let shared = app["customer_id"]
         .as_str()
         .filter(|id| !id.is_empty())
@@ -679,6 +848,17 @@ pub(crate) fn verify_scorer_account(
     } else {
         Err("scorer_account_unavailable".into())
     }
+}
+
+#[cfg(test)]
+pub(crate) fn verify_scorer_account(
+    app_id: &str,
+    scorer_id: &str,
+    mut fetch: impl FnMut(&str, bool) -> Result<Value, String>,
+) -> Result<(), String> {
+    let app = fetch(app_id, false);
+    let scorer = fetch(scorer_id, true);
+    verify_scorer_account_responses(app, scorer)
 }
 
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -793,16 +973,234 @@ pub(crate) fn scorer_billing_target(
 }
 
 /// The scorer's billing record (`role: "scorer"`) from its Platform Metrics response.
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn scorer_billing_service(scorer_id: &str, body: &Value) -> Result<Value, String> {
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn scorer_billing_service_with_bucket_seconds(
+    scorer_id: &str,
+    body: &Value,
+    bucket_seconds: u64,
+) -> Result<Value, String> {
     let mut service = json!({"role": "scorer", "service_id": scorer_id});
     for field in BILLING_FIELDS {
-        record_billing_field(&mut service, field, body)?;
+        record_billing_field_with_bucket_seconds(&mut service, field, body, bucket_seconds)?;
     }
     Ok(service)
 }
 
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn build_front_billing_service(
+    front_id: &str,
+    body: &Value,
+    bucket_seconds: u64,
+) -> Result<Value, String> {
+    let (total, first, last, buckets) = billing_stats_field_buckets(body, "bandwidth")?;
+    let mut service = json!({
+        "role": "front",
+        "service_id": front_id,
+        "bandwidth": total,
+        "bandwidth_buckets": buckets,
+        "covered_from": first,
+        "covered_to": last.map(|start| start + bucket_seconds),
+    });
+    for field in FRONT_BILLING_FIELDS {
+        if matches!(
+            field,
+            "requests" | "kv_store_class_a_operations" | "kv_store_class_b_operations"
+        ) {
+            let (total, _, _, buckets) = billing_stats_field_buckets(body, field)?;
+            let bucket_key = match field {
+                "requests" => "requests_buckets",
+                "kv_store_class_a_operations" => "kv_class_a_buckets",
+                _ => "kv_class_b_buckets",
+            };
+            service[field] = total.into();
+            service[bucket_key] = buckets.into();
+        } else {
+            service[field] = sum_stats_field(body, field)?.0.into();
+        }
+    }
+    Ok(service)
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) struct RoleBillingInput {
+    pub role: &'static str,
+    pub service_id: Option<String>,
+    pub result: Result<Value, String>,
+}
+
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn assemble_compute_billing(
+    from: u64,
+    to: u64,
+    granularity: &str,
+    bucket_seconds: u64,
+    role_inputs: Vec<RoleBillingInput>,
+    secrets: Result<(String, usize), String>,
+    scorer: Option<(Option<String>, Result<Value, String>)>,
+) -> Value {
+    let mut services = Vec::new();
+    let mut roles = serde_json::Map::new();
+    let mut queried_metrics_roles = 0usize;
+    let mut empty_metrics_roles = 0usize;
+    let mut first_error: Option<String> = None;
+
+    for input in role_inputs {
+        let built = match (input.service_id, input.result) {
+            (Some(id), Ok(body)) => {
+                queried_metrics_roles += 1;
+                if input.role == "front" {
+                    build_front_billing_service(&id, &body, bucket_seconds)
+                } else {
+                    let mut service = json!({"role": input.role, "service_id": id});
+                    let mut err = None;
+                    for field in BILLING_FIELDS {
+                        if let Err(reason) = record_billing_field_with_bucket_seconds(
+                            &mut service,
+                            field,
+                            &body,
+                            bucket_seconds,
+                        ) {
+                            err = Some(reason);
+                            break;
+                        }
+                    }
+                    err.map_or(Ok(service), Err)
+                }
+            }
+            (_, Err(reason)) if reason == "not_configured" => {
+                roles.insert(
+                    input.role.to_owned(),
+                    json!({"available": false, "reason": "not_configured"}),
+                );
+                continue;
+            }
+            (_, Err(reason)) => {
+                queried_metrics_roles += 1;
+                Err(reason)
+            }
+            (None, Ok(_)) => {
+                queried_metrics_roles += 1;
+                Err(String::from("platform_metrics_missing"))
+            }
+        };
+        match built {
+            Ok(service) => {
+                services.push(service);
+                roles.insert(input.role.to_owned(), json!({"available": true}));
+            }
+            Err(reason) if reason == "platform_metrics_empty" => {
+                empty_metrics_roles += 1;
+                roles.insert(
+                    input.role.to_owned(),
+                    json!({"available": false, "empty": true, "reason": reason}),
+                );
+            }
+            Err(reason) => {
+                if first_error.is_none() {
+                    first_error = Some(reason.clone());
+                }
+                roles.insert(
+                    input.role.to_owned(),
+                    json!({"available": false, "reason": reason}),
+                );
+            }
+        }
+    }
+
+    let secret_store = match secrets {
+        Ok((store_id, count)) => {
+            roles.insert("secrets".to_owned(), json!({"available": true}));
+            Some(json!({"store_id": store_id, "secrets": count}))
+        }
+        Err(reason) => {
+            if first_error.is_none() {
+                first_error = Some(reason.clone());
+            }
+            roles.insert(
+                "secrets".to_owned(),
+                json!({"available": false, "reason": reason}),
+            );
+            None
+        }
+    };
+
+    let mut scorer_unavailable = None;
+    if let Some((scorer_id, result)) = scorer {
+        queried_metrics_roles += 1;
+        let built = match (scorer_id, result) {
+            (Some(id), Ok(body)) => {
+                scorer_billing_service_with_bucket_seconds(&id, &body, bucket_seconds)
+            }
+            (_, Err(reason)) => Err(reason),
+            (None, Ok(_)) => Err(String::from("scorer_service_unavailable")),
+        };
+        match built {
+            Ok(service) => {
+                services.push(service);
+                roles.insert("scorer".to_owned(), json!({"available": true}));
+            }
+            Err(reason) if reason == "platform_metrics_empty" => {
+                empty_metrics_roles += 1;
+                roles.insert(
+                    "scorer".to_owned(),
+                    json!({"available": false, "empty": true, "reason": reason}),
+                );
+                scorer_unavailable = Some(reason);
+            }
+            Err(reason) => {
+                if first_error.is_none() {
+                    first_error = Some(reason.clone());
+                }
+                roles.insert(
+                    "scorer".to_owned(),
+                    json!({"available": false, "reason": reason}),
+                );
+                scorer_unavailable = Some(reason);
+            }
+        }
+    }
+
+    let all_empty = queried_metrics_roles > 0 && empty_metrics_roles == queried_metrics_roles;
+    let nothing_succeeded = services.is_empty() && secret_store.is_none() && !all_empty;
+    let by = if granularity == "daily" {
+        "day"
+    } else {
+        "hour"
+    };
+    let mut billing = json!({
+        "available": !nothing_succeeded,
+        "from": from,
+        "to": to,
+        "by": by,
+        "services": services,
+        "roles": roles,
+    });
+    if all_empty {
+        billing["empty"] = json!(true);
+        billing["reason"] = json!("platform_metrics_empty");
+    } else if nothing_succeeded {
+        billing["reason"] =
+            json!(first_error.unwrap_or_else(|| "compute_billing_unavailable".into()));
+    }
+    if let Some(store) = secret_store {
+        billing["secret_store"] = store;
+    }
+    if let Some(reason) = scorer_unavailable {
+        billing["scorer_unavailable"] = reason.into();
+    }
+    billing
+}
+
 pub fn record_billing_field(service: &mut Value, field: &str, body: &Value) -> Result<(), String> {
+    record_billing_field_with_bucket_seconds(service, field, body, 3_600)
+}
+
+pub(crate) fn record_billing_field_with_bucket_seconds(
+    service: &mut Value,
+    field: &str,
+    body: &Value,
+    bucket_seconds: u64,
+) -> Result<(), String> {
     let (total, first, last, buckets) = billing_stats_field_buckets(body, field)?;
     let bucket_key = match field {
         "kv_store_class_a_operations" => Some("kv_class_a_buckets".to_string()),
@@ -817,7 +1215,7 @@ pub fn record_billing_field(service: &mut Value, field: &str, body: &Value) -> R
         service[key] = buckets.into();
     }
     service["covered_from"] = first.into();
-    service["covered_to"] = last.map(|start| start + 3600).into();
+    service["covered_to"] = last.map(|start| start + bucket_seconds).into();
     Ok(())
 }
 
@@ -1266,5 +1664,231 @@ mod billing_tests {
             {"timestamp": "2026-10-31T18:00:00+00:00", "compute_requests": 2},
         ]});
         assert!(sum_stats_field(&body, "compute_requests").is_err());
+    }
+
+    #[test]
+    fn record_cdn_preserves_class_b_and_cdn_cache_for_misses() {
+        let agg = UsageAgg::default();
+        agg.set_caller("api:file");
+        agg.record_cdn(
+            "processed/request/a.parquet",
+            Some(200),
+            Some("MISS"),
+            5,
+            4096,
+        );
+        agg.record_cdn(
+            "processed/request/b.parquet",
+            Some(200),
+            Some("HIT"),
+            1,
+            2048,
+        );
+        agg.record_fos(
+            "GET",
+            "processed/request/c.parquet",
+            "",
+            Some(200),
+            2,
+            0,
+            1024,
+        );
+        let rates = UsageLogging::default();
+        let rows = agg.drain_rows(&rates);
+        let miss = rows.iter().find(|r| r["cdn_cache"] == "MISS").unwrap();
+        assert_eq!(miss["op_class"], "B");
+        assert_eq!(miss["op_count"], 1);
+        assert_eq!(miss["bytes_out"], 4096);
+        assert_eq!(miss["est_cost_usd"], rates.class_b_rate_per_10k / 10_000.0);
+        let hit = rows.iter().find(|r| r["cdn_cache"] == "HIT").unwrap();
+        assert_eq!(hit["op_class"], "CDN_HIT");
+        assert_eq!(hit["op_count"], 1);
+        assert_eq!(hit["bytes_out"], 2048);
+        assert_eq!(hit["est_cost_usd"], 0.0);
+        let direct = rows.iter().find(|r| r["cdn_cache"] == "DIRECT").unwrap();
+        assert_eq!(direct["op_class"], "B");
+        assert_eq!(direct["bytes_out"], 1024);
+    }
+
+    #[test]
+    fn billing_granularity_switches_to_daily_past_31_days_and_caps_at_366_days() {
+        use super::{billing_granularity, BILLING_DAILY_MAX_SPAN_S, BILLING_HOURLY_MAX_SPAN_S};
+        assert_eq!(billing_granularity(0, 900), Ok(("hourly", 3_600)));
+        assert_eq!(
+            billing_granularity(0, BILLING_HOURLY_MAX_SPAN_S),
+            Ok(("hourly", 3_600))
+        );
+        assert_eq!(
+            billing_granularity(0, BILLING_HOURLY_MAX_SPAN_S + 1),
+            Ok(("daily", 86_400))
+        );
+        assert_eq!(
+            billing_granularity(0, BILLING_DAILY_MAX_SPAN_S),
+            Ok(("daily", 86_400))
+        );
+        assert_eq!(
+            billing_granularity(0, BILLING_DAILY_MAX_SPAN_S + 1),
+            Err("invalid_range")
+        );
+        assert_eq!(billing_granularity(10, 10), Err("invalid_range"));
+    }
+
+    #[test]
+    fn batch_fetch_platform_entity_metrics_paginates_and_isolates_failures() {
+        use crate::admin::ApiResponse;
+        let from = 1_793_469_600u64;
+        let to = from + 7_200;
+        let mut round = 0usize;
+        let results = super::batch_fetch_platform_entity_metrics(
+            &[
+                ("svc-a", &["compute_requests"]),
+                ("svc-b", &["compute_requests"]),
+                ("svc-c", &["bandwidth"]),
+            ],
+            "hourly",
+            from,
+            to,
+            |batch| {
+                round += 1;
+                if round == 1 {
+                    assert_eq!(batch.len(), 3);
+                    vec![
+                        Ok(ApiResponse::from((
+                            200,
+                            json!({
+                                "data": [{"timestamp": "2026-10-31T18:00:00Z", "compute_requests": 2}],
+                                "next_cursor": "page2"
+                            }),
+                        ))),
+                        Ok(ApiResponse::from((502, json!({})))),
+                        Ok(ApiResponse::from((200, json!({"data": []})))),
+                    ]
+                } else {
+                    assert_eq!(round, 2);
+                    assert_eq!(batch.len(), 1);
+                    assert!(batch[0].0.contains("svc-a"));
+                    assert!(batch[0].1.contains("cursor=page2"));
+                    vec![Ok(ApiResponse::from((
+                        200,
+                        json!({
+                            "data": [{"timestamp": "2026-10-31T19:00:00Z", "compute_requests": 3}]
+                        }),
+                    )))]
+                }
+            },
+        );
+        assert_eq!(round, 2);
+        assert_eq!(
+            results[0].as_ref().unwrap()["data"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            results[1].as_ref().unwrap_err(),
+            "platform_metrics_status_502"
+        );
+        assert_eq!(results[2], Ok(json!({"data": []})));
+    }
+
+    #[test]
+    fn assemble_compute_billing_isolates_roles_and_preserves_daily_empty_state() {
+        use super::{assemble_compute_billing, RoleBillingInput};
+        let app_body = json!({"data": [{
+            "timestamp": "2026-10-31T00:00:00Z",
+            "compute_requests": 10,
+            "compute_execution_time_ms": 50,
+            "compute_request_time_billed_ms": 100,
+            "bandwidth": 1024,
+            "kv_store_class_a_operations": 1,
+            "kv_store_class_b_operations": 2,
+        }]});
+        let partial = assemble_compute_billing(
+            1_793_404_800,
+            1_793_404_800 + 32 * 86_400,
+            "daily",
+            86_400,
+            vec![
+                RoleBillingInput {
+                    role: "app",
+                    service_id: Some("app-id".into()),
+                    result: Ok(app_body),
+                },
+                RoleBillingInput {
+                    role: "worker",
+                    service_id: Some("worker-id".into()),
+                    result: Err("platform_metrics_status_500".into()),
+                },
+                RoleBillingInput {
+                    role: "front",
+                    service_id: None,
+                    result: Err("not_configured".into()),
+                },
+            ],
+            Err("secret_store_status_403".into()),
+            Some((None, Err("attached_scorer_discovery_unavailable".into()))),
+        );
+        assert_eq!(partial["available"], true);
+        assert_eq!(partial["by"], "day");
+        assert_eq!(partial["services"].as_array().unwrap().len(), 1);
+        assert_eq!(partial["services"][0]["role"], "app");
+        assert_eq!(partial["services"][0]["covered_to"], 1_793_404_800 + 86_400);
+        assert!(partial.get("secret_store").is_none());
+        assert_eq!(
+            partial["roles"]["worker"],
+            json!({"available": false, "reason": "platform_metrics_status_500"})
+        );
+        assert_eq!(
+            partial["roles"]["front"],
+            json!({"available": false, "reason": "not_configured"})
+        );
+        assert_eq!(
+            partial["roles"]["secrets"],
+            json!({"available": false, "reason": "secret_store_status_403"})
+        );
+        assert_eq!(
+            partial["scorer_unavailable"],
+            "attached_scorer_discovery_unavailable"
+        );
+
+        let empty = assemble_compute_billing(
+            1_793_469_600,
+            1_793_470_500,
+            "hourly",
+            3_600,
+            vec![
+                RoleBillingInput {
+                    role: "app",
+                    service_id: Some("app-id".into()),
+                    result: Ok(json!({"data": []})),
+                },
+                RoleBillingInput {
+                    role: "worker",
+                    service_id: Some("worker-id".into()),
+                    result: Ok(json!({"data": []})),
+                },
+                RoleBillingInput {
+                    role: "front",
+                    service_id: Some("front-id".into()),
+                    result: Ok(json!({"data": []})),
+                },
+            ],
+            Ok(("store-1".into(), 1)),
+            None,
+        );
+        assert_eq!(empty["available"], true);
+        assert_eq!(empty["empty"], true);
+        assert_eq!(empty["reason"], "platform_metrics_empty");
+        assert_eq!(empty["services"], json!([]));
+        assert_eq!(
+            empty["secret_store"],
+            json!({"store_id": "store-1", "secrets": 1})
+        );
+        assert_eq!(
+            empty["roles"]["app"],
+            json!({"available": false, "empty": true, "reason": "platform_metrics_empty"})
+        );
+        assert_eq!(empty["roles"]["secrets"], json!({"available": true}));
     }
 }

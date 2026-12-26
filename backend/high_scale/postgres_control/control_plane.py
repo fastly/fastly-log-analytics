@@ -2274,13 +2274,15 @@ class PostgresControlPlane:
         end: datetime,
         *,
         minimum_days: int = 30,
-    ) -> tuple[float, float, float, bool, list[str]]:
+    ) -> StorageBillingSummary:
         """Aggregate selected-period GB-hours directly in SQL across source objects and archive manifests."""
         _require_text(service_id, "service_id")
         start_utc = _observed_utc(start)
         end_utc = _observed_utc(end)
         if end_utc <= start_utc:
-            return 0.0, 0.0, 0.0, True, ["high-scale:archive_manifests", "high-scale:source_objects"]
+            return StorageBillingSummary(
+                0.0, 0.0, 0.0, True, ["high-scale:archive_manifests", "high-scale:source_objects"]
+            )
         min_days = max(int(minimum_days), 1)
         min_cutoff = start_utc - timedelta(days=min_days)
         gb_hour_denom = 1_000_000_000.0 * 3600.0
@@ -2316,6 +2318,10 @@ class PostgresControlPlane:
             del_inc_expr = (
                 "CASE WHEN discovered_at IS NULL OR status = 'source_missing' OR updated_at IS NULL THEN 1 ELSE 0 END"
             )
+            del_inc_bytes_expr = (
+                "CASE WHEN discovered_at IS NULL OR status = 'source_missing' OR updated_at IS NULL "
+                "THEN GREATEST(size_bytes, 0) ELSE 0 END"
+            )
             del_params = (
                 end_utc,
                 start_utc,
@@ -2343,39 +2349,45 @@ class PostgresControlPlane:
                 return connection.execute(
                     "SELECT COALESCE(SUM(live_gbh), 0.0), COALESCE(SUM(del_gbh), 0.0), "
                     "COALESCE(SUM(min_gbh), 0.0), COALESCE(SUM(incomplete_cnt), 0), "
-                    "(SELECT billed_through FROM high_scale_billing_prune_horizons WHERE service_id = %s) FROM ("
+                    "(SELECT billed_through FROM high_scale_billing_prune_horizons WHERE service_id = %s), "
+                    "COALESCE(SUM(incomplete_bytes), 0) FROM ("
                     f"SELECT COALESCE(SUM({live_expr}), 0.0) AS live_gbh, "
                     "0.0::double precision AS del_gbh, "
                     "0.0::double precision AS min_gbh, "
-                    "COALESCE(SUM(CASE WHEN discovered_at IS NULL THEN 1 ELSE 0 END), 0) AS incomplete_cnt "
+                    "COALESCE(SUM(CASE WHEN discovered_at IS NULL THEN 1 ELSE 0 END), 0) AS incomplete_cnt, "
+                    "COALESCE(SUM(CASE WHEN discovered_at IS NULL THEN GREATEST(size_bytes, 0) ELSE 0 END), 0)::bigint "
+                    "AS incomplete_bytes "
                     "FROM high_scale_source_objects "
                     "WHERE service_id = %s "
                     "AND status = ANY(ARRAY['discovered', 'claimed', 'appended', 'archived', 'acknowledged']) "
                     "AND (discovered_at IS NULL OR discovered_at < %s) "
                     "UNION ALL "
                     f"SELECT 0.0::double precision, COALESCE(SUM({del_expr}), 0.0), "
-                    f"COALESCE(SUM({min_expr}), 0.0), COALESCE(SUM({del_inc_expr}), 0) "
+                    f"COALESCE(SUM({min_expr}), 0.0), COALESCE(SUM({del_inc_expr}), 0), "
+                    f"COALESCE(SUM({del_inc_bytes_expr}), 0)::bigint "
                     "FROM high_scale_source_objects "
                     "WHERE service_id = %s "
                     "AND status IN ('source_deleted', 'source_missing') "
                     "AND discovered_at > %s AND discovered_at < %s "
                     "UNION ALL "
                     f"SELECT 0.0::double precision, COALESCE(SUM({del_expr}), 0.0), "
-                    f"COALESCE(SUM({min_expr}), 0.0), COALESCE(SUM({del_inc_expr}), 0) "
+                    f"COALESCE(SUM({min_expr}), 0.0), COALESCE(SUM({del_inc_expr}), 0), "
+                    f"COALESCE(SUM({del_inc_bytes_expr}), 0)::bigint "
                     "FROM high_scale_source_objects "
                     "WHERE service_id = %s "
                     "AND status IN ('source_deleted', 'source_missing') "
                     "AND updated_at > %s AND discovered_at <= %s "
                     "UNION ALL "
                     f"SELECT 0.0::double precision, COALESCE(SUM({del_expr}), 0.0), "
-                    f"COALESCE(SUM({min_expr}), 0.0), COALESCE(SUM({del_inc_expr}), 0) "
+                    f"COALESCE(SUM({min_expr}), 0.0), COALESCE(SUM({del_inc_expr}), 0), "
+                    f"COALESCE(SUM({del_inc_bytes_expr}), 0)::bigint "
                     "FROM high_scale_source_objects "
                     "WHERE service_id = %s "
                     "AND status IN ('source_deleted', 'source_missing') "
                     "AND discovered_at IS NULL AND updated_at > %s "
                     "UNION ALL "
                     f"SELECT 0.0::double precision, COALESCE(SUM({del_expr}), 0.0), "
-                    f"COALESCE(SUM({min_expr}), 0.0), 0 "
+                    f"COALESCE(SUM({min_expr}), 0.0), 0, 0::bigint "
                     "FROM high_scale_source_deleted_rollups "
                     "CROSS JOIN LATERAL (SELECT "
                     "discovered_minute + make_interval(secs => COALESCE(discovered_offset_sum / NULLIF(size_bytes, 0), 0.0)) AS discovered_at, "
@@ -2384,7 +2396,7 @@ class PostgresControlPlane:
                     "WHERE service_id = %s AND discovered_minute > %s AND discovered_minute < %s "
                     "UNION ALL "
                     f"SELECT 0.0::double precision, COALESCE(SUM({del_expr}), 0.0), "
-                    f"COALESCE(SUM({min_expr}), 0.0), 0 "
+                    f"COALESCE(SUM({min_expr}), 0.0), 0, 0::bigint "
                     "FROM high_scale_source_deleted_rollups "
                     "CROSS JOIN LATERAL (SELECT "
                     "discovered_minute + make_interval(secs => COALESCE(discovered_offset_sum / NULLIF(size_bytes, 0), 0.0)) AS discovered_at, "
@@ -2465,32 +2477,36 @@ class PostgresControlPlane:
             with self.transaction(read_only=True) as connection:
                 return connection.execute(
                     "SELECT COALESCE(SUM(live_gbh), 0.0), COALESCE(SUM(del_gbh), 0.0), "
-                    "COALESCE(SUM(min_gbh), 0.0), COALESCE(SUM(incomplete_cnt), 0) FROM ("
+                    "COALESCE(SUM(min_gbh), 0.0), COALESCE(SUM(incomplete_cnt), 0), "
+                    "COALESCE(SUM(incomplete_bytes), 0) FROM ("
                     f"SELECT COALESCE(SUM({live_expr}), 0.0) AS live_gbh, "
                     "0.0::double precision AS del_gbh, "
                     "0.0::double precision AS min_gbh, "
-                    "COALESCE(SUM(CASE WHEN created_at IS NULL THEN 1 ELSE 0 END), 0) AS incomplete_cnt "
+                    "COALESCE(SUM(CASE WHEN created_at IS NULL THEN 1 ELSE 0 END), 0) AS incomplete_cnt, "
+                    "COALESCE(SUM(CASE WHEN created_at IS NULL THEN GREATEST(artifact_size, 0) ELSE 0 END), 0)::bigint "
+                    "AS incomplete_bytes "
                     "FROM high_scale_archive_manifests "
                     "WHERE service_id = %s AND state <> 'artifact_uploading' "
                     "AND archive_expired_at IS NULL "
                     "AND (created_at IS NULL OR created_at < %s) "
                     "UNION ALL "
                     f"SELECT 0.0::double precision, COALESCE(SUM({del_expr}), 0.0), "
-                    f"COALESCE(SUM({min_expr}), 0.0), 0 "
+                    f"COALESCE(SUM({min_expr}), 0.0), 0, 0::bigint "
                     "FROM high_scale_archive_manifests "
                     "WHERE service_id = %s AND state <> 'artifact_uploading' "
                     "AND archive_expired_at IS NOT NULL "
                     "AND created_at > %s AND created_at < %s "
                     "UNION ALL "
                     f"SELECT 0.0::double precision, COALESCE(SUM({del_expr}), 0.0), "
-                    f"COALESCE(SUM({min_expr}), 0.0), 0 "
+                    f"COALESCE(SUM({min_expr}), 0.0), 0, 0::bigint "
                     "FROM high_scale_archive_manifests "
                     "WHERE service_id = %s AND state <> 'artifact_uploading' "
                     "AND archive_expired_at > %s AND created_at <= %s "
                     "UNION ALL "
                     f"SELECT 0.0::double precision, COALESCE(SUM({del_expr}), 0.0), "
                     f"COALESCE(SUM({min_expr}), 0.0), "
-                    "COALESCE(SUM(CASE WHEN created_at IS NULL THEN 1 ELSE 0 END), 0) "
+                    "COALESCE(SUM(CASE WHEN created_at IS NULL THEN 1 ELSE 0 END), 0), "
+                    "COALESCE(SUM(CASE WHEN created_at IS NULL THEN GREATEST(artifact_size, 0) ELSE 0 END), 0)::bigint "
                     "FROM high_scale_archive_manifests "
                     "WHERE service_id = %s AND state <> 'artifact_uploading' "
                     "AND created_at IS NULL AND archive_expired_at > %s"
@@ -2522,14 +2538,23 @@ class PostgresControlPlane:
             src_row = fut_src.result()
             arc_row = fut_arc.result()
 
-        src_live, src_del, src_min, src_incomplete, pruned_through = src_row or (0.0, 0.0, 0.0, 0, None)
-        arc_live, arc_del, arc_min, arc_incomplete = arc_row or (0.0, 0.0, 0.0, 0)
-        complete = int(src_incomplete or 0) == 0 and int(arc_incomplete or 0) == 0
-        return (
+        src_row = src_row or (0.0, 0.0, 0.0, 0, None, 0)
+        arc_row = arc_row or (0.0, 0.0, 0.0, 0, 0)
+        src_live, src_del, src_min, src_incomplete, pruned_through = src_row[:5]
+        src_incomplete_bytes = int(src_row[5] or 0) if len(src_row) > 5 else 0
+        arc_live, arc_del, arc_min, arc_incomplete = arc_row[:4]
+        arc_incomplete_bytes = int(arc_row[4] or 0) if len(arc_row) > 4 else 0
+        incomplete_rows = int(src_incomplete or 0) + int(arc_incomplete or 0)
+        incomplete_bytes = src_incomplete_bytes + arc_incomplete_bytes
+        complete, sources = _billing_completeness(incomplete_rows == 0, start_utc, pruned_through)
+        return StorageBillingSummary(
             float(src_live or 0.0) + float(arc_live or 0.0),
             float(src_del or 0.0) + float(arc_del or 0.0),
             float(src_min or 0.0) + float(arc_min or 0.0),
-            *_billing_completeness(complete, start_utc, pruned_through),
+            complete,
+            sources,
+            incomplete_rows=incomplete_rows,
+            incomplete_bytes=incomplete_bytes,
         )
 
     def storage_billing_summaries_multi(
@@ -2538,19 +2563,19 @@ class PostgresControlPlane:
         windows: Sequence[tuple[datetime, datetime]],
         *,
         minimum_days: int = 30,
-    ) -> dict[tuple[datetime, datetime], tuple[float, float, float, bool, list[str]]]:
+    ) -> dict[tuple[datetime, datetime], StorageBillingSummary]:
         """Compute `storage_billing_summary` for multiple windows using one scan per Postgres table."""
         _require_text(service_id, "service_id")
         sources = ["high-scale:archive_manifests", "high-scale:source_objects"]
         min_days = max(int(minimum_days), 1)
         gb_hour_denom = 1_000_000_000.0 * 3600.0
-        out: dict[tuple[datetime, datetime], tuple[float, float, float, bool, list[str]]] = {}
+        out: dict[tuple[datetime, datetime], StorageBillingSummary] = {}
         active: list[tuple[tuple[datetime, datetime], datetime, datetime, datetime]] = []
         for raw_start, raw_end in windows:
             s_utc = _observed_utc(raw_start)
             e_utc = _observed_utc(raw_end)
             if e_utc <= s_utc:
-                out[(raw_start, raw_end)] = (0.0, 0.0, 0.0, True, list(sources))
+                out[(raw_start, raw_end)] = StorageBillingSummary(0.0, 0.0, 0.0, True, list(sources))
             else:
                 active.append(((raw_start, raw_end), s_utc, e_utc, s_utc - timedelta(days=min_days)))
         if not active:
@@ -2564,7 +2589,7 @@ class PostgresControlPlane:
         max_end = max(ends)
         min_cutoff_all = min_start - timedelta(days=min_days)
 
-        def _query_source_multi() -> dict[int, tuple[float, float, float, int, datetime | None]]:
+        def _query_source_multi() -> dict[int, tuple[float, float, float, int, datetime | None, int]]:
             live_expr = (
                 "GREATEST(r.size_bytes, 0)::double precision * GREATEST(0.0, EXTRACT(EPOCH FROM ("
                 "w.e - GREATEST(COALESCE(r.discovered_at, w.s), w.s)"
@@ -2627,21 +2652,24 @@ class PostgresControlPlane:
                 f"SUM(GREATEST(size_bytes, 0)) AS size_bytes, {mean_time.format('discovered_at')} AS discovered_at, "
                 f"{mean_time.format('updated_at')} AS updated_at, "
                 "COUNT(*) FILTER (WHERE discovered_at IS NULL OR (status IN ('source_deleted', 'source_missing') "
-                "AND (status = 'source_missing' OR updated_at IS NULL))) AS unknown "
+                "AND (status = 'source_missing' OR updated_at IS NULL))) AS unknown, "
+                "COALESCE(SUM(GREATEST(size_bytes, 0)) FILTER (WHERE discovered_at IS NULL OR "
+                "(status IN ('source_deleted', 'source_missing') "
+                "AND (status = 'source_missing' OR updated_at IS NULL))), 0)::bigint AS unknown_bytes "
                 "FROM src_rows GROUP BY 1, date_trunc('minute', discovered_at), "
                 "CASE WHEN status IN ('source_deleted', 'source_missing') THEN date_trunc('minute', updated_at) END "
                 "UNION ALL "
                 "SELECT TRUE AS gone, size_bytes, "
                 "discovered_minute + make_interval(secs => COALESCE(discovered_offset_sum / NULLIF(size_bytes, 0), 0.0)) AS discovered_at, "
                 "deleted_minute + make_interval(secs => COALESCE(deleted_offset_sum / NULLIF(size_bytes, 0), 0.0)) AS updated_at, "
-                "0::bigint AS unknown "
+                "0::bigint AS unknown, 0::bigint AS unknown_bytes "
                 "FROM high_scale_source_deleted_rollups "
                 "WHERE service_id = %s AND discovered_minute > %s AND discovered_minute < %s "
                 "UNION ALL "
                 "SELECT TRUE AS gone, size_bytes, "
                 "discovered_minute + make_interval(secs => COALESCE(discovered_offset_sum / NULLIF(size_bytes, 0), 0.0)) AS discovered_at, "
                 "deleted_minute + make_interval(secs => COALESCE(deleted_offset_sum / NULLIF(size_bytes, 0), 0.0)) AS updated_at, "
-                "0::bigint AS unknown "
+                "0::bigint AS unknown, 0::bigint AS unknown_bytes "
                 "FROM high_scale_source_deleted_rollups "
                 "WHERE service_id = %s AND deleted_minute > %s AND discovered_minute <= %s"
                 ") "
@@ -2650,7 +2678,8 @@ class PostgresControlPlane:
                 f"COALESCE(SUM(CASE WHEN r.gone AND {src_win_match} THEN {del_expr} ELSE 0.0 END), 0.0), "
                 f"COALESCE(SUM(CASE WHEN r.gone AND {src_win_match} THEN {min_expr} ELSE 0.0 END), 0.0), "
                 f"COALESCE(SUM(CASE WHEN (NOT r.gone AND (r.discovered_at IS NULL OR r.discovered_at < w.e)) OR (r.gone AND {src_win_match}) THEN r.unknown ELSE 0 END), 0), "
-                "(SELECT billed_through FROM high_scale_billing_prune_horizons WHERE service_id = %s) "
+                "(SELECT billed_through FROM high_scale_billing_prune_horizons WHERE service_id = %s), "
+                f"COALESCE(SUM(CASE WHEN (NOT r.gone AND (r.discovered_at IS NULL OR r.discovered_at < w.e)) OR (r.gone AND {src_win_match}) THEN r.unknown_bytes ELSE 0 END), 0) "
                 "FROM win w LEFT JOIN src_minutes r ON true GROUP BY w.idx ORDER BY w.idx"
             )
             params = (
@@ -2689,11 +2718,18 @@ class PostgresControlPlane:
                 connection.execute("SET LOCAL work_mem = '64MB'")
                 rows = connection.execute(sql, params).fetchall()
             return {
-                int(r[0]): (float(r[1] or 0.0), float(r[2] or 0.0), float(r[3] or 0.0), int(r[4] or 0), r[5])
+                int(r[0]): (
+                    float(r[1] or 0.0),
+                    float(r[2] or 0.0),
+                    float(r[3] or 0.0),
+                    int(r[4] or 0),
+                    r[5],
+                    int(r[6] or 0) if len(r) > 6 else 0,
+                )
                 for r in rows
             }
 
-        def _query_archive_multi() -> dict[int, tuple[float, float, float, int]]:
+        def _query_archive_multi() -> dict[int, tuple[float, float, float, int, int]]:
             live_expr = (
                 "GREATEST(r.artifact_size, 0)::double precision * GREATEST(0.0, EXTRACT(EPOCH FROM ("
                 "w.e - GREATEST(COALESCE(r.created_at, w.s), w.s)"
@@ -2748,7 +2784,8 @@ class PostgresControlPlane:
                 f"COALESCE(SUM(CASE WHEN r.archive_expired_at IS NOT NULL AND {arc_win_match} THEN {del_expr} ELSE 0.0 END), 0.0), "
                 f"COALESCE(SUM(CASE WHEN r.archive_expired_at IS NOT NULL AND {arc_win_match} THEN {min_expr} ELSE 0.0 END), 0.0), "
                 # A service without archives joins one row of nulls, which is no archive of unknown age.
-                "COALESCE(SUM(CASE WHEN r.artifact_size IS NULL THEN 0 WHEN r.archive_expired_at IS NULL AND (r.created_at IS NULL OR r.created_at < w.e) THEN CASE WHEN r.created_at IS NULL THEN 1 ELSE 0 END WHEN r.created_at IS NULL AND r.archive_expired_at > w.mc THEN 1 ELSE 0 END), 0) "
+                "COALESCE(SUM(CASE WHEN r.artifact_size IS NULL THEN 0 WHEN r.archive_expired_at IS NULL AND (r.created_at IS NULL OR r.created_at < w.e) THEN CASE WHEN r.created_at IS NULL THEN 1 ELSE 0 END WHEN r.created_at IS NULL AND r.archive_expired_at > w.mc THEN 1 ELSE 0 END), 0), "
+                "COALESCE(SUM(CASE WHEN r.artifact_size IS NULL THEN 0 WHEN r.archive_expired_at IS NULL AND (r.created_at IS NULL OR r.created_at < w.e) THEN CASE WHEN r.created_at IS NULL THEN GREATEST(r.artifact_size, 0) ELSE 0 END WHEN r.created_at IS NULL AND r.archive_expired_at > w.mc THEN GREATEST(r.artifact_size, 0) ELSE 0 END), 0) "
                 "FROM win w LEFT JOIN arc_rows r ON true GROUP BY w.idx ORDER BY w.idx"
             )
             params = (
@@ -2777,7 +2814,14 @@ class PostgresControlPlane:
             with self.transaction(read_only=True) as connection:
                 rows = connection.execute(sql, params).fetchall()
             return {
-                int(r[0]): (float(r[1] or 0.0), float(r[2] or 0.0), float(r[3] or 0.0), int(r[4] or 0)) for r in rows
+                int(r[0]): (
+                    float(r[1] or 0.0),
+                    float(r[2] or 0.0),
+                    float(r[3] or 0.0),
+                    int(r[4] or 0),
+                    int(r[5] or 0) if len(r) > 5 else 0,
+                )
+                for r in rows
             }
 
         with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-storage-billing") as pool:
@@ -2787,13 +2831,19 @@ class PostgresControlPlane:
             arc_map = fut_arc.result()
 
         for idx, (orig_key, s_utc, _, _) in enumerate(active):
-            s_live, s_del, s_min, s_inc, pruned_through = src_map.get(idx, (0.0, 0.0, 0.0, 0, None))
-            a_live, a_del, a_min, a_inc = arc_map.get(idx, (0.0, 0.0, 0.0, 0))
-            out[orig_key] = (
+            s_live, s_del, s_min, s_inc, pruned_through, s_inc_bytes = src_map.get(idx, (0.0, 0.0, 0.0, 0, None, 0))
+            a_live, a_del, a_min, a_inc, a_inc_bytes = arc_map.get(idx, (0.0, 0.0, 0.0, 0, 0))
+            incomplete_rows = s_inc + a_inc
+            incomplete_bytes = s_inc_bytes + a_inc_bytes
+            complete, out_sources = _billing_completeness(incomplete_rows == 0, s_utc, pruned_through)
+            out[orig_key] = StorageBillingSummary(
                 s_live + a_live,
                 s_del + a_del,
                 s_min + a_min,
-                *_billing_completeness(s_inc == 0 and a_inc == 0, s_utc, pruned_through),
+                complete,
+                out_sources,
+                incomplete_rows=incomplete_rows,
+                incomplete_bytes=incomplete_bytes,
             )
         return out
 
@@ -4536,6 +4586,29 @@ def _require_text(value: str, name: str) -> None:
 def _require_texts(**fields: str) -> None:
     for name, value in fields.items():
         _require_text(value, name)
+
+
+class StorageBillingSummary(tuple):
+    """Five-tuple ``(live, deleted, minimum, complete, provenance)`` carrying incomplete counts."""
+
+    incomplete_rows: int
+    incomplete_bytes: int
+
+    def __new__(
+        cls,
+        live_gbh: float,
+        deleted_gbh: float,
+        minimum_gbh: float,
+        complete: bool,
+        provenance: list[str],
+        *,
+        incomplete_rows: int = 0,
+        incomplete_bytes: int = 0,
+    ) -> StorageBillingSummary:
+        obj = super().__new__(cls, (live_gbh, deleted_gbh, minimum_gbh, complete, provenance))
+        obj.incomplete_rows = int(incomplete_rows)
+        obj.incomplete_bytes = int(incomplete_bytes)
+        return obj
 
 
 def _billing_completeness(

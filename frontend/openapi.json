@@ -47273,6 +47273,28 @@
             "type": "array",
             "title": "Storage Billing Provenance"
           },
+          "incomplete_rows": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Incomplete Rows"
+          },
+          "incomplete_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Incomplete Bytes"
+          },
           "live_billed_gb_hours": {
             "type": "number",
             "title": "Live Billed Gb Hours",
@@ -81312,6 +81334,17 @@
             "title": "Complete",
             "default": false
           },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
           "covered_from": {
             "anyOf": [
               {
@@ -81711,6 +81744,17 @@
           "granularity": {
             "type": "string",
             "title": "Granularity"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
           }
         },
         "type": "object",

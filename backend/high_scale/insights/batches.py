@@ -1120,7 +1120,7 @@ def _build_latency_dim(
         city_col = COLUMNS["city"]
         city_win_from = _window_from(
             filter_clause=filter_clause,
-            row_filter=f"{city_col} != '' AND {elapsed_non_empty}",
+            prewhere_clause=f"{city_col} != '' AND {elapsed_non_empty}",
             sample_stride=w_stride,
             window_start=window_start,
             window_end=window_end,
@@ -1161,8 +1161,7 @@ def _build_latency_dim(
     if "reg" in dims:
         ottfb_cond = "dim = 1 AND is_w AND ottfb IS NOT NULL" if use_array_join else "is_w AND ottfb IS NOT NULL"
         ottfb_expr = (
-            f"if(countIf({ottfb_cond}){w_scale} >= 20, "
-            f"round(quantileTDigestIf(0.95)(ottfb, {ottfb_cond}) / 1000.0, 0), NULL)"
+            f"if(countIf({ottfb_cond}){w_scale} >= 20, round(quantileIf(0.95)(ottfb, {ottfb_cond}) / 1000.0, 0), NULL)"
         )
         ottfb_sel = f"if(dim = 1, {ottfb_expr}, NULL) AS ottfb_p95" if use_array_join else f"{ottfb_expr} AS ottfb_p95"
     else:
@@ -1182,29 +1181,37 @@ def _build_latency_dim(
         )
 
     if use_array_join:
-        tuples: list[str] = []
+        dim_entries: list[tuple[int, str]] = []
         if "pop" in dims:
-            tuples.append(
-                "(toUInt8(0), pop, toLowCardinality(''), toLowCardinality(''))" if has_city else "(toUInt8(0), pop)"
-            )
+            dim_entries.append((0, "pop"))
         if "reg" in dims:
-            tuples.append(
-                "(toUInt8(1), server_region, toLowCardinality(''), toLowCardinality(''))"
-                if has_city
-                else "(toUInt8(1), server_region)"
+            dim_entries.append((1, "server_region"))
+        if has_city:
+            dim_entries.append((2, "city"))
+        dim_array = f"[{', '.join(f'toUInt8({d})' for d, _ in dim_entries)}]"
+        if len(dim_entries) == 3:
+            key_expr = "multiIf(dim = 0, pop, dim = 1, server_region, city)"
+            dim_where = "multiIf(dim = 0, pop != '', dim = 1, server_region != '', city != '')"
+        else:
+            d0, c0 = dim_entries[0]
+            _, c1 = dim_entries[1]
+            key_expr = f"if(dim = {d0}, {c0}, {c1})"
+            dim_where = f"if(dim = {d0}, {c0} != '', {c1} != '')"
+        exp_cols = ["dim", f"{key_expr} AS key"]
+        if has_city:
+            exp_cols.extend(
+                [
+                    "if(dim = 2, region_raw, toLowCardinality('')) AS r_raw",
+                    "if(dim = 2, country_raw, toLowCardinality('')) AS c_raw",
+                ]
             )
-        if has_city:
-            tuples.append("(toUInt8(2), city, region_raw, country_raw)")
-        exp_cols = ["k.1 AS dim", "k.2 AS key"]
-        if has_city:
-            exp_cols.extend(["k.3 AS r_raw", "k.4 AS c_raw"])
-        exp_cols.append("elapsed")
+        exp_cols.append("assumeNotNull(elapsed) AS elapsed")
         if "reg" in dims:
             exp_cols.append("ottfb")
         exp_cols.extend(["is_b", "is_w"])
         cte = (
             f"{cte}, expanded AS (SELECT {', '.join(exp_cols)} FROM base "
-            f"ARRAY JOIN arrayFilter(x -> x.2 != '', [{', '.join(tuples)}]) AS k)"
+            f"ARRAY JOIN {dim_array} AS dim WHERE {dim_where})"
         )
         pop_col = "if(dim = 0, key, '') AS pop" if "pop" in dims else "'' AS pop"
         reg_col = "if(dim = 1, key, '') AS server_region" if "reg" in dims else "'' AS server_region"
@@ -1214,6 +1221,7 @@ def _build_latency_dim(
             else "'' AS city, '' AS region, '' AS country"
         )
         from_clause = f"FROM expanded GROUP BY {'dim, key, r_raw, c_raw' if has_city else 'dim, key'}"
+        elapsed_arg = "elapsed"
     else:
         pop_col = "pop" if "pop" in dims else "'' AS pop"
         reg_col = "server_region" if "reg" in dims else "'' AS server_region"
@@ -1228,10 +1236,12 @@ def _build_latency_dim(
             from_clause = "FROM base WHERE server_region != '' GROUP BY server_region"
         else:
             from_clause = "FROM base WHERE city != '' GROUP BY city, region, country"
+        elapsed_arg = "assumeNotNull(elapsed)"
     sql = (
         f"{cte} SELECT {g_pop} AS g_pop, {g_reg} AS g_reg, {g_city} AS g_city, "
         f"{pop_col}, {reg_col}, {city_cols}, "
-        f"{_P95}(elapsed, is_w) / 1000.0 AS w_p95, {_P95}(elapsed, is_b) / 1000.0 AS b_p95, "
+        f"quantileIf(0.95)({elapsed_arg}, is_w) / 1000.0 AS w_p95, "
+        f"quantileIf(0.95)({elapsed_arg}, is_b) / 1000.0 AS b_p95, "
         f"countIf(is_w){w_scale} AS w_total, countIf(is_b){b_scale} AS b_total, {ottfb_sel} "
         f"{from_clause} HAVING {' OR '.join(having)}"
     )
@@ -2572,31 +2582,25 @@ def _build_network_asn(
         return f"SELECT {metro_col} {metro_win_from} GROUP BY {metro_col} HAVING {win_count} >= 20"
 
     if use_inner_raw:
+        has_nah = "network_asn_health" in effective_active
+        has_amp = "asn_metro_performance" in effective_active
+        has_mdd = "metro_delivery_degradation" in effective_active
+        empty_str = "''" if is_v2 else "toLowCardinality('')"
         raw_proj: list[tuple[str, str]] = []
         base_proj: list[tuple[str, str]] = []
         if has_asn:
             raw_proj.append(("_asn", asn_str))
             if use_flag_asn:
-                asn_flags = [
-                    flag
-                    for det, flag in (("network_asn_health", "is_nah"), ("asn_metro_performance", "is_amp"))
-                    if det in effective_active
-                ]
-                base_proj.append(("asn_str", f"if({' OR '.join(asn_flags)}, _asn, '')" if has_metro else "_asn"))
+                base_proj.append(("_asn_eff", "_asn"))
             else:
-                base_proj.append(("asn_str", f"if(_asn != '' AND _asn IN ({_win_asns_sql()}), _asn, '')"))
+                base_proj.append(("_asn_eff", f"if(_asn != '' AND _asn IN ({_win_asns_sql()}), _asn, '')"))
         if has_metro:
             raw_proj.append(("_metro", metro_col))
             if use_flag_metro:
-                metro_flags = [
-                    flag
-                    for det, flag in (("asn_metro_performance", "is_amp"), ("metro_delivery_degradation", "is_mdd"))
-                    if det in effective_active
-                ]
-                base_proj.append(("metro", f"if({' OR '.join(metro_flags)}, _metro, '')" if has_asn else "_metro"))
+                base_proj.append(("_metro_eff", "_metro"))
             else:
-                base_proj.append(("metro", f"if(_metro != '' AND _metro IN ({_win_metros_sql()}), _metro, '')"))
-        if "network_asn_health" in effective_active:
+                base_proj.append(("_metro_eff", f"if(_metro != '' AND _metro IN ({_win_metros_sql()}), _metro, '')"))
+        if has_nah:
             nah_in_sql = (
                 _candidate_in_clause(asn_str, nah_cands, "cand_nah_asn", candidate_params)
                 if nah_cands
@@ -2613,6 +2617,7 @@ def _build_network_asn(
                 )
                 base_proj.extend(
                     [
+                        ("is_nah", "is_nah"),
                         ("ploss", "if(is_nah, _ploss, NULL)"),
                         ("rtt_var", "if(is_nah, _rtt_var, NULL)"),
                         ("retrans", "if(is_nah, _retrans, NULL)"),
@@ -2629,15 +2634,15 @@ def _build_network_asn(
                 )
                 base_proj.extend(
                     [
+                        ("is_nah", "is_nah"),
                         ("ploss", "if(is_nah AND _ploss != '', toFloat64OrNull(_ploss), NULL)"),
                         ("rtt_var", "if(is_nah AND _rtt_var != '', toFloat64OrNull(_rtt_var), NULL)"),
                         ("retrans", "if(is_nah AND _retrans != '', toFloat64OrNull(_retrans), NULL)"),
                     ]
                 )
-            sets.append("(asn_str)")
             prewhere_preds.append(f"({nah_in_sql})")
-        if "asn_metro_performance" in effective_active:
-            amp_parts = [f"{COLUMNS['country']} = 'US'", tcp_rtt_non_empty]
+        if has_amp:
+            amp_parts = [f"{COLUMNS['country']} = 'US'"]
             amp_parts.append(
                 _candidate_in_clause(asn_str, amp_asn_cands, "cand_amp_asn", candidate_params)
                 if amp_asn_cands
@@ -2648,47 +2653,50 @@ def _build_network_asn(
                 if amp_metro_cands
                 else metro_not_empty
             )
+            amp_parts.append(tcp_rtt_non_empty)
             amp_in_sql = " AND ".join(amp_parts)
             raw_proj.extend(
                 [
                     ("is_amp", f"({amp_in_sql})"),
                     ("_tcp_rtt", tcp_rtt_col if is_v2 else "custom_fields['tcp_rtt']"),
-                    ("country", COLUMNS["country"]),
                 ]
             )
             base_proj.extend(
                 [
+                    ("is_amp", "is_amp"),
                     (
                         "tcp_rtt",
-                        "if(is_amp, _tcp_rtt, NULL)" if is_v2 else "if(is_amp, toFloat64OrNull(_tcp_rtt), NULL)",
+                        "if(is_amp, ifNull(_tcp_rtt, 0.0), 0.0)"
+                        if is_v2
+                        else "if(is_amp, toFloat64OrZero(_tcp_rtt), 0.0)",
                     ),
-                    ("country", "country"),
                 ]
             )
-            sets.append("(asn_str, metro)")
             prewhere_preds.append(f"({amp_in_sql})")
-        if "metro_delivery_degradation" in effective_active:
+        if has_mdd:
             mdd_metro_sql = (
                 _candidate_in_clause(metro_col, mdd_metro_cands, "cand_mdd_metro", candidate_params)
                 if mdd_metro_cands
                 else metro_not_empty
             )
-            mdd_in_sql = f"{delivery_rate_non_empty} AND {mdd_metro_sql}"
+            mdd_in_sql = f"{mdd_metro_sql} AND {delivery_rate_non_empty}"
             raw_proj.extend(
                 [
                     ("is_mdd", f"({mdd_in_sql})"),
                     ("_delivery_rate", delivery_rate_col if is_v2 else "custom_fields['delivery_rate']"),
                 ]
             )
-            base_proj.append(
-                (
-                    "delivery_rate",
-                    "if(is_mdd, _delivery_rate, NULL)"
-                    if is_v2
-                    else "if(is_mdd, toFloat64OrNull(_delivery_rate), NULL)",
-                )
+            base_proj.extend(
+                [
+                    ("is_mdd", "is_mdd"),
+                    (
+                        "delivery_rate",
+                        "if(is_mdd, ifNull(_delivery_rate, 0.0), 0.0)"
+                        if is_v2
+                        else "if(is_mdd, toFloat64OrZero(_delivery_rate), 0.0)",
+                    ),
+                ]
             )
-            sets.append("(metro)")
             prewhere_preds.append(f"({mdd_in_sql})")
         base_proj.extend([("is_b", "is_b"), ("is_w", "is_w")])
         raw_cte, source = _base_cte(
@@ -2706,7 +2714,166 @@ def _build_network_asn(
             table=table,
         )
         base_select = ", ".join(alias if expr == alias else f"{expr} AS {alias}" for alias, expr in base_proj)
-        cte = f"{raw_cte}, base AS (SELECT {base_select} FROM raw)"
+
+        dim_entries: list[tuple[int, str]] = []
+        if has_nah:
+            nah_cond = "is_nah" if use_flag_asn else "is_nah AND _asn_eff != ''"
+            dim_entries.append((0, nah_cond))
+        if has_amp:
+            amp_cond = "is_amp AND tcp_rtt > 0"
+            if not use_flag_asn:
+                amp_cond += " AND _asn_eff != ''"
+            if not use_flag_metro:
+                amp_cond += " AND _metro_eff != ''"
+            dim_entries.append((1, amp_cond))
+        if has_mdd:
+            mdd_cond = "is_mdd AND delivery_rate > 0"
+            if not use_flag_metro:
+                mdd_cond += " AND _metro_eff != ''"
+            dim_entries.append((2, mdd_cond))
+        dim_array = f"[{', '.join(f'toUInt8({d})' for d, _ in dim_entries)}]"
+        if len(dim_entries) == 3:
+            dim_where = f"multiIf(dim = 0, {dim_entries[0][1]}, dim = 1, {dim_entries[1][1]}, {dim_entries[2][1]})"
+        else:
+            dim_where = f"if(dim = {dim_entries[0][0]}, {dim_entries[0][1]}, {dim_entries[1][1]})"
+
+        if has_nah and has_amp and has_mdd:
+            asn_dim_expr = f"if(dim IN (0, 1), _asn_eff, {empty_str}) AS asn_str"
+        elif has_nah and has_amp:
+            asn_dim_expr = "_asn_eff AS asn_str"
+        elif has_nah:
+            asn_dim_expr = f"if(dim = 0, _asn_eff, {empty_str}) AS asn_str"
+        else:
+            asn_dim_expr = f"if(dim = 1, _asn_eff, {empty_str}) AS asn_str"
+
+        if has_nah and has_amp and has_mdd:
+            metro_dim_expr = f"if(dim IN (1, 2), _metro_eff, {empty_str}) AS metro"
+        elif has_amp and has_mdd:
+            metro_dim_expr = "_metro_eff AS metro"
+        elif has_amp:
+            metro_dim_expr = f"if(dim = 1, _metro_eff, {empty_str}) AS metro"
+        else:
+            metro_dim_expr = f"if(dim = 2, _metro_eff, {empty_str}) AS metro"
+
+        exp_cols = ["dim", asn_dim_expr, metro_dim_expr]
+        if has_nah:
+            exp_cols.extend(["ploss", "rtt_var", "retrans"])
+        if has_amp and has_mdd:
+            exp_cols.append("multiIf(dim = 1, tcp_rtt, dim = 2, delivery_rate, 0.0) AS p50_val")
+        elif has_amp:
+            exp_cols.append("tcp_rtt AS p50_val")
+        else:
+            exp_cols.append("delivery_rate AS p50_val")
+        exp_cols.extend(["is_b", "is_w"])
+
+        inner_sel = ["dim", "asn_str", "metro"]
+        outer_sel = [
+            f"{'if(dim = 2, toUInt8(1), toUInt8(0))' if (has_mdd and (has_nah or has_amp)) else 'toUInt8(0)'} AS g_asn",
+            f"{'if(dim = 0, toUInt8(1), toUInt8(0))' if (has_nah and (has_amp or has_mdd)) else 'toUInt8(0)'} AS g_metro",
+            "asn_str",
+            "metro",
+        ]
+        outer_where: list[str] = []
+        if has_nah:
+            inner_sel.extend(
+                [
+                    "avgIf(ploss, dim = 0 AND is_w) AS w_ploss",
+                    "avgIf(ploss, dim = 0 AND is_b) AS b_ploss",
+                    "quantileIf(0.95)(rtt_var, dim = 0 AND is_w) AS w_jitter",
+                    "quantileIf(0.95)(rtt_var, dim = 0 AND is_b) AS b_jitter",
+                    "avgIf(retrans, dim = 0 AND is_w) AS w_retrans",
+                    "avgIf(retrans, dim = 0 AND is_b) AS b_retrans",
+                ]
+            )
+            outer_sel.extend(
+                [
+                    "w_ploss",
+                    "b_ploss",
+                    "w_jitter",
+                    "b_jitter",
+                    "w_retrans",
+                    "b_retrans",
+                    "_w_total AS nah_w_total",
+                    "_b_total AS nah_b_total",
+                ]
+            )
+            nah_guard = ""
+            if isinstance(nah_cands, list) and nah_cands and (asn_cands is None or set(nah_cands) != set(asn_cands)):
+                nah_guard = f" AND {_candidate_in_clause('asn_str', nah_cands, 'cand_nah_asn', candidate_params)}"
+            outer_where.append(
+                "(dim = 0 AND toInt64OrNull(asn_str) IS NOT NULL AND _w_total >= 50 AND _b_total >= 100 "
+                "AND ((coalesce(w_ploss, 0) >= 0.02 AND coalesce(w_ploss, 0) >= coalesce(b_ploss, 0) * 2 + 0.005) "
+                "OR (w_jitter >= b_jitter * 2 AND w_jitter - b_jitter >= 20000) "
+                f"OR (coalesce(w_retrans, 0) >= coalesce(b_retrans, 0) * 2 + 0.5)){nah_guard})"
+            )
+        if has_amp or has_mdd:
+            p50_w_cond = "dim > 0 AND is_w" if has_nah else "is_w"
+            p50_b_cond = "dim > 0 AND is_b" if has_nah else "is_b"
+            inner_sel.extend(
+                [
+                    f"quantileIf(0.50)(p50_val, {p50_w_cond}) AS _p50_w",
+                    f"quantileIf(0.50)(p50_val, {p50_b_cond}) AS _p50_b",
+                ]
+            )
+        inner_sel.extend([f"countIf(is_w){w_scale} AS _w_total", f"countIf(is_b){b_scale} AS _b_total"])
+        if has_amp:
+            outer_sel.extend(
+                [
+                    "_p50_w / 1000.0 AS amp_w_med",
+                    "_p50_b / 1000.0 AS amp_b_med",
+                    "_w_total AS amp_w_total",
+                    "_b_total AS amp_b_total",
+                ]
+            )
+            amp_guards = ""
+            if (
+                isinstance(amp_asn_cands, list)
+                and amp_asn_cands
+                and (asn_cands is None or set(amp_asn_cands) != set(asn_cands))
+            ):
+                amp_guards += f" AND {_candidate_in_clause('asn_str', amp_asn_cands, 'cand_amp_asn', candidate_params)}"
+            if (
+                isinstance(amp_metro_cands, list)
+                and amp_metro_cands
+                and (metro_cands is None or set(amp_metro_cands) != set(metro_cands))
+            ):
+                amp_guards += (
+                    f" AND {_candidate_in_clause('metro', amp_metro_cands, 'cand_amp_metro', candidate_params)}"
+                )
+            outer_where.append(
+                "(dim = 1 AND toInt64OrNull(asn_str) IS NOT NULL AND metro != '' "
+                "AND _w_total >= 20 AND _b_total >= 50 "
+                f"AND (_p50_w / 1000.0) >= (_p50_b / 1000.0) * 1.5 AND (_p50_w / 1000.0) - (_p50_b / 1000.0) >= 20{amp_guards})"
+            )
+        if has_mdd:
+            outer_sel.extend(
+                [
+                    "_p50_w AS mdd_w_med",
+                    "_p50_b AS mdd_b_med",
+                    "_w_total AS mdd_w_total",
+                    "_b_total AS mdd_b_total",
+                ]
+            )
+            mdd_guard = ""
+            if (
+                isinstance(mdd_metro_cands, list)
+                and mdd_metro_cands
+                and (metro_cands is None or set(mdd_metro_cands) != set(metro_cands))
+            ):
+                mdd_guard = f" AND {_candidate_in_clause('metro', mdd_metro_cands, 'cand_mdd_metro', candidate_params)}"
+            outer_where.append(
+                "(dim = 2 AND metro != '' AND _w_total >= 20 AND _b_total >= 50 "
+                f"AND _p50_w > 0 AND _p50_b > 0 AND _p50_w <= _p50_b * 0.5{mdd_guard})"
+            )
+
+        sql = (
+            f"{raw_cte}, base AS (SELECT {base_select} FROM raw), "
+            f"expanded AS (SELECT {', '.join(exp_cols)} FROM base ARRAY JOIN {dim_array} AS dim WHERE {dim_where}) "
+            f"SELECT {', '.join(outer_sel)} FROM ("
+            f"SELECT {', '.join(inner_sel)} FROM expanded GROUP BY dim, asn_str, metro"
+            f") WHERE {' OR '.join(outer_where)}"
+        )
+        return sql, source
     else:
         if has_asn:
             if use_flag_asn:

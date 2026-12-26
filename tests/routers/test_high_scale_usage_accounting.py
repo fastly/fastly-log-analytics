@@ -823,7 +823,292 @@ def test_usage_bandwidth_ignores_cdn_service_matching_logged_service(monkeypatch
     )
     assert called is False
     assert resp.complete is False
+    assert resp.reason == "cdn_service_id_matches_logged_service"
     assert resp.data == []
+
+
+def _frozen_datetime(fixed_now: datetime):
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now.astimezone(tz) if tz is not None else fixed_now.replace(tzinfo=None)
+
+    return _FrozenDatetime
+
+
+@pytest.mark.no_postgres
+def test_usage_bandwidth_day_stitches_incomplete_utc_tail_without_double_counting(monkeypatch):
+    from backend.routers import usage as usage_router
+
+    usage_router._USAGE_RESPONSE_MEMO.cache.clear()
+    fixed_now = datetime(2026, 12, 25, 15, 23, 30, tzinfo=UTC)
+    monkeypatch.setattr(usage_router, "datetime", _frozen_datetime(fixed_now))
+    monkeypatch.setattr(usage_router, "get_fastly_api_key", lambda _sid: "tok-test")
+    monkeypatch.setattr(usage_router, "api_key_or_mock", lambda tok: tok)
+
+    dec24 = int(datetime(2026, 12, 24, 0, 0, tzinfo=UTC).timestamp())
+    dec25_00 = int(datetime(2026, 12, 25, 0, 0, tzinfo=UTC).timestamp())
+    dec25_14 = int(datetime(2026, 12, 25, 14, 0, tzinfo=UTC).timestamp())
+    dec25_15 = int(datetime(2026, 12, 25, 15, 0, tzinfo=UTC).timestamp())
+    dec25_15_05 = int(datetime(2026, 12, 25, 15, 5, tzinfo=UTC).timestamp())
+    calls: list[tuple[str, int, int]] = []
+
+    def _fake_api(_svc, granularity, from_ts, to_ts, _metrics, _key):
+        calls.append((granularity, from_ts, to_ts))
+        if granularity == "day":
+            return {"data": [{"start_time": dec24, "bandwidth": 1000, "requests": 10}]}
+        if granularity == "hour":
+            return {
+                "data": [
+                    {"start_time": dec24 + 3600, "bandwidth": 99999, "requests": 999},
+                    {"start_time": dec25_00, "bandwidth": 200, "requests": 2},
+                    {"start_time": dec25_14, "bandwidth": 300, "requests": 3},
+                ]
+            }
+        if granularity == "minute":
+            return {
+                "data": [
+                    {"start_time": dec25_14 + 60, "bandwidth": 88888, "requests": 888},
+                    {"start_time": dec25_15, "bandwidth": 40, "requests": 4},
+                    {"start_time": dec25_15_05, "bandwidth": 50, "requests": 5},
+                ]
+            }
+        raise AssertionError(f"unexpected granularity: {granularity}")
+
+    monkeypatch.setattr(usage_router, "_fastly_api", _fake_api)
+    src = {
+        "name": "svc-tail-day",
+        "service_id": "svc-tail-day",
+        "logging_service_id": "log-tail-day",
+        "cdn_service_id": "cdn-tail-day",
+    }
+    resp = usage_router.usage_bandwidth(
+        start="2026-12-20T00:00:00Z",
+        end="2026-12-25T15:23:30Z",
+        by="day",
+        source=src,
+    )
+    assert [c[0] for c in calls] == ["day", "hour", "minute"]
+    assert resp.complete is True
+    assert resp.reason is None
+    by_day = {p.time: (p.bandwidth_bytes, p.requests) for p in resp.data}
+    assert by_day == {
+        "2026-12-24": (1000, 10),
+        "2026-12-25": (590, 14),
+    }
+    assert resp.total_bytes == 1590
+    assert resp.total_requests == 24
+
+    usage_router._USAGE_RESPONSE_MEMO.cache.clear()
+    calls.clear()
+
+    def _fake_api_with_day_overlap(_svc, granularity, from_ts, to_ts, _metrics, _key):
+        calls.append((granularity, from_ts, to_ts))
+        if granularity == "day":
+            return {
+                "data": [
+                    {"start_time": dec24, "bandwidth": 1000, "requests": 10},
+                    {"start_time": dec25_00, "bandwidth": 500, "requests": 5},
+                ]
+            }
+        raise AssertionError(f"must not fetch {granularity} when current day already returned")
+
+    monkeypatch.setattr(usage_router, "_fastly_api", _fake_api_with_day_overlap)
+    resp_overlap = usage_router.usage_bandwidth(
+        start="2026-12-20T00:00:00Z",
+        end="2026-12-25T15:23:30Z",
+        by="day",
+        source=src,
+    )
+    assert [c[0] for c in calls] == ["day"]
+    assert resp_overlap.total_bytes == 1500
+    assert resp_overlap.total_requests == 15
+
+
+@pytest.mark.no_postgres
+def test_usage_bandwidth_day_stitches_missing_yesterday_right_after_midnight(monkeypatch):
+    from backend.routers import usage as usage_router
+
+    usage_router._USAGE_RESPONSE_MEMO.cache.clear()
+    fixed_now = datetime(2026, 12, 26, 0, 52, 0, tzinfo=UTC)
+    monkeypatch.setattr(usage_router, "datetime", _frozen_datetime(fixed_now))
+    monkeypatch.setattr(usage_router, "get_fastly_api_key", lambda _sid: "tok-test")
+    monkeypatch.setattr(usage_router, "api_key_or_mock", lambda tok: tok)
+
+    dec24 = int(datetime(2026, 12, 24, 0, 0, tzinfo=UTC).timestamp())
+    dec25_00 = int(datetime(2026, 12, 25, 0, 0, tzinfo=UTC).timestamp())
+    dec26_00_05 = int(datetime(2026, 12, 26, 0, 5, tzinfo=UTC).timestamp())
+    calls: list[tuple[str, int, int]] = []
+
+    def _fake_api(_svc, granularity, from_ts, to_ts, _metrics, _key):
+        calls.append((granularity, from_ts, to_ts))
+        if granularity == "day":
+            return {"data": [{"start_time": dec24, "bandwidth": 1000, "requests": 10}]}
+        if granularity == "hour":
+            assert from_ts == dec25_00
+            return {"data": [{"start_time": dec25_00, "bandwidth": 400, "requests": 4}]}
+        if granularity == "minute":
+            return {"data": [{"start_time": dec26_00_05, "bandwidth": 75, "requests": 3}]}
+        raise AssertionError(f"unexpected granularity: {granularity}")
+
+    monkeypatch.setattr(usage_router, "_fastly_api", _fake_api)
+    resp = usage_router.usage_bandwidth(
+        start="2026-12-20T00:00:00Z",
+        end="2026-12-26T00:52:00Z",
+        by="day",
+        source={
+            "name": "svc-midnight",
+            "service_id": "svc-midnight",
+            "logging_service_id": "log-midnight",
+            "cdn_service_id": "cdn-midnight",
+        },
+    )
+    assert [c[0] for c in calls] == ["day", "hour", "minute"]
+    assert {p.time: (p.bandwidth_bytes, p.requests) for p in resp.data} == {
+        "2026-12-24": (1000, 10),
+        "2026-12-25": (400, 4),
+        "2026-12-26": (75, 3),
+    }
+
+
+@pytest.mark.no_postgres
+def test_usage_bandwidth_hour_stitches_current_utc_hour_minutes_without_double_counting(monkeypatch):
+    from backend.routers import usage as usage_router
+
+    usage_router._USAGE_RESPONSE_MEMO.cache.clear()
+    fixed_now = datetime(2026, 12, 25, 15, 23, 0, tzinfo=UTC)
+    monkeypatch.setattr(usage_router, "datetime", _frozen_datetime(fixed_now))
+    monkeypatch.setattr(usage_router, "get_fastly_api_key", lambda _sid: "tok-test")
+    monkeypatch.setattr(usage_router, "api_key_or_mock", lambda tok: tok)
+
+    h14 = int(datetime(2026, 12, 25, 14, 0, tzinfo=UTC).timestamp())
+    h15 = int(datetime(2026, 12, 25, 15, 0, tzinfo=UTC).timestamp())
+    calls: list[str] = []
+
+    def _fake_api(_svc, granularity, _from_ts, _to_ts, _metrics, _key):
+        calls.append(granularity)
+        if granularity == "hour":
+            return {"data": [{"start_time": h14, "bandwidth": 500, "requests": 5}]}
+        if granularity == "minute":
+            return {
+                "data": [
+                    {"start_time": h14 + 3540, "bandwidth": 9999, "requests": 99},
+                    {"start_time": h15, "bandwidth": 120, "requests": 1},
+                    {"start_time": h15 + 600, "bandwidth": 80, "requests": 2},
+                ]
+            }
+        raise AssertionError(f"unexpected granularity: {granularity}")
+
+    monkeypatch.setattr(usage_router, "_fastly_api", _fake_api)
+    resp = usage_router.usage_bandwidth(
+        start="2026-12-24T15:23:00Z",
+        end="2026-12-25T15:23:00Z",
+        by="hour",
+        source={
+            "name": "svc-tail-hour",
+            "service_id": "svc-tail-hour",
+            "logging_service_id": "log-tail-hour",
+            "cdn_service_id": "cdn-tail-hour",
+        },
+    )
+    assert calls == ["hour", "minute"]
+    assert resp.complete is True
+    assert resp.reason is None
+    assert {p.time: (p.bandwidth_bytes, p.requests) for p in resp.data} == {
+        "2026-12-25T14:00": (500, 5),
+        "2026-12-25T15:00": (200, 3),
+    }
+    assert resp.total_bytes == 700
+    assert resp.total_requests == 8
+
+
+@pytest.mark.no_postgres
+def test_usage_bandwidth_sets_reason_and_logs_warning_on_missing_cdn_and_tail_errors(monkeypatch, caplog):
+    import logging
+
+    from backend.routers import usage as usage_router
+
+    usage_router._USAGE_RESPONSE_MEMO.cache.clear()
+    fixed_now = datetime(2026, 12, 25, 15, 23, 0, tzinfo=UTC)
+    monkeypatch.setattr(usage_router, "datetime", _frozen_datetime(fixed_now))
+    monkeypatch.setattr(usage_router, "get_fastly_api_key", lambda _sid: "tok-test")
+    monkeypatch.setattr(usage_router, "api_key_or_mock", lambda tok: tok)
+
+    with caplog.at_level(logging.WARNING, logger=usage_router.logger.name):
+        missing = usage_router.usage_bandwidth(
+            start="2026-12-24T00:00:00Z",
+            end="2026-12-25T15:23:00Z",
+            by="hour",
+            source={"name": "svc-no-cdn", "service_id": "svc-no-cdn", "logging_service_id": "log-no-cdn"},
+        )
+    assert missing.complete is False
+    assert missing.reason == "cdn_service_id_missing"
+    assert any(r.levelno == logging.WARNING and "cdn_service_id" in r.getMessage() for r in caplog.records)
+
+    caplog.clear()
+    usage_router._USAGE_RESPONSE_MEMO.cache.clear()
+    h14 = int(datetime(2026, 12, 25, 14, 0, tzinfo=UTC).timestamp())
+
+    def _tail_boom(_svc, granularity, _from_ts, _to_ts, _metrics, _key):
+        if granularity == "hour":
+            return {"data": [{"start_time": h14, "bandwidth": 500, "requests": 5}]}
+        raise RuntimeError("HTTP 500 minute boom")
+
+    monkeypatch.setattr(usage_router, "_fastly_api", _tail_boom)
+    with caplog.at_level(logging.WARNING, logger=usage_router.logger.name):
+        partial = usage_router.usage_bandwidth(
+            start="2026-12-24T15:23:00Z",
+            end="2026-12-25T15:23:00Z",
+            by="hour",
+            source={
+                "name": "svc-tail-err",
+                "service_id": "svc-tail-err",
+                "logging_service_id": "log-tail-err",
+                "cdn_service_id": "cdn-tail-err",
+            },
+        )
+    assert partial.complete is False
+    assert partial.reason == "tail_minute_failed"
+    assert partial.total_bytes == 500
+    assert any(r.levelno == logging.WARNING and "minute" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.no_postgres
+def test_usage_log_activity_warns_and_returns_reason_on_platform_metrics_failure(monkeypatch, caplog):
+    import logging
+
+    from backend.routers import usage as usage_router
+
+    usage_router._USAGE_RESPONSE_MEMO.cache.clear()
+    usage_router._USAGE_LOG_ACTIVITY_CACHE.clear()
+    usage_router._USAGE_ROLLING_LOG_ACTIVITY_CACHE.clear()
+    monkeypatch.setattr(usage_router, "get_fastly_api_key", lambda _sid: "tok-test")
+    monkeypatch.setattr(usage_router, "api_key_or_mock", lambda tok: tok)
+    monkeypatch.setattr(
+        usage_router,
+        "_get_log_activity",
+        lambda *_args: {
+            "data": [{"time": "2026-12-20T10:00", "row_count": 12, "bytes": 340}],
+            "total_rows": 12,
+            "total_bytes": 340,
+            "granularity": "hour",
+        },
+    )
+
+    def _bad_metric(*_args, **_kwargs):
+        raise RuntimeError("HTTP 400 invalid metric")
+
+    monkeypatch.setattr(usage_router, "_fastly_api", _bad_metric)
+    with caplog.at_level(logging.WARNING, logger=usage_router.logger.name):
+        resp = usage_router.usage_log_activity(
+            source={"name": "svc-act-err", "service_id": "svc-act-err", "logging_service_id": "log-act-err"},
+            start="2026-12-20T10:00:00Z",
+            end="2026-12-20T11:00:00Z",
+            by="hour",
+        )
+    assert resp.total_rows == 12
+    assert resp.reason == "platform_metrics_failed"
+    assert any(r.levelno == logging.WARNING and "log_activity" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.no_postgres

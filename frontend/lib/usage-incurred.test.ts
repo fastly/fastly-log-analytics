@@ -137,7 +137,19 @@ describe('highScaleIncurredLines', () => {
     })
 
     expect(atFreeTier.find((line) => line.id === 'delivery')?.usd).toBe(0)
+    expect(atFreeTier.find((line) => line.id === 'delivery')?.freeTier).toEqual({
+      egressGbUsed: 0,
+      egressGbAllowance: 100,
+      requestsUsed: 1_000_000,
+      requestsAllowance: 1_000_000,
+      withinEgressFreeTier: true,
+      withinRequestsFreeTier: true,
+    })
     expect(aboveFreeTier.find((line) => line.id === 'delivery')?.usd).toBeCloseTo(0.01)
+    expect(aboveFreeTier.find((line) => line.id === 'delivery')?.freeTier).toMatchObject({
+      withinEgressFreeTier: true,
+      withinRequestsFreeTier: false,
+    })
   })
 
   it('bills vCPU above the included milliseconds per request at the configured rates', () => {
