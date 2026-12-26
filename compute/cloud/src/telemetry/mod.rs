@@ -845,6 +845,15 @@ pub struct LivePage {
     pub truncation_reason: Option<&'static str>,
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub struct MultiLivePage {
+    pub rows_by_kind: BTreeMap<String, Vec<Value>>,
+    pub next_cursor: Option<String>,
+    /// Sources were omitted, rather than represented by a continuation, at request limits.
+    pub truncated: bool,
+    pub truncation_reason: Option<&'static str>,
+}
+
 /// Backend calls left for the caller when a live read stops fetching sources.
 const LIVE_CALL_RESERVE: u32 = 4;
 /// Core Cache operations a live read leaves for the request's own telemetry.
@@ -898,6 +907,78 @@ struct LiveSourceCursor {
     key: Option<String>,
     offset: usize,
     hash: Option<String>,
+}
+
+const LIVE_MULTI_SOURCE_CURSOR_PREFIX: &str = "source-multi-v1:";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LiveMultiSourceCursor {
+    sid: String,
+    kinds: Vec<String>,
+    since: Option<i64>,
+    list: Option<String>,
+    done: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending: Vec<String>,
+    key: Option<String>,
+    offset: usize,
+    hash: Option<String>,
+}
+
+struct LiveSourceState {
+    list: Option<String>,
+    done: bool,
+    pending: Vec<String>,
+    key: Option<String>,
+    offset: usize,
+    hash: Option<String>,
+}
+
+impl LiveSourceState {
+    fn empty() -> Self {
+        Self {
+            list: None,
+            done: false,
+            pending: Vec::new(),
+            key: None,
+            offset: 0,
+            hash: None,
+        }
+    }
+
+    fn is_valid(&self, sid: &str, stem: &str) -> bool {
+        self.key
+            .as_ref()
+            .is_none_or(|key| outbox_bucket(key, sid).is_some())
+            && self.pending.len() <= LIVE_LIST_PAGE as usize
+            && self
+                .pending
+                .iter()
+                .all(|rest| outbox_bucket(&format!("{stem}{rest}"), sid).is_some())
+            && (self.key.is_some() || (self.offset == 0 && self.hash.is_none()))
+            && (self.offset == 0) == self.hash.is_none()
+    }
+}
+
+pub fn parse_outbox_kinds(raw: &str) -> Result<Vec<LogKind>, &'static str> {
+    if raw.is_empty() {
+        return Err("Empty kinds parameter.");
+    }
+    let mut parsed = BTreeSet::new();
+    for part in raw.split(',') {
+        if part.is_empty() {
+            return Err("Invalid kinds parameter.");
+        }
+        let Some(kind) = LogKind::parse(part) else {
+            return Err("Unknown log kind.");
+        };
+        if kind.tier() != Tier::Outbox {
+            return Err("Only outbox log kinds may be combined.");
+        }
+        parsed.insert(kind);
+    }
+    Ok(parsed.into_iter().collect())
 }
 
 /// Outbox keys fetched per list call while paging live sources. Listing one key per call spent
@@ -985,65 +1066,33 @@ fn has_other_kind_field(bytes: &[u8], text: &str) -> bool {
     false
 }
 
-fn line_may_match_kind(line: &str, kind: LogKind) -> bool {
+fn line_may_match_any_kind(line: &str, kinds: &[LogKind]) -> bool {
     let trimmed = line.trim();
     if !(trimmed.starts_with('{') && trimmed.ends_with('}')) {
         return true;
     }
-    if trimmed.contains(kind.as_str()) || trimmed.contains("\\u") {
+    if kinds.iter().any(|kind| trimmed.contains(kind.as_str())) || trimmed.contains("\\u") {
         return true;
     }
     !has_other_kind_field(trimmed.as_bytes(), trimmed)
 }
 
-fn read_live_sources(
+fn line_may_match_kind(line: &str, kind: LogKind) -> bool {
+    line_may_match_any_kind(line, &[kind])
+}
+
+fn read_live_sources_inner(
     runtime: &impl Runtime,
     sid: &str,
-    kind: LogKind,
+    kinds: &[LogKind],
     since: Option<i64>,
     limit: usize,
-    cursor: &str,
-) -> Result<LivePage, LiveReadError> {
+    state: &mut LiveSourceState,
+    mut on_row: impl FnMut(LogKind, Value),
+) -> Result<bool, LiveReadError> {
     let invalid = || LiveReadError::from("invalid_live_source_cursor");
-    if kind.tier() != Tier::Outbox || cursor.len() > 16 * 1024 {
-        return Err(invalid());
-    }
-    let mut state = if cursor == LIVE_SOURCE_CURSOR {
-        LiveSourceCursor {
-            sid: sid.into(),
-            kind: kind.as_str().into(),
-            since,
-            list: None,
-            done: false,
-            pending: Vec::new(),
-            key: None,
-            offset: 0,
-            hash: None,
-        }
-    } else {
-        let payload = cursor.strip_prefix("source-v1:").ok_or_else(invalid)?;
-        let payload = crate::auth::decode(payload).map_err(|_| invalid())?;
-        serde_json::from_slice::<LiveSourceCursor>(&payload).map_err(|_| invalid())?
-    };
     let stem = outbox_stem(sid);
-    if state.sid != sid
-        || state.kind != kind.as_str()
-        || state.since != since
-        || state
-            .key
-            .as_ref()
-            .is_some_and(|key| outbox_bucket(key, sid).is_none())
-        || state.pending.len() > LIVE_LIST_PAGE as usize
-        || state
-            .pending
-            .iter()
-            .any(|rest| outbox_bucket(&format!("{stem}{rest}"), sid).is_none())
-        || (state.key.is_none() && (state.offset != 0 || state.hash.is_some()))
-        || (state.offset == 0) != state.hash.is_none()
-    {
-        return Err(invalid());
-    }
-    let mut rows = Vec::new();
+    let mut emitted_rows = 0;
     let mut bytes_read = 0;
     let mut max_bucket_bytes = OUTBOX_VALUE_CAP;
     let mut scanned_rows = 0;
@@ -1058,14 +1107,9 @@ fn read_live_sources(
             }
         }
         if state.key.is_none() && state.done {
-            return Ok(LivePage {
-                rows,
-                next_cursor: None,
-                truncated: false,
-                truncation_reason: None,
-            });
+            return Ok(true);
         }
-        if rows.len() >= limit
+        if emitted_rows >= limit
             || scanned_rows >= MAX_PAGE
             || bytes_read >= LIVE_MAX_BYTES
             || calls >= crate::shell::KV_OP_BUDGET - LIVE_CALL_RESERVE
@@ -1074,16 +1118,7 @@ fn read_live_sources(
             if calls == 0 && scanned_rows == 0 {
                 return Err("live_source_budget_exhausted".into());
             }
-            let payload = serde_json::to_vec(&state).map_err(|_| invalid())?;
-            return Ok(LivePage {
-                rows,
-                next_cursor: Some(format!(
-                    "{LIVE_SOURCE_CURSOR}:{}",
-                    crate::auth::encode(&payload)
-                )),
-                truncated: false,
-                truncation_reason: None,
-            });
+            return Ok(false);
         }
         if state.key.is_none() {
             // Keep the backend's opaque cursor, not an assumed lexical start-after key.
@@ -1109,7 +1144,7 @@ fn read_live_sources(
         }
         let calls_left = (crate::shell::KV_OP_BUDGET - LIVE_CALL_RESERVE).saturating_sub(calls);
         let rt_left = crate::shell::kv_ops_remaining(runtime).saturating_sub(LIVE_CALL_RESERVE);
-        let rows_left = limit.saturating_sub(rows.len()).max(1);
+        let rows_left = limit.saturating_sub(emitted_rows).max(1);
         let bytes_left = LIVE_MAX_BYTES.saturating_sub(bytes_read);
         let bytes_batch = bytes_left.div_ceil(max_bucket_bytes).max(1);
         let batch_limit = (calls_left.min(rt_left).min(LIVE_GET_BATCH) as usize)
@@ -1160,14 +1195,14 @@ fn read_live_sources(
                 }
             }
             for line in body[state.offset..].split_inclusive('\n') {
-                if rows.len() >= limit || scanned_rows >= MAX_PAGE {
+                if emitted_rows >= limit || scanned_rows >= MAX_PAGE {
                     break;
                 }
                 state.offset += line.len();
                 if line.trim().is_empty() {
                     continue;
                 }
-                if !line_may_match_kind(line, kind) {
+                if !line_may_match_any_kind(line, kinds) {
                     continue;
                 }
                 let Value::Object(mut row) =
@@ -1175,10 +1210,12 @@ fn read_live_sources(
                 else {
                     return Err("invalid_live_source".into());
                 };
-                // Sources mix every kind; only lines of the asked kind spend the page, so a
-                // cron_runs read is not cut into dozens of pages by ingest_files rows. Bytes and
+                // Sources mix every kind; only lines of the asked kinds spend the page, so a
+                // cron_runs read is not cut into dozens of pages by unrelated rows. Bytes and
                 // calls still bound the work on the rest.
-                if row.get("kind").and_then(Value::as_str) == Some(kind.as_str()) {
+                let row_kind = row.get("kind").and_then(Value::as_str);
+                if let Some(matched) = kinds.iter().copied().find(|k| row_kind == Some(k.as_str()))
+                {
                     scanned_rows += 1;
                     let timestamp = row
                         .get("timestamp")
@@ -1186,7 +1223,8 @@ fn read_live_sources(
                         .ok_or("invalid_live_source")?;
                     if since.is_none_or(|since| timestamp >= since) {
                         row.remove("kind");
-                        rows.push(Value::Object(row));
+                        on_row(matched, Value::Object(row));
+                        emitted_rows += 1;
                     }
                 }
             }
@@ -1198,7 +1236,7 @@ fn read_live_sources(
                 hasher.update(&body.as_bytes()[start_offset..state.offset]);
                 state.hash = Some(hex::encode(hasher.finalize()));
             }
-            if rows.len() >= limit || scanned_rows >= MAX_PAGE || bytes_read >= LIVE_MAX_BYTES {
+            if emitted_rows >= limit || scanned_rows >= MAX_PAGE || bytes_read >= LIVE_MAX_BYTES {
                 let remaining: Vec<String> = iter.filter_map(|((_, rest), _)| rest).collect();
                 if !remaining.is_empty() {
                     state.pending.splice(0..0, remaining);
@@ -1207,6 +1245,187 @@ fn read_live_sources(
             }
         }
     }
+}
+
+fn read_live_sources(
+    runtime: &impl Runtime,
+    sid: &str,
+    kind: LogKind,
+    since: Option<i64>,
+    limit: usize,
+    cursor: &str,
+) -> Result<LivePage, LiveReadError> {
+    let invalid = || LiveReadError::from("invalid_live_source_cursor");
+    if kind.tier() != Tier::Outbox || cursor.len() > 16 * 1024 {
+        return Err(invalid());
+    }
+    let mut state = if cursor == LIVE_SOURCE_CURSOR {
+        LiveSourceState::empty()
+    } else {
+        let payload = cursor.strip_prefix("source-v1:").ok_or_else(invalid)?;
+        let payload = crate::auth::decode(payload).map_err(|_| invalid())?;
+        let parsed = serde_json::from_slice::<LiveSourceCursor>(&payload).map_err(|_| invalid())?;
+        if parsed.sid != sid || parsed.kind != kind.as_str() || parsed.since != since {
+            return Err(invalid());
+        }
+        LiveSourceState {
+            list: parsed.list,
+            done: parsed.done,
+            pending: parsed.pending,
+            key: parsed.key,
+            offset: parsed.offset,
+            hash: parsed.hash,
+        }
+    };
+    let stem = outbox_stem(sid);
+    if !state.is_valid(sid, &stem) {
+        return Err(invalid());
+    }
+    let mut rows = Vec::new();
+    let finished =
+        read_live_sources_inner(runtime, sid, &[kind], since, limit, &mut state, |_, row| {
+            rows.push(row)
+        })?;
+    if finished {
+        return Ok(LivePage {
+            rows,
+            next_cursor: None,
+            truncated: false,
+            truncation_reason: None,
+        });
+    }
+    let encoded = LiveSourceCursor {
+        sid: sid.into(),
+        kind: kind.as_str().into(),
+        since,
+        list: state.list,
+        done: state.done,
+        pending: state.pending,
+        key: state.key,
+        offset: state.offset,
+        hash: state.hash,
+    };
+    let payload = serde_json::to_vec(&encoded).map_err(|_| invalid())?;
+    Ok(LivePage {
+        rows,
+        next_cursor: Some(format!(
+            "{LIVE_SOURCE_CURSOR}:{}",
+            crate::auth::encode(&payload)
+        )),
+        truncated: false,
+        truncation_reason: None,
+    })
+}
+
+fn read_live_sources_multi(
+    runtime: &impl Runtime,
+    sid: &str,
+    kinds: &[LogKind],
+    since: Option<i64>,
+    limit: usize,
+    cursor: &str,
+) -> Result<MultiLivePage, LiveReadError> {
+    let invalid = || LiveReadError::from("invalid_live_source_cursor");
+    if kinds.is_empty()
+        || kinds.iter().any(|kind| kind.tier() != Tier::Outbox)
+        || cursor.len() > 16 * 1024
+    {
+        return Err(invalid());
+    }
+    let canonical: Vec<LogKind> = kinds
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let kind_names: Vec<String> = canonical
+        .iter()
+        .map(|kind| kind.as_str().to_owned())
+        .collect();
+    let mut state = if cursor == LIVE_SOURCE_CURSOR {
+        LiveSourceState::empty()
+    } else {
+        let payload = cursor
+            .strip_prefix(LIVE_MULTI_SOURCE_CURSOR_PREFIX)
+            .ok_or_else(invalid)?;
+        let payload = crate::auth::decode(payload).map_err(|_| invalid())?;
+        let parsed =
+            serde_json::from_slice::<LiveMultiSourceCursor>(&payload).map_err(|_| invalid())?;
+        if parsed.sid != sid || parsed.kinds != kind_names || parsed.since != since {
+            return Err(invalid());
+        }
+        LiveSourceState {
+            list: parsed.list,
+            done: parsed.done,
+            pending: parsed.pending,
+            key: parsed.key,
+            offset: parsed.offset,
+            hash: parsed.hash,
+        }
+    };
+    let stem = outbox_stem(sid);
+    if !state.is_valid(sid, &stem) {
+        return Err(invalid());
+    }
+    let mut rows_by_kind: BTreeMap<String, Vec<Value>> = kind_names
+        .iter()
+        .map(|name| (name.clone(), Vec::new()))
+        .collect();
+    let active_kinds: Vec<LogKind> = canonical
+        .into_iter()
+        .filter(|&kind| kind != LogKind::StorageInventory)
+        .collect();
+    if active_kinds.is_empty() {
+        return Ok(MultiLivePage {
+            rows_by_kind,
+            next_cursor: None,
+            truncated: false,
+            truncation_reason: None,
+        });
+    }
+    let finished = read_live_sources_inner(
+        runtime,
+        sid,
+        &active_kinds,
+        since,
+        limit,
+        &mut state,
+        |kind, row| {
+            rows_by_kind
+                .entry(kind.as_str().to_owned())
+                .or_default()
+                .push(row);
+        },
+    )?;
+    if finished {
+        return Ok(MultiLivePage {
+            rows_by_kind,
+            next_cursor: None,
+            truncated: false,
+            truncation_reason: None,
+        });
+    }
+    let encoded = LiveMultiSourceCursor {
+        sid: sid.into(),
+        kinds: kind_names,
+        since,
+        list: state.list,
+        done: state.done,
+        pending: state.pending,
+        key: state.key,
+        offset: state.offset,
+        hash: state.hash,
+    };
+    let payload = serde_json::to_vec(&encoded).map_err(|_| invalid())?;
+    Ok(MultiLivePage {
+        rows_by_kind,
+        next_cursor: Some(format!(
+            "{LIVE_MULTI_SOURCE_CURSOR_PREFIX}{}",
+            crate::auth::encode(&payload)
+        )),
+        truncated: false,
+        truncation_reason: None,
+    })
 }
 
 pub fn page_limit(requested: Option<usize>) -> usize {
@@ -1522,6 +1741,39 @@ fn read_live_cache(
 /// Cache consumers needing exhaustive coverage may start with `cursor=cache-v1`.
 /// That opt-in returns opaque, query-bound continuations; only a terminal page certifies
 /// the traversal finished. Legacy timestamp cursors are unchanged.
+fn normalize_since(since: Option<i64>) -> Option<i64> {
+    // Row timestamps are milliseconds. A seconds value would admit every row, so take a time
+    // after 2001 in seconds (a millisecond time in that range is from 1970-1973) as seconds.
+    since.map(|since| {
+        if (1_000_000_000..100_000_000_000).contains(&since) {
+            since.saturating_mul(1000)
+        } else {
+            since
+        }
+    })
+}
+
+/// Reads multiple outbox log kinds from shared `logq_<sid>_<bucket>` keys in one list/GET pass.
+pub fn read_live_multi(
+    runtime: &impl Runtime,
+    sid: &str,
+    kinds: &[LogKind],
+    since: Option<i64>,
+    limit: Option<usize>,
+    cursor: Option<&str>,
+) -> Result<MultiLivePage, LiveReadError> {
+    let since = normalize_since(since);
+    let limit = page_limit(limit);
+    read_live_sources_multi(
+        runtime,
+        sid,
+        kinds,
+        since,
+        limit,
+        cursor.unwrap_or(LIVE_SOURCE_CURSOR),
+    )
+}
+
 pub fn read_live(
     runtime: &impl Runtime,
     sid: &str,
@@ -1538,16 +1790,11 @@ pub fn read_live(
     {
         return Ok(LivePage::default());
     }
-    // Row timestamps are milliseconds. A seconds value would admit every row, so take a time
-    // after 2001 in seconds (a millisecond time in that range is from 1970-1973) as seconds.
-    let since = since.map(|since| {
-        if (1_000_000_000..100_000_000_000).contains(&since) {
-            since.saturating_mul(1000)
-        } else {
-            since
-        }
-    });
+    let since = normalize_since(since);
     let limit = page_limit(limit);
+    if cursor.is_some_and(|cursor| cursor.starts_with(LIVE_MULTI_SOURCE_CURSOR_PREFIX)) {
+        return Err("invalid_live_source_cursor".into());
+    }
     if let Some(cursor) = cursor.filter(|cursor| cursor.starts_with(LIVE_SOURCE_CURSOR)) {
         return read_live_sources(runtime, sid, kind, since, limit, cursor);
     }

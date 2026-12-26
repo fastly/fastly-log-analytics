@@ -1397,6 +1397,51 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             {
                 return Ok(Response::redirect("/admin"));
             }
+            if request.method == "GET" && path == "/api/logs/live" {
+                let user = user.as_ref().ok_or(AuthError::Unauthorized)?;
+                authorize_admin(user.role)?;
+                let query = crate::http::query_of(&request.path);
+                let param = |name: &str| crate::http::query_value(query, name);
+                let Some(kinds_raw) = param("kinds") else {
+                    return Ok(error(400, "Missing kinds parameter."));
+                };
+                let kinds = match crate::telemetry::parse_outbox_kinds(&kinds_raw) {
+                    Ok(kinds) => kinds,
+                    Err(msg) => return Ok(error(400, msg)),
+                };
+                let Some(service) = crate::admin::active_service(self.runtime).map_err(storage)?
+                else {
+                    return Ok(error(409, "No active service is provisioned."));
+                };
+                let page = crate::telemetry::read_live_multi(
+                    self.runtime,
+                    &service.service_id,
+                    &kinds,
+                    param("since").and_then(|v| v.parse().ok()),
+                    param("limit").and_then(|v| v.parse().ok()),
+                    param("cursor").as_deref(),
+                );
+                return Ok(match page {
+                    Ok(page) => {
+                        if let Some(reason) = page.truncation_reason {
+                            self.trace.borrow_mut().truncation_reason = Some(reason);
+                        }
+                        let mut body = json!({
+                            "rows_by_kind": page.rows_by_kind,
+                            "next_cursor": page.next_cursor,
+                            "truncated": page.truncated,
+                        });
+                        if let Some(reason) = page.truncation_reason {
+                            body["truncation_reason"] = json!(reason);
+                        }
+                        json_response(body)
+                    }
+                    Err(crate::telemetry::LiveReadError::SourceChanged) => {
+                        error(409, "Live log source changed.")
+                    }
+                    Err(_) => error(503, "Live log read failed."),
+                });
+            }
             if request.method == "GET" && path.starts_with("/api/logs/") && path.ends_with("/live")
             {
                 let user = user.as_ref().ok_or(AuthError::Unauthorized)?;
@@ -7419,5 +7464,168 @@ mod tests {
         );
         let idle_done = shell.finish_clock(&tick_request, idle_prepared);
         assert_eq!(idle_done.status, 200);
+    }
+
+    #[test]
+    fn multi_kind_live_route_enforces_auth_validates_kinds_and_matches_single_kind_headers() {
+        struct LiveShellRt {
+            inner: Platform,
+            gets: std::cell::Cell<u32>,
+        }
+        impl SetupStores for LiveShellRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for LiveShellRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Runtime::random(&self.inner)
+            }
+            fn now(&self) -> u64 {
+                100
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn kv_ops(&self) -> u32 {
+                self.gets.get()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                if key.starts_with("logq_") {
+                    self.gets.set(self.gets.get() + 1);
+                }
+                Runtime::admin_get(&self.inner, key)
+            }
+            fn kv_list(
+                &self,
+                prefix: &str,
+                cursor: Option<&str>,
+                limit: u32,
+            ) -> Result<KvPage, String> {
+                self.gets.set(self.gets.get() + 1);
+                Ok(KvPage::from_sorted_keys(
+                    self.inner.records.borrow().keys().cloned(),
+                    prefix,
+                    cursor,
+                    limit,
+                ))
+            }
+        }
+
+        let sid = "fixtureService12345678";
+        let p = platform(true);
+        seed_bootstrap_service(&p);
+        {
+            let mut records = p.records.borrow_mut();
+            let mut svc = records.remove("svc:fixtureService").expect("svc record");
+            svc.value["service_id"] = json!(sid);
+            records.insert(format!("svc:{sid}"), svc);
+            records.get_mut("admin:install").expect("install").value["service_id"] = json!(sid);
+            let since_ms = 1_700_000_750_000i64;
+            let key = crate::telemetry::outbox_key(sid, 1_700_000_700, None);
+            records.insert(
+                key,
+                crate::admin::Record {
+                    value: json!({
+                        "ndjson": format!(
+                            "{}\n{}\n",
+                            json!({"kind":"cron_runs","timestamp":since_ms,"event_id":"c1"}),
+                            json!({"kind":"ingest_files","timestamp":since_ms,"event_id":"i1"})
+                        )
+                    }),
+                    generation: "1".into(),
+                },
+            );
+        }
+        let rt = LiveShellRt {
+            inner: p,
+            gets: std::cell::Cell::new(0),
+        };
+        let (admin_state, admin_cookie) = signed_bootstrap_state(Role::Admin);
+        let admin_shell = Shell::new(&rt, &admin_state, &[]);
+        let admin_hdr = format!("fla_session={admin_cookie}");
+
+        let unauth = admin_shell.handle(&bootstrap_request(
+            "/api/logs/live?kinds=cron_runs,ingest_files",
+            None,
+        ));
+        assert_eq!(unauth.status, 401);
+
+        let (analyst_state, analyst_cookie) = signed_bootstrap_state(Role::Analyst);
+        let analyst_shell = Shell::new(&rt, &analyst_state, &[]);
+        let analyst_hdr = format!("fla_session={analyst_cookie}");
+        let forbidden = analyst_shell.handle(&bootstrap_request(
+            "/api/logs/live?kinds=cron_runs,ingest_files",
+            Some(&analyst_hdr),
+        ));
+        assert_eq!(forbidden.status, 403);
+
+        for bad_path in [
+            "/api/logs/live",
+            "/api/logs/live?kinds=",
+            "/api/logs/live?kinds=cron_runs,",
+            "/api/logs/live?kinds=cron_runs,bogus",
+            "/api/logs/live?kinds=fos_usage",
+            "/api/logs/live?kinds=cron_runs,fos_usage",
+        ] {
+            let resp = admin_shell.handle(&bootstrap_request(bad_path, Some(&admin_hdr)));
+            assert_eq!(resp.status, 400, "{bad_path}");
+            assert_eq!(
+                resp.headers.get("cache-control").map(String::as_str),
+                Some("private, no-store")
+            );
+        }
+
+        let single = admin_shell.handle(&bootstrap_request(
+            "/api/logs/cron_runs/live?since=1700000750000&limit=50&cursor=source-v1",
+            Some(&admin_hdr),
+        ));
+        assert_eq!(single.status, 200);
+
+        rt.gets.set(0);
+        let multi = admin_shell.handle(&bootstrap_request(
+            "/api/logs/live?kinds=cron_runs%2Cingest_files&since=1700000750000&limit=50&cursor=source-v1",
+            Some(&admin_hdr),
+        ));
+        assert_eq!(multi.status, 200);
+        assert_eq!(rt.gets.get(), 2);
+        for hdr in [
+            "cache-control",
+            "vary",
+            "surrogate-control",
+            "surrogate-key",
+        ] {
+            assert_eq!(
+                multi.headers.get(hdr),
+                single.headers.get(hdr),
+                "header {hdr}"
+            );
+        }
+        let body: Value = serde_json::from_slice(&multi.body).expect("multi live json");
+        assert_eq!(body["rows_by_kind"]["cron_runs"][0]["event_id"], "c1");
+        assert_eq!(body["rows_by_kind"]["ingest_files"][0]["event_id"], "i1");
+        assert!(body["next_cursor"].is_null());
+        assert_eq!(body["truncated"], false);
     }
 }
