@@ -1797,7 +1797,7 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
     assert "FROM request_insight_hourly_v2_repair FINAL WHERE " in scoped_sql
     assert (
         "AND (service_id, bucket_start, batch_id) IN ("
-        "SELECT service_id, bucket_start, batch_id FROM latest_markers)" in scoped_sql
+        "SELECT service_id, bucket_start, batch_id FROM latest_markers)" not in scoped_sql
     )
     assert scoped_sql.count("toDateTime(1000, 'UTC')") == 3
     with pytest.raises(ValueError, match="Unsupported rollup coverage table"):
@@ -1887,7 +1887,7 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
             assert "GROUP BY service_id, bucket_start, batch_id" in cov_sql_seen
             assert (
                 "AND (service_id, bucket_start, batch_id) IN ("
-                "SELECT service_id, bucket_start, batch_id FROM latest_markers)" in cov_sql_seen
+                "SELECT service_id, bucket_start, batch_id FROM latest_markers)" not in cov_sql_seen
             )
             assert f"FROM {ROLLUP_BASE_TABLE} WHERE " in cov_sql_seen
         else:
@@ -2108,7 +2108,7 @@ assert "max(repair_generation) AS repair_generation" in repaired_cov_sql
 assert "GROUP BY service_id, bucket_start, batch_id" in repaired_cov_sql
 assert (
     "AND (service_id, bucket_start, batch_id) IN ("
-    "SELECT service_id, bucket_start, batch_id FROM latest_markers)" in repaired_cov_sql
+    "SELECT service_id, bucket_start, batch_id FROM latest_markers)" not in repaired_cov_sql
 )
 repaired_err_params = next(p for q, p in repaired_calls if "/* insight:error_spikes */" in q)
 assert (repaired_err_params["rollup_start"], repaired_err_params["rollup_end"]) == (b_start, w_start)

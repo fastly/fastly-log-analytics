@@ -3964,7 +3964,7 @@ def test_every_detection_runs_and_query_is_visible_scoped_and_parameterized() ->
         assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
         assert "event_timestamp < {window_end:DateTime64(3)}" in sql
         window_only = (
-            qkey in {"batch_window_url", "batch_beaconing"}
+            qkey in {"batch_window_url", "batch_beaconing", "ddos_detection_events_buckets"}
             or qkey.endswith("_candidates")
             or (qkey in DETECTIONS and DETECTIONS[qkey].window_only)
             or qkey in {"repeated_patterns_fp", "impossible_distance"}
@@ -4280,6 +4280,11 @@ def _query_key_for(insight_id: str, queries: dict[str, tuple[str, dict[str, Any]
             return f"batch_{batch.name}"
         if f"batch_{batch.name}_candidates" in queries:
             return f"batch_{batch.name}_candidates"
+    if insight_id not in queries:
+        if insight_id == "crawler_disparity" and "crawler_disparity_candidates" in queries:
+            return "crawler_disparity_candidates"
+        if insight_id == "ddos_detection_events" and "ddos_detection_events_buckets" in queries:
+            return "ddos_detection_events_buckets"
     return insight_id
 
 

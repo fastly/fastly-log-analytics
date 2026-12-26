@@ -377,8 +377,8 @@ def coverage_sql_for_spans(
     )
     if scoped_effective and table == ROLLUP_TABLE:
         base_scope = " AND ".join(visible_fact_clauses("request", table=ROLLUP_BASE_TABLE))
-        # Aggregate repair_marker without FINAL (PK + version only) and push matching PKs into
-        # repair FINAL while keeping FINAL intact so duplicate inserts at the same generation cannot double-count.
+        # Aggregate repair_marker without FINAL (PK + version only) while keeping FINAL on
+        # repair so duplicate inserts at the same generation cannot double-count.
         return (
             "/* insight:rollup_coverage */ WITH latest_markers AS ("
             "SELECT service_id, bucket_start, batch_id, max(repair_generation) AS repair_generation "
@@ -403,9 +403,7 @@ def coverage_sql_for_spans(
             "SELECT service_id, bucket_start, batch_id, repair_generation, shape, row_count "
             f"FROM {ROLLUP_REPAIR_TABLE} FINAL WHERE {scope} "
             "AND bucket_start >= {coverage_start:DateTime64(3)} "
-            f"AND bucket_start < {{coverage_end:DateTime64(3)}}{span_clause} "
-            "AND (service_id, bucket_start, batch_id) IN ("
-            "SELECT service_id, bucket_start, batch_id FROM latest_markers)"
+            f"AND bucket_start < {{coverage_end:DateTime64(3)}}{span_clause}"
             ") AS r INNER JOIN latest_markers AS m "
             "ON r.service_id = m.service_id AND r.bucket_start = m.bucket_start "
             "AND r.batch_id = m.batch_id AND r.repair_generation = m.repair_generation"
