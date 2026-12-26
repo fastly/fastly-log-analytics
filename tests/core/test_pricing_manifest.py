@@ -107,9 +107,9 @@ def test_frontend_rate_files_match_pricing_manifest() -> None:
 
     incurred_src = (_REPO_ROOT / "frontend" / "lib" / "usage-incurred.ts").read_text(encoding="utf-8")
     assert f"CDN_FREE_EGRESS_GB_PER_MONTH = {manifest['cdn_free_egress_gb_per_month']}" in incurred_src
-    egress_req = str(manifest["cdn_free_requests_per_month"])
-    incurred_digits = incurred_src.replace("_", "")
-    assert f"CDN_FREE_REQUESTS_PER_MONTH = {egress_req}" in incurred_digits
+    req_match = re.search(r"CDN_FREE_REQUESTS_PER_MONTH\s*=\s*([0-9_]+)", incurred_src)
+    assert req_match is not None
+    assert int(req_match.group(1).replace("_", "")) == manifest["cdn_free_requests_per_month"]
     mode_block = re.search(r"INCURRED_PRICING_MODES\s*=\s*\{([^}]+)\}", incurred_src)
     assert mode_block is not None
     for product, mode in re.findall(r"(\w+):\s*'([^']+)'", mode_block.group(1)):
