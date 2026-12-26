@@ -169,8 +169,8 @@ _V4_MAPPED_PREFIX_SQL = "reinterpretAsUInt128(reinterpretAsFixedString(toIPv6(':
 _FULL_CTE_SORTS = frozenset({"unique_urls", "median_rtt_ms"})
 _INDEX_FAST_SORTS = frozenset({"req_count", "session_start", "session_end", "ip", "ja4"})
 _GAP_BUCKET_SECONDS = 1800
-_MAX_SESSION_GAP_SPANS = 16
-_MAX_SESSION_GAP_BUCKETS = 24
+_MAX_SESSION_GAP_SPANS = 4
+_MAX_SESSION_GAP_BUCKETS = 4
 
 
 def _coalesce_30m_spans(buckets: list[datetime]) -> tuple[tuple[datetime, datetime], ...]:
@@ -483,14 +483,30 @@ def _build_session_rollup_cte(
             toInt64(max(b_max_ms)) AS b_max_ms,
             toUInt64(sum(b_reqs)) AS b_reqs
         FROM {SESSION_GAP_BUCKETS_TABLE}
-        WHERE service_id={{service_id:String}}
-          AND publication_state='visible'
-          AND {sess_fence}
+        PREWHERE service_id={{service_id:String}}
           AND gap_bucket >= {{sgb_start:DateTime64(3)}}
           AND gap_bucket < {{sgb_end:DateTime64(3)}}{gap_exclude_sql}
+          AND publication_state='visible'
+        WHERE {sess_fence}
         GROUP BY has_ip, client_ip, ja4, gap_bucket"""
     ]
-    raw_spans = [*edges, *gap_spans]
+    raw_spans: list[tuple[datetime, datetime]] = []
+    for span_start, span_end in sorted([*edges, *gap_spans]):
+        if span_end <= span_start:
+            continue
+        if (
+            raw_spans
+            and span_start <= raw_spans[-1][1]
+            and (
+                table == REQUEST_FACTS_V2_TABLE
+                or not is_real_ch
+                or bool(raw_spans[-1][0].microsecond or raw_spans[-1][1].microsecond)
+                == bool(span_start.microsecond or span_end.microsecond)
+            )
+        ):
+            raw_spans[-1] = (raw_spans[-1][0], max(raw_spans[-1][1], span_end))
+        else:
+            raw_spans.append((span_start, span_end))
     if raw_spans:
         is_v2 = table == REQUEST_FACTS_V2_TABLE
         has_ip_expr = "toUInt8(isNotNull(client_ip))" if is_v2 else "toUInt8(isNotNull(toIPv6OrNull(client_ip)))"
