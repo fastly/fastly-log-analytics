@@ -5,6 +5,7 @@ import {
   resetUsageEndpointsCache,
   type UsageAdapterDeps,
 } from "./usage-adapter";
+import * as telemetryClient from "./telemetry/client";
 import * as computeUsageModule from "./usage/computeUsage";
 import { fixtureUsageInput } from "./usage/fixtures";
 import * as usageSummary from "./usage/summary";
@@ -68,6 +69,7 @@ describe("usage-adapter", () => {
       complete: true,
       provenance: "cloud:ingest_files",
     });
+    vi.spyOn(telemetryClient, "prefetchLive").mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -282,5 +284,131 @@ describe("usage-adapter", () => {
     expect(invSpy).toHaveBeenCalledTimes(1);
     expect(fosSpy).toHaveBeenCalledTimes(1);
     expect(ingestSpy).toHaveBeenCalledTimes(1);
+    expect(telemetryClient.prefetchLive).toHaveBeenCalledTimes(1);
+  });
+
+  it("prefetches ingest_files/live alongside inventoryRead, ignores prefetch errors, and aborts prefetch on inventory failure, parent abort, or non-default min_billed_days", async () => {
+    vi.spyOn(computeUsageModule, "usageComputeBillingWithStatus").mockResolvedValue({
+      billing: null,
+      status: "unavailable",
+      reason: "stats_unavailable",
+      unavailable_reason: "stats_unavailable",
+    });
+
+    const expectedPrefetchFromMs = from - fixtureUsageInput.settings.min_billed_days * 86_400_000;
+    let releaseInventory!: () => void;
+    const inventoryGate = new Promise<void>((resolve) => {
+      releaseInventory = resolve;
+    });
+    vi.mocked(usageSummary.fetchCloudStorageInventory).mockImplementationOnce(async () => {
+      await inventoryGate;
+      return {
+        intervals: [],
+        complete: true,
+        snapshotId: "snap-1",
+        observedAt: from,
+        provenance: "cloud:inventory",
+      };
+    });
+    let prefetchSignal: AbortSignal | undefined;
+    const prefetchSpy = vi
+      .mocked(telemetryClient.prefetchLive)
+      .mockImplementationOnce(async (_kind, _fromMs, opts) => {
+        prefetchSignal = opts?.signal;
+        throw new Error("transient prefetch error");
+      });
+
+    const deps = makeDeps();
+    const resPromise = dispatchCloudUsageRequest(
+      new Request(`http://localhost/api/usage/current-storage?${qs}`),
+      "/api/usage/current-storage",
+      new URLSearchParams(qs),
+      "GET",
+      undefined,
+      0,
+      deps,
+    );
+    await Promise.resolve();
+    expect(prefetchSpy).toHaveBeenCalledTimes(1);
+    expect(prefetchSpy).toHaveBeenCalledWith("ingest_files", expectedPrefetchFromMs, {
+      user: expect.any(String),
+      role: expect.any(String),
+      signal: expect.any(AbortSignal),
+    });
+    expect(usageSummary.fetchIngestDeletedIntervals).not.toHaveBeenCalled();
+    releaseInventory();
+    const res = await resPromise;
+    expect(res!.status).toBe(200);
+    expect(usageSummary.fetchIngestDeletedIntervals).toHaveBeenCalledTimes(1);
+    expect(prefetchSignal?.aborted).toBe(false);
+
+    // Non-default min_billed_days aborts speculative prefetch cleanly.
+    let nonDefaultPrefetchSignal: AbortSignal | undefined;
+    prefetchSpy.mockImplementationOnce(async (_kind, _fromMs, opts) => {
+      nonDefaultPrefetchSignal = opts?.signal;
+      await new Promise(() => {});
+    });
+    vi.mocked(usageSummary.fetchUsageSettings).mockResolvedValueOnce({
+      ...fixtureUsageInput.settings,
+      min_billed_days: 7,
+    });
+    const resNonDefault = await dispatchCloudUsageRequest(
+      new Request(`http://localhost/api/usage/current-storage?${qs}`),
+      "/api/usage/current-storage",
+      new URLSearchParams(qs),
+      "GET",
+      undefined,
+      0,
+      deps,
+    );
+    expect(resNonDefault!.status).toBe(200);
+    expect(nonDefaultPrefetchSignal?.aborted).toBe(true);
+
+    // Inventory failure aborts speculative prefetch cleanly.
+    let failInvPrefetchSignal: AbortSignal | undefined;
+    prefetchSpy.mockImplementationOnce(async (_kind, _fromMs, opts) => {
+      failInvPrefetchSignal = opts?.signal;
+      await new Promise(() => {});
+    });
+    vi.mocked(usageSummary.fetchCloudStorageInventory).mockRejectedValueOnce(new Error("inventory boom"));
+    await expect(
+      dispatchCloudUsageRequest(
+        new Request(`http://localhost/api/usage/current-storage?${qs}`),
+        "/api/usage/current-storage",
+        new URLSearchParams(qs),
+        "GET",
+        undefined,
+        0,
+        deps,
+      ),
+    ).rejects.toThrow("inventory boom");
+    expect(failInvPrefetchSignal?.aborted).toBe(true);
+
+    // Parent abort aborts speculative prefetch cleanly.
+    let parentAbortPrefetchSignal: AbortSignal | undefined;
+    prefetchSpy.mockImplementationOnce(async (_kind, _fromMs, opts) => {
+      parentAbortPrefetchSignal = opts?.signal;
+      await new Promise(() => {});
+    });
+    vi.mocked(usageSummary.fetchCloudStorageInventory).mockImplementationOnce(async (opts) => {
+      await new Promise<void>((_resolve, reject) => {
+        opts?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+      });
+      throw new Error("unreachable");
+    });
+    const ac = new AbortController();
+    const abortedPromise = dispatchCloudUsageRequest(
+      new Request(`http://localhost/api/usage/current-storage?${qs}`, { signal: ac.signal }),
+      "/api/usage/current-storage",
+      new URLSearchParams(qs),
+      "GET",
+      undefined,
+      0,
+      deps,
+    );
+    await new Promise((r) => setTimeout(r, 5));
+    ac.abort();
+    await expect(abortedPromise).rejects.toThrow();
+    expect(parentAbortPrefetchSignal?.aborted).toBe(true);
   });
 });

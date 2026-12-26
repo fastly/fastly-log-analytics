@@ -585,6 +585,16 @@ async function readLive(
   return joinInFlightLiveRead(created, signal);
 }
 
+export async function prefetchLive(
+  source: OpsSource,
+  kind: OpsKind,
+  fromMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!source.cacheScope || !Number.isFinite(fromMs)) return;
+  await readLive(source, kind, fromMs, signal);
+}
+
 async function mapLimit<T>(
   items: T[],
   fn: (item: T) => Promise<void>,

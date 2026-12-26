@@ -8,6 +8,7 @@ import { dashboardCacheIdentity } from "../dashboard/sources";
 import type { IngestConvertedEntry } from "./ingest-lifecycle";
 import {
   normalizeOpsColumns,
+  prefetchLive as prefetchLiveInline,
   readFosDeletions as readFosDeletionsInline,
   readIngestLifecycle as readIngestLifecycleInline,
   readLogs as readLogsInline,
@@ -53,9 +54,17 @@ type WorkerRequest =
       pageLoadId: string | null;
       identity: OpsIdentity;
       reportApiCalls?: boolean;
+    }
+  | {
+      id: number;
+      op: "prefetchLive";
+      options: { kind: OpsKind; fromMs: number; serviceId?: string };
+      pageLoadId: string | null;
+      identity: OpsIdentity;
+      reportApiCalls?: boolean;
     };
 
-type WorkerResult = LogResult | IngestLifecycleResult | FosDeletionsResult;
+type WorkerResult = LogResult | IngestLifecycleResult | FosDeletionsResult | undefined;
 
 type WorkerMessage =
   | { id: number; type: "result"; result: WorkerResult }
@@ -138,6 +147,55 @@ class OpsWorkerClient extends BaseWorkerRpcClient<WorkerMessage> {
       identity,
       (opts) => this.runFoldWithProgress("fosDeletions", opts, identity, readFosDeletionsInline),
     );
+  }
+
+  runPrefetchLive(
+    options: { kind: OpsKind; fromMs: number; serviceId?: string; signal?: AbortSignal },
+    identity: OpsIdentity,
+  ): Promise<void> {
+    if (options.signal?.aborted) {
+      return Promise.reject(abortError("Aborted"));
+    }
+    const worker = this.getWorker(this.handleMessage);
+    const reportApiCalls = useDebugStore.getState().apiCallsEnabled;
+    if (!worker) {
+      return prefetchLiveInline(
+        browserOpsSource(
+          typeof window !== "undefined" ? window.location.origin : "",
+          identity,
+          {
+            getPageLoadId: () => getPageLoadId() ?? "",
+            serviceId: options.serviceId,
+            onApiCall: reportApiCalls
+              ? (call) => {
+                  const state = useDebugStore.getState();
+                  if (state.apiCallsEnabled) state.addApiCall(call);
+                }
+              : undefined,
+          },
+        ),
+        options.kind,
+        options.fromMs,
+        options.signal,
+      );
+    }
+    const id = this.allocateId();
+    const { signal, ...serializable } = options;
+    return new Promise<void>((resolve, reject) => {
+      this.resolvers.set(id, () => resolve());
+      this.registerJob(id, worker, signal, reject, () => {
+        this.resolvers.delete(id);
+      });
+      const req: WorkerRequest = {
+        id,
+        op: "prefetchLive",
+        options: serializable,
+        pageLoadId: getPageLoadId(),
+        identity,
+        reportApiCalls,
+      };
+      worker.postMessage(req);
+    });
   }
 
   private async runFoldWithLoading<TOptions extends { onProgress?: (progress: RunProgress) => void }, TResult>(
@@ -1136,6 +1194,37 @@ export function readFosDeletions(
         identity,
       ),
   });
+}
+
+export function prefetchLive(
+  kind: OpsKind,
+  fromMs: number,
+  options?: {
+    user?: string;
+    role?: string;
+    serviceId?: string;
+    signal?: AbortSignal;
+  },
+): Promise<void> {
+  if (options?.signal?.aborted) {
+    return Promise.reject(abortError("Aborted"));
+  }
+  if (!Number.isFinite(fromMs)) {
+    return Promise.resolve();
+  }
+  const identity = currentOpsIdentity({
+    user: options?.user,
+    role: options?.role,
+  });
+  return getClient().runPrefetchLive(
+    {
+      kind,
+      fromMs,
+      ...(options?.serviceId !== undefined ? { serviceId: options.serviceId } : {}),
+      signal: options?.signal,
+    },
+    identity,
+  );
 }
 
 export function opsLogRange(

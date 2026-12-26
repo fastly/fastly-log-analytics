@@ -3,6 +3,7 @@ import type { DuckDBReadContext } from "./dashboard/duckdb";
 import { queryOrHeaderServiceId } from "./query-params";
 import type { CloudBudgetError } from "./range-loader";
 import { cloudRumUsage, cloudRumUsageChunked } from "./rum-wire";
+import { prefetchLive } from "./telemetry/client";
 import {
   assertOpsEpoch,
   currentOpsCacheEpoch,
@@ -184,9 +185,10 @@ async function storageBillingIntervals(
   const defaultHistEnd = histEndFor(defaultWindow);
   const defaultCovers = fromMs <= defaultWindow.from && toMs >= defaultWindow.to;
 
-  // Start settingsRead and speculative historical fos_usage immediately alongside inventoryRead,
-  // scoping readFosDeletions strictly before [fromMs, toMs] so it never duplicates the summary
-  // fos_usage scan. Wait for inventoryRead before dispatching speculative ingest lifecycle scans.
+  // Start settingsRead, speculative historical fos_usage, and ingest_files/live prefetch
+  // immediately alongside inventoryRead, scoping readFosDeletions strictly before [fromMs, toMs]
+  // so it never duplicates the summary fos_usage scan. Wait for inventoryRead before dispatching
+  // the full speculative ingest lifecycle scan (which depends on inventory outputsFromMs).
   const settingsRead = fetchUsageSettings(signal);
   settingsRead.catch(() => {});
   const speculativeController = new AbortController();
@@ -196,6 +198,11 @@ async function storageBillingIntervals(
   } else {
     signal.addEventListener("abort", onParentAbort, { once: true });
   }
+  const speculativeIngestLive = prefetchLive("ingest_files", defaultWindow.from, {
+    ...identity,
+    signal: speculativeController.signal,
+  });
+  speculativeIngestLive.catch(() => {});
   const speculativeFosRead =
     defaultCovers || !(defaultWindow.from < defaultHistEnd)
       ? null

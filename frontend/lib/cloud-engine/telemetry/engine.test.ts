@@ -6,6 +6,7 @@ import {
   fnv1a32,
   OPS_PROJECTED_MIN_BYTES,
   OpsRangeUnsupportedError,
+  prefetchLive,
   readFosDeletions,
   readIngestLifecycle,
   readLogs,
@@ -3260,6 +3261,91 @@ describe("tagged compact files (Rust parity)", () => {
     const second = await readLogs(src, { kind: "fos_usage", ...reqRange });
     expect(liveCalls).toBe(2);
     expect(second.rows.map((r) => r.event_id)).toEqual(["e-2"]);
+    clearOpsDecodedCache();
+  });
+
+  it("prefetchLive warms settledLiveReads, coalesces in-flight reads with readIngestLifecycle, survives prefetch abort while joined, skips uncached/non-finite calls, and does not poison cache on error", async () => {
+    clearOpsDecodedCache();
+    let liveCalls = 0;
+    let releaseLive!: () => void;
+    let liveGate = new Promise<void>((resolve) => {
+      releaseLive = resolve;
+    });
+    let failNext = false;
+    let abortedSignals = 0;
+    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const origJson = src.fetchJson;
+    const t0 = DAY_MS;
+    const t1 = DAY_MS + DAY_MS;
+    src.fetchJson = async <T,>(url: string, sig?: AbortSignal): Promise<T> => {
+      if (url.includes("/live")) {
+        liveCalls += 1;
+        sig?.addEventListener("abort", () => {
+          abortedSignals += 1;
+        }, { once: true });
+        await liveGate;
+        if (sig?.aborted) throw new DOMException("Aborted", "AbortError");
+        if (failNext) throw new Error("live boom");
+        return {
+          rows: [
+            {
+              timestamp: t0 + 1000,
+              event_id: `ev-${liveCalls}`,
+              raw_key: "raw/a.zst",
+              raw_size: 512,
+              status: "raw_deleted",
+              raw_deleted: true,
+              raw_deleted_at: t0 + 2000,
+              state_version: 2,
+            },
+          ],
+          next_cursor: null,
+          truncated: false,
+        } as T;
+      }
+      return (await origJson(url, sig)) as T;
+    };
+    const isoRange = { from: new Date(t0).toISOString(), to: new Date(t1).toISOString() };
+
+    // Missing cacheScope or non-finite fromMs skips HTTP completely.
+    await prefetchLive(src, "ingest_files", t0);
+    src.cacheScope = "prefetch-live-scope";
+    await prefetchLive(src, "ingest_files", Number.NaN);
+    expect(liveCalls).toBe(0);
+
+    // 1. In-flight coalescing: readIngestLifecycle joins running prefetchLive (1 HTTP call),
+    // and aborting prefetchLive's signal does not abort the shared request.
+    const prefetchCtrl = new AbortController();
+    const prefetchPromise = prefetchLive(src, "ingest_files", t0, prefetchCtrl.signal);
+    const lifecyclePromise = readIngestLifecycle(src, isoRange);
+    await new Promise((r) => setTimeout(r, 5));
+    expect(liveCalls).toBe(1);
+    prefetchCtrl.abort();
+    await expect(prefetchPromise).rejects.toMatchObject({ name: "AbortError" });
+    expect(abortedSignals).toBe(0);
+    releaseLive();
+    const joinedResult = await lifecyclePromise;
+    expect(liveCalls).toBe(1);
+    expect(joinedResult.bytes).toBe(512);
+
+    // 2. Settled warmup: a fresh prefetchLive warms settledLiveReads so subsequent readIngestLifecycle makes 0 extra HTTP calls.
+    clearOpsDecodedCache();
+    liveGate = Promise.resolve();
+    await prefetchLive(src, "ingest_files", t0);
+    expect(liveCalls).toBe(2);
+    const warmResult = await readIngestLifecycle(src, isoRange);
+    expect(liveCalls).toBe(2);
+    expect(warmResult.bytes).toBe(512);
+
+    // 3. Failed prefetchLive rejects without poisoning settledLiveReads; real read retries and succeeds.
+    clearOpsDecodedCache();
+    failNext = true;
+    await expect(prefetchLive(src, "ingest_files", t0)).rejects.toThrow("live boom");
+    expect(liveCalls).toBe(3);
+    failNext = false;
+    const recovered = await readIngestLifecycle(src, isoRange);
+    expect(liveCalls).toBe(4);
+    expect(recovered.bytes).toBe(512);
     clearOpsDecodedCache();
   });
 });
