@@ -1048,6 +1048,79 @@ fn top_timed<'a, T>(
     )
 }
 
+#[inline]
+fn json_str_is_plain(s: &str) -> bool {
+    !s.bytes().any(|b| b == b'"' || b == b'\\' || b < 0x20)
+}
+
+fn append_json_pair(out: &mut String, a: &str, b: &str) {
+    if json_str_is_plain(a) && json_str_is_plain(b) {
+        out.reserve(a.len() + b.len() + 7);
+        out.push_str("[\"");
+        out.push_str(a);
+        out.push_str("\",\"");
+        out.push_str(b);
+        out.push_str("\"]");
+    } else {
+        out.push_str(&serde_json::to_string(&(a, b)).expect("strings serialize"));
+    }
+}
+
+fn append_json_pair_i64(out: &mut String, a: &str, b: i64) {
+    let mut num = [0u8; 24];
+    let b_str = std::str::from_utf8(fmt_i64_ascii(b, &mut num)).expect("ASCII digits");
+    append_json_pair(out, a, b_str);
+}
+
+fn append_json_triple_opt(out: &mut String, a: &str, b: Option<&str>, c: &str) {
+    if json_str_is_plain(a) && b.is_none_or(json_str_is_plain) && json_str_is_plain(c) {
+        let b_len = b.map_or(4, |s| s.len() + 2);
+        out.reserve(a.len() + b_len + c.len() + 8);
+        out.push_str("[\"");
+        out.push_str(a);
+        match b {
+            Some(bs) => {
+                out.push_str("\",\"");
+                out.push_str(bs);
+                out.push_str("\",\"");
+            }
+            None => out.push_str("\",null,\""),
+        }
+        out.push_str(c);
+        out.push_str("\"]");
+    } else {
+        out.push_str(&serde_json::to_string(&(a, b, c)).expect("strings serialize"));
+    }
+}
+
+fn extract_ranked<K, T, L>(
+    mut rows: Vec<(K, T)>,
+    mut order: Vec<(usize, i64, L)>,
+    keep: usize,
+    cmp_label: impl Fn(&L, &L) -> std::cmp::Ordering,
+) -> Vec<(L, T)> {
+    rank(
+        &mut order,
+        |a, b| b.1.cmp(&a.1).then_with(|| cmp_label(&a.2, &b.2)),
+        keep,
+    );
+    let mut extract: Vec<(usize, usize)> = order
+        .iter()
+        .enumerate()
+        .map(|(rank_idx, &(row_idx, _, _))| (row_idx, rank_idx))
+        .collect();
+    extract.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut vals: Vec<Option<T>> = (0..order.len()).map(|_| None).collect();
+    for (row_idx, rank_idx) in extract {
+        vals[rank_idx] = Some(rows.swap_remove(row_idx).1);
+    }
+    order
+        .into_iter()
+        .zip(vals)
+        .map(|((_, _, label), v)| (label, v.expect("selected row extracted")))
+        .collect()
+}
+
 fn top_rendered_items<K, T>(
     items: impl IntoIterator<Item = (K, T)>,
     requests: impl Fn(&T) -> i64,
@@ -1057,34 +1130,160 @@ fn top_rendered_items<K, T>(
     let rows: Vec<(K, T)> = items.into_iter().collect();
     let total: i64 = rows.iter().map(|(_, v)| requests(v)).sum();
     let truncated = rows.len() > keep;
-    let mut kept: Vec<(String, T)> = if keep == 0 || rows.is_empty() {
-        Vec::new()
-    } else if rows.len() <= keep {
-        rows.into_iter().map(|(k, v)| (format_key(&k), v)).collect()
+    if keep == 0 || rows.is_empty() {
+        return (Vec::new(), total, truncated);
+    }
+    let order: Vec<(usize, i64, String)> = if rows.len() <= keep {
+        rows.iter()
+            .enumerate()
+            .map(|(idx, (k, v))| (idx, requests(v), format_key(k)))
+            .collect()
     } else {
         let mut counts: Vec<i64> = rows.iter().map(|(_, v)| requests(v)).collect();
         let (_, &mut cutoff, _) = counts.select_nth_unstable_by(keep - 1, |a, b| b.cmp(a));
-        rows.into_iter()
-            .filter(|(_, v)| requests(v) >= cutoff)
-            .map(|(k, v)| (format_key(&k), v))
+        rows.iter()
+            .enumerate()
+            .filter_map(|(idx, (k, v))| {
+                let n = requests(v);
+                (n >= cutoff).then(|| (idx, n, format_key(k)))
+            })
             .collect()
     };
-    rank(
-        &mut kept,
-        |a, b| {
-            requests(&b.1)
-                .cmp(&requests(&a.1))
-                .then_with(|| a.0.cmp(&b.0))
-        },
-        keep,
-    );
+    let kept = extract_ranked(rows, order, keep, Ord::cmp);
     (kept, total, truncated)
 }
 
+type RankedArenaRows<K, T> = (Vec<(K, T)>, Vec<(usize, usize, usize)>, i64, bool);
+
+fn top_rendered_items_into<K, T>(
+    items: impl IntoIterator<Item = (K, T)>,
+    requests: impl Fn(&T) -> i64,
+    keep: usize,
+    arena: &mut String,
+    mut format_key: impl FnMut(&K, &mut String),
+) -> RankedArenaRows<K, T> {
+    arena.clear();
+    let rows: Vec<(K, T)> = items.into_iter().collect();
+    let total: i64 = rows.iter().map(|(_, v)| requests(v)).sum();
+    let truncated = rows.len() > keep;
+    if keep == 0 || rows.is_empty() {
+        return (rows, Vec::new(), total, truncated);
+    }
+    let mut order: Vec<(usize, i64, usize, usize)> = if rows.len() <= keep {
+        let mut out = Vec::with_capacity(rows.len());
+        for (idx, (k, v)) in rows.iter().enumerate() {
+            let start = arena.len();
+            format_key(k, arena);
+            out.push((idx, requests(v), start, arena.len()));
+        }
+        out
+    } else {
+        let mut counts: Vec<i64> = rows.iter().map(|(_, v)| requests(v)).collect();
+        let (_, &mut cutoff, _) = counts.select_nth_unstable_by(keep - 1, |a, b| b.cmp(a));
+        let mut out = Vec::new();
+        for (idx, (k, v)) in rows.iter().enumerate() {
+            let n = requests(v);
+            if n >= cutoff {
+                let start = arena.len();
+                format_key(k, arena);
+                out.push((idx, n, start, arena.len()));
+            }
+        }
+        out
+    };
+    rank(
+        &mut order,
+        |a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| arena[a.2..a.3].cmp(&arena[b.2..b.3]))
+        },
+        keep,
+    );
+    let kept = order
+        .into_iter()
+        .map(|(row_idx, _, start, end)| (row_idx, start, end))
+        .collect();
+    (rows, kept, total, truncated)
+}
+
 type DeferredTimedRows<T> = (Vec<String>, Vec<(usize, i64, T)>, i64, bool);
+type DeferredTimedArena = (Vec<(usize, usize)>, Vec<(usize, i64, usize)>, i64, bool);
 type CityCellKey<'a> = (Option<&'a str>, &'a str);
 type PairedCityCells<'a> = FastMap<(i64, Option<&'a str>, &'a str), (MapCell, Option<MapCell>)>;
 type CityCellRows<'a> = Vec<((i64, CityCellKey<'a>), MapCell)>;
+
+fn rank_timed_deferred_slice<R, K, A>(
+    rows: &[R],
+    extract: impl Fn(&R) -> Option<(i64, K, &A)>,
+    requests: impl Fn(&A) -> i64,
+    keep: usize,
+    arena: &mut String,
+    mut format_key: impl FnMut(&K, &mut String),
+) -> DeferredTimedArena
+where
+    K: Copy + Eq + std::hash::Hash,
+{
+    arena.clear();
+    let mut totals: FastMap<K, i64> = FastMap::default();
+    for r in rows {
+        if let Some((_, k, v)) = extract(r) {
+            *totals.entry(k).or_default() += requests(v);
+        }
+    }
+    let total: i64 = totals.values().sum();
+    let truncated = totals.len() > keep;
+    if keep == 0 || totals.is_empty() {
+        return (Vec::new(), Vec::new(), total, truncated);
+    }
+    let mut kept_keys: Vec<(K, i64, usize, usize)> = if totals.len() <= keep {
+        let mut out = Vec::with_capacity(totals.len());
+        for (k, n) in totals {
+            let start = arena.len();
+            format_key(&k, arena);
+            out.push((k, n, start, arena.len()));
+        }
+        out
+    } else {
+        let mut counts: Vec<i64> = totals.values().copied().collect();
+        let (_, &mut cutoff, _) = counts.select_nth_unstable_by(keep - 1, |a, b| b.cmp(a));
+        let mut out = Vec::new();
+        for (k, n) in totals {
+            if n >= cutoff {
+                let start = arena.len();
+                format_key(&k, arena);
+                out.push((k, n, start, arena.len()));
+            }
+        }
+        out
+    };
+    rank(
+        &mut kept_keys,
+        |a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| arena[a.2..a.3].cmp(&arena[b.2..b.3]))
+        },
+        keep,
+    );
+    let order: FastMap<K, usize> = kept_keys
+        .iter()
+        .enumerate()
+        .map(|(at, &(k, _, _, _))| (k, at))
+        .collect();
+    let mut kept_rows: Vec<(usize, i64, usize)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(row_idx, r)| {
+            let (step, k, _) = extract(r)?;
+            Some((*order.get(&k)?, step, row_idx))
+        })
+        .collect();
+    kept_rows.sort_unstable_by_key(|r| (r.0, r.1));
+    let labels = kept_keys
+        .into_iter()
+        .map(|(_, _, start, end)| (start, end))
+        .collect();
+    (labels, kept_rows, total, truncated)
+}
 
 fn top_timed_deferred<K: Copy + Eq + std::hash::Hash, T>(
     items: impl IntoIterator<Item = ((i64, K), T)>,
@@ -1092,16 +1291,17 @@ fn top_timed_deferred<K: Copy + Eq + std::hash::Hash, T>(
     keep: usize,
     mut format_key: impl FnMut(&K) -> String,
 ) -> DeferredTimedRows<T> {
-    let rows: Vec<((i64, K), T)> = items.into_iter().collect();
+    let mut rows: Vec<((i64, K), T)> = items.into_iter().collect();
     let mut totals: FastMap<K, i64> = FastMap::default();
     for ((_, k), v) in &rows {
         *totals.entry(*k).or_default() += requests(v);
     }
     let total: i64 = totals.values().sum();
     let truncated = totals.len() > keep;
-    let kept_keys: Vec<(K, String)> = if keep == 0 || totals.is_empty() {
-        Vec::new()
-    } else if totals.len() <= keep {
+    if keep == 0 || totals.is_empty() {
+        return (Vec::new(), Vec::new(), total, truncated);
+    }
+    let kept_keys: Vec<(K, String)> = if totals.len() <= keep {
         top_keys(
             totals.into_iter().map(|(k, n)| (k, n, format_key(&k))),
             keep,
@@ -1122,11 +1322,27 @@ fn top_timed_deferred<K: Copy + Eq + std::hash::Hash, T>(
         .enumerate()
         .map(|(at, (k, _))| (*k, at))
         .collect();
-    let mut kept: Vec<(usize, i64, T)> = rows
-        .into_iter()
-        .filter_map(|((step, k), v)| Some((*order.get(&k)?, step, v)))
+    let mut row_order: Vec<(usize, i64, usize)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(row_idx, ((step, k), _))| Some((*order.get(k)?, *step, row_idx)))
         .collect();
-    kept.sort_unstable_by_key(|r| (r.0, r.1));
+    row_order.sort_unstable_by_key(|r| (r.0, r.1));
+    let mut extract: Vec<(usize, usize)> = row_order
+        .iter()
+        .enumerate()
+        .map(|(out_idx, &(_, _, row_idx))| (row_idx, out_idx))
+        .collect();
+    extract.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut vals: Vec<Option<T>> = (0..row_order.len()).map(|_| None).collect();
+    for (row_idx, out_idx) in extract {
+        vals[out_idx] = Some(rows.swap_remove(row_idx).1);
+    }
+    let kept: Vec<(usize, i64, T)> = row_order
+        .into_iter()
+        .zip(vals)
+        .map(|((rank_idx, step, _), v)| (rank_idx, step, v.expect("selected row extracted")))
+        .collect();
     let labels = kept_keys.into_iter().map(|(_, s)| s).collect();
     (labels, kept, total, truncated)
 }
@@ -1386,11 +1602,59 @@ struct FilteredDayValue {
     ipv6: [i64; 2],
 }
 
-#[derive(Default)]
 struct FilteredEntry {
     agg: FilteredAgg,
     days: Vec<(i64, FilteredDayValue)>,
     steps: Vec<(i64, [i64; 5])>,
+    recent_days: [u16; 2],
+    recent_steps: [u16; 4],
+}
+
+impl Default for FilteredEntry {
+    fn default() -> Self {
+        Self {
+            agg: FilteredAgg::default(),
+            days: Vec::new(),
+            steps: Vec::new(),
+            recent_days: [u16::MAX; 2],
+            recent_steps: [u16::MAX; 4],
+        }
+    }
+}
+
+#[inline]
+fn cached_bucket_idx<V, const N: usize>(
+    entries: &[(i64, V)],
+    recent: &mut [u16; N],
+    key: i64,
+) -> Option<usize> {
+    for slot in 0..N {
+        let idx = recent[slot];
+        if idx == u16::MAX {
+            break;
+        }
+        let u = idx as usize;
+        if u < entries.len() && entries[u].0 == key {
+            if slot > 0 {
+                recent[..=slot].rotate_right(1);
+            }
+            return Some(u);
+        }
+    }
+    let idx = entries.iter().position(|(b, _)| *b == key)?;
+    if idx < u16::MAX as usize {
+        recent.rotate_right(1);
+        recent[0] = idx as u16;
+    }
+    Some(idx)
+}
+
+#[inline]
+fn record_recent_bucket<const N: usize>(recent: &mut [u16; N], idx: usize) {
+    if idx < u16::MAX as usize {
+        recent.rotate_right(1);
+        recent[0] = idx as u16;
+    }
 }
 
 #[derive(Default)]
@@ -1451,12 +1715,9 @@ impl FilteredEntry {
         caps: &[usize; FILTERED_VALUE_METRICS.len()],
         meta: &mut [FvMeta; FILTERED_VALUE_METRICS.len()],
     ) {
-        let day_slot = if self.days.last().is_some_and(|(b, _)| *b == day) {
-            self.days.last_mut()
-        } else {
-            self.days.iter_mut().find(|(b, _)| *b == day)
-        };
-        if let Some((_, dv)) = day_slot {
+        let day_idx = cached_bucket_idx(&self.days, &mut self.recent_days, day);
+        if let Some(idx) = day_idx {
+            let dv = &mut self.days[idx].1;
             let bit = 1u8 << cache_idx;
             if dv.cache_present & bit != 0 {
                 dv.cache[cache_idx as usize].add(body_opt, tp_elapsed);
@@ -1508,15 +1769,12 @@ impl FilteredEntry {
             }
             if any {
                 self.days.push((day, dv));
+                record_recent_bucket(&mut self.recent_days, self.days.len() - 1);
             }
         }
-        let step_slot = if self.steps.last().is_some_and(|(b, _)| *b == step) {
-            self.steps.last_mut()
-        } else {
-            self.steps.iter_mut().find(|(b, _)| *b == step)
-        };
-        if let Some((_, counts)) = step_slot {
-            let c = &mut counts[proto_idx as usize];
+        let step_idx = cached_bucket_idx(&self.steps, &mut self.recent_steps, step);
+        if let Some(idx) = step_idx {
+            let c = &mut self.steps[idx].1[proto_idx as usize];
             if *c > 0 || meta[2].admit(step, caps[2]) {
                 *c += 1;
             }
@@ -1524,6 +1782,7 @@ impl FilteredEntry {
             let mut counts = [0i64; 5];
             counts[proto_idx as usize] = 1;
             self.steps.push((step, counts));
+            record_recent_bucket(&mut self.recent_steps, self.steps.len() - 1);
         }
     }
 }
@@ -1731,8 +1990,9 @@ fn write_v3<'a>(
         .map(|p| (0..p.values.len()).map(|_| None).collect())
         .unwrap_or_default();
     let mut net_maps = FilteredNetMaps::default();
-    let mut last_proto_bucket: Option<(&'a str, u8)> = None;
-    let mut last_ct: Option<(&'a str, Option<usize>)> = None;
+    let mut proto_bucket_cache: [(&'a str, u8); KEY_CACHE_LEN] = [("", 0); KEY_CACHE_LEN];
+    let mut ct_cache: [(&'a str, Option<u8>); KEY_CACHE_LEN] = [("", None); KEY_CACHE_LEN];
+    let mut pop_keys: Vec<Key<'a>> = Vec::new();
     let mut pivot_to_net: Vec<Option<u8>> = Vec::new();
     if let Some(pivot) = status_pivot {
         pivot_to_net.reserve(pivot.values.len());
@@ -1846,6 +2106,12 @@ fn write_v3<'a>(
                     None
                 }
             });
+            pop_keys.clear();
+            if pop_str_col.is_none() {
+                if let Some(col) = &pop_col {
+                    col.for_each_key(i, true, |key| pop_keys.push(key));
+                }
+            }
             let n = Net {
                 status,
                 s5: status.is_some_and(|s| (500..=599).contains(&s)),
@@ -1882,6 +2148,12 @@ fn write_v3<'a>(
                     if let Some(p) = pop_single {
                         dims[*k]
                             .get_or_insert_mut(DimKey::K(Key::S(p)))
+                            .add(&n, false, false);
+                    }
+                } else if fi == 0 {
+                    for &key in &pop_keys {
+                        dims[*k]
+                            .get_or_insert_mut(DimKey::K(key))
                             .add(&n, false, false);
                     }
                 } else if fi == 2 && edge_bool_is_redge {
@@ -1978,7 +2250,16 @@ fn write_v3<'a>(
             let encoding = c.encoding.get(i, true);
             let (asset_type, is_cmpr) = classify_url_ext(path);
             let (cache_raw, cache_state_net) = r.net_cache_state(i, true);
-            let cache_key = ascii_case(cache_raw.unwrap_or("UNKNOWN"), true);
+            let cache_key = match cache_raw {
+                None => Cow::Borrowed("UNKNOWN"),
+                Some(s) if s.eq_ignore_ascii_case("HIT") => Cow::Borrowed("HIT"),
+                Some(s) if s.eq_ignore_ascii_case("MISS") => Cow::Borrowed("MISS"),
+                Some(s) if s.eq_ignore_ascii_case("PASS") => Cow::Borrowed("PASS"),
+                Some(s) if s.eq_ignore_ascii_case("SYNTH") => Cow::Borrowed("SYNTH"),
+                Some(s) if s.eq_ignore_ascii_case("ERROR") => Cow::Borrowed("ERROR"),
+                Some(s) if s.eq_ignore_ascii_case("UNKNOWN") => Cow::Borrowed("UNKNOWN"),
+                Some(s) => ascii_case(s, true),
+            };
             let (enc_norm, is_comp) = classify_encoding(encoding);
             let ttfb_ms = c.ttfb_ms.get(i).unwrap_or(0.0);
             let origin = c.origin_ms.get(i).unwrap_or(0.0);
@@ -2070,14 +2351,14 @@ fn write_v3<'a>(
                             .or_default()
                             .add_dim(&n, false, true);
                     }
-                } else if let Some(pop_col) = &pop_col {
-                    pop_col.for_each_key(i, true, |key| {
+                } else {
+                    for key in &pop_keys {
                         net_maps
                             .pop
                             .entry((sid, key.render()))
                             .or_default()
                             .add_dim(&n, false, true);
-                    });
+                    }
                 }
                 net_maps
                     .proto
@@ -2140,8 +2421,10 @@ fn write_v3<'a>(
                     if pop_single.is_some() {
                         net_maps.mark_net_overflow(2);
                     }
-                } else if let Some(pop_col) = &pop_col {
-                    pop_col.for_each_key(i, true, |_| net_maps.mark_net_overflow(2));
+                } else {
+                    for _ in &pop_keys {
+                        net_maps.mark_net_overflow(2);
+                    }
                 }
                 net_maps.mark_net_overflow(3);
                 net_maps.mark_net_overflow(4);
@@ -2170,14 +2453,16 @@ fn write_v3<'a>(
                 other => other,
             };
             let proto_idx = match proto_non_empty {
-                Some(raw) => match last_proto_bucket {
-                    Some((prev, idx)) if prev == raw => idx,
-                    _ => {
+                Some(raw) => {
+                    let slot = &mut proto_bucket_cache[key_slot(&Key::S(raw))];
+                    if slot.0 == raw {
+                        slot.1
+                    } else {
                         let idx = filtered_proto_bucket_idx(Some(raw));
-                        last_proto_bucket = Some((raw, idx));
+                        *slot = (raw, idx);
                         idx
                     }
-                },
+                }
                 None => 0,
             };
             let tls_idx = filtered_tls_state_idx(tls_col, i);
@@ -2327,7 +2612,7 @@ fn write_v3<'a>(
                     continue;
                 }
                 if k == 4 && proto_is_filter_col {
-                    if let Some(pv) = proto_raw.filter(|s| !s.is_empty()) {
+                    if let Some(pv) = proto_non_empty {
                         let entry = filtered_state.entries[4].entry(Key::S(pv)).or_default();
                         entry.agg.add(&n, elapsed, rate);
                         entry.add_fv(
@@ -2433,21 +2718,21 @@ fn write_v3<'a>(
                 }
             }
             if let Some(raw_ct) = c.content_type.get(i, true) {
-                let ct_idx = match last_ct {
-                    Some((prev, val)) if prev == raw_ct => val,
-                    _ => {
-                        let norm = compute_common::str::normalize_content_type(raw_ct);
-                        let val = content_type_idx(norm);
-                        debug_assert!(
-                            norm.is_empty() || val.is_some(),
-                            "unmapped content_type {norm:?}"
-                        );
-                        last_ct = Some((raw_ct, val));
-                        val
-                    }
+                let slot = &mut ct_cache[key_slot(&Key::S(raw_ct))];
+                let ct_idx = if slot.0 == raw_ct {
+                    slot.1
+                } else {
+                    let norm = compute_common::str::normalize_content_type(raw_ct);
+                    let val = content_type_idx(norm).map(|v| v as u8);
+                    debug_assert!(
+                        norm.is_empty() || val.is_some(),
+                        "unmapped content_type {norm:?}"
+                    );
+                    *slot = (raw_ct, val);
+                    val
                 };
                 if let Some(idx) = ct_idx {
-                    let entry = filtered_state.content_type_entries[idx]
+                    let entry = filtered_state.content_type_entries[usize::from(idx)]
                         .get_or_insert_with(FilteredEntry::default);
                     entry.agg.add(&n, elapsed, rate);
                     entry.add_fv(
@@ -2487,10 +2772,10 @@ fn write_v3<'a>(
                             .or_default()
                             .add(&o, false);
                     }
-                } else if let Some(col) = &pop_col {
-                    col.for_each_key(i, true, |key| {
+                } else {
+                    for key in &pop_keys {
                         origin_pops.entry(key.render()).or_default().add(&o, false);
-                    });
+                    }
                 }
             }
             let minute = ts.div_euclid(MINUTE_MS) * MINUTE_MS;
@@ -3239,10 +3524,16 @@ fn emit_filtered_net_field<'a, K>(
     overflow: bool,
     overflow_reqs: i64,
     hist_bufs: &mut [Vec<u8>; 2],
-    format_key: impl Fn(&K) -> String,
+    arena: &mut String,
+    format_key: impl Fn(&K, &mut String),
 ) {
-    let (kept, total, truncated) =
-        top_rendered_items(items, |a| a.requests, filtered_net_cap(field), format_key);
+    let (rows, kept, total, truncated) = top_rendered_items_into(
+        items,
+        |a| a.requests,
+        filtered_net_cap(field),
+        arena,
+        format_key,
+    );
     push_total(
         out,
         bucket,
@@ -3251,26 +3542,32 @@ fn emit_filtered_net_field<'a, K>(
         total + overflow_reqs,
         truncated || overflow,
     );
-    for (value, agg) in &kept {
-        agg.push(out, bucket, field, value, hist_bufs);
+    for (row_idx, start, end) in kept {
+        rows[row_idx]
+            .1
+            .push(out, bucket, field, &arena[start..end], hist_bufs);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_filtered_net_series_field<'a, K: Copy + Eq + std::hash::Hash>(
+fn emit_filtered_net_series_field<'a, R, K: Copy + Eq + std::hash::Hash>(
     out: &mut Out,
     bucket: i64,
     field: &str,
-    items: impl IntoIterator<Item = ((i64, K), FilteredNetSeriesAgg<'a>)>,
+    rows: &[R],
+    extract: impl Fn(&R) -> Option<(i64, K, &FilteredNetSeriesAgg<'a>)>,
     overflow: bool,
     overflow_reqs: i64,
     rtt_buf: &mut Vec<u8>,
-    format_key: impl Fn(&K) -> String,
+    arena: &mut String,
+    format_key: impl Fn(&K, &mut String),
 ) {
-    let (labels, kept, total, truncated) = top_timed_deferred(
-        items,
+    let (labels, kept, total, truncated) = rank_timed_deferred_slice(
+        rows,
+        &extract,
         |a| a.requests,
         filtered_net_series_cap(field),
+        arena,
         format_key,
     );
     push_total(
@@ -3281,8 +3578,10 @@ fn emit_filtered_net_series_field<'a, K: Copy + Eq + std::hash::Hash>(
         total + overflow_reqs,
         truncated || overflow,
     );
-    for (rank_idx, step, agg) in &kept {
-        agg.push(out, *step, field, &labels[*rank_idx], rtt_buf);
+    for (rank_idx, step, row_idx) in kept {
+        let (_, _, agg) = extract(&rows[row_idx]).expect("ranked row present");
+        let (start, end) = labels[rank_idx];
+        agg.push(out, step, field, &arena[start..end], rtt_buf);
     }
 }
 
@@ -3325,7 +3624,7 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
                 .enumerate()
                 .filter_map(move |(ci, agg)| Some(((sid as u8, NET_CONNECTIONS[ci]), agg?)))
         });
-    let s_overall = s_overall_steps
+    let s_overall_rows: Vec<_> = s_overall_steps
         .into_iter()
         .zip(s_overall)
         .flat_map(|(step, by_sid)| {
@@ -3333,20 +3632,13 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
                 .into_iter()
                 .enumerate()
                 .filter_map(move |(sid, agg)| Some(((step, sid as u8), agg?)))
-        });
-    let mut s_city_all: Vec<(NetSeriesCityKey<'_>, FilteredNetSeriesAgg<'_>)> =
-        Vec::with_capacity(s_city.len());
-    let mut s_metro_city: Vec<(NetSeriesCityKey<'_>, FilteredNetSeriesAgg<'_>)> = Vec::new();
-    for (k, (all, metro)) in s_city {
-        s_city_all.push((k, all));
-        if let Some(m) = metro {
-            s_metro_city.push((k, m));
-        }
-    }
+        })
+        .collect();
+    let s_asn_rows: Vec<_> = s_asn.into_iter().collect();
+    let s_city_rows: Vec<_> = s_city.into_iter().collect();
     let mut hist_bufs: [Vec<u8>; 2] = Default::default();
+    let mut key_arena = String::new();
     let s = |sid: u8| statuses[sid as usize].as_str();
-    let pair =
-        |sid: u8, dim: &str| serde_json::to_string(&(s(sid), dim)).expect("strings serialize");
     emit_filtered_net_field(
         out,
         bucket,
@@ -3355,7 +3647,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow[0],
         net_overflow_reqs[0],
         &mut hist_bufs,
-        |&(sid, v)| pair(sid, v),
+        &mut key_arena,
+        |&(sid, v), buf| append_json_pair(buf, s(sid), v),
     );
     emit_filtered_net_field(
         out,
@@ -3365,7 +3658,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow[1],
         net_overflow_reqs[1],
         &mut hist_bufs,
-        |&(sid, v)| pair(sid, &v.to_string()),
+        &mut key_arena,
+        |&(sid, v), buf| append_json_pair_i64(buf, s(sid), v),
     );
     emit_filtered_net_field(
         out,
@@ -3375,7 +3669,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow[2],
         net_overflow_reqs[2],
         &mut hist_bufs,
-        |(sid, v)| pair(*sid, v.as_ref()),
+        &mut key_arena,
+        |(sid, v), buf| append_json_pair(buf, s(*sid), v.as_ref()),
     );
     emit_filtered_net_field(
         out,
@@ -3385,7 +3680,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow[3],
         net_overflow_reqs[3],
         &mut hist_bufs,
-        |&(sid, v)| pair(sid, v),
+        &mut key_arena,
+        |&(sid, v), buf| append_json_pair(buf, s(sid), v),
     );
     emit_filtered_net_field(
         out,
@@ -3395,7 +3691,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow[4],
         net_overflow_reqs[4],
         &mut hist_bufs,
-        |&sid| pair(sid, ""),
+        &mut key_arena,
+        |&sid, buf| append_json_pair(buf, s(sid), ""),
     );
     emit_filtered_net_field(
         out,
@@ -3405,7 +3702,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow[5],
         net_overflow_reqs[5],
         &mut hist_bufs,
-        |&(sid, c, r)| serde_json::to_string(&(s(sid), c, r)).expect("strings serialize"),
+        &mut key_arena,
+        |&(sid, c, r), buf| append_json_triple_opt(buf, s(sid), Some(c), r),
     );
     emit_filtered_net_field(
         out,
@@ -3415,7 +3713,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow[6],
         net_overflow_reqs[6],
         &mut hist_bufs,
-        |&(sid, v)| pair(sid, &v.to_string()),
+        &mut key_arena,
+        |&(sid, v), buf| append_json_pair_i64(buf, s(sid), v),
     );
     emit_filtered_net_field(
         out,
@@ -3425,7 +3724,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow[7],
         net_overflow_reqs[7],
         &mut hist_bufs,
-        |&sid| pair(sid, ""),
+        &mut key_arena,
+        |&sid, buf| append_json_pair(buf, s(sid), ""),
     );
     emit_filtered_net_field(
         out,
@@ -3435,7 +3735,8 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow[8],
         net_overflow_reqs[8],
         &mut hist_bufs,
-        |&(sid, v)| pair(sid, v),
+        &mut key_arena,
+        |&(sid, v), buf| append_json_pair(buf, s(sid), v),
     );
     emit_filtered_net_field(
         out,
@@ -3445,47 +3746,56 @@ fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out)
         net_overflow[9],
         net_overflow_reqs[9],
         &mut hist_bufs,
-        |&(sid, v)| pair(sid, v),
+        &mut key_arena,
+        |&(sid, v), buf| append_json_pair(buf, s(sid), v),
     );
     emit_filtered_net_series_field(
         out,
         bucket,
         "status:overall",
-        s_overall,
+        &s_overall_rows,
+        |((step, sid), a)| Some((*step, *sid, a)),
         series_overflow[0],
         series_overflow_reqs[0],
         &mut hist_bufs[0],
-        |&sid| pair(sid, ""),
+        &mut key_arena,
+        |&sid, buf| append_json_pair(buf, s(sid), ""),
     );
     emit_filtered_net_series_field(
         out,
         bucket,
         "status:asn",
-        s_asn,
+        &s_asn_rows,
+        |((step, k), a)| Some((*step, *k, a)),
         series_overflow[1],
         series_overflow_reqs[1],
         &mut hist_bufs[0],
-        |&(sid, v)| pair(sid, &v.to_string()),
+        &mut key_arena,
+        |&(sid, v), buf| append_json_pair_i64(buf, s(sid), v),
     );
     emit_filtered_net_series_field(
         out,
         bucket,
         "status:city",
-        s_city_all,
+        &s_city_rows,
+        |((step, k), (all, _))| Some((*step, *k, all)),
         series_overflow[2],
         series_overflow_reqs[2],
         &mut hist_bufs[0],
-        |&(sid, c, city)| serde_json::to_string(&(s(sid), c, city)).expect("strings serialize"),
+        &mut key_arena,
+        |&(sid, c, city), buf| append_json_triple_opt(buf, s(sid), c, city),
     );
     emit_filtered_net_series_field(
         out,
         bucket,
         "status:metro_city",
-        s_metro_city,
+        &s_city_rows,
+        |((step, k), (_, metro))| metro.as_ref().map(|m| (*step, *k, m)),
         series_overflow[3],
         series_overflow_reqs[3],
         &mut hist_bufs[0],
-        |&(sid, c, city)| serde_json::to_string(&(s(sid), c, city)).expect("strings serialize"),
+        &mut key_arena,
+        |&(sid, c, city), buf| append_json_triple_opt(buf, s(sid), c, city),
     );
 }
 
@@ -4078,13 +4388,6 @@ fn is_deep_url(url: &str) -> bool {
 }
 
 fn stale_chrome_major(ua: &str) -> Option<&str> {
-    if !contains_ci(ua, "chrome")
-        || contains_ci(ua, "bot")
-        || contains_ci(ua, "crawler")
-        || contains_ci(ua, "spider")
-    {
-        return None;
-    }
     let idx = ua.find("Chrome/")?;
     let rest = &ua[idx + "Chrome/".len()..];
     let dot = rest.find('.')?;
@@ -4093,7 +4396,13 @@ fn stale_chrome_major(ua: &str) -> Option<&str> {
         return None;
     }
     let major: u32 = digits.parse().ok()?;
-    (major < 131).then_some(digits)
+    if major >= 131 {
+        return None;
+    }
+    if contains_ci(ua, "bot") || contains_ci(ua, "crawler") || contains_ci(ua, "spider") {
+        return None;
+    }
+    Some(digits)
 }
 
 fn insight_source_coverage_common(rows: &[Rows]) -> Option<Option<BTreeSet<String>>> {
@@ -4251,26 +4560,127 @@ fn write_insight_shield_leg_coverage(rows: &[Rows], bucket: i64, out: &mut Out) 
     }
 }
 
+const NO_URL_ENTRY: u32 = u32::MAX;
+
+#[inline]
+fn is_uncompressed_pcr_encoding(encoding: Option<&str>) -> bool {
+    let (norm, comp) = classify_encoding(encoding);
+    if comp {
+        return false;
+    }
+    if norm == "uncompressed" {
+        return true;
+    }
+    if matches!(norm, "br" | "gzip" | "zstd") {
+        return false;
+    }
+    !contains_ci(norm, "deflate")
+}
+
+#[inline]
+fn has_pcr_ext(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i + 3 <= b.len() {
+        if b[i] == b'.' {
+            let rest = &b[i + 1..];
+            if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case(b"js") {
+                return true;
+            }
+            if rest.len() >= 3
+                && (rest[..3].eq_ignore_ascii_case(b"css")
+                    || rest[..3].eq_ignore_ascii_case(b"svg")
+                    || rest[..3].eq_ignore_ascii_case(b"xml")
+                    || rest[..3].eq_ignore_ascii_case(b"txt"))
+            {
+                return true;
+            }
+            if rest.len() >= 4
+                && (rest[..4].eq_ignore_ascii_case(b"html")
+                    || rest[..4].eq_ignore_ascii_case(b"json"))
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn top_untimed_ip<'a, T>(
+    map: FastMap<u32, T>,
+    ip_strs: &[&'a str],
+    requests: impl Fn(&T) -> i64,
+    keep: usize,
+) -> (Vec<(&'a str, T)>, i64, bool) {
+    let total = map.values().map(&requests).sum();
+    let truncated = map.len() > keep;
+    let mut ranked: Vec<(&'a str, T)> = map
+        .into_iter()
+        .map(|(id, v)| (ip_strs[id as usize], v))
+        .collect();
+    rank(
+        &mut ranked,
+        |a, b| {
+            requests(&b.1)
+                .cmp(&requests(&a.1))
+                .then_with(|| a.0.cmp(b.0))
+        },
+        keep,
+    );
+    (ranked, total, truncated)
+}
+
+fn emit_ins_sketch<S: AsRef<str>>(
+    out: &mut Out,
+    bucket: i64,
+    field: &str,
+    kept: Vec<(S, InsSketchAgg)>,
+    total: i64,
+    truncated: bool,
+) {
+    push_total(out, bucket, "ins_ip", field, total, truncated);
+    for (value, x) in kept {
+        let blob_a = x.sketch_a.map(HllBuilder::to_bytes);
+        let blob_b = x.sketch_b.map(HllBuilder::to_bytes);
+        let mut row: RowBuf<'_, 8> = RowBuf::new();
+        row.extend_from_slice(&[
+            (C::Bundle, V::S("ins_ip")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value.as_ref())),
+            (C::Requests, V::I(x.requests)),
+        ]);
+        if let Some(b) = blob_a.as_deref() {
+            row.push(C::AuthPathSketch, V::Bin(b));
+        }
+        if let Some(b) = blob_b.as_deref() {
+            row.push(C::NotFoundPathSketch, V::Bin(b));
+        }
+        out.push(row.as_slice());
+    }
+}
+
 /// The /insights and /shielding URL/IP/route rows (`ins_url`, `ins_ip`, and `shield_routes`), in [`GROUPS`] order.
-fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out) {
+fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i64, out: &mut Out) {
     let mut ins_urls: FastMap<Cow<str>, InsUrlAgg> = FastMap::default();
     let mut ins_url_pcr: FastMap<Cow<str>, InsUrlPcrAgg> = FastMap::default();
-    let mut ins_ips: FastMap<Cow<str>, InsIpAgg> = FastMap::default();
-    let mut ins_ip_win: FastMap<Cow<str>, InsIpWinAgg> = FastMap::default();
-    let mut ins_ip_rsa: FastMap<Cow<str>, InsIpRsaAgg> = FastMap::default();
+    let mut ins_ips: FastMap<u32, InsIpAgg> = FastMap::default();
+    let mut ins_ip_win: FastMap<u32, InsIpWinAgg> = FastMap::default();
+    let mut ins_ip_rsa: FastMap<u32, InsIpRsaAgg> = FastMap::default();
     let mut fp_cov_ja4: i64 = 0;
     let mut fp_cov_ja3: i64 = 0;
     let mut stale_browsers: FastMap<&str, InsSketchAgg> = FastMap::default();
-    let mut ip_ls: FastMap<Cow<str>, InsIpHistAgg> = FastMap::default();
-    let mut ip_odc: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
-    let mut ip_ca: FastMap<Cow<str>, InsIpHistAgg> = FastMap::default();
-    let mut ip_sh: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
+    let mut ip_ls: FastMap<u32, InsIpHistAgg> = FastMap::default();
+    let mut ip_odc: FastMap<u32, InsSketchAgg> = FastMap::default();
+    let mut ip_ca: FastMap<u32, InsIpHistAgg> = FastMap::default();
+    let mut ip_sh: FastMap<u32, InsSketchAgg> = FastMap::default();
     let mut rfd_ja4: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
     let mut rfd_ja3: FastMap<Cow<str>, InsSketchAgg> = FastMap::default();
     let mut asn_entries: FastMap<i64, u32> = FastMap::default();
     let mut url_scratch: Vec<u8> = Vec::new();
-    let mut url_flags: FastMap<&str, u8> = FastMap::default();
-    let mut last_url: Option<(&str, u8)> = None;
+    let mut url_flags: FastMap<&str, (u8, u32)> = FastMap::default();
+    let mut last_url: Option<(&str, u8, u32)> = None;
     for r in rows {
         let url_col = FieldCol::resolve(r.batch, "url");
         for i in r.live() {
@@ -4285,26 +4695,24 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
                 let has_pcr_encoding = !r.net.encoding.0.is_empty()
                     && status == Some(200)
                     && cell(r.resp_bytes, i).is_some_and(|b| b >= 1024);
-                let uncompressed = if has_pcr_encoding {
-                    let enc = r.net.encoding.get(i, true).unwrap_or("");
-                    !contains_ci(enc, "gzip")
-                        && !contains_ci(enc, "br")
-                        && !contains_ci(enc, "zstd")
-                        && !contains_ci(enc, "deflate")
-                } else {
-                    false
-                };
+                let uncompressed =
+                    has_pcr_encoding && is_uncompressed_pcr_encoding(r.net.encoding.get(i, true));
                 col.for_each_key(i, false, |key| {
                     let rendered = key.render();
-                    let compressible = has_pcr_encoding
-                        && [".js", ".css", ".html", ".json", ".svg", ".xml", ".txt"]
-                            .iter()
-                            .any(|ext| contains_ci(&rendered, ext));
-                    if compressible {
-                        let pcr = ins_url_pcr.entry(rendered.clone()).or_default();
-                        pcr.requests += 1;
-                        if uncompressed {
-                            pcr.uncompressed += 1;
+                    if has_pcr_encoding && has_pcr_ext(&rendered) {
+                        if let Some(pcr) = ins_url_pcr.get_mut(rendered.as_ref()) {
+                            pcr.requests += 1;
+                            if uncompressed {
+                                pcr.uncompressed += 1;
+                            }
+                        } else {
+                            ins_url_pcr.insert(
+                                rendered.clone(),
+                                InsUrlPcrAgg {
+                                    requests: 1,
+                                    uncompressed: i64::from(uncompressed),
+                                },
+                            );
                         }
                     }
                     let u = ins_urls.entry(rendered).or_default();
@@ -4317,13 +4725,20 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
                 });
             }
             let ip = cell(r.ip, i).filter(|s| !s.is_empty());
-            let ip_entry = ip.map(|_| {
-                debug_assert_ne!(r.ip_id[i], NO_IP);
-                ip_entries[r.ip_id[i] as usize]
-            });
-            if let Some(ip_s) = ip {
+            let (ip_entry, ip_exact) = match ip {
+                Some(ip_s) => {
+                    let hash_id = r.ip_id[i];
+                    let exact_id = r.ip_exact_id(i);
+                    debug_assert_ne!(hash_id, NO_IP);
+                    debug_assert_ne!(exact_id, NO_IP);
+                    debug_assert_eq!(ip_strs[exact_id as usize], ip_s);
+                    (Some(ip_entries[hash_id as usize]), Some(exact_id))
+                }
+                None => (None, None),
+            };
+            if let Some(ip_id) = ip_exact {
                 if !r.net.header.0.is_empty() {
-                    let rsa = ins_ip_rsa.entry(Cow::Borrowed(ip_s)).or_default();
+                    let rsa = ins_ip_rsa.entry(ip_id).or_default();
                     rsa.requests += 1;
                     if let Some(bytes) = r.net.header.get(i) {
                         rsa.count += 1;
@@ -4386,79 +4801,95 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
                     }
                 }
             }
-            let Some(ip) = ip else {
+            let Some(ip_id) = ip_exact else {
                 continue;
             };
-            let win = ins_ip_win.entry(Cow::Borrowed(ip)).or_default();
+            let win = ins_ip_win.entry(ip_id).or_default();
             win.total_reqs += 1;
             let raw_url = r.net.plain_url.get(i, true);
-            let url_tok_flags = match raw_url {
-                Some(url) if url.len() >= 3 => match last_url {
-                    Some((prev, f)) if prev == url => f,
+            let (url_tok_flags, mut url_e) = match raw_url {
+                Some(url) if !url.is_empty() => match last_url {
+                    Some((prev, f, e)) if prev == url => (f, e),
                     _ => {
-                        let f = *url_flags
-                            .entry(url)
-                            .or_insert_with(|| url_token_flags(url, &mut url_scratch));
-                        last_url = Some((url, f));
-                        f
+                        let &(f, e) = url_flags.entry(url).or_insert_with(|| {
+                            let f = if url.len() >= 3 {
+                                url_token_flags(url, &mut url_scratch)
+                            } else {
+                                0
+                            };
+                            (f, NO_URL_ENTRY)
+                        });
+                        last_url = Some((url, f, e));
+                        (f, e)
                     }
                 },
-                _ => 0,
+                _ => (0, NO_URL_ENTRY),
             };
-            let mut url_e: Option<u32> = None;
-            let mut url_entry = |u: &str| *url_e.get_or_insert_with(|| hll_entry(hll_hash(u)));
+            let url_key = raw_url.unwrap_or("");
+            let mut url_entry = || {
+                if url_e == NO_URL_ENTRY {
+                    let e = hll_entry(hll_hash(url_key));
+                    debug_assert_ne!(e, NO_URL_ENTRY);
+                    url_e = e;
+                    if let Some(slot) = url_flags.get_mut(url_key) {
+                        slot.1 = e;
+                    }
+                    last_url = Some((url_key, url_tok_flags, e));
+                }
+                url_e
+            };
             // ASCII case fold differs from RE2's Unicode `i` only for U+212A and U+017F.
             if url_tok_flags & URL_FLAG_AUTH != 0 {
                 win.auth_attempts += 1;
-                if let Some(u) = raw_url.filter(|u| !u.is_empty()) {
+                if raw_url.is_some_and(|u| !u.is_empty()) {
                     win.auth_paths
                         .get_or_insert_with(HllBuilder::default)
-                        .push_entry(url_entry(u));
+                        .push_entry(url_entry());
                 }
                 if matches!(status, Some(401 | 403)) {
                     win.denied += 1;
-                    ins_ips.entry(Cow::Borrowed(ip)).or_default().denied += 1;
+                    ins_ips.entry(ip_id).or_default().denied += 1;
                 }
             }
             if status == Some(404) {
                 win.c404 += 1;
-                ins_ips.entry(Cow::Borrowed(ip)).or_default().c404 += 1;
-                if let Some(u) = raw_url.filter(|u| !u.is_empty()) {
+                ins_ips.entry(ip_id).or_default().c404 += 1;
+                if raw_url.is_some_and(|u| !u.is_empty()) {
                     win.not_found_paths
                         .get_or_insert_with(HllBuilder::default)
-                        .push_entry(url_entry(u));
+                        .push_entry(url_entry());
                 }
             }
-            if let Some(u) = raw_url.filter(|_| url_tok_flags & URL_FLAG_PROBE != 0) {
-                let ls = ip_ls.entry(Cow::Borrowed(ip)).or_default();
+            if url_tok_flags & URL_FLAG_PROBE != 0 && raw_url.is_some() {
+                let ls = ip_ls.entry(ip_id).or_default();
                 ls.requests += 1;
                 ls.sketch
                     .get_or_insert_with(HllBuilder::default)
-                    .push_entry(url_entry(u));
+                    .push_entry(url_entry());
                 ls.hist.add(r.ts.value(i).div_euclid(1000));
             }
-            if let Some(u) = raw_url.filter(|u| is_deep_url(u)) {
+            if raw_url.is_some_and(is_deep_url) {
                 let no_ref = r
                     .net
                     .referer
                     .get(i, false)
                     .is_none_or(|rf| rf.is_empty() || rf == "-");
                 if no_ref {
-                    let odc = ip_odc.entry(Cow::Borrowed(ip)).or_default();
+                    let odc = ip_odc.entry(ip_id).or_default();
                     odc.requests += 1;
                     odc.sketch_a
                         .get_or_insert_with(HllBuilder::default)
-                        .push_entry(url_entry(u));
+                        .push_entry(url_entry());
                 }
             }
             if let Some(cr) = r.net.conn_requests.get(i).filter(|&v| v > 0.0) {
-                let ca = ip_ca.entry(Cow::Borrowed(ip)).or_default();
+                let ca = ip_ca.entry(ip_id).or_default();
                 ca.requests += 1;
                 ca.sum += cr;
                 ca.hist.add(cr.round() as i64);
             }
             if let Some(sid) = r.net.edge_sid.get(i, true) {
-                let sh = ip_sh.entry(Cow::Borrowed(ip)).or_default();
+                let sh = ip_sh.entry(ip_id).or_default();
                 sh.requests += 1;
                 sh.sketch_a
                     .get_or_insert_with(HllBuilder::default)
@@ -4501,9 +4932,10 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
         ]);
     }
 
-    let (kept, total, truncated) = top_untimed(ins_ips, |x| x.denied + x.c404, INS_IP_K);
+    let (kept, total, truncated) =
+        top_untimed_ip(ins_ips, ip_strs, |x| x.denied + x.c404, INS_IP_K);
     push_total(out, bucket, "ins_ip", "ip", total, truncated);
-    for (value, x) in &kept {
+    for (value, x) in kept {
         out.push(&[
             (C::Bundle, V::S("ins_ip")),
             (C::Bucket, V::I(bucket)),
@@ -4517,13 +4949,16 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
 
     let total_win: i64 = ins_ip_win.values().map(|x| x.total_reqs).sum();
     let truncated_win = ins_ip_win.len() > INS_IP_K;
-    let mut ranked_win: Vec<(Cow<str>, InsIpWinAgg)> = ins_ip_win.into_iter().collect();
+    let mut ranked_win: Vec<(&str, InsIpWinAgg)> = ins_ip_win
+        .into_iter()
+        .map(|(id, agg)| (ip_strs[id as usize], agg))
+        .collect();
     rank(
         &mut ranked_win,
         |a, b| {
             (b.1.denied + b.1.c404, b.1.total_reqs)
                 .cmp(&(a.1.denied + a.1.c404, a.1.total_reqs))
-                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.0.cmp(b.0))
         },
         INS_IP_K,
     );
@@ -4536,7 +4971,7 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
             (C::Bundle, V::S("ins_ip")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("ip_win")),
-            (C::Value, V::S(&value)),
+            (C::Value, V::S(value)),
             (C::Requests, V::I(x.denied + x.c404)),
             (C::Errors, V::I(x.denied)),
             (C::Count, V::I(x.c404)),
@@ -4565,39 +5000,20 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
         false,
     );
 
-    for (field, map) in [
-        ("stale_browser", stale_map),
-        ("ip_odc", ip_odc),
-        ("ip_sh", ip_sh),
-        ("rfd_ja4", rfd_ja4),
-        ("rfd_ja3", rfd_ja3),
-    ] {
-        let (kept, total, truncated) = top_untimed(map, |x| x.requests, INS_IP_K);
-        push_total(out, bucket, "ins_ip", field, total, truncated);
-        for (value, x) in kept {
-            let blob_a = x.sketch_a.map(HllBuilder::to_bytes);
-            let blob_b = x.sketch_b.map(HllBuilder::to_bytes);
-            let mut row: RowBuf<'_, 8> = RowBuf::new();
-            row.extend_from_slice(&[
-                (C::Bundle, V::S("ins_ip")),
-                (C::Bucket, V::I(bucket)),
-                (C::FieldName, V::S(field)),
-                (C::Value, V::S(&value)),
-                (C::Requests, V::I(x.requests)),
-            ]);
-            if let Some(b) = blob_a.as_deref() {
-                row.push(C::AuthPathSketch, V::Bin(b));
-            }
-            if let Some(b) = blob_b.as_deref() {
-                row.push(C::NotFoundPathSketch, V::Bin(b));
-            }
-            out.push(row.as_slice());
-        }
-    }
+    let (kept, total, truncated) = top_untimed(stale_map, |x| x.requests, INS_IP_K);
+    emit_ins_sketch(out, bucket, "stale_browser", kept, total, truncated);
+    let (kept, total, truncated) = top_untimed_ip(ip_odc, ip_strs, |x| x.requests, INS_IP_K);
+    emit_ins_sketch(out, bucket, "ip_odc", kept, total, truncated);
+    let (kept, total, truncated) = top_untimed_ip(ip_sh, ip_strs, |x| x.requests, INS_IP_K);
+    emit_ins_sketch(out, bucket, "ip_sh", kept, total, truncated);
+    let (kept, total, truncated) = top_untimed(rfd_ja4, |x| x.requests, INS_IP_K);
+    emit_ins_sketch(out, bucket, "rfd_ja4", kept, total, truncated);
+    let (kept, total, truncated) = top_untimed(rfd_ja3, |x| x.requests, INS_IP_K);
+    emit_ins_sketch(out, bucket, "rfd_ja3", kept, total, truncated);
 
     let mut hist_buf = Vec::new();
     for (field, map) in [("ip_ls", ip_ls), ("ip_ca", ip_ca)] {
-        let (kept, total, truncated) = top_untimed(map, |x| x.requests, INS_IP_K);
+        let (kept, total, truncated) = top_untimed_ip(map, ip_strs, |x| x.requests, INS_IP_K);
         push_total(out, bucket, "ins_ip", field, total, truncated);
         for (value, x) in kept {
             let blob = x.sketch.map(HllBuilder::to_bytes);
@@ -4608,7 +5024,7 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
                 (C::Bundle, V::S("ins_ip")),
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(field)),
-                (C::Value, V::S(&value)),
+                (C::Value, V::S(value)),
                 (C::Requests, V::I(x.requests)),
             ]);
             if field == "ip_ca" {
@@ -4624,9 +5040,10 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], bucket: i64, out: &mut Out)
         }
     }
 
-    let (kept_rsa, total_rsa, truncated_rsa) = top_untimed(ins_ip_rsa, |x| x.sum as i64, INS_IP_K);
+    let (kept_rsa, total_rsa, truncated_rsa) =
+        top_untimed_ip(ins_ip_rsa, ip_strs, |x| x.sum as i64, INS_IP_K);
     push_total(out, bucket, "ins_ip", "ip_rsa", total_rsa, truncated_rsa);
-    for (value, x) in &kept_rsa {
+    for (value, x) in kept_rsa {
         out.push(&[
             (C::Bundle, V::S("ins_ip")),
             (C::Bucket, V::I(bucket)),
@@ -5725,7 +6142,6 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         key_table.clear();
     }
 
-    drop(ip_strs);
     drop(key_table);
     let mut sessions: FastMap<(&str, Option<&str>), Session> = FastMap::default();
     for r in &rows {
@@ -5795,8 +6211,9 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     let (sample, filtered_state, filtered_net) =
         write_v3(&rows, bucket, &mut out, &slices.cols, status_pivot);
     write_ext(&rows, bucket, &mut out);
-    write_insights(&rows, &ip_entries, bucket, &mut out);
+    write_insights(&rows, &ip_entries, &ip_strs, bucket, &mut out);
     drop(ip_entries);
+    drop(ip_strs);
     write_asset_urls(&rows, bucket, &mut out);
     write_insights_lat_asn(&rows, bucket, &mut out);
     write_shield_routes(&rows, bucket, &mut out);
@@ -6029,5 +6446,213 @@ mod tests {
                 .requests,
             1
         );
+    }
+
+    #[test]
+    fn json_key_buffer_helpers_match_serde_json() {
+        let strs = [
+            "",
+            "200",
+            "US",
+            "IAD",
+            "a/b:c,d.e f",
+            "quote\"here",
+            "back\\slash",
+            "both\"\\mix",
+            "nul\0byte",
+            "bs\x08tab\tnl\nff\x0ccr\rus\x1f",
+            "del\x7fc1\u{0080}",
+            "café",
+            "日本語🚀",
+            "line\u{2028}para\u{2029}",
+        ];
+        let ints = [
+            i64::MIN,
+            -1_234_567_890_123_456_789,
+            -1,
+            0,
+            1,
+            200,
+            i64::MAX,
+        ];
+        let mut buf = String::new();
+        for &a in &strs {
+            for &b in &strs {
+                buf.clear();
+                append_json_pair(&mut buf, a, b);
+                assert_eq!(buf, serde_json::to_string(&(a, b)).unwrap(), "{a:?},{b:?}");
+            }
+            for &n in &ints {
+                buf.clear();
+                append_json_pair_i64(&mut buf, a, n);
+                assert_eq!(
+                    buf,
+                    serde_json::to_string(&(a, n.to_string())).unwrap(),
+                    "{a:?},{n}"
+                );
+            }
+        }
+        for &a in &["200", "q\"u", "b\\s", "ctrl\n"] {
+            for &b in &[
+                None,
+                Some(""),
+                Some("US"),
+                Some("a\"b"),
+                Some("c\\d"),
+                Some("日本語"),
+            ] {
+                for &c in &["", "London", "x\x08y", "z\"w", "café", "a\\b"] {
+                    buf.clear();
+                    append_json_triple_opt(&mut buf, a, b, c);
+                    assert_eq!(
+                        buf,
+                        serde_json::to_string(&(a, b, c)).unwrap(),
+                        "{a:?},{b:?},{c:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arena_ranking_matches_owned_helpers_and_skips_none_rows() {
+        let items = vec![(1i64, 10i64), (2, 5), (10, 5), (3, 5), (4, 1)];
+        let (want_kept, want_total, want_trunc) =
+            top_rendered_items(items.clone(), |n| *n, 2, |k| k.to_string());
+        let mut arena = String::new();
+        let (rows, kept, got_total, got_trunc) = top_rendered_items_into(
+            items,
+            |n| *n,
+            2,
+            &mut arena,
+            |k, buf| {
+                let mut num = [0u8; 24];
+                buf.push_str(std::str::from_utf8(fmt_i64_ascii(*k, &mut num)).unwrap());
+            },
+        );
+        let got_kept: Vec<(String, i64)> = kept
+            .into_iter()
+            .map(|(ri, s, e)| (arena[s..e].to_owned(), rows[ri].1))
+            .collect();
+        assert_eq!(
+            (got_kept, got_total, got_trunc),
+            (want_kept, want_total, want_trunc)
+        );
+
+        let timed = vec![
+            ((300_000i64, 1i64), (6i64, Some(6i64))),
+            ((0, 1), (4, None)),
+            ((0, 2), (5, Some(5))),
+            ((0, 10), (5, Some(5))),
+            ((0, 3), (5, None)),
+            ((0, 4), (1, Some(1))),
+        ];
+        let (labels, rows_idx, total, trunc) = rank_timed_deferred_slice(
+            &timed,
+            |((step, k), (_, metro))| metro.as_ref().map(|m| (*step, *k, m)),
+            |m| *m,
+            2,
+            &mut arena,
+            |k, buf| {
+                let mut num = [0u8; 24];
+                buf.push_str(std::str::from_utf8(fmt_i64_ascii(*k, &mut num)).unwrap());
+            },
+        );
+        let got_labels: Vec<String> = labels
+            .into_iter()
+            .map(|(s, e)| arena[s..e].to_owned())
+            .collect();
+        let got_rows: Vec<(usize, i64, i64)> = rows_idx
+            .into_iter()
+            .map(|(rank_idx, step, ri)| (rank_idx, step, timed[ri].1 .1.unwrap()))
+            .collect();
+        assert_eq!(total, 17);
+        assert!(trunc);
+        assert_eq!(got_labels, vec!["1".to_owned(), "10".to_owned()]);
+        assert_eq!(got_rows, vec![(0, 300_000, 6), (1, 0, 5)]);
+    }
+
+    #[test]
+    fn filtered_entry_recent_bucket_cache_handles_alternating_buckets() {
+        let mut entry = FilteredEntry::default();
+        let caps = [100; FILTERED_VALUE_METRICS.len()];
+        let mut meta: [FvMeta; FILTERED_VALUE_METRICS.len()] = Default::default();
+        let days = [0i64, DAY_MS, 2 * DAY_MS];
+        let steps = [0i64, 300_000, 600_000, 900_000, 1_200_000, 1_500_000];
+        for rep in 0..3 {
+            for (di, &day) in days.iter().enumerate() {
+                for (si, &step) in steps.iter().enumerate() {
+                    let proto = ((rep + di + si) % 5) as u8;
+                    entry.add_fv(
+                        day, step, 1, false, proto, None, None, None, None, &caps, &mut meta,
+                    );
+                }
+            }
+        }
+        assert_eq!(entry.days.len(), days.len());
+        assert_eq!(entry.steps.len(), steps.len());
+        for (_, dv) in &entry.days {
+            assert_eq!(dv.cache[1].requests, 18);
+        }
+        for (_, counts) in &entry.steps {
+            assert_eq!(counts.iter().sum::<i64>(), 9);
+        }
+    }
+
+    #[test]
+    fn stale_chrome_major_and_pcr_helpers_match_contract() {
+        assert_eq!(stale_chrome_major("Chrome/130.0.0.0"), Some("130"));
+        assert_eq!(stale_chrome_major("Mozilla Chrome/120.1"), Some("120"));
+        assert_eq!(stale_chrome_major("Chrome/131.0.0.0"), None);
+        assert_eq!(stale_chrome_major("chrome/120.0.0.0"), None);
+        assert_eq!(stale_chrome_major("Chrome/120.0 bot"), None);
+        assert_eq!(stale_chrome_major("Chrome/120.0 Crawler"), None);
+        assert_eq!(stale_chrome_major("Chrome/120.0 SPIDER"), None);
+        assert_eq!(stale_chrome_major("Chrome/abc.0"), None);
+        assert_eq!(stale_chrome_major("Chrome/.0"), None);
+        assert_eq!(stale_chrome_major("Chrome/120"), None);
+
+        for enc in [
+            None,
+            Some(""),
+            Some("uncompressed"),
+            Some("identity"),
+            Some("br"),
+            Some("BR"),
+            Some("gzip"),
+            Some("zstd"),
+            Some("DEFLATE"),
+            Some("gzip, br"),
+            Some("gzip, zstd"),
+            Some("identity, deflate"),
+            Some("x-deflate"),
+            Some("brgzip"),
+            Some("foo"),
+        ] {
+            let e = enc.unwrap_or("");
+            let want = !contains_ci(e, "gzip")
+                && !contains_ci(e, "br")
+                && !contains_ci(e, "zstd")
+                && !contains_ci(e, "deflate");
+            assert_eq!(is_uncompressed_pcr_encoding(enc), want, "{enc:?}");
+        }
+
+        let exts = [".js", ".css", ".html", ".json", ".svg", ".xml", ".txt"];
+        for url in [
+            "",
+            "/a.",
+            "/api/v1/items",
+            "/app.JS",
+            "/a.json?v=1",
+            "/s.css",
+            "/p.HTML",
+            "/i.svg",
+            "/f.Xml",
+            "/n.TXT",
+            "/i.png",
+        ] {
+            let want = exts.iter().any(|ext| contains_ci(url, ext));
+            assert_eq!(has_pcr_ext(url), want, "{url}");
+        }
     }
 }
