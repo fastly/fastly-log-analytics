@@ -4110,3 +4110,104 @@ def test_r46_hs_insights_queries_shape_and_chdb_parity() -> None:
         low_out = client.execute(ls_sql_exact, params)
         assert [r["ip"] for r in low_out] == ["198.51.120.7"]
         assert int(low_out[0]["hits"]) == 5
+
+
+def test_r53_hs_insight_query_optimizations(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.insights.batches import (
+        _build_ip_outlier,
+        _build_ip_outlier_candidates,
+        _build_latency_dim,
+        _build_network_asn,
+        _build_network_asn_candidates,
+    )
+
+    present = set(ALL_FIELDS)
+
+    # 1. batch_ip_outlier: max(conn_requests) >= 50 and ip_not_empty in PREWHERE when stride == 1 (v1 and v2).
+    for flag, ip_pred, conn_expr in (
+        ("false", "client_ip != ''", "toInt64OrNull(custom_fields['conn_requests'])"),
+        ("true", "isNotNull(client_ip)", "toInt64(`_cf_conn_requests`)"),
+    ):
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", flag)
+        cand_sql = _build_ip_outlier_candidates(
+            {"request_size_anomaly", "connection_abuse"},
+            present=present,
+            rollup_span=None,
+            filter_clause="",
+        )
+        cand_pre, cand_rest = cand_sql.split("event_timestamp < {window_end:DateTime64(3)}", 1)[1].split(" WHERE ", 1)
+        assert f"AND ({ip_pred})" in cand_pre
+        assert ip_pred not in cand_rest.split(" GROUP BY ", 1)[0]
+        assert f"(countIf({conn_expr} > 0) >= 5 AND max({conn_expr}) >= 50)" in cand_sql
+
+        fb_sql, _ = _build_ip_outlier(
+            {"request_size_anomaly", "connection_abuse"},
+            present=present,
+            rollup_span=None,
+            filter_clause="",
+            candidates={"ip": None},
+        )
+        fb_pre, fb_rest = fb_sql.split("event_timestamp < {window_end:DateTime64(3)}", 1)[1].split(" WHERE ", 1)
+        assert f"AND ({ip_pred})" in fb_pre
+        assert ip_pred not in fb_rest
+
+    # 2. batch_latency_dim: win_cities uses (city, region, country) tuple IN.
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
+    lat_sql, _ = _build_latency_dim(
+        {"pop_latency_regression", "region_latency", "city_latency_regressions"},
+        present=present,
+        rollup_span=None,
+        filter_clause="",
+    )
+    assert (
+        "(custom_fields['city'], custom_fields['region'], country) IN (SELECT custom_fields['city'], custom_fields['region'], country "
+        in lat_sql
+    )
+    assert "GROUP BY custom_fields['city'], custom_fields['region'], country HAVING count() >= 10" in lat_sql
+
+    # 3. batch_network_asn_candidates pushes minimal non-empty predicate into PREWHERE,
+    # and _win_asns_sql / _win_metros_sql use PREWHERE (v1 and v2).
+    for flag, asn_pred, metro_pred in (
+        ("false", "custom_fields['asn'] != ''", "custom_fields['metro'] != ''"),
+        ("true", "isNotNull(`_cf_asn`)", "isNotNull(`_cf_metro`)"),
+    ):
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", flag)
+        for active_set, expected_pre in (
+            (
+                {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"},
+                f"({asn_pred} OR {metro_pred})",
+            ),
+            ({"network_asn_health", "asn_metro_performance"}, f"({asn_pred})"),
+            ({"network_asn_health", "metro_delivery_degradation"}, f"({asn_pred} OR {metro_pred})"),
+            ({"asn_metro_performance", "metro_delivery_degradation"}, f"({metro_pred})"),
+        ):
+            nasn_cand = _build_network_asn_candidates(
+                active_set,
+                present=present,
+                rollup_span=None,
+                filter_clause="",
+            )
+            nasn_pre = nasn_cand.split("event_timestamp < {window_end:DateTime64(3)}", 1)[1].split(" WHERE ", 1)[0]
+            assert nasn_pre.endswith(f"AND {expected_pre}")
+
+        nasn_sql, _ = _build_network_asn(
+            {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"},
+            present=present,
+            rollup_span=None,
+            filter_clause="",
+        )
+        assert f"AND ({asn_pred}) GROUP BY " in nasn_sql
+        assert f"AND ({metro_pred}) GROUP BY " in nasn_sql
+        assert f"WHERE ({asn_pred}) GROUP BY " not in nasn_sql
+        assert f"WHERE ({metro_pred}) GROUP BY " not in nasn_sql
+
+    # 4. crawler_disparity filters g_bot = 0 rows before ARRAY JOIN while keeping zero-referral bots.
+    crawler_sql = sql_queries._base_sql(sql_queries.DETECTIONS["crawler_disparity"], "crawler_disparity")
+    with_bots_seg, after_wb = crawler_sql.split("with_bots AS (", 1)[1].split("expanded AS (", 1)
+    assert "row_number() OVER () AS rn" in with_bots_seg
+    assert "min(g_ref) OVER () AS min_g_ref" in with_bots_seg
+    expanded_seg = after_wb.split("combined AS (", 1)[0]
+    assert (
+        "FROM (SELECT g_ref, ref_stem, ref_cons, is_w, is_b, ip_state, bots FROM with_bots "
+        "WHERE length(bots) > 0 AND (g_ref = 0 OR (min_g_ref = 1 AND rn = 1))) AS wb ARRAY JOIN bots AS b"
+    ) in expanded_seg
