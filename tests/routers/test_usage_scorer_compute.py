@@ -75,6 +75,11 @@ def test_scorer_compute_reads_platform_metrics_for_the_scoring_service(monkeypat
     body = UsageComputeResponse.model_validate(resp.json())
     assert body.source == "fastly"
     assert body.scope == "scorer"
+    assert body.availability is not None
+    assert body.availability.status == "ok"
+    assert body.availability.complete is True
+    assert body.availability.reason is None
+    assert body.availability.provenance == ["fastly:platform-metrics"]
     assert body.requests == 350_000
     assert body.app_requests == 350_000
     assert body.worker_requests == 0
@@ -137,6 +142,11 @@ def test_scorer_compute_counts_logged_preflights_when_metrics_fail(monkeypatch):
     assert body.source == "logged"
     assert body.scope == "scorer"
     assert body.reason == "request_failed"
+    assert body.availability is not None
+    assert body.availability.status == "partial"
+    assert body.availability.complete is False
+    assert body.availability.reason == "request_failed"
+    assert body.availability.provenance == ["high-scale:request_facts"]
     assert body.requests == 2_000
     assert body.app_requests == 2_000
     assert body.vcpu_ms == 0 and body.kv_class_a == 0 and body.kv_class_b == 0
@@ -224,6 +234,10 @@ def test_scorer_compute_reports_unavailable_when_metrics_and_logs_fail(monkeypat
     assert body.source == "unavailable"
     assert body.scope == "scorer"
     assert body.reason == "request_failed"
+    assert body.availability is not None
+    assert body.availability.status == "unavailable"
+    assert body.availability.complete is False
+    assert body.availability.reason == "request_failed:logged_count_failed"
     assert SENTINEL not in resp.text
 
 
