@@ -1524,11 +1524,11 @@ def test_schema_ddl_postgres_manifest_and_validation(monkeypatch):
         assert any(f"CREATE TABLE IF NOT EXISTS clickhouse_{name} (" in s for s in statements)
 
     monkeypatch.setenv("METADATA_DSN", "postgresql://placeholder")
-    all_system_tables = [{"name": tbl, "engine_full": ""} for tbl in schema._SYSTEM_LOG_TTL_TABLES]
+    all_system_tables = [{"name": tbl, "engine_full": ""} for tbl in (*schema._SYSTEM_LOG_TTL_TABLES, "metric_log")]
     cl2 = MagicMock()
     cl2.execute.side_effect = lambda sql: all_system_tables if "FROM system.tables" in sql else []
     schema.maintain_clickhouse_system_tables(cl2)
-    assert cl2.execute.call_count == 15  # 1 system.tables read + 3 truncates + 11 TTL alters
+    assert cl2.execute.call_count == 14  # 1 system.tables read + 3 truncates + 10 TTL alters (metric_log skipped)
     cl_trunc_only = MagicMock()
     cl_trunc_only.execute.side_effect = lambda sql: all_system_tables if "FROM system.tables" in sql else []
     schema.maintain_clickhouse_system_tables(cl_trunc_only, apply_ttl=False)

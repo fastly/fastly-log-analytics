@@ -569,7 +569,7 @@ _SYSTEM_LOG_TTL_TABLES = (
     "part_log",
     "error_log",
     "trace_log",
-    "metric_log",
+    # metric_log is excluded: XML configures its TTL and ClickHouse 26.9 rejects ALTER MODIFY TTL with HTTP 413 (ch_code=229); _PROFILER_SYSTEM_TABLES still truncates it.
     "processors_profile_log",
     "query_views_log",
     "query_metric_log",
@@ -584,9 +584,17 @@ _ORPHAN_SYSTEM_LOG_RE = re.compile(_ORPHAN_SYSTEM_LOG_PATTERN)
 
 _PROFILER_SYSTEM_TABLES = ("trace_log", "processors_profile_log", "metric_log")
 _SYSTEM_LOG_TTL_PRESENT_RE = re.compile(
-    r"TTL\s+event_date\s*\+\s*(?:toIntervalDay\(1\)|INTERVAL\s+1\s+DAY)",
+    r"\bTTL\s*\(?\s*(?:event_date|event_time|toDate\(event_time\))\s*\+\s*"
+    r"(?:toIntervalDay\(1\)|INTERVAL\s+1\s+DAY\b|toIntervalHour\(24\)|INTERVAL\s+24\s+HOUR\b"
+    r"|toIntervalSecond\(86400\)|INTERVAL\s+86400\s+SECOND\b)",
     re.IGNORECASE,
 )
+_CH_QUERY_IS_TOO_LARGE = 229
+_CH_TYPE_MISMATCH = 53
+_ALTER_TTL_SKIP_REASONS = {
+    _CH_QUERY_IS_TOO_LARGE: "query_too_large",
+    _CH_TYPE_MISMATCH: "type_mismatch",
+}
 
 
 def maintain_clickhouse_system_tables(client: ClickHouseClient, *, apply_ttl: bool = True) -> None:
@@ -608,7 +616,12 @@ def maintain_clickhouse_system_tables(client: ClickHouseClient, *, apply_ttl: bo
         try:
             client.execute(f"TRUNCATE TABLE IF EXISTS system.{profiler_tbl}")
         except Exception as e:
-            log.debug("Failed to truncate system.%s: %s", profiler_tbl, e)
+            log.warning(
+                "Failed to truncate system.%s (action=truncate ch_code=%s): %s",
+                profiler_tbl,
+                getattr(e, "ch_code", None),
+                e,
+            )
 
     if not apply_ttl:
         return
@@ -620,14 +633,35 @@ def maintain_clickhouse_system_tables(client: ClickHouseClient, *, apply_ttl: bo
         try:
             client.execute(f"ALTER TABLE system.{tbl} MODIFY TTL event_date + INTERVAL 1 DAY")
         except Exception as e:
-            log.debug("Failed to alter TTL on system.%s: %s", tbl, e)
+            ch_code = getattr(e, "ch_code", None)
+            reason = _ALTER_TTL_SKIP_REASONS.get(ch_code) if isinstance(ch_code, int) else None
+            if reason is not None:
+                log.warning(
+                    "Skipping TTL alter on system.%s (action=alter_ttl ch_code=%s reason=%s): %s",
+                    tbl,
+                    ch_code,
+                    reason,
+                    e,
+                )
+            else:
+                log.warning(
+                    "Failed to alter TTL on system.%s (action=alter_ttl ch_code=%s): %s",
+                    tbl,
+                    ch_code,
+                    e,
+                )
 
     for name in system_tables:
         if _ORPHAN_SYSTEM_LOG_RE.fullmatch(name):
             try:
                 client.execute(f"DROP TABLE IF EXISTS system.{name}")
             except Exception as e:
-                log.debug("Failed to drop orphan system.%s: %s", name, e)
+                log.warning(
+                    "Failed to drop orphan system.%s (action=drop_orphan ch_code=%s): %s",
+                    name,
+                    getattr(e, "ch_code", None),
+                    e,
+                )
 
 
 def create_clickhouse_schema(client: ClickHouseClient) -> None:
