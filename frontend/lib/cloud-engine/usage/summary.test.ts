@@ -17,6 +17,7 @@ import {
   billedVcpuForExecutions,
   billedVcpuMsPerRequest,
   fetchCloudStorageInventory,
+  fetchComputeBilling,
   fetchUsageInput,
   fetchUsageKindWithCoverage,
   fetchUsageSettings,
@@ -1886,6 +1887,56 @@ describe("incurredCost", () => {
 
   it("rejects a response without services", () => {
     expect(() => parseComputeBilling({ error: "x" })).toThrow(/services/);
+  });
+
+  it("reads Rust status alongside available while keeping legacy payloads compatible", () => {
+    expect(
+      parseComputeBilling({ status: "ok", available: true, services: [] }),
+    ).toMatchObject({ status: "ok", requests: 0 });
+    expect(
+      parseComputeBilling({
+        status: "partial",
+        available: true,
+        services: [],
+        scorer_unavailable: "platform_metrics_403",
+      }),
+    ).toMatchObject({ status: "partial", scorerUnavailable: "platform_metrics_403" });
+    expect(() =>
+      parseComputeBilling({
+        status: "unavailable",
+        available: true,
+        reason: "stats_503",
+        services: [],
+      }),
+    ).toThrow("stats_503");
+    expect(() =>
+      parseComputeBilling({
+        available: false,
+        reason: "legacy_unavailable",
+        services: [],
+      }),
+    ).toThrow("legacy_unavailable");
+    expect(parseComputeBilling({ services: [] })).not.toHaveProperty("status");
+  });
+
+  it("does not append dead service_id query params to usage-logging or compute-billing", async () => {
+    const fetcher = vi.fn(async (url: RequestInfo | URL) => {
+      if (String(url).includes("/api/admin/usage-logging")) {
+        return Response.json(fixtureUsageInput.settings);
+      }
+      return Response.json({ status: "ok", available: true, services: [] });
+    });
+    vi.stubGlobal("fetch", fetcher);
+    try {
+      await fetchUsageSettings(undefined, "svc-123");
+      await fetchComputeBilling({ from: 1_000, to: 2_000 }, undefined, "svc-123");
+      expect(String(fetcher.mock.calls[0][0])).toMatch(/\/api\/admin\/usage-logging$/);
+      expect(String(fetcher.mock.calls[1][0])).toMatch(
+        /\/api\/admin\/usage\/compute-billing\?from=1000&to=2000$/,
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("derives FOS usage, storage datasets, and logging overhead from cron_runs when fos_usage is empty", () => {

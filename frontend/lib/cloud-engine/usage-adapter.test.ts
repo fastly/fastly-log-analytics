@@ -6,7 +6,9 @@ import {
   type UsageAdapterDeps,
 } from "./usage-adapter";
 import * as telemetryClient from "./telemetry/client";
+import * as rumWire from "./rum-wire";
 import * as computeUsageModule from "./usage/computeUsage";
+import * as estimatePrefill from "./usage/estimatePrefill";
 import { fixtureUsageInput } from "./usage/fixtures";
 import * as usageSummary from "./usage/summary";
 
@@ -410,5 +412,67 @@ describe("usage-adapter", () => {
     ac.abort();
     await expect(abortedPromise).rejects.toThrow();
     expect(parentAbortPrefetchSignal?.aborted).toBe(true);
+  });
+
+  it("emits availability on rum-breakdown and preserves safe reason on prefill fallback", async () => {
+    vi.spyOn(rumWire, "cloudRumUsage").mockResolvedValueOnce({
+      data: [{ date: "2026-11-10", beacon_count: 5, estimated_class_a_ops: 5, estimated_cost_usd: 0.000013 }],
+      total_beacons: 5,
+      total_estimated_class_a: 5,
+      total_estimated_cost_usd: 0.000013,
+      class_a_rate_per_1k: 0.0025,
+      average_beacons_per_day: 5,
+      note: "ok",
+    });
+
+    const deps = makeDeps();
+    const rumRes = await dispatchCloudUsageRequest(
+      new Request(`http://localhost/api/usage/rum-breakdown?${qs}`),
+      "/api/usage/rum-breakdown",
+      new URLSearchParams(qs),
+      "GET",
+      undefined,
+      0,
+      deps,
+    );
+    expect(await rumRes!.json()).toMatchObject({
+      total_beacons: 5,
+      availability: {
+        status: "ok",
+        complete: true,
+        reason: null,
+        provenance: ["cloud:rum_parquet"],
+      },
+    });
+
+    vi.mocked(usageSummary.fetchUsageSettings).mockRejectedValueOnce(new Error("Request failed (503)"));
+    const ratesRes = await dispatchCloudUsageRequest(
+      new Request("http://localhost/api/usage/prefill/rates"),
+      "/api/usage/prefill/rates",
+      new URLSearchParams(),
+      "GET",
+      undefined,
+      0,
+      deps,
+    );
+    expect(await ratesRes!.json()).toMatchObject({
+      reason: "http_503",
+    });
+
+    vi.spyOn(estimatePrefill, "fetchEstimatePrefill").mockRejectedValueOnce(
+      new Error("boom token=secret-value"),
+    );
+    const prefillRes = await dispatchCloudUsageRequest(
+      new Request("http://localhost/api/usage/prefill"),
+      "/api/usage/prefill",
+      new URLSearchParams(),
+      "GET",
+      undefined,
+      0,
+      deps,
+    );
+    expect(await prefillRes!.json()).toMatchObject({
+      reason: "prefill_unavailable",
+    });
   });
 });

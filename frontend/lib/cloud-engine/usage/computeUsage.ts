@@ -2,6 +2,11 @@ import { dashboardCacheIdentity } from "../dashboard/sources";
 import { createSharedRequests } from "../shared-request";
 import { activeOpsUser } from "../telemetry/sources";
 import type { ComputeUsageResponse } from "./computeSeries";
+import {
+  buildUsageAvailability,
+  extractSafeUsageReason,
+  type UsageAvailability,
+} from "./endpoints";
 import { fetchComputeBilling, type ComputeBilling } from "./summary";
 
 /** The compute-billing route rejects spans over 31 days. */
@@ -41,20 +46,23 @@ const billingKey = (
   ]);
 
 export type ComputeBillingResult =
-  | { billing: ComputeBilling; status: "ok"; reason: null; unavailable_reason: null }
+  | { billing: ComputeBilling; status: "ok" | "partial"; reason: string | null; unavailable_reason: null }
   | { billing: null; status: "unavailable"; reason: string; unavailable_reason: string };
 
-const SAFE_REASON_CODE = /^[a-z0-9_:-]+$/i;
-const HTTP_STATUS_SUFFIX = /\((\d{3})\)$/;
+export type CloudComputeUsageResponse = ComputeUsageResponse & {
+  availability: UsageAvailability;
+};
 
-function extractBillingReason(err: unknown): string {
-  if (err instanceof Error) {
-    const trimmed = err.message.trim();
-    if (trimmed && SAFE_REASON_CODE.test(trimmed)) return trimmed;
-    const statusMatch = HTTP_STATUS_SUFFIX.exec(trimmed);
-    if (statusMatch) return `http_${statusMatch[1]}`;
+function billingResultFor(billing: ComputeBilling): ComputeBillingResult {
+  if (billing.status === "partial") {
+    return {
+      billing,
+      status: "partial",
+      reason: "platform_metrics_partial",
+      unavailable_reason: null,
+    };
   }
-  return "stats_unavailable";
+  return { billing, status: "ok", reason: null, unavailable_reason: null };
 }
 
 async function readBilling(
@@ -77,7 +85,7 @@ async function readBilling(
     if (now - entry.at >= BILLING_TTL_MS) settledBilling.delete(k);
   }
   const cached = settledBilling.get(key);
-  if (cached) return { billing: cached.value, status: "ok", reason: null, unavailable_reason: null };
+  if (cached) return billingResultFor(cached.value);
   try {
     const billing = await sharedBilling(
       key,
@@ -90,9 +98,9 @@ async function readBilling(
     if (startEpoch === billingCacheEpoch) {
       settledBilling.set(key, { at: Date.now(), value: billing });
     }
-    return { billing, status: "ok", reason: null, unavailable_reason: null };
+    return billingResultFor(billing);
   } catch (err) {
-    const reason = extractBillingReason(err);
+    const reason = extractSafeUsageReason(err, "stats_unavailable");
     return { billing: null, status: "unavailable", reason, unavailable_reason: reason };
   }
 }
@@ -125,13 +133,31 @@ export async function computeUsage(
   signal?: AbortSignal,
   fetchBilling: typeof fetchComputeBilling = fetchComputeBilling,
   serviceId?: string,
-): Promise<ComputeUsageResponse> {
+): Promise<CloudComputeUsageResponse> {
   // The adapter's custom reader uses the shared /usage/platform app+worker payload. Keep that
   // cache separate from the full /usage/compute-billing contract used by current-storage.
   const scope = fetchBilling === fetchComputeBilling ? "full" : "compute";
   const read = await readBilling(range, signal, fetchBilling, scope, serviceId);
-  if (!read.billing) return { source: "unavailable", reason: read.reason };
+  if (!read.billing) {
+    return {
+      source: "unavailable",
+      reason: read.reason,
+      availability: buildUsageAvailability({
+        complete: false,
+        reason: read.reason,
+        provenance: [],
+        unavailable: true,
+      }),
+    };
+  }
   const { billing } = read;
+  const partial = billing.status === "partial" || Boolean(billing.scorerUnavailable);
+  const partialReason = partial
+    ? billing.scorerUnavailable ??
+      (billing.reason && billing.reason !== "platform_metrics_empty"
+        ? billing.reason
+        : "platform_metrics_partial")
+    : null;
   const app = billing.byRole?.app ?? { requests: 0, vcpuMs: 0 };
   const worker = billing.byRole?.worker ?? { requests: 0, vcpuMs: 0 };
   return {
@@ -156,5 +182,11 @@ export async function computeUsage(
       ...(hour.scorerRequests != null && { scorer_requests: hour.scorerRequests }),
       ...(hour.scorerVcpuMs != null && { scorer_vcpu_ms: hour.scorerVcpuMs }),
     })),
+    availability: buildUsageAvailability({
+      complete: !partial,
+      reason: partialReason,
+      provenance: ["fastly:platform-metrics"],
+      unavailable: false,
+    }),
   };
 }

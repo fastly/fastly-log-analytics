@@ -353,6 +353,14 @@ export function UsagePageContent({
   const prefillFullWire = prefillFull as PrefillWire | undefined
   const prefillRatesWire = prefillRates as PrefillRatesWire | undefined
   const prefillRatesReason = prefillRatesWire?.reason ?? prefillRatesWire?.unavailable_reason ?? null
+  const resolveUsageComplete = (
+    availability: components['schemas']['UsageAvailability'] | null | undefined,
+    legacyComplete: boolean | undefined,
+  ) => (availability ? availability.status === 'ok' && availability.complete : legacyComplete)
+  const resolveUsageProvenance = (
+    availability: components['schemas']['UsageAvailability'] | null | undefined,
+    legacyProvenance: string[] | undefined,
+  ) => (availability?.provenance?.length ? availability.provenance : legacyProvenance)
   const cloudPrefill: Partial<MeasuredEstimate> | undefined = prefillFullWire?.cloud_measured ?? (
     prefillFullWire?.inputs
       ? {
@@ -474,7 +482,7 @@ export function UsagePageContent({
         totalBwGB={totalBwGB}
         totalCdnRequests={totalCdnRequests}
         coveredDays={coveredDays}
-        bandwidthComplete={bw?.complete === true}
+        bandwidthComplete={resolveUsageComplete(bw?.availability, bw?.complete === true) === true}
         rateA={rateA}
         rateB={rateB}
         rateBPer10k={rateBPer10k}
@@ -489,12 +497,12 @@ export function UsagePageContent({
         loadingCompute={loadingCompute}
         errorCompute={errorCompute}
         localStorageGbHours={localStorageGbHours}
-        storageBillingComplete={storageWithMeta?.storage_billing_complete}
-        storageBillingProvenance={storageWithMeta?.storage_billing_provenance}
+        storageBillingComplete={resolveUsageComplete(storageWithMeta?.availability, storageWithMeta?.storage_billing_complete)}
+        storageBillingProvenance={resolveUsageProvenance(storageWithMeta?.availability, storageWithMeta?.storage_billing_provenance)}
         operationsSource={opsWithMeta?.source}
-        operationsComplete={opsWithMeta?.complete}
+        operationsComplete={resolveUsageComplete(opsWithMeta?.availability, opsWithMeta?.complete)}
         operationsNote={opsWithMeta?.note}
-        operationsProvenance={opsWithMeta?.provenance}
+        operationsProvenance={resolveUsageProvenance(opsWithMeta?.availability, opsWithMeta?.provenance)}
         highScale={!useCloudEstimator}
         scorerRates={prefill}
       />

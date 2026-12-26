@@ -600,10 +600,7 @@ const readUsageLogging = async (
     const value = await sharedSettings(
       key,
       (shared) =>
-        adminRequest<unknown>(
-          `/api/admin/usage-logging${serviceId ? `?service_id=${encodeURIComponent(serviceId)}` : ""}`,
-          { signal: shared },
-        ),
+        adminRequest<unknown>("/api/admin/usage-logging", { signal: shared }),
       { signal: controller.signal },
     );
     assertOpsEpoch(startOpsEpoch, signal);
@@ -2137,6 +2134,8 @@ export interface ComputeHour {
 
 /** Fastly's own Compute figures for the app and worker services, the numbers it bills. */
 export interface ComputeBilling {
+  status?: "ok" | "partial" | "unavailable";
+  reason?: string;
   requests: number;
   executionTimeMs: number;
   billedTimeMs: number;
@@ -2182,8 +2181,18 @@ export interface ScorerBilling {
 }
 
 export function parseComputeBilling(raw: unknown): ComputeBilling {
-  const body = raw as { available?: unknown; reason?: unknown; unavailable_reason?: unknown; services?: unknown };
-  if (body?.available === false) {
+  const body = raw as {
+    status?: unknown;
+    available?: unknown;
+    reason?: unknown;
+    unavailable_reason?: unknown;
+    services?: unknown;
+  };
+  const status =
+    body?.status === "ok" || body?.status === "partial" || body?.status === "unavailable"
+      ? body.status
+      : undefined;
+  if (status === "unavailable" || body?.available === false) {
     const reason =
       typeof body.reason === "string" && body.reason.length > 0
         ? body.reason
@@ -2196,6 +2205,8 @@ export function parseComputeBilling(raw: unknown): ComputeBilling {
     throw new Error("Malformed billing response: services");
   }
   const billing: ComputeBilling = {
+    ...(status !== undefined ? { status } : {}),
+    ...(typeof body.reason === "string" && body.reason.length > 0 ? { reason: body.reason } : {}),
     requests: 0,
     executionTimeMs: 0,
     billedTimeMs: 0,
@@ -2621,11 +2632,10 @@ export async function fetchComputeBilling(
   signal?: AbortSignal,
   serviceId?: string,
 ): Promise<ComputeBilling> {
+  void serviceId;
   return parseComputeBilling(
     await adminRequest<unknown>(
-      `/api/admin/usage/compute-billing?from=${Math.floor(range.from)}&to=${Math.ceil(range.to)}${
-        serviceId ? `&service_id=${encodeURIComponent(serviceId)}` : ""
-      }`,
+      `/api/admin/usage/compute-billing?from=${Math.floor(range.from)}&to=${Math.ceil(range.to)}`,
       { signal },
     ),
   );
