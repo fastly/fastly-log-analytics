@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
 
 VALUE_SUMMARY_SEMANTIC_VERSION = 1
+logger = logging.getLogger(__name__)
 MAX_GAP_SPANS = 16
 MAX_GAP_MINUTES = 720
 _HIST_BUCKETS = 672
@@ -344,12 +346,44 @@ def query_value_rollup_buckets(
         else service.client.execute(cov_sql, params)
     )
     if not cov_rows:
+        logger.info(
+            "value_rollup service=%s reason=empty_coverage window=%s..%s gap_minutes=%s gap_spans=%s",
+            service.service_id,
+            int_start.isoformat(),
+            int_end.isoformat(),
+            None,
+            [],
+        )
         return None
     cov = cov_rows[0]
-    if int(cov.get("val_rows") or 0) <= 0 or int(cov.get("covered_minutes") or 0) <= 0:
+    val_rows = int(cov.get("val_rows") or 0)
+    covered_minutes = int(cov.get("covered_minutes") or 0)
+    gap_minutes = int(cov.get("gap_minutes") or 0)
+    if val_rows <= 0 or covered_minutes <= 0:
+        logger.info(
+            "value_rollup service=%s reason=%s window=%s..%s val_rows=%d covered_minutes=%d gap_minutes=%d gap_spans=%s",
+            service.service_id,
+            "no_rollup_rows" if val_rows <= 0 else "no_covered_minutes",
+            int_start.isoformat(),
+            int_end.isoformat(),
+            val_rows,
+            covered_minutes,
+            gap_minutes,
+            [],
+        )
         return None
     gap_spans = _parse_gap_spans(cov, int_start, int_end)
     if gap_spans is None or (gap_spans and edge_query_fn is None):
+        logger.info(
+            "value_rollup service=%s reason=%s window=%s..%s covered_minutes=%d gap_minutes=%d gap_spans=%s",
+            service.service_id,
+            "gap_limit_exceeded" if gap_spans is None else "missing_edge_query_fn",
+            int_start.isoformat(),
+            int_end.isoformat(),
+            covered_minutes,
+            gap_minutes,
+            [[lo.isoformat(), hi.isoformat()] for lo, hi in (gap_spans or ())],
+        )
         return None
 
     gap_exclude = _gap_exclude_sql(gap_spans)
@@ -363,6 +397,16 @@ def query_value_rollup_buckets(
     if raw_spans:
         if edge_query_fn is None:
             return None
+        logger.info(
+            "value_rollup service=%s reason=%s window=%s..%s gap_minutes=%d gap_spans=%s edge_spans=%s",
+            service.service_id,
+            "stitching_gaps" if gap_spans else "unaligned_edges",
+            int_start.isoformat(),
+            int_end.isoformat(),
+            gap_minutes,
+            [[lo.isoformat(), hi.isoformat()] for lo, hi in gap_spans],
+            [[lo.isoformat(), hi.isoformat()] for lo, hi in edges],
+        )
         if trace is not None:
             par = trace.run_parallel(
                 [
@@ -391,6 +435,14 @@ def query_value_rollup_buckets(
         )
         edge_rows = []
     if not rows:
+        logger.info(
+            "value_rollup service=%s reason=empty_rollup_buckets window=%s..%s gap_minutes=%d gap_spans=%s",
+            service.service_id,
+            int_start.isoformat(),
+            int_end.isoformat(),
+            gap_minutes,
+            [[lo.isoformat(), hi.isoformat()] for lo, hi in gap_spans],
+        )
         return None
     if edge_rows:
         rows = _merge_rollup_bucket_rows(rows, edge_rows, wanted)

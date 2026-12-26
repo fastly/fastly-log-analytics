@@ -1573,3 +1573,91 @@ def test_value_rollup_partial_coverage_gap_stitching_parity(monkeypatch: pytest.
             assert rep_res.fastly_reported.logged_bandwidth_bytes == expected_bytes
             timings = {t["section"]: t for t in rep_res.section_timings}
             assert timings["value_summary.fastly_reported_window"]["source"] == expect_src
+
+
+def test_value_rollup_logs_gap_stitching_and_fallbacks(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    caplog.set_level(logging.INFO, logger="backend.high_scale.value_rollup")
+    base = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+
+    class _StubClient:
+        def __init__(self, cov_rows: list[dict[str, Any]], bucket_rows: list[dict[str, Any]] | None = None) -> None:
+            self._cov_rows = cov_rows
+            self._bucket_rows = bucket_rows or []
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            if "value:rollup_coverage" in sql:
+                return self._cov_rows
+            if "value:rollup_buckets" in sql:
+                return self._bucket_rows
+            return []
+
+    gap_ts = int((base + timedelta(minutes=1)).timestamp())
+
+    caplog.clear()
+    assert (
+        query_value_rollup_buckets(_make_service(_StubClient([])), base, base + timedelta(minutes=4), 60, {"overview"})
+        is None
+    )
+    assert "reason=empty_coverage" in caplog.text
+
+    caplog.clear()
+    assert (
+        query_value_rollup_buckets(
+            _make_service(_StubClient([{"val_rows": 0, "covered_minutes": 0, "gap_minutes": 0, "gap_buckets": []}])),
+            base,
+            base + timedelta(minutes=4),
+            60,
+            {"overview"},
+        )
+        is None
+    )
+    assert "reason=no_rollup_rows" in caplog.text
+
+    caplog.clear()
+    assert (
+        query_value_rollup_buckets(
+            _make_service(_StubClient([{"val_rows": 2, "covered_minutes": 2, "gap_minutes": 3, "gap_buckets": []}])),
+            base,
+            base + timedelta(minutes=4),
+            60,
+            {"overview"},
+            edge_query_fn=lambda _edges: [],
+        )
+        is None
+    )
+    assert "reason=gap_limit_exceeded" in caplog.text and "gap_minutes=3" in caplog.text
+
+    caplog.clear()
+    res = query_value_rollup_buckets(
+        _make_service(
+            _StubClient(
+                [{"val_rows": 3, "covered_minutes": 3, "gap_minutes": 1, "gap_buckets": [gap_ts]}],
+                [{"bucket": "2026-12-20 10:00:00", "total": 1}],
+            )
+        ),
+        base,
+        base + timedelta(minutes=4),
+        60,
+        {"overview"},
+        edge_query_fn=lambda _edges: [],
+    )
+    assert res is not None
+    assert "reason=stitching_gaps" in caplog.text
+    assert "gap_minutes=1" in caplog.text and "2026-12-20T10:01:00+00:00" in caplog.text
+
+    caplog.clear()
+    assert (
+        query_value_rollup_buckets(
+            _make_service(
+                _StubClient([{"val_rows": 3, "covered_minutes": 3, "gap_minutes": 0, "gap_buckets": []}], [])
+            ),
+            base,
+            base + timedelta(minutes=4),
+            60,
+            {"overview"},
+        )
+        is None
+    )
+    assert "reason=empty_rollup_buckets" in caplog.text

@@ -6,6 +6,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -96,9 +97,9 @@ def _normalize_cookie_compliance(value: str | None) -> str | None:
 
 def query_logs(service_id: str, sql: str, params: dict | tuple = ()) -> list[dict]:
     """Execute ClickHouse SQL against request_facts for ``service_id`` and return ``list[dict]``."""
-    from backend.core.clickhouse import get_clickhouse_client
+    from backend.core.clickhouse import ClickHouseClient, get_clickhouse_client
     from backend.high_scale.ingest_controller import get_high_scale_service_registry
-    from backend.utils.telemetry import get_queries
+    from backend.utils.telemetry import get_queries, get_query_execution_count
 
     if get_source_for_service(service_id) is None:
         raise HTTPException(status_code=404, detail={"error": f"No service {service_id}"})
@@ -107,18 +108,20 @@ def query_logs(service_id: str, sql: str, params: dict | tuple = ()) -> list[dic
     if client is None:
         raise HTTPException(status_code=503, detail={"error": "ClickHouse client unavailable"})
     t0 = _time.monotonic()
+    q_exec_before = get_query_execution_count()
     try:
         bind_params = {"service_id": service_id, **(params if isinstance(params, dict) else {})}
         rows = client.execute(sql, bind_params)
         result = [dict(r) for r in (rows or [])]
-        get_queries().append(
-            {
-                "sql": " ".join(sql.strip().split()),
-                "time_ms": round((_time.monotonic() - t0) * 1000, 2),
-                "rows": len(result),
-                "engine": "ClickHouse",
-            }
-        )
+        if not isinstance(client, ClickHouseClient) and get_query_execution_count() == q_exec_before:
+            get_queries().append(
+                {
+                    "sql": " ".join(sql.strip().split()),
+                    "time_ms": round((_time.monotonic() - t0) * 1000, 2),
+                    "rows": len(result),
+                    "engine": "ClickHouse",
+                }
+            )
         return result
     except HTTPException:
         raise
@@ -235,7 +238,13 @@ _inflight: dict[tuple, list[Any]] = {}
 def _finalize_cached(value, *, is_cached: bool) -> object:
     from backend.utils.telemetry import debug_envelope
 
-    return debug_envelope(value, gated=True, is_cached=is_cached) if isinstance(value, dict) else value
+    if not isinstance(value, dict):
+        return value
+    out = debug_envelope(value, gated=True, is_cached=is_cached)
+    if is_cached:
+        out.pop("_debug_queries", None)
+        out.pop("_debug_calls", None)
+    return out
 
 
 def _cached(key: tuple, producer):
@@ -977,6 +986,94 @@ def _build_scoring_health_payload(
     }
 
 
+def _finite_int_or_none(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return int(f) if math.isfinite(f) else None
+
+
+def _unpack_composite_staged_row(
+    row: dict[str, Any],
+    *,
+    need_dist: bool,
+    need_comp: bool,
+    need_lat_health: bool,
+    need_reasons: bool,
+    has_rtt: bool,
+    has_exec: bool,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if need_dist:
+        dist_counts: dict[tuple[Any, str], int] = {}
+        for item in row.get("_dist_rows") or ():
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                continue
+            hr, raw_map = item
+            if isinstance(raw_map, (list, tuple)) and len(raw_map) == 2:
+                keys, counts = raw_map
+                for bkt, cnt in zip(keys, counts, strict=False):
+                    c = int(cnt or 0)
+                    if c > 0:
+                        dist_counts[(hr, str(bkt))] = dist_counts.get((hr, str(bkt)), 0) + c
+        for (hr, bkt), c in sorted(dist_counts.items(), key=lambda kv: (str(kv[0][0] or ""), kv[0][1])):
+            out.append({"g_dist": 0, "g_comp": 1, "g_lat": 1, "hour": hr, "bucket": bkt, "dist_count": c})
+    if need_comp:
+        comp_counts: dict[tuple[Any, str], int] = {}
+        for item in row.get("_comp_rows") or ():
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                continue
+            hr, raw_map = item
+            if isinstance(raw_map, (list, tuple)) and len(raw_map) == 2:
+                keys, counts = raw_map
+                for comp_val, cnt in zip(keys, counts, strict=False):
+                    c = int(cnt or 0)
+                    if c > 0 and comp_val:
+                        comp_counts[(hr, str(comp_val))] = comp_counts.get((hr, str(comp_val)), 0) + c
+        for (hr, comp_val), c in sorted(comp_counts.items(), key=lambda kv: (str(kv[0][0] or ""), kv[0][1])):
+            out.append({"g_dist": 1, "g_comp": 0, "g_lat": 1, "hour": hr, "compliance": comp_val, "comp_count": c})
+    if need_lat_health:
+        for item in row.get("_lat_rows") or ():
+            if not isinstance(item, (list, tuple)) or len(item) < 4:
+                continue
+            lat_bkt, s_cnt, fo_cnt, t_cnt = item[0], int(item[1] or 0), int(item[2] or 0), int(item[3] or 0)
+            if t_cnt <= 0:
+                continue
+            entry: dict[str, Any] = {
+                "g_dist": 1,
+                "g_comp": 1,
+                "g_lat": 0,
+                "lat_bucket": lat_bkt,
+                "scored_count": s_cnt,
+                "fail_open_count": fo_cnt,
+                "total_count": t_cnt,
+            }
+            pos = 4
+            if has_rtt:
+                rtt_q = item[pos] if pos < len(item) else None
+                pos += 1
+                if isinstance(rtt_q, (list, tuple)) and len(rtt_q) >= 3:
+                    entry["rtt_p50_us"] = _finite_int_or_none(rtt_q[0])
+                    entry["rtt_p95_us"] = _finite_int_or_none(rtt_q[1])
+                    entry["rtt_p99_us"] = _finite_int_or_none(rtt_q[2])
+            if has_exec:
+                exec_q = item[pos] if pos < len(item) else None
+                if isinstance(exec_q, (list, tuple)) and len(exec_q) >= 2:
+                    entry["lat_exec_p50_us"] = _finite_int_or_none(exec_q[0])
+                    entry["lat_exec_p95_us"] = _finite_int_or_none(exec_q[1])
+            out.append(entry)
+    if need_lat_health or need_reasons:
+        tot: dict[str, Any] = {k: v for k, v in row.items() if k not in ("_lat_rows", "_dist_rows", "_comp_rows")}
+        tot["g_dist"] = 1
+        tot["g_comp"] = 1
+        tot["g_lat"] = 1
+        out.append(tot)
+    return out
+
+
 def _composite_aggregates_rows(
     service_id: str,
     src: str,
@@ -997,18 +1094,10 @@ def _composite_aggregates_rows(
         is_v2 = src_table == REQUEST_FACTS_V2_TABLE
         if not (need_dist or need_comp or need_lat_health or need_reasons):
             return []
-        # Single PREWHERE + GROUPING SETS scan avoids rescanning request_facts per widget
-        # (and avoids ClickHouse inlining WITH CTEs across UNION ALL branches).
         prewhere_flags: list[str] = []
         inner_with: list[str] = []
         inner_select: list[str] = ["event_timestamp"]
         outer_where: list[str] = []
-        select_parts: list[str] = [
-            "grouping(bucket) AS g_dist" if need_dist else "1 AS g_dist",
-            "grouping(compliance) AS g_comp" if need_comp else "1 AS g_comp",
-            "grouping(lat_bucket) AS g_lat" if need_lat_health else "1 AS g_lat",
-        ]
-        grouping_sets: list[str] = []
         score_present = "isNotNull(`_cf_edge_score`)" if is_v2 else "custom_fields['edge_score'] != ''"
 
         if need_dist or need_lat_health or need_reasons:
@@ -1067,19 +1156,160 @@ def _composite_aggregates_rows(
         if need_comp:
             prewhere_flags.append("custom_fields['edge_cookie_compliance'] != ''")
             inner_with += [
-                "lower(trimBoth(custom_fields['edge_cookie_compliance'])) AS _comp_raw",
-                "transform(_comp_raw, ['', 'missin', 'unknow', 'tamper', 'expire'], "
-                "[CAST(NULL, 'Nullable(String)'), 'missing', 'unknown', 'tampered', 'expired'], "
-                "CAST(_comp_raw, 'Nullable(String)')) AS compliance",
-                "(compliance IS NOT NULL AND compliance != '') AS _has_comp",
+                "if(custom_fields['edge_cookie_compliance'] != '', "
+                "lower(trimBoth(custom_fields['edge_cookie_compliance'])), '') AS _comp_raw",
+                "if(_comp_raw != '', "
+                "transform(_comp_raw, ['missin', 'unknow', 'tamper', 'expire'], "
+                "['missing', 'unknown', 'tampered', 'expired'], _comp_raw), '') AS compliance",
+                "(compliance != '') AS _has_comp",
             ]
             inner_select += ["compliance", "_has_comp"]
             outer_where.append("_has_comp")
 
-        if need_dist or need_comp:
-            select_parts.append("toStartOfHour(event_timestamp) AS hour")
-        if need_lat_health:
-            select_parts.append(f"{lat_fn}(event_timestamp) AS lat_bucket")
+        dedup_prewhere = list(dict.fromkeys(prewhere_flags))
+        dedup_outer = list(dict.fromkeys(outer_where))
+        inner_sql = (
+            f"WITH {', '.join(inner_with)} "
+            f"SELECT {', '.join(inner_select)} "
+            f"FROM {src_table} "
+            f"PREWHERE {inner_where} AND ({' OR '.join(dedup_prewhere)})"
+        )
+
+        # Stage 1 aggregates once per time bucket so ()-only states (uniqExactIf, quantilesIf,
+        # sumMap, exec quantiles, rtt max) are never maintained across 4 grouping sets.
+        if need_lat_health or need_reasons:
+            stage_group_expr = f"{lat_fn}(event_timestamp)" if need_lat_health else "toStartOfHour(event_timestamp)"
+            stage1_parts: list[str] = [f"{stage_group_expr} AS lat_bucket"]
+            if need_dist or need_comp:
+                stage1_parts.append("toStartOfHour(lat_bucket) AS hour")
+            outer_select: list[str] = ["1 AS g_dist", "1 AS g_comp", "1 AS g_lat"]
+            if need_dist:
+                stage1_parts.append(
+                    "sumMapIf([multiIf(edge_score < 25, '0-25', edge_score < 50, '25-50', "
+                    "edge_score < 75, '50-75', '75-100')], [toUInt64(1)], _has_score) AS _dist_map"
+                )
+                outer_select.append("groupArrayIf((hour, _dist_map), length(_dist_map.1) > 0) AS _dist_rows")
+            if need_comp:
+                stage1_parts.append("sumMapIf([compliance], [toUInt64(1)], _has_comp) AS _comp_map")
+                outer_select.append("groupArrayIf((hour, _comp_map), length(_comp_map.1) > 0) AS _comp_rows")
+            if need_lat_health:
+                stage1_parts += [
+                    "countIf(_has_score) AS _scored_count",
+                    "countIf(_is_edge AND _is_unavail) AS _fail_open_count",
+                    "countIf(_is_edge) AS _total_count",
+                    "sumIf(edge_score, _has_score) AS _score_sum",
+                    "maxIf(edge_score, _has_score) AS _max_score",
+                    "countIf(_has_score AND _is_unavail) AS _scorer_errors",
+                    "countIf(_has_score AND _l2 IS NOT NULL) AS _l2_evaluated",
+                    "countIf(_has_score AND _l2 >= 50) AS _l2_high_count",
+                    "uniqExactIfState(edge_sid, _has_score AND edge_sid != '') AS _sid_st",
+                    "quantilesIfState(0.5, 0.95)(edge_score, _has_score) AS _score_qs",
+                ]
+                lat_tuple_fields = ["lat_bucket", "_scored_count", "_fail_open_count", "_total_count"]
+                if has_rtt:
+                    stage1_parts += [
+                        "quantilesIfState(0.5, 0.95, 0.99)(_rtt, _rtt IS NOT NULL AND _is_edge) AS _rtt_qs",
+                        "countIf(_rtt IS NOT NULL AND _is_edge) AS _rtt_cnt",
+                        "maxIf(_rtt, _rtt IS NOT NULL AND _is_edge) AS _rtt_max_us",
+                    ]
+                    lat_tuple_fields.append("finalizeAggregation(_rtt_qs)")
+                if has_exec:
+                    stage1_parts += [
+                        "quantilesIfState(0.5, 0.95)(_exec, _has_score AND _exec IS NOT NULL) AS _exec_qs",
+                        "quantilesIf(0.5, 0.95)(_exec, _exec IS NOT NULL AND _is_edge) AS _lat_exec_q",
+                    ]
+                    lat_tuple_fields.append("_lat_exec_q")
+                outer_select += [
+                    f"groupArrayIf(({', '.join(lat_tuple_fields)}), _total_count > 0) AS _lat_rows",
+                    "sum(_total_count) AS total_edge_rows",
+                    "sum(_scored_count) AS scored_rows",
+                    "uniqExactIfMerge(_sid_st) AS distinct_sids",
+                    "if(sum(_scored_count) > 0, sum(_score_sum) / sum(_scored_count), CAST(NULL, 'Nullable(Float64)')) AS avg_score",
+                    "quantilesIfMerge(0.5, 0.95)(_score_qs) AS _score_q",
+                    "maxIf(_max_score, _scored_count > 0) AS max_score",
+                    "sum(_scorer_errors) AS scorer_errors",
+                    "sum(_l2_evaluated) AS l2_evaluated",
+                    "sum(_l2_high_count) AS l2_high_count",
+                ]
+                if has_rtt:
+                    outer_select += [
+                        "quantilesIfMerge(0.5, 0.95, 0.99)(_rtt_qs) AS _rtt_q",
+                        "maxIf(_rtt_max_us, _rtt_cnt > 0) AS rtt_max_us",
+                    ]
+                if has_exec:
+                    outer_select.append("quantilesIfMerge(0.5, 0.95)(_exec_qs) AS _exec_q")
+            if need_reasons:
+                stage1_parts.append("sumMapState(_reasons, arrayMap(_ -> toUInt64(1), _reasons)) AS _reason_st")
+                outer_select.append("sumMapMerge(_reason_st) AS reason_map")
+
+            staged_sql = (
+                f"SELECT {', '.join(outer_select)} "
+                f"FROM (SELECT {', '.join(stage1_parts)} FROM ({inner_sql}) "
+                f"WHERE {' OR '.join(dedup_outer)} GROUP BY lat_bucket)"
+            )
+            if need_lat_health:
+                wrap_select: list[str] = [
+                    "g_dist",
+                    "g_comp",
+                    "g_lat",
+                    *(["_dist_rows"] if need_dist else []),
+                    *(["_comp_rows"] if need_comp else []),
+                    "_lat_rows",
+                    "total_edge_rows",
+                    "scored_rows",
+                    "distinct_sids",
+                    "avg_score",
+                    "if(isNaN(_score_q[1]), CAST(NULL, 'Nullable(Float64)'), _score_q[1]) AS p50_score",
+                    "if(isNaN(_score_q[2]), CAST(NULL, 'Nullable(Float64)'), _score_q[2]) AS p95_score",
+                    "max_score",
+                    "scorer_errors",
+                    "l2_evaluated",
+                    "l2_high_count",
+                ]
+                if has_rtt:
+                    wrap_select += [
+                        "if(isFinite(_rtt_q[1]), toInt64(_rtt_q[1]), CAST(NULL, 'Nullable(Int64)')) AS rtt_p50_us",
+                        "if(isFinite(_rtt_q[2]), toInt64(_rtt_q[2]), CAST(NULL, 'Nullable(Int64)')) AS rtt_p95_us",
+                        "if(isFinite(_rtt_q[3]), toInt64(_rtt_q[3]), CAST(NULL, 'Nullable(Int64)')) AS rtt_p99_us",
+                        "rtt_max_us",
+                    ]
+                if has_exec:
+                    wrap_select += [
+                        "if(isFinite(_exec_q[1]), toInt64(_exec_q[1]), CAST(NULL, 'Nullable(Int64)')) AS exec_p50_us",
+                        "if(isFinite(_exec_q[2]), toInt64(_exec_q[2]), CAST(NULL, 'Nullable(Int64)')) AS exec_p95_us",
+                    ]
+                if need_reasons:
+                    wrap_select.append("reason_map")
+                sql = f"/* scoring:composite */\nSELECT {', '.join(wrap_select)}\nFROM ({staged_sql})"
+            else:
+                sql = f"/* scoring:composite */\n{staged_sql}"
+            rows = query_logs(service_id, sql)
+            if not rows:
+                return []
+            if any(k in rows[0] for k in ("_lat_rows", "_dist_rows", "_comp_rows")):
+                unpacked: list[dict[str, Any]] = []
+                for r in rows:
+                    unpacked.extend(
+                        _unpack_composite_staged_row(
+                            r,
+                            need_dist=need_dist,
+                            need_comp=need_comp,
+                            need_lat_health=need_lat_health,
+                            need_reasons=need_reasons,
+                            has_rtt=has_rtt,
+                            has_exec=has_exec,
+                        )
+                    )
+                return unpacked
+            return rows
+
+        select_parts: list[str] = [
+            "grouping(bucket) AS g_dist" if need_dist else "1 AS g_dist",
+            "grouping(compliance) AS g_comp" if need_comp else "1 AS g_comp",
+            "1 AS g_lat",
+            "toStartOfHour(event_timestamp) AS hour",
+        ]
+        grouping_sets: list[str] = []
         if need_dist:
             select_parts += [
                 "multiIf(edge_score < 25, '0-25', edge_score < 50, '25-50', edge_score < 75, '50-75', '75-100') AS bucket",
@@ -1089,94 +1319,13 @@ def _composite_aggregates_rows(
         if need_comp:
             select_parts += ["compliance", "countIf(_has_comp) AS comp_count"]
             grouping_sets.append("(hour, compliance)")
-        if need_lat_health:
-            select_parts += [
-                "countIf(_has_score) AS scored_count",
-                "countIf(_is_edge AND _is_unavail) AS fail_open_count",
-                "countIf(_is_edge) AS total_count",
-                "countIf(_is_edge) AS total_edge_rows",
-                "countIf(_has_score) AS scored_rows",
-                "uniqExactIf(edge_sid, _has_score AND edge_sid != '') AS distinct_sids",
-                "avgIf(edge_score, _has_score) AS avg_score",
-                "quantilesIf(0.5, 0.95)(edge_score, _has_score) AS _score_q",
-                "maxIf(edge_score, _has_score) AS max_score",
-                "countIf(_has_score AND _is_unavail) AS scorer_errors",
-                "countIf(_has_score AND _l2 IS NOT NULL) AS l2_evaluated",
-                "countIf(_has_score AND _l2 >= 50) AS l2_high_count",
-            ]
-            if has_rtt:
-                select_parts += [
-                    "quantilesIf(0.5, 0.95, 0.99)(_rtt, _rtt IS NOT NULL AND _is_edge) AS _rtt_q",
-                    "maxIf(_rtt, _rtt IS NOT NULL AND _is_edge) AS rtt_max_us",
-                ]
-            if has_exec:
-                select_parts += [
-                    "quantilesIf(0.5, 0.95)(_exec, _has_score AND _exec IS NOT NULL) AS _exec_q",
-                    "quantilesIf(0.5, 0.95)(_exec, _exec IS NOT NULL AND _is_edge) AS _lat_exec_q",
-                ]
-            grouping_sets += ["(lat_bucket)", "()"]
-        if need_reasons:
-            select_parts.append("sumMap(_reasons, arrayMap(_ -> toUInt64(1), _reasons)) AS reason_map")
-            if "()" not in grouping_sets:
-                grouping_sets.append("()")
-
-        dedup_prewhere = list(dict.fromkeys(prewhere_flags))
-        dedup_outer = list(dict.fromkeys(outer_where))
-        grouped_sql = f"""
-            SELECT {", ".join(select_parts)}
-            FROM (
-                WITH {", ".join(inner_with)}
-                SELECT {", ".join(inner_select)}
-                FROM {src_table}
-                PREWHERE {inner_where} AND ({" OR ".join(dedup_prewhere)})
-            )
-            WHERE {" OR ".join(dedup_outer)}
-            GROUP BY GROUPING SETS ({", ".join(grouping_sets)})
-        """
-        if need_lat_health:
-            outer_select: list[str] = ["g_dist", "g_comp", "g_lat"]
-            if need_dist or need_comp:
-                outer_select.append("hour")
-            outer_select.append("lat_bucket")
-            if need_dist:
-                outer_select += ["bucket", "dist_count"]
-            if need_comp:
-                outer_select += ["compliance", "comp_count"]
-            outer_select += [
-                "scored_count",
-                "fail_open_count",
-                "total_count",
-                "total_edge_rows",
-                "scored_rows",
-                "distinct_sids",
-                "avg_score",
-                "if(isNaN(_score_q[1]), CAST(NULL, 'Nullable(Float64)'), _score_q[1]) AS p50_score",
-                "if(isNaN(_score_q[2]), CAST(NULL, 'Nullable(Float64)'), _score_q[2]) AS p95_score",
-                "max_score",
-                "scorer_errors",
-                "l2_evaluated",
-                "l2_high_count",
-            ]
-            if has_rtt:
-                outer_select += [
-                    "if(isFinite(_rtt_q[1]), toInt64(_rtt_q[1]), CAST(NULL, 'Nullable(Int64)')) AS rtt_p50_us",
-                    "if(isFinite(_rtt_q[2]), toInt64(_rtt_q[2]), CAST(NULL, 'Nullable(Int64)')) AS rtt_p95_us",
-                    "if(isFinite(_rtt_q[3]), toInt64(_rtt_q[3]), CAST(NULL, 'Nullable(Int64)')) AS rtt_p99_us",
-                    "rtt_max_us",
-                ]
-            if has_exec:
-                outer_select += [
-                    "if(isFinite(_exec_q[1]), toInt64(_exec_q[1]), CAST(NULL, 'Nullable(Int64)')) AS exec_p50_us",
-                    "if(isFinite(_exec_q[2]), toInt64(_exec_q[2]), CAST(NULL, 'Nullable(Int64)')) AS exec_p95_us",
-                    "if(isFinite(_lat_exec_q[1]), toInt64(_lat_exec_q[1]), CAST(NULL, 'Nullable(Int64)')) AS lat_exec_p50_us",
-                    "if(isFinite(_lat_exec_q[2]), toInt64(_lat_exec_q[2]), CAST(NULL, 'Nullable(Int64)')) AS lat_exec_p95_us",
-                ]
-            if need_reasons:
-                outer_select.append("reason_map")
-            sql = f"/* scoring:composite */\nSELECT {', '.join(outer_select)}\nFROM ({grouped_sql})"
-        else:
-            sql = f"/* scoring:composite */{grouped_sql}"
-        return query_logs(service_id, sql)
+        grouped_sql = (
+            f"SELECT {', '.join(select_parts)} "
+            f"FROM ({inner_sql}) "
+            f"WHERE {' OR '.join(dedup_outer)} "
+            f"GROUP BY GROUPING SETS ({', '.join(grouping_sets)})"
+        )
+        return query_logs(service_id, f"/* scoring:composite */{grouped_sql}")
 
     edge_cond = "(edge = 1 OR edge_score IS NOT NULL)"
     select_parts = [
@@ -1513,39 +1662,87 @@ def _load_evaluation_pair(service_id: str) -> tuple[dict, dict, list[dict[str, A
     )
 
 
-def _threshold_preview_counts(
-    service_id: str, src: str, ts_pred: str, threshold: int, labeled_pairs: list[tuple[str, str]]
-) -> dict:
-    threshold_int = int(threshold)
+_THRESHOLD_BINS = 102
+_THRESHOLD_SCORE_BIN_SQL = (
+    "multiIf(isNaN(max_score), -2, max_score >= 100, 100, max_score < 0, -1, toInt32(floor(max_score))) AS score_bin"
+)
+
+
+def _label_sid_conditions(labeled_pairs: list[tuple[str, str]]) -> tuple[str, str, dict[str, str]]:
+    params: dict[str, str] = {}
+    good_placeholders: list[str] = []
+    bad_placeholders: list[str] = []
+    for idx, (raw_sid, lbl) in enumerate(labeled_pairs):
+        if lbl == "good":
+            key = f"good_sid_{idx}"
+            params[key] = str(raw_sid)
+            good_placeholders.append(f"{{{key}:String}}")
+        elif lbl == "bad":
+            key = f"bad_sid_{idx}"
+            params[key] = str(raw_sid)
+            bad_placeholders.append(f"{{{key}:String}}")
+    good_cond = f"edge_sid IN ({', '.join(good_placeholders)})" if good_placeholders else "0 = 1"
+    bad_cond = f"edge_sid IN ({', '.join(bad_placeholders)})" if bad_placeholders else "0 = 1"
+    return good_cond, bad_cond, params
+
+
+def _fetch_threshold_hist(
+    service_id: str,
+    src: str,
+    ts_pred: str,
+    labeled_pairs: list[tuple[str, str]],
+    *,
+    labels_only: bool = False,
+) -> dict[str, Any]:
     score_present = (
         "isNotNull(`_cf_edge_score`)"
         if f" FROM {REQUEST_FACTS_V2_TABLE} " in src
         else "custom_fields['edge_score'] != ''"
     )
-    filtered_src = _with_src_prewhere(src, score_present, "custom_fields['edge_sid'] != ''")
-    params: dict[str, str] = {}
-    if labeled_pairs:
-        good_placeholders: list[str] = []
-        bad_placeholders: list[str] = []
-        for idx, (raw_sid, lbl) in enumerate(labeled_pairs):
-            if lbl == "good":
-                key = f"good_sid_{idx}"
-                params[key] = str(raw_sid)
-                good_placeholders.append(f"{{{key}:String}}")
-            elif lbl == "bad":
-                key = f"bad_sid_{idx}"
-                params[key] = str(raw_sid)
-                bad_placeholders.append(f"{{{key}:String}}")
-        good_cond = f"edge_sid IN ({', '.join(good_placeholders)})" if good_placeholders else "0 = 1"
-        bad_cond = f"edge_sid IN ({', '.join(bad_placeholders)})" if bad_placeholders else "0 = 1"
+    if labels_only:
+        if not labeled_pairs:
+            return {"good_bins": [0] * _THRESHOLD_BINS, "bad_bins": [0] * _THRESHOLD_BINS}
+        good_cond, bad_cond, params = _label_sid_conditions(labeled_pairs)
+        if not params:
+            return {"good_bins": [0] * _THRESHOLD_BINS, "bad_bins": [0] * _THRESHOLD_BINS}
+        sids_in = ", ".join(f"{{{k}:String}}" for k in params)
+        filtered_src = _with_src_prewhere(src, score_present, f"custom_fields['edge_sid'] IN ({sids_in})")
         sql = f"""
             SELECT
-                count() AS total,
-                countIf(max_score >= {threshold_int}) AS flagged_total,
-                countIf(max_score >= {threshold_int} AND {good_cond}) AS flagged_good,
-                countIf(max_score >= {threshold_int} AND {bad_cond}) AS flagged_bad,
-                countIf(max_score < {threshold_int} AND {good_cond}) AS passed_good,
-                countIf(max_score < {threshold_int} AND {bad_cond}) AS passed_bad
+                {_THRESHOLD_SCORE_BIN_SQL},
+                countIf({good_cond}) AS good_cnt,
+                countIf({bad_cond}) AS bad_cnt
+            FROM (
+                SELECT edge_sid, max(edge_score) AS max_score
+                FROM {filtered_src}
+                WHERE edge_score IS NOT NULL
+                  AND edge_sid IN ({sids_in})
+                  AND {ts_pred}
+                GROUP BY edge_sid
+            )
+            GROUP BY score_bin
+        """
+        rows = query_logs(service_id, sql, params)
+        good_bins = [0] * _THRESHOLD_BINS
+        bad_bins = [0] * _THRESHOLD_BINS
+        for r in rows:
+            raw_bin = _finite_int_or_none(r.get("score_bin"))
+            if raw_bin is None or raw_bin == -2:
+                continue
+            idx = max(0, min(_THRESHOLD_BINS - 1, raw_bin + 1))
+            good_bins[idx] += int(r.get("good_cnt") or 0)
+            bad_bins[idx] += int(r.get("bad_cnt") or 0)
+        return {"good_bins": good_bins, "bad_bins": bad_bins}
+
+    filtered_src = _with_src_prewhere(src, score_present, "custom_fields['edge_sid'] != ''")
+    if labeled_pairs:
+        good_cond, bad_cond, params = _label_sid_conditions(labeled_pairs)
+        sql = f"""
+            SELECT
+                {_THRESHOLD_SCORE_BIN_SQL},
+                count() AS cnt,
+                countIf({good_cond}) AS good_cnt,
+                countIf({bad_cond}) AS bad_cnt
             FROM (
                 SELECT edge_sid, max(edge_score) AS max_score
                 FROM {filtered_src}
@@ -1554,12 +1751,14 @@ def _threshold_preview_counts(
                   AND {ts_pred}
                 GROUP BY edge_sid
             )
+            GROUP BY score_bin
         """
     else:
+        params = {}
         sql = f"""
             SELECT
-                count() AS total,
-                countIf(max_score >= {threshold_int}) AS flagged_total
+                {_THRESHOLD_SCORE_BIN_SQL},
+                count() AS cnt
             FROM (
                 SELECT edge_sid, max(edge_score) AS max_score
                 FROM {filtered_src}
@@ -1568,9 +1767,65 @@ def _threshold_preview_counts(
                   AND {ts_pred}
                 GROUP BY edge_sid
             )
+            GROUP BY score_bin
         """
     rows = query_logs(service_id, sql, params)
-    return rows[0] if rows else {}
+    total_bins = [0] * _THRESHOLD_BINS
+    nan_total = 0
+    good_bins = [0] * _THRESHOLD_BINS
+    bad_bins = [0] * _THRESHOLD_BINS
+    for r in rows:
+        raw_bin = _finite_int_or_none(r.get("score_bin"))
+        cnt = int(r.get("cnt") or 0)
+        if raw_bin is None or raw_bin == -2:
+            nan_total += cnt
+            continue
+        idx = max(0, min(_THRESHOLD_BINS - 1, raw_bin + 1))
+        total_bins[idx] += cnt
+        if labeled_pairs:
+            good_bins[idx] += int(r.get("good_cnt") or 0)
+            bad_bins[idx] += int(r.get("bad_cnt") or 0)
+    out: dict[str, Any] = {"total_bins": total_bins, "nan_total": nan_total}
+    if labeled_pairs:
+        out["good_bins"] = good_bins
+        out["bad_bins"] = bad_bins
+    return out
+
+
+def _slice_threshold_hist(
+    total_bins: list[int],
+    nan_total: int,
+    good_bins: list[int] | None,
+    bad_bins: list[int] | None,
+    threshold: int,
+) -> dict[str, int]:
+    t = max(0, min(100, int(threshold)))
+    cutoff = t + 1
+    total = sum(total_bins) + int(nan_total or 0)
+    flagged_total = sum(total_bins[cutoff:])
+    if good_bins is None or bad_bins is None:
+        return {"total": total, "flagged_total": flagged_total}
+    return {
+        "total": total,
+        "flagged_total": flagged_total,
+        "flagged_good": sum(good_bins[cutoff:]),
+        "flagged_bad": sum(bad_bins[cutoff:]),
+        "passed_good": sum(good_bins[:cutoff]),
+        "passed_bad": sum(bad_bins[:cutoff]),
+    }
+
+
+def _threshold_preview_counts(
+    service_id: str, src: str, ts_pred: str, threshold: int, labeled_pairs: list[tuple[str, str]]
+) -> dict:
+    hist = _fetch_threshold_hist(service_id, src, ts_pred, labeled_pairs)
+    return _slice_threshold_hist(
+        hist["total_bins"],
+        hist["nan_total"],
+        hist.get("good_bins"),
+        hist.get("bad_bins"),
+        threshold,
+    )
 
 
 @router.get(
@@ -2277,59 +2532,115 @@ def scoring_threshold_preview(
 ) -> dict:
     """Preview flagged vs passed confusion counts at a given enforcement threshold."""
     import backend.scoring as _labels
+    from backend.utils.telemetry import _CALLS as _telemetry_calls
+    from backend.utils.telemetry import get_queries
 
     src, _cols, ts_pred, win_disc = _prepare_scoring_query(
         request, service_id, since_hours, **_anchor_kwargs(end_time, clamp_end)
     )
     threshold_int = int(threshold)
+    sh = int(since_hours)
+    rt = request_facts_read_table()
 
-    is_analyst = _is_analyst_request(request)
     n_good, n_bad, _ = _label_counts(service_id)
+    has_labels = n_good > 0 or n_bad > 0
+    k_total = ("threshold-preview-hist", service_id, sh, win_disc, rt)
+    k_label = ("threshold-preview-label-hist", service_id, sh, (n_good, n_bad), win_disc, rt)
 
-    def _produce() -> dict:
-        if n_good > 0 or n_bad > 0:
+    def _load_hist_pair() -> tuple[dict[str, Any], dict[str, Any] | None, bool, list[dict[str, Any]], list[Any]]:
+        raw_total = _get_fresh_cached_entry(k_total)
+        raw_label = _get_fresh_cached_entry(k_label) if has_labels else None
+        if raw_total is not None and (not has_labels or raw_label is not None):
+            return raw_total, raw_label, True, [], []
+
+        q_start, c_start = len(get_queries()), len(_telemetry_calls.get() or [])
+        t0 = _time.perf_counter()
+        labeled_pairs: list[tuple[str, str]] = []
+        if has_labels and raw_label is None:
             sid_to_label = {row["sid"]: row["label"] for row in _labels.list_labels(service_id) if row.get("sid")}
             labeled_pairs = [(s, lbl) for s, lbl in sid_to_label.items() if s]
-        else:
-            labeled_pairs = []
-        counts_row = _threshold_preview_counts(service_id, src, ts_pred, threshold_int, labeled_pairs)
-        total, flagged_total = int(counts_row.get("total") or 0), int(counts_row.get("flagged_total") or 0)
-        passed_total = total - flagged_total
-        flagged_good, flagged_bad, passed_good, passed_bad = (
-            (int(counts_row.get(k) or 0) for k in ("flagged_good", "flagged_bad", "passed_good", "passed_bad"))
-            if labeled_pairs
-            else (0, 0, 0, 0)
-        )
-        flagged_unlabeled = max(0, flagged_total - (flagged_good + flagged_bad))
-        passed_unlabeled = max(0, passed_total - (passed_good + passed_bad))
-        flagged_labeled, all_labeled_bad = flagged_good + flagged_bad, flagged_bad + passed_bad
-        return {
-            "threshold": threshold_int,
-            "since_hours": since_hours,
-            "total_scored_sessions": total,
-            "flagged": {
-                "total": flagged_labeled + flagged_unlabeled,
-                "good": flagged_good,
-                "bad": flagged_bad,
-                "unlabeled": flagged_unlabeled,
-            },
-            "passed": {"good": passed_good, "bad": passed_bad, "unlabeled": passed_unlabeled},
-            "precision": round(flagged_bad / flagged_labeled, 4) if flagged_labeled else None,
-            "recall": round(flagged_bad / all_labeled_bad, 4) if all_labeled_bad else None,
-        }
 
-    return _cached(
-        (
-            "threshold-preview",
-            service_id,
-            threshold_int,
-            since_hours,
-            (n_good, n_bad),
-            win_disc,
-            request_facts_read_table(),
-        ),
-        _produce,
+        if raw_total is None:
+            fetched = _fetch_threshold_hist(service_id, src, ts_pred, labeled_pairs)
+            elapsed_ms = round((_time.perf_counter() - t0) * 1000, 2)
+            queries_after, calls_after = get_queries(), _telemetry_calls.get() or []
+            added_q = list(queries_after[q_start:] if len(queries_after) >= q_start else queries_after)
+            added_c = list(calls_after[c_start:] if len(calls_after) >= c_start else calls_after)
+            raw_total = _store_cached_entry(
+                k_total,
+                {"total_bins": fetched["total_bins"], "nan_total": fetched["nan_total"]},
+                elapsed_ms=elapsed_ms,
+                debug_queries=added_q,
+                debug_calls=added_c,
+            )
+            if has_labels:
+                raw_label = _store_cached_entry(
+                    k_label,
+                    {
+                        "good_bins": fetched.get("good_bins") or [0] * _THRESHOLD_BINS,
+                        "bad_bins": fetched.get("bad_bins") or [0] * _THRESHOLD_BINS,
+                    },
+                    elapsed_ms=elapsed_ms,
+                    debug_queries=added_q,
+                    debug_calls=added_c,
+                )
+            return raw_total, raw_label, False, added_q, added_c
+
+        label_fetched = _fetch_threshold_hist(service_id, src, ts_pred, labeled_pairs, labels_only=True)
+        elapsed_ms = round((_time.perf_counter() - t0) * 1000, 2)
+        queries_after, calls_after = get_queries(), _telemetry_calls.get() or []
+        added_q = list(queries_after[q_start:] if len(queries_after) >= q_start else queries_after)
+        added_c = list(calls_after[c_start:] if len(calls_after) >= c_start else calls_after)
+        raw_label = _store_cached_entry(
+            k_label,
+            {"good_bins": label_fetched["good_bins"], "bad_bins": label_fetched["bad_bins"]},
+            elapsed_ms=elapsed_ms,
+            debug_queries=added_q,
+            debug_calls=added_c,
+        )
+        return raw_total, raw_label, False, added_q, added_c
+
+    (total_entry, label_entry, was_cached, added_q, added_c), is_leader = coalesce(
+        f"threshold_preview_hist:{service_id}:{sh}:{win_disc}:{rt}:{(n_good, n_bad) if has_labels else None}",
+        _load_hist_pair,
     )
+    counts_row = _slice_threshold_hist(
+        total_entry["total_bins"],
+        int(total_entry.get("nan_total") or 0),
+        label_entry["good_bins"] if label_entry is not None else None,
+        label_entry["bad_bins"] if label_entry is not None else None,
+        threshold_int,
+    )
+    total, flagged_total = int(counts_row.get("total") or 0), int(counts_row.get("flagged_total") or 0)
+    passed_total = total - flagged_total
+    flagged_good, flagged_bad, passed_good, passed_bad = (
+        (int(counts_row.get(k) or 0) for k in ("flagged_good", "flagged_bad", "passed_good", "passed_bad"))
+        if has_labels
+        else (0, 0, 0, 0)
+    )
+    flagged_unlabeled = max(0, flagged_total - (flagged_good + flagged_bad))
+    passed_unlabeled = max(0, passed_total - (passed_good + passed_bad))
+    flagged_labeled, all_labeled_bad = flagged_good + flagged_bad, flagged_bad + passed_bad
+    payload: dict[str, Any] = {
+        "threshold": threshold_int,
+        "since_hours": since_hours,
+        "total_scored_sessions": total,
+        "flagged": {
+            "total": flagged_labeled + flagged_unlabeled,
+            "good": flagged_good,
+            "bad": flagged_bad,
+            "unlabeled": flagged_unlabeled,
+        },
+        "passed": {"good": passed_good, "bad": passed_bad, "unlabeled": passed_unlabeled},
+        "precision": round(flagged_bad / flagged_labeled, 4) if flagged_labeled else None,
+        "recall": round(flagged_bad / all_labeled_bad, 4) if all_labeled_bad else None,
+    }
+    fresh_hit = not was_cached and is_leader
+    if fresh_hit:
+        payload["_debug_queries"] = added_q
+        payload["_debug_calls"] = added_c
+    finalized = _finalize_cached(payload, is_cached=not fresh_hit)
+    return finalized if isinstance(finalized, dict) else payload
 
 
 @router.get(

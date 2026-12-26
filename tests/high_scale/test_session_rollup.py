@@ -955,3 +955,154 @@ def test_sessions_rollup_coverage_visibility_and_fallbacks(monkeypatch: pytest.M
         )
         assert res_live["total"] == 1
         assert any("/* sessions:page */" in s and SESSION_GAP_BUCKETS_TABLE in s for s in client.calls)
+
+
+def test_sessions_rollup_gap_bucket_caps_and_parse() -> None:
+    base = datetime(2026, 12, 20, 19, 0, tzinfo=UTC)
+
+    def _ts(slot: int) -> int:
+        return int((base + timedelta(minutes=30 * slot)).timestamp())
+
+    assert sessions._parse_session_gap_buckets(
+        {"gap_count": 0, "gap_buckets": []}, base, base + timedelta(hours=2)
+    ) == (
+        (),
+        (),
+    )
+    # >50% of window falls back.
+    assert (
+        sessions._parse_session_gap_buckets(
+            {"gap_count": 3, "gap_buckets": [_ts(0), _ts(1), _ts(2)]},
+            base,
+            base + timedelta(minutes=150),
+        )
+        is None
+    )
+    # > _MAX_SESSION_GAP_BUCKETS falls back.
+    assert (
+        sessions._parse_session_gap_buckets(
+            {"gap_count": sessions._MAX_SESSION_GAP_BUCKETS + 1, "gap_buckets": []},
+            base,
+            base + timedelta(days=7),
+        )
+        is None
+    )
+    # > _MAX_SESSION_GAP_SPANS disjoint spans falls back.
+    many = [_ts(i * 2) for i in range(sessions._MAX_SESSION_GAP_SPANS + 1)]
+    assert (
+        sessions._parse_session_gap_buckets(
+            {"gap_count": len(many), "gap_buckets": many},
+            base,
+            base + timedelta(days=7),
+        )
+        is None
+    )
+    # Truncated, misaligned, and bool entries fail closed.
+    assert (
+        sessions._parse_session_gap_buckets({"gap_count": 2, "gap_buckets": [_ts(0)]}, base, base + timedelta(hours=4))
+        is None
+    )
+    assert (
+        sessions._parse_session_gap_buckets(
+            {"gap_count": 1, "gap_buckets": [_ts(0) + 60]}, base, base + timedelta(hours=4)
+        )
+        is None
+    )
+    assert (
+        sessions._parse_session_gap_buckets({"gap_count": 1, "gap_buckets": [True]}, base, base + timedelta(hours=4))
+        is None
+    )
+    # Contiguous buckets coalesce into spans while retaining exact excluded timestamps.
+    got = sessions._parse_session_gap_buckets(
+        {"gap_count": 3, "gap_buckets": [_ts(1), _ts(2), _ts(4)]},
+        base,
+        base + timedelta(hours=4),
+    )
+    assert got == (
+        (
+            base + timedelta(minutes=30),
+            base + timedelta(minutes=60),
+            base + timedelta(minutes=120),
+        ),
+        (
+            (base + timedelta(minutes=30), base + timedelta(minutes=90)),
+            (base + timedelta(minutes=120), base + timedelta(minutes=150)),
+        ),
+    )
+
+
+def test_sessions_rollup_partial_gap_stitching_and_logging_parity(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    caplog.set_level(logging.INFO, logger="backend.high_scale.sessions")
+    with _isolated_chdb() as (db, _name):
+        _setup_tables(db)
+        # 6 interior 30m buckets: 19:00 ok, 19:30 ok, 20:00 short, 20:30 uncovered, 21:00 orphan, 21:30 ok.
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "good-b",
+            [
+                {"ts": datetime(2026, 12, 20, 19, 20, tzinfo=UTC), "client_ip": "198.51.100.1", "ja4": "j1"},
+                {"ts": datetime(2026, 12, 20, 19, 45, tzinfo=UTC), "client_ip": "198.51.100.1", "ja4": "j1"},
+                {"ts": datetime(2026, 12, 20, 20, 10, tzinfo=UTC), "client_ip": "198.51.100.1", "ja4": "j1"},
+                {"ts": datetime(2026, 12, 20, 21, 32, tzinfo=UTC), "client_ip": "198.51.100.1", "ja4": "j1"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "short-b",
+            [{"ts": datetime(2026, 12, 20, 20, 20, tzinfo=UTC), "client_ip": "198.51.100.1", "ja4": "j1"}],
+            emit_session_rollup=False,
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "uncov-b",
+            [
+                {"ts": datetime(2026, 12, 20, 20, 35, tzinfo=UTC), "client_ip": "198.51.100.1", "ja4": "j1"},
+                {"ts": datetime(2026, 12, 20, 20, 40, tzinfo=UTC), "client_ip": "198.51.100.2", "ja4": "j2"},
+            ],
+            emit_session_rollup=False,
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "orphan-b",
+            [
+                {"ts": datetime(2026, 12, 20, 21, 5, tzinfo=UTC), "client_ip": "198.51.100.1", "ja4": "j1"},
+                {"ts": datetime(2026, 12, 20, 21, 10, tzinfo=UTC), "client_ip": "", "ja4": "j3"},
+            ],
+            emit_agg=False,
+        )
+        svc, client = _make_service(db)
+
+        for start_s, end_s in (
+            ("2026-12-20T19:00:00Z", "2026-12-20T22:00:00Z"),
+            ("2026-12-20T18:50:00Z", "2026-12-20T22:10:00Z"),
+        ):
+            req = SessionsRequest(sort_by="req_count", sort_dir="desc")
+            _clear_caches()
+            monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+            raw_res = sessions.sessions_endpoint(svc, req, start_s, end_s)
+
+            _clear_caches()
+            client.calls.clear()
+            caplog.clear()
+            monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+            stitched_res = sessions.sessions_endpoint(svc, req, start_s, end_s)
+            assert stitched_res == raw_res
+
+            page_sql = next(s for s in client.calls if "/* sessions:page */" in s)
+            assert SESSION_GAP_BUCKETS_TABLE in page_sql
+            assert "gap_bucket NOT IN (" in page_sql
+            for bad_ts in ("2026-12-20 20:00:00", "2026-12-20 20:30:00", "2026-12-20 21:00:00"):
+                assert bad_ts in page_sql
+            log_text = "\n".join(r.getMessage() for r in caplog.records)
+            assert "reason=stitching_gaps" in log_text
+            assert "gap_buckets=" in log_text and "gap_spans=" in log_text and "s_unfenced=0" in log_text
+            assert "198.51.100." not in log_text and "j1" not in log_text
