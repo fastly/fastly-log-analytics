@@ -895,11 +895,22 @@ def _hybrid_dim_percentile_batch(
     epoch_pairs: list[tuple[int, int]],
     edges: _MinuteEdges | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    proj_where, proj_params = _where(service.service_id, "performance_dimensions", start_time, end_time)
+    prewhere_clauses = ["service_id={service_id:String}"]
+    proj_params: dict[str, Any] = {"service_id": service.service_id}
+    start, end = range_value(start_time), range_value(end_time)
+    if start is not None:
+        prewhere_clauses.append("bucket_start >= {start:DateTime64(3)}")
+        proj_params["start"] = start
+    if end is not None:
+        prewhere_clauses.append("bucket_start < {end:DateTime64(3)}")
+        proj_params["end"] = end
     if edges is not None:
         proj_params.update(edges.params)
     placeholders = ", ".join(f"{{dim_{i}:String}}" for i in range(len(dimensions)))
     proj_params.update({f"dim_{i}": d for i, d in enumerate(dimensions)})
+    prewhere_clauses.append(f"dimension IN ({placeholders})")
+    proj_prewhere = " AND ".join(prewhere_clauses)
+    proj_where = visible_publication_fence_sql("performance_dimensions")
     proj_excl = pk_range_or_expr(epoch_pairs, column="bucket_start")
     table = request_facts_read_table()
     facts_where, facts_params = _hybrid_facts_where(service.service_id, epoch_pairs, edges, table=table)
@@ -917,13 +928,40 @@ def _hybrid_dim_percentile_batch(
     p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
     p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
     perf_table = performance_dimensions_read_table()
-    proj_leg = (
+    stage1_proj = (
+        f"SELECT dimension, value, latency_count FROM {perf_table} "
+        f"PREWHERE {proj_prewhere} WHERE {proj_where} AND NOT ({proj_excl})"
+    )
+    stage1_facts = (
+        "SELECT out_dim AS dimension, out_val AS value, cnt AS latency_count "
+        "FROM ("
+        f"  SELECT multiIf({dim_arms}, '') AS out_dim, multiIf({val_arms}, '') AS out_val, count() AS cnt "
+        "  FROM ("
+        f"    SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
+        f"    {_elapsed_us_expr(table)} AS raw_us "
+        f"    FROM {table} WHERE {facts_where}"
+        "  ) "
+        "  WHERE raw_us IS NOT NULL AND isFinite(raw_us) "
+        f"  GROUP BY GROUPING SETS ({', '.join(gsets)}) "
+        "  HAVING out_dim != '' AND out_val != ''"
+        ")"
+    )
+    stage2_proj = (
         "SELECT dimension, value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
         "latency_sk_v, CAST(latency_sk_w, 'Array(UInt64)') AS latency_sk_w "
-        f"FROM {perf_table} WHERE {proj_where} "
-        f"AND dimension IN ({placeholders}) AND NOT ({proj_excl})"
+        f"FROM {perf_table} PREWHERE {proj_prewhere} "
+        f"WHERE {proj_where} AND NOT ({proj_excl}) "
+        "AND (dimension, value) IN (SELECT dimension, value FROM eligible)"
     )
-    facts_leg = (
+    elig_checks = [
+        f"{alias} IN (SELECT value FROM eligible WHERE dimension = '{d}')"
+        for d, (alias, _) in zip(dimensions, key_projections, strict=True)
+    ]
+    masked_keys = ", ".join(
+        f"if({chk}, {alias}, '') AS {alias}"
+        for chk, (_, (alias, _)) in zip(elig_checks, zip(dimensions, key_projections, strict=True), strict=True)
+    )
+    stage2_facts = (
         "SELECT out_dim AS dimension, out_val AS value, cnt AS latency_count, "
         "toNullable(sum_us) AS latency_sum_ms, toNullable(min_us) AS latency_min_us, "
         "toNullable(max_us) AS latency_max_us, lat_m.1 AS latency_sk_v, lat_m.2 AS latency_sk_w "
@@ -935,13 +973,13 @@ def _hybrid_dim_percentile_batch(
         f"    WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
         f"    SELECT {', '.join(k for k, _ in key_projections)}, us, {_centroid_expr('us')} AS mid_us "
         "    FROM ("
-        f"      SELECT {', '.join(k for k, _ in key_projections)}, raw_us, {_safe_float_expr('raw_us')} AS us "
+        f"      SELECT {masked_keys}, raw_us, {_safe_float_expr('raw_us')} AS us "
         "      FROM ("
         f"        SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
         f"        {_elapsed_us_expr(table)} AS raw_us "
         f"        FROM {table} WHERE {facts_where}"
         "      ) "
-        "      WHERE raw_us IS NOT NULL AND isFinite(raw_us)"
+        f"      WHERE raw_us IS NOT NULL AND isFinite(raw_us) AND ({' OR '.join(elig_checks)})"
         "    )"
         "  ) "
         f"  GROUP BY GROUPING SETS ({', '.join(gsets)}) "
@@ -950,6 +988,10 @@ def _hybrid_dim_percentile_batch(
     )
     rows = service.client.execute(
         "/* perf:top_dims_fallback */ "
+        "WITH eligible AS ("
+        f"  SELECT dimension, value FROM ({stage1_proj} UNION ALL {stage1_facts}) "
+        f"  GROUP BY dimension, value HAVING sum(latency_count) > {min_reqs_expr}"
+        ") "
         "SELECT dimension, value, req_count, "
         "round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
         f"round(if(total_w > 0 AND total_w >= req_count, {p50_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p50_ms, "
@@ -960,8 +1002,8 @@ def _hybrid_dim_percentile_batch(
         "  min(latency_min_us) AS min_us, max(latency_max_us) AS max_us, "
         "  sumArray(latency_sk_w) AS total_w, "
         "  quantilesExactWeightedArray(0.5, 0.95, 0.99)(latency_sk_v, latency_sk_w) AS q_arr "
-        f"  FROM ({proj_leg} UNION ALL {facts_leg}) "
-        f"  GROUP BY dimension, value HAVING req_count > {min_reqs_expr}"
+        f"  FROM ({stage2_proj} UNION ALL {stage2_facts}) "
+        "  GROUP BY dimension, value"
         ") "
         f"ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
         "LIMIT {limit:UInt32} BY dimension",

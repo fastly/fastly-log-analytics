@@ -572,3 +572,122 @@ def test_aggregate_batch_adapter_perf_dims_keeps_v1_write_if_v2_not_both_enabled
 
     assert receipt.rows_inserted == 2
     assert PERFORMANCE_DIMENSIONS_TABLE in client.table_inserts
+
+
+@pytest.mark.parametrize("analyzer", [0, 1])
+def test_hybrid_dim_percentile_batch_two_stage_eligible_parity_chdb(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, analyzer: int
+) -> None:
+    pytest.importorskip("chdb.session")
+    monkeypatch.delenv("HIGH_SCALE_PERF_DIMS_V2_READ", raising=False)
+    start = datetime(2027, 2, 1, 0, 0, tzinfo=UTC)
+    leg_start = start + timedelta(minutes=1)
+    leg_end = start + timedelta(minutes=2)
+    end = start + timedelta(minutes=10)
+    bid = str(uuid4())
+    ts_proj = start.strftime("%Y-%m-%d %H:%M:%S")
+    ts_leg = leg_start.strftime("%Y-%m-%d %H:%M:%S")
+
+    db = _init_chdb(tmp_path / f"hybrid-a{analyzer}")
+    try:
+        db.query(f"SET enable_analyzer={analyzer}")
+        db.query(
+            "INSERT INTO high_scale_batch_publications "
+            "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+            "quorum_acked, publication_state, manifest_version, updated_at) VALUES "
+            f"('{bid}', '{_SERVICE_ID}', 'request', '1', 'd', 20, 20, 1, 'visible', 1, toDateTime64('{ts_proj}.000', 3, 'UTC')), "
+            f"('{bid}', '{_SERVICE_ID}', 'performance_dimensions', '1', 'd', 6, 6, 1, 'visible', 1, toDateTime64('{ts_proj}.000', 3, 'UTC'))"
+        )
+        # /split-ok: 3 proj + 3 facts = 6 (> 5); /split-low: 2 proj + 2 facts = 4 (<= 5);
+        # /proj-only: 8 proj (> 5); ASN 64500: 6 proj + 6 facts = 12 (> 10); ASN 64501: 5 proj + 4 facts = 9 (<= 10).
+        db.query(
+            "INSERT INTO performance_minute_dimensions "
+            "(service_id, bucket_start, dimension, value, requests, latency_count, latency_sum_ms, "
+            "latency_p50_ms, latency_p95_ms, latency_p99_ms, latency_min_us, latency_max_us, "
+            "latency_sk_v, latency_sk_w, semantic_version, batch_id, publication_state) VALUES "
+            f"('{_SERVICE_ID}', toDateTime('{ts_proj}', 'UTC'), 'url', '/split-ok', 3, 3, 6000.0, 2000.0, 2000.0, 2000.0, 1000.0, 3000.0, CAST([1000.0, 2000.0, 3000.0], 'Array(Float64)'), CAST([1, 1, 1], 'Array(UInt32)'), 2, toUUID('{bid}'), 'visible'), "
+            f"('{_SERVICE_ID}', toDateTime('{ts_proj}', 'UTC'), 'url', '/split-low', 2, 2, 2000.0, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0, CAST([1000.0], 'Array(Float64)'), CAST([2], 'Array(UInt32)'), 2, toUUID('{bid}'), 'visible'), "
+            f"('{_SERVICE_ID}', toDateTime('{ts_proj}', 'UTC'), 'url', '/proj-only', 8, 8, 24000.0, 3000.0, 3000.0, 3000.0, 3000.0, 3000.0, CAST([3000.0], 'Array(Float64)'), CAST([8], 'Array(UInt32)'), 2, toUUID('{bid}'), 'visible'), "
+            f"('{_SERVICE_ID}', toDateTime('{ts_proj}', 'UTC'), 'url', '/one-hit-proj', 1, 1, 90000.0, 90000.0, 90000.0, 90000.0, 90000.0, 90000.0, CAST([90000.0], 'Array(Float64)'), CAST([1], 'Array(UInt32)'), 2, toUUID('{bid}'), 'visible'), "
+            f"('{_SERVICE_ID}', toDateTime('{ts_proj}', 'UTC'), 'asn', '64500', 6, 6, 12000.0, 2000.0, 2000.0, 2000.0, 2000.0, 2000.0, CAST([2000.0], 'Array(Float64)'), CAST([6], 'Array(UInt32)'), 2, toUUID('{bid}'), 'visible'), "
+            f"('{_SERVICE_ID}', toDateTime('{ts_proj}', 'UTC'), 'asn', '64501', 5, 5, 10000.0, 2000.0, 2000.0, 2000.0, 2000.0, 2000.0, CAST([2000.0], 'Array(Float64)'), CAST([5], 'Array(UInt32)'), 2, toUUID('{bid}'), 'visible')"
+        )
+        fact_rows = [
+            ("/split-ok", "64500", "0.004"),
+            ("/split-ok", "64500", "0.005"),
+            ("/split-ok", "64500", "0.006"),
+            ("/split-low", "64500", "0.007"),
+            ("/split-low", "64500", "0.008"),
+            ("/one-hit-fact", "64500", "0.090"),
+            ("/neither-low", "64501", "0.050"),
+            ("/neither-low", "64501", "0.051"),
+            ("/neither-low", "64501", "0.052"),
+            ("/neither-low", "64501", "0.053"),
+            ("/null-elapsed", "64500", ""),
+        ]
+        vals = [
+            f"('{_SERVICE_ID}', toDateTime64('{ts_leg}.{idx:03d}', 3, 'UTC'), toUUID('{uuid4()}'), "
+            f"'{url}', map('asn', '{asn}', 'elapsed', '{elapsed}'), toUUID('{bid}'), 'visible')"
+            for idx, (url, asn, elapsed) in enumerate(fact_rows)
+        ]
+        db.query(
+            "INSERT INTO request_facts "
+            "(service_id, event_timestamp, event_id, url, custom_fields, batch_id, publication_state) "
+            f"VALUES {', '.join(vals)}"
+        )
+
+        calls: list[str] = []
+
+        class _RealEmbedded(EmbeddedInsightClient):
+            def __init__(self, session: Any) -> None:
+                super().__init__(session)
+                self._http = SimpleNamespace(_transport=object())
+
+            def execute(
+                self, sql: str, params: dict[str, Any] | None = None, *, settings: Any = None
+            ) -> list[dict[str, Any]]:
+                calls.append(sql)
+                return super().execute(sql, params or {}, settings=settings)
+
+        svc = make_ch_test_service(_RealEmbedded(db), _SERVICE_ID, b"")
+        epoch_pairs = [(int(leg_start.timestamp()), int(leg_end.timestamp()))]
+        batch = hs_perf._hybrid_dim_percentile_batch(
+            svc,
+            dimensions=["url", "asn"],
+            start_time=start.isoformat(),
+            end_time=end.isoformat(),
+            sort_column="p95_ms",
+            epoch_pairs=epoch_pairs,
+        )
+        ref_url = hs_perf._hybrid_dim_percentile_rows(
+            svc,
+            marker="top_urls_fallback",
+            dimension="url",
+            start_time=start.isoformat(),
+            end_time=end.isoformat(),
+            sort_column="p95_ms",
+            min_requests=5,
+            epoch_pairs=epoch_pairs,
+        )
+        ref_asn = hs_perf._hybrid_dim_percentile_rows(
+            svc,
+            marker="top_asns_fallback",
+            dimension="asn",
+            start_time=start.isoformat(),
+            end_time=end.isoformat(),
+            sort_column="p95_ms",
+            min_requests=10,
+            epoch_pairs=epoch_pairs,
+        )
+    finally:
+        db.close()
+
+    assert [{k: v for k, v in r.items() if k != "dimension"} for r in batch["url"]] == ref_url
+    assert [{k: v for k, v in r.items() if k != "dimension"} for r in batch["asn"]] == ref_asn
+    assert [r["value"] for r in batch["url"]] == ["/proj-only", "/split-ok"]
+    assert [r["value"] for r in batch["asn"]] == ["64500"]
+    batch_sql = next(sql for sql in calls if "perf:top_dims_fallback" in sql)
+    assert "WITH eligible AS (" in batch_sql
+    assert "PREWHERE service_id={service_id:String}" in batch_sql
+    assert "dimension IN (" in batch_sql
+    assert "AND (dimension, value) IN (SELECT dimension, value FROM eligible)" in batch_sql

@@ -1369,24 +1369,40 @@ def _facts_summary_and_timeseries(
         "/* origin:facts_summary_ts */ SELECT "
         "grouping(ts_bucket) AS out_is_summary, "
         "ts_bucket AS out_time, "
-        "groupBitAnd(capture_v1) AS captured, "
-        "countIf(latency_us IS NOT NULL) AS requests, "
-        f"countIf(latency_us IS NOT NULL AND {_CACHE_MISS_EXPR}) AS misses, "
-        f"countIf(latency_us IS NOT NULL AND {_CACHE_PASS_EXPR}) AS passes, "
-        "countIf(latency_us IS NOT NULL AND status BETWEEN 500 AND 599) AS origin_5xx, "
-        "countIf(latency_us IS NOT NULL AND status IS NOT NULL) AS status_count, "
-        f"quantilesExact({lat_levels_sql})(latency_us) AS latency_q, "
-        "countIf(latency_us IS NOT NULL AND ottlb_us IS NOT NULL) AS ttlb_n, "
-        f"quantilesExactIf({ttlb_levels_sql})(ottlb_us, latency_us IS NOT NULL AND ottlb_us IS NOT NULL) AS ttlb_q, "
-        "countIf(latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL) AS overhead_n, "
-        "quantileExactIf(0.5)(elapsed_us - ottlb_us, "
-        "latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL) AS overhead_q, "
-        "countIf(latency_us IS NOT NULL AND obytes >= 0) AS bytes_n, "
-        "quantileExactIf(0.5)(toFloat64(obytes), latency_us IS NOT NULL AND obytes >= 0) AS bytes_q "
+        "groupBitAnd(b_captured) AS captured, "
+        "sum(b_requests) AS requests, "
+        "sum(b_misses) AS misses, "
+        "sum(b_passes) AS passes, "
+        "sum(b_origin_5xx) AS origin_5xx, "
+        "sum(b_status_count) AS status_count, "
+        f"quantilesExactMerge({lat_levels_sql})(b_latency_st) AS latency_q, "
+        "sum(b_ttlb_n) AS ttlb_n, "
+        f"quantilesExactIfMerge({ttlb_levels_sql})(b_ttlb_st) AS ttlb_q, "
+        "sum(b_overhead_n) AS overhead_n, "
+        "quantileExactIfMerge(0.5)(b_overhead_st) AS overhead_q, "
+        "sum(b_bytes_n) AS bytes_n, "
+        "quantileExactIfMerge(0.5)(b_bytes_st) AS bytes_q "
+        "FROM ("
+        "SELECT ts_bucket, "
+        "groupBitAnd(capture_v1) AS b_captured, "
+        "countIf(latency_us IS NOT NULL) AS b_requests, "
+        f"countIf(latency_us IS NOT NULL AND {_CACHE_MISS_EXPR}) AS b_misses, "
+        f"countIf(latency_us IS NOT NULL AND {_CACHE_PASS_EXPR}) AS b_passes, "
+        "countIf(latency_us IS NOT NULL AND status BETWEEN 500 AND 599) AS b_origin_5xx, "
+        "countIf(latency_us IS NOT NULL AND status IS NOT NULL) AS b_status_count, "
+        f"quantilesExactState({lat_levels_sql})(latency_us) AS b_latency_st, "
+        "countIf(latency_us IS NOT NULL AND ottlb_us IS NOT NULL) AS b_ttlb_n, "
+        f"quantilesExactIfState({ttlb_levels_sql})(ottlb_us, latency_us IS NOT NULL AND ottlb_us IS NOT NULL) AS b_ttlb_st, "
+        "countIf(latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL) AS b_overhead_n, "
+        "quantileExactIfState(0.5)(elapsed_us - ottlb_us, "
+        "latency_us IS NOT NULL AND ottlb_us IS NOT NULL AND elapsed_us IS NOT NULL) AS b_overhead_st, "
+        "countIf(latency_us IS NOT NULL AND obytes >= 0) AS b_bytes_n, "
+        "quantileExactIfState(0.5)(toFloat64(obytes), latency_us IS NOT NULL AND obytes >= 0) AS b_bytes_st "
         "FROM ("
         "SELECT event_timestamp, capture_v1, latency_us, status, _cache_base, ottlb_us, elapsed_us, obytes, "
         "toStartOfInterval(event_timestamp, toIntervalMinute({bucket_minutes:UInt32})) AS ts_bucket "
         f"FROM {facts.base}"
+        ") GROUP BY ts_bucket"
         ") GROUP BY GROUPING SETS ((ts_bucket), ()) "
         "ORDER BY out_is_summary ASC, out_time ASC",
         {**facts.params, "bucket_minutes": int(req.bucket_minutes)},
@@ -1427,48 +1443,126 @@ def _facts_dimensions_batch(
 ) -> dict[str, list[dict[str, Any]]]:
     if not dimensions:
         return {}
-    key_projections = [f"{_FACTS_DIM_SPECS[dim][1]} AS {_FACTS_DIM_SPECS[dim][0]}" for dim in dimensions]
     # Pick the lowest-cardinality dim to carry the global capture_v1 mask, avoiding a full-table () grouping set.
     capture_dim = next(d for d in ("edge", "status", "pop", "oip", "url") if d in dimensions)
-    gsets = [f"({_FACTS_DIM_SPECS[dim][0]})" for dim in dimensions]
-    dim_arms = ", ".join(f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 0, '{dim}'" for dim in dimensions)
-    val_arms = ", ".join(
-        f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 0, "
-        + (f"toString({_FACTS_DIM_SPECS[dim][0]})" if dim == "status" else _FACTS_DIM_SPECS[dim][0])
-        for dim in dimensions
-    )
-    having_clauses = [
-        f"(grouping({_FACTS_DIM_SPECS[dim][0]}) = 0)"
-        if dim == capture_dim
-        else f"(grouping({_FACTS_DIM_SPECS[dim][0]}) = 0 AND {_FACTS_DIM_SPECS[dim][2]})"
-        for dim in dimensions
-    ]
-    if capture_dim == "url":
-        rn_prefix = "(out_dim = 'url' AND (out_val = '' OR requests < {min_requests:UInt64})) ASC, "
-    elif capture_dim == "oip":
-        rn_prefix = "(out_dim = 'oip' AND (out_val = '' OR requests < 10)) ASC, "
-    elif capture_dim == "pop":
-        rn_prefix = "(out_dim = 'pop' AND out_val = '') ASC, "
-    else:
-        rn_prefix = ""
+    stage1_dims = [d for d in dimensions if d in ("status", "url", "oip")]
+    edge_pop_dims = [d for d in dimensions if d in ("edge", "pop")]
+    capture_in_stage1 = capture_dim in stage1_dims
+    ctes: list[str] = []
+    if stage1_dims:
+        s1_proj = [f"{_FACTS_DIM_SPECS[d][1]} AS {_FACTS_DIM_SPECS[d][0]}" for d in stage1_dims]
+        if capture_in_stage1:
+            s1_proj.insert(0, "capture_v1")
+        s1_gsets = [f"({_FACTS_DIM_SPECS[d][0]})" for d in stage1_dims]
+        s1_dim_arms = ", ".join(f"grouping({_FACTS_DIM_SPECS[d][0]}) = 0, '{d}'" for d in stage1_dims)
+        s1_val_arms = ", ".join(
+            f"grouping({_FACTS_DIM_SPECS[d][0]}) = 0, "
+            + (f"toString({_FACTS_DIM_SPECS[d][0]})" if d == "status" else _FACTS_DIM_SPECS[d][0])
+            for d in stage1_dims
+        )
+        s1_cap_expr = "groupBitAnd(capture_v1) AS grp_captured" if capture_in_stage1 else "toUInt32(0) AS grp_captured"
+        s1_having = [
+            f"(grouping({_FACTS_DIM_SPECS[d][0]}) = 0)"
+            if d == capture_dim
+            else f"(grouping({_FACTS_DIM_SPECS[d][0]}) = 0 AND {_FACTS_DIM_SPECS[d][2]})"
+            for d in stage1_dims
+        ]
+        ctes.append(
+            "stage1 AS ("
+            f"SELECT multiIf({s1_dim_arms}, '') AS out_dim, multiIf({s1_val_arms}, '') AS out_val, "
+            f"count() AS cnt, {s1_cap_expr} "
+            f"FROM (SELECT {', '.join(s1_proj)} FROM {facts.base}) "
+            f"GROUP BY GROUPING SETS ({', '.join(s1_gsets)}) "
+            f"HAVING {' OR '.join(s1_having)}"
+            ")"
+        )
+        if "url" in stage1_dims:
+            ctes.append(
+                "eligible_url AS ("
+                "SELECT out_val FROM stage1 "
+                "WHERE out_dim = 'url' AND out_val != '' AND cnt >= {min_requests:UInt64}"
+                ")"
+            )
+        if "oip" in stage1_dims:
+            ctes.append(
+                "eligible_oip AS (SELECT out_val FROM stage1 WHERE out_dim = 'oip' AND out_val != '' AND cnt >= 10)"
+            )
+        if capture_in_stage1:
+            ctes.append(
+                f"cap AS (SELECT groupBitAnd(grp_captured) AS captured FROM stage1 WHERE out_dim = '{capture_dim}')"
+            )
+
+    # ClickHouse forbids grouping() inside aggregate functions (code 184), so split status,
+    # edge/pop, eligible url, and eligible oip into separate GROUPING SETS branches.
+    branches: list[str] = []
+    if "status" in dimensions:
+        status_filter = " AND out_val != '-2'" if capture_dim == "status" else ""
+        branches.append(
+            "SELECT out_dim, out_val, cnt AS requests, toUInt64(0) AS origin_5xx, "
+            "toUInt64(0) AS latency_n, CAST([], 'Array(Float64)') AS latency_q, toUInt32(0) AS grp_captured "
+            f"FROM stage1 WHERE out_dim = 'status'{status_filter}"
+        )
+    if edge_pop_dims:
+        ep_proj = [f"{_FACTS_DIM_SPECS[d][1]} AS {_FACTS_DIM_SPECS[d][0]}" for d in edge_pop_dims]
+        ep_gsets = [f"({_FACTS_DIM_SPECS[d][0]})" for d in edge_pop_dims]
+        ep_dim_arms = ", ".join(f"grouping({_FACTS_DIM_SPECS[d][0]}) = 0, '{d}'" for d in edge_pop_dims)
+        ep_val_arms = ", ".join(
+            f"grouping({_FACTS_DIM_SPECS[d][0]}) = 0, {_FACTS_DIM_SPECS[d][0]}" for d in edge_pop_dims
+        )
+        ep_having = [
+            f"(grouping({_FACTS_DIM_SPECS[d][0]}) = 0)"
+            if d == capture_dim
+            else f"(grouping({_FACTS_DIM_SPECS[d][0]}) = 0 AND {_FACTS_DIM_SPECS[d][2]})"
+            for d in edge_pop_dims
+        ]
+        branches.append(
+            f"SELECT multiIf({ep_dim_arms}, '') AS out_dim, multiIf({ep_val_arms}, '') AS out_val, "
+            "count() AS requests, toUInt64(0) AS origin_5xx, "
+            "countIf(latency_us IS NOT NULL) AS latency_n, "
+            "quantilesExact(0.5, 0.95, 0.99)(latency_us) AS latency_q, "
+            "groupBitAnd(capture_v1) AS grp_captured "
+            f"FROM (SELECT capture_v1, latency_us, {', '.join(ep_proj)} FROM {facts.base}) "
+            f"GROUP BY GROUPING SETS ({', '.join(ep_gsets)}) "
+            f"HAVING {' OR '.join(ep_having)}"
+        )
+    if "url" in dimensions:
+        branches.append(
+            "SELECT 'url' AS out_dim, url AS out_val, count() AS requests, toUInt64(0) AS origin_5xx, "
+            "countIf(latency_us IS NOT NULL) AS latency_n, "
+            "quantilesExact(0.5, 0.95, 0.99)(latency_us) AS latency_q, "
+            "toUInt32(0) AS grp_captured "
+            f"FROM {facts.base} "
+            "WHERE latency_us IS NOT NULL AND url IN (SELECT out_val FROM eligible_url) "
+            "GROUP BY GROUPING SETS ((url))"
+        )
+    if "oip" in dimensions:
+        branches.append(
+            "SELECT 'oip' AS out_dim, oip AS out_val, count() AS requests, "
+            "countIf(status BETWEEN 500 AND 599) AS origin_5xx, "
+            "countIf(latency_us IS NOT NULL) AS latency_n, "
+            "quantilesExact(0.5, 0.95, 0.99)(latency_us) AS latency_q, "
+            "toUInt32(0) AS grp_captured "
+            f"FROM {facts.base} "
+            "WHERE status IS NOT NULL AND oip IN (SELECT out_val FROM eligible_oip) "
+            "GROUP BY GROUPING SETS ((oip))"
+        )
+
+    rn_prefix = "(out_dim = 'pop' AND out_val = '') ASC, " if capture_dim == "pop" else ""
     limit_clauses: list[str] = []
     params: dict[str, Any] = {**facts.params, "min_requests": int(min_requests)}
     for dim in dimensions:
         if dim == "url":
             params["slow_limit"] = int(slow_limit)
-            extra = " AND out_val != '' AND requests >= {min_requests:UInt64}" if dim == capture_dim else ""
-            limit_clauses.append(f"(out_dim = 'url'{extra} AND rn <= {{slow_limit:UInt32}})")
+            limit_clauses.append("(out_dim = 'url' AND rn <= {slow_limit:UInt32})")
         elif dim == "pop":
             params["pop_limit"] = int(pop_limit)
             extra = " AND out_val != ''" if dim == capture_dim else ""
             limit_clauses.append(f"(out_dim = 'pop'{extra} AND rn <= {{pop_limit:UInt32}})")
         elif dim == "oip":
             params["ip_limit"] = int(ip_limit)
-            extra = " AND out_val != '' AND requests >= 10" if dim == capture_dim else ""
-            limit_clauses.append(f"(out_dim = 'oip'{extra} AND rn <= {{ip_limit:UInt32}})")
+            limit_clauses.append("(out_dim = 'oip' AND rn <= {ip_limit:UInt32})")
         elif dim == "status":
-            extra = " AND out_val != '-2'" if dim == capture_dim else ""
-            limit_clauses.append(f"(out_dim = 'status'{extra})")
+            limit_clauses.append("(out_dim = 'status')")
         else:
             extra = " AND out_val != ''" if dim == capture_dim else ""
             limit_clauses.append(f"(out_dim = '{dim}'{extra})")
@@ -1484,27 +1578,21 @@ def _facts_dimensions_batch(
         "dimension = 'url', toFloat64(ifNotFinite(latency_q[1], -1.0)), "
         "toFloat64(ifNotFinite(latency_q[2], -1.0)))"
     )
+    captured_expr = (
+        "(SELECT captured FROM cap) AS captured"
+        if capture_in_stage1
+        else f"groupBitAndIf(grp_captured, out_dim = '{capture_dim}') OVER () AS captured"
+    )
+    with_sql = f"WITH {', '.join(ctes)} " if ctes else ""
     rows = service.client.execute(
         "/* origin:facts_dimensions_batch */ "
+        f"{with_sql}"
         "SELECT out_dim AS dimension, out_val AS value, requests, origin_5xx, latency_n, latency_q, captured "
         "FROM ("
         "SELECT out_dim, out_val, requests, origin_5xx, latency_n, latency_q, "
-        f"groupBitAndIf(grp_captured, out_dim = '{capture_dim}') OVER () AS captured, "
+        f"{captured_expr}, "
         f"row_number() OVER (PARTITION BY out_dim ORDER BY {rn_prefix}{rank_expr} DESC, requests DESC, out_val ASC) AS rn "
-        "FROM ("
-        f"SELECT multiIf({dim_arms}, '') AS out_dim, "
-        f"multiIf({val_arms}, '') AS out_val, "
-        "count() AS requests, "
-        "countIf(status BETWEEN 500 AND 599) AS origin_5xx, "
-        "countIf(latency_us IS NOT NULL) AS latency_n, "
-        "quantilesExact(0.5, 0.95, 0.99)(latency_us) AS latency_q, "
-        "groupBitAnd(capture_v1) AS grp_captured "
-        "FROM ("
-        f"SELECT capture_v1, latency_us, status, {', '.join(key_projections)} FROM {facts.base}"
-        ") "
-        f"GROUP BY GROUPING SETS ({', '.join(gsets)}) "
-        f"HAVING {' OR '.join(having_clauses)}"
-        ")"
+        f"FROM ({' UNION ALL '.join(branches)})"
         ") "
         f"WHERE {' OR '.join(limit_clauses)} "
         f"ORDER BY dimension ASC, {outer_rank_expr} DESC, requests DESC, value ASC",
