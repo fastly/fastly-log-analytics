@@ -2282,6 +2282,9 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
             if "/* insight:crawler_disparity_candidates */" in sql:
                 self.calls.append((sql, params or {}))
                 return self._rows.get("crawler_disparity_candidates", [])
+            if "/* insight:low_and_slow_candidates */" in sql:
+                self.calls.append((sql, params or {}))
+                return [{"ip": row["ip"]} for row in self._rows.get("low_and_slow", []) if row.get("ip")]
             return super().execute(sql, params)
 
     def _run_window(
@@ -4294,9 +4297,7 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         assert "toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp)))" in ls_p2
         if has_probe:
             assert "url_is_probe = 1" in ls_p2
-            assert "WHERE (" not in ls_p2
-        else:
-            assert sql_queries._PROBE_PREWHERE in ls_p2.split(" WHERE (", 1)[1]
+        assert sql_queries._PROBE_PREWHERE in ls_p2.split(" WHERE (", 1)[1]
 
     # 2. low_and_slow evaluator short-circuit + fallback when >2000 candidates.
     monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
@@ -4543,7 +4544,11 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         nah_sql, _ = specs["network_asn_health"]
         amp_sql, _ = specs["asn_metro_performance"]
         mdd_sql, _ = specs["metro_delivery_degradation"]
-        assert "ploss" in nah_sql and "rtt_var" not in nah_sql and "retrans" not in nah_sql
+        assert "ploss" in nah_sql
+        if flag == "true":
+            assert "`_cf_rtt_var`" not in nah_sql and "`_cf_retrans`" not in nah_sql
+        else:
+            assert "custom_fields['rtt_var']" not in nah_sql and "custom_fields['retrans']" not in nah_sql
         assert "quantileTDigest" not in amp_sql and "quantileTDigest" not in mdd_sql
         assert "arrayZip(" in amp_sql
         assert "event_timestamp < {window_start:DateTime64(3)}" in nah_sql

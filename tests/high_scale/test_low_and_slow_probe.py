@@ -188,10 +188,10 @@ def test_sql_builder_gates_url_is_probe_to_v2_with_column_ready(insight_id: str)
 
     v2_new = sq._base_sql(det, insight_id, table=REQUEST_FACTS_V2_TABLE, has_url_is_probe=True)
     if insight_id == "low_and_slow":
-        pre = v2_new.split(f"FROM {REQUEST_FACTS_V2_TABLE} PREWHERE ", 1)[1].split(") SELECT ", 1)[0]
+        pre, where = v2_new.split(f"FROM {REQUEST_FACTS_V2_TABLE} PREWHERE ", 1)[1].split(" WHERE (", 1)
         assert "url_is_probe = 1" in pre
-        assert " WHERE (" not in v2_new
-        assert sq._PROBE_PREWHERE not in v2_new
+        assert sq._PROBE_PREWHERE not in pre
+        assert sq._PROBE_PREWHERE in where
     else:
         pre_match = re.search(rf"FROM {REQUEST_FACTS_V2_TABLE} PREWHERE (.*?) WHERE ", v2_new)
         assert pre_match is not None

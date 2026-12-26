@@ -1517,15 +1517,13 @@ def _base_sql(
                 if row_sample_stride > 1
                 else ""
             )
-            use_url_probe_col = is_v2 and has_url_is_probe
-            probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if use_url_probe_col else ""
-            probe_where = "" if use_url_probe_col else f" WHERE ({prewhere_sql})"
+            probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
             # Filter scope, window bounds, non-empty IP, and client_ip hash in PREWHERE before ZSTD url scanning.
             from_clause = (
                 f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
                 f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
                 f"{probe_col_pre} AND {ip_non_empty}{entity_sample}"
-                f"{probe_where}"
+                f" WHERE ({prewhere_sql})"
             )
         else:
             from_clause = (
@@ -1621,9 +1619,8 @@ def low_and_slow_sql(
     scope = " AND ".join(visible_fact_clauses("request", table=target))
     ip_col = _column_expr("ip", target)
     url_col = _column_expr("url", target)
-    use_url_probe_col = is_v2 and has_url_is_probe
-    probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if use_url_probe_col else ""
-    probe_where = "" if use_url_probe_col else f" WHERE ({_PROBE_PREWHERE})"
+    probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
+    probe_where = f" WHERE ({_PROBE_PREWHERE})"
     entity_sample = f" AND cityHash64({ip_col}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
     weighted = weight_counts and not constant_sample_weight
     weight_proj = f", {_sample_weight_sql(target)} AS _sample_weight" if weighted else ""
