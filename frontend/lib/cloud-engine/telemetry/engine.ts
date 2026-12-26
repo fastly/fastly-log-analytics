@@ -602,8 +602,11 @@ function flushMultiBatch(batch: PendingMultiBatch): void {
   }
   const kinds = active.map((entry) => entry.kind);
   const minFromMs = Math.min(...active.map((entry) => entry.fromMs));
-  const batchSlim = active.every((entry) => entry.slim);
-  for (const entry of active) entry.slim = batchSlim;
+  // Compute only trims `details_json` on `cron_runs`; non-cron entries never block `slim=1`.
+  const batchSlim = active.every((entry) => entry.kind !== "cron_runs" || entry.slim);
+  for (const entry of active) {
+    if (entry.kind === "cron_runs") entry.slim = batchSlim;
+  }
   readLiveMultiUncoalesced(
     batch.source,
     kinds,
@@ -616,7 +619,8 @@ function flushMultiBatch(batch: PendingMultiBatch): void {
         if (results) {
           batch.finished = true;
           for (const entry of active) {
-            settleBatchOk(batch, entry, results.get(entry.kind)!, minFromMs, batchSlim);
+            const effectiveSlim = entry.kind === "cron_runs" ? batchSlim : false;
+            settleBatchOk(batch, entry, results.get(entry.kind)!, minFromMs, effectiveSlim);
           }
           return;
         }
