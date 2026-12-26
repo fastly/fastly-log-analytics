@@ -332,6 +332,55 @@ pub fn filtered_value_cap(field: &str) -> usize {
     filtered_rollup_cap(filter_field) * metric_cap
 }
 
+/// Filter dimensions written into the additive `filtered_net` and `filtered_net_series` groups.
+pub const FILTERED_NET_FIELDS: [&str; 1] = ["status"];
+
+/// Top filter values kept per [`FILTERED_NET_FIELDS`] entry in `filtered_net*` groups.
+pub const FILTERED_NET_STATUS_K: usize = 16;
+
+/// All `filtered_net` field names in deterministic write order.
+pub const FILTERED_NET_GROUP_FIELDS: [&str; 10] = [
+    "status:country",
+    "status:asn",
+    "status:pop",
+    "status:proto",
+    "status:q_overall",
+    "status:q_region",
+    "status:q_asn",
+    "status:t_overall",
+    "status:t_proto",
+    "status:t_connection",
+];
+
+/// All `filtered_net_series` field names in deterministic write order.
+pub const FILTERED_NET_SERIES_FIELDS: [&str; 4] = [
+    "status:overall",
+    "status:asn",
+    "status:city",
+    "status:metro_city",
+];
+
+/// Max `(status, ...)` keys kept per `filtered_net` field per window or hour bundle.
+pub fn filtered_net_cap(field: &str) -> usize {
+    match field {
+        "status:country" | "status:asn" | "status:pop" | "status:q_region" | "status:q_asn" => 1600,
+        "status:proto" | "status:t_proto" => 128,
+        "status:t_connection" => 48,
+        "status:q_overall" | "status:t_overall" => FILTERED_NET_STATUS_K,
+        _ => 16,
+    }
+}
+
+/// Max `(status, ...)` keys kept per `filtered_net_series` field per window or bundle.
+pub fn filtered_net_series_cap(field: &str) -> usize {
+    match field {
+        "status:overall" => FILTERED_NET_STATUS_K,
+        "status:asn" => 300,
+        "status:city" | "status:metro_city" => 400,
+        _ => 16,
+    }
+}
+
 /// `{scope}processed/summary/{table}/`: a tree apart from the window files, so their readers'
 /// LIST caps and `window=` parsing never see summaries.
 pub fn summary_prefix(scope: &str, table: &str) -> String {

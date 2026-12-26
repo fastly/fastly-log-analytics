@@ -5,7 +5,7 @@
 //! `dims`, `series5`, `series1`, `bins`, `assets`, `asset_urls`, `transport`, `origin`, `urls`,
 //! `quality`, /security and /fastly-value (`header_ip`, `bot_ua`, `tls_fp`, `value`, `proxy`),
 //! /insights and /shielding (`ins_url`, `ins_ip`, `ins_lat`, `ins_asn`, `shield_routes`),
-//! `filtered_rollups` (`FilterSlices`), `filtered_value`, and `sample`. Post-v3 groups write `dim_totals` presence
+//! `filtered_rollups` (`FilterSlices`), `filtered_value`, `filtered_net`, `filtered_net_series`, and `sample`. Post-v3 groups write `dim_totals` presence
 //! marks, and every metric is an additive sum/count, min/max, histogram, or HLL/ULL sketch.
 
 mod accumulators;
@@ -22,11 +22,13 @@ pub(super) use schema::{
     SOURCE_CAPTURE_PROOF, V,
 };
 pub use schema::{
-    fields, filtered_rollup_cap, filtered_value_cap, ip_sketch_fields, schema, summary_key,
-    summary_prefix, ASSET_STATUS_DAY_K, ASSET_STATUS_K, ASSET_URL_K, DIMS, DIM_K,
-    FILTERED_ROLLUP_FIELDS, FILTERED_VALUE_FIELDS, FILTERED_VALUE_METRICS, HEADER_IP_K, INS_ASN_K,
-    INS_IP_K, INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, MINUTE_MS, PIVOT_FIELDS, PIVOT_K, REF_STEM,
-    SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_ROUTE_K,
-    SLOW_URL_RESERVE, SUMMARY_VERSION, TLS_FP_K, TOP_K, URL_K, VALUE_FIELDS, VALUE_TOP_K,
+    fields, filtered_net_cap, filtered_net_series_cap, filtered_rollup_cap, filtered_value_cap,
+    ip_sketch_fields, schema, summary_key, summary_prefix, ASSET_STATUS_DAY_K, ASSET_STATUS_K,
+    ASSET_URL_K, DIMS, DIM_K, FILTERED_NET_FIELDS, FILTERED_NET_GROUP_FIELDS,
+    FILTERED_NET_SERIES_FIELDS, FILTERED_NET_STATUS_K, FILTERED_ROLLUP_FIELDS,
+    FILTERED_VALUE_FIELDS, FILTERED_VALUE_METRICS, HEADER_IP_K, INS_ASN_K, INS_IP_K, INS_URL_K,
+    IP_SAMPLE_CAP, IP_TOP_K, MINUTE_MS, PIVOT_FIELDS, PIVOT_K, REF_STEM, SAMPLE_K, SERIES_ASN_K,
+    SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_ROUTE_K, SLOW_URL_RESERVE, SUMMARY_VERSION,
+    TLS_FP_K, TOP_K, URL_K, VALUE_FIELDS, VALUE_TOP_K,
 };
 pub use writer::{ref_stem, write_summary};

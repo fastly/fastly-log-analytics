@@ -3,20 +3,22 @@
 use super::accumulators::{
     asset_type, contains_ci, count_key, ends_with_ci, lat, leg, min_opt, rank, sketch_ids,
     starts_with_ci, top, top_untimed, top_urls, ttfb_us, Asset, AssetUrl, Dim, DimKey, FieldAgg,
-    FieldCol, FilterSlices, FilteredAgg, InsAsnAgg, InsAsnHealthAgg, InsIpAgg, InsIpHistAgg,
-    InsIpRsaAgg, InsIpWinAgg, InsLatAgg, InsSketchAgg, InsUrlAgg, InsUrlPcrAgg, IpTable, Key,
-    MapCell, Minute, Net, Num, Origin, OriginRow, OriginSeries, Overview, Pivot, Quality, RowSlots,
-    Rows, Series, Session, ShieldRouteAgg, Tally, Transport, UrlAgg, ValueAgg, NO_IP, NO_SLICE,
+    FieldCol, FilterSlices, FilteredAgg, FilteredNetAgg, FilteredNetSeriesAgg, InsAsnAgg,
+    InsAsnHealthAgg, InsIpAgg, InsIpHistAgg, InsIpRsaAgg, InsIpWinAgg, InsLatAgg, InsSketchAgg,
+    InsUrlAgg, InsUrlPcrAgg, IpTable, Key, MapCell, Minute, Net, Num, Origin, OriginRow,
+    OriginSeries, Overview, Pivot, Quality, RowSlots, Rows, Series, Session, ShieldRouteAgg, Tally,
+    Transport, UrlAgg, ValueAgg, NO_IP, NO_SLICE,
 };
 use super::schema::{
-    fields, filtered_rollup_cap, filtered_value_cap, ip_sketch_fields, opt_s, push_hists, schema,
-    value_keep, Out, OutSink, ASSET_RULE_VERSION, ASSET_STATUS_K, ASSET_URL_K, C,
-    CONTENT_TYPE_ROLLUP_IDX, DAY_MS, DIMS, DIM_HISTS, DIM_K, FILTERED_ROLLUP_FIELDS,
-    FILTERED_VALUE_FIELDS, FILTERED_VALUE_METRICS, HEADER_IP_K, HIST_COLS, INS_ASN_K, INS_IP_K,
-    INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, MAX_SUMMARY_RG_ROWS, METRO_CITY, MINUTE_MS, PIVOT_FIELDS,
-    REF_STEM, SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_JOIN,
-    SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K, SOURCE_CAPTURE_PROOF, SUMMARY_VERSION,
-    TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS,
+    fields, filtered_net_cap, filtered_net_series_cap, filtered_rollup_cap, filtered_value_cap,
+    ip_sketch_fields, opt_s, push_hists, schema, value_keep, Out, OutSink, ASSET_RULE_VERSION,
+    ASSET_STATUS_K, ASSET_URL_K, C, CONTENT_TYPE_ROLLUP_IDX, DAY_MS, DIMS, DIM_HISTS, DIM_K,
+    FILTERED_NET_GROUP_FIELDS, FILTERED_NET_SERIES_FIELDS, FILTERED_NET_STATUS_K,
+    FILTERED_ROLLUP_FIELDS, FILTERED_VALUE_FIELDS, FILTERED_VALUE_METRICS, HEADER_IP_K, HIST_COLS,
+    INS_ASN_K, INS_IP_K, INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, MAX_SUMMARY_RG_ROWS, METRO_CITY,
+    MINUTE_MS, PIVOT_FIELDS, REF_STEM, SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS,
+    SESSION_K, SHIELD_JOIN, SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K,
+    SOURCE_CAPTURE_PROOF, SUMMARY_VERSION, TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS,
 };
 use crate::ingest::arrow::{cell, col};
 use crate::ingest::cache_state::{self, Outcome};
@@ -528,6 +530,43 @@ type FilteredRollupMaps<'a> = [FastMap<Cow<'a, str>, FilteredAgg>; FILTERED_ROLL
 type FilteredValueMaps<'a> =
     [[FilteredValueBucket<'a>; FILTERED_VALUE_METRICS.len()]; FILTERED_ROLLUP_FIELDS.len()];
 
+type NetSeriesCityKey<'a> = (i64, (u8, Option<&'a str>, &'a str));
+
+#[derive(Default)]
+struct FilteredNetMaps<'a> {
+    statuses: Vec<String>,
+    country: FastMap<(u8, &'a str), FilteredNetAgg<'a>>,
+    asn: FastMap<(u8, i64), FilteredNetAgg<'a>>,
+    pop: FastMap<(u8, Cow<'a, str>), FilteredNetAgg<'a>>,
+    proto: FastMap<(u8, &'a str), FilteredNetAgg<'a>>,
+    q_overall: FastMap<u8, FilteredNetAgg<'a>>,
+    q_region: FastMap<(u8, &'a str, &'a str), FilteredNetAgg<'a>>,
+    q_asn: FastMap<(u8, i64), FilteredNetAgg<'a>>,
+    t_overall: FastMap<u8, FilteredNetAgg<'a>>,
+    t_proto: FastMap<(u8, &'a str), FilteredNetAgg<'a>>,
+    t_connection: FastMap<(u8, &'static str), FilteredNetAgg<'a>>,
+    s_overall: FastMap<(i64, u8), FilteredNetSeriesAgg<'a>>,
+    s_asn: FastMap<(i64, (u8, i64)), FilteredNetSeriesAgg<'a>>,
+    s_city: FastMap<NetSeriesCityKey<'a>, FilteredNetSeriesAgg<'a>>,
+    s_metro_city: FastMap<NetSeriesCityKey<'a>, FilteredNetSeriesAgg<'a>>,
+    net_overflow: [bool; FILTERED_NET_GROUP_FIELDS.len()],
+    net_overflow_reqs: [i64; FILTERED_NET_GROUP_FIELDS.len()],
+    series_overflow: [bool; FILTERED_NET_SERIES_FIELDS.len()],
+    series_overflow_reqs: [i64; FILTERED_NET_SERIES_FIELDS.len()],
+}
+
+impl<'a> FilteredNetMaps<'a> {
+    fn mark_net_overflow(&mut self, idx: usize) {
+        self.net_overflow[idx] = true;
+        self.net_overflow_reqs[idx] += 1;
+    }
+
+    fn mark_series_overflow(&mut self, idx: usize) {
+        self.series_overflow[idx] = true;
+        self.series_overflow_reqs[idx] += 1;
+    }
+}
+
 fn filtered_proto_bucket(raw: Option<&str>) -> &'static str {
     let trimmed = raw.unwrap_or("").trim();
     if trimmed.is_empty() || trimmed == "-" || trimmed.eq_ignore_ascii_case("null") {
@@ -598,14 +637,21 @@ fn filtered_bool_state(col: Option<FieldCol<'_>>, i: usize) -> Option<&'static s
 }
 
 /// The v3 rows (`dims`, `series5`, `series1`, `bins`, `assets`, `asset_urls`, `transport`,
-/// `origin`, `urls`, `quality`, `filtered_rollups`, `filtered_value`, and their `dim_totals`) in
-/// one pass over the rows, returning `sample` rows in order for [`write_sample`].
+/// `origin`, `urls`, `quality`, `filtered_rollups`, `filtered_value`, `filtered_net`,
+/// `filtered_net_series`, and their `dim_totals`) in one pass over the rows, returning `sample`
+/// rows in order for [`write_sample`].
 fn write_v3<'a>(
     rows: &[Rows<'a>],
     bucket: i64,
     out: &mut Out,
     filter_cols: &[[Option<FieldCol<'a>>; FILTERED_ROLLUP_FIELDS.len()]],
-) -> (Vec<SampleAt>, FilteredRollupMaps<'a>, FilteredValueMaps<'a>) {
+    status_pivot: Option<&Pivot<'_>>,
+) -> (
+    Vec<SampleAt>,
+    FilteredRollupMaps<'a>,
+    FilteredValueMaps<'a>,
+    FilteredNetMaps<'a>,
+) {
     const FIELD_DIMS: [&str; 5] = ["pop", "oip", "edge", "backend", "region"];
     let mut dims: Vec<FastMap<DimKey, Dim>> = DIMS.iter().map(|_| FastMap::default()).collect();
     let dim_at = |name: &str| DIMS.iter().position(|d| *d == name).expect("a dim");
@@ -649,6 +695,20 @@ fn write_v3<'a>(
         Default::default();
     let mut filtered_value: FilteredValueMaps<'a> =
         std::array::from_fn(|_| std::array::from_fn(|_| FilteredValueBucket::default()));
+    let mut net_maps = FilteredNetMaps::default();
+    let mut pivot_to_net: Vec<Option<u8>> = Vec::new();
+    if let Some(pivot) = status_pivot {
+        pivot_to_net.reserve(pivot.values.len());
+        for value in &pivot.values {
+            if !value.is_empty() && net_maps.statuses.len() < FILTERED_NET_STATUS_K {
+                pivot_to_net.push(Some(net_maps.statuses.len() as u8));
+                net_maps.statuses.push(value.as_ref().to_owned());
+            } else {
+                pivot_to_net.push(None);
+            }
+        }
+    }
+    debug_assert_eq!(FILTERED_ROLLUP_FIELDS[0], "status");
     let fv_caps: [[usize; FILTERED_VALUE_METRICS.len()]; FILTERED_ROLLUP_FIELDS.len()] =
         std::array::from_fn(|k| {
             std::array::from_fn(|m| {
@@ -852,13 +912,13 @@ fn write_v3<'a>(
                 lat(c.transport_rtt.get(i).map(|v| v.round() as i64)),
                 c.delivery.get(i),
             );
-            transport.add(body, t_rtt, n.ploss, rate, c.retrans.get(i));
+            let transport_proto = c.transport_proto.get(i, false).unwrap_or("Unknown");
+            let raw_retrans = c.retrans.get(i);
+            transport.add(body, t_rtt, n.ploss, rate, raw_retrans);
             by_transport
-                .entry(Cow::Borrowed(
-                    c.transport_proto.get(i, false).unwrap_or("Unknown"),
-                ))
+                .entry(Cow::Borrowed(transport_proto))
                 .or_default()
-                .add(body, t_rtt, n.ploss, rate, c.retrans.get(i));
+                .add(body, t_rtt, n.ploss, rate, raw_retrans);
             let connection = match cell(connection, i) {
                 Some("tcp") => "tcp",
                 Some("quic") => "quic",
@@ -875,6 +935,142 @@ fn write_v3<'a>(
             let cache_cls = c.cache.get(i, true).map_or("", cache_class);
             let body_opt = c.body.get(i);
             let tp_elapsed = c.tp_elapsed.get(i);
+            let (net_status, net_status_overflow) = match status_pivot {
+                Some(pivot) if filter_cols[0].is_some() => {
+                    let slot = pivot.slot[at][i];
+                    if slot != NO_SLICE {
+                        let idx = usize::from(slot);
+                        if let Some(sid) = pivot_to_net[idx] {
+                            (Some(sid), false)
+                        } else if pivot.values[idx].is_empty() {
+                            (None, false)
+                        } else {
+                            (None, true)
+                        }
+                    } else if pivot.truncated {
+                        let mut has_non_empty = false;
+                        if let Some(col) = filter_cols[0] {
+                            col.for_each_key(i, true, |_| has_non_empty = true);
+                        }
+                        (None, has_non_empty)
+                    } else {
+                        (None, false)
+                    }
+                }
+                _ => (None, false),
+            };
+            if let Some(sid) = net_status {
+                net_maps
+                    .country
+                    .entry((sid, n.country))
+                    .or_default()
+                    .add_dim(&n, false, false);
+                net_maps
+                    .asn
+                    .entry((sid, n.asn))
+                    .or_default()
+                    .add_dim(&n, true, false);
+                if let Some(pop_col) = &field_cols[0] {
+                    pop_col.for_each_key(i, true, |key| {
+                        net_maps
+                            .pop
+                            .entry((sid, key.render()))
+                            .or_default()
+                            .add_dim(&n, false, true);
+                    });
+                }
+                net_maps
+                    .proto
+                    .entry((sid, n.proto))
+                    .or_default()
+                    .add_dim(&n, false, false);
+                net_maps
+                    .q_overall
+                    .entry(sid)
+                    .or_default()
+                    .add_q_overall(tp_elapsed, body_opt);
+                if let Some(country) = country {
+                    let region = c.region.get(i, false).unwrap_or("Unknown");
+                    net_maps
+                        .q_region
+                        .entry((sid, country, region))
+                        .or_default()
+                        .add_q_region(n.rtt);
+                }
+                if client_ploss.is_some() || client_rttvar.is_some() {
+                    net_maps.q_asn.entry((sid, n.asn)).or_default().add_q_asn(
+                        client_ploss,
+                        client_rttvar,
+                        n.as_name,
+                    );
+                }
+                net_maps.t_overall.entry(sid).or_default().add_transport(
+                    body,
+                    t_rtt,
+                    n.ploss,
+                    rate,
+                    raw_retrans,
+                );
+                net_maps
+                    .t_proto
+                    .entry((sid, transport_proto))
+                    .or_default()
+                    .add_transport(body, t_rtt, n.ploss, rate, raw_retrans);
+                net_maps
+                    .t_connection
+                    .entry((sid, connection))
+                    .or_default()
+                    .add_transport(0, None, None, None, retrans);
+                net_maps
+                    .s_overall
+                    .entry((step, sid))
+                    .or_default()
+                    .add_series(&n, false);
+                net_maps
+                    .s_asn
+                    .entry((step, (sid, n.asn)))
+                    .or_default()
+                    .add_series(&n, true);
+                if let Some(city) = city {
+                    net_maps
+                        .s_city
+                        .entry((step, (sid, country, city)))
+                        .or_default()
+                        .add_map(&n);
+                    if n.metro.is_some() {
+                        net_maps
+                            .s_metro_city
+                            .entry((step, (sid, country, city)))
+                            .or_default()
+                            .add_map(&n);
+                    }
+                }
+            } else if net_status_overflow {
+                net_maps.mark_net_overflow(0);
+                net_maps.mark_net_overflow(1);
+                if let Some(pop_col) = &field_cols[0] {
+                    pop_col.for_each_key(i, true, |_| net_maps.mark_net_overflow(2));
+                }
+                net_maps.mark_net_overflow(3);
+                net_maps.mark_net_overflow(4);
+                if country.is_some() {
+                    net_maps.mark_net_overflow(5);
+                }
+                if client_ploss.is_some() || client_rttvar.is_some() {
+                    net_maps.mark_net_overflow(6);
+                }
+                net_maps.mark_net_overflow(7);
+                net_maps.mark_net_overflow(8);
+                net_maps.mark_net_overflow(9);
+                net_maps.mark_series_overflow(0);
+                net_maps.mark_series_overflow(1);
+                if city.is_some() {
+                    net_maps.mark_series_overflow(2);
+                    if n.metro.is_some() {
+                        net_maps.mark_series_overflow(3);
+                    }
+                }
+            }
             let is_shield = edge == Some(false);
             let proto_bkt = filtered_proto_bucket(c.proto.get(i, true));
             let tls_state = filtered_tls_state(tls_col, i);
@@ -1318,7 +1514,7 @@ fn write_v3<'a>(
         }
     }
 
-    (sample.into_sorted_vec(), filtered, filtered_value)
+    (sample.into_sorted_vec(), filtered, filtered_value, net_maps)
 }
 
 fn ttl_bucket(ttl: f64) -> &'static str {
@@ -1377,6 +1573,216 @@ fn write_filtered_value(mut filtered_value: FilteredValueMaps<'_>, bucket: i64, 
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_filtered_net_field<K>(
+    out: &mut Out,
+    bucket: i64,
+    field: &str,
+    map: FastMap<K, FilteredNetAgg<'_>>,
+    overflow: bool,
+    overflow_reqs: i64,
+    format_key: impl Fn(K) -> String,
+) {
+    let string_map: FastMap<Cow<'_, str>, FilteredNetAgg<'_>> = map
+        .into_iter()
+        .map(|(k, v)| (Cow::Owned(format_key(k)), v))
+        .collect();
+    let (kept, total, truncated) = top_untimed(string_map, |a| a.requests, filtered_net_cap(field));
+    push_total(
+        out,
+        bucket,
+        "filtered_net",
+        field,
+        total + overflow_reqs,
+        truncated || overflow,
+    );
+    for (value, agg) in &kept {
+        agg.push(out, bucket, field, value);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_filtered_net_series_field<K>(
+    out: &mut Out,
+    bucket: i64,
+    field: &str,
+    map: FastMap<(i64, K), FilteredNetSeriesAgg<'_>>,
+    overflow: bool,
+    overflow_reqs: i64,
+    format_key: impl Fn(K) -> String,
+) {
+    let string_map: FastMap<(i64, Cow<'_, str>), FilteredNetSeriesAgg<'_>> = map
+        .into_iter()
+        .map(|((step, k), v)| ((step, Cow::Owned(format_key(k))), v))
+        .collect();
+    let (kept, total, truncated) =
+        top_timed(string_map, |a| a.requests, filtered_net_series_cap(field));
+    push_total(
+        out,
+        bucket,
+        "filtered_net_series",
+        field,
+        total + overflow_reqs,
+        truncated || overflow,
+    );
+    for (step, value, agg) in &kept {
+        agg.push(out, *step, field, value);
+    }
+}
+
+fn write_filtered_net(net_maps: FilteredNetMaps<'_>, bucket: i64, out: &mut Out) {
+    let FilteredNetMaps {
+        statuses,
+        country,
+        asn,
+        pop,
+        proto,
+        q_overall,
+        q_region,
+        q_asn,
+        t_overall,
+        t_proto,
+        t_connection,
+        s_overall,
+        s_asn,
+        s_city,
+        s_metro_city,
+        net_overflow,
+        net_overflow_reqs,
+        series_overflow,
+        series_overflow_reqs,
+    } = net_maps;
+    let s = |sid: u8| statuses[sid as usize].as_str();
+    let pair =
+        |sid: u8, dim: &str| serde_json::to_string(&(s(sid), dim)).expect("strings serialize");
+    emit_filtered_net_field(
+        out,
+        bucket,
+        "status:country",
+        country,
+        net_overflow[0],
+        net_overflow_reqs[0],
+        |(sid, v)| pair(sid, v),
+    );
+    emit_filtered_net_field(
+        out,
+        bucket,
+        "status:asn",
+        asn,
+        net_overflow[1],
+        net_overflow_reqs[1],
+        |(sid, v)| pair(sid, &v.to_string()),
+    );
+    emit_filtered_net_field(
+        out,
+        bucket,
+        "status:pop",
+        pop,
+        net_overflow[2],
+        net_overflow_reqs[2],
+        |(sid, v)| pair(sid, v.as_ref()),
+    );
+    emit_filtered_net_field(
+        out,
+        bucket,
+        "status:proto",
+        proto,
+        net_overflow[3],
+        net_overflow_reqs[3],
+        |(sid, v)| pair(sid, v),
+    );
+    emit_filtered_net_field(
+        out,
+        bucket,
+        "status:q_overall",
+        q_overall,
+        net_overflow[4],
+        net_overflow_reqs[4],
+        |sid| pair(sid, ""),
+    );
+    emit_filtered_net_field(
+        out,
+        bucket,
+        "status:q_region",
+        q_region,
+        net_overflow[5],
+        net_overflow_reqs[5],
+        |(sid, c, r)| serde_json::to_string(&(s(sid), c, r)).expect("strings serialize"),
+    );
+    emit_filtered_net_field(
+        out,
+        bucket,
+        "status:q_asn",
+        q_asn,
+        net_overflow[6],
+        net_overflow_reqs[6],
+        |(sid, v)| pair(sid, &v.to_string()),
+    );
+    emit_filtered_net_field(
+        out,
+        bucket,
+        "status:t_overall",
+        t_overall,
+        net_overflow[7],
+        net_overflow_reqs[7],
+        |sid| pair(sid, ""),
+    );
+    emit_filtered_net_field(
+        out,
+        bucket,
+        "status:t_proto",
+        t_proto,
+        net_overflow[8],
+        net_overflow_reqs[8],
+        |(sid, v)| pair(sid, v),
+    );
+    emit_filtered_net_field(
+        out,
+        bucket,
+        "status:t_connection",
+        t_connection,
+        net_overflow[9],
+        net_overflow_reqs[9],
+        |(sid, v)| pair(sid, v),
+    );
+    emit_filtered_net_series_field(
+        out,
+        bucket,
+        "status:overall",
+        s_overall,
+        series_overflow[0],
+        series_overflow_reqs[0],
+        |sid| pair(sid, ""),
+    );
+    emit_filtered_net_series_field(
+        out,
+        bucket,
+        "status:asn",
+        s_asn,
+        series_overflow[1],
+        series_overflow_reqs[1],
+        |(sid, v)| pair(sid, &v.to_string()),
+    );
+    emit_filtered_net_series_field(
+        out,
+        bucket,
+        "status:city",
+        s_city,
+        series_overflow[2],
+        series_overflow_reqs[2],
+        |(sid, c, city)| serde_json::to_string(&(s(sid), c, city)).expect("strings serialize"),
+    );
+    emit_filtered_net_series_field(
+        out,
+        bucket,
+        "status:metro_city",
+        s_metro_city,
+        series_overflow[3],
+        series_overflow_reqs[3],
+        |(sid, c, city)| serde_json::to_string(&(s(sid), c, city)).expect("strings serialize"),
+    );
 }
 
 fn write_asset_urls(rows: &[Rows], bucket: i64, out: &mut Out) {
@@ -3158,7 +3564,9 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     }
     drop(sessions);
 
-    let (sample, filtered, filtered_value) = write_v3(&rows, bucket, &mut out, &slices.cols);
+    let status_pivot = slices.pivots.iter().find(|p| p.field == "status");
+    let (sample, filtered, filtered_value, filtered_net) =
+        write_v3(&rows, bucket, &mut out, &slices.cols, status_pivot);
     write_ext(&rows, bucket, &mut out);
     write_insights(&rows, bucket, &mut out);
     write_asset_urls(&rows, bucket, &mut out);
@@ -3166,6 +3574,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     write_shield_routes(&rows, bucket, &mut out);
     write_filtered_rollups(filtered, bucket, &mut out);
     write_filtered_value(filtered_value, bucket, &mut out);
+    write_filtered_net(filtered_net, bucket, &mut out);
     write_sample(&rows, sample, &mut out);
     write_insight_source_coverage(common_fields.as_ref(), bucket, &mut out);
     write_insight_sampling_coverage(unsampled, bucket, &mut out);

@@ -1095,7 +1095,7 @@ fn a_pruned_hour_writes_the_same_bundle() {
     assert!(compacted.groups[group_index("assets").unwrap()].contains_key("asset_status"));
     assert_eq!(
         content_hash(&bundle),
-        "bc776a9af9234b3a2a4bbe089a64444e4ed3f47c7eb15b66b84ce53a611c987e"
+        "e601d750279d5186148ba001b5d14b303d9c05f6efa9963d1f3274a2fc856171"
     );
     let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
     assert!(resumed.groups[source_group].contains_key("!probe_url:errors_v1"));
@@ -6678,6 +6678,153 @@ fn filtered_value_is_dropped_when_merged_with_older_v3_summary() {
             assert!(
                 saw_filtered_rollups,
                 "existing filtered_rollups must remain intact"
+            );
+        }
+    }
+}
+
+#[test]
+fn filtered_net_roundtrips_through_hour_partial_and_day_bundle() {
+    let start = 1_800_000_000i64;
+    let w1 = rich_window(0);
+    let w2 = rich_window(300);
+
+    let hour = merge(&[&w1, &w2], start, Unit::Hour).unwrap();
+    let mut acc = Acc::new(Unit::Hour);
+    acc.fold(w1.clone(), 1).unwrap();
+    let mut resumed = Acc::decode_partial(&acc.encode_partial(), Unit::Hour).unwrap();
+    resumed.fold(w2.clone(), 1).unwrap();
+    resumed.prune();
+    assert_eq!(
+        resumed.write(start, Some(Unit::Hour), "hour").unwrap(),
+        hour
+    );
+
+    let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+
+    let inspect = |bytes: &[u8]| {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut net_totals = BTreeSet::new();
+        let mut series_totals = BTreeSet::new();
+        let mut overall_buckets = BTreeSet::new();
+        let mut status_200_us_reqs = 0i64;
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = crate::ingest::arrow::col::<StringArray>(&b, "bundle").unwrap();
+            let bucket =
+                crate::ingest::arrow::col::<arrow_array::TimestampMillisecondArray>(&b, "bucket")
+                    .unwrap();
+            let field = crate::ingest::arrow::col::<StringArray>(&b, "field").unwrap();
+            let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
+            let reqs = crate::ingest::arrow::col::<Int64Array>(&b, "requests").unwrap();
+            for r in 0..b.num_rows() {
+                match bundle.value(r) {
+                    "dim_totals" if value.value(r) == "filtered_net" => {
+                        net_totals.insert(field.value(r).to_owned());
+                    }
+                    "dim_totals" if value.value(r) == "filtered_net_series" => {
+                        series_totals.insert(field.value(r).to_owned());
+                    }
+                    "filtered_net"
+                        if field.value(r) == "status:country"
+                            && value.value(r) == r#"["200","US"]"# =>
+                    {
+                        status_200_us_reqs += reqs.value(r);
+                    }
+                    "filtered_net_series"
+                        if field.value(r) == "status:overall"
+                            && value.value(r) == r#"["200",""]"# =>
+                    {
+                        overall_buckets.insert(bucket.value(r));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (
+            net_totals,
+            series_totals,
+            overall_buckets,
+            status_200_us_reqs,
+        )
+    };
+
+    let (h_net, h_series, h_bkts, h_reqs) = inspect(&hour);
+    assert_eq!(h_net.len(), summary::FILTERED_NET_GROUP_FIELDS.len());
+    assert_eq!(h_series.len(), summary::FILTERED_NET_SERIES_FIELDS.len());
+    assert_eq!(h_bkts, BTreeSet::from([start * 1000, (start + 300) * 1000]));
+    assert!(h_reqs > 0);
+
+    let (d_net, d_series, d_bkts, d_reqs) = inspect(&day);
+    assert_eq!(d_net.len(), summary::FILTERED_NET_GROUP_FIELDS.len());
+    assert_eq!(d_series.len(), summary::FILTERED_NET_SERIES_FIELDS.len());
+    assert_eq!(d_bkts, BTreeSet::from([start * 1000]));
+    assert_eq!(d_reqs, h_reqs);
+}
+
+#[test]
+fn filtered_net_is_dropped_when_merged_with_older_v3_summary() {
+    let start = 1_800_000_000i64;
+    let new_win = rich_window(0);
+    let other_win = rich_window(300);
+    let net_idx = group_index("filtered_net").unwrap();
+    let series_idx = group_index("filtered_net_series").unwrap();
+    let mut old_acc = Acc::new(Unit::Hour);
+    old_acc.fold(other_win, 1).unwrap();
+    old_acc.groups[net_idx].clear();
+    old_acc.groups[series_idx].clear();
+    let old_win = old_acc.write(start, Some(Unit::Hour), "hour").unwrap();
+    assert_eq!(flp_summary(&old_win).as_deref(), Some("3"));
+
+    for sources in [
+        [new_win.as_slice(), old_win.as_slice()],
+        [old_win.as_slice(), new_win.as_slice()],
+    ] {
+        let hour = merge(&sources, start, Unit::Hour).unwrap();
+        let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+        for bundle_bytes in [hour, day] {
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bundle_bytes))
+                .unwrap()
+                .build()
+                .unwrap();
+            let mut saw_net = false;
+            let mut saw_net_series = false;
+            let mut saw_net_total = false;
+            let mut saw_filtered_rollups = false;
+            let mut saw_filtered_value = false;
+            for part in reader {
+                let b = part.unwrap();
+                let bundle = crate::ingest::arrow::col::<StringArray>(&b, "bundle").unwrap();
+                let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
+                for r in 0..b.num_rows() {
+                    match bundle.value(r) {
+                        "filtered_net" => saw_net = true,
+                        "filtered_net_series" => saw_net_series = true,
+                        "dim_totals"
+                            if matches!(value.value(r), "filtered_net" | "filtered_net_series") =>
+                        {
+                            saw_net_total = true;
+                        }
+                        "filtered_rollups" => saw_filtered_rollups = true,
+                        "filtered_value" => saw_filtered_value = true,
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                !saw_net && !saw_net_series,
+                "mixed old/new v3 merge must not emit filtered_net* rows"
+            );
+            assert!(
+                !saw_net_total,
+                "mixed old/new v3 merge must not emit filtered_net* dim_totals"
+            );
+            assert!(
+                saw_filtered_rollups && saw_filtered_value,
+                "existing filtered_rollups and filtered_value must remain intact"
             );
         }
     }
