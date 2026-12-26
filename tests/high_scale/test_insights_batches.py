@@ -4557,8 +4557,8 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
             assert "'Array(UInt32)'" in nah_sql and "'Array(UInt32)'" in amp_sql and "'Array(UInt16)'" in amp_sql
             assert "'Array(UInt16)'" in mdd_sql
         else:
-            amp_pre, amp_where = amp_sql.split(" WHERE ", 1)
-            mdd_pre, mdd_where = mdd_sql.split(" WHERE ", 1)
+            amp_pre, amp_where = amp_sql.split(" PREWHERE ", 1)[1].rsplit(" WHERE ", 1)
+            mdd_pre, mdd_where = mdd_sql.split(" PREWHERE ", 1)[1].rsplit(" WHERE ", 1)
             assert "tcp_rtt" not in amp_pre and "custom_fields['tcp_rtt'] != ''" in amp_where
             assert "delivery_rate" not in mdd_pre and "custom_fields['delivery_rate'] != ''" in mdd_where
     merged_nasn = _merge_network_asn_phase2(
