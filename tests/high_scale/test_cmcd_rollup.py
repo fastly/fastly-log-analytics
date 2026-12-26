@@ -1988,3 +1988,363 @@ def test_cmcd_rollup_partial_top_content_raw_chdb_parity(
             "streaming_format_dist",
         ):
             assert omitted not in roll_res
+
+
+def _cmcd_wire(
+    ts: datetime,
+    *,
+    sid: str,
+    cid: str = "vid1",
+    ot: str = "v",
+    sf: str = "h",
+    st: str = "v",
+    country: str = "US",
+    asn: int = 13335,
+    br: str = "2000",
+    bl: str = "3000",
+    mtp: str = "5000",
+    tb: str = "4000",
+    bs: str = "false",
+    su: str = "0",
+) -> dict[str, Any]:
+    return {
+        "timestamp": ts.isoformat(),
+        "country": country,
+        "asn": asn,
+        "cmcd": {
+            "sid": sid,
+            "cid": cid,
+            "ot": ot,
+            "sf": sf,
+            "st": st,
+            "br": br,
+            "bl": bl,
+            "mtp": mtp,
+            "tb": tb,
+            "bs": bs,
+            "su": su,
+        },
+    }
+
+
+@pytest.mark.parametrize("gap_side,bucket_seconds", [("tail", 60), ("head", 60), ("tail", 300)])
+def test_cmcd_rollup_partial_gap_stitch_head_tail_and_straddling_bucket_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    gap_side: str,
+    bucket_seconds: int,
+) -> None:
+    import logging
+
+    caplog.set_level(logging.INFO, logger="backend.high_scale.cmcd_rollup")
+    base = datetime(2026, 12, 26, 10, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=5)
+    gap_min = 4 if gap_side == "tail" else 0
+    covered_mins = [m for m in range(5) if m != gap_min]
+    covered_wires = [
+        _cmcd_wire(
+            base + timedelta(minutes=m, seconds=10),
+            sid="shared-sid",
+            br=str(1000 + m * 500),
+            bl=str(2000 + m * 200),
+            mtp=str(4000 + m * 1000),
+            bs="true" if m == 2 else "false",
+            su="1" if m == 1 else "0",
+        )
+        for m in covered_mins
+    ]
+    covered_wires.append(
+        _cmcd_wire(
+            base + timedelta(minutes=covered_mins[0], seconds=25),
+            sid=f"only-cov-{gap_side}",
+            cid="vid2",
+            country="GB",
+            asn=20940,
+            br="3000",
+            bl="4000",
+            mtp="8000",
+            tb="6000",
+            bs="false",
+            su="0",
+        )
+    )
+    # Gap minute shares "shared-sid" with covered minutes (tests cross-boundary dedup exactness)
+    # and carries exact boundary timestamps .000 and 59.999 (tests zero double-counting).
+    gap_wires = [
+        _cmcd_wire(
+            base + timedelta(minutes=gap_min),
+            sid="shared-sid",
+            br="6000",
+            bl="9000",
+            mtp="12000",
+            tb="10000",
+            bs="true",
+            su="1",
+        ),
+        _cmcd_wire(
+            base + timedelta(minutes=gap_min, seconds=59, milliseconds=999),
+            sid="only-gap",
+            cid="vid2",
+            country="DE",
+            asn=3320,
+            br="8000",
+            bl="1000",
+            mtp="1500",
+            tb="10000",
+            bs="false",
+            su="0",
+        ),
+    ]
+
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, f"gap-cov-{gap_side}-{bucket_seconds}", covered_wires)
+        _ingest_batch(
+            db,
+            tmp_path,
+            _SERVICE_ID,
+            f"gap-raw-{gap_side}-{bucket_seconds}",
+            gap_wires,
+            emit_domains=("cmcd",),
+            emit_request_agg=True,
+        )
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=bucket_seconds, top_n=10)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        hs_cmcd._memo.cache.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
+        client.calls.clear()
+        caplog.clear()
+        roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+
+        sqls = [sql for sql, _ in client.calls]
+        assert any("cmcd_rollup:summary" in sql for sql in sqls)
+        assert any("cmcd_rollup:dims" in sql for sql in sqls)
+        assert any("cmcd_rollup:gap_probe" in sql for sql in sqls)
+        assert any("cmcd_rollup:gap_summary" in sql for sql in sqls)
+        assert any("cmcd_rollup:gap_dims" in sql for sql in sqls)
+        if bucket_seconds > 60:
+            assert any("cmcd_rollup:gap_quantiles" in sql for sql in sqls)
+        else:
+            assert not any("cmcd_rollup:gap_quantiles" in sql for sql in sqls)
+        assert "reason=partial_gap_stitched" in caplog.text
+
+        CmcdAggregatesResponse.model_validate(roll_res)
+        # Non-additive session count must count "shared-sid" once (3 total: shared-sid, only-cov, only-gap).
+        assert roll_res["overview"]["active_sessions"] == 3
+        assert roll_res["overview"] == raw_res["overview"]
+        assert roll_res["bitrate_ts"] == raw_res["bitrate_ts"]
+        assert roll_res["startup_ts"] == raw_res["startup_ts"]
+        assert roll_res["object_type_dist"] == raw_res["object_type_dist"]
+        assert roll_res["sessions_ts"] == raw_res["sessions_ts"]
+        assert roll_res["session_duration_dist"] == raw_res["session_duration_dist"]
+        assert roll_res["top_content"] == raw_res["top_content"]
+        assert roll_res["rebuffer_by_country"] == raw_res["rebuffer_by_country"]
+        assert roll_res["rebuffer_by_asn"] == raw_res["rebuffer_by_asn"]
+        assert roll_res["streaming_format_dist"] == raw_res["streaming_format_dist"]
+        assert roll_res["bitrate_ladder"] == raw_res["bitrate_ladder"]
+        assert roll_res["stream_type_dist"] == raw_res["stream_type_dist"]
+        assert len(roll_res["buffer_health_ts"]) == len(raw_res["buffer_health_ts"])
+        for got_b, exp_b in zip(roll_res["buffer_health_ts"], raw_res["buffer_health_ts"], strict=True):
+            assert got_b["bucket"] == exp_b["bucket"]
+            assert got_b["starvation_rate"] == exp_b["starvation_rate"]
+            _assert_close_or_eq(got_b["p50_buffer"], exp_b["p50_buffer"])
+            _assert_close_or_eq(got_b["p95_buffer"], exp_b["p95_buffer"])
+        for got_t, exp_t in zip(roll_res["throughput_ts"], raw_res["throughput_ts"], strict=True):
+            assert got_t["bucket"] == exp_t["bucket"]
+            _assert_close_or_eq(got_t["p50"], exp_t["p50"])
+            _assert_close_or_eq(got_t["p95"], exp_t["p95"])
+            _assert_close_or_eq(got_t["p99"], exp_t["p99"])
+
+
+def test_cmcd_rollup_idle_uncovered_minute_and_missing_dim_only_stitch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    caplog.set_level(logging.INFO, logger="backend.high_scale.cmcd_rollup")
+    base = datetime(2026, 12, 26, 11, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=3)
+    m0 = [_cmcd_wire(base + timedelta(seconds=5), sid="s1", br="1500", bl="2000", mtp="4000", bs="false")]
+    m2 = [_cmcd_wire(base + timedelta(minutes=2, seconds=5), sid="s2", br="2500", bl="4000", mtp="6000", bs="true")]
+
+    # 1. Idle uncovered minute (request_aggregates present, 0 raw CMCD events) -> all sections from rollups.
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "idle-m0", m0)
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "idle-m2", m2)
+        _insert_request_agg_minutes(db, _SERVICE_ID, {base + timedelta(minutes=1): 12})
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=60, top_n=10)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        hs_cmcd._memo.cache.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
+        client.calls.clear()
+        caplog.clear()
+        roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+        sqls = [sql for sql, _ in client.calls]
+        assert any("cmcd_rollup:gap_probe" in sql for sql in sqls)
+        assert not any("cmcd_rollup:gap_summary" in sql for sql in sqls)
+        assert not any("cmcd_rollup:gap_dims" in sql for sql in sqls)
+        assert any("cmcd_rollup:sessions_ts" in sql for sql in sqls)
+        assert "reason=gap_empty_served_from_rollup" in caplog.text
+        assert roll_res["overview"] == {
+            **raw_res["overview"],
+            "median_throughput": roll_res["overview"]["median_throughput"],
+        }
+        _assert_close_or_eq(roll_res["overview"]["median_throughput"], raw_res["overview"]["median_throughput"])
+        assert roll_res["object_type_dist"] == raw_res["object_type_dist"]
+
+    # 2. Missing dims only -> summary & session tables stay 100% rollup, only dims stitch gap minute.
+    m1 = [_cmcd_wire(base + timedelta(minutes=1, seconds=10), sid="s3", br="3500", bl="5000", mtp="7000", st="l")]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "mdim-m0", m0)
+        _ingest_batch(
+            db, tmp_path, _SERVICE_ID, "mdim-m1", m1, emit_domains=("cmcd", "cmcd_summary", "cmcd_session_minute")
+        )
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "mdim-m2", m2)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=60, top_n=10)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        hs_cmcd._memo.cache.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
+        client.calls.clear()
+        caplog.clear()
+        roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+        sqls = [sql for sql, _ in client.calls]
+        assert any("cmcd_rollup:gap_dims" in sql for sql in sqls)
+        assert not any("cmcd_rollup:gap_probe" in sql for sql in sqls)
+        assert not any("cmcd_rollup:gap_summary" in sql for sql in sqls)
+        assert any("cmcd_rollup:sessions_ts" in sql for sql in sqls)
+        assert "reason=partial_gap_stitched" in caplog.text
+        assert roll_res["object_type_dist"] == raw_res["object_type_dist"]
+        assert roll_res["bitrate_ladder"] == raw_res["bitrate_ladder"]
+        assert roll_res["stream_type_dist"] == raw_res["stream_type_dist"]
+        assert roll_res["overview"]["active_sessions"] == 3
+
+
+def test_cmcd_rollup_gap_limits_fall_back_with_log_reason(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    from backend.core.request_telemetry import HighScaleSections
+
+    caplog.set_level(logging.INFO, logger="backend.high_scale.cmcd_rollup")
+    base = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=60)
+
+    class _StubClient:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self._rows = rows
+
+        def execute(self, _sql: str, _params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            return self._rows
+
+    def _call(cov_row: dict[str, Any]) -> dict[str, Any] | None:
+        svc = make_ch_test_service(_StubClient([cov_row]), _SERVICE_ID, b"s" * 32)
+        return hs_cmcd_rollup.try_cmcd_rollup_aggregates(
+            svc,
+            CmcdRequest(bucket_seconds=60, top_n=10),
+            base,
+            end,
+            {"overview"},
+            cmcd_available=True,
+            trace=HighScaleSections(_SERVICE_ID, "cmcd"),
+            format_bucket_ts=hs_cmcd._format_bucket_ts,
+            pad_fn=hs_cmcd._pad,
+            round_fn=hs_cmcd._round,
+            sessions_ts_fn=hs_cmcd._sessions_ts,
+            asn_names_fn=hs_cmcd._asn_names,
+            duration_buckets=hs_cmcd._DURATION_BUCKETS,
+            bitrate_ladder_tiers=hs_cmcd._BITRATE_LADDER_TIERS,
+            raw_gap_probe_fn=lambda _s: {"events": 0, "presence_bits": 0},
+            raw_gap_summary_fn=lambda *_a: {},
+            raw_gap_quantiles_fn=lambda *_a: [],
+            raw_gap_dims_fn=lambda *_a: [],
+            raw_non_additive_fn=lambda _s: {},
+        )
+
+    base_cov = {
+        "s_unfenced": 0,
+        "d_unfenced": 0,
+        "m_unfenced": 0,
+        "orphan_minutes": 0,
+        "uncovered_minutes": 0,
+        "bad_ver": 0,
+        "missing_dim_minutes": 0,
+        "missing_session_minutes": 0,
+        "uncovered_buckets": [],
+        "missing_dim_buckets": [],
+        "missing_sess_buckets": [],
+        "events": 100,
+        "presence_bits": hs_cmcd_rollup.PRES_OT | hs_cmcd_rollup.PRES_BR,
+    }
+
+    # 1. Gap ratio > 50% (31 of 60 minutes) -> gap_limit_exceeded.
+    high_ratio = [int((base + timedelta(minutes=i)).timestamp()) for i in range(31)]
+    caplog.clear()
+    hs_cmcd_rollup._visibility_cache.clear()
+    assert _call({**base_cov, "uncovered_minutes": 31, "uncovered_buckets": high_ratio}) is None
+    assert "reason=gap_limit_exceeded" in caplog.text
+    assert "failed=['uncovered_minutes']" in caplog.text
+
+    # 2. Fragmented gap (> MAX_GAP_SPANS = 16 disjoint spans) -> gap_limit_exceeded.
+    fragmented = [int((base + timedelta(minutes=i * 2)).timestamp()) for i in range(17)]
+    caplog.clear()
+    hs_cmcd_rollup._visibility_cache.clear()
+    assert _call({**base_cov, "uncovered_minutes": 17, "uncovered_buckets": fragmented}) is None
+    assert "reason=gap_limit_exceeded" in caplog.text
+
+    # 3. Combined disjoint uncovered + missing_dim exceeding 50% -> gap_limit_exceeded.
+    unc_b = [int((base + timedelta(minutes=i)).timestamp()) for i in range(16)]
+    dim_b = [int((base + timedelta(minutes=i)).timestamp()) for i in range(16, 32)]
+    caplog.clear()
+    hs_cmcd_rollup._visibility_cache.clear()
+    assert (
+        _call(
+            {
+                **base_cov,
+                "uncovered_minutes": 16,
+                "uncovered_buckets": unc_b,
+                "missing_dim_minutes": 16,
+                "missing_dim_buckets": dim_b,
+            }
+        )
+        is None
+    )
+    assert "reason=gap_limit_exceeded" in caplog.text
+    assert "gap_spans=" in caplog.text
+
+
+def test_cmcd_rollup_full_coverage_never_touches_gap_queries(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    base = datetime(2026, 12, 26, 13, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=2)
+    wires = [
+        _cmcd_wire(base + timedelta(seconds=5), sid="f1"),
+        _cmcd_wire(base + timedelta(minutes=1, seconds=5), sid="f2"),
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "full-cov", wires)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        hs_cmcd._memo.cache.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
+        res = hs_cmcd.cmcd_aggregates(
+            svc, CmcdRequest(bucket_seconds=60), base.isoformat(), end.isoformat(), _ALL_SECTIONS, False
+        )
+        sqls = [sql for sql, _ in client.calls]
+        assert not any("gap_" in sql for sql in sqls)
+        assert not any("cmcd_projection_facts" in sql for sql in sqls)
+        assert res["overview"]["active_sessions"] == 2
+        assert res["bitrate_ts"][0]["avg_bitrate"] == 2000.0
+        assert res["bitrate_ts"][1]["avg_bitrate"] == 2000.0
