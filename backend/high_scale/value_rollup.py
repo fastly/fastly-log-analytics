@@ -6,7 +6,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from backend.core.clickhouse.constants import VALUE_SUMMARY_TABLE, request_aggregates_read_table
@@ -18,6 +18,8 @@ if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
 
 VALUE_SUMMARY_SEMANTIC_VERSION = 1
+MAX_GAP_SPANS = 16
+MAX_GAP_MINUTES = 720
 _HIST_BUCKETS = 672
 _HIST_OFFSET = 256
 _HIST_MAX_SLOT = 2047
@@ -77,6 +79,53 @@ class ValueRollupResult:
     p50_ms: float | None
     p95_ms: float | None
     p99_ms: float | None
+    gap_spans: tuple[tuple[datetime, datetime], ...] = ()
+
+
+def _parse_gap_spans(
+    cov: Mapping[str, Any], int_start: datetime, int_end: datetime
+) -> tuple[tuple[datetime, datetime], ...] | None:
+    gap_minutes = int(cov.get("gap_minutes") or 0)
+    if gap_minutes == 0:
+        return ()
+    window_minutes = int((int_end - int_start).total_seconds() // 60)
+    if gap_minutes < 0 or gap_minutes > MAX_GAP_MINUTES or gap_minutes * 2 > window_minutes:
+        return None
+    raw_buckets = cov.get("gap_buckets")
+    if not isinstance(raw_buckets, list) or len(raw_buckets) != gap_minutes:
+        return None
+    parsed: list[datetime] = []
+    for raw in raw_buckets:
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return None
+        dt = datetime.fromtimestamp(raw, UTC)
+        if dt.second != 0 or dt.microsecond != 0 or not (int_start <= dt < int_end):
+            return None
+        parsed.append(dt)
+    unique = sorted(set(parsed))
+    if len(unique) != gap_minutes:
+        return None
+    one_min = timedelta(minutes=1)
+    spans: list[tuple[datetime, datetime]] = []
+    for dt in unique:
+        if spans and spans[-1][1] == dt:
+            spans[-1] = (spans[-1][0], dt + one_min)
+        else:
+            spans.append((dt, dt + one_min))
+    if len(spans) > MAX_GAP_SPANS:
+        return None
+    return tuple(spans)
+
+
+def _gap_exclude_sql(gap_spans: Sequence[tuple[datetime, datetime]]) -> str:
+    if not gap_spans:
+        return ""
+    preds = [
+        f"(bucket_start >= toDateTime('{lo:%Y-%m-%d %H:%M:%S}', 'UTC') "
+        f"AND bucket_start < toDateTime('{hi:%Y-%m-%d %H:%M:%S}', 'UTC'))"
+        for lo, hi in gap_spans
+    ]
+    return f" AND NOT {preds[0]}" if len(preds) == 1 else f" AND NOT ({' OR '.join(preds)})"
 
 
 def log_hist_slot_u16(val: float) -> int | None:
@@ -259,13 +308,15 @@ def query_value_rollup_buckets(
         "end": int_end,
         "sem_ver": VALUE_SUMMARY_SEMANTIC_VERSION,
     }
+    gap_cond = "(has_agg = 1 AND (has_val = 0 OR val_reqs < agg_reqs)) OR bad_sem_ver != 0"
     cov_sql = (
         "/* value:rollup_coverage */ "
         "SELECT "
         "sum(val_rows) AS val_rows, "
-        "sum(bad_sem_ver) AS bad_sem_ver, "
-        "countIf(has_agg = 1 AND has_val = 0) AS uncovered_minutes, "
-        "countIf(has_agg = 1 AND val_reqs < agg_reqs) AS short_minutes "
+        f"countIf(has_val = 1 AND NOT ({gap_cond})) AS covered_minutes, "
+        f"countIf({gap_cond}) AS gap_minutes, "
+        f"arraySort(groupArrayIf({MAX_GAP_MINUTES})("
+        f"toUInt32(toUnixTimestamp(bucket_start)), {gap_cond})) AS gap_buckets "
         "FROM ("
         "SELECT bucket_start, max(has_val) AS has_val, max(has_agg) AS has_agg, "
         "sum(val_rows) AS val_rows, sum(bad_sem_ver) AS bad_sem_ver, "
@@ -295,28 +346,28 @@ def query_value_rollup_buckets(
     if not cov_rows:
         return None
     cov = cov_rows[0]
-    if (
-        int(cov.get("val_rows") or 0) <= 0
-        or int(cov.get("bad_sem_ver") or 0) != 0
-        or int(cov.get("uncovered_minutes") or 0) != 0
-        or int(cov.get("short_minutes") or 0) != 0
-    ):
+    if int(cov.get("val_rows") or 0) <= 0 or int(cov.get("covered_minutes") or 0) <= 0:
+        return None
+    gap_spans = _parse_gap_spans(cov, int_start, int_end)
+    if gap_spans is None or (gap_spans and edge_query_fn is None):
         return None
 
+    gap_exclude = _gap_exclude_sql(gap_spans)
     select_cols = _rollup_select_cols(query_bucket_sec, wanted)
     bucket_sql = (
         f"/* value:rollup_buckets */ SELECT {', '.join(select_cols)} "
-        f"FROM {VALUE_SUMMARY_TABLE} WHERE {val_where} "
+        f"FROM {VALUE_SUMMARY_TABLE} WHERE {val_where}{gap_exclude} "
         "GROUP BY bucket ORDER BY bucket"
     )
-    if edges:
+    raw_spans = (*edges, *gap_spans)
+    if raw_spans:
         if edge_query_fn is None:
             return None
         if trace is not None:
             par = trace.run_parallel(
                 [
                     ("combined_buckets", lambda: service.client.execute(bucket_sql, params)),
-                    ("rollup_edges", lambda: edge_query_fn(edges)),
+                    ("rollup_edges", lambda: edge_query_fn(raw_spans)),
                 ],
                 source=lambda key: "projection" if key == "combined_buckets" else "fact",
                 max_workers=2,
@@ -326,7 +377,7 @@ def query_value_rollup_buckets(
         else:
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-val-rb") as pool:
                 rows_fut = pool.submit(service.client.execute, bucket_sql, params)
-                edges_fut = pool.submit(edge_query_fn, edges)
+                edges_fut = pool.submit(edge_query_fn, raw_spans)
                 rows, edge_rows = rows_fut.result(), edges_fut.result()
     else:
         rows = (
@@ -366,4 +417,4 @@ def query_value_rollup_buckets(
                 - int(item.get("h11_cnt") or 0)
             )
         clean_rows.append(item)
-    return ValueRollupResult(buckets=clean_rows, p50_ms=p50_ms, p95_ms=p95_ms, p99_ms=p99_ms)
+    return ValueRollupResult(buckets=clean_rows, p50_ms=p50_ms, p95_ms=p95_ms, p99_ms=p99_ms, gap_spans=gap_spans)

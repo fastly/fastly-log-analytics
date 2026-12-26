@@ -1862,7 +1862,7 @@ const INSIGHTS_GROUPS: &[&str] = &["crawler_ua", "ins_url", "ins_ip", "ins_lat",
 /// Consumer-grouped row-group sections for the `GROUPS` + `sample` tail of a bundle:
 /// groups read exclusively by one page share a row group to avoid extra 111-column footers,
 /// while distinct consumers (`origin`, `urls`, `value`, `shield_routes`, `filtered_rollups`,
-/// `filtered_value`, `filtered_net` + `filtered_net_series`, `ins_source`, `asset_urls`) stay
+/// `filtered_value`, `filtered_net`, `filtered_net_series`, `ins_source`, `asset_urls`) stay
 /// isolated. Ordered for `OPT3d`: `write()`
 /// splits at index 2 (`value`, `BIN_ASSET_GROUPS`) before `overview`/`FIELD_GROUPS` and at
 /// `len - 1` (`asset_urls`) after `SLICE_GROUPS`/`sessions`.
@@ -1880,7 +1880,8 @@ const GROUP_SECTIONS: &[&[&str]] = &[
     INSIGHTS_GROUPS,
     &["filtered_rollups"],
     &["filtered_value"],
-    &["filtered_net", "filtered_net_series"],
+    &["filtered_net"],
+    &["filtered_net_series"],
     SECURITY_GROUPS,
     &["asset_urls"],
 ];
@@ -3553,7 +3554,7 @@ mod layout_tests {
         let meta = ArrowReaderMetadata::load(&pq, Default::default()).unwrap();
         let rgs = parse_layout_rgs(&meta).expect("flp_summary_layout");
         assert_eq!(rgs.len(), meta.metadata().num_row_groups());
-        assert_eq!(rgs.len(), 19);
+        assert_eq!(rgs.len(), 20);
         assert!(
             footer < 256 * 1024,
             "footer {footer} exceeds 256 KiB FOOTER_PROBE_BYTES"
@@ -3583,10 +3584,7 @@ mod layout_tests {
             .iter()
             .find(|names| names.iter().any(|n| n == "filtered_net"))
             .expect("filtered_net rg");
-        assert_eq!(
-            filtered_net_rg,
-            &vec!["filtered_net".to_owned(), "filtered_net_series".to_owned()]
-        );
+        assert_eq!(filtered_net_rg, &vec!["filtered_net".to_owned()]);
 
         let specs = [
             Spec {

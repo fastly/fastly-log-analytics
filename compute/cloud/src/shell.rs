@@ -1440,13 +1440,16 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 else {
                     return Ok(error(409, "No active service is provisioned."));
                 };
-                let page = crate::telemetry::read_live_multi(
+                let slim =
+                    param("slim").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let page = crate::telemetry::read_live_multi_with_slim(
                     self.runtime,
                     &service.service_id,
                     &kinds,
                     param("since").and_then(|v| v.parse().ok()),
                     param("limit").and_then(|v| v.parse().ok()),
                     param("cursor").as_deref(),
+                    slim,
                 );
                 return Ok(match page {
                     Ok(page) => {
@@ -1486,13 +1489,16 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                 };
                 let query = crate::http::query_of(&request.path);
                 let param = |name: &str| crate::http::query_value(query, name);
-                let page = crate::telemetry::read_live(
+                let slim =
+                    param("slim").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+                let page = crate::telemetry::read_live_with_slim(
                     self.runtime,
                     &service.service_id,
                     kind,
                     param("since").and_then(|v| v.parse().ok()),
                     param("limit").and_then(|v| v.parse().ok()),
                     param("cursor").as_deref(),
+                    slim,
                 );
                 return Ok(match page {
                     Ok(page) => {
@@ -7624,8 +7630,24 @@ mod tests {
                     value: json!({
                         "ndjson": format!(
                             "{}\n{}\n",
-                            json!({"kind":"cron_runs","timestamp":since_ms,"event_id":"c1"}),
-                            json!({"kind":"ingest_files","timestamp":since_ms,"event_id":"i1"})
+                            json!({
+                                "kind": "cron_runs",
+                                "timestamp": since_ms,
+                                "event_id": "c1",
+                                "cron_kind": "request_ingest",
+                                "details_json": json!({
+                                    "worker_vcpu_ms": 12,
+                                    "worker_executions_metrics": [{"shard": "0"}]
+                                }).to_string()
+                            }),
+                            json!({
+                                "kind": "ingest_files",
+                                "timestamp": since_ms,
+                                "event_id": "i1",
+                                "details_json": json!({
+                                    "worker_executions_metrics": [{"keep": true}]
+                                }).to_string()
+                            })
                         )
                     }),
                     generation: "1".into(),
@@ -7701,5 +7723,49 @@ mod tests {
         assert_eq!(body["rows_by_kind"]["ingest_files"][0]["event_id"], "i1");
         assert!(body["next_cursor"].is_null());
         assert_eq!(body["truncated"], false);
+        assert!(body["rows_by_kind"]["cron_runs"][0]["details_json"]
+            .as_str()
+            .unwrap()
+            .contains("worker_executions_metrics"));
+
+        let single_slim = admin_shell.handle(&bootstrap_request(
+            "/api/logs/cron_runs/live?since=1700000750000&limit=50&cursor=source-v1&slim=1",
+            Some(&admin_hdr),
+        ));
+        assert_eq!(single_slim.status, 200);
+        let single_slim_body: Value =
+            serde_json::from_slice(&single_slim.body).expect("single slim json");
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                single_slim_body["rows"][0]["details_json"]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap(),
+            json!({"worker_vcpu_ms": 12})
+        );
+
+        let multi_slim = admin_shell.handle(&bootstrap_request(
+            "/api/logs/live?kinds=cron_runs%2Cingest_files&since=1700000750000&limit=50&cursor=source-v1&slim=1",
+            Some(&admin_hdr),
+        ));
+        assert_eq!(multi_slim.status, 200);
+        let multi_slim_body: Value =
+            serde_json::from_slice(&multi_slim.body).expect("multi slim json");
+        assert_eq!(
+            serde_json::from_str::<Value>(
+                multi_slim_body["rows_by_kind"]["cron_runs"][0]["details_json"]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap(),
+            json!({"worker_vcpu_ms": 12})
+        );
+        assert!(
+            multi_slim_body["rows_by_kind"]["ingest_files"][0]["details_json"]
+                .as_str()
+                .unwrap()
+                .contains("worker_executions_metrics")
+        );
     }
 }

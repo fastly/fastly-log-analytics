@@ -3603,7 +3603,7 @@ describe("tagged compact files (Rust parity)", () => {
     const kept = await pPostKeep;
     expect(kept.rows.map((r) => r.event_id)).toEqual(["c-alive"]);
 
-    // Different `since` windows and non-outbox kinds are not merged into `/api/logs/live`.
+    // Outbox kinds with different `since` windows coalesce at minFromMs while non-outbox kinds stay separate.
     clearOpsDecodedCache();
     liveUrls.length = 0;
     gate = Promise.resolve();
@@ -3613,10 +3613,277 @@ describe("tagged compact files (Rust parity)", () => {
       prefetchLive(src, "fos_usage", t0),
     ]);
     expect(liveUrls.map((u) => new URL(u, "http://x").pathname).sort()).toEqual([
-      "/api/logs/cron_runs/live",
       "/api/logs/fos_usage/live",
-      "/api/logs/ingest_files/live",
+      "/api/logs/live",
     ]);
+    const coalescedUrl = new URL(
+      liveUrls.find((u) => u.startsWith("/api/logs/live"))!,
+      "http://x",
+    );
+    expect(coalescedUrl.searchParams.get("kinds")).toBe("cron_runs,ingest_files");
+    expect(coalescedUrl.searchParams.get("since")).toBe(String(t0));
+    clearOpsDecodedCache();
+  });
+
+  it("coalesces concurrent OUTBOX_KINDS with different fromMs at minFromMs, filters per entry, warms settledLiveReads, and preserves truncation", async () => {
+    clearOpsDecodedCache();
+    const liveUrls: string[] = [];
+    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const manifest = src.fetchJson.bind(src);
+    const t0 = DAY_MS;
+    const t1 = DAY_MS + 6 * 3_600_000;
+    const t2 = DAY_MS + 12 * 3_600_000;
+    let truncateNext = false;
+    src.cacheScope = "multi-live-mixed-since-scope";
+    src.fetchJson = async <T,>(url: string, sig?: AbortSignal): Promise<T> => {
+      if (url.startsWith("/api/logs/")) {
+        liveUrls.push(url);
+        const parsed = new URL(url, "http://x");
+        if (parsed.pathname === "/api/logs/live") {
+          return {
+            rows_by_kind: {
+              cron_runs: [
+                { timestamp: t0 + 1000, event_id: "c-old" },
+                { timestamp: t1 + 1000, event_id: "c-new" },
+              ],
+              ingest_files: [
+                {
+                  timestamp: t0 + 1000,
+                  event_id: "i-old",
+                  raw_key: "raw/old.zst",
+                  raw_size: 128,
+                  status: "raw_deleted",
+                  raw_deleted: true,
+                  raw_deleted_at: t0 + 2000,
+                  state_version: 2,
+                },
+              ],
+            },
+            next_cursor: null,
+            truncated: truncateNext,
+            ...(truncateNext ? { truncation_reason: "page_limit" } : {}),
+          } as T;
+        }
+        return { rows: [], next_cursor: null, truncated: false } as T;
+      }
+      return (await manifest(url, sig)) as T;
+    };
+
+    const [cron, ingest] = await Promise.all([
+      readLogs(src, {
+        kind: "cron_runs",
+        from: new Date(t1).toISOString(),
+        to: new Date(t2).toISOString(),
+        slim: true,
+      }),
+      readIngestLifecycle(src, {
+        from: new Date(t0).toISOString(),
+        to: new Date(t2).toISOString(),
+      }),
+    ]);
+    expect(liveUrls).toHaveLength(1);
+    const url = new URL(liveUrls[0], "http://x");
+    expect(url.pathname).toBe("/api/logs/live");
+    expect(url.searchParams.get("kinds")).toBe("cron_runs,ingest_files");
+    expect(url.searchParams.get("since")).toBe(String(t0));
+    // Non-cron ingest_files does not block slim=1 when cron_runs opts into slim.
+    expect(url.searchParams.get("slim")).toBe("1");
+    expect(cron.rows.map((r) => r.event_id)).toEqual(["c-new"]);
+    expect(ingest.bytes).toBe(128);
+
+    // Settled cache was warmed at minFromMs with slim=1 for cron_runs, so slim callers reuse it
+    // while non-slim callers must fetch full details.
+    const cronWideSlim = await readLogs(src, {
+      kind: "cron_runs",
+      from: new Date(t0).toISOString(),
+      to: new Date(t2).toISOString(),
+      slim: true,
+    });
+    expect(liveUrls).toHaveLength(1);
+    expect(cronWideSlim.rows.map((r) => r.event_id)).toEqual(["c-new", "c-old"]);
+
+    const cronWideFull = await readLogs(src, {
+      kind: "cron_runs",
+      from: new Date(t0).toISOString(),
+      to: new Date(t2).toISOString(),
+    });
+    expect(liveUrls).toHaveLength(2);
+    const fullUrl = new URL(liveUrls[1], "http://x");
+    expect(fullUrl.pathname).toBe("/api/logs/cron_runs/live");
+    expect(fullUrl.searchParams.get("slim")).toBeNull();
+    expect(cronWideFull.rows).toEqual([]);
+
+    // Truncation must be preserved when slicing an entry whose fromMs > minFromMs.
+    clearOpsDecodedCache();
+    liveUrls.length = 0;
+    truncateNext = true;
+    const [truncCron, truncIngest] = await Promise.all([
+      readLogs(src, {
+        kind: "cron_runs",
+        from: new Date(t1).toISOString(),
+        to: new Date(t2).toISOString(),
+      }),
+      readIngestLifecycle(src, {
+        from: new Date(t0).toISOString(),
+        to: new Date(t2).toISOString(),
+      }),
+    ]);
+    expect(truncCron.liveTruncated).toBe(true);
+    expect(truncCron.liveTruncationReasons).toContain("page_limit");
+    expect(truncCron.rows.map((r) => r.event_id)).toEqual(["c-new"]);
+    expect(truncIngest.complete).toBe(false);
+    clearOpsDecodedCache();
+  });
+
+  it("sends slim=1 only when every batched entry requests slim, upgrades same-kind pre-dispatch calls, and isolates slim cache entries", async () => {
+    clearOpsDecodedCache();
+    const liveUrls: string[] = [];
+    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const manifest = src.fetchJson.bind(src);
+    const t0 = DAY_MS;
+    const t1 = DAY_MS + 3_600_000;
+    const t2 = DAY_MS + 2 * 3_600_000;
+    src.cacheScope = "multi-live-slim-scope";
+    src.fetchJson = async <T,>(url: string, sig?: AbortSignal): Promise<T> => {
+      if (url.startsWith("/api/logs/")) {
+        liveUrls.push(url);
+        const parsed = new URL(url, "http://x");
+        const isSlim = parsed.searchParams.get("slim") === "1";
+        const details = isSlim ? "{}" : JSON.stringify({ worker_executions_metrics: [{ id: "w1" }] });
+        if (parsed.pathname === "/api/logs/live") {
+          return {
+            rows_by_kind: {
+              cron_runs: [{ timestamp: t0 + 1000, event_id: "c1", details_json: details }],
+              ingest_files: [],
+            },
+            next_cursor: null,
+            truncated: false,
+          } as T;
+        }
+        return {
+          rows: [{ timestamp: t0 + 1000, event_id: "c1", details_json: details }],
+          next_cursor: null,
+          truncated: false,
+        } as T;
+      }
+      return (await manifest(url, sig)) as T;
+    };
+
+    // 1. Single-kind slim=true sends slim=1 and warms only slim callers.
+    const slimSingle = await readLogs(src, {
+      kind: "cron_runs",
+      from: new Date(t0).toISOString(),
+      to: new Date(t2).toISOString(),
+      slim: true,
+    });
+    expect(new URL(liveUrls[0], "http://x").searchParams.get("slim")).toBe("1");
+    expect(slimSingle.rows[0].details_json).toBe("{}");
+
+    const slimSingleHit = await readLogs(src, {
+      kind: "cron_runs",
+      from: new Date(t0).toISOString(),
+      to: new Date(t2).toISOString(),
+      slim: true,
+    });
+    expect(liveUrls).toHaveLength(1);
+    expect(slimSingleHit.rows[0].details_json).toBe("{}");
+
+    // Non-slim caller MUST bypass the slim settled entry and fetch full details.
+    const fullSingle = await readLogs(src, {
+      kind: "cron_runs",
+      from: new Date(t0).toISOString(),
+      to: new Date(t2).toISOString(),
+    });
+    expect(liveUrls).toHaveLength(2);
+    expect(new URL(liveUrls[1], "http://x").searchParams.get("slim")).toBeNull();
+    expect(JSON.parse(String(fullSingle.rows[0].details_json))).toEqual({
+      worker_executions_metrics: [{ id: "w1" }],
+    });
+
+    // 2. Multi-kind where ALL entries request slim sends slim=1.
+    clearOpsDecodedCache();
+    liveUrls.length = 0;
+    await Promise.all([
+      readLogs(src, {
+        kind: "cron_runs",
+        from: new Date(t1).toISOString(),
+        to: new Date(t2).toISOString(),
+        slim: true,
+      }),
+      readLogs(src, {
+        kind: "ingest_files",
+        from: new Date(t0).toISOString(),
+        to: new Date(t2).toISOString(),
+        slim: true,
+      }),
+    ]);
+    expect(liveUrls).toHaveLength(1);
+    const allSlimUrl = new URL(liveUrls[0], "http://x");
+    expect(allSlimUrl.pathname).toBe("/api/logs/live");
+    expect(allSlimUrl.searchParams.get("since")).toBe(String(t0));
+    expect(allSlimUrl.searchParams.get("slim")).toBe("1");
+
+    // 3. Same-kind concurrent calls (narrow slim + wide full) merge pre-dispatch into one full read at minFromMs.
+    clearOpsDecodedCache();
+    liveUrls.length = 0;
+    const [narrowSlim, wideFull] = await Promise.all([
+      readLogs(src, {
+        kind: "cron_runs",
+        from: new Date(t1).toISOString(),
+        to: new Date(t2).toISOString(),
+        slim: true,
+      }),
+      readLogs(src, {
+        kind: "cron_runs",
+        from: new Date(t0).toISOString(),
+        to: new Date(t2).toISOString(),
+      }),
+    ]);
+    expect(liveUrls).toHaveLength(1);
+    const upgradedUrl = new URL(liveUrls[0], "http://x");
+    expect(upgradedUrl.pathname).toBe("/api/logs/cron_runs/live");
+    expect(upgradedUrl.searchParams.get("since")).toBe(String(t0));
+    expect(upgradedUrl.searchParams.get("slim")).toBeNull();
+    expect(narrowSlim.rows).toEqual([]);
+    expect(JSON.parse(String(wideFull.rows[0].details_json))).toEqual({
+      worker_executions_metrics: [{ id: "w1" }],
+    });
+    clearOpsDecodedCache();
+  });
+
+  it("uses each entry's own fromMs on /api/logs/live 404 fallback", async () => {
+    clearOpsDecodedCache();
+    const seen = new Map<string, string | null>();
+    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const manifest = src.fetchJson.bind(src);
+    const t0 = DAY_MS;
+    const t1 = DAY_MS + 3_600_000;
+    const t2 = DAY_MS + 2 * 3_600_000;
+    src.cacheScope = "multi-live-404-since-scope";
+    src.fetchJson = async <T,>(url: string, sig?: AbortSignal): Promise<T> => {
+      if (url.startsWith("/api/logs/")) {
+        const parsed = new URL(url, "http://x");
+        if (parsed.pathname === "/api/logs/live") {
+          throw new Error("Not found. (404)");
+        }
+        seen.set(parsed.pathname, parsed.searchParams.get("since"));
+        return { rows: [], next_cursor: null, truncated: false } as T;
+      }
+      return (await manifest(url, sig)) as T;
+    };
+    await Promise.all([
+      readLogs(src, {
+        kind: "cron_runs",
+        from: new Date(t1).toISOString(),
+        to: new Date(t2).toISOString(),
+      }),
+      readIngestLifecycle(src, {
+        from: new Date(t0).toISOString(),
+        to: new Date(t2).toISOString(),
+      }),
+    ]);
+    expect(seen.get("/api/logs/cron_runs/live")).toBe(String(t1));
+    expect(seen.get("/api/logs/ingest_files/live")).toBe(String(t0));
     clearOpsDecodedCache();
   });
 

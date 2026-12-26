@@ -557,19 +557,22 @@ def try_cmcd_rollup_aggregates(
 
         tasks.append(("sessions_life", _run_sessions_life))
 
+    if has_video_filter:
+        br_sum_col, br_cnt_col, br_alias = "br_sum_v", "br_cnt_v", "avg_br"
+        bl_sum_col, bl_cnt_col, bl_alias = "bl_sum_v", "bl_cnt_v", "avg_bl"
+    else:
+        br_sum_col, br_cnt_col, br_alias = "br_sum_all", "br_cnt_all", "avg_br_all"
+        bl_sum_col, bl_cnt_col, bl_alias = "bl_sum_all", "bl_cnt_all", "avg_bl_all"
+
     if req_content and has["cid"]:
         content_sql = (
             "/* cmcd_rollup:top_content */ SELECT cid AS k, toUInt64(count()) AS session_count, "
             "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            "toNullable(sum(br_sum_v) / nullIf(sum(br_cnt_v), 0)) AS avg_br, "
-            "toNullable(sum(br_sum_all) / nullIf(sum(br_cnt_all), 0)) AS avg_br_all, "
-            "toNullable(sum(bl_sum_v) / nullIf(sum(bl_cnt_v), 0)) AS avg_bl, "
-            "toNullable(sum(bl_sum_all) / nullIf(sum(bl_cnt_all), 0)) AS avg_bl_all "
+            f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
+            f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias} "
             "FROM (SELECT cid, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
-            "sum(br_sum_v) AS br_sum_v, sum(br_cnt_v) AS br_cnt_v, "
-            "sum(br_sum_all) AS br_sum_all, sum(br_cnt_all) AS br_cnt_all, "
-            "sum(bl_sum_v) AS bl_sum_v, sum(bl_cnt_v) AS bl_cnt_v, "
-            "sum(bl_sum_all) AS bl_sum_all, sum(bl_cnt_all) AS bl_cnt_all "
+            f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
+            f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
             f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND cid != '' "
             "GROUP BY cid, sid_h) GROUP BY cid ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
         )
@@ -598,15 +601,11 @@ def try_cmcd_rollup_aggregates(
         asn_sql = (
             "/* cmcd_rollup:rebuffer_by_asn */ SELECT toString(asn) AS k, toUInt64(count()) AS session_count, "
             "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            "toNullable(sum(br_sum_v) / nullIf(sum(br_cnt_v), 0)) AS avg_br, "
-            "toNullable(sum(br_sum_all) / nullIf(sum(br_cnt_all), 0)) AS avg_br_all, "
-            "toNullable(sum(bl_sum_v) / nullIf(sum(bl_cnt_v), 0)) AS avg_bl, "
-            "toNullable(sum(bl_sum_all) / nullIf(sum(bl_cnt_all), 0)) AS avg_bl_all "
+            f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
+            f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias} "
             "FROM (SELECT asn, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
-            "sum(br_sum_v) AS br_sum_v, sum(br_cnt_v) AS br_cnt_v, "
-            "sum(br_sum_all) AS br_sum_all, sum(br_cnt_all) AS br_cnt_all, "
-            "sum(bl_sum_v) AS bl_sum_v, sum(bl_cnt_v) AS bl_cnt_v, "
-            "sum(bl_sum_all) AS bl_sum_all, sum(bl_cnt_all) AS bl_cnt_all "
+            f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
+            f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
             f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND asn > 0 "
             "GROUP BY asn, sid_h) GROUP BY asn ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
         )

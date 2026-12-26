@@ -301,6 +301,7 @@ interface InFlightOpsRead {
   columns: ReadonlySet<string> | null;
   dedupe: boolean;
   sort: boolean;
+  slim: boolean;
   startEpoch: number;
   controller: AbortController;
   waiters: Set<Waiter>;
@@ -316,18 +317,21 @@ interface SettledOpsRead {
   columns: ReadonlySet<string> | null;
   dedupe: boolean;
   sort: boolean;
+  slim: boolean;
   at: number;
   result: LogsResult;
 }
 
 function coversReadOptions(
-  entry: { columns: ReadonlySet<string> | null; dedupe: boolean; sort: boolean },
+  entry: { columns: ReadonlySet<string> | null; dedupe: boolean; sort: boolean; slim: boolean },
   reqColumns: readonly string[] | null,
   reqDedupe: boolean,
   reqSort: boolean,
+  reqSlim: boolean,
 ): boolean {
   if (reqDedupe && !entry.dedupe) return false;
   if (reqSort && !entry.sort) return false;
+  if (!reqSlim && entry.slim) return false;
   if (entry.columns === null) return true;
   if (reqColumns === null) return false;
   for (const col of reqColumns) {
@@ -421,11 +425,12 @@ function findCoveringSettled(
   columnsKey: string,
   dedupe: boolean,
   sort: boolean,
+  slim: boolean,
 ): SettledOpsRead | null {
   const now = Date.now();
   pruneSettledReads(now);
   const exact = settledOpsReads.get(
-    `${scopeKey}|${from}|${to}|${columnsKey}|${dedupe ? 1 : 0}|${sort ? 1 : 0}`,
+    `${scopeKey}|${from}|${to}|${columnsKey}|${dedupe ? 1 : 0}|${sort ? 1 : 0}|${slim ? 1 : 0}`,
   );
   if (exact) return exact;
   if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs < fromMs) {
@@ -435,11 +440,11 @@ function findCoveringSettled(
   let bestSpan = Number.POSITIVE_INFINITY;
   for (const entry of settledOpsReads.values()) {
     if (entry.scopeKey !== scopeKey) continue;
-    if (!coversReadOptions(entry, columns, dedupe, sort)) continue;
+    if (!coversReadOptions(entry, columns, dedupe, sort, slim)) continue;
     if (!Number.isFinite(entry.fromMs) || !Number.isFinite(entry.toMs)) continue;
     if (entry.fromMs <= fromMs && entry.toMs >= toMs) {
       const span = entry.toMs - entry.fromMs;
-      if (span < bestSpan) {
+      if (span < bestSpan || (span === bestSpan && best?.slim && !entry.slim)) {
         best = entry;
         bestSpan = span;
       }
@@ -457,12 +462,13 @@ function findCoveringInFlight(
   columns: readonly string[] | null,
   dedupe: boolean,
   sort: boolean,
+  slim: boolean,
 ): InFlightOpsRead | null {
   let best: InFlightOpsRead | null = null;
   let bestSpan = Number.POSITIVE_INFINITY;
   for (const entry of inFlightOpsReads) {
     if (entry.scopeKey !== scopeKey) continue;
-    if (!coversReadOptions(entry, columns, dedupe, sort)) continue;
+    if (!coversReadOptions(entry, columns, dedupe, sort, slim)) continue;
     if (entry.from === from && entry.to === to) return entry;
     if (
       Number.isFinite(fromMs) &&
@@ -474,7 +480,7 @@ function findCoveringInFlight(
       entry.toMs >= toMs
     ) {
       const span = entry.toMs - entry.fromMs;
-      if (span < bestSpan) {
+      if (span < bestSpan || (span === bestSpan && best?.slim && !entry.slim)) {
         best = entry;
         bestSpan = span;
       }
@@ -535,6 +541,7 @@ function startOpsRead(
   rangeProject: boolean,
   dedupe: boolean,
   sort: boolean,
+  slim: boolean,
 ): Promise<LogsResult> {
   const controller = new AbortController();
   const waiters = new Set<Waiter>();
@@ -548,6 +555,7 @@ function startOpsRead(
     columns: columnSet,
     dedupe,
     sort,
+    slim,
     startEpoch,
     controller,
     waiters,
@@ -567,6 +575,7 @@ function startOpsRead(
         ...(rangeProject ? {} : { rangeProject: false }),
         ...(dedupe ? {} : { dedupe: false }),
         ...(sort ? {} : { sort: false }),
+        ...(slim ? { slim: true } : {}),
         onProgress: (progress) => {
           for (const waiter of waiters) {
             waiter.onProgress?.(progress);
@@ -582,7 +591,7 @@ function startOpsRead(
         Number.isFinite(fromMs) &&
         Number.isFinite(toMs)
       ) {
-        const settledKey = `${scopeKey}|${from}|${to}|${columnsKey}|${dedupe ? 1 : 0}|${sort ? 1 : 0}`;
+        const settledKey = `${scopeKey}|${from}|${to}|${columnsKey}|${dedupe ? 1 : 0}|${sort ? 1 : 0}|${slim ? 1 : 0}`;
         settledOpsReads.delete(settledKey);
         if (settledOpsReads.size >= MAX_SETTLED_OPS_READS) {
           const oldest = settledOpsReads.keys().next().value;
@@ -597,6 +606,7 @@ function startOpsRead(
           columns: columnSet,
           dedupe,
           sort,
+          slim,
           at: Date.now(),
           result: res,
         });
@@ -625,6 +635,7 @@ async function sharedRead(
     rangeProject: rawRangeProject,
     dedupe: rawDedupe,
     sort: rawSort,
+    slim: rawSlim,
   }: ReadLogsOptions,
   scope: { user?: string; role?: string } = {},
 ): Promise<LogsResult> {
@@ -634,6 +645,7 @@ async function sharedRead(
   const rangeProject = rawRangeProject !== false;
   const dedupe = rawDedupe !== false;
   const sort = rawSort !== false;
+  const slim = rawSlim === true;
   const normalizedColumns = normalizeOpsColumns(columns, dedupe);
   const columnsKey = normalizedColumns ? normalizedColumns.join(",") : "*";
   const scopeKey = JSON.stringify([
@@ -659,6 +671,7 @@ async function sharedRead(
     columnsKey,
     dedupe,
     sort,
+    slim,
   );
   if (settled) {
     return settled.from === from && settled.to === to
@@ -675,6 +688,7 @@ async function sharedRead(
     normalizedColumns,
     dedupe,
     sort,
+    slim,
   );
   if (inflight) {
     const res = await attachToInFlight(inflight, signal, onProgress);
@@ -697,6 +711,7 @@ async function sharedRead(
         rangeProject,
         dedupe,
         sort,
+        slim,
       );
     }
     return isStrictSubset
@@ -721,6 +736,7 @@ async function sharedRead(
     rangeProject,
     dedupe,
     sort,
+    slim,
   );
 }
 
@@ -738,6 +754,7 @@ export function readLogs(
     rangeProject?: boolean;
     dedupe?: boolean;
     sort?: boolean;
+    slim?: boolean;
   },
 ): Promise<LogsResult>;
 export function readLogs(
@@ -753,6 +770,7 @@ export function readLogs(
     rangeProject?: boolean;
     dedupe?: boolean;
     sort?: boolean;
+    slim?: boolean;
   },
 ): Promise<LogsResult> {
   if (typeof kindOrOptions === "string") {
@@ -768,6 +786,7 @@ export function readLogs(
         rangeProject: options?.rangeProject,
         dedupe: options?.dedupe,
         sort: options?.sort,
+        slim: options?.slim,
       },
       { user: options?.user, role: options?.role },
     );

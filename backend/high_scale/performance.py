@@ -3302,6 +3302,7 @@ def value_summary(
                 and rollup_int_window is not None
                 and not (rep_s.second or rep_s.microsecond or rep_e.second or rep_e.microsecond)
                 and rollup_int_window[0] <= rep_s < rep_e <= rollup_int_window[1]
+                and not any(rep_s < g_hi and g_lo < rep_e for g_lo, g_hi in rollup_result.gap_spans)
             )
             if can_rollup_win:
                 return (lambda: _exec_reported_window_rollup(rep_s, rep_e)), "projection"

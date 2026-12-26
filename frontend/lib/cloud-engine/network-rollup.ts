@@ -37,7 +37,7 @@ import {
   type QualityPart,
 } from "./network";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
-import { NETWORK_RESIDUAL, POP_HEALTH_RESIDUAL, SHIELDING_PREFLIGHT_RESIDUAL } from "./network-residual";
+import { createNetworkFilteredResidual, NETWORK_RESIDUAL, POP_HEALTH_RESIDUAL, SHIELDING_PREFLIGHT_RESIDUAL } from "./network-residual";
 import { hasFilterValues, singleLowCardFilter } from "./rollup-sections";
 import { formatAsnDisplayLabel, formatCityCountryLabel, loadAsnNames } from "./asn-names";
 import { resolveCountryName } from "@/lib/format";
@@ -884,7 +884,7 @@ export const FILTERED_NETWORK_SUMMARY_SPEC = defineSummarySpec({
     status_5xx: ["filtered_net", "filtered_net_series"],
     cache_hits: ["filtered_net"],
     miss_requests: ["filtered_net"],
-    [CACHE_V2_COLUMN]: ["filtered_net", "filtered_net_series"],
+    [CACHE_V2_COLUMN]: ["filtered_net"],
     resp_bytes_sum: ["filtered_net"],
     rtt_sum: ["filtered_net", "filtered_net_series"],
     rtt_count: ["filtered_net", "filtered_net_series"],
@@ -1278,7 +1278,7 @@ export async function networkFromRollup(
       toMs,
       signal,
       spec: effectiveSpec ?? undefined,
-      ...(statusFilter === null ? { residual: NETWORK_RESIDUAL } : {}),
+      residual: statusFilter === null ? NETWORK_RESIDUAL : createNetworkFilteredResidual(statusFilter),
       ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
     }),
     loadAsnNames(),

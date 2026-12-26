@@ -882,6 +882,12 @@ def test_cmcd_rollup_chdb_parity_all_sections_multi_minute_multi_batch(
         country_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:rebuffer_by_country" in sql)
         assert "mtp_hist_v" in country_sql and re.search(r"\bmedian_mtp\b", country_sql)
         assert "mtp_hist_all" not in country_sql and re.search(r"\bmedian_mtp_all\b", country_sql) is None
+        for tag in ("cmcd_rollup:top_content", "cmcd_rollup:rebuffer_by_asn"):
+            sess_sql = next(sql for sql, _ in client.calls if tag in sql)
+            for col in ("br_sum_v", "br_cnt_v", "bl_sum_v", "bl_cnt_v", "avg_br", "avg_bl"):
+                assert re.search(rf"\b{col}\b", sess_sql), (tag, col)
+            for col in ("br_sum_all", "br_cnt_all", "bl_sum_all", "bl_cnt_all", "avg_br_all", "avg_bl_all"):
+                assert re.search(rf"\b{col}\b", sess_sql) is None, (tag, col)
         sdim_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:session_dims" in sql)
         assert sdim_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
         assert "ARRAY JOIN" in sdim_sql
@@ -1017,6 +1023,12 @@ def test_cmcd_rollup_chdb_parity_no_ot_uses_all_prefix_and_bl_without_bs(
             assert re.search(rf"\b{col}\b", summary_sql), col
         for col in ("br_sum_v", "bl_sum_v", "util_sum_v", "_bl_q", "_mtp_q", "_med_mtp_v"):
             assert re.search(rf"\b{col}\b", summary_sql) is None, col
+        for tag in ("cmcd_rollup:top_content", "cmcd_rollup:rebuffer_by_asn"):
+            sess_sql = next(sql for sql, _ in client.calls if tag in sql)
+            for col in ("br_sum_all", "br_cnt_all", "bl_sum_all", "bl_cnt_all", "avg_br_all", "avg_bl_all"):
+                assert re.search(rf"\b{col}\b", sess_sql), (tag, col)
+            for col in ("br_sum_v", "br_cnt_v", "bl_sum_v", "bl_cnt_v", "avg_br", "avg_bl"):
+                assert re.search(rf"\b{col}\b", sess_sql) is None, (tag, col)
         sdim_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:session_dims" in sql)
         assert sdim_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
         assert "ARRAY JOIN" in sdim_sql

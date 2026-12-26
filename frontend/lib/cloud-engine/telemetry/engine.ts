@@ -192,6 +192,8 @@ export type ReadLogsOptions = {
   dedupe?: boolean;
   /** Sort rows by `timestamp` descending, then `event_id` (default `true`). */
   sort?: boolean;
+  /** Request slim live outbox rows when callers do not need full `details_json` subfields (default `false`). */
+  slim?: boolean;
 };
 
 const SNAPSHOT_CLOCK_SKEW_MS = 5 * 60_000;
@@ -336,6 +338,7 @@ async function readLiveUncoalesced(
   kind: OpsKind,
   fromMs: number,
   signal?: AbortSignal,
+  slim = false,
 ): Promise<LiveReadResult> {
   let rows: Record<string, unknown>[] = [];
   let status: LiveStatus | null = null;
@@ -356,6 +359,7 @@ async function readLiveUncoalesced(
       limit: String(LIVE_LIMIT),
     });
     if (cursor) params.set("cursor", cursor);
+    if (slim) params.set("slim", "1");
     let body: LivePage;
     try {
       body = (await source.fetchJson(
@@ -399,6 +403,7 @@ async function readLiveMultiUncoalesced(
   kinds: readonly OpsKind[],
   fromMs: number,
   signal?: AbortSignal,
+  slim = false,
 ): Promise<Map<OpsKind, LiveReadResult> | null> {
   const initRows = () =>
     new Map<OpsKind, Record<string, unknown>[]>(kinds.map((kind) => [kind, []]));
@@ -416,6 +421,7 @@ async function readLiveMultiUncoalesced(
       limit: String(LIVE_LIMIT),
       cursor,
     });
+    if (slim) params.set("slim", "1");
     let body: MultiLivePage;
     try {
       body = (await source.fetchJson(
@@ -490,6 +496,7 @@ async function readLiveMultiUncoalesced(
 type InFlightLiveRead = {
   scopeKey: string;
   fromMs: number;
+  slim: boolean;
   gen: number;
   controller: AbortController;
   users: number;
@@ -507,7 +514,6 @@ type MultiBatchEntry = InFlightLiveRead & {
 type PendingMultiBatch = {
   key: string;
   source: OpsSource;
-  fromMs: number;
   gen: number;
   controller: AbortController;
   dispatched: boolean;
@@ -518,6 +524,7 @@ type PendingMultiBatch = {
 type SettledLiveRead = {
   scopeKey: string;
   fromMs: number;
+  slim: boolean;
   at: number;
   result: LiveReadResult;
 };
@@ -539,6 +546,8 @@ function settleBatchOk(
   batch: PendingMultiBatch,
   entry: MultiBatchEntry,
   result: LiveReadResult,
+  fetchedFromMs: number,
+  fetchedSlim: boolean,
 ): void {
   entry.settled = true;
   inFlightLiveReads.delete(entry);
@@ -547,9 +556,9 @@ function settleBatchOk(
     !batch.controller.signal.aborted &&
     batch.gen === liveCacheGeneration
   ) {
-    storeSettledLiveRead(entry.scopeKey, batch.fromMs, result);
+    storeSettledLiveRead(entry.scopeKey, fetchedFromMs, result, fetchedSlim);
   }
-  entry.resolve(result);
+  entry.resolve(sliceLiveResult(result, fetchedFromMs, entry.fromMs));
 }
 
 function settleBatchErr(entry: MultiBatchEntry, err: unknown): void {
@@ -572,11 +581,17 @@ function flushMultiBatch(batch: PendingMultiBatch): void {
   }
   if (active.length === 1) {
     const [only] = active;
-    readLiveUncoalesced(batch.source, only.kind, batch.fromMs, batch.controller.signal)
+    readLiveUncoalesced(
+      batch.source,
+      only.kind,
+      only.fromMs,
+      batch.controller.signal,
+      only.slim,
+    )
       .then(
         (result) => {
           batch.finished = true;
-          settleBatchOk(batch, only, result);
+          settleBatchOk(batch, only, result, only.fromMs, only.slim);
         },
         (err: unknown) => {
           batch.finished = true;
@@ -586,13 +601,26 @@ function flushMultiBatch(batch: PendingMultiBatch): void {
     return;
   }
   const kinds = active.map((entry) => entry.kind);
-  readLiveMultiUncoalesced(batch.source, kinds, batch.fromMs, batch.controller.signal)
+  const minFromMs = Math.min(...active.map((entry) => entry.fromMs));
+  // Compute only trims `details_json` on `cron_runs`; non-cron entries never block `slim=1`.
+  const batchSlim = active.every((entry) => entry.kind !== "cron_runs" || entry.slim);
+  for (const entry of active) {
+    if (entry.kind === "cron_runs") entry.slim = batchSlim;
+  }
+  readLiveMultiUncoalesced(
+    batch.source,
+    kinds,
+    minFromMs,
+    batch.controller.signal,
+    batchSlim,
+  )
     .then(
       async (results) => {
         if (results) {
           batch.finished = true;
           for (const entry of active) {
-            settleBatchOk(batch, entry, results.get(entry.kind)!);
+            const effectiveSlim = entry.kind === "cron_runs" ? batchSlim : false;
+            settleBatchOk(batch, entry, results.get(entry.kind)!, minFromMs, effectiveSlim);
           }
           return;
         }
@@ -610,13 +638,14 @@ function flushMultiBatch(batch: PendingMultiBatch): void {
             readLiveUncoalesced(
               batch.source,
               entry.kind,
-              batch.fromMs,
+              entry.fromMs,
               batch.controller.signal,
+              entry.slim,
             ).then(
               (result) => {
                 remaining -= 1;
                 if (remaining === 0) batch.finished = true;
-                settleBatchOk(batch, entry, result);
+                settleBatchOk(batch, entry, result, entry.fromMs, entry.slim);
               },
               (err: unknown) => {
                 remaining -= 1;
@@ -639,14 +668,14 @@ function enqueueOutboxLiveRead(
   kind: OpsKind,
   scopeKey: string,
   fromMs: number,
+  slim: boolean,
 ): InFlightLiveRead {
-  const batchKey = `${source.cacheScope}\0${fromMs}\0${liveCacheGeneration}`;
+  const batchKey = `${source.cacheScope}\0${liveCacheGeneration}`;
   let batch = pendingMultiBatches.get(batchKey);
   if (!batch) {
     batch = {
       key: batchKey,
       source,
-      fromMs,
       gen: liveCacheGeneration,
       controller: new AbortController(),
       dispatched: false,
@@ -658,7 +687,11 @@ function enqueueOutboxLiveRead(
     queueMicrotask(() => flushMultiBatch(scheduled));
   }
   const existing = batch.entries.get(kind);
-  if (existing) return existing;
+  if (existing) {
+    if (fromMs < existing.fromMs) existing.fromMs = fromMs;
+    if (!slim && existing.slim) existing.slim = false;
+    return existing;
+  }
   let resolve!: (result: LiveReadResult) => void;
   let reject!: (err: unknown) => void;
   const promise = new Promise<LiveReadResult>((res, rej) => {
@@ -670,6 +703,7 @@ function enqueueOutboxLiveRead(
     kind,
     scopeKey,
     fromMs,
+    slim,
     gen: batch.gen,
     controller: batch.controller,
     users: 0,
@@ -709,6 +743,7 @@ function clearSettledLiveReads(): void {
 function findSettledLiveRead(
   scopeKey: string,
   fromMs: number,
+  wantSlim = false,
 ): SettledLiveRead | null {
   const now = Date.now();
   let bestKey: string | null = null;
@@ -719,7 +754,12 @@ function findSettledLiveRead(
       continue;
     }
     if (entry.scopeKey !== scopeKey || entry.fromMs > fromMs) continue;
-    if (!best || entry.fromMs > best.fromMs) {
+    if (!wantSlim && entry.slim) continue;
+    if (
+      !best ||
+      entry.fromMs > best.fromMs ||
+      (entry.fromMs === best.fromMs && best.slim && !entry.slim)
+    ) {
       bestKey = key;
       best = entry;
     }
@@ -735,15 +775,17 @@ function storeSettledLiveRead(
   scopeKey: string,
   fromMs: number,
   result: LiveReadResult,
+  slim = false,
 ): void {
-  const key = `${scopeKey}\0${fromMs}`;
+  const key = `${scopeKey}\0${fromMs}\0${slim ? 1 : 0}`;
+  if (!slim) settledLiveReads.delete(`${scopeKey}\0${fromMs}\0${1}`);
   settledLiveReads.delete(key);
   while (settledLiveReads.size >= MAX_SETTLED_LIVE_READS) {
     const oldest = settledLiveReads.keys().next().value;
     if (oldest === undefined) break;
     settledLiveReads.delete(oldest);
   }
-  settledLiveReads.set(key, { scopeKey, fromMs, at: Date.now(), result });
+  settledLiveReads.set(key, { scopeKey, fromMs, slim, at: Date.now(), result });
 }
 
 function sliceLiveResult(
@@ -753,12 +795,13 @@ function sliceLiveResult(
 ): LiveReadResult {
   if (sourceFromMs === fromMs) return result;
   return {
-    rows: result.rows.filter(
-      (row) => (parseTimestampMs(row.timestamp) ?? 0) >= fromMs,
-    ),
+    rows: result.rows.filter((row) => {
+      const ts = parseTimestampMs(row.timestamp);
+      return ts !== null && ts >= fromMs;
+    }),
     status: result.status,
-    truncated: false,
-    truncationReasons: [],
+    truncated: result.truncated,
+    truncationReasons: result.truncated ? [...result.truncationReasons] : [],
   };
 }
 
@@ -814,9 +857,10 @@ async function readLive(
   kind: OpsKind,
   fromMs: number,
   signal?: AbortSignal,
+  slim = false,
 ): Promise<LiveReadResult> {
   if (!source.cacheScope || !Number.isFinite(fromMs)) {
-    return readLiveUncoalesced(source, kind, fromMs, signal);
+    return readLiveUncoalesced(source, kind, fromMs, signal, slim);
   }
   if (signal?.aborted) {
     return Promise.reject(
@@ -824,7 +868,7 @@ async function readLive(
     );
   }
   const scopeKey = `${source.cacheScope}\0${kind}`;
-  const settled = findSettledLiveRead(scopeKey, fromMs);
+  const settled = findSettledLiveRead(scopeKey, fromMs, slim);
   if (settled) {
     return sliceLiveResult(settled.result, settled.fromMs, fromMs);
   }
@@ -837,11 +881,18 @@ async function readLive(
       entry.settled ||
       entry.controller.signal.aborted ||
       entry.scopeKey !== scopeKey ||
-      entry.fromMs > fromMs
+      entry.fromMs > fromMs ||
+      (!slim && entry.slim)
     ) {
       continue;
     }
-    if (!best || entry.fromMs > best.fromMs) best = entry;
+    if (
+      !best ||
+      entry.fromMs > best.fromMs ||
+      (entry.fromMs === best.fromMs && best.slim && !entry.slim)
+    ) {
+      best = entry;
+    }
   }
   if (best) {
     const result = await joinInFlightLiveRead(best, signal);
@@ -850,16 +901,20 @@ async function readLive(
       return sliceLiveResult(result, best.fromMs, fromMs);
     }
     signal?.throwIfAborted();
-    return readLiveUncoalesced(source, kind, fromMs, signal);
+    return readLiveUncoalesced(source, kind, fromMs, signal, slim);
   }
   if (isOutboxKind(kind)) {
-    const created = enqueueOutboxLiveRead(source, kind, scopeKey, fromMs);
-    return joinInFlightLiveRead(created, signal);
+    const created = enqueueOutboxLiveRead(source, kind, scopeKey, fromMs, slim);
+    const result = await joinInFlightLiveRead(created, signal);
+    return created.fromMs === fromMs
+      ? result
+      : sliceLiveResult(result, created.fromMs, fromMs);
   }
   const controller = new AbortController();
   const created: InFlightLiveRead = {
     scopeKey,
     fromMs,
+    slim,
     gen: liveCacheGeneration,
     controller,
     users: 0,
@@ -871,6 +926,7 @@ async function readLive(
     kind,
     fromMs,
     controller.signal,
+    slim,
   )
     .then((result) => {
       if (
@@ -878,7 +934,7 @@ async function readLive(
         !controller.signal.aborted &&
         created.gen === liveCacheGeneration
       ) {
-        storeSettledLiveRead(scopeKey, fromMs, result);
+        storeSettledLiveRead(scopeKey, fromMs, result, slim);
       }
       return result;
     })
@@ -1081,6 +1137,7 @@ export async function readLogs(
     rangeProject?: boolean;
     dedupe?: boolean;
     sort?: boolean;
+    slim?: boolean;
   },
 ): Promise<LogsResult>;
 export async function readLogs(
@@ -1094,6 +1151,7 @@ export async function readLogs(
     rangeProject?: boolean;
     dedupe?: boolean;
     sort?: boolean;
+    slim?: boolean;
   } = {},
 ): Promise<LogsResult> {
   const kind: OpsKind =
@@ -1121,6 +1179,10 @@ export async function readLogs(
     typeof kindOrOptions === "string"
       ? optionsArg.sort !== false
       : kindOrOptions.sort !== false;
+  const slim =
+    typeof kindOrOptions === "string"
+      ? optionsArg.slim === true
+      : kindOrOptions.slim === true;
   const rawColumns =
     typeof kindOrOptions === "string" ? optionsArg.columns : kindOrOptions.columns;
   const requestedColumns = normalizeOpsColumns(rawColumns, dedupe);
@@ -1142,7 +1204,7 @@ export async function readLogs(
     liveRows: 0,
   };
   const [live, manifest, cachedKeyList] = await Promise.all([
-    readLive(source, kind, fromMs, signal),
+    readLive(source, kind, fromMs, signal, slim),
     fetchOpsManifest(source.fetchJson, kind, range.from, range.to, signal, source.cacheScope),
     source.cachedKeys(),
   ]);
