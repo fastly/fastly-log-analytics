@@ -3995,7 +3995,7 @@ def test_probe_detections_filter_in_a_time_free_prewhere(insight_id: str) -> Non
 
     # ClickHouse's query condition cache keys on the exact filter; a PREWHERE free of the
     # moving time bounds lets later evaluations skip granules that never matched the regex.
-    client = _InsightsClient()
+    client = _InsightsClient({"low_and_slow": [{"ip": "203.0.113.10"}]})
     _run_insights(client)
     sql, _ = client.queries()[insight_id]
     if insight_id == "new_probe_urls":
@@ -4004,9 +4004,13 @@ def test_probe_detections_filter_in_a_time_free_prewhere(insight_id: str) -> Non
         assert prewhere.group(1) == _PROBE_PREWHERE
         assert sql.count("{probe_regex:String}") == 1
     else:
+        cand_sql, _ = client.queries()["low_and_slow_candidates"]
+        assert "url" not in cand_sql
+        assert "LIMIT 2001" in cand_sql
         ls_pre, ls_where = sql.split("FROM request_facts PREWHERE ", 1)[1].split(" WHERE (", 1)
         assert "service_id={service_id:String}" in ls_pre
         assert "event_timestamp >= {window_start:DateTime64(3)}" in ls_pre
+        assert "client_ip IN JSONExtract(" in ls_pre
         assert _PROBE_PREWHERE not in ls_pre
         assert "multiSearchAnyCaseInsensitive" not in ls_pre
         assert _PROBE_PREWHERE in ls_where
@@ -4731,7 +4735,7 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
         "batch_window_url",
         "origin_ip_failure",
         "impossible_distance",
-        "low_and_slow",
+        "low_and_slow_candidates",
         "vary_fragmentation",
         "ddos_detection_events_buckets",
     }  # type: ignore[union-attr]
