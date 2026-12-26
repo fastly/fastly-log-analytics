@@ -533,6 +533,7 @@ pub(super) const ROUTES: &[(&str, &str, Class)] = &[
         Class::Admin,
     ),
     ("GET", "/api/logs/cron_ticks/live", Class::Admin),
+    ("GET", "/api/logs/live", Class::Admin),
     (
         "GET",
         "/api/services/fixtureService/scoring/status",
@@ -728,6 +729,7 @@ pub(super) const DECLARED: &[(&str, Class)] = &[
     ("/api/admin/logs/", Class::Admin),
     ("/api/admin/usage/", Class::Admin),
     ("/api/logs/", Class::Admin),
+    ("/api/logs/live", Class::Admin),
 ];
 
 pub(super) fn status_ok_for_admin(status: u16) -> bool {
