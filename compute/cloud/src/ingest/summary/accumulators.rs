@@ -1267,32 +1267,32 @@ pub(super) struct AssetUrl {
     pub(super) low_ttl: f64,
 }
 
-/// A `transport` row: /network transport's sums over every row.
+/// A `transport` connection row: counts and retransmission counters without an RTT histogram.
 #[derive(Default)]
-pub(super) struct Transport {
+pub(super) struct TransportBase {
     pub(super) requests: i64,
     pub(super) bytes: i64,
-    pub(super) rtt: BudgetedHist,
     pub(super) ploss: (f64, i64),
     pub(super) delivery: (f64, i64),
     pub(super) retrans: i64,
     pub(super) retrans_samples: i64,
 }
 
-impl Transport {
-    pub(super) fn add(
+impl TransportBase {
+    pub(super) fn add_retrans(&mut self, retrans: Option<f64>) {
+        self.requests += 1;
+        self.retrans += i64::from(retrans.is_some_and(|v| v > 0.0));
+        self.retrans_samples += i64::from(retrans.is_some());
+    }
+
+    fn add_full(
         &mut self,
         bytes: i64,
-        rtt: Option<(i64, i16)>,
         ploss: Option<f64>,
         rate: Option<f64>,
         retrans: Option<f64>,
     ) {
-        self.requests += 1;
         self.bytes += bytes;
-        if let Some((v, slot)) = rtt {
-            self.rtt.add_slot(v, slot);
-        }
         if let Some(p) = ploss {
             self.ploss.0 += p;
             self.ploss.1 += 1;
@@ -1301,21 +1301,22 @@ impl Transport {
             self.delivery.0 += r;
             self.delivery.1 += 1;
         }
-        self.retrans += i64::from(retrans.is_some_and(|v| v > 0.0));
-        self.retrans_samples += i64::from(retrans.is_some());
+        self.add_retrans(retrans);
     }
 
-    pub(super) fn push(
-        &self,
-        out: &mut Out,
-        bucket: i64,
-        field: &str,
-        value: &str,
-        rtt_buf: &mut Vec<u8>,
-    ) {
-        rtt_buf.clear();
-        let has_rtt = self.rtt.encode_into(rtt_buf);
+    pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
         let mut row: RowBuf<'_, 16> = RowBuf::new();
+        self.push_header(&mut row, bucket, field, value);
+        out.push(row.as_slice());
+    }
+
+    fn push_header<'b>(
+        &self,
+        row: &mut RowBuf<'b, 16>,
+        bucket: i64,
+        field: &'b str,
+        value: &'b str,
+    ) {
         row.extend_from_slice(&[
             (C::Bundle, V::S("transport")),
             (C::Bucket, V::I(bucket)),
@@ -1330,6 +1331,43 @@ impl Transport {
             (C::RetransCount, V::I(self.retrans)),
             (C::Count, V::I(self.retrans_samples)),
         ]);
+    }
+}
+
+/// A `transport` row: /network transport's sums and RTT histogram over every row.
+#[derive(Default)]
+pub(super) struct Transport {
+    pub(super) base: TransportBase,
+    pub(super) rtt: BudgetedHist,
+}
+
+impl Transport {
+    pub(super) fn add(
+        &mut self,
+        bytes: i64,
+        rtt: Option<(i64, i16)>,
+        ploss: Option<f64>,
+        rate: Option<f64>,
+        retrans: Option<f64>,
+    ) {
+        self.base.add_full(bytes, ploss, rate, retrans);
+        if let Some((v, slot)) = rtt {
+            self.rtt.add_slot(v, slot);
+        }
+    }
+
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        rtt_buf: &mut Vec<u8>,
+    ) {
+        rtt_buf.clear();
+        let has_rtt = self.rtt.encode_into(rtt_buf);
+        let mut row: RowBuf<'_, 16> = RowBuf::new();
+        self.base.push_header(&mut row, bucket, field, value);
         if has_rtt {
             row.push(C::RttHist, V::Bin(rtt_buf.as_slice()));
         }
@@ -1449,37 +1487,76 @@ pub(super) struct OriginRow {
     pub(super) obytes: Option<i64>,
 }
 
-/// An `origin` row: the /origin summary's counts and histograms (`overall`), or requests and
-/// latency per path leg (`edge`) or POP (`pop`).
+/// A slim `origin` row: requests and latency per path leg (`edge`) or POP (`pop`).
+#[derive(Default)]
+pub(super) struct OriginSlim {
+    pub(super) requests: i64,
+    pub(super) lat: BudgetedHist,
+}
+
+impl OriginSlim {
+    pub(super) fn add(&mut self, o: &OriginRow) {
+        self.requests += 1;
+        self.lat.add_slot(o.lat.0, o.lat.1);
+    }
+
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        lat_buf: &mut Vec<u8>,
+    ) {
+        lat_buf.clear();
+        let has_lat = self.lat.encode_into(lat_buf);
+        let mut row: RowBuf<'_, 16> = RowBuf::new();
+        self.push_header(&mut row, bucket, field, value);
+        if has_lat {
+            row.push(C::TtfbHist, V::Bin(lat_buf.as_slice()));
+        }
+        out.push(row.as_slice());
+    }
+
+    fn push_header<'b>(
+        &self,
+        row: &mut RowBuf<'b, 16>,
+        bucket: i64,
+        field: &'b str,
+        value: &'b str,
+    ) {
+        row.extend_from_slice(&[
+            (C::Bundle, V::S("origin")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.requests)),
+            (C::CacheStateV2Requests, V::I(self.requests)),
+        ]);
+    }
+}
+
+/// A full `origin` row: the /origin summary's counts and histograms (`overall`).
 #[derive(Default)]
 pub(super) struct Origin {
-    pub(super) requests: i64,
+    pub(super) base: OriginSlim,
     pub(super) miss: i64,
     pub(super) pass: i64,
     pub(super) ost5: i64,
     pub(super) ost: i64,
-    pub(super) lat: BudgetedHist,
     pub(super) ottlb: BudgetedHist,
     pub(super) overhead: BudgetedHist,
     pub(super) obytes: BudgetedHist,
 }
 
 impl Origin {
-    pub(super) fn add(&mut self, o: &OriginRow, full: bool) {
-        self.add_with_ottlb_slot(o, full, None);
+    #[cfg(test)]
+    pub(super) fn add(&mut self, o: &OriginRow) {
+        self.add_with_ottlb_slot(o, None);
     }
 
-    pub(super) fn add_with_ottlb_slot(
-        &mut self,
-        o: &OriginRow,
-        full: bool,
-        ottlb_slot: Option<i16>,
-    ) {
-        self.requests += 1;
-        self.lat.add_slot(o.lat.0, o.lat.1);
-        if !full {
-            return;
-        }
+    pub(super) fn add_with_ottlb_slot(&mut self, o: &OriginRow, ottlb_slot: Option<i16>) {
+        self.base.add(o);
         self.miss += i64::from(o.miss);
         self.pass += i64::from(o.pass);
         if let Some(s) = o.ost {
@@ -1509,10 +1586,9 @@ impl Origin {
         bucket: i64,
         field: &str,
         value: &str,
-        full: bool,
         hist_bufs: &mut [Vec<u8>; 4],
     ) {
-        for (h, buf) in [&self.lat, &self.ottlb, &self.overhead, &self.obytes]
+        for (h, buf) in [&self.base.lat, &self.ottlb, &self.overhead, &self.obytes]
             .into_iter()
             .zip(hist_bufs.iter_mut())
         {
@@ -1520,22 +1596,13 @@ impl Origin {
             h.encode_into(buf);
         }
         let mut row: RowBuf<'_, 16> = RowBuf::new();
+        self.base.push_header(&mut row, bucket, field, value);
         row.extend_from_slice(&[
-            (C::Bundle, V::S("origin")),
-            (C::Bucket, V::I(bucket)),
-            (C::FieldName, V::S(field)),
-            (C::Value, V::S(value)),
-            (C::Requests, V::I(self.requests)),
-            (C::CacheStateV2Requests, V::I(self.requests)),
+            (C::MissRequests, V::I(self.miss)),
+            (C::PassRequests, V::I(self.pass)),
+            (C::Ost5xxCount, V::I(self.ost5)),
+            (C::OstTotalCount, V::I(self.ost)),
         ]);
-        if full {
-            row.extend_from_slice(&[
-                (C::MissRequests, V::I(self.miss)),
-                (C::PassRequests, V::I(self.pass)),
-                (C::Ost5xxCount, V::I(self.ost5)),
-                (C::OstTotalCount, V::I(self.ost)),
-            ]);
-        }
         push_hist_bufs(
             &mut row,
             &[C::TtfbHist, C::OttlbHist, C::OverheadHist, C::ObytesHist],
@@ -1545,26 +1612,43 @@ impl Origin {
     }
 }
 
-/// A `urls` row: per URL, ASN, or `ttl_bucket`, tracking origin latency for /origin's slow URLs
-/// and elapsed time for /performance's rankings.
+/// A `urls` row without origin latency: per ASN, tracking elapsed time for /performance's
+/// rankings.
 #[derive(Default)]
-pub(super) struct UrlAgg {
+pub(super) struct ElapsedAgg {
     pub(super) requests: i64,
-    pub(super) lat: BudgetedHist,
     pub(super) elapsed: BudgetedHist,
     pub(super) elapsed_sum: f64,
 }
 
-impl UrlAgg {
-    pub(super) fn add(&mut self, lat: Option<(i64, i16)>, elapsed: Option<(i64, i16)>) {
+impl ElapsedAgg {
+    pub(super) fn add(&mut self, elapsed: Option<(i64, i16)>) {
         self.requests += 1;
-        if let Some((v, slot)) = lat {
-            self.lat.add_slot(v, slot);
-        }
         if let Some((v, slot)) = elapsed {
             self.elapsed.add_slot(v, slot);
             self.elapsed_sum += v as f64;
         }
+    }
+
+    pub(super) fn merge(&mut self, other: &ElapsedAgg) {
+        self.requests += other.requests;
+        self.elapsed.merge(&other.elapsed);
+        self.elapsed_sum += other.elapsed_sum;
+    }
+
+    fn metrics(&self, t_max: i64) -> (i64, i64, i64, i64) {
+        let e_max = if self.elapsed.is_empty() {
+            0
+        } else {
+            self.elapsed.max()
+        };
+        let e_cnt = self.elapsed.count();
+        let e_avg = if e_cnt == 0 {
+            0
+        } else {
+            (self.elapsed_sum / e_cnt as f64) as i64
+        };
+        (self.requests, e_max, e_avg, t_max)
     }
 
     pub(super) fn push(
@@ -1573,16 +1657,25 @@ impl UrlAgg {
         bucket: i64,
         field: &str,
         value: &str,
-        hist_bufs: &mut [Vec<u8>; 2],
+        elapsed_buf: &mut Vec<u8>,
     ) {
-        for (h, buf) in [&self.lat, &self.elapsed]
-            .into_iter()
-            .zip(hist_bufs.iter_mut())
-        {
-            buf.clear();
-            h.encode_into(buf);
-        }
+        elapsed_buf.clear();
+        let has_elapsed = self.elapsed.encode_into(elapsed_buf);
         let mut row: RowBuf<'_, 12> = RowBuf::new();
+        self.push_header(&mut row, bucket, field, value);
+        if has_elapsed {
+            row.push(C::ElapsedHist, V::Bin(elapsed_buf.as_slice()));
+        }
+        out.push(row.as_slice());
+    }
+
+    fn push_header<'b>(
+        &self,
+        row: &mut RowBuf<'b, 12>,
+        bucket: i64,
+        field: &'b str,
+        value: &'b str,
+    ) {
         row.extend_from_slice(&[
             (C::Bundle, V::S("urls")),
             (C::Bucket, V::I(bucket)),
@@ -1593,6 +1686,42 @@ impl UrlAgg {
             (C::ElapsedSum, V::F(self.elapsed_sum)),
             (C::ElapsedCount, V::I(self.elapsed.count() as i64)),
         ]);
+    }
+}
+
+/// A `urls` row: per URL, tracking origin latency for /origin's slow URLs and elapsed time for
+/// /performance's rankings.
+#[derive(Default)]
+pub(super) struct UrlAgg {
+    pub(super) base: ElapsedAgg,
+    pub(super) lat: BudgetedHist,
+}
+
+impl UrlAgg {
+    pub(super) fn add(&mut self, lat: Option<(i64, i16)>, elapsed: Option<(i64, i16)>) {
+        if let Some((v, slot)) = lat {
+            self.lat.add_slot(v, slot);
+        }
+        self.base.add(elapsed);
+    }
+
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        hist_bufs: &mut [Vec<u8>; 2],
+    ) {
+        for (h, buf) in [&self.lat, &self.base.elapsed]
+            .into_iter()
+            .zip(hist_bufs.iter_mut())
+        {
+            buf.clear();
+            h.encode_into(buf);
+        }
+        let mut row: RowBuf<'_, 12> = RowBuf::new();
+        self.base.push_header(&mut row, bucket, field, value);
         push_hist_bufs(
             &mut row,
             &[C::TtfbHist, C::ElapsedHist],
@@ -1634,40 +1763,25 @@ pub(super) fn top_untimed<'a, T>(
     (ranked, total, truncated)
 }
 
-/// Retains `urls/url` and `urls/asn` entries across the union of slowest (`elapsed` max,
-/// `elapsed` avg, `ttfb` max) reserves and highest-request entries so high-latency long-tail
-/// URLs and ASNs are not evicted. Slow reserves prioritize entries meeting `requests > min_requests`
-/// so low-volume spikes do not crowd out entries eligible for Slowest URLs / Slowest Networks.
-pub(super) fn top_urls<'a>(
-    map: FastMap<Cow<'a, str>, UrlAgg>,
+fn top_urls_by<'a, T>(
+    map: FastMap<Cow<'a, str>, T>,
     keep: usize,
     min_requests: i64,
-) -> (Vec<(Cow<'a, str>, UrlAgg)>, i64, bool) {
-    let total = map.values().map(|u| u.requests).sum();
+    requests_of: impl Fn(&T) -> i64,
+    metrics_of: impl Fn(&T) -> (i64, i64, i64, i64),
+) -> (Vec<(Cow<'a, str>, T)>, i64, bool) {
+    let total = map.values().map(&requests_of).sum();
     let truncated = map.len() > keep;
-    let mut items: Vec<(Cow<'a, str>, UrlAgg)> = map.into_iter().collect();
+    let mut items: Vec<(Cow<'a, str>, T)> = map.into_iter().collect();
     if items.len() <= keep {
-        items.sort_by(|a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(&b.0)));
+        items.sort_by(|a, b| {
+            requests_of(&b.1)
+                .cmp(&requests_of(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
         return (items, total, false);
     }
-    let metrics: Vec<(i64, i64, i64, i64)> = items
-        .iter()
-        .map(|(_, u)| {
-            let e_max = if u.elapsed.is_empty() {
-                0
-            } else {
-                u.elapsed.max()
-            };
-            let e_cnt = u.elapsed.count();
-            let e_avg = if e_cnt == 0 {
-                0
-            } else {
-                (u.elapsed_sum / e_cnt as f64) as i64
-            };
-            let t_max = if u.lat.is_empty() { 0 } else { u.lat.max() };
-            (u.requests, e_max, e_avg, t_max)
-        })
-        .collect();
+    let metrics: Vec<(i64, i64, i64, i64)> = items.iter().map(|(_, u)| metrics_of(u)).collect();
     let mut selected = vec![false; items.len()];
     let mut order: Vec<usize> = (0..items.len()).collect();
     let reserve = SLOW_URL_RESERVE.min(keep);
@@ -1730,13 +1844,48 @@ pub(super) fn top_urls<'a>(
             selected[idx] = true;
         }
     }
-    let mut kept: Vec<(Cow<'a, str>, UrlAgg)> = items
+    let mut kept: Vec<(Cow<'a, str>, T)> = items
         .into_iter()
         .zip(selected)
         .filter_map(|(item, keep)| keep.then_some(item))
         .collect();
-    kept.sort_by(|a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(&b.0)));
+    kept.sort_by(|a, b| {
+        requests_of(&b.1)
+            .cmp(&requests_of(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     (kept, total, truncated)
+}
+
+/// Retains `urls/url` entries across the union of slowest (`elapsed` max, `elapsed` avg, `ttfb`
+/// max) reserves and highest-request entries so high-latency long-tail URLs are not evicted. Slow
+/// reserves prioritize entries meeting `requests > min_requests` so low-volume spikes do not crowd
+/// out entries eligible for Slowest URLs.
+pub(super) fn top_urls<'a>(
+    map: FastMap<Cow<'a, str>, UrlAgg>,
+    keep: usize,
+    min_requests: i64,
+) -> (Vec<(Cow<'a, str>, UrlAgg)>, i64, bool) {
+    top_urls_by(
+        map,
+        keep,
+        min_requests,
+        |u| u.base.requests,
+        |u| {
+            let t_max = if u.lat.is_empty() { 0 } else { u.lat.max() };
+            u.base.metrics(t_max)
+        },
+    )
+}
+
+/// Retains `urls/asn` entries with the same reserve and sort logic as [`top_urls`] without a TTFB
+/// histogram.
+pub(super) fn top_elapsed<'a>(
+    map: FastMap<Cow<'a, str>, ElapsedAgg>,
+    keep: usize,
+    min_requests: i64,
+) -> (Vec<(Cow<'a, str>, ElapsedAgg)>, i64, bool) {
+    top_urls_by(map, keep, min_requests, |u| u.requests, |u| u.metrics(0))
 }
 
 /// `true`, `false` or '' (null): the /origin path leg.
@@ -2080,7 +2229,7 @@ impl ValueAgg {
 }
 
 #[derive(Default)]
-pub(super) struct FilteredNetAgg<'a> {
+pub(super) struct FilteredNetBase<'a> {
     pub(super) requests: i64,
     pub(super) count: i64,
     pub(super) s5: i64,
@@ -2095,12 +2244,10 @@ pub(super) struct FilteredNetAgg<'a> {
     pub(super) delivery: (f64, i64),
     pub(super) throughput: (f64, i64),
     pub(super) label: Option<&'a str>,
-    rtt_hist: BudgetedHist,
-    ttfb_hist: BudgetedHist,
 }
 
-impl<'a> FilteredNetAgg<'a> {
-    pub(super) fn add_dim(&mut self, n: &Net<'a>, with_label: bool, with_ttfb: bool) {
+impl<'a> FilteredNetBase<'a> {
+    fn add_dim_base(&mut self, n: &Net<'a>, with_label: bool) {
         self.requests += 1;
         self.s5 += i64::from(n.s5);
         self.hits += i64::from(n.cache.is_hit());
@@ -2125,14 +2272,6 @@ impl<'a> FilteredNetAgg<'a> {
         self.retrans += i64::from(n.retrans);
         if with_label {
             self.label = min_opt(self.label, n.as_name);
-        }
-        if let Some((v, slot)) = n.lat[2] {
-            self.rtt_hist.add_slot(v, slot);
-        }
-        if with_ttfb {
-            if let Some((v, slot)) = n.lat[0] {
-                self.ttfb_hist.add_slot(v, slot);
-            }
         }
     }
 
@@ -2170,19 +2309,15 @@ impl<'a> FilteredNetAgg<'a> {
         self.label = min_opt(self.label, as_name);
     }
 
-    pub(super) fn add_transport(
+    fn add_transport_base(
         &mut self,
         bytes: i64,
-        rtt: Option<(i64, i16)>,
         ploss: Option<f64>,
         rate: Option<f64>,
         retrans: Option<f64>,
     ) {
         self.requests += 1;
         self.bytes += bytes;
-        if let Some((v, slot)) = rtt {
-            self.rtt_hist.add_slot(v, slot);
-        }
         if let Some(p) = ploss {
             self.ploss.0 += p;
             self.ploss.1 += 1;
@@ -2195,6 +2330,10 @@ impl<'a> FilteredNetAgg<'a> {
         self.count += i64::from(retrans.is_some());
     }
 
+    pub(super) fn add_t_connection(&mut self, retrans: Option<f64>) {
+        self.add_transport_base(0, None, None, retrans);
+    }
+
     pub(super) fn push(
         &self,
         out: &mut Out,
@@ -2203,6 +2342,19 @@ impl<'a> FilteredNetAgg<'a> {
         value: &str,
         hist_bufs: &mut [Vec<u8>; 2],
     ) {
+        self.push_with_hists(out, bucket, field, value, [None, None], hist_bufs);
+    }
+
+    fn push_with_hists(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        hists: [Option<&BudgetedHist>; 2],
+        hist_bufs: &mut [Vec<u8>; 2],
+    ) {
+        let [rtt_hist, ttfb_hist] = hists;
         let mut row: RowBuf<'_, 24> = RowBuf::new();
         row.extend_from_slice(&[
             (C::Bundle, V::S("filtered_net")),
@@ -2214,11 +2366,19 @@ impl<'a> FilteredNetAgg<'a> {
         ]);
         match field {
             "status:country" | "status:asn" | "status:pop" | "status:proto" => {
-                hist_bufs[0].clear();
-                let has_rtt = self.rtt_hist.encode_into(&mut hist_bufs[0]);
+                let has_rtt = if let Some(rtt) = rtt_hist {
+                    hist_bufs[0].clear();
+                    rtt.encode_into(&mut hist_bufs[0])
+                } else {
+                    false
+                };
                 let has_ttfb = if field == "status:pop" {
-                    hist_bufs[1].clear();
-                    self.ttfb_hist.encode_into(&mut hist_bufs[1])
+                    if let Some(ttfb) = ttfb_hist {
+                        hist_bufs[1].clear();
+                        ttfb.encode_into(&mut hist_bufs[1])
+                    } else {
+                        false
+                    }
                 } else {
                     false
                 };
@@ -2271,8 +2431,12 @@ impl<'a> FilteredNetAgg<'a> {
                 ]);
             }
             "status:t_overall" | "status:t_proto" => {
-                hist_bufs[0].clear();
-                let has_rtt = self.rtt_hist.encode_into(&mut hist_bufs[0]);
+                let has_rtt = if let Some(rtt) = rtt_hist {
+                    hist_bufs[0].clear();
+                    rtt.encode_into(&mut hist_bufs[0])
+                } else {
+                    false
+                };
                 row.extend_from_slice(&[
                     (C::RespBytesSum, V::I(self.bytes)),
                     (C::PlossSum, V::F(self.ploss.0)),
@@ -2297,6 +2461,86 @@ impl<'a> FilteredNetAgg<'a> {
             _ => {}
         }
         out.push(row.as_slice());
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FilteredNetRtt<'a> {
+    pub(super) base: FilteredNetBase<'a>,
+    rtt_hist: BudgetedHist,
+}
+
+impl<'a> FilteredNetRtt<'a> {
+    pub(super) fn add_dim(&mut self, n: &Net<'a>, with_label: bool) {
+        self.base.add_dim_base(n, with_label);
+        if let Some((v, slot)) = n.lat[2] {
+            self.rtt_hist.add_slot(v, slot);
+        }
+    }
+
+    pub(super) fn add_transport(
+        &mut self,
+        bytes: i64,
+        rtt: Option<(i64, i16)>,
+        ploss: Option<f64>,
+        rate: Option<f64>,
+        retrans: Option<f64>,
+    ) {
+        self.base.add_transport_base(bytes, ploss, rate, retrans);
+        if let Some((v, slot)) = rtt {
+            self.rtt_hist.add_slot(v, slot);
+        }
+    }
+
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        hist_bufs: &mut [Vec<u8>; 2],
+    ) {
+        self.base.push_with_hists(
+            out,
+            bucket,
+            field,
+            value,
+            [Some(&self.rtt_hist), None],
+            hist_bufs,
+        );
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FilteredNetFull<'a> {
+    pub(super) rtt: FilteredNetRtt<'a>,
+    ttfb_hist: BudgetedHist,
+}
+
+impl<'a> FilteredNetFull<'a> {
+    pub(super) fn add_dim(&mut self, n: &Net<'a>) {
+        self.rtt.add_dim(n, false);
+        if let Some((v, slot)) = n.lat[0] {
+            self.ttfb_hist.add_slot(v, slot);
+        }
+    }
+
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        hist_bufs: &mut [Vec<u8>; 2],
+    ) {
+        self.rtt.base.push_with_hists(
+            out,
+            bucket,
+            field,
+            value,
+            [Some(&self.rtt.rtt_hist), Some(&self.ttfb_hist)],
+            hist_bufs,
+        );
     }
 }
 
@@ -2797,8 +3041,8 @@ mod tests {
 
         {
             let mut filtered = FilteredAgg::default();
-            let mut net_dim = FilteredNetAgg::default();
-            let mut net_tx = FilteredNetAgg::default();
+            let mut net_dim = FilteredNetFull::default();
+            let mut net_tx = FilteredNetRtt::default();
             let mut series = FilteredNetSeriesAgg::default();
             let mut map_agg = FilteredNetSeriesAgg::default();
             let mut plain = Hist::default();
@@ -2808,7 +3052,7 @@ mod tests {
                 plain.add_slot(v, p.unwrap().1);
                 let n = test_net([p, p, p, p, p]);
                 filtered.add(&n, None, None);
-                net_dim.add_dim(&n, false, true);
+                net_dim.add_dim(&n);
                 net_tx.add_transport(128, p, None, None, None);
                 series.add_series(&n, false);
                 map_agg.add_map(&n);
@@ -2817,7 +3061,7 @@ mod tests {
             for h in &filtered.hists {
                 assert!(matches!(h.0, AccumHist::Sparse { .. }));
             }
-            assert!(matches!(net_dim.rtt_hist.0, AccumHist::Sparse { .. }));
+            assert!(matches!(net_dim.rtt.rtt_hist.0, AccumHist::Sparse { .. }));
             assert_eq!(DENSE_BUDGET_LEFT.with(Cell::get), start_budget);
 
             for &v in &full_samples[samples.len()..] {
@@ -2825,7 +3069,7 @@ mod tests {
                 plain.add_slot(v, p.unwrap().1);
                 let n = test_net([p, p, p, p, p]);
                 filtered.add(&n, None, None);
-                net_dim.add_dim(&n, false, true);
+                net_dim.add_dim(&n);
                 net_tx.add_transport(128, p, None, None, None);
                 series.add_series(&n, false);
                 map_agg.add_map(&n);
@@ -2836,12 +3080,12 @@ mod tests {
                 assert!(matches!(h.0, AccumHist::Dense(_)));
                 assert_eq!(h.to_bytes(), expected);
             }
-            assert!(matches!(net_dim.rtt_hist.0, AccumHist::Dense(_)));
+            assert!(matches!(net_dim.rtt.rtt_hist.0, AccumHist::Dense(_)));
             assert!(matches!(net_dim.ttfb_hist.0, AccumHist::Dense(_)));
             assert!(matches!(net_tx.rtt_hist.0, AccumHist::Dense(_)));
             assert!(matches!(series.rtt_hist.0, AccumHist::Dense(_)));
             assert!(matches!(map_agg.rtt_hist.0, AccumHist::Dense(_)));
-            assert_eq!(net_dim.rtt_hist.to_bytes(), expected);
+            assert_eq!(net_dim.rtt.rtt_hist.to_bytes(), expected);
             assert_eq!(net_dim.ttfb_hist.to_bytes(), expected);
             assert_eq!(net_tx.rtt_hist.to_bytes(), expected);
             assert_eq!(series.rtt_hist.to_bytes(), expected);
@@ -2882,15 +3126,16 @@ mod tests {
     fn origin_add_with_ottlb_slot_matches_add() {
         let mut a = Origin::default();
         let mut b = Origin::default();
+        let mut slim = OriginSlim::default();
+        let mut slim_ref = Origin::default();
         let cases = [
-            (Some(0), true),
-            (Some(50), true),
-            (Some(hist::BOUNDS[40]), true),
-            (Some(80_000_000), true),
-            (None, true),
-            (Some(hist::BOUNDS[10]), false),
+            Some(0),
+            Some(50),
+            Some(hist::BOUNDS[40]),
+            Some(80_000_000),
+            None,
         ];
-        for (ottlb, full) in cases {
+        for ottlb in cases {
             let ottlb_slot = lat(ottlb).map(|(_, s)| s);
             let o = OriginRow {
                 lat: lat(Some(hist::BOUNDS[5])).unwrap(),
@@ -2901,19 +3146,32 @@ mod tests {
                 overhead: ottlb.map(|v| v + 100),
                 obytes: Some(2048),
             };
-            a.add(&o, full);
-            b.add_with_ottlb_slot(&o, full, ottlb_slot);
+            a.add(&o);
+            b.add_with_ottlb_slot(&o, ottlb_slot);
         }
-        assert_eq!(a.requests, b.requests);
+        let slim_o = OriginRow {
+            lat: lat(Some(hist::BOUNDS[5])).unwrap(),
+            miss: true,
+            pass: false,
+            ost: Some(502),
+            ottlb: Some(hist::BOUNDS[10]),
+            overhead: Some(hist::BOUNDS[10] + 100),
+            obytes: Some(2048),
+        };
+        slim.add(&slim_o);
+        slim_ref.add(&slim_o);
+        assert_eq!(a.base.requests, b.base.requests);
         assert_eq!(a.miss, b.miss);
         assert_eq!(a.pass, b.pass);
         assert_eq!(a.ost, b.ost);
         assert_eq!(a.ost5, b.ost5);
-        assert_eq!(a.lat.to_bytes(), b.lat.to_bytes());
+        assert_eq!(a.base.lat.to_bytes(), b.base.lat.to_bytes());
         assert_eq!(a.ottlb.to_bytes(), b.ottlb.to_bytes());
         assert_eq!(a.overhead.to_bytes(), b.overhead.to_bytes());
         assert_eq!(a.obytes.to_bytes(), b.obytes.to_bytes());
         assert_eq!(a.ottlb.count(), 4);
+        assert_eq!(slim.requests, slim_ref.base.requests);
+        assert_eq!(slim.lat.to_bytes(), slim_ref.base.lat.to_bytes());
     }
 
     #[test]
