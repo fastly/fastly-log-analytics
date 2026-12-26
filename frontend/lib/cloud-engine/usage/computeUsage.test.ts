@@ -97,6 +97,12 @@ describe("computeUsage", () => {
           billed_ms: 2_400,
         },
       ],
+      availability: {
+        status: "ok",
+        complete: true,
+        reason: null,
+        provenance: ["fastly:platform-metrics"],
+      },
     });
   });
 
@@ -134,6 +140,12 @@ describe("computeUsage", () => {
     expect(result).toEqual({
       source: "unavailable",
       reason: "range_over_31_days",
+      availability: {
+        status: "unavailable",
+        complete: false,
+        reason: "range_over_31_days",
+        provenance: [],
+      },
     });
     expect(fetchBilling).not.toHaveBeenCalled();
   });
@@ -148,6 +160,12 @@ describe("computeUsage", () => {
     ).toEqual({
       source: "unavailable",
       reason: "platform_metrics_empty",
+      availability: {
+        status: "unavailable",
+        complete: false,
+        reason: "platform_metrics_empty",
+        provenance: [],
+      },
     });
 
     const withStatus = await usageComputeBillingWithStatus(
@@ -186,6 +204,41 @@ describe("computeUsage", () => {
     expect(unstructured).toEqual({
       source: "unavailable",
       reason: "stats_unavailable",
+      availability: {
+        status: "unavailable",
+        complete: false,
+        reason: "stats_unavailable",
+        provenance: [],
+      },
+    });
+  });
+
+  it("emits partial availability when Rust billing status is partial or scorer is unavailable", async () => {
+    const partialScorer = vi.fn(async () =>
+      billing({ status: "partial", scorerUnavailable: "platform_metrics_403" }),
+    );
+    const scorerResult = await computeUsage({ from, to: from + HOUR }, undefined, partialScorer);
+    expect(scorerResult.availability).toEqual({
+      status: "partial",
+      complete: false,
+      reason: "platform_metrics_403",
+      provenance: ["fastly:platform-metrics"],
+    });
+    const scorerStatus = await usageComputeBillingWithStatus({ from, to: from + HOUR }, undefined, partialScorer);
+    expect(scorerStatus).toMatchObject({
+      status: "partial",
+      reason: "platform_metrics_partial",
+      unavailable_reason: null,
+    });
+
+    resetComputeBillingCache();
+    const partialGeneric = vi.fn(async () => billing({ status: "partial" }));
+    const genericResult = await computeUsage({ from, to: from + HOUR }, undefined, partialGeneric);
+    expect(genericResult.availability).toEqual({
+      status: "partial",
+      complete: false,
+      reason: "platform_metrics_partial",
+      provenance: ["fastly:platform-metrics"],
     });
   });
 
@@ -199,6 +252,12 @@ describe("computeUsage", () => {
     ).toEqual({
       source: "unavailable",
       reason: "compute_billing_unavailable",
+      availability: {
+        status: "unavailable",
+        complete: false,
+        reason: "compute_billing_unavailable",
+        provenance: [],
+      },
     });
   });
 });

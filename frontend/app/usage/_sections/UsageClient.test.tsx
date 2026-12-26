@@ -6,6 +6,10 @@ import type { ReportConfiguration } from '@/hooks/useDashboardCards'
 
 const queryState = vi.hoisted(() => ({
   prefillRates: { data: undefined as unknown, isError: false, error: null as Error | null },
+  storage: { data: undefined as unknown, isLoading: false, isFetching: false, error: null, isError: false },
+  operations: { data: undefined as unknown, isLoading: false, isFetching: false, error: null, isError: false },
+  bandwidth: { data: undefined as unknown, isLoading: false, isFetching: false, error: null, isError: false },
+  statCardProps: undefined as Record<string, unknown> | undefined,
 }))
 
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }))
@@ -24,7 +28,10 @@ vi.mock('@/components/AnalyticsCard', () => ({
   AnalyticsCard: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }))
 vi.mock('./UsageStatCards', () => ({
-  UsageStatCards: () => null,
+  UsageStatCards: (p: Record<string, unknown>) => {
+    queryState.statCardProps = p
+    return null
+  },
   BreakdownTable: () => null,
 }))
 vi.mock('./UsageChartsGrid', () => ({
@@ -37,6 +44,9 @@ vi.mock('next/dynamic', () => ({
 vi.mock('@tanstack/react-query', () => ({
   useQuery: ({ queryKey }: { queryKey: unknown[] }) => {
     if (queryKey[1] === 'prefill-rates') return queryState.prefillRates
+    if (queryKey[1] === 'storage') return queryState.storage
+    if (queryKey[1] === 'operations') return queryState.operations
+    if (queryKey[1] === 'bandwidth') return queryState.bandwidth
     return { data: undefined, isLoading: false, isFetching: false, error: null, isError: false }
   },
 }))
@@ -69,5 +79,49 @@ describe('UsagePageContent prefillRates banners', () => {
     }
     render(<UsagePageContent {...props} />)
     expect(screen.getByText(/Billing rates incomplete \(settings_unavailable\)/)).toHaveAttribute('role', 'status')
+  })
+
+  it('prefers availability over legacy completeness and provenance fields when feeding UsageStatCards', () => {
+    queryState.prefillRates = { data: undefined, isError: false, error: null }
+    queryState.storage = {
+      data: {
+        storage_billing_complete: true,
+        storage_billing_provenance: ['legacy:storage'],
+        availability: { status: 'partial', complete: false, reason: 'inventory_incomplete', provenance: ['cloud:inventory_incomplete'] },
+      },
+      isLoading: false,
+      isFetching: false,
+      error: null,
+      isError: false,
+    }
+    queryState.operations = {
+      data: {
+        complete: false,
+        provenance: ['legacy:ops'],
+        availability: { status: 'ok', complete: true, reason: null, provenance: ['fos_usage'] },
+      },
+      isLoading: false,
+      isFetching: false,
+      error: null,
+      isError: false,
+    }
+    queryState.bandwidth = {
+      data: {
+        complete: true,
+        availability: { status: 'unavailable', complete: false, reason: 'stats_unavailable', provenance: [] },
+      },
+      isLoading: false,
+      isFetching: false,
+      error: null,
+      isError: false,
+    }
+    render(<UsagePageContent {...props} />)
+    expect(queryState.statCardProps).toMatchObject({
+      bandwidthComplete: false,
+      storageBillingComplete: false,
+      storageBillingProvenance: ['cloud:inventory_incomplete'],
+      operationsComplete: true,
+      operationsProvenance: ['fos_usage'],
+    })
   })
 })

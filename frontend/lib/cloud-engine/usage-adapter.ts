@@ -499,14 +499,18 @@ export async function dispatchCloudUsageRequest(
       0,
       Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt),
     );
-    return deps.jsonResponse(rumUsage, request, {
-      sql: `cloud-usage: ${pathname}`,
-      duration_ms: elapsed,
-      rows: Array.isArray((rumUsage as { data?: unknown[] }).data)
-        ? (rumUsage as { data: unknown[] }).data.length
-        : 0,
-      engine: "Ops-Worker",
-    });
+    return deps.jsonResponse(
+      usageEndpoints.buildCloudRumBreakdownResponse(rumUsage),
+      request,
+      {
+        sql: `cloud-usage: ${pathname}`,
+        duration_ms: elapsed,
+        rows: Array.isArray((rumUsage as { data?: unknown[] }).data)
+          ? (rumUsage as { data: unknown[] }).data.length
+          : 0,
+        engine: "Ops-Worker",
+      },
+    );
   }
 
   const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -539,19 +543,22 @@ export async function dispatchCloudUsageRequest(
       : now;
 
   if (pathname === "/api/usage/prefill/rates") {
+    let ratesReason: string | null = null;
     const settings = await fetchUsageSettings(request.signal, usageServiceId || undefined).catch((err: unknown) => {
       checkUsageEpoch();
       if (deps.isAdapterAbortError(err)) throw err;
+      ratesReason = usageEndpoints.extractSafeUsageReason(err, "settings_unavailable");
       return DEFAULT_SETTINGS;
     });
     checkUsageEpoch();
     return deps.jsonResponse(
-      usageEndpoints.buildCloudPrefillRatesResponse({ settings }),
+      usageEndpoints.buildCloudPrefillRatesResponse({ settings, reason: ratesReason }),
       request,
       usageDebug(1),
     );
   }
   if (pathname === "/api/usage/prefill") {
+    let prefillReason: string | null = null;
     const prefill = await fetchEstimatePrefill(
       currentOpsIdentity(),
       undefined,
@@ -559,11 +566,12 @@ export async function dispatchCloudUsageRequest(
     ).catch((err: unknown) => {
       checkUsageEpoch();
       if (deps.isAdapterAbortError(err)) throw err;
+      prefillReason = usageEndpoints.extractSafeUsageReason(err, "prefill_unavailable");
       return null;
     });
     checkUsageEpoch();
     return deps.jsonResponse(
-      usageEndpoints.buildCloudPrefillResponse({ prefillEstimate: prefill }),
+      usageEndpoints.buildCloudPrefillResponse({ prefillEstimate: prefill, reason: prefillReason }),
       request,
       usageDebug(1),
     );

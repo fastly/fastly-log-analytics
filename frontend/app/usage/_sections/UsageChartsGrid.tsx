@@ -67,6 +67,28 @@ export function formatUsageReason(reason?: string | null): string | null {
   return label ? `${label} (${trimmed})` : `${trimmed.replaceAll('_', ' ')} (${trimmed})`
 }
 
+type AvailabilityLike = {
+  status?: 'ok' | 'partial' | 'unavailable'
+  complete?: boolean
+  reason?: string | null
+} | null | undefined
+
+function isAvailabilityComplete(
+  availability: AvailabilityLike,
+  legacyComplete: boolean | undefined,
+): boolean {
+  if (availability) return availability.status === 'ok' && availability.complete !== false
+  return legacyComplete !== false
+}
+
+function resolveAvailabilityReason(
+  availability: AvailabilityLike,
+  legacyReason?: string | null,
+  legacyUnavailableReason?: string | null,
+): string | null {
+  return availability?.reason ?? legacyReason ?? legacyUnavailableReason ?? null
+}
+
 function StatusNotice({ message, centered = false }: { message: string; centered?: boolean }) {
   return centered ? (
     <div
@@ -458,20 +480,26 @@ export function UsageChartsGrid({
     return traces
   }, [logActivity?.data, accent])
 
-  const opsIncomplete = !ops || ops.complete === false
+  const opsComplete = ops != null && isAvailabilityComplete(ops.availability, ops.complete)
+  const opsIncomplete = !opsComplete
   const opsReasonText =
-    !loadingOps && !errorOps && ops?.complete === false
-      ? formatUsageReason(ops.reason ?? ops.unavailable_reason) ?? (ops.note || 'Local Object Storage operation telemetry is unavailable for this period')
+    !loadingOps && !errorOps && ops && !opsComplete
+      ? formatUsageReason(resolveAvailabilityReason(ops.availability, ops.reason, ops.unavailable_reason)) ??
+        (ops.note || 'Local Object Storage operation telemetry is unavailable for this period')
       : null
-  const bwIncomplete = !bw || bw.complete === false || !Number.isFinite(coveredDays) || coveredDays <= 0
+  const bwComplete = bw != null && isAvailabilityComplete(bw.availability, bw.complete)
+  const bwIncomplete = !bwComplete || !Number.isFinite(coveredDays) || coveredDays <= 0
   const bwNotice =
-    !loadingBw && !errorBw && bw && bw.complete === false
-      ? formatUsageReason(bw.reason ?? bw.unavailable_reason) ?? 'CDN bandwidth telemetry is incomplete for this range.'
+    !loadingBw && !errorBw && bw && !bwComplete
+      ? formatUsageReason(resolveAvailabilityReason(bw.availability, bw.reason, bw.unavailable_reason)) ??
+        'CDN bandwidth telemetry is incomplete for this range.'
       : null
   const costPartialNotes = [
     ...(opsReasonText ? [`FOS operations omitted: ${opsReasonText}`] : []),
     ...(bwNotice ? [`CDN egress omitted: ${bwNotice}`] : []),
   ]
+  const activityComplete =
+    logActivity != null && isAvailabilityComplete(logActivity.availability, logActivity.complete)
   const activityMissingSeries = logActivity
     ? [
         ...(logActivity.total_api_requests == null ? ['API requests'] : []),
@@ -480,15 +508,17 @@ export function UsageChartsGrid({
     : []
   const activityReasonText =
     !loadingActivity && !errorActivity && logActivity
-      ? formatUsageReason(logActivity.reason ?? logActivity.unavailable_reason) ??
-        (logActivity.complete === false
+      ? formatUsageReason(
+          resolveAvailabilityReason(logActivity.availability, logActivity.reason, logActivity.unavailable_reason),
+        ) ??
+        (!activityComplete
           ? 'Log activity telemetry is incomplete for this range.'
           : activityMissingSeries.length > 0 && (logActivity.data?.length ?? 0) > 0
             ? `Overlay unavailable: ${activityMissingSeries.join(', ')}.`
             : null)
       : null
   const activityUnavailableCentered =
-    !loadingActivity && !errorActivity && logActivity?.complete === false && !(logActivity.data?.length)
+    !loadingActivity && !errorActivity && logActivity != null && !activityComplete && !(logActivity.data?.length)
   const { costDates, costOpsY, costEgressY, costTickFormat } = buildEstimatedCostSeries({
     effectiveInterval,
     opsIncomplete,
@@ -554,14 +584,34 @@ export function UsageChartsGrid({
   // Cloud's session scorer is a third Compute service beside app and worker.
   const cloudScorerSeries = !scorerCompute && computePoints.some((p) => p.scorer_requests != null)
   const scorerColor = CHART_COLORS.warning
+  const computeAvailability = (compute as { availability?: AvailabilityLike } | undefined)?.availability
   const computeUnavailableText =
-    compute?.source === 'unavailable'
-      ? formatUsageReason(compute.reason) ?? 'Fastly Platform Metrics unavailable'
+    compute?.source === 'unavailable' || computeAvailability?.status === 'unavailable'
+      ? formatUsageReason(
+          resolveAvailabilityReason(
+            computeAvailability,
+            compute?.source === 'unavailable' ? compute.reason : null,
+          ),
+        ) ?? 'Fastly Platform Metrics unavailable'
       : null
   const scorerUnavailableText =
     compute?.source === 'fastly'
       ? formatUsageReason((compute as { scorer_unavailable?: string | null }).scorer_unavailable)
       : null
+  const computePartialText =
+    compute?.source === 'fastly' && !scorerUnavailableText && computeAvailability?.status === 'partial'
+      ? formatUsageReason(computeAvailability.reason)
+      : null
+  const rumAvailability = rumBreakdown?.availability
+  const rumReasonText =
+    !loadingRumBreakdown && !errorRumBreakdown && rumAvailability && rumAvailability.status !== 'ok'
+      ? formatUsageReason(rumAvailability.reason) ?? 'RUM breakdown telemetry is incomplete for this range.'
+      : null
+  const rumUnavailableCentered =
+    !loadingRumBreakdown &&
+    !errorRumBreakdown &&
+    rumAvailability?.status === 'unavailable' &&
+    !(rumBreakdown?.data?.length)
   const computeDescription =
     compute?.source === 'unavailable'
       ? computeUnavailableText!
@@ -687,7 +737,7 @@ export function UsageChartsGrid({
       <AnalyticsCard
         title={hasKvOps ? 'FOS & KV Store Operations' : 'FOS Operations'}
         description={
-          ops?.complete === false
+          ops && opsIncomplete
             ? ops.note || 'Local Object Storage operation telemetry is unavailable for this period'
             : ops?.source === 'fastly'
               ? `Fallback: account-wide Class A and Class B operations from Fastly Platform Metrics${hasKvOps ? '; KV Store operations' : ''}`
@@ -804,9 +854,11 @@ export function UsageChartsGrid({
               <StatusNotice centered message={`Compute metrics unavailable — ${computeUnavailableText}`} />
             ) : (
               <div className="flex h-full flex-col">
-                {scorerUnavailableText && (
+                {scorerUnavailableText ? (
                   <StatusNotice message={`Session scorer unavailable — ${scorerUnavailableText}`} />
-                )}
+                ) : computePartialText ? (
+                  <StatusNotice message={`Partial Compute metrics — ${computePartialText}`} />
+                ) : null}
                 <div className="min-h-0 flex-1">
                   <PlotlyChart data={computeRequestsData} layout={opsLayout} height="100%" />
                 </div>
@@ -832,9 +884,11 @@ export function UsageChartsGrid({
               <StatusNotice centered message="Compute vCPU is not logged; Fastly stats were unavailable." />
             ) : (
               <div className="flex h-full flex-col">
-                {scorerUnavailableText && (
+                {scorerUnavailableText ? (
                   <StatusNotice message={`Session scorer unavailable — ${scorerUnavailableText}`} />
-                )}
+                ) : computePartialText ? (
+                  <StatusNotice message={`Partial Compute metrics — ${computePartialText}`} />
+                ) : null}
                 <div className="min-h-0 flex-1">
                   <PlotlyChart data={computeVcpuData} layout={computeVcpuLayout} height="100%" />
                 </div>
@@ -852,11 +906,17 @@ export function UsageChartsGrid({
               isLoading={loadingRumBreakdown}
               isFetching={fetchingRumBreakdown}
               error={errorRumBreakdown as AnalyticsCardError | null}
-              isEmpty={!rumBreakdown?.data || rumBreakdown.data.length === 0}
+              isEmpty={(!rumBreakdown?.data || rumBreakdown.data.length === 0) && !rumUnavailableCentered}
               className="min-h-[360px]"
               helpContent={<RumOperationsHelp />}
             >
+          {rumUnavailableCentered && rumReasonText ? (
+            <StatusNotice centered message={`RUM breakdown unavailable — ${rumReasonText}`} />
+          ) : (
           <div className="space-y-4 p-4">
+            {rumReasonText && (
+              <StatusNotice message={`Partial RUM breakdown — ${rumReasonText}`} />
+            )}
             {!rumBreakdown ? null : rumBreakdown.total_beacons === 0 ? (
               <div className="text-center py-8 text-muted-foreground">
                 <p className="text-sm mb-2">No RUM beacons collected yet</p>
@@ -902,6 +962,7 @@ export function UsageChartsGrid({
               </div>
             )}
           </div>
+          )}
             </AnalyticsCard>
           )}
         </div>

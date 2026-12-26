@@ -159,4 +159,115 @@ describe('UsageChartsGrid status and reason banners', () => {
     const computeReqCard = cardByTitle('Compute Requests')
     expect(computeReqCard.getByRole('status')).toHaveTextContent(/attached_scorer_discovery_unavailable/)
   })
+
+  it('prefers availability envelope over legacy fields across cards and surfaces RUM notices', () => {
+    render(
+      <UsageChartsGrid
+        {...baseProps}
+        ops={{
+          _is_cached: false,
+          source: 'local',
+          data: [],
+          total_class_a: 0,
+          total_class_b: 0,
+          granularity: 'hour',
+          note: '',
+          fos_fields_found: [],
+          complete: true,
+          availability: {
+            status: 'unavailable',
+            complete: false,
+            reason: 'fos_ledger_down',
+            provenance: [],
+          },
+        }}
+        bw={{
+          _is_cached: false,
+          data: [{ time: '2026-12-25T00:00:00.000Z', bandwidth_bytes: 100, requests: 1 }],
+          total_bytes: 100,
+          total_requests: 1,
+          total_log_bytes: 0,
+          granularity: 'hour',
+          complete: false,
+          reason: 'legacy_bw_reason',
+          availability: {
+            status: 'ok',
+            complete: true,
+            reason: null,
+            provenance: ['fastly:platform-metrics'],
+          },
+        }}
+        logActivity={{
+          _is_cached: false,
+          data: [],
+          total_rows: 0,
+          total_bytes: 0,
+          total_api_requests: null,
+          total_fastly_log_records: null,
+          granularity: 'hour',
+          complete: true,
+          availability: {
+            status: 'unavailable',
+            complete: false,
+            reason: 'activity_unavailable',
+            provenance: [],
+          },
+        }}
+        showCompute
+        compute={{
+          source: 'fastly',
+          requests: 10,
+          vcpu_ms: 50,
+          billed_ms: 200,
+          app_requests: 10,
+          worker_requests: 0,
+          app_vcpu_ms: 50,
+          worker_vcpu_ms: 0,
+          covered_from: '2026-12-25T00:00:00.000Z',
+          covered_to: '2026-12-25T01:00:00.000Z',
+          data: [
+            {
+              time: '2026-12-25T00:00:00.000Z',
+              app_requests: 10,
+              worker_requests: 0,
+              app_vcpu_ms: 50,
+              worker_vcpu_ms: 0,
+              billed_ms: 200,
+            },
+          ],
+          availability: {
+            status: 'partial',
+            complete: false,
+            reason: 'platform_metrics_partial',
+            provenance: ['fastly:platform-metrics'],
+          },
+        } as never}
+        isRumEnabled
+        rumBreakdown={{
+          _is_cached: false,
+          data: [],
+          total_beacons: 0,
+          total_estimated_class_a: 0,
+          total_estimated_cost_usd: 0,
+          class_a_rate_per_1k: 0.0025,
+          average_beacons_per_day: 0,
+          note: '',
+          availability: {
+            status: 'unavailable',
+            complete: false,
+            reason: 'rum_metadata_unavailable',
+            provenance: [],
+          },
+        }}
+      />,
+    )
+
+    expect(cardByTitle('FOS Operations').getByRole('status')).toHaveTextContent(/fos_ledger_down/)
+    expect(cardByTitle('CDN Bandwidth').queryByRole('status')).not.toBeInTheDocument()
+    expect(cardByTitle('Log Activity (Processed)').getByRole('status')).toHaveTextContent(/activity_unavailable/)
+    expect(cardByTitle('Compute Requests').getByRole('status')).toHaveTextContent(/platform_metrics_partial/)
+    expect(cardByTitle('Real User Monitoring (RUM) Operations').getByRole('status')).toHaveTextContent(
+      /rum_metadata_unavailable/,
+    )
+  })
 })

@@ -18,9 +18,53 @@ export type UsageCostTable = ReturnType<typeof buildSevenLineCostTable>;
 
 export type CloudStorageIntervalWire = ApiSchemas["StorageBillingInterval"];
 
+export interface UsageAvailability {
+  status: "ok" | "partial" | "unavailable";
+  complete: boolean;
+  reason: string | null;
+  provenance: string[];
+}
+
+const SAFE_REASON_CODE = /^[a-z0-9_:-]+$/i;
+const HTTP_STATUS_SUFFIX = /\((\d{3})\)$/;
+
+/** Extracts a non-sensitive machine reason code from an error without leaking raw messages. */
+export function extractSafeUsageReason(err: unknown, fallback: string): string {
+  if (err instanceof Error) {
+    const trimmed = err.message.trim();
+    if (trimmed && SAFE_REASON_CODE.test(trimmed)) return trimmed;
+    const statusMatch = HTTP_STATUS_SUFFIX.exec(trimmed);
+    if (statusMatch) return `http_${statusMatch[1]}`;
+  }
+  return fallback;
+}
+
+/** Builds a canonical UsageAvailability envelope preserving `status === "ok" <=> complete && reason === null`. */
+export function buildUsageAvailability(args: {
+  complete: boolean;
+  reason?: string | null;
+  provenance?: readonly string[];
+  unavailable?: boolean;
+}): UsageAvailability {
+  const normalizedReason =
+    typeof args.reason === "string" && args.reason.trim().length > 0
+      ? args.reason.trim()
+      : null;
+  const provenance = Array.from(args.provenance ?? []);
+  if (args.complete && normalizedReason === null) {
+    return { status: "ok", complete: true, reason: null, provenance };
+  }
+  return {
+    status: args.unavailable ? "unavailable" : "partial",
+    complete: false,
+    reason: normalizedReason,
+    provenance,
+  };
+}
+
 export type CloudCurrentStorageResponse = Omit<
   ApiSchemas["CurrentStorageResponse"],
-  "storage_intervals"
+  "storage_intervals" | "availability"
 > & {
   storage_intervals?: CloudStorageIntervalWire[];
   compute_requests?: number;
@@ -33,6 +77,7 @@ export type CloudCurrentStorageResponse = Omit<
   incurred?: UsageCostTable;
   reconciliation?: UsageSummary["storage"];
   seven_line_table?: UsageCostTable["lines"];
+  availability: UsageAvailability;
 };
 
 export type CloudUsageOperationsPoint = ApiSchemas["UsageOperationsPoint"] & {
@@ -41,20 +86,58 @@ export type CloudUsageOperationsPoint = ApiSchemas["UsageOperationsPoint"] & {
   kv_usd?: number;
 };
 
-export type CloudUsageOperationsResponse = Omit<ApiSchemas["UsageOperationsResponse"], "data"> & {
+export type CloudUsageOperationsResponse = Omit<
+  ApiSchemas["UsageOperationsResponse"],
+  "data" | "availability"
+> & {
   data: CloudUsageOperationsPoint[];
+  availability: UsageAvailability;
 };
 
-export type CloudUsageBandwidthResponse = ApiSchemas["UsageBandwidthResponse"] & {
+export type CloudUsageBandwidthResponse = Omit<
+  ApiSchemas["UsageBandwidthResponse"],
+  "availability"
+> & {
   reason?: string | null;
+  availability: UsageAvailability;
 };
 
-export type CloudUsageLogActivityResponse = ApiSchemas["UsageLogActivityResponse"] & {
+export type CloudUsageLogActivityResponse = Omit<
+  ApiSchemas["UsageLogActivityResponse"],
+  "availability"
+> & {
   reason?: string | null;
+  availability: UsageAvailability;
 };
+
+export type CloudRumBreakdownResponse<T extends Record<string, unknown> = ApiSchemas["UsageRumBreakdownResponse"]> =
+  Omit<T, "availability"> & {
+    availability: UsageAvailability;
+  };
+
+export function buildCloudRumBreakdownResponse<T extends Record<string, unknown>>(
+  payload: T,
+  opts?: {
+    complete?: boolean;
+    reason?: string | null;
+    provenance?: readonly string[];
+    unavailable?: boolean;
+  },
+): CloudRumBreakdownResponse<T> {
+  return {
+    ...payload,
+    availability: buildUsageAvailability({
+      complete: opts?.complete ?? true,
+      reason: opts?.reason ?? null,
+      provenance: opts?.provenance ?? ["cloud:rum_parquet"],
+      unavailable: opts?.unavailable ?? false,
+    }),
+  };
+}
 
 export type CloudPrefillResponse = Omit<ApiSchemas["PrefillResponse"], "cloud_measured"> & {
   cloud_measured?: MeasuredEstimate | null;
+  reason?: string | null;
 };
 
 export interface CloudStorageBillingInput {
@@ -187,6 +270,34 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         billing,
       });
 
+      const storageProvenance = sb?.summary.provenance ?? [];
+      const storageComplete = sb?.summary.complete ?? false;
+      const storageReasons: string[] = [];
+      if (sb && !storageComplete) {
+        if (storageProvenance.includes("cloud:inventory_incomplete")) {
+          storageReasons.push("inventory_incomplete");
+        }
+        if (storageProvenance.includes("cloud:ingest_files_incomplete")) {
+          storageReasons.push("ingest_files_incomplete");
+        }
+        if (storageProvenance.includes("cloud:fos_usage")) {
+          storageReasons.push("fos_usage_fallback");
+        }
+        if (storageReasons.length === 0) {
+          storageReasons.push("storage_billing_incomplete");
+        }
+      }
+      const storageAvailability = buildUsageAvailability({
+        complete: storageComplete,
+        reason: sb === null
+          ? "storage_billing_unavailable"
+          : storageReasons.length > 0
+            ? storageReasons.join(",")
+            : null,
+        provenance: storageProvenance,
+        unavailable: sb === null,
+      });
+
       return {
         _is_cached: false,
         live_bytes: liveBytes,
@@ -197,8 +308,8 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         quarantine_bytes: sb?.quarantineBytes ?? 0,
         total_billed_bytes: liveBytes + deletedBytes,
         total_billed_gb_hours: totalBilledGbHours,
-        storage_billing_complete: sb?.summary.complete ?? false,
-        storage_billing_provenance: sb?.summary.provenance ?? [],
+        storage_billing_complete: storageComplete,
+        storage_billing_provenance: storageProvenance,
         live_billed_gb_hours: sb?.summary.liveGbHours ?? 0,
         deleted_billed_gb_hours: sb?.summary.deletedGbHours ?? 0,
         minimum_billed_gb_hours: sb?.summary.minimumBilledGbHours ?? 0,
@@ -228,6 +339,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         incurred: costLines,
         reconciliation: summary.storage,
         seven_line_table: costLines.lines,
+        availability: storageAvailability,
       };
     },
     *storageIntervals(): IterableIterator<CloudStorageIntervalWire> {
@@ -241,11 +353,29 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         input.settings.enabled &&
         !derivedFos &&
         input.telemetryCoverage?.fos_usage === true;
+      const provenance = [
+        derivedFos ? "cron_runs" : "fos_usage",
+        ...(hasKvStats ? ["fastly:platform-metrics"] : []),
+      ];
+      const reason = complete
+        ? null
+        : !input.settings.enabled
+          ? "usage_logging_disabled"
+          : derivedFos
+            ? "derived_from_cron_runs"
+            : "fos_usage_incomplete";
+      const availability = buildUsageAvailability({
+        complete,
+        reason,
+        provenance,
+        unavailable: !input.settings.enabled,
+      });
       return {
         _is_cached: false,
         source: "local",
         complete,
-        provenance: [derivedFos ? "cron_runs" : "fos_usage"],
+        ...(reason ? { reason } : {}),
+        provenance,
         granularity: by,
         note: derivedFos
           ? "Estimated from cron runs because the Object Storage operation ledger is empty."
@@ -267,6 +397,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
               }
             : {}),
         })),
+        availability,
       };
     },
 
@@ -277,6 +408,12 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         requests: p.requests,
       })) : [];
       const reason = hasCdnStats ? null : (cdnStatsReason ?? "platform_metrics_unavailable");
+      const availability = buildUsageAvailability({
+        complete: hasCdnStats,
+        reason,
+        provenance: hasCdnStats ? ["fastly:platform-metrics"] : [],
+        unavailable: !hasCdnStats,
+      });
       return {
         _is_cached: false,
         total_bytes: data.reduce((sum, p) => sum + p.bandwidth_bytes, 0),
@@ -288,6 +425,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         covered_to: hasCdnStats ? Math.floor(toMs / 1000) : null,
         ...(reason ? { reason } : {}),
         data,
+        availability,
       };
     },
 
@@ -301,7 +439,15 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
       }));
       const totalRows = data.reduce((sum, p) => sum + p.row_count, 0);
       const totalBytes = data.reduce((sum, p) => sum + p.bytes, 0);
-      const reason = !hasCdnRequests && cdnStatsReason ? cdnStatsReason : null;
+      const reason = hasCdnRequests ? null : (cdnStatsReason ?? "platform_metrics_unavailable");
+      const availability = buildUsageAvailability({
+        complete: reason === null,
+        reason,
+        provenance: hasCdnRequests
+          ? ["cloud:log_activity", "fastly:platform-metrics"]
+          : ["cloud:log_activity"],
+        unavailable: false,
+      });
       return {
         _is_cached: false,
         data,
@@ -311,6 +457,7 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         total_fastly_log_records: null,
         ...(reason ? { reason } : {}),
         granularity: by,
+        availability,
       };
     },
 
@@ -333,14 +480,17 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
   };
 }
 
-export type CloudPrefillRatesResponse = ApiSchemas["PrefillRatesResponse"] & EstimateRates;
+export type CloudPrefillRatesResponse = ApiSchemas["PrefillRatesResponse"] & EstimateRates & {
+  reason?: string | null;
+};
 
 export function buildCloudPrefillRatesResponse(args: {
   settings: UsageInput["settings"];
   prefillEstimate?: MeasuredEstimate | null;
   dataDays?: number;
+  reason?: string | null;
 }): CloudPrefillRatesResponse {
-  const { settings, prefillEstimate = null, dataDays = 0 } = args;
+  const { settings, prefillEstimate = null, dataDays = 0, reason = null } = args;
   const inputs = prefillEstimate?.inputs;
   const zone = resolveBillingZone(settings.cdn_egress_rate_per_gb);
   return {
@@ -369,6 +519,7 @@ export function buildCloudPrefillRatesResponse(args: {
     log_retention_days: inputs?.retentionDays ?? 30,
     rum_retention_days: inputs?.rumRetentionDays ?? 30,
     snapshot_interval_minutes: 5,
+    ...(reason ? { reason } : {}),
   };
 }
 
@@ -377,8 +528,15 @@ export function buildCloudPrefillResponse(args: {
   settings?: UsageInput["settings"];
   dataDays?: number;
   estimatedBytesPerLine?: number | null;
+  reason?: string | null;
 }): CloudPrefillResponse {
-  const { prefillEstimate = null, settings = DEFAULT_SETTINGS, dataDays = 0, estimatedBytesPerLine = null } = args;
+  const {
+    prefillEstimate = null,
+    settings = DEFAULT_SETTINGS,
+    dataDays = 0,
+    estimatedBytesPerLine = null,
+    reason = null,
+  } = args;
   const rates = prefillEstimate?.rates ?? settings;
   const inputs = prefillEstimate?.inputs;
   const measured = prefillEstimate?.measuredInputs;
@@ -412,6 +570,7 @@ export function buildCloudPrefillResponse(args: {
       ? Number(((edge / requests) * 100).toFixed(2))
       : null,
     rum_beacons_per_day: inputs ? Math.round(inputs.rumPageviewsPerDay) : null,
+    ...(reason ? { reason } : {}),
     ...(prefillEstimate ? { ...prefillEstimate, cloud_measured: prefillEstimate } : { rates }),
   };
 }

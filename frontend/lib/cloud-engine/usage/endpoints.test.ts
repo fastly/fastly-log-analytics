@@ -4,7 +4,14 @@ import { fixtureUsageInput, FIXTURE_NOW } from "./fixtures";
 import { summarizeUsage } from "./summary";
 import { calculateStorageBilling } from "./storageBilling";
 import { storageImpactBreakdown } from "./storageImpact";
-import { buildCloudPrefillResponse, buildCloudUsageEndpoints } from "./endpoints";
+import {
+  buildCloudPrefillRatesResponse,
+  buildCloudPrefillResponse,
+  buildCloudRumBreakdownResponse,
+  buildCloudUsageEndpoints,
+  buildUsageAvailability,
+  extractSafeUsageReason,
+} from "./endpoints";
 
 const DAY = 86_400_000;
 
@@ -32,8 +39,15 @@ describe("buildCloudUsageEndpoints", () => {
       total_class_a: enabled ? 2 : 0,
       total_class_b: enabled ? 4 : 0,
       complete: false,
+      reason: enabled ? "derived_from_cron_runs" : "usage_logging_disabled",
       provenance: enabled ? ["cron_runs"] : ["fos_usage"],
       fos_fields_found: [],
+      availability: {
+        status: enabled ? "partial" : "unavailable",
+        complete: false,
+        reason: enabled ? "derived_from_cron_runs" : "usage_logging_disabled",
+        provenance: enabled ? ["cron_runs"] : ["fos_usage"],
+      },
     });
   });
 
@@ -400,6 +414,177 @@ describe("buildCloudUsageEndpoints", () => {
     expect(endpoints.logActivity()).toMatchObject({
       total_api_requests: null,
       reason: "platform_metrics_empty",
+      availability: {
+        status: "partial",
+        complete: false,
+        reason: "platform_metrics_empty",
+        provenance: ["cloud:log_activity"],
+      },
     });
+  });
+
+  it("emits availability matching status === 'ok' <=> complete && reason === null across endpoints", () => {
+    expect(buildUsageAvailability({ complete: true, reason: null, provenance: ["a"] })).toEqual({
+      status: "ok",
+      complete: true,
+      reason: null,
+      provenance: ["a"],
+    });
+    expect(buildUsageAvailability({ complete: true, reason: "partial_note", provenance: ["a"] })).toEqual({
+      status: "partial",
+      complete: false,
+      reason: "partial_note",
+      provenance: ["a"],
+    });
+    expect(buildUsageAvailability({ complete: false, reason: "boom", provenance: [], unavailable: true })).toEqual({
+      status: "unavailable",
+      complete: false,
+      reason: "boom",
+      provenance: [],
+    });
+
+    const summary = summarizeUsage(fixtureUsageInput);
+    const kvHour = Date.UTC(2026, 9, 29, 0);
+    const fullEndpoints = buildCloudUsageEndpoints({
+      fromMs,
+      toMs,
+      by: "day",
+      input: { ...fixtureUsageInput, telemetryCoverage: { fos_usage: true } },
+      summary,
+      storageBilling: {
+        intervals: [],
+        summary: calculateStorageBilling([], fromMs, toMs),
+        observedAt: toMs,
+        deletedBytes: 0,
+        deletedBytesComplete: true,
+        deletedBytesProvenance: "ingest_files_exact",
+        impact: storageImpactBreakdown({ live: [], ingestDeleted: [], fosRows: [], window: { from: fromMs, to: toMs } }),
+      },
+      cdnBandwidthByHour: [{ t: kvHour, bytes: 100 }],
+      cdnRequestsByHour: [{ t: kvHour, requests: 2 }],
+      billing: {
+        requests: 0,
+        executionTimeMs: 0,
+        billedTimeMs: 0,
+        coveredFrom: null,
+        coveredTo: null,
+        computeBandwidthBytes: 0,
+        cdnRequests: 2,
+        kvClassA: 1,
+        kvClassB: 2,
+        kvByHour: [{ t: kvHour, classA: 1, classB: 2 }],
+        secrets: 0,
+      },
+    });
+
+    expect(fullEndpoints.currentStorage().availability).toMatchObject({ status: "ok", complete: true, reason: null });
+    expect(fullEndpoints.operations().availability).toEqual({
+      status: "ok",
+      complete: true,
+      reason: null,
+      provenance: ["fos_usage", "fastly:platform-metrics"],
+    });
+    expect(fullEndpoints.bandwidth().availability).toEqual({
+      status: "ok",
+      complete: true,
+      reason: null,
+      provenance: ["fastly:platform-metrics"],
+    });
+    expect(fullEndpoints.logActivity().availability).toEqual({
+      status: "ok",
+      complete: true,
+      reason: null,
+      provenance: ["cloud:log_activity", "fastly:platform-metrics"],
+    });
+
+    const missingEndpoints = buildCloudUsageEndpoints({
+      fromMs,
+      toMs,
+      by: "day",
+      input: { ...fixtureUsageInput, telemetryCoverage: { fos_usage: false } },
+      summary,
+      storageBilling: null,
+    });
+    expect(missingEndpoints.currentStorage().availability).toEqual({
+      status: "unavailable",
+      complete: false,
+      reason: "storage_billing_unavailable",
+      provenance: [],
+    });
+    expect(missingEndpoints.operations().availability).toEqual({
+      status: "partial",
+      complete: false,
+      reason: "fos_usage_incomplete",
+      provenance: ["fos_usage"],
+    });
+    expect(missingEndpoints.bandwidth().availability).toEqual({
+      status: "unavailable",
+      complete: false,
+      reason: "platform_metrics_unavailable",
+      provenance: [],
+    });
+    expect(missingEndpoints.logActivity().availability).toEqual({
+      status: "partial",
+      complete: false,
+      reason: "platform_metrics_unavailable",
+      provenance: ["cloud:log_activity"],
+    });
+
+    const incompleteStorageSummary = {
+      ...calculateStorageBilling([], fromMs, toMs),
+      complete: false,
+      provenance: ["cloud:inventory_incomplete", "cloud:fos_usage"],
+    };
+    const partialStorage = buildCloudUsageEndpoints({
+      fromMs,
+      toMs,
+      by: "day",
+      input: fixtureUsageInput,
+      summary,
+      storageBilling: {
+        intervals: [],
+        summary: incompleteStorageSummary,
+        observedAt: toMs,
+        deletedBytes: 0,
+        deletedBytesComplete: false,
+        deletedBytesProvenance: "fos_usage_incomplete",
+        impact: storageImpactBreakdown({ live: [], ingestDeleted: [], fosRows: [], window: { from: fromMs, to: toMs } }),
+      },
+    }).currentStorage();
+    expect(partialStorage.availability).toEqual({
+      status: "partial",
+      complete: false,
+      reason: "inventory_incomplete,fos_usage_fallback",
+      provenance: ["cloud:inventory_incomplete", "cloud:fos_usage"],
+    });
+
+    expect(buildCloudRumBreakdownResponse({ data: [], total_beacons: 0 }).availability).toEqual({
+      status: "ok",
+      complete: true,
+      reason: null,
+      provenance: ["cloud:rum_parquet"],
+    });
+    expect(
+      buildCloudRumBreakdownResponse(
+        { data: [], total_beacons: 0 },
+        { complete: false, reason: "rum_metadata_unavailable", provenance: [], unavailable: true },
+      ).availability,
+    ).toEqual({
+      status: "unavailable",
+      complete: false,
+      reason: "rum_metadata_unavailable",
+      provenance: [],
+    });
+  });
+
+  it("extracts safe usage reasons and preserves them on prefill responses", () => {
+    expect(extractSafeUsageReason(new Error("settings_unavailable"), "fallback")).toBe("settings_unavailable");
+    expect(extractSafeUsageReason(new Error("Request failed (502)"), "fallback")).toBe("http_502");
+    expect(extractSafeUsageReason(new Error("bad token=secret-value"), "fallback")).toBe("fallback");
+
+    expect(buildCloudPrefillRatesResponse({ settings: fixtureUsageInput.settings, reason: "http_503" }).reason).toBe("http_503");
+    expect(buildCloudPrefillRatesResponse({ settings: fixtureUsageInput.settings })).not.toHaveProperty("reason");
+    expect(buildCloudPrefillResponse({ reason: "prefill_unavailable" }).reason).toBe("prefill_unavailable");
+    expect(buildCloudPrefillResponse({})).not.toHaveProperty("reason");
   });
 });
