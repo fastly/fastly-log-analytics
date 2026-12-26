@@ -117,7 +117,10 @@ _HELPER_COLUMNS = (
 _DETAIL_LIMIT = 500
 _MAX_PACKED_JA4 = 256
 _MAX_ENRICH_TIME_WINDOWS = 16
-_IPV6_TRUE_VALUES_SQL = "('true', '1', 't', 'yes')"
+_IPV6_TRUE_VALUES = ("true", "1", "t", "yes")
+_IPV6_FALSE_VALUES = ("false", "0", "f", "no")
+_IPV6_TRUE_VALUES_SQL = f"({', '.join(repr(v) for v in _IPV6_TRUE_VALUES)})"
+_IPV6_OBSERVED_VALUES_SQL = f"({', '.join(repr(v) for v in (*_IPV6_TRUE_VALUES, *_IPV6_FALSE_VALUES))})"
 # Constant-folded via toIPv6 so byte order matches reinterpretAsUInt128 on any host endianness.
 _V4_MAPPED_MASK_SQL = "reinterpretAsUInt128(reinterpretAsFixedString(toIPv6('ffff:ffff:ffff:ffff:ffff:ffff::')))"
 _V4_MAPPED_PREFIX_SQL = "reinterpretAsUInt128(reinterpretAsFixedString(toIPv6('::ffff:0.0.0.0')))"
@@ -218,18 +221,19 @@ def _build_ja4_dict_rollup_sql(
         )
     sql = (
         "/* sessions:ja4_dict */ "
-        "SELECT ja4, has_ipv6 FROM ("
+        "SELECT ja4, has_ipv6, ipv6_observed FROM ("
         "SELECT "
         "if(dimension = 'ja4', value, '') AS ja4, "
-        f"toUInt8(dimension = 'is_ipv6' AND lower(value) IN {_IPV6_TRUE_VALUES_SQL}) AS has_ipv6 "
+        f"toUInt8(dimension = 'is_ipv6' AND lower(value) IN {_IPV6_TRUE_VALUES_SQL}) AS has_ipv6, "
+        f"toUInt8(dimension = 'is_ipv6' AND lower(value) IN {_IPV6_OBSERVED_VALUES_SQL}) AS ipv6_observed "
         f"FROM ({source_sql}) "
-        f"WHERE dimension = 'ja4' OR lower(value) IN {_IPV6_TRUE_VALUES_SQL} "
+        f"WHERE dimension = 'ja4' OR (dimension = 'is_ipv6' AND lower(value) IN {_IPV6_OBSERVED_VALUES_SQL}) "
         "GROUP BY dimension, value "
         "HAVING sum(request_count) > 0"
         ") "
-        "GROUP BY has_ipv6, ja4 "
-        "ORDER BY has_ipv6 DESC, ja4 ASC "
-        f"LIMIT {_MAX_PACKED_JA4 + 1} BY has_ipv6"
+        "GROUP BY has_ipv6, ipv6_observed, ja4 "
+        "ORDER BY has_ipv6 DESC, ipv6_observed DESC, ja4 ASC "
+        f"LIMIT {_MAX_PACKED_JA4 + 1} BY has_ipv6, ipv6_observed"
     )
     return sql, query_params
 
@@ -1407,12 +1411,19 @@ def sessions_endpoint(
                                 service.client, service.service_id, rollup_start, rollup_end
                             )
                             ja4_rows = service.client.execute(ja4_dict_sql, ja4_dict_params)
+                            seen_ipv6_true = False
+                            seen_ipv6_observed = False
                             ja4_set = {""}
                             for r in ja4_rows:
                                 if int(r.get("has_ipv6") or 0):
-                                    has_ipv6 = True
+                                    seen_ipv6_true = True
+                                    seen_ipv6_observed = True
+                                elif int(r.get("ipv6_observed") or 0):
+                                    seen_ipv6_observed = True
                                 else:
                                     ja4_set.add(str(r.get("ja4") or ""))
+                            # Default to IPv6 packing when is_ipv6 was never observed so IPv6 rows avoid a fallback scan.
+                            has_ipv6 = seen_ipv6_true or not seen_ipv6_observed
                             ja4_values = sorted(ja4_set)
                             if ja4_rows:
                                 _ja4_dict_cache.set(ja4_cache_key, (tuple(ja4_values), has_ipv6, False))
