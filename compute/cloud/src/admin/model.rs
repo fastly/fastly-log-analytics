@@ -14,7 +14,7 @@ pub const REGIONS: &[&str] = &[
     "au-east-1",
 ];
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     pub generation: String,
     pub value: Value,

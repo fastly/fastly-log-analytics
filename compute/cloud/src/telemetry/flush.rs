@@ -2588,8 +2588,7 @@ pub fn log_flush_reserving(
                             &to_value(&claimed_cursor),
                         )?;
                     } else if attempt == 0
-                        && runtime.admin_remaining_calls().saturating_sub(reserve)
-                            >= FIXED_CALLS + 1
+                        && runtime.admin_remaining_calls().saturating_sub(reserve) > FIXED_CALLS
                         && crate::shell::kv_ops_remaining(runtime) >= 8
                         && runtime.vcpu_ms().saturating_sub(flush_vcpu_start) < FLUSH_VCPU_SOFT_MS
                     {

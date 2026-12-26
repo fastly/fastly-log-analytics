@@ -3120,6 +3120,9 @@ fn run_flush_stage(
             flush.rows = report.rows;
             flush.files = report.files;
             flush.bytes = report.bytes_written;
+            if let Some(reason) = report.busy_reason {
+                flush.details.get_or_insert_with(|| json!({}))["busy_reason"] = reason.into();
+            }
             next_due_at = report.next_due_at;
             deferred = matches!(report.status, FlushStatus::Deferred);
             (flush.outcome, flush.more_pending) = match report.status {
@@ -5729,6 +5732,131 @@ mod stage_row_tests {
         assert_eq!(row["kv_ops"], 8);
         assert_eq!(row["kv_class_a"], 3);
         assert_eq!(row["kv_class_b"], 5);
+    }
+
+    struct FlushStageRt {
+        cursor: Result<Option<Record>, String>,
+        remaining_calls: u32,
+    }
+    impl crate::setup::SetupStores for FlushStageRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+    impl Runtime for FlushStageRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            1_700_000_000
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            unreachable!()
+        }
+        fn versions(&self) -> Result<Value, String> {
+            unreachable!()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            assert_eq!(key, "logs:cursor:svc");
+            self.cursor.clone()
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining_calls
+        }
+    }
+
+    #[test]
+    fn run_flush_stage_records_busy_reason_for_busy_and_deferred() {
+        let svc: Service = serde_json::from_value(json!({
+            "service_id": "svc", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 4, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 120, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "b", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "t",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null
+        }))
+        .unwrap();
+        let settings = telemetry::OperationalLogSettings::default();
+
+        let busy_rt = FlushStageRt {
+            cursor: Ok(Some(Record {
+                generation: "1".into(),
+                value: json!({
+                    "active_txn": {"txn_id": "other"},
+                    "lease_expires_at": 1_700_000_060,
+                }),
+            })),
+            remaining_calls: 10,
+        };
+        let (busy, _, busy_deferred) = run_flush_stage(
+            &busy_rt,
+            &svc,
+            "ak",
+            "sk",
+            &settings,
+            std::time::Instant::now(),
+            0,
+        );
+        assert_eq!(busy.outcome, "busy");
+        assert!(!busy_deferred);
+        assert_eq!(busy.details.as_ref().unwrap()["busy_reason"], "lease_held");
+
+        let stale_rt = FlushStageRt {
+            cursor: Err("admin_state_confirmation_stale".into()),
+            remaining_calls: 10,
+        };
+        let (stale, _, stale_deferred) = run_flush_stage(
+            &stale_rt,
+            &svc,
+            "ak",
+            "sk",
+            &settings,
+            std::time::Instant::now(),
+            0,
+        );
+        assert_eq!(stale.outcome, "partial");
+        assert!(stale_deferred);
+        assert_eq!(
+            stale.details.as_ref().unwrap()["busy_reason"],
+            "stale_confirmation"
+        );
+
+        let low_budget_rt = FlushStageRt {
+            cursor: Ok(None),
+            remaining_calls: 3,
+        };
+        let (low, _, low_deferred) = run_flush_stage(
+            &low_budget_rt,
+            &svc,
+            "ak",
+            "sk",
+            &settings,
+            std::time::Instant::now(),
+            0,
+        );
+        assert_eq!(low.outcome, "partial");
+        assert!(low_deferred);
+        assert!(low.details.is_none());
     }
 }
 

@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::Duration,
 };
 
@@ -903,6 +903,10 @@ struct LiveSourceCursor {
     /// Each is what follows `outbox_stem`: the cursor travels in a URL, which Fastly caps at 8 KiB.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending: Vec<String>,
+    /// Last suffix placed in `pending` when a `LIST_PAGE` scan yielded more than
+    /// `LIVE_LIST_PAGE` matching keys, paired with `list` pointing before that scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<String>,
     key: Option<String>,
     offset: usize,
     hash: Option<String>,
@@ -920,6 +924,8 @@ struct LiveMultiSourceCursor {
     done: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after: Option<String>,
     key: Option<String>,
     offset: usize,
     hash: Option<String>,
@@ -929,6 +935,7 @@ struct LiveSourceState {
     list: Option<String>,
     done: bool,
     pending: Vec<String>,
+    after: Option<String>,
     key: Option<String>,
     offset: usize,
     hash: Option<String>,
@@ -940,6 +947,7 @@ impl LiveSourceState {
             list: None,
             done: false,
             pending: Vec::new(),
+            after: None,
             key: None,
             offset: 0,
             hash: None,
@@ -950,6 +958,11 @@ impl LiveSourceState {
         self.key
             .as_ref()
             .is_none_or(|key| outbox_bucket(key, sid).is_some())
+            && self
+                .after
+                .as_ref()
+                .is_none_or(|rest| outbox_bucket(&format!("{stem}{rest}"), sid).is_some())
+            && !(self.done && self.after.is_some())
             && self.pending.len() <= LIVE_LIST_PAGE as usize
             && self
                 .pending
@@ -980,8 +993,9 @@ pub fn parse_outbox_kinds(raw: &str) -> Result<Vec<LogKind>, &'static str> {
     Ok(parsed.into_iter().collect())
 }
 
-/// Outbox keys fetched per list call while paging live sources. Listing one key per call spent
-/// half of a page's KV budget on listing; the keys ride in the cursor until they are read.
+/// Maximum matching outbox suffixes kept in the URL cursor (`pending`).
+/// Listings scan up to `LIST_PAGE` (1000) keys per call so pre-`since` keys are skipped without
+/// spending extra KV list calls or growing the cursor past Fastly's 8 KiB URL limit.
 const LIVE_LIST_PAGE: u32 = 50;
 /// Outbox keys fetched per parallel `admin_get_many` round inside `read_live_sources`.
 const LIVE_GET_BATCH: u32 = 8;
@@ -1102,17 +1116,39 @@ fn read_live_sources_inner(
     let mut max_bucket_bytes = OUTBOX_VALUE_CAP;
     let mut scanned_rows = 0;
     let mut calls = 0;
+    struct ListWindow {
+        before: Option<String>,
+        after: Option<String>,
+    }
+    let mut local_overflow: VecDeque<String> = VecDeque::new();
+    let mut current_list: Option<ListWindow> = None;
+    let mut finished = false;
     loop {
-        while state.key.is_none() && !state.pending.is_empty() {
-            let candidate = format!("{stem}{}", state.pending.remove(0));
+        while state.key.is_none() {
+            let next_rest = if !state.pending.is_empty() {
+                state.pending.remove(0)
+            } else if let Some(rest) = local_overflow.pop_front() {
+                rest
+            } else {
+                break;
+            };
+            let candidate = format!("{stem}{next_rest}");
             if outbox_bucket(&candidate, sid)
                 .is_some_and(|bucket| outbox_bucket_may_match_since(bucket, since))
             {
                 state.key = Some(candidate);
             }
         }
+        if state.pending.is_empty() && local_overflow.is_empty() {
+            if let Some(window) = current_list.take() {
+                state.list = window.after;
+                state.done = state.list.is_none();
+                state.after = None;
+            }
+        }
         if state.key.is_none() && state.done {
-            return Ok(true);
+            finished = true;
+            break;
         }
         if emitted_rows >= limit
             || scanned_rows >= MAX_PAGE
@@ -1123,28 +1159,51 @@ fn read_live_sources_inner(
             if calls == 0 && scanned_rows == 0 {
                 return Err("live_source_budget_exhausted".into());
             }
-            return Ok(false);
+            break;
         }
         if state.key.is_none() {
             // Keep the backend's opaque cursor, not an assumed lexical start-after key.
-            let page = runtime.kv_list(&stem, state.list.as_deref(), LIVE_LIST_PAGE)?;
+            let page_before = state.list.clone();
+            let page = runtime.kv_list(&stem, state.list.as_deref(), LIST_PAGE)?;
             calls += 1;
-            if page.keys.len() > LIVE_LIST_PAGE as usize
+            if page.keys.len() > LIST_PAGE as usize
                 || (page.next_cursor.is_some() && page.next_cursor == state.list)
             {
                 return Err("live_source_list_did_not_advance".into());
             }
-            state.list = page.next_cursor;
-            state.done = state.list.is_none();
-            state.pending = page
+            let page_after = page.next_cursor;
+            let matched: Vec<String> = page
                 .keys
                 .iter()
                 .filter(|key| {
                     outbox_bucket(key, sid)
                         .is_some_and(|bucket| outbox_bucket_may_match_since(bucket, since))
                 })
-                .filter_map(|key| key.strip_prefix(&stem).map(str::to_owned))
+                .filter_map(|key| key.strip_prefix(&stem))
+                .filter(|rest| state.after.as_deref().is_none_or(|after| *rest > after))
+                .map(str::to_owned)
                 .collect();
+            if matched.is_empty() {
+                state.list = page_after;
+                state.done = state.list.is_none();
+                if state.done {
+                    state.after = None;
+                }
+            } else if matched.len() <= LIVE_LIST_PAGE as usize {
+                state.pending = matched;
+                state.list = page_after;
+                state.done = state.list.is_none();
+                state.after = None;
+                current_list = None;
+            } else {
+                let mut iter = matched.into_iter();
+                state.pending = iter.by_ref().take(LIVE_LIST_PAGE as usize).collect();
+                local_overflow.extend(iter);
+                current_list = Some(ListWindow {
+                    before: page_before,
+                    after: page_after,
+                });
+            }
             continue;
         }
         let calls_left = (crate::shell::KV_OP_BUDGET - LIVE_CALL_RESERVE).saturating_sub(calls);
@@ -1158,8 +1217,14 @@ fn read_live_sources_inner(
         let first_key = state.key.take().ok_or_else(invalid)?;
         let mut batch: Vec<(String, Option<String>)> = Vec::with_capacity(batch_limit);
         batch.push((first_key, None));
-        while batch.len() < batch_limit && !state.pending.is_empty() {
-            let rest = state.pending.remove(0);
+        while batch.len() < batch_limit {
+            let rest = if !state.pending.is_empty() {
+                state.pending.remove(0)
+            } else if let Some(rest) = local_overflow.pop_front() {
+                rest
+            } else {
+                break;
+            };
             let candidate = format!("{stem}{rest}");
             if outbox_bucket(&candidate, sid)
                 .is_some_and(|bucket| outbox_bucket_may_match_since(bucket, since))
@@ -1249,6 +1314,27 @@ fn read_live_sources_inner(
             }
         }
     }
+    if !finished {
+        if let Some(window) = current_list.take() {
+            while state.pending.len() < LIVE_LIST_PAGE as usize {
+                let Some(next) = local_overflow.pop_front() else {
+                    break;
+                };
+                state.pending.push(next);
+            }
+            if local_overflow.is_empty() {
+                state.list = window.after;
+                state.done = state.list.is_none();
+                state.after = None;
+            } else {
+                // Keep the opaque cursor before this scan and skip already-queued suffixes.
+                state.list = window.before;
+                state.done = false;
+                state.after = state.pending.last().cloned();
+            }
+        }
+    }
+    Ok(finished)
 }
 
 fn slim_cron_run_row(row: &mut Value) {
@@ -1266,7 +1352,7 @@ fn slim_cron_run_row(row: &mut Value) {
         return;
     };
     let mut trimmed = Map::new();
-    for key in ["worker_vcpu_ms", "passes"] {
+    for key in ["worker_vcpu_ms", "passes", "busy_reason"] {
         if let Some(value) = details.remove(key) {
             trimmed.insert(key.to_owned(), value);
         }
@@ -1309,6 +1395,7 @@ fn read_live_sources(
             list: parsed.list,
             done: parsed.done,
             pending: parsed.pending,
+            after: parsed.after,
             key: parsed.key,
             offset: parsed.offset,
             hash: parsed.hash,
@@ -1348,6 +1435,7 @@ fn read_live_sources(
         list: state.list,
         done: state.done,
         pending: state.pending,
+        after: state.after,
         key: state.key,
         offset: state.offset,
         hash: state.hash,
@@ -1406,6 +1494,7 @@ fn read_live_sources_multi(
             list: parsed.list,
             done: parsed.done,
             pending: parsed.pending,
+            after: parsed.after,
             key: parsed.key,
             offset: parsed.offset,
             hash: parsed.hash,
@@ -1463,6 +1552,7 @@ fn read_live_sources_multi(
         list: state.list,
         done: state.done,
         pending: state.pending,
+        after: state.after,
         key: state.key,
         offset: state.offset,
         hash: state.hash,
@@ -2550,6 +2640,7 @@ mod live_source_tests {
                 expired.strip_prefix(&stem).unwrap().into(),
                 current.strip_prefix(&stem).unwrap().into(),
             ],
+            after: None,
             key: None,
             offset: 0,
             hash: None,
@@ -3146,6 +3237,7 @@ mod live_source_tests {
         let ingest_details = json!({
             "worker_vcpu_ms": 42,
             "passes": 3,
+            "busy_reason": "lease_held",
             "datasets": {"request": {"bytes": 99}},
             "worker_executions_metrics": [{"shard": "0", "vcpu_ms": 42}],
             "execution_metrics": {"calls": 10},
@@ -3256,7 +3348,7 @@ mod live_source_tests {
             assert_eq!(
                 serde_json::from_str::<Value>(by_id["ingest"]["details_json"].as_str().unwrap())
                     .unwrap(),
-                json!({"worker_vcpu_ms": 42, "passes": 3})
+                json!({"worker_vcpu_ms": 42, "passes": 3, "busy_reason": "lease_held"})
             );
             assert_eq!(
                 serde_json::from_str::<Value>(by_id["reconcile"]["details_json"].as_str().unwrap())
@@ -3314,6 +3406,265 @@ mod live_source_tests {
             )
             .unwrap(),
             other_details
+        );
+    }
+
+    #[test]
+    fn read_live_sources_skips_pre_since_page_and_caps_pending_cursor() {
+        #[derive(Default)]
+        struct ListCaptureRt {
+            inner: LiveRt,
+            list_limits: RefCell<Vec<u32>>,
+        }
+        impl SetupStores for ListCaptureRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for ListCaptureRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, b: bool) -> Result<Value, String> {
+                self.inner.checks(b)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn kv_ops(&self) -> u32 {
+                self.inner.kv_ops() + self.list_limits.borrow().len() as u32
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn kv_list(
+                &self,
+                prefix: &str,
+                cursor: Option<&str>,
+                limit: u32,
+            ) -> Result<KvPage, String> {
+                self.list_limits.borrow_mut().push(limit);
+                self.inner.kv_list(prefix, cursor, limit)
+            }
+        }
+
+        let rt = ListCaptureRt::default();
+        let since_ms = 1_700_100_000_000i64;
+        for i in 0..120u64 {
+            let key = outbox_key("svc1", 1_700_000_000 + i * 300, None);
+            rt.inner
+                .put_ndjson(&key, &line(&format!("old-{i}"), since_ms));
+        }
+        let matching = 60u64;
+        for i in 0..matching {
+            let key = outbox_key("svc1", 1_700_100_000 + i * 300, None);
+            rt.inner
+                .put_ndjson(&key, &line(&format!("new-{i}"), since_ms + i as i64));
+        }
+
+        let first = read_live(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(1),
+            Some(LIVE_SOURCE_CURSOR),
+        )
+        .unwrap();
+        assert_eq!(*rt.list_limits.borrow(), vec![LIST_PAGE]);
+        assert_eq!(first.rows[0]["event_id"], "new-0");
+        let next = first.next_cursor.clone().unwrap();
+        let decoded: LiveSourceCursor = serde_json::from_slice(
+            &crate::auth::decode(next.strip_prefix("source-v1:").unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decoded.pending.len(), LIVE_LIST_PAGE as usize);
+        assert!(decoded.after.is_some());
+        assert!(decoded.pending.iter().all(|rest| outbox_bucket(
+            &format!("{}{rest}", outbox_stem("svc1")),
+            "svc1"
+        )
+        .is_some_and(|bucket| bucket >= 1_700_100_000)));
+
+        let mut seen = BTreeSet::from(["new-0".to_owned()]);
+        let mut cursor = Some(next);
+        while let Some(current) = cursor {
+            let page = read_live(
+                &rt,
+                "svc1",
+                LogKind::CronRuns,
+                Some(since_ms),
+                Some(1),
+                Some(&current),
+            )
+            .unwrap();
+            for row in page.rows {
+                assert!(seen.insert(row["event_id"].as_str().unwrap().to_owned()));
+            }
+            cursor = page.next_cursor;
+        }
+        let expected: BTreeSet<String> = (0..matching).map(|i| format!("new-{i}")).collect();
+        assert_eq!(seen, expected);
+        assert_eq!(*rt.list_limits.borrow(), vec![LIST_PAGE, LIST_PAGE]);
+        assert!(rt
+            .inner
+            .gets
+            .borrow()
+            .iter()
+            .all(|key| outbox_bucket(key, "svc1").unwrap() >= 1_700_100_000));
+    }
+
+    #[test]
+    fn read_live_sources_loops_past_all_skipped_pages_and_respects_kv_budget() {
+        struct PagedSkipRt {
+            pages: Vec<(Vec<String>, Option<String>)>,
+            lists: std::cell::Cell<usize>,
+            match_key: String,
+            match_body: String,
+        }
+        impl SetupStores for PagedSkipRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for PagedSkipRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_700_100_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn kv_ops(&self) -> u32 {
+                self.lists.get() as u32
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                Ok((key == self.match_key).then(|| Record {
+                    generation: "1".into(),
+                    value: json!({ "ndjson": self.match_body }),
+                }))
+            }
+            fn kv_list(&self, _: &str, cursor: Option<&str>, limit: u32) -> Result<KvPage, String> {
+                assert_eq!(limit, LIST_PAGE);
+                let idx = cursor.map_or(0, |c| c.parse::<usize>().unwrap());
+                self.lists.set(self.lists.get() + 1);
+                let (keys, next_cursor) = self.pages[idx].clone();
+                Ok(KvPage { keys, next_cursor })
+            }
+        }
+
+        let since_ms = 1_700_200_000_000i64;
+        let skip_page = |base: u64| -> Vec<String> {
+            (0..60u64)
+                .map(|i| outbox_key("svc1", base + i * 300, None))
+                .collect()
+        };
+        let match_key = outbox_key("svc1", 1_700_200_000, None);
+        let rt = PagedSkipRt {
+            pages: vec![
+                (skip_page(1_700_000_000), Some("1".into())),
+                (skip_page(1_700_020_000), Some("2".into())),
+                (vec![match_key.clone()], None),
+            ],
+            lists: std::cell::Cell::new(0),
+            match_key,
+            match_body: line("found", since_ms),
+        };
+        let page = read_live(
+            &rt,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(10),
+            Some(LIVE_SOURCE_CURSOR),
+        )
+        .unwrap();
+        assert_eq!(rt.lists.get(), 3);
+        assert!(page.next_cursor.is_none());
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0]["event_id"], "found");
+
+        let max_lists = (crate::shell::KV_OP_BUDGET - LIVE_CALL_RESERVE) as usize;
+        let many_pages: Vec<(Vec<String>, Option<String>)> = (0..(max_lists + 5))
+            .map(|i| (skip_page(1_700_000_000), Some((i + 1).to_string())))
+            .collect();
+        let rt_budget = PagedSkipRt {
+            pages: many_pages,
+            lists: std::cell::Cell::new(0),
+            match_key: outbox_key("svc1", 1_700_200_000, None),
+            match_body: String::new(),
+        };
+        let bounded = read_live(
+            &rt_budget,
+            "svc1",
+            LogKind::CronRuns,
+            Some(since_ms),
+            Some(10),
+            Some(LIVE_SOURCE_CURSOR),
+        )
+        .unwrap();
+        assert_eq!(rt_budget.lists.get(), max_lists);
+        assert!(bounded.rows.is_empty());
+        let decoded: LiveSourceCursor = serde_json::from_slice(
+            &crate::auth::decode(
+                bounded
+                    .next_cursor
+                    .as_deref()
+                    .unwrap()
+                    .strip_prefix("source-v1:")
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(decoded.pending.is_empty());
+        assert_eq!(
+            decoded.list.as_deref(),
+            Some(max_lists.to_string().as_str())
         );
     }
 }
