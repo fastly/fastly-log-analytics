@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib
 import threading
 from datetime import UTC, datetime
 from unittest.mock import MagicMock
@@ -22,21 +21,14 @@ pytestmark = pytest.mark.no_postgres
 
 
 def test_batch_decoded_max_bytes_env_override_and_clamp(monkeypatch: pytest.MonkeyPatch) -> None:
-    try:
-        monkeypatch.setenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", "1024")
-        importlib.reload(deferred_archive)
-        assert deferred_archive.HIGH_SCALE_BATCH_DECODED_MAX_BYTES == 1024
+    monkeypatch.setenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", "1024")
+    assert deferred_archive._resolve_batch_decoded_max_bytes() == 1024
 
-        monkeypatch.setenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", str(MAX_DECOMPRESSED_OBJECT_BYTES + 1024))
-        importlib.reload(deferred_archive)
-        assert deferred_archive.HIGH_SCALE_BATCH_DECODED_MAX_BYTES == MAX_DECOMPRESSED_OBJECT_BYTES
+    monkeypatch.setenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", str(MAX_DECOMPRESSED_OBJECT_BYTES + 1024))
+    assert deferred_archive._resolve_batch_decoded_max_bytes() == MAX_DECOMPRESSED_OBJECT_BYTES
 
-        monkeypatch.setenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", "invalid")
-        importlib.reload(deferred_archive)
-        assert deferred_archive.HIGH_SCALE_BATCH_DECODED_MAX_BYTES == 64 * 1024 * 1024
-    finally:
-        monkeypatch.delenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", raising=False)
-        importlib.reload(deferred_archive)
+    monkeypatch.setenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", "invalid")
+    assert deferred_archive._resolve_batch_decoded_max_bytes() == 64 * 1024 * 1024
 
 
 def _make_pre_encoded(chunks: tuple[tuple[bytes, int], ...]) -> tuple[HighScaleBatch, PreEncodedRequestFacts]:
