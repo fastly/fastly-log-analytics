@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from backend.core.clickhouse.constants import VALUE_SUMMARY_TABLE, request_aggregates_read_table
 from backend.high_scale._common import visible_publication_fence_sql
-from backend.utils.date_utils import ensure_utc
+from backend.utils.date_utils import ensure_utc, parse_iso_utc
 
 if TYPE_CHECKING:
     from backend.core.request_telemetry import HighScaleSections
@@ -21,6 +22,53 @@ _HIST_BUCKETS = 672
 _HIST_OFFSET = 256
 _HIST_MAX_SLOT = 2047
 _LN_600K = math.log(600_000.0)
+_FLOAT_ROLLUP_KEYS = frozenset({"sum_hit_elapsed", "sum_miss_elapsed"})
+
+
+def split_minute_window(
+    start_dt: datetime, end_dt: datetime
+) -> tuple[datetime, datetime, tuple[tuple[datetime, datetime], ...]]:
+    """Split ``[start_dt, end_dt)`` into whole interior UTC minutes and sub-minute boundary slices."""
+    start_utc = ensure_utc(start_dt)
+    end_utc = ensure_utc(end_dt)
+    floor_start = start_utc.replace(second=0, microsecond=0)
+    int_start = floor_start if floor_start == start_utc else floor_start + timedelta(minutes=1)
+    int_end = end_utc.replace(second=0, microsecond=0)
+    edges = tuple((lo, hi) for lo, hi in ((start_utc, int_start), (int_end, end_utc)) if lo < hi)
+    return int_start, int_end, edges
+
+
+def _merge_rollup_bucket_rows(
+    interior_rows: Sequence[Mapping[str, Any]],
+    edge_rows: Sequence[Mapping[str, Any]],
+    wanted: set[str],
+) -> list[dict[str, Any]]:
+    if not edge_rows:
+        return [dict(r) for r in interior_rows]
+    merged: dict[datetime | str, dict[str, Any]] = {}
+    order_keys: dict[datetime | str, tuple[int, str]] = {}
+    for src_rows in (interior_rows, edge_rows):
+        for row in src_rows:
+            raw_bkt = row.get("bucket")
+            b_dt = raw_bkt if isinstance(raw_bkt, datetime) else parse_iso_utc(str(raw_bkt or ""))
+            key: datetime | str = ensure_utc(b_dt) if b_dt is not None else str(raw_bkt or "")
+            acc = merged.get(key)
+            if acc is None:
+                acc = {"bucket": raw_bkt}
+                if "performance" in wanted:
+                    acc["elapsed_hist"] = {}
+                merged[key] = acc
+                order_keys[key] = (0, ensure_utc(b_dt).isoformat()) if b_dt is not None else (1, str(raw_bkt or ""))
+            for col, val in row.items():
+                if col == "bucket":
+                    continue
+                if col == "elapsed_hist":
+                    acc["elapsed_hist"] = merge_elapsed_hist((acc, row))
+                elif col in _FLOAT_ROLLUP_KEYS:
+                    acc[col] = float(acc.get(col) or 0.0) + float(val or 0.0)
+                else:
+                    acc[col] = int(acc.get(col) or 0) + int(val or 0)
+    return [merged[k] for k in sorted(merged, key=order_keys.__getitem__)]
 
 
 @dataclass(frozen=True)
@@ -181,6 +229,7 @@ def query_value_rollup_buckets(
     wanted: set[str],
     *,
     trace: HighScaleSections | None = None,
+    edge_query_fn: Callable[[tuple[tuple[datetime, datetime], ...]], list[dict[str, Any]]] | None = None,
 ) -> ValueRollupResult | None:
     """Return bucket rows and histogram percentiles from ``value_minute_summary``, or ``None`` to fall back."""
     if start_dt is None or end_dt is None:
@@ -189,9 +238,10 @@ def query_value_rollup_buckets(
     end_utc = ensure_utc(end_dt)
     if start_utc >= end_utc:
         return None
-    if start_utc.second or start_utc.microsecond or end_utc.second or end_utc.microsecond:
-        return None
     if query_bucket_sec < 60 or query_bucket_sec % 60 != 0:
+        return None
+    int_start, int_end, edges = split_minute_window(start_utc, end_utc)
+    if edges and (edge_query_fn is None or int_start >= int_end):
         return None
 
     val_where = (
@@ -217,8 +267,8 @@ def query_value_rollup_buckets(
     )
     params: dict[str, Any] = {
         "service_id": service.service_id,
-        "start": start_utc,
-        "end": end_utc,
+        "start": int_start,
+        "end": int_end,
         "sem_ver": VALUE_SUMMARY_SEMANTIC_VERSION,
     }
     cov_sql = (
@@ -273,17 +323,39 @@ def query_value_rollup_buckets(
         f"FROM {VALUE_SUMMARY_TABLE} WHERE {val_where} "
         "GROUP BY bucket ORDER BY bucket"
     )
-    rows = (
-        trace.run(
-            "combined_buckets",
-            lambda: service.client.execute(bucket_sql, params),
-            source="projection",
+    if edges:
+        assert edge_query_fn is not None
+        if trace is not None:
+            par = trace.run_parallel(
+                [
+                    ("combined_buckets", lambda: service.client.execute(bucket_sql, params)),
+                    ("rollup_edges", lambda: edge_query_fn(edges)),
+                ],
+                source=lambda key: "projection" if key == "combined_buckets" else "fact",
+                max_workers=2,
+                thread_name_prefix="hs-val-rb",
+            )
+            rows, edge_rows = par["combined_buckets"], par["rollup_edges"]
+        else:
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-val-rb") as pool:
+                rows_fut = pool.submit(service.client.execute, bucket_sql, params)
+                edges_fut = pool.submit(edge_query_fn, edges)
+                rows, edge_rows = rows_fut.result(), edges_fut.result()
+    else:
+        rows = (
+            trace.run(
+                "combined_buckets",
+                lambda: service.client.execute(bucket_sql, params),
+                source="projection",
+            )
+            if trace is not None
+            else service.client.execute(bucket_sql, params)
         )
-        if trace is not None
-        else service.client.execute(bucket_sql, params)
-    )
+        edge_rows = []
     if not rows:
         return None
+    if edge_rows:
+        rows = _merge_rollup_bucket_rows(rows, edge_rows, wanted)
 
     p50_ms: float | None = None
     p95_ms: float | None = None

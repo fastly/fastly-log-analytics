@@ -38,6 +38,7 @@ from backend.high_scale.value_rollup import (
     log_hist_slot_u16,
     merge_elapsed_hist,
     query_value_rollup_buckets,
+    split_minute_window,
 )
 from backend.models.analytics import ValueSummaryRequest
 
@@ -540,6 +541,20 @@ def test_query_value_rollup_rejects_bad_bucket_granularity() -> None:
     assert query_value_rollup_buckets(svc, s, e, 30, {"overview"}) is None
     assert query_value_rollup_buckets(svc, s, e, 90, {"overview"}) is None
     assert query_value_rollup_buckets(svc, e, s, 60, {"overview"}) is None
+    # Non-aligned windows fail closed when no edge callback is supplied or when no whole interior minute exists.
+    s_part = datetime(2026, 12, 20, 10, 0, 15, tzinfo=UTC)
+    e_part = datetime(2026, 12, 20, 10, 1, 30, tzinfo=UTC)
+    assert query_value_rollup_buckets(svc, s_part, e, 60, {"overview"}) is None
+    assert query_value_rollup_buckets(svc, s_part, e_part, 60, {"overview"}, edge_query_fn=lambda _edges: []) is None
+    assert split_minute_window(s, e) == (s, e, ())
+    assert split_minute_window(s_part, datetime(2026, 12, 20, 10, 2, 30, tzinfo=UTC)) == (
+        datetime(2026, 12, 20, 10, 1, tzinfo=UTC),
+        datetime(2026, 12, 20, 10, 2, tzinfo=UTC),
+        (
+            (s_part, datetime(2026, 12, 20, 10, 1, tzinfo=UTC)),
+            (datetime(2026, 12, 20, 10, 2, tzinfo=UTC), datetime(2026, 12, 20, 10, 2, 30, tzinfo=UTC)),
+        ),
+    )
 
 
 def test_value_rollup_default_off_keeps_raw_sql(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -657,8 +672,20 @@ def test_value_rollup_chdb_parity_and_merge_across_batches(monkeypatch: pytest.M
         assert not any("value:p99" in sql for sql in rollup_client.calls)
         assert not any("value:bots" in sql for sql in rollup_client.calls)
 
-        # io alongside other sections still scans request_facts only for io_*.
+        # io alongside other sections still scans request_facts only for io_* and folds io_summary into io_series.
+        raw_mixed_client = _ChdbRealClient(sess)
+        monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "0")
+        raw_mixed_res = value_summary(
+            _make_service(raw_mixed_client),
+            ValueSummaryRequest(filters={}, chart_interval="1 minute"),
+            "2026-12-20T10:00:00Z",
+            "2026-12-20T10:02:00Z",
+            sections={*_ALL_VALUE_NO_IO, "io"},
+        )
+        assert any("value:io_summary" in sql for sql in raw_mixed_client.calls)
+
         mixed_client = _ChdbRealClient(sess)
+        monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "1")
         mixed_res = value_summary(
             _make_service(mixed_client),
             ValueSummaryRequest(filters={}, chart_interval="1 minute"),
@@ -666,9 +693,11 @@ def test_value_rollup_chdb_parity_and_merge_across_batches(monkeypatch: pytest.M
             "2026-12-20T10:02:00Z",
             sections={*_ALL_VALUE_NO_IO, "io"},
         )
-        assert mixed_res.io is not None
+        assert mixed_res.io is not None and raw_mixed_res.io is not None
+        assert mixed_res.io.model_dump() == raw_mixed_res.io.model_dump()
         assert any("value:rollup_buckets" in sql for sql in mixed_client.calls)
         assert any("value:io_series" in sql for sql in mixed_client.calls)
+        assert not any("value:io_summary" in sql for sql in mixed_client.calls)
         assert not any("FROM request_facts" in sql and "combined_buckets" in sql for sql in mixed_client.calls)
 
         # io alone skips rollup coverage and rollup buckets completely.
@@ -721,10 +750,10 @@ def test_value_rollup_fails_closed_on_filtered_partial_incomplete_and_version(mo
     assert not any(VALUE_SUMMARY_TABLE in sql for sql in calls)
     assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
 
-    # 2. Partial-minute windows and unbounded windows fail closed to raw.
+    # 2. Sub-minute / no-interior-minute windows and unbounded windows fail closed to raw.
     for s, e in (
-        ("2026-12-20T10:00:15Z", "2026-12-20T10:02:00Z"),
-        ("2026-12-20T10:00:00Z", "2026-12-20T10:01:30Z"),
+        ("2026-12-20T10:00:15Z", "2026-12-20T10:01:30Z"),
+        ("2026-12-20T10:00:15Z", "2026-12-20T10:00:45Z"),
         (None, "2026-12-20T10:02:00Z"),
         ("2026-12-20T10:00:00Z", None),
     ):
@@ -849,3 +878,279 @@ def test_value_rollup_cache_key_isolates_flag(monkeypatch: pytest.MonkeyPatch) -
     value_summary(_make_service(client), req, "2026-12-20T10:00:00Z", "2026-12-20T10:05:00Z", sections={"overview"})
     assert len(client.calls) > calls_after_off
     assert any("value:rollup_coverage" in sql for sql in client.calls[calls_after_off:])
+
+
+def test_value_rollup_rolling_window_stitches_boundary_edges_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    batch_id = str(uuid4())
+    events = [
+        *_sample_batch_a(),
+        *_sample_batch_b(),
+        {
+            "timestamp": "2026-12-20T10:02:10Z",
+            "url": "/edge-hit-tail",
+            "cache": "HIT",
+            "status": "200",
+            "resp_bytes": "700",
+            "elapsed": "2500",
+            "is_shield": "true",
+            "waf": "1",
+            "waf_resp": "200",
+            "waf_sig": "bot-analysis, verified-bot.bingbot",
+            "proto": "HTTP/2",
+            "is_ssl": "true",
+            "is_ipv6": "false",
+            "_bot_name": "Bingbot",
+            "ua": "Bingbot/2.0",
+        },
+        {
+            "timestamp": "2026-12-20T10:02:45Z",
+            "url": "/excluded-after-end",
+            "cache": "MISS",
+            "status": "500",
+            "resp_bytes": "9999",
+            "elapsed": "900000",
+        },
+    ]
+
+    with _isolated_chdb() as sess:
+        _insert_publication(sess, batch_id, "request", state="visible")
+        _insert_publication(sess, batch_id, "request_aggregate", state="visible")
+        _insert_publication(sess, batch_id, "value_summary", state="visible")
+        _insert_request_facts(sess, batch_id, events, state="visible")
+        _insert_status_aggregates(sess, batch_id, events, state="visible")
+        _insert_value_rollup(sess, batch_id, events, state="visible")
+
+        monkeypatch.setattr(hs_perf, "_HS_PERF_CACHE_TTL", 0.0)
+        for start, end, interval in (
+            ("2026-12-20T10:00:15Z", "2026-12-20T10:02:00Z", "1 minute"),
+            ("2026-12-20T10:00:00Z", "2026-12-20T10:01:30Z", "1 minute"),
+            ("2026-12-20T10:00:15Z", "2026-12-20T10:02:30Z", "1 minute"),
+            ("2026-12-20T10:00:15Z", "2026-12-20T10:02:30Z", "1 hour"),
+        ):
+            req = ValueSummaryRequest(filters={}, chart_interval=interval)
+            raw_client = _ChdbRealClient(sess)
+            monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "0")
+            raw_res = value_summary(_make_service(raw_client), req, start, end, sections=_ALL_VALUE_NO_IO)
+
+            rollup_client = _ChdbRealClient(sess)
+            monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "1")
+            rollup_res = value_summary(_make_service(rollup_client), req, start, end, sections=_ALL_VALUE_NO_IO)
+
+            assert rollup_res.overview == raw_res.overview
+            assert rollup_res.caching == raw_res.caching
+            assert rollup_res.security == raw_res.security
+            assert rollup_res.bots == raw_res.bots
+            assert rollup_res.network == raw_res.network
+            assert rollup_res.performance is not None and raw_res.performance is not None
+            assert rollup_res.performance.avg_hit_latency_ms == raw_res.performance.avg_hit_latency_ms
+            assert rollup_res.performance.avg_miss_latency_ms == raw_res.performance.avg_miss_latency_ms
+            assert rollup_res.performance.cache_accel_factor == raw_res.performance.cache_accel_factor
+            assert rollup_res.performance.total_requests == raw_res.performance.total_requests
+            assert rollup_res.performance.latency_time_series == raw_res.performance.latency_time_series
+            assert rollup_res.performance.p99_latency_ms is not None
+            assert raw_res.performance.p99_latency_ms is not None
+            s_dt = datetime.fromisoformat(start.replace("Z", "+00:00"))
+            e_dt = datetime.fromisoformat(end.replace("Z", "+00:00"))
+            exp_hist: dict[int, int] = {}
+            for ev in events:
+                ev_dt = datetime.fromisoformat(str(ev["timestamp"]).replace("Z", "+00:00"))
+                if s_dt <= ev_dt < e_dt and ev.get("elapsed") not in (None, ""):
+                    slot = log_hist_slot_u16(float(ev["elapsed"]))
+                    if slot is not None:
+                        exp_hist[slot] = exp_hist.get(slot, 0) + 1
+            (expected_p99,) = hist_percentiles_ms(exp_hist, (0.99,))
+            assert expected_p99 is not None
+            assert rollup_res.performance.p99_latency_ms == round(expected_p99, 2)
+
+            assert any("value:rollup_buckets" in sql for sql in rollup_client.calls)
+            assert any("value:rollup_edges" in sql for sql in rollup_client.calls)
+            assert not any("value:combined_buckets" in sql for sql in rollup_client.calls)
+            edge_sql = next(sql for sql in rollup_client.calls if "value:rollup_edges" in sql)
+            assert "FROM request_facts PREWHERE service_id={service_id:String}" in edge_sql
+            assert "edge_0_s" in edge_sql
+
+
+def test_value_rollup_narrows_top_bots_prewhere_and_parallelizes_residual_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    _clear_perf_memo()
+    monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "1")
+    monkeypatch.setattr(hs_perf, "_HS_PERF_CACHE_TTL", 0.0)
+
+    for has_mat_bot in (True, False):
+        barrier = threading.Barrier(2, timeout=2.0)
+        calls: list[str] = []
+
+        class _Client:
+            def __init__(self, mat: bool = has_mat_bot) -> None:
+                self._http = SimpleNamespace(_transport=object())
+                self._mat = mat
+
+            def _ready_materialized_cf_keys(self) -> frozenset[str]:
+                return frozenset({"_bot_name"}) if self._mat else frozenset()
+
+            def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                calls.append(sql)
+                if "value:rollup_coverage" in sql:
+                    return [
+                        {
+                            "val_rows": 2,
+                            "bad_sem_ver": 0,
+                            "uncovered_minutes": 0,
+                            "short_minutes": 0,
+                            "pending_value": 0,
+                        }
+                    ]
+                if "value:rollup_buckets" in sql:
+                    return [
+                        {
+                            "bucket": "2026-12-20 10:00:00",
+                            "total": 10,
+                            "bot_requests": 3,
+                            "verified_bots": 1,
+                            "ua_cnt": 4,
+                            "waf_sample_cnt": 10,
+                            "waf_sig_cnt": 0,
+                        }
+                    ]
+                if "value:top_bots" in sql:
+                    barrier.wait()
+                    return [{"name": "Googlebot", "cnt": 3}]
+                if "value:io_series" in sql:
+                    barrier.wait()
+                    return [{"bucket": "2026-12-20 10:00:00", "image_requests": 2, "io_count": 1, "io_pair_count": 0}]
+                return []
+
+        res = value_summary(
+            _make_service(_Client()),
+            ValueSummaryRequest(filters={}, chart_interval="1 minute"),
+            "2026-12-20T10:00:00Z",
+            "2026-12-20T10:02:00Z",
+            sections={"bots", "io"},
+        )
+        assert res.bots is not None and res.bots.top_bots[0].name == "Googlebot"
+        assert res.io is not None and res.io.total_requests == 10
+        assert not any("value:io_summary" in sql for sql in calls)
+        top_bots_sql = next(sql for sql in calls if "value:top_bots" in sql)
+        after_prewhere = top_bots_sql.split("FROM request_facts PREWHERE ", 1)[1].rsplit(" GROUP BY name", 1)[0]
+        pre_part, where_part = (
+            after_prewhere.split(" WHERE ", 1) if " WHERE " in after_prewhere else (after_prewhere, "")
+        )
+        if has_mat_bot:
+            assert "custom_fields['_bot_name'] != ''" in pre_part
+            assert "custom_fields['_bot_name'] != ''" not in where_part
+        else:
+            assert "custom_fields['_bot_name'] != ''" not in pre_part
+            assert "custom_fields['_bot_name'] != ''" in where_part
+
+
+def test_value_rollup_reuses_buckets_and_rollup_for_fastly_reported_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.repositories import value as value_repo
+
+    _clear_perf_memo()
+    monkeypatch.setattr(hs_perf, "_HS_PERF_CACHE_TTL", 0.0)
+    monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "1")
+
+    # 1. Unaligned rolling 4h window with hour-aligned Fastly-reported subwindow reuses hourly buckets with no extra query.
+    calls: list[str] = []
+
+    class _Client:
+        def __init__(self, *, rep_rows: list[dict[str, Any]] | None = None) -> None:
+            self._http = SimpleNamespace(_transport=object())
+            self._rep_rows = rep_rows or []
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            calls.append(sql)
+            if "value:rollup_coverage" in sql:
+                return [
+                    {
+                        "val_rows": 180,
+                        "bad_sem_ver": 0,
+                        "uncovered_minutes": 0,
+                        "short_minutes": 0,
+                        "pending_value": 0,
+                    }
+                ]
+            if "value:rollup_buckets" in sql:
+                return [
+                    {
+                        "bucket": f"2026-12-20 {h:02d}:00:00",
+                        "total": h * 10,
+                        "hit_cnt": h * 10,
+                        "miss_cnt": 0,
+                        "pass_cnt": 0,
+                        "synth_cnt": 0,
+                        "total_bytes": h * 1000,
+                    }
+                    for h in (10, 11, 12, 13, 14)
+                ]
+            if "value:rollup_edges" in sql:
+                return []
+            if "value:fastly_reported_window" in sql:
+                return self._rep_rows
+            return []
+
+    monkeypatch.setattr(
+        value_repo,
+        "fetch_fastly_reported",
+        lambda *_a, **_kw: {
+            "window_start": "2026-12-20T11:00:00Z",
+            "window_end": "2026-12-20T14:00:00Z",
+            "requests": 365,
+            "bandwidth_bytes": 36500,
+            "hit_requests": 300,
+        },
+    )
+    res = value_summary(
+        _make_service(_Client()),
+        ValueSummaryRequest(filters={}, chart_interval="1 hour"),
+        "2026-12-20T10:15:30Z",
+        "2026-12-20T14:15:30Z",
+        sections={"overview"},
+    )
+    assert not any("value:fastly_reported_window" in sql for sql in calls)
+    assert res.fastly_reported is not None
+    assert res.fastly_reported.logged_requests == 110 + 120 + 130
+    assert res.fastly_reported.logged_bandwidth_bytes == 11000 + 12000 + 13000
+
+    # 2. Minute-aligned reported subwindow not matching query_bucket_sec reads value_minute_summary instead of raw facts.
+    calls.clear()
+    monkeypatch.setattr(
+        value_repo,
+        "fetch_fastly_reported",
+        lambda *_a, **_kw: {
+            "window_start": "2026-12-20T11:00:00Z",
+            "window_end": "2026-12-20T12:45:00Z",
+            "requests": 200,
+            "bandwidth_bytes": 20000,
+            "hit_requests": 150,
+        },
+    )
+    res_sub = value_summary(
+        _make_service(_Client(rep_rows=[{"requests": 180, "bandwidth_bytes": 18000}])),
+        ValueSummaryRequest(filters={}, chart_interval="1 hour"),
+        "2026-12-20T10:15:30Z",
+        "2026-12-20T14:15:30Z",
+        sections={"overview"},
+    )
+    rep_sql = next(sql for sql in calls if "value:fastly_reported_window" in sql)
+    assert f"FROM {VALUE_SUMMARY_TABLE} " in rep_sql
+    assert "FROM request_facts" not in rep_sql
+    assert res_sub.fastly_reported is not None
+    assert res_sub.fastly_reported.logged_requests == 180
+    assert res_sub.fastly_reported.logged_bandwidth_bytes == 18000
+    timings = {t["section"]: t for t in res_sub.section_timings}
+    assert timings["value_summary.fastly_reported_window"]["source"] == "projection"
+
+    # 3. With rollup disabled, raw fastly_reported_window fallback uses PREWHERE.
+    calls.clear()
+    monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_READ", "0")
+    value_summary(
+        _make_service(_Client(rep_rows=[{"requests": 180, "bandwidth_bytes": 18000}])),
+        ValueSummaryRequest(filters={}, chart_interval="1 hour"),
+        "2026-12-20T10:15:30Z",
+        "2026-12-20T14:15:30Z",
+        sections={"overview"},
+    )
+    raw_rep_sql = next(sql for sql in calls if "value:fastly_reported_window" in sql)
+    assert "FROM request_facts PREWHERE service_id={service_id:String}" in raw_rep_sql

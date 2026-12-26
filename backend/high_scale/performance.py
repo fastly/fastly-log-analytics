@@ -60,7 +60,12 @@ from backend.high_scale.origin import (
     _valid_utc_range,
     _watermark_epoch,
 )
-from backend.high_scale.value_rollup import ValueRollupResult, query_value_rollup_buckets
+from backend.high_scale.value_rollup import (
+    _LN_600K,
+    ValueRollupResult,
+    query_value_rollup_buckets,
+    split_minute_window,
+)
 from backend.models.analytics import PerformanceAggregatesResponse, ValueSummaryResponse
 from backend.repositories.utils.filters import iter_filter_specs, normalize_filter_key
 from backend.repositories.utils.response_cache import (
@@ -2830,6 +2835,45 @@ def value_summary(
         )
         query_bucket_sec = 3600 if use_hourly_for_reported else bucket_sec
 
+        def _exec_reported_window_raw(reported: dict[str, Any]) -> dict[str, Any]:
+            w_prewhere_clauses = ["service_id={service_id:String}"]
+            w_params: dict[str, Any] = {"service_id": service.service_id}
+            w_s, w_e = range_value(reported["window_start"]), range_value(reported["window_end"])
+            if w_s is not None:
+                w_prewhere_clauses.append("event_timestamp >= {start:DateTime64(3)}")
+                w_params["start"] = w_s
+            if w_e is not None:
+                w_prewhere_clauses.append("event_timestamp < {end:DateTime64(3)}")
+                w_params["end"] = w_e
+            w_pub_fence = (
+                service.client.rewrite_publication_fence(pub_fence, w_params)
+                if is_real_ch and hasattr(service.client, "rewrite_publication_fence")
+                else pub_fence
+            )
+            if not has_non_publication_subquery(w_pub_fence):
+                w_prewhere_clauses.append(w_pub_fence)
+                w_where_clause = ""
+            else:
+                w_where_clause = f" WHERE {w_pub_fence}"
+            w_rows = service.client.execute(
+                f"/* value:fastly_reported_window */ SELECT count() AS requests, "
+                f"sum({bytes_expr}) AS bandwidth_bytes FROM {table} "
+                f"PREWHERE {' AND '.join(w_prewhere_clauses)}{w_where_clause}",
+                w_params,
+            )
+            return w_rows[0] if w_rows else {}
+
+        def _exec_reported_window_rollup(rep_s: datetime, rep_e: datetime) -> dict[str, Any]:
+            w_params: dict[str, Any] = {"service_id": service.service_id, "start": rep_s, "end": rep_e}
+            w_rows = service.client.execute(
+                f"/* value:fastly_reported_window */ SELECT sum(requests) AS requests, "
+                f"sum(total_bytes) AS bandwidth_bytes FROM {VALUE_SUMMARY_TABLE} "
+                f"WHERE service_id={{service_id:String}} AND {visible_publication_fence_sql('value_summary')} "
+                "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)}",
+                w_params,
+            )
+            return w_rows[0] if w_rows else {}
+
         def _fetch_fastly_reported() -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
             try:
                 coverage_end = getattr(service.watermark_for("request"), "coverage_end", None)
@@ -2855,29 +2899,18 @@ def value_summary(
                 if (
                     query_bucket_sec <= 3600
                     and req_start_dt <= rep_start_dt < rep_end_dt <= req_end_dt
-                    and (use_hourly_for_reported or int(req_start_dt.timestamp()) % query_bucket_sec == 0)
+                    and (use_hourly_for_reported or is_real_ch or int(req_start_dt.timestamp()) % query_bucket_sec == 0)
                     and int(rep_start_dt.timestamp()) % query_bucket_sec == 0
                     and int(rep_end_dt.timestamp()) % query_bucket_sec == 0
                 ):
                     return reported, {"_from_buckets": (rep_start_dt, rep_end_dt)}
-            w_where, w_params = _facts_where(
-                service.service_id,
-                reported["window_start"],
-                reported["window_end"],
-                {},
-                end_inclusive=False,
-                table=table,
-            )
-            w_rows = trace.run(
+            if use_value_rollup and is_real_ch and not filters and rep_start_dt is not None and rep_end_dt is not None:
+                return reported, {"_deferred_window": (rep_start_dt, rep_end_dt)}
+            return reported, trace.run(
                 "fastly_reported_window",
-                lambda: service.client.execute(
-                    f"/* value:fastly_reported_window */ SELECT count() AS requests, "
-                    f"sum({bytes_expr}) AS bandwidth_bytes FROM {table} WHERE {w_where}",
-                    w_params,
-                ),
+                lambda: _exec_reported_window_raw(reported),
                 source="fact",
             )
-            return reported, (w_rows[0] if w_rows else {})
 
         reported_future: Future[tuple[dict[str, Any] | None, dict[str, Any] | None]] | None = None
         if "overview" in wanted and not filters:
@@ -2887,8 +2920,18 @@ def value_summary(
             )
             stats_pool.shutdown(wait=False)
 
-        def _run_bucket_scan() -> list[dict[str, Any]]:
+        def _run_bucket_scan(
+            *,
+            prewhere_sql: str | None = None,
+            where_clause: str | None = None,
+            scan_params: dict[str, Any] | None = None,
+            for_rollup_edge: bool = False,
+        ) -> list[dict[str, Any]]:
             p = "_" if need_cache else ""
+            eff_prewhere = bucket_prewhere if prewhere_sql is None else prewhere_sql
+            eff_where = bucket_where_clause if where_clause is None else where_clause
+            eff_params = params if scan_params is None else scan_params
+            tag = "value:rollup_edges" if for_rollup_edge else "value:combined_buckets"
             inner_with: list[str] = []
             inner_cols = [
                 f"toDateTime(intDiv(toUInt32(event_timestamp), {query_bucket_sec}) * {query_bucket_sec}, 'UTC') AS bucket",
@@ -2955,14 +2998,16 @@ def value_summary(
                 inner_with.append(f"({waf_cond}) AS _is_waf")
                 if need_cache:
                     inner_cols.append(f"countIf({waf_blocked_cond}) AS {p}waf_blocked")
-                    if need_waf_threats:
+                    if need_waf_threats and not for_rollup_edge:
                         outer_cols.append("sum(_waf_blocked) AS threats_cnt")
                 elif need_waf_detail:
                     inner_cols.append(f"countIf({waf_blocked_cond}) AS waf_blocked")
-                    if need_waf_threats:
+                    if need_waf_threats and not for_rollup_edge:
                         inner_cols.append("waf_blocked AS threats_cnt")
                 else:
-                    inner_cols.append(f"countIf({waf_blocked_cond}) AS threats_cnt")
+                    inner_cols.append(
+                        f"countIf({waf_blocked_cond}) AS {'waf_blocked' if for_rollup_edge else 'threats_cnt'}"
+                    )
             if need_waf_basic:
                 inner_cols.append(f"countIf({waf_sample_cond}) AS {p}waf_sample_cnt")
                 if need_cache:
@@ -3004,6 +3049,8 @@ def value_summary(
                             "sum(_waf_passed) AS waf_passed",
                         ]
                     )
+            elif for_rollup_edge and need_waf_threats and need_cache:
+                outer_cols.append("sum(_waf_blocked) AS waf_blocked")
             if need_waf_sig_cnt:
                 inner_cols.append(f"countIf(custom_fields['waf_sig'] != '') AS {p}waf_sig_cnt")
                 if need_cache:
@@ -3036,14 +3083,14 @@ def value_summary(
                             "sum(_http3_cnt) AS http3_cnt",
                             "sum(_h2_cnt) AS h2_cnt",
                             "sum(_h11_cnt) AS h11_cnt",
-                            "total - http3_cnt - h2_cnt - h11_cnt AS other_proto_cnt",
+                            *([] if for_rollup_edge else ["total - http3_cnt - h2_cnt - h11_cnt AS other_proto_cnt"]),
                             "sum(_tls_sample_cnt) AS tls_sample_cnt",
                             "sum(_tls_cnt) AS tls_cnt",
                             "sum(_ipv6_cnt) AS ipv6_cnt",
                             "sum(_ipv6_sample_cnt) AS ipv6_sample_cnt",
                         ]
                     )
-                else:
+                elif not for_rollup_edge:
                     inner_cols.append("total - http3_cnt - h2_cnt - h11_cnt AS other_proto_cnt")
             if need_bots_inline:
                 inner_cols.extend(
@@ -3061,15 +3108,28 @@ def value_summary(
                             "sum(_ua_cnt) AS ua_cnt",
                         ]
                     )
-            if fold_p99:
+            emit_edge_hist = for_rollup_edge and "performance" in wanted
+            if emit_edge_hist:
+                el_nonnull = "ifNull(_elapsed_us, -1.0)"
+                el_pos_finite = f"(isFinite({el_nonnull}) AND {el_nonnull} > 0)"
+                slot_sql = (
+                    f"toUInt16(if({el_pos_finite}, "
+                    f"least(2047, greatest(1, toInt64(floor((log(if({el_pos_finite}, {el_nonnull}, 100.0) / 100.0) "
+                    f"/ {_LN_600K!r}) * 672.0)) + 256)), 0))"
+                )
+                hist_cond = f"toUInt8(_elapsed_us IS NOT NULL AND isFinite({el_nonnull}))"
+                inner_cols.append(f"sumMapIf(map({slot_sql}, toUInt64(1)), {hist_cond}) AS {p}elapsed_hist")
+                if need_cache:
+                    outer_cols.append("sumMap(_elapsed_hist) AS elapsed_hist")
+            if fold_p99 and not for_rollup_edge:
                 inner_cols.append("quantileTDigestState(0.99)(_elapsed_us / 1000.0) AS _p99_state")
             inner_with_sql = f"WITH {', '.join(inner_with)} " if inner_with else ""
             if need_cache:
                 inner_sql = (
                     f"{inner_with_sql}SELECT {', '.join(inner_cols)} "
-                    f"FROM {table} PREWHERE {bucket_prewhere}{bucket_where_clause} GROUP BY bucket, _cache_raw"
+                    f"FROM {table} PREWHERE {eff_prewhere}{eff_where} GROUP BY bucket, _cache_raw"
                 )
-                if fold_p99:
+                if fold_p99 and not for_rollup_edge:
                     outer_aliases = [col.rsplit(" AS ", 1)[-1].strip() for col in outer_cols]
                     outer_cols_with_state = [
                         *outer_cols,
@@ -3080,22 +3140,47 @@ def value_summary(
                         "quantileTDigestMerge(0.99)(_bucket_p99_state) OVER () AS p99_ms",
                     ]
                     sql = (
-                        f"/* value:combined_buckets */ SELECT {', '.join(final_cols)} "
+                        f"/* {tag} */ SELECT {', '.join(final_cols)} "
                         f"FROM (WITH {', '.join(outer_with)} "
                         f"SELECT {', '.join(outer_cols_with_state)} FROM ({inner_sql}) GROUP BY bucket) "
                         "ORDER BY bucket"
                     )
                 else:
                     sql = (
-                        f"/* value:combined_buckets */ WITH {', '.join(outer_with)} "
+                        f"/* {tag} */ WITH {', '.join(outer_with)} "
                         f"SELECT {', '.join(outer_cols)} FROM ({inner_sql}) GROUP BY bucket ORDER BY bucket"
                     )
             else:
                 sql = (
-                    f"/* value:combined_buckets */ {inner_with_sql}SELECT {', '.join(inner_cols)} "
-                    f"FROM {table} PREWHERE {bucket_prewhere}{bucket_where_clause} GROUP BY bucket ORDER BY bucket"
+                    f"/* {tag} */ {inner_with_sql}SELECT {', '.join(inner_cols)} "
+                    f"FROM {table} PREWHERE {eff_prewhere}{eff_where} GROUP BY bucket ORDER BY bucket"
                 )
-            return service.client.execute(sql, params)
+            return service.client.execute(sql, eff_params)
+
+        def _run_edge_bucket_scan(edges: tuple[tuple[datetime, datetime], ...]) -> list[dict[str, Any]]:
+            edge_params = {k: v for k, v in params.items() if k not in ("start", "end")}
+            edge_time_parts: list[str] = []
+            for idx, (lo, hi) in enumerate(edges):
+                lo_k, hi_k = f"edge_{idx}_s", f"edge_{idx}_e"
+                edge_params[lo_k] = lo
+                edge_params[hi_k] = hi
+                edge_time_parts.append(
+                    f"(event_timestamp >= {{{lo_k}:DateTime64(3)}} AND event_timestamp < {{{hi_k}:DateTime64(3)}})"
+                )
+            edge_time_expr = edge_time_parts[0] if len(edge_time_parts) == 1 else f"({' OR '.join(edge_time_parts)})"
+            edge_prewhere_clauses = ["service_id={service_id:String}", edge_time_expr]
+            edge_where_parts = [filter_sql] if filter_sql != "1=1" else []
+            if not has_non_publication_subquery(eff_pub_fence):
+                edge_prewhere_clauses.append(eff_pub_fence)
+            else:
+                edge_where_parts.append(eff_pub_fence)
+            edge_where_clause = f" WHERE {' AND '.join(edge_where_parts)}" if edge_where_parts else ""
+            return _run_bucket_scan(
+                prewhere_sql=" AND ".join(edge_prewhere_clauses),
+                where_clause=edge_where_clause,
+                scan_params=edge_params,
+                for_rollup_edge=True,
+            )
 
         def _run_p99() -> list[dict[str, Any]]:
             return service.client.execute(
@@ -3104,6 +3189,7 @@ def value_summary(
             )
 
         rollup_result: ValueRollupResult | None = None
+        rollup_int_window: tuple[datetime, datetime] | None = None
         if use_value_rollup and not skip_combined_buckets and is_real_ch and not filters:
             rollup_result = query_value_rollup_buckets(
                 service,
@@ -3112,7 +3198,11 @@ def value_summary(
                 query_bucket_sec,
                 wanted,
                 trace=trace,
+                edge_query_fn=_run_edge_bucket_scan,
             )
+            if rollup_result is not None and req_start_dt is not None and req_end_dt is not None:
+                int_s, int_e, _ = split_minute_window(req_start_dt, req_end_dt)
+                rollup_int_window = (int_s, int_e)
         if rollup_result is not None:
             buckets = rollup_result.buckets
         elif skip_combined_buckets:
@@ -3178,29 +3268,53 @@ def value_summary(
                 result["caching"] = shaped["caching"]
             if "overview" in wanted and "overview" in shaped:
                 result["overview"] = shaped["overview"]
-        if reported_future is not None:
+
+        def _apply_reported(reported: dict[str, Any] | None, w_row: dict[str, Any] | None) -> None:
+            if reported is None:
+                return
+            if w_row is None:
+                logged_requests = total_requests
+                logged_bandwidth_bytes = sum(int(b.get("total_bytes") or 0) for b in buckets)
+            elif "_from_buckets" in w_row:
+                rep_s, rep_e = w_row["_from_buckets"]
+                logged_requests = 0
+                logged_bandwidth_bytes = 0
+                for b in raw_buckets:
+                    b_dt = parse_iso_utc(b.get("bucket"))
+                    if b_dt is not None and rep_s <= b_dt < rep_e:
+                        logged_requests += int(b.get("total") or 0)
+                        logged_bandwidth_bytes += int(b.get("total_bytes") or 0)
+            else:
+                logged_requests = int(w_row.get("requests") or 0)
+                logged_bandwidth_bytes = int(w_row.get("bandwidth_bytes") or 0)
+            result["fastly_reported"] = {
+                **reported,
+                "logged_requests": logged_requests,
+                "logged_bandwidth_bytes": logged_bandwidth_bytes,
+            }
+
+        def _reported_window_task(
+            reported: dict[str, Any], rep_s: datetime, rep_e: datetime
+        ) -> tuple[Any, Literal["fact", "projection"]]:
+            can_rollup_win = (
+                rollup_result is not None
+                and rollup_int_window is not None
+                and not (rep_s.second or rep_s.microsecond or rep_e.second or rep_e.microsecond)
+                and rollup_int_window[0] <= rep_s < rep_e <= rollup_int_window[1]
+            )
+            if can_rollup_win:
+                return (lambda: _exec_reported_window_rollup(rep_s, rep_e)), "projection"
+            return (lambda: _exec_reported_window_raw(reported)), "fact"
+
+        deferred_reported: dict[str, Any] | None = None
+        reported_resolved = False
+        if reported_future is not None and reported_future.done():
             reported, w_row = reported_future.result()
-            if reported is not None:
-                if w_row is None:
-                    logged_requests = total_requests
-                    logged_bandwidth_bytes = sum(int(b.get("total_bytes") or 0) for b in buckets)
-                elif "_from_buckets" in w_row:
-                    rep_s, rep_e = w_row["_from_buckets"]
-                    logged_requests = 0
-                    logged_bandwidth_bytes = 0
-                    for b in raw_buckets:
-                        b_dt = parse_iso_utc(b.get("bucket"))
-                        if b_dt is not None and rep_s <= b_dt < rep_e:
-                            logged_requests += int(b.get("total") or 0)
-                            logged_bandwidth_bytes += int(b.get("total_bytes") or 0)
-                else:
-                    logged_requests = int(w_row.get("requests") or 0)
-                    logged_bandwidth_bytes = int(w_row.get("bandwidth_bytes") or 0)
-                result["fastly_reported"] = {
-                    **reported,
-                    "logged_requests": logged_requests,
-                    "logged_bandwidth_bytes": logged_bandwidth_bytes,
-                }
+            reported_resolved = True
+            if w_row is not None and "_deferred_window" in w_row and reported is not None:
+                deferred_reported = {"reported": reported, "window": w_row["_deferred_window"]}
+            else:
+                _apply_reported(reported, w_row)
         if "performance" in wanted and "performance_from_buckets" in shaped:
             pf = shaped["performance_from_buckets"]
             if rollup_result is not None:
@@ -3258,8 +3372,13 @@ def value_summary(
         from backend.high_scale.aggregate_query import _is_partial_minute_window
 
         can_use_agg_followups = not filters and not _is_partial_minute_window(req_start_dt, req_end_dt)
-        followup_tasks: list[tuple[str, Any]] = []
-        followup_sources: dict[str, Literal["fact", "projection", "projected_fact", "mixed", "unknown"]] = {}
+        residual_tasks: list[tuple[str, Any]] = []
+        residual_sources: dict[str, Literal["fact", "projection", "projected_fact", "mixed", "unknown"]] = {}
+        if deferred_reported is not None:
+            rep_s, rep_e = deferred_reported["window"]
+            rep_fn, rep_src = _reported_window_task(deferred_reported["reported"], rep_s, rep_e)
+            residual_tasks.append(("fastly_reported_window", rep_fn))
+            residual_sources["fastly_reported_window"] = rep_src
         if "security" in wanted and _sec_sum("waf_sig_cnt") > 0:
             if can_use_agg_followups:
                 sig_sql, sig_params = _agg_dim_top_query(
@@ -3273,10 +3392,10 @@ def value_summary(
                     start_dt=req_start_dt,
                     end_dt=req_end_dt,
                 )
-                followup_tasks.append(("security_top_signals", lambda: service.client.execute(sig_sql, sig_params)))
-                followup_sources["security_top_signals"] = "projection"
+                residual_tasks.append(("security_top_signals", lambda: service.client.execute(sig_sql, sig_params)))
+                residual_sources["security_top_signals"] = "projection"
             else:
-                followup_tasks.append(
+                residual_tasks.append(
                     (
                         "security_top_signals",
                         lambda: service.client.execute(
@@ -3294,12 +3413,22 @@ def value_summary(
             from backend.utils.bot_sources import build_matcher, build_well_known_bots_matcher, load_source
 
             if bot_req > 0:
-                followup_tasks.append(
+                has_mat_bot_name = is_v2 or (is_real_ch and "_bot_name" in ready_cf_keys)
+                bot_prewhere = (
+                    f"{bucket_prewhere} AND custom_fields['_bot_name'] != ''" if has_mat_bot_name else bucket_prewhere
+                )
+                bot_where_parts = (
+                    bucket_where_parts
+                    if has_mat_bot_name
+                    else [*bucket_where_parts, "custom_fields['_bot_name'] != ''"]
+                )
+                bot_where_clause = f" WHERE {' AND '.join(bot_where_parts)}" if bot_where_parts else ""
+                residual_tasks.append(
                     (
                         "top_bots",
                         lambda: service.client.execute(
                             f"/* value:top_bots */ SELECT custom_fields['_bot_name'] AS name, count() AS cnt "
-                            f"FROM {table} WHERE {where} AND custom_fields['_bot_name'] != '' "
+                            f"FROM {table} PREWHERE {bot_prewhere}{bot_where_clause} "
                             f"GROUP BY name ORDER BY cnt DESC LIMIT 10",
                             params,
                         ),
@@ -3318,10 +3447,10 @@ def value_summary(
                         start_dt=req_start_dt,
                         end_dt=req_end_dt,
                     )
-                    followup_tasks.append(("bot_uas", lambda: service.client.execute(ua_sql, ua_params)))
-                    followup_sources["bot_uas"] = "projection"
+                    residual_tasks.append(("bot_uas", lambda: service.client.execute(ua_sql, ua_params)))
+                    residual_sources["bot_uas"] = "projection"
                 else:
-                    followup_tasks.append(
+                    residual_tasks.append(
                         (
                             "bot_uas",
                             lambda: service.client.execute(
@@ -3332,71 +3461,8 @@ def value_summary(
                             ),
                         )
                     )
-        followup_res = (
-            trace.run_parallel(
-                followup_tasks,
-                source=lambda key: followup_sources.get(key, "fact"),
-                max_workers=2,
-                thread_name_prefix="hs-val-fu",
-            )
-            if followup_tasks
-            else {}
-        )
 
-        if "security" in wanted:
-            threat_ts: list[dict[str, Any]] = []
-            for b in buckets:
-                t_str = safe_iso(b["bucket"])
-                if int(b.get("waf_blocked") or 0):
-                    threat_ts.append({"time": t_str, "value": int(b["waf_blocked"]), "category": "blocked"})
-                if int(b.get("waf_logged") or 0):
-                    threat_ts.append({"time": t_str, "value": int(b["waf_logged"]), "category": "logged"})
-            sig_rows = followup_res.get("security_top_signals") or []
-            top_signals = [{"signal": str(r["signal"]), "count": int(r["cnt"])} for r in sig_rows]
-            result["security"] = {
-                "total_requests": total_requests,
-                "waf_inspected": _sec_sum("waf_inspected") if has_waf else 0,
-                "waf_blocked": _sec_sum("waf_blocked") if has_waf else None,
-                "waf_logged": _sec_sum("waf_logged") if has_waf else None,
-                "waf_passed": _sec_sum("waf_passed") if has_waf else None,
-                "threat_time_series": threat_ts,
-                "top_waf_signals": top_signals,
-            }
-
-        if "network" in wanted:
-
-            def complete(field: str) -> bool:
-                return total_requests > 0 and sum(int(b.get(field) or 0) for b in buckets) == total_requests
-
-            result["network"] = _shape_raw_network_buckets(
-                buckets,
-                total_requests,
-                has_protocol=any(int(b.get("proto_sample_cnt") or 0) > 0 for b in buckets),
-                has_is_ssl=complete("tls_sample_cnt"),
-                has_ipv6=complete("ipv6_sample_cnt"),
-            )
-
-        if "bots" in wanted:
-            top_bots_list: list[dict[str, Any]] = []
-            if bot_req > 0:
-                tb_rows = followup_res.get("top_bots") or []
-                top_bots_list = [{"name": str(r["name"]), "count": int(r["cnt"])} for r in tb_rows]
-            elif ua_cnt > 0:
-                ua_rows = followup_res.get("bot_uas") or []
-                if ua_rows:
-                    classified = hs_security.classify_ua_counts(ua_rows, 10)
-                    top_bots_list = [{"name": str(b["name"]), "count": int(b["request_count"])} for b in classified]
-                    use_primary = hasattr(build_matcher, "_mock_name") or bool(load_source("well-known-bots"))
-                    match_ua = build_matcher() if use_primary else build_well_known_bots_matcher()
-                    bot_req = sum(int(r.get("cnt") or 0) for r in ua_rows if r.get("ua") and match_ua(str(r["ua"])))
-            ver_out = ver_bots if (has_waf or waf_sig_cnt > 0 or ver_bots > 0) else None
-            result["bots"] = {
-                "total_requests": total_requests,
-                "bot_requests": bot_req,
-                "verified_bots": ver_out,
-                "top_bots": top_bots_list,
-            }
-
+        fold_io_summary = skip_combined_buckets or rollup_result is not None
         if "io" in wanted:
             ctype_expr = (
                 "lower(coalesce(nullIf(custom_fields['resp_header_content_type'], ''), custom_fields['content_type']))"
@@ -3427,7 +3493,6 @@ def value_summary(
             ifmt_expr = "nullIf(coalesce(nullIf(custom_fields['io_input_format'], ''), custom_fields['ifmt']), '')"
             io_in_expr = "toInt64OrNull(nullIf(custom_fields['io_input_bytes'], ''))"
             io_out_expr = "toInt64OrNull(nullIf(custom_fields['io_output_bytes'], ''))"
-            fold_io_summary = skip_combined_buckets
 
             def _io_where_clause(*extra: str) -> str:
                 parts = [*bucket_where_parts, *extra]
@@ -3447,7 +3512,7 @@ def value_summary(
             io_series_cols = (
                 f"toDateTime(intDiv(toUInt32(event_timestamp), {bucket_sec}) * {bucket_sec}, 'UTC') AS bucket, "
                 + (
-                    f"count() AS total, {io_summary_cols}"
+                    f"{'count() AS total, ' if skip_combined_buckets else ''}{io_summary_cols}"
                     if fold_io_summary
                     else (
                         f"countIf({ofmt_expr} IS NOT NULL) AS io_count, "
@@ -3456,9 +3521,8 @@ def value_summary(
                     )
                 )
             )
-            io_tasks: list[tuple[str, Any]] = []
             if not fold_io_summary:
-                io_tasks.append(
+                residual_tasks.append(
                     (
                         "io_summary",
                         lambda: service.client.execute(
@@ -3472,7 +3536,7 @@ def value_summary(
                 f"({ctype_expr} IN ('image/jpeg', 'image/jpg', 'image/png', 'image/gif') "
                 f"OR ({ctype_expr} = '' AND {url_raster_ext_expr}))"
             )
-            io_tasks.extend(
+            residual_tasks.extend(
                 [
                     (
                         "io_formats",
@@ -3521,20 +3585,92 @@ def value_summary(
                     ),
                 ]
             )
-            io_res = trace.run_parallel(
-                io_tasks,
-                source="fact",
-                max_workers=len(io_tasks),
-                thread_name_prefix="hs-val-io",
+
+        residual_res = (
+            trace.run_parallel(
+                residual_tasks,
+                source=lambda key: residual_sources.get(key, "fact"),
+                max_workers=len(residual_tasks),
+                thread_name_prefix="hs-val-res",
             )
-            io_ser_rows = io_res["io_series"]
+            if residual_tasks
+            else {}
+        )
+        if deferred_reported is not None:
+            _apply_reported(deferred_reported["reported"], residual_res.get("fastly_reported_window"))
+        elif reported_future is not None and not reported_resolved:
+            reported, w_row = reported_future.result()
+            if w_row is not None and "_deferred_window" in w_row and reported is not None:
+                rep_s, rep_e = w_row["_deferred_window"]
+                rep_fn, rep_src = _reported_window_task(reported, rep_s, rep_e)
+                _apply_reported(reported, trace.run("fastly_reported_window", rep_fn, source=rep_src))
+            else:
+                _apply_reported(reported, w_row)
+
+        if "security" in wanted:
+            threat_ts: list[dict[str, Any]] = []
+            for b in buckets:
+                t_str = safe_iso(b["bucket"])
+                if int(b.get("waf_blocked") or 0):
+                    threat_ts.append({"time": t_str, "value": int(b["waf_blocked"]), "category": "blocked"})
+                if int(b.get("waf_logged") or 0):
+                    threat_ts.append({"time": t_str, "value": int(b["waf_logged"]), "category": "logged"})
+            sig_rows = residual_res.get("security_top_signals") or []
+            top_signals = [{"signal": str(r["signal"]), "count": int(r["cnt"])} for r in sig_rows]
+            result["security"] = {
+                "total_requests": total_requests,
+                "waf_inspected": _sec_sum("waf_inspected") if has_waf else 0,
+                "waf_blocked": _sec_sum("waf_blocked") if has_waf else None,
+                "waf_logged": _sec_sum("waf_logged") if has_waf else None,
+                "waf_passed": _sec_sum("waf_passed") if has_waf else None,
+                "threat_time_series": threat_ts,
+                "top_waf_signals": top_signals,
+            }
+
+        if "network" in wanted:
+
+            def complete(field: str) -> bool:
+                return total_requests > 0 and sum(int(b.get(field) or 0) for b in buckets) == total_requests
+
+            result["network"] = _shape_raw_network_buckets(
+                buckets,
+                total_requests,
+                has_protocol=any(int(b.get("proto_sample_cnt") or 0) > 0 for b in buckets),
+                has_is_ssl=complete("tls_sample_cnt"),
+                has_ipv6=complete("ipv6_sample_cnt"),
+            )
+
+        if "bots" in wanted:
+            top_bots_list: list[dict[str, Any]] = []
+            if bot_req > 0:
+                tb_rows = residual_res.get("top_bots") or []
+                top_bots_list = [{"name": str(r["name"]), "count": int(r["cnt"])} for r in tb_rows]
+            elif ua_cnt > 0:
+                ua_rows = residual_res.get("bot_uas") or []
+                if ua_rows:
+                    classified = hs_security.classify_ua_counts(ua_rows, 10)
+                    top_bots_list = [{"name": str(b["name"]), "count": int(b["request_count"])} for b in classified]
+                    use_primary = hasattr(build_matcher, "_mock_name") or bool(load_source("well-known-bots"))
+                    match_ua = build_matcher() if use_primary else build_well_known_bots_matcher()
+                    bot_req = sum(int(r.get("cnt") or 0) for r in ua_rows if r.get("ua") and match_ua(str(r["ua"])))
+            ver_out = ver_bots if (has_waf or waf_sig_cnt > 0 or ver_bots > 0) else None
+            result["bots"] = {
+                "total_requests": total_requests,
+                "bot_requests": bot_req,
+                "verified_bots": ver_out,
+                "top_bots": top_bots_list,
+            }
+
+        if "io" in wanted:
+            io_ser_rows = residual_res["io_series"]
             if fold_io_summary:
 
                 def _sum_opt_int(key: str) -> int | None:
                     vals = [int(r[key]) for r in io_ser_rows if r.get(key) is not None]
                     return sum(vals) if vals else None
 
-                total_requests = sum(int(r.get("total") or 0) for r in io_ser_rows)
+                if skip_combined_buckets:
+                    total_requests = sum(int(r.get("total") or 0) for r in io_ser_rows)
                 io_s: dict[str, Any] = {
                     "image_requests": sum(int(r.get("image_requests") or 0) for r in io_ser_rows),
                     "image_bytes": _sum_opt_int("image_bytes"),
@@ -3547,7 +3683,7 @@ def value_summary(
                     "io_pair_count": _sum_opt_int("io_pair_count"),
                 }
             else:
-                io_sum_rows = io_res["io_summary"]
+                io_sum_rows = residual_res["io_summary"]
                 io_s = io_sum_rows[0] if io_sum_rows else {}
             io_count = int(io_s.get("io_count") or 0)
             img_count = int(io_s.get("image_requests") or 0)
@@ -3557,7 +3693,7 @@ def value_summary(
             in_b = io_s.get("input_bytes")
             out_b = io_s.get("output_bytes")
             actual_saved = io_s.get("actual_saved") if has_io_pairs else None
-            fmt_rows = io_res["io_formats"]
+            fmt_rows = residual_res["io_formats"]
             fmt_total = sum(int(r.get("cnt") or 0) for r in fmt_rows)
             fmt_dist = [
                 {
@@ -3571,8 +3707,8 @@ def value_summary(
             modern_cnt = sum(
                 int(r["cnt"]) for r in fmt_rows if str(r.get("format", "")).lower() in ("webp", "avif", "jpegxl", "jxl")
             )
-            opp_rows = io_res["io_opportunities"]
-            conv_rows = io_res["io_conversions"]
+            opp_rows = residual_res["io_opportunities"]
+            conv_rows = residual_res["io_conversions"]
             io_ts = [{"time": safe_iso(r["bucket"]), "value": int(r["io_count"])} for r in io_ser_rows]
             io_bw_ts = [
                 {"time": safe_iso(r["bucket"]), "value": int(r["io_bytes"])}
