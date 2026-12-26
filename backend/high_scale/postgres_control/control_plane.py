@@ -194,6 +194,16 @@ CREATE TABLE IF NOT EXISTS high_scale_source_activity_hours (
     accepted_rows BIGINT NOT NULL, size_bytes BIGINT NOT NULL, log_lines BIGINT,
     PRIMARY KEY (service_id, hour)
 );
+CREATE TABLE IF NOT EXISTS high_scale_insights_hour_history (
+    service_id TEXT NOT NULL, del_gen BIGINT NOT NULL CHECK (del_gen >= 0),
+    table_name TEXT NOT NULL, hour_epoch BIGINT NOT NULL,
+    empty BOOLEAN NOT NULL, row_count BIGINT, batch_checksum TEXT,
+    earliest TIMESTAMPTZ, hour_total DOUBLE PRECISION, min_sample_prob DOUBLE PRECISION,
+    invalid_status BIGINT, captured BIGINT, insight_mask BIGINT,
+    requests BIGINT NOT NULL CHECK (requests >= 0),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (service_id, del_gen, table_name, hour_epoch)
+);
 -- Minute-bucketed billing rollup for source_deleted rows; offsets stay in [0, 60) to avoid float8 epoch loss.
 CREATE TABLE IF NOT EXISTS high_scale_source_deleted_rollups (
     service_id TEXT NOT NULL, domain TEXT NOT NULL,

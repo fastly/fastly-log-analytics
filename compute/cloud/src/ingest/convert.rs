@@ -2182,7 +2182,18 @@ impl SummaryBatchWriter {
         null_counts: bool,
         zstd_level: i32,
     ) -> Result<Self, String> {
-        let mut properties = writer_properties(&schema, metadata, None, true, zstd_level)?;
+        Self::try_new_with_options(schema, metadata, null_counts, true, zstd_level)
+    }
+
+    pub(crate) fn try_new_with_options(
+        schema: SchemaRef,
+        metadata: Vec<KeyValue>,
+        null_counts: bool,
+        lean_summary_stats: bool,
+        zstd_level: i32,
+    ) -> Result<Self, String> {
+        let mut properties =
+            writer_properties(&schema, metadata, None, lean_summary_stats, zstd_level)?;
         let valued = properties
             .clone()
             .into_builder()
@@ -2207,17 +2218,29 @@ impl SummaryBatchWriter {
     }
 
     pub(crate) fn write_row_group(&mut self, batch: &RecordBatch) -> Result<(), String> {
-        if batch.num_rows() == 0 {
+        self.write_row_group_with(batch.num_rows(), |i, _| Ok(batch.column(i).clone()))
+    }
+
+    pub(crate) fn write_row_group_with(
+        &mut self,
+        num_rows: usize,
+        mut col_fn: impl FnMut(usize, &Field) -> Result<ArrayRef, String>,
+    ) -> Result<(), String> {
+        if num_rows == 0 {
             return Ok(());
         }
         let mut row_group = self.file.next_row_group().map_err(|_| "parquet_write")?;
-        for ((field, values), slots) in self
+        for (idx, (field, slots)) in self
             .schema
             .fields()
             .iter()
-            .zip(batch.columns())
             .zip(&mut self.columns)
+            .enumerate()
         {
+            let values = col_fn(idx, field)?;
+            if values.len() != num_rows {
+                return Err("parquet_write".into());
+            }
             let codec_idx = usize::from(values.null_count() == values.len());
             let factory = match &mut slots[codec_idx] {
                 Some(factory) => factory,
@@ -2231,9 +2254,10 @@ impl SummaryBatchWriter {
                 .ok()
                 .and_then(|mut writers| writers.pop())
                 .ok_or("parquet_writer")?;
-            for leaf in compute_leaves(field, values).map_err(|_| "parquet_write")? {
+            for leaf in compute_leaves(field, &values).map_err(|_| "parquet_write")? {
                 writer.write(&leaf).map_err(|_| "parquet_write")?;
             }
+            drop(values);
             writer
                 .close()
                 .and_then(|chunk| chunk.append_to_row_group(&mut row_group))
@@ -2426,6 +2450,134 @@ mod tests {
         let read: Vec<RecordBatch> = reader.build().unwrap().map(|b| b.unwrap()).collect();
         assert_eq!(read.len(), 1);
         assert_eq!(read[0].columns(), batch.columns());
+    }
+
+    #[test]
+    fn summary_row_groups_with_full_stats_keep_chunk_stats_offset_index_and_metadata() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("event_id", DataType::Utf8, true),
+            Field::new("empty", DataType::Int64, true),
+            Field::new("score", DataType::Float64, true),
+        ]));
+        let metadata = vec![KeyValue::new(
+            "flp_schema".into(),
+            SCHEMA_VERSION.to_string(),
+        )];
+        let mut writer =
+            SummaryBatchWriter::try_new_with_options(schema.clone(), metadata, true, false, 1)
+                .unwrap();
+        let mut prev: Option<std::sync::Weak<dyn Array>> = None;
+        let mut seen_cols = 0usize;
+        writer
+            .write_row_group_with(2, |idx, field| {
+                assert_eq!(field, schema.field(idx));
+                if let Some(weak) = prev.take() {
+                    assert!(
+                        weak.upgrade().is_none(),
+                        "previous column ArrayRef must be dropped before requesting column {idx}"
+                    );
+                }
+                let arr: ArrayRef = match idx {
+                    0 => Arc::new(
+                        TimestampMillisecondArray::from(vec![
+                            Some(1_700_000_000_000),
+                            Some(1_700_000_001_000),
+                        ])
+                        .with_timezone("UTC"),
+                    ),
+                    1 => Arc::new(StringArray::from(vec![Some("e1"), Some("e2")])),
+                    2 => Arc::new(Int64Array::from(vec![None, None])),
+                    3 => Arc::new(Float64Array::from(vec![Some(1.5), None])),
+                    _ => unreachable!("unexpected column {idx}"),
+                };
+                prev = Some(Arc::downgrade(&arr));
+                seen_cols += 1;
+                Ok(arr)
+            })
+            .unwrap();
+        assert_eq!(seen_cols, schema.fields().len());
+        assert!(prev.unwrap().upgrade().is_none());
+
+        let file = bytes::Bytes::from(writer.finish().unwrap());
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+        let meta = reader.metadata();
+        assert_eq!(meta.file_metadata().num_rows(), 2);
+        let kv = meta.file_metadata().key_value_metadata().unwrap();
+        assert!(kv
+            .iter()
+            .any(|p| p.key == "flp_schema" && p.value.as_deref() == Some(SCHEMA_VERSION)));
+        assert!(kv
+            .iter()
+            .any(|p| p.key == "ARROW:schema" && p.value.as_deref().is_some_and(|v| !v.is_empty())));
+        let rg = meta.row_group(0);
+        let zstd = Compression::ZSTD(ZstdLevel::try_new(1).unwrap());
+        assert_eq!(
+            rg.columns()
+                .iter()
+                .map(|c| c.compression())
+                .collect::<Vec<_>>(),
+            vec![zstd, zstd, Compression::UNCOMPRESSED, zstd]
+        );
+        for idx in 0..schema.fields().len() {
+            let col = rg.column(idx);
+            assert!(
+                col.statistics().is_some(),
+                "column {idx} missing chunk stats"
+            );
+            assert!(
+                col.offset_index_offset().is_some() && col.offset_index_length().is_some(),
+                "column {idx} missing offset index"
+            );
+        }
+        assert!(rg
+            .column(0)
+            .encodings()
+            .any(|e| e == Encoding::DELTA_BINARY_PACKED));
+        let read: Vec<RecordBatch> = reader.build().unwrap().map(|b| b.unwrap()).collect();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].num_rows(), 2);
+        assert_eq!(read[0].schema().fields(), schema.fields());
+    }
+
+    #[test]
+    fn summary_row_groups_with_full_stats_handles_zero_rows() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("event_id", DataType::Utf8, true),
+        ]));
+        let metadata = vec![KeyValue::new(
+            "flp_schema".into(),
+            SCHEMA_VERSION.to_string(),
+        )];
+        let mut writer =
+            SummaryBatchWriter::try_new_with_options(schema.clone(), metadata, true, false, 1)
+                .unwrap();
+        writer
+            .write_row_group_with(0, |_, _| panic!("col_fn must not run for 0 rows"))
+            .unwrap();
+        let file = bytes::Bytes::from(writer.finish().unwrap());
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+        let meta = reader.metadata();
+        assert_eq!(meta.file_metadata().num_rows(), 0);
+        assert_eq!(meta.num_row_groups(), 0);
+        assert_eq!(reader.schema().fields(), schema.fields());
+        let kv = meta.file_metadata().key_value_metadata().unwrap();
+        assert!(kv
+            .iter()
+            .any(|p| p.key == "flp_schema" && p.value.as_deref() == Some(SCHEMA_VERSION)));
+        assert!(kv
+            .iter()
+            .any(|p| p.key == "ARROW:schema" && p.value.as_deref().is_some_and(|v| !v.is_empty())));
+        assert_eq!(reader.build().unwrap().count(), 0);
     }
 
     #[test]

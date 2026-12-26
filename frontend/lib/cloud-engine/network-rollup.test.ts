@@ -2189,13 +2189,13 @@ describe("filtered_net status-filtered network rollups", () => {
       ),
     ).toBeNull();
 
-    // Mixed range: window 0 has filtered_net*, window 1 is legacy -> null.
+    // All-legacy range: both windows missing filtered_net* -> null without residual fetches.
     const w0 = WINDOWS[0];
     const w1 = WINDOWS[1];
-    const mixedSource = fixtureSource(
+    const legacySource = fixtureSource(
       [fixturePage(RAW.slice(0, 2))],
       {
-        [w0.key]: buildFilteredNetSummary({ startMs: Date.parse(w0.start) }),
+        [w0.key]: buildFilteredNetSummary({ startMs: Date.parse(w0.start), includeFilteredNet: false, includeFilteredNetSeries: false }),
         [w1.key]: buildFilteredNetSummary({ startMs: Date.parse(w1.start), includeFilteredNet: false, includeFilteredNetSeries: false }),
       },
       { json: [], files: [] },
@@ -2205,9 +2205,10 @@ describe("filtered_net status-filtered network rollups", () => {
       await networkFromRollup(
         "/api/network/bundle",
         { start_time: w0.start, end_time: w1.end, bucket_seconds: 900, sections: unifiedSections, filters: status200 },
-        mixedSource,
+        legacySource,
       ),
     ).toBeNull();
+    expect(legacySource.log.files).toEqual([w0.key, w1.key]);
 
     // Missing city or quality rows on filtered bundle omit those fields cleanly so NetworkClient can fall back.
     const partialMapBundle = await networkFromRollup(
@@ -2895,5 +2896,183 @@ describe("filtered_net status-filtered network rollups", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("replans only legacy bundles onto createNetworkFilteredResidual in a mixed rollout window", async () => {
+    const w0 = WINDOWS[0];
+    const w1 = WINDOWS[1];
+    const w0Buf = buildFilteredNetSummary({
+      startMs: Date.parse(w0.start),
+      truncatedFields: ["filtered_net/status:country"],
+    });
+    const w1LegacyBuf = buildFilteredNetSummary({
+      startMs: Date.parse(w1.start),
+      includeFilteredNet: false,
+      includeFilteredNetSeries: false,
+    });
+    const w1Start = Date.parse(w1.start);
+    const r1Buf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(w1Start + 10_000), new Date(w1Start + 20_000)] },
+        { name: "status", type: "INT64", data: [BigInt(200), BigInt(404)] },
+        { name: "cache", type: "STRING", data: ["HIT", "MISS"] },
+        { name: "resp_bytes", type: "INT64", data: [BigInt(2000), BigInt(900)] },
+        { name: "resp_body_size", type: "INT64", data: [BigInt(2000), BigInt(900)] },
+        { name: "country", type: "STRING", data: ["US", "DE"] },
+        { name: "city", type: "STRING", data: ["Ashburn", "Frankfurt"] },
+        { name: "region", type: "STRING", data: ["VA", "HE"] },
+        { name: "asn", type: "INT64", data: [BigInt(13335), BigInt(64512)] },
+        { name: "as_name", type: "STRING", data: ["CLOUDFLARENET", "TEST-AS"] },
+        { name: "pop", type: "STRING", data: ["IAD", "FRA"] },
+        { name: "proto", type: "STRING", data: ["HTTP/2", "HTTP/2"] },
+        { name: "transport", type: "STRING", data: ["tcp", "tcp"] },
+        { name: "rtt", type: "DOUBLE", data: [20_000, 200_000] },
+        { name: "ploss", type: "DOUBLE", data: [0.01, 0.2] },
+        { name: "retrans", type: "INT64", data: [BigInt(0), BigInt(1)] },
+        { name: "sample_prob", type: "DOUBLE", data: [null, null] },
+      ],
+    });
+    const r0 = { ...RAW[0], size: 1024 };
+    const r1 = { ...RAW[1], size: r1Buf.byteLength };
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const src = {
+        ...fixtureSource(
+          [fixturePage([r0, r1])],
+          { [w0.key]: w0Buf, [w1.key]: w1LegacyBuf, [r1.key]: r1Buf },
+          { json: [], files: [] },
+          [fixturePage([w0, w1])],
+        ),
+        cacheScope: "filtered-net-mixed-rollout-replan",
+      };
+      const result = await networkFromRollup(
+        "/api/network/bundle",
+        {
+          start_time: w0.start,
+          end_time: w1.end,
+          bucket_seconds: 900,
+          top_n: 30,
+          region_country: "US",
+          sections: unifiedSections,
+          filters: status200,
+        },
+        src,
+      ) as {
+        health: {
+          summary: { total_requests: number };
+          by_country: Array<{ country: string; reqs: number }>;
+          rollup: { lower_bound: string[] };
+        };
+        pop_health: Array<{ pop: string; requests: number }>;
+        transport: { total_requests: number };
+      } | null;
+
+      expect(result).not.toBeNull();
+      expect(src.log.files).toEqual([w0.key, w1.key, r1.key]);
+      expect(src.log.files).not.toContain(r0.key);
+      expect(result!.health.summary.total_requests).toBe(11);
+      expect(result!.health.by_country).toMatchObject([{ country: "US", reqs: 11 }]);
+      expect(result!.health.rollup.lower_bound).toContain("by_country");
+      expect(result!.pop_health).toMatchObject([{ pop: "IAD", requests: 11 }]);
+      expect(result!.transport.total_requests).toBe(11);
+      const rejectWarns = warnSpy.mock.calls.filter((call) =>
+        String(call[0]).includes("fla: filtered_net rejected part"),
+      );
+      expect(rejectWarns).toHaveLength(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("returns null with zero residual raw fetches when all bundles lack filtered_net*", async () => {
+    const w0 = WINDOWS[0];
+    const w1 = WINDOWS[1];
+    const fetchRange = vi.fn(async () => {
+      throw new Error("residual range fetch must not run when all bundles lack filtered_net*");
+    });
+    const src = {
+      ...fixtureSource(
+        [fixturePage(RAW.slice(0, 2))],
+        {
+          [w0.key]: buildFilteredNetSummary({
+            startMs: Date.parse(w0.start),
+            includeFilteredNet: false,
+            includeFilteredNetSeries: false,
+          }),
+          [w1.key]: buildFilteredNetSummary({
+            startMs: Date.parse(w1.start),
+            includeFilteredNet: false,
+            includeFilteredNetSeries: false,
+          }),
+        },
+        { json: [], files: [] },
+        [fixturePage([w0, w1])],
+      ),
+      cacheScope: "filtered-net-all-legacy-no-residual",
+      fetchRange,
+    };
+
+    const result = await networkFromRollup(
+      "/api/network/bundle",
+      {
+        start_time: w0.start,
+        end_time: w1.end,
+        bucket_seconds: 900,
+        top_n: 30,
+        region_country: "US",
+        sections: unifiedSections,
+        filters: status200,
+      },
+      src,
+    );
+    expect(result).toBeNull();
+    expect(src.log.files).toEqual([w0.key, w1.key]);
+    expect(fetchRange).not.toHaveBeenCalled();
+  });
+
+  it("stays 100% summary-first with zero residual fetches when all bundles carry filtered_net*", async () => {
+    const w0 = WINDOWS[0];
+    const w1 = WINDOWS[1];
+    const fetchRange = vi.fn(async () => {
+      throw new Error("residual range fetch must not run when all bundles carry filtered_net*");
+    });
+    const src = {
+      ...fixtureSource(
+        [fixturePage(RAW.slice(0, 2))],
+        {
+          [w0.key]: buildFilteredNetSummary({ startMs: Date.parse(w0.start) }),
+          [w1.key]: buildFilteredNetSummary({ startMs: Date.parse(w1.start) }),
+        },
+        { json: [], files: [] },
+        [fixturePage([w0, w1])],
+      ),
+      cacheScope: "filtered-net-all-valid-summary-first",
+      fetchRange,
+    };
+
+    const result = await networkFromRollup(
+      "/api/network/bundle",
+      {
+        start_time: w0.start,
+        end_time: w1.end,
+        bucket_seconds: 900,
+        top_n: 30,
+        region_country: "US",
+        sections: unifiedSections,
+        filters: status200,
+      },
+      src,
+    ) as {
+      health: { summary: { total_requests: number } };
+      pop_health: Array<{ pop: string; requests: number }>;
+      transport: { total_requests: number };
+    } | null;
+
+    expect(result).not.toBeNull();
+    expect(result!.health.summary.total_requests).toBe(20);
+    expect(result!.pop_health).toMatchObject([{ pop: "IAD", requests: 20 }]);
+    expect(result!.transport.total_requests).toBe(20);
+    expect(src.log.files).toEqual([w0.key, w1.key]);
+    expect(fetchRange).not.toHaveBeenCalled();
   });
 });

@@ -2702,3 +2702,332 @@ fn read_live_multi_pages_prunes_expired_binds_cursor_and_detects_rewrite() {
     assert!(flushed.rows_by_kind["cron_runs"].is_empty());
     assert!(flushed.rows_by_kind["ingest_files"].is_empty());
 }
+
+fn write_raw_parquet(batch: &arrow_array::RecordBatch) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(&mut out, batch.schema(), None).unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+    out
+}
+
+#[test]
+fn columnar_compact_round_trips_all_kinds_and_preserves_metadata() {
+    use crate::ingest::convert::{Kind, SCHEMA_VERSION};
+    use arrow_schema::{DataType, TimeUnit};
+    use parquet::basic::{Compression, Encoding, ZstdLevel};
+
+    let zstd = Compression::ZSTD(ZstdLevel::try_new(1).unwrap());
+    for kind in LogKind::ALL {
+        let cols = schema::columns(kind);
+        let row0: Value =
+            Value::Object(cols.iter().map(|c| (c.id.to_string(), sample(c))).collect());
+        let row1: Value = Value::Object(
+            cols.iter()
+                .map(|c| {
+                    let v = match c.kind {
+                        Kind::Utf8 => json!(format!("w-{}", c.id)),
+                        Kind::Int64 | Kind::TimestampMs => json!(1_700_000_000_999_i64),
+                        Kind::Float64 => json!(2.25),
+                        Kind::Bool => json!(false),
+                    };
+                    (c.id.to_string(), v)
+                })
+                .collect(),
+        );
+        let input = schema::to_parquet(kind, &[row0, row1]).unwrap();
+        let batches = schema::read_batches(kind, input).unwrap();
+        assert_eq!(batches.len(), 1, "{kind:?}");
+        let order = [(0u32, 1u32), (0u32, 0u32)];
+        let merged = schema::write_merged_batches(kind, &batches, &order).unwrap();
+        assert_eq!(
+            schema::parquet_row_count(kind, merged.clone()).unwrap(),
+            order.len() as u64,
+            "{kind:?}"
+        );
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(merged)).unwrap();
+        let meta = reader.metadata();
+        let kv = meta.file_metadata().key_value_metadata().unwrap();
+        assert!(
+            kv.iter()
+                .any(|p| p.key == "flp_schema" && p.value.as_deref() == Some(SCHEMA_VERSION)),
+            "{kind:?} missing flp_schema"
+        );
+        assert!(
+            kv.iter()
+                .any(|p| p.key == "ARROW:schema"
+                    && p.value.as_deref().is_some_and(|v| !v.is_empty())),
+            "{kind:?} missing ARROW:schema"
+        );
+        let rg = meta.row_group(0);
+        for (idx, col) in cols.iter().enumerate() {
+            let chunk = rg.column(idx);
+            assert_eq!(chunk.compression(), zstd, "{kind:?} {}", col.id);
+            assert!(
+                chunk.statistics().is_some(),
+                "{kind:?} {} missing chunk stats",
+                col.id
+            );
+            assert!(
+                chunk.offset_index_offset().is_some() && chunk.offset_index_length().is_some(),
+                "{kind:?} {} missing offset index",
+                col.id
+            );
+            if col.id == "timestamp" {
+                assert!(
+                    chunk
+                        .encodings()
+                        .any(|e| e == Encoding::DELTA_BINARY_PACKED),
+                    "{kind:?} timestamp missing DELTA_BINARY_PACKED"
+                );
+            }
+        }
+
+        let read: Vec<arrow_array::RecordBatch> =
+            reader.build().unwrap().map(|b| b.unwrap()).collect();
+        assert_eq!(read.len(), 1, "{kind:?}");
+        let batch = &read[0];
+        assert_eq!(batch.num_rows(), 2, "{kind:?}");
+        assert_eq!(batch.num_columns(), cols.len(), "{kind:?}");
+        for (idx, col) in cols.iter().enumerate() {
+            let arr = batch.column(idx);
+            assert_eq!(batch.schema().field(idx).name(), col.id);
+            match col.kind {
+                Kind::Utf8 => {
+                    let s = arr.as_any().downcast_ref::<StringArray>().unwrap();
+                    assert_eq!(s.value(0), format!("w-{}", col.id));
+                    assert_eq!(s.value(1), format!("v-{}", col.id));
+                }
+                Kind::Int64 => {
+                    let i = arr.as_any().downcast_ref::<Int64Array>().unwrap();
+                    assert_eq!(i.value(0), 1_700_000_000_999);
+                    assert_eq!(i.value(1), 1_700_000_000_123);
+                }
+                Kind::TimestampMs => {
+                    assert_eq!(
+                        batch.schema().field(idx).data_type(),
+                        &DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                        "{kind:?} {}",
+                        col.id
+                    );
+                    let ts = arr
+                        .as_any()
+                        .downcast_ref::<TimestampMillisecondArray>()
+                        .unwrap();
+                    assert_eq!(ts.value(0), 1_700_000_000_999);
+                    assert_eq!(ts.value(1), 1_700_000_000_123);
+                }
+                Kind::Float64 => {
+                    let f = arr.as_any().downcast_ref::<Float64Array>().unwrap();
+                    assert_eq!(f.value(0), 2.25);
+                    assert_eq!(f.value(1), 1.5);
+                }
+                Kind::Bool => {
+                    let b = arr.as_any().downcast_ref::<BooleanArray>().unwrap();
+                    assert!(!b.value(0));
+                    assert!(b.value(1));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn columnar_compact_handles_schema_evolution_wrong_types_extra_cols_and_empty_match() {
+    use arrow_array::RecordBatch;
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    use parquet::basic::Compression;
+    use std::sync::Arc;
+
+    let ts_field = || {
+        Field::new(
+            "timestamp",
+            DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+            true,
+        )
+    };
+
+    // FosUsage schema evolution (missing `harness` in batch 0, populated in batch 1) plus unknown extra column.
+    let old_fos = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            ts_field(),
+            Field::new("event_id", DataType::Utf8, true),
+            Field::new("op", DataType::Utf8, true),
+            Field::new("op_count", DataType::Int64, true),
+            Field::new("est_cost_usd", DataType::Float64, true),
+            Field::new("unknown_extra", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(TimestampMillisecondArray::from(vec![Some(1000)]).with_timezone("UTC")),
+            Arc::new(StringArray::from(vec![Some("e0")])),
+            Arc::new(StringArray::from(vec![Some("GET")])),
+            Arc::new(Int64Array::from(vec![Some(5)])),
+            Arc::new(Float64Array::from(vec![Some(f64::NAN)])),
+            Arc::new(StringArray::from(vec![Some("drop-me")])),
+        ],
+    )
+    .unwrap();
+    let new_fos = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("harness", DataType::Utf8, true),
+            Field::new("op", DataType::Int64, true),
+            Field::new("op_count", DataType::Utf8, true),
+            Field::new("est_cost_usd", DataType::Float64, true),
+            Field::new("event_id", DataType::Utf8, true),
+            // Omit UTC timezone on input to verify write_merged_batches restores Some("UTC").
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Millisecond, None),
+                true,
+            ),
+        ])),
+        vec![
+            Arc::new(StringArray::from(vec![Some("c1-p10-s1")])),
+            Arc::new(Int64Array::from(vec![Some(99)])),
+            Arc::new(StringArray::from(vec![Some("bad")])),
+            Arc::new(Float64Array::from(vec![Some(f64::INFINITY)])),
+            Arc::new(StringArray::from(vec![Some("e1")])),
+            Arc::new(TimestampMillisecondArray::from(vec![Some(2000)])),
+        ],
+    )
+    .unwrap();
+
+    let mut fos_batches =
+        schema::read_batches(LogKind::FosUsage, write_raw_parquet(&old_fos)).unwrap();
+    assert!(
+        fos_batches[0].column_by_name("unknown_extra").is_none(),
+        "unknown extra column must be dropped by projection"
+    );
+    fos_batches
+        .extend(schema::read_batches(LogKind::FosUsage, write_raw_parquet(&new_fos)).unwrap());
+    let fos_order = [(0u32, 0u32), (1u32, 0u32)];
+    let fos_merged =
+        schema::write_merged_batches(LogKind::FosUsage, &fos_batches, &fos_order).unwrap();
+    assert_eq!(
+        schema::parquet_row_count(LogKind::FosUsage, fos_merged.clone()).unwrap(),
+        fos_order.len() as u64
+    );
+
+    let fos_reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(fos_merged)).unwrap();
+    let fos_rg = fos_reader.metadata().row_group(0);
+    let fos_cols = schema::columns(LogKind::FosUsage);
+    let absent_idx = fos_cols.iter().position(|c| c.id == "caller").unwrap();
+    assert_eq!(
+        fos_rg.column(absent_idx).compression(),
+        Compression::UNCOMPRESSED
+    );
+    let fos_out = fos_reader.build().unwrap().next().unwrap().unwrap();
+    assert_eq!(
+        fos_out
+            .schema()
+            .field_with_name("timestamp")
+            .unwrap()
+            .data_type(),
+        &DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into()))
+    );
+    let harness = fos_out
+        .column_by_name("harness")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert!(harness.is_null(0));
+    assert_eq!(harness.value(1), "c1-p10-s1");
+    let op = fos_out
+        .column_by_name("op")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(op.value(0), "GET");
+    assert!(op.is_null(1), "wrong-typed op must be nulled");
+    let op_count = fos_out
+        .column_by_name("op_count")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(op_count.value(0), 5);
+    assert!(op_count.is_null(1), "wrong-typed op_count must be nulled");
+    let est_cost = fos_out
+        .column_by_name("est_cost_usd")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    // Raw f64 preserves NaN and +Inf without JSON conversion.
+    assert!(est_cost.value(0).is_nan());
+    assert!(est_cost.value(1).is_infinite() && est_cost.value(1).is_sign_positive());
+
+    // CronRuns schema evolution (missing `idle_ticks` in batch 0, populated in batch 1).
+    let old_cron = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            ts_field(),
+            Field::new("event_id", DataType::Utf8, true),
+            Field::new("cron_kind", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(TimestampMillisecondArray::from(vec![Some(1000)]).with_timezone("UTC")),
+            Arc::new(StringArray::from(vec![Some("c0")])),
+            Arc::new(StringArray::from(vec![Some("request_ingest")])),
+        ],
+    )
+    .unwrap();
+    let new_cron = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            ts_field(),
+            Field::new("event_id", DataType::Utf8, true),
+            Field::new("idle_ticks", DataType::Int64, true),
+        ])),
+        vec![
+            Arc::new(TimestampMillisecondArray::from(vec![Some(2000)]).with_timezone("UTC")),
+            Arc::new(StringArray::from(vec![Some("c1")])),
+            Arc::new(Int64Array::from(vec![Some(7)])),
+        ],
+    )
+    .unwrap();
+    let mut cron_batches =
+        schema::read_batches(LogKind::CronRuns, write_raw_parquet(&old_cron)).unwrap();
+    cron_batches
+        .extend(schema::read_batches(LogKind::CronRuns, write_raw_parquet(&new_cron)).unwrap());
+    let cron_order = [(0u32, 0u32), (1u32, 0u32)];
+    let cron_merged =
+        schema::write_merged_batches(LogKind::CronRuns, &cron_batches, &cron_order).unwrap();
+    assert_eq!(
+        schema::parquet_row_count(LogKind::CronRuns, cron_merged.clone()).unwrap(),
+        cron_order.len() as u64
+    );
+    let cron_out = parse_back(cron_merged);
+    let idle_ticks = cron_out
+        .column_by_name("idle_ticks")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert!(idle_ticks.is_null(0));
+    assert_eq!(idle_ticks.value(1), 7);
+
+    // Zero-row merge produces a valid canonical Parquet file with row count 0.
+    let empty = schema::write_merged_batches(LogKind::FosUsage, &fos_batches, &[]).unwrap();
+    assert_eq!(
+        schema::parquet_row_count(LogKind::FosUsage, empty).unwrap(),
+        0
+    );
+
+    // Zero matching canonical columns is rejected, matching parquet_row_count.
+    let unmatched = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("foo", DataType::Utf8, true)])),
+        vec![Arc::new(StringArray::from(vec![Some("bar")]))],
+    )
+    .unwrap();
+    let unmatched_bytes = write_raw_parquet(&unmatched);
+    assert_eq!(
+        schema::read_batches(LogKind::FosUsage, unmatched_bytes.clone()).unwrap_err(),
+        "parquet_unreadable"
+    );
+    assert_eq!(
+        schema::parquet_row_count(LogKind::FosUsage, unmatched_bytes).unwrap_err(),
+        "parquet_unreadable"
+    );
+}

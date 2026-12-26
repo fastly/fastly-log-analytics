@@ -4006,13 +4006,12 @@ def test_probe_detections_filter_in_a_time_free_prewhere(insight_id: str) -> Non
         assert prewhere.group(1) == _PROBE_PREWHERE
         assert sql.count("{probe_regex:String}") == 1
     else:
-        cand_sql, _ = client.queries()["low_and_slow_candidates"]
-        assert "url" not in cand_sql
-        assert "LIMIT 2001" in cand_sql
+        assert "low_and_slow_candidates" not in client.queries()
         ls_pre, ls_where = sql.split("FROM request_facts PREWHERE ", 1)[1].split(" WHERE (", 1)
         assert "service_id={service_id:String}" in ls_pre
         assert "event_timestamp >= {window_start:DateTime64(3)}" in ls_pre
-        assert "client_ip IN JSONExtract(" in ls_pre
+        assert "client_ip != ''" in ls_pre
+        assert "client_ip IN JSONExtract(" not in ls_pre
         assert _PROBE_PREWHERE not in ls_pre
         assert "multiSearchAnyCaseInsensitive" not in ls_pre
         assert _PROBE_PREWHERE in ls_where
@@ -4739,7 +4738,7 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
         "batch_window_url",
         "origin_ip_failure",
         "impossible_distance",
-        "low_and_slow_candidates",
+        "low_and_slow",
         "vary_fragmentation",
         "ddos_detection_events_buckets",
     }  # type: ignore[union-attr]

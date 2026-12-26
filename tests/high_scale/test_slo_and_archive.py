@@ -386,10 +386,11 @@ def test_archive_view_sql_filters_request_domain():
 
 
 @pytest.mark.parametrize("mask_ips", [False, True])
-def test_archive_query_recovers_timestamps_and_preserves_scope_and_redaction(monkeypatch, tmp_path, mask_ips):
+def test_archive_query_recovers_timestamps_and_preserves_scope_and_redaction(monkeypatch, mask_ips):
     chdb = pytest.importorskip("chdb.session")
-    db = chdb.Session(str(tmp_path))
+    db = chdb.Session()
     try:
+        db.query("DROP TABLE IF EXISTS archive_source")
         db.query(
             "CREATE TABLE archive_source (service_id Nullable(String), domain Nullable(String), "
             "timestamp Nullable(String), ts_ms Nullable(Int64), client_ip Nullable(String), "
@@ -475,6 +476,7 @@ def test_archive_query_recovers_timestamps_and_preserves_scope_and_redaction(mon
         assert by_url["/invalid"]["timestamp"] == "invalid"
         assert by_url["/null"]["timestamp"] is None and by_url["/null"]["event_timestamp"] is None
     finally:
+        db.query("DROP TABLE IF EXISTS archive_source")
         db.close()
 
 

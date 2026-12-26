@@ -1,9 +1,19 @@
 //! Column schemas and strict NDJSON → Parquet conversion for operational logs.
 
 use super::LogKind;
-use crate::ingest::convert::{rows_to_parquet, Column, Kind};
+use crate::ingest::convert::{
+    arrow_schema, rows_to_parquet, Column, Kind, SummaryBatchWriter, SCHEMA_VERSION,
+};
+use arrow_array::{
+    builder::{
+        BooleanBuilder, Float64Builder, Int64Builder, StringBuilder, TimestampMillisecondBuilder,
+    },
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
+    TimestampMillisecondArray,
+};
+use parquet::file::metadata::KeyValue;
 use serde_json::Value;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use Kind::{Bool, Float64, Int64, TimestampMs, Utf8};
 
@@ -239,6 +249,209 @@ pub fn from_parquet(kind: LogKind, bytes: Vec<u8>) -> Result<Vec<Value>, String>
         }
     }
     Ok(rows)
+}
+
+/// Reads only canonical columns for `kind`, failing if none match (matching `parquet_row_count`).
+pub(super) fn read_batches(kind: LogKind, bytes: Vec<u8>) -> Result<Vec<RecordBatch>, String> {
+    use parquet::arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, ProjectionMask};
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+        .map_err(|_| "parquet_unreadable".to_string())?;
+    let cols = columns(kind);
+    let roots: Vec<usize> = builder
+        .schema()
+        .fields()
+        .iter()
+        .enumerate()
+        .filter(|(_, field)| cols.iter().any(|c| c.id == field.name().as_str()))
+        .map(|(idx, _)| idx)
+        .collect();
+    if roots.is_empty() {
+        return Err("parquet_unreadable".into());
+    }
+    let mask = ProjectionMask::roots(builder.parquet_schema(), roots);
+    let reader = builder
+        .with_projection(mask)
+        .build()
+        .map_err(|_| "parquet_unreadable".to_string())?;
+    let mut batches = Vec::new();
+    for batch in reader {
+        let batch = batch.map_err(|_| "parquet_unreadable".to_string())?;
+        if batch.num_rows() > 0 {
+            batches.push(batch);
+        }
+    }
+    Ok(batches)
+}
+
+fn gather_column(
+    col: &Column,
+    field: &arrow_schema::Field,
+    batches: &[RecordBatch],
+    order: &[(u32, u32)],
+) -> ArrayRef {
+    let len = order.len();
+    match col.kind {
+        Utf8 => {
+            let arrays: Vec<Option<&StringArray>> = batches
+                .iter()
+                .map(|b| {
+                    b.column_by_name(col.id)
+                        .and_then(|a| a.as_any().downcast_ref::<StringArray>())
+                })
+                .collect();
+            let mut data_bytes = 0usize;
+            let mut any_valid = false;
+            for &(b, r) in order {
+                if let Some(arr) = arrays[b as usize] {
+                    let r = r as usize;
+                    if arr.is_valid(r) {
+                        any_valid = true;
+                        data_bytes += arr.value(r).len();
+                    }
+                }
+            }
+            if !any_valid {
+                return arrow_array::new_null_array(field.data_type(), len);
+            }
+            let mut builder = StringBuilder::with_capacity(len, data_bytes);
+            for &(b, r) in order {
+                match arrays[b as usize] {
+                    Some(arr) if arr.is_valid(r as usize) => {
+                        builder.append_value(arr.value(r as usize));
+                    }
+                    _ => builder.append_null(),
+                }
+            }
+            Arc::new(builder.finish())
+        }
+        Int64 => {
+            let arrays: Vec<Option<&Int64Array>> = batches
+                .iter()
+                .map(|b| {
+                    b.column_by_name(col.id)
+                        .and_then(|a| a.as_any().downcast_ref::<Int64Array>())
+                })
+                .collect();
+            if !order
+                .iter()
+                .any(|&(b, r)| arrays[b as usize].is_some_and(|arr| arr.is_valid(r as usize)))
+            {
+                return arrow_array::new_null_array(field.data_type(), len);
+            }
+            let mut builder = Int64Builder::with_capacity(len);
+            for &(b, r) in order {
+                match arrays[b as usize] {
+                    Some(arr) if arr.is_valid(r as usize) => {
+                        builder.append_value(arr.value(r as usize));
+                    }
+                    _ => builder.append_null(),
+                }
+            }
+            Arc::new(builder.finish())
+        }
+        TimestampMs => {
+            let arrays: Vec<Option<&TimestampMillisecondArray>> = batches
+                .iter()
+                .map(|b| {
+                    b.column_by_name(col.id)
+                        .and_then(|a| a.as_any().downcast_ref::<TimestampMillisecondArray>())
+                })
+                .collect();
+            if !order
+                .iter()
+                .any(|&(b, r)| arrays[b as usize].is_some_and(|arr| arr.is_valid(r as usize)))
+            {
+                return arrow_array::new_null_array(field.data_type(), len);
+            }
+            // Restore UTC timezone stripped when a source file omits Arrow timezone metadata.
+            let mut builder = TimestampMillisecondBuilder::with_capacity(len).with_timezone("UTC");
+            for &(b, r) in order {
+                match arrays[b as usize] {
+                    Some(arr) if arr.is_valid(r as usize) => {
+                        builder.append_value(arr.value(r as usize));
+                    }
+                    _ => builder.append_null(),
+                }
+            }
+            Arc::new(builder.finish())
+        }
+        Float64 => {
+            let arrays: Vec<Option<&Float64Array>> = batches
+                .iter()
+                .map(|b| {
+                    b.column_by_name(col.id)
+                        .and_then(|a| a.as_any().downcast_ref::<Float64Array>())
+                })
+                .collect();
+            if !order
+                .iter()
+                .any(|&(b, r)| arrays[b as usize].is_some_and(|arr| arr.is_valid(r as usize)))
+            {
+                return arrow_array::new_null_array(field.data_type(), len);
+            }
+            let mut builder = Float64Builder::with_capacity(len);
+            for &(b, r) in order {
+                match arrays[b as usize] {
+                    Some(arr) if arr.is_valid(r as usize) => {
+                        builder.append_value(arr.value(r as usize));
+                    }
+                    _ => builder.append_null(),
+                }
+            }
+            Arc::new(builder.finish())
+        }
+        Bool => {
+            let arrays: Vec<Option<&BooleanArray>> = batches
+                .iter()
+                .map(|b| {
+                    b.column_by_name(col.id)
+                        .and_then(|a| a.as_any().downcast_ref::<BooleanArray>())
+                })
+                .collect();
+            if !order
+                .iter()
+                .any(|&(b, r)| arrays[b as usize].is_some_and(|arr| arr.is_valid(r as usize)))
+            {
+                return arrow_array::new_null_array(field.data_type(), len);
+            }
+            let mut builder = BooleanBuilder::with_capacity(len);
+            for &(b, r) in order {
+                match arrays[b as usize] {
+                    Some(arr) if arr.is_valid(r as usize) => {
+                        builder.append_value(arr.value(r as usize));
+                    }
+                    _ => builder.append_null(),
+                }
+            }
+            Arc::new(builder.finish())
+        }
+    }
+}
+
+/// Writes `order` `(batch_idx, row_idx)` pairs into one row group, one column at a time, keeping
+/// chunk statistics and offset indexes enabled for `telemetry/engine.ts`.
+pub(super) fn write_merged_batches(
+    kind: LogKind,
+    batches: &[RecordBatch],
+    order: &[(u32, u32)],
+) -> Result<Vec<u8>, String> {
+    let cols = columns(kind);
+    let schema = arrow_schema(cols);
+    // `lean_summary_stats = false` is required so chunk stats and offset indexes remain enabled.
+    let mut writer = SummaryBatchWriter::try_new_with_options(
+        schema,
+        vec![KeyValue::new(
+            "flp_schema".into(),
+            SCHEMA_VERSION.to_string(),
+        )],
+        true,
+        false,
+        1,
+    )?;
+    writer.write_row_group_with(order.len(), |idx, field| {
+        Ok(gather_column(&cols[idx], field, batches, order))
+    })?;
+    writer.finish()
 }
 
 pub fn to_parquet(kind: LogKind, rows: &[Value]) -> Result<Vec<u8>, String> {

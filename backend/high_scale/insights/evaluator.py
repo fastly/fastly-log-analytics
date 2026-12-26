@@ -433,19 +433,35 @@ def _evaluate(
         hour_requests = _requests_by_hour(
             service, datetime.fromtimestamp(first_full_h, UTC), datetime.fromtimestamp(last_full_h_end, UTC), _exec
         )
-        for h in range(first_full_h, last_full_h_end, 3600):
-            if h == w_split_h:
-                continue
-            cached_h = (
-                None
-                if bypass_history_cache or hour_requests is None
-                else _INSIGHTS_HOUR_HISTORY_CACHE.get(
+        if not bypass_history_cache and hour_requests is not None:
+            pg_miss_hours: list[int] = []
+            for h in range(first_full_h, last_full_h_end, 3600):
+                if h == w_split_h:
+                    continue
+                cached_h = _INSIGHTS_HOUR_HISTORY_CACHE.get(
                     _hour_history_key(service.service_id, client_tok, del_gen, h, table)
                 )
-            )
-            if cached_h is not None and cached_h["requests"] == (hour_requests or {}).get(h, 0):
-                cached_hour_entries[h] = cached_h
-            else:
+                if cached_h is not None and cached_h.get("requests") == hour_requests.get(h, 0):
+                    cached_hour_entries[h] = cached_h
+                else:
+                    pg_miss_hours.append(h)
+            if pg_miss_hours:
+                from backend.high_scale.postgres_control.insights_hour_cache import load_insights_hour_history
+
+                pg_entries = load_insights_hour_history(service.service_id, del_gen, table, pg_miss_hours)
+                for h in pg_miss_hours:
+                    pg_h = pg_entries.get(h)
+                    if pg_h is not None and pg_h.get("requests") == hour_requests.get(h, 0):
+                        cached_hour_entries[h] = pg_h
+                        _INSIGHTS_HOUR_HISTORY_CACHE[
+                            _hour_history_key(service.service_id, client_tok, del_gen, h, table)
+                        ] = pg_h
+                    else:
+                        missing_completed_hours.add(h)
+        else:
+            for h in range(first_full_h, last_full_h_end, 3600):
+                if h == w_split_h:
+                    continue
                 missing_completed_hours.add(h)
 
     if use_rollup and cached_hour_entries:
@@ -648,12 +664,17 @@ def _evaluate(
                 "captured": int(raw_captured[idx] or 0) if idx < len(raw_captured) else 0,
                 "insight_mask": int(raw_masks[idx] or 0) if idx < len(raw_masks) else 0,
             }
-        if hour_requests is not None:
+        if hour_requests is not None and missing_completed_hours:
+            fresh_hour_entries: dict[int, dict[str, Any]] = {}
             for h in missing_completed_hours:
                 entry = {**returned_by_h.get(h, {"empty": True}), "requests": hour_requests.get(h, 0)}
                 _INSIGHTS_HOUR_HISTORY_CACHE[_hour_history_key(service.service_id, client_tok, del_gen, h, table)] = (
                     entry
                 )
+                fresh_hour_entries[h] = entry
+            from backend.high_scale.postgres_control.insights_hour_cache import store_insights_hour_history
+
+            store_insights_hour_history(service.service_id, del_gen, table, fresh_hour_entries)
         if not cached_hour_entries:
             return rows
         combined_hours: dict[int, tuple[int, Any]] = {
@@ -1388,7 +1409,7 @@ def _evaluate(
                 run_fn=_run_ddos,
             )
 
-        if definition.id == "low_and_slow" and not (shape and span):
+        if definition.id == "low_and_slow" and not (shape and span) and is_v2 and probe_col_ready:
             ls_cand_sql = rewrite_materialized_cf(
                 _apply_filter(
                     low_and_slow_candidates_sql(
