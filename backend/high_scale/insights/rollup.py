@@ -368,7 +368,11 @@ def coverage_sql_for_spans(
     if table not in (ROLLUP_TABLE, ROLLUP_BASE_TABLE):
         raise ValueError(f"Unsupported rollup coverage table: {table!r}")
     scope = " AND ".join(visible_fact_clauses("request", table=table))
-    span_clause = f" AND {pk_range_or_expr(list(hour_spans), column='bucket_start')}" if hour_spans else ""
+    span_clause = (
+        f" AND {pk_range_or_expr(list(hour_spans), column='bucket_start')}"
+        if hour_spans and len(hour_spans) > 1
+        else ""
+    )
     return (
         "/* insight:rollup_coverage */ SELECT shape, hour, "
         "sum(batch_rows) AS covered_rows, sum(cityHash64(batch_id) * batch_rows) AS batch_checksum "

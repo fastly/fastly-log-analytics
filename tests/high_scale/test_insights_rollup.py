@@ -1781,7 +1781,9 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
     )
     single_span_sql = coverage_sql_for_spans([(1000, 4600)])
     assert f"FROM {ROLLUP_TABLE} WHERE " in single_span_sql
-    assert "bucket_start >= toDateTime(1000, 'UTC') AND bucket_start < toDateTime(4600, 'UTC')" in single_span_sql
+    assert "toDateTime(" not in single_span_sql
+    multi_span_sql = coverage_sql_for_spans([(1000, 4600), (8200, 11800)])
+    assert "bucket_start >= toDateTime(1000, 'UTC') AND bucket_start < toDateTime(4600, 'UTC')" in multi_span_sql
     assert f"FROM {ROLLUP_BASE_TABLE} WHERE " in coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_BASE_TABLE)
     assert f"FROM {ROLLUP_TABLE} WHERE " in coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_TABLE)
     with pytest.raises(ValueError, match="Unsupported rollup coverage table"):
