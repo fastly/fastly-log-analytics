@@ -154,20 +154,11 @@ def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: p
                 {"dimension": "is_ipv6", "bucket_ts": t0 + 3600, "key": "", "cnt": 0, "cnt2": 0},
                 {"dimension": "is_ipv6", "bucket_ts": t0 + 7200, "key": "", "cnt": 0, "cnt2": 10},
             ]
-        if "/* hs_security:overview_5in1 */" in sql:
-            return [
-                {
-                    "bucket_ts": t0,
-                    "h_b_0": 100,
-                    "c_b_0": 100,
-                },
-                {"bucket_ts": t0 + 3600},
-                {"bucket_ts": t0 + 7200},
-            ]
         if "/* hs_security:tls_and_ips */" in sql:
             return [
                 {"kind": "fp", "k": "sha-1", "v1": 4, "v2": 50},
                 {"kind": "ip", "k": "203.0.113.5", "v1": 8192, "v2": 0},
+                {"kind": "ov", "k": "", "v1": 0, "v2": 0, "h_b_0": 100, "c_b_0": 100},
             ]
         if "/* hs_security:proxies_combined */" in sql:
             return [
@@ -206,36 +197,30 @@ def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: p
         },
     ).model_dump()
 
-    overview_sql = next(q for q, _ in client.calls if "/* hs_security:overview_5in1 */" in q)
-    assert "line_ordinal %" not in overview_sql
-    assert "h_map" not in overview_sql and "c_map" not in overview_sql
-    assert "tls_ciphers_sha" not in overview_sql
-    assert "is_ipv6" not in overview_sql
-    assert "p_type" not in overview_sql
-    assert "waf_sig" not in overview_sql
-    assert "countIf(h <= 256) AS h_b_0" in overview_sql
-    assert "countIf(c > 0 AND c <= 1) AS c_b_0" in overview_sql
-    assert 1 <= len(_RANGE_RE.findall(overview_sql)) <= 16
+    assert not any("/* hs_security:overview_5in1 */" in sql for sql, _ in client.calls)
+    assert not any("/* hs_network:window_rows */" in sql for sql, _ in client.calls)
     rollup_sql = next(q for q, _ in client.calls if "/* hs_security:security_agg_rollup */" in q)
     assert "request_aggregates" in rollup_sql
     assert "request_facts" not in rollup_sql
 
     tls_sql = next(q for q, _ in client.calls if "/* hs_security:tls_and_ips */" in q)
-    assert tls_sql.count("toDateTime(") >= 4
-    fps_part, ips_part = tls_sql.split("UNION ALL", 1)
-    assert 1 <= len(_RANGE_RE.findall(fps_part)) <= 16
-    assert 1 <= len(_RANGE_RE.findall(ips_part)) <= 16
+    assert "UNION ALL" not in tls_sql
+    assert "GROUP BY GROUPING SETS" in tls_sql
+    assert "line_ordinal %" not in tls_sql
+    assert "tls_ciphers_sha" in tls_sql
+    assert "is_ipv6" not in tls_sql
+    assert "p_type" not in tls_sql
+    assert "waf_sig" not in tls_sql
+    assert "countIf(_h <= 256) AS h_b_0" in tls_sql
+    assert "countIf(_c > 0 AND _c <= 1) AS c_b_0" in tls_sql
+    assert tls_sql.count("FROM request_facts PREWHERE") == 1
+    assert 1 <= len(_RANGE_RE.findall(tls_sql)) <= 16
 
     proxies_sql = next(q for q, _ in client.calls if "/* hs_security:proxies_combined */" in q)
     assert proxies_sql.count("FROM request_facts") == 1
     assert "countIf(rtt_min > 0 AND tcp_rtt > 0) AS q_total" in proxies_sql
     _, proxy_scan = proxies_sql.split("FROM request_facts PREWHERE", 1)
-    assert (
-        _RANGE_RE.findall(overview_sql)
-        == _RANGE_RE.findall(proxy_scan)
-        == _RANGE_RE.findall(fps_part)
-        == _RANGE_RE.findall(ips_part)
-    )
+    assert _RANGE_RE.findall(tls_sql) == _RANGE_RE.findall(proxy_scan)
 
     assert res_30d["ipv6_adoption"] == [
         {"time": "2026-09-21T15:00:00Z", "pct": 50.0},
@@ -448,7 +433,18 @@ def test_security_overview_row_count_sampling_exact_21m_and_cache_miss(
         assert exact_res["fingerprint_coverage"] == {"tls_ciphers_sha": 0.8}
 
         # (b) 21M est rows in 1h escalates to stride=20, scales counts, preserves ratios and approx flags
-        dense_client = _FakeRealCHClient(_handler)
+        dense_client = _FakeRealCHClient(
+            lambda sql, p: (
+                [
+                    {"dimension": "cache", "bucket_ts": 0, "key": "", "cnt": 21_000_000, "cnt2": 0},
+                    {"dimension": "tls_ciphers_sha", "bucket_ts": 0, "key": "", "cnt": 16_800_000, "cnt2": 0},
+                    {"dimension": "p_type", "bucket_ts": 0, "key": "hosting", "cnt": 200, "cnt2": 0},
+                    {"dimension": "is_ipv6", "bucket_ts": t0, "key": "", "cnt": 25, "cnt2": 50},
+                ]
+                if "/* hs_security:security_agg_rollup */" in sql
+                else _handler(sql, p)
+            )
+        )
         _seed(dense_client, "svc-sec-row-21m-1h", total_rows=504_000_000, earliest=start_24h, latest=end)
         dense_res = hs_security.security_aggregates(
             _service(dense_client, "svc-sec-row-21m-1h"),
@@ -484,7 +480,18 @@ def test_security_overview_row_count_sampling_exact_21m_and_cache_miss(
         assert wide_res["_approx_note"] == "Security counts are sampled at 1/200 and scaled."
 
         # (c2) 504M est rows in 30d escalates max(span_stride=200, row_stride=500) = 500
-        huge_client = _FakeRealCHClient(_handler)
+        huge_client = _FakeRealCHClient(
+            lambda sql, p: (
+                [
+                    {"dimension": "cache", "bucket_ts": 0, "key": "", "cnt": 504_000_000, "cnt2": 0},
+                    {"dimension": "tls_ciphers_sha", "bucket_ts": 0, "key": "", "cnt": 403_200_000, "cnt2": 0},
+                    {"dimension": "p_type", "bucket_ts": 0, "key": "hosting", "cnt": 200, "cnt2": 0},
+                    {"dimension": "is_ipv6", "bucket_ts": t0, "key": "", "cnt": 25, "cnt2": 50},
+                ]
+                if "/* hs_security:security_agg_rollup */" in sql
+                else _handler(sql, p)
+            )
+        )
         _seed(huge_client, "svc-sec-row-30d-504m", total_rows=504_000_000, earliest=start_30d, latest=end)
         huge_res = hs_security.security_aggregates(
             _service(huge_client, "svc-sec-row-30d-504m"),
@@ -500,7 +507,13 @@ def test_security_overview_row_count_sampling_exact_21m_and_cache_miss(
 
         # (d) Cache miss falls back cleanly to window_budget (stride=4) outside pytest guard
         monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-        miss_client = _FakeRealCHClient(_handler)
+        miss_client = _FakeRealCHClient(
+            lambda sql, p: (
+                [{"dimension": "p_type", "bucket_ts": 0, "key": "hosting", "cnt": 200, "cnt2": 0}]
+                if "/* hs_security:security_agg_rollup */" in sql
+                else _handler(sql, p)
+            )
+        )
         miss_res = hs_security.security_aggregates(
             _service(miss_client, "svc-sec-row-miss-1h"),
             req,

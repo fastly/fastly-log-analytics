@@ -485,29 +485,40 @@ impl FastlyRuntime {
         let coord = coordinated.then(|| self.kv_coord_get(key)).flatten();
         let compact = crate::admin::transport::is_compaction_state(key);
         // The API can keep serving the rejected generation despite no-cache.
-        // Use the equivalent escaped path on recovery without adding another call.
+        // Start with the alternate escaped path on recovery, and probe remaining path variants
+        // if an alternate returns 404 or a coordinated GET returns a known-dead generation.
         let alternate =
             crate::admin::transport::should_use_alternate_kv_path(coordinated, coord.as_ref());
-        let encoded = if alternate {
-            crate::admin::transport::encode(key)
-        } else {
-            crate::admin::transport::encode_kv_key(key)
+        let variants = crate::admin::transport::kv_rest_path_variants(key, alternate);
+        let (first_variant, first_encoded) = &variants[0];
+        let path = format!("/resources/stores/kv/{store}/keys/{first_encoded}");
+        let parse_gen = |resp: &fastly::Response| -> Option<String> {
+            resp.get_header_str("generation")
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .map(|n| n.to_string())
         };
-        let path = format!("/resources/stores/kv/{store}/keys/{encoded}");
         let started = Instant::now();
         let mut response = bounded_send_with_timeout(
             Request::get(format!("https://api.fastly.com{path}"))
                 .with_header("fastly-key", token)
                 .with_header("cache-control", "no-cache, no-store, max-age=0")
-                .with_header("pragma", "no-cache"),
+                .with_header("pragma", "no-cache")
+                .with_pass(true),
             "api_fastly",
             STATE_CONFIRMATION_TIMEOUT,
         )?;
         let mut status = response.get_status().as_u16();
+        let first_gen = parse_gen(&response);
+        let first_is_dead = first_gen
+            .as_deref()
+            .filter(|_| status == 200 && coordinated)
+            .map(|g| coord.as_ref().is_some_and(|c| c.is_dead(g)));
         let expected_ts = self.admin_writes.borrow().get(key).copied();
         self.admin_event(json!({
             "event": "admin.state.confirm",
-            "alternate_path": alternate,
+            "alternate_path": *first_variant == "alternate",
+            "path_variant": *first_variant,
+            "is_dead": first_is_dead,
             "level": if status == 200 { "info" } else { "error" },
             "status": status,
             "duration_ms": started.elapsed().as_millis(),
@@ -538,29 +549,77 @@ impl FastlyRuntime {
             let value = bounded_json_with_limit(local.take_body(), KV_VALUE_MAX_BYTES).ok()?;
             Some(crate::admin::Record { generation, value })
         };
-        if status == 404 {
-            if alternate && self.budget.remaining() > 1 {
-                let primary_path = format!(
-                    "/resources/stores/kv/{store}/keys/{}",
-                    crate::admin::transport::encode_kv_key(key)
-                );
+        let mut have_200 = status == 200 && first_gen.is_some();
+        let mut retry_reason = if status == 404 && alternate {
+            Some("alternate_404")
+        } else if first_gen.as_deref().is_some_and(|g| {
+            crate::admin::transport::should_retry_kv_rest_on_dead_gen(
+                coordinated,
+                coord.as_ref(),
+                status,
+                g,
+            )
+        }) {
+            Some("dead_generation")
+        } else {
+            None
+        };
+        if let Some(mut reason) = retry_reason.take() {
+            for (variant_label, variant_encoded) in variants.iter().skip(1) {
+                if self.budget.remaining() <= 1 {
+                    break;
+                }
+                let retry_path = format!("/resources/stores/kv/{store}/keys/{variant_encoded}");
                 let retry_started = Instant::now();
                 self.budget.charge()?;
                 self.kv_ops.set(self.kv_ops.get().saturating_add(1));
                 self.record_kv_class(false);
-                let retry_resp = bounded_send_with_timeout(
-                    Request::get(format!("https://api.fastly.com{primary_path}"))
+                let retry_resp = match bounded_send_with_timeout(
+                    Request::get(format!("https://api.fastly.com{retry_path}"))
                         .with_header("fastly-key", token)
                         .with_header("cache-control", "no-cache, no-store, max-age=0")
-                        .with_header("pragma", "no-cache"),
+                        .with_header("pragma", "no-cache")
+                        .with_pass(true),
                     "api_fastly",
                     STATE_CONFIRMATION_TIMEOUT,
-                )?;
+                ) {
+                    Ok(resp) => resp,
+                    Err(err) if have_200 => {
+                        let mut event = json!({
+                            "event": "admin.state.confirm",
+                            "alternate_path": *variant_label == "alternate",
+                            "path_variant": *variant_label,
+                            "is_dead": Value::Null,
+                            "level": "warn",
+                            "status": Value::Null,
+                            "error": err,
+                            "duration_ms": retry_started.elapsed().as_millis(),
+                            "coordination_key": coordination_key_label(key),
+                            "expected_written_ms": expected_ts,
+                            "runtime_service_id": std::env::var("FASTLY_SERVICE_ID").ok(),
+                            "runtime_service_version": std::env::var("FASTLY_SERVICE_VERSION").ok(),
+                        });
+                        if reason == "dead_generation" {
+                            event["retry_after_dead_generation"] = json!(true);
+                        } else {
+                            event["retry_after_alternate_404"] = json!(true);
+                        }
+                        self.admin_event(event);
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                };
                 let retry_status = retry_resp.get_status().as_u16();
-                self.admin_event(json!({
+                let retry_gen = parse_gen(&retry_resp);
+                let retry_is_dead = retry_gen
+                    .as_deref()
+                    .filter(|_| retry_status == 200 && coordinated)
+                    .map(|g| coord.as_ref().is_some_and(|c| c.is_dead(g)));
+                let mut event = json!({
                     "event": "admin.state.confirm",
-                    "alternate_path": false,
-                    "retry_after_alternate_404": true,
+                    "alternate_path": *variant_label == "alternate",
+                    "path_variant": *variant_label,
+                    "is_dead": retry_is_dead,
                     "level": if retry_status == 200 { "info" } else { "error" },
                     "status": retry_status,
                     "duration_ms": retry_started.elapsed().as_millis(),
@@ -571,18 +630,48 @@ impl FastlyRuntime {
                     "api_pop": retry_resp.get_header_str("x-served-by"),
                     "runtime_service_id": std::env::var("FASTLY_SERVICE_ID").ok(),
                     "runtime_service_version": std::env::var("FASTLY_SERVICE_VERSION").ok(),
-                }));
+                });
+                if reason == "dead_generation" {
+                    event["retry_after_dead_generation"] = json!(true);
+                } else {
+                    event["retry_after_alternate_404"] = json!(true);
+                }
+                self.admin_event(event);
                 if retry_status == 200 {
-                    response = retry_resp;
-                    status = retry_status;
-                } else if retry_status == 404 {
-                    if coordinated {
-                        return Err("admin_state_confirmation_stale".into());
+                    let Some(ref g) = retry_gen else {
+                        if !have_200 {
+                            response = retry_resp;
+                            status = 200;
+                            break;
+                        }
+                        continue;
+                    };
+                    let retry_dead = crate::admin::transport::should_retry_kv_rest_on_dead_gen(
+                        coordinated,
+                        coord.as_ref(),
+                        retry_status,
+                        g,
+                    );
+                    if !retry_dead {
+                        response = retry_resp;
+                        status = 200;
+                        break;
                     }
+                    if !have_200 {
+                        response = retry_resp;
+                        status = 200;
+                        have_200 = true;
+                    }
+                    reason = "dead_generation";
+                } else if retry_status == 404 {
+                    continue;
+                } else if have_200 {
+                    break;
                 } else {
                     return Err("admin_state_confirmation_rejected".into());
                 }
-            } else if alternate && (compact || coordinated) {
+            }
+            if status == 404 && alternate && (compact || coordinated) {
                 return Err("admin_state_confirmation_stale".into());
             }
         }
@@ -736,6 +825,7 @@ impl FastlyRuntime {
                 "if_generation_match": generation.to_string(),
                 "generation": gen_hdr,
                 "has_generation": gen_hdr.is_some(),
+                "api_cache": response.get_header_str("x-cache"),
                 "api_pop": response.get_header_str("x-served-by"),
                 "runtime_service_id": std::env::var("FASTLY_SERVICE_ID").ok(),
                 "runtime_service_version": std::env::var("FASTLY_SERVICE_VERSION").ok(),
@@ -3045,6 +3135,7 @@ fn coordination_key_label(key: &str) -> &str {
         | crate::ingest::bundle::RUM_STATE_KEY
         | "cron:state" => key,
         k if k.ends_with(":watermark") || k.ends_with(":plan") => k,
+        k if k.starts_with("logs:cursor:") => "logs:cursor",
         _ => "other",
     }
 }
@@ -4110,6 +4201,7 @@ mod cas_and_cdn_tests {
         ] {
             assert_eq!(coordination_key_label(key), key);
         }
+        assert_eq!(coordination_key_label("logs:cursor:abc"), "logs:cursor");
         assert_eq!(coordination_key_label("svc:123"), "other");
         assert_eq!(coordination_key_label("unknown:key"), "other");
     }

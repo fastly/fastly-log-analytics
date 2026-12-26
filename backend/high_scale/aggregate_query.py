@@ -230,8 +230,13 @@ def _hourly_rollup_v2_sql(
     clean_hours_sql: str | None = None,
 ) -> str:
     grouping = f" GROUP BY {group_by}" if group_by else ""
-    clean_pairs = clean_pairs_sql if clean_pairs_sql is not None else _hourly_rollup_clean_pairs_sql()
-    clean_hours = clean_hours_sql if clean_hours_sql is not None else f"SELECT bucket_start FROM ({clean_pairs})"
+    wrap_cte = clean_pairs_sql is None and clean_hours_sql is None
+    if wrap_cte:
+        clean_pairs = "SELECT bucket_start, max_generation FROM _clean_pairs"
+        clean_hours = "SELECT bucket_start FROM _clean_pairs"
+    else:
+        clean_pairs = clean_pairs_sql if clean_pairs_sql is not None else _hourly_rollup_clean_pairs_sql()
+        clean_hours = clean_hours_sql if clean_hours_sql is not None else f"SELECT bucket_start FROM ({clean_pairs})"
     fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
     sealed = (
         f"SELECT {select} FROM request_aggregates_1h_v2 "
@@ -245,7 +250,10 @@ def _hourly_rollup_v2_sql(
         f"WHERE service_id={{service_id:String}} AND {where} AND {_HOURLY_ROLLUP_HOURS_SQL} "
         f"AND toStartOfHour(bucket_start) NOT IN ({clean_hours}) AND {fence}){grouping}"
     )
-    return f"{sealed} UNION ALL {live}"
+    union_sql = f"{sealed} UNION ALL {live}"
+    if wrap_cte:
+        return f"WITH _clean_pairs AS ({_hourly_rollup_clean_pairs_sql()}) SELECT * FROM ({union_sql})"
+    return union_sql
 
 
 def hourly_rollup_v2_sql(*, select: str, where: str, group_by: str = "") -> str:

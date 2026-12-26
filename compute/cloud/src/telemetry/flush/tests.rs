@@ -6636,3 +6636,244 @@ fn claim_412_recovers_via_fresh_cursor_without_looping_busy() {
         Some(NOW_S + crate::admin::schedule::BUSY_RETRY_S)
     );
 }
+
+#[test]
+fn parse_cursor_handles_missing_valid_and_malformed_records() {
+    assert_eq!(parse_cursor(&None).unwrap(), Cursor::default());
+
+    let valid = Record {
+        generation: "7".into(),
+        value: json!({
+            "scan_min": NOW_MIN - 5,
+            "active_txn": {"txn_id": "txn-1", "start_min": NOW_MIN - 5},
+            "lease_owner": "owner-a",
+            "lease_expires_at": NOW_S + 30
+        }),
+    };
+    let parsed = parse_cursor(&Some(valid)).unwrap();
+    assert_eq!(parsed.scan_min, NOW_MIN - 5);
+    assert_eq!(
+        parsed.active_txn.as_ref().map(|t| t.txn_id.as_str()),
+        Some("txn-1")
+    );
+    assert_eq!(parsed.lease_owner.as_deref(), Some("owner-a"));
+
+    let malformed = Record {
+        generation: "8".into(),
+        value: json!({"scan_min": "not-a-number"}),
+    };
+    let err = parse_cursor(&Some(malformed)).unwrap_err();
+    assert!(err.starts_with("cursor_deserialize_failed:"), "{err}");
+}
+
+#[test]
+fn log_flush_defers_invalid_cursor_without_mutating_kv() {
+    struct InvalidCursorRt<'a> {
+        inner: &'a Rt,
+        events: RefCell<Vec<Value>>,
+        cas_calls: Cell<u32>,
+        fresh_override: RefCell<Option<Record>>,
+        force_conflict: Cell<bool>,
+    }
+
+    impl SetupStores for InvalidCursorRt<'_> {
+        fn config_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.config_present(name)
+        }
+        fn secret_present(&self, name: &str) -> Result<bool, String> {
+            self.inner.secret_present(name)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+
+    impl Runtime for InvalidCursorRt<'_> {
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn vcpu_ms(&self) -> u64 {
+            self.inner.vcpu_ms()
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn checks(&self, front_rl: bool) -> Result<Value, String> {
+            self.inner.checks(front_rl)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn secret(&self, name: &str) -> Result<Option<String>, String> {
+            Ok((name == "fastly_token").then(|| "tok".into()))
+        }
+        fn config(&self, name: &str) -> Result<Option<String>, String> {
+            self.inner.config(name)
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.inner.admin_get(key)
+        }
+        fn admin_get_fresh_with_local(
+            &self,
+            _key: &str,
+            _token: &str,
+            _local: Option<Option<Record>>,
+        ) -> Result<Option<Record>, String> {
+            Ok(self.fresh_override.borrow_mut().take())
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.cas_calls.set(self.cas_calls.get() + 1);
+            if self.force_conflict.get() && key == cursor_key(SID) {
+                return Ok(false);
+            }
+            self.inner.admin_cas(key, generation, value)
+        }
+        fn admin_cas_gen(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<(bool, Option<String>), String> {
+            self.cas_calls.set(self.cas_calls.get() + 1);
+            if self.force_conflict.get() && key == cursor_key(SID) {
+                return Ok((false, None));
+            }
+            self.inner.admin_cas_gen(key, generation, value)
+        }
+        fn admin_event(&self, event: Value) {
+            self.events.borrow_mut().push(event);
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(req)
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.inner.core_cache_lookup(key)
+        }
+        fn core_cache_put(
+            &self,
+            key: &str,
+            surrogates: &[&str],
+            ttl: Duration,
+            body: Vec<u8>,
+            meta: Vec<u8>,
+        ) -> Result<(), CoreCacheError> {
+            self.inner.core_cache_put(key, surrogates, ttl, body, meta)
+        }
+        fn core_cache_purge(&self, key: &str) -> Result<(), CoreCacheError> {
+            self.inner.core_cache_purge(key)
+        }
+        fn cache_ops(&self) -> u32 {
+            self.inner.cache_ops()
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.inner.admin_elapsed(started)
+        }
+    }
+
+    // 1. Malformed cursor on initial load defers without mutating KV.
+    let rt1 = Rt::new();
+    let bad_val = json!({"scan_min": "corrupt", "active_txn": {"txn_id": "keep-me"}});
+    rt1.kv
+        .borrow_mut()
+        .insert(cursor_key(SID), (9, bad_val.clone()));
+    let wrap1 = InvalidCursorRt {
+        inner: &rt1,
+        events: RefCell::new(Vec::new()),
+        cas_calls: Cell::new(0),
+        fresh_override: RefCell::new(None),
+        force_conflict: Cell::new(false),
+    };
+    let rep1 = log_flush_reserving(
+        &wrap1,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        false,
+        Instant::now(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(rep1.status, FlushStatus::Deferred);
+    assert_eq!(rep1.busy_reason, Some("invalid_cursor"));
+    assert_eq!(
+        rep1.next_due_at,
+        Some(NOW_S + crate::admin::schedule::BUSY_RETRY_S)
+    );
+    assert_eq!(wrap1.cas_calls.get(), 0);
+    assert_eq!(rt1.kv.borrow().get(&cursor_key(SID)), Some(&(9, bad_val)));
+    assert!(wrap1
+        .events
+        .borrow()
+        .iter()
+        .any(|ev| { ev["event"] == "log_flush.cursor_invalid" && ev["generation"] == "9" }));
+
+    // 2. Malformed cursor returned by conflict refresh defers without overwriting KV.
+    let rt2 = Rt::new();
+    let base_bucket = outbox_bucket_start(NOW_S) - 2 * OUTBOX_BUCKET_S;
+    for i in 0..2u64 {
+        rt2.put_kv(
+            &outbox_key(SID, base_bucket - i * OUTBOX_BUCKET_S, None),
+            cron_line(&format!("c{i}")),
+        );
+    }
+    let valid_val =
+        json!({"scan_min": NOW_MIN - 2, "cache_min": NOW_MIN - 2, "last_flush_s": NOW_S - 400});
+    rt2.kv
+        .borrow_mut()
+        .insert(cursor_key(SID), (1, valid_val.clone()));
+    let wrap2 = InvalidCursorRt {
+        inner: &rt2,
+        events: RefCell::new(Vec::new()),
+        cas_calls: Cell::new(0),
+        fresh_override: RefCell::new(Some(Record {
+            generation: "2".into(),
+            value: json!({"active_txn": 42}),
+        })),
+        force_conflict: Cell::new(true),
+    };
+    let rep2 = log_flush_reserving(
+        &wrap2,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        false,
+        Instant::now(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(rep2.status, FlushStatus::Deferred);
+    assert_eq!(rep2.busy_reason, Some("invalid_cursor"));
+    assert_eq!(
+        rep2.next_due_at,
+        Some(NOW_S + crate::admin::schedule::BUSY_RETRY_S)
+    );
+    assert_eq!(wrap2.cas_calls.get(), 1);
+    assert_eq!(rt2.kv.borrow().get(&cursor_key(SID)), Some(&(1, valid_val)));
+    assert!(wrap2
+        .events
+        .borrow()
+        .iter()
+        .any(|ev| { ev["event"] == "log_flush.cursor_invalid" && ev["generation"] == "2" }));
+}

@@ -6076,3 +6076,58 @@ describe("fastly_error_spike summary rollup", () => {
     );
     expect(fetchCount).toBe(2); // 1 for window, 1 for baseline
   });
+
+  it("reuses shared raw manifest listings across aligned fallback and repeat baseline lookups", async () => {
+    const DAY = 86_400_000;
+    const MID_HOUR_END = Date.UTC(2025, 0, 9, 0, 30, 0);
+    const ALIGNED_END = Date.UTC(2025, 0, 9, 0, 0, 0);
+    const rawIntervals: string[] = [];
+    const src = {
+      cacheScope: `raw-reuse-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const p = new URL(url, "http://x").searchParams;
+        const from = p.get("from")!;
+        const to = p.get("to")!;
+        if (p.get("view") === "summary") {
+          return { files: [], next_cursor: null, complete: true };
+        }
+        rawIntervals.push(`${from}|${to}`);
+        return { files: [], next_cursor: null, complete: true };
+      },
+      async fetchFile() {
+        return { bytes: new ArrayBuffer(0), cached: false };
+      },
+    };
+    const req = {
+      clamp_end: new Date(MID_HOUR_END).toISOString(),
+      window_size_hrs: 24,
+      baseline_hours: 24,
+      earliest_log_at: new Date(ALIGNED_END - 3 * DAY).toISOString(),
+    };
+    vi.useFakeTimers({ toFake: ["Date"], now: MID_HOUR_END });
+    try {
+      await insightsFromRollup(withSettings(req), [], src, new AbortController().signal);
+      // Aligned fetched [Jan 7 00:00Z, Jan 9 00:00Z); fallback shifts by 30 min and must
+      // only fetch the uncovered [Jan 9 00:00Z, Jan 9 00:30Z) tail, never re-listing Jan 7-9.
+      expect(rawIntervals).toEqual([
+        `${new Date(ALIGNED_END - 2 * DAY).toISOString()}|${new Date(ALIGNED_END).toISOString()}`,
+        `${new Date(ALIGNED_END).toISOString()}|${new Date(MID_HOUR_END).toISOString()}`,
+      ]);
+
+      // Repeat baseline lookup over an identical interval reuses the cached raw listing.
+      const beforeRepeat = rawIntervals.length;
+      await insightsBaselineFromRollup(
+        {
+          clamp_end: new Date(MID_HOUR_END).toISOString(),
+          window_size_hrs: 0.5,
+          baseline_hours: 48,
+        },
+        [],
+        src,
+        new AbortController().signal,
+      );
+      expect(rawIntervals.length).toBe(beforeRepeat);
+    } finally {
+      vi.useRealTimers();
+    }
+  });

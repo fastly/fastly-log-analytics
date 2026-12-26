@@ -3536,4 +3536,51 @@ describe("transient HTTP retries in fetchRange and fetchFile", () => {
       { source: "Compute API", via: "compute" },
     ]);
   });
+
+  it("omits cache: 'no-store' on fetchRange only for immutable strong-ETag /api/file and /fos/ URLs", async () => {
+    const payload = new Uint8Array([10, 20, 30, 40]);
+    const inits: Array<{ url: string; cache: RequestCache | undefined }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        inits.push({ url: String(input), cache: init?.cache });
+        return new Response(payload.slice(0, 2), {
+          status: 206,
+          headers: {
+            "content-range": "bytes 0-1/4",
+            etag: '"strong-1"',
+          },
+        });
+      }),
+    );
+    const source = browserSource("");
+    await source.fetchRange(
+      { key: "api-immutable.parquet", start: "", end: "", size: 4, rows: 1, etag: '"strong-1"' },
+      0,
+      2,
+    );
+    await source.fetchRange(
+      {
+        key: "processed/request/year=2026/month=11/day=01/hour=00/window=1.parquet",
+        start: "",
+        end: "",
+        size: 4,
+        rows: 1,
+        etag: '"strong-1"',
+      },
+      0,
+      2,
+    );
+    await source.fetchRange(
+      { key: "no-etag.parquet", start: "", end: "", size: 4, rows: 1 },
+      0,
+      2,
+    );
+    expect(inits[0].url).toContain("/api/file?");
+    expect(inits[0].cache).toBeUndefined();
+    expect(inits[1].url).toContain("/fos/");
+    expect(inits[1].cache).toBeUndefined();
+    expect(inits[2].url).toContain("/api/file?");
+    expect(inits[2].cache).toBe("no-store");
+  });
 });

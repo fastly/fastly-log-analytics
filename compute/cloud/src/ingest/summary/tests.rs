@@ -1982,4 +1982,442 @@ mod accessor_tests {
         assert_eq!(count, FILTERED_NET_STATUS_K);
         assert_eq!(total, Some((FILTERED_NET_STATUS_K as i64 + 1, true)));
     }
+
+    #[test]
+    fn row_weight_handles_absent_null_invalid_and_fractional_probs() {
+        use super::super::accumulators::{IpTable, Rows};
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let no_prob = RecordBatch::try_from_iter(vec![(
+            "timestamp",
+            Arc::new(TimestampMillisecondArray::from(vec![t0, t0 + 1]).with_timezone("UTC"))
+                as ArrayRef,
+        )])
+        .unwrap();
+        let mut ip_table = IpTable::default();
+        let rows = Rows::new(&no_prob, &mut ip_table).unwrap();
+        assert_eq!((rows.row_weight(0), rows.row_weight(1)), (1, 1));
+
+        let with_prob = RecordBatch::try_from_iter(vec![
+            (
+                "timestamp",
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![
+                        t0,
+                        t0 + 1,
+                        t0 + 2,
+                        t0 + 3,
+                        t0 + 4,
+                        t0 + 5,
+                        t0 + 6,
+                    ])
+                    .with_timezone("UTC"),
+                ) as ArrayRef,
+            ),
+            (
+                "sample_prob",
+                Arc::new(Float64Array::from(vec![
+                    None,
+                    Some(f64::NAN),
+                    Some(0.0),
+                    Some(-0.5),
+                    Some(1.0),
+                    Some(0.5),
+                    Some(0.001),
+                ])),
+            ),
+        ])
+        .unwrap();
+        let rows = Rows::new(&with_prob, &mut ip_table).unwrap();
+        let weights: Vec<usize> = (0..7).map(|i| rows.row_weight(i)).collect();
+        assert_eq!(weights, [1, 1, 1, 1, 1, 2, 100]);
+    }
+
+    #[test]
+    fn summary_parity_for_asn_keys_shield_routes_cache_reuse_asset_urls_and_insight_hlls() {
+        use crate::ingest::hll::{hash as hll_hash, Hll, SPARSE_MAX};
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let batch_a = RecordBatch::try_from_iter(vec![
+            (
+                "timestamp",
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![t0, t0 + 1_000, t0 + 2_000, t0 + 3_000])
+                        .with_timezone("UTC"),
+                ) as ArrayRef,
+            ),
+            (
+                "ip",
+                Arc::new(StringArray::from(vec![
+                    Some("192.0.2.10"),
+                    Some("192.0.2.10"),
+                    Some("198.51.100.20"),
+                    Some("203.0.113.30"),
+                ])),
+            ),
+            (
+                "status",
+                Arc::new(Int64Array::from(vec![
+                    Some(200),
+                    Some(404),
+                    Some(502),
+                    Some(401),
+                ])),
+            ),
+            (
+                "cache",
+                Arc::new(StringArray::from(vec![
+                    Some("hit-stale"),
+                    Some("MISS"),
+                    Some("   "),
+                    Some("MISS"),
+                ])),
+            ),
+            (
+                "cache_status",
+                Arc::new(StringArray::from(vec![
+                    Some(""),
+                    Some("hit"),
+                    None,
+                    Some("PASS"),
+                ])),
+            ),
+            (
+                "asn",
+                Arc::new(Int64Array::from(vec![
+                    Some(64512),
+                    Some(64512),
+                    Some(64513),
+                    Some(64514),
+                ])),
+            ),
+            (
+                "url",
+                Arc::new(StringArray::from(vec![
+                    Some("/app.js"),
+                    Some("/login"),
+                    Some("/api/v1/data"),
+                    Some("/login"),
+                ])),
+            ),
+            (
+                "content_encoding",
+                Arc::new(StringArray::from(vec![
+                    Some("NONE"),
+                    Some("gzip"),
+                    Some("Identity"),
+                    Some("br"),
+                ])),
+            ),
+            (
+                "resp_bytes",
+                Arc::new(Int64Array::from(vec![
+                    Some(2048),
+                    Some(512),
+                    Some(4096),
+                    Some(128),
+                ])),
+            ),
+            (
+                "ttl",
+                Arc::new(Float64Array::from(vec![
+                    Some(120.0),
+                    Some(120.0),
+                    Some(300.0),
+                    Some(7200.0),
+                ])),
+            ),
+            (
+                "content_type",
+                Arc::new(StringArray::from(vec![
+                    Some("application/javascript"),
+                    Some("text/html"),
+                    Some("application/json"),
+                    Some("text/plain"),
+                ])),
+            ),
+            (
+                "edge",
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                    Some(false),
+                ])),
+            ),
+            (
+                "pop",
+                Arc::new(StringArray::from(vec![
+                    Some("AAA"),
+                    Some("BBB"),
+                    Some("AAA"),
+                    Some("CCC"),
+                ])),
+            ),
+            (
+                "rid",
+                Arc::new(StringArray::from(vec![Some("r1"), None, Some("r2"), None])),
+            ),
+            (
+                "prid",
+                Arc::new(StringArray::from(vec![None, Some("r1"), None, Some("r2")])),
+            ),
+            (
+                "ottfb",
+                Arc::new(Int64Array::from(vec![
+                    Some(20_000),
+                    Some(12_000),
+                    Some(10_000),
+                    Some(15_000),
+                ])),
+            ),
+            (
+                "ja4",
+                Arc::new(StringArray::from(vec![
+                    Some("fp-a"),
+                    Some("fp-a"),
+                    Some("fp-b"),
+                    Some("fp-a"),
+                ])),
+            ),
+            (
+                "ua",
+                Arc::new(StringArray::from(vec![
+                    Some("Mozilla/5.0 Chrome/120.0.0.0"),
+                    Some("Mozilla/5.0 Chrome/120.0.0.0"),
+                    Some("Mozilla/5.0 Chrome/135.0.0.0"),
+                    Some("Mozilla/5.0 Chrome/120.0.0.0"),
+                ])),
+            ),
+            (
+                "sample_prob",
+                Arc::new(Float64Array::from(vec![
+                    Some(1.0),
+                    Some(0.5),
+                    Some(1.0),
+                    Some(1.0),
+                ])),
+            ),
+        ])
+        .unwrap();
+
+        // Second batch uses string-typed asn matching 64513 to verify cross-batch key merging.
+        let batch_b = RecordBatch::try_from_iter(vec![
+            (
+                "timestamp",
+                Arc::new(TimestampMillisecondArray::from(vec![t0 + 4_000]).with_timezone("UTC"))
+                    as ArrayRef,
+            ),
+            ("asn", Arc::new(StringArray::from(vec![Some("64513")]))),
+            ("elapsed", Arc::new(Int64Array::from(vec![Some(5_000)]))),
+        ])
+        .unwrap();
+
+        let parquet = write_summary(&[&batch_a, &batch_b], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let mut overview_hits = None;
+        let mut overview_misses = None;
+        let mut series_asn: BTreeMap<String, i64> = BTreeMap::new();
+        let mut url_asn: BTreeMap<String, i64> = BTreeMap::new();
+        let mut shield_routes: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        let mut large_assets: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+        let mut low_ttl_assets: BTreeMap<String, (i64, f64)> = BTreeMap::new();
+        let mut ins_urls: BTreeMap<String, (i64, i64, i64, i64, i64)> = BTreeMap::new();
+        let mut fv_cache: BTreeMap<String, i64> = BTreeMap::new();
+        let mut stale_sketch: Option<Vec<u8>> = None;
+        let mut rfd_ja4_ips: Option<Vec<u8>> = None;
+        let mut rfd_ja4_asns: Option<Vec<u8>> = None;
+
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let errs = col::<Int64Array>(&b, "errors").unwrap();
+            let s5 = col::<Int64Array>(&b, "status_5xx").unwrap();
+            let hits = col::<Int64Array>(&b, "hit_requests").unwrap();
+            let misses = col::<Int64Array>(&b, "miss_requests").unwrap();
+            let passes = col::<Int64Array>(&b, "pass_requests").unwrap();
+            let bytes = col::<Int64Array>(&b, "resp_bytes_sum").unwrap();
+            let ttl_sum = col::<Float64Array>(&b, "ttl_sum").unwrap();
+            let auth_sketch = col::<BinaryArray>(&b, "auth_path_sketch").unwrap();
+            let nf_sketch = col::<BinaryArray>(&b, "not_found_path_sketch").unwrap();
+
+            for r in 0..b.num_rows() {
+                match bundle.value(r) {
+                    "overview" => {
+                        overview_hits = Some(hits.value(r));
+                        overview_misses = Some(misses.value(r));
+                    }
+                    "series5" if field.value(r) == "asn" => {
+                        *series_asn.entry(value.value(r).to_owned()).or_default() += reqs.value(r);
+                    }
+                    "urls" if field.value(r) == "asn" => {
+                        url_asn.insert(value.value(r).to_owned(), reqs.value(r));
+                    }
+                    "shield_routes" if field.value(r) == "route" => {
+                        shield_routes
+                            .insert(value.value(r).to_owned(), (reqs.value(r), errs.value(r)));
+                    }
+                    "asset_urls" if field.value(r) == "large" => {
+                        large_assets
+                            .insert(value.value(r).to_owned(), (reqs.value(r), bytes.value(r)));
+                    }
+                    "asset_urls" if field.value(r) == "low_ttl" => {
+                        low_ttl_assets
+                            .insert(value.value(r).to_owned(), (reqs.value(r), ttl_sum.value(r)));
+                    }
+                    "ins_url" if field.value(r) == "url" => {
+                        ins_urls.insert(
+                            value.value(r).to_owned(),
+                            (
+                                reqs.value(r),
+                                errs.value(r),
+                                s5.value(r),
+                                hits.value(r),
+                                passes.value(r),
+                            ),
+                        );
+                    }
+                    "filtered_value" if field.value(r) == "status:cache" => {
+                        fv_cache.insert(value.value(r).to_owned(), reqs.value(r));
+                    }
+                    "ins_ip"
+                        if field.value(r) == "stale_browser" && value.value(r) == "Chrome 120" =>
+                    {
+                        stale_sketch = auth_sketch
+                            .is_valid(r)
+                            .then(|| auth_sketch.value(r).to_vec());
+                    }
+                    "ins_ip" if field.value(r) == "rfd_ja4" && value.value(r) == "fp-a" => {
+                        rfd_ja4_ips = auth_sketch
+                            .is_valid(r)
+                            .then(|| auth_sketch.value(r).to_vec());
+                        rfd_ja4_asns = nf_sketch.is_valid(r).then(|| nf_sketch.value(r).to_vec());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Row 1 has sample_prob=0.5 (weight 2), so overview counts cache column (not cache_status):
+        // hit-stale (1) + MISS (2 + 1) = 1 hit, 3 misses.
+        assert_eq!((overview_hits, overview_misses), (Some(1), Some(3)));
+        // filtered_value uses COALESCE(NULLIF(cache_status, ''), cache):
+        // 200: empty cache_status -> HIT (1), 404: cache_status=hit -> HIT (2),
+        // 502: whitespace-only cache -> "" (1), 401: cache_status=PASS -> PASS (1).
+        assert_eq!(fv_cache.get(r#"["200","HIT"]"#), Some(&1));
+        assert_eq!(fv_cache.get(r#"["404","HIT"]"#), Some(&2));
+        assert_eq!(fv_cache.get(r#"["502",""]"#), Some(&1));
+        assert_eq!(fv_cache.get(r#"["401","PASS"]"#), Some(&1));
+
+        // series5/asn uses i64 keys; urls/asn merges Int64(64513) and Utf8("64513").
+        assert_eq!(series_asn.get("64512"), Some(&3));
+        assert_eq!(series_asn.get("64513"), Some(&2));
+        assert_eq!(series_asn.get("64514"), Some(&1));
+        assert_eq!(url_asn.get("64512"), Some(&3));
+        assert_eq!(url_asn.get("64513"), Some(&2));
+        assert_eq!(url_asn.get("64514"), Some(&1));
+
+        // shield_routes keys by (&str, &str), multiplying weighted shield row 1 (weight 2)
+        // and counting negative overhead (10000 - 15000) as error.
+        assert_eq!(shield_routes.get(r#"["AAA","BBB"]"#), Some(&(2, 0)));
+        assert_eq!(shield_routes.get(r#"["AAA","CCC"]"#), Some(&(1, 1)));
+
+        // asset_urls lazy allocations: large matches NONE/Identity case-insensitively;
+        // low_ttl excludes HITs (including cache_status="hit" on row 1), keeps empty
+        // cache_status (skip_empty=false) on row 0, and keeps whitespace-only cache on row 2.
+        assert_eq!(
+            large_assets.get(r#"["/app.js","JavaScript","none"]"#),
+            Some(&(1, 2048))
+        );
+        assert_eq!(
+            large_assets.get(r#"["/api/v1/data","JSON","identity"]"#),
+            Some(&(1, 4096))
+        );
+        assert_eq!(large_assets.len(), 2);
+        assert_eq!(
+            low_ttl_assets.get(r#"["/app.js","JavaScript",""]"#),
+            Some(&(1, 120.0))
+        );
+        assert_eq!(
+            low_ttl_assets.get(r#"["/api/v1/data","JSON","   "]"#),
+            Some(&(1, 300.0))
+        );
+        assert_eq!(low_ttl_assets.len(), 2);
+
+        // ins_url folds error count (404 weight 2 + 401 weight 1 = 3) into ins_urls pass.
+        assert_eq!(ins_urls.get("/app.js"), Some(&(1, 0, 0, 1, 0)));
+        assert_eq!(ins_urls.get("/login"), Some(&(3, 3, 0, 0, 0)));
+        assert_eq!(ins_urls.get("/api/v1/data"), Some(&(1, 1, 1, 0, 0)));
+
+        // Insight HLL sketches match direct incremental Hll::add_hash byte-for-byte.
+        let mut want_ips = Hll::default();
+        want_ips.add_hash(hll_hash("192.0.2.10"));
+        want_ips.add_hash(hll_hash("203.0.113.30"));
+        let mut want_asns = Hll::default();
+        want_asns.add_hash(hll_hash("64512"));
+        want_asns.add_hash(hll_hash("64514"));
+        assert_eq!(
+            stale_sketch.as_deref(),
+            Some(want_ips.to_bytes().as_slice())
+        );
+        assert_eq!(rfd_ja4_ips.as_deref(), Some(want_ips.to_bytes().as_slice()));
+        assert_eq!(
+            rfd_ja4_asns.as_deref(),
+            Some(want_asns.to_bytes().as_slice())
+        );
+
+        // Verify write_insights HLL promotion past SPARSE_MAX matches direct Hll::add_hash.
+        let n = SPARSE_MAX + 50;
+        let ts: Vec<i64> = (0..n).map(|i| t0 + i as i64).collect();
+        let ips: Vec<String> = (0..n)
+            .map(|i| format!("198.51.{}.{}", (i / 250) % 250, i % 250))
+            .collect();
+        let uas = vec!["Mozilla/5.0 Chrome/119.0.0.0"; n];
+        let dense_batch = RecordBatch::try_from_iter(vec![
+            (
+                "timestamp",
+                Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")) as ArrayRef,
+            ),
+            ("ip", Arc::new(StringArray::from(ips.clone()))),
+            ("ua", Arc::new(StringArray::from(uas))),
+        ])
+        .unwrap();
+        let dense_pq = write_summary(&[&dense_batch], start).unwrap();
+        let dense_reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(dense_pq))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut got_dense = None;
+        for part in dense_reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let auth_sketch = col::<BinaryArray>(&b, "auth_path_sketch").unwrap();
+            for r in 0..b.num_rows() {
+                if bundle.value(r) == "ins_ip"
+                    && field.value(r) == "stale_browser"
+                    && value.value(r) == "Chrome 119"
+                {
+                    got_dense = Some(auth_sketch.value(r).to_vec());
+                }
+            }
+        }
+        let mut want_dense = Hll::default();
+        for ip in &ips {
+            want_dense.add_hash(hll_hash(ip));
+        }
+        assert!(want_dense.is_dense());
+        assert_eq!(got_dense.as_deref(), Some(want_dense.to_bytes().as_slice()));
+    }
 }

@@ -256,14 +256,16 @@ def test_hourly_rollup_routes_clean_hours_to_v2_and_dirty_hours_to_source() -> N
         where="dimension='pop'",
         group_by="value",
     )
+    assert sql.startswith("WITH _clean_pairs AS (")
+    assert sql.count("request_aggregates_1h_v2_marker") == 1
+    assert sql.count("request_aggregates_1h_v2_dirty") == 1
     sealed, live = sql.split(" UNION ALL ")
     assert "FROM request_aggregates_1h_v2 " in sealed
-    assert "request_aggregates_1h_v2_marker" in sealed
-    assert "request_aggregates_1h_v2_dirty" in sealed
+    assert "(bucket_start, generation) IN (SELECT bucket_start, max_generation FROM _clean_pairs)" in sealed
     assert "FROM request_aggregates " in live
-    assert "toStartOfHour(bucket_start) NOT IN" in live
+    assert "toStartOfHour(bucket_start) NOT IN (SELECT bucket_start FROM _clean_pairs)" in live
     assert sealed.count("dimension='pop'") == live.count("dimension='pop'") == 1
-    assert sealed.endswith("GROUP BY value") and live.endswith("GROUP BY value")
+    assert sealed.endswith("GROUP BY value") and live.endswith("GROUP BY value)")
 
 
 @pytest.mark.parametrize("with_edge", [False, True])
@@ -278,7 +280,7 @@ def test_hourly_heavy_query_drops_inner_group_by_and_hoists_clean_pairs_cte(with
 
         def execute(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
             calls.append((sql, dict(params)))
-            if "WITH _clean_pairs AS (" in sql:
+            if sql.startswith("WITH _clean_pairs AS ("):
                 return [
                     {"dimension": dim, "value": f"v-{dim}", "aggregate_count": 10 + i, "total_count": 100 + i}
                     for i, dim in enumerate(heavy_dims)
@@ -298,7 +300,7 @@ def test_hourly_heavy_query_drops_inner_group_by_and_hoists_clean_pairs_cte(with
     )
 
     assert len(calls) == 2
-    heavy_calls = [(sql, params) for sql, params in calls if "WITH _clean_pairs AS (" in sql]
+    heavy_calls = [(sql, params) for sql, params in calls if sql.startswith("WITH _clean_pairs AS (")]
     assert len(heavy_calls) == 1
     heavy_sql, heavy_params = heavy_calls[0]
     expected_fences = len(heavy_dims) * (2 if with_edge else 1)
@@ -392,10 +394,11 @@ def test_hourly_heavy_single_dim_hoists_clean_pairs_cte_without_extra_wrapper() 
     assert res["url"].top_values == (("/home", 15),)
 
 
-def test_hourly_rollup_v2_sql_default_shape_unchanged() -> None:
+def test_hourly_rollup_v2_sql_materializes_clean_pairs_cte_once() -> None:
     sql = aq.hourly_rollup_v2_sql(select="value, sum(request_count) AS n", where="dimension='pop'", group_by="value")
-    assert "WITH _clean_pairs" not in sql
-    assert sql.count("request_aggregates_1h_v2_marker") == 2
-    assert sql.count("request_aggregates_1h_v2_dirty") == 2
+    assert sql.startswith("WITH _clean_pairs AS (")
+    assert "SELECT * FROM (" in sql
+    assert sql.count("request_aggregates_1h_v2_marker") == 1
+    assert sql.count("request_aggregates_1h_v2_dirty") == 1
     assert sql.count("GROUP BY value") == 2
     assert "high_scale_batch_publications" in sql

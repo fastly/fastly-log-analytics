@@ -1126,3 +1126,57 @@ def test_network_v2_filters_map_asn_partial_minute_and_sub_minute_bucket_fall_ba
         )
         assert not client.matching("/* hs_network:heatmap_v2 */")
         assert client.matching("FROM request_facts")
+
+
+@pytest.mark.no_postgres
+def test_network_v2_coverage_populates_window_rows_cache_and_skips_region_scale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from chdb.session import Session
+
+    from backend.high_scale import network as hs_network
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    events = _sample_events()
+    v2_rows = _build_v2_dim_rows(events, batch_id=_BID_1, sem_ver=2)
+    s_dt = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    e_dt = datetime(2026, 12, 25, 10, 3, tzinfo=UTC)
+
+    def _fail_stride(*_args: Any, **_kwargs: Any) -> int:
+        raise AssertionError("_hs_effective_network_stride must not run on v2-covered network_quality")
+
+    with Session() as db:
+        _seed_db(db, events, dim_rows=v2_rows)
+        client = _ChdbClient(db)
+        monkeypatch.setattr(hs_network, "_hs_effective_network_stride", _fail_stride)
+        nq = network_quality(_svc(client), NetworkQualityRequest(region_country="US"), _START, _END)
+        cached_total = hs_network._cached_window_rows(client, _SVC, s_dt, e_dt)
+        cov_calls = client.matching("/* network:v2_coverage */")
+        win_calls = client.matching("/* hs_network:window_rows */")
+
+    assert sum(r["reqs"] for r in nq.by_country) == sum(1 for e in events if e.get("tcp_rtt"))
+    assert len(cov_calls) == 1
+    assert "sum(agg_cache_reqs) AS total_rows" in cov_calls[0]
+    assert cached_total == float(len(events))
+    assert win_calls == []
+
+    # Partial-minute windows return unavailable and do not populate _window_rows_cache.
+    _clear_caches()
+    with Session() as db:
+        _seed_db(db, events, dim_rows=v2_rows)
+        client_pm = _ChdbClient(db)
+        s_pm = datetime(2026, 12, 25, 10, 0, 30, tzinfo=UTC)
+        assert _network_v2_coverage_status(client_pm, _SVC, s_pm, e_dt) == "unavailable"
+        assert hs_network._cached_window_rows(client_pm, _SVC, s_pm, e_dt) is None
+
+    # Legacy window still caches total_rows from network:v2_coverage so region_scale avoids hs_network:window_rows.
+    _clear_caches()
+    legacy_rows = _build_v2_dim_rows(events, batch_id=_BID_2, sem_ver=1)
+    with Session() as db:
+        _seed_db(db, events, dim_rows=legacy_rows, batch_ids=(_BID_1, _BID_2))
+        client_leg = _ChdbClient(db)
+        assert _network_v2_coverage_status(client_leg, _SVC, s_dt, e_dt) == "legacy"
+        assert hs_network._cached_window_rows(client_leg, _SVC, s_dt, e_dt) == float(len(events))
+        assert hs_network._hs_window_rows_from_aggregates(client_leg, _SVC, s_dt, e_dt) == float(len(events))
+        assert client_leg.matching("/* hs_network:window_rows */") == []

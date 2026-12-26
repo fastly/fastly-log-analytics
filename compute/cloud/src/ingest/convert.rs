@@ -2173,7 +2173,16 @@ impl SummaryBatchWriter {
         metadata: Vec<KeyValue>,
         null_counts: bool,
     ) -> Result<Self, String> {
-        let mut properties = writer_properties(&schema, metadata, None, true)?;
+        Self::try_new_with_zstd_level(schema, metadata, null_counts, 1)
+    }
+
+    pub(crate) fn try_new_with_zstd_level(
+        schema: SchemaRef,
+        metadata: Vec<KeyValue>,
+        null_counts: bool,
+        zstd_level: i32,
+    ) -> Result<Self, String> {
+        let mut properties = writer_properties(&schema, metadata, None, true, zstd_level)?;
         let valued = properties
             .clone()
             .into_builder()
@@ -2269,8 +2278,9 @@ fn writer_properties(
     metadata: Vec<KeyValue>,
     sorting: Option<Vec<SortingColumn>>,
     lean_summary_stats: bool,
+    zstd_level: i32,
 ) -> Result<WriterProperties, String> {
-    let level = ZstdLevel::try_new(1).map_err(|_| "parquet_zstd_level")?;
+    let level = ZstdLevel::try_new(zstd_level).map_err(|_| "parquet_zstd_level")?;
     let mut builder = WriterProperties::builder()
         .set_compression(Compression::ZSTD(level))
         .set_max_row_group_row_count(Some(65_536))
@@ -2320,7 +2330,7 @@ fn write_with(
     sorting: Option<Vec<SortingColumn>>,
     lean_summary_stats: bool,
 ) -> Result<(Vec<u8>, ParquetMetaData), String> {
-    let properties = writer_properties(&schema, metadata, sorting, lean_summary_stats)?;
+    let properties = writer_properties(&schema, metadata, sorting, lean_summary_stats, 1)?;
     let mut bytes = Vec::new();
     let mut writer =
         ArrowWriter::try_new(&mut bytes, schema, Some(properties)).map_err(|_| "parquet_writer")?;
@@ -2389,6 +2399,33 @@ mod tests {
             read.iter().map(RecordBatch::columns).collect::<Vec<_>>(),
             batches.iter().map(RecordBatch::columns).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn summary_row_groups_round_trip_with_fast_zstd_level() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("bundle", DataType::Utf8, true),
+            Field::new("count", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["dims", "overview", "dims"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![Some(1), None, Some(42)])),
+            ],
+        )
+        .unwrap();
+        let metadata = vec![KeyValue::new("flp_summary".into(), "3".to_owned())];
+        let mut writer =
+            SummaryBatchWriter::try_new_with_zstd_level(schema.clone(), metadata, true, -1)
+                .unwrap();
+        writer.write_row_group(&batch).unwrap();
+        let file = bytes::Bytes::from(writer.finish().unwrap());
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+        assert_eq!(reader.schema().fields(), schema.fields());
+        let read: Vec<RecordBatch> = reader.build().unwrap().map(|b| b.unwrap()).collect();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].columns(), batch.columns());
     }
 
     #[test]

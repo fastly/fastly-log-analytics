@@ -351,6 +351,72 @@ impl Hll {
     }
 }
 
+/// Collects sparse HLL entries with O(1) pushes and folds them into an [`Hll`] in a single
+/// sort/dedup pass, compacting past `2 * SPARSE_MAX` so memory stays bounded while producing
+/// bit-identical bytes to [`Hll::add_entry`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HllBuilder {
+    Sparse(Vec<u32>),
+    Dense(Box<[u8; M]>),
+}
+
+impl Default for HllBuilder {
+    fn default() -> Self {
+        Self::Sparse(Vec::new())
+    }
+}
+
+impl HllBuilder {
+    #[inline]
+    pub fn push_entry(&mut self, e: u32) {
+        match self {
+            Self::Dense(regs) => {
+                let (r, rank) = dense(e);
+                regs[r] = regs[r].max(rank);
+            }
+            Self::Sparse(entries) => {
+                if entries.last() == Some(&e) {
+                    return;
+                }
+                entries.push(e);
+                if entries.len() > SPARSE_MAX * 2 {
+                    self.compact();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn push_hash(&mut self, h: u64) {
+        self.push_entry(entry(h));
+    }
+
+    fn compact(&mut self) {
+        if let Self::Sparse(entries) = self {
+            canonical(entries);
+            if entries.len() > SPARSE_MAX {
+                let mut regs = Box::new([0u8; M]);
+                for &e in entries.iter() {
+                    let (r, rank) = dense(e);
+                    regs[r] = regs[r].max(rank);
+                }
+                *self = Self::Dense(regs);
+            }
+        }
+    }
+
+    pub fn into_hll(self) -> Hll {
+        match self {
+            Self::Sparse(entries) => Hll::from_entries(entries),
+            Self::Dense(regs) => Hll::Dense(VERSION, regs),
+        }
+    }
+
+    pub fn to_bytes(self) -> Vec<u8> {
+        self.into_hll().to_bytes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +543,52 @@ mod tests {
             h.encode_into(&mut scratch);
             assert_eq!(scratch, h.to_bytes());
         }
+    }
+
+    #[test]
+    fn builder_matches_incremental_add_entry_across_sparse_and_dense() {
+        for n in [0, 1, 7, SPARSE_MAX, SPARSE_MAX + 1, 3000] {
+            let hs = hashes(n, 17);
+            let mut want = Hll::default();
+            let mut builder = HllBuilder::default();
+            for &h in &hs {
+                want.add_hash(h);
+                builder.push_hash(h);
+            }
+            let got = builder.into_hll();
+            assert_eq!(got.is_dense(), n > SPARSE_MAX, "n={n}");
+            assert_eq!(got, want, "n={n}");
+            assert_eq!(got.to_bytes(), want.to_bytes(), "n={n}");
+        }
+
+        // More than 2 * SPARSE_MAX pushes collapsing to <= SPARSE_MAX distinct entries stays sparse.
+        let distinct = hashes(SPARSE_MAX, 19);
+        let mut want = Hll::default();
+        let mut builder = HllBuilder::default();
+        for round in 0..4 {
+            for i in 0..distinct.len() {
+                let h = distinct[(i * 37 + round * 13) % distinct.len()];
+                want.add_hash(h);
+                builder.push_hash(h);
+            }
+        }
+        let got = builder.into_hll();
+        assert!(!got.is_dense());
+        assert_eq!(got.to_bytes(), want.to_bytes());
+
+        // Same idx25 with varying ranks keeps the max rank across compactions.
+        let base_idx = 42u32;
+        let entries: Vec<u32> = (1..=39)
+            .rev()
+            .chain(1..=39)
+            .map(|r| (base_idx << 6) | r)
+            .collect();
+        let mut want_rank = Hll::default();
+        let mut builder_rank = HllBuilder::default();
+        for e in entries {
+            want_rank.add_entry(e);
+            builder_rank.push_entry(e);
+        }
+        assert_eq!(builder_rank.into_hll().to_bytes(), want_rank.to_bytes());
     }
 }

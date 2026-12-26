@@ -4803,4 +4803,80 @@ describe("Cloud first-page analytical range loading", () => {
       read.release?.();
     }
   });
+
+  it("reads small closed compacts whole-first with requireAnyColumns when preferWholeUpToBytes is set while rejecting missing columns", async () => {
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    const rgRows = 250;
+    const totalRows = rgRows * 4;
+    let seed = 73;
+    const randStr = (len: number) => Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return String.fromCharCode(33 + (seed % 90));
+    }).join("");
+    const scoredCompact = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(Date.parse(from) + i * 100)) },
+        { name: "edge_score", type: "INT32", data: Array.from({ length: totalRows }, (_, i) => 50 + (i % 50)) },
+        { name: "payload", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(340)) },
+      ],
+    });
+    const missingCompact = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(Date.parse(from) + i * 100)) },
+        { name: "payload", type: "STRING", data: Array.from({ length: totalRows }, () => randStr(340)) },
+      ],
+    });
+    expect(scoredCompact.byteLength).toBeGreaterThan(wholeReadLimits.anyUpToBytes);
+    expect(scoredCompact.byteLength).toBeLessThan(2 * 1024 * 1024);
+    expect(missingCompact.byteLength).toBeGreaterThan(wholeReadLimits.anyUpToBytes);
+    expect(missingCompact.byteLength).toBeLessThan(2 * 1024 * 1024);
+
+    const files = [
+      { ...file, key: "processed/request/year=2026/month=11/day=01/hour=00/compact=scoring-hit.parquet", size: scoredCompact.byteLength, etag: '"sh1"' },
+      { ...file, key: "processed/request/year=2026/month=11/day=01/hour=00/compact=scoring-miss.parquet", size: missingCompact.byteLength, etag: '"sm1"' },
+    ];
+    const buffers = new Map([
+      [files[0].key, scoredCompact],
+      [files[1].key, missingCompact],
+    ]);
+    vi.mocked(fetchManifest).mockResolvedValue({ complete: true, files });
+    const wholeCalls: string[] = [];
+    source.fetchRange.mockClear();
+    source.fetchFile.mockImplementation(async (key: string) => {
+      wholeCalls.push(key);
+      return { bytes: buffers.get(key)!.slice(0), cached: false };
+    });
+
+    const read1 = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: {
+        columns: ["timestamp", "edge_score"],
+        requireAnyColumns: ["edge_score"],
+        preferWholeUpToBytes: 2 * 1024 * 1024,
+      },
+    });
+    expect(source.fetchRange).not.toHaveBeenCalled();
+    expect(wholeCalls.sort()).toEqual([files[0].key, files[1].key]);
+    expect(await read1.executeSql("SELECT count(*)::INT AS count FROM requests")).toEqual([{ count: totalRows }]);
+    read1.release?.();
+
+    // Second pass skips the memoized missing-column compact without re-fetching it.
+    wholeCalls.length = 0;
+    const read2 = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: {
+        columns: ["timestamp", "edge_score"],
+        requireAnyColumns: ["edge_score"],
+        preferWholeUpToBytes: 2 * 1024 * 1024,
+      },
+    });
+    expect(source.fetchRange).not.toHaveBeenCalled();
+    expect(wholeCalls).not.toContain(files[1].key);
+    expect(await read2.executeSql("SELECT count(*)::INT AS count FROM requests")).toEqual([{ count: totalRows }]);
+    read2.release?.();
+  });
 });

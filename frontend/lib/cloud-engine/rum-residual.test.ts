@@ -338,4 +338,51 @@ describe("RUM rows no summary covers", () => {
       Object.assign(wholeReadLimits, savedLimits);
     }
   });
+
+  it("defers dataset=rum view=raw listing when bundles cover the window and fetches it on uncovered gaps", async () => {
+    const summaryBytes = fixture("summary");
+    const hourStart = Date.UTC(2027, 0, 15, 8, 0, 0);
+    const hourEnd = hourStart + HOUR;
+    const hourBundle: ManifestFile = {
+      ...listed(
+        `processed/rum/summary/${partition(hourStart)}/hour_bundle=${hourStart / 1000}-${hourEnd / 1000}-v1.parquet`,
+        hourStart,
+        hourEnd,
+      ),
+      kind: "hour",
+      size: summaryBytes.byteLength,
+      etag: '"rum-hb-1"',
+    };
+    const views: string[] = [];
+    const source: RumRollupSource = {
+      cacheScope: "rum-defer-raw",
+      async fetchJson(url) {
+        const view = new URL(url, "http://localhost").searchParams.get("view") ?? "";
+        views.push(view);
+        return {
+          files: view === "summary" ? [hourBundle] : [],
+          next_cursor: null,
+          complete: true,
+        };
+      },
+      async fetchFile() {
+        return { bytes: summaryBytes.slice(0), cached: false };
+      },
+    };
+
+    const covered = await queryRumWireFromRollup(source, {
+      start_time: hourStart,
+      end_time: hourEnd,
+    });
+    expect(covered).not.toBeNull();
+    expect(views).toEqual(["summary"]);
+
+    views.length = 0;
+    const withGap = await queryRumWireFromRollup(source, {
+      start_time: hourStart,
+      end_time: hourEnd + WINDOW,
+    });
+    expect(withGap).not.toBeNull();
+    expect(views).toEqual(["summary", "raw"]);
+  });
 });

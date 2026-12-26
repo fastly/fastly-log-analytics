@@ -451,6 +451,7 @@ def _network_v2_coverage_status(
                 "SELECT "
                 "sum(d_legacy) AS dim_legacy, "
                 "sum(summary_rows) AS summary_rows, "
+                "sum(agg_cache_reqs) AS total_rows, "
                 "countIf(has_agg = 1 AND (has_v2 = 0 OR agg_status_reqs > net_reqs OR agg_cache_reqs > net_reqs)) AS uncovered_minutes, "
                 "countIf(has_agg = 1 AND d_legacy = 0 AND (has_v2 = 0 OR agg_status_reqs > net_reqs OR agg_cache_reqs > net_reqs)) AS legacy_uncovered_minutes "
                 "FROM ("
@@ -516,6 +517,12 @@ def _network_v2_coverage_status(
                 status = "legacy"
             else:
                 status = "incomplete"
+            if "total_rows" in row0:
+                raw_total = row0["total_rows"]
+                if raw_total is not None and not isinstance(raw_total, bool):
+                    win_key_info = _window_rows_cache_key(client, service_id, start_utc, end_utc)
+                    if win_key_info is not None:
+                        _window_rows_cache[win_key_info[0]] = max(0.0, float(int(raw_total)))
             _network_v2_cov_cache[cache_key] = status
             return status
         except Exception:
@@ -1165,6 +1172,7 @@ _SCATTER_SAMPLE = 2000
 _SHIELDING_ROUTE_LIMIT = 50
 _SHIELD_EXACT_MAX_ROWS = 10_000
 _SHIELD_EDGE_PAD_SECONDS = 60
+_SHIELD_MAX_TIME_WINDOWS = 64
 _TRANSPORT_FIELDS = ("tcp_rtt", "retrans", "ploss", "delivery_rate")
 _QUALITY_BAR_SPECS: tuple[tuple[str, str, str], ...] = (
     ("country", "country", ""),
@@ -1229,6 +1237,71 @@ def _parse_shield_time_bounds(row: Mapping[str, Any] | None) -> tuple[int, int] 
     return (min_epoch, max_epoch + 1)
 
 
+def _parse_shield_time_windows(row: Mapping[str, Any] | None) -> tuple[tuple[int, int], ...] | None:
+    if not row:
+        return None
+    raw_lo_map = row.get("hr_lo_map")
+    raw_hi_map = row.get("hr_hi_map")
+    spans: list[tuple[int, int]] = []
+    if (
+        isinstance(raw_lo_map, (list, tuple))
+        and len(raw_lo_map) == 2
+        and isinstance(raw_hi_map, (list, tuple))
+        and len(raw_hi_map) == 2
+    ):
+        lo_keys, lo_vals = raw_lo_map
+        hi_keys, hi_vals = raw_hi_map
+        hi_by_hr: dict[int, int] = {}
+        for k, v in zip(hi_keys, hi_vals, strict=False):
+            if not isinstance(k, bool) and not isinstance(v, bool):
+                try:
+                    hi_by_hr[int(k)] = int(v)
+                except (TypeError, ValueError):
+                    continue
+        for k, v in zip(lo_keys, lo_vals, strict=False):
+            if isinstance(k, bool) or isinstance(v, bool):
+                continue
+            try:
+                hr = int(k)
+                lo_ts = int(v)
+                hi_ts = hi_by_hr.get(hr)
+            except (TypeError, ValueError):
+                continue
+            if hi_ts is not None and lo_ts > 0 and hi_ts >= lo_ts:
+                spans.append((lo_ts, hi_ts + 1))
+    elif isinstance(raw_lo_map, Mapping) and isinstance(raw_hi_map, Mapping):
+        for k, v in raw_lo_map.items():
+            hi_raw = raw_hi_map.get(k)
+            if hi_raw is None or isinstance(v, bool) or isinstance(hi_raw, bool):
+                continue
+            try:
+                lo_ts, hi_ts = int(v), int(hi_raw)
+            except (TypeError, ValueError):
+                continue
+            if lo_ts > 0 and hi_ts >= lo_ts:
+                spans.append((lo_ts, hi_ts + 1))
+    if not spans:
+        bounds = _parse_shield_time_bounds(row)
+        return (bounds,) if bounds is not None else None
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for lo_ts, hi_ts in spans:
+        if merged and lo_ts <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi_ts))
+        else:
+            merged.append((lo_ts, hi_ts))
+    return _collapse_shield_windows(merged)
+
+
+def _collapse_shield_windows(windows: list[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    merged = list(windows)
+    while len(merged) > _SHIELD_MAX_TIME_WINDOWS:
+        best_idx = min(range(len(merged) - 1), key=lambda i: merged[i + 1][0] - merged[i][1])
+        merged[best_idx] = (merged[best_idx][0], max(merged[best_idx][1], merged[best_idx + 1][1]))
+        del merged[best_idx + 1]
+    return tuple(merged)
+
+
 def _shielding_analysis(service: HighScaleService, start: datetime, end: datetime, filters: Any) -> ShieldingAnalysis:
     if _is_service_edge_only(service.service_id):
         return ShieldingAnalysis(
@@ -1243,7 +1316,7 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
     sh_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
     sh_join_stride = 1
     shield_prids: tuple[str, ...] = ()
-    shield_time_bounds: tuple[int, int] | None = None
+    shield_time_windows: tuple[tuple[int, int], ...] | None = None
     if is_real_ch:
         shield_cache_key: tuple[Any, ...] = (
             (service.service_id, client_cache_token(service.client), table)
@@ -1286,8 +1359,15 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             est_shield_rows = int(cached_win[1])
             if len(cached_win) >= 3 and isinstance(cached_win[2], tuple):
                 shield_prids = cached_win[2]
-            if len(cached_win) == 4 and isinstance(cached_win[3], tuple) and len(cached_win[3]) == 2:
-                shield_time_bounds = cached_win[3]
+            if len(cached_win) == 4 and isinstance(cached_win[3], tuple) and cached_win[3]:
+                raw_w = cached_win[3]
+                if len(raw_w) == 2 and isinstance(raw_w[0], int) and isinstance(raw_w[1], int):
+                    shield_time_windows = ((raw_w[0], raw_w[1]),)
+                elif all(
+                    isinstance(w, tuple) and len(w) == 2 and isinstance(w[0], int) and isinstance(w[1], int)
+                    for w in raw_w
+                ):
+                    shield_time_windows = raw_w
         else:
             shield_active = _SHIELD_ACTIVE_CACHE.get(shield_cache_key) if use_shield_cache else None
             cached_win_rows = _cached_window_rows(service.client, service.service_id, start, end)
@@ -1322,7 +1402,7 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                 if probe_sample:
                     probe_stride = candidate_stride
 
-            def _run_shield_probe(stride: int, sample: str) -> tuple[int, int, Any, tuple[int, int] | None]:
+            def _run_shield_probe(stride: int, sample: str) -> tuple[int, int, Any, tuple[tuple[int, int], ...] | None]:
                 limit = max(1, _SHIELD_EXACT_MAX_ROWS // stride) + 1
                 prewhere = (
                     f"{base_where}{sample} AND {_edge_cond(False, table, mixed_case=True)} "
@@ -1330,7 +1410,9 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                 )
                 rows = service.client.execute(
                     "SELECT count() AS n, groupUniqArray(501)(prid) AS prids, "
-                    "toUnixTimestamp(min(ts)) AS min_ts, toUnixTimestamp(max(ts)) AS max_ts FROM "
+                    "toUnixTimestamp(min(ts)) AS min_ts, toUnixTimestamp(max(ts)) AS max_ts, "
+                    "minMap([toUnixTimestamp(toStartOfHour(ts))], [toUnixTimestamp(ts)]) AS hr_lo_map, "
+                    "maxMap([toUnixTimestamp(toStartOfHour(ts))], [toUnixTimestamp(ts)]) AS hr_hi_map FROM "
                     "(SELECT custom_fields['prid'] AS prid, event_timestamp AS ts "
                     f"FROM {table} PREWHERE {prewhere} LIMIT {limit})",
                     {"service_id": service.service_id, "start": start, "end": end},
@@ -1338,12 +1420,12 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                 row0 = rows[0] if rows else None
                 n = int(row0["n"]) if row0 else 0
                 raw = row0.get("prids") if row0 else None
-                return n, limit, raw, _parse_shield_time_bounds(row0)
+                return n, limit, raw, _parse_shield_time_windows(row0)
 
-            probed_n, probe_limit, raw_prids, raw_bounds = _run_shield_probe(probe_stride, probe_sample)
+            probed_n, probe_limit, raw_prids, raw_windows = _run_shield_probe(probe_stride, probe_sample)
             if probed_n <= 0 and probe_stride > 1:
                 probe_stride = 1
-                probed_n, probe_limit, raw_prids, raw_bounds = _run_shield_probe(1, "")
+                probed_n, probe_limit, raw_prids, raw_windows = _run_shield_probe(1, "")
             if probed_n <= 0:
                 if use_shield_cache and probe_stride == 1 and shield_win_key is not None:
                     _SHIELD_ACTIVE_CACHE[shield_win_key] = False
@@ -1352,7 +1434,8 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                 )
             est_shield_rows = probed_n * probe_stride
             if probe_stride == 1 and probed_n < probe_limit:
-                shield_time_bounds = raw_bounds
+                shield_time_windows = raw_windows
+                # Keep the exact IN list capped at 500: with bloom_filter(0.01), >500 keys exceed 99% false-positive rate.
                 if isinstance(raw_prids, (list, tuple)) and 1 <= len(raw_prids) <= 500:
                     cleaned_prids = tuple(str(p) for p in raw_prids if p)
                     if len(cleaned_prids) == len(raw_prids):
@@ -1360,8 +1443,8 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
             if use_shield_cache:
                 _SHIELD_ACTIVE_CACHE[shield_cache_key] = True
                 if shield_win_key is not None:
-                    if shield_time_bounds is not None:
-                        cache_val: tuple[Any, ...] = ("count", est_shield_rows, shield_prids, shield_time_bounds)
+                    if shield_time_windows is not None:
+                        cache_val: tuple[Any, ...] = ("count", est_shield_rows, shield_prids, shield_time_windows)
                     elif shield_prids:
                         cache_val = ("count", est_shield_rows, shield_prids)
                     else:
@@ -1414,22 +1497,23 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                 edge_hash = f" AND cityHash64(custom_fields['rid']) % {sh_join_stride} = 0"
                 shield_hash = f" AND cityHash64(custom_fields['prid']) % {sh_join_stride} = 0"
                 sh_count_scale = sh_join_stride
-        elif shield_time_bounds is not None and start is not None and end is not None:
+        elif shield_time_windows is not None and start is not None and end is not None:
             start_ts = _to_utc_epoch_s(start)
             end_utc = ensure_utc(end)
             end_ceil_ts = _to_utc_epoch_s(end_utc) + (1 if end_utc.microsecond else 0)
-            shield_lo = max(start_ts, shield_time_bounds[0])
-            shield_hi = min(end_ceil_ts, shield_time_bounds[1])
-            if shield_hi > shield_lo:
-                if shield_lo > start_ts or shield_hi < end_ceil_ts:
-                    shield_time_filter = _pk_range_or_clause([(shield_lo, shield_hi)])
+            clamped_windows = _pad_and_merge_windows(
+                list(shield_time_windows), pad_s=0, min_ts=start_ts, max_ts=end_ceil_ts
+            )
+            if clamped_windows:
+                if clamped_windows != [(start_ts, end_ceil_ts)]:
+                    shield_time_filter = _pk_range_or_clause(clamped_windows)
                 edge_windows = _pad_and_merge_windows(
-                    [(shield_lo, shield_hi)],
+                    clamped_windows,
                     pad_s=_SHIELD_EDGE_PAD_SECONDS,
                     min_ts=start_ts,
                     max_ts=end_ceil_ts,
                 )
-                if edge_windows and (edge_windows[0][0] > start_ts or edge_windows[0][1] < end_ceil_ts):
+                if edge_windows and edge_windows != [(start_ts, end_ceil_ts)]:
                     edge_time_filter = _pk_range_or_clause(edge_windows)
         edge_hop_ms = (
             "coalesce(toFloat64(e.edge_ottfb), e.edge_ttfb * 1000000.0)"
@@ -2679,13 +2763,24 @@ def network_quality(
                     if r["label"] is not None and r["label"] != ""
                 ]
 
-            q_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
-            region_scale = (
-                _hs_effective_network_stride(service.client, service.service_id, start, end) if is_real_ch else 1
+            trace = HighScaleSections(service.service_id, "network.quality")
+            v2_cov_status = (
+                _network_v2_coverage_status(service.client, service.service_id, start, end)
+                if (is_real_ch and not filter_sql)
+                else "unavailable"
             )
-            region_hash = _network_time_sample_clause(region_scale, start=start, end=end)
-            if not region_hash:
+            use_v2_quality = v2_cov_status == "v2"
+            q_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
+            if not use_v2_quality:
+                region_scale = (
+                    _hs_effective_network_stride(service.client, service.service_id, start, end) if is_real_ch else 1
+                )
+                region_hash = _network_time_sample_clause(region_scale, start=start, end=end)
+                if not region_hash:
+                    region_scale = 1
+            else:
                 region_scale = 1
+                region_hash = ""
 
             def _build_region_sql(r_hash: str, r_scale: int) -> str:
                 return (
@@ -2844,13 +2939,6 @@ def network_quality(
                     return service.client.execute(_scatter_query(""), params)
                 return service.client.execute(scatter_sql, params)
 
-            trace = HighScaleSections(service.service_id, "network.quality")
-            v2_cov_status = (
-                _network_v2_coverage_status(service.client, service.service_id, start, end)
-                if (is_real_ch and not filter_sql)
-                else "unavailable"
-            )
-            use_v2_quality = v2_cov_status == "v2"
             if use_v2_quality:
 
                 def _rollup_v2_bars_only() -> tuple[dict[str, list[dict]], dict[str, tuple[int, int, Any, Any]]]:

@@ -723,3 +723,119 @@ def test_shielding_analysis_post_join_hop_us_and_exact_bounds_parity_chdb(monkey
         assert row.p50_ms == pytest.approx(20.0, abs=0.5)
         assert row.p95_ms == pytest.approx(40.0, abs=1.0)
         assert row.p99_ms == pytest.approx(40.0, abs=1.0)
+
+
+def test_shielding_analysis_per_hour_windows_and_null_hop_us_chdb(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("chdb")
+    import json
+    import re
+
+    from chdb.session import Session
+
+    from backend.high_scale import network as hs_network
+
+    def _bind(sql: str, params: dict[str, Any]) -> str:
+        def _repl(match: re.Match[str]) -> str:
+            key, ch_type = match.group(1), match.group(2)
+            val = params[key]
+            if isinstance(val, datetime):
+                formatted = val.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                return f"toDateTime64('{formatted}', 3, 'UTC')"
+            escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
+            return f"'{escaped}'" if ch_type == "String" else str(val)
+
+        return re.sub(r"\{([A-Za-z0-9_]+):([A-Za-z0-9()]+)\}", _repl, sql)
+
+    _clear_network_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    start = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+    end = datetime(2026, 10, 1, 0, 0, tzinfo=UTC)
+    h2 = datetime(2026, 9, 5, 2, 10, tzinfo=UTC)
+    h10 = datetime(2026, 9, 20, 10, 20, tzinfo=UTC)
+    h2_ts = int(h2.timestamp())
+    h10_ts = int(h10.timestamp())
+
+    # 520 distinct prids (>500 cap) split across two distant hours, including NULL hop_us shield rows.
+    rows_sql: list[str] = []
+    for i in range(260):
+        pid = f"p-h2-{i}"
+        e_ts = (h2 + timedelta(seconds=i % 30)).strftime("%Y-%m-%d %H:%M:%S")
+        s_ts = (h2 + timedelta(seconds=i % 30)).strftime("%Y-%m-%d %H:%M:%S")
+        s_cf = (
+            f"map('edge', 'false', 'prid', '{pid}', 'pop', 'IAD', 'ottfb', '', 'ttfb', '')"
+            if i < 10
+            else f"map('edge', 'false', 'prid', '{pid}', 'pop', 'IAD', 'ottfb', '10000')"
+        )
+        rows_sql.append(
+            f"('svc-sh-hr', '{e_ts}', 1, 'visible', map('edge', 'true', 'rid', '{pid}', 'pop', 'SJC', 'ottfb', '30000'))"
+        )
+        rows_sql.append(f"('svc-sh-hr', '{s_ts}', 1, 'visible', {s_cf})")
+    for i in range(260):
+        pid = f"p-h10-{i}"
+        e_ts = (h10 + timedelta(seconds=i % 30)).strftime("%Y-%m-%d %H:%M:%S")
+        s_ts = (h10 + timedelta(seconds=i % 30)).strftime("%Y-%m-%d %H:%M:%S")
+        rows_sql.append(
+            f"('svc-sh-hr', '{e_ts}', 1, 'visible', map('edge', 'true', 'rid', '{pid}', 'pop', 'SJC', 'ottfb', '30000'))"
+        )
+        rows_sql.append(
+            f"('svc-sh-hr', '{s_ts}', 1, 'visible', map('edge', 'false', 'prid', '{pid}', 'pop', 'IAD', 'ottfb', '10000'))"
+        )
+
+    with Session() as db:
+        db.query("SET max_threads=1; SET session_timezone='UTC'; SET date_time_input_format='best_effort'")
+        db.query(
+            """
+            CREATE TABLE high_scale_batch_publications
+                (service_id String, domain String, generation String, batch_id UInt64,
+                 publication_state String, manifest_version UInt64)
+                ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES ('svc-sh-hr', 'request', '1', 1, 'visible', 1);
+            CREATE TABLE request_facts
+                (service_id String, event_timestamp DateTime64(3), batch_id UInt64,
+                 publication_state String, custom_fields Map(String, String))
+                ENGINE = MergeTree ORDER BY (service_id, event_timestamp);
+            """
+        )
+        db.query(f"INSERT INTO request_facts VALUES {', '.join(rows_sql)}")
+
+        def _handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if "/* hs_network:window_rows */" in sql:
+                return [{"total_rows": len(rows_sql)}]
+            out = str(db.query(_bind(sql, params), "JSONEachRow"))
+            return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+        client = _RecordingCHClient(_handler)
+        svc = HighScaleService(service_id="svc-sh-hr", client=client, cursor_secret=b"s", request_watermark=None)
+        resp1 = _shielding_analysis(svc, start, end, None)
+        resp2 = _shielding_analysis(svc, start, end, None)
+
+    assert resp1.has_data is True
+    assert resp1.rows == resp2.rows
+    assert len(resp1.rows) == 1
+    assert (resp1.rows[0].edge_pop, resp1.rows[0].shield_pop, resp1.rows[0].requests) == ("SJC", "IAD", 520)
+    assert resp1.rows[0].p50_ms == pytest.approx(20.0, abs=0.5)
+
+    probe_calls = [call[0] for call in client.calls if "SELECT count() AS n" in call[0]]
+    assert len(probe_calls) == 1
+    assert "hr_lo_map" in probe_calls[0]
+    assert "hr_hi_map" in probe_calls[0]
+    join_calls = [call[0] for call in client.calls if "INNER JOIN" in call[0]]
+    assert len(join_calls) == 2
+    for join_sql in join_calls:
+        assert "shield_prid_0" not in join_sql
+        assert "hop_us IS NOT NULL" not in join_sql
+        edge_part, shield_part = join_sql.split("INNER JOIN", 1)
+        assert f"toDateTime({h2_ts}, 'UTC')" in shield_part
+        assert f"toDateTime({h10_ts}, 'UTC')" in shield_part
+        assert f"toDateTime({h2_ts - 60}, 'UTC')" in edge_part
+        assert f"toDateTime({h10_ts - 60}, 'UTC')" in edge_part
+        assert " OR " in shield_part
+        assert " OR " in edge_part
+
+    # >64 disjoint spans collapse smallest gaps while keeping the huge zero-shield gap unmerged.
+    sparse = [(i * 1000, i * 1000 + 10) for i in range(40)] + [
+        (1_000_000 + i * 1000, 1_000_000 + i * 1000 + 10) for i in range(40)
+    ]
+    collapsed = hs_network._collapse_shield_windows(sparse)
+    assert len(collapsed) == hs_network._SHIELD_MAX_TIME_WINDOWS
+    assert any(collapsed[i + 1][0] - collapsed[i][1] > 900_000 for i in range(len(collapsed) - 1))

@@ -962,19 +962,7 @@ function decodeFilteredNetKey(rawKey: string, status: string, kind: FilteredKeyK
   return parsed[0] === status ? JSON.stringify([parsed[1], parsed[2]]) : null;
 }
 
-function projectFilteredNetRollup(
-  result: RollupResult,
-  status: string,
-  path: string,
-  params: NetworkQueryParams,
-): RollupResult | null {
-  const { rollup } = result;
-  if (rollup.loaded && (!rollup.loaded.has("filtered_net") || !rollup.loaded.has("filtered_net_series"))) {
-    return null;
-  }
-  const sourcePresent = rollup.present;
-  if (!sourcePresent?.size) return null;
-
+function requiredFilteredNetKeys(path: string, params: NetworkQueryParams): string[] {
   const sections = params.sections ?? [];
   const isBundle = path === "/api/network/bundle";
   const isQuality = path === "/api/network-quality";
@@ -1007,6 +995,23 @@ function projectFilteredNetRollup(
       "filtered_net_series/status:overall",
     );
   }
+  return required;
+}
+
+function projectFilteredNetRollup(
+  result: RollupResult,
+  status: string,
+  path: string,
+  params: NetworkQueryParams,
+): RollupResult | null {
+  const { rollup } = result;
+  if (rollup.loaded && (!rollup.loaded.has("filtered_net") || !rollup.loaded.has("filtered_net_series"))) {
+    return null;
+  }
+  const sourcePresent = rollup.present;
+  if (!sourcePresent?.size) return null;
+
+  const required = requiredFilteredNetKeys(path, params);
   if (required.some((key) => !sourcePresent.has(key))) return null;
 
   const dims = new Map<string, Map<string, RollupAgg>>();
@@ -1272,6 +1277,7 @@ export async function networkFromRollup(
   if (shieldingPreflight) {
     return standaloneShielding(params, source, fromMs, toMs, effectiveSpec ?? undefined, signal, options?.rollupManifest);
   }
+  const requiredFilteredKeys = statusFilter !== null ? requiredFilteredNetKeys(path, params) : [];
   let [result] = await Promise.all([
     queryRollup(source, {
       fromMs,
@@ -1280,6 +1286,16 @@ export async function networkFromRollup(
       spec: effectiveSpec ?? undefined,
       residual: statusFilter === null ? NETWORK_RESIDUAL : createNetworkFilteredResidual(statusFilter),
       ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
+      ...(statusFilter !== null
+        ? {
+            acceptPart: (part: RollupResult["rollup"]) =>
+              Boolean(part.present?.size) &&
+              (!part.loaded || (part.loaded.has("filtered_net") && part.loaded.has("filtered_net_series"))) &&
+              requiredFilteredKeys.every((key) => part.present?.has(key) === true),
+            acceptPartId: `filtered-net:${requiredFilteredKeys.join(",")}`,
+            rejectWithoutReplan: true,
+          }
+        : {}),
     }),
     loadAsnNames(),
   ]);

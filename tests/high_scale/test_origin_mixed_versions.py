@@ -1349,3 +1349,227 @@ def test_origin_legacy_requests_caches_completed_hours_and_detects_gaps(tmp_path
         assert sum("origin:legacy_requests" in s for s in c_gap.calls) == 1
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("analyzer", [0, 1])
+def test_origin_facts_summary_ts_two_level_state_merge_parity_chdb(tmp_path: Path, analyzer: int) -> None:
+    from backend.high_scale.origin import (
+        _facts_scope,
+        _facts_summary,
+        _facts_summary_and_timeseries,
+        _facts_timeseries,
+    )
+
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(days=2)
+    rows = [
+        _event(
+            base + timedelta(hours=i * 4, minutes=j),
+            "/exact",
+            ottfb=10_000.0 + i * 7_000.0 + j * 1_500.0,
+            ottlb=30_000.0 + i * 9_000.0 + j * 2_000.0 if (i + j) % 3 else None,
+            elapsed=60_000.0 + i * 11_000.0 if j % 2 == 0 else None,
+            obytes=512 + j * 128 if j != 1 else None,
+            ost=502 if j == 0 else 200,
+        )
+        for i in range(6)
+        for j in range(4)
+    ]
+    rows.append(_event(base + timedelta(hours=10), "/hit-only", ottfb=None, ottlb=None, ost=None, cache="HIT"))
+    rows_cap0 = [
+        *rows[:-1],
+        _event(base + timedelta(hours=10), "/hit-only", ottfb=None, ottlb=None, ost=None, cache="HIT", capture_mask=0),
+    ]
+    db = _init_db(tmp_path / f"facts-state-a{analyzer}", "svc-state")
+    try:
+        db.query(f"SET enable_analyzer={analyzer}")
+        _seed_dataset(db, "svc-state", rows, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        _seed_dataset(db, "svc-state-cap0", rows_cap0, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        client = _RecordingClient(db, real_ch=True)
+        svc = make_ch_test_service(client, "svc-state", b"")
+        scope = _facts_scope(svc, base.isoformat(), end.isoformat(), {}, summary_only=True)
+        for metric, percentile in (("ttfb", "p50"), ("ttlb", "p95"), ("ttlb", "p99")):
+            req = OriginAggregatesRequest(
+                bucket_minutes=720, timeseries_metric=metric, timeseries_percentile=percentile
+            )
+            combined_sum, combined_ts = _facts_summary_and_timeseries(svc, scope, req)
+            assert combined_sum == _facts_summary(svc, scope)
+            assert combined_ts == _facts_timeseries(svc, scope, req)
+            assert combined_sum["_approx"] is False
+            assert combined_ts["_approx"] is False
+
+        empty_scope = _facts_scope(
+            svc, (end + timedelta(days=1)).isoformat(), (end + timedelta(days=2)).isoformat(), {}, summary_only=True
+        )
+        req_default = OriginAggregatesRequest(bucket_minutes=720)
+        assert _facts_summary_and_timeseries(svc, empty_scope, req_default) == (
+            _facts_summary(svc, empty_scope),
+            _facts_timeseries(svc, empty_scope, req_default),
+        )
+
+        svc_cap0 = make_ch_test_service(client, "svc-state-cap0", b"")
+        scope_cap0 = _facts_scope(svc_cap0, base.isoformat(), end.isoformat(), {}, summary_only=True)
+        cap0_sum, cap0_ts = _facts_summary_and_timeseries(svc_cap0, scope_cap0, req_default)
+        assert cap0_sum["has_data"] is False
+        assert cap0_ts["has_data"] is False
+    finally:
+        db.close()
+
+    combined_sqls = [s for s in client.calls if "origin:facts_summary_ts" in s]
+    assert combined_sqls
+    for sql in combined_sqls:
+        for token in (
+            "quantilesExactState(",
+            "quantilesExactMerge(",
+            "quantilesExactIfState(",
+            "quantilesExactIfMerge(",
+            "quantileExactIfState(0.5)",
+            "quantileExactIfMerge(0.5)",
+            "GROUP BY ts_bucket",
+            "GROUP BY GROUPING SETS ((ts_bucket), ())",
+        ):
+            assert token in sql
+
+
+@pytest.mark.parametrize("analyzer", [0, 1])
+def test_origin_facts_dimensions_batch_split_eligible_parity_chdb(tmp_path: Path, analyzer: int) -> None:
+    from backend.high_scale.origin import (
+        _facts_dimensions_batch,
+        _facts_latency_dimension,
+        _facts_scope,
+        _facts_slow_urls,
+        _facts_status_codes,
+    )
+
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(days=2)
+    rows: list[dict[str, Any]] = []
+    for i in range(10):
+        rows.append(
+            _event(
+                base + timedelta(minutes=i),
+                "/url-ok",
+                ottfb=80_000.0 + i * 2_000.0,
+                ost=503 if i < 2 else 200,
+                pop="IAD" if i < 5 else "SJC",
+                edge=i % 2 == 0,
+                oip="203.0.113.10",
+            )
+        )
+    for i in range(9):
+        rows.append(
+            _event(
+                base + timedelta(minutes=20 + i),
+                "/url-9",
+                ottfb=200_000.0,
+                ost=500,
+                pop="FRA",
+                edge=True,
+                oip="203.0.113.9",
+            )
+        )
+    rows.append(_event(base + timedelta(minutes=40), "/one-hit-slow", ottfb=999_000.0, ost=504, oip="203.0.113.1"))
+    rows.append(
+        _event(
+            base + timedelta(hours=1),
+            "",
+            ottfb=None,
+            ottlb=None,
+            elapsed=None,
+            obytes=None,
+            ost=None,
+            cache="HIT",
+            pop="",
+            edge=None,  # type: ignore[arg-type]
+            oip="",
+        )
+    )
+    rows_cap0 = [
+        *rows[:-1],
+        _event(
+            base + timedelta(hours=1),
+            "",
+            ottfb=None,
+            ottlb=None,
+            elapsed=None,
+            obytes=None,
+            ost=None,
+            cache="HIT",
+            pop="",
+            edge=None,  # type: ignore[arg-type]
+            oip="",
+            capture_mask=0,
+        ),
+    ]
+
+    db = _init_db(tmp_path / f"dims-split-a{analyzer}", "svc-split")
+    try:
+        db.query(f"SET enable_analyzer={analyzer}")
+        _seed_dataset(db, "svc-split", rows, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        _seed_dataset(db, "svc-split-cap0", rows_cap0, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        client = _RecordingClient(db, real_ch=True)
+        svc = make_ch_test_service(client, "svc-split", b"")
+        scope = _facts_scope(svc, base.isoformat(), end.isoformat(), {})
+        req = OriginAggregatesRequest(
+            slow_urls_min_requests=10, slow_urls_limit=5, pop_latency_limit=5, ip_health_limit=5
+        )
+        all_dims = ["url", "status", "edge", "pop", "oip"]
+        batched = _facts_dimensions_batch(
+            svc, scope, dimensions=all_dims, min_requests=10, slow_limit=5, pop_limit=5, ip_limit=5
+        )
+        ref_urls = _facts_slow_urls(svc, scope, req)
+        ref_status = _facts_status_codes(svc, scope)
+        ref_edge = _facts_latency_dimension(svc, scope, marker="edge", dimension="edge")
+        ref_pop = _facts_latency_dimension(svc, scope, marker="pop", dimension="pop", limit=5)
+        ref_oip = _facts_latency_dimension(svc, scope, marker="oip", dimension="oip", limit=5)
+
+        assert [(r["value"], int(r["requests"]), r["latency_q"]) for r in batched["url"]] == [
+            (r["url"], int(r["requests"]), [r["p50_ms"] * 1000.0, r["p95_ms"] * 1000.0, r["p99_ms"] * 1000.0])
+            for r in ref_urls["rows"]
+        ]
+        assert [(r["value"], int(r["requests"])) for r in batched["status"]] == [
+            (str(r["status"]), int(r["count"])) for r in ref_status["rows"]
+        ]
+        assert [(r["value"], int(r["requests"]), r["latency_q"][:2]) for r in batched["edge"]] == [
+            (r["value"], int(r["requests"]), r["latency_q"]) for r in ref_edge
+        ]
+        assert [(r["value"], int(r["requests"]), r["latency_q"][:2]) for r in batched["pop"]] == [
+            (r["value"], int(r["requests"]), r["latency_q"]) for r in ref_pop
+        ]
+        assert [(r["value"], int(r["requests"]), int(r["origin_5xx"]), r["latency_q"][:2]) for r in batched["oip"]] == [
+            (r["value"], int(r["requests"]), int(r["origin_5xx"]), r["latency_q"]) for r in ref_oip
+        ]
+        assert [r["value"] for r in batched["url"]] == ["/url-ok"]
+        assert [r["value"] for r in batched["oip"]] == ["203.0.113.10"]
+        assert int(batched["oip"][0]["origin_5xx"]) == 2
+        assert all(int(r["origin_5xx"]) == 0 and r["latency_q"] == [] for r in batched["status"])
+
+        for subset in (["url", "status"], ["pop", "oip"], ["url", "oip"], ["url"], ["edge", "pop"], ["status"]):
+            sub = _facts_dimensions_batch(
+                svc, scope, dimensions=subset, min_requests=10, slow_limit=5, pop_limit=5, ip_limit=5
+            )
+            assert set(sub) == set(subset)
+            for dim in subset:
+                assert [(r["value"], int(r["requests"])) for r in sub[dim]] == [
+                    (r["value"], int(r["requests"])) for r in batched[dim]
+                ]
+
+        svc_cap0 = make_ch_test_service(client, "svc-split-cap0", b"")
+        scope_cap0 = _facts_scope(svc_cap0, base.isoformat(), end.isoformat(), {})
+        for subset in (all_dims, ["url", "status"], ["pop", "oip"], ["url", "oip"], ["url"], ["status"]):
+            assert _facts_dimensions_batch(
+                svc_cap0, scope_cap0, dimensions=subset, min_requests=10, slow_limit=5, pop_limit=5, ip_limit=5
+            ) == {dim: [] for dim in subset}
+    finally:
+        db.close()
+
+    batch_sqls = [s for s in client.calls if "origin:facts_dimensions_batch" in s]
+    assert batch_sqls
+    full_sql = batch_sqls[0]
+    assert "eligible_url AS (" in full_sql
+    assert "eligible_oip AS (" in full_sql
+    assert full_sql.count("countIf(status BETWEEN 500 AND 599)") == 1
+    no_oip_sql = next(s for s in batch_sqls if "eligible_oip" not in s and "eligible_url" in s)
+    assert "countIf(status BETWEEN 500 AND 599)" not in no_oip_sql

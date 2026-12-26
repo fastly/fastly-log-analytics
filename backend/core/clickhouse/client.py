@@ -159,7 +159,10 @@ _DOMAIN_TABLES: dict[str, tuple[str, ...]] = {
     "value_summary": (VALUE_SUMMARY_TABLE,),
     "assets_dims": (ASSETS_DIMS_TABLE,),
     "assets_hotspots": (ASSETS_HOTSPOTS_TABLE,),
+    "security_dimensions": ("security_minute_dimensions",),
     "rum": ("rum_vitals_facts",),
+    "rum_vitals": ("rum_vitals_facts",),
+    "rum_errors": ("rum_error_facts",),
 }
 
 

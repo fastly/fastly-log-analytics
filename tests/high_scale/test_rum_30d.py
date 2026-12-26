@@ -165,10 +165,18 @@ def test_rum_analytics_30d_weights_each_day_to_its_real_rows_and_counts_errors_e
                     "ttfb": 300.0,
                     "error_rate": 20.0,
                     "page_rn": 1,
-                }
+                },
+                {
+                    "kind": "vital",
+                    "bucket": "1970-01-01 00:00:00",
+                    "path": "lcp",
+                    "v_p75": 2100.0,
+                    "v_total": 128,
+                    "v_good": 96,
+                    "v_ni": 32,
+                    "v_poor": 0,
+                },
             ]
-        if "/* rum_analytics_vitals */" in sql:
-            return [{"metric_name": "lcp", "p75": 2100.0, "total": 128, "good": 96, "ni": 32, "poor": 0}]
         return []
 
     client = _FakeRealCHClient(_handler)
@@ -176,9 +184,12 @@ def test_rum_analytics_30d_weights_each_day_to_its_real_rows_and_counts_errors_e
     with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
         res = hs_rum.rum_analytics(svc, "2026-10-28T00:00:00Z", "2026-11-27T00:00:00Z")
 
-    assert len(client.calls) == 7
+    assert len(client.calls) == 4
     data_calls = [c for c in client.calls if "/* rum_analytics_sample_probe */" not in c[0]]
-    assert len(data_calls) == 6
+    assert len(data_calls) == 3
+    assert not any("/* rum_analytics_vitals */" in sql for sql, _ in data_calls)
+    assert not any("/* rum_analytics_environments */" in sql for sql, _ in data_calls)
+    assert not any("/* rum_analytics_slowest_rids */" in sql for sql, _ in data_calls)
     for sql, _ in data_calls:
         errors_read = sql.rsplit("FROM rum_error_facts PREWHERE", 1)[-1] if "rum_error_facts" in sql else ""
         # Errors are few enough to count exactly even though every window missed them.
@@ -192,11 +203,13 @@ def test_rum_analytics_30d_weights_each_day_to_its_real_rows_and_counts_errors_e
             assert errors_select(sql).count("AS w, if((") == 1
             assert "uniqCombined64If(" in sql and "maxMapIf(" not in sql
             assert "uniqCombined64If(beacon_h, beacon_w > 0) * 8.000000" in sql
-        if "rum_analytics_slowest" not in sql:
-            assert f"[{', '.join(['8.000000'] * 30)}], 1.0)" in sql
-        if "rum_analytics_environments" not in sql and "rum_analytics_slowest_rids" not in sql:
             assert "quantileTDigestWeighted" in sql
             assert "quantileExactInclusive" not in sql
+        if "rum_analytics_slowest" in sql:
+            assert "quantilesTDigestWeighted" in sql
+            assert "quantilesExactInclusive" not in sql
+        if "rum_analytics_slowest" not in sql:
+            assert f"[{', '.join(['8.000000'] * 30)}], 1.0)" in sql
 
     slowest_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_slowest */" in sql)
     assert "FROM request_facts PREWHERE" not in slowest_sql
@@ -262,9 +275,9 @@ def test_rum_analytics_30d_empty_sample_falls_back_to_unsampled(
     with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
         res = hs_rum.rum_analytics(svc, "2026-10-28T00:00:00Z", "2026-11-27T00:00:00Z")
 
-    assert len(client.calls) == 13
-    assert any("event_timestamp >= toDateTime(" in sql for sql in calls[1:7])
-    assert all("event_timestamp >= toDateTime(" not in sql for sql in calls[7:])
+    assert len(client.calls) == 8
+    assert any("event_timestamp >= toDateTime(" in sql for sql in calls[1:4])
+    assert all("event_timestamp >= toDateTime(" not in sql for sql in calls[4:])
     assert res["beacon_count"] == 7
     assert res["estimated"] is False
 
@@ -300,7 +313,7 @@ def test_rum_analytics_30d_small_dataset_runs_exact_without_sampling(
 
     assert any("/* rum_analytics_sample_probe */" in sql for sql, _ in client.calls)
     data_calls = [sql for sql, _ in client.calls if "/* rum_analytics_sample_probe */" not in sql]
-    assert len(data_calls) == 6
+    assert len(data_calls) == 4
     assert any("/* rum_analytics_slowest_rids */" in sql for sql in data_calls)
     assert all("event_timestamp >= toDateTime(" not in sql for sql in data_calls)
     assert all("transform(" not in sql for sql in data_calls)
@@ -312,6 +325,7 @@ def test_rum_analytics_unit_weight_fast_path_and_subsampled_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    hs_rum._rum_probe_memo.cache.clear()
 
     def _run_with_sampled(sampled_kinds: list[dict[str, Any]]) -> list[str]:
         def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
@@ -328,16 +342,18 @@ def test_rum_analytics_unit_weight_fast_path_and_subsampled_fallback(
         return [sql for sql, _ in client.calls]
 
     unit_calls = _run_with_sampled([])
+    unit_probe = next(sql for sql in unit_calls if "rum_analytics_sample_rate_probe" in sql)
+    assert unit_probe.count("FROM rum_vitals_facts") == 1
+    assert "if(metric_name = 'ttlb', 'ttlb', 'vitals') AS kind" in unit_probe
     unit_ctp = next(sql for sql in unit_calls if "rum_analytics_counts_trends_pages" in sql)
-    unit_env = next(sql for sql in unit_calls if "rum_analytics_environments" in sql)
     assert "uniqCombined64(" in unit_ctp and "uniqCombined64If(" in unit_ctp and "maxMapIf(" not in unit_ctp
-    assert "uniqCombined64(" in unit_env and "maxMapIf(" not in unit_env
+    assert not any("rum_analytics_environments" in sql for sql in unit_calls)
+    assert not any("rum_analytics_vitals" in sql for sql in unit_calls)
 
     sampled_calls = _run_with_sampled([{"kind": "vitals"}])
     sampled_ctp = next(sql for sql in sampled_calls if "rum_analytics_counts_trends_pages" in sql)
-    sampled_env = next(sql for sql in sampled_calls if "rum_analytics_environments" in sql)
     assert "maxMapIf(" in sampled_ctp
-    assert "maxMapIf(" in sampled_env
+    assert not any("rum_analytics_environments" in sql for sql in sampled_calls)
 
 
 def test_rum_analytics_30d_varying_day_weights_uses_day_path_uniq_combined(
@@ -449,11 +465,12 @@ def test_rum_slowest_30d_prunes_req_pk_and_weights_cleanly(monkeypatch: pytest.M
                         "total": 1_000,
                         "in_sample": in_sample_fn(day) if day in active_days else 0,
                         "sub_sampled": ttlb_sub_sampled if day == month[2] else 0,
+                        "sample_rids": [r["req_id"] for r in rid_rows] if day == month[2] else [],
                     }
                     for day in month
                 ]
             if "/* rum_analytics_slowest_rids */" in sql:
-                return rid_rows
+                raise AssertionError("unfiltered sampled run must reuse sample_rids from probe_sql")
             if "/* rum_analytics_counts_trends_pages */" in sql:
                 return [
                     {"kind": "count", "beacons": 100, "pageviews": 80, "interactions": 10, "errors": 10, "sampled": 1}
@@ -534,12 +551,14 @@ def test_rum_slowest_unsampled_subsampled_and_literal_probe(monkeypatch: pytest.
 
     sql_unit, params_unit = _run(sampled_kinds=[], rid_rows=[{"req_id": "r'a\\b"}], svc_id="svc-slowest-unit-2h")
     assert "sample_rate" not in sql_unit
-    assert "toUInt64(count()) AS requests" in sql_unit
-    assert "toUInt64(countIf(edge_ms IS NOT NULL)) AS matched_requests" in sql_unit
+    assert "toUInt64(sum(req_w)) AS requests" in sql_unit
+    assert "toUInt64(sum(edge_cnt)) AS matched_requests" in sql_unit
+    assert "quantilesExactInclusiveState(0.5, 0.95, 0.99)" in sql_unit
+    assert "ARRAY JOIN [('url'," in sql_unit
     assert "AND _cf_rid IN ({rid_0:String})" in sql_unit
     assert params_unit["rid_0"] == "r'a\\b"
 
     sql_sub, _ = _run(sampled_kinds=[{"kind": "ttlb"}], rid_rows=[], svc_id="svc-slowest-sub-2h")
     assert "sample_rate" in sql_sub
-    assert "toUInt64(round(sum(w))) AS requests" in sql_sub
+    assert "toUInt64(round(sum(req_w))) AS requests" in sql_sub
     assert "FROM request_facts PREWHERE" not in sql_sub

@@ -5,10 +5,10 @@ use super::schema::{
     FILTERED_ROLLUP_FIELDS, HIST_COLS, PIVOT_FIELDS, PIVOT_K, SLOW_URL_RESERVE, V,
 };
 use crate::ingest::arrow::col;
-use crate::ingest::cache_state::{CacheState, Outcome};
+use crate::ingest::cache_state::{self, CacheState, Outcome};
 use crate::ingest::convert::FastMap;
 use crate::ingest::hist::{self, Hist};
-use crate::ingest::hll::{hash as hll_hash, Hll};
+use crate::ingest::hll::{hash as hll_hash, Hll, HllBuilder};
 use arrow_array::{
     Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray,
     TimestampMillisecondArray,
@@ -42,11 +42,8 @@ impl<'a> IpTable<'a> {
         id
     }
 
-    pub(super) fn sketch_all(&self) -> (Hll, u64) {
-        (
-            Hll::from_entries(self.entries.clone()),
-            self.entries.len() as u64,
-        )
+    pub(super) fn into_entries(self) -> Vec<u32> {
+        self.entries
     }
 }
 
@@ -57,8 +54,10 @@ pub(super) struct Rows<'a> {
     pub(super) sample_prob: Option<&'a Float64Array>,
     pub(super) ip: Option<&'a StringArray>,
     pub(super) ip_id: Vec<u32>,
-    pub(super) status: Option<&'a Int64Array>,
     pub(super) cache: Option<&'a StringArray>,
+    cache_states: Vec<CacheState>,
+    net_cache_states: Vec<CacheState>,
+    pub(super) status: Option<&'a Int64Array>,
     pub(super) resp_bytes: Option<&'a Int64Array>,
     pub(super) ttfb: Option<&'a Float64Array>,
     pub(super) elapsed: Option<&'a Int64Array>,
@@ -90,14 +89,43 @@ impl<'a> Rows<'a> {
                 }
             }
         }
+        let cache: Option<&StringArray> = col(batch, "cache");
+        let unknown = cache_state::classify(None);
+        let cache_states = match cache {
+            Some(arr) if arr.null_count() < arr.len() => {
+                let mut states = vec![unknown; batch.num_rows()];
+                for &i in &live_rows {
+                    if arr.is_valid(i) {
+                        states[i] = cache_state::classify(Some(arr.value(i)));
+                    }
+                }
+                states
+            }
+            _ => Vec::new(),
+        };
+        let net = NetCols::new(batch);
+        let net_cache_states = match net.cache_status {
+            Some(arr) => {
+                let mut states = vec![unknown; batch.num_rows()];
+                for &i in &live_rows {
+                    if arr.is_valid(i) && !arr.value(i).is_empty() {
+                        states[i] = cache_state::classify(Some(arr.value(i)));
+                    }
+                }
+                states
+            }
+            None => Vec::new(),
+        };
         Some(Self {
             ts,
             live_rows,
             sample_prob: col(batch, "sample_prob"),
             ip,
             ip_id,
+            cache,
+            cache_states,
+            net_cache_states,
             status: col(batch, "status"),
-            cache: col(batch, "cache"),
             resp_bytes: col(batch, "resp_bytes"),
             ttfb: col(batch, "ttfb"),
             elapsed: col(batch, "elapsed"),
@@ -112,18 +140,62 @@ impl<'a> Rows<'a> {
             edge: col(batch, "edge"),
             ua: col(batch, "ua"),
             ost: col(batch, "ost"),
-            net: NetCols::new(batch),
+            net,
             batch,
         })
     }
 
     #[inline]
-    pub(super) fn row_weight(&self, i: usize) -> usize {
-        let prob = self
-            .sample_prob
+    pub(super) fn cache_state(&self, i: usize) -> CacheState {
+        self.cache_states
+            .get(i)
+            .copied()
+            .unwrap_or_else(|| cache_state::classify(None))
+    }
+
+    /// Returns `COALESCE(cache_status, cache)` (skipping empty strings when `skip_empty`) along
+    /// with its precomputed [`CacheState`].
+    #[inline]
+    pub(super) fn net_cache_state(
+        &self,
+        i: usize,
+        skip_empty: bool,
+    ) -> (Option<&'a str>, CacheState) {
+        if let Some(cs) = self.net.cache_status {
+            if cs.is_valid(i) {
+                let s = cs.value(i);
+                if !(skip_empty && s.is_empty()) {
+                    let state = if s.is_empty() {
+                        cache_state::classify(None)
+                    } else {
+                        self.net_cache_states[i]
+                    };
+                    return (Some(s), state);
+                }
+            }
+        }
+        let raw = self
+            .cache
             .filter(|a| a.is_valid(i))
             .map(|a| a.value(i))
-            .unwrap_or(1.0);
+            .filter(|s| !(skip_empty && s.is_empty()));
+        let state = if raw.is_some() {
+            self.cache_state(i)
+        } else {
+            cache_state::classify(None)
+        };
+        (raw, state)
+    }
+
+    #[inline]
+    pub(super) fn row_weight(&self, i: usize) -> usize {
+        let Some(sample_prob) = self.sample_prob else {
+            return 1;
+        };
+        if !sample_prob.is_valid(i) {
+            return 1;
+        }
+        let prob = sample_prob.value(i);
         if !prob.is_finite() || prob <= 0.0 || prob >= 1.0 {
             1
         } else {
@@ -634,7 +706,7 @@ pub(super) struct NetCols<'a> {
     pub(super) asset_type: Str<'a>,
     pub(super) content_type: Str<'a>,
     pub(super) url: Str<'a>,
-    pub(super) cache: Str<'a>,
+    pub(super) cache_status: Option<&'a StringArray>,
     pub(super) encoding: Str<'a>,
     pub(super) body: Num<'a>,
     pub(super) ttl: Num<'a>,
@@ -719,7 +791,8 @@ impl<'a> NetCols<'a> {
             asset_type: Str::new(batch, &["asset_type"]),
             content_type: Str::new(batch, &["content_type"]),
             url: Str::new(batch, &["url", "path"]),
-            cache: Str::new(batch, &["cache_status", "cache"]),
+            cache_status: col::<StringArray>(batch, "cache_status")
+                .filter(|a| a.null_count() < a.len()),
             encoding: Str::new(batch, &["content_encoding", "resp_header_content_encoding"]),
             body: Num::new(batch, &[("resp_body_size", 1.0), ("resp_bytes", 1.0)]),
             ttl: Num::new(batch, &[("ttl", 1.0)]),
@@ -1981,6 +2054,7 @@ pub(super) struct InsIpRsaAgg {
 #[derive(Default)]
 pub(super) struct InsUrlAgg {
     pub(super) requests: i64,
+    pub(super) errors: i64,
     pub(super) s5: i64,
     pub(super) hit: i64,
     pub(super) miss: i64,
@@ -1999,22 +2073,22 @@ pub(super) struct InsIpWinAgg {
     pub(super) auth_attempts: i64,
     pub(super) c404: i64,
     pub(super) total_reqs: i64,
-    pub(super) auth_paths: Option<Hll>,
-    pub(super) not_found_paths: Option<Hll>,
+    pub(super) auth_paths: Option<HllBuilder>,
+    pub(super) not_found_paths: Option<HllBuilder>,
 }
 
 #[derive(Default)]
 pub(super) struct InsSketchAgg {
     pub(super) requests: i64,
-    pub(super) sketch_a: Option<Hll>,
-    pub(super) sketch_b: Option<Hll>,
+    pub(super) sketch_a: Option<HllBuilder>,
+    pub(super) sketch_b: Option<HllBuilder>,
 }
 
 #[derive(Default)]
 pub(super) struct InsIpHistAgg {
     pub(super) requests: i64,
     pub(super) sum: f64,
-    pub(super) sketch: Option<Hll>,
+    pub(super) sketch: Option<HllBuilder>,
     pub(super) hist: Hist,
 }
 
