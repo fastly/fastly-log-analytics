@@ -96,10 +96,14 @@ from .rollup import (
 from .sql_queries import (
     _LOW_AND_SLOW_CANDIDATE_LIMIT,
     COMPRESSION_SCAN_MAX_ROWS,
+    INSIGHTS_BASELINE_MAX_ROWS,
+    BaselineSamplePlan,
     Detection,
     _base_sql,
     _detection_for,
     _pk_range_or_expr,
+    baseline_sample_stride,
+    build_baseline_sample_plan,
     build_pk_time_sample_clause,
     compression_snapshot_sql,
     crawler_disparity_bots_sql,
@@ -428,6 +432,7 @@ def _evaluate(
     w_ts = int(window_start.timestamp())
     e_ts = int(now.timestamp())
     first_full_h = ((b_ts + 3599 + bool(baseline_start.microsecond)) // 3600) * 3600
+    first_req_h = (b_ts // 3600) * 3600
     last_full_h_end = (e_ts // 3600) * 3600
     w_split_h = (w_ts // 3600) * 3600 if (w_ts % 3600) != 0 or window_start.microsecond else None
     cached_hour_entries: dict[int, dict[str, Any]] = {}
@@ -435,8 +440,44 @@ def _evaluate(
     hour_requests: dict[int, int] | None = None
     if use_rollup and first_full_h < last_full_h_end:
         hour_requests = _requests_by_hour(
-            service, datetime.fromtimestamp(first_full_h, UTC), datetime.fromtimestamp(last_full_h_end, UTC), _exec
+            service, datetime.fromtimestamp(first_req_h, UTC), datetime.fromtimestamp(last_full_h_end, UTC), _exec
         )
+    baseline_hour_counts: dict[int, int] | None = (
+        {h: int(hour_requests.get(h, 0)) for h in range(first_req_h, last_full_h_end, 3600)}
+        if hour_requests is not None
+        else None
+    )
+    raw_b_stride = baseline_sample_stride(baseline_hours)
+    baseline_sample_plan: BaselineSamplePlan | None = (
+        build_baseline_sample_plan(
+            baseline_start,
+            window_start,
+            raw_b_stride,
+            hour_counts=baseline_hour_counts,
+            max_rows=INSIGHTS_BASELINE_MAX_ROWS,
+        )
+        if raw_b_stride > 1
+        else None
+    )
+    span_sample_plans: dict[tuple[datetime, datetime], BaselineSamplePlan] = {}
+
+    def _baseline_plan_for_span(span: tuple[datetime, datetime] | None) -> BaselineSamplePlan | None:
+        if raw_b_stride <= 1 or span is None:
+            return baseline_sample_plan
+        cached_plan = span_sample_plans.get(span)
+        if cached_plan is None:
+            cached_plan = build_baseline_sample_plan(
+                baseline_start,
+                window_start,
+                raw_b_stride,
+                hour_counts=baseline_hour_counts,
+                rollup_span=span,
+                max_rows=INSIGHTS_BASELINE_MAX_ROWS,
+            )
+            span_sample_plans[span] = cached_plan
+        return cached_plan
+
+    if use_rollup and first_full_h < last_full_h_end:
         if not bypass_history_cache and hour_requests is not None:
             pg_miss_hours: list[int] = []
             for h in range(first_full_h, last_full_h_end, 3600):
@@ -1339,6 +1380,7 @@ def _evaluate(
                 row_sample_exact=is_row_sample_exact,
                 table=table,
                 has_url_is_probe=probe_col_ready,
+                baseline_sample_plan=baseline_sample_plan,
             )
         if filter_clause:
             sql = sql.replace(
@@ -1504,6 +1546,7 @@ def _evaluate(
                         row_sample_stride=row_sample_stride,
                         row_sample_exact=is_row_sample_exact,
                         table=table,
+                        baseline_sample_plan=baseline_sample_plan,
                     )
                 ),
                 query_params,
@@ -1541,6 +1584,7 @@ def _evaluate(
                                 row_sample_stride=row_sample_stride,
                                 row_sample_exact=is_row_sample_exact,
                                 table=table,
+                                baseline_sample_plan=baseline_sample_plan,
                             )
                         ),
                         bots_merged,
@@ -1584,6 +1628,7 @@ def _evaluate(
                                 row_sample_stride=row_sample_stride,
                                 row_sample_exact=is_row_sample_exact,
                                 table=table,
+                                baseline_sample_plan=baseline_sample_plan,
                             )
                         ),
                         {**query_params, **ref_params},
@@ -1683,6 +1728,7 @@ def _evaluate(
             if (batch.rollup_shape and "window_rollup_span" in build_params)
             else None
         )
+        batch_b_plan = _baseline_plan_for_span(span) if (batch.rollup_shape and span) else baseline_sample_plan
         for kw_name, kw_val in (
             ("baseline_hours", baseline_hours),
             ("window_hours", window_hours),
@@ -1691,6 +1737,7 @@ def _evaluate(
             ("window_end", now),
             ("row_sample_stride", row_sample_stride),
             ("window_rollup_span", w_span),
+            ("baseline_sample_plan", batch_b_plan),
         ):
             if kw_name in build_params:
                 build_kwargs[kw_name] = kw_val
@@ -1773,6 +1820,7 @@ def _evaluate(
                             baseline_hours=baseline_hours,
                             baseline_start=baseline_start,
                             window_start=window_start,
+                            baseline_sample_plan=baseline_sample_plan,
                         )
                         if base_spec is None:
                             return _finish([])
@@ -1794,6 +1842,7 @@ def _evaluate(
                             baseline_hours=baseline_hours,
                             baseline_start=baseline_start,
                             window_start=window_start,
+                            baseline_sample_plan=baseline_sample_plan,
                         )
                         if fin_spec is None:
                             return _finish([])
@@ -1821,6 +1870,7 @@ def _evaluate(
                             baseline_hours=baseline_hours,
                             baseline_start=baseline_start,
                             window_start=window_start,
+                            baseline_sample_plan=baseline_sample_plan,
                         )
                         base_by_det: dict[str, list[dict[str, Any]]] = {}
                         nasn_tags = {
@@ -1929,6 +1979,7 @@ def _evaluate(
                             baseline_hours=baseline_hours,
                             baseline_start=baseline_start,
                             window_start=window_start,
+                            baseline_sample_plan=baseline_sample_plan,
                         )
                         if base_spec is not None:
                             base_sql, base_cand_params = base_spec
@@ -1955,6 +2006,7 @@ def _evaluate(
                             baseline_hours=baseline_hours,
                             baseline_start=baseline_start,
                             window_start=window_start,
+                            baseline_sample_plan=baseline_sample_plan,
                         )
                         if leg_b_spec is not None:
                             leg_b_sql, leg_b_params = leg_b_spec
