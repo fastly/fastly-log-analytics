@@ -354,6 +354,117 @@ pub(super) struct Ctx<'s, 'a, R: Runtime> {
 /// What was read of a partial, `Err` when it cannot be read, `None` when out of calls.
 type Resume<T> = Option<Result<T, String>>;
 
+/// Cached partial object metadata carried across chained passes of one `bundle_stage` call.
+/// Serializes as `"key"` when `size` is absent (for legacy callers) and `["key", size]` otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedPartial {
+    pub key: String,
+    pub size: Option<u64>,
+}
+
+impl CachedPartial {
+    pub(super) fn new(key: String, size: u64) -> Self {
+        Self {
+            key,
+            size: Some(size),
+        }
+    }
+}
+
+impl Serialize for CachedPartial {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.size {
+            Some(size) => {
+                use serde::ser::SerializeTuple;
+                let mut tup = serializer.serialize_tuple(2)?;
+                tup.serialize_element(&self.key)?;
+                tup.serialize_element(&size)?;
+                tup.end()
+            }
+            None => serializer.serialize_str(&self.key),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CachedPartial {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CachedPartialVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for CachedPartialVisitor {
+            type Value = CachedPartial;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a partial key string or [key, size] tuple")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(CachedPartial {
+                    key: v.to_owned(),
+                    size: None,
+                })
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(CachedPartial { key: v, size: None })
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let key: String = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+                let size: u64 = seq
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(3, &self));
+                }
+                Ok(CachedPartial {
+                    key,
+                    size: Some(size),
+                })
+            }
+        }
+
+        deserializer.deserialize_any(CachedPartialVisitor)
+    }
+}
+
+enum CachedPartials<'a> {
+    Open(&'a mut BTreeMap<i64, Vec<CachedPartial>>),
+    Day(&'a mut BTreeMap<i64, Vec<String>>),
+}
+
+impl CachedPartials<'_> {
+    fn remove(&mut self, start: i64) {
+        match self {
+            Self::Open(map) => {
+                map.remove(&start);
+            }
+            Self::Day(map) => {
+                map.remove(&start);
+            }
+        }
+    }
+
+    fn retain_not_in(&mut self, start: i64, deleted: &[String]) {
+        match self {
+            Self::Open(map) => {
+                if let Some(cached) = map.get_mut(&start) {
+                    cached.retain(|entry| !deleted.contains(&entry.key));
+                }
+            }
+            Self::Day(map) => {
+                if let Some(cached) = map.get_mut(&start) {
+                    cached.retain(|k| !deleted.contains(k));
+                }
+            }
+        }
+    }
+}
+
 /// An open hour's build: its state, how many windows its current snapshot covers and the end
 /// (seconds) up to which its windows are settled.
 pub(super) struct Open<'s> {
@@ -1271,7 +1382,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         job: Job<'_>,
         mut open: Option<Open<'_>>,
         partial_sizes: &BTreeMap<String, u64>,
-        mut cached_partials: Option<&mut BTreeMap<i64, Vec<String>>>,
+        mut cached_partials: Option<CachedPartials<'_>>,
         cached_partials_hit: bool,
         failed_partials: Option<&mut BTreeMap<String, u8>>,
     ) -> Result<Step, String> {
@@ -1318,6 +1429,10 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             )
         {
             if let Some(final_key) = job.final_key {
+                let day_partials = match cached_partials {
+                    Some(CachedPartials::Day(map)) => Some(map),
+                    _ => None,
+                };
                 return self.build_tree::<A>(
                     job.unit,
                     final_key,
@@ -1329,7 +1444,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     &sources,
                     &names,
                     &layout,
-                    cached_partials,
+                    day_partials,
                     cached_partials_hit,
                     failed_partials,
                 );
@@ -1436,11 +1551,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     };
                     partials.extend(gone.into_iter().filter(|k| !deleted.contains(k)));
                     if cache_partials && !partials_vanished && !deleted.is_empty() {
-                        if let Some(cached) = cached_partials
-                            .as_deref_mut()
-                            .and_then(|map| map.get_mut(&job.start))
-                        {
-                            cached.retain(|k| !deleted.contains(k));
+                        if let Some(cached) = cached_partials.as_mut() {
+                            cached.retain_not_in(job.start, &deleted);
                         }
                     }
                 }
@@ -1452,8 +1564,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         partials_vanished = true;
                         stale_cached_partial =
                             cached_partials_hit || open.as_ref().is_some_and(|o| o.cached_partials);
-                        if let Some(map) = cached_partials.as_deref_mut() {
-                            map.remove(&job.start);
+                        if let Some(cached) = cached_partials.as_mut() {
+                            cached.remove(job.start);
                         }
                     }
                     if stale_cached_partial {
@@ -1654,11 +1766,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                                     sources.len()
                                 ));
                                 if cache_partials && !partials_vanished {
-                                    if let Some(cached) = cached_partials
-                                        .as_deref_mut()
-                                        .and_then(|map| map.get_mut(&job.start))
-                                    {
-                                        cached.retain(|k| !deleted.contains(k));
+                                    if let Some(cached) = cached_partials.as_mut() {
+                                        cached.retain_not_in(job.start, &deleted);
                                     }
                                 }
                             }
@@ -1670,8 +1779,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         };
         if let Some(key) = key {
             self.report.bytes_written += objects.iter().map(|o| o.len() as u64).sum::<u64>();
+            let written_part_sizes: Vec<u64> = if is_final {
+                Vec::new()
+            } else {
+                objects.iter().skip(1).map(|o| o.len() as u64).collect()
+            };
             let part_keys = self.put_parts(&key, &mut objects)?;
             let body = objects.pop().ok_or("bundle_body_missing")?;
+            let head_size = body.len() as u64;
             if is_final {
                 if let Some(mut coverage) = job.coverage {
                     let hash = compute_common::crypto::sha256_hex(&body);
@@ -1705,11 +1820,32 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 Vec::new()
             };
             if wrote_partial && cache_partials && !partials_vanished {
-                if let Some(map) = cached_partials {
-                    let mut next_partials = part_keys;
-                    next_partials.push(key);
-                    next_partials.extend(stale.into_iter().filter(|k| !deleted.contains(k)));
-                    map.insert(job.start, next_partials);
+                if let Some(cached) = cached_partials {
+                    match cached {
+                        CachedPartials::Open(map) => {
+                            let mut next_partials = Vec::with_capacity(
+                                part_keys.len() + 1 + stale.len().saturating_sub(deleted.len()),
+                            );
+                            for (part_key, size) in part_keys.into_iter().zip(written_part_sizes) {
+                                next_partials.push(CachedPartial::new(part_key, size));
+                            }
+                            next_partials.push(CachedPartial::new(key, head_size));
+                            for k in stale {
+                                if !deleted.contains(&k) {
+                                    let size = partial_sizes.get(&k).copied();
+                                    next_partials.push(CachedPartial { key: k, size });
+                                }
+                            }
+                            map.insert(job.start, next_partials);
+                        }
+                        CachedPartials::Day(map) => {
+                            let mut next_partials = part_keys;
+                            next_partials.push(key);
+                            next_partials
+                                .extend(stale.into_iter().filter(|k| !deleted.contains(k)));
+                            map.insert(job.start, next_partials);
+                        }
+                    }
                 }
             }
         }
@@ -2082,7 +2218,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         &mut self,
         state: &mut State,
         hour: i64,
-        mut open_partials: Option<&mut BTreeMap<i64, Vec<String>>>,
+        mut open_partials: Option<&mut BTreeMap<i64, Vec<CachedPartial>>>,
     ) -> Result<Step, String> {
         let day = hour.div_euclid(DAY_S) * DAY_S;
         let had = state.hours.get(&hour).cloned();
@@ -2268,7 +2404,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         hour: i64,
         settled: i64,
         mut check: Option<&mut OpenCheckCtx<'_>>,
-        mut open_partials: Option<&mut BTreeMap<i64, Vec<String>>>,
+        mut open_partials: Option<&mut BTreeMap<i64, Vec<CachedPartial>>>,
     ) -> Result<Step, String> {
         let day = hour.div_euclid(DAY_S) * DAY_S;
         if let Some(hours) = self.present.get(&day) {
@@ -2304,32 +2440,45 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if foldable.saturating_sub(open_covered) < OPEN_BUNDLE_MIN {
                 return Ok(Step::Done);
             }
-            let (partials, partial_sizes, cached_partials) =
-                if let Some(cached) = open_partials.as_deref().and_then(|map| map.get(&hour)) {
-                    (cached.clone(), BTreeMap::new(), true)
-                } else {
-                    // LIST (1) plus build_with_sizes' minimum open-hour budget (4).
-                    if !self.room(5) {
-                        self.report.stopped.get_or_insert("call_budget");
-                        self.report.more_pending = true;
-                        return Ok(Step::Pending);
+            let (partials, partial_sizes, cached_partials) = if let Some(cached) = open_partials
+                .as_deref()
+                .and_then(|map| map.get(&hour))
+                .filter(|entries| entries.iter().all(|entry| entry.size.is_some()))
+            {
+                let mut keys = Vec::with_capacity(cached.len());
+                let mut sizes = BTreeMap::new();
+                for entry in cached {
+                    if let Some(size) = entry.size {
+                        sizes.insert(entry.key.clone(), size);
                     }
-                    let Some(listed) = self.list_all(&format!("{folder}partial="), None)? else {
-                        return Ok(Step::Pending);
-                    };
-                    let mut keys = Vec::new();
-                    let mut sizes = BTreeMap::new();
-                    for o in listed {
-                        if file_name(&o.key).starts_with("partial=") {
-                            sizes.insert(o.key.clone(), o.size);
-                            keys.push(o.key);
-                        }
-                    }
-                    if let Some(map) = open_partials.as_deref_mut() {
-                        map.insert(hour, keys.clone());
-                    }
-                    (keys, sizes, false)
+                    keys.push(entry.key.clone());
+                }
+                (keys, sizes, true)
+            } else {
+                // LIST (1) plus build_with_sizes' minimum open-hour budget (4).
+                if !self.room(5) {
+                    self.report.stopped.get_or_insert("call_budget");
+                    self.report.more_pending = true;
+                    return Ok(Step::Pending);
+                }
+                let Some(listed) = self.list_all(&format!("{folder}partial="), None)? else {
+                    return Ok(Step::Pending);
                 };
+                let mut keys = Vec::new();
+                let mut sizes = BTreeMap::new();
+                let mut entries = Vec::new();
+                for o in listed {
+                    if file_name(&o.key).starts_with("partial=") {
+                        sizes.insert(o.key.clone(), o.size);
+                        entries.push(CachedPartial::new(o.key.clone(), o.size));
+                        keys.push(o.key);
+                    }
+                }
+                if let Some(map) = open_partials.as_deref_mut() {
+                    map.insert(hour, entries);
+                }
+                (keys, sizes, false)
+            };
             (committed, partials, partial_sizes, cached_partials)
         } else {
             if let Some(check) = check.as_deref_mut() {
@@ -2409,7 +2558,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 cached_partials,
             }),
             &partial_sizes,
-            open_partials,
+            open_partials.map(CachedPartials::Open),
             cached_partials,
             None,
         )?;
@@ -2583,7 +2732,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             },
             None,
             &partial_sizes,
-            day_partials.as_deref_mut(),
+            day_partials.as_deref_mut().map(CachedPartials::Day),
             cached_partials_hit,
             None,
         ) {
@@ -2888,7 +3037,7 @@ pub struct PassCache {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub open_checks: BTreeMap<String, BTreeMap<i64, OpenCheck>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub open_partials: BTreeMap<String, BTreeMap<i64, Vec<String>>>,
+    pub open_partials: BTreeMap<String, BTreeMap<i64, Vec<CachedPartial>>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub day_partials: BTreeMap<String, BTreeMap<i64, Vec<String>>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -2956,7 +3105,7 @@ pub struct WorkerDatasetReports {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub open_checks: BTreeMap<String, BTreeMap<i64, OpenCheck>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub open_partials: BTreeMap<String, BTreeMap<i64, Vec<String>>>,
+    pub open_partials: BTreeMap<String, BTreeMap<i64, Vec<CachedPartial>>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub day_partials: BTreeMap<String, BTreeMap<i64, Vec<String>>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3697,7 +3846,7 @@ pub(super) struct DatasetPass<'a> {
     pub(super) idle_out: Option<&'a mut Option<(Option<String>, State)>>,
     pub(super) led_out: Option<&'a mut Option<i64>>,
     pub(super) open_checks: Option<&'a mut BTreeMap<i64, OpenCheck>>,
-    pub(super) open_partials: Option<&'a mut BTreeMap<i64, Vec<String>>>,
+    pub(super) open_partials: Option<&'a mut BTreeMap<i64, Vec<CachedPartial>>>,
     pub(super) day_partials: Option<&'a mut BTreeMap<i64, Vec<String>>>,
     pub(super) closed_present: Option<&'a mut BTreeMap<i64, BTreeSet<i64>>>,
     pub(super) sibling_pending: bool,
@@ -3864,7 +4013,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
             parse_name(&publication.file.key).is_some_and(|name| name.kind == NameKind::Open);
         let clear_closed_inventory =
             |state: &mut State,
-             open_partials: &mut Option<&mut BTreeMap<i64, Vec<String>>>,
+             open_partials: &mut Option<&mut BTreeMap<i64, Vec<CachedPartial>>>,
              day_partials: &mut Option<&mut BTreeMap<i64, Vec<String>>>| {
                 if !is_open_pub {
                     state.inventory = None;
@@ -4433,7 +4582,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
             parse_name(&publication.file.key).is_some_and(|name| name.kind == NameKind::Open);
         let clear_closed_inventory =
             |state: &mut State,
-             open_partials: &mut Option<&mut BTreeMap<i64, Vec<String>>>,
+             open_partials: &mut Option<&mut BTreeMap<i64, Vec<CachedPartial>>>,
              day_partials: &mut Option<&mut BTreeMap<i64, Vec<String>>>| {
                 if !is_open_pub {
                     state.inventory = None;
@@ -5388,7 +5537,11 @@ mod tests {
         assert_eq!(rt.partial_lists.get(), 1);
         let cached_after_1 = open_partials.get(&HOUR).cloned().unwrap();
         assert_eq!(cached_after_1.len(), 1);
-        assert!(cached_after_1[0].contains("partial=c16-"));
+        assert!(cached_after_1[0].key.contains("partial=c16-"));
+        assert_eq!(
+            cached_after_1[0].size,
+            Some(rt.objects.borrow()[&cached_after_1[0].key].len() as u64)
+        );
         assert!(serde_json::to_value(&state)
             .unwrap()
             .get("open_partials")
@@ -5411,10 +5564,14 @@ mod tests {
         assert_eq!(rt.partial_lists.get(), 1);
         let cached_after_2 = open_partials.get(&HOUR).cloned().unwrap();
         assert_eq!(cached_after_2.len(), 1);
-        assert!(cached_after_2[0].contains("partial=c24-"));
+        assert!(cached_after_2[0].key.contains("partial=c24-"));
+        assert_eq!(
+            cached_after_2[0].size,
+            Some(rt.objects.borrow()[&cached_after_2[0].key].len() as u64)
+        );
 
         // Turn 3: partial_vanished clears open_partials[&HOUR] without re-listing in this turn.
-        rt.objects.borrow_mut().remove(&cached_after_2[0]);
+        rt.objects.borrow_mut().remove(&cached_after_2[0].key);
         let batch2: Vec<String> = (24..30).map(win_key).collect();
         for key in &batch2 {
             rt.objects.borrow_mut().insert(key.clone(), b"w".to_vec());
@@ -5510,6 +5667,7 @@ mod tests {
         let good_fp = partial_fp(&layout, names[..4].iter().copied());
         let good_key = format!("{folder}partial=c4-n4-h{good_fp:016x}.parquet");
         let good_body = FakeFold { count: 4 }.encode().unwrap();
+        let good_size = good_body.len() as u64;
         rt.objects
             .borrow_mut()
             .insert(bad_key.clone(), b"corrupt".to_vec());
@@ -5535,7 +5693,13 @@ mod tests {
             )]),
             ..Default::default()
         };
-        let mut open_partials = BTreeMap::from([(HOUR, vec![bad_key.clone(), good_key])]);
+        let mut open_partials = BTreeMap::from([(
+            HOUR,
+            vec![
+                CachedPartial::new(bad_key.clone(), b"corrupt".len() as u64),
+                CachedPartial::new(good_key, good_size),
+            ],
+        )]);
         let step = ctx
             .open_hour_with_check::<FakeFold>(
                 &mut state,
@@ -5551,7 +5715,11 @@ mod tests {
         assert!(!rt.objects.borrow().contains_key(&bad_key));
         let cached = open_partials.get(&HOUR).unwrap();
         assert_eq!(cached.len(), 1);
-        assert!(cached[0].contains("partial=c6-"));
+        assert!(cached[0].key.contains("partial=c6-"));
+        assert_eq!(
+            cached[0].size,
+            Some(rt.objects.borrow()[&cached[0].key].len() as u64)
+        );
     }
 
     #[test]
@@ -6273,7 +6441,10 @@ mod tests {
         let rt = RunRt::new(now_s as u64, 64);
         let wm_rec = seed_closed_hour_run(&rt, now_s, HOUR);
         let mut wm_cache = Some(Some(wm_rec));
-        let mut open_partials = BTreeMap::from([(HOUR, vec!["stale-partial".to_owned()])]);
+        let mut open_partials = BTreeMap::from([(
+            HOUR,
+            vec![CachedPartial::new("stale-partial".to_owned(), 1)],
+        )]);
         let store = Store {
             runtime: &rt,
             service: &svc,
@@ -6348,7 +6519,10 @@ mod tests {
             value: rt2.kv.borrow()[WATERMARK_KEY].1.clone(),
         };
         let mut wm_cache3 = Some(Some(fresh_wm2));
-        let mut open_partials3 = BTreeMap::from([(HOUR, vec!["stale-partial".to_owned()])]);
+        let mut open_partials3 = BTreeMap::from([(
+            HOUR,
+            vec![CachedPartial::new("stale-partial".to_owned(), 1)],
+        )]);
         let rep3 = run_request_fake(
             &store2,
             false,
@@ -11231,5 +11405,367 @@ mod tests {
         assert!(ctx.publication.is_some());
         assert_eq!(rt.partial_lists.get(), 2);
         assert!(!day_partials.contains_key(&DAY));
+    }
+
+    #[test]
+    fn cached_partial_serde_supports_legacy_strings_and_sized_tuples() {
+        for (input, expected) in [
+            (
+                serde_json::json!("p1"),
+                CachedPartial {
+                    key: "p1".into(),
+                    size: None,
+                },
+            ),
+            (
+                serde_json::json!(["p2", 4096]),
+                CachedPartial::new("p2".into(), 4096),
+            ),
+        ] {
+            let owned: CachedPartial = serde_json::from_value(input.clone()).unwrap();
+            let borrowed = CachedPartial::deserialize(&input).unwrap();
+            assert_eq!(owned, expected);
+            assert_eq!(borrowed, expected);
+            assert_eq!(serde_json::to_value(&owned).unwrap(), input);
+        }
+        for bad in [
+            serde_json::json!(123),
+            serde_json::json!(["p1"]),
+            serde_json::json!(["p1", 4096, 1]),
+            serde_json::json!(["p1", "not-a-size"]),
+            serde_json::json!({"key": "p1"}),
+        ] {
+            assert!(serde_json::from_value::<CachedPartial>(bad.clone()).is_err());
+            assert!(CachedPartial::deserialize(&bad).is_err());
+        }
+        let reports_json = serde_json::json!({
+            "request": null,
+            "cmcd": null,
+            "rum": null,
+            "cmcd_first": false,
+            "open_partials": {
+                TABLE: {
+                    HOUR.to_string(): ["legacy", ["sized", 4096]]
+                }
+            }
+        });
+        let reports = WorkerDatasetReports::deserialize(&reports_json).unwrap();
+        assert_eq!(
+            reports.open_partials[TABLE][&HOUR],
+            vec![
+                CachedPartial {
+                    key: "legacy".into(),
+                    size: None,
+                },
+                CachedPartial::new("sized".into(), 4096),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&reports).unwrap()["open_partials"],
+            reports_json["open_partials"]
+        );
+    }
+
+    #[test]
+    fn open_hour_cached_partials_retain_sizes_and_stop_at_partial_part_limit() {
+        use super::super::partial_io::{pack_partial_chunks, unpack_partial, PACKED_HEAD};
+
+        struct LargeOpenFold {
+            count: usize,
+        }
+
+        impl Fold for LargeOpenFold {
+            fn supports_tree_fold() -> bool {
+                true
+            }
+            fn fresh(_: Unit) -> Self {
+                Self { count: 0 }
+            }
+            fn fold_source(&mut self, _: Vec<u8>) -> Result<(), String> {
+                self.count += 1;
+                Ok(())
+            }
+            fn prune_state(&mut self) {}
+            fn encode(&self) -> Result<Vec<u8>, String> {
+                let mut raw = vec![0u8; PARTIAL_PART_LIMIT];
+                raw[..PARTIAL_MAGIC.len()].copy_from_slice(PARTIAL_MAGIC);
+                raw[PARTIAL_MAGIC.len()..PARTIAL_MAGIC.len() + 8]
+                    .copy_from_slice(&(self.count as u64).to_le_bytes());
+                Ok(raw)
+            }
+            fn encode_packed_ref(&self, _: usize) -> Result<Vec<Vec<u8>>, String> {
+                Ok(vec![self.encode()?])
+            }
+            fn decode(raw: &[u8], _: Unit) -> Result<Self, String> {
+                let rest = raw
+                    .strip_prefix(PARTIAL_MAGIC)
+                    .ok_or("partial_unreadable:magic")?;
+                let bytes: [u8; 8] = rest
+                    .get(..8)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or("partial_unreadable:eof")?;
+                Ok(Self {
+                    count: u64::from_le_bytes(bytes) as usize,
+                })
+            }
+            fn finish(self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+                Ok(format!("bundle:{}", self.count).into_bytes())
+            }
+            fn layout() -> String {
+                "sized-tree-open".into()
+            }
+        }
+
+        struct MultiOpenFold {
+            count: usize,
+        }
+
+        impl Fold for MultiOpenFold {
+            fn fresh(_: Unit) -> Self {
+                Self { count: 0 }
+            }
+            fn fold_source(&mut self, _: Vec<u8>) -> Result<(), String> {
+                self.count += 1;
+                Ok(())
+            }
+            fn prune_state(&mut self) {}
+            fn encode(&self) -> Result<Vec<u8>, String> {
+                let mut raw = PARTIAL_MAGIC.to_vec();
+                raw.extend_from_slice(&(self.count as u64).to_le_bytes());
+                let mut prng = 0x9e37_79b9_7f4a_7c15u64;
+                for _ in 0..512 {
+                    prng = prng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    raw.push((prng >> 56) as u8);
+                }
+                Ok(raw)
+            }
+            fn encode_packed_ref(&self, _: usize) -> Result<Vec<Vec<u8>>, String> {
+                let raw = self.encode()?;
+                let compressed = zstd::bulk::compress(&raw, 1).map_err(|_| "encode")?;
+                pack_partial_chunks(raw.len(), &compressed, PACKED_HEAD + compressed.len() / 2)
+            }
+            fn decode(raw: &[u8], _: Unit) -> Result<Self, String> {
+                let rest = raw
+                    .strip_prefix(PARTIAL_MAGIC)
+                    .ok_or("partial_unreadable:magic")?;
+                let bytes: [u8; 8] = rest
+                    .get(..8)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or("partial_unreadable:eof")?;
+                Ok(Self {
+                    count: u64::from_le_bytes(bytes) as usize,
+                })
+            }
+            fn decode_packed(objects: Vec<Vec<u8>>, unit: Unit) -> Result<Self, String> {
+                let raw = unpack_partial(&objects)?;
+                Self::decode(&raw, unit)
+            }
+            fn finish(self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+                Ok(format!("bundle:{}", self.count).into_bytes())
+            }
+            fn layout() -> String {
+                "multipart-open-size".into()
+            }
+        }
+
+        let svc = test_service();
+        let rt = GateRt::new(64);
+        let batch1: Vec<String> = (0..6).map(win_key).collect();
+        for key in &batch1 {
+            rt.objects.borrow_mut().insert(key.clone(), b"w".to_vec());
+        }
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let catalog = Head {
+            version: VERSION,
+            generation: 5,
+            ..Default::default()
+        };
+        let mut ctx = make_ctx(&store, 1, catalog.clone());
+        let mut state = State {
+            open_inventories: BTreeMap::from([(
+                HOUR,
+                completed_inventory(batch1.iter().cloned().collect(), false),
+            )]),
+            ..Default::default()
+        };
+        let mut open_partials = BTreeMap::new();
+
+        // Turn 1: writes a single-object PARTIAL_PART_LIMIT partial and records its exact size.
+        let step = ctx
+            .open_hour_with_check::<LargeOpenFold>(
+                &mut state,
+                HOUR,
+                HOUR + HOUR_S,
+                None,
+                Some(&mut open_partials),
+            )
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert_eq!(rt.partial_lists.get(), 1);
+        let cached = open_partials.get(&HOUR).cloned().unwrap();
+        assert_eq!(cached.len(), 1);
+        assert!(cached[0].key.contains("partial=c6-"));
+        assert_eq!(cached[0].size, Some(PARTIAL_PART_LIMIT as u64));
+
+        // Turn 2: cached size hits linear_partial_bytes >= PARTIAL_PART_LIMIT without re-LISTing,
+        // decoding, or re-encoding.
+        let batch2: Vec<String> = (0..12).map(win_key).collect();
+        for key in &batch2[6..] {
+            rt.objects.borrow_mut().insert(key.clone(), b"w".to_vec());
+        }
+        state.open_inventories.insert(
+            HOUR,
+            completed_inventory(batch2.iter().cloned().collect(), false),
+        );
+        rt.remaining.set(64);
+        ctx.report = BundleReport::default();
+        ctx.publication = None;
+        let step = ctx
+            .open_hour_with_check::<LargeOpenFold>(
+                &mut state,
+                HOUR,
+                HOUR + HOUR_S,
+                None,
+                Some(&mut open_partials),
+            )
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.partial_lists.get(), 1);
+        assert_eq!(ctx.report.sources, 0);
+        assert_eq!(ctx.report.bytes_written, 0);
+        assert_eq!(ctx.report.partials, 0);
+        assert!(ctx.publication.is_none());
+
+        // Turn 3: legacy sizeless cached entry triggers a single re-LIST to recover sizes and
+        // still stops at PARTIAL_PART_LIMIT instead of passing empty partial_sizes.
+        let legacy: Vec<CachedPartial> =
+            serde_json::from_value(serde_json::json!([cached[0].key.clone()])).unwrap();
+        open_partials.insert(HOUR, legacy);
+        rt.remaining.set(64);
+        ctx.report = BundleReport::default();
+        ctx.publication = None;
+        let step = ctx
+            .open_hour_with_check::<LargeOpenFold>(
+                &mut state,
+                HOUR,
+                HOUR + HOUR_S,
+                None,
+                Some(&mut open_partials),
+            )
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt.partial_lists.get(), 2);
+        assert_eq!(ctx.report.sources, 0);
+        assert_eq!(ctx.report.bytes_written, 0);
+        assert_eq!(
+            open_partials.get(&HOUR).unwrap()[0].size,
+            Some(PARTIAL_PART_LIMIT as u64)
+        );
+
+        // Sub-limit cached partial hitting vcpu stop reports its real byte size instead of bytes=0.
+        let rt_sub = GateRt::new(64);
+        let sub_windows: Vec<String> = (0..12).map(win_key).collect();
+        for key in &sub_windows {
+            rt_sub
+                .objects
+                .borrow_mut()
+                .insert(key.clone(), b"w".to_vec());
+        }
+        let sub_names: Vec<&str> = sub_windows.iter().map(|k| file_name(k)).collect();
+        let sub_fp = partial_fp(&LargeOpenFold::layout(), sub_names[..6].iter().copied());
+        let sub_key = format!(
+            "{WINDOWS}{}partial=c6-n6-h{sub_fp:016x}.parquet",
+            hour_dir(HOUR)
+        );
+        let mut sub_body = vec![0u8; 1024];
+        sub_body[..PARTIAL_MAGIC.len()].copy_from_slice(PARTIAL_MAGIC);
+        sub_body[PARTIAL_MAGIC.len()..PARTIAL_MAGIC.len() + 8].copy_from_slice(&6u64.to_le_bytes());
+        rt_sub
+            .objects
+            .borrow_mut()
+            .insert(sub_key.clone(), sub_body);
+        rt_sub.vcpu.set(VCPU_STOP_MS);
+        let store_sub = Store {
+            runtime: &rt_sub,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx_sub = make_ctx(&store_sub, 1, catalog.clone());
+        let mut state_sub = State {
+            open_inventories: BTreeMap::from([(
+                HOUR,
+                completed_inventory(sub_windows.into_iter().collect(), false),
+            )]),
+            ..Default::default()
+        };
+        let mut sub_partials = BTreeMap::from([(HOUR, vec![CachedPartial::new(sub_key, 1024)])]);
+        let step = ctx_sub
+            .open_hour_with_check::<LargeOpenFold>(
+                &mut state_sub,
+                HOUR,
+                HOUR + HOUR_S,
+                None,
+                Some(&mut sub_partials),
+            )
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert_eq!(rt_sub.partial_lists.get(), 0);
+        let detail = ctx_sub.report.stop_detail.as_deref().unwrap();
+        assert!(detail.contains("bytes=1024"), "{detail}");
+        assert!(!detail.contains("bytes=0"), "{detail}");
+
+        // Multi-part partial write records exact sizes for both continuation part and head.
+        let rt_multi = GateRt::new(64);
+        let multi_windows: Vec<String> = (0..6).map(win_key).collect();
+        for key in &multi_windows {
+            rt_multi
+                .objects
+                .borrow_mut()
+                .insert(key.clone(), b"w".to_vec());
+        }
+        let store_multi = Store {
+            runtime: &rt_multi,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx_multi = make_ctx(&store_multi, 1, catalog);
+        let mut state_multi = State {
+            open_inventories: BTreeMap::from([(
+                HOUR,
+                completed_inventory(multi_windows.into_iter().collect(), false),
+            )]),
+            ..Default::default()
+        };
+        let mut multi_partials = BTreeMap::new();
+        let step = ctx_multi
+            .open_hour_with_check::<MultiOpenFold>(
+                &mut state_multi,
+                HOUR,
+                HOUR + HOUR_S,
+                None,
+                Some(&mut multi_partials),
+            )
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        let entries = multi_partials.get(&HOUR).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(is_part_key(&entries[1].key, &entries[0].key));
+        for entry in entries {
+            let expected_len = rt_multi.objects.borrow()[&entry.key].len() as u64;
+            assert_eq!(entry.size, Some(expected_len), "key={}", entry.key);
+        }
     }
 }
