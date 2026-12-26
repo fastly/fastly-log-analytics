@@ -3634,7 +3634,27 @@ const ROLLUP_NUMERIC_FIELDS = [
   "replanCount",
   "rejectedCount",
 ] as const;
-const ROLLUP_REJECTED_REASONS = new Set(["asset_recipe", "source_coverage", "missing_parts"]);
+const ROLLUP_REJECTED_REASONS = new Set([
+  "asset_recipe",
+  "asset_status_recipe",
+  "source_coverage",
+  "missing_parts",
+]);
+const ROLLUP_REJECTED_KINDS = new Set(["day", "hour", "open", "summary"]);
+
+function allowlistCounts(
+  raw: unknown,
+  allowed: ReadonlySet<string>,
+): Record<string, number> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, number> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!allowed.has(key)) continue;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) continue;
+    out[key] = value;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 export function publishCloudWorkerTelemetry(
   payload: object,
@@ -3654,7 +3674,9 @@ export function publishCloudWorkerTelemetry(
   }
   if (
     ROLLUP_NUMERIC_FIELDS.some((field) => field in source) ||
-    "rejectedReason" in source
+    "rejectedReason" in source ||
+    "rejectedCounts" in source ||
+    "rejectedKinds" in source
   ) {
     for (const field of ROLLUP_NUMERIC_FIELDS) {
       const value = source[field];
@@ -3663,6 +3685,10 @@ export function publishCloudWorkerTelemetry(
     const reason = source.rejectedReason;
     detail.rejectedReason =
       typeof reason === "string" && ROLLUP_REJECTED_REASONS.has(reason) ? reason : null;
+    const rejectedCounts = allowlistCounts(source.rejectedCounts, ROLLUP_REJECTED_REASONS);
+    if (rejectedCounts) detail.rejectedCounts = rejectedCounts;
+    const rejectedKinds = allowlistCounts(source.rejectedKinds, ROLLUP_REJECTED_KINDS);
+    if (rejectedKinds) detail.rejectedKinds = rejectedKinds;
   }
   globalThis.dispatchEvent(new CustomEvent("fla:cloud-worker", { detail }));
 }

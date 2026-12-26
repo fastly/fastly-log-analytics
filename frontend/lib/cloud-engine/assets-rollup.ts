@@ -222,7 +222,9 @@ export async function assetsFromRollup(
   const acceptCapturedSource = (part: RollupResult["rollup"]) =>
     (isStatusFilter ? currentAssetStatusRecipe(part) : currentAssetRecipe(part)) && hasSourceCoverage(part);
   const describeCapturedSourceRejection = (part: RollupResult["rollup"]) => {
-    if (!(isStatusFilter ? currentAssetStatusRecipe(part) : currentAssetRecipe(part))) {
+    if (isStatusFilter) {
+      if (!currentAssetStatusRecipe(part)) return "asset_status_recipe" as const;
+    } else if (!currentAssetRecipe(part)) {
       return "asset_recipe" as const;
     }
     if (!hasSourceCoverage(part)) return "source_coverage" as const;

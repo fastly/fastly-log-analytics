@@ -304,6 +304,93 @@ function namesWindow(tags: CompactTags, w: ParsedKey): boolean {
   return tags.tags.has(w.wideTag);
 }
 
+function folderOf(key: string): string {
+  const slash = key.lastIndexOf("/");
+  return slash === -1 ? "" : key.slice(0, slash + 1);
+}
+
+type IndexedCompact = { file: ManifestFile; parsed: ParsedKey };
+
+function computeCompactSupersession(validCompacts: readonly IndexedCompact[]) {
+  const byFolder = new Map<string, IndexedCompact[]>();
+  for (const entry of validCompacts) {
+    const folder = folderOf(entry.file.key);
+    const list = byFolder.get(folder) ?? [];
+    list.push(entry);
+    byFolder.set(folder, list);
+  }
+  const replacedBy = new Map<string, IndexedCompact[]>();
+  const childrenOf = new Map<string, string[]>();
+  const supersededKeys = new Set<string>();
+  for (const entries of byFolder.values()) {
+    if (entries.length < 2) continue;
+    for (const child of entries) {
+      if (!child.parsed.tags) continue;
+      const replaced: IndexedCompact[] = [];
+      for (const other of entries) {
+        if (other.file.key === child.file.key) continue;
+        if (namesWindow(child.parsed.tags, other.parsed)) {
+          replaced.push(other);
+          supersededKeys.add(other.file.key);
+          const list = childrenOf.get(other.file.key) ?? [];
+          list.push(child.file.key);
+          childrenOf.set(other.file.key, list);
+        }
+      }
+      if (replaced.length > 0) replacedBy.set(child.file.key, replaced);
+    }
+  }
+  const activeCompacts = validCompacts.filter((entry) => !supersededKeys.has(entry.file.key));
+  const supersededCompacts = validCompacts.filter((entry) => supersededKeys.has(entry.file.key));
+  const byKey = new Map(supersededCompacts.map((entry) => [entry.file.key, entry]));
+  const expandCoveredCompacts = (compactKey: string): IndexedCompact[] => {
+    const out: IndexedCompact[] = [];
+    const seen = new Set<string>([compactKey]);
+    const stack = [...(replacedBy.get(compactKey) ?? [])];
+    while (stack.length > 0) {
+      const parent = stack.pop()!;
+      if (seen.has(parent.file.key)) continue;
+      seen.add(parent.file.key);
+      out.push(parent);
+      for (const grandparent of replacedBy.get(parent.file.key) ?? []) {
+        if (!seen.has(grandparent.file.key)) stack.push(grandparent);
+      }
+    }
+    return out;
+  };
+  const fallbackCompacts = async (
+    coveredCompacts: ReadonlySet<string>,
+    loadCompact: (entry: IndexedCompact) => Promise<void>,
+    signal?: AbortSignal,
+  ) => {
+    const pending = new Set(supersededCompacts.map((entry) => entry.file.key));
+    while (pending.size > 0) {
+      const batch: IndexedCompact[] = [];
+      for (const key of pending) {
+        if (coveredCompacts.has(key)) {
+          pending.delete(key);
+          continue;
+        }
+        const children = childrenOf.get(key) ?? [];
+        if (children.every((childKey) => !pending.has(childKey))) {
+          batch.push(byKey.get(key)!);
+        }
+      }
+      if (batch.length === 0) break;
+      for (const entry of batch) pending.delete(entry.file.key);
+      await mapLimit(
+        batch,
+        async (entry) => {
+          if (coveredCompacts.has(entry.file.key)) return;
+          await loadCompact(entry);
+        },
+        signal,
+      );
+    }
+  };
+  return { activeCompacts, supersededCompacts, expandCoveredCompacts, fallbackCompacts };
+}
+
 function parseKey(key: string): ParsedKey | null {
   const m = KEY_PATTERN.exec(key);
   if (!m) return null;
@@ -1293,6 +1380,7 @@ export async function readLogs(
   }
 
   const covered = new Set<string>();
+  const coveredCompacts = new Set<string>();
   const coveredBy = (parsed: ParsedKey) =>
     (windows.get(parsed.dir) ?? []).filter(({ parsed: w }) =>
       parsed.tags
@@ -1306,6 +1394,15 @@ export async function readLogs(
     return inRange.length === parsed.sources || inRange.length === 0;
   });
   stats.ignoredCompact += compacts.length - validCompacts.length;
+  const { activeCompacts, expandCoveredCompacts, fallbackCompacts } =
+    computeCompactSupersession(validCompacts);
+  const markCompactCovered = (parsed: ParsedKey, compactKey: string) => {
+    for (const { file: w } of coveredBy(parsed)) covered.add(w.key);
+    for (const parent of expandCoveredCompacts(compactKey)) {
+      coveredCompacts.add(parent.file.key);
+      for (const { file: w } of coveredBy(parent.parsed)) covered.add(w.key);
+    }
+  };
   const queueProgress = (files: ManifestFile[]) => {
     for (const file of files) {
       if (cachedKeys.has(file.key)) progress.toDecode++;
@@ -1321,7 +1418,7 @@ export async function readLogs(
       | { kind: "plain"; file: ManifestFile; parsed: null; endMs: number };
 
     const candidates: Candidate[] = [
-      ...validCompacts.map(({ file, parsed }) => ({
+      ...activeCompacts.map(({ file, parsed }) => ({
         kind: "compact" as const,
         file,
         parsed,
@@ -1374,7 +1471,9 @@ export async function readLogs(
               stats.ignoredCompact++;
               return;
             }
-            for (const { file: w } of coveredBy(item.parsed)) covered.add(w.key);
+            const before = coveredCompacts.size;
+            markCompactCovered(item.parsed, item.file.key);
+            stats.skippedCovered += coveredCompacts.size - before;
           }
           fileChunks.push(rows);
           bestCutoff = latestCompleteSnapshotCutoff(rows, toMs, bestCutoff);
@@ -1396,7 +1495,7 @@ export async function readLogs(
       | { kind: "compact"; file: ManifestFile; parsed: ParsedKey }
       | { kind: "file"; file: ManifestFile };
     const firstWave: FirstWaveItem[] = [
-      ...validCompacts.map(({ file, parsed }) => ({
+      ...activeCompacts.map(({ file, parsed }) => ({
         kind: "compact" as const,
         file,
         parsed,
@@ -1415,15 +1514,30 @@ export async function readLogs(
             stats.ignoredCompact++;
             return;
           }
-          for (const { file: w } of coveredBy(item.parsed)) covered.add(w.key);
+          markCompactCovered(item.parsed, item.file.key);
         }
         fileChunks.push(rows);
       },
       signal,
     );
 
+    await fallbackCompacts(
+      coveredCompacts,
+      async (entry) => {
+        queueProgress([entry.file]);
+        const rows = await load(entry.file);
+        if (rows.length !== entry.parsed.rows) {
+          stats.ignoredCompact++;
+          return;
+        }
+        markCompactCovered(entry.parsed, entry.file.key);
+        fileChunks.push(rows);
+      },
+      signal,
+    );
+
     const fallbackWindows = coveredWindows.filter((file) => !covered.has(file.key));
-    stats.skippedCovered = coveredWindows.length - fallbackWindows.length;
+    stats.skippedCovered = coveredWindows.length - fallbackWindows.length + coveredCompacts.size;
     if (fallbackWindows.length > 0) {
       queueProgress(fallbackWindows);
       await mapLimit(
@@ -1809,6 +1923,7 @@ async function readCompactedOpsFold<
   }
 
   const covered = new Set<string>();
+  const coveredCompacts = new Set<string>();
   const coveredBy = (parsed: ParsedKey) =>
     (windows.get(parsed.dir) ?? []).filter(({ parsed: w }) =>
       parsed.tags
@@ -1822,6 +1937,15 @@ async function readCompactedOpsFold<
     return inRange.length === parsed.sources || inRange.length === 0;
   });
   stats.ignoredCompact += compacts.length - validCompacts.length;
+  const { activeCompacts, expandCoveredCompacts, fallbackCompacts } =
+    computeCompactSupersession(validCompacts);
+  const markCompactCovered = (parsed: ParsedKey, compactKey: string) => {
+    for (const { file: w } of coveredBy(parsed)) covered.add(w.key);
+    for (const parent of expandCoveredCompacts(compactKey)) {
+      coveredCompacts.add(parent.file.key);
+      for (const { file: w } of coveredBy(parent.parsed)) covered.add(w.key);
+    }
+  };
 
   const queueProgress = (queued: ManifestFile[]) => {
     for (const file of queued) {
@@ -1844,7 +1968,7 @@ async function readCompactedOpsFold<
     | { kind: "compact"; file: ManifestFile; parsed: ParsedKey }
     | { kind: "file"; file: ManifestFile; parsed: ParsedKey | null };
   const firstWave: FirstWaveItem[] = [
-    ...validCompacts.map(({ file, parsed }) => ({
+    ...activeCompacts.map(({ file, parsed }) => ({
       kind: "compact" as const,
       file,
       parsed,
@@ -1930,7 +2054,7 @@ async function readCompactedOpsFold<
         summarized.add(key);
         const item = candidates.get(key)!;
         if (item.kind === "compact") {
-          for (const { file: w } of coveredBy(item.parsed)) covered.add(w.key);
+          markCompactCovered(item.parsed, item.file.key);
         }
       }
       spec.mergeFold(totalFold, fold);
@@ -2010,7 +2134,7 @@ async function readCompactedOpsFold<
           for (const item of group.items) {
             dayHitFiles.add(item.file.key);
             if (item.kind === "compact") {
-              for (const { file: w } of coveredBy(item.parsed)) covered.add(w.key);
+              markCompactCovered(item.parsed, item.file.key);
             }
           }
           // Not progress: these files are never opened.
@@ -2043,7 +2167,7 @@ async function readCompactedOpsFold<
           if (dayGroup) dayGroup.valid = false;
           return;
         }
-        for (const { file: w } of coveredBy(item.parsed)) covered.add(w.key);
+        markCompactCovered(item.parsed, item.file.key);
       }
       if (dayGroup) {
         if (fold.rowCount === 0 || (fold.minTs >= fromMs && fold.maxTs < toMs)) {
@@ -2073,8 +2197,23 @@ async function readCompactedOpsFold<
     if (writes.length > 0) await Promise.all(writes);
   }
 
+  await fallbackCompacts(
+    coveredCompacts,
+    async (entry) => {
+      queueProgress([entry.file]);
+      const fold = await loadFold(entry.file, entry.parsed);
+      if (fold.rowCount !== entry.parsed.rows) {
+        stats.ignoredCompact++;
+        return;
+      }
+      markCompactCovered(entry.parsed, entry.file.key);
+      spec.mergeFold(totalFold, fold);
+    },
+    signal,
+  );
+
   const fallbackWindows = coveredWindows.filter(({ file }) => !covered.has(file.key));
-  stats.skippedCovered = coveredWindows.length - fallbackWindows.length;
+  stats.skippedCovered = coveredWindows.length - fallbackWindows.length + coveredCompacts.size;
   if (fallbackWindows.length > 0) {
     queueProgress(fallbackWindows.map(({ file }) => file));
     await mapLimit(

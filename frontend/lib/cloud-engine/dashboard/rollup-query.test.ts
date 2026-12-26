@@ -24,6 +24,7 @@ import {
   serializeDecodedRollup,
   type Rollup,
   type RollupAgg,
+  type RollupTelemetry,
 } from "./rollup-query";
 import { prefersWholeForWideProjection, projectedReader } from "./projected-read";
 import { defineSummarySpec, readSummaryProjection, summaryProjectionLimits } from "./summary-projection";
@@ -2504,5 +2505,129 @@ describe("mergeRollups slices and serialize round-trip", () => {
     const legacy = (await decodeRollup(mkSliceSummary({ t: t1 }), 300_000, spec))!;
     expect(mergeRollups([r1, legacy]).slices).toBeUndefined();
     expect(mergeRollups([r1, r2], new Set(["dims/pop"])).slices).toBeUndefined();
+  });
+
+  it("tracks rejectedCounts and rejectedKinds and emits one redacted console.warn per replan pass", async () => {
+    const hour0 = HOURS.find((f) => at(f) === T0)!;
+    const hour1Raw = RAW.filter((f) => at(f) >= T0 + HOUR && at(f) < T0 + 2 * HOUR);
+    const openRows = hour1Raw.slice(0, 3).reduce((sum, f) => sum + (f.rows ?? 0), 0);
+    const openEndMs = Date.parse(hour1Raw[2].end);
+    const openBundle: ManifestFile = {
+      key: `processed/summary_bundle/request/sha256=${"a".repeat(64)}/year=2027/month=01/day=15/open_bundle=09-${openEndMs}-c3-n${openRows}-h0123456789abcdef.parquet`,
+      start: hour1Raw[0].start,
+      end: hour1Raw[2].end,
+      rows: openRows,
+      size: BUFFERS[hour0.key].byteLength,
+    };
+    const trailingSummary = WINDOWS.find((f) => at(f) === Date.parse(hour1Raw[3].start))!;
+    const dir = hour1Raw[0].key.replace(/(hour=\d{2}\/).*$/, "$1");
+    const tags = [...new Set(hour1Raw.map((f) => fnv1a32(f.key.slice(f.key.lastIndexOf("/") + 1))))]
+      .sort((x, y) => x - y)
+      .map((t) => t.toString(16).padStart(8, "0"))
+      .join("");
+    const compactStart = Math.min(...hour1Raw.map((f) => Date.parse(f.start) / 1000));
+    const compactEnd = Math.max(...hour1Raw.map((f) => Date.parse(f.end) / 1000));
+    const compactRows = hour1Raw.reduce((sum, f) => sum + (f.rows ?? 0), 0);
+    const compactRaw: ManifestFile = {
+      key: `${dir}catalog1/${"0".repeat(64)}/compact=${compactStart}-${compactEnd}-c${hour1Raw.length}-n${compactRows}-${tags}.parquet`,
+      start: new Date(compactStart * 1000).toISOString(),
+      end: new Date(compactEnd * 1000).toISOString(),
+      rows: compactRows,
+      size: 1,
+    };
+    const raw = [...RAW.filter((f) => at(f) < T0 + HOUR), compactRaw];
+    const summaries = [hour0, openBundle, trailingSummary];
+    const buffers: Record<string, ArrayBuffer> = {
+      ...BUFFERS,
+      [openBundle.key]: BUFFERS[hour0.key],
+    };
+    const telemetry: RollupTelemetry[] = [];
+    const baseSource = fixtureSource([fixturePage(raw)], buffers, { json: [], files: [] }, [fixturePage(summaries)]);
+    const src = {
+      ...baseSource,
+      cacheScope: "rej-counts-kinds-replan",
+      onRollupTelemetry: (t: RollupTelemetry) => telemetry.push(t),
+    };
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      let pass = 0;
+      const seenKeys = new Set<string>();
+      await queryRollup(src, {
+        fromMs: T0,
+        toMs: T0 + 2 * HOUR,
+        acceptPartId: "assets-v3:test",
+        acceptPart: (part) => {
+          const id = `${part.present?.size ?? 0}:${pass}`;
+          if (pass < 3) {
+            pass += 1;
+            seenKeys.add(id);
+            return false;
+          }
+          return true;
+        },
+        describeRejection: () =>
+          pass === 1 ? "asset_recipe" : pass === 2 ? "asset_status_recipe" : "source_coverage",
+      });
+      expect(seenKeys.size).toBe(3);
+      expect(telemetry).toHaveLength(1);
+      expect(telemetry[0].replanCount).toBe(1);
+      expect(telemetry[0].rejectedCount).toBe(3);
+      expect(telemetry[0].rejectedCounts).toEqual({
+        asset_recipe: 1,
+        asset_status_recipe: 1,
+        source_coverage: 1,
+      });
+      expect(telemetry[0].rejectedKinds).toEqual({
+        hour: 1,
+        open: 1,
+        summary: 1,
+      });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      const warnMsg = String(warnSpy.mock.calls[0][0]);
+      expect(warnMsg).toContain("acceptPartId=assets-v3:test");
+      expect(warnMsg).toContain("count=3");
+      expect(warnMsg).toContain("asset_recipe=1");
+      expect(warnMsg).toContain("asset_status_recipe=1");
+      expect(warnMsg).toContain("source_coverage=1");
+      expect(warnMsg).toContain("hour=1");
+      expect(warnMsg).toContain("open=1");
+      expect(warnMsg).toContain("summary=1");
+      expect(warnMsg).not.toContain(hour0.key);
+      expect(warnMsg).not.toContain(openBundle.key);
+      expect(warnMsg).not.toContain(trailingSummary.key);
+      expect(warnMsg).not.toContain("sha256=");
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    const dayTelemetry: RollupTelemetry[] = [];
+    const dayWarn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const dayBase = fixtureSource([fixturePage(RAW)], { ...BUFFERS }, { json: [], files: [] }, [fixturePage(DAY)]);
+      const daySrc = {
+        ...dayBase,
+        cacheScope: "rej-counts-day-missing",
+        fetchFile: async (key: string, signal?: AbortSignal, options?: Parameters<typeof dayBase.fetchFile>[2]) => {
+          if (key === DAY[0].key) throw new MissingCloudFileError(key);
+          return dayBase.fetchFile(key, signal, options);
+        },
+        onRollupTelemetry: (t: RollupTelemetry) => dayTelemetry.push(t),
+      };
+      await queryRollup(daySrc, {
+        fromMs: at(DAY[0]),
+        toMs: Date.parse(DAY[0].end),
+      });
+      expect(dayTelemetry).toHaveLength(1);
+      expect(dayTelemetry[0].rejectedCounts).toEqual({ missing_parts: 1 });
+      expect(dayTelemetry[0].rejectedKinds).toEqual({ day: 1 });
+      expect(dayWarn).toHaveBeenCalledTimes(1);
+      const dayMsg = String(dayWarn.mock.calls[0][0]);
+      expect(dayMsg).toContain("acceptPartId=none");
+      expect(dayMsg).toContain("missing_parts=1");
+      expect(dayMsg).toContain("day=1");
+      expect(dayMsg).not.toContain(DAY[0].key);
+    } finally {
+      dayWarn.mockRestore();
+    }
   });
 });

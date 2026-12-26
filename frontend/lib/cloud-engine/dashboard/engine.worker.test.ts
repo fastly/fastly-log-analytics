@@ -244,6 +244,70 @@ describe("engine.worker cache scope", () => {
     });
   });
 
+  it("aggregates rejectedCounts and rejectedKinds across multiple rollupTelemetry samples", async () => {
+    await import("./engine.worker");
+    const firstCounts = { asset_recipe: 1, ignored_zero: 0 };
+    const firstKinds = { hour: 1 };
+    answerFromRollup.mockImplementationOnce(async (_path, _params, src) => {
+      const record = (src as { onRollupTelemetry?: (t: unknown) => void }).onRollupTelemetry;
+      record?.({
+        planMs: 1.0,
+        cacheLookupMs: 0.2,
+        fetchWaitMs: 3.0,
+        decodeMs: 1.5,
+        mergeMs: 0.3,
+        replanCount: 1,
+        rejectedCount: 1,
+        rejectedReason: "asset_recipe",
+        rejectedCounts: firstCounts,
+        rejectedKinds: firstKinds,
+      });
+      record?.({
+        planMs: 0.5,
+        cacheLookupMs: 0.1,
+        fetchWaitMs: 2.0,
+        decodeMs: 0.5,
+        mergeMs: 0.2,
+        replanCount: 1,
+        rejectedCount: 3,
+        rejectedReason: "source_coverage",
+        rejectedCounts: { asset_recipe: 2, asset_status_recipe: 1, bad_neg: -2 },
+        rejectedKinds: { hour: 2, open: 1 },
+      });
+      return { ok: true };
+    });
+    host.onmessage!({
+      data: {
+        id: 12,
+        type: "rollup",
+        path: "/api/assets/aggregates",
+        params: {},
+        serviceId: "svc-1",
+        cacheScope: "scope-1",
+        reportTelemetry: true,
+      },
+    });
+    await vi.waitFor(() => expect(host.postMessage).toHaveBeenCalledTimes(2));
+    expect(host.postMessage.mock.calls[0][0]).toEqual({
+      id: 12,
+      type: "rollupTelemetry",
+      telemetry: {
+        planMs: 1.5,
+        cacheLookupMs: 0.3,
+        fetchWaitMs: 5.0,
+        decodeMs: 2.0,
+        mergeMs: 0.5,
+        replanCount: 2,
+        rejectedCount: 4,
+        rejectedReason: "asset_recipe",
+        rejectedCounts: { asset_recipe: 3, asset_status_recipe: 1 },
+        rejectedKinds: { hour: 3, open: 1 },
+      },
+    });
+    expect(firstCounts).toEqual({ asset_recipe: 1, ignored_zero: 0 });
+    expect(firstKinds).toEqual({ hour: 1 });
+  });
+
   it("awaits drainPendingStores before posting rollup, run, and search results", async () => {
     let releaseDrain!: () => void;
     let drainGate = new Promise<void>((resolve) => {
