@@ -906,7 +906,7 @@ pub(super) fn lat(v: Option<i64>) -> Option<(i64, i16)> {
     v.map(|v| (v, hist::slot(v)))
 }
 
-const MAX_DENSE_HISTS: usize = 512;
+const MAX_DENSE_HISTS: usize = 1024;
 
 thread_local! {
     static DENSE_BUDGET_LEFT: Cell<usize> = const { Cell::new(MAX_DENSE_HISTS) };
@@ -1003,6 +1003,27 @@ fn add_lat_budgeted(hists: &mut [BudgetedHist], lat: &Lat, which: &[usize]) {
             h.add_slot(v, slot);
         }
     }
+}
+
+#[inline]
+fn fmt_i64_ascii(v: i64, buf: &mut [u8; 24]) -> &str {
+    let mut pos = buf.len();
+    let mut mag = v.unsigned_abs();
+    if mag == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while mag > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+    }
+    if v < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    std::str::from_utf8(&buf[pos..]).expect("ascii integer")
 }
 
 #[derive(Default)]
@@ -1357,7 +1378,11 @@ impl MapCell {
     ) {
         rtt_buf.clear();
         let has_rtt = self.rtt.encode_into(rtt_buf);
-        let metro = self.metro.map(|m| m.to_string());
+        let mut metro_buf = [0u8; 24];
+        let metro = match self.metro {
+            Some(m) => V::S(fmt_i64_ascii(m, &mut metro_buf)),
+            None => V::Null,
+        };
         let mut row: RowBuf<'_, 16> = RowBuf::new();
         row.extend_from_slice(&[
             (C::Bundle, V::S("series5")),
@@ -1372,7 +1397,7 @@ impl MapCell {
             (C::LatSum, V::F(self.geo.0)),
             (C::LonSum, V::F(self.geo.1)),
             (C::GeoCount, V::I(self.geo.2)),
-            (C::Label, opt_s(metro.as_deref())),
+            (C::Label, metro),
         ]);
         if has_rtt {
             row.push(C::RttHist, V::Bin(rtt_buf.as_slice()));
@@ -2340,7 +2365,7 @@ impl<'a> FilteredNetSeriesAgg<'a> {
     ) {
         rtt_buf.clear();
         let has_rtt = self.rtt_hist.encode_into(rtt_buf);
-        let metro = self.metro.map(|m| m.to_string());
+        let mut metro_buf = [0u8; 24];
         let mut row: RowBuf<'_, 20> = RowBuf::new();
         row.extend_from_slice(&[
             (C::Bundle, V::S("filtered_net_series")),
@@ -2359,11 +2384,15 @@ impl<'a> FilteredNetSeriesAgg<'a> {
             "status:asn" => row.push(C::Label, opt_s(self.label)),
             "status:city" | "status:metro_city" => {
                 let (la, lo, n) = self.geo.unwrap_or((0.0, 0.0, 0));
+                let metro = match self.metro {
+                    Some(m) => V::S(fmt_i64_ascii(m, &mut metro_buf)),
+                    None => V::Null,
+                };
                 row.extend_from_slice(&[
                     (C::LatSum, V::F(la)),
                     (C::LonSum, V::F(lo)),
                     (C::GeoCount, V::I(n)),
-                    (C::Label, opt_s(metro.as_deref())),
+                    (C::Label, metro),
                 ]);
             }
             _ => {}
@@ -3110,5 +3139,13 @@ mod tests {
         plain.add_slot(v, 0);
         assert!(matches!(capped.0, AccumHist::SparseCapped(_)));
         assert_eq!(capped.to_bytes(), plain.to_bytes());
+    }
+
+    #[test]
+    fn fmt_i64_ascii_matches_to_string() {
+        let mut buf = [0u8; 24];
+        for v in [0i64, 1, -1, 501, -501, i64::MAX, i64::MIN] {
+            assert_eq!(fmt_i64_ascii(v, &mut buf), v.to_string());
+        }
     }
 }

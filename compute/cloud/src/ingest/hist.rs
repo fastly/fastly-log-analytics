@@ -693,12 +693,15 @@ impl Hist {
     }
 }
 
+const _: () = assert!(BUCKETS <= u16::MAX as usize);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DenseHist {
     pub(crate) under: u64,
     pub(crate) over: u64,
     pub(crate) min: i64,
     pub(crate) max: i64,
+    non_zero: u16,
     pub(crate) counts: Box<[u32; BUCKETS]>,
     pub(crate) extra: Vec<Bucket>,
 }
@@ -710,11 +713,17 @@ impl DenseHist {
             .try_into()
             .expect("vec length equals BUCKETS");
         let mut extra = Vec::new();
+        let mut non_zero = 0u16;
         for b in h.buckets {
             let s = b.slot();
+            let count = b.count();
             if (0..BUCKETS as i16).contains(&s) {
                 let c = &mut counts[s as usize];
-                let total = u64::from(*c).saturating_add(b.count());
+                let was_zero = *c == 0;
+                let total = u64::from(*c).saturating_add(count);
+                if total != 0 && was_zero {
+                    non_zero += 1;
+                }
                 if total <= u64::from(u32::MAX) {
                     *c = total as u32;
                 } else {
@@ -722,7 +731,7 @@ impl DenseHist {
                     Self::add_extra(&mut extra, s, total - u64::from(u32::MAX));
                 }
             } else {
-                Self::add_extra(&mut extra, s, b.count());
+                Self::add_extra(&mut extra, s, count);
             }
         }
         Box::new(Self {
@@ -730,6 +739,7 @@ impl DenseHist {
             over: h.over,
             min: h.min,
             max: h.max,
+            non_zero,
             counts,
             extra,
         })
@@ -762,7 +772,10 @@ impl DenseHist {
             OVER => self.over = self.over.saturating_add(1),
             s if (0..BUCKETS as i16).contains(&s) => {
                 let c = &mut self.counts[s as usize];
-                if let Some(next) = c.checked_add(1) {
+                if *c == 0 {
+                    self.non_zero += 1;
+                    *c = 1;
+                } else if let Some(next) = c.checked_add(1) {
                     *c = next;
                 } else {
                     Self::add_overflow(&mut self.extra, s, 1);
@@ -778,6 +791,9 @@ impl DenseHist {
         }
         if (0..BUCKETS as i16).contains(&s) {
             let c = &mut self.counts[s as usize];
+            if *c == 0 {
+                self.non_zero += 1;
+            }
             let sum = u64::from(*c).saturating_add(n);
             if let Ok(next) = u32::try_from(sum) {
                 *c = next;
@@ -822,10 +838,7 @@ impl DenseHist {
     }
 
     fn is_empty(&self) -> bool {
-        self.under == 0
-            && self.over == 0
-            && self.extra.is_empty()
-            && self.counts.iter().all(|&c| c == 0)
+        self.non_zero == 0 && self.under == 0 && self.over == 0 && self.extra.is_empty()
     }
 
     /// Visits all non-zero buckets in ascending slot order, summing `counts[i]` with any
@@ -898,8 +911,7 @@ impl DenseHist {
         if self.is_empty() {
             return false;
         }
-        let non_zero = self.counts.iter().filter(|&&c| c != 0).count();
-        out.reserve(12 + (self.extra.len() + non_zero) * 4);
+        out.reserve(12 + (self.extra.len() + usize::from(self.non_zero)) * 4);
         out.push(VERSION_V3);
         varint::put(out, self.under);
         varint::put(out, self.over);
@@ -914,8 +926,7 @@ impl DenseHist {
 
     #[cfg(test)]
     pub(crate) fn into_hist(self) -> Hist {
-        let non_zero = self.counts.iter().filter(|&&c| c != 0).count();
-        let mut buckets = Vec::with_capacity(self.extra.len() + non_zero);
+        let mut buckets = Vec::with_capacity(self.extra.len() + usize::from(self.non_zero));
         self.for_each_bucket(|slot, total| buckets.push(Bucket::new(slot, total)));
         Hist {
             under: self.under,
@@ -1411,6 +1422,7 @@ mod tests {
         clamped.min = BOUNDS[7];
         clamped.max = BOUNDS[7];
         clamped.counts[7] = u32::MAX;
+        clamped.non_zero = 1;
         clamped.extra.push(Bucket::new(7, MAX_BUCKET_COUNT));
         let clamped_acc = AccumHist::Dense(clamped);
         let mut clamped_out = Vec::new();
@@ -1438,6 +1450,7 @@ mod tests {
             buckets: vec![Bucket::new(-10, 3), Bucket::new(over_s, 4)],
         });
         dense.counts[7] = u32::MAX - 2;
+        dense.non_zero = 1;
         for _ in 0..7 {
             dense.add_slot(v, 7);
         }
@@ -1698,5 +1711,146 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dense_hist_tracks_non_zero_across_mutations() {
+        fn expected_non_zero(d: &DenseHist) -> u16 {
+            d.counts.iter().filter(|&&c| c != 0).count() as u16
+        }
+
+        let mut empty = DenseHist::from_hist(Hist::default());
+        assert_eq!(empty.non_zero, 0);
+        assert!(empty.is_empty());
+        let mut out = Vec::new();
+        assert!(!empty.encode_into(&mut out));
+        assert!(out.is_empty());
+
+        let zero_in_range = DenseHist::from_hist(Hist {
+            buckets: vec![Bucket::new(5, 0)],
+            ..Hist::default()
+        });
+        assert_eq!(zero_in_range.non_zero, 0);
+        assert_eq!(zero_in_range.non_zero, expected_non_zero(&zero_in_range));
+        assert!(zero_in_range.is_empty());
+
+        let mut under_only = DenseHist::from_hist(Hist::default());
+        under_only.add_slot(0, UNDER);
+        assert_eq!(under_only.non_zero, 0);
+        assert!(!under_only.is_empty());
+
+        let mut over_only = DenseHist::from_hist(Hist::default());
+        over_only.add_slot(LIMIT + 1, OVER);
+        assert_eq!(over_only.non_zero, 0);
+        assert!(!over_only.is_empty());
+
+        let mut extra_only = DenseHist::from_hist(Hist::default());
+        extra_only.add_slot(12, -10);
+        assert_eq!(extra_only.non_zero, 0);
+        assert!(!extra_only.is_empty());
+
+        empty.add_slot(BOUNDS[3], 3);
+        assert_eq!(empty.non_zero, 1);
+        assert!(!empty.is_empty());
+
+        let over_s = BUCKETS as i16 + 5;
+        let overflow_count = u64::from(u32::MAX) + 5;
+        let mut plain = Hist {
+            under: 1,
+            over: 2,
+            min: 25,
+            max: 80_000_000,
+            buckets: vec![
+                Bucket::new(-10, 3),
+                Bucket::new(0, 2),
+                Bucket::new(7, overflow_count),
+                Bucket::new(BUCKETS as i16 - 1, 4),
+                Bucket::new(over_s, 6),
+            ],
+        };
+        let mut dense = DenseHist::from_hist(plain.clone());
+        assert_eq!(dense.non_zero, 3);
+        assert_eq!(dense.non_zero, expected_non_zero(&dense));
+        assert!(!dense.is_empty());
+
+        for (v, s) in [
+            (0, UNDER),
+            (LIMIT + 10, OVER),
+            (12, -10),
+            (90_000_000, over_s),
+        ] {
+            dense.add_slot(v, s);
+            plain.add_slot(v, s);
+            assert_eq!(dense.non_zero, 3);
+            assert_eq!(dense.non_zero, expected_non_zero(&dense));
+        }
+
+        dense.add_slot(BOUNDS[12], 12);
+        plain.add_slot(BOUNDS[12], 12);
+        assert_eq!(dense.non_zero, 4);
+
+        dense.add_slot(BOUNDS[12], 12);
+        plain.add_slot(BOUNDS[12], 12);
+        assert_eq!(dense.non_zero, 4);
+
+        dense.add_slot(BOUNDS[7], 7);
+        plain.add_slot(BOUNDS[7], 7);
+        assert_eq!(dense.non_zero, 4);
+        assert_eq!(dense.counts[7], u32::MAX);
+        assert_eq!(dense.non_zero, expected_non_zero(&dense));
+
+        let empty_hist = Hist::default();
+        dense.merge_hist(&empty_hist);
+        assert_eq!(dense.non_zero, 4);
+
+        dense.merge_hist(&Hist {
+            buckets: vec![Bucket::new(19, 0)],
+            ..Hist::default()
+        });
+        assert_eq!(dense.non_zero, 4);
+        assert_eq!(dense.non_zero, expected_non_zero(&dense));
+
+        let other_hist = Hist {
+            min: BOUNDS[12],
+            max: BOUNDS[25],
+            buckets: vec![
+                Bucket::new(-5, 1),
+                Bucket::new(12, 3),
+                Bucket::new(20, 4),
+                Bucket::new(25, u64::from(u32::MAX) + 3),
+            ],
+            ..Hist::default()
+        };
+        dense.merge_hist(&other_hist);
+        plain.merge(&other_hist);
+        assert_eq!(dense.non_zero, 6);
+        assert_eq!(dense.non_zero, expected_non_zero(&dense));
+
+        let empty_dense = DenseHist::from_hist(Hist::default());
+        dense.merge_dense(&empty_dense);
+        assert_eq!(dense.non_zero, 6);
+
+        let other_plain = Hist {
+            min: BOUNDS[20],
+            max: 100_000_000,
+            buckets: vec![
+                Bucket::new(20, 2),
+                Bucket::new(30, 5),
+                Bucket::new(over_s + 4, 7),
+            ],
+            ..Hist::default()
+        };
+        let other_dense = DenseHist::from_hist(other_plain.clone());
+        assert_eq!(other_dense.non_zero, 2);
+        dense.merge_dense(&other_dense);
+        plain.merge(&other_plain);
+        assert_eq!(dense.non_zero, 7);
+        assert_eq!(dense.non_zero, expected_non_zero(&dense));
+        assert!(!dense.is_empty());
+
+        let mut dense_bytes = Vec::new();
+        assert!(dense.encode_into(&mut dense_bytes));
+        assert_eq!(Some(dense_bytes), plain.to_bytes());
+        assert_eq!(dense.into_hist(), plain);
     }
 }
