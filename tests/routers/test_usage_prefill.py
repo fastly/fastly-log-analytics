@@ -143,6 +143,54 @@ def test_usage_historical_consumers_select_platform_metrics_fields(monkeypatch):
 
 
 @pytest.mark.no_postgres
+def test_fastly_log_fields_only_requests_valid_log_metric(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.core.request_context import get_source, require_admin
+
+    assert fastly_client.FASTLY_LOG_FIELDS == ("log",)
+    usage._USAGE_RESPONSE_MEMO.cache.clear()
+    usage._USAGE_LOG_ACTIVITY_CACHE.clear()
+    usage._USAGE_ROLLING_LOG_ACTIVITY_CACHE.clear()
+    calls = []
+
+    def fake_fastly_api(*args):
+        calls.append(args)
+        return {"data": [{"start_time": 1767225600, "requests": 9, "log": 7}]}
+
+    monkeypatch.setattr(usage, "get_fastly_api_key", lambda _sid: "test-token")
+    monkeypatch.setattr(usage, "api_key_or_mock", lambda key: key)
+    monkeypatch.setattr(usage, "_fastly_api", fake_fastly_api)
+    monkeypatch.setattr(
+        usage,
+        "_get_log_activity",
+        lambda *_args: {"data": [], "total_rows": 0, "total_bytes": 0, "granularity": "hour"},
+    )
+
+    app = FastAPI()
+    app.include_router(usage.usage_router)
+    app.dependency_overrides[require_admin] = lambda: None
+    app.dependency_overrides[get_source] = lambda: {
+        "name": "svc-log-fields",
+        "service_id": "svc-log-fields",
+        "logging_service_id": "logging-svc",
+    }
+
+    resp = TestClient(app).get(
+        "/api/usage/log-activity",
+        params={"start": "2026-01-01T00:00:00Z", "end": "2026-01-01T02:00:00Z", "by": "hour"},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert calls[0][4] == ("requests", "log")
+    assert body["total_api_requests"] == 9
+    assert body["total_fastly_log_records"] == 7
+    assert body["data"][0]["api_requests"] == 9
+    assert body["data"][0]["fastly_log_records"] == 7
+
+
+@pytest.mark.no_postgres
 def test_prefill_rates_carry_scorer_compute_and_kv_rates(monkeypatch):
     source = config.config_to_source({"service_id": "rate-svc"})
     monkeypatch.setattr(config, "load_config", lambda *args: None)

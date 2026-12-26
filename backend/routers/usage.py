@@ -1094,6 +1094,8 @@ def usage_current_storage(
             minimum_billed_gb_hours = 0.0
             storage_billing_complete = False
             storage_billing_provenance: list[str] = []
+            incomplete_rows = 0
+            incomplete_bytes = 0
             storage_intervals: list[StorageBillingInterval] = []
 
             storage_reads_ok = False
@@ -1109,6 +1111,8 @@ def usage_current_storage(
                     storage_reads_ok = not pg_unavailable and archive_storage_complete
                     storage_billing_complete = pg_complete and storage_reads_ok
                     storage_billing_provenance = sorted(set(pg_provenance))
+                    incomplete_rows = int(getattr(pg_billing_res, "incomplete_rows", 0) or 0)
+                    incomplete_bytes = int(getattr(pg_billing_res, "incomplete_bytes", 0) or 0)
                 else:
                     gb_hours = 0.0
                     storage_billing_complete = False
@@ -1134,6 +1138,8 @@ def usage_current_storage(
                 "total_billed_gb_hours": gb_hours,
                 "storage_billing_complete": storage_billing_complete,
                 "storage_billing_provenance": storage_billing_provenance,
+                "incomplete_rows": incomplete_rows,
+                "incomplete_bytes": incomplete_bytes,
                 "live_billed_gb_hours": live_billed_gb_hours,
                 "deleted_billed_gb_hours": deleted_billed_gb_hours,
                 "minimum_billed_gb_hours": minimum_billed_gb_hours,
@@ -1365,13 +1371,18 @@ def usage_bandwidth(
     start_str, end_str, from_ts, to_ts = window_to_epoch(start, end)
     service_id = str(src.get("service_id") or src.get("name") or "")
     logging_svc = str(src.get("logging_service_id") or "").strip()
-    cdn_svc = src.get("cdn_service_id", "").strip()
+    cdn_svc = (src.get("cdn_service_id") or "").strip()
+    cdn_reason: str | None = None
     if cdn_svc and cdn_svc in {service_id, logging_svc}:
         logger.warning(
             "usage_bandwidth: ignoring cdn_service_id %s because it matches the logged service",
             cdn_svc,
         )
         cdn_svc = ""
+        cdn_reason = "cdn_service_id_matches_logged_service"
+    elif not cdn_svc:
+        logger.warning("usage_bandwidth: cdn_service_id is not configured for %s", service_id)
+        cdn_reason = "cdn_service_id_missing"
     token_scope = sha256(str(api_key).encode()).hexdigest()[:16]
 
     bw_digest = digest_cache_key(
@@ -1388,22 +1399,42 @@ def usage_bandwidth(
     bw_memo_key = f"{service_id}:{bw_digest}"
 
     def _compute_bandwidth() -> dict[str, Any]:
+        from backend.core.fastly.client import is_fastly_auth_error
+
+        bucket_seconds = {"minute": 60, "hour": 3600, "day": 86400}[by]
         agg: dict[int, dict[str, int]] = {}
         complete = bool(cdn_svc)
+        reason = cdn_reason
+        primary_ok = False
 
-        def _merge(payload: dict[str, Any]) -> None:
+        def _merge(
+            payload: dict[str, Any],
+            *,
+            target_seconds: int,
+            skip_days: set[int] | None = None,
+            skip_hours: set[int] | None = None,
+            seen_hours: set[int] | None = None,
+        ) -> None:
             for record in payload.get("data", []):
                 ts = record.get("start_time")
                 if ts is None:
                     continue
-                if ts not in agg:
-                    agg[ts] = {"bandwidth_bytes": 0, "requests": 0}
-                agg[ts]["bandwidth_bytes"] += int(record.get("bandwidth") or 0)
-                agg[ts]["requests"] += int(record.get("requests") or 0)
+                epoch = int(ts)
+                if skip_days and (epoch // 86400) * 86400 in skip_days:
+                    continue
+                hour_ts = (epoch // 3600) * 3600
+                if skip_hours and hour_ts in skip_hours:
+                    continue
+                if seen_hours is not None:
+                    seen_hours.add(hour_ts)
+                bucket_ts = (epoch // target_seconds) * target_seconds
+                entry = agg.setdefault(bucket_ts, {"bandwidth_bytes": 0, "requests": 0})
+                entry["bandwidth_bytes"] += int(record.get("bandwidth") or 0)
+                entry["requests"] += int(record.get("requests") or 0)
 
+        api_from_ts, api_to_ts = _round_fastly_epoch_window(from_ts, to_ts, by)
         if cdn_svc:
             try:
-                api_from_ts, api_to_ts = _round_fastly_epoch_window(from_ts, to_ts, by)
                 payload = _fastly_api(
                     cdn_svc,
                     by,
@@ -1412,12 +1443,12 @@ def usage_bandwidth(
                     ("bandwidth", "requests"),
                     api_key,
                 )
-                _merge(payload)
+                _merge(payload, target_seconds=bucket_seconds)
+                primary_ok = True
             except Exception as e:
-                from backend.core.fastly.client import is_fastly_auth_error
-
                 if is_fastly_auth_error(e):
                     complete = False
+                    reason = "fastly_auth_failed"
                     logger.warning(
                         "usage_bandwidth: Fastly stats auth failed for %s; returning empty series",
                         cdn_svc,
@@ -1425,9 +1456,86 @@ def usage_bandwidth(
                 else:
                     raise_internal(logger, e, code="fastly_stats_service_failed", status=502)
 
+        if primary_ok and by in ("day", "hour"):
+            base_buckets = set(agg.keys())
+            now_ts = int(datetime.now(UTC).timestamp())
+            tail_to = min(api_to_ts, (now_ts // 60) * 60)
+            cur_day_start = (now_ts // 86400) * 86400
+            cur_hour_start = (now_ts // 3600) * 3600
+
+            if by == "day":
+                hour_tail_from = max(api_from_ts, cur_day_start)
+                if (
+                    base_buckets
+                    and max(base_buckets) + 86400 == cur_day_start - 86400
+                    and cur_day_start - 86400 >= api_from_ts
+                ):
+                    hour_tail_from = max(api_from_ts, cur_day_start - 86400)
+                stitched_hours: set[int] = set()
+                hour_auth_failed = False
+                if tail_to > hour_tail_from and not (hour_tail_from >= cur_day_start and cur_day_start in base_buckets):
+                    try:
+                        hour_payload = _fastly_api(
+                            cdn_svc,
+                            "hour",
+                            hour_tail_from,
+                            tail_to,
+                            ("bandwidth", "requests"),
+                            api_key,
+                        )
+                        _merge(hour_payload, target_seconds=86400, skip_days=base_buckets, seen_hours=stitched_hours)
+                    except Exception as e:
+                        complete = False
+                        hour_auth_failed = is_fastly_auth_error(e)
+                        reason = "fastly_auth_failed" if hour_auth_failed else "tail_hour_failed"
+                        logger.warning("usage_bandwidth: tail hour fetch failed for %s: %s", cdn_svc, e)
+                min_tail_from = max(api_from_ts, cur_hour_start)
+                if (
+                    not hour_auth_failed
+                    and tail_to > min_tail_from
+                    and cur_day_start not in base_buckets
+                    and cur_hour_start not in stitched_hours
+                ):
+                    try:
+                        min_payload = _fastly_api(
+                            cdn_svc,
+                            "minute",
+                            min_tail_from,
+                            tail_to,
+                            ("bandwidth", "requests"),
+                            api_key,
+                        )
+                        _merge(min_payload, target_seconds=86400, skip_days=base_buckets, skip_hours=stitched_hours)
+                    except Exception as e:
+                        complete = False
+                        reason = reason or ("fastly_auth_failed" if is_fastly_auth_error(e) else "tail_minute_failed")
+                        logger.warning("usage_bandwidth: tail minute fetch failed for %s: %s", cdn_svc, e)
+            else:
+                min_tail_from = max(api_from_ts, cur_hour_start)
+                if (
+                    base_buckets
+                    and max(base_buckets) + 3600 == cur_hour_start - 3600
+                    and cur_hour_start - 3600 >= api_from_ts
+                ):
+                    min_tail_from = max(api_from_ts, cur_hour_start - 3600)
+                if tail_to > min_tail_from and not (min_tail_from >= cur_hour_start and cur_hour_start in base_buckets):
+                    try:
+                        min_payload = _fastly_api(
+                            cdn_svc,
+                            "minute",
+                            min_tail_from,
+                            tail_to,
+                            ("bandwidth", "requests"),
+                            api_key,
+                        )
+                        _merge(min_payload, target_seconds=3600, skip_hours=base_buckets)
+                    except Exception as e:
+                        complete = False
+                        reason = "fastly_auth_failed" if is_fastly_auth_error(e) else "tail_minute_failed"
+                        logger.warning("usage_bandwidth: tail minute fetch failed for %s: %s", cdn_svc, e)
+
         fmt = "%Y-%m-%dT%H:00" if by == "hour" else "%Y-%m-%dT%H:%M" if by == "minute" else "%Y-%m-%d"
         points = [{"time": datetime.fromtimestamp(ts, tz=UTC).strftime(fmt), **v} for ts, v in sorted(agg.items())]
-        bucket_seconds = {"minute": 60, "hour": 3600, "day": 86400}[by]
         covered_from = min(agg) if agg else from_ts if complete else None
         covered_to = max(agg) + bucket_seconds if agg else to_ts if complete else None
         result_payload = {
@@ -1437,12 +1545,24 @@ def usage_bandwidth(
             "total_log_bytes": 0,
             "granularity": by,
             "complete": complete,
+            "reason": reason,
             "covered_from": covered_from,
             "covered_to": covered_to,
         }
         return result_payload
 
-    bw_payload = _USAGE_RESPONSE_MEMO.get_or_build(bw_memo_key, "usage_bandwidth", _compute_bandwidth)
+    def _build_bandwidth() -> dict[str, Any]:
+        if (inner := _USAGE_RESPONSE_MEMO.get_with_telemetry(bw_memo_key)) is not None:
+            return inner
+        payload = _compute_bandwidth()
+        if payload.get("reason") not in ("fastly_auth_failed", "tail_hour_failed", "tail_minute_failed"):
+            _USAGE_RESPONSE_MEMO.put(bw_memo_key, payload)
+        return payload
+
+    if (cached_bw := _USAGE_RESPONSE_MEMO.get_with_telemetry(bw_memo_key)) is not None:
+        bw_payload = cached_bw
+    else:
+        bw_payload = _USAGE_RESPONSE_MEMO.coalesce(f"usage_bandwidth:{bw_memo_key}", _build_bandwidth)
     resp: UsageBandwidthResponse = UsageBandwidthResponse.with_telemetry(**bw_payload)
     return resp
 
@@ -1514,6 +1634,7 @@ def usage_log_activity(
 
     def _compute_activity() -> dict[str, Any]:
         payload: dict[str, Any] | None = None
+        activity_reason: str | None = None
         if can_fetch_fastly:
             api_from_ts, api_to_ts = _round_fastly_epoch_window(int(start_dt.timestamp()), int(end_dt.timestamp()), by)
             ctx_repo = contextvars.copy_context()
@@ -1541,11 +1662,18 @@ def usage_log_activity(
             res = fut_repo.result()
             try:
                 payload = fut_api.result()
-            except Exception:
-                logger.debug("usage_log_activity: step failed (ignored)", exc_info=True)
+            except Exception as exc:
+                from backend.core.fastly.client import is_fastly_auth_error
+
+                activity_reason = (
+                    "platform_metrics_auth_failed" if is_fastly_auth_error(exc) else "platform_metrics_failed"
+                )
+                logger.warning("usage_log_activity: Fastly Platform Metrics failed for %s: %s", logging_svc, exc)
                 payload = None
         else:
             res = _get_log_activity(source, start_str, end_str, by)
+            if by in ("minute", "hour", "day"):
+                activity_reason = "fastly_api_key_missing" if not api_key else "logging_service_id_missing"
 
         if payload is not None:
             try:
@@ -1587,8 +1715,14 @@ def usage_log_activity(
                 res["total_api_requests"] = total_api_requests
                 res["total_fastly_log_records"] = total_log_records
 
-            except Exception:
-                logger.debug("usage_log_activity: step failed (ignored)", exc_info=True)
+            except Exception as exc:
+                activity_reason = "platform_metrics_parse_failed"
+                logger.warning(
+                    "usage_log_activity: failed to merge Fastly Platform Metrics for %s: %s", logging_svc, exc
+                )
+
+        if activity_reason is not None:
+            res["reason"] = activity_reason
 
         if _is_cacheable_activity(res):
             clean = _strip_activity_cache_meta(res)

@@ -25,7 +25,7 @@ from backend.utils.runtime_modes import mock_mode_enabled
 logger = logging.getLogger(__name__)
 
 
-FASTLY_LOG_FIELDS = ("log", "log_records", "log_entries", "logging_requests")
+FASTLY_LOG_FIELDS = ("log",)
 
 SHIELD_MAP = {
     "us-east-1": "iad-va-us",  # Ashburn, VA
