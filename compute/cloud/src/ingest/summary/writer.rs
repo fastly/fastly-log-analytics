@@ -1109,7 +1109,7 @@ fn extract_ranked<K, T, L>(
         .enumerate()
         .map(|(rank_idx, &(row_idx, _, _))| (row_idx, rank_idx))
         .collect();
-    extract.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    extract.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
     let mut vals: Vec<Option<T>> = (0..order.len()).map(|_| None).collect();
     for (row_idx, rank_idx) in extract {
         vals[rank_idx] = Some(rows.swap_remove(row_idx).1);
@@ -1333,7 +1333,7 @@ fn top_timed_deferred<K: Copy + Eq + std::hash::Hash, T>(
         .enumerate()
         .map(|(out_idx, &(_, _, row_idx))| (row_idx, out_idx))
         .collect();
-    extract.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    extract.sort_unstable_by_key(|b| std::cmp::Reverse(b.0));
     let mut vals: Vec<Option<T>> = (0..row_order.len()).map(|_| None).collect();
     for (row_idx, out_idx) in extract {
         vals[out_idx] = Some(rows.swap_remove(row_idx).1);
@@ -4811,7 +4811,7 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
                 Some(url) if !url.is_empty() => match last_url {
                     Some((prev, f, e)) if prev == url => (f, e),
                     _ => {
-                        let &(f, e) = url_flags.entry(url).or_insert_with(|| {
+                        let (f, e) = *url_flags.entry(url).or_insert_with(|| {
                             let f = if url.len() >= 3 {
                                 url_token_flags(url, &mut url_scratch)
                             } else {
