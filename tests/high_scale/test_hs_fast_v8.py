@@ -1543,3 +1543,501 @@ def test_retry_archived_publications_reuses_visible_network_dimensions_v2_with_e
     )
     with pytest.raises(ValueError, match="batch digest does not match existing manifest"):
         ClickHousePublication._validate_existing(mismatched, net_batch)
+
+
+def _make_replay_http_client(
+    *,
+    rb_inserts: list[tuple[str, bytes, int]],
+    row_inserts: list[tuple[str, list[str], list[tuple[object, ...]]]],
+) -> MagicMock:
+    from backend.core.clickhouse.constants import PROMOTED_CF_COLUMNS
+
+    client = MagicMock()
+
+    def _execute(sql: str, *_args: object, **_kwargs: object) -> list[dict[str, object]]:
+        if "system.columns" in sql:
+            return [{"name": col, "default_kind": ""} for col in PROMOTED_CF_COLUMNS]
+        if "high_scale_batch_publications" in sql:
+            return []
+        raise AssertionError(f"unexpected execute SQL: {sql}")
+
+    def _insert_rb(table: str, _cols: list[str], data: bytes, n: int, **_kw: object) -> int:
+        rb_inserts.append((table, data, n))
+        return n
+
+    def _insert_rows(tbl: str, cols: list[str], rows: list[tuple[object, ...]]) -> int:
+        row_inserts.append((tbl, list(cols), list(rows)))
+        return len(rows)
+
+    client.execute.side_effect = _execute
+    client.insert_rowbinary.side_effect = _insert_rb
+    client.insert_rows.side_effect = _insert_rows
+    return client
+
+
+def _make_archive_manifest_and_store(
+    tmp_path: Path,
+    *,
+    service_id: str,
+    manifest_id: str,
+    base: datetime,
+    source_batches: list[tuple[Any, list[dict[str, Any]]]],
+) -> tuple[Any, Any]:
+    from dataclasses import replace
+
+    from backend.high_scale.archive import ArchivePublication, InMemoryObjectStore, write_batch_archive_checkpoint
+
+    archive = ArchivePublication(InMemoryObjectStore())
+    local_manifest = write_batch_archive_checkpoint(
+        tmp_path / "ckpt",
+        service_id=service_id,
+        domain="request",
+        source_batches=source_batches,
+        archive_epoch=1,
+        schema_version="archive.v1",
+        transform_version="normalize.v1",
+        coverage_start=base,
+        coverage_end=base,
+        deletion_grace_seconds=0,
+        manifest_id=manifest_id,
+    )
+    artifact = Path(local_manifest.artifact.uri.removeprefix("file://")).read_bytes()
+    manifest = replace(
+        local_manifest,
+        artifact=replace(local_manifest.artifact, uri=f"s3://archive/{local_manifest.manifest_id}.parquet"),
+    )
+    archive.publish(manifest, artifact, skip_precheck=True)
+    return archive, manifest
+
+
+def test_retry_archived_publications_replays_native_v9_rollups_with_exact_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from backend.core.clickhouse.constants import (
+        CMCD_DIMS_TABLE,
+        CMCD_SESSION_MINUTE_TABLE,
+        CMCD_SUMMARY_TABLE,
+        REQUEST_FACTS_TABLE,
+        SESSION_GAP_BUCKETS_TABLE,
+        VALUE_SUMMARY_TABLE,
+    )
+    from backend.high_scale.archive import (
+        ArchiveSourceObject,
+        BatchManifest,
+        ClickHousePublication,
+        InMemoryBatchManifestStore,
+        PublicationStatus,
+    )
+    from backend.high_scale.archive.clickhouse_batch import ClickHouseBatchAdapter
+    from backend.high_scale.ingest_controller import HighScaleIngestController, ngwaf_enrichment
+    from backend.high_scale.ingest_controller.batch_coordinator import _build_ingest_publication_id
+    from backend.high_scale.ingest_controller.fos_lister import SourceObjectDescriptor
+    from backend.high_scale.ingest_controller.service import AggregateBatchAdapter
+    from backend.high_scale.query import decode_source_object
+
+    if not native_available() or native_abi_version() < 9:
+        pytest.skip("libhs_fast ABI v9 not built")
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "false")
+    monkeypatch.setenv("HIGH_SCALE_VALUE_ROLLUP_WRITE", "1")
+    monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_WRITE", "1")
+    monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_WRITE", "1")
+    monkeypatch.setenv("CLICKHOUSE_INSERT_FORMAT", "auto")
+
+    service_id = "svc-v9-native-retry"
+    base = datetime(2026, 12, 26, 12, 0, 0, tzinfo=UTC)
+    wires_a = [
+        {
+            "timestamp": base.isoformat(),
+            "ts_ms": int(base.timestamp() * 1000),
+            "url": "/video/seg1.ts",
+            "country": "US",
+            "region": "CA",
+            "city": "San Jose",
+            "pop": "SJC",
+            "asn": 13335,
+            "c_speed": "B",
+            "status": 200,
+            "cache": "HIT",
+            "resp_bytes": 1000,
+            "elapsed": 12000.0,
+            "ttfb": 0.02,
+            "tcp_rtt": 25000.0,
+            "sid": "sess-1",
+            "waf_req_id": "w-marked-bot",
+            "cmcd": {"sid": "cmcd-s1", "cid": "cid-1", "br": "1200", "ot": "v", "bl": "5000", "mtp": "3000"},
+            "cmcd_version": 1,
+        },
+        {
+            "timestamp": (base + timedelta(seconds=10)).isoformat(),
+            "ts_ms": int((base + timedelta(seconds=10)).timestamp() * 1000),
+            "url": "/api/human",
+            "country": "US",
+            "region": "NY",
+            "pop": "JFK",
+            "asn": 13335,
+            "status": 200,
+            "cache": "MISS",
+            "resp_bytes": 500,
+            "elapsed": 18000.0,
+            "ttfb": 0.04,
+            "sid": "sess-1",
+            "waf_req_id": "w-marked-empty",
+        },
+    ]
+    wires_b = [
+        {
+            "timestamp": (base + timedelta(seconds=20)).isoformat(),
+            "ts_ms": int((base + timedelta(seconds=20)).timestamp() * 1000),
+            "url": "/api/unmarked",
+            "country": "GB",
+            "pop": "LHR",
+            "asn": 15169,
+            "status": 503,
+            "cache": "MISS",
+            "resp_bytes": 250,
+            "elapsed": 80000.0,
+            "ttfb": 0.08,
+            "sid": "sess-2",
+            "waf_req_id": "w-unmarked",
+        },
+    ]
+    payload_a = ("\n".join(json.dumps(w) for w in wires_a) + "\nnot-valid-json\n").encode("utf-8")
+    payload_b = ("\n".join(json.dumps(w) for w in wires_b) + "\n").encode("utf-8")
+    desc_a = SourceObjectDescriptor("raw/request/v9-a.log", "sha256:v9a", len(payload_a), "v1")
+    desc_b = SourceObjectDescriptor("raw/request/v9-b.log", "sha256:v9b", len(payload_b), "v2")
+    src_a = ArchiveSourceObject(service_id, "request", desc_a.object_key, desc_a.checksum, desc_a.size_bytes, "v1")
+    src_b = ArchiveSourceObject(service_id, "request", desc_b.object_key, desc_b.checksum, desc_b.size_bytes, "v2")
+
+    manifest_id = _build_ingest_publication_id(
+        service_id, "request", [(desc_a, payload_a), (desc_b, payload_b)], "archive.v1", "normalize.v1"
+    )
+    req_batch_id = build_batch_id_from_manifest_id(manifest_id)
+    req_batch_uuid = publication_batch_uuid(service_id, "request", "1", req_batch_id)
+    v9_domains = (
+        "request_aggregate",
+        "origin_summary",
+        "origin_dimensions",
+        "performance_dimensions",
+        "performance_summary",
+        "performance_scatter",
+        "security_dimensions",
+        "network_dimensions",
+        "value_summary",
+        "cmcd_summary",
+        "cmcd_dims",
+        "cmcd_session_minute",
+        "session_gap_buckets",
+        "cmcd",
+    )
+    derived_uuids = {
+        dom: publication_batch_uuid(service_id, dom, "1", build_batch_id_from_manifest_id(f"{manifest_id}:{dom}"))
+        for dom in v9_domains
+    }
+    expected_bots: dict[str, tuple[Any, Any, Any]] = {
+        "w-marked-bot": ("MarkedBot", "search", "MarkedWK"),
+        "w-unmarked": ("LookupBot", "monitor", "LookupWK"),
+    }
+
+    prepared = prepare_request_batch(
+        [(desc_a.object_key, "v1", payload_a), (desc_b.object_key, "v2", payload_b)],
+        service_id=service_id,
+        transform_version="normalize.v1",
+    )
+    assert prepared is not None
+    with prepared:
+        live_finalized = finalize_request_batch(
+            prepared,
+            [0, 1],
+            req_batch_uuid,
+            ngwaf_bots=expected_bots,
+            emit_projections=True,
+            derived_batch_uuids=derived_uuids,
+            omit_projections_json=True,
+            emit_value_rollup=True,
+            emit_cmcd_rollup=True,
+            emit_session_rollup=True,
+        )
+    assert live_finalized is not None
+    for dom in ("value_summary", "cmcd_summary", "cmcd_dims", "cmcd_session_minute", "session_gap_buckets"):
+        assert live_finalized.derived_rb[dom].row_count > 0
+
+    def _to_rows(src: ArchiveSourceObject, payload: bytes, markers: dict[int, str]) -> list[dict[str, Any]]:
+        decoded = decode_source_object(src, payload, transform_version="normalize.v1", domain="request")
+        rows: list[dict[str, Any]] = []
+        for event in decoded.events:
+            row = dict(event, _record_kind="event")
+            ordinal = int(event["line_ordinal"])
+            if ordinal in markers:
+                row["_ngwaf_enrichment"] = markers[ordinal]
+            rows.append(row)
+        rows.extend(
+            {
+                "_record_kind": "dead_letter",
+                "source_object_key": item.source_object_key,
+                "line_ordinal": item.line_ordinal,
+                "raw_line_base64": item.raw_line_base64,
+                "reason": item.reason,
+            }
+            for item in decoded.dead_letters
+        )
+        return rows
+
+    archive, manifest = _make_archive_manifest_and_store(
+        tmp_path,
+        service_id=service_id,
+        manifest_id=manifest_id,
+        base=base,
+        source_batches=[
+            (
+                src_a,
+                _to_rows(
+                    src_a,
+                    payload_a,
+                    {
+                        0: json.dumps(["MarkedBot", "search", "MarkedWK"], separators=(",", ":")),
+                        1: "[]",
+                    },
+                ),
+            ),
+            (src_b, _to_rows(src_b, payload_b, {})),
+        ],
+    )
+
+    manifests = InMemoryBatchManifestStore()
+    manifests.put(
+        BatchManifest(
+            req_batch_id,
+            service_id,
+            "request",
+            "1",
+            live_finalized.digest,
+            live_finalized.row_count,
+            PublicationStatus.VISIBLE,
+            live_finalized.row_count,
+        )
+    )
+    for dom in ("network_dimensions", "value_summary"):
+        pre_dom = live_finalized.derived_rb[dom]
+        dom_bid = build_batch_id_from_manifest_id(f"{manifest_id}:{dom}")
+        manifests.put(
+            BatchManifest(
+                dom_bid,
+                service_id,
+                dom,
+                "1",
+                pre_dom.digest,
+                pre_dom.row_count,
+                PublicationStatus.VISIBLE,
+                pre_dom.row_count,
+            )
+        )
+    for dom in ("cmcd_summary", "cmcd_dims", "cmcd_session_minute", "session_gap_buckets"):
+        pre_dom = live_finalized.derived_rb[dom]
+        dom_bid = build_batch_id_from_manifest_id(f"{manifest_id}:{dom}")
+        manifests.put(
+            BatchManifest(
+                dom_bid,
+                service_id,
+                dom,
+                "1",
+                pre_dom.digest,
+                pre_dom.row_count,
+                PublicationStatus.PENDING,
+                0,
+            )
+        )
+
+    rb_inserts: list[tuple[str, bytes, int]] = []
+    row_inserts: list[tuple[str, list[str], list[tuple[object, ...]]]] = []
+    http_client = _make_replay_http_client(rb_inserts=rb_inserts, row_inserts=row_inserts)
+    acked: list[tuple[str, ...]] = []
+    released: list[str] = []
+
+    class _FakeControl:
+        def owner(self, _sid: str) -> Any:
+            return SimpleNamespace(current_owner="high_scale", owner_epoch=1)
+
+        def claim_archived_publication_retries(self, *_a: Any, **_kw: Any) -> tuple[Any, ...]:
+            return (
+                SimpleNamespace(
+                    manifest_id=manifest_id,
+                    object_keys=(desc_a.object_key, desc_b.object_key),
+                    publication_epoch=1,
+                    claim_tokens=(
+                        SimpleNamespace(object_key=desc_a.object_key, lease_generation=1),
+                        SimpleNamespace(object_key=desc_b.object_key, lease_generation=1),
+                    ),
+                ),
+            )
+
+        def archive_manifest(self, _mid: str) -> Any:
+            return SimpleNamespace(manifest=manifest)
+
+        def acknowledge_sources_batch(self, _sid: str, keys: Any, **_kw: Any) -> None:
+            acked.append(tuple(keys))
+
+        def release_archived_publication_retry(self, *_a: Any, **kw: Any) -> None:
+            released.append(str(kw.get("error")))
+
+    controller = HighScaleIngestController(
+        control_plane=_FakeControl(),  # type: ignore[arg-type]
+        archive=archive,
+        serving=ClickHousePublication(manifests, ClickHouseBatchAdapter(http_client)),
+        aggregates=ClickHousePublication(manifests, AggregateBatchAdapter(http_client)),
+        worker_id="w-v9-retry",
+        defer_archive_flush=True,
+    )
+
+    lookup_calls: list[list[str]] = []
+
+    def _fake_lookup(ids: Any) -> dict[str, tuple[Any, Any, Any]]:
+        got = list(ids)
+        lookup_calls.append(got)
+        return {
+            "w-marked-empty": ("WrongBot", "bad", "WrongWK"),
+            "w-unmarked": ("LookupBot", "monitor", "LookupWK"),
+        }
+
+    with patch.object(ngwaf_enrichment, "_lookup_high_scale_ngwaf_bots_by_ids", side_effect=_fake_lookup):
+        retry_res = controller.retry_archived_publications(service_id, limit=4, min_idle_seconds=0)
+
+    assert (retry_res.acknowledged, retry_res.failed, retry_res.released_to_raw) == (1, 0, 0)
+    assert released == []
+    assert acked == [(desc_a.object_key, desc_b.object_key)]
+    assert lookup_calls == [["w-unmarked"]]
+
+    inserted_tables = {table for table, _, _ in rb_inserts}
+    assert REQUEST_FACTS_TABLE not in inserted_tables
+    assert "network_minute_dimensions" not in inserted_tables
+    assert VALUE_SUMMARY_TABLE not in inserted_tables
+    assert {
+        CMCD_SUMMARY_TABLE,
+        CMCD_DIMS_TABLE,
+        CMCD_SESSION_MINUTE_TABLE,
+        SESSION_GAP_BUCKETS_TABLE,
+    } <= inserted_tables
+
+    for dom, pre_dom in live_finalized.derived_rb.items():
+        if pre_dom.row_count <= 0:
+            continue
+        dom_bid = build_batch_id_from_manifest_id(f"{manifest_id}:{dom}")
+        stored = manifests.get(dom_bid)
+        assert stored is not None
+        assert stored.status is PublicationStatus.VISIBLE
+        assert stored.digest == pre_dom.digest
+
+
+def test_retry_archived_publications_conflicting_ngwaf_markers_falls_back_to_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from backend.high_scale.archive import (
+        ArchiveSourceObject,
+        ClickHousePublication,
+        InMemoryBatchManifestStore,
+        PublicationStatus,
+    )
+    from backend.high_scale.archive.clickhouse_batch import ClickHouseBatchAdapter
+    from backend.high_scale.ingest_controller import HighScaleIngestController
+    from backend.high_scale.ingest_controller import batch_coordinator as bc_mod
+    from backend.high_scale.ingest_controller.batch_coordinator import _build_ingest_publication_id
+    from backend.high_scale.ingest_controller.fos_lister import SourceObjectDescriptor
+    from backend.high_scale.ingest_controller.service import AggregateBatchAdapter
+    from backend.high_scale.query import decode_source_object
+
+    if not native_available() or native_abi_version() < 8:
+        pytest.skip("libhs_fast ABI v8 not built")
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "false")
+    monkeypatch.setenv("CLICKHOUSE_INSERT_FORMAT", "auto")
+
+    service_id = "svc-ngwaf-conflict"
+    base = datetime(2026, 12, 26, 13, 0, 0, tzinfo=UTC)
+    wires = [
+        {"timestamp": base.isoformat(), "url": "/a", "status": 200, "waf_req_id": "w-conflict"},
+        {
+            "timestamp": (base + timedelta(seconds=1)).isoformat(),
+            "url": "/b",
+            "status": 200,
+            "waf_req_id": "w-conflict",
+        },
+    ]
+    payload = ("\n".join(json.dumps(w) for w in wires) + "\n").encode("utf-8")
+    desc = SourceObjectDescriptor("raw/request/conflict.log", "sha256:conflict", len(payload), "v1")
+    src = ArchiveSourceObject(service_id, "request", desc.object_key, desc.checksum, desc.size_bytes, "v1")
+    decoded = decode_source_object(src, payload, transform_version="normalize.v1", domain="request")
+    archive_rows = [
+        dict(decoded.events[0], _record_kind="event", _ngwaf_enrichment='["BotA","cat-a","wk-a"]'),
+        dict(decoded.events[1], _record_kind="event", _ngwaf_enrichment='["BotB","cat-b","wk-b"]'),
+    ]
+    manifest_id = _build_ingest_publication_id(service_id, "request", [(desc, payload)], "archive.v1", "normalize.v1")
+    archive, manifest = _make_archive_manifest_and_store(
+        tmp_path,
+        service_id=service_id,
+        manifest_id=manifest_id,
+        base=base,
+        source_batches=[(src, archive_rows)],
+    )
+
+    manifests = InMemoryBatchManifestStore()
+    rb_inserts: list[tuple[str, bytes, int]] = []
+    row_inserts: list[tuple[str, list[str], list[tuple[object, ...]]]] = []
+    http_client = _make_replay_http_client(rb_inserts=rb_inserts, row_inserts=row_inserts)
+    acked: list[tuple[str, ...]] = []
+
+    class _FakeControl:
+        def owner(self, _sid: str) -> Any:
+            return SimpleNamespace(current_owner="high_scale", owner_epoch=1)
+
+        def claim_archived_publication_retries(self, *_a: Any, **_kw: Any) -> tuple[Any, ...]:
+            return (
+                SimpleNamespace(
+                    manifest_id=manifest_id,
+                    object_keys=(desc.object_key,),
+                    publication_epoch=1,
+                    claim_tokens=(SimpleNamespace(object_key=desc.object_key, lease_generation=1),),
+                ),
+            )
+
+        def archive_manifest(self, _mid: str) -> Any:
+            return SimpleNamespace(manifest=manifest)
+
+        def acknowledge_sources_batch(self, _sid: str, keys: Any, **_kw: Any) -> None:
+            acked.append(tuple(keys))
+
+        def release_archived_publication_retry(self, *_a: Any, **_kw: Any) -> None:
+            raise AssertionError("retry should succeed via Python fallback")
+
+    controller = HighScaleIngestController(
+        control_plane=_FakeControl(),  # type: ignore[arg-type]
+        archive=archive,
+        serving=ClickHousePublication(manifests, ClickHouseBatchAdapter(http_client)),
+        aggregates=ClickHousePublication(manifests, AggregateBatchAdapter(http_client)),
+        worker_id="w-conflict",
+        defer_archive_flush=True,
+    )
+
+    with patch.object(bc_mod, "finalize_request_batch", wraps=bc_mod.finalize_request_batch) as spy_finalize:
+        retry_res = controller.retry_archived_publications(service_id, limit=4, min_idle_seconds=0)
+
+    assert (retry_res.acknowledged, retry_res.failed, retry_res.released_to_raw) == (1, 0, 0)
+    assert acked == [(desc.object_key,)]
+    assert spy_finalize.call_count == 0
+    assert {table for table, _, _ in rb_inserts} <= {"request_facts"}
+    sec_rows = [row for tbl, cols, rows in row_inserts if tbl == "security_minute_dimensions" for row in rows if cols]
+    assert sec_rows
+    bot_values = {
+        str(row[cols.index("value")])
+        for tbl, cols, rows in row_inserts
+        if tbl == "security_minute_dimensions"
+        for row in rows
+        if row[cols.index("dimension")] == "ngwaf_bot"
+    }
+    assert {"BotA", "BotB"} <= bot_values
+    assert manifests.get(build_batch_id_from_manifest_id(manifest_id)).status is PublicationStatus.VISIBLE  # type: ignore[union-attr]
