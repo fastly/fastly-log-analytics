@@ -533,11 +533,24 @@ export function buildSecurityWellKnownBotPairsSql(
 export function buildSecurityBotEfficiencySql(
   req: SecurityAggregatesRequest,
   availableColumns: ReadonlySet<string>,
+  topUaLimit = 0,
 ): { sql: string; params: unknown[] } {
   const { whereSql, params } = buildBaseWhere(req, availableColumns);
   const ipCol = securityIpExpr(availableColumns);
   const bytes = availableColumns.has("resp_bytes") ? "TRY_CAST(resp_bytes AS BIGINT)" : "0";
   const referer = availableColumns.has("referer") ? "COALESCE(CAST(referer AS VARCHAR), '')" : "''";
+  const topUaCte = topUaLimit > 0
+    ? `,
+    top_ua AS (
+      SELECT 'top_ua' AS kind, key, cnt, 0::BIGINT AS resp_bytes, 0::BIGINT AS site_cnt, 0::BIGINT AS site_resp_bytes
+      FROM ua_all WHERE key != ''
+      ORDER BY cnt DESC, key ASC
+      LIMIT ${topUaLimit}
+    )`
+    : "";
+  const topUaUnion = topUaLimit > 0
+    ? "\n      UNION ALL SELECT kind, key, cnt, resp_bytes, site_cnt, site_resp_bytes FROM top_ua"
+    : "";
   const sql = `
     WITH scoped AS NOT MATERIALIZED (
       SELECT
@@ -561,7 +574,7 @@ export function buildSecurityBotEfficiencySql(
       FROM ua_all WHERE key != ''
       ORDER BY resp_bytes DESC, cnt DESC, key ASC
       LIMIT ${BOT_EFFICIENCY_UA_LIMIT}
-    ),
+    )${topUaCte},
     ref_extracted AS (
       SELECT ip,
              COALESCE(
@@ -581,7 +594,7 @@ export function buildSecurityBotEfficiencySql(
       FROM ref_extracted WHERE ref_stem != '' GROUP BY ref_stem
     )
     SELECT * FROM (
-      SELECT kind, key, cnt, resp_bytes, site_cnt, site_resp_bytes FROM ua_agg
+      SELECT kind, key, cnt, resp_bytes, site_cnt, site_resp_bytes FROM ua_agg${topUaUnion}
       UNION ALL SELECT kind, key, cnt, resp_bytes, site_cnt, site_resp_bytes FROM ref_agg
     )
     ORDER BY kind DESC, resp_bytes DESC, cnt DESC, key ASC
@@ -596,14 +609,21 @@ function createBotEfficiencyAccumulator() {
   let siteCount = 0;
   let siteBytes = 0;
   return {
-    async addChunk(client: SecurityEngineClient, req: SecurityAggregatesRequest, columns: ReadonlySet<string>) {
-      const { sql, params } = buildSecurityBotEfficiencySql(req, columns);
+    async addChunk(
+      client: SecurityEngineClient,
+      req: SecurityAggregatesRequest,
+      columns: ReadonlySet<string>,
+      topUaOpts?: { topUaLimit: number; onTopUa: (ua: string, count: number) => void },
+    ) {
+      const { sql, params } = buildSecurityBotEfficiencySql(req, columns, topUaOpts?.topUaLimit ?? 0);
       let countedSite = false;
       await forEachSecurityRow(client, sql, params, (row) => {
         const key = String(row.key ?? "");
         const count = Math.trunc(toNum(row.cnt));
         if (row.kind === "ref") {
           referrals.set(key, (referrals.get(key) ?? 0) + count);
+        } else if (row.kind === "top_ua") {
+          topUaOpts?.onTopUa(key, count);
         } else if (row.kind === "ua") {
           if (!countedSite) {
             siteCount += Math.trunc(toNum(row.site_cnt));
@@ -1129,22 +1149,33 @@ const COALESCE_DIST_SECTIONS = [
   "proxy_dist",
 ] as const;
 
-/**
- * Coalesces 2+ distribution scans in Cloud mode into one `GROUPING SETS` query
- * over `WHERE (${whereSql})` while preserving single-section output parity.
- */
-async function runCoalescedSecurityDists(
+const COALESCE_CHUNKED_DIST_SECTIONS = [
+  ...COALESCE_DIST_SECTIONS,
+  "top_ips_header",
+] as const;
+
+function buildCoalescedSecurityDistsSql(
   req: SecurityAggregatesRequest,
-  client: SecurityEngineClient,
   availableColumns: ReadonlySet<string>,
   sections: ReadonlySet<SecuritySectionName>,
-  response: SecurityAggregatesResponse,
-): Promise<void> {
+  opts: { chunked?: boolean; wantTopIps?: boolean } = {},
+): {
+  sql: string;
+  params: unknown[];
+  wantFp: boolean;
+  wantReq: boolean;
+  wantConn: boolean;
+  wantIpv6: boolean;
+  wantProxy: boolean;
+  wantTopIps: boolean;
+  groupFlagKeys: string[];
+} {
   const wantFp = sections.has("fingerprint_coverage");
   const wantReq = sections.has("req_size_dist");
   const wantConn = sections.has("conn_reuse_dist");
   const wantIpv6 = sections.has("ipv6_adoption");
   const wantProxy = sections.has("proxy_dist");
+  const wantTopIps = Boolean(opts.wantTopIps && sections.has("top_ips_header"));
 
   const { whereSql, params } = buildBaseWhere(req, availableColumns);
   const baseCols: string[] = [];
@@ -1159,17 +1190,21 @@ async function runCoalescedSecurityDists(
     baseCols.push(`${fpCond} AS has_tls_fp`);
     selectCols.push("COUNT(*) FILTER (WHERE has_tls_fp) AS fp_populated");
     groupingSets.push("()");
-    response.fingerprint_coverage = { tls_ciphers_sha: 0.0 };
+  }
+  if (wantReq || wantTopIps) {
+    if (availableColumns.has("req_header_bytes")) {
+      baseCols.push("TRY_CAST(req_header_bytes AS BIGINT) AS h_val");
+      if (wantReq) {
+        baseCols.push(
+          `CASE WHEN TRY_CAST(req_header_bytes AS BIGINT) IS NOT NULL THEN ${buildReqHeaderBucketCaseSql("TRY_CAST(req_header_bytes AS BIGINT)")} ELSE NULL END AS req_bucket`,
+        );
+      }
+    } else {
+      baseCols.push("CAST(NULL AS BIGINT) AS h_val");
+      if (wantReq) baseCols.push("CAST(NULL AS VARCHAR) AS req_bucket");
+    }
   }
   if (wantReq) {
-    if (availableColumns.has("req_header_bytes")) {
-      baseCols.push(
-        "TRY_CAST(req_header_bytes AS BIGINT) AS h_val",
-        `CASE WHEN TRY_CAST(req_header_bytes AS BIGINT) IS NOT NULL THEN ${buildReqHeaderBucketCaseSql("TRY_CAST(req_header_bytes AS BIGINT)")} ELSE NULL END AS req_bucket`,
-      );
-    } else {
-      baseCols.push("CAST(NULL AS BIGINT) AS h_val", "CAST(NULL AS VARCHAR) AS req_bucket");
-    }
     selectCols.push("req_bucket", "MIN(h_val) AS req_min_val", "GROUPING(req_bucket) AS g_req");
     groupingSets.push("(req_bucket)");
     groupFlagKeys.push("g_req");
@@ -1194,7 +1229,9 @@ async function runCoalescedSecurityDists(
     );
     selectCols.push(
       "ipv6_ts",
-      "AVG(is_ipv6_flag) * 100.0 AS ipv6_pct",
+      ...(opts.chunked
+        ? ["COUNT(is_ipv6_flag) AS ipv6_total", "COUNT(*) FILTER (WHERE is_ipv6_flag = 1) AS ipv6_cnt"]
+        : ["AVG(is_ipv6_flag) * 100.0 AS ipv6_pct"]),
       "GROUPING(ipv6_ts) AS g_ipv6",
     );
     groupingSets.push("(ipv6_ts)");
@@ -1215,8 +1252,38 @@ async function runCoalescedSecurityDists(
     groupingSets.push("(proxy_raw)");
     groupFlagKeys.push("g_proxy");
   }
+  if (wantTopIps) {
+    const hasIp = availableColumns.has("ip") || availableColumns.has("client_ip");
+    if (availableColumns.has("req_header_bytes") && hasIp) {
+      const ipCol = securityIpExpr(availableColumns);
+      baseCols.push(
+        `CASE WHEN ${ipCol} IS NOT NULL AND CAST(${ipCol} AS VARCHAR) != '' AND TRY_CAST(req_header_bytes AS BIGINT) IS NOT NULL THEN CAST(${ipCol} AS VARCHAR) ELSE NULL END AS ip_header_ip`,
+      );
+    } else {
+      baseCols.push("CAST(NULL AS VARCHAR) AS ip_header_ip");
+    }
+    selectCols.push("ip_header_ip", "MAX(h_val) AS ip_max_header", "GROUPING(ip_header_ip) AS g_top_ip");
+    groupingSets.push("(ip_header_ip)");
+    groupFlagKeys.push("g_top_ip");
+  }
 
-  const sql = `
+  const sql = wantTopIps
+    ? `
+    WITH base AS (
+      SELECT ${baseCols.join(", ")}
+      FROM logs
+      WHERE (${whereSql})
+    ),
+    grouped AS (
+      SELECT ${selectCols.join(", ")}
+      FROM base
+      GROUP BY GROUPING SETS (${groupingSets.join(", ")})
+    )
+    SELECT * FROM grouped
+    WHERE g_top_ip = 1 OR (ip_header_ip IS NOT NULL AND ip_max_header IS NOT NULL)
+    QUALIFY g_top_ip = 1 OR ROW_NUMBER() OVER (PARTITION BY g_top_ip ORDER BY ip_max_header DESC, ip_header_ip ASC) <= 10
+  `.trim()
+    : `
     WITH base AS (
       SELECT ${baseCols.join(", ")}
       FROM logs
@@ -1226,6 +1293,26 @@ async function runCoalescedSecurityDists(
     FROM base
     GROUP BY GROUPING SETS (${groupingSets.join(", ")})
   `.trim();
+
+  return { sql, params, wantFp, wantReq, wantConn, wantIpv6, wantProxy, wantTopIps, groupFlagKeys };
+}
+
+/**
+ * Coalesces 2+ distribution scans in Cloud mode into one `GROUPING SETS` query
+ * over `WHERE (${whereSql})` while preserving single-section output parity.
+ */
+async function runCoalescedSecurityDists(
+  req: SecurityAggregatesRequest,
+  client: SecurityEngineClient,
+  availableColumns: ReadonlySet<string>,
+  sections: ReadonlySet<SecuritySectionName>,
+  response: SecurityAggregatesResponse,
+): Promise<void> {
+  const { sql, params, wantFp, wantReq, wantConn, wantIpv6, wantProxy, groupFlagKeys } =
+    buildCoalescedSecurityDistsSql(req, availableColumns, sections);
+  if (wantFp) {
+    response.fingerprint_coverage = { tls_ciphers_sha: 0.0 };
+  }
 
   const rows = await client.query(sql, params, req.signal);
   const reqRows: Array<{ bucket: string; count: number; minVal: number }> = [];
@@ -1880,136 +1967,342 @@ export async function executeSecurityAggregatesChunked(
     if (hasUa) anyHasUa = true;
     if (hasIp) anyHasIp = true;
 
-    for (const spec of Object.values(SECURITY_DIMENSION_BREAKDOWNS)) {
-      const acc = chunkedBreakdowns.get(spec.section);
-      if (!acc) continue;
-      if (spec.requireAvailableColumn && !availableColumns.has(spec.field)) continue;
-      const sql = buildChunkedBreakdownSql(spec, whereSql, ipCol);
-      await forEachSecurityRow(client, sql, params, (row) => accumulateChunkedBreakdownRow(spec, acc, row), req.signal);
-    }
+    const tasks: Promise<void>[] = [];
 
-    if (sections.has("fingerprint_coverage")) {
-      const { sql, params: p } = buildSecurityFingerprintCoverageSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p, req.signal);
-      fpTotalRows += toNum(rows[0]?.total_rows, 0);
-      fpPopulated += toNum(rows[0]?.populated, 0);
-    }
-
-    if (sections.has("req_size_dist")) {
-      const { sql, params: p } = buildSecurityReqSizeDistSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p, req.signal);
-      for (const r of rows) {
-        const b = String(r.bucket ?? "");
-        const cur = reqDist.get(b);
-        const cnt = Math.trunc(toNum(r.count));
-        const mv = toNum(r.min_val, 0);
-        if (!cur) reqDist.set(b, { count: cnt, minVal: mv });
-        else { cur.count += cnt; cur.minVal = Math.min(cur.minVal, mv); }
-      }
-    }
-
-    if (sections.has("top_ips_header")) {
-      const { sql, params: p } = buildSecurityTopIpsHeaderSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p, req.signal);
-      for (const r of rows) {
-        const ip = String(r.ip ?? "");
-        const maxH = Math.trunc(toNum(r.max_header));
-        topIpsHeader.set(ip, Math.max(topIpsHeader.get(ip) ?? -Infinity, maxH));
-      }
-    }
-
-    if (sections.has("conn_reuse_dist")) {
-      const { sql, params: p } = buildSecurityConnReuseDistSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p, req.signal);
-      for (const r of rows) {
-        const b = String(r.bucket ?? "");
-        const cur = connDist.get(b);
-        const cnt = Math.trunc(toNum(r.count));
-        const mv = toNum(r.min_val, 0);
-        if (!cur) connDist.set(b, { count: cnt, minVal: mv });
-        else { cur.count += cnt; cur.minVal = Math.min(cur.minVal, mv); }
-      }
-    }
-
-    if (sections.has("ipv6_adoption")) {
-      const rows = await client.query(
-        `SELECT date_trunc('hour', EPOCH_MS(CAST(ts_ms AS BIGINT))) AS bucket_ts,
-          COUNT(is_ipv6_flag) AS total, COUNT(*) FILTER (WHERE is_ipv6_flag = 1) AS ipv6_cnt
-         FROM (SELECT ts_ms, ${observedFlagSql("is_ipv6", availableColumns)} AS is_ipv6_flag FROM logs WHERE (${whereSql}))
-         GROUP BY 1`,
-        params,
-        req.signal,
+    const activeBreakdowns = Object.values(SECURITY_DIMENSION_BREAKDOWNS).filter((spec) => {
+      if (!chunkedBreakdowns.has(spec.section)) return false;
+      return !(spec.requireAvailableColumn && !availableColumns.has(spec.field));
+    });
+    if (customSecurityClient === null && activeBreakdowns.length >= 2) {
+      tasks.push(
+        (async () => {
+          const needsIp = activeBreakdowns.some((spec) => spec.includeUniqIp);
+          const specs = activeBreakdowns.map((spec) => ({
+            spec,
+            dim: `__dim_${spec.section}`,
+            nonEmpty: `(${spec.field} IS NOT NULL AND CAST(${spec.field} AS VARCHAR) != '')`,
+          }));
+          const bySection = new Map<string, (typeof specs)[number]>(specs.map((entry) => [entry.spec.section, entry]));
+          const baseCols = [
+            ...(needsIp ? [`CAST(${ipCol} AS VARCHAR) AS __sec_ip`] : []),
+            ...specs.map((entry) => `NULLIF(CAST(${entry.spec.field} AS VARCHAR), '') AS ${entry.dim}`),
+          ];
+          const groupingCase = specs.map((entry) => `WHEN GROUPING(${entry.dim}) = 0 THEN '${entry.spec.section}'`);
+          const groupingSets = specs.map((entry) =>
+            entry.spec.includeUniqIp ? `(${entry.dim}, __sec_ip)` : `(${entry.dim})`,
+          );
+          const having = specs.map((entry) => `(GROUPING(${entry.dim}) = 0 AND ${entry.dim} IS NOT NULL)`).join(" OR ");
+          const sql = `
+            SELECT
+              CASE ${groupingCase.join(" ")} END AS grouping_key,
+              ${specs.map((entry) => entry.dim).join(", ")}${needsIp ? ", __sec_ip" : ""},
+              COUNT(*) AS cnt
+            FROM (
+              SELECT ${baseCols.join(", ")}
+              FROM logs
+              WHERE (${whereSql})
+                AND (${specs.map((entry) => entry.nonEmpty).join(" OR ")})
+            ) AS __sec_base
+            GROUP BY GROUPING SETS (${groupingSets.join(", ")})
+            HAVING ${having}
+          `.trim();
+          await forEachSecurityRow(
+            client,
+            sql,
+            params,
+            (row) => {
+              const entry = bySection.get(String(row.grouping_key ?? ""));
+              if (!entry) return;
+              const acc = chunkedBreakdowns.get(entry.spec.section)!;
+              accumulateChunkedBreakdownRow(entry.spec, acc, {
+                [entry.spec.keyField]: row[entry.dim],
+                ...(entry.spec.includeUniqIp ? { ip: row.__sec_ip } : {}),
+                cnt: row.cnt,
+              });
+            },
+            req.signal,
+          );
+        })(),
       );
-      for (const r of rows) {
-        const t = toIsoTimestamp(r.bucket_ts);
-        const cur = ipv6Buckets.get(t) ?? { total: 0, ipv6: 0 };
-        cur.total += Math.trunc(toNum(r.total));
-        cur.ipv6 += Math.trunc(toNum(r.ipv6_cnt));
-        ipv6Buckets.set(t, cur);
+    } else {
+      for (const spec of activeBreakdowns) {
+        const acc = chunkedBreakdowns.get(spec.section)!;
+        tasks.push(
+          (async () => {
+            const sql = buildChunkedBreakdownSql(spec, whereSql, ipCol);
+            await forEachSecurityRow(
+              client,
+              sql,
+              params,
+              (row) => accumulateChunkedBreakdownRow(spec, acc, row),
+              req.signal,
+            );
+          })(),
+        );
       }
     }
 
-    if (sections.has("proxy_dist")) {
-      const { sql, params: p } = buildSecurityProxyDistSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p, req.signal);
-      for (const r of rows) {
-        const decoded = decodeProxyType(String(r.type ?? r.proxy_type ?? ""));
-        proxyDist.set(decoded, (proxyDist.get(decoded) ?? 0) + Math.trunc(toNum(r.count)));
+    const coalesceDists =
+      customSecurityClient === null &&
+      COALESCE_CHUNKED_DIST_SECTIONS.filter((s) => sections.has(s)).length >= 2;
+    if (coalesceDists) {
+      tasks.push(
+        (async () => {
+          const { sql, params: p, wantFp, wantReq, wantConn, wantIpv6, wantProxy, wantTopIps, groupFlagKeys } =
+            buildCoalescedSecurityDistsSql(chunkReq, availableColumns, sections, {
+              chunked: true,
+              wantTopIps: true,
+            });
+          const rows = await client.query(sql, p, req.signal);
+          for (const r of rows) {
+            if (wantReq && toNum(r.g_req) === 0) {
+              if (r.req_bucket != null) {
+                const b = String(r.req_bucket);
+                const cur = reqDist.get(b);
+                const cnt = Math.trunc(toNum(r.row_count));
+                const mv = toNum(r.req_min_val, 0);
+                if (!cur) reqDist.set(b, { count: cnt, minVal: mv });
+                else { cur.count += cnt; cur.minVal = Math.min(cur.minVal, mv); }
+              }
+              continue;
+            }
+            if (wantConn && toNum(r.g_conn) === 0) {
+              if (r.conn_bucket != null) {
+                const b = String(r.conn_bucket);
+                const cur = connDist.get(b);
+                const cnt = Math.trunc(toNum(r.row_count));
+                const mv = toNum(r.conn_min_val, 0);
+                if (!cur) connDist.set(b, { count: cnt, minVal: mv });
+                else { cur.count += cnt; cur.minVal = Math.min(cur.minVal, mv); }
+              }
+              continue;
+            }
+            if (wantIpv6 && toNum(r.g_ipv6) === 0) {
+              if (r.ipv6_ts != null) {
+                const t = toIsoTimestamp(r.ipv6_ts);
+                const cur = ipv6Buckets.get(t) ?? { total: 0, ipv6: 0 };
+                cur.total += Math.trunc(toNum(r.ipv6_total));
+                cur.ipv6 += Math.trunc(toNum(r.ipv6_cnt));
+                ipv6Buckets.set(t, cur);
+              }
+              continue;
+            }
+            if (wantProxy && toNum(r.g_proxy) === 0) {
+              if (r.proxy_raw != null) {
+                const decoded = decodeProxyType(String(r.proxy_raw));
+                proxyDist.set(decoded, (proxyDist.get(decoded) ?? 0) + Math.trunc(toNum(r.row_count)));
+              }
+              continue;
+            }
+            if (wantTopIps && toNum(r.g_top_ip) === 0) {
+              if (r.ip_header_ip != null && r.ip_max_header != null) {
+                const ip = String(r.ip_header_ip);
+                const maxH = Math.trunc(toNum(r.ip_max_header));
+                topIpsHeader.set(ip, Math.max(topIpsHeader.get(ip) ?? -Infinity, maxH));
+              }
+              continue;
+            }
+            if (wantFp && groupFlagKeys.every((k) => toNum(r[k]) === 1)) {
+              fpTotalRows += toNum(r.row_count, 0);
+              fpPopulated += toNum(r.fp_populated, 0);
+            }
+          }
+        })(),
+      );
+    } else {
+      if (sections.has("fingerprint_coverage")) {
+        tasks.push(
+          (async () => {
+            const { sql, params: p } = buildSecurityFingerprintCoverageSql(chunkReq, availableColumns);
+            const rows = await client.query(sql, p, req.signal);
+            fpTotalRows += toNum(rows[0]?.total_rows, 0);
+            fpPopulated += toNum(rows[0]?.populated, 0);
+          })(),
+        );
+      }
+
+      if (sections.has("req_size_dist")) {
+        tasks.push(
+          (async () => {
+            const { sql, params: p } = buildSecurityReqSizeDistSql(chunkReq, availableColumns);
+            const rows = await client.query(sql, p, req.signal);
+            for (const r of rows) {
+              const b = String(r.bucket ?? "");
+              const cur = reqDist.get(b);
+              const cnt = Math.trunc(toNum(r.count));
+              const mv = toNum(r.min_val, 0);
+              if (!cur) reqDist.set(b, { count: cnt, minVal: mv });
+              else { cur.count += cnt; cur.minVal = Math.min(cur.minVal, mv); }
+            }
+          })(),
+        );
+      }
+
+      if (sections.has("top_ips_header")) {
+        tasks.push(
+          (async () => {
+            const { sql, params: p } = buildSecurityTopIpsHeaderSql(chunkReq, availableColumns);
+            const rows = await client.query(sql, p, req.signal);
+            for (const r of rows) {
+              const ip = String(r.ip ?? "");
+              const maxH = Math.trunc(toNum(r.max_header));
+              topIpsHeader.set(ip, Math.max(topIpsHeader.get(ip) ?? -Infinity, maxH));
+            }
+          })(),
+        );
+      }
+
+      if (sections.has("conn_reuse_dist")) {
+        tasks.push(
+          (async () => {
+            const { sql, params: p } = buildSecurityConnReuseDistSql(chunkReq, availableColumns);
+            const rows = await client.query(sql, p, req.signal);
+            for (const r of rows) {
+              const b = String(r.bucket ?? "");
+              const cur = connDist.get(b);
+              const cnt = Math.trunc(toNum(r.count));
+              const mv = toNum(r.min_val, 0);
+              if (!cur) connDist.set(b, { count: cnt, minVal: mv });
+              else { cur.count += cnt; cur.minVal = Math.min(cur.minVal, mv); }
+            }
+          })(),
+        );
+      }
+
+      if (sections.has("ipv6_adoption")) {
+        tasks.push(
+          (async () => {
+            const rows = await client.query(
+              `SELECT date_trunc('hour', EPOCH_MS(CAST(ts_ms AS BIGINT))) AS bucket_ts,
+                COUNT(is_ipv6_flag) AS total, COUNT(*) FILTER (WHERE is_ipv6_flag = 1) AS ipv6_cnt
+               FROM (SELECT ts_ms, ${observedFlagSql("is_ipv6", availableColumns)} AS is_ipv6_flag FROM logs WHERE (${whereSql}))
+               GROUP BY 1`,
+              params,
+              req.signal,
+            );
+            for (const r of rows) {
+              const t = toIsoTimestamp(r.bucket_ts);
+              const cur = ipv6Buckets.get(t) ?? { total: 0, ipv6: 0 };
+              cur.total += Math.trunc(toNum(r.total));
+              cur.ipv6 += Math.trunc(toNum(r.ipv6_cnt));
+              ipv6Buckets.set(t, cur);
+            }
+          })(),
+        );
+      }
+
+      if (sections.has("proxy_dist")) {
+        tasks.push(
+          (async () => {
+            const { sql, params: p } = buildSecurityProxyDistSql(chunkReq, availableColumns);
+            const rows = await client.query(sql, p, req.signal);
+            for (const r of rows) {
+              const decoded = decodeProxyType(String(r.type ?? r.proxy_type ?? ""));
+              proxyDist.set(decoded, (proxyDist.get(decoded) ?? 0) + Math.trunc(toNum(r.count)));
+            }
+          })(),
+        );
       }
     }
 
     if (sections.has("verified_bots_ts")) {
-      const { sql, params: p } = buildSecurityVerifiedBotsTsSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p, req.signal);
-      for (const r of rows) {
-        const time = toIsoTimestamp(r.bucket_ts ?? r.time);
-        const bot_type = String(r.bot_type ?? "");
-        const k = `${time}\0${bot_type}`;
-        const cur = verifiedBotsTs.get(k) ?? { time, bot_type, count: 0 };
-        cur.count += Math.trunc(toNum(r.count));
-        verifiedBotsTs.set(k, cur);
-      }
+      tasks.push(
+        (async () => {
+          const { sql, params: p } = buildSecurityVerifiedBotsTsSql(chunkReq, availableColumns);
+          const rows = await client.query(sql, p, req.signal);
+          for (const r of rows) {
+            const time = toIsoTimestamp(r.bucket_ts ?? r.time);
+            const bot_type = String(r.bot_type ?? "");
+            const k = `${time}\0${bot_type}`;
+            const cur = verifiedBotsTs.get(k) ?? { time, bot_type, count: 0 };
+            cur.count += Math.trunc(toNum(r.count));
+            verifiedBotsTs.set(k, cur);
+          }
+        })(),
+      );
     }
 
-    if (sections.has("wellknown_bots") && hasUa && hasIp) {
-      const all = await botsPromise!;
-      const top = buildSecurityTopUserAgentsSql(chunkReq, availableColumns, WELLKNOWN_UA_CANDIDATES);
-      const botUas = (await client.query(top.sql, top.params, req.signal))
-        .map((r) => String(r.ua ?? ""))
-        .filter((ua) => matchWellKnownBots(all, ua).length > 0)
-        .slice(0, WELLKNOWN_UA_MATCHES);
-      if (botUas.length > 0) {
-        const { sql, params: p } = buildSecurityWellKnownBotPairsSql(chunkReq, botUas, availableColumns);
-        const rows = await client.query(sql, p, req.signal);
-        for (const r of rows) {
-          const ua = String(r.ua ?? "");
-          const ip = String(r.ip ?? "");
-          const k = `${ua}\0${ip}`;
-          const cur = wkPairs.get(k) ?? { ua, ip, cnt: 0 };
-          cur.cnt += Math.trunc(toNum(r.cnt));
-          wkPairs.set(k, cur);
+    const needWkTop = sections.has("wellknown_bots") && hasUa && hasIp;
+    const needTopBots = sections.has("top_bots") && hasUa;
+    const needBotEff = sections.has("bot_efficiency") && hasUa;
+    const topUaLimit = needWkTop ? WELLKNOWN_UA_CANDIDATES : needTopBots ? BOT_UA_CLASSIFY_LIMIT : 0;
+
+    const consumeTopUaRows = async (topUaRows: ReadonlyArray<readonly [string, number]>) => {
+      if (needTopBots) {
+        const limit = Math.min(topUaRows.length, BOT_UA_CLASSIFY_LIMIT);
+        for (let i = 0; i < limit; i++) {
+          const [ua, cnt] = topUaRows[i];
+          topUas.set(ua, (topUas.get(ua) ?? 0) + cnt);
         }
       }
-    }
-
-    if (sections.has("bot_efficiency") && hasUa) {
-      await botEfficiency.addChunk(client, chunkReq, availableColumns);
-    }
-
-    if (sections.has("top_bots") && hasUa) {
-      const { sql, params: p } = buildSecurityTopUserAgentsSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p, req.signal);
-      for (const r of rows) {
-        const ua = String(r.ua ?? "");
-        topUas.set(ua, (topUas.get(ua) ?? 0) + Math.trunc(toNum(r.cnt)));
+      if (needWkTop) {
+        const all = await botsPromise!;
+        const botUas = topUaRows
+          .map(([ua]) => ua)
+          .filter((ua) => matchWellKnownBots(all, ua).length > 0)
+          .slice(0, WELLKNOWN_UA_MATCHES);
+        if (botUas.length > 0) {
+          const { sql, params: p } = buildSecurityWellKnownBotPairsSql(chunkReq, botUas, availableColumns);
+          const rows = await client.query(sql, p, req.signal);
+          for (const r of rows) {
+            const ua = String(r.ua ?? "");
+            const ip = String(r.ip ?? "");
+            const k = `${ua}\0${ip}`;
+            const cur = wkPairs.get(k) ?? { ua, ip, cnt: 0 };
+            cur.cnt += Math.trunc(toNum(r.cnt));
+            wkPairs.set(k, cur);
+          }
+        }
       }
+    };
+
+    if (needBotEff) {
+      tasks.push(
+        (async () => {
+          const topUaRows: Array<[string, number]> = [];
+          await botEfficiency.addChunk(
+            client,
+            chunkReq,
+            availableColumns,
+            customSecurityClient === null && topUaLimit > 0
+              ? { topUaLimit, onTopUa: (ua, cnt) => topUaRows.push([ua, cnt]) }
+              : undefined,
+          );
+          if (customSecurityClient === null && topUaLimit > 0) {
+            await consumeTopUaRows(topUaRows);
+          }
+        })(),
+      );
+      if (customSecurityClient !== null && topUaLimit > 0) {
+        tasks.push(
+          (async () => {
+            const top = buildSecurityTopUserAgentsSql(chunkReq, availableColumns, topUaLimit);
+            const rows = await client.query(top.sql, top.params, req.signal);
+            await consumeTopUaRows(rows.map((r) => [String(r.ua ?? ""), Math.trunc(toNum(r.cnt))] as const));
+          })(),
+        );
+      }
+    } else if (topUaLimit > 0) {
+      tasks.push(
+        (async () => {
+          const top = buildSecurityTopUserAgentsSql(chunkReq, availableColumns, topUaLimit);
+          const rows = await client.query(top.sql, top.params, req.signal);
+          await consumeTopUaRows(rows.map((r) => [String(r.ua ?? ""), Math.trunc(toNum(r.cnt))] as const));
+        })(),
+      );
     }
 
     if (sections.has("proxies")) {
-      const { sql, params: p } = buildSecurityProxiesAggSql(chunkReq, availableColumns);
-      const rows = await client.query(sql, p, req.signal);
-      mergeSecurityProxiesRows(proxiesAcc, rows, maskIps);
+      tasks.push(
+        (async () => {
+          const { sql, params: p } = buildSecurityProxiesAggSql(chunkReq, availableColumns);
+          const rows = await client.query(sql, p, req.signal);
+          mergeSecurityProxiesRows(proxiesAcc, rows, maskIps);
+        })(),
+      );
     }
+
+    await Promise.all(tasks);
   });
 
   for (const spec of Object.values(SECURITY_DIMENSION_BREAKDOWNS) as readonly CloudDimensionBreakdownSpec<SecuritySectionName, unknown>[]) {
