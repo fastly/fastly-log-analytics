@@ -635,7 +635,7 @@ sub vcl_fetch {
       if (beresp.status == 404) {
         error 627 "Not Found";
       }
-      if (beresp.status != 200 && beresp.status != 206 && beresp.status != 304 && beresp.status != 416) {
+      if (beresp.status != 200 && beresp.status != 206 && beresp.status != 304 && beresp.status != 416 && beresp.status != 503 && beresp.status != 504) {
         error 628 "Bad Gateway";
       }
     }

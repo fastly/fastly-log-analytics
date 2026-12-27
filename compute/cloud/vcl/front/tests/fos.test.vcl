@@ -723,13 +723,39 @@ sub api_file_raises_628_on_fos_5xx_while_internal_fos_passes_uncached {
   set req.method = "GET";
   set req.http.x-fla-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
   set req.http.x-fla-api-file = "1";
-  set beresp.status = 503;
+  set beresp.status = 500;
+  testing.call_subroutine("vcl_fetch");
+  assert.error(628);
+
+  set beresp.status = 502;
   testing.call_subroutine("vcl_fetch");
   assert.error(628);
 
   unset req.http.x-fla-api-file;
+  set beresp.cacheable = true;
   set beresp.status = 503;
   testing.call_subroutine("vcl_fetch");
+  assert.not_error();
+  assert.false(beresp.cacheable);
+  assert.state(pass);
+}
+
+// @scope: fetch
+sub api_file_passes_503_and_504_uncached_without_628 {
+  set req.method = "GET";
+  set req.http.x-fla-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.http.x-fla-api-file = "1";
+  set beresp.cacheable = true;
+  set beresp.status = 503;
+  testing.call_subroutine("vcl_fetch");
+  assert.not_error();
+  assert.false(beresp.cacheable);
+  assert.state(pass);
+
+  set beresp.cacheable = true;
+  set beresp.status = 504;
+  testing.call_subroutine("vcl_fetch");
+  assert.not_error();
   assert.false(beresp.cacheable);
   assert.state(pass);
 }

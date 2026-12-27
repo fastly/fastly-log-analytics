@@ -168,6 +168,12 @@ def test_shield_safe_vcl_contracts_falco_cannot_inject() -> None:
     assert "if (req.restarts > 0 || " in recv
     fetch = vcl[vcl.index("sub vcl_fetch") : vcl.index("sub vcl_deliver")]
     assert re.search(
+        r"if \(beresp\.status != 200 && beresp\.status != 206 && beresp\.status != 304 && "
+        r"beresp\.status != 416 && beresp\.status != 503 && beresp\.status != 504\) \{\s+"
+        r'error 628 "Bad Gateway";',
+        fetch,
+    )
+    assert re.search(
         r"if \(fastly\.ff\.visits_this_service == 0\) \{\s+"
         r"unset beresp\.http\.x-fla-tick-ttl;\s+\}",
         fetch,
