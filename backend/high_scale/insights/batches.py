@@ -1293,59 +1293,68 @@ def _build_latency_dim(
     g_city = ("if(dim = 2, toUInt8(0), toUInt8(1))" if use_array_join else "toUInt8(0)") if has_city else "toUInt8(1)"
     ottfb_sel = "CAST(NULL AS Nullable(Float64)) AS ottfb_p95"
     having: list[str] = []
+    p_ref = "_pop" if use_array_join else "pop"
+    r_ref = "_reg" if use_array_join else "server_region"
+    c_ref = "_city" if use_array_join else "city"
     if "pop" in dims:
         having.append(
-            "(g_pop = 0 AND pop != '' AND w_total >= 20 AND b_total >= 50 AND w_p95 >= b_p95 * 1.5 AND w_p95 - b_p95 >= 100)"
+            f"(g_pop = 0 AND {p_ref} != '' AND w_total >= 20 AND b_total >= 50 AND w_p95 >= b_p95 * 1.5 AND w_p95 - b_p95 >= 100)"
         )
     if "reg" in dims:
         having.append(
-            "(g_reg = 0 AND server_region != '' AND w_total >= 20 AND b_total >= 50 AND w_p95 >= b_p95 * 1.5 AND w_p95 - b_p95 >= 100)"
+            f"(g_reg = 0 AND {r_ref} != '' AND w_total >= 20 AND b_total >= 50 AND w_p95 >= b_p95 * 1.5 AND w_p95 - b_p95 >= 100)"
         )
     if has_city:
         having.append(
-            "(g_city = 0 AND city != '' AND w_total >= 10 AND b_total >= 50 AND w_p95 >= b_p95 * 3.0 AND w_p95 - b_p95 >= 500)"
+            f"(g_city = 0 AND {c_ref} != '' AND w_total >= 10 AND b_total >= 50 AND w_p95 >= b_p95 * 3.0 AND w_p95 - b_p95 >= 500)"
         )
 
     if use_array_join:
-        dim_entries: list[tuple[int, str]] = []
+        sets: list[str] = []
         if "pop" in dims:
-            dim_entries.append((0, "pop"))
+            sets.append("(pop)")
         if "reg" in dims:
-            dim_entries.append((1, "server_region"))
+            sets.append("(server_region)")
         if has_city:
-            dim_entries.append((2, "city"))
-        dim_array = f"[{', '.join(f'toUInt8({d})' for d, _ in dim_entries)}]"
-        if len(dim_entries) == 3:
-            key_expr = "multiIf(dim = 0, pop, dim = 1, server_region, city)"
-            dim_where = "multiIf(dim = 0, pop != '', dim = 1, server_region != '', city != '')"
-        else:
-            d0, c0 = dim_entries[0]
-            _, c1 = dim_entries[1]
-            key_expr = f"if(dim = {d0}, {c0}, {c1})"
-            dim_where = f"if(dim = {d0}, {c0} != '', {c1} != '')"
-        exp_cols = ["dim", f"{key_expr} AS key"]
-        if has_city:
-            exp_cols.extend(
-                [
-                    "if(dim = 2, region_raw, toLowCardinality('')) AS r_raw",
-                    "if(dim = 2, country_raw, toLowCardinality('')) AS c_raw",
-                ]
-            )
-        exp_cols.append("assumeNotNull(elapsed) AS elapsed")
-        exp_cols.extend(["is_b", "is_w"])
-        cte = (
-            f"{cte}, expanded AS (SELECT {', '.join(exp_cols)} FROM base "
-            f"ARRAY JOIN {dim_array} AS dim WHERE {dim_where})"
-        )
-        pop_col = "if(dim = 0, key, '') AS pop" if "pop" in dims else "'' AS pop"
-        reg_col = "if(dim = 1, key, '') AS server_region" if "reg" in dims else "'' AS server_region"
-        city_cols = (
-            "if(dim = 2, key, '') AS city, if(dim = 2, r_raw, '') AS region, if(dim = 2, c_raw, '') AS country"
+            sets.append("(city, region_raw, country_raw)")
+
+        g_city_sel = "grouping(city) AS g_city, " if has_city else "toUInt8(1) AS g_city, "
+        c_sel = (
+            "if(grouping(city) = 0, city, '') AS _city, if(grouping(city) = 0, region_raw, '') AS region, if(grouping(city) = 0, country_raw, '') AS country, "
             if has_city
-            else "'' AS city, '' AS region, '' AS country"
+            else "'' AS _city, '' AS region, '' AS country, "
         )
-        from_clause = f"FROM expanded GROUP BY {'dim, key, r_raw, c_raw' if has_city else 'dim, key'}"
+
+        cte = (
+            f"{cte}, expanded AS (SELECT "
+            "grouping(pop) AS g_pop, "
+            "grouping(server_region) AS g_reg, "
+            f"{g_city_sel}"
+            "if(grouping(pop) = 0, pop, '') AS _pop, "
+            "if(grouping(server_region) = 0, server_region, '') AS _reg, "
+            f"{c_sel}"
+            "quantileIf(0.95)(elapsed, is_w) / 1000.0 AS w_p95, "
+            "quantileIf(0.95)(elapsed, is_b) / 1000.0 AS b_p95, "
+            f"countIf(is_w){w_scale} AS w_total, "
+            f"countIf(is_b){b_scale} AS b_total, "
+            f"{ottfb_sel} "
+            f"FROM base GROUP BY GROUPING SETS ({', '.join(sets)}) "
+            "HAVING multiIf(grouping(pop) = 0, pop != '', grouping(server_region) = 0, server_region != '', city != ''))"
+        )
+        pop_col = "_pop AS pop"
+        reg_col = "_reg AS server_region"
+        city_cols = "_city AS city, region, country" if has_city else "'' AS city, '' AS region, '' AS country"
+        from_clause = "FROM expanded"
         elapsed_arg = "elapsed"
+        g_pop = "g_pop"
+        g_reg = "g_reg"
+        g_city = "g_city"
+        # Since we pre-aggregated in expanded, we just SELECT from it
+        return (
+            f"{cte} SELECT g_pop, g_reg, {g_city} AS g_city, {pop_col}, {reg_col}, {city_cols}, w_p95, b_p95, w_total, b_total, ottfb_p95 {from_clause} "
+            + (f"WHERE {' OR '.join(having)}" if having else ""),
+            source,
+        )
     else:
         pop_col = "pop" if "pop" in dims else "'' AS pop"
         reg_col = "server_region" if "reg" in dims else "'' AS server_region"
@@ -2637,16 +2646,25 @@ def _build_origin_perf(
     read_ms = "greatest(ottfb / 1000.0 - oconnect_ms, 0)"
     has_conn = "oconnect_ms IS NOT NULL"
     sql = (
-        f"{cte}, keyed AS (SELECT if(is_w, url, '') AS w_url, ottfb, oconnect_ms, is_w, is_b FROM base) "
-        f"SELECT grouping(w_url) AS g_url, w_url, "
+        f"{cte} SELECT * FROM ("
+        f"SELECT toUInt8(1) AS g_url, '' AS w_url, "
         f"{_P95}(ottfb, is_w) / 1000.0 AS w_p95, {_P95}(ottfb, is_b) / 1000.0 AS b_p95, "
         f"countIf(is_w){w_scale} AS w_reqs, round(w_p95, 1) AS url_p95_ms, "
         f"{_P95}(oconnect_ms, is_w AND {has_conn}) AS w_conn, {_P95}(oconnect_ms, is_b AND {has_conn}) AS b_conn, "
         f"{_P95}({read_ms}, is_w AND {has_conn}) AS w_read, {_P95}({read_ms}, is_b AND {has_conn}) AS b_read, "
         f"countIf(is_w AND {has_conn}){w_scale} AS ts_w_total, countIf(is_b AND {has_conn}){b_scale} AS ts_b_total "
-        "FROM keyed GROUP BY GROUPING SETS ((), (w_url)) "
-        "HAVING g_url = 1 OR w_reqs >= 10 "
-        "ORDER BY g_url DESC, url_p95_ms DESC LIMIT 11"
+        f"FROM base "
+        f"UNION ALL "
+        f"SELECT * FROM ("
+        f"SELECT toUInt8(0) AS g_url, url AS w_url, "
+        f"quantileTDigest(0.95)(ottfb) / 1000.0 AS w_p95, CAST(NULL AS Nullable(Float64)) AS b_p95, "
+        f"count(){w_scale} AS w_reqs, round(w_p95, 1) AS url_p95_ms, "
+        f"CAST(NULL AS Nullable(Float64)) AS w_conn, CAST(NULL AS Nullable(Float64)) AS b_conn, "
+        f"CAST(NULL AS Nullable(Float64)) AS w_read, CAST(NULL AS Nullable(Float64)) AS b_read, "
+        f"CAST(0 AS UInt64) AS ts_w_total, CAST(0 AS UInt64) AS ts_b_total "
+        f"FROM base WHERE is_w GROUP BY url HAVING w_reqs >= 10 ORDER BY url_p95_ms DESC LIMIT 10"
+        f")"
+        f") ORDER BY g_url DESC, url_p95_ms DESC LIMIT 11"
     )
     return sql, source
 
