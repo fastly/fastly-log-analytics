@@ -2206,7 +2206,7 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
     assert f"FROM {ROLLUP_TABLE} WHERE " in single_span_sql
     assert f"AND shape IN ({shapes_sql}) " in single_span_sql
     assert "PREWHERE " not in single_span_sql
-    assert "toDateTime(" not in single_span_sql
+    assert "toDateTime(" in single_span_sql
     multi_span_sql = coverage_sql_for_spans([(1000, 4600), (8200, 11800)])
     assert "bucket_start >= toDateTime(1000, 'UTC') AND bucket_start < toDateTime(4600, 'UTC')" in multi_span_sql
     base_single_sql = coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_BASE_TABLE)

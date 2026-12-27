@@ -1266,6 +1266,7 @@ def test_baseline_sample_plan_lockstep_across_sql_queries_and_batches() -> None:
         b_start, w_start, stride=4, hour_counts=hour_counts, max_rows=INSIGHTS_BASELINE_MAX_ROWS
     )
     expected_windows = list(plan[0])
+    expected_windows_with_w = expected_windows + [(int(w_start.timestamp()), int(w_end.timestamp()))]
     expected_scale = format_sample_weight_scale(plan[1])
     expected_num = expected_scale.removeprefix(" * ")
     assert expected_scale.startswith(" * ") and expected_num != "4"
@@ -1281,7 +1282,7 @@ def test_baseline_sample_plan_lockstep_across_sql_queries_and_batches() -> None:
         window_end=w_end,
         baseline_sample_plan=plan,
     )
-    assert _parse_windows(stale_sql) == expected_windows
+    assert _parse_windows(stale_sql) == expected_windows_with_w
     assert expected_scale in stale_sql
 
     # crawler_disparity bots / referrals / site_total
@@ -1294,7 +1295,7 @@ def test_baseline_sample_plan_lockstep_across_sql_queries_and_batches() -> None:
         window_end=w_end,
         baseline_sample_plan=plan,
     )
-    assert _parse_windows(bots_sql) == expected_windows
+    assert _parse_windows(bots_sql) == expected_windows_with_w
     assert "AS b_crawls" in bots_sql and expected_scale in bots_sql
     refs_sql = crawler_disparity_referrals_sql(
         cand_bots_arr="['google']",
@@ -1307,7 +1308,7 @@ def test_baseline_sample_plan_lockstep_across_sql_queries_and_batches() -> None:
         window_end=w_end,
         baseline_sample_plan=plan,
     )
-    assert _parse_windows(refs_sql) == expected_windows
+    assert _parse_windows(refs_sql) == expected_windows_with_w
     site_sql = crawler_disparity_site_total_sql(
         window_hours=6.0, window_start=w_start, window_end=w_end, baseline_sample_plan=plan
     )
@@ -1329,7 +1330,7 @@ def test_baseline_sample_plan_lockstep_across_sql_queries_and_batches() -> None:
         window_end=w_end,
         baseline_sample_plan=plan,
     )
-    assert _parse_windows(cte_sql) == expected_windows
+    assert _parse_windows(cte_sql) == expected_windows_with_w
     assert f"toFloat64({expected_num})" in cte_sql
 
     leg_spec = batches._build_ip_abuse_baseline_legacy_referer(
@@ -1356,7 +1357,7 @@ def test_baseline_sample_plan_lockstep_across_sql_queries_and_batches() -> None:
         window_end=w_end,
         baseline_sample_plan=plan,
     )
-    assert _parse_windows(lat_sql) == expected_windows
+    assert _parse_windows(lat_sql) == expected_windows_with_w
     assert expected_scale in lat_sql
 
 
@@ -1375,6 +1376,7 @@ def test_evaluator_threads_single_density_plan_from_hour_requests(monkeypatch: p
     expected_windows, expected_weight = density_pk_range_windows(
         b_ts, int(w_start.timestamp()), stride=4, hour_counts=hour_counts, max_rows=INSIGHTS_BASELINE_MAX_ROWS
     )
+    expected_windows_with_w = list(expected_windows) + [(int(w_start.timestamp()), int(end.timestamp()))]
     expected_scale = format_sample_weight_scale(expected_weight)
     expected_num = expected_scale.removeprefix(" * ")
     assert expected_num != "4"
@@ -1425,8 +1427,37 @@ def test_evaluator_threads_single_density_plan_from_hour_requests(monkeypatch: p
     assert "hour_requests" in recorded
     for key in ("stale_browser_version", "batch_latency_dim"):
         assert key in recorded, f"missing query {key}; got {sorted(recorded)}"
-        assert _parse_windows(recorded[key]) == expected_windows, key
+        assert _parse_windows(recorded[key]) == expected_windows_with_w, key
         assert expected_scale in recorded[key], key
     assert "batch_misc" in recorded
-    assert _parse_windows(recorded["batch_misc"]) == expected_windows
+    assert _parse_windows(recorded["batch_misc"]) == expected_windows_with_w
     assert f"toFloat64({expected_num})" in recorded["batch_misc"]
+
+
+def test_build_pk_time_sample_clause_uncovered_spans() -> None:
+    from backend.high_scale.insights.sql_queries import build_pk_time_sample_clause
+
+    end = datetime(2026, 12, 26, 12, 0, tzinfo=UTC)
+    w_start = end - timedelta(hours=6)
+    b_start = w_start - timedelta(hours=24)
+    w_end = end
+
+    clause_w = build_pk_time_sample_clause(
+        w_stride=2,
+        b_stride=1,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=w_end,
+    )
+    assert "OR event_timestamp <" not in clause_w
+    assert clause_w.startswith(" AND ")
+
+    clause_b = build_pk_time_sample_clause(
+        w_stride=1,
+        b_stride=2,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=w_end,
+    )
+    assert "OR event_timestamp >=" not in clause_b
+    assert clause_b.startswith(" AND ")

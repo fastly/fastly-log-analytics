@@ -393,11 +393,7 @@ def coverage_sql_for_spans(
     scope_clauses = visible_fact_clauses("request", table=table)
     scope = " AND ".join(scope_clauses)
     non_pk_scope = " AND ".join(c for c in scope_clauses if c != "service_id={service_id:String}")
-    span_clause = (
-        f" AND {pk_range_or_expr(list(hour_spans), column='bucket_start')}"
-        if hour_spans and len(hour_spans) > 1
-        else ""
-    )
+    span_clause = f" AND {pk_range_or_expr(list(hour_spans), column='bucket_start')}" if hour_spans else ""
     shapes_sql = ", ".join(f"'{shape}'" for shape in ROLLUP_SHAPES)
     pk_prewhere = (
         f"service_id={{service_id:String}} AND shape IN ({shapes_sql}) "
