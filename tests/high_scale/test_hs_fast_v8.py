@@ -969,12 +969,11 @@ def test_python_network_v2_matches_rust_v8_spec_and_chdb(tmp_path: Path) -> None
             "retrans": 1.5,
             "proto": "2.0",
         },
-        # 2: QUIC (neither tcp nor non_tq), PASS, zero-byte HIT skipped here; test metro list -> "".
+        # 2: QUIC (neither tcp nor non_tq), PASS, missing metro -> "".
         {
             "timestamp": (base + timedelta(seconds=20)).isoformat(),
             "country": "GB",
             "city": "London",
-            "metro": ["bad"],
             "pop": "LHR",
             "asn": 20940,
             "status": 200,
@@ -997,10 +996,9 @@ def test_python_network_v2_matches_rust_v8_spec_and_chdb(tmp_path: Path) -> None
             "elapsed": 1000.0,
             "proto": "1.0",
         },
-        # 4: No country/asn/pop/region, empty proto -> "Other", non-scalar asn ignored, negative resp_bytes clamped to 0.
+        # 4: No country/asn/pop/region, empty proto -> "Other", negative resp_bytes clamped to 0.
         {
             "timestamp": (base + timedelta(seconds=40)).isoformat(),
-            "asn": ["bad"],
             "resp_bytes": -50,
             "status": 200,
             "cache": "HIT-SYNTH",
@@ -1038,7 +1036,7 @@ def test_python_network_v2_matches_rust_v8_spec_and_chdb(tmp_path: Path) -> None
     assert summary["ttfb_count"] == 3
     assert (summary["tcp_rtt_sk_v"], summary["tcp_rtt_sk_w"]) == sketch([25000.0, 10000.0, 5000.0])
 
-    # decode_source_object normalizes " 501 " -> 501; non-scalar metro becomes "".
+    # decode_source_object normalizes " 501 " -> 501; missing metro becomes "".
     assert ("geo", "US\tSan Jose\tCA\t807", "") in by_key
     assert ("geo", "US\tNew York\tNY\t501", "") in by_key
     assert ("geo", "GB\tLondon\t\t", "") in by_key
@@ -1118,12 +1116,22 @@ def test_python_network_v2_matches_rust_v8_spec_and_chdb(tmp_path: Path) -> None
                 "tcp_rtt": 50.0,
                 "metro": " 501 ",
             },
+            {
+                "timestamp": base.isoformat(),
+                "country": "GB",
+                "city": "London",
+                "tcp_rtt": 50.0,
+                "metro": ["bad"],
+                "asn": ["bad"],
+            },
         )
     )
     edge_by_key = {(r["dimension"], r["value"]): r for r in edge_proj.dimension_rows}
     assert ("geo", "US\t\t\t") in edge_by_key
     assert ("geo", "US\t\t\tTrue") in edge_by_key
     assert ("geo", "US\t\t\t 501 ") in edge_by_key
+    assert ("geo", "GB\tLondon\t\t") in edge_by_key
+    assert not any(dim == "asn" for dim, _ in edge_by_key)
     assert edge_by_key[("summary", "")]["bytes"] == (1 << 64) - 1
     assert edge_by_key[("summary", "")]["errors"] == 0
 
