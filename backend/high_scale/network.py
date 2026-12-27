@@ -4352,6 +4352,7 @@ def get_transport_metrics(
                         cached_win_rows is not None
                         and cached_win_rows > 0
                         and not _is_partial_minute_window(start, end)
+                        and scale_factor > 1
                     ):
                         proto_rollup_result = trace.run(
                             "protocols",

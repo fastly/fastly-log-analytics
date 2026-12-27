@@ -39,7 +39,7 @@ export const SCORING_CORE_COLUMNS = [
 
 /** Wide request detail columns fetched in a bounded pass-2 range load only for top-flagged rows. */
 export const SCORING_ENRICH_COLUMNS = [
-  "timestamp", "ts_ms", "edge_sid", "edge_score", "ip", "ua", "url", "status", "country",
+  "ts_ms", "edge_sid", "edge_score", "ip", "ua", "url", "status", "country",
 ] as const;
 
 /** Columns read by the single-session event drill-down (`sessions/{sid}/events`). */
@@ -583,14 +583,14 @@ async function enrichTopFlaggedRows(
   const timestamps = baseRows.map((row) => Number(row.ts_ms)).filter((ms) => Number.isFinite(ms));
   if (timestamps.length === 0) return { rows: finalizeRows(baseRows.map((row) => stripTsMs(row))), enrichmentPartial: false };
   const distinctTs = [...new Set(timestamps)].sort((a, b) => a - b);
-  const CLUSTER_GAP_MS = 15 * 60_000;
+  const CLUSTER_GAP_MS = 60 * 60_000;
   const HOUR_MS = 3_600_000;
   const clusters: { minTs: number; maxTs: number; tsList: number[] }[] = [];
   for (const ts of distinctTs) {
     const last = clusters[clusters.length - 1];
-    // Merge hits in the same UTC hour as well as <=15 min gaps so one hourly compact is loaded once;
-    // keep loads serial so only one DuckDB lease stays pinned at a time.
-    if (last && (ts - last.maxTs <= CLUSTER_GAP_MS || Math.floor(ts / HOUR_MS) === Math.floor(last.maxTs / HOUR_MS))) {
+    // Merge hits in the same UTC hour as well as <=1 hour gaps so multiple hourly compacts can be loaded at once,
+    // capped at 4 hours span. CloudBudgetError will split it if it exceeds DuckDB memory.
+    if (last && (ts - last.maxTs <= CLUSTER_GAP_MS || Math.floor(ts / HOUR_MS) === Math.floor(last.maxTs / HOUR_MS)) && (ts - last.minTs <= 4 * HOUR_MS)) {
       last.maxTs = ts;
       last.tsList.push(ts);
     } else {

@@ -902,8 +902,8 @@ def _evaluate(
                 store_insights_hour_history(service.service_id, del_gen, table, fresh_hour_entries)
         if not cached_hour_entries:
             return rows
-        combined_hours: dict[int, tuple[int, Any]] = {
-            h_int: (int(info["row_count"]), info["batch_checksum"]) for h_int, info in returned_by_h.items()
+        combined_hours: dict[int, tuple[int, Any, Any]] = {
+            h_int: (int(info["row_count"]), info["batch_checksum"], None) for h_int, info in returned_by_h.items()
         }
         earliest_val = row.get("earliest") if combined_hours else None
         earliest_dt = _parse_dt(earliest_val)
@@ -925,7 +925,11 @@ def _evaluate(
                 range_mask &= hour_insight_mask
             else:
                 captured, range_mask = hour_mask, hour_insight_mask
-            combined_hours[h] = (int(cached_h["row_count"]), cached_h["batch_checksum"])
+            combined_hours[h] = (
+                int(cached_h["row_count"]),
+                cached_h["batch_checksum"],
+                cached_h.get("coverage_shapes_sig"),
+            )
             cand_dt = _parse_dt(cached_h.get("earliest"))
             if cand_dt is not None and (earliest_dt is None or cand_dt < earliest_dt):
                 earliest_dt = cand_dt
@@ -1017,6 +1021,7 @@ def _evaluate(
                 "hours": sorted_hs,
                 "hour_rows": [combined_hours[h][0] for h in sorted_hs],
                 "hour_checksums": [combined_hours[h][1] for h in sorted_hs],
+                "hour_sigs": [combined_hours[h][2] for h in sorted_hs],
             }
         ]
 
@@ -1070,6 +1075,8 @@ def _evaluate(
         uncached_hours: list[int],
         hour_rows_map: dict[int, int],
         hour_cs_map: dict[int, str],
+        hour_sig_map: dict[int, str | None],
+        is_real_ch: bool,
         marker: str = "/* insight:rollup_coverage */",
     ) -> list[dict[str, Any]]:
         cov_table, scoped_effective = _coverage_table_for_range(
@@ -1091,6 +1098,7 @@ def _evaluate(
         for row in rows:
             by_hour.setdefault(int(str(row["hour"])), []).append(row)
         expected_shapes = set(ROLLUP_SHAPES)
+        coverage_shapes_sig = ",".join(sorted(expected_shapes))
         for h in uncached_hours:
             h_rows = by_hour.get(h, [])
             raw_count = hour_rows_map.get(h, 0)
@@ -1110,6 +1118,17 @@ def _evaluate(
                 _INSIGHTS_HOUR_COVERAGE_CACHE[
                     _hour_coverage_key(service.service_id, client_tok, del_gen, h, raw_count, raw_cs, table)
                 ] = h_rows
+                if (
+                    is_real_ch
+                    and raw_count > 0
+                    and hour_sig_map.get(h) != coverage_shapes_sig
+                    and not bypass_history_cache
+                ):
+                    from backend.high_scale.postgres_control.insights_hour_cache import store_coverage_shapes_sig
+
+                    store_coverage_shapes_sig(
+                        service.service_id, del_gen, table, h, raw_count, raw_cs, coverage_shapes_sig
+                    )
         combined = [*cached_rows, *rows]
         if cache_key is not None:
             _INSIGHTS_COVERAGE_CACHE[cache_key] = combined
@@ -1189,6 +1208,35 @@ def _evaluate(
                 int(h): str(cs)
                 for h, cs in zip(history[0].get("hours") or [], history[0].get("hour_checksums") or [], strict=False)
             }
+            hour_sig_map = {
+                int(h): sig
+                for h, sig in zip(history[0].get("hours") or [], history[0].get("hour_sigs") or [], strict=False)
+            }
+            coverage_shapes_sig = ",".join(sorted(ROLLUP_SHAPES))
+
+            def _cached_cov_entry(h: int) -> list[dict[str, Any]] | None:
+                if bypass_history_cache:
+                    return None
+                raw_count = hour_rows_map.get(h, 0)
+                raw_cs = hour_cs_map.get(h, "0")
+                key = _hour_coverage_key(service.service_id, client_tok, del_gen, h, raw_count, raw_cs, table)
+                cached_entry = _INSIGHTS_HOUR_COVERAGE_CACHE.get(key)
+                if cached_entry is not None:
+                    return cached_entry
+                if is_real_ch and raw_count > 0 and hour_sig_map.get(h) == coverage_shapes_sig:
+                    hydrated = [
+                        {
+                            "shape": shape,
+                            "hour": h,
+                            "covered_rows": raw_count,
+                            "batch_checksum": int(raw_cs),
+                        }
+                        for shape in ROLLUP_SHAPES
+                    ]
+                    _INSIGHTS_HOUR_COVERAGE_CACHE[key] = hydrated
+                    return hydrated
+                return None
+
             if coverage_start < coverage_end:
                 cov_start_ts = int(coverage_start.timestamp())
                 cov_end_ts = int(coverage_end.timestamp())
@@ -1209,21 +1257,7 @@ def _evaluate(
                     cached_cov_rows: list[dict[str, Any]] = []
                     uncached_cov_hours: list[int] = []
                     for h in range(cov_start_ts, cov_end_ts, 3600):
-                        h_entry = (
-                            None
-                            if bypass_history_cache
-                            else _INSIGHTS_HOUR_COVERAGE_CACHE.get(
-                                _hour_coverage_key(
-                                    service.service_id,
-                                    client_tok,
-                                    del_gen,
-                                    h,
-                                    hour_rows_map.get(h, 0),
-                                    hour_cs_map.get(h, "0"),
-                                    table,
-                                )
-                            )
-                        )
+                        h_entry = _cached_cov_entry(h)
                         if h_entry is not None:
                             cached_cov_rows.extend(h_entry)
                         else:
@@ -1249,6 +1283,8 @@ def _evaluate(
                                 uncached_hours=uncached_cov_hours,
                                 hour_rows_map=hour_rows_map,
                                 hour_cs_map=hour_cs_map,
+                                hour_sig_map=hour_sig_map,
+                                is_real_ch=is_real_ch,
                             ),
                             source="projection",
                         )
@@ -1258,21 +1294,7 @@ def _evaluate(
                 cached_w_cov_rows: list[dict[str, Any]] = []
                 uncached_w_cov_hours: list[int] = []
                 for h in range(w_cov_start_ts, w_cov_end_ts, 3600):
-                    h_entry = (
-                        None
-                        if bypass_history_cache
-                        else _INSIGHTS_HOUR_COVERAGE_CACHE.get(
-                            _hour_coverage_key(
-                                service.service_id,
-                                client_tok,
-                                del_gen,
-                                h,
-                                hour_rows_map.get(h, 0),
-                                hour_cs_map.get(h, "0"),
-                                table,
-                            )
-                        )
-                    )
+                    h_entry = _cached_cov_entry(h)
                     if h_entry is not None:
                         cached_w_cov_rows.extend(h_entry)
                     else:
@@ -1297,6 +1319,8 @@ def _evaluate(
                             uncached_hours=uncached_w_cov_hours,
                             hour_rows_map=hour_rows_map,
                             hour_cs_map=hour_cs_map,
+                            hour_sig_map=hour_sig_map,
+                            is_real_ch=is_real_ch,
                             marker="/* insight:rollup_window_coverage */",
                         ),
                         source="projection",
