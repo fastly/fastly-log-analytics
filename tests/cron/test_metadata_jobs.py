@@ -963,3 +963,143 @@ def test_metadata_cleanup_caps_telemetry_and_prunes_stale_slow_queries(monkeypat
         raw_con.execute("SELECT count(*) FROM usage_log_hourly_summary WHERE service_id = 'other-svc'").fetchone()[0]
         == 1
     )
+
+
+def test_metadata_cleanup_usage_log_batches_ordered_tail_and_reltuples(monkeypatch, mc_contract_source):
+    import re
+
+    import backend.core.metadata.pg_schema as pg_schema
+
+    sid = mc_contract_source["service_id"]
+    u_con = usage_log_db.get_con(sid)
+    base_old = datetime.now(UTC) - timedelta(days=5)
+    tie_ts = iso_z(base_old + timedelta(seconds=500))
+    rows: list[tuple[str, str | None]] = []
+    for i in range(1_050):
+        # Include ties across the 500-row chunk boundary to ensure no rows are skipped.
+        ts = tie_ts if 495 <= i < 510 else iso_z(base_old + timedelta(seconds=i))
+        rows.append((ts, sid))
+    for i in range(550):
+        rows.append((iso_z(base_old + timedelta(seconds=i)), None))
+    fresh_ts = iso_z(datetime.now(UTC))
+    rows.extend((fresh_ts, sid) for _ in range(5))
+    rows.extend((iso_z(base_old), "other-svc") for _ in range(3))
+
+    u_con.executemany(
+        "INSERT INTO usage_log (timestamp, service_id, operation_class, operation_type, bytes, count) "
+        "VALUES (?, ?, 'A', 'PUT_OBJECT', 0, 1)",
+        rows,
+    )
+    u_con.commit()
+    u_con.execute("ANALYZE usage_log")
+    u_con.commit()
+
+    expected_reltuples = int(
+        u_con.execute(
+            "SELECT COALESCE(NULLIF(c.reltuples, -1), 0)::bigint FROM pg_class c WHERE c.oid = to_regclass('usage_log')"
+        ).fetchone()[0]
+    )
+    assert expected_reltuples == 1_608
+
+    cutoff_iso = iso_z(datetime.now(UTC) - timedelta(days=1))
+    for scope_sql, scope_params in (("service_id = ?", (sid,)), ("service_id IS NULL", ())):
+        plan_rows = u_con.execute(
+            "EXPLAIN DELETE FROM usage_log WHERE ctid IN "
+            f"(SELECT ctid FROM usage_log WHERE {scope_sql} AND timestamp < ? ORDER BY timestamp LIMIT ?)",
+            (*scope_params, cutoff_iso, 500),
+        ).fetchall()
+        assert plan_rows
+
+    assert pg_schema._USAGE_LOG_DELETE_BATCH == 500
+
+    trace: list[tuple[str, str, tuple]] = []
+    real_get_con = pg_schema.get_con
+
+    class _TracingCon:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql: str, params=()):
+            trace.append(("exec", sql, tuple(params) if params is not None else ()))
+            return self._inner.execute(sql, params)
+
+        def commit(self) -> None:
+            trace.append(("commit", "", ()))
+            self._inner.commit()
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(pg_schema, "get_con", lambda s: _TracingCon(real_get_con(s)))
+    retention = {
+        "usage_log_days": 1,
+        "ingested_files_days": 0,
+        "cron_runs_days": 0,
+        "slow_queries_days": 0,
+        "quarantine_days": 0,
+        "telemetry_days": 0,
+        "rollups_days": 0,
+    }
+    res = pg_schema.cleanup_metadata(sid, retention=retention, exact_usage_log_count=False)
+
+    assert res["before"]["usage_log"] == expected_reltuples
+    assert res["deleted"]["usage_log"] == 1_600
+    assert res["after"]["usage_log"] == 8
+
+    assert (
+        u_con.execute("SELECT count(*) FROM usage_log WHERE service_id = ? OR service_id IS NULL", (sid,)).fetchone()[0]
+        == 5
+    )
+    assert u_con.execute("SELECT count(*) FROM usage_log WHERE service_id = 'other-svc'").fetchone()[0] == 3
+
+    delete_indices = [i for i, (kind, sql, _) in enumerate(trace) if kind == "exec" and "DELETE FROM usage_log" in sql]
+    assert len(delete_indices) == 5
+    for idx in delete_indices:
+        _, sql, params = trace[idx]
+        assert "ORDER BY timestamp LIMIT ?" in sql
+        assert params[-1] == 500
+        assert trace[idx + 1][0] == "commit"
+
+    usage_count_queries = [
+        sql for kind, sql, _ in trace if kind == "exec" and "count(*)" in sql and re.search(r"\busage_log\b", sql)
+    ]
+    assert usage_count_queries == []
+    assert any(kind == "exec" and "pg_class" in sql and "reltuples" in sql for kind, sql, _ in trace)
+
+    trace.clear()
+    res_exact = pg_schema.cleanup_metadata(sid, retention=retention)
+    assert res_exact["before"]["usage_log"] == 5
+    assert res_exact["deleted"]["usage_log"] == 0
+    assert any(kind == "exec" and "count(*)" in sql and re.search(r"\busage_log\b", sql) for kind, sql, _ in trace)
+
+
+@pytest.mark.no_postgres
+def test_scheduled_cleanup_uses_reltuples_while_admin_cleanup_keeps_exact_counts(monkeypatch, mc_contract_source):
+    sid = mc_contract_source["service_id"]
+    _patch_cleanup_progress_mocks(monkeypatch, run_id=202)
+    cron_cleanup = MagicMock(
+        return_value={"deleted": {}, "before": {}, "after": {}, "vacuumed": False, "duration_s": 0.1}
+    )
+    monkeypatch.setattr("backend.core.metadata.cleanup_metadata", cron_cleanup)
+    metadata_job._run_metadata_cleanup(sid)
+    assert cron_cleanup.call_count == 1
+    assert cron_cleanup.call_args.kwargs.get("exact_usage_log_count") is False
+
+    admin_cleanup = MagicMock(
+        return_value={"deleted": {}, "before": {}, "after": {}, "vacuumed": False, "duration_s": 0.1}
+    )
+    app.dependency_overrides[get_source] = lambda: mc_contract_source
+    app.dependency_overrides[get_service_id] = lambda: sid
+    client = TestClient(app)
+    try:
+        with (
+            patch("backend.core.fos_client.start_cron_run", return_value=303),
+            patch("backend.core.fos_client.log_cron_run"),
+            patch("backend.core.metadata.cleanup_metadata", admin_cleanup),
+        ):
+            resp = client.post(f"/api/admin/metadata-cleanup/{sid}", headers={"x-fastly-service-id": sid})
+            assert resp.status_code == 200
+            assert admin_cleanup.call_count == 1
+            assert admin_cleanup.call_args.kwargs.get("exact_usage_log_count", True) is True
+    finally:
+        app.dependency_overrides.clear()
