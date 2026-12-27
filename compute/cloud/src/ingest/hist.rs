@@ -13,6 +13,7 @@ use compute_common::varint;
 use std::cell::RefCell;
 
 thread_local! {
+    #[allow(clippy::vec_box)]
     static COUNTS_POOL: RefCell<Vec<Box<[u32; BUCKETS]>>> = RefCell::new(Vec::with_capacity(32));
 }
 

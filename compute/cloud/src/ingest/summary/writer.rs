@@ -1816,15 +1816,15 @@ impl<'a> FilteredNetMaps<'a> {
     fn with_capacity(cap: usize) -> Self {
         Self {
             statuses: Vec::with_capacity(FILTERED_NET_STATUS_K),
-            country: FastMap::with_capacity_and_hasher(cap, Default::default()),
+            country: FastMap::with_capacity_and_hasher(cap.min(64), Default::default()),
             asn: FastMap::with_capacity_and_hasher(cap, Default::default()),
-            pop: FastMap::with_capacity_and_hasher(cap, Default::default()),
-            proto: FastMap::with_capacity_and_hasher(cap, Default::default()),
+            pop: FastMap::with_capacity_and_hasher(cap.min(64), Default::default()),
+            proto: FastMap::with_capacity_and_hasher(cap.min(8), Default::default()),
             q_overall: std::array::from_fn(|_| None),
-            q_region: FastMap::with_capacity_and_hasher(cap, Default::default()),
+            q_region: FastMap::with_capacity_and_hasher(cap.min(64), Default::default()),
             q_asn: FastMap::with_capacity_and_hasher(cap, Default::default()),
             t_overall: std::array::from_fn(|_| None),
-            t_proto: FastMap::with_capacity_and_hasher(cap, Default::default()),
+            t_proto: FastMap::with_capacity_and_hasher(cap.min(8), Default::default()),
             t_connection: std::array::from_fn(|_| std::array::from_fn(|_| None)),
             s_overall_steps: Vec::with_capacity(cap.min(128)),
             s_overall: Vec::with_capacity(cap.min(128)),
@@ -5468,7 +5468,7 @@ fn write_shield_routes(rows: &[Rows], bucket: i64, out: &mut Out) {
 pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, String> {
     let bucket = start * 1000;
     let total_rows = batches.iter().map(|b| b.num_rows()).sum::<usize>();
-    let mut ip_table = IpTable::with_capacity(total_rows.min(65536));
+    let mut ip_table = IpTable::with_capacity(total_rows.min(4096));
     let rows: Vec<Rows> = batches
         .iter()
         .filter_map(|b| Rows::new(b, &mut ip_table))
