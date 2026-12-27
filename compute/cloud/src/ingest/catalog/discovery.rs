@@ -589,14 +589,15 @@ fn can_fast_skip_day_hour(state: &State, include_summaries: bool, hour: i64) -> 
     )
 }
 
-fn day_bundle_all_fast_skip(
+fn day_bundle_non_fast_skip_hours(
     day: &State,
     include_summaries: bool,
     coverage: &bundles::Coverage,
-) -> bool {
-    !day.hours.is_empty()
-        && day.hours.iter().all(|(hour, _)| {
-            can_fast_skip_with_coverage(
+) -> usize {
+    day.hours
+        .iter()
+        .filter(|(hour, _)| {
+            !can_fast_skip_with_coverage(
                 day,
                 include_summaries,
                 &coverage.hours,
@@ -604,6 +605,7 @@ fn day_bundle_all_fast_skip(
                 *hour,
             )
         })
+        .count()
 }
 
 fn prefetch_day_bundle_fast_skip<R: Runtime>(
@@ -611,8 +613,8 @@ fn prefetch_day_bundle_fast_skip<R: Runtime>(
     days: &[State],
     include_summaries: bool,
     prefetched: &mut Prefetched,
-) -> Vec<bool> {
-    let mut fast_skip = vec![false; days.len()];
+) -> Vec<usize> {
+    let mut non_fast_skip_hours: Vec<usize> = days.iter().map(|day| day.hours.len()).collect();
     let mut parsed_keys = BTreeSet::new();
     let mut failed_keys = BTreeSet::new();
     let mut missing: Vec<(usize, String)> = Vec::new();
@@ -623,14 +625,16 @@ fn prefetch_day_bundle_fast_skip<R: Runtime>(
         if parsed_keys.contains(&reference.key) {
             if let Some(Ok(Some(bytes))) = prefetched.get(&reference.key) {
                 if let Ok(coverage) = bundles::parse(bytes) {
-                    fast_skip[idx] = day_bundle_all_fast_skip(day, include_summaries, &coverage);
+                    non_fast_skip_hours[idx] =
+                        day_bundle_non_fast_skip_hours(day, include_summaries, &coverage);
                     continue;
                 }
             }
         }
         if let Some(bytes) = load_cached_coverage(store, &reference.key) {
             if let Ok(coverage) = bundles::parse(&bytes) {
-                fast_skip[idx] = day_bundle_all_fast_skip(day, include_summaries, &coverage);
+                non_fast_skip_hours[idx] =
+                    day_bundle_non_fast_skip_hours(day, include_summaries, &coverage);
                 parsed_keys.insert(reference.key.clone());
                 prefetched.insert(reference.key.clone(), Ok(Some(bytes)));
                 continue;
@@ -654,8 +658,8 @@ fn prefetch_day_bundle_fast_skip<R: Runtime>(
         if parsed_keys.contains(&key) {
             if let Some(Ok(Some(bytes))) = prefetched.get(&key) {
                 if let Ok(coverage) = bundles::parse(bytes) {
-                    fast_skip[idx] =
-                        day_bundle_all_fast_skip(&days[idx], include_summaries, &coverage);
+                    non_fast_skip_hours[idx] =
+                        day_bundle_non_fast_skip_hours(&days[idx], include_summaries, &coverage);
                 }
             }
             continue;
@@ -682,7 +686,8 @@ fn prefetch_day_bundle_fast_skip<R: Runtime>(
         match bundles::parse(&bytes) {
             Ok(coverage) => {
                 store_cached_coverage(store, &key, &bytes);
-                fast_skip[idx] = day_bundle_all_fast_skip(&days[idx], include_summaries, &coverage);
+                non_fast_skip_hours[idx] =
+                    day_bundle_non_fast_skip_hours(&days[idx], include_summaries, &coverage);
                 parsed_keys.insert(key.clone());
                 prefetched.insert(key, Ok(Some(bytes)));
             }
@@ -691,7 +696,7 @@ fn prefetch_day_bundle_fast_skip<R: Runtime>(
             }
         }
     }
-    fast_skip
+    non_fast_skip_hours
 }
 
 /// The bundle and head-block reads the walk makes from the current hour on, in walk order,
@@ -1172,18 +1177,36 @@ fn walk<R: Runtime>(
                     })
                 });
                 if let Some(reference) = selected {
-                    if !affordable(prefetched, &reference.key) {
-                        break;
-                    }
-                    let bytes = fetch(
-                        store,
-                        prefetched,
-                        &reference.key,
-                        COVERAGE_LIMIT,
-                        reserve,
-                        || upcoming(&state, include_summaries, summary_bounds),
-                    )?;
-                    let coverage = bundles::parse(&bytes)?;
+                    let coverage = match prefetched.remove(&reference.key) {
+                        Some(result) => {
+                            let bytes =
+                                result?.ok_or_else(|| "catalog_object_not_visible".to_owned())?;
+                            let coverage = bundles::parse(&bytes)?;
+                            store_cached_coverage(store, &reference.key, &bytes);
+                            coverage
+                        }
+                        None => match load_cached_coverage(store, &reference.key)
+                            .and_then(|bytes| bundles::parse(&bytes).ok())
+                        {
+                            Some(coverage) => coverage,
+                            None => {
+                                if !affordable(prefetched, &reference.key) {
+                                    break;
+                                }
+                                let bytes = fetch(
+                                    store,
+                                    prefetched,
+                                    &reference.key,
+                                    COVERAGE_LIMIT,
+                                    reserve,
+                                    || upcoming(&state, include_summaries, summary_bounds),
+                                )?;
+                                let coverage = bundles::parse(&bytes)?;
+                                store_cached_coverage(store, &reference.key, &bytes);
+                                coverage
+                            }
+                        },
+                    };
                     let open_fits = !is_open
                         || if coverage.windows.is_empty() {
                             file_bounds(&coverage.file.key)
@@ -1582,7 +1605,7 @@ fn forked_page_with_mode<R: Runtime>(
         }
         let mut day_bytes_kept = Some(day_bytes);
         if summary {
-            let fast_skip =
+            let non_fast_skip_hours =
                 prefetch_day_bundle_fast_skip(store, &days, include_summaries, &mut prefetched);
             let mut bundled_shards = Vec::new();
             let mut current_bundled: Option<(State, BTreeSet<i64>, usize)> = None;
@@ -1614,12 +1637,11 @@ fn forked_page_with_mode<R: Runtime>(
             unbundled.empty_raw_hours.clear();
             unbundled.skip_hours.clear();
             unbundled.hours.clear();
-            for ((day_ts, day_key), (day, is_fast_skip)) in non_empty_days
+            for ((day_ts, day_key), (day, hour_reads)) in non_empty_days
                 .into_iter()
-                .zip(days.into_iter().zip(fast_skip))
+                .zip(days.into_iter().zip(non_fast_skip_hours))
             {
                 if day.day_bundle.is_some() {
-                    let hour_reads = if is_fast_skip { 0 } else { day.hours.len() };
                     let next_cost = 2 + hour_reads;
                     if let Some((shard, kept_days, cost)) = current_bundled.as_mut() {
                         if *cost + next_cost <= MAX_BUNDLED_SHARD_CALLS {
@@ -5871,7 +5893,7 @@ mod tests {
                         },
                         start: hour,
                         end: hour + 3600,
-                        windows: BTreeSet::from([win_key]),
+                        windows: BTreeSet::from([win_key.clone()]),
                         hours: BTreeMap::new(),
                         hour_window_counts: BTreeMap::new(),
                         built_generation: generation,
@@ -5890,6 +5912,41 @@ mod tests {
                         },
                     );
                     let sc = if matches!(*mode, DayMode::StaleLastHour) && h == hour_count - 1 {
+                        let late_key = format!(
+                            "processed/summary/request/{}summary={}-{}-p1s0-n10.parquet",
+                            crate::ingest::hour_dir(hour),
+                            hour + 60,
+                            hour + 120
+                        );
+                        let blk = Block {
+                            version: VERSION,
+                            service_id: svc.service_id.clone(),
+                            generation,
+                            hour,
+                            previous: None,
+                            files: Vec::new(),
+                            summaries: vec![
+                                Output {
+                                    key: win_key.clone(),
+                                    rows: 10,
+                                    bytes: 128,
+                                    ..Default::default()
+                                },
+                                Output {
+                                    key: late_key.clone(),
+                                    rows: 10,
+                                    bytes: 128,
+                                    ..Default::default()
+                                },
+                            ],
+                            replaces: Vec::new(),
+                            committed_at: BTreeMap::new(),
+                        };
+                        objects.insert(
+                            format!("processed/_catalog/blk-{day}-{h:02}.json"),
+                            serde_json::to_vec(&blk).unwrap(),
+                        );
+                        expected.insert(late_key);
                         2
                     } else {
                         1
@@ -6143,9 +6200,11 @@ mod tests {
         };
         assert_eq!(leg_tokens.len(), 5);
 
-        // 4) Stale hour_window_counts (late summary on 1 hour) keeps conservative split cost.
-        //    Use 3 days (72h > SUMMARY_MIN_HOURS_PER_FORK = 48) so forked_page actually forks.
-        let (rt_stale, end_stale, _) = build_fixture(&[DayMode::StaleLastHour; 3], 19);
+        // 4) Stale hour_window_counts (late summary on 1 hour) charges only the 1
+        //    non-fast-skip hour instead of all 24: 3 days pack into 1 Start::Page
+        //    (cost 2 + 3 + 3 = 8 <= 26), deduplicating the covered summary while caching
+        //    the immutable hour bundle coverage for warm walks.
+        let (rt_stale, end_stale, expected_stale) = build_fixture(&[DayMode::StaleLastHour; 3], 19);
         let store_stale = Store {
             runtime: &rt_stale,
             service: &svc,
@@ -6154,10 +6213,7 @@ mod tests {
             started: Instant::now(),
             vcpu_start: 0,
         };
-        let Start::Forks {
-            tokens: stale_tokens,
-            ..
-        } = forked_page(
+        let Start::Page(stale_page) = forked_page(
             &store_stale,
             day0,
             end_stale,
@@ -6165,12 +6221,70 @@ mod tests {
             false,
             (day0, end_stale),
         )
+        .unwrap() else {
+            panic!("expected 3 stale-last-hour day_bundles to pack into 1 Start::Page");
+        };
+        assert!(stale_page.next.is_none());
+        let stale_got: BTreeSet<String> = stale_page
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(stale_got, expected_stale);
+        // 3 day indexes + 3 day_bundles + 3 stale hour_bundles + 3 stale head blocks.
+        assert_eq!(rt_stale.gets.borrow().len(), 12);
+        // 3 day_bundles + 3 stale hour_bundles cached.
+        assert_eq!(rt_stale.cache_puts.get(), 6);
+
+        rt_stale.remaining.set(32);
+        rt_stale.gets.borrow_mut().clear();
+        let Start::Page(stale_warm) = forked_page(
+            &store_stale,
+            day0,
+            end_stale,
+            true,
+            false,
+            (day0, end_stale),
+        )
+        .unwrap() else {
+            panic!("expected warm stale-last-hour day_bundles to return Start::Page");
+        };
+        let stale_warm_got: BTreeSet<String> = stale_warm
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(stale_warm_got, expected_stale);
+        // Warm walk: 3 day indexes + 3 stale head blocks; 0 day_bundle/hour_bundle GETs.
+        assert_eq!(rt_stale.gets.borrow().len(), 6);
+        assert_eq!(rt_stale.cache_puts.get(), 6);
+
+        // Ten stale-last-hour days (cost: 2 + 8*3 = 26, then 2) pack into 2 forks, not 10.
+        let (rt_stale10, end_stale10, _) = build_fixture(&[DayMode::StaleLastHour; 10], 20);
+        let store_stale10 = Store {
+            runtime: &rt_stale10,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let Start::Forks {
+            tokens: stale10_tokens,
+            ..
+        } = forked_page(
+            &store_stale10,
+            day0,
+            end_stale10,
+            true,
+            false,
+            (day0, end_stale10),
+        )
         .unwrap()
         else {
-            panic!("expected stale day_bundles to split conservatively");
+            panic!("expected 10 stale-last-hour days to pack into 2 Start::Forks");
         };
-        assert_eq!(stale_tokens.len(), 3);
-        assert_eq!(rt_stale.cache_puts.get(), 3);
+        assert_eq!(stale10_tokens.len(), 2);
 
         // 5) Tight budget stops coverage prefetch and falls back to conservative splitting
         //    without failing forked_page.
@@ -6201,5 +6315,517 @@ mod tests {
             panic!("expected budget-limited prefetch to fall back to conservative Start::Forks");
         };
         assert_eq!(tight_tokens.len(), 5);
+    }
+
+    #[test]
+    fn hour_and_open_bundle_coverage_cached_by_content_digest() {
+        use crate::shell::{CoreCacheEntry, CoreCacheError};
+        use std::cell::Cell;
+
+        struct CacheRecordingRt {
+            inner: MockRt,
+            gets: RefCell<Vec<String>>,
+            cache: RefCell<BTreeMap<String, Vec<u8>>>,
+            cache_puts: Cell<u32>,
+        }
+        impl SetupStores for CacheRecordingRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for CacheRecordingRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, r: bool) -> Result<Value, String> {
+                self.inner.checks(r)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_get_fresh(&self, key: &str, token: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get_fresh(key, token)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.inner.admin_cas(k, g, v)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                if request.method == "GET" {
+                    self.gets
+                        .borrow_mut()
+                        .push(request.key.trim_start_matches('/').to_owned());
+                }
+                self.inner.admin_fos(request)
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                if request.method == "GET" {
+                    self.gets
+                        .borrow_mut()
+                        .push(request.key.trim_start_matches('/').to_owned());
+                }
+                self.inner.admin_fos_etag(request)
+            }
+            fn core_cache_put(
+                &self,
+                key: &str,
+                _surrogate_keys: &[&str],
+                _ttl: std::time::Duration,
+                body: Vec<u8>,
+                _meta: Vec<u8>,
+            ) -> Result<(), CoreCacheError> {
+                self.cache_puts.set(self.cache_puts.get() + 1);
+                self.cache.borrow_mut().insert(key.to_owned(), body);
+                Ok(())
+            }
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                Ok(self
+                    .cache
+                    .borrow()
+                    .get(key)
+                    .map(|b| (b.clone(), Vec::new())))
+            }
+        }
+
+        let svc = test_service();
+        let day = day_start(BASE);
+        let h0 = day;
+        let h1 = day + 3600;
+        let mut objects = BTreeMap::new();
+
+        // Immutable content-addressed hour bundle on h0 (with one late unbundled summary to
+        // verify covered_windows deduplication on warm cache hits).
+        let h0_win0 = format!(
+            "processed/summary/request/{}summary={}-{}-p1s0-n10.parquet",
+            crate::ingest::hour_dir(h0),
+            h0,
+            h0 + 60
+        );
+        let h0_win_late = format!(
+            "processed/summary/request/{}summary={}-{}-p1s0-n10.parquet",
+            crate::ingest::hour_dir(h0),
+            h0 + 60,
+            h0 + 120
+        );
+        let h0_bundle_file = format!(
+            "processed/summary_bundle/request/{}hour_bundle=00-c1-n10-h{:016x}.parquet",
+            crate::ingest::day_dir(day),
+            h0
+        );
+        let h0_cov = bundles::Coverage {
+            file: Output {
+                key: h0_bundle_file.clone(),
+                rows: 10,
+                bytes: 512,
+                ..Default::default()
+            },
+            start: h0,
+            end: h0 + 3600,
+            windows: BTreeSet::from([h0_win0.clone()]),
+            hours: BTreeMap::new(),
+            hour_window_counts: BTreeMap::new(),
+            built_generation: 1,
+        };
+        let h0_cov_bytes = serde_json::to_vec(&h0_cov).unwrap();
+        let h0_cov_key = format!(
+            "processed/_catalog/{}.json",
+            compute_common::crypto::sha256_hex(&h0_cov_bytes)
+        );
+        objects.insert(h0_cov_key.clone(), h0_cov_bytes);
+        let h0_blk_key = "processed/_catalog/blk-h0.json".to_owned();
+        objects.insert(
+            h0_blk_key.clone(),
+            serde_json::to_vec(&Block {
+                version: VERSION,
+                service_id: svc.service_id.clone(),
+                generation: 1,
+                hour: h0,
+                previous: None,
+                files: Vec::new(),
+                summaries: vec![
+                    Output {
+                        key: h0_win0.clone(),
+                        rows: 10,
+                        bytes: 128,
+                        ..Default::default()
+                    },
+                    Output {
+                        key: h0_win_late.clone(),
+                        rows: 10,
+                        bytes: 128,
+                        ..Default::default()
+                    },
+                ],
+                replaces: Vec::new(),
+                committed_at: BTreeMap::new(),
+            })
+            .unwrap(),
+        );
+
+        // Content-addressed open bundle on h1 (v1 with 1 window).
+        let h1_win0 = format!(
+            "processed/summary/request/{}summary={}-{}-p1s0-n10.parquet",
+            crate::ingest::hour_dir(h1),
+            h1,
+            h1 + 60
+        );
+        let h1_open_v1_file = format!(
+            "processed/summary_bundle/request/{}open_bundle=01-c1-n10-h{:016x}.parquet",
+            crate::ingest::day_dir(day),
+            h1
+        );
+        let h1_cov_v1 = bundles::Coverage {
+            file: Output {
+                key: h1_open_v1_file.clone(),
+                rows: 10,
+                bytes: 512,
+                ..Default::default()
+            },
+            start: h1,
+            end: h1 + 3600,
+            windows: BTreeSet::from([h1_win0.clone()]),
+            hours: BTreeMap::new(),
+            hour_window_counts: BTreeMap::new(),
+            built_generation: 1,
+        };
+        let h1_cov_v1_bytes = serde_json::to_vec(&h1_cov_v1).unwrap();
+        let h1_cov_v1_key = format!(
+            "processed/_catalog/{}.json",
+            compute_common::crypto::sha256_hex(&h1_cov_v1_bytes)
+        );
+        objects.insert(h1_cov_v1_key.clone(), h1_cov_v1_bytes);
+        let h1_blk_key = "processed/_catalog/blk-h1.json".to_owned();
+        objects.insert(
+            h1_blk_key.clone(),
+            serde_json::to_vec(&Block {
+                version: VERSION,
+                service_id: svc.service_id.clone(),
+                generation: 1,
+                hour: h1,
+                previous: None,
+                files: Vec::new(),
+                summaries: vec![Output {
+                    key: h1_win0.clone(),
+                    rows: 10,
+                    bytes: 128,
+                    ..Default::default()
+                }],
+                replaces: Vec::new(),
+                committed_at: BTreeMap::new(),
+            })
+            .unwrap(),
+        );
+
+        let day_key = "processed/_catalog/day-cache.json".to_owned();
+        objects.insert(
+            day_key.clone(),
+            serde_json::to_vec(&Day {
+                version: VERSION,
+                service_id: Some(svc.service_id.clone()),
+                hours: BTreeMap::from([
+                    (
+                        h0,
+                        Reference {
+                            key: h0_blk_key.clone(),
+                            generation: 1,
+                        },
+                    ),
+                    (
+                        h1,
+                        Reference {
+                            key: h1_blk_key,
+                            generation: 1,
+                        },
+                    ),
+                ]),
+                summary_counts: BTreeMap::from([(h0, 2), (h1, 1)]),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let head_v1 = Head {
+            version: VERSION,
+            generation: 1,
+            days: BTreeMap::from([(day, day_key.clone())]),
+            hour_bundles: BTreeMap::from([(
+                h0,
+                Reference {
+                    key: h0_cov_key.clone(),
+                    generation: 1,
+                },
+            )]),
+            open_bundles: BTreeMap::from([(
+                h1,
+                Reference {
+                    key: h1_cov_v1_key.clone(),
+                    generation: 1,
+                },
+            )]),
+            recent: vec![super::super::Event {
+                cursor: "1".into(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
+            ..Default::default()
+        };
+        let rt = CacheRecordingRt {
+            inner: MockRt {
+                now: (h1 + 3600) as u64,
+                kv: RefCell::new(BTreeMap::from([(
+                    WATERMARK_KEY.into(),
+                    json!({ "catalog": head_v1 }),
+                )])),
+                objects: RefCell::new(objects),
+            },
+            gets: RefCell::new(Vec::new()),
+            cache: RefCell::new(BTreeMap::new()),
+            cache_puts: Cell::new(0),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let to = h1 + 3600;
+        let expected_v1: BTreeSet<String> =
+            BTreeSet::from([h0_bundle_file.clone(), h0_win_late.clone(), h1_open_v1_file]);
+
+        // Walk 1 (cold): prefetched h1 open bundle and fetched h0 hour bundle are both cached.
+        let p1 = pinned_page_precise(&store, h0, to, true, false, None, None, (h0, to)).unwrap();
+        let got_v1: BTreeSet<String> = p1
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(got_v1, expected_v1);
+        assert_eq!(p1.files.len(), expected_v1.len());
+        assert!(rt.gets.borrow().contains(&h0_cov_key));
+        assert!(rt.gets.borrow().contains(&h1_cov_v1_key));
+        assert_eq!(rt.cache_puts.get(), 2);
+
+        // Walk 2 (warm): neither immutable coverage key hits FOS, and h0_win0 stays deduplicated.
+        rt.gets.borrow_mut().clear();
+        let p2 = pinned_page_precise(&store, h0, to, true, false, None, None, (h0, to)).unwrap();
+        let got_v2: BTreeSet<String> = p2
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(got_v2, expected_v1);
+        assert_eq!(p2.files.len(), expected_v1.len());
+        assert!(!rt.gets.borrow().contains(&h0_cov_key));
+        assert!(!rt.gets.borrow().contains(&h1_cov_v1_key));
+        assert_eq!(rt.cache_puts.get(), 2);
+
+        // Publish updated open bundle v2 under a new SHA-256 key: walk 3 fetches v2 (never reuses
+        // stale v1) and keeps h0 warm.
+        let h1_win1 = format!(
+            "processed/summary/request/{}summary={}-{}-p1s0-n10.parquet",
+            crate::ingest::hour_dir(h1),
+            h1 + 60,
+            h1 + 120
+        );
+        let h1_open_v2_file = format!(
+            "processed/summary_bundle/request/{}open_bundle=01-c2-n20-h{:016x}.parquet",
+            crate::ingest::day_dir(day),
+            h1
+        );
+        let h1_cov_v2 = bundles::Coverage {
+            file: Output {
+                key: h1_open_v2_file.clone(),
+                rows: 20,
+                bytes: 1024,
+                ..Default::default()
+            },
+            start: h1,
+            end: h1 + 3600,
+            windows: BTreeSet::from([h1_win0.clone(), h1_win1.clone()]),
+            hours: BTreeMap::new(),
+            hour_window_counts: BTreeMap::new(),
+            built_generation: 2,
+        };
+        let h1_cov_v2_bytes = serde_json::to_vec(&h1_cov_v2).unwrap();
+        let h1_cov_v2_key = format!(
+            "processed/_catalog/{}.json",
+            compute_common::crypto::sha256_hex(&h1_cov_v2_bytes)
+        );
+        assert_ne!(h1_cov_v1_key, h1_cov_v2_key);
+        rt.inner
+            .objects
+            .borrow_mut()
+            .insert(h1_cov_v2_key.clone(), h1_cov_v2_bytes);
+        let h1_blk_v2_key = "processed/_catalog/blk-h1-v2.json".to_owned();
+        rt.inner.objects.borrow_mut().insert(
+            h1_blk_v2_key.clone(),
+            serde_json::to_vec(&Block {
+                version: VERSION,
+                service_id: svc.service_id.clone(),
+                generation: 2,
+                hour: h1,
+                previous: None,
+                files: Vec::new(),
+                summaries: vec![
+                    Output {
+                        key: h1_win0.clone(),
+                        rows: 10,
+                        bytes: 128,
+                        ..Default::default()
+                    },
+                    Output {
+                        key: h1_win1,
+                        rows: 10,
+                        bytes: 128,
+                        ..Default::default()
+                    },
+                ],
+                replaces: Vec::new(),
+                committed_at: BTreeMap::new(),
+            })
+            .unwrap(),
+        );
+        let day_v2_key = "processed/_catalog/day-cache-v2.json".to_owned();
+        rt.inner.objects.borrow_mut().insert(
+            day_v2_key.clone(),
+            serde_json::to_vec(&Day {
+                version: VERSION,
+                service_id: Some(svc.service_id.clone()),
+                hours: BTreeMap::from([
+                    (
+                        h0,
+                        Reference {
+                            key: h0_blk_key,
+                            generation: 1,
+                        },
+                    ),
+                    (
+                        h1,
+                        Reference {
+                            key: h1_blk_v2_key,
+                            generation: 2,
+                        },
+                    ),
+                ]),
+                summary_counts: BTreeMap::from([(h0, 2), (h1, 2)]),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let mut head_v2 = head_v1;
+        head_v2.generation = 2;
+        head_v2.days.insert(day, day_v2_key);
+        head_v2.open_bundles.insert(
+            h1,
+            Reference {
+                key: h1_cov_v2_key.clone(),
+                generation: 2,
+            },
+        );
+        head_v2.recent.push(super::super::Event {
+            cursor: "2".into(),
+            generation: 2,
+            committed_at: None,
+            manifest: None,
+        });
+        rt.inner
+            .kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), json!({ "catalog": head_v2 }));
+
+        rt.gets.borrow_mut().clear();
+        let p3 = pinned_page_precise(&store, h0, to, true, false, None, None, (h0, to)).unwrap();
+        let got_v3: BTreeSet<String> = p3
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            got_v3,
+            BTreeSet::from([h0_bundle_file.clone(), h0_win_late.clone(), h1_open_v2_file])
+        );
+        assert!(!rt.gets.borrow().contains(&h0_cov_key));
+        assert!(rt.gets.borrow().contains(&h1_cov_v2_key));
+        assert_eq!(rt.cache_puts.get(), 3);
+
+        // Sub-hour range ending at h1 + 60 reuses cached v2 open coverage bytes and still rejects
+        // open_bundle because h1_win1 starts at h1 + 60, emitting only in-range h1_win0.
+        rt.gets.borrow_mut().clear();
+        let p_partial =
+            pinned_page_precise(&store, h0, h1 + 60, true, false, None, None, (h0, h1 + 60))
+                .unwrap();
+        let got_partial: Vec<String> = p_partial
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(got_partial.iter().all(|k| !k.contains("open_bundle=")));
+        assert_eq!(
+            got_partial.into_iter().collect::<BTreeSet<_>>(),
+            BTreeSet::from([h0_bundle_file, h0_win_late, h1_win0])
+        );
+        assert!(!rt.gets.borrow().contains(&h0_cov_key));
+        assert!(!rt.gets.borrow().contains(&h1_cov_v2_key));
+
+        // Non-content-addressed open/hour bundle keys must never be cached.
+        let (open_rt, open_svc, open_key, _) = seed_open_hour();
+        let non_digest_rt = CacheRecordingRt {
+            inner: open_rt,
+            gets: RefCell::new(Vec::new()),
+            cache: RefCell::new(BTreeMap::new()),
+            cache_puts: Cell::new(0),
+        };
+        let open_store = Store {
+            runtime: &non_digest_rt,
+            service: &open_svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let open_page = pinned_page_precise(
+            &open_store,
+            BASE,
+            BASE + 3600,
+            true,
+            false,
+            None,
+            None,
+            (BASE, BASE + 3600),
+        )
+        .unwrap();
+        assert_eq!(open_page.files[0]["key"].as_str(), Some(open_key.as_str()));
+        assert_eq!(non_digest_rt.cache_puts.get(), 0);
     }
 }
