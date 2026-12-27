@@ -71,7 +71,7 @@ fn coverage_cache_key(service: &crate::admin::Service, digest: &str) -> String {
     )
 }
 
-fn load_cached_coverage<R: Runtime>(store: &Store<'_, R>, key: &str) -> Option<Vec<u8>> {
+pub(crate) fn load_cached_coverage<R: Runtime>(store: &Store<'_, R>, key: &str) -> Option<Vec<u8>> {
     let digest = catalog_coverage_digest(key)?;
     if crate::shell::cache_ops_remaining(store.runtime) <= CURSOR_CACHE_RESERVE {
         return None;

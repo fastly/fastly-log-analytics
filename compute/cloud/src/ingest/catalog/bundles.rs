@@ -141,7 +141,7 @@ pub fn collect<R: Runtime>(
 }
 
 #[inline]
-fn json_str_len(s: &str) -> usize {
+pub(super) fn json_str_len(s: &str) -> usize {
     if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
         s.len() + 2
     } else {
@@ -416,15 +416,33 @@ pub fn publish_with_watermark<R: Runtime>(
             .map(String::as_str)
             .filter(|file| !file.is_empty())
     };
+    let mut existing_coverage = None;
     let replaced_file = match previous.get(&coverage.start) {
         Some(reference) => Some(match lookup_file(reference) {
             Some(file) => file.to_owned(),
-            None => load_reserving(store, reference, reserve)?.file.key,
+            None => {
+                let loaded = load_reserving(store, reference, reserve)?;
+                let file = loaded.file.key.clone();
+                existing_coverage = Some(loaded);
+                file
+            }
         }),
         None => None,
     };
     if replaced_file.as_deref() == Some(coverage.file.key.as_str()) {
-        return Ok((PublishOutcome::Published(root), Some(record)));
+        let needs_day_backfill = match (is_day, previous.get(&coverage.start)) {
+            (true, Some(reference)) => {
+                let existing = match existing_coverage {
+                    Some(loaded) => loaded,
+                    None => load_reserving(store, reference, reserve)?,
+                };
+                existing.hour_window_counts != coverage.hour_window_counts
+            }
+            _ => false,
+        };
+        if !needs_day_backfill {
+            return Ok((PublishOutcome::Published(root), Some(record)));
+        }
     }
     let generation = root
         .generation
@@ -464,7 +482,7 @@ pub fn publish_with_watermark<R: Runtime>(
     } else {
         super::super::compaction::DELETE_GRACE_S
     };
-    if let Some(old_file) = replaced_file {
+    if let Some(old_file) = replaced_file.filter(|f| f != &coverage.file.key) {
         root.bundle_retired
             .insert(old_file, runtime.now().saturating_add(grace));
     }
@@ -2277,5 +2295,244 @@ mod tests {
             parse(&too_many).err().as_deref(),
             Some("catalog_bundle_admission")
         );
+    }
+
+    #[test]
+    fn day_bundle_backfills_hour_window_counts_without_self_retiring() {
+        struct BackfillRt {
+            kv: RefCell<BTreeMap<String, (u64, Value)>>,
+            objects: RefCell<BTreeMap<String, Vec<u8>>>,
+            cas_calls: Cell<u32>,
+            remaining: Cell<u32>,
+        }
+        impl SetupStores for BackfillRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for BackfillRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_800_100_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                Ok(self.kv.borrow().get(key).map(|(g, v)| Record {
+                    generation: g.to_string(),
+                    value: v.clone(),
+                }))
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                self.cas_calls.set(self.cas_calls.get() + 1);
+                let mut kv = self.kv.borrow_mut();
+                let current_gen = kv.get(key).map(|(g, _)| g.to_string());
+                if current_gen.as_deref() != expected {
+                    return Ok(false);
+                }
+                let next_gen = kv.get(key).map_or(1, |(g, _)| g + 1);
+                kv.insert(key.to_owned(), (next_gen, value.clone()));
+                Ok(true)
+            }
+            fn admin_cas_gen(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &Value,
+            ) -> Result<(bool, Option<String>), String> {
+                let ok = self.admin_cas(key, expected, value)?;
+                let gen = ok
+                    .then(|| self.kv.borrow().get(key).map(|(g, _)| g.to_string()))
+                    .flatten();
+                Ok((ok, gen))
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                let rem = self.remaining.get();
+                if rem == 0 {
+                    return Err("backend_budget_exhausted".into());
+                }
+                self.remaining.set(rem - 1);
+                let key = request.key.trim_start_matches('/').to_owned();
+                if request.method == "PUT" {
+                    self.objects.borrow_mut().insert(key, request.body);
+                    return Ok(FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    });
+                }
+                match self.objects.borrow().get(&key) {
+                    Some(body) => Ok(FosResponse {
+                        status: 200,
+                        body: body.clone(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                    None => Ok(FosResponse {
+                        status: 404,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                }
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                use md5::{Digest, Md5};
+                let etag = format!("\"{}\"", hex::encode(Md5::digest(&request.body)));
+                let response = self.admin_fos(request)?;
+                Ok((response, Some(etag)))
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+        }
+
+        let svc = test_service();
+        let day = day_start(1_800_000_000);
+        let h0 = day;
+        let initial_head = Head {
+            version: VERSION,
+            generation: 1,
+            recent: vec![crate::ingest::catalog::Event {
+                cursor: String::new(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
+            days: BTreeMap::from([(day, "processed/_catalog/day-1.json".into())]),
+            ..Default::default()
+        };
+        let rt = BackfillRt {
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.to_owned(),
+                (1, json!({ "catalog": initial_head })),
+            )])),
+            objects: RefCell::new(BTreeMap::new()),
+            cas_calls: Cell::new(0),
+            remaining: Cell::new(40),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let day_file = Output {
+            key: format!(
+                "processed/summary_bundle/request/sha256={}/year=2027/month=01/day=15/day_bundle=00-23-c1-n10-h0000000000000001.parquet",
+                "a".repeat(64)
+            ),
+            rows: 10,
+            bytes: 100,
+            md5: "md5".into(),
+            metadata: None,
+        };
+        let hour_ref = Reference {
+            key: "processed/_catalog/hb-00.json".into(),
+            generation: 1,
+        };
+        let legacy = Coverage {
+            file: day_file.clone(),
+            start: day,
+            end: day + 86_400,
+            windows: BTreeSet::new(),
+            hours: BTreeMap::from([(h0, hour_ref.clone())]),
+            hour_window_counts: BTreeMap::new(),
+            built_generation: 1,
+        };
+        let (outcome, wm_after_legacy) =
+            publish_with_watermark(&store, &legacy, 0, None, None).unwrap();
+        let after_legacy = match outcome {
+            PublishOutcome::Published(h) => h,
+            _ => panic!("expected Published for legacy day bundle"),
+        };
+        let legacy_ref = after_legacy.day_bundles[&day].clone();
+
+        // Backfill with cached coverage_files map (lookup_file hit) and exact min_calls = 5.
+        let mut backfilled = legacy.clone();
+        backfilled.hour_window_counts = BTreeMap::from([(h0, 3)]);
+        backfilled.built_generation = after_legacy.generation;
+        let files = BTreeMap::from([(legacy_ref.key.clone(), day_file.key.clone())]);
+        let wm_rec = wm_after_legacy.unwrap();
+        rt.remaining.set(5);
+        let cas_before = rt.cas_calls.get();
+        let (outcome, wm_after_backfill) =
+            publish_with_watermark(&store, &backfilled, 0, Some(&wm_rec), Some(&files)).unwrap();
+        let committed = match outcome {
+            PublishOutcome::Published(h) => h,
+            _ => panic!("expected Published for backfilled day bundle"),
+        };
+        assert_eq!(committed.generation, after_legacy.generation + 1);
+        assert_ne!(committed.day_bundles[&day].key, legacy_ref.key);
+        assert!(!committed.bundle_retired.contains_key(&day_file.key));
+        assert_eq!(rt.cas_calls.get(), cas_before + 1);
+        rt.remaining.set(10);
+        let stored = load(&store, &committed.day_bundles[&day]).unwrap();
+        assert_eq!(stored.hour_window_counts, BTreeMap::from([(h0, 3)]));
+
+        // Re-publishing the exact same backfilled coverage is a no-op with no extra CAS.
+        let cas_before = rt.cas_calls.get();
+        let (outcome, _) = publish_with_watermark(
+            &store,
+            &backfilled,
+            0,
+            wm_after_backfill.as_ref(),
+            Some(&BTreeMap::from([(
+                committed.day_bundles[&day].key.clone(),
+                day_file.key.clone(),
+            )])),
+        )
+        .unwrap();
+        assert!(matches!(outcome, PublishOutcome::Published(_)));
+        assert_eq!(rt.cas_calls.get(), cas_before);
+
+        // Uncached lookup_file path also updates counts without self-retiring.
+        let mut backfilled2 = backfilled.clone();
+        backfilled2.hour_window_counts = BTreeMap::from([(h0, 4)]);
+        backfilled2.built_generation = committed.generation;
+        let wm_rec2 = rt.admin_get(WATERMARK_KEY).unwrap().unwrap();
+        let (outcome, _) =
+            publish_with_watermark(&store, &backfilled2, 0, Some(&wm_rec2), None).unwrap();
+        let committed2 = match outcome {
+            PublishOutcome::Published(h) => h,
+            _ => panic!("expected Published for uncached day bundle backfill"),
+        };
+        assert_eq!(committed2.generation, committed.generation + 1);
+        assert!(!committed2.bundle_retired.contains_key(&day_file.key));
     }
 }
