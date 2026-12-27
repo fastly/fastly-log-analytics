@@ -82,8 +82,10 @@ export async function fetchRetrying(
         if (headerTimeoutMs > 0 && !attemptController.signal.aborted) {
           const timeoutPromise = new Promise<never>((_, reject) => {
             timer = setTimeout(() => {
-              attemptController.abort(new TypeError("header timeout"));
-              reject(new TypeError("header timeout"));
+              const timeoutError = new TypeError(`header timeout after ${headerTimeoutMs}ms`);
+              void fetchPromise.catch(() => {});
+              attemptController.abort(timeoutError);
+              reject(timeoutError);
             }, headerTimeoutMs);
           });
           return await Promise.race([fetchPromise, timeoutPromise]);

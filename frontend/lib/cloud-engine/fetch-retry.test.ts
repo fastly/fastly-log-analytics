@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchRetrying, sleepWithAbort } from "./fetch-retry";
+import { fetchHttpRetrying, fetchRetrying, sleepWithAbort } from "./fetch-retry";
 
 const networkFailure = () => new TypeError("Failed to fetch");
 
@@ -113,6 +113,85 @@ describe("fetchRetrying", () => {
     expect(error).toBeInstanceOf(DOMException);
     expect((error as DOMException).message).toBe("CallerAbort");
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("header timeout handles late fetch rejection without unhandledRejection", async () => {
+    vi.useFakeTimers();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let rejectStalled!: (reason: unknown) => void;
+      const fetchMock = vi.fn(() => {
+        return new Promise<Response>((_, reject) => {
+          rejectStalled = reject;
+        });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const pending = fetchRetrying("/fos/x", undefined, [], 150);
+      const resultPromise = pending.catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(150);
+      const error = await resultPromise;
+      expect(error).toBeInstanceOf(TypeError);
+      expect((error as TypeError).message).toBe("header timeout after 150ms");
+      rejectStalled(new Error("late network reset"));
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(unhandled).toEqual([]);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("header timeout cancels fetch via AbortSignal.any and retries when caller signal stays active", async () => {
+    vi.useFakeTimers();
+    const caller = new AbortController();
+    const signals: (AbortSignal | null | undefined)[] = [];
+    let attempt = 0;
+    const fetchMock = vi.fn(async (_req: string | URL | Request, init?: RequestInit) => {
+      signals.push(init?.signal);
+      attempt++;
+      if (attempt === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+        });
+      }
+      return new Response("recovered");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const pending = fetchRetrying("/fos/x", { signal: caller.signal }, [0], 150);
+    await vi.advanceTimersByTimeAsync(200);
+    const response = await pending;
+    expect(await response.text()).toBe("recovered");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[0]?.reason).toBeInstanceOf(TypeError);
+    expect(signals[1]?.aborted).toBe(false);
+    expect(caller.signal.aborted).toBe(false);
+  });
+
+  it("fetchHttpRetrying enforces the default 15s header timeout and retries cleanly", async () => {
+    vi.useFakeTimers();
+    let attempt = 0;
+    const fetchMock = vi.fn(async (_req: string | URL | Request, init?: RequestInit) => {
+      attempt++;
+      if (attempt === 1) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+        });
+      }
+      return new Response("ok-after-timeout");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const pending = fetchHttpRetrying("/fos/x", undefined, [0]);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(250);
+    const response = await pending;
+    expect(await response.text()).toBe("ok-after-timeout");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
 

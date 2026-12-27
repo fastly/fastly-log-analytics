@@ -4596,3 +4596,242 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         },
     )
     assert len(merged_nasn) == 3
+
+
+@pytest.mark.no_postgres
+def test_build_geo_branch_preagg_chdb_parity() -> None:
+    import json
+
+    from chdb.session import Session
+
+    from backend.high_scale.insights.batches import _base_cte, _build_geo
+    from backend.high_scale.insights.sql_queries import COLUMNS, _column_expr
+    from tests.high_scale.conftest import clickhouse_single_node_ddl
+
+    session = Session()
+    session.query("CREATE DATABASE IF NOT EXISTS t_geo_preagg")
+    session.query("USE t_geo_preagg")
+    for stmt in clickhouse_single_node_ddl():
+        session.query(stmt)
+
+    b_clean = "00000000-0000-0000-0000-000000000001"
+    b_rep = "00000000-0000-0000-0000-000000000002"
+    b_tomb = "00000000-0000-0000-0000-000000000003"
+    b_orph = "00000000-0000-0000-0000-000000000004"
+    b_pend = "00000000-0000-0000-0000-000000000005"
+
+    for i, bid in enumerate((b_clean, b_rep, b_tomb, b_orph), 1):
+        session.query(
+            "INSERT INTO high_scale_batch_publications "
+            "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, quorum_acked, publication_state, manifest_version) "
+            f"VALUES ('{bid}', 'svc1', 'request', 1, 'd', 1, 1, 1, 'visible', {i})"
+        )
+    session.query(
+        "INSERT INTO high_scale_batch_publications "
+        "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, quorum_acked, publication_state, manifest_version) "
+        f"VALUES ('{b_pend}', 'svc1', 'request', 1, 'd', 1, 1, 1, 'pending', 1)"
+    )
+
+    cols = "service_id, bucket_start, shape, batch_id, publication_state, url, country, cf_status, cf_city, cf_region, request_count, row_count"
+    session.query(
+        f"INSERT INTO request_insight_hourly_v2 ({cols}) VALUES "
+        f"('svc1', '2026-12-27 09:00:00', 'geo', '{b_clean}', 'visible', '', 'US', '200', 'NYC', 'NY', 40.0, 40), "
+        f"('svc1', '2026-12-27 09:00:00', 'geo', '{b_clean}', 'visible', '', 'US', '500', 'NYC', 'NY', 1.0, 1), "
+        f"('svc1', '2026-12-27 09:00:00', 'geo', '{b_clean}', 'visible', '', 'US', '', 'NYC', 'NY', 10.0, 10), "
+        f"('svc1', '2026-12-27 09:00:00', 'geo', '{b_clean}', 'visible', '', '', '200', 'GhostCity', '', 2.0, 2), "
+        f"('svc1', '2026-12-27 09:00:00', 'geo', '{b_clean}', 'visible', '', 'CA', '200', '', '', 5.0, 5), "
+        f"('svc1', '2026-12-27 09:00:00', 'geo', '{b_clean}', 'visible', '', '', '500', '', '', 3.0, 3), "
+        f"('svc1', '2026-12-27 10:00:00', 'geo', '{b_rep}', 'visible', '', 'DE', '200', 'Berlin', 'BE', 99.0, 99), "
+        f"('svc1', '2026-12-27 10:00:00', 'geo', '{b_tomb}', 'visible', '', 'FR', '200', 'Paris', 'IF', 88.0, 88), "
+        f"('svc1', '2026-12-27 10:00:00', 'geo', '{b_orph}', 'visible', '', 'GB', '404', 'London', 'LN', 5.0, 5), "
+        f"('svc1', '2026-12-27 10:00:00', 'geo', '{b_pend}', 'visible', '', 'JP', '200', 'Tokyo', 'TY', 50.0, 50), "
+        f"('svc1', '2026-12-27 11:00:00', 'geo', '{b_clean}', 'visible', '', 'FR', '200', 'Paris', 'IF', 12.0, 12), "
+        f"('svc1', '2026-12-27 11:00:00', 'geo', '{b_clean}', 'visible', '', 'US', '502', 'NYC', 'NY', 8.0, 8), "
+        f"('svc1', '2026-12-27 11:00:00', 'geo', '{b_clean}', 'visible', '', 'US', 'abc', 'NYC', 'NY', 3.0, 3), "
+        f"('svc1', '2026-12-27 11:00:00', 'geo', '{b_clean}', 'visible', '', '', '500', 'GhostCity', '', 10.0, 10)"
+    )
+    rcols = cols + ", repair_generation, source_checksum"
+    session.query(
+        f"INSERT INTO request_insight_hourly_v2_repair ({rcols}) VALUES "
+        f"('svc1', '2026-12-27 10:00:00', 'geo', '{b_rep}', 'visible', '', 'DE', '200', 'Berlin', 'BE', 60.0, 60, 1, 'c1'), "
+        f"('svc1', '2026-12-27 10:00:00', 'geo', '{b_rep}', 'visible', '', 'DE', '500', 'Berlin', 'BE', 2.0, 2, 2, 'c2'), "
+        f"('svc1', '2026-12-27 10:00:00', 'geo', '{b_rep}', 'visible', '', 'DE', '500', 'Berlin', 'BE', 2.0, 2, 2, 'c2')"
+    )
+    session.query(
+        "INSERT INTO request_insight_hourly_v2_repair_marker "
+        "(service_id, bucket_start, batch_id, repair_generation, source_checksum) VALUES "
+        f"('svc1', '2026-12-27 10:00:00', '{b_rep}', 1, 'c1'), "
+        f"('svc1', '2026-12-27 10:00:00', '{b_rep}', 2, 'c2'), "
+        f"('svc1', '2026-12-27 10:00:00', '{b_tomb}', 1, 'c1'), "
+        f"('svc1', '2026-12-27 10:00:00', '{b_tomb}', 2, 'absent')"
+    )
+    session.query(
+        "INSERT INTO request_facts "
+        "(service_id, event_id, event_timestamp, ingest_timestamp, source_object_key, source_object_version, line_ordinal, transform_version, batch_id, publication_state, country, client_ip, url, custom_fields) VALUES "
+        f"('svc1', '00000000-0000-0000-0000-000000000801', '2026-12-27 12:05:00.000', '2026-12-27 12:06:00.000', 'k', 'v1', 1, '1', '{b_clean}', 'visible', 'JP', '1.2.3.4', '/a', map('city','Tokyo','region','TY','status','200','sample_prob','0.25')), "
+        f"('svc1', '00000000-0000-0000-0000-000000000802', '2026-12-27 12:10:00.000', '2026-12-27 12:11:00.000', 'k', 'v1', 2, '1', '{b_clean}', 'visible', 'JP', '1.2.3.4', '/a', map('city','Tokyo','region','TY','status','500','sample_prob','0.5')), "
+        f"('svc1', '00000000-0000-0000-0000-000000000803', '2026-12-27 12:15:00.000', '2026-12-27 12:16:00.000', 'k', 'v1', 3, '1', '{b_clean}', 'visible', 'US', '1.2.3.4', '/a', map('city','NYC','region','NY','status','notint','sample_prob','1')), "
+        f"('svc1', '00000000-0000-0000-0000-000000000804', '2026-12-27 12:20:00.000', '2026-12-27 12:21:00.000', 'k', 'v1', 4, '1', '{b_clean}', 'visible', 'US', '1.2.3.4', '/a', map('city','NYC','region','NY','status','503','sample_prob','0.5')), "
+        f"('svc1', '00000000-0000-0000-0000-000000000805', '2026-12-27 12:25:00.000', '2026-12-27 12:26:00.000', 'k', 'v1', 5, '1', '{b_clean}', 'visible', 'DE', '1.2.3.4', '/a', map('city','Berlin','region','BE','status','200','sample_prob','0.1')), "
+        f"('svc1', '00000000-0000-0000-0000-000000000806', '2026-12-27 12:30:00.000', '2026-12-27 12:31:00.000', 'k', 'v1', 6, '1', '{b_clean}', 'visible', '', '1.2.3.4', '/a', map('city','GhostCity','region','','status','500','sample_prob','1')), "
+        f"('svc1', '00000000-0000-0000-0000-000000000807', '2026-12-27 12:35:00.000', '2026-12-27 12:36:00.000', 'k', 'v1', 7, '1', '{b_clean}', 'visible', 'AU', '1.2.3.4', '/a', map('city','','region','','status','200','sample_prob','0.25')), "
+        f"('svc1', '00000000-0000-0000-0000-000000000808', '2026-12-27 09:30:00.000', '2026-12-27 09:31:00.000', 'k', 'v1', 8, '1', '{b_clean}', 'visible', 'US', '1.2.3.4', '/a', map('city','NYC','region','NY','status','200','sample_prob','1'))"
+    )
+
+    b_start = datetime(2026, 12, 27, 9, 0, tzinfo=UTC)
+    w_start = datetime(2026, 12, 27, 11, 0, tzinfo=UTC)
+    w_end = datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
+    b_span = (b_start, w_start)
+    w_span = (w_start, datetime(2026, 12, 27, 12, 0, tzinfo=UTC))
+    repl = {
+        "{service_id:String}": "'svc1'",
+        "{baseline_start:DateTime64(3)}": "toDateTime64('2026-12-27 09:00:00.000', 3, 'UTC')",
+        "{rollup_start:DateTime64(3)}": "toDateTime64('2026-12-27 09:00:00.000', 3, 'UTC')",
+        "{rollup_end:DateTime64(3)}": "toDateTime64('2026-12-27 11:00:00.000', 3, 'UTC')",
+        "{w_rollup_start:DateTime64(3)}": "toDateTime64('2026-12-27 11:00:00.000', 3, 'UTC')",
+        "{w_rollup_end:DateTime64(3)}": "toDateTime64('2026-12-27 12:00:00.000', 3, 'UTC')",
+        "{window_start:DateTime64(3)}": "toDateTime64('2026-12-27 11:00:00.000', 3, 'UTC')",
+        "{window_end:DateTime64(3)}": "toDateTime64('2026-12-27 13:00:00.000', 3, 'UTC')",
+        "{baseline_hours:Float64}": "2.0",
+        "{window_hours:Float64}": "2.0",
+    }
+
+    def _bind(sql: str) -> str:
+        for key, val in repl.items():
+            sql = sql.replace(key, val)
+        return sql
+
+    def _run(sql: str, analyzer: int, nulls: int) -> list[dict[str, Any]]:
+        session.query(f"SET enable_analyzer = {analyzer}")
+        session.query(f"SET join_use_nulls = {nulls}")
+        raw = session.query(_bind(sql), "JSONEachRow").bytes().decode().strip()
+        return sorted(
+            (json.loads(line) for line in raw.splitlines() if line),
+            key=lambda r: (r["g_city"], r["country"], r["city"], r["region"]),
+        )
+
+    def _unwrapped_geo(
+        active: set[str],
+        *,
+        bs: tuple[datetime, datetime] | None,
+        ws: tuple[datetime, datetime] | None,
+        flt: str,
+    ) -> str:
+        has_country = "new_country_traffic" in active
+        city_ids = active & {"city_surges", "city_error_spikes", "new_city_traffic"}
+        proj = [("country", COLUMNS["country"])]
+        rproj = [("country", COLUMNS["country"])]
+        if city_ids:
+            proj.extend([("city", COLUMNS["city"]), ("region", COLUMNS["region"])])
+            rproj.extend([("city", COLUMNS["city"]), ("region", COLUMNS["region"])])
+        if "city_error_spikes" in active:
+            proj.append(("status", _column_expr("status", "request_facts")))
+            rproj.append(("status", COLUMNS["status"]))
+        cte, _ = _base_cte(
+            "geo",
+            proj,
+            rollup_shape="geo",
+            rollup_span=bs,
+            window_rollup_span=ws,
+            rollup_projections=rproj,
+            filter_clause=flt,
+            weighted=True,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=w_end,
+            baseline_hours=2.0,
+        )
+        use_sets = has_country and bool(city_ids)
+        g_city = "grouping(city)" if use_sets else ("toUInt8(0)" if city_ids else "toUInt8(1)")
+        city_sel = "city, region" if city_ids else "'' AS city, '' AS region"
+        err_sel = (
+            "sumIf(n, is_w AND status >= 400) AS w_err, sumIf(n, is_b AND status >= 400) AS b_err"
+            if "city_error_spikes" in active
+            else "toUInt64(0) AS w_err, toUInt64(0) AS b_err"
+        )
+        group_by = (
+            "GROUP BY GROUPING SETS ((country), (city, region, country))"
+            if use_sets
+            else ("GROUP BY city, region, country" if city_ids else "GROUP BY country")
+        )
+        having_parts: list[str] = []
+        if has_country:
+            having_parts.append("(g_city = 1 AND country != '' AND w_cnt >= 3 AND b_cnt = 0)")
+        cc: list[str] = []
+        if "new_city_traffic" in active:
+            cc.append("(w_cnt >= 5 AND b_cnt = 0)")
+        if "city_surges" in active:
+            cc.append(
+                "(w_cnt >= 20 AND w_cnt > b_cnt / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64} * 3)"
+            )
+        if "city_error_spikes" in active:
+            cc.append(
+                "(w_cnt >= 10 AND w_err * 1.0 / nullIf(w_cnt, 0) >= 0.10 "
+                "AND (b_cnt < 50 OR w_err * 1.0 / nullIf(w_cnt, 0) >= b_err * 1.0 / nullIf(b_cnt, 0) * 3 + 0.05))"
+            )
+        if cc:
+            having_parts.append(f"(g_city = 0 AND city != '' AND ({' OR '.join(cc)}))")
+        return (
+            f"{cte} SELECT {g_city} AS g_city, country, {city_sel}, "
+            f"sumIf(n, is_w) AS w_cnt, sumIf(n, is_b) AS b_cnt, {err_sel} "
+            f"FROM base {group_by} HAVING {' OR '.join(having_parts)}"
+        )
+
+    subsets = [
+        {"new_country_traffic"},
+        {"city_surges"},
+        {"city_error_spikes"},
+        {"new_city_traffic"},
+        {"new_country_traffic", "city_surges", "city_error_spikes", "new_city_traffic"},
+    ]
+    cases = [
+        (None, None, ""),
+        (b_span, None, ""),
+        (None, w_span, ""),
+        (b_span, w_span, ""),
+        (None, None, "country != 'AU'"),
+    ]
+    for active in subsets:
+        for bs, ws, flt in cases:
+            expected_sql = _unwrapped_geo(active, bs=bs, ws=ws, flt=flt)
+            actual_sql, _ = _build_geo(
+                active,
+                present={"country", "city", "region", "status"},
+                rollup_span=bs,
+                window_rollup_span=ws,
+                filter_clause=flt,
+                baseline_start=b_start,
+                window_start=w_start,
+                window_end=w_end,
+                baseline_hours=2.0,
+                window_hours=2.0,
+            )
+            assert "GROUP BY country" in actual_sql
+            for analyzer in (0, 1):
+                for nulls in (0, 1):
+                    assert _run(actual_sql, analyzer, nulls) == _run(expected_sql, analyzer, nulls), (
+                        active,
+                        bs,
+                        ws,
+                        flt,
+                        analyzer,
+                        nulls,
+                    )
+
+    full_sql, _ = _build_geo(
+        subsets[-1],
+        present={"country", "city", "region", "status"},
+        rollup_span=b_span,
+        window_rollup_span=w_span,
+        filter_clause="",
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=w_end,
+        baseline_hours=2.0,
+        window_hours=2.0,
+    )
+    session.query("SET enable_analyzer = 1")
+    plan = session.query("EXPLAIN actions=1 " + _bind(full_sql), "TSV").bytes().decode()
+    assert plan.count("Prewhere filter column:") == 9, plan
+    assert plan.count("FINAL: 1") == 2, plan
+    assert len(_run(full_sql, 1, 0)) == 7

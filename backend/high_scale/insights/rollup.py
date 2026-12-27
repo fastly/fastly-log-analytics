@@ -203,6 +203,8 @@ def scoped_effective_rollup_from_sql(
     r_cols = ", ".join(f"r.{c}" for c in out_cols)
     # Aggregate repair_marker without FINAL (PK + version only) while keeping FINAL on
     # repair so duplicate inserts at the same generation cannot double-count.
+    # Split the base scan into clean hours vs marker-overlapping hours so clean hours
+    # skip the multi-column (service_id, bucket_start, batch_id) NOT IN filter.
     return (
         "(WITH latest_markers AS ("
         "SELECT service_id, bucket_start, batch_id, max(repair_generation) AS repair_generation "
@@ -212,6 +214,12 @@ def scoped_effective_rollup_from_sql(
         f"SELECT {cols} FROM {ROLLUP_BASE_TABLE} AS b "
         f"PREWHERE {table_prewhere} "
         f"WHERE {base_non_pk_scope} "
+        "AND b.bucket_start NOT IN (SELECT DISTINCT bucket_start FROM latest_markers) "
+        "UNION ALL "
+        f"SELECT {cols} FROM {ROLLUP_BASE_TABLE} AS b "
+        f"PREWHERE {table_prewhere} "
+        f"WHERE {base_non_pk_scope} "
+        "AND b.bucket_start IN (SELECT DISTINCT bucket_start FROM latest_markers) "
         "AND (b.service_id, b.bucket_start, b.batch_id) NOT IN ("
         "SELECT service_id, bucket_start, batch_id FROM latest_markers"
         ") "

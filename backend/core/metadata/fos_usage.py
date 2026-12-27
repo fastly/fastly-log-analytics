@@ -1079,7 +1079,7 @@ def iter_usage_logs_chunks(
     The cursor is ``(timestamp DESC, id DESC)`` — both columns are
     needed because ``timestamp`` isn't unique (multiple rows per second
     on burst writes) and the id tiebreaker keeps the ordering stable
-    across chunk boundaries. ``idx_usage_service_ts`` covers the
+    across chunk boundaries. ``idx_usage_service_ts_agg`` covers the
     WHERE+ORDER predicate; the id comparison hits the integer primary
     key.
 

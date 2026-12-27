@@ -626,6 +626,7 @@ _USAGE_LOG_TABLE = "usage_log"
 _USAGE_HOURLY_SUMMARY_TABLE = "usage_log_hourly_summary"
 _TELEMETRY_TABLES = frozenset({"telemetry_queries", "telemetry_sections"})
 _MAX_TELEMETRY_RETENTION_DAYS = 7
+_USAGE_LOG_DELETE_BATCH = 500
 
 
 def _retention_timestamp_expr(ts_col: str) -> str:
@@ -758,6 +759,8 @@ def cleanup_metadata(
     service_id: str,
     retention: dict | None = None,
     on_event: Callable[[dict], None] | None = None,
+    *,
+    exact_usage_log_count: bool = True,
 ) -> dict:
     """Delete rows older than the per-table retention window. VACUUM if any were deleted."""
 
@@ -782,6 +785,12 @@ def cleanup_metadata(
             try:
                 if table in _TELEMETRY_TABLES or table == _SLOW_QUERIES_TABLE:
                     counts[table] = int(con.execute(f"SELECT count(*) FROM {table}").fetchone()[0] or 0)
+                elif table == _USAGE_LOG_TABLE and not exact_usage_log_count:
+                    row = con.execute(
+                        "SELECT COALESCE(NULLIF(c.reltuples, -1), 0)::bigint "
+                        "FROM pg_class c WHERE c.oid = to_regclass('usage_log')"
+                    ).fetchone()
+                    counts[table] = max(0, int(row[0] or 0)) if row else 0
                 elif table == _USAGE_HOURLY_SUMMARY_TABLE:
                     counts[table] = int(
                         con.execute(f"SELECT count(*) FROM {table} WHERE service_id = ?", (service_id,)).fetchone()[0]
@@ -834,7 +843,7 @@ def cleanup_metadata(
         try:
             total_n = 0
             if table == _USAGE_LOG_TABLE:
-                # Split tenant vs. NULL scope and compare ISO strings directly so Postgres uses idx_usage_service_ts.
+                # Split tenant vs. NULL scope and order by ISO timestamp so Postgres walks idx_usage_timestamp or idx_usage_service_ts_agg in bounded chunks.
                 cutoff_iso = iso_z(datetime.now(UTC) - timedelta(days=days_int))
                 for scope_sql, scope_params in (
                     ("service_id = ?", (service_id,)),
@@ -843,13 +852,13 @@ def cleanup_metadata(
                     while True:
                         cur = con.execute(
                             f"DELETE FROM {table} WHERE ctid IN "
-                            f"(SELECT ctid FROM {table} WHERE {scope_sql} AND {ts_col} < ? LIMIT ?)",
-                            (*scope_params, cutoff_iso, _BATCH),
+                            f"(SELECT ctid FROM {table} WHERE {scope_sql} AND {ts_col} < ? ORDER BY {ts_col} LIMIT ?)",
+                            (*scope_params, cutoff_iso, _USAGE_LOG_DELETE_BATCH),
                         )
                         n = int(cur.rowcount or 0)
                         total_n += n
                         con.commit()
-                        if n < _BATCH:
+                        if n < _USAGE_LOG_DELETE_BATCH:
                             break
             elif table == _USAGE_HOURLY_SUMMARY_TABLE:
                 # Compare UTC hour prefixes directly so Postgres uses the PK index and avoids casting hour to TIMESTAMPTZ.

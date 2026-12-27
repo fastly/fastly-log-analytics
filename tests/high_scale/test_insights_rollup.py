@@ -139,10 +139,11 @@ def test_converted_detections_read_baseline_hours_from_the_rollup(insight_id: st
     fence = " AND ".join(visible_fact_clauses("request"))
     non_pk_fence = " AND ".join(c for c in visible_fact_clauses("request") if c != "service_id={service_id:String}")
     assert sql.count(fence) == expected_fact_scans
-    assert sql.count(non_pk_fence) == expected_fact_scans + 2
+    # Raw scans plus clean-hour base, overlapping-hour base, and repair scans in scoped_effective_rollup_from_sql.
+    assert sql.count(non_pk_fence) == expected_fact_scans + 3
     assert "event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)}" in sql
-    assert sql.count("bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}") == 3
-    assert sql.count("PREWHERE service_id={service_id:String} AND shape = ") == 2
+    assert sql.count("bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}") == 4
+    assert sql.count("PREWHERE service_id={service_id:String} AND shape = ") == 3
     rollup_branch = sql.split("UNION ALL", 1)[1]
     assert "custom_fields" not in rollup_branch and "event_timestamp" not in rollup_branch
     assert not re.search(r"\bcount(If)?\(", sql)
@@ -3444,6 +3445,24 @@ scoped_sql = (
     "ORDER BY bucket_start, url, batch_id"
 )
 
+# Empty repair_marker check: b.bucket_start NOT IN (empty set) must return every visible row.
+session.query("TRUNCATE TABLE request_insight_hourly_v2_repair_marker")
+for analyzer in (0, 1):
+    for nulls in (0, 1):
+        expected_empty = _rows(view_sql, analyzer, nulls)
+        actual_empty = _rows(scoped_sql, analyzer, nulls)
+        assert actual_empty == expected_empty, (analyzer, nulls, actual_empty, expected_empty)
+        assert [r["url"] for r in actual_empty] == ["/clean_h09", "/clean", "/dead", "/g0old", "/old", "/orph"], actual_empty
+session.query(
+    "INSERT INTO request_insight_hourly_v2_repair_marker "
+    "(service_id, bucket_start, batch_id, repair_generation, source_checksum) VALUES "
+    f"('svc1', '2026-12-27 10:00:00', '{b_rep}', 1, 'cs1'), "
+    f"('svc1', '2026-12-27 10:00:00', '{b_rep}', 2, 'cs2'), "
+    f"('svc1', '2026-12-27 10:00:00', '{b_tomb}', 1, 'cs1'), "
+    f"('svc1', '2026-12-27 10:00:00', '{b_tomb}', 2, 'absent'), "
+    f"('svc1', '2026-12-27 10:00:00', '{b_gen0}', 0, 'cs0')"
+)
+
 # Also verify clean-hour and repaired-hour parity plus rollup_base_sql and _base_cte execution.
 session.query(
     "INSERT INTO request_facts "
@@ -3486,9 +3505,13 @@ for analyzer in (0, 1):
 explain = session.query("SET enable_analyzer = 1", "TSV")
 plan = session.query("EXPLAIN actions=1 " + _bind(scoped_sql), "TSV").bytes().decode()
 assert "request_insight_hourly_v2_repair)" in plan and "FINAL: 1" in plan, plan
-assert plan.count("shape = \\'url_status\\'") >= 2 or plan.count("shape = 'url_status'") >= 2, plan
-assert plan.count("service_id = \\'svc1\\'") >= 3 or plan.count("service_id = 'svc1'") >= 3, plan
+assert plan.count("Prewhere filter column:") == 4, plan
+assert plan.count("shape = \\'url_status\\'") >= 3 or plan.count("shape = 'url_status'") >= 3, plan
+assert plan.count("service_id = \\'svc1\\'") >= 4 or plan.count("service_id = 'svc1'") >= 4, plan
 assert "bucket_start >=" in plan and "bucket_start <" in plan, plan
+assert "b.bucket_start NOT IN (SELECT DISTINCT bucket_start FROM latest_markers)" in scoped_sql
+assert "b.bucket_start IN (SELECT DISTINCT bucket_start FROM latest_markers)" in scoped_sql
+assert len(_rows(f"SELECT request_count FROM {scoped_effective_rollup_from_sql('url_status', 'rollup_start', 'rollup_end', columns=('request_count',))}", 1, 0)) == 5
 
 print("CHDB_SCOPED_EFFECTIVE_ROLLUP_OK")
 """

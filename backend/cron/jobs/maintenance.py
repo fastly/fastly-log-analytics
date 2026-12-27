@@ -51,6 +51,7 @@ def _run_metadata_cleanup(service_id: str) -> None:
             service_id,
             retention,
             on_event=lambda ev: _log_and_add_progress(run_id, service_id, job_name="metadata_cleanup", event=ev),
+            exact_usage_log_count=False,
         )
         total_deleted = sum(result["deleted"].values())
         summary_parts = [f"{t}={n}" for t, n in result["deleted"].items() if n]

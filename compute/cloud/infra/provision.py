@@ -352,7 +352,16 @@ def domain(host: str) -> str:
     return host
 
 
-def backend(name: str, host: str, *, shield: bool = False) -> dict[str, str]:
+FOS_FIRST_BYTE_TIMEOUT_MS = "12000"
+
+
+def backend(
+    name: str,
+    host: str,
+    *,
+    shield: bool = False,
+    first_byte_timeout: str = "60000",
+) -> dict[str, str]:
     domain(host)
     fields = {
         "name": name,
@@ -365,7 +374,7 @@ def backend(name: str, host: str, *, shield: bool = False) -> dict[str, str]:
         "port": "443",
         "prefer_ipv6": "0",
         "connect_timeout": "5000",
-        "first_byte_timeout": "60000",
+        "first_byte_timeout": first_byte_timeout,
         "between_bytes_timeout": "60000",
     }
     if shield:
@@ -594,6 +603,7 @@ def resource_plan(
                     backend(
                         "fos_" + region.replace("-", "_"),
                         region_endpoint(region),
+                        first_byte_timeout=FOS_FIRST_BYTE_TIMEOUT_MS,
                     )
                     for region in FOS_REGIONS
                 ],
@@ -607,6 +617,7 @@ def resource_plan(
                     backend(
                         "fos_" + region.replace("-", "_"),
                         region_endpoint(region),
+                        first_byte_timeout=FOS_FIRST_BYTE_TIMEOUT_MS,
                     )
                     for region in FOS_REGIONS
                 ],
@@ -660,6 +671,7 @@ def prepare_storage_backends(api: Any, base: str, front_host: str) -> None:
             backend(
                 "fos_" + region.replace("-", "_"),
                 region_endpoint(region),
+                first_byte_timeout=FOS_FIRST_BYTE_TIMEOUT_MS,
             )
             for region in FOS_REGIONS
         ],
@@ -685,6 +697,8 @@ def prepare_storage_backends(api: Any, base: str, front_host: str) -> None:
             str(current.get(key)).lower() not in (value, "true" if value == "1" else "false")
             for key, value in fields.items()
             if key in ("use_ssl", "ssl_check_cert", "prefer_ipv6")
+        ) or (
+            fields["name"].startswith("fos_") and str(current.get("first_byte_timeout")) != fields["first_byte_timeout"]
         ):
             api.request("PUT", base + "/backend/" + fields["name"], fields, form=True)
 

@@ -599,14 +599,16 @@ def _discover_new_ips_gen(max_new: int = 500, days: int = 30, hours: int | None 
             table = request_facts_read_table()
             lookback_clause = f"INTERVAL {int(hours)} HOUR" if hours is not None else f"INTERVAL {int(days)} DAY"
             if table == REQUEST_FACTS_V2_TABLE:
+                ip_col = "client_ip_str"
                 query_sql = (
-                    f"SELECT DISTINCT {REQUEST_FACTS_V2_CLIENT_IP_SQL} AS client_ip FROM {table} "
+                    f"SELECT DISTINCT {REQUEST_FACTS_V2_CLIENT_IP_SQL} AS {ip_col} FROM {table} "
                     f"WHERE service_id = {{service_id:String}} "
                     f"AND isNotNull(client_ip) AND {REQUEST_FACTS_V2_CLIENT_IP_SQL} != '' "
                     f"AND event_timestamp >= now() - {lookback_clause} "
                     f"LIMIT {int(remaining * 2)}"
                 )
             else:
+                ip_col = "client_ip"
                 query_sql = (
                     f"SELECT DISTINCT client_ip FROM {table} "
                     f"WHERE service_id = {{service_id:String}} "
@@ -616,9 +618,9 @@ def _discover_new_ips_gen(max_new: int = 500, days: int = 30, hours: int | None 
                 )
             rows = client.execute(query_sql, {"service_id": svc_id})
             candidate_ips: list[str] = [
-                str(r.get("client_ip") if isinstance(r, dict) else r[0])
+                str(r.get(ip_col) if isinstance(r, dict) else r[0])
                 for r in rows
-                if (r.get("client_ip") if isinstance(r, dict) else (r[0] if r else None))
+                if (r.get(ip_col) if isinstance(r, dict) else (r[0] if r else None))
             ]
             if not candidate_ips:
                 continue
