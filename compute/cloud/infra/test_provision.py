@@ -206,7 +206,7 @@ def test_shield_safe_vcl_contracts_falco_cannot_inject() -> None:
 def test_existing_install_storage_backends_are_added_without_replacing_others() -> None:
     class BackendsAPI:
         def __init__(self) -> None:
-            self.items = [{"name": "customer", "address": "customer.example"}]
+            self.items: list[dict[str, Any]] = [{"name": "customer", "address": "customer.example"}]
             self.puts: list[str] = []
 
         def request(self, method, path, payload=None, *, form=False):
