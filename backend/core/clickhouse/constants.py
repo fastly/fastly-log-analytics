@@ -567,6 +567,7 @@ _QUERY_SETTINGS = frozenset(
         "max_threads",
         "optimize_aggregation_in_order",
         "optimize_read_in_order",
+        "enable_shared_storage_snapshot_in_query",
         "insert_deduplication_token",
         "schema_inference_mode",
         "log_comment",
