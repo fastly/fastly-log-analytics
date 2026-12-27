@@ -43,10 +43,21 @@ CREATE TABLE IF NOT EXISTS network_minute_dimensions
     throughput_sk_v Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
     throughput_sk_w Array(UInt32) DEFAULT [] CODEC(ZSTD(1)),
     semantic_version UInt8 DEFAULT 1,
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1,
+    PROJECTION by_dim
+    (
+        SELECT *
+        ORDER BY (service_id, dimension, bucket_start, value, c_speed, batch_id)
+    )
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/network_minute_dimensions', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, dimension, value, c_speed, batch_id)
 TTL bucket_start + INTERVAL 30 DAY
 SETTINGS ttl_only_drop_parts = 1;
+
+ALTER TABLE network_minute_dimensions ADD PROJECTION IF NOT EXISTS by_dim
+(
+    SELECT *
+    ORDER BY (service_id, dimension, bucket_start, value, c_speed, batch_id)
+);
