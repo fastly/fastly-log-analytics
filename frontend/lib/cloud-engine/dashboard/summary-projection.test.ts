@@ -13,8 +13,12 @@ import {
   type SummaryProjectionSource, type SummarySpec,
 } from "./summary-projection";
 import { bumpStoreMetaEpoch } from "./file-store";
-import { FOOTER_PROBE_BYTES, LARGE_FOOTER_PROBE_BYTES, SMALL_FOOTER_PROBE_BYTES } from "./parquet-projection";
-import { projectedReader } from "./projected-read";
+import {
+  FOOTER_PROBE_BYTES,
+  LARGE_FOOTER_PROBE_BYTES,
+  SMALL_FOOTER_PROBE_BYTES,
+} from "./parquet-projection";
+import { projectedReader, resetSharedFooterCache } from "./projected-read";
 
 const DASH = loadSummaryFixtures("../dashboard/__fixtures__/summaries");
 const SOURCES = [...DASH.files("hour"), ...DASH.files("day")].map((file) => DASH.buffers[file.key]);
@@ -30,6 +34,7 @@ beforeAll(async () => {
 afterEach(() => {
   Object.assign(summaryProjectionLimits, DEFAULT_LIMITS);
   resetSummaryProjectionRangeCache();
+  resetSharedFooterCache();
 });
 
 const anySize = () => Object.assign(summaryProjectionLimits, { wholeBelowBytes: 0, wholeAboveShare: 1 });
@@ -530,6 +535,70 @@ describe("readSummaryProjection", () => {
     expect(await source.hasFile(KEY)).toBe(false);
   });
 
+  it("reuses wholeDerivedId when a higher wholeBelowBytes spec or non-range source calls hasSummaryProjection and readSummaryProjection", async () => {
+    const bundle = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [{
+        key: "flp_summary_layout",
+        value: JSON.stringify({ v: 1, rg: [["overview"], ["dims"], ["series5"]] }),
+      }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["overview", "dims", "series5"] },
+        { name: "bucket", type: "TIMESTAMP", data: [new Date(0), new Date(0), new Date(0)] },
+        { name: "field", type: "STRING", data: ["", "", ""] },
+        { name: "value", type: "STRING", data: ["", "", ""] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(1), BigInt(2), BigInt(3)] },
+        { name: "payload", type: "STRING", data: ["a".repeat(400 * 1024), "b".repeat(400 * 1024), "c".repeat(400 * 1024)] },
+      ],
+    });
+    expect(bundle.byteLength).toBeGreaterThan(512 * 1024);
+    expect(bundle.byteLength).toBeLessThan(3.5 * 1024 * 1024);
+
+    const specA = defineSummarySpec({
+      groups: ["overview", "dims", "series5"],
+      columns: ["requests", "payload"],
+      wholeBelowBytes: 512 * 1024,
+    });
+    const specB = defineSummarySpec({
+      groups: ["overview"],
+      columns: ["requests"],
+      wholeBelowBytes: 3.5 * 1024 * 1024,
+    });
+
+    const source = fakeSource(bundle);
+    const file = manifestFile(bundle);
+    const first = await readSummaryProjection(source, file, specA);
+    expect(first.whole).toBe(true);
+    expect(source.net.whole).toEqual([]);
+    expect(await source.hasFile(KEY)).toBe(false);
+    await new Promise((r) => setTimeout(r, 0));
+
+    source.net.ranges.length = 0;
+    source.net.whole.length = 0;
+    expect(await hasSummaryProjection(source, file, specB)).toBe(true);
+    const second = await readSummaryProjection(source, file, specB);
+    expect(second).toMatchObject({ whole: true, cached: true, downloadedBytes: 0 });
+    expect(new Uint8Array(second.parts[0])).toEqual(new Uint8Array(bundle));
+    expect(source.net.ranges).toEqual([]);
+    expect(source.net.whole).toEqual([]);
+    expect(await source.hasFile(KEY)).toBe(false);
+
+    const noRangeSource: SummaryProjectionSource = {
+      cacheScope: source.cacheScope,
+      fetchFile: source.fetchFile,
+      hasFile: source.hasFile,
+      readDerivedFile: source.readDerivedFile,
+    };
+    expect(await hasSummaryProjection(noRangeSource, file, specB)).toBe(true);
+    const third = await readSummaryProjection(noRangeSource, file, specB);
+    expect(third).toMatchObject({ whole: true, cached: true, downloadedBytes: 0 });
+    expect(new Uint8Array(third.parts[0])).toEqual(new Uint8Array(bundle));
+    expect(source.net.whole).toEqual([]);
+    expect(await source.hasFile(KEY)).toBe(false);
+  });
+
   it("falls back to whole-file fetch when coalesced summary wire ranges exceed wholeAboveShare", async () => {
     Object.assign(summaryProjectionLimits, { wholeBelowBytes: 0, wholeAboveShare: 0.6 });
     const source = fakeSource(layoutBytes);
@@ -631,6 +700,78 @@ describe("shared Parquet footer cache", () => {
     await project(file);
     const after = source.net.ranges.filter(([, end]) => end === layoutBytes.byteLength && end > footerStart).length;
     expect(after).toBe(1);
+  });
+
+  it("shares in-memory footer cache and coalesces in-flight footer probes with projectedReader for strong-ETag files while writes stall", async () => {
+    anySize();
+    const file = { ...manifestFile(layoutBytes), etag: '"shared-sf"' };
+    const footerStart = layoutBytes.byteLength - metaOf(layoutBytes).metadata_length - 8;
+
+    let footerRangeCalls = 0;
+    let releaseFooter!: () => void;
+    const footerGate = new Promise<void>((resolve) => {
+      releaseFooter = resolve;
+    });
+    const stalledWrites: Array<Promise<void>> = [];
+    const src: SummaryProjectionSource & { fetchRange: NonNullable<SummaryProjectionSource["fetchRange"]> } = {
+      cacheScope: "shared-sf-scope",
+      fetchFile: async () => ({ bytes: layoutBytes.slice(0), cached: false }),
+      hasFile: async () => false,
+      fetchRange: async (_file, start, end, signal) => {
+        if (end === layoutBytes.byteLength && end > footerStart) {
+          footerRangeCalls += 1;
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => reject(signal?.reason ?? new Error("aborted"));
+            if (signal?.aborted) {
+              onAbort();
+              return;
+            }
+            signal?.addEventListener("abort", onAbort, { once: true });
+            void footerGate.then(() => {
+              signal?.removeEventListener("abort", onAbort);
+              resolve();
+            });
+          });
+        }
+        return layoutBytes.slice(start, end);
+      },
+      readDerivedFile: async () => null,
+      writeDerivedFile: () => {
+        const neverSettled = new Promise<void>(() => {});
+        stalledWrites.push(neverSettled);
+        return neverSettled;
+      },
+    };
+
+    const ctrlA = new AbortController();
+    const ctrlB = new AbortController();
+    const pSummary = readSummaryProjection(src, file, HEAD, ctrlA.signal);
+    const pProj = projectedReader(src, ["bundle", "requests"], ctrlB.signal)(file);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(footerRangeCalls).toBe(1);
+
+    ctrlA.abort(new Error("summary-cancelled"));
+    await expect(pSummary).rejects.toThrow("summary-cancelled");
+    releaseFooter();
+    const projRead = await pProj;
+    expect(projRead.bytes).toBeGreaterThan(0);
+    expect(footerRangeCalls).toBe(1);
+    expect(stalledWrites).toHaveLength(1);
+
+    // Subsequent readSummaryProjection reuses the in-memory footer populated by projectedReader.
+    const sumAfterProj = await readSummaryProjection(src, file, HEAD);
+    expect(sumAfterProj.whole).toBe(false);
+    expect(footerRangeCalls).toBe(1);
+
+    // Warm from readSummaryProjection first, then verify projectedReader hits the same in-memory footer.
+    resetSharedFooterCache();
+    resetSummaryProjectionRangeCache();
+    footerRangeCalls = 0;
+    await readSummaryProjection(src, file, HEAD);
+    expect(footerRangeCalls).toBe(1);
+    const projAfterSum = await projectedReader(src, ["bundle", "requests"])(file);
+    expect(projAfterSum.bytes).toBeGreaterThan(0);
+    expect(footerRangeCalls).toBe(1);
   });
 });
 
@@ -845,7 +986,7 @@ describe("summary byte-range LRU cache", () => {
     expect(ranges).toEqual([]);
 
     const r2Evicted = await readSummaryProjection(src, fileFor("r2"), HEAD);
-    expect(r2Evicted.downloadedBytes).toBe(size);
+    expect(r2Evicted.downloadedBytes).toBe(size - tailLen);
     expect(ranges.length).toBeGreaterThan(0);
 
     bumpStoreMetaEpoch();

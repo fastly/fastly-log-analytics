@@ -8,11 +8,11 @@ import type { ManifestFile } from "./manifest";
 import { readColumns, type DecodedColumns } from "./parquet";
 import {
   assembleProjectedParquet, defaultFooterProbeBytes, fetchCoalescedProjectedRanges, parquetFooterIdentity,
-  planCoalescedProjectedRanges, planParquetProjection, readParquetFooter, SMALL_FOOTER_PROBE_BYTES,
+  planCoalescedProjectedRanges, planParquetProjection, SMALL_FOOTER_PROBE_BYTES,
   SOFT_MERGE_MAX_FILE_RATIO, type CoalesceOptions, type ParquetFooter,
 } from "./parquet-projection";
 import type { DerivedFile } from "./sources";
-import { wholeFileIdentity } from "./projected-read";
+import { evictCachedFooters, readSharedParquetFooter, wholeFileIdentity } from "./projected-read";
 
 /** Columns every summary row is keyed by; a spec reads them whatever else it names. */
 const BASE_COLUMNS = ["bundle", "bucket", "field", "value", "truncated"] as const;
@@ -283,10 +283,14 @@ export async function hasSummaryProjection(
   if (await source.hasFile?.(file.key, {
     identity: wholeFileIdentity(source.cacheScope, file), expectedEtag: file.etag,
   })) return true;
-  if (!source.fetchRange || !source.writeDerivedFile || !(file.size > effectiveWholeBelowBytes(spec))) return false;
+  if (!source.readDerivedFile) return false;
+  const wholeDerivedId = wholeIdentity(source, file);
+  if (!source.fetchRange || !source.writeDerivedFile || !(file.size > effectiveWholeBelowBytes(spec))) {
+    return Boolean(await source.readDerivedFile(file.key, wholeDerivedId));
+  }
   const [parts, derivedWhole] = await Promise.all([
-    source.readDerivedFile?.(file.key, partsIdentity(source, file, spec)),
-    source.readDerivedFile?.(file.key, wholeIdentity(source, file)),
+    source.readDerivedFile(file.key, partsIdentity(source, file, spec)),
+    source.readDerivedFile(file.key, wholeDerivedId),
   ]);
   return Boolean(parts || derivedWhole);
 }
@@ -401,8 +405,25 @@ export async function readSummaryProjection(
       throw abortError();
     }
   };
-  const whole = async (): Promise<SummaryProjection> => {
+  const wholeDerivedId = wholeIdentity(source, file);
+  const whole = async (checkDerived = false): Promise<SummaryProjection> => {
     assertProjectionActive();
+    if (checkDerived && source.readDerivedFile) {
+      const [hasWhole, derivedWhole] = await Promise.all([
+        source.hasFile
+          ? source.hasFile(file.key, {
+              identity: wholeFileIdentity(source.cacheScope, file), expectedEtag: file.etag,
+            })
+          : Promise.resolve(false),
+        source.readDerivedFile(file.key, wholeDerivedId),
+      ]);
+      assertProjectionActive();
+      if (!hasWhole && derivedWhole) {
+        const rawWhole = await derivedWhole.bytes();
+        assertProjectionActive();
+        return { parts: [rawWhole], whole: true, cached: true, downloadedBytes: 0 };
+      }
+    }
     const { bytes, cached, cdn } = await fetchLanes.run("summary", async () => {
       assertProjectionActive();
       return source.fetchFile(file.key, signal, {
@@ -414,18 +435,16 @@ export async function readSummaryProjection(
   };
   const { fetchRange, readDerivedFile, writeDerivedFile } = source;
   if (!fetchRange || !readDerivedFile || !writeDerivedFile || !(file.size > effectiveWholeBelowBytes(spec))) {
-    return whole();
+    return whole(true);
   }
   assertProjectionActive();
   const partsId = partsIdentity(source, file, spec);
   const footerId = parquetFooterIdentity(source.cacheScope, file);
-  const wholeDerivedId = wholeIdentity(source, file);
-  const [hasWhole, stored, cachedFooter, derivedWhole] = await Promise.all([
+  const [hasWhole, stored, derivedWhole] = await Promise.all([
     source.hasFile ? source.hasFile(file.key, {
       identity: wholeFileIdentity(source.cacheScope, file), expectedEtag: file.etag,
     }) : Promise.resolve(false),
     readDerivedFile(file.key, partsId),
-    readDerivedFile(file.key, footerId),
     readDerivedFile(file.key, wholeDerivedId),
   ]);
   assertProjectionActive();
@@ -509,27 +528,45 @@ export async function readSummaryProjection(
     }
     return out.buffer;
   };
-  const tailStart = cachedFooter ? Number(cachedFooter.meta) : NaN;
-  const tail = cachedFooter && Number.isSafeInteger(tailStart) && tailStart >= 0
-    ? { start: tailStart, bytes: await cachedFooter.bytes() } : null;
-  assertProjectionActive();
   const isLooseSummary = file.key.includes("/summary=") || file.key.startsWith("summary=");
   const footerProbeBytes =
     isLooseSummary && file.size < 1024 * 1024
       ? SMALL_FOOTER_PROBE_BYTES
       : defaultFooterProbeBytes(file.size);
-  const footer = await readParquetFooter(file.size, (start, end) =>
-    tail && start >= tail.start && end <= tail.start + tail.bytes.byteLength
-      ? Promise.resolve(tail.bytes.slice(start - tail.start, end - tail.start)) : read(start, end),
-    footerProbeBytes);
+  const { footer } = await readSharedParquetFooter({
+    fileKey: file.key,
+    size: file.size,
+    footerKey: footerId,
+    readDerivedFile,
+    writeDerivedFile,
+    fetchRange: (start, end, sharedSignal) =>
+      fetchLanes.run("summary", async () => {
+        if (entryStoreEpoch !== currentStoreMetaEpoch()) throw abortError();
+        sharedSignal.throwIfAborted();
+        let bytes: ArrayBuffer;
+        try {
+          bytes = await fetchRange(file, start, end, sharedSignal, "high");
+        } catch (error) {
+          if (file.etag && !sharedSignal.aborted && entryStoreEpoch === currentStoreMetaEpoch()) {
+            evictFileRanges(footerId);
+            evictCachedFooters(file.key);
+          }
+          throw error;
+        }
+        if (entryStoreEpoch !== currentStoreMetaEpoch()) throw abortError();
+        sharedSignal.throwIfAborted();
+        downloadedBytes += bytes.byteLength;
+        return bytes;
+      }, sharedSignal),
+    signal,
+    canPersist: () => !signal?.aborted && entryStoreEpoch === currentStoreMetaEpoch(),
+    cacheInMemory: Boolean(file.etag),
+    probeBytes: footerProbeBytes,
+  });
   assertProjectionActive();
-  const footerWrite = !tail && footer.tail
-    ? writeDerivedFile(file.key, footerId, footer.tail.bytes, String(footer.tail.start)).catch(() => {})
-    : null;
   const plan = planSummary(footer, spec);
   if (plan.kind === "whole") {
-    void footerWrite;
-    const knownTail = tail && (!footer.tail || tail.start < footer.tail.start) ? tail : footer.tail;
+    const knownTail = footer.tail;
     if (!knownTail) return whole();
     let full: ArrayBuffer;
     if (knownTail.start === 0) {

@@ -3,10 +3,12 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { createNodeBackend } from "./duckdb";
 import {
+  defaultFooterProbeBytes,
   parquetFooterIdentity,
   planParquetProjection,
   readParquetFooter,
   readsWholeFirst,
+  SMALL_FOOTER_PROBE_BYTES,
   wholeReadLimits,
 } from "./parquet-projection";
 import {
@@ -637,5 +639,35 @@ describe("projectedReader residual compact deduplication", () => {
     });
     expect(afterReset.fromCache).toBe(false);
     expect(footerRangeCalls).toBe(3);
+  });
+
+  it("honors optional probeBytes in readSharedParquetFooter and defaults to defaultFooterProbeBytes(size)", async () => {
+    const { bytes } = makeLargeCompact({ rowGroups: 2, rowGroupSize: 100, noiseWidth: 200 });
+    const size = 400 * 1024;
+    const probeSizes: number[] = [];
+    const fetchTail = async (start: number, end: number) => {
+      probeSizes.push(end - start);
+      return bytes.slice(bytes.byteLength - (end - start));
+    };
+
+    await readSharedParquetFooter({
+      fileKey: "processed/summary/request/summary=small-probe.parquet",
+      size,
+      footerKey: "footer-explicit-probe",
+      fetchRange: fetchTail,
+      cacheInMemory: false,
+      probeBytes: SMALL_FOOTER_PROBE_BYTES,
+    });
+    expect(probeSizes[0]).toBe(SMALL_FOOTER_PROBE_BYTES);
+
+    probeSizes.length = 0;
+    await readSharedParquetFooter({
+      fileKey: "processed/summary_bundle/request/hour_bundle=default-probe.parquet",
+      size,
+      footerKey: "footer-default-probe",
+      fetchRange: fetchTail,
+      cacheInMemory: false,
+    });
+    expect(probeSizes[0]).toBe(defaultFooterProbeBytes(size));
   });
 });
