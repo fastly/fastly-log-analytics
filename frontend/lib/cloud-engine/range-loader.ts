@@ -17,14 +17,17 @@ import {
   type ParquetFooter, type ParquetProjection, type RowGroupFilterPredicate,
 } from "./dashboard/parquet-projection";
 import {
+  derivedProjectionIdentity,
   derivedWholeIdentity,
   effectiveProjectedColumnCount,
   prefersWholeForWideProjection,
+  readPersistentRange,
   readSharedParquetFooter,
   readWholeWithTailStitch,
   resetProjectedReadCache,
   WIDE_PROJECTION_MIN_COLUMNS,
   wholeFileIdentity,
+  writePersistentRange,
 } from "./dashboard/projected-read";
 import { beginCloudLoading } from "./loading-progress";
 import { fetchLanes, rawLaneForBytes } from "./fetch-lanes";
@@ -594,6 +597,7 @@ export async function ensureCloudRange(
           wholeKey: wholeFileIdentity(wholeScope, file, datasets[index]),
           derivedWholeKey: derivedWholeIdentity(wholeScope, file, datasets[index]),
           footerKey: parquetFooterIdentity(wholeScope, file),
+          derivedProjectionKey: columns ? derivedProjectionIdentity(wholeScope, file, [...columns]) : null,
           scopedKey: JSON.stringify([...identity,
             ...columns ? ["projection", ...[...columns].sort()] : []]),
         };
@@ -662,6 +666,7 @@ export async function ensureCloudRange(
       end: number,
       flightSignal: AbortSignal,
       canPersist: () => boolean,
+      persistRange = true,
     ): Promise<{ bytes: ArrayBuffer; networkBytes: number }> => {
       if (!file.etag) {
         const bytes = await fetchRangeWithSignal(file, start, end, flightSignal);
@@ -677,9 +682,33 @@ export async function ensureCloudRange(
           networkBytes: 0,
         };
       }
+      const persistedFull = await readPersistentRange(
+        wholeScope,
+        fileSource.readDerivedFile,
+        file,
+        start,
+        end,
+        flightSignal,
+      );
+      if (persistedFull) {
+        if (canPersist() && !flightSignal.aborted) rememberRange(fileId, start, end, persistedFull);
+        return { bytes: persistedFull, networkBytes: 0 };
+      }
       if (savedBytes < MIN_CACHED_RANGE_SAVINGS_BYTES) {
         const bytes = await fetchRangeWithSignal(file, start, end, flightSignal);
-        if (canPersist() && !flightSignal.aborted) rememberRange(fileId, start, end, bytes);
+        if (canPersist() && !flightSignal.aborted) {
+          rememberRange(fileId, start, end, bytes);
+          if (persistRange) {
+            void writePersistentRange(
+              wholeScope,
+              fileSource.writeDerivedFile,
+              file,
+              start,
+              end,
+              bytes,
+            )?.catch?.(() => {});
+          }
+        }
         return { bytes, networkBytes: bytes.byteLength };
       }
       const stitchCacheable = length <= MAX_MEMORY_RANGE_ENTRY_BYTES && parts.every(
@@ -694,10 +723,34 @@ export async function ensureCloudRange(
       const resolved = await Promise.all(parts.map(async (part, index) => {
         const snap = snapshots[index];
         if (snap) return snap;
+        const persistedPart = await readPersistentRange(
+          wholeScope,
+          fileSource.readDerivedFile,
+          file,
+          part.start,
+          part.end,
+          flightSignal,
+        );
+        if (persistedPart) {
+          if (!stitchCacheable && canPersist() && !flightSignal.aborted) {
+            rememberRange(fileId, part.start, part.end, persistedPart);
+          }
+          return persistedPart;
+        }
         const buf = await fetchRangeWithSignal(file, part.start, part.end, flightSignal);
         networkBytes += buf.byteLength;
         if (!stitchCacheable && canPersist() && !flightSignal.aborted) {
           rememberRange(fileId, part.start, part.end, buf);
+          if (persistRange) {
+            void writePersistentRange(
+              wholeScope,
+              fileSource.writeDerivedFile,
+              file,
+              part.start,
+              part.end,
+              buf,
+            )?.catch?.(() => {});
+          }
         }
         return buf;
       }));
@@ -707,6 +760,16 @@ export async function ensureCloudRange(
       }
       if (stitchCacheable && canPersist() && !flightSignal.aborted) {
         rememberRange(fileId, start, end, out.buffer);
+        if (persistRange) {
+          void writePersistentRange(
+            wholeScope,
+            fileSource.writeDerivedFile,
+            file,
+            start,
+            end,
+            out.buffer,
+          )?.catch?.(() => {});
+        }
       }
       return { bytes: out.buffer, networkBytes };
     };
@@ -979,7 +1042,7 @@ export async function ensureCloudRange(
           if (earlyOverBudget) return;
           generation.assertCurrent();
           downloads.signal.throwIfAborted();
-          const stored = await fileSource.readDerivedFile(file.key, file.scopedKey);
+          const stored = await fileSource.readDerivedFile(file.key, file.derivedProjectionKey!);
           generation.assertCurrent();
           downloads.signal.throwIfAborted();
           if (stored) {
@@ -1088,12 +1151,13 @@ export async function ensureCloudRange(
             file.scopedKey = JSON.stringify([
               ...file.identity, "projection", ...[...file.columns!].sort(), { rowGroups: plan.rowGroups },
             ]);
+            file.derivedProjectionKey = derivedProjectionIdentity(wholeScope, file, [...file.columns!], plan.rowGroups);
             if (engine.getFileMeta(file.scopedKey)) {
               skippedListedBytes += file.size;
               probedCount += 1;
               return;
             }
-            const prunedStored = await fileSource.readDerivedFile(file.key, file.scopedKey);
+            const prunedStored = await fileSource.readDerivedFile(file.key, file.derivedProjectionKey!);
             generation.assertCurrent();
             downloads.signal.throwIfAborted();
             if (prunedStored) {
@@ -1262,7 +1326,7 @@ export async function ensureCloudRange(
           downloads.signal,
           canPersistDerived,
           async (sharedSignal, canPersist) => {
-            const latestStored = await fileSource.readDerivedFile(file.key, file.scopedKey);
+            const latestStored = await fileSource.readDerivedFile(file.key, file.derivedProjectionKey!);
             sharedSignal.throwIfAborted();
             if (latestStored) {
               const presentColumns: unknown = JSON.parse(latestStored.meta);
@@ -1305,7 +1369,7 @@ export async function ensureCloudRange(
                     fetched = await readWholeWithTailStitch({
                       file,
                       tail: plan.footer.tail,
-                      fetchHead: (start, end) => fetchCachedRange(file, start, end, sharedSignal, canPersist),
+                      fetchHead: (start, end) => fetchCachedRange(file, start, end, sharedSignal, canPersist, false),
                       fetchWhole: () => fetchWholeWithSignal(file, sharedSignal),
                       signal: sharedSignal,
                       onStitched: (stitchedBytes) => {
@@ -1335,7 +1399,7 @@ export async function ensureCloudRange(
             });
             const bytes = assembleProjectedParquet(plan, parts);
             if (canPersist()) {
-              void fileSource.writeDerivedFile(file.key, file.scopedKey, bytes, JSON.stringify(plan.presentColumns));
+              void fileSource.writeDerivedFile(file.key, file.derivedProjectionKey!, bytes, JSON.stringify(plan.presentColumns));
             }
             return { bytes, cached: downloaded === 0, downloaded, presentColumns: plan.presentColumns };
           },

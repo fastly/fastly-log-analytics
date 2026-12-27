@@ -46,7 +46,14 @@ import {
   shouldFallbackToWhole,
   wholeReadLimits,
 } from "./dashboard/parquet-projection";
-import { derivedWholeIdentity, wholeFileIdentity } from "./dashboard/projected-read";
+import {
+  derivedProjectionIdentity,
+  derivedWholeIdentity,
+  MIN_PERSISTENT_RANGE_BYTES,
+  persistentRangeIdentity,
+  projectedReader,
+  wholeFileIdentity,
+} from "./dashboard/projected-read";
 import { queryRumWireFromRollup } from "./rum-rollup";
 import { valueScanColumns } from "./value";
 import { assetsScanColumns } from "./assets";
@@ -5095,5 +5102,207 @@ describe("packFileChunks", () => {
     expect(invertedParent![0].to).toBe(parentFrom);
     expect(invertedParent![1].from).toBe("2026-12-26T01:00:00.000Z");
     expect(invertedParent![1].to).toBe("2026-12-26T02:00:00.000Z");
+  });
+});
+
+describe("cross-reload unified derived projection and persistent byte-range cache", () => {
+  const makeWideCompact = (statusValue = 200) => {
+    const rowGroupSize = 1000;
+    const rowGroups = 2;
+    const totalRows = rowGroupSize * rowGroups;
+    let seed = 99;
+    const noise = (length: number) => Array.from({ length }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return String.fromCharCode(33 + (seed % 90));
+    }).join("");
+    const startMs = Date.parse(from);
+    const bytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(startMs + i * 1000)) },
+        { name: "status", type: "INT32", data: Array.from({ length: totalRows }, () => statusValue) },
+        { name: "ua", type: "STRING", data: Array.from({ length: totalRows }, () => noise(900)) },
+        { name: "filler_1", type: "STRING", data: Array.from({ length: totalRows }, () => noise(900)) },
+        { name: "filler_2", type: "STRING", data: Array.from({ length: totalRows }, () => noise(900)) },
+        { name: "filler_3", type: "STRING", data: Array.from({ length: totalRows }, () => noise(900)) },
+        { name: "url", type: "STRING", data: Array.from({ length: totalRows }, () => noise(900)) },
+      ],
+    });
+    return { bytes, totalRows, startMs, endMs: startMs + totalRows * 1000 };
+  };
+
+  it.each([undefined, "svc-a"] as const)(
+    "reuses dashboard-projection-v2 written by projectedReader in ensureCloudRange (serviceId=%s) with zero footer or data fetches",
+    async (serviceId) => {
+      const { bytes, totalRows, startMs, endMs } = makeWideCompact();
+      const entry: ManifestFile = {
+        ...file,
+        key: `processed/request/year=2026/month=11/day=01/compact=unified-${serviceId ?? "none"}.parquet`,
+        start: new Date(startMs).toISOString(),
+        end: new Date(endMs).toISOString(),
+        size: bytes.byteLength,
+        rows: totalRows,
+        etag: `"unified-${serviceId ?? "none"}"`,
+      };
+      let rangeCalls = 0;
+      source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => {
+        rangeCalls += 1;
+        return bytes.slice(start, end);
+      });
+      source.fetchFile.mockImplementation(async () => ({ bytes: bytes.slice(0), cached: false }));
+      vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
+
+      const cleanSource = cloudFileSource(serviceId);
+      const cleanCols = ["timestamp", "status", "ua"];
+      await (await projectedReader(cleanSource, cleanCols)(entry)).read();
+      expect(rangeCalls).toBeGreaterThan(0);
+
+      const expectedScope = serviceId ? `fixture-session:${serviceId}` : "fixture-session";
+      expect(derived.has(JSON.stringify([entry.key, derivedProjectionIdentity(expectedScope, entry, cleanCols)]))).toBe(true);
+
+      // Simulate full page.goto() reload wiping all in-memory caches and DuckDB state.
+      resetRangeLoaderCache();
+      await getDuckDBEngine().reset();
+      rangeCalls = 0;
+      source.fetchFile.mockClear();
+
+      const filtered = await ensureCloudRange(from, to, signal, ["request"], {
+        ...(serviceId ? { serviceId } : {}),
+        projection: {
+          columns: ["ua", "timestamp", "status"],
+          filters: [{ field: "status", mode: "include", values: ["200"] }],
+        },
+      });
+      expect(await filtered.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: totalRows }]);
+      filtered.release?.();
+      expect(rangeCalls).toBe(0);
+      expect(source.fetchFile).not.toHaveBeenCalled();
+    },
+  );
+
+  it("shares persistent byte ranges between clean projectedReader and filtered ensureCloudRange across reload for different column sets", async () => {
+    const { bytes, totalRows, startMs, endMs } = makeWideCompact();
+    const entry: ManifestFile = {
+      ...file,
+      key: "processed/request/year=2026/month=11/day=01/compact=clean-to-filtered-range.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"c2f-range-1"',
+    };
+    const firstDataRanges: Array<{ start: number; end: number }> = [];
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => {
+      if (end < bytes.byteLength) firstDataRanges.push({ start, end });
+      return bytes.slice(start, end);
+    });
+    source.fetchFile.mockImplementation(async () => ({ bytes: bytes.slice(0), cached: false }));
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
+
+    await (await projectedReader(cloudFileSource("svc-r"), ["timestamp", "status", "ua"])(entry)).read();
+    const persistedRanges = firstDataRanges.filter((r) => r.end - r.start >= MIN_PERSISTENT_RANGE_BYTES);
+    expect(persistedRanges.length).toBeGreaterThan(0);
+    for (const r of persistedRanges) {
+      expect(derived.has(JSON.stringify([entry.key, persistentRangeIdentity("fixture-session:svc-r", entry, r.start, r.end)]))).toBe(true);
+    }
+
+    // Full reload wipes rangeLru, footerLru, and DuckDB.
+    resetRangeLoaderCache();
+    await getDuckDBEngine().reset();
+    const secondDataRanges: Array<{ start: number; end: number }> = [];
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => {
+      if (end < bytes.byteLength) secondDataRanges.push({ start, end });
+      return bytes.slice(start, end);
+    });
+
+    const filtered = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "svc-r",
+      projection: {
+        columns: ["timestamp", "status", "ua", "url"],
+        filters: [{ field: "status", mode: "include", values: ["200"] }],
+      },
+    });
+    expect(await filtered.executeSql("SELECT count(*)::INT AS n, count(url)::INT AS u FROM requests"))
+      .toEqual([{ n: totalRows, u: totalRows }]);
+    filtered.release?.();
+
+    const firstSet = new Set(persistedRanges.map((r) => `${r.start}-${r.end}`));
+    expect(secondDataRanges.filter((r) => firstSet.has(`${r.start}-${r.end}`))).toEqual([]);
+    expect(secondDataRanges.length).toBeGreaterThan(0);
+  });
+
+  it("isolates range-loader persistent ranges by etag/scope and skips persisting ranges on tail-stitch derivedWhole", async () => {
+    const { bytes, totalRows, startMs, endMs } = makeWideCompact(200);
+    const { bytes: bytesV2 } = makeWideCompact(503);
+    const entry: ManifestFile = {
+      ...file,
+      key: "processed/request/year=2026/month=11/day=01/compact=rl-range-iso.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"rl-iso-1"',
+    };
+    const hasRangeFor = (key: string) =>
+      [...derived.keys()].some((k) => k.startsWith(JSON.stringify([key]).slice(0, -1)) && k.includes("parquet-range-v1"));
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => bytes.slice(start, end));
+    source.fetchFile.mockImplementation(async () => ({ bytes: bytes.slice(0), cached: false }));
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
+
+    const r1 = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "svc-a",
+      projection: { columns: ["timestamp", "status", "ua"] },
+    });
+    r1.release?.();
+    expect(hasRangeFor(entry.key)).toBe(true);
+
+    // Changing etag must miss cached ranges and serve status=503.
+    resetRangeLoaderCache();
+    await getDuckDBEngine().reset();
+    const entryV2 = { ...entry, size: bytesV2.byteLength, etag: '"rl-iso-2"' };
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => bytesV2.slice(start, end));
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [entryV2], complete: true });
+    const r2 = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "svc-a",
+      projection: { columns: ["timestamp", "status", "ua", "url"] },
+    });
+    expect(await r2.executeSql("SELECT DISTINCT status FROM requests")).toEqual([{ status: 503 }]);
+    r2.release?.();
+
+    // Changing serviceId must NOT reuse svc-a ranges.
+    resetRangeLoaderCache();
+    await getDuckDBEngine().reset();
+    const svcBRanges: Array<{ start: number; end: number }> = [];
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => {
+      if (end < bytesV2.byteLength) svcBRanges.push({ start, end });
+      return bytesV2.slice(start, end);
+    });
+    const rB = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "svc-b",
+      projection: { columns: ["timestamp", "status", "ua", "url"] },
+    });
+    expect(await rB.executeSql("SELECT DISTINCT status FROM requests")).toEqual([{ status: 503 }]);
+    rB.release?.();
+    expect(svcBRanges.length).toBeGreaterThan(0);
+
+    // Tail-stitch (derivedWhole) must NOT double-store parquet-range-v1 entries.
+    resetRangeLoaderCache();
+    await getDuckDBEngine().reset();
+    derived.clear();
+    const stitchEntry: ManifestFile = {
+      ...entry,
+      key: "processed/request/year=2026/month=11/day=01/compact=rl-stitch-no-range.parquet",
+      etag: '"rl-stitch-1"',
+    };
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => bytes.slice(start, end));
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [stitchEntry], complete: true });
+    const stitched = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "svc-a",
+      projection: { columns: ["timestamp", "status", "ua", "filler_1", "filler_2", "filler_3", "url"] },
+    });
+    stitched.release?.();
+    expect(derived.has(JSON.stringify([stitchEntry.key, derivedWholeIdentity("fixture-session:svc-a", stitchEntry, "request")]))).toBe(true);
+    expect(hasRangeFor(stitchEntry.key)).toBe(false);
   });
 });

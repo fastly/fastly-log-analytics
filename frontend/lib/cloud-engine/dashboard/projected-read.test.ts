@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { createNodeBackend } from "./duckdb";
 import {
@@ -12,16 +12,24 @@ import {
   wholeReadLimits,
 } from "./parquet-projection";
 import {
+  derivedProjectionIdentity,
   derivedWholeIdentity,
   effectiveProjectedColumnCount,
   evictCachedFooters,
+  MAX_PERSISTENT_RANGE_BYTES,
+  MIN_PERSISTENT_RANGE_BYTES,
+  persistentRangeIdentity,
   prefersWholeForWideProjection,
   projectedReader,
+  readPersistentRange,
   readSharedParquetFooter,
   resetProjectedReadCache,
   wholeFileIdentity,
+  writePersistentRange,
   type ProjectionSource,
 } from "./projected-read";
+import { DERIVED_BYTES_HEADER, STORE_META_CACHE } from "./file-store";
+import { browserSource, CACHE_NAME, getStoreStats } from "./sources";
 import type { ManifestFile } from "./manifest";
 
 const tableRows = (table: unknown) => (table as { toArray(): Record<string, unknown>[] }).toArray();
@@ -743,5 +751,389 @@ describe("projectedReader residual compact deduplication", () => {
     const rangeCase = createMockCacheSource({ current: bytes }, "sess:svc-nodup");
     await (await projectedReader(rangeCase.source, ["timestamp", "status"], undefined, { fromMs: startMs + 1000, toMs: endMs })(rangeEntry)).read();
     expect(hasProjectionFor(rangeCase.derived, rangeEntry.key)).toBe(true);
+  });
+});
+
+function makeWideRangeCompact(options?: { statusValue?: number; rowGroupSize?: number; rowGroups?: number; noiseWidth?: number }) {
+  const rowGroupSize = options?.rowGroupSize ?? 1000;
+  const rowGroups = options?.rowGroups ?? 2;
+  const totalRows = rowGroupSize * rowGroups;
+  const noiseWidth = options?.noiseWidth ?? 900;
+  const statusValue = options?.statusValue ?? 200;
+  const startMs = Date.parse("2026-12-24T00:00:00Z");
+  const bytes = parquetWriteBuffer({
+    codec: "UNCOMPRESSED",
+    rowGroupSize,
+    columnData: [
+      { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(startMs + i * 1000)) },
+      { name: "status", type: "INT32", data: Array.from({ length: totalRows }, () => statusValue) },
+      { name: "shared_wide", type: "STRING", data: Array.from({ length: totalRows }, () => noise(noiseWidth)) },
+      { name: "filler_1", type: "STRING", data: Array.from({ length: totalRows }, () => noise(noiseWidth)) },
+      { name: "filler_2", type: "STRING", data: Array.from({ length: totalRows }, () => noise(noiseWidth)) },
+      { name: "filler_3", type: "STRING", data: Array.from({ length: totalRows }, () => noise(noiseWidth)) },
+      { name: "col_c", type: "STRING", data: Array.from({ length: totalRows }, () => noise(noiseWidth)) },
+    ],
+  });
+  return { bytes, startMs, endMs: startMs + totalRows * 1000, totalRows };
+}
+
+function makeFakeCacheStorage() {
+  const stores = new Map<string, Map<string, { body: ArrayBuffer; status: number; headers: Headers }>>();
+  const ensureStore = (name: string) => {
+    let store = stores.get(name);
+    if (!store) {
+      store = new Map();
+      stores.set(name, store);
+    }
+    return store;
+  };
+  const cacheFor = (name: string) => {
+    const store = ensureStore(name);
+    return {
+      store,
+      match: async (url: string) => {
+        const entry = store.get(url);
+        return entry ? new Response(entry.body.slice(0), { status: entry.status, headers: entry.headers }) : undefined;
+      },
+      put: async (url: string, res: Response) => {
+        const body = await res.arrayBuffer();
+        store.set(url, { body, status: res.status, headers: new Headers(res.headers) });
+      },
+      delete: async (url: string) => store.delete(url),
+      keys: async () => [...store.keys()].map((url) => ({ url })),
+    };
+  };
+  vi.stubGlobal("caches", {
+    open: async (name: string) => cacheFor(name),
+    keys: async () => [...stores.keys()],
+    delete: async (name: string) => stores.delete(name),
+  });
+  return { stores, cacheFor };
+}
+
+describe("persistent byte-range cache and unified projection identity", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("normalizes trailing colon, deduplicates/sorts columns, and isolates projection/range keys by scope, revision, and rowGroups", () => {
+    const entry: ManifestFile = {
+      key: "processed/request/year=2026/month=12/day=24/compact=key-test.parquet",
+      start: "2026-12-24T00:00:00.000Z",
+      end: "2026-12-24T01:00:00.000Z",
+      size: 1024 * 1024,
+      rows: 100,
+      etag: '"etag-v1"',
+      schema_version: "2",
+    };
+
+    expect(derivedProjectionIdentity("sess:", entry, ["url", "timestamp", "url"]))
+      .toBe(derivedProjectionIdentity("sess", entry, ["timestamp", "url"]));
+    expect(derivedProjectionIdentity("sess:svc-a", entry, ["timestamp", "url"]))
+      .not.toBe(derivedProjectionIdentity("sess:svc-b", entry, ["timestamp", "url"]));
+    expect(derivedProjectionIdentity("sess:svc-a", entry, ["timestamp", "url"], [0, 2]))
+      .not.toBe(derivedProjectionIdentity("sess:svc-a", entry, ["timestamp", "url"]));
+    expect(derivedProjectionIdentity("sess:svc-a", entry, ["timestamp", "url"]))
+      .not.toBe(derivedProjectionIdentity("sess:svc-a", { ...entry, etag: '"etag-v2"' }, ["timestamp", "url"]));
+    expect(derivedProjectionIdentity("sess:svc-a", entry, ["timestamp", "url"]))
+      .not.toBe(derivedProjectionIdentity("sess:svc-a", { ...entry, size: entry.size + 1 }, ["timestamp", "url"]));
+    expect(derivedProjectionIdentity("sess:svc-a", entry, ["timestamp", "url"]))
+      .not.toBe(derivedProjectionIdentity("sess:svc-a", { ...entry, schema_version: "3" }, ["timestamp", "url"]));
+
+    expect(persistentRangeIdentity("sess:", entry, 0, 65536))
+      .toBe(persistentRangeIdentity("sess", entry, 0, 65536));
+    expect(persistentRangeIdentity("sess:svc-a", entry, 0, 65536))
+      .not.toBe(persistentRangeIdentity("sess:svc-b", entry, 0, 65536));
+    expect(persistentRangeIdentity("sess:svc-a", entry, 0, 65536))
+      .not.toBe(persistentRangeIdentity("sess:svc-a", { ...entry, etag: '"etag-v2"' }, 0, 65536));
+    expect(persistentRangeIdentity("sess:svc-a", entry, 0, 65536))
+      .not.toBe(persistentRangeIdentity("sess:svc-a", { ...entry, size: entry.size + 1 }, 0, 65536));
+    expect(persistentRangeIdentity("sess:svc-a", entry, 0, 65536))
+      .not.toBe(persistentRangeIdentity("sess:svc-a", { ...entry, schema_version: "3" }, 0, 65536));
+    expect(persistentRangeIdentity("sess:svc-a", entry, 0, 65536))
+      .not.toBe(persistentRangeIdentity("sess:svc-a", entry, 0, 65537));
+  });
+
+  it("reuses persisted coalesced byte ranges across reload for different column sets with zero duplicate fetchRange calls", async () => {
+    const { bytes, startMs, endMs, totalRows } = makeWideRangeCompact();
+    expect(bytes.byteLength).toBeGreaterThan(6 * 1024 * 1024);
+
+    const entry: ManifestFile = {
+      key: "processed/request/year=2026/month=12/day=24/compact=persist-range-reload.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"etag-persist-1"',
+    };
+
+    const sharedDerived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const sharedWhole = new Map<string, ArrayBuffer>();
+    const first = createMockCacheSource({ current: bytes }, "sess:svc-a", { sharedDerived, sharedWhole });
+    const res1 = await (await projectedReader(first.source, ["timestamp", "status", "shared_wide"])(entry)).read();
+    expect(first.stats.dataRangeCalls.length).toBeGreaterThan(0);
+    expect(first.stats.wholeCalls).toBe(0);
+    const firstRanges = first.stats.dataRangeCalls.filter(
+      (r) => r.end - r.start >= MIN_PERSISTENT_RANGE_BYTES && r.end - r.start <= MAX_PERSISTENT_RANGE_BYTES,
+    );
+    expect(firstRanges.length).toBeGreaterThan(0);
+    for (const r of firstRanges) {
+      expect(sharedDerived.has(JSON.stringify([entry.key, persistentRangeIdentity("sess:svc-a", entry, r.start, r.end)]))).toBe(true);
+    }
+    expect(await query({ "r1.parquet": res1.bytes }, "SELECT count(*)::INT AS n FROM 'r1.parquet'"))
+      .toEqual([{ n: totalRows }]);
+
+    // Simulate full page.goto() reload: clear all in-memory caches and construct a fresh source.
+    resetProjectedReadCache();
+    const second = createMockCacheSource({ current: bytes }, "sess:svc-a", { sharedDerived, sharedWhole });
+    const res2 = await (await projectedReader(second.source, ["timestamp", "status", "shared_wide", "col_c"])(entry)).read();
+    expect(second.stats.wholeCalls).toBe(0);
+    const firstRangeSet = new Set(firstRanges.map((r) => `${r.start}-${r.end}`));
+    const dupes = second.stats.dataRangeCalls.filter((r) => firstRangeSet.has(`${r.start}-${r.end}`));
+    expect(dupes).toEqual([]);
+    // Only the new col_c ranges were fetched over the network.
+    expect(second.stats.dataRangeCalls.length).toBeGreaterThan(0);
+    expect(second.stats.dataRangeBytes).toBeLessThan(res2.bytes.byteLength);
+    expect(await query({ "r2.parquet": res2.bytes }, "SELECT count(*)::INT AS n, count(col_c)::INT AS c FROM 'r2.parquet'"))
+      .toEqual([{ n: totalRows, c: totalRows }]);
+  });
+
+  it("enforces 32 KiB..4 MiB bounds, isolates etag/scope/serviceId, and never double-stores ranges on whole or derivedWhole", async () => {
+    const { bytes, startMs, endMs, totalRows } = makeWideRangeCompact();
+    const entry: ManifestFile = {
+      key: "processed/request/year=2026/month=12/day=24/compact=bounds.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"etag-bounds-1"',
+    };
+
+    const hasRangeFor = (map: Map<string, { bytes: ArrayBuffer; meta: string }>, key: string) =>
+      [...map.keys()].some((k) => k.startsWith(JSON.stringify([key]).slice(0, -1)) && k.includes("parquet-range-v1"));
+
+    // 1. Range strictly under 32 KiB is NOT persisted; 32 KiB exact IS persisted.
+    const smallShared = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const smallCase = createMockCacheSource({ current: bytes }, "sess:svc-a", { sharedDerived: smallShared });
+    const footer = await readParquetFooter(bytes.byteLength, async (s, e) => bytes.slice(s, e));
+    const smallEnd = MIN_PERSISTENT_RANGE_BYTES - 1;
+    const exactStart = footer.metadata.row_groups[0].columns[0].meta_data!.data_page_offset;
+    expect(exactStart).toBeDefined();
+    // Seed a sub-32KiB read via narrow timestamp+status projection, then check only >=32KiB persisted.
+    await (await projectedReader(smallCase.source, ["status"])(entry)).read();
+    for (const [k, v] of smallShared.entries()) {
+      if (k.includes("parquet-range-v1")) {
+        expect(v.bytes.byteLength).toBeGreaterThanOrEqual(MIN_PERSISTENT_RANGE_BYTES);
+        expect(v.bytes.byteLength).toBeLessThanOrEqual(MAX_PERSISTENT_RANGE_BYTES);
+      }
+    }
+    expect(smallEnd).toBe(32 * 1024 - 1);
+
+    // Directly verify exact 32 KiB / 4 MiB persistence boundaries (32 KiB - 1 and 4 MiB + 1 skipped).
+    const boundaryShared = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const boundaryCase = createMockCacheSource({ current: bytes }, "sess:svc-a", { sharedDerived: boundaryShared });
+    const boundaryEntry: ManifestFile = {
+      ...entry,
+      key: "processed/request/year=2026/month=12/day=24/compact=boundary-exact.parquet",
+      size: 10 * 1024 * 1024,
+      etag: '"etag-b-exact"',
+    };
+    expect(writePersistentRange("sess:svc-a", boundaryCase.source.writeDerivedFile, boundaryEntry, 0, MIN_PERSISTENT_RANGE_BYTES - 1, new ArrayBuffer(MIN_PERSISTENT_RANGE_BYTES - 1))).toBeUndefined();
+    await writePersistentRange("sess:svc-a", boundaryCase.source.writeDerivedFile, boundaryEntry, 0, MIN_PERSISTENT_RANGE_BYTES, new Uint8Array(MIN_PERSISTENT_RANGE_BYTES).fill(1).buffer);
+    await writePersistentRange("sess:svc-a", boundaryCase.source.writeDerivedFile, boundaryEntry, 0, MAX_PERSISTENT_RANGE_BYTES, new Uint8Array(MAX_PERSISTENT_RANGE_BYTES).fill(2).buffer);
+    expect(writePersistentRange("sess:svc-a", boundaryCase.source.writeDerivedFile, boundaryEntry, 0, MAX_PERSISTENT_RANGE_BYTES + 1, new ArrayBuffer(MAX_PERSISTENT_RANGE_BYTES + 1))).toBeUndefined();
+    expect(await readPersistentRange("sess:svc-a", boundaryCase.source.readDerivedFile, boundaryEntry, 0, MIN_PERSISTENT_RANGE_BYTES - 1)).toBeNull();
+    expect((await readPersistentRange("sess:svc-a", boundaryCase.source.readDerivedFile, boundaryEntry, 0, MIN_PERSISTENT_RANGE_BYTES))?.byteLength).toBe(MIN_PERSISTENT_RANGE_BYTES);
+    expect((await readPersistentRange("sess:svc-a", boundaryCase.source.readDerivedFile, boundaryEntry, 0, MAX_PERSISTENT_RANGE_BYTES))?.byteLength).toBe(MAX_PERSISTENT_RANGE_BYTES);
+    expect(await readPersistentRange("sess:svc-a", boundaryCase.source.readDerivedFile, boundaryEntry, 0, MAX_PERSISTENT_RANGE_BYTES + 1)).toBeNull();
+    expect(boundaryShared.size).toBe(2);
+
+    // Use real range sizes on a second wide file to confirm etag and scope isolation.
+    const { bytes: bytesV2 } = makeWideRangeCompact({ statusValue: 404 });
+    const isoShared = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const isoEntry: ManifestFile = {
+      ...entry,
+      key: "processed/request/year=2026/month=12/day=24/compact=iso.parquet",
+      etag: '"etag-iso-v1"',
+    };
+    const iso1 = createMockCacheSource({ current: bytes }, "sess-1:svc-a", { sharedDerived: isoShared });
+    await (await projectedReader(iso1.source, ["timestamp", "status", "shared_wide"])(isoEntry)).read();
+    expect(hasRangeFor(isoShared, isoEntry.key)).toBe(true);
+
+    // Etag change must miss persistent range cache and return updated status=404 rows.
+    resetProjectedReadCache();
+    const isoEtag = createMockCacheSource({ current: bytesV2 }, "sess-1:svc-a", { sharedDerived: isoShared });
+    const etagRes = await (await projectedReader(isoEtag.source, ["timestamp", "status", "shared_wide", "col_c"])({
+      ...isoEntry,
+      size: bytesV2.byteLength,
+      etag: '"etag-iso-v2"',
+    })).read();
+    expect(isoEtag.stats.dataRangeCalls.length).toBeGreaterThan(0);
+    expect(await query({ "etag.parquet": etagRes.bytes }, "SELECT DISTINCT status FROM 'etag.parquet'"))
+      .toEqual([{ status: 404 }]);
+
+    // Scope change (user switch) must miss persistent range cache.
+    resetProjectedReadCache();
+    const isoScope = createMockCacheSource({ current: bytesV2 }, "sess-2:svc-a", { sharedDerived: isoShared });
+    const scopeRes = await (await projectedReader(isoScope.source, ["timestamp", "status", "shared_wide", "col_c"])(isoEntry)).read();
+    expect(isoScope.stats.dataRangeCalls.length).toBeGreaterThan(0);
+    expect(await query({ "scope.parquet": scopeRes.bytes }, "SELECT DISTINCT status FROM 'scope.parquet'"))
+      .toEqual([{ status: 404 }]);
+
+    // Whole-first and tail-stitch (derivedWhole) must NOT double-store parquet-range-v1 entries.
+    resetProjectedReadCache();
+    const wholeDerived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const wholeStore = new Map<string, ArrayBuffer>();
+    Object.assign(wholeReadLimits, { anyUpToBytes: bytes.byteLength + 1, closedHourUpToBytes: bytes.byteLength + 1 });
+    try {
+      const wholeCase = createMockCacheSource({ current: bytes }, "sess:svc-a", { sharedDerived: wholeDerived, sharedWhole: wholeStore });
+      await (await projectedReader(wholeCase.source, ["timestamp", "status", "shared_wide"])(entry)).read();
+      expect(hasRangeFor(wholeDerived, entry.key)).toBe(false);
+    } finally {
+      Object.assign(wholeReadLimits, DEFAULT_LIMITS);
+    }
+
+    resetProjectedReadCache();
+    Object.assign(wholeReadLimits, { anyUpToBytes: 0, closedHourUpToBytes: 0 });
+    try {
+      const { bytes: stitchBytes, startMs: stitchStart, endMs: stitchEnd, totalRows: stitchRows } =
+        makeLargeCompact({ rowGroups: 8, rowGroupSize: 250, noiseWidth: 600 });
+      const stitchDerived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+      const stitchEntry: ManifestFile = {
+        ...entry,
+        key: "processed/request/year=2026/month=12/day=24/compact=stitch-no-range.parquet",
+        start: new Date(stitchStart).toISOString(),
+        end: new Date(stitchEnd).toISOString(),
+        size: stitchBytes.byteLength,
+        rows: stitchRows,
+        etag: '"etag-stitch-1"',
+      };
+      const stitchCase = createMockCacheSource({ current: stitchBytes }, "sess:svc-a", { sharedDerived: stitchDerived });
+      await (await projectedReader(stitchCase.source, ["timestamp", "status", "shared_wide", "col_b", "col_c"])(stitchEntry)).read();
+      expect(stitchDerived.has(JSON.stringify([stitchEntry.key, derivedWholeIdentity("sess:svc-a", stitchEntry, "request")]))).toBe(true);
+      expect(hasRangeFor(stitchDerived, stitchEntry.key)).toBe(false);
+    } finally {
+      Object.assign(wholeReadLimits, DEFAULT_LIMITS);
+    }
+  });
+
+  it("persists range entries through real browserSource with exact StoreIndex bytes and non-zero LRU timestamp", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(Date.parse("2026-12-27T15:00:00Z"));
+    const MiB = 1024 * 1024;
+    const { stores, cacheFor } = makeFakeCacheStorage();
+    const usedBytes = () =>
+      [...(stores.get(CACHE_NAME)?.values() ?? [])].reduce((sum, entry) => {
+        const cl = Number(entry.headers.get("content-length") ?? 0);
+        const db = Number(entry.headers.get(DERIVED_BYTES_HEADER) ?? 0);
+        return sum + (cl > 0 ? cl : db);
+      }, 0);
+    vi.stubGlobal("navigator", {
+      storage: {
+        estimate: async () => ({ usage: usedBytes(), quota: 20 * MiB }),
+      },
+    });
+    const wholeBody = new Uint8Array(MiB).fill(3).buffer;
+    const { bytes, startMs, endMs, totalRows } = makeWideRangeCompact();
+    const compactEntry: ManifestFile = {
+      key: "processed/request/year=2026/month=12/day=24/compact=store-index-range.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"etag-si-1"',
+    };
+    const oldWholeKey = (i: number) => `processed/request/year=2026/month=12/day=20/w-${i}.parquet`;
+    vi.stubGlobal("fetch", vi.fn(async (rawUrl: string) => {
+      const url = new URL(rawUrl, "http://localhost");
+      const key = url.pathname.startsWith("/fos/") ? decodeURIComponent(url.pathname.slice(5)) : url.searchParams.get("key") ?? "";
+      return new Response(wholeBody.slice(0), {
+        status: 200,
+        headers: { "content-length": String(MiB), etag: `"w-${key}"` },
+      });
+    }));
+
+    const source1 = browserSource("", { serviceId: "svc-si" }, { cacheScope: "si-session" });
+    // Populate 11 older 1 MiB whole files (11 MiB total, t0..t10) inside 80% of 20 MiB = 16 MiB.
+    for (let i = 0; i < 11; i += 1) {
+      await source1.fetchFile(oldWholeKey(i));
+      await source1.drainPendingStores();
+      vi.advanceTimersByTime(1_000);
+    }
+
+    const fetchedRanges: Array<{ start: number; end: number }> = [];
+    const projSource1: ProjectionSource = {
+      cacheScope: source1.cacheScope,
+      readDerivedFile: source1.readDerivedFile,
+      writeDerivedFile: source1.writeDerivedFile,
+      fetchFile: source1.fetchFile,
+      hasFile: source1.hasFile,
+      fetchRange: async (_f, start, end) => {
+        if (end < bytes.byteLength) fetchedRanges.push({ start, end });
+        return bytes.slice(start, end);
+      },
+    };
+    await (await projectedReader(projSource1, ["timestamp", "status", "shared_wide"])(compactEntry)).read();
+    await source1.drainPendingStores();
+    await vi.advanceTimersByTimeAsync(2_200);
+    // Drain the meta cache flush triggered by StoreIndex timer.
+    await source1.drainPendingStores();
+    await Promise.resolve();
+
+    const fileCache = cacheFor(CACHE_NAME).store;
+    const rangeEntries = [...fileCache.entries()].filter(([url]) => url.includes("parquet-range-v1"));
+    expect(rangeEntries.length).toBeGreaterThan(0);
+    const derivedEntriesForCompact = [...fileCache.entries()].filter(([url]) => url.includes("store-index-range.parquet"));
+    const maxDerivedBytes = Math.max(...derivedEntriesForCompact.map(([, entry]) => Number(entry.headers.get(DERIVED_BYTES_HEADER))));
+    for (const [, entry] of rangeEntries) {
+      const headerBytes = Number(entry.headers.get(DERIVED_BYTES_HEADER));
+      expect(headerBytes).toBe(entry.body.byteLength);
+      expect(headerBytes).toBeGreaterThanOrEqual(MIN_PERSISTENT_RANGE_BYTES);
+      expect(headerBytes).toBeLessThanOrEqual(MAX_PERSISTENT_RANGE_BYTES);
+    }
+
+    const stats = await getStoreStats();
+    const metaIndexRes = stores.get(STORE_META_CACHE)?.get("/__fla_store_index?v=1");
+    expect(metaIndexRes).toBeDefined();
+    const metaIndex = JSON.parse(new TextDecoder().decode(metaIndexRes!.body)) as Record<string, [number, number]>;
+    expect(metaIndex[compactEntry.key]).toBeDefined();
+    expect(metaIndex[compactEntry.key][0]).toBeGreaterThan(0);
+    // StoreIndex records exact max derived size for compactEntry (never 0, never missing).
+    expect(metaIndex[compactEntry.key][1]).toBe(maxDerivedBytes);
+    expect(stats.indexedBytes).toBeGreaterThanOrEqual(11 * MiB + maxDerivedBytes);
+
+    // Push past 80% of 20 MiB (16 MiB): oldest whole file w-0 MUST be evicted BEFORE the range entry (at > 0).
+    vi.advanceTimersByTime(1_000);
+    for (let i = 11; i < 15; i += 1) {
+      await source1.fetchFile(oldWholeKey(i));
+      await source1.drainPendingStores();
+      vi.advanceTimersByTime(1_000);
+    }
+    const remainingUrls = [...fileCache.keys()];
+    expect(remainingUrls.some((url) => url.includes("w-0.parquet"))).toBe(false);
+    expect(remainingUrls.some((url) => url.includes("parquet-range-v1"))).toBe(true);
+
+    // Simulate full reload: wipe in-memory range/footer/derived caches and create a fresh browserSource.
+    resetProjectedReadCache();
+    source1.clearMemoryCache?.();
+    const source2 = browserSource("", { serviceId: "svc-si" }, { cacheScope: "si-session" });
+    const reloadFetchedRanges: Array<{ start: number; end: number }> = [];
+    const projSource2: ProjectionSource = {
+      cacheScope: source2.cacheScope,
+      readDerivedFile: source2.readDerivedFile,
+      writeDerivedFile: source2.writeDerivedFile,
+      fetchFile: source2.fetchFile,
+      hasFile: source2.hasFile,
+      fetchRange: async (_f, start, end) => {
+        if (end < bytes.byteLength) reloadFetchedRanges.push({ start, end });
+        return bytes.slice(start, end);
+      },
+    };
+    await (await projectedReader(projSource2, ["timestamp", "status", "shared_wide", "col_c"])(compactEntry)).read();
+    const firstSet = new Set(fetchedRanges.map((r) => `${r.start}-${r.end}`));
+    expect(reloadFetchedRanges.filter((r) => firstSet.has(`${r.start}-${r.end}`))).toEqual([]);
+    expect(reloadFetchedRanges.length).toBeGreaterThan(0);
   });
 });
