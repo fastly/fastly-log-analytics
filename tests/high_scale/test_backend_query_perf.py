@@ -155,8 +155,12 @@ def test_prune_expired_ledger_rows_sets_timeouts_and_uses_skip_locked() -> None:
     assert any("SET LOCAL lock_timeout" in s for s in executed)
     assert any("SET LOCAL statement_timeout" in s for s in executed)
     # One row an hour, so expiring activity hours never needs a batch.
+    # Publication manifests (18 domains × 2 passes) and source_deleted rollups seek per domain.
     deletes = [s for s in executed if "DELETE FROM " in s and "high_scale_source_activity_hours" not in s]
-    assert len(deletes) == 10
+    assert len(deletes) == 44
+    assert not any("pm.domain = ANY(%s)" in s for s in deletes)
+    assert any("pm.domain = %s" in s for s in deletes)
+    assert any("so.domain = %s" in s and "INSERT INTO high_scale_source_deleted_rollups" in s for s in deletes)
     for alias in ("ms", "da", "am", "so", "sr", "pm"):
         assert any(
             "WITH doomed AS MATERIALIZED (" in s
