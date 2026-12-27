@@ -39,7 +39,7 @@ import {
   type CacheCollapseDetailRequest,
 } from "./insights";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
-import { formatBudgetAmount, type CloudBudgetDetail } from "./range-loader";
+import { formatBudgetAmount, formatBudgetNeed, type CloudBudgetDetail } from "./range-loader";
 import type { RollupResult } from "./dashboard/rollup-query";
 import { INSIGHTS_DEFERRED, insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors, rollupInsightsBaseline } from "./insights-rollup";
 import { POSITIVE_STATUS_COVERAGE } from "./insights-residual";
@@ -809,7 +809,7 @@ export function insightsOverBudget(body: InsightsRequest & { end_time?: string }
     ...body, clamp_end: body.clamp_end ?? body.end_time,
   });
   const ids = body.detectors ?? [];
-  const summary = `Not evaluated: this range needs ${formatBudgetAmount(detail.unit, detail.needed)
+  const summary = `Not evaluated: this range needs ${formatBudgetNeed(detail)
   } of raw logs but the browser scan budget is ${formatBudgetAmount(detail.unit, detail.limit)
   }; choose a shorter window or baseline.`;
   const notEvaluated = { reason: "scan_budget" as const, ...detail };

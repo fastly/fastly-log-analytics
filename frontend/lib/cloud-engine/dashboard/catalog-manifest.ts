@@ -545,6 +545,8 @@ type SharedListing = {
   reset: number;
   readIdentity: string;
   recentEpoch: number;
+  /** Set when the listing stops early at this many files, which only an identical caller can use. */
+  maxFiles: number | undefined;
   persisting?: Manifest;
 };
 
@@ -639,6 +641,7 @@ export async function fetchCatalogManifest(
     fresh: boolean,
     signal: AbortSignal,
   ) => Promise<Manifest>,
+  maxFiles?: number,
 ): Promise<Manifest> {
   let remainingDelays: readonly number[] = FETCH_RETRY_DELAYS_MS;
   for (;;) {
@@ -653,6 +656,7 @@ export async function fetchCatalogManifest(
         summaries,
         loadSnapshot,
         remainingDelays,
+        maxFiles,
       );
     } catch (error) {
       if (
@@ -687,6 +691,7 @@ async function fetchCatalogManifestAttempt(
     signal: AbortSignal,
   ) => Promise<Manifest>,
   retryDelays: readonly number[],
+  maxFiles: number | undefined,
 ): Promise<Manifest> {
   const callEpoch = epoch;
   const callIdentity = scope(fetchJson);
@@ -699,7 +704,7 @@ async function fetchCatalogManifestAttempt(
     signal?.throwIfAborted();
   }
   const key = manifestCacheKey(fetchJson, dataset, view, summaries);
-  const shareKey = `${key}|${from}|${to}`;
+  const shareKey = `${key}|${from}|${to}${maxFiles === undefined ? "" : `|max=${maxFiles}`}`;
   signal?.throwIfAborted();
   const identity = callIdentity;
   const requirement = requirements.get(identity);
@@ -854,6 +859,7 @@ async function fetchCatalogManifestAttempt(
       for (const shared of inFlight.values()) {
         if (
           shared.settled ||
+          (shared.maxFiles !== undefined && !shared.persisting) ||
           shared.reset !== reset ||
           shared.recentEpoch !== recentEpoch ||
           (shared.readIdentity !== readIdentity && !shared.persisting) ||
@@ -961,6 +967,7 @@ async function fetchCatalogManifestAttempt(
     reset,
     readIdentity,
     recentEpoch,
+    maxFiles,
     promise: undefined as unknown as Promise<Manifest>,
   };
   own.promise = fetchCatalogManifestUncached(
@@ -1172,7 +1179,7 @@ async function fetchCatalogManifestUncached(
       activeDeltaBase = undefined;
       resynced = true;
       result = await loadSnapshot(budget, true, signal);
-      if (!result.complete || result.catalogGeneration === undefined)
+      if (!(result.complete || result.overLimit) || result.catalogGeneration === undefined)
         throw new Error("Catalog resync snapshot is incomplete or unversioned");
     }
     signal?.throwIfAborted();
@@ -1183,7 +1190,7 @@ async function fetchCatalogManifestUncached(
     )
       throw new Error("File manifest cache identity changed during discovery");
     generation = result.catalogGeneration;
-    if (incremental && generation !== undefined && result.complete) {
+    if (incremental && generation !== undefined && (result.complete || result.overLimit)) {
       const minimum = requirements.get(identity)?.generation;
       if (minimum !== undefined && generation < minimum) {
         if (attempt < retryDelays.length && !signal.aborted) {
