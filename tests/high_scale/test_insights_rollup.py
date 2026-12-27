@@ -3688,3 +3688,14 @@ def test_cache_collapse_detail_scoped_rollup_repair_tombstone_and_prewhere() -> 
         _CHDB_CACHE_COLLAPSE_SCOPED_ROLLUP_SCRIPT,
         marker="CHDB_CACHE_COLLAPSE_SCOPED_ROLLUP_OK",
     )
+
+
+def test_scoped_effective_rollup_ts_type_option() -> None:
+    from backend.high_scale.insights.rollup import scoped_effective_rollup_from_sql
+
+    default_sql = scoped_effective_rollup_from_sql("misc", "start", "end")
+    assert "{start:DateTime64(3)}" in default_sql and "{end:DateTime64(3)}" in default_sql
+    utc6_sql = scoped_effective_rollup_from_sql("misc", "start", "end", ts_type="DateTime64(6, 'UTC')")
+    assert "{start:DateTime64(6, 'UTC')}" in utc6_sql and "{end:DateTime64(6, 'UTC')}" in utc6_sql
+    with pytest.raises(ValueError, match="Unsupported timestamp parameter type"):
+        scoped_effective_rollup_from_sql("misc", "start", "end", ts_type="DateTime64(9)")

@@ -116,6 +116,12 @@ def test_url_perf_raises_candidate_limit_and_drops_redundant_fallback_subquery()
 
     cand_sql = _build_url_perf_candidates(active, present=present, rollup_span=None, filter_clause="")
     assert "LIMIT 2001" in cand_sql
+    assert (
+        "quantileTDigestIf(0.95)(toFloat64OrNull(custom_fields['elapsed']), custom_fields['elapsed'] != '') >= 200000"
+        in cand_sql
+    )
+    assert "maxIf(" not in cand_sql
+    assert "quantileIf(" not in cand_sql
 
     batch = next(b for b in DETECTION_BATCHES if b.name == "url_perf")
     assert batch.parse_candidates is not None
@@ -507,3 +513,80 @@ def test_cmcd_filter_clauses_preserves_multi_bucket_filter_specs() -> None:
     assert any("NOT IN (" in c for c in prewhere)
     assert set(params.values()) >= {"US", "GB", "CA", "response_1", "alpha", "beta"}
     assert len([c for c in where if "custom_fields[" in c]) == 2
+
+
+def test_url_perf_candidates_p95_gate_matches_tdigest_and_handles_empty_in_chdb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chdb = pytest.importorskip("chdb")
+    session = chdb.session.Session()
+    session.query("DROP DATABASE IF EXISTS fla_url_perf_cand")
+    session.query("CREATE DATABASE fla_url_perf_cand")
+    session.query("USE fla_url_perf_cand")
+    batch_id = "00000000-0000-0000-0000-000000000001"
+    session.query(
+        """
+        CREATE TABLE high_scale_batch_publications (
+            batch_id UUID, service_id String, domain String, generation UInt64,
+            publication_state String, manifest_version UInt64
+        ) ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)
+        """
+    )
+    session.query(
+        f"INSERT INTO high_scale_batch_publications VALUES ('{batch_id}', 'svc1', 'request', 1, 'visible', 1)"
+    )
+    session.query(
+        """
+        CREATE TABLE request_facts (
+            service_id String, event_timestamp DateTime64(3, 'UTC'), batch_id UUID,
+            publication_state Enum8('pending' = 1, 'visible' = 2), url String, custom_fields Map(String, String)
+        ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)
+        """
+    )
+    session.query(
+        """
+        CREATE TABLE request_facts_v2 (
+            service_id String, event_timestamp DateTime64(3, 'UTC'), batch_id UUID,
+            url String, `_cf_elapsed` Nullable(UInt64)
+        ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)
+        """
+    )
+
+    samples: list[tuple[str, str | None]] = [
+        *[("/small_keep", "100")] * 4,
+        ("/small_keep", "210000"),
+        *[("/single_spike_drop", "1000")] * 19,
+        ("/single_spike_drop", "1000000"),
+        *[("/edge_drop", "1000")] * 18,
+        ("/edge_drop", "199999"),
+        ("/edge_drop", "1000000"),
+        *[("/empty_drop", "")] * 5,
+        *[("/bad_drop", "abc")] * 5,
+        *[("/null_drop", None)] * 5,
+    ]
+    ts = "2026-12-27 10:15:00.000"
+    v1_vals = [
+        f"('svc1', toDateTime64('{ts}', 3), '{batch_id}', 'visible', '{url}', {{'elapsed': '{val}'}})"
+        for url, val in samples
+        if val is not None
+    ]
+    v2_vals = [
+        f"('svc1', toDateTime64('{ts}', 3), '{batch_id}', '{url}', {val if val is not None and val.isdigit() else 'NULL'})"
+        for url, val in samples
+    ]
+    session.query("INSERT INTO request_facts VALUES " + ", ".join(v1_vals))
+    session.query("INSERT INTO request_facts_v2 VALUES " + ", ".join(v2_vals))
+
+    params = {
+        "service_id": "svc1",
+        "window_start": "2026-12-27 10:00:00.000",
+        "window_end": "2026-12-27 11:00:00.000",
+    }
+    for v2_flag in ("0", "1"):
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", v2_flag)
+        sql = _build_url_perf_candidates(
+            {"latency_regression"}, present={"url", "elapsed"}, rollup_span=None, filter_clause=""
+        )
+        assert "quantileTDigestIf(0.95)(" in sql and "maxIf(" not in sql and "quantileIf(" not in sql
+        rows = json.loads(str(session.query(sql, "JSON", params=params)))["data"]
+        assert [r["k"] for r in rows] == ["/small_keep"], (v2_flag, rows)

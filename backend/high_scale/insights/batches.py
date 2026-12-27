@@ -1511,7 +1511,7 @@ def _build_url_perf_candidates(
     having_parts: list[str] = []
     if "latency_regression" in active:
         having_parts.append(
-            f"(countIf({elapsed_non_empty}){w_scale} >= 5 AND maxIf({elapsed_expr}, {elapsed_non_empty}) >= 200000)"
+            f"(countIf({elapsed_non_empty}){w_scale} >= 5 AND {_P95}({elapsed_expr}, {elapsed_non_empty}) >= 200000)"
         )
     if not having_parts:
         having_parts.append(f"countIf({elapsed_non_empty}){w_scale} >= 5")
