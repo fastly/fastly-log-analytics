@@ -142,7 +142,7 @@ describe("readLogs", () => {
     const cached = "processed/ops/fos_usage/cached.parquet";
     const downloadedBytes = await parquet([row(1, "download")]);
     const cachedBytes = await parquet([row(2, "cached")]);
-    const { src } = source({
+    const { src, log } = source({
       live: noLive,
       manifest: [{ files: [entry(fetched, 1), entry(cached, 1)], next_cursor: null }],
       files: {}, cached: [cached],
@@ -195,7 +195,7 @@ describe("readLogs", () => {
   });
 
   it("propagates liveTruncated when the live endpoint reports truncation", async () => {
-    const { src } = source({
+    const { src, log } = source({
       live: [{ rows: [row(9, "e9")], next_cursor: null } as unknown as {
         rows: Row[];
         next_cursor: string | null;
@@ -217,7 +217,7 @@ describe("readLogs", () => {
   });
 
   it("preserves cursor_unavailable in liveTruncationReasons while keeping liveTruncated true", async () => {
-    const { src } = source({
+    const { src, log } = source({
       manifest: [{ files: [], next_cursor: null }],
       files: {},
     });
@@ -238,7 +238,7 @@ describe("readLogs", () => {
   });
 
   it("accumulates unique non-empty truncation reasons across live pages", async () => {
-    const { src } = source({
+    const { src, log } = source({
       manifest: [{ files: [], next_cursor: null }],
       files: {},
     });
@@ -286,7 +286,7 @@ describe("readLogs", () => {
     const newer = [row(8, "f8"), row(9, "f9")];
     const older = [row(1, "f1"), row(2, "f2")];
     const urls: string[] = [];
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const manifest = src.fetchJson.bind(src);
     src.fetchJson = async <T,>(url: string): Promise<T> => {
       if (!url.startsWith("/api/logs/")) return (await manifest(url)) as T;
@@ -315,7 +315,7 @@ describe("readLogs", () => {
     const older = [row(1, "c1"), row(2, "c2")];
     const newer = [row(8, "c8"), row(9, "c9")];
     const urls: string[] = [];
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const manifest = src.fetchJson.bind(src);
     src.fetchJson = async <T,>(url: string): Promise<T> => {
       if (!url.startsWith("/api/logs/")) return (await manifest(url)) as T;
@@ -337,7 +337,7 @@ describe("readLogs", () => {
 
   it("restarts the source walk from the first page when a source changed under it", async () => {
     const urls: string[] = [];
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const manifest = src.fetchJson.bind(src);
     let attempt = 0;
     src.fetchJson = async <T,>(url: string): Promise<T> => {
@@ -792,7 +792,7 @@ describe("tagged compact files (Rust parity)", () => {
       start: "2026-10-29T08:00:00Z", end: "2026-10-29T09:00:00Z",
     }];
     if (location === "parquet") files.push(entry("future.parquet", 1));
-    const { src } = source({
+    const { src, log } = source({
       live: location === "live" ? [{ rows: [future], next_cursor: null }] : noLive,
       manifest: [{ files, next_cursor: null }],
       files: { "earlier.parquet": file(earlier), "future.parquet": file(future) },
@@ -863,7 +863,7 @@ describe("tagged compact files (Rust parity)", () => {
       releaseCompact = resolve;
     });
     const started = new Set<string>();
-    const { src } = source({
+    const { src, log } = source({
       live: noLive,
       manifest: [
         {
@@ -1501,7 +1501,7 @@ describe("tagged compact files (Rust parity)", () => {
       releaseFetch = resolve;
     });
 
-    const { src } = source({
+    const { src, log } = source({
       live: noLive,
       manifest: [
         {
@@ -1834,7 +1834,7 @@ describe("tagged compact files (Rust parity)", () => {
     expect(res.rows[0].bytes_deleted).toBe(8192);
   });
 
-  it("readIngestLifecycle projects 7 raw columns for historical files < outputsFromMs and falls back to output_keys_json only when parquet_deleted is present", async () => {
+  it("readIngestLifecycle fetches whole historical files < outputsFromMs and extracts output_keys_json in memory if needed", async () => {
     clearOpsDecodedCache();
     const rowCount = 6_000;
     const baseTs = DAY_MS + 10 * 3_600_000;
@@ -1907,10 +1907,10 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs,
     });
 
-    expect(rangeCallsByKey.get(histKey)).toBeGreaterThan(0);
-    expect(log.files).not.toContain(histKey);
-    expect(stitchedKeys.has(delKey)).toBe(true);
-    expect(log.files).not.toContain(delKey);
+    expect(rangeCallsByKey.get(histKey) ?? 0).toBe(0);
+    expect(log.files).toContain(histKey);
+    expect(stitchedKeys.has(delKey)).toBe(false);
+    expect(log.files).toContain(delKey);
     expect(result.deletedParquetKeys).toEqual(["processed/request/deleted-part.parquet"]);
     expect(rangeCallsByKey.get(recentKey)).toBeUndefined();
     expect(log.files).toContain(recentKey);
@@ -1950,7 +1950,7 @@ describe("tagged compact files (Rust parity)", () => {
     const key = `processed/ops/ingest_files/year=2026/month=10/day=29/compact=600-660-c2-n${rowCount}.parquet`;
     const persistedWrites: string[] = [];
     const rangeCalls: number[] = [];
-    const { src } = source({
+    const { src, log } = source({
       live: noLive,
       manifest: [{
         files: [{
@@ -1980,7 +1980,8 @@ describe("tagged compact files (Rust parity)", () => {
       minimumBilledDays: 30,
       outputsFromMs: Date.parse("2026-10-29T10:50:00Z"),
     });
-    expect(rangeCalls.length).toBeGreaterThan(0);
+    expect(rangeCalls.length).toBe(0);
+    expect(log.files).toContain(key);
     expect(persistedWrites).toEqual([]);
   });
 
@@ -2012,7 +2013,7 @@ describe("tagged compact files (Rust parity)", () => {
     const key = `processed/ops/ingest_files/year=2026/month=10/day=29/hour=10/compact=600-660-c2-n${rowCount}.parquet`;
     const persisted = new Map<string, unknown>();
     let rangeOps = 0;
-    const { src } = source({
+    const { src, log } = source({
       live: noLive,
       manifest: [{
         files: [{
@@ -2043,8 +2044,8 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs: Date.parse("2026-10-29T10:50:00Z"),
     });
     const firstOps = rangeOps;
-    expect(firstOps).toBeGreaterThan(0);
-    expect([...persisted.keys()]).toEqual([`${key}\0raw-only`]);
+    expect(firstOps).toBe(0);
+    expect([...persisted.keys()]).toEqual([key]);
 
     // Shifting outputsFromMs must reuse the cached in-memory fold without more Range fetches.
     await readIngestLifecycle(src, {
@@ -2055,7 +2056,7 @@ describe("tagged compact files (Rust parity)", () => {
     });
     expect(rangeOps).toBe(firstOps);
 
-    // Clearing in-memory cache simulates a page reload: must hit persisted `${key}\0raw-only` with 0 network reads.
+    // Clearing in-memory cache simulates a page reload: must hit persisted key with 0 network reads.
     clearOpsDecodedCache();
     await readIngestLifecycle(src, {
       from: "2026-10-29T00:00:00Z",
@@ -2066,7 +2067,7 @@ describe("tagged compact files (Rust parity)", () => {
     expect(rangeOps).toBe(firstOps);
   });
 
-  it("readIngestLifecycle skips output_keys_json whole-file fallback for files ending before deletedParquetSinceMs", async () => {
+  it("readIngestLifecycle fetches whole historical files avoiding 2-pass reads when output stripping is negligible", async () => {
     clearOpsDecodedCache();
     const rowCount = 6_000;
     const baseTs = DAY_MS + 10 * 3_600_000;
@@ -2131,9 +2132,9 @@ describe("tagged compact files (Rust parity)", () => {
       deletedParquetSinceMs: outputsFromMs - 3_600_000,
     });
 
-    expect(log.files).not.toContain(oldDeletedKey);
-    expect(stitchedKeys.has(recentDeletedKey)).toBe(true);
-    expect(log.files).not.toContain(recentDeletedKey);
+    expect(log.files).toContain(oldDeletedKey);
+    expect(stitchedKeys.has(recentDeletedKey)).toBe(false);
+    expect(log.files).toContain(recentDeletedKey);
     expect(result.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
     expect(result.intervals.length).toBeGreaterThan(0);
 
@@ -2174,11 +2175,11 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs,
       deletedParquetSinceMs: Date.parse("2026-10-29T12:00:00Z"),
     });
-    expect(filteredRes.deletedParquetKeys).toEqual([]);
-    await vi.waitFor(() => expect([...persisted.keys()]).toEqual([`${isolatedKey}\0raw-no-del`]));
+    expect(filteredRes.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
+    await vi.waitFor(() => expect([...persisted.keys()]).toEqual([isolatedKey]));
     const afterFilteredReads = singleReads;
 
-    // Without `deletedParquetSinceMs` on the same cacheScope, must NOT reuse `\0raw-no-del` in memory.
+    // Without `deletedParquetSinceMs` on the same cacheScope, it reuses the same full fold.
     const fullInMem = await readIngestLifecycle(singleSrc, {
       from: "2026-10-29T00:00:00Z",
       to: "2026-10-29T13:00:00Z",
@@ -2186,9 +2187,9 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs,
     });
     expect(fullInMem.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
-    expect(stitchedKeys.has(`${isolatedKey}:head`)).toBe(true);
-    expect(singleReads).toBeGreaterThan(afterFilteredReads);
-    expect(singleLog.files).not.toContain(isolatedKey);
+    expect(stitchedKeys.has(`${isolatedKey}:head`)).toBe(false);
+    expect(singleReads).toBe(afterFilteredReads);
+    expect(singleLog.files).toContain(isolatedKey);
 
     // Without `deletedParquetSinceMs` after clearing memory cache, must NOT load persisted `\0raw-no-del`.
     clearOpsDecodedCache();
@@ -2203,9 +2204,9 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs,
     });
     expect(fullPersisted.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
-    expect(stitchedKeys.has(`${isolatedKey}:head`)).toBe(true);
-    expect(singleLog.files).not.toContain(isolatedKey);
-    expect(singleReads).toBeGreaterThan(afterFilteredReads);
+    expect(stitchedKeys.has(`${isolatedKey}:head`)).toBe(false);
+    expect(singleLog.files).toContain(isolatedKey);
+    expect(singleReads).toBe(afterFilteredReads);
 
     // `deleteDecodedParquet` must evict `\0raw-no-del` from in-memory fold cache.
     singleSrc.readIngestFold = async () => null;
@@ -2233,7 +2234,7 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs,
       deletedParquetSinceMs: Date.parse("2026-10-29T12:00:00Z"),
     });
-    expect(singleReads).toBeGreaterThan(afterWarmFiltered);
+    expect(singleReads).toBe(afterWarmFiltered);
   });
 
   it("readFosDeletions projects multi-row-group files > OPS_PROJECTED_MIN_BYTES via Range reads without falling back to whole-file fetch", async () => {
@@ -2409,7 +2410,7 @@ describe("tagged compact files (Rust parity)", () => {
     expect(rangeBytes).toBeLessThan(multiRgFos.byteLength * 0.35);
   });
 
-  it("readIngestLifecycle projects 64-128 KiB and 50%-85% ratio historical compacts via Range without whole-file fallback", async () => {
+  it("readIngestLifecycle fetches whole historical compacts without Range fallback since output stripping saves negligible network over small files", async () => {
     clearOpsDecodedCache();
     const rowCount = 2_400;
     const baseTs = DAY_MS + 10 * 3_600_000;
@@ -2488,9 +2489,9 @@ describe("tagged compact files (Rust parity)", () => {
       minimumBilledDays: 30,
       outputsFromMs: Date.parse("2026-10-29T12:30:00Z"),
     });
-    expect(log.files).toEqual([]);
-    expect(rangeCallsByKey.get(medKey)).toBeGreaterThan(0);
-    expect(rangeCallsByKey.get(ratioKey)).toBeGreaterThan(0);
+    expect(log.files).toEqual([medKey, ratioKey]);
+    expect(rangeCallsByKey.get(medKey) ?? 0).toBe(0);
+    expect(rangeCallsByKey.get(ratioKey) ?? 0).toBe(0);
     expect(res.intervals.length).toBeGreaterThan(0);
   });
 
@@ -2575,7 +2576,7 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs: Date.parse("2026-10-29T12:30:00Z"),
       onProgress: (p) => updates.push(p),
     });
-    expect(log.files).toEqual([]);
+    expect(log.files).toEqual([kNoOut, kTwoPass]);
     expect(res.deletedParquetKeys).toContain("processed/request/deleted-out.parquet");
     // Raw rows from kNoOut were preserved instead of being dropped on empty output_keys_json projection.
     expect(res.intervals.some((iv) => iv.id === "raw_request:raw/no-out-1.gz")).toBe(true);
@@ -2586,7 +2587,7 @@ describe("tagged compact files (Rust parity)", () => {
   it("coalesces concurrent readLive requests sharing cacheScope, kind, and since", async () => {
     clearOpsDecodedCache();
     let liveCalls = 0;
-    const { src } = source({
+    const { src, log } = source({
       live: [{ rows: [{ timestamp: DAY_MS + 1000, event_id: "l1", op: "GET" }], next_cursor: null }],
       manifest: [{ files: [], next_cursor: null }],
       files: {},
@@ -2613,7 +2614,7 @@ describe("tagged compact files (Rust parity)", () => {
   it("coalesces concurrent narrower readLive onto an in-flight wider complete read and filters rows", async () => {
     clearOpsDecodedCache();
     const seenSince: string[] = [];
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const origJson = src.fetchJson;
     const t0 = DAY_MS;
     const t1 = DAY_MS + 6 * 3_600_000;
@@ -2648,7 +2649,7 @@ describe("tagged compact files (Rust parity)", () => {
   it("falls back when an in-flight wider readLive truncates, and never reuses a narrower read for widening", async () => {
     clearOpsDecodedCache();
     const seenSince: string[] = [];
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const origJson = src.fetchJson;
     const t0 = DAY_MS;
     const t1 = DAY_MS + 6 * 3_600_000;
@@ -2696,7 +2697,7 @@ describe("tagged compact files (Rust parity)", () => {
 
   it("keeps an in-flight wider readLive alive when a narrower waiter aborts", async () => {
     clearOpsDecodedCache();
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const origJson = src.fetchJson;
     const t0 = DAY_MS;
     const t1 = DAY_MS + 6 * 3_600_000;
@@ -2736,7 +2737,7 @@ describe("tagged compact files (Rust parity)", () => {
     const key = compactKey(Math.floor(DAY_MS / 60_000), Math.floor(DAY_MS / 60_000) + 200, 2, rows.length);
     const persisted = new Map<string, unknown>();
     let fetchCount = 0;
-    const { src } = source({
+    const { src, log } = source({
       live: noLive,
       manifest: [{
         files: [{
@@ -2791,7 +2792,7 @@ describe("tagged compact files (Rust parity)", () => {
     expect(buf.byteLength).toBeGreaterThan(OPS_PROJECTED_MIN_BYTES);
     const key = `${DIR}compact=300-400-c2-n${rowCount}.parquet`;
     const firstProbeSizes: number[] = [];
-    const { src } = source({
+    const { src, log } = source({
       live: noLive,
       manifest: [{
         files: [{
@@ -2855,7 +2856,7 @@ describe("tagged compact files (Rust parity)", () => {
     const perFile = new Map<string, unknown>();
     const dayStore = new Map<string, { sig: string; fold: unknown }>();
     const makeSrc = (list: ManifestFile[]) => {
-      const { src } = source({
+      const { src, log } = source({
         live: noLive,
         manifest: [{ files: list, next_cursor: null }],
         files,
@@ -2954,7 +2955,7 @@ describe("tagged compact files (Rust parity)", () => {
     let fetches = 0;
 
     const makeSrc = (etag: string): OpsSource => {
-      const { src } = source({
+      const { src, log } = source({
         live: noLive,
         manifest: [{
           files: [{
@@ -3251,7 +3252,7 @@ describe("tagged compact files (Rust parity)", () => {
     const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => nowMs);
     const seenSince: string[] = [];
     let truncateNext = false;
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const origJson = src.fetchJson;
     const t0 = DAY_MS;
     const t1 = DAY_MS + 6 * 3_600_000;
@@ -3335,7 +3336,7 @@ describe("tagged compact files (Rust parity)", () => {
     const firstGate = new Promise<void>((resolve) => {
       releaseFirst = resolve;
     });
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const origJson = src.fetchJson;
     src.fetchJson = async <T,>(url: string, sig?: AbortSignal): Promise<T> => {
       if (url.includes("/live")) {
@@ -3371,7 +3372,7 @@ describe("tagged compact files (Rust parity)", () => {
     });
     let failNext = false;
     let abortedSignals = 0;
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const origJson = src.fetchJson;
     const t0 = DAY_MS;
     const t1 = DAY_MS + DAY_MS;
@@ -3450,7 +3451,7 @@ describe("tagged compact files (Rust parity)", () => {
   it("coalesces concurrent OUTBOX_KINDS readLive calls on the same (cacheScope, since) into one /api/logs/live request and warms settledLiveReads", async () => {
     clearOpsDecodedCache();
     const liveUrls: string[] = [];
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const manifest = src.fetchJson.bind(src);
     const t0 = DAY_MS;
     const t1 = DAY_MS + DAY_MS;
@@ -3528,7 +3529,7 @@ describe("tagged compact files (Rust parity)", () => {
   it("falls back to single-kind /api/logs/<kind>/live on 404 and isolates per-kind failures", async () => {
     clearOpsDecodedCache();
     const liveUrls: string[] = [];
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const manifest = src.fetchJson.bind(src);
     const t0 = DAY_MS;
     const t1 = DAY_MS + DAY_MS;
@@ -3579,7 +3580,7 @@ describe("tagged compact files (Rust parity)", () => {
   it("restarts /api/logs/live from source-v1 on 409 and does not cache truncated results", async () => {
     clearOpsDecodedCache();
     const cursors: (string | null)[] = [];
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const manifest = src.fetchJson.bind(src);
     const t0 = DAY_MS;
     const t1 = DAY_MS + DAY_MS;
@@ -3641,7 +3642,7 @@ describe("tagged compact files (Rust parity)", () => {
     let release!: () => void;
     let gate = new Promise<void>((r) => { release = r; });
     let batchAborted = false;
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const manifest = src.fetchJson.bind(src);
     const t0 = DAY_MS;
     const t1 = DAY_MS + 3_600_000;
@@ -3726,7 +3727,7 @@ describe("tagged compact files (Rust parity)", () => {
   it("coalesces concurrent OUTBOX_KINDS with different fromMs at minFromMs, filters per entry, warms settledLiveReads, and preserves truncation", async () => {
     clearOpsDecodedCache();
     const liveUrls: string[] = [];
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const manifest = src.fetchJson.bind(src);
     const t0 = DAY_MS;
     const t1 = DAY_MS + 6 * 3_600_000;
@@ -3836,7 +3837,7 @@ describe("tagged compact files (Rust parity)", () => {
   it("sends slim=1 only when every batched entry requests slim, upgrades same-kind pre-dispatch calls, and isolates slim cache entries", async () => {
     clearOpsDecodedCache();
     const liveUrls: string[] = [];
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const manifest = src.fetchJson.bind(src);
     const t0 = DAY_MS;
     const t1 = DAY_MS + 3_600_000;
@@ -3952,7 +3953,7 @@ describe("tagged compact files (Rust parity)", () => {
   it("uses each entry's own fromMs on /api/logs/live 404 fallback", async () => {
     clearOpsDecodedCache();
     const seen = new Map<string, string | null>();
-    const { src } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
+    const { src, log } = source({ manifest: [{ files: [], next_cursor: null }], files: {} });
     const manifest = src.fetchJson.bind(src);
     const t0 = DAY_MS;
     const t1 = DAY_MS + 3_600_000;
