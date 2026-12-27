@@ -39,6 +39,7 @@ const STRIPPED_PUBLIC_RESPONSE_HEADERS = new Set([
 const INTERNAL_HOST_LEAK_RE = /\.edgecompute\.app(?:[:/\s]|$)/i;
 const IDEMPOTENT_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const SSR_TIMEOUT_MS = 5000;
+const UPSTREAM_HEADERS_TIMEOUT_MS = 90_000;
 
 function sanitizeForwardedFor(raw: string | null): string | null {
   if (!raw) return null;
@@ -189,6 +190,7 @@ function sendUpstreamOnce(
   bodyBuffer: Buffer | undefined,
   signal: AbortSignal | undefined,
   isAdmin: boolean,
+  timeoutMs: number,
 ): Promise<Response> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -205,6 +207,7 @@ function sendUpstreamOnce(
         method,
         headers,
         agent: false,
+        timeout: timeoutMs,
       },
       (upstreamRes: IncomingMessage) => {
         settledHeaders = true;
@@ -312,6 +315,17 @@ function sendUpstreamOnce(
       }
     };
     signal?.addEventListener("abort", onAbort, { once: true });
+    upstreamReq.on("timeout", () => {
+      upstreamReq.destroy();
+      signal?.removeEventListener("abort", onAbort);
+      if (!settledHeaders) {
+        settledHeaders = true;
+        resolve(new Response(JSON.stringify({ error: "Upstream request timed out" }), {
+          status: 504,
+          headers: { "content-type": "application/json" }
+        }));
+      }
+    });
     upstreamReq.on("close", () => signal?.removeEventListener("abort", onAbort));
     upstreamReq.on("error", (err) => {
       if (settledHeaders) return;
@@ -327,7 +341,7 @@ function sendUpstreamOnce(
   });
 }
 
-export async function proxyUpstreamRequest(request: Request): Promise<Response> {
+export async function proxyUpstreamRequest(request: Request, headersTimeoutMs: number = UPSTREAM_HEADERS_TIMEOUT_MS): Promise<Response> {
   const reqUrl = new URL(request.url);
   const targetUrl = new URL(`${apiProxyTarget()}${reqUrl.pathname}${reqUrl.search}`);
   const { headers, isAdmin, refusal } = buildUpstreamHeaders(request, targetUrl);
@@ -344,12 +358,12 @@ export async function proxyUpstreamRequest(request: Request): Promise<Response> 
     }
   }
   try {
-    return await sendUpstreamOnce(targetUrl, method, headers, bodyBuffer, request.signal, isAdmin);
+    return await sendUpstreamOnce(targetUrl, method, headers, bodyBuffer, request.signal, isAdmin, headersTimeoutMs);
   } catch (firstErr) {
     const code = (firstErr as NodeJS.ErrnoException | undefined)?.code;
     if (IDEMPOTENT_METHODS.has(method) && !request.signal?.aborted && (code === "ECONNRESET" || code === "EPIPE")) {
       try {
-        return await sendUpstreamOnce(targetUrl, method, headers, bodyBuffer, request.signal, isAdmin);
+        return await sendUpstreamOnce(targetUrl, method, headers, bodyBuffer, request.signal, isAdmin, headersTimeoutMs);
       } catch (retryErr) {
         if (isBenignDisconnectError(retryErr) && request.signal?.aborted) return new Response(null, { status: 499 });
         return Response.json(

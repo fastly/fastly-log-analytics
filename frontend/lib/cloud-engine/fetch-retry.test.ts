@@ -60,6 +60,60 @@ describe("fetchRetrying", () => {
     await fetchRetrying(new Request("http://x/api/files", { method: "POST", body: "payload" }), undefined, [0]);
     expect(seen).toEqual(["payload", "payload"]);
   });
+
+  it("header timeout triggers retry and returns eventual response", async () => {
+    vi.useFakeTimers();
+    let attempt = 0;
+    const fetchMock = vi.fn(async (req: Request, init?: RequestInit) => {
+      attempt++;
+      if (attempt === 1) {
+        return new Promise<Response>((resolve, reject) => {
+          if (init?.signal?.aborted) return reject(init.signal.reason);
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        });
+      }
+      return new Response("ok");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const pending = fetchRetrying("/api/file/x", undefined, [0], 150);
+    await vi.advanceTimersByTimeAsync(200);
+    const response = await pending;
+    expect(await response.text()).toBe("ok");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("header timeout clears on headers resolution", async () => {
+    vi.useFakeTimers();
+    let fetchSignal: AbortSignal | null | undefined;
+    const fetchMock = vi.fn(async (req: Request, init?: RequestInit) => {
+      fetchSignal = init?.signal;
+      return new Response("ok");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const pending = fetchRetrying("/api/file/x", undefined, [0], 150);
+    const response = await pending;
+    expect(await response.text()).toBe("ok");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(fetchSignal?.aborted).toBe(false);
+  });
+
+  it("header timeout does NOT trigger retry if caller aborted", async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const fetchMock = vi.fn(async (req: Request, init?: RequestInit) => {
+      return new Promise<Response>((resolve, reject) => {
+        if (init?.signal?.aborted) return reject(init.signal.reason);
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const pending = fetchRetrying("/api/file/x", { signal: controller.signal }, [0], 150);
+    controller.abort(new DOMException("CallerAbort"));
+    const error = await pending.catch(e => e);
+    expect(error).toBeInstanceOf(DOMException);
+    expect((error as DOMException).message).toBe("CallerAbort");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("sleepWithAbort", () => {
