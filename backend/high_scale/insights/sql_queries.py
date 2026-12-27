@@ -2151,7 +2151,7 @@ def crawler_disparity_referrals_sql(
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} "
         f"AND {ua_col} != '' AND {ip_non_empty} "
         f"AND NOT multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES}) "
-        f"AND (({ref_col} != '' AND {ref_col} != '-') OR has_ua_ref_tok) "
+        f"WHERE (({ref_col} != '' AND {ref_col} != '-') OR has_ua_ref_tok) "
         ")) WHERE ref_stem != '' AND "
         f"({match_expr})), "
         "matched_bots AS ("

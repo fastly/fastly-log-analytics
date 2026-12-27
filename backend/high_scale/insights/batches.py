@@ -1318,20 +1318,35 @@ def _build_latency_dim(
         if has_city:
             sets.append("(city, region_raw, country_raw)")
 
+        g_pop_sel = "grouping(pop) AS g_pop, " if "pop" in dims else "toUInt8(1) AS g_pop, "
+        g_reg_sel = "grouping(server_region) AS g_reg, " if "reg" in dims else "toUInt8(1) AS g_reg, "
         g_city_sel = "grouping(city) AS g_city, " if has_city else "toUInt8(1) AS g_city, "
+        p_sel = "if(grouping(pop) = 0, pop, '') AS _pop, " if "pop" in dims else "'' AS _pop, "
+        r_sel = "if(grouping(server_region) = 0, server_region, '') AS _reg, " if "reg" in dims else "'' AS _reg, "
         c_sel = (
             "if(grouping(city) = 0, city, '') AS _city, if(grouping(city) = 0, region_raw, '') AS region, if(grouping(city) = 0, country_raw, '') AS country, "
             if has_city
             else "'' AS _city, '' AS region, '' AS country, "
         )
+        non_empty_branches: list[str] = []
+        if "pop" in dims:
+            non_empty_branches.append("grouping(pop) = 0, pop != ''")
+        if "reg" in dims:
+            non_empty_branches.append("grouping(server_region) = 0, server_region != ''")
+        if has_city:
+            non_empty_branches.append("grouping(city) = 0, city != ''")
+        if len(non_empty_branches) > 1:
+            having_non_empty = f"HAVING multiIf({', '.join(non_empty_branches)}, 0)"
+        else:
+            having_non_empty = f"HAVING {non_empty_branches[0]}"
 
         cte = (
             f"{cte}, expanded AS (SELECT "
-            "grouping(pop) AS g_pop, "
-            "grouping(server_region) AS g_reg, "
+            f"{g_pop_sel}"
+            f"{g_reg_sel}"
             f"{g_city_sel}"
-            "if(grouping(pop) = 0, pop, '') AS _pop, "
-            "if(grouping(server_region) = 0, server_region, '') AS _reg, "
+            f"{p_sel}"
+            f"{r_sel}"
             f"{c_sel}"
             "quantileIf(0.95)(elapsed, is_w) / 1000.0 AS w_p95, "
             "quantileIf(0.95)(elapsed, is_b) / 1000.0 AS b_p95, "
@@ -1339,7 +1354,7 @@ def _build_latency_dim(
             f"countIf(is_b){b_scale} AS b_total, "
             f"{ottfb_sel} "
             f"FROM base GROUP BY GROUPING SETS ({', '.join(sets)}) "
-            "HAVING multiIf(grouping(pop) = 0, pop != '', grouping(server_region) = 0, server_region != '', city != ''))"
+            f"{having_non_empty})"
         )
         pop_col = "_pop AS pop"
         reg_col = "_reg AS server_region"

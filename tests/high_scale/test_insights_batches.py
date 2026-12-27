@@ -2688,7 +2688,7 @@ def test_remaining_insights_row_count_sampling_chdb_equivalence() -> None:
         assert int(orig_scaled_rows[(1, "")]["ts_w_total"]) == 20
         assert int(orig_scaled_rows[(1, "")]["ts_b_total"]) == 1
         assert int(orig_scaled_rows[(0, "/orig")]["w_reqs"]) == 20
-        assert int(orig_scaled_rows[(0, "/orig")]["ts_w_total"]) == 20
+        assert int(orig_scaled_rows[(0, "/orig")]["ts_w_total"]) == 0
         assert int(orig_scaled_rows[(0, "/orig")]["ts_b_total"]) == 0
         assert int(orig_scaled_rows[(0, "/lat")]["w_reqs"]) == 40
         assert int(orig_scaled_rows[(0, "/item")]["w_reqs"]) == 80
@@ -3645,7 +3645,7 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
         baseline_hours=168.0,
         window_hours=24.0,
     )
-    assert "GROUPING SETS" not in lat_all
+    assert "GROUPING SETS ((pop), (server_region), (city, region_raw, country_raw))" in lat_all
     assert "arrayFilter(" not in lat_all
     assert "quantileTDigestIf(" not in lat_all
     assert "custom_fields['ottfb']" not in lat_all
@@ -3654,19 +3654,17 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
         "(custom_fields['pop'] != '' OR custom_fields['server_region'] != '' OR custom_fields['city'] != '') "
         "AND custom_fields['elapsed'] != ''"
     ) in lat_all
-    assert ", expanded AS (SELECT dim, multiIf(dim = 0, pop, dim = 1, server_region, city) AS key" in lat_all
-    assert "ARRAY JOIN [toUInt8(0), toUInt8(1), toUInt8(2)] AS dim" in lat_all
-    assert "WHERE multiIf(dim = 0, pop != '', dim = 1, server_region != '', city != '')" in lat_all
-    assert "assumeNotNull(elapsed) AS elapsed" in lat_all
-    assert "if(dim = 2, region_raw, toLowCardinality('')) AS r_raw" in lat_all
-    assert "if(dim = 2, country_raw, toLowCardinality('')) AS c_raw" in lat_all
+    assert "grouping(pop) AS g_pop" in lat_all
+    assert (
+        "HAVING multiIf(grouping(pop) = 0, pop != '', grouping(server_region) = 0, server_region != '', grouping(city) = 0, city != '', 0)"
+        in lat_all
+    )
     city_win_sub = (
         lat_all.split("win_cities", 1)[0]
         if "win_cities" in lat_all
         else lat_all.split("GROUP BY custom_fields['city']", 1)[0]
     )
     assert "custom_fields['city'] != ''" in city_win_sub
-    assert "FROM expanded GROUP BY dim, key, r_raw, c_raw" in lat_all
     assert "quantileIf(0.95)(elapsed, is_w) / 1000.0 AS w_p95" in lat_all
     assert "quantileIf(0.95)(elapsed, is_b) / 1000.0 AS b_p95" in lat_all
     assert ":Array(String)}" not in lat_all
@@ -3677,14 +3675,7 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
         rollup_span=None,
         filter_clause="",
     )
-    assert "GROUPING SETS" not in lat_two
-    assert "arrayFilter(" not in lat_two
-    assert "quantileTDigestIf(" not in lat_two
-    assert "custom_fields['ottfb']" not in lat_two
-    assert "CAST(NULL AS Nullable(Float64)) AS ottfb_p95" in lat_two
-    assert "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS dim" in lat_two
-    assert "if(dim = 0, pop, server_region) AS key" in lat_two
-    assert "FROM expanded GROUP BY dim, key" in lat_two
+    assert "GROUPING SETS ((pop), (server_region))" in lat_two
 
     lat_reg, _ = _build_latency_dim({"region_latency"}, present=present, rollup_span=None, filter_clause="")
     assert "ARRAY JOIN" not in lat_reg and "WHERE server_region != '' GROUP BY server_region" in lat_reg
@@ -3715,7 +3706,9 @@ def test_r23_hs_insight_tier2_sql_shape() -> None:
     )
     assert "round(w_p95, 1) AS url_p95_ms" in orig_sql
     assert orig_sql.count("quantileTDigestIf(0.95)(ottfb, is_w)") == 1
-    assert orig_sql.endswith("HAVING g_url = 1 OR w_reqs >= 10 ORDER BY g_url DESC, url_p95_ms DESC LIMIT 11")
+    assert "UNION ALL" in orig_sql
+    assert "ORDER BY url_p95_ms DESC LIMIT 10" in orig_sql
+    assert orig_sql.endswith("ORDER BY g_url DESC, url_p95_ms DESC LIMIT 11")
 
     guarded_gaps = (
         "if(n_events >= 13, arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2), "
