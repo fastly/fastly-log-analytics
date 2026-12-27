@@ -91,7 +91,7 @@ from .rollup import (
     coverage_sql_for_spans,
     covered_span,
     hour_totals,
-    repair_marker_exists_sql,
+    repair_marker_hours_sql,
     rollup_base_sql,
     scoped_effective_rollup_from_sql,
 )
@@ -1050,15 +1050,20 @@ def _evaluate(
                 spans.append((h, h + 3600))
         return spans
 
-    def _coverage_table_for_range(min_span: datetime, max_span: datetime) -> tuple[str, bool]:
-        marker_sql = repair_marker_exists_sql()
+    def _coverage_plans(
+        cov_spans: Sequence[tuple[int, int]],
+        uncached_hours: list[int],
+        min_span: datetime,
+        max_span: datetime,
+    ) -> list[tuple[Sequence[tuple[int, int]], str, bool]]:
+        marker_sql = repair_marker_hours_sql(cov_spans)
         marker_params = {
             "service_id": service.service_id,
             "min_span": min_span,
             "max_span": max_span,
         }
         try:
-            has_markers = bool(_exec(marker_sql, marker_params))
+            marker_rows = _exec(marker_sql, marker_params)
         except Exception as exc:
             logger.warning(
                 "insights rollup repair marker check unavailable for %s: %s; falling back to %s",
@@ -1066,8 +1071,34 @@ def _evaluate(
                 exc,
                 ROLLUP_TABLE,
             )
-            return ROLLUP_TABLE, False
-        return (ROLLUP_TABLE, True) if has_markers else (ROLLUP_BASE_TABLE, False)
+            return [(cov_spans, ROLLUP_TABLE, False)]
+        marker_hours: set[int] = set()
+        for row in marker_rows:
+            raw_hour = row.get("hour")
+            if raw_hour is None:
+                logger.warning(
+                    "insights rollup repair marker check returned unexpected row for %s; using scoped effective",
+                    service.service_id,
+                )
+                return [(cov_spans, ROLLUP_TABLE, True)]
+            try:
+                marker_hours.add(int(str(raw_hour)))
+            except (TypeError, ValueError):
+                logger.warning(
+                    "insights rollup repair marker check returned invalid hour for %s; using scoped effective",
+                    service.service_id,
+                )
+                return [(cov_spans, ROLLUP_TABLE, True)]
+        if not marker_hours:
+            return [(cov_spans, ROLLUP_BASE_TABLE, False)]
+        clean_hours = [h for h in uncached_hours if h not in marker_hours]
+        marked_hours = [h for h in uncached_hours if h in marker_hours]
+        plans: list[tuple[Sequence[tuple[int, int]], str, bool]] = []
+        if clean_hours:
+            plans.append((_contiguous_hour_spans(clean_hours), ROLLUP_BASE_TABLE, False))
+        if marked_hours:
+            plans.append((_contiguous_hour_spans(marked_hours), ROLLUP_TABLE, True))
+        return plans or [(cov_spans, ROLLUP_BASE_TABLE, False)]
 
     def read_coverage(
         cache_key: tuple[Any, ...] | None,
@@ -1082,21 +1113,31 @@ def _evaluate(
         is_real_ch: bool,
         marker: str = "/* insight:rollup_coverage */",
     ) -> list[dict[str, Any]]:
-        cov_table, scoped_effective = _coverage_table_for_range(
-            cov_params["coverage_start"], cov_params["coverage_end"]
-        )
-        cov_sql = coverage_sql_for_spans(cov_spans, table=cov_table, scoped_effective=scoped_effective)
-        if marker != "/* insight:rollup_coverage */":
-            cov_sql = cov_sql.replace("/* insight:rollup_coverage */", marker, 1)
-        try:
-            rows = (
-                service.client.execute(cov_sql, cov_params, settings=cov_settings)
-                if cov_settings is not None
-                else _exec(cov_sql, cov_params)
+        plans = _coverage_plans(cov_spans, uncached_hours, cov_params["coverage_start"], cov_params["coverage_end"])
+        rows: list[dict[str, Any]] = []
+        for sub_spans, cov_table, scoped_effective in plans:
+            cov_sql = coverage_sql_for_spans(sub_spans, table=cov_table, scoped_effective=scoped_effective)
+            if marker != "/* insight:rollup_coverage */":
+                cov_sql = cov_sql.replace("/* insight:rollup_coverage */", marker, 1)
+            sub_params = (
+                cov_params
+                if len(plans) == 1
+                else {
+                    **cov_params,
+                    "coverage_start": datetime.fromtimestamp(sub_spans[0][0], UTC),
+                    "coverage_end": datetime.fromtimestamp(sub_spans[-1][1], UTC),
+                }
             )
-        except Exception as exc:
-            logger.warning("insights rollup coverage unavailable for %s: %s", service.service_id, exc)
-            return []
+            try:
+                part_rows = (
+                    service.client.execute(cov_sql, sub_params, settings=cov_settings)
+                    if cov_settings is not None
+                    else _exec(cov_sql, sub_params)
+                )
+            except Exception as exc:
+                logger.warning("insights rollup coverage unavailable for %s: %s", service.service_id, exc)
+                return []
+            rows.extend(part_rows)
         by_hour: dict[int, list[dict[str, Any]]] = {}
         for row in rows:
             by_hour.setdefault(int(str(row["hour"])), []).append(row)

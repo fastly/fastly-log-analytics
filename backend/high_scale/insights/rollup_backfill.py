@@ -137,6 +137,7 @@ def _effective_rollup_query_sql(
     built_at_select = ", max(built_at) AS built_at" if include_built_at else ""
     built_at_base = ", toUInt64(0) AS built_at" if include_built_at else ""
     built_at_repair = ", m.built_at AS built_at" if include_built_at else ""
+    shapes_sql = ", ".join(f"'{shape}'" for shape in ROLLUP_SHAPES)
     time_filter = f"bucket_start >= {{{start_param}:DateTime64(3)}} AND bucket_start < {{{end_param}:DateTime64(3)}}"
     b_time_filter = (
         f"b.bucket_start >= {{{start_param}:DateTime64(3)}} AND b.bucket_start < {{{end_param}:DateTime64(3)}}"
@@ -156,8 +157,8 @@ def _effective_rollup_query_sql(
         f"SELECT {base_hour_select}b.batch_id AS batch_id, b.shape AS shape, "
         f"b.row_count AS row_count, '' AS source_checksum{built_at_base} "
         f"FROM {ROLLUP_BASE_TABLE} AS b "
-        f"WHERE b.service_id={{service_id:String}} AND {b_time_filter} "
-        "AND (b.service_id, b.bucket_start, b.batch_id) NOT IN ("
+        f"PREWHERE b.service_id={{service_id:String}} AND b.shape IN ({shapes_sql}) AND {b_time_filter} "
+        "WHERE (b.service_id, b.bucket_start, b.batch_id) NOT IN ("
         "SELECT service_id, bucket_start, batch_id FROM latest_markers"
         ") "
         "UNION ALL "
@@ -166,7 +167,7 @@ def _effective_rollup_query_sql(
         "FROM ("
         "SELECT service_id, bucket_start, batch_id, shape, row_count, repair_generation "
         f"FROM {ROLLUP_REPAIR_TABLE} FINAL "
-        f"WHERE service_id={{service_id:String}} AND {time_filter}"
+        f"PREWHERE service_id={{service_id:String}} AND shape IN ({shapes_sql}) AND {time_filter}"
         ") AS r "
         "INNER JOIN latest_markers AS m "
         "ON r.service_id = m.service_id "

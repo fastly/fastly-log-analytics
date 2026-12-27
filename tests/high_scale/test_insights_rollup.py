@@ -602,6 +602,7 @@ def test_effective_rollup_query_avoids_effective_view_and_matches_chdb_semantics
     hour_sql = rollup_backfill._effective_rollup_query_sql(
         "hour_start", "hour_end", include_hour=False, include_built_at=False
     )
+    shapes_sql = ", ".join(f"'{shape}'" for shape in ROLLUP_SHAPES)
     for sql, start_p, end_p in (
         (chunk_sql, "range_start", "range_end"),
         (hour_sql, "hour_start", "hour_end"),
@@ -615,9 +616,20 @@ def test_effective_rollup_query_avoids_effective_view_and_matches_chdb_semantics
             f"AND bucket_start >= {{{start_p}:DateTime64(3)}} "
             f"AND bucket_start < {{{end_p}:DateTime64(3)}}" in sql
         )
+        assert (
+            f"FROM {ROLLUP_BASE_TABLE} AS b "
+            f"PREWHERE b.service_id={{service_id:String}} AND b.shape IN ({shapes_sql}) "
+            f"AND b.bucket_start >= {{{start_p}:DateTime64(3)}} "
+            f"AND b.bucket_start < {{{end_p}:DateTime64(3)}} "
+            "WHERE (b.service_id, b.bucket_start, b.batch_id) NOT IN (" in sql
+        )
+        assert (
+            f"FROM {ROLLUP_REPAIR_TABLE} FINAL "
+            f"PREWHERE service_id={{service_id:String}} AND shape IN ({shapes_sql}) "
+            f"AND bucket_start >= {{{start_p}:DateTime64(3)}} "
+            f"AND bucket_start < {{{end_p}:DateTime64(3)}}" in sql
+        )
         assert "argMax(source_checksum, repair_generation) AS source_checksum" in sql
-        assert f"FROM {ROLLUP_BASE_TABLE} AS b" in sql
-        assert "FROM request_insight_hourly_v2_repair FINAL" in sql
     assert "argMax(built_at, repair_generation) AS built_at" in chunk_sql
     assert "built_at" not in hour_sql
 
@@ -649,6 +661,7 @@ session.query(
     f"('svc-1', '2026-11-05 09:00:00', 'url_status', '{b_rep}', 'visible', '/', 'US', 10.0, 10), "
     f"('svc-1', '2026-11-05 09:00:00', 'url_status', '{b_gen0}', 'visible', '/', 'US', 3.0, 3), "
     f"('svc-1', '2026-11-05 09:00:00', 'url_status', '{b_orphan}', 'visible', '/', 'US', 4.0, 4), "
+    f"('svc-1', '2026-11-05 09:00:00', 'legacy_unused_shape', '{b_base}', 'visible', '/', 'US', 77.0, 77), "
     f"('svc-1', '2026-11-05 08:00:00', 'url_status', '{b_base}', 'visible', '/', 'US', 99.0, 99), "
     f"('svc-other', '2026-11-05 09:00:00', 'url_status', '{b_base}', 'visible', '/', 'US', 88.0, 88)"
 )
@@ -700,6 +713,7 @@ old_chunk_sql = _bind(
     "FROM request_insight_hourly_v2_repair_marker FINAL) AS m "
     "ON r.service_id=m.service_id AND r.bucket_start=m.bucket_start AND r.batch_id=m.batch_id "
     "WHERE r.service_id={service_id:String} "
+    "AND r.shape IN (" + ", ".join(f"'{s}'" for s in rollup_backfill.ROLLUP_SHAPES) + ") "
     "AND r.bucket_start >= {range_start:DateTime64(3)} AND r.bucket_start < {range_end:DateTime64(3)} "
     "GROUP BY hour, batch_id, shape",
     "range_start",
@@ -730,6 +744,12 @@ expected_hour = [row[:4] for row in expected_chunk]
 for analyzer in (0, 1):
     assert _norm(_run(new_chunk_sql, analyzer), with_built_at=True) == expected_chunk, analyzer
     assert _norm(_run(new_hour_sql, analyzer), with_built_at=False) == expected_hour, analyzer
+explain_txt = str(session.query(f"EXPLAIN indexes=1 {new_chunk_sql} SETTINGS enable_analyzer = 1", "TabSeparated"))
+assert explain_txt.lower().count("(shape in 8-element set)") == 2, explain_txt
+prewhere_lines = [line for line in explain_txt.splitlines() if "Prewhere filter column:" in line]
+assert len(prewhere_lines) == 3, explain_txt
+assert all("not in" not in line.lower() for line in prewhere_lines), explain_txt
+assert any("Filter column:" in line and "not in" in line.lower() for line in explain_txt.splitlines()), explain_txt
 print("CHDB_R64_EFFECTIVE_PARITY_OK")
 """
     _run_chdb_script(script, marker="CHDB_R64_EFFECTIVE_PARITY_OK")
@@ -2198,7 +2218,11 @@ def test_rollup_union_queries_preserve_float64_weight_across_branches() -> None:
 def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
     from backend.high_scale.capture import ALL_CAPTURED, insight_capture_mask
     from backend.high_scale.insights import evaluator
-    from backend.high_scale.insights.rollup import coverage_sql_for_spans, repair_marker_exists_sql
+    from backend.high_scale.insights.rollup import (
+        coverage_sql_for_spans,
+        repair_marker_exists_sql,
+        repair_marker_hours_sql,
+    )
 
     marker_sql = repair_marker_exists_sql()
     assert "FINAL" not in marker_sql
@@ -2207,6 +2231,21 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
         "WHERE service_id={service_id:String} "
         "AND bucket_start >= {min_span:DateTime64(3)} "
         "AND bucket_start < {max_span:DateTime64(3)} LIMIT 1" in marker_sql
+    )
+    marker_hours_sql = repair_marker_hours_sql()
+    assert "FINAL" not in marker_hours_sql
+    assert "SELECT DISTINCT toUInt32(toUnixTimestamp(bucket_start)) AS hour" in marker_hours_sql
+    assert (
+        "FROM request_insight_hourly_v2_repair_marker "
+        "PREWHERE service_id={service_id:String} "
+        "AND bucket_start >= {min_span:DateTime64(3)} "
+        "AND bucket_start < {max_span:DateTime64(3)}" in marker_hours_sql
+    )
+    marker_hours_spanned_sql = repair_marker_hours_sql([(1000, 4600), (8200, 11800)])
+    assert (
+        "((bucket_start >= toDateTime(1000, 'UTC') AND bucket_start < toDateTime(4600, 'UTC')) "
+        "OR (bucket_start >= toDateTime(8200, 'UTC') AND bucket_start < toDateTime(11800, 'UTC')))"
+        in marker_hours_spanned_sql
     )
     shapes_sql = ", ".join(f"'{shape}'" for shape in ROLLUP_SHAPES)
     expected_pk_prewhere = (
@@ -2260,7 +2299,9 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
 
     for mode, expected_table in (
         ("clean", ROLLUP_BASE_TABLE),
-        ("has_marker", ROLLUP_TABLE),
+        ("all_marked", ROLLUP_TABLE),
+        ("mixed", "mixed"),
+        ("malformed_marker", ROLLUP_TABLE),
         ("marker_error", ROLLUP_TABLE),
     ):
         calls: list[tuple[str, dict[str, Any]]] = []
@@ -2286,12 +2327,21 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
                 if "/* insight:rollup_repair_markers */" in sql:
                     if mode == "marker_error":
                         raise RuntimeError("marker check unavailable")
-                    return [{"1": 1}] if mode == "has_marker" else []
+                    if mode == "all_marked":
+                        return [{"hour": str(h)} for h in cov_hours]
+                    if mode == "mixed":
+                        return [{"hour": str(cov_hours[0])}]
+                    if mode == "malformed_marker":
+                        return [{"1": 1}]
+                    return []
                 if "/* insight:rollup_coverage */" in sql:
+                    s_ts = int(q_params["coverage_start"].timestamp())
+                    e_ts = int(q_params["coverage_end"].timestamp())
                     return [
                         {"shape": shape, "hour": str(h), "covered_rows": "5", "batch_checksum": str(h * 7)}
                         for shape in ROLLUP_SHAPES
                         for h in cov_hours
+                        if s_ts <= h < e_ts
                     ]
                 return []
 
@@ -2322,13 +2372,36 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
 
         marker_sql_seen, marker_params = next((q, p) for q, p in calls if "/* insight:rollup_repair_markers */" in q)
         assert "FINAL" not in marker_sql_seen
+        assert "SELECT DISTINCT toUInt32(toUnixTimestamp(bucket_start)) AS hour" in marker_sql_seen
+        assert "PREWHERE service_id={service_id:String}" in marker_sql_seen
         assert marker_params == {
             "service_id": f"svc-cov-mode-{mode}",
             "min_span": b_start,
             "max_span": w_start,
         }
-        cov_sql_seen = next(q for q, _ in calls if "/* insight:rollup_coverage */" in q)
-        if mode == "has_marker":
+        cov_calls = [(q, p) for q, p in calls if "/* insight:rollup_coverage */" in q]
+        if mode == "mixed":
+            assert len(cov_calls) == 2
+            base_sql, base_p = next(
+                (q, p) for q, p in cov_calls if "latest_markers" not in q and f"FROM {ROLLUP_BASE_TABLE} " in q
+            )
+            eff_sql, eff_p = next((q, p) for q, p in cov_calls if "WITH latest_markers AS (" in q)
+            assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere}" in base_sql
+            assert "repair FINAL" not in base_sql
+            assert (int(base_p["coverage_start"].timestamp()), int(base_p["coverage_end"].timestamp())) == (
+                cov_hours[1],
+                cov_hours[1] + 3600,
+            )
+            assert eff_sql.count("latest_markers") == 3
+            assert f"FROM request_insight_hourly_v2_repair FINAL {expected_pk_prewhere}" in eff_sql
+            assert "FROM request_insight_hourly_v2_repair_marker FINAL" not in eff_sql
+            assert (int(eff_p["coverage_start"].timestamp()), int(eff_p["coverage_end"].timestamp())) == (
+                cov_hours[0],
+                cov_hours[0] + 3600,
+            )
+        elif mode in ("all_marked", "malformed_marker"):
+            assert len(cov_calls) == 1
+            cov_sql_seen = cov_calls[0][0]
             assert "WITH latest_markers AS (" in cov_sql_seen
             assert cov_sql_seen.count("latest_markers") == 3
             assert "LEFT JOIN" not in cov_sql_seen
@@ -2339,9 +2412,13 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
             assert "GROUP BY service_id, bucket_start, batch_id" in cov_sql_seen
             assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere}" in cov_sql_seen
         elif expected_table == ROLLUP_BASE_TABLE:
+            assert len(cov_calls) == 1
+            cov_sql_seen = cov_calls[0][0]
             assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere}" in cov_sql_seen
             assert "WHERE " in cov_sql_seen
         else:
+            assert len(cov_calls) == 1
+            cov_sql_seen = cov_calls[0][0]
             assert f"FROM {expected_table} WHERE " in cov_sql_seen
             assert f"AND shape IN ({shapes_sql}) " in cov_sql_seen
         err_params = next(p for q, p in calls if "/* insight:error_spikes */" in q)
@@ -2555,8 +2632,24 @@ repaired_calls = _eval_with_chdb(
     eval_baseline_hours=2.0,
     eval_end=end,
 )
-repaired_cov_sql = next(q for q, _ in repaired_calls if "/* insight:rollup_coverage */" in q)
-assert "WITH latest_markers AS (" in repaired_cov_sql
+repaired_marker_sql = next(q for q, _ in repaired_calls if "/* insight:rollup_repair_markers */" in q)
+assert "FINAL" not in repaired_marker_sql
+assert "SELECT DISTINCT toUInt32(toUnixTimestamp(bucket_start)) AS hour" in repaired_marker_sql
+assert "PREWHERE service_id={service_id:String}" in repaired_marker_sql
+repaired_cov_calls = [(q, p) for q, p in repaired_calls if "/* insight:rollup_coverage */" in q]
+assert len(repaired_cov_calls) == 2
+clean_leg_sql, clean_leg_params = next(
+    (q, p) for q, p in repaired_cov_calls if "latest_markers" not in q
+)
+repaired_cov_sql, repaired_leg_params = next(
+    (q, p) for q, p in repaired_cov_calls if "WITH latest_markers AS (" in q
+)
+assert f"FROM {ROLLUP_BASE_TABLE} PREWHERE service_id={{service_id:String}} AND shape IN (" in clean_leg_sql
+assert "repair FINAL" not in clean_leg_sql
+assert (clean_leg_params["coverage_start"], clean_leg_params["coverage_end"]) == (
+    b_start,
+    datetime(2026, 11, 25, 11, 0, tzinfo=UTC),
+)
 assert repaired_cov_sql.count("latest_markers") == 3
 assert "LEFT JOIN" not in repaired_cov_sql
 assert "INNER JOIN latest_markers AS m" in repaired_cov_sql
@@ -2564,6 +2657,10 @@ assert "FROM request_insight_hourly_v2_repair FINAL PREWHERE service_id={service
 assert "FROM request_insight_hourly_v2_repair_marker FINAL" not in repaired_cov_sql
 assert "max(repair_generation) AS repair_generation" in repaired_cov_sql
 assert "GROUP BY service_id, bucket_start, batch_id" in repaired_cov_sql
+assert (repaired_leg_params["coverage_start"], repaired_leg_params["coverage_end"]) == (
+    datetime(2026, 11, 25, 11, 0, tzinfo=UTC),
+    w_start,
+)
 repaired_err_params = next(p for q, p in repaired_calls if "/* insight:error_spikes */" in q)
 assert (repaired_err_params["rollup_start"], repaired_err_params["rollup_end"]) == (b_start, w_start)
 

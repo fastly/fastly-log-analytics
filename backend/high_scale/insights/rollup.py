@@ -518,6 +518,19 @@ def repair_marker_exists_sql() -> str:
     )
 
 
+def repair_marker_hours_sql(hour_spans: Sequence[tuple[int, int]] | None = None) -> str:
+    """Distinct UTC hour timestamps holding any repair marker in ``hour_spans`` without FINAL."""
+    span_clause = f" AND {pk_range_or_expr(list(hour_spans), column='bucket_start')}" if hour_spans else ""
+    return (
+        "/* insight:rollup_repair_markers */ "
+        "SELECT DISTINCT toUInt32(toUnixTimestamp(bucket_start)) AS hour "
+        f"FROM {ROLLUP_REPAIR_MARKER_TABLE} "
+        "PREWHERE service_id={service_id:String} "
+        "AND bucket_start >= {min_span:DateTime64(3)} "
+        f"AND bucket_start < {{max_span:DateTime64(3)}}{span_clause}"
+    )
+
+
 def coverage_sql_for_spans(
     hour_spans: Sequence[tuple[int, int]] | None = None,
     *,

@@ -1053,3 +1053,152 @@ def test_compact_guards_seal_hook_and_cli_dry_run_apply() -> None:
         assert settled_rollup.get_settled_hour_marker(client, "svc1", h_ok) is not None
         assert settled_rollup.get_settled_hour_marker(client, "svc1", h_bad) is None
         assert settled_rollup.get_settled_hour_marker(client, "svc1", h1) is None
+
+
+def test_settled_hours_combined_with_mixed_unsettled_marker_split() -> None:
+    now = datetime(2026, 12, 27, 5, 0, tzinfo=UTC)
+    h0 = datetime(2026, 12, 26, 22, 0, tzinfo=UTC)  # settled + has repair marker
+    h1 = datetime(2026, 12, 26, 23, 0, tzinfo=UTC)  # unsettled + clean
+    h2 = datetime(2026, 12, 27, 0, 0, tzinfo=UTC)  # unsettled + repair marker
+    w_start = datetime(2026, 12, 27, 1, 0, tzinfo=UTC)
+
+    with _isolated_chdb() as (db, _):
+        _seed_rich_hour(db, "svc1", h0)  # has repair markers
+        _insert_fact(
+            db,
+            service_id="svc1",
+            batch_id=_B_CLEAN,
+            ts=h1 + timedelta(minutes=10),
+            url="/h1-clean",
+            cf={"status": "200", "cache": "HIT", "sample_prob": "1"},
+            line_ordinal=10,
+        )
+        _populate_rollup_from_facts(db, "svc1", h1, _B_CLEAN)
+        _insert_fact(
+            db,
+            service_id="svc1",
+            batch_id=_B_CLEAN,
+            ts=h2 + timedelta(minutes=10),
+            url="/h2-repaired",
+            cf={"status": "500", "cache": "MISS", "sample_prob": "1"},
+            line_ordinal=11,
+        )
+        _populate_rollup_from_facts(db, "svc1", h2, _B_CLEAN)
+        h2_str = h2.strftime("%Y-%m-%d %H:%M:%S")
+        db.query(
+            f"INSERT INTO {ROLLUP_REPAIR_MARKER_TABLE} "
+            "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+            f"('svc1', '{h2_str}', '{_B_CLEAN}', 1, 'cs-h2', 100)"
+        )
+        end = h2 + timedelta(hours=1)
+        rep_where = _bind_params(
+            "service_id={service_id:String} AND event_timestamp >= {h_start:DateTime64(3)} "
+            "AND event_timestamp < {h_end:DateTime64(3)} AND batch_id={batch_id:UUID}",
+            {"service_id": "svc1", "h_start": h2, "h_end": end, "batch_id": _B_CLEAN},
+        )
+        db.query(
+            f"INSERT INTO {ROLLUP_REPAIR_TABLE} ({ROLLUP_INSERT_COLUMNS}, repair_generation, source_checksum) "
+            f"SELECT *, toUInt64(1), 'cs-h2' FROM ({rollup_select_sql(rep_where, table='request_facts')})"
+        )
+
+        client = _ChdbClient(db)
+        assert settled_rollup.compact_settled_hour(client, "svc1", h0, now=now).status == "compacted"
+
+        hist_rows = client.execute(
+            "SELECT toUInt32(toUnixTimestamp(toStartOfHour(event_timestamp))) AS hour, "
+            "sum(b_rows) AS rows, sum(cityHash64(batch_id) * b_rows) AS cs "
+            "FROM (SELECT toStartOfHour(event_timestamp) AS event_timestamp, batch_id, count() AS b_rows "
+            "FROM request_facts WHERE service_id='svc1' AND publication_state='visible' "
+            "AND event_timestamp >= {s:DateTime64(3)} AND event_timestamp < {e:DateTime64(3)} "
+            "GROUP BY event_timestamp, batch_id) GROUP BY hour ORDER BY hour",
+            {"s": h0, "e": w_start},
+        )
+        hours = [int(r["hour"]) for r in hist_rows]
+        hour_rows = [int(r["rows"]) for r in hist_rows]
+        hour_cs = [str(r["cs"]) for r in hist_rows]
+        assert hours == [int(h0.timestamp()), int(h1.timestamp()), int(h2.timestamp())]
+
+        seen_calls: list[tuple[str, dict[str, Any] | None]] = []
+
+        class _EvalClient:
+            def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                seen_calls.append((sql, dict(params) if params is not None else None))
+                if "insight:hour_requests" in sql:
+                    return [{"hour": h, "requests": r} for h, r in zip(hours, hour_rows, strict=True)]
+                if "insight:history" in sql:
+                    return [
+                        {
+                            "earliest": h0.isoformat(),
+                            "has_prior": 1,
+                            "window_total": 10,
+                            "min_sample_prob": 1.0,
+                            "captured": 0xFFFFFFFF,
+                            "hour_captured": [0xFFFFFFFF] * len(hours),
+                            "window_captured": 0xFFFFFFFF,
+                            "insight_mask": 0xFFFFFFFF,
+                            "hour_masks": [0xFFFFFFFF] * len(hours),
+                            "window_mask": 0xFFFFFFFF,
+                            "window_invalid_status": 0,
+                            "baseline_invalid_status": 0,
+                            "hours": hours,
+                            "hour_rows": hour_rows,
+                            "hour_checksums": hour_cs,
+                            "hour_earliest": [h0.isoformat(), h1.isoformat(), h2.isoformat()],
+                            "hour_totals": [float(r) for r in hour_rows],
+                            "hour_min_probs": [1.0] * len(hours),
+                            "hour_invalid_status": [0] * len(hours),
+                        }
+                    ]
+                if (
+                    settled_rollup.SETTLED_ROLLUP_MARKER_TABLE in sql
+                    or "/* insight:rollup_repair_markers */" in sql
+                    or "/* insight:rollup_coverage */" in sql
+                ):
+                    return client.execute(sql, params)
+                return []
+
+        from types import SimpleNamespace
+
+        service = SimpleNamespace(service_id="svc1", client=_EvalClient())
+        try:
+            with (
+                patch("backend.config.load_config", return_value={}),
+                patch("backend.config.is_edge_only", return_value=True),
+            ):
+                evaluator._evaluate(
+                    service,  # type: ignore[arg-type]
+                    window_hours=1.0,
+                    baseline_hours=3.0,
+                    clamp_start=h0.isoformat(),
+                    clamp_end=(w_start + timedelta(hours=1)).isoformat(),
+                    mask_ips=False,
+                    filter_clause="",
+                    filter_params={},
+                    enabled_fields=frozenset({"timestamp", "url", "status", "cache"}),
+                    bypass_history_cache=True,
+                )
+        finally:
+            evaluator._INSIGHTS_HISTORY_CACHE.clear()
+            evaluator._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+            evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+            evaluator._INSIGHTS_HOUR_COVERAGE_CACHE.clear()
+
+        marker_sql, marker_params = next(
+            (s, p) for s, p in seen_calls if "/* insight:rollup_repair_markers */" in s and p is not None
+        )
+        assert "SELECT DISTINCT toUInt32(toUnixTimestamp(bucket_start)) AS hour" in marker_sql
+        assert (marker_params["min_span"], marker_params["max_span"]) == (h1, w_start)
+        assert f"toDateTime({int(h0.timestamp())}, 'UTC')" not in marker_sql
+
+        cov_calls = [(s, p) for s, p in seen_calls if "/* insight:rollup_coverage */" in s and p is not None]
+        assert len(cov_calls) == 2
+        clean_sql, clean_p = next((s, p) for s, p in cov_calls if "latest_markers" not in s)
+        marked_sql, marked_p = next((s, p) for s, p in cov_calls if "WITH latest_markers AS (" in s)
+        assert f"FROM {ROLLUP_BASE_TABLE} PREWHERE " in clean_sql
+        assert "repair FINAL" not in clean_sql
+        assert (clean_p["coverage_start"], clean_p["coverage_end"]) == (h1, h2)
+        assert f"FROM {ROLLUP_REPAIR_TABLE} FINAL PREWHERE " in marked_sql
+        assert (marked_p["coverage_start"], marked_p["coverage_end"]) == (h2, w_start)
+
+        err_params = next(p for s, p in seen_calls if "/* insight:error_spikes */" in s and p is not None)
+        assert (err_params["rollup_start"], err_params["rollup_end"]) == (h0, w_start)
