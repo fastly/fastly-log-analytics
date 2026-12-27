@@ -1812,6 +1812,32 @@ struct FilteredNetMaps<'a> {
     series_overflow_reqs: [i64; FILTERED_NET_SERIES_FIELDS.len()],
 }
 
+impl<'a> FilteredNetMaps<'a> {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            statuses: Vec::with_capacity(FILTERED_NET_STATUS_K),
+            country: FastMap::with_capacity_and_hasher(cap, Default::default()),
+            asn: FastMap::with_capacity_and_hasher(cap, Default::default()),
+            pop: FastMap::with_capacity_and_hasher(cap, Default::default()),
+            proto: FastMap::with_capacity_and_hasher(cap, Default::default()),
+            q_overall: std::array::from_fn(|_| None),
+            q_region: FastMap::with_capacity_and_hasher(cap, Default::default()),
+            q_asn: FastMap::with_capacity_and_hasher(cap, Default::default()),
+            t_overall: std::array::from_fn(|_| None),
+            t_proto: FastMap::with_capacity_and_hasher(cap, Default::default()),
+            t_connection: std::array::from_fn(|_| std::array::from_fn(|_| None)),
+            s_overall_steps: Vec::with_capacity(cap.min(128)),
+            s_overall: Vec::with_capacity(cap.min(128)),
+            s_asn: FastMap::with_capacity_and_hasher(cap, Default::default()),
+            s_city: FastMap::with_capacity_and_hasher(cap, Default::default()),
+            net_overflow: [false; FILTERED_NET_GROUP_FIELDS.len()],
+            net_overflow_reqs: [0; FILTERED_NET_GROUP_FIELDS.len()],
+            series_overflow: [false; FILTERED_NET_SERIES_FIELDS.len()],
+            series_overflow_reqs: [0; FILTERED_NET_SERIES_FIELDS.len()],
+        }
+    }
+}
+
 impl<'a> Default for FilteredNetMaps<'a> {
     fn default() -> Self {
         Self {
@@ -1989,7 +2015,12 @@ fn write_v3<'a>(
     let mut status_entries: Vec<Option<FilteredEntry>> = status_pivot
         .map(|p| (0..p.values.len()).map(|_| None).collect())
         .unwrap_or_default();
-    let mut net_maps = FilteredNetMaps::default();
+    let mut net_maps = if status_pivot.is_some() {
+        let total_rows = rows.iter().map(|r| r.live_rows.len()).sum::<usize>();
+        FilteredNetMaps::with_capacity(total_rows.min(512))
+    } else {
+        FilteredNetMaps::default()
+    };
     let mut proto_bucket_cache: [(&'a str, u8); KEY_CACHE_LEN] = [("", 0); KEY_CACHE_LEN];
     let mut ct_cache: [(&'a str, Option<u8>); KEY_CACHE_LEN] = [("", None); KEY_CACHE_LEN];
     let mut pop_keys: Vec<Key<'a>> = Vec::new();
@@ -5436,7 +5467,8 @@ fn write_shield_routes(rows: &[Rows], bucket: i64, out: &mut Out) {
 /// in the output builders.
 pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, String> {
     let bucket = start * 1000;
-    let mut ip_table = IpTable::default();
+    let total_rows = batches.iter().map(|b| b.num_rows()).sum::<usize>();
+    let mut ip_table = IpTable::with_capacity(total_rows.min(65536));
     let rows: Vec<Rows> = batches
         .iter()
         .filter_map(|b| Rows::new(b, &mut ip_table))

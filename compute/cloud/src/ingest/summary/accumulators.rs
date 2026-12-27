@@ -29,6 +29,15 @@ pub(super) struct IpTable<'a> {
 }
 
 impl<'a> IpTable<'a> {
+    pub(super) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            by_str: FastMap::with_capacity_and_hasher(capacity, Default::default()),
+            by_hash: FastMap::with_capacity_and_hasher(capacity, Default::default()),
+            entries: Vec::with_capacity(capacity),
+            ip_strs: Vec::with_capacity(capacity),
+        }
+    }
+
     pub(super) fn intern_both(&mut self, ip: &'a str) -> (u32, u32) {
         if let Some(&ids) = self.by_str.get(ip) {
             return ids;
