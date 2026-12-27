@@ -1800,3 +1800,77 @@ def test_performance_wave1b_v2_parity_on_chdb(monkeypatch: pytest.MonkeyPatch) -
             )
             _assert_v2_queries(client.executed)
             assert v2_io_only == v1_io_only
+
+
+def test_migration_disables_cf_rewrite_preserving_legacy_ts_ms_parity() -> None:
+    from backend.core.clickhouse.client import rewrite_materialized_cf_sql
+
+    class _RewritingMigrationClient(_EmbeddedMigrationClient):
+        def __init__(self, db: Any) -> None:
+            super().__init__(db)
+            self.calls: list[tuple[str, bool]] = []
+
+        def execute(
+            self,
+            sql: str,
+            params: dict[str, Any] | None = None,
+            *,
+            rewrite_cf: bool = True,
+        ) -> list[dict[str, Any]]:
+            self.calls.append((sql, rewrite_cf))
+            effective_sql = (
+                rewrite_materialized_cf_sql(sql, params, table=mig.SOURCE_TABLE)
+                if rewrite_cf and f"FROM {mig.SOURCE_TABLE}" in sql
+                else sql
+            )
+            return super().execute(effective_sql, params)
+
+    with _isolated_chdb() as db:
+        client = _RewritingMigrationClient(db)
+        now = datetime(2026, 12, 25, 14, 0, tzinfo=UTC)
+        base_dt = now - timedelta(hours=1)
+        base_ms = int(base_dt.timestamp() * 1000)
+
+        # Pre-promotion row: _cf_ts_ms is empty and ts_ms only lives in custom_fields.
+        _insert_v1_rows(
+            db,
+            [
+                _base_v1_row(
+                    "svc-cf",
+                    _E1,
+                    base_dt.strftime("%Y-%m-%d %H:%M:%S.000"),
+                    _B1,
+                    _cf_ts_ms="",
+                    custom_fields={"ts_ms": str(base_ms + 456)},
+                )
+            ],
+        )
+
+        # Insert using unrewritten SQL first so v2 holds the recovered sub-second timestamp.
+        db.query(
+            f"INSERT INTO {mig.TARGET_TABLE} ({mig._TARGET_COLUMNS_SQL}) "
+            f"SELECT {mig._INSERT_SELECT_SQL} FROM {mig.SOURCE_TABLE}"
+        )
+        v2_rows = _query_json(db, f"SELECT toUnixTimestamp64Milli(event_timestamp) AS ts_ms FROM {mig.TARGET_TABLE}")
+        assert int(v2_rows[0]["ts_ms"]) == base_ms + 456
+
+        # Sanity-check that rewrite_cf=True would indeed break the legacy ts_ms fallback expression.
+        broken_sql = rewrite_materialized_cf_sql(mig._V1_ROW_HASH_SQL, table=mig.SOURCE_TABLE)
+        assert "custom_fields['ts_ms']" not in broken_sql
+
+        parity = mig.verify_parity(client, service_id="svc-cf", start=base_dt, end=now, now=now)
+        assert parity.ok is True
+        assert parity.mismatches == ()
+        assert client.calls
+        assert all(rewrite_cf is False for _, rewrite_cf in client.calls)
+
+        client.calls.clear()
+        db.query(f"TRUNCATE TABLE {mig.TARGET_TABLE}")
+        report = mig.backfill_request_facts_v2(
+            client, service_id="svc-cf", start=base_dt, end=now, now=now, apply=True, verify=True
+        )
+        assert report.ok is True
+        assert len(client.calls) >= 4
+        assert all(rewrite_cf is False for _, rewrite_cf in client.calls)
+        reloaded = _query_json(db, f"SELECT toUnixTimestamp64Milli(event_timestamp) AS ts_ms FROM {mig.TARGET_TABLE}")
+        assert int(reloaded[0]["ts_ms"]) == base_ms + 456

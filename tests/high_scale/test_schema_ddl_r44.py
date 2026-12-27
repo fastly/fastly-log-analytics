@@ -203,6 +203,10 @@ def test_r44_all_four_sql_files_execute_in_chdb() -> None:
         assert rf_codecs["line_ordinal"] == "CODEC(Delta(8), ZSTD(1))"
         assert "publication_state" in rf_codecs
 
+        rf_v2_codecs = _codecs_for_table(db, db_name, "request_facts_v2")
+        for col in ("custom_fields", "source_object_key", "source_object_version", "batch_id"):
+            assert rf_v2_codecs[col] == "CODEC(ZSTD(1))", col
+
         net_codecs = _codecs_for_table(db, db_name, "network_minute_dimensions")
         assert tuple(net_codecs) == EXPECTED_NETWORK_COLUMNS
         assert net_codecs["bucket_start"] == "CODEC(Delta(4), ZSTD(1))"
