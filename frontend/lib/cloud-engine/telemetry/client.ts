@@ -426,6 +426,7 @@ function findCoveringSettled(
   dedupe: boolean,
   sort: boolean,
   slim: boolean,
+  exactRangeOnly: boolean,
 ): SettledOpsRead | null {
   const now = Date.now();
   pruneSettledReads(now);
@@ -433,7 +434,7 @@ function findCoveringSettled(
     `${scopeKey}|${from}|${to}|${columnsKey}|${dedupe ? 1 : 0}|${sort ? 1 : 0}|${slim ? 1 : 0}`,
   );
   if (exact) return exact;
-  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs < fromMs) {
+  if (exactRangeOnly || !Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs < fromMs) {
     return null;
   }
   let best: SettledOpsRead | null = null;
@@ -463,6 +464,7 @@ function findCoveringInFlight(
   dedupe: boolean,
   sort: boolean,
   slim: boolean,
+  exactRangeOnly: boolean,
 ): InFlightOpsRead | null {
   let best: InFlightOpsRead | null = null;
   let bestSpan = Number.POSITIVE_INFINITY;
@@ -470,6 +472,7 @@ function findCoveringInFlight(
     if (entry.scopeKey !== scopeKey) continue;
     if (!coversReadOptions(entry, columns, dedupe, sort, slim)) continue;
     if (entry.from === from && entry.to === to) return entry;
+    if (exactRangeOnly) continue;
     if (
       Number.isFinite(fromMs) &&
       Number.isFinite(toMs) &&
@@ -542,6 +545,7 @@ function startOpsRead(
   dedupe: boolean,
   sort: boolean,
   slim: boolean,
+  useFosBilling: boolean,
 ): Promise<LogsResult> {
   const controller = new AbortController();
   const waiters = new Set<Waiter>();
@@ -576,6 +580,7 @@ function startOpsRead(
         ...(dedupe ? {} : { dedupe: false }),
         ...(sort ? {} : { sort: false }),
         ...(slim ? { slim: true } : {}),
+        ...(useFosBilling ? { useFosBilling: true } : {}),
         onProgress: (progress) => {
           for (const waiter of waiters) {
             waiter.onProgress?.(progress);
@@ -636,6 +641,7 @@ async function sharedRead(
     dedupe: rawDedupe,
     sort: rawSort,
     slim: rawSlim,
+    useFosBilling: rawUseFosBilling,
   }: ReadLogsOptions,
   scope: { user?: string; role?: string } = {},
 ): Promise<LogsResult> {
@@ -648,6 +654,14 @@ async function sharedRead(
   const slim = rawSlim === true;
   const normalizedColumns = normalizeOpsColumns(columns, dedupe);
   const columnsKey = normalizedColumns ? normalizedColumns.join(",") : "*";
+  const fromMs = Date.parse(from);
+  const toMs = Date.parse(to);
+  const useFosBilling =
+    kind === "fos_usage" &&
+    rawUseFosBilling === true &&
+    Number.isFinite(fromMs) &&
+    Number.isFinite(toMs) &&
+    toMs - fromMs > 2 * 86_400_000;
   const scopeKey = JSON.stringify([
     kind,
     identity.user,
@@ -657,9 +671,8 @@ async function sharedRead(
     startEpoch,
     // A later cutoff may have skipped the files needed by an earlier query.
     latestCompleteSnapshotOnly ? to : false,
+    ...(useFosBilling ? ["fos-billing"] : []),
   ]);
-  const fromMs = Date.parse(from);
-  const toMs = Date.parse(to);
 
   const settled = findCoveringSettled(
     scopeKey,
@@ -672,6 +685,7 @@ async function sharedRead(
     dedupe,
     sort,
     slim,
+    useFosBilling,
   );
   if (settled) {
     return settled.from === from && settled.to === to
@@ -689,6 +703,7 @@ async function sharedRead(
     dedupe,
     sort,
     slim,
+    useFosBilling,
   );
   if (inflight) {
     const res = await attachToInFlight(inflight, signal, onProgress);
@@ -712,6 +727,7 @@ async function sharedRead(
         dedupe,
         sort,
         slim,
+        useFosBilling,
       );
     }
     return isStrictSubset
@@ -737,6 +753,7 @@ async function sharedRead(
     dedupe,
     sort,
     slim,
+    useFosBilling,
   );
 }
 
@@ -755,6 +772,7 @@ export function readLogs(
     dedupe?: boolean;
     sort?: boolean;
     slim?: boolean;
+    useFosBilling?: boolean;
   },
 ): Promise<LogsResult>;
 export function readLogs(
@@ -771,6 +789,7 @@ export function readLogs(
     dedupe?: boolean;
     sort?: boolean;
     slim?: boolean;
+    useFosBilling?: boolean;
   },
 ): Promise<LogsResult> {
   if (typeof kindOrOptions === "string") {
@@ -787,6 +806,7 @@ export function readLogs(
         dedupe: options?.dedupe,
         sort: options?.sort,
         slim: options?.slim,
+        useFosBilling: options?.useFosBilling,
       },
       { user: options?.user, role: options?.role },
     );
