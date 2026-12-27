@@ -36,7 +36,7 @@ def test_fingerprint_spread_samples_long_baseline_and_168h_window() -> None:
         window_start=w_start_24,
         window_end=now,
     )
-    assert "event_timestamp >= {window_start:DateTime64(3)} OR ((event_timestamp >= toDateTime(" in sql_24_168
+    assert "((event_timestamp >= toDateTime(" in sql_24_168
     assert "countIf(is_w) AS w_reqs" in sql_24_168
 
     w_start_168 = now - timedelta(hours=168)

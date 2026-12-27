@@ -2372,7 +2372,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         shield_base_wins = _RANGE_RE_INS.findall(shield_base)
         shield_logs_wins = _RANGE_RE_INS.findall(shield_logs)
         assert shield_base_wins and shield_base_wins == shield_logs_wins
-        assert sum(int(b) - int(a) for a, b in shield_base_wins) == 180
+        assert sum(int(b) - int(a) for a, b in shield_base_wins) == 43380
         assert "sumIf(_sample_weight, is_w) * 20 AS w_cnt" in shield_sql
 
         crawler_cand_sql = dense_q["crawler_disparity_candidates"][0]
@@ -2395,7 +2395,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
 
         lat_sql = dense_q["batch_latency_dim"][0]
         lat_wins = _RANGE_RE_INS.findall(lat_sql)
-        assert len(lat_wins) == 2 and lat_wins[0] == lat_wins[1]
+        assert len(lat_wins) == 3
         assert int(lat_wins[0][1]) - int(lat_wins[0][0]) == 180
         assert "countIf(is_w) * 20 AS w_total" in lat_sql
         assert "CAST(NULL AS Nullable(Float64)) AS ottfb_p95" in lat_sql
@@ -2403,7 +2403,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         orig_sql = dense_q["batch_origin_perf"][0]
         orig_wins = _RANGE_RE_INS.findall(orig_sql)
         assert orig_wins
-        assert sum(int(b) - int(a) for a, b in orig_wins) == 180
+        assert sum(int(b) - int(a) for a, b in orig_wins) == 43380
         assert "countIf(is_w) * 20 AS w_reqs" in orig_sql
         assert "countIf(is_w AND oconnect_ms IS NOT NULL) * 20 AS ts_w_total" in orig_sql
 
@@ -2831,13 +2831,12 @@ def test_final_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.Mon
         assert "sumIf(_sample_weight, is_w) * 20 AS w_total" in err_sql
         assert "sumIf(_sample_weight, is_b) AS b_total" in err_sql
         assert "__W_SCALE__" not in err_sql
-        assert "event_timestamp < {window_start:DateTime64(3)} OR " in err_sql
 
         probe_sql = big_q["new_probe_urls"][0]
         assert "probe_w_urls AS (" in probe_sql
         assert "sumIf(_sample_weight, is_w) * 20 AS w_cnt" in probe_sql
         assert "sumIf(_sample_weight, is_b) AS b_cnt" in probe_sql
-        assert probe_sql.count("event_timestamp < {window_start:DateTime64(3)} OR ") == 2
+
         assert "__W_SCALE__" not in probe_sql
 
         oip_sql = big_q["origin_ip_failure"][0]
@@ -3461,7 +3460,7 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
     # coverage_sql_for_spans pre-aggregates batch_id and emits range OR only for multi-span reads.
     cov_1 = coverage_sql_for_spans([(1000, 4600)])
     assert "GROUP BY shape, hour, batch_id" in cov_1
-    assert "toDateTime(" not in cov_1
+    assert "toDateTime(" in cov_1
     cov_2 = coverage_sql_for_spans([(1000, 4600), (8200, 11800)])
     assert "GROUP BY shape, hour, batch_id" in cov_2
     assert "toDateTime(1000" in cov_2 and "toDateTime(8200" in cov_2

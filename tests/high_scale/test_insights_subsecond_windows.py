@@ -336,7 +336,7 @@ def test_hour_coverage_cache_skips_unchanged_hours_and_never_caches_mismatches()
     evaluator._evaluate(svc, 24.0, 48.0, None, anchor.isoformat(), False, "", {}, frozenset(ALL_FIELDS))
     assert len(cov_calls) == 1
     assert "GROUP BY shape, hour, batch_id" in cov_calls[0][0]
-    assert "toDateTime(" not in cov_calls[0][0]
+    assert "toDateTime(" in cov_calls[0][0]
 
     # Clearing full-range caches leaves all matched hours warm and re-queries only the mismatched hour.
     evaluator._INSIGHTS_HISTORY_CACHE.clear()

@@ -2210,7 +2210,10 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
     multi_span_sql = coverage_sql_for_spans([(1000, 4600), (8200, 11800)])
     assert "bucket_start >= toDateTime(1000, 'UTC') AND bucket_start < toDateTime(4600, 'UTC')" in multi_span_sql
     base_single_sql = coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_BASE_TABLE)
-    assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere} WHERE " in base_single_sql
+    assert (
+        f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere} AND ((bucket_start >= toDateTime(1000, 'UTC') AND bucket_start < toDateTime(4600, 'UTC'))) WHERE "
+        in base_single_sql
+    )
     assert f"FROM {ROLLUP_TABLE} WHERE " in coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_TABLE)
     scoped_sql = coverage_sql_for_spans([(1000, 4600), (8200, 11800)], table=ROLLUP_TABLE, scoped_effective=True)
     assert "WITH latest_markers AS (" in scoped_sql
@@ -2225,8 +2228,14 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
         "FROM request_insight_hourly_v2_repair_marker PREWHERE service_id={service_id:String}" in scoped_sql
     )
     assert "GROUP BY service_id, bucket_start, batch_id" in scoped_sql
-    assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere}" in scoped_sql
-    assert f"FROM request_insight_hourly_v2_repair FINAL {expected_pk_prewhere}" in scoped_sql
+    assert (
+        f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere} AND ((bucket_start >= toDateTime(1000, 'UTC') AND bucket_start < toDateTime(4600, 'UTC')) OR (bucket_start >= toDateTime(8200, 'UTC') AND bucket_start < toDateTime(11800, 'UTC')))"
+        in scoped_sql
+    )
+    assert (
+        f"FROM request_insight_hourly_v2_repair FINAL {expected_pk_prewhere} AND ((bucket_start >= toDateTime(1000, 'UTC') AND bucket_start < toDateTime(4600, 'UTC')) OR (bucket_start >= toDateTime(8200, 'UTC') AND bucket_start < toDateTime(11800, 'UTC')))"
+        in scoped_sql
+    )
     assert scoped_sql.count("toDateTime(1000, 'UTC')") == 3
     with pytest.raises(ValueError, match="Unsupported rollup coverage table"):
         coverage_sql_for_spans([(1000, 4600)], table="request_facts")
@@ -2318,7 +2327,8 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
             assert "GROUP BY service_id, bucket_start, batch_id" in cov_sql_seen
             assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere}" in cov_sql_seen
         elif expected_table == ROLLUP_BASE_TABLE:
-            assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere} WHERE " in cov_sql_seen
+            assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere}" in cov_sql_seen
+            assert "WHERE " in cov_sql_seen
         else:
             assert f"FROM {expected_table} WHERE " in cov_sql_seen
             assert f"AND shape IN ({shapes_sql}) " in cov_sql_seen

@@ -289,12 +289,23 @@ def _ensure_network_dimension_columns(client: HttpClickHouseClient, log: logging
         log.warning("Failed to add R45 columns to network_minute_dimensions: %s", exc)
 
 
+def _ensure_network_projection(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    try:
+        client.execute(
+            "ALTER TABLE network_minute_dimensions ADD PROJECTION IF NOT EXISTS by_dim "
+            "(SELECT * ORDER BY (service_id, dimension, bucket_start, value, c_speed, batch_id))"
+        )
+    except Exception as exc:
+        log.warning("Failed to add projection to network_minute_dimensions: %s", exc)
+
+
 def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger | None = None) -> None:
     """Upgrade legacy MATERIALIZED ``_cf_*`` columns to direct ``DEFAULT ''`` columns and update MVs."""
     active_log = log or logging.getLogger(__name__)
     _ensure_publication_table_ttl(client, active_log)
     _ensure_performance_summary_ttl_columns(client, active_log)
     _ensure_network_dimension_columns(client, active_log)
+    _ensure_network_projection(client, active_log)
     cf_specs = {**_SYSTEM_MATERIALIZED_CF_SPECS, **get_materialized_cf_specs()}
     try:
         rows = (
