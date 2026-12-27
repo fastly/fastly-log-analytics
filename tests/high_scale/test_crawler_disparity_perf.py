@@ -357,8 +357,10 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "has(JSONExtract({cc3:String}, 'Array(String)'), translate(ref_stem, 'aeiou', ''))" in sql_full
     assert "cutWWW(" not in sql_min
     assert "cutWWW(" not in sql_full
-    assert "domainWithoutWWW(lower(domain(referer)))" in sql_min
-    assert "domainWithoutWWW(lower(domain(referer)))" in sql_full
+    assert "splitByChar(" not in sql_min
+    assert "splitByChar(" not in sql_full
+    assert "substringIndex(domainWithoutWWW(lower(domain(referer))), '.', 1)" in sql_min
+    assert "substringIndex(domainWithoutWWW(lower(domain(referer))), '.', 1)" in sql_full
 
 
 @pytest.mark.parametrize("table,use_cf", [("request_facts", False), ("request_facts_v2", True)])

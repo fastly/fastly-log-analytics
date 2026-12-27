@@ -799,40 +799,43 @@ def run(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--service-id", required=True)
-    parser.add_argument("--apply", action="store_true", help="write changes (default: dry run)")
-    parser.add_argument("--days", type=int, default=8, help=f"hours to check, in days (1-{MAX_DAYS}, default 8)")
-    parser.add_argument("--skip-recent-hours", type=int, default=2, help="newest hours to leave alone (default 2)")
-    parser.add_argument("--batch-size", type=int, default=100, help="batches per statement (default 100)")
-    parser.add_argument("--max-hours", type=int, default=None, help="stop after rewriting this many hours")
-    args = parser.parse_args(argv)
-    from backend.core.clickhouse import get_clickhouse_client
+    from backend.core.metadata.base import closing_pg_pool
 
-    client: Any = get_clickhouse_client()
-    if client is None:
-        sys.stderr.write("ClickHouse is not configured\n")
-        return 2
-    repair_generation_factory: Callable[[], int] | None = None
-    if args.apply:
-        from backend.high_scale.postgres_control import PostgresControlPlane
+    with closing_pg_pool():
+        parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+        parser.add_argument("--service-id", required=True)
+        parser.add_argument("--apply", action="store_true", help="write changes (default: dry run)")
+        parser.add_argument("--days", type=int, default=8, help=f"hours to check, in days (1-{MAX_DAYS}, default 8)")
+        parser.add_argument("--skip-recent-hours", type=int, default=2, help="newest hours to leave alone (default 2)")
+        parser.add_argument("--batch-size", type=int, default=100, help="batches per statement (default 100)")
+        parser.add_argument("--max-hours", type=int, default=None, help="stop after rewriting this many hours")
+        args = parser.parse_args(argv)
+        from backend.core.clickhouse import get_clickhouse_client
 
-        from .rollup_migration import PostgresMigrationStore
+        client: Any = get_clickhouse_client()
+        if client is None:
+            sys.stderr.write("ClickHouse is not configured\n")
+            return 2
+        repair_generation_factory: Callable[[], int] | None = None
+        if args.apply:
+            from backend.high_scale.postgres_control import PostgresControlPlane
 
-        control = PostgresControlPlane()
-        control.create_schema()
-        repair_generation_factory = PostgresMigrationStore(control).next_repair_generation
-    run(
-        client,
-        args.service_id,
-        apply=args.apply,
-        days=args.days,
-        skip_recent_hours=args.skip_recent_hours,
-        batch_size=args.batch_size,
-        max_hours=args.max_hours,
-        repair_generation_factory=repair_generation_factory,
-    )
-    return 0
+            from .rollup_migration import PostgresMigrationStore
+
+            control = PostgresControlPlane()
+            control.create_schema()
+            repair_generation_factory = PostgresMigrationStore(control).next_repair_generation
+        run(
+            client,
+            args.service_id,
+            apply=args.apply,
+            days=args.days,
+            skip_recent_hours=args.skip_recent_hours,
+            batch_size=args.batch_size,
+            max_hours=args.max_hours,
+            repair_generation_factory=repair_generation_factory,
+        )
+        return 0
 
 
 if __name__ == "__main__":

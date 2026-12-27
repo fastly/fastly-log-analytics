@@ -3819,3 +3819,29 @@ def test_scoped_effective_rollup_ts_type_option() -> None:
     assert "{start:DateTime64(6, 'UTC')}" in utc6_sql and "{end:DateTime64(6, 'UTC')}" in utc6_sql
     with pytest.raises(ValueError, match="Unsupported timestamp parameter type"):
         scoped_effective_rollup_from_sql("misc", "start", "end", ts_type="DateTime64(9)")
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("run_fails", [False, True])
+def test_rollup_backfill_main_closes_pg_pool(monkeypatch: pytest.MonkeyPatch, run_fails: bool) -> None:
+    from backend.core.metadata import pg_pool
+    from backend.high_scale.insights import rollup_backfill
+    from tests._helpers.pg_pool_fakes import install_fake_pg_pool
+
+    opened = install_fake_pg_pool(monkeypatch)
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: object())
+
+    def _fake_run(*_args: Any, **_kwargs: Any) -> list[Any]:
+        pg_pool.get_pg_pool()
+        if run_fails:
+            raise RuntimeError("boom")
+        return []
+
+    monkeypatch.setattr(rollup_backfill, "run", _fake_run)
+    if run_fails:
+        with pytest.raises(RuntimeError, match="boom"):
+            rollup_backfill.main(["--service-id", "svc-1"])
+    else:
+        assert rollup_backfill.main(["--service-id", "svc-1"]) == 0
+    assert len(opened) == 1 and opened[0].closed
+    assert pg_pool._pool is None

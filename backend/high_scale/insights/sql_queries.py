@@ -2151,7 +2151,7 @@ def crawler_disparity_referrals_sql(
         "SELECT ip, is_w, ref_stem, translate(ref_stem, 'aeiou', '') AS ref_cons FROM ("
         "SELECT ip, is_w, "
         "if(has_ua_ref_tok, lower(extract(ua, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), "
-        "if(referer != '' AND referer != '-', splitByChar('.', domainWithoutWWW(lower(domain(referer))))[1], '')) AS ref_stem "
+        "if(referer != '' AND referer != '-', substringIndex(domainWithoutWWW(lower(domain(referer))), '.', 1), '')) AS ref_stem "
         "FROM ("
         f"SELECT {ip_col} AS ip, {ref_col} AS referer, {ua_col} AS ua, "
         "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
