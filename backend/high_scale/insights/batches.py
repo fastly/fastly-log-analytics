@@ -273,6 +273,7 @@ def _base_cte(
     cte_name: str = "base",
     table: str | None = None,
     baseline_sample_plan: BaselineSamplePlan | None = None,
+    branch_wrapper: Callable[[str, Literal["raw", "b_rollup", "w_rollup"]], str] | None = None,
 ) -> tuple[str, QuerySource]:
     target = request_facts_read_table() if table is None else table
     fact_scope = " AND ".join(visible_fact_clauses("request", table=target))
@@ -345,7 +346,7 @@ def _base_cte(
             f"{''.join(exclude_clauses)}{baseline_sample}"
             f"{raw_where}"
         )
-        branches = [raw]
+        branches = [branch_wrapper(raw, "raw") if branch_wrapper is not None else raw]
         rf_where = _to_rollup(rf).removeprefix(" AND ")
         rf_where_sql = f" WHERE {rf_where}" if rf_where else ""
         needed_cols = rollup_needed_columns(rollup_proj, rf_where)
@@ -362,10 +363,11 @@ def _base_cte(
                 columns=needed_cols,
                 extra_prewhere=rollup_sample_clause,
             )
-            branches.append(
+            b_branch = (
                 f"SELECT {rollup_proj}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, {rollup_weight} "
                 f"FROM {b_eff}{rf_where_sql}"
             )
+            branches.append(branch_wrapper(b_branch, "b_rollup") if branch_wrapper is not None else b_branch)
         if use_w_rollup and rollup_shape is not None:
             w_eff = scoped_effective_rollup_from_sql(
                 rollup_shape,
@@ -373,10 +375,11 @@ def _base_cte(
                 "w_rollup_end",
                 columns=needed_cols,
             )
-            branches.append(
+            w_branch = (
                 f"SELECT {rollup_proj}, toUInt8(0) AS is_b, toUInt8(1) AS is_w, request_count AS n "
                 f"FROM {w_eff}{rf_where_sql}"
             )
+            branches.append(branch_wrapper(w_branch, "w_rollup") if branch_wrapper is not None else w_branch)
         return f"/* insight:batch_{name} */ WITH base AS ({' UNION ALL '.join(branches)})", "mixed"
 
     lower = "{window_start:DateTime64(3)}" if window_only else "{baseline_start:DateTime64(3)}"
@@ -389,7 +392,8 @@ def _base_cte(
         f"FROM {target} PREWHERE {fact_scope} AND event_timestamp >= {lower} "
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{baseline_sample}{prewhere_extra}{raw_where}"
     )
-    return f"/* insight:batch_{name} */ WITH {cte_name} AS ({raw})", "fact"
+    raw_branch = branch_wrapper(raw, "raw") if branch_wrapper is not None else raw
+    return f"/* insight:batch_{name} */ WITH {cte_name} AS ({raw_branch})", "fact"
 
 
 def _window_from(
@@ -698,14 +702,34 @@ def _build_geo(
     table = request_facts_read_table()
     has_country = "new_country_traffic" in active
     city_ids = active & {"city_surges", "city_error_spikes", "new_city_traffic"}
+    has_err = "city_error_spikes" in active
+    group_cols = "country, city, region" if city_ids else "country"
     proj: list[tuple[str, str]] = [("country", COLUMNS["country"])]
     rollup_proj: list[tuple[str, str]] = [("country", COLUMNS["country"])]
     if city_ids:
         proj.extend([("city", COLUMNS["city"]), ("region", COLUMNS["region"])])
         rollup_proj.extend([("city", COLUMNS["city"]), ("region", COLUMNS["region"])])
-    if "city_error_spikes" in active:
+    if has_err:
         proj.append(("status", _column_expr("status", table)))
         rollup_proj.append(("status", COLUMNS["status"]))
+
+    def _wrap_geo_branch(branch_sql: str, kind: Literal["raw", "b_rollup", "w_rollup"]) -> str:
+        # Collapse duplicate geo/status rows within each branch before UNION ALL and GROUPING SETS.
+        if kind == "raw":
+            cnt_aggs = "sumIf(n, is_w) AS w_cnt, sumIf(n, is_b) AS b_cnt"
+            err_aggs = (
+                ", sumIf(n, is_w AND status >= 400) AS w_err, sumIf(n, is_b AND status >= 400) AS b_err"
+                if has_err
+                else ""
+            )
+        elif kind == "b_rollup":
+            cnt_aggs = "toFloat64(0) AS w_cnt, sum(n) AS b_cnt"
+            err_aggs = ", toFloat64(0) AS w_err, sumIf(n, status >= 400) AS b_err" if has_err else ""
+        else:
+            cnt_aggs = "sum(n) AS w_cnt, toFloat64(0) AS b_cnt"
+            err_aggs = ", sumIf(n, status >= 400) AS w_err, toFloat64(0) AS b_err" if has_err else ""
+        return f"SELECT {group_cols}, {cnt_aggs}{err_aggs} FROM ({branch_sql}) GROUP BY {group_cols}"
+
     cte, source = _base_cte(
         "geo",
         proj,
@@ -722,15 +746,12 @@ def _build_geo(
         window_end=window_end,
         table=table,
         baseline_sample_plan=baseline_sample_plan,
+        branch_wrapper=_wrap_geo_branch,
     )
     use_sets = has_country and bool(city_ids)
     g_city = "grouping(city)" if use_sets else ("toUInt8(0)" if city_ids else "toUInt8(1)")
     city_sel = "city, region" if city_ids else "'' AS city, '' AS region"
-    err_sel = (
-        "sumIf(n, is_w AND status >= 400) AS w_err, sumIf(n, is_b AND status >= 400) AS b_err"
-        if "city_error_spikes" in active
-        else "toUInt64(0) AS w_err, toUInt64(0) AS b_err"
-    )
+    err_sel = "sum(w_err) AS w_err, sum(b_err) AS b_err" if has_err else "toUInt64(0) AS w_err, toUInt64(0) AS b_err"
     group_by = (
         "GROUP BY GROUPING SETS ((country), (city, region, country))"
         if use_sets
@@ -746,7 +767,7 @@ def _build_geo(
         city_conds.append(
             "(w_cnt >= 20 AND w_cnt > b_cnt / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64} * 3)"
         )
-    if "city_error_spikes" in active:
+    if has_err:
         city_conds.append(
             "(w_cnt >= 10 AND w_err * 1.0 / nullIf(w_cnt, 0) >= 0.10 "
             "AND (b_cnt < 50 OR w_err * 1.0 / nullIf(w_cnt, 0) >= b_err * 1.0 / nullIf(b_cnt, 0) * 3 + 0.05))"
@@ -755,7 +776,7 @@ def _build_geo(
         having_parts.append(f"(g_city = 0 AND city != '' AND ({' OR '.join(city_conds)}))")
     sql = (
         f"{cte} SELECT {g_city} AS g_city, country, {city_sel}, "
-        f"sumIf(n, is_w) AS w_cnt, sumIf(n, is_b) AS b_cnt, {err_sel} "
+        f"sum(w_cnt) AS w_cnt, sum(b_cnt) AS b_cnt, {err_sel} "
         f"FROM base {group_by} HAVING {' OR '.join(having_parts)}"
     )
     return sql, source
