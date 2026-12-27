@@ -19,7 +19,7 @@ from backend.high_scale.postgres_control.control_plane import (
     CONSUMED_AUTHORIZATION_RETENTION_DAYS,
     DELETION_AUTHORIZATIONS_CONSUMED_INDEX,
     SOURCE_DELETED_ROLLUP_MIN_AGE_DAYS,
-    SOURCE_OBJECTS_SOURCE_DELETED_PRUNE_INDEX,
+    SOURCE_OBJECTS_SOURCE_DELETED_PRUNE_V2_INDEX,
     PostgresControlPlane,
 )
 from tests.gates import require_gate
@@ -151,10 +151,10 @@ def _insert_auth(
 def test_source_deleted_prune_partial_indexes_registered_outside_schema_ddl() -> None:
     idx_map = dict(cp_mod._CONCURRENT_BILLING_INDEXES)
     expected = {
-        SOURCE_OBJECTS_SOURCE_DELETED_PRUNE_INDEX: (
-            "high_scale_source_objects_source_deleted_prune_idx",
-            "ON high_scale_source_objects (service_id, updated_at, object_id)",
-            "INCLUDE (domain, archive_manifest_id)",
+        SOURCE_OBJECTS_SOURCE_DELETED_PRUNE_V2_INDEX: (
+            "high_scale_source_objects_source_deleted_prune_v2_idx",
+            "ON high_scale_source_objects (service_id, domain, updated_at, object_id)",
+            "INCLUDE (archive_manifest_id)",
             "WHERE status = 'source_deleted' AND discovered_at IS NOT NULL AND updated_at IS NOT NULL",
         ),
         ARCHIVE_MANIFESTS_NOT_SOURCE_DELETED_INDEX: (
@@ -250,7 +250,7 @@ def test_prune_commits_early_cleanups_in_separate_transactions_before_source_fai
 def test_real_postgres_prune_indexes_built_valid(control: PostgresControlPlane) -> None:
     expected = (
         DELETION_AUTHORIZATIONS_CONSUMED_INDEX,
-        SOURCE_OBJECTS_SOURCE_DELETED_PRUNE_INDEX,
+        SOURCE_OBJECTS_SOURCE_DELETED_PRUNE_V2_INDEX,
         ARCHIVE_MANIFESTS_NOT_SOURCE_DELETED_INDEX,
     )
     with control.transaction(read_only=True) as conn:

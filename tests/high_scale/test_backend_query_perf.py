@@ -70,9 +70,9 @@ def test_concurrent_prune_indexes_registered_outside_schema_ddl() -> None:
             "high_scale_deletion_authorizations_manifest_idx",
             "ON high_scale_deletion_authorizations (manifest_id, object_id)",
         ),
-        cp_mod.PUBLICATION_MANIFESTS_PRUNE_INDEX: (
-            "high_scale_publication_manifests_prune_idx",
-            "ON high_scale_publication_manifests (service_id, updated_at, batch_id) INCLUDE (domain)",
+        cp_mod.PUBLICATION_MANIFESTS_PRUNE_V2_INDEX: (
+            "high_scale_publication_manifests_prune_v2_idx",
+            "ON high_scale_publication_manifests (service_id, domain, updated_at, batch_id)",
             "WHERE status IN ('visible', 'superseded', 'abandoned')",
         ),
     }
