@@ -715,14 +715,18 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         self.store.runtime.admin_remaining_calls() >= self.reserve + need
     }
 
-    /// vCPU spent, with what the execution still needs after this pass.
-    fn vcpu(&self) -> u64 {
+    fn vcpu_with_reserve(&self, raw_vcpu_ms: u64) -> u64 {
         let kept = if self.reserve >= STAGE_CALL_RESERVE {
             STAGE_VCPU_RESERVE_MS
         } else {
             0
         };
-        self.store.runtime.vcpu_ms() + kept
+        raw_vcpu_ms + kept
+    }
+
+    /// vCPU spent, with what the execution still needs after this pass.
+    fn vcpu(&self) -> u64 {
+        self.vcpu_with_reserve(self.store.runtime.vcpu_ms())
     }
 
     /// True only when a pass started with a worker's full vCPU budget and spent enough of it
@@ -737,9 +741,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             && self.vcpu().saturating_sub(self.entry_vcpu_ms) >= min_spent
     }
 
-    fn stop(&mut self) -> bool {
+    fn stop_with_raw_vcpu(&mut self, raw_vcpu_ms: u64) -> bool {
         let runtime = self.store.runtime;
-        self.vcpu_seen = self.vcpu();
+        self.vcpu_seen = self.vcpu_with_reserve(raw_vcpu_ms);
         let reason = if runtime.admin_elapsed(self.store.started) >= WALL_STOP {
             Some("wall_time")
         } else if self.vcpu_seen >= VCPU_STOP_MS {
@@ -751,6 +755,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             self.report.stopped = reason;
         }
         reason.is_some()
+    }
+
+    fn stop(&mut self) -> bool {
+        let raw_vcpu_ms = self.store.runtime.vcpu_ms();
+        self.stop_with_raw_vcpu(raw_vcpu_ms)
     }
 
     /// [`Ctx::stop`] for a tree-fold node about to spend `fold_ms` more.
@@ -4223,6 +4232,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
     let runtime = store.runtime;
     let started_with = runtime.admin_remaining_calls();
     let state_key = spec.state_key;
+    let entry_vcpu_ms = runtime.vcpu_ms();
     let mut ctx = Ctx {
         store,
         cdn_key,
@@ -4239,9 +4249,9 @@ pub(super) fn run<R: Runtime, A: Fold>(
         publication: None,
         referenced: None,
         vcpu_seen: 0,
-        entry_vcpu_ms: runtime.vcpu_ms(),
+        entry_vcpu_ms,
     };
-    if ctx.stop() || !ctx.room(2) {
+    if ctx.stop_with_raw_vcpu(entry_vcpu_ms) || !ctx.room(2) {
         ctx.report.more_pending = true;
         return Ok(ctx.report);
     }

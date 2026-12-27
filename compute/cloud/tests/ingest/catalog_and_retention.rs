@@ -30,6 +30,7 @@ fn catalog_discovery_reads_an_active_day_in_few_concurrent_rounds() {
 
     // Near the heap admission, speculative reads shrink to the headroom left below 96 MiB:
     // at most 1 MiB, two 512 KiB manifests at their full limit, beside the required read.
+    fake.cache.borrow_mut().clear();
     fake.heap_mib.set(Some(95));
     let (files, summaries, _) = walk();
     assert_eq!(
@@ -42,6 +43,7 @@ fn catalog_discovery_reads_an_active_day_in_few_concurrent_rounds() {
         .iter()
         .all(|round| round.len() <= 3));
     assert!(fake.fos_rounds.borrow().iter().any(|round| round.len() > 1));
+    fake.cache.borrow_mut().clear();
     fake.heap_mib.set(None);
     let (files, summaries, _) = walk();
     assert_eq!(
@@ -55,6 +57,7 @@ fn catalog_discovery_reads_an_active_day_in_few_concurrent_rounds() {
     }
 
     // A runtime that cannot send concurrently reads one object at a time, never speculatively.
+    fake.cache.borrow_mut().clear();
     fake.heap_mib.set(Some(40));
     fake.fos_concurrent.set(false);
     let (files, summaries, _) = walk();
@@ -102,6 +105,7 @@ fn catalog_fork_listing_lists_the_sequential_walk_in_parallel_chains() {
     let (query, want_files, want_summaries) = publish_forkable_range(&fake);
     walk_files(&fake, &query);
     let sequential = fake.fos_rounds.borrow().len();
+    fake.cache.borrow_mut().clear();
     let forked = walk_forked(&fake, &query);
     assert_eq!(forked.files, want_files);
     assert_eq!(forked.summaries, want_summaries);
@@ -375,6 +379,7 @@ fn catalog_prefetch_bounds_unread_reads_by_their_full_limits_across_batches() {
     // Unread speculative reads stay outstanding across batches; at 95 MiB their declared
     // limits together stay within the 1 MiB left below the 96 MiB admission.
     for (heap, bound) in [(Some(95), 1 << 20), (Some(64), 32 << 20)] {
+        fake.cache.borrow_mut().clear();
         fake.heap_mib.set(heap);
         fake.fos_unread_peak.set(0);
         let (files, summaries, _) = walk_files(&fake, &query);
@@ -386,6 +391,7 @@ fn catalog_prefetch_bounds_unread_reads_by_their_full_limits_across_batches() {
         assert!(peak > 0 && peak <= bound, "{peak} outstanding bytes");
         assert!(fake.fos_unread.borrow().is_empty());
     }
+    fake.cache.borrow_mut().clear();
     fake.heap_mib.set(None);
     fake.fos_unread_peak.set(0);
     let (files, summaries, _) = walk_files(&fake, &query);
