@@ -212,12 +212,12 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                         break
                     literals = ",".join(f"'{bid}'" for bid in sorted(remaining))
                     rows = client.execute(
-                        f"SELECT DISTINCT toString(batch_id) AS batch_id FROM `{table}` "
+                        f"SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `{table}` "
                         f"WHERE service_id={{service_id:String}} AND batch_id IN ({literals})",
                         {"service_id": service_id},
                     )
                     if not isinstance(rows, list) or not all(
-                        isinstance(r, dict) and isinstance(r.get("batch_id"), str) for r in rows
+                        isinstance(r, dict) and isinstance(r.get("batch_id_str"), str) for r in rows
                     ):
                         logger.warning(
                             "high-scale publication reaper batch zero-row check returned invalid rows",
@@ -225,7 +225,7 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                         )
                         chunk_ok = False
                         break
-                    remaining.difference_update(str(r["batch_id"]) for r in rows)
+                    remaining.difference_update(str(r["batch_id_str"]) for r in rows)
                 if chunk_ok:
                     empty_uuids.update(remaining)
         return frozenset(empty_uuids)

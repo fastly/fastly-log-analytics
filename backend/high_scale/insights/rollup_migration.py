@@ -19,6 +19,7 @@ from backend.high_scale.postgres_control import (
 )
 from backend.utils.date_utils import ceil_utc_hour, floor_utc_hour
 from backend.utils.telemetry import clear_queries, process_context_scope
+from backend.utils.telemetry.logging_config import redact_error_text
 
 from .rollup_backfill import MAX_DAYS, apply_hour, plan_hour, plan_hours, source_batch_checksums
 
@@ -595,6 +596,7 @@ class RollupMigrationWorker:
                 migration_id=MIGRATION_ID,
                 duration_ms=round((time.monotonic() - started) * 1000, 1),
                 error_kind=type(exc).__name__,
+                error_message=redact_error_text(exc)[:500],
             )
             raise
 

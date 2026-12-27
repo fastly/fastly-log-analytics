@@ -152,7 +152,13 @@ def test_coverage_cache_reuses_when_checksums_match_and_invalidates_on_change() 
     evaluator._evaluate(svc, 24.0, 168.0, None, "2026-11-26T12:00:00Z", False, "", {}, frozenset(ALL_FIELDS))
     assert sum(1 for q, _, _ in client.calls if "/* insight:rollup_coverage */" in q) == 1
     ref_sql_1 = next(q for q, _, _ in client.calls if "/* insight:referer_monoculture */" in q)
-    assert "FROM request_insight_hourly_v2_effective" in ref_sql_1
+    assert (
+        "FROM request_insight_hourly_v2 AS b PREWHERE service_id={service_id:String} AND shape = 'referer'" in ref_sql_1
+    )
+    assert (
+        "FROM request_insight_hourly_v2_repair FINAL PREWHERE service_id={service_id:String} AND shape = 'referer'"
+        in ref_sql_1
+    )
     assert "toDateTime(" not in ref_sql_1
     assert "intDiv(toUnixTimestamp(event_timestamp), 300) %" not in ref_sql_1
     assert "toFloat64(4)" not in ref_sql_1

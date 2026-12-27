@@ -3022,15 +3022,27 @@ def test_final_insights_row_count_sampling_chdb_equivalence() -> None:
             rows.append(fx.request(start + timedelta(seconds=200 + i), oip="10.0.0.3", ost="200", sample_prob="0.5"))
 
         fx.insert("request_facts", "request", rows)
-        db.query(
-            "CREATE TABLE request_insight_hourly_v2_effective ("
+        rollup_cols = (
             "service_id String, bucket_start DateTime64(3), shape String, "
             "batch_id String, publication_state String, url String, country String, "
             "cf_status String, cf_cache String, cf_transport String, cf_ost String, "
             "cf_p_type String, cf_method String, cf_c_type String, cf_c_speed String, "
             "cf_city String, cf_region String, cf_asn String, cf_ua String, "
             "cf_referer String, cf_waf_sig String, request_count Float64, row_count UInt64"
-            ") ENGINE = Memory"
+        )
+        db.query(
+            f"CREATE TABLE request_insight_hourly_v2 ({rollup_cols}) "
+            "ENGINE = MergeTree() ORDER BY (service_id, shape, bucket_start)"
+        )
+        db.query(
+            f"CREATE TABLE request_insight_hourly_v2_repair ({rollup_cols}, repair_generation UInt64, source_checksum String) "
+            "ENGINE = ReplacingMergeTree(repair_generation) ORDER BY (service_id, shape, bucket_start, batch_id)"
+        )
+        db.query(
+            "CREATE TABLE request_insight_hourly_v2_repair_marker ("
+            "service_id String, bucket_start DateTime64(3), batch_id String, "
+            "repair_generation UInt64, source_checksum String, built_at UInt64 DEFAULT 0"
+            ") ENGINE = ReplacingMergeTree(repair_generation) ORDER BY (service_id, bucket_start, batch_id)"
         )
         db.query(fx.seed)
         client = EmbeddedInsightClient(db)
