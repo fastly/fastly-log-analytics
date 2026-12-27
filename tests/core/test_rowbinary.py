@@ -444,10 +444,11 @@ def test_high_scale_batch_publications_rowbinary_validation_and_chdb_roundtrip(t
     ddl = prepare_schema_sql(ddl_path.read_text("utf-8"), replicated=False)
     rb_file = tmp_path / "pubs.rb"
     rb_file.write_bytes(body)
-    db = chdb_session.Session(str(tmp_path / "chdb"))
+    db = chdb_session.Session()
     try:
-        db.query("CREATE DATABASE IF NOT EXISTS test_pub")
-        db.query("USE test_pub")
+        db_name = f"test_pub_{tmp_path.name.replace('-', '_')}"
+        db.query(f"CREATE DATABASE IF NOT EXISTS {db_name}")
+        db.query(f"USE {db_name}")
         db.query(ddl)
         quoted = ", ".join(f"`{c}`" for c in cols)
         db.query(f"INSERT INTO high_scale_batch_publications ({quoted}) FROM INFILE '{rb_file}' FORMAT RowBinary")

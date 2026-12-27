@@ -181,7 +181,9 @@ def test_origin_perf_orders_and_limits_to_11_rows() -> None:
         filter_clause="",
         baseline_hours=168.0,
     )
-    assert sql.endswith("HAVING g_url = 1 OR w_reqs >= 10 ORDER BY g_url DESC, url_p95_ms DESC LIMIT 11")
+    assert sql.endswith(
+        "HAVING w_reqs >= 10 ORDER BY url_p95_ms DESC LIMIT 10)) ORDER BY g_url DESC, url_p95_ms DESC LIMIT 11"
+    )
 
 
 def test_ip_outlier_supports_baseline_sampling_and_preserves_default() -> None:
