@@ -948,9 +948,11 @@ sub vcl_deliver {
   unset resp.http.x-fla-front-rl;
   if (req.http.x-fla-fos-service) {
     if (
+      fastly.ff.visits_this_service == 0 &&
       (req.method == "GET" || req.method == "HEAD") &&
       req.restarts < 1 &&
-      resp.status >= 500 && resp.status < 600
+      resp.status >= 500 && resp.status < 600 &&
+      resp.status != 503 && resp.status != 504
     ) {
       return(restart);
     }
@@ -1054,10 +1056,11 @@ sub vcl_error {
     return(deliver);
   }
   if (
+    fastly.ff.visits_this_service == 0 &&
     req.http.x-fla-fos-service &&
     (req.method == "GET" || req.method == "HEAD") &&
     req.restarts < 1 &&
-    (obj.status == 628 || (obj.status >= 500 && obj.status < 600))
+    (obj.status == 628 || (obj.status >= 500 && obj.status < 600 && obj.status != 503 && obj.status != 504))
   ) {
     return(restart);
   }

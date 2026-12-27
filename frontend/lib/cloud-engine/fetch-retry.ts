@@ -8,6 +8,13 @@ export const TRANSIENT_HTTP_STATUSES: ReadonlySet<number> = new Set([429, 500, 5
  * transient transport failures (DNS, reset connection, dropped socket).
  * Aborts and HTTP statuses are not retried.
  */
+class HeaderTimeoutError extends TypeError {
+  constructor(ms: number) {
+    super(`header timeout after ${ms}ms`);
+    this.name = "HeaderTimeoutError";
+  }
+}
+
 export function isNetworkFailure(error: unknown): error is TypeError {
   return error instanceof TypeError;
 }
@@ -32,11 +39,16 @@ export async function retryNetwork<T>(
   signal?: AbortSignal | null,
   delays: readonly number[] = FETCH_RETRY_DELAYS_MS,
 ): Promise<T> {
+  let timeoutRetries = 0;
   for (let attempt = 0; ; attempt += 1) {
     try {
       return await operation();
     } catch (error) {
       if (!isNetworkFailure(error) || signal?.aborted || attempt >= delays.length) throw error;
+      if (error instanceof HeaderTimeoutError) {
+        if (timeoutRetries >= 1) throw error;
+        timeoutRetries += 1;
+      }
       await sleepWithAbort(delays[attempt], signal);
     }
   }
@@ -82,7 +94,7 @@ export async function fetchRetrying(
         if (headerTimeoutMs > 0 && !attemptController.signal.aborted) {
           const timeoutPromise = new Promise<never>((_, reject) => {
             timer = setTimeout(() => {
-              const timeoutError = new TypeError(`header timeout after ${headerTimeoutMs}ms`);
+              const timeoutError = new HeaderTimeoutError(headerTimeoutMs);
               void fetchPromise.catch(() => {});
               attemptController.abort(timeoutError);
               reject(timeoutError);

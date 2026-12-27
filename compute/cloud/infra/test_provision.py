@@ -186,18 +186,21 @@ def test_shield_safe_vcl_contracts_falco_cannot_inject() -> None:
     bad_percent_regex = re.findall(r'~\s*"[^"]*%[0-9a-fA-F]{2}[^"]*"', vcl)
     assert not bad_percent_regex, f'Use {{"..."}} for percent-encoded VCL regexes: {bad_percent_regex}'
     assert re.search(
+        r"fastly\.ff\.visits_this_service == 0 &&\s+"
         r"\(req\.method == \"GET\" \|\| req\.method == \"HEAD\"\) &&\s+"
         r"req\.restarts < 1 &&\s+"
-        r"resp\.status >= 500 && resp\.status < 600\s+"
+        r"resp\.status >= 500 && resp\.status < 600 &&\s+"
+        r"resp\.status != 503 && resp\.status != 504\s+"
         r"\) \{\s+return\(restart\);",
         deliver,
     )
     error = vcl[vcl.index("sub vcl_error") :]
     assert re.search(
+        r"fastly\.ff\.visits_this_service == 0 &&\s+"
         r"req\.http\.x-fla-fos-service &&\s+"
         r"\(req\.method == \"GET\" \|\| req\.method == \"HEAD\"\) &&\s+"
         r"req\.restarts < 1 &&\s+"
-        r"\(obj\.status == 628 \|\| \(obj\.status >= 500 && obj\.status < 600\)\)\s+"
+        r"\(obj\.status == 628 \|\| \(obj\.status >= 500 && obj\.status < 600 && obj\.status != 503 && obj\.status != 504\)\)\s+"
         r"\) \{\s+return\(restart\);",
         error,
     )
