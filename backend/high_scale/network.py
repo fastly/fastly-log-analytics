@@ -69,7 +69,7 @@ if TYPE_CHECKING:
 
 _network_memo = ResponseMemo(ttl=60.0, maxsize=128, prewarmer=False, invalidate_on_ingest=False)
 CacheRegistry.register("high_scale.network", _network_memo.cache)
-_v2_fanout_sem = threading.Semaphore(2)
+_v2_fanout_sem = threading.Semaphore(3)
 
 _network_model_cache: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=60.0)
 CacheRegistry.register("high_scale.network.models", _network_model_cache)
@@ -2315,25 +2315,26 @@ def network_health(
                     ") "
                     f"WHERE (is_metro = 1 AND {_VALID_METRO}) OR is_metro = 0 "
                     "ORDER BY is_metro DESC, bucket_ts ASC, reqs DESC "
-                    "LIMIT 200 BY is_metro, bucket_ts LIMIT 20200"
+                    "LIMIT 200 BY is_metro, bucket_ts LIMIT 40200"
                 )
 
                 def _resolve_map_metro_v2() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
                     with _v2_fanout_sem:
                         rows = service.client.execute(combined_sql_v2, params)
-                    map_rows = []
-                    metro_rows = []
-                    map_counts: dict[int, int] = {}
+                    map_rows: list[dict[str, Any]] = []
+                    metro_rows: list[dict[str, Any]] = []
+                    map_counts: dict[Any, int] = {}
                     for r in rows:
                         if r["is_metro"] == 1:
-                            r["total_reqs"] = r.pop("reqs")
-                            r.pop("bucket_ts", None)
-                            r.pop("lat", None)
-                            r.pop("lon", None)
-                            r.pop("is_metro", None)
-                            metro_rows.append(r)
-                        else:
-                            b = int(r["bucket_ts"])
+                            if len(metro_rows) < 200:
+                                r["total_reqs"] = r.pop("reqs")
+                                r.pop("bucket_ts", None)
+                                r.pop("lat", None)
+                                r.pop("lon", None)
+                                r.pop("is_metro", None)
+                                metro_rows.append(r)
+                        elif len(map_rows) < 20000:
+                            b = r["bucket_ts"]
                             cnt = map_counts.get(b, 0)
                             if cnt < 100:
                                 r.pop("is_metro", None)
@@ -3649,6 +3650,7 @@ def network_quality(
                         return out, pop_rollup
                     finally:
                         _finish_top_asn(None)
+                        _finish_pop_rollup(None)
 
                 q_res_v2: dict[str, Any] = trace.run_parallel(
                     [
@@ -4394,7 +4396,7 @@ def get_transport_metrics(
                         cached_win_rows is not None
                         and cached_win_rows > 0
                         and not _is_partial_minute_window(start, end)
-                        and scale_factor > 1
+                        and (scale_factor > 1 or not want_pop_fact)
                     ):
                         proto_rollup_result = trace.run(
                             "protocols",
