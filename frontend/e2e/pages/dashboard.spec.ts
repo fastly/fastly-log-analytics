@@ -173,9 +173,8 @@ test.describe('Dashboard Page Contract (/dashboard)', () => {
     await expect(cardsBtn).toBeVisible({ timeout: 15_000 })
     await cardsBtn.click()
     await expect(page.getByText(/visible cards/i).first()).toBeVisible({ timeout: 15_000 })
-    const firstChecked = page.locator('input[type="checkbox"][id^="card-"]:checked').first()
-    await expect(firstChecked).toBeVisible({ timeout: 15_000 })
-    const cardId = (await firstChecked.getAttribute('id'))!
+    await expect(page.getByRole('checkbox', { checked: true }).first()).toBeVisible({ timeout: 15_000 })
+    const cardId = (await page.locator('input[type="checkbox"][id^="card-"]:checked').first().getAttribute('id'))!
     const cardKey = cardId.replace('card-', '')
     await page.locator(`label[for="${cardId}"]`).click()
     await expect(page.locator(`input#${cardId}`)).not.toBeChecked()
