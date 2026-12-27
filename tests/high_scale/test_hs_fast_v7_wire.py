@@ -23,6 +23,9 @@ from backend.high_scale import _native
 from backend.high_scale import cmcd as cmcd_mod
 from backend.high_scale import hourly_rollup as hr
 from backend.high_scale import request_projections as rp_mod
+from backend.high_scale.insights import settled_rollup as sr
+
+_DIRTY_TABLES = {hr.HOURLY_V2_DIRTY_TABLE, sr.SETTLED_ROLLUP_DIRTY_TABLE}
 from backend.high_scale.archive import (
     ArchivePublication,
     BatchManifest,
@@ -391,7 +394,7 @@ def _run_python_baseline(
     )
     encoded_by_table: dict[str, bytes] = {}
     for table, cols, rows in py_ch.row_inserts:
-        if table == hr.HOURLY_V2_DIRTY_TABLE:
+        if table in _DIRTY_TABLES:
             continue
         if table == "cmcd_projection_facts":
             # ClickHouse Map is order-independent; sort keys to match Rust's canonical Map order.
@@ -494,8 +497,12 @@ def test_v7_wire_end_to_end_zero_python_rb_and_bit_exact_parity(monkeypatch: pyt
     rs_dirty_hours = [
         row[1] for table, _cols, rows in ch.row_inserts if table == hr.HOURLY_V2_DIRTY_TABLE for row in rows
     ]
+    rs_insight_dirty_hours = [
+        row[1] for table, _cols, rows in ch.row_inserts if table == sr.SETTLED_ROLLUP_DIRTY_TABLE for row in rows
+    ]
     assert sorted(rs_dirty_hours) == sorted(py_dirty_hours)
-    assert all(table == hr.HOURLY_V2_DIRTY_TABLE for table, _cols, _rows in ch.row_inserts)
+    assert sorted(rs_insight_dirty_hours) == sorted(py_dirty_hours)
+    assert all(table in _DIRTY_TABLES for table, _cols, _rows in ch.row_inserts)
 
     # Derived tables must not pollute request_facts row-bytes EMA.
     rf_bytes = len(rs_rb_by_table["request_facts"])
@@ -702,7 +709,7 @@ def test_v7_wire_falls_back_cleanly_when_v7_finalize_returns_none(monkeypatch: p
     fallback_rb_by_table = {
         table: rb_mod.encode_rowbinary(table, cols, rows)
         for table, cols, rows in ch.row_inserts
-        if table != hr.HOURLY_V2_DIRTY_TABLE
+        if table not in _DIRTY_TABLES
     }
     for dom in _ALL_DERIVED_DOMAINS:
         tbl = _table_for_domain(dom)

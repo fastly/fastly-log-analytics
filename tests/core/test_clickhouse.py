@@ -467,7 +467,10 @@ def test_a_batch_delete_that_times_out_on_one_table_still_reaches_the_others(cli
     reached: list[str] = []
 
     def handler(req):
-        reached.append(query_form(req)["query"][0].split("`")[1])
+        sql = query_form(req)["query"][0]
+        if "SELECT DISTINCT service_id" in sql:
+            return httpx.Response(200, json={"data": []})
+        reached.append(sql.split("`")[1])
         if len(reached) == 1:
             raise httpx.ReadTimeout("mutation outlived the query timeout", request=req)
         return httpx.Response(200, content=b"")
@@ -2474,16 +2477,23 @@ def test_domain_tables_and_stale_batch_probe_include_perf_dims_v2_when_flag_enab
 @pytest.mark.no_postgres
 def test_domain_tables_and_derived_cleanup_include_request_facts_v2_when_flag_enabled(settings, monkeypatch) -> None:
     bid = "123e4567-e89b-12d3-a456-426614174000"
+    recent_hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
     seen: list[str] = []
     v2_present = False
 
     def _handler(req: httpx.Request) -> httpx.Response:
         sql = req.url.params.get("query") or query_form(req)["query"][0]
+        if "SELECT DISTINCT service_id" in sql:
+            seen.append("select_hours")
+            return httpx.Response(200, json={"data": [{"service_id": "svc-1", "hour": recent_hour}]})
         if "SELECT 1 AS found FROM `request_facts_v2`" in sql:
             seen.append("probe:request_facts_v2")
             return httpx.Response(200, json={"data": [{"found": 1}] if v2_present else []})
         if "SELECT 1 AS found FROM `" in sql:
             return httpx.Response(200, json={"data": []})
+        if "INSERT INTO" in sql and "request_insight_hourly_settled_v1_dirty" in sql:
+            seen.append("mark_dirty")
+            return httpx.Response(200, content=b"")
         if "DELETE WHERE" in sql:
             seen.append(f"delete:{sql.split('`')[1]}")
             return httpx.Response(200, content=b"")
@@ -2514,6 +2524,8 @@ def test_domain_tables_and_derived_cleanup_include_request_facts_v2_when_flag_en
         seen.clear()
         client.delete_batch_rows("request_facts", bid)
         assert seen == [
+            "select_hours",
+            "mark_dirty",
             "delete:request_facts",
             "delete:request_insight_hourly_v2",
             "delete:request_insight_hourly_v2_repair",

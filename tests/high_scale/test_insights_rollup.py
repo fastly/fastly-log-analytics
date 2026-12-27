@@ -755,7 +755,7 @@ print("CHDB_R64_EFFECTIVE_PARITY_OK")
     _run_chdb_script(script, marker="CHDB_R64_EFFECTIVE_PARITY_OK")
 
 
-def test_migration_repair_hours_chunks_4h_and_batches_source_checksums() -> None:
+def test_migration_repair_hours_chunks_1h_and_batches_source_checksums() -> None:
     from backend.high_scale.insights.rollup_migration import (
         MIGRATION_ID,
         MigrationConfig,
@@ -824,13 +824,13 @@ def test_migration_repair_hours_chunks_4h_and_batches_source_checksums() -> None
     changed = worker._repair_hours("svc-1", hours, guard, store.wm)
     assert changed == 1
 
-    # 10 hours chunked into [4, 4, 2] -> 3 rollup chunk reads and 3 stage2 chunk reads.
+    # 10 hours chunked into 1h slices -> 10 rollup chunk reads.
     chunk_spans = [
         (params["range_end"] - params["range_start"]) // timedelta(hours=1)
         for sql, params in zip(client.calls, client.call_params, strict=True)
         if "range_start" in params and "FROM request_insight_hourly_v2" in sql
     ]
-    assert chunk_spans == [4, 4, 2]
+    assert chunk_spans == [1] * 10
 
     # Batched source_batch_checksums uses IN (...) twice (before insert + before marker), never singular batch_id=.
     batched_checksum_reads = [

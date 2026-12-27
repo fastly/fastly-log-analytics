@@ -839,7 +839,7 @@ def test_clickhouse_adapter_insert_pre_encoded_and_oom_split(monkeypatch: pytest
     if not native_available():
         pytest.skip("libhs_fast not built")
 
-    ts = "2026-12-22T12:00:00+00:00"
+    ts = (datetime.now(UTC) - timedelta(hours=3)).replace(minute=0, second=0, microsecond=0).isoformat()
     raw = "\n".join(
         json.dumps({"timestamp": ts, "url": f"/p/{i}", "country": "US", "client_ip": f"198.51.100.{i}"})
         for i in range(4)
@@ -881,6 +881,7 @@ def test_clickhouse_adapter_insert_pre_encoded_and_oom_split(monkeypatch: pytest
 
     inserted_chunks: list[tuple[bytes, int]] = []
     pub_rows: list[tuple] = []
+    dirty_rows: list[tuple] = []
     raised_oom = False
 
     def _insert_rb(_table: str, _cols: list[str], data: bytes, n: int, **_kw: object) -> int:
@@ -891,6 +892,15 @@ def test_clickhouse_adapter_insert_pre_encoded_and_oom_split(monkeypatch: pytest
         inserted_chunks.append((data, n))
         return n
 
+    def _insert_rows(tbl: str, _cols: list[str], rows: list[tuple]) -> int:
+        if tbl == "high_scale_batch_publications":
+            pub_rows.extend(rows)
+        elif tbl == "request_insight_hourly_settled_v1_dirty":
+            dirty_rows.extend(rows)
+        else:
+            raise AssertionError(f"unexpected insert_rows table: {tbl}")
+        return len(rows)
+
     client = MagicMock()
     client.execute.side_effect = [
         [{"name": col, "default_kind": ""} for col in PROMOTED_CF_COLUMNS],
@@ -898,7 +908,7 @@ def test_clickhouse_adapter_insert_pre_encoded_and_oom_split(monkeypatch: pytest
         [{"row_count": 4}],
     ]
     client.insert_rowbinary.side_effect = _insert_rb
-    client.insert_rows.side_effect = lambda _tbl, _cols, rows: pub_rows.extend(rows)
+    client.insert_rows.side_effect = _insert_rows
 
     adapter = ClickHouseBatchAdapter(client)
     receipt = adapter.insert_pre_encoded(batch, pre)
@@ -906,6 +916,7 @@ def test_clickhouse_adapter_insert_pre_encoded_and_oom_split(monkeypatch: pytest
     assert receipt.rows_inserted == 4
     assert receipt.digest == fin.digest
     assert [n for _, n in inserted_chunks] == [2, 2]
+    assert len(dirty_rows) == 1
     assert pub_rows[0][4] == fin.digest and pub_rows[0][5] == 4 and pub_rows[0][8] == "pending"
     assert pub_rows[1][4] == fin.digest and pub_rows[1][6] == 4 and pub_rows[1][8] == "visible"
 
@@ -1236,7 +1247,7 @@ def test_clickhouse_adapter_v2_dual_write_fail_closed_and_retry(monkeypatch: pyt
     from backend.high_scale.request_facts_v2_migration import REQUEST_FACTS_V2_COLUMNS
 
     monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "1")
-    ts = "2026-12-25T12:00:00+00:00"
+    ts = (datetime.now(UTC) - timedelta(hours=3)).replace(minute=0, second=0, microsecond=0).isoformat()
     raw = json.dumps({"timestamp": ts, "url": "/ok", "country": "US", "client_ip": "1.2.3.4", "status": 200}).encode()
     with prepare_request_batch([("raw/k", "v1", raw)], service_id="svc", transform_version="t1") as prep:
         assert prep is not None
@@ -1297,14 +1308,29 @@ def test_clickhouse_adapter_v2_dual_write_fail_closed_and_retry(monkeypatch: pyt
         events.append(f"insert:{tbl}"),
         n,
     )[1]
-    retry_client.insert_rows.side_effect = lambda tbl, _cols, rows: (
-        events.append(f"pub:{rows[0][8]}"),
-        len(rows),
-    )[1]
+
+    def _retry_insert_rows(tbl: str, _cols: list[str], rows: list[tuple]) -> int:
+        if tbl == "high_scale_batch_publications":
+            events.append(f"pub:{rows[0][8]}")
+        elif tbl == "request_insight_hourly_settled_v1_dirty":
+            events.append(f"dirty:{tbl}")
+        else:
+            raise AssertionError(f"unexpected insert_rows table: {tbl}")
+        return len(rows)
+
+    retry_client.insert_rows.side_effect = _retry_insert_rows
 
     receipt = ClickHouseBatchAdapter(retry_client).insert_pre_encoded(batch, pre)
     assert receipt.rows_inserted == 1
-    assert events == ["count:v1", "count:v2=0", "pub:pending", "insert:request_facts_v2", "count:v2=1", "pub:visible"]
+    assert events == [
+        "count:v1",
+        "count:v2=0",
+        "pub:pending",
+        "insert:request_facts_v2",
+        "count:v2=1",
+        "dirty:request_insight_hourly_settled_v1_dirty",
+        "pub:visible",
+    ]
 
     # 3. Missing chunks_v2 on pre_encoded fails closed.
     pre_missing_v2 = PreEncodedRequestFacts(
