@@ -12,7 +12,7 @@ import {
 } from "./dashboard/sources";
 import {
   assembleProjectedParquet, fetchProjectedRanges, filterRowGroupFilter, MAX_PASS1_FALLBACK_RANGES,
-  parquetFooterIdentity, planParquetProjection, readParquetFooter, readsWholeFirst, readWholeParquetFooter,
+  parquetFooterIdentity, planParquetProjection, readsWholeFirst, readWholeParquetFooter,
   requireAnyColumnsRowGroupFilter, shouldFallbackToWhole, timestampRowGroupFilter, wholeReadLimits,
   type ParquetFooter, type ParquetProjection, type RowGroupFilterPredicate,
 } from "./dashboard/parquet-projection";
@@ -20,6 +20,7 @@ import {
   derivedWholeIdentity,
   effectiveProjectedColumnCount,
   prefersWholeForWideProjection,
+  readSharedParquetFooter,
   readWholeWithTailStitch,
   resetProjectedReadCache,
   WIDE_PROJECTION_MIN_COLUMNS,
@@ -75,7 +76,6 @@ let rangeLoaderEpoch = 0;
 let rangeSlots = RANGE_CONCURRENCY;
 const rangeWaiting: (() => void)[] = [];
 const activeFlightControllers = new Set<AbortController>();
-const inflightFooters = new Map<string, SharedFlight<ParquetFooter>>();
 const inflightProjections = new Map<string, SharedFlight<ProjectedBuild>>();
 const rangeLru = new Map<string, CachedRange>();
 let rangeLruBytes = 0;
@@ -403,7 +403,6 @@ export function resetRangeLoaderCache(): void {
     controller.abort(abortError());
   }
   activeFlightControllers.clear();
-  inflightFooters.clear();
   inflightProjections.clear();
   rangeLru.clear();
   rangesByFile.clear();
@@ -421,45 +420,6 @@ export function scopedFetchJson(serviceId?: string) {
 const fileIdentity = (scope: string, serviceId: string | undefined, dataset: string, file: ManifestFile) =>
   [scope, serviceId ?? "", dataset, file.key, file.etag ?? "", file.size, file.schema_version ?? "",
     ...(file.etag ? ["strong-etag-v1"] : [])];
-
-type FileSource = ReturnType<typeof source.withOptions>;
-
-/**
- * A file's Parquet footer. Footers persist under the file's own identity, so
- * any projection of it, and a schema-only read, reuse them. `check` runs after
- * every await; `canPersist` gates writing a freshly read footer.
- */
-async function readPersistedFooter(
-  fileSource: FileSource,
-  file: { key: string; size: number; footerKey: string },
-  fetchRange: (start: number, end: number) => Promise<ArrayBuffer>,
-  check: () => void,
-  canPersist: () => boolean,
-) {
-  check();
-  const cached = await fileSource.readDerivedFile(file.key, file.footerKey);
-  check();
-  const tailStart = cached ? Number(cached.meta) : NaN;
-  const tail = cached && Number.isSafeInteger(tailStart) && tailStart >= 0
-    ? { start: tailStart, bytes: await cached.bytes() } : null;
-  check();
-  const footer = await readParquetFooter(file.size, (start, end) =>
-    tail && start >= tail.start && end <= tail.start + tail.bytes.byteLength
-      ? Promise.resolve(tail.bytes.slice(start - tail.start, end - tail.start)) : fetchRange(start, end));
-  check();
-  if (!tail && footer.tail && canPersist()) {
-    void fileSource.writeDerivedFile(file.key, file.footerKey, footer.tail.bytes, String(footer.tail.start));
-  }
-  const tailFitsFile = tail !== null
-    && Number.isSafeInteger(tail.start)
-    && tail.start >= 0
-    && tail.start < file.size
-    && tail.bytes.byteLength === file.size - tail.start;
-  if (tailFitsFile && (!footer.tail || tail.start < footer.tail.start)) {
-    return { ...footer, tail };
-  }
-  return footer;
-}
 
 export function bindCloudReadContext(request: Request, context: DuckDBReadContext): Request {
   requestReads.set(request, context);
@@ -760,19 +720,17 @@ export async function ensureCloudRange(
       }
     };
     const readFooterWithSignal = (file: typeof files[number], flightSignal: AbortSignal, canPersist: () => boolean) =>
-      runSharedFlight(
-        inflightFooters,
-        `${wholeScope}|${file.footerKey}`,
-        flightSignal,
+      readSharedParquetFooter({
+        fileKey: file.key,
+        size: file.size,
+        footerKey: file.footerKey,
+        readDerivedFile: fileSource.readDerivedFile,
+        writeDerivedFile: fileSource.writeDerivedFile,
+        fetchRange: (start, end, sharedSignal) => fetchRangeWithSignal(file, start, end, sharedSignal),
+        signal: flightSignal,
         canPersist,
-        (sharedSignal, canPersistShared) => readPersistedFooter(
-          fileSource,
-          file,
-          (start, end) => fetchRangeWithSignal(file, start, end, sharedSignal),
-          () => { sharedSignal.throwIfAborted(); },
-          canPersistShared,
-        ),
-      );
+        cacheInMemory: Boolean(file.etag),
+      }).then((result) => result.footer);
     const readFooter = async (file: typeof files[number]) => {
       const footer = await readFooterWithSignal(file, downloads.signal, canPersistDerived);
       generation.assertCurrent();

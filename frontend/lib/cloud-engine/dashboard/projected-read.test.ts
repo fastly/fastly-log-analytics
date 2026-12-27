@@ -12,8 +12,10 @@ import {
 import {
   derivedWholeIdentity,
   effectiveProjectedColumnCount,
+  evictCachedFooters,
   prefersWholeForWideProjection,
   projectedReader,
+  readSharedParquetFooter,
   resetProjectedReadCache,
   type ProjectionSource,
 } from "./projected-read";
@@ -518,5 +520,122 @@ describe("projectedReader residual compact deduplication", () => {
       .rejects.toThrow("head-aborted");
     expect(abortCase.stats.wholeCalls).toBe(0);
     expect(abortCase.derived.has(JSON.stringify([abortEntry.key, derivedWholeIdentity("sess:svc-fb", abortEntry, "request")]))).toBe(false);
+  });
+
+  it("shares an in-memory bounded footer cache and coalesces in-flight footer reads across projectedReader and readSharedParquetFooter even while writeDerivedFile is stalled", async () => {
+    const { bytes, startMs, endMs, totalRows } = makeLargeCompact({ rowGroups: 4, rowGroupSize: 500, noiseWidth: 700 });
+    const entry: ManifestFile = {
+      key: "processed/request/year=2026/month=12/day=24/compact=shared-footer.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"etag-shared-footer"',
+    };
+    const window = { fromMs: startMs + 1000, toMs: endMs };
+    const footerKey = parquetFooterIdentity("sess:svc-sf", entry);
+
+    let footerRangeCalls = 0;
+    let releaseFooter!: () => void;
+    const footerGate = new Promise<void>((resolve) => {
+      releaseFooter = resolve;
+    });
+    const stalledWrites: Array<Promise<void>> = [];
+    const fetchRange: NonNullable<ProjectionSource["fetchRange"]> = async (_file, start, end, signal) => {
+      if (end === bytes.byteLength) {
+        footerRangeCalls += 1;
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(signal?.reason ?? new Error("aborted"));
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener("abort", onAbort, { once: true });
+          void footerGate.then(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+      }
+      return bytes.slice(start, end);
+    };
+    const source: ProjectionSource = {
+      cacheScope: "sess:svc-sf",
+      fetchRange,
+      async readDerivedFile() {
+        // Simulates CacheStorage still empty because storeQueue hasn't drained yet.
+        return null;
+      },
+      writeDerivedFile() {
+        const neverSettled = new Promise<void>(() => {});
+        stalledWrites.push(neverSettled);
+        return neverSettled;
+      },
+    };
+
+    const ctrlA = new AbortController();
+    const ctrlB = new AbortController();
+    const pA = projectedReader(source, ["timestamp", "status"], ctrlA.signal, window)(entry);
+    const pB = readSharedParquetFooter({
+      fileKey: entry.key,
+      size: entry.size,
+      footerKey,
+      readDerivedFile: source.readDerivedFile,
+      writeDerivedFile: source.writeDerivedFile,
+      fetchRange: (start, end, sig) => fetchRange(entry, start, end, sig),
+      signal: ctrlB.signal,
+      canPersist: () => !ctrlB.signal.aborted,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(footerRangeCalls).toBe(1);
+
+    // Aborting caller A must NOT abort the coalesced footer fetch for caller B.
+    ctrlA.abort(new Error("caller-a-aborted"));
+    await expect(pA).rejects.toThrow("caller-a-aborted");
+    releaseFooter();
+    const sharedRes = await pB;
+    expect(sharedRes.fromCache).toBe(false);
+    expect(footerRangeCalls).toBe(1);
+    expect(stalledWrites).toHaveLength(1);
+
+    // Subsequent projectedReader and readSharedParquetFooter calls hit the in-memory footer cache
+    // with 0 extra footer Range fetches even though writeDerivedFile never resolved.
+    const nextProj = await projectedReader(source, ["timestamp", "shared_wide"], undefined, window)(entry);
+    expect(nextProj.bytes).toBeGreaterThan(0);
+    const cachedRes = await readSharedParquetFooter({
+      fileKey: entry.key,
+      size: entry.size,
+      footerKey,
+      readDerivedFile: source.readDerivedFile,
+      writeDerivedFile: source.writeDerivedFile,
+      fetchRange: (start, end, sig) => fetchRange(entry, start, end, sig),
+    });
+    expect(cachedRes.fromCache).toBe(true);
+    expect(footerRangeCalls).toBe(1);
+
+    // Evicting by file key forces a fresh fetch; resetProjectedReadCache also invalidates cleanly.
+    evictCachedFooters(entry.key);
+    const afterEvict = await readSharedParquetFooter({
+      fileKey: entry.key,
+      size: entry.size,
+      footerKey,
+      readDerivedFile: source.readDerivedFile,
+      writeDerivedFile: source.writeDerivedFile,
+      fetchRange: (start, end, sig) => fetchRange(entry, start, end, sig),
+    });
+    expect(afterEvict.fromCache).toBe(false);
+    expect(footerRangeCalls).toBe(2);
+
+    resetProjectedReadCache();
+    const afterReset = await readSharedParquetFooter({
+      fileKey: entry.key,
+      size: entry.size,
+      footerKey,
+      readDerivedFile: source.readDerivedFile,
+      writeDerivedFile: source.writeDerivedFile,
+      fetchRange: (start, end, sig) => fetchRange(entry, start, end, sig),
+    });
+    expect(afterReset.fromCache).toBe(false);
+    expect(footerRangeCalls).toBe(3);
   });
 });
