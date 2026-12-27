@@ -2742,10 +2742,24 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
                 "url String, client_ip String) ENGINE=MergeTree ORDER BY (service_id, event_timestamp)"
             )
             db.query(
-                "CREATE TABLE request_insight_hourly_v2_effective "
+                "CREATE TABLE request_insight_hourly_v2 "
                 "(service_id String, bucket_start DateTime('UTC'), shape String, batch_id UUID, "
                 "publication_state String, url String, cf_cache String, request_count Float64, row_count UInt64) "
-                "ENGINE=MergeTree ORDER BY (service_id, shape, bucket_start)"
+                "ENGINE=MergeTree ORDER BY (service_id, shape, bucket_start, batch_id, publication_state, url, cf_cache)"
+            )
+            db.query(
+                "CREATE TABLE request_insight_hourly_v2_repair "
+                "(service_id String, bucket_start DateTime('UTC'), shape String, batch_id UUID, "
+                "publication_state String, url String, cf_cache String, request_count Float64, row_count UInt64, "
+                "repair_generation UInt64, source_checksum String) "
+                "ENGINE=ReplacingMergeTree(repair_generation) "
+                "ORDER BY (service_id, shape, bucket_start, batch_id, publication_state, url, cf_cache)"
+            )
+            db.query(
+                "CREATE TABLE request_insight_hourly_v2_repair_marker "
+                "(service_id String, bucket_start DateTime('UTC'), batch_id UUID, "
+                "repair_generation UInt64, source_checksum String, built_at UInt64 DEFAULT 0) "
+                "ENGINE=ReplacingMergeTree(repair_generation) ORDER BY (service_id, bucket_start, batch_id)"
             )
             db.query(
                 "CREATE TABLE request_aggregates "
@@ -2786,7 +2800,7 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
                 f"('svc-cc','visible','{batch}','2026-12-20 12:15:00',map('cache','PASS','pop','SJC','status','200'),'/hot','198.51.100.4')"
             )
             db.query(
-                f"INSERT INTO request_insight_hourly_v2_effective VALUES "
+                f"INSERT INTO request_insight_hourly_v2 VALUES "
                 f"('svc-cc','2026-12-20 10:00:00','url_cache','{batch}','visible','/hot','HIT',20.0,2),"
                 f"('svc-cc','2026-12-20 12:00:00','url_cache','{batch}','visible','/hot','MISS',10.0,1),"
                 f"('svc-cc','2026-12-20 12:00:00','url_cache','{batch}','visible','/hot','PASS',10.0,1)"
@@ -2809,7 +2823,7 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
                 "2026-12-20T10:00:00Z",
                 "2026-12-20T13:00:00Z",  # type: ignore[arg-type]
             ).model_dump(by_alias=True)
-            assert all(ROLLUP_TABLE not in sql for sql, _ in client.calls)
+            assert all("request_insight_hourly_v2" not in sql for sql, _ in client.calls)
             client.calls.clear()
 
             # Compute exact checksum for batch via chdb so caches match real evaluation.
@@ -2843,12 +2857,21 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
             assert warm_short == cold_short
             rates_sql = next(sql for sql, _ in client.calls if "cache_collapse_rates" in sql)
             tl_sql = next(sql for sql, _ in client.calls if "cache_collapse_timeline" in sql)
-            assert ROLLUP_TABLE in rates_sql
+            assert ROLLUP_TABLE not in rates_sql
+            assert "request_insight_hourly_v2" in rates_sql
+            assert "request_insight_hourly_v2_repair" in rates_sql
+            assert "request_insight_hourly_v2_repair_marker" in rates_sql
+            assert "PREWHERE" in rates_sql
             assert "shape = 'url_cache'" in rates_sql
             assert "sumIf(row_count" in rates_sql
             assert "request_count" not in rates_sql
-            assert "toDateTime(1797764400, 'UTC')" in rates_sql  # 2026-12-20 11:00:00 UTC uncovered hour only
-            assert ROLLUP_TABLE not in tl_sql
+            rollup_rates_part, raw_rates_part = rates_sql.split(") AS eff", 1)
+            assert "url = {url:String}" not in rollup_rates_part
+            assert "WHERE url = {url:String}" in raw_rates_part
+            assert "toDateTime(1797760800, 'UTC')" in rollup_rates_part
+            assert "toDateTime(1797768000, 'UTC')" in rollup_rates_part
+            assert "toDateTime(1797764400, 'UTC')" in raw_rates_part  # 2026-12-20 11:00:00 UTC uncovered hour only
+            assert "request_insight_hourly_v2" not in tl_sql
             client.calls.clear()
 
             # Long window (> 48h, hourly timeline): both rates and timeline use rollup for covered hours.
@@ -2859,8 +2882,11 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
                 "2026-12-20T13:00:00Z",  # type: ignore[arg-type]
             ).model_dump(by_alias=True)
             long_tl_sql = next(sql for sql, _ in client.calls if "cache_collapse_timeline" in sql)
-            assert ROLLUP_TABLE in long_tl_sql
+            assert ROLLUP_TABLE not in long_tl_sql
+            assert "request_insight_hourly_v2" in long_tl_sql
+            assert "PREWHERE" in long_tl_sql
             assert "shape = 'url_cache'" in long_tl_sql
+            assert "request_count" not in long_tl_sql
             assert long_res["breakdown"] == cold_short["breakdown"]
             assert [(p["bucket"], p["total_requests"], p["real_hits"], p["misses"]) for p in long_res["timeline"]] == [
                 ("2026-12-20T10:00:00.000Z", 2, 2, 0),
@@ -2870,7 +2896,7 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
             # Verify all-covered hours skip request_facts completely in rates and timeline.
             h11_ts = int(datetime(2026, 12, 20, 11, 0, tzinfo=UTC).timestamp())
             db.query(
-                f"INSERT INTO request_insight_hourly_v2_effective VALUES "
+                f"INSERT INTO request_insight_hourly_v2 VALUES "
                 f"('svc-cc','2026-12-20 11:00:00','url_cache','{batch}','visible','/hot','MISS',10.0,1)"
             )
             h11_cs = str(cs_1)
@@ -2894,6 +2920,8 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
             all_tl_sql = next(sql for sql, _ in client.calls if "cache_collapse_timeline" in sql)
             assert "request_facts" not in all_rates_sql
             assert "request_facts" not in all_tl_sql
+            assert ROLLUP_TABLE not in all_rates_sql and ROLLUP_TABLE not in all_tl_sql
+            assert "request_count" not in all_rates_sql and "request_count" not in all_tl_sql
             assert any(
                 "cache_collapse_misses" in sql and "request_facts" in sql and "LIMIT 50" in sql
                 for sql, _ in client.calls
@@ -2911,8 +2939,14 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
                 "2026-12-20T13:00:00Z",  # type: ignore[arg-type]
             ).model_dump(by_alias=True)
             assert stale_res["breakdown"] == cold_short["breakdown"]
-            stale_tl_sql = next(sql for sql, _ in client.calls if "cache_collapse_timeline" in sql)
-            assert "1797760800" not in stale_tl_sql.split("UNION ALL", 1)[0]
+            stale_tl_sql, stale_tl_params = next(
+                (sql, params) for sql, params in client.calls if "cache_collapse_timeline" in sql
+            )
+            rollup_tl_part, raw_tl_part = stale_tl_sql.split(") AS eff", 1)
+            assert "1797760800" not in rollup_tl_part
+            assert "toDateTime(1797760800, 'UTC')" in raw_tl_part
+            assert stale_tl_params["tl_rollup_start"] == datetime(2026, 12, 20, 11, 0, tzinfo=UTC)
+            assert stale_tl_params["tl_rollup_end"] == datetime(2026, 12, 20, 13, 0, tzinfo=UTC)
     finally:
         hs_eval._INSIGHTS_HOUR_HISTORY_CACHE.clear()
         hs_eval._INSIGHTS_HOUR_COVERAGE_CACHE.clear()
@@ -3462,3 +3496,195 @@ print("CHDB_SCOPED_EFFECTIVE_ROLLUP_OK")
 
 def test_scoped_effective_rollup_chdb_parity_and_prewhere() -> None:
     _run_chdb_script(_CHDB_SCOPED_EFFECTIVE_ROLLUP_SCRIPT, marker="CHDB_SCOPED_EFFECTIVE_ROLLUP_OK")
+
+
+_CHDB_CACHE_COLLAPSE_SCOPED_ROLLUP_SCRIPT = r"""
+import json
+from datetime import UTC, datetime
+from types import SimpleNamespace
+import chdb.session
+from backend.core.clickhouse.client import batch_delete_generation
+from backend.high_scale.insights import evaluator as hs_eval
+from backend.models.analytics import CacheCollapseDetailRequest
+from backend.repositories.utils.response_cache import client_cache_token
+from tests.high_scale.conftest import clickhouse_single_node_ddl
+
+session = chdb.session.Session()
+session.query("CREATE DATABASE IF NOT EXISTS t_cc_scoped")
+session.query("USE t_cc_scoped")
+for stmt in clickhouse_single_node_ddl():
+    session.query(stmt)
+
+b_clean = "00000000-0000-0000-0000-000000000101"
+b_rep = "00000000-0000-0000-0000-000000000102"
+b_tomb = "00000000-0000-0000-0000-000000000103"
+b_pend = "00000000-0000-0000-0000-000000000104"
+agg_batch = "00000000-0000-0000-0000-000000000105"
+
+for i, bid in enumerate((b_clean, b_rep, b_tomb), 1):
+    session.query(
+        "INSERT INTO high_scale_batch_publications "
+        "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, quorum_acked, publication_state, manifest_version) "
+        f"VALUES ('{bid}', 'svc-cc-s', 'request', 1, 'd', 1, 1, 1, 'visible', {i})"
+    )
+session.query(
+    "INSERT INTO high_scale_batch_publications "
+    "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, quorum_acked, publication_state, manifest_version) "
+    f"VALUES ('{b_pend}', 'svc-cc-s', 'request', 1, 'd', 1, 1, 1, 'pending', 1), "
+    f"('{agg_batch}', 'svc-cc-s', 'request_aggregate', 1, 'd', 1, 1, 1, 'visible', 1)"
+)
+
+# 4 whole hours (dated in the past so clamp_insight_window honours clamp_end):
+# - 09:00 (baseline, covered): clean batch (2 HITs)
+# - 10:00 (baseline, covered): clean (1 HIT) + repaired (gen1 stale HIT, gen2 duplicate 1 MISS) + tombstoned (absent) + pending (ignored)
+# - 11:00 (baseline, uncovered): raw only (1 MISS) -> forces disjoint spans [09:00,11:00) and [12:00,13:00)
+# - 12:00 (window, covered): clean (1 MISS, 1 PASS)
+session.query(
+    "INSERT INTO request_facts "
+    "(service_id, event_id, event_timestamp, ingest_timestamp, source_object_key, source_object_version, line_ordinal, transform_version, batch_id, publication_state, country, client_ip, url, custom_fields) VALUES "
+    f"('svc-cc-s','00000000-0000-0000-0000-000000001001','2026-12-20 09:05:00.000','2026-12-20 09:06:00.000','k','v1',1,'1','{b_clean}','visible','US','198.51.100.1','/hot',map('cache','HIT','pop','SJC','status','200')),"
+    f"('svc-cc-s','00000000-0000-0000-0000-000000001002','2026-12-20 09:15:00.000','2026-12-20 09:16:00.000','k','v1',2,'1','{b_clean}','visible','US','198.51.100.1','/hot',map('cache','HIT','pop','SJC','status','200')),"
+    f"('svc-cc-s','00000000-0000-0000-0000-000000001003','2026-12-20 10:05:00.000','2026-12-20 10:06:00.000','k','v1',1,'1','{b_clean}','visible','US','198.51.100.1','/hot',map('cache','HIT','pop','SJC','status','200')),"
+    f"('svc-cc-s','00000000-0000-0000-0000-000000001004','2026-12-20 10:15:00.000','2026-12-20 10:16:00.000','k','v1',2,'1','{b_rep}','visible','US','198.51.100.2','/hot',map('cache','MISS','pop','SJC','status','502')),"
+    f"('svc-cc-s','00000000-0000-0000-0000-000000001005','2026-12-20 11:05:00.000','2026-12-20 11:06:00.000','k','v1',1,'1','{b_clean}','visible','US','198.51.100.3','/hot',map('cache','MISS','pop','SJC','status','500')),"
+    f"('svc-cc-s','00000000-0000-0000-0000-000000001006','2026-12-20 12:05:00.000','2026-12-20 12:06:00.000','k','v1',1,'1','{b_clean}','visible','US','198.51.100.4','/hot',map('cache','MISS','pop','SJC','status','500')),"
+    f"('svc-cc-s','00000000-0000-0000-0000-000000001007','2026-12-20 12:15:00.000','2026-12-20 12:16:00.000','k','v1',2,'1','{b_clean}','visible','US','198.51.100.5','/hot',map('cache','PASS','pop','SJC','status','200'))"
+)
+base_cols = "service_id, bucket_start, shape, batch_id, publication_state, url, cf_cache, request_count, row_count"
+session.query(
+    f"INSERT INTO request_insight_hourly_v2 ({base_cols}) VALUES "
+    f"('svc-cc-s','2026-12-20 09:00:00','url_cache','{b_clean}','visible','/hot','HIT',20.0,2),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_clean}','visible','/hot','HIT',10.0,1),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_rep}','visible','/hot','PASS',50.0,5),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_tomb}','visible','/hot','MISS',90.0,9),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_pend}','visible','/hot','HIT',70.0,7),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_status','{b_clean}','visible','/hot','HIT',30.0,3),"
+    f"('svc-cc-s','2026-12-20 12:00:00','url_cache','{b_clean}','visible','/hot','MISS',10.0,1),"
+    f"('svc-cc-s','2026-12-20 12:00:00','url_cache','{b_clean}','visible','/hot','PASS',10.0,1),"
+    f"('svc-cc-s','2026-12-20 09:00:00','url_cache','{b_clean}','visible','/other','HIT',40.0,4)"
+)
+rep_cols = base_cols + ", repair_generation, source_checksum"
+session.query(
+    f"INSERT INTO request_insight_hourly_v2_repair ({rep_cols}) VALUES "
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_rep}','visible','/hot','HIT',40.0,4,1,'cs1'),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_rep}','visible','/hot','MISS',10.0,1,2,'cs2'),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_rep}','visible','/hot','MISS',10.0,1,2,'cs2'),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_tomb}','visible','/hot','MISS',99.0,99,1,'cs1')"
+)
+session.query(
+    "INSERT INTO request_insight_hourly_v2_repair_marker "
+    "(service_id, bucket_start, batch_id, repair_generation, source_checksum) VALUES "
+    f"('svc-cc-s','2026-12-20 10:00:00','{b_rep}',1,'cs1'),"
+    f"('svc-cc-s','2026-12-20 10:00:00','{b_rep}',2,'cs2'),"
+    f"('svc-cc-s','2026-12-20 10:00:00','{b_tomb}',1,'cs1'),"
+    f"('svc-cc-s','2026-12-20 10:00:00','{b_tomb}',2,'absent')"
+)
+session.query(
+    "INSERT INTO request_aggregates "
+    "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
+    f"('svc-cc-s','2026-12-20 09:00:00','cache','HIT',2,'{agg_batch}','visible'),"
+    f"('svc-cc-s','2026-12-20 10:00:00','cache','HIT',2,'{agg_batch}','visible'),"
+    f"('svc-cc-s','2026-12-20 11:00:00','cache','MISS',1,'{agg_batch}','visible'),"
+    f"('svc-cc-s','2026-12-20 12:00:00','cache','MISS',2,'{agg_batch}','visible')"
+)
+
+def _bind(sql, params):
+    rendered = sql
+    for key, val in params.items():
+        if isinstance(val, datetime):
+            lit = f"toDateTime64('{val.astimezone(UTC).strftime('%Y-%m-%d %H:%M:%S.%f')}', 3, 'UTC')"
+            rendered = rendered.replace(f"{{{key}:DateTime64(3)}}", lit)
+        else:
+            rendered = rendered.replace(f"{{{key}:String}}", f"'{val}'")
+    return rendered
+
+class _ChdbRealClient:
+    enable_hourly_rollups = True
+
+    def __init__(self, db):
+        self._db = db
+        self.calls = []
+        self._http = SimpleNamespace(_transport=object())
+
+    def execute(self, sql, params=None):
+        bound = dict(params or {})
+        self.calls.append((sql, bound))
+        raw = str(self._db.query(_bind(sql, bound), "JSONEachRow")).strip()
+        return [json.loads(line) for line in raw.splitlines() if line]
+
+def _cs(bid):
+    return int(json.loads(str(session.query(f"SELECT toString(cityHash64(toUUID('{bid}'))) AS c", "JSONEachRow")))["c"])
+
+hs_eval._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+hs_eval._INSIGHTS_HOUR_COVERAGE_CACHE.clear()
+try:
+    client = _ChdbRealClient(session)
+    svc = SimpleNamespace(service_id="svc-cc-s", client=client)
+    req_long = CacheCollapseDetailRequest(url="/hot", window_size_hrs=1.0, baseline_hours=48.0)
+    cold = hs_eval.cache_collapse_detail_endpoint(
+        svc, req_long, "2026-12-20T09:00:00Z", "2026-12-20T13:00:00Z"
+    ).model_dump(by_alias=True)
+    assert all("request_insight_hourly_v2" not in sql for sql, _ in client.calls)
+    assert cold["breakdown"] == {"hits": 0, "misses": 1, "passes": 1, "other": 0}
+    assert [(p["bucket"], p["total_requests"], p["real_hits"], p["misses"]) for p in cold["timeline"]] == [
+        ("2026-12-20T09:00:00.000Z", 2, 2, 0),
+        ("2026-12-20T10:00:00.000Z", 2, 1, 1),
+        ("2026-12-20T11:00:00.000Z", 1, 0, 1),
+        ("2026-12-20T12:00:00.000Z", 2, 0, 1),
+    ]
+
+    del_gen = batch_delete_generation()
+    tok = client_cache_token(client)
+    cs_clean, cs_rep = _cs(b_clean), _cs(b_rep)
+    hour_specs = (
+        (datetime(2026, 12, 20, 9, 0, tzinfo=UTC), 2, str(cs_clean * 2)),
+        (datetime(2026, 12, 20, 10, 0, tzinfo=UTC), 2, str(cs_clean + cs_rep)),
+        (datetime(2026, 12, 20, 12, 0, tzinfo=UTC), 2, str(cs_clean * 2)),
+    )
+    for h_dt, cnt, raw_cs in hour_specs:
+        h_ts = int(h_dt.timestamp())
+        hs_eval._INSIGHTS_HOUR_HISTORY_CACHE[("svc-cc-s", tok, del_gen, h_ts)] = {
+            "row_count": cnt,
+            "batch_checksum": raw_cs,
+            "requests": cnt,
+        }
+        hs_eval._INSIGHTS_HOUR_COVERAGE_CACHE[("svc-cc-s", tok, del_gen, h_ts, cnt, raw_cs)] = [
+            {"shape": "url_cache", "covered_rows": cnt, "batch_checksum": raw_cs}
+        ]
+
+    for analyzer in (0, 1):
+        for nulls in (0, 1):
+            session.query(f"SET enable_analyzer = {analyzer}")
+            session.query(f"SET join_use_nulls = {nulls}")
+            client.calls.clear()
+            warm = hs_eval.cache_collapse_detail_endpoint(
+                svc, req_long, "2026-12-20T09:00:00Z", "2026-12-20T13:00:00Z"
+            ).model_dump(by_alias=True)
+            assert warm == cold, (analyzer, nulls, warm, cold)
+
+    rates_sql, rates_params = next((s, p) for s, p in client.calls if "cache_collapse_rates" in s)
+    tl_sql, tl_params = next((s, p) for s, p in client.calls if "cache_collapse_timeline" in s)
+    assert "request_insight_hourly_v2" in rates_sql and "request_insight_hourly_v2" in tl_sql
+    assert "request_insight_hourly_v2_effective" not in rates_sql
+    assert "request_insight_hourly_v2_effective" not in tl_sql
+    session.query("SET enable_analyzer = 1")
+    for label, sql, params in (("rates", rates_sql, rates_params), ("timeline", tl_sql, tl_params)):
+        plan = session.query("EXPLAIN actions=1 " + _bind(sql, params), "TSV").bytes().decode()
+        assert "request_insight_hourly_v2_repair)" in plan and "FINAL: 1" in plan, (label, plan)
+        assert "Prewhere filter" in plan, (label, plan)
+        assert plan.count("service_id = \\'svc-cc-s\\'") >= 3 or plan.count("service_id = 'svc-cc-s'") >= 3, (label, plan)
+        assert plan.count("shape = \\'url_cache\\'") >= 2 or plan.count("shape = 'url_cache'") >= 2, (label, plan)
+        assert "bucket_start >=" in plan and "bucket_start <" in plan, (label, plan)
+finally:
+    hs_eval._INSIGHTS_HOUR_HISTORY_CACHE.clear()
+    hs_eval._INSIGHTS_HOUR_COVERAGE_CACHE.clear()
+
+print("CHDB_CACHE_COLLAPSE_SCOPED_ROLLUP_OK")
+"""
+
+
+def test_cache_collapse_detail_scoped_rollup_repair_tombstone_and_prewhere() -> None:
+    _run_chdb_script(
+        _CHDB_CACHE_COLLAPSE_SCOPED_ROLLUP_SCRIPT,
+        marker="CHDB_CACHE_COLLAPSE_SCOPED_ROLLUP_OK",
+    )

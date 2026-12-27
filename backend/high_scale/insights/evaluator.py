@@ -93,6 +93,7 @@ from .rollup import (
     hour_totals,
     repair_marker_exists_sql,
     rollup_base_sql,
+    scoped_effective_rollup_from_sql,
 )
 from .sql_queries import (
     _LOW_AND_SLOW_CANDIDATE_LIMIT,
@@ -2983,7 +2984,6 @@ def cache_collapse_detail_endpoint(
     baseline_start, window_start, now = _window(window_hours, baseline_hours, clamp_start, clamp_end)
     scan_start = baseline_start.replace(microsecond=0)
     fact_scope = " AND ".join(visible_fact_clauses("request", table=table))
-    rollup_scope = " AND ".join(visible_fact_clauses("request", table=ROLLUP_TABLE))
     clauses = [
         fact_scope,
         "url = {url:String}",
@@ -3023,6 +3023,18 @@ def cache_collapse_detail_endpoint(
     rate_hours = [h for h in covered_hours if h + 3600 <= w_floor or h >= w_ceil]
     if rate_hours:
         rate_spans = _contiguous_hour_spans_sec(rate_hours)
+        params["rate_rollup_start"] = datetime.fromtimestamp(rate_spans[0][0], UTC)
+        params["rate_rollup_end"] = datetime.fromtimestamp(rate_spans[-1][1], UTC)
+        rate_extra_prewhere = (
+            f" AND {_pk_range_or_expr(rate_spans, column='bucket_start')}" if len(rate_spans) > 1 else ""
+        )
+        rate_from = scoped_effective_rollup_from_sql(
+            "url_cache",
+            "rate_rollup_start",
+            "rate_rollup_end",
+            columns=("bucket_start", "url", "cf_cache", "row_count"),
+            extra_prewhere=rate_extra_prewhere,
+        )
         rollup_rates_sql = (
             "SELECT "
             f"sumIf(row_count, bucket_start >= {{window_start:DateTime64(3)}} AND {r_hit}) AS w_hits, "
@@ -3033,8 +3045,7 @@ def cache_collapse_detail_endpoint(
             f"sumIf(row_count, bucket_start < {{window_start:DateTime64(3)}} AND {r_miss}) AS b_miss, "
             f"sumIf(row_count, bucket_start < {{window_start:DateTime64(3)}} AND {r_pass}) AS b_pass, "
             "sumIf(row_count, bucket_start < {window_start:DateTime64(3)}) AS b_total "
-            f"FROM {ROLLUP_TABLE} WHERE {rollup_scope} AND shape = 'url_cache' AND url = {{url:String}} "
-            f"AND {_pk_range_or_expr(rate_spans, column='bucket_start')}"
+            f"FROM {rate_from} WHERE url = {{url:String}}"
         )
         uncovered_rate_clauses = _uncovered_hour_clauses(scan_start_ts, window_end_ts, rate_spans)
         if uncovered_rate_clauses:
@@ -3075,12 +3086,21 @@ def cache_collapse_detail_endpoint(
     bucket_interval = _bucket_interval(total_hours)
     if covered_hours and total_hours > 48:
         tl_spans = _contiguous_hour_spans_sec(covered_hours)
+        params["tl_rollup_start"] = datetime.fromtimestamp(tl_spans[0][0], UTC)
+        params["tl_rollup_end"] = datetime.fromtimestamp(tl_spans[-1][1], UTC)
+        tl_extra_prewhere = f" AND {_pk_range_or_expr(tl_spans, column='bucket_start')}" if len(tl_spans) > 1 else ""
+        tl_from = scoped_effective_rollup_from_sql(
+            "url_cache",
+            "tl_rollup_start",
+            "tl_rollup_end",
+            columns=("bucket_start", "url", "cf_cache", "row_count"),
+            extra_prewhere=tl_extra_prewhere,
+        )
         rollup_tl_sql = (
             f"SELECT toStartOfInterval(bucket_start, {bucket_interval}) AS bucket, "
             f"sum(row_count) AS total_requests, sumIf(row_count, {r_hit}) AS real_hits, "
             f"sumIf(row_count, {r_miss}) AS misses "
-            f"FROM {ROLLUP_TABLE} WHERE {rollup_scope} AND shape = 'url_cache' AND url = {{url:String}} "
-            f"AND {_pk_range_or_expr(tl_spans, column='bucket_start')} GROUP BY bucket"
+            f"FROM {tl_from} WHERE url = {{url:String}} GROUP BY bucket"
         )
         uncovered_tl_clauses = _uncovered_hour_clauses(scan_start_ts, window_end_ts, tl_spans)
         if uncovered_tl_clauses:
