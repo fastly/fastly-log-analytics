@@ -51,7 +51,7 @@ type InFlightFooter = SharedWork<ParquetFooter> & {
   activeCanPersist: Set<() => boolean>;
 };
 
-type InFlightRange = SharedWork<ArrayBuffer> & {
+type InFlightRange = SharedWork<{ bytes: ArrayBuffer; fromCache: boolean }> & {
   fileId: string;
   start: number;
   end: number;
@@ -621,6 +621,99 @@ export function derivedWholeIdentity(
   ]);
 }
 
+/** Minimum and maximum byte-range sizes persisted across reloads in CacheStorage. */
+export const MIN_PERSISTENT_RANGE_BYTES = 32 * 1024;
+export const MAX_PERSISTENT_RANGE_BYTES = 4 * 1024 * 1024;
+
+export function isPersistableRange(start: number, end: number): boolean {
+  const length = end - start;
+  return Number.isSafeInteger(start)
+    && Number.isSafeInteger(end)
+    && start >= 0
+    && length >= MIN_PERSISTENT_RANGE_BYTES
+    && length <= MAX_PERSISTENT_RANGE_BYTES;
+}
+
+/** Canonical derived-projection cache identity shared between projectedReader and range-loader. */
+export function derivedProjectionIdentity(
+  cacheScope: string | undefined,
+  file: Pick<ManifestFile, "key" | "etag" | "size" | "schema_version">,
+  columns: readonly string[],
+  rowGroups?: readonly number[],
+): string {
+  const scope = (cacheScope ?? "").replace(/:$/, "");
+  const columnsKey = [...new Set(columns)].sort();
+  return JSON.stringify([
+    "dashboard-projection-v2",
+    scope,
+    file.key,
+    file.etag ?? "",
+    file.size,
+    file.schema_version ?? "",
+    "projection",
+    ...columnsKey,
+    ...(rowGroups ? [{ rowGroups: [...rowGroups] }] : []),
+  ]);
+}
+
+/** Canonical derived byte-range cache identity shared between projectedReader and range-loader. */
+export function persistentRangeIdentity(
+  cacheScope: string | undefined,
+  file: Pick<ManifestFile, "key" | "etag" | "size" | "schema_version">,
+  start: number,
+  end: number,
+): string {
+  const scope = (cacheScope ?? "").replace(/:$/, "");
+  return JSON.stringify([
+    "parquet-range-v1",
+    scope,
+    file.key,
+    file.etag ?? "",
+    file.size,
+    file.schema_version ?? "",
+    start,
+    end,
+    ...(file.etag ? ["strong-etag-v1"] : []),
+  ]);
+}
+
+export async function readPersistentRange(
+  cacheScope: string | undefined,
+  readDerivedFile: BrowserFileSource["readDerivedFile"] | undefined,
+  file: Pick<ManifestFile, "key" | "etag" | "size" | "schema_version">,
+  start: number,
+  end: number,
+  signal?: AbortSignal,
+): Promise<ArrayBuffer | null> {
+  if (!file.etag || !readDerivedFile || !isPersistableRange(start, end)) return null;
+  signal?.throwIfAborted();
+  const cached = await readDerivedFile(file.key, persistentRangeIdentity(cacheScope, file, start, end));
+  signal?.throwIfAborted();
+  if (!cached || cached.byteLength !== end - start) return null;
+  const bytes = await cached.bytes();
+  signal?.throwIfAborted();
+  return bytes.byteLength === end - start ? bytes : null;
+}
+
+export function writePersistentRange(
+  cacheScope: string | undefined,
+  writeDerivedFile: BrowserFileSource["writeDerivedFile"] | undefined,
+  file: Pick<ManifestFile, "key" | "etag" | "size" | "schema_version">,
+  start: number,
+  end: number,
+  bytes: ArrayBuffer,
+): Promise<void> | undefined {
+  if (!file.etag || !writeDerivedFile || !isPersistableRange(start, end) || bytes.byteLength !== end - start) {
+    return undefined;
+  }
+  return writeDerivedFile(
+    file.key,
+    persistentRangeIdentity(cacheScope, file, start, end),
+    bytes,
+    "range",
+  );
+}
+
 /** Derives the matching `parquet-whole-v1` identity from a `wholeFileIdentity` tuple, or null on mismatch. */
 export function derivedWholeIdentityFromWhole(
   wholeId: string | undefined,
@@ -816,14 +909,16 @@ export function projectedReader(
     start: number,
     end: number,
     storeInCache: boolean,
+    persistRange = storeInCache,
+    checkPersistent = true,
   ): Promise<{ bytes: ArrayBuffer; networkBytes: number }> => {
     signal?.throwIfAborted();
     let flights = inflightRangesByFile.get(fileId);
     if (flights) {
       for (const active of flights) {
         if (active.start <= start && end <= active.end && !active.settled && !active.controller.signal.aborted) {
-          const buf = await joinSharedWork(active, signal, { abortedSignal: "leave" });
-          return { bytes: buf.slice(start - active.start, end - active.start), networkBytes: 0 };
+          const resolved = await joinSharedWork(active, signal, { abortedSignal: "leave" });
+          return { bytes: resolved.bytes.slice(start - active.start, end - active.start), networkBytes: 0 };
         }
       }
     }
@@ -835,15 +930,40 @@ export function projectedReader(
       controller,
       waiters: 0,
       settled: false,
-      promise: undefined as unknown as Promise<ArrayBuffer>,
+      promise: undefined as unknown as Promise<{ bytes: ArrayBuffer; fromCache: boolean }>,
     };
-    created.promise = runInSlot(controller.signal, () => fetchFrom(file, start, end, controller.signal, "low"))
-      .then((buf) => {
-        if (storeInCache && !controller.signal.aborted) {
-          rememberRange(fileId, start, end, buf);
+    created.promise = (async () => {
+      if (checkPersistent) {
+        const persisted = await readPersistentRange(
+          source.cacheScope,
+          source.readDerivedFile,
+          file,
+          start,
+          end,
+          controller.signal,
+        );
+        if (persisted) {
+          controller.signal.throwIfAborted();
+          if (storeInCache) rememberRange(fileId, start, end, persisted);
+          return { bytes: persisted, fromCache: true };
         }
-        return buf;
-      })
+      }
+      const buf = await runInSlot(controller.signal, () => fetchFrom(file, start, end, controller.signal, "low"));
+      if (!controller.signal.aborted) {
+        if (storeInCache) rememberRange(fileId, start, end, buf);
+        if (persistRange) {
+          void writePersistentRange(
+            source.cacheScope,
+            source.writeDerivedFile,
+            file,
+            start,
+            end,
+            buf,
+          )?.catch?.(() => {});
+        }
+      }
+      return { bytes: buf, fromCache: false };
+    })()
       .finally(() => {
         created.settled = true;
         const set = inflightRangesByFile.get(fileId);
@@ -858,14 +978,18 @@ export function projectedReader(
       inflightRangesByFile.set(fileId, flights);
     }
     flights.add(created);
-    const buf = await joinSharedWork(created, signal, { abortedSignal: "leave" });
-    return { bytes: buf.slice(0), networkBytes: buf.byteLength };
+    const resolved = await joinSharedWork(created, signal, { abortedSignal: "leave" });
+    return {
+      bytes: resolved.bytes.slice(0),
+      networkBytes: resolved.fromCache ? 0 : resolved.bytes.byteLength,
+    };
   };
   const fetchCachedRange = async (
     file: ManifestFile,
     fileId: string,
     start: number,
     end: number,
+    persistRange = true,
   ): Promise<{ bytes: ArrayBuffer; networkBytes: number }> => {
     const length = end - start;
     const { parts, savedBytes } = planCachedRange(fileId, start, end);
@@ -877,7 +1001,19 @@ export function projectedReader(
       };
     }
     if (savedBytes < MIN_CACHED_RANGE_SAVINGS_BYTES) {
-      return fetchSingleRange(file, fileId, start, end, true);
+      return fetchSingleRange(file, fileId, start, end, true, persistRange);
+    }
+    const persistedFull = await readPersistentRange(
+      source.cacheScope,
+      source.readDerivedFile,
+      file,
+      start,
+      end,
+      signal,
+    );
+    if (persistedFull) {
+      rememberRange(fileId, start, end, persistedFull);
+      return { bytes: persistedFull, networkBytes: 0 };
     }
     const stitchCacheable = length <= MAX_MEMORY_RANGE_ENTRY_BYTES && parts.every(
       (part) => !part.entry || (part.entry.start >= start && part.entry.end <= end),
@@ -891,7 +1027,14 @@ export function projectedReader(
     const resolved = await Promise.all(parts.map(async (part, index) => {
       const snap = snapshots[index];
       if (snap) return snap;
-      const fetched = await fetchSingleRange(file, fileId, part.start, part.end, !stitchCacheable);
+      const fetched = await fetchSingleRange(
+        file,
+        fileId,
+        part.start,
+        part.end,
+        !stitchCacheable,
+        persistRange && !stitchCacheable,
+      );
       networkBytes += fetched.networkBytes;
       return fetched.bytes;
     }));
@@ -899,7 +1042,19 @@ export function projectedReader(
     for (let i = 0; i < parts.length; i++) {
       out.set(new Uint8Array(resolved[i]), parts[i].start - start);
     }
-    if (stitchCacheable) rememberRange(fileId, start, end, out.buffer);
+    if (stitchCacheable) {
+      rememberRange(fileId, start, end, out.buffer);
+      if (persistRange) {
+        void writePersistentRange(
+          source.cacheScope,
+          source.writeDerivedFile,
+          file,
+          start,
+          end,
+          out.buffer,
+        )?.catch?.(() => {});
+      }
+    }
     return { bytes: out.buffer, networkBytes };
   };
   return async (file) => {
@@ -908,10 +1063,9 @@ export function projectedReader(
     if (!(Number.isSafeInteger(file.size) && file.size > 0)) {
       throw new Error(`Cloud file listing has no size to project ${file.key}`);
     }
-    const identity = ["dashboard-projection-v2", source.cacheScope ?? "", file.key, file.etag ?? "", file.size, file.schema_version ?? ""];
     const footerKey = parquetFooterIdentity(source.cacheScope, file);
     const projectionKey = (rowGroups?: number[]) =>
-      JSON.stringify([...identity, "projection", ...columnsKey, ...(rowGroups ? [{ rowGroups }] : [])]);
+      derivedProjectionIdentity(source.cacheScope, file, columnsKey, rowGroups);
     // Without a window the projection's identity needs no footer.
     const stored = window ? null : await source.readDerivedFile?.(file.key, projectionKey());
     if (stored) {
@@ -1058,7 +1212,7 @@ export function projectedReader(
       } else {
         const knownTail = footer.tail;
         const fetchHead = async (start: number, end: number) => {
-          if (file.etag) return fetchCachedRange(file, footerKey, start, end);
+          if (file.etag) return fetchCachedRange(file, footerKey, start, end, false);
           const bytes = await fetchRange(file, start, end);
           return { bytes, networkBytes: bytes.byteLength };
         };

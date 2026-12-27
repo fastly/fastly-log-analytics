@@ -174,6 +174,9 @@ def _build_session() -> Any:
         # NUL-byte token inside UA-extracted vs non-matching boundary across bots
         (w_ts, _BID, "visible", "192.0.2.21", "Mozilla/5.0 Chrome/131.0", "https://a\x00p.example/"),
         (w_ts, _BID, "visible", "192.0.2.22", "Mozilla/5.0 Chrome/131.0", "https://byte\x00sp.example/"),
+        # UA contains -user / -externalfetcher marker but extract() returns '': must fall back to referer
+        (w_ts, _BID, "visible", "192.0.2.23", "Mozilla/5.0 (-user)", "https://google.com/fallback"),
+        (w_ts, _BID, "visible", "192.0.2.24", "Mozilla/5.0 (_-externalfetcher)", "https://claudeai.com/fallback"),
     ]
     v1_vals = []
     v2_vals = []
@@ -310,11 +313,11 @@ def test_crawler_disparity_referrals_chdb_parity(
     assert new_rows == old_rows
     if case == "all_match_paths":
         by_bot = {b: (w, bl) for b, w, bl in new_rows}
-        # google: 192.0.2.1 (exact, deduped), 192.0.2.4 (cons), 192.0.2.15 (Google-User overrides referer); baseline: 192.0.2.2, 192.0.2.5
-        assert by_bot["google"] == (3, 2)
-        assert by_bot["anthropic"] == (1, 0)
+        # google: 192.0.2.1 (exact, deduped), 192.0.2.4 (cons), 192.0.2.15 (Google-User overrides referer), 192.0.2.23 (fallback when extract is ''); baseline: 192.0.2.2, 192.0.2.5
+        assert by_bot["google"] == (4, 2)
+        assert by_bot["anthropic"] == (2, 0)
         assert by_bot["chatgpt"] == (1, 0)
-        assert by_bot["claude"] == (2, 0)
+        assert by_bot["claude"] == (3, 0)
         assert by_bot["perplexity"] == (2, 1)
         assert by_bot["ai"] == (1, 0)
         assert by_bot["café"] == (1, 0)
@@ -334,6 +337,21 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     )
     assert "replaceRegexpAll(" not in sql_min
     assert "GROUP BY bot_stem" in sql_min
+    assert "ref_grp AS (" in sql_min
+    assert "GROUP BY ref_stem, is_w" in sql_min
+    assert "uniqCombinedState(ip) AS ip_state" in sql_min
+    assert "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals" in sql_min
+    assert "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals" in sql_min
+    assert "if(ua_ref_tok != '', ua_ref_tok," in sql_min
+    pre_min, where_min = sql_min.split("AND event_timestamp >= {baseline_start:DateTime64(3)}", 1)[1].split(
+        " WHERE ", 1
+    )
+    assert (
+        "((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') OR multiSearchAnyCaseInsensitive("
+        in pre_min
+    )
+    assert "client_ip != ''" not in pre_min
+    assert where_min.startswith("client_ip != ''")
     assert "multiSearchAny(ref_stem," not in sql_min
     assert "arrayStringConcat(" not in sql_min
     assert "if(referer != '' AND referer != '-'," in sql_min
@@ -350,6 +368,21 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     )
     assert "replaceRegexpAll(" not in sql_full
     assert "GROUP BY bot_stem" in sql_full
+    assert "ref_grp AS (" in sql_full
+    assert "GROUP BY ref_stem, is_w" in sql_full
+    assert "uniqCombinedState(ip) AS ip_state" in sql_full
+    assert "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals" in sql_full
+    assert "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals" in sql_full
+    assert "if(ua_ref_tok != '', ua_ref_tok," in sql_full
+    pre_full, where_full = sql_full.split("AND event_timestamp >= {baseline_start:DateTime64(3)}", 1)[1].split(
+        " WHERE ", 1
+    )
+    assert (
+        "((`_cf_referer` != '' AND `_cf_referer` != '-') OR multiSearchAnyCaseInsensitive(`_cf_ua`, ['-user', '-externalfetcher']))"
+        in pre_full
+    )
+    assert "isNotNull(client_ip)" not in pre_full
+    assert where_full.startswith("isNotNull(client_ip)")
     assert "multiSearchAny(ref_stem, JSONExtract({cb3:String}, 'Array(String)'))" in sql_full
     assert "arrayMax(arrayMap(bs -> length(bs), JSONExtract({cb3:String}, 'Array(String)')))" in sql_full
     assert "arrayStringConcat(JSONExtract({cb3:String}, 'Array(String)'), char(0))" in sql_full
