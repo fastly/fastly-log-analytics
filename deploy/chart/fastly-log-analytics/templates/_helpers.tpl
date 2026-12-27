@@ -140,6 +140,14 @@ plus ClickHouse analytical store settings.
 - name: HIGH_SCALE_PERF_DIMS_V2_READ
   value: "true"
 {{- end }}
+{{- if .Values.config.highScaleRequestFactsV2DualWrite }}
+- name: HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE
+  value: "true"
+{{- end }}
+{{- if .Values.config.highScaleRequestFactsV2Read }}
+- name: HIGH_SCALE_REQUEST_FACTS_V2_READ
+  value: "true"
+{{- end }}
 {{- if .Values.config.highScaleAssetsRollupWrite }}
 - name: HIGH_SCALE_ASSETS_ROLLUP_WRITE
   value: "true"

@@ -156,6 +156,37 @@ def test_perf_dims_v2_flags_default_off_and_wire_backend_and_worker() -> None:
 
 
 @pytest.mark.no_postgres
+def test_request_facts_v2_flags_default_off_and_wire_backend_and_worker() -> None:
+    default_docs = _render(*STANDARD)
+    for component in ("backend", "worker"):
+        env = _env(_deployment(default_docs, component))
+        assert "HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE" not in env
+        assert "HIGH_SCALE_REQUEST_FACTS_V2_READ" not in env
+
+    dual_docs = _render(*STANDARD, "config.highScaleRequestFactsV2DualWrite=true")
+    for component in ("backend", "worker"):
+        env = _env(_deployment(dual_docs, component))
+        assert env["HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE"]["value"] == "true"
+        assert "HIGH_SCALE_REQUEST_FACTS_V2_READ" not in env
+
+    read_docs = _render(*STANDARD, "config.highScaleRequestFactsV2Read=true")
+    for component in ("backend", "worker"):
+        env = _env(_deployment(read_docs, component))
+        assert "HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE" not in env
+        assert env["HIGH_SCALE_REQUEST_FACTS_V2_READ"]["value"] == "true"
+
+    both_docs = _render(
+        *STANDARD,
+        "config.highScaleRequestFactsV2DualWrite=true",
+        "config.highScaleRequestFactsV2Read=true",
+    )
+    for component in ("backend", "worker"):
+        env = _env(_deployment(both_docs, component))
+        assert env["HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE"]["value"] == "true"
+        assert env["HIGH_SCALE_REQUEST_FACTS_V2_READ"]["value"] == "true"
+
+
+@pytest.mark.no_postgres
 def test_v1_write_flags_unset_by_default_and_wire_false_and_true() -> None:
     default_docs = _render(*STANDARD)
     for component in ("backend", "worker"):

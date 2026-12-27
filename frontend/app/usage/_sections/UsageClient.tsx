@@ -38,7 +38,7 @@ const UsageChartsGrid = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 min-h-[1512px] [contain-intrinsic-size:1512px]">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 h-full">
         <Skeleton className="h-[360px] w-full rounded-xl" />
         <Skeleton className="h-[360px] w-full rounded-xl" />
         <Skeleton className="h-[360px] w-full rounded-xl" />
@@ -381,6 +381,14 @@ export function UsagePageContent({
       : undefined
   )
   const showCompute = Boolean(errorCompute || (compute && compute.source !== 'not_applicable'))
+  const expectedShowCompute = Boolean(cloudMode || showCompute || loadingCompute)
+  const chartsGridHeightClass =
+    expectedShowCompute && isRumEnabled
+      ? 'min-h-[1512px] [contain-intrinsic-size:1512px]'
+      : expectedShowCompute || isRumEnabled
+        ? 'min-h-[1128px] [contain-intrinsic-size:1128px]'
+        : 'min-h-[744px] [contain-intrinsic-size:744px]'
+
   // Edition decides the estimator: High-Scale now also reports Compute (its session scorer), Compute
   // rates and null Cloud-only storage keys, so none of those can signal Cloud.
   const useCloudEstimator = Boolean(cloudMode || cloudPrefill)
@@ -507,41 +515,43 @@ export function UsagePageContent({
         scorerRates={prefill}
       />
 
-      <UsageChartsGrid
-        ops={ops}
-        loadingOps={loadingOps}
-        fetchingOps={fetchingOps}
-        errorOps={errorOps}
-        bw={bw}
-        loadingBw={loadingBw}
-        fetchingBw={fetchingBw}
-        errorBw={errorBw}
-        logActivity={logActivity}
-        loadingActivity={loadingActivity}
-        fetchingActivity={fetchingActivity}
-        errorActivity={errorActivity}
-        rumBreakdown={rumBreakdown}
-        loadingRumBreakdown={loadingRumBreakdown}
-        fetchingRumBreakdown={fetchingRumBreakdown}
-        errorRumBreakdown={errorRumBreakdown}
-        rumVisible={rumVisible}
-        onRumVisible={handleRumVisible}
-        isRumEnabled={isRumEnabled}
-        isFetchingAny={isFetchingAny}
-        isLoadingInitial={isLoadingInitial}
-        isDark={isDark}
-        rateA={rateA}
-        rateB={rateB}
-        rateEgress={rateEgress}
-        coveredDays={coveredDays}
-        effectiveInterval={config.effectiveInterval}
-        setChartInterval={setChartInterval}
-        showCompute={showCompute}
-        compute={compute}
-        loadingCompute={loadingCompute}
-        fetchingCompute={fetchingCompute}
-        errorCompute={errorCompute}
-      />
+      <div className={chartsGridHeightClass}>
+        <UsageChartsGrid
+          ops={ops}
+          loadingOps={loadingOps}
+          fetchingOps={fetchingOps}
+          errorOps={errorOps}
+          bw={bw}
+          loadingBw={loadingBw}
+          fetchingBw={fetchingBw}
+          errorBw={errorBw}
+          logActivity={logActivity}
+          loadingActivity={loadingActivity}
+          fetchingActivity={fetchingActivity}
+          errorActivity={errorActivity}
+          rumBreakdown={rumBreakdown}
+          loadingRumBreakdown={loadingRumBreakdown}
+          fetchingRumBreakdown={fetchingRumBreakdown}
+          errorRumBreakdown={errorRumBreakdown}
+          rumVisible={rumVisible}
+          onRumVisible={handleRumVisible}
+          isRumEnabled={isRumEnabled}
+          isFetchingAny={isFetchingAny}
+          isLoadingInitial={isLoadingInitial}
+          isDark={isDark}
+          rateA={rateA}
+          rateB={rateB}
+          rateEgress={rateEgress}
+          coveredDays={coveredDays}
+          effectiveInterval={config.effectiveInterval}
+          setChartInterval={setChartInterval}
+          showCompute={showCompute}
+          compute={compute}
+          loadingCompute={loadingCompute}
+          fetchingCompute={fetchingCompute}
+          errorCompute={errorCompute}
+        />
+      </div>
 
       <div
         ref={estimatorRef}

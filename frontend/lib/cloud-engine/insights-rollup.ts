@@ -2101,12 +2101,12 @@ export async function insightsFromRollup(
     const allRaw = [...rawListing.files.values()];
 
     const windowManifest: PrefetchedRollupManifest = {
-      raw: { files: filesOverlapping(allRaw, fromWindow, toEnd), complete: true },
+      raw: { files: wUncovered.length ? filesOverlapping(allRaw, fromWindow, toEnd) : [], complete: true },
       summaries: { files: windowSummaries, complete: true },
       summaryFirst: true,
     };
     const baselineManifest: PrefetchedRollupManifest = {
-      raw: { files: filesOverlapping(allRaw, fromStart, fromWindow), complete: true },
+      raw: { files: bUncovered.length ? filesOverlapping(allRaw, fromStart, fromWindow) : [], complete: true },
       summaries: { files: baselineSummaries, complete: true },
       summaryFirst: true,
     };

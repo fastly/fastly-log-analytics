@@ -189,6 +189,11 @@ config:
   # performance dimension queries to performance_minute_dimensions_v2.
   highScalePerfDimsV2DualWrite: false
   highScalePerfDimsV2Read: false
+  # Opt-in cutover flags for request_facts_v2. Dual-write mirrors writes,
+  # deletes, and stale-batch checks to both tables; read switches request fact
+  # queries to request_facts_v2.
+  highScaleRequestFactsV2DualWrite: false
+  highScaleRequestFactsV2Read: false
   # Opt-in cutover flags for assets_minute_dims and assets_minute_hotspots.
   # Write publishes both rollups from request batches; read switches
   # unfiltered covered assets queries to them with minute-edge fact fallback.

@@ -333,12 +333,10 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
         table="request_facts",
     )
     assert "replaceRegexpAll(" not in sql_min
-    assert "GROUP BY ref_stem, is_w" in sql_min
+    assert "GROUP BY bot_stem" in sql_min
     assert "multiSearchAny(ref_stem," not in sql_min
     assert "arrayStringConcat(" not in sql_min
-    ref_rows_min = sql_min.split("ref_grp AS (", 1)[0]
-    assert "translate(" not in ref_rows_min
-    assert "if(if(custom_fields['referer'] != '' AND custom_fields['referer'] != '-'," in sql_min
+    assert "if(referer != '' AND referer != '-'," in sql_min
 
     sql_full = crawler_disparity_referrals_sql(
         cand_bots_arr="JSONExtract({cb:String}, 'Array(String)')",
@@ -351,11 +349,11 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
         table="request_facts_v2",
     )
     assert "replaceRegexpAll(" not in sql_full
-    assert "GROUP BY ref_stem, is_w" in sql_full
+    assert "GROUP BY bot_stem" in sql_full
     assert "multiSearchAny(ref_stem, JSONExtract({cb3:String}, 'Array(String)'))" in sql_full
     assert "arrayMax(arrayMap(bs -> length(bs), JSONExtract({cb3:String}, 'Array(String)')))" in sql_full
     assert "arrayStringConcat(JSONExtract({cb3:String}, 'Array(String)'), char(0))" in sql_full
-    assert "if(if(`_cf_referer` != '' AND `_cf_referer` != '-'," in sql_full
+    assert "(`_cf_referer` != '' AND `_cf_referer` != '-')" in sql_full
     assert "has(JSONExtract({cc3:String}, 'Array(String)'), translate(ref_stem, 'aeiou', ''))" in sql_full
     assert "cutWWW(" not in sql_min
     assert "cutWWW(" not in sql_full

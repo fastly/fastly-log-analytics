@@ -10,6 +10,12 @@
 //! empty histogram is not written. `frontend/lib/cloud-engine/dashboard/histogram.ts` shares the wire format.
 
 use compute_common::varint;
+use std::cell::RefCell;
+
+thread_local! {
+    #[allow(clippy::vec_box)]
+    static COUNTS_POOL: RefCell<Vec<Box<[u32; BUCKETS]>>> = RefCell::new(Vec::with_capacity(32));
+}
 
 pub const VERSION: u8 = 2;
 pub const VERSION_V3: u8 = 3;
@@ -702,16 +708,36 @@ pub(crate) struct DenseHist {
     pub(crate) min: i64,
     pub(crate) max: i64,
     non_zero: u16,
-    pub(crate) counts: Box<[u32; BUCKETS]>,
+    pub(crate) counts: Option<Box<[u32; BUCKETS]>>,
     pub(crate) extra: Vec<Bucket>,
+}
+
+impl Drop for DenseHist {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.counts.take() {
+            if self.non_zero > 0 {
+                c.fill(0);
+            }
+            COUNTS_POOL.with(|pool| {
+                let mut p = pool.borrow_mut();
+                if p.len() < 128 {
+                    p.push(c);
+                }
+            });
+        }
+    }
 }
 
 impl DenseHist {
     fn from_hist(h: Hist) -> Box<Self> {
-        let mut counts: Box<[u32; BUCKETS]> = vec![0u32; BUCKETS]
-            .into_boxed_slice()
-            .try_into()
-            .expect("vec length equals BUCKETS");
+        let mut counts = COUNTS_POOL
+            .with(|pool| pool.borrow_mut().pop())
+            .unwrap_or_else(|| {
+                vec![0u32; BUCKETS]
+                    .into_boxed_slice()
+                    .try_into()
+                    .expect("vec length equals BUCKETS")
+            });
         let mut extra = Vec::new();
         let mut non_zero = 0u16;
         for b in h.buckets {
@@ -740,7 +766,7 @@ impl DenseHist {
             min: h.min,
             max: h.max,
             non_zero,
-            counts,
+            counts: Some(counts),
             extra,
         })
     }
@@ -771,7 +797,7 @@ impl DenseHist {
             UNDER => self.under = self.under.saturating_add(1),
             OVER => self.over = self.over.saturating_add(1),
             s if (0..BUCKETS as i16).contains(&s) => {
-                let c = &mut self.counts[s as usize];
+                let c = &mut self.counts.as_mut().unwrap()[s as usize];
                 if *c == 0 {
                     self.non_zero += 1;
                     *c = 1;
@@ -790,7 +816,7 @@ impl DenseHist {
             return;
         }
         if (0..BUCKETS as i16).contains(&s) {
-            let c = &mut self.counts[s as usize];
+            let c = &mut self.counts.as_mut().unwrap()[s as usize];
             if *c == 0 {
                 self.non_zero += 1;
             }
@@ -827,7 +853,7 @@ impl DenseHist {
         self.over = self.over.saturating_add(other.over);
         self.min = self.min.min(other.min);
         self.max = self.max.max(other.max);
-        for (i, &c) in other.counts.iter().enumerate() {
+        for (i, &c) in other.counts.as_ref().unwrap().iter().enumerate() {
             if c != 0 {
                 self.add_bucket_count(i as i16, u64::from(c));
             }
@@ -851,7 +877,7 @@ impl DenseHist {
             f(b.slot(), b.count());
             ei += 1;
         }
-        for (i, &c) in self.counts.iter().enumerate() {
+        for (i, &c) in self.counts.as_ref().unwrap().iter().enumerate() {
             let slot = i as i16;
             let mut extra_count = 0u64;
             while ei < self.extra.len() && self.extra[ei].slot() == slot {
@@ -880,7 +906,7 @@ impl DenseHist {
             let b = self.extra[ei];
             f(b.slot(), b.count());
         }
-        for (i, &c) in self.counts.iter().enumerate().rev() {
+        for (i, &c) in self.counts.as_ref().unwrap().iter().enumerate().rev() {
             let slot = i as i16;
             let mut extra_count = 0u64;
             while ei > 0 && self.extra[ei - 1].slot() == slot {
@@ -1421,7 +1447,7 @@ mod tests {
         let mut clamped = DenseHist::from_hist(Hist::default());
         clamped.min = BOUNDS[7];
         clamped.max = BOUNDS[7];
-        clamped.counts[7] = u32::MAX;
+        clamped.counts.as_mut().unwrap()[7] = u32::MAX;
         clamped.non_zero = 1;
         clamped.extra.push(Bucket::new(7, MAX_BUCKET_COUNT));
         let clamped_acc = AccumHist::Dense(clamped);
@@ -1449,12 +1475,12 @@ mod tests {
             max: 80_000_000,
             buckets: vec![Bucket::new(-10, 3), Bucket::new(over_s, 4)],
         });
-        dense.counts[7] = u32::MAX - 2;
+        dense.counts.as_mut().unwrap()[7] = u32::MAX - 2;
         dense.non_zero = 1;
         for _ in 0..7 {
             dense.add_slot(v, 7);
         }
-        assert_eq!(dense.counts[7], u32::MAX);
+        assert_eq!(dense.counts.as_ref().unwrap()[7], u32::MAX);
         assert_eq!(
             dense.extra,
             vec![
@@ -1484,7 +1510,7 @@ mod tests {
         assert_eq!(dense.into_hist(), plain);
 
         let mut promoted = DenseHist::from_hist(plain.clone());
-        assert_eq!(promoted.counts[7], u32::MAX);
+        assert_eq!(promoted.counts.as_ref().unwrap()[7], u32::MAX);
         assert_eq!(
             promoted.extra,
             vec![
@@ -1716,7 +1742,12 @@ mod tests {
     #[test]
     fn dense_hist_tracks_non_zero_across_mutations() {
         fn expected_non_zero(d: &DenseHist) -> u16 {
-            d.counts.iter().filter(|&&c| c != 0).count() as u16
+            d.counts
+                .as_ref()
+                .unwrap()
+                .iter()
+                .filter(|&&c| c != 0)
+                .count() as u16
         }
 
         let mut empty = DenseHist::from_hist(Hist::default());
@@ -1796,7 +1827,7 @@ mod tests {
         dense.add_slot(BOUNDS[7], 7);
         plain.add_slot(BOUNDS[7], 7);
         assert_eq!(dense.non_zero, 4);
-        assert_eq!(dense.counts[7], u32::MAX);
+        assert_eq!(dense.counts.as_ref().unwrap()[7], u32::MAX);
         assert_eq!(dense.non_zero, expected_non_zero(&dense));
 
         let empty_hist = Hist::default();

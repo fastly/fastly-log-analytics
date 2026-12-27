@@ -708,10 +708,20 @@ def build_pk_time_sample_clause(
     if w_active and window_only:
         return f" AND {_pk_range_or_expr(w_windows)}" if w_windows else ""
     if w_active:
+        if baseline_start is not None and window_start is not None:
+            b_uncovered = _uncovered_spans(_to_utc_epoch_s(baseline_start), _to_utc_epoch_s(window_start), rollup_span)
+            combined = b_uncovered + w_windows
+            return f" AND {_pk_range_or_expr(combined)}" if combined else ""
         if w_windows:
             return f" AND (event_timestamp < {{window_start:DateTime64(3)}} OR {_pk_range_or_expr(w_windows)})"
         return " AND event_timestamp < {window_start:DateTime64(3)}" if window_rollup_span is not None else ""
     if b_windows:
+        if window_start is not None and window_end is not None:
+            w_uncovered = _uncovered_spans(
+                _to_utc_epoch_s(window_start), _to_utc_epoch_s(window_end), window_rollup_span
+            )
+            combined = b_windows + w_uncovered
+            return f" AND {_pk_range_or_expr(combined)}" if combined else ""
         return f" AND (event_timestamp >= {{window_start:DateTime64(3)}} OR {_pk_range_or_expr(b_windows)})"
     return " AND event_timestamp >= {window_start:DateTime64(3)}" if rollup_span is not None else ""
 
