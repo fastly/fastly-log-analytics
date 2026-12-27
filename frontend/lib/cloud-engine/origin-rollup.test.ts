@@ -139,6 +139,52 @@ describe("origin rollup vs raw DuckDB over the same rows", () => {
     expect(originAggregatesFromRollup(day, body({ bucket_minutes: 1, sections: ["timeseries"] }))).toBeNull();
   });
 
+  it("matches raw origin status_codes exactly for status include filters across window, hour, and day summaries", async () => {
+    const unfiltered = (await raw({ sections: ["status_codes"] })).status_codes;
+    expect(unfiltered.rows.length).toBeGreaterThan(0);
+    const filter = (values: string[]) => ({ status: { mode: "include" as const, values } });
+    const statuses = ["200", "404", "500", "503"];
+    const populated: string[] = [];
+    for (const code of statuses) {
+      const want = (await raw({ sections: ["status_codes"], filters: filter([code]) })).status_codes;
+      if (want.has_data) populated.push(code);
+    }
+    expect(populated.length).toBeGreaterThanOrEqual(2);
+    const cases: Array<Record<string, unknown>> = [
+      { sections: ["status_codes"], filters: filter([populated[0]]) },
+      { sections: ["status_codes"], filters: filter([populated[0], populated[0]]) },
+      { sections: ["status_codes"], filters: filter([populated[0], populated[1]]) },
+      { sections: ["status_codes"], filters: filter(["418"]) },
+      {
+        sections: ["status_codes"],
+        filters: { ...filter([populated[0]]), pop: { mode: "include", values: [] } },
+        custom_filters: {},
+        timeseries_metric: "ttlb",
+        bucket_minutes: 7,
+      },
+    ];
+    for (const extra of cases) {
+      const want = (await raw(extra)).status_codes;
+      for (const [list] of SPANS) {
+        const s = fixtureSource([fixturePage(RAW)], BUFFERS, { json: [], files: [] }, [fixturePage([...list])]);
+        const got = await originFromRollup("/api/origin/aggregates", body(extra), s) as OriginAggregatesResponse & {
+          rollup: { approximate: string[]; lower_bound: string[] };
+        };
+        expect(got, JSON.stringify({ list: list[0].key, extra })).not.toBeNull();
+        expect(got.status_codes.has_data).toBe(want.has_data);
+        expect(got.status_codes.rows.toSorted((a, b) => a.status - b.status))
+          .toEqual(want.rows.toSorted((a, b) => a.status - b.status));
+        const counts = got.status_codes.rows.map((r) => r.count);
+        expect(counts).toEqual(counts.toSorted((a, b) => b - a));
+        expect(got.has_data).toBe(want.has_data);
+        expect(got.rollup.approximate).toEqual([]);
+        expect(got.rollup.lower_bound).toEqual([]);
+        expect(s.log.files.some((key) => RAW.some((f) => f.key === key))).toBe(false);
+        expect(s.log.files.length).toBeGreaterThan(0);
+      }
+    }
+  });
+
   it("matches raw origin status code counts and shares exactly from window summaries and day bundles", async () => {
     const want = (await raw({ sections: ["status_codes"] })).status_codes;
     expect(want.rows.length).toBeGreaterThan(2);
@@ -294,6 +340,62 @@ describe("originAggregatesFromRollup", () => {
     const cut: Rollup = { ...result.rollup, truncated: new Set(["all_fields/ost"]) };
     expect(originAggregatesFromRollup({ ...result, rollup: cut }, body({ sections: ["ip_health", "status_codes"] }))).toBeNull();
     expect(originAggregatesFromRollup({ ...result, rollup: cut }, body({ sections: ["ip_health"] }))).not.toBeNull();
+  });
+
+  it("returns null for status-filtered status_codes when pivot_totals is missing, unloaded, truncated, or ost slice is truncated", async () => {
+    const result = await rollupOf(WINDOWS);
+    const statusParams = body({
+      sections: ["status_codes"],
+      filters: { status: { mode: "include", values: ["200"] } },
+    });
+    expect(originAggregatesFromRollup(result, statusParams)).not.toBeNull();
+    expect(originAggregatesFromRollup({ ...result, rollup: { ...result.rollup, slices: undefined } }, statusParams)).toBeNull();
+    const unloaded = { ...result.rollup, loaded: new Set(["all_fields", "field_totals"]) };
+    Object.defineProperty(unloaded, "slices", {
+      configurable: true,
+      get: () => { throw new Error("slices accessed without loading pivot_totals"); },
+    });
+    expect(originAggregatesFromRollup({ ...result, rollup: unloaded }, statusParams)).toBeNull();
+    const statusPivot = result.rollup.slices!.get("status")!;
+    const truncPivot = new Map(result.rollup.slices);
+    truncPivot.set("status", { ...statusPivot, truncated: true });
+    expect(originAggregatesFromRollup({ ...result, rollup: { ...result.rollup, slices: truncPivot } }, statusParams)).toBeNull();
+    const slice200 = statusPivot.values.get("200")!;
+    const truncValues = new Map(statusPivot.values);
+    truncValues.set("200", { ...slice200, truncated: new Set([...slice200.truncated, "ost"]) });
+    const truncSlice = new Map(result.rollup.slices);
+    truncSlice.set("status", { ...statusPivot, values: truncValues });
+    expect(originAggregatesFromRollup({ ...result, rollup: { ...result.rollup, slices: truncSlice } }, statusParams)).toBeNull();
+    expect(originAggregatesFromRollup(result, body({
+      sections: ["status_codes", "summary"],
+      filters: { status: { mode: "include", values: ["200"] } },
+    }))).toBeNull();
+  });
+
+  it("folds out-of-range ost values into -1 on status-filtered slices", async () => {
+    const result = await rollupOf(WINDOWS);
+    const statusPivot = result.rollup.slices!.get("status")!;
+    const slice200 = statusPivot.values.get("200")!;
+    const values = new Map(statusPivot.values);
+    values.set("200", {
+      ...slice200,
+      fields: new Map([["ost", new Map([["200", 5], ["0", 1], ["999", 2], ["302", 1], ["404", 1]])]]),
+    });
+    const slices = new Map(result.rollup.slices);
+    slices.set("status", { ...statusPivot, truncated: false, values });
+    const out = originAggregatesFromRollup(
+      { ...result, rollup: { ...result.rollup, slices } },
+      body({ sections: ["status_codes"], filters: { status: { mode: "include", values: ["200"] } } }),
+    )!;
+    expect(out.status_codes).toEqual({
+      has_data: true,
+      rows: [
+        { status: 200, count: 5, pct: 50 },
+        { status: -1, count: 3, pct: 30 },
+        { status: 302, count: 1, pct: 10 },
+        { status: 404, count: 1, pct: 10 },
+      ],
+    });
   });
 
   it("returns null when a summary predates a section's rows, so raw answers", async () => {
@@ -485,9 +587,29 @@ describe("originFromRollup", () => {
     }
   });
 
-  it("leaves filtered reads, raw-only sections and options and other routes to the raw scan", async () => {
+  it("leaves unsupported filtered reads, raw-only sections and options and other routes to the raw scan", async () => {
     for (const params of [
       body({ filters: { pop: { values: ["IAD"], mode: "include" } } }),
+      body({ sections: ["status_codes"], filters: { pop: { values: ["IAD"], mode: "include" } } }),
+      body({ sections: ["status_codes"], filters: { cache: { values: ["MISS"], mode: "include" } } }),
+      body({ sections: ["status_codes"], filters: { status: { values: ["200"], mode: "exclude" } } }),
+      body({ sections: ["status_codes"], filters: { status: { values: ["20*"], mode: "include" } } }),
+      body({ sections: ["status_codes"], filters: { status: { values: ["0200"], mode: "include" } } }),
+      body({ sections: ["status_codes"], filters: { status: { values: ["-1"], mode: "include" } } }),
+      body({ sections: ["status_codes"], filters: { status: { values: ["200.0"], mode: "include" } } }),
+      body({ sections: ["status_codes"], filters: { status: { values: [200], mode: "include" } } }),
+      body({ sections: ["status_codes"], filters: { status: { values: ["200"], mode: "~" } } }),
+      body({ sections: ["status_codes"], filters: { status: { values: ["200"], mode: "include" }, pop: { values: ["IAD"], mode: "include" } } }),
+      body({ sections: ["status_codes"], filters: { status: { values: ["200"], mode: "include" } }, custom_filters: { tier: { values: ["a"], mode: "include" } } }),
+      body({ sections: ["status_codes", "summary"], filters: { status: { values: ["200"], mode: "include" } } }),
+      body({ sections: ["summary"], filters: { status: { values: ["200"], mode: "include" } } }),
+      body({ sections: ["timeseries"], filters: { status: { values: ["200"], mode: "include" } } }),
+      body({ sections: ["slow_urls"], filters: { status: { values: ["200"], mode: "include" } } }),
+      body({ sections: ["path_breakdown"], filters: { status: { values: ["200"], mode: "include" } } }),
+      body({ sections: ["pop_latency"], filters: { status: { values: ["200"], mode: "include" } } }),
+      body({ sections: ["ip_health"], filters: { status: { values: ["200"], mode: "include" } } }),
+      body({ sections: ["status_codes"], filters: [{ field: "status", values: ["200"], mode: "include" }] }),
+      body({ sections: ["status_codes"], filters: JSON.stringify({ status: { values: ["200"], mode: "include" } }) }),
       body({ custom_filters: { tier: { values: ["a"], mode: "include" } } }),
       body({ sections: ["ip_health", "drilldown"] }),
       body({ sections: undefined }),
@@ -499,7 +621,71 @@ describe("originFromRollup", () => {
         await originFromRollup("/api/origin/aggregates", params, source()), JSON.stringify(params)).toBeFalsy();
     }
     expect(originRollupEligible("/api/origin/ip-health", body())).toBe(false);
+    expect(originRollupEligible("/api/origin/ip-health", body({
+      sections: ["status_codes"],
+      filters: { status: { values: ["200"], mode: "include" } },
+    }))).toBe(false);
+    expect(originRollupEligible("/api/origin/aggregates", body({
+      sections: ["status_codes"],
+      filters: { status: { values: ["200"], mode: "include" } },
+    }))).toBe(true);
     expect(await originFromRollup("/api/origin/aggregates", body({ filters: {} }), source())).not.toBeNull();
+  });
+
+  it("narrows decoded rollup groups and fields for ORIGIN_STATUS_SLICE_SPEC", async () => {
+    const { decodeRollup } = await import("./dashboard/rollup-query");
+    const { ORIGIN_STATUS_SLICE_SPEC } = await import("./origin-rollup");
+    expect([...ORIGIN_STATUS_SLICE_SPEC.groups].sort()).toEqual([
+      "dim_totals", "ins_source", "pivot_totals", "slice_fields", "slice_totals",
+    ]);
+    const decoded = (await decodeRollup(BUFFERS[WINDOWS[0].key], 300_000, ORIGIN_STATUS_SLICE_SPEC))!;
+    expect(decoded.slices?.has("status")).toBe(true);
+    for (const slice of decoded.slices!.get("status")!.values.values()) {
+      expect([...slice.fields.keys()].every((field) => field === "ost")).toBe(true);
+    }
+  });
+
+  it("returns null without reading raw files when a status-filtered range lacks pivot_totals, truncates pivots or ost, drops ins_source proofs, or has an unsummarized tail", async () => {
+    const statusParams = body({
+      sections: ["status_codes"],
+      filters: { status: { mode: "include", values: ["200"] } },
+    });
+    const tailSource = source(WINDOWS.slice(0, 6));
+    expect(await originFromRollup("/api/origin/aggregates", statusParams, tailSource)).toBeNull();
+    expect(tailSource.log.files.some((key) => RAW.some((f) => f.key === key))).toBe(false);
+
+    const mutateFirst = async (
+      name: string,
+      transform: (rows: Record<string, unknown>[]) => Record<string, unknown>[],
+      wrapLayout = false,
+    ) => {
+      const buffers = { ...BUFFERS };
+      buffers[WINDOWS[0].key] = await editSummaryRows(BUFFERS[WINDOWS[0].key], transform);
+      if (wrapLayout) {
+        const { withSummaryLayout } = await import("./dashboard/summary-layout-fixture");
+        buffers[WINDOWS[0].key] = await withSummaryLayout(buffers[WINDOWS[0].key]);
+      }
+      const list = WINDOWS.map((file, idx) =>
+        idx === 0 ? { ...file, size: buffers[file.key].byteLength } : file,
+      );
+      const s = source(list, buffers);
+      expect(await originFromRollup("/api/origin/aggregates", statusParams, s), name).toBeNull();
+      expect(s.log.files.some((key) => RAW.some((f) => f.key === key)), name).toBe(false);
+    };
+
+    await mutateFirst("missing pivot_totals", (rows) =>
+      rows.filter((row) => row.bundle !== "pivot_totals" && !String(row.bundle).startsWith("slice_")));
+    await mutateFirst("truncated pivot_totals", (rows) =>
+      rows.map((row) => row.bundle === "pivot_totals" && row.pivot === "status" ? { ...row, truncated: true } : row));
+    await mutateFirst("truncated ost slice", (rows) =>
+      rows.map((row) =>
+        row.bundle === "slice_totals" && row.pivot === "status" && row.pivot_value === "200" && row.field === "ost"
+          ? { ...row, truncated: true }
+          : row));
+    await mutateFirst("stripped ins_source proofs", (rows) => [
+      ...rows.filter((row) => !(row.bundle === "dim_totals" && row.value === "ins_source" && !String(row.field).startsWith("!"))),
+      { ...rows[0], bundle: "dim_totals", field: "!sampling:unsampled_v2", value: "ins_source", requests: BigInt(0), truncated: false },
+    ], true);
   });
 
   it("narrows decoded rollup groups and fields for ORIGIN_SUMMARY_SPEC", async () => {
