@@ -2725,6 +2725,70 @@ def test_pending_snapshot_stale_threshold_outlasts_the_slowest_chunk_insert(
 
 
 @pytest.mark.no_postgres
+def test_pending_batches_are_the_keys_whose_latest_version_is_not_visible_on_chdb(settings, monkeypatch) -> None:
+    from pathlib import Path
+
+    from chdb.session import Session
+
+    from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+
+    pending, landed, reopened, shared, always_visible, foreign = (str(UUID(int=i + 1)) for i in range(6))
+    publications = [
+        ("svc_alpha", "request", "1", pending, "pending", 1),
+        ("svc_alpha", "request", "1", landed, "pending", 1),
+        ("svc_alpha", "request", "1", landed, "visible", 2),
+        ("svc_alpha", "request", "1", reopened, "visible", 1),
+        ("svc_alpha", "request", "1", reopened, "pending", 2),
+        ("svc_alpha", "request", "1", shared, "visible", 1),
+        ("svc_alpha", "rum", "1", shared, "pending", 1),
+        ("svc_alpha", "rum", "2", shared, "visible", 1),
+        ("svc_alpha", "request", "1", always_visible, "visible", 1),
+        ("svc_beta", "request", "1", foreign, "pending", 1),
+        ("svc_beta", "request", "1", always_visible, "pending", 1),
+    ]
+    db_name = f"test_pending_{uuid4().hex[:12]}"
+    ddl = prepare_schema_sql(
+        Path("backend/high_scale/sql/publication_schema.sql").read_text(encoding="utf-8"), replicated=False
+    )
+    queries: list[str] = []
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    with Session() as db:
+        db.query(f"CREATE DATABASE {db_name}")
+        try:
+            db.query(f"USE {db_name}")
+            for statement in filter(str.strip, ddl.split(";")):
+                db.query(statement)
+            for service_id, domain, generation, batch_id, state, version in publications:
+                db.query(
+                    "INSERT INTO high_scale_batch_publications "
+                    "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+                    "quorum_acked, publication_state, manifest_version, updated_at) VALUES "
+                    f"('{batch_id}', '{service_id}', '{domain}', '{generation}', 'd', 1, 1, 1, '{state}', "
+                    f"{version}, now64(3))"
+                )
+
+            def _chdb_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+                queries.append(data["query"])
+                sql = data["query"].replace("{service_id:String}", f"'{data['param_service_id']}'")
+                return json.loads(str(db.query(sql, "JSON")))["data"]
+
+            monkeypatch.setattr(c, "_request", _chdb_request)
+            snapshot = c._compute_pending_batches("svc_alpha")
+        finally:
+            c.close()
+            db.query("USE default")
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+    assert snapshot is not None
+    assert {domain: set(ids) for domain, ids in snapshot.by_domain.items()} == {
+        "request": {pending, reopened},
+        "rum": {shared},
+    }
+    # Matching on batch_id alone keeps the scan to one column; HAVING drops any other key that shares the id.
+    assert len(queries) == 1 and "PREWHERE batch_id IN (SELECT batch_id FROM " in queries[0]
+
+
+@pytest.mark.no_postgres
 def test_publication_insert_keeps_the_pending_snapshot_cache(settings) -> None:
     c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
     try:
