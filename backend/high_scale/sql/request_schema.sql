@@ -339,3 +339,61 @@ INNER JOIN latest_markers AS m
     AND r.bucket_start = m.bucket_start
     AND r.batch_id = m.batch_id
     AND r.repair_generation = m.repair_generation;
+
+CREATE TABLE IF NOT EXISTS request_insight_hourly_settled_v1
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
+    shape LowCardinality(String),
+    url String CODEC(ZSTD(1)),
+    country LowCardinality(String),
+    cf_status LowCardinality(String),
+    cf_cache LowCardinality(String),
+    cf_transport LowCardinality(String),
+    cf_ost LowCardinality(String),
+    cf_p_type LowCardinality(String),
+    cf_method LowCardinality(String),
+    cf_c_type LowCardinality(String),
+    cf_c_speed LowCardinality(String),
+    cf_city LowCardinality(String),
+    cf_region LowCardinality(String),
+    cf_asn LowCardinality(String),
+    cf_ua LowCardinality(String),
+    cf_referer LowCardinality(String),
+    cf_waf_sig LowCardinality(String),
+    generation UInt64 CODEC(ZSTD(1)),
+    request_count Float64,
+    row_count UInt64
+)
+ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/request_insight_hourly_settled_v1', '{replica}')
+PARTITION BY toYYYYMMDD(bucket_start)
+ORDER BY (service_id, shape, bucket_start, generation,
+          url, country, cf_status, cf_cache, cf_transport, cf_ost, cf_p_type, cf_method, cf_c_type, cf_c_speed, cf_city, cf_region, cf_asn, cf_ua, cf_referer, cf_waf_sig)
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;
+
+CREATE TABLE IF NOT EXISTS request_insight_hourly_settled_v1_marker
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC'),
+    generation UInt64,
+    source_rows UInt64,
+    batch_checksum UInt64,
+    source_digest String,
+    built_at UInt64
+)
+ENGINE = ReplicatedReplacingMergeTree(generation)
+('/clickhouse/tables/{shard}/request_insight_hourly_settled_v1_marker', '{replica}')
+ORDER BY (service_id, bucket_start)
+TTL bucket_start + INTERVAL 30 DAY;
+
+CREATE TABLE IF NOT EXISTS request_insight_hourly_settled_v1_dirty
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC'),
+    dirty_at UInt64
+)
+ENGINE = ReplicatedReplacingMergeTree(dirty_at)
+('/clickhouse/tables/{shard}/request_insight_hourly_settled_v1_dirty', '{replica}')
+ORDER BY (service_id, bucket_start)
+TTL bucket_start + INTERVAL 35 DAY;

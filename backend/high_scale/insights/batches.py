@@ -10,7 +10,7 @@ detection's standalone query in ``sql_queries.py``.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
@@ -257,6 +257,10 @@ def _base_cte(
     rollup_shape: str | None = None,
     rollup_span: tuple[datetime, datetime] | None = None,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    settled_hours: Sequence[tuple[int, int]] | None = None,
+    unsettled_spans: Sequence[tuple[int, int]] | None = None,
+    window_settled_hours: Sequence[tuple[int, int]] | None = None,
+    window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
     rollup_projections: list[tuple[str, str]] | None = None,
     window_only: bool = False,
     row_filter: str = "",
@@ -362,6 +366,8 @@ def _base_cte(
                 "rollup_end",
                 columns=needed_cols,
                 extra_prewhere=rollup_sample_clause,
+                settled_hours=settled_hours,
+                unsettled_spans=unsettled_spans,
             )
             b_branch = (
                 f"SELECT {rollup_proj}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, {rollup_weight} "
@@ -374,6 +380,8 @@ def _base_cte(
                 "w_rollup_start",
                 "w_rollup_end",
                 columns=needed_cols,
+                settled_hours=window_settled_hours,
+                unsettled_spans=window_unsettled_spans,
             )
             w_branch = (
                 f"SELECT {rollup_proj}, toUInt8(0) AS is_b, toUInt8(1) AS is_w, request_count AS n "
@@ -472,6 +480,10 @@ def _build_misc(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    settled_hours: Sequence[tuple[int, int]] | None = None,
+    unsettled_spans: Sequence[tuple[int, int]] | None = None,
+    window_settled_hours: Sequence[tuple[int, int]] | None = None,
+    window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
     baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
@@ -507,6 +519,10 @@ def _build_misc(
         rollup_shape="misc",
         rollup_span=rollup_span,
         window_rollup_span=window_rollup_span,
+        settled_hours=settled_hours,
+        unsettled_spans=unsettled_spans,
+        window_settled_hours=window_settled_hours,
+        window_unsettled_spans=window_unsettled_spans,
         rollup_projections=rollup_proj,
         filter_clause=filter_clause,
         weighted=True,
@@ -697,6 +713,10 @@ def _build_geo(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    settled_hours: Sequence[tuple[int, int]] | None = None,
+    unsettled_spans: Sequence[tuple[int, int]] | None = None,
+    window_settled_hours: Sequence[tuple[int, int]] | None = None,
+    window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
     baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
@@ -736,6 +756,10 @@ def _build_geo(
         rollup_shape="geo",
         rollup_span=rollup_span,
         window_rollup_span=window_rollup_span,
+        settled_hours=settled_hours,
+        unsettled_spans=unsettled_spans,
+        window_settled_hours=window_settled_hours,
+        window_unsettled_spans=window_unsettled_spans,
         rollup_projections=rollup_proj,
         filter_clause=filter_clause,
         weighted=True,
@@ -841,6 +865,10 @@ def _build_asn(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    settled_hours: Sequence[tuple[int, int]] | None = None,
+    unsettled_spans: Sequence[tuple[int, int]] | None = None,
+    window_settled_hours: Sequence[tuple[int, int]] | None = None,
+    window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
     baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
@@ -855,6 +883,10 @@ def _build_asn(
         rollup_shape="asn",
         rollup_span=rollup_span,
         window_rollup_span=window_rollup_span,
+        settled_hours=settled_hours,
+        unsettled_spans=unsettled_spans,
+        window_settled_hours=window_settled_hours,
+        window_unsettled_spans=window_unsettled_spans,
         rollup_projections=rollup_proj,
         filter_clause=filter_clause,
         weighted=True,
@@ -946,6 +978,10 @@ def _build_url_cache(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    settled_hours: Sequence[tuple[int, int]] | None = None,
+    unsettled_spans: Sequence[tuple[int, int]] | None = None,
+    window_settled_hours: Sequence[tuple[int, int]] | None = None,
+    window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
     baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     b_stride = _baseline_sample_stride(baseline_hours)
@@ -956,6 +992,10 @@ def _build_url_cache(
         rollup_shape="url_cache",
         rollup_span=rollup_span,
         window_rollup_span=window_rollup_span,
+        settled_hours=settled_hours,
+        unsettled_spans=unsettled_spans,
+        window_settled_hours=window_settled_hours,
+        window_unsettled_spans=window_unsettled_spans,
         filter_clause=filter_clause,
         weighted=True,
         baseline_sample_stride=b_stride,

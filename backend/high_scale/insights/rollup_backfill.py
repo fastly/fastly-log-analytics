@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import logging
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -29,6 +30,9 @@ from backend.high_scale.hourly_rollup import HOURLY_V2_DIRTY_TABLE
 from backend.utils.date_utils import floor_utc_hour
 
 from .rollup import ROLLUP_BASE_TABLE, ROLLUP_INSERT_COLUMNS, ROLLUP_SHAPES, rollup_select_sql
+from .settled_rollup import compact_settled_hour, mark_insight_hours_dirty
+
+logger = logging.getLogger(__name__)
 
 ROLLUP_REPAIR_TABLE = "request_insight_hourly_v2_repair"
 ROLLUP_REPAIR_MARKER_TABLE = "request_insight_hourly_v2_repair_marker"
@@ -493,6 +497,13 @@ def apply_hour(
     initial_dirty_at = _read_hour_dirty_at(client, service_id, plan.hour)
     current = (now or datetime.now(UTC)).astimezone(UTC)
     candidate_built_at = max(1, int(current.timestamp() * 1000), initial_dirty_at + 1)
+    insight_dirty_marked = False
+
+    def _mark_insight_dirty_once() -> None:
+        nonlocal insight_dirty_marked
+        if not insight_dirty_marked and callable(getattr(client, "insert_rows", None)):
+            mark_insight_hours_dirty(client, service_id, [plan.hour], now=now)  # type: ignore[arg-type]
+            insight_dirty_marked = True
 
     def verify_source_snapshot(target_batches: Sequence[str]) -> None:
         if source_checksums_reader is not None:
@@ -517,6 +528,7 @@ def apply_hour(
         if insert_chunk:
             if before_mutation is not None:
                 before_mutation()
+            _mark_insight_dirty_once()
             verify_source_snapshot(insert_chunk)
             insert_items = [(bid, expected_checksums[bid]) for bid in insert_chunk]
             if len(insert_chunk) == 1:
@@ -572,6 +584,7 @@ def apply_hour(
 
         if before_mutation is not None:
             before_mutation()
+        _mark_insight_dirty_once()
         verify_source_snapshot(chunk)
         # Only the final chunk may advance built_at, and only if dirty_at stayed unchanged during repair.
         chunk_built_at = 0
@@ -643,6 +656,7 @@ class SealReport:
     rewritten: int
     skipped_clean: int
     plans: tuple[HourPlan, ...]
+    settled_compacted: int = 0
 
 
 def seal_recent_hours(
@@ -653,6 +667,7 @@ def seal_recent_hours(
     skip_recent_hours: int = 2,
     batch_size: int = 100,
     max_hours: int | None = 24,
+    max_settled_hours: int = 4,
     now: datetime | None = None,
     repair_generation_factory: Callable[[], int] | None = None,
 ) -> SealReport:
@@ -671,9 +686,11 @@ def seal_recent_hours(
     plans = plan_hours(client, service_id, hours)
     rewritten = 0
     skipped_clean = 0
+    clean_hours: list[datetime] = []
     for plan in plans:
         if not plan.to_delete and not plan.to_insert:
             skipped_clean += 1
+            clean_hours.append(plan.hour)
             continue
         if max_hours is not None and rewritten >= max_hours:
             break
@@ -694,7 +711,38 @@ def seal_recent_hours(
             now=now,
         )
         rewritten += 1
-    return SealReport(scanned=len(plans), rewritten=rewritten, skipped_clean=skipped_clean, plans=tuple(plans))
+    settled_compacted = 0
+    if max_settled_hours > 0 and clean_hours and callable(getattr(client, "insert_rows", None)):
+        settled_failures = 0
+        for hour in clean_hours:
+            if settled_compacted >= max_settled_hours or settled_failures >= max_settled_hours:
+                break
+            try:
+                res = compact_settled_hour(
+                    client,  # type: ignore[arg-type]
+                    service_id,
+                    hour,
+                    now=now,
+                    skip_recent_hours=skip_recent_hours,
+                )
+            except Exception as exc:
+                settled_failures += 1
+                logger.warning(
+                    "settled insight rollup compaction failed for %s at %s: %s",
+                    service_id,
+                    hour.isoformat(),
+                    exc,
+                )
+                continue
+            if res.status == "compacted":
+                settled_compacted += 1
+    return SealReport(
+        scanned=len(plans),
+        rewritten=rewritten,
+        skipped_clean=skipped_clean,
+        plans=tuple(plans),
+        settled_compacted=settled_compacted,
+    )
 
 
 def run(

@@ -1169,6 +1169,10 @@ class ClickHouseClient:
             from backend.high_scale.hourly_rollup import mark_batch_hours_dirty
 
             mark_batch_hours_dirty(self, table, batch_id)
+        elif table in {"request_facts", "request_facts_v2"}:
+            from backend.high_scale.insights.settled_rollup import mark_insight_batch_hours_dirty
+
+            mark_insight_batch_hours_dirty(self, table, batch_id)
         failure: ClickHouseError | None = None
         for target in (table, *_batch_derived_tables(table)):
             try:
