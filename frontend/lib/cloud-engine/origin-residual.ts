@@ -451,7 +451,7 @@ export function createOriginFilteredResidual(statusFilter: string): RollupResidu
               d.requests += 1;
               d.ostTotal += 1;
               if (ost >= 500 && ost < 600) d.ost5xx += 1;
-              if (latUs !== null) (d.hists.ttfb ??= new Histogram()).add(latUs);
+              if (originLat !== null) (d.hists.ttfb ??= new Histogram()).add(originLat);
             }
 
             if (originLat !== null) {

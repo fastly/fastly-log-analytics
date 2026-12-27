@@ -1220,24 +1220,24 @@ describe("filtered_origin and filtered_origin_series", () => {
     near(got.ip_health.rows[0].p50_ms, 100, 0.15);
     near(got.ip_health.rows[0].p95_ms, 300, 0.15);
 
-    // Residual also computes COALESCE(ottfb, ttfb * 1e6) for oip != "" && oip != "-" && ost IS NOT NULL.
+    // Residual uses originLat (ottfb, else ttfb * 1e6 for origin-facing rows) so no-origin HITs do not pollute ttfb_hist.
     const rawMixed = parquetWriteBuffer({
       columnData: [
-        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 10 }, () => t0) },
-        { name: "status", type: "INT64", data: Array.from({ length: 10 }, () => BigInt(200)) },
-        { name: "cache", type: "STRING", data: Array.from({ length: 10 }, (_, i) => (i < 5 ? "MISS" : "HIT")) },
-        { name: "oip", type: "STRING", data: Array.from({ length: 10 }, () => "203.0.113.10") },
-        { name: "ost", type: "INT64", data: Array.from({ length: 10 }, (_, i) => BigInt(i < 2 ? 502 : 200)) },
-        { name: "ottfb", type: "DOUBLE", data: Array.from({ length: 10 }, (_, i) => (i < 5 ? 100_000 : null)) },
-        { name: "ttfb", type: "DOUBLE", data: Array.from({ length: 10 }, (_, i) => (i < 5 ? 0.9 : 0.3)) },
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 12 }, () => t0) },
+        { name: "status", type: "INT64", data: Array.from({ length: 12 }, () => BigInt(200)) },
+        { name: "cache", type: "STRING", data: Array.from({ length: 12 }, (_, i) => (i < 5 ? "MISS" : i < 10 ? "PASS" : "HIT")) },
+        { name: "oip", type: "STRING", data: Array.from({ length: 12 }, () => "203.0.113.10") },
+        { name: "ost", type: "INT64", data: Array.from({ length: 12 }, (_, i) => BigInt(i < 2 ? 502 : 200)) },
+        { name: "ottfb", type: "DOUBLE", data: Array.from({ length: 12 }, (_, i) => (i < 5 ? 100_000 : null)) },
+        { name: "ttfb", type: "DOUBLE", data: Array.from({ length: 12 }, (_, i) => (i < 5 ? 0.9 : 0.3)) },
       ],
     });
     const acc = createOriginFilteredResidual("200").accumulate(Date.parse(win.start), Date.parse(win.end));
     await acc.add(rawMixed);
     const resRollup = markCacheClassified(acc.finish());
     const oipAgg = resRollup.filteredOrigin?.get("status:oip")?.get(JSON.stringify(["200", "203.0.113.10"]));
-    expect(oipAgg?.requests).toBe(10);
-    expect(oipAgg?.ostTotal).toBe(10);
+    expect(oipAgg?.requests).toBe(12);
+    expect(oipAgg?.ostTotal).toBe(12);
     expect(oipAgg?.ost5xx).toBe(2);
     expect(oipAgg?.hists.ttfb?.count()).toBe(10);
     near(oipAgg?.hists.ttfb?.quantile(0.5), 100_000, 0.15);
