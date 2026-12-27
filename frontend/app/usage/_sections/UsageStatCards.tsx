@@ -234,9 +234,17 @@ export function UsageStatCards({
         </span>
       )
     }
+    if (showKvOps && loadingOps) {
+      return (
+        <div className="w-full min-h-[46px] flex flex-col justify-center space-y-1.5">
+          <Skeleton className="h-5 w-full" />
+          <Skeleton className="h-5 w-full" />
+        </div>
+      )
+    }
     const kvText = kvMissing ? 'Unavailable' : formatAbbreviatedCount(kvTotal!)
     return (
-      <div className="w-full space-y-1.5">
+      <div className="w-full min-h-[46px] flex flex-col justify-center space-y-1.5">
         <div className="flex items-baseline justify-between gap-2">
           <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
             <span className={cn('h-2 w-2 rounded-full shrink-0', fosDotClass)} aria-hidden="true" />
@@ -599,7 +607,7 @@ export function UsageStatCards({
       className={cn(
         'grid grid-cols-2 lg:grid-cols-4 gap-4 transition-opacity duration-100 [content-visibility:auto]',
         useCloudHeight
-          ? 'min-h-[480px] [contain-intrinsic-size:480px]'
+          ? 'min-h-[710px] [contain-intrinsic-size:710px]'
           : 'min-h-[180px] [contain-intrinsic-size:180px]',
         isFetchingAny && !isLoadingInitial && 'opacity-40 pointer-events-none',
       )}
@@ -724,7 +732,7 @@ export function UsageStatCards({
           </div>
         }
         icon={Zap}
-        loading={loadingOps}
+        loading={showKvOps ? false : loadingOps}
         tooltip={
           showKvOps
             ? 'FOS writes/lists/deletes (local ledger) shown separately from Fastly KV Store Class A writes/lists/deletes (Platform Metrics); they are billed at different rates.'
@@ -803,7 +811,7 @@ export function UsageStatCards({
           </div>
         }
         icon={Database}
-        loading={loadingOps}
+        loading={showKvOps ? false : loadingOps}
         tooltip={
           showKvOps
             ? 'FOS reads/downloads (local ledger) shown separately from Fastly KV Store Class B reads/lookups (Platform Metrics); they are billed at different rates.'
@@ -820,7 +828,7 @@ export function UsageStatCards({
         helpContent={<EstimatedIncurredCostHelp />}
         value={hasAnyCost ? fmtUSD(roughTotal) : <span className="text-muted-foreground">—</span>}
         sub={
-          <div className={useCloudHeight ? 'min-h-[380px]' : 'min-h-[96px]'}>
+          <div className={useCloudHeight ? 'min-h-[580px]' : 'min-h-[96px]'}>
             {loadingCost ? (
               <div className="flex flex-col gap-1.5 mt-2">
                 <Skeleton className="h-3 w-full" />

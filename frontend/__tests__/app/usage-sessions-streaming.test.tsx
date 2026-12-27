@@ -537,8 +537,9 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
     mockGet.mockImplementation(() => pendingStorage)
 
     const { container } = renderWithQuery(<UsagePage />, { queryClient })
-    expect(container.querySelector('.min-h-\\[480px\\]')).not.toBeNull()
-    expect(container.querySelector('.min-h-\\[380px\\]')).not.toBeNull()
+    expect(container.querySelector('.min-h-\\[710px\\]')).not.toBeNull()
+    expect(container.querySelector('.min-h-\\[580px\\]')).not.toBeNull()
+    expect(container.querySelectorAll('.min-h-\\[46px\\]')).toHaveLength(2)
   })
 
   test('High-Scale missing traffic is labelled reference rather than measured service traffic', async () => {
