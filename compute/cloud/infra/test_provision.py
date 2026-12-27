@@ -111,6 +111,11 @@ def test_storage_backends_use_the_shared_front_peer_and_fixed_regional_hosts() -
         assert backends["rt_fastly"]["address"] == "rt.fastly.com"
         assert backends["fla_front"]["address"] == provision.public_host_for_domain(plan["domains"]["front"])
         assert backends["fos_eu_central_1"]["address"] == ("eu-central-1.object.fastlystorage.app")
+        for name, item in backends.items():
+            assert item["connect_timeout"] == "5000"
+            assert item["between_bytes_timeout"] == "60000"
+            expected_ttfb = "12000" if name.startswith("fos_") else "60000"
+            assert item["first_byte_timeout"] == expected_ttfb, f"{role}/{name}"
         assert all(
             item["address"] == item["override_host"] == item["ssl_cert_hostname"] == item["ssl_sni_hostname"]
             for item in backends.values()
@@ -202,11 +207,20 @@ def test_existing_install_storage_backends_are_added_without_replacing_others() 
     class BackendsAPI:
         def __init__(self) -> None:
             self.items = [{"name": "customer", "address": "customer.example"}]
+            self.puts: list[str] = []
 
         def request(self, method, path, payload=None, *, form=False):
-            assert path == "/service/app/version/3/backend"
             if method == "GET":
+                assert path == "/service/app/version/3/backend"
                 return list(self.items)
+            if method == "PUT":
+                self.puts.append(path)
+                for idx, item in enumerate(self.items):
+                    if path == f"/service/app/version/3/backend/{item['name']}":
+                        self.items[idx] = payload
+                        return payload
+                raise AssertionError(f"unexpected PUT {path}")
+            assert path == "/service/app/version/3/backend"
             assert method == "POST"
             self.items.append(payload)
             return payload
@@ -216,7 +230,19 @@ def test_existing_install_storage_backends_are_added_without_replacing_others() 
     assert api.items[0] == {"name": "customer", "address": "customer.example"}
     assert any(item["name"] == "rt_fastly" and item["address"] == "rt.fastly.com" for item in api.items)
     assert len(api.items) == 12
+    assert all(
+        item["first_byte_timeout"] == ("12000" if item["name"].startswith("fos_") else "60000")
+        for item in api.items[1:]
+    )
+    fos_item = next(item for item in api.items if item["name"] == "fos_us_east_1")
+    fos_item["first_byte_timeout"] = 60000
     provision.prepare_storage_backends(api, "/service/app/version/3", "front.example")
+    assert api.puts == ["/service/app/version/3/backend/fos_us_east_1"]
+    assert fos_item["first_byte_timeout"] == 60000
+    assert next(item for item in api.items if item["name"] == "fos_us_east_1")["first_byte_timeout"] == "12000"
+    api.puts.clear()
+    provision.prepare_storage_backends(api, "/service/app/version/3", "front.example")
+    assert api.puts == []
     assert len(api.items) == 12
     api.items[1]["address"] = "different.example"
     with pytest.raises(ValueError, match="backend"):
