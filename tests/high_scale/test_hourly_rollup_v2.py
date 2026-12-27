@@ -919,7 +919,7 @@ def test_aggregate_batch_adapter_skips_dirty_mark_for_open_hours(monkeypatch: py
 
 
 @pytest.mark.no_postgres
-def test_existing_publications_avoids_code_184_on_chdb() -> None:
+def test_existing_publications_avoids_code_184_and_reads_only_requested_pairs_on_chdb() -> None:
     import json as _json
     import re as _re
     import uuid as _uuid
@@ -945,7 +945,12 @@ def test_existing_publications_avoids_code_184_on_chdb() -> None:
                 "(batch_id, service_id, domain, generation, batch_digest, expected_rows, "
                 "visible_rows, quorum_acked, publication_state, manifest_version, updated_at) VALUES "
                 "('b1', 'svc-1', 'request', 'gen-1', 'dig-1', 42, 0, 0, 'pending', 1, '2026-12-25 18:00:00.000'), "
-                "('b1', 'svc-1', 'request', 'gen-1', 'dig-1', 42, 42, 1, 'visible', 2, '2026-12-25 18:00:01.000')"
+                "('b1', 'svc-1', 'request', 'gen-1', 'dig-1', 42, 42, 1, 'visible', 2, '2026-12-25 18:00:01.000'), "
+                "('b1', 'svc-1', 'rum', 'gen-1', 'dig-rum-b1', 7, 7, 1, 'visible', 9, '2026-12-25 18:00:02.000'), "
+                "('b2', 'svc-1', 'rum', 'gen-1', 'dig-rum-b2', 3, 0, 0, 'pending', 1, '2026-12-25 18:00:02.000'), "
+                "('b2', 'svc-1', 'request', 'gen-1', 'dig-b2', 5, 5, 1, 'visible', 1, '2026-12-25 18:00:02.000'), "
+                "('b1', 'svc-1', 'request', 'gen-2', 'dig-gen2', 1, 1, 1, 'visible', 5, '2026-12-25 18:00:02.000'), "
+                "('b1', 'svc-2', 'request', 'gen-1', 'dig-svc2', 1, 1, 1, 'visible', 5, '2026-12-25 18:00:02.000')"
             )
 
             class _ChdbClient:
@@ -965,6 +970,13 @@ def test_existing_publications_avoids_code_184_on_chdb() -> None:
             assert int(row["expected_rows"]) == 42
             assert int(row["visible_rows"]) == 42
             assert int(row["manifest_version"]) == 2
+
+            pairs = [("request", "b1"), ("rum", "b2"), ("rum", "b2"), ("request", "absent")]
+            found = adapter._existing_publications("svc-1", "gen-1", pairs)
+            assert {key: (r["batch_digest"], r["publication_state"]) for key, r in found.items()} == {
+                ("request", "b1"): ("dig-1", "visible"),
+                ("rum", "b2"): ("dig-rum-b2", "pending"),
+            }
         finally:
             db.query("USE default")
             db.query(f"DROP DATABASE IF EXISTS {db_name}")

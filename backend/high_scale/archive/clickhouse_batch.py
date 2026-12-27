@@ -2036,13 +2036,14 @@ class BaseClickHouseBatchAdapter:
     ) -> dict[tuple[str, str], dict[str, Any]]:
         if not keys:
             return {}
-        unique_ids = sorted({uid for _, uid in keys})
+        unique_keys = sorted(set(keys))
+        domain_params = {domain: f"dom_{idx}" for idx, domain in enumerate(sorted({dom for dom, _ in unique_keys}))}
+        id_params = {uid: f"bid_{idx}" for idx, uid in enumerate(sorted({uid for _, uid in unique_keys}))}
         params: dict[str, Any] = {"service_id": service_id, "generation": generation}
-        placeholders: list[str] = []
-        for idx, uid in enumerate(unique_ids):
-            pname = f"bid_{idx}"
-            params[pname] = uid
-            placeholders.append(f"{{{pname}:String}}")
+        params.update({pname: value for value, pname in (*domain_params.items(), *id_params.items())})
+        placeholders = [f"{{{pname}:String}}" for pname in id_params.values()]
+        # Domain precedes batch_id in the sorting key, so matching pairs prunes granules that batch ids alone cannot.
+        pairs = [f"({{{domain_params[dom]}:String}}, {{{id_params[uid]}:String}})" for dom, uid in unique_keys]
         rows = (
             self._client.execute(
                 "SELECT batch_id, service_id, domain, generation, "
@@ -2054,6 +2055,7 @@ class BaseClickHouseBatchAdapter:
                 "FROM high_scale_batch_publications "
                 f"PREWHERE service_id={{service_id:String}} AND generation={{generation:String}} "
                 f"AND batch_id IN ({', '.join(placeholders)}) "
+                f"WHERE (domain, batch_id) IN ({', '.join(pairs)}) "
                 "GROUP BY service_id, domain, generation, batch_id",
                 params,
             )
