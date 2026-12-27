@@ -6,6 +6,7 @@ import { joinSharedWork, type SharedWork } from "../shared-work";
 import { FIELD_DUCKDB_TYPES } from "./duckdb";
 import type { FileSource } from "./engine";
 import { assertStrongFileRevision } from "./file-errors";
+import { currentStoreMetaEpoch } from "./file-store";
 import type { DashboardFilter } from "./filters";
 import type { ManifestFile } from "./manifest";
 import {
@@ -70,7 +71,20 @@ let footerLruBytes = 0;
 const footersByFile = new Map<string, Set<CachedFooter>>();
 const inflightFooters = new Map<string, InFlightFooter>();
 let footerCacheEpoch = 0;
+let footerStoreMetaEpoch = currentStoreMetaEpoch();
 const residualLedgers = new Map<string, ResidualLedger>();
+
+function syncFooterCacheEpoch(): void {
+  const current = currentStoreMetaEpoch();
+  if (current !== footerStoreMetaEpoch) {
+    footerCacheEpoch += 1;
+    inflightFooters.clear();
+    footerLru.clear();
+    footersByFile.clear();
+    footerLruBytes = 0;
+    footerStoreMetaEpoch = current;
+  }
+}
 
 function cloneFooter(footer: ParquetFooter): ParquetFooter {
   return footer.tail
@@ -113,9 +127,11 @@ export function resetSharedFooterCache(): void {
   footerLru.clear();
   footersByFile.clear();
   footerLruBytes = 0;
+  footerStoreMetaEpoch = currentStoreMetaEpoch();
 }
 
 function getCachedFooter(fileKey: string, footerIdentity: string): ParquetFooter | null {
+  syncFooterCacheEpoch();
   const id = sharedFooterCacheKey(fileKey, footerIdentity);
   const entry = footerLru.get(id);
   if (!entry) return null;
@@ -125,6 +141,7 @@ function getCachedFooter(fileKey: string, footerIdentity: string): ParquetFooter
 }
 
 function rememberFooterTail(fileKey: string, footerIdentity: string, footer: ParquetFooter): void {
+  syncFooterCacheEpoch();
   const bytes = footer.tail?.bytes.byteLength ?? 0;
   if (!footer.tail || bytes <= 0 || bytes > MAX_MEMORY_FOOTER_ENTRY_BYTES) return;
   const id = sharedFooterCacheKey(fileKey, footerIdentity);
@@ -172,6 +189,7 @@ export async function readSharedParquetFooter(params: {
   signal?: AbortSignal;
   canPersist?: () => boolean;
   cacheInMemory?: boolean;
+  probeBytes?: number;
 }): Promise<{ footer: ParquetFooter; fromCache: boolean }> {
   const {
     fileKey,
@@ -183,8 +201,10 @@ export async function readSharedParquetFooter(params: {
     signal,
     canPersist = () => !signal?.aborted,
     cacheInMemory = true,
+    probeBytes,
   } = params;
   signal?.throwIfAborted();
+  syncFooterCacheEpoch();
   if (cacheInMemory) {
     const cachedMem = getCachedFooter(fileKey, footerKey);
     if (cachedMem) {
@@ -196,6 +216,7 @@ export async function readSharedParquetFooter(params: {
   if (!shared || shared.settled || shared.controller.signal.aborted) {
     const controller = new AbortController();
     const startEpoch = footerCacheEpoch;
+    const startStoreEpoch = currentStoreMetaEpoch();
     const activeCanPersist = new Set<() => boolean>();
     const created: InFlightFooter = {
       controller,
@@ -207,6 +228,7 @@ export async function readSharedParquetFooter(params: {
     const canPersistShared = () =>
       !controller.signal.aborted &&
       startEpoch === footerCacheEpoch &&
+      startStoreEpoch === currentStoreMetaEpoch() &&
       [...activeCanPersist].some((fn) => fn());
     created.promise = (async () => {
       controller.signal.throwIfAborted();
@@ -222,6 +244,7 @@ export async function readSharedParquetFooter(params: {
         tail && start >= tail.start && end <= tail.start + tail.bytes.byteLength
           ? Promise.resolve(tail.bytes.slice(start - tail.start, end - tail.start))
           : fetchRange(start, end, controller.signal),
+        probeBytes,
       );
       controller.signal.throwIfAborted();
       const tailFitsFile =

@@ -62,7 +62,9 @@ pub fn dataset_root(service: &Service, dataset: &str) -> Option<String> {
         "rum" => Some(format!("{scope}processed/rum/")),
         _ => {
             let name = dataset.strip_prefix("ops:")?;
-            let name = if name == telemetry::billing_rollup::DATASET {
+            let name = if name == telemetry::billing_rollup::DATASET
+                || name == telemetry::fos_billing_rollup::DATASET
+            {
                 name
             } else {
                 LogKind::parse(name)?.as_str()
@@ -588,12 +590,17 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
             }
         }
     }
+    let is_fos_billing =
+        dataset.strip_prefix("ops:") == Some(telemetry::fos_billing_rollup::DATASET);
     // A window can start in the hour before `from` and still overlap it. One LIST walks the
     // kind's folder across day boundaries from the first day, so a sparse month costs one
-    // call rather than one per day.
-    let start_after = format!("{prefix}{}", day_dir(day_start(from - 3600)))
-        .trim_end_matches('/')
-        .to_owned();
+    // call rather than one per day. Calendar-month `ops:fos_billing` parts live under the
+    // newest day they cover, so skip `start_after` and `past` early-stop for them.
+    let start_after = (!is_fos_billing).then(|| {
+        format!("{prefix}{}", day_dir(day_start(from - 3600)))
+            .trim_end_matches('/')
+            .to_owned()
+    });
     let last_folder = format!("{prefix}{}", super::hour_dir(to - 1));
     let calls = runtime
         .admin_remaining_calls()
@@ -611,7 +618,7 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
         let page = store
             .list(
                 &prefix,
-                Some(&start_after),
+                start_after.as_deref(),
                 token.as_deref(),
                 FILES_PAGE - files.len(),
                 None,
@@ -621,10 +628,11 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
         let relist = days_to_relist(&page.objects, resumed);
         used += relist.len() as u32;
         let visible = visible_keys(&store, &page.objects, &relist, None)?;
-        let past = page
-            .objects
-            .iter()
-            .any(|o| o.key > last_folder && !o.key.starts_with(&last_folder));
+        let past = !is_fos_billing
+            && page
+                .objects
+                .iter()
+                .any(|o| o.key > last_folder && !o.key.starts_with(&last_folder));
         for object in page.objects {
             if !visible.contains(&object.key) {
                 continue;
@@ -3809,5 +3817,88 @@ mod tests {
             "closed day 0 cache must survive purging day 1"
         );
         assert!(!rt.cache.borrow().contains_key(&key_d1));
+    }
+
+    #[test]
+    fn fos_billing_dataset_root_and_mid_month_listing_skip_start_after_and_past() {
+        let svc = test_service();
+        assert_eq!(
+            dataset_root(&svc, "ops:fos_billing").as_deref(),
+            Some("logs/processed/ops/fos_billing/")
+        );
+
+        let d_start = time::Date::from_calendar_date(2026, time::Month::October, 1)
+            .unwrap()
+            .with_hms(0, 0, 0)
+            .unwrap()
+            .assume_utc()
+            .unix_timestamp();
+        let d_end = time::Date::from_calendar_date(2026, time::Month::October, 31)
+            .unwrap()
+            .with_hms(0, 0, 0)
+            .unwrap()
+            .assume_utc()
+            .unix_timestamp();
+        let sep_start = time::Date::from_calendar_date(2026, time::Month::September, 1)
+            .unwrap()
+            .with_hms(0, 0, 0)
+            .unwrap()
+            .assume_utc()
+            .unix_timestamp();
+        let sep_end = time::Date::from_calendar_date(2026, time::Month::September, 30)
+            .unwrap()
+            .with_hms(0, 0, 0)
+            .unwrap()
+            .assume_utc()
+            .unix_timestamp();
+        let nov_start = time::Date::from_calendar_date(2026, time::Month::November, 1)
+            .unwrap()
+            .with_hms(0, 0, 0)
+            .unwrap()
+            .assume_utc()
+            .unix_timestamp();
+        let nov_end = time::Date::from_calendar_date(2026, time::Month::November, 30)
+            .unwrap()
+            .with_hms(0, 0, 0)
+            .unwrap()
+            .assume_utc()
+            .unix_timestamp();
+
+        let oct_key = format!(
+            "logs/processed/ops/fos_billing/year=2026/month=10/day=31/hour=23/window={}-{}-billing0123456789abcdef-n10.parquet",
+            d_start / 60,
+            (d_end + 86_400) / 60 - 1
+        );
+        let sep_key = format!(
+            "logs/processed/ops/fos_billing/year=2026/month=09/day=30/hour=23/window={}-{}-billing0123456789abcdef-n5.parquet",
+            sep_start / 60,
+            (sep_end + 86_400) / 60 - 1
+        );
+        let nov_key = format!(
+            "logs/processed/ops/fos_billing/year=2026/month=11/day=30/hour=23/window={}-{}-billing0123456789abcdef-n7.parquet",
+            nov_start / 60,
+            (nov_end + 86_400) / 60 - 1
+        );
+        let rt = MockRt::new((nov_end + 86_400) as u64);
+        rt.keys.borrow_mut().insert(sep_key);
+        rt.keys.borrow_mut().insert(oct_key.clone());
+        rt.keys.borrow_mut().insert(nov_key);
+
+        let mid_from = d_start + 10 * 86_400;
+        let mid_to = d_start + 15 * 86_400;
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("dataset", "ops:fos_billing")
+            .append_pair("from", &rfc3339(mid_from))
+            .append_pair("to", &rfc3339(mid_to))
+            .finish();
+        let res = files(&rt, &svc, &query, Instant::now()).expect("ops:fos_billing files");
+        assert_eq!(res["complete"], true);
+        let got: Vec<&str> = res["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, vec![oct_key.as_str()]);
     }
 }

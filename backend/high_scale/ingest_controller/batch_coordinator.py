@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
+    from backend.high_scale._native import FinalizedRequestObject, PreparedRequestBatch
     from backend.high_scale.cmcd import project_cmcd
     from backend.high_scale.query_service import DecodeResult
     from backend.high_scale.request_projections import RequestProjections, build_request_projections
@@ -120,6 +121,14 @@ def _publish_max_workers(batch_count: int) -> int:
     else:
         limit = HIGH_SCALE_DEFAULT_PUBLISH_MAX_WORKERS
     return min(limit, batch_count)
+
+
+@dataclass(frozen=True)
+class _FinalizedNativeRequest:
+    finalized: FinalizedRequestObject
+    used_derived_rb: bool
+    derived_domains: tuple[str, ...]
+    emit_assets: bool
 
 
 class _StaleSourceClaimError(RuntimeError):
@@ -1180,156 +1189,31 @@ class HighScaleIngestController:
             )
             batch_id = build_batch_id_from_manifest_id(publication_id)
             batch_uuid = publication_batch_uuid(service_id, domain, str(owner_epoch), batch_id)
-            serving_adapter = getattr(self._serving, "_client", None)
-            can_coalesce_serving = isinstance(serving_adapter, BaseClickHouseBatchAdapter)
-            agg_adapter = getattr(self._aggregates, "_client", None) if self._aggregates is not None else None
-            can_use_derived_rb = (
-                native_abi_version() >= 8
-                and isinstance(serving_adapter, BaseClickHouseBatchAdapter)
-                and callable(getattr(serving_adapter._client, "insert_rowbinary", None))
-                and (
-                    self._aggregates is None
-                    or (
-                        isinstance(self._aggregates, ClickHousePublication)
-                        and isinstance(agg_adapter, AggregateBatchAdapter)
-                        and callable(getattr(agg_adapter._client, "insert_rowbinary", None))
-                    )
-                )
-            )
-            used_derived_rb = False
-            derived_domains: tuple[str, ...] = ()
+            can_coalesce_serving, can_use_derived_rb, serving_adapter, agg_adapter = self._derived_rb_capabilities()
 
             if total_accepted == 0:
                 ngwaf_bots: dict[str, tuple[Any, Any, Any]] = {}
-                emit_assets = False
-                emit_value = False
-                emit_cmcd_rollup = False
-                emit_session_rollup = False
-                finalized = None
+                finalized_res: _FinalizedNativeRequest | None = None
             else:
-                emit_assets = assets_rollup_write_enabled()
-                emit_value = value_rollup_write_enabled()
-                emit_cmcd_rollup = cmcd_rollup_write_enabled()
-                want_session_rollup = session_rollup_write_enabled()
-                emit_session_rollup = want_session_rollup and can_use_derived_rb and native_abi_version() >= 9
-                if want_session_rollup and not emit_session_rollup:
-                    logger.warning(
-                        "high-scale session rollup writes require ABI v9 derived RowBinary; skipping rollup emit",
-                        extra={
-                            "service_id": service_id,
-                            "domain": domain,
-                            "emit_session_rollup": True,
-                            "native_abi_version": native_abi_version(),
-                        },
-                    )
                 surviving_waf_ids = list(
                     dict.fromkeys(wid for idx in healthy_indices for wid in prepared.sources[idx].waf_req_ids)
                 )
                 ngwaf_bots = _lookup_high_scale_ngwaf_bots_by_ids(surviving_waf_ids)
-                derived_domains = (
-                    "request_aggregate",
-                    "origin_summary",
-                    "origin_dimensions",
-                    "performance_dimensions",
-                    "performance_summary",
-                    "performance_scatter",
-                    "security_dimensions",
-                    "network_dimensions",
-                    *(("assets_dims", "assets_hotspots") if emit_assets else ()),
-                    *(("value_summary",) if emit_value else ()),
-                    *(("cmcd_summary", "cmcd_dims", "cmcd_session_minute") if emit_cmcd_rollup else ()),
-                    *(("session_gap_buckets",) if emit_session_rollup else ()),
-                    "cmcd",
+                finalized_res = self._finalize_native_request_batch(
+                    service_id=service_id,
+                    domain=domain,
+                    publication_id=publication_id,
+                    batch_uuid=batch_uuid,
+                    owner_epoch=owner_epoch,
+                    prepared=prepared,
+                    source_indices=healthy_indices,
+                    expected_rows=total_accepted,
+                    ngwaf_bots=ngwaf_bots,
+                    max_chunk_bytes=max_chunk_bytes,
+                    emit_v2=emit_v2,
+                    can_use_derived_rb=can_use_derived_rb,
                 )
-                finalized = None
-                derived_batch_uuids: dict[str, str] | None = None
-                if can_use_derived_rb:
-                    derived_batch_uuids = {
-                        dom: publication_batch_uuid(
-                            service_id,
-                            dom,
-                            str(owner_epoch),
-                            build_batch_id_from_manifest_id(f"{publication_id}:{dom}"),
-                        )
-                        for dom in derived_domains
-                    }
-                    finalized = finalize_request_batch(
-                        prepared,
-                        healthy_indices,
-                        batch_uuid,
-                        ngwaf_bots=ngwaf_bots,
-                        max_chunk_bytes=max_chunk_bytes,
-                        emit_v2=emit_v2,
-                        emit_projections=True,
-                        emit_assets_rollup=emit_assets,
-                        derived_batch_uuids=derived_batch_uuids,
-                        omit_projections_json=True,
-                        emit_value_rollup=emit_value,
-                        emit_cmcd_rollup=emit_cmcd_rollup,
-                        emit_session_rollup=emit_session_rollup,
-                    )
-                    used_derived_rb = finalized is not None
-                elif emit_value or emit_cmcd_rollup:
-                    logger.warning(
-                        "high-scale value/cmcd rollup writes require ABI v8 derived RowBinary; skipping rollup emit",
-                        extra={
-                            "service_id": service_id,
-                            "domain": domain,
-                            "emit_value_rollup": emit_value,
-                            "emit_cmcd_rollup": emit_cmcd_rollup,
-                            "native_abi_version": native_abi_version(),
-                        },
-                    )
-                if finalized is None:
-                    # Value/CMCD/session rollups have no JSON projection path and require derived_batch_uuids.
-                    if derived_batch_uuids is not None and (emit_value or emit_cmcd_rollup or emit_session_rollup):
-                        finalized = finalize_request_batch(
-                            prepared,
-                            healthy_indices,
-                            batch_uuid,
-                            ngwaf_bots=ngwaf_bots,
-                            max_chunk_bytes=max_chunk_bytes,
-                            emit_v2=emit_v2,
-                            emit_projections=True,
-                            emit_assets_rollup=emit_assets,
-                            derived_batch_uuids=derived_batch_uuids,
-                            omit_projections_json=False,
-                            emit_value_rollup=emit_value,
-                            emit_cmcd_rollup=emit_cmcd_rollup,
-                            emit_session_rollup=emit_session_rollup,
-                        )
-                        used_derived_rb = finalized is not None
-                    else:
-                        finalized = finalize_request_batch(
-                            prepared,
-                            healthy_indices,
-                            batch_uuid,
-                            ngwaf_bots=ngwaf_bots,
-                            max_chunk_bytes=max_chunk_bytes,
-                            emit_v2=emit_v2,
-                            emit_projections=True,
-                            emit_assets_rollup=emit_assets,
-                        )
-                if (
-                    finalized is None
-                    or finalized.min_ts is None
-                    or finalized.max_ts is None
-                    or (not used_derived_rb and finalized.projections is None)
-                    or finalized.row_count != total_accepted
-                    or (emit_v2 and sum(n for _, n in finalized.rb_zstd_chunks_v2) != total_accepted)
-                ):
-                    if emit_value or emit_cmcd_rollup or emit_session_rollup:
-                        logger.warning(
-                            "high-scale native finalize failed with value/cmcd/session rollup writes enabled; "
-                            "falling back to Python without those rollups",
-                            extra={
-                                "service_id": service_id,
-                                "domain": domain,
-                                "emit_value_rollup": emit_value,
-                                "emit_cmcd_rollup": emit_cmcd_rollup,
-                                "emit_session_rollup": emit_session_rollup,
-                            },
-                        )
+                if finalized_res is None:
                     return None
 
         current_owner = (
@@ -1338,7 +1222,7 @@ class HighScaleIngestController:
         if current_owner.current_owner != "high_scale" or current_owner.owner_epoch != owner_epoch:
             raise RuntimeError(f"high-scale owner epoch changed during ingest for {service_id}")
 
-        if finalized is None:
+        if finalized_res is None:
             try:
                 if claim_fence is not None:
                     claim_fence()
@@ -1366,217 +1250,28 @@ class HighScaleIngestController:
                 derived_publication_complete=True,
             )
 
-        if finalized.min_ts is None or finalized.max_ts is None:
-            raise RuntimeError("finalized native request batch is missing timestamp bounds")
-        pre_encoded = PreEncodedRequestFacts(
-            rb_zstd_chunks=finalized.rb_zstd_chunks,
-            digest=finalized.digest,
-            row_count=finalized.row_count,
-            min_ts=finalized.min_ts,
-            max_ts=finalized.max_ts,
-            rb_zstd_chunks_v2=finalized.rb_zstd_chunks_v2,
-        )
-        cmcd_events = finalized.cmcd_events
         try:
-            if claim_fence is not None:
-                claim_fence()
-            agg_batches: list[HighScaleBatch] = []
-            agg_pre_encoded: dict[str, PreEncodedDerivedTable] = {}
-            agg_ok, agg_err = True, None
-            cmcd_ok, cmcd_err = True, None
-            cmcd_batch: HighScaleBatch | None = None
-            cmcd_pre_encoded: PreEncodedDerivedTable | None = None
-            cmcd_batch_id = build_batch_id_from_manifest_id(f"{publication_id}:cmcd")
-            if can_coalesce_serving:
-                if used_derived_rb:
-                    derived_rb = finalized.derived_rb
-                    if self._aggregates is not None:
-                        epoch_str = str(owner_epoch)
-                        for dom in derived_domains:
-                            if dom == "cmcd":
-                                continue
-                            pre_dom = derived_rb.get(dom)
-                            if pre_dom is None or pre_dom.row_count <= 0:
-                                continue
-                            dom_batch_id = build_batch_id_from_manifest_id(f"{publication_id}:{dom}")
-                            agg_batches.append(
-                                HighScaleBatch(dom_batch_id, service_id, dom, epoch_str, (), source_keys=object_keys)
-                            )
-                            agg_pre_encoded[dom_batch_id] = pre_dom
-                    pre_cmcd = derived_rb.get("cmcd")
-                    if pre_cmcd is not None and pre_cmcd.row_count > 0:
-                        cmcd_batch = HighScaleBatch(
-                            cmcd_batch_id, service_id, "cmcd", str(owner_epoch), (), source_keys=object_keys
-                        )
-                        cmcd_pre_encoded = pre_cmcd
-                else:
-                    if self._aggregates is not None:
-                        try:
-                            agg_batches = self._build_aggregate_batches(
-                                service_id,
-                                domain,
-                                publication_id,
-                                owner_epoch,
-                                (),
-                                source_keys=object_keys,
-                                projections=finalized.projections,
-                                row_count=finalized.row_count,
-                                emit_assets_rollup=emit_assets,
-                            )
-                        except Exception as exc:
-                            logger.exception(
-                                "high-scale batch aggregate publish failed",
-                                extra={"service_id": service_id, "domain": domain, "manifest_id": publication_id},
-                            )
-                            agg_ok, agg_err = False, str(exc)
-                    try:
-                        cmcd_batch = self._build_cmcd_batch(
-                            service_id,
-                            cmcd_batch_id,
-                            owner_epoch,
-                            cmcd_events,
-                            source_keys=object_keys,
-                        )
-                    except Exception as exc:
-                        logger.exception(
-                            "high-scale cmcd projection publish failed",
-                            extra={"service_id": service_id, "batch_id": cmcd_batch_id},
-                        )
-                        cmcd_ok, cmcd_err = False, str(exc)
-                can_coalesce_agg = (
-                    bool(agg_batches)
-                    and isinstance(agg_adapter, BaseClickHouseBatchAdapter)
-                    and getattr(agg_adapter, "_client", None) is getattr(serving_adapter, "_client", None)
-                )
-                coalesced_batches: list[HighScaleBatch] = [
-                    HighScaleBatch(
-                        batch_id,
-                        service_id,
-                        domain,
-                        str(owner_epoch),
-                        (),
-                        source_keys=object_keys,
-                    )
-                ]
-                pre_encoded_by_id: dict[str, PreEncodedRequestFacts | PreEncodedDerivedTable] = {batch_id: pre_encoded}
-                publications_by_id: dict[str, ClickHousePublication] | None = None
-                if can_coalesce_agg and self._aggregates is not None:
-                    coalesced_batches.extend(agg_batches)
-                    publications_by_id = {b.batch_id: self._aggregates for b in agg_batches}
-                    pre_encoded_by_id.update(agg_pre_encoded)
-                if cmcd_batch is not None:
-                    coalesced_batches.append(cmcd_batch)
-                    if cmcd_pre_encoded is not None:
-                        pre_encoded_by_id[cmcd_batch.batch_id] = cmcd_pre_encoded
-                if len(coalesced_batches) == 1:
-                    publication = self._serving.publish(
-                        replace(coalesced_batches[0], before_visible=claim_fence),
-                        pre_encoded=pre_encoded,
-                    )
-                else:
-                    results_by_id: dict[str, PublicationResult] = {}
-                    errors_by_id: dict[str, BaseException] = {}
-                    can_parallel_publish = "InMemory" not in type(getattr(self._serving, "_manifests", None)).__name__
-                    max_workers = _publish_max_workers(len(coalesced_batches)) if can_parallel_publish else 1
-                    try:
-                        self._serving.publish_many(
-                            coalesced_batches,
-                            max_workers=max_workers,
-                            pre_encoded_by_batch_id=pre_encoded_by_id,
-                            publications_by_batch_id=publications_by_id,
-                            before_visible=claim_fence,
-                            required_batch_ids=frozenset({batch_id}),
-                            results_by_batch_id=results_by_id,
-                            errors_by_batch_id=errors_by_id,
-                        )
-                    except _StaleSourceClaimError:
-                        raise
-                    except Exception as exc:
-                        if batch_id not in results_by_id:
-                            raise
-                        agg_ids = {b.batch_id for b in agg_batches}
-                        for err_bid, err_exc in errors_by_id.items():
-                            if err_bid in agg_ids:
-                                logger.error(
-                                    "high-scale batch aggregate publish failed",
-                                    exc_info=err_exc,
-                                    extra={
-                                        "service_id": service_id,
-                                        "domain": domain,
-                                        "manifest_id": publication_id,
-                                    },
-                                )
-                                if agg_ok:
-                                    agg_ok, agg_err = False, str(err_exc)
-                            elif err_bid == cmcd_batch_id:
-                                logger.error(
-                                    "high-scale cmcd projection publish failed",
-                                    exc_info=err_exc,
-                                    extra={"service_id": service_id, "batch_id": cmcd_batch_id},
-                                )
-                                if cmcd_ok:
-                                    cmcd_ok, cmcd_err = False, str(err_exc)
-                        if agg_ok and cmcd_ok:
-                            agg_ok, agg_err = False, str(exc)
-                    publication = results_by_id[batch_id]
-                if agg_batches and not can_coalesce_agg:
-                    agg_ok, agg_err = self._publish_aggregates_batch(
-                        service_id,
-                        domain,
-                        publication_id,
-                        owner_epoch,
-                        (),
-                        source_keys=object_keys,
-                        projections=finalized.projections,
-                        row_count=finalized.row_count,
-                        emit_assets_rollup=emit_assets,
-                        pre_encoded_batches=(agg_batches, agg_pre_encoded) if used_derived_rb else None,
-                    )
-            else:
-                publication = self._serving.publish(
-                    HighScaleBatch(
-                        batch_id,
-                        service_id,
-                        domain,
-                        str(owner_epoch),
-                        (),
-                        source_keys=object_keys,
-                        before_visible=claim_fence,
-                    ),
-                    pre_encoded=pre_encoded,
-                )
-                agg_ok, agg_err = self._publish_aggregates_batch(
-                    service_id,
-                    domain,
-                    publication_id,
-                    owner_epoch,
-                    (),
-                    source_keys=object_keys,
-                    projections=finalized.projections,
-                    row_count=finalized.row_count,
-                    emit_assets_rollup=emit_assets,
-                )
-                cmcd_ok, cmcd_err = self._publish_cmcd_projection(
-                    service_id,
-                    cmcd_batch_id,
-                    owner_epoch,
-                    cmcd_events,
-                    source_keys=object_keys,
-                    before_visible=claim_fence,
-                )
-            derived_ok = agg_ok and cmcd_ok
-            derived_err = agg_err or cmcd_err or "derived publication failed"
+            publication, derived_ok, derived_err = self._publish_finalized_native_request(
+                service_id=service_id,
+                domain=domain,
+                publication_id=publication_id,
+                batch_id=batch_id,
+                owner_epoch=owner_epoch,
+                object_keys=object_keys,
+                result=finalized_res,
+                can_coalesce_serving=can_coalesce_serving,
+                serving_adapter=serving_adapter,
+                agg_adapter=agg_adapter,
+                claim_fence=claim_fence,
+            )
         except _StaleSourceClaimError:
-            cmcd_events.clear()
             released.update(object_keys)
             raise
         except Exception as exc:
-            cmcd_events.clear()
             self._fail_deferred_sources(
                 service_id, object_keys, owner_epoch, str(exc), tokens_by_key, released=released
             )
             raise
-        cmcd_events.clear()
         if not derived_ok:
             manifest = self._pin_deferred_sources_on_publication(
                 service_id=service_id,
@@ -1827,6 +1522,477 @@ class HighScaleIngestController:
             max_bytes=max_bytes,
         )
 
+    def _derived_rb_capabilities(self) -> tuple[bool, bool, Any, Any]:
+        serving_adapter = getattr(self._serving, "_client", None)
+        can_coalesce_serving = isinstance(serving_adapter, BaseClickHouseBatchAdapter)
+        agg_adapter = getattr(self._aggregates, "_client", None) if self._aggregates is not None else None
+        can_use_derived_rb = (
+            native_abi_version() >= 8
+            and isinstance(serving_adapter, BaseClickHouseBatchAdapter)
+            and callable(getattr(serving_adapter._client, "insert_rowbinary", None))
+            and (
+                self._aggregates is None
+                or (
+                    isinstance(self._aggregates, ClickHousePublication)
+                    and isinstance(agg_adapter, AggregateBatchAdapter)
+                    and callable(getattr(agg_adapter._client, "insert_rowbinary", None))
+                )
+            )
+        )
+        return can_coalesce_serving, can_use_derived_rb, serving_adapter, agg_adapter
+
+    def _can_use_derived_rb(self) -> bool:
+        return self._derived_rb_capabilities()[1]
+
+    def _finalize_native_request_batch(
+        self,
+        *,
+        service_id: str,
+        domain: str,
+        publication_id: str,
+        batch_uuid: str,
+        owner_epoch: int,
+        prepared: PreparedRequestBatch,
+        source_indices: Sequence[int],
+        expected_rows: int,
+        ngwaf_bots: Mapping[str, tuple[Any, Any, Any]],
+        max_chunk_bytes: int,
+        emit_v2: bool,
+        can_use_derived_rb: bool,
+        require_derived_rb: bool = False,
+    ) -> _FinalizedNativeRequest | None:
+        emit_assets = assets_rollup_write_enabled()
+        emit_value = value_rollup_write_enabled()
+        emit_cmcd_rollup = cmcd_rollup_write_enabled()
+        want_session_rollup = session_rollup_write_enabled()
+        emit_session_rollup = want_session_rollup and can_use_derived_rb and native_abi_version() >= 9
+        if want_session_rollup and not emit_session_rollup:
+            logger.warning(
+                "high-scale session rollup writes require ABI v9 derived RowBinary; skipping rollup emit",
+                extra={
+                    "service_id": service_id,
+                    "domain": domain,
+                    "emit_session_rollup": True,
+                    "native_abi_version": native_abi_version(),
+                },
+            )
+        derived_domains = (
+            "request_aggregate",
+            "origin_summary",
+            "origin_dimensions",
+            "performance_dimensions",
+            "performance_summary",
+            "performance_scatter",
+            "security_dimensions",
+            "network_dimensions",
+            *(("assets_dims", "assets_hotspots") if emit_assets else ()),
+            *(("value_summary",) if emit_value else ()),
+            *(("cmcd_summary", "cmcd_dims", "cmcd_session_minute") if emit_cmcd_rollup else ()),
+            *(("session_gap_buckets",) if emit_session_rollup else ()),
+            "cmcd",
+        )
+        finalized: FinalizedRequestObject | None = None
+        used_derived_rb = False
+        derived_batch_uuids: dict[str, str] | None = None
+        if can_use_derived_rb:
+            derived_batch_uuids = {
+                dom: publication_batch_uuid(
+                    service_id,
+                    dom,
+                    str(owner_epoch),
+                    build_batch_id_from_manifest_id(f"{publication_id}:{dom}"),
+                )
+                for dom in derived_domains
+            }
+            finalized = finalize_request_batch(
+                prepared,
+                source_indices,
+                batch_uuid,
+                ngwaf_bots=ngwaf_bots,
+                max_chunk_bytes=max_chunk_bytes,
+                emit_v2=emit_v2,
+                emit_projections=True,
+                emit_assets_rollup=emit_assets,
+                derived_batch_uuids=derived_batch_uuids,
+                omit_projections_json=True,
+                emit_value_rollup=emit_value,
+                emit_cmcd_rollup=emit_cmcd_rollup,
+                emit_session_rollup=emit_session_rollup,
+            )
+            used_derived_rb = finalized is not None
+        elif emit_value or emit_cmcd_rollup:
+            logger.warning(
+                "high-scale value/cmcd rollup writes require ABI v8 derived RowBinary; skipping rollup emit",
+                extra={
+                    "service_id": service_id,
+                    "domain": domain,
+                    "emit_value_rollup": emit_value,
+                    "emit_cmcd_rollup": emit_cmcd_rollup,
+                    "native_abi_version": native_abi_version(),
+                },
+            )
+        if finalized is None:
+            # Value/CMCD/session rollups have no JSON projection path and require derived_batch_uuids.
+            if derived_batch_uuids is not None and (
+                emit_value or emit_cmcd_rollup or emit_session_rollup or require_derived_rb
+            ):
+                finalized = finalize_request_batch(
+                    prepared,
+                    source_indices,
+                    batch_uuid,
+                    ngwaf_bots=ngwaf_bots,
+                    max_chunk_bytes=max_chunk_bytes,
+                    emit_v2=emit_v2,
+                    emit_projections=True,
+                    emit_assets_rollup=emit_assets,
+                    derived_batch_uuids=derived_batch_uuids,
+                    omit_projections_json=False,
+                    emit_value_rollup=emit_value,
+                    emit_cmcd_rollup=emit_cmcd_rollup,
+                    emit_session_rollup=emit_session_rollup,
+                )
+                used_derived_rb = finalized is not None
+            elif not require_derived_rb:
+                finalized = finalize_request_batch(
+                    prepared,
+                    source_indices,
+                    batch_uuid,
+                    ngwaf_bots=ngwaf_bots,
+                    max_chunk_bytes=max_chunk_bytes,
+                    emit_v2=emit_v2,
+                    emit_projections=True,
+                    emit_assets_rollup=emit_assets,
+                )
+        if (
+            finalized is None
+            or finalized.min_ts is None
+            or finalized.max_ts is None
+            or (require_derived_rb and not used_derived_rb)
+            or (not used_derived_rb and finalized.projections is None)
+            or finalized.row_count != expected_rows
+            or (emit_v2 and sum(n for _, n in finalized.rb_zstd_chunks_v2) != expected_rows)
+        ):
+            if emit_value or emit_cmcd_rollup or emit_session_rollup:
+                logger.warning(
+                    "high-scale native finalize failed with value/cmcd/session rollup writes enabled; "
+                    "falling back to Python without those rollups",
+                    extra={
+                        "service_id": service_id,
+                        "domain": domain,
+                        "emit_value_rollup": emit_value,
+                        "emit_cmcd_rollup": emit_cmcd_rollup,
+                        "emit_session_rollup": emit_session_rollup,
+                    },
+                )
+            return None
+        return _FinalizedNativeRequest(
+            finalized=finalized,
+            used_derived_rb=used_derived_rb,
+            derived_domains=derived_domains,
+            emit_assets=emit_assets,
+        )
+
+    def _publish_finalized_native_request(
+        self,
+        *,
+        service_id: str,
+        domain: str,
+        publication_id: str,
+        batch_id: str,
+        owner_epoch: int,
+        object_keys: tuple[str, ...],
+        result: _FinalizedNativeRequest,
+        can_coalesce_serving: bool,
+        serving_adapter: Any,
+        agg_adapter: Any,
+        claim_fence: Callable[[], None] | None,
+    ) -> tuple[PublicationResult, bool, str]:
+        finalized = result.finalized
+        used_derived_rb = result.used_derived_rb
+        derived_domains = result.derived_domains
+        emit_assets = result.emit_assets
+        if finalized.min_ts is None or finalized.max_ts is None:
+            raise RuntimeError("finalized native request batch is missing timestamp bounds")
+        pre_encoded = PreEncodedRequestFacts(
+            rb_zstd_chunks=finalized.rb_zstd_chunks,
+            digest=finalized.digest,
+            row_count=finalized.row_count,
+            min_ts=finalized.min_ts,
+            max_ts=finalized.max_ts,
+            rb_zstd_chunks_v2=finalized.rb_zstd_chunks_v2,
+        )
+        cmcd_events = finalized.cmcd_events
+        try:
+            if claim_fence is not None:
+                claim_fence()
+            agg_batches: list[HighScaleBatch] = []
+            agg_pre_encoded: dict[str, PreEncodedDerivedTable] = {}
+            agg_ok, agg_err = True, None
+            cmcd_ok, cmcd_err = True, None
+            cmcd_batch: HighScaleBatch | None = None
+            cmcd_pre_encoded: PreEncodedDerivedTable | None = None
+            cmcd_batch_id = build_batch_id_from_manifest_id(f"{publication_id}:cmcd")
+            if can_coalesce_serving:
+                if used_derived_rb:
+                    derived_rb = finalized.derived_rb
+                    if self._aggregates is not None:
+                        epoch_str = str(owner_epoch)
+                        for dom in derived_domains:
+                            if dom == "cmcd":
+                                continue
+                            pre_dom = derived_rb.get(dom)
+                            if pre_dom is None or pre_dom.row_count <= 0:
+                                continue
+                            dom_batch_id = build_batch_id_from_manifest_id(f"{publication_id}:{dom}")
+                            agg_batches.append(
+                                HighScaleBatch(dom_batch_id, service_id, dom, epoch_str, (), source_keys=object_keys)
+                            )
+                            agg_pre_encoded[dom_batch_id] = pre_dom
+                    pre_cmcd = derived_rb.get("cmcd")
+                    if pre_cmcd is not None and pre_cmcd.row_count > 0:
+                        cmcd_batch = HighScaleBatch(
+                            cmcd_batch_id, service_id, "cmcd", str(owner_epoch), (), source_keys=object_keys
+                        )
+                        cmcd_pre_encoded = pre_cmcd
+                else:
+                    if self._aggregates is not None:
+                        try:
+                            agg_batches = self._build_aggregate_batches(
+                                service_id,
+                                domain,
+                                publication_id,
+                                owner_epoch,
+                                (),
+                                source_keys=object_keys,
+                                projections=finalized.projections,
+                                row_count=finalized.row_count,
+                                emit_assets_rollup=emit_assets,
+                            )
+                        except Exception as exc:
+                            logger.exception(
+                                "high-scale batch aggregate publish failed",
+                                extra={"service_id": service_id, "domain": domain, "manifest_id": publication_id},
+                            )
+                            agg_ok, agg_err = False, str(exc)
+                    try:
+                        cmcd_batch = self._build_cmcd_batch(
+                            service_id,
+                            cmcd_batch_id,
+                            owner_epoch,
+                            cmcd_events,
+                            source_keys=object_keys,
+                        )
+                    except Exception as exc:
+                        logger.exception(
+                            "high-scale cmcd projection publish failed",
+                            extra={"service_id": service_id, "batch_id": cmcd_batch_id},
+                        )
+                        cmcd_ok, cmcd_err = False, str(exc)
+                can_coalesce_agg = (
+                    bool(agg_batches)
+                    and isinstance(agg_adapter, BaseClickHouseBatchAdapter)
+                    and getattr(agg_adapter, "_client", None) is getattr(serving_adapter, "_client", None)
+                )
+                coalesced_batches: list[HighScaleBatch] = [
+                    HighScaleBatch(
+                        batch_id,
+                        service_id,
+                        domain,
+                        str(owner_epoch),
+                        (),
+                        source_keys=object_keys,
+                    )
+                ]
+                pre_encoded_by_id: dict[str, PreEncodedRequestFacts | PreEncodedDerivedTable] = {batch_id: pre_encoded}
+                publications_by_id: dict[str, ClickHousePublication] | None = None
+                if can_coalesce_agg and self._aggregates is not None:
+                    coalesced_batches.extend(agg_batches)
+                    publications_by_id = {b.batch_id: self._aggregates for b in agg_batches}
+                    pre_encoded_by_id.update(agg_pre_encoded)
+                if cmcd_batch is not None:
+                    coalesced_batches.append(cmcd_batch)
+                    if cmcd_pre_encoded is not None:
+                        pre_encoded_by_id[cmcd_batch.batch_id] = cmcd_pre_encoded
+                if len(coalesced_batches) == 1:
+                    publication = self._serving.publish(
+                        replace(coalesced_batches[0], before_visible=claim_fence),
+                        pre_encoded=pre_encoded,
+                    )
+                else:
+                    results_by_id: dict[str, PublicationResult] = {}
+                    errors_by_id: dict[str, BaseException] = {}
+                    can_parallel_publish = "InMemory" not in type(getattr(self._serving, "_manifests", None)).__name__
+                    max_workers = _publish_max_workers(len(coalesced_batches)) if can_parallel_publish else 1
+                    try:
+                        self._serving.publish_many(
+                            coalesced_batches,
+                            max_workers=max_workers,
+                            pre_encoded_by_batch_id=pre_encoded_by_id,
+                            publications_by_batch_id=publications_by_id,
+                            before_visible=claim_fence,
+                            required_batch_ids=frozenset({batch_id}),
+                            results_by_batch_id=results_by_id,
+                            errors_by_batch_id=errors_by_id,
+                        )
+                    except _StaleSourceClaimError:
+                        raise
+                    except Exception as exc:
+                        if batch_id not in results_by_id:
+                            raise
+                        agg_ids = {b.batch_id for b in agg_batches}
+                        for err_bid, err_exc in errors_by_id.items():
+                            if err_bid in agg_ids:
+                                logger.error(
+                                    "high-scale batch aggregate publish failed",
+                                    exc_info=err_exc,
+                                    extra={
+                                        "service_id": service_id,
+                                        "domain": domain,
+                                        "manifest_id": publication_id,
+                                    },
+                                )
+                                if agg_ok:
+                                    agg_ok, agg_err = False, str(err_exc)
+                            elif err_bid == cmcd_batch_id:
+                                logger.error(
+                                    "high-scale cmcd projection publish failed",
+                                    exc_info=err_exc,
+                                    extra={"service_id": service_id, "batch_id": cmcd_batch_id},
+                                )
+                                if cmcd_ok:
+                                    cmcd_ok, cmcd_err = False, str(err_exc)
+                        if agg_ok and cmcd_ok:
+                            agg_ok, agg_err = False, str(exc)
+                    publication = results_by_id[batch_id]
+                if agg_batches and not can_coalesce_agg:
+                    agg_ok, agg_err = self._publish_aggregates_batch(
+                        service_id,
+                        domain,
+                        publication_id,
+                        owner_epoch,
+                        (),
+                        source_keys=object_keys,
+                        projections=finalized.projections,
+                        row_count=finalized.row_count,
+                        emit_assets_rollup=emit_assets,
+                        pre_encoded_batches=(agg_batches, agg_pre_encoded) if used_derived_rb else None,
+                    )
+            else:
+                publication = self._serving.publish(
+                    HighScaleBatch(
+                        batch_id,
+                        service_id,
+                        domain,
+                        str(owner_epoch),
+                        (),
+                        source_keys=object_keys,
+                        before_visible=claim_fence,
+                    ),
+                    pre_encoded=pre_encoded,
+                )
+                agg_ok, agg_err = self._publish_aggregates_batch(
+                    service_id,
+                    domain,
+                    publication_id,
+                    owner_epoch,
+                    (),
+                    source_keys=object_keys,
+                    projections=finalized.projections,
+                    row_count=finalized.row_count,
+                    emit_assets_rollup=emit_assets,
+                )
+                cmcd_ok, cmcd_err = self._publish_cmcd_projection(
+                    service_id,
+                    cmcd_batch_id,
+                    owner_epoch,
+                    cmcd_events,
+                    source_keys=object_keys,
+                    before_visible=claim_fence,
+                )
+            return publication, agg_ok and cmcd_ok, agg_err or cmcd_err or "derived publication failed"
+        finally:
+            cmcd_events.clear()
+
+    def _publish_request_manifest_native(
+        self,
+        *,
+        service_id: str,
+        domain: str,
+        manifest_id: str,
+        batch_id: str,
+        owner_epoch: int,
+        object_keys: tuple[str, ...],
+        expected_events: int,
+        native_sources: Sequence[tuple[str, str, bytes]],
+        ngwaf_bots: Mapping[str, tuple[Any, Any, Any]],
+        transform_version: str,
+        before_visible: Callable[[], None] | None,
+    ) -> tuple[PublicationResult, bool, str] | None:
+        if not isinstance(self._serving, ClickHousePublication) or not native_sources:
+            return None
+        can_coalesce_serving, can_use_derived_rb, serving_adapter, agg_adapter = self._derived_rb_capabilities()
+        if not can_use_derived_rb:
+            return None
+        max_batch_decoded_bytes = min(MAX_DECOMPRESSED_OBJECT_BYTES, HIGH_SCALE_BATCH_DECODED_MAX_BYTES)
+        try:
+            prepared = prepare_request_batch(
+                native_sources,
+                service_id=service_id,
+                transform_version=transform_version,
+                max_batch_decoded_bytes=max_batch_decoded_bytes,
+            )
+        except ValueError:
+            return None
+        if prepared is None:
+            return None
+        with prepared:
+            if (
+                prepared.deferred_from_index is not None
+                or any(src.error is not None for src in prepared.sources)
+                or sum(src.decoded_bytes for src in prepared.sources) > max_batch_decoded_bytes
+            ):
+                return None
+            healthy_indices = list(range(len(prepared.sources)))
+            total_accepted = sum(prepared.sources[idx].accepted_rows for idx in healthy_indices)
+            if total_accepted == 0 or total_accepted != expected_events:
+                return None
+            emit_v2 = self._serving.supports_request_facts_v2_dual_write()
+            max_chunk_bytes = max(
+                1,
+                int(os.getenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", str(_DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES))),
+            )
+            batch_uuid = publication_batch_uuid(service_id, domain, str(owner_epoch), batch_id)
+            finalized_res = self._finalize_native_request_batch(
+                service_id=service_id,
+                domain=domain,
+                publication_id=manifest_id,
+                batch_uuid=batch_uuid,
+                owner_epoch=owner_epoch,
+                prepared=prepared,
+                source_indices=healthy_indices,
+                expected_rows=total_accepted,
+                ngwaf_bots=ngwaf_bots,
+                max_chunk_bytes=max_chunk_bytes,
+                emit_v2=emit_v2,
+                can_use_derived_rb=can_use_derived_rb,
+                require_derived_rb=True,
+            )
+            if finalized_res is None:
+                return None
+        return self._publish_finalized_native_request(
+            service_id=service_id,
+            domain=domain,
+            publication_id=manifest_id,
+            batch_id=batch_id,
+            owner_epoch=owner_epoch,
+            object_keys=object_keys,
+            result=finalized_res,
+            can_coalesce_serving=can_coalesce_serving,
+            serving_adapter=serving_adapter,
+            agg_adapter=agg_adapter,
+            claim_fence=before_visible,
+        )
+
     def _publish_manifest_publications(
         self,
         service_id: str,
@@ -1838,14 +2004,33 @@ class HighScaleIngestController:
         *,
         source_keys: Sequence[str] = (),
         before_visible: Callable[[], None] | None = None,
+        native_sources: Sequence[tuple[str, str, bytes]] | None = None,
+        native_ngwaf_bots: Mapping[str, tuple[Any, Any, Any]] | None = None,
+        transform_version: str | None = None,
     ) -> tuple[PublicationResult, bool, str]:
         """Publish a committed manifest's facts and derived projections under batch ids derived from the manifest.
 
         A fact publication failure raises; derived failures are reported so the caller can hold the sources.
         """
         normalized_keys = tuple(sorted({k for k in source_keys if k}))
-        serving_rows = tuple(e for e in events if row_matches_serving_domain(domain, e))
         batch_id = build_batch_id_from_manifest_id(manifest_id)
+        if domain == "request" and native_sources is not None:
+            native_res = self._publish_request_manifest_native(
+                service_id=service_id,
+                domain=domain,
+                manifest_id=manifest_id,
+                batch_id=batch_id,
+                owner_epoch=owner_epoch,
+                object_keys=normalized_keys,
+                expected_events=len(events),
+                native_sources=native_sources,
+                ngwaf_bots=native_ngwaf_bots or {},
+                transform_version=transform_version or self._transform_version,
+                before_visible=before_visible,
+            )
+            if native_res is not None:
+                return native_res
+        serving_rows = tuple(e for e in events if row_matches_serving_domain(domain, e))
         if serving_rows:
             publication = self._serving.publish(
                 HighScaleBatch(

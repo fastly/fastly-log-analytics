@@ -22,6 +22,7 @@ pub mod billing_rollup;
 pub mod compact;
 pub mod execution;
 pub mod flush;
+pub mod fos_billing_rollup;
 pub mod schema;
 #[cfg(test)]
 mod tests;

@@ -377,6 +377,11 @@ pub fn handle_worker_ingest<R: Runtime>(runtime: &R, request: &http::Request) ->
                     runtime, request, started,
                 );
             }
+            Some("fos_billing_rollup") => {
+                return crate::telemetry::fos_billing_rollup::handle_authorized_worker(
+                    runtime, request, started,
+                );
+            }
             _ => serde_json::from_value::<Work>(value).ok(),
         }
     } else {

@@ -16,6 +16,8 @@ import {
 import { MissingCloudFileError } from "../dashboard/file-errors";
 import { clearOpsManifestCache, deleteDecodedParquet } from "./decoded-cache";
 import { compactTag } from "../parquet-key";
+import { DEFAULT_SETTINGS, summarizeUsage, type FosUsageRow } from "../usage/summary";
+import { bucketUsage } from "../usage/series";
 import type { ManifestFile } from "../dashboard/manifest";
 import type { RunProgress } from "../dashboard/engine";
 
@@ -82,6 +84,9 @@ function source(opts: {
       const parsedCursor = cursor !== null ? Number(cursor) : 0;
       const index = Number.isFinite(parsedCursor) ? parsedCursor : 0;
       if (url.startsWith("/api/logs/")) return opts.live![index];
+      if (params.get("dataset") === "ops:fos_billing") {
+        return { files: [], next_cursor: null, complete: true };
+      }
       return { ...opts.manifest![index], complete: true };
     },
     async fetchFile(key) {
@@ -3151,6 +3156,9 @@ describe("tagged compact files (Rust parity)", () => {
       async fetchJson(url) {
         if (url.startsWith("/api/logs/")) return { rows: [], next_cursor: null };
         const params = new URLSearchParams(url.split("?")[1]);
+        if (params.get("dataset") === "ops:fos_billing") {
+          return { files: [], next_cursor: null, complete: completeResponses };
+        }
         const fromParam = params.get("from")!;
         const toParam = params.get("to")!;
         listQueries.push({ from: fromParam, to: toParam });
@@ -4142,5 +4150,559 @@ describe("MissingCloudFileError handling", () => {
 
     await expect(readLogs(src, "api_telemetry", { from: fromStr, to: toStr })).rejects.toThrowError(customError);
     expect(fileCalls).toBe(1);
+  });
+});
+
+describe("fos_billing rollup reader", () => {
+  type FullFosRow = FosUsageRow & { event_id: string; sample_key?: string };
+
+  const fosParquet = (rows: FullFosRow[]) =>
+    parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: rows.map((r) => new Date(r.timestamp)) },
+        { name: "event_id", type: "STRING", data: rows.map((r) => r.event_id) },
+        { name: "op", type: "STRING", data: rows.map((r) => r.op) },
+        { name: "op_class", type: "STRING", data: rows.map((r) => r.op_class) },
+        { name: "op_count", type: "DOUBLE", data: rows.map((r) => r.op_count) },
+        { name: "dataset", type: "STRING", data: rows.map((r) => r.dataset) },
+        { name: "caller", type: "STRING", data: rows.map((r) => r.caller) },
+        { name: "cdn_cache", type: "STRING", data: rows.map((r) => r.cdn_cache) },
+        { name: "bytes_in", type: "DOUBLE", data: rows.map((r) => r.bytes_in) },
+        { name: "bytes_out", type: "DOUBLE", data: rows.map((r) => r.bytes_out) },
+        { name: "bytes_deleted", type: "DOUBLE", data: rows.map((r) => r.bytes_deleted) },
+        {
+          name: "bytes_deleted_complete",
+          type: "BOOLEAN",
+          data: rows.map((r) =>
+            r.bytes_deleted_complete === undefined ? null : r.bytes_deleted_complete,
+          ),
+        },
+        { name: "est_cost_usd", type: "DOUBLE", data: rows.map((r) => r.est_cost_usd) },
+        { name: "sample_key", type: "STRING", data: rows.map((r) => r.sample_key ?? null) },
+      ],
+      codec: "SNAPPY",
+    });
+
+  type BillingRowInput = {
+    rec: "source" | "agg";
+    day: number;
+    name?: string | null;
+    op?: string | null;
+    op_class?: string | null;
+    dataset?: string | null;
+    caller?: string | null;
+    cdn_cache?: string | null;
+    c_ms?: number | null;
+    d_ms?: number | null;
+    created_at_ms?: number | null;
+    n: number;
+    bytes_in?: number | null;
+    bytes_out?: number | null;
+    bytes_deleted?: number | null;
+    del_complete?: boolean | null;
+    est_cost_usd?: number | null;
+  };
+
+  const billingParquet = (rows: BillingRowInput[]) =>
+    parquetWriteBuffer({
+      columnData: [
+        { name: "rec", type: "STRING", data: rows.map((r) => r.rec) },
+        { name: "day", type: "DOUBLE", data: rows.map((r) => r.day) },
+        { name: "name", type: "STRING", data: rows.map((r) => r.name ?? null) },
+        { name: "op", type: "STRING", data: rows.map((r) => r.op ?? null) },
+        { name: "op_class", type: "STRING", data: rows.map((r) => r.op_class ?? null) },
+        { name: "dataset", type: "STRING", data: rows.map((r) => r.dataset ?? null) },
+        { name: "caller", type: "STRING", data: rows.map((r) => r.caller ?? null) },
+        { name: "cdn_cache", type: "STRING", data: rows.map((r) => r.cdn_cache ?? null) },
+        { name: "c_ms", type: "DOUBLE", data: rows.map((r) => r.c_ms ?? null) },
+        { name: "d_ms", type: "DOUBLE", data: rows.map((r) => r.d_ms ?? null) },
+        { name: "created_at_ms", type: "DOUBLE", data: rows.map((r) => r.created_at_ms ?? null) },
+        { name: "n", type: "DOUBLE", data: rows.map((r) => r.n) },
+        { name: "bytes_in", type: "DOUBLE", data: rows.map((r) => r.bytes_in ?? null) },
+        { name: "bytes_out", type: "DOUBLE", data: rows.map((r) => r.bytes_out ?? null) },
+        { name: "bytes_deleted", type: "DOUBLE", data: rows.map((r) => r.bytes_deleted ?? null) },
+        { name: "del_complete", type: "BOOLEAN", data: rows.map((r) => r.del_complete ?? null) },
+        { name: "est_cost_usd", type: "DOUBLE", data: rows.map((r) => r.est_cost_usd ?? null) },
+      ],
+      codec: "SNAPPY",
+    });
+
+  const dayPath = (ms: number) => {
+    const iso = new Date(ms).toISOString();
+    return `year=${iso.slice(0, 4)}/month=${iso.slice(5, 7)}/day=${iso.slice(8, 10)}/`;
+  };
+  const winFile = (ms: number, hour: number, tag: string, n: number) => {
+    const min = Math.floor(ms / 60_000) + hour * 60;
+    return `processed/ops/fos_usage/${dayPath(ms)}hour=${String(hour).padStart(2, "0")}/window=${min}-${min + 4}-${tag}-n${n}.parquet`;
+  };
+  const cmpFile = (ms: number, c: number, n: number, tagText?: string) => {
+    const min = Math.floor(ms / 60_000);
+    const suffix = tagText ? `-${tagText}` : "";
+    return `processed/ops/fos_usage/${dayPath(ms)}compact=${min}-${min + 1439}-c${c}-n${n}${suffix}.parquet`;
+  };
+  const billingFile = (firstDayMs: number, lastDayMs: number, hash: string, n: number) => {
+    const firstMin = Math.floor(firstDayMs / 60_000);
+    const lastEndMin = Math.floor(lastDayMs / 60_000) + 1439;
+    return `processed/ops/fos_billing/${dayPath(lastDayMs)}hour=23/window=${firstMin}-${lastEndMin}-billing${hash}-n${n}.parquet`;
+  };
+  const manifestItem = (key: string, startMs: number, endMs: number, size: number, rows: number): ManifestFile => ({
+    key,
+    start: new Date(startMs).toISOString(),
+    end: new Date(endMs).toISOString(),
+    size,
+    rows,
+  });
+
+  function makeBillingSource(opts: {
+    files: Record<string, ArrayBuffer>;
+    usageManifest: ManifestFile[];
+    billingManifest?: ManifestFile[];
+    billingError?: Error;
+    liveRows?: Record<string, unknown>[];
+  }) {
+    const log = {
+      datasets: [] as string[],
+      files: [] as string[],
+    };
+    const src: OpsSource = {
+      async fetchJson(url) {
+        if (url.startsWith("/api/logs/")) {
+          return { rows: opts.liveRows ?? [], next_cursor: null, truncated: false } as never;
+        }
+        const params = new URL(url, "http://x").searchParams;
+        const dataset = params.get("dataset") ?? "";
+        log.datasets.push(dataset);
+        if (dataset === "ops:fos_billing") {
+          if (opts.billingError) throw opts.billingError;
+          return { files: opts.billingManifest ?? [], complete: true } as never;
+        }
+        return { files: opts.usageManifest, complete: true } as never;
+      },
+      async fetchFile(key) {
+        log.files.push(key);
+        const bytes = opts.files[key];
+        if (!bytes) throw new MissingCloudFileError(key);
+        return { bytes, cached: false, cdn: "MISS" };
+      },
+      async cachedKeys() {
+        return [];
+      },
+      async evict() {},
+    };
+    return { src, log };
+  }
+
+  it("reads 30d useFosBilling across cross-month parts and matches raw summarizeUsage and bucketUsage(day)", async () => {
+    const dBoundaryStart = Date.parse("2026-10-25T00:00:00Z");
+    const dOct30 = Date.parse("2026-10-30T00:00:00Z");
+    const dOct31 = Date.parse("2026-10-31T00:00:00Z");
+    const dNov01 = Date.parse("2026-11-01T00:00:00Z");
+    const dNov20 = Date.parse("2026-11-20T00:00:00Z");
+    const dOpen = Date.parse("2026-11-24T00:00:00Z");
+    const fromMs = dBoundaryStart + 12 * 3_600_000;
+    const toMs = dOpen + 6 * 3_600_000;
+    const fromIso = new Date(fromMs).toISOString();
+    const toIso = new Date(toMs).toISOString();
+
+    const startBoundaryKey = winFile(dBoundaryStart, 13, "bs01", 1);
+    const oct30Win = winFile(dOct30, 2, "o30a", 2);
+    const oct31WinA = winFile(dOct31, 1, "o31a", 1);
+    const oct31Compact = cmpFile(
+      dOct31,
+      1,
+      1,
+      compactTag(oct31WinA.slice(oct31WinA.lastIndexOf("/") + 1), false),
+    );
+    const nov01Win = winFile(dNov01, 4, "n01a", 2);
+    const nov20Win = winFile(dNov20, 9, "n20a", 1);
+    const openWin = winFile(dOpen, 1, "op01", 1);
+    const octPart = billingFile(Date.parse("2026-10-01T00:00:00Z"), dOct31, "00000000000000aa", 6);
+    const novPart = billingFile(dNov01, Date.parse("2026-11-25T00:00:00Z"), "00000000000000bb", 5);
+
+    const startRow: FullFosRow = {
+      timestamp: dBoundaryStart + 13 * 3_600_000, event_id: "start-1", op: "GET", op_class: "B",
+      op_count: 4, dataset: "pq_request", caller: "api:file", cdn_cache: "MISS",
+      bytes_in: 0, bytes_out: 400, bytes_deleted: 0, est_cost_usd: 0.004,
+    };
+    const oct30Rows: FullFosRow[] = [
+      {
+        timestamp: dOct30 + 2 * 3_600_000, event_id: "o30-1", op: "PUT", op_class: "A",
+        op_count: 2, dataset: "pq_request", caller: "worker:ingest", cdn_cache: "DIRECT",
+        bytes_in: 1000, bytes_out: 0, bytes_deleted: 0, est_cost_usd: 0.01,
+      },
+      {
+        timestamp: dOct30 + 3 * 3_600_000, event_id: "o30-2", op: "DELETE_OBJECTS", op_class: "A",
+        op_count: 1, dataset: "raw_request", caller: "cron:raw_delete", cdn_cache: "DIRECT",
+        bytes_in: 0, bytes_out: 0, bytes_deleted: 250, bytes_deleted_complete: false, est_cost_usd: 0.005,
+      },
+    ];
+    const oct31Row: FullFosRow = {
+      timestamp: dOct31 + 1 * 3_600_000, event_id: "o31-1", op: "DELETE", op_class: "A",
+      op_count: 3, dataset: "pq_ops", caller: "cron:retention", cdn_cache: "DIRECT",
+      bytes_in: 0, bytes_out: 0, bytes_deleted: 600, bytes_deleted_complete: true,
+      sample_key: "processed/ops/year=2026/month=10/day=01/hour=05/x.parquet",
+      est_cost_usd: 0.015,
+    };
+    const nov01Rows: FullFosRow[] = [
+      {
+        timestamp: dNov01 + 4 * 3_600_000, event_id: "n01-1", op: "GET", op_class: "CDN_HIT",
+        op_count: 5, dataset: "pq_request", caller: "api:file", cdn_cache: "HIT",
+        bytes_in: 0, bytes_out: 5000, bytes_deleted: 0, est_cost_usd: 0,
+      },
+      {
+        timestamp: dNov01 + 5 * 3_600_000, event_id: "n01-2", op: "PUT", op_class: "A",
+        op_count: 1, dataset: "pq_request", caller: "worker:ingest", cdn_cache: "DIRECT",
+        bytes_in: 700, bytes_out: 0, bytes_deleted: 0, est_cost_usd: 0.002,
+      },
+    ];
+    const nov20Row: FullFosRow = {
+      timestamp: dNov20 + 9 * 3_600_000, event_id: "n20-1", op: "GET", op_class: "B",
+      op_count: 8, dataset: "pq_request", caller: "api:file", cdn_cache: "MISS",
+      bytes_in: 0, bytes_out: 800, bytes_deleted: 0, est_cost_usd: 0.008,
+    };
+    const openRow: FullFosRow = {
+      timestamp: dOpen + 1 * 3_600_000, event_id: "op-1", op: "PUT", op_class: "A",
+      op_count: 1, dataset: "pq_ops", caller: "cron:log_flush", cdn_cache: "DIRECT",
+      bytes_in: 120, bytes_out: 0, bytes_deleted: 0, est_cost_usd: 0.001,
+    };
+
+    const files: Record<string, ArrayBuffer> = {
+      [startBoundaryKey]: fosParquet([startRow]),
+      [oct30Win]: fosParquet(oct30Rows),
+      [oct31WinA]: fosParquet([oct31Row]),
+      [oct31Compact]: fosParquet([oct31Row]),
+      [nov01Win]: fosParquet(nov01Rows),
+      [nov20Win]: fosParquet([nov20Row]),
+      [openWin]: fosParquet([openRow]),
+      [octPart]: billingParquet([
+        { rec: "source", day: dOct30 / 86_400_000, name: oct30Win, n: 2, c_ms: oct30Rows[0].timestamp, d_ms: oct30Rows[1].timestamp },
+        { rec: "agg", day: dOct30 / 86_400_000, op: "PUT", op_class: "A", dataset: "pq_request", caller: "worker:ingest", cdn_cache: "DIRECT", c_ms: oct30Rows[0].timestamp, d_ms: oct30Rows[0].timestamp, n: 2, bytes_in: 1000, bytes_out: 0, bytes_deleted: 0, est_cost_usd: 0.01 },
+        { rec: "agg", day: dOct30 / 86_400_000, op: "DELETE_OBJECTS", op_class: "A", dataset: "raw_request", caller: "cron:raw_delete", cdn_cache: "DIRECT", c_ms: oct30Rows[1].timestamp, d_ms: oct30Rows[1].timestamp, n: 1, bytes_in: 0, bytes_out: 0, bytes_deleted: 250, del_complete: false, est_cost_usd: 0.005 },
+        { rec: "source", day: dOct31 / 86_400_000, name: oct31Compact, n: 1, c_ms: oct31Row.timestamp, d_ms: oct31Row.timestamp },
+        { rec: "agg", day: dOct31 / 86_400_000, op: "DELETE", op_class: "A", dataset: "pq_ops", caller: "cron:retention", cdn_cache: "DIRECT", c_ms: oct31Row.timestamp, d_ms: oct31Row.timestamp, created_at_ms: Date.parse("2026-10-01T05:00:00Z"), n: 3, bytes_in: 0, bytes_out: 0, bytes_deleted: 600, del_complete: true, est_cost_usd: 0.015 },
+      ]),
+      [novPart]: billingParquet([
+        { rec: "source", day: dNov01 / 86_400_000, name: nov01Win, n: 2, c_ms: nov01Rows[0].timestamp, d_ms: nov01Rows[1].timestamp },
+        { rec: "agg", day: dNov01 / 86_400_000, op: "GET", op_class: "CDN_HIT", dataset: "pq_request", caller: "api:file", cdn_cache: "HIT", c_ms: nov01Rows[0].timestamp, d_ms: nov01Rows[0].timestamp, n: 5, bytes_in: 0, bytes_out: 5000, bytes_deleted: 0, est_cost_usd: 0 },
+        { rec: "agg", day: dNov01 / 86_400_000, op: "PUT", op_class: "A", dataset: "pq_request", caller: "worker:ingest", cdn_cache: "DIRECT", c_ms: nov01Rows[1].timestamp, d_ms: nov01Rows[1].timestamp, n: 1, bytes_in: 700, bytes_out: 0, bytes_deleted: 0, est_cost_usd: 0.002 },
+        { rec: "source", day: dNov20 / 86_400_000, name: nov20Win, n: 1, c_ms: nov20Row.timestamp, d_ms: nov20Row.timestamp },
+        { rec: "agg", day: dNov20 / 86_400_000, op: "GET", op_class: "B", dataset: "pq_request", caller: "api:file", cdn_cache: "MISS", c_ms: nov20Row.timestamp, d_ms: nov20Row.timestamp, n: 8, bytes_in: 0, bytes_out: 800, bytes_deleted: 0, est_cost_usd: 0.008 },
+      ]),
+    };
+
+    const usageManifest = [
+      manifestItem(startBoundaryKey, dBoundaryStart, dBoundaryStart + 86_400_000, files[startBoundaryKey].byteLength, 1),
+      manifestItem(oct30Win, dOct30, dOct30 + 86_400_000, files[oct30Win].byteLength, 2),
+      manifestItem(oct31WinA, dOct31, dOct31 + 86_400_000, files[oct31WinA].byteLength, 1),
+      manifestItem(oct31Compact, dOct31, dOct31 + 86_400_000, files[oct31Compact].byteLength, 1),
+      manifestItem(nov01Win, dNov01, dNov01 + 86_400_000, files[nov01Win].byteLength, 2),
+      manifestItem(nov20Win, dNov20, dNov20 + 86_400_000, files[nov20Win].byteLength, 1),
+      manifestItem(openWin, dOpen, dOpen + 86_400_000, files[openWin].byteLength, 1),
+    ];
+    const billingManifest = [
+      manifestItem(octPart, Date.parse("2026-10-01T00:00:00Z"), dNov01, files[octPart].byteLength, 5),
+      manifestItem(novPart, dNov01, Date.parse("2026-11-26T00:00:00Z"), files[novPart].byteLength, 4),
+    ];
+
+    const rawRun = makeBillingSource({ files, usageManifest, billingManifest });
+    const rawRes = await readLogs(rawRun.src, "fos_usage", { from: fromIso, to: toIso });
+    expect(rawRun.log.datasets).not.toContain("ops:fos_billing");
+    expect(rawRun.log.files).not.toContain(octPart);
+    expect(rawRun.log.files).not.toContain(novPart);
+
+    const rolledRun = makeBillingSource({ files, usageManifest, billingManifest });
+    const rolledRes = await readLogs(rolledRun.src, "fos_usage", { from: fromIso, to: toIso }, { useFosBilling: true });
+    expect(rolledRun.log.datasets).toContain("ops:fos_billing");
+    expect(rolledRun.log.files.sort()).toEqual([octPart, novPart, startBoundaryKey, openWin].sort());
+    expect(rolledRun.log.files).not.toContain(oct31WinA);
+    expect(rolledRun.log.files).not.toContain(oct31Compact);
+
+    const toUsageInput = (rows: Record<string, unknown>[]) => ({
+      now: toMs,
+      days: 30,
+      settings: DEFAULT_SETTINGS,
+      rows: {
+        fos_usage: rows as unknown as FosUsageRow[],
+        api_telemetry: [],
+        cron_runs: [],
+        cron_ticks: [],
+      },
+      counters: { kv_ops: null, cache_replaces: null, purges: null },
+    });
+    const rawSummary = summarizeUsage(toUsageInput(rawRes.rows));
+    const rolledSummary = summarizeUsage(toUsageInput(rolledRes.rows));
+    expect(rolledSummary.totals).toEqual(rawSummary.totals);
+    expect(rolledSummary.byDay).toEqual(rawSummary.byDay);
+    expect(rolledSummary.byCaller).toEqual(rawSummary.byCaller);
+    expect(rolledSummary.bytesWritten).toBe(rawSummary.bytesWritten);
+    expect(rolledSummary.bytesRead).toBe(rawSummary.bytesRead);
+    expect(rolledSummary.cdnBytes).toBe(rawSummary.cdnBytes);
+    expect(rolledSummary.cdnRequests).toBe(rawSummary.cdnRequests);
+    expect(rolledSummary.storage.datasets).toEqual(rawSummary.storage.datasets);
+
+    const rawBuckets = bucketUsage(toUsageInput(rawRes.rows).rows, { from: fromMs, to: toMs, by: "day" });
+    const rolledBuckets = bucketUsage(toUsageInput(rolledRes.rows).rows, { from: fromMs, to: toMs, by: "day" });
+    expect(rolledBuckets).toEqual(rawBuckets);
+  });
+
+  it("falls back only for a mismatched day and sums extra late files without double-counting", async () => {
+    const d1 = Date.parse("2026-11-01T00:00:00Z");
+    const d2 = Date.parse("2026-11-02T00:00:00Z");
+    const d3 = Date.parse("2026-11-03T00:00:00Z");
+    const fromMs = d1 - 86_400_000;
+    const toMs = d3 + 86_400_000;
+
+    const d1Win = winFile(d1, 1, "d1a", 1);
+    const d1Late = winFile(d1, 2, "d1b", 1);
+    const d2Win = winFile(d2, 1, "d2a", 1);
+    const d2Missing = winFile(d2, 2, "d2miss", 1);
+    const d3Compact = cmpFile(d3, 1, 2);
+    const part = billingFile(d1, d3, "00000000000000cc", 8);
+
+    const d1Row: FullFosRow = {
+      timestamp: d1 + 3_600_000, event_id: "", op: "PUT", op_class: "A",
+      op_count: 1, dataset: "pq_request", caller: "worker:ingest", cdn_cache: "DIRECT",
+      bytes_in: 100, bytes_out: 0, bytes_deleted: 0, est_cost_usd: 0.001,
+    };
+    const d1LateRow: FullFosRow = {
+      timestamp: d1 + 2 * 3_600_000, event_id: "", op: "PUT", op_class: "A",
+      op_count: 3, dataset: "pq_request", caller: "worker:ingest", cdn_cache: "DIRECT",
+      bytes_in: 300, bytes_out: 0, bytes_deleted: 0, est_cost_usd: 0.003,
+    };
+    const d2Row: FullFosRow = {
+      timestamp: d2 + 3_600_000, event_id: "d2-1", op: "GET", op_class: "B",
+      op_count: 2, dataset: "pq_request", caller: "api:file", cdn_cache: "MISS",
+      bytes_in: 0, bytes_out: 200, bytes_deleted: 0, est_cost_usd: 0.002,
+    };
+    const d3Rows: FullFosRow[] = [
+      {
+        timestamp: d3 + 1000, event_id: "d3-1", op: "GET", op_class: "B",
+        op_count: 1, dataset: "pq_request", caller: "api:file", cdn_cache: "MISS",
+        bytes_in: 0, bytes_out: 50, bytes_deleted: 0, est_cost_usd: 0.001,
+      },
+      {
+        timestamp: d3 + 2000, event_id: "d3-2", op: "GET", op_class: "B",
+        op_count: 4, dataset: "pq_request", caller: "api:file", cdn_cache: "MISS",
+        bytes_in: 0, bytes_out: 150, bytes_deleted: 0, est_cost_usd: 0.004,
+      },
+    ];
+
+    const files: Record<string, ArrayBuffer> = {
+      [d1Win]: fosParquet([d1Row]),
+      [d1Late]: fosParquet([d1LateRow]),
+      [d2Win]: fosParquet([d2Row]),
+      [d3Compact]: fosParquet(d3Rows),
+      [part]: billingParquet([
+        // d1: matches d1Win, does not include d1Late -> d1Late stays raw and sums cleanly
+        { rec: "source", day: d1 / 86_400_000, name: d1Win, n: 1, c_ms: d1Row.timestamp, d_ms: d1Row.timestamp },
+        { rec: "agg", day: d1 / 86_400_000, op: "PUT", op_class: "A", dataset: "pq_request", caller: "worker:ingest", cdn_cache: "DIRECT", c_ms: d1Row.timestamp, d_ms: d1Row.timestamp, n: 1, bytes_in: 100, bytes_out: 0, bytes_deleted: 0, est_cost_usd: 0.001 },
+        // d2: names a missing source -> falls back ONLY d2 to raw
+        { rec: "source", day: d2 / 86_400_000, name: d2Win, n: 1, c_ms: d2Row.timestamp, d_ms: d2Row.timestamp },
+        { rec: "source", day: d2 / 86_400_000, name: d2Missing, n: 1, c_ms: d2Row.timestamp, d_ms: d2Row.timestamp },
+        { rec: "agg", day: d2 / 86_400_000, op: "GET", op_class: "B", dataset: "pq_request", caller: "api:file", cdn_cache: "MISS", c_ms: d2Row.timestamp, d_ms: d2Row.timestamp, n: 99, bytes_in: 0, bytes_out: 9999, bytes_deleted: 0, est_cost_usd: 9.99 },
+        // d3: compact row count mismatch (part says 5, compact key says 2) -> falls back ONLY d3
+        { rec: "source", day: d3 / 86_400_000, name: d3Compact, n: 5, c_ms: d3Rows[0].timestamp, d_ms: d3Rows[1].timestamp },
+        { rec: "agg", day: d3 / 86_400_000, op: "GET", op_class: "B", dataset: "pq_request", caller: "api:file", cdn_cache: "MISS", c_ms: d3Rows[0].timestamp, d_ms: d3Rows[1].timestamp, n: 88, bytes_in: 0, bytes_out: 8888, bytes_deleted: 0, est_cost_usd: 8.88 },
+      ]),
+    };
+
+    const { src, log } = makeBillingSource({
+      files,
+      usageManifest: [
+        manifestItem(d1Win, d1, d1 + 86_400_000, files[d1Win].byteLength, 1),
+        manifestItem(d1Late, d1, d1 + 86_400_000, files[d1Late].byteLength, 1),
+        manifestItem(d2Win, d2, d2 + 86_400_000, files[d2Win].byteLength, 1),
+        manifestItem(d3Compact, d3, d3 + 86_400_000, files[d3Compact].byteLength, 2),
+      ],
+      billingManifest: [
+        manifestItem(part, d1, d3 + 86_400_000, files[part].byteLength, 7),
+      ],
+    });
+
+    const result = await readLogs(
+      src,
+      "fos_usage",
+      { from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString() },
+      { useFosBilling: true },
+    );
+
+    expect(log.files.sort()).toEqual([part, d1Late, d2Win, d3Compact].sort());
+    expect(log.files).not.toContain(d1Win);
+    const totalOps = result.rows.reduce((sum, r) => sum + Number(r.op_count), 0);
+    const totalBytesIn = result.rows.reduce((sum, r) => sum + Number(r.bytes_in), 0);
+    const totalBytesOut = result.rows.reduce((sum, r) => sum + Number(r.bytes_out), 0);
+    // Synthetic agg (d1Win, op_count=1) bypasses event_id dedupe with d1Late (event_id="", op_count=3)
+    expect(totalOps).toBe(1 + 3 + 2 + 1 + 4);
+    expect(totalBytesIn).toBe(400);
+    expect(totalBytesOut).toBe(400);
+  });
+
+  it("ignores ops:fos_billing for <= 2d ranges and gracefully falls back on empty, 404, or missing part", async () => {
+    const d1 = Date.parse("2026-11-01T00:00:00Z");
+    const win = winFile(d1, 1, "s001", 1);
+    const part = billingFile(d1, d1, "00000000000000dd", 2);
+    const sampleRow: FullFosRow = {
+      timestamp: d1 + 3_600_000, event_id: "e1", op: "GET", op_class: "B",
+      op_count: 1, dataset: "pq_request", caller: "api:file", cdn_cache: "MISS",
+      bytes_in: 0, bytes_out: 10, bytes_deleted: 0, est_cost_usd: 0.001,
+    };
+    const files: Record<string, ArrayBuffer> = { [win]: fosParquet([sampleRow]) };
+    const usageManifest = [manifestItem(win, d1, d1 + 86_400_000, files[win].byteLength, 1)];
+
+    // <= 2d never requests ops:fos_billing
+    const shortRun = makeBillingSource({ files, usageManifest, billingManifest: [] });
+    await readLogs(
+      shortRun.src,
+      "fos_usage",
+      { from: new Date(d1).toISOString(), to: new Date(d1 + 2 * 86_400_000).toISOString() },
+      { useFosBilling: true },
+    );
+    expect(shortRun.log.datasets).not.toContain("ops:fos_billing");
+
+    // 404 manifest error falls back to raw
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const errRun = makeBillingSource({
+        files,
+        usageManifest,
+        billingError: new Error("Not found (404)"),
+      });
+      const errRes = await readLogs(
+        errRun.src,
+        "fos_usage",
+        { from: new Date(d1 - 86_400_000).toISOString(), to: new Date(d1 + 2 * 86_400_000).toISOString() },
+        { useFosBilling: true },
+      );
+      expect(errRun.log.files).toEqual([win]);
+      expect(errRes.rows).toHaveLength(1);
+
+      // Missing fos_billing part file falls back to raw without failing
+      const missingPartRun = makeBillingSource({
+        files,
+        usageManifest,
+        billingManifest: [manifestItem(part, d1, d1 + 86_400_000, 128, 2)],
+      });
+      const missingPartRes = await readLogs(
+        missingPartRun.src,
+        "fos_usage",
+        { from: new Date(d1 - 86_400_000).toISOString(), to: new Date(d1 + 2 * 86_400_000).toISOString() },
+        { useFosBilling: true },
+      );
+      expect(missingPartRun.log.files).toEqual([part, win]);
+      expect(missingPartRes.rows).toHaveLength(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("uses ops:fos_billing in readFosDeletions preserving tri-state bytes_deleted_complete and created_at", async () => {
+    const d1 = Date.parse("2026-11-01T00:00:00Z");
+    const d2 = Date.parse("2026-11-02T00:00:00Z");
+    const d1Win = winFile(d1, 2, "del1", 2);
+    const d2Win = winFile(d2, 2, "del2", 1);
+    const part = billingFile(d1, d2, "00000000000000ee", 5);
+    const retentionCreatedMs = Date.parse("2026-10-01T04:00:00Z");
+    const directTs = d1 + 2 * 3_600_000 + 5000;
+
+    const files: Record<string, ArrayBuffer> = {
+      [d2Win]: fosParquet([
+        {
+          timestamp: d2 + 2 * 3_600_000, event_id: "d2-del", op: "DELETE_OBJECTS", op_class: "A",
+          op_count: 1, dataset: "raw_request", caller: "cron:raw_delete", cdn_cache: "DIRECT",
+          bytes_in: 0, bytes_out: 0, bytes_deleted: 300, bytes_deleted_complete: true, est_cost_usd: 0.001,
+        },
+      ]),
+      [part]: billingParquet([
+        { rec: "source", day: d1 / 86_400_000, name: d1Win, n: 2, c_ms: d1 + 1000, d_ms: directTs },
+        { rec: "agg", day: d1 / 86_400_000, op: "DELETE_OBJECTS", op_class: "A", dataset: "raw_request", caller: "cron:raw_delete", cdn_cache: "DIRECT", c_ms: directTs, d_ms: directTs, n: 1, bytes_in: 0, bytes_out: 0, bytes_deleted: 400, del_complete: false, est_cost_usd: 0.001 },
+        { rec: "agg", day: d1 / 86_400_000, op: "DELETE", op_class: "A", dataset: "pq_ops", caller: "cron:retention", cdn_cache: "DIRECT", c_ms: d1 + 1000, d_ms: d1 + 2000, created_at_ms: retentionCreatedMs, n: 1, bytes_in: 0, bytes_out: 0, bytes_deleted: 800, del_complete: true, est_cost_usd: 0.002 },
+        // Mismatched source for d2 -> falls back only d2
+        { rec: "source", day: d2 / 86_400_000, name: `${d2Win}.stale`, n: 1, c_ms: d2, d_ms: d2 },
+        { rec: "agg", day: d2 / 86_400_000, op: "DELETE", op_class: "A", dataset: "raw_request", caller: "cron:raw_delete", cdn_cache: "DIRECT", c_ms: d2, d_ms: d2, n: 1, bytes_in: 0, bytes_out: 0, bytes_deleted: 99999, del_complete: false, est_cost_usd: 1 },
+      ]),
+    };
+
+    const { src, log } = makeBillingSource({
+      files,
+      usageManifest: [
+        manifestItem(d1Win, d1, d1 + 86_400_000, 100, 2),
+        manifestItem(d2Win, d2, d2 + 86_400_000, files[d2Win].byteLength, 1),
+      ],
+      billingManifest: [
+        manifestItem(part, d1, d2 + 86_400_000, files[part].byteLength, 5),
+      ],
+    });
+
+    const result = await readFosDeletions(src, {
+      from: new Date(d1).toISOString(),
+      to: new Date(d2 + 86_400_000).toISOString(),
+    });
+    expect(log.files.sort()).toEqual([part, d2Win].sort());
+    expect(log.files).not.toContain(d1Win);
+    expect(result.rows).toEqual([
+      {
+        timestamp: directTs,
+        op: "DELETE_OBJECTS",
+        dataset: "raw_request",
+        caller: "cron:raw_delete",
+        bytes_deleted: 400,
+        bytes_deleted_complete: false,
+      },
+      {
+        timestamp: d1,
+        op: "DELETE",
+        dataset: "pq_ops",
+        caller: "cron:retention",
+        bytes_deleted: 800,
+        bytes_deleted_complete: true,
+        created_at: retentionCreatedMs,
+      },
+      {
+        timestamp: d2 + 2 * 3_600_000,
+        op: "DELETE_OBJECTS",
+        dataset: "raw_request",
+        caller: "cron:raw_delete",
+        bytes_deleted: 300,
+        bytes_deleted_complete: true,
+      },
+    ]);
+  });
+
+  it("isolates useFosBilling cache entries from default readLogs in client.ts", async () => {
+    const jobs: Array<{ id: number; options?: { kind: string; from: string; to: string; useFosBilling?: boolean } }> = [];
+    class FakeWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: ((event: { message: string }) => void) | null = null;
+      postMessage(msg: { id: number; type?: string; options?: { kind: string; from: string; to: string; useFosBilling?: boolean } }) {
+        if (msg.type === "cancel") return;
+        jobs.push(msg);
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: { id: msg.id, type: "result", result: { kind: "fos_usage", rows: [], liveTruncated: false } },
+          } as MessageEvent);
+        });
+      }
+      terminate() {}
+    }
+    vi.stubGlobal("Worker", FakeWorker);
+    try {
+      const client = await import("./client");
+      client.resetOpsLogsClient();
+      const range30d = { from: "2026-10-25T00:00:00.000Z", to: "2026-11-24T00:00:00.000Z" };
+      const range1d = { from: "2026-11-23T00:00:00.000Z", to: "2026-11-24T00:00:00.000Z" };
+      const identity = { user: "u1", role: "admin" };
+
+      await client.readLogs("fos_usage", range30d, { ...identity, useFosBilling: true });
+      await client.readLogs("fos_usage", range1d, { ...identity, useFosBilling: true });
+      await client.readLogs("fos_usage", range30d, identity);
+
+      expect(jobs).toHaveLength(3);
+      expect(jobs[0].options?.useFosBilling).toBe(true);
+      expect(jobs[1].options?.useFosBilling).toBeUndefined();
+      expect(jobs[2].options?.useFosBilling).toBeUndefined();
+      client.resetOpsLogsClient();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

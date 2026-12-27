@@ -1762,6 +1762,7 @@ export type UsageLogReader = (
     dedupe?: boolean;
     sort?: boolean;
     slim?: boolean;
+    useFosBilling?: boolean;
   },
 ) => Promise<{
   rows: Record<string, unknown>[];
@@ -1846,7 +1847,10 @@ function parseRows(
         typeof row.bytes_deleted_complete === "boolean"
           ? row.bytes_deleted_complete
           : undefined,
-      created_at: deletedKeyCreatedAt(row.caller, row.sample_key),
+      created_at:
+        typeof row.created_at === "number" && Number.isFinite(row.created_at)
+          ? row.created_at
+          : deletedKeyCreatedAt(row.caller, row.sample_key),
       est_cost_usd: num(row, "est_cost_usd", "fos_usage"),
     })),
     api_telemetry: rows(raw.api_telemetry, "api_telemetry", (row) => ({
@@ -1933,6 +1937,7 @@ export async function fetchUsageInput(
     "api_telemetry",
     "cron_runs",
   ] as const;
+  const useFosBilling = now - from > 2 * DAY_MS;
   const settingsPromise = fetchUsageSettings(signal, serviceId);
   // Yield one extra microtask after fetchUsageSettings resolves so a concurrent
   // full-range fos_usage read (or a non-default min_billed_days retry) that awaits
@@ -1952,6 +1957,7 @@ export async function fetchUsageInput(
               columns: FOS_USAGE_COLUMNS,
               rangeProject: true,
               sort: false,
+              ...(useFosBilling ? { useFosBilling: true } : {}),
             }),
           )
         : kind === "api_telemetry"
@@ -1991,13 +1997,66 @@ export async function fetchUsageInput(
     // cron_ticks is retired in compute/cloud; idle ticks are folded into cron_runs.
     cron_ticks: [],
   } as Record<UsageKind, Record<string, unknown>[]>;
+  let fosCoverage = results[0].liveTruncated === false;
+  let parsedRows = parseRows(raw);
+  // A rolled day collapses rows to midnight, so re-read raw when the reconcile snapshot sits inside one.
+  if (useFosBilling && read === readLogs) {
+    const snapshot = reconcileSnapshot(parsedRows.cron_runs);
+    if (snapshot !== null) {
+      const snapshotDayStart = Math.floor(snapshot.at / DAY_MS) * DAY_MS;
+      const snapshotDayEnd = snapshotDayStart + DAY_MS;
+      const hasRolledSnapshotDay =
+        snapshotDayStart >= from &&
+        snapshotDayEnd <= now &&
+        raw.fos_usage.some((row) => {
+          const ts = Number(row.timestamp);
+          return (
+            Number.isFinite(ts) &&
+            ts >= snapshotDayStart &&
+            ts < snapshotDayEnd &&
+            typeof row.event_id !== "string"
+          );
+        });
+      if (hasRolledSnapshotDay) {
+        const snapshotFallback = await read(
+          "fos_usage",
+          {
+            from: new Date(snapshotDayStart).toISOString(),
+            to: new Date(snapshotDayEnd).toISOString(),
+          },
+          {
+            ...resolvedIdentity,
+            ...(serviceId ? { serviceId } : {}),
+            signal,
+            columns: FOS_USAGE_COLUMNS,
+            rangeProject: true,
+            sort: false,
+            useFosBilling: false,
+          },
+        );
+        assertOpsEpoch(startOpsEpoch, signal);
+        raw.fos_usage = [
+          ...raw.fos_usage.filter((row) => {
+            const at = Number(row.timestamp ?? row.started_at);
+            return !Number.isFinite(at) || at < snapshotDayStart || at >= snapshotDayEnd;
+          }),
+          ...snapshotFallback.rows.filter((row) => {
+            const at = Number(row.timestamp ?? row.started_at);
+            return !Number.isFinite(at) || (at >= snapshotDayStart && at < snapshotDayEnd);
+          }),
+        ];
+        fosCoverage = fosCoverage && snapshotFallback.liveTruncated === false;
+        parsedRows = parseRows(raw);
+      }
+    }
+  }
   return {
     now,
     days,
     settings,
-    rows: parseRows(raw),
+    rows: parsedRows,
     telemetryCoverage: {
-      fos_usage: settings.enabled && results[0].liveTruncated === false,
+      fos_usage: settings.enabled && fosCoverage,
       api_telemetry: results[1].liveTruncated === false,
       cron_runs: results[2].liveTruncated === false,
     },

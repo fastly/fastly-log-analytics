@@ -26,6 +26,7 @@ from backend.high_scale.archive import (
     row_matches_serving_domain,
     write_batch_archive_checkpoint,
 )
+from backend.high_scale.ingest_controller import ngwaf_enrichment
 from backend.high_scale.ingest_controller.fos_lister import (
     SourceObjectDescriptor,
     SourceObjectMissingError,
@@ -33,6 +34,7 @@ from backend.high_scale.ingest_controller.fos_lister import (
 )
 from backend.high_scale.ingest_controller.ngwaf_enrichment import (
     _NGWAF_ENRICHMENT_KEY,
+    _apply_high_scale_ngwaf_bots,
     _apply_ngwaf_bot,
     _enrich_high_scale_ngwaf_bots,
     _lookup_high_scale_ngwaf_bots,
@@ -77,6 +79,14 @@ class ArchiveRetryResult:
     acknowledged: int = 0
     failed: int = 0
     released_to_raw: int = 0
+
+
+@dataclass(frozen=True)
+class _ArchivedReplayBundle:
+    events: list[dict[str, Any]]
+    sibling_events: list[dict[str, Any]]
+    native_sources: tuple[tuple[str, str, bytes], ...] | None = None
+    ngwaf_bots: dict[str, tuple[Any, Any, Any]] | None = None
 
 
 class _BatchDecodedLimitExceeded(ValueError):
@@ -157,6 +167,7 @@ class _DeferredArchiveHost(Protocol):
         preferred_keys: tuple[str, ...],
         only_preferred: bool,
     ) -> tuple[Any, ...]: ...
+    def _can_use_derived_rb(self) -> bool: ...
     def _publish_control_manifest(self, manifest: ArchiveManifest, owner_epoch: int) -> None: ...
     def _publish_manifest_publications(
         self,
@@ -168,6 +179,9 @@ class _DeferredArchiveHost(Protocol):
         sibling_events: Sequence[dict[str, Any]],
         *,
         source_keys: Sequence[str] = (),
+        native_sources: Sequence[tuple[str, str, bytes]] | None = None,
+        native_ngwaf_bots: Mapping[str, tuple[Any, Any, Any]] | None = None,
+        transform_version: str | None = None,
     ) -> tuple[PublicationResult, bool, str]: ...
     def _retry_archived_manifest(self, service_id: str, claim: Any, owner_epoch: int) -> str: ...
     def _rebuild_archived_events(
@@ -718,8 +732,9 @@ def retry_archived_manifest(
     manifest_id = claim.manifest_id
     log_extra = {"service_id": service_id, "manifest_id": manifest_id, "sources": len(claim.object_keys)}
     manifest = control.archive_manifest(manifest_id).manifest
+    include_native = manifest.domain == "request" and host._can_use_derived_rb()
     try:
-        events, sibling_events = host._rebuild_archived_events(manifest)
+        bundle = rebuild_archived_replay_bundle(host, manifest, include_native_sources=include_native)
     except (ValueError, KeyError, TypeError) as exc:
         logger.error(
             "high-scale archive publication retry cannot read archive; returning sources to raw ingest",
@@ -740,7 +755,16 @@ def retry_archived_manifest(
     else:
         try:
             _, derived_ok, derived_err = host._publish_manifest_publications(
-                service_id, manifest.domain, manifest_id, claim.publication_epoch, events, sibling_events
+                service_id,
+                manifest.domain,
+                manifest_id,
+                claim.publication_epoch,
+                bundle.events,
+                bundle.sibling_events,
+                source_keys=tuple(entry.key for entry in manifest.sources),
+                native_sources=bundle.native_sources,
+                native_ngwaf_bots=bundle.ngwaf_bots,
+                transform_version=manifest.artifact.transform_version,
             )
         except Exception as exc:
             logger.exception("high-scale archive publication retry failed", extra=log_extra)
@@ -768,15 +792,13 @@ def retry_archived_manifest(
     return "failed"
 
 
-def rebuild_archived_events(
+def rebuild_archived_replay_bundle(
     host: _DeferredArchiveHost,
     manifest: ArchiveManifest,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Re-decode the archived source lines so events match what the original ingest published.
-
-    The rebuilt archive rows must reproduce the manifest's canonical digest, which proves the events are the
-    ones the pending publications were built from; NGWAF enrichment is replayed from the archived marker.
-    """
+    *,
+    include_native_sources: bool = False,
+) -> _ArchivedReplayBundle:
+    """Re-decode archived source lines for replay, optionally capturing raw inputs for native finalize."""
     rows = _read_manifest_rows(manifest, host._archive)
     domain = manifest.domain
     sibling = _RUM_SIBLING_DOMAIN.get(domain)
@@ -785,6 +807,9 @@ def rebuild_archived_events(
     events: list[dict[str, Any]] = []
     sibling_events: list[dict[str, Any]] = []
     markers: dict[tuple[str, int], str] = {}
+    native_sources: list[tuple[str, str, bytes]] | None = (
+        [] if (include_native_sources and domain == "request") else None
+    )
     for entry in manifest.sources:
         lines: dict[int, bytes] = {}
         for row in rows[entry.row_start : entry.row_start + entry.row_count]:
@@ -796,6 +821,8 @@ def rebuild_archived_events(
             if row.get(_NGWAF_ENRICHMENT_KEY) is not None:
                 markers[(entry.key, ordinal)] = str(row[_NGWAF_ENRICHMENT_KEY])
         payload = b"\n".join(lines.get(i, b"") for i in range(max(lines) + 1)) if lines else b""
+        if native_sources is not None:
+            native_sources.append((entry.key, entry.version or entry.checksum, payload))
         source = ArchiveSourceObject(
             manifest.service_id, domain, entry.key, entry.checksum, entry.size_bytes, entry.version
         )
@@ -824,16 +851,67 @@ def rebuild_archived_events(
             sibling_events.extend(e for e in sibling_decoded.events if row_matches_serving_domain(sibling, e))
     if event_digest(rebuilt_rows) != manifest.artifact.canonical_digest:
         raise ValueError("re-decoded archive rows do not match the committed manifest digest")
+    ngwaf_bots: dict[str, tuple[Any, Any, Any]] | None = None
     if domain == "request":
         unmarked: list[dict[str, Any]] = []
+        marked_bots: dict[str, tuple[Any, Any, Any] | None] = {}
+        ngwaf_conflict = False
         for event in events:
-            if not event.get("waf_req_id"):
+            raw_wid = event.get("waf_req_id")
+            if not raw_wid:
                 continue
+            wid = str(raw_wid)
             marker = markers.get((str(event["source_object_key"]), int(event["line_ordinal"])))
             if marker is None:
                 unmarked.append(event)
-            elif bot := json.loads(marker):
+                continue
+            bot = json.loads(marker)
+            if bot:
                 _apply_ngwaf_bot(event, *bot)
-        if unmarked:
+                norm: tuple[Any, Any, Any] | None = (bot[0], bot[1], bot[2])
+            else:
+                norm = None
+            if wid in marked_bots and marked_bots[wid] != norm:
+                ngwaf_conflict = True
+            else:
+                marked_bots[wid] = norm
+        if native_sources is not None:
+            if unmarked and any(str(e["waf_req_id"]) in marked_bots for e in unmarked):
+                ngwaf_conflict = True
+            if ngwaf_conflict:
+                native_sources = None
+                if unmarked:
+                    _enrich_high_scale_ngwaf_bots(tuple(unmarked))
+            else:
+                ngwaf_bots = {wid: bot for wid, bot in marked_bots.items() if bot is not None}
+                unmarked_ids = list(dict.fromkeys(str(e["waf_req_id"]) for e in unmarked))
+                if unmarked_ids:
+                    unmarked_id_set = set(unmarked_ids)
+                    fetched = {
+                        wid: bot
+                        for wid, bot in ngwaf_enrichment._lookup_high_scale_ngwaf_bots_by_ids(unmarked_ids).items()
+                        if wid in unmarked_id_set
+                    }
+                    ngwaf_bots.update(fetched)
+                    _apply_high_scale_ngwaf_bots(unmarked, fetched)
+        elif unmarked:
             _enrich_high_scale_ngwaf_bots(tuple(unmarked))
-    return events, sibling_events
+    return _ArchivedReplayBundle(
+        events=events,
+        sibling_events=sibling_events,
+        native_sources=tuple(native_sources) if native_sources is not None else None,
+        ngwaf_bots=ngwaf_bots,
+    )
+
+
+def rebuild_archived_events(
+    host: _DeferredArchiveHost,
+    manifest: ArchiveManifest,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Re-decode the archived source lines so events match what the original ingest published.
+
+    The rebuilt archive rows must reproduce the manifest's canonical digest, which proves the events are the
+    ones the pending publications were built from; NGWAF enrichment is replayed from the archived marker.
+    """
+    bundle = rebuild_archived_replay_bundle(host, manifest, include_native_sources=False)
+    return bundle.events, bundle.sibling_events
