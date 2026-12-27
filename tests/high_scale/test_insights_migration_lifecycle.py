@@ -729,10 +729,12 @@ def test_scheduled_full_audit_resumes_from_durable_audit_cursor() -> None:
         config=_config(max_hours_per_run=2),
         clock=lambda: NOW,
     ).run_once()
-    assert client.range_reads
-    assert all(
-        start == audit_cursor and end == audit_cursor + timedelta(hours=2) for _, start, end in client.range_reads
-    )
+    assert client.range_reads == [
+        (SERVICE, audit_cursor, audit_cursor + timedelta(hours=1)),
+        (SERVICE, audit_cursor, audit_cursor + timedelta(hours=1)),
+        (SERVICE, audit_cursor + timedelta(hours=1), audit_cursor + timedelta(hours=2)),
+        (SERVICE, audit_cursor + timedelta(hours=1), audit_cursor + timedelta(hours=2)),
+    ]
     state = store.status(SERVICE, MIGRATION_ID)
     assert state is not None
     assert state.audit_hour == audit_cursor + timedelta(hours=2)
@@ -971,7 +973,12 @@ def test_multi_tick_membership_change_audit_does_not_reset_audit_cursor() -> Non
     assert first.membership_version == store.desired_membership.version
     assert first.audit_completed_at is None
     assert first.audit_hour == retention_start + timedelta(hours=2)
-    assert client.range_reads == [(SERVICE, retention_start, retention_start + timedelta(hours=2))] * 2
+    assert client.range_reads == [
+        (SERVICE, retention_start, retention_start + timedelta(hours=1)),
+        (SERVICE, retention_start, retention_start + timedelta(hours=1)),
+        (SERVICE, retention_start + timedelta(hours=1), retention_start + timedelta(hours=2)),
+        (SERVICE, retention_start + timedelta(hours=1), retention_start + timedelta(hours=2)),
+    ]
 
     next_tick = NOW + timedelta(minutes=1)
     store.states[(SERVICE, MIGRATION_ID)] = replace(first, next_run_at=next_tick)
@@ -981,10 +988,12 @@ def test_multi_tick_membership_change_audit_does_not_reset_audit_cursor() -> Non
     assert second is not None
     assert second.audit_hour == retention_start + timedelta(hours=4)
     assert second.audit_completed_at is None
-    assert (
-        client.range_reads
-        == [(SERVICE, retention_start + timedelta(hours=2), retention_start + timedelta(hours=4))] * 2
-    )
+    assert client.range_reads == [
+        (SERVICE, retention_start + timedelta(hours=2), retention_start + timedelta(hours=3)),
+        (SERVICE, retention_start + timedelta(hours=2), retention_start + timedelta(hours=3)),
+        (SERVICE, retention_start + timedelta(hours=3), retention_start + timedelta(hours=4)),
+        (SERVICE, retention_start + timedelta(hours=3), retention_start + timedelta(hours=4)),
+    ]
 
 
 def test_migration_error_logs_redacted_truncated_message(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1035,3 +1044,141 @@ def test_migration_error_logs_redacted_truncated_message(monkeypatch: pytest.Mon
     assert f"{hour:%FT%TZ}" in msg
     assert secret not in msg
     assert len(msg) <= 500
+
+
+def test_membership_version_bump_preserves_completed_audit_state() -> None:
+    audit_cursor = NOW - timedelta(hours=8)
+    audit_done = NOW - timedelta(hours=1)
+    next_audit = NOW + timedelta(hours=23)
+    client = MigrationClickHouse({})
+    store = MemoryMigrationStore()
+    store.desired_membership = ConfiguredMembership("new-version", (SERVICE,))
+    store.states[(SERVICE, MIGRATION_ID)] = MigrationState(
+        service_id=SERVICE,
+        migration_id=MIGRATION_ID,
+        status="monitoring",
+        cursor_hour=NOW - timedelta(hours=1),
+        audit_hour=audit_cursor,
+        next_run_at=NOW,
+        initial_completed_at=NOW - timedelta(days=2),
+        audit_completed_at=audit_done,
+        next_full_audit_at=next_audit,
+        membership_version="old-version",
+        frontier_generation=1,
+    )
+    results = RollupMigrationWorker(
+        client,
+        store,
+        [SERVICE],
+        owner="pod-a",
+        config=_config(),
+        clock=lambda: NOW,
+    ).run_once()
+    assert results[SERVICE].error_kind is None
+    assert client.range_reads == []
+    saved = store.status(SERVICE, MIGRATION_ID)
+    assert saved is not None
+    assert saved.audit_completed_at == audit_done
+    assert saved.audit_hour == audit_cursor
+    assert saved.frontier_generation == 1
+    assert saved.next_full_audit_at == next_audit
+    assert saved.membership_version == "new-version"
+
+
+def test_mid_audit_membership_version_bump_completes_and_stores_latest_version() -> None:
+    client = MigrationClickHouse({})
+    store = MemoryMigrationStore()
+    store.desired_membership = ConfiguredMembership("v1", (SERVICE,))
+    store.states[(SERVICE, MIGRATION_ID)] = MigrationState(
+        service_id=SERVICE,
+        migration_id=MIGRATION_ID,
+        status="monitoring",
+        cursor_hour=NOW - timedelta(hours=1),
+        audit_hour=NOW - timedelta(hours=2),
+        next_run_at=NOW,
+        initial_completed_at=NOW - timedelta(days=2),
+        audit_completed_at=None,
+        membership_version="v1",
+    )
+    client.after_range_plan = lambda: store.provision_desired_membership(
+        MIGRATION_ID,
+        membership_version="v2",
+        service_ids=(SERVICE,),
+    )
+    results = RollupMigrationWorker(
+        client,
+        store,
+        [SERVICE],
+        owner="pod-a",
+        config=_config(max_hours_per_run=2),
+        clock=lambda: NOW,
+    ).run_once()
+    assert results[SERVICE].error_kind is None
+    saved = store.status(SERVICE, MIGRATION_ID)
+    assert saved is not None
+    assert saved.audit_completed_at == NOW
+    assert saved.frontier_generation == 1
+    assert saved.audit_hour == NOW - timedelta(days=1)
+    assert saved.next_full_audit_at == NOW + timedelta(seconds=86400)
+    assert saved.membership_version == "v2"
+
+
+def test_mid_audit_service_removal_raises_runtime_error() -> None:
+    client = MigrationClickHouse({})
+    store = MemoryMigrationStore()
+    store.desired_membership = ConfiguredMembership("v1", (SERVICE,))
+    store.states[(SERVICE, MIGRATION_ID)] = MigrationState(
+        service_id=SERVICE,
+        migration_id=MIGRATION_ID,
+        status="monitoring",
+        cursor_hour=NOW - timedelta(hours=1),
+        audit_hour=NOW - timedelta(hours=2),
+        next_run_at=NOW,
+        initial_completed_at=NOW - timedelta(days=2),
+        audit_completed_at=None,
+        membership_version="v1",
+    )
+    client.after_range_plan = lambda: store.provision_desired_membership(
+        MIGRATION_ID,
+        membership_version="v2",
+        service_ids=("other-svc",),
+    )
+    results = RollupMigrationWorker(
+        client,
+        store,
+        [SERVICE],
+        owner="pod-a",
+        config=_config(max_hours_per_run=2),
+        clock=lambda: NOW,
+    ).run_once()
+    assert results[SERVICE].error_kind == "RuntimeError"
+    saved = store.status(SERVICE, MIGRATION_ID)
+    assert saved is not None
+    assert saved.audit_completed_at is None
+
+
+def test_repair_hours_plans_in_one_hour_chunks() -> None:
+    start_hour = NOW - timedelta(hours=5)
+    expected_hours = [start_hour + timedelta(hours=offset) for offset in range(4)]
+    client = MigrationClickHouse({})
+    store = MemoryMigrationStore()
+    store.states[(SERVICE, MIGRATION_ID)] = MigrationState(
+        service_id=SERVICE,
+        migration_id=MIGRATION_ID,
+        status="pending",
+        cursor_hour=start_hour,
+        audit_hour=NOW - timedelta(days=1),
+        next_run_at=NOW,
+    )
+    results = RollupMigrationWorker(
+        client,
+        store,
+        [SERVICE],
+        owner="pod-a",
+        config=_config(max_hours_per_run=4),
+        clock=lambda: NOW,
+    ).run_once()
+    assert results[SERVICE].error_kind is None
+    assert client.range_reads == [
+        (SERVICE, hour, hour + timedelta(hours=1)) for hour in expected_hours for _ in range(2)
+    ]

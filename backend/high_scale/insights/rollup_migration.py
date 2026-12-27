@@ -486,13 +486,14 @@ class RollupMigrationWorker:
                 if desired_membership is not None and service_id in desired_membership.service_ids
                 else None
             )
-            membership_changed = desired_version is not None and state.membership_version != desired_version
-            audit_cursor = retention_start if membership_changed else max(state.audit_hour, retention_start)
+            initial_enrollment = desired_version is not None and state.membership_version is None
+            audit_cursor = retention_start if initial_enrollment else max(state.audit_hour, retention_start)
             audit_completed_at = state.audit_completed_at
             frontier_generation = state.frontier_generation if audit_completed_at is not None else None
-            if membership_changed:
+            if initial_enrollment:
                 audit_completed_at = None
                 frontier_generation = None
+            persisted_membership_version = desired_version
             next_full_audit_at = state.next_full_audit_at
             audit_hours: list[datetime] = []
             audit_due = (
@@ -513,8 +514,9 @@ class RollupMigrationWorker:
                 if watermark is None:
                     raise RuntimeError("audit completed without a settled watermark")
                 current_membership = self.store.configured_membership(MIGRATION_ID, now=self.clock())
-                if current_membership is None or current_membership.version != desired_version:
+                if current_membership is None or service_id not in current_membership.service_ids:
                     raise RuntimeError("desired migration membership changed during full audit")
+                persisted_membership_version = current_membership.version
                 audit_completed_at = now
                 frontier_generation = watermark.generation
                 audit_cursor = retention_start
@@ -531,8 +533,8 @@ class RollupMigrationWorker:
                 audit_completed_at=audit_completed_at,
                 next_full_audit_at=next_full_audit_at,
                 membership_version=(
-                    desired_version
-                    if (desired_version is not None and (audit_completed_at is not None or audit_due))
+                    persisted_membership_version
+                    if (persisted_membership_version is not None and (audit_completed_at is not None or audit_due))
                     else state.membership_version
                 ),
                 frontier_generation=frontier_generation,
@@ -614,7 +616,7 @@ class RollupMigrationWorker:
 
         changed = 0
         fence()
-        for plan in plan_hours(self.client, service_id, hours, chunk_hours=4):
+        for plan in plan_hours(self.client, service_id, hours, chunk_hours=1):
             if not plan.to_delete and not plan.to_insert:
                 continue
 
