@@ -1940,4 +1940,158 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
     expect(res?.summary.total_requests).toBe(283);
     expect(fetchedKeys.some((k) => k.includes("zero.parquet"))).toBe(false);
   });
+
+  it("coalesces queryCmcdAggregatesChunked into <= 3 SQL scans per chunk (<= 2 breakdown-only) with exact parity across empty, partial, null, and multi-chunk inputs", async () => {
+    const countEngine = (engine: DuckDBAnalyticalEngine, log: string[]) => {
+      const ctx = engine.readContext();
+      return {
+        ...ctx,
+        executeSql: async <T = Record<string, unknown>>(sql: string, params?: unknown[], signal?: AbortSignal) => {
+          if (!/^DESCRIBE\b/i.test(sql.trim())) log.push(sql);
+          return ctx.executeSql<T>(sql, params, signal);
+        },
+      };
+    };
+
+    const chunk1 = new DuckDBAnalyticalEngine();
+    const chunk2 = new DuckDBAnalyticalEngine();
+    const emptyChunk = new DuckDBAnalyticalEngine();
+    const merged = new DuckDBAnalyticalEngine();
+    const partialChunk = new DuckDBAnalyticalEngine();
+    try {
+      const insertSql = (scope: string, rows: string) => `
+        INSERT INTO requests (
+          scoped_key, ts_ms, "timestamp", geo_country, client_asn, as_name,
+          cmcd_sid, cmcd_cid, cmcd_br, cmcd_tb, cmcd_bl, cmcd_bs, cmcd_mtp,
+          cmcd_ot, cmcd_sf, cmcd_st, cmcd_su, ttfb_ms
+        ) VALUES ${rows.replaceAll("$S", scope)}
+      `;
+      const rows1 = `
+        ('$S', 1700000040000, epoch_ms(1700000040000)::TIMESTAMPTZ, 'US', 15169, 'Google', 's1', 'show-a', 1500, 3000, 4000, FALSE, 8000, 'v', 'h', 'l', TRUE, 20.0),
+        ('$S', 1700000100000, epoch_ms(1700000100000)::TIMESTAMPTZ, 'US', 15169, 'Google', 's1', 'show-a', 3000, 6000, 2000, TRUE, 4000, 'v', 'h', 'l', FALSE, 15.0),
+        ('$S', 1700000120000, epoch_ms(1700000120000)::TIMESTAMPTZ, 'CA', 64500, 'Example', 's2', 'show-b', 800, 2000, 6000, FALSE, 5000, 'a', 'd', 'v', NULL, NULL),
+        ('$S', 1700000140000, epoch_ms(1700000140000)::TIMESTAMPTZ, '', NULL, NULL, 's3', NULL, NULL, NULL, NULL, NULL, NULL, '', '', '', FALSE, NULL)
+      `;
+      const rows2 = `
+        ('$S', 1700000340000, epoch_ms(1700000340000)::TIMESTAMPTZ, 'US', 15169, 'Google', 's1', 'show-a', 6000, 6000, 5000, FALSE, 12000, 'v', 'h', 'l', FALSE, 10.0),
+        ('$S', 1700000400000, epoch_ms(1700000400000)::TIMESTAMPTZ, 'GB', 3356, 'Level3', 's4', 'show-c', 12000, 12000, 1000, TRUE, 6000, 'v', 'd', 'v', TRUE, 40.0),
+        ('$S', 1700000460000, epoch_ms(1700000460000)::TIMESTAMPTZ, 'CA', 64500, 'Example', 's2', 'show-b', 2000, 4000, 3000, FALSE, 9000, 'v', 'd', 'v', FALSE, 18.0)
+      `;
+      await chunk1.executeSql(insertSql("c1", rows1));
+      await chunk2.executeSql(insertSql("c2", rows2));
+      await merged.executeSql(insertSql("c1", rows1));
+      await merged.executeSql(insertSql("c2", rows2));
+      await partialChunk.executeSql(`
+        INSERT INTO requests (scoped_key, ts_ms, "timestamp", cmcd_sid, cmcd_br, cmcd_bl, cmcd_bs, cmcd_st)
+        VALUES
+          ('p1', 1700000040000, epoch_ms(1700000040000)::TIMESTAMPTZ, 'sp1', 1200, 5000, FALSE, 'v'),
+          ('p1', 1700000080000, epoch_ms(1700000080000)::TIMESTAMPTZ, 'sp2', 6000, 1000, TRUE, 'l')
+      `);
+
+      const baseParams = {
+        start_time: new Date(1_700_000_000_000).toISOString(),
+        end_time: new Date(1_700_000_600_000).toISOString(),
+        bucket_seconds: 300,
+        available: true,
+      };
+      const chunks = [chunk1, chunk2, emptyChunk];
+      const sqlsPerChunk: string[][] = [];
+      const chunked = await cmcdModule.queryCmcdAggregatesChunked(baseParams, async (onChunk) => {
+        for (const c of chunks) {
+          const log: string[] = [];
+          sqlsPerChunk.push(log);
+          await onChunk(countEngine(c, log));
+        }
+      });
+      expect(sqlsPerChunk).toHaveLength(3);
+      expect(sqlsPerChunk[0].length).toBeLessThanOrEqual(3);
+      expect(sqlsPerChunk[1].length).toBeLessThanOrEqual(3);
+      expect(sqlsPerChunk[2]).toHaveLength(1);
+
+      const raw = await queryCmcdAggregates({ ...baseParams, engine: merged.readContext() });
+      const stripApproxQuantiles = (data: ReturnType<typeof emptyCmcdAggregates>) => ({
+        ...data,
+        overview: { ...data.overview, median_throughput: null },
+        buffer_health_ts: data.buffer_health_ts.map((r) => ({
+          ...r, p10_buffer_ms: null, p50_buffer: null, p50_buffer_ms: null, p95_buffer: null,
+        })),
+        throughput_ts: data.throughput_ts.map((r) => ({
+          ...r, p50: null, p95: null, p99: null,
+        })),
+        rebuffer_by_country: data.rebuffer_by_country.map((r) => ({
+          ...r, median_throughput: null,
+        })),
+      });
+      expect(stripApproxQuantiles(chunked)).toEqual(stripApproxQuantiles(raw));
+      // Verify TDigest quantiles are populated and strictly agree with single-chunk exactness (22:10 has 1 video row).
+      expect(chunked.buffer_health_ts[0]).toEqual(raw.buffer_health_ts[0]);
+      expect(chunked.throughput_ts[0]).toEqual(raw.throughput_ts[0]);
+      expect(chunked.overview.median_throughput).toBeGreaterThan(0);
+      expect(chunked.rebuffer_by_country.map((r) => r.median_throughput)).toEqual(
+        raw.rebuffer_by_country.map((r) => expect.closeTo(Number(r.median_throughput), -3)),
+      );
+      expect(chunked.buffer_health_ts[1].p50_buffer).toBe(raw.buffer_health_ts[1].p50_buffer);
+      expect(chunked.throughput_ts[1].p50).toBe(raw.throughput_ts[1].p50);
+
+      // Breakdown-only residual sections (<= 2 scans, no QUANTILE_CONT):
+      const bdSqls: string[] = [];
+      const bdSections = ["bitrate_ladder", "stream_type_dist"] as const;
+      const bdCombined = await cmcdModule.queryCmcdAggregatesChunked(
+        { ...baseParams, sections: [...bdSections] },
+        async (onChunk) => onChunk(countEngine(chunk1, bdSqls)),
+      );
+      expect(bdSqls.length).toBeLessThanOrEqual(2);
+      expect(bdSqls.some((sql) => sql.includes("QUANTILE_CONT"))).toBe(false);
+      const bdLadder = await cmcdModule.queryCmcdAggregatesChunked(
+        { ...baseParams, sections: ["bitrate_ladder"] },
+        async (onChunk) => onChunk(chunk1.readContext()),
+      );
+      const bdSt = await cmcdModule.queryCmcdAggregatesChunked(
+        { ...baseParams, sections: ["stream_type_dist"] },
+        async (onChunk) => onChunk(chunk1.readContext()),
+      );
+      expect(bdCombined.bitrate_ladder).toEqual(bdLadder.bitrate_ladder);
+      expect(bdCombined.stream_type_dist).toEqual(bdSt.stream_type_dist);
+
+      // Breakdown-only when requested axis has zero populated values -> 1 scan only:
+      const emptyAxisSqls: string[] = [];
+      const emptyAxisRes = await cmcdModule.queryCmcdAggregatesChunked(
+        { ...baseParams, sections: ["top_content"] },
+        async (onChunk) => onChunk(countEngine(partialChunk, emptyAxisSqls)),
+      );
+      expect(emptyAxisSqls).toHaveLength(1);
+      expect(emptyAxisRes.top_content).toEqual([]);
+
+      // Mixed cmcd_ot presence (partialChunk has no cmcd_ot, chunk2 has cmcd_ot):
+      const mixedSqls: string[][] = [];
+      const mixedChunked = await cmcdModule.queryCmcdAggregatesChunked(baseParams, async (onChunk) => {
+        for (const c of [partialChunk, chunk2]) {
+          const log: string[] = [];
+          mixedSqls.push(log);
+          await onChunk(countEngine(c, log));
+        }
+      });
+      expect(mixedSqls[0].length).toBeLessThanOrEqual(3);
+      expect(mixedSqls[1].length).toBeLessThanOrEqual(3);
+      await partialChunk.executeSql(insertSql("c2", rows2));
+      const mixedRaw = await queryCmcdAggregates({ ...baseParams, engine: partialChunk.readContext() });
+      expect(mixedChunked.overview).toEqual(mixedRaw.overview);
+      expect(mixedChunked.summary).toEqual(mixedRaw.summary);
+      expect(mixedChunked.object_type_dist).toEqual(mixedRaw.object_type_dist);
+      expect(mixedChunked.streaming_format_dist).toEqual(mixedRaw.streaming_format_dist);
+      expect(mixedChunked.stream_type_dist).toEqual(mixedRaw.stream_type_dist);
+
+      // Empty-only chunks:
+      const emptyRes = await cmcdModule.queryCmcdAggregatesChunked(baseParams, async (onChunk) => {
+        await onChunk(emptyChunk.readContext());
+      });
+      expect(emptyRes).toEqual(emptyCmcdAggregates(true));
+    } finally {
+      await chunk1.reset();
+      await chunk2.reset();
+      await emptyChunk.reset();
+      await merged.reset();
+      await partialChunk.reset();
+    }
+  });
 });

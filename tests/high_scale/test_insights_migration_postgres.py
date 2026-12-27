@@ -7,7 +7,12 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
 from backend import config as service_config
-from backend.high_scale.insights.rollup_migration import MIGRATION_ID, PostgresMigrationStore
+from backend.high_scale.insights.rollup_migration import (
+    MIGRATION_ID,
+    LeaseLostError,
+    PostgresMigrationStore,
+    StaleFrontierError,
+)
 from backend.high_scale.postgres_control import AUTHORITATIVE_MEMBERSHIP_SYNC_DDL, PostgresControlPlane
 from backend.high_scale.postgres_control.control_plane import SOURCE_FRONTIER_LOCK_SEED
 
@@ -288,3 +293,115 @@ def test_postgres_migration_save_accepts_null_and_bigint_frontier_generation() -
     store.save(lease2, replace(lease2.state, status="monitoring", next_run_at=due, frontier_generation=settled[1]))
     loaded = store.status(service_id, MIGRATION_ID)
     assert loaded is not None and loaded.frontier_generation == settled[1]
+
+
+def test_postgres_migration_save_distinguishes_stale_frontier_from_lost_lease() -> None:
+    from dataclasses import replace
+
+    import pytest
+
+    control = PostgresControlPlane()
+    control.create_schema()
+    store = PostgresMigrationStore(control)
+    service_id = f"save-race-{uuid.uuid4().hex}"
+    now = datetime.now(UTC)
+    due = now - timedelta(minutes=1)
+    cutoff = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=2)
+
+    owner = control.initialize_owner(service_id, owner="high_scale", source_cursor="initial")
+    settled = control.advance_settled_watermark(
+        service_id,
+        "request",
+        settled_through=cutoff,
+        source_cursor="terminal:gen1",
+        expected_owner="high_scale",
+        expected_owner_epoch=owner.owner_epoch,
+    )
+    assert settled is not None
+
+    lease = store.claim(
+        service_id,
+        MIGRATION_ID,
+        owner="pod-a",
+        initial_cursor=now - timedelta(days=1),
+        lease_seconds=300,
+        now=now,
+    )
+    assert lease is not None
+
+    key = f"raw/request/{cutoff:%Y-%m-%dT%H:%M:%S}/late.log"
+    control.discover_source(
+        service_id,
+        "request",
+        key,
+        "late-checksum",
+        expected_owner="high_scale",
+        expected_owner_epoch=owner.owner_epoch,
+    )
+    with pytest.raises(StaleFrontierError, match="stale Insights migration frontier"):
+        store.save(
+            lease,
+            replace(lease.state, status="monitoring", next_run_at=due, frontier_generation=settled[1]),
+        )
+
+    store.save(
+        lease,
+        replace(lease.state, status="pending", next_run_at=due, frontier_generation=None),
+    )
+
+    with control.transaction() as connection:
+        connection.execute(
+            "UPDATE high_scale_source_objects SET status='acknowledged' WHERE service_id=%s",
+            (service_id,),
+        )
+    advanced = control.advance_settled_watermark(
+        service_id,
+        "request",
+        settled_through=cutoff,
+        source_cursor="terminal:gen2",
+        expected_owner="high_scale",
+        expected_owner_epoch=owner.owner_epoch,
+    )
+    assert advanced is not None and advanced[1] > settled[1]
+
+    lease2 = store.claim(
+        service_id,
+        MIGRATION_ID,
+        owner="pod-a",
+        initial_cursor=now - timedelta(days=1),
+        lease_seconds=300,
+        now=now,
+    )
+    assert lease2 is not None
+    with pytest.raises(StaleFrontierError, match="stale Insights migration frontier"):
+        store.save(
+            lease2,
+            replace(lease2.state, status="monitoring", next_run_at=due, frontier_generation=settled[1]),
+        )
+
+    with control.transaction() as connection:
+        connection.execute(
+            "UPDATE high_scale_migration_state SET lease_until = clock_timestamp() - interval '1 second' "
+            "WHERE service_id=%s AND migration_id=%s",
+            (service_id, MIGRATION_ID),
+        )
+    with pytest.raises(LeaseLostError, match="stale Insights migration lease"):
+        store.save(
+            lease2,
+            replace(lease2.state, status="monitoring", next_run_at=due, frontier_generation=advanced[1]),
+        )
+
+    lease3 = store.claim(
+        service_id,
+        MIGRATION_ID,
+        owner="pod-b",
+        initial_cursor=now - timedelta(days=1),
+        lease_seconds=300,
+        now=now,
+    )
+    assert lease3 is not None
+    with pytest.raises(LeaseLostError, match="stale Insights migration lease"):
+        store.save(
+            lease2,
+            replace(lease2.state, status="monitoring", next_run_at=due, frontier_generation=advanced[1]),
+        )

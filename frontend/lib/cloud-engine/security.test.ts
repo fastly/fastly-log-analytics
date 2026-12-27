@@ -1135,4 +1135,215 @@ describe("security cloud-engine module (F20)", () => {
     expect(proxiesSql).not.toContain("evaluated AS MATERIALIZED (");
     expect(verifiedBotsSql).toContain("CONTAINS(LOWER(CAST(waf_sig AS VARCHAR)), 'verified-bot.')");
   });
+
+  it("coalesces chunked security scans to <= 6 SQL scans per chunk with exact single-section parity across empty, partial, null, and multi-chunk inputs", async () => {
+    const { executeSecurityAggregatesChunked } = await import("./security");
+    const countChunk = (ctx: ReturnType<DuckDBAnalyticalEngine["readContext"]>, log: string[]) => ({
+      ...ctx,
+      querySql: async <T = Record<string, unknown>>(sql: string, params?: unknown[], signal?: AbortSignal) => {
+        log.push(sql);
+        return ctx.querySql<T>(sql, params, signal);
+      },
+      executeSql: async <T = Record<string, unknown>>(sql: string, params?: unknown[], signal?: AbortSignal) => {
+        log.push(sql);
+        return ctx.executeSql<T>(sql, params, signal);
+      },
+      forEachRow: (sql: string, visit: (row: Record<string, unknown>) => void, signal?: AbortSignal) => {
+        log.push(sql);
+        return ctx.forEachRow(sql, visit, signal);
+      },
+    });
+
+    const chunk1 = new DuckDBAnalyticalEngine();
+    const chunk2 = new DuckDBAnalyticalEngine();
+    const emptyChunk = new DuckDBAnalyticalEngine();
+    const partialNoBots = new DuckDBAnalyticalEngine();
+    try {
+      const googlebot = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)";
+      const chrome = "Mozilla/5.0 (Macintosh) Chrome/130.0.0.0 Safari/537.36";
+      await chunk1.executeSql(`
+        INSERT INTO requests (
+          scoped_key, ts_ms, "timestamp", ip, tls_ciphers_sha, tls_cipher,
+          req_header_bytes, conn_requests, is_ipv6, p_type, waf_sig, ua, referer, resp_bytes,
+          tcpi_min_rtt, tcpi_rtt, lat, lon, pop, asn, country, city
+        ) VALUES
+          ('c1', 1700000000000, epoch_ms(1700000000000), '198.51.100.1', 'fp-1', 'TLS_AES_128_GCM_SHA256', 128, 1, TRUE, 'H', 'VERIFIED-BOT.googlebot', '${googlebot}', NULL, 1000, 5000, 60000, -33.8688, 151.2093, 'SJC', 13335, 'AU', 'Sydney'),
+          ('c1', 1700000100000, epoch_ms(1700000100000), '198.51.100.2', 'fp-2', 'ECDHE-RSA-AES128-GCM-SHA256', 2048, 3, FALSE, 'hosting', NULL, 'curl/8.4.0', NULL, 200, 15000, 20000, 37.33, -121.89, 'SJC', 15169, 'US', 'San Jose'),
+          ('c1', 1700000200000, epoch_ms(1700000200000), '198.51.100.3', '', '', NULL, 0, NULL, NULL, 'SQLI', '${chrome}', 'https://www.google.com/search?q=a', 300, NULL, NULL, NULL, NULL, NULL, NULL, 'US', NULL),
+          ('c1', 1700000300000, epoch_ms(1700000300000), '', NULL, 'TLS_AES_128_GCM_SHA256', 5000, 12, TRUE, '', NULL, NULL, NULL, 50, NULL, NULL, NULL, NULL, NULL, NULL, 'US', NULL)
+      `);
+      await chunk2.executeSql(`
+        INSERT INTO requests (
+          scoped_key, ts_ms, "timestamp", ip, tls_ciphers_sha, tls_cipher,
+          req_header_bytes, conn_requests, is_ipv6, p_type, waf_sig, ua, referer, resp_bytes,
+          tcpi_min_rtt, tcpi_rtt, lat, lon, pop, asn, country, city
+        ) VALUES
+          ('c2', 1700000400000, epoch_ms(1700000400000), '198.51.100.1', 'fp-1', 'TLS_AES_256_GCM_SHA384', 40000, 150, TRUE, 'A', 'VERIFIED-BOT.bingbot', '${googlebot}', NULL, 800, 4000, 80000, -33.8688, 151.2093, 'SJC', 13335, 'AU', 'Sydney'),
+          ('c2', 1700003700000, epoch_ms(1700003700000), '198.51.100.4', 'fp-3', NULL, 600, 25, FALSE, 'H', 'VERIFIED-BOT.googlebot', '${chrome}', 'https://www.google.com/', 400, 3000, 60000, 37.33, -121.89, 'SJC', 13335, 'US', 'San Jose'),
+          ('c2', 1700003800000, epoch_ms(1700003800000), '198.51.100.2', 'fp-2', 'ECDHE-RSA-AES128-GCM-SHA256', 9000, NULL, NULL, 'vpn', NULL, 'ExampleSpider/1.0', NULL, 1500, NULL, NULL, NULL, NULL, NULL, NULL, 'US', NULL)
+      `);
+      await partialNoBots.executeSql(`
+        INSERT INTO requests (scoped_key, ts_ms, "timestamp", ip, tls_ciphers_sha, req_header_bytes, ua, is_ipv6)
+        VALUES
+          ('p1', 1700000000000, epoch_ms(1700000000000), '203.0.113.1', 'fp-only', 512, '${chrome}', TRUE),
+          ('p1', 1700000100000, epoch_ms(1700000100000), '203.0.113.2', NULL, 1024, '${chrome}', FALSE)
+      `);
+
+      const allSections = [
+        "tls_fingerprints",
+        "tls_ciphers",
+        "fingerprint_coverage",
+        "req_size_dist",
+        "top_ips_header",
+        "conn_reuse_dist",
+        "ipv6_adoption",
+        "proxy_dist",
+        "verified_bots_ts",
+        "wellknown_bots",
+        "bot_efficiency",
+        "top_bots",
+        "proxies",
+      ] as const;
+      const baseReq = {
+        start_time: "2023-11-14T22:00:00Z",
+        end_time: "2023-11-15T00:00:00Z",
+        bucket_seconds: 300,
+      };
+      const chunks = [chunk1, chunk2, emptyChunk];
+
+      const singleMerged: Record<string, unknown> = {};
+      for (const sec of allSections) {
+        const res = await executeSecurityAggregatesChunked(
+          { ...baseReq, sections: [sec] },
+          async (onChunk) => {
+            for (const c of chunks) await onChunk(c.readContext());
+          },
+        );
+        Object.assign(singleMerged, res);
+      }
+
+      const sqlsPerChunk: string[][] = [];
+      const combined = await executeSecurityAggregatesChunked(
+        { ...baseReq, sections: [...allSections] },
+        async (onChunk) => {
+          for (const c of chunks) {
+            const log: string[] = [];
+            sqlsPerChunk.push(log);
+            await onChunk(countChunk(c.readContext(), log));
+          }
+        },
+      );
+      expect(combined).toEqual(singleMerged);
+      expect(sqlsPerChunk).toHaveLength(3);
+      expect(sqlsPerChunk[0].length).toBeLessThanOrEqual(6);
+      expect(sqlsPerChunk[1].length).toBeLessThanOrEqual(6);
+      expect(sqlsPerChunk[2].length).toBeLessThanOrEqual(6);
+
+      // Partial chunk with no matching known-bot UAs and missing tls_cipher:
+      const partialSingle: Record<string, unknown> = {};
+      for (const sec of allSections) {
+        Object.assign(
+          partialSingle,
+          await executeSecurityAggregatesChunked(
+            { ...baseReq, sections: [sec] },
+            async (onChunk) => onChunk(partialNoBots.readContext()),
+          ),
+        );
+      }
+      const partialSqls: string[] = [];
+      const partialCombined = await executeSecurityAggregatesChunked(
+        { ...baseReq, sections: [...allSections] },
+        async (onChunk) => onChunk(countChunk(partialNoBots.readContext(), partialSqls)),
+      );
+      expect(partialCombined).toEqual(partialSingle);
+      expect(partialSqls.length).toBeLessThanOrEqual(5);
+
+      // wellknown_bots + top_bots without bot_efficiency shares the top-UA scan:
+      const botPairSqls: string[] = [];
+      const botPair = await executeSecurityAggregatesChunked(
+        { ...baseReq, sections: ["wellknown_bots", "top_bots"] },
+        async (onChunk) => onChunk(countChunk(chunk1.readContext(), botPairSqls)),
+      );
+      expect(botPair.wellknown_bots).toEqual(singleMerged.wellknown_bots ? (await executeSecurityAggregatesChunked(
+        { ...baseReq, sections: ["wellknown_bots"] },
+        async (onChunk) => onChunk(chunk1.readContext()),
+      )).wellknown_bots : []);
+      expect(botPair.bots).toEqual((await executeSecurityAggregatesChunked(
+        { ...baseReq, sections: ["top_bots"] },
+        async (onChunk) => onChunk(chunk1.readContext()),
+      )).bots);
+      expect(botPairSqls).toHaveLength(2);
+
+      // Empty-only chunk run produces identical empty/zero sections:
+      const emptyCombined = await executeSecurityAggregatesChunked(
+        { ...baseReq, sections: [...allSections] },
+        async (onChunk) => onChunk(emptyChunk.readContext()),
+      );
+      const emptySingle: Record<string, unknown> = {};
+      for (const sec of allSections) {
+        Object.assign(
+          emptySingle,
+          await executeSecurityAggregatesChunked(
+            { ...baseReq, sections: [sec] },
+            async (onChunk) => onChunk(emptyChunk.readContext()),
+          ),
+        );
+      }
+      expect(emptyCombined).toEqual(emptySingle);
+    } finally {
+      await chunk1.reset();
+      await chunk2.reset();
+      await emptyChunk.reset();
+      await partialNoBots.reset();
+    }
+  });
+
+  it("coalesces top_ips_header with fingerprint_coverage while matching standalone tie/null handling", async () => {
+    const { executeSecurityAggregatesChunked } = await import("./security");
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      await engine.executeSql(`
+        INSERT INTO requests (scoped_key, ts_ms, "timestamp", ip, tls_ciphers_sha, req_header_bytes)
+        VALUES
+          ('hdr', 1700000000000, epoch_ms(1700000000000), '192.0.2.1', 'fp-1', 100),
+          ('hdr', 1700000001000, epoch_ms(1700000001000), '192.0.2.1', 'fp-1', 900),
+          ('hdr', 1700000002000, epoch_ms(1700000002000), '', 'fp-2', 5000),
+          ('hdr', 1700000003000, epoch_ms(1700000003000), NULL, NULL, 9999),
+          ('hdr', 1700000004000, epoch_ms(1700000004000), '192.0.2.2', 'fp-3', NULL),
+          ${Array.from({ length: 12 }, (_, i) => `('hdr', ${1700000010000 + i}, epoch_ms(${1700000010000 + i}), '198.51.100.${i + 1}', 'fp', ${(i + 1) * 1000})`).join(",")}
+      `);
+      const baseReq = { start_time: "2023-11-14T22:00:00Z", end_time: "2023-11-14T23:00:00Z" };
+      const log: string[] = [];
+      const ctx = engine.readContext();
+      const counted = {
+        ...ctx,
+        querySql: async <T = Record<string, unknown>>(sql: string, params?: unknown[], signal?: AbortSignal) => {
+          log.push(sql);
+          return ctx.querySql<T>(sql, params, signal);
+        },
+        executeSql: async <T = Record<string, unknown>>(sql: string, params?: unknown[], signal?: AbortSignal) => {
+          log.push(sql);
+          return ctx.executeSql<T>(sql, params, signal);
+        },
+      };
+      const combined = await executeSecurityAggregatesChunked(
+        { ...baseReq, sections: ["fingerprint_coverage", "top_ips_header"] },
+        async (onChunk) => onChunk(counted),
+      );
+      const fpOnly = await executeSecurityAggregatesChunked(
+        { ...baseReq, sections: ["fingerprint_coverage"] },
+        async (onChunk) => onChunk(ctx),
+      );
+      const hdrOnly = await executeSecurityAggregatesChunked(
+        { ...baseReq, sections: ["top_ips_header"] },
+        async (onChunk) => onChunk(ctx),
+      );
+      expect(log).toHaveLength(1);
+      expect(combined.fingerprint_coverage).toEqual(fpOnly.fingerprint_coverage);
+      expect(combined.top_ips_header).toEqual(hdrOnly.top_ips_header);
+      expect(combined.top_ips_header).toHaveLength(10);
+    } finally {
+      await engine.reset();
+    }
+  });
 });

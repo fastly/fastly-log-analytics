@@ -15,11 +15,13 @@ from backend.high_scale.insights.rollup import ROLLUP_SHAPES
 from backend.high_scale.insights.rollup_migration import (
     MIGRATION_ID,
     ConfiguredMembership,
+    LeaseLostError,
     MigrationConfig,
     MigrationLease,
     MigrationState,
     RollupMigrationWorker,
     SettledWatermark,
+    StaleFrontierError,
     migration_status_snapshot,
     start_rollup_migration_worker,
 )
@@ -100,11 +102,12 @@ class MemoryMigrationStore:
     def save(self, lease: MigrationLease, state: MigrationState) -> None:
         with self._lock:
             current = self.states[(state.service_id, state.migration_id)]
-            assert current.lease_owner == lease.owner and current.lease_generation == lease.generation
+            if current.lease_owner != lease.owner or current.lease_generation != lease.generation:
+                raise LeaseLostError("stale Insights migration lease")
             if state.frontier_generation is not None:
                 frontier = self.watermarks.get(state.service_id)
                 if frontier is None or frontier.generation != state.frontier_generation:
-                    raise RuntimeError("stale Insights migration frontier")
+                    raise StaleFrontierError("stale Insights migration frontier")
             self.states[(state.service_id, state.migration_id)] = replace(
                 state,
                 lease_owner=None,
@@ -902,6 +905,278 @@ def test_postgres_migration_store_save_casts_nullable_frontier_generation() -> N
     sql, _params = recorded[0]
     assert "%s::bigint IS NULL" in sql
     assert "generation=%s::bigint" in sql
+
+
+@pytest.mark.parametrize(
+    ("frontier_generation", "lease_row", "expected_exc", "expected_msg"),
+    [
+        (1, (1,), StaleFrontierError, "stale Insights migration frontier"),
+        (1, None, LeaseLostError, "stale Insights migration lease"),
+        (None, (1,), LeaseLostError, "stale Insights migration lease"),
+        (None, None, LeaseLostError, "stale Insights migration lease"),
+    ],
+)
+def test_postgres_migration_store_save_distinguishes_frontier_vs_lease_errors(
+    frontier_generation: int | None,
+    lease_row: tuple[int] | None,
+    expected_exc: type[Exception],
+    expected_msg: str,
+) -> None:
+    from contextlib import contextmanager
+
+    from backend.high_scale.insights.rollup_migration import PostgresMigrationStore
+
+    recorded: list[tuple[str, tuple[Any, ...]]] = []
+
+    class _Result:
+        def __init__(self, rowcount: int, row: tuple[int] | None = None) -> None:
+            self.rowcount = rowcount
+            self._row = row
+
+        def fetchone(self) -> tuple[int] | None:
+            return self._row
+
+    class _Conn:
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _Result:
+            recorded.append((sql, params))
+            if sql.startswith("UPDATE "):
+                return _Result(rowcount=0)
+            return _Result(rowcount=1 if lease_row is not None else 0, row=lease_row)
+
+    class _Control:
+        @contextmanager
+        def transaction(self):
+            yield _Conn()
+
+    store = PostgresMigrationStore(_Control())  # type: ignore[arg-type]
+    state = MigrationState(
+        service_id=SERVICE,
+        migration_id=MIGRATION_ID,
+        status="monitoring",
+        cursor_hour=NOW,
+        audit_hour=NOW,
+        next_run_at=NOW + timedelta(minutes=1),
+        frontier_generation=frontier_generation,
+    )
+    lease = MigrationLease(state=state, owner="pod-a", generation=1)
+
+    with pytest.raises(expected_exc, match=expected_msg):
+        store.save(lease, state)
+
+    assert len(recorded) == 2
+    assert recorded[1][0].startswith("SELECT 1 FROM high_scale_migration_state")
+
+
+def test_save_frontier_race_logs_warning_and_reschedules_without_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    class _CaptureLogger:
+        def debug(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def info(self, event: str, **kwargs: Any) -> None:
+            events.append((event, kwargs))
+
+        def warning(self, event: str, **kwargs: Any) -> None:
+            events.append((event, kwargs))
+
+        def error(self, event: str, **kwargs: Any) -> None:
+            events.append((event, kwargs))
+
+    monkeypatch.setattr(migration_module, "_logger", _CaptureLogger())
+
+    class _RacingFrontierStore(MemoryMigrationStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.raced = False
+
+        def save(self, lease: MigrationLease, state: MigrationState) -> None:
+            if not self.raced and state.frontier_generation is not None:
+                self.raced = True
+                self.watermarks[SERVICE] = SettledWatermark(SERVICE, "request", NOW, 2)
+            super().save(lease, state)
+
+    store = _RacingFrontierStore()
+    assert store.desired_membership is not None
+    store.states[(SERVICE, MIGRATION_ID)] = MigrationState(
+        service_id=SERVICE,
+        migration_id=MIGRATION_ID,
+        status="monitoring",
+        cursor_hour=NOW - timedelta(hours=1),
+        audit_hour=NOW - timedelta(days=1),
+        next_run_at=NOW,
+        initial_completed_at=NOW - timedelta(days=2),
+        audit_completed_at=NOW - timedelta(hours=1),
+        next_full_audit_at=NOW + timedelta(hours=23),
+        membership_version=store.desired_membership.version,
+        frontier_generation=1,
+    )
+    config = _config()
+    results = RollupMigrationWorker(
+        MigrationClickHouse({}),
+        store,
+        [SERVICE],
+        owner="pod-a",
+        config=config,
+        clock=lambda: NOW,
+    ).run_once()
+
+    assert results[SERVICE].error_kind == "StaleFrontierError"
+    assert not any(name == "insights.rollup_migration.error" for name, _ in events)
+    assert [name for name, _ in events if name == "insights.rollup_migration.frontier_changed"] == [
+        "insights.rollup_migration.frontier_changed"
+    ]
+    rescheduled = store.status(SERVICE, MIGRATION_ID)
+    assert rescheduled is not None
+    assert rescheduled.status == "pending"
+    assert rescheduled.lease_owner is None
+    assert rescheduled.lease_until is None
+    assert rescheduled.audit_completed_at is None
+    assert rescheduled.next_full_audit_at is None
+    assert rescheduled.frontier_generation is None
+    assert rescheduled.last_error is None
+    assert rescheduled.next_run_at == NOW + timedelta(seconds=config.interval_seconds)
+
+    retry_at = rescheduled.next_run_at
+    retry_results = RollupMigrationWorker(
+        MigrationClickHouse({}),
+        store,
+        [SERVICE],
+        owner="pod-a",
+        config=_config(max_hours_per_run=24),
+        clock=lambda: retry_at,
+    ).run_once()
+    assert retry_results[SERVICE].error_kind is None
+    recovered = store.status(SERVICE, MIGRATION_ID)
+    assert recovered is not None
+    assert recovered.status == "monitoring"
+    assert recovered.frontier_generation == 2
+
+
+def test_pre_save_frontier_change_logs_warning_and_reschedules_without_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    class _CaptureLogger:
+        def debug(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def info(self, event: str, **kwargs: Any) -> None:
+            events.append((event, kwargs))
+
+        def warning(self, event: str, **kwargs: Any) -> None:
+            events.append((event, kwargs))
+
+        def error(self, event: str, **kwargs: Any) -> None:
+            events.append((event, kwargs))
+
+    monkeypatch.setattr(migration_module, "_logger", _CaptureLogger())
+
+    class _PreSaveRacingStore(MemoryMigrationStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.reads = 0
+
+        def settled_watermark(self, service_id: str, domain: str) -> SettledWatermark | None:
+            self.reads += 1
+            if self.reads == 2:
+                self.watermarks[service_id] = SettledWatermark(service_id, domain, NOW, 2)
+            return super().settled_watermark(service_id, domain)
+
+    store = _PreSaveRacingStore()
+    assert store.desired_membership is not None
+    store.states[(SERVICE, MIGRATION_ID)] = MigrationState(
+        service_id=SERVICE,
+        migration_id=MIGRATION_ID,
+        status="monitoring",
+        cursor_hour=NOW - timedelta(hours=1),
+        audit_hour=NOW - timedelta(days=1),
+        next_run_at=NOW,
+        initial_completed_at=NOW - timedelta(days=2),
+        audit_completed_at=NOW - timedelta(hours=1),
+        next_full_audit_at=NOW + timedelta(hours=23),
+        membership_version=store.desired_membership.version,
+        frontier_generation=1,
+    )
+    results = RollupMigrationWorker(
+        MigrationClickHouse({}),
+        store,
+        [SERVICE],
+        owner="pod-a",
+        config=_config(),
+        clock=lambda: NOW,
+    ).run_once()
+
+    assert results[SERVICE].error_kind == "StaleFrontierError"
+    assert not any(name == "insights.rollup_migration.error" for name, _ in events)
+    assert [name for name, _ in events if name == "insights.rollup_migration.frontier_changed"] == [
+        "insights.rollup_migration.frontier_changed"
+    ]
+    rescheduled = store.status(SERVICE, MIGRATION_ID)
+    assert rescheduled is not None
+    assert rescheduled.status == "pending"
+    assert rescheduled.lease_owner is None
+    assert rescheduled.frontier_generation is None
+    assert rescheduled.last_error is None
+
+
+def test_save_lease_lost_race_logs_lease_lost_without_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    class _CaptureLogger:
+        def debug(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def info(self, event: str, **kwargs: Any) -> None:
+            events.append((event, kwargs))
+
+        def warning(self, event: str, **kwargs: Any) -> None:
+            events.append((event, kwargs))
+
+        def error(self, event: str, **kwargs: Any) -> None:
+            events.append((event, kwargs))
+
+    monkeypatch.setattr(migration_module, "_logger", _CaptureLogger())
+
+    class _TakeoverOnSaveStore(MemoryMigrationStore):
+        def save(self, lease: MigrationLease, state: MigrationState) -> None:
+            self.force_takeover(state.service_id, state.migration_id, owner="pod-b", now=NOW)
+            super().save(lease, state)
+
+    store = _TakeoverOnSaveStore()
+    assert store.desired_membership is not None
+    store.states[(SERVICE, MIGRATION_ID)] = MigrationState(
+        service_id=SERVICE,
+        migration_id=MIGRATION_ID,
+        status="monitoring",
+        cursor_hour=NOW - timedelta(hours=1),
+        audit_hour=NOW - timedelta(days=1),
+        next_run_at=NOW,
+        initial_completed_at=NOW - timedelta(days=2),
+        audit_completed_at=NOW - timedelta(hours=1),
+        next_full_audit_at=NOW + timedelta(hours=23),
+        membership_version=store.desired_membership.version,
+        frontier_generation=1,
+    )
+    results = RollupMigrationWorker(
+        MigrationClickHouse({}),
+        store,
+        [SERVICE],
+        owner="pod-a",
+        config=_config(),
+        clock=lambda: NOW,
+    ).run_once()
+
+    assert results[SERVICE].error_kind == "LeaseLostError"
+    assert not any(name == "insights.rollup_migration.error" for name, _ in events)
+    assert [name for name, _ in events if name == "insights.rollup_migration.lease_lost"] == [
+        "insights.rollup_migration.lease_lost"
+    ]
+    current = store.status(SERVICE, MIGRATION_ID)
+    assert current is not None
+    assert current.lease_owner == "pod-b"
+    assert current.status != "failed"
 
 
 def test_worker_skips_30d_ttl_boundary_hour_that_expires_during_run() -> None:

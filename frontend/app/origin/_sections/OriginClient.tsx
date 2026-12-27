@@ -24,7 +24,7 @@ import { areCatalogRequirementsMet, GENERATED_WIDGET_PREREQS } from '@/lib/gener
 import { ChartIntervalButtons, ReportLayout, type ReportLayoutRenderProps } from '@/components/ReportLayout'
 import { readRollupMeta, RollupDataThroughSlot } from '@/components/network/rollupLabels'
 import { ORIGIN_SSR_SECTIONS } from '@/lib/ssr/sections'
-import { hasFilterValues, originRollupSections } from '@/lib/cloud-engine/rollup-sections'
+import { hasFilterValues, originRollupSections, originStatusFilter } from '@/lib/cloud-engine/rollup-sections'
 import {
   Aggregates,
   ApproxBadge,
@@ -97,7 +97,8 @@ function OriginReportContent({
   validIntervals.add(interval)
   const validTrends = new Set(config.validTrends)
   validTrends.delete('1m')
-  const unfilteredCloud = analyticsRollupFirst && !hasFilterValues(filterPayload)
+  const statusFilter = analyticsRollupFirst ? originStatusFilter(filterPayload) : null
+  const eligibleStatusFilter = statusFilter !== null
   const range = { relativeRange, isAutoRange, startTime, endTime, anchor }
 
   const bundleScopeKey = React.useMemo(
@@ -123,11 +124,19 @@ function OriginReportContent({
     originMetric !== initialTs.metric ||
     originPercentile !== initialTs.percentile
 
-  // Cloud answers these sections from summaries only when unfiltered; read them apart so they paint
-  // without waiting on the raw scan the remaining sections need.
-  const rollupSections: OriginSection[] = unfilteredCloud
-    ? originRollupSections({ metric: initialTs.metric, bucketMinutes: initialTs.bucketMinutes, splitByLeg: false })
-    : []
+  // Cloud answers these sections from summaries when unfiltered or filtered to exact status codes;
+  // read them apart so they paint without waiting on the raw scan the remaining sections need.
+  const rollupSections: OriginSection[] =
+    analyticsRollupFirst && (!hasFilterValues(filterPayload) || eligibleStatusFilter)
+      ? statusFilter && statusFilter.length > 1
+        ? ['status_codes']
+        : originRollupSections({
+            metric: initialTs.metric,
+            bucketMinutes: initialTs.bucketMinutes,
+            splitByLeg: false,
+            filteredStatus: statusFilter?.length === 1,
+          })
+      : []
   const rawSections = ORIGIN_SECTIONS.filter((section) => !rollupSections.includes(section))
 
   const postOrigin = (

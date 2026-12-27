@@ -240,7 +240,20 @@ class PostgresMigrationStore:
                 ),
             )
             if row.rowcount != 1:
-                raise RuntimeError("stale Insights migration lease")
+                lease_row = connection.execute(
+                    "SELECT 1 FROM high_scale_migration_state "
+                    "WHERE service_id=%s AND migration_id=%s AND lease_owner=%s "
+                    "AND lease_generation=%s AND lease_until > clock_timestamp()",
+                    (
+                        state.service_id,
+                        state.migration_id,
+                        lease.owner,
+                        lease.generation,
+                    ),
+                ).fetchone()
+                if lease_row is not None and state.frontier_generation is not None:
+                    raise StaleFrontierError("stale Insights migration frontier")
+                raise LeaseLostError("stale Insights migration lease")
 
     def fail(self, lease: MigrationLease, *, error_kind: str, next_run_at: datetime) -> None:
         with self.control.transaction() as connection:
@@ -322,6 +335,10 @@ class MigrationRunResult:
 
 
 class LeaseLostError(RuntimeError):
+    pass
+
+
+class StaleFrontierError(RuntimeError):
     pass
 
 
@@ -544,7 +561,7 @@ class RollupMigrationWorker:
             )
             released = replace(saved, lease_owner=None, lease_until=None)
             if self.store.settled_watermark(service_id, "request") != watermark:
-                raise RuntimeError("request settled frontier changed before Insights migration state save")
+                raise StaleFrontierError("request settled frontier changed before Insights migration state save")
             guard.fence()
             self.store.save(guard.lease, released)
             guard.stop()
@@ -560,6 +577,40 @@ class RollupMigrationWorker:
                 status=status,
             )
             return MigrationRunResult(service_id=service_id, claimed=True, hours_scanned=scanned, hours_changed=changed)
+        except StaleFrontierError:
+            guard.stop()
+            rescheduled = replace(
+                state,
+                status="pending",
+                next_run_at=now + timedelta(seconds=self.config.interval_seconds),
+                audit_completed_at=None,
+                next_full_audit_at=None,
+                frontier_generation=None,
+                lease_owner=None,
+                lease_until=None,
+                last_error=None,
+            )
+            try:
+                guard.fence()
+                self.store.save(guard.lease, rescheduled)
+            except LeaseLostError:
+                pass
+            current = self.store.status(service_id, MIGRATION_ID)
+            if current is not None:
+                _publish_status(current, run_hours_scanned=scanned, run_hours_changed=changed)
+            _logger.warning(
+                "insights.rollup_migration.frontier_changed",
+                service_id=service_id,
+                migration_id=MIGRATION_ID,
+                duration_ms=round((time.monotonic() - started) * 1000, 1),
+            )
+            return MigrationRunResult(
+                service_id=service_id,
+                claimed=True,
+                hours_scanned=scanned,
+                hours_changed=changed,
+                error_kind="StaleFrontierError",
+            )
         except LeaseLostError:
             guard.stop()
             current = self.store.status(service_id, MIGRATION_ID)

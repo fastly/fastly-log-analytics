@@ -2116,6 +2116,600 @@ mod accessor_tests {
     }
 
     #[test]
+    fn filtered_origin_roundtrips_all_fields_keys_and_column_semantics() {
+        use super::super::schema::{
+            filtered_origin_cap, filtered_origin_series_cap, schema, FILTERED_NET_STATUS_K,
+            FILTERED_ORIGIN_FIELDS, FILTERED_ORIGIN_SERIES_FIELDS, SERIES_STEP_MS,
+        };
+        use crate::ingest::hist::Hist;
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(schema().fields().len(), 111);
+        assert_eq!(FILTERED_ORIGIN_FIELDS.len(), 6);
+        assert_eq!(FILTERED_ORIGIN_SERIES_FIELDS, ["status:overall"]);
+        assert_eq!(filtered_origin_cap("status:overall"), FILTERED_NET_STATUS_K);
+        assert_eq!(
+            filtered_origin_cap("status:edge"),
+            FILTERED_NET_STATUS_K * 3
+        );
+        for f in ["status:pop", "status:oip", "status:url", "status:ost"] {
+            assert_eq!(filtered_origin_cap(f), 1000, "{f}");
+        }
+        assert_eq!(
+            filtered_origin_series_cap("status:overall"),
+            FILTERED_NET_STATUS_K
+        );
+
+        let start = 1_800_000_000i64;
+        let step0 = (start * 1000).div_euclid(SERIES_STEP_MS) * SERIES_STEP_MS;
+        let step1 = step0 + SERIES_STEP_MS;
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![
+                        step0 + 1_000, // 0: 200 MISS edge=true ottfb=12_000 (beats ttfb=50_000) oip=10.0.0.1 ost=200 url="/a"
+                        step0 + 2_000, // 1: 200 MISS edge=false ottfb=None ttfb=0.025 oip=10.0.0.1 ost=502 url=" /b "
+                        step0 + 3_000, // 2: 200 HIT edge=None ottfb=None ttfb=0.010 oip=10.0.0.1 ost=200 url="/c"
+                        step0 + 4_000, // 3: 200 PASS edge=true ottfb=8_000 oip="-" ost=99 url=""
+                        step0 + 5_000, // 4: 200 PASS edge=true ottfb=9_000 oip="" ost=600 url="   "
+                        step1 + 1_000, // 5: 404 MISS edge=false ottfb=15_000 oip="10.0.0.2" ost=None url="/d"
+                        step1 + 2_000, // 6: 200 MISS edge=true ottfb=7_000 oip="10.0.0.3" ost=0 url="/e"
+                    ])
+                    .with_timezone("UTC"),
+                ),
+            ),
+            (
+                "status",
+                Arc::new(Int64Array::from(vec![200, 200, 200, 200, 200, 404, 200])),
+            ),
+            (
+                "cache",
+                Arc::new(StringArray::from(vec![
+                    "MISS", "MISS", "HIT", "PASS", "PASS", "MISS", "MISS",
+                ])),
+            ),
+            (
+                "edge",
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(false),
+                    None,
+                    Some(true),
+                    Some(true),
+                    Some(false),
+                    Some(true),
+                ])),
+            ),
+            (
+                "pop",
+                Arc::new(StringArray::from(vec![
+                    Some("SJC"),
+                    Some("IAD"),
+                    Some("SJC"),
+                    Some(""),
+                    None,
+                    Some("FRA"),
+                    Some("SJC"),
+                ])),
+            ),
+            (
+                "oip",
+                Arc::new(StringArray::from(vec![
+                    Some("10.0.0.1"),
+                    Some("10.0.0.1"),
+                    Some("10.0.0.1"),
+                    Some("-"),
+                    Some(""),
+                    Some("10.0.0.2"),
+                    Some("10.0.0.3"),
+                ])),
+            ),
+            (
+                "ost",
+                Arc::new(Int64Array::from(vec![
+                    Some(200),
+                    Some(502),
+                    Some(200),
+                    Some(99),
+                    Some(600),
+                    None,
+                    Some(0),
+                ])),
+            ),
+            (
+                "ottfb",
+                Arc::new(Int64Array::from(vec![
+                    Some(12_000),
+                    None,
+                    None,
+                    Some(8_000),
+                    Some(9_000),
+                    Some(15_000),
+                    Some(7_000),
+                ])),
+            ),
+            (
+                "ttfb",
+                Arc::new(Float64Array::from(vec![
+                    Some(0.050),
+                    Some(0.025),
+                    Some(0.010),
+                    None,
+                    None,
+                    None,
+                    None,
+                ])),
+            ),
+            (
+                "ottlb",
+                Arc::new(Int64Array::from(vec![
+                    Some(20_000),
+                    Some(30_000),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ])),
+            ),
+            (
+                "elapsed",
+                Arc::new(Int64Array::from(vec![
+                    Some(25_000),
+                    Some(35_000),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ])),
+            ),
+            (
+                "obytes",
+                Arc::new(Int64Array::from(vec![
+                    Some(1024),
+                    Some(2048),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ])),
+            ),
+            (
+                "url",
+                Arc::new(StringArray::from(vec![
+                    Some("/a"),
+                    Some(" /b "),
+                    Some("/c"),
+                    Some(""),
+                    Some("   "),
+                    Some("/d"),
+                    Some("/e"),
+                ])),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        #[derive(Debug)]
+        struct OriginRowRec {
+            requests: i64,
+            v2: Option<i64>,
+            miss: Option<i64>,
+            pass: Option<i64>,
+            ost5: Option<i64>,
+            ost: Option<i64>,
+            count: Option<i64>,
+            ttfb_hist: Option<Hist>,
+            ottlb_hist: Option<Hist>,
+            overhead_hist: Option<Hist>,
+            obytes_hist: Option<Hist>,
+        }
+        let mut rows: BTreeMap<(String, String, i64, String), OriginRowRec> = BTreeMap::new();
+        let mut totals: BTreeMap<(String, String), (i64, bool)> = BTreeMap::new();
+        let read_hist = |arr: &arrow_array::BinaryArray, r: usize| {
+            arr.is_valid(r)
+                .then(|| Hist::from_bytes(arr.value(r)).expect("valid hist"))
+        };
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let bucket = col::<TimestampMillisecondArray>(&b, "bucket").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let v2 = col::<Int64Array>(&b, "cache_state_v2_requests").unwrap();
+            let miss = col::<Int64Array>(&b, "miss_requests").unwrap();
+            let pass = col::<Int64Array>(&b, "pass_requests").unwrap();
+            let ost5 = col::<Int64Array>(&b, "ost_5xx_count").unwrap();
+            let ost = col::<Int64Array>(&b, "ost_total_count").unwrap();
+            let count = col::<Int64Array>(&b, "count").unwrap();
+            let ttfb_h = col::<arrow_array::BinaryArray>(&b, "ttfb_hist").unwrap();
+            let ottlb_h = col::<arrow_array::BinaryArray>(&b, "ottlb_hist").unwrap();
+            let overhead_h = col::<arrow_array::BinaryArray>(&b, "overhead_hist").unwrap();
+            let obytes_h = col::<arrow_array::BinaryArray>(&b, "obytes_hist").unwrap();
+            let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
+            for r in 0..b.num_rows() {
+                match bundle.value(r) {
+                    "dim_totals"
+                        if matches!(
+                            value.value(r),
+                            "filtered_origin" | "filtered_origin_series"
+                        ) =>
+                    {
+                        totals.insert(
+                            (value.value(r).to_owned(), field.value(r).to_owned()),
+                            (reqs.value(r), trunc.is_valid(r) && trunc.value(r)),
+                        );
+                    }
+                    bname @ ("filtered_origin" | "filtered_origin_series") => {
+                        rows.insert(
+                            (
+                                bname.to_owned(),
+                                field.value(r).to_owned(),
+                                bucket.value(r),
+                                value.value(r).to_owned(),
+                            ),
+                            OriginRowRec {
+                                requests: reqs.value(r),
+                                v2: v2.is_valid(r).then(|| v2.value(r)),
+                                miss: miss.is_valid(r).then(|| miss.value(r)),
+                                pass: pass.is_valid(r).then(|| pass.value(r)),
+                                ost5: ost5.is_valid(r).then(|| ost5.value(r)),
+                                ost: ost.is_valid(r).then(|| ost.value(r)),
+                                count: count.is_valid(r).then(|| count.value(r)),
+                                ttfb_hist: read_hist(ttfb_h, r),
+                                ottlb_hist: read_hist(ottlb_h, r),
+                                overhead_hist: read_hist(overhead_h, r),
+                                obytes_hist: read_hist(obytes_h, r),
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let win_ms = start * 1000;
+        for f in FILTERED_ORIGIN_FIELDS {
+            assert_eq!(
+                totals
+                    .get(&("filtered_origin".into(), f.into()))
+                    .map(|t| t.1),
+                Some(false),
+                "missing/truncated filtered_origin/{f}"
+            );
+        }
+        assert_eq!(
+            totals
+                .get(&("filtered_origin_series".into(), "status:overall".into()))
+                .map(|t| t.1),
+            Some(false)
+        );
+
+        let get_o = |field: &str, key: &str| {
+            rows.get(&("filtered_origin".into(), field.into(), win_ms, key.into()))
+                .unwrap_or_else(|| panic!("missing filtered_origin/{field}/{key}"))
+        };
+        let overall = get_o("status:overall", r#"["200",""]"#);
+        assert_eq!(
+            (
+                overall.requests,
+                overall.v2,
+                overall.miss,
+                overall.pass,
+                overall.ost5,
+                overall.ost
+            ),
+            (5, Some(5), Some(3), Some(2), Some(1), Some(5))
+        );
+        assert_eq!(overall.ttfb_hist.as_ref().unwrap().count(), 5);
+        assert_eq!(overall.ottlb_hist.as_ref().unwrap().count(), 2);
+        assert_eq!(overall.overhead_hist.as_ref().unwrap().count(), 2);
+        assert_eq!(overall.obytes_hist.as_ref().unwrap().count(), 2);
+
+        assert_eq!(get_o("status:edge", r#"["200","true"]"#).requests, 4);
+        assert_eq!(get_o("status:edge", r#"["200","false"]"#).requests, 1);
+        assert_eq!(get_o("status:edge", r#"["404","false"]"#).requests, 1);
+        assert!(!rows.contains_key(&(
+            "filtered_origin".into(),
+            "status:edge".into(),
+            win_ms,
+            r#"["200",""]"#.into()
+        )));
+
+        assert_eq!(get_o("status:pop", r#"["200","SJC"]"#).requests, 2);
+        assert_eq!(get_o("status:pop", r#"["200","IAD"]"#).requests, 1);
+        assert!(!rows.contains_key(&(
+            "filtered_origin".into(),
+            "status:pop".into(),
+            win_ms,
+            r#"["200",""]"#.into()
+        )));
+
+        let oip1 = get_o("status:oip", r#"["200","10.0.0.1"]"#);
+        assert_eq!(
+            (oip1.requests, oip1.v2, oip1.ost, oip1.ost5),
+            (3, Some(3), Some(3), Some(1))
+        );
+        let oip1_hist = oip1.ttfb_hist.as_ref().unwrap();
+        // Row 0 uses ottfb=12_000 (not ttfb=50_000), row 1 falls back to ttfb*1e6=25_000,
+        // row 2 is HIT without ottfb so it must not pollute ttfb_hist.
+        assert_eq!(oip1_hist.count(), 2);
+        assert_eq!(oip1_hist.max, 25_000);
+        assert_eq!(oip1_hist.min, 12_000);
+        assert!(!rows.contains_key(&(
+            "filtered_origin".into(),
+            "status:oip".into(),
+            win_ms,
+            r#"["200","-"]"#.into()
+        )));
+        assert!(!rows.contains_key(&(
+            "filtered_origin".into(),
+            "status:oip".into(),
+            win_ms,
+            r#"["200",""]"#.into()
+        )));
+        assert!(!rows.contains_key(&(
+            "filtered_origin".into(),
+            "status:oip".into(),
+            win_ms,
+            r#"["404","10.0.0.2"]"#.into()
+        )));
+        assert_eq!(get_o("status:oip", r#"["200","10.0.0.3"]"#).requests, 1);
+
+        assert_eq!(get_o("status:url", r#"["200","/a"]"#).requests, 1);
+        assert_eq!(get_o("status:url", r#"["200","/b"]"#).requests, 1);
+        assert_eq!(get_o("status:url", r#"["200","/e"]"#).requests, 1);
+        assert!(!rows.contains_key(&(
+            "filtered_origin".into(),
+            "status:url".into(),
+            win_ms,
+            r#"["200","/c"]"#.into()
+        )));
+        assert!(!rows.contains_key(&(
+            "filtered_origin".into(),
+            "status:url".into(),
+            win_ms,
+            r#"["200",""]"#.into()
+        )));
+
+        assert_eq!(get_o("status:ost", r#"["200","200"]"#).count, Some(2));
+        assert_eq!(get_o("status:ost", r#"["200","502"]"#).count, Some(1));
+        assert_eq!(get_o("status:ost", r#"["200","-1"]"#).count, Some(3));
+        assert_eq!(get_o("status:ost", r#"["200","-1"]"#).requests, 3);
+        assert!(!rows.contains_key(&(
+            "filtered_origin".into(),
+            "status:ost".into(),
+            win_ms,
+            r#"["200","99"]"#.into()
+        )));
+        assert!(!rows.contains_key(&(
+            "filtered_origin".into(),
+            "status:ost".into(),
+            win_ms,
+            r#"["200","600"]"#.into()
+        )));
+        assert!(!rows.contains_key(&(
+            "filtered_origin".into(),
+            "status:ost".into(),
+            win_ms,
+            r#"["200","0"]"#.into()
+        )));
+
+        let s0 = rows
+            .get(&(
+                "filtered_origin_series".into(),
+                "status:overall".into(),
+                step0,
+                r#"["200",""]"#.into(),
+            ))
+            .expect("step0 200");
+        assert_eq!((s0.requests, s0.v2, s0.miss), (4, Some(4), Some(2)));
+        assert_eq!(s0.ttfb_hist.as_ref().unwrap().count(), 4);
+        let s1_200 = rows
+            .get(&(
+                "filtered_origin_series".into(),
+                "status:overall".into(),
+                step1,
+                r#"["200",""]"#.into(),
+            ))
+            .expect("step1 200");
+        assert_eq!((s1_200.requests, s1_200.miss), (1, Some(1)));
+        let s1_404 = rows
+            .get(&(
+                "filtered_origin_series".into(),
+                "status:overall".into(),
+                step1,
+                r#"["404",""]"#.into(),
+            ))
+            .expect("step1 404");
+        assert_eq!((s1_404.requests, s1_404.miss), (1, Some(1)));
+    }
+
+    #[test]
+    fn filtered_origin_caps_statuses_at_k_and_marks_truncated() {
+        use super::super::schema::{
+            FILTERED_NET_STATUS_K, FILTERED_ORIGIN_FIELDS, FILTERED_ORIGIN_SERIES_FIELDS,
+        };
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let n = FILTERED_NET_STATUS_K as i64 + 1;
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(
+                    TimestampMillisecondArray::from(
+                        (0..n).map(|s| t0 + s * 1_000).collect::<Vec<_>>(),
+                    )
+                    .with_timezone("UTC"),
+                ),
+            ),
+            (
+                "status",
+                Arc::new(Int64Array::from(
+                    (0..n).map(|s| 200 + s).collect::<Vec<_>>(),
+                )),
+            ),
+            ("edge", Arc::new(BooleanArray::from(vec![true; n as usize]))),
+            ("pop", Arc::new(StringArray::from(vec!["SJC"; n as usize]))),
+            (
+                "oip",
+                Arc::new(StringArray::from(vec!["10.0.0.1"; n as usize])),
+            ),
+            ("ost", Arc::new(Int64Array::from(vec![200; n as usize]))),
+            (
+                "ottfb",
+                Arc::new(Int64Array::from(vec![10_000; n as usize])),
+            ),
+            ("url", Arc::new(StringArray::from(vec!["/a"; n as usize]))),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut totals: BTreeMap<(String, String), (i64, bool)> = BTreeMap::new();
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
+            for r in 0..b.num_rows() {
+                match bundle.value(r) {
+                    bname @ ("filtered_origin" | "filtered_origin_series") => {
+                        *counts
+                            .entry((bname.to_owned(), field.value(r).to_owned()))
+                            .or_default() += 1;
+                    }
+                    "dim_totals"
+                        if matches!(
+                            value.value(r),
+                            "filtered_origin" | "filtered_origin_series"
+                        ) =>
+                    {
+                        totals.insert(
+                            (value.value(r).to_owned(), field.value(r).to_owned()),
+                            (reqs.value(r), trunc.is_valid(r) && trunc.value(r)),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for f in FILTERED_ORIGIN_FIELDS {
+            let key = ("filtered_origin".to_owned(), f.to_owned());
+            assert_eq!(
+                counts.get(&key).copied(),
+                Some(FILTERED_NET_STATUS_K),
+                "{f}"
+            );
+            assert_eq!(totals.get(&key).copied(), Some((n, true)), "{f}");
+        }
+        for f in FILTERED_ORIGIN_SERIES_FIELDS {
+            let key = ("filtered_origin_series".to_owned(), f.to_owned());
+            assert_eq!(
+                counts.get(&key).copied(),
+                Some(FILTERED_NET_STATUS_K),
+                "{f}"
+            );
+            assert_eq!(totals.get(&key).copied(), Some((n, true)), "{f}");
+        }
+    }
+
+    #[test]
+    fn filtered_origin_url_slow_reserve_retains_slow_long_tail() {
+        use super::super::schema::filtered_origin_cap;
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let mut ts = Vec::new();
+        let mut statuses = Vec::new();
+        let mut urls: Vec<String> = Vec::new();
+        let mut ottfbs = Vec::new();
+
+        let mut push_url = |u: String, count: usize, lat_us: i64| {
+            for _ in 0..count {
+                ts.push(t0 + (ts.len() as i64 % 300) * 100);
+                statuses.push(200i64);
+                urls.push(u.clone());
+                ottfbs.push(lat_us);
+            }
+        };
+
+        for i in 0..1050 {
+            push_url(format!("/fast/{i:04}"), 20, 1_000);
+        }
+        for i in 0..200 {
+            push_url(format!("/med-slow/{i:03}"), 6, 2_000_000);
+        }
+        push_url("/slow-eligible-1".into(), 6, 9_000_000);
+        push_url("/slow-eligible-2".into(), 6, 8_500_000);
+        push_url("/slow-spike".into(), 1, 99_000_000);
+        let expected_total = ts.len() as i64;
+
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")),
+            ),
+            ("status", Arc::new(Int64Array::from(statuses))),
+            ("url", Arc::new(StringArray::from(urls))),
+            ("ottfb", Arc::new(Int64Array::from(ottfbs))),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        use std::collections::BTreeSet;
+        let mut kept = BTreeSet::new();
+        let mut total = None;
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
+            for r in 0..b.num_rows() {
+                if bundle.value(r) == "filtered_origin" && field.value(r) == "status:url" {
+                    kept.insert(value.value(r).to_owned());
+                } else if bundle.value(r) == "dim_totals"
+                    && value.value(r) == "filtered_origin"
+                    && field.value(r) == "status:url"
+                {
+                    total = Some((reqs.value(r), trunc.is_valid(r) && trunc.value(r)));
+                }
+            }
+        }
+        assert_eq!(kept.len(), filtered_origin_cap("status:url"));
+        assert_eq!(total, Some((expected_total, true)));
+        assert!(kept.contains(r#"["200","/slow-eligible-1"]"#));
+        assert!(kept.contains(r#"["200","/slow-eligible-2"]"#));
+        assert!(kept.contains(r#"["200","/slow-spike"]"#));
+    }
+
+    #[test]
     fn row_weight_handles_absent_null_invalid_and_fractional_probs() {
         use super::super::accumulators::{IpTable, Rows};
         let start = 1_800_000_000i64;

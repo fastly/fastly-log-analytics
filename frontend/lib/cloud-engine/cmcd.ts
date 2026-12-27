@@ -957,18 +957,21 @@ export async function queryCmcdAggregatesChunked(
               .filter(Boolean),
           );
     const hasCol = (col: string) => presentCols.size === 0 || presentCols.has(col);
+    const hasSidCol = hasCol("cmcd_sid");
     const hasBsCol = hasCol("cmcd_bs");
     const hasOtCol = hasCol("cmcd_ot");
     const hasBlCol = hasCol("cmcd_bl");
     const hasBrCol = hasCol("cmcd_br");
     const hasMtpCol = hasCol("cmcd_mtp");
+    const hasSfCol = hasCol("cmcd_sf");
     const hasStCol = hasCol("cmcd_st");
     const hasSuCol = hasCol("cmcd_su");
     const hasCidCol = hasCol("cmcd_cid");
     const hasTbCol = hasCol("cmcd_tb");
     const otCond = hasOtCol ? "cmcd_ot = 'v'" : "FALSE";
-    const core = await engine.executeSql<Record<string, unknown>>(
-      `SELECT COUNT(*)::BIGINT AS total_requests,
+    const includeOtInCore = !breakdownOnly && hasOtCol;
+    const coreSelectCols = `
+        COUNT(*)::BIGINT AS total_requests,
         ${hasCol("_fla_source_fields_v1") ? SID_CAPTURE_SQL : "BOOL_AND(NULLIF(cmcd_sid, '') IS NOT NULL)"} AS sid_captured,
         ${hasBsCol ? "(COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT" : "0::BIGINT"} AS rebuffer_events,
         ${hasBsCol ? "COUNT(cmcd_bs)" : "0::BIGINT"} AS has_bs,
@@ -991,12 +994,35 @@ export async function queryCmcdAggregatesChunked(
         COUNT(cmcd_mtp) FILTER (WHERE ${otCond}) AS v_mtp_n,
         MIN(cmcd_mtp) FILTER (WHERE ${otCond})::DOUBLE AS v_mtp_min,
         QUANTILE_CONT(cmcd_mtp, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) FILTER (WHERE ${otCond}) AS v_mtp_qs,
-        MAX(cmcd_mtp) FILTER (WHERE ${otCond})::DOUBLE AS v_mtp_max` : "0::BIGINT AS mtp_n, NULL::DOUBLE AS mtp_min, NULL AS mtp_qs, NULL::DOUBLE AS mtp_max, 0::BIGINT AS v_mtp_n, NULL::DOUBLE AS v_mtp_min, NULL AS v_mtp_qs, NULL::DOUBLE AS v_mtp_max"}
-      FROM requests WHERE ${where}`,
-      [],
-      params.signal,
-    );
-    const c0 = core[0];
+        MAX(cmcd_mtp) FILTER (WHERE ${otCond})::DOUBLE AS v_mtp_max` : "0::BIGINT AS mtp_n, NULL::DOUBLE AS mtp_min, NULL AS mtp_qs, NULL::DOUBLE AS mtp_max, 0::BIGINT AS v_mtp_n, NULL::DOUBLE AS v_mtp_min, NULL AS v_mtp_qs, NULL::DOUBLE AS v_mtp_max"}`;
+    const coreBaseCols = [
+      ...(hasSidCol ? ["cmcd_sid"] : []),
+      ...(hasCol("_fla_source_fields_v1") ? ["_fla_source_fields_v1"] : []),
+      ...(hasBsCol ? ["cmcd_bs"] : []),
+      ...(hasOtCol ? ["cmcd_ot", "NULLIF(cmcd_ot, '') AS ot_key"] : []),
+      ...(hasBlCol ? ["cmcd_bl"] : []),
+      ...(hasBrCol ? ["cmcd_br"] : []),
+      ...(hasMtpCol ? ["cmcd_mtp"] : []),
+      ...(hasStCol ? ["cmcd_st"] : []),
+      ...(hasSuCol ? ["cmcd_su"] : []),
+      ...(hasCidCol ? ["cmcd_cid"] : []),
+      ...(hasTbCol ? ["cmcd_tb"] : []),
+    ];
+    const core = includeOtInCore
+      ? await engine.executeSql<Record<string, unknown>>(
+          `SELECT GROUPING(ot_key)::INTEGER AS grp, ot_key, ${coreSelectCols}
+           FROM (SELECT ${coreBaseCols.join(", ")} FROM requests WHERE ${where}) base
+           GROUP BY GROUPING SETS ((), (ot_key))`,
+          [],
+          params.signal,
+        )
+      : await engine.executeSql<Record<string, unknown>>(
+          `SELECT 1::INTEGER AS grp, NULL::VARCHAR AS ot_key, ${coreSelectCols}
+           FROM requests WHERE ${where}`,
+          [],
+          params.signal,
+        );
+    const c0 = core.find((r) => Number(r.grp) === 1);
     if (!c0 || Number(c0.total_requests ?? 0) === 0) return;
 
     totalRequests += Number(c0.total_requests ?? 0);
@@ -1014,104 +1040,38 @@ export async function queryCmcdAggregatesChunked(
     vBlSum += Number(c0.v_bl_sum ?? 0); vBlCnt += Number(c0.v_bl_cnt ?? 0);
     addQ(allMtpDigest, c0, "mtp");
     addQ(vMtpDigest, c0, "v_mtp");
-
-    if (!breakdownOnly) {
-      const sidRows = await engine.executeSql<Record<string, unknown>>(
-        `SELECT cmcd_sid AS sid, MIN(ts_ms) AS min_ts, MAX(ts_ms) AS max_ts,
-          BOOL_OR(cmcd_bs IS TRUE) AS has_rebuf
-         FROM requests WHERE ${where} AND cmcd_sid IS NOT NULL AND cmcd_sid != '' GROUP BY 1`,
-        [],
-        params.signal,
-      );
-      for (const r of sidRows) {
-        const sid = String(r.sid);
-        allSid.add(sid);
-        if (r.has_rebuf) rebufSid.add(sid);
-        const minTs = Number(r.min_ts); const maxTs = Number(r.max_ts);
-        const cur = sidSpans.get(sid);
-        if (!cur) sidSpans.set(sid, { minTs, maxTs });
-        else { cur.minTs = Math.min(cur.minTs, minTs); cur.maxTs = Math.max(cur.maxTs, maxTs); }
-      }
-
-      const bucketRows = await engine.executeSql<Record<string, unknown>>(
-        `SELECT (floor(ts_ms / ${bucketMs}) * ${bucketMs})::BIGINT AS bucket_ms,
-          COUNT(*)::BIGINT AS total_requests,
-          (COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuffer_events,
-          LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids,
-          LIST(DISTINCT NULLIF(cmcd_sid, '')) FILTER (WHERE cmcd_bs IS TRUE) AS rebuf_sids,
-          SUM(cmcd_br)::DOUBLE AS br_sum, COUNT(cmcd_br)::BIGINT AS br_cnt,
-          SUM(cmcd_tb)::DOUBLE AS tb_sum, COUNT(cmcd_tb)::BIGINT AS tb_cnt,
-          SUM(cmcd_bl)::DOUBLE AS bl_sum, COUNT(cmcd_bl)::BIGINT AS bl_cnt,
-          SUM(cmcd_mtp)::DOUBLE AS mtp_sum, COUNT(cmcd_mtp)::BIGINT AS mtp_cnt,
-          SUM(cmcd_br) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_br_sum, COUNT(cmcd_br) FILTER (WHERE cmcd_ot = 'v')::BIGINT AS v_br_cnt,
-          SUM(cmcd_tb) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_tb_sum, COUNT(cmcd_tb) FILTER (WHERE cmcd_ot = 'v')::BIGINT AS v_tb_cnt,
-          SUM(cmcd_br / cmcd_tb) FILTER (WHERE cmcd_tb > 0)::DOUBLE AS all_util_sum, COUNT(cmcd_br / cmcd_tb) FILTER (WHERE cmcd_tb > 0)::BIGINT AS all_util_cnt,
-          SUM(cmcd_br / cmcd_tb) FILTER (WHERE cmcd_ot = 'v' AND cmcd_tb > 0)::DOUBLE AS v_util_sum, COUNT(cmcd_br / cmcd_tb) FILTER (WHERE cmcd_ot = 'v' AND cmcd_tb > 0)::BIGINT AS v_util_cnt,
-          COUNT(cmcd_bl) AS bl_n, MIN(cmcd_bl)::DOUBLE AS bl_min, QUANTILE_CONT(cmcd_bl, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS bl_qs, MAX(cmcd_bl)::DOUBLE AS bl_max,
-          COUNT(cmcd_bl) FILTER (WHERE cmcd_ot = 'v') AS v_bl_n, MIN(cmcd_bl) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_bl_min, QUANTILE_CONT(cmcd_bl, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) FILTER (WHERE cmcd_ot = 'v') AS v_bl_qs, MAX(cmcd_bl) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_bl_max,
-          COUNT(cmcd_mtp) AS mtp_n, MIN(cmcd_mtp)::DOUBLE AS mtp_min, QUANTILE_CONT(cmcd_mtp, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS mtp_qs, MAX(cmcd_mtp)::DOUBLE AS mtp_max,
-          COUNT(cmcd_mtp) FILTER (WHERE cmcd_ot = 'v') AS v_mtp_n, MIN(cmcd_mtp) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_mtp_min, QUANTILE_CONT(cmcd_mtp, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) FILTER (WHERE cmcd_ot = 'v') AS v_mtp_qs, MAX(cmcd_mtp) FILTER (WHERE cmcd_ot = 'v')::DOUBLE AS v_mtp_max,
-          (COUNT(*) FILTER (WHERE cmcd_su IS TRUE))::BIGINT AS su_reqs,
-          SUM(cmcd_bl) FILTER (WHERE cmcd_su IS TRUE)::DOUBLE AS su_bl_sum, COUNT(cmcd_bl) FILTER (WHERE cmcd_su IS TRUE)::BIGINT AS su_bl_cnt,
-          SUM(COALESCE(ttfb_ms, ttfb * 1000.0, time_elapsed_usec / 1000.0, elapsed / 1000.0)) FILTER (WHERE cmcd_su IS TRUE)::DOUBLE AS su_ttfb_sum,
-          COUNT(COALESCE(ttfb_ms, ttfb * 1000.0, time_elapsed_usec / 1000.0, elapsed / 1000.0)) FILTER (WHERE cmcd_su IS TRUE)::BIGINT AS su_ttfb_cnt
-        FROM requests WHERE ${where} GROUP BY 1`,
-        [],
-        params.signal,
-      );
-      for (const r of bucketRows) {
-        const bMs = Number(r.bucket_ms ?? 0);
-        let acc = bucketsMap.get(bMs);
-        if (!acc) {
-          acc = {
-            bucketMs: bMs, total: 0, sids: new Hll(), rebufSids: new Hll(), rebufEvents: 0,
-            brSum: 0, brCnt: 0, tbSum: 0, tbCnt: 0, blSum: 0, blCnt: 0, mtpSum: 0, mtpCnt: 0,
-            vBrSum: 0, vBrCnt: 0, vTbSum: 0, vTbCnt: 0, allUtilSum: 0, allUtilCnt: 0, vUtilSum: 0, vUtilCnt: 0,
-            allBl: new TDigest(), vBl: new TDigest(), allMtp: new TDigest(), vMtp: new TDigest(),
-            suReqs: 0, suBlSum: 0, suBlCnt: 0, suTtfbSum: 0, suTtfbCnt: 0,
-          };
-          bucketsMap.set(bMs, acc);
-        }
-        acc.total += Number(r.total_requests ?? 0);
-        acc.rebufEvents += Number(r.rebuffer_events ?? 0);
-        if (Array.isArray(r.sids)) for (const s of r.sids) if (s != null) acc.sids.add(String(s));
-        if (Array.isArray(r.rebuf_sids)) for (const s of r.rebuf_sids) if (s != null) acc.rebufSids.add(String(s));
-        acc.brSum += Number(r.br_sum ?? 0); acc.brCnt += Number(r.br_cnt ?? 0);
-        acc.tbSum += Number(r.tb_sum ?? 0); acc.tbCnt += Number(r.tb_cnt ?? 0);
-        acc.blSum += Number(r.bl_sum ?? 0); acc.blCnt += Number(r.bl_cnt ?? 0);
-        acc.mtpSum += Number(r.mtp_sum ?? 0); acc.mtpCnt += Number(r.mtp_cnt ?? 0);
-        acc.vBrSum += Number(r.v_br_sum ?? 0); acc.vBrCnt += Number(r.v_br_cnt ?? 0);
-        acc.vTbSum += Number(r.v_tb_sum ?? 0); acc.vTbCnt += Number(r.v_tb_cnt ?? 0);
-        acc.allUtilSum += Number(r.all_util_sum ?? 0); acc.allUtilCnt += Number(r.all_util_cnt ?? 0);
-        acc.vUtilSum += Number(r.v_util_sum ?? 0); acc.vUtilCnt += Number(r.v_util_cnt ?? 0);
-        addQ(acc.allBl, r, "bl"); addQ(acc.vBl, r, "v_bl");
-        addQ(acc.allMtp, r, "mtp"); addQ(acc.vMtp, r, "v_mtp");
-        acc.suReqs += Number(r.su_reqs ?? 0);
-        acc.suBlSum += Number(r.su_bl_sum ?? 0); acc.suBlCnt += Number(r.su_bl_cnt ?? 0);
-        acc.suTtfbSum += Number(r.su_ttfb_sum ?? 0); acc.suTtfbCnt += Number(r.su_ttfb_cnt ?? 0);
-      }
-
-      const otRows = await engine.executeSql<Record<string, unknown>>(
-        `SELECT NULLIF(cmcd_ot, '') AS ot_key, COUNT(*)::BIGINT AS cnt FROM requests WHERE ${where} AND NULLIF(cmcd_ot, '') IS NOT NULL GROUP BY 1`,
-        [], params.signal,
-      );
-      for (const r of otRows) {
-        const k = String(r.ot_key); otMap.set(k, (otMap.get(k) ?? 0) + Number(r.cnt ?? 0));
-      }
-
-      const sfRows = await engine.executeSql<Record<string, unknown>>(
-        `SELECT NULLIF(cmcd_sf, '') AS sf_key, COUNT(*)::BIGINT AS cnt, LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids
-         FROM requests WHERE ${where} AND NULLIF(cmcd_sf, '') IS NOT NULL GROUP BY 1`,
-        [], params.signal,
-      );
-      for (const r of sfRows) {
-        const k = String(r.sf_key);
-        const cur = sfMap.get(k) ?? { reqs: 0, sids: new Hll() };
-        cur.reqs += Number(r.cnt ?? 0);
-        if (Array.isArray(r.sids)) for (const s of r.sids) if (s != null) cur.sids.add(String(s));
-        sfMap.set(k, cur);
+    if (includeOtInCore) {
+      for (const r of core) {
+        if (Number(r.grp) !== 0 || r.ot_key == null) continue;
+        const k = String(r.ot_key);
+        otMap.set(k, (otMap.get(k) ?? 0) + Number(r.total_requests ?? 0));
       }
     }
+
+    const isChunkVideo = Number(c0.has_ot ?? 0) > 0;
+    const chunkVideo = isChunkVideo ? "cmcd_ot = 'v'" : "TRUE";
+    const wantBucket = !breakdownOnly;
+    const wantSf = !breakdownOnly && hasSfCol;
+    const wantCid = wantSection("top_content") && Number(c0.has_cid ?? 0) > 0;
+    const wantCountry = sessionsKnown && wantSection("rebuffer_by_country") && (hasCol("geo_country") || hasCol("country"));
+    const wantAsn = sessionsKnown && wantSection("rebuffer_by_asn") && (hasCol("client_asn") || hasCol("asn"));
+    const wantLadder = wantSection("bitrate_ladder") && Number(c0.has_br ?? 0) > 0;
+    const wantSt = wantSection("stream_type_dist") && Number(c0.has_st ?? 0) > 0;
+
+    type ChunkAxis = {
+      id: "bucket" | "sf" | "cid" | "country" | "asn" | "ladder" | "st";
+      flagCol: string;
+      groupCols: string;
+      having: string;
+    };
+    const axes: ChunkAxis[] = [];
+    if (wantBucket) axes.push({ id: "bucket", flagCol: "bucket_ms", groupCols: "(bucket_ms)", having: "TRUE" });
+    if (wantSf) axes.push({ id: "sf", flagCol: "sf_key", groupCols: "(sf_key)", having: "sf_key IS NOT NULL" });
+    if (wantCid) axes.push({ id: "cid", flagCol: "cid_key", groupCols: "(cid_key)", having: "cid_key IS NOT NULL" });
+    if (wantCountry) axes.push({ id: "country", flagCol: "country_key", groupCols: "(country_key)", having: "country_key IS NOT NULL" });
+    if (wantAsn) axes.push({ id: "asn", flagCol: "asn_key", groupCols: "(asn_key, asn_label)", having: "asn_key IS NOT NULL" });
+    if (wantLadder) axes.push({ id: "ladder", flagCol: "br_tier", groupCols: "(br_tier)", having: "br_tier IS NOT NULL" });
+    if (wantSt) axes.push({ id: "st", flagCol: "st_key", groupCols: "(st_key)", having: "st_key IS NOT NULL" });
 
     const mergeAxisRows = <K extends string | number>(rows: Record<string, unknown>[], map: Map<K, AxisAcc>, keyFn: (r: Record<string, unknown>) => K | null | undefined, labelFn?: (r: Record<string, unknown>) => string | undefined) => {
       for (const r of rows) {
@@ -1130,51 +1090,308 @@ export async function queryCmcdAggregatesChunked(
       }
     };
 
-    const chunkVideo = Number(c0.has_ot ?? 0) > 0 ? "cmcd_ot = 'v'" : "TRUE";
-    if (wantSection("top_content") && Number(c0.has_cid ?? 0) > 0) {
-      const rows = await engine.executeSql<Record<string, unknown>>(`SELECT NULLIF(cmcd_cid, '') AS k, COUNT(*)::BIGINT AS reqs,
-        LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids, LIST(DISTINCT NULLIF(cmcd_sid, '')) FILTER (WHERE cmcd_bs IS TRUE) AS rebuf_sids,
-        (COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuf_events,
-        SUM(cmcd_br) FILTER (WHERE ${chunkVideo})::DOUBLE AS br_sum, COUNT(cmcd_br) FILTER (WHERE ${chunkVideo})::BIGINT AS br_cnt,
-        SUM(cmcd_bl) FILTER (WHERE ${chunkVideo})::DOUBLE AS bl_sum, COUNT(cmcd_bl) FILTER (WHERE ${chunkVideo})::BIGINT AS bl_cnt
-        FROM requests WHERE ${where} AND NULLIF(cmcd_cid, '') IS NOT NULL GROUP BY 1`, [], params.signal);
-      mergeAxisRows(rows, cidAxes, (r) => String(r.k));
+    const sidPromise = !breakdownOnly && hasSidCol
+      ? engine.executeSql<Record<string, unknown>>(
+          `SELECT cmcd_sid AS sid, MIN(ts_ms) AS min_ts, MAX(ts_ms) AS max_ts,
+            ${hasBsCol ? "BOOL_OR(cmcd_bs IS TRUE)" : "FALSE"} AS has_rebuf
+           FROM requests WHERE ${where} AND cmcd_sid IS NOT NULL AND cmcd_sid != '' GROUP BY 1`,
+          [],
+          params.signal,
+        )
+      : Promise.resolve([] as Record<string, unknown>[]);
+
+    const grpById: Partial<Record<ChunkAxis["id"], number>> = {};
+    const groupPromise = (() => {
+      if (axes.length === 0) return Promise.resolve([] as Record<string, unknown>[]);
+      const n = axes.length;
+      const allMask = (1 << n) - 1;
+      const groupingCols = axes.map((a) => a.flagCol).join(", ");
+      const grpExpr = n === 1 ? "0::INTEGER" : `GROUPING(${groupingCols})::INTEGER`;
+      const havingParts: string[] = [];
+      axes.forEach((a, idx) => {
+        const grpVal = n === 1 ? 0 : allMask ^ (1 << (n - 1 - idx));
+        grpById[a.id] = grpVal;
+        havingParts.push(n === 1 ? a.having : `(GROUPING(${groupingCols}) = ${grpVal} AND ${a.having})`);
+      });
+
+      const countryArms = [
+        ...(hasCol("geo_country") ? ["NULLIF(geo_country, '')"] : []),
+        ...(hasCol("country") ? ["NULLIF(country, '')"] : []),
+      ];
+      const countryExpr = countryArms.length > 1
+        ? `COALESCE(${countryArms.join(", ")})`
+        : countryArms[0] ?? "NULL::VARCHAR";
+      const asnArms = [
+        ...(hasCol("client_asn") ? ["client_asn"] : []),
+        ...(hasCol("asn") ? ["asn"] : []),
+      ];
+      const asnRaw = asnArms.length > 1
+        ? `COALESCE(${asnArms.join(", ")})`
+        : asnArms[0] ?? "NULL::BIGINT";
+      const asnLabelExpr = hasCol("as_name")
+        ? `COALESCE(NULLIF(as_name, ''), 'AS' || CAST(${asnRaw} AS VARCHAR))`
+        : `'AS' || CAST(${asnRaw} AS VARCHAR)`;
+      const ttfbArms = [
+        ...(hasCol("ttfb_ms") ? ["ttfb_ms"] : []),
+        ...(hasCol("ttfb") ? ["ttfb * 1000.0"] : []),
+        ...(hasCol("time_elapsed_usec") ? ["time_elapsed_usec / 1000.0"] : []),
+        ...(hasCol("elapsed") ? ["elapsed / 1000.0"] : []),
+      ];
+      const ttfbExpr = ttfbArms.length > 0 ? `COALESCE(${ttfbArms.join(", ")})` : "NULL::DOUBLE";
+
+      const wantAnyRebuf = wantBucket || wantCid || wantCountry || wantAsn || wantLadder;
+      const wantAnyRebufSids = wantBucket || wantCid || wantCountry || wantAsn;
+      const wantAllBr = wantBucket || (!isChunkVideo && (wantCid || wantAsn || wantLadder));
+      const wantVBr = wantBucket || (isChunkVideo && (wantCid || wantAsn || wantLadder));
+      const wantAllBl = wantBucket || (!isChunkVideo && (wantCid || wantAsn));
+      const wantVBl = wantBucket || (isChunkVideo && (wantCid || wantAsn));
+      const wantAllMtpSum = wantBucket || wantAsn;
+      const wantAllMtpQ = wantBucket || (!isChunkVideo && wantCountry);
+      const wantVMtpQ = wantBucket || (isChunkVideo && wantCountry);
+
+      const baseCols = [
+        ...(wantBucket ? [`(floor(ts_ms / ${bucketMs}) * ${bucketMs})::BIGINT AS bucket_ms`] : []),
+        ...(wantSf ? ["NULLIF(cmcd_sf, '') AS sf_key"] : []),
+        ...(wantCid ? ["NULLIF(cmcd_cid, '') AS cid_key"] : []),
+        ...(wantCountry ? [`${countryExpr} AS country_key`] : []),
+        ...(wantAsn ? [`(${asnRaw})::BIGINT AS asn_key`, `${asnLabelExpr} AS asn_label`] : []),
+        ...(wantLadder
+          ? [
+              `CASE WHEN (${chunkVideo}) AND cmcd_br IS NOT NULL AND cmcd_br > 0 THEN CASE WHEN cmcd_br < 1000 THEN 1 WHEN cmcd_br < 2500 THEN 2 WHEN cmcd_br < 5000 THEN 3 WHEN cmcd_br < 10000 THEN 4 ELSE 5 END ELSE NULL END AS br_tier`,
+            ]
+          : []),
+        ...(wantSt ? ["NULLIF(cmcd_st, '') AS st_key"] : []),
+        ...(hasSidCol ? ["NULLIF(cmcd_sid, '') AS sid_val"] : []),
+        ...(hasBsCol ? ["cmcd_bs"] : []),
+        ...(hasOtCol ? ["cmcd_ot"] : []),
+        ...(hasBrCol ? ["cmcd_br"] : []),
+        ...(hasTbCol ? ["cmcd_tb"] : []),
+        ...(hasBlCol ? ["cmcd_bl"] : []),
+        ...(hasMtpCol ? ["cmcd_mtp"] : []),
+        ...(wantBucket && hasSuCol ? ["cmcd_su", `${ttfbExpr} AS ttfb_val`] : []),
+      ];
+
+      const selectMetrics = [
+        `${grpExpr} AS grp`,
+        ...(wantBucket ? ["bucket_ms"] : []),
+        ...(wantSf ? ["sf_key"] : []),
+        ...(wantCid ? ["cid_key"] : []),
+        ...(wantCountry ? ["country_key"] : []),
+        ...(wantAsn ? ["asn_key", "asn_label"] : []),
+        ...(wantLadder ? ["br_tier"] : []),
+        ...(wantSt ? ["st_key"] : []),
+        "COUNT(*)::BIGINT AS reqs",
+        hasSidCol ? "LIST(DISTINCT sid_val) AS sids" : "NULL AS sids",
+        wantAnyRebuf && hasBsCol
+          ? "(COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuf_events"
+          : "0::BIGINT AS rebuf_events",
+        wantAnyRebufSids && hasSidCol && hasBsCol
+          ? "LIST(DISTINCT sid_val) FILTER (WHERE cmcd_bs IS TRUE) AS rebuf_sids"
+          : "NULL AS rebuf_sids",
+        ...(wantAllBr && hasBrCol
+          ? ["SUM(cmcd_br)::DOUBLE AS br_sum", "COUNT(cmcd_br)::BIGINT AS br_cnt"]
+          : []),
+        ...(wantVBr && hasBrCol
+          ? [`SUM(cmcd_br) FILTER (WHERE ${otCond})::DOUBLE AS v_br_sum`, `COUNT(cmcd_br) FILTER (WHERE ${otCond})::BIGINT AS v_br_cnt`]
+          : []),
+        ...(wantBucket && hasTbCol
+          ? [
+              "SUM(cmcd_tb)::DOUBLE AS tb_sum",
+              "COUNT(cmcd_tb)::BIGINT AS tb_cnt",
+              `SUM(cmcd_tb) FILTER (WHERE ${otCond})::DOUBLE AS v_tb_sum`,
+              `COUNT(cmcd_tb) FILTER (WHERE ${otCond})::BIGINT AS v_tb_cnt`,
+            ]
+          : []),
+        ...(wantBucket && hasBrCol && hasTbCol
+          ? [
+              "SUM(cmcd_br / cmcd_tb) FILTER (WHERE cmcd_tb > 0)::DOUBLE AS all_util_sum",
+              "COUNT(cmcd_br / cmcd_tb) FILTER (WHERE cmcd_tb > 0)::BIGINT AS all_util_cnt",
+              `SUM(cmcd_br / cmcd_tb) FILTER (WHERE ${otCond} AND cmcd_tb > 0)::DOUBLE AS v_util_sum`,
+              `COUNT(cmcd_br / cmcd_tb) FILTER (WHERE ${otCond} AND cmcd_tb > 0)::BIGINT AS v_util_cnt`,
+            ]
+          : []),
+        ...(wantAllBl && hasBlCol
+          ? ["SUM(cmcd_bl)::DOUBLE AS bl_sum", "COUNT(cmcd_bl)::BIGINT AS bl_cnt"]
+          : []),
+        ...(wantVBl && hasBlCol
+          ? [`SUM(cmcd_bl) FILTER (WHERE ${otCond})::DOUBLE AS v_bl_sum`, `COUNT(cmcd_bl) FILTER (WHERE ${otCond})::BIGINT AS v_bl_cnt`]
+          : []),
+        ...(wantAllMtpSum && hasMtpCol
+          ? ["SUM(cmcd_mtp)::DOUBLE AS mtp_sum", "COUNT(cmcd_mtp)::BIGINT AS mtp_cnt"]
+          : []),
+        ...(wantBucket && hasBlCol
+          ? [
+              "COUNT(cmcd_bl) AS bl_n",
+              "MIN(cmcd_bl)::DOUBLE AS bl_min",
+              "QUANTILE_CONT(cmcd_bl, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS bl_qs",
+              "MAX(cmcd_bl)::DOUBLE AS bl_max",
+              `COUNT(cmcd_bl) FILTER (WHERE ${otCond}) AS v_bl_n`,
+              `MIN(cmcd_bl) FILTER (WHERE ${otCond})::DOUBLE AS v_bl_min`,
+              `QUANTILE_CONT(cmcd_bl, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) FILTER (WHERE ${otCond}) AS v_bl_qs`,
+              `MAX(cmcd_bl) FILTER (WHERE ${otCond})::DOUBLE AS v_bl_max`,
+            ]
+          : []),
+        ...(wantAllMtpQ && hasMtpCol
+          ? [
+              "COUNT(cmcd_mtp) AS mtp_n",
+              "MIN(cmcd_mtp)::DOUBLE AS mtp_min",
+              "QUANTILE_CONT(cmcd_mtp, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS mtp_qs",
+              "MAX(cmcd_mtp)::DOUBLE AS mtp_max",
+            ]
+          : []),
+        ...(wantVMtpQ && hasMtpCol
+          ? [
+              `COUNT(cmcd_mtp) FILTER (WHERE ${otCond}) AS v_mtp_n`,
+              `MIN(cmcd_mtp) FILTER (WHERE ${otCond})::DOUBLE AS v_mtp_min`,
+              `QUANTILE_CONT(cmcd_mtp, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) FILTER (WHERE ${otCond}) AS v_mtp_qs`,
+              `MAX(cmcd_mtp) FILTER (WHERE ${otCond})::DOUBLE AS v_mtp_max`,
+            ]
+          : []),
+        ...(wantBucket && hasSuCol
+          ? [
+              "(COUNT(*) FILTER (WHERE cmcd_su IS TRUE))::BIGINT AS su_reqs",
+              ...(hasBlCol
+                ? [
+                    "SUM(cmcd_bl) FILTER (WHERE cmcd_su IS TRUE)::DOUBLE AS su_bl_sum",
+                    "COUNT(cmcd_bl) FILTER (WHERE cmcd_su IS TRUE)::BIGINT AS su_bl_cnt",
+                  ]
+                : []),
+              "SUM(ttfb_val) FILTER (WHERE cmcd_su IS TRUE)::DOUBLE AS su_ttfb_sum",
+              "COUNT(ttfb_val) FILTER (WHERE cmcd_su IS TRUE)::BIGINT AS su_ttfb_cnt",
+            ]
+          : []),
+      ];
+
+      const sql = `
+        SELECT ${selectMetrics.join(", ")}
+        FROM (
+          SELECT ${baseCols.join(", ")}
+          FROM requests WHERE ${where}
+        ) base
+        GROUP BY GROUPING SETS (${axes.map((a) => a.groupCols).join(", ")})
+        HAVING ${havingParts.join(" OR ")}
+      `.trim();
+      return engine.executeSql<Record<string, unknown>>(sql, [], params.signal);
+    })();
+
+    const [sidRows, groupRows] = await Promise.all([sidPromise, groupPromise]);
+
+    for (const r of sidRows) {
+      const sid = String(r.sid);
+      allSid.add(sid);
+      if (r.has_rebuf) rebufSid.add(sid);
+      const minTs = Number(r.min_ts); const maxTs = Number(r.max_ts);
+      const cur = sidSpans.get(sid);
+      if (!cur) sidSpans.set(sid, { minTs, maxTs });
+      else { cur.minTs = Math.min(cur.minTs, minTs); cur.maxTs = Math.max(cur.maxTs, maxTs); }
     }
-    // Starvation coverage is window-wide; chunks without telemetry still contribute sessions.
-    if (sessionsKnown && wantSection("rebuffer_by_country") && (hasCol("geo_country") || hasCol("country"))) {
-      const cRows = await engine.executeSql<Record<string, unknown>>(`SELECT COALESCE(NULLIF(geo_country, ''), NULLIF(country, '')) AS k, COUNT(*)::BIGINT AS reqs,
-        LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids, LIST(DISTINCT NULLIF(cmcd_sid, '')) FILTER (WHERE cmcd_bs IS TRUE) AS rebuf_sids,
-        (COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuf_events,
-        COUNT(cmcd_mtp) FILTER (WHERE ${chunkVideo})::BIGINT AS mtp_n, MIN(cmcd_mtp) FILTER (WHERE ${chunkVideo})::DOUBLE AS mtp_min,
-        QUANTILE_CONT(cmcd_mtp, [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) FILTER (WHERE ${chunkVideo}) AS mtp_qs,
-        MAX(cmcd_mtp) FILTER (WHERE ${chunkVideo})::DOUBLE AS mtp_max
-        FROM requests WHERE ${where} AND COALESCE(NULLIF(geo_country, ''), NULLIF(country, '')) IS NOT NULL GROUP BY 1`, [], params.signal);
-      mergeAxisRows(cRows, countryAxes, (r) => String(r.k));
+
+    const pickBrPrefix = isChunkVideo ? "v_br" : "br";
+    const pickBlPrefix = isChunkVideo ? "v_bl" : "bl";
+    const pickMtpPrefix = isChunkVideo ? "v_mtp" : "mtp";
+    const cidRows: Record<string, unknown>[] = [];
+    const countryRows: Record<string, unknown>[] = [];
+    const asnRows: Record<string, unknown>[] = [];
+    const ladderRows: Record<string, unknown>[] = [];
+    const stRows: Record<string, unknown>[] = [];
+
+    for (const r of groupRows) {
+      const grp = Number(r.grp);
+      if (grpById.bucket !== undefined && grp === grpById.bucket) {
+        const bMs = Number(r.bucket_ms ?? 0);
+        let acc = bucketsMap.get(bMs);
+        if (!acc) {
+          acc = {
+            bucketMs: bMs, total: 0, sids: new Hll(), rebufSids: new Hll(), rebufEvents: 0,
+            brSum: 0, brCnt: 0, tbSum: 0, tbCnt: 0, blSum: 0, blCnt: 0, mtpSum: 0, mtpCnt: 0,
+            vBrSum: 0, vBrCnt: 0, vTbSum: 0, vTbCnt: 0, allUtilSum: 0, allUtilCnt: 0, vUtilSum: 0, vUtilCnt: 0,
+            allBl: new TDigest(), vBl: new TDigest(), allMtp: new TDigest(), vMtp: new TDigest(),
+            suReqs: 0, suBlSum: 0, suBlCnt: 0, suTtfbSum: 0, suTtfbCnt: 0,
+          };
+          bucketsMap.set(bMs, acc);
+        }
+        acc.total += Number(r.reqs ?? 0);
+        acc.rebufEvents += Number(r.rebuf_events ?? 0);
+        if (Array.isArray(r.sids)) for (const s of r.sids) if (s != null) acc.sids.add(String(s));
+        if (Array.isArray(r.rebuf_sids)) for (const s of r.rebuf_sids) if (s != null) acc.rebufSids.add(String(s));
+        acc.brSum += Number(r.br_sum ?? 0); acc.brCnt += Number(r.br_cnt ?? 0);
+        acc.tbSum += Number(r.tb_sum ?? 0); acc.tbCnt += Number(r.tb_cnt ?? 0);
+        acc.blSum += Number(r.bl_sum ?? 0); acc.blCnt += Number(r.bl_cnt ?? 0);
+        acc.mtpSum += Number(r.mtp_sum ?? 0); acc.mtpCnt += Number(r.mtp_cnt ?? 0);
+        acc.vBrSum += Number(r.v_br_sum ?? 0); acc.vBrCnt += Number(r.v_br_cnt ?? 0);
+        acc.vTbSum += Number(r.v_tb_sum ?? 0); acc.vTbCnt += Number(r.v_tb_cnt ?? 0);
+        acc.allUtilSum += Number(r.all_util_sum ?? 0); acc.allUtilCnt += Number(r.all_util_cnt ?? 0);
+        acc.vUtilSum += Number(r.v_util_sum ?? 0); acc.vUtilCnt += Number(r.v_util_cnt ?? 0);
+        addQ(acc.allBl, r, "bl"); addQ(acc.vBl, r, "v_bl");
+        addQ(acc.allMtp, r, "mtp"); addQ(acc.vMtp, r, "v_mtp");
+        acc.suReqs += Number(r.su_reqs ?? 0);
+        acc.suBlSum += Number(r.su_bl_sum ?? 0); acc.suBlCnt += Number(r.su_bl_cnt ?? 0);
+        acc.suTtfbSum += Number(r.su_ttfb_sum ?? 0); acc.suTtfbCnt += Number(r.su_ttfb_cnt ?? 0);
+      } else if (grpById.sf !== undefined && grp === grpById.sf) {
+        if (r.sf_key == null) continue;
+        const k = String(r.sf_key);
+        const cur = sfMap.get(k) ?? { reqs: 0, sids: new Hll() };
+        cur.reqs += Number(r.reqs ?? 0);
+        if (Array.isArray(r.sids)) for (const s of r.sids) if (s != null) cur.sids.add(String(s));
+        sfMap.set(k, cur);
+      } else if (grpById.cid !== undefined && grp === grpById.cid) {
+        cidRows.push({
+          k: r.cid_key,
+          reqs: r.reqs,
+          sids: r.sids,
+          rebuf_sids: r.rebuf_sids,
+          rebuf_events: r.rebuf_events,
+          br_sum: r[`${pickBrPrefix}_sum`],
+          br_cnt: r[`${pickBrPrefix}_cnt`],
+          bl_sum: r[`${pickBlPrefix}_sum`],
+          bl_cnt: r[`${pickBlPrefix}_cnt`],
+        });
+      } else if (grpById.country !== undefined && grp === grpById.country) {
+        countryRows.push({
+          k: r.country_key,
+          reqs: r.reqs,
+          sids: r.sids,
+          rebuf_sids: r.rebuf_sids,
+          rebuf_events: r.rebuf_events,
+          mtp_n: r[`${pickMtpPrefix}_n`],
+          mtp_min: r[`${pickMtpPrefix}_min`],
+          mtp_qs: r[`${pickMtpPrefix}_qs`],
+          mtp_max: r[`${pickMtpPrefix}_max`],
+        });
+      } else if (grpById.asn !== undefined && grp === grpById.asn) {
+        asnRows.push({
+          k: r.asn_key,
+          label: r.asn_label,
+          reqs: r.reqs,
+          sids: r.sids,
+          rebuf_sids: r.rebuf_sids,
+          rebuf_events: r.rebuf_events,
+          br_sum: r[`${pickBrPrefix}_sum`],
+          br_cnt: r[`${pickBrPrefix}_cnt`],
+          bl_sum: r[`${pickBlPrefix}_sum`],
+          bl_cnt: r[`${pickBlPrefix}_cnt`],
+          mtp_sum: r.mtp_sum,
+          mtp_cnt: r.mtp_cnt,
+        });
+      } else if (grpById.ladder !== undefined && grp === grpById.ladder) {
+        ladderRows.push({
+          k: r.br_tier,
+          reqs: r.reqs,
+          sids: r.sids,
+          rebuf_events: r.rebuf_events,
+          br_sum: r[`${pickBrPrefix}_sum`],
+          br_cnt: r[`${pickBrPrefix}_cnt`],
+        });
+      } else if (grpById.st !== undefined && grp === grpById.st) {
+        stRows.push({ k: r.st_key, reqs: r.reqs, sids: r.sids });
+      }
     }
-    if (sessionsKnown && wantSection("rebuffer_by_asn") && (hasCol("client_asn") || hasCol("asn"))) {
-      const aRows = await engine.executeSql<Record<string, unknown>>(`SELECT COALESCE(client_asn, asn)::BIGINT AS k,
-        COALESCE(NULLIF(as_name, ''), 'AS' || CAST(COALESCE(client_asn, asn) AS VARCHAR)) AS label,
-        COUNT(*)::BIGINT AS reqs, LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids, LIST(DISTINCT NULLIF(cmcd_sid, '')) FILTER (WHERE cmcd_bs IS TRUE) AS rebuf_sids,
-        (COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuf_events,
-        SUM(cmcd_br) FILTER (WHERE ${chunkVideo})::DOUBLE AS br_sum, COUNT(cmcd_br) FILTER (WHERE ${chunkVideo})::BIGINT AS br_cnt,
-        SUM(cmcd_bl) FILTER (WHERE ${chunkVideo})::DOUBLE AS bl_sum, COUNT(cmcd_bl) FILTER (WHERE ${chunkVideo})::BIGINT AS bl_cnt,
-        SUM(cmcd_mtp)::DOUBLE AS mtp_sum, COUNT(cmcd_mtp)::BIGINT AS mtp_cnt
-        FROM requests WHERE ${where} AND COALESCE(client_asn, asn) IS NOT NULL GROUP BY 1, 2`, [], params.signal);
-      mergeAxisRows(aRows, asnAxes, (r) => Number(r.k), (r) => String(r.label));
-    }
-    if (wantSection("bitrate_ladder") && Number(c0.has_br ?? 0) > 0) {
-      const lRows = await engine.executeSql<Record<string, unknown>>(`SELECT CASE WHEN cmcd_br < 1000 THEN 1 WHEN cmcd_br < 2500 THEN 2 WHEN cmcd_br < 5000 THEN 3 WHEN cmcd_br < 10000 THEN 4 ELSE 5 END AS k,
-        COUNT(*)::BIGINT AS reqs, LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids,
-        (COUNT(*) FILTER (WHERE cmcd_bs IS TRUE))::BIGINT AS rebuf_events,
-        SUM(cmcd_br) FILTER (WHERE ${chunkVideo})::DOUBLE AS br_sum, COUNT(cmcd_br) FILTER (WHERE ${chunkVideo})::BIGINT AS br_cnt
-        FROM requests WHERE ${where} AND (${chunkVideo}) AND cmcd_br IS NOT NULL AND cmcd_br > 0 GROUP BY 1`, [], params.signal);
-      mergeAxisRows(lRows, ladderAxes, (r) => Number(r.k));
-    }
-    if (wantSection("stream_type_dist") && Number(c0.has_st ?? 0) > 0) {
-      const sRows = await engine.executeSql<Record<string, unknown>>(`SELECT NULLIF(cmcd_st, '') AS k, COUNT(*)::BIGINT AS reqs, LIST(DISTINCT NULLIF(cmcd_sid, '')) AS sids
-        FROM requests WHERE ${where} AND NULLIF(cmcd_st, '') IS NOT NULL GROUP BY 1`, [], params.signal);
-      mergeAxisRows(sRows, stAxes, (r) => String(r.k));
-    }
+
+    if (cidRows.length > 0) mergeAxisRows(cidRows, cidAxes, (r) => (r.k == null ? null : String(r.k)));
+    if (countryRows.length > 0) mergeAxisRows(countryRows, countryAxes, (r) => (r.k == null ? null : String(r.k)));
+    if (asnRows.length > 0) mergeAxisRows(asnRows, asnAxes, (r) => (r.k == null ? null : Number(r.k)), (r) => String(r.label));
+    if (ladderRows.length > 0) mergeAxisRows(ladderRows, ladderAxes, (r) => (r.k == null ? null : Number(r.k)));
+    if (stRows.length > 0) mergeAxisRows(stRows, stAxes, (r) => (r.k == null ? null : String(r.k)));
   });
 
   await asnNamesReady;
