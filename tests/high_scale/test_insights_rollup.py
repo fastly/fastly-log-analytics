@@ -31,6 +31,8 @@ from backend.high_scale.insights.rollup import (
     ROLLUP_BASE_TABLE,
     ROLLUP_DETECTIONS,
     ROLLUP_INSERT_COLUMNS,
+    ROLLUP_REPAIR_MARKER_TABLE,
+    ROLLUP_REPAIR_TABLE,
     ROLLUP_SHAPES,
     ROLLUP_TABLE,
     covered_span,
@@ -126,13 +128,21 @@ def test_converted_detections_read_baseline_hours_from_the_rollup(insight_id: st
     else:
         assert sql.startswith(f"/* insight:{insight_id} */ WITH base AS (")
         expected_fact_scans = 1
-    assert sql.count("FROM request_facts") == expected_fact_scans and sql.count("FROM request_insight_hourly") == 1
+    assert sql.count("FROM request_facts") == expected_fact_scans
+    assert "request_insight_hourly_v2_effective" not in sql
+    assert f"FROM {ROLLUP_BASE_TABLE} AS b PREWHERE " in sql
+    assert f"FROM {ROLLUP_REPAIR_TABLE} FINAL PREWHERE " in sql
+    assert f"FROM {ROLLUP_REPAIR_MARKER_TABLE} PREWHERE " in sql
+    assert f"FROM {ROLLUP_REPAIR_MARKER_TABLE} FINAL" not in sql
     assert f"shape = '{shape}'" in sql
     # Every table scan applies the same publication fence, so a rollup row is visible exactly when its batch is.
     fence = " AND ".join(visible_fact_clauses("request"))
-    assert sql.count(fence) == expected_fact_scans + 1
+    non_pk_fence = " AND ".join(c for c in visible_fact_clauses("request") if c != "service_id={service_id:String}")
+    assert sql.count(fence) == expected_fact_scans
+    assert sql.count(non_pk_fence) == expected_fact_scans + 2
     assert "event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)}" in sql
-    assert "bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}" in sql
+    assert sql.count("bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}") == 3
+    assert sql.count("PREWHERE service_id={service_id:String} AND shape = ") == 2
     rollup_branch = sql.split("UNION ALL", 1)[1]
     assert "custom_fields" not in rollup_branch and "event_timestamp" not in rollup_branch
     assert not re.search(r"\bcount(If)?\(", sql)
@@ -315,8 +325,9 @@ class _BackfillClient:
         hour = params["hour_start"]
         if "FROM request_facts" in sql:
             targets = set(batch_ids)
+            id_key = "batch_id_str" if "AS batch_id_str" in sql else "batch_id"
             return [
-                {"batch_id": b, "row_count": str(n), "source_checksum": f"rows:{n}"}
+                {id_key: b, "row_count": str(n), "source_checksum": f"rows:{n}"}
                 for b, n in self.raw.get(hour, {}).items()
                 if not targets or b in targets
             ]
@@ -2210,7 +2221,10 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
     multi_span_sql = coverage_sql_for_spans([(1000, 4600), (8200, 11800)])
     assert "bucket_start >= toDateTime(1000, 'UTC') AND bucket_start < toDateTime(4600, 'UTC')" in multi_span_sql
     base_single_sql = coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_BASE_TABLE)
-    assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere} WHERE " in base_single_sql
+    assert (
+        f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere} AND ((bucket_start >= toDateTime(1000, 'UTC') AND bucket_start < toDateTime(4600, 'UTC'))) WHERE "
+        in base_single_sql
+    )
     assert f"FROM {ROLLUP_TABLE} WHERE " in coverage_sql_for_spans([(1000, 4600)], table=ROLLUP_TABLE)
     scoped_sql = coverage_sql_for_spans([(1000, 4600), (8200, 11800)], table=ROLLUP_TABLE, scoped_effective=True)
     assert "WITH latest_markers AS (" in scoped_sql
@@ -2225,8 +2239,14 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
         "FROM request_insight_hourly_v2_repair_marker PREWHERE service_id={service_id:String}" in scoped_sql
     )
     assert "GROUP BY service_id, bucket_start, batch_id" in scoped_sql
-    assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere}" in scoped_sql
-    assert f"FROM request_insight_hourly_v2_repair FINAL {expected_pk_prewhere}" in scoped_sql
+    assert (
+        f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere} AND ((bucket_start >= toDateTime(1000, 'UTC') AND bucket_start < toDateTime(4600, 'UTC')) OR (bucket_start >= toDateTime(8200, 'UTC') AND bucket_start < toDateTime(11800, 'UTC')))"
+        in scoped_sql
+    )
+    assert (
+        f"FROM request_insight_hourly_v2_repair FINAL {expected_pk_prewhere} AND ((bucket_start >= toDateTime(1000, 'UTC') AND bucket_start < toDateTime(4600, 'UTC')) OR (bucket_start >= toDateTime(8200, 'UTC') AND bucket_start < toDateTime(11800, 'UTC')))"
+        in scoped_sql
+    )
     assert scoped_sql.count("toDateTime(1000, 'UTC')") == 3
     with pytest.raises(ValueError, match="Unsupported rollup coverage table"):
         coverage_sql_for_spans([(1000, 4600)], table="request_facts")
@@ -2318,7 +2338,8 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
             assert "GROUP BY service_id, bucket_start, batch_id" in cov_sql_seen
             assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere}" in cov_sql_seen
         elif expected_table == ROLLUP_BASE_TABLE:
-            assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere} WHERE " in cov_sql_seen
+            assert f"FROM {ROLLUP_BASE_TABLE} {expected_pk_prewhere}" in cov_sql_seen
+            assert "WHERE " in cov_sql_seen
         else:
             assert f"FROM {expected_table} WHERE " in cov_sql_seen
             assert f"AND shape IN ({shapes_sql}) " in cov_sql_seen
@@ -3206,3 +3227,238 @@ def test_insights_hour_history_pg_cache_roundtrip_guards_and_fallback(
     assert insights_hour_cache.delete_insights_hour_history(other_sid) == 0
     assert pool.calls == calls_before
     assert pg_pool_mod._pool is pool_before
+
+
+_CHDB_SOURCE_BATCH_CHECKSUMS_NO_ALIAS_SHADOW_SCRIPT = r"""
+import json
+import re
+from datetime import UTC, datetime
+import chdb.session
+from backend.high_scale.insights import rollup_backfill
+
+def _subst(sql, params):
+    for key, val in params.items():
+        if isinstance(val, datetime):
+            lit = f"toDateTime64('{val.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+            sql = sql.replace(f"{{{key}:DateTime64(3)}}", lit)
+        else:
+            esc = str(val).replace("'", "''")
+            sql = sql.replace(f"{{{key}:String}}", f"'{esc}'")
+    return sql
+
+session = chdb.session.Session()
+session.query("CREATE DATABASE IF NOT EXISTS t_cs")
+session.query("USE t_cs")
+session.query(
+    "CREATE TABLE request_facts ("
+    "service_id String, "
+    "event_timestamp DateTime64(3, 'UTC'), "
+    "batch_id UUID, "
+    "publication_state Enum8('pending' = 1, 'visible' = 2), "
+    "url String, "
+    "country LowCardinality(String), "
+    "custom_fields Map(String, String)"
+    ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+)
+b1 = "005c1111-2222-3333-4444-555555555555"
+b2 = "005c6666-7777-8888-9999-aaaaaaaaaaaa"
+b_missing = "005c9999-0000-0000-0000-bbbbbbbbbbbb"
+session.query(
+    "INSERT INTO request_facts VALUES "
+    f"('svc-cs', '2026-12-27 00:10:00.000', '{b1}', 'visible', '/a', 'US', {{'status': '200', 'cache': 'HIT'}}), "
+    f"('svc-cs', '2026-12-27 00:20:00.000', '{b2}', 'visible', '/b', 'CA', {{'status': '500', 'cache': 'MISS'}})"
+)
+
+class _Client:
+    def __init__(self, analyzer):
+        self.analyzer = analyzer
+        self.queries = []
+    def execute(self, sql, params=None, *, settings=None):
+        bound = _subst(sql, params or {})
+        self.queries.append(bound)
+        session.query(f"SET enable_analyzer = {self.analyzer}")
+        raw = session.query(bound, "JSONEachRow").bytes().decode().strip()
+        return [json.loads(line) for line in raw.splitlines() if line]
+
+hour = datetime(2026, 12, 27, 0, 0, tzinfo=UTC)
+for analyzer in (0, 1):
+    client = _Client(analyzer)
+    result = rollup_backfill.source_batch_checksums(client, "svc-cs", hour, [b1, b2, b_missing], table="request_facts")
+    assert result[b1].startswith("v2:1:"), (analyzer, result)
+    assert result[b2].startswith("v2:1:"), (analyzer, result)
+    assert result[b_missing] == "absent", (analyzer, result)
+    assert "AS batch_id_str" in client.queries[0]
+    explain = session.query("EXPLAIN actions=1 " + client.queries[0], "TSV").bytes().decode()
+    assert "toString(batch_id) IN (" not in explain, (analyzer, explain)
+    assert "batch_id IN (" in explain, (analyzer, explain)
+
+print("CHDB_SOURCE_BATCH_CHECKSUMS_OK")
+"""
+
+
+def test_source_batch_checksums_no_alias_shadow_chdb() -> None:
+    _run_chdb_script(_CHDB_SOURCE_BATCH_CHECKSUMS_NO_ALIAS_SHADOW_SCRIPT, marker="CHDB_SOURCE_BATCH_CHECKSUMS_OK")
+
+
+_CHDB_SCOPED_EFFECTIVE_ROLLUP_SCRIPT = r"""
+import json
+from datetime import UTC, datetime, timedelta
+import chdb.session
+from backend.high_scale.insights.batches import _base_cte
+from backend.high_scale.insights.rollup import ROLLUP_EFFECTIVE_COLUMNS, ROLLUP_TABLE, rollup_base_sql, scoped_effective_rollup_from_sql
+from backend.high_scale.insights.sql_queries import DETECTIONS
+from tests.high_scale.conftest import clickhouse_single_node_ddl
+
+session = chdb.session.Session()
+session.query("CREATE DATABASE IF NOT EXISTS t_eff")
+session.query("USE t_eff")
+for stmt in clickhouse_single_node_ddl():
+    session.query(stmt)
+
+b_clean = "00000000-0000-0000-0000-000000000001"
+b_rep = "00000000-0000-0000-0000-000000000002"
+b_tomb = "00000000-0000-0000-0000-000000000003"
+b_orph = "00000000-0000-0000-0000-000000000004"
+b_pend = "00000000-0000-0000-0000-000000000005"
+b_gen0 = "00000000-0000-0000-0000-000000000006"
+for i, bid in enumerate((b_clean, b_rep, b_tomb, b_orph, b_gen0), 1):
+    session.query(
+        "INSERT INTO high_scale_batch_publications "
+        "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, quorum_acked, publication_state, manifest_version) "
+        f"VALUES ('{bid}', 'svc1', 'request', 1, 'd', 1, 1, 1, 'visible', {i})"
+    )
+session.query(
+    "INSERT INTO high_scale_batch_publications "
+    "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, quorum_acked, publication_state, manifest_version) "
+    f"VALUES ('{b_pend}', 'svc1', 'request', 1, 'd', 1, 1, 1, 'pending', 1), "
+    f"('{b_clean}', 'svc2', 'request', 1, 'd', 1, 1, 1, 'visible', 1)"
+)
+cols = "service_id, bucket_start, shape, batch_id, publication_state, url, country, cf_status, request_count, row_count"
+session.query(
+    f"INSERT INTO request_insight_hourly_v2 ({cols}) VALUES "
+    f"('svc1', '2026-12-27 09:00:00', 'url_status', '{b_clean}', 'visible', '/clean_h09', 'US', '200', 15.0, 15), "
+    f"('svc1', '2026-12-27 10:00:00', 'url_status', '{b_clean}', 'visible', '/clean', 'US', '200', 10.0, 10), "
+    f"('svc1', '2026-12-27 10:00:00', 'url_status', '{b_rep}', 'visible', '/old', 'US', '500', 5.0, 5), "
+    f"('svc1', '2026-12-27 10:00:00', 'url_status', '{b_tomb}', 'visible', '/dead', 'US', '404', 9.0, 9), "
+    f"('svc1', '2026-12-27 10:00:00', 'url_status', '{b_orph}', 'visible', '/orph', 'US', '200', 2.0, 2), "
+    f"('svc1', '2026-12-27 10:00:00', 'url_status', '{b_pend}', 'visible', '/pend', 'US', '200', 7.0, 7), "
+    f"('svc1', '2026-12-27 10:00:00', 'url_status', '{b_gen0}', 'visible', '/g0old', 'US', '200', 3.0, 3), "
+    f"('svc1', '2026-12-27 11:00:00', 'url_status', '{b_clean}', 'visible', '/out_h11', 'US', '200', 4.0, 4), "
+    f"('svc1', '2026-12-27 10:00:00', 'geo', '{b_clean}', 'visible', '/geo', 'US', '200', 8.0, 8), "
+    f"('svc2', '2026-12-27 10:00:00', 'url_status', '{b_clean}', 'visible', '/svc2', 'US', '200', 6.0, 6)"
+)
+rcols = cols + ", repair_generation, source_checksum"
+session.query(
+    f"INSERT INTO request_insight_hourly_v2_repair ({rcols}) VALUES "
+    f"('svc1', '2026-12-27 10:00:00', 'url_status', '{b_rep}', 'visible', '/gen1', 'US', '500', 11.0, 11, 1, 'cs1'), "
+    f"('svc1', '2026-12-27 10:00:00', 'url_status', '{b_rep}', 'visible', '/gen2', 'US', '502', 12.0, 12, 2, 'cs2'), "
+    f"('svc1', '2026-12-27 10:00:00', 'url_status', '{b_rep}', 'visible', '/gen2', 'US', '502', 12.0, 12, 2, 'cs2'), "
+    f"('svc1', '2026-12-27 10:00:00', 'url_status', '{b_tomb}', 'visible', '/tomb', 'US', '404', 99.0, 99, 1, 'cs1'), "
+    f"('svc1', '2026-12-27 10:00:00', 'url_status', '{b_orph}', 'visible', '/bad', 'US', '200', 88.0, 88, 1, 'cs1'), "
+    f"('svc1', '2026-12-27 10:00:00', 'url_status', '{b_gen0}', 'visible', '/g0', 'US', '200', 13.0, 13, 0, 'cs0'), "
+    f"('svc1', '2026-12-27 10:00:00', 'url_status', '{b_gen0}', 'visible', '/g0', 'US', '200', 13.0, 13, 0, 'cs0')"
+)
+session.query(
+    "INSERT INTO request_insight_hourly_v2_repair_marker "
+    "(service_id, bucket_start, batch_id, repair_generation, source_checksum) VALUES "
+    f"('svc1', '2026-12-27 10:00:00', '{b_rep}', 1, 'cs1'), "
+    f"('svc1', '2026-12-27 10:00:00', '{b_rep}', 2, 'cs2'), "
+    f"('svc1', '2026-12-27 10:00:00', '{b_tomb}', 1, 'cs1'), "
+    f"('svc1', '2026-12-27 10:00:00', '{b_tomb}', 2, 'absent'), "
+    f"('svc1', '2026-12-27 10:00:00', '{b_gen0}', 0, 'cs0')"
+)
+
+b_start = datetime(2026, 12, 27, 9, 0, tzinfo=UTC)
+w_start = datetime(2026, 12, 27, 11, 0, tzinfo=UTC)
+w_end = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+repl = {
+    "{service_id:String}": "'svc1'",
+    "{baseline_start:DateTime64(3)}": "toDateTime64('2026-12-27 09:00:00.000', 3, 'UTC')",
+    "{rollup_start:DateTime64(3)}": "toDateTime64('2026-12-27 09:00:00.000', 3, 'UTC')",
+    "{rollup_end:DateTime64(3)}": "toDateTime64('2026-12-27 11:00:00.000', 3, 'UTC')",
+    "{window_start:DateTime64(3)}": "toDateTime64('2026-12-27 11:00:00.000', 3, 'UTC')",
+    "{window_end:DateTime64(3)}": "toDateTime64('2026-12-27 12:00:00.000', 3, 'UTC')",
+    "{baseline_hours:Float64}": "2.0",
+    "{window_hours:Float64}": "1.0",
+    "{probe_regex:String}": "'(?i)(/\\.env|/wp-login\\.php)'",
+}
+def _bind(sql):
+    for k, v in repl.items():
+        sql = sql.replace(k, v)
+    return sql
+
+def _rows(sql, analyzer, join_use_nulls):
+    session.query(f"SET enable_analyzer = {analyzer}")
+    session.query(f"SET join_use_nulls = {join_use_nulls}")
+    raw = session.query(_bind(sql), "JSONEachRow").bytes().decode().strip()
+    return [json.loads(line) for line in raw.splitlines() if line]
+
+all_cols = ", ".join(ROLLUP_EFFECTIVE_COLUMNS)
+fence = (
+    "service_id={service_id:String} AND publication_state='visible' AND batch_id IN "
+    "(SELECT batch_id FROM high_scale_batch_publications WHERE service_id={service_id:String} "
+    "AND domain='request' GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
+)
+view_sql = (
+    f"SELECT {all_cols} FROM {ROLLUP_TABLE} "
+    f"WHERE {fence} AND shape = 'url_status' "
+    "AND bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)} "
+    "ORDER BY bucket_start, url, batch_id"
+)
+scoped_sql = (
+    f"SELECT {all_cols} FROM {scoped_effective_rollup_from_sql('url_status', 'rollup_start', 'rollup_end')} "
+    "ORDER BY bucket_start, url, batch_id"
+)
+
+# Also verify clean-hour and repaired-hour parity plus rollup_base_sql and _base_cte execution.
+session.query(
+    "INSERT INTO request_facts "
+    "(service_id, event_id, event_timestamp, ingest_timestamp, source_object_key, source_object_version, line_ordinal, transform_version, batch_id, publication_state, country, client_ip, url, custom_fields) VALUES "
+    f"('svc1', '00000000-0000-0000-0000-000000000901', '2026-12-27 11:10:00.000', '2026-12-27 11:11:00.000', 'k', 'v1', 1, '1', '{b_clean}', 'visible', 'US', '1.2.3.4', '/gen2', {{'status': '502', 'sample_prob': '1'}}), "
+    f"('svc1', '00000000-0000-0000-0000-000000000902', '2026-12-27 11:20:00.000', '2026-12-27 11:21:00.000', 'k', 'v1', 2, '1', '{b_clean}', 'visible', 'US', '1.2.3.4', '/.env', {{'status': '404', 'sample_prob': '1'}})"
+)
+cte_sql, cte_src = _base_cte(
+    "test_scoped",
+    [("url", "url"), ("status", "custom_fields['status']")],
+    rollup_shape="url_status",
+    rollup_span=(b_start, w_start),
+    baseline_hours=2.0,
+    baseline_start=b_start,
+    window_start=w_start,
+    window_end=w_end,
+)
+assert cte_src == "mixed"
+
+for analyzer in (0, 1):
+    for nulls in (0, 1):
+        expected = _rows(view_sql, analyzer, nulls)
+        actual = _rows(scoped_sql, analyzer, nulls)
+        assert actual == expected, (analyzer, nulls, actual, expected)
+        urls = [r["url"] for r in actual]
+        assert urls == ["/clean_h09", "/clean", "/g0", "/gen2", "/orph"], urls
+        # Verify outer WITH CTEs (err_w_urls, probe_w_urls, base) compose without CTE collision.
+        for iid in ("error_spikes", "new_probe_urls"):
+            q = rollup_base_sql(DETECTIONS[iid], iid, "url_status", window_start=w_start, window_end=w_end)
+            _rows(q, analyzer, nulls)
+        cte_rows = _rows(f"{cte_sql} SELECT url, sum(n) AS total FROM base WHERE is_b = 1 GROUP BY url ORDER BY url", analyzer, nulls)
+        assert [(r["url"], r["total"]) for r in cte_rows] == [
+            ("/clean", 10),
+            ("/clean_h09", 15),
+            ("/g0", 13),
+            ("/gen2", 12),
+            ("/orph", 2),
+        ], cte_rows
+
+explain = session.query("SET enable_analyzer = 1", "TSV")
+plan = session.query("EXPLAIN actions=1 " + _bind(scoped_sql), "TSV").bytes().decode()
+assert "request_insight_hourly_v2_repair)" in plan and "FINAL: 1" in plan, plan
+assert plan.count("shape = \\'url_status\\'") >= 2 or plan.count("shape = 'url_status'") >= 2, plan
+assert plan.count("service_id = \\'svc1\\'") >= 3 or plan.count("service_id = 'svc1'") >= 3, plan
+assert "bucket_start >=" in plan and "bucket_start <" in plan, plan
+
+print("CHDB_SCOPED_EFFECTIVE_ROLLUP_OK")
+"""
+
+
+def test_scoped_effective_rollup_chdb_parity_and_prewhere() -> None:
+    _run_chdb_script(_CHDB_SCOPED_EFFECTIVE_ROLLUP_SCRIPT, marker="CHDB_SCOPED_EFFECTIVE_ROLLUP_OK")

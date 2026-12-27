@@ -234,13 +234,13 @@ def source_batch_checksums(
         params[f"batch_id_{idx}"] = bid
         placeholders.append(f"toUUID({{batch_id_{idx}:String}})")
     rows = client.execute(
-        f"SELECT toString(batch_id) AS batch_id, {_source_checksum_sql(table=target)} AS source_checksum "
+        f"SELECT toString(batch_id) AS batch_id_str, {_source_checksum_sql(table=target)} AS source_checksum "
         f"FROM {target} "
         f"WHERE {_hour_range('event_timestamp')} AND batch_id IN ({', '.join(placeholders)}) "
         "GROUP BY batch_id",
         params,
     )
-    found = {str(row["batch_id"]): str(row["source_checksum"]) for row in rows}
+    found = {str(row["batch_id_str"]): str(row["source_checksum"]) for row in rows}
     return {bid: found.get(bid, "absent") for bid in normalized}
 
 

@@ -1613,7 +1613,10 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                                     None | Some("raw") | Some("summary")
                                 ))
                                 || (dataset == "request"
-                                    && matches!(view.as_deref(), Some("raw") | Some("summary"))
+                                    && matches!(
+                                        view.as_deref(),
+                                        None | Some("raw") | Some("summary")
+                                    )
                                     && (first_page_complete || is_fork_or_cursor_response)));
                         let mut response = api_json(result);
                         if let Some(kind) = ops_cache_kind {
@@ -6885,6 +6888,9 @@ mod tests {
             "/api/files?dataset=cmcd_summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?dataset=cmcd_summary&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?dataset=cmcd_summary&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=request&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=request&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
             "/api/files?dataset=request&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
             "/api/files?dataset=request&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1",
             "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
@@ -6950,7 +6956,7 @@ mod tests {
         }
 
         for uncached_files in [
-            "/api/files?dataset=request&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z",
+            "/api/files?dataset=request&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",
             "/api/files?dataset=request&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fresh=1",
             "/api/files?dataset=request&view=raw&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&since_generation=1",
             "/api/files?dataset=request&view=summary&from=2026-10-29T00:00:00Z&to=2026-10-29T01:00:00Z&fork=1&fresh=1",

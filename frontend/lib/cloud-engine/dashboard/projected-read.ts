@@ -22,6 +22,9 @@ const QUERY_COLUMNS = ["timestamp", "status", "cache", "resp_bytes", "edge"];
 const RANGE_CONCURRENCY = 16;
 const MAX_MEMORY_RANGE_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_MEMORY_RANGE_ENTRY_BYTES = 4 * 1024 * 1024;
+const MAX_MEMORY_FOOTER_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_MEMORY_FOOTER_CACHE_ENTRIES = 256;
+const MAX_MEMORY_FOOTER_ENTRY_BYTES = 2 * 1024 * 1024;
 const MAX_RESIDUAL_LEDGER_ENTRIES = 256;
 const MAX_RESIDUAL_LEDGER_KEYS = 16;
 const RESIDUAL_PROMOTE_BYTE_RATIO = 0.60;
@@ -34,6 +37,17 @@ type CachedRange = {
   start: number;
   end: number;
   bytes: ArrayBuffer;
+};
+
+type CachedFooter = {
+  id: string;
+  fileKey: string;
+  footer: ParquetFooter;
+  bytes: number;
+};
+
+type InFlightFooter = SharedWork<ParquetFooter> & {
+  activeCanPersist: Set<() => boolean>;
 };
 
 type InFlightRange = SharedWork<ArrayBuffer> & {
@@ -51,9 +65,206 @@ const rangeLru = new Map<string, CachedRange>();
 let rangeLruBytes = 0;
 const rangesByFile = new Map<string, Set<CachedRange>>();
 const inflightRangesByFile = new Map<string, Set<InFlightRange>>();
+const footerLru = new Map<string, CachedFooter>();
+let footerLruBytes = 0;
+const footersByFile = new Map<string, Set<CachedFooter>>();
+const inflightFooters = new Map<string, InFlightFooter>();
+let footerCacheEpoch = 0;
 const residualLedgers = new Map<string, ResidualLedger>();
 
-/** Clears the in-memory projected range cache, in-flight coalescing map, and residual ledger. */
+function cloneFooter(footer: ParquetFooter): ParquetFooter {
+  return footer.tail
+    ? {
+        ...footer,
+        tail: {
+          start: footer.tail.start,
+          bytes: footer.tail.bytes.slice(0),
+        },
+      }
+    : footer;
+}
+
+function deleteCachedFooter(entry: CachedFooter): void {
+  if (!footerLru.delete(entry.id)) return;
+  footerLruBytes -= entry.bytes;
+  const set = footersByFile.get(entry.fileKey);
+  if (set) {
+    set.delete(entry);
+    if (set.size === 0) footersByFile.delete(entry.fileKey);
+  }
+}
+
+export function sharedFooterCacheKey(fileKey: string, footerIdentity: string): string {
+  return `${fileKey}\0${footerIdentity}`;
+}
+
+export function evictCachedFooters(fileKey: string): void {
+  const set = footersByFile.get(fileKey);
+  if (!set) return;
+  for (const entry of [...set]) deleteCachedFooter(entry);
+}
+
+export function resetSharedFooterCache(): void {
+  footerCacheEpoch += 1;
+  for (const flight of inflightFooters.values()) {
+    flight.controller.abort(abortError());
+  }
+  inflightFooters.clear();
+  footerLru.clear();
+  footersByFile.clear();
+  footerLruBytes = 0;
+}
+
+function getCachedFooter(fileKey: string, footerIdentity: string): ParquetFooter | null {
+  const id = sharedFooterCacheKey(fileKey, footerIdentity);
+  const entry = footerLru.get(id);
+  if (!entry) return null;
+  footerLru.delete(id);
+  footerLru.set(id, entry);
+  return cloneFooter(entry.footer);
+}
+
+function rememberFooterTail(fileKey: string, footerIdentity: string, footer: ParquetFooter): void {
+  const bytes = footer.tail?.bytes.byteLength ?? 0;
+  if (!footer.tail || bytes <= 0 || bytes > MAX_MEMORY_FOOTER_ENTRY_BYTES) return;
+  const id = sharedFooterCacheKey(fileKey, footerIdentity);
+  const existing = footerLru.get(id);
+  if (existing) deleteCachedFooter(existing);
+  while (
+    footerLru.size > 0 &&
+    (footerLru.size >= MAX_MEMORY_FOOTER_CACHE_ENTRIES ||
+      footerLruBytes + bytes > MAX_MEMORY_FOOTER_CACHE_BYTES)
+  ) {
+    const oldest = footerLru.values().next().value;
+    if (!oldest) break;
+    deleteCachedFooter(oldest);
+  }
+  if (footerLruBytes + bytes > MAX_MEMORY_FOOTER_CACHE_BYTES) return;
+  const entry: CachedFooter = {
+    id,
+    fileKey,
+    footer: cloneFooter(footer),
+    bytes,
+  };
+  footerLru.set(id, entry);
+  footerLruBytes += bytes;
+  let fileSet = footersByFile.get(fileKey);
+  if (!fileSet) {
+    fileSet = new Set();
+    footersByFile.set(fileKey, fileSet);
+  }
+  fileSet.add(entry);
+}
+
+/**
+ * Shared Parquet footer reader across `projectedReader` and `range-loader`:
+ * checks a bounded in-memory tail LRU, coalesces concurrent in-flight footer
+ * reads, falls back to persisted derived footers, and populates both memory
+ * and CacheStorage when allowed by `canPersist`.
+ */
+export async function readSharedParquetFooter(params: {
+  fileKey: string;
+  size: number;
+  footerKey: string;
+  readDerivedFile?: BrowserFileSource["readDerivedFile"];
+  writeDerivedFile?: BrowserFileSource["writeDerivedFile"];
+  fetchRange: (start: number, end: number, signal: AbortSignal) => Promise<ArrayBuffer>;
+  signal?: AbortSignal;
+  canPersist?: () => boolean;
+  cacheInMemory?: boolean;
+}): Promise<{ footer: ParquetFooter; fromCache: boolean }> {
+  const {
+    fileKey,
+    size,
+    footerKey,
+    readDerivedFile,
+    writeDerivedFile,
+    fetchRange,
+    signal,
+    canPersist = () => !signal?.aborted,
+    cacheInMemory = true,
+  } = params;
+  signal?.throwIfAborted();
+  if (cacheInMemory) {
+    const cachedMem = getCachedFooter(fileKey, footerKey);
+    if (cachedMem) {
+      return { footer: cachedMem, fromCache: true };
+    }
+  }
+  const cacheKey = sharedFooterCacheKey(fileKey, footerKey);
+  let shared = inflightFooters.get(cacheKey);
+  if (!shared || shared.settled || shared.controller.signal.aborted) {
+    const controller = new AbortController();
+    const startEpoch = footerCacheEpoch;
+    const activeCanPersist = new Set<() => boolean>();
+    const created: InFlightFooter = {
+      controller,
+      waiters: 0,
+      settled: false,
+      activeCanPersist,
+      promise: undefined as unknown as Promise<ParquetFooter>,
+    };
+    const canPersistShared = () =>
+      !controller.signal.aborted &&
+      startEpoch === footerCacheEpoch &&
+      [...activeCanPersist].some((fn) => fn());
+    created.promise = (async () => {
+      controller.signal.throwIfAborted();
+      const cached = await readDerivedFile?.(fileKey, footerKey);
+      controller.signal.throwIfAborted();
+      const tailStart = cached ? Number(cached.meta) : NaN;
+      const tail =
+        cached && Number.isSafeInteger(tailStart) && tailStart >= 0
+          ? { start: tailStart, bytes: await cached.bytes() }
+          : null;
+      controller.signal.throwIfAborted();
+      const footer = await readParquetFooter(size, (start, end) =>
+        tail && start >= tail.start && end <= tail.start + tail.bytes.byteLength
+          ? Promise.resolve(tail.bytes.slice(start - tail.start, end - tail.start))
+          : fetchRange(start, end, controller.signal),
+      );
+      controller.signal.throwIfAborted();
+      const tailFitsFile =
+        tail !== null &&
+        Number.isSafeInteger(tail.start) &&
+        tail.start >= 0 &&
+        tail.start < size &&
+        tail.bytes.byteLength === size - tail.start;
+      const resolvedFooter =
+        tailFitsFile && (!footer.tail || tail.start < footer.tail.start)
+          ? { ...footer, tail }
+          : footer;
+      if (canPersistShared()) {
+        if (cacheInMemory) rememberFooterTail(fileKey, footerKey, resolvedFooter);
+        if (!tail && resolvedFooter.tail && writeDerivedFile) {
+          void writeDerivedFile(
+            fileKey,
+            footerKey,
+            resolvedFooter.tail.bytes,
+            String(resolvedFooter.tail.start),
+          )?.catch?.(() => {});
+        }
+      }
+      return resolvedFooter;
+    })().finally(() => {
+      created.settled = true;
+      if (inflightFooters.get(cacheKey) === created) inflightFooters.delete(cacheKey);
+    });
+    created.promise.catch(() => {});
+    inflightFooters.set(cacheKey, created);
+    shared = created;
+  }
+  const active = shared;
+  active.activeCanPersist.add(canPersist);
+  const footer = await joinSharedWork(active, signal, {
+    abortedSignal: "leave",
+    settleWithoutSignal: !signal,
+    onLeave: () => active.activeCanPersist.delete(canPersist),
+  });
+  return { footer: cloneFooter(footer), fromCache: false };
+}
+
+/** Clears the in-memory projected range cache, footer cache, in-flight coalescing maps, and residual ledger. */
 export function resetProjectedReadCache(): void {
   for (const flights of inflightRangesByFile.values()) {
     for (const flight of flights) {
@@ -64,6 +275,7 @@ export function resetProjectedReadCache(): void {
   rangeLru.clear();
   rangesByFile.clear();
   rangeLruBytes = 0;
+  resetSharedFooterCache();
   residualLedgers.clear();
 }
 
@@ -716,16 +928,21 @@ export function projectedReader(
       downloaded += part.byteLength;
       return part;
     };
-    const cachedTail = await source.readDerivedFile?.(file.key, footerKey);
-    const tailStart = cachedTail ? Number(cachedTail.meta) : NaN;
-    const tail = cachedTail && Number.isSafeInteger(tailStart) && tailStart >= 0
-      ? { start: tailStart, bytes: await cachedTail.bytes() } : null;
-    const footer: ParquetFooter = await readParquetFooter(file.size, (start, end) =>
-      tail && start >= tail.start && end <= tail.start + tail.bytes.byteLength
-        ? Promise.resolve(tail.bytes.slice(start - tail.start, end - tail.start)) : counted(start, end));
-    if (!tail && footer.tail) {
-      void source.writeDerivedFile?.(file.key, footerKey, footer.tail.bytes, String(footer.tail.start));
-    }
+    const { footer } = await readSharedParquetFooter({
+      fileKey: file.key,
+      size: file.size,
+      footerKey,
+      readDerivedFile: source.readDerivedFile,
+      writeDerivedFile: source.writeDerivedFile,
+      fetchRange: (start, end, sharedSignal) => runInSlot(sharedSignal, async () => {
+        const part = await fetchFrom(file, start, end, sharedSignal, "low");
+        downloaded += part.byteLength;
+        return part;
+      }),
+      signal,
+      canPersist: () => !signal?.aborted,
+      cacheInMemory: Boolean(file.etag),
+    });
     const projection = plan(footer);
     if (projection.rowGroups.length === 0) {
       return {
@@ -775,12 +992,7 @@ export function projectedReader(
         }
         resolved = { bytes: whole.bytes, cached: whole.cached, downloadedBytes: whole.cached ? 0 : whole.bytes.byteLength };
       } else {
-        const tailFitsFile = tail !== null
-          && Number.isSafeInteger(tail.start)
-          && tail.start >= 0
-          && tail.start < file.size
-          && tail.bytes.byteLength === file.size - tail.start;
-        const knownTail = tailFitsFile && (!footer.tail || tail.start < footer.tail.start) ? tail : footer.tail;
+        const knownTail = footer.tail;
         const fetchHead = async (start: number, end: number) => {
           if (file.etag) return fetchCachedRange(file, footerKey, start, end);
           const bytes = await fetchRange(file, start, end);

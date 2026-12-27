@@ -943,7 +943,7 @@ def test_reaper_from_environment_wires_clickhouse_zero_rows_checker(seed) -> Non
     assert res.superseded == (b_env,)
     assert seed.status(b_env) == "superseded"
     assert any(
-        "SELECT DISTINCT toString(batch_id) AS batch_id FROM `request_facts`" in call.args[0]
+        "SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `request_facts`" in call.args[0]
         for call in ch.execute.call_args_list
     )
     assert env_reaper._zero_rows_checker is not None
@@ -1287,15 +1287,15 @@ def test_clickhouse_batch_has_no_rows_batches_by_domain_and_fails_closed() -> No
         def execute(self, sql: str, params: dict | None = None):
             calls.append((sql, params))
             if "`request_facts`" in sql:
-                return [{"batch_id": bid} for bid in present_req]
+                return [{"batch_id_str": bid} for bid in present_req]
             if "`rum_vitals_facts`" in sql:
-                return [{"batch_id": bid} for bid in present_rum]
+                return [{"batch_id_str": bid} for bid in present_rum]
             return []
 
     checker = publication_reaper.clickhouse_batch_has_no_rows(_BatchClient())
     empty = checker.batch("svc-b", {"request": req_uuids, "rum_vitals": rum_uuids})  # type: ignore[attr-defined]
     assert len(calls) == 2
-    assert all("SELECT DISTINCT toString(batch_id) AS batch_id FROM `" in sql for sql, _ in calls)
+    assert all("SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `" in sql for sql, _ in calls)
     assert empty == frozenset((req_uuids | rum_uuids) - set(present_req) - set(present_rum))
 
     # Unknown domain fails closed without issuing a query.
@@ -1304,7 +1304,14 @@ def test_clickhouse_batch_has_no_rows_batches_by_domain_and_fails_closed() -> No
     assert calls == []
 
     # Malformed / legacy mock responses fail closed for that chunk (zero UUIDs claimed empty).
-    for bad_response in (None, MagicMock(), [{"row_count": 0}], [{"batch_id": 123}], ["not-a-dict"]):
+    for bad_response in (
+        None,
+        MagicMock(),
+        [{"row_count": 0}],
+        [{"batch_id": str(UUID(int=1))}],
+        [{"batch_id_str": 123}],
+        ["not-a-dict"],
+    ):
         bad_client = MagicMock()
         bad_client.execute.return_value = bad_response
         bad_checker = publication_reaper.clickhouse_batch_has_no_rows(bad_client)
@@ -1338,7 +1345,7 @@ def test_clickhouse_batch_has_no_rows_dual_write_checks_v1_and_v2(monkeypatch: p
                 return [{"row_count": single_counts[table]}]
             if table == "request_aggregates_v2" and v2_override is not None:
                 return v2_override
-            return [{"batch_id": bid} for bid in sorted(batch_present[table]) if bid in sql]
+            return [{"batch_id_str": bid} for bid in sorted(batch_present[table]) if bid in sql]
 
     checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
 
@@ -1404,7 +1411,7 @@ def test_clickhouse_batch_has_no_rows_request_facts_dual_write_checks_v1_and_v2(
             calls.append((table, sql))
             if "SELECT count() AS row_count" in sql:
                 return [{"row_count": single_counts[table]}]
-            return [{"batch_id": bid} for bid in sorted(batch_present[table]) if bid in sql]
+            return [{"batch_id_str": bid} for bid in sorted(batch_present[table]) if bid in sql]
 
     checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
 
@@ -1450,7 +1457,7 @@ def test_clickhouse_batch_has_no_rows_perf_dims_dual_write_checks_v1_and_v2(monk
                 return [{"row_count": single_counts[table]}]
             if table == "performance_minute_dimensions_v2" and v2_override is not None:
                 return v2_override
-            return [{"batch_id": bid} for bid in sorted(batch_present[table]) if bid in sql]
+            return [{"batch_id_str": bid} for bid in sorted(batch_present[table]) if bid in sql]
 
     checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
 

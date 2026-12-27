@@ -245,8 +245,9 @@ class MigrationClickHouse:
                 callback()
             return []
         if "FROM request_facts" in sql:
+            id_key = "batch_id_str" if "AS batch_id_str" in sql else "batch_id"
             return [
-                {"batch_id": batch_id, "row_count": count, "source_checksum": f"rows:{count}"}
+                {id_key: batch_id, "row_count": count, "source_checksum": f"rows:{count}"}
                 for batch_id, count in self.raw.get(hour, {}).items()
             ]
         return [
@@ -984,3 +985,53 @@ def test_multi_tick_membership_change_audit_does_not_reset_audit_cursor() -> Non
         client.range_reads
         == [(SERVICE, retention_start + timedelta(hours=2), retention_start + timedelta(hours=4))] * 2
     )
+
+
+def test_migration_error_logs_redacted_truncated_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.insights import rollup_migration
+
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    class _CaptureLogger:
+        def info(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def warning(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def error(self, event: str, **kwargs: Any) -> None:
+            events.append((event, kwargs))
+
+    monkeypatch.setattr(rollup_migration, "_logger", _CaptureLogger())
+    hour = NOW - timedelta(hours=2)
+    client = MigrationClickHouse({hour: 5})
+    store = MemoryMigrationStore()
+    store.states[(SERVICE, MIGRATION_ID)] = MigrationState(
+        service_id=SERVICE,
+        migration_id=MIGRATION_ID,
+        status="pending",
+        cursor_hour=hour,
+        audit_hour=hour,
+        next_run_at=NOW,
+    )
+
+    secret = "super-secret-value-12345"
+    padding = "x" * 600
+
+    def _boom(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError(
+            f"Insights repair source snapshot changed for {SERVICE} at {hour:%FT%TZ} token={secret} {padding}"
+        )
+
+    client.after_range_plan = _boom
+    worker = RollupMigrationWorker(client, store, [SERVICE], owner="pod-a", config=_config(), clock=lambda: NOW)
+    results = worker.run_once()
+    assert results[SERVICE].error_kind == "RuntimeError"
+
+    err_events = [kw for name, kw in events if name == "insights.rollup_migration.error"]
+    assert len(err_events) == 1
+    assert err_events[0]["error_kind"] == "RuntimeError"
+    msg = err_events[0]["error_message"]
+    assert f"{hour:%FT%TZ}" in msg
+    assert secret not in msg
+    assert len(msg) <= 500

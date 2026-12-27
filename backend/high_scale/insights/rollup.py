@@ -152,6 +152,79 @@ ROLLUP_INSERT_COLUMNS = ", ".join(
     + [rollup_column(f) for f in ROLLUP_FIELDS]
     + ["request_count", "row_count"]
 )
+ROLLUP_EFFECTIVE_COLUMNS: tuple[str, ...] = (
+    "service_id",
+    "bucket_start",
+    "shape",
+    "batch_id",
+    "publication_state",
+    *(rollup_column(f) for f in ROLLUP_FIELDS),
+    "request_count",
+    "row_count",
+)
+
+
+def rollup_needed_columns(*expressions: str) -> tuple[str, ...]:
+    """Return the subset of ``ROLLUP_EFFECTIVE_COLUMNS`` referenced by ``expressions`` plus ``request_count``."""
+    combined = " ".join(expressions)
+    return tuple(
+        col for col in ROLLUP_EFFECTIVE_COLUMNS if col == "request_count" or re.search(rf"\b{col}\b", combined)
+    )
+
+
+def scoped_effective_rollup_from_sql(
+    shape: str,
+    start_param: str,
+    end_param: str,
+    *,
+    columns: Sequence[str] | None = None,
+    extra_prewhere: str = "",
+) -> str:
+    """Derived table matching ``request_insight_hourly_v2_effective`` with PK ``PREWHERE`` pushdown."""
+    if shape not in ROLLUP_SHAPES:
+        raise ValueError(f"Unsupported rollup shape: {shape!r}")
+    out_cols = tuple(dict.fromkeys(columns)) if columns is not None else ROLLUP_EFFECTIVE_COLUMNS
+    if not out_cols or not set(out_cols).issubset(ROLLUP_EFFECTIVE_COLUMNS):
+        raise ValueError(f"Unsupported rollup columns: {out_cols!r}")
+    time_range = f"bucket_start >= {{{start_param}:DateTime64(3)}} AND bucket_start < {{{end_param}:DateTime64(3)}}"
+    marker_prewhere = f"service_id={{service_id:String}} AND {time_range}{extra_prewhere}"
+    table_prewhere = f"service_id={{service_id:String}} AND shape = '{shape}' AND {time_range}{extra_prewhere}"
+    base_non_pk_scope = " AND ".join(
+        c for c in visible_fact_clauses("request", table=ROLLUP_BASE_TABLE) if c != "service_id={service_id:String}"
+    )
+    repair_non_pk_scope = " AND ".join(
+        c for c in visible_fact_clauses("request", table=ROLLUP_REPAIR_TABLE) if c != "service_id={service_id:String}"
+    )
+    cols = ", ".join(out_cols)
+    r_inner_cols = ", ".join(dict.fromkeys((*out_cols, "service_id", "bucket_start", "batch_id", "repair_generation")))
+    r_cols = ", ".join(f"r.{c}" for c in out_cols)
+    # Aggregate repair_marker without FINAL (PK + version only) while keeping FINAL on
+    # repair so duplicate inserts at the same generation cannot double-count.
+    return (
+        "(WITH latest_markers AS ("
+        "SELECT service_id, bucket_start, batch_id, max(repair_generation) AS repair_generation "
+        f"FROM {ROLLUP_REPAIR_MARKER_TABLE} PREWHERE {marker_prewhere} "
+        "GROUP BY service_id, bucket_start, batch_id"
+        ") "
+        f"SELECT {cols} FROM {ROLLUP_BASE_TABLE} AS b "
+        f"PREWHERE {table_prewhere} "
+        f"WHERE {base_non_pk_scope} "
+        "AND (b.service_id, b.bucket_start, b.batch_id) NOT IN ("
+        "SELECT service_id, bucket_start, batch_id FROM latest_markers"
+        ") "
+        "UNION ALL "
+        f"SELECT {r_cols} FROM ("
+        f"SELECT {r_inner_cols} FROM {ROLLUP_REPAIR_TABLE} FINAL "
+        f"PREWHERE {table_prewhere} "
+        f"WHERE {repair_non_pk_scope}"
+        ") AS r "
+        "INNER JOIN latest_markers AS m "
+        "ON r.service_id = m.service_id "
+        "AND r.bucket_start = m.bucket_start "
+        "AND r.batch_id = m.batch_id "
+        "AND r.repair_generation = m.repair_generation"
+        ") AS eff"
+    )
 
 
 def _to_rollup(expr: str) -> str:
@@ -284,7 +357,6 @@ def rollup_base_sql(
     row_filter = f" AND ({detection.row_filter})" if detection.row_filter else ""
     rollup_filter = f" AND ({_to_rollup(detection.prewhere)})" if detection.prewhere else ""
     scope = " AND ".join(visible_fact_clauses("request", table=target))
-    rollup_scope = " AND ".join(visible_fact_clauses("request", table=ROLLUP_TABLE))
     raw_prewhere_expr = _prewhere_for_table(insight_id, detection.prewhere, target)
     raw_prewhere = f" PREWHERE {raw_prewhere_expr}" if raw_prewhere_expr else ""
     base_weight = _sample_weight_sql(target)
@@ -324,11 +396,13 @@ def rollup_base_sql(
         if use_b_rollup
         else ""
     )
+    rollup_where = f"{rollup_filter}{_to_rollup(row_filter)}{probe_filter}".removeprefix(" AND ")
+    rollup_where_sql = f" WHERE {rollup_where}" if rollup_where else ""
+    needed_cols = rollup_needed_columns(rollup_projection, rollup_where)
     b_rollup = (
         f" UNION ALL SELECT {rollup_projection}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, request_count AS n "
-        f"FROM {ROLLUP_TABLE} WHERE {rollup_scope} AND shape = '{shape}' "
-        "AND bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}"
-        f"{rollup_filter}{_to_rollup(row_filter)}{probe_filter}"
+        f"FROM {scoped_effective_rollup_from_sql(shape, 'rollup_start', 'rollup_end', columns=needed_cols)}"
+        f"{rollup_where_sql}"
         if use_b_rollup
         else ""
     )
@@ -340,9 +414,8 @@ def rollup_base_sql(
         )
         w_rollup = (
             f" UNION ALL SELECT {rollup_projection}, toUInt8(0) AS is_b, toUInt8(1) AS is_w, request_count AS n "
-            f"FROM {ROLLUP_TABLE} WHERE {rollup_scope} AND shape = '{shape}' "
-            "AND bucket_start >= {w_rollup_start:DateTime64(3)} AND bucket_start < {w_rollup_end:DateTime64(3)}"
-            f"{rollup_filter}{_to_rollup(row_filter)}{probe_filter}"
+            f"FROM {scoped_effective_rollup_from_sql(shape, 'w_rollup_start', 'w_rollup_end', columns=needed_cols)}"
+            f"{rollup_where_sql}"
         )
     raw = (
         f"SELECT {raw_projection}, "

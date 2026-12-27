@@ -298,7 +298,16 @@ def build_request_projections(rows: tuple[Mapping[str, Any], ...]) -> RequestPro
             ngwaf_bot=ngwaf_bot,
         )
         _accumulate_security_row(sec_dimensions, row, bkt, ngwaf_bot=ngwaf_bot)
-        _accumulate_network_row(net_dimensions, row, bkt, ttfb=ttfb, asn_text=net_asn, pop=pop)
+        _accumulate_network_row(
+            net_dimensions,
+            row,
+            bkt,
+            ttfb=ttfb,
+            asn_text=net_asn,
+            pop=pop,
+            cache_outcome=cache_state.outcome,
+            elapsed=elapsed,
+        )
         if assets_dims is not None and assets_hotspots is not None and assets_seen_buckets is not None:
             assets_seen_buckets.add(bkt)
             _accumulate_assets_row(assets_dims, assets_hotspots, row, bkt)

@@ -1,10 +1,12 @@
 import { isCdnHit } from "../dashboard/cdn-cache";
 import type { RunProgress } from "../dashboard/engine";
 import {
+  clearManifestCache,
   fetchManifest,
   type FetchJson,
   type ManifestFile,
 } from "../dashboard/manifest";
+import { MissingCloudFileError } from "../dashboard/file-errors";
 import { readColumns, readParquetRows as readRows } from "../dashboard/parquet";
 import {
   assembleProjectedParquet,
@@ -37,6 +39,7 @@ import {
   INGEST_DAY_FOLD_PREFIX,
   OpsRangeUnsupportedError,
   clearOpsDecodedCache as clearOpsDecodedCacheBase,
+  clearOpsManifestCache,
   deleteDecodedParquet,
   getCachedIngestFold,
   loadDecodedParquet,
@@ -1241,6 +1244,31 @@ export async function readLogs(
     slim?: boolean;
   } = {},
 ): Promise<LogsResult> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await readLogsPass(source, kindOrOptions, rangeArg, optionsArg);
+    } catch (error) {
+      if (!(error instanceof MissingCloudFileError) || attempt >= 1) throw error;
+      clearManifestCache();
+      clearOpsManifestCache();
+    }
+  }
+}
+
+async function readLogsPass(
+  source: OpsSource,
+  kindOrOptions: OpsKind | ReadLogsOptions,
+  rangeArg?: LogsRange,
+  optionsArg: {
+    signal?: AbortSignal;
+    latestCompleteSnapshotOnly?: boolean;
+    columns?: readonly string[];
+    rangeProject?: boolean;
+    dedupe?: boolean;
+    sort?: boolean;
+    slim?: boolean;
+  } = {},
+): Promise<LogsResult> {
   const kind: OpsKind =
     typeof kindOrOptions === "string" ? kindOrOptions : kindOrOptions.kind;
   const range: LogsRange =
@@ -1742,6 +1770,34 @@ async function fetchOpsManifest(
 }
 
 async function readCompactedOpsFold<
+  TFold extends { rowCount: number; minTs: number; maxTs: number },
+>(
+  source: OpsSource,
+  options: {
+    from: string;
+    to: string;
+    manifestTo?: string;
+    signal?: AbortSignal;
+    onProgress?: (p: RunProgress) => void;
+  },
+  spec: FoldedOpsReadSpec<TFold>,
+): Promise<{
+  fold: TFold;
+  live: LiveReadResult;
+  stats: LogsStats;
+}> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await readCompactedOpsFoldPass(source, options, spec);
+    } catch (error) {
+      if (!(error instanceof MissingCloudFileError) || attempt >= 1) throw error;
+      clearManifestCache();
+      clearOpsManifestCache();
+    }
+  }
+}
+
+async function readCompactedOpsFoldPass<
   TFold extends { rowCount: number; minTs: number; maxTs: number },
 >(
   source: OpsSource,

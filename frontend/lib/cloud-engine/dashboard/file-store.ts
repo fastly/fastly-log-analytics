@@ -5,6 +5,7 @@
  */
 
 export const STORE_META_CACHE = "fla-parquet-meta-v1";
+export const DERIVED_BYTES_HEADER = "x-fla-derived-bytes";
 /** The share of the origin quota the dashboard may fill before evicting. */
 export const STORE_QUOTA_FRACTION = 0.8;
 const INDEX_URL = "/__fla_store_index?v=1";
@@ -180,9 +181,14 @@ export class StoreIndex {
     return this.clock;
   }
 
-  touch(key: string, bytes?: number): void {
+  touch(key: string, bytes?: number, options?: { keepMaxBytes?: boolean }): void {
     const known = this.entries.get(key);
-    const size = bytes ?? known?.[1];
+    const size =
+      bytes === undefined
+        ? known?.[1]
+        : options?.keepMaxBytes && known !== undefined
+          ? Math.max(known[1], bytes)
+          : bytes;
     if (size === undefined) return;
     this.entries.set(key, [this.now(), size]);
     this.scheduleFlush();
@@ -275,7 +281,8 @@ export class StoreIndex {
     const cache = await openCache();
     if (!cache) return { ok: false, evicted: 0, usage, quota };
     await this.load();
-    const candidates: { url: string; key: string; at: number }[] = [];
+    const candidates: { url: string; key: string; derived: boolean; at: number }[] = [];
+    const remainingByKey = new Map<string, number>();
     for (const request of await cache.keys()) {
       const parsed = new URL(request.url, "http://x");
       const key =
@@ -292,23 +299,34 @@ export class StoreIndex {
       if (!key || this.pinned.has(key) || options?.extraPinned?.has(key)) {
         continue;
       }
+      const derived =
+        parsed.searchParams.get("identity")?.startsWith("derived:") ?? false;
       candidates.push({
         url: request.url,
         key,
+        derived,
         at: this.entries.get(key)?.[0] ?? 0,
       });
+      remainingByKey.set(key, (remainingByKey.get(key) ?? 0) + 1);
     }
     candidates.sort((a, b) => a.at - b.at);
     let evicted = 0;
     for (const candidate of candidates.slice(0, MAX_EVICTIONS_PER_WRITE)) {
       if (excess <= 0) break;
-      const size =
-        this.entries.get(candidate.key)?.[1] ??
-        (await cachedSize(cache, candidate.url));
+      const remaining = remainingByKey.get(candidate.key) ?? 1;
+      const size = candidate.derived
+        ? await cachedSize(cache, candidate.url)
+        : (this.entries.get(candidate.key)?.[1] ??
+          (await cachedSize(cache, candidate.url)));
       if (await cache.delete(candidate.url)) {
         excess -= size;
         evicted += 1;
       }
+      if (remaining > 1) {
+        remainingByKey.set(candidate.key, remaining - 1);
+        continue;
+      }
+      remainingByKey.delete(candidate.key);
       this.forget(candidate.key);
       onEvict(candidate.key);
     }
@@ -319,10 +337,14 @@ export class StoreIndex {
 async function cachedSize(cache: Cache, url: string): Promise<number> {
   const hit = await cache.match(url);
   if (!hit) return 0;
-  const header = Number(hit.headers.get("content-length"));
-  return Number.isFinite(header) && header > 0
-    ? header
-    : (await hit.arrayBuffer()).byteLength;
+  const contentLength = Number(hit.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > 0) return contentLength;
+  const derivedHeader = hit.headers.get(DERIVED_BYTES_HEADER);
+  if (derivedHeader !== null && derivedHeader !== "") {
+    const derivedBytes = Number(derivedHeader);
+    if (Number.isFinite(derivedBytes) && derivedBytes >= 0) return derivedBytes;
+  }
+  return (await hit.arrayBuffer()).byteLength;
 }
 
 export async function getStoreStats(): Promise<{

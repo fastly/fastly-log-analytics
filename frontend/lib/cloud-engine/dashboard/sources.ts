@@ -2,13 +2,18 @@ import { abortError } from "../abort";
 import { fnv1a32, keyWindowMs } from "../parquet-key";
 import { fetchHttpRetrying, fetchRetrying, sleepWithAbort } from "../fetch-retry";
 import { assertStrongFileRevision, MissingCloudFileError } from "./file-errors";
-import { wholeFileIdentity } from "./projected-read";
+import {
+  evictCachedFooters,
+  resetSharedFooterCache,
+  wholeFileIdentity,
+} from "./projected-read";
 import { CARD_FIELDS } from "./summaries";
 import { isCdnHit } from "./cdn-cache";
 import { noteDirectRead } from "../direct-reads";
 import { parseServerTiming, type ServerTimingEntry } from "../../call-timeline";
 import type { FileRollup, FileSource } from "./engine";
 import {
+  DERIVED_BYTES_HEADER,
   STORE_META_CACHE,
   StoreIndex,
   bumpStoreMetaEpoch,
@@ -202,6 +207,7 @@ export function clearBrowserSourceMemoryCaches(): void {
   knownMissingEpoch += 1;
   bumpStoreMetaEpoch();
   bumpOpfsEpoch();
+  resetSharedFooterCache();
   for (const ref of activeSources) {
     const instance = ref.deref();
     if (!instance) {
@@ -630,8 +636,10 @@ export type BrowserFileSource = FileSource & {
 
 export type DerivedFile = { byteLength: number; meta: string; bytes(): Promise<ArrayBuffer> };
 
-const DERIVED_BYTES_HEADER = "x-fla-derived-bytes";
 const DERIVED_META_HEADER = "x-fla-derived-meta";
+const DERIVED_META_FAST_LANE_MAX_BYTES = 512 * 1024;
+const MAX_MEMORY_DERIVED_BYTES = 8 * 1024 * 1024;
+const MAX_MEMORY_DERIVED_ENTRY_BYTES = 1024 * 1024;
 const STORED_HEADERS = [
   "content-type",
   "etag",
@@ -732,6 +740,14 @@ export function browserSource(
   const MAX_MEMORY_RANGE_ENTRY_BYTES = 2 * 1024 * 1024;
   const memoryRanges = new Map<string, ArrayBuffer>();
   let memoryRangeBytes = 0;
+  type MemoryDerivedEntry = {
+    key: string;
+    ownerScope: string | undefined;
+    bytes: ArrayBuffer;
+    meta: string;
+  };
+  const memoryDerived = new Map<string, MemoryDerivedEntry>();
+  let memoryDerivedBytes = 0;
   type InFlightFile = {
     controller: AbortController;
     promise: Promise<{ bytes: ArrayBuffer; cached: boolean; cdn: string | null }>;
@@ -849,7 +865,54 @@ export function browserSource(
     return cache;
   };
   // One write at a time, so each quota check sees the previous write's usage.
-  let storeQueue: Promise<void> = Promise.resolve();
+  // Small derived metadata writes run ahead of queued multi-MiB blobs.
+  type StoreTask = { run: () => Promise<void>; resolve: () => void };
+  const storeMetaQueue: StoreTask[] = [];
+  const storeBulkQueue: StoreTask[] = [];
+  let storeRunning = false;
+  let storeDrainWaiters: (() => void)[] = [];
+  const flushStoreDrainWaiters = () => {
+    if (storeRunning || storeMetaQueue.length > 0 || storeBulkQueue.length > 0) return;
+    const waiters = storeDrainWaiters;
+    storeDrainWaiters = [];
+    for (const resolve of waiters) resolve();
+  };
+  const pumpStoreQueue = () => {
+    if (storeRunning) return;
+    const next = storeMetaQueue.shift() ?? storeBulkQueue.shift();
+    if (!next) {
+      flushStoreDrainWaiters();
+      return;
+    }
+    storeRunning = true;
+    void next.run().then(
+      () => {
+        storeRunning = false;
+        next.resolve();
+        pumpStoreQueue();
+      },
+      () => {
+        storeRunning = false;
+        next.resolve();
+        pumpStoreQueue();
+      },
+    );
+  };
+  const enqueueStoreTask = (priority: "meta" | "bulk", run: () => Promise<void>): Promise<void> =>
+    new Promise<void>((resolve) => {
+      const task: StoreTask = { run, resolve };
+      if (priority === "meta") storeMetaQueue.push(task);
+      else storeBulkQueue.push(task);
+      pumpStoreQueue();
+    });
+  const waitStoreIdle = (): Promise<void> => {
+    if (!storeRunning && storeMetaQueue.length === 0 && storeBulkQueue.length === 0) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      storeDrainWaiters.push(resolve);
+    });
+  };
   const activeOpfsWrites = new Set<Promise<unknown>>();
   let drainingFilteredCaches: Promise<void>[] = [];
   let pendingStoreWrites = 0;
@@ -877,6 +940,9 @@ export function browserSource(
     memoryFileBytes = 0;
     memoryRanges.clear();
     memoryRangeBytes = 0;
+    memoryDerived.clear();
+    memoryDerivedBytes = 0;
+    resetSharedFooterCache();
     fileCachePromise = null;
     rollupCachePromise = null;
     opfsStores.clear();
@@ -899,7 +965,7 @@ export function browserSource(
       const snap = drainingFilteredCaches;
       drainingFilteredCaches = [];
       await Promise.allSettled([
-        storeQueue,
+        waitStoreIdle(),
         ...activeOpfsWrites,
         ...snap,
         ...[...filteredCaches.values()].map((c) => c.drain()),
@@ -940,8 +1006,12 @@ export function browserSource(
     (storeIndexFlushPinTimer as { unref?: () => void }).unref?.();
     syncClosurePin();
   };
-  const touchStoreIndex = (key: string, bytes?: number) => {
-    storeIndex.touch(key, bytes);
+  const touchStoreIndex = (
+    key: string,
+    bytes?: number,
+    options?: { keepMaxBytes?: boolean },
+  ) => {
+    storeIndex.touch(key, bytes, options);
     pinStoreIndexFlush();
   };
   const forgetStoreIndex = (key: string) => {
@@ -1069,11 +1139,51 @@ export function browserSource(
     memoryFileBytes += size;
   };
 
-  const forgetFile = (key: string): void => {
+  const deleteMemoryDerived = (url: string): void => {
+    const existing = memoryDerived.get(url);
+    if (!existing) return;
+    memoryDerivedBytes -= existing.bytes.byteLength;
+    memoryDerived.delete(url);
+  };
+
+  const rememberDerived = (
+    url: string,
+    key: string,
+    ownerScope: string | undefined,
+    bytes: ArrayBuffer,
+    meta: string,
+  ): void => {
+    deleteMemoryDerived(url);
+    const size = bytes.byteLength;
+    if (size > MAX_MEMORY_DERIVED_ENTRY_BYTES) return;
+    while (
+      memoryDerived.size > 0 &&
+      memoryDerivedBytes + size > MAX_MEMORY_DERIVED_BYTES
+    ) {
+      const oldestUrl = memoryDerived.keys().next().value;
+      if (oldestUrl === undefined) break;
+      deleteMemoryDerived(oldestUrl);
+    }
+    if (memoryDerivedBytes + size > MAX_MEMORY_DERIVED_BYTES) return;
+    memoryDerived.set(url, { key, ownerScope, bytes, meta });
+    memoryDerivedBytes += size;
+  };
+
+  const forgetDerived = (key: string, ownerScope?: string): void => {
+    for (const [url, entry] of [...memoryDerived.entries()]) {
+      if (entry.key === key && (ownerScope === undefined || entry.ownerScope === ownerScope)) {
+        deleteMemoryDerived(url);
+      }
+    }
+    evictCachedFooters(key);
+  };
+
+  const forgetFile = (key: string, ownerScope?: string): void => {
     const bytes = memoryFiles.get(key);
     if (bytes) memoryFileBytes -= bytes.byteLength;
     memoryFiles.delete(key);
     memoryFileIdentities.delete(key);
+    forgetDerived(key, ownerScope);
   };
 
   /**
@@ -1090,8 +1200,9 @@ export function browserSource(
       bytes: number;
       headers: HeadersInit;
     }>,
-    tracked: boolean,
+    tracked: boolean | "derived",
     callEpoch: number,
+    priority: "meta" | "bulk" = "bulk",
   ): Promise<void> => {
     const callMetaEpoch = currentStoreMetaEpoch();
     if (callEpoch !== cacheEpoch || callMetaEpoch !== currentStoreMetaEpoch()) {
@@ -1099,8 +1210,10 @@ export function browserSource(
     }
     pendingStoreWrites += 1;
     syncClosurePin();
-    storeQueue = storeQueue.then(async () => {
+    return enqueueStoreTask(priority, async () => {
       if (callEpoch !== cacheEpoch || callMetaEpoch !== currentStoreMetaEpoch()) {
+        pendingStoreWrites = Math.max(0, pendingStoreWrites - 1);
+        syncClosurePin();
         return;
       }
       let size = 0;
@@ -1188,7 +1301,10 @@ export function browserSource(
             }),
           );
         }
-        if (tracked && callEpoch === cacheEpoch) touchStoreIndex(key, bytes);
+        if (callEpoch === cacheEpoch) {
+          if (tracked === true) touchStoreIndex(key, bytes);
+          else if (tracked === "derived") touchStoreIndex(key, bytes, { keepMaxBytes: true });
+        }
       } catch (error) {
         if (callEpoch !== cacheEpoch || callMetaEpoch !== currentStoreMetaEpoch()) {
           return;
@@ -1210,7 +1326,6 @@ export function browserSource(
         syncClosurePin();
       }
     });
-    return storeQueue;
   };
 
   const derivedCacheUrl = (
@@ -1269,9 +1384,39 @@ export function browserSource(
     async readDerivedFile(key, identity) {
       const callEpoch = cacheEpoch;
       if (callEpoch !== cacheEpoch) return null;
+      const url = derivedCacheUrl(key, identity, options);
+      const mem = memoryDerived.get(url);
+      if (mem) {
+        memoryDerived.delete(url);
+        memoryDerived.set(url, mem);
+        const byteLength = mem.bytes.byteLength;
+        const decodedMeta = mem.meta;
+        return {
+          byteLength,
+          meta: decodedMeta,
+          bytes: async () => {
+            if (callEpoch !== cacheEpoch) throw abortError();
+            const start = performance.now();
+            const bytes = mem.bytes.slice(0);
+            touchStoreIndex(key, byteLength, { keepMaxBytes: true });
+            options?.onApiCall?.({
+              source: "Browser Cache",
+              method: "GET",
+              path: fileDisplayPath(key),
+              status: 200,
+              duration_ms: Math.max(0, Math.round(performance.now() - start)),
+              bytes: byteLength,
+              cache: "browser",
+              endpoint: "GET /api/file",
+              page_load_id: options?.getPageLoadId?.(),
+            });
+            return bytes;
+          },
+        };
+      }
       const cache = await getFileCache();
       if (!cache || callEpoch !== cacheEpoch) return null;
-      const hit = await cache.match(derivedCacheUrl(key, identity, options));
+      const hit = await cache.match(url);
       if (callEpoch !== cacheEpoch) {
         await hit?.body?.cancel();
         return null;
@@ -1302,7 +1447,10 @@ export function browserSource(
             throw abortError();
           }
           if (bytes.byteLength !== byteLength) throw new Error(`Cached derived file for ${key} is truncated`);
-          touchStoreIndex(key);
+          if (bytes.byteLength <= MAX_MEMORY_DERIVED_ENTRY_BYTES) {
+            rememberDerived(url, key, fileOwnerScope(options), bytes.slice(0), decodedMeta);
+          }
+          touchStoreIndex(key, byteLength, { keepMaxBytes: true });
           options?.onApiCall?.({
             source: "Browser Cache",
             method: "GET",
@@ -1323,18 +1471,32 @@ export function browserSource(
       // Copied before any await: the caller may hand the buffer to DuckDB, which can detach it.
       const data = new Blob([bytes]);
       if (callEpoch !== cacheEpoch) return;
+      const url = derivedCacheUrl(key, identity, options);
+      if (bytes.byteLength <= MAX_MEMORY_DERIVED_ENTRY_BYTES) {
+        rememberDerived(url, key, fileOwnerScope(options), bytes.slice(0), meta);
+      } else {
+        deleteMemoryDerived(url);
+      }
       const cache = await getFileCache();
       if (!cache || callEpoch !== cacheEpoch) return;
-      // Tracked through the full file's index entry so its recorded size stays the file's own.
-      await store(CACHE_NAME, cache, derivedCacheUrl(key, identity, options), key, async () => ({
-        data,
-        bytes: data.size,
-        headers: {
-          [DERIVED_BYTES_HEADER]: String(data.size),
-          [DERIVED_META_HEADER]: encodeURIComponent(meta),
-        },
-      }), false, callEpoch);
-      if (callEpoch === cacheEpoch) touchStoreIndex(key);
+      // Tracked through the full file's index entry keeping its largest recorded size.
+      await store(
+        CACHE_NAME,
+        cache,
+        url,
+        key,
+        async () => ({
+          data,
+          bytes: data.size,
+          headers: {
+            [DERIVED_BYTES_HEADER]: String(data.size),
+            [DERIVED_META_HEADER]: encodeURIComponent(meta),
+          },
+        }),
+        "derived",
+        callEpoch,
+        data.size <= DERIVED_META_FAST_LANE_MAX_BYTES ? "meta" : "bulk",
+      );
     },
     get cacheScope() {
       return sourceScope(options);
@@ -2375,8 +2537,11 @@ export function browserSource(
             })
           : []) {
           if (callEpoch !== cacheEpoch) return;
+          const ownerScope = fileOwnerScope(options);
           if (fileMemoryIdentityOwnedBy(memoryFileIdentities.get(key), options)) {
-            forgetFile(key);
+            forgetFile(key, ownerScope);
+          } else {
+            forgetDerived(key, ownerScope);
           }
           forgetStoreIndex(key);
         }

@@ -17,6 +17,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from backend.core.cache_state import ch_outcome_in, ch_ratio_predicates, ratio_value
+from backend.core.cache_state import classify as _classify_cache_state
 from backend.core.clickhouse.constants import (
     REQUEST_FACTS_V2_TABLE,
     request_aggregates_read_table,
@@ -47,9 +48,12 @@ from backend.high_scale._common import (
     range_value as _range_value,
 )
 from backend.high_scale._common import (
+    sketch as _sketch,
+)
+from backend.high_scale._common import (
     text as _text,
 )
-from backend.high_scale.capture import capture_mask
+from backend.high_scale.capture import capture_mask, captured_sources
 from backend.repositories.utils.response_cache import (
     ResponseMemo,
     cache_result,
@@ -4763,6 +4767,12 @@ class NetworkProjection:
     dimension_rows: tuple[dict[str, Any], ...]
 
 
+_U64_MAX = (1 << 64) - 1
+_I128_MIN = -(1 << 127)
+_I128_UPPER = 1 << 127
+_RETRANS_VERIFIED_MASK = capture_mask("retrans_verified")
+
+
 @dataclass
 class _NetworkAccumulator:
     requests: int = 0
@@ -4771,9 +4781,46 @@ class _NetworkAccumulator:
     ttfbs: list[float] = _dc_field(default_factory=list)
     ploss_sum: float = 0.0
     ploss_count: int = 0
+    bytes: int = 0
+    cache_hits: int = 0
+    cache_cacheable: int = 0
+    delivery_rate_sum: float = 0.0
+    delivery_rate_count: int = 0
+    non_tq_count: int = 0
+    retrans_pos_count: int = 0
+    retrans_unverified_count: int = 0
+    tcp_count: int = 0
+    lat: float | None = None
+    lon: float | None = None
+    rtt_mins: list[float] = _dc_field(default_factory=list)
+    rtt_congs: list[float] = _dc_field(default_factory=list)
+    rtt_vars: list[float] = _dc_field(default_factory=list)
+    throughputs: list[float] = _dc_field(default_factory=list)
 
 
 _UNSET: Any = object()
+
+
+def _clean_network_proto(raw: str) -> str:
+    if raw in ("3.0", "3"):
+        return "HTTP/3"
+    if raw in ("2.0", "2"):
+        return "HTTP/2"
+    if raw == "1.1":
+        return "HTTP/1.1"
+    if raw == "1.0":
+        return "HTTP/1.0"
+    return raw or "Other"
+
+
+def _metro_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float):
+        return str(value) if math.isfinite(value) else ""
+    if isinstance(value, (str, bool, int)):
+        return str(value)
+    return ""
 
 
 def _accumulate_network_row(
@@ -4784,23 +4831,79 @@ def _accumulate_network_row(
     ttfb: Any = _UNSET,
     asn_text: Any = _UNSET,
     pop: Any = _UNSET,
+    cache_outcome: Any = _UNSET,
+    elapsed: Any = _UNSET,
 ) -> None:
     status = _finite_int(row.get("status"))
-    is_error = status is not None and status >= 500
+    is_error = status is not None and _I128_MIN <= status < _I128_UPPER and status >= 500
     tcp_rtt = _finite_float(row.get("tcp_rtt"))
     ttfb_val = _finite_float(row.get("ttfb")) if ttfb is _UNSET else ttfb
     ploss = _finite_float(row.get("ploss"))
     c_speed = _text(row.get("c_speed"))
-    if country := _text(row.get("country")):
-        _network_update(dimensions[(bucket, "country", country, "")], is_error, tcp_rtt, ttfb_val, ploss)
+    resp_bytes_raw = _finite_int(row.get("resp_bytes"))
+    resp_bytes = min(resp_bytes_raw, _U64_MAX) if resp_bytes_raw is not None and 0 < resp_bytes_raw < _I128_UPPER else 0
+    outcome = _classify_cache_state(_text(row.get("cache"))).outcome if cache_outcome is _UNSET else cache_outcome
+    is_hit = outcome == "hit"
+    is_cacheable = is_hit or outcome == "miss"
+    delivery_rate = _finite_float(row.get("delivery_rate"))
+    transport = _text(row.get("transport"))
+    is_tcp = transport == "tcp"
+    is_non_tq = transport != "tcp" and transport != "quic"
+    retrans_val = _finite_float(row.get("retrans")) if is_tcp else None
+    retrans_pos = is_tcp and retrans_val is not None and retrans_val > 0.0
+    retrans_unverified = is_tcp and (captured_sources(row, verify_retrans=True) & _RETRANS_VERIFIED_MASK) == 0
+    rtt_min = _finite_float(row.get("rtt_min"))
+    rtt_var = _finite_float(row.get("rtt_var"))
+    lat_val = _finite_float(row.get("lat"))
+    lon_val = _finite_float(row.get("lon"))
+    elapsed_val = _finite_float(row.get("elapsed")) if elapsed is _UNSET else elapsed
+    throughput_bps = (
+        float(resp_bytes) * 1_000_000.0 / elapsed_val
+        if (is_hit and elapsed_val is not None and elapsed_val > 0.0)
+        else None
+    )
+
+    def _update(dimension: str, value: str, cs: str) -> None:
+        _network_update(
+            dimensions[(bucket, dimension, value, cs)],
+            dimension,
+            is_error,
+            tcp_rtt,
+            ttfb_val,
+            ploss,
+            resp_bytes,
+            is_hit,
+            is_cacheable,
+            delivery_rate,
+            is_non_tq,
+            retrans_pos,
+            retrans_unverified,
+            is_tcp,
+            lat_val,
+            lon_val,
+            rtt_min,
+            rtt_var,
+            throughput_bps,
+        )
+
+    country = _text(row.get("country"))
+    if country:
+        _update("country", country, "")
     asn_val = _asn_text(row.get("asn")) if asn_text is _UNSET else asn_text
     if asn_val:
-        _network_update(dimensions[(bucket, "asn", asn_val, c_speed)], is_error, tcp_rtt, ttfb_val, ploss)
+        _update("asn", asn_val, c_speed)
     pop_val = _text(row.get("pop")) if pop is _UNSET else pop
     if pop_val:
-        _network_update(dimensions[(bucket, "pop", pop_val, "")], is_error, tcp_rtt, ttfb_val, ploss)
-    if region := _text(row.get("region")):
-        _network_update(dimensions[(bucket, "region", region, "")], is_error, tcp_rtt, ttfb_val, ploss)
+        _update("pop", pop_val, "")
+    region = _text(row.get("region"))
+    if region:
+        _update("region", region, "")
+    _update("summary", "", "")
+    _update("proto", _clean_network_proto(_text(row.get("proto"))), "")
+    if country and tcp_rtt is not None and tcp_rtt > 0.0:
+        city = _text(row.get("city"))
+        metro = _metro_text(row.get("metro"))
+        _update("geo", f"{country}\t{city}\t{region}\t{metro}", "")
 
 
 def _finalize_network_projection(
@@ -4823,17 +4926,58 @@ def build_network_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> Networ
 
 
 def _network_update(
-    acc: _NetworkAccumulator, is_error: bool, tcp_rtt: float | None, ttfb: float | None, ploss: float | None
+    acc: _NetworkAccumulator,
+    dimension: str,
+    is_error: bool,
+    tcp_rtt: float | None,
+    ttfb: float | None,
+    ploss: float | None,
+    resp_bytes: int,
+    is_hit: bool,
+    is_cacheable: bool,
+    delivery_rate: float | None,
+    is_non_tq: bool,
+    retrans_pos: bool,
+    retrans_unverified: bool,
+    is_tcp: bool,
+    lat: float | None,
+    lon: float | None,
+    rtt_min: float | None,
+    rtt_var: float | None,
+    throughput_bps: float | None,
 ) -> None:
     acc.requests += 1
     acc.errors += int(is_error)
     if tcp_rtt is not None and tcp_rtt > 0:
         acc.tcp_rtts.append(tcp_rtt)
+        if dimension == "asn":
+            if rtt_min is not None:
+                acc.rtt_mins.append(rtt_min)
+                acc.rtt_congs.append(tcp_rtt - rtt_min)
+            if rtt_var is not None:
+                acc.rtt_vars.append(rtt_var)
     if ttfb is not None and ttfb > 0:
         acc.ttfbs.append(ttfb)
     if ploss is not None:
         acc.ploss_sum += ploss
         acc.ploss_count += 1
+    acc.bytes = min(acc.bytes + resp_bytes, _U64_MAX)
+    acc.cache_hits += int(is_hit)
+    acc.cache_cacheable += int(is_cacheable)
+    if delivery_rate is not None:
+        acc.delivery_rate_sum += delivery_rate
+        acc.delivery_rate_count += 1
+    acc.non_tq_count += int(is_non_tq)
+    acc.retrans_pos_count += int(retrans_pos)
+    acc.retrans_unverified_count += int(retrans_unverified)
+    acc.tcp_count += int(is_tcp)
+    if dimension == "geo":
+        if acc.lat is None:
+            acc.lat = lat
+        if acc.lon is None:
+            acc.lon = lon
+    if dimension == "asn" and throughput_bps is not None:
+        acc.throughputs.append(throughput_bps)
 
 
 def _network_dimension_row(
@@ -4841,6 +4985,12 @@ def _network_dimension_row(
 ) -> dict[str, Any]:
     rtt_p50, rtt_p95, rtt_p99 = _percentiles(acc.tcp_rtts, (0.50, 0.95, 0.99))
     ttfb_p50, ttfb_p95 = _percentiles(acc.ttfbs, (0.50, 0.95))
+    rtt_sk_v, rtt_sk_w = _sketch(acc.tcp_rtts)
+    ttfb_sk_v, ttfb_sk_w = _sketch(acc.ttfbs)
+    rtt_min_sk_v, rtt_min_sk_w = _sketch(acc.rtt_mins)
+    rtt_cong_sk_v, rtt_cong_sk_w = _sketch(acc.rtt_congs)
+    rtt_var_sk_v, rtt_var_sk_w = _sketch(acc.rtt_vars)
+    tp_sk_v, tp_sk_w = _sketch(acc.throughputs)
     return {
         "bucket_start": bucket.isoformat(),
         "dimension": dimension,
@@ -4857,6 +5007,31 @@ def _network_dimension_row(
         "ploss_count": acc.ploss_count,
         "ttfb_p50_us": ttfb_p50,
         "ttfb_p95_us": ttfb_p95,
+        "bytes": acc.bytes,
+        "cache_hits": acc.cache_hits,
+        "cache_cacheable": acc.cache_cacheable,
+        "delivery_rate_sum": acc.delivery_rate_sum,
+        "delivery_rate_count": acc.delivery_rate_count,
+        "non_tq_count": acc.non_tq_count,
+        "retrans_pos_count": acc.retrans_pos_count,
+        "retrans_unverified_count": acc.retrans_unverified_count,
+        "tcp_count": acc.tcp_count,
+        "lat": acc.lat,
+        "lon": acc.lon,
+        "ttfb_count": len(acc.ttfbs),
+        "tcp_rtt_sk_v": rtt_sk_v,
+        "tcp_rtt_sk_w": rtt_sk_w,
+        "ttfb_sk_v": ttfb_sk_v,
+        "ttfb_sk_w": ttfb_sk_w,
+        "rtt_min_sk_v": rtt_min_sk_v,
+        "rtt_min_sk_w": rtt_min_sk_w,
+        "rtt_cong_sk_v": rtt_cong_sk_v,
+        "rtt_cong_sk_w": rtt_cong_sk_w,
+        "rtt_var_sk_v": rtt_var_sk_v,
+        "rtt_var_sk_w": rtt_var_sk_w,
+        "throughput_sk_v": tp_sk_v,
+        "throughput_sk_w": tp_sk_w,
+        "semantic_version": _NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION,
     }
 
 

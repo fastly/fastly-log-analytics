@@ -114,6 +114,51 @@ def _seed_chdb(client: _IsolatedChdbClient, *, now: datetime, w_start: datetime,
         """
     )
     client.query(f"CREATE VIEW {ROLLUP_TABLE} AS SELECT * FROM {ROLLUP_BASE_TABLE} WHERE publication_state = 'visible'")
+    client.query(
+        """
+        CREATE TABLE request_insight_hourly_v2_repair (
+            service_id LowCardinality(String),
+            bucket_start DateTime('UTC'),
+            shape LowCardinality(String),
+            batch_id UUID,
+            publication_state Enum8('pending' = 1, 'visible' = 2),
+            url String,
+            country LowCardinality(String),
+            cf_status LowCardinality(String),
+            cf_cache LowCardinality(String),
+            cf_transport LowCardinality(String),
+            cf_ost LowCardinality(String),
+            cf_p_type LowCardinality(String),
+            cf_method LowCardinality(String),
+            cf_c_type LowCardinality(String),
+            cf_c_speed LowCardinality(String),
+            cf_city LowCardinality(String),
+            cf_region LowCardinality(String),
+            cf_asn LowCardinality(String),
+            cf_ua String,
+            cf_referer String,
+            cf_waf_sig String,
+            request_count Float64,
+            row_count UInt64,
+            repair_generation UInt64,
+            source_checksum String
+        ) ENGINE = ReplacingMergeTree(repair_generation)
+        ORDER BY (service_id, shape, bucket_start, batch_id)
+        """
+    )
+    client.query(
+        """
+        CREATE TABLE request_insight_hourly_v2_repair_marker (
+            service_id LowCardinality(String),
+            bucket_start DateTime('UTC'),
+            batch_id UUID,
+            repair_generation UInt64,
+            source_checksum String,
+            built_at UInt64 DEFAULT 0
+        ) ENGINE = ReplacingMergeTree(repair_generation)
+        ORDER BY (service_id, bucket_start, batch_id)
+        """
+    )
 
     def _ts(dt: datetime) -> str:
         return dt.strftime("%Y-%m-%d %H:%M:%S")

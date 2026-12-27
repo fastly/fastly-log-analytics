@@ -24,7 +24,12 @@ from backend.high_scale._common import clickhouse_string_literal, visible_fact_c
 from backend.high_scale.capture import capture_mask
 from backend.repositories.insights.shaping import AUTH_PATHS
 
-from .rollup import ROLLUP_TABLE, _rollup_hour_sample_clause_and_weight, _to_rollup
+from .rollup import (
+    _rollup_hour_sample_clause_and_weight,
+    _to_rollup,
+    rollup_needed_columns,
+    scoped_effective_rollup_from_sql,
+)
 from .sql_queries import (
     _BEACON_MODE,
     _CACHEABLE,
@@ -271,8 +276,6 @@ def _base_cte(
 ) -> tuple[str, QuerySource]:
     target = request_facts_read_table() if table is None else table
     fact_scope = " AND ".join(visible_fact_clauses("request", table=target))
-    rollup_scope = " AND ".join(visible_fact_clauses("request", table=ROLLUP_TABLE))
-    scope = f"{rollup_scope} AND ({filter_clause})" if filter_clause else rollup_scope
     rf = f" AND ({row_filter})" if row_filter else ""
     extra_where_parts: list[str] = []
     if filter_clause:
@@ -343,24 +346,36 @@ def _base_cte(
             f"{raw_where}"
         )
         branches = [raw]
-        if use_b_rollup:
+        rf_where = _to_rollup(rf).removeprefix(" AND ")
+        rf_where_sql = f" WHERE {rf_where}" if rf_where else ""
+        needed_cols = rollup_needed_columns(rollup_proj, rf_where)
+        if use_b_rollup and rollup_shape is not None:
             rollup_sample_clause, rollup_weight = _rollup_hour_sample_clause_and_weight(
                 rollup_span,
                 sampled=sample_rollup_hours and window_start is not None,
                 baseline_hours=baseline_hours,
             )
+            b_eff = scoped_effective_rollup_from_sql(
+                rollup_shape,
+                "rollup_start",
+                "rollup_end",
+                columns=needed_cols,
+                extra_prewhere=rollup_sample_clause,
+            )
             branches.append(
                 f"SELECT {rollup_proj}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, {rollup_weight} "
-                f"FROM {ROLLUP_TABLE} WHERE shape = '{rollup_shape}' "
-                "AND bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}"
-                f"{rollup_sample_clause} AND {scope}{_to_rollup(rf)}"
+                f"FROM {b_eff}{rf_where_sql}"
             )
-        if use_w_rollup:
+        if use_w_rollup and rollup_shape is not None:
+            w_eff = scoped_effective_rollup_from_sql(
+                rollup_shape,
+                "w_rollup_start",
+                "w_rollup_end",
+                columns=needed_cols,
+            )
             branches.append(
                 f"SELECT {rollup_proj}, toUInt8(0) AS is_b, toUInt8(1) AS is_w, request_count AS n "
-                f"FROM {ROLLUP_TABLE} WHERE shape = '{rollup_shape}' "
-                "AND bucket_start >= {w_rollup_start:DateTime64(3)} AND bucket_start < {w_rollup_end:DateTime64(3)}"
-                f" AND {scope}{_to_rollup(rf)}"
+                f"FROM {w_eff}{rf_where_sql}"
             )
         return f"/* insight:batch_{name} */ WITH base AS ({' UNION ALL '.join(branches)})", "mixed"
 

@@ -124,7 +124,13 @@ def test_evaluator_reads_long_mixed_rollup_baselines_unsampled(
         frozenset(ALL_FIELDS),
     )
     ref_sql = next(q for q, _, _ in client.calls if "/* insight:referer_monoculture */" in q)
-    assert "FROM request_insight_hourly_v2_effective" in ref_sql
+    assert (
+        "FROM request_insight_hourly_v2 AS b PREWHERE service_id={service_id:String} AND shape = 'referer'" in ref_sql
+    )
+    assert (
+        "FROM request_insight_hourly_v2_repair FINAL PREWHERE service_id={service_id:String} AND shape = 'referer'"
+        in ref_sql
+    )
     assert "toDateTime(" not in ref_sql
     assert "intDiv(toUnixTimestamp(event_timestamp), 300) %" not in ref_sql
 
@@ -389,7 +395,14 @@ def test_new_probe_urls_prunes_recurring_urls_and_url_cache_samples_rollup_hours
     )
     assert src == "mixed"
     rollup_part = url_cache_sql.split("UNION ALL", 1)[1]
-    assert "FROM request_insight_hourly_v2_effective WHERE shape = 'url_cache'" in rollup_part
+    assert (
+        "FROM request_insight_hourly_v2 AS b PREWHERE service_id={service_id:String} AND shape = 'url_cache'"
+        in rollup_part
+    )
+    assert (
+        "FROM request_insight_hourly_v2_repair FINAL PREWHERE service_id={service_id:String} AND shape = 'url_cache'"
+        in rollup_part
+    )
     assert "bucket_start >= toDateTime(" in rollup_part
     assert "request_count * 4 AS n" in rollup_part
     assert "WHERE service_id={service_id:String}" in rollup_part

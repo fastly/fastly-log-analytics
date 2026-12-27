@@ -12,7 +12,7 @@ import {
   RANGE_REQUEST_COST_BYTES, requireAnyColumnsRowGroupFilter, shouldFallbackToWhole, SMALL_FOOTER_PROBE_BYTES,
   TARGET_RANGES_PER_FILE, WHOLE_FALLBACK_FANOUT_MIN_RATIO, wholeReadLimits, type ParquetProjection,
 } from "./parquet-projection";
-import { effectiveProjectedColumnCount, prefersWholeForWideProjection, projectedReader } from "./projected-read";
+import { effectiveProjectedColumnCount, prefersWholeForWideProjection, projectedReader, resetProjectedReadCache } from "./projected-read";
 import { ASSETS_SCAN_COLUMNS, assetsScanColumns } from "../assets";
 import { valueScanColumns } from "../value";
 import { fetchLanes } from "../fetch-lanes";
@@ -1032,6 +1032,7 @@ describe("query schemas from footers", () => {
 
     rangeCalls = 0;
     fileCalls = 0;
+    resetProjectedReadCache();
     const mid15Cols = [...narrow11Cols, "col12", "col13", "col14", "col15"];
     const read15 = projectedReader(source, mid15Cols, undefined, { fromMs: startMs, toMs: endMs });
     const projected15 = await (await read15(entry)).read();

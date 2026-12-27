@@ -10,13 +10,14 @@ Dry run by default:
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 
 from backend.high_scale._common import REQUEST_TIMESTAMP_SQL, clickhouse_string_literal
 from backend.repositories.insights.shaping import NEW_PROBES
@@ -685,6 +686,18 @@ def _require_hour(row: dict[str, Any]) -> datetime:
     return floor_utc_hour(parsed)
 
 
+def _execute_raw(
+    client: _MigrationClient,
+    sql: str,
+    params: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    exec_fn: Any = client.execute
+    sig_params = inspect.signature(exec_fn).parameters
+    if "rewrite_cf" in sig_params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig_params.values()):
+        return cast(list[dict[str, Any]], exec_fn(sql, params, rewrite_cf=False))
+    return cast(list[dict[str, Any]], exec_fn(sql, params))
+
+
 def _inspect_chunk(
     client: _MigrationClient,
     chunk_start: datetime,
@@ -705,7 +718,7 @@ def _inspect_chunk(
         f"SELECT DISTINCT batch_id, toUInt8(1) AS present FROM {TARGET_TABLE} WHERE {where}"
         ") AS existing ON src.batch_id = existing.batch_id"
     )
-    rows = client.execute(sql, _range_params(chunk_start, chunk_end, service_id))
+    rows = _execute_raw(client, sql, _range_params(chunk_start, chunk_end, service_id))
     if len(rows) != 1:
         raise ValueError(f"expected 1 inspect row for chunk {iso_z(chunk_start)}, got {len(rows)}")
     row = rows[0]
@@ -733,7 +746,7 @@ def _insert_chunk(
         f"SELECT DISTINCT batch_id FROM {TARGET_TABLE} WHERE {where}"
         ")"
     )
-    client.execute(sql, _range_params(chunk_start, chunk_end, service_id))
+    _execute_raw(client, sql, _range_params(chunk_start, chunk_end, service_id))
 
 
 def _fetch_bucket_stats(
@@ -756,7 +769,7 @@ def _fetch_bucket_stats(
         f"WHERE {where} "
         "GROUP BY service_id, hour"
     )
-    rows = client.execute(sql, _range_params(chunk_start, chunk_end, service_id))
+    rows = _execute_raw(client, sql, _range_params(chunk_start, chunk_end, service_id))
     buckets: dict[tuple[str, datetime], BucketStats] = {}
     for row in rows:
         if "service_id" not in row or row["service_id"] is None:

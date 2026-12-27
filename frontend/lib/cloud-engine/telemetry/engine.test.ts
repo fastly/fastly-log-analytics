@@ -10,8 +10,10 @@ import {
   readFosDeletions,
   readIngestLifecycle,
   readLogs,
+  clearOpsDecodedCache as clearOpsDecodedCacheBase,
   type OpsSource,
 } from "./engine";
+import { MissingCloudFileError } from "../dashboard/file-errors";
 import { clearOpsManifestCache, deleteDecodedParquet } from "./decoded-cache";
 import { compactTag } from "../parquet-key";
 import type { ManifestFile } from "../dashboard/manifest";
@@ -4053,5 +4055,92 @@ describe("tagged compact files (Rust parity)", () => {
     expect(r2.liveTruncated).toBe(true);
     expect(r2.liveTruncationReasons).toContain("page_limit");
     clearOpsDecodedCache();
+  });
+});
+
+describe("MissingCloudFileError handling", () => {
+  const fromStr = "2023-11-14T22:00:00Z";
+  const toStr = "2023-11-14T23:00:00Z";
+  const fromMs = Date.parse(fromStr);
+  const toMs = Date.parse(toStr);
+
+  it("re-lists and succeeds when a file returns MissingCloudFileError", async () => {
+    let manifestCalls = 0;
+    let fileCalls = 0;
+    const oldKey = "processed/ops/api_telemetry/old.parquet";
+    const newKey = "processed/ops/api_telemetry/new.parquet";
+    const src: OpsSource = {
+      cacheScope: "test-scope-1",
+      async fetchJson(url) {
+        if (url.startsWith("/api/logs/")) return { rows: [], next_cursor: null, complete: true };
+        manifestCalls++;
+        return {
+          files: [{ key: manifestCalls === 1 ? oldKey : newKey, start: fromStr, end: toStr, size: 100, rows: 2 }],
+          complete: true
+        };
+      },
+      async fetchFile(key) {
+        fileCalls++;
+        if (key === oldKey) throw new MissingCloudFileError(key);
+        return { bytes: parquet([{ timestamp: fromMs + 1000, event_id: "a" }, { timestamp: fromMs + 2000, event_id: "b" }]), cached: false, cdn: "MISS" };
+      },
+      async cachedKeys() { return []; },
+      async evict() {},
+    };
+
+    const result = await readLogs(src, "api_telemetry", { from: fromStr, to: toStr });
+    expect(manifestCalls).toBe(2);
+    expect(fileCalls).toBe(2);
+    expect(result.rows).toHaveLength(2);
+    expect(result.rows[0].event_id).toBe("b");
+  });
+
+  it("re-throws boundedly if MissingCloudFileError repeats", async () => {
+    let fileCalls = 0;
+    const oldKey = "processed/ops/api_telemetry/old.parquet";
+    const src: OpsSource = {
+      cacheScope: "test-scope-2",
+      async fetchJson(url) {
+        if (url.startsWith("/api/logs/")) return { rows: [], next_cursor: null, complete: true };
+        return {
+          files: [{ key: oldKey, start: fromStr, end: toStr, size: 100, rows: 2 }],
+          complete: true
+        };
+      },
+      async fetchFile(key) {
+        fileCalls++;
+        throw new MissingCloudFileError(key);
+      },
+      async cachedKeys() { return []; },
+      async evict() {},
+    };
+
+    await expect(readLogs(src, "api_telemetry", { from: fromStr, to: toStr })).rejects.toThrow(MissingCloudFileError);
+    expect(fileCalls).toBe(2);
+  });
+
+  it("propagates non-MissingCloudFileError errors immediately", async () => {
+    let fileCalls = 0;
+    const oldKey = "processed/ops/api_telemetry/old.parquet";
+    const customError = new Error("custom network error");
+    const src: OpsSource = {
+      cacheScope: "test-scope-3",
+      async fetchJson(url) {
+        if (url.startsWith("/api/logs/")) return { rows: [], next_cursor: null, complete: true };
+        return {
+          files: [{ key: oldKey, start: fromStr, end: toStr, size: 100, rows: 2 }],
+          complete: true
+        };
+      },
+      async fetchFile(key) {
+        fileCalls++;
+        throw customError;
+      },
+      async cachedKeys() { return []; },
+      async evict() {},
+    };
+
+    await expect(readLogs(src, "api_telemetry", { from: fromStr, to: toStr })).rejects.toThrowError(customError);
+    expect(fileCalls).toBe(1);
   });
 });

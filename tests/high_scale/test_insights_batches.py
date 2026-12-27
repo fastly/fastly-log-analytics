@@ -2372,7 +2372,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         shield_base_wins = _RANGE_RE_INS.findall(shield_base)
         shield_logs_wins = _RANGE_RE_INS.findall(shield_logs)
         assert shield_base_wins and shield_base_wins == shield_logs_wins
-        assert sum(int(b) - int(a) for a, b in shield_base_wins) == 180
+        assert sum(int(b) - int(a) for a, b in shield_base_wins) == 43380
         assert "sumIf(_sample_weight, is_w) * 20 AS w_cnt" in shield_sql
 
         crawler_cand_sql = dense_q["crawler_disparity_candidates"][0]
@@ -2395,7 +2395,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
 
         lat_sql = dense_q["batch_latency_dim"][0]
         lat_wins = _RANGE_RE_INS.findall(lat_sql)
-        assert len(lat_wins) == 2 and lat_wins[0] == lat_wins[1]
+        assert len(lat_wins) == 3
         assert int(lat_wins[0][1]) - int(lat_wins[0][0]) == 180
         assert "countIf(is_w) * 20 AS w_total" in lat_sql
         assert "CAST(NULL AS Nullable(Float64)) AS ottfb_p95" in lat_sql
@@ -2403,7 +2403,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         orig_sql = dense_q["batch_origin_perf"][0]
         orig_wins = _RANGE_RE_INS.findall(orig_sql)
         assert orig_wins
-        assert sum(int(b) - int(a) for a, b in orig_wins) == 180
+        assert sum(int(b) - int(a) for a, b in orig_wins) == 43380
         assert "countIf(is_w) * 20 AS w_reqs" in orig_sql
         assert "countIf(is_w AND oconnect_ms IS NOT NULL) * 20 AS ts_w_total" in orig_sql
 
@@ -2831,13 +2831,12 @@ def test_final_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.Mon
         assert "sumIf(_sample_weight, is_w) * 20 AS w_total" in err_sql
         assert "sumIf(_sample_weight, is_b) AS b_total" in err_sql
         assert "__W_SCALE__" not in err_sql
-        assert "event_timestamp < {window_start:DateTime64(3)} OR " in err_sql
 
         probe_sql = big_q["new_probe_urls"][0]
         assert "probe_w_urls AS (" in probe_sql
         assert "sumIf(_sample_weight, is_w) * 20 AS w_cnt" in probe_sql
         assert "sumIf(_sample_weight, is_b) AS b_cnt" in probe_sql
-        assert probe_sql.count("event_timestamp < {window_start:DateTime64(3)} OR ") == 2
+
         assert "__W_SCALE__" not in probe_sql
 
         oip_sql = big_q["origin_ip_failure"][0]
@@ -3022,15 +3021,27 @@ def test_final_insights_row_count_sampling_chdb_equivalence() -> None:
             rows.append(fx.request(start + timedelta(seconds=200 + i), oip="10.0.0.3", ost="200", sample_prob="0.5"))
 
         fx.insert("request_facts", "request", rows)
-        db.query(
-            "CREATE TABLE request_insight_hourly_v2_effective ("
+        rollup_cols = (
             "service_id String, bucket_start DateTime64(3), shape String, "
             "batch_id String, publication_state String, url String, country String, "
             "cf_status String, cf_cache String, cf_transport String, cf_ost String, "
             "cf_p_type String, cf_method String, cf_c_type String, cf_c_speed String, "
             "cf_city String, cf_region String, cf_asn String, cf_ua String, "
             "cf_referer String, cf_waf_sig String, request_count Float64, row_count UInt64"
-            ") ENGINE = Memory"
+        )
+        db.query(
+            f"CREATE TABLE request_insight_hourly_v2 ({rollup_cols}) "
+            "ENGINE = MergeTree() ORDER BY (service_id, shape, bucket_start)"
+        )
+        db.query(
+            f"CREATE TABLE request_insight_hourly_v2_repair ({rollup_cols}, repair_generation UInt64, source_checksum String) "
+            "ENGINE = ReplacingMergeTree(repair_generation) ORDER BY (service_id, shape, bucket_start, batch_id)"
+        )
+        db.query(
+            "CREATE TABLE request_insight_hourly_v2_repair_marker ("
+            "service_id String, bucket_start DateTime64(3), batch_id String, "
+            "repair_generation UInt64, source_checksum String, built_at UInt64 DEFAULT 0"
+            ") ENGINE = ReplacingMergeTree(repair_generation) ORDER BY (service_id, bucket_start, batch_id)"
         )
         db.query(fx.seed)
         client = EmbeddedInsightClient(db)
@@ -3461,7 +3472,7 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
     # coverage_sql_for_spans pre-aggregates batch_id and emits range OR only for multi-span reads.
     cov_1 = coverage_sql_for_spans([(1000, 4600)])
     assert "GROUP BY shape, hour, batch_id" in cov_1
-    assert "toDateTime(" not in cov_1
+    assert "toDateTime(" in cov_1
     cov_2 = coverage_sql_for_spans([(1000, 4600), (8200, 11800)])
     assert "GROUP BY shape, hour, batch_id" in cov_2
     assert "toDateTime(1000" in cov_2 and "toDateTime(8200" in cov_2

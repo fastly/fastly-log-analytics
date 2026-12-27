@@ -15,6 +15,7 @@ import {
   dashboardCacheIdentity,
   dashboardCacheScope,
   fileRequestPath,
+  getStoreStats,
   isDirectCdnParquetKey,
   keyFromFileUrl,
   pruneRequestCache,
@@ -1871,6 +1872,126 @@ describe("persistent Parquet store", () => {
     await draining;
     expect(drained).toBe(true);
     expect(stores.get(CACHE_NAME)!.has(fileUrl(key(7)))).toBe(true);
+  });
+
+  it("tracks derived entries with real LRU timestamps in StoreIndex so makeRoom evicts older whole files first", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(Date.parse("2026-10-29T13:00:00Z"));
+    try {
+      const { stores, cacheFor } = fakeCacheStorage({});
+      const used = () =>
+        [...(stores.get(CACHE_NAME)?.values() ?? [])].reduce((sum, res) => {
+          const cl = Number(res.headers.get("content-length") ?? 0);
+          const db = Number(res.headers.get("x-fla-derived-bytes") ?? 0);
+          return sum + (cl > 0 ? cl : db);
+        }, 0);
+      storage(() => used(), 10 * MiB);
+      vi.stubGlobal("fetch", network());
+      const source = browserSource("");
+
+      // Populate 5 older whole files (5 MiB total, t0..t4).
+      for (let i = 0; i < 5; i += 1) {
+        await source.fetchFile(key(i));
+        await source.drainPendingStores();
+        vi.advanceTimersByTime(1_000);
+      }
+
+      // Store derived footer (256 KiB) + derived whole (2 MiB) for a >6 MiB compact never stored whole.
+      // Total stays at 7.25 MiB <= 8 MiB quota target so nothing is evicted yet.
+      const compactPath = "processed/request/year=2026/month=10/day=29/compact=big-never-whole.parquet";
+      const footerId = "parquet-footer-v1";
+      const wholeId = "parquet-whole-v1";
+      const footerBytes = new Uint8Array(256 * 1024).fill(7).buffer;
+      const wholeBytes = new Uint8Array(2 * MiB).fill(9).buffer;
+      await source.writeDerivedFile(compactPath, footerId, footerBytes, "100");
+      vi.advanceTimersByTime(1_000);
+      await source.writeDerivedFile(compactPath, wholeId, wholeBytes, "whole");
+      // Force index flush so getStoreStats reflects current accounting.
+      await vi.advanceTimersByTimeAsync(2_100);
+      await flushStore();
+
+      const statsBefore = await getStoreStats();
+      expect(statsBefore.indexedFiles).toBe(6);
+      // 5 * 1 MiB whole + 2 MiB derived whole (NOT 2 MiB + 256 KiB double-counted, NOT shrunk to 256 KiB).
+      expect(statsBefore.indexedBytes).toBe(5 * MiB + 2 * MiB);
+
+      // Reading the smaller footer must keep the 2 MiB size in StoreIndex.
+      const hitWhole = await source.readDerivedFile(compactPath, wholeId);
+      expect(hitWhole?.byteLength).toBe(2 * MiB);
+      expect(new Uint8Array(await hitWhole!.bytes())).toEqual(new Uint8Array(wholeBytes));
+      const hitFooter = await source.readDerivedFile(compactPath, footerId);
+      expect(new Uint8Array(await hitFooter!.bytes())).toEqual(new Uint8Array(footerBytes));
+      await vi.advanceTimersByTimeAsync(2_100);
+      await flushStore();
+      const statsAfterRead = await getStoreStats();
+      expect(statsAfterRead.indexedBytes).toBe(5 * MiB + 2 * MiB);
+
+      // Writing a new 1 MiB whole file pushes usage to 8.25 MiB > 80% of 10 MiB (8 MiB):
+      // older whole file key(0) must be evicted BEFORE bigKey's derived entries!
+      vi.advanceTimersByTime(1_000);
+      await source.fetchFile(key(10));
+      await source.drainPendingStores();
+
+      const remainingUrls = [...cacheFor(CACHE_NAME).store.keys()];
+      expect(remainingUrls).not.toContain(fileUrl(key(0)));
+      expect(remainingUrls.some((u) => u.includes("compact=big-never-whole.parquet") && u.includes(footerId))).toBe(true);
+      expect(remainingUrls.some((u) => u.includes("compact=big-never-whole.parquet") && u.includes(wholeId))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("prioritizes small footer writes ahead of queued multi-MiB blobs and serves pending footers from memory until cleared", async () => {
+    const { stores, cacheFor } = fakeCacheStorage({});
+    const files = cacheFor(CACHE_NAME);
+    const basePut = files.put;
+    const putOrder: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstStarted = false;
+    files.put = async (url: string, res: Response) => {
+      putOrder.push(url);
+      if (putOrder.length === 1) {
+        firstStarted = true;
+        await firstGate;
+      }
+      return basePut(url, res);
+    };
+    storage(() => 0, 100 * MiB);
+    const source = browserSource("");
+
+    const k1 = "processed/request/year=2026/month=10/day=29/compact=w1.parquet";
+    const k2 = "processed/request/year=2026/month=10/day=29/compact=w2.parquet";
+    const kMeta = "processed/request/year=2026/month=10/day=29/compact=m1.parquet";
+
+    const w1 = source.writeDerivedFile(k1, "parquet-whole-v1", new Uint8Array(2 * MiB).buffer, "whole");
+    await vi.waitFor(() => expect(firstStarted).toBe(true));
+
+    const w2 = source.writeDerivedFile(k2, "parquet-whole-v1", new Uint8Array(2 * MiB).buffer, "whole");
+    const footerBytes = new Uint8Array([1, 2, 3, 4]).buffer;
+    const m1 = source.writeDerivedFile(kMeta, "parquet-footer-v1", footerBytes, "100");
+
+    // Pending footer is immediately readable while storeQueue is stalled on w1.
+    const pendingHit = await source.readDerivedFile(kMeta, "parquet-footer-v1");
+    expect(pendingHit).toMatchObject({ byteLength: 4, meta: "100" });
+    expect(new Uint8Array(await pendingHit!.bytes())).toEqual(new Uint8Array([1, 2, 3, 4]));
+
+    // Release w1: m1 (<=512 KiB) must run BEFORE queued multi-MiB w2.
+    releaseFirst();
+    await Promise.all([w1, w2, m1]);
+
+    expect(putOrder).toHaveLength(3);
+    expect(putOrder[0]).toContain("compact=w1.parquet");
+    expect(putOrder[1]).toContain("compact=m1.parquet");
+    expect(putOrder[2]).toContain("compact=w2.parquet");
+
+    // Clearing memory caches invalidates the in-memory derived entry cleanly.
+    stores.get(CACHE_NAME)!.clear();
+    expect(await source.readDerivedFile(kMeta, "parquet-footer-v1")).not.toBeNull();
+    source.clearMemoryCache!();
+    expect(await source.readDerivedFile(kMeta, "parquet-footer-v1")).toBeNull();
   });
 
   it("clears the store index and errors with the request-log caches", async () => {

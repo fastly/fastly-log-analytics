@@ -1958,40 +1958,60 @@ export async function insightsFromRollup(
     const splitDayBundleRanges = (
       dayStartMs: number,
       dayEndMs: number,
-      splitMs: number,
+      splitPoints: readonly number[],
+      activeFromMs: number,
+      activeToMs: number,
+      alreadyFetchedRange?: [string, string],
     ): [string, string][] => {
-      const leftTo = isoCeil(splitMs);
-      const rightFrom = isoFloor(splitMs);
-      if (Date.parse(leftTo) < dayEndMs && Date.parse(rightFrom) > dayStartMs) {
-        return [
-          [isoFloor(dayStartMs), leftTo],
-          [rightFrom, isoCeil(dayEndMs)],
-        ];
+      const activeStart = Math.max(dayStartMs, activeFromMs);
+      const activeEnd = Math.min(dayEndMs, activeToMs);
+      if (activeStart >= activeEnd) return [];
+      const rangeFrom = isoFloor(activeStart);
+      const rangeTo = isoCeil(activeEnd);
+      const rangeFromMs = Date.parse(rangeFrom);
+      const rangeToMs = Date.parse(rangeTo);
+      const matchesAlreadyFetched =
+        alreadyFetchedRange && rangeFrom === alreadyFetchedRange[0] && rangeTo === alreadyFetchedRange[1];
+      if (!matchesAlreadyFetched && (rangeFromMs > dayStartMs || rangeToMs < dayEndMs)) {
+        return [[rangeFrom, rangeTo]];
       }
-      const mid = dayStartMs + Math.floor((dayEndMs - dayStartMs) / 2);
+      const cleanSplit = splitPoints.find((splitMs) =>
+        Date.parse(isoCeil(splitMs)) < rangeToMs && Date.parse(isoFloor(splitMs)) > rangeFromMs);
+      const splitMs = cleanSplit ?? (rangeFromMs + Math.floor((rangeToMs - rangeFromMs) / 2));
       return [
-        [isoFloor(dayStartMs), isoCeil(mid)],
-        [isoFloor(mid), isoCeil(dayEndMs)],
+        [rangeFrom, isoCeil(splitMs)],
+        [isoFloor(splitMs), rangeTo],
       ];
     };
     const replaceStraddlingDays = async (
       baseFiles: readonly ManifestFile[],
       boundaries: readonly number[],
+      activeFromMs: number,
+      activeToMs: number,
       extraRange?: [string, string],
+      alreadyFetchedRange?: [string, string],
     ): Promise<ManifestFile[] | null> => {
-      const straddlers = new Map<string, { file: ManifestFile; splitMs: number }>();
+      const straddlers = new Map<string, { file: ManifestFile; splitPoints: number[] }>();
       for (const boundaryMs of boundaries) {
         const straddler = findStraddlingDayBundle(baseFiles, boundaryMs);
-        if (straddler && !straddlers.has(straddler.key)) {
-          straddlers.set(straddler.key, { file: straddler, splitMs: boundaryMs });
-        }
+        if (!straddler) continue;
+        const entry = straddlers.get(straddler.key);
+        if (entry) entry.splitPoints.push(boundaryMs);
+        else straddlers.set(straddler.key, { file: straddler, splitPoints: [boundaryMs] });
       }
       const fetches: Promise<Manifest>[] = [];
       if (extraRange) {
         fetches.push(fetchManifest(source.fetchJson, extraRange[0], extraRange[1], signal, undefined, "summary"));
       }
-      for (const { file, splitMs } of straddlers.values()) {
-        for (const [sliceFrom, sliceTo] of splitDayBundleRanges(Date.parse(file.start), Date.parse(file.end), splitMs)) {
+      for (const { file, splitPoints } of straddlers.values()) {
+        for (const [sliceFrom, sliceTo] of splitDayBundleRanges(
+          Date.parse(file.start),
+          Date.parse(file.end),
+          splitPoints,
+          activeFromMs,
+          activeToMs,
+          alreadyFetchedRange,
+        )) {
           fetches.push(fetchManifest(source.fetchJson, sliceFrom, sliceTo, signal, undefined, "summary"));
         }
       }
@@ -2019,7 +2039,13 @@ export async function insightsFromRollup(
           ? [fromWindow]
           : [fromWindow, effectiveFromStart];
         const [reused] = await Promise.all([
-          replaceStraddlingDays(priorSummaries.files, boundaries, [isoFloor(priorSummaries.endMs), isoCeil(toEnd)]),
+          replaceStraddlingDays(
+            priorSummaries.files,
+            boundaries,
+            Math.min(effectiveFromStart, fromWindow),
+            toEnd,
+            [isoFloor(priorSummaries.endMs), isoCeil(toEnd)],
+          ),
           loadAsnNames(),
         ]);
         if (!reused) return { wRes: null, bRes: null, summaries: null };
@@ -2038,12 +2064,21 @@ export async function insightsFromRollup(
         windowSummaries = wSum.files;
         baselineSummaries = [];
       } else {
+        const supersetFrom = isoFloor(effectiveFromStart);
+        const supersetTo = isoCeil(toEnd);
         const [supersetSummaries] = await Promise.all([
-          fetchManifest(source.fetchJson, isoFloor(effectiveFromStart), isoCeil(toEnd), signal, undefined, "summary"),
+          fetchManifest(source.fetchJson, supersetFrom, supersetTo, signal, undefined, "summary"),
           loadAsnNames(),
         ]);
         if (!supersetSummaries.complete) return { wRes: null, bRes: null, summaries: null };
-        const resolved = await replaceStraddlingDays(supersetSummaries.files, [fromWindow, effectiveFromStart, toEnd]);
+        const resolved = await replaceStraddlingDays(
+          supersetSummaries.files,
+          [fromWindow, effectiveFromStart, toEnd],
+          effectiveFromStart,
+          toEnd,
+          undefined,
+          [supersetFrom, supersetTo],
+        );
         if (!resolved) return { wRes: null, bRes: null, summaries: null };
         allSummaries = resolved;
         windowSummaries = filesOverlapping(allSummaries, fromWindow, toEnd);

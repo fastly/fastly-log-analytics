@@ -56,8 +56,3 @@ ORDER BY (service_id, bucket_start, dimension, value, c_speed, batch_id)
 TTL bucket_start + INTERVAL 30 DAY
 SETTINGS ttl_only_drop_parts = 1;
 
-ALTER TABLE network_minute_dimensions ADD PROJECTION IF NOT EXISTS by_dim
-(
-    SELECT *
-    ORDER BY (service_id, dimension, bucket_start, value, c_speed, batch_id)
-);
