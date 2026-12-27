@@ -82,6 +82,7 @@ from backend.utils.date_utils import ceil_utc_hour, floor_utc_hour, parse_iso_ut
 
 from .batches import DetectionBatch, _candidate_in_clause, _ip_candidate_in_clause, plan_execution
 from .rollup import (
+    _WINDOW_AVG,
     ROLLUP_BASE_TABLE,
     ROLLUP_DETECTIONS,
     ROLLUP_SHAPES,
@@ -1575,10 +1576,21 @@ def _evaluate(
             )
         shape = ROLLUP_DETECTIONS.get(definition.id)
         span = rollup_spans.get(shape) if shape else None
+        w_span = window_rollup_spans.get(shape) if shape else None
+
+        if w_span and (
+            filter_clause
+            or definition.id in ("error_spikes", "new_probe_urls")
+            or detection.window_only
+            or _WINDOW_AVG.search(detection.sql)
+        ):
+            w_span = None
+
         query_params = params
         source: Literal["fact", "mixed"] = "fact"
         probe_col_ready = _url_is_probe_ready() if definition.id in ("low_and_slow", "new_probe_urls") else False
-        if shape and span:
+
+        if shape and (span or w_span):
             row_sampled_rollup_ids = {"error_spikes", "new_probe_urls"}
             sql = rollup_base_sql(
                 detection,
@@ -1589,8 +1601,14 @@ def _evaluate(
                 window_end=now,
                 table=table,
                 has_url_is_probe=probe_col_ready,
+                rollup_span=span,
+                window_rollup_span=w_span,
             )
-            query_params = {**params, "rollup_start": span[0], "rollup_end": span[1]}
+            query_params = {**params}
+            if span:
+                query_params.update({"rollup_start": span[0], "rollup_end": span[1]})
+            if w_span:
+                query_params.update({"w_rollup_start": w_span[0], "w_rollup_end": w_span[1]})
             source = "mixed"
         else:
             unsampled_real_ch = (

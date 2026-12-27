@@ -70,9 +70,9 @@ def test_concurrent_prune_indexes_registered_outside_schema_ddl() -> None:
             "high_scale_deletion_authorizations_manifest_idx",
             "ON high_scale_deletion_authorizations (manifest_id, object_id)",
         ),
-        cp_mod.PUBLICATION_MANIFESTS_PRUNE_INDEX: (
-            "high_scale_publication_manifests_prune_idx",
-            "ON high_scale_publication_manifests (service_id, updated_at, batch_id) INCLUDE (domain)",
+        cp_mod.PUBLICATION_MANIFESTS_PRUNE_V2_INDEX: (
+            "high_scale_publication_manifests_prune_v2_idx",
+            "ON high_scale_publication_manifests (service_id, domain, updated_at, batch_id)",
             "WHERE status IN ('visible', 'superseded', 'abandoned')",
         ),
     }
@@ -155,8 +155,12 @@ def test_prune_expired_ledger_rows_sets_timeouts_and_uses_skip_locked() -> None:
     assert any("SET LOCAL lock_timeout" in s for s in executed)
     assert any("SET LOCAL statement_timeout" in s for s in executed)
     # One row an hour, so expiring activity hours never needs a batch.
+    # Publication manifests (18 domains × 2 passes) and source_deleted rollups seek per domain.
     deletes = [s for s in executed if "DELETE FROM " in s and "high_scale_source_activity_hours" not in s]
-    assert len(deletes) == 10
+    assert len(deletes) == 44
+    assert not any("pm.domain = ANY(%s)" in s for s in deletes)
+    assert any("pm.domain = %s" in s for s in deletes)
+    assert any("so.domain = %s" in s and "INSERT INTO high_scale_source_deleted_rollups" in s for s in deletes)
     for alias in ("ms", "da", "am", "so", "sr", "pm"):
         assert any(
             "WITH doomed AS MATERIALIZED (" in s

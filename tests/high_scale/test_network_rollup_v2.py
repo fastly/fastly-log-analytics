@@ -640,8 +640,7 @@ def test_network_v2_rollup_matches_raw_chdb_across_all_endpoints(
         for sql in v2_client.matching("FROM request_facts"):
             assert "custom_fields['prid']" in sql, f"Unexpected raw request_facts scan in network_health: {sql}"
         assert v2_client.matching("/* hs_network:heatmap_v2 */")
-        assert v2_client.matching("/* hs_network:map_v2 */")
-        assert v2_client.matching("/* hs_network:metro_v2 */")
+        assert v2_client.matching("/* hs_network:map_metro_v2 */")
 
     assert v2_tr.total_requests == raw_tr.total_requests == len(events)
     assert v2_tr.bandwidth_bytes == raw_tr.bandwidth_bytes

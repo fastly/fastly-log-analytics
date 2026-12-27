@@ -504,6 +504,9 @@ def test_transport_metrics_uses_proto_rollup_and_preserves_fallbacks(
     s_stale = HighScaleService(
         service_id="svc-tr-proto-stale", client=c_stale, cursor_secret=b"s", request_watermark=None
     )
+    stale_pop_key = hs_network._pop_fact_key(s_stale, start_6h, end, {})
+    assert stale_pop_key is not None
+    hs_network._pop_fact_cache[stale_pop_key] = ([], 1)
     res_stale = get_transport_metrics(s_stale, start_6h.isoformat(), end.isoformat(), {})
     assert [(p.protocol, p.requests) for p in res_stale.protocol_distribution] == [("HTTP/3", 1200)]
 
@@ -530,6 +533,7 @@ def test_transport_metrics_uses_proto_rollup_and_preserves_fallbacks(
                 "pop_hits_map": {"SJC": 800},
                 "pop_cacheable_map": {"SJC": 1000},
                 "pop_bytes_map": {"SJC": 50000},
+                "proto_map": {"HTTP/2": 1000},
             }
         ]
 
@@ -538,8 +542,8 @@ def test_transport_metrics_uses_proto_rollup_and_preserves_fallbacks(
     res_pop = get_transport_metrics(s_pop, start_6h.isoformat(), end.isoformat(), {}, pop_fact_sink=pop_fut)
     pop_fact_sql = next(s for s, _, _ in c_pop.calls if "FROM request_facts" in s)
     assert "GROUP BY pop, cache" in pop_fact_sql
-    assert "custom_fields['proto']" not in pop_fact_sql
-    assert "proto_map" not in pop_fact_sql
+    assert not any("/* hs_network:proto_rollup */" in s for s, _, _ in c_pop.calls)
+    assert "proto_map" in pop_fact_sql
     assert pop_fut.result() == (
         [{"pop": "SJC", "requests": 1000, "cache_hits": 800, "cache_cacheable": 1000, "bandwidth_bytes": 50000}],
         1,
@@ -568,6 +572,9 @@ def test_transport_metrics_uses_proto_rollup_and_preserves_fallbacks(
 
     c_1h = _RecordingCHClient(_proto_1h)
     s_1h = HighScaleService(service_id="svc-tr-proto-1h", client=c_1h, cursor_secret=b"s", request_watermark=None)
+    pop_1h_key = hs_network._pop_fact_key(s_1h, start_1h, end, {})
+    assert pop_1h_key is not None
+    hs_network._pop_fact_cache[pop_1h_key] = ([], 1)
     res_1h = get_transport_metrics(s_1h, start_1h.isoformat(), end.isoformat(), {})
     proto_1h_sql = next(s for s, _, _ in c_1h.calls if "/* hs_network:proto_rollup */" in s)
     assert "request_aggregates_1h_v2" not in proto_1h_sql

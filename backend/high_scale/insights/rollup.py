@@ -240,6 +240,8 @@ def rollup_base_sql(
     window_end: datetime | None = None,
     table: str | None = None,
     has_url_is_probe: bool = False,
+    rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_span: tuple[datetime, datetime] | None = None,
 ) -> str:
     """Like ``_base_sql`` but baseline hours in [rollup_start, rollup_end) come from the rollup.
 
@@ -316,23 +318,42 @@ def rollup_base_sql(
         probe_filter = " AND url IN (SELECT url FROM err_w_urls)"
     else:
         probe_filter = ""
+    use_b_rollup = rollup_span is not None or window_rollup_span is None
+    b_exclude = (
+        " AND (event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)})"
+        if use_b_rollup
+        else ""
+    )
+    b_rollup = (
+        f" UNION ALL SELECT {rollup_projection}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, request_count AS n "
+        f"FROM {ROLLUP_TABLE} WHERE {rollup_scope} AND shape = '{shape}' "
+        "AND bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}"
+        f"{rollup_filter}{_to_rollup(row_filter)}{probe_filter}"
+        if use_b_rollup
+        else ""
+    )
+    w_exclude = ""
+    w_rollup = ""
+    if window_rollup_span is not None:
+        w_exclude = (
+            " AND (event_timestamp < {w_rollup_start:DateTime64(3)} OR event_timestamp >= {w_rollup_end:DateTime64(3)})"
+        )
+        w_rollup = (
+            f" UNION ALL SELECT {rollup_projection}, toUInt8(0) AS is_b, toUInt8(1) AS is_w, request_count AS n "
+            f"FROM {ROLLUP_TABLE} WHERE {rollup_scope} AND shape = '{shape}' "
+            "AND bucket_start >= {w_rollup_start:DateTime64(3)} AND bucket_start < {w_rollup_end:DateTime64(3)}"
+            f"{rollup_filter}{_to_rollup(row_filter)}{probe_filter}"
+        )
     raw = (
         f"SELECT {raw_projection}, "
         "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
         f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w, {raw_weight} "
         f"FROM {target}{raw_prewhere} WHERE {scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
-        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_time_sample}{row_filter} "
-        "AND (event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)})"
-        f"{probe_filter}"
-    )
-    rollup = (
-        f"SELECT {rollup_projection}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, request_count AS n "
-        f"FROM {ROLLUP_TABLE} WHERE {rollup_scope} AND shape = '{shape}' "
-        "AND bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}"
-        f"{rollup_filter}{_to_rollup(row_filter)}{probe_filter}"
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_time_sample}{row_filter}"
+        f"{b_exclude}{w_exclude}{probe_filter}"
     )
     return (
-        f"/* insight:{insight_id} */ WITH {probe_cte}base AS ({raw} UNION ALL {rollup}) "
+        f"/* insight:{insight_id} */ WITH {probe_cte}base AS ({raw}{b_rollup}{w_rollup}) "
         f"{count_to_sum(detection.sql).replace('__W_SCALE__', '')}"
     )
 

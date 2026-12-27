@@ -379,6 +379,21 @@ describe('apiSsrProxy trust-boundary header sanitization', () => {
     }
   })
 
+  it('proxyUpstreamRequest returns 504 on upstream header timeout', async () => {
+    const { port, close } = await withUpstreamServer(async (req, res) => {
+      await new Promise(resolve => setTimeout(resolve, 50));
+      res.end();
+    });
+    try {
+      const res = await proxyUpstreamRequest(new Request(`http://127.0.0.1:${port}/`), 10);
+      expect(res.status).toBe(504);
+      const body = await res.json();
+      expect(body).toEqual({ error: 'Upstream request timed out' });
+    } finally {
+      await close();
+    }
+  });
+
   it('proxyUpstreamRequest enforces classifySsrRequest refusals before reading request bodies or contacting upstream', async () => {
     const secret = 's'.repeat(40)
     let upstreamHitCount = 0
