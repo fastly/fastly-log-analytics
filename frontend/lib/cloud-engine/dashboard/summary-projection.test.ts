@@ -480,6 +480,102 @@ describe("readSummaryProjection", () => {
     const largeSparseRead = await readSummaryProjection(largeSparseSource, manifestFile(largeSparseBundle), clusteredSpec);
     expect(largeSparseRead.whole).toBe(false);
     expect(dataRanges(largeSparseSource.net, largeSparseBundle)).toHaveLength(4);
+
+    // ~6 MiB bundle with 4 wanted sections separated by 200/250/300 KiB gaps (<= 8% per gap, <= 15% total extra):
+    // collapses from 4 data ranges to 1 while staying ranged and exact.
+    const largeModerateBundle = buildMultiGap([
+      { group: "ins_source", payloadBytes: 400 * 1024 },
+      { group: "value", payloadBytes: 200 * 1024 },
+      { group: "series5", payloadBytes: 400 * 1024 },
+      { group: "urls", payloadBytes: 250 * 1024 },
+      { group: "quality", payloadBytes: 400 * 1024 },
+      { group: "filtered_rollups", payloadBytes: 300 * 1024 },
+      { group: "transport", payloadBytes: 400 * 1024 },
+      { group: "asset_urls", payloadBytes: 3800 * 1024 },
+    ]);
+    expect(largeModerateBundle.byteLength).toBeGreaterThan(4 * 1024 * 1024);
+    const largeModerateSource = fakeSource(largeModerateBundle);
+    const largeModerateRead = await readSummaryProjection(largeModerateSource, manifestFile(largeModerateBundle), clusteredSpec);
+    expect(largeModerateRead.whole).toBe(false);
+    expect(dataRanges(largeModerateSource.net, largeModerateBundle)).toHaveLength(1);
+    expect(largeModerateRead.downloadedBytes).toBeLessThanOrEqual(largeModerateBundle.byteLength * 0.6);
+    expect(await groupRows(largeModerateRead.parts, clusteredSpec, ["bundle", "requests"]))
+      .toEqual(await groupRows([largeModerateBundle], clusteredSpec, ["bundle", "requests"]));
+
+    // ~6 MiB bundle with two moderate gaps (200/250 KiB) and one wide gap (900 KiB > 8%):
+    // merges the moderate gaps to 2 data ranges without bridging the wide gap.
+    const largeMixedGapBundle = buildMultiGap([
+      { group: "ins_source", payloadBytes: 400 * 1024 },
+      { group: "value", payloadBytes: 200 * 1024 },
+      { group: "series5", payloadBytes: 400 * 1024 },
+      { group: "urls", payloadBytes: 900 * 1024 },
+      { group: "quality", payloadBytes: 400 * 1024 },
+      { group: "filtered_rollups", payloadBytes: 250 * 1024 },
+      { group: "transport", payloadBytes: 400 * 1024 },
+      { group: "asset_urls", payloadBytes: 3200 * 1024 },
+    ]);
+    expect(largeMixedGapBundle.byteLength).toBeGreaterThan(4 * 1024 * 1024);
+    const largeMixedSource = fakeSource(largeMixedGapBundle);
+    const largeMixedRead = await readSummaryProjection(largeMixedSource, manifestFile(largeMixedGapBundle), clusteredSpec);
+    expect(largeMixedRead.whole).toBe(false);
+    expect(dataRanges(largeMixedSource.net, largeMixedGapBundle)).toHaveLength(2);
+    expect(largeMixedRead.downloadedBytes).toBeLessThanOrEqual(largeMixedGapBundle.byteLength * 0.6);
+    expect(await groupRows(largeMixedRead.parts, clusteredSpec, ["bundle", "requests"]))
+      .toEqual(await groupRows([largeMixedGapBundle], clusteredSpec, ["bundle", "requests"]));
+  });
+
+  it("counts the Parquet footer once across multi-column-set plans instead of forcing whole-file fallback", async () => {
+    const groups = ["field_totals", "ins_source", "series5", "shield_routes", "dims", "urls", "ins_url", "sessions"];
+    const bundle = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [
+        { key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }) },
+        { key: "pad_meta", value: "m".repeat(160 * 1024) },
+      ],
+      columnData: [
+        { name: "bundle", type: "STRING", data: groups },
+        { name: "bucket", type: "TIMESTAMP", data: groups.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: groups.map(() => "") },
+        { name: "value", type: "STRING", data: groups.map(() => "") },
+        { name: "truncated", type: "BOOLEAN", data: groups.map(() => false) },
+        { name: "c0", type: "STRING", data: groups.map((g) => (g === "sessions" ? "s".repeat(1100 * 1024) : "a")) },
+        { name: "c1", type: "STRING", data: groups.map(() => "b".repeat(8 * 1024)) },
+        { name: "c2", type: "STRING", data: groups.map(() => "c".repeat(8 * 1024)) },
+        { name: "c3", type: "STRING", data: groups.map(() => "d".repeat(8 * 1024)) },
+        { name: "c4", type: "STRING", data: groups.map(() => "e".repeat(8 * 1024)) },
+        { name: "c5", type: "STRING", data: groups.map(() => "f".repeat(8 * 1024)) },
+        { name: "c6", type: "STRING", data: groups.map(() => "g".repeat(8 * 1024)) },
+      ],
+    });
+    const footerLen = metaOf(bundle).metadata_length;
+    const spec = defineSummarySpec({
+      groups: groups.slice(0, 7),
+      columns: ["c0", "c1", "c2", "c3", "c4", "c5", "c6"],
+      only: {
+        c0: ["field_totals"],
+        c1: ["ins_source"],
+        c2: ["series5"],
+        c3: ["shield_routes"],
+        c4: ["dims"],
+        c5: ["urls"],
+        c6: ["ins_url"],
+      },
+      wholeBelowBytes: 512 * 1024,
+    });
+    // Sanity check: 7x footer overhead would exceed 60% of file, while 1x footer stays well under 60%.
+    expect(7 * (footerLen + 12)).toBeGreaterThan(bundle.byteLength * 0.6);
+    expect(footerLen + 12).toBeLessThan(bundle.byteLength * 0.15);
+
+    const source = fakeSource(bundle);
+    const read = await readSummaryProjection(source, manifestFile(bundle), spec);
+    expect(read.whole).toBe(false);
+    expect(read.parts).toHaveLength(7);
+    expect(dataRanges(source.net, bundle)).toHaveLength(1);
+    expect(read.downloadedBytes).toBeLessThan(bundle.byteLength * 0.6);
+    const projected = await readSummaryColumns(read.parts, ["bundle", "c1"], true, spec);
+    const whole = await readSummaryColumns([bundle], ["bundle", "c1"], true, spec);
+    expect(projected).toEqual(whole);
   });
 
   it("reads hour bundles up to 1 MiB whole in one request to avoid multi-range HTTP 206 fan-out", async () => {

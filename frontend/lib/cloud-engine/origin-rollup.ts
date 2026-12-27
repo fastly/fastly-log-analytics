@@ -100,14 +100,57 @@ function ipHealth(result: RollupResult, limit: number): OriginIpHealthSection | 
   return { has_data: sorted.length > 0, rows: sorted };
 }
 
+/** Exact non-negative integer `status` include values supported by `PIVOT_FIELDS` slices. */
+function statusSliceFilter(body: OriginRollupBody): string[] | null {
+  if (hasFilterValues(body.custom_filters)) return null;
+  const filters = body.filters;
+  if (!filters || typeof filters !== "object" || Array.isArray(filters)) return null;
+  const active = Object.entries(filters as Record<string, unknown>).filter(
+    ([key, spec]) => key !== "filter_mode" && hasFilterValues({ [key]: spec }),
+  );
+  if (active.length !== 1) return null;
+  const [field, spec] = active[0];
+  if (field !== "status") return null;
+  const { mode, values } = (spec ?? {}) as { mode?: unknown; values?: unknown };
+  if (mode !== "include" || !Array.isArray(values) || values.length === 0) return null;
+  const normalized = new Set<string>();
+  for (const value of values) {
+    if (typeof value !== "string" || !/^(?:0|[1-9]\d*)$/.test(value)) return null;
+    normalized.add(value);
+  }
+  return [...normalized].sort();
+}
+
 /**
- * `buildOriginStatusCodesSql` from the `all_fields` origin status counts, which
- * skip null statuses as raw does; null when they were cut to a top K.
+ * `buildOriginStatusCodesSql` from the `all_fields` origin status counts (or
+ * `pivot_totals`/`slice_fields` for an exact `status` include filter), which
+ * skip null statuses as raw does; null when cut to a top K or lacking slices.
  */
-function statusCodes(result: RollupResult): OriginStatusCodesSection | null {
-  if (result.rollup.truncated.has("all_fields/ost")) return null;
+function statusCodes(
+  result: RollupResult,
+  statusValues?: readonly string[] | null,
+): OriginStatusCodesSection | null {
+  let source: Iterable<[string, number]>;
+  if (statusValues) {
+    if (result.rollup.loaded && !result.rollup.loaded.has("pivot_totals")) return null;
+    const pivot = result.rollup.slices?.get("status");
+    if (!pivot || pivot.truncated) return null;
+    const merged = new Map<string, number>();
+    for (const statusValue of statusValues) {
+      const slice = pivot.values.get(statusValue);
+      if (!slice) continue;
+      if (slice.truncated.has("ost")) return null;
+      for (const [value, count] of slice.fields.get("ost") ?? []) {
+        merged.set(value, (merged.get(value) ?? 0) + count);
+      }
+    }
+    source = merged;
+  } else {
+    if (result.rollup.truncated.has("all_fields/ost")) return null;
+    source = result.rollup.fields.get("ost") ?? [];
+  }
   const counts = new Map<number, number>();
-  for (const [value, count] of result.rollup.fields.get("ost") ?? []) {
+  for (const [value, count] of source) {
     const ost = Number(value);
     if (value === "" || !Number.isFinite(ost) || count <= 0) continue;
     const status = ost >= 100 && ost <= 599 ? ost : -1;
@@ -252,8 +295,12 @@ function latencySeries(result: RollupResult, body: OriginRollupBody): OriginTime
 
 /** Whether summaries may answer this /origin read at all, before any range or listing is resolved. */
 export function originRollupEligible(path: string, body: OriginRollupBody): boolean {
-  if (hasFilterValues(body.filters, body.custom_filters)) return false;
   if (path !== "/api/origin/aggregates") return false;
+  if (hasFilterValues(body.filters, body.custom_filters)) {
+    if (!statusSliceFilter(body)) return false;
+    return Array.isArray(body.sections) && body.sections.length > 0 &&
+      body.sections.every((section) => section === "status_codes");
+  }
   const servable = new Set<string>(originRollupSections({
     metric: body.timeseries_metric ?? "ttfb",
     bucketMinutes: body.bucket_minutes ?? 5,
@@ -280,6 +327,11 @@ export function originAggregatesFromRollup(
   body: OriginRollupBody,
 ): (OriginAggregatesResponse & { rollup: NetworkRollupMeta }) | null {
   const sections = new Set(body.sections ?? []);
+  const filtered = hasFilterValues(body.filters, body.custom_filters);
+  const statusFilter = filtered ? statusSliceFilter(body) : null;
+  if (filtered && (!statusFilter || [...sections].some((section) => section !== "status_codes"))) {
+    return null;
+  }
   const out = emptyOriginAggregates();
   const approximate: string[] = [];
   const lowerBound: string[] = [];
@@ -303,7 +355,7 @@ export function originAggregatesFromRollup(
     }
   }
   if (sections.has("status_codes")) {
-    const section = statusCodes(result);
+    const section = statusCodes(result, statusFilter);
     if (!section) return null;
     out.status_codes = section;
   }
@@ -523,6 +575,22 @@ export const ORIGIN_MINUTE_SUMMARY_SPEC = defineSummarySpec({
   },
 });
 
+/** The summary groups and columns `status`-filtered `/origin` `status_codes` reads from `PIVOT_FIELDS` slices. */
+export const ORIGIN_STATUS_SLICE_SPEC = defineSummarySpec({
+  groups: ["pivot_totals", "slice_totals", "slice_fields", "dim_totals", "ins_source"],
+  columns: ["count", "pivot", "pivot_value"],
+  only: {
+    count: ["pivot_totals", "slice_totals", "slice_fields"],
+    pivot: ["pivot_totals", "slice_totals", "slice_fields"],
+    pivot_value: ["slice_totals", "slice_fields"],
+  },
+  fields: {
+    ins_source: ["ost", COMPLETE_SOURCE_PROOF, BOUNDED_CAPTURE_PROOF],
+    slice_totals: ["ost"],
+    slice_fields: ["ost"],
+  },
+});
+
 /**
  * Answers a Cloud /origin aggregates or shielding-analysis read from
  * v3 summaries, or returns null when the raw scan must: unsupported filters, a
@@ -534,7 +602,7 @@ export async function originFromRollup(
   body: OriginRollupBody & { limit?: number },
   source: Parameters<typeof queryRollup>[0],
   signal?: AbortSignal,
-  /** Null reads whole files; undefined picks the unfiltered or minute spec. */
+  /** Null reads whole files; undefined picks the unfiltered, minute, or status-slice spec. */
   spec?: SummarySpec | null,
   options?: { rollupManifest?: PrefetchedRollupManifest },
 ) {
@@ -542,6 +610,35 @@ export async function originFromRollup(
   const fromMs = parseEpochMs(body.start_time);
   const toMs = parseEpochMs(body.end_time);
   if (fromMs === null || toMs === null || fromMs >= toMs) return null;
+  const statusFilter = hasFilterValues(body.filters, body.custom_filters) ? statusSliceFilter(body) : null;
+  if (statusFilter) {
+    const effectiveSpec = spec === undefined ? ORIGIN_STATUS_SLICE_SPEC : spec;
+    const acceptPartId = `origin-v6-status:${statusFilter.join(",")}`;
+    const acceptPart = (part: RollupResult["rollup"]) => {
+      if (
+        !part.present?.has(`ins_source/${COMPLETE_SOURCE_PROOF}`) &&
+        !part.present?.has(`ins_source/${BOUNDED_CAPTURE_PROOF}`) &&
+        !part.present?.has("ins_source/ost")
+      ) {
+        return false;
+      }
+      if (part.loaded && !part.loaded.has("pivot_totals")) return false;
+      const pivot = part.slices?.get("status");
+      if (!pivot || pivot.truncated) return false;
+      return statusFilter.every((value) => !pivot.values.get(value)?.truncated.has("ost"));
+    };
+    const result = await queryRollup(source, {
+      fromMs,
+      toMs,
+      signal,
+      spec: effectiveSpec ?? undefined,
+      acceptPart,
+      acceptPartId,
+      ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
+    });
+    if (!result) return null;
+    return originAggregatesFromRollup(result, body);
+  }
   const effectiveSpec = spec === undefined
     ? (body.sections?.includes("timeseries") && minuteSeries(body)
       ? ORIGIN_MINUTE_SUMMARY_SPEC

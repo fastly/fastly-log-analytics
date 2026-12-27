@@ -370,10 +370,11 @@ const INSIGHTS_ROLLUP_RESIDUAL: RollupResidual = {
 };
 
 /**
- * Skip footer-tail probes on <=3.5 MiB bundles where two sequential round trips
- * outweigh projection savings, while continuing to project large bundles.
+ * Skip footer-tail probes on <=2 MiB bundles where a 256 KiB probe and two
+ * sequential round trips outweigh projection savings, while projecting larger
+ * hour and day bundles now that `planSummary` counts the footer once.
  */
-const INSIGHTS_WHOLE_BELOW_BYTES = 3.5 * 1024 * 1024;
+const INSIGHTS_WHOLE_BELOW_BYTES = 2 * 1024 * 1024;
 
 /** The summary groups and columns the /insights baseline reads. */
 export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({

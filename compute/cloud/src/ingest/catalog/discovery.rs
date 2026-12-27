@@ -1129,15 +1129,48 @@ fn enter_day(
     state.covered_windows.clear();
 }
 
+struct WalkPrefetch<'a> {
+    entries: &'a mut Prefetched,
+    cached_days: &'a BTreeSet<String>,
+}
+
 fn walk<R: Runtime>(
     store: &Store<'_, R>,
-    mut state: State,
+    state: State,
     include_summaries: bool,
     summary_bounds: (i64, i64),
     prefetched: &mut Prefetched,
     reserve: u32,
     mode: CursorMode,
 ) -> Result<Page, String> {
+    let cached_days = BTreeSet::new();
+    walk_with_cached_days(
+        store,
+        state,
+        include_summaries,
+        summary_bounds,
+        WalkPrefetch {
+            entries: prefetched,
+            cached_days: &cached_days,
+        },
+        reserve,
+        mode,
+    )
+}
+
+fn walk_with_cached_days<R: Runtime>(
+    store: &Store<'_, R>,
+    mut state: State,
+    include_summaries: bool,
+    summary_bounds: (i64, i64),
+    prefetch: WalkPrefetch<'_>,
+    reserve: u32,
+    mode: CursorMode,
+) -> Result<Page, String> {
+    let WalkPrefetch {
+        entries: prefetched,
+        cached_days,
+    } = prefetch;
     let (from, to, summary) = (state.from, state.to, state.summary);
     let mut files = Vec::new();
     let mut summaries = Vec::new();
@@ -1173,7 +1206,7 @@ fn walk<R: Runtime>(
                 Some(result) => {
                     let bytes = result?.ok_or_else(|| "catalog_object_not_visible".to_owned())?;
                     let index: Day = decode_object(store, &key, &bytes)?;
-                    (index, None)
+                    (index, (!cached_days.contains(&key)).then_some(bytes))
                 }
                 None => match load_cached_object(store, &key).and_then(|bytes| {
                     let index: Day = serde_json::from_slice(&bytes).ok()?;
@@ -1794,17 +1827,22 @@ fn forked_page_with_mode<R: Runtime>(
                 )
                 .map(Start::Page);
             }
+            let mut cached_days = BTreeSet::new();
             for (key, bytes) in day_bytes {
+                cached_days.insert(key.clone());
                 prefetched.insert(key, Ok(Some(bytes)));
             }
             let mut state = base;
             state.days = non_empty_days;
-            return walk(
+            return walk_with_cached_days(
                 store,
                 state,
                 include_summaries,
                 summary_bounds,
-                &mut prefetched,
+                WalkPrefetch {
+                    entries: &mut prefetched,
+                    cached_days: &cached_days,
+                },
                 3,
                 mode,
             )
@@ -1960,21 +1998,26 @@ fn forked_page_with_mode<R: Runtime>(
                     ..base
                 },
             };
+            let mut cached_days = BTreeSet::new();
             if let Some(day_bytes) = day_bytes_kept {
                 let needed_days: BTreeSet<&str> =
                     state.days.iter().map(|(_, k)| k.as_str()).collect();
                 for (key, bytes) in day_bytes {
                     if needed_days.contains(key.as_str()) {
+                        cached_days.insert(key.clone());
                         prefetched.insert(key, Ok(Some(bytes)));
                     }
                 }
             }
-            return walk(
+            return walk_with_cached_days(
                 store,
                 state,
                 include_summaries,
                 summary_bounds,
-                &mut prefetched,
+                WalkPrefetch {
+                    entries: &mut prefetched,
+                    cached_days: &cached_days,
+                },
                 3,
                 mode,
             )

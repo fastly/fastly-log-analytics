@@ -415,7 +415,6 @@ class ClickHouseClient:
         if valid_pairs and (tables := _domain_tables(domain)):
             non_empty: set[str] = set()
             use_subquery = len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD
-            param_batch_ids = None if use_subquery else "[" + ",".join(f"'{norm}'" for _, norm in valid_pairs) + "]"
             ok = True
             try:
                 for tbl in tables:
@@ -445,7 +444,7 @@ class ClickHouseClient:
                             "param_domain": _parameter(domain),
                         }
                     else:
-                        assert param_batch_ids is not None
+                        param_batch_ids = "[" + ",".join(f"'{norm}'" for _, norm in valid_pairs) + "]"
                         prewhere = (
                             "PREWHERE dimension = 'status' AND batch_id IN {batch_ids:Array(UUID)}"
                             if tbl in {"request_aggregates", "request_aggregates_v2"}

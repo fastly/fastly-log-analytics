@@ -89,6 +89,9 @@ const SUMMARY_TARGET_RANGES = 1;
 const SUMMARY_SOFT_MERGE_MAX_GAP = 128 * 1024;
 const SUMMARY_FALLBACK_MIN_RANGES = 3;
 const SUMMARY_FALLBACK_WHOLE_MAX_BYTES = 4 * 1024 * 1024;
+const SUMMARY_LARGE_SOFT_MERGE_MAX_GAP = 512 * 1024;
+const SUMMARY_LARGE_SOFT_MERGE_GAP_RATIO = 0.08;
+const SUMMARY_LARGE_MAX_EXTRA_FILE_RATIO = 0.15;
 const MAX_SUMMARY_RANGE_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_SUMMARY_RANGE_ENTRY_BYTES = 4 * 1024 * 1024;
 const MIN_CACHED_RANGE_SAVINGS_BYTES = 32 * 1024;
@@ -333,7 +336,7 @@ function planSummary(footer: ParquetFooter, spec: SummarySpec): Read {
   }
   const plans = [...byColumns.values()].map((indexes) =>
     planParquetProjection(footer, new Set(columnsOf(indexes[0])), (index) => indexes.includes(index)));
-  const projected = plans.reduce((sum, plan) => sum + plan.projectedBytes, 0);
+  const projected = plans.reduce((sum, plan) => sum + plan.neededBytes, 0) + footer.footerLength + 12;
   const maxShare = summaryProjectionLimits.wholeAboveShare;
   const softMergeMaxFileRatio = Number.isFinite(maxShare) ? Math.min(maxShare, 0.6) : SOFT_MERGE_MAX_FILE_RATIO;
   const coalesceOptions: CoalesceOptions = {
@@ -364,6 +367,28 @@ function planSummary(footer: ParquetFooter, spec: SummarySpec): Read {
       return { kind: "parts", plans, coalesceOptions: fallbackOptions };
     }
     return { kind: "whole" };
+  }
+  if (Number.isFinite(maxShare) && size > SUMMARY_FALLBACK_WHOLE_MAX_BYTES && unified.length >= SUMMARY_FALLBACK_MIN_RANGES) {
+    const baseDataBytes = unified.reduce((sum, r) => sum + (r.end - r.start), 0);
+    const maxDataBytes = Math.min(
+      Math.floor(maxShare * size) - footer.footerLength - 12,
+      baseDataBytes + Math.floor(size * SUMMARY_LARGE_MAX_EXTRA_FILE_RATIO),
+    );
+    const largeGap = Math.min(SUMMARY_LARGE_SOFT_MERGE_MAX_GAP, Math.floor(size * SUMMARY_LARGE_SOFT_MERGE_GAP_RATIO));
+    const maxRatio = Math.min(softMergeMaxFileRatio, maxDataBytes / size);
+    if (largeGap > SUMMARY_SOFT_MERGE_MAX_GAP && maxDataBytes > baseDataBytes && maxRatio > 0) {
+      const largeOptions: CoalesceOptions = {
+        targetRanges: SUMMARY_TARGET_RANGES,
+        softMergeMaxGap: largeGap,
+        softMergeMaxFileRatio: maxRatio,
+        smallFootprintMaxFileRatio: maxRatio,
+      };
+      const largeUnified = planCoalescedProjectedRanges(plans, largeOptions);
+      const largeBytes = largeUnified.reduce((sum, r) => sum + (r.end - r.start), 0) + footer.footerLength + 12;
+      if (largeUnified.length < unified.length && largeBytes <= maxShare * size) {
+        return { kind: "parts", plans, coalesceOptions: largeOptions };
+      }
+    }
   }
   return { kind: "parts", plans, coalesceOptions };
 }
