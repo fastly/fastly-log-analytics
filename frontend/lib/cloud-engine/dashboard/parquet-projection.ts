@@ -126,7 +126,7 @@ export function shouldFallbackToWhole(
   const meetsFanoutFloor = plannedRangeBytes >= fileSize * WHOLE_FALLBACK_FANOUT_MIN_RATIO;
   if (plan.ranges.length >= WHOLE_FALLBACK_EXTREME_FANOUT_MIN
     && (plannedRangeBytes >= fileSize * WHOLE_FALLBACK_EXTREME_FANOUT_RATIO
-      || (fileSize <= WHOLE_FALLBACK_EXTREME_FANOUT_MAX_BYTES && meetsFanoutFloor))) {
+      || fileSize <= WHOLE_FALLBACK_EXTREME_FANOUT_MAX_BYTES)) {
     return true;
   }
   return plan.ranges.length >= WHOLE_FALLBACK_HIGH_FANOUT_MIN

@@ -785,7 +785,7 @@ export async function ensureCloudRange(
         // Keep ranged Pass 2 reads when cached Pass 1 bytes already cover at least as much as the uncovered delta.
         if (cachedSavedBytes > 0 && cachedSavedBytes >= plannedBytes) return false;
         return targetPlan.ranges.length > MAX_PASS1_FALLBACK_RANGES
-          && readsWholeFirst(file, projectionNow, projection?.columns ?? null);
+          && readsWholeFirst(file, projectionNow, null);
       };
       const planWholeFallback = (file: typeof files[number], plan: ParquetProjection) => {
         const plannedRangeBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
