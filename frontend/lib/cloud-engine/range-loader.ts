@@ -1320,9 +1320,6 @@ export async function ensureCloudRange(
               if (file.etag) evictFileRanges(file.footerKey);
               const parts = await fetchProjectedRanges(plan, async (start, end) => fetched.bytes.slice(start, end));
               const bytes = assembleProjectedParquet(plan, parts);
-              if (canPersist()) {
-                void fileSource.writeDerivedFile(file.key, file.scopedKey, bytes, JSON.stringify(plan.presentColumns));
-              }
               return {
                 bytes,
                 cached: fetched.cached,

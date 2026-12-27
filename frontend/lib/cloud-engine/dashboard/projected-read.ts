@@ -621,6 +621,51 @@ export function derivedWholeIdentity(
   ]);
 }
 
+/** Derives the matching `parquet-whole-v1` identity from a `wholeFileIdentity` tuple, or null on mismatch. */
+export function derivedWholeIdentityFromWhole(
+  wholeId: string | undefined,
+  key: string,
+  expectedEtag: string | undefined,
+  expectedScope: string,
+): { identity: string; size: number } | null {
+  if (!wholeId) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(wholeId);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 6) return null;
+  const [scope, dataset, fileKey, etag, size, schemaVersion] = parsed as unknown[];
+  if (
+    scope !== expectedScope.replace(/:$/, "")
+    || typeof dataset !== "string"
+    || dataset.length === 0
+    || fileKey !== key
+    || typeof etag !== "string"
+    || etag !== (expectedEtag ?? "")
+    || typeof size !== "number"
+    || !Number.isSafeInteger(size)
+    || size <= 0
+    || (typeof schemaVersion !== "string" && typeof schemaVersion !== "number")
+  ) {
+    return null;
+  }
+  return {
+    identity: JSON.stringify([
+      "parquet-whole-v1",
+      scope,
+      dataset,
+      fileKey,
+      etag,
+      size,
+      schemaVersion,
+      ...(etag ? ["strong-etag-v1"] : []),
+    ]),
+    size,
+  };
+}
+
 /**
  * Fetches only `[0, tail.start)` and stitches it with a verified Parquet footer tail,
  * falling back to `fetchWhole` when the tail is invalid or the range fetch fails or mismatches.
@@ -898,10 +943,6 @@ export function projectedReader(
         projection,
         await fetchProjectedRanges(projection, async (start, end) => wholeBytes.slice(start, end)),
       );
-      if (!signal?.aborted) {
-        void source.writeDerivedFile?.(file.key, keyOf(footer, projection.rowGroups), bytes,
-          JSON.stringify(projection.presentColumns))?.catch?.(() => {});
-      }
       return { bytes, cached, downloaded: totalDownloaded, schema: schemaOf(projection) };
     };
     const [hasWhole, cachedDerivedWhole] = await Promise.all([
@@ -1039,9 +1080,6 @@ export function projectedReader(
         projection,
         await fetchProjectedRanges(projection, async (start, end) => resolved.bytes.slice(start, end)),
       );
-      if (!signal?.aborted) {
-        void source.writeDerivedFile?.(file.key, key, bytes, JSON.stringify(projection.presentColumns))?.catch?.(() => {});
-      }
       return {
         bytes,
         cached: hasCachedWhole ? resolved.cached : downloaded === 0 && resolved.downloadedBytes === 0,

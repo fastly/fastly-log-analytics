@@ -792,12 +792,18 @@ describe("Cloud first-page analytical range loading", () => {
       expect(result.insights.find((card: { id: string }) => card.id === "low_and_slow")).toMatchObject({
         severity: "warning", items: [{ label: "192.0.2.xxx", current_val: 3 }],
       });
-      const baselineProjections = source.writeDerivedFile.mock.calls
-        .filter(([key, identity]) => key === "processed/request/insight-baseline.parquet"
-          && (JSON.parse(identity as string) as unknown[]).includes("projection"))
-        .map(([, identity]) => JSON.parse(identity as string) as unknown[]);
+      const baselineProjections = [...new Set(
+        source.readDerivedFile.mock.calls
+          .filter(([key, identity]) => key === "processed/request/insight-baseline.parquet"
+            && (JSON.parse(identity as string) as unknown[]).includes("projection"))
+          .map(([, identity]) => identity as string),
+      )].map((identity) => JSON.parse(identity) as unknown[]);
       expect(baselineProjections).toHaveLength(1);
       expect(baselineProjections[0]).not.toContain("oretries");
+      expect(source.writeDerivedFile.mock.calls.filter(
+        ([key, identity]) => key === "processed/request/insight-baseline.parquet"
+          && (JSON.parse(identity as string) as unknown[]).includes("projection"),
+      )).toEqual([]);
     }
     expect(result.insights.find((card: { id: string }) => card.id === "origin_retries")).toMatchObject({
       severity: "warning", items: [{ label: "/retry", current_val: 2 }],
@@ -3824,7 +3830,7 @@ describe("Cloud first-page analytical range loading", () => {
       const reqWholeKey = wholeFileIdentity("fixture-session", requestEntry, "request");
       expect(engine.getFileMeta(projScopedKey)).toBeDefined();
       expect(engine.getFileMeta(reqWholeKey)).toBeUndefined();
-      expect(derived.has(JSON.stringify([requestEntry.key, projScopedKey]))).toBe(true);
+      expect(derived.has(JSON.stringify([requestEntry.key, projScopedKey]))).toBe(false);
       expect(derived.has(JSON.stringify([requestEntry.key, reqWholeKey]))).toBe(false);
     } finally {
       delete mutableSource.hasFile;
@@ -4486,6 +4492,75 @@ describe("Cloud first-page analytical range loading", () => {
       expectedEtag: entry.etag,
     });
     expect(derived.has(JSON.stringify([entry.key, derivedKey]))).toBe(false);
+  });
+
+  it("does not persist a redundant projection entry when ensureCloudRange reads whole or derivedWhole", async () => {
+    const rows = 800;
+    const makeParquet = (tag: string) => parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 400,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rows }, (_, i) => new Date(Date.parse(from) + i * 1000)) },
+        { name: "status", type: "INT32", data: Array.from({ length: rows }, () => 200) },
+        { name: "url", type: "STRING", data: Array.from({ length: rows }, (_, i) => `/${tag}/${i}/${"u".repeat(500)}`) },
+        { name: "ua", type: "STRING", data: Array.from({ length: rows }, (_, i) => `ua-${tag}-${i}-${"a".repeat(500)}`) },
+      ],
+    });
+    const bytes = makeParquet("nodup");
+    const entry: ManifestFile = {
+      ...file,
+      key: "processed/request/year=2026/month=11/day=01/compact=rl-nodup.parquet",
+      size: bytes.byteLength,
+      rows,
+      etag: '"rl-nodup-1"',
+    };
+    const projectionWrites = () =>
+      source.writeDerivedFile.mock.calls.filter(
+        ([key, id]) => key === entry.key && String(id).includes("\"projection\""),
+      );
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => bytes.slice(start, end));
+    source.fetchFile.mockImplementation(async () => ({ bytes: bytes.slice(0), cached: false }));
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
+
+    // 1. Tail-stitch path writes derivedWhole but no projection copy.
+    source.writeDerivedFile.mockClear();
+    const pass1 = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: { columns: ["timestamp", "url", "ua"] },
+    });
+    pass1.release?.();
+    const derivedKey = derivedWholeIdentity("fixture-session:fixture-service", entry, "request");
+    expect(derived.has(JSON.stringify([entry.key, derivedKey]))).toBe(true);
+    expect(projectionWrites()).toEqual([]);
+
+    // 2. Reload from cached derivedWhole writes no projection copy.
+    await getDuckDBEngine().reset();
+    resetRangeLoaderCache();
+    source.writeDerivedFile.mockClear();
+    const pass2 = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "fixture-service",
+      projection: { columns: ["timestamp", "status"] },
+    });
+    pass2.release?.();
+    expect(projectionWrites()).toEqual([]);
+
+    // 3. Whole-first read via fetchFile writes no projection copy.
+    await getDuckDBEngine().reset();
+    resetRangeLoaderCache();
+    derived.clear();
+    source.writeDerivedFile.mockClear();
+    Object.assign(wholeReadLimits, { anyUpToBytes: bytes.byteLength + 1, closedHourUpToBytes: bytes.byteLength + 1 });
+    try {
+      const pass3 = await ensureCloudRange(from, to, signal, ["request"], {
+        serviceId: "fixture-service",
+        projection: { columns: ["timestamp", "status"] },
+      });
+      pass3.release?.();
+      expect(source.fetchFile).toHaveBeenCalledTimes(1);
+      expect(projectionWrites()).toEqual([]);
+    } finally {
+      Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    }
   });
 
   it("caps initial footer probe batch to 4 and extrapolates early abort on 15-file scans over 4x maxBytes", async () => {
