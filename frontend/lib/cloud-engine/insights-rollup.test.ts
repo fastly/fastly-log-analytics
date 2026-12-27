@@ -1967,21 +1967,21 @@ describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment",
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("ost_5xx_count") ?? [])]).toEqual(["dims"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("ost_total_count") ?? [])]).toEqual(["dims"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("count") ?? [])].sort()).toEqual(["all_fields", "field_totals", "ins_asn", "ins_ip", "ins_url"]);
-    expect(INSIGHTS_SUMMARY_SPEC.wholeBelowBytes).toBe(3.5 * 1024 * 1024);
-    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.wholeBelowBytes).toBe(3.5 * 1024 * 1024);
+    expect(INSIGHTS_SUMMARY_SPEC.wholeBelowBytes).toBe(2 * 1024 * 1024);
+    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.wholeBelowBytes).toBe(2 * 1024 * 1024);
   });
 
-  it("reads 2.5 MiB bundles whole on /insights without a footer range probe and projects >3.5 MiB bundles", async () => {
+  it("reads 1.5 MiB bundles whole on /insights without a footer range probe and projects 2.5 MiB bundles", async () => {
     const prevLimit = summaryProjectionLimits.wholeBelowBytes;
     summaryProjectionLimits.wholeBelowBytes = 1024 * 1024;
     try {
       const hourFile = fixtureFiles("hour", (e) => e.sources === 4)[0];
       const hourBytes = BUFFERS[hourFile.key];
       for (const spec of [INSIGHTS_SUMMARY_SPEC, INSIGHTS_BASELINE_SUMMARY_SPEC]) {
-        const mediumFile = { ...hourFile, size: 2.5 * 1024 * 1024 };
+        const mediumFile = { ...hourFile, size: 1.5 * 1024 * 1024 };
         const mediumFetchFile = vi.fn(async () => ({ bytes: hourBytes.slice(0), cached: false }));
         const mediumFetchRange = vi.fn(async () => {
-          throw new Error("unexpected footer probe on 2.5 MiB bundle");
+          throw new Error("unexpected footer probe on 1.5 MiB bundle");
         });
         const mediumRead = await readSummaryProjection(
           {
@@ -1998,7 +1998,7 @@ describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment",
         expect(mediumFetchFile).toHaveBeenCalledTimes(1);
         expect(mediumFetchRange).not.toHaveBeenCalled();
 
-        const largeFile = { ...hourFile, size: 4 * 1024 * 1024 };
+        const largeFile = { ...hourFile, size: 2.5 * 1024 * 1024 };
         const largeFetchRange = vi.fn(async () => {
           throw new Error("expected footer probe");
         });
