@@ -10177,8 +10177,7 @@ mod tests {
     #[test]
     fn open_bundle_snapshot_due_caps_small_datasets_and_preserves_request_budget() {
         let svc = test_service();
-        // Request hours refresh every MAX_SOURCES (16) windows during steady arrivals instead of
-        // letting up to 47 loose summary= files pile up unread from open_bundle=.
+        // Request hours stay at 3 * MAX_SOURCES (48) to preserve live-ingest PUT/latency headroom.
         let req_rt = GateRt::new(64);
         let req_windows: Vec<String> = (0..40).map(win_key).collect();
         for key in &req_windows {
@@ -10197,23 +10196,17 @@ mod tests {
         };
         let mut req_ctx = make_ctx(&req_store, 1, Head::default());
         let mut req_state = State::default();
-        for expected in [MAX_SOURCES, 2 * MAX_SOURCES] {
+        for _ in 0..2 {
             req_rt.remaining.set(64);
             let step = req_ctx
                 .open_hour_with_check::<FakeFold>(&mut req_state, HOUR, HOUR + HOUR_S, None, None)
                 .unwrap();
             assert!(matches!(step, Step::Pending));
-            let opens: Vec<String> = req_rt
+            assert!(req_rt
                 .objects
                 .borrow()
                 .keys()
-                .filter(|k| k.contains("open_bundle="))
-                .cloned()
-                .collect();
-            assert!(
-                opens.iter().any(|k| parse_name(k).unwrap().count == expected),
-                "expected request open_bundle refresh at {expected} windows with 40 waiting: {opens:?}"
-            );
+                .all(|k| !k.contains("open_bundle=")));
         }
 
         // CMCD/RUM hours refresh after the first batch once >= SMALL_OPEN_BUNDLE_MAX_NEW (8) fold.
