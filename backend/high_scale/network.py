@@ -6,6 +6,7 @@ import contextvars
 import math
 import os
 import sys
+import threading
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -68,6 +69,8 @@ if TYPE_CHECKING:
 
 _network_memo = ResponseMemo(ttl=60.0, maxsize=128, prewarmer=False, invalidate_on_ingest=False)
 CacheRegistry.register("high_scale.network", _network_memo.cache)
+_v2_fanout_sem = threading.Semaphore(2)
+
 _network_model_cache: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=60.0)
 CacheRegistry.register("high_scale.network.models", _network_model_cache)
 _network_json_cache: BoundedTTLCache = BoundedTTLCache(maxsize=128, ttl_seconds=60.0)
@@ -2285,25 +2288,58 @@ def network_health(
                 "HAVING reqs > 0 "
                 "ORDER BY bucket_ts ASC, reqs DESC LIMIT 100 BY bucket_ts LIMIT 20000"
             )
-            metro_sql_v2 = (
-                "/* hs_network:metro_v2 */ "
-                f"SELECT arrayElement({geo_parts}, 1) AS country, "
-                f"arrayElement({geo_parts}, 2) AS city, "
-                f"arrayElement({geo_parts}, 3) AS region, "
-                f"arrayElement({geo_parts}, 4) AS metro, "
-                f"{_weighted_sketch_q_sql('tcp_rtt', '0.1, 0.5')} AS rtt_quants, "
-                "sum(ploss_sum) / nullIf(sum(ploss_count), 0) AS avg_ploss, "
-                "sum(errors) * 100.0 / nullIf(sum(requests), 0) AS error_pct, "
-                "sum(requests) AS total_reqs "
-                "FROM network_minute_dimensions "
-                "PREWHERE service_id={service_id:String} "
-                "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
-                "AND dimension = 'geo' "
-                f"WHERE {net_fence} "
-                "GROUP BY country, city, region, metro "
-                f"HAVING total_reqs > 0 AND ({_VALID_METRO}) "
-                "ORDER BY total_reqs DESC LIMIT 200"
-            )
+            if not map_only:
+                combined_sql_v2 = (
+                    "/* hs_network:map_metro_v2 */ "
+                    "SELECT is_metro, country, city, region, metro, bucket_ts, lat, lon, rtt_quants, avg_ploss, error_pct, reqs "
+                    "FROM ("
+                    f"SELECT grouping(bucket_ts) AS is_metro, "
+                    f"arrayElement({geo_parts}, 1) AS country, "
+                    f"arrayElement({geo_parts}, 2) AS city, "
+                    f"arrayElement({geo_parts}, 3) AS region, "
+                    f"arrayElement({geo_parts}, 4) AS metro, "
+                    f"{bucket_expr_dim} AS bucket_ts, "
+                    "anyIf(lat, isNotNull(lat) AND isFinite(lat)) AS lat, "
+                    "anyIf(lon, isNotNull(lon) AND isFinite(lon)) AS lon, "
+                    f"{_weighted_sketch_q_sql('tcp_rtt', '0.1, 0.5')} AS rtt_quants, "
+                    "sum(ploss_sum) / nullIf(sum(ploss_count), 0) AS avg_ploss, "
+                    "sum(errors) * 100.0 / nullIf(sum(requests), 0) AS error_pct, "
+                    "sum(requests) AS reqs "
+                    "FROM network_minute_dimensions "
+                    "PREWHERE service_id={service_id:String} "
+                    "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
+                    "AND dimension = 'geo' "
+                    f"WHERE {net_fence} "
+                    "GROUP BY GROUPING SETS ((country, city, region, metro, bucket_ts), (country, city, region, metro)) "
+                    "HAVING reqs > 0"
+                    ") "
+                    f"WHERE (is_metro = 1 AND {_VALID_METRO}) OR is_metro = 0 "
+                    "ORDER BY is_metro DESC, bucket_ts ASC, reqs DESC "
+                    "LIMIT 200 BY is_metro, bucket_ts LIMIT 20200"
+                )
+
+                def _resolve_map_metro_v2() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                    with _v2_fanout_sem:
+                        rows = service.client.execute(combined_sql_v2, params)
+                    map_rows = []
+                    metro_rows = []
+                    map_counts: dict[int, int] = {}
+                    for r in rows:
+                        if r["is_metro"] == 1:
+                            r["total_reqs"] = r.pop("reqs")
+                            r.pop("bucket_ts", None)
+                            r.pop("lat", None)
+                            r.pop("lon", None)
+                            r.pop("is_metro", None)
+                            metro_rows.append(r)
+                        else:
+                            b = int(r["bucket_ts"])
+                            cnt = map_counts.get(b, 0)
+                            if cnt < 100:
+                                r.pop("is_metro", None)
+                                map_rows.append(r)
+                                map_counts[b] = cnt + 1
+                    return map_rows, metro_rows
 
             def _resolve_top_asns_and_heatmap_v2() -> list[dict[str, Any]]:
                 shared_asns = _await_top_asn_fut(top_asn_fut)
@@ -2319,9 +2355,14 @@ def network_health(
                         f"WHERE tcp_rtt_count > 0 AND {net_fence} "
                         f"GROUP BY asn HAVING asn > 0 ORDER BY cnt DESC LIMIT {top_n}"
                     )
+
+                    def _run_top_asns() -> Any:
+                        with _v2_fanout_sem:
+                            return service.client.execute(top_asn_sql, params)
+
                     top_asn_rows = trace.run(
                         "top_asns",
-                        lambda: service.client.execute(top_asn_sql, params),
+                        _run_top_asns,
                         source="projection",
                     )
                     local_top_asns = [int(r["asn"]) for r in top_asn_rows if int(r.get("asn") or 0) > 0][:top_n]
@@ -2350,14 +2391,20 @@ def network_health(
                     "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn)) "
                     f"HAVING reqs > 0 ORDER BY is_whole DESC, reqs DESC LIMIT {top_n * 201}"
                 )
-                return service.client.execute(h_sql_v2, params)
+                with _v2_fanout_sem:
+                    return service.client.execute(h_sql_v2, params)
 
-            v2_tasks: list[tuple[str, Callable[[], Any]]] = [
-                ("map", partial(service.client.execute, map_sql_v2, params)),
-            ]
+            v2_tasks: list[tuple[str, Callable[[], Any]]] = []
             if not map_only:
                 v2_tasks.insert(0, ("heatmap", _resolve_top_asns_and_heatmap_v2))
-                v2_tasks.append(("metro", partial(service.client.execute, metro_sql_v2, params)))
+                v2_tasks.append(("map_metro", _resolve_map_metro_v2))
+            else:
+
+                def _run_map_v2() -> Any:
+                    with _v2_fanout_sem:
+                        return service.client.execute(map_sql_v2, params)
+
+                v2_tasks.append(("map", _run_map_v2))
             if not map_only and _want_shielding(sections):
                 v2_tasks.append(
                     (
@@ -2371,6 +2418,8 @@ def network_health(
                 max_workers=len(v2_tasks),
                 thread_name_prefix="hs-net-health-v2",
             )
+            if not map_only:
+                v2_results["map"], v2_results["metro"] = v2_results.pop("map_metro")
             approx_stride: int | float = 1
             shielding = v2_results.get("shielding_analysis") if (not map_only and _want_shielding(sections)) else None
 
@@ -3541,18 +3590,10 @@ def network_quality(
                     fence = visible_publication_fence_sql(
                         "network_dimensions", client=service.client, service_id=service.service_id
                     )
-                    want_pop_rollup = pop_rollup_sink is not None or (
-                        pop_rollup_cache_key is not None and _pop_rollup_cache.get(pop_rollup_cache_key) is None
-                    )
-                    dim_limit = 200 if want_pop_rollup else (30 if top_asn_sink is not None else 25)
+                    want_pop_rollup = False
+                    dim_limit = 30 if top_asn_sink is not None else 25
                     geo_parts = "splitByChar('\\t', value)"
-                    pop_cols = (
-                        ", toUInt64(sum(requests)) AS pop_reqs, toUInt64(sum(errors)) AS pop_errors, "
-                        f"{_weighted_sketch_single_sql('tcp_rtt', '0.5')} AS p50_rtt_us, "
-                        f"{_weighted_sketch_single_sql('ttfb', '0.95', scale=' * 1000.0')} AS p95_ttfb_ms"
-                        if want_pop_rollup
-                        else ""
-                    )
+                    pop_cols = ""
                     sql = (
                         "/* hs_network:quality_v2 */ "
                         "SELECT dim_out AS dimension, label, "
@@ -3561,7 +3602,7 @@ def network_quality(
                         "FROM ("
                         "SELECT if(dimension = 'geo', 'region', dimension) AS dim_out, "
                         f"if(dimension = 'geo', arrayElement({geo_parts}, 3), value) AS label, "
-                        "tcp_rtt_sum, tcp_rtt_count, requests, errors, tcp_rtt_sk_v, tcp_rtt_sk_w, ttfb_sk_v, ttfb_sk_w "
+                        "tcp_rtt_sum, tcp_rtt_count, requests, errors "
                         "FROM network_minute_dimensions "
                         "PREWHERE service_id={service_id:String} "
                         "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
@@ -3577,21 +3618,18 @@ def network_quality(
                     out: dict[str, list[dict]] = {"country": [], "asn": [], "pop": [], "region": []}
                     pop_rollup: dict[str, tuple[int, int, Any, Any]] = {}
                     try:
-                        bar_rows = service.client.execute(sql, params)
+
+                        def _run_bars() -> list[dict[str, Any]]:
+                            with _v2_fanout_sem:
+                                return service.client.execute(sql, params)
+
+                        bar_rows = _run_bars()
                         for r in bar_rows:
                             dim = str(r.get("dimension") or "")
                             lbl = str(r.get("label") or "")
                             if not lbl or (dim == "asn" and (not lbl.isdecimal() or int(lbl) <= 0)):
                                 continue
                             reqs_val = int(r.get("reqs") or 0)
-                            if dim == "pop" and want_pop_rollup:
-                                pop_reqs = int(r.get("pop_reqs") or reqs_val)
-                                pop_rollup[lbl] = (
-                                    pop_reqs,
-                                    int(r.get("pop_errors") or 0),
-                                    r.get("p50_rtt_us"),
-                                    r.get("p95_ttfb_ms"),
-                                )
                             if dim in out and reqs_val > 0:
                                 out[dim].append(
                                     {
@@ -3608,15 +3646,9 @@ def network_quality(
                         for dim in tuple(out):
                             if len(out[dim]) > 25:
                                 out[dim] = out[dim][:25]
-                        if want_pop_rollup:
-                            if pop_rollup_cache_key is not None and pop_rollup:
-                                _pop_rollup_cache[pop_rollup_cache_key] = pop_rollup
-                            _finish_pop_rollup(pop_rollup)
                         return out, pop_rollup
                     finally:
                         _finish_top_asn(None)
-                        if want_pop_rollup:
-                            _finish_pop_rollup(None)
 
                 q_res_v2: dict[str, Any] = trace.run_parallel(
                     [
@@ -3808,9 +3840,14 @@ def get_pop_health(
                 f"WHERE {net_fence} "
                 "GROUP BY pop ORDER BY requests DESC"
             )
+
+            def _run_pop_v2() -> Any:
+                with _v2_fanout_sem:
+                    return service.client.execute(pop_v2_sql, params)
+
             rows = trace.run(
                 "pop_health",
-                lambda: service.client.execute(pop_v2_sql, params),
+                _run_pop_v2,
                 source="projection",
             )
             approx_meta = _network_approximation(1, approximate_quantiles=True)
@@ -4296,9 +4333,14 @@ def get_transport_metrics(
                     f"WHERE {net_fence} "
                     "GROUP BY dimension, proto_clean"
                 )
+
+                def _run_tr_v2() -> Any:
+                    with _v2_fanout_sem:
+                        return service.client.execute(tr_v2_sql, params)
+
                 tr_rows = trace.run(
                     "summary",
-                    lambda: service.client.execute(tr_v2_sql, params),
+                    _run_tr_v2,
                     source="projection",
                 )
                 r_raw_v2: Mapping[str, Any] = next(
