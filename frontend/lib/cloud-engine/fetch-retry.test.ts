@@ -193,6 +193,23 @@ describe("fetchRetrying", () => {
     expect(await response.text()).toBe("ok-after-timeout");
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it("caps header timeout retries at one retry even when multiple backoff slots are configured", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn((_req: string | URL | Request, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const pending = fetchRetrying("/fos/x", undefined, [0, 0], 150);
+    const resultPromise = pending.catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const error = await resultPromise;
+    expect(error).toBeInstanceOf(TypeError);
+    expect((error as TypeError).message).toBe("header timeout after 150ms");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("sleepWithAbort", () => {

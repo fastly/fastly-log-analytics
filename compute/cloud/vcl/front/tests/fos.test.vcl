@@ -775,14 +775,15 @@ sub api_file_raises_628_on_xml_200_or_206_for_parquet_and_bf() {
 }
 
 // @scope: error
-sub api_file_error_restarts_on_get_628_or_5xx_and_delivers_502_otherwise {
+sub api_file_error_restarts_on_edge_get_628_or_non_timeout_5xx_only {
   set req.method = "GET";
   set req.http.x-fla-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
+  testing.inject_variable("fastly.ff.visits_this_service", 0);
   set obj.status = 628;
   testing.call_subroutine("vcl_error");
   assert.state(restart);
 
-  set obj.status = 503;
+  set obj.status = 502;
   testing.call_subroutine("vcl_error");
   assert.state(restart);
 
@@ -790,6 +791,19 @@ sub api_file_error_restarts_on_get_628_or_5xx_and_delivers_502_otherwise {
   set obj.status = 628;
   testing.call_subroutine("vcl_error");
   assert.state(restart);
+}
+
+// @scope: error
+sub api_file_error_does_not_restart_on_timeouts_or_non_get {
+  set req.method = "GET";
+  set req.http.x-fla-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
+  set obj.status = 503;
+  testing.call_subroutine("vcl_error");
+  assert.not_restart();
+
+  set obj.status = 504;
+  testing.call_subroutine("vcl_error");
+  assert.not_restart();
 
   set req.method = "POST";
   set obj.status = 628;
@@ -805,10 +819,11 @@ sub api_file_error_restarts_on_get_628_or_5xx_and_delivers_502_otherwise {
 }
 
 // @scope: deliver
-sub fos_deliver_restarts_on_get_5xx_and_delivers_2xx_or_non_get {
+sub fos_deliver_restarts_on_edge_get_non_timeout_5xx_only {
   set req.method = "GET";
   set req.http.x-fla-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
-  set resp.status = 503;
+  testing.inject_variable("fastly.ff.visits_this_service", 0);
+  set resp.status = 502;
   testing.call_subroutine("vcl_deliver");
   assert.state(restart);
 
@@ -816,6 +831,19 @@ sub fos_deliver_restarts_on_get_5xx_and_delivers_2xx_or_non_get {
   set resp.status = 502;
   testing.call_subroutine("vcl_deliver");
   assert.state(restart);
+}
+
+// @scope: deliver
+sub fos_deliver_does_not_restart_on_timeouts_2xx_or_non_get {
+  set req.method = "GET";
+  set req.http.x-fla-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
+  set resp.status = 503;
+  testing.call_subroutine("vcl_deliver");
+  assert.state(deliver);
+
+  set resp.status = 504;
+  testing.call_subroutine("vcl_deliver");
+  assert.state(deliver);
 
   set req.method = "GET";
   set resp.status = 200;
@@ -823,7 +851,7 @@ sub fos_deliver_restarts_on_get_5xx_and_delivers_2xx_or_non_get {
   assert.state(deliver);
 
   set req.method = "POST";
-  set resp.status = 503;
+  set resp.status = 502;
   testing.call_subroutine("vcl_deliver");
   assert.state(deliver);
 }
