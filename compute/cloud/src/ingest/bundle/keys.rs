@@ -39,9 +39,10 @@ pub(super) const CMCD_OPEN_BUNDLE_MIN: usize = 2;
 /// RUM window summaries are only a few KiB each, so refresh `open_bundle=` every 2 settled windows.
 pub(super) const RUM_OPEN_BUNDLE_MIN: usize = 2;
 /// Refresh `open_bundle=` after at most this many new settled windows even during steady arrivals.
-/// Request hours stay at `3 * MAX_SOURCES` (48) to preserve high-rate live-ingest headroom, while
-/// CMCD and RUM window summaries are small enough to refresh every 8 windows.
-pub(super) const OPEN_BUNDLE_MAX_NEW: usize = 3 * MAX_SOURCES;
+/// Request hours match `MAX_SOURCES` (16) so loose `summary=` files cannot pile up unread from
+/// `open_bundle=` during sustained arrivals; CMCD and RUM window summaries are small enough to
+/// refresh every 8 windows.
+pub(super) const OPEN_BUNDLE_MAX_NEW: usize = MAX_SOURCES;
 pub(super) const SMALL_OPEN_BUNDLE_MAX_NEW: usize = 8;
 /// Closed request hours at or above this many windows fold as a balanced tree of nodes, each over
 /// up to `SUB_CHUNK` windows or nodes, so hours never re-encode a multi-MiB partial every 1–2 files.

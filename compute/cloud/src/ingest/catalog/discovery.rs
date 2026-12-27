@@ -64,34 +64,49 @@ fn catalog_coverage_digest(key: &str) -> Option<&str> {
     (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(digest)
 }
 
-fn coverage_cache_key(service: &crate::admin::Service, digest: &str) -> String {
+fn catalog_object_cache_key(
+    namespace: &str,
+    service: &crate::admin::Service,
+    digest: &str,
+) -> String {
     format!(
-        "fla-cat-cov:{}:{}:{digest}",
+        "{namespace}:{}:{}:{digest}",
         service.service_id, service.fos_bucket
     )
 }
 
-fn load_cached_coverage<R: Runtime>(store: &Store<'_, R>, key: &str) -> Option<Vec<u8>> {
+fn load_cached_catalog_bytes<R: Runtime>(
+    store: &Store<'_, R>,
+    namespace: &str,
+    key: &str,
+    limit: usize,
+) -> Option<Vec<u8>> {
     let digest = catalog_coverage_digest(key)?;
     if crate::shell::cache_ops_remaining(store.runtime) <= CURSOR_CACHE_RESERVE {
         return None;
     }
-    let cache_key = coverage_cache_key(store.service, digest);
+    let cache_key = catalog_object_cache_key(namespace, store.service, digest);
     let (body, _) = store.runtime.core_cache_lookup(&cache_key).ok()??;
-    (body.len() <= COVERAGE_LIMIT).then_some(body)
+    (body.len() <= limit).then_some(body)
 }
 
-fn store_cached_coverage<R: Runtime>(store: &Store<'_, R>, key: &str, bytes: &[u8]) {
+fn store_cached_catalog_bytes<R: Runtime>(
+    store: &Store<'_, R>,
+    namespace: &str,
+    key: &str,
+    limit: usize,
+    bytes: &[u8],
+) {
     let Some(digest) = catalog_coverage_digest(key) else {
         return;
     };
-    if bytes.len() > COVERAGE_LIMIT
+    if bytes.len() > limit
         || crate::shell::cache_ops_remaining(store.runtime) <= CURSOR_CACHE_RESERVE
     {
         return;
     }
-    let cache_key = coverage_cache_key(store.service, digest);
-    let surrogate = format!("fla-cat-cov-{}", store.service.service_id);
+    let cache_key = catalog_object_cache_key(namespace, store.service, digest);
+    let surrogate = format!("{namespace}-{}", store.service.service_id);
     let _ = store.runtime.core_cache_put(
         &cache_key,
         &[surrogate.as_str()],
@@ -99,6 +114,36 @@ fn store_cached_coverage<R: Runtime>(store: &Store<'_, R>, key: &str, bytes: &[u
         bytes.to_vec(),
         Vec::new(),
     );
+}
+
+pub(crate) fn load_cached_coverage<R: Runtime>(store: &Store<'_, R>, key: &str) -> Option<Vec<u8>> {
+    load_cached_catalog_bytes(store, "fla-cat-cov", key, COVERAGE_LIMIT)
+}
+
+fn store_cached_coverage<R: Runtime>(store: &Store<'_, R>, key: &str, bytes: &[u8]) {
+    store_cached_catalog_bytes(store, "fla-cat-cov", key, COVERAGE_LIMIT, bytes);
+}
+
+fn load_cached_object<R: Runtime>(store: &Store<'_, R>, key: &str) -> Option<Vec<u8>> {
+    load_cached_catalog_bytes(store, "fla-cat-obj", key, MANIFEST_LIMIT)
+}
+
+fn store_cached_object<R: Runtime>(store: &Store<'_, R>, key: &str, bytes: &[u8]) {
+    store_cached_catalog_bytes(store, "fla-cat-obj", key, MANIFEST_LIMIT, bytes);
+}
+
+fn valid_block(
+    manifest: &Block,
+    service_id: &str,
+    expected_generation: u64,
+    head_generation: u64,
+    hour: i64,
+) -> bool {
+    manifest.version == VERSION
+        && manifest.service_id == service_id
+        && manifest.generation == expected_generation
+        && expected_generation <= head_generation
+        && manifest.hour == hour
 }
 
 pub(super) fn save_ephemeral_cursor<R: Runtime>(
@@ -337,6 +382,7 @@ impl StopReason {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WalkStats {
     pub fast_skipped: u32,
+    pub day_bundle_gets: u32,
     pub bundle_gets: u32,
     pub block_gets: u32,
     pub stop: StopReason,
@@ -347,8 +393,9 @@ pub struct WalkStats {
 impl WalkStats {
     pub fn format_server_timing(self) -> String {
         format!(
-            "cat_fs;desc={}, cat_hb;desc={}, cat_blk;desc={}, cat_stop;desc={}, cat_fk;desc={}, cat_n;desc={}",
+            "cat_fs;desc={}, cat_db;desc={}, cat_hb;desc={}, cat_blk;desc={}, cat_stop;desc={}, cat_fk;desc={}, cat_n;desc={}",
             self.fast_skipped,
+            self.day_bundle_gets,
             self.bundle_gets,
             self.block_gets,
             self.stop.as_str(),
@@ -1122,22 +1169,43 @@ fn walk<R: Runtime>(
             let Some((day, key)) = state.days.get(state.day).cloned() else {
                 break;
             };
-            if !affordable(prefetched, &key) {
-                stop_reason = if !admitted(store) {
-                    stop_for_admission()
-                } else {
-                    StopReason::Budget
-                };
-                break;
-            }
-            let bytes = fetch(store, prefetched, &key, MANIFEST_LIMIT, reserve, || {
-                state.days[state.day + 1..]
-                    .iter()
-                    .map(|(_, k)| (k.clone(), MANIFEST_LIMIT))
-                    .collect()
-            })?;
-            let index: Day = decode_object(store, &key, &bytes)?;
+            let (index, to_cache) = match prefetched.remove(&key) {
+                Some(result) => {
+                    let bytes = result?.ok_or_else(|| "catalog_object_not_visible".to_owned())?;
+                    let index: Day = decode_object(store, &key, &bytes)?;
+                    (index, None)
+                }
+                None => match load_cached_object(store, &key).and_then(|bytes| {
+                    let index: Day = serde_json::from_slice(&bytes).ok()?;
+                    validate_day(&index, &store.service.service_id).ok()?;
+                    Some(index)
+                }) {
+                    Some(index) => (index, None),
+                    None => {
+                        if !affordable(prefetched, &key) {
+                            stop_reason = if !admitted(store) {
+                                stop_for_admission()
+                            } else {
+                                StopReason::Budget
+                            };
+                            break;
+                        }
+                        let bytes =
+                            fetch(store, prefetched, &key, MANIFEST_LIMIT, reserve, || {
+                                state.days[state.day + 1..]
+                                    .iter()
+                                    .map(|(_, k)| (k.clone(), MANIFEST_LIMIT))
+                                    .collect()
+                            })?;
+                        let index: Day = decode_object(store, &key, &bytes)?;
+                        (index, Some(bytes))
+                    }
+                },
+            };
             validate_day(&index, &store.service.service_id)?;
+            if let Some(bytes) = to_cache {
+                store_cached_object(store, &key, &bytes);
+            }
             enter_day(&mut state, day, index, include_summaries, summary_bounds);
             day_keys.insert(day, key.clone());
             state.day += 1;
@@ -1181,17 +1249,18 @@ fn walk<R: Runtime>(
                                 };
                                 break;
                             }
-                            (
-                                fetch(
+                            {
+                                let bytes = fetch(
                                     store,
                                     prefetched,
                                     &reference.key,
                                     COVERAGE_LIMIT,
                                     reserve,
                                     || upcoming(&state, include_summaries, summary_bounds),
-                                )?,
-                                false,
-                            )
+                                )?;
+                                stats.day_bundle_gets = stats.day_bundle_gets.saturating_add(1);
+                                (bytes, false)
+                            }
                         }
                     },
                 };
@@ -1327,31 +1396,59 @@ fn walk<R: Runtime>(
             state.covered_windows.clear();
             continue;
         };
-        if !affordable(prefetched, &reference.key) {
-            stop_reason = if !admitted(store) {
-                stop_for_admission()
-            } else {
-                StopReason::Budget
-            };
-            break;
-        }
-        let bytes = fetch(
-            store,
-            prefetched,
-            &reference.key,
-            MANIFEST_LIMIT,
-            reserve,
-            || upcoming(&state, include_summaries, summary_bounds),
-        )?;
-        stats.block_gets = stats.block_gets.saturating_add(1);
-        let manifest: Block = decode_object(store, &reference.key, &bytes)?;
-        if manifest.version != VERSION
-            || manifest.service_id != state.service
-            || manifest.generation != reference.generation
-            || reference.generation > state.generation
-            || manifest.hour != hour
-        {
+        let (manifest, to_cache) = match prefetched.remove(&reference.key) {
+            Some(result) => {
+                let bytes = result?.ok_or_else(|| "catalog_object_not_visible".to_owned())?;
+                stats.block_gets = stats.block_gets.saturating_add(1);
+                let manifest: Block = decode_object(store, &reference.key, &bytes)?;
+                (manifest, Some(bytes))
+            }
+            None => match load_cached_object(store, &reference.key).and_then(|bytes| {
+                let manifest: Block = serde_json::from_slice(&bytes).ok()?;
+                valid_block(
+                    &manifest,
+                    &state.service,
+                    reference.generation,
+                    state.generation,
+                    hour,
+                )
+                .then_some(manifest)
+            }) {
+                Some(manifest) => (manifest, None),
+                None => {
+                    if !affordable(prefetched, &reference.key) {
+                        stop_reason = if !admitted(store) {
+                            stop_for_admission()
+                        } else {
+                            StopReason::Budget
+                        };
+                        break;
+                    }
+                    let bytes = fetch(
+                        store,
+                        prefetched,
+                        &reference.key,
+                        MANIFEST_LIMIT,
+                        reserve,
+                        || upcoming(&state, include_summaries, summary_bounds),
+                    )?;
+                    stats.block_gets = stats.block_gets.saturating_add(1);
+                    let manifest: Block = decode_object(store, &reference.key, &bytes)?;
+                    (manifest, Some(bytes))
+                }
+            },
+        };
+        if !valid_block(
+            &manifest,
+            &state.service,
+            reference.generation,
+            state.generation,
+            hour,
+        ) {
             return Err("catalog_manifest_invalid".into());
+        }
+        if let Some(bytes) = to_cache {
+            store_cached_object(store, &reference.key, &bytes);
         }
         if !summary {
             state.retired.extend(manifest.replaces.iter().cloned());
@@ -1631,17 +1728,39 @@ fn forked_page_with_mode<R: Runtime>(
         let mut non_empty_days = Vec::new();
         let mut day_bytes = Vec::new();
         for (n, (day, key)) in base.days.iter().enumerate() {
-            if !admitted(store)
-                || !(already_sent(store, &prefetched, key)
-                    || store.runtime.admin_remaining_calls() > 3)
-            {
+            if !admitted(store) {
                 return Err("backend_budget_exhausted".into());
             }
-            let bytes = fetch(store, &mut prefetched, key, MANIFEST_LIMIT, 3, || {
-                keys[n + 1..].to_vec()
-            })?;
-            let index: Day = decode_object(store, key, &bytes)?;
+            let (bytes, index, from_cache) = match prefetched.remove(key) {
+                Some(result) => {
+                    let bytes = result?.ok_or_else(|| "catalog_object_not_visible".to_owned())?;
+                    let index: Day = decode_object(store, key, &bytes)?;
+                    (bytes, index, false)
+                }
+                None => match load_cached_object(store, key).and_then(|bytes| {
+                    let index: Day = serde_json::from_slice(&bytes).ok()?;
+                    validate_day(&index, &store.service.service_id).ok()?;
+                    Some((bytes, index))
+                }) {
+                    Some((bytes, index)) => (bytes, index, true),
+                    None => {
+                        if !(already_sent(store, &prefetched, key)
+                            || store.runtime.admin_remaining_calls() > 3)
+                        {
+                            return Err("backend_budget_exhausted".into());
+                        }
+                        let bytes = fetch(store, &mut prefetched, key, MANIFEST_LIMIT, 3, || {
+                            keys[n + 1..].to_vec()
+                        })?;
+                        let index: Day = decode_object(store, key, &bytes)?;
+                        (bytes, index, false)
+                    }
+                },
+            };
             validate_day(&index, &store.service.service_id)?;
+            if !from_cache {
+                store_cached_object(store, key, &bytes);
+            }
             let mut state = base.clone();
             state.days = Vec::new();
             state.day = 0;
@@ -6138,8 +6257,8 @@ mod tests {
         };
 
         // 1) Five fast-skippable 24h bundled days pack into 1 shard walked inline (Start::Page),
-        //    reusing prefetched day_bundle coverages (10 GETs cold: 5 day indexes + 5 day_bundles,
-        //    5 GETs warm from Core Cache: 5 day indexes only).
+        //    reusing prefetched day indexes and day_bundle coverages (10 GETs cold: 5 day indexes
+        //    + 5 day_bundles, 0 GETs warm from Core Cache).
         let (rt, end, expected) = build_fixture(&[DayMode::FastSkip; 5], 13);
         let store = Store {
             runtime: &rt,
@@ -6162,11 +6281,12 @@ mod tests {
             .collect();
         assert_eq!(got, expected);
         assert_eq!(rt.gets.borrow().len(), 10);
-        assert_eq!(rt.cache_puts.get(), 5);
+        assert_eq!(rt.cache_puts.get(), 10);
         assert_eq!(
             page.stats,
             WalkStats {
                 fast_skipped: 120,
+                day_bundle_gets: 0,
                 bundle_gets: 0,
                 block_gets: 0,
                 stop: StopReason::Done,
@@ -6183,8 +6303,34 @@ mod tests {
             panic!("expected warm 5 fast-skippable bundled days to return Start::Page");
         };
         assert!(warm_page.next.is_none());
-        assert_eq!(rt.gets.borrow().len(), 5);
-        assert_eq!(rt.cache_puts.get(), 5);
+        assert_eq!(rt.gets.borrow().len(), 0);
+        assert_eq!(rt.cache_puts.get(), 10);
+
+        // Corrupting the last cached day index falls back cleanly to FOS during fork setup.
+        let last_day_ck = rt
+            .cache
+            .borrow()
+            .keys()
+            .rfind(|k| k.starts_with("fla-cat-obj:"))
+            .cloned()
+            .expect("cached day key");
+        let last_day_bytes = rt
+            .cache
+            .borrow_mut()
+            .insert(last_day_ck.clone(), b"{not json".to_vec())
+            .unwrap();
+        rt.remaining.set(32);
+        rt.gets.borrow_mut().clear();
+        let Start::Page(repaired_page) =
+            forked_page(&store, day0, end, true, false, (day0, end)).unwrap()
+        else {
+            panic!("expected repaired 5 fast-skippable bundled days to return Start::Page");
+        };
+        assert!(repaired_page.next.is_none());
+        let last_day_digest = last_day_ck.rsplit(':').next().unwrap();
+        let last_day_fos_key = format!("processed/_catalog/{last_day_digest}.json");
+        assert!(rt.gets.borrow().contains(&last_day_fos_key));
+        assert_eq!(rt.cache.borrow()[&last_day_ck], last_day_bytes);
 
         // 2) Five fast-skippable bundled days + 1 unbundled 12h day emit 2 forks (not 6).
         //    Walking the bundled shard hits Core Cache (5 GETs) and also fits cold (10 GETs).
@@ -6236,8 +6382,9 @@ mod tests {
         )
         .unwrap();
         assert!(p0_warm.next.is_none());
-        // 1 forks JSON GET + 4 day index GETs; all 5 day_bundles served from Core Cache.
-        assert_eq!(rt_mix.gets.borrow().len(), 5);
+        // 1 forks JSON GET only; all 4 day indexes and 5 day_bundles served from Core Cache.
+        assert_eq!(rt_mix.gets.borrow().len(), 1);
+        assert_eq!(p0_warm.stats.day_bundle_gets, 0);
 
         rt_mix.cache.borrow_mut().clear();
         rt_mix.remaining.set(32);
@@ -6256,6 +6403,7 @@ mod tests {
         assert!(p0_cold.next.is_none());
         // 1 forks JSON GET + 4 day index GETs + 5 day_bundle GETs; 0 hour_bundle GETs.
         assert_eq!(rt_mix.gets.borrow().len(), 10);
+        assert_eq!(p0_cold.stats.day_bundle_gets, 5);
         let mut mix_seen: BTreeSet<String> = p0_cold
             .files
             .into_iter()
@@ -6332,12 +6480,13 @@ mod tests {
         assert_eq!(stale_got, expected_stale);
         // 3 day indexes + 3 day_bundles + 3 stale hour_bundles + 3 stale head blocks.
         assert_eq!(rt_stale.gets.borrow().len(), 12);
-        // 3 day_bundles + 3 stale hour_bundles cached.
-        assert_eq!(rt_stale.cache_puts.get(), 6);
+        // 3 day indexes + 3 day_bundles + 3 stale hour_bundles cached.
+        assert_eq!(rt_stale.cache_puts.get(), 9);
         assert_eq!(
             stale_page.stats,
             WalkStats {
                 fast_skipped: 69,
+                day_bundle_gets: 0,
                 bundle_gets: 3,
                 block_gets: 3,
                 stop: StopReason::Done,
@@ -6365,13 +6514,14 @@ mod tests {
             .map(|f| f["key"].as_str().unwrap().to_owned())
             .collect();
         assert_eq!(stale_warm_got, expected_stale);
-        // Warm walk: 3 day indexes + 3 stale head blocks; 0 day_bundle/hour_bundle GETs.
-        assert_eq!(rt_stale.gets.borrow().len(), 6);
-        assert_eq!(rt_stale.cache_puts.get(), 6);
+        // Warm walk: 3 non-content-addressed stale head blocks only; 0 day/bundle GETs.
+        assert_eq!(rt_stale.gets.borrow().len(), 3);
+        assert_eq!(rt_stale.cache_puts.get(), 9);
         assert_eq!(
             stale_warm.stats,
             WalkStats {
                 fast_skipped: 69,
+                day_bundle_gets: 0,
                 bundle_gets: 0,
                 block_gets: 3,
                 stop: StopReason::Done,
@@ -6463,7 +6613,7 @@ mod tests {
         assert_eq!(stopped.stats.stop, StopReason::Budget);
         assert_eq!(
             stopped.stats.format_server_timing(),
-            "cat_fs;desc=0, cat_hb;desc=0, cat_blk;desc=0, cat_stop;desc=budget, cat_fk;desc=0, cat_n;desc=0"
+            "cat_fs;desc=0, cat_db;desc=0, cat_hb;desc=0, cat_blk;desc=0, cat_stop;desc=budget, cat_fk;desc=0, cat_n;desc=0"
         );
     }
 
@@ -6977,5 +7127,362 @@ mod tests {
         .unwrap();
         assert_eq!(open_page.files[0]["key"].as_str(), Some(open_key.as_str()));
         assert_eq!(non_digest_rt.cache_puts.get(), 0);
+    }
+
+    #[test]
+    fn day_and_block_objects_cached_by_content_digest_with_corrupt_fallback() {
+        use crate::shell::{CoreCacheEntry, CoreCacheError};
+        use std::cell::Cell;
+
+        struct ObjCacheRt {
+            inner: MockRt,
+            remaining: Cell<u32>,
+            gets: RefCell<Vec<String>>,
+            cache: RefCell<BTreeMap<String, Vec<u8>>>,
+            surrogates: RefCell<Vec<Vec<String>>>,
+            cache_puts: Cell<u32>,
+        }
+        impl SetupStores for ObjCacheRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for ObjCacheRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, r: bool) -> Result<Value, String> {
+                self.inner.checks(r)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_get_fresh(&self, key: &str, token: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get_fresh(key, token)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.inner.admin_cas(k, g, v)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                let rem = self.remaining.get();
+                if rem == 0 {
+                    return Err("backend_budget_exhausted".into());
+                }
+                self.remaining.set(rem - 1);
+                if request.method == "GET" {
+                    self.gets
+                        .borrow_mut()
+                        .push(request.key.trim_start_matches('/').to_owned());
+                }
+                self.inner.admin_fos(request)
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                let rem = self.remaining.get();
+                if rem == 0 {
+                    return Err("backend_budget_exhausted".into());
+                }
+                self.remaining.set(rem - 1);
+                if request.method == "GET" {
+                    self.gets
+                        .borrow_mut()
+                        .push(request.key.trim_start_matches('/').to_owned());
+                }
+                self.inner.admin_fos_etag(request)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn core_cache_put(
+                &self,
+                key: &str,
+                surrogate_keys: &[&str],
+                _ttl: std::time::Duration,
+                body: Vec<u8>,
+                _meta: Vec<u8>,
+            ) -> Result<(), CoreCacheError> {
+                self.cache_puts.set(self.cache_puts.get() + 1);
+                self.surrogates
+                    .borrow_mut()
+                    .push(surrogate_keys.iter().map(|s| (*s).to_owned()).collect());
+                self.cache.borrow_mut().insert(key.to_owned(), body);
+                Ok(())
+            }
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                Ok(self
+                    .cache
+                    .borrow()
+                    .get(key)
+                    .map(|b| (b.clone(), Vec::new())))
+            }
+        }
+
+        let svc = test_service();
+        let day = day_start(BASE);
+        let h0 = day;
+        let h1 = day + 3600;
+        let f0 = format!(
+            "processed/request/{}window={}-{}-r1s0-n10.parquet",
+            crate::ingest::hour_dir(h0),
+            h0,
+            h0 + 60
+        );
+        let f1 = format!(
+            "processed/request/{}window={}-{}-r1s0-n10.parquet",
+            crate::ingest::hour_dir(h1),
+            h1,
+            h1 + 60
+        );
+        let make_block = |hour: i64, file_key: &str, service_id: &str| {
+            let bytes = serde_json::to_vec(&Block {
+                version: VERSION,
+                service_id: service_id.to_owned(),
+                generation: 1,
+                hour,
+                previous: None,
+                files: vec![Output {
+                    key: file_key.to_owned(),
+                    rows: 10,
+                    bytes: 128,
+                    ..Default::default()
+                }],
+                summaries: Vec::new(),
+                replaces: Vec::new(),
+                committed_at: BTreeMap::new(),
+            })
+            .unwrap();
+            let digest = compute_common::crypto::sha256_hex(&bytes);
+            let key = format!("processed/_catalog/{digest}.json");
+            (key, digest, bytes)
+        };
+        let (h0_key, h0_digest, h0_bytes) = make_block(h0, &f0, &svc.service_id);
+        let (h1_key, h1_digest, h1_bytes) = make_block(h1, &f1, &svc.service_id);
+        let day_bytes = serde_json::to_vec(&Day {
+            version: VERSION,
+            service_id: Some(svc.service_id.clone()),
+            hours: BTreeMap::from([
+                (
+                    h0,
+                    Reference {
+                        key: h0_key.clone(),
+                        generation: 1,
+                    },
+                ),
+                (
+                    h1,
+                    Reference {
+                        key: h1_key.clone(),
+                        generation: 1,
+                    },
+                ),
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+        let day_digest = compute_common::crypto::sha256_hex(&day_bytes);
+        let day_key = format!("processed/_catalog/{day_digest}.json");
+        let head = Head {
+            version: VERSION,
+            generation: 1,
+            days: BTreeMap::from([(day, day_key.clone())]),
+            recent: vec![super::super::Event {
+                cursor: "1".into(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
+            ..Default::default()
+        };
+        let rt = ObjCacheRt {
+            inner: MockRt {
+                now: (h1 + 3600) as u64,
+                kv: RefCell::new(BTreeMap::from([(
+                    WATERMARK_KEY.into(),
+                    json!({ "catalog": head }),
+                )])),
+                objects: RefCell::new(BTreeMap::from([
+                    (day_key.clone(), day_bytes.clone()),
+                    (h0_key.clone(), h0_bytes.clone()),
+                    (h1_key.clone(), h1_bytes.clone()),
+                ])),
+            },
+            remaining: Cell::new(32),
+            gets: RefCell::new(Vec::new()),
+            cache: RefCell::new(BTreeMap::new()),
+            surrogates: RefCell::new(Vec::new()),
+            cache_puts: Cell::new(0),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let expected = BTreeSet::from([f0, f1]);
+        let day_ck = format!(
+            "fla-cat-obj:{}:{}:{day_digest}",
+            svc.service_id, svc.fos_bucket
+        );
+        let h0_ck = format!(
+            "fla-cat-obj:{}:{}:{h0_digest}",
+            svc.service_id, svc.fos_bucket
+        );
+        let h1_ck = format!(
+            "fla-cat-obj:{}:{}:{h1_digest}",
+            svc.service_id, svc.fos_bucket
+        );
+        let expected_surrogate = vec![format!("fla-cat-obj-{}", svc.service_id)];
+
+        // Cold walk: caches Day + both Blocks.
+        let cold = pinned_page_precise(
+            &store,
+            h0,
+            h1 + 3600,
+            false,
+            false,
+            None,
+            None,
+            (h0, h1 + 3600),
+        )
+        .unwrap();
+        let got: BTreeSet<String> = cold
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(rt.gets.borrow().len(), 3);
+        assert_eq!(rt.cache_puts.get(), 3);
+        assert_eq!(cold.stats.block_gets, 2);
+        assert_eq!(cold.stats.day_bundle_gets, 0);
+        assert!(rt.cache.borrow().contains_key(&day_ck));
+        assert!(rt.cache.borrow().contains_key(&h0_ck));
+        assert!(rt.cache.borrow().contains_key(&h1_ck));
+        assert!(rt
+            .surrogates
+            .borrow()
+            .iter()
+            .all(|s| s == &expected_surrogate));
+
+        // Warm walk with budget at reserve: 0 FOS GETs and block_gets stays 0.
+        rt.gets.borrow_mut().clear();
+        rt.remaining.set(3);
+        let warm = pinned_page_precise(
+            &store,
+            h0,
+            h1 + 3600,
+            false,
+            false,
+            None,
+            None,
+            (h0, h1 + 3600),
+        )
+        .unwrap();
+        assert_eq!(
+            warm.files
+                .iter()
+                .map(|f| f["key"].as_str().unwrap().to_owned())
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
+        assert_eq!(rt.gets.borrow().len(), 0);
+        assert_eq!(rt.cache_puts.get(), 3);
+        assert_eq!(warm.stats.block_gets, 0);
+        assert_eq!(warm.stats.day_bundle_gets, 0);
+
+        // Corrupted JSON and invalid schema in cached Day/Block entries fall back cleanly to FOS.
+        let wrong_version_day = serde_json::to_vec(&Day {
+            version: VERSION + 1,
+            service_id: Some(svc.service_id.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let wrong_hour_block = serde_json::to_vec(&Block {
+            version: VERSION,
+            service_id: svc.service_id.clone(),
+            generation: 1,
+            hour: h1,
+            previous: None,
+            files: Vec::new(),
+            summaries: Vec::new(),
+            replaces: Vec::new(),
+            committed_at: BTreeMap::new(),
+        })
+        .unwrap();
+        for (ck, bad_bytes, expected_key, expected_block_gets, expected_bytes) in [
+            (&day_ck, b"{not json".to_vec(), &day_key, 0, &day_bytes),
+            (&day_ck, wrong_version_day, &day_key, 0, &day_bytes),
+            (&h0_ck, b"{not json".to_vec(), &h0_key, 1, &h0_bytes),
+            (&h0_ck, wrong_hour_block, &h0_key, 1, &h0_bytes),
+            (&h1_ck, b"{not json".to_vec(), &h1_key, 1, &h1_bytes),
+        ] {
+            rt.cache.borrow_mut().insert(ck.clone(), bad_bytes);
+            rt.gets.borrow_mut().clear();
+            rt.remaining.set(32);
+            let recovered = pinned_page_precise(
+                &store,
+                h0,
+                h1 + 3600,
+                false,
+                false,
+                None,
+                None,
+                (h0, h1 + 3600),
+            )
+            .unwrap();
+            assert_eq!(
+                recovered
+                    .files
+                    .iter()
+                    .map(|f| f["key"].as_str().unwrap().to_owned())
+                    .collect::<BTreeSet<_>>(),
+                expected
+            );
+            assert!(rt.gets.borrow().contains(expected_key));
+            assert_eq!(recovered.stats.block_gets, expected_block_gets);
+            let repaired = rt.cache.borrow().get(ck).cloned().unwrap();
+            assert_eq!(&repaired, expected_bytes);
+        }
+
+        // Prefixed catalog keys are never accepted as content-addressed object keys.
+        for rejected in [
+            format!("processed/_catalog/manifest-s-svc-{day_digest}.json"),
+            format!("processed/_catalog/cursor-{day_digest}.json"),
+            format!("processed/_catalog/forks-{day_digest}.json"),
+            format!("processed/_catalog/delta-{day_digest}.json"),
+        ] {
+            assert_eq!(catalog_coverage_digest(&rejected), None);
+        }
     }
 }

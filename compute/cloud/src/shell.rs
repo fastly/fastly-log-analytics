@@ -4794,7 +4794,7 @@ mod tests {
         assert!(timing.starts_with("app;dur="), "{timing}");
         assert!(
             timing.contains(
-                "cat_fs;desc=0, cat_hb;desc=0, cat_blk;desc=0, cat_stop;desc=done, cat_fk;desc=0, cat_n;desc=0"
+                "cat_fs;desc=0, cat_db;desc=0, cat_hb;desc=0, cat_blk;desc=0, cat_stop;desc=done, cat_fk;desc=0, cat_n;desc=0"
             ),
             "{timing}"
         );

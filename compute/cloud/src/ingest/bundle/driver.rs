@@ -69,6 +69,62 @@ const HEAL_RETRY_COOLDOWN_S: i64 = 300;
 const CLEANUP_CALL_HEADROOM: u32 = 10;
 const CLEANUP_MAX_DEFER_S: u64 = 3600;
 const CLEANUP_RETIRED_HIGH_WATER: usize = 128;
+const MAX_DAY_BACKFILL_CHECKS_PER_PASS: usize = 2;
+
+fn canonical_matches_logical(bundles: &str, canonical: &str, logical: &str) -> bool {
+    let Some(relative) = logical.strip_prefix(bundles) else {
+        return false;
+    };
+    let Some(rest) = canonical
+        .strip_prefix(bundles)
+        .and_then(|s| s.strip_prefix("sha256="))
+    else {
+        return false;
+    };
+    let Some((hash, tail)) = rest.split_once('/') else {
+        return false;
+    };
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && tail == relative
+}
+
+fn is_active_day_file(
+    bundles: &str,
+    state: &State,
+    catalog: Option<&crate::ingest::catalog::Head>,
+    publication: &crate::ingest::catalog::bundles::Coverage,
+    check_any_listed_file: bool,
+) -> bool {
+    if publication.end - publication.start != DAY_S {
+        return false;
+    }
+    if state.days.get(&publication.start).is_some_and(|saved| {
+        saved == &publication.file.key
+            || canonical_matches_logical(bundles, &publication.file.key, saved)
+    }) {
+        return true;
+    }
+    if catalog
+        .and_then(|head| head.day_bundles.get(&publication.start))
+        .and_then(|reference| state.files.get(&reference.key))
+        .is_some_and(|file| file == &publication.file.key)
+    {
+        return true;
+    }
+    check_any_listed_file
+        && state
+            .files
+            .values()
+            .any(|file| file == &publication.file.key)
+}
+
+enum DayCountsLookup {
+    Ready {
+        sources: Vec<String>,
+        counts: BTreeMap<i64, u64>,
+    },
+    Pending,
+    Missing,
+}
 
 fn cleanup_urgent(record: Option<&crate::admin::Record>, now: u64) -> bool {
     let Some(record) = record else {
@@ -255,6 +311,10 @@ pub(super) struct State {
     /// skipped until the hour closes (when tree-fold runs) or a different partial replaces it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) open_capped: BTreeMap<i64, String>,
+    /// Coverage keys for `catalog.day_bundles` already verified to carry current
+    /// `hour_window_counts`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) day_counts_checked: BTreeMap<i64, String>,
 }
 
 /// Summary of the bundler's cursor lag and loop-breaker state derived from one KV GET.
@@ -350,6 +410,8 @@ pub(super) struct Ctx<'s, 'a, R: Runtime> {
     pub(super) referenced: Option<BTreeSet<String>>,
     /// The vCPU [`Ctx::stop`] last read.
     pub(super) vcpu_seen: u64,
+    /// Real runtime vCPU already spent before this dataset's `Ctx` started.
+    pub(super) entry_vcpu_ms: u64,
 }
 
 /// What was read of a partial, `Err` when it cannot be read, `None` when out of calls.
@@ -661,6 +723,18 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             0
         };
         self.store.runtime.vcpu_ms() + kept
+    }
+
+    /// True only when a pass started with a worker's full vCPU budget and spent enough of it
+    /// itself to prove a resumed linear partial cannot make progress.
+    fn may_cap_or_drop_partial(&self, unit: Unit) -> bool {
+        let min_spent = if unit == Unit::Day {
+            DAY_WRITE_VCPU_STOP_MS
+        } else {
+            FINAL_WRITE_VCPU_STOP_MS
+        };
+        self.reserve < STAGE_CALL_RESERVE
+            && self.vcpu().saturating_sub(self.entry_vcpu_ms) >= min_spent
     }
 
     fn stop(&mut self) -> bool {
@@ -1749,6 +1823,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 // so the next fresh pass starts build_tree instead of livelocking.
                 if A::supports_tree_fold()
                     && !prior_work
+                    && self.may_cap_or_drop_partial(job.unit)
                     && resumed > 0
                     && done == resumed
                     && self.report.stopped == Some("vcpu")
@@ -1880,6 +1955,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
             if A::supports_tree_fold()
                 && !prior_work
+                && self.may_cap_or_drop_partial(job.unit)
                 && !wrote_partial
                 && resumed > 0
                 && done == resumed
@@ -2639,6 +2715,44 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         }
         let key = day_bundle_key(&self.bundles, day, &sources);
         if had.as_deref() == Some(key.as_str()) {
+            if self.catalog.version == crate::ingest::catalog::VERSION
+                && !hour_window_counts.is_empty()
+            {
+                if let Some(reference) = self.catalog.day_bundles.get(&day).cloned() {
+                    if state.day_counts_checked.get(&day).map(String::as_str)
+                        != Some(reference.key.as_str())
+                    {
+                        if self.vcpu() >= DAY_VCPU_STOP_MS
+                            || !self.room(3)
+                            || !crate::ingest::catalog::bundles::admitted(self.store)
+                        {
+                            return Ok(Step::Pending);
+                        }
+                        let existing = self.load_coverage_cached(&reference)?;
+                        let same_file = existing.file.key == key
+                            || canonical_matches_logical(&self.bundles, &existing.file.key, &key);
+                        if same_file && existing.start == day && existing.end == day + DAY_S {
+                            if existing.hour_window_counts != hour_window_counts {
+                                self.publication =
+                                    Some(crate::ingest::catalog::bundles::Coverage {
+                                        file: existing.file,
+                                        start: day,
+                                        end: day + DAY_S,
+                                        windows: BTreeSet::new(),
+                                        hours: committed_hours,
+                                        hour_window_counts,
+                                        built_generation: self.catalog.generation,
+                                    });
+                                if let Some(map) = day_partials.as_deref_mut() {
+                                    map.remove(&day);
+                                }
+                                return Ok(Step::Pending);
+                            }
+                            state.day_counts_checked.insert(day, reference.key);
+                        }
+                    }
+                }
+            }
             if let Some(map) = day_partials.as_deref_mut() {
                 map.remove(&day);
             }
@@ -2765,6 +2879,143 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
         }
         Ok(step)
+    }
+
+    fn load_coverage_cached(
+        &self,
+        reference: &crate::ingest::catalog::Reference,
+    ) -> Result<crate::ingest::catalog::bundles::Coverage, String> {
+        if let Some(bytes) =
+            crate::ingest::catalog::discovery::load_cached_coverage(self.store, &reference.key)
+        {
+            if let Ok(coverage) = crate::ingest::catalog::bundles::parse(&bytes) {
+                return Ok(coverage);
+            }
+        }
+        crate::ingest::catalog::bundles::load_reserving(self.store, reference, self.reserve)
+    }
+
+    fn day_counts_from_hours(
+        &self,
+        state: &mut State,
+        hours: &BTreeMap<i64, crate::ingest::catalog::Reference>,
+    ) -> Result<DayCountsLookup, String> {
+        let mut sources = Vec::with_capacity(hours.len());
+        let mut counts = BTreeMap::new();
+        for (hour, hour_ref) in hours {
+            let file_key = if let Some((_, cached)) = state
+                .catalog_hours
+                .get(hour)
+                .filter(|(saved, k)| saved == hour_ref && !k.is_empty())
+            {
+                cached.clone()
+            } else if let Some(cached) = state.files.get(&hour_ref.key).filter(|k| !k.is_empty()) {
+                cached.clone()
+            } else {
+                if self.vcpu() >= DAY_VCPU_STOP_MS
+                    || !self.room(3)
+                    || !crate::ingest::catalog::bundles::admitted(self.store)
+                {
+                    return Ok(DayCountsLookup::Pending);
+                }
+                match self.load_coverage_cached(hour_ref) {
+                    Ok(coverage) => {
+                        state
+                            .files
+                            .insert(hour_ref.key.clone(), coverage.file.key.clone());
+                        coverage.file.key
+                    }
+                    Err(error) if error == "catalog_object_not_visible" => {
+                        return Ok(DayCountsLookup::Missing);
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            if let Some(parsed) =
+                parse_name(&file_key).filter(|n| n.kind == NameKind::Hour && n.count > 0)
+            {
+                counts.insert(*hour, parsed.count as u64);
+            }
+            sources.push(file_key);
+        }
+        Ok(DayCountsLookup::Ready { sources, counts })
+    }
+
+    fn has_unchecked_day_bundle(&self, state: &State, day_cutoff: i64) -> bool {
+        self.catalog.day_bundles.iter().any(|(day, reference)| {
+            *day >= day_cutoff
+                && state.day_counts_checked.get(day).map(String::as_str)
+                    != Some(reference.key.as_str())
+        })
+    }
+
+    fn backfill_day_counts(&mut self, state: &mut State, day_cutoff: i64) -> Result<Step, String> {
+        let candidates: Vec<(i64, crate::ingest::catalog::Reference)> = self
+            .catalog
+            .day_bundles
+            .iter()
+            .rev()
+            .filter(|(day, reference)| {
+                **day >= day_cutoff
+                    && state.day_counts_checked.get(*day).map(String::as_str)
+                        != Some(reference.key.as_str())
+            })
+            .take(MAX_DAY_BACKFILL_CHECKS_PER_PASS)
+            .map(|(day, reference)| (*day, reference.clone()))
+            .collect();
+        for (day, reference) in candidates {
+            if self.vcpu() >= DAY_VCPU_STOP_MS
+                || !self.room(3)
+                || !crate::ingest::catalog::bundles::admitted(self.store)
+            {
+                return Ok(Step::Pending);
+            }
+            let existing = match self.load_coverage_cached(&reference) {
+                Ok(coverage) => coverage,
+                Err(error) if error == "catalog_object_not_visible" => {
+                    state.day_counts_checked.insert(day, reference.key);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if existing.start != day
+                || existing.end != day + DAY_S
+                || existing.hours.is_empty()
+                || existing.hours.keys().any(|hour| *hour < day_cutoff)
+            {
+                state.day_counts_checked.insert(day, reference.key);
+                continue;
+            }
+            let (sources, hour_window_counts) =
+                match self.day_counts_from_hours(state, &existing.hours)? {
+                    DayCountsLookup::Ready { sources, counts } => (sources, counts),
+                    DayCountsLookup::Pending => return Ok(Step::Pending),
+                    DayCountsLookup::Missing => {
+                        state.day_counts_checked.insert(day, reference.key);
+                        continue;
+                    }
+                };
+            let key = day_bundle_key(&self.bundles, day, &sources);
+            let same_file = existing.file.key == key
+                || canonical_matches_logical(&self.bundles, &existing.file.key, &key);
+            if same_file
+                && !hour_window_counts.is_empty()
+                && existing.hour_window_counts != hour_window_counts
+            {
+                self.publication = Some(crate::ingest::catalog::bundles::Coverage {
+                    file: existing.file,
+                    start: day,
+                    end: day + DAY_S,
+                    windows: BTreeSet::new(),
+                    hours: existing.hours,
+                    hour_window_counts,
+                    built_generation: self.catalog.generation,
+                });
+                return Ok(Step::Pending);
+            }
+            state.day_counts_checked.insert(day, reference.key);
+        }
+        Ok(Step::Done)
     }
 
     /// Deletes replaced bundles whose grace has passed.
@@ -3929,6 +4180,11 @@ fn record_published_file(
         state
             .files
             .insert(reference.key.clone(), publication.file.key.clone());
+        if !is_open_pub && publication.end - publication.start == DAY_S {
+            state
+                .day_counts_checked
+                .insert(publication.start, reference.key.clone());
+        }
     }
     let total_listed =
         committed.open_bundles.len() + committed.hour_bundles.len() + committed.day_bundles.len();
@@ -3983,6 +4239,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
         publication: None,
         referenced: None,
         vcpu_seen: 0,
+        entry_vcpu_ms: runtime.vcpu_ms(),
     };
     if ctx.stop() || !ctx.room(2) {
         ctx.report.more_pending = true;
@@ -4087,9 +4344,17 @@ pub(super) fn run<R: Runtime, A: Fold>(
                     "publication_file": publication.file.key,
                 }));
                 // Never listed, so it goes once the catalog is proven not to list it either.
-                state
-                    .retire
-                    .insert(publication.file.key.clone(), now + RETIRE_GRACE_S);
+                if !is_active_day_file(
+                    &ctx.bundles,
+                    &state,
+                    published_catalog.as_ref(),
+                    publication,
+                    false,
+                ) {
+                    state
+                        .retire
+                        .insert(publication.file.key.clone(), now + RETIRE_GRACE_S);
+                }
                 state.publication = None;
                 clear_closed_inventory(&mut state, &mut open_partials, &mut day_partials);
             }
@@ -4102,9 +4367,11 @@ pub(super) fn run<R: Runtime, A: Fold>(
             }
             Err(error) if error == "catalog_bundle_not_active" => {
                 ctx.report.errors.push(error);
-                state
-                    .retire
-                    .insert(publication.file.key.clone(), now + RETIRE_GRACE_S);
+                if !is_active_day_file(&ctx.bundles, &state, None, publication, true) {
+                    state
+                        .retire
+                        .insert(publication.file.key.clone(), now + RETIRE_GRACE_S);
+                }
                 state.publication = None;
                 clear_closed_inventory(&mut state, &mut open_partials, &mut day_partials);
             }
@@ -4230,6 +4497,10 @@ pub(super) fn run<R: Runtime, A: Fold>(
     let settled = listed_to.map(|to| to - crate::ingest::settle_s(stream_log_period) as i64);
     let today = now.div_euclid(DAY_S) * DAY_S;
     let retention = stream_retention;
+    let day_cutoff = match i64::from(store.service.log_retention_days) {
+        0 => i64::MIN,
+        days => (now - days * DAY_S).div_euclid(HOUR_S) * HOUR_S,
+    };
     let lookback = if retention == 0 {
         LOOKBACK_DAYS
     } else {
@@ -4279,6 +4550,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
         ChangedDayHour,
         RevisitHour(i64),
         DirtyDay(i64),
+        BackfillDay,
     }
     let mut held = false;
     let mut pub_origin: Option<PubOrigin> = None;
@@ -4586,6 +4858,26 @@ pub(super) fn run<R: Runtime, A: Fold>(
                 }
             }
         }
+        if spec.catalog && ctx.catalog.version == crate::ingest::catalog::VERSION {
+            match ctx.backfill_day_counts(state, day_cutoff) {
+                Ok(Step::Done) => {
+                    if ctx.has_unchecked_day_bundle(state, day_cutoff) {
+                        ctx.report.more_pending = true;
+                    }
+                }
+                Ok(Step::Pending) => {
+                    if ctx.publication.is_some() {
+                        pub_origin = Some(PubOrigin::BackfillDay);
+                    }
+                    ctx.report.more_pending = true;
+                    return Ok(());
+                }
+                Err(error) => {
+                    ctx.report.errors.push(error);
+                    ctx.report.more_pending = true;
+                }
+            }
+        }
         Ok(())
     })();
     if let Err(error) = result {
@@ -4691,7 +4983,10 @@ pub(super) fn run<R: Runtime, A: Fold>(
                             open_left = open_h + HOUR_S <= now
                                 || publication.windows.len() < remaining_foldable;
                         }
-                        Some(PubOrigin::LostHour) | Some(PubOrigin::ChangedDayHour) | None => {}
+                        Some(PubOrigin::LostHour)
+                        | Some(PubOrigin::ChangedDayHour)
+                        | Some(PubOrigin::BackfillDay)
+                        | None => {}
                     }
                     let revisit_floor = (next - REVISIT_S).max(floor);
                     let has_more_closed = closed.is_some_and(|c| next + HOUR_S <= c);
@@ -4710,6 +5005,9 @@ pub(super) fn run<R: Runtime, A: Fold>(
                     let has_more_revisit =
                         state.revisit.is_some() || now - state.revisited_at >= REVISIT_INTERVAL_S;
                     let has_more_dirty = state.dirty.iter().any(|d| *d + DAY_S <= next);
+                    let has_more_backfill = spec.catalog
+                        && ctx.catalog.version == crate::ingest::catalog::VERSION
+                        && ctx.has_unchecked_day_bundle(&state, day_cutoff);
                     if !held
                         && ctx.report.stopped.is_none()
                         && ctx.report.errors.is_empty()
@@ -4719,6 +5017,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
                         && !has_more_changed
                         && !has_more_revisit
                         && !has_more_dirty
+                        && !has_more_backfill
                     {
                         ctx.report.more_pending = false;
                     }
@@ -4740,9 +5039,17 @@ pub(super) fn run<R: Runtime, A: Fold>(
                         "start": publication.start,
                         "publication_file": publication.file.key,
                     }));
-                    state
-                        .retire
-                        .insert(publication.file.key.clone(), now + RETIRE_GRACE_S);
+                    if !is_active_day_file(
+                        &ctx.bundles,
+                        &state,
+                        Some(&ctx.catalog),
+                        &publication,
+                        false,
+                    ) {
+                        state
+                            .retire
+                            .insert(publication.file.key.clone(), now + RETIRE_GRACE_S);
+                    }
                     state.publication = None;
                     clear_closed_inventory(&mut state, &mut open_partials, &mut day_partials);
                 }
@@ -4755,9 +5062,17 @@ pub(super) fn run<R: Runtime, A: Fold>(
                 }
                 Err(error) if error == "catalog_bundle_not_active" => {
                     ctx.report.errors.push(error);
-                    state
-                        .retire
-                        .insert(publication.file.key.clone(), now + RETIRE_GRACE_S);
+                    if !is_active_day_file(
+                        &ctx.bundles,
+                        &state,
+                        Some(&ctx.catalog),
+                        &publication,
+                        false,
+                    ) {
+                        state
+                            .retire
+                            .insert(publication.file.key.clone(), now + RETIRE_GRACE_S);
+                    }
                     state.publication = None;
                     clear_closed_inventory(&mut state, &mut open_partials, &mut day_partials);
                 }
@@ -4831,6 +5146,11 @@ pub(super) fn run<R: Runtime, A: Fold>(
     state
         .catalog_hours
         .retain(|h, _| *h >= keep_from || dirty.contains(&(h.div_euclid(DAY_S) * DAY_S)));
+    if spec.catalog && ctx.catalog.version == crate::ingest::catalog::VERSION {
+        state
+            .day_counts_checked
+            .retain(|d, _| ctx.catalog.day_bundles.contains_key(d));
+    }
     let report = &ctx.report;
     let mut changed = state_sha256(&state)? != orig_digest;
     if lead
@@ -5215,6 +5535,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         }
     }
 
@@ -7396,6 +7717,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
 
         let step = ctx.day::<DayTreeFold>(&mut state, DAY, None).unwrap();
@@ -7660,6 +7982,7 @@ mod tests {
                 publication: None,
                 referenced: None,
                 vcpu_seen: 0,
+                entry_vcpu_ms: 0,
             }
         }
 
@@ -7864,6 +8187,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
 
         let step = ctx.day::<DayLinearFold>(&mut state, DAY, None).unwrap();
@@ -8079,6 +8403,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
 
         // Write generation 1 multi-part partial (head + tagged continuation part).
@@ -8302,6 +8627,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
         let mut failed = BTreeMap::new();
         let step = ctx
@@ -8726,6 +9052,7 @@ mod tests {
                 publication: None,
                 referenced: None,
                 vcpu_seen: 0,
+                entry_vcpu_ms: 0,
             };
             let has_due_cataloged_retire = state.retire.iter().any(|(key, at)| {
                 *at <= ctx.now
@@ -9276,6 +9603,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
         let res = ctx.list_all_many(&[("p1/", None), ("p2/", None), ("p3/", None)]);
         assert_eq!(
@@ -9849,7 +10177,8 @@ mod tests {
     #[test]
     fn open_bundle_snapshot_due_caps_small_datasets_and_preserves_request_budget() {
         let svc = test_service();
-        // Request hours stay at 3 * MAX_SOURCES (48) to preserve live-ingest PUT/latency headroom.
+        // Request hours refresh every MAX_SOURCES (16) windows during steady arrivals instead of
+        // letting up to 47 loose summary= files pile up unread from open_bundle=.
         let req_rt = GateRt::new(64);
         let req_windows: Vec<String> = (0..40).map(win_key).collect();
         for key in &req_windows {
@@ -9868,17 +10197,23 @@ mod tests {
         };
         let mut req_ctx = make_ctx(&req_store, 1, Head::default());
         let mut req_state = State::default();
-        for _ in 0..2 {
+        for expected in [MAX_SOURCES, 2 * MAX_SOURCES] {
             req_rt.remaining.set(64);
             let step = req_ctx
                 .open_hour_with_check::<FakeFold>(&mut req_state, HOUR, HOUR + HOUR_S, None, None)
                 .unwrap();
             assert!(matches!(step, Step::Pending));
-            assert!(req_rt
+            let opens: Vec<String> = req_rt
                 .objects
                 .borrow()
                 .keys()
-                .all(|k| !k.contains("open_bundle=")));
+                .filter(|k| k.contains("open_bundle="))
+                .cloned()
+                .collect();
+            assert!(
+                opens.iter().any(|k| parse_name(k).unwrap().count == expected),
+                "expected request open_bundle refresh at {expected} windows with 40 waiting: {opens:?}"
+            );
         }
 
         // CMCD/RUM hours refresh after the first batch once >= SMALL_OPEN_BUNDLE_MAX_NEW (8) fold.
@@ -10872,6 +11207,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
         let res = ctx_prior.partial_objects(&head_key, true).unwrap();
         assert!(res.is_none());
@@ -10911,6 +11247,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
         let got = ctx_fresh
             .partial_objects(&head_key, false)
@@ -11151,6 +11488,7 @@ mod tests {
                 publication: None,
                 referenced: None,
                 vcpu_seen: 0,
+                entry_vcpu_ms: 0,
             };
             let step = ctx
                 .build_tree::<TreeFold>(
@@ -11587,6 +11925,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
         let mut day_partials = BTreeMap::new();
 
@@ -12095,6 +12434,7 @@ mod tests {
                 publication: None,
                 referenced: None,
                 vcpu_seen: 0,
+                entry_vcpu_ms: 0,
             }
         }
         impl SetupStores for DayRt {
@@ -12574,5 +12914,332 @@ mod tests {
             new_sub.size,
             Some(rt_lin.objects.borrow()[&new_sub.key].len() as u64)
         );
+    }
+
+    #[test]
+    fn pre_r70_day_bundle_backfills_once_without_retiring_or_looping() {
+        let mut svc = test_service();
+        svc.log_period = 60;
+        svc.log_retention_days = 7;
+        let now_s = DAY + DAY_S + 3600;
+        let h0 = DAY;
+        let hour_file = format!(
+            "{BUNDLES}sha256={}/{}hour_bundle=00-c3-n30-h0000000000000001.parquet",
+            "b".repeat(64),
+            day_dir(DAY)
+        );
+        let hour_cov = crate::ingest::catalog::bundles::Coverage {
+            file: Output {
+                key: hour_file.clone(),
+                rows: 30,
+                bytes: 50,
+                md5: "md5h".into(),
+                metadata: None,
+            },
+            start: h0,
+            end: h0 + HOUR_S,
+            windows: BTreeSet::from(["w0".into(), "w1".into(), "w2".into()]),
+            hours: BTreeMap::new(),
+            hour_window_counts: BTreeMap::new(),
+            built_generation: 1,
+        };
+        let hour_cov_body = serde_json::to_vec(&hour_cov).unwrap();
+        let hour_cov_key = format!(
+            "processed/_catalog/{}.json",
+            compute_common::crypto::sha256_hex(&hour_cov_body)
+        );
+        let hour_ref = Reference {
+            key: hour_cov_key.clone(),
+            generation: 1,
+        };
+        let logical_day_key = day_bundle_key(BUNDLES, DAY, std::slice::from_ref(&hour_file));
+        let rel_day = logical_day_key.strip_prefix(BUNDLES).unwrap();
+        let canonical_day_key = format!("{BUNDLES}sha256={}/{rel_day}", "a".repeat(64));
+        let day_output = Output {
+            key: canonical_day_key.clone(),
+            rows: 30,
+            bytes: 100,
+            md5: "md5d".into(),
+            metadata: None,
+        };
+        let legacy_day_cov = crate::ingest::catalog::bundles::Coverage {
+            file: day_output.clone(),
+            start: DAY,
+            end: DAY + DAY_S,
+            windows: BTreeSet::new(),
+            hours: BTreeMap::from([(h0, hour_ref.clone())]),
+            hour_window_counts: BTreeMap::new(),
+            built_generation: 2,
+        };
+        let legacy_day_body = serde_json::to_vec(&legacy_day_cov).unwrap();
+        let legacy_day_cov_key = format!(
+            "processed/_catalog/{}.json",
+            compute_common::crypto::sha256_hex(&legacy_day_body)
+        );
+        let legacy_day_ref = Reference {
+            key: legacy_day_cov_key.clone(),
+            generation: 2,
+        };
+        let head = Head {
+            version: VERSION,
+            generation: 2,
+            recent: vec![crate::ingest::catalog::Event {
+                cursor: String::new(),
+                generation: 2,
+                committed_at: None,
+                manifest: None,
+            }],
+            days: BTreeMap::from([(DAY, "processed/_catalog/day-1.json".into())]),
+            hour_bundles: BTreeMap::from([(h0, hour_ref.clone())]),
+            day_bundles: BTreeMap::from([(DAY, legacy_day_ref.clone())]),
+            ..Default::default()
+        };
+        let raw_key = format!(
+            "{}{}minute=05/r.json.gz",
+            raw_prefix(&svc),
+            hour_dir(DAY + DAY_S)
+        );
+        let rt = RunRt::new(now_s as u64, 64);
+        rt.objects
+            .borrow_mut()
+            .insert(hour_cov_key.clone(), hour_cov_body);
+        rt.objects
+            .borrow_mut()
+            .insert(legacy_day_cov_key.clone(), legacy_day_body);
+        rt.objects
+            .borrow_mut()
+            .insert(canonical_day_key.clone(), b"day-parquet".to_vec());
+        rt.objects
+            .borrow_mut()
+            .insert(hour_file.clone(), b"hour-parquet".to_vec());
+        rt.kv.borrow_mut().insert(
+            WATERMARK_KEY.to_owned(),
+            (
+                1,
+                serde_json::json!({ "key": raw_key, "run_id": "r1", "catalog": head }),
+            ),
+        );
+        let clean_state = State {
+            next_hour: Some(DAY + DAY_S),
+            revisited_at: now_s,
+            healed: now_s,
+            committed: 2,
+            hours: BTreeMap::from([(h0, hour_file.clone())]),
+            days: BTreeMap::from([(DAY, logical_day_key.clone())]),
+            catalog_hours: BTreeMap::from([(h0, (hour_ref.clone(), hour_file.clone()))]),
+            catalog_days: BTreeMap::from([(DAY, "processed/_catalog/day-1.json".into())]),
+            files: BTreeMap::from([
+                (hour_cov_key.clone(), hour_file.clone()),
+                (legacy_day_cov_key.clone(), canonical_day_key.clone()),
+            ]),
+            ..State::default()
+        };
+        rt.kv.borrow_mut().insert(
+            STATE_KEY.to_owned(),
+            (1, serde_json::to_value(&clean_state).unwrap()),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let spec = || Spec {
+            dataset: TABLE,
+            windows: WINDOWS.to_owned(),
+            bundles: BUNDLES.to_owned(),
+            marker: "summary=",
+            state_key: STATE_KEY,
+            catalog: true,
+            caller: "cron:summary_bundle",
+            pass: DatasetPass::default(),
+        };
+
+        // Pass 1: clean pre-R70 day bundle not in state.dirty is discovered and backfilled.
+        let mut wm = None;
+        let report1 = run::<_, FakeFold>(&store, "ck", 2, None, false, &mut wm, spec()).unwrap();
+        assert!(report1.errors.is_empty(), "errors: {:?}", report1.errors);
+        let wm_val = rt.kv.borrow()[WATERMARK_KEY].1.clone();
+        let after1 = crate::ingest::catalog::head(&wm_val).unwrap();
+        let new_day_ref = after1.day_bundles[&DAY].clone();
+        assert_ne!(new_day_ref.key, legacy_day_cov_key);
+        assert!(!after1.bundle_retired.contains_key(&canonical_day_key));
+        let stored_cov = crate::ingest::catalog::bundles::load(&store, &new_day_ref).unwrap();
+        assert_eq!(stored_cov.hour_window_counts, BTreeMap::from([(h0, 3)]));
+        let state_after1: State =
+            serde_json::from_value(rt.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+        assert!(!state_after1.retire.contains_key(&canonical_day_key));
+
+        // Pass 2: open_inventories refreshes its generation once after pass 1's publish (2 KV GETs
+        // + 1 KV CAS, 0 FOS calls); pass 3 is fully idle with 0 FOS calls and 0 CAS writes.
+        rt.remaining.set(64);
+        rt.kv_reads.borrow_mut().clear();
+        rt.cas_keys.borrow_mut().clear();
+        let mut wm = None;
+        let report2 = run::<_, FakeFold>(&store, "ck", 2, None, false, &mut wm, spec()).unwrap();
+        assert!(report2.errors.is_empty(), "errors: {:?}", report2.errors);
+        assert!(!report2.more_pending);
+        assert_eq!(
+            rt.kv_reads.borrow().as_slice(),
+            [STATE_KEY.to_owned(), WATERMARK_KEY.to_owned()].as_slice()
+        );
+        assert_eq!(
+            rt.cas_keys.borrow().as_slice(),
+            [STATE_KEY.to_owned()].as_slice()
+        );
+        assert_eq!(rt.remaining.get(), 61);
+
+        rt.remaining.set(64);
+        rt.kv_reads.borrow_mut().clear();
+        rt.cas_keys.borrow_mut().clear();
+        let mut wm = None;
+        let report3 = run::<_, FakeFold>(&store, "ck", 2, None, false, &mut wm, spec()).unwrap();
+        assert!(report3.errors.is_empty(), "errors: {:?}", report3.errors);
+        assert!(!report3.more_pending);
+        assert_eq!(
+            rt.kv_reads.borrow().as_slice(),
+            [STATE_KEY.to_owned(), WATERMARK_KEY.to_owned()].as_slice()
+        );
+        assert!(rt.cas_keys.borrow().is_empty());
+        assert_eq!(rt.remaining.get(), 62);
+
+        // Dirty day() path also emits a metadata-only backfill when logical key matches canonical.
+        let mut dirty_ctx = Ctx {
+            store: &store,
+            cdn_key: "ck",
+            reserve: 2,
+            windows: WINDOWS.to_owned(),
+            bundles: BUNDLES.to_owned(),
+            marker: "summary=",
+            now: now_s,
+            present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: Head {
+                version: VERSION,
+                generation: 2,
+                hour_bundles: BTreeMap::from([(h0, hour_ref.clone())]),
+                day_bundles: BTreeMap::from([(DAY, legacy_day_ref.clone())]),
+                ..Default::default()
+            },
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+            entry_vcpu_ms: 0,
+        };
+        let mut dirty_state = clean_state.clone();
+        let step = dirty_ctx
+            .day::<FakeFold>(&mut dirty_state, DAY, None)
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        let pub_cov = dirty_ctx.publication.expect("metadata-only backfill");
+        assert_eq!(pub_cov.file.key, canonical_day_key);
+        assert_eq!(pub_cov.hour_window_counts, BTreeMap::from([(h0, 3)]));
+
+        // Superseded publication for an active day bundle (logical key in state.days) never retires it.
+        let rt_sup = RunRt::new(now_s as u64, 64);
+        rt_sup.objects.borrow_mut().insert(
+            legacy_day_cov_key.clone(),
+            serde_json::to_vec(&legacy_day_cov).unwrap(),
+        );
+        let newer_head = Head {
+            version: VERSION,
+            generation: 5,
+            recent: vec![crate::ingest::catalog::Event {
+                cursor: String::new(),
+                generation: 5,
+                committed_at: None,
+                manifest: None,
+            }],
+            days: BTreeMap::from([(DAY, "processed/_catalog/day-1.json".into())]),
+            day_bundles: BTreeMap::from([(
+                DAY,
+                Reference {
+                    key: legacy_day_cov_key.clone(),
+                    generation: 5,
+                },
+            )]),
+            ..Default::default()
+        };
+        rt_sup.kv.borrow_mut().insert(
+            WATERMARK_KEY.to_owned(),
+            (
+                1,
+                serde_json::json!({ "key": raw_key, "run_id": "r1", "catalog": newer_head }),
+            ),
+        );
+        let mut sup_state = clean_state.clone();
+        sup_state.publication = Some(crate::ingest::catalog::bundles::Coverage {
+            built_generation: 2,
+            hour_window_counts: BTreeMap::from([(h0, 3)]),
+            ..legacy_day_cov.clone()
+        });
+        rt_sup.kv.borrow_mut().insert(
+            STATE_KEY.to_owned(),
+            (1, serde_json::to_value(&sup_state).unwrap()),
+        );
+        let store_sup = Store {
+            runtime: &rt_sup,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut wm = None;
+        let _ = run::<_, FakeFold>(&store_sup, "ck", 2, None, false, &mut wm, spec()).unwrap();
+        let sup_after: State =
+            serde_json::from_value(rt_sup.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+        assert!(!sup_after.retire.contains_key(&canonical_day_key));
+
+        // catalog_bundle_not_active on a pruned day present in state.files also never retires it.
+        let rt_inact = RunRt::new(now_s as u64, 64);
+        let bad_head = Head {
+            version: VERSION,
+            generation: 5,
+            recent: vec![crate::ingest::catalog::Event {
+                cursor: String::new(),
+                generation: 5,
+                committed_at: None,
+                manifest: None,
+            }],
+            ..Default::default()
+        };
+        rt_inact.kv.borrow_mut().insert(
+            WATERMARK_KEY.to_owned(),
+            (
+                1,
+                serde_json::json!({ "key": raw_key, "run_id": "r1", "catalog": bad_head }),
+            ),
+        );
+        let mut inact_state = clean_state;
+        inact_state.days.clear();
+        inact_state.publication = Some(crate::ingest::catalog::bundles::Coverage {
+            built_generation: 2,
+            hour_window_counts: BTreeMap::from([(h0, 3)]),
+            ..legacy_day_cov
+        });
+        rt_inact.kv.borrow_mut().insert(
+            STATE_KEY.to_owned(),
+            (1, serde_json::to_value(&inact_state).unwrap()),
+        );
+        let store_inact = Store {
+            runtime: &rt_inact,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut wm = None;
+        let report_inact =
+            run::<_, FakeFold>(&store_inact, "ck", 2, None, false, &mut wm, spec()).unwrap();
+        assert_eq!(report_inact.errors, vec!["catalog_bundle_not_active"]);
+        let inact_after: State =
+            serde_json::from_value(rt_inact.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+        assert!(!inact_after.retire.contains_key(&canonical_day_key));
     }
 }

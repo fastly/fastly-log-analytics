@@ -550,6 +550,7 @@ struct Preparing {
     summary_added: BTreeMap<i64, u64>,
 }
 
+const PROOF_SIZE_LIMIT: usize = MANIFEST_LIMIT - 64 * 1024;
 const MAX_PROOF_BLOCKS: usize = 16_384;
 const MAX_BLOCK_ENTRIES: usize = 256;
 const MAX_BLOCK_SUMMARIES: usize = 512;
@@ -562,6 +563,16 @@ struct Proof {
     rows: u64,
     #[serde(default)]
     visited_blocks: BTreeSet<String>,
+    #[serde(default)]
+    prove_empty: bool,
+    #[serde(default)]
+    retired_seen: BTreeSet<String>,
+    #[serde(default)]
+    has_live_raw: bool,
+    #[serde(default)]
+    summary_keys: Option<BTreeSet<String>>,
+    #[serde(default)]
+    chain_complete: bool,
 }
 
 /// The returned watermark and ingestion watermark are committed by the same CAS.
@@ -767,13 +778,41 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
         if wanted.is_empty() {
             continue;
         }
+        let has_hourly_files = files
+            .iter()
+            .any(|file| !is_day_compact(&file.key) && file_hour(&file.key) == Some(*hour));
+        let prove_empty = batch == "compaction" && !has_hourly_files;
+        let retired_seen = if prove_empty {
+            wanted.clone()
+        } else {
+            BTreeSet::new()
+        };
+        let summary_keys = (batch == "compaction").then(BTreeSet::new);
         work.proofs.entry(*hour).or_insert_with(|| Proof {
             remaining: wanted,
             current: work.days[&day_start(*hour)].hours.get(hour).cloned(),
             rows: 0,
             visited_blocks: BTreeSet::new(),
+            prove_empty,
+            retired_seen,
+            has_live_raw: false,
+            summary_keys,
+            chain_complete: false,
         });
-        while !work.proofs[hour].remaining.is_empty() {
+        let track_sizes = work
+            .proofs
+            .get(hour)
+            .is_some_and(|p| p.prove_empty || p.summary_keys.is_some());
+        let mut work_bytes = if track_sizes {
+            serde_json::to_vec(&work).map_err(|e| e.to_string())?.len()
+        } else {
+            0
+        };
+        while !work.proofs[hour].remaining.is_empty()
+            || (work.proofs[hour].prove_empty
+                && !work.proofs[hour].has_live_raw
+                && work.proofs[hour].current.is_some())
+        {
             if runtime.admin_remaining_calls() <= reserve + 1 + pending_read_extra
                 || !pass_admitted(store, pass_vcpu_start)
             {
@@ -801,7 +840,9 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
             {
                 return Err("catalog_manifest_invalid".into());
             }
-            proof.visited_blocks.insert(current.key.clone());
+            if proof.visited_blocks.insert(current.key.clone()) && track_sizes {
+                work_bytes = work_bytes.saturating_add(bundles::json_str_len(&current.key) + 1);
+            }
             if proof.visited_blocks.len() > MAX_PROOF_BLOCKS {
                 return Err("catalog_identity_admission".into());
             }
@@ -826,8 +867,67 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
                         .checked_add(file.rows)
                         .ok_or("catalog_rows_overflow")?;
                 }
+                if proof.prove_empty
+                    && !proof.has_live_raw
+                    && !proof.retired_seen.contains(&file.key)
+                {
+                    let freed: usize = proof
+                        .retired_seen
+                        .iter()
+                        .map(|key| bundles::json_str_len(key) + 1)
+                        .sum();
+                    proof.has_live_raw = true;
+                    proof.retired_seen.clear();
+                    work_bytes = work_bytes.saturating_sub(freed);
+                }
+            }
+            if proof.prove_empty && !proof.has_live_raw {
+                let mut added_bytes = 0usize;
+                for key in &parent.replaces {
+                    if !proof.retired_seen.contains(key) {
+                        added_bytes = added_bytes.saturating_add(bundles::json_str_len(key) + 1);
+                    }
+                }
+                if work_bytes.saturating_add(added_bytes) > PROOF_SIZE_LIMIT {
+                    let freed: usize = proof
+                        .retired_seen
+                        .iter()
+                        .map(|key| bundles::json_str_len(key) + 1)
+                        .sum();
+                    proof.prove_empty = false;
+                    proof.retired_seen.clear();
+                    work_bytes = work_bytes.saturating_sub(freed);
+                } else {
+                    for key in parent.replaces {
+                        if proof.retired_seen.insert(key.clone()) {
+                            work_bytes = work_bytes.saturating_add(bundles::json_str_len(&key) + 1);
+                        }
+                    }
+                }
+            }
+            if let Some(summary_keys) = proof.summary_keys.as_mut() {
+                let mut added_bytes = 0usize;
+                for file in &parent.summaries {
+                    if !summary_keys.contains(&file.key) {
+                        added_bytes =
+                            added_bytes.saturating_add(bundles::json_str_len(&file.key) + 1);
+                    }
+                }
+                if work_bytes.saturating_add(added_bytes) > PROOF_SIZE_LIMIT {
+                    proof.summary_keys = None;
+                } else {
+                    for file in parent.summaries {
+                        if summary_keys.insert(file.key.clone()) {
+                            work_bytes =
+                                work_bytes.saturating_add(bundles::json_str_len(&file.key) + 1);
+                        }
+                    }
+                }
             }
             proof.current = parent.previous;
+            if proof.current.is_none() {
+                proof.chain_complete = true;
+            }
         }
     }
     for hour in &hours {
@@ -973,12 +1073,68 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
             block.files.sort_by(|a, b| a.key.cmp(&b.key));
             block.summaries.sort_by(|a, b| a.key.cmp(&b.key));
             block.summaries.dedup_by(|a, b| a.key == b.key);
+            let chunk_summary_keys: Vec<&str> = chunk
+                .iter()
+                .filter(|(summary, _)| *summary)
+                .map(|(_, file)| file.key.as_str())
+                .collect();
             let key = put(store, &block)?;
             work.blocks.insert(*hour, Reference { key, generation });
             if block.previous.is_none() {
                 work.summary_totals
                     .insert(*hour, block.summaries.len() as u64);
                 work.summary_added.remove(hour);
+            } else if work
+                .proofs
+                .get(hour)
+                .is_some_and(|p| p.chain_complete && p.summary_keys.is_some())
+            {
+                let needs_insert = work.proofs[hour]
+                    .summary_keys
+                    .as_ref()
+                    .is_some_and(|keys| chunk_summary_keys.iter().any(|k| !keys.contains(*k)));
+                let fits = if needs_insert {
+                    let base = serde_json::to_vec(&work).map_err(|e| e.to_string())?.len();
+                    let extra: usize = work.proofs[hour].summary_keys.as_ref().map_or(0, |keys| {
+                        let mut unseen = BTreeSet::new();
+                        chunk_summary_keys
+                            .iter()
+                            .filter(|k| !keys.contains(**k) && unseen.insert(**k))
+                            .map(|k| bundles::json_str_len(k) + 1)
+                            .sum()
+                    });
+                    base.saturating_add(extra) <= PROOF_SIZE_LIMIT
+                } else {
+                    true
+                };
+                if fits {
+                    let total = {
+                        let proof = work
+                            .proofs
+                            .get_mut(hour)
+                            .ok_or("catalog_preparation_invalid")?;
+                        let keys = proof
+                            .summary_keys
+                            .as_mut()
+                            .ok_or("catalog_preparation_invalid")?;
+                        for k in chunk_summary_keys {
+                            keys.insert(k.to_owned());
+                        }
+                        keys.len() as u64
+                    };
+                    work.summary_totals.insert(*hour, total);
+                    work.summary_added.remove(hour);
+                } else {
+                    if let Some(proof) = work.proofs.get_mut(hour) {
+                        proof.summary_keys = None;
+                        proof.chain_complete = false;
+                    }
+                    work.summary_totals.remove(hour);
+                    let added = work.summary_added.entry(*hour).or_insert(0);
+                    *added = added
+                        .checked_add(added_not_in_parent)
+                        .ok_or("catalog_rows_overflow")?;
+                }
             } else if let Some(total) = work.summary_totals.get_mut(hour) {
                 *total = total
                     .checked_add(added_not_in_parent)
@@ -992,9 +1148,15 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
             offset = end.max(1);
             work.offsets.insert(*hour, offset);
             let has_hourly_files = entries.iter().any(|(summary, _)| !*summary);
+            let proof_proved_empty = work.proofs.get(hour).is_some_and(|p| {
+                p.prove_empty && !p.has_live_raw && p.chain_complete && p.remaining.is_empty()
+            });
+            let was_empty = work.days[&day_start(*hour)].empty_raw_hours.contains(hour);
             work.empty_raw_hours.insert(
                 *hour,
-                !has_hourly_files && block.previous.is_none() && block.files.is_empty(),
+                !has_hourly_files
+                    && block.files.is_empty()
+                    && (block.previous.is_none() || proof_proved_empty || was_empty),
             );
         }
     }
@@ -3961,5 +4123,368 @@ mod tests {
         assert_eq!(day.version, VERSION);
         assert_eq!(rt_ok.calls.get(), 2);
         assert_eq!(rt_ok.remaining.get(), 4);
+    }
+
+    #[test]
+    fn day_compaction_multi_block_empty_raw_hours_and_summary_counts_self_heal() {
+        let svc = test_service();
+        let hour = 1_800_000_000i64;
+        let day = day_start(hour);
+        let mk_raw = |i: i64| Output {
+            key: format!(
+                "processed/request/year=2027/month=01/day=15/hour=08/window={}-{}-{i}.parquet",
+                hour + i,
+                hour + i + 1
+            ),
+            rows: 10,
+            bytes: 100,
+            md5: "0123456789abcdef0123456789abcdef".into(),
+            metadata: None,
+        };
+        let mk_sum = |i: i64| {
+            Output {
+            key: format!(
+                "processed/summary/request/year=2027/month=01/day=15/hour=08/summary={}-{}-s{i}-n1.parquet",
+                hour + i,
+                hour + i + 1
+            ),
+            rows: 1,
+            bytes: 50,
+            md5: "0123456789abcdef0123456789abcdef".into(),
+            metadata: None,
+        }
+        };
+        let mk_day_compact = |rows: u64, sources: &[&str]| {
+            let owned: Vec<String> = sources.iter().map(|s| (*s).to_owned()).collect();
+            let key = crate::telemetry::compact::compact_key(
+                "processed/request/year=2027/month=01/day=15/",
+                day as u64,
+                (day + 86_400) as u64,
+                &owned,
+                rows,
+            );
+            Output {
+                key,
+                rows,
+                bytes: 200,
+                md5: "0123456789abcdef0123456789abcdef".into(),
+                metadata: None,
+            }
+        };
+        fn put_obj<T: Serialize>(rt: &MockRt, svc: &Service, val: &T) -> String {
+            let body = serde_json::to_vec(val).unwrap();
+            let digest = compute_common::crypto::sha256_hex(&body);
+            let key = format!("{}processed/_catalog/{digest}.json", scope(svc));
+            rt.objects.borrow_mut().insert(key.clone(), body);
+            key
+        }
+        let read_day = |rt: &MockRt, wm: &Value| -> Day {
+            let day_key = wm["catalog"]["days"][day.to_string()].as_str().unwrap();
+            serde_json::from_slice(&rt.objects.borrow()[day_key]).unwrap()
+        };
+        let setup_chain = |blocks: Vec<(Vec<Output>, Vec<Output>, Vec<String>)>,
+                           total_rows: u64,
+                           drifted_summary_count: u64| {
+            let rt = MockRt {
+                kv: RefCell::new(BTreeMap::new()),
+                objects: RefCell::new(BTreeMap::new()),
+                remaining: Cell::new(200),
+                gets: Cell::new(0),
+            };
+            let mut prev: Option<Reference> = None;
+            for (idx, (files, summaries, replaces)) in blocks.into_iter().enumerate() {
+                let gen = (idx + 1) as u64;
+                let blk = Block {
+                    version: VERSION,
+                    service_id: svc.service_id.clone(),
+                    generation: gen,
+                    hour,
+                    previous: prev,
+                    files,
+                    summaries,
+                    replaces,
+                    committed_at: BTreeMap::new(),
+                };
+                let key = put_obj(&rt, &svc, &blk);
+                prev = Some(Reference {
+                    key,
+                    generation: gen,
+                });
+            }
+            let head_gen = prev.as_ref().unwrap().generation;
+            let day_obj = Day {
+                version: VERSION,
+                service_id: Some(svc.service_id.clone()),
+                hours: BTreeMap::from([(hour, prev.unwrap())]),
+                statistics: Statistics {
+                    earliest: Some(hour),
+                    latest: Some(hour + 3600),
+                    earliest_log: Some(hour),
+                    latest_log: Some(hour + 3600),
+                    rows: total_rows,
+                },
+                summary_counts: BTreeMap::from([(hour, drifted_summary_count)]),
+                ..Default::default()
+            };
+            let day_key = put_obj(&rt, &svc, &day_obj);
+            let wm = json!({
+                "catalog": Head {
+                    version: VERSION,
+                    generation: head_gen,
+                    recent: vec![Event {
+                        cursor: String::new(),
+                        generation: head_gen,
+                        committed_at: None,
+                        manifest: None,
+                    }],
+                    days: BTreeMap::from([(day, day_key)]),
+                    statistics: BTreeMap::from([(day, day_obj.statistics.clone())]),
+                    ..Default::default()
+                }
+            });
+            (rt, wm)
+        };
+
+        let f1 = mk_raw(1);
+        let f2 = mk_raw(2);
+        let f3 = mk_raw(3);
+        let f_live = mk_raw(4);
+        let s0 = mk_sum(0);
+        let s1 = mk_sum(1);
+        let s2 = mk_sum(2);
+
+        // (b1) Multi-block chain where every raw file is retired by the chain + day compaction
+        // marks the hour empty and self-heals drifted summary_counts (deduplicating s0 across blocks).
+        let (rt, wm) = setup_chain(
+            vec![
+                (vec![f1.clone()], vec![s0.clone()], vec![]),
+                (vec![f2.clone()], vec![s1.clone()], vec![f1.key.clone()]),
+                (vec![f3.clone()], vec![s0.clone()], vec![f2.key.clone()]),
+            ],
+            10,
+            99,
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let dc = mk_day_compact(10, &[&f3.key]);
+        let wm = prepare_reserving(
+            &store,
+            &wm,
+            "compaction",
+            "v2",
+            std::slice::from_ref(&dc),
+            &[],
+            &[],
+            std::slice::from_ref(&f3.key),
+            0,
+        )
+        .unwrap();
+        let after_dc = read_day(&rt, &wm);
+        assert!(after_dc.empty_raw_hours.contains(&hour));
+        assert_eq!(after_dc.summary_counts.get(&hour).copied(), Some(2));
+
+        // (b2) Late summary-only commit on a multi-block empty hour preserves empty_raw_hours.
+        let mut sums_512: Vec<Output> = (0..MAX_BLOCK_SUMMARIES as i64).map(mk_sum).collect();
+        sums_512.push(s2.clone());
+        let (rt_sum, wm_sum) = setup_chain(
+            vec![
+                (vec![f1.clone()], vec![s0.clone()], vec![]),
+                (
+                    vec![f2.clone()],
+                    sums_512[..MAX_BLOCK_SUMMARIES].to_vec(),
+                    vec![f1.key.clone()],
+                ),
+            ],
+            10,
+            99,
+        );
+        let store_sum = Store {
+            runtime: &rt_sum,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let dc2 = mk_day_compact(10, &[&f2.key]);
+        let wm_sum = prepare_reserving(
+            &store_sum,
+            &wm_sum,
+            "compaction",
+            "v2",
+            std::slice::from_ref(&dc2),
+            &[],
+            &[],
+            std::slice::from_ref(&f2.key),
+            0,
+        )
+        .unwrap();
+        assert!(read_day(&rt_sum, &wm_sum).empty_raw_hours.contains(&hour));
+        let wm_late = prepare_reserving(
+            &store_sum,
+            &wm_sum,
+            "summary",
+            "v2",
+            &[],
+            std::slice::from_ref(&mk_sum(MAX_BLOCK_SUMMARIES as i64 + 1)),
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        let after_late = read_day(&rt_sum, &wm_late);
+        assert!(after_late.empty_raw_hours.contains(&hour));
+
+        // (b3) Unretired live raw file in root block keeps empty_raw_hours false while still
+        // proving the full chain; a live raw file in a middle block stops before root so
+        // drifted summary_counts is NOT overwritten.
+        let (rt_live, wm_live) = setup_chain(
+            vec![
+                (vec![f_live.clone()], vec![s0.clone()], vec![]),
+                (vec![f1.clone()], vec![s1.clone()], vec![]),
+                (vec![f2.clone()], vec![s2.clone()], vec![f1.key.clone()]),
+            ],
+            20,
+            99,
+        );
+        let store_live = Store {
+            runtime: &rt_live,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let dc_live = mk_day_compact(10, &[&f2.key]);
+        let wm_live = prepare_reserving(
+            &store_live,
+            &wm_live,
+            "compaction",
+            "v2",
+            std::slice::from_ref(&dc_live),
+            &[],
+            &[],
+            std::slice::from_ref(&f2.key),
+            0,
+        )
+        .unwrap();
+        let after_live = read_day(&rt_live, &wm_live);
+        assert!(!after_live.empty_raw_hours.contains(&hour));
+        assert_eq!(after_live.summary_counts.get(&hour).copied(), Some(3));
+
+        let (rt_partial, wm_partial) = setup_chain(
+            vec![
+                (vec![f1.clone()], vec![s0.clone()], vec![]),
+                (vec![f_live], vec![s1.clone()], vec![]),
+                (vec![f2.clone()], vec![s2.clone()], vec![f1.key.clone()]),
+            ],
+            30,
+            99,
+        );
+        let store_partial = Store {
+            runtime: &rt_partial,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let dc_partial = mk_day_compact(10, &[&f2.key]);
+        let wm_partial = prepare_reserving(
+            &store_partial,
+            &wm_partial,
+            "compaction",
+            "v2",
+            std::slice::from_ref(&dc_partial),
+            &[],
+            &[],
+            std::slice::from_ref(&f2.key),
+            0,
+        )
+        .unwrap();
+        let after_partial = read_day(&rt_partial, &wm_partial);
+        assert!(!after_partial.empty_raw_hours.contains(&hour));
+        assert_eq!(after_partial.summary_counts.get(&hour).copied(), Some(99));
+
+        // (b4) retired_seen exceeding the Preparing size guard aborts proving emptiness cleanly
+        // without failing compaction with catalog_preparation_too_large.
+        let pad = "p".repeat(230);
+        let big_replaces_1: Vec<String> = (0..1_000)
+            .map(|i| format!("processed/request/old-1-{i:04}-{pad}.parquet"))
+            .collect();
+        let big_replaces_2: Vec<String> = (0..1_000)
+            .map(|i| format!("processed/request/old-2-{i:04}-{pad}.parquet"))
+            .collect();
+        let (rt_big, wm_big) = setup_chain(
+            vec![
+                (vec![f1.clone()], vec![s0.clone()], big_replaces_1),
+                (vec![f2.clone()], vec![s1.clone()], big_replaces_2),
+                (vec![f3.clone()], vec![s2.clone()], vec![f2.key.clone()]),
+            ],
+            10,
+            99,
+        );
+        let store_big = Store {
+            runtime: &rt_big,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let dc_big = mk_day_compact(10, &[&f3.key]);
+        let wm_big = prepare_reserving(
+            &store_big,
+            &wm_big,
+            "compaction",
+            "v2",
+            std::slice::from_ref(&dc_big),
+            &[],
+            &[],
+            std::slice::from_ref(&f3.key),
+            0,
+        )
+        .unwrap();
+        let after_big = read_day(&rt_big, &wm_big);
+        assert!(!after_big.empty_raw_hours.contains(&hour));
+
+        // (c) Hour compaction stopping before root keeps drifted summary_counts unchanged.
+        let (rt_hc, wm_hc) = setup_chain(
+            vec![
+                (vec![f1.clone()], vec![s0.clone()], vec![]),
+                (vec![f2.clone()], vec![s1.clone()], vec![]),
+            ],
+            20,
+            99,
+        );
+        let store_hc = Store {
+            runtime: &rt_hc,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let f_new = mk_raw(9);
+        let wm_hc = prepare_reserving(
+            &store_hc,
+            &wm_hc,
+            "compaction",
+            "v2",
+            std::slice::from_ref(&f_new),
+            &[],
+            &[],
+            std::slice::from_ref(&f2.key),
+            0,
+        )
+        .unwrap();
+        let after_hc = read_day(&rt_hc, &wm_hc);
+        assert_eq!(after_hc.summary_counts.get(&hour).copied(), Some(99));
     }
 }
