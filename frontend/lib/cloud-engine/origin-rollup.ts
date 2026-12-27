@@ -24,9 +24,9 @@ import {
   type OriginTimeseriesPoint,
   type OriginTimeseriesSection,
 } from "./origin";
-import { hasFilterValues, originRollupSections } from "./rollup-sections";
+import { hasFilterValues, originRollupSections, originStatusFilter } from "./rollup-sections";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
-import { ORIGIN_RESIDUAL } from "./origin-residual";
+import { createOriginFilteredResidual, ORIGIN_RESIDUAL } from "./origin-residual";
 
 export type OriginRollupBody = {
   start_time?: string | number;
@@ -98,27 +98,6 @@ function ipHealth(result: RollupResult, limit: number): OriginIpHealthSection | 
       (a.oip < b.oip ? -1 : a.oip > b.oip ? 1 : 0))
     .slice(0, Math.max(1, Math.min(100, Math.trunc(limit))));
   return { has_data: sorted.length > 0, rows: sorted };
-}
-
-/** Exact non-negative integer `status` include values supported by `PIVOT_FIELDS` slices. */
-function statusSliceFilter(body: OriginRollupBody): string[] | null {
-  if (hasFilterValues(body.custom_filters)) return null;
-  const filters = body.filters;
-  if (!filters || typeof filters !== "object" || Array.isArray(filters)) return null;
-  const active = Object.entries(filters as Record<string, unknown>).filter(
-    ([key, spec]) => key !== "filter_mode" && hasFilterValues({ [key]: spec }),
-  );
-  if (active.length !== 1) return null;
-  const [field, spec] = active[0];
-  if (field !== "status") return null;
-  const { mode, values } = (spec ?? {}) as { mode?: unknown; values?: unknown };
-  if (mode !== "include" || !Array.isArray(values) || values.length === 0) return null;
-  const normalized = new Set<string>();
-  for (const value of values) {
-    if (typeof value !== "string" || !/^(?:0|[1-9]\d*)$/.test(value)) return null;
-    normalized.add(value);
-  }
-  return [...normalized].sort();
 }
 
 /**
@@ -296,18 +275,27 @@ function latencySeries(result: RollupResult, body: OriginRollupBody): OriginTime
 /** Whether summaries may answer this /origin read at all, before any range or listing is resolved. */
 export function originRollupEligible(path: string, body: OriginRollupBody): boolean {
   if (path !== "/api/origin/aggregates") return false;
+  if (!Array.isArray(body.sections) || body.sections.length === 0) return false;
   if (hasFilterValues(body.filters, body.custom_filters)) {
-    if (!statusSliceFilter(body)) return false;
-    return Array.isArray(body.sections) && body.sections.length > 0 &&
-      body.sections.every((section) => section === "status_codes");
+    const statusFilter = originStatusFilter(body.filters, body.custom_filters);
+    if (!statusFilter) return false;
+    if (statusFilter.length > 1) {
+      return body.sections.every((section) => section === "status_codes");
+    }
+    const servable = new Set<string>(originRollupSections({
+      metric: body.timeseries_metric ?? "ttfb",
+      bucketMinutes: body.bucket_minutes ?? 5,
+      splitByLeg: body.split_by_leg,
+      filteredStatus: true,
+    }));
+    return body.sections.every((section) => servable.has(section));
   }
   const servable = new Set<string>(originRollupSections({
     metric: body.timeseries_metric ?? "ttfb",
     bucketMinutes: body.bucket_minutes ?? 5,
     splitByLeg: body.split_by_leg,
   }));
-  return Array.isArray(body.sections) && body.sections.length > 0 &&
-    body.sections.every((section) => servable.has(section));
+  return body.sections.every((section) => servable.has(section));
 }
 
 const APPROX_EXACT_NOTE = "Percentiles are estimated from summary histograms (≈). Counts are exact.";
@@ -328,8 +316,18 @@ export function originAggregatesFromRollup(
 ): (OriginAggregatesResponse & { rollup: NetworkRollupMeta }) | null {
   const sections = new Set(body.sections ?? []);
   const filtered = hasFilterValues(body.filters, body.custom_filters);
-  const statusFilter = filtered ? statusSliceFilter(body) : null;
-  if (filtered && (!statusFilter || [...sections].some((section) => section !== "status_codes"))) {
+  const statusFilter = filtered ? originStatusFilter(body.filters, body.custom_filters) : null;
+  if (filtered && !statusFilter) return null;
+  if (statusFilter && statusFilter.length === 1) {
+    if (sections.has("timeseries") && (body.split_by_leg || (body.bucket_minutes ?? 5) % 5 !== 0)) {
+      return null;
+    }
+    const projected = projectFilteredOriginRollup(result, statusFilter[0], sections);
+    if (projected) {
+      return originAggregatesFromRollup(projected, { ...body, filters: undefined, custom_filters: undefined });
+    }
+    if ([...sections].some((section) => section !== "status_codes")) return null;
+  } else if (statusFilter && [...sections].some((section) => section !== "status_codes")) {
     return null;
   }
   const out = emptyOriginAggregates();
@@ -591,6 +589,214 @@ export const ORIGIN_STATUS_SLICE_SPEC = defineSummarySpec({
   },
 });
 
+/** The summary groups and columns single-value `status`-filtered `/origin` reads. */
+export const FILTERED_ORIGIN_SUMMARY_SPEC = defineSummarySpec({
+  groups: ["filtered_origin", "filtered_origin_series", "dim_totals", "ins_source"],
+  columns: [
+    "requests", "count", "ost_5xx_count", "ost_total_count", "miss_requests", "pass_requests",
+    CACHE_V2_COLUMN, "ttfb_hist", "ottlb_hist", "overhead_hist", "obytes_hist",
+  ],
+  only: {
+    requests: ["filtered_origin", "filtered_origin_series"],
+    count: ["filtered_origin"],
+    ost_5xx_count: ["filtered_origin"],
+    ost_total_count: ["filtered_origin"],
+    miss_requests: ["filtered_origin", "filtered_origin_series"],
+    pass_requests: ["filtered_origin"],
+    [CACHE_V2_COLUMN]: ["filtered_origin", "filtered_origin_series"],
+    ttfb_hist: ["filtered_origin", "filtered_origin_series"],
+    ottlb_hist: ["filtered_origin"],
+    overhead_hist: ["filtered_origin"],
+    obytes_hist: ["filtered_origin"],
+  },
+  fields: {
+    ins_source: [...ORIGIN_SOURCES, COMPLETE_SOURCE_PROOF, BOUNDED_CAPTURE_PROOF],
+    filtered_origin: [
+      "status:overall", "status:edge", "status:pop", "status:oip", "status:url", "status:ost",
+    ],
+    filtered_origin_series: ["status:overall"],
+  },
+  wholeBelowBytes: 512 * 1024,
+});
+
+const FILTERED_ORIGIN_SECTION_KEYS: Record<string, string> = {
+  summary: "filtered_origin/status:overall",
+  path_breakdown: "filtered_origin/status:edge",
+  pop_latency: "filtered_origin/status:pop",
+  ip_health: "filtered_origin/status:oip",
+  slow_urls: "filtered_origin/status:url",
+  status_codes: "filtered_origin/status:ost",
+  timeseries: "filtered_origin_series/status:overall",
+};
+
+const FILTERED_ORIGIN_NO_OVERFLOW_KEYS = new Set([
+  "filtered_origin/status:overall",
+  "filtered_origin/status:edge",
+  "filtered_origin/status:ost",
+  "filtered_origin_series/status:overall",
+]);
+
+function decodeFilteredPairKey(rawKey: string, status: string): string | null | false {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawKey);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || typeof parsed[1] !== "string") {
+    return false;
+  }
+  return parsed[0] === status ? parsed[1] : null;
+}
+
+function requiredFilteredOriginKeys(sections: ReadonlySet<string>): string[] {
+  const required: string[] = [];
+  for (const section of sections) {
+    const key = FILTERED_ORIGIN_SECTION_KEYS[section];
+    if (key) required.push(key);
+  }
+  return required;
+}
+
+function matchingFilteredAggs(
+  byKey: ReadonlyMap<string, RollupAgg> | undefined,
+  status: string,
+): RollupAgg[] | null {
+  const matched: RollupAgg[] = [];
+  for (const [rawKey, agg] of byKey ?? []) {
+    const dim = decodeFilteredPairKey(rawKey, status);
+    if (dim === false) return null;
+    if (dim !== null) matched.push(agg);
+  }
+  return matched;
+}
+
+function projectFilteredOriginRollup(
+  result: RollupResult,
+  status: string,
+  sections: ReadonlySet<string>,
+): RollupResult | null {
+  const { rollup } = result;
+  const needSeries = sections.has("timeseries");
+  if (rollup.loaded && (!rollup.loaded.has("filtered_origin") || (needSeries && !rollup.loaded.has("filtered_origin_series")))) {
+    return null;
+  }
+  const sourcePresent = rollup.present;
+  if (!sourcePresent?.size) return null;
+  const required = requiredFilteredOriginKeys(sections);
+  if (required.some((key) => !sourcePresent.has(key))) return null;
+  if (required.some((key) => FILTERED_ORIGIN_NO_OVERFLOW_KEYS.has(key) && rollup.truncated.has(key))) return null;
+
+  const dims = new Map<string, Map<string, RollupAgg>>();
+  const series = new Map<string, Map<string, Map<number, RollupAgg>>>();
+  const fields = new Map<string, Map<string, number>>();
+  const groups = new Map<string, Map<string, Map<string, RollupAgg>>>();
+  const present = new Set<string>();
+  const truncated = new Set<string>();
+
+  for (const key of sourcePresent) {
+    if (key.startsWith("ins_source/")) present.add(key);
+  }
+
+  const projectGroup = (srcField: string, dstGroup: string, dstField: string): boolean => {
+    const srcKey = `filtered_origin/${srcField}`;
+    if (!sourcePresent.has(srcKey)) return true;
+    const dstKey = `${dstGroup}/${dstField}`;
+    present.add(dstKey);
+    if (rollup.truncated.has(srcKey)) truncated.add(dstKey);
+    const groupFields = groups.get(dstGroup) ?? new Map<string, Map<string, RollupAgg>>();
+    groups.set(dstGroup, groupFields);
+    const target = new Map<string, RollupAgg>();
+    groupFields.set(dstField, target);
+    for (const [rawKey, agg] of rollup.filteredOrigin?.get(srcField) ?? []) {
+      const dim = decodeFilteredPairKey(rawKey, status);
+      if (dim === false) return false;
+      if (dim === null) continue;
+      const prev = target.get(dim);
+      target.set(dim, prev ? sumAggs([prev, agg]) : agg);
+    }
+    return true;
+  };
+
+  if (!projectGroup("status:overall", "origin", "overall")) return null;
+  if (!projectGroup("status:edge", "origin", "edge")) return null;
+  if (!projectGroup("status:pop", "origin", "pop")) return null;
+  if (!projectGroup("status:url", "urls", "url")) return null;
+
+  if (sourcePresent.has("filtered_origin/status:oip")) {
+    present.add("dims/oip");
+    if (rollup.truncated.has("filtered_origin/status:oip")) truncated.add("dims/oip");
+    const target = new Map<string, RollupAgg>();
+    dims.set("oip", target);
+    for (const [rawKey, agg] of rollup.filteredOrigin?.get("status:oip") ?? []) {
+      const oip = decodeFilteredPairKey(rawKey, status);
+      if (oip === false) return null;
+      if (oip === null) continue;
+      const prev = target.get(oip);
+      const merged = prev ? sumAggs([prev, agg]) : agg;
+      target.set(oip, merged);
+    }
+    // `filtered_origin/status:oip` stores COALESCE(ottfb, ttfb * 1e6) directly in ttfb_hist.
+    for (const [oip, agg] of target) {
+      target.set(oip, {
+        ...agg,
+        latUsCount: agg.hists.ttfb?.count() ?? 0,
+        hists: { ...agg.hists, ottfb: null },
+      });
+    }
+  }
+
+  if (sourcePresent.has("filtered_origin/status:ost")) {
+    present.add("all_fields/ost");
+    if (rollup.truncated.has("filtered_origin/status:ost")) truncated.add("all_fields/ost");
+    const target = new Map<string, number>();
+    fields.set("ost", target);
+    for (const [rawKey, agg] of rollup.filteredOrigin?.get("status:ost") ?? []) {
+      const ostStr = decodeFilteredPairKey(rawKey, status);
+      if (ostStr === false) return null;
+      if (ostStr === null) continue;
+      target.set(ostStr, (target.get(ostStr) ?? 0) + agg.count);
+    }
+  }
+
+  if (needSeries && sourcePresent.has("filtered_origin_series/status:overall")) {
+    present.add("series5/origin");
+    if (rollup.truncated.has("filtered_origin_series/status:overall")) return null;
+    const target = new Map<string, Map<number, RollupAgg>>();
+    series.set("origin", target);
+    for (const [rawKey, buckets] of rollup.filteredOriginSeries?.get("status:overall") ?? []) {
+      const dim = decodeFilteredPairKey(rawKey, status);
+      if (dim === false) return null;
+      if (dim === null) continue;
+      const dstBuckets = target.get(dim) ?? new Map<number, RollupAgg>();
+      target.set(dim, dstBuckets);
+      for (const [t, agg] of buckets) {
+        const normalized: RollupAgg = {
+          ...agg,
+          missRequestsKnown: agg.missRequestsKnown === false || Number.isNaN(agg.missRequests) ? false : true,
+        };
+        const prev = dstBuckets.get(t);
+        dstBuckets.set(t, prev ? sumAggs([prev, normalized]) : normalized);
+      }
+    }
+  }
+
+  return {
+    rollup: {
+      dims,
+      series,
+      seriesStepMs: rollup.seriesStepMs,
+      fields,
+      groups,
+      truncated,
+      present,
+    },
+    dataFromMs: result.dataFromMs,
+    dataThroughMs: result.dataThroughMs,
+    missingRanges: result.missingRanges,
+  };
+}
+
 /**
  * Answers a Cloud /origin aggregates or shielding-analysis read from
  * v3 summaries, or returns null when the raw scan must: unsupported filters, a
@@ -602,7 +808,7 @@ export async function originFromRollup(
   body: OriginRollupBody & { limit?: number },
   source: Parameters<typeof queryRollup>[0],
   signal?: AbortSignal,
-  /** Null reads whole files; undefined picks the unfiltered, minute, or status-slice spec. */
+  /** Null reads whole files; undefined picks the unfiltered, minute, filtered, or status-slice spec. */
   spec?: SummarySpec | null,
   options?: { rollupManifest?: PrefetchedRollupManifest },
 ) {
@@ -610,8 +816,75 @@ export async function originFromRollup(
   const fromMs = parseEpochMs(body.start_time);
   const toMs = parseEpochMs(body.end_time);
   if (fromMs === null || toMs === null || fromMs >= toMs) return null;
-  const statusFilter = hasFilterValues(body.filters, body.custom_filters) ? statusSliceFilter(body) : null;
+  const sections = new Set(body.sections ?? []);
+  const statusFilter = hasFilterValues(body.filters, body.custom_filters)
+    ? originStatusFilter(body.filters, body.custom_filters)
+    : null;
   if (statusFilter) {
+    const statusCodesOnly = sections.size === 1 && sections.has("status_codes");
+    if (statusFilter.length === 1) {
+      const targetStatus = statusFilter[0];
+      const needSeries = sections.has("timeseries");
+      const bucketMs = needSeries ? (body.bucket_minutes ?? 5) * 60_000 : 0;
+      const requiredKeys = requiredFilteredOriginKeys(sections);
+      const effectiveSpec = spec === undefined ? FILTERED_ORIGIN_SUMMARY_SPEC : spec;
+      const acceptPartId = `filtered-origin-v1:${targetStatus}:${[...sections].sort().join(",")}:${bucketMs}`;
+      const acceptPart = (part: RollupResult["rollup"]) => {
+        if (!part.present?.size) return false;
+        if (part.loaded && (!part.loaded.has("filtered_origin") || (needSeries && !part.loaded.has("filtered_origin_series")))) {
+          return false;
+        }
+        if (bucketMs && bucketMs % part.seriesStepMs !== 0) return false;
+        for (const key of requiredKeys) {
+          if (!part.present.has(key)) return false;
+          if (FILTERED_ORIGIN_NO_OVERFLOW_KEYS.has(key) && part.truncated.has(key)) return false;
+        }
+        const hasProof =
+          part.present.has(`ins_source/${COMPLETE_SOURCE_PROOF}`) ||
+          part.present.has(`ins_source/${BOUNDED_CAPTURE_PROOF}`) ||
+          (statusCodesOnly
+            ? part.present.has("ins_source/ost")
+            : ORIGIN_SOURCES.some((field) => part.present?.has(`ins_source/${field}`) === true));
+        if (!hasProof) return false;
+
+        const cacheChecked: Array<[string, string]> = [
+          ["summary", "status:overall"],
+          ["slow_urls", "status:url"],
+          ["path_breakdown", "status:edge"],
+          ["pop_latency", "status:pop"],
+        ];
+        for (const [section, field] of cacheChecked) {
+          if (!sections.has(section)) continue;
+          const aggs = matchingFilteredAggs(part.filteredOrigin?.get(field), targetStatus);
+          if (!aggs || !allCacheOutcomesKnown(aggs)) return false;
+        }
+        if (needSeries) {
+          for (const [rawKey, buckets] of part.filteredOriginSeries?.get("status:overall") ?? []) {
+            const dim = decodeFilteredPairKey(rawKey, targetStatus);
+            if (dim === false) return false;
+            if (dim !== null && !allCacheOutcomesKnown(buckets.values())) return false;
+          }
+        }
+        return true;
+      };
+      const result = await queryRollup(source, {
+        fromMs,
+        toMs,
+        signal,
+        spec: effectiveSpec ?? undefined,
+        residual: createOriginFilteredResidual(targetStatus),
+        acceptPart,
+        acceptPartId,
+        rejectWithoutReplan: "all",
+        ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
+      });
+      if (result) {
+        const answer = originAggregatesFromRollup(result, body);
+        if (answer) return answer;
+      }
+      if (!statusCodesOnly || spec !== undefined) return null;
+    }
+
     const effectiveSpec = spec === undefined ? ORIGIN_STATUS_SLICE_SPEC : spec;
     const acceptPartId = `origin-v6-status:${statusFilter.join(",")}`;
     const acceptPart = (part: RollupResult["rollup"]) => {
@@ -644,7 +917,6 @@ export async function originFromRollup(
       ? ORIGIN_MINUTE_SUMMARY_SPEC
       : ORIGIN_SUMMARY_SPEC)
     : spec;
-  const sections = new Set(body.sections ?? []);
   const needSeriesOrigin = sections.has("timeseries");
   const seriesGroup = minuteSeries(body) ? "series1" : "series5";
   const bucketMs = sections.has("timeseries") ? (body.bucket_minutes ?? 5) * 60_000 : 0;

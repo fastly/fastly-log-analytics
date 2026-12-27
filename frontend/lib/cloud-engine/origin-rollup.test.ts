@@ -9,16 +9,18 @@ vi.mock("./active-log-fields", () => ({
     cmcdEnabled: false,
   }),
 }));
+import { parquetWriteBuffer } from "hyparquet-writer";
 import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import type { ManifestFile } from "./dashboard/manifest";
 import { Histogram } from "./dashboard/histogram";
-import { decodeRollup, CACHE_V2_COLUMN, markCacheClassified, mergeRollups, type Rollup, type RollupResult } from "./dashboard/rollup-query";
+import { decodeRollup, deserializeDecodedRollup, CACHE_V2_COLUMN, markCacheClassified, mergeRollups, serializeDecodedRollup, type Rollup, type RollupResult } from "./dashboard/rollup-query";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { fixtureSource } from "./dashboard/test-fixtures";
-import { addFixtureCapture, editSummaryRows } from "./dashboard/summary-layout-fixture";
+import { addFixtureCapture, editSummaryRows, withSummaryLayout } from "./dashboard/summary-layout-fixture";
 import { handleOriginRequest, type OriginAggregatesResponse, type OriginTimeseriesPoint } from "./origin";
-import { originAggregatesFromRollup, originFromRollup, originRollupEligible } from "./origin-rollup";
-import { originRollupSections } from "./rollup-sections";
+import { createOriginFilteredResidual } from "./origin-residual";
+import { FILTERED_ORIGIN_SUMMARY_SPEC, ORIGIN_SUMMARY_SPEC, originAggregatesFromRollup, originFromRollup, originRollupEligible } from "./origin-rollup";
+import { originRollupSections, originStatusFilter } from "./rollup-sections";
 
 const HOUR = 3_600_000;
 const T0 = FIXTURE_START * 1000;
@@ -601,6 +603,11 @@ describe("originFromRollup", () => {
       body({ sections: ["status_codes"], filters: { status: { values: ["200"], mode: "~" } } }),
       body({ sections: ["status_codes"], filters: { status: { values: ["200"], mode: "include" }, pop: { values: ["IAD"], mode: "include" } } }),
       body({ sections: ["status_codes"], filters: { status: { values: ["200"], mode: "include" } }, custom_filters: { tier: { values: ["a"], mode: "include" } } }),
+      body({ sections: ["status_codes", "summary"], filters: { status: { values: ["200", "404"], mode: "include" } } }),
+      body({ sections: ["summary"], filters: { status: { values: ["200", "404"], mode: "include" } } }),
+      body({ sections: ["timeseries"], filters: { status: { values: ["200"], mode: "include" }, }, timeseries_metric: "ttlb" }),
+      body({ sections: ["timeseries"], filters: { status: { values: ["200"], mode: "include" } }, bucket_minutes: 1 }),
+      body({ sections: ["timeseries"], filters: { status: { values: ["200"], mode: "include" } }, split_by_leg: true }),
       body({ sections: ["status_codes", "summary"], filters: { status: { values: ["200"], mode: "include" } } }),
       body({ sections: ["summary"], filters: { status: { values: ["200"], mode: "include" } } }),
       body({ sections: ["timeseries"], filters: { status: { values: ["200"], mode: "include" } } }),
@@ -629,6 +636,40 @@ describe("originFromRollup", () => {
       sections: ["status_codes"],
       filters: { status: { values: ["200"], mode: "include" } },
     }))).toBe(true);
+    expect(originRollupEligible("/api/origin/aggregates", body({
+      sections: PAGE_SECTIONS,
+      filters: { status: { values: ["200"], mode: "include" } },
+      bucket_minutes: 5,
+      timeseries_metric: "ttfb",
+      split_by_leg: false,
+    }))).toBe(true);
+    expect(originRollupEligible("/api/origin/aggregates", body({
+      sections: PAGE_SECTIONS,
+      filters: { status: { values: ["200", "404"], mode: "include" } },
+      bucket_minutes: 5,
+    }))).toBe(false);
+    expect(originRollupEligible("/api/origin/aggregates", body({
+      sections: ["status_codes"],
+      filters: { status: { values: ["200", "404"], mode: "include" } },
+    }))).toBe(true);
+    expect(originRollupEligible("/api/origin/aggregates", body({
+      sections: ["timeseries"],
+      filters: { status: { values: ["200"], mode: "include" } },
+      bucket_minutes: 1,
+    }))).toBe(false);
+    expect(originRollupEligible("/api/origin/aggregates", body({
+      sections: ["timeseries"],
+      filters: { status: { values: ["200"], mode: "include" } },
+      split_by_leg: true,
+    }))).toBe(false);
+    expect(originRollupEligible("/api/origin/aggregates", body({
+      sections: ["timeseries"],
+      filters: { status: { values: ["200"], mode: "include" } },
+      timeseries_metric: "ttlb",
+    }))).toBe(false);
+    expect(originStatusFilter({ status: { mode: "include", values: ["200"] } })).toEqual(["200"]);
+    expect(originStatusFilter({ status: { mode: "include", values: ["404", "200", "200"] } })).toEqual(["200", "404"]);
+    expect(originStatusFilter({ status: { mode: "include", values: ["0200"] } })).toBeNull();
     expect(await originFromRollup("/api/origin/aggregates", body({ filters: {} }), source())).not.toBeNull();
   });
 
@@ -807,5 +848,636 @@ describe("originFromRollup", () => {
       source(mixedWindows, buffers),
     ) as OriginAggregatesResponse;
     expect(singleWindow?.has_data).toBe(true);
+  });
+});
+
+describe("filtered_origin and filtered_origin_series", () => {
+  const status200 = { status: { mode: "include" as const, values: ["200"] } };
+  const statusMulti = { status: { mode: "include" as const, values: ["200", "404"] } };
+  const APPROX_LOWER_BOUND =
+    "Percentiles are estimated from summary histograms (≈). Request counts are lower bounds (≥): summaries keep only their busiest values.";
+  const FILTERED_ORIGIN_FIELDS = [
+    "status:overall",
+    "status:edge",
+    "status:pop",
+    "status:oip",
+    "status:url",
+    "status:ost",
+  ] as const;
+  const ORIGIN_SOURCE_FIELDS = ["ottfb", "ottlb", "cache", "elapsed", "ost", "obytes", "url", "edge", "pop", "oip"];
+  const engine = new ParquetEngine();
+  const lease = engine.lease([]);
+
+  const rawFiltered = async (extra: Record<string, unknown> = {}) => {
+    const request = new Request("http://localhost/api/origin/aggregates", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body(extra)),
+    });
+    const response = await handleOriginRequest(request, undefined, undefined, lease.readContext());
+    return await response!.json() as OriginAggregatesResponse;
+  };
+
+  beforeAll(async () => {
+    for (const file of RAW) {
+      await lease.ingestFile(file.key, `${file.key}.parquet`, BUFFERS[file.key], undefined, undefined, "request", {
+        deferView: true,
+      });
+    }
+    await lease.publishView();
+  }, 60_000);
+
+  afterAll(async () => {
+    lease.release();
+    await engine.reset();
+  });
+
+  type SummaryRow = {
+    bundle: string;
+    bucket: Date;
+    field: string;
+    value: string;
+    truncated?: boolean | null;
+    requests?: number;
+    cache_state_v2_requests?: number;
+    count?: number;
+    miss_requests?: number | null;
+    pass_requests?: number;
+    ost_5xx_count?: number;
+    ost_total_count?: number;
+    ttfb_hist?: Uint8Array | null;
+    ottlb_hist?: Uint8Array | null;
+    overhead_hist?: Uint8Array | null;
+    obytes_hist?: Uint8Array | null;
+  };
+
+  const writeFilteredOriginParquet = async (rows: SummaryRow[], withLayout = true): Promise<ArrayBuffer> => {
+    const intCol = (name: string, pick: (r: SummaryRow) => number | null | undefined) => ({
+      name,
+      type: "INT64" as const,
+      data: rows.map((r) => {
+        const v = pick(r);
+        return v == null ? null : BigInt(v);
+      }),
+    });
+    const buf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+        { name: "bucket", type: "TIMESTAMP", data: rows.map((r) => r.bucket) },
+        { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+        { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+        { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated ?? null) },
+        intCol("requests", (r) => r.requests),
+        intCol("cache_state_v2_requests", (r) => r.cache_state_v2_requests),
+        intCol("count", (r) => r.count),
+        intCol("miss_requests", (r) => r.miss_requests),
+        intCol("pass_requests", (r) => r.pass_requests),
+        intCol("ost_5xx_count", (r) => r.ost_5xx_count),
+        intCol("ost_total_count", (r) => r.ost_total_count),
+        { name: "ttfb_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.ttfb_hist ?? null) },
+        { name: "ottlb_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.ottlb_hist ?? null) },
+        { name: "overhead_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.overhead_hist ?? null) },
+        { name: "obytes_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.obytes_hist ?? null) },
+      ],
+    });
+    if (!withLayout) return buf;
+    return withSummaryLayout(buf, [
+      ["filtered_origin"],
+      ["filtered_origin_series"],
+      ["ins_source"],
+    ]);
+  };
+
+  const rowsFromResidual = (rollup: Rollup, bucketMs: number, options: {
+    includeFilteredOrigin?: boolean;
+    includeFilteredOriginSeries?: boolean;
+    omitFields?: string[];
+    truncatedFields?: string[];
+    includeInsSource?: boolean;
+    staleV2Field?: string;
+    nullMissSeries?: boolean;
+  } = {}): SummaryRow[] => {
+    const {
+      includeFilteredOrigin = true,
+      includeFilteredOriginSeries = true,
+      omitFields = [],
+      truncatedFields = [],
+      includeInsSource = true,
+      staleV2Field,
+      nullMissSeries = false,
+    } = options;
+    const omit = new Set(omitFields);
+    const trunc = new Set(truncatedFields);
+    const epoch = new Date(bucketMs);
+    const rows: SummaryRow[] = [];
+
+    if (includeInsSource) {
+      for (const field of ORIGIN_SOURCE_FIELDS) {
+        rows.push({ bundle: "dim_totals", bucket: epoch, field, value: "ins_source", truncated: false });
+      }
+    }
+    if (includeFilteredOrigin) {
+      for (const field of FILTERED_ORIGIN_FIELDS) {
+        if (omit.has(`filtered_origin/${field}`)) continue;
+        rows.push({
+          bundle: "dim_totals",
+          bucket: epoch,
+          field,
+          value: "filtered_origin",
+          truncated: trunc.has(`filtered_origin/${field}`),
+        });
+        for (const [key, agg] of rollup.filteredOrigin?.get(field) ?? []) {
+          rows.push({
+            bundle: "filtered_origin",
+            bucket: epoch,
+            field,
+            value: key,
+            requests: agg.requests,
+            cache_state_v2_requests: staleV2Field === field ? Math.max(0, agg.requests - 1) : agg.requests,
+            count: field === "status:ost" ? agg.count : 0,
+            miss_requests: field === "status:overall" ? agg.missRequests : undefined,
+            pass_requests: field === "status:overall" ? agg.passRequests : undefined,
+            ost_5xx_count: field === "status:overall" || field === "status:oip" ? agg.ost5xx : undefined,
+            ost_total_count: field === "status:overall" || field === "status:oip" ? agg.ostTotal : undefined,
+            ttfb_hist: agg.hists.ttfb?.toBytes() ?? null,
+            ottlb_hist: field === "status:overall" ? (agg.hists.ottlb?.toBytes() ?? null) : null,
+            overhead_hist: field === "status:overall" ? (agg.hists.overhead?.toBytes() ?? null) : null,
+            obytes_hist: field === "status:overall" ? (agg.hists.obytes?.toBytes() ?? null) : null,
+          });
+        }
+      }
+    }
+    if (includeFilteredOriginSeries && !omit.has("filtered_origin_series/status:overall")) {
+      rows.push({
+        bundle: "dim_totals",
+        bucket: epoch,
+        field: "status:overall",
+        value: "filtered_origin_series",
+        truncated: trunc.has("filtered_origin_series/status:overall"),
+      });
+      for (const [key, buckets] of rollup.filteredOriginSeries?.get("status:overall") ?? []) {
+        for (const [t, agg] of buckets) {
+          rows.push({
+            bundle: "filtered_origin_series",
+            bucket: new Date(t),
+            field: "status:overall",
+            value: key,
+            requests: agg.requests,
+            cache_state_v2_requests: staleV2Field === "series" ? Math.max(0, agg.requests - 1) : agg.requests,
+            miss_requests: nullMissSeries ? null : agg.missRequests,
+            ttfb_hist: agg.hists.ttfb?.toBytes() ?? null,
+          });
+        }
+      }
+    }
+    return rows;
+  };
+
+  const buildSummaryFromRaw = async (
+    rawFiles: readonly ManifestFile[],
+    statuses: readonly string[],
+    bucketMs: number,
+    options: Parameters<typeof rowsFromResidual>[2] = {},
+  ) => {
+    const endMs = Math.max(...rawFiles.map((f) => Date.parse(f.end)));
+    const startMs = Math.min(...rawFiles.map((f) => Date.parse(f.start)));
+    const residuals: Rollup[] = [];
+    for (const status of statuses) {
+      const acc = createOriginFilteredResidual(status).accumulate(startMs, endMs);
+      for (const f of rawFiles) await acc.add(BUFFERS[f.key]);
+      residuals.push(markCacheClassified(acc.finish()));
+    }
+    const merged = mergeRollups(residuals);
+    return writeFilteredOriginParquet(rowsFromResidual(merged, bucketMs, options));
+  };
+
+  const histBytes = (values: number[]) => {
+    const h = new Histogram();
+    for (const v of values) h.add(v);
+    return h.toBytes()!;
+  };
+
+  const makeWindowSummaries = async (
+    statuses: readonly string[],
+    mutateIndex?: number,
+    mutateOptions?: Parameters<typeof rowsFromResidual>[2],
+  ) => {
+    const buffers: Record<string, ArrayBuffer> = { ...BUFFERS };
+    const list: ManifestFile[] = [];
+    for (let i = 0; i < WINDOWS.length; i++) {
+      const w = WINDOWS[i];
+      const wStart = Date.parse(w.start);
+      const wEnd = Date.parse(w.end);
+      const covered = RAW.filter((r) => Date.parse(r.start) < wEnd && Date.parse(r.end) > wStart);
+      const buf = await buildSummaryFromRaw(covered, statuses, wStart, i === mutateIndex ? mutateOptions : undefined);
+      buffers[w.key] = buf;
+      list.push({ ...w, size: buf.byteLength });
+    }
+    return { list, buffers };
+  };
+
+  const singleSummarySource = (buf: ArrayBuffer, file: ManifestFile = WINDOWS[0], rawFiles: ManifestFile[] = RAW) =>
+    fixtureSource([fixturePage(rawFiles)], { ...BUFFERS, [file.key]: buf }, { json: [], files: [] }, [fixturePage([file])]);
+
+  it("configures FILTERED_ORIGIN_SUMMARY_SPEC and keeps ORIGIN_SUMMARY_SPEC free of filtered_origin groups", () => {
+    expect(ORIGIN_SUMMARY_SPEC.groups.has("filtered_origin")).toBe(false);
+    expect(ORIGIN_SUMMARY_SPEC.groups.has("filtered_origin_series")).toBe(false);
+    expect([...FILTERED_ORIGIN_SUMMARY_SPEC.groups].sort()).toEqual([
+      "dim_totals",
+      "filtered_origin",
+      "filtered_origin_series",
+      "ins_source",
+    ]);
+    expect([...(FILTERED_ORIGIN_SUMMARY_SPEC.fields?.get("filtered_origin") ?? [])].sort()).toEqual([
+      "status:edge",
+      "status:oip",
+      "status:ost",
+      "status:overall",
+      "status:pop",
+      "status:url",
+    ]);
+    expect([...(FILTERED_ORIGIN_SUMMARY_SPEC.fields?.get("filtered_origin_series") ?? [])]).toEqual([
+      "status:overall",
+    ]);
+  });
+
+  it("matches raw DuckDB across all 7 sections for single-value status include without reading raw files", async () => {
+    const { list, buffers } = await makeWindowSummaries(["200", "404"]);
+    const s = fixtureSource([fixturePage(RAW)], buffers, { json: [], files: [] }, [fixturePage(list)]);
+    const params = body({
+      sections: PAGE_SECTIONS,
+      filters: status200,
+      bucket_minutes: 5,
+      timeseries_metric: "ttfb",
+      slow_urls_min_requests: 1,
+      slow_urls_limit: 100,
+      pop_latency_limit: 100,
+      ip_health_limit: 100,
+    });
+    const want = await rawFiltered(params);
+    const got = await originFromRollup("/api/origin/aggregates", params, s) as OriginAggregatesResponse;
+    expect(got).not.toBeNull();
+    expect(s.log.files.some((key) => RAW.some((f) => f.key === key))).toBe(false);
+    expect(got.has_data).toBe(want.has_data);
+
+    // summary
+    expect([got.summary.has_data, got.summary.total_misses, got.summary.total_passes, got.summary.origin_error_rate])
+      .toEqual([want.summary.has_data, want.summary.total_misses, want.summary.total_passes, want.summary.origin_error_rate]);
+    if (want.summary.has_data) {
+      for (const k of ["ottfb_p50_ms", "ottfb_p75_ms", "ottfb_p95_ms", "ottfb_p99_ms", "ottlb_p50_ms", "ottlb_p95_ms", "obytes_p50"] as const) {
+        if (want.summary[k] !== null) near(got.summary[k], want.summary[k], 0.15);
+      }
+    }
+
+    // timeseries (unsplit 5m)
+    expect(got.timeseries.series.map((p) => p.time)).toEqual(want.timeseries.series.map((p) => p.time));
+    got.timeseries.series.forEach((p, i) => {
+      expect(p.miss_count).toEqual(want.timeseries.series[i].miss_count);
+      near(p.value, want.timeseries.series[i].value, 0.2);
+    });
+
+    // slow_urls
+    const urlExact = (rows: typeof want.slow_urls.rows) => rows.map((r) => [r.url, r.requests]).toSorted();
+    expect(urlExact(got.slow_urls.rows)).toEqual(urlExact(want.slow_urls.rows));
+    const wantByUrl = new Map(want.slow_urls.rows.map((r) => [r.url, r]));
+    for (const row of got.slow_urls.rows) near(row.p50_ms, wantByUrl.get(row.url)!.p50_ms, 0.2);
+    const p50s = got.slow_urls.rows.map((r) => r.p50_ms!);
+    expect(p50s).toEqual(p50s.toSorted((a, b) => b - a));
+
+    // status_codes
+    expect(got.status_codes.rows.toSorted((a, b) => a.status - b.status))
+      .toEqual(want.status_codes.rows.toSorted((a, b) => a.status - b.status));
+
+    // path_breakdown
+    const legExact = (rows: typeof want.path_breakdown.rows) => rows.map((r) => [String(r.edge), r.requests]).toSorted();
+    expect(legExact(got.path_breakdown.rows)).toEqual(legExact(want.path_breakdown.rows));
+    expect(got.path_breakdown.shielding_detected).toBe(want.path_breakdown.shielding_detected);
+
+    // pop_latency
+    const popExact = (rows: typeof want.pop_latency.rows) => rows.map((r) => [r.pop, r.requests]).toSorted();
+    expect(popExact(got.pop_latency.rows)).toEqual(popExact(want.pop_latency.rows));
+
+    // ip_health
+    const ipExact = (rows: typeof want.ip_health.rows) => rows.map((r) => [r.oip, r.requests, r.error_pct]).toSorted();
+    expect(ipExact(got.ip_health.rows)).toEqual(ipExact(want.ip_health.rows));
+
+    // Unmatched status returns empty rather than leaking 200/404 rows.
+    const empty418 = await originFromRollup(
+      "/api/origin/aggregates",
+      body({ ...params, filters: { status: { mode: "include", values: ["418"] } } }),
+      s,
+    ) as OriginAggregatesResponse;
+    expect(empty418.has_data).toBe(false);
+    expect(empty418.summary.total_misses).toBe(0);
+    expect(empty418.timeseries.series).toEqual([]);
+    expect(empty418.slow_urls.rows).toEqual([]);
+    expect(empty418.status_codes.rows).toEqual([]);
+    expect(empty418.path_breakdown.rows).toEqual([]);
+    expect(empty418.pop_latency.rows).toEqual([]);
+    expect(empty418.ip_health.rows).toEqual([]);
+  }, 30_000);
+
+  it("serves mixed ottfb/ttfb status:oip rows from ttfb_hist under the COALESCE(ottfb, ttfb * 1e6) contract", async () => {
+    const win = WINDOWS[0];
+    const t0 = new Date(Date.parse(win.start));
+    const mixedHist = histBytes([
+      100_000, 100_000, 100_000, 100_000, 100_000,
+      300_000, 300_000, 300_000, 300_000, 300_000,
+    ]);
+    const buf = await writeFilteredOriginParquet([
+      ...ORIGIN_SOURCE_FIELDS.map((field) => ({ bundle: "dim_totals", bucket: t0, field, value: "ins_source", truncated: false })),
+      { bundle: "dim_totals", bucket: t0, field: "status:oip", value: "filtered_origin", truncated: false },
+      {
+        bundle: "filtered_origin",
+        bucket: t0,
+        field: "status:oip",
+        value: JSON.stringify(["200", "203.0.113.10"]),
+        requests: 10,
+        ost_total_count: 10,
+        ost_5xx_count: 2,
+        ttfb_hist: mixedHist,
+      },
+      {
+        bundle: "filtered_origin",
+        bucket: t0,
+        field: "status:oip",
+        value: JSON.stringify(["200", "-"]),
+        requests: 20,
+        ost_total_count: 20,
+        ost_5xx_count: 5,
+        ttfb_hist: mixedHist,
+      },
+    ]);
+    const got = await originFromRollup(
+      "/api/origin/aggregates",
+      body({ start_time: win.start, end_time: win.end, sections: ["ip_health"], filters: status200 }),
+      singleSummarySource(buf, win),
+    ) as OriginAggregatesResponse;
+    expect(got).not.toBeNull();
+    expect(got.ip_health.rows).toHaveLength(1);
+    expect(got.ip_health.rows[0]).toMatchObject({ oip: "203.0.113.10", requests: 10, error_pct: 20 });
+    near(got.ip_health.rows[0].p50_ms, 100, 0.15);
+    near(got.ip_health.rows[0].p95_ms, 300, 0.15);
+
+    // Residual also computes COALESCE(ottfb, ttfb * 1e6) for oip != "" && oip != "-" && ost IS NOT NULL.
+    const rawMixed = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 10 }, () => t0) },
+        { name: "status", type: "INT64", data: Array.from({ length: 10 }, () => BigInt(200)) },
+        { name: "cache", type: "STRING", data: Array.from({ length: 10 }, (_, i) => (i < 5 ? "MISS" : "HIT")) },
+        { name: "oip", type: "STRING", data: Array.from({ length: 10 }, () => "203.0.113.10") },
+        { name: "ost", type: "INT64", data: Array.from({ length: 10 }, (_, i) => BigInt(i < 2 ? 502 : 200)) },
+        { name: "ottfb", type: "DOUBLE", data: Array.from({ length: 10 }, (_, i) => (i < 5 ? 100_000 : null)) },
+        { name: "ttfb", type: "DOUBLE", data: Array.from({ length: 10 }, (_, i) => (i < 5 ? 0.9 : 0.3)) },
+      ],
+    });
+    const acc = createOriginFilteredResidual("200").accumulate(Date.parse(win.start), Date.parse(win.end));
+    await acc.add(rawMixed);
+    const resRollup = markCacheClassified(acc.finish());
+    const oipAgg = resRollup.filteredOrigin?.get("status:oip")?.get(JSON.stringify(["200", "203.0.113.10"]));
+    expect(oipAgg?.requests).toBe(10);
+    expect(oipAgg?.ostTotal).toBe(10);
+    expect(oipAgg?.ost5xx).toBe(2);
+    expect(oipAgg?.hists.ttfb?.count()).toBe(10);
+    near(oipAgg?.hists.ttfb?.quantile(0.5), 100_000, 0.15);
+    near(oipAgg?.hists.ttfb?.quantile(0.95), 300_000, 0.15);
+  });
+
+  it("sets APPROX_LOWER_BOUND_NOTE and lower_bound when status:url, status:pop, or status:oip are truncated", async () => {
+    const win = WINDOWS[0];
+    const t0 = new Date(Date.parse(win.start));
+    const h = histBytes(Array.from({ length: 12 }, () => 50_000));
+    const buf = await writeFilteredOriginParquet([
+      ...ORIGIN_SOURCE_FIELDS.map((field) => ({ bundle: "dim_totals", bucket: t0, field, value: "ins_source", truncated: false })),
+      { bundle: "dim_totals", bucket: t0, field: "status:url", value: "filtered_origin", truncated: true },
+      { bundle: "dim_totals", bucket: t0, field: "status:pop", value: "filtered_origin", truncated: true },
+      { bundle: "dim_totals", bucket: t0, field: "status:oip", value: "filtered_origin", truncated: true },
+      { bundle: "filtered_origin", bucket: t0, field: "status:url", value: JSON.stringify(["200", "/a"]), requests: 12, cache_state_v2_requests: 12, ttfb_hist: h },
+      { bundle: "filtered_origin", bucket: t0, field: "status:pop", value: JSON.stringify(["200", "IAD"]), requests: 12, cache_state_v2_requests: 12, ttfb_hist: h },
+      { bundle: "filtered_origin", bucket: t0, field: "status:oip", value: JSON.stringify(["200", "198.51.100.1"]), requests: 12, ost_total_count: 12, ost_5xx_count: 1, ttfb_hist: h },
+    ]);
+    const got = await originFromRollup(
+      "/api/origin/aggregates",
+      body({
+        start_time: win.start,
+        end_time: win.end,
+        sections: ["slow_urls", "pop_latency", "ip_health"],
+        slow_urls_min_requests: 1,
+        filters: status200,
+      }),
+      singleSummarySource(buf, win),
+    ) as OriginAggregatesResponse & { rollup: { approximate: string[]; lower_bound: string[] } };
+    expect(got).not.toBeNull();
+    expect(got.slow_urls).toMatchObject({ _approx: true, _approx_note: APPROX_LOWER_BOUND });
+    expect(got.pop_latency).toMatchObject({ _approx: true, _approx_note: APPROX_LOWER_BOUND });
+    expect(got.ip_health).toMatchObject({ _approx: true, _approx_note: APPROX_LOWER_BOUND });
+    expect(got.rollup.lower_bound.toSorted()).toEqual(["ip_health.requests", "pop_latency.requests", "slow_urls.requests"]);
+    expect(got.rollup.approximate).toContain("ip_health.error_pct");
+  });
+
+  it("folds status:ost values outside 100..599 to -1 and excludes null ost", async () => {
+    const win = WINDOWS[0];
+    const t0 = new Date(Date.parse(win.start));
+    const buf = await writeFilteredOriginParquet([
+      { bundle: "dim_totals", bucket: t0, field: "ost", value: "ins_source", truncated: false },
+      { bundle: "dim_totals", bucket: t0, field: "status:ost", value: "filtered_origin", truncated: false },
+      { bundle: "filtered_origin", bucket: t0, field: "status:ost", value: JSON.stringify(["200", "200"]), count: 5 },
+      { bundle: "filtered_origin", bucket: t0, field: "status:ost", value: JSON.stringify(["200", "-1"]), count: 3 },
+      { bundle: "filtered_origin", bucket: t0, field: "status:ost", value: JSON.stringify(["200", "999"]), count: 1 },
+      { bundle: "filtered_origin", bucket: t0, field: "status:ost", value: JSON.stringify(["200", "404"]), count: 1 },
+      { bundle: "filtered_origin", bucket: t0, field: "status:ost", value: JSON.stringify(["404", "502"]), count: 9 },
+    ]);
+    const got = await originFromRollup(
+      "/api/origin/aggregates",
+      body({ start_time: win.start, end_time: win.end, sections: ["status_codes"], filters: status200 }),
+      singleSummarySource(buf, win),
+    ) as OriginAggregatesResponse;
+    expect(got.status_codes).toEqual({
+      has_data: true,
+      rows: [
+        { status: 200, count: 5, pct: 50 },
+        { status: -1, count: 4, pct: 40 },
+        { status: 404, count: 1, pct: 10 },
+      ],
+    });
+
+    // Verify residual folds out-of-range ost to -1 and skips null ost.
+    const rawOst = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 5 }, () => t0) },
+        { name: "status", type: "INT64", data: Array.from({ length: 5 }, () => BigInt(200)) },
+        { name: "ost", type: "INT64", data: [BigInt(200), BigInt(0), BigInt(600), BigInt(99), null] },
+      ],
+    });
+    const acc = createOriginFilteredResidual("200").accumulate(Date.parse(win.start), Date.parse(win.end));
+    await acc.add(rawOst);
+    const ostMap = acc.finish().filteredOrigin?.get("status:ost");
+    expect(ostMap?.get(JSON.stringify(["200", "200"]))?.count).toBe(1);
+    expect(ostMap?.get(JSON.stringify(["200", "-1"]))?.count).toBe(3);
+    expect(ostMap?.size).toBe(2);
+  });
+
+  it("returns null without raw reads when dim_totals is missing, required status groups overflow, ins_source is stripped, or cache_state_v2 is stale", async () => {
+    const params = body({ sections: PAGE_SECTIONS, filters: status200, bucket_minutes: 5 });
+
+    const checkRejectAll = async (label: string, opts: Parameters<typeof rowsFromResidual>[2]) => {
+      const allBuffers: Record<string, ArrayBuffer> = { ...BUFFERS };
+      const allList: ManifestFile[] = [];
+      for (const w of WINDOWS) {
+        const wStart = Date.parse(w.start);
+        const wEnd = Date.parse(w.end);
+        const covered = RAW.filter((r) => Date.parse(r.start) < wEnd && Date.parse(r.end) > wStart);
+        const buf = await buildSummaryFromRaw(covered, ["200"], wStart, opts);
+        allBuffers[w.key] = buf;
+        allList.push({ ...w, size: buf.byteLength });
+      }
+      const s = fixtureSource([fixturePage(RAW)], allBuffers, { json: [], files: [] }, [fixturePage(allList)]);
+      expect(await originFromRollup("/api/origin/aggregates", params, s), label).toBeNull();
+      expect(s.log.files.some((key) => RAW.some((f) => f.key === key)), label).toBe(false);
+    };
+
+    await checkRejectAll("missing filtered_origin", { includeFilteredOrigin: false });
+    await checkRejectAll("missing filtered_origin_series", { includeFilteredOriginSeries: false });
+    await checkRejectAll("missing status:url dim_totals", { omitFields: ["filtered_origin/status:url"] });
+    await checkRejectAll("overflow status:overall", { truncatedFields: ["filtered_origin/status:overall"] });
+    await checkRejectAll("overflow status:edge", { truncatedFields: ["filtered_origin/status:edge"] });
+    await checkRejectAll("overflow status:ost", { truncatedFields: ["filtered_origin/status:ost"] });
+    await checkRejectAll("overflow series", { truncatedFields: ["filtered_origin_series/status:overall"] });
+    await checkRejectAll("stripped ins_source", { includeInsSource: false });
+    await checkRejectAll("stale cache_state_v2 on overall", { staleV2Field: "status:overall" });
+    await checkRejectAll("stale cache_state_v2 on series", { staleV2Field: "series" });
+  });
+
+  it("merges filtered_origin summaries with unsummarized tail minutes and replans only legacy windows", async () => {
+    const { list, buffers } = await makeWindowSummaries(["200"]);
+    const params = body({
+      sections: PAGE_SECTIONS,
+      filters: status200,
+      bucket_minutes: 5,
+      slow_urls_min_requests: 1,
+      pop_latency_limit: 100,
+      ip_health_limit: 100,
+    });
+    const full = await originFromRollup(
+      "/api/origin/aggregates",
+      params,
+      fixtureSource([fixturePage(RAW)], buffers, { json: [], files: [] }, [fixturePage(list)]),
+    ) as OriginAggregatesResponse;
+
+    // Unsummarized tail minutes use createOriginFilteredResidual.
+    const tailSource = fixtureSource([fixturePage(RAW)], buffers, { json: [], files: [] }, [fixturePage(list.slice(0, 6))]);
+    const tailGot = await originFromRollup("/api/origin/aggregates", params, tailSource) as OriginAggregatesResponse;
+    expect(tailGot).not.toBeNull();
+    expect(tailGot.summary).toEqual(full.summary);
+    expect(tailGot.status_codes).toEqual(full.status_codes);
+    expect(tailGot.path_breakdown).toEqual(full.path_breakdown);
+    expect(tailGot.pop_latency).toEqual(full.pop_latency);
+    expect(tailGot.ip_health).toEqual(full.ip_health);
+    expect(tailGot.slow_urls).toEqual(full.slow_urls);
+
+    // Mixed window where only window 0 lacks filtered_origin replans only window 0's raw files.
+    const mixed = await makeWindowSummaries(["200"], 0, { includeFilteredOrigin: false, includeFilteredOriginSeries: false });
+    const mixedSource = fixtureSource([fixturePage(RAW)], mixed.buffers, { json: [], files: [] }, [fixturePage(mixed.list)]);
+    const mixedGot = await originFromRollup("/api/origin/aggregates", params, mixedSource) as OriginAggregatesResponse;
+    expect(mixedGot).not.toBeNull();
+    expect(mixedGot.summary).toEqual(full.summary);
+    expect(mixedGot.status_codes).toEqual(full.status_codes);
+    expect(mixedGot.timeseries).toEqual(full.timeseries);
+    const w0Start = Date.parse(WINDOWS[0].start);
+    const w0End = Date.parse(WINDOWS[0].end);
+    const readRaw = mixedSource.log.files.filter((k) => RAW.some((f) => f.key === k));
+    expect(readRaw.length).toBeGreaterThan(0);
+    expect(readRaw.every((k) => {
+      const f = RAW.find((r) => r.key === k)!;
+      return Date.parse(f.start) < w0End && Date.parse(f.end) > w0Start;
+    })).toBe(true);
+  }, 30_000);
+
+  it("falls back to ORIGIN_STATUS_SLICE_SPEC for status_codes when filtered_origin is missing or overflows, and handles multi-value status", async () => {
+    const status200Codes = body({ sections: ["status_codes"], filters: status200 });
+    const multiCodes = body({ sections: ["status_codes"], filters: statusMulti });
+    const wantSingle = (await rawFiltered(status200Codes)).status_codes;
+    const wantMulti = (await rawFiltered(multiCodes)).status_codes;
+
+    // Multi-value status ["200","404"] uses R77 slices directly (and rejects non-status_codes).
+    const r77Source = fixtureSource([fixturePage(RAW)], BUFFERS, { json: [], files: [] }, [fixturePage(WINDOWS)]);
+    const gotMulti = await originFromRollup("/api/origin/aggregates", multiCodes, r77Source) as OriginAggregatesResponse;
+    expect(gotMulti.status_codes.rows.toSorted((a, b) => a.status - b.status))
+      .toEqual(wantMulti.rows.toSorted((a, b) => a.status - b.status));
+    expect(originRollupEligible("/api/origin/aggregates", body({ sections: ["status_codes", "summary"], filters: statusMulti }))).toBe(false);
+
+    // Single-value status:200 status_codes falls back to slices when filtered_origin is missing.
+    const gotFallbackMissing = await originFromRollup("/api/origin/aggregates", status200Codes, r77Source) as OriginAggregatesResponse;
+    expect(gotFallbackMissing.status_codes.rows.toSorted((a, b) => a.status - b.status))
+      .toEqual(wantSingle.rows.toSorted((a, b) => a.status - b.status));
+
+    // Single-value status:200 status_codes falls back to slices when filtered_origin/status:ost overflows.
+    const overflowBuffers = { ...BUFFERS };
+    const overflowList: ManifestFile[] = [];
+    for (const w of WINDOWS) {
+      const wStart = Date.parse(w.start);
+      const wEnd = Date.parse(w.end);
+      const covered = RAW.filter((r) => Date.parse(r.start) < wEnd && Date.parse(r.end) > wStart);
+      const acc = createOriginFilteredResidual("200").accumulate(wStart, wEnd);
+      for (const f of covered) await acc.add(BUFFERS[f.key]);
+      const extraRows = rowsFromResidual(markCacheClassified(acc.finish()), wStart, { truncatedFields: ["filtered_origin/status:ost"] });
+      const toBig = (v: number | null | undefined) => (v == null ? null : BigInt(v));
+      const mergedBuf = await editSummaryRows(BUFFERS[w.key], (existing) => [
+        ...existing,
+        ...extraRows
+          .filter((r) => r.value !== "ins_source")
+          .map((r) => ({
+            ...r,
+            requests: toBig(r.requests),
+            cache_state_v2_requests: toBig(r.cache_state_v2_requests),
+            count: toBig(r.count),
+            miss_requests: toBig(r.miss_requests),
+            pass_requests: toBig(r.pass_requests),
+            ost_5xx_count: toBig(r.ost_5xx_count),
+            ost_total_count: toBig(r.ost_total_count),
+          })),
+      ]);
+      overflowBuffers[w.key] = mergedBuf;
+      overflowList.push({ ...w, size: mergedBuf.byteLength });
+    }
+    const overflowSource = fixtureSource([fixturePage(RAW)], overflowBuffers, { json: [], files: [] }, [fixturePage(overflowList)]);
+    const gotFallbackOverflow = await originFromRollup("/api/origin/aggregates", status200Codes, overflowSource) as OriginAggregatesResponse;
+    expect(gotFallbackOverflow.status_codes.rows.toSorted((a, b) => a.status - b.status))
+      .toEqual(wantSingle.rows.toSorted((a, b) => a.status - b.status));
+    expect(overflowSource.log.files.some((k) => RAW.some((f) => f.key === k))).toBe(false);
+  });
+
+  it("round-trips filteredOrigin, filteredOriginSeries, and missRequestsKnown through serializeDecodedRollup and mergeRollups", async () => {
+    const w0 = WINDOWS[0];
+    const w1 = WINDOWS[1];
+    const b0 = await buildSummaryFromRaw(
+      RAW.filter((r) => Date.parse(r.start) < Date.parse(w0.end) && Date.parse(r.end) > Date.parse(w0.start)),
+      ["200"],
+      Date.parse(w0.start),
+    );
+    const b1 = await buildSummaryFromRaw(
+      RAW.filter((r) => Date.parse(r.start) < Date.parse(w1.end) && Date.parse(r.end) > Date.parse(w1.start)),
+      ["200"],
+      Date.parse(w1.start),
+      { nullMissSeries: true },
+    );
+    const d0 = (await decodeRollup(b0, 300_000, FILTERED_ORIGIN_SUMMARY_SPEC))!;
+    const d1 = (await decodeRollup(b1, 300_000, FILTERED_ORIGIN_SUMMARY_SPEC))!;
+    const rt0 = deserializeDecodedRollup(serializeDecodedRollup(d0), FILTERED_ORIGIN_SUMMARY_SPEC)!;
+    const rt1 = deserializeDecodedRollup(serializeDecodedRollup(d1), FILTERED_ORIGIN_SUMMARY_SPEC)!;
+    const merged = mergeRollups([rt0, rt1]);
+    const s0 = [...(rt0.filteredOriginSeries?.get("status:overall")?.get(JSON.stringify(["200", ""]))?.values() ?? [])];
+    const s1 = [...(rt1.filteredOriginSeries?.get("status:overall")?.get(JSON.stringify(["200", ""]))?.values() ?? [])];
+    expect(s0.length).toBeGreaterThan(0);
+    expect(s0.every((a) => a.missRequestsKnown === true)).toBe(true);
+    expect(s1.length).toBeGreaterThan(0);
+    expect(s1.every((a) => a.missRequestsKnown === false)).toBe(true);
+    const expectedReqs =
+      (rt0.filteredOrigin?.get("status:overall")?.get(JSON.stringify(["200", ""]))?.requests ?? 0) +
+      (rt1.filteredOrigin?.get("status:overall")?.get(JSON.stringify(["200", ""]))?.requests ?? 0);
+    expect(merged.filteredOrigin?.get("status:overall")?.get(JSON.stringify(["200", ""]))?.requests).toBe(expectedReqs);
+    expect(merged.present?.has("filtered_origin/status:overall")).toBe(true);
+    expect(merged.present?.has("filtered_origin_series/status:overall")).toBe(true);
   });
 });

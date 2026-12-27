@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
-import { isFixedRelativeRange, normalizeContentType, singleLowCardFilter } from "./rollup-sections";
+import { isFixedRelativeRange, normalizeContentType, originRollupSections, originStatusFilter, singleLowCardFilter } from "./rollup-sections";
 
 describe("normalizeContentType", () => {
   it.each([
@@ -238,5 +238,32 @@ describe("singleLowCardFilter range alignment and fixed relative ranges", () => 
     expect(isFixedRelativeRange(null, "2026-12-25T22:17:26Z")).toBe(false);
     expect(isFixedRelativeRange("24h", "")).toBe(false);
     expect(isFixedRelativeRange("24h", "not-a-date")).toBe(false);
+  });
+});
+
+describe("originStatusFilter and originRollupSections", () => {
+  it("normalizes exact non-negative integer status include filters", () => {
+    expect(originStatusFilter({ status: { mode: "include", values: ["200"] } })).toEqual(["200"]);
+    expect(originStatusFilter({ status: { mode: "include", values: ["404", "200", "200"] } })).toEqual(["200", "404"]);
+    expect(originStatusFilter({ status: { mode: "exclude", values: ["200"] } })).toBeNull();
+    expect(originStatusFilter({ status: { mode: "include", values: ["0200"] } })).toBeNull();
+    expect(originStatusFilter({ status: { mode: "include", values: ["20*"] } })).toBeNull();
+    expect(originStatusFilter({ status: { mode: "include", values: ["200"] }, pop: { mode: "include", values: ["IAD"] } })).toBeNull();
+    expect(originStatusFilter({ status: { mode: "include", values: ["200"] } }, { tier: { mode: "include", values: ["a"] } })).toBeNull();
+  });
+
+  it("limits filteredStatus timeseries to unsplit 5-minute multiples", () => {
+    const tables = ["summary", "slow_urls", "status_codes", "path_breakdown", "pop_latency", "ip_health"];
+    expect(originRollupSections({ metric: "ttfb", bucketMinutes: 5, splitByLeg: false, filteredStatus: true })).toEqual([
+      "timeseries",
+      ...tables,
+    ]);
+    expect(originRollupSections({ metric: "ttfb", bucketMinutes: 60, splitByLeg: false, filteredStatus: true })).toEqual([
+      "timeseries",
+      ...tables,
+    ]);
+    expect(originRollupSections({ metric: "ttfb", bucketMinutes: 1, splitByLeg: false, filteredStatus: true })).toEqual(tables);
+    expect(originRollupSections({ metric: "ttfb", bucketMinutes: 5, splitByLeg: true, filteredStatus: true })).toEqual(tables);
+    expect(originRollupSections({ metric: "ttlb", bucketMinutes: 5, splitByLeg: false, filteredStatus: true })).toEqual(tables);
   });
 });

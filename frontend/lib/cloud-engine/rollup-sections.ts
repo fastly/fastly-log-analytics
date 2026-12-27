@@ -38,19 +38,44 @@ export type OriginRollupSection =
  * The /origin aggregates sections summaries can answer for these options: every
  * table and the summary always, and the TTFB latency series (with or without a
  * leg split) only on whole-minute buckets that tile a day (summaries keep
- * 5-minute and per-minute series). OTTLB series fall back to raw SQL because
- * summaries do not store miss counts conditioned on OTTLB presence.
+ * 5-minute and per-minute series; `filtered_origin_series` keeps unsplit
+ * 5-minute series only). OTTLB series fall back to raw SQL because summaries do
+ * not store miss counts conditioned on OTTLB presence.
  */
 export function originRollupSections(options: {
   metric: string;
   bucketMinutes: number;
   splitByLeg?: boolean;
+  filteredStatus?: boolean;
 }): OriginRollupSection[] {
-  const { metric, bucketMinutes } = options;
-  const series = metric === "ttfb" && Number.isInteger(bucketMinutes) &&
+  const { metric, bucketMinutes, splitByLeg, filteredStatus } = options;
+  const wholeMinute = metric === "ttfb" && Number.isInteger(bucketMinutes) &&
     bucketMinutes > 0 && 1440 % bucketMinutes === 0;
+  const series = filteredStatus ? wholeMinute && !splitByLeg && bucketMinutes % 5 === 0 : wholeMinute;
   const tables: OriginRollupSection[] = ["summary", "slow_urls", "status_codes", "path_breakdown", "pop_latency", "ip_health"];
   return series ? ["timeseries", ...tables] : tables;
+}
+
+const ORIGIN_STATUS_CODE_RE = /^(?:0|[1-9]\d*)$/;
+
+/** Deduplicated, sorted exact non-negative integer `status` include values, or null if unsupported. */
+export function originStatusFilter(filters: unknown, customFilters?: unknown): string[] | null {
+  if (hasFilterValues(customFilters)) return null;
+  if (!filters || typeof filters !== "object" || Array.isArray(filters)) return null;
+  const active = Object.entries(filters as Record<string, unknown>).filter(
+    ([key, spec]) => key !== "filter_mode" && hasFilterValues({ [key]: spec }),
+  );
+  if (active.length !== 1) return null;
+  const [field, spec] = active[0];
+  if (field !== "status") return null;
+  const { mode, values } = (spec ?? {}) as { mode?: unknown; values?: unknown };
+  if (mode !== "include" || !Array.isArray(values) || values.length === 0) return null;
+  const normalized = new Set<string>();
+  for (const value of values) {
+    if (typeof value !== "string" || !ORIGIN_STATUS_CODE_RE.test(value)) return null;
+    normalized.add(value);
+  }
+  return [...normalized].sort();
 }
 
 /**

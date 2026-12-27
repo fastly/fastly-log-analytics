@@ -320,6 +320,10 @@ export type Rollup = {
   filteredNet?: Map<string, Map<string, RollupAgg>>;
   /** `filtered_net_series` rows: `"{filter_field}:{dim}"` → JSON `[status, dim_val]` or `[status, country_or_null, city]` → bucket start ms → sums. */
   filteredNetSeries?: Map<string, Map<string, Map<number, RollupAgg>>>;
+  /** `filtered_origin` rows: `"{filter_field}:{dim}"` → JSON `[status, dim_val]` or `[status, ""]` → sums. */
+  filteredOrigin?: Map<string, Map<string, RollupAgg>>;
+  /** `filtered_origin_series` rows: `"{filter_field}:{dim}"` → JSON `[status, ""]` → bucket start ms → sums. */
+  filteredOriginSeries?: Map<string, Map<string, Map<number, RollupAgg>>>;
   /** `value` `dim_totals` counts: field → requests over every value, kept or cut. */
   valueTotals?: Map<string, number>;
   /** `bins` `dim_totals` counts: field → requests (e.g. `verified_bot`). */
@@ -401,7 +405,7 @@ export type RollupSample = {
   rttUs: number | null;
 };
 
-const KEYED_GROUPS = new Set(["transport", "origin", "urls", "quality", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes", "filtered_rollups", "filtered_net", "filtered_net_series", "crawler_ua"]);
+const KEYED_GROUPS = new Set(["transport", "origin", "urls", "quality", "ins_url", "ins_ip", "ins_lat", "ins_asn", "shield_routes", "filtered_rollups", "filtered_net", "filtered_net_series", "filtered_origin", "filtered_origin_series", "crawler_ua"]);
 
 /**
  * One field of a `transport`, `origin`, `urls` or `quality` group, or null when
@@ -769,6 +773,8 @@ function guard(rollup: Rollup, loaded: ReadonlySet<string> | undefined): Rollup 
   unloaded("filteredValue", "filtered_value");
   unloaded("filteredNet", "filtered_net");
   unloaded("filteredNetSeries", "filtered_net_series");
+  unloaded("filteredOrigin", "filtered_origin");
+  unloaded("filteredOriginSeries", "filtered_origin_series");
   unloaded("valueTotals", "value", "dim_totals");
   unloaded("binsTotals", "dim_totals");
   unloaded("fieldIpSketches", "all_fields_ip");
@@ -1218,6 +1224,25 @@ export async function decodeRollup(
             const target = byBucket.get(t);
             if (target) addAgg(target, agg);
             else byBucket.set(t, sumAggs([agg]));
+          } else if (g === "filtered_origin") {
+            const root = (rollup.filteredOrigin ??= new Map());
+            const byVal = root.get(name) ?? new Map<string, RollupAgg>();
+            root.set(name, byVal);
+            const target = byVal.get(valKey);
+            if (target) addAgg(target, agg);
+            else byVal.set(valKey, sumAggs([agg]));
+          } else if (g === "filtered_origin_series") {
+            const t = bucketMs(bucket[i]);
+            if (t === null) return null;
+            if (name === "status:overall") agg.missRequestsKnown = missCol != null && missCol[i] != null;
+            const root = (rollup.filteredOriginSeries ??= new Map());
+            const byVal = root.get(name) ?? new Map<string, Map<number, RollupAgg>>();
+            root.set(name, byVal);
+            const byBucket = byVal.get(valKey) ?? new Map<number, RollupAgg>();
+            byVal.set(valKey, byBucket);
+            const target = byBucket.get(t);
+            if (target) addAgg(target, agg);
+            else byBucket.set(t, sumAggs([agg]));
           }
         }
     }
@@ -1535,6 +1560,25 @@ function mergeKept(
   if (filteredNetSeries) {
     const target = (out.filteredNetSeries ??= new Map());
     addSeries(target, filteredNetSeries, (field) => keep(`filtered_net_series/${field}`));
+  }
+  const filteredOrigin = own(rollup, "filteredOrigin");
+  if (filteredOrigin) {
+    const target = (out.filteredOrigin ??= new Map());
+    for (const [field, values] of filteredOrigin) {
+      if (!keep(`filtered_origin/${field}`)) continue;
+      const byVal = target.get(field) ?? new Map<string, RollupAgg>();
+      target.set(field, byVal);
+      for (const [value, agg] of values) {
+        const into = byVal.get(value) ?? emptyAgg();
+        byVal.set(value, into);
+        addAgg(into, agg);
+      }
+    }
+  }
+  const filteredOriginSeries = own(rollup, "filteredOriginSeries");
+  if (filteredOriginSeries) {
+    const target = (out.filteredOriginSeries ??= new Map());
+    addSeries(target, filteredOriginSeries, (field) => keep(`filtered_origin_series/${field}`));
   }
 }
 
@@ -1968,6 +2012,7 @@ function base64ToBytes(encoded: string): Uint8Array {
 
 type EncodedAgg = {
   s?: Record<string, number | null>;
+  mk?: boolean;
   l?: string;
   h?: Partial<Record<keyof RollupHists, string>>;
   sk?: Partial<Record<keyof RollupSketches, string>>;
@@ -2010,6 +2055,8 @@ type EncodedRollup = {
   filteredValue?: [string, [string, [number, Record<string, number | null>][]][]][];
   filteredNet?: [string, [string, EncodedAgg][]][];
   filteredNetSeries?: [string, [string, [number, EncodedAgg][]][]][];
+  filteredOrigin?: [string, [string, EncodedAgg][]][];
+  filteredOriginSeries?: [string, [string, [number, EncodedAgg][]][]][];
   valueTotals?: [string, number | null][];
   binsTotals?: [string, number | null][];
 };
@@ -2029,6 +2076,7 @@ function encodeAgg(agg: RollupAgg): EncodedAgg {
     }
   }
   if (sums) out.s = sums;
+  if (agg.missRequestsKnown !== undefined) out.mk = agg.missRequestsKnown;
   if (agg.label !== null) out.l = agg.label;
   let hists: Partial<Record<keyof RollupHists, string>> | undefined;
   for (let i = 0; i < HIST_KEYS.length; i++) {
@@ -2063,6 +2111,7 @@ function decodeAgg(raw: EncodedAgg): RollupAgg {
       if (key in raw.s) agg[key] = decodeNum(raw.s[key]);
     }
   }
+  if (typeof raw.mk === "boolean") agg.missRequestsKnown = raw.mk;
   if (typeof raw.l === "string") agg.label = raw.l;
   if (raw.h) {
     for (const key of HIST_KEYS) {
@@ -2272,6 +2321,17 @@ export function serializeDecodedRollup(rollup: Rollup): ArrayBuffer {
   if (filteredNetSeries && filteredNetSeries.size > 0) {
     payload.filteredNetSeries = encodeSeriesMap(filteredNetSeries);
   }
+  const filteredOrigin = own(rollup, "filteredOrigin");
+  if (filteredOrigin && filteredOrigin.size > 0) {
+    payload.filteredOrigin = [...filteredOrigin].map(([field, values]) => [
+      field,
+      [...values].map(([v, agg]) => [v, encodeAgg(agg)]),
+    ]);
+  }
+  const filteredOriginSeries = own(rollup, "filteredOriginSeries");
+  if (filteredOriginSeries && filteredOriginSeries.size > 0) {
+    payload.filteredOriginSeries = encodeSeriesMap(filteredOriginSeries);
+  }
   const valueTotals = own(rollup, "valueTotals");
   if (valueTotals && valueTotals.size > 0) {
     payload.valueTotals = [...valueTotals].map(([k, n]) => [k, encodeNum(n)]);
@@ -2453,6 +2513,16 @@ export function deserializeDecodedRollup(
     rollup.filteredNet = fnMap;
   }
   if (raw.filteredNetSeries) rollup.filteredNetSeries = decodeSeriesMap(raw.filteredNetSeries);
+  if (raw.filteredOrigin) {
+    const foMap = new Map<string, Map<string, RollupAgg>>();
+    for (const [field, values] of raw.filteredOrigin) {
+      const vMap = new Map<string, RollupAgg>();
+      for (const [v, agg] of values) vMap.set(v, decodeAgg(agg));
+      foMap.set(field, vMap);
+    }
+    rollup.filteredOrigin = foMap;
+  }
+  if (raw.filteredOriginSeries) rollup.filteredOriginSeries = decodeSeriesMap(raw.filteredOriginSeries);
   if (raw.valueTotals) {
     rollup.valueTotals = new Map(raw.valueTotals.map(([k, n]) => [k, decodeNum(n)]));
   }
@@ -3407,6 +3477,8 @@ export function markCacheClassified(rollup: Rollup): Rollup {
   for (const values of rollup.filteredValue?.values() ?? []) for (const buckets of values.values()) for (const sums of buckets.values()) mark(sums);
   for (const values of rollup.filteredNet?.values() ?? []) for (const agg of values.values()) mark(agg);
   markKeyed(rollup.filteredNetSeries);
+  for (const values of rollup.filteredOrigin?.values() ?? []) for (const agg of values.values()) mark(agg);
+  markKeyed(rollup.filteredOriginSeries);
   if (rollup.overview) mark(rollup.overview);
   if (rollup.waterfall) mark(rollup.waterfall);
   return rollup;
