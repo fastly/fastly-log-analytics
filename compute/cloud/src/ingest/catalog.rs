@@ -544,6 +544,10 @@ struct Preparing {
     day_replaced_rows: BTreeMap<i64, u64>,
     #[serde(default)]
     empty_raw_hours: BTreeMap<i64, bool>,
+    #[serde(default)]
+    summary_totals: BTreeMap<i64, u64>,
+    #[serde(default)]
+    summary_added: BTreeMap<i64, u64>,
 }
 
 const MAX_PROOF_BLOCKS: usize = 16_384;
@@ -695,6 +699,8 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
             day_proofs_done: false,
             day_replaced_rows: BTreeMap::new(),
             empty_raw_hours: BTreeMap::new(),
+            summary_totals: BTreeMap::new(),
+            summary_added: BTreeMap::new(),
         });
     let pending = |work: &mut Preparing| -> Result<Value, String> {
         work.touched = runtime.now();
@@ -825,12 +831,20 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
         }
     }
     for hour in &hours {
+        let mut seen_summary_keys = BTreeSet::new();
         let entries = files
             .iter()
-            .filter(|file| !is_day_compact(&file.key))
+            .filter(|file| !is_day_compact(&file.key) && file_hour(&file.key) == Some(*hour))
             .map(|file| (false, file))
-            .chain(summaries.iter().map(|file| (true, file)))
-            .filter(|(_, file)| file_hour(&file.key) == Some(*hour))
+            .chain(
+                summaries
+                    .iter()
+                    .filter(|file| {
+                        file_hour(&file.key) == Some(*hour)
+                            && seen_summary_keys.insert(file.key.as_str())
+                    })
+                    .map(|file| (true, file)),
+            )
             .collect::<Vec<_>>();
         let mut offset = work.offsets.get(hour).copied().unwrap_or(0);
         while offset < entries.len().max(1) {
@@ -876,6 +890,7 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
                     .map(|(_, file)| (file.key.clone(), committed_at.clone()))
                     .collect(),
             };
+            let mut added_not_in_parent = 0u64;
             if let Some(reference) = previous {
                 let max_parent_gen = if work.blocks.contains_key(hour) {
                     generation
@@ -897,6 +912,18 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
                 }) {
                     return Err("catalog_parent_invalid".into());
                 }
+                added_not_in_parent = {
+                    let parent_summary_keys: BTreeSet<&str> = parent
+                        .summaries
+                        .iter()
+                        .map(|file| file.key.as_str())
+                        .collect();
+                    block
+                        .summaries
+                        .iter()
+                        .filter(|file| !parent_summary_keys.contains(file.key.as_str()))
+                        .count() as u64
+                };
                 let mut merged = block.clone();
                 merged.previous = parent.previous;
                 let old_keys = parent
@@ -945,8 +972,23 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
             }
             block.files.sort_by(|a, b| a.key.cmp(&b.key));
             block.summaries.sort_by(|a, b| a.key.cmp(&b.key));
+            block.summaries.dedup_by(|a, b| a.key == b.key);
             let key = put(store, &block)?;
             work.blocks.insert(*hour, Reference { key, generation });
+            if block.previous.is_none() {
+                work.summary_totals
+                    .insert(*hour, block.summaries.len() as u64);
+                work.summary_added.remove(hour);
+            } else if let Some(total) = work.summary_totals.get_mut(hour) {
+                *total = total
+                    .checked_add(added_not_in_parent)
+                    .ok_or("catalog_rows_overflow")?;
+            } else {
+                let added = work.summary_added.entry(*hour).or_insert(0);
+                *added = added
+                    .checked_add(added_not_in_parent)
+                    .ok_or("catalog_rows_overflow")?;
+            }
             offset = end.max(1);
             work.offsets.insert(*hour, offset);
             let has_hourly_files = entries.iter().any(|(summary, _)| !*summary);
@@ -1093,14 +1135,23 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
                             .ok_or("catalog_rows_overflow")?;
                     }
                 }
-                let added = summaries
-                    .iter()
-                    .filter(|file| file_hour(&file.key) == Some(*hour))
-                    .count() as u64;
-                if let Some(count) = index.summary_counts.get_mut(hour) {
+                if let Some(total) = work.summary_totals.get(hour).copied() {
+                    index.summary_counts.insert(*hour, total);
+                } else if let Some(count) = index.summary_counts.get_mut(hour) {
+                    let added = match work.summary_added.get(hour).copied() {
+                        Some(added) => added,
+                        None => summaries
+                            .iter()
+                            .filter(|file| file_hour(&file.key) == Some(*hour))
+                            .map(|file| file.key.as_str())
+                            .collect::<BTreeSet<_>>()
+                            .len() as u64,
+                    };
                     *count = count.checked_add(added).ok_or("catalog_rows_overflow")?;
                 } else if !index.hours.contains_key(hour) {
-                    index.summary_counts.insert(*hour, added);
+                    index
+                        .summary_counts
+                        .insert(*hour, work.summary_added.get(hour).copied().unwrap_or(0));
                 }
                 if work.empty_raw_hours.get(hour) == Some(&true) {
                     index.empty_raw_hours.insert(*hour);
@@ -3578,6 +3629,214 @@ mod tests {
         let blk_big_b = read_block(&wm_b);
         assert_eq!(blk_big_b.files.len(), 1);
         assert!(blk_big_b.previous.is_some());
+    }
+
+    #[test]
+    fn summary_counts_deduplicate_and_backfill_without_drift() {
+        let svc = test_service();
+        let hour = 1_800_000_000i64;
+        let day = day_start(hour);
+        let rt = MockRt {
+            kv: RefCell::new(BTreeMap::new()),
+            objects: RefCell::new(BTreeMap::new()),
+            remaining: Cell::new(200),
+            gets: Cell::new(0),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mk_sum = |i: i64| {
+            Output {
+            key: format!(
+                "processed/summary/request/year=2027/month=01/day=15/hour=08/summary={}-{}-s{i}-n1.parquet",
+                hour + i,
+                hour + i + 1
+            ),
+            rows: 1,
+            bytes: 100,
+            md5: "0123456789abcdef0123456789abcdef".into(),
+            metadata: None,
+        }
+        };
+        let read_day = |wm: &Value| -> Day {
+            let day_key = wm["catalog"]["days"][day.to_string()].as_str().unwrap();
+            serde_json::from_slice(&rt.objects.borrow()[day_key]).unwrap()
+        };
+        let rewrite_day = |wm: &mut Value, mutate: &dyn Fn(&mut Day)| {
+            let mut day_obj = read_day(wm);
+            mutate(&mut day_obj);
+            let body = serde_json::to_vec(&day_obj).unwrap();
+            let digest = compute_common::crypto::sha256_hex(&body);
+            let key = format!("{}processed/_catalog/{digest}.json", scope(&svc));
+            rt.objects.borrow_mut().insert(key.clone(), body);
+            wm["catalog"]["days"][day.to_string()] = json!(key);
+        };
+
+        let s0 = mk_sum(0);
+        let s1 = mk_sum(1);
+        let mut wm = json!({});
+
+        // Duplicate summary within a single commit counts once.
+        wm = prepare_reserving(
+            &store,
+            &wm,
+            "dup-in-commit",
+            "v2",
+            &[],
+            &[s0.clone(), s0.clone()],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        let day_obj = read_day(&wm);
+        assert_eq!(day_obj.summary_counts.get(&hour).copied(), Some(1));
+        let blk: Block =
+            serde_json::from_slice(&rt.objects.borrow()[&day_obj.hours[&hour].key]).unwrap();
+        assert_eq!(blk.summaries.len(), 1);
+
+        // Re-committing an existing summary does not drift summary_counts.
+        let gets_before = rt.gets.get();
+        wm = prepare_reserving(
+            &store,
+            &wm,
+            "recommit",
+            "v2",
+            &[],
+            std::slice::from_ref(&s0),
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(read_day(&wm).summary_counts.get(&hour).copied(), Some(1));
+        // Only Day + parent Block reads, no extra chain walk.
+        assert_eq!(rt.gets.get() - gets_before, 2);
+
+        // Overlapping commit adds only the new summary key.
+        wm = prepare_reserving(
+            &store,
+            &wm,
+            "overlap",
+            "v2",
+            &[],
+            &[s0.clone(), s1.clone()],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(read_day(&wm).summary_counts.get(&hour).copied(), Some(2));
+
+        // Pre-existing single-block hour missing summary_counts is backfilled.
+        rewrite_day(&mut wm, &|d| {
+            d.summary_counts.remove(&hour);
+        });
+        wm = prepare_reserving(
+            &store,
+            &wm,
+            "backfill",
+            "v2",
+            &[],
+            std::slice::from_ref(&s0),
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(read_day(&wm).summary_counts.get(&hour).copied(), Some(2));
+
+        // Pre-existing single-block hour with drifted count self-heals.
+        rewrite_day(&mut wm, &|d| {
+            d.summary_counts.insert(hour, 99);
+        });
+        wm = prepare_reserving(
+            &store,
+            &wm,
+            "heal",
+            "v2",
+            &[],
+            std::slice::from_ref(&s0),
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(read_day(&wm).summary_counts.get(&hour).copied(), Some(2));
+
+        // Split multi-block hour deduplicates against parent.summaries without extra GETs.
+        let mut wm_split = json!({});
+        let sums_512: Vec<Output> = (0..MAX_BLOCK_SUMMARIES as i64).map(mk_sum).collect();
+        wm_split = prepare_reserving(
+            &store,
+            &wm_split,
+            "s-512",
+            "v2",
+            &[],
+            &sums_512,
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        let s512 = mk_sum(MAX_BLOCK_SUMMARIES as i64);
+        let gets_before = rt.gets.get();
+        wm_split = prepare_reserving(
+            &store,
+            &wm_split,
+            "s-overlap-split",
+            "v2",
+            &[],
+            &[s0.clone(), s512],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(rt.gets.get() - gets_before, 2);
+        assert_eq!(
+            read_day(&wm_split).summary_counts.get(&hour).copied(),
+            Some(MAX_BLOCK_SUMMARIES as u64 + 1)
+        );
+        wm_split = prepare_reserving(
+            &store,
+            &wm_split,
+            "s-dup-after-split",
+            "v2",
+            &[],
+            std::slice::from_ref(&s0),
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            read_day(&wm_split).summary_counts.get(&hour).copied(),
+            Some(MAX_BLOCK_SUMMARIES as u64 + 1)
+        );
+
+        // Missing summary_counts on a multi-block hour stays absent rather than writing a partial count.
+        rewrite_day(&mut wm_split, &|d| {
+            d.summary_counts.remove(&hour);
+        });
+        wm_split = prepare_reserving(
+            &store,
+            &wm_split,
+            "s-no-partial-backfill",
+            "v2",
+            &[],
+            std::slice::from_ref(&s0),
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        assert!(!read_day(&wm_split).summary_counts.contains_key(&hour));
     }
 
     #[test]

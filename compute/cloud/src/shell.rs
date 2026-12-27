@@ -653,6 +653,7 @@ pub struct Shell<'a, R: Runtime, S: StateStore> {
     assets: &'a [Asset],
     trace: std::cell::RefCell<Trace>,
     timings: std::cell::RefCell<Vec<(&'static str, std::time::Duration)>>,
+    catalog_stats: std::cell::Cell<Option<crate::ingest::catalog::discovery::WalkStats>>,
     active_service_cache: std::cell::RefCell<Option<Option<crate::admin::Service>>>,
 }
 
@@ -681,6 +682,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             assets,
             trace: Default::default(),
             timings: Default::default(),
+            catalog_stats: Default::default(),
             active_service_cache: Default::default(),
         }
     }
@@ -783,6 +785,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
 
     pub fn handle(&self, request: &Request) -> Response {
         self.trace.take();
+        self.catalog_stats.set(None);
         self.active_service_cache.take();
         if !self.front_authorized(request) {
             return error(403, "Front authentication required");
@@ -804,7 +807,11 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         let response = self.record_request(request, response, started, vcpu);
         let mut timing = vec![("app", started.elapsed())];
         timing.append(&mut self.timings.borrow_mut());
-        response.server_timing(&timing)
+        let response = response.server_timing(&timing);
+        match self.catalog_stats.take() {
+            Some(stats) => response.append_server_timing(&stats.format_server_timing()),
+            None => response,
+        }
     }
 
     fn record_request(
@@ -1574,9 +1581,10 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         }
                     }
                     "/api/files" => {
-                        let result = self.timed("list", || {
-                            api::files(self.runtime, &service, query, started)
+                        let (result, stats) = self.timed("list", || {
+                            api::files_with_stats(self.runtime, &service, query, started)
                         });
+                        self.catalog_stats.set(stats);
                         let unforked_complete = result.as_ref().is_ok_and(|value| {
                             value["complete"].as_bool() == Some(true)
                                 && value.get("next_cursor").is_none_or(Value::is_null)
@@ -4735,7 +4743,13 @@ mod tests {
 
     #[test]
     fn responses_carry_server_timing_with_app_auth_and_list_phases() {
-        let platform = platform(true);
+        let mut platform = platform(true);
+        platform
+            .secrets
+            .insert("fos_ak.PRIVATE_ACCESS".into(), "test-ak-sentinel".into());
+        platform
+            .secrets
+            .insert("fos_sk.PRIVATE_SECRET".into(), "test-sk-sentinel".into());
         seed_bootstrap_service(&platform);
         let (state, cookie) = signed_bootstrap_state(Role::Admin);
         let shell = Shell::new(&platform, &state, &[]);
@@ -4765,6 +4779,30 @@ mod tests {
         let timing = asset.headers.get("server-timing").expect("server-timing");
         assert!(metric(timing, "app"), "{timing}");
         assert!(!timing.contains("auth;") && !timing.contains("list;"));
+
+        let catalog_files = shell.handle(&bootstrap_request(
+            concat!(
+                "/api/files",
+                "?dataset=request&from=2026-11-01T00:00:00Z&to=2026-11-01T01:00:00Z"
+            ),
+            Some(&format!("fla_session={cookie}")),
+        ));
+        let timing = catalog_files
+            .headers
+            .get("server-timing")
+            .expect("server-timing");
+        assert!(timing.starts_with("app;dur="), "{timing}");
+        assert!(
+            timing.contains(
+                "cat_fs;desc=0, cat_hb;desc=0, cat_blk;desc=0, cat_stop;desc=done, cat_fk;desc=0, cat_n;desc=0"
+            ),
+            "{timing}"
+        );
+        assert!(!timing.contains("fixtureService"), "{timing}");
+        assert!(!timing.contains("fixture-bucket"), "{timing}");
+        assert!(!timing.contains("test-ak-sentinel"), "{timing}");
+        assert!(!timing.contains("test-sk-sentinel"), "{timing}");
+        assert!(!timing.contains("processed/"), "{timing}");
     }
 
     #[test]
