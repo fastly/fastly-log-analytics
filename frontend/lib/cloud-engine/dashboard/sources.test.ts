@@ -22,6 +22,7 @@ import {
   rollupCacheVersion,
   updateDashboardCacheIdentity,
 } from "./sources";
+import { resetDirectReads } from "../direct-reads";
 import { FILTERED_CACHE_NAME } from "./filtered-cache";
 import { rangedReadsOnly } from "./test-fixtures";
 import { MissingCloudFileError } from "./file-errors";
@@ -34,6 +35,7 @@ import {
 } from "./file-store";
 
 afterEach(() => {
+  resetDirectReads();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });

@@ -43,4 +43,11 @@ export function flushDirectReads(): void {
   }).catch(() => {});
 }
 
+export function resetDirectReads(): void {
+  clearTimeout(timer);
+  timer = undefined;
+  pending = {};
+  endpoint = "/api/telemetry/query";
+}
+
 globalThis.addEventListener?.("pagehide", flushDirectReads);
