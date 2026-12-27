@@ -17,7 +17,8 @@ use crate::{
     telemetry::{
         self, billing_rollup, compact,
         flush::{self as log_flush, ClearError, FlushStatus, FlushTarget},
-        write_log, LogBuffer, LogKind, OperationalLogSettings, Tier, WritableLogKind,
+        fos_billing_rollup, write_log, LogBuffer, LogKind, OperationalLogSettings, Tier,
+        WritableLogKind,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -387,7 +388,7 @@ fn step_history<R: Runtime>(
             job.status = "purging".into();
         }
     }
-    if job.status == "purging" && room(3) {
+    if job.status == "purging" && room(if job.kind == "fos_usage" { 4 } else { 3 }) {
         let front = runtime
             .config("front_service_id")?
             .filter(|id| !id.is_empty())
@@ -395,27 +396,36 @@ fn step_history<R: Runtime>(
         let token = runtime
             .secret(&store.service.fastly_token_ref)?
             .ok_or("fastly_token_missing")?;
-        let path = format!(
-            "/service/{}/purge/fla-fos-ops-{}",
-            transport::encode(&front),
-            job.kind
-        );
-        let response = runtime.admin_api(ApiRequest {
-            method: "POST",
-            path: &path,
-            query: "",
-            token: &token,
-            body: None,
-            timeout: transport::request_timeout(
-                transport::FASTLY_API_TIMEOUT,
-                runtime.admin_elapsed(store.started),
-            ),
-        })?;
-        if (200..300).contains(&response.status) {
-            job.status = "complete".into();
-            job.error = None;
-        } else {
-            job.error = Some(format!("purge_status_{}", response.status));
+        let encoded_front = transport::encode(&front);
+        let mut tags = vec![format!("fla-fos-ops-{}", job.kind)];
+        if job.kind == "fos_usage" {
+            tags.push(format!("fla-fos-ops-{}", fos_billing_rollup::DATASET));
+        }
+        let mut purge_error = None;
+        for tag in tags {
+            let path = format!("/service/{encoded_front}/purge/{tag}");
+            let response = runtime.admin_api(ApiRequest {
+                method: "POST",
+                path: &path,
+                query: "",
+                token: &token,
+                body: None,
+                timeout: transport::request_timeout(
+                    transport::FASTLY_API_TIMEOUT,
+                    runtime.admin_elapsed(store.started),
+                ),
+            })?;
+            if !(200..300).contains(&response.status) {
+                purge_error = Some(format!("purge_status_{}", response.status));
+                break;
+            }
+        }
+        match purge_error {
+            None => {
+                job.status = "complete".into();
+                job.error = None;
+            }
+            Some(err) => job.error = Some(err),
         }
     }
     if (job.status.clone(), job.deleted, job.error.clone()) != before {
@@ -1651,46 +1661,63 @@ fn compact_stage<R: Runtime>(
     let before = runtime.admin_remaining_calls();
     // `TAIL + 2` leaves `TAIL + 1` (4) calls after `log_compact`'s trailing state CAS, keeping
     // `backend_requests_used <= 28` out of 32.
-    let compacted_through = match compact::log_compact(store, &cdn_key, settings, TAIL + 2) {
-        Ok(report) => {
-            row.listed = report.sources;
-            row.files = u64::from(report.chunks);
-            row.rows = report.rows;
-            row.bytes = report.bytes_written;
-            row.deleted = report.deleted;
-            row.more_pending = report.more_pending;
-            row.error = report.errors.first().cloned();
-            if report.chunks > 0 || report.deleted > 0 || report.failed > 0 {
-                row.outcome = if report.more_pending {
-                    "partial"
-                } else {
-                    "done"
-                };
-            } else if row.error.is_some() {
-                row.outcome = "error";
-            } else if report.more_pending {
-                row.outcome = "partial";
+    let (compacted_through, fos_compacted_through) =
+        match compact::log_compact(store, &cdn_key, settings, TAIL + 2) {
+            Ok(report) => {
+                row.listed = report.sources;
+                row.files = u64::from(report.chunks);
+                row.rows = report.rows;
+                row.bytes = report.bytes_written;
+                row.deleted = report.deleted;
+                row.more_pending = report.more_pending;
+                row.error = report.errors.first().cloned();
+                if report.chunks > 0 || report.deleted > 0 || report.failed > 0 {
+                    row.outcome = if report.more_pending {
+                        "partial"
+                    } else {
+                        "done"
+                    };
+                } else if row.error.is_some() {
+                    row.outcome = "error";
+                } else if report.more_pending {
+                    row.outcome = "partial";
+                }
+                (report.compacted_through, report.fos_compacted_through)
             }
-            report.compacted_through
-        }
-        Err(error) => {
-            row.outcome = "error";
-            row.error = Some(error);
-            None
-        }
-    };
+            Err(error) => {
+                row.outcome = "error";
+                row.error = Some(error);
+                (None, None)
+            }
+        };
     // A kind that cannot compact stays pending for weeks, so only a clean backlog defers it.
-    if (!row.more_pending || row.error.is_some()) && store.service.delete_after {
-        if let BillingChain::Inline(prepared) = chain_billing_rollup(
-            store,
-            settings,
-            compacted_through,
-            worker_metrics,
-            usage_rows,
-            &mut row,
-        ) {
-            if runtime.vcpu_ms() < billing_rollup::START_VCPU_MS {
-                roll_up_billing(store, &cdn_key, prepared, &mut row);
+    if !row.more_pending || row.error.is_some() {
+        if store.service.delete_after {
+            if let BillingChain::Inline(prepared) = chain_billing_rollup(
+                store,
+                settings,
+                compacted_through,
+                worker_metrics,
+                usage_rows,
+                &mut row,
+            ) {
+                if runtime.vcpu_ms() < billing_rollup::START_VCPU_MS {
+                    roll_up_billing(store, &cdn_key, prepared, &mut row);
+                }
+            }
+        }
+        if telemetry::effective_dev_telemetry(runtime) {
+            if let FosBillingChain::Inline(prepared) = chain_fos_billing_rollup(
+                store,
+                settings,
+                fos_compacted_through,
+                worker_metrics,
+                usage_rows,
+                &mut row,
+            ) {
+                if runtime.vcpu_ms() < fos_billing_rollup::START_VCPU_MS {
+                    roll_up_fos_billing(store, &cdn_key, prepared, &mut row);
+                }
             }
         }
     }
@@ -1836,15 +1863,11 @@ fn record_billing(
                 "done"
             };
         }
-        let mut details = json!({"billing_rollup": {
+        let summary = json!({
             "parts": report.parts, "sources": report.sources,
             "bytes": report.bytes, "deleted": report.deleted,
-        }});
-        if let Some((passes, vcpu_ms)) = workers {
-            details["passes"] = passes.into();
-            details["worker_vcpu_ms"] = vcpu_ms.into();
-        }
-        row.details = Some(details);
+        });
+        merge_stage_details(row, "billing_rollup", summary, workers);
     }
     if let Some(error) = report.errors.into_iter().next() {
         if !progressed && row.outcome == "idle" {
@@ -1852,6 +1875,164 @@ fn record_billing(
         }
         row.error.get_or_insert(error);
     }
+}
+
+enum FosBillingChain {
+    Handled,
+    NotReady,
+    Inline(fos_billing_rollup::Prepared),
+}
+
+fn roll_up_fos_billing<R: Runtime>(
+    store: &Store<'_, R>,
+    cdn_key: &str,
+    prepared: fos_billing_rollup::Prepared,
+    row: &mut StageRow,
+) {
+    match fos_billing_rollup::fos_billing_rollup_with_state(store, cdn_key, TAIL + 2, prepared) {
+        Ok(report) => record_fos_billing(row, report, None),
+        Err(error) => {
+            row.outcome = "error";
+            row.error = Some(error);
+        }
+    }
+}
+
+fn chain_fos_billing_rollup<R: Runtime>(
+    store: &Store<'_, R>,
+    settings: &OperationalLogSettings,
+    compacted_through: Option<i64>,
+    worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
+    usage_rows: &mut Vec<Value>,
+    row: &mut StageRow,
+) -> FosBillingChain {
+    let runtime = store.runtime;
+    let prepared = match fos_billing_rollup::check_backlog(runtime, settings, compacted_through) {
+        Ok(Some(prepared)) if prepared.backlogged => prepared,
+        Ok(Some(prepared)) => return FosBillingChain::Inline(prepared),
+        Ok(None) => return FosBillingChain::NotReady,
+        Err(error) => {
+            row.outcome = "error";
+            row.error = Some(error);
+            return FosBillingChain::Handled;
+        }
+    };
+    let mut total = fos_billing_rollup::FosBillingReport::default();
+    let mut passes = 0u32;
+    let mut worker_vcpu = 0u64;
+    while passes < MAX_COMPACT_PASSES && enough(runtime, 1) {
+        let left =
+            crate::ingest::storage::WALL_STOP.saturating_sub(runtime.admin_elapsed(store.started));
+        if left < MIN_COMPACT_PASS_WALL {
+            break;
+        }
+        let body = json!({
+            "maintenance": "fos_billing_rollup",
+            "service": store.service,
+            "settings": settings,
+            "wall_ms": left.as_millis() as u64,
+            "compacted_through": compacted_through,
+        });
+        let requests = [(crate::ingest::worker::PATH.to_owned(), body)];
+        let reply = runtime
+            .worker_dispatch(&requests, left + COMPACT_REPLY_MARGIN)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Err("fos_billing_worker_reply_missing".into()));
+        if matches!(&reply, Err(err) if crate::shell::is_worker_dispatch_forbidden(err)) {
+            break;
+        }
+        passes += 1;
+        worker_metrics.push(telemetry::execution::WorkerExecutionMetrics::from_reply(
+            "fos_billing_rollup",
+            None,
+            reply.as_ref().ok(),
+        ));
+        let report = reply.and_then(|reply| {
+            worker_vcpu += reply["vcpu_ms"].as_u64().unwrap_or(0);
+            collect_usage_rows(&reply, usage_rows);
+            if reply["status"] != "ok" {
+                return Err(reply["error"]
+                    .as_str()
+                    .unwrap_or("fos_billing_worker_failed")
+                    .to_owned());
+            }
+            fos_billing_rollup::FosBillingReport::deserialize(&reply["report"])
+                .map_err(|e| e.to_string())
+        });
+        let next = match report {
+            Ok(next) => next,
+            Err(error) => {
+                total.errors.push(error);
+                total.more_pending = true;
+                break;
+            }
+        };
+        let progressed = next.parts > 0 || next.deleted > 0;
+        total.parts += next.parts;
+        total.sources += next.sources;
+        total.bytes += next.bytes;
+        total.deleted += next.deleted;
+        total.more_pending = next.more_pending;
+        total.errors.extend(next.errors);
+        if !progressed || next.conflict || !total.more_pending || !total.errors.is_empty() {
+            break;
+        }
+    }
+    if passes == 0 {
+        return FosBillingChain::Inline(prepared);
+    }
+    record_fos_billing(row, total, Some((passes, worker_vcpu)));
+    FosBillingChain::Handled
+}
+
+fn record_fos_billing(
+    row: &mut StageRow,
+    report: fos_billing_rollup::FosBillingReport,
+    workers: Option<(u32, u64)>,
+) {
+    let progressed = report.parts > 0 || report.deleted > 0;
+    if progressed || workers.is_some() {
+        row.more_pending |= report.more_pending;
+        if row.outcome != "error" {
+            row.outcome = if !progressed && !report.errors.is_empty() {
+                "error"
+            } else if row.more_pending {
+                "partial"
+            } else {
+                "done"
+            };
+        }
+        let summary = json!({
+            "parts": report.parts, "sources": report.sources,
+            "bytes": report.bytes, "deleted": report.deleted,
+        });
+        merge_stage_details(row, "fos_billing_rollup", summary, workers);
+    }
+    if let Some(error) = report.errors.into_iter().next() {
+        if !progressed && row.outcome == "idle" {
+            row.outcome = "error";
+        }
+        row.error.get_or_insert(error);
+    }
+}
+
+fn merge_stage_details(row: &mut StageRow, key: &str, value: Value, workers: Option<(u32, u64)>) {
+    let mut details = match row.details.take() {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    details.insert(key.to_owned(), value);
+    if let Some((passes, vcpu_ms)) = workers {
+        let prev_passes = details.get("passes").and_then(Value::as_u64).unwrap_or(0);
+        let prev_vcpu = details
+            .get("worker_vcpu_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        details.insert("passes".into(), (prev_passes + u64::from(passes)).into());
+        details.insert("worker_vcpu_ms".into(), (prev_vcpu + vcpu_ms).into());
+    }
+    row.details = Some(Value::Object(details));
 }
 
 /// Worker passes one maintenance turn may chain, for compaction or a billing backlog. Each is a
@@ -5379,6 +5560,18 @@ mod tests {
             .kv
             .borrow_mut()
             .insert("logs:billing_state".into(), json!({"days": days.clone()}));
+        let mut months = serde_json::Map::new();
+        for day in (today - 31)..=closed_last {
+            let t = time::OffsetDateTime::from_unix_timestamp(day * 86_400).unwrap();
+            months.insert(
+                format!("{:04}-{:02}", t.year(), u8::from(t.month())),
+                json!({"days": {}, "part": null, "complete": true}),
+            );
+        }
+        rt.base
+            .kv
+            .borrow_mut()
+            .insert("logs:fos_billing_state".into(), json!({"months": months}));
 
         let mut service: Service = serde_json::from_value(json!({
             "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
@@ -5416,6 +5609,7 @@ mod tests {
         assert!(compact_stage(&store, &settings, &mut metrics, &mut usage_rows).is_none());
         assert_eq!(count("logs:compact_state"), 1);
         assert_eq!(count("logs:billing_state"), 1);
+        assert_eq!(count("logs:fos_billing_state"), 1);
         assert_eq!(rt.worker_calls.get(), 0);
 
         days.insert(
@@ -6833,5 +7027,335 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn compact_stage_chains_fos_billing_without_delete_after_and_skips_when_dev_telemetry_off() {
+        use std::cell::RefCell;
+
+        struct FosBillingStageRt {
+            base: TestRt,
+            dev_telemetry: &'static str,
+            dispatched: RefCell<Vec<String>>,
+        }
+        impl crate::setup::SetupStores for FosBillingStageRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.base.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.base.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for FosBillingStageRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                if k == "dev_telemetry" {
+                    return Ok(Some(self.dev_telemetry.into()));
+                }
+                self.base.config(k)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                self.base.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.base.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn admin_get(&self, k: &str) -> Result<Option<Record>, String> {
+                self.base.admin_get(k)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.base.admin_cas(k, g, v)
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                self.base.admin_fos(request)
+            }
+            fn worker_dispatch(
+                &self,
+                requests: &[(String, Value)],
+                _: Duration,
+            ) -> Vec<Result<Value, String>> {
+                for (_, body) in requests {
+                    if let Some(m) = body["maintenance"].as_str() {
+                        self.dispatched.borrow_mut().push(m.to_owned());
+                    }
+                }
+                vec![Ok(json!({
+                    "status": "ok",
+                    "vcpu_ms": 15,
+                    "usage": [],
+                    "report": {
+                        "parts": 1, "sources": 3, "bytes": 120, "deleted": 0,
+                        "more_pending": false, "conflict": false, "errors": []
+                    }
+                }))]
+            }
+        }
+
+        let day_label = |day: i64| {
+            let t = time::OffsetDateTime::from_unix_timestamp(day * 86_400).unwrap();
+            format!("{:04}-{:02}-{:02}", t.year(), u8::from(t.month()), t.day())
+        };
+        let make_rt = |dev_telemetry: &'static str| {
+            let rt = FosBillingStageRt {
+                base: TestRt::default(),
+                dev_telemetry,
+                dispatched: RefCell::new(Vec::new()),
+            };
+            let now = rt.now() as i64;
+            let today = now.div_euclid(86_400);
+            let closed_last = (now - 2 * 3600).div_euclid(86_400) - 1;
+            let mut done = serde_json::Map::new();
+            let mut checked = serde_json::Map::new();
+            for kind in LogKind::ALL {
+                done.insert(kind.as_str().to_owned(), json!(closed_last));
+                for day in (today - 2)..=today {
+                    checked.insert(format!("{}:{}", kind.as_str(), day_label(day)), json!(now));
+                }
+            }
+            rt.base.kv.borrow_mut().insert(
+                "logs:compact_state".into(),
+                json!({"done": done, "checked": checked}),
+            );
+            rt
+        };
+        let mut service: Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        service.delete_after = false;
+        let settings = OperationalLogSettings::default();
+
+        // Runs when delete_after == false and dev_telemetry == "1".
+        let rt_on = make_rt("1");
+        let store_on = Store {
+            runtime: &rt_on,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut metrics = Vec::new();
+        let mut usage_rows = Vec::new();
+        let row = compact_stage(&store_on, &settings, &mut metrics, &mut usage_rows)
+            .expect("fos_billing_rollup should run when delete_after is false");
+        assert_eq!(*rt_on.dispatched.borrow(), vec!["fos_billing_rollup"]);
+        assert_eq!(row.outcome, "done");
+        assert_eq!(
+            row.details.as_ref().unwrap()["fos_billing_rollup"]["parts"],
+            1
+        );
+
+        // Skipped when effective_dev_telemetry is false.
+        let rt_off = make_rt("0");
+        let store_off = Store {
+            runtime: &rt_off,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        assert!(compact_stage(&store_off, &settings, &mut metrics, &mut usage_rows).is_none());
+        assert!(rt_off.dispatched.borrow().is_empty());
+    }
+
+    #[test]
+    fn step_history_purges_fos_billing_tag_for_fos_usage() {
+        use std::cell::RefCell;
+
+        struct PurgeRt {
+            base: TestRt,
+            paths: RefCell<Vec<String>>,
+            fail_second: bool,
+        }
+        impl crate::setup::SetupStores for PurgeRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.base.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.base.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for PurgeRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                if k == "front_service_id" {
+                    return Ok(Some("front-1".into()));
+                }
+                self.base.config(k)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                if name == "tok" {
+                    return Ok(Some("tok-value".into()));
+                }
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                self.base.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.base.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn admin_get(&self, k: &str) -> Result<Option<Record>, String> {
+                self.base.admin_get(k)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.base.admin_cas(k, g, v)
+            }
+            fn admin_api(
+                &self,
+                request: ApiRequest<'_>,
+            ) -> Result<crate::admin::ApiResponse, String> {
+                self.paths.borrow_mut().push(request.path.to_owned());
+                let idx = self.paths.borrow().len();
+                let status = if self.fail_second && idx == 2 {
+                    500
+                } else {
+                    200
+                };
+                Ok(crate::admin::ApiResponse {
+                    status,
+                    body: Value::Null,
+                    retry_after: None,
+                })
+            }
+        }
+
+        let service: Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let settings = OperationalLogSettings::default();
+        let make_job = |kind: &str| HistoryJob {
+            kind: kind.into(),
+            older_than_days: None,
+            cutoff_ts: 0,
+            status: "purging".into(),
+            actor: "admin".into(),
+            deleted: 0,
+            error: None,
+            started_at: 0,
+            updated_at: 0,
+        };
+
+        // fos_usage purges both fos_usage and fos_billing tags.
+        let rt = PurgeRt {
+            base: TestRt::default(),
+            paths: RefCell::new(Vec::new()),
+            fail_second: false,
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut job = make_job("fos_usage");
+        step_history(&rt, &store, &settings, &mut job, None, 0).unwrap();
+        assert_eq!(job.status, "complete");
+        assert_eq!(job.error, None);
+        assert_eq!(
+            *rt.paths.borrow(),
+            vec![
+                "/service/front-1/purge/fla-fos-ops-fos_usage",
+                "/service/front-1/purge/fla-fos-ops-fos_billing",
+            ]
+        );
+
+        // If the second purge fails, job stays purging with error.
+        let rt_fail = PurgeRt {
+            base: TestRt::default(),
+            paths: RefCell::new(Vec::new()),
+            fail_second: true,
+        };
+        let store_fail = Store {
+            runtime: &rt_fail,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut job_fail = make_job("fos_usage");
+        step_history(&rt_fail, &store_fail, &settings, &mut job_fail, None, 0).unwrap();
+        assert_eq!(job_fail.status, "purging");
+        assert_eq!(job_fail.error.as_deref(), Some("purge_status_500"));
+
+        // Other kinds purge only their own tag.
+        let rt_other = PurgeRt {
+            base: TestRt::default(),
+            paths: RefCell::new(Vec::new()),
+            fail_second: false,
+        };
+        let store_other = Store {
+            runtime: &rt_other,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut job_other = make_job("ingest_files");
+        step_history(&rt_other, &store_other, &settings, &mut job_other, None, 0).unwrap();
+        assert_eq!(job_other.status, "complete");
+        assert_eq!(
+            *rt_other.paths.borrow(),
+            vec!["/service/front-1/purge/fla-fos-ops-ingest_files"]
+        );
     }
 }

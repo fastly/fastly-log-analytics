@@ -76,6 +76,8 @@ pub struct CompactReport {
     pub errors: Vec<String>,
     /// Committed `ingest_files` `done` day when `logs:compact_state` was read without a CAS conflict.
     pub compacted_through: Option<i64>,
+    /// Committed `fos_usage` `done` day when `logs:compact_state` was read without a CAS conflict.
+    pub fos_compacted_through: Option<i64>,
 }
 
 /// Which window files a reader skips (`covered`) or must read (`read`) given a listing.
@@ -1494,6 +1496,7 @@ pub fn log_compact<R: Runtime>(
     };
     if committed {
         report.compacted_through = state.done.get(LogKind::IngestFiles.as_str()).copied();
+        report.fos_compacted_through = state.done.get(LogKind::FosUsage.as_str()).copied();
     }
     report.backend_calls = started_with.saturating_sub(runtime.admin_remaining_calls());
     Ok(report)

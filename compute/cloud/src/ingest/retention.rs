@@ -740,6 +740,19 @@ pub fn datasets(
         format!("{scope}meta/cron-runs/"),
         cron_days,
     ));
+    let fos_usage_days = settings
+        .retention_days_by_kind
+        .get(LogKind::FosUsage.as_str())
+        .copied()
+        .unwrap_or_else(|| LogKind::FosUsage.default_retention_days());
+    out.push((
+        format!("ops:{}", crate::telemetry::fos_billing_rollup::DATASET),
+        format!(
+            "{scope}processed/ops/{}/",
+            crate::telemetry::fos_billing_rollup::DATASET
+        ),
+        fos_usage_days,
+    ));
     out
 }
 
@@ -2732,5 +2745,34 @@ mod tests {
             "pq/meta/cron-runs/../cloud_dr_state.json",
             "pq/"
         ));
+    }
+
+    #[test]
+    fn fos_billing_is_appended_last_with_fos_usage_retention() {
+        let service =
+            crate::ingest::worker::worker_service("svc", "us-east-1", "logs", "pq/").unwrap();
+        let mut settings = crate::telemetry::OperationalLogSettings::default();
+        settings
+            .retention_days_by_kind
+            .insert("fos_usage".into(), 19);
+        let datasets = super::datasets(&service, &settings);
+        let len = datasets.len();
+        assert!(len >= 2);
+        assert_eq!(datasets[len - 2].0, "meta:cron_runs");
+        assert_eq!(datasets[len - 1].0, "ops:fos_billing");
+        assert_eq!(datasets[len - 1].1, "pq/processed/ops/fos_billing/");
+        assert_eq!(datasets[len - 1].2, 19);
+        let key = "pq/processed/ops/fos_billing/year=2026/month=10/day=31/hour=23/window=100-200-billing0123456789abcdef-n3.parquet";
+        assert!(super::safe_key(key, "pq/"));
+        let expected_end = time::Date::from_calendar_date(2026, time::Month::November, 1)
+            .unwrap()
+            .with_hms(0, 0, 0)
+            .unwrap()
+            .assume_utc()
+            .unix_timestamp();
+        assert_eq!(
+            super::folder_end(key, &datasets[len - 1].1),
+            Some(expected_end)
+        );
     }
 }
