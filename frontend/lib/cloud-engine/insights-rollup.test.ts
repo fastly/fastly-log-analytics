@@ -2198,6 +2198,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     unbundledHourStartsMs?: number[];
     omitInlineSummaries?: boolean;
     rawTruncatedOverMs?: number;
+    overlappingDayBundlesOnSuperset?: boolean;
     summaryIncomplete?: boolean;
     tailRawIncomplete?: boolean;
     legacy?: boolean;
@@ -2305,16 +2306,18 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
 
     const rawCalls: string[] = [];
     const summaryCalls: string[] = [];
+    const fetchedKeys: string[] = [];
 
     // Simulates compute/cloud discovery.rs `enter_day`: emits a day_bundle whenever
     // the full UTC day fits inside [from, to], otherwise emits hour_bundles for that day.
-    const summariesForRange = (fromMs: number, toMs: number) => {
+    const summariesForRange = (fromMs: number, toMs: number, allowOverlappingDays = false) => {
       const coveredDays = new Set<number>();
       const out = [];
       for (const db of dayBundles) {
         const s = Date.parse(db.start);
         const e = Date.parse(db.end);
-        if (s >= fromMs && e <= toMs && !dayHasMissingHour(s)) {
+        const matches = allowOverlappingDays ? e > fromMs && s < toMs : s >= fromMs && e <= toMs;
+        if (matches && !dayHasMissingHour(s)) {
           out.push(db);
           coveredDays.add(s);
         }
@@ -2341,7 +2344,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
             return { files: [], next_cursor: null, complete: false };
           }
           return {
-            files: summariesForRange(fromMs, toMs),
+            files: summariesForRange(fromMs, toMs, options.overlappingDayBundlesOnSuperset && toMs - fromMs > DAY),
             next_cursor: null,
             complete: true,
           };
@@ -2373,10 +2376,11 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
         };
       },
       async fetchFile(key: string) {
+        fetchedKeys.push(key);
         return { bytes: bufs[key], cached: false };
       },
     };
-    return { src, rawCalls, summaryCalls };
+    return { src, rawCalls, summaryCalls, fetchedKeys };
   }
 
   it("answers 8-day insights from view=summary without listing 8 days of raw files when raw would truncate", async () => {
@@ -2557,6 +2561,252 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
         && p.get("to") === new Date(MID_HOUR_END).toISOString();
     });
     expect(hasTail).toBe(true);
+  });
+
+  it("fetches only active sub-day halves for rolling multi-day boundary day bundles", async () => {
+    const END = Date.UTC(2025, 0, 9, 6, 0, 0);
+    const { src, rawCalls, summaryCalls, fetchedKeys } = makeMultiDayServer({
+      endMs: END,
+      dayCount: 9,
+      overlappingDayBundlesOnSuperset: true,
+      rawTruncatedOverMs: 2 * HOUR,
+    });
+    const result = await insightsFromRollup(
+      withSettings({
+        ...body,
+        end_time: new Date(END).toISOString(),
+        clamp_end: new Date(END).toISOString(),
+        window_size_hrs: 24,
+        baseline_hours: 168,
+        earliest_log_at: new Date(Date.UTC(2025, 0, 1, 6, 0, 0)).toISOString(),
+      }),
+      [],
+      src,
+      signal,
+    );
+    expect(result).not.toBeNull();
+    expect(rawCalls).toHaveLength(0);
+    // 1 superset + [Jan 1 06:00Z, Jan 2 00:00Z] + 2 halves for Jan 8 + [Jan 9 00:00Z, Jan 9 06:00Z].
+    const sliceRanges = summaryCalls.slice(1).map((url) => {
+      const p = new URL(url, "http://x").searchParams;
+      return [p.get("from"), p.get("to")];
+    }).sort();
+    expect(sliceRanges).toEqual([
+      [new Date(Date.UTC(2025, 0, 1, 6, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 2, 0, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 8, 0, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 8, 6, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 8, 6, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 9, 0, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 9, 0, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 9, 6, 0, 0)).toISOString()],
+    ]);
+    for (let h = 6; h < 24; h++) {
+      const hh = String(h).padStart(2, "0");
+      expect(fetchedKeys.some((k) => k.includes(`day=01/hour_bundle=${hh}-`))).toBe(true);
+      expect(fetchedKeys.some((k) => k.includes(`day=08/hour_bundle=${hh}-`))).toBe(true);
+    }
+    for (let h = 0; h < 6; h++) {
+      const hh = String(h).padStart(2, "0");
+      expect(fetchedKeys.some((k) => k.includes(`day=01/hour_bundle=${hh}-`))).toBe(false);
+      expect(fetchedKeys.some((k) => k.includes(`day=08/hour_bundle=${hh}-`))).toBe(true);
+      expect(fetchedKeys.some((k) => k.includes(`day=09/hour_bundle=${hh}-`))).toBe(true);
+    }
+  });
+
+  it("replaces day bundles safely when boundaries fall inside the first or last hour or second", async () => {
+    // Subcase A: 00:15 on day 1 and 23:45 on day 2 each produce a single strictly sub-day slice.
+    const END_MIN = Date.UTC(2025, 0, 2, 23, 45, 0);
+    const serverMin = makeMultiDayServer({
+      endMs: END_MIN,
+      dayCount: 2,
+      overlappingDayBundlesOnSuperset: true,
+      rawTruncatedOverMs: 2 * HOUR,
+    });
+    const resMin = await insightsFromRollup(
+      withSettings({
+        ...body,
+        end_time: new Date(END_MIN).toISOString(),
+        clamp_end: new Date(END_MIN).toISOString(),
+        window_size_hrs: 23.75,
+        baseline_hours: 23.75,
+        earliest_log_at: new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString(),
+      }),
+      [],
+      serverMin.src,
+      signal,
+    );
+    expect(resMin).not.toBeNull();
+    expect(serverMin.summaryCalls.slice(1).map((url) => {
+      const p = new URL(url, "http://x").searchParams;
+      return [p.get("from"), p.get("to")];
+    }).sort()).toEqual([
+      [new Date(Date.UTC(2025, 0, 1, 0, 15, 0)).toISOString(), new Date(Date.UTC(2025, 0, 2, 0, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 2, 0, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 2, 23, 45, 0)).toISOString()],
+    ]);
+    for (let h = 1; h < 24; h++) {
+      const hh = String(h).padStart(2, "0");
+      expect(serverMin.fetchedKeys.some((k) => k.includes(`day=01/hour_bundle=${hh}-`))).toBe(true);
+    }
+    for (let h = 0; h < 23; h++) {
+      const hh = String(h).padStart(2, "0");
+      expect(serverMin.fetchedKeys.some((k) => k.includes(`day=02/hour_bundle=${hh}-`))).toBe(true);
+    }
+    expect(serverMin.fetchedKeys.some((k) => k.includes("day=01/hour_bundle=00-"))).toBe(false);
+    expect(serverMin.fetchedKeys.some((k) => k.includes("day=02/hour_bundle=23-"))).toBe(false);
+    expect(serverMin.rawCalls.map((url) => {
+      const p = new URL(url, "http://x").searchParams;
+      return [p.get("from"), p.get("to")];
+    }).sort()).toEqual([
+      [new Date(Date.UTC(2025, 0, 1, 0, 15, 0)).toISOString(), new Date(Date.UTC(2025, 0, 1, 1, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 2, 23, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 2, 23, 45, 0)).toISOString()],
+    ]);
+
+    // Subcase B: boundaries within 1s before UTC midnight split safely without re-returning day bundles.
+    const END_SEC = Date.UTC(2025, 0, 2, 23, 59, 59, 500);
+    const serverSec = makeMultiDayServer({
+      endMs: END_SEC,
+      dayCount: 3,
+      overlappingDayBundlesOnSuperset: true,
+      rawTruncatedOverMs: 2 * HOUR,
+    });
+    const resSec = await insightsFromRollup(
+      withSettings({
+        ...body,
+        end_time: new Date(END_SEC).toISOString(),
+        clamp_end: new Date(END_SEC).toISOString(),
+        window_size_hrs: 24,
+        baseline_hours: 24,
+        earliest_log_at: new Date(Date.UTC(2024, 11, 31, 0, 0, 0)).toISOString(),
+      }),
+      [],
+      serverSec.src,
+      signal,
+    );
+    expect(resSec).not.toBeNull();
+    const secSlices = serverSec.summaryCalls.slice(1).map((url) => {
+      const p = new URL(url, "http://x").searchParams;
+      return [p.get("from"), p.get("to")];
+    }).sort();
+    expect(secSlices).toEqual([
+      [new Date(Date.UTC(2024, 11, 31, 23, 59, 59)).toISOString(), new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 1, 12, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 1, 12, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 2, 0, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 2, 0, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 2, 12, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 2, 12, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 3, 0, 0, 0)).toISOString()],
+    ]);
+    for (let h = 0; h < 23; h++) {
+      const hh = String(h).padStart(2, "0");
+      expect(serverSec.fetchedKeys.some((k) => k.includes(`day=01/hour_bundle=${hh}-`))).toBe(true);
+      expect(serverSec.fetchedKeys.some((k) => k.includes(`day=02/hour_bundle=${hh}-`))).toBe(true);
+    }
+    expect(serverSec.fetchedKeys.some((k) => k.includes("day=01/hour_bundle=23-"))).toBe(false);
+    expect(serverSec.fetchedKeys.some((k) => k.includes("day=02/hour_bundle=23-"))).toBe(false);
+  });
+
+  it("merges multiple boundaries inside the same day bundle without dropping needed hours", async () => {
+    // All 3 boundaries inside Jan 1 when superset returned a day_bundle: split at fromWindow inside [06:00Z, 18:00Z] to avoid reusing the exact superset listing.
+    const END_SAME = Date.UTC(2025, 0, 1, 18, 0, 0);
+    const serverForced = makeMultiDayServer({
+      endMs: END_SAME,
+      dayCount: 1,
+      rawTruncatedOverMs: 2 * HOUR,
+    });
+    let firstSummary = true;
+    const forcedSrc = {
+      ...serverForced.src,
+      async fetchJson(url: string) {
+        const p = new URL(url, "http://x").searchParams;
+        if (p.get("view") === "summary" && firstSummary) {
+          firstSummary = false;
+          serverForced.summaryCalls.push(url);
+          return {
+            files: [{
+              key: "processed/summary_bundle/request/year=2025/month=01/day=01/day_bundle=c24-n1600-h0000000000000001.parquet",
+              start: new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString(),
+              end: new Date(Date.UTC(2025, 0, 2, 0, 0, 0)).toISOString(),
+              size: sampleDayBuf.byteLength,
+              rows: 1600,
+              kind: "day" as const,
+              sources: 24,
+            }],
+            next_cursor: null,
+            complete: true,
+          };
+        }
+        return serverForced.src.fetchJson(url);
+      },
+    };
+    const resForced = await insightsFromRollup(
+      withSettings({
+        ...body,
+        end_time: new Date(END_SAME).toISOString(),
+        clamp_end: new Date(END_SAME).toISOString(),
+        window_size_hrs: 6,
+        baseline_hours: 6,
+        earliest_log_at: new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString(),
+      }),
+      [],
+      forcedSrc,
+      signal,
+    );
+    expect(serverForced.summaryCalls.slice(1).map((url) => {
+      const p = new URL(url, "http://x").searchParams;
+      return [p.get("from"), p.get("to")];
+    }).sort()).toEqual([
+      [new Date(Date.UTC(2025, 0, 1, 6, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 1, 12, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 1, 12, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 1, 18, 0, 0)).toISOString()],
+    ]);
+    expect(serverForced.rawCalls).toEqual([]);
+    expect(resForced).not.toBeNull();
+    for (let h = 6; h < 18; h++) {
+      const hh = String(h).padStart(2, "0");
+      expect(serverForced.fetchedKeys.some((k) => k.includes(`day=01/hour_bundle=${hh}-`))).toBe(true);
+    }
+    for (const h of [0, 1, 2, 3, 4, 5, 18, 19, 20, 21, 22, 23]) {
+      const hh = String(h).padStart(2, "0");
+      expect(serverForced.fetchedKeys.some((k) => k.includes(`day=01/hour_bundle=${hh}-`))).toBe(false);
+    }
+
+    // Two boundaries in Jan 1 where the active span rounds to the full day: splits cleanly at fromWindow.
+    const END_FULL = Date.UTC(2025, 0, 2, 0, 0, 0, 500);
+    const serverFull = makeMultiDayServer({
+      endMs: END_FULL,
+      dayCount: 2,
+      overlappingDayBundlesOnSuperset: true,
+      rawTruncatedOverMs: 2 * HOUR,
+    });
+    const resFull = await insightsFromRollup(
+      withSettings({
+        ...body,
+        end_time: new Date(END_FULL).toISOString(),
+        clamp_end: new Date(END_FULL).toISOString(),
+        window_size_hrs: 12,
+        baseline_hours: 12,
+        earliest_log_at: new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString(),
+      }),
+      [],
+      serverFull.src,
+      signal,
+    );
+    expect(resFull).not.toBeNull();
+    expect(serverFull.rawCalls.map((url) => {
+      const p = new URL(url, "http://x").searchParams;
+      return [p.get("from"), p.get("to")];
+    }).sort()).toEqual([
+      [new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 1, 1, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 1, 12, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 1, 13, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 2, 0, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 2, 0, 0, 1)).toISOString()],
+    ]);
+    expect(serverFull.summaryCalls.slice(1).map((url) => {
+      const p = new URL(url, "http://x").searchParams;
+      return [p.get("from"), p.get("to")];
+    }).sort()).toEqual([
+      [new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 1, 12, 0, 1)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 1, 12, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 2, 0, 0, 0)).toISOString()],
+      [new Date(Date.UTC(2025, 0, 2, 0, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 2, 0, 0, 1)).toISOString()],
+    ]);
+    for (let h = 1; h < 24; h++) {
+      if (h === 12) continue;
+      const hh = String(h).padStart(2, "0");
+      expect(serverFull.fetchedKeys.some((k) => k.includes(`day=01/hour_bundle=${hh}-`))).toBe(true);
+    }
   });
 
   it("falls back cleanly to null when the uncovered residual tail raw listing is truncated", async () => {
