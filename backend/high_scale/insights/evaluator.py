@@ -917,12 +917,6 @@ def _evaluate(
         window_mask = int(row.get("window_mask") or 0)
         for h, cached_h in cached_hour_entries.items():
             if h in returned_by_h or cached_h.get("empty"):
-                if h in returned_by_h:
-                    combined_hours[h] = (
-                        combined_hours[h][0],
-                        combined_hours[h][1],
-                        cached_h.get("coverage_shapes_sig"),
-                    )
                 continue
             hour_mask = int(cached_h.get("captured") or 0)
             hour_insight_mask = int(cached_h.get("insight_mask") or 0)
@@ -1104,22 +1098,11 @@ def _evaluate(
         for row in rows:
             by_hour.setdefault(int(str(row["hour"])), []).append(row)
         expected_shapes = set(ROLLUP_SHAPES)
-        _COVERAGE_SHAPES_SIG = ",".join(sorted(expected_shapes))
+        coverage_shapes_sig = ",".join(sorted(expected_shapes))
         for h in uncached_hours:
             h_rows = by_hour.get(h, [])
             raw_count = hour_rows_map.get(h, 0)
             raw_cs = hour_cs_map.get(h, "0")
-            sig = hour_sig_map.get(h)
-            if is_real_ch and sig == _COVERAGE_SHAPES_SIG and raw_count > 0:
-                h_rows = [
-                    {
-                        "shape": shape,
-                        "hour": h,
-                        "covered_rows": raw_count,
-                        "batch_checksum": int(raw_cs),
-                    }
-                    for shape in expected_shapes
-                ]
             if raw_count == 0 and not h_rows:
                 _INSIGHTS_HOUR_COVERAGE_CACHE[
                     _hour_coverage_key(service.service_id, client_tok, del_gen, h, raw_count, raw_cs, table)
@@ -1135,11 +1118,16 @@ def _evaluate(
                 _INSIGHTS_HOUR_COVERAGE_CACHE[
                     _hour_coverage_key(service.service_id, client_tok, del_gen, h, raw_count, raw_cs, table)
                 ] = h_rows
-                if is_real_ch and sig != _COVERAGE_SHAPES_SIG and not bypass_history_cache:
+                if (
+                    is_real_ch
+                    and raw_count > 0
+                    and hour_sig_map.get(h) != coverage_shapes_sig
+                    and not bypass_history_cache
+                ):
                     from backend.high_scale.postgres_control.insights_hour_cache import store_coverage_shapes_sig
 
                     store_coverage_shapes_sig(
-                        service.service_id, del_gen, table, h, raw_count, raw_cs, _COVERAGE_SHAPES_SIG
+                        service.service_id, del_gen, table, h, raw_count, raw_cs, coverage_shapes_sig
                     )
         combined = [*cached_rows, *rows]
         if cache_key is not None:
@@ -1220,6 +1208,35 @@ def _evaluate(
                 int(h): str(cs)
                 for h, cs in zip(history[0].get("hours") or [], history[0].get("hour_checksums") or [], strict=False)
             }
+            hour_sig_map = {
+                int(h): sig
+                for h, sig in zip(history[0].get("hours") or [], history[0].get("hour_sigs") or [], strict=False)
+            }
+            coverage_shapes_sig = ",".join(sorted(ROLLUP_SHAPES))
+
+            def _cached_cov_entry(h: int) -> list[dict[str, Any]] | None:
+                if bypass_history_cache:
+                    return None
+                raw_count = hour_rows_map.get(h, 0)
+                raw_cs = hour_cs_map.get(h, "0")
+                key = _hour_coverage_key(service.service_id, client_tok, del_gen, h, raw_count, raw_cs, table)
+                cached_entry = _INSIGHTS_HOUR_COVERAGE_CACHE.get(key)
+                if cached_entry is not None:
+                    return cached_entry
+                if is_real_ch and raw_count > 0 and hour_sig_map.get(h) == coverage_shapes_sig:
+                    hydrated = [
+                        {
+                            "shape": shape,
+                            "hour": h,
+                            "covered_rows": raw_count,
+                            "batch_checksum": int(raw_cs),
+                        }
+                        for shape in ROLLUP_SHAPES
+                    ]
+                    _INSIGHTS_HOUR_COVERAGE_CACHE[key] = hydrated
+                    return hydrated
+                return None
+
             if coverage_start < coverage_end:
                 cov_start_ts = int(coverage_start.timestamp())
                 cov_end_ts = int(coverage_end.timestamp())
@@ -1240,21 +1257,7 @@ def _evaluate(
                     cached_cov_rows: list[dict[str, Any]] = []
                     uncached_cov_hours: list[int] = []
                     for h in range(cov_start_ts, cov_end_ts, 3600):
-                        h_entry = (
-                            None
-                            if bypass_history_cache
-                            else _INSIGHTS_HOUR_COVERAGE_CACHE.get(
-                                _hour_coverage_key(
-                                    service.service_id,
-                                    client_tok,
-                                    del_gen,
-                                    h,
-                                    hour_rows_map.get(h, 0),
-                                    hour_cs_map.get(h, "0"),
-                                    table,
-                                )
-                            )
-                        )
+                        h_entry = _cached_cov_entry(h)
                         if h_entry is not None:
                             cached_cov_rows.extend(h_entry)
                         else:
@@ -1280,12 +1283,7 @@ def _evaluate(
                                 uncached_hours=uncached_cov_hours,
                                 hour_rows_map=hour_rows_map,
                                 hour_cs_map=hour_cs_map,
-                                hour_sig_map={
-                                    int(h): sig
-                                    for h, sig in zip(
-                                        history[0].get("hours") or [], history[0].get("hour_sigs") or [], strict=False
-                                    )
-                                },
+                                hour_sig_map=hour_sig_map,
                                 is_real_ch=is_real_ch,
                             ),
                             source="projection",
@@ -1296,21 +1294,7 @@ def _evaluate(
                 cached_w_cov_rows: list[dict[str, Any]] = []
                 uncached_w_cov_hours: list[int] = []
                 for h in range(w_cov_start_ts, w_cov_end_ts, 3600):
-                    h_entry = (
-                        None
-                        if bypass_history_cache
-                        else _INSIGHTS_HOUR_COVERAGE_CACHE.get(
-                            _hour_coverage_key(
-                                service.service_id,
-                                client_tok,
-                                del_gen,
-                                h,
-                                hour_rows_map.get(h, 0),
-                                hour_cs_map.get(h, "0"),
-                                table,
-                            )
-                        )
-                    )
+                    h_entry = _cached_cov_entry(h)
                     if h_entry is not None:
                         cached_w_cov_rows.extend(h_entry)
                     else:
@@ -1335,12 +1319,7 @@ def _evaluate(
                             uncached_hours=uncached_w_cov_hours,
                             hour_rows_map=hour_rows_map,
                             hour_cs_map=hour_cs_map,
-                            hour_sig_map={
-                                int(h): sig
-                                for h, sig in zip(
-                                    history[0].get("hours") or [], history[0].get("hour_sigs") or [], strict=False
-                                )
-                            },
+                            hour_sig_map=hour_sig_map,
                             is_real_ch=is_real_ch,
                             marker="/* insight:rollup_window_coverage */",
                         ),

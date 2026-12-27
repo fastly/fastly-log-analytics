@@ -154,6 +154,9 @@ def load_insights_hour_history(
         }
         if isinstance(raw_slices, list):
             entry["minute_slices"] = raw_slices
+        raw_sig = row.get("coverage_shapes_sig") if isinstance(row, Mapping) else (row[12] if len(row) > 12 else None)
+        if isinstance(raw_sig, str) and raw_sig:
+            entry["coverage_shapes_sig"] = raw_sig
         loaded[hour_epoch] = entry
     return loaded
 

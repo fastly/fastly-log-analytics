@@ -244,12 +244,6 @@ BEGIN
     ) THEN
         ALTER TABLE high_scale_insights_hour_history ADD COLUMN IF NOT EXISTS coverage_shapes_sig TEXT;
     END IF;
-    IF NOT EXISTS (
-        SELECT 1 FROM pg_attribute
-        WHERE attrelid = 'high_scale_insights_hour_history'::regclass AND attname = 'coverage_shapes_sig' AND NOT attisdropped
-    ) THEN
-        ALTER TABLE high_scale_insights_hour_history ADD COLUMN IF NOT EXISTS coverage_shapes_sig TEXT;
-    END IF;
     IF to_regclass('high_scale_source_objects_claim_idx') IS NULL THEN
         CREATE INDEX IF NOT EXISTS high_scale_source_objects_claim_idx ON high_scale_source_objects (service_id, status, lease_until);
     END IF;
