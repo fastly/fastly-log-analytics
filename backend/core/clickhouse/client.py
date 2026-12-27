@@ -397,7 +397,7 @@ class ClickHouseClient:
             trust_env=False,
         )
 
-    _STALE_BATCH_PROBE_CHUNK_SIZE = 500
+    _STALE_BATCH_DIRECT_PROBE_THRESHOLD = 25
 
     def _filter_empty_stale_batches(self, service_id: str, domain: str, stale_versions: Mapping[str, int]) -> set[str]:
         valid_pairs: list[tuple[str, str]] = []
@@ -414,41 +414,66 @@ class ClickHouseClient:
                 valid_pairs.append((bid, normalized))
         if valid_pairs and (tables := _domain_tables(domain)):
             non_empty: set[str] = set()
-            for start in range(0, len(valid_pairs), self._STALE_BATCH_PROBE_CHUNK_SIZE):
-                chunk = valid_pairs[start : start + self._STALE_BATCH_PROBE_CHUNK_SIZE]
-                param_batch_ids = "[" + ",".join(f"'{norm}'" for _, norm in chunk) + "]"
-                try:
-                    for tbl in tables:
+            use_subquery = len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD
+            param_batch_ids = None if use_subquery else "[" + ",".join(f"'{norm}'" for _, norm in valid_pairs) + "]"
+            ok = True
+            try:
+                for tbl in tables:
+                    if use_subquery:
+                        prewhere = (
+                            "PREWHERE dimension = 'status' "
+                            if tbl in {"request_aggregates", "request_aggregates_v2"}
+                            else ""
+                        )
+                        data = {
+                            "query": (
+                                f"SELECT DISTINCT batch_id FROM `{tbl}` "
+                                f"{prewhere}WHERE service_id = {{service_id:String}} "
+                                "AND batch_id IN ("
+                                "SELECT assumeNotNull(stale_bid) FROM ("
+                                "SELECT toUUIDOrNull(batch_id) AS stale_bid "
+                                "FROM high_scale_batch_publications "
+                                "WHERE service_id = {service_id:String} AND domain = {domain:String} "
+                                "GROUP BY generation, batch_id "
+                                "HAVING argMax(publication_state, manifest_version) != 'visible' "
+                                "AND argMax(updated_at, manifest_version) < "
+                                f"now() - INTERVAL {self._pub_fence_stale_s} SECOND"
+                                ") WHERE isNotNull(stale_bid)"
+                                ")"
+                            ),
+                            "param_service_id": _parameter(service_id),
+                            "param_domain": _parameter(domain),
+                        }
+                    else:
+                        assert param_batch_ids is not None
                         prewhere = (
                             "PREWHERE dimension = 'status' AND batch_id IN {batch_ids:Array(UUID)}"
                             if tbl in {"request_aggregates", "request_aggregates_v2"}
                             else "PREWHERE batch_id IN {batch_ids:Array(UUID)}"
                         )
-                        rows = self._request(
-                            "execute",
-                            data={
-                                "query": (
-                                    f"SELECT DISTINCT batch_id FROM `{tbl}` "
-                                    f"{prewhere} WHERE service_id = {{service_id:String}}"
-                                ),
-                                "param_batch_ids": param_batch_ids,
-                                "param_service_id": _parameter(service_id),
-                            },
-                            settings=None,
-                        )
-                        for r in rows or []:
-                            if b := str(r.get("batch_id") or ""):
-                                non_empty.add(b)
-                except Exception as exc:
-                    structlog.get_logger(__name__).warning(
-                        "clickhouse_empty_stale_batch_probe_failed",
-                        error=str(exc),
-                        ch_code=getattr(exc, "ch_code", None),
-                        chunk_size=len(chunk),
-                    )
-                    break
+                        data = {
+                            "query": (
+                                f"SELECT DISTINCT batch_id FROM `{tbl}` "
+                                f"{prewhere} WHERE service_id = {{service_id:String}}"
+                            ),
+                            "param_batch_ids": param_batch_ids,
+                            "param_service_id": _parameter(service_id),
+                        }
+                    rows = self._request("execute", data=data, settings=None)
+                    for r in rows or []:
+                        if b := str(r.get("batch_id") or ""):
+                            non_empty.add(b)
+            except Exception as exc:
+                ok = False
+                structlog.get_logger(__name__).warning(
+                    "clickhouse_empty_stale_batch_probe_failed",
+                    error=str(exc),
+                    ch_code=getattr(exc, "ch_code", None),
+                    chunk_size=len(valid_pairs),
+                )
+            if ok:
                 with self._stale_batch_lock:
-                    for raw_bid, norm_bid in chunk:
+                    for raw_bid, norm_bid in valid_pairs:
                         key = (service_id, domain, raw_bid)
                         if raw_bid not in non_empty and norm_bid not in non_empty:
                             self._empty_stale_batches[(*key, stale_versions[raw_bid])] = True

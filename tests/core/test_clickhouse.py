@@ -2188,93 +2188,137 @@ def test_rewrite_publication_fence_skips_cf_literal_rewrite_on_console_wrapper_a
 
 
 @pytest.mark.no_postgres
-def test_filter_empty_stale_batches_chunks_large_uuid_sets(settings, monkeypatch) -> None:
+def test_filter_empty_stale_batches_uses_single_subquery_for_large_uuid_sets(settings, monkeypatch) -> None:
     calls: list[tuple[str, dict]] = []
-    stale_bids = [str(UUID(int=i + 1)) for i in range(2500)]
-    non_empty_bids = {stale_bids[0], stale_bids[1500], stale_bids[2499]}
+    stale_bids = [str(UUID(int=i + 1)) for i in range(2519)]
+    non_empty_bids = {stale_bids[0], stale_bids[1500], stale_bids[2518]}
 
     def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
         calls.append((data["query"], dict(data)))
-        raw = data.get("param_batch_ids", "")
-        return [{"batch_id": bid} for bid in non_empty_bids if f"'{bid}'" in raw]
+        return [{"batch_id": bid} for bid in sorted(non_empty_bids)]
 
     c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
     try:
         monkeypatch.setattr(c, "_request", _fake_request)
-        empty = c._filter_empty_stale_batches("svc_alpha", "request", dict.fromkeys([*stale_bids, "not-a-uuid"], 1))
-        assert len(calls) == 5
-        combined_params = "".join(data["param_batch_ids"] for _, data in calls)
-        for sql, data in calls:
-            assert "PREWHERE batch_id IN {batch_ids:Array(UUID)}" in sql
-            assert len(sql.encode("utf-8")) < 512
-            assert len(data["param_batch_ids"].encode("utf-8")) < 20_000
-            assert "not-a-uuid" not in data["param_batch_ids"]
-            assert len(json.loads(data["param_batch_ids"].replace("'", '"'))) == 500
-        assert all(f"'{bid}'" in combined_params for bid in (stale_bids[0], stale_bids[1500], stale_bids[2499]))
+        versions = dict.fromkeys([*stale_bids, "not-a-uuid"], 1)
+        empty = c._filter_empty_stale_batches("svc_alpha", "request", versions)
+        assert len(calls) == 1
+        sql, data = calls[0]
+        assert "param_batch_ids" not in data
+        assert data["param_service_id"] == "svc_alpha"
+        assert data["param_domain"] == "request"
+        assert "FROM `request_facts` " in sql
+        assert "FROM high_scale_batch_publications " in sql
+        assert "toUUIDOrNull(batch_id) AS stale_bid" in sql
+        assert "isNotNull(stale_bid)" in sql
+        assert "assumeNotNull(stale_bid)" in sql
+        assert "argMax(publication_state, manifest_version) != 'visible'" in sql
+        assert f"argMax(updated_at, manifest_version) < now() - INTERVAL {c._pub_fence_stale_s} SECOND" in sql
+        assert "not-a-uuid" not in sql
         assert empty == set(stale_bids) - non_empty_bids
+        assert all(("svc_alpha", "request", bid) in c._non_empty_stale_batches for bid in non_empty_bids)
+        assert ("svc_alpha", "request", "not-a-uuid") in c._non_empty_stale_batches
+        assert all(("svc_alpha", "request", bid, 1) in c._empty_stale_batches for bid in empty)
+        assert c._filter_empty_stale_batches("svc_alpha", "request", versions) == empty
+        assert len(calls) == 1
     finally:
         c.close()
 
 
 @pytest.mark.no_postgres
-def test_filter_empty_stale_batches_splits_chunks_and_handles_chunk_failure(settings, monkeypatch) -> None:
-    stale_bids = [str(UUID(int=i + 1)) for i in range(1250)]
-    non_empty_bids = {stale_bids[10], stale_bids[520], stale_bids[1249]}
-    versions = dict.fromkeys(stale_bids, 1)
+def test_filter_empty_stale_batches_direct_probe_threshold_and_subquery_failure(settings, monkeypatch) -> None:
+    direct_bids = [str(UUID(int=i + 1)) for i in range(25)]
+    direct_non_empty = {direct_bids[0], direct_bids[24]}
+    direct_calls: list[tuple[str, dict]] = []
 
-    calls: list[list[str]] = []
-
-    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+    def _direct_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        direct_calls.append((data["query"], dict(data)))
         chunk_ids = json.loads(data["param_batch_ids"].replace("'", '"'))
-        calls.append(chunk_ids)
-        return [{"batch_id": bid} for bid in chunk_ids if bid in non_empty_bids]
+        return [{"batch_id": bid} for bid in chunk_ids if bid in direct_non_empty]
 
     c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
     try:
-        monkeypatch.setattr(c, "_request", _fake_request)
-        empty = c._filter_empty_stale_batches("svc_alpha", "rum_vitals", versions)
+        monkeypatch.setattr(c, "_request", _direct_request)
         assert c._empty_stale_batches.maxsize == 32768
         assert c._non_empty_stale_batches.maxsize == 32768
-        assert [len(chunk) for chunk in calls] == [500, 500, 250]
-        assert empty == set(stale_bids) - non_empty_bids
+        empty = c._filter_empty_stale_batches("svc_alpha", "rum_vitals", dict.fromkeys(direct_bids, 1))
+        assert len(direct_calls) == 1
+        sql, data = direct_calls[0]
+        assert "PREWHERE batch_id IN {batch_ids:Array(UUID)}" in sql
+        assert "param_domain" not in data
+        assert len(json.loads(data["param_batch_ids"].replace("'", '"'))) == 25
+        assert empty == set(direct_bids) - direct_non_empty
     finally:
         c.close()
 
+    boundary_bids = [str(UUID(int=i + 1)) for i in range(26)]
+    boundary_non_empty = {boundary_bids[10], boundary_bids[25]}
+    boundary_calls: list[tuple[str, dict]] = []
+
+    def _boundary_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        boundary_calls.append((data["query"], dict(data)))
+        return [{"batch_id": bid} for bid in sorted(boundary_non_empty)]
+
+    monkeypatch.setattr(
+        ch,
+        "_DOMAIN_TABLES",
+        {**ch._DOMAIN_TABLES, "request_aggregate": ("request_aggregates", "request_aggregates_v2")},
+    )
+    c_agg = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c_agg, "_request", _boundary_request)
+        empty = c_agg._filter_empty_stale_batches("svc_alpha", "request_aggregate", dict.fromkeys(boundary_bids, 1))
+        assert len(boundary_calls) == 2
+        for tbl, (agg_sql, agg_data) in zip(
+            ("request_aggregates", "request_aggregates_v2"), boundary_calls, strict=True
+        ):
+            assert f"FROM `{tbl}` PREWHERE dimension = 'status' WHERE service_id = {{service_id:String}}" in agg_sql
+            assert "param_batch_ids" not in agg_data
+            assert agg_data["param_domain"] == "request_aggregate"
+            assert "toUUIDOrNull(batch_id) AS stale_bid" in agg_sql
+        assert empty == set(boundary_bids) - boundary_non_empty
+    finally:
+        c_agg.close()
+
+    large_bids = [str(UUID(int=i + 1)) for i in range(1250)]
+    large_non_empty = {large_bids[10], large_bids[520], large_bids[1249]}
+    versions = dict.fromkeys(large_bids, 1)
     warnings: list[tuple[str, dict]] = []
 
     class _FakeLogger:
         def warning(self, event: str, **kwargs) -> None:
             warnings.append((event, kwargs))
 
-    retry_calls: list[list[str]] = []
+    retry_calls: list[dict] = []
     fail_once = True
 
     def _flaky_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
         nonlocal fail_once
-        chunk_ids = json.loads(data["param_batch_ids"].replace("'", '"'))
-        retry_calls.append(chunk_ids)
-        if fail_once and len(retry_calls) == 2:
+        retry_calls.append(dict(data))
+        if fail_once:
             fail_once = False
-            raise ClickHouseError("server error", query_id="qid-chunk-2", status_code=500, ch_code=1000)
-        return [{"batch_id": bid} for bid in chunk_ids if bid in non_empty_bids]
+            raise ClickHouseError("server error", query_id="qid-subq", status_code=500, ch_code=1000)
+        return [{"batch_id": bid} for bid in sorted(large_non_empty)]
 
     c2 = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
     try:
         monkeypatch.setattr(c2, "_request", _flaky_request)
         monkeypatch.setattr(ch.structlog, "get_logger", lambda _name=None: _FakeLogger())
         first = c2._filter_empty_stale_batches("svc_alpha", "rum_vitals", versions)
-        assert [len(chunk) for chunk in retry_calls] == [500, 500]
-        assert first == set(stale_bids[:500]) - {stale_bids[10]}
-        assert ("svc_alpha", "rum_vitals", stale_bids[10]) in c2._non_empty_stale_batches
-        assert all(("svc_alpha", "rum_vitals", bid, 1) not in c2._empty_stale_batches for bid in stale_bids[500:])
+        assert len(retry_calls) == 1
+        assert "param_batch_ids" not in retry_calls[0]
+        assert first == set()
+        assert all(("svc_alpha", "rum_vitals", bid, 1) not in c2._empty_stale_batches for bid in large_bids)
+        assert all(("svc_alpha", "rum_vitals", bid) not in c2._non_empty_stale_batches for bid in large_bids)
         assert len(warnings) == 1
         assert warnings[0][0] == "clickhouse_empty_stale_batch_probe_failed"
         assert warnings[0][1]["ch_code"] == 1000
-        assert warnings[0][1]["chunk_size"] == 500
+        assert warnings[0][1]["chunk_size"] == 1250
 
         second = c2._filter_empty_stale_batches("svc_alpha", "rum_vitals", versions)
-        assert [len(chunk) for chunk in retry_calls[2:]] == [500, 250]
-        assert second == set(stale_bids) - non_empty_bids
+        assert len(retry_calls) == 2
+        assert second == set(large_bids) - large_non_empty
+        assert all(("svc_alpha", "rum_vitals", bid) in c2._non_empty_stale_batches for bid in large_non_empty)
     finally:
         c2.close()
 
