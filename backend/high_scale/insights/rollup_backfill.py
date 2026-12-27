@@ -338,46 +338,54 @@ def _plan_chunk(
     )
     rolled_by_hour: dict[datetime, list[dict]] = {}
     built_at_by_hour: dict[datetime, int] = {}
+    checksummed_hours: set[datetime] = set()
     for row in rollup_rows:
         hour = _hour_value(row["hour"])
         rolled_by_hour.setdefault(hour, []).append(row)
+        if row.get("source_checksum"):
+            checksummed_hours.add(hour)
         built_at = int(row.get("built_at") or 0)
         if built_at > built_at_by_hour.get(hour, 0):
             built_at_by_hour[hour] = built_at
 
     plans_by_hour: dict[datetime, HourPlan] = {}
-    if any(value > 0 for value in built_at_by_hour.values()):
-        dirty_by_hour = _read_chunk_dirty_at(client, service_id, chunk_start, chunk_end)
-        candidate_hours = [hour for hour in chunk if built_at_by_hour.get(hour, 0) > dirty_by_hour.get(hour, 0)]
-        if candidate_hours:
-            stage1_filter, stage1_range_params = _hour_ranges_sql(candidate_hours, "event_timestamp")
-            stage1_rows = client.execute(
-                "SELECT toStartOfHour(event_timestamp) AS hour, toString(batch_id) AS batch_id, count() AS row_count "
-                f"FROM {target} WHERE service_id={{service_id:String}} AND {stage1_filter} "
-                "GROUP BY hour, batch_id",
-                {"service_id": service_id, **stage1_range_params},
-            )
-            stage1_by_hour: dict[datetime, list[dict]] = {}
-            for row in stage1_rows:
-                stage1_by_hour.setdefault(_hour_value(row["hour"]), []).append(row)
-            for hour in candidate_hours:
-                raw_hour_rows = stage1_by_hour.get(hour, [])
-                rolled_hour_rows = rolled_by_hour.get(hour, [])
-                if _counts_match_all_shapes(raw_hour_rows, rolled_hour_rows):
-                    raw_counts = {str(row["batch_id"]): int(str(row["row_count"])) for row in raw_hour_rows}
-                    rolled_checksums = {
-                        str(row["batch_id"]): str(row["source_checksum"])
-                        for row in rolled_hour_rows
-                        if row.get("source_checksum")
-                    }
-                    plans_by_hour[hour] = HourPlan(
-                        hour=hour,
-                        ok=sorted(raw_counts),
-                        raw_rows=sum(raw_counts.values()),
-                        source_checksums={
-                            bid: rolled_checksums.get(bid, f"rows:{count}") for bid, count in raw_counts.items()
-                        },
-                    )
+    dirty_by_hour = _read_chunk_dirty_at(client, service_id, chunk_start, chunk_end) if built_at_by_hour else {}
+    # Rows without a stored checksum have nothing to compare a fresh one with, so counts alone decide those hours.
+    candidate_hours = [
+        hour
+        for hour in chunk
+        if built_at_by_hour.get(hour, 0) > dirty_by_hour.get(hour, 0)
+        or (hour in rolled_by_hour and hour not in checksummed_hours)
+    ]
+    if candidate_hours:
+        stage1_filter, stage1_range_params = _hour_ranges_sql(candidate_hours, "event_timestamp")
+        stage1_rows = client.execute(
+            "SELECT toStartOfHour(event_timestamp) AS hour, toString(batch_id) AS batch_id, count() AS row_count "
+            f"FROM {target} WHERE service_id={{service_id:String}} AND {stage1_filter} "
+            "GROUP BY hour, batch_id",
+            {"service_id": service_id, **stage1_range_params},
+        )
+        stage1_by_hour: dict[datetime, list[dict]] = {}
+        for row in stage1_rows:
+            stage1_by_hour.setdefault(_hour_value(row["hour"]), []).append(row)
+        for hour in candidate_hours:
+            raw_hour_rows = stage1_by_hour.get(hour, [])
+            rolled_hour_rows = rolled_by_hour.get(hour, [])
+            if _counts_match_all_shapes(raw_hour_rows, rolled_hour_rows):
+                raw_counts = {str(row["batch_id"]): int(str(row["row_count"])) for row in raw_hour_rows}
+                rolled_checksums = {
+                    str(row["batch_id"]): str(row["source_checksum"])
+                    for row in rolled_hour_rows
+                    if row.get("source_checksum")
+                }
+                plans_by_hour[hour] = HourPlan(
+                    hour=hour,
+                    ok=sorted(raw_counts),
+                    raw_rows=sum(raw_counts.values()),
+                    source_checksums={
+                        bid: rolled_checksums.get(bid, f"rows:{count}") for bid, count in raw_counts.items()
+                    },
+                )
 
     unchecked_hours = [hour for hour in chunk if hour not in plans_by_hour]
     if unchecked_hours:
@@ -405,7 +413,11 @@ def plan_hours(
     table: str | None = None,
     chunk_hours: int = 4,
 ) -> list[HourPlan]:
-    """Plan retained-history hours in bounded chunks, skipping sipHash64 for clean sealed hours."""
+    """Plan retained-history hours in bounded chunks, skipping sipHash64 where it cannot change the plan.
+
+    Matching row counts settle an hour that was rebuilt after its last dirty mark, or whose rollup rows carry no
+    stored checksum. Every other hour, and any count mismatch, is checked against a fresh checksum.
+    """
     if chunk_hours < 1:
         raise ValueError("chunk_hours must be positive")
     if not hours:

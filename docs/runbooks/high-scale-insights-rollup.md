@@ -70,7 +70,8 @@ uv run python -m backend.high_scale.insights.rollup_backfill --service-id <SERVI
   allocate durable repair generations.
 - **Idempotent per hour.** For each batch, the backfill compares raw row counts with every
   shape in `request_insight_hourly_v2_effective` and checks the source checksum when a
-  repair marker exists. Rather than running
+  repair marker exists. An hour whose rollup rows carry no stored checksum is settled by row counts
+  alone, so its facts are not hashed unless a count differs. Rather than running
   mutations against `request_insight_hourly_v2`, `apply_hour()` writes replacement rows into
   `request_insight_hourly_v2_repair` and repair/tombstone records into
   `request_insight_hourly_v2_repair_marker` (using `repair_generation`, `source_checksum`, and
@@ -97,7 +98,8 @@ and `backend/high_scale/insights/rollup_backfill.py`).
 - **Repair worker:** `start_rollup_migration_worker`
   (`backend/high_scale/insights/rollup_migration.py`, started in `backend/core/lifespan.py`) runs
   continuously: it repairs hours once they are older than `immutable_delay_hours`, then stays in
-  `monitoring` status and re-audits the retention window every `full_audit_interval_seconds`. It runs
+  `monitoring` status and re-audits the retention window every `full_audit_interval_seconds`. When the
+  settled watermark advances, usually hourly, the next save is rejected and the audit is due again. It runs
   under `process_context_scope("background:insights_rollup_migration")` with
   `INSIGHTS_MIGRATION_ID = "request_insight_hourly_v2:1"`.
 - **Coverage & TTL safety:** `coverage_sql()` aliases `sum(row_count) AS covered_rows` (consumed by

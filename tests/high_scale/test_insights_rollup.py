@@ -91,9 +91,10 @@ def test_seal_recent_hours_batches_reads_and_respects_open_hour_fallback() -> No
     assert report.rewritten == 1
     assert report.scanned == 22
     assert report.skipped_clean == 21
-    # Batched planning uses 4-hour chunks (6 chunks × 2 aggregate reads = 12 for 22 hours).
+    # Batched planning uses 4-hour chunks (6 chunks × 2 aggregate reads for 22 hours), plus one count-only read for
+    # the hour whose rollup rows carry no stored checksum.
     range_reads = [sql for sql in client.calls if "range_start" in sql or "GROUP BY hour, batch_id" in sql]
-    assert len(range_reads) == 12
+    assert len(range_reads) == 13
     assert open_hour not in {p.hour for p in report.plans}
     assert any("request_insight_hourly_v2_repair_marker" in sql for sql, _ in client.writes)
 
@@ -235,6 +236,7 @@ class _BackfillClient:
         self.pending_repairs: dict[tuple[datetime, str, int], dict[str, int]] = {}
         self.dirty_at: dict[datetime, int] = {}
         self.built_at: dict[datetime, int] = {}
+        self.checksummed_hours: set[datetime] = set()
         self.on_dirty_read: Callable[[int], None] | None = None
         self._dirty_reads = 0
 
@@ -291,6 +293,7 @@ class _BackfillClient:
                     "batch_id": batch_id,
                     "shape": shape,
                     "row_count": count,
+                    "source_checksum": f"rows:{max(shapes.values())}" if hour in self.checksummed_hours else "",
                     "built_at": self.built_at.get(hour, 0),
                 }
                 for hour, batches in self.rolled.items()
@@ -498,6 +501,16 @@ def _covered_hours(params: dict[str, Any]) -> set[datetime]:
     return covered
 
 
+def _stage_hours(client: _BackfillClient) -> tuple[set[datetime], set[datetime]]:
+    count_only: set[datetime] = set()
+    checksummed: set[datetime] = set()
+    for sql, params in zip(client.calls, client.call_params, strict=True):
+        if "FROM request_facts" not in sql:
+            continue
+        (checksummed if "sipHash64" in sql else count_only).update(_covered_hours(params))
+    return count_only, checksummed
+
+
 def test_plan_hours_clean_fast_path_skips_siphash64_only_when_clean() -> None:
     clean_h = _HOUR
     dirty_h = _HOUR - timedelta(hours=1)
@@ -528,18 +541,10 @@ def test_plan_hours_clean_fast_path_skips_siphash64_only_when_clean() -> None:
     client.dirty_at = {clean_h: 4999, dirty_h: 5000, mismatch_h: 100, missing_h: 100, orphan_h: 100}
 
     hours = [clean_h, dirty_h, unmarked_h, mismatch_h, missing_h, orphan_h]
+    client.checksummed_hours = set(hours)
     plans = {p.hour: p for p in rollup_backfill.plan_hours(client, "svc-1", hours)}
 
-    stage1_hours = set()
-    stage2_hours = set()
-    for sql, params in zip(client.calls, client.call_params, strict=True):
-        if "FROM request_facts" not in sql:
-            continue
-        if "sipHash64" in sql:
-            stage2_hours |= _covered_hours(params)
-        else:
-            stage1_hours |= _covered_hours(params)
-
+    stage1_hours, stage2_hours = _stage_hours(client)
     assert stage1_hours == {clean_h, mismatch_h, missing_h, orphan_h}
     assert stage2_hours == {dirty_h, unmarked_h, mismatch_h, missing_h, orphan_h}
     assert plans[clean_h].ok == [_A] and not plans[clean_h].to_insert and not plans[clean_h].to_delete
@@ -548,6 +553,57 @@ def test_plan_hours_clean_fast_path_skips_siphash64_only_when_clean() -> None:
     assert plans[orphan_h].orphan == [_D]
     assert plans[dirty_h].ok == [_A]
     assert plans[unmarked_h].ok == [_A]
+
+
+def test_plan_hours_without_a_stored_checksum_needs_only_row_counts() -> None:
+    match_h, dirty_h, mismatch_h, missing_h, orphan_h, unrolled_h, empty_h = (
+        _HOUR - timedelta(hours=offset) for offset in range(7)
+    )
+    hours = [match_h, dirty_h, mismatch_h, missing_h, orphan_h, unrolled_h, empty_h]
+    raw = {hour: {_A: 5} for hour in hours if hour != empty_h}
+    raw[missing_h] = {_A: 5, _B: 2}
+    client = _BackfillClient(
+        raw=raw,
+        rolled={
+            match_h: {_A: _full(5)},
+            dirty_h: {_A: _full(5)},
+            mismatch_h: {_A: {**_full(5), "geo": 4}},
+            missing_h: {_A: _full(5)},
+            orphan_h: {_A: _full(5), _D: _full(1)},
+        },
+    )
+    client.dirty_at = {dirty_h: 5000}
+
+    plans = {p.hour: p for p in rollup_backfill.plan_hours(client, "svc-1", hours, chunk_hours=1)}
+
+    count_only, checksummed = _stage_hours(client)
+    assert count_only == {match_h, dirty_h, mismatch_h, missing_h, orphan_h}
+    assert checksummed == {mismatch_h, missing_h, orphan_h, unrolled_h, empty_h}
+    for hour in (match_h, dirty_h):
+        assert plans[hour].ok == [_A] and plans[hour].raw_rows == 5
+        assert not plans[hour].to_insert and not plans[hour].to_delete
+    assert plans[mismatch_h].mismatched == [_A]
+    assert plans[missing_h].missing == [_B]
+    assert plans[orphan_h].orphan == [_D]
+    assert plans[unrolled_h].missing == [_A]
+    assert plans[empty_h] == rollup_backfill.HourPlan(hour=empty_h)
+
+
+def test_plan_hours_dirty_hour_with_one_stored_checksum_is_still_hashed() -> None:
+    client = _BackfillClient(raw={_HOUR: {_A: 5, _B: 7}}, rolled={_HOUR: {_A: _full(5), _B: _full(7)}})
+    read = client.execute
+
+    def execute(sql: str, params: dict | None = None, *, settings: dict[str, str] | None = None) -> list[dict]:
+        rows = read(sql, params, settings=settings)
+        for row in rows:
+            if row.get("shape") and row["batch_id"] == _B:
+                row["source_checksum"] = "rows:changed"
+        return rows
+
+    client.execute = execute  # type: ignore[method-assign]
+    [plan] = rollup_backfill.plan_hours(client, "svc-1", [_HOUR])
+    assert plan.ok == [_A] and plan.mismatched == [_B]
+    assert _stage_hours(client) == (set(), {_HOUR})
 
 
 def test_plan_hours_all_clean_skips_siphash64_completely() -> None:
@@ -570,14 +626,15 @@ def test_plan_hours_chunks_46h_and_repair_insert_sets_max_execution_time() -> No
     plans_46 = rollup_backfill.plan_hours(client_46, "svc-1", hours_46)
     assert [p.hour for p in plans_46] == hours_46
     range_reads_46 = [sql for sql in client_46.calls if "range_start" in sql or "GROUP BY hour, batch_id" in sql]
-    assert len(range_reads_46) == 24
+    # 12 chunks × 2 aggregate reads, plus the count-only read that settles the one rolled-up hour.
+    assert len(range_reads_46) == 25
 
     client_22 = _BackfillClient(raw={_HOUR: {_A: 5}}, rolled={_HOUR: {_A: _full(5)}})
     hours_22 = rollup_backfill.hours_to_check(_HOUR + timedelta(hours=2, minutes=40), days=1, skip_recent_hours=2)
     assert len(hours_22) == 22
     rollup_backfill.plan_hours(client_22, "svc-1", hours_22)
     range_reads_22 = [sql for sql in client_22.calls if "range_start" in sql or "GROUP BY hour, batch_id" in sql]
-    assert len(range_reads_22) == 12
+    assert len(range_reads_22) == 13
 
     with pytest.raises(ValueError, match="chunk_hours"):
         rollup_backfill.plan_hours(client_22, "svc-1", hours_22, chunk_hours=0)
