@@ -1216,6 +1216,7 @@ mod tests {
         day * DAY_MS
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fos_row(
         ts: i64,
         op: &str,
