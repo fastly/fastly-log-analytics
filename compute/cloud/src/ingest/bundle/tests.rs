@@ -1750,6 +1750,7 @@ fn bundle_ctx_catalog_windows_and_present_validate_day_version_and_service_id() 
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
 
         let mut state = State::default();
@@ -1926,6 +1927,7 @@ fn bundle_ctx_caches_catalog_day_reads_by_key() {
         publication: None,
         referenced: None,
         vcpu_seen: 0,
+        entry_vcpu_ms: 0,
     };
     let mut state = State::default();
     assert_eq!(
@@ -3739,6 +3741,7 @@ fn resumed_partial_defers_before_folding_on_memory_stop() {
         publication: None,
         referenced: None,
         vcpu_seen: 0,
+        entry_vcpu_ms: 0,
     };
     let job = Job {
         sources: vec![s0, s1.clone()],
@@ -3978,6 +3981,7 @@ fn read_partial_memory_stop_makes_progress_without_livelock() {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
         let partials: Vec<String> = rt
             .objects
@@ -4218,6 +4222,7 @@ fn summary_bundle_memory_guards_prevent_oom_without_livelock() {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         }
     }
 
@@ -4659,6 +4664,7 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
         publication: None,
         referenced: None,
         vcpu_seen: 0,
+        entry_vcpu_ms: 0,
     };
     let mut state = State::default();
     let step1 = ctx1
@@ -4734,6 +4740,7 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
         publication: None,
         referenced: None,
         vcpu_seen: 0,
+        entry_vcpu_ms: 0,
     };
     ctx2.report.sources = 1;
     let step2 = ctx2
@@ -4793,6 +4800,7 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
         publication: None,
         referenced: None,
         vcpu_seen: 0,
+        entry_vcpu_ms: 0,
     };
     let step3 = ctx3
         .build::<TrackFold>(
@@ -4850,6 +4858,7 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
         publication: None,
         referenced: None,
         vcpu_seen: 0,
+        entry_vcpu_ms: 0,
     };
     let mut state4 = State::default();
     let step4 = ctx4
@@ -4942,6 +4951,7 @@ fn open_due_memory_stop_uses_owned_encode_and_prior_work_read_partial_defers_bef
         publication: None,
         referenced: None,
         vcpu_seen: 0,
+        entry_vcpu_ms: 0,
     };
     let mut state5 = State::default();
     let step5 = ctx5
@@ -5419,6 +5429,7 @@ impl TreeHour {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
         let job = Job {
             sources: self.sources.clone(),
@@ -5970,6 +5981,7 @@ fn open_hour_stops_growing_multipart_linear_partial() {
         publication: None,
         referenced: None,
         vcpu_seen: 0,
+        entry_vcpu_ms: 0,
     };
     let mut state = State::default();
     let step = ctx
@@ -6282,6 +6294,7 @@ fn open_hour_caps_linear_partial_that_exhausts_vcpu_on_decode() {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
         let step = ctx
             .build_with_sizes::<Acc>(
@@ -6360,6 +6373,211 @@ fn closed_hour_drops_linear_partial_that_exhausts_vcpu_on_decode_and_enters_tree
 }
 
 #[test]
+fn inline_stage_reserve_does_not_cap_or_drop_resumable_linear_partials() {
+    let service = serde_json::from_value(serde_json::json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0,
+        "updated_at": 0, "config_version": 1, "logging_enabled": true,
+        "logging_endpoint_name": "e", "log_period": 120, "sample_rate": 1,
+        "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+        "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+        "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+        "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+        "last_activated_version": null, "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+
+    // Open hour: inline STAGE_CALL_RESERVE adds STAGE_VCPU_RESERVE_MS (200), so a 200ms decode
+    // hits vcpu stop without proving a fresh worker pass cannot resume the partial.
+    let open_hour = TreeHour::new(std::iter::repeat_n(window(0, false), 24));
+    let open_linear = open_hour.linear_partial(12);
+    let mut open_acc = Acc::fresh(Unit::Hour);
+    for _ in 0..12 {
+        open_acc.fold(window(0, false), 1).unwrap();
+    }
+    let mut open_objects = open_acc.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+    open_hour
+        .rt
+        .objects
+        .borrow_mut()
+        .insert(open_linear.clone(), open_objects.pop().unwrap());
+
+    let run_open = |reserve: u32, entry_vcpu_ms: u64, read_ms: u64, state: &mut State| {
+        open_hour.rt.remaining.set(32);
+        open_hour.rt.vcpu.set(entry_vcpu_ms);
+        open_hour.rt.read_ms.set(read_ms);
+        let store = Store {
+            runtime: &open_hour.rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "cdn",
+            reserve,
+            windows: "processed/summary/request/".into(),
+            bundles: "processed/summary_bundles/".into(),
+            marker: "summary=",
+            now: 1_800_004_000,
+            present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: crate::ingest::catalog::Head::default(),
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+            entry_vcpu_ms,
+        };
+        let step = ctx
+            .build_with_sizes::<Acc>(
+                Job {
+                    sources: open_hour.sources.clone(),
+                    partials: vec![open_linear.clone()],
+                    final_key: None,
+                    folder: TREE_FOLDER.into(),
+                    start: TreeHour::START,
+                    unit: Unit::Hour,
+                    coverage: None,
+                },
+                Some(Open {
+                    state,
+                    covered: 0,
+                    settled: TreeHour::START + 24 * 60,
+                    cached_partials: true,
+                }),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        (step, ctx.report)
+    };
+
+    let mut state = State::default();
+    let (stage_step, stage_rep) =
+        run_open(STAGE_CALL_RESERVE, 0, STAGE_VCPU_RESERVE_MS, &mut state);
+    assert!(matches!(stage_step, Step::Pending));
+    assert_eq!(stage_rep.stopped, Some("vcpu"));
+    assert!(
+        !state.open_capped.contains_key(&TreeHour::START),
+        "inline STAGE_CALL_RESERVE pass must not cap open_bundle"
+    );
+
+    // Non-lead worker pass starting with VCPU_STOP_MS / 2 - 1 pre-spent must not cap either.
+    let prespent = VCPU_STOP_MS / 2 - 1;
+    let (prespent_step, prespent_rep) = run_open(
+        WORKER_CALL_RESERVE,
+        prespent,
+        VCPU_STOP_MS - prespent,
+        &mut state,
+    );
+    assert!(matches!(prespent_step, Step::Pending));
+    assert_eq!(prespent_rep.stopped, Some("vcpu"));
+    assert!(
+        !state.open_capped.contains_key(&TreeHour::START),
+        "pre-spent worker pass must not cap open_bundle"
+    );
+
+    // Fresh worker pass hitting vcpu stop after resuming still caps open_capped.
+    let (worker_step, worker_rep) = run_open(WORKER_CALL_RESERVE, 0, VCPU_STOP_MS, &mut state);
+    assert!(matches!(worker_step, Step::Done));
+    assert_eq!(worker_rep.stopped, Some("vcpu"));
+    assert_eq!(state.open_capped.get(&TreeHour::START), Some(&open_linear));
+
+    // Closed hour: inline STAGE_CALL_RESERVE and pre-spent non-lead worker passes must not drop
+    // a resumable linear partial.
+    let closed_hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN));
+    let closed_linear = closed_hour.linear_partial(20);
+    let mut closed_acc = Acc::fresh(Unit::Hour);
+    for _ in 0..20 {
+        closed_acc.fold(window(0, false), 1).unwrap();
+    }
+    let mut closed_objects = closed_acc.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+    closed_hour
+        .rt
+        .objects
+        .borrow_mut()
+        .insert(closed_linear.clone(), closed_objects.pop().unwrap());
+
+    let run_closed = |reserve: u32, entry_vcpu_ms: u64, read_ms: u64| {
+        closed_hour.rt.remaining.set(32);
+        closed_hour.rt.vcpu.set(entry_vcpu_ms);
+        closed_hour.rt.read_ms.set(read_ms);
+        let store = Store {
+            runtime: &closed_hour.rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "cdn",
+            reserve,
+            windows: "processed/summary/request/".into(),
+            bundles: "processed/summary_bundles/".into(),
+            marker: "summary=",
+            now: 1_800_004_000,
+            present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: crate::ingest::catalog::Head::default(),
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+            entry_vcpu_ms,
+        };
+        let step = ctx
+            .build_with_sizes::<Acc>(
+                Job {
+                    sources: closed_hour.sources.clone(),
+                    partials: closed_hour.rt.partials(),
+                    final_key: Some(&closed_hour.final_key),
+                    folder: TREE_FOLDER.into(),
+                    start: TreeHour::START,
+                    unit: Unit::Hour,
+                    coverage: None,
+                },
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        (step, ctx.report)
+    };
+
+    let (stage_closed_step, stage_closed_rep) =
+        run_closed(STAGE_CALL_RESERVE, 0, STAGE_VCPU_RESERVE_MS);
+    assert!(matches!(stage_closed_step, Step::Pending));
+    assert_eq!(stage_closed_rep.stopped, Some("vcpu"));
+    assert_eq!(stage_closed_rep.discarded, 0);
+    assert!(
+        closed_hour.rt.objects.borrow().contains_key(&closed_linear),
+        "inline STAGE_CALL_RESERVE pass must not drop resumable closed-hour linear partial"
+    );
+
+    let (prespent_closed_step, prespent_closed_rep) =
+        run_closed(WORKER_CALL_RESERVE, prespent, VCPU_STOP_MS - prespent);
+    assert!(matches!(prespent_closed_step, Step::Pending));
+    assert_eq!(prespent_closed_rep.stopped, Some("vcpu"));
+    assert_eq!(prespent_closed_rep.discarded, 0);
+    assert!(
+        closed_hour.rt.objects.borrow().contains_key(&closed_linear),
+        "pre-spent worker pass must not drop resumable closed-hour linear partial"
+    );
+
+    // Fresh worker pass hitting vcpu stop still drops the unresumable closed-hour linear partial.
+    let (worker_closed_step, worker_closed_rep) = run_closed(WORKER_CALL_RESERVE, 0, VCPU_STOP_MS);
+    assert!(matches!(worker_closed_step, Step::Pending));
+    assert_eq!(worker_closed_rep.stopped, Some("vcpu"));
+    assert_eq!(worker_closed_rep.discarded, 1);
+    assert!(!closed_hour.rt.objects.borrow().contains_key(&closed_linear));
+}
+
+#[test]
 fn day_stop_vcpu_after_partial_decode_records_stop_detail() {
     let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 4));
     let day_start = TreeHour::START - TreeHour::START.rem_euclid(DAY_S);
@@ -6413,6 +6631,7 @@ fn day_stop_vcpu_after_partial_decode_records_stop_detail() {
         publication: None,
         referenced: None,
         vcpu_seen: 0,
+        entry_vcpu_ms: 0,
     };
     let final_key = day_bundle_key("processed/summary_bundles/", day_start, &hour.sources);
     let step = ctx

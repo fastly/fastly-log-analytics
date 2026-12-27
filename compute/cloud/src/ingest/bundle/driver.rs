@@ -350,6 +350,8 @@ pub(super) struct Ctx<'s, 'a, R: Runtime> {
     pub(super) referenced: Option<BTreeSet<String>>,
     /// The vCPU [`Ctx::stop`] last read.
     pub(super) vcpu_seen: u64,
+    /// Real runtime vCPU already spent before this dataset's `Ctx` started.
+    pub(super) entry_vcpu_ms: u64,
 }
 
 /// What was read of a partial, `Err` when it cannot be read, `None` when out of calls.
@@ -661,6 +663,18 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             0
         };
         self.store.runtime.vcpu_ms() + kept
+    }
+
+    /// True only when a pass started with a worker's full vCPU budget and spent enough of it
+    /// itself to prove a resumed linear partial cannot make progress.
+    fn may_cap_or_drop_partial(&self, unit: Unit) -> bool {
+        let min_spent = if unit == Unit::Day {
+            DAY_WRITE_VCPU_STOP_MS
+        } else {
+            FINAL_WRITE_VCPU_STOP_MS
+        };
+        self.reserve < STAGE_CALL_RESERVE
+            && self.vcpu().saturating_sub(self.entry_vcpu_ms) >= min_spent
     }
 
     fn stop(&mut self) -> bool {
@@ -1749,6 +1763,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 // so the next fresh pass starts build_tree instead of livelocking.
                 if A::supports_tree_fold()
                     && !prior_work
+                    && self.may_cap_or_drop_partial(job.unit)
                     && resumed > 0
                     && done == resumed
                     && self.report.stopped == Some("vcpu")
@@ -1880,6 +1895,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
             if A::supports_tree_fold()
                 && !prior_work
+                && self.may_cap_or_drop_partial(job.unit)
                 && !wrote_partial
                 && resumed > 0
                 && done == resumed
@@ -3983,6 +3999,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
         publication: None,
         referenced: None,
         vcpu_seen: 0,
+        entry_vcpu_ms: runtime.vcpu_ms(),
     };
     if ctx.stop() || !ctx.room(2) {
         ctx.report.more_pending = true;
@@ -5215,6 +5232,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         }
     }
 
@@ -7396,6 +7414,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
 
         let step = ctx.day::<DayTreeFold>(&mut state, DAY, None).unwrap();
@@ -7660,6 +7679,7 @@ mod tests {
                 publication: None,
                 referenced: None,
                 vcpu_seen: 0,
+                entry_vcpu_ms: 0,
             }
         }
 
@@ -7864,6 +7884,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
 
         let step = ctx.day::<DayLinearFold>(&mut state, DAY, None).unwrap();
@@ -8079,6 +8100,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
 
         // Write generation 1 multi-part partial (head + tagged continuation part).
@@ -8302,6 +8324,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
         let mut failed = BTreeMap::new();
         let step = ctx
@@ -8726,6 +8749,7 @@ mod tests {
                 publication: None,
                 referenced: None,
                 vcpu_seen: 0,
+                entry_vcpu_ms: 0,
             };
             let has_due_cataloged_retire = state.retire.iter().any(|(key, at)| {
                 *at <= ctx.now
@@ -9276,6 +9300,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
         let res = ctx.list_all_many(&[("p1/", None), ("p2/", None), ("p3/", None)]);
         assert_eq!(
@@ -9849,7 +9874,8 @@ mod tests {
     #[test]
     fn open_bundle_snapshot_due_caps_small_datasets_and_preserves_request_budget() {
         let svc = test_service();
-        // Request hours stay at 3 * MAX_SOURCES (48) to preserve live-ingest PUT/latency headroom.
+        // Request hours refresh every MAX_SOURCES (16) windows during steady arrivals instead of
+        // letting up to 47 loose summary= files pile up unread from open_bundle=.
         let req_rt = GateRt::new(64);
         let req_windows: Vec<String> = (0..40).map(win_key).collect();
         for key in &req_windows {
@@ -9868,17 +9894,23 @@ mod tests {
         };
         let mut req_ctx = make_ctx(&req_store, 1, Head::default());
         let mut req_state = State::default();
-        for _ in 0..2 {
+        for expected in [MAX_SOURCES, 2 * MAX_SOURCES] {
             req_rt.remaining.set(64);
             let step = req_ctx
                 .open_hour_with_check::<FakeFold>(&mut req_state, HOUR, HOUR + HOUR_S, None, None)
                 .unwrap();
             assert!(matches!(step, Step::Pending));
-            assert!(req_rt
+            let opens: Vec<String> = req_rt
                 .objects
                 .borrow()
                 .keys()
-                .all(|k| !k.contains("open_bundle=")));
+                .filter(|k| k.contains("open_bundle="))
+                .cloned()
+                .collect();
+            assert!(
+                opens.iter().any(|k| parse_name(k).unwrap().count == expected),
+                "expected request open_bundle refresh at {expected} windows with 40 waiting: {opens:?}"
+            );
         }
 
         // CMCD/RUM hours refresh after the first batch once >= SMALL_OPEN_BUNDLE_MAX_NEW (8) fold.
@@ -10872,6 +10904,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
         let res = ctx_prior.partial_objects(&head_key, true).unwrap();
         assert!(res.is_none());
@@ -10911,6 +10944,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
         let got = ctx_fresh
             .partial_objects(&head_key, false)
@@ -11151,6 +11185,7 @@ mod tests {
                 publication: None,
                 referenced: None,
                 vcpu_seen: 0,
+                entry_vcpu_ms: 0,
             };
             let step = ctx
                 .build_tree::<TreeFold>(
@@ -11587,6 +11622,7 @@ mod tests {
             publication: None,
             referenced: None,
             vcpu_seen: 0,
+            entry_vcpu_ms: 0,
         };
         let mut day_partials = BTreeMap::new();
 
@@ -12095,6 +12131,7 @@ mod tests {
                 publication: None,
                 referenced: None,
                 vcpu_seen: 0,
+                entry_vcpu_ms: 0,
             }
         }
         impl SetupStores for DayRt {
