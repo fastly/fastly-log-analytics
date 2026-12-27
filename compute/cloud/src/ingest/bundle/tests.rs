@@ -1098,7 +1098,7 @@ fn a_pruned_hour_writes_the_same_bundle() {
     assert!(compacted.groups[group_index("assets").unwrap()].contains_key("asset_status"));
     assert_eq!(
         content_hash(&bundle),
-        "db57a19f99cbdf7c1984e2df98feb7d8b4b65dcb472c837f4cf68fa087cab2e8"
+        "dcf543cde6e0b02c74b2ddb97312a6bbbd9c44f7986fd64760204f2d236900a5"
     );
     let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
     assert!(resumed.groups[source_group].contains_key("!probe_url:errors_v1"));
@@ -7216,5 +7216,284 @@ fn filtered_net_is_dropped_when_merged_with_older_v3_summary() {
                 "existing filtered_rollups and filtered_value must remain intact"
             );
         }
+    }
+}
+
+fn origin_rich_window(offset: i64) -> Vec<u8> {
+    let base = 1_800_000_000 + offset;
+    let fmt = &time::format_description::well_known::Rfc3339;
+    let mut plain = Vec::new();
+    for i in 0..120_i64 {
+        let ts = time::OffsetDateTime::from_unix_timestamp(base + i % 300).unwrap();
+        let status = [200, 503, 404][(i % 3) as usize];
+        let ost = match i % 5 {
+            0 => serde_json::json!(200),
+            1 => serde_json::json!(502),
+            2 => serde_json::json!(99),
+            3 => serde_json::json!(600),
+            _ => serde_json::Value::Null,
+        };
+        let row = serde_json::json!({
+            "timestamp": ts.format(fmt).unwrap(),
+            "status": status,
+            "cache": (["MISS", "PASS"][(i % 2) as usize]),
+            "edge": (i % 2 == 0),
+            "pop": (["SJC", "IAD"][(i % 2) as usize]),
+            "oip": (["10.0.0.1", "10.0.0.2", "-"][(i % 3) as usize]),
+            "ost": ost,
+            "ttfb": 0.010 + (i % 20) as f64 * 0.001,
+            "ottfb": if i % 4 == 0 { serde_json::Value::Null } else { serde_json::json!(5_000 + i * 50) },
+            "ottlb": 20_000 + i * 50,
+            "elapsed": 25_000 + i * 50,
+            "obytes": 1024 + i,
+            "url": (["/api/a", "/api/b", "/api/c"][(i % 3) as usize]),
+        });
+        plain.extend_from_slice(row.to_string().as_bytes());
+        plain.push(b'\n');
+    }
+    let zst = zstd::stream::encode_all(plain.as_slice(), 1).unwrap();
+    let rows = convert::convert_object(&zst, 300, base).unwrap();
+    let batch = rows.windows.into_values().next().unwrap();
+    summary::write_summary(&[&batch], base).unwrap()
+}
+
+#[test]
+fn filtered_origin_roundtrips_through_hour_partial_and_day_bundle() {
+    let start = 1_800_000_000i64;
+    let w1 = origin_rich_window(0);
+    let w2 = origin_rich_window(300);
+
+    let hour = merge(&[&w1, &w2], start, Unit::Hour).unwrap();
+    let mut acc = Acc::new(Unit::Hour);
+    acc.fold(w1.clone(), 1).unwrap();
+    let mut resumed = Acc::decode_partial(&acc.encode_partial(), Unit::Hour).unwrap();
+    resumed.fold(w2.clone(), 1).unwrap();
+    resumed.prune();
+    assert_eq!(
+        resumed.write(start, Some(Unit::Hour), "hour").unwrap(),
+        hour
+    );
+
+    let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+
+    let inspect = |bytes: &[u8]| {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut origin_totals = BTreeSet::new();
+        let mut series_totals = BTreeSet::new();
+        let mut overall_buckets = BTreeSet::new();
+        let mut status_200_overall = 0i64;
+        let mut status_200_ost_neg1 = 0i64;
+        let mut status_200_oip_reqs = 0i64;
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = crate::ingest::arrow::col::<StringArray>(&b, "bundle").unwrap();
+            let bucket =
+                crate::ingest::arrow::col::<arrow_array::TimestampMillisecondArray>(&b, "bucket")
+                    .unwrap();
+            let field = crate::ingest::arrow::col::<StringArray>(&b, "field").unwrap();
+            let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
+            let reqs = crate::ingest::arrow::col::<Int64Array>(&b, "requests").unwrap();
+            let count = crate::ingest::arrow::col::<Int64Array>(&b, "count").unwrap();
+            for r in 0..b.num_rows() {
+                match bundle.value(r) {
+                    "dim_totals" if value.value(r) == "filtered_origin" => {
+                        origin_totals.insert(field.value(r).to_owned());
+                    }
+                    "dim_totals" if value.value(r) == "filtered_origin_series" => {
+                        series_totals.insert(field.value(r).to_owned());
+                    }
+                    "filtered_origin"
+                        if field.value(r) == "status:overall"
+                            && value.value(r) == r#"["200",""]"# =>
+                    {
+                        status_200_overall += reqs.value(r);
+                    }
+                    "filtered_origin"
+                        if field.value(r) == "status:ost"
+                            && value.value(r) == r#"["200","-1"]"# =>
+                    {
+                        status_200_ost_neg1 += count.value(r);
+                    }
+                    "filtered_origin"
+                        if field.value(r) == "status:oip"
+                            && value.value(r) == r#"["200","10.0.0.1"]"# =>
+                    {
+                        status_200_oip_reqs += reqs.value(r);
+                    }
+                    "filtered_origin_series"
+                        if field.value(r) == "status:overall"
+                            && value.value(r) == r#"["200",""]"# =>
+                    {
+                        overall_buckets.insert(bucket.value(r));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (
+            origin_totals,
+            series_totals,
+            overall_buckets,
+            status_200_overall,
+            status_200_ost_neg1,
+            status_200_oip_reqs,
+        )
+    };
+
+    let (h_orig, h_series, h_bkts, h_overall, h_neg1, h_oip) = inspect(&hour);
+    assert_eq!(h_orig.len(), summary::FILTERED_ORIGIN_FIELDS.len());
+    assert_eq!(h_series.len(), summary::FILTERED_ORIGIN_SERIES_FIELDS.len());
+    assert_eq!(h_bkts, BTreeSet::from([start * 1000, (start + 300) * 1000]));
+    assert_eq!(h_overall, 80);
+    assert!(h_neg1 > 0);
+    assert!(h_oip > 0);
+
+    let (d_orig, d_series, d_bkts, d_overall, d_neg1, d_oip) = inspect(&day);
+    assert_eq!(d_orig.len(), summary::FILTERED_ORIGIN_FIELDS.len());
+    assert_eq!(d_series.len(), summary::FILTERED_ORIGIN_SERIES_FIELDS.len());
+    assert_eq!(d_bkts, BTreeSet::from([start * 1000]));
+    assert_eq!((d_overall, d_neg1, d_oip), (h_overall, h_neg1, h_oip));
+}
+
+#[test]
+fn filtered_origin_is_dropped_when_merged_with_older_v3_summary() {
+    let start = 1_800_000_000i64;
+    let new_win = origin_rich_window(0);
+    let other_win = origin_rich_window(300);
+    let orig_idx = group_index("filtered_origin").unwrap();
+    let series_idx = group_index("filtered_origin_series").unwrap();
+    let mut old_acc = Acc::new(Unit::Hour);
+    old_acc.fold(other_win, 1).unwrap();
+    old_acc.groups[orig_idx].clear();
+    old_acc.groups[series_idx].clear();
+    let old_win = old_acc.write(start, Some(Unit::Hour), "hour").unwrap();
+    assert_eq!(flp_summary(&old_win).as_deref(), Some("3"));
+
+    for sources in [
+        [new_win.as_slice(), old_win.as_slice()],
+        [old_win.as_slice(), new_win.as_slice()],
+    ] {
+        let hour = merge(&sources, start, Unit::Hour).unwrap();
+        let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+        for bundle_bytes in [hour, day] {
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bundle_bytes))
+                .unwrap()
+                .build()
+                .unwrap();
+            let mut saw_orig = false;
+            let mut saw_orig_series = false;
+            let mut saw_orig_total = false;
+            let mut saw_net = false;
+            for part in reader {
+                let b = part.unwrap();
+                let bundle = crate::ingest::arrow::col::<StringArray>(&b, "bundle").unwrap();
+                let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
+                for r in 0..b.num_rows() {
+                    match bundle.value(r) {
+                        "filtered_origin" => saw_orig = true,
+                        "filtered_origin_series" => saw_orig_series = true,
+                        "dim_totals"
+                            if matches!(
+                                value.value(r),
+                                "filtered_origin" | "filtered_origin_series"
+                            ) =>
+                        {
+                            saw_orig_total = true;
+                        }
+                        "filtered_net" => saw_net = true,
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                !saw_orig && !saw_orig_series,
+                "mixed old/new v3 merge must not emit filtered_origin* rows"
+            );
+            assert!(
+                !saw_orig_total,
+                "mixed old/new v3 merge must not emit filtered_origin* dim_totals"
+            );
+            assert!(saw_net, "existing filtered_net must remain intact");
+        }
+    }
+}
+
+#[test]
+fn filtered_origin_url_slow_reserve_and_day_cap_survive_merge() {
+    use arrow_array::{ArrayRef, RecordBatch, TimestampMillisecondArray};
+    use std::sync::Arc;
+
+    let start = 1_800_000_000i64;
+    let make_win = |offset: i64, start_idx: usize, count: usize, add_slow: bool| {
+        let t0 = (start + offset) * 1000;
+        let mut ts = Vec::new();
+        let mut statuses = Vec::new();
+        let mut urls: Vec<String> = Vec::new();
+        let mut ottfbs = Vec::new();
+        let mut push_url = |u: String, n: usize, lat_us: i64| {
+            for _ in 0..n {
+                ts.push(t0 + (ts.len() as i64 % 300) * 100);
+                statuses.push(200i64);
+                urls.push(u.clone());
+                ottfbs.push(lat_us);
+            }
+        };
+        for i in start_idx..start_idx + count {
+            push_url(format!("/fast/{i:04}"), 20, 1_000);
+        }
+        if add_slow {
+            push_url("/slow-elig".into(), 6, 9_000_000);
+            push_url("/slow-spike".into(), 1, 99_000_000);
+        }
+        let cols: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")),
+            ),
+            ("status", Arc::new(Int64Array::from(statuses))),
+            ("url", Arc::new(StringArray::from(urls))),
+            ("ottfb", Arc::new(Int64Array::from(ottfbs))),
+        ];
+        let batch = RecordBatch::try_from_iter(cols).unwrap();
+        summary::write_summary(&[&batch], start + offset).unwrap()
+    };
+
+    let w1 = make_win(0, 0, 600, true);
+    let w2 = make_win(300, 600, 600, false);
+    let hour = merge(&[&w1, &w2], start, Unit::Hour).unwrap();
+    let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+
+    for (label, bytes) in [("hour", hour), ("day", day)] {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut kept = BTreeSet::new();
+        let mut total_trunc = None;
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = crate::ingest::arrow::col::<StringArray>(&b, "bundle").unwrap();
+            let field = crate::ingest::arrow::col::<StringArray>(&b, "field").unwrap();
+            let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
+            let trunc =
+                crate::ingest::arrow::col::<arrow_array::BooleanArray>(&b, "truncated").unwrap();
+            for r in 0..b.num_rows() {
+                if bundle.value(r) == "filtered_origin" && field.value(r) == "status:url" {
+                    kept.insert(value.value(r).to_owned());
+                } else if bundle.value(r) == "dim_totals"
+                    && value.value(r) == "filtered_origin"
+                    && field.value(r) == "status:url"
+                {
+                    total_trunc = Some(trunc.is_valid(r) && trunc.value(r));
+                }
+            }
+        }
+        assert_eq!(kept.len(), DAY_URL_K, "{label}");
+        assert_eq!(total_trunc, Some(true), "{label}");
+        assert!(kept.contains(r#"["200","/slow-elig"]"#), "{label}");
+        assert!(kept.contains(r#"["200","/slow-spike"]"#), "{label}");
     }
 }

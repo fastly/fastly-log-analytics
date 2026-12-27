@@ -383,6 +383,37 @@ pub fn filtered_net_series_cap(field: &str) -> usize {
     }
 }
 
+/// All `filtered_origin` field names in deterministic write order.
+pub const FILTERED_ORIGIN_FIELDS: [&str; 6] = [
+    "status:overall",
+    "status:edge",
+    "status:pop",
+    "status:oip",
+    "status:url",
+    "status:ost",
+];
+
+/// All `filtered_origin_series` field names in deterministic write order.
+pub const FILTERED_ORIGIN_SERIES_FIELDS: [&str; 1] = ["status:overall"];
+
+/// Max `(status, ...)` keys kept per `filtered_origin` field per window or hour bundle.
+pub fn filtered_origin_cap(field: &str) -> usize {
+    match field {
+        "status:overall" => FILTERED_NET_STATUS_K,
+        "status:edge" => FILTERED_NET_STATUS_K * 3,
+        "status:pop" | "status:oip" | "status:url" | "status:ost" => 1000,
+        _ => 16,
+    }
+}
+
+/// Max `(status, ...)` keys kept per `filtered_origin_series` field per window or bundle.
+pub fn filtered_origin_series_cap(field: &str) -> usize {
+    match field {
+        "status:overall" => FILTERED_NET_STATUS_K,
+        _ => 16,
+    }
+}
+
 /// `{scope}processed/summary/{table}/`: a tree apart from the window files, so their readers'
 /// LIST caps and `window=` parsing never see summaries.
 pub fn summary_prefix(scope: &str, table: &str) -> String {

@@ -416,6 +416,33 @@ const FILTERED_NET_SERIES_COLS: &[(C, Op)] = &[
     (C::RttHist, Merge),
 ];
 
+const FILTERED_ORIGIN_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::MissRequests, Sum),
+    (C::PassRequests, Sum),
+    (C::Ost5xxCount, Sum),
+    (C::OstTotalCount, Sum),
+    (C::Count, Sum),
+    (C::TtfbHist, Merge),
+    (C::OttlbHist, Merge),
+    (C::OverheadHist, Merge),
+    (C::ObytesHist, Merge),
+];
+
+const FILTERED_ORIGIN_TTFB_IDX: usize = 7;
+const _: () = assert!(matches!(
+    FILTERED_ORIGIN_COLS[FILTERED_ORIGIN_TTFB_IDX].0,
+    C::TtfbHist
+));
+
+const FILTERED_ORIGIN_SERIES_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::MissRequests, Sum),
+    (C::TtfbHist, Merge),
+];
+
 /// A bundle of `(field, value)` rows that sum per value (and, when `timed`, per bucket), cut to
 /// the values with the most requests (`cols[0]`) and counted in `dim_totals`.
 pub(super) struct Group {
@@ -441,7 +468,7 @@ const ORIGIN_SERIES_COLS: &[(C, Op)] = &[
     (C::MissRequests, Sum),
 ];
 
-pub(super) const GROUPS: [Group; 26] = [
+pub(super) const GROUPS: [Group; 28] = [
     Group {
         name: "dims",
         cols: DIM_COLS,
@@ -671,6 +698,20 @@ pub(super) const GROUPS: [Group; 26] = [
         fields: &summary::FILTERED_NET_SERIES_FIELDS,
         gated: &summary::FILTERED_NET_SERIES_FIELDS,
     },
+    Group {
+        name: "filtered_origin",
+        cols: FILTERED_ORIGIN_COLS,
+        timed: false,
+        fields: &summary::FILTERED_ORIGIN_FIELDS,
+        gated: &summary::FILTERED_ORIGIN_FIELDS,
+    },
+    Group {
+        name: "filtered_origin_series",
+        cols: FILTERED_ORIGIN_SERIES_COLS,
+        timed: true,
+        fields: &summary::FILTERED_ORIGIN_SERIES_FIELDS,
+        gated: &summary::FILTERED_ORIGIN_SERIES_FIELDS,
+    },
 ];
 
 #[inline]
@@ -702,6 +743,8 @@ pub(super) fn group_index(name: &str) -> Option<usize> {
         "filtered_value" => Some(23),
         "filtered_net" => Some(24),
         "filtered_net_series" => Some(25),
+        "filtered_origin" => Some(26),
+        "filtered_origin_series" => Some(27),
         _ => None,
     }
 }
@@ -728,6 +771,8 @@ impl Group {
             ("filtered_value", field) => summary::filtered_value_cap(field),
             ("filtered_net", field) => summary::filtered_net_cap(field),
             ("filtered_net_series", field) => summary::filtered_net_series_cap(field),
+            ("filtered_origin", field) => summary::filtered_origin_cap(field),
+            ("filtered_origin_series", field) => summary::filtered_origin_series_cap(field),
             _ => summary::DIM_K,
         }
     }
@@ -744,6 +789,7 @@ impl Group {
                 SERIES_CITY_TOP_K
             }
             Unit::Day if self.name == "urls" && (field == "url" || field == "asn") => DAY_URL_K,
+            Unit::Day if self.name == "filtered_origin" && field == "status:url" => DAY_URL_K,
             Unit::Day if self.name == "proxy" => summary::SAMPLE_K,
             Unit::Day if self.name == "assets" && field == "asset_status" => {
                 summary::ASSET_STATUS_DAY_K
@@ -1161,6 +1207,7 @@ impl GroupAcc {
         entries: &[(&String, &[Cell])],
         cut: usize,
         min_requests: i64,
+        ttfb_only: bool,
     ) -> Vec<bool> {
         let n = entries.len();
         if n <= cut {
@@ -1168,14 +1215,26 @@ impl GroupAcc {
         }
         let metrics: Vec<(i64, i64, i64, i64)> = entries
             .iter()
-            .map(|(_, cells)| Self::url_metrics(cells))
+            .map(|(_, cells)| {
+                if ttfb_only {
+                    let ttfb_max = match cells.get(FILTERED_ORIGIN_TTFB_IDX) {
+                        Some(Cell::H(h)) if !h.is_empty() => h.max,
+                        Some(Cell::PackedHist(bytes)) => Hist::packed_max(bytes).unwrap_or(0),
+                        _ => 0,
+                    };
+                    (int(cells.first().unwrap_or(&Cell::Null)), 0, 0, ttfb_max)
+                } else {
+                    Self::url_metrics(cells)
+                }
+            })
             .collect();
         let mut selected = vec![false; n];
         let mut order: Vec<usize> = (0..n).collect();
         let reserve = summary::SLOW_URL_RESERVE.min(cut);
         let eligible_reserve = reserve / 2;
         let unconditional_reserve = reserve - eligible_reserve;
-        for cmp_kind in 0..3 {
+        let cmp_kinds = if ttfb_only { 2..3 } else { 0..3 };
+        for cmp_kind in cmp_kinds {
             for (eligible_only, limit) in [(true, eligible_reserve), (false, unconditional_reserve)]
             {
                 let cmp = |&i: &usize, &j: &usize| -> Ordering {
@@ -1235,7 +1294,7 @@ impl GroupAcc {
         selected
     }
 
-    fn retain_urls(&mut self, keep: usize, min_requests: i64) -> bool {
+    fn retain_urls_with(&mut self, keep: usize, min_requests: i64, ttfb_only: bool) -> bool {
         let GroupRows::Untimed(map) = &mut self.values else {
             unreachable!("urls group is untimed");
         };
@@ -1247,7 +1306,7 @@ impl GroupAcc {
             return true;
         }
         let entries: Vec<(&String, &[Cell])> = map.iter().map(|(k, c)| (k, c.as_slice())).collect();
-        let selected = Self::url_selection_flags(&entries, keep, min_requests);
+        let selected = Self::url_selection_flags(&entries, keep, min_requests, ttfb_only);
         let drop_keys: std::collections::HashSet<String> = entries
             .into_iter()
             .zip(selected)
@@ -1258,12 +1317,17 @@ impl GroupAcc {
         true
     }
 
-    pub(super) fn ranked_urls(&self, cut: usize, min_requests: i64) -> Vec<(&String, &[Cell])> {
+    pub(super) fn ranked_urls_with(
+        &self,
+        cut: usize,
+        min_requests: i64,
+        ttfb_only: bool,
+    ) -> Vec<(&String, &[Cell])> {
         let GroupRows::Untimed(map) = &self.values else {
             unreachable!("urls group is untimed");
         };
         let entries: Vec<(&String, &[Cell])> = map.iter().map(|(k, c)| (k, c.as_slice())).collect();
-        let selected = Self::url_selection_flags(&entries, cut, min_requests);
+        let selected = Self::url_selection_flags(&entries, cut, min_requests, ttfb_only);
         let mut kept: Vec<_> = entries
             .into_iter()
             .zip(selected)
@@ -1272,6 +1336,10 @@ impl GroupAcc {
             .collect();
         kept.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
         kept.into_iter().map(|(_, v, cells)| (v, cells)).collect()
+    }
+
+    pub(super) fn ranked_urls(&self, cut: usize, min_requests: i64) -> Vec<(&String, &[Cell])> {
+        self.ranked_urls_with(cut, min_requests, false)
     }
 
     /// Untimed values by `score desc, value asc`.
@@ -1862,7 +1930,8 @@ const INSIGHTS_GROUPS: &[&str] = &["crawler_ua", "ins_url", "ins_ip", "ins_lat",
 /// Consumer-grouped row-group sections for the `GROUPS` + `sample` tail of a bundle:
 /// groups read exclusively by one page share a row group to avoid extra 111-column footers,
 /// while distinct consumers (`origin`, `urls`, `value`, `shield_routes`, `filtered_rollups`,
-/// `filtered_value`, `filtered_net`, `filtered_net_series`, `ins_source`, `asset_urls`) stay
+/// `filtered_value`, `filtered_net`, `filtered_net_series`, `filtered_origin` +
+/// `filtered_origin_series`, `ins_source`, `asset_urls`) stay
 /// isolated. Ordered for `OPT3d`: `write()`
 /// splits at index 2 (`value`, `BIN_ASSET_GROUPS`) before `overview`/`FIELD_GROUPS` and at
 /// `len - 1` (`asset_urls`) after `SLICE_GROUPS`/`sessions`.
@@ -1882,6 +1951,7 @@ const GROUP_SECTIONS: &[&[&str]] = &[
     &["filtered_value"],
     &["filtered_net"],
     &["filtered_net_series"],
+    &["filtered_origin", "filtered_origin_series"],
     SECURITY_GROUPS,
     &["asset_urls"],
 ];
@@ -2423,9 +2493,11 @@ impl Acc {
             for (field, acc) in fields.iter_mut() {
                 let cut = group.keep(field);
                 let cut_any = if group.name == "urls" && field == "url" {
-                    acc.retain_urls(cut, 5)
+                    acc.retain_urls_with(cut, 5, false)
                 } else if group.name == "urls" && field == "asn" {
-                    acc.retain_urls(cut, 10)
+                    acc.retain_urls_with(cut, 10, false)
+                } else if group.name == "filtered_origin" && field == "status:url" {
+                    acc.retain_urls_with(cut, 5, true)
                 } else if group.name == "ins_ip" && field == "ip_win" {
                     let GroupRows::Untimed(map) = &mut acc.values else {
                         unreachable!("ins_ip group is untimed");
@@ -2703,6 +2775,8 @@ impl Acc {
                                     acc.ranked_urls(cut, 5)
                                 } else if group.name == "urls" && field == "asn" {
                                     acc.ranked_urls(cut, 10)
+                                } else if group.name == "filtered_origin" && field == "status:url" {
+                                    acc.ranked_urls_with(cut, 5, true)
                                 } else if group.name == "ins_ip" && field == "ip_win" {
                                     GroupAcc::ranked_untimed_by(map, GroupAcc::ip_win_score)
                                 } else if group.name == "ins_ip" && field == "ip_rsa" {
@@ -3439,6 +3513,20 @@ mod layout_tests {
             2,
             base_ms,
         );
+        fill_group(&mut acc, "filtered_origin", "status:overall", 4, 1, base_ms);
+        fill_group(&mut acc, "filtered_origin", "status:edge", 6, 1, base_ms);
+        fill_group(&mut acc, "filtered_origin", "status:pop", 20, 1, base_ms);
+        fill_group(&mut acc, "filtered_origin", "status:oip", 10, 1, base_ms);
+        fill_group(&mut acc, "filtered_origin", "status:url", 50, 1, base_ms);
+        fill_group(&mut acc, "filtered_origin", "status:ost", 10, 1, base_ms);
+        fill_group(
+            &mut acc,
+            "filtered_origin_series",
+            "status:overall",
+            2,
+            2,
+            base_ms,
+        );
 
         let src_idx = group_index("ins_source").unwrap();
         let src_fields = &mut acc.groups[src_idx];
@@ -3554,7 +3642,7 @@ mod layout_tests {
         let meta = ArrowReaderMetadata::load(&pq, Default::default()).unwrap();
         let rgs = parse_layout_rgs(&meta).expect("flp_summary_layout");
         assert_eq!(rgs.len(), meta.metadata().num_row_groups());
-        assert_eq!(rgs.len(), 20);
+        assert_eq!(rgs.len(), 21);
         assert!(
             footer < 256 * 1024,
             "footer {footer} exceeds 256 KiB FOOTER_PROBE_BYTES"
@@ -3585,6 +3673,17 @@ mod layout_tests {
             .find(|names| names.iter().any(|n| n == "filtered_net"))
             .expect("filtered_net rg");
         assert_eq!(filtered_net_rg, &vec!["filtered_net".to_owned()]);
+        let filtered_origin_rg = rgs
+            .iter()
+            .find(|names| names.iter().any(|n| n == "filtered_origin"))
+            .expect("filtered_origin rg");
+        assert_eq!(
+            filtered_origin_rg,
+            &vec![
+                "filtered_origin".to_owned(),
+                "filtered_origin_series".to_owned()
+            ]
+        );
 
         let specs = [
             Spec {
@@ -4019,6 +4118,24 @@ mod layout_tests {
                 ],
                 only: &[],
             },
+            Spec {
+                name: "filtered-origin",
+                groups: &["filtered_origin", "filtered_origin_series", "dim_totals"],
+                columns: &[
+                    "requests",
+                    "cache_state_v2_requests",
+                    "miss_requests",
+                    "pass_requests",
+                    "ost_5xx_count",
+                    "ost_total_count",
+                    "count",
+                    "ttfb_hist",
+                    "ottlb_hist",
+                    "overhead_hist",
+                    "obytes_hist",
+                ],
+                only: &[],
+            },
         ];
 
         for spec in &specs {
@@ -4030,7 +4147,8 @@ mod layout_tests {
                 | "shielding-preflight"
                 | "filtered-rollups"
                 | "filtered-value"
-                | "filtered-net" => {
+                | "filtered-net"
+                | "filtered-origin" => {
                     for forbidden in [
                         "origin",
                         "bins",
@@ -4053,6 +4171,8 @@ mod layout_tests {
                         "filtered_value",
                         "filtered_net",
                         "filtered_net_series",
+                        "filtered_origin",
+                        "filtered_origin_series",
                         "asset_urls",
                     ] {
                         if !spec.groups.contains(&forbidden) {
@@ -4155,6 +4275,7 @@ mod layout_tests {
         assert_eq!(contiguous_runs("/fastly-value-tab"), 2);
         assert_eq!(contiguous_runs("/security"), 1);
         assert_eq!(contiguous_runs("shielding-preflight"), 1);
+        assert_eq!(contiguous_runs("filtered-origin"), 1);
     }
 
     #[test]

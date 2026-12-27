@@ -1517,10 +1517,22 @@ impl OriginSlim {
         value: &str,
         lat_buf: &mut Vec<u8>,
     ) {
+        self.push_for_bundle(out, "origin", bucket, field, value, lat_buf);
+    }
+
+    pub(super) fn push_for_bundle(
+        &self,
+        out: &mut Out,
+        bundle: &str,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        lat_buf: &mut Vec<u8>,
+    ) {
         lat_buf.clear();
         let has_lat = self.lat.encode_into(lat_buf);
         let mut row: RowBuf<'_, 16> = RowBuf::new();
-        self.push_header(&mut row, bucket, field, value);
+        self.push_header(&mut row, bundle, bucket, field, value);
         if has_lat {
             row.push(C::TtfbHist, V::Bin(lat_buf.as_slice()));
         }
@@ -1530,12 +1542,13 @@ impl OriginSlim {
     fn push_header<'b>(
         &self,
         row: &mut RowBuf<'b, 16>,
+        bundle: &'b str,
         bucket: i64,
         field: &'b str,
         value: &'b str,
     ) {
         row.extend_from_slice(&[
-            (C::Bundle, V::S("origin")),
+            (C::Bundle, V::S(bundle)),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
@@ -1597,6 +1610,18 @@ impl Origin {
         value: &str,
         hist_bufs: &mut [Vec<u8>; 4],
     ) {
+        self.push_for_bundle(out, "origin", bucket, field, value, hist_bufs);
+    }
+
+    pub(super) fn push_for_bundle(
+        &self,
+        out: &mut Out,
+        bundle: &str,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        hist_bufs: &mut [Vec<u8>; 4],
+    ) {
         for (h, buf) in [&self.base.lat, &self.ottlb, &self.overhead, &self.obytes]
             .into_iter()
             .zip(hist_bufs.iter_mut())
@@ -1605,7 +1630,8 @@ impl Origin {
             h.encode_into(buf);
         }
         let mut row: RowBuf<'_, 16> = RowBuf::new();
-        self.base.push_header(&mut row, bucket, field, value);
+        self.base
+            .push_header(&mut row, bundle, bucket, field, value);
         row.extend_from_slice(&[
             (C::MissRequests, V::I(self.miss)),
             (C::PassRequests, V::I(self.pass)),
@@ -1617,6 +1643,95 @@ impl Origin {
             &[C::TtfbHist, C::OttlbHist, C::OverheadHist, C::ObytesHist],
             hist_bufs.as_slice(),
         );
+        out.push(row.as_slice());
+    }
+}
+
+/// A `filtered_origin` `status:oip` row: pre-filtered to `oip != "" && oip != "-" && ost.is_some()`.
+#[derive(Default)]
+pub(super) struct FilteredOriginIp {
+    pub(super) requests: i64,
+    pub(super) ost5: i64,
+    pub(super) ost: i64,
+    lat: BudgetedHist,
+}
+
+impl FilteredOriginIp {
+    pub(super) fn add(&mut self, ost: i64, origin_lat: Option<(i64, i16)>) {
+        self.requests += 1;
+        self.ost += 1;
+        self.ost5 += i64::from((500..600).contains(&ost));
+        if let Some((v, slot)) = origin_lat {
+            self.lat.add_slot(v, slot);
+        }
+    }
+
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        lat_buf: &mut Vec<u8>,
+    ) {
+        lat_buf.clear();
+        let has_lat = self.lat.encode_into(lat_buf);
+        let mut row: RowBuf<'_, 12> = RowBuf::new();
+        row.extend_from_slice(&[
+            (C::Bundle, V::S("filtered_origin")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.requests)),
+            (C::CacheStateV2Requests, V::I(self.requests)),
+            (C::Ost5xxCount, V::I(self.ost5)),
+            (C::OstTotalCount, V::I(self.ost)),
+        ]);
+        if has_lat {
+            row.push(C::TtfbHist, V::Bin(lat_buf.as_slice()));
+        }
+        out.push(row.as_slice());
+    }
+}
+
+/// A `filtered_origin_series` `status:overall` row.
+#[derive(Default)]
+pub(super) struct FilteredOriginSeriesAgg {
+    pub(super) requests: i64,
+    pub(super) miss: i64,
+    lat: BudgetedHist,
+}
+
+impl FilteredOriginSeriesAgg {
+    pub(super) fn add(&mut self, origin_lat: (i64, i16), miss: bool) {
+        self.requests += 1;
+        self.miss += i64::from(miss);
+        self.lat.add_slot(origin_lat.0, origin_lat.1);
+    }
+
+    pub(super) fn push(
+        &self,
+        out: &mut Out,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        lat_buf: &mut Vec<u8>,
+    ) {
+        lat_buf.clear();
+        let has_lat = self.lat.encode_into(lat_buf);
+        let mut row: RowBuf<'_, 12> = RowBuf::new();
+        row.extend_from_slice(&[
+            (C::Bundle, V::S("filtered_origin_series")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.requests)),
+            (C::CacheStateV2Requests, V::I(self.requests)),
+            (C::MissRequests, V::I(self.miss)),
+        ]);
+        if has_lat {
+            row.push(C::TtfbHist, V::Bin(lat_buf.as_slice()));
+        }
         out.push(row.as_slice());
     }
 }
