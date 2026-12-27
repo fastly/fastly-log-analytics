@@ -908,3 +908,630 @@ def test_v7_c_entrypoint_stays_legacy_18_cols_and_v6_v7_python_compat(
         is None
     )
     prep_v6._ptr = None
+
+
+def test_python_network_v2_matches_rust_v8_spec_and_chdb(tmp_path: Path) -> None:
+    from backend.high_scale._common import sketch
+    from backend.high_scale.archive.manifests import ArchiveSourceObject
+    from backend.high_scale.network import build_network_projection_rows
+    from backend.high_scale.query import decode_source_object
+    from backend.high_scale.request_projections import build_request_projections
+
+    base = datetime(2026, 12, 25, 10, 15, 0, tzinfo=UTC)
+    wires: list[dict[str, Any]] = [
+        # 0: TCP verified retrans, HIT, proto=3, geo with lat/lon and int metro.
+        {
+            "timestamp": base.isoformat(),
+            "country": "US",
+            "region": "CA",
+            "city": "San Jose",
+            "metro": 807,
+            "lat": 37.3382,
+            "lon": -121.8863,
+            "pop": "SJC",
+            "asn": 13335,
+            "c_speed": "B",
+            "status": 200,
+            "cache": "HIT",
+            "resp_bytes": 1000,
+            "elapsed": 12000.0,
+            "ttfb": 0.02,
+            "tcp_rtt": 25000.0,
+            "rtt_min": 20000.0,
+            "rtt_var": 3000.0,
+            "ploss": 0.01,
+            "delivery_rate": 500000.0,
+            "transport": "tcp",
+            "retrans": 2,
+            "proto": "3",
+        },
+        # 1: TCP float retrans (1.5 -> truncated to 1 by normalization, unverified via raw_json), MISS, negative rtt_cong.
+        {
+            "timestamp": (base + timedelta(seconds=10)).isoformat(),
+            "country": "US",
+            "region": "NY",
+            "city": "New York",
+            "metro": " 501 ",
+            "pop": "JFK",
+            "asn": 13335,
+            "c_speed": "M",
+            "status": 503,
+            "cache": "MISS",
+            "resp_bytes": 500,
+            "elapsed": 80000.0,
+            "ttfb": 0.08,
+            "tcp_rtt": 10000.0,
+            "rtt_min": 20000.0,
+            "rtt_var": 5000.0,
+            "ploss": 0.02,
+            "delivery_rate": 250000.0,
+            "transport": "tcp",
+            "retrans": 1.5,
+            "proto": "2.0",
+        },
+        # 2: QUIC (neither tcp nor non_tq), PASS, zero-byte HIT skipped here; test metro list -> "".
+        {
+            "timestamp": (base + timedelta(seconds=20)).isoformat(),
+            "country": "GB",
+            "city": "London",
+            "metro": ["bad"],
+            "pop": "LHR",
+            "asn": 20940,
+            "status": 200,
+            "cache": "PASS",
+            "resp_bytes": 300,
+            "elapsed": 500.0,
+            "ttfb": 0.01,
+            "tcp_rtt": 5000.0,
+            "transport": "quic",
+            "proto": "1.1",
+        },
+        # 3: Unknown transport (non_tq_count), HIT with 0 resp_bytes still contributes 0.0 throughput for asn, proto=1.0.
+        {
+            "timestamp": (base + timedelta(seconds=30)).isoformat(),
+            "country": "DE",
+            "pop": "FRA",
+            "asn": 64512,
+            "status": 200,
+            "cache": "HIT",
+            "elapsed": 1000.0,
+            "proto": "1.0",
+        },
+        # 4: No country/asn/pop/region, empty proto -> "Other", non-scalar asn ignored, negative resp_bytes clamped to 0.
+        {
+            "timestamp": (base + timedelta(seconds=40)).isoformat(),
+            "asn": ["bad"],
+            "resp_bytes": -50,
+            "status": 200,
+            "cache": "HIT-SYNTH",
+        },
+    ]
+    raw = "\n".join(json.dumps(w) for w in wires).encode("utf-8")
+    src = ArchiveSourceObject("svc-v8-py", "request", "raw/v8-py.log", "sha256:v8py", len(raw), "v1")
+    decoded = decode_source_object(src, raw, transform_version="t1", domain="request")
+    net_proj = build_network_projection_rows(decoded.events)
+    fused_proj = build_request_projections(decoded.events)
+    assert fused_proj.network == net_proj
+
+    by_key = {(r["dimension"], r["value"], r["c_speed"]): r for r in net_proj.dimension_rows}
+    expected_keys = {"bucket_start", *_ORIGIN_COLUMNS["network_dimensions"][1]}
+    assert len(expected_keys) == 40
+    for row in net_proj.dimension_rows:
+        assert list(row.keys()) == [
+            "bucket_start",
+            *_ORIGIN_COLUMNS["network_dimensions"][1],
+        ]
+        assert row["semantic_version"] == 2
+
+    summary = by_key[("summary", "", "")]
+    assert summary["requests"] == 5
+    assert summary["errors"] == 1
+    assert summary["bytes"] == 1800
+    assert summary["cache_hits"] == 2
+    assert summary["cache_cacheable"] == 3
+    assert summary["tcp_count"] == 2
+    assert summary["non_tq_count"] == 2
+    assert summary["retrans_pos_count"] == 2
+    assert summary["retrans_unverified_count"] == 1
+    assert summary["delivery_rate_count"] == 2
+    assert summary["delivery_rate_sum"] == pytest.approx(750000.0)
+    assert summary["ttfb_count"] == 3
+    assert (summary["tcp_rtt_sk_v"], summary["tcp_rtt_sk_w"]) == sketch([25000.0, 10000.0, 5000.0])
+
+    # decode_source_object normalizes " 501 " -> 501; non-scalar metro becomes "".
+    assert ("geo", "US\tSan Jose\tCA\t807", "") in by_key
+    assert ("geo", "US\tNew York\tNY\t501", "") in by_key
+    assert ("geo", "GB\tLondon\t\t", "") in by_key
+    assert (
+        by_key[("geo", "US\tSan Jose\tCA\t807", "")]["lat"],
+        by_key[("geo", "US\tSan Jose\tCA\t807", "")]["lon"],
+    ) == (pytest.approx(37.3382), pytest.approx(-121.8863))
+
+    # Proto rows map wire codes identically to Rust clean_network_proto.
+    for proto_label in ("HTTP/3", "HTTP/2", "HTTP/1.1", "HTTP/1.0", "Other"):
+        assert ("proto", proto_label, "") in by_key
+    assert by_key[("proto", "Other", "")]["delivery_rate_sum"] == 0.0
+    assert by_key[("proto", "Other", "")]["delivery_rate_count"] == 0
+
+    # ASN rows carry rtt_min/rtt_cong/rtt_var (incl. negative rtt_cong) and zero-byte HIT throughput.
+    asn_m = by_key[("asn", "13335", "mobile")]
+    assert (asn_m["rtt_cong_sk_v"], asn_m["rtt_cong_sk_w"]) == sketch([-10000.0])
+    assert (asn_m["rtt_min_sk_v"], asn_m["rtt_min_sk_w"]) == sketch([20000.0])
+    assert (asn_m["rtt_var_sk_v"], asn_m["rtt_var_sk_w"]) == sketch([5000.0])
+    assert (asn_m["throughput_sk_v"], asn_m["throughput_sk_w"]) == ([], [])
+    asn_b = by_key[("asn", "13335", "broadband")]
+    assert (asn_b["throughput_sk_v"], asn_b["throughput_sk_w"]) == sketch([1000.0 * 1_000_000.0 / 12000.0])
+    asn_zero_hit = by_key[("asn", "64512", "")]
+    assert (asn_zero_hit["throughput_sk_v"], asn_zero_hit["throughput_sk_w"]) == ([0.0], [1])
+
+    # First-non-None lat/lon behavior on geo rows, plus empty-dim batch emitting summary + proto.
+    two_geo = build_network_projection_rows(
+        (
+            {
+                "timestamp": base.isoformat(),
+                "country": "US",
+                "city": "SF",
+                "region": "CA",
+                "tcp_rtt": 100.0,
+                "lat": 37.7,
+                "lon": None,
+            },
+            {
+                "timestamp": base.isoformat(),
+                "country": "US",
+                "city": "SF",
+                "region": "CA",
+                "tcp_rtt": 100.0,
+                "lat": 38.0,
+                "lon": -122.4,
+            },
+        )
+    )
+    geo_sf = next(r for r in two_geo.dimension_rows if r["dimension"] == "geo")
+    assert geo_sf["lat"] == pytest.approx(37.7)
+    assert geo_sf["lon"] == pytest.approx(-122.4)
+
+    empty_dims = build_network_projection_rows(({"timestamp": base.isoformat()},))
+    assert [(r["dimension"], r["value"]) for r in empty_dims.dimension_rows] == [("proto", "Other"), ("summary", "")]
+
+    # Non-ASCII/edge metro values and non-finite resp_bytes/status handling match Rust.
+    edge_proj = build_network_projection_rows(
+        (
+            {
+                "timestamp": base.isoformat(),
+                "country": "US",
+                "tcp_rtt": 50.0,
+                "metro": float("nan"),
+                "resp_bytes": 1e39,
+                "status": 1e39,
+            },
+            {
+                "timestamp": base.isoformat(),
+                "country": "US",
+                "tcp_rtt": 50.0,
+                "metro": True,
+                "resp_bytes": 1 << 70,
+            },
+            {
+                "timestamp": base.isoformat(),
+                "country": "US",
+                "tcp_rtt": 50.0,
+                "metro": " 501 ",
+            },
+        )
+    )
+    edge_by_key = {(r["dimension"], r["value"]): r for r in edge_proj.dimension_rows}
+    assert ("geo", "US\t\t\t") in edge_by_key
+    assert ("geo", "US\t\t\tTrue") in edge_by_key
+    assert ("geo", "US\t\t\t 501 ") in edge_by_key
+    assert edge_by_key[("summary", "")]["bytes"] == (1 << 64) - 1
+    assert edge_by_key[("summary", "")]["errors"] == 0
+
+    # Round-trip Python RowBinary into chDB if available, and cross-check live Rust ABI v8+ if built.
+    net_uuid = "00000000-0000-4000-8000-000000000099"
+    py_rb, py_digest = _py_encode_domain("svc-v8-py", "network_dimensions", list(net_proj.dimension_rows), net_uuid)
+    with _isolated_chdb() as (db, _db_name):
+        for stmt in _statements("network_schema.sql"):
+            db.query(stmt)
+        _, metric_cols = _ORIGIN_COLUMNS["network_dimensions"]
+        _ch_insert_rowbinary(
+            db,
+            "network_minute_dimensions",
+            ["service_id", "bucket_start", *metric_cols, "batch_id", "publication_state"],
+            py_rb,
+            tmp_path,
+        )
+        assert int(_query_json(db, "SELECT count() AS n FROM network_minute_dimensions")[0]["n"]) == len(
+            net_proj.dimension_rows
+        )
+
+    if native_available() and native_abi_version() >= 8:
+        with prepare_request_batch(
+            [("raw/v8-py.log", "v1", raw)], service_id="svc-v8-py", transform_version="t1"
+        ) as prep:
+            assert prep is not None
+            fin = finalize_request_batch(
+                prep,
+                (0,),
+                "00000000-0000-4000-8000-000000000001",
+                emit_projections=True,
+                derived_batch_uuids={"network_dimensions": net_uuid},
+                omit_projections_json=False,
+            )
+            assert fin is not None and fin.projections is not None
+            assert fin.projections.network == net_proj
+            got = fin.derived_rb["network_dimensions"]
+            assert got.digest == py_digest
+            assert zstd.ZstdDecompressor().decompress(got.rb_zstd, max_output_size=got.uncomp_bytes) == py_rb
+
+
+def test_retry_archived_publications_reuses_visible_network_dimensions_v2_with_exact_digest(tmp_path: Path) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from backend.high_scale.archive import (
+        ArchivePublication,
+        ArchiveSourceObject,
+        BatchManifest,
+        ClickHousePublication,
+        InMemoryBatchManifestStore,
+        InMemoryObjectStore,
+        InsertReceipt,
+        PublicationStatus,
+        write_batch_archive_checkpoint,
+    )
+    from backend.high_scale.ingest_controller import HighScaleIngestController
+    from backend.high_scale.ingest_controller.batch_coordinator import _build_ingest_publication_id
+    from backend.high_scale.ingest_controller.fos_lister import SourceObjectDescriptor
+    from backend.high_scale.query import decode_source_object
+    from backend.high_scale.request_projections import build_request_projections
+
+    service_id = "svc-v8-retry"
+    base = datetime(2026, 12, 25, 10, 15, 0, tzinfo=UTC)
+    wires = [
+        {
+            "timestamp": base.isoformat(),
+            "url": "/video/seg1.ts",
+            "country": "US",
+            "region": "CA",
+            "city": "San Jose",
+            "metro": 807,
+            "lat": 37.3382,
+            "lon": -121.8863,
+            "pop": "SJC",
+            "asn": 13335,
+            "c_speed": "B",
+            "status": 200,
+            "cache": "HIT",
+            "resp_bytes": 1000,
+            "elapsed": 12000.0,
+            "ttfb": 0.02,
+            "tcp_rtt": 25000.0,
+            "rtt_min": 20000.0,
+            "rtt_var": 3000.0,
+            "ploss": 0.01,
+            "delivery_rate": 500000.0,
+            "transport": "tcp",
+            "retrans": 2,
+            "proto": "3",
+        },
+        {
+            "timestamp": (base + timedelta(seconds=10)).isoformat(),
+            "url": "/api/items",
+            "country": "US",
+            "region": "NY",
+            "city": "New York",
+            "pop": "JFK",
+            "asn": 13335,
+            "c_speed": "M",
+            "status": 503,
+            "cache": "MISS",
+            "resp_bytes": 500,
+            "elapsed": 80000.0,
+            "ttfb": 0.08,
+            "tcp_rtt": 40000.0,
+            "rtt_min": 30000.0,
+            "rtt_var": 5000.0,
+            "ploss": 0.02,
+            "delivery_rate": 250000.0,
+            "transport": "tcp",
+            "retrans": 1.5,
+            "proto": "2.0",
+        },
+    ]
+    payload = ("\n".join(json.dumps(w) for w in wires) + "\n").encode("utf-8")
+    desc = SourceObjectDescriptor("raw/request/v8-retry.log", "sha256:v8retry", len(payload), "v1")
+    src = ArchiveSourceObject(service_id, "request", desc.object_key, desc.checksum, desc.size_bytes, desc.version)
+    decoded = decode_source_object(src, payload, transform_version="normalize.v1", domain="request")
+    archive_rows = [dict(e, _record_kind="event") for e in decoded.events]
+    manifest_id = _build_ingest_publication_id(service_id, "request", [(desc, payload)], "archive.v1", "normalize.v1")
+
+    archive = ArchivePublication(InMemoryObjectStore())
+    local_manifest = write_batch_archive_checkpoint(
+        tmp_path / "ckpt",
+        service_id=service_id,
+        domain="request",
+        source_batches=[(src, archive_rows)],
+        archive_epoch=1,
+        schema_version="archive.v1",
+        transform_version="normalize.v1",
+        coverage_start=base,
+        coverage_end=base,
+        deletion_grace_seconds=0,
+        manifest_id=manifest_id,
+    )
+    artifact = Path(local_manifest.artifact.uri.removeprefix("file://")).read_bytes()
+    manifest = replace(
+        local_manifest,
+        artifact=replace(local_manifest.artifact, uri=f"s3://archive/{local_manifest.manifest_id}.parquet"),
+    )
+    archive.publish(manifest, artifact, skip_precheck=True)
+
+    manifests = InMemoryBatchManifestStore()
+    req_batch_id = build_batch_id_from_manifest_id(manifest_id)
+    req_batch = HighScaleBatch(req_batch_id, service_id, "request", "1", decoded.events)
+    manifests.put(
+        BatchManifest(
+            req_batch_id,
+            service_id,
+            "request",
+            "1",
+            req_batch.digest,
+            len(decoded.events),
+            PublicationStatus.VISIBLE,
+            len(decoded.events),
+        )
+    )
+
+    # Independently build the expected ABI v8/v9 network_dimensions v2 rows matching Rust projections.rs.
+    bkt_iso = base.isoformat()
+    base_zero_net: dict[str, Any] = {
+        "bucket_start": bkt_iso,
+        "c_speed": "",
+        "requests": 1,
+        "errors": 0,
+        "tcp_rtt_count": 1,
+        "tcp_rtt_sum": 0.0,
+        "tcp_rtt_p50_us": 0.0,
+        "tcp_rtt_p95_us": 0.0,
+        "tcp_rtt_p99_us": 0.0,
+        "ploss_sum": 0.0,
+        "ploss_count": 1,
+        "ttfb_p50_us": 0.0,
+        "ttfb_p95_us": 0.0,
+        "bytes": 0,
+        "cache_hits": 0,
+        "cache_cacheable": 1,
+        "delivery_rate_sum": 0.0,
+        "delivery_rate_count": 1,
+        "non_tq_count": 0,
+        "retrans_pos_count": 1,
+        "retrans_unverified_count": 0,
+        "tcp_count": 1,
+        "lat": None,
+        "lon": None,
+        "ttfb_count": 1,
+        "tcp_rtt_sk_v": [],
+        "tcp_rtt_sk_w": [],
+        "ttfb_sk_v": [],
+        "ttfb_sk_w": [],
+        "rtt_min_sk_v": [],
+        "rtt_min_sk_w": [],
+        "rtt_cong_sk_v": [],
+        "rtt_cong_sk_w": [],
+        "rtt_var_sk_v": [],
+        "rtt_var_sk_w": [],
+        "throughput_sk_v": [],
+        "throughput_sk_w": [],
+        "semantic_version": 2,
+    }
+    from backend.high_scale._common import sketch
+
+    r0_rtt_sk = sketch([25000.0])
+    r0_ttfb_sk = sketch([0.02])
+    r0_min_sk = sketch([20000.0])
+    r0_cong_sk = sketch([5000.0])
+    r0_var_sk = sketch([3000.0])
+    r0_tp_sk = sketch([1000.0 * 1_000_000.0 / 12000.0])
+    r1_rtt_sk = sketch([40000.0])
+    r1_ttfb_sk = sketch([0.08])
+    r1_min_sk = sketch([30000.0])
+    r1_cong_sk = sketch([10000.0])
+    r1_var_sk = sketch([5000.0])
+    both_rtt_sk = sketch([25000.0, 40000.0])
+    both_ttfb_sk = sketch([0.02, 0.08])
+    row_b = {
+        **base_zero_net,
+        "tcp_rtt_sum": 25000.0,
+        "tcp_rtt_p50_us": 25000.0,
+        "tcp_rtt_p95_us": 25000.0,
+        "tcp_rtt_p99_us": 25000.0,
+        "ploss_sum": 0.01,
+        "ttfb_p50_us": 0.02,
+        "ttfb_p95_us": 0.02,
+        "bytes": 1000,
+        "cache_hits": 1,
+        "delivery_rate_sum": 500000.0,
+        "tcp_rtt_sk_v": r0_rtt_sk[0],
+        "tcp_rtt_sk_w": r0_rtt_sk[1],
+        "ttfb_sk_v": r0_ttfb_sk[0],
+        "ttfb_sk_w": r0_ttfb_sk[1],
+    }
+    row_m = {
+        **base_zero_net,
+        "errors": 1,
+        "tcp_rtt_sum": 40000.0,
+        "tcp_rtt_p50_us": 40000.0,
+        "tcp_rtt_p95_us": 40000.0,
+        "tcp_rtt_p99_us": 40000.0,
+        "ploss_sum": 0.02,
+        "ttfb_p50_us": 0.08,
+        "ttfb_p95_us": 0.08,
+        "bytes": 500,
+        "delivery_rate_sum": 250000.0,
+        "retrans_unverified_count": 1,
+        "tcp_rtt_sk_v": r1_rtt_sk[0],
+        "tcp_rtt_sk_w": r1_rtt_sk[1],
+        "ttfb_sk_v": r1_ttfb_sk[0],
+        "ttfb_sk_w": r1_ttfb_sk[1],
+    }
+    row_both = {
+        **base_zero_net,
+        "requests": 2,
+        "errors": 1,
+        "tcp_rtt_count": 2,
+        "tcp_rtt_sum": 65000.0,
+        "tcp_rtt_p50_us": 32500.0,
+        "tcp_rtt_p95_us": 39250.0,
+        "tcp_rtt_p99_us": 39850.0,
+        "ploss_sum": 0.03,
+        "ploss_count": 2,
+        "ttfb_p50_us": 0.05,
+        "ttfb_p95_us": 0.077,
+        "bytes": 1500,
+        "cache_hits": 1,
+        "cache_cacheable": 2,
+        "delivery_rate_sum": 750000.0,
+        "delivery_rate_count": 2,
+        "retrans_pos_count": 2,
+        "retrans_unverified_count": 1,
+        "tcp_count": 2,
+        "ttfb_count": 2,
+        "tcp_rtt_sk_v": both_rtt_sk[0],
+        "tcp_rtt_sk_w": both_rtt_sk[1],
+        "ttfb_sk_v": both_ttfb_sk[0],
+        "ttfb_sk_w": both_ttfb_sk[1],
+    }
+    expected_net_rows = (
+        {
+            **row_b,
+            "dimension": "asn",
+            "value": "13335",
+            "c_speed": "broadband",
+            "rtt_min_sk_v": r0_min_sk[0],
+            "rtt_min_sk_w": r0_min_sk[1],
+            "rtt_cong_sk_v": r0_cong_sk[0],
+            "rtt_cong_sk_w": r0_cong_sk[1],
+            "rtt_var_sk_v": r0_var_sk[0],
+            "rtt_var_sk_w": r0_var_sk[1],
+            "throughput_sk_v": r0_tp_sk[0],
+            "throughput_sk_w": r0_tp_sk[1],
+        },
+        {
+            **row_m,
+            "dimension": "asn",
+            "value": "13335",
+            "c_speed": "mobile",
+            "rtt_min_sk_v": r1_min_sk[0],
+            "rtt_min_sk_w": r1_min_sk[1],
+            "rtt_cong_sk_v": r1_cong_sk[0],
+            "rtt_cong_sk_w": r1_cong_sk[1],
+            "rtt_var_sk_v": r1_var_sk[0],
+            "rtt_var_sk_w": r1_var_sk[1],
+        },
+        {**row_both, "dimension": "country", "value": "US"},
+        {**row_m, "dimension": "geo", "value": "US\tNew York\tNY\t"},
+        {**row_b, "dimension": "geo", "value": "US\tSan Jose\tCA\t807", "lat": 37.3382, "lon": -121.8863},
+        {**row_m, "dimension": "pop", "value": "JFK"},
+        {**row_b, "dimension": "pop", "value": "SJC"},
+        {**row_m, "dimension": "proto", "value": "HTTP/2"},
+        {**row_b, "dimension": "proto", "value": "HTTP/3"},
+        {**row_b, "dimension": "region", "value": "CA"},
+        {**row_m, "dimension": "region", "value": "NY"},
+        {**row_both, "dimension": "summary", "value": ""},
+    )
+    proj = build_request_projections(decoded.events)
+    net_batch_id = build_batch_id_from_manifest_id(f"{manifest_id}:network_dimensions")
+    net_batch = HighScaleBatch(net_batch_id, service_id, "network_dimensions", "1", expected_net_rows)
+    manifests.put(
+        BatchManifest(
+            net_batch_id,
+            service_id,
+            "network_dimensions",
+            "1",
+            net_batch.digest,
+            len(expected_net_rows),
+            PublicationStatus.VISIBLE,
+            len(expected_net_rows),
+        )
+    )
+
+    agg_batch_id = build_batch_id_from_manifest_id(f"{manifest_id}:request_aggregate")
+    agg_batch = HighScaleBatch(agg_batch_id, service_id, "request_aggregate", "1", proj.dimension_counts)
+    manifests.put(
+        BatchManifest(
+            agg_batch_id,
+            service_id,
+            "request_aggregate",
+            "1",
+            agg_batch.digest,
+            len(proj.dimension_counts),
+            PublicationStatus.PENDING,
+            0,
+        )
+    )
+
+    inserted: list[str] = []
+
+    class _FakeCh:
+        def insert(self, batch: HighScaleBatch) -> InsertReceipt:
+            inserted.append(batch.domain)
+            return InsertReceipt(batch.batch_id, len(batch.rows), batch.digest)
+
+    acked: list[tuple[str, ...]] = []
+    released: list[str] = []
+
+    class _FakeControl:
+        def owner(self, _sid: str) -> Any:
+            return SimpleNamespace(current_owner="high_scale", owner_epoch=1)
+
+        def claim_archived_publication_retries(self, *_a: Any, **_kw: Any) -> tuple[Any, ...]:
+            return (
+                SimpleNamespace(
+                    manifest_id=manifest_id,
+                    object_keys=(desc.object_key,),
+                    publication_epoch=1,
+                    claim_tokens=(SimpleNamespace(object_key=desc.object_key, lease_generation=1),),
+                ),
+            )
+
+        def archive_manifest(self, _mid: str) -> Any:
+            return SimpleNamespace(manifest=manifest)
+
+        def acknowledge_sources_batch(self, _sid: str, keys: Any, **_kw: Any) -> None:
+            acked.append(tuple(keys))
+
+        def release_archived_publication_retry(self, *_a: Any, **kw: Any) -> None:
+            released.append(str(kw.get("error")))
+
+    controller = HighScaleIngestController(
+        control_plane=_FakeControl(),  # type: ignore[arg-type]
+        archive=archive,
+        serving=ClickHousePublication(manifests, _FakeCh()),  # type: ignore[arg-type]
+        aggregates=ClickHousePublication(manifests, _FakeCh()),  # type: ignore[arg-type]
+        worker_id="w-retry",
+        defer_archive_flush=True,
+    )
+    retry_res = controller.retry_archived_publications(service_id, limit=4, min_idle_seconds=0)
+    assert (retry_res.acknowledged, retry_res.failed, retry_res.released_to_raw) == (1, 0, 0)
+    assert released == []
+    assert acked == [(desc.object_key,)]
+    assert "network_dimensions" not in inserted
+    assert "request_aggregate" in inserted
+    assert manifests.get(agg_batch_id).status is PublicationStatus.VISIBLE  # type: ignore[union-attr]
+    assert manifests.get(net_batch_id).status is PublicationStatus.VISIBLE  # type: ignore[union-attr]
+    assert manifests.get(net_batch_id).digest == net_batch.digest  # type: ignore[union-attr]
+
+    # _validate_existing must remain strict against genuine digest mismatches.
+    mismatched = BatchManifest(
+        net_batch_id,
+        service_id,
+        "network_dimensions",
+        "1",
+        "sha256:" + "0" * 64,
+        len(proj.network.dimension_rows),
+        PublicationStatus.VISIBLE,
+        len(proj.network.dimension_rows),
+    )
+    with pytest.raises(ValueError, match="batch digest does not match existing manifest"):
+        ClickHousePublication._validate_existing(mismatched, net_batch)
