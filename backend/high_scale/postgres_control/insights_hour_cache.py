@@ -16,7 +16,7 @@ _POOL_TIMEOUT_SECONDS = 2.0
 
 _SELECT_SQL = (
     "SELECT hour_epoch, empty, row_count, batch_checksum, earliest, hour_total, "
-    "min_sample_prob, invalid_status, captured, insight_mask, requests, minute_slices "
+    "min_sample_prob, invalid_status, captured, insight_mask, requests, minute_slices, coverage_shapes_sig "
     "FROM high_scale_insights_hour_history "
     "WHERE service_id = %s AND del_gen = %s AND table_name = %s AND hour_epoch = ANY(%s)"
 )
@@ -40,6 +40,14 @@ _UPSERT_SQL = (
     "captured = EXCLUDED.captured, "
     "insight_mask = EXCLUDED.insight_mask, "
     "requests = EXCLUDED.requests, "
+    "coverage_shapes_sig = CASE "
+    "WHEN high_scale_insights_hour_history.empty = EXCLUDED.empty "
+    "AND high_scale_insights_hour_history.requests = EXCLUDED.requests "
+    "AND high_scale_insights_hour_history.row_count IS NOT DISTINCT FROM EXCLUDED.row_count "
+    "AND high_scale_insights_hour_history.batch_checksum IS NOT DISTINCT FROM EXCLUDED.batch_checksum "
+    "THEN high_scale_insights_hour_history.coverage_shapes_sig "
+    "ELSE NULL "
+    "END, "
     "minute_slices = CASE "
     "WHEN high_scale_insights_hour_history.empty = EXCLUDED.empty "
     "AND high_scale_insights_hour_history.requests = EXCLUDED.requests "
@@ -49,6 +57,14 @@ _UPSERT_SQL = (
     "ELSE NULL "
     "END, "
     "updated_at = clock_timestamp()"
+)
+
+
+_UPDATE_COVERAGE_SHAPES_SIG_SQL = (
+    "UPDATE high_scale_insights_hour_history "
+    "SET coverage_shapes_sig = %s, updated_at = clock_timestamp() "
+    "WHERE service_id = %s AND del_gen = %s AND table_name = %s AND hour_epoch = %s "
+    "AND NOT empty AND row_count = %s AND batch_checksum = %s"
 )
 
 _UPDATE_MINUTE_SLICES_SQL = (
@@ -250,3 +266,31 @@ def delete_insights_hour_history(service_id: str) -> int:
             _short_err(exc),
         )
         return 0
+
+
+def store_coverage_shapes_sig(
+    service_id: str,
+    del_gen: int,
+    table_name: str,
+    hour_epoch: int,
+    row_count: int,
+    batch_checksum: str,
+    sig: str | None,
+) -> None:
+    if not is_postgres():
+        return
+    try:
+        with get_pg_pool().connection(timeout=_POOL_TIMEOUT_SECONDS) as conn:
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute(
+                    _UPDATE_COVERAGE_SHAPES_SIG_SQL,
+                    (sig, service_id, int(del_gen), table_name, int(hour_epoch), row_count, batch_checksum),
+                )
+    except Exception as exc:
+        logger.warning(
+            "coverage_shapes_sig pg write failed service_id=%s hour_epoch=%s err_type=%s err=%s",
+            service_id,
+            hour_epoch,
+            type(exc).__name__,
+            _short_err(exc),
+        )

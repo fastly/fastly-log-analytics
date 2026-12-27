@@ -657,21 +657,14 @@ def build_pk_time_sample_clause(
     b_eff = 1 if (window_only or use_b_plan) else b_stride
     b_plan_windows = list(baseline_sample_plan[0]) if (use_b_plan and baseline_sample_plan is not None) else []
     b_plan_weight = baseline_sample_plan[1] if (use_b_plan and baseline_sample_plan is not None) else 1.0
-    b_full_unsampled = bool(
-        use_b_plan
-        and b_plan_weight <= 1.0
-        and baseline_start is not None
-        and window_start is not None
-        and b_plan_windows
-        == _uncovered_spans(_to_utc_epoch_s(baseline_start), _to_utc_epoch_s(window_start), rollup_span)
-    )
-    b_plan_active = bool(use_b_plan and b_plan_windows and not b_full_unsampled)
+    b_plan_active = bool(use_b_plan and b_plan_windows)
     b_active = b_plan_active or b_eff > 1
-    if not b_active and w_stride <= 1:
+    w_active = w_stride > 1 or window_rollup_span is not None
+    if not b_active and not w_active:
         if use_b_plan and not b_plan_windows and rollup_span is not None:
             return " AND event_timestamp >= {window_start:DateTime64(3)}"
         return ""
-    have_bounds = (w_stride <= 1 or (window_start is not None and window_end is not None)) and (
+    have_bounds = (not w_active or (window_start is not None and window_end is not None)) and (
         b_eff <= 1 or (baseline_start is not None and window_start is not None)
     )
     if not have_bounds:
@@ -687,13 +680,16 @@ def build_pk_time_sample_clause(
         return f" AND (event_timestamp >= {{window_start:DateTime64(3)}} OR intDiv(toUnixTimestamp(event_timestamp), 300) % {b_eff} = 0)"
 
     w_windows: list[tuple[int, int]] = []
-    if w_stride > 1:
+    if w_active:
         if window_start is None or window_end is None:
             raise ValueError("window_start and window_end are required when window sampling is active")
         w_ts = _to_utc_epoch_s(window_start)
         e_ts = _to_utc_epoch_s(window_end)
         for lo, hi in _uncovered_spans(w_ts, e_ts, window_rollup_span):
-            w_windows.extend(_pk_range_windows(lo, hi, w_stride))
+            if w_stride > 1:
+                w_windows.extend(_pk_range_windows(lo, hi, w_stride))
+            else:
+                w_windows.append((lo, hi))
 
     b_windows: list[tuple[int, int]] = []
     if b_plan_active:
@@ -706,12 +702,12 @@ def build_pk_time_sample_clause(
         for lo, hi in _uncovered_spans(b_ts, w_ts, rollup_span):
             b_windows.extend(_pk_range_windows(lo, hi, b_eff))
 
-    if w_stride > 1 and b_active:
+    if w_active and b_active:
         combined = b_windows + w_windows
         return f" AND {_pk_range_or_expr(combined)}" if combined else ""
-    if w_stride > 1 and window_only:
+    if w_active and window_only:
         return f" AND {_pk_range_or_expr(w_windows)}" if w_windows else ""
-    if w_stride > 1:
+    if w_active:
         if w_windows:
             return f" AND (event_timestamp < {{window_start:DateTime64(3)}} OR {_pk_range_or_expr(w_windows)})"
         return " AND event_timestamp < {window_start:DateTime64(3)}" if window_rollup_span is not None else ""
