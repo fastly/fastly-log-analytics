@@ -1299,6 +1299,7 @@ pub const CLOCK_MAX_INTERVAL_MS: u64 = 120_000;
 /// Fixed per-POP interval for `fla_flush` (`/_flush`): `4 × FLUSH_WAKE_S` (60 s), decoupled
 /// from `log_period`.
 pub const FLUSH_CLOCK_INTERVAL_MS: u64 = 240_000;
+pub const FOS_FIRST_BYTE_TIMEOUT_MS: u64 = 12_000;
 
 /// The front clock health check interval (`fla_clock` on `/_tick`):
 /// twice the shorter of the request period and the enabled RUM period (floored at
@@ -1422,7 +1423,7 @@ pub fn front(
                     resource: "backend".into(),
                     name: name.clone(),
                     action: "upsert".into(),
-                    body: json!({"name":name,"address":host,"override_host":host,"ssl_sni_hostname":host,"ssl_cert_hostname":host,"port":443,"use_ssl":1,"ssl_check_cert":1,"prefer_ipv6":0,"connect_timeout":5000,"first_byte_timeout":60000,"between_bytes_timeout":60000,"shield":"iad-va-us","request_condition":condition}),
+                    body: json!({"name":name,"address":host,"override_host":host,"ssl_sni_hostname":host,"ssl_cert_hostname":host,"port":443,"use_ssl":1,"ssl_check_cert":1,"prefer_ipv6":0,"connect_timeout":5000,"first_byte_timeout":FOS_FIRST_BYTE_TIMEOUT_MS,"between_bytes_timeout":60000,"shield":"iad-va-us","request_condition":condition}),
                 },
             ];
             let mut changes = Vec::new();
@@ -1638,5 +1639,248 @@ mod clock_tests {
         assert_eq!(clock_interval_ms_for(60, Some(1)), 10_000);
         assert_eq!(FLUSH_CLOCK_INTERVAL_MS, 240_000);
         assert_eq!(FLUSH_CLOCK_INTERVAL_MS, schedule::FLUSH_WAKE_S * 4_000);
+    }
+}
+
+#[cfg(test)]
+mod front_tests {
+    use super::*;
+    use crate::admin::fixture::FixtureAdapter;
+    use crate::setup::SetupStores;
+
+    struct FrontTestRuntime {
+        adapter: FixtureAdapter,
+    }
+
+    impl FrontTestRuntime {
+        fn new() -> Self {
+            Self {
+                adapter: FixtureAdapter::new(),
+            }
+        }
+    }
+
+    impl SetupStores for FrontTestRuntime {
+        fn config_present(&self, name: &str) -> Result<bool, String> {
+            Ok(name == "front_service_id")
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    impl Runtime for FrontTestRuntime {
+        fn config(&self, name: &str) -> Result<Option<String>, String> {
+            Ok((name == "front_service_id").then(|| "fixtureFront".into()))
+        }
+        fn secret(&self, name: &str) -> Result<Option<String>, String> {
+            Ok(Some(format!("secret-{name}")))
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([7; 32])
+        }
+        fn now(&self) -> u64 {
+            1_000
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Err("unused".into())
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.adapter.get(key)
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.adapter.cas(key, generation, value)
+        }
+        fn admin_api(&self, request: ApiRequest<'_>) -> Result<ApiResponse, String> {
+            self.adapter.api(request).map(Into::into)
+        }
+    }
+
+    fn test_service() -> Service {
+        serde_json::from_value(json!({
+            "service_id": "fixtureService",
+            "name": "Fixture delivery service",
+            "status": "active",
+            "created_at": 1,
+            "updated_at": 1,
+            "config_version": 1,
+            "logging_enabled": true,
+            "logging_endpoint_name": "Fastly Object Storage Logs",
+            "log_period": 60,
+            "sample_rate": 100,
+            "edge_only": false,
+            "custom_condition": "",
+            "fos_bucket": "fla-000000000000000000000001",
+            "fos_prefix": "",
+            "fos_region": "us-east-1",
+            "fos_endpoint": "us-east-1.object.fastlystorage.app",
+            "log_fields": {},
+            "field_limits": {},
+            "fastly_token_ref": "token",
+            "fos_access_key_ref": "ak",
+            "fos_secret_key_ref": "sk",
+            "owner": "fixtureApp",
+            "last_activated_version": null,
+            "last_reconcile": null,
+            "pending_job_id": null
+        }))
+        .unwrap()
+    }
+
+    fn run_front(runtime: &FrontTestRuntime, service: &Service) -> Job {
+        let context = Context::new(runtime);
+        let mut job = new_job(&context, "tester", service, "provision", false, true).unwrap();
+        runtime
+            .adapter
+            .cas(
+                "svc:fixtureService",
+                None,
+                &json!({"service_id": "fixtureService"}),
+            )
+            .ok();
+        let svc_record = runtime.adapter.get("svc:fixtureService").unwrap().unwrap();
+        job.expected_generation = svc_record.generation;
+        job.lease_until = runtime.now() + 60;
+        job.fence = 1;
+        let lock_gen = runtime
+            .adapter
+            .get("reconcile_lock:fixtureService")
+            .unwrap()
+            .map(|r| r.generation);
+        runtime
+            .adapter
+            .cas(
+                "reconcile_lock:fixtureService",
+                lock_gen.as_deref(),
+                &json!({"fence": job.fence, "job_id": job.id}),
+            )
+            .unwrap();
+        while job.front_cursor < 6 {
+            front(&context, &mut job, service, "fixture-token", false, false).unwrap();
+        }
+        job
+    }
+
+    fn backend_by_name(runtime: &FrontTestRuntime, name: &str) -> Value {
+        runtime
+            .adapter
+            .resources("fixtureFront", "backend")
+            .into_iter()
+            .find(|b| b["name"] == name)
+            .unwrap()
+    }
+
+    fn seed_non_fos_backend(runtime: &FrontTestRuntime) {
+        runtime.adapter.seed_resource(
+            "fixtureFront",
+            "backend",
+            json!({
+                "name": "fla",
+                "connect_timeout": 5000,
+                "first_byte_timeout": 60000,
+                "between_bytes_timeout": 60000
+            }),
+        );
+    }
+
+    fn seed_matching_condition(runtime: &FrontTestRuntime, service: &Service) {
+        runtime.adapter.seed_resource(
+            "fixtureFront",
+            "condition",
+            json!({
+                "name": "fla_fos_us_east_1",
+                "type": "REQUEST",
+                "priority": 5,
+                "statement": format!("req.http.x-fla-fos-region == \"{}\"", service.fos_region),
+            }),
+        );
+    }
+
+    #[test]
+    fn front_creates_fos_backend_with_12s_first_byte_timeout_and_leaves_other_backends() {
+        let runtime = FrontTestRuntime::new();
+        let service = test_service();
+        seed_non_fos_backend(&runtime);
+
+        let job = run_front(&runtime, &service);
+        assert_eq!(job.front_changes.len(), 2);
+
+        let fos = backend_by_name(&runtime, "fos_us_east_1");
+        assert_eq!(fos["connect_timeout"], 5000);
+        assert_eq!(fos["first_byte_timeout"], 12_000);
+        assert_eq!(fos["between_bytes_timeout"], 60_000);
+
+        let app = backend_by_name(&runtime, "fla");
+        assert_eq!(app["first_byte_timeout"], 60_000);
+    }
+
+    #[test]
+    fn front_detects_fos_first_byte_timeout_drift_from_60000_to_12000() {
+        for stale_timeout in [json!(60_000), json!("60000")] {
+            let runtime = FrontTestRuntime::new();
+            let service = test_service();
+            seed_non_fos_backend(&runtime);
+            seed_matching_condition(&runtime, &service);
+            runtime.adapter.seed_resource(
+                "fixtureFront",
+                "backend",
+                json!({
+                    "name": "fos_us_east_1",
+                    "address": service.fos_endpoint,
+                    "override_host": service.fos_endpoint,
+                    "ssl_sni_hostname": service.fos_endpoint,
+                    "ssl_cert_hostname": service.fos_endpoint,
+                    "port": 443,
+                    "use_ssl": true,
+                    "ssl_check_cert": true,
+                    "prefer_ipv6": false,
+                    "connect_timeout": 5000,
+                    "first_byte_timeout": stale_timeout,
+                    "between_bytes_timeout": 60_000,
+                    "shield": "iad-va-us",
+                    "request_condition": "fla_fos_us_east_1",
+                }),
+            );
+
+            let job = run_front(&runtime, &service);
+            assert_eq!(job.front_changes.len(), 1);
+            assert_eq!(job.front_changes[0].resource, "backend");
+            assert_eq!(job.front_changes[0].name, "fos_us_east_1");
+
+            let fos = backend_by_name(&runtime, "fos_us_east_1");
+            assert_eq!(fos["connect_timeout"], 5000);
+            assert_eq!(fos["first_byte_timeout"], 12_000);
+            assert_eq!(fos["between_bytes_timeout"], 60_000);
+            assert_eq!(
+                backend_by_name(&runtime, "fla")["first_byte_timeout"],
+                60_000
+            );
+
+            runtime.adapter.clear_calls();
+            let converged = run_front(&runtime, &service);
+            assert!(converged.front_changes.is_empty());
+            assert!(!runtime
+                .adapter
+                .calls()
+                .iter()
+                .any(|(_, path)| path.ends_with("/clone")));
+        }
     }
 }
