@@ -177,11 +177,17 @@ def _publication_tables_for_domain(domain: str) -> tuple[str, ...]:
     return (table,)
 
 
+def _zero_row_check_tables(domain: str) -> tuple[str, ...]:
+    # A batch is empty only if every table lacks it, so order cannot change the verdict. Every v2 table has a
+    # batch_id index and some v1 tables do not, so v2 first avoids full v1 scans for batches that have rows.
+    return _publication_tables_for_domain(domain)[::-1]
+
+
 def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
     """Verify ClickHouse has zero rows for ``batch_uuid`` on ``domain``'s target table(s); fail closed otherwise."""
 
     def has_no_rows(service_id: str, domain: str, batch_uuid: str) -> bool:
-        tables = _publication_tables_for_domain(domain)
+        tables = _zero_row_check_tables(domain)
         if not tables:
             return False
         uid = str(uuid.UUID(batch_uuid))
@@ -200,7 +206,7 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
     def batches_with_no_rows(service_id: str, batches_by_domain: Mapping[str, AbstractSet[str]]) -> frozenset[str]:
         empty_uuids: set[str] = set()
         for domain, raw_uuids in batches_by_domain.items():
-            tables = _publication_tables_for_domain(domain)
+            tables = _zero_row_check_tables(domain)
             if not tables or not raw_uuids:
                 continue
             ordered = [str(uuid.UUID(u)) for u in sorted(raw_uuids)]

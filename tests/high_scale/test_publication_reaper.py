@@ -1333,18 +1333,18 @@ def test_clickhouse_batch_has_no_rows_dual_write_checks_v1_and_v2(monkeypatch: p
     calls: list[tuple[str, str]] = []
     single_counts = {"request_aggregates": 0, "request_aggregates_v2": 0}
     batch_present: dict[str, set[str]] = {"request_aggregates": {b1}, "request_aggregates_v2": {b2}}
-    v2_override: object = None
+    override: dict[str, object] = {}
 
     class _Client:
         def execute(self, sql: str, params: dict | None = None):  # noqa: ARG002
             table = sql.split("`")[1]
             calls.append((table, sql))
             if "SELECT count() AS row_count" in sql:
-                if table == "request_aggregates_v2" and v2_override is not None:
-                    return v2_override
+                if table in override:
+                    return override[table]
                 return [{"row_count": single_counts[table]}]
-            if table == "request_aggregates_v2" and v2_override is not None:
-                return v2_override
+            if table in override:
+                return override[table]
             return [{"batch_id_str": bid} for bid in sorted(batch_present[table]) if bid in sql]
 
     checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
@@ -1359,39 +1359,45 @@ def test_clickhouse_batch_has_no_rows_dual_write_checks_v1_and_v2(monkeypatch: p
     monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "1")
     calls.clear()
     assert checker("svc-b", "request_aggregate", b3) is True
-    assert [t for t, _ in calls] == ["request_aggregates", "request_aggregates_v2"]
+    assert [t for t, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
 
     calls.clear()
     single_counts["request_aggregates_v2"] = 4
     assert checker("svc-b", "request_aggregate", b3) is False
-    assert [t for t, _ in calls] == ["request_aggregates", "request_aggregates_v2"]
+    assert [t for t, _ in calls] == ["request_aggregates_v2"]
 
     calls.clear()
-    single_counts["request_aggregates"] = 2
+    single_counts.update(request_aggregates_v2=0, request_aggregates=2)
     assert checker("svc-b", "request_aggregate", b3) is False
-    assert [t for t, _ in calls] == ["request_aggregates"]
+    assert [t for t, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
 
-    calls.clear()
     single_counts["request_aggregates"] = 0
-    v2_override = [{"row_count": "bad"}]
-    assert checker("svc-b", "request_aggregate", b3) is False
-    assert [t for t, _ in calls] == ["request_aggregates", "request_aggregates_v2"]
+    for bad_table, checked in (("request_aggregates_v2", 1), ("request_aggregates", 2)):
+        calls.clear()
+        override = {bad_table: [{"row_count": "bad"}]}
+        assert checker("svc-b", "request_aggregate", b3) is False
+        assert [t for t, _ in calls] == ["request_aggregates_v2", "request_aggregates"][:checked]
 
-    v2_override = None
+    override = {}
     calls.clear()
     assert checker.batch("svc-b", {"request_aggregate": {b1, b2, b3}}) == frozenset({b3})  # type: ignore[attr-defined]
-    assert [t for t, _ in calls] == ["request_aggregates", "request_aggregates_v2"]
-    assert b1 not in calls[1][1]
-    assert b2 in calls[1][1] and b3 in calls[1][1]
+    assert [t for t, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
+    assert b2 not in calls[1][1]
+    assert b1 in calls[1][1] and b3 in calls[1][1]
 
     calls.clear()
     assert checker.batch("svc-b", {"request_aggregate": {b1}}) == frozenset()  # type: ignore[attr-defined]
-    assert [t for t, _ in calls] == ["request_aggregates"]
+    assert [t for t, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
 
-    v2_override = [{"row_count": 0}]
     calls.clear()
-    assert checker.batch("svc-b", {"request_aggregate": {b2, b3}}) == frozenset()  # type: ignore[attr-defined]
-    assert [t for t, _ in calls] == ["request_aggregates", "request_aggregates_v2"]
+    assert checker.batch("svc-b", {"request_aggregate": {b2}}) == frozenset()  # type: ignore[attr-defined]
+    assert [t for t, _ in calls] == ["request_aggregates_v2"]
+
+    for bad_table, checked in (("request_aggregates_v2", 1), ("request_aggregates", 2)):
+        calls.clear()
+        override = {bad_table: [{"row_count": 0}]}
+        assert checker.batch("svc-b", {"request_aggregate": {b1, b3}}) == frozenset()  # type: ignore[attr-defined]
+        assert [t for t, _ in calls] == ["request_aggregates_v2", "request_aggregates"][:checked]
 
 
 @pytest.mark.no_postgres
@@ -1422,16 +1428,16 @@ def test_clickhouse_batch_has_no_rows_request_facts_dual_write_checks_v1_and_v2(
     monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "1")
     calls.clear()
     assert checker("svc-r", "request", b3) is True
-    assert [t for t, _ in calls] == ["request_facts", "request_facts_v2"]
+    assert [t for t, _ in calls] == ["request_facts_v2", "request_facts"]
 
     calls.clear()
     single_counts["request_facts_v2"] = 3
     assert checker("svc-r", "request", b3) is False
-    assert [t for t, _ in calls] == ["request_facts", "request_facts_v2"]
+    assert [t for t, _ in calls] == ["request_facts_v2"]
 
     calls.clear()
     assert checker.batch("svc-r", {"request": {b1, b2, b3}}) == frozenset({b3})  # type: ignore[attr-defined]
-    assert [t for t, _ in calls] == ["request_facts", "request_facts_v2"]
+    assert [t for t, _ in calls] == ["request_facts_v2", "request_facts"]
 
 
 @pytest.mark.no_postgres
@@ -1445,18 +1451,18 @@ def test_clickhouse_batch_has_no_rows_perf_dims_dual_write_checks_v1_and_v2(monk
         "performance_minute_dimensions": {b1},
         "performance_minute_dimensions_v2": {b2},
     }
-    v2_override: object = None
+    override: dict[str, object] = {}
 
     class _Client:
         def execute(self, sql: str, params: dict | None = None):  # noqa: ARG002
             table = sql.split("`")[1]
             calls.append((table, sql))
             if "SELECT count() AS row_count" in sql:
-                if table == "performance_minute_dimensions_v2" and v2_override is not None:
-                    return v2_override
+                if table in override:
+                    return override[table]
                 return [{"row_count": single_counts[table]}]
-            if table == "performance_minute_dimensions_v2" and v2_override is not None:
-                return v2_override
+            if table in override:
+                return override[table]
             return [{"batch_id_str": bid} for bid in sorted(batch_present[table]) if bid in sql]
 
     checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
@@ -1471,30 +1477,45 @@ def test_clickhouse_batch_has_no_rows_perf_dims_dual_write_checks_v1_and_v2(monk
     monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", "1")
     calls.clear()
     assert checker("svc-b", "performance_dimensions", b3) is True
-    assert [t for t, _ in calls] == ["performance_minute_dimensions", "performance_minute_dimensions_v2"]
+    assert [t for t, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
 
     calls.clear()
     single_counts["performance_minute_dimensions_v2"] = 4
     assert checker("svc-b", "performance_dimensions", b3) is False
-    assert [t for t, _ in calls] == ["performance_minute_dimensions", "performance_minute_dimensions_v2"]
+    assert [t for t, _ in calls] == ["performance_minute_dimensions_v2"]
 
     calls.clear()
-    single_counts["performance_minute_dimensions"] = 2
+    single_counts.update(performance_minute_dimensions_v2=0, performance_minute_dimensions=2)
     assert checker("svc-b", "performance_dimensions", b3) is False
-    assert [t for t, _ in calls] == ["performance_minute_dimensions"]
+    assert [t for t, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
 
-    calls.clear()
     single_counts["performance_minute_dimensions"] = 0
-    v2_override = [{"row_count": "bad"}]
-    assert checker("svc-b", "performance_dimensions", b3) is False
-    assert [t for t, _ in calls] == ["performance_minute_dimensions", "performance_minute_dimensions_v2"]
+    for bad_table, checked in (("performance_minute_dimensions_v2", 1), ("performance_minute_dimensions", 2)):
+        calls.clear()
+        override = {bad_table: [{"row_count": "bad"}]}
+        assert checker("svc-b", "performance_dimensions", b3) is False
+        assert [t for t, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"][:checked]
 
-    v2_override = None
+    override = {}
     calls.clear()
     assert checker.batch("svc-b", {"performance_dimensions": {b1, b2, b3}}) == frozenset({b3})  # type: ignore[attr-defined]
-    assert [t for t, _ in calls] == ["performance_minute_dimensions", "performance_minute_dimensions_v2"]
-    assert b1 not in calls[1][1]
-    assert b2 in calls[1][1] and b3 in calls[1][1]
+    assert [t for t, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
+    assert b2 not in calls[1][1]
+    assert b1 in calls[1][1] and b3 in calls[1][1]
+
+    calls.clear()
+    assert checker.batch("svc-b", {"performance_dimensions": {b1}}) == frozenset()  # type: ignore[attr-defined]
+    assert [t for t, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
+
+    calls.clear()
+    assert checker.batch("svc-b", {"performance_dimensions": {b2}}) == frozenset()  # type: ignore[attr-defined]
+    assert [t for t, _ in calls] == ["performance_minute_dimensions_v2"]
+
+    for bad_table, checked in (("performance_minute_dimensions_v2", 1), ("performance_minute_dimensions", 2)):
+        calls.clear()
+        override = {bad_table: [{"row_count": 0}]}
+        assert checker.batch("svc-b", {"performance_dimensions": {b1, b3}}) == frozenset()  # type: ignore[attr-defined]
+        assert [t for t, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"][:checked]
 
 
 @pytest.mark.no_postgres
