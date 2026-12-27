@@ -91,10 +91,11 @@ from .rollup import (
     coverage_sql_for_spans,
     covered_span,
     hour_totals,
-    repair_marker_exists_sql,
+    repair_marker_hours_sql,
     rollup_base_sql,
     scoped_effective_rollup_from_sql,
 )
+from .settled_rollup import SettledHourMarker, read_settled_hours, split_settled_spans
 from .sql_queries import (
     _LOW_AND_SLOW_CANDIDATE_LIMIT,
     COMPRESSION_SCAN_MAX_ROWS,
@@ -1049,15 +1050,20 @@ def _evaluate(
                 spans.append((h, h + 3600))
         return spans
 
-    def _coverage_table_for_range(min_span: datetime, max_span: datetime) -> tuple[str, bool]:
-        marker_sql = repair_marker_exists_sql()
+    def _coverage_plans(
+        cov_spans: Sequence[tuple[int, int]],
+        uncached_hours: list[int],
+        min_span: datetime,
+        max_span: datetime,
+    ) -> list[tuple[Sequence[tuple[int, int]], str, bool]]:
+        marker_sql = repair_marker_hours_sql(cov_spans)
         marker_params = {
             "service_id": service.service_id,
             "min_span": min_span,
             "max_span": max_span,
         }
         try:
-            has_markers = bool(_exec(marker_sql, marker_params))
+            marker_rows = _exec(marker_sql, marker_params)
         except Exception as exc:
             logger.warning(
                 "insights rollup repair marker check unavailable for %s: %s; falling back to %s",
@@ -1065,8 +1071,34 @@ def _evaluate(
                 exc,
                 ROLLUP_TABLE,
             )
-            return ROLLUP_TABLE, False
-        return (ROLLUP_TABLE, True) if has_markers else (ROLLUP_BASE_TABLE, False)
+            return [(cov_spans, ROLLUP_TABLE, False)]
+        marker_hours: set[int] = set()
+        for row in marker_rows:
+            raw_hour = row.get("hour")
+            if raw_hour is None:
+                logger.warning(
+                    "insights rollup repair marker check returned unexpected row for %s; using scoped effective",
+                    service.service_id,
+                )
+                return [(cov_spans, ROLLUP_TABLE, True)]
+            try:
+                marker_hours.add(int(str(raw_hour)))
+            except (TypeError, ValueError):
+                logger.warning(
+                    "insights rollup repair marker check returned invalid hour for %s; using scoped effective",
+                    service.service_id,
+                )
+                return [(cov_spans, ROLLUP_TABLE, True)]
+        if not marker_hours:
+            return [(cov_spans, ROLLUP_BASE_TABLE, False)]
+        clean_hours = [h for h in uncached_hours if h not in marker_hours]
+        marked_hours = [h for h in uncached_hours if h in marker_hours]
+        plans: list[tuple[Sequence[tuple[int, int]], str, bool]] = []
+        if clean_hours:
+            plans.append((_contiguous_hour_spans(clean_hours), ROLLUP_BASE_TABLE, False))
+        if marked_hours:
+            plans.append((_contiguous_hour_spans(marked_hours), ROLLUP_TABLE, True))
+        return plans or [(cov_spans, ROLLUP_BASE_TABLE, False)]
 
     def read_coverage(
         cache_key: tuple[Any, ...] | None,
@@ -1081,21 +1113,31 @@ def _evaluate(
         is_real_ch: bool,
         marker: str = "/* insight:rollup_coverage */",
     ) -> list[dict[str, Any]]:
-        cov_table, scoped_effective = _coverage_table_for_range(
-            cov_params["coverage_start"], cov_params["coverage_end"]
-        )
-        cov_sql = coverage_sql_for_spans(cov_spans, table=cov_table, scoped_effective=scoped_effective)
-        if marker != "/* insight:rollup_coverage */":
-            cov_sql = cov_sql.replace("/* insight:rollup_coverage */", marker, 1)
-        try:
-            rows = (
-                service.client.execute(cov_sql, cov_params, settings=cov_settings)
-                if cov_settings is not None
-                else _exec(cov_sql, cov_params)
+        plans = _coverage_plans(cov_spans, uncached_hours, cov_params["coverage_start"], cov_params["coverage_end"])
+        rows: list[dict[str, Any]] = []
+        for sub_spans, cov_table, scoped_effective in plans:
+            cov_sql = coverage_sql_for_spans(sub_spans, table=cov_table, scoped_effective=scoped_effective)
+            if marker != "/* insight:rollup_coverage */":
+                cov_sql = cov_sql.replace("/* insight:rollup_coverage */", marker, 1)
+            sub_params = (
+                cov_params
+                if len(plans) == 1
+                else {
+                    **cov_params,
+                    "coverage_start": datetime.fromtimestamp(sub_spans[0][0], UTC),
+                    "coverage_end": datetime.fromtimestamp(sub_spans[-1][1], UTC),
+                }
             )
-        except Exception as exc:
-            logger.warning("insights rollup coverage unavailable for %s: %s", service.service_id, exc)
-            return []
+            try:
+                part_rows = (
+                    service.client.execute(cov_sql, sub_params, settings=cov_settings)
+                    if cov_settings is not None
+                    else _exec(cov_sql, sub_params)
+                )
+            except Exception as exc:
+                logger.warning("insights rollup coverage unavailable for %s: %s", service.service_id, exc)
+                return []
+            rows.extend(part_rows)
         by_hour: dict[int, list[dict[str, Any]]] = {}
         for row in rows:
             by_hour.setdefault(int(str(row["hour"])), []).append(row)
@@ -1201,6 +1243,7 @@ def _evaluate(
             or {"country", "city", "region"} <= enabled_early
             or "asn" in enabled_early
         )
+        settled_verified: dict[int, SettledHourMarker] = {}
         if use_rollup and history and history[0].get("hours") and history_hours >= baseline_hours:
             hour_rows_map = {
                 int(h): int(rc)
@@ -1215,6 +1258,42 @@ def _evaluate(
                 for h, sig in zip(history[0].get("hours") or [], history[0].get("hour_sigs") or [], strict=False)
             }
             coverage_shapes_sig = ",".join(sorted(ROLLUP_SHAPES))
+            check_baseline_cov = coverage_start < coverage_end
+            check_window_cov = window_rollup_eligible and w_cov_start < w_cov_end
+            if check_baseline_cov or check_window_cov:
+                s_start = (
+                    min(coverage_start, w_cov_start)
+                    if check_baseline_cov and check_window_cov
+                    else (coverage_start if check_baseline_cov else w_cov_start)
+                )
+                s_end = (
+                    max(coverage_end, w_cov_end)
+                    if check_baseline_cov and check_window_cov
+                    else (coverage_end if check_baseline_cov else w_cov_end)
+                )
+                settled_client = (
+                    _SettingsClientProxy(service.client, _exec)
+                    if accepts_settings and query_settings
+                    else service.client
+                )
+                raw_settled = read_settled_hours(settled_client, service.service_id, s_start, s_end)
+                for h, info in raw_settled.items():
+                    raw_count = hour_rows_map.get(h, 0)
+                    raw_cs = int(hour_cs_map.get(h, "0")) & _UINT64_MASK
+                    if info.source_rows == raw_count and (info.batch_checksum & _UINT64_MASK) == raw_cs:
+                        settled_verified[h] = info
+
+            def _settled_cov_rows(h: int) -> list[dict[str, Any]]:
+                info = settled_verified[h]
+                return [
+                    {
+                        "shape": shape,
+                        "hour": h,
+                        "covered_rows": info.source_rows,
+                        "batch_checksum": info.batch_checksum,
+                    }
+                    for shape in ROLLUP_SHAPES
+                ]
 
             def _cached_cov_entry(h: int) -> list[dict[str, Any]] | None:
                 if bypass_history_cache:
@@ -1239,7 +1318,7 @@ def _evaluate(
                     return hydrated
                 return None
 
-            if coverage_start < coverage_end:
+            if check_baseline_cov:
                 cov_start_ts = int(coverage_start.timestamp())
                 cov_end_ts = int(coverage_end.timestamp())
                 cov_pairs = tuple(sorted((h, hour_cs_map[h]) for h in hour_cs_map if cov_start_ts <= h < cov_end_ts))
@@ -1259,6 +1338,9 @@ def _evaluate(
                     cached_cov_rows: list[dict[str, Any]] = []
                     uncached_cov_hours: list[int] = []
                     for h in range(cov_start_ts, cov_end_ts, 3600):
+                        if h in settled_verified:
+                            cached_cov_rows.extend(_settled_cov_rows(h))
+                            continue
                         h_entry = _cached_cov_entry(h)
                         if h_entry is not None:
                             cached_cov_rows.extend(h_entry)
@@ -1290,12 +1372,15 @@ def _evaluate(
                             ),
                             source="projection",
                         )
-            if window_rollup_eligible and w_cov_start < w_cov_end:
+            if check_window_cov:
                 w_cov_start_ts = int(w_cov_start.timestamp())
                 w_cov_end_ts = int(w_cov_end.timestamp())
                 cached_w_cov_rows: list[dict[str, Any]] = []
                 uncached_w_cov_hours: list[int] = []
                 for h in range(w_cov_start_ts, w_cov_end_ts, 3600):
+                    if h in settled_verified:
+                        cached_w_cov_rows.extend(_settled_cov_rows(h))
+                        continue
                     h_entry = _cached_cov_entry(h)
                     if h_entry is not None:
                         cached_w_cov_rows.extend(h_entry)
@@ -1591,8 +1676,18 @@ def _evaluate(
         source: Literal["fact", "mixed"] = "fact"
         probe_col_ready = _url_is_probe_ready() if definition.id in ("low_and_slow", "new_probe_urls") else False
 
+        def _settled_args_for_span(
+            span_val: tuple[datetime, datetime] | None,
+        ) -> tuple[tuple[tuple[int, int], ...] | None, tuple[tuple[int, int], ...] | None]:
+            if not span_val or not settled_verified:
+                return None, None
+            s_pairs, u_spans = split_settled_spans(span_val[0], span_val[1], settled_verified)
+            return (s_pairs, u_spans) if s_pairs else (None, None)
+
         if shape and (span or w_span):
             row_sampled_rollup_ids = {"error_spikes", "new_probe_urls"}
+            b_settled, b_unsettled = _settled_args_for_span(span)
+            w_settled, w_unsettled = _settled_args_for_span(w_span)
             sql = rollup_base_sql(
                 detection,
                 definition.id,
@@ -1604,6 +1699,10 @@ def _evaluate(
                 has_url_is_probe=probe_col_ready,
                 rollup_span=span,
                 window_rollup_span=w_span,
+                settled_hours=b_settled,
+                unsettled_spans=b_unsettled,
+                window_settled_hours=w_settled,
+                window_unsettled_spans=w_unsettled,
             )
             query_params = {**params}
             if span:
@@ -2002,6 +2101,15 @@ def _evaluate(
             else None
         )
         batch_b_plan = _baseline_plan_for_span(span) if (batch.rollup_shape and span) else baseline_sample_plan
+        b_settled = b_unsettled = w_settled = w_unsettled = None
+        if batch.rollup_shape and span and settled_verified:
+            s_pairs, u_spans = split_settled_spans(span[0], span[1], settled_verified)
+            if s_pairs:
+                b_settled, b_unsettled = s_pairs, u_spans
+        if w_span is not None and settled_verified:
+            ws_pairs, wu_spans = split_settled_spans(w_span[0], w_span[1], settled_verified)
+            if ws_pairs:
+                w_settled, w_unsettled = ws_pairs, wu_spans
         for kw_name, kw_val in (
             ("baseline_hours", baseline_hours),
             ("window_hours", window_hours),
@@ -2010,6 +2118,10 @@ def _evaluate(
             ("window_end", now),
             ("row_sample_stride", row_sample_stride),
             ("window_rollup_span", w_span),
+            ("settled_hours", b_settled),
+            ("unsettled_spans", b_unsettled),
+            ("window_settled_hours", w_settled),
+            ("window_unsettled_spans", w_unsettled),
             ("baseline_sample_plan", batch_b_plan),
         ):
             if kw_name in build_params:

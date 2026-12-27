@@ -25,6 +25,7 @@ import {
 import { FILTERED_CACHE_NAME } from "./filtered-cache";
 import { rangedReadsOnly } from "./test-fixtures";
 import { MissingCloudFileError } from "./file-errors";
+import { derivedWholeIdentity, wholeFileIdentity } from "./projected-read";
 import { fetchManifest, invalidateManifestRecent, observeManifestCommit } from "./manifest";
 import {
   STORE_META_CACHE,
@@ -1992,6 +1993,152 @@ describe("persistent Parquet store", () => {
     expect(await source.readDerivedFile(kMeta, "parquet-footer-v1")).not.toBeNull();
     source.clearMemoryCache!();
     expect(await source.readDerivedFile(kMeta, "parquet-footer-v1")).toBeNull();
+  });
+
+  it("reuses derivedWholeIdentity in hasFile and fetchFile without network fetches or duplicate whole writes, while enforcing scope, etag, size, schema_version, and meta", async () => {
+    const { stores, cacheFor } = fakeCacheStorage({});
+    // Return independent Response instances from match() so Node undici's tee'd
+    // Response.clone().body.cancel() doesn't stall when store entries are never read.
+    const cache = cacheFor(CACHE_NAME);
+    const buffers = new Map<string, { data: ArrayBuffer; status: number; headers: Headers }>();
+    const basePut = cache.put;
+    cache.put = async (url: string, res: Response) => {
+      const data = await res.arrayBuffer();
+      buffers.set(url, { data, status: res.status, headers: new Headers(res.headers) });
+      return basePut(url, new Response(data.slice(0), { status: res.status, headers: res.headers }));
+    };
+    cache.match = async (url: string) => {
+      const stored = buffers.get(url);
+      return stored
+        ? new Response(stored.data.slice(0), { status: stored.status, headers: stored.headers })
+        : undefined;
+    };
+    storage(() => 0, 100 * MiB);
+    const fetcher = vi.fn(async (): Promise<Response> => {
+      throw new Error("unexpected network fetch");
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    const source = browserSource("", { serviceId: "svc-a" }, { cacheScope: "sess-a" });
+    const filePath = "processed/request/year=2026/month=12/day=26/compact=reuse-whole.parquet";
+
+    // 1. In-memory <= 1 MiB derivedWhole hit before CacheStorage eviction/reload.
+    const smallBytes = new Uint8Array(64 * 1024).fill(5).buffer;
+    const smallFile = {
+      key: filePath,
+      etag: '"etag-1"',
+      size: smallBytes.byteLength,
+      schema_version: 2,
+    };
+    const smallWholeId = wholeFileIdentity(source.cacheScope, smallFile, "request");
+    const smallDerivedId = derivedWholeIdentity(source.cacheScope, smallFile, "request");
+    await source.writeDerivedFile(filePath, smallDerivedId, smallBytes, "whole");
+    await source.drainPendingStores();
+
+    expect(stores.get(CACHE_NAME)!.size).toBe(1);
+    expect(await source.hasFile!(filePath, { identity: smallWholeId, expectedEtag: smallFile.etag })).toBe(true);
+    const memHit = await source.fetchFile(filePath, undefined, { identity: smallWholeId, expectedEtag: smallFile.etag });
+    expect(memHit.cached).toBe(true);
+    expect(Buffer.compare(Buffer.from(memHit.bytes), Buffer.from(smallBytes))).toBe(0);
+    expect(fetcher).not.toHaveBeenCalled();
+    await source.drainPendingStores();
+    expect(stores.get(CACHE_NAME)!.size).toBe(1);
+
+    // 2. CacheStorage-only > 1 MiB derivedWhole hit after clearMemoryCache().
+    const largeBytes = new Uint8Array(2 * MiB).fill(11).buffer;
+    const largeKey = "processed/request/year=2026/month=12/day=26/compact=reuse-large.parquet";
+    const largeFile = {
+      key: largeKey,
+      etag: '"etag-large"',
+      size: largeBytes.byteLength,
+      schema_version: "v3",
+    };
+    const largeWholeId = wholeFileIdentity(source.cacheScope, largeFile, "request");
+    const largeDerivedId = derivedWholeIdentity(source.cacheScope, largeFile, "request");
+    await source.writeDerivedFile(largeKey, largeDerivedId, largeBytes, "whole");
+    await source.drainPendingStores();
+    source.clearMemoryCache!();
+
+    const beforeUrls = [...cacheFor(CACHE_NAME).store.keys()];
+    expect(beforeUrls.filter((u) => u.includes("reuse-large.parquet"))).toHaveLength(1);
+    const reloaded = browserSource("", { serviceId: "svc-a" }, { cacheScope: "sess-a" });
+    expect(await reloaded.hasFile!(largeKey, { identity: largeWholeId, expectedEtag: largeFile.etag })).toBe(true);
+    const cacheHit = await reloaded.fetchFile(largeKey, undefined, {
+      identity: largeWholeId,
+      expectedEtag: largeFile.etag,
+    });
+    expect(cacheHit.cached).toBe(true);
+    expect(Buffer.compare(Buffer.from(cacheHit.bytes), Buffer.from(largeBytes))).toBe(0);
+    expect(fetcher).not.toHaveBeenCalled();
+    await reloaded.drainPendingStores();
+    expect([...cacheFor(CACHE_NAME).store.keys()].filter((u) => u.includes("reuse-large.parquet"))).toHaveLength(1);
+
+    // 3. Mismatches must NOT reuse derivedWhole.
+    // 3a. Wrong serviceId (even if caller passes svc-a's wholeFileIdentity!).
+    const otherService = browserSource("", { serviceId: "svc-b" }, { cacheScope: "sess-a" });
+    expect(await otherService.hasFile!(largeKey, { identity: largeWholeId, expectedEtag: largeFile.etag })).toBe(false);
+    // 3b. Wrong cacheScope (logout / user rotation).
+    const otherSession = browserSource("", { serviceId: "svc-a" }, { cacheScope: "sess-b" });
+    expect(await otherSession.hasFile!(largeKey, {
+      identity: wholeFileIdentity(otherSession.cacheScope, largeFile, "request"),
+      expectedEtag: largeFile.etag,
+    })).toBe(false);
+    // 3c. Wrong expectedEtag.
+    expect(await reloaded.hasFile!(largeKey, {
+      identity: wholeFileIdentity(reloaded.cacheScope, { ...largeFile, etag: '"etag-other"' }, "request"),
+      expectedEtag: '"etag-other"',
+    })).toBe(false);
+    // 3d. Wrong size.
+    expect(await reloaded.hasFile!(largeKey, {
+      identity: wholeFileIdentity(reloaded.cacheScope, { ...largeFile, size: largeFile.size + 1 }, "request"),
+      expectedEtag: largeFile.etag,
+    })).toBe(false);
+    // 3e. Wrong schema_version.
+    expect(await reloaded.hasFile!(largeKey, {
+      identity: wholeFileIdentity(reloaded.cacheScope, { ...largeFile, schema_version: "v4" }, "request"),
+      expectedEtag: largeFile.etag,
+    })).toBe(false);
+    // 3f. Wrong derived meta (!== "whole").
+    const badMetaKey = "processed/request/year=2026/month=12/day=26/compact=bad-meta.parquet";
+    const badMetaFile = { key: badMetaKey, etag: '"etag-m"', size: 1024, schema_version: 1 };
+    await reloaded.writeDerivedFile(
+      badMetaKey,
+      derivedWholeIdentity(reloaded.cacheScope, badMetaFile, "request"),
+      new Uint8Array(1024).buffer,
+      '["timestamp"]',
+    );
+    await reloaded.drainPendingStores();
+    reloaded.clearMemoryCache!();
+    expect(await reloaded.hasFile!(badMetaKey, {
+      identity: wholeFileIdentity(reloaded.cacheScope, badMetaFile, "request"),
+      expectedEtag: badMetaFile.etag,
+    })).toBe(false);
+    // 3g. Truncated body even when x-fla-derived-bytes claims full size.
+    const truncKey = "processed/request/year=2026/month=12/day=26/compact=trunc-whole.parquet";
+    const truncFile = { key: truncKey, etag: '"etag-t"', size: 2048, schema_version: 1 };
+    const truncDerivedUrl = [...cacheFor(CACHE_NAME).store.keys()].find((u) => u.includes("reuse-large.parquet"))!
+      .replace(encodeURIComponent(largeKey), encodeURIComponent(truncKey))
+      .replace(largeKey, truncKey)
+      .replace(encodeURIComponent(largeDerivedId), encodeURIComponent(derivedWholeIdentity(reloaded.cacheScope, truncFile, "request")));
+    await cache.put(
+      truncDerivedUrl,
+      new Response(new Uint8Array(512), {
+        headers: {
+          "x-fla-derived-bytes": "2048",
+          "x-fla-derived-meta": "whole",
+        },
+      }),
+    );
+    fetcher.mockResolvedValueOnce(
+      new Response(new Uint8Array(2048).fill(7), { status: 200, headers: { etag: truncFile.etag } }),
+    );
+    const truncRes = await reloaded.fetchFile(truncKey, undefined, {
+      identity: wholeFileIdentity(reloaded.cacheScope, truncFile, "request"),
+      expectedEtag: truncFile.etag,
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(truncRes.cached).toBe(false);
+    expect(truncRes.bytes.byteLength).toBe(2048);
   });
 
   it("clears the store index and errors with the request-log caches", async () => {

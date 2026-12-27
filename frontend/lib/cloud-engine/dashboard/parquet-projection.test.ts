@@ -641,29 +641,38 @@ describe("query schemas from footers", () => {
     expect(shouldFallbackToWhole(planWith(5), 6 * 1024 * 1024, Math.ceil(6 * 1024 * 1024 * 0.60))).toBe(true);
     expect(shouldFallbackToWhole(planWith(4), 6 * 1024 * 1024, Math.ceil(6 * 1024 * 1024 * 0.60))).toBe(false);
     expect(shouldFallbackToWhole(planWith(5), 10 * 1024 * 1024, Math.floor(10 * 1024 * 1024 * 0.40))).toBe(false);
-    // High/extreme fan-out size fallbacks require planned bytes >= 30% so narrow projections stay ranged.
+    // High fan-out (16-23 ranges) keeps the 30% floor so narrow projections stay ranged.
     expect(shouldFallbackToWhole(planWith(16), fileSize, Math.floor(fileSize * 0.19))).toBe(false);
     expect(shouldFallbackToWhole(planWith(16), 7 * 1024 * 1024, Math.floor(7 * 1024 * 1024 * 0.05))).toBe(false);
     expect(shouldFallbackToWhole(planWith(16), fileSize, Math.floor(fileSize * 0.25))).toBe(false);
     expect(shouldFallbackToWhole(planWith(16), fileSize, Math.ceil(fileSize * 0.30))).toBe(true);
     const eightMibFile = 8 * 1024 * 1024;
     const mediumLargeFile = 12 * 1024 * 1024;
+    const sixteenMibFile = 16 * 1024 * 1024;
+    expect(shouldFallbackToWhole(planWith(23), fileSize, Math.floor(fileSize * 0.29))).toBe(false);
+    expect(shouldFallbackToWhole(planWith(23), eightMibFile, Math.floor(eightMibFile * 0.29))).toBe(false);
+    expect(shouldFallbackToWhole(planWith(23), eightMibFile, Math.ceil(eightMibFile * 0.30))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(23), mediumLargeFile, Math.floor(mediumLargeFile * 0.29))).toBe(false);
+    expect(shouldFallbackToWhole(planWith(23), sixteenMibFile, Math.floor(sixteenMibFile * 0.29))).toBe(false);
     expect(shouldFallbackToWhole(planWith(8), largeFile, Math.ceil(largeFile * 0.60))).toBe(true);
     expect(shouldFallbackToWhole(planWith(8), largeFile, Math.floor(largeFile * 0.55))).toBe(false);
     expect(shouldFallbackToWhole(planWith(12), mediumLargeFile, Math.floor(mediumLargeFile * 0.35))).toBe(false);
     expect(shouldFallbackToWhole(planWith(16), largeFile, Math.ceil(largeFile * 0.45))).toBe(true);
     expect(shouldFallbackToWhole(planWith(16), largeFile, Math.floor(largeFile * 0.35))).toBe(false);
-    expect(shouldFallbackToWhole(planWith(24), eightMibFile, Math.floor(eightMibFile * 0.29))).toBe(false);
-    expect(shouldFallbackToWhole(planWith(24), eightMibFile, Math.ceil(eightMibFile * 0.30))).toBe(true);
-    expect(shouldFallbackToWhole(planWith(24), mediumLargeFile, Math.floor(mediumLargeFile * 0.29))).toBe(false);
-    expect(shouldFallbackToWhole(planWith(24), mediumLargeFile, Math.ceil(mediumLargeFile * 0.30))).toBe(true);
+    // Extreme fan-out (>= 24 ranges) falls back to whole on <= 16 MiB regardless of byte ratio.
+    expect(shouldFallbackToWhole(planWith(24), eightMibFile, Math.floor(eightMibFile * 0.05))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(24), eightMibFile, Math.floor(eightMibFile * 0.29))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(24), mediumLargeFile, Math.floor(mediumLargeFile * 0.05))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(24), mediumLargeFile, Math.floor(mediumLargeFile * 0.29))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(24), sixteenMibFile, Math.floor(sixteenMibFile * 0.05))).toBe(true);
+    expect(shouldFallbackToWhole(planWith(24), sixteenMibFile + 1, Math.floor((sixteenMibFile + 1) * 0.29))).toBe(false);
     expect(shouldFallbackToWhole(planWith(24), largeFile, Math.ceil(largeFile * 0.30))).toBe(true);
     expect(shouldFallbackToWhole(planWith(24), largeFile, Math.floor(largeFile * 0.20))).toBe(false);
   });
 
-  it("keeps a narrow multi-cluster compact ranged instead of inflating past the fallback threshold in Pass 2", async () => {
+  it("keeps a narrow 16-23 range multi-cluster compact ranged instead of inflating past the fallback threshold in Pass 2", async () => {
     const rgRows = 500;
-    const rowGroups = 20;
+    const rowGroups = 11;
     const totalRows = rgRows * rowGroups;
     const startMs = Date.parse("2026-12-24T04:00:00Z");
     const bytes = parquetWriteBuffer({
@@ -672,11 +681,11 @@ describe("query schemas from footers", () => {
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(startMs + i * 1000)) },
         { name: "status", type: "INT32", data: Array.from({ length: totalRows }, () => 200) },
-        { name: "cache", type: "STRING", data: Array.from({ length: totalRows }, () => "HIT") },
-        { name: "wide0", type: "STRING", data: Array.from({ length: totalRows }, () => noise(250)) },
-        { name: "proto", type: "STRING", data: Array.from({ length: totalRows }, () => "HTTP/2") },
+        { name: "cache", type: "STRING", data: Array.from({ length: totalRows }, () => noise(100)) },
+        { name: "wide0", type: "STRING", data: Array.from({ length: totalRows }, () => noise(350)) },
+        { name: "proto", type: "STRING", data: Array.from({ length: totalRows }, () => noise(100)) },
         { name: "edge", type: "BOOLEAN", data: Array.from({ length: totalRows }, () => true) },
-        { name: "wide1", type: "STRING", data: Array.from({ length: totalRows }, () => noise(250)) },
+        { name: "wide1", type: "STRING", data: Array.from({ length: totalRows }, () => noise(350)) },
       ],
     });
     expect(bytes.byteLength).toBeGreaterThan(4 * 1024 * 1024);
@@ -684,7 +693,7 @@ describe("query schemas from footers", () => {
     const footer = await readParquetFooter(bytes.byteLength, ranged(bytes).fetchRange);
     const plan = planParquetProjection(footer, new Set(["timestamp", "status", "cache", "proto", "edge"]));
     const plannedBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
-    expect(plan.ranges.length).toBeLessThan(40);
+    expect(plan.ranges.length).toBeLessThan(rowGroups * 2);
     expect(plannedBytes).toBeLessThan(bytes.byteLength * WHOLE_FALLBACK_FANOUT_MIN_RATIO);
     expect(shouldFallbackToWhole(plan, bytes.byteLength, plannedBytes)).toBe(false);
   });
@@ -719,7 +728,7 @@ describe("query schemas from footers", () => {
       "SELECT count(*)::INT AS n FROM 's.parquet'")).toEqual([{ n: totalRows }]);
   });
 
-  it("keeps high-range-count sparse plans under the 0.30 floor when merging to the mid-cap would exceed 0.45", async () => {
+  it("keeps extreme-fanout sparse plans >= 24 ranges when merging to the mid-cap would exceed 0.45 so callers fall back whole", async () => {
     const rgRows = 550;
     const rowGroups = 18;
     const totalRows = rgRows * rowGroups;
@@ -740,9 +749,9 @@ describe("query schemas from footers", () => {
     const footer = await readParquetFooter(bytes.byteLength, ranged(bytes).fetchRange);
     const plan = planParquetProjection(footer, new Set(["timestamp", "c2", "c3"]));
     const plannedBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
-    expect(plan.ranges.length).toBeLessThan(rowGroups * 3);
+    expect(plan.ranges.length).toBeGreaterThanOrEqual(24);
     expect(plannedBytes).toBeLessThan(bytes.byteLength * WHOLE_FALLBACK_FANOUT_MIN_RATIO);
-    expect(shouldFallbackToWhole(plan, bytes.byteLength, plannedBytes)).toBe(false);
+    expect(shouldFallbackToWhole(plan, bytes.byteLength, plannedBytes)).toBe(true);
   });
 
   it("falls back to shared tail-stitched derived whole in projectedReader on high-fan-out multi-row-group compacts", async () => {

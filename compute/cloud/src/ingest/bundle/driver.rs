@@ -8,9 +8,10 @@ use super::{
         HOUR_S, LINEAR_MEMORY_STOP_BYTES, LOOKBACK_DAYS, MAX_SOURCES, MERGE_VCPU_STOP_MS,
         NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES, OPEN_BUNDLE_MAX_NEW, OPEN_BUNDLE_MIN,
         RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_OPEN_BUNDLE_MIN, RUM_STATE_KEY,
-        RUM_TABLE, SMALL_OPEN_BUNDLE_MAX_NEW, STAGE_CALL_RESERVE, STAGE_VCPU_RESERVE_MS, STATE_KEY,
-        TABLE, TREE_FINISH_VCPU_STOP_MS, TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP,
-        WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
+        RUM_TABLE, SMALL_MAX_SOURCES, SMALL_OPEN_BUNDLE_MAX_NEW, STAGE_CALL_RESERVE,
+        STAGE_VCPU_RESERVE_MS, STATE_KEY, TABLE, TREE_FINISH_VCPU_STOP_MS,
+        TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE,
+        WRITE_VCPU_STOP_MS,
     },
     merge::{Acc, Fold},
     partial_io::{
@@ -493,6 +494,11 @@ fn should_switch_to_tree(
 }
 
 impl<R: Runtime> Ctx<'_, '_, R> {
+    fn is_small_dataset(&self) -> bool {
+        self.bundles.ends_with(&format!("/{RUM_TABLE}/"))
+            || self.bundles.ends_with(&format!("/{CMCD_TABLE}/"))
+    }
+
     fn open_bundle_min(&self) -> usize {
         if self.bundles.ends_with(&format!("/{RUM_TABLE}/")) {
             RUM_OPEN_BUNDLE_MIN
@@ -504,12 +510,18 @@ impl<R: Runtime> Ctx<'_, '_, R> {
     }
 
     fn open_bundle_max_new(&self) -> usize {
-        if self.bundles.ends_with(&format!("/{RUM_TABLE}/"))
-            || self.bundles.ends_with(&format!("/{CMCD_TABLE}/"))
-        {
+        if self.is_small_dataset() {
             SMALL_OPEN_BUNDLE_MAX_NEW
         } else {
             OPEN_BUNDLE_MAX_NEW
+        }
+    }
+
+    fn max_sources(&self, open_hour: bool) -> usize {
+        if open_hour && self.is_small_dataset() {
+            SMALL_MAX_SOURCES
+        } else {
+            MAX_SOURCES
         }
     }
 
@@ -1590,10 +1602,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         } else {
             sources.len()
         };
+        let max_sources = self.max_sources(open_from.is_some());
         let mut fold_ms = 0;
         let mut fold_from = None;
         while done < limit {
-            if done - resumed >= MAX_SOURCES || self.stop() {
+            if done - resumed >= max_sources || self.stop() {
                 break;
             }
             if (done > resumed || ((resumed > 0 || prior_work) && pre_fold_defer_on_memory))
@@ -4336,9 +4349,15 @@ pub(super) fn run<R: Runtime, A: Fold>(
         if let (Some(settled), false) = (settled, held) {
             let mut open = next;
             while open <= now {
-                if ctx.report.stopped.is_some() || ctx.report.bytes_written > 0 || ctx.memory_stop()
-                {
-                    if ctx.memory_stop() && ctx.report.stopped.is_none() {
+                let open_stop = if ctx.is_small_dataset() {
+                    stop_or_memory(ctx) || (ctx.report.stopped.is_none() && ctx.memory_stop())
+                } else {
+                    ctx.report.stopped.is_some()
+                        || ctx.report.bytes_written > 0
+                        || ctx.memory_stop()
+                };
+                if open_stop {
+                    if ctx.report.stopped.is_none() && ctx.memory_stop() {
                         ctx.report.stopped = Some("heap");
                     }
                     ctx.report.more_pending = true;
@@ -9867,7 +9886,7 @@ mod tests {
             let rt = GateRt::new(64);
             let windows_prefix = format!("{}processed/{table}/", scope(&svc));
             let bundles_prefix = format!("{}processed/summary_bundle/{table}/", scope(&svc));
-            for i in 0..30i64 {
+            for i in 0..60i64 {
                 let key = format!(
                     "{windows_prefix}{}{marker}{}-{}-p1s0-n1.parquet",
                     hour_dir(HOUR),
@@ -9903,9 +9922,267 @@ mod tests {
             assert_eq!(
                 opens.len(),
                 1,
-                "expected {table} open_bundle refresh after first 16-window batch with 14 windows still waiting"
+                "expected {table} open_bundle refresh after first {SMALL_MAX_SOURCES}-window batch with windows still waiting"
             );
-            assert_eq!(parse_name(&opens[0]).unwrap().count, MAX_SOURCES);
+            assert_eq!(parse_name(&opens[0]).unwrap().count, SMALL_MAX_SOURCES);
+        }
+    }
+
+    #[test]
+    fn small_open_hour_folds_past_max_sources_within_call_cap_and_keeps_request_at_max_sources() {
+        let svc = test_service();
+        for (table, marker) in [(CMCD_TABLE, "window="), (RUM_TABLE, "summary=")] {
+            let rt = GateRt::new(64);
+            let windows_prefix = format!("{}processed/{table}/", scope(&svc));
+            let bundles_prefix = format!("{}processed/summary_bundle/{table}/", scope(&svc));
+            for i in 0..60i64 {
+                let key = format!(
+                    "{windows_prefix}{}{marker}{}-{}-p1s0-n1.parquet",
+                    hour_dir(HOUR),
+                    HOUR + i * 60,
+                    HOUR + (i + 1) * 60
+                );
+                rt.objects.borrow_mut().insert(key, b"w".to_vec());
+            }
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let mut ctx = make_ctx(&store, 1, Head::default());
+            ctx.windows = windows_prefix;
+            ctx.bundles = bundles_prefix.clone();
+            ctx.marker = marker;
+            let mut state = State::default();
+            let step = ctx
+                .open_hour_with_check::<FakeFold>(&mut state, HOUR, HOUR + HOUR_S, None, None)
+                .unwrap();
+            assert!(matches!(step, Step::Pending));
+            let opens: Vec<String> = rt
+                .objects
+                .borrow()
+                .keys()
+                .filter(|k| k.starts_with(&bundles_prefix) && k.contains("open_bundle="))
+                .cloned()
+                .collect();
+            assert_eq!(opens.len(), 1, "expected 1 open_bundle for {table}");
+            assert_eq!(
+                parse_name(&opens[0]).unwrap().count,
+                SMALL_MAX_SOURCES,
+                "expected {table} open_hour to fold up to SMALL_MAX_SOURCES ({SMALL_MAX_SOURCES})"
+            );
+        }
+
+        // Fastly's 32-backend-call cap and WORKER_CALL_RESERVE must still stop folding cleanly.
+        let rt32 = GateRt::new(32);
+        let cmcd_windows = format!("{}processed/{CMCD_TABLE}/", scope(&svc));
+        let cmcd_bundles = format!("{}processed/summary_bundle/{CMCD_TABLE}/", scope(&svc));
+        for i in 0..60i64 {
+            let key = format!(
+                "{cmcd_windows}{}window={}-{}-p1s0-n1.parquet",
+                hour_dir(HOUR),
+                HOUR + i * 60,
+                HOUR + (i + 1) * 60
+            );
+            rt32.objects.borrow_mut().insert(key, b"w".to_vec());
+        }
+        let store32 = Store {
+            runtime: &rt32,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx32 = make_ctx(&store32, WORKER_CALL_RESERVE, Head::default());
+        ctx32.windows = cmcd_windows;
+        ctx32.bundles = cmcd_bundles.clone();
+        ctx32.marker = "window=";
+        let mut state32 = State::default();
+        let step32 = ctx32
+            .open_hour_with_check::<FakeFold>(&mut state32, HOUR, HOUR + HOUR_S, None, None)
+            .unwrap();
+        assert!(matches!(step32, Step::Pending));
+        assert!(
+            rt32.remaining.get() > WORKER_CALL_RESERVE,
+            "32-call cap left {} calls (need reserve {} + state CAS)",
+            rt32.remaining.get(),
+            WORKER_CALL_RESERVE
+        );
+        let opens32: Vec<String> = rt32
+            .objects
+            .borrow()
+            .keys()
+            .filter(|k| k.starts_with(&cmcd_bundles) && k.contains("open_bundle="))
+            .cloned()
+            .collect();
+        assert_eq!(opens32.len(), 1);
+        assert!(
+            parse_name(&opens32[0]).unwrap().count > MAX_SOURCES,
+            "expected cmcd_summary under 32-call cap to fold more than MAX_SOURCES ({MAX_SOURCES}), got {}",
+            parse_name(&opens32[0]).unwrap().count
+        );
+
+        // Request hours remain capped at MAX_SOURCES (16).
+        let req_rt = GateRt::new(64);
+        for i in 0..60i64 {
+            req_rt
+                .objects
+                .borrow_mut()
+                .insert(win_key(i), b"w".to_vec());
+        }
+        let req_store = Store {
+            runtime: &req_rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut req_ctx = make_ctx(&req_store, 1, Head::default());
+        let mut req_state = State::default();
+        let req_step = req_ctx
+            .open_hour_with_check::<FakeFold>(&mut req_state, HOUR, HOUR + HOUR_S, None, None)
+            .unwrap();
+        assert!(matches!(req_step, Step::Pending));
+        assert_eq!(req_ctx.report.sources, MAX_SOURCES as u64);
+    }
+
+    #[test]
+    fn cmcd_and_rum_continue_across_open_hours_after_writes_while_request_stops() {
+        let mut svc = test_service();
+        svc.log_period = 60;
+        svc.log_retention_days = 7;
+        svc.rum.log_period = 60;
+        svc.rum_retention_days = 7;
+        let scope_prefix = scope(&svc);
+        let h0 = DAY;
+        let h1 = DAY + HOUR_S;
+        let now_s = h1 + 540;
+        let cases = [
+            (
+                CMCD_TABLE,
+                CMCD_STATE_KEY,
+                cmcd_summary::cmcd_summary_prefix(&scope_prefix, TABLE),
+                bundle_prefix(&scope_prefix, CMCD_TABLE),
+                "window=",
+                WATERMARK_KEY.to_owned(),
+                format!("{}{}minute=08/r.json.gz", raw_prefix(&svc), hour_dir(h1)),
+                2i64,
+                true,
+            ),
+            (
+                RUM_TABLE,
+                RUM_STATE_KEY,
+                rum_summary::prefix(&scope_prefix),
+                bundle_prefix(&scope_prefix, RUM_TABLE),
+                "summary=",
+                crate::ingest::watermark_key(crate::ingest::rum::STREAM),
+                format!("{scope_prefix}raw/rum/{}minute=08/r.json.gz", hour_dir(h1)),
+                2i64,
+                true,
+            ),
+            (
+                TABLE,
+                STATE_KEY,
+                format!("{scope_prefix}processed/summary/request/"),
+                bundle_prefix(&scope_prefix, TABLE),
+                "summary=",
+                WATERMARK_KEY.to_owned(),
+                format!("{}{}minute=08/r.json.gz", raw_prefix(&svc), hour_dir(h1)),
+                6i64,
+                false,
+            ),
+        ];
+        for (dataset, state_key, windows, bundles, marker, wm_key, raw_key, count, expect_both) in
+            cases
+        {
+            let rt = RunRt::new(now_s as u64, 64);
+            for hour in [h0, h1] {
+                for i in 0..count {
+                    let a = hour + i * 60;
+                    rt.objects.borrow_mut().insert(
+                        format!(
+                            "{windows}{}{marker}{a}-{}-r1-n1.parquet",
+                            hour_dir(hour),
+                            a + 60
+                        ),
+                        b"w".to_vec(),
+                    );
+                }
+            }
+            rt.kv.borrow_mut().insert(
+                wm_key,
+                (1, serde_json::json!({ "key": raw_key, "run_id": "r1" })),
+            );
+            rt.kv.borrow_mut().insert(
+                state_key.to_owned(),
+                (
+                    1,
+                    serde_json::to_value(State {
+                        next_hour: Some(h0),
+                        revisited_at: now_s,
+                        healed: now_s,
+                        ..State::default()
+                    })
+                    .unwrap(),
+                ),
+            );
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let mut wm_cache = None;
+            let report = run::<_, FakeFold>(
+                &store,
+                "ck",
+                WORKER_CALL_RESERVE,
+                None,
+                true,
+                &mut wm_cache,
+                Spec {
+                    dataset,
+                    state_key,
+                    windows,
+                    bundles: bundles.clone(),
+                    marker,
+                    caller: "test",
+                    catalog: false,
+                    pass: DatasetPass::default(),
+                },
+            )
+            .unwrap();
+            assert!(report.errors.is_empty(), "{dataset}: {:?}", report.errors);
+            let opens: Vec<String> = rt
+                .objects
+                .borrow()
+                .keys()
+                .filter(|k| k.starts_with(&bundles) && k.contains("open_bundle="))
+                .cloned()
+                .collect();
+            if expect_both {
+                assert!(
+                    !report.more_pending,
+                    "{dataset} should finish both open hours in one pass"
+                );
+                assert_eq!(opens.len(), 2, "{dataset} open_bundles: {opens:?}");
+                assert!(opens.iter().any(|k| k.contains("open_bundle=00-")));
+                assert!(opens.iter().any(|k| k.contains("open_bundle=01-")));
+            } else {
+                assert!(
+                    report.more_pending,
+                    "{dataset} should stop after first open hour writes bytes"
+                );
+                assert_eq!(opens.len(), 1, "{dataset} open_bundles: {opens:?}");
+                assert!(opens[0].contains("open_bundle=00-"));
+            }
         }
     }
 

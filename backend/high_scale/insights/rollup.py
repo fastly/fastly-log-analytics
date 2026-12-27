@@ -34,6 +34,7 @@ ROLLUP_BASE_TABLE = "request_insight_hourly_v2"
 ROLLUP_TABLE = "request_insight_hourly_v2_effective"
 ROLLUP_REPAIR_TABLE = "request_insight_hourly_v2_repair"
 ROLLUP_REPAIR_MARKER_TABLE = "request_insight_hourly_v2_repair_marker"
+SETTLED_ROLLUP_TABLE = "request_insight_hourly_settled_v1"
 
 # Every rollup key column, in table order. ``url`` and ``country`` are request_facts columns;
 # the rest are ``custom_fields`` keys stored as ``cf_<key>``.
@@ -173,34 +174,63 @@ def rollup_needed_columns(*expressions: str) -> tuple[str, ...]:
 
 
 def scoped_effective_rollup_from_sql(
-    shape: str,
+    shape: str | None,
     start_param: str,
     end_param: str,
     *,
     columns: Sequence[str] | None = None,
     extra_prewhere: str = "",
     ts_type: str = "DateTime64(3)",
+    settled_hours: Sequence[tuple[int, int]] | None = None,
+    unsettled_spans: Sequence[tuple[int, int]] | None = None,
 ) -> str:
     """Derived table matching ``request_insight_hourly_v2_effective`` with PK ``PREWHERE`` pushdown."""
-    if shape not in ROLLUP_SHAPES:
+    if shape is not None and shape not in ROLLUP_SHAPES:
         raise ValueError(f"Unsupported rollup shape: {shape!r}")
     out_cols = tuple(dict.fromkeys(columns)) if columns is not None else ROLLUP_EFFECTIVE_COLUMNS
     if not out_cols or not set(out_cols).issubset(ROLLUP_EFFECTIVE_COLUMNS):
         raise ValueError(f"Unsupported rollup columns: {out_cols!r}")
     if ts_type not in ("DateTime64(3)", "DateTime64(6, 'UTC')"):
         raise ValueError(f"Unsupported timestamp parameter type: {ts_type!r}")
+    settled_pairs = tuple((int(h), int(g)) for h, g in settled_hours) if settled_hours else ()
+    if settled_pairs:
+        if any(g <= 0 for _, g in settled_pairs):
+            raise ValueError("Settled rollup generations must be positive")
+        if "batch_id" in out_cols or "publication_state" in out_cols:
+            raise ValueError("Settled rollup cannot return batch_id or publication_state")
+        if unsettled_spans is None:
+            raise ValueError("unsettled_spans is required when settled_hours is provided")
+    elif unsettled_spans is not None and len(unsettled_spans) == 0:
+        raise ValueError("At least one of settled_hours or unsettled_spans must be non-empty")
     time_range = f"bucket_start >= {{{start_param}:{ts_type}}} AND bucket_start < {{{end_param}:{ts_type}}}"
-    marker_prewhere = f"service_id={{service_id:String}} AND {time_range}{extra_prewhere}"
-    table_prewhere = f"service_id={{service_id:String}} AND shape = '{shape}' AND {time_range}{extra_prewhere}"
+    shape_clause = f" AND shape = '{shape}'" if shape is not None else ""
+    cols = ", ".join(out_cols)
+    if settled_pairs:
+        settled_pairs_sql = ", ".join(f"(toDateTime({h}, 'UTC'), toUInt64({g}))" for h, g in settled_pairs)
+        settled_shape = f"shape = '{shape}' AND " if shape is not None else ""
+        settled_sql = (
+            f"SELECT {cols} FROM {SETTLED_ROLLUP_TABLE} AS s "
+            f"PREWHERE service_id={{service_id:String}} AND {settled_shape}"
+            f"(bucket_start, generation) IN ({settled_pairs_sql}){extra_prewhere}"
+        )
+        if not unsettled_spans:
+            return f"({settled_sql}) AS eff"
+        unsettled_range = f"{time_range} AND {pk_range_or_expr(list(unsettled_spans), column='bucket_start')}"
+        marker_prewhere = f"service_id={{service_id:String}} AND {unsettled_range}{extra_prewhere}"
+        table_prewhere = f"service_id={{service_id:String}}{shape_clause} AND {unsettled_range}{extra_prewhere}"
+    else:
+        settled_sql = ""
+        marker_prewhere = f"service_id={{service_id:String}} AND {time_range}{extra_prewhere}"
+        table_prewhere = f"service_id={{service_id:String}}{shape_clause} AND {time_range}{extra_prewhere}"
     base_non_pk_scope = " AND ".join(
         c for c in visible_fact_clauses("request", table=ROLLUP_BASE_TABLE) if c != "service_id={service_id:String}"
     )
     repair_non_pk_scope = " AND ".join(
         c for c in visible_fact_clauses("request", table=ROLLUP_REPAIR_TABLE) if c != "service_id={service_id:String}"
     )
-    cols = ", ".join(out_cols)
     r_inner_cols = ", ".join(dict.fromkeys((*out_cols, "service_id", "bucket_start", "batch_id", "repair_generation")))
     r_cols = ", ".join(f"r.{c}" for c in out_cols)
+    settled_prefix = f"{settled_sql} UNION ALL " if settled_sql else ""
     # Aggregate repair_marker without FINAL (PK + version only) while keeping FINAL on
     # repair so duplicate inserts at the same generation cannot double-count.
     # Split the base scan into clean hours vs marker-overlapping hours so clean hours
@@ -211,6 +241,7 @@ def scoped_effective_rollup_from_sql(
         f"FROM {ROLLUP_REPAIR_MARKER_TABLE} PREWHERE {marker_prewhere} "
         "GROUP BY service_id, bucket_start, batch_id"
         ") "
+        f"{settled_prefix}"
         f"SELECT {cols} FROM {ROLLUP_BASE_TABLE} AS b "
         f"PREWHERE {table_prewhere} "
         f"WHERE {base_non_pk_scope} "
@@ -326,6 +357,10 @@ def rollup_base_sql(
     has_url_is_probe: bool = False,
     rollup_span: tuple[datetime, datetime] | None = None,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    settled_hours: Sequence[tuple[int, int]] | None = None,
+    unsettled_spans: Sequence[tuple[int, int]] | None = None,
+    window_settled_hours: Sequence[tuple[int, int]] | None = None,
+    window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
 ) -> str:
     """Like ``_base_sql`` but baseline hours in [rollup_start, rollup_end) come from the rollup.
 
@@ -412,7 +447,16 @@ def rollup_base_sql(
     needed_cols = rollup_needed_columns(rollup_projection, rollup_where)
     b_rollup = (
         f" UNION ALL SELECT {rollup_projection}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, request_count AS n "
-        f"FROM {scoped_effective_rollup_from_sql(shape, 'rollup_start', 'rollup_end', columns=needed_cols)}"
+        f"FROM {
+            scoped_effective_rollup_from_sql(
+                shape,
+                'rollup_start',
+                'rollup_end',
+                columns=needed_cols,
+                settled_hours=settled_hours,
+                unsettled_spans=unsettled_spans,
+            )
+        }"
         f"{rollup_where_sql}"
         if use_b_rollup
         else ""
@@ -425,7 +469,16 @@ def rollup_base_sql(
         )
         w_rollup = (
             f" UNION ALL SELECT {rollup_projection}, toUInt8(0) AS is_b, toUInt8(1) AS is_w, request_count AS n "
-            f"FROM {scoped_effective_rollup_from_sql(shape, 'w_rollup_start', 'w_rollup_end', columns=needed_cols)}"
+            f"FROM {
+                scoped_effective_rollup_from_sql(
+                    shape,
+                    'w_rollup_start',
+                    'w_rollup_end',
+                    columns=needed_cols,
+                    settled_hours=window_settled_hours,
+                    unsettled_spans=window_unsettled_spans,
+                )
+            }"
             f"{rollup_where_sql}"
         )
     raw = (
@@ -462,6 +515,19 @@ def repair_marker_exists_sql() -> str:
         "AND bucket_start >= {min_span:DateTime64(3)} "
         "AND bucket_start < {max_span:DateTime64(3)} "
         "LIMIT 1"
+    )
+
+
+def repair_marker_hours_sql(hour_spans: Sequence[tuple[int, int]] | None = None) -> str:
+    """Distinct UTC hour timestamps holding any repair marker in ``hour_spans`` without FINAL."""
+    span_clause = f" AND {pk_range_or_expr(list(hour_spans), column='bucket_start')}" if hour_spans else ""
+    return (
+        "/* insight:rollup_repair_markers */ "
+        "SELECT DISTINCT toUInt32(toUnixTimestamp(bucket_start)) AS hour "
+        f"FROM {ROLLUP_REPAIR_MARKER_TABLE} "
+        "PREWHERE service_id={service_id:String} "
+        "AND bucket_start >= {min_span:DateTime64(3)} "
+        f"AND bucket_start < {{max_span:DateTime64(3)}}{span_clause}"
     )
 
 

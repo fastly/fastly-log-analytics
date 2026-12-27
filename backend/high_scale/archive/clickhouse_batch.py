@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from functools import cached_property
@@ -2470,6 +2470,46 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
     ) -> _PreparedTableInsert:
         return self._prepare_batch_insert(batch, batch_uuid, pre_encoded=pre_encoded)
 
+    def _wrap_request_before_visible(
+        self,
+        batch: HighScaleBatch,
+        *,
+        pre_encoded: PreEncodedRequestFacts | None = None,
+    ) -> HighScaleBatch:
+        if batch.domain != "request":
+            return batch
+        from backend.high_scale.hourly_rollup import _hour_settled, _hour_utc
+        from backend.high_scale.insights.settled_rollup import mark_insight_hours_dirty
+
+        touched_hours: set[datetime] = set()
+        if pre_encoded is not None:
+            cur = _hour_utc(pre_encoded.min_ts)
+            end = _hour_utc(pre_encoded.max_ts)
+            while cur <= end:
+                touched_hours.add(cur)
+                cur += timedelta(hours=1)
+        else:
+            for row in batch.rows:
+                if row.get("timestamp") is None:
+                    continue
+                try:
+                    touched_hours.add(_hour_utc(_timestamp(row, "timestamp")))
+                except ValueError:
+                    continue
+        if not touched_hours:
+            return batch
+        orig_before_visible = batch.before_visible
+
+        def _mark_insight_dirty_then_fence() -> None:
+            now = datetime.now(UTC)
+            closed_hours = [hour for hour in touched_hours if _hour_settled(hour, now, 0)]
+            if closed_hours:
+                mark_insight_hours_dirty(self._client, batch.service_id, closed_hours, now=now)
+            if orig_before_visible is not None:
+                orig_before_visible()
+
+        return replace(batch, before_visible=_mark_insight_dirty_then_fence)
+
     def _prepare_batch_insert(
         self,
         batch: HighScaleBatch,
@@ -2520,6 +2560,7 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
                 ):
                     raise ValueError("pre-encoded request_facts_v2 payload is missing or invalid")
                 v2_cols = tuple(REQUEST_FACTS_V2_COLUMNS)
+            batch = self._wrap_request_before_visible(batch, pre_encoded=pre_encoded)
             return _PreparedTableInsert(
                 table=table,
                 columns=columns,
@@ -2548,6 +2589,7 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
                     "MockTransport" in type(getattr(getattr(self._client, "_http", None), "_transport", None)).__name__
                 )
                 if not is_mock:
+                    batch = self._wrap_request_before_visible(batch)
                     return _PreparedTableInsert(
                         table=table,
                         columns=columns,
@@ -2561,6 +2603,7 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         mapped_rows = _rows_for_domain(batch, batch_uuid, direct_cf=direct_cf)
         v2_columns: tuple[str, ...] | None = tuple(REQUEST_FACTS_V2_COLUMNS) if v2_dual_write else None
         v2_mapped_rows = _v1_request_rows_to_v2(columns, mapped_rows) if v2_dual_write else None
+        batch = self._wrap_request_before_visible(batch)
         return _PreparedTableInsert(
             table=table,
             columns=columns,

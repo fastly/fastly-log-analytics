@@ -19,6 +19,7 @@ import {
   projectedReader,
   readSharedParquetFooter,
   resetProjectedReadCache,
+  wholeFileIdentity,
   type ProjectionSource,
 } from "./projected-read";
 import type { ManifestFile } from "./manifest";
@@ -669,5 +670,78 @@ describe("projectedReader residual compact deduplication", () => {
       cacheInMemory: false,
     });
     expect(probeSizes[0]).toBe(defaultFooterProbeBytes(size));
+  });
+
+  it("does not persist a redundant projected entry when whole or derivedWhole is written or resident", async () => {
+    const { bytes, startMs, endMs, totalRows } = makeLargeCompact({ rowGroups: 8, rowGroupSize: 250, noiseWidth: 600 });
+    const hasProjectionFor = (map: Map<string, { bytes: ArrayBuffer; meta: string }>, fileKey: string) =>
+      [...map.keys()].some((k) => k.startsWith(JSON.stringify([fileKey]).slice(0, -1)) && k.includes("\\\"projection\\\""));
+
+    // 1. Whole-first read via fetchFile must not write a duplicate projection entry.
+    const wholeEntry: ManifestFile = {
+      key: "processed/request/year=2026/month=12/day=24/compact=no-dup-whole.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"etag-no-dup-whole"',
+    };
+    Object.assign(wholeReadLimits, { anyUpToBytes: bytes.byteLength + 1, closedHourUpToBytes: bytes.byteLength + 1 });
+    const wholeCase = createMockCacheSource({ current: bytes }, "sess:svc-nodup");
+    const wholeRes1 = await (await projectedReader(wholeCase.source, ["timestamp", "status"])(wholeEntry)).read();
+    expect(wholeCase.stats.wholeCalls).toBe(1);
+    expect(wholeCase.whole.has(wholeFileIdentity("sess:svc-nodup", wholeEntry, "request"))).toBe(true);
+    expect(hasProjectionFor(wholeCase.derived, wholeEntry.key)).toBe(false);
+    expect(await query({ "w1.parquet": wholeRes1.bytes }, "SELECT count(*)::INT AS n FROM 'w1.parquet'"))
+      .toEqual([{ n: totalRows }]);
+
+    // Reload reuses whole without network fetch or writing a projection entry.
+    resetProjectedReadCache();
+    const wholeReload = createMockCacheSource({ current: bytes }, "sess:svc-nodup", {
+      sharedDerived: wholeCase.derived,
+      sharedWhole: wholeCase.whole,
+    });
+    const wholeRes2 = await (await projectedReader(wholeReload.source, ["timestamp", "status"])(wholeEntry)).read();
+    expect(wholeReload.stats.wholeCalls).toBe(0);
+    expect(wholeReload.stats.rangeCalls).toEqual([]);
+    expect(wholeRes2.cached).toBe(true);
+    expect(hasProjectionFor(wholeReload.derived, wholeEntry.key)).toBe(false);
+
+    // 2. Tail-stitch (derivedWhole) persists derivedWhole without a duplicate projection entry.
+    Object.assign(wholeReadLimits, { anyUpToBytes: 0, closedHourUpToBytes: 0 });
+    const stitchEntry: ManifestFile = {
+      ...wholeEntry,
+      key: "processed/request/year=2026/month=12/day=24/compact=no-dup-stitch.parquet",
+      etag: '"etag-no-dup-stitch"',
+    };
+    const stitchCase = createMockCacheSource({ current: bytes }, "sess:svc-nodup");
+    const allCols = ["timestamp", "status", "shared_wide", "col_b", "col_c"];
+    await (await projectedReader(stitchCase.source, allCols)(stitchEntry)).read();
+    expect(stitchCase.stats.wholeCalls).toBe(0);
+    expect(stitchCase.derived.has(JSON.stringify([stitchEntry.key, derivedWholeIdentity("sess:svc-nodup", stitchEntry, "request")]))).toBe(true);
+    expect(hasProjectionFor(stitchCase.derived, stitchEntry.key)).toBe(false);
+
+    // Reload from cached derivedWhole must also avoid writing a duplicate projection entry.
+    resetProjectedReadCache();
+    const stitchReload = createMockCacheSource({ current: bytes }, "sess:svc-nodup", {
+      sharedDerived: stitchCase.derived,
+      sharedWhole: stitchCase.whole,
+    });
+    const stitchRes2 = await (await projectedReader(stitchReload.source, ["timestamp", "status"])(stitchEntry)).read();
+    expect(stitchReload.stats.wholeCalls).toBe(0);
+    expect(stitchReload.stats.rangeCalls).toEqual([]);
+    expect(stitchRes2.cached).toBe(true);
+    expect(hasProjectionFor(stitchReload.derived, stitchEntry.key)).toBe(false);
+
+    // 3. Pure ranged read (no whole/derivedWhole) still persists its projection entry.
+    resetProjectedReadCache();
+    const rangeEntry: ManifestFile = {
+      ...wholeEntry,
+      key: "processed/request/year=2026/month=12/day=24/compact=keep-range-proj.parquet",
+      etag: '"etag-keep-range-proj"',
+    };
+    const rangeCase = createMockCacheSource({ current: bytes }, "sess:svc-nodup");
+    await (await projectedReader(rangeCase.source, ["timestamp", "status"], undefined, { fromMs: startMs + 1000, toMs: endMs })(rangeEntry)).read();
+    expect(hasProjectionFor(rangeCase.derived, rangeEntry.key)).toBe(true);
   });
 });

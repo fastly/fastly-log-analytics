@@ -3,6 +3,7 @@ import { fnv1a32, keyWindowMs } from "../parquet-key";
 import { fetchHttpRetrying, fetchRetrying, sleepWithAbort } from "../fetch-retry";
 import { assertStrongFileRevision, MissingCloudFileError } from "./file-errors";
 import {
+  derivedWholeIdentityFromWhole,
   evictCachedFooters,
   resetSharedFooterCache,
   wholeFileIdentity,
@@ -1376,6 +1377,48 @@ export function browserSource(
     const decoded = JSON.parse(stored) as [unknown, unknown];
     return decoded[0] === (fileOwnerScope(options) ?? null);
   };
+  const isValidDerivedWholeResponse = (
+    hit: Response | undefined,
+    expectedSize: number,
+  ): boolean => {
+    if (!hit || Number(hit.headers.get(DERIVED_BYTES_HEADER)) !== expectedSize) {
+      return false;
+    }
+    try {
+      return (
+        decodeURIComponent(hit.headers.get(DERIVED_META_HEADER) ?? "") ===
+        "whole"
+      );
+    } catch {
+      return false;
+    }
+  };
+  const derivedWholeTarget = (
+    key: string,
+    mode: { identity?: string; expectedEtag?: string } | undefined,
+    options: BrowserSourceOptions | undefined,
+  ) => {
+    const derived = derivedWholeIdentityFromWhole(
+      mode?.identity,
+      key,
+      mode?.expectedEtag,
+      sourceScope(options),
+    );
+    if (!derived) return null;
+    return {
+      url: derivedCacheUrl(key, derived.identity, options),
+      size: derived.size,
+    };
+  };
+  const matchMemoryDerivedWhole = (target: { url: string; size: number }) => {
+    const mem = memoryDerived.get(target.url);
+    if (!mem || mem.meta !== "whole" || mem.bytes.byteLength !== target.size) {
+      return null;
+    }
+    memoryDerived.delete(target.url);
+    memoryDerived.set(target.url, mem);
+    return mem;
+  };
   const sourceWith = (
     sourceOptions?: BrowserSourceOptions,
   ): BrowserFileSource => {
@@ -2121,6 +2164,23 @@ export function browserSource(
       const url = `${baseUrl}${reqPath}`;
       const cacheUrl = scopedCacheUrl(url, ownerScope, identity);
       signal?.throwIfAborted();
+      const derivedTarget = derivedWholeTarget(key, mode, options);
+      const memDerived = derivedTarget ? matchMemoryDerivedWhole(derivedTarget) : null;
+      if (memDerived) {
+        touchStoreIndex(key, memDerived.bytes.byteLength, { keepMaxBytes: true });
+        options?.onApiCall?.({
+          source: "Browser Cache",
+          method: "GET",
+          path,
+          status: 200,
+          duration_ms: 0,
+          bytes: memDerived.bytes.byteLength,
+          cache: "browser",
+          endpoint: "GET /api/file",
+          page_load_id: pageLoadId,
+        });
+        return { bytes: memDerived.bytes.slice(0), cached: true, cdn: null };
+      }
       const missingKey = missingScopeKey(options, key, expectedEtag);
       if (knownMissing(missingKey)) throw new MissingCloudFileError(key);
       const missingEpoch = knownMissingEpoch;
@@ -2186,6 +2246,45 @@ export function browserSource(
               entry.networkDone = true;
               finish();
               return { bytes, cached: true, cdn: null };
+            }
+            if (cache && derivedTarget) {
+              const derivedHit = await cache.match(derivedTarget.url);
+              if (entryEpoch !== cacheEpoch) {
+                await derivedHit?.body?.cancel();
+                throw controller.signal.reason ?? abortError();
+              }
+              if (isValidDerivedWholeResponse(derivedHit, derivedTarget.size)) {
+                const bytes = await derivedHit!.arrayBuffer();
+                if (entryEpoch !== cacheEpoch) {
+                  throw controller.signal.reason ?? abortError();
+                }
+                if (bytes.byteLength === derivedTarget.size) {
+                  touchStoreIndex(key, bytes.byteLength, { keepMaxBytes: true });
+                  if (bytes.byteLength <= MAX_MEMORY_DERIVED_ENTRY_BYTES) {
+                    rememberDerived(derivedTarget.url, key, ownerScope, bytes.slice(0), "whole");
+                  }
+                  const cacheEnd =
+                    typeof performance !== "undefined"
+                      ? performance.now()
+                      : Date.now();
+                  options?.onApiCall?.({
+                    source: "Browser Cache",
+                    method: "GET",
+                    path,
+                    status: 200,
+                    duration_ms: Math.max(0, Math.round(cacheEnd - cacheStart)),
+                    bytes: bytes.byteLength,
+                    cache: "browser",
+                    endpoint: "GET /api/file",
+                    page_load_id: pageLoadId,
+                  });
+                  entry.networkDone = true;
+                  finish();
+                  return { bytes, cached: true, cdn: null };
+                }
+              } else {
+                await derivedHit?.body?.cancel();
+              }
             }
             const headers = fileHeaders(options, expectedEtag);
             const start =
@@ -2365,6 +2464,8 @@ export function browserSource(
         memoryFiles.has(key) &&
         memoryFileIdentities.get(key) === requestScope
       ) return true;
+      const derivedTarget = derivedWholeTarget(key, mode, options);
+      if (derivedTarget && matchMemoryDerivedWhole(derivedTarget)) return true;
       try {
         if (callEpoch !== cacheEpoch) return false;
         const cache = await getFileCache();
@@ -2374,11 +2475,26 @@ export function browserSource(
           scopedCacheUrl(url, fileOwnerScope(options), identity),
           { ignoreVary: true },
         );
-        if (callEpoch !== cacheEpoch || (expectedEtag && hit?.headers.get("etag") !== expectedEtag)) {
+        if (callEpoch !== cacheEpoch) {
           await hit?.body?.cancel();
           return false;
         }
-        return Boolean(hit);
+        if (hit) {
+          if (expectedEtag && hit.headers.get("etag") !== expectedEtag) {
+            await hit.body?.cancel();
+          } else {
+            return true;
+          }
+        }
+        if (!derivedTarget) return false;
+        const derivedHit = await cache.match(derivedTarget.url);
+        if (callEpoch !== cacheEpoch) {
+          await derivedHit?.body?.cancel();
+          return false;
+        }
+        const ok = isValidDerivedWholeResponse(derivedHit, derivedTarget.size);
+        await derivedHit?.body?.cancel();
+        return ok;
       } catch {
         return false;
       }
