@@ -181,13 +181,11 @@ def _clickhouse_row_counts_per_bucket(
         try:
             from backend.core.clickhouse import get_clickhouse_client
             from backend.high_scale._common import pk_range_or_expr, visible_publication_fence_sql
+            from backend.high_scale.insights.rollup import scoped_effective_rollup_from_sql
 
             client = get_clickhouse_client()
             if client is None:
                 return None
-            rollup_fence = visible_publication_fence_sql(
-                "request", client=client, service_id=service_id, table="request_facts"
-            )
             facts_fence = visible_publication_fence_sql("request", client=client, service_id=service_id, table=table)
             trunc_fn = "toStartOfHour" if by == "hour" else "toStartOfDay"
             fmt = "%Y-%m-%dT%H" if by == "hour" else "%Y-%m-%d"
@@ -279,16 +277,18 @@ def _clickhouse_row_counts_per_bucket(
                             if gap_hours
                             else ""
                         )
+                        rollup_from = scoped_effective_rollup_from_sql(
+                            "misc",
+                            "start",
+                            "end",
+                            columns=("bucket_start", "row_count"),
+                            extra_prewhere=sealed_filter,
+                            ts_type="DateTime64(6, 'UTC')",
+                        )
                         rollup_sql = (
                             f"SELECT formatDateTime({trunc_fn}(bucket_start, 'UTC'), '{fmt}') AS bucket, "
                             "toUInt64(sum(row_count)) AS n "
-                            "FROM request_insight_hourly_v2_effective "
-                            "WHERE service_id = {service_id:String} "
-                            "  AND shape = 'misc' "
-                            f"  AND {rollup_fence} "
-                            "  AND bucket_start >= {start:DateTime64(6, 'UTC')} "
-                            "  AND bucket_start < {end:DateTime64(6, 'UTC')}"
-                            f"{sealed_filter} "
+                            f"FROM {rollup_from} "
                             "GROUP BY bucket"
                         )
                         rollup_counts = _run_bucket_query(rollup_sql, base_params)

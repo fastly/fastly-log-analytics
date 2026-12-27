@@ -221,6 +221,18 @@ impl Response {
         self.header("server-timing", value)
     }
 
+    /// Appends a preformatted `Server-Timing` segment to any existing header.
+    pub fn append_server_timing(mut self, segment: &str) -> Self {
+        if segment.is_empty() {
+            return self;
+        }
+        let value = match self.headers.remove("server-timing") {
+            Some(existing) if !existing.is_empty() => format!("{existing}, {segment}"),
+            _ => segment.to_owned(),
+        };
+        self.header("server-timing", value)
+    }
+
     pub fn private(self) -> Self {
         self.header("cache-control", "private, no-store")
             .header("vary", "Cookie")

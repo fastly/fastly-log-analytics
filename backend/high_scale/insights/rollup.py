@@ -179,6 +179,7 @@ def scoped_effective_rollup_from_sql(
     *,
     columns: Sequence[str] | None = None,
     extra_prewhere: str = "",
+    ts_type: str = "DateTime64(3)",
 ) -> str:
     """Derived table matching ``request_insight_hourly_v2_effective`` with PK ``PREWHERE`` pushdown."""
     if shape not in ROLLUP_SHAPES:
@@ -186,7 +187,9 @@ def scoped_effective_rollup_from_sql(
     out_cols = tuple(dict.fromkeys(columns)) if columns is not None else ROLLUP_EFFECTIVE_COLUMNS
     if not out_cols or not set(out_cols).issubset(ROLLUP_EFFECTIVE_COLUMNS):
         raise ValueError(f"Unsupported rollup columns: {out_cols!r}")
-    time_range = f"bucket_start >= {{{start_param}:DateTime64(3)}} AND bucket_start < {{{end_param}:DateTime64(3)}}"
+    if ts_type not in ("DateTime64(3)", "DateTime64(6, 'UTC')"):
+        raise ValueError(f"Unsupported timestamp parameter type: {ts_type!r}")
+    time_range = f"bucket_start >= {{{start_param}:{ts_type}}} AND bucket_start < {{{end_param}:{ts_type}}}"
     marker_prewhere = f"service_id={{service_id:String}} AND {time_range}{extra_prewhere}"
     table_prewhere = f"service_id={{service_id:String}} AND shape = '{shape}' AND {time_range}{extra_prewhere}"
     base_non_pk_scope = " AND ".join(

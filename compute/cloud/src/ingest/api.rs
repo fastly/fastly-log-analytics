@@ -250,6 +250,27 @@ fn compact_end(b_seconds: i64) -> i64 {
 
 /// `GET /api/files?from&to&cursor`: one page of window files overlapping `[from, to)`.
 pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: Instant) -> Api {
+    files_with_stats(runtime, service, query, started).0
+}
+
+pub fn files_with_stats<R: Runtime>(
+    runtime: &R,
+    service: &Service,
+    query: &str,
+    started: Instant,
+) -> (Api, Option<super::catalog::discovery::WalkStats>) {
+    let mut walk_stats = None;
+    let result = files_inner(runtime, service, query, started, &mut walk_stats);
+    (result, walk_stats)
+}
+
+fn files_inner<R: Runtime>(
+    runtime: &R,
+    service: &Service,
+    query: &str,
+    started: Instant,
+    walk_stats: &mut Option<super::catalog::discovery::WalkStats>,
+) -> Api {
     if let Some(usage) = runtime.usage_agg() {
         usage.set_caller("api:files");
     }
@@ -421,6 +442,10 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
                         .into_iter()
                         .map(seal)
                         .collect::<Result<Vec<_>, _>>()?;
+                    *walk_stats = Some(super::catalog::discovery::WalkStats {
+                        forks: forks.len() as u32,
+                        ..Default::default()
+                    });
                     // Incomplete without a cursor, so a client that ignores forks fails closed.
                     return Ok(json!({
                         "files":[], "summary_files":[], "next_cursor":null, "complete":false,
@@ -441,6 +466,7 @@ pub fn files<R: Runtime>(runtime: &R, service: &Service, query: &str, started: I
             )
             .map_err(discovery_error)?
         };
+        *walk_stats = Some(page.stats);
         let complete = page.next.is_none();
         let next = page.next.map(seal).transpose()?;
         return Ok(json!({

@@ -314,6 +314,50 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StopReason {
+    #[default]
+    Done,
+    Page,
+    Budget,
+    Vcpu,
+}
+
+impl StopReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Page => "page",
+            Self::Budget => "budget",
+            Self::Vcpu => "vcpu",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WalkStats {
+    pub fast_skipped: u32,
+    pub bundle_gets: u32,
+    pub block_gets: u32,
+    pub stop: StopReason,
+    pub forks: u32,
+    pub files: u32,
+}
+
+impl WalkStats {
+    pub fn format_server_timing(self) -> String {
+        format!(
+            "cat_fs;desc={}, cat_hb;desc={}, cat_blk;desc={}, cat_stop;desc={}, cat_fk;desc={}, cat_n;desc={}",
+            self.fast_skipped,
+            self.bundle_gets,
+            self.block_gets,
+            self.stop.as_str(),
+            self.forks,
+            self.files,
+        )
+    }
+}
+
 pub struct Page {
     pub files: Vec<Value>,
     pub summaries: Vec<Value>,
@@ -324,6 +368,7 @@ pub struct Page {
     pub completed_hours: BTreeMap<i64, u64>,
     pub clean_days: BTreeMap<i64, String>,
     pub day_keys: BTreeMap<i64, String>,
+    pub stats: WalkStats,
 }
 
 fn bounds(file: &Output) -> Option<(i64, i64)> {
@@ -1052,12 +1097,22 @@ fn walk<R: Runtime>(
     let mut completed_hours = BTreeMap::new();
     let mut clean_days = BTreeMap::new();
     let mut day_keys = BTreeMap::new();
+    let mut stats = WalkStats::default();
+    let mut stop_reason = StopReason::Done;
+    let stop_for_admission = || {
+        if store.vcpu_ms() >= super::VCPU_STOP_MS {
+            StopReason::Vcpu
+        } else {
+            StopReason::Budget
+        }
+    };
     let affordable = |prefetched: &Prefetched, key: &str| {
         (already_sent(store, prefetched, key) || store.runtime.admin_remaining_calls() > reserve)
             && admitted(store)
     };
     while files.len() < FILES_PAGE && summaries.len() < FILES_PAGE {
         if !admitted(store) {
+            stop_reason = stop_for_admission();
             break;
         }
         if state.day_compact_offset >= state.day_compacts.len()
@@ -1068,6 +1123,11 @@ fn walk<R: Runtime>(
                 break;
             };
             if !affordable(prefetched, &key) {
+                stop_reason = if !admitted(store) {
+                    stop_for_admission()
+                } else {
+                    StopReason::Budget
+                };
                 break;
             }
             let bytes = fetch(store, prefetched, &key, MANIFEST_LIMIT, reserve, || {
@@ -1114,6 +1174,11 @@ fn walk<R: Runtime>(
                         Some(cached) => (cached, true),
                         None => {
                             if !affordable(prefetched, &reference.key) {
+                                stop_reason = if !admitted(store) {
+                                    stop_for_admission()
+                                } else {
+                                    StopReason::Budget
+                                };
                                 break;
                             }
                             (
@@ -1158,6 +1223,7 @@ fn walk<R: Runtime>(
             if can_fast_skip_day_hour(&state, include_summaries, hour) {
                 state.summary_ready = true;
                 state.current = None;
+                stats.fast_skipped = stats.fast_skipped.saturating_add(1);
             } else {
                 let day_covered = state.day_hours.contains_key(&hour);
                 let mut is_open = false;
@@ -1181,6 +1247,7 @@ fn walk<R: Runtime>(
                         Some(result) => {
                             let bytes =
                                 result?.ok_or_else(|| "catalog_object_not_visible".to_owned())?;
+                            stats.bundle_gets = stats.bundle_gets.saturating_add(1);
                             let coverage = bundles::parse(&bytes)?;
                             store_cached_coverage(store, &reference.key, &bytes);
                             coverage
@@ -1191,6 +1258,11 @@ fn walk<R: Runtime>(
                             Some(coverage) => coverage,
                             None => {
                                 if !affordable(prefetched, &reference.key) {
+                                    stop_reason = if !admitted(store) {
+                                        stop_for_admission()
+                                    } else {
+                                        StopReason::Budget
+                                    };
                                     break;
                                 }
                                 let bytes = fetch(
@@ -1201,6 +1273,7 @@ fn walk<R: Runtime>(
                                     reserve,
                                     || upcoming(&state, include_summaries, summary_bounds),
                                 )?;
+                                stats.bundle_gets = stats.bundle_gets.saturating_add(1);
                                 let coverage = bundles::parse(&bytes)?;
                                 store_cached_coverage(store, &reference.key, &bytes);
                                 coverage
@@ -1255,6 +1328,11 @@ fn walk<R: Runtime>(
             continue;
         };
         if !affordable(prefetched, &reference.key) {
+            stop_reason = if !admitted(store) {
+                stop_for_admission()
+            } else {
+                StopReason::Budget
+            };
             break;
         }
         let bytes = fetch(
@@ -1265,6 +1343,7 @@ fn walk<R: Runtime>(
             reserve,
             || upcoming(&state, include_summaries, summary_bounds),
         )?;
+        stats.block_gets = stats.block_gets.saturating_add(1);
         let manifest: Block = decode_object(store, &reference.key, &bytes)?;
         if manifest.version != VERSION
             || manifest.service_id != state.service
@@ -1379,6 +1458,14 @@ fn walk<R: Runtime>(
     } else {
         None
     };
+    stats.stop = if complete {
+        StopReason::Done
+    } else if files.len() >= FILES_PAGE || summaries.len() >= FILES_PAGE {
+        StopReason::Page
+    } else {
+        stop_reason
+    };
+    stats.files = files.len() as u32;
     Ok(Page {
         files,
         summaries,
@@ -1389,6 +1476,7 @@ fn walk<R: Runtime>(
         completed_hours,
         clean_days,
         day_keys,
+        stats,
     })
 }
 
@@ -6075,6 +6163,17 @@ mod tests {
         assert_eq!(got, expected);
         assert_eq!(rt.gets.borrow().len(), 10);
         assert_eq!(rt.cache_puts.get(), 5);
+        assert_eq!(
+            page.stats,
+            WalkStats {
+                fast_skipped: 120,
+                bundle_gets: 0,
+                block_gets: 0,
+                stop: StopReason::Done,
+                forks: 0,
+                files: 5,
+            }
+        );
 
         rt.remaining.set(32);
         rt.gets.borrow_mut().clear();
@@ -6235,6 +6334,17 @@ mod tests {
         assert_eq!(rt_stale.gets.borrow().len(), 12);
         // 3 day_bundles + 3 stale hour_bundles cached.
         assert_eq!(rt_stale.cache_puts.get(), 6);
+        assert_eq!(
+            stale_page.stats,
+            WalkStats {
+                fast_skipped: 69,
+                bundle_gets: 3,
+                block_gets: 3,
+                stop: StopReason::Done,
+                forks: 0,
+                files: 6,
+            }
+        );
 
         rt_stale.remaining.set(32);
         rt_stale.gets.borrow_mut().clear();
@@ -6258,6 +6368,17 @@ mod tests {
         // Warm walk: 3 day indexes + 3 stale head blocks; 0 day_bundle/hour_bundle GETs.
         assert_eq!(rt_stale.gets.borrow().len(), 6);
         assert_eq!(rt_stale.cache_puts.get(), 6);
+        assert_eq!(
+            stale_warm.stats,
+            WalkStats {
+                fast_skipped: 69,
+                bundle_gets: 0,
+                block_gets: 3,
+                stop: StopReason::Done,
+                forks: 0,
+                files: 6,
+            }
+        );
 
         // Ten stale-last-hour days (cost: 2 + 8*3 = 26, then 2) pack into 2 forks, not 10.
         let (rt_stale10, end_stale10, _) = build_fixture(&[DayMode::StaleLastHour; 10], 20);
@@ -6315,6 +6436,35 @@ mod tests {
             panic!("expected budget-limited prefetch to fall back to conservative Start::Forks");
         };
         assert_eq!(tight_tokens.len(), 5);
+
+        // 6) Budget exhaustion records StopReason::Budget in WalkStats.
+        let (rt_stop, end_stop, _) = build_fixture(&[DayMode::FastSkip; 2], 22);
+        rt_stop.remaining.set(3);
+        let store_stop = Store {
+            runtime: &rt_stop,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let stopped = pinned_page_precise(
+            &store_stop,
+            day0,
+            end_stop,
+            true,
+            false,
+            None,
+            None,
+            (day0, end_stop),
+        )
+        .unwrap();
+        assert!(stopped.next.is_some());
+        assert_eq!(stopped.stats.stop, StopReason::Budget);
+        assert_eq!(
+            stopped.stats.format_server_timing(),
+            "cat_fs;desc=0, cat_hb;desc=0, cat_blk;desc=0, cat_stop;desc=budget, cat_fk;desc=0, cat_n;desc=0"
+        );
     }
 
     #[test]
