@@ -3676,8 +3676,8 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
         else lat_all.split("GROUP BY custom_fields['city']", 1)[0]
     )
     assert "custom_fields['city'] != ''" in city_win_sub
-    assert "quantileIf(0.95)(elapsed, is_w) / 1000.0 AS w_p95" in lat_all
-    assert "quantileIf(0.95)(elapsed, is_b) / 1000.0 AS b_p95" in lat_all
+    assert "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95" in lat_all
+    assert "quantileIf(0.95)(assumeNotNull(elapsed), is_b) / 1000.0 AS b_p95" in lat_all
     assert ":Array(String)}" not in lat_all
 
     lat_two, _ = _build_latency_dim(
@@ -4835,3 +4835,189 @@ def test_build_geo_branch_preagg_chdb_parity() -> None:
     assert plan.count("Prewhere filter column:") == 9, plan
     assert plan.count("FINAL: 1") == 2, plan
     assert len(_run(full_sql, 1, 0)) == 7
+
+
+def test_r79_latency_dim_collapses_rejected_cities_and_assumes_not_null(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    chdb_session = pytest.importorskip("chdb.session")
+    from backend.high_scale.insights.batches import _build_latency_dim
+
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    b_start = w_start - timedelta(hours=2)
+    bid = "11111111-1111-1111-1111-111111111111"
+    present = {"pop", "server_region", "city", "region", "country", "elapsed"}
+    active = {"pop_latency_regression", "region_latency", "city_latency_regressions"}
+
+    for flag, city_expr, reg_expr, ctry_expr in (
+        ("false", "custom_fields['city']", "custom_fields['region']", "country"),
+        ("true", "custom_fields['city']", "custom_fields['region']", "country"),
+    ):
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", flag)
+        lat_sql, _ = _build_latency_dim(
+            active,
+            present=present,
+            rollup_span=None,
+            filter_clause="",
+            baseline_hours=2.0,
+            window_hours=1.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=now,
+        )
+        assert "quantileTDigestIf(" not in lat_sql
+        assert "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95" in lat_sql
+        assert "quantileIf(0.95)(assumeNotNull(elapsed), is_b) / 1000.0 AS b_p95" in lat_sql
+        assert f"if(city_ok, {city_expr}, '') AS city" in lat_sql
+        assert f"if(city_ok, {reg_expr}, '') AS region_raw" in lat_sql
+        assert f"if(city_ok, {ctry_expr}, '') AS country_raw" in lat_sql
+        assert lat_sql.count("IN (SELECT custom_fields['city']") == 1
+
+    with chdb_session.Session(path=str(tmp_path / "chdb_lat")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{bid}', 'visible', 1)")
+        db.query(
+            "CREATE TABLE request_facts ("
+            "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2), country LowCardinality(String), "
+            "custom_fields Map(String, String)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+        )
+        db.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2), country LowCardinality(String), "
+            "custom_fields Map(String, String), `_cf_elapsed` Nullable(Float64)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+        )
+
+        w_ts = "2026-12-27 11:30:00.000"
+        b_ts = "2026-12-27 10:00:00.000"
+        rows_data: list[tuple[str, str, str, str, str, str, str]] = []
+        # Accepted city + pop + region regression.
+        for _ in range(50):
+            rows_data.append((b_ts, "US", "IAD", "us-east", "Ashburn", "VA", "100000"))
+        for _ in range(20):
+            rows_data.append((w_ts, "US", "IAD", "us-east", "Ashburn", "VA", "800000"))
+        # Rejected cities (< 10 window rows) and baseline-only cities across distinct (region, country).
+        for idx in range(5):
+            rows_data.append((b_ts, f"C{idx}", "SFO", "us-west", f"Small{idx}", f"R{idx}", "100000"))
+            rows_data.append((w_ts, f"C{idx}", "SFO", "us-west", f"Small{idx}", f"R{idx}", "900000"))
+        for idx in range(50):
+            rows_data.append((b_ts, f"B{idx % 6}", "LAX", "us-west", f"BaseOnly{idx % 6}", f"BR{idx % 6}", "100000"))
+
+        v1_vals = [
+            f"('svc1', '{ts}', '{bid}', 'visible', '{ctry}', "
+            f"map('pop', '{pop}', 'server_region', '{sreg}', 'city', '{city}', 'region', '{reg}', 'elapsed', '{el}'))"
+            for ts, ctry, pop, sreg, city, reg, el in rows_data
+        ]
+        v2_vals = [
+            f"('svc1', '{ts}', '{bid}', 'visible', '{ctry}', "
+            f"map('pop', '{pop}', 'server_region', '{sreg}', 'city', '{city}', 'region', '{reg}', 'elapsed', '{el}'), {el})"
+            for ts, ctry, pop, sreg, city, reg, el in rows_data
+        ]
+        db.query("INSERT INTO request_facts VALUES " + ", ".join(v1_vals))
+        db.query("INSERT INTO request_facts_v2 VALUES " + ", ".join(v2_vals))
+
+        params = {
+            "service_id": "svc1",
+            "baseline_start": b_start.strftime("%Y-%m-%d %H:%M:%S.000"),
+            "window_start": w_start.strftime("%Y-%m-%d %H:%M:%S.000"),
+            "window_end": now.strftime("%Y-%m-%d %H:%M:%S.000"),
+        }
+        for flag in ("false", "true"):
+            monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", flag)
+            lat_sql, _ = _build_latency_dim(
+                active,
+                present=present,
+                rollup_span=None,
+                filter_clause="",
+                baseline_hours=2.0,
+                window_hours=1.0,
+                baseline_start=b_start,
+                window_start=w_start,
+                window_end=now,
+            )
+            city_only_sql, _ = _build_latency_dim(
+                {"city_latency_regressions"},
+                present=present,
+                rollup_span=None,
+                filter_clause="",
+                baseline_hours=2.0,
+                window_hours=1.0,
+                baseline_start=b_start,
+                window_start=w_start,
+                window_end=now,
+            )
+            base_cte = lat_sql.split(", expanded AS (", 1)[0]
+            for analyzer in (0, 1):
+                distinct_rejected = json.loads(
+                    str(
+                        db.query(
+                            f"{base_cte} SELECT count() AS n FROM (SELECT city, region_raw, country_raw FROM base WHERE city = '' GROUP BY city, region_raw, country_raw) SETTINGS enable_analyzer={analyzer}",
+                            "JSONEachRow",
+                            params=params,
+                        )
+                    ).strip()
+                )
+                assert int(distinct_rejected["n"]) == 1
+
+                for sql in (lat_sql, city_only_sql):
+                    out = str(
+                        db.query(f"{sql} SETTINGS enable_analyzer={analyzer}", "JSONEachRow", params=params)
+                    ).strip()
+                    parsed = [json.loads(line) for line in out.splitlines() if line.strip()]
+                    city_rows = [r for r in parsed if int(r["g_city"]) == 0]
+                    assert len(city_rows) == 1
+                    assert (city_rows[0]["city"], city_rows[0]["region"], city_rows[0]["country"]) == (
+                        "Ashburn",
+                        "VA",
+                        "US",
+                    )
+                    if sql is lat_sql:
+                        assert {(int(r["g_pop"]), int(r["g_reg"]), int(r["g_city"])) for r in parsed} == {
+                            (0, 1, 1),
+                            (1, 0, 1),
+                            (1, 1, 0),
+                        }
+
+
+def test_r79_detection_batch_min_members_for_ip_outlier_and_network_asn() -> None:
+    from types import SimpleNamespace
+
+    from backend.high_scale.insights.batches import DETECTION_BATCHES, plan_execution
+
+    by_name = {b.name: b for b in DETECTION_BATCHES}
+    assert by_name["network_asn"].min_members == 1
+    assert by_name["ip_outlier"].min_members == 1
+    assert by_name["latency_dim"].min_members == 2
+    assert by_name["url_perf"].min_members == 2
+
+    def _pair(det_id: str) -> tuple[Any, Any]:
+        return (SimpleNamespace(id=det_id), SimpleNamespace())
+
+    batches, standalone = plan_execution([_pair("network_asn_health")], {"asn"})
+    assert [(b.name, [d.id for d, _ in m]) for b, m in batches] == [("network_asn", ["network_asn_health"])]
+    assert standalone == []
+
+    batches, standalone = plan_execution([_pair("request_size_anomaly")], {"ip", "req_header_bytes"})
+    assert [(b.name, [d.id for d, _ in m]) for b, m in batches] == [("ip_outlier", ["request_size_anomaly"])]
+    assert standalone == []
+
+    batches, standalone = plan_execution([_pair("pop_latency_regression")], {"pop", "elapsed"})
+    assert batches == []
+    assert [d.id for d, _ in standalone] == ["pop_latency_regression"]
+
+    batches, standalone = plan_execution([_pair("latency_regression")], {"url", "elapsed"})
+    assert [(b.name, [d.id for d, _ in m]) for b, m in batches] == [("url_perf", ["latency_regression"])]
+    assert standalone == []

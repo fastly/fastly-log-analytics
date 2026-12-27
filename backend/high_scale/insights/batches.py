@@ -1336,11 +1336,13 @@ def _build_latency_dim(
             f"SELECT {city_col}, {region_col}, {country_col} {city_win_from} "
             f"GROUP BY {city_col}, {region_col}, {country_col} HAVING {city_count} >= 10"
         )
+        city_ok = f"{city_col} != '' AND {city_tuple} IN ({win_cities})"
         proj.extend(
             [
-                ("city", f"if({city_col} != '' AND {city_tuple} IN ({win_cities}), {city_col}, '')"),
-                ("region_raw", region_col),
-                ("country_raw", country_col),
+                ("city_ok", city_ok),
+                ("city", f"if(city_ok, {city_col}, '')"),
+                ("region_raw", f"if(city_ok, {region_col}, '')"),
+                ("country_raw", f"if(city_ok, {country_col}, '')"),
             ]
         )
         dims.append("city")
@@ -1424,8 +1426,8 @@ def _build_latency_dim(
             f"{p_sel}"
             f"{r_sel}"
             f"{c_sel}"
-            "quantileIf(0.95)(elapsed, is_w) / 1000.0 AS w_p95, "
-            "quantileIf(0.95)(elapsed, is_b) / 1000.0 AS b_p95, "
+            "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95, "
+            "quantileIf(0.95)(assumeNotNull(elapsed), is_b) / 1000.0 AS b_p95, "
             f"countIf(is_w){w_scale} AS w_total, "
             f"countIf(is_b){b_scale} AS b_total, "
             f"{ottfb_sel} "
@@ -4517,6 +4519,7 @@ class DetectionBatch:
     build_candidates_sql: Callable[..., str] | None = None
     parse_candidates: Callable[[set[str], list[dict[str, Any]]], dict[str, list[str] | None] | None] | None = None
     build_baseline_sql: Callable[..., tuple[str, dict[str, Any]] | None] | None = None
+    min_members: int = 2
 
 
 DETECTION_BATCHES: tuple[DetectionBatch, ...] = (
@@ -4585,6 +4588,7 @@ DETECTION_BATCHES: tuple[DetectionBatch, ...] = (
         extract_rows=_extract_ip_outlier,
         build_candidates_sql=_build_ip_outlier_candidates,
         parse_candidates=_parse_ip_outlier_candidates,
+        min_members=1,
     ),
     DetectionBatch(
         name="ip_abuse",
@@ -4610,6 +4614,7 @@ DETECTION_BATCHES: tuple[DetectionBatch, ...] = (
         extract_rows=_extract_network_asn,
         build_candidates_sql=_build_network_asn_candidates,
         parse_candidates=_parse_network_asn_candidates,
+        min_members=1,
     ),
     DetectionBatch(
         name="fingerprint_spread",
@@ -4638,7 +4643,7 @@ def plan_execution(
 ) -> tuple[list[tuple[DetectionBatch, list[tuple[Any, Any]]]], list[tuple[Any, Any]]]:
     """Group ``eligible`` ``(definition, detection)`` pairs into multi-member batches + standalones.
 
-    Batches with fewer than two active members fall back to standalone queries. When the service
+    Batches with fewer than ``batch.min_members`` active members fall back to standalone queries. When the service
     uses ``ja3`` instead of ``ja4``, ``residential_fingerprint_dispersion`` (which is ``ja4``-only)
     is left standalone so ``batch_fingerprint_spread`` never mixes ``ja3`` and ``ja4``.
     """
@@ -4658,7 +4663,7 @@ def plan_execution(
         members = by_batch.get(batch.name)
         if not members:
             continue
-        if len(members) >= min(2, len(batch.member_ids)):
+        if len(members) >= min(batch.min_members, len(batch.member_ids)):
             batches.append((batch, members))
         else:
             standalone.extend(members)
