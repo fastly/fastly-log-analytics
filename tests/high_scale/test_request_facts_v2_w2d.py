@@ -594,14 +594,76 @@ def test_control_room_log_accounting_metadata_mcp_rdns_v2_and_chdb(monkeypatch) 
         monkeypatch.setattr(svcconfig, "list_configs", lambda: [{"service_id": svc_id}])
         import backend.core.fos_client as fos_mod
 
+        fake_con = MagicMock()
+        fake_con.execute.return_value.fetchall.return_value = []
+        enqueued: list[str] = []
         monkeypatch.setattr(fos_mod, "get_source_for_service", lambda sid: {"service_id": sid, "name": sid})
+        monkeypatch.setattr(rdns_mod, "_write_con", lambda: fake_con)
+        monkeypatch.setattr(rdns_mod, "enqueue", lambda ips: enqueued.extend(ips))
         client.executed.clear()
         events = list(rdns_mod._discover_new_ips_gen(max_new=10, days=1))
         assert events
+        assert not any("Error scanning" in str(e.get("message", "")) for e in events), events
+        assert set(enqueued) == {"198.51.100.10", "2001:db8::1", "192.0.2.5"}
         rdns_sql = client.executed[0][0]
         assert "FROM request_facts_v2 " in rdns_sql
+        assert "AS client_ip_str " in rdns_sql
         assert "isNotNull(client_ip)" in rdns_sql
         assert "IPv6NumToString(client_ip)" in rdns_sql
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_rdns_discover_new_ips_v2_chdb_no_alias_shadow(monkeypatch, enable_analyzer: int) -> None:
+    svc_id = "svc-w2d"
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+
+    with _v2_chdb(svc_id) as (db, _db_name, ch_now):
+        ts = (ch_now - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S.123")
+        db.query(
+            "INSERT INTO request_facts_v2 "
+            "(service_id, event_id, event_timestamp, ingest_timestamp, batch_id, country, client_ip, url) "
+            f"VALUES ('{svc_id}', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5', toDateTime64('{ts}', 3, 'UTC'), "
+            f"toDateTime64('{ts}', 3, 'UTC'), toUUID('{_B_VIS}'), 'US', NULL, '/null-ip')"
+        )
+
+        returned_rows: list[dict] = []
+
+        class _AnalyzerChdbClient(_ChdbClient):
+            def execute(self, sql: str, params: dict | None = None, *, settings: dict | None = None) -> list[dict]:
+                merged_settings = dict(settings or {})
+                self.executed.append((sql, merged_settings))
+                bound = {k: _date_value(v) if isinstance(v, datetime) else str(v) for k, v in (params or {}).items()}
+                run_sql = f"{sql}\nSETTINGS enable_analyzer = {enable_analyzer}"
+                raw = str(self.db.query(run_sql, "JSON", params=bound)).strip()
+                rows = json.loads(raw)["data"] if raw else []
+                returned_rows.extend(rows)
+                return rows
+
+        client = _AnalyzerChdbClient(db)
+        import backend.config as svcconfig
+        import backend.core.clickhouse as ch_pkg
+        import backend.core.fos_client as fos_mod
+
+        fake_con = MagicMock()
+        fake_con.execute.return_value.fetchall.return_value = []
+        enqueued: list[str] = []
+
+        monkeypatch.setattr(ch_pkg, "get_clickhouse_client", lambda: client)
+        monkeypatch.setattr(svcconfig, "list_configs", lambda: [{"service_id": svc_id}])
+        monkeypatch.setattr(fos_mod, "get_source_for_service", lambda sid: {"service_id": sid, "name": sid})
+        monkeypatch.setattr(rdns_mod, "_write_con", lambda: fake_con)
+        monkeypatch.setattr(rdns_mod, "enqueue", lambda ips: enqueued.extend(ips))
+
+        events = list(rdns_mod._discover_new_ips_gen(max_new=10, days=1))
+        assert not any("Error scanning" in str(e.get("message", "")) for e in events), events
+        assert {"type": "count", "count": 3} in events
+        assert len(client.executed) == 1
+        rdns_sql = client.executed[0][0]
+        assert "AS client_ip_str " in rdns_sql
+        assert "isNotNull(client_ip)" in rdns_sql
+        assert all(set(row.keys()) == {"client_ip_str"} for row in returned_rows)
+        assert {row["client_ip_str"] for row in returned_rows} == {"198.51.100.10", "2001:db8::1", "192.0.2.5"}
+        assert set(enqueued) == {"198.51.100.10", "2001:db8::1", "192.0.2.5"}
 
 
 def test_request_facts_read_table_default_false(monkeypatch) -> None:
