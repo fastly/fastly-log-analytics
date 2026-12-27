@@ -14,6 +14,10 @@ pub const SERIES_ASN_TOP_K: usize = 30;
 pub const SERIES_CITY_TOP_K: usize = 50;
 /// Sources folded per execution, which bounds heap and time per build step.
 pub const MAX_SOURCES: usize = 16;
+/// Sources folded per open-hour execution for small datasets (`cmcd_summary` and `rum`), so
+/// backlogs drain up to Fastly's backend-call, vCPU, and heap caps instead of stopping at
+/// `MAX_SOURCES`.
+pub(super) const SMALL_MAX_SOURCES: usize = 48;
 /// Backend calls kept in reserve by `admin::logs::bundle_stage` so each Compute execution
 /// stays <= 22 of Compute's 32-call limit (stopping work at <= 20 calls, plus state CAS and
 /// stage tail) and bounds per-execution fold vCPU well under 1,000 ms while still leaving
