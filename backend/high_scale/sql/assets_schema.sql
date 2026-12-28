@@ -14,7 +14,11 @@ CREATE TABLE IF NOT EXISTS assets_minute_dims
     capture_v1 UInt32 DEFAULT 0,
     semantic_version UInt8 DEFAULT 1,
     batch_id UUID,
-    publication_state Enum8('pending' = 1, 'visible' = 2)
+    publication_state Enum8('pending' = 1, 'visible' = 2),
+    w_requests Float64 DEFAULT 0,
+    w_bytes Float64 DEFAULT 0,
+    w_missing_ttl Float64 DEFAULT 0,
+    w_missing_encoding Float64 DEFAULT 0
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/assets_minute_dims', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
@@ -36,7 +40,11 @@ CREATE TABLE IF NOT EXISTS assets_minute_hotspots
     ttl_count UInt64,
     semantic_version UInt8 DEFAULT 1,
     batch_id UUID,
-    publication_state Enum8('pending' = 1, 'visible' = 2)
+    publication_state Enum8('pending' = 1, 'visible' = 2),
+    w_requests Float64 DEFAULT 0,
+    w_bytes Float64 DEFAULT 0,
+    w_ttl_sum Float64 DEFAULT 0,
+    w_ttl_count Float64 DEFAULT 0
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/assets_minute_hotspots', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)

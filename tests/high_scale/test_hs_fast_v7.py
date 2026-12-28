@@ -70,8 +70,9 @@ def _py_encode_derived(
 ) -> tuple[bytes, str]:
     batch = HighScaleBatch(f"b-{domain}", service_id, domain, "1", rows)
     if domain == "cmcd":
-        columns = list(_DOMAIN_COLUMNS["cmcd"])
-        mapped = _rows_for_domain(batch, batch_uuid)
+        # ABI v7/v9 pre-encoded CMCD omits Round 9's additive sample_prob column.
+        columns = [c for c in _DOMAIN_COLUMNS["cmcd"] if c != "sample_prob"]
+        mapped = [r[: len(columns)] for r in _rows_for_domain(batch, batch_uuid)]
         return encode_rowbinary("cmcd_projection_facts", columns, mapped), batch.digest
     if domain in _AGGREGATE_TABLES:
         table, metric_col = _AGGREGATE_TABLES[domain]

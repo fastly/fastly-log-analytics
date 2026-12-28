@@ -42,6 +42,10 @@ PERF_DIMS_V2_COLUMNS = (
     "semantic_version",
     "batch_id",
     "publication_state",
+    "w_requests",
+    "w_latency_count",
+    "w_latency_sum_ms",
+    "latency_sk_wf",
 )
 _COLUMNS_SQL = ", ".join(PERF_DIMS_V2_COLUMNS)
 # Stay inside the 30-day TTL on both performance_minute_dimensions and performance_minute_dimensions_v2.
@@ -71,7 +75,11 @@ _ROW_HASH_SQL = (
     "length(latency_sk_w), latency_sk_w, "
     "semantic_version, "
     "toString(batch_id), "
-    "toString(publication_state)"
+    "toString(publication_state), "
+    "w_requests, "
+    "w_latency_count, "
+    "isNull(w_latency_sum_ms), ifNull(w_latency_sum_ms, 0.0), "
+    "length(latency_sk_wf), latency_sk_wf"
     "))"
 )
 

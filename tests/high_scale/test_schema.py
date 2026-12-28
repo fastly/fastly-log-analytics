@@ -229,10 +229,16 @@ def test_origin_projection_schema_is_bounded_and_mergeable() -> None:
     ):
         assert required in sql
     expected_tail = {
-        "origin_minute_summary": ("latency_sk_v Array(Float64)", "semantic_version UInt8 DEFAULT 1"),
+        "origin_minute_summary": ("latency_sk_v Array(Float64)", "semantic_version UInt8 DEFAULT 1,"),
         "origin_minute_dimensions": (
             "latency_sk_v Array(Float64) CODEC(ZSTD(1))",
-            "semantic_version UInt8 DEFAULT 1,\n    INDEX idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1",
+            "semantic_version UInt8 DEFAULT 1,\n"
+            "    w_requests Float64 DEFAULT 0,\n"
+            "    w_origin_5xx Float64 DEFAULT 0,\n"
+            "    w_origin_bytes Float64 DEFAULT 0,\n"
+            "    w_latency_count Float64 DEFAULT 0,\n"
+            "    latency_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),\n"
+            "    INDEX idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1",
         ),
     }
     for table, (sk_v_col, tail) in expected_tail.items():
@@ -3171,3 +3177,144 @@ def test_clickhouse_client_rewrites_materialized_custom_fields_in_select_and_whe
 
     raw_map_select = "SELECT custom_fields FROM request_facts WHERE service_id={service_id:String}"
     assert ch.rewrite_publication_fence(raw_map_select, {"service_id": "svc"}) == raw_map_select
+
+
+@pytest.mark.no_postgres
+def test_round9_weighted_flag_defaults_false_and_ddls_upgrade_in_chdb(monkeypatch: pytest.MonkeyPatch) -> None:
+    import logging
+
+    from backend.core.clickhouse.constants import CLICKHOUSE_HIGH_SCALE_COLUMNS, weighted_rollups_write_enabled
+    from backend.high_scale.archive.clickhouse_batch import (
+        _ROUND9_WEIGHTED_COLUMNS,
+        _SCHEMA_FILES,
+        _ensure_round9_weighted_columns,
+        prepare_schema_sql,
+    )
+
+    monkeypatch.delenv("HIGH_SCALE_WEIGHTED_ROLLUPS_WRITE", raising=False)
+    assert weighted_rollups_write_enabled() is False
+    for raw_val in ("1", "true", "TRUE", "yes"):
+        monkeypatch.setenv("HIGH_SCALE_WEIGHTED_ROLLUPS_WRITE", raw_val)
+        assert weighted_rollups_write_enabled() is True
+    monkeypatch.setenv("HIGH_SCALE_WEIGHTED_ROLLUPS_WRITE", "0")
+    assert weighted_rollups_write_enabled() is False
+
+    for _table, cols in _ROUND9_WEIGHTED_COLUMNS:
+        for col_name, _col_type in cols:
+            assert col_name in CLICKHOUSE_HIGH_SCALE_COLUMNS
+
+    chdb_session = pytest.importorskip("chdb.session")
+    db_name = f"r9_schema_{uuid.uuid4().hex[:10]}"
+    with chdb_session.Session() as db:
+        db.query("SET session_timezone='UTC'")
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        try:
+            for filename in _SCHEMA_FILES:
+                ddl = prepare_schema_sql((SQL_ROOT / filename).read_text("utf-8"), replicated=False)
+                cleaned = "\n".join(line for line in ddl.splitlines() if not line.lstrip().startswith("--"))
+                for raw_stmt in cleaned.split(";"):
+                    stmt = raw_stmt.strip()
+                    if stmt:
+                        db.query(stmt)
+
+            def _cols_of(table: str) -> dict[str, str]:
+                rows = json.loads(
+                    str(
+                        db.query(
+                            f"SELECT name, type FROM system.columns WHERE database = '{db_name}' AND table = '{table}'",
+                            "JSON",
+                        )
+                    )
+                )["data"]
+                return {r["name"]: r["type"] for r in rows}
+
+            for table, cols in _ROUND9_WEIGHTED_COLUMNS:
+                present = _cols_of(table)
+                for col_name, col_type in cols:
+                    assert col_name in present, f"{table}.{col_name} missing"
+                    expected_base = col_type.split(" DEFAULT ", 1)[0].split(" CODEC(", 1)[0]
+                    assert present[col_name] == expected_base, (
+                        f"{table}.{col_name}: expected {expected_base}, got {present[col_name]}"
+                    )
+
+            # Verify pre-R9 ALTER upgrade on tables with PROJECTIONs and SimpleAggregateFunction(sumMap, Float64).
+            bid = "00000000-0000-4000-8000-000000000009"
+            db.query("DROP TABLE network_minute_dimensions")
+            db.query(
+                """
+                CREATE TABLE network_minute_dimensions (
+                    service_id LowCardinality(String),
+                    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
+                    dimension LowCardinality(String),
+                    value String CODEC(ZSTD(1)),
+                    c_speed LowCardinality(String),
+                    requests UInt64,
+                    batch_id UUID,
+                    publication_state Enum8('pending' = 1, 'visible' = 2),
+                    PROJECTION by_dim (
+                        SELECT * ORDER BY (service_id, dimension, bucket_start, value, c_speed, batch_id)
+                    )
+                ) ENGINE = MergeTree()
+                PARTITION BY toYYYYMMDD(bucket_start)
+                ORDER BY (service_id, bucket_start, dimension, value, c_speed, batch_id)
+                """
+            )
+            db.query(
+                f"INSERT INTO network_minute_dimensions VALUES "
+                f"('s1', '2026-12-28 00:00:00', 'pop', 'JFK', 'B', 7, '{bid}', 'visible')"
+            )
+            db.query("ALTER TABLE cmcd_projection_facts DROP COLUMN sample_prob")
+            db.query("ALTER TABLE value_minute_summary DROP COLUMN w_elapsed_hist")
+            db.query("ALTER TABLE cmcd_minute_summary DROP COLUMN w_bl_hist, DROP COLUMN w_mtp_hist")
+            db.query("ALTER TABLE cmcd_session_minute DROP COLUMN w_mtp_hist_v, DROP COLUMN w_mtp_hist_all")
+            db.query("ALTER TABLE request_aggregates DROP COLUMN w_request_count")
+
+            class _ChAdapter:
+                def __init__(self) -> None:
+                    self.queries: list[str] = []
+
+                def execute(self, sql: str) -> list[dict[str, Any]]:
+                    self.queries.append(sql)
+                    raw = str(db.query(sql, "JSON")).strip()
+                    return json.loads(raw)["data"] if raw else []
+
+            adapter = _ChAdapter()
+            _ensure_round9_weighted_columns(adapter, logging.getLogger("test_r9"))  # type: ignore[arg-type]
+            alters_first = [q for q in adapter.queries if q.startswith("ALTER TABLE ")]
+            assert len(alters_first) == 6
+            adapter.queries.clear()
+            _ensure_round9_weighted_columns(adapter, logging.getLogger("test_r9"))  # type: ignore[arg-type]
+            assert not [q for q in adapter.queries if q.startswith("ALTER TABLE ")]
+
+            net_row = json.loads(
+                str(
+                    db.query(
+                        "SELECT requests, w_requests, w_tcp_rtt_sum, tcp_rtt_sk_wf "
+                        "FROM network_minute_dimensions WHERE service_id = 's1' AND dimension = 'pop' "
+                        "SETTINGS force_optimize_projection = 1",
+                        "JSONEachRow",
+                    )
+                )
+            )
+            assert net_row == {"requests": 7, "w_requests": 0, "w_tcp_rtt_sum": None, "tcp_rtt_sk_wf": []}
+            db.query(
+                f"INSERT INTO cmcd_projection_facts (service_id, projection_key, request_event_id, event_timestamp, batch_id, publication_state, cmcd, country, asn) "
+                f"VALUES ('s1', '{bid}', '{bid}', '2026-12-28 00:00:00.000', '{bid}', 'visible', {{'sid': 'x'}}, 'US', 13335)"
+            )
+            cmcd_sp = json.loads(str(db.query("SELECT sample_prob FROM cmcd_projection_facts", "JSONEachRow")))
+            assert cmcd_sp == {"sample_prob": 1}
+
+            db.query(
+                f"INSERT INTO value_minute_summary (service_id, bucket_start, semantic_version, batch_id, publication_state, w_requests, w_elapsed_hist) VALUES "
+                f"('s1', '2026-12-28 00:00:00', 1, '{bid}', 'visible', 1.5, {{10: 1.25, 20: 0.5}}), "
+                f"('s1', '2026-12-28 00:00:00', 1, '{bid}', 'visible', 2.5, {{10: 2.75, 30: 1.0}})"
+            )
+            db.query("OPTIMIZE TABLE value_minute_summary FINAL")
+            val_row = json.loads(
+                str(db.query("SELECT w_requests, w_elapsed_hist FROM value_minute_summary", "JSONEachRow"))
+            )
+            assert val_row["w_requests"] == 4
+            assert {str(k): float(v) for k, v in val_row["w_elapsed_hist"].items()} == {"10": 4.0, "20": 0.5, "30": 1.0}
+        finally:
+            db.query(f"USE default; DROP DATABASE IF EXISTS {db_name}")

@@ -320,9 +320,25 @@ def test_allowlisted_tables_and_columns():
         "edge_ms",
         "cache",
         "semantic_version",
+        "sample_prob",
+        "w_request_count",
+        "source_w_requests",
+        "w_requests",
+        "w_latency_count",
+        "w_latency_sum_ms",
+        "latency_sk_wf",
+        "w_elapsed_hist",
+        "w_bl_hist",
+        "w_mtp_hist",
+        "w_mtp_hist_v",
+        "w_mtp_hist_all",
+        "w_b_reqs",
+        "w_event_count",
+        "w_value_sum",
+        "w_error_count",
     ):
         assert column in ch.CLICKHOUSE_HIGH_SCALE_COLUMNS
-    assert {"country", "asn", "cmcd"} <= ch.CLICKHOUSE_TABLE_COLUMNS["cmcd_projection_facts"]
+    assert {"country", "asn", "cmcd", "sample_prob"} <= ch.CLICKHOUSE_TABLE_COLUMNS["cmcd_projection_facts"]
     environment = {"browser", "os", "device", "city", "region", "pop", "tls", "ttfb", "country", "edge_sid", "trace_id"}
     assert environment <= ch.CLICKHOUSE_TABLE_COLUMNS["rum_vitals_facts"]
     assert environment | {"error_line", "error_col"} <= ch.CLICKHOUSE_TABLE_COLUMNS["rum_error_facts"]

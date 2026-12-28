@@ -1744,15 +1744,16 @@ def test_cmcd_rows_persist_country_and_asn_after_the_cmcd_map() -> None:
                 "fields": {"br": "1000"},
                 "country": "US",
                 "asn": 7922,
+                "sample_prob": 0.25,
             },
             {"request_event_id": "request-event-2", "timestamp": "2026-09-11T20:00:01Z", "fields": {"br": "1"}},
         ),
     )
 
     first, second = _rows_for_domain(batch, "00000000-0000-0000-0000-000000000001")
-    assert _DOMAIN_COLUMNS["cmcd"][-3:] == ("cmcd", "country", "asn")
+    assert _DOMAIN_COLUMNS["cmcd"][-4:] == ("cmcd", "country", "asn", "sample_prob")
     assert len(first) == len(_DOMAIN_COLUMNS["cmcd"])
-    assert (first[-2:], second[-2:]) == (("US", 7922), ("", None))
+    assert (first[-3:], second[-3:]) == (("US", 7922, 0.25), ("", None, 1.0))
 
 
 def _rum_batch(domain: str, row: dict) -> HighScaleBatch:
