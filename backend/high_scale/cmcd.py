@@ -566,6 +566,7 @@ def _raw_span_scope(
     spans: tuple[tuple[datetime, datetime], ...],
     *,
     live_ch: bool,
+    pred_sql: str | None = None,
 ) -> tuple[str, str, str, str, dict[str, Any], bool]:
     from backend.high_scale.cmcd_rollup import _span_pred_sql
 
@@ -575,7 +576,7 @@ def _raw_span_scope(
         service, req, span_start, span_end, live_ch=live_ch, sample_stride=1
     )
     use_mat = _use_materialized_cmcd_cols(service.client, from_table)
-    span_pred = _span_pred_sql("event_timestamp", spans, dt64=True)
+    span_pred = pred_sql if pred_sql is not None else _span_pred_sql("event_timestamp", spans, dt64=True)
     prewhere_clause = f"\n    PREWHERE {prewhere} AND {span_pred}" if prewhere else ""
     if not prewhere:
         where = f"{where} AND {span_pred}" if where else span_pred
@@ -589,38 +590,115 @@ def _fetch_raw_gap_probe(
     *,
     live_ch: bool,
 ) -> dict[str, Any]:
-    from_table, asn_expr, prewhere_clause, where, params, use_mat = _raw_span_scope(
-        service, req, spans, live_ch=live_ch
+    from backend.high_scale.cmcd_rollup import (
+        GAP_PROBE_CHUNK_MINUTES,
+        MAX_GAP_MINUTES,
+        MAX_GAP_SPANS,
+        _minute_in_pred_sql,
+        _span_pred_sql,
+        _split_probe_spans,
     )
-    events_sql = _events_sql(
-        ("sid", "cid", "ot", "sf", "st", "country", "asn", "bl", "br", "mtp", "tb", "bs", "su"),
-        from_table=from_table,
-        asn_expr=asn_expr,
-        prewhere_clause=prewhere_clause,
-        where=where,
-        use_mat=use_mat,
-    )
-    sql = (
-        "/* cmcd_rollup:gap_probe */ SELECT "
-        "count() AS events, "
-        "toUInt32("
-        "if(countIf(bl IS NOT NULL) > 0, 1, 0) + "
-        "if(countIf(br IS NOT NULL) > 0, 2, 0) + "
-        "if(countIf(bs IS NOT NULL) > 0, 4, 0) + "
-        "if(countIf(mtp IS NOT NULL) > 0, 8, 0) + "
-        "if(countIf(ot != '') > 0, 16, 0) + "
-        "if(countIf(sf != '') > 0, 32, 0) + "
-        "if(countIf(st != '') > 0, 64, 0) + "
-        "if(countIf(su IS NOT NULL) > 0, 128, 0) + "
-        "if(countIf(tb IS NOT NULL) > 0, 256, 0) + "
-        "if(countIf(cid != '') > 0, 512, 0) + "
-        "if(countIf(country != '') > 0, 1024, 0) + "
-        "if(countIf(asn IS NOT NULL AND asn > 0) > 0, 2048, 0) + "
-        "if(countIf(sid = '') > 0, 4096, 0)"
-        f") AS presence_bits FROM ({events_sql})"
-    )
-    rows = service.client.execute(sql, params)
-    return dict(rows[0]) if rows else {"events": 0, "presence_bits": 0}
+
+    whole_minutes, sub_spans = _split_probe_spans(spans)
+    probe_plan: list[
+        tuple[
+            tuple[tuple[datetime, datetime], ...],
+            str | None,
+            tuple[datetime, ...],
+            tuple[tuple[datetime, datetime], ...],
+        ]
+    ] = []
+    if whole_minutes and len(spans) <= MAX_GAP_SPANS and len(whole_minutes) > GAP_PROBE_CHUNK_MINUTES:
+        probe_plan.append((spans, None, whole_minutes, sub_spans))
+    elif whole_minutes:
+        one_min = timedelta(minutes=1)
+        for idx in range(0, len(whole_minutes), GAP_PROBE_CHUNK_MINUTES):
+            chunk = whole_minutes[idx : idx + GAP_PROBE_CHUNK_MINUTES]
+            chunk_sub = sub_spans if idx == 0 else ()
+            chunk_spans: tuple[tuple[datetime, datetime], ...] = (
+                *((chunk[0], chunk[-1] + one_min),),
+                *chunk_sub,
+            )
+            whole_pred = _minute_in_pred_sql("event_timestamp", chunk)
+            if chunk_sub:
+                pred_sql = f"({whole_pred} OR {_span_pred_sql('event_timestamp', chunk_sub, dt64=True)})"
+            else:
+                pred_sql = whole_pred
+            probe_plan.append((chunk_spans, pred_sql, chunk, chunk_sub))
+    elif sub_spans:
+        probe_plan.append((sub_spans, _span_pred_sql("event_timestamp", sub_spans, dt64=True), (), sub_spans))
+    else:
+        return {"events": 0, "presence_bits": 0, "non_empty_minutes": [], "edge_events": 0}
+
+    total_events = 0
+    total_pres = 0
+    total_edge_events = 0
+    non_empty_set: set[int] = set()
+    for chunk_spans, chunk_pred, chunk_whole, chunk_sub in probe_plan:
+        from_table, asn_expr, prewhere_clause, where, params, use_mat = _raw_span_scope(
+            service, req, chunk_spans, live_ch=live_ch, pred_sql=chunk_pred
+        )
+        events_sql = _events_sql(
+            ("ts", "sid", "cid", "ot", "sf", "st", "country", "asn", "bl", "br", "mtp", "tb", "bs", "su"),
+            from_table=from_table,
+            asn_expr=asn_expr,
+            prewhere_clause=prewhere_clause,
+            where=where,
+            use_mat=use_mat,
+        )
+        extra_selects: list[str] = []
+        if chunk_sub and chunk_whole:
+            sub_ts_pred = _span_pred_sql("ts", chunk_sub, dt64=True)
+            extra_selects.append(f"countIf({sub_ts_pred}) AS edge_events")
+            extra_selects.append(
+                f"arraySort(groupUniqArrayIf({MAX_GAP_MINUTES})"
+                f"(toUInt32(toUnixTimestamp(toStartOfMinute(ts))), NOT ({sub_ts_pred}))) AS non_empty_minutes"
+            )
+        elif chunk_sub:
+            extra_selects.append("count() AS edge_events")
+            extra_selects.append("CAST([], 'Array(UInt32)') AS non_empty_minutes")
+        else:
+            extra_selects.append("toUInt64(0) AS edge_events")
+            extra_selects.append(
+                f"arraySort(groupUniqArray({MAX_GAP_MINUTES})"
+                "(toUInt32(toUnixTimestamp(toStartOfMinute(ts))))) AS non_empty_minutes"
+            )
+        sql = (
+            "/* cmcd_rollup:gap_probe */ SELECT "
+            "count() AS events, "
+            "toUInt32("
+            "if(countIf(bl IS NOT NULL) > 0, 1, 0) + "
+            "if(countIf(br IS NOT NULL) > 0, 2, 0) + "
+            "if(countIf(bs IS NOT NULL) > 0, 4, 0) + "
+            "if(countIf(mtp IS NOT NULL) > 0, 8, 0) + "
+            "if(countIf(ot != '') > 0, 16, 0) + "
+            "if(countIf(sf != '') > 0, 32, 0) + "
+            "if(countIf(st != '') > 0, 64, 0) + "
+            "if(countIf(su IS NOT NULL) > 0, 128, 0) + "
+            "if(countIf(tb IS NOT NULL) > 0, 256, 0) + "
+            "if(countIf(cid != '') > 0, 512, 0) + "
+            "if(countIf(country != '') > 0, 1024, 0) + "
+            "if(countIf(asn IS NOT NULL AND asn > 0) > 0, 2048, 0) + "
+            "if(countIf(sid = '') > 0, 4096, 0)"
+            ") AS presence_bits, "
+            f"{', '.join(extra_selects)} FROM ({events_sql})"
+        )
+        rows = service.client.execute(sql, params)
+        if not rows:
+            continue
+        row = rows[0]
+        total_events += int(row.get("events") or 0)
+        total_pres |= int(row.get("presence_bits") or 0)
+        total_edge_events += int(row.get("edge_events") or 0)
+        for item in row.get("non_empty_minutes") or ():
+            if not isinstance(item, bool) and isinstance(item, int):
+                non_empty_set.add(item)
+    return {
+        "events": total_events,
+        "presence_bits": total_pres,
+        "edge_events": total_edge_events,
+        "non_empty_minutes": sorted(non_empty_set),
+    }
 
 
 def _raw_edge_session_sql(

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -17,13 +18,22 @@ from backend.core.clickhouse.constants import (
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     normalize_cache_bound,
+    pk_range_or_expr,
     visible_publication_fence_sql,
     visible_rollup_publication_fence_sql,
+)
+from backend.high_scale.cmcd_session_hourly_rollup import (
+    CMCD_SESSION_CORE_MINUTE_V1_TABLE,
+    CMCD_SESSION_HOURLY_ASN_V1_TABLE,
+    CMCD_SESSION_HOURLY_COUNTRY_V1_TABLE,
+    CMCD_SESSION_HOURLY_V1_DIRTY_TABLE,
+    CMCD_SESSION_HOURLY_V1_MARKER_TABLE,
 )
 from backend.models.analytics import CmcdRequest
 from backend.repositories.utils.response_cache import client_cache_token, register_service_cache_invalidator
 from backend.repositories.utils.response_shaping import CMCD_TS_DEFAULTS, enrich_asn_rows
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
+from backend.utils.date_utils import ceil_utc_hour, floor_utc_hour
 
 if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
@@ -32,6 +42,10 @@ CMCD_ROLLUP_SEMANTIC_VERSION = 2
 _CMCD_MIN_SUPPORTED_SEMANTIC_VERSION = 1
 MAX_GAP_SPANS = 16
 MAX_GAP_MINUTES = 720
+MAX_GAP_PROBE_MINUTES = 256
+GAP_PROBE_CHUNK_MINUTES = 64
+_MAX_PINNED_CMCD_HOURLY_HOURS = 2500
+_MAX_PINNED_CMCD_MINUTE_SPANS = 64
 
 PRES_BL = 1 << 0
 PRES_BR = 1 << 1
@@ -51,27 +65,159 @@ _DIMS_REQUIRED_MASK = PRES_OT | PRES_SF | PRES_ST
 _APPROX_NOTE = "Throughput percentiles use approximate quantiles."
 logger = logging.getLogger(__name__)
 _VISIBILITY_CACHE_TTL_S = 5.0
+_SESSION_HOURLY_PLAN_CACHE_TTL_S = 30.0
+_PLAN_MISS = object()
 _visibility_cache: BoundedTTLCache[tuple[Any, ...], bool] = BoundedTTLCache(
     maxsize=256,
     ttl_seconds=_VISIBILITY_CACHE_TTL_S,
     name="cmcd_rollup_visibility",
 )
+_session_hourly_plan_cache: BoundedTTLCache[tuple[Any, ...], Any] = BoundedTTLCache(
+    maxsize=256,
+    ttl_seconds=_SESSION_HOURLY_PLAN_CACHE_TTL_S,
+    name="cmcd_session_hourly_plan",
+)
 CacheRegistry.register("high_scale.cmcd_rollup._visibility_cache", _visibility_cache)
+CacheRegistry.register("high_scale.cmcd_rollup._session_hourly_plan_cache", _session_hourly_plan_cache)
 
 
-def _invalidate_visibility_cache(service_id: str) -> int:
+@dataclass(frozen=True)
+class _CmcdSessionHourlyPlan:
+    clean_pairs: tuple[tuple[int, int], ...]
+    minute_spans: tuple[tuple[int, int], ...]
+
+
+def _clear_service_cache(cache: BoundedTTLCache[tuple[Any, ...], Any], service_id: str) -> int:
     if not service_id:
-        count = len(_visibility_cache)
-        _visibility_cache.clear()
+        count = len(cache)
+        cache.clear()
         return count
     removed = 0
-    for key, _ in _visibility_cache.items():
-        if key and key[0] == service_id and _visibility_cache.delete(key):
+    for key, _ in cache.items():
+        if key and key[0] == service_id and cache.delete(key):
             removed += 1
     return removed
 
 
+def _invalidate_visibility_cache(service_id: str) -> int:
+    return _clear_service_cache(_visibility_cache, service_id) + _clear_service_cache(
+        _session_hourly_plan_cache, service_id
+    )
+
+
 register_service_cache_invalidator(_invalidate_visibility_cache, on_ingest=True)
+
+
+def _cmcd_hourly_bounds_sql(clean_pairs: tuple[tuple[int, int], ...]) -> str:
+    min_ts = clean_pairs[0][0]
+    max_ts = clean_pairs[-1][0] + 3600
+    return f"bucket_start >= toDateTime({min_ts}, 'UTC') AND bucket_start < toDateTime({max_ts}, 'UTC')"
+
+
+def _cmcd_hourly_pairs_cond_sql(bucket_expr: str, clean_pairs: tuple[tuple[int, int], ...]) -> str:
+    tuples_sql = ", ".join(f"({hour_ts}, {gen})" for hour_ts, gen in clean_pairs)
+    return (
+        f"({bucket_expr}, generation) IN ("
+        "SELECT toDateTime(tupleElement(_hp, 1), 'UTC'), toUInt64(tupleElement(_hp, 2)) "
+        f"FROM (SELECT arrayJoin([{tuples_sql}]) AS _hp))"
+    )
+
+
+def _resolve_cmcd_session_hourly_plan(
+    client: Any,
+    service_id: str,
+    rollup_start: datetime,
+    rollup_end: datetime,
+) -> _CmcdSessionHourlyPlan | None:
+    """Snapshot clean sealed CMCD session hourly generations and complement minute spans.
+
+    Fails closed to ``None`` (routing all session reads to ``cmcd_session_minute``) when the hourly
+    tables are absent, return unexpected rows, hit a non-timeout error, or exceed span caps.
+    """
+    h_start = ceil_utc_hour(rollup_start)
+    h_end = floor_utc_hour(rollup_end)
+    if h_start >= h_end:
+        return None
+    cache_key = (
+        service_id,
+        client_cache_token(client),
+        normalize_cache_bound(rollup_start),
+        normalize_cache_bound(rollup_end),
+    )
+    cached = _session_hourly_plan_cache.get(cache_key)
+    if cached is not None:
+        return cached if isinstance(cached, _CmcdSessionHourlyPlan) else None
+    sql = (
+        "/* cmcd_rollup:session_hourly_plan */ "
+        "SELECT toUInt64(toUnixTimestamp(m.bucket_start)) AS hour_ts, m.max_generation "
+        "FROM ("
+        "SELECT bucket_start, max(generation) AS max_generation, argMax(built_at, generation) AS built_at "
+        f"FROM {CMCD_SESSION_HOURLY_V1_MARKER_TABLE} "
+        "WHERE service_id={service_id:String} "
+        "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
+        "GROUP BY bucket_start"
+        ") AS m "
+        "LEFT JOIN ("
+        "SELECT bucket_start, max(dirty_at) AS dirty_at "
+        f"FROM {CMCD_SESSION_HOURLY_V1_DIRTY_TABLE} "
+        "WHERE service_id={service_id:String} "
+        "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
+        "GROUP BY bucket_start"
+        ") AS d ON m.bucket_start = d.bucket_start "
+        "WHERE ifNull(d.dirty_at, 0) < m.built_at "
+        "ORDER BY hour_ts"
+    )
+    try:
+        rows = client.execute(sql, {"service_id": service_id, "h_start": h_start, "h_end": h_end})
+    except Exception as exc:
+        if getattr(exc, "reason", None) == "timeout" or getattr(exc, "ch_code", None) == 159:
+            raise
+        _session_hourly_plan_cache[cache_key] = _PLAN_MISS
+        return None
+    h_start_sec = int(h_start.timestamp())
+    h_end_sec = int(h_end.timestamp())
+    clean_by_hour: dict[int, int] = {}
+    for row in rows or ():
+        if not isinstance(row, Mapping):
+            _session_hourly_plan_cache[cache_key] = _PLAN_MISS
+            return None
+        try:
+            raw_ts = row.get("hour_ts")
+            raw_gen = row.get("max_generation")
+            if raw_ts is None or raw_gen is None:
+                _session_hourly_plan_cache[cache_key] = _PLAN_MISS
+                return None
+            h_ts = int(raw_ts)
+            gen = int(raw_gen)
+        except (TypeError, ValueError):
+            _session_hourly_plan_cache[cache_key] = _PLAN_MISS
+            return None
+        if gen <= 0:
+            continue
+        if h_ts < h_start_sec or h_ts >= h_end_sec or h_ts % 3600 != 0:
+            _session_hourly_plan_cache[cache_key] = _PLAN_MISS
+            return None
+        clean_by_hour[h_ts] = max(clean_by_hour.get(h_ts, 0), gen)
+    if not clean_by_hour:
+        _session_hourly_plan_cache[cache_key] = _PLAN_MISS
+        return None
+    clean_pairs = tuple(sorted(clean_by_hour.items()))
+    start_sec = int(rollup_start.timestamp())
+    end_sec = int(rollup_end.timestamp())
+    minute_spans: list[tuple[int, int]] = []
+    cursor = start_sec
+    for hour_ts, _ in clean_pairs:
+        if cursor < hour_ts:
+            minute_spans.append((cursor, hour_ts))
+        cursor = hour_ts + 3600
+    if cursor < end_sec:
+        minute_spans.append((cursor, end_sec))
+    if len(clean_pairs) > _MAX_PINNED_CMCD_HOURLY_HOURS or len(minute_spans) > _MAX_PINNED_CMCD_MINUTE_SPANS:
+        _session_hourly_plan_cache[cache_key] = _PLAN_MISS
+        return None
+    plan = _CmcdSessionHourlyPlan(clean_pairs=clean_pairs, minute_spans=tuple(minute_spans))
+    _session_hourly_plan_cache[cache_key] = plan
+    return plan
 
 
 def _hist_mids_sql(col: str) -> str:
@@ -277,7 +423,11 @@ def _rollup_where(domain: str, *, sem_ver_filter: bool = True) -> str:
     return " AND ".join(clauses)
 
 
-def _coverage_sql(*, include_visibility: bool = True) -> str:
+def _coverage_sql(
+    *,
+    include_visibility: bool = True,
+    session_hourly_plan: _CmcdSessionHourlyPlan | None = None,
+) -> str:
     agg_table = request_aggregates_read_table()
     agg_where = (
         f"service_id={{service_id:String}} AND {visible_publication_fence_sql('request_aggregate')} "
@@ -348,7 +498,31 @@ def _coverage_sql(*, include_visibility: bool = True) -> str:
                     WHERE {time_where}
                 )
                 GROUP BY bucket_start"""
-        sess_branch = f"""
+        sess_core_branch = (
+            f"""
+                SELECT
+                    bucket_start,
+                    toUInt64(0), toUInt32(0), toFloat64(0),
+                    toUInt8(0), toUInt8(0), toUInt8(1), toUInt8(0),
+                    toUInt64(0),
+                    toUInt64(0), toUInt64(0), toUInt64(0)
+                FROM {CMCD_SESSION_CORE_MINUTE_V1_TABLE}
+                WHERE service_id={{service_id:String}}
+                    AND {_cmcd_hourly_bounds_sql(session_hourly_plan.clean_pairs)}
+                    AND {_cmcd_hourly_pairs_cond_sql("toStartOfHour(bucket_start)", session_hourly_plan.clean_pairs)}
+                GROUP BY bucket_start"""
+            if session_hourly_plan is not None
+            else ""
+        )
+        if session_hourly_plan is not None and not session_hourly_plan.minute_spans:
+            sess_branch = sess_core_branch
+        else:
+            sess_extra_where = (
+                f" AND {pk_range_or_expr(session_hourly_plan.minute_spans, column='bucket_start')}"
+                if session_hourly_plan is not None
+                else ""
+            )
+            sess_raw_branch = f"""
                 SELECT
                     bucket_start,
                     toUInt64(0), toUInt32(0), toFloat64(0),
@@ -359,9 +533,14 @@ def _coverage_sql(*, include_visibility: bool = True) -> str:
                     SELECT bucket_start, semantic_version,
                         toUInt8(publication_state='visible' AND {sess_fence}) AS is_vis
                     FROM {CMCD_SESSION_MINUTE_TABLE}
-                    WHERE {time_where}
+                    WHERE {time_where}{sess_extra_where}
                 )
                 GROUP BY bucket_start"""
+            sess_branch = (
+                f"{sess_core_branch}\n                UNION ALL{sess_raw_branch}"
+                if sess_core_branch
+                else sess_raw_branch
+            )
         agg_unf_cols = ", toUInt64(0), toUInt64(0), toUInt64(0)"
     else:
         sum_where = _rollup_where("cmcd_summary", sem_ver_filter=False)
@@ -391,15 +570,43 @@ def _coverage_sql(*, include_visibility: bool = True) -> str:
                 FROM {CMCD_DIMS_TABLE}
                 WHERE {dim_where}
                 GROUP BY bucket_start"""
-        sess_branch = f"""
+        sess_core_branch = (
+            f"""
+                SELECT
+                    bucket_start,
+                    toUInt64(0), toUInt32(0), toFloat64(0),
+                    toUInt8(0), toUInt8(0), toUInt8(1), toUInt8(0),
+                    toUInt64(0)
+                FROM {CMCD_SESSION_CORE_MINUTE_V1_TABLE}
+                WHERE service_id={{service_id:String}}
+                    AND {_cmcd_hourly_bounds_sql(session_hourly_plan.clean_pairs)}
+                    AND {_cmcd_hourly_pairs_cond_sql("toStartOfHour(bucket_start)", session_hourly_plan.clean_pairs)}
+                GROUP BY bucket_start"""
+            if session_hourly_plan is not None
+            else ""
+        )
+        if session_hourly_plan is not None and not session_hourly_plan.minute_spans:
+            sess_branch = sess_core_branch
+        else:
+            sess_extra_where = (
+                f" AND {pk_range_or_expr(session_hourly_plan.minute_spans, column='bucket_start')}"
+                if session_hourly_plan is not None
+                else ""
+            )
+            sess_raw_branch = f"""
                 SELECT
                     bucket_start,
                     toUInt64(0), toUInt32(0), toFloat64(0),
                     toUInt8(0), toUInt8(0), toUInt8(1), toUInt8(0),
                     countIf(semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}}))
                 FROM {CMCD_SESSION_MINUTE_TABLE}
-                WHERE {sess_where}
+                WHERE {sess_where}{sess_extra_where}
                 GROUP BY bucket_start"""
+            sess_branch = (
+                f"{sess_core_branch}\n                UNION ALL{sess_raw_branch}"
+                if sess_core_branch
+                else sess_raw_branch
+            )
         agg_unf_cols = ""
     return f"""
         /* cmcd_rollup:coverage */
@@ -469,8 +676,7 @@ def _scalar_float(val: Any) -> float | None:
 def _ineligible_window_reason(start: datetime, end: datetime, bucket_seconds: int) -> str | None:
     if start >= end:
         return "invalid_window"
-    # Partial edge minutes fall back to raw because raw hashes sid with cityHash64 while
-    # cmcd_session_minute uses blake2b_64_be, so cross-minute session dedup cannot stitch safely.
+    # Whole-minute alignment check for callers that cannot stitch sub-minute edges via SQL BLAKE2b.
     if start.second or start.microsecond or end.second or end.microsecond:
         return "unaligned_window"
     if bucket_seconds < 60 or bucket_seconds % 60 != 0:
@@ -482,9 +688,9 @@ def _eligible_window(start: datetime, end: datetime, bucket_seconds: int) -> boo
     return _ineligible_window_reason(start, end, bucket_seconds) is None
 
 
-def _parse_gap_spans(
+def _parse_gap_minutes(
     raw_buckets: Any, expected_count: int, start: datetime, end: datetime
-) -> tuple[tuple[datetime, datetime], ...] | None:
+) -> tuple[datetime, ...] | None:
     if expected_count == 0:
         return ()
     window_minutes = int((end - start).total_seconds() // 60)
@@ -503,16 +709,70 @@ def _parse_gap_spans(
     unique = sorted(set(parsed))
     if len(unique) != expected_count:
         return None
+    return tuple(unique)
+
+
+def _minutes_to_spans(minutes: Sequence[datetime]) -> tuple[tuple[datetime, datetime], ...]:
     one_min = timedelta(minutes=1)
     spans: list[tuple[datetime, datetime]] = []
-    for dt in unique:
+    for dt in sorted(set(minutes)):
         if spans and spans[-1][1] == dt:
             spans[-1] = (spans[-1][0], dt + one_min)
         else:
             spans.append((dt, dt + one_min))
-    if len(spans) > MAX_GAP_SPANS:
-        return None
     return tuple(spans)
+
+
+def _spans_to_minutes(spans: Sequence[tuple[datetime, datetime]]) -> tuple[datetime, ...]:
+    one_min = timedelta(minutes=1)
+    minutes: list[datetime] = []
+    for lo, hi in spans:
+        cur = lo
+        while cur < hi:
+            minutes.append(cur)
+            cur += one_min
+    return tuple(sorted(set(minutes)))
+
+
+def _split_probe_spans(
+    spans: Sequence[tuple[datetime, datetime]],
+) -> tuple[tuple[datetime, ...], tuple[tuple[datetime, datetime], ...]]:
+    one_min = timedelta(minutes=1)
+    whole_minutes: list[datetime] = []
+    sub_spans: list[tuple[datetime, datetime]] = []
+    for lo, hi in spans:
+        if lo >= hi:
+            continue
+        if lo.second == 0 and lo.microsecond == 0 and hi.second == 0 and hi.microsecond == 0:
+            cur = lo
+            while cur < hi:
+                whole_minutes.append(cur)
+                cur += one_min
+        else:
+            sub_spans.append((lo, hi))
+    return tuple(sorted(set(whole_minutes))), tuple(sub_spans)
+
+
+def _minute_in_pred_sql(col: str, minutes: Sequence[datetime]) -> str:
+    lits = ", ".join(f"toDateTime('{m:%Y-%m-%d %H:%M:%S}', 'UTC')" for m in minutes)
+    return f"toStartOfMinute({col}) IN ({lits})"
+
+
+def _parse_gap_spans(
+    raw_buckets: Any,
+    expected_count: int,
+    start: datetime,
+    end: datetime,
+    *,
+    max_spans: int | None = MAX_GAP_SPANS,
+) -> tuple[tuple[datetime, datetime], ...] | None:
+    unique = _parse_gap_minutes(raw_buckets, expected_count, start, end)
+    if unique is None:
+        return None
+    spans = _minutes_to_spans(unique)
+    if max_spans is not None and len(spans) > max_spans:
+        return None
+    return spans
 
 
 def _merge_spans(
@@ -798,10 +1058,16 @@ def try_cmcd_rollup_aggregates(
             failed=["visibility_cache"],
         )
         return None
+    session_hourly_plan = _resolve_cmcd_session_hourly_plan(
+        service.client, service.service_id, rollup_start, rollup_end
+    )
     include_visibility = cached_vis is None
     cov_rows = trace.run(
         "rollup_coverage",
-        lambda: execute(_coverage_sql(include_visibility=include_visibility), params),
+        lambda: execute(
+            _coverage_sql(include_visibility=include_visibility, session_hourly_plan=session_hourly_plan),
+            params,
+        ),
         source="projection",
         activity="overhead",
     )
@@ -907,7 +1173,11 @@ def try_cmcd_rollup_aggregates(
             )
             return None
         parsed_unc = _parse_gap_spans(
-            cov.get("uncovered_buckets"), cov_counts["uncovered_minutes"], rollup_start, rollup_end
+            cov.get("uncovered_buckets"),
+            cov_counts["uncovered_minutes"],
+            rollup_start,
+            rollup_end,
+            max_spans=None,
         )
         parsed_dim = _parse_gap_spans(
             cov.get("missing_dim_buckets"), cov_counts["missing_dim_minutes"], rollup_start, rollup_end
@@ -941,10 +1211,13 @@ def try_cmcd_rollup_aggregates(
         missing_sess_spans = parsed_sess
         all_gap_spans = _merge_spans(_merge_spans(interior_uncovered_spans, missing_dim_spans), missing_sess_spans)
         total_gap_minutes = _span_minutes(all_gap_spans)
+        known_gap_spans = _merge_spans(missing_dim_spans, missing_sess_spans)
+        unc_minutes = _span_minutes(interior_uncovered_spans)
         if (
             total_gap_minutes > MAX_GAP_MINUTES
             or total_gap_minutes * 2 > window_minutes
-            or len(all_gap_spans) > MAX_GAP_SPANS
+            or len(known_gap_spans) > MAX_GAP_SPANS
+            or (len(interior_uncovered_spans) > MAX_GAP_SPANS and unc_minutes > MAX_GAP_PROBE_MINUTES)
         ):
             _log_cmcd_rollup(
                 service.service_id,
@@ -984,6 +1257,48 @@ def try_cmcd_rollup_aggregates(
             uncovered_has_events = True
             events += gap_events
             pres |= int(gap_probe.get("presence_bits") or 0)
+            if "non_empty_minutes" in gap_probe and interior_uncovered_spans:
+                probed_interior = set(_spans_to_minutes(interior_uncovered_spans))
+                raw_non_empty = gap_probe.get("non_empty_minutes")
+                non_empty_interior: list[datetime] = []
+                if isinstance(raw_non_empty, (list, tuple, set)):
+                    for item in raw_non_empty:
+                        if isinstance(item, bool) or not isinstance(item, int):
+                            continue
+                        dt = datetime.fromtimestamp(item, UTC)
+                        if dt in probed_interior:
+                            non_empty_interior.append(dt)
+                interior_uncovered_spans = _minutes_to_spans(non_empty_interior)
+                if "edge_events" in gap_probe:
+                    active_edge_spans = edge_spans if int(gap_probe.get("edge_events") or 0) > 0 else ()
+                else:
+                    active_edge_spans = edge_spans
+                uncovered_spans = _merge_spans(interior_uncovered_spans, active_edge_spans)
+            non_empty_known_spans = _merge_spans(
+                _merge_spans(interior_uncovered_spans, missing_dim_spans), missing_sess_spans
+            )
+            all_gap_spans = _merge_spans(non_empty_known_spans, uncovered_spans)
+            if len(non_empty_known_spans) > MAX_GAP_SPANS:
+                _log_cmcd_rollup(
+                    service.service_id,
+                    "gap_limit_exceeded",
+                    orig_start,
+                    orig_end,
+                    bucket_seconds=bucket_seconds,
+                    failed=failed_gap,
+                    events=events,
+                    presence_bits=pres,
+                    s_unfenced=s_unfenced,
+                    d_unfenced=d_unfenced,
+                    m_unfenced=m_unfenced,
+                    orphan_minutes=cov_counts["orphan_minutes"],
+                    uncovered_minutes=cov_counts["uncovered_minutes"],
+                    bad_ver=cov_counts["bad_ver"],
+                    missing_dim_minutes=cov_counts["missing_dim_minutes"],
+                    missing_session_minutes=cov_counts["missing_session_minutes"],
+                    gap_spans=all_gap_spans,
+                )
+                return None
         else:
             interior_uncovered_spans = ()
             uncovered_spans = ()
@@ -1216,6 +1531,53 @@ def try_cmcd_rollup_aggregates(
         "bucket_start", _merge_spans(interior_uncovered_spans, missing_dim_spans)
     )
     sess_where = _rollup_where("cmcd_session_minute")
+    sess_unsealed_where = (
+        f"{sess_where} AND {pk_range_or_expr(session_hourly_plan.minute_spans, column='bucket_start')}"
+        if session_hourly_plan is not None and session_hourly_plan.minute_spans
+        else sess_where
+    )
+
+    def _core_session_src(
+        sealed_cols: str,
+        minute_cols: str,
+        extra_where: str = "",
+    ) -> str:
+        cond = f" AND ({extra_where})" if extra_where else ""
+        if session_hourly_plan is None:
+            return f"SELECT {minute_cols} FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where}{cond}"
+        sealed_sql = (
+            f"SELECT {sealed_cols} FROM {CMCD_SESSION_CORE_MINUTE_V1_TABLE} "
+            f"PREWHERE service_id={{service_id:String}} AND {_cmcd_hourly_bounds_sql(session_hourly_plan.clean_pairs)} "
+            f"WHERE {_cmcd_hourly_pairs_cond_sql('toStartOfHour(bucket_start)', session_hourly_plan.clean_pairs)}{cond}"
+        )
+        if not session_hourly_plan.minute_spans:
+            return sealed_sql
+        unsealed_sql = f"SELECT {minute_cols} FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_unsealed_where}{cond}"
+        return f"{sealed_sql} UNION ALL {unsealed_sql}"
+
+    def _split_hourly_session_src(
+        table: str,
+        sealed_cols: str,
+        minute_cols: str,
+        minute_extra_where: str,
+    ) -> str:
+        if session_hourly_plan is None:
+            return (
+                f"SELECT {minute_cols} FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({minute_extra_where})"
+            )
+        sealed_sql = (
+            f"SELECT {sealed_cols} FROM {table} "
+            f"PREWHERE service_id={{service_id:String}} AND {_cmcd_hourly_bounds_sql(session_hourly_plan.clean_pairs)} "
+            f"WHERE {_cmcd_hourly_pairs_cond_sql('bucket_start', session_hourly_plan.clean_pairs)}"
+        )
+        if not session_hourly_plan.minute_spans:
+            return sealed_sql
+        unsealed_sql = (
+            f"SELECT {minute_cols} FROM {CMCD_SESSION_MINUTE_TABLE} "
+            f"WHERE {sess_unsealed_where} AND ({minute_extra_where})"
+        )
+        return f"{sealed_sql} UNION ALL {unsealed_sql}"
+
     need_ts_quantiles = bool((req_ts["buffer_health_ts"] and has["bl"]) or (req_ts["throughput_ts"] and has["mtp"]))
     gap_bucket_ranges = (
         _span_bucket_ranges(uncovered_spans, bucket_seconds, orig_start, orig_end)
@@ -1538,11 +1900,12 @@ def try_cmcd_rollup_aggregates(
         ladder_agg_sql = ", groupBitOr(ladder_mask) AS sess_ladder" if ladder_tiers else ""
         ladder_col_sql = ", ladder_mask" if ladder_tiers else ""
         if need_sess_ts and need_sess_life:
-            int_src = (
-                "SELECT toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts, "
+            int_src = _core_session_src(
+                "toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts, "
+                f"sid_h, first_ts_ms, last_ts_ms, bs_true_cnt{ladder_col_sql}",
+                "toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts, "
                 f"sid_h, toInt64(first_ts_ms) AS first_ts_ms, toInt64(last_ts_ms) AS last_ts_ms, "
-                f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}{ladder_col_sql} "
-                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where}"
+                f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}{ladder_col_sql}",
             )
             if edge_sess_stitch and raw_gap_sessions_sql_fn is not None:
                 edge_cols = ["ts", "sid", "bs", *(["ot", "br"] if ladder_tiers else [])]
@@ -1574,10 +1937,10 @@ def try_cmcd_rollup_aggregates(
                 else "[('ts', toString(bucket_ts))]"
             )
         elif need_sess_life:
-            int_src = (
-                "SELECT sid_h, toInt64(first_ts_ms) AS first_ts_ms, toInt64(last_ts_ms) AS last_ts_ms, "
-                f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}{ladder_col_sql} "
-                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where}"
+            int_src = _core_session_src(
+                f"sid_h, first_ts_ms, last_ts_ms, bs_true_cnt{ladder_col_sql}",
+                "sid_h, toInt64(first_ts_ms) AS first_ts_ms, toInt64(last_ts_ms) AS last_ts_ms, "
+                f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}{ladder_col_sql}",
             )
             if edge_sess_stitch and raw_gap_sessions_sql_fn is not None:
                 edge_cols = ["ts", "sid", "bs", *(["ot", "br"] if ladder_tiers else [])]
@@ -1602,10 +1965,11 @@ def try_cmcd_rollup_aggregates(
             )
             tags_sql = life_tags_sql
         else:
-            int_src = (
-                "SELECT toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts, "
-                f"sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')} "
-                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where}"
+            int_src = _core_session_src(
+                "toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts, "
+                "sid_h, bs_true_cnt",
+                "toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts, "
+                f"sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}",
             )
             if edge_sess_stitch and raw_gap_sessions_sql_fn is not None:
                 edge_ev = raw_gap_sessions_sql_fn(edge_spans, ["ts", "sid", "bs"])
@@ -1703,14 +2067,20 @@ def try_cmcd_rollup_aggregates(
 
     def _bd_br_bl_src(dims: tuple[str, ...], where_cond: str) -> str:
         dim_sql = ", ".join(dims)
-        int_sql = (
-            f"SELECT {dim_sql}, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}, "
+        sealed_cols = f"{dim_sql}, sid_h, bs_true_cnt, {br_sum_col}, {br_cnt_col}, {bl_sum_col}, {bl_cnt_col}"
+        minute_cols = (
+            f"{dim_sql}, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}, "
             f"{_cmcd_gated_col(br_sum_col, alias=br_sum_col, is_float=True)}, "
             f"{_cmcd_gated_col(br_cnt_col, alias=br_cnt_col)}, "
             f"{_cmcd_gated_col(bl_sum_col, alias=bl_sum_col, is_float=True)}, "
-            f"{_cmcd_gated_col(bl_cnt_col, alias=bl_cnt_col)} "
-            f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({where_cond})"
+            f"{_cmcd_gated_col(bl_cnt_col, alias=bl_cnt_col)}"
         )
+        if session_hourly_plan is not None and dims == ("asn",):
+            int_sql = _split_hourly_session_src(CMCD_SESSION_HOURLY_ASN_V1_TABLE, sealed_cols, minute_cols, where_cond)
+        elif session_hourly_plan is not None and dims == ("cid",):
+            int_sql = _core_session_src(sealed_cols, minute_cols, where_cond)
+        else:
+            int_sql = f"SELECT {minute_cols} FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({where_cond})"
         if not use_edge_bd or raw_gap_sessions_sql_fn is None:
             return int_sql
         edge_cols = ["sid", *dims, "bs", "br", "bl", *(["ot"] if has_video_filter else [])]
@@ -1729,7 +2099,9 @@ def try_cmcd_rollup_aggregates(
         return f"{int_sql} UNION ALL {edge_sql}"
 
     nc_dims: list[tuple[str, str, str, str]] = []
-    if need_content_sess and need_asn_sess:
+    # Keep top_content (cid) and rebuffer_by_asn (asn) fused only when reading cmcd_session_minute directly;
+    # when sealed split tables are active, each reads its own much smaller table in parallel.
+    if session_hourly_plan is None and need_content_sess and need_asn_sess:
         nc_dims.append(("content", "cid", "cid", "cid != ''"))
         nc_dims.append(("asn", "asn", "toString(asn)", "asn > 0"))
     if len(nc_dims) >= 2:
@@ -1763,43 +2135,45 @@ def try_cmcd_rollup_aggregates(
             ") GROUP BY kind, k)) WHERE rn <= {top_n:UInt32}"
         )
         bd_branches.append(("content_and_asn", content_asn_sql))
-    elif need_content_sess:
-        cid_src = _bd_br_bl_src(("cid",), "cid != ''")
-        content_body = (
-            "SELECT 'content' AS kind, cid AS k, toUInt64(count()) AS session_count, "
-            "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
-            f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias}, "
-            f"{null_f64} AS {mtp_alias} "
-            "FROM (SELECT cid, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
-            f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
-            f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
-            f"FROM ({cid_src}) "
-            "GROUP BY cid, sid_h) GROUP BY cid ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
-        )
-        bd_branches.append(("top_content", content_body))
-    elif need_asn_sess:
-        asn_body = (
-            "SELECT 'asn' AS kind, toString(asn) AS k, toUInt64(count()) AS session_count, "
-            "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
-            f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias}, "
-            f"{null_f64} AS {mtp_alias} "
-            "FROM (SELECT asn, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
-            f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
-            f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
-            f"FROM ({_bd_br_bl_src(('asn',), 'asn > 0')}) "
-            "GROUP BY asn, sid_h) GROUP BY asn ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
-        )
-        bd_branches.append(("rebuffer_by_asn", asn_body))
+    else:
+        if need_content_sess:
+            cid_src = _bd_br_bl_src(("cid",), "cid != ''")
+            content_body = (
+                "SELECT 'content' AS kind, cid AS k, toUInt64(count()) AS session_count, "
+                "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
+                f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
+                f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias}, "
+                f"{null_f64} AS {mtp_alias} "
+                "FROM (SELECT cid, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
+                f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
+                f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
+                f"FROM ({cid_src}) "
+                "GROUP BY cid, sid_h) GROUP BY cid ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
+            )
+            bd_branches.append(("top_content", content_body))
+        if need_asn_sess:
+            asn_body = (
+                "SELECT 'asn' AS kind, toString(asn) AS k, toUInt64(count()) AS session_count, "
+                "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
+                f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
+                f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias}, "
+                f"{null_f64} AS {mtp_alias} "
+                "FROM (SELECT asn, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
+                f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
+                f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
+                f"FROM ({_bd_br_bl_src(('asn',), 'asn > 0')}) "
+                "GROUP BY asn, sid_h) GROUP BY asn ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
+            )
+            bd_branches.append(("rebuffer_by_asn", asn_body))
 
     if need_country_sess:
+        int_country = _split_hourly_session_src(
+            CMCD_SESSION_HOURLY_COUNTRY_V1_TABLE,
+            f"country, sid_h, bs_true_cnt, {mtp_col} AS _mh",
+            f"country, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}, {_cmcd_gated_hist(mtp_col, alias='_mh')}",
+            "country != ''",
+        )
         if use_edge_bd and raw_gap_sessions_sql_fn is not None:
-            int_country = (
-                f"SELECT country, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}, "
-                f"{_cmcd_gated_hist(mtp_col, alias='_mh')} "
-                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND country != ''"
-            )
             edge_cols = ["sid", "country", "bs", "mtp", "mtp_slot", *(["ot"] if has_video_filter else [])]
             edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
             edge_country = (
@@ -1811,6 +2185,11 @@ def try_cmcd_rollup_aggregates(
             country_inner = (
                 "SELECT country, sid_h, max(bs_true_cnt) > 0 AS had_reb, sumMap(_mh) AS _mh "
                 f"FROM ({int_country} UNION ALL {edge_country}) GROUP BY country, sid_h"
+            )
+        elif session_hourly_plan is not None:
+            country_inner = (
+                "SELECT country, sid_h, max(bs_true_cnt) > 0 AS had_reb, sumMap(_mh) AS _mh "
+                f"FROM ({int_country}) GROUP BY country, sid_h"
             )
         else:
             country_inner = (
@@ -1835,7 +2214,7 @@ def try_cmcd_rollup_aggregates(
 
     def _bd_sdim_src(dims: tuple[str, ...], where_cond: str) -> str:
         dim_sql = ", ".join(dims)
-        int_sql = f"SELECT {dim_sql}, sid_h FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({where_cond})"
+        int_sql = _core_session_src(f"{dim_sql}, sid_h", f"{dim_sql}, sid_h", where_cond)
         if not use_edge_bd or raw_gap_sessions_sql_fn is None:
             return int_sql
         edge_ev = raw_gap_sessions_sql_fn(edge_spans, ["sid", *dims])
@@ -1880,43 +2259,76 @@ def try_cmcd_rollup_aggregates(
         )
 
     if bd_branches:
-        if len(bd_branches) == 1:
-            bd_tag, bd_sql_body = bd_branches[0]
-            bd_sql = f"/* cmcd_rollup:{bd_tag} */ {bd_sql_body}"
+        if session_hourly_plan is not None and len(bd_branches) > 1:
+            for bd_tag, bd_sql_body in bd_branches:
+                bd_sql = f"/* cmcd_rollup:{bd_tag} */ {bd_sql_body}"
+
+                def _run_one_breakdown(sql_text: str = bd_sql) -> dict[str, Any]:
+                    rows = execute(sql_text, params)
+                    c_rows: list[dict[str, Any]] = []
+                    a_rows: list[dict[str, Any]] = []
+                    co_rows: list[dict[str, Any]] = []
+                    sd_rows: list[dict[str, Any]] = []
+                    for row in rows:
+                        rk = row.get("kind")
+                        if rk == "content":
+                            c_rows.append(row)
+                        elif rk == "asn":
+                            a_rows.append(row)
+                        elif rk == "country":
+                            co_rows.append(row)
+                        elif rk in ("sf", "st"):
+                            sd_rows.append(row)
+                    out: dict[str, Any] = {}
+                    if c_rows:
+                        out["_content_rows"] = c_rows
+                    if a_rows:
+                        out["_asn_rows"] = a_rows
+                    if co_rows:
+                        out["_country_rows"] = co_rows
+                    if sd_rows:
+                        out["_sdim_rows"] = sd_rows
+                    return out
+
+                tasks.append((bd_tag, _run_one_breakdown))
         else:
-            bd_tag = "session_breakdowns"
-            wrapped = [
-                f"SELECT kind, k, session_count, rebuffer_rate, {br_alias}, {bl_alias}, {mtp_alias} FROM ({body})"
-                if " LIMIT " in body
-                else body
-                for _, body in bd_branches
-            ]
-            bd_sql = f"/* cmcd_rollup:{bd_tag} */ " + " UNION ALL ".join(wrapped)
+            if len(bd_branches) == 1:
+                bd_tag, bd_sql_body = bd_branches[0]
+                bd_sql = f"/* cmcd_rollup:{bd_tag} */ {bd_sql_body}"
+            else:
+                bd_tag = "session_breakdowns"
+                wrapped = [
+                    f"SELECT kind, k, session_count, rebuffer_rate, {br_alias}, {bl_alias}, {mtp_alias} FROM ({body})"
+                    if " LIMIT " in body
+                    else body
+                    for _, body in bd_branches
+                ]
+                bd_sql = f"/* cmcd_rollup:{bd_tag} */ " + " UNION ALL ".join(wrapped)
 
-        def _run_session_breakdowns() -> dict[str, Any]:
-            rows = execute(bd_sql, params)
-            c_rows: list[dict[str, Any]] = []
-            a_rows: list[dict[str, Any]] = []
-            co_rows: list[dict[str, Any]] = []
-            sd_rows: list[dict[str, Any]] = []
-            for row in rows:
-                rk = row.get("kind")
-                if rk == "content":
-                    c_rows.append(row)
-                elif rk == "asn":
-                    a_rows.append(row)
-                elif rk == "country":
-                    co_rows.append(row)
-                elif rk in ("sf", "st"):
-                    sd_rows.append(row)
-            return {
-                "_content_rows": c_rows,
-                "_asn_rows": a_rows,
-                "_country_rows": co_rows,
-                "_sdim_rows": sd_rows,
-            }
+            def _run_session_breakdowns() -> dict[str, Any]:
+                rows = execute(bd_sql, params)
+                c_rows: list[dict[str, Any]] = []
+                a_rows: list[dict[str, Any]] = []
+                co_rows: list[dict[str, Any]] = []
+                sd_rows: list[dict[str, Any]] = []
+                for row in rows:
+                    rk = row.get("kind")
+                    if rk == "content":
+                        c_rows.append(row)
+                    elif rk == "asn":
+                        a_rows.append(row)
+                    elif rk == "country":
+                        co_rows.append(row)
+                    elif rk in ("sf", "st"):
+                        sd_rows.append(row)
+                return {
+                    "_content_rows": c_rows,
+                    "_asn_rows": a_rows,
+                    "_country_rows": co_rows,
+                    "_sdim_rows": sd_rows,
+                }
 
-        tasks.append((bd_tag, _run_session_breakdowns))
+            tasks.append((bd_tag, _run_session_breakdowns))
 
     raw_results: dict[str, Any] = {}
     parallel_out = trace.run_parallel(

@@ -2342,11 +2342,55 @@ def test_cmcd_rollup_gap_limits_fall_back_with_log_reason(caplog: pytest.LogCapt
     assert "reason=gap_limit_exceeded" in caplog.text
     assert "failed=['uncovered_minutes']" in caplog.text
 
-    # 2. Fragmented gap (> MAX_GAP_SPANS = 16 disjoint spans) -> gap_limit_exceeded.
+    # 2a. Fragmented *empty* uncovered gap (> MAX_GAP_SPANS) stays on rollup path.
     fragmented = [int((base + timedelta(minutes=i * 2)).timestamp()) for i in range(17)]
     caplog.clear()
     hs_cmcd_rollup._visibility_cache.clear()
-    assert _call({**base_cov, "uncovered_minutes": 17, "uncovered_buckets": fragmented}) is None
+    assert _call({**base_cov, "uncovered_minutes": 17, "uncovered_buckets": fragmented}) is not None
+    assert "reason=gap_empty_served_from_rollup" in caplog.text
+
+    # 2b. Fragmented *non-empty* uncovered gap (> MAX_GAP_SPANS) -> gap_limit_exceeded.
+    caplog.clear()
+    hs_cmcd_rollup._visibility_cache.clear()
+    svc_non_empty = make_ch_test_service(
+        _StubClient([{**base_cov, "uncovered_minutes": 17, "uncovered_buckets": fragmented}]),
+        _SERVICE_ID,
+        b"s" * 32,
+    )
+    assert (
+        hs_cmcd_rollup.try_cmcd_rollup_aggregates(
+            svc_non_empty,
+            CmcdRequest(bucket_seconds=60, top_n=10),
+            base,
+            end,
+            {"overview"},
+            cmcd_available=True,
+            trace=HighScaleSections(_SERVICE_ID, "cmcd"),
+            format_bucket_ts=hs_cmcd._format_bucket_ts,
+            pad_fn=hs_cmcd._pad,
+            round_fn=hs_cmcd._round,
+            sessions_ts_fn=hs_cmcd._sessions_ts,
+            asn_names_fn=hs_cmcd._asn_names,
+            duration_buckets=hs_cmcd._DURATION_BUCKETS,
+            bitrate_ladder_tiers=hs_cmcd._BITRATE_LADDER_TIERS,
+            raw_gap_probe_fn=lambda _s: {
+                "events": 17,
+                "presence_bits": hs_cmcd_rollup.PRES_OT | hs_cmcd_rollup.PRES_BR,
+                "non_empty_minutes": fragmented,
+            },
+            raw_gap_summary_fn=lambda *_a: {},
+            raw_gap_quantiles_fn=lambda *_a: [],
+            raw_gap_dims_fn=lambda *_a: [],
+            raw_non_additive_fn=lambda _s: {},
+        )
+        is None
+    )
+    assert "reason=gap_limit_exceeded" in caplog.text
+
+    # 2c. Fragmented missing_dim_minutes (> MAX_GAP_SPANS) -> gap_limit_exceeded.
+    caplog.clear()
+    hs_cmcd_rollup._visibility_cache.clear()
+    assert _call({**base_cov, "missing_dim_minutes": 17, "missing_dim_buckets": fragmented}) is None
     assert "reason=gap_limit_exceeded" in caplog.text
 
     # 3. Combined disjoint uncovered + missing_dim exceeding 50% -> gap_limit_exceeded.
