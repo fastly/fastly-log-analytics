@@ -353,6 +353,7 @@ _to_utc_epoch_s = to_utc_epoch_s
 
 
 INSIGHTS_BASELINE_MAX_ROWS = 8_000_000
+UNCOVERED_WINDOW_EXACT_MAX_ROWS = 1_500_000
 _INSIGHTS_MIN_SLICE_ROWS = 50_000
 _INSIGHTS_MIN_SLICE_S = 60
 BaselineSamplePlan = tuple[Sequence[tuple[int, int]], float]
@@ -1608,6 +1609,7 @@ def _base_sql(
     table: str | None = None,
     has_url_is_probe: bool = False,
     baseline_sample_plan: BaselineSamplePlan | None = None,
+    est_window_rows: float | None = None,
 ) -> str:
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
@@ -1701,6 +1703,7 @@ def _base_sql(
         )
     elif window_start is not None and insight_id == "orphaned_deep_crawl":
         ref_col = _column_expr("referer", target)
+        ip_col = _column_expr("ip", target)
         od_ref_cond = (
             f"(({ref_col} = '' AND (bitAnd(capture_v1, 32768) != 0 "
             f"OR (capture_v1 = 0 AND mapContains(custom_fields, 'referer')))) OR {ref_col} = '-')"
@@ -1708,18 +1711,32 @@ def _base_sql(
             else f"(({ref_col} = '' AND bitAnd(capture_v1, 32768) != 0) OR {ref_col} = '-')"
         )
         ip_guard = "AND isNotNull(client_ip) " if is_v2 else ""
+        od_hash = f" AND cityHash64({ip_col}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
+        od_sub_clause = ""
+        if (
+            row_sample_stride > 1
+            and est_window_rows is not None
+            and est_window_rows > INSIGHTS_BASELINE_MAX_ROWS
+            and window_end is not None
+        ):
+            w_ts = _to_utc_epoch_s(window_start)
+            e_ts = _to_utc_epoch_s(window_end)
+            span_s = e_ts - w_ts
+            sub_s = max(1200, int(span_s * INSIGHTS_BASELINE_MAX_ROWS / est_window_rows))
+            if 0 < sub_s < span_s:
+                od_sub_clause = f" AND event_timestamp >= toDateTime({e_ts - sub_s}, 'UTC')"
         win_od_sql = (
             f"SELECT client_ip FROM {target} PREWHERE {scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
-            "AND event_timestamp < {window_end:DateTime64(3)} "
-            f"{ip_guard}AND ({prewhere_sql}) "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{od_sub_clause} "
+            f"{ip_guard}AND ({prewhere_sql}){od_hash} "
             "WHERE startsWith(url, '/') AND countSubstrings(url, '/') >= 3 AND position(url, '.') = 0 "
             f"AND {od_ref_cond} GROUP BY client_ip HAVING count() >= 50 AND uniqExact(url) >= 10"
         )
         cand_prewhere = (
-            f" AND isNotNull(client_ip) AND client_ip IN ({win_od_sql})"
+            f" AND isNotNull(client_ip){od_hash} AND client_ip IN ({win_od_sql})"
             if is_v2
-            else f" AND client_ip IN ({win_od_sql})"
+            else f"{od_hash} AND client_ip IN ({win_od_sql})"
         )
 
     if insight_id == "new_probe_urls":
@@ -1778,7 +1795,7 @@ def _base_sql(
             )
             pre_order = (
                 f" AND ({prewhere_sql}){cand_prewhere}"
-                if insight_id == "request_size_anomaly"
+                if insight_id in ("request_size_anomaly", "orphaned_deep_crawl")
                 else f"{cand_prewhere} AND ({prewhere_sql})"
             )
             from_clause = (
@@ -1794,10 +1811,24 @@ def _base_sql(
                 else ""
             )
             probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
+            ls_sub_clause = ""
+            if (
+                row_sample_stride > 1
+                and est_window_rows is not None
+                and est_window_rows > INSIGHTS_BASELINE_MAX_ROWS
+                and window_start is not None
+                and window_end is not None
+            ):
+                w_ts = _to_utc_epoch_s(window_start)
+                e_ts = _to_utc_epoch_s(window_end)
+                span_s = e_ts - w_ts
+                sub_s = max(1200, int(span_s * INSIGHTS_BASELINE_MAX_ROWS / est_window_rows))
+                if 0 < sub_s < span_s:
+                    ls_sub_clause = f" AND event_timestamp >= toDateTime({e_ts - sub_s}, 'UTC')"
             # Filter scope, window bounds, non-empty IP, and client_ip hash in PREWHERE before ZSTD url scanning.
             from_clause = (
                 f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
-                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{ls_sub_clause}"
                 f"{probe_col_pre} AND {ip_non_empty}{entity_sample}"
                 f" WHERE ({prewhere_sql})"
             )
