@@ -49,6 +49,7 @@ from .sql_queries import (
     baseline_sample_stride,
     build_pk_time_sample_clause,
     format_sample_weight_scale,
+    split_visible_fact_clauses,
     to_utc_epoch_s,
     window_sample_stride,
 )
@@ -281,6 +282,8 @@ def _base_cte(
     baseline_sample_plan: BaselineSamplePlan | None = None,
     uncovered_window_rows: float | None = None,
     branch_wrapper: Callable[[str, Literal["raw", "b_rollup", "w_rollup"]], str] | None = None,
+    prewhere_first: bool = False,
+    split_batch_fence: bool = False,
 ) -> tuple[str, QuerySource]:
     target = request_facts_read_table() if table is None else table
     fact_scope = " AND ".join(visible_fact_clauses("request", table=target))
@@ -398,13 +401,36 @@ def _base_cte(
     lower = "{window_start:DateTime64(3)}" if window_only else "{baseline_start:DateTime64(3)}"
     weight_col = f", {raw_weight}" if (weighted or rollup_shape) else ""
     prewhere_extra = f" AND ({prewhere_clause})" if prewhere_clause else ""
-    raw = (
-        f"SELECT {raw_proj}, "
-        "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
-        f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w{weight_col} "
-        f"FROM {target} PREWHERE {fact_scope} AND event_timestamp >= {lower} "
-        f"AND event_timestamp < {{window_end:DateTime64(3)}}{baseline_sample}{prewhere_extra}{raw_where}"
-    )
+    if prewhere_first and prewhere_clause:
+        first_where_parts = [
+            f"{fact_scope} AND event_timestamp >= {lower} AND event_timestamp < {{window_end:DateTime64(3)}}{baseline_sample}",
+            *extra_where_parts,
+        ]
+        raw = (
+            f"SELECT {raw_proj}, "
+            "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
+            f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w{weight_col} "
+            f"FROM {target} PREWHERE {prewhere_clause} WHERE {' AND '.join(first_where_parts)}"
+        )
+    elif split_batch_fence:
+        pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+        split_where_parts = ([batch_fence] if batch_fence else []) + extra_where_parts
+        split_where = f" WHERE {' AND '.join(split_where_parts)}" if split_where_parts else ""
+        raw = (
+            f"SELECT {raw_proj}, "
+            "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
+            f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w{weight_col} "
+            f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {lower} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{baseline_sample}{prewhere_extra}{split_where}"
+        )
+    else:
+        raw = (
+            f"SELECT {raw_proj}, "
+            "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
+            f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w{weight_col} "
+            f"FROM {target} PREWHERE {fact_scope} AND event_timestamp >= {lower} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{baseline_sample}{prewhere_extra}{raw_where}"
+        )
     raw_branch = branch_wrapper(raw, "raw") if branch_wrapper is not None else raw
     return f"/* insight:batch_{name} */ WITH {cte_name} AS ({raw_branch})", "fact"
 
@@ -1372,6 +1398,7 @@ def _build_latency_dim(
         window_end=window_end,
         table=table,
         baseline_sample_plan=baseline_sample_plan,
+        split_batch_fence=True,
     )
     use_array_join = len(dims) > 1
     has_city = "city" in dims
@@ -2068,6 +2095,71 @@ def _build_ip_outlier(
     b_stride, _, b_scale = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
     w_stride = _window_sample_stride(window_hours)
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    if ip_cands is None:
+        fact_scope = " AND ".join(visible_fact_clauses("request", table=table))
+        win_ip_pre = ip_hash_pre or ip_not_empty
+        win_sample = build_pk_time_sample_clause(
+            w_stride=w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        _, _, b_sample_clause = _baseline_pk_sample_clause(
+            baseline_hours, baseline_start, window_start, baseline_sample_plan=baseline_sample_plan
+        )
+        rs_expr = _column_expr("req_header_bytes", table)
+        ca_expr = _column_expr("conn_requests", table)
+        inline_non_empty = (
+            f"(isNotNull(`_cf_req_header_bytes`) OR isNotNull(`_cf_conn_requests`)) AND "
+            f"({rs_expr} > 0 OR {ca_expr} > 0)"
+            if is_v2
+            else (
+                f"(custom_fields['req_header_bytes'] != '' OR custom_fields['conn_requests'] != '') AND "
+                f"({rs_expr} > 0 OR {ca_expr} > 0)"
+            )
+        )
+        win_where_parts = ([f"({filter_clause})"] if filter_clause else []) + [f"({inline_non_empty})"]
+        base_where_parts = ([f"({filter_clause})"] if filter_clause else []) + [f"({inline_non_empty})"]
+        win_sql = (
+            f"SELECT client_ip AS _raw_ip, {ip_expr} AS ip, "
+            f"maxIf({rs_expr}, {rs_expr} > 0) AS max_bytes, "
+            f"avgIf({rs_expr}, {rs_expr} > 0) AS avg_bytes, "
+            f"countIf({rs_expr} > 0){w_scale} AS rs_w_total, "
+            f"maxIf({ca_expr}, {ca_expr} > 0) AS max_reqs, "
+            f"avgIf({ca_expr}, {ca_expr} > 0) AS avg_reqs, "
+            f"countIf({ca_expr} > 0){w_scale} AS ca_w_total "
+            f"FROM {table} PREWHERE {fact_scope} "
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample} AND ({win_ip_pre}) "
+            f"WHERE {' AND '.join(win_where_parts)} "
+            "GROUP BY _raw_ip, ip "
+            "HAVING rs_w_total >= 3 OR (ca_w_total >= 5 AND max_reqs >= 50)"
+        )
+        base_sql = (
+            f"SELECT client_ip AS _raw_ip, {rs_expr} AS req_header_bytes, {ca_expr} AS conn_requests "
+            f"FROM {table} PREWHERE {fact_scope} "
+            "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_start:DateTime64(3)}}{b_sample_clause} "
+            "AND client_ip IN (SELECT _raw_ip FROM win_cands) "
+            f"WHERE {' AND '.join(base_where_parts)}"
+        )
+        return (
+            f"/* insight:batch_ip_outlier */ WITH win_cands AS ({win_sql}), base AS ({base_sql}), "
+            "base_agg AS (SELECT _raw_ip, "
+            "quantileTDigestIf(0.95)(req_header_bytes, req_header_bytes > 0) AS rs_b_p95, "
+            f"countIf(req_header_bytes > 0){b_scale} AS rs_b_total, "
+            "quantileTDigestIf(0.95)(conn_requests, conn_requests > 0) AS ca_b_p95, "
+            f"countIf(conn_requests > 0){b_scale} AS ca_b_total "
+            "FROM base GROUP BY _raw_ip) "
+            "SELECT w.ip AS ip, w.max_bytes AS max_bytes, w.avg_bytes AS avg_bytes, w.rs_w_total AS rs_w_total, "
+            "b.rs_b_p95 AS rs_b_p95, b.rs_b_total AS rs_b_total, "
+            "w.max_reqs AS max_reqs, w.avg_reqs AS avg_reqs, w.ca_w_total AS ca_w_total, "
+            "b.ca_b_p95 AS ca_b_p95, b.ca_b_total AS ca_b_total "
+            "FROM base_agg b INNER JOIN win_cands w ON b._raw_ip = w._raw_ip "
+            "WHERE (w.rs_w_total >= 3 AND b.rs_b_total > 0 AND w.max_bytes > b.rs_b_p95 * 3) "
+            "OR (w.ca_w_total >= 5 AND b.ca_b_total > 0 AND w.max_reqs >= 50 AND w.max_reqs > b.ca_b_p95 * 3)",
+            "fact",
+        )
     cte, source = _base_cte(
         "ip_outlier",
         proj,
@@ -4327,6 +4419,7 @@ def _build_fingerprint_spread(
         window_end=window_end,
         table=table,
         baseline_sample_plan=baseline_sample_plan,
+        prewhere_first=bool(prewhere_preds and not where_preds),
     )
     use_sets = has_fp and has_cipher
     g_fp = f"grouping({fp})" if use_sets else ("toUInt8(0)" if has_fp else "toUInt8(1)")
