@@ -1922,7 +1922,7 @@ const ROLLUP_INSIGHT_COLUMNS = new Set([
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
-const ALIGN_MIN_WINDOW_HOURS = 6;
+const ALIGN_MIN_WINDOW_HOURS = 4;
 const UNCOVERED_COALESCE_MAX_SPAN_MS = DAY_MS;
 const UNCOVERED_COALESCE_MAX_GAP_MS = 12 * HOUR_MS;
 const UNCOVERED_COALESCE_MAX_ADJACENT_GAP_MS = 2 * HOUR_MS;
@@ -2259,8 +2259,12 @@ export async function insightsFromRollup(
       });
       return certified.result ? certified : initial;
     };
-    const [wOutcome, bOutcome] = await Promise.all([
-      queryWithCertification(fromWindow, toEnd, spec, windowManifest, wUncovered),
+    const bRawKeys = new Set(baselineManifest.raw.files.map((f) => f.key));
+    const sharedRawFiles = !persistedBaseline && !emptyBaseline
+      ? windowManifest.raw.files.filter((f) => bRawKeys.has(f.key))
+      : [];
+    const runWindow = () => queryWithCertification(fromWindow, toEnd, spec, windowManifest, wUncovered);
+    const runBaseline = () =>
       persistedBaseline
         ? Promise.resolve({ result: persistedBaseline, manifest: baselineManifest })
         : emptyBaseline
@@ -2279,8 +2283,34 @@ export async function insightsFromRollup(
               } as RollupResult,
               manifest: baselineManifest,
             })
-          : queryWithCertification(fromStart, fromWindow, baselineSpec, baselineManifest, bUncovered),
-    ]);
+          : queryWithCertification(fromStart, fromWindow, baselineSpec, baselineManifest, bUncovered);
+    let wOutcome: { result: RollupResult | null; manifest: PrefetchedRollupManifest };
+    let bOutcome: { result: RollupResult | null; manifest: PrefetchedRollupManifest };
+    if (sharedRawFiles.length > 0) {
+      // Serialize straddling residual reads, starting with the side covering more of the shared files,
+      // so it caches whole files before the other side would race footer probes on the same compacts.
+      const overlapRatio = (spanFrom: number, spanTo: number): number => {
+        let total = 0;
+        for (const file of sharedRawFiles) {
+          const s = Date.parse(file.start);
+          const e = Date.parse(file.end);
+          if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) continue;
+          const overlap = Math.min(e, spanTo) - Math.max(s, spanFrom);
+          if (overlap > 0) total += overlap / (e - s);
+        }
+        return total;
+      };
+      const emptyOutcome = (manifest: PrefetchedRollupManifest) => ({ result: null, manifest });
+      if (overlapRatio(fromWindow, toEnd) > overlapRatio(fromStart, fromWindow)) {
+        wOutcome = await runWindow();
+        bOutcome = wOutcome.result ? await runBaseline() : emptyOutcome(baselineManifest);
+      } else {
+        bOutcome = await runBaseline();
+        wOutcome = bOutcome.result ? await runWindow() : emptyOutcome(windowManifest);
+      }
+    } else {
+      [wOutcome, bOutcome] = await Promise.all([runWindow(), runBaseline()]);
+    }
     const wRes = wOutcome.result;
     const computedBaseline = bOutcome.result;
     const usedBaselineManifest = bOutcome.manifest;

@@ -724,4 +724,46 @@ describe("INSIGHTS_RESIDUAL", () => {
     expect(r.fields.get("ddos_detected")?.get("false")).toBe(2);
     expect(r.fields.get("ddos_detected")?.get("true") ?? 0).toBe(0);
   });
+
+  it("avoids repeated JSON.stringify calls for duplicate composite keys while preserving exact keys", async () => {
+    const t0 = 1_800_000_000_000;
+    const count = 8;
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: count }, (_, i) => new Date(t0 + i * 1000)) },
+        { name: "sample_prob", type: "DOUBLE", data: Array(count).fill(1.0) },
+        { name: "status", type: "INT64", data: Array(count).fill(BigInt(200)) },
+        { name: "country", type: "STRING", data: Array.from({ length: count }, (_, i) => (i < 4 ? "US" : "CA")) },
+        { name: "city", type: "STRING", data: Array.from({ length: count }, (_, i) => (i < 4 ? "NYC" : "YYZ")) },
+        { name: "region", type: "STRING", data: Array.from({ length: count }, (_, i) => (i < 4 ? "NY" : null)) },
+        { name: "asn", type: "INT64", data: Array.from({ length: count }, (_, i) => BigInt(i < 4 ? 15169 : 13335)) },
+        { name: "metro", type: "INT64", data: Array(count).fill(BigInt(501)) },
+        { name: "tcp_rtt", type: "DOUBLE", data: Array(count).fill(12.5) },
+        { name: "c_type", type: "STRING", data: Array.from({ length: count }, (_, i) => (i < 4 ? "broadband" : "cellular")) },
+        { name: "c_speed", type: "STRING", data: Array.from({ length: count }, (_, i) => (i < 4 ? "high" : null)) },
+        { name: "pop", type: "STRING", data: Array.from({ length: count }, (_, i) => (i % 2 === 0 ? "EWR" : "IAD")) },
+        { name: "edge", type: "BOOLEAN", data: Array.from({ length: count }, (_, i) => i % 2 === 0) },
+        { name: "rid", type: "STRING", data: Array.from({ length: count }, (_, i) => (i % 2 === 0 ? `r${i}` : null)) },
+        { name: "prid", type: "STRING", data: Array.from({ length: count }, (_, i) => (i % 2 === 1 ? `r${i - 1}` : null)) },
+        { name: "ottfb", type: "INT64", data: Array.from({ length: count }, (_, i) => BigInt(i % 2 === 0 ? 5000 : 2000)) },
+      ],
+    });
+    const spy = vi.spyOn(JSON, "stringify");
+    try {
+      const r = await residualOf([file]);
+      // 2 cities + 2 latCities + 1 asnMetro + 2 cTypeMix + 1 shieldRoute = 8 unique composite keys total.
+      expect(spy).toHaveBeenCalledTimes(8);
+      spy.mockRestore();
+      expect(r.dims.get("city")?.get(JSON.stringify(["US", "NYC"]))?.requests).toBe(4);
+      expect(r.dims.get("city")?.get(JSON.stringify(["CA", "YYZ"]))?.requests).toBe(4);
+      expect(r.groups?.get("ins_lat")?.get("city")?.get(JSON.stringify(["NYC", "NY", "US"]))?.requests).toBe(4);
+      expect(r.groups?.get("ins_lat")?.get("city")?.get(JSON.stringify(["YYZ", null, "CA"]))?.requests).toBe(4);
+      expect(r.groups?.get("ins_lat")?.get("asn_metro")?.get(JSON.stringify([15169, 501]))?.requests).toBe(4);
+      expect(r.groups?.get("ins_asn")?.get("c_type_mix")?.get(JSON.stringify(["broadband", "high"]))?.requests).toBe(4);
+      expect(r.groups?.get("ins_asn")?.get("c_type_mix")?.get(JSON.stringify(["cellular", null]))?.requests).toBe(4);
+      expect(r.groups?.get("shield_routes")?.get("route")?.get(JSON.stringify(["EWR", "IAD"]))?.requests).toBe(4);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

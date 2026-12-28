@@ -2097,6 +2097,130 @@ describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment",
     }
   });
 
+  it("aligns 4h windows to completed UTC hours when clamp_end is mid-hour", async () => {
+    const ALIGNED_END = Date.UTC(2030, 0, 2, 17, 0, 0);
+    const MID_HOUR_NOW = ALIGNED_END + 36 * 60_000;
+    const { src, calls } = makeHourlyFixture(ALIGNED_END, [
+      { key: "raw-open", fromMs: ALIGNED_END, toMs: MID_HOUR_NOW },
+    ]);
+    vi.useFakeTimers({ toFake: ["Date"], now: MID_HOUR_NOW });
+    try {
+      const result = await insightsFromRollup(
+        withSettings({
+          ...body,
+          clamp_end: new Date(MID_HOUR_NOW).toISOString(),
+          window_size_hrs: 4,
+          baseline_hours: 4,
+          earliest_log_at: new Date(ALIGNED_END - 24 * HOUR).toISOString(),
+        }),
+        [],
+        src,
+        signal,
+      );
+      expect(result).not.toBeNull();
+      expect(result!.window_end).toBe(new Date(ALIGNED_END).toISOString());
+      expect(result!.window_start).toBe(new Date(ALIGNED_END - 4 * HOUR).toISOString());
+      expect(calls.json.some((u) => u.includes("17%3A36") || u.includes("17:36"))).toBe(false);
+      expect(calls.files.some((k) => k.includes("raw-open"))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("serializes straddling raw residual reads favoring the larger-overlap side", async () => {
+    for (const { splitMin, expectFirst } of [
+      { splitMin: 20, expectFirst: "window" as const },
+      { splitMin: 40, expectFirst: "baseline" as const },
+    ]) {
+      const H0 = Date.UTC(2030, 0, 3, 7, 0, 0);
+      const H1 = H0 + HOUR;
+      const SPLIT = H0 + splitMin * 60_000;
+      const END = H1 + HOUR;
+      const marker = sourceMarker(fullCoverageFields);
+      const makeRaw = (key: string, startMs: number, endMs: number, tag: string) => {
+        const buf = parquetWriteBuffer({
+          columnData: [
+            { name: "timestamp", type: "TIMESTAMP", data: [new Date(startMs + 60_000), new Date(endMs - 60_000)] },
+            { name: "sample_prob", type: "DOUBLE", data: [1.0, 1.0] },
+            { name: "status", type: "INT64", data: [BigInt(200), BigInt(200)] },
+            { name: "url", type: "STRING", data: ["/", "/"] },
+            { name: "_fla_source_fields_v1", type: "STRING", data: [marker, marker] },
+          ],
+        });
+        return {
+          buf,
+          file: {
+            key,
+            start: new Date(startMs).toISOString(),
+            end: new Date(endMs).toISOString(),
+            size: buf.byteLength,
+            rows: 2,
+            etag: `"${tag}-${splitMin}"`,
+          },
+        };
+      };
+      const baseOnly = makeRaw(`processed/request/year=2030/month=01/day=03/compact=06-${splitMin}.parquet`, H0 - HOUR, H0, "base");
+      const shared = makeRaw(`processed/request/year=2030/month=01/day=03/compact=07-${splitMin}.parquet`, H0, H1, "shared");
+      const winOnly = makeRaw(`processed/request/year=2030/month=01/day=03/compact=08-${splitMin}.parquet`, H1, END, "win");
+      const bufs = new Map<string, ArrayBuffer>([
+        [baseOnly.file.key, baseOnly.buf],
+        [shared.file.key, shared.buf],
+        [winOnly.file.key, winOnly.buf],
+      ]);
+      const rawCalls: string[] = [];
+      const order: string[] = [];
+      let inFlightRaw = 0;
+      let maxInFlightRaw = 0;
+      const src = {
+        cacheScope: `straddle-order-${splitMin}-${Math.random().toString(36).slice(2)}`,
+        async fetchJson(url: string) {
+          const p = new URL(url, "http://x").searchParams;
+          if (p.get("view") === "summary") {
+            return { files: [], complete: true, next_cursor: null };
+          }
+          return { files: [baseOnly.file, shared.file, winOnly.file], complete: true, next_cursor: null };
+        },
+        async fetchFile(key: string) {
+          if (key === baseOnly.file.key && !order.includes("baseline")) order.push("baseline");
+          if (key === winOnly.file.key && !order.includes("window")) order.push("window");
+          if (key === shared.file.key) {
+            rawCalls.push(key);
+            inFlightRaw += 1;
+            maxInFlightRaw = Math.max(maxInFlightRaw, inFlightRaw);
+            await new Promise((r) => setTimeout(r, 15));
+            inFlightRaw -= 1;
+          }
+          const buf = bufs.get(key);
+          if (!buf) throw new Error(`unexpected key: ${key}`);
+          return { bytes: buf.slice(0), cached: false };
+        },
+      };
+      vi.useFakeTimers({ toFake: ["Date"], now: END });
+      try {
+        const res = await insightsFromRollup(
+          withSettings({
+            ...body,
+            clamp_end: undefined,
+            window_size_hrs: (END - SPLIT) / HOUR,
+            baseline_hours: (SPLIT - (H0 - HOUR)) / HOUR,
+            end_time: new Date(END).toISOString(),
+            earliest_log_at: new Date(H0 - 2 * HOUR).toISOString(),
+          }),
+          [],
+          src,
+          signal,
+        );
+        expect(res).not.toBeNull();
+        expect(maxInFlightRaw).toBe(1);
+        expect(order[0]).toBe(expectFirst);
+        expect(order).toHaveLength(2);
+        expect(rawCalls.length).toBeGreaterThanOrEqual(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
+
   it("preserves exact mid-hour window when end_time is explicitly requested", async () => {
     const ALIGNED_END = Date.UTC(2030, 0, 2, 17, 0, 0);
     const MID_HOUR_END = ALIGNED_END + 32 * 60_000;
