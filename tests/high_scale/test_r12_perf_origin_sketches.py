@@ -66,8 +66,12 @@ class _RealEmbedded(EmbeddedInsightClient):
 
 
 def _init_chdb(tmp_path: Path, *, analyzer: int = 1) -> Any:
+    del tmp_path
     chdb = pytest.importorskip("chdb.session")
-    db = chdb.Session(str(tmp_path))
+    db = chdb.Session()
+    db_name = f"perf_r12_{uuid4().hex[:12]}"
+    db.query(f"CREATE DATABASE {db_name}")
+    db.query(f"USE {db_name}")
     db.query(f"SET session_timezone='UTC', date_time_input_format='best_effort', enable_analyzer={analyzer}")
     for fname in ("publication_schema.sql", "request_schema.sql", "performance_schema.sql", "origin_schema.sql"):
         ddl = prepare_schema_sql((_SQL_ROOT / fname).read_text("utf-8"), replicated=False)
