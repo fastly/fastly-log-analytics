@@ -276,6 +276,8 @@ def hourly_rollup_sql(client: Any, service_id: str, *, select: str, where: str, 
 _HEAVY_REQUEST_DIMENSIONS = frozenset(
     {"client_ip", "ttl", "age", "asn", "city", "url", "ua", "referer", "digest", "ja3"}
 )
+# High-cardinality dims stay in isolated LIMIT-N branches; sorting them via PARTITION BY blows up RAM/CPU.
+_ULTRA_HEAVY_REQUEST_DIMENSIONS = frozenset({"client_ip", "ja3"})
 
 _CONN_SMALL = "('2', '3', '4', '5', '2-5', '2\u20135')"
 _CONN_MEDIUM = (
@@ -721,8 +723,48 @@ def query_clickhouse_aggregates_batch(
                 def _build_hourly_heavy_query(dims_subset: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
                     _, sub_params = _dimension_query_params(h_params, ())
                     clean_pairs_cte = _hourly_rollup_clean_pairs_sql()
+                    grouped_dims = tuple(d for d in dims_subset if d not in _ULTRA_HEAVY_REQUEST_DIMENSIONS)
+                    ultra_dims = tuple(d for d in dims_subset if d in _ULTRA_HEAVY_REQUEST_DIMENSIONS)
+                    single_dims = (grouped_dims if len(grouped_dims) == 1 else ()) + ultra_dims
                     branches: list[str] = []
-                    for idx, dim in enumerate(dims_subset):
+                    if len(grouped_dims) >= 2:
+                        g_placeholders: list[str] = []
+                        for idx, dim in enumerate(grouped_dims):
+                            k = f"hgdim_{idx}"
+                            sub_params[k] = dim
+                            g_placeholders.append(f"{{{k}:String}}")
+                        dim_in = f"dimension IN ({', '.join(g_placeholders)})"
+                        u_sql = _hourly_rollup_v2_sql(
+                            select="dimension, value, request_count",
+                            where=dim_in,
+                            group_by="",
+                            clean_pairs_sql="SELECT bucket_start, max_generation FROM _clean_pairs",
+                            clean_hours_sql="SELECT bucket_start FROM _clean_pairs",
+                        )
+                        if edge_clause is not None:
+                            u_sql += (
+                                f" UNION ALL SELECT dimension, value, request_count FROM {table} "
+                                f"WHERE service_id={{service_id:String}} AND {dim_in} AND {edge_clause} AND {fence}"
+                            )
+                        uniform_limit, multi_limit_expr = _per_dim_limit_expr(grouped_dims, sub_params)
+                        if uniform_limit is not None:
+                            branches.append(
+                                "SELECT dimension, value, sum(request_count) AS aggregate_count, "
+                                "sum(sum(request_count)) OVER (PARTITION BY dimension) AS total_count "
+                                f"FROM ({u_sql}) GROUP BY dimension, value "
+                                "ORDER BY dimension ASC, aggregate_count DESC, value ASC "
+                                f"LIMIT {uniform_limit} BY dimension"
+                            )
+                        else:
+                            branches.append(
+                                "SELECT dimension, value, aggregate_count, total_count FROM ("
+                                "SELECT dimension, value, sum(request_count) AS aggregate_count, "
+                                "sum(sum(request_count)) OVER (PARTITION BY dimension) AS total_count, "
+                                "row_number() OVER (PARTITION BY dimension ORDER BY sum(request_count) DESC, value ASC) AS _rn "
+                                f"FROM ({u_sql}) GROUP BY dimension, value"
+                                f") WHERE _rn <= {multi_limit_expr}"
+                            )
+                    for idx, dim in enumerate(single_dims):
                         k = f"hdim_{idx}"
                         sub_params[k] = dim
                         u_sql = _hourly_rollup_v2_sql(
