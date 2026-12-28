@@ -212,6 +212,9 @@ def test_prune_commits_early_cleanups_in_separate_transactions_before_source_fai
             return _FakeCur()
 
     class _FakeControl:
+        def __init__(self) -> None:
+            self._manifest_sources_pruned_before: dict[Any, Any] = {}
+
         @contextmanager
         def transaction(self) -> Iterator[_FakeConn]:
             record: dict[str, Any] = {"sql": [], "committed": False}

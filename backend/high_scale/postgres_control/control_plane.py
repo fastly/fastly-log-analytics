@@ -279,11 +279,6 @@ BEGIN
         CREATE INDEX IF NOT EXISTS high_scale_archive_manifest_source_idx
             ON high_scale_archive_manifests (service_id, source_key);
     END IF;
-    IF to_regclass('high_scale_archive_manifests_domain_expiry_idx') IS NULL THEN
-        CREATE INDEX IF NOT EXISTS high_scale_archive_manifests_domain_expiry_idx
-            ON high_scale_archive_manifests (service_id, domain, coverage_end)
-            WHERE state = 'source_deleted' AND archive_expired_at IS NULL;
-    END IF;
     IF to_regclass('high_scale_source_objects_updated_idx') IS NULL THEN
         CREATE INDEX IF NOT EXISTS high_scale_source_objects_updated_idx
             ON high_scale_source_objects (service_id, updated_at);
@@ -629,7 +624,35 @@ _ARCHIVE_MANIFESTS_NOT_SOURCE_DELETED_INDEX_DDL = (
     "ON high_scale_archive_manifests (manifest_id) "
     "WHERE state <> 'source_deleted'"
 )
+# The ingest queue, in the orders workers read it. Settled rows leave both, so they stay as small as the backlog.
+SOURCE_OBJECTS_QUEUE_INDEX = "high_scale_source_objects_queue_idx"
+_SOURCE_OBJECTS_QUEUE_INDEX_DDL = (
+    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {SOURCE_OBJECTS_QUEUE_INDEX} "
+    "ON high_scale_source_objects (service_id, domain, discovered_at, object_key) "
+    "WHERE status = 'discovered' AND lease_until IS NULL"
+)
+SOURCE_OBJECTS_QUEUE_AGE_INDEX = "high_scale_source_objects_queue_age_idx"
+_SOURCE_OBJECTS_QUEUE_AGE_INDEX_DDL = (
+    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {SOURCE_OBJECTS_QUEUE_AGE_INDEX} "
+    "ON high_scale_source_objects (service_id, domain, updated_at, object_key) "
+    "WHERE status = 'discovered' AND lease_until IS NULL"
+)
+PUBLICATION_MANIFESTS_PENDING_INDEX = "high_scale_publication_manifests_pending_idx"
+_PUBLICATION_MANIFESTS_PENDING_INDEX_DDL = (
+    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {PUBLICATION_MANIFESTS_PENDING_INDEX} "
+    "ON high_scale_publication_manifests (service_id, updated_at, batch_id) INCLUDE (domain) "
+    "WHERE status = 'pending'"
+)
+ARCHIVE_MANIFESTS_EXPIRY_INDEX = "high_scale_archive_manifests_expiry_idx"
+_ARCHIVE_MANIFESTS_EXPIRY_INDEX_DDL = (
+    f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {ARCHIVE_MANIFESTS_EXPIRY_INDEX} "
+    "ON high_scale_archive_manifests (service_id, domain, coverage_end) WHERE archive_expired_at IS NULL"
+)
 _CONCURRENT_BILLING_INDEXES: tuple[tuple[str, str], ...] = (
+    (SOURCE_OBJECTS_QUEUE_INDEX, _SOURCE_OBJECTS_QUEUE_INDEX_DDL),
+    (SOURCE_OBJECTS_QUEUE_AGE_INDEX, _SOURCE_OBJECTS_QUEUE_AGE_INDEX_DDL),
+    (PUBLICATION_MANIFESTS_PENDING_INDEX, _PUBLICATION_MANIFESTS_PENDING_INDEX_DDL),
+    (ARCHIVE_MANIFESTS_EXPIRY_INDEX, _ARCHIVE_MANIFESTS_EXPIRY_INDEX_DDL),
     (SOURCE_OBJECTS_BILLING_INDEX, _SOURCE_OBJECTS_BILLING_INDEX_DDL),
     (SOURCE_OBJECTS_UPDATED_BILLING_INDEX, _SOURCE_OBJECTS_UPDATED_BILLING_INDEX_DDL),
     (ARCHIVE_MANIFESTS_BILLING_INDEX, _ARCHIVE_MANIFESTS_BILLING_INDEX_DDL),
@@ -652,6 +675,8 @@ _CONCURRENT_BILLING_INDEXES: tuple[tuple[str, str], ...] = (
 )
 # Dropped once their replacement is built.
 _SUPERSEDED_INDEXES: dict[str, str] = {
+    SOURCE_OBJECTS_BILLING_INDEX: "high_scale_source_objects_discovered_idx",
+    ARCHIVE_MANIFESTS_EXPIRY_INDEX: "high_scale_archive_manifests_domain_expiry_idx",
     SOURCE_OBJECTS_ACTIVITY_INDEX: "high_scale_source_objects_activity_idx",
     PUBLICATION_MANIFESTS_PRUNE_V2_INDEX: "high_scale_publication_manifests_prune_idx",
     SOURCE_OBJECTS_SOURCE_DELETED_PRUNE_V2_INDEX: "high_scale_source_objects_source_deleted_prune_idx",
@@ -745,6 +770,8 @@ class PostgresControlPlane:
     def __init__(self, *, pool: ConnectionPool | Any | None = None, pool_timeout: float | None = None) -> None:
         self.pool = get_pg_pool() if pool is None else pool
         self.pool_timeout = pool_timeout
+        # Per service and domains: every manifest last updated before this has had its source rows pruned.
+        self._manifest_sources_pruned_before: dict[tuple[str, tuple[str, ...]], datetime] = {}
 
     @contextmanager
     def transaction(self, *, read_only: bool = False) -> Iterator[Any]:
@@ -955,15 +982,21 @@ class PostgresControlPlane:
                 "SELECT pg_advisory_xact_lock(hashtextextended(%s || chr(31) || %s, %s))",
                 (service_id, domain, SOURCE_FRONTIER_LOCK_SEED),
             )
+            # Stale stats make shallower indexes look cheaper with a Sort than domain_status_idx is without one.
+            connection.execute("SET LOCAL enable_sort = off")
             unsettled = connection.execute(
+                # The range holds the same four statuses. Asking for the first in index order stops the planner
+                # scanning the table for a match its statistics wrongly expect to be common.
                 "SELECT "
-                "EXISTS (SELECT 1 FROM high_scale_source_objects "
-                "WHERE service_id=%s AND domain=%s "
-                "AND status IN ('discovered', 'claimed', 'appended', 'archived')), "
+                "(SELECT status FROM high_scale_source_objects "
+                "WHERE service_id=%s AND domain=%s AND status BETWEEN 'appended' AND 'discovered' "
+                "AND status IN ('discovered', 'claimed', 'appended', 'archived') "
+                "ORDER BY status LIMIT 1) IS NOT NULL, "
                 "EXISTS (SELECT 1 FROM high_scale_publication_manifests "
                 "WHERE service_id=%s AND domain=%s AND status='pending')",
                 (service_id, domain, service_id, domain),
             ).fetchone()
+            connection.execute("RESET enable_sort")
             if unsettled is None or bool(unsettled[0]) or bool(unsettled[1]):
                 return None
             row = connection.execute(
@@ -1138,55 +1171,34 @@ class PostgresControlPlane:
     ) -> tuple[str, datetime] | None:
         """Return the forward cursor and its progress version atomically with the LIST slot."""
         _require_texts(service_id=service_id, domain=domain, partition_id=partition_id)
-        interval_s = float(min_interval_seconds)
-        prefix_len = len(TERMINAL_SOURCE_CURSOR_PREFIX)
+        keys: tuple[str, ...] = (service_id, domain)
+        table, key_columns = "high_scale_source_cursors", "service_id, domain"
+        if partition_id != "default":
+            keys = (*keys, partition_id)
+            table, key_columns = "high_scale_partition_cursors", "service_id, domain, partition_id"
+        key_values = ", ".join(["%s"] * len(keys))
+        due = (
+            "(c.last_listed_at IS NULL OR c.last_listed_at <= clock_timestamp() - (%s * interval '1 second') "
+            "OR (c.source_cursor <> %s AND c.last_listed_at < c.updated_at AND left(c.source_cursor, %s) <> %s))"
+        )
+        due_params = (
+            float(min_interval_seconds),
+            INITIAL_SOURCE_CURSOR,
+            len(TERMINAL_SOURCE_CURSOR_PREFIX),
+            TERMINAL_SOURCE_CURSOR_PREFIX,
+        )
         with self.transaction() as connection:
-            if partition_id == "default":
-                row = connection.execute(
-                    "INSERT INTO high_scale_source_cursors (service_id, domain, source_cursor, updated_at, last_listed_at) "
-                    "VALUES (%s, %s, %s, clock_timestamp(), clock_timestamp()) "
-                    "ON CONFLICT (service_id, domain) DO UPDATE "
-                    "SET last_listed_at = clock_timestamp() "
-                    "WHERE high_scale_source_cursors.last_listed_at IS NULL "
-                    "   OR high_scale_source_cursors.last_listed_at <= clock_timestamp() - (%s * interval '1 second') "
-                    "   OR (high_scale_source_cursors.source_cursor <> %s "
-                    "       AND high_scale_source_cursors.last_listed_at < high_scale_source_cursors.updated_at "
-                    "       AND left(high_scale_source_cursors.source_cursor, %s) <> %s) "
-                    "RETURNING source_cursor, updated_at",
-                    (
-                        service_id,
-                        domain,
-                        INITIAL_SOURCE_CURSOR,
-                        interval_s,
-                        INITIAL_SOURCE_CURSOR,
-                        prefix_len,
-                        TERMINAL_SOURCE_CURSOR_PREFIX,
-                    ),
-                ).fetchone()
-            else:
-                row = connection.execute(
-                    "INSERT INTO high_scale_partition_cursors "
-                    "(service_id, domain, partition_id, source_cursor, updated_at, last_listed_at) "
-                    "VALUES (%s, %s, %s, %s, clock_timestamp(), clock_timestamp()) "
-                    "ON CONFLICT (service_id, domain, partition_id) DO UPDATE "
-                    "SET last_listed_at = clock_timestamp() "
-                    "WHERE high_scale_partition_cursors.last_listed_at IS NULL "
-                    "   OR high_scale_partition_cursors.last_listed_at <= clock_timestamp() - (%s * interval '1 second') "
-                    "   OR (high_scale_partition_cursors.source_cursor <> %s "
-                    "       AND high_scale_partition_cursors.last_listed_at < high_scale_partition_cursors.updated_at "
-                    "       AND left(high_scale_partition_cursors.source_cursor, %s) <> %s) "
-                    "RETURNING source_cursor, updated_at",
-                    (
-                        service_id,
-                        domain,
-                        partition_id,
-                        INITIAL_SOURCE_CURSOR,
-                        interval_s,
-                        INITIAL_SOURCE_CURSOR,
-                        prefix_len,
-                        TERMINAL_SOURCE_CURSOR_PREFIX,
-                    ),
-                ).fetchone()
+            # ON CONFLICT locks the row even when its WHERE then refuses the slot, and every worker asks far more often
+            # than slots come due. NOT EXISTS turns those requests away as plain reads: no lock, nothing to sync.
+            row = connection.execute(
+                f"INSERT INTO {table} AS c ({key_columns}, source_cursor, updated_at, last_listed_at) "
+                f"SELECT {key_values}, %s, clock_timestamp(), clock_timestamp() "
+                f"WHERE NOT EXISTS (SELECT 1 FROM {table} c WHERE ({key_columns}) = ({key_values}) "
+                f"AND {due} IS NOT TRUE) "
+                f"ON CONFLICT ({key_columns}) DO UPDATE SET last_listed_at = clock_timestamp() WHERE {due} "
+                "RETURNING c.source_cursor, c.updated_at",
+                (*keys, INITIAL_SOURCE_CURSOR, *keys, *due_params, *due_params),
+            ).fetchone()
         return None if row is None else (str(row[0]), row[1])
 
     def commit_discovery_page(
@@ -1262,17 +1274,27 @@ class PostgresControlPlane:
         if limit <= 0:
             raise ValueError("limit must be positive")
         with self.transaction(read_only=True) as connection:
-            rows = connection.execute(
+            # Stale stats make shallower indexes look cheaper with a Sort than the queue indexes are without one.
+            connection.execute("SET LOCAL enable_sort = off")
+            claimed = connection.execute(
                 "SELECT * FROM high_scale_source_objects WHERE service_id=%s AND domain=%s "
-                "AND ("
-                "(status='claimed' AND lease_until IS NOT NULL AND lease_until <= clock_timestamp()) "
-                "OR (status='discovered' AND lease_until IS NULL AND "
-                "updated_at <= clock_timestamp() - interval '30 seconds')"
-                ") "
-                "ORDER BY COALESCE(lease_until, updated_at), object_key LIMIT %s",
+                "AND status='claimed' AND lease_until <= statement_timestamp() "
+                "ORDER BY lease_until, object_key LIMIT %s",
                 (service_id, domain, limit),
             ).fetchall()
-        return tuple(_source_from_row(row) for row in rows)
+            # Keep incremental sort on above so claim_idx beats active_billing_idx; disable it here for queue_age_idx.
+            connection.execute("SET LOCAL enable_incremental_sort = off")
+            discovered = connection.execute(
+                "SELECT * FROM high_scale_source_objects WHERE service_id=%s AND domain=%s "
+                "AND status='discovered' AND lease_until IS NULL "
+                "AND updated_at <= statement_timestamp() - interval '30 seconds' "
+                "ORDER BY updated_at, object_key LIMIT %s",
+                (service_id, domain, limit),
+            ).fetchall()
+        records = [_source_from_row(row) for row in (*claimed, *discovered)]
+        epoch_min = datetime.min.replace(tzinfo=UTC)
+        records.sort(key=lambda r: (r.lease_until or r.updated_at or epoch_min, r.object_key))
+        return tuple(records[:limit])
 
     def rollback(self, service_id: str, *, expected_epoch: int) -> OwnerEpochRecord:
         with self.transaction() as connection:
@@ -1964,18 +1986,32 @@ class PostgresControlPlane:
         domains = [source_domains] if isinstance(source_domains, str) else [str(d) for d in source_domains if d]
         if not domains:
             return False
+        # Every probe stops at its first match in index order. The status ranges name neighbours in that order: a
+        # list of statuses would be filtered instead, reading the whole queue or history to get past it.
+        source = "SELECT 1 FROM high_scale_source_objects WHERE service_id=%s AND domain=%s AND"
+        durable = (
+            f"({source} status BETWEEN 'source_deleted' AND 'source_deleted' ORDER BY status LIMIT 1) UNION ALL "
+            f"({source} status BETWEEN 'acknowledged' AND 'appended' ORDER BY status LIMIT 1)"
+        )
+        unfinished = (
+            f"({source} status='discovered' AND lease_until IS NULL AND discovered_at <= %s "
+            "ORDER BY discovered_at, object_key LIMIT 1) UNION ALL "
+            f"({source} status='discovered' AND lease_until IS NOT NULL AND discovered_at <= %s "
+            "ORDER BY lease_until LIMIT 1) UNION ALL "
+            f"({source} status BETWEEN 'archived' AND 'claimed' AND discovered_at <= %s ORDER BY status LIMIT 1)"
+        )
+        params: list[Any] = [value for domain in domains for value in (service_id, domain) * 2]
+        params += [value for domain in domains for value in (service_id, domain, cutoff) * 3]
         with self.transaction(read_only=True) as connection:
+            # Stale stats make shallower indexes look cheaper with a Sort than the queue/status indexes are without one.
+            connection.execute("SET LOCAL enable_sort = off")
+            connection.execute("SET LOCAL enable_incremental_sort = off")
             row = connection.execute(
-                "SELECT "
-                "COUNT(*) FILTER (WHERE status IN ('appended', 'acknowledged', 'source_deleted')), "
-                "COUNT(*) FILTER (WHERE status IN ('discovered', 'claimed', 'archived') AND discovered_at <= %s) "
-                "FROM high_scale_source_objects "
-                "WHERE service_id=%s AND domain = ANY(%s)",
-                (cutoff, service_id, domains),
+                f"SELECT EXISTS ({' UNION ALL '.join([durable] * len(domains))}), "
+                f"EXISTS ({' UNION ALL '.join([unfinished] * len(domains))})",
+                params,
             ).fetchone()
-        if not row:
-            return False
-        return int(row[0] or 0) >= 1 and int(row[1] or 0) == 0
+        return row is not None and bool(row[0]) and not bool(row[1])
 
     def publication_manifest_states(self, service_id: str, batch_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
         _require_text(service_id, "service_id")
@@ -2047,7 +2083,11 @@ class PostgresControlPlane:
     def archive_manifest_domains_for_service(
         self, service_id: str, *, max_age_seconds: float | None = None
     ) -> list[tuple[str, str]]:
-        """Archive ``(manifest_id, domain)`` pairs for ``service_id`` across any archive state."""
+        """Archive ``(manifest_id, domain)`` pairs, in any archive state, that pending publications can belong to.
+
+        A publication's sources include its manifest's first one, so when every pending publication names its
+        sources only the manifests that start with one of them are listed. Otherwise all of the service's are.
+        """
         _require_text(service_id, "service_id")
         sql = "SELECT manifest_id, domain FROM high_scale_archive_manifests WHERE service_id=%s"
         params: list[Any] = [service_id]
@@ -2055,6 +2095,15 @@ class PostgresControlPlane:
             sql += " AND created_at >= clock_timestamp() - make_interval(secs => %s)"
             params.append(float(max_age_seconds))
         with self.transaction(read_only=True) as connection:
+            pending = connection.execute(
+                "SELECT DISTINCT source_keys_json FROM high_scale_publication_manifests "
+                "WHERE service_id=%s AND status='pending'",
+                (service_id,),
+            ).fetchall()
+            named = [json.loads(r[0]) if r[0] else [] for r in pending]
+            if all(named):
+                sql += " AND source_key = ANY(%s)"
+                params.append(sorted({str(key) for keys in named for key in keys}))
             rows = connection.execute(sql, tuple(params)).fetchall()
         return [(str(r[0]), str(r[1])) for r in rows]
 
@@ -3349,21 +3398,46 @@ class PostgresControlPlane:
                 stale_pending_parents = _stale_pending_parents(connection)
                 early_base_domains = [d for d in base_domains if d not in stale_pending_parents]
                 if early_base_domains:
+                    pruned_key = (service_id, tuple(early_base_domains))
+                    pruned_before = self._manifest_sources_pruned_before.get(pruned_key, "-infinity")
                     cur = connection.execute(
                         "WITH doomed AS MATERIALIZED ("
                         "SELECT ms.ctid FROM high_scale_archive_manifest_sources ms "
                         "JOIN high_scale_archive_manifests am ON am.manifest_id = ms.manifest_id "
                         "WHERE am.service_id = %s AND am.domain = ANY(%s) "
                         "AND am.state = 'source_deleted' AND am.sources_json IS NOT NULL "
+                        "AND am.updated_at >= %s::timestamptz "
                         "AND am.updated_at < statement_timestamp() - make_interval(days => %s) "
                         "ORDER BY am.updated_at, ms.manifest_id, ms.source_key LIMIT %s "
                         "FOR UPDATE OF ms SKIP LOCKED"
                         ") "
                         "DELETE FROM high_scale_archive_manifest_sources target "
                         "USING doomed WHERE target.ctid = doomed.ctid",
-                        (service_id, early_base_domains, ARCHIVED_MANIFEST_SOURCES_RETENTION_DAYS, row_limit),
+                        (
+                            service_id,
+                            early_base_domains,
+                            pruned_before,
+                            ARCHIVED_MANIFEST_SOURCES_RETENTION_DAYS,
+                            row_limit,
+                        ),
                     )
                     counts["archive_manifest_sources"] = int(cur.rowcount or 0)
+                    # A manifest reaching source_deleted is stamped with the current time, so none can turn up
+                    # behind this point. One whose rows the limit cut off, or another sweep holds, keeps it back.
+                    pruned_through = connection.execute(
+                        "SELECT COALESCE(("
+                        "SELECT am.updated_at FROM high_scale_archive_manifests am "
+                        "WHERE am.service_id = %s AND am.domain = ANY(%s) "
+                        "AND am.state = 'source_deleted' AND am.sources_json IS NOT NULL "
+                        "AND am.updated_at >= %s::timestamptz AND am.updated_at < aged.cutoff "
+                        "AND EXISTS (SELECT 1 FROM high_scale_archive_manifest_sources ms "
+                        "WHERE ms.manifest_id = am.manifest_id) "
+                        "ORDER BY am.updated_at LIMIT 1), aged.cutoff) "
+                        "FROM (SELECT statement_timestamp() - make_interval(days => %s) AS cutoff) aged",
+                        (service_id, early_base_domains, pruned_before, ARCHIVED_MANIFEST_SOURCES_RETENTION_DAYS),
+                    ).fetchone()
+            if early_base_domains:
+                self._manifest_sources_pruned_before[pruned_key] = pruned_through[0]
 
             # Child rows first: deletion_authorizations has no ON DELETE CASCADE and manifest_sources
             # cascades are bounded explicitly instead of deleting unbounded children in one statement.

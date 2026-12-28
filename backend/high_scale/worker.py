@@ -458,13 +458,18 @@ class HighScaleWorkerLoop:
         pairs = list(dict.fromkeys((r.service_id, r.domain) for r in results if r.error is None and r.page is not None))
         if not pairs:
             return False
-        clause = " OR ".join("(service_id=%s AND domain=%s)" for _ in pairs)
-        params = [value for pair in pairs for value in pair]
         with self._control_plane.transaction(read_only=True) as connection:
+            # The queue sits at the end of the table. Without an order the planner expects to meet it early in a
+            # scan, and reads every settled row first; asking for each queue's head with sorts disabled makes it use
+            # the queue index even when statistics predate queue growth.
+            connection.execute("SET LOCAL enable_sort = off")
+            connection.execute("SET LOCAL enable_incremental_sort = off")
             row = connection.execute(
-                f"SELECT 1 FROM high_scale_source_objects "
-                f"WHERE ({clause}) AND status='discovered' AND lease_until IS NULL LIMIT 1",
-                params,
+                "SELECT 1 FROM unnest(%s::text[], %s::text[]) AS p(service_id, domain) CROSS JOIN LATERAL ("
+                "SELECT 1 FROM high_scale_source_objects s WHERE s.service_id=p.service_id AND s.domain=p.domain "
+                "AND s.status='discovered' AND s.lease_until IS NULL "
+                "ORDER BY s.discovered_at, s.object_key LIMIT 1) queued LIMIT 1",
+                ([service_id for service_id, _ in pairs], [domain for _, domain in pairs]),
             ).fetchone()
         return row is not None
 

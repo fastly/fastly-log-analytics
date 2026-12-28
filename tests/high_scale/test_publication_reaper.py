@@ -894,17 +894,18 @@ def test_reaper_retires_legacy_direct_ingest_pending_manifest_without_source_key
 
 @pytest.mark.no_postgres
 def test_has_settled_durable_sources_before_excludes_terminal_source_missing() -> None:
+    import re
     from contextlib import contextmanager
     from datetime import UTC, datetime
 
-    executed: list[tuple[str, tuple[object, ...]]] = []
+    executed: list[tuple[str, tuple[object, ...] | None]] = []
 
     class _FakeResult:
-        def fetchone(self) -> tuple[int, int]:
-            return (1, 0)
+        def fetchone(self) -> tuple[bool, bool]:
+            return (True, False)
 
     class _FakeConn:
-        def execute(self, sql: str, params: tuple[object, ...]) -> _FakeResult:
+        def execute(self, sql: str, params: tuple[object, ...] | None = None) -> _FakeResult:
             executed.append((sql, params))
             return _FakeResult()
 
@@ -917,11 +918,34 @@ def test_has_settled_durable_sources_before_excludes_terminal_source_missing() -
     control.transaction = _fake_tx  # type: ignore[method-assign]
     cutoff = datetime(2026, 11, 22, 23, 19, tzinfo=UTC)
     assert control.has_settled_durable_sources_before("svc-reaper", "request", cutoff=cutoff) is True
-    assert len(executed) == 1
-    sql = executed[0][0]
-    assert "('appended', 'acknowledged', 'source_deleted')" in sql
-    assert "('discovered', 'claimed', 'archived')" in sql
+    assert [sql for sql, _ in executed[:2]] == [
+        "SET LOCAL enable_sort = off",
+        "SET LOCAL enable_incremental_sort = off",
+    ]
+    assert len(executed) == 3
+    sql = executed[2][0]
     assert "source_missing" not in sql
+    all_statuses = (
+        "acknowledged",
+        "appended",
+        "archived",
+        "claimed",
+        "discovered",
+        "source_deleted",
+        "source_missing",
+    )
+    durable_sql, unfinished_sql = sql.split("), EXISTS (")
+    durable_ranges = re.findall(r"status BETWEEN '(\w+)' AND '(\w+)'", durable_sql)
+    unfinished_ranges = re.findall(r"status BETWEEN '(\w+)' AND '(\w+)'", unfinished_sql)
+    durable_matched = {s for s in all_statuses if any(lo <= s <= hi for lo, hi in durable_ranges)}
+    unfinished_matched = {s for s in all_statuses if any(lo <= s <= hi for lo, hi in unfinished_ranges)}
+    if "status='discovered'" in unfinished_sql:
+        unfinished_matched.add("discovered")
+    assert durable_matched == {"acknowledged", "appended", "source_deleted"}
+    assert unfinished_matched == {"archived", "claimed", "discovered"}
+    assert "source_missing" not in durable_matched | unfinished_matched
+    for probe in (durable_sql + "\n" + unfinished_sql).split("UNION ALL"):
+        assert "ORDER BY " in probe and "LIMIT 1" in probe
 
 
 def test_reaper_from_environment_wires_clickhouse_zero_rows_checker(seed) -> None:

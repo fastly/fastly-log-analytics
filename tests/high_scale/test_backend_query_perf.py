@@ -136,6 +136,9 @@ def test_prune_expired_ledger_rows_sets_timeouts_and_uses_skip_locked() -> None:
             return _FakeCur()
 
     class _FakeControl:
+        def __init__(self) -> None:
+            self._manifest_sources_pruned_before: dict[Any, Any] = {}
+
         @contextmanager
         def transaction(self):
             yield _FakeConn()
@@ -194,6 +197,9 @@ def test_prune_expired_ledger_rows_fails_closed_for_stale_pending_domains() -> N
             return _FakeCur()
 
     class _FakeControl:
+        def __init__(self) -> None:
+            self._manifest_sources_pruned_before: dict[Any, Any] = {}
+
         @contextmanager
         def transaction(self):
             yield _FakeConn()
