@@ -2141,9 +2141,10 @@ fn write_v3<'a>(
     // `[status, asset_type, cache, encoding_norm, compressed, compressible, rule_version]`.
     type AssetStatusKey<'k> = (Option<i64>, &'k str, Cow<'k, str>, &'k str, bool, bool);
     let mut assets_by_status: FastMap<AssetStatusKey<'_>, Asset> = FastMap::default();
-    // Max-heap of the smallest sample keys: (key, ts, batch, row).
+    // Max-heap of the smallest distinct sample keys: (key, ts, batch, row).
     let mut sample: std::collections::BinaryHeap<SampleAt> =
         std::collections::BinaryHeap::with_capacity(SAMPLE_K + 1);
+    let mut sample_seen: FastMap<i64, ()> = FastMap::default();
     let mut by_transport: FastMap<Cow<str>, Transport> = FastMap::default();
     let mut by_connection: [Option<TransportBase>; 3] = [None, None, None];
     let mut origin_all = Origin::default();
@@ -3262,12 +3263,18 @@ fn write_v3<'a>(
 
             if ttfb.is_some() {
                 let key = sample_key(c.req_id.get(i, false), ts, url, cell(r.ip, i), i);
-                let entry = (key, ts, at, i);
-                if sample.len() < SAMPLE_K {
-                    sample.push(entry);
-                } else if sample.peek().is_some_and(|top| entry < *top) {
-                    sample.pop();
-                    sample.push(entry);
+                if !sample_seen.contains_key(&key) {
+                    let entry = (key, ts, at, i);
+                    if sample.len() < SAMPLE_K {
+                        sample_seen.insert(key, ());
+                        sample.push(entry);
+                    } else if sample.peek().is_some_and(|top| entry < *top) {
+                        if let Some(evicted) = sample.pop() {
+                            sample_seen.remove(&evicted.0);
+                        }
+                        sample_seen.insert(key, ());
+                        sample.push(entry);
+                    }
                 }
             }
         }
@@ -6500,6 +6507,12 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
         ]);
     }
 
+    // Keep only IPs with credential-denial or 404 activity in `ins_ip/ip_win` so benign IPs never
+    // fill `INS_IP_K` (500) and mark `ip_win` truncated. Kept IPs retain their full-window
+    // `total_reqs`, `auth_attempts`, `auth_paths`, and `not_found_paths`. Multi-window consumers
+    // should take `max(all_fields/ip, ip_win.ip_total_reqs)` for cross-window `w_total` when an
+    // IP had only benign windows earlier in the range.
+    ins_ip_win.retain(|_, x| x.denied > 0 || x.c404 > 0);
     let total_win: i64 = ins_ip_win.values().map(|x| x.total_reqs).sum();
     let truncated_win = ins_ip_win.len() > INS_IP_K;
     let mut ranked_win: Vec<(&str, InsIpWinAgg)> = ins_ip_win

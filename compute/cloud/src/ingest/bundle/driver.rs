@@ -2,16 +2,17 @@ use super::{
     keys::{
         bundle_list_surrogate, bundle_prefix, day_bundle_key, day_dir, file_name, hour_bundle_key,
         hour_end_key, name_rows, open_bundle_key, parse_name, parse_sub_name, partial_fp,
-        sub_bundle_key, NameKind, SubName, Unit, CLOSE_SLACK_S, CMCD_OPEN_BUNDLE_MIN,
-        CMCD_STATE_KEY, CMCD_TABLE, DAY_S, DAY_VCPU_STOP_MS, DAY_WRITE_VCPU_STOP_MS,
-        FINAL_FOLD_VCPU_STOP_MS, FINAL_LINEAR_MEMORY_STOP_BYTES, FINAL_WRITE_VCPU_STOP_MS,
-        HEAL_INTERVAL_S, HEAP_STOP_MIB, HOUR_S, LINEAR_MEMORY_STOP_BYTES, LOOKBACK_DAYS,
-        MAX_SOURCES, MERGE_VCPU_STOP_MS, NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES,
-        OPEN_BUNDLE_MAX_NEW, OPEN_BUNDLE_MIN, RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S,
-        RUM_OPEN_BUNDLE_MIN, RUM_STATE_KEY, RUM_TABLE, SMALL_MAX_SOURCES,
-        SMALL_OPEN_BUNDLE_MAX_NEW, STAGE_CALL_RESERVE, STAGE_VCPU_RESERVE_MS, STATE_KEY, TABLE,
-        TREE_FINISH_VCPU_STOP_MS, TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP,
-        WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
+        quarter_bundle_key, sub_bundle_key, NameKind, SubName, Unit, CLOSE_SLACK_S,
+        CMCD_OPEN_BUNDLE_MIN, CMCD_STATE_KEY, CMCD_TABLE, DAY_S, DAY_VCPU_STOP_MS,
+        DAY_WRITE_VCPU_STOP_MS, FINAL_FOLD_VCPU_STOP_MS, FINAL_LINEAR_MEMORY_STOP_BYTES,
+        FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB, HOUR_S, LINEAR_MEMORY_STOP_BYTES,
+        LOOKBACK_DAYS, MAX_SOURCES, MERGE_VCPU_STOP_MS, NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES,
+        OPEN_BUNDLE_MAX_NEW, OPEN_BUNDLE_MIN, QUARTER_S, RETIRE_GRACE_S, REVISIT_INTERVAL_S,
+        REVISIT_S, RUM_OPEN_BUNDLE_MIN, RUM_STATE_KEY, RUM_TABLE, SMALL_MAX_SOURCES,
+        SMALL_OPEN_BUNDLE_MAX_NEW, STAGE_CALL_RESERVE, STAGE_VCPU_RESERVE_MS, STATE_KEY,
+        SUB_BUNDLE_MIN, SUB_MIN_WINDOWS, TABLE, TREE_FINISH_VCPU_STOP_MS,
+        TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE,
+        WRITE_VCPU_STOP_MS,
     },
     merge::{Acc, Fold},
     partial_io::{
@@ -259,6 +260,9 @@ pub(super) struct State {
     /// Current open-hour partial bundle per open hour.
     #[serde(default)]
     pub(super) open_bundles: BTreeMap<i64, String>,
+    /// Current reader-facing 15-minute quarter-hour bundle per quarter start (seconds).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) sub_bundles: BTreeMap<i64, String>,
     /// Current day bundle per day, while it may be revisited.
     pub(super) days: BTreeMap<i64, String>,
     /// Days to (re)build once the forward pass is past them.
@@ -1053,6 +1057,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         mut cached_partials: Option<&mut BTreeMap<i64, Vec<CachedPartial>>>,
         cached_partials_hit: bool,
         mut failed_partials: Option<&mut BTreeMap<String, u8>>,
+        rebuilding: bool,
+        edge_changed: Option<&mut bool>,
     ) -> Result<Step, String> {
         let cache_partials =
             unit == Unit::Day && self.catalog.version == crate::ingest::catalog::VERSION;
@@ -1330,7 +1336,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             let whole = can_finish && folded_nodes == tail.len();
             let room = self.vcpu() < finish_vcpu_stop && !self.final_memory_stop();
             if whole && (folded_nodes == 1 || room) {
-                self.join_hours(&mut acc, start_s, unit, true)?;
+                let is_sub_final = parse_name(final_key).is_some_and(|n| n.kind == NameKind::Sub);
+                if !is_sub_final {
+                    let changed = self.join_hours(&mut acc, start_s, unit, true, rebuilding)?;
+                    if let Some(flag) = edge_changed {
+                        *flag |= changed;
+                    }
+                }
                 let body = acc.finish(start_s, unit)?;
                 self.report.bytes_written += body.len() as u64;
                 if let Some(mut coverage) = coverage {
@@ -1453,7 +1465,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         open: Option<Open<'_>>,
         partial_sizes: &BTreeMap<String, u64>,
     ) -> Result<Step, String> {
-        self.build_with_sizes_inner::<A>(job, open, partial_sizes, None, false, None)
+        self.build_with_sizes_inner::<A>(job, open, partial_sizes, None, false, None, false, None)
     }
 
     pub(super) fn build_with_sizes_and_failures<A: Fold>(
@@ -1462,6 +1474,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         open: Option<Open<'_>>,
         partial_sizes: &BTreeMap<String, u64>,
         failed_partials: &mut BTreeMap<String, u8>,
+        rebuilding: bool,
+        edge_changed: Option<&mut bool>,
     ) -> Result<Step, String> {
         self.build_with_sizes_inner::<A>(
             job,
@@ -1470,9 +1484,12 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             None,
             false,
             Some(failed_partials),
+            rebuilding,
+            edge_changed,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_with_sizes_inner<A: Fold>(
         &mut self,
         job: Job<'_>,
@@ -1481,6 +1498,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         mut cached_partials: Option<&mut BTreeMap<i64, Vec<CachedPartial>>>,
         cached_partials_hit: bool,
         failed_partials: Option<&mut BTreeMap<String, u8>>,
+        rebuilding: bool,
+        mut edge_changed: Option<&mut bool>,
     ) -> Result<Step, String> {
         let mut sources = job.sources;
         sources.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
@@ -1544,6 +1563,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     day_partials,
                     cached_partials_hit,
                     failed_partials,
+                    rebuilding,
+                    edge_changed.as_deref_mut(),
                 );
             }
         }
@@ -1802,7 +1823,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         {
             Some(final_key) => {
                 let mut acc = acc.take().ok_or("bundle_acc_missing")?;
-                self.join_hours(&mut acc, job.start, job.unit, true)?;
+                let is_sub_final = parse_name(final_key).is_some_and(|n| n.kind == NameKind::Sub);
+                if !is_sub_final {
+                    let changed =
+                        self.join_hours(&mut acc, job.start, job.unit, true, rebuilding)?;
+                    if let Some(flag) = edge_changed {
+                        *flag |= changed;
+                    }
+                }
                 let body = acc.finish(job.start, job.unit)?;
                 (Some(final_key.to_owned()), vec![body], true)
             }
@@ -2011,7 +2039,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     .unwrap_or(job.start * 1000);
                 let open_key = open_bundle_key(&self.bundles, job.start, end_ms, &sources[..done]);
                 let mut acc = acc.take().ok_or("bundle_acc_missing")?;
-                self.join_hours(&mut acc, job.start, Unit::Hour, false)?;
+                let _ = self.join_hours(&mut acc, job.start, Unit::Hour, false, false)?;
                 let body = acc.finish(job.start, Unit::Hour)?;
                 self.report.bytes_written += body.len() as u64;
                 if self.catalog.version == crate::ingest::catalog::VERSION {
@@ -2130,16 +2158,19 @@ impl<R: Runtime> Ctx<'_, '_, R> {
     }
 
     /// Joins `acc`, about to be written as `hour`'s bundle, to the end of the hour before. A
-    /// `whole` hour first saves its own end for the next one, whose bundle is built after it.
+    /// `whole` hour first saves its own end for the next one, whose bundle is built after it;
+    /// when `rebuilding` is true it deletes a stale `last.bin` if `hour_end` returns `None` and
+    /// reports whether the saved boundary bytes changed.
     fn join_hours<A: Fold>(
         &mut self,
         acc: &mut A,
         hour: i64,
         unit: Unit,
         whole: bool,
-    ) -> Result<(), String> {
+        rebuilding: bool,
+    ) -> Result<bool, String> {
         if seam_calls::<A>(unit, whole) == 0 {
-            return Ok(());
+            return Ok(false);
         }
         if acc.needs_previous_hour() {
             let key = hour_end_key(&self.windows, hour - HOUR_S);
@@ -2150,11 +2181,157 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 Err(error) => return Err(format!("{error}:{}", file_name(&key))),
             }
         }
-        if let Some(end) = whole.then(|| acc.hour_end(hour + HOUR_S)).flatten() {
-            self.report.bytes_written += end.len() as u64;
-            self.store.put(&hour_end_key(&self.windows, hour), end)?;
+        if !whole {
+            return Ok(false);
         }
-        Ok(())
+        let edge_key = hour_end_key(&self.windows, hour);
+        let prev_edge = if rebuilding && self.room(1) {
+            match self.store.get(self.cdn_key, &edge_key, CDN_READ_LIMIT) {
+                Ok(bytes) => bytes,
+                Err(error) if unreadable(&error) => None,
+                Err(error) => return Err(format!("{error}:{}", file_name(&edge_key))),
+            }
+        } else {
+            None
+        };
+        if let Some(end) = acc.hour_end(hour + HOUR_S) {
+            let changed = rebuilding && prev_edge.as_deref() != Some(end.as_slice());
+            self.report.bytes_written += end.len() as u64;
+            self.store.put(&edge_key, end)?;
+            Ok(changed)
+        } else if rebuilding && prev_edge.is_some() && self.room(1) {
+            self.delete_stale(&[edge_key]);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn invalidate_next_hour_shield(&self, state: &mut State, hour: i64) {
+        let next_h = hour + HOUR_S;
+        let has_next = state.hours.contains_key(&next_h)
+            || (self.catalog.version == crate::ingest::catalog::VERSION
+                && self.catalog.hour_bundles.contains_key(&next_h));
+        if has_next {
+            state.hours.remove(&next_h);
+            state.catalog_hours.remove(&next_h);
+            state.dirty.insert(next_h.div_euclid(DAY_S) * DAY_S);
+            state.requeued.insert(next_h, self.now);
+        }
+    }
+
+    fn clear_empty_hour_edge<A: Fold>(&mut self, state: &mut State, hour: i64) {
+        if !A::JOINS_HOURS {
+            return;
+        }
+        if self.room(1) {
+            let edge_key = hour_end_key(&self.windows, hour);
+            self.delete_stale(&[edge_key]);
+        }
+        self.invalidate_next_hour_shield(state, hour);
+    }
+
+    /// Best-effort build of one missing or stale 15-minute reader-facing `sub_bundle=` for `hour`.
+    /// Leaves `last.bin` untouched and stages catalog publication in `self.publication`.
+    fn maybe_build_sub_bundle<A: Fold>(
+        &mut self,
+        state: &mut State,
+        hour: i64,
+        folder: &str,
+        windows: &[String],
+        settled_limit: Option<i64>,
+    ) -> Result<Step, String> {
+        if !A::supports_tree_fold() || self.publication.is_some() {
+            return Ok(Step::Done);
+        }
+        for q_idx in 0..4i64 {
+            let q_start = hour + q_idx * QUARTER_S;
+            let q_end = q_start + QUARTER_S;
+            if settled_limit.is_some_and(|settled| q_end > settled) {
+                continue;
+            }
+            let q_windows: Vec<String> = windows
+                .iter()
+                .filter(|k| {
+                    crate::ingest::catalog::file_bounds(k)
+                        .is_some_and(|(a, b)| a >= q_start && b <= q_end)
+                })
+                .cloned()
+                .collect();
+            if q_windows.len() < SUB_MIN_WINDOWS {
+                continue;
+            }
+            let sub_key = quarter_bundle_key(&self.bundles, q_start, &q_windows);
+            if state.sub_bundles.get(&q_start).is_some_and(|cur| {
+                cur == &sub_key || canonical_matches_logical(&self.bundles, cur, &sub_key)
+            }) {
+                continue;
+            }
+            if self.stop() || self.memory_stop() || !self.room(6) {
+                return Ok(Step::Done);
+            }
+            let sub_folder = format!("{folder}subq-{q_idx}/");
+            let (partials, partial_sizes) = if q_windows.len() > MAX_SOURCES && self.room(1) {
+                match self.list_all(&format!("{sub_folder}partial="), None)? {
+                    Some(listed) => {
+                        let mut ps = Vec::new();
+                        let mut sizes = BTreeMap::new();
+                        for o in listed {
+                            if file_name(&o.key).starts_with("partial=") {
+                                sizes.insert(o.key.clone(), o.size);
+                                ps.push(o.key);
+                            }
+                        }
+                        (ps, sizes)
+                    }
+                    None => return Ok(Step::Pending),
+                }
+            } else {
+                (Vec::new(), BTreeMap::new())
+            };
+            let coverage = (self.catalog.version == crate::ingest::catalog::VERSION).then(|| {
+                crate::ingest::catalog::bundles::Coverage {
+                    file: Default::default(),
+                    start: q_start,
+                    end: q_end,
+                    windows: q_windows.iter().cloned().collect(),
+                    hours: BTreeMap::new(),
+                    hour_window_counts: BTreeMap::new(),
+                    built_generation: self.catalog.generation,
+                }
+            });
+            let step = self.build_with_sizes_inner::<A>(
+                Job {
+                    sources: q_windows,
+                    partials,
+                    final_key: Some(&sub_key),
+                    folder: sub_folder,
+                    start: q_start,
+                    unit: Unit::Hour,
+                    coverage,
+                },
+                None,
+                &partial_sizes,
+                None,
+                false,
+                Some(&mut state.failed_partials),
+                false,
+                None,
+            )?;
+            if let Step::Done = step {
+                if let Some(pub_cov) = self.publication.as_ref() {
+                    let old = state.sub_bundles.insert(q_start, pub_cov.file.key.clone());
+                    self.retire(state, old, Some(&pub_cov.file.key));
+                    return Ok(Step::Pending);
+                }
+                let old = state.sub_bundles.insert(q_start, sub_key.clone());
+                self.retire(state, old, Some(&sub_key));
+                self.report.hours += 1;
+                continue;
+            }
+            return Ok(Step::Pending);
+        }
+        Ok(Step::Done)
     }
 
     fn delete_stale(&mut self, keys: &[String]) -> Vec<String> {
@@ -2236,11 +2413,15 @@ impl<R: Runtime> Ctx<'_, '_, R> {
     /// The missing-file half of [`Ctx::heal`]; `false` when out of budget before it finished.
     fn drop_missing(&mut self, state: &mut State) -> Result<bool, String> {
         let head = &self.catalog;
-        let listed: Vec<crate::ingest::catalog::Reference> =
-            [&head.open_bundles, &head.hour_bundles, &head.day_bundles]
-                .into_iter()
-                .flat_map(|map| map.values().cloned())
-                .collect();
+        let listed: Vec<crate::ingest::catalog::Reference> = [
+            &head.open_bundles,
+            &head.sub_bundles,
+            &head.hour_bundles,
+            &head.day_bundles,
+        ]
+        .into_iter()
+        .flat_map(|map| map.values().cloned())
+        .collect();
         state
             .files
             .retain(|coverage, _| listed.iter().any(|r| &r.key == coverage));
@@ -2288,6 +2469,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             for (reference, file) in &missing {
                 state.files.remove(&reference.key);
                 state.open_bundles.retain(|_, key| key != file);
+                state.sub_bundles.retain(|_, key| key != file);
                 self.store.runtime.admin_event(serde_json::json!({
                     "event": "catalog.bundle_missing_dropped",
                     "file": file,
@@ -2337,6 +2519,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             state.dirty.insert(day);
             state.requeued.insert(day, self.now);
         }
+        if state.publication.is_none() {
+            state.sub_bundles.retain(|q, _| {
+                *q >= next || *q < from || *q < cutoff || self.catalog.sub_bundles.contains_key(q)
+            });
+        }
         state
             .requeued
             .retain(|_, at| self.now - *at < REVISIT_INTERVAL_S);
@@ -2370,6 +2557,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         self.retire(state, had, None);
                         state.hours.remove(&hour);
                         state.dirty.insert(day);
+                        self.clear_empty_hour_edge::<A>(state, hour);
                     }
                     state.inventory = None;
                     state.open_inventories.remove(&hour);
@@ -2386,6 +2574,10 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     state.open_capped.remove(&hour);
                     if let Some(map) = open_partials.as_deref_mut() {
                         map.remove(&hour);
+                    }
+                    if committed.len() >= SUB_BUNDLE_MIN {
+                        return self
+                            .maybe_build_sub_bundle::<A>(state, hour, &folder, &committed, None);
                     }
                     return Ok(Step::Done);
                 }
@@ -2445,6 +2637,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 self.retire(state, had, None);
                 state.hours.remove(&hour);
                 state.dirty.insert(day);
+                self.clear_empty_hour_edge::<A>(state, hour);
             }
             state.inventory = None;
             state.open_inventories.remove(&hour);
@@ -2462,6 +2655,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if let Some(map) = open_partials.as_deref_mut() {
                 map.remove(&hour);
             }
+            if windows.len() >= SUB_BUNDLE_MIN {
+                return self.maybe_build_sub_bundle::<A>(state, hour, &folder, &windows, None);
+            }
             return Ok(Step::Done);
         }
         let coverage = (self.catalog.version == crate::ingest::catalog::VERSION).then(|| {
@@ -2476,6 +2672,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
         });
         let bytes_before = self.report.bytes_written;
+        let rebuilding = had.is_some();
+        let mut edge_changed = false;
         let step = match self.build_with_sizes_and_failures::<A>(
             Job {
                 sources: windows,
@@ -2489,6 +2687,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             None,
             &partial_sizes,
             &mut state.failed_partials,
+            rebuilding,
+            Some(&mut edge_changed),
         ) {
             Ok(step) => step,
             Err(err) => {
@@ -2508,6 +2708,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             self.retire(state, prev_open, Some(&key));
             state.hours.insert(hour, key);
             state.dirty.insert(day);
+            if edge_changed {
+                self.invalidate_next_hour_shield(state, hour);
+            }
             self.report.hours += 1;
             if self.publication.is_some() {
                 return Ok(Step::Pending);
@@ -2566,7 +2769,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     crate::ingest::catalog::file_bounds(k).is_some_and(|(_, end)| end <= settled)
                 })
                 .count();
-            if foldable.saturating_sub(open_covered) < OPEN_BUNDLE_MIN {
+            if foldable.saturating_sub(open_covered) < self.open_bundle_min()
+                && !state.open_capped.contains_key(&hour)
+            {
                 return Ok(Step::Done);
             }
             let (partials, partial_sizes, cached_partials) = if let Some(cached) = open_partials
@@ -2670,6 +2875,17 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         // Progress, not proof: a late window sorting inside the snapshot's coverage must not
         // send the snapshot back to zero, since readers check its exact coverage themselves.
         let open_covered = open_bundle_covered(state, hour, windows.len());
+        let is_sub_eligible = A::supports_tree_fold();
+        let sub_windows_snapshot = is_sub_eligible.then(|| windows.clone());
+        let sub_folder_base = folder.clone();
+        let open_capped_or_large = is_sub_eligible
+            && (state.open_capped.contains_key(&hour)
+                || partials.iter().any(|k| {
+                    parse_name(k).is_some_and(|n| n.kind == NameKind::Partial)
+                        && (has_multipart_partial(k, &partials)
+                            || linear_partial_bytes(k, &partial_sizes) >= PARTIAL_PART_LIMIT as u64)
+                })
+                || windows.len() >= SUB_BUNDLE_MIN);
         let step = self.build_with_sizes_inner::<A>(
             Job {
                 sources: windows,
@@ -2690,6 +2906,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             open_partials,
             cached_partials,
             None,
+            false,
+            None,
         )?;
         if let (Step::Done, Some(check), Some(keys)) = (&step, check, window_keys) {
             if let Some(marker) = check.marker.clone() {
@@ -2704,6 +2922,19 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 };
                 check.checks.insert(hour, entry.clone());
                 check.pending_cache.push((hour, entry));
+            }
+        }
+        if matches!(step, Step::Done)
+            && (open_capped_or_large || state.open_capped.contains_key(&hour))
+        {
+            if let Some(all_windows) = sub_windows_snapshot {
+                return self.maybe_build_sub_bundle::<A>(
+                    state,
+                    hour,
+                    &sub_folder_base,
+                    &all_windows,
+                    Some(settled),
+                );
             }
         }
         Ok(step)
@@ -2916,6 +3147,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             &partial_sizes,
             day_partials.as_deref_mut(),
             cached_partials_hit,
+            None,
+            false,
             None,
         ) {
             Ok(step) => step,
@@ -3775,6 +4008,23 @@ fn bundle_datasets_inner<R: Runtime>(
     let led = |record: Option<&crate::admin::Record>| {
         record.and_then(|r| r.value["led"].as_i64()).unwrap_or(0)
     };
+    if let Some(cache) = pass_cache.as_deref_mut() {
+        let enabled_names: Vec<&str> = [
+            request_enabled.then_some(TABLE),
+            cmcd_enabled.then_some(CMCD_TABLE),
+            rum_enabled.then_some(RUM_TABLE),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !enabled_names.is_empty()
+            && enabled_names
+                .iter()
+                .all(|name| cache.attempted_datasets.contains(*name))
+        {
+            cache.attempted_datasets.clear();
+        }
+    }
     let order_led = |name: &str, slot: &Option<Option<crate::admin::Record>>| match slot.as_ref() {
         Some(rec) => led(rec.as_ref()),
         None => pass_cache
@@ -3826,7 +4076,7 @@ fn bundle_datasets_inner<R: Runtime>(
     };
     let follows = |prev: &Result<BundleReport, String>| {
         prev.as_ref()
-            .is_ok_and(|r| r.stopped.is_none() && !r.more_pending)
+            .is_ok_and(|r| r.stopped.is_none() && r.cas_conflicts == 0)
             && runtime.admin_remaining_calls() >= reserve + min_calls
             && runtime.vcpu_ms() < VCPU_STOP_MS / 2
             && !memory_exceeded()
@@ -4066,13 +4316,15 @@ fn bundle_datasets_inner<R: Runtime>(
                 report.as_ref().is_ok_and(|r| r.more_pending),
             );
             match &report {
-                Ok(r) if r.cas_conflicts > 0 => {
+                Ok(r) if r.cas_conflicts > 0 || (r.more_pending && r.stopped.is_some()) => {
                     c.attempted_datasets.insert(dataset_name.to_owned());
                 }
                 Ok(_) => {
                     c.attempted_datasets.remove(dataset_name);
                 }
-                Err(_) => {}
+                Err(_) => {
+                    c.attempted_datasets.insert(dataset_name.to_owned());
+                }
             }
         }
         let active = report_active(&report);
@@ -4203,8 +4455,8 @@ fn merge_failed_partials(
 }
 
 fn changed_bundle_days(
-    orig: [&BTreeMap<i64, String>; 3],
-    current: [&BTreeMap<i64, String>; 3],
+    orig: [&BTreeMap<i64, String>; 4],
+    current: [&BTreeMap<i64, String>; 4],
 ) -> BTreeSet<i64> {
     let mut days = BTreeSet::new();
     for (before, after) in orig.into_iter().zip(current) {
@@ -4226,10 +4478,13 @@ fn record_published_file(
     state: &mut State,
     committed: &crate::ingest::catalog::Head,
     is_open_pub: bool,
+    is_sub_pub: bool,
     publication: &crate::ingest::catalog::bundles::Coverage,
 ) {
     let published_ref = if is_open_pub {
         committed.open_bundles.get(&publication.start)
+    } else if is_sub_pub {
+        committed.sub_bundles.get(&publication.start)
     } else if publication.end - publication.start == DAY_S {
         committed.day_bundles.get(&publication.start)
     } else {
@@ -4239,18 +4494,21 @@ fn record_published_file(
         state
             .files
             .insert(reference.key.clone(), publication.file.key.clone());
-        if !is_open_pub && publication.end - publication.start == DAY_S {
+        if !is_open_pub && !is_sub_pub && publication.end - publication.start == DAY_S {
             state
                 .day_counts_checked
                 .insert(publication.start, reference.key.clone());
         }
     }
-    let total_listed =
-        committed.open_bundles.len() + committed.hour_bundles.len() + committed.day_bundles.len();
+    let total_listed = committed.open_bundles.len()
+        + committed.sub_bundles.len()
+        + committed.hour_bundles.len()
+        + committed.day_bundles.len();
     if state.files.len() > total_listed {
         let listed: BTreeSet<&str> = committed
             .open_bundles
             .values()
+            .chain(committed.sub_bundles.values())
             .chain(committed.hour_bundles.values())
             .chain(committed.day_bundles.values())
             .map(|r| r.key.as_str())
@@ -4322,6 +4580,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
     let orig_failed_partials = state.failed_partials.clone();
     let orig_bundles = (
         state.open_bundles.clone(),
+        state.sub_bundles.clone(),
         state.hours.clone(),
         state.days.clone(),
     );
@@ -4335,13 +4594,14 @@ pub(super) fn run<R: Runtime, A: Fold>(
     let had_publication = state.publication.is_some();
     if let Some(publication) = state.publication.clone() {
         let publication = &publication;
-        let is_open_pub =
-            parse_name(&publication.file.key).is_some_and(|name| name.kind == NameKind::Open);
+        let pub_kind = parse_name(&publication.file.key).map(|name| name.kind);
+        let is_open_pub = pub_kind == Some(NameKind::Open);
+        let is_sub_pub = pub_kind == Some(NameKind::Sub);
         let clear_closed_inventory =
             |state: &mut State,
              open_partials: &mut Option<&mut BTreeMap<i64, Vec<CachedPartial>>>,
              day_partials: &mut Option<&mut BTreeMap<i64, Vec<CachedPartial>>>| {
-                if !is_open_pub {
+                if !is_open_pub && !is_sub_pub {
                     state.inventory = None;
                     if publication.end - publication.start == HOUR_S {
                         state.open_inventories.remove(&publication.start);
@@ -4369,7 +4629,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
                 fresh_wm,
             )) => {
                 state.committed = committed.generation;
-                record_published_file(&mut state, &committed, is_open_pub, publication);
+                record_published_file(&mut state, &committed, is_open_pub, is_sub_pub, publication);
                 published_catalog = Some(committed);
                 if let Some(rec) = fresh_wm {
                     *watermark_cache = Some(Some(rec));
@@ -4681,13 +4941,8 @@ pub(super) fn run<R: Runtime, A: Fold>(
         if let (Some(settled), false) = (settled, held) {
             let mut open = next;
             while open <= now {
-                let open_stop = if ctx.is_small_dataset() {
-                    stop_or_memory(ctx) || (ctx.report.stopped.is_none() && ctx.memory_stop())
-                } else {
-                    ctx.report.stopped.is_some()
-                        || ctx.report.bytes_written > 0
-                        || ctx.memory_stop()
-                };
+                let open_stop =
+                    stop_or_memory(ctx) || (ctx.report.stopped.is_none() && ctx.memory_stop());
                 if open_stop {
                     if ctx.report.stopped.is_none() && ctx.memory_stop() {
                         ctx.report.stopped = Some("heap");
@@ -4945,13 +5200,14 @@ pub(super) fn run<R: Runtime, A: Fold>(
         ctx.report.more_pending = true;
     }
     if let Some(publication) = ctx.publication.take() {
-        let is_open_pub =
-            parse_name(&publication.file.key).is_some_and(|name| name.kind == NameKind::Open);
+        let pub_kind = parse_name(&publication.file.key).map(|name| name.kind);
+        let is_open_pub = pub_kind == Some(NameKind::Open);
+        let is_sub_pub = pub_kind == Some(NameKind::Sub);
         let clear_closed_inventory =
             |state: &mut State,
              open_partials: &mut Option<&mut BTreeMap<i64, Vec<CachedPartial>>>,
              day_partials: &mut Option<&mut BTreeMap<i64, Vec<CachedPartial>>>| {
-                if !is_open_pub {
+                if !is_open_pub && !is_sub_pub {
                     state.inventory = None;
                     if publication.end - publication.start == HOUR_S {
                         state.open_inventories.remove(&publication.start);
@@ -4987,20 +5243,29 @@ pub(super) fn run<R: Runtime, A: Fold>(
                     fresh_wm,
                 )) => {
                     state.committed = committed.generation;
-                    record_published_file(&mut state, &committed, is_open_pub, &publication);
+                    record_published_file(
+                        &mut state,
+                        &committed,
+                        is_open_pub,
+                        is_sub_pub,
+                        &publication,
+                    );
                     ctx.catalog = committed;
                     if let Some(rec) = fresh_wm {
                         *watermark_cache = Some(Some(rec));
                     } else {
                         *watermark_cache = None;
                     }
-                    if is_open_pub {
+                    if is_open_pub || is_sub_pub {
                         ctx.report.hours += 1;
                     }
                     state.publication = None;
                     clear_closed_inventory(&mut state, &mut open_partials, &mut day_partials);
                     let mut open_left = false;
                     match pub_origin {
+                        _ if is_sub_pub => {
+                            open_left = true;
+                        }
                         Some(PubOrigin::ForwardHour(h)) => {
                             next = h + HOUR_S;
                             state.next_hour = Some(next);
@@ -5172,6 +5437,9 @@ pub(super) fn run<R: Runtime, A: Fold>(
         .open_bundles
         .retain(|h, _| *h >= keep_from || dirty.contains(&(h.div_euclid(DAY_S) * DAY_S)));
     state
+        .sub_bundles
+        .retain(|q, _| *q >= keep_from || dirty.contains(&(q.div_euclid(DAY_S) * DAY_S)));
+    state
         .open_inventories
         .retain(|h, _| *h >= next && *h <= now + HOUR_S);
     state
@@ -5223,10 +5491,15 @@ pub(super) fn run<R: Runtime, A: Fold>(
         state.led = now;
         changed = true;
     }
-    let (orig_open, orig_hours, orig_days) = orig_bundles;
+    let (orig_open, orig_subs, orig_hours, orig_days) = orig_bundles;
     for day in changed_bundle_days(
-        [&orig_open, &orig_hours, &orig_days],
-        [&state.open_bundles, &state.hours, &state.days],
+        [&orig_open, &orig_subs, &orig_hours, &orig_days],
+        [
+            &state.open_bundles,
+            &state.sub_bundles,
+            &state.hours,
+            &state.days,
+        ],
     ) {
         let _ = runtime.core_cache_purge(&bundle_list_surrogate(
             &store.service.service_id,
@@ -8709,6 +8982,8 @@ mod tests {
                 None,
                 &BTreeMap::new(),
                 &mut failed,
+                false,
+                None,
             )
             .unwrap();
         assert!(matches!(step, Step::Pending));
@@ -9928,11 +10203,13 @@ mod tests {
             changed_bundle_days(
                 [
                     &BTreeMap::new(),
+                    &BTreeMap::new(),
                     &BTreeMap::from([(day0, "h0".into()), (day1, "h1".into())]),
                     &BTreeMap::from([(day0, "d0".into())]),
                 ],
                 [
                     &BTreeMap::from([(day1 + HOUR_S, "o1".into())]),
+                    &BTreeMap::new(),
                     &BTreeMap::from([(day0, "h0".into()), (day1, "h1-new".into())]),
                     &BTreeMap::from([(day0, "d0".into())]),
                 ],
@@ -9943,10 +10220,12 @@ mod tests {
             changed_bundle_days(
                 [
                     &BTreeMap::new(),
+                    &BTreeMap::new(),
                     &BTreeMap::from([(day0, "h0".into())]),
                     &BTreeMap::new(),
                 ],
                 [
+                    &BTreeMap::new(),
                     &BTreeMap::new(),
                     &BTreeMap::from([(day0, "h0".into()), (day1, "h1".into())]),
                     &BTreeMap::new(),
@@ -10555,7 +10834,7 @@ mod tests {
                 .filter(|k| k.starts_with(&bundles) && k.contains("open_bundle="))
                 .cloned()
                 .collect();
-            if expect_both {
+            if expect_both || dataset == TABLE {
                 assert!(
                     !report.more_pending,
                     "{dataset} should finish both open hours in one pass"
@@ -11558,6 +11837,8 @@ mod tests {
                     None,
                     false,
                     None,
+                    false,
+                    None,
                 )
                 .unwrap();
             let cdn_gets = rt.cdn_gets.borrow().clone();
@@ -12148,6 +12429,114 @@ mod tests {
     }
 
     #[test]
+    fn rebuilding_hour_deletes_stale_edge_and_invalidates_next_hour_across_midnight() {
+        struct EdgeFold {
+            emit_edge: Option<Vec<u8>>,
+        }
+        impl Fold for EdgeFold {
+            const JOINS_HOURS: bool = true;
+            fn fresh(_: Unit) -> Self {
+                Self {
+                    emit_edge: Some(b"new-edge".to_vec()),
+                }
+            }
+            fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+                if bytes == b"empty-edge" {
+                    self.emit_edge = None;
+                } else {
+                    self.emit_edge = Some(bytes);
+                }
+                Ok(())
+            }
+            fn prune_state(&mut self) {}
+            fn encode(&self) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+            fn decode(_: &[u8], _: Unit) -> Result<Self, String> {
+                Ok(Self::fresh(Unit::Hour))
+            }
+            fn hour_end(&self, _: i64) -> Option<Vec<u8>> {
+                self.emit_edge.clone()
+            }
+            fn finish(self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+                Ok(b"bundle".to_vec())
+            }
+            fn layout() -> String {
+                "edge-fold".into()
+            }
+        }
+        let h23 = DAY + 23 * HOUR_S;
+        let h00_next = h23 + HOUR_S;
+        let svc = test_service();
+        let rt = RunRt::new((h00_next + 3600) as u64, 64);
+        let windows = "processed/summary/request/";
+        let bundles = "processed/summary_bundle/request/";
+        let w_key = format!(
+            "{windows}{}summary={h23}-{}-r1-n1.parquet",
+            hour_dir(h23),
+            h23 + 60
+        );
+        let edge_key = hour_end_key(windows, h23);
+        rt.objects
+            .borrow_mut()
+            .insert(w_key, b"empty-edge".to_vec());
+        rt.objects
+            .borrow_mut()
+            .insert(edge_key.clone(), b"old-edge".to_vec());
+        let mut state = State {
+            hours: BTreeMap::from([
+                (
+                    h23,
+                    format!(
+                        "{bundles}{}hour_bundle=23-c1-n1-h0000000000000000.parquet",
+                        day_dir(h23)
+                    ),
+                ),
+                (
+                    h00_next,
+                    format!(
+                        "{bundles}{}hour_bundle=00-c1-n1-h0000000000000000.parquet",
+                        day_dir(h00_next)
+                    ),
+                ),
+            ]),
+            ..State::default()
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "ck",
+            reserve: 2,
+            windows: windows.into(),
+            bundles: bundles.into(),
+            marker: "summary=",
+            now: h00_next + 3600,
+            present: HashMap::from([(DAY, BTreeSet::from([h23]))]),
+            prefetched_lists: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: crate::ingest::catalog::Head::default(),
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+            entry_vcpu_ms: 0,
+        };
+        let step = ctx.hour::<EdgeFold>(&mut state, h23, None).unwrap();
+        assert!(matches!(step, Step::Done));
+        assert!(!rt.objects.borrow().contains_key(&edge_key));
+        assert!(!state.hours.contains_key(&h00_next));
+        assert!(state.requeued.contains_key(&h00_next));
+        assert!(state.dirty.contains(&(DAY + DAY_S)));
+    }
+
+    #[test]
     fn open_hour_cached_partials_retain_sizes_and_stop_at_partial_part_limit() {
         use super::super::partial_io::{pack_partial_chunks, unpack_partial, PACKED_HEAD};
 
@@ -12308,6 +12697,8 @@ mod tests {
         rt.remaining.set(64);
         ctx.report = BundleReport::default();
         ctx.publication = None;
+        // Turn 2: linear partial at PARTIAL_PART_LIMIT is NOT fetched/decoded, and instead of
+        // freezing the open hour forever, a settled quarter-hour `sub_bundle=` makes progress.
         let step = ctx
             .open_hour_with_check::<LargeOpenFold>(
                 &mut state,
@@ -12317,18 +12708,24 @@ mod tests {
                 Some(&mut open_partials),
             )
             .unwrap();
-        assert!(matches!(step, Step::Done));
+        assert!(matches!(step, Step::Pending));
         assert_eq!(rt.partial_lists.get(), 1);
-        assert_eq!(ctx.report.sources, 0);
-        assert_eq!(ctx.report.bytes_written, 0);
-        assert_eq!(ctx.report.partials, 0);
-        assert!(ctx.publication.is_none());
+        assert!(ctx
+            .publication
+            .as_ref()
+            .is_some_and(|p| p.file.key.contains("sub_bundle=08-00-")));
+        assert!(!rt
+            .objects
+            .borrow()
+            .keys()
+            .any(|k| k == &cached[0].key && ctx.report.partials > 0));
 
         // Turn 3: legacy sizeless cached entry triggers a single re-LIST to recover sizes and
-        // still stops at PARTIAL_PART_LIMIT instead of passing empty partial_sizes.
+        // avoids re-encoding the oversized linear partial while keeping `sub_bundle=` progress.
         let legacy: Vec<CachedPartial> =
             serde_json::from_value(serde_json::json!([cached[0].key.clone()])).unwrap();
         open_partials.insert(HOUR, legacy);
+        state.sub_bundles.clear();
         rt.remaining.set(64);
         ctx.report = BundleReport::default();
         ctx.publication = None;
@@ -12341,10 +12738,12 @@ mod tests {
                 Some(&mut open_partials),
             )
             .unwrap();
-        assert!(matches!(step, Step::Done));
+        assert!(matches!(step, Step::Pending));
         assert_eq!(rt.partial_lists.get(), 2);
-        assert_eq!(ctx.report.sources, 0);
-        assert_eq!(ctx.report.bytes_written, 0);
+        assert!(ctx
+            .publication
+            .as_ref()
+            .is_some_and(|p| p.file.key.contains("sub_bundle=08-00-")));
         assert_eq!(
             open_partials.get(&HOUR).unwrap()[0].size,
             Some(PARTIAL_PART_LIMIT as u64)
@@ -13294,5 +13693,108 @@ mod tests {
         let inact_after: State =
             serde_json::from_value(rt_inact.kv.borrow()[STATE_KEY].1.clone()).unwrap();
         assert!(!inact_after.retire.contains_key(&canonical_day_key));
+    }
+
+    #[test]
+    fn catalog_cmcd_open_hour_uses_dataset_open_bundle_min() {
+        struct TinyFold;
+        impl Fold for TinyFold {
+            fn fresh(_: Unit) -> Self {
+                Self
+            }
+            fn fold_source(&mut self, _: Vec<u8>) -> Result<(), String> {
+                Ok(())
+            }
+            fn prune_state(&mut self) {}
+            fn encode(&self) -> Result<Vec<u8>, String> {
+                Ok(b"p".to_vec())
+            }
+            fn decode(_: &[u8], _: Unit) -> Result<Self, String> {
+                Ok(Self)
+            }
+            fn finish(self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+                Ok(b"b".to_vec())
+            }
+            fn layout() -> String {
+                "tiny-cmcd".into()
+            }
+        }
+        let svc = test_service();
+        let rt = RunRt::new((HOUR + 600) as u64, 64);
+        let windows = "processed/request/cmcd_summary/";
+        let bundles = "processed/summary_bundle/cmcd_summary/";
+        let w0 = format!(
+            "{windows}{}window={HOUR}-{}-r1-n1.parquet",
+            hour_dir(HOUR),
+            HOUR + 60
+        );
+        let w1 = format!(
+            "{windows}{}window={}-{}-r1-n1.parquet",
+            hour_dir(HOUR),
+            HOUR + 60,
+            HOUR + 120
+        );
+        rt.objects.borrow_mut().insert(w0.clone(), b"w".to_vec());
+        rt.objects.borrow_mut().insert(w1.clone(), b"w".to_vec());
+        let mut state = State {
+            open_inventories: BTreeMap::from([(
+                HOUR,
+                crate::ingest::catalog::bundles::Inventory {
+                    hour: HOUR,
+                    reset_generation: None,
+                    generation: 1,
+                    current: None,
+                    windows: BTreeSet::from([w0, w1]),
+                    closed: false,
+                    visited_blocks: BTreeSet::new(),
+                    pending_windows: BTreeSet::new(),
+                    walk_head: None,
+                    prior_visited: BTreeSet::new(),
+                    prior_current: None,
+                    synced_head: None,
+                    synced_blocks: BTreeSet::new(),
+                },
+            )]),
+            ..State::default()
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "ck",
+            reserve: 2,
+            windows: windows.into(),
+            bundles: bundles.into(),
+            marker: "window=",
+            now: HOUR + 600,
+            present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: crate::ingest::catalog::Head {
+                version: crate::ingest::catalog::VERSION,
+                generation: 1,
+                ..Default::default()
+            },
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+            entry_vcpu_ms: 0,
+        };
+        // Only 2 settled windows exist: CMCD_OPEN_BUNDLE_MIN (2) must publish instead of waiting for OPEN_BUNDLE_MIN (6).
+        let step = ctx
+            .open_hour_with_check::<TinyFold>(&mut state, HOUR, HOUR + 600, None, None)
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert!(ctx
+            .publication
+            .as_ref()
+            .is_some_and(|p| p.file.key.contains("open_bundle=")));
     }
 }

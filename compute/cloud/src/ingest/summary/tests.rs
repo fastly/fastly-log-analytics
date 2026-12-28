@@ -4922,4 +4922,98 @@ mod accessor_tests {
             );
         }
     }
+
+    #[test]
+    fn weighted_sample_deduplicates_by_key_and_ip_win_excludes_benign_ips() {
+        use crate::ingest::summary::INS_IP_K;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let n_benign = INS_IP_K + 10;
+        let mut ts = Vec::with_capacity(n_benign + 3);
+        let mut ips = Vec::with_capacity(n_benign + 3);
+        let mut urls = Vec::with_capacity(n_benign + 3);
+        let mut statuses = Vec::with_capacity(n_benign + 3);
+        let mut ttfbs = Vec::with_capacity(n_benign + 3);
+        let mut probs = Vec::with_capacity(n_benign + 3);
+        let mut req_ids = Vec::with_capacity(n_benign + 3);
+        for i in 0..n_benign {
+            ts.push(t0 + (i as i64 % 60) * 1000);
+            ips.push(format!("198.51.100.{}", i));
+            urls.push("/ok".to_string());
+            statuses.push(200i64);
+            ttfbs.push(None::<f64>);
+            probs.push(1.0f64);
+            req_ids.push(None::<String>);
+        }
+        // Weighted row with ttfb must occupy only 1 sample slot, not 10.
+        ts.push(t0 + 1000);
+        ips.push("192.0.2.50".to_string());
+        urls.push("/weighted".to_string());
+        statuses.push(200);
+        ttfbs.push(Some(0.05));
+        probs.push(0.1);
+        req_ids.push(Some("weighted-req".to_string()));
+        // Mixed benign + 404 IP retains its full-window total_reqs (2).
+        ts.push(t0 + 2000);
+        ips.push("203.0.113.7".to_string());
+        urls.push("/good".to_string());
+        statuses.push(200);
+        ttfbs.push(None);
+        probs.push(1.0);
+        req_ids.push(None);
+        ts.push(t0 + 3000);
+        ips.push("203.0.113.7".to_string());
+        urls.push("/missing".to_string());
+        statuses.push(404);
+        ttfbs.push(None);
+        probs.push(1.0);
+        req_ids.push(None);
+
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "timestamp",
+                Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")) as ArrayRef,
+            ),
+            ("ip", Arc::new(StringArray::from(ips))),
+            ("url", Arc::new(StringArray::from(urls))),
+            ("status", Arc::new(Int64Array::from(statuses))),
+            ("ttfb", Arc::new(Float64Array::from(ttfbs))),
+            ("sample_prob", Arc::new(Float64Array::from(probs))),
+            ("req_id", Arc::new(StringArray::from(req_ids))),
+        ])
+        .unwrap();
+        let bytes = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut sample_keys = Vec::new();
+        let mut ip_win_rows = Vec::new();
+        let mut ip_win_truncated = None;
+        for rb in reader {
+            let rb = rb.unwrap();
+            let b = col::<StringArray>(&rb, "bundle").unwrap();
+            let f = col::<StringArray>(&rb, "field").unwrap();
+            let v = col::<StringArray>(&rb, "value").unwrap();
+            let sk = col::<Int64Array>(&rb, "sample_key").unwrap();
+            let tot = col::<Int64Array>(&rb, "ip_total_reqs").unwrap();
+            let tr = col::<arrow_array::BooleanArray>(&rb, "truncated").unwrap();
+            for r in 0..rb.num_rows() {
+                match b.value(r) {
+                    "sample" => sample_keys.push(sk.value(r)),
+                    "ins_ip" if f.value(r) == "ip_win" => {
+                        ip_win_rows.push((v.value(r).to_owned(), tot.value(r)));
+                    }
+                    "dim_totals" if v.value(r) == "ins_ip" && f.value(r) == "ip_win" => {
+                        ip_win_truncated = Some(tr.value(r));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(sample_keys.len(), 1);
+        assert_eq!(ip_win_truncated, Some(false));
+        assert_eq!(ip_win_rows, vec![("203.0.113.7".to_string(), 2)]);
+    }
 }

@@ -1446,11 +1446,33 @@ fn push_day_summary_files(
                 files.push(summary_entry(
                     "hour", object, start, end, name.rows, name.count,
                 ));
-            }
-            for object in ws.iter().filter(|o| view.windows.contains(&o.key)) {
-                let (a, b, rows) = summary_window_marked(marker, &object.key).expect("retained");
-                if a < to && b > from {
-                    files.push(summary_entry("window", object, a, b, rows, 1));
+                for object in ws.iter().filter(|o| view.windows.contains(&o.key)) {
+                    let (a, b, rows) =
+                        summary_window_marked(marker, &object.key).expect("retained");
+                    if a < to && b > from {
+                        files.push(summary_entry("window", object, a, b, rows, 1));
+                    }
+                }
+            } else {
+                let sub_view = bundle::sub_views_marked(marker, *hour, ws, bundles, at, from, to);
+                for (q_start, key) in &sub_view.bundles {
+                    let object = bundles.iter().find(|o| &o.key == key).expect("listed");
+                    let name = bundle::parse_name(key).expect("a sub bundle");
+                    files.push(summary_entry(
+                        "hour",
+                        object,
+                        *q_start,
+                        *q_start + bundle::QUARTER_S,
+                        name.rows,
+                        name.count,
+                    ));
+                }
+                for object in ws.iter().filter(|o| sub_view.windows.contains(&o.key)) {
+                    let (a, b, rows) =
+                        summary_window_marked(marker, &object.key).expect("retained");
+                    if a < to && b > from {
+                        files.push(summary_entry("window", object, a, b, rows, 1));
+                    }
                 }
             }
         }

@@ -1363,7 +1363,7 @@ fn a_pruned_hour_writes_the_same_bundle() {
     assert!(compacted.groups[group_index("assets").unwrap()].contains_key("asset_status"));
     assert_eq!(
         content_hash(&bundle),
-        "ef853367b497e968f25f5278b45ae607d220a8ac69b24f80f2da7d68b9c745c7"
+        "c60a56fc8b8dedeec3409e0d843c58a02897b11142faad34bff7b983ed8fa9e9"
     );
     let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
     assert!(resumed.groups[source_group].contains_key("!probe_url:errors_v1"));
@@ -3116,8 +3116,8 @@ fn ins_ip_win_and_field_ip_totals_roundtrip_partial_and_gate_older_sources() {
     assert!(has_row(&clean_bundle, "field_ip_totals", "ja4"));
     assert!(has_row(&clean_bundle, "all_fields_ip", "ja4"));
 
-    // 2. Mixing with a legacy v3 summary gates ip_win and ja4/ja3 IP sketches out,
-    // while retaining ins_ip/ip and tls_ciphers_sha.
+    // 2. Mixing with a legacy v3 summary gates ip_win and ja4/ja3/tls_ciphers_sha IP sketches out,
+    // while retaining ins_ip/ip.
     let mixed_bundle = merge(
         &[new_win.as_slice(), legacy_win.as_slice()],
         start,
@@ -3128,7 +3128,12 @@ fn ins_ip_win_and_field_ip_totals_roundtrip_partial_and_gate_older_sources() {
     assert!(!has_row(&mixed_bundle, "ins_ip", "ip_win"));
     assert!(!has_row(&mixed_bundle, "field_ip_totals", "ja4"));
     assert!(!has_row(&mixed_bundle, "all_fields_ip", "ja4"));
-    assert!(has_row(&mixed_bundle, "all_fields_ip", "tls_ciphers_sha"));
+    assert!(!has_row(
+        &mixed_bundle,
+        "field_ip_totals",
+        "tls_ciphers_sha"
+    ));
+    assert!(!has_row(&mixed_bundle, "all_fields_ip", "tls_ciphers_sha"));
 }
 
 #[test]
@@ -5718,7 +5723,14 @@ impl TreeHour {
             settled: self.start + 3_600,
             cached_partials: false,
         });
-        let step = ctx.build_with_sizes_and_failures::<Acc>(job, open, sizes, failed_partials)?;
+        let step = ctx.build_with_sizes_and_failures::<Acc>(
+            job,
+            open,
+            sizes,
+            failed_partials,
+            false,
+            None,
+        )?;
         Ok((step, ctx.report))
     }
 
@@ -8148,4 +8160,115 @@ fn filtered_sec_header_ip_keeps_top_20_per_status_across_merge() {
         assert!(!s200.contains(r#"["200","10.200.0.0"]"#));
         assert!(!s404.contains(r#"["404","10.404.0.0"]"#));
     }
+}
+
+#[test]
+fn quarter_sub_bundle_key_and_sub_views_marked_handle_edges_and_straddlers() {
+    use crate::ingest::storage::Object;
+    let day = 1_800_000_000 - 1_800_000_000 % 86_400;
+    let h07 = day + 7 * 3600;
+    let q1_start = h07 + 900;
+    let mk_win = |a: i64, b: i64, tag: &str| Object {
+        key: format!(
+            "processed/summary/request/{}hour=07/summary={a}-{b}-{tag}-n5.parquet",
+            day_dir(h07)
+        ),
+        size: 100,
+        last_modified: Some("2027-01-15T07:30:00Z".into()),
+    };
+    let w_q0 = mk_win(h07, h07 + 300, "a");
+    let w_straddle = mk_win(h07 + 840, h07 + 960, "s");
+    let w_q1_a = mk_win(q1_start, q1_start + 300, "b");
+    let w_q1_b = mk_win(q1_start + 300, q1_start + 600, "c");
+    let w_q1_late = Object {
+        key: format!(
+            "processed/summary/request/{}hour=07/summary={}-{}-late-n5.parquet",
+            day_dir(h07),
+            q1_start + 600,
+            q1_start + 900
+        ),
+        size: 100,
+        last_modified: Some("2027-01-15T07:35:00Z".into()),
+    };
+    let q1_key = quarter_bundle_key(
+        "processed/summary_bundle/request/",
+        q1_start,
+        &[w_q1_a.key.clone(), w_q1_b.key.clone()],
+    );
+    let parsed = parse_name(&q1_key).unwrap();
+    assert_eq!(parsed.kind, NameKind::Sub);
+    assert_eq!(parsed.unit, 7);
+    assert_eq!(parsed.minute, Some(15));
+    assert_eq!(parsed.count, 2);
+    assert!(parse_name("processed/summary_bundle/request/year=2027/month=01/day=15/sub_bundle=07-10-c1-n1-h0000000000000000.parquet").is_none());
+    assert!(parse_name("processed/summary_bundle/request/year=2027/month=01/day=15/sub_bundle=24-00-c1-n1-h0000000000000000.parquet").is_none());
+    let sub_obj = Object {
+        key: q1_key.clone(),
+        size: 500,
+        last_modified: Some("2027-01-15T07:31:00Z".into()),
+    };
+    let view = sub_views_marked(
+        "summary=",
+        7,
+        &[
+            w_q0.clone(),
+            w_straddle.clone(),
+            w_q1_a,
+            w_q1_b,
+            w_q1_late.clone(),
+        ],
+        &[sub_obj],
+        day,
+        h07 + 120,
+        h07 + 3600,
+    );
+    assert_eq!(view.bundles, vec![(q1_start, q1_key)]);
+    assert_eq!(view.windows, vec![w_q0.key, w_straddle.key, w_q1_late.key]);
+}
+
+#[test]
+fn merge_deduplicates_sample_rows_even_under_sample_k() {
+    let start = 1_800_000_000i64;
+    let schema = convert::RequestSchema::new(Vec::new());
+    let lines = [
+        serde_json::json!({
+            "timestamp": "2027-01-15T08:00:01Z",
+            "ip": "192.0.2.1",
+            "url": "/dup",
+            "ttfb": 0.05,
+            "req_id": "same-req-id"
+        })
+        .to_string(),
+        serde_json::json!({
+            "timestamp": "2027-01-15T08:00:02Z",
+            "ip": "192.0.2.2",
+            "url": "/other",
+            "ttfb": 0.06,
+            "req_id": "other-req-id"
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let gz = zstd::stream::encode_all(lines.as_bytes(), 1).unwrap();
+    let converted = convert::convert_object_capped(&gz, 300, start, u64::MAX, &schema).unwrap();
+    let batch = converted.windows.into_values().next().unwrap();
+    let win = summary::write_summary(&[&batch], start).unwrap();
+    let merged = merge(&[&win, &win], start, Unit::Hour).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(merged))
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut keys = Vec::new();
+    for rb in reader {
+        let rb = rb.unwrap();
+        let b = crate::ingest::arrow::col::<StringArray>(&rb, "bundle").unwrap();
+        let sk = crate::ingest::arrow::col::<Int64Array>(&rb, "sample_key").unwrap();
+        for i in 0..rb.num_rows() {
+            if b.value(i) == "sample" {
+                keys.push(sk.value(i));
+            }
+        }
+    }
+    assert_eq!(keys.len(), 2);
+    assert_ne!(keys[0], keys[1]);
 }

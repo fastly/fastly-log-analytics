@@ -220,6 +220,7 @@ fn seed_state(
         .hour_bundles
         .values()
         .chain(head.open_bundles.values())
+        .chain(head.sub_bundles.values())
         .chain(head.day_bundles.values())
     {
         if r.key.starts_with(catalog_prefix) && add_keep(&mut state, &r.key)? {

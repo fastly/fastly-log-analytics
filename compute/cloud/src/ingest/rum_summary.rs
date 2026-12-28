@@ -265,6 +265,8 @@ pub struct BundleAcc {
     metrics: BTreeMap<(i64, String), MetricAgg>,
     /// Metrics are kept per hour, because a bucket per 5 minutes was too many for the cap.
     hourly_metrics: bool,
+    /// Entries were dropped past `MAX_METRIC_ENTRIES` even after collapsing to 1h buckets.
+    metrics_truncated: bool,
     vitals_totals: BTreeMap<i64, VitalsTotalAgg>,
     beacons: BTreeMap<(i64, String), Hll>,
     pages: BTreeMap<String, PageAgg>,
@@ -300,17 +302,29 @@ impl BundleAcc {
     pub fn fold(&mut self, bytes: Vec<u8>) -> Result<(), String> {
         let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
             .map_err(|_| "rum_summary_unreadable")?;
-        let version = builder
-            .metadata()
-            .file_metadata()
-            .key_value_metadata()
-            .and_then(|kv| {
-                kv.iter()
-                    .find(|entry| entry.key == "flp_rum_summary")
-                    .and_then(|entry| entry.value.as_deref())
-            });
+        let meta_kv = builder.metadata().file_metadata().key_value_metadata();
+        let version = meta_kv.and_then(|kv| {
+            kv.iter()
+                .find(|entry| entry.key == "flp_rum_summary")
+                .and_then(|entry| entry.value.as_deref())
+        });
         if version != Some(VERSION) {
             return Err("rum_summary_version_unsupported".into());
+        }
+        if meta_kv.is_some_and(|kv| {
+            kv.iter().any(|entry| {
+                entry.key == "flp_rum_summary_metrics_hourly" && entry.value.as_deref() == Some("1")
+            })
+        }) {
+            self.hourly_metrics = true;
+        }
+        if meta_kv.is_some_and(|kv| {
+            kv.iter().any(|entry| {
+                entry.key == "flp_rum_summary_metrics_truncated"
+                    && entry.value.as_deref() == Some("1")
+            })
+        }) {
+            self.metrics_truncated = true;
         }
         let reader = builder.build().map_err(|_| "rum_summary_unreadable")?;
         for batch in reader {
@@ -475,6 +489,7 @@ impl BundleAcc {
             });
             items.truncate(MAX_METRIC_ENTRIES);
             self.metrics = items.into_iter().collect();
+            self.metrics_truncated = true;
         }
         if self.pages.len() > PAGE_K {
             let mut items: Vec<(String, PageAgg)> =
@@ -718,11 +733,20 @@ impl BundleAcc {
         }
 
         let batch = out.finish()?;
-        convert::encode_record_batch(
-            schema(),
-            &batch,
-            vec![KeyValue::new("flp_rum_summary".into(), VERSION.to_string())],
-        )
+        let mut metadata = vec![KeyValue::new("flp_rum_summary".into(), VERSION.to_string())];
+        if self.hourly_metrics {
+            metadata.push(KeyValue::new(
+                "flp_rum_summary_metrics_hourly".into(),
+                "1".to_string(),
+            ));
+        }
+        if self.metrics_truncated {
+            metadata.push(KeyValue::new(
+                "flp_rum_summary_metrics_truncated".into(),
+                "1".to_string(),
+            ));
+        }
+        convert::encode_record_batch(schema(), &batch, metadata)
     }
 }
 
@@ -741,9 +765,8 @@ pub fn merge_windows(sources: &[&[u8]]) -> Result<Vec<u8>, String> {
 pub fn write_summary(
     vitals: &[&RecordBatch],
     errors: &[&RecordBatch],
-    start: i64,
+    _start: i64,
 ) -> Result<Vec<u8>, String> {
-    let default_bucket = start * 1000;
     let mut acc = BundleAcc::default();
 
     for batch in vitals {
@@ -760,16 +783,18 @@ pub fn write_summary(
 
         for row in 0..batch.num_rows() {
             // A resource timing measures one request, not the page view: it is read raw.
-            if cell(name, row) == Some("ttlb") {
+            if cell(name, row).is_some_and(|n| n.eq_ignore_ascii_case("ttlb")) {
                 continue;
             }
+            let Some(row_ts) = cell(ts, row) else {
+                continue;
+            };
             if cell(sample_rate, row)
                 .filter(|v| v.is_finite())
                 .is_some_and(|sr| sr > 0.0 && sr < 1.0)
             {
                 acc.sampled = true;
             }
-            let row_ts = cell(ts, row).unwrap_or(default_bucket);
             let bucket5 = row_ts - row_ts.rem_euclid(BUCKET_MS);
             let vt = acc.vitals_totals.entry(bucket5).or_default();
             vt.count += 1;
@@ -850,6 +875,9 @@ pub fn write_summary(
         let sample_rate = col::<Float64Array>(batch, "sample_rate");
 
         for row in 0..batch.num_rows() {
+            let Some(row_ts) = cell(ts, row) else {
+                continue;
+            };
             if cell(sample_rate, row)
                 .filter(|v| v.is_finite())
                 .is_some_and(|sr| sr > 0.0 && sr < 1.0)
@@ -858,15 +886,8 @@ pub fn write_summary(
             }
             let path = cell(pathname, row).filter(|s| !s.is_empty()).unwrap_or("/");
             acc.pages.entry(path.to_owned()).or_default().errors += 1;
-            let row_ts = cell(ts, row);
-            let bucket5 = row_ts
-                .map(|t| t - t.rem_euclid(BUCKET_MS))
-                .unwrap_or(default_bucket - default_bucket.rem_euclid(BUCKET_MS));
-            if let Some(bid) = beacon_id_for_row(
-                cell(req_id, row),
-                cell(cid, row),
-                row_ts.unwrap_or(default_bucket),
-            ) {
+            let bucket5 = row_ts - row_ts.rem_euclid(BUCKET_MS);
+            if let Some(bid) = beacon_id_for_row(cell(req_id, row), cell(cid, row), row_ts) {
                 let bh = hll::hash(&bid);
                 acc.beacons
                     .entry((bucket5, "all".into()))
@@ -904,9 +925,7 @@ pub fn write_summary(
             if let Some(c) = cell(cid, row) {
                 entry.cid_hll.add_hash(hll::hash(c));
             }
-            if let Some(t) = row_ts {
-                entry.last_ts = Some(entry.last_ts.map_or(t, |cur| cur.max(t)));
-            }
+            entry.last_ts = Some(entry.last_ts.map_or(row_ts, |cur| cur.max(row_ts)));
         }
     }
 
@@ -1344,5 +1363,124 @@ mod tests {
         assert_eq!(beacon_counts.get("pageview").copied(), Some(1));
         assert_eq!(beacon_counts.get("interaction").copied(), Some(2));
         assert_eq!(beacon_counts.get("error").copied(), Some(2));
+    }
+
+    #[test]
+    fn ttlb_case_insensitive_null_ts_dropped_and_hourly_vs_truncated_separate() {
+        let start = 1_800_057_600i64;
+        let ts = Some(start * 1000 + 1_000);
+        let v_batch = RecordBatch::try_new(
+            super::super::rum::vitals_schema(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![ts, None, ts]).with_timezone("UTC")),
+                Arc::new(StringArray::from(vec!["TTLB", "LCP", "INP"])),
+                Arc::new(Float64Array::from(vec![100.0, 2000.0, 150.0])),
+                Arc::new(StringArray::from(vec!["good"; 3])),
+                Arc::new(StringArray::from(vec!["/", "/drop", "/keep"])),
+                Arc::new(StringArray::from(vec!["Chrome"; 3])),
+                Arc::new(StringArray::from(vec!["Linux"; 3])),
+                Arc::new(StringArray::from(vec!["Desktop"; 3])),
+                Arc::new(StringArray::from(vec!["c1", "c2", "c3"])),
+                Arc::new(StringArray::from(vec![None::<&str>; 3])),
+                Arc::new(StringArray::from(vec![None::<&str>; 3])),
+                Arc::new(StringArray::from(vec![None::<&str>; 3])),
+                Arc::new(StringArray::from(vec![Some("US"); 3])),
+                Arc::new(StringArray::from(vec![None::<&str>; 3])),
+                Arc::new(StringArray::from(vec![None::<&str>; 3])),
+                Arc::new(StringArray::from(vec![None::<&str>; 3])),
+                Arc::new(StringArray::from(vec![None::<&str>; 3])),
+                Arc::new(Float64Array::from(vec![None::<f64>; 3])),
+                Arc::new(Float64Array::from(vec![1.0, 0.5, 1.0])),
+            ],
+        )
+        .unwrap();
+        let e_batch = RecordBatch::try_new(
+            super::super::rum::errors_schema(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![None]).with_timezone("UTC")),
+                Arc::new(StringArray::from(vec!["DroppedErr"])),
+                Arc::new(StringArray::from(vec!["app.js"])),
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["/drop-err"])),
+                Arc::new(StringArray::from(vec!["Chrome"])),
+                Arc::new(StringArray::from(vec!["Linux"])),
+                Arc::new(StringArray::from(vec!["Desktop"])),
+                Arc::new(StringArray::from(vec!["c9"])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![Some("US")])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(Float64Array::from(vec![None::<f64>])),
+                Arc::new(Float64Array::from(vec![0.5])),
+            ],
+        )
+        .unwrap();
+        let bytes = write_summary(&[&v_batch], &[&e_batch], start).unwrap();
+        let metrics = metric_rows(&bytes);
+        assert_eq!(metrics.len(), 1);
+        assert!(metrics.contains_key(&(start * 1000, "INP".to_string())));
+
+        // Verify hourly-without-drop sets metrics_hourly=1 and omits metrics_truncated.
+        let names = [("LCP", 1), ("CLS", 2), ("INP", 3)];
+        let hours: Vec<Vec<u8>> = (0..24)
+            .map(|h| {
+                let ws: Vec<RecordBatch> = (0..12)
+                    .map(|m| make_many_metrics_batch(start + h * 3600 + m * 300, &names))
+                    .collect();
+                write_summary(&ws.iter().collect::<Vec<_>>(), &[], start).unwrap()
+            })
+            .collect();
+        let day = merge_windows(&hours.iter().map(Vec::as_slice).collect::<Vec<_>>()).unwrap();
+        let kv_of = |data: &[u8]| -> BTreeMap<String, Option<String>> {
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::from(data.to_vec()))
+                .unwrap()
+                .metadata()
+                .file_metadata()
+                .key_value_metadata()
+                .unwrap()
+                .iter()
+                .map(|kv| (kv.key.clone(), kv.value.clone()))
+                .collect()
+        };
+        let day_kv = kv_of(&day);
+        assert_eq!(
+            day_kv
+                .get("flp_rum_summary_metrics_hourly")
+                .and_then(|v| v.as_deref()),
+            Some("1")
+        );
+        assert!(!day_kv.contains_key("flp_rum_summary_metrics_truncated"));
+
+        // Verify dropping past MAX_METRIC_ENTRIES even after hourly collapse sets metrics_truncated=1.
+        let mut big_acc = BundleAcc::default();
+        for i in 0..(MAX_METRIC_ENTRIES + 5) {
+            big_acc.metrics.insert(
+                (start * 1000, format!("CUSTOM_{i}")),
+                MetricAgg {
+                    count: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        big_acc.prune();
+        let big = big_acc.write().unwrap();
+        let big_kv = kv_of(&big);
+        assert_eq!(
+            big_kv
+                .get("flp_rum_summary_metrics_hourly")
+                .and_then(|v| v.as_deref()),
+            Some("1")
+        );
+        assert_eq!(
+            big_kv
+                .get("flp_rum_summary_metrics_truncated")
+                .and_then(|v| v.as_deref()),
+            Some("1")
+        );
     }
 }

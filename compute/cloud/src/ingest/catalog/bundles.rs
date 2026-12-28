@@ -348,9 +348,10 @@ pub fn publish_with_watermark<R: Runtime>(
     }
     let digest = compute_common::crypto::sha256_hex(&body);
     let key = format!("{}processed/_catalog/{digest}.json", scope(store.service));
-    let is_open = super::super::bundle::parse_name(&coverage.file.key)
-        .is_some_and(|n| n.kind == super::super::bundle::NameKind::Open);
-    let is_day = !is_open && coverage.end - coverage.start == 86_400;
+    let parsed_kind = super::super::bundle::parse_name(&coverage.file.key).map(|n| n.kind);
+    let is_open = parsed_kind == Some(super::super::bundle::NameKind::Open);
+    let is_sub = parsed_kind == Some(super::super::bundle::NameKind::Sub);
+    let is_day = !is_open && !is_sub && coverage.end - coverage.start == 86_400;
     if is_open {
         if let Some(reference) = root.hour_bundles.get(&coverage.start) {
             let expected_end = coverage.start + 3600;
@@ -383,6 +384,8 @@ pub fn publish_with_watermark<R: Runtime>(
         &root.day_bundles
     } else if is_open {
         &root.open_bundles
+    } else if is_sub {
+        &root.sub_bundles
     } else {
         &root.hour_bundles
     };
@@ -477,7 +480,7 @@ pub fn publish_with_watermark<R: Runtime>(
         super::INGEST_MANIFEST_LIMIT,
     )?;
     let reference = Reference { key, generation };
-    let grace = if is_open {
+    let grace = if is_open || is_sub {
         super::super::bundle::RETIRE_GRACE_S as u64
     } else {
         super::super::compaction::DELETE_GRACE_S
@@ -490,6 +493,8 @@ pub fn publish_with_watermark<R: Runtime>(
         root.day_bundles.insert(coverage.start, reference);
     } else if is_open {
         root.open_bundles.insert(coverage.start, reference);
+    } else if is_sub {
+        root.sub_bundles.insert(coverage.start, reference);
     } else {
         if let Some(open_ref) = root.open_bundles.remove(&coverage.start) {
             let open_file = match lookup_file(&open_ref) {
@@ -555,6 +560,7 @@ pub fn drop_missing<R: Runtime>(
     let mut dropped = Vec::new();
     for map in [
         &mut root.open_bundles,
+        &mut root.sub_bundles,
         &mut root.hour_bundles,
         &mut root.day_bundles,
     ] {
@@ -2534,5 +2540,181 @@ mod tests {
         };
         assert_eq!(committed2.generation, committed.generation + 1);
         assert!(!committed2.bundle_retired.contains_key(&day_file.key));
+    }
+
+    #[test]
+    fn sub_bundle_publish_and_drop_missing_use_sub_bundles_map() {
+        struct SubRt {
+            now: u64,
+            kv: RefCell<BTreeMap<String, (u64, Value)>>,
+            objects: RefCell<BTreeMap<String, Vec<u8>>>,
+            remaining: Cell<u32>,
+        }
+        impl SetupStores for SubRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for SubRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                self.now
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                Ok(self.kv.borrow().get(key).map(|(g, v)| Record {
+                    generation: g.to_string(),
+                    value: v.clone(),
+                }))
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                expected: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                let mut kv = self.kv.borrow_mut();
+                let cur = kv.get(key).map(|(g, _)| g.to_string());
+                if cur.as_deref() != expected {
+                    return Ok(false);
+                }
+                let next = kv.get(key).map_or(1, |(g, _)| g + 1);
+                kv.insert(key.to_owned(), (next, value.clone()));
+                Ok(true)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                self.remaining.set(self.remaining.get().saturating_sub(1));
+                let key = request.key.trim_start_matches('/');
+                if request.method == "PUT" {
+                    self.objects
+                        .borrow_mut()
+                        .insert(key.to_owned(), request.body);
+                    return Ok(FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    });
+                }
+                match self.objects.borrow().get(key) {
+                    Some(body) => Ok(FosResponse {
+                        status: 200,
+                        body: body.clone(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                    None => Ok(FosResponse {
+                        status: 404,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    }),
+                }
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                use md5::{Digest, Md5};
+                let etag = format!("\"{}\"", hex::encode(Md5::digest(&request.body)));
+                let response = self.admin_fos(request)?;
+                Ok((response, Some(etag)))
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+        }
+        let day = 1_800_000_000 - 1_800_000_000 % 86_400;
+        let q0 = day + 7 * 3600;
+        let rt = SubRt {
+            now: day as u64 + 86_400,
+            kv: RefCell::new(BTreeMap::new()),
+            objects: RefCell::new(BTreeMap::new()),
+            remaining: Cell::new(40),
+        };
+        let svc = test_service();
+        let initial = Head {
+            version: VERSION,
+            generation: 1,
+            recent: vec![crate::ingest::catalog::Event {
+                cursor: String::new(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
+            days: BTreeMap::from([(day, "processed/_catalog/day.json".into())]),
+            ..Default::default()
+        };
+        rt.kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), (1, json!({ "catalog": initial })));
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let sub_file = Output {
+            key: format!(
+                "processed/summary_bundle/request/sha256={}/{}sub_bundle=07-00-c3-n30-h0000000000000001.parquet",
+                "a".repeat(64),
+                crate::ingest::bundle::day_dir(q0)
+            ),
+            rows: 30,
+            bytes: 300,
+            ..Default::default()
+        };
+        let cov = Coverage {
+            file: sub_file.clone(),
+            start: q0,
+            end: q0 + 900,
+            windows: BTreeSet::new(),
+            hours: BTreeMap::new(),
+            hour_window_counts: BTreeMap::new(),
+            built_generation: 1,
+        };
+        let PublishOutcome::Published(after) = publish(&store, &cov, 0).unwrap() else {
+            panic!("expected Published for sub_bundle");
+        };
+        let sub_ref = after
+            .sub_bundles
+            .get(&q0)
+            .expect("stored in sub_bundles")
+            .clone();
+        assert!(after.open_bundles.is_empty());
+        assert!(after.hour_bundles.is_empty());
+        assert!(after.day_bundles.is_empty());
+
+        let after_drop = drop_missing(&store, &[(sub_ref, sub_file.key)], 0)
+            .unwrap()
+            .expect("drop_missing committed");
+        assert!(after_drop.sub_bundles.is_empty());
     }
 }

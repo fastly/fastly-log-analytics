@@ -2446,8 +2446,9 @@ impl Acc {
                 }
             }
         }
+        self.sample.sort_by_key(|r| (r.0, r.1));
+        self.sample.dedup_by_key(|r| r.0);
         if self.sample.len() > summary::SAMPLE_K {
-            self.sample.sort_by_key(|r| (r.0, r.1));
             self.sample.truncate(summary::SAMPLE_K);
         }
         for pivot in self.pivots.values_mut() {
@@ -2647,6 +2648,7 @@ impl Acc {
                     if group_name == "sample" {
                         let mut sample = std::mem::take(&mut sample_rows);
                         sample.sort_by_key(|r| (r.0, r.1));
+                        sample.dedup_by_key(|r| r.0);
                         for (key, ts, cells) in sample.into_iter().take(summary::SAMPLE_K) {
                             row(
                                 out,
@@ -2914,8 +2916,7 @@ impl Acc {
             let ip_covered = field_ip_sources
                 .get(&field)
                 .is_some_and(|&s| s >= field_sources && field_sources > 0);
-            let emit_ip_sketches = ip_sketch_fields.contains(&field.as_str())
-                && (matches!(field.as_str(), "tls_ciphers_sha" | summary::REF_STEM) || ip_covered);
+            let emit_ip_sketches = ip_sketch_fields.contains(&field.as_str()) && ip_covered;
             if !emit_ip_sketches {
                 continue;
             }

@@ -45,6 +45,8 @@ pub struct Head {
     pub hour_bundles: BTreeMap<i64, Reference>,
     #[serde(default)]
     pub open_bundles: BTreeMap<i64, Reference>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sub_bundles: BTreeMap<i64, Reference>,
     #[serde(default)]
     pub day_bundles: BTreeMap<i64, Reference>,
     #[serde(default)]
@@ -95,9 +97,12 @@ impl Day {
     /// `statistics`, so the two totals prove nothing for that day.
     fn is_fully_compacted(&self) -> bool {
         self.hours.keys().next().is_some_and(|first| {
-            self.day_compacts
-                .iter()
-                .all(|file| file_bounds(&file.key).is_some_and(|(start, _)| start >= *first))
+            let first_ms = first.saturating_mul(1000);
+            self.day_compacts.iter().all(|file| {
+                file_bounds(&file.key).is_some_and(|(start, _)| start >= *first)
+                    || day_compact_row_group_spans_ms(file)
+                        .is_some_and(|spans| spans.iter().all(|&(lo, _)| lo >= first_ms))
+            })
         }) && !self.day_compacts.is_empty()
             && self.day_compacts.iter().map(|file| file.rows).sum::<u64>() == self.statistics.rows
     }
@@ -144,6 +149,40 @@ pub struct Manifest {
     pub rows: u64,
     #[serde(default)]
     pub parents: BTreeMap<i64, Reference>,
+}
+
+pub(super) fn column_ms_bounds(
+    group: &super::file_metadata::RowGroup,
+    name: &str,
+) -> Option<(i64, i64)> {
+    let col = group.columns.iter().find(|c| c.name == name)?;
+    if col.physical_type != "INT64" || col.nulls == Some(group.rows) {
+        return None;
+    }
+    let lo = col.min.as_deref().and_then(decode_i64_le_hex)?;
+    let hi = col.max.as_deref().and_then(decode_i64_le_hex)?;
+    (lo <= hi).then_some((lo, hi))
+}
+
+pub(super) fn day_compact_row_group_spans_ms(file: &Output) -> Option<Vec<(i64, i64)>> {
+    if !is_day_compact(&file.key) {
+        return None;
+    }
+    let meta = file.metadata.as_ref()?;
+    if meta.row_groups.is_empty() {
+        return None;
+    }
+    let mut spans = Vec::with_capacity(meta.row_groups.len());
+    for group in &meta.row_groups {
+        if group.rows == 0 {
+            continue;
+        }
+        let span = column_ms_bounds(group, "ts_ms").or_else(|| {
+            column_ms_bounds(group, "timestamp").map(|(lo, hi)| (lo, hi.saturating_add(999)))
+        })?;
+        spans.push(span);
+    }
+    (!spans.is_empty()).then_some(spans)
 }
 
 pub fn head(watermark: &Value) -> Result<Head, String> {
@@ -202,6 +241,10 @@ pub fn file_bounds(key: &str) -> Option<(i64, i64)> {
                     .end_ms
                     .map_or(start + 3600, |ms| (ms + 999).div_euclid(1000).max(start));
                 Some((start, end))
+            }
+            super::bundle::NameKind::Sub => {
+                let start = date + i64::from(name.unit) * 3600 + i64::from(name.minute?) * 60;
+                Some((start, start + super::bundle::QUARTER_S))
             }
             super::bundle::NameKind::Day => Some((date, date + 86_400)),
             super::bundle::NameKind::Partial => None,
@@ -1634,6 +1677,7 @@ pub fn retire_reserving<R: Runtime>(store: &Store<'_, R>, reserve: u32) -> Resul
     catalog.statistics = next_stats;
     catalog.hour_bundles.retain(|hour, _| *hour >= cutoff);
     catalog.open_bundles.retain(|hour, _| *hour >= cutoff);
+    catalog.sub_bundles.retain(|quarter, _| *quarter >= cutoff);
     catalog.day_bundles.retain(|day, _| *day >= cutoff);
     catalog
         .bundle_retired
@@ -4486,5 +4530,57 @@ mod tests {
         .unwrap();
         let after_hc = read_day(&rt_hc, &wm_hc);
         assert_eq!(after_hc.summary_counts.get(&hour).copied(), Some(99));
+    }
+
+    #[test]
+    fn day_is_fully_compacted_handles_retention_straddling_row_groups() {
+        use crate::ingest::file_metadata::{Column, Metadata, RowGroup};
+        let day = 1_800_000_000 - 1_800_000_000 % 86_400;
+        let first_live_hour = day + 6 * 3600;
+        let make_compact = |lo_ms: i64, hi_ms: i64| Output {
+            key: format!(
+                "processed/request/{}compact={}-{}-c2-n100-0000000000000001.parquet",
+                crate::ingest::bundle::day_dir(day),
+                day,
+                day + 86_400
+            ),
+            rows: 100,
+            bytes: 1000,
+            metadata: Some(Metadata {
+                columns_complete: true,
+                row_groups: vec![RowGroup {
+                    rows: 100,
+                    columns: vec![Column {
+                        name: "ts_ms".into(),
+                        offset: 0,
+                        length: 0,
+                        physical_type: "INT64".into(),
+                        nulls: Some(0),
+                        min: Some(hex::encode(lo_ms.to_le_bytes())),
+                        max: Some(hex::encode(hi_ms.to_le_bytes())),
+                    }],
+                }],
+            }),
+            ..Default::default()
+        };
+        let mut d = Day {
+            version: VERSION,
+            hours: BTreeMap::from([(first_live_hour, Reference::default())]),
+            statistics: Statistics {
+                rows: 100,
+                ..Default::default()
+            },
+            day_compacts: vec![make_compact(
+                first_live_hour * 1000,
+                (first_live_hour + 60) * 1000,
+            )],
+            ..Default::default()
+        };
+        assert!(d.is_fully_compacted());
+        d.day_compacts = vec![make_compact(
+            (first_live_hour - 1) * 1000,
+            (first_live_hour + 60) * 1000,
+        )];
+        assert!(!d.is_fully_compacted());
     }
 }

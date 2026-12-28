@@ -924,7 +924,7 @@ fn emit_pivot_rows(
 
 pub fn write_cmcd_summary(
     batches: &[&RecordBatch],
-    window_start_s: i64,
+    _window_start_s: i64,
 ) -> Result<Vec<u8>, String> {
     let mut unfiltered = PivotAgg::default();
     let mut status_aggs: FastMap<i64, PivotAgg> = FastMap::default();
@@ -972,6 +972,13 @@ pub fn write_cmcd_summary(
             if sid.is_none() && br.is_none() && bl.is_none() && ot.is_none() {
                 continue;
             }
+            let Some(ts_ms) = ts_ms_col
+                .as_ref()
+                .and_then(|c| c.get_i64(i))
+                .or_else(|| ts_col.and_then(|c| c.is_valid(i).then(|| c.value(i))))
+            else {
+                continue;
+            };
             saw_cmcd_row = true;
             let marker = cell(source_col, i);
             all_sid_captured &= sid.is_some() || marker.is_some_and(source_marker_has_cmcd_sid);
@@ -979,12 +986,6 @@ pub fn write_cmcd_summary(
             if sid.is_some() {
                 sid_reqs += 1;
             }
-
-            let ts_ms = ts_ms_col
-                .as_ref()
-                .and_then(|c| c.get_i64(i))
-                .or_else(|| ts_col.and_then(|c| c.is_valid(i).then(|| c.value(i))))
-                .unwrap_or(window_start_s * 1000);
             let su = su_col.as_ref().and_then(|c| c.get(i));
             let ttfb_ms = (su == Some(true))
                 .then(|| {
@@ -1409,10 +1410,21 @@ impl BundleAcc {
     /// Folds one window summary or bundle.
     pub fn fold(&mut self, bytes: Vec<u8>) -> Result<(), String> {
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
-            .map_err(|_| "cmcd_summary_unreadable")?
-            .build()
+        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
             .map_err(|_| "cmcd_summary_unreadable")?;
+        let version = builder
+            .metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .and_then(|kv| {
+                kv.iter()
+                    .find(|entry| entry.key == "flp_cmcd_summary")
+                    .and_then(|entry| entry.value.as_deref())
+            });
+        if version != Some(CMCD_SUMMARY_VERSION) {
+            return Err("cmcd_summary_version_unsupported".into());
+        }
+        let reader = builder.build().map_err(|_| "cmcd_summary_unreadable")?;
         let mut seen_dims: BTreeMap<String, i64> = BTreeMap::new();
         for batch in reader {
             let batch = batch.map_err(|_| "cmcd_summary_unreadable")?;
@@ -1467,6 +1479,9 @@ impl BundleAcc {
                     let Some(name) = key_at else { continue };
                     let t = self.totals.entry(name.to_owned()).or_default();
                     t.0 |= truncated.is_some_and(|a| a.is_valid(i) && a.value(i));
+                    // `totals` stores per-window distinct-key counts (session, content, country,
+                    // asn, status_pivot) that can overlap across windows, so `max` is a valid
+                    // lower bound whereas summing would over-count shared keys.
                     t.1 = t.1.max(opt_i(reqs, i).unwrap_or(0));
                 }
                 "dim_totals" => {
@@ -2547,5 +2562,72 @@ mod tests {
                 Val::I64(2)
             );
         }
+    }
+
+    #[test]
+    fn null_ts_dropped_version_checked_and_totals_uses_max() {
+        let t0 = 1_800_000_000_000i64;
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("ts_ms", arrow_schema::DataType::Int64, true),
+            arrow_schema::Field::new("cmcd_sid", arrow_schema::DataType::Utf8, true),
+            arrow_schema::Field::new("cmcd_br", arrow_schema::DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![None, Some(t0 + 1_000)])),
+                Arc::new(StringArray::from(vec![Some("drop"), Some("keep")])),
+                Arc::new(Float64Array::from(vec![Some(1000.0), Some(2000.0)])),
+            ],
+        )
+        .unwrap();
+        let bytes = write_cmcd_summary(&[&batch], 1_800_000_000).unwrap();
+        let rows = decode_summary_rows(&bytes);
+        assert_eq!(
+            rows[&("bucket".into(), Some(t0), None)]["reqs"],
+            Val::I64(1)
+        );
+        assert!(rows.contains_key(&("session".into(), None, Some("keep".into()))));
+        assert!(!rows.contains_key(&("session".into(), None, Some("drop".into()))));
+
+        // Missing/wrong flp_cmcd_summary version is rejected by BundleAcc::fold.
+        let bad = convert::encode_record_batch(
+            super::schema(),
+            &build_batch(&[]).unwrap(),
+            vec![KeyValue::new("flp_cmcd_summary".into(), "999".to_string())],
+        )
+        .unwrap();
+        let mut acc = BundleAcc::default();
+        assert_eq!(
+            acc.fold(bad).unwrap_err(),
+            "cmcd_summary_version_unsupported"
+        );
+
+        // Overlapping distinct sessions across two windows keep `max` in totals["session"].reqs.
+        let w1 = write_cmcd_summary(
+            &[&make_cmcd_batch(
+                &[row_spec(t0 + 1_000, Some(200), "s1")],
+                true,
+            )],
+            1_800_000_000,
+        )
+        .unwrap();
+        let w2 = write_cmcd_summary(
+            &[&make_cmcd_batch(
+                &[
+                    row_spec(t0 + 2_000, Some(200), "s1"),
+                    row_spec(t0 + 3_000, Some(200), "s2"),
+                ],
+                true,
+            )],
+            1_800_000_000,
+        )
+        .unwrap();
+        let merged = merge_windows(&[w1.as_slice(), w2.as_slice()]).unwrap();
+        let merged_rows = decode_summary_rows(&merged);
+        assert_eq!(
+            merged_rows[&("totals".into(), None, Some("session".into()))]["reqs"],
+            Val::I64(2)
+        );
     }
 }
