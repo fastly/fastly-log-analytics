@@ -19,13 +19,17 @@
 //!   `partial=sub-L{level}-s{first}-c{n}-n{rows}-h{fp}.parquet` in the hour's window folder. Each
 //!   is such a partial over a run of `n` windows. Level 0 folds windows, a level above merges the
 //!   nodes of the one below, and the last merge writes the hour bundle and deletes the nodes.
+//! - hour boundary, for a closed request hour with shield traffic: `partial=edges/last.bin` in the
+//!   hour's window folder ([`keys::hour_end_key`]), the edge requests of its last minute. The next
+//!   hour pairs its first shield requests with them.
 //!
 //! A day's hour and day bundles share one folder, so one LIST resolves a closed day and one
 //! retention dataset covers both.
 //!
 //! `c` counts the sources, `n` sums their `-n` rows, and `fp` is [`fingerprint`] over the sorted
 //! source file names, so a name says exactly which sources it covers and the same sources always
-//! give the same key and bytes. Hour sources are window summaries; day sources are hour bundles.
+//! give the same key. They give the same bytes too, except that `shield_routes` also depends on the
+//! previous hour's boundary. Hour sources are window summaries; day sources are hour bundles.
 //!
 //! Merge: sums add, min/max keep min/max, HLL sketches max-merge, `sessions` merge by
 //! `(ip, ja4)`, `time_series` sums per minute and `overview` keeps one row per hour. Sources fold
@@ -46,7 +50,8 @@
 //! candidates (`DIM_K`, `summary::SERIES_ASN_K`, `summary::SERIES_CITY_K`) by summed requests.
 //! An hour bundle writes all of them, because day bundles fold hour bundles; a day bundle writes
 //! its top [`DAY_TOP_K`] ([`SERIES_ASN_TOP_K`] for `series5` ASNs, [`SERIES_CITY_TOP_K`] for
-//! `series5` cities). `dim_totals.truncated` marks a group field that
+//! `series5` cities). `shield_routes` pairs each shield request with its edge request across windows
+//! ([`shield_join`]) and carries its proof only when every one of them paired. `dim_totals.truncated` marks a group field that
 //! lost values, whose counts are then lower bounds. Groups added after version 3 shipped
 //! (including /security, /fastly-value, /insights, /shielding, `asset_urls`, and
 //! `filtered_rollups`) are written only when every source
@@ -59,6 +64,7 @@ mod driver;
 mod keys;
 mod merge;
 mod partial_io;
+mod shield_join;
 #[cfg(test)]
 mod tests;
 
@@ -79,4 +85,5 @@ pub use keys::{
     WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
 };
 pub use merge::merge;
-pub(super) use merge::{EDGE_SEGMENTS, EDGE_SEGMENT_CAP, MAX_EDGE_PREFIXES, SHIELD_ROUTE_PROOF};
+pub(super) use merge::SHIELD_ROUTE_PROOF;
+pub(super) use shield_join::MAX_HELD_LEGS;

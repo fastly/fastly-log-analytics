@@ -1,17 +1,17 @@
 use super::{
     keys::{
         bundle_list_surrogate, bundle_prefix, day_bundle_key, day_dir, file_name, hour_bundle_key,
-        name_rows, open_bundle_key, parse_name, parse_sub_name, partial_fp, sub_bundle_key,
-        NameKind, SubName, Unit, CLOSE_SLACK_S, CMCD_OPEN_BUNDLE_MIN, CMCD_STATE_KEY, CMCD_TABLE,
-        DAY_S, DAY_VCPU_STOP_MS, DAY_WRITE_VCPU_STOP_MS, FINAL_FOLD_VCPU_STOP_MS,
-        FINAL_LINEAR_MEMORY_STOP_BYTES, FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB,
-        HOUR_S, LINEAR_MEMORY_STOP_BYTES, LOOKBACK_DAYS, MAX_SOURCES, MERGE_VCPU_STOP_MS,
-        NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES, OPEN_BUNDLE_MAX_NEW, OPEN_BUNDLE_MIN,
-        RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S, RUM_OPEN_BUNDLE_MIN, RUM_STATE_KEY,
-        RUM_TABLE, SMALL_MAX_SOURCES, SMALL_OPEN_BUNDLE_MAX_NEW, STAGE_CALL_RESERVE,
-        STAGE_VCPU_RESERVE_MS, STATE_KEY, TABLE, TREE_FINISH_VCPU_STOP_MS,
-        TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE,
-        WRITE_VCPU_STOP_MS,
+        hour_end_key, name_rows, open_bundle_key, parse_name, parse_sub_name, partial_fp,
+        sub_bundle_key, NameKind, SubName, Unit, CLOSE_SLACK_S, CMCD_OPEN_BUNDLE_MIN,
+        CMCD_STATE_KEY, CMCD_TABLE, DAY_S, DAY_VCPU_STOP_MS, DAY_WRITE_VCPU_STOP_MS,
+        FINAL_FOLD_VCPU_STOP_MS, FINAL_LINEAR_MEMORY_STOP_BYTES, FINAL_WRITE_VCPU_STOP_MS,
+        HEAL_INTERVAL_S, HEAP_STOP_MIB, HOUR_S, LINEAR_MEMORY_STOP_BYTES, LOOKBACK_DAYS,
+        MAX_SOURCES, MERGE_VCPU_STOP_MS, NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES,
+        OPEN_BUNDLE_MAX_NEW, OPEN_BUNDLE_MIN, RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S,
+        RUM_OPEN_BUNDLE_MIN, RUM_STATE_KEY, RUM_TABLE, SMALL_MAX_SOURCES,
+        SMALL_OPEN_BUNDLE_MAX_NEW, STAGE_CALL_RESERVE, STAGE_VCPU_RESERVE_MS, STATE_KEY, TABLE,
+        TREE_FINISH_VCPU_STOP_MS, TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP,
+        WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
     },
     merge::{Acc, Fold},
     partial_io::{
@@ -512,6 +512,15 @@ pub(super) struct Job<'j> {
     pub(super) start: i64,
     pub(super) unit: Unit,
     pub(super) coverage: Option<crate::ingest::catalog::bundles::Coverage>,
+}
+
+/// The most store calls [`Ctx::join_hours`] makes.
+fn seam_calls<A: Fold>(unit: Unit, whole: bool) -> u32 {
+    if A::JOINS_HOURS && unit == Unit::Hour {
+        1 + u32::from(whole)
+    } else {
+        0
+    }
 }
 
 fn linear_partial_bytes(best_key: &str, partial_sizes: &BTreeMap<String, u64>) -> u64 {
@@ -1175,7 +1184,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             let mut fold_from = None;
             // The writes: a bundle and its cleanup, or a node, which above level 0 may be two
             // objects; and as many reads for one more node.
-            let write_reserve = if can_finish || level > 0 { 3 } else { 2 };
+            let write_reserve = if can_finish {
+                3 + seam_calls::<A>(unit, true)
+            } else if level > 0 {
+                3
+            } else {
+                2
+            };
             while folded_nodes < tail.len() && folded_nodes < sub_chunk {
                 let (_, c, rows, ref key) = tail[folded_nodes];
                 let node_calls = if level > 0 {
@@ -1315,6 +1330,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             let whole = can_finish && folded_nodes == tail.len();
             let room = self.vcpu() < finish_vcpu_stop && !self.final_memory_stop();
             if whole && (folded_nodes == 1 || room) {
+                self.join_hours(&mut acc, start_s, unit, true)?;
                 let body = acc.finish(start_s, unit)?;
                 self.report.bytes_written += body.len() as u64;
                 if let Some(mut coverage) = coverage {
@@ -1574,7 +1590,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 4
             } else {
                 foldable.saturating_sub(covered).min(OPEN_BATCH_SOURCES) as u32 + 4
-            };
+            } + seam_calls::<A>(job.unit, false);
             if !self.room(need) {
                 return Ok(Step::Pending);
             }
@@ -1601,9 +1617,17 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         let cache_partials = (open_from.is_some() || job.unit == Unit::Day)
             && self.catalog.version == crate::ingest::catalog::VERSION;
         let mut partials_vanished = false;
+        // Only a pass that reaches the last source joins the hour before.
+        let seam = |done: usize| {
+            if open_from.is_some() || done == sources.len() {
+                seam_calls::<A>(job.unit, job.final_key.is_some())
+            } else {
+                0
+            }
+        };
         for (count, key) in candidates {
             let key = key.as_str();
-            if !self.room(3) {
+            if !self.room(3 + seam(count)) {
                 return Ok(Step::Pending);
             }
             let decode_started = self.vcpu();
@@ -1721,7 +1745,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 break;
             }
             fold_from = Some(self.vcpu_seen);
-            if !self.room(tail) {
+            if !self.room(tail + seam(done + 1)) {
                 break;
             }
             let source = file_name(&sources[done]);
@@ -1777,10 +1801,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             .filter(|_| done == sources.len() && !defer_final)
         {
             Some(final_key) => {
-                let body = acc
-                    .take()
-                    .ok_or("bundle_acc_missing")?
-                    .finish(job.start, job.unit)?;
+                let mut acc = acc.take().ok_or("bundle_acc_missing")?;
+                self.join_hours(&mut acc, job.start, job.unit, true)?;
+                let body = acc.finish(job.start, job.unit)?;
                 (Some(final_key.to_owned()), vec![body], true)
             }
             None if done > resumed => {
@@ -1942,7 +1965,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 && !self.write_stop()
                 && !open_memory_defer
                 // The PUT, then the state write.
-                && self.room(2);
+                && self.room(2 + seam(done));
             if open_due && !write && self.report.stopped.is_none() {
                 self.report.stopped = Some(if open_memory_defer {
                     "heap"
@@ -1987,10 +2010,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     .max()
                     .unwrap_or(job.start * 1000);
                 let open_key = open_bundle_key(&self.bundles, job.start, end_ms, &sources[..done]);
-                let body = acc
-                    .take()
-                    .ok_or("bundle_acc_missing")?
-                    .finish(job.start, Unit::Hour)?;
+                let mut acc = acc.take().ok_or("bundle_acc_missing")?;
+                self.join_hours(&mut acc, job.start, Unit::Hour, false)?;
+                let body = acc.finish(job.start, Unit::Hour)?;
                 self.report.bytes_written += body.len() as u64;
                 if self.catalog.version == crate::ingest::catalog::VERSION {
                     let hash = compute_common::crypto::sha256_hex(&body);
@@ -2105,6 +2127,34 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             return Ok(None);
         }
         Ok(Some(Ok(objects)))
+    }
+
+    /// Joins `acc`, about to be written as `hour`'s bundle, to the end of the hour before. A
+    /// `whole` hour first saves its own end for the next one, whose bundle is built after it.
+    fn join_hours<A: Fold>(
+        &mut self,
+        acc: &mut A,
+        hour: i64,
+        unit: Unit,
+        whole: bool,
+    ) -> Result<(), String> {
+        if seam_calls::<A>(unit, whole) == 0 {
+            return Ok(());
+        }
+        if acc.needs_previous_hour() {
+            let key = hour_end_key(&self.windows, hour - HOUR_S);
+            match self.store.get(self.cdn_key, &key, CDN_READ_LIMIT) {
+                Ok(Some(end)) => acc.join_previous_hour(&end),
+                Ok(None) => {}
+                Err(error) if unreadable(&error) => {}
+                Err(error) => return Err(format!("{error}:{}", file_name(&key))),
+            }
+        }
+        if let Some(end) = whole.then(|| acc.hour_end(hour + HOUR_S)).flatten() {
+            self.report.bytes_written += end.len() as u64;
+            self.store.put(&hour_end_key(&self.windows, hour), end)?;
+        }
+        Ok(())
     }
 
     fn delete_stale(&mut self, keys: &[String]) -> Vec<String> {

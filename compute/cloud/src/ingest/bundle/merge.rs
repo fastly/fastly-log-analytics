@@ -1,6 +1,7 @@
 use super::{
     keys::{Unit, DAY_TOP_K, DAY_URL_K, HOUR_S, SERIES_ASN_TOP_K, SERIES_CITY_TOP_K},
     partial_io::{pack_partial_owned, unpack_partial, PARTIAL_MAGIC, PARTIAL_VERSION},
+    shield_join::{overheads_are_ambiguous, ShieldJoin},
 };
 use crate::ingest::{
     cmcd_summary,
@@ -1411,322 +1412,6 @@ const SLICE_GROUPS: &[&str] = &[
 pub(in crate::ingest) const SHIELD_ROUTE_PROOF: &str = "!complete_v2";
 /// The `shield_routes` field that counts a build's settled pairs until its join completes.
 pub(super) const PENDING_ROUTES: &str = "!pending";
-pub(in crate::ingest) const EDGE_SEGMENTS: usize = 1 << 14;
-pub(in crate::ingest) const EDGE_SEGMENT_CAP: usize = 64;
-pub(in crate::ingest) const MAX_EDGE_PREFIXES: usize = (2 << 20) / 5;
-pub(super) const EDGE_DENSE_THRESHOLD: usize = 2_048;
-
-pub(super) enum EdgeSegments {
-    Sparse(FastMap<u16, Vec<[u8; 5]>>),
-    Dense(Vec<Vec<[u8; 5]>>),
-}
-
-impl Default for EdgeSegments {
-    fn default() -> Self {
-        Self::Sparse(FastMap::default())
-    }
-}
-
-// An evicted edge can still invalidate a later match, and vice versa. Store
-// 14 bits in the segment index and 38 bits plus two flags in five bytes.
-// Collisions can only withhold proof; the join itself uses all 128 ID bits.
-#[derive(Default)]
-pub(super) struct EdgeIndex {
-    pub(super) segments: EdgeSegments,
-    pub(super) count: usize,
-}
-
-impl EdgeIndex {
-    const MATCHED: u8 = 0x80;
-    const DUPLICATE: u8 = 0x40;
-    const FLAGS: u8 = Self::MATCHED | Self::DUPLICATE;
-
-    fn find<'e>(entries: &'e mut [[u8; 5]], key: &[u8; 5]) -> Option<&'e mut [u8; 5]> {
-        entries
-            .iter_mut()
-            .find(|v| v[..4] == key[..4] && v[4] & !Self::FLAGS == key[4] & !Self::FLAGS)
-    }
-
-    fn observe(&mut self, leg: &[u8], matched: bool) -> Option<()> {
-        let segment = usize::from(u16::from_le_bytes([leg[0], leg[1]])) % EDGE_SEGMENTS;
-        let mut key: [u8; 5] = leg[2..7].try_into().ok()?;
-        key[4] &= !Self::FLAGS;
-        if !matched {
-            return self.add(segment, key);
-        }
-        let entries = match &mut self.segments {
-            EdgeSegments::Sparse(map) => map.get_mut(&(segment as u16))?,
-            EdgeSegments::Dense(dense) => dense.get_mut(segment)?,
-        };
-        let entry = Self::find(entries, &key)?;
-        entry[4] |= Self::MATCHED;
-        (entry[4] & Self::FLAGS != Self::FLAGS).then_some(())
-    }
-
-    fn push_into(entries: &mut Vec<[u8; 5]>, count: &mut usize, key: [u8; 5]) -> Option<()> {
-        if let Some(entry) = Self::find(entries, &key) {
-            entry[4] |= key[4] & Self::FLAGS | Self::DUPLICATE;
-            return (entry[4] & Self::FLAGS != Self::FLAGS).then_some(());
-        }
-        if entries.len() >= EDGE_SEGMENT_CAP || *count >= MAX_EDGE_PREFIXES {
-            return None;
-        }
-        entries.push(key);
-        *count += 1;
-        Some(())
-    }
-
-    fn add(&mut self, segment: usize, key: [u8; 5]) -> Option<()> {
-        match &mut self.segments {
-            EdgeSegments::Sparse(map) => {
-                let seg = segment as u16;
-                if let Some(entries) = map.get_mut(&seg) {
-                    return Self::push_into(entries, &mut self.count, key);
-                }
-                if self.count >= MAX_EDGE_PREFIXES {
-                    return None;
-                }
-                if map.len() + 1 >= EDGE_DENSE_THRESHOLD {
-                    let mut dense = Vec::with_capacity(EDGE_SEGMENTS);
-                    dense.resize_with(EDGE_SEGMENTS, Vec::new);
-                    for (old_seg, entries) in map.drain() {
-                        dense[usize::from(old_seg)] = entries;
-                    }
-                    dense[segment].push(key);
-                    self.count += 1;
-                    self.segments = EdgeSegments::Dense(dense);
-                } else {
-                    map.insert(seg, vec![key]);
-                    self.count += 1;
-                }
-                Some(())
-            }
-            EdgeSegments::Dense(dense) => {
-                Self::push_into(&mut dense[segment], &mut self.count, key)
-            }
-        }
-    }
-
-    fn merge(&mut self, other: Self) -> Option<()> {
-        if other.count == 0 {
-            return Some(());
-        }
-        match other.segments {
-            EdgeSegments::Sparse(map) => {
-                for (seg, entries) in map {
-                    for key in entries {
-                        self.add(usize::from(seg), key)?;
-                    }
-                }
-            }
-            EdgeSegments::Dense(dense) => {
-                for (segment, entries) in dense.into_iter().enumerate() {
-                    for key in entries {
-                        self.add(segment, key)?;
-                    }
-                }
-            }
-        }
-        Some(())
-    }
-}
-
-/// Legs within this long of each other may belong to one request.
-const NEIGHBOR_MS: i64 = 60_000;
-
-/// The start of a run of sources that others of its hour precede (see [`ShieldJoin::append`]).
-pub(super) struct JoinHead {
-    /// The run's lowest bucket.
-    pub(super) first: i64,
-    /// Settled legs near `first`: every edge, and the shields with no edge in this run.
-    pub(super) legs: BTreeMap<i64, Vec<u8>>,
-}
-
-impl JoinHead {
-    fn new() -> Self {
-        Self {
-            first: i64::MAX,
-            legs: BTreeMap::new(),
-        }
-    }
-
-    /// A leg this close to the run's start may pair with one before the run, since
-    /// [`ShieldJoin::place`] keeps edges for two neighborhoods.
-    fn near(&self, bucket: i64) -> bool {
-        bucket <= self.first.saturating_add(2 * NEIGHBOR_MS)
-    }
-}
-
-// The source list is ordered by window, not POP. Keep a bounded neighborhood
-// across partials, settling each shield once after adjacent files have arrived.
-#[derive(Default)]
-pub(super) struct ShieldJoin {
-    /// Unsettled legs, and the edges of settled ones that later shields may still need.
-    pub(super) windows: BTreeMap<i64, Vec<u8>>,
-    pub(super) settled_before: i64,
-    pub(super) edges: EdgeIndex,
-    /// Set while other sources of the hour come before this run.
-    pub(super) head: Option<JoinHead>,
-}
-
-impl ShieldJoin {
-    pub(super) fn push(&mut self, bucket: i64, legs: &[u8], routes: &mut GroupAcc) -> Option<()> {
-        if legs.is_empty() || !legs.len().is_multiple_of(summary::SHIELD_LEG_BYTES) {
-            return None;
-        }
-        if let Some(head) = &mut self.head {
-            head.first = head.first.min(bucket);
-        }
-        self.place(bucket, legs, routes)?;
-        for leg in legs.chunks_exact(summary::SHIELD_LEG_BYTES) {
-            if leg[19] == 1 {
-                self.edges.observe(leg, false)?;
-            }
-        }
-        Some(())
-    }
-
-    /// Continues this run with `next`, the join of the sources right after it, as pushing those
-    /// sources here would. Each run settled what it could alone; near the seam a shield of one
-    /// may still pair with an edge of the other.
-    pub(super) fn append(&mut self, next: Self, routes: &mut GroupAcc) -> Option<()> {
-        self.edges.merge(next.edges)?;
-        let start = next.head?;
-        if let Some(head) = &mut self.head {
-            head.first = head.first.min(start.first);
-        }
-        for (ts, legs) in start.legs.iter().chain(&next.windows) {
-            self.place(*ts, legs, routes)?;
-        }
-        Some(())
-    }
-
-    /// Adds legs, first settling the shields too old to pair with them.
-    fn place(&mut self, bucket: i64, legs: &[u8], routes: &mut GroupAcc) -> Option<()> {
-        if bucket < self.settled_before {
-            return None;
-        }
-        let cutoff = bucket.saturating_sub(NEIGHBOR_MS);
-        if self
-            .windows
-            .range(self.settled_before..cutoff.max(self.settled_before))
-            .next()
-            .is_some()
-        {
-            self.settle(cutoff, routes)?;
-            self.evict(cutoff.saturating_sub(NEIGHBOR_MS))?;
-        }
-        let size: usize = self.windows.values().map(Vec::len).sum();
-        if size + legs.len() > summary::SHIELD_JOIN_LIMIT {
-            return None;
-        }
-        self.windows
-            .entry(bucket)
-            .or_default()
-            .extend_from_slice(legs);
-        Some(())
-    }
-
-    /// Drops the settled legs before `bucket`, except those a preceding run may still need.
-    fn evict(&mut self, bucket: i64) -> Option<()> {
-        let kept = self.windows.split_off(&bucket);
-        let gone = std::mem::replace(&mut self.windows, kept);
-        if let Some(head) = &mut self.head {
-            let near: Vec<(i64, Vec<u8>)> =
-                gone.into_iter().filter(|(ts, _)| head.near(*ts)).collect();
-            head.legs.extend(near);
-            let size: usize = head.legs.values().map(Vec::len).sum();
-            if size > summary::SHIELD_JOIN_LIMIT {
-                return None;
-            }
-        }
-        Some(())
-    }
-
-    pub(super) fn settle(&mut self, cutoff: i64, routes: &mut GroupAcc) -> Option<()> {
-        let mut edges = FastMap::default();
-        for leg in self
-            .windows
-            .values()
-            .flat_map(|b| b.chunks_exact(summary::SHIELD_LEG_BYTES))
-        {
-            match leg[19] {
-                0 => {}
-                1 => {
-                    edges.insert(&leg[..16], leg);
-                }
-                _ => return None,
-            }
-        }
-        let latency = |leg: &[u8]| u32::from_le_bytes(leg[20..24].try_into().expect("fixed leg"));
-        let mut settled = Vec::new();
-        for (&ts, bytes) in self.windows.range(self.settled_before..cutoff) {
-            let legs = || bytes.chunks_exact(summary::SHIELD_LEG_BYTES);
-            if legs().all(|leg| leg[19] == 1) {
-                continue;
-            }
-            let near_start = self.head.as_ref().is_some_and(|head| head.near(ts));
-            let mut rest: Vec<u8> = legs()
-                .filter(|leg| leg[19] == 1)
-                .flatten()
-                .copied()
-                .collect();
-            for shield in legs().filter(|leg| leg[19] == 0) {
-                let Some(&edge) = edges.get(&shield[..16]) else {
-                    if !near_start {
-                        return None;
-                    }
-                    rest.extend_from_slice(shield);
-                    continue;
-                };
-                self.edges.observe(edge, true)?;
-                let edge_pop = std::str::from_utf8(&edge[16..19]).ok()?;
-                let shield_pop = std::str::from_utf8(&shield[16..19]).ok()?;
-                let key = serde_json::to_string(&(edge_pop, shield_pop)).ok()?;
-                let GroupRows::Untimed(route_map) = &mut routes.values else {
-                    return None;
-                };
-                let cells = route_map
-                    .entry(key)
-                    .or_insert_with(|| vec![Cell::I(0), Cell::Null, Cell::I(0)]);
-                let [Cell::I(count), hist, Cell::I(_)] = cells.as_mut_slice() else {
-                    return None;
-                };
-                *count += 1;
-                routes.total += 1;
-                let (e, s) = (latency(edge), latency(shield));
-                if e != u32::MAX && s != u32::MAX {
-                    // Negative values collapse into the same histogram slot as zero.
-                    let delta = e.checked_sub(s)?;
-                    match hist {
-                        Cell::Null => *hist = Cell::H(Box::default()),
-                        Cell::PackedHist(bytes) => {
-                            let decoded = Hist::from_bytes(bytes)?;
-                            *hist = Cell::H(Box::new(decoded));
-                        }
-                        Cell::H(_) => {}
-                        _ => return None,
-                    }
-                    let Cell::H(h) = hist else { return None };
-                    h.add(i64::from(delta));
-                }
-                if route_map.len() > summary::SHIELD_ROUTE_K {
-                    return None;
-                }
-            }
-            settled.push((ts, rest));
-        }
-        for (ts, rest) in settled {
-            if rest.is_empty() {
-                self.windows.remove(&ts);
-            } else {
-                self.windows.insert(ts, rest);
-            }
-        }
-        self.settled_before = cutoff;
-        Some(())
-    }
-}
 
 /// The merge state of a bundle under construction.
 pub(super) struct Acc {
@@ -1975,6 +1660,15 @@ impl Acc {
             sources: 0,
             empty_sources: 0,
         }
+    }
+
+    /// Runs `f` on the hour's shield join, if it still has one, and the routes it has paired.
+    fn with_join<T>(&mut self, f: impl FnOnce(&mut ShieldJoin, &mut GroupAcc) -> T) -> Option<T> {
+        let mut join = self.shield_join.take()?;
+        let group = group_index("shield_routes")?;
+        let result = f(&mut join, self.group_acc(group, PENDING_ROUTES));
+        self.shield_join = Some(join);
+        Some(result)
     }
 
     pub(super) fn group_acc(&mut self, group: usize, field: &str) -> &mut GroupAcc {
@@ -2565,7 +2259,9 @@ impl Acc {
             if sources > 0
                 && !foreign
                 && !joined.truncated
-                && join.settle(i64::MAX, &mut joined).is_some()
+                && join.finish(&mut joined).is_some()
+                && join.early.is_empty()
+                && !overheads_are_ambiguous(&joined)
             {
                 joined.sources = sources;
                 routes.insert("route".into(), joined);
@@ -3133,6 +2829,18 @@ pub(super) trait Fold: Sized {
     fn decode_packed(objects: Vec<Vec<u8>>, unit: Unit) -> Result<Self, String> {
         Self::decode(&unpack_partial(&objects)?, unit)
     }
+    /// Whether an hour's bundle also depends on the end of the hour before.
+    const JOINS_HOURS: bool = false;
+    /// Whether the hour's first requests may belong with the last ones of the hour before.
+    fn needs_previous_hour(&mut self) -> bool {
+        false
+    }
+    /// Joins those to the hour before's [`Self::hour_end`].
+    fn join_previous_hour(&mut self, _hour_end: &[u8]) {}
+    /// What the next hour's bundle needs of this whole hour, which ends at `end_s`.
+    fn hour_end(&self, _end_s: i64) -> Option<Vec<u8>> {
+        None
+    }
     fn finish(self, start: i64, unit: Unit) -> Result<Vec<u8>, String>;
     /// What a partial's bytes mean; it names the partial (see [`partial_fp`]).
     fn layout() -> String;
@@ -3151,7 +2859,7 @@ impl Fold for Acc {
     fn fresh_after(unit: Unit) -> Self {
         let mut acc = Acc::new(unit);
         if let Some(join) = &mut acc.shield_join {
-            join.head = Some(JoinHead::new());
+            *join = ShieldJoin::following();
         }
         acc
     }
@@ -3175,6 +2883,23 @@ impl Fold for Acc {
     }
     fn decode_packed(objects: Vec<Vec<u8>>, unit: Unit) -> Result<Self, String> {
         Acc::decode_packed_partial(objects, unit)
+    }
+    const JOINS_HOURS: bool = true;
+    fn needs_previous_hour(&mut self) -> bool {
+        if self.sources == 0 || self.foreign {
+            return false;
+        }
+        self.with_join(|join, routes| join.finish(routes).is_some() && !join.early.is_empty())
+            .unwrap_or(false)
+    }
+    fn join_previous_hour(&mut self, hour_end: &[u8]) {
+        self.with_join(|join, routes| join.join_previous(hour_end, routes));
+    }
+    fn hour_end(&self, end_s: i64) -> Option<Vec<u8>> {
+        let join = self.shield_join.as_ref()?;
+        let routes = &self.groups[group_index("shield_routes")?];
+        let shielded = join.lost || routes.get(PENDING_ROUTES).is_some_and(|r| r.total > 0);
+        shielded.then(|| join.last_edges(end_s * 1000))?
     }
     fn finish(self, start: i64, unit: Unit) -> Result<Vec<u8>, String> {
         self.write(start, Some(unit), unit.label())

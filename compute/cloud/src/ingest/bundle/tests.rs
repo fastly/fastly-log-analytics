@@ -2,6 +2,7 @@ use super::driver::*;
 use super::keys::*;
 use super::merge::{Op::Merge, *};
 use super::partial_io::*;
+use super::shield_join::*;
 use crate::admin::FosResponse;
 use crate::ingest::convert;
 use crate::ingest::request_plan::request_catalog_plan_id;
@@ -153,7 +154,7 @@ fn shield_routes_never_certify_unresolved_sampled_or_legacy_inputs() {
 }
 
 #[test]
-fn shield_routes_reject_duplicate_edges_after_eviction_and_negative_overhead() {
+fn shield_routes_reject_a_request_with_two_edges_in_reach_and_negative_overhead() {
     let start = 1_800_000_000;
     let first = shield_window(
         0,
@@ -187,13 +188,137 @@ fn shield_routes_reject_duplicate_edges_after_eviction_and_negative_overhead() {
     assert_eq!(
         proofs,
         [
-            (false, false),
+            (false, true),
             (false, false),
             (false, true),
             (false, false),
             (false, true)
         ]
     );
+}
+
+/// One leg of request `id`, as window summaries store it.
+fn shield_leg(id: u64, edge: bool, pop: &str, us: u32) -> [u8; summary::SHIELD_LEG_BYTES] {
+    // A bijection of `id`, so two requests never share a prefix.
+    let mix = |v: u64| {
+        (v ^ (v >> 31))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(29)
+    };
+    let mut leg = [0; summary::SHIELD_LEG_BYTES];
+    leg[..8].copy_from_slice(&mix(id + 1).to_le_bytes());
+    leg[8..16].copy_from_slice(&mix(id + 1).wrapping_mul(3).to_le_bytes());
+    leg[16..19].copy_from_slice(pop.as_bytes());
+    leg[19] = u8::from(edge);
+    leg[20..].copy_from_slice(&us.to_le_bytes());
+    leg
+}
+
+/// A window summary at `offset` seconds into the hour whose requests are `legs`.
+fn leg_window(offset: i64, legs: &[u8]) -> Vec<u8> {
+    let small = shield_window(offset, &[(true, "CHI", "x", 1)], false);
+    let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(small)).unwrap();
+    let schema = builder.schema().clone();
+    let version = KeyValue::new(
+        "flp_summary".to_owned(),
+        Some(summary::SUMMARY_VERSION.to_owned()),
+    );
+    let mut writer =
+        convert::SummaryBatchWriter::try_new(schema.clone(), vec![version], false).unwrap();
+    let requests = schema.index_of("requests").unwrap();
+    let join = schema.index_of(summary::SHIELD_JOIN).unwrap();
+    for batch in builder.build().unwrap() {
+        let batch = batch.unwrap();
+        let held = crate::ingest::arrow::col::<arrow_array::BinaryArray>(&batch, "shield_join_v1")
+            .unwrap();
+        let counts = crate::ingest::arrow::col::<Int64Array>(&batch, "requests").unwrap();
+        let rows = 0..batch.num_rows();
+        let mut columns = batch.columns().to_vec();
+        columns[requests] = std::sync::Arc::new(Int64Array::from_iter(rows.clone().map(|i| {
+            if held.is_valid(i) {
+                Some((legs.len() / summary::SHIELD_LEG_BYTES) as i64)
+            } else {
+                counts.is_valid(i).then(|| counts.value(i))
+            }
+        })));
+        columns[join] = std::sync::Arc::new(arrow_array::BinaryArray::from_iter(
+            rows.map(|i| held.is_valid(i).then_some(legs)),
+        ));
+        writer
+            .write_row_group(&RecordBatch::try_new(schema.clone(), columns).unwrap())
+            .unwrap();
+    }
+    writer.finish().unwrap()
+}
+
+const BUSY_FILES: usize = 12;
+const BUSY_MINUTE_PAIRS: u64 = 12_000;
+
+/// Every request of a busy hour, by minute and then by file. Each minute has 24,000 edge requests
+/// that the edge answered and 12,000 that reached a shield, and each kind of POP writes files of
+/// its own. A shield request logged just after its minute ended is in the next minute's file.
+fn busy_hour(minutes: u64) -> Vec<Vec<Vec<u8>>> {
+    const EDGES: [&str; 9] = [
+        "CHI", "LAX", "SEA", "AMS", "FRA", "LHR", "NRT", "SYD", "GRU",
+    ];
+    const SHIELDS: [&str; 3] = ["IAD", "PDX", "CDG"];
+    let mut hour = vec![vec![Vec::new(); BUSY_FILES]; minutes as usize];
+    for minute in 0..minutes {
+        for n in 0..3 * BUSY_MINUTE_PAIRS {
+            let id = minute * 3 * BUSY_MINUTE_PAIRS + n;
+            let at = (n % EDGES.len() as u64) as usize;
+            hour[minute as usize][at].extend_from_slice(&shield_leg(id, true, EDGES[at], 90_000));
+            if n < BUSY_MINUTE_PAIRS {
+                let late = n < 20 && minute + 1 < minutes;
+                let shield = (n / 9 % SHIELDS.len() as u64) as usize;
+                hour[(minute + u64::from(late)) as usize][EDGES.len() + shield]
+                    .extend_from_slice(&shield_leg(id, false, SHIELDS[shield], 50_000));
+            }
+        }
+    }
+    hour
+}
+
+fn busy_windows(hour: &[Vec<Vec<u8>>]) -> impl Iterator<Item = Vec<u8>> + '_ {
+    hour.iter().enumerate().flat_map(|(minute, files)| {
+        files
+            .iter()
+            .map(move |legs| leg_window(minute as i64 * 60, legs))
+    })
+}
+
+fn shield_route_total(bundle: Vec<u8>) -> Option<i64> {
+    let mut decoded = Acc::new(Unit::Day);
+    decoded.fold(bundle, 1).unwrap();
+    let routes = &decoded.groups[group_index("shield_routes").unwrap()];
+    routes
+        .contains_key(SHIELD_ROUTE_PROOF)
+        .then(|| routes["route"].total)
+}
+
+#[test]
+fn a_busy_hour_certifies_its_shield_routes() {
+    let windows = busy_hour(60);
+    let hour = TreeHour::new(busy_windows(&windows));
+    let (bundle, _) = hour.bundle(32);
+    assert_eq!(
+        shield_route_total(bundle),
+        Some(60 * BUSY_MINUTE_PAIRS as i64)
+    );
+}
+
+#[test]
+fn a_busy_hour_with_one_unpaired_shield_request_stays_uncertified() {
+    let mut windows = busy_hour(4);
+    let hour = TreeHour::new(busy_windows(&windows));
+    assert_eq!(
+        shield_route_total(hour.bundle(32).0),
+        Some(4 * BUSY_MINUTE_PAIRS as i64)
+    );
+    // Its edge request's log line never arrived.
+    windows[2][BUSY_FILES - 1].extend_from_slice(&shield_leg(u64::MAX / 2, false, "CDG", 1));
+    let hour = TreeHour::new(busy_windows(&windows));
+    assert_eq!(shield_route_total(hour.bundle(32).0), None);
 }
 
 #[test]
@@ -235,7 +360,7 @@ fn shield_partial_supports_a_full_hour_at_100_rps_within_retry_limit() {
         .shield_join
         .as_mut()
         .unwrap()
-        .settle(i64::MAX, &mut routes)
+        .finish(&mut routes)
         .unwrap();
     assert_eq!(routes.total, 60);
 }
@@ -277,7 +402,7 @@ fn shield_partial_multipart_roundtrips_under_partial_part_limit() {
     acc.shield_join = Some(join);
     let group = group_index("shield_routes").unwrap();
     acc.groups[group].insert("!pending".into(), routes);
-    let expected_edges = acc.shield_join.as_ref().unwrap().edges.count;
+    let expected = acc.shield_join.clone();
     let packed = acc.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
     assert!(
         packed.len() >= 2,
@@ -285,39 +410,179 @@ fn shield_partial_multipart_roundtrips_under_partial_part_limit() {
         packed.len()
     );
     let resumed = Acc::decode_packed_partial(packed, Unit::Hour).unwrap();
-    assert_eq!(
-        resumed.shield_join.as_ref().unwrap().edges.count,
-        expected_edges
-    );
+    assert_eq!(resumed.shield_join, expected);
 }
 
 #[test]
-fn resumed_shield_edge_index_overflow_only_drops_proof() {
+fn holding_too_many_legs_only_drops_the_proof() {
+    let legs = |ids: std::ops::Range<u64>| -> Vec<u8> {
+        ids.flat_map(|id| shield_leg(id, true, "CHI", 1)).collect()
+    };
+    let max = MAX_HELD_LEGS as u64;
     let mut acc = Acc::new(Unit::Hour);
-    let mut legs = Vec::new();
-    let digest = Sha256::digest(b"b");
-    for n in 1..=64_u8 {
-        let mut leg = [0; summary::SHIELD_LEG_BYTES];
-        leg[..16].copy_from_slice(&digest[..16]);
-        leg[2] ^= n;
-        leg[19] = 1;
-        legs.extend_from_slice(&leg);
-    }
-    acc.shield_join
-        .as_mut()
-        .unwrap()
-        .push(0, &legs, &mut GroupAcc::default())
+    let mut join = ShieldJoin::default();
+    let mut routes = GroupAcc::default();
+    join.push(0, &legs(0..max), &mut routes).unwrap();
+    acc.shield_join = Some(join);
+    acc.fold(shield_window(0, &[(true, "SEA", "b", 1)], false), 1)
         .unwrap();
-    let mut resumed = Acc::decode_partial(&acc.encode_partial(), Unit::Hour).unwrap();
-    resumed
-        .fold(shield_window(60, &[(true, "SEA", "b", 1)], false), 1)
-        .unwrap();
-    assert!(resumed.shield_join.is_none());
-    let hour = resumed.finish(1_800_000_000, Unit::Hour).unwrap();
+    assert!(acc.shield_join.is_none());
+    let hour = acc.finish(1_800_000_000, Unit::Hour).unwrap();
     let mut result = Acc::new(Unit::Day);
-    result.fold(hour, 1).unwrap();
+    result.fold(hour.clone(), 1).unwrap();
     assert_eq!(result.fields["pop"].total, 1);
-    assert!(!result.groups[group_index("shield_routes").unwrap()].contains_key("!complete_v2"));
+    assert_eq!(shield_route_total(hour), None);
+
+    // Minutes that later sources cannot reach any more do not count.
+    let mut join = ShieldJoin::default();
+    for minute in 0..5 {
+        join.push(minute * 60_000, &legs(0..max / 2), &mut routes)
+            .unwrap();
+    }
+    assert_eq!(join.held() as u64, max / 2 * 2);
+}
+
+/// The previous hour's last requests, then this hour's first ones.
+fn hour_end(edges: &[(i64, u64)]) -> Vec<u8> {
+    let mut join = ShieldJoin::default();
+    let mut routes = GroupAcc::default();
+    for &(ms, id) in edges {
+        join.push(ms, &shield_leg(id, true, "CHI", 900), &mut routes)
+            .unwrap();
+    }
+    join.last_edges(3_600_000).unwrap()
+}
+
+#[test]
+fn a_join_leaves_only_the_first_minute_to_the_previous_hour() {
+    let run = |legs: &[(i64, u64, bool)]| {
+        let mut join = ShieldJoin::default();
+        let mut routes = GroupAcc::default();
+        for &(ms, id, edge) in legs {
+            let pop = if edge { "CHI" } else { "IAD" };
+            join.push(ms, &shield_leg(id, edge, pop, 100), &mut routes)
+                .unwrap();
+        }
+        let paired = join.finish(&mut routes).is_some();
+        (join, routes, paired)
+    };
+    let first = [(0, 1, false), (0, 2, true), (59_000, 2, false)];
+    let (mut join, mut routes, paired) = run(&first);
+    assert!(paired);
+    assert_eq!((join.early.len(), routes.total), (1, 1));
+    // Only the last minute's edge requests, or the last window's, are in reach.
+    join.join_previous(&hour_end(&[(3_480_000, 1), (3_540_000, 3)]), &mut routes);
+    assert_eq!((join.early.len(), join.lost), (1, false));
+    join.join_previous(&hour_end(&[(3_300_000, 1)]), &mut routes);
+    assert_eq!((join.early.len(), routes.total, join.lost), (0, 2, false));
+
+    let (mut join, mut routes, _) = run(&first);
+    join.join_previous(&hour_end(&[(3_540_000, 1), (3_540_000, 1)]), &mut routes);
+    assert!(join.lost, "two edge requests");
+    let (mut join, mut routes, _) = run(&first);
+    join.join_previous(&hour_end(&[(3_540_000, 1)])[..18], &mut routes);
+    assert!(join.lost, "a torn object");
+
+    let (join, _, paired) = run(&[(0, 2, true), (60_000, 1, false), (3_599_000, 4, true)]);
+    assert!(!paired);
+    // The hour that lost its own proof does not cost the next one its.
+    assert_eq!(join.last_edges(3_600_000).unwrap().len(), 4 + 15);
+}
+
+#[test]
+fn an_hour_pairs_its_first_shield_requests_with_the_previous_hours_last_edge_requests() {
+    let end_key = hour_end_key("processed/summary/request/", TreeHour::START - 3_600);
+    // One long fold, then a tree.
+    for minutes in [8, SUB_BUNDLE_MIN as i64 + 4] {
+        let pairs = |start: i64, extra: Option<(i64, bool)>| {
+            (0..minutes).map(move |minute| {
+                let id = (start + minute * 60) as u64;
+                let mut legs = shield_leg(id, true, "CHI", 90_000).to_vec();
+                legs.extend_from_slice(&shield_leg(id, false, "IAD", 50_000));
+                if let Some((_, edge)) = extra.filter(|(at, _)| *at == minute) {
+                    let pop = if edge { "SEA" } else { "IAD" };
+                    legs.extend_from_slice(&shield_leg(7, edge, pop, 60_000));
+                }
+                leg_window(start - TreeHour::START + minute * 60, &legs)
+            })
+        };
+        let before = |extra| {
+            let start = TreeHour::START - minutes * 60;
+            let mut hour = TreeHour::new(pairs(start, extra));
+            hour.start = TreeHour::START - 3_600;
+            let total = shield_route_total(hour.bundle(32).0);
+            let end = hour.rt.objects.borrow().get(&end_key).cloned();
+            (total, end)
+        };
+        let after = |end: Option<Vec<u8>>| {
+            let hour = TreeHour::new(pairs(TreeHour::START, Some((0, false))));
+            hour.rt
+                .objects
+                .borrow_mut()
+                .extend(end.map(|end| (end_key.clone(), end)));
+            shield_route_total(hour.bundle(32).0)
+        };
+        let (total, end) = before(Some((minutes - 1, true)));
+        assert_eq!(total, Some(minutes));
+        assert_eq!(after(end.clone()), Some(minutes + 1));
+
+        // A snapshot of the open hour is certified too, but it is no end for the next hour.
+        if minutes == 8 {
+            let mut hour = TreeHour::new(pairs(TreeHour::START, Some((0, false))));
+            hour.open = true;
+            hour.rt
+                .objects
+                .borrow_mut()
+                .insert(end_key.clone(), end.clone().unwrap());
+            hour.pass(32, &BTreeMap::new());
+            let objects = hour.rt.objects.borrow();
+            let snapshot = objects.iter().find(|(k, _)| k.contains("open_bundle="));
+            assert_eq!(
+                shield_route_total(snapshot.unwrap().1.clone()),
+                Some(minutes + 1)
+            );
+            assert_eq!(objects.keys().filter(|k| k.contains("edges/")).count(), 1);
+        }
+
+        // The edge request was never logged, or the hour before is not bundled yet.
+        let (total, end) = before(None);
+        assert_eq!(total, Some(minutes));
+        assert!(end.is_some());
+        assert_eq!(after(end), None);
+        assert_eq!(after(None), None);
+        assert_eq!(after(Some(b"torn".to_vec())), None);
+    }
+}
+
+#[test]
+fn only_a_shielded_hour_saves_its_last_edge_requests() {
+    let edges: Vec<u8> = (0..9)
+        .flat_map(|id| shield_leg(id, true, "CHI", 90_000))
+        .collect();
+    let hour = TreeHour::new((0..4).map(|minute| leg_window(minute * 60, &edges)));
+    hour.bundle(32);
+    assert_eq!(hour.rt.objects.borrow().len(), 4 + 1);
+}
+
+#[test]
+fn shield_overheads_below_zero_only_withhold_the_proof_when_they_are_the_median() {
+    let start = 1_800_000_000;
+    let certified = |fast: usize| {
+        let ids: Vec<String> = (0..5).map(|i| format!("id{i}")).collect();
+        let legs: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .flat_map(|(i, id)| {
+                let edge_us = if i < fast { 1_000 } else { 90_000 };
+                [
+                    (true, "CHI", id.as_str(), edge_us),
+                    (false, "IAD", id, 50_000),
+                ]
+            })
+            .collect();
+        shield_route_total(merge(&[&shield_window(0, &legs, false)], start, Unit::Hour).unwrap())
+    };
+    assert_eq!([0, 2, 3, 5].map(certified), [Some(5), Some(5), None, None]);
 }
 
 #[test]
@@ -5240,7 +5505,9 @@ impl TreeRt {
 
     fn partials(&self) -> Vec<String> {
         let objects = self.objects.borrow();
-        let partials = objects.keys().filter(|k| k.contains("partial="));
+        let partials = objects
+            .keys()
+            .filter(|k| file_name(k).starts_with("partial="));
         partials.cloned().collect()
     }
 }
@@ -5347,6 +5614,8 @@ const TREE_FOLDER: &str = "processed/summary/request/hour=1800000000/";
 /// One closed hour of `windows`, bundled one execution at a time.
 struct TreeHour {
     rt: TreeRt,
+    start: i64,
+    open: bool,
     sources: Vec<String>,
     final_key: String,
 }
@@ -5366,6 +5635,8 @@ impl TreeHour {
         let final_key = hour_bundle_key("processed/summary_bundles/", Self::START, &sources);
         Self {
             rt,
+            start: Self::START,
+            open: false,
             sources,
             final_key,
         }
@@ -5434,13 +5705,20 @@ impl TreeHour {
         let job = Job {
             sources: self.sources.clone(),
             partials: self.rt.partials(),
-            final_key: Some(&self.final_key),
+            final_key: (!self.open).then_some(self.final_key.as_str()),
             folder: TREE_FOLDER.into(),
-            start: Self::START,
+            start: self.start,
             unit: Unit::Hour,
             coverage: None,
         };
-        let step = ctx.build_with_sizes_and_failures::<Acc>(job, None, sizes, failed_partials)?;
+        let mut state = State::default();
+        let open = self.open.then_some(Open {
+            state: &mut state,
+            covered: 0,
+            settled: self.start + 3_600,
+            cached_partials: false,
+        });
+        let step = ctx.build_with_sizes_and_failures::<Acc>(job, open, sizes, failed_partials)?;
         Ok((step, ctx.report))
     }
 
@@ -5602,14 +5880,17 @@ fn appended_shield_joins_settle_what_one_run_would() {
             (join, routes)
         };
         let settled = |(join, mut routes): (Option<ShieldJoin>, GroupAcc)| {
-            join?.settle(i64::MAX, &mut routes)?;
+            let mut join = join?;
+            join.finish(&mut routes)?;
+            let mut early: Vec<u64> = join.early.ids;
+            early.sort_unstable();
             let counts: BTreeMap<String, i64> = routes
                 .values
                 .untimed()
                 .iter()
                 .map(|(route, cells)| (route.clone(), int(&cells[0])))
                 .collect();
-            Some((routes.total, counts))
+            Some((routes.total, counts, early))
         };
         let one = settled(run(0..24, true));
         *(if one.is_some() { &mut kept } else { &mut lost }) += 1;
@@ -6660,262 +6941,83 @@ fn day_stop_vcpu_after_partial_decode_records_stop_detail() {
     );
 }
 
+/// A partial of an hour whose shield join is encoded as `join`.
+fn partial_with_join(join: &[u8]) -> Vec<u8> {
+    let mut acc = Acc::new(Unit::Hour);
+    acc.sources = 1;
+    acc.shield_join = None;
+    let mut raw = acc.encode_partial();
+    // Its tag, the unit's empty tail and `foreign` end the partial.
+    let at = raw.len() - 2;
+    assert_eq!(raw[at..], [0, 0]);
+    raw.splice(at..=at, join.iter().copied());
+    raw
+}
+
 #[test]
-fn shield_edges_sparse_to_dense_promotion_roundtrip_and_collision_parity() {
-    let make_leg = |seg: u16, key: [u8; 5]| {
-        let mut leg = [0u8; summary::SHIELD_LEG_BYTES];
-        leg[..2].copy_from_slice(&seg.to_le_bytes());
-        leg[2..7].copy_from_slice(&key);
-        leg[16..19].copy_from_slice(b"CHI");
-        leg[19] = 1;
-        leg
-    };
-    let make_acc = |edges: ShieldJoin| {
+fn shield_joins_roundtrip_through_a_partial() {
+    let busy = busy_hour(2);
+    for (follows, lost) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut join = ShieldJoin {
+            follows,
+            lost,
+            ..Default::default()
+        };
+        join.push(
+            0,
+            &shield_leg(u64::MAX / 2, false, "IAD", 7),
+            &mut GroupAcc::default(),
+        )
+        .unwrap();
+        for (minute, files) in busy.iter().enumerate() {
+            for legs in files {
+                join.push(minute as i64 * 60_000, legs, &mut GroupAcc::default())
+                    .unwrap();
+            }
+        }
+        join.early = join.windows[&0].edges.clone();
         let mut acc = Acc::new(Unit::Hour);
         acc.sources = 1;
-        acc.shield_join = Some(edges);
-        acc
-    };
-
-    // Count == 0 omits mode tag.
-    let empty_raw = make_acc(ShieldJoin::default()).encode_partial();
-    let empty_back = Acc::decode_partial(&empty_raw, Unit::Hour).unwrap();
-    assert_eq!(empty_back.shield_join.as_ref().unwrap().edges.count, 0);
-    assert!(matches!(
-        empty_back.shield_join.as_ref().unwrap().edges.segments,
-        EdgeSegments::Sparse(_)
-    ));
-
-    // Fill 2,047 segments (with 2 entries in segment 0 so count == 2,048 while non_empty == 2,047).
-    let mut sparse = ShieldJoin::default();
-    let mut routes = GroupAcc::default();
-    let extra = make_leg(0, [9, 8, 7, 6, 5]);
-    sparse.push(0, &extra, &mut routes).unwrap();
-    for seg in 0..(EDGE_DENSE_THRESHOLD as u16 - 1) {
-        let leg = make_leg(seg, [1, 2, seg as u8, (seg >> 8) as u8, 0]);
-        sparse.push(0, &leg, &mut routes).unwrap();
+        acc.shield_join = Some(join.clone());
+        let back = Acc::decode_partial(&acc.encode_partial(), Unit::Hour).unwrap();
+        assert_eq!(back.shield_join, Some(join));
     }
-    assert_eq!(sparse.edges.count, EDGE_DENSE_THRESHOLD);
-    assert!(matches!(sparse.edges.segments, EdgeSegments::Sparse(_)));
-    let sparse_raw = make_acc(sparse).encode_partial();
-    // Tail: [shield_join tag=2][settled_before:8][count:4][mode=0][non_empty:2][...][win_len:4][foreign:1]
-    // Find the mode byte right after count: encode directly to inspect exact sparse header.
-    let mut sparse_enc = Vec::new();
-    let mut sparse_check = ShieldJoin::default();
-    sparse_check.push(0, &extra, &mut routes).unwrap();
-    for seg in 0..(EDGE_DENSE_THRESHOLD as u16 - 1) {
-        let leg = make_leg(seg, [1, 2, seg as u8, (seg >> 8) as u8, 0]);
-        sparse_check.push(0, &leg, &mut routes).unwrap();
-    }
-    ShieldJoin::encode(Some(&sparse_check), &mut sparse_enc).unwrap();
-    assert_eq!(sparse_enc[13], 0, "sparse mode tag must be 0");
-    assert_eq!(
-        u16::from_le_bytes([sparse_enc[14], sparse_enc[15]]),
-        (EDGE_DENSE_THRESHOLD - 1) as u16
-    );
-    let sparse_back = Acc::decode_partial(&sparse_raw, Unit::Hour).unwrap();
-    let sparse_back_join = sparse_back.shield_join.unwrap();
-    assert_eq!(sparse_back_join.edges.count, EDGE_DENSE_THRESHOLD);
-    assert!(matches!(
-        sparse_back_join.edges.segments,
-        EdgeSegments::Sparse(_)
-    ));
-
-    // Adding the 2,048th distinct segment promotes Sparse -> Dense.
-    let mut dense_join = sparse_back_join;
-    let trigger = make_leg(EDGE_DENSE_THRESHOLD as u16 - 1, [4, 5, 6, 7, 8]);
-    dense_join.push(0, &trigger, &mut routes).unwrap();
-    assert_eq!(dense_join.edges.count, EDGE_DENSE_THRESHOLD + 1);
-    assert!(matches!(dense_join.edges.segments, EdgeSegments::Dense(_)));
-    let mut dense_enc = Vec::new();
-    ShieldJoin::encode(Some(&dense_join), &mut dense_enc).unwrap();
-    assert_eq!(dense_enc[13], 1, "dense mode tag must be 1");
-    let dense_raw = make_acc(dense_join).encode_partial();
-    let dense_back = Acc::decode_partial(&dense_raw, Unit::Hour).unwrap();
-    let dense_back_join = dense_back.shield_join.unwrap();
-    assert_eq!(dense_back_join.edges.count, EDGE_DENSE_THRESHOLD + 1);
-    assert!(matches!(
-        dense_back_join.edges.segments,
-        EdgeSegments::Dense(_)
-    ));
-    assert!(
-        sparse_enc.len() < dense_enc.len(),
-        "sparse ({}) must be smaller than dense ({})",
-        sparse_enc.len(),
-        dense_enc.len()
-    );
-
-    // Collision / duplicate / matched / EDGE_SEGMENT_CAP parity across sparse & dense.
-    let mut sparse_a = ShieldJoin::default();
-    let mut sparse_b = Acc::fresh_after(Unit::Hour).shield_join.unwrap();
-    let mut shield_leg = make_leg(42, [10, 20, 30, 40, 0x05]);
-    shield_leg[19] = 0;
-    let edge_leg = make_leg(42, [10, 20, 30, 40, 0x05]);
-    let colliding_edge = {
-        let mut l = make_leg(42, [10, 20, 30, 40, 0x05]);
-        l[15] = 0xff; // differs only past the 14+38-bit prefix
-        l
-    };
-    sparse_a.push(0, &edge_leg, &mut routes).unwrap();
-    sparse_a.push(0, &shield_leg, &mut routes).unwrap();
-    sparse_a.settle(60_001, &mut routes).unwrap();
-    // Duplicate matching the 14+38-bit prefix after MATCHED rejects proof.
-    assert!(sparse_a
-        .push(60_001, &colliding_edge, &mut routes)
-        .is_none());
-
-    // Merging sparse into dense preserves matched+duplicate rejection and EDGE_SEGMENT_CAP.
-    let mut dense_target = dense_back_join;
-    sparse_b.push(0, &edge_leg, &mut routes).unwrap();
-    sparse_b.push(0, &shield_leg, &mut routes).unwrap();
-    sparse_b.settle(60_001, &mut routes).unwrap();
-    dense_target.append(sparse_b, &mut routes).unwrap();
-    assert!(dense_target
-        .push(60_001, &colliding_edge, &mut routes)
-        .is_none());
-
-    // Merging dense into sparse promotes target to dense and preserves matched+duplicate rejection.
-    let mut sparse_target = ShieldJoin::default();
-    let mut dense_after = Acc::fresh_after(Unit::Hour).shield_join.unwrap();
-    for seg in 0..(EDGE_DENSE_THRESHOLD as u16) {
-        dense_after
-            .push(
-                0,
-                &make_leg(seg, [2, 3, seg as u8, (seg >> 8) as u8, 0]),
-                &mut routes,
-            )
-            .unwrap();
-    }
-    dense_after.push(0, &edge_leg, &mut routes).unwrap();
-    dense_after.push(0, &shield_leg, &mut routes).unwrap();
-    dense_after.settle(60_001, &mut routes).unwrap();
-    sparse_target.append(dense_after, &mut routes).unwrap();
-    assert!(matches!(
-        sparse_target.edges.segments,
-        EdgeSegments::Dense(_)
-    ));
-    assert!(sparse_target
-        .push(60_001, &colliding_edge, &mut routes)
-        .is_none());
-
-    // Fill segment 500 to EDGE_SEGMENT_CAP in dense and confirm entry 65 fails.
-    let mut cap_join = ShieldJoin::default();
-    for seg in 0..(EDGE_DENSE_THRESHOLD as u16) {
-        cap_join
-            .push(0, &make_leg(seg, [0, 0, 0, 0, 0]), &mut routes)
-            .unwrap();
-    }
-    for i in 1..EDGE_SEGMENT_CAP {
-        cap_join
-            .push(0, &make_leg(500, [i as u8, 0, 0, 0, 0]), &mut routes)
-            .unwrap();
-    }
-    assert!(cap_join
-        .push(
-            0,
-            &make_leg(500, [EDGE_SEGMENT_CAP as u8, 0, 0, 0, 0]),
-            &mut routes
-        )
-        .is_none());
 }
 
 #[test]
-fn shield_edges_wire_rejects_malformed_mode_sparse_and_dense_headers() {
-    let wrap = |tail: &[u8]| {
-        let mut raw = PARTIAL_MAGIC.to_vec();
-        raw.extend_from_slice(&1u64.to_le_bytes()); // sources
-        raw.extend_from_slice(&0u64.to_le_bytes()); // empty_sources
-        raw.extend_from_slice(&0u32.to_le_bytes()); // overview
-        raw.extend_from_slice(&0u32.to_le_bytes()); // minutes
-        raw.extend_from_slice(&0u32.to_le_bytes()); // fields
-        raw.extend_from_slice(&0u32.to_le_bytes()); // sessions
-        for _ in 0..GROUPS.len() {
-            raw.extend_from_slice(&0u32.to_le_bytes());
+fn shield_join_wire_rejects_malformed_legs_and_windows() {
+    let join_of = |tag: u8, early: u32, starts: &[i64]| {
+        let mut raw = vec![tag];
+        raw.extend_from_slice(&early.to_le_bytes());
+        raw.extend_from_slice(&(starts.len() as u32).to_le_bytes());
+        for start in starts {
+            raw.extend_from_slice(&start.to_le_bytes());
+            raw.extend_from_slice(&[0; 8]);
         }
-        raw.extend_from_slice(&0u32.to_le_bytes()); // sample
-        raw.extend_from_slice(&0u32.to_le_bytes()); // pivots
-        raw.extend_from_slice(&0u32.to_le_bytes()); // field_ip_sources
-        raw.push(2); // shield_join tag
-        raw.extend_from_slice(&0i64.to_le_bytes()); // settled_before
-        raw.extend_from_slice(tail);
-        raw.extend_from_slice(&0u32.to_le_bytes()); // windows
-        raw.push(0); // foreign
-        raw
+        partial_with_join(&raw)
     };
-    let expect_err = |tail: &[u8], expected: &str| {
-        assert_eq!(
-            Acc::decode_partial(&wrap(tail), Unit::Hour)
-                .err()
-                .as_deref(),
-            Some(expected)
-        );
-    };
-
-    // Invalid mode tag.
-    let mut bad_mode = 1u32.to_le_bytes().to_vec();
-    bad_mode.push(2);
-    bad_mode.extend_from_slice(&[0; 8]);
-    expect_err(&bad_mode, "partial_unreadable:shield_edges_mode");
-
-    // Sparse non_empty == 0 and >= EDGE_DENSE_THRESHOLD.
-    for ne in [0u16, EDGE_DENSE_THRESHOLD as u16] {
-        let mut t = 1u32.to_le_bytes().to_vec();
-        t.push(0);
-        t.extend_from_slice(&ne.to_le_bytes());
-        t.extend_from_slice(&[0; 8]);
-        expect_err(&t, "partial_unreadable:shield_edges_sparse");
+    let err = |raw: Vec<u8>| Acc::decode_partial(&raw, Unit::Hour).err();
+    assert_eq!(err(join_of(1, 0, &[0, 60_000])), None);
+    for tag in [2, 8, 9] {
+        let want = "partial_unreadable:shield_join_tag".to_string();
+        assert_eq!(err(join_of(tag, 0, &[0])), Some(want));
     }
-
-    // Sparse seg >= EDGE_SEGMENTS.
-    let mut bad_seg = 1u32.to_le_bytes().to_vec();
-    bad_seg.push(0);
-    bad_seg.extend_from_slice(&1u16.to_le_bytes());
-    bad_seg.extend_from_slice(&(EDGE_SEGMENTS as u16).to_le_bytes());
-    bad_seg.push(1);
-    bad_seg.extend_from_slice(&[0; 5]);
-    expect_err(&bad_seg, "partial_unreadable:shield_edges_seg");
-
-    // Sparse duplicate segment.
-    let mut dup_seg = 2u32.to_le_bytes().to_vec();
-    dup_seg.push(0);
-    dup_seg.extend_from_slice(&2u16.to_le_bytes());
-    for _ in 0..2 {
-        dup_seg.extend_from_slice(&7u16.to_le_bytes());
-        dup_seg.push(1);
-        dup_seg.extend_from_slice(&[0; 5]);
+    for starts in [[0, 0], [60_000, 0]] {
+        let want = "partial_unreadable:shield_windows".to_string();
+        assert_eq!(err(join_of(1, 0, &starts)), Some(want));
     }
-    expect_err(&dup_seg, "partial_unreadable:shield_edges_dup_seg");
-
-    // Dense with non_empty < EDGE_DENSE_THRESHOLD.
-    let mut sparse_in_dense = 1u32.to_le_bytes().to_vec();
-    sparse_in_dense.push(1);
-    sparse_in_dense.push(1);
-    sparse_in_dense.resize(sparse_in_dense.len() + EDGE_SEGMENTS - 1, 0);
-    sparse_in_dense.extend_from_slice(&[0; 5]);
-    expect_err(&sparse_in_dense, "partial_unreadable:shield_edges_dense");
-
-    // Dense with len > EDGE_SEGMENT_CAP.
-    let mut over_cap = (EDGE_SEGMENT_CAP as u32 + 1).to_le_bytes().to_vec();
-    over_cap.push(1);
-    over_cap.push(EDGE_SEGMENT_CAP as u8 + 1);
-    over_cap.resize(over_cap.len() + EDGE_SEGMENTS - 1, 0);
-    expect_err(&over_cap, "partial_unreadable:shield_edges_seg_cap");
-
-    // Dense with total != count.
-    let mut mismatch = (EDGE_DENSE_THRESHOLD as u32 + 1).to_le_bytes().to_vec();
-    mismatch.push(1);
-    mismatch.resize(mismatch.len() + EDGE_DENSE_THRESHOLD, 1);
-    mismatch.resize(mismatch.len() + EDGE_SEGMENTS - EDGE_DENSE_THRESHOLD, 0);
-    mismatch.resize(mismatch.len() + EDGE_DENSE_THRESHOLD * 5, 0);
-    expect_err(&mismatch, "partial_unreadable:shield_edges_mismatch");
+    for early in [2, MAX_HELD_LEGS as u32 + 1, u32::MAX] {
+        let want = "partial_unreadable:shield_legs".to_string();
+        assert_eq!(err(join_of(1, early, &[0])), Some(want));
+    }
 }
 
 #[test]
-fn untimed_group_omits_bucket_wire_overhead_and_v12_invalidates_v11() {
-    assert_eq!(PARTIAL_VERSION, 12);
+fn untimed_group_omits_bucket_wire_overhead_and_v13_invalidates_v12() {
+    assert_eq!(PARTIAL_VERSION, 13);
     let names = ["summary=1800000000-1800000300-p1s0-n1.parquet"];
-    let v11_layout = Acc::layout().replacen("request:v12", "request:v11", 1);
-    assert_ne!(partial_fp(&v11_layout, names), partial_fingerprint(names));
+    let v12_layout = Acc::layout().replacen("request:v13", "request:v12", 1);
+    assert_ne!(partial_fp(&v12_layout, names), partial_fingerprint(names));
 
     let mut base = Acc::new(Unit::Hour);
     base.sources = 1;
