@@ -113,3 +113,103 @@ ORDER BY (service_id, bucket_start, sid_h, cid, country, asn, sf, st, semantic_v
 TTL bucket_start + INTERVAL 30 DAY
 SETTINGS ttl_only_drop_parts = 1,
          merge_selector_base = 8;
+
+-- Batch-free split CMCD session rollups populated by rebuilding settled v1/v2 hours from visible
+-- cmcd_session_minute rows under a single monotonic generation published atomically via
+-- cmcd_session_hourly_v1_marker. cmcd_session_hourly_v1_dirty routes modified hours back to
+-- cmcd_session_minute until rebuilt. All additive counters and histogram weights are materialized
+-- as resolved Float64 values across mixed semantic_version 1/2 batches.
+CREATE TABLE IF NOT EXISTS cmcd_session_core_minute_v1
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
+    generation UInt64 CODEC(ZSTD(1)),
+    sid_h UInt64,
+    cid String CODEC(ZSTD(1)),
+    sf LowCardinality(String),
+    st LowCardinality(String),
+    first_ts_ms Int64,
+    last_ts_ms Int64,
+    events Float64,
+    bs_true_cnt Float64,
+    ladder_mask UInt16,
+    br_sum_v Float64,
+    br_cnt_v Float64,
+    br_sum_all Float64,
+    br_cnt_all Float64,
+    bl_sum_v Float64,
+    bl_cnt_v Float64,
+    bl_sum_all Float64,
+    bl_cnt_all Float64
+)
+ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/cmcd_session_core_minute_v1', '{replica}')
+PARTITION BY toYYYYMM(bucket_start)
+ORDER BY (service_id, bucket_start, generation, sid_h, cid, sf, st)
+TTL bucket_start + INTERVAL 90 DAY;
+
+CREATE TABLE IF NOT EXISTS cmcd_session_hourly_country_v1
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
+    generation UInt64 CODEC(ZSTD(1)),
+    country LowCardinality(String),
+    sid_h UInt64,
+    events Float64,
+    bs_true_cnt Float64,
+    mtp_hist_v Map(UInt16, Float64) CODEC(ZSTD(1)),
+    mtp_hist_all Map(UInt16, Float64) CODEC(ZSTD(1))
+)
+ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/cmcd_session_hourly_country_v1', '{replica}')
+PARTITION BY toYYYYMM(bucket_start)
+ORDER BY (service_id, bucket_start, generation, country, sid_h)
+TTL bucket_start + INTERVAL 90 DAY;
+
+CREATE TABLE IF NOT EXISTS cmcd_session_hourly_asn_v1
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
+    generation UInt64 CODEC(ZSTD(1)),
+    asn UInt32,
+    sid_h UInt64,
+    events Float64,
+    bs_true_cnt Float64,
+    br_sum_v Float64,
+    br_cnt_v Float64,
+    br_sum_all Float64,
+    br_cnt_all Float64,
+    bl_sum_v Float64,
+    bl_cnt_v Float64,
+    bl_sum_all Float64,
+    bl_cnt_all Float64
+)
+ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/cmcd_session_hourly_asn_v1', '{replica}')
+PARTITION BY toYYYYMM(bucket_start)
+ORDER BY (service_id, bucket_start, generation, asn, sid_h)
+TTL bucket_start + INTERVAL 90 DAY;
+
+CREATE TABLE IF NOT EXISTS cmcd_session_hourly_v1_marker
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC'),
+    generation UInt64,
+    source_digest String,
+    source_rows UInt64,
+    source_requests UInt64,
+    built_at UInt64,
+    source_w_requests Float64 DEFAULT 0
+)
+ENGINE = ReplicatedReplacingMergeTree(generation)
+('/clickhouse/tables/{shard}/cmcd_session_hourly_v1_marker', '{replica}')
+ORDER BY (service_id, bucket_start)
+TTL bucket_start + INTERVAL 90 DAY;
+
+CREATE TABLE IF NOT EXISTS cmcd_session_hourly_v1_dirty
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC'),
+    dirty_at UInt64
+)
+ENGINE = ReplicatedReplacingMergeTree(dirty_at)
+('/clickhouse/tables/{shard}/cmcd_session_hourly_v1_dirty', '{replica}')
+ORDER BY (service_id, bucket_start)
+TTL bucket_start + INTERVAL 35 DAY;
