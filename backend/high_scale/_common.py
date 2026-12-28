@@ -183,7 +183,11 @@ def decode_pct(value: Any) -> str:
 
 def is_real_clickhouse_client(client: Any) -> bool:
     """Return True when ``client`` carries a non-MockTransport HTTP transport."""
-    return hasattr(client, "_http") and "MockTransport" not in type(client._http._transport).__name__
+    return (
+        type(client).__module__ != "unittest.mock"
+        and hasattr(client, "_http")
+        and "MockTransport" not in type(client._http._transport).__name__
+    )
 
 
 def is_live_clickhouse_client(client: Any) -> bool:
