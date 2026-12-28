@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from backend.high_scale.performance import (
-    DIMENSIONS_SEMANTIC_VERSION,
+    DIMENSIONS_UNWEIGHTED_SEMANTIC_VERSION,
     _facts_percentile_rows,
     _projection_percentile_rows,
     build_performance_projection_rows,
@@ -329,6 +329,6 @@ def test_dimension_row_records_semantic_version_and_min_max_us() -> None:
         )
     )
     url_row = next(r for r in proj.dimension_rows if r["dimension"] == "url" and r["value"] == "/a")
-    assert url_row["semantic_version"] == DIMENSIONS_SEMANTIC_VERSION
+    assert url_row["semantic_version"] == DIMENSIONS_UNWEIGHTED_SEMANTIC_VERSION
     assert url_row["latency_min_us"] == 100_000.0
     assert url_row["latency_max_us"] == 10_000_000.0

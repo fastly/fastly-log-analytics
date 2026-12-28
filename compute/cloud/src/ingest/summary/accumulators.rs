@@ -969,12 +969,6 @@ thread_local! {
 pub(super) struct BudgetedHist(AccumHist);
 
 impl BudgetedHist {
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn add(&mut self, v: i64) {
-        self.add_slot(v, hist::slot(v));
-    }
-
     #[inline]
     pub(super) fn add_weight(&mut self, v: i64, w: f64) {
         self.add_slot_weight(v, hist::slot(v), w);

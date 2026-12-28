@@ -509,6 +509,8 @@ def test_alert_hourly_rollup_for_multiday_baselines_and_long_previews(monkeypatc
             "('svc-alert-chdb','2026-12-19 12:00:00',1,100)"
         )
         db.query("INSERT INTO request_aggregates_1h_v2_dirty VALUES ('svc-alert-chdb','2026-12-19 12:00:00',200)")
+        db.query("ALTER TABLE request_aggregates_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0")
+        db.query("ALTER TABLE request_aggregates_1h_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0")
 
         client = _HourlyClient(db)
         preview_alert = _make_alert(

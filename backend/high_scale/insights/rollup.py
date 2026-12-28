@@ -589,7 +589,7 @@ def rollup_base_sql(
         # Weight error rate by n so pre-aggregated window rollup rows and sampled raw rows share exact weight.
         body_sql = body_sql.replace(
             "avgIf(if(status >= 400, 1.0, 0.0), is_w) * 100",
-            "sumIf(if(status >= 400, n, 0.0), is_w) * 100 / nullIf(sumIf(n, is_w), 0)",
+            "sumIf(if(status >= 400, n, 0.0), is_w) / nullIf(sumIf(n, is_w), 0) * 100",
         )
     return f"/* insight:{insight_id} */ WITH {probe_cte}base AS ({raw}{b_rollup}{w_rollup}) {body_sql}"
 

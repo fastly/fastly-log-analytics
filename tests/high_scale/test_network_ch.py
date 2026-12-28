@@ -953,6 +953,8 @@ def test_shielding_analysis_rollup_windows_chdb_parity(monkeypatch: pytest.Monke
             WHERE bucket_start < toDateTime('2026-09-02 00:00:00', 'UTC')
             GROUP BY service_id, toStartOfHour(bucket_start), dimension, value;
             INSERT INTO request_aggregates_1h_v2_marker VALUES ('svc-sh-rup', '2026-09-01 01:00:00', 1, 100);
+            ALTER TABLE request_aggregates ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0;
+            ALTER TABLE request_aggregates_1h_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0;
             """
         )
 

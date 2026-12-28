@@ -1379,9 +1379,13 @@ def test_bundle_and_composite_response_cache_observations(client, observation_re
 
 
 def test_dashboard_custom_fields_appear_in_top10(client, test_service_source, monkeypatch):
+    from backend.high_scale.dashboard import _request_weight_expr
+
+    weight_expr = _request_weight_expr()
+
     def _exec(sql: str, params: dict | None = None, settings: dict | None = None):
         s = str(sql)
-        if "AS v, count() AS c" in s:
+        if f"AS v, sum({weight_expr}) AS c" in s:
             return [{"v": "42", "c": 5}]
         return []
 

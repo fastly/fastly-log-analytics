@@ -712,7 +712,8 @@ def test_hybrid_dim_percentile_batch_two_stage_eligible_parity_chdb(
     assert [r["value"] for r in batch["url"]] == ["/proj-only", "/split-ok"]
     assert [r["value"] for r in batch["asn"]] == ["64500"]
     batch_sql = next(sql for sql in calls if "perf:top_dims_fallback" in sql)
-    assert "WITH eligible AS (" in batch_sql
+    assert "WITH CAST([" in batch_sql
+    assert "AS _hist_bounds, eligible AS (" in batch_sql
     assert "PREWHERE service_id={service_id:String}" in batch_sql
     assert "dimension IN (" in batch_sql
     assert "AND (dimension, value) IN (SELECT dimension, value FROM eligible)" in batch_sql

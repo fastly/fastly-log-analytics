@@ -2919,11 +2919,8 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
                 _validate_pre_encoded_derived(pre_encoded, "cmcd")
                 if not callable(getattr(self._client, "insert_rowbinary", None)):
                     raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded batches")
-                cmcd_columns = (
-                    list(_DOMAIN_COLUMNS["cmcd"])
-                    if weighted_rollups_write_enabled()
-                    else [col for col in _DOMAIN_COLUMNS["cmcd"] if col != "sample_prob"]
-                )
+                # Rust CmcdTableEncoder omits sample_prob even on ABI v10; keep column header aligned.
+                cmcd_columns = [col for col in _DOMAIN_COLUMNS["cmcd"] if col != "sample_prob"]
                 return _PreparedTableInsert(
                     table=table,
                     columns=cmcd_columns,
@@ -2972,9 +2969,12 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         if not batch.rows:
             raise ValueError("high-scale batch must contain at least one row")
         direct_cf = batch.domain == "request" and self._direct_cf_columns_ready()
-        columns = (
-            [*_DOMAIN_COLUMNS["request"], *PROMOTED_CF_COLUMNS] if direct_cf else list(_DOMAIN_COLUMNS[batch.domain])
-        )
+        if direct_cf:
+            columns = [*_DOMAIN_COLUMNS["request"], *PROMOTED_CF_COLUMNS]
+        elif batch.domain == "cmcd" and not weighted_rollups_write_enabled():
+            columns = [col for col in _DOMAIN_COLUMNS["cmcd"] if col != "sample_prob"]
+        else:
+            columns = list(_DOMAIN_COLUMNS[batch.domain])
         v2_dual_write = batch.domain == "request" and request_facts_v2_dual_write_enabled()
         if v2_dual_write and not self._request_facts_v2_ready():
             raise RuntimeError(
@@ -3210,6 +3210,7 @@ def _extract_custom_fields(row: Mapping[str, Any], *, masks: tuple[int, int] | N
 
 def _rows_for_domain(batch: HighScaleBatch, batch_uuid: str, *, direct_cf: bool = False) -> list[tuple[Any, ...]]:
     rows: list[tuple[Any, ...]] = []
+    emit_cmcd_sample_prob = batch.domain == "cmcd" and weighted_rollups_write_enabled()
     for row in batch.rows:
         if not isinstance(row, Mapping):
             raise ValueError("high-scale batch rows must be mappings")
@@ -3281,20 +3282,20 @@ def _rows_for_domain(batch: HighScaleBatch, batch_uuid: str, *, direct_cf: bool 
             projection_key = row.get("projection_key") or build_cmcd_projection_key(
                 {"request_event_id": request_event_id}
             )
-            rows.append(
-                (
-                    batch.service_id,
-                    _event_uuid(projection_key, field="projection_key"),
-                    _event_uuid(request_event_id, field="event_id"),
-                    _timestamp(row, "timestamp"),
-                    batch_uuid,
-                    "visible",
-                    _string_map({"cmcd": row.get("fields", row.get("cmcd"))}, "cmcd"),
-                    _required_string(row, "country", default=""),
-                    _optional_asn(row.get("asn")),
-                    canonical_sample_prob(row.get("sample_prob")),
-                )
+            cmcd_row: tuple[Any, ...] = (
+                batch.service_id,
+                _event_uuid(projection_key, field="projection_key"),
+                _event_uuid(request_event_id, field="event_id"),
+                _timestamp(row, "timestamp"),
+                batch_uuid,
+                "visible",
+                _string_map({"cmcd": row.get("fields", row.get("cmcd"))}, "cmcd"),
+                _required_string(row, "country", default=""),
+                _optional_asn(row.get("asn")),
             )
+            if emit_cmcd_sample_prob:
+                cmcd_row = (*cmcd_row, canonical_sample_prob(row.get("sample_prob")))
+            rows.append(cmcd_row)
     return rows
 
 

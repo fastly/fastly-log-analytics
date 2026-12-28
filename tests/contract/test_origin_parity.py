@@ -113,7 +113,17 @@ def _run_chdb_origin(
                 f"{_sql_lit(batch_id)}, 'visible', {entry['capture_v1']}, {entry['semantic_version']})"
             )
         if summary_values:
-            db.query("INSERT INTO origin_minute_summary VALUES " + ", ".join(summary_values))
+            db.query(
+                "INSERT INTO origin_minute_summary ("
+                "service_id, bucket_start, requests, misses, passes, origin_5xx, status_count, origin_bytes, "
+                "latency_count, ttlb_count, overhead_count, origin_bytes_count, "
+                "latency_p50_us, latency_p75_us, latency_p95_us, latency_p99_us, "
+                "ttlb_p50_us, ttlb_p95_us, cdn_overhead_p50_us, origin_bytes_p50, "
+                "latency_sk_v, latency_sk_w, ttlb_sk_v, ttlb_sk_w, "
+                "overhead_sk_v, overhead_sk_w, origin_bytes_sk_v, origin_bytes_sk_w, "
+                "batch_id, publication_state, capture_v1, semantic_version"
+                ") VALUES " + ", ".join(summary_values)
+            )
         dim_values = []
         for entry in projection.dimension_rows:
             bucket_str = entry["bucket_start"].replace("T", " ").replace("+00:00", "")
@@ -127,7 +137,13 @@ def _run_chdb_origin(
                 f"{_sql_lit(batch_id)}, 'visible', {entry['capture_v1']}, {entry['semantic_version']})"
             )
         if dim_values:
-            db.query("INSERT INTO origin_minute_dimensions VALUES " + ", ".join(dim_values))
+            db.query(
+                "INSERT INTO origin_minute_dimensions ("
+                "service_id, bucket_start, dimension, value, requests, origin_5xx, origin_bytes, latency_count, "
+                "latency_p50_us, latency_p95_us, latency_p99_us, latency_sk_v, latency_sk_w, "
+                "batch_id, publication_state, capture_v1, semantic_version"
+                ") VALUES " + ", ".join(dim_values)
+            )
         svc = make_ch_test_service(EmbeddedInsightClient(db), service_id, b"origin-parity-secret")
         return origin_aggregates(svc, req, req.start_time, req.end_time, sections=sections)
     finally:

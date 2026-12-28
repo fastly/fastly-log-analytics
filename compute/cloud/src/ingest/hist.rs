@@ -1151,15 +1151,6 @@ impl Hist {
         }
     }
 
-    #[cfg(test)]
-    fn merge_dense(&mut self, other: &DenseHist) {
-        if other.is_empty() {
-            return;
-        }
-        let h = other.clone().into_hist();
-        self.merge(&h);
-    }
-
     /// Appends the v3 (integer) or v4 (fractional) wire encoding to `out` when non-empty.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> bool {
         if let Some(f) = &self.frac {

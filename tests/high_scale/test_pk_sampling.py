@@ -907,6 +907,8 @@ def test_hs_window_rows_from_aggregates_uses_hourly_rollup_and_shielding_queries
                 "('svc-hr-win','2026-12-20 13:00:00',1,100)"
             )
             db.query("INSERT INTO request_aggregates_1h_v2_dirty VALUES ('svc-hr-win','2026-12-20 13:00:00',200)")
+            db.query("ALTER TABLE request_aggregates ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0")
+            db.query("ALTER TABLE request_aggregates_1h_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0")
             client = _ChdbRealClient(db)
             total = _hs_estimated_window_rows(client, "svc-hr-win", start, end, query_aggregates=True)
             assert total == 390.0

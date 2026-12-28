@@ -377,7 +377,11 @@ def _seed_chdb(
             if r["dimension"] == "status"
         ]
         if agg_values:
-            sess.query("INSERT INTO request_aggregates VALUES " + ", ".join(agg_values))
+            sess.query(
+                "INSERT INTO request_aggregates ("
+                "service_id, bucket_start, dimension, value, request_count, batch_id, publication_state"
+                ") VALUES " + ", ".join(agg_values)
+            )
         dim_rows = [r for r in proj.assets.dimension_rows if r["bucket_start"][:16] not in skip_dim_minutes]
         if dim_rows:
             _insert_publication(sess, bids["assets_dims"], "assets_dims")
@@ -389,7 +393,13 @@ def _seed_chdb(
                 f"'{bids['assets_dims']}', 'visible')"
                 for r in dim_rows
             ]
-            sess.query("INSERT INTO assets_minute_dims VALUES " + ", ".join(dim_vals))
+            sess.query(
+                "INSERT INTO assets_minute_dims ("
+                "service_id, bucket_start, asset_type, cache_status, content_encoding_norm, "
+                "is_compressed, is_compressible, requests, bytes, missing_ttl, missing_encoding, "
+                "capture_v1, semantic_version, batch_id, publication_state"
+                ") VALUES " + ", ".join(dim_vals)
+            )
         hs_rows = [r for r in proj.assets.hotspot_rows if r["bucket_start"][:16] not in skip_hotspot_minutes]
         if hs_rows:
             _insert_publication(sess, bids["assets_hotspots"], "assets_hotspots")
@@ -400,7 +410,12 @@ def _seed_chdb(
                 f"'{bids['assets_hotspots']}', 'visible')"
                 for r in hs_rows
             ]
-            sess.query("INSERT INTO assets_minute_hotspots VALUES " + ", ".join(hs_vals))
+            sess.query(
+                "INSERT INTO assets_minute_hotspots ("
+                "service_id, bucket_start, kind, url, status, asset_type, requests, bytes, "
+                "ttl_sum, ttl_count, semantic_version, batch_id, publication_state"
+                ") VALUES " + ", ".join(hs_vals)
+            )
     return bids
 
 
@@ -639,7 +654,9 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
 
     # Bounded uncovered minute in request_aggregates stays on rollup with raw-leg gap fill.
     sess.query(
-        f"INSERT INTO request_aggregates VALUES ('{_SVC}', toDateTime('2026-12-20 10:09:00', 'UTC'), "
+        "INSERT INTO request_aggregates ("
+        "service_id, bucket_start, dimension, value, request_count, batch_id, publication_state"
+        f") VALUES ('{_SVC}', toDateTime('2026-12-20 10:09:00', 'UTC'), "
         f"'status', '200', 1, '{bids['request_aggregate']}', 'visible')"
     )
     _clear_assets_memo()
@@ -661,7 +678,11 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
     legacy_bid = str(uuid4())
     _insert_publication(sess, legacy_bid, "assets_dims")
     sess.query(
-        f"INSERT INTO assets_minute_dims VALUES ('{_SVC}', toDateTime('2026-12-20 10:01:00', 'UTC'), "
+        "INSERT INTO assets_minute_dims ("
+        "service_id, bucket_start, asset_type, cache_status, content_encoding_norm, "
+        "is_compressed, is_compressible, requests, bytes, missing_ttl, missing_encoding, "
+        "capture_v1, semantic_version, batch_id, publication_state"
+        f") VALUES ('{_SVC}', toDateTime('2026-12-20 10:01:00', 'UTC'), "
         f"'API/Dynamic', 'MISS', 'uncompressed', 0, 0, 1, 100, 0, 0, 0, 0, '{legacy_bid}', 'visible')"
     )
     _clear_assets_memo()
@@ -685,7 +706,10 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
         "'1', 'dg', 1, 0, 0, 'pending', 1, now())"
     )
     sess.query(
-        f"INSERT INTO assets_minute_hotspots VALUES ('{_SVC}', toDateTime('2026-12-20 10:09:00', 'UTC'), "
+        "INSERT INTO assets_minute_hotspots ("
+        "service_id, bucket_start, kind, url, status, asset_type, requests, bytes, "
+        "ttl_sum, ttl_count, semantic_version, batch_id, publication_state"
+        f") VALUES ('{_SVC}', toDateTime('2026-12-20 10:09:00', 'UTC'), "
         f"'large', '/outside.js', 200, 'JavaScript/CSS', 1, 20000, 0.0, 0, 1, '{unrelated_hs_bid}', 'visible')"
     )
     _clear_assets_memo()
@@ -701,7 +725,10 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
         "'1', 'dg', 1, 0, 0, 'pending', 1, now())"
     )
     sess.query(
-        f"INSERT INTO assets_minute_hotspots VALUES ('{_SVC}', toDateTime('2026-12-20 10:01:00', 'UTC'), "
+        "INSERT INTO assets_minute_hotspots ("
+        "service_id, bucket_start, kind, url, status, asset_type, requests, bytes, "
+        "ttl_sum, ttl_count, semantic_version, batch_id, publication_state"
+        f") VALUES ('{_SVC}', toDateTime('2026-12-20 10:01:00', 'UTC'), "
         f"'large', '/inflight.js', 200, 'JavaScript/CSS', 1, 20000, 0.0, 0, 1, '{in_window_hs_bid}', 'visible')"
     )
     _clear_assets_memo()
@@ -731,7 +758,10 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
         "'1', 'dg', 1, 0, 0, 'pending', 1, now() - INTERVAL 600 SECOND)"
     )
     sess.query(
-        f"INSERT INTO assets_minute_hotspots VALUES ('{_SVC}', toDateTime('2026-12-20 10:01:00', 'UTC'), "
+        "INSERT INTO assets_minute_hotspots ("
+        "service_id, bucket_start, kind, url, status, asset_type, requests, bytes, "
+        "ttl_sum, ttl_count, semantic_version, batch_id, publication_state"
+        f") VALUES ('{_SVC}', toDateTime('2026-12-20 10:01:00', 'UTC'), "
         f"'large', '/abandoned.js', 200, 'JavaScript/CSS', 1, 20000, 0.0, 0, 1, '{stale_hs_bid}', 'visible')"
     )
     _clear_assets_memo()
@@ -790,7 +820,10 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
     legacy_hs_bid = str(uuid4())
     _insert_publication(sess, legacy_hs_bid, "assets_hotspots")
     sess.query(
-        f"INSERT INTO assets_minute_hotspots VALUES ('{_SVC}', toDateTime('2026-12-20 10:01:00', 'UTC'), "
+        "INSERT INTO assets_minute_hotspots ("
+        "service_id, bucket_start, kind, url, status, asset_type, requests, bytes, "
+        "ttl_sum, ttl_count, semantic_version, batch_id, publication_state"
+        f") VALUES ('{_SVC}', toDateTime('2026-12-20 10:01:00', 'UTC'), "
         f"'large', '/old.js', 200, 'JavaScript/CSS', 1, 20000, 0.0, 0, 0, '{legacy_hs_bid}', 'visible')"
     )
     _clear_assets_memo()

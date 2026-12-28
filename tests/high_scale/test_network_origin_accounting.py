@@ -417,7 +417,7 @@ def test_pop_health_24h_uses_rollup_errors_and_skips_fact_tdigest(monkeypatch: p
     assert "% 20 = 0" not in sql
     assert "cityHash64(event_id)" not in sql
     assert "quantileTDigest" not in sql
-    assert "sum(errors)" in sql
+    assert "sum(if(semantic_version >= 3, w_errors, toFloat64(errors)))" in sql
     assert resp.data[0].requests == 10_000
     assert resp.data[0].errors == 42
     assert resp.data[0].p50_rtt_us == 19_500.0
