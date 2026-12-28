@@ -1342,7 +1342,36 @@ def try_cmcd_rollup_aggregates(
     need_asn_sess = req_asn and has_asn and has_bs_effective and sessions_known and not sess_gap_active
     bd_branches: list[tuple[str, str]] = []
     null_f64 = "CAST(NULL, 'Nullable(Float64)')"
-    if need_content_sess and need_asn_sess:
+    sf_st_folded = False
+    nc_dims: list[tuple[str, str, str, str]] = []
+    if need_content_sess or need_asn_sess:
+        if need_content_sess:
+            nc_dims.append(("content", "cid", "cid", "cid != ''"))
+        if need_asn_sess:
+            nc_dims.append(("asn", "asn", "toString(asn)", "asn > 0"))
+        if need_sf_sess:
+            nc_dims.append(("sf", "sf", "sf", "sf != ''"))
+        if need_st_sess:
+            nc_dims.append(("st", "st", "st", "st != ''"))
+    if len(nc_dims) >= 2:
+        sf_st_folded = need_sf_sess or need_st_sess
+        g_flags = ", ".join(f"grouping({col}) AS g_{col}" for _, col, _, _ in nc_dims)
+        kind_arms = ", ".join(f"g_{col} = 0, '{kind}'" for kind, col, _, _ in nc_dims[:-1])
+        k_arms = ", ".join(f"g_{col} = 0, {k_expr}" for _, col, k_expr, _ in nc_dims[:-1])
+        last_kind, _, last_k_expr, _ = nc_dims[-1]
+        gsets = ", ".join(f"({col}, sid_h)" for _, col, _, _ in nc_dims)
+        where_any = " OR ".join(cond for _, _, _, cond in nc_dims)
+        having_any = " OR ".join(f"(g_{col} = 0 AND {cond})" for _, col, _, cond in nc_dims)
+        if sf_st_folded:
+            reb_outer = f"if(kind IN ('content', 'asn'), toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)), {null_f64}) AS rebuffer_rate"
+            br_outer = f"if(kind IN ('content', 'asn'), toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)), {null_f64}) AS {br_alias}"
+            bl_outer = f"if(kind IN ('content', 'asn'), toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)), {null_f64}) AS {bl_alias}"
+            rn_where = "kind IN ('sf', 'st') OR rn <= {top_n:UInt32}"
+        else:
+            reb_outer = "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate"
+            br_outer = f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}"
+            bl_outer = f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias}"
+            rn_where = "rn <= {top_n:UInt32}"
         content_asn_sql = (
             f"SELECT kind, k, session_count, rebuffer_rate, {br_alias}, {bl_alias}, {null_f64} AS {mtp_alias} "
             "FROM ("
@@ -1350,20 +1379,18 @@ def try_cmcd_rollup_aggregates(
             "row_number() OVER (PARTITION BY kind ORDER BY session_count DESC, k ASC) AS rn "
             "FROM ("
             "SELECT kind, k, toUInt64(count()) AS session_count, "
-            "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
-            f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias} "
+            f"{reb_outer}, {br_outer}, {bl_outer} "
             "FROM ("
-            "SELECT grouping(cid) AS g_cid, grouping(asn) AS g_asn, "
-            "multiIf(g_cid = 0, 'content', 'asn') AS kind, "
-            "multiIf(g_cid = 0, cid, toString(asn)) AS k, "
+            f"SELECT {g_flags}, "
+            f"multiIf({kind_arms}, '{last_kind}') AS kind, "
+            f"multiIf({k_arms}, {last_k_expr}) AS k, "
             "max(bs_true_cnt) > 0 AS had_reb, "
             f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
             f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
-            f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND (cid != '' OR asn > 0) "
-            "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h)) "
-            "HAVING (g_cid = 0 AND cid != '') OR (g_asn = 0 AND asn > 0)"
-            ") GROUP BY kind, k)) WHERE rn <= {top_n:UInt32}"
+            f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({where_any}) "
+            f"GROUP BY GROUPING SETS ({gsets}) "
+            f"HAVING {having_any}"
+            f") GROUP BY kind, k)) WHERE {rn_where}"
         )
         bd_branches.append(("content_and_asn", content_asn_sql))
     elif need_content_sess:
@@ -1411,7 +1438,7 @@ def try_cmcd_rollup_aggregates(
         )
         bd_branches.append(("rebuffer_by_country", country_body))
 
-    if need_sf_sess and need_st_sess:
+    if not sf_st_folded and need_sf_sess and need_st_sess:
         sf_st_body = (
             "SELECT multiIf(g_sf = 0, 'sf', 'st') AS kind, multiIf(g_sf = 0, sf, st) AS k, "
             "session_count, "
@@ -1423,7 +1450,7 @@ def try_cmcd_rollup_aggregates(
             "HAVING (g_sf = 0 AND sf != '') OR (g_st = 0 AND st != ''))"
         )
         bd_branches.append(("session_dims", sf_st_body))
-    elif need_sf_sess:
+    elif not sf_st_folded and need_sf_sess:
         bd_branches.append(
             (
                 "session_dims",
@@ -1432,7 +1459,7 @@ def try_cmcd_rollup_aggregates(
                 f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND sf != '' GROUP BY sf",
             )
         )
-    elif need_st_sess:
+    elif not sf_st_folded and need_st_sess:
         bd_branches.append(
             (
                 "session_dims",
