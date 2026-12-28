@@ -3041,8 +3041,6 @@ def test_mixed_parts_use_only_the_verified_insight_capture_expression(settings, 
 
 @pytest.mark.no_postgres
 def test_materialized_cf_probe_is_cached_shared_by_concurrent_callers_and_fails_closed(settings, monkeypatch) -> None:
-    import time
-
     c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
     c._enable_cf_rewrite_in_tests = True
     queries: list[str] = []
@@ -3067,10 +3065,18 @@ def test_materialized_cf_probe_is_cached_shared_by_concurrent_callers_and_fails_
         cached_at, _ = c._cf_materialized_cache
         c._cf_materialized_cache = (cached_at - 61.0, expected)
         fail = True
+        refreshed = threading.Event()
+        real_refresh = c._refresh_materialized_cf_keys_bg
+
+        def _signal_refresh(table: str = ch.REQUEST_FACTS_TABLE) -> None:
+            try:
+                real_refresh(table)
+            finally:
+                refreshed.set()
+
+        monkeypatch.setattr(c, "_refresh_materialized_cf_keys_bg", _signal_refresh)
         assert c._ready_materialized_cf_keys() == expected
-        deadline = time.monotonic() + 2.0
-        while c._cf_materialized_refreshing and time.monotonic() < deadline:
-            time.sleep(0.01)
+        assert refreshed.wait(timeout=5.0)
         assert len(queries) == 5
         assert c._ready_materialized_cf_keys() == frozenset() and len(queries) == 5
     finally:
