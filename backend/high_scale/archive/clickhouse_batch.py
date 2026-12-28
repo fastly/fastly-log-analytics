@@ -300,7 +300,7 @@ def _ensure_network_projection(client: HttpClickHouseClient, log: logging.Logger
 
 
 # CREATE TABLE IF NOT EXISTS never reaches an installed table, so these are added to it when it has no value of its own.
-_UPGRADED_TABLE_SETTINGS = ("ttl_only_drop_parts",)
+_UPGRADED_TABLE_SETTINGS = ("ttl_only_drop_parts", "min_bytes_for_wide_part")
 
 
 def _declared_table_settings() -> dict[str, dict[str, str]]:
@@ -463,11 +463,16 @@ _PUBLICATION_COLUMNS = (
 _DEFAULT_TABLE_TTL_DAYS = 30
 _TABLE_TTL_DAYS: dict[str, int] = {"request_aggregates_1h_v2": 90}
 _TTL_BOUNDARY_GRACE = timedelta(minutes=10)
-# ClickHouse switches MergeTree parts from Compact to Wide near 10 MiB uncompressed; on 113-column
-# request_facts a Wide insert allocates ~460–500 MiB of per-file I/O buffers and trips the 512 MiB limit.
-# 8.5 MiB (target ~7.65 MiB with 0.90 safety factor) plus the 15,000-row cap stays Compact under 512 MiB
-# for realistic 450 B–2.3 KiB rows while keeping Code: 241 binary-split fallback for adversarial maps.
+# ClickHouse writes a part Wide once the block passes min_bytes_for_wide_part (10 MiB unless the table sets it).
+# On 113-column request_facts a Wide insert needs 560-600 MiB of per-file buffers, over the 512 MiB insert limit,
+# so while a table is on that default its chunks stop at 8.5 MiB. A chunk that still goes over is split in half on
+# Code: 241.
 _DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES = 17 * 512 * 1024
+# A Compact insert's memory grows only with its data (under 100 MiB for 32 MiB of rows), so once the table keeps
+# parts Compact well past this size a whole batch goes in as one part. In memory each row takes about 0.8 KiB more
+# than in RowBinary; the factor of two covers that except in a full chunk of very short rows, which is then split.
+_WHOLE_BATCH_REQUEST_FACTS_MAX_CHUNK_BYTES = 32 * 1024 * 1024
+_WHOLE_BATCH_MIN_BYTES_FOR_WIDE_PART = 2 * _WHOLE_BATCH_REQUEST_FACTS_MAX_CHUNK_BYTES
 
 try:
     HIGH_SCALE_INSERT_CHUNK_CONCURRENCY = max(1, min(8, int(os.getenv("HIGH_SCALE_INSERT_CHUNK_CONCURRENCY", "1"))))
@@ -2417,6 +2422,8 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         super().__init__(client)
         self._direct_cf_lock = threading.Lock()
         self._direct_cf_state: tuple[float, bool] | None = None
+        self._whole_batch_lock = threading.Lock()
+        self._whole_batch_state: tuple[float, bool] | None = None
         self._request_facts_v2_lock = threading.Lock()
         self._request_facts_v2_state: tuple[float, bool] | None = None
 
@@ -2483,6 +2490,44 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         with self._direct_cf_lock:
             self._direct_cf_state = (_monotonic(), ready)
         return ready
+
+    def _request_facts_stay_compact(self) -> bool:
+        with self._whole_batch_lock:
+            if self._whole_batch_state is not None:
+                checked_at, ready = self._whole_batch_state
+                if ready or (_monotonic() - checked_at) < 30.0:
+                    return ready
+        execute = getattr(self._client, "execute", None)
+        if execute is None:
+            return False
+        ready = False
+        try:
+            rows = (
+                execute(
+                    "SELECT name, engine_full FROM system.tables "
+                    "WHERE database = currentDatabase() AND name IN ('request_facts', 'request_facts_v2')"
+                )
+                or []
+            )
+            limits = {}
+            for row in rows:
+                match = re.search(r"\bmin_bytes_for_wide_part\s*=\s*(\d+)", str(row.get("engine_full") or ""))
+                limits[str(row.get("name") or "")] = int(match.group(1)) if match else 0
+            ready = "request_facts" in limits and min(limits.values()) >= _WHOLE_BATCH_MIN_BYTES_FOR_WIDE_PART
+        except Exception:
+            logger.debug("request_facts part format check failed", exc_info=True)
+        with self._whole_batch_lock:
+            self._whole_batch_state = (_monotonic(), ready)
+        return ready
+
+    def request_facts_max_chunk_bytes(self) -> int:
+        """Largest pre-encoded request_facts chunk: a whole batch where the table keeps it Compact."""
+        configured = os.getenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES")
+        if configured:
+            return max(1, int(configured))
+        if self._request_facts_stay_compact():
+            return _WHOLE_BATCH_REQUEST_FACTS_MAX_CHUNK_BYTES
+        return _DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES
 
     def supports_pre_encoded_request_facts(self) -> bool:
         if not callable(getattr(self._client, "insert_rowbinary", None)):
@@ -3001,6 +3046,11 @@ class ClickHousePublication:
 
     def supports_request_facts_v2_dual_write(self) -> bool:
         return isinstance(self._client, ClickHouseBatchAdapter) and self._client.supports_request_facts_v2_dual_write()
+
+    def request_facts_max_chunk_bytes(self) -> int:
+        if isinstance(self._client, ClickHouseBatchAdapter):
+            return self._client.request_facts_max_chunk_bytes()
+        return _DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES
 
     def publish(
         self,

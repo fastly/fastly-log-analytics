@@ -427,6 +427,8 @@ def test_v7_wire_end_to_end_zero_python_rb_and_bit_exact_parity(monkeypatch: pyt
     ctrl = _FakeControl()
     ch = _RecordingClickHouse()
     controller, serving_adapter, _ = _build_controller(ctrl, ch)
+    monkeypatch.delenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", raising=False)
+    monkeypatch.setattr(serving_adapter, "_request_facts_stay_compact", lambda: True)
 
     finalize_calls: list[dict[str, Any]] = []
     real_finalize = bc_mod.finalize_request_batch
@@ -459,6 +461,7 @@ def test_v7_wire_end_to_end_zero_python_rb_and_bit_exact_parity(monkeypatch: pyt
     assert res.publication.status is PublicationStatus.VISIBLE
     assert len(finalize_calls) == 1
     assert finalize_calls[0]["omit_projections_json"] is True
+    assert finalize_calls[0]["max_chunk_bytes"] == 32 * 1024 * 1024
     assert set(finalize_calls[0]["derived_batch_uuids"]) == set(_ALL_DERIVED_DOMAINS)
 
     # Coalesced single publication lookup, pending INSERT, and visible INSERT across all 12 domains.

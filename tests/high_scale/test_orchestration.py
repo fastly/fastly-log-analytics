@@ -5208,6 +5208,40 @@ def test_request_facts_default_max_chunk_bytes_is_8_5_mib_and_summary_verifies_o
     assert split.count_queries == 1
 
 
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("engine_settings", "override", "expected"),
+    [
+        ({"request_facts": "min_bytes_for_wide_part = 67108864"}, None, 32 * 1024 * 1024),
+        ({"request_facts": "ttl_only_drop_parts = 1"}, None, 17 * 512 * 1024),
+        ({"request_facts": "min_bytes_for_wide_part = 10485760"}, None, 17 * 512 * 1024),
+        (
+            {"request_facts": "min_bytes_for_wide_part = 67108864", "request_facts_v2": "ttl_only_drop_parts = 1"},
+            None,
+            17 * 512 * 1024,
+        ),
+        ({}, None, 17 * 512 * 1024),
+        ({"request_facts": "min_bytes_for_wide_part = 67108864"}, "4096", 4096),
+    ],
+)
+def test_request_facts_chunk_grows_to_a_whole_batch_only_where_every_facts_table_keeps_it_compact(
+    monkeypatch: pytest.MonkeyPatch, engine_settings: dict[str, str], override: str | None, expected: int
+) -> None:
+    if override is None:
+        monkeypatch.delenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", raising=False)
+    else:
+        monkeypatch.setenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", override)
+    client = MagicMock()
+    client.execute.return_value = [
+        {"name": name, "engine_full": f"MergeTree ORDER BY service_id SETTINGS {settings}"}
+        for name, settings in engine_settings.items()
+    ]
+    serving = ClickHousePublication(InMemoryBatchManifestStore(), ClickHouseBatchAdapter(client))
+
+    assert [serving.request_facts_max_chunk_bytes() for _ in range(3)] == [expected] * 3
+    assert client.execute.call_count == (0 if override else 1)
+
+
 def test_request_lister_backscans_current_minute_when_forward_terminal_cursor_is_empty() -> None:
     terminal_cursor = (
         f"{TERMINAL_SOURCE_CURSOR_PREFIX}"

@@ -12,7 +12,9 @@ from uuid import uuid4
 
 import pytest
 
+from backend.high_scale.archive import clickhouse_batch
 from backend.high_scale.archive.clickhouse_batch import (
+    ClickHouseBatchAdapter,
     install_clickhouse_schema,
     prepare_schema_sql,
 )
@@ -407,3 +409,38 @@ def test_daily_partitions_expire_whole_and_older_tables_catch_up_without_a_rewri
         client.statements.clear()
         install_clickhouse_schema(client)  # type: ignore[arg-type]
         assert not [s for s in client.statements if "ttl_only_drop_parts" in s and s.startswith("ALTER")]
+
+
+def test_a_whole_batch_of_facts_lands_as_one_compact_part_once_the_table_allows_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_PROFILE", "local")
+    monkeypatch.delenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", raising=False)
+    with _isolated_chdb() as (db, db_name):
+        for path in ("request_schema.sql", "request_facts_v2_schema.sql"):
+            for stmt in _statements(path):
+                if stmt.startswith("CREATE TABLE IF NOT EXISTS request_facts"):
+                    db.query(re.sub(r",\s*min_bytes_for_wide_part\s*=\s*\d+", "", stmt))
+        client = _ChdbClient(db)
+        before_upgrade = ClickHouseBatchAdapter(client)  # type: ignore[arg-type]
+        assert before_upgrade.request_facts_max_chunk_bytes() == int(8.5 * 1024 * 1024)
+
+        install_clickhouse_schema(client)  # type: ignore[arg-type]
+        chunk = ClickHouseBatchAdapter(client).request_facts_max_chunk_bytes()  # type: ignore[arg-type]
+        assert chunk == 32 * 1024 * 1024
+
+        later = clickhouse_batch._monotonic() + 31
+        monkeypatch.setattr(clickhouse_batch, "_monotonic", lambda: later)
+        assert before_upgrade.request_facts_max_chunk_bytes() == chunk
+
+        rows = 30_000
+        filler = chunk // rows - 60
+        db.query(
+            "INSERT INTO request_facts (service_id, event_id, event_timestamp, batch_id, url) "
+            f"SELECT 'svc', generateUUIDv4(1), now64(3), generateUUIDv4(2), repeat('u', {filler}) FROM numbers({rows})"
+        )
+        assert _query_json(
+            db,
+            "SELECT part_type, toUInt32(rows) AS part_rows FROM system.parts "
+            f"WHERE active AND database = '{db_name}' AND table = 'request_facts'",
+        ) == [{"part_type": "Compact", "part_rows": rows}]
