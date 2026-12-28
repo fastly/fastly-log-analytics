@@ -102,6 +102,157 @@ def _exact_hist_median_sql(map_alias: str, *, empty_expr: str = "CAST(NULL, 'Nul
     return f"if({tot} > 0, arrayElement({_exact_hist_cdf_sql(map_alias, (0.5,))}, 1), {empty_expr})"
 
 
+_BLAKE2B_IV: tuple[int, ...] = (
+    0x6A09E667F3BCC908,
+    0xBB67AE8584CAA73B,
+    0x3C6EF372FE94F82B,
+    0xA54FF53A5F1D36F1,
+    0x510E527FADE682D1,
+    0x9B05688C2B3E6C1F,
+    0x1F83D9ABFB41BD6B,
+    0x5BE0CD19137E2179,
+)
+_BLAKE2B_SIGMA: tuple[tuple[int, ...], ...] = (
+    (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+    (14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3),
+    (11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4),
+    (7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8),
+    (9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13),
+    (2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9),
+    (12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11),
+    (13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10),
+    (6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5),
+    (10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0),
+    (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+    (14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3),
+)
+
+
+def _ch_ssa(name: str, expr: str, body: str) -> str:
+    return f"arrayMap({name} -> {body}, [{expr}])[1]"
+
+
+def _build_blake2b_64_be_template() -> str:
+    # ClickHouse has no built-in BLAKE2b(digest_size=8), while cmcd_session_minute.sid_h uses blake2b_64_be.
+    sched: list[str] = []
+    for r in _BLAKE2B_SIGMA:
+        sched.append(f"(0,{r[0] + 1},{r[2] + 1},{r[4] + 1},{r[6] + 1},{r[1] + 1},{r[3] + 1},{r[5] + 1},{r[7] + 1})")
+        sched.append(
+            f"(1,{r[8] + 1},{r[10] + 1},{r[12] + 1},{r[14] + 1},{r[9] + 1},{r[11] + 1},{r[13] + 1},{r[15] + 1})"
+        )
+    g_body = _ch_ssa(
+        "a1",
+        "t.1 + t.2 + t.5",
+        _ch_ssa(
+            "d1",
+            "bitRotateRight(bitXor(t.4, a1), 32)",
+            _ch_ssa(
+                "c1",
+                "t.3 + d1",
+                _ch_ssa(
+                    "b1",
+                    "bitRotateRight(bitXor(t.2, c1), 24)",
+                    _ch_ssa(
+                        "a2",
+                        "a1 + b1 + t.6",
+                        _ch_ssa(
+                            "d2",
+                            "bitRotateRight(bitXor(d1, a2), 16)",
+                            _ch_ssa("c2", "c1 + d2", "(a2, bitRotateRight(bitXor(b1, c2), 63), c2, d2)"),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    step_fn = (
+        "((st, r) -> "
+        + _ch_ssa(
+            "g",
+            f"arrayMap(t -> {g_body}, arrayZip("
+            "st.1, "
+            "if(r.1 = 1, [st.2[2], st.2[3], st.2[4], st.2[1]], st.2), "
+            "if(r.1 = 1, [st.3[3], st.3[4], st.3[1], st.3[2]], st.3), "
+            "if(r.1 = 1, [st.4[4], st.4[1], st.4[2], st.4[3]], st.4), "
+            "[st.5[r.2], st.5[r.3], st.5[r.4], st.5[r.5]], "
+            "[st.5[r.6], st.5[r.7], st.5[r.8], st.5[r.9]]"
+            "))",
+            "(arrayMap(x -> x.1, g), "
+            "if(r.1 = 1, [g[4].2, g[1].2, g[2].2, g[3].2], arrayMap(x -> x.2, g)), "
+            "if(r.1 = 1, [g[3].3, g[4].3, g[1].3, g[2].3], arrayMap(x -> x.3, g)), "
+            "if(r.1 = 1, [g[2].4, g[3].4, g[4].4, g[1].4], arrayMap(x -> x.4, g)), "
+            "st.5)",
+        )
+        + ")"
+    )
+    iv_h = (_BLAKE2B_IV[0] ^ 0x01010008, *_BLAKE2B_IV[1:])
+    iv_h_sql = ",".join(f"toUInt64({x})" for x in iv_h)
+    iv_lo_sql = ",".join(f"toUInt64({x})" for x in _BLAKE2B_IV[:4])
+    m_sql = (
+        "arrayMap(j -> reinterpretAsUInt64("
+        "substring(concat(substring(__COL__, bi * 128 + 1, 128), repeat(char(0), 128)), j * 8 + 1, 8)), "
+        "[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15])"
+    )
+    n_blocks = "greatest(1, intDiv(length(__COL__) + 127, 128))"
+    t_lo = f"bitXor(toUInt64({_BLAKE2B_IV[4]}), toUInt64(if(bi + 1 = {n_blocks}, length(__COL__), (bi + 1) * 128)))"
+    f0 = f"bitXor(toUInt64({_BLAKE2B_IV[6]}), toUInt64(if(bi + 1 = {n_blocks}, 18446744073709551615, 0)))"
+    return (
+        "byteSwap(arrayFold((h, bi) -> "
+        "arrayMap(stf -> arrayMap(k -> "
+        "bitXor(bitXor(h[k], if(k <= 4, stf.1[k], stf.2[k - 4])), if(k <= 4, stf.3[k], stf.4[k - 4])), "
+        "[1,2,3,4,5,6,7,8]), "
+        f"[arrayFold({step_fn}, [{','.join(sched)}], "
+        f"([h[1], h[2], h[3], h[4]], [h[5], h[6], h[7], h[8]], [{iv_lo_sql}], "
+        f"[{t_lo}, toUInt64({_BLAKE2B_IV[5]}), {f0}, toUInt64({_BLAKE2B_IV[7]})], {m_sql}))]"
+        f")[1], range(0, {n_blocks}), [{iv_h_sql}])[1])"
+    )
+
+
+_BLAKE2B_64_BE_TEMPLATE = _build_blake2b_64_be_template()
+
+
+def _blake2b_64_be_sql(col: str) -> str:
+    return _BLAKE2B_64_BE_TEMPLATE.replace("__COL__", col)
+
+
+def _exact_hist_median_from_maps(maps: Sequence[Mapping[Any, Any] | None]) -> float | None:
+    merged: dict[int, float] = {}
+    for hist in maps:
+        if not isinstance(hist, Mapping):
+            continue
+        for raw_k, raw_v in hist.items():
+            try:
+                slot = int(raw_k)
+                weight = float(raw_v)
+            except (TypeError, ValueError):
+                continue
+            if weight != 0.0 and math.isfinite(weight):
+                merged[slot] = merged.get(slot, 0.0) + weight
+    if not merged:
+        return None
+    total = sum(merged.values())
+    if not (total > 0.0 and math.isfinite(total)):
+        return None
+    target = 0.5 * total
+    cum = 0.0
+    for slot in sorted(merged):
+        cum += merged[slot]
+        if cum >= target:
+            if slot == 0:
+                return 0.0
+            val = 100.0 * math.pow(600000.0, (float(slot) - 256.0 + 0.5) / 672.0)
+            return val if math.isfinite(val) else None
+    return None
+
+
+def _edge_ladder_mask_sql() -> str:
+    tier_expr = "multiIf(br < 1000, 1, br < 2500, 2, br < 5000, 3, br < 10000, 4, 5)"
+    return (
+        "toUInt16(groupBitOr(if(br IS NOT NULL AND br > 0 AND (ot = 'v' OR ot = ''), "
+        f"bitShiftLeft(toUInt16(1), toUInt16({tier_expr} + if(ot = 'v', -1, 4))), toUInt16(0))))"
+    )
+
+
 def _cmcd_gated_col(col: str, *, alias: str | None = None, is_float: bool = False) -> str:
     old_expr = col if is_float else f"toFloat64({col})"
     expr = f"if(semantic_version >= {CMCD_ROLLUP_SEMANTIC_VERSION}, w_{col}, {old_expr})"
@@ -570,13 +721,7 @@ def try_cmcd_rollup_aggregates(
     bitrate_ladder_tiers: Mapping[int, str],
     raw_top_content_fn: Callable[[bool], list[dict[str, Any]]] | None = None,
     raw_gap_probe_fn: Callable[[tuple[tuple[datetime, datetime], ...]], dict[str, Any]] | None = None,
-    raw_gap_summary_fn: (
-        Callable[
-            [tuple[tuple[datetime, datetime], ...], bool, dict[str, bool], bool, int, bool],
-            dict[str, Any],
-        ]
-        | None
-    ) = None,
+    raw_gap_summary_fn: Callable[..., dict[str, Any]] | None = None,
     raw_gap_quantiles_fn: (
         Callable[
             [tuple[tuple[datetime, datetime], ...], bool, dict[str, bool], int],
@@ -586,8 +731,9 @@ def try_cmcd_rollup_aggregates(
     ) = None,
     raw_gap_dims_fn: (Callable[[tuple[tuple[datetime, datetime], ...], list[str]], list[dict[str, Any]]] | None) = None,
     raw_non_additive_fn: Callable[[set[str]], dict[str, Any]] | None = None,
+    raw_gap_sessions_sql_fn: (Callable[[tuple[tuple[datetime, datetime], ...], Sequence[str]], str] | None) = None,
 ) -> dict[str, Any] | None:
-    """Serve unfiltered CMCD aggregates from rollups, stitching raw edges for non-session sections on sub-minute windows."""
+    """Serve unfiltered CMCD aggregates from rollups, stitching raw edges for sub-minute windows."""
     from backend.high_scale.value_rollup import split_minute_window
 
     bucket_seconds = int(req.bucket_seconds)
@@ -607,7 +753,7 @@ def try_cmcd_rollup_aggregates(
     elif edge_spans and (
         int_start >= int_end
         or not gap_callbacks_ok
-        or (sections is not None and not (_NON_SESSION_SECTIONS & sections))
+        or (raw_gap_sessions_sql_fn is None and sections is not None and not (_NON_SESSION_SECTIONS & sections))
     ):
         ineligible_reason = "unaligned_window"
     else:
@@ -845,6 +991,14 @@ def try_cmcd_rollup_aggregates(
     dim_gap_spans = _merge_spans(uncovered_spans, missing_dim_spans)
     sess_gap_spans = _merge_spans(uncovered_spans, missing_sess_spans)
     sess_gap_active = bool(sess_gap_spans)
+    edge_sess_stitch = bool(
+        sess_gap_active
+        and edge_spans
+        and not interior_uncovered_spans
+        and not missing_sess_spans
+        and raw_gap_sessions_sql_fn is not None
+    )
+    sess_gap_raw = sess_gap_active and not edge_sess_stitch
     if failed_gap and not uncovered_has_events and not dim_gap_spans and not sess_gap_active:
         _log_cmcd_rollup(
             service.service_id,
@@ -936,13 +1090,14 @@ def try_cmcd_rollup_aggregates(
     dim_names: list[str] = []
     if req_ot and has["ot"]:
         dim_names.append("'ot'")
-    if req_ladder and has["br"] and not (sess_gap_active and sessions_known):
+    if req_ladder and has["br"] and not (sess_gap_raw and sessions_known):
         dim_names.append("'ladder'")
-    if req_st and has["st"] and not (sess_gap_active and sessions_known):
+    if req_st and has["st"] and not (sess_gap_raw and sessions_known):
         dim_names.append("'st'")
 
+    stitch_overview_mtp = bool(edge_sess_stitch and uncovered_has_events and want_overview and has["mtp"])
     raw_non_additive_sections: set[str] = set()
-    if sess_gap_active and sessions_known:
+    if sess_gap_raw and sessions_known:
         if want_overview:
             raw_non_additive_sections.add("overview")
         if req_ts["sessions_ts"]:
@@ -961,7 +1116,7 @@ def try_cmcd_rollup_aggregates(
             raw_non_additive_sections.add("bitrate_ladder")
         if req_st and has["st"]:
             raw_non_additive_sections.add("stream_type_dist")
-    elif uncovered_has_events and want_overview and has["mtp"]:
+    elif uncovered_has_events and want_overview and has["mtp"] and not stitch_overview_mtp:
         raw_non_additive_sections.add("overview")
 
     if defer_top_content:
@@ -1012,6 +1167,8 @@ def try_cmcd_rollup_aggregates(
         stitched_raw_sections = sorted(raw_non_additive_sections)
         if dim_gap_spans and dim_names:
             stitched_raw_sections.append("dims_gap")
+        if edge_sess_stitch and sessions_known:
+            stitched_raw_sections.append("sessions_edge")
         if uncovered_has_events and need_summary:
             stitched_raw_sections.append("summary_gap")
         _log_cmcd_rollup(
@@ -1138,17 +1295,40 @@ def try_cmcd_rollup_aggregates(
                 sel.append("sumMap(mtp_hist) AS _mtp_m")
                 outer_q_exprs.append(f"{_exact_hist_cdf_sql('_mtp_m', (0.5, 0.95, 0.99))} AS _mtp_q_all")
                 extra_q_dummies.append(("_mtp_q_all", "CAST([], 'Array(Float64)')"))
-        elif want_overview and has["mtp"] and not uncovered_has_events:
+            if stitch_overview_mtp:
+                empty_map_sql = "CAST(map(), 'Map(UInt16, Float64)')"
+                if rollup_q_filter and not fold_gap_quantiles:
+                    sel.append(
+                        "sumMapIf(mtp_hist, ot = 'v') AS _ov_mtp_raw"
+                        if has_video_filter
+                        else "sumMap(mtp_hist) AS _ov_mtp_raw"
+                    )
+                    ov_mtp_src = "_ov_mtp_raw"
+                else:
+                    ov_mtp_src = "_mtp_m"
+                outer_q_exprs.append(f"if(is_overall = 1, {ov_mtp_src}, {empty_map_sql}) AS _ov_mtp_m")
+                extra_q_dummies.append(("_ov_mtp_m", empty_map_sql))
+        elif want_overview and has["mtp"] and (not uncovered_has_events or stitch_overview_mtp):
             if has_video_filter:
                 sel.append("sumMapIf(mtp_hist, ot = 'v') AS _mtp_m")
-                empty_f64 = "CAST(0.0, 'Float64')"
-                outer_q_exprs.append(f"{_exact_hist_median_sql('_mtp_m', empty_expr=empty_f64)} AS _med_mtp_v")
-                extra_q_dummies.append(("_med_mtp_v", empty_f64))
+                if stitch_overview_mtp:
+                    empty_map_sql = "CAST(map(), 'Map(UInt16, Float64)')"
+                    outer_q_exprs.append(f"if(is_overall = 1, _mtp_m, {empty_map_sql}) AS _ov_mtp_m")
+                    extra_q_dummies.append(("_ov_mtp_m", empty_map_sql))
+                else:
+                    empty_f64 = "CAST(0.0, 'Float64')"
+                    outer_q_exprs.append(f"{_exact_hist_median_sql('_mtp_m', empty_expr=empty_f64)} AS _med_mtp_v")
+                    extra_q_dummies.append(("_med_mtp_v", empty_f64))
             else:
                 sel.append("sumMap(mtp_hist) AS _mtp_m")
-                empty_f64 = "CAST(0.0, 'Float64')"
-                outer_q_exprs.append(f"{_exact_hist_median_sql('_mtp_m', empty_expr=empty_f64)} AS _med_mtp_all")
-                extra_q_dummies.append(("_med_mtp_all", empty_f64))
+                if stitch_overview_mtp:
+                    empty_map_sql = "CAST(map(), 'Map(UInt16, Float64)')"
+                    outer_q_exprs.append(f"if(is_overall = 1, _mtp_m, {empty_map_sql}) AS _ov_mtp_m")
+                    extra_q_dummies.append(("_ov_mtp_m", empty_map_sql))
+                else:
+                    empty_f64 = "CAST(0.0, 'Float64')"
+                    outer_q_exprs.append(f"{_exact_hist_median_sql('_mtp_m', empty_expr=empty_f64)} AS _med_mtp_all")
+                    extra_q_dummies.append(("_med_mtp_all", empty_f64))
         if need_ts_group and want_overview:
             group_sql = "GROUP BY GROUPING SETS ((bucket_ts), ())"
         elif need_ts_group:
@@ -1265,19 +1445,29 @@ def try_cmcd_rollup_aggregates(
 
             tasks.append(("summary", _run_summary))
         if uncovered_has_events and raw_gap_summary_fn is not None:
-            tasks.append(
-                (
-                    "gap_summary",
-                    lambda: raw_gap_summary_fn(
+            _gap_summary_cb = raw_gap_summary_fn
+
+            def _run_gap_summary() -> dict[str, Any]:
+                if stitch_overview_mtp:
+                    return _gap_summary_cb(
                         uncovered_spans,
                         has_video_filter,
                         req_ts,
                         want_overview,
                         bucket_seconds,
                         fold_gap_quantiles,
-                    ),
+                        True,
+                    )
+                return _gap_summary_cb(
+                    uncovered_spans,
+                    has_video_filter,
+                    req_ts,
+                    want_overview,
+                    bucket_seconds,
+                    fold_gap_quantiles,
                 )
-            )
+
+            tasks.append(("gap_summary", _run_gap_summary))
         if gap_bucket_ranges and not fold_gap_quantiles and raw_gap_quantiles_fn is not None:
             tasks.append(
                 (
@@ -1312,13 +1502,13 @@ def try_cmcd_rollup_aggregates(
             ("raw_non_additive", lambda: {"_raw_non_additive": raw_non_additive_fn(raw_non_additive_sections)})
         )
 
-    need_sf_sess = req_sf and has["sf"] and sessions_known and not sess_gap_active
-    need_st_sess = req_st and has["st"] and sessions_known and not sess_gap_active
-    need_ladder_sess = req_ladder and has["br"] and sessions_known and not sess_gap_active
-    need_sess_ts = sessions_known and not sess_gap_active and (req_ts["sessions_ts"] or want_overview)
+    need_sf_sess = req_sf and has["sf"] and sessions_known and not sess_gap_raw
+    need_st_sess = req_st and has["st"] and sessions_known and not sess_gap_raw
+    need_ladder_sess = req_ladder and has["br"] and sessions_known and not sess_gap_raw
+    need_sess_ts = sessions_known and not sess_gap_raw and (req_ts["sessions_ts"] or want_overview)
     need_sess_life = (
         sessions_known
-        and not sess_gap_active
+        and not sess_gap_raw
         and (want_overview or req_ts["sessions_ts"] or want_duration_dist or need_ladder_sess)
     )
     if need_sess_ts or need_sess_life:
@@ -1348,15 +1538,34 @@ def try_cmcd_rollup_aggregates(
         ladder_agg_sql = ", groupBitOr(ladder_mask) AS sess_ladder" if ladder_tiers else ""
         ladder_col_sql = ", ladder_mask" if ladder_tiers else ""
         if need_sess_ts and need_sess_life:
+            int_src = (
+                "SELECT toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts, "
+                f"sid_h, toInt64(first_ts_ms) AS first_ts_ms, toInt64(last_ts_ms) AS last_ts_ms, "
+                f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}{ladder_col_sql} "
+                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where}"
+            )
+            if edge_sess_stitch and raw_gap_sessions_sql_fn is not None:
+                edge_cols = ["ts", "sid", "bs", *(["ot", "br"] if ladder_tiers else [])]
+                edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
+                edge_ladder = f", {_edge_ladder_mask_sql()} AS ladder_mask" if ladder_tiers else ""
+                edge_src = (
+                    f"SELECT toUInt32(bucket_ts) AS bucket_ts, {_blake2b_64_be_sql('sid')} AS sid_h, "
+                    f"first_ts_ms, last_ts_ms, bs_true_cnt{ladder_col_sql} FROM ("
+                    "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
+                    "sid, toInt64(min(toUnixTimestamp64Milli(ts))) AS first_ts_ms, "
+                    "toInt64(max(toUnixTimestamp64Milli(ts))) AS last_ts_ms, "
+                    f"toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt{edge_ladder} "
+                    f"FROM ({edge_ev}) GROUP BY bucket_ts, sid)"
+                )
+                life_src = f"{int_src} UNION ALL {edge_src}"
+            else:
+                life_src = int_src
             middle_sql = (
                 "SELECT grouping(bucket_ts) AS g_bkt, bucket_ts, "
                 "min(first_ts_ms) AS sess_first_ts_ms, "
                 "(max(last_ts_ms) - min(first_ts_ms)) / 1000.0 AS duration, "
-                f"toUInt8(max({_cmcd_gated_col('bs_true_cnt')}) > 0) AS had_reb{ladder_agg_sql} "
-                "FROM ("
-                "SELECT toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
-                f"sid_h, first_ts_ms, last_ts_ms, semantic_version, bs_true_cnt, w_bs_true_cnt{ladder_col_sql} "
-                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where}) "
+                f"toUInt8(max(bs_true_cnt) > 0) AS had_reb{ladder_agg_sql} "
+                f"FROM ({life_src}) "
                 "GROUP BY GROUPING SETS ((bucket_ts, sid_h), (sid_h))"
             )
             tags_sql = (
@@ -1365,18 +1574,55 @@ def try_cmcd_rollup_aggregates(
                 else "[('ts', toString(bucket_ts))]"
             )
         elif need_sess_life:
+            int_src = (
+                "SELECT sid_h, toInt64(first_ts_ms) AS first_ts_ms, toInt64(last_ts_ms) AS last_ts_ms, "
+                f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}{ladder_col_sql} "
+                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where}"
+            )
+            if edge_sess_stitch and raw_gap_sessions_sql_fn is not None:
+                edge_cols = ["ts", "sid", "bs", *(["ot", "br"] if ladder_tiers else [])]
+                edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
+                edge_ladder = f", {_edge_ladder_mask_sql()} AS ladder_mask" if ladder_tiers else ""
+                edge_src = (
+                    f"SELECT {_blake2b_64_be_sql('sid')} AS sid_h, "
+                    f"first_ts_ms, last_ts_ms, bs_true_cnt{ladder_col_sql} FROM ("
+                    "SELECT sid, toInt64(min(toUnixTimestamp64Milli(ts))) AS first_ts_ms, "
+                    "toInt64(max(toUnixTimestamp64Milli(ts))) AS last_ts_ms, "
+                    f"toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt{edge_ladder} "
+                    f"FROM ({edge_ev}) GROUP BY sid)"
+                )
+                life_src = f"{int_src} UNION ALL {edge_src}"
+            else:
+                life_src = int_src
             middle_sql = (
                 "SELECT min(first_ts_ms) AS sess_first_ts_ms, "
                 "(max(last_ts_ms) - min(first_ts_ms)) / 1000.0 AS duration, "
-                f"toUInt8(max({_cmcd_gated_col('bs_true_cnt')}) > 0) AS had_reb{ladder_agg_sql} "
-                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} GROUP BY sid_h"
+                f"toUInt8(max(bs_true_cnt) > 0) AS had_reb{ladder_agg_sql} "
+                f"FROM ({life_src}) GROUP BY sid_h"
             )
             tags_sql = life_tags_sql
         else:
+            int_src = (
+                "SELECT toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts, "
+                f"sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')} "
+                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where}"
+            )
+            if edge_sess_stitch and raw_gap_sessions_sql_fn is not None:
+                edge_ev = raw_gap_sessions_sql_fn(edge_spans, ["ts", "sid", "bs"])
+                edge_src = (
+                    f"SELECT toUInt32(bucket_ts) AS bucket_ts, {_blake2b_64_be_sql('sid')} AS sid_h, "
+                    "bs_true_cnt FROM ("
+                    "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
+                    "sid, toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt "
+                    f"FROM ({edge_ev}) GROUP BY bucket_ts, sid)"
+                )
+                life_src = f"{int_src} UNION ALL {edge_src}"
+            else:
+                life_src = int_src
             middle_sql = (
-                "SELECT toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
-                f"toFloat64(0) AS duration, toUInt8(max({_cmcd_gated_col('bs_true_cnt')}) > 0) AS had_reb "
-                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} GROUP BY bucket_ts, sid_h"
+                "SELECT bucket_ts, "
+                "toFloat64(0) AS duration, toUInt8(max(bs_true_cnt) > 0) AS had_reb "
+                f"FROM ({life_src}) GROUP BY bucket_ts, sid_h"
             )
             tags_sql = "[('ts', toString(bucket_ts))]"
         sessions_life_ts_sql = (
@@ -1437,17 +1683,51 @@ def try_cmcd_rollup_aggregates(
         if life_tag_exprs or need_sess_ts:
             tasks.append(("sessions_life_ts", _run_sessions_life_ts))
 
-    if req_content and has["cid"] and defer_top_content and not (sess_gap_active and sessions_known):
+    if req_content and has["cid"] and defer_top_content and not (sess_gap_raw and sessions_known):
         if raw_top_content_fn is not None:
             tasks.append(("top_content_raw", lambda: {"_top_content_raw": raw_top_content_fn(has_video_filter)}))
 
-    need_content_sess = (
-        req_content and has["cid"] and not defer_top_content and not (sess_gap_active and sessions_known)
-    )
-    need_country_sess = req_country and has_country and has_bs_effective and sessions_known and not sess_gap_active
-    need_asn_sess = req_asn and has_asn and has_bs_effective and sessions_known and not sess_gap_active
+    need_content_sess = req_content and has["cid"] and not defer_top_content and not (sess_gap_raw and sessions_known)
+    need_country_sess = req_country and has_country and has_bs_effective and sessions_known and not sess_gap_raw
+    need_asn_sess = req_asn and has_asn and has_bs_effective and sessions_known and not sess_gap_raw
     bd_branches: list[tuple[str, str]] = []
     null_f64 = "CAST(NULL, 'Nullable(Float64)')"
+    edge_br_cond = "ot = 'v' AND br IS NOT NULL" if has_video_filter else "br IS NOT NULL"
+    edge_bl_cond = "ot = 'v' AND bl IS NOT NULL" if has_video_filter else "bl IS NOT NULL"
+    edge_mtp_cond = (
+        "ot = 'v' AND mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
+        if has_video_filter
+        else "mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
+    )
+    use_edge_bd = bool(edge_sess_stitch and raw_gap_sessions_sql_fn is not None)
+
+    def _bd_br_bl_src(dims: tuple[str, ...], where_cond: str) -> str:
+        dim_sql = ", ".join(dims)
+        int_sql = (
+            f"SELECT {dim_sql}, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}, "
+            f"{_cmcd_gated_col(br_sum_col, alias=br_sum_col, is_float=True)}, "
+            f"{_cmcd_gated_col(br_cnt_col, alias=br_cnt_col)}, "
+            f"{_cmcd_gated_col(bl_sum_col, alias=bl_sum_col, is_float=True)}, "
+            f"{_cmcd_gated_col(bl_cnt_col, alias=bl_cnt_col)} "
+            f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({where_cond})"
+        )
+        if not use_edge_bd or raw_gap_sessions_sql_fn is None:
+            return int_sql
+        edge_cols = ["sid", *dims, "bs", "br", "bl", *(["ot"] if has_video_filter else [])]
+        edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
+        edge_sql = (
+            f"SELECT {dim_sql}, {_blake2b_64_be_sql('sid')} AS sid_h, "
+            "bs_true_cnt, "
+            f"{br_sum_col}, {br_cnt_col}, {bl_sum_col}, {bl_cnt_col} FROM ("
+            f"SELECT {dim_sql}, sid, toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt, "
+            f"toFloat64(sumIf(br * sample_w, {edge_br_cond})) AS {br_sum_col}, "
+            f"toFloat64(sumIf(sample_w, {edge_br_cond})) AS {br_cnt_col}, "
+            f"toFloat64(sumIf(bl * sample_w, {edge_bl_cond})) AS {bl_sum_col}, "
+            f"toFloat64(sumIf(sample_w, {edge_bl_cond})) AS {bl_cnt_col} "
+            f"FROM ({edge_ev}) WHERE ({where_cond}) GROUP BY {dim_sql}, sid)"
+        )
+        return f"{int_sql} UNION ALL {edge_sql}"
+
     nc_dims: list[tuple[str, str, str, str]] = []
     if need_content_sess and need_asn_sess:
         nc_dims.append(("content", "cid", "cid", "cid != ''"))
@@ -1477,30 +1757,24 @@ def try_cmcd_rollup_aggregates(
             "max(bs_true_cnt) > 0 AS had_reb, "
             f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
             f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
-            f"FROM (SELECT cid, asn, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}, "
-            f"{_cmcd_gated_col(br_sum_col, alias=br_sum_col, is_float=True)}, "
-            f"{_cmcd_gated_col(br_cnt_col, alias=br_cnt_col)}, "
-            f"{_cmcd_gated_col(bl_sum_col, alias=bl_sum_col, is_float=True)}, "
-            f"{_cmcd_gated_col(bl_cnt_col, alias=bl_cnt_col)} "
-            f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({where_any})) "
+            f"FROM ({_bd_br_bl_src(('cid', 'asn'), where_any)}) "
             f"GROUP BY GROUPING SETS ({gsets}) "
             f"HAVING {having_any}"
             ") GROUP BY kind, k)) WHERE rn <= {top_n:UInt32}"
         )
         bd_branches.append(("content_and_asn", content_asn_sql))
     elif need_content_sess:
+        cid_src = _bd_br_bl_src(("cid",), "cid != ''")
         content_body = (
             "SELECT 'content' AS kind, cid AS k, toUInt64(count()) AS session_count, "
             "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
             f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
             f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias}, "
             f"{null_f64} AS {mtp_alias} "
-            f"FROM (SELECT cid, sid_h, max({_cmcd_gated_col('bs_true_cnt')}) > 0 AS had_reb, "
-            f"sum({_cmcd_gated_col(br_sum_col, is_float=True)}) AS {br_sum_col}, "
-            f"sum({_cmcd_gated_col(br_cnt_col)}) AS {br_cnt_col}, "
-            f"sum({_cmcd_gated_col(bl_sum_col, is_float=True)}) AS {bl_sum_col}, "
-            f"sum({_cmcd_gated_col(bl_cnt_col)}) AS {bl_cnt_col} "
-            f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND cid != '' "
+            "FROM (SELECT cid, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
+            f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
+            f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
+            f"FROM ({cid_src}) "
             "GROUP BY cid, sid_h) GROUP BY cid ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
         )
         bd_branches.append(("top_content", content_body))
@@ -1511,17 +1785,40 @@ def try_cmcd_rollup_aggregates(
             f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
             f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias}, "
             f"{null_f64} AS {mtp_alias} "
-            f"FROM (SELECT asn, sid_h, max({_cmcd_gated_col('bs_true_cnt')}) > 0 AS had_reb, "
-            f"sum({_cmcd_gated_col(br_sum_col, is_float=True)}) AS {br_sum_col}, "
-            f"sum({_cmcd_gated_col(br_cnt_col)}) AS {br_cnt_col}, "
-            f"sum({_cmcd_gated_col(bl_sum_col, is_float=True)}) AS {bl_sum_col}, "
-            f"sum({_cmcd_gated_col(bl_cnt_col)}) AS {bl_cnt_col} "
-            f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND asn > 0 "
+            "FROM (SELECT asn, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
+            f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
+            f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
+            f"FROM ({_bd_br_bl_src(('asn',), 'asn > 0')}) "
             "GROUP BY asn, sid_h) GROUP BY asn ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
         )
         bd_branches.append(("rebuffer_by_asn", asn_body))
 
     if need_country_sess:
+        if use_edge_bd and raw_gap_sessions_sql_fn is not None:
+            int_country = (
+                f"SELECT country, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}, "
+                f"{_cmcd_gated_hist(mtp_col, alias='_mh')} "
+                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND country != ''"
+            )
+            edge_cols = ["sid", "country", "bs", "mtp", "mtp_slot", *(["ot"] if has_video_filter else [])]
+            edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
+            edge_country = (
+                f"SELECT country, {_blake2b_64_be_sql('sid')} AS sid_h, bs_true_cnt, _mh FROM ("
+                "SELECT country, sid, toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt, "
+                f"CAST(sumMapIf([mtp_slot], [sample_w], {edge_mtp_cond}), 'Map(UInt16, Float64)') AS _mh "
+                f"FROM ({edge_ev}) WHERE country != '' GROUP BY country, sid)"
+            )
+            country_inner = (
+                "SELECT country, sid_h, max(bs_true_cnt) > 0 AS had_reb, sumMap(_mh) AS _mh "
+                f"FROM ({int_country} UNION ALL {edge_country}) GROUP BY country, sid_h"
+            )
+        else:
+            country_inner = (
+                f"SELECT country, sid_h, max({_cmcd_gated_col('bs_true_cnt')}) > 0 AS had_reb, "
+                f"sumMap({_cmcd_gated_hist(mtp_col)}) AS _mh "
+                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND country != '' "
+                "GROUP BY country, sid_h"
+            )
         country_body = (
             "SELECT 'country' AS kind, country AS k, toUInt64(count()) AS session_count, "
             "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
@@ -1531,42 +1828,54 @@ def try_cmcd_rollup_aggregates(
             "FROM (SELECT country, sid_h, had_reb, "
             f"{_exact_hist_median_sql('_mh')} AS {mtp_alias}, "
             f"arraySum(mapValues(_mh)) AS {req_alias} "
-            f"FROM (SELECT country, sid_h, max({_cmcd_gated_col('bs_true_cnt')}) > 0 AS had_reb, "
-            f"sumMap({_cmcd_gated_hist(mtp_col)}) AS _mh "
-            f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND country != '' "
-            "GROUP BY country, sid_h)) "
+            f"FROM ({country_inner})) "
             "GROUP BY country ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
         )
         bd_branches.append(("rebuffer_by_country", country_body))
 
+    def _bd_sdim_src(dims: tuple[str, ...], where_cond: str) -> str:
+        dim_sql = ", ".join(dims)
+        int_sql = f"SELECT {dim_sql}, sid_h FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({where_cond})"
+        if not use_edge_bd or raw_gap_sessions_sql_fn is None:
+            return int_sql
+        edge_ev = raw_gap_sessions_sql_fn(edge_spans, ["sid", *dims])
+        edge_sql = (
+            f"SELECT {dim_sql}, {_blake2b_64_be_sql('sid')} AS sid_h "
+            f"FROM (SELECT {dim_sql}, sid FROM ({edge_ev}) WHERE ({where_cond}) GROUP BY {dim_sql}, sid)"
+        )
+        return f"{int_sql} UNION ALL {edge_sql}"
+
     if need_sf_sess and need_st_sess:
+        sf_st_src = _bd_sdim_src(("sf", "st"), "sf != '' OR st != ''")
         sf_st_body = (
             "SELECT multiIf(g_sf = 0, 'sf', 'st') AS kind, multiIf(g_sf = 0, sf, st) AS k, "
             "session_count, "
             f"{null_f64} AS rebuffer_rate, {null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, {null_f64} AS {mtp_alias} "
             "FROM ("
             "SELECT grouping(sf) AS g_sf, grouping(st) AS g_st, sf, st, toUInt64(uniqExact(sid_h)) AS session_count "
-            f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND (sf != '' OR st != '') "
+            f"FROM ({sf_st_src}) "
             "GROUP BY GROUPING SETS ((sf), (st)) "
             "HAVING (g_sf = 0 AND sf != '') OR (g_st = 0 AND st != ''))"
         )
         bd_branches.append(("session_dims", sf_st_body))
     elif need_sf_sess:
+        sf_src = _bd_sdim_src(("sf",), "sf != ''")
         bd_branches.append(
             (
                 "session_dims",
                 "SELECT 'sf' AS kind, sf AS k, toUInt64(uniqExact(sid_h)) AS session_count, "
                 f"{null_f64} AS rebuffer_rate, {null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, {null_f64} AS {mtp_alias} "
-                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND sf != '' GROUP BY sf",
+                f"FROM ({sf_src}) GROUP BY sf",
             )
         )
     elif need_st_sess:
+        st_src = _bd_sdim_src(("st",), "st != ''")
         bd_branches.append(
             (
                 "session_dims",
                 "SELECT 'st' AS kind, st AS k, toUInt64(uniqExact(sid_h)) AS session_count, "
                 f"{null_f64} AS rebuffer_rate, {null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, {null_f64} AS {mtp_alias} "
-                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND st != '' GROUP BY st",
+                f"FROM ({st_src}) GROUP BY st",
             )
         )
 
@@ -1655,7 +1964,7 @@ def try_cmcd_rollup_aggregates(
                 target_row[q_name] = q_row[q_name]
 
     if req_ts["sessions_ts"] and sessions_known:
-        if sess_gap_active:
+        if sess_gap_raw:
             if "sessions_ts" in raw_non_add:
                 result["sessions_ts"] = raw_non_add["sessions_ts"]
         else:
@@ -1739,7 +2048,7 @@ def try_cmcd_rollup_aggregates(
         )
 
     if sessions_known:
-        if sess_gap_active and want_duration_dist and "session_duration_dist" in raw_non_add:
+        if sess_gap_raw and want_duration_dist and "session_duration_dist" in raw_non_add:
             result["session_duration_dist"] = raw_non_add["session_duration_dist"]
         elif "session_duration_dist" in raw_results:
             result["session_duration_dist"] = raw_results["session_duration_dist"]
@@ -1748,7 +2057,7 @@ def try_cmcd_rollup_aggregates(
         return row.get(col) if has_video_filter else row.get(f"{col}_all")
 
     if req_content and has["cid"]:
-        if sess_gap_active and sessions_known:
+        if sess_gap_raw and sessions_known:
             if "top_content" in raw_non_add:
                 result["top_content"] = raw_non_add["top_content"]
         elif defer_top_content:
@@ -1770,7 +2079,7 @@ def try_cmcd_rollup_aggregates(
             ]
 
     if req_country and has_country and has_bs_effective and sessions_known:
-        if sess_gap_active:
+        if sess_gap_raw:
             if "rebuffer_by_country" in raw_non_add:
                 result["rebuffer_by_country"] = raw_non_add["rebuffer_by_country"]
         else:
@@ -1789,7 +2098,7 @@ def try_cmcd_rollup_aggregates(
             ]
 
     if req_asn and has_asn and has_bs_effective and sessions_known:
-        if sess_gap_active:
+        if sess_gap_raw:
             if "rebuffer_by_asn" in raw_non_add:
                 result["rebuffer_by_asn"] = raw_non_add["rebuffer_by_asn"]
         else:
@@ -1829,7 +2138,7 @@ def try_cmcd_rollup_aggregates(
         ]
 
     if req_sf and has["sf"] and sessions_known:
-        if sess_gap_active:
+        if sess_gap_raw:
             if "streaming_format_dist" in raw_non_add:
                 result["streaming_format_dist"] = raw_non_add["streaming_format_dist"]
         else:
@@ -1839,7 +2148,7 @@ def try_cmcd_rollup_aggregates(
             ]
 
     if req_ladder and has["br"]:
-        if sess_gap_active and sessions_known:
+        if sess_gap_raw and sessions_known:
             if "bitrate_ladder" in raw_non_add:
                 result["bitrate_ladder"] = raw_non_add["bitrate_ladder"]
         else:
@@ -1871,7 +2180,7 @@ def try_cmcd_rollup_aggregates(
             ]
 
     if req_st and has["st"]:
-        if sess_gap_active and sessions_known:
+        if sess_gap_raw and sessions_known:
             if "stream_type_dist" in raw_non_add:
                 result["stream_type_dist"] = raw_non_add["stream_type_dist"]
         else:
@@ -1892,7 +2201,7 @@ def try_cmcd_rollup_aggregates(
     if want_overview:
         br_s, br_c = ("br_sum_v", "br_cnt_v") if has_video_filter else ("br_sum_all", "br_cnt_all")
         bl_s, bl_c = ("bl_sum_v", "bl_cnt_v") if has_video_filter else ("bl_sum_all", "bl_cnt_all")
-        if sess_gap_active and sessions_known and "overview" in raw_non_add:
+        if sess_gap_raw and sessions_known and "overview" in raw_non_add:
             raw_ov = raw_non_add["overview"]
             result["overview"] = {
                 "active_sessions": raw_ov.get("active_sessions"),
@@ -1914,7 +2223,14 @@ def try_cmcd_rollup_aggregates(
             rebuffer_rate = (rebuffer_sessions * 100.0 / raw_sessions) if raw_sessions > 0 else None
             pos_cnt = int(sess_overall.get("pos_dur_cnt") or 0)
             avg_duration = (float(sess_overall.get("pos_dur_sum") or 0.0) / pos_cnt) if pos_cnt > 0 else None
-            if uncovered_has_events:
+            if stitch_overview_mtp:
+                med_mtp = _exact_hist_median_from_maps(
+                    (
+                        sum_overall.get("_ov_mtp_m"),
+                        (raw_results.get("_gap_summary_overall") or {}).get("_ov_mtp_m"),
+                    )
+                )
+            elif uncovered_has_events:
                 med_mtp = (raw_non_add.get("overview") or {}).get("median_throughput") if has["mtp"] else None
             elif req_ts["throughput_ts"] and has["mtp"]:
                 q_col = "_mtp_q" if has_video_filter else "_mtp_q_all"
@@ -1938,7 +2254,7 @@ def try_cmcd_rollup_aggregates(
                 ),
             }
 
-    if "rebuffer_by_asn" in result and not (sess_gap_active and sessions_known):
+    if "rebuffer_by_asn" in result and not (sess_gap_raw and sessions_known):
         trace.run(
             "asn_labels",
             lambda: enrich_asn_rows(
