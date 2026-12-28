@@ -1,10 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  ALIGN_MIN_WINDOW_HOURS,
-  alignCompletedHourWindow,
   analyticsFiltersToSql,
   filtersPayloadToPredicates,
-  isEmptyRollupAnswer,
   queryRange,
   readRequestParams,
   rangeServiceSql,
@@ -148,102 +145,5 @@ describe("Cloud query parameter helpers", () => {
       start: "2026-12-13T23:39:26.000Z",
       end: "2026-12-14T23:39:26.000Z",
     });
-  });
-
-  it("aligns >= 4h relative windows to completed UTC hours while preserving 1h and explicit custom windows", () => {
-    expect(ALIGN_MIN_WINDOW_HOURS).toBe(4);
-    expect(
-      alignCompletedHourWindow(
-        {
-          range_token: "6h",
-          anchor: "2026-12-28T13:03:00Z",
-          start_time: "2026-12-28T07:03:12.345Z",
-          end_time: "2026-12-28T13:03:12.345Z",
-        },
-        "2026-12-28T07:03:00Z",
-        "2026-12-28T13:03:00Z",
-      ),
-    ).toEqual({
-      start: "2026-12-28T07:00:00Z",
-      end: "2026-12-28T13:00:00Z",
-    });
-    expect(
-      alignCompletedHourWindow(
-        { range_token: "6h" },
-        "2026-12-28T07:03:00Z",
-        "2026-12-28T13:03:00Z",
-      ),
-    ).toEqual({
-      start: "2026-12-28T07:00:00Z",
-      end: "2026-12-28T13:00:00Z",
-    });
-    expect(
-      alignCompletedHourWindow(
-        { range_token: "24h", anchor: "2026-12-25T22:17:26Z" },
-        "2026-12-24T22:17:00Z",
-        "2026-12-25T22:17:00Z",
-      ),
-    ).toEqual({
-      start: "2026-12-24T22:00:00Z",
-      end: "2026-12-25T22:00:00Z",
-    });
-    expect(
-      alignCompletedHourWindow(
-        { range_token: "1h", anchor: "2026-12-28T13:03:00Z" },
-        "2026-12-28T12:03:00Z",
-        "2026-12-28T13:03:00Z",
-      ),
-    ).toBeNull();
-    expect(
-      alignCompletedHourWindow(
-        { range_token: "3h", anchor: "2026-12-28T13:03:00Z" },
-        "2026-12-28T10:03:00Z",
-        "2026-12-28T13:03:00Z",
-      ),
-    ).toBeNull();
-    expect(
-      alignCompletedHourWindow(
-        {
-          start_time: "2026-12-28T07:03:00Z",
-          end_time: "2026-12-28T13:03:00Z",
-        },
-        "2026-12-28T07:03:00Z",
-        "2026-12-28T13:03:00Z",
-      ),
-    ).toBeNull();
-    expect(
-      alignCompletedHourWindow(
-        {
-          range_token: "6h",
-          end_time: "2026-12-28T13:03:00Z",
-        },
-        "2026-12-28T07:03:00Z",
-        "2026-12-28T13:03:00Z",
-      ),
-    ).toBeNull();
-    expect(
-      alignCompletedHourWindow(
-        { range_token: "6h", anchor: "2026-12-28T13:00:00Z" },
-        "2026-12-28T07:00:00Z",
-        "2026-12-28T13:00:00Z",
-      ),
-    ).toBeNull();
-  });
-
-  it("detects empty rollup answers across route shapes without misclassifying non-empty or partial responses", () => {
-    expect(isEmptyRollupAnswer(null)).toBe(false);
-    expect(isEmptyRollupAnswer({ no_data: true })).toBe(true);
-    expect(isEmptyRollupAnswer({ overview: { total_requests: 0 } })).toBe(true);
-    expect(isEmptyRollupAnswer({ overview: { total_requests: 5 } })).toBe(false);
-    expect(isEmptyRollupAnswer({ summary: { total_requests: 0 } })).toBe(true);
-    expect(isEmptyRollupAnswer({ waterfall: { total_requests: 0 } })).toBe(true);
-    expect(isEmptyRollupAnswer({ health: { total_requests: 0 } })).toBe(true);
-    expect(isEmptyRollupAnswer({ quality: { total_requests: 0 } })).toBe(true);
-    expect(isEmptyRollupAnswer({ req_size_dist: { total_requests: 0 } })).toBe(true);
-    expect(isEmptyRollupAnswer({ ipv6_adoption: { total: 0 } })).toBe(true);
-    expect(isEmptyRollupAnswer({ summary: { has_data: false }, status_codes: { rows: [] } })).toBe(true);
-    expect(isEmptyRollupAnswer({ summary: { has_data: false }, status_codes: { rows: [{ status: 200, count: 4 }] } })).toBe(false);
-    expect(isEmptyRollupAnswer({ overview: { total_requests: 0 }, residual: { start_time: "x" } })).toBe(false);
-    expect(isEmptyRollupAnswer({ scatter: [] })).toBe(false);
   });
 });

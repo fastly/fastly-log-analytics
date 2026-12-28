@@ -1945,7 +1945,7 @@ describe("1h + 1h Insights over fresh Parquet residuals", () => {
   });
 });
 
-describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment", () => {
+describe("INSIGHTS_SUMMARY_SPEC column scoping and exact live window bounds", () => {
   it("projects only origin series and scopes expensive columns in INSIGHTS_SUMMARY_SPEC to their owning groups", () => {
     expect([...(INSIGHTS_SUMMARY_SPEC.fields?.get("series5") ?? [])]).toEqual(["origin"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("requests") ?? [])].sort()).toEqual(["crawler_ua", "dims", "ins_asn", "ins_ip", "ins_url", "series5", "shield_routes"]);
@@ -2067,41 +2067,11 @@ describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment",
     return { src, calls };
   };
 
-  it("aligns multi-hour (>=6h) windows to completed UTC hours even when clamp_end is mid-hour", async () => {
-    // 12 hours of 1-hour files ending at 2030-01-02T17:00:00Z; adapter passes mid-hour clamp_end (17:32:00Z).
-    const ALIGNED_END = Date.UTC(2030, 0, 2, 17, 0, 0);
-    const MID_HOUR_NOW = ALIGNED_END + 32 * 60_000;
-    const { src, calls } = makeHourlyFixture(ALIGNED_END);
-    vi.useFakeTimers({ toFake: ["Date"], now: MID_HOUR_NOW });
-    try {
-      const result = await insightsFromRollup(
-        withSettings({
-          ...body,
-          clamp_end: new Date(MID_HOUR_NOW).toISOString(),
-          window_size_hrs: 6,
-          baseline_hours: 6,
-          earliest_log_at: new Date(ALIGNED_END - 24 * HOUR).toISOString(),
-        }),
-        [],
-        src,
-        signal,
-      );
-      expect(result).not.toBeNull();
-      // Window end must be aligned to 17:00:00Z, NOT 17:32:00Z.
-      expect(result!.window_end).toBe(new Date(ALIGNED_END).toISOString());
-      expect(result!.window_start).toBe(new Date(ALIGNED_END - 6 * HOUR).toISOString());
-      expect(result!.window_total_requests).toBe(12);
-      expect(calls.json.some((u) => u.includes("17%3A32") || u.includes("17:32"))).toBe(false);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("aligns 4h windows to completed UTC hours when clamp_end is mid-hour", async () => {
-    const ALIGNED_END = Date.UTC(2030, 0, 2, 17, 0, 0);
-    const MID_HOUR_NOW = ALIGNED_END + 36 * 60_000;
-    const { src, calls } = makeHourlyFixture(ALIGNED_END, [
-      { key: "raw-open", fromMs: ALIGNED_END, toMs: MID_HOUR_NOW },
+  it.each([6, 4])("keeps exact mid-hour live bounds for %ih windows and includes the open hour", async (windowHours) => {
+    const HOUR_END = Date.UTC(2030, 0, 2, 17, 0, 0);
+    const MID_HOUR_NOW = HOUR_END + 36 * 60_000;
+    const { src, calls } = makeHourlyFixture(HOUR_END, [
+      { key: "raw-open", fromMs: HOUR_END, toMs: MID_HOUR_NOW },
     ]);
     vi.useFakeTimers({ toFake: ["Date"], now: MID_HOUR_NOW });
     try {
@@ -2109,19 +2079,19 @@ describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment",
         withSettings({
           ...body,
           clamp_end: new Date(MID_HOUR_NOW).toISOString(),
-          window_size_hrs: 4,
-          baseline_hours: 4,
-          earliest_log_at: new Date(ALIGNED_END - 24 * HOUR).toISOString(),
+          window_size_hrs: windowHours,
+          baseline_hours: windowHours,
+          earliest_log_at: new Date(HOUR_END - 24 * HOUR).toISOString(),
         }),
         [],
         src,
         signal,
       );
       expect(result).not.toBeNull();
-      expect(result!.window_end).toBe(new Date(ALIGNED_END).toISOString());
-      expect(result!.window_start).toBe(new Date(ALIGNED_END - 4 * HOUR).toISOString());
-      expect(calls.json.some((u) => u.includes("17%3A36") || u.includes("17:36"))).toBe(false);
-      expect(calls.files.some((k) => k.includes("raw-open"))).toBe(false);
+      expect(result!.window_end).toBe(new Date(MID_HOUR_NOW).toISOString());
+      expect(result!.window_start).toBe(new Date(MID_HOUR_NOW - windowHours * HOUR).toISOString());
+      expect(calls.json.some((u) => u.includes("17%3A36") || u.includes("17:36"))).toBe(true);
+      expect(calls.files.some((k) => k.includes("raw-open"))).toBe(true);
     } finally {
       vi.useRealTimers();
     }
@@ -2273,8 +2243,8 @@ describe("INSIGHTS_SUMMARY_SPEC column scoping and multi-hour window alignment",
       const fileCalls = calls.json.filter((u) => u.startsWith("/api/files"));
       expect(fileCalls).toHaveLength(1);
       const params = new URL(fileCalls[0], "http://localhost").searchParams;
-      expect(params.get("from")).toBe(new Date(ALIGNED_END - 12 * HOUR).toISOString());
-      expect(params.get("to")).toBe(new Date(ALIGNED_END).toISOString());
+      expect(params.get("from")).toBe(new Date(MID_HOUR_NOW - 12 * HOUR).toISOString());
+      expect(params.get("to")).toBe(new Date(MID_HOUR_NOW).toISOString());
     } finally {
       vi.useRealTimers();
     }
@@ -2625,65 +2595,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       [new Date(Date.UTC(2025, 0, 8, 0, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 8, 12, 0, 0)).toISOString()],
       [new Date(Date.UTC(2025, 0, 8, 12, 0, 0)).toISOString(), new Date(Date.UTC(2025, 0, 9, 0, 0, 0)).toISOString()],
     ]);
-  });
-
-  it("reuses prior aligned summaries when fallback shifts across a day_bundle boundary without re-listing the full window", async () => {
-    const ALIGNED_END = Date.UTC(2025, 0, 9, 0, 0, 0);
-    const MID_HOUR_END = Date.UTC(2025, 0, 9, 0, 30, 0);
-    const { src: baseSrc, summaryCalls } = makeMultiDayServer({
-      endMs: MID_HOUR_END,
-      rawTruncatedOverMs: 2 * HOUR,
-    });
-    // Force the aligned window [Jan 8 00:00Z, Jan 9 00:00Z) to return no requests so fallback runs.
-    const emptyAlignedSrc = {
-      ...baseSrc,
-      async fetchFile(key: string) {
-        if (key.includes("year=2025/month=01/day=08/")) {
-          const emptyBuf = parquetWriteBuffer({
-            kvMetadata: [{ key: "flp_summary", value: "3" }],
-            columnData: [
-              { name: "bundle", type: "STRING", data: ["dim_totals"] },
-              { name: "field", type: "STRING", data: ["proto"] },
-              { name: "value", type: "STRING", data: ["ins_source"] },
-              { name: "truncated", type: "BOOLEAN", data: [false] },
-            ],
-          });
-          return { bytes: emptyBuf, cached: false };
-        }
-        return baseSrc.fetchFile(key);
-      },
-    };
-    vi.useFakeTimers({ toFake: ["Date"], now: MID_HOUR_END });
-    try {
-      await insightsFromRollup(
-        withSettings({
-          ...body,
-          clamp_end: new Date(MID_HOUR_END).toISOString(),
-          window_size_hrs: 24,
-          baseline_hours: 168,
-          earliest_log_at: new Date(Date.UTC(2025, 0, 1, 0, 0, 0)).toISOString(),
-        }),
-        [],
-        emptyAlignedSrc,
-        signal,
-      );
-    } finally {
-      vi.useRealTimers();
-    }
-    // summaryCalls[0] is the aligned 8-day listing; subsequent fallback calls must only list
-    // the tail [Jan 9 00:00Z, Jan 9 00:30Z) and split slices of straddling day_bundles (<= 1 day each).
-    expect(summaryCalls.length).toBeGreaterThanOrEqual(4);
-    for (const url of summaryCalls.slice(1)) {
-      const p = new URL(url, "http://x").searchParams;
-      const spanMs = Date.parse(p.get("to")!) - Date.parse(p.get("from")!);
-      expect(spanMs).toBeLessThanOrEqual(DAY);
-    }
-    const hasTail = summaryCalls.slice(1).some((url) => {
-      const p = new URL(url, "http://x").searchParams;
-      return p.get("from") === new Date(ALIGNED_END).toISOString()
-        && p.get("to") === new Date(MID_HOUR_END).toISOString();
-    });
-    expect(hasTail).toBe(true);
   });
 
   it("fetches only active sub-day halves for rolling multi-day boundary day bundles", async () => {
@@ -3372,109 +3283,6 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     const params = new URL(summaryCalls[0], "http://x").searchParams;
     expect(params.get("from")).toBe(new Date(windowStartMs).toISOString());
     expect(params.get("to")).toBe(new Date(END).toISOString());
-  });
-
-  it("reuses aligned view=summary listing when completed-hour window is empty and falls back to open hour", async () => {
-    const ALIGNED_END = Date.UTC(2025, 0, 9, 7, 0, 0);
-    const MID_HOUR_END = ALIGNED_END + 30 * 60_000;
-    const baseStart = ALIGNED_END - 48 * HOUR;
-    const baseEnd = ALIGNED_END - 24 * HOUR;
-    const bufs: Record<string, ArrayBuffer> = {};
-    const hourBundles: { key: string; start: string; end: string; size: number; rows: number; kind: "hour"; sources: number }[] = [];
-    for (let h = baseStart; h < baseEnd; h += HOUR) {
-      const dt = new Date(h);
-      const y = dt.getUTCFullYear();
-      const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
-      const day = String(dt.getUTCDate()).padStart(2, "0");
-      const hh = String(dt.getUTCHours()).padStart(2, "0");
-      const key = `processed/summary_bundle/request/year=${y}/month=${m}/day=${day}/hour_bundle=${hh}-c4-n800-h0000000000000003.parquet`;
-      bufs[key] = sampleHourBuf;
-      hourBundles.push({
-        key,
-        start: new Date(h).toISOString(),
-        end: new Date(h + HOUR).toISOString(),
-        size: sampleHourBuf.byteLength,
-        rows: 800,
-        kind: "hour",
-        sources: 4,
-      });
-    }
-    const openKey = `processed/request/raw-${ALIGNED_END}.parquet`;
-    const openBuf = parquetWriteBuffer({
-      columnData: [
-        { name: "timestamp", type: "TIMESTAMP", data: [new Date(ALIGNED_END + 60_000), new Date(ALIGNED_END + 120_000)] },
-        { name: "status", type: "INT64", data: [BigInt(200), BigInt(200)] },
-        { name: "url", type: "STRING", data: ["/ok", "/ok"] },
-        { name: "ip", type: "STRING", data: ["1.1.1.1", "1.1.1.1"] },
-        { name: "req_header_bytes", type: "INT64", data: [BigInt(0), BigInt(0)] },
-        { name: "ttl", type: "INT64", data: [BigInt(0), BigInt(0)] },
-        { name: "hits", type: "INT64", data: [BigInt(0), BigInt(0)] },
-        { name: "age", type: "INT64", data: [BigInt(0), BigInt(0)] },
-        { name: "oretries", type: "INT64", data: [BigInt(0), BigInt(0)] },
-        { name: "oconnect_ms", type: "INT64", data: [BigInt(0), BigInt(0)] },
-        { name: "ottfb", type: "INT64", data: [BigInt(0), BigInt(0)] },
-        { name: "ploss", type: "DOUBLE", data: [0.0, 0.0] },
-        { name: "rtt_var", type: "INT64", data: [BigInt(0), BigInt(0)] },
-        { name: "retrans", type: "DOUBLE", data: [0.0, 0.0] },
-        { name: "transport", type: "STRING", data: ["tcp", "tcp"] },
-        { name: "cache", type: "STRING", data: ["MISS", "MISS"] },
-        { name: "p_type", type: "STRING", data: ["", ""] },
-        { name: "resp_header_content_encoding", type: "STRING", data: ["", ""] },
-      ],
-    });
-    bufs[openKey] = openBuf;
-    const rawFiles = [{
-      key: openKey,
-      start: new Date(ALIGNED_END).toISOString(),
-      end: new Date(MID_HOUR_END).toISOString(),
-      size: openBuf.byteLength,
-      rows: 2,
-    }];
-    const summaryCalls: string[] = [];
-    const src = {
-      cacheScope: `align-reuse-${Math.random().toString(36).slice(2)}`,
-      async fetchJson(url: string) {
-        const params = new URL(url, "http://x").searchParams;
-        const fromMs = Date.parse(params.get("from")!);
-        const toMs = Date.parse(params.get("to")!);
-        const isSummary = params.get("view") === "summary";
-        if (isSummary) summaryCalls.push(url);
-        const pool = isSummary ? hourBundles : rawFiles;
-        return {
-          files: pool.filter((f) => Date.parse(f.end) > fromMs && Date.parse(f.start) < toMs),
-          next_cursor: null,
-          complete: true,
-        };
-      },
-      async fetchFile(key: string) {
-        return { bytes: bufs[key], cached: false };
-      },
-    };
-    vi.useFakeTimers({ toFake: ["Date"], now: MID_HOUR_END });
-    try {
-      const result = await insightsFromRollup(
-        withSettings({
-          ...body,
-          clamp_end: new Date(MID_HOUR_END).toISOString(),
-          window_size_hrs: 24,
-          baseline_hours: 24,
-          earliest_log_at: new Date(Date.UTC(2025, 0, 7, 0, 0, 0)).toISOString(),
-        }),
-        [],
-        src,
-        signal,
-      );
-      expect(result).not.toBeNull();
-      expect(result!.window_end).toBe(new Date(MID_HOUR_END).toISOString());
-      expect(result!.window_total_requests).toBe(2);
-      // 1 aligned superset call (no straddling day_bundle) + 1 tail call for [07:00Z, 07:30Z).
-      expect(summaryCalls).toHaveLength(2);
-      const tailParams = new URL(summaryCalls[1], "http://x").searchParams;
-      expect(tailParams.get("from")).toBe(new Date(ALIGNED_END).toISOString());
-      expect(tailParams.get("to")).toBe(new Date(MID_HOUR_END).toISOString());
-    } finally {
-      vi.useRealTimers();
-    }
   });
 
   it("decodeRollup with INSIGHTS_SUMMARY_SPEC skips non-insights dims and all_fields", async () => {
@@ -6648,13 +6456,12 @@ describe("ddos_detection_events summary short-circuit and coverage preservation"
     await Promise.all(
       Array.from({ length: 5 }).map(() => insightsFromRollup(withSettings(req), [], src, signal))
     );
-    expect(fetchCount).toBe(2); // 1 for window, 1 for baseline
+    expect(fetchCount).toBe(1); // single coalesced superset fetch across all 5 callers
   });
 
-  it("reuses shared raw manifest listings across aligned fallback and repeat baseline lookups", async () => {
+  it("reuses shared raw manifest listings across exact live window and repeat baseline lookups", async () => {
     const DAY = 86_400_000;
     const MID_HOUR_END = Date.UTC(2025, 0, 9, 0, 30, 0);
-    const ALIGNED_END = Date.UTC(2025, 0, 9, 0, 0, 0);
     const rawIntervals: string[] = [];
     const src = {
       cacheScope: `raw-reuse-${Math.random().toString(36).slice(2)}`,
@@ -6676,30 +6483,18 @@ describe("ddos_detection_events summary short-circuit and coverage preservation"
       clamp_end: new Date(MID_HOUR_END).toISOString(),
       window_size_hrs: 24,
       baseline_hours: 24,
-      earliest_log_at: new Date(ALIGNED_END - 3 * DAY).toISOString(),
+      earliest_log_at: new Date(MID_HOUR_END - 3 * DAY).toISOString(),
     };
     vi.useFakeTimers({ toFake: ["Date"], now: MID_HOUR_END });
     try {
       await insightsFromRollup(withSettings(req), [], src, new AbortController().signal);
-      // Aligned fetched [Jan 7 00:00Z, Jan 9 00:00Z); fallback shifts by 30 min and must
-      // only fetch the uncovered [Jan 9 00:00Z, Jan 9 00:30Z) tail, never re-listing Jan 7-9.
       expect(rawIntervals).toEqual([
-        `${new Date(ALIGNED_END - 2 * DAY).toISOString()}|${new Date(ALIGNED_END).toISOString()}`,
-        `${new Date(ALIGNED_END).toISOString()}|${new Date(MID_HOUR_END).toISOString()}`,
+        `${new Date(MID_HOUR_END - 2 * DAY).toISOString()}|${new Date(MID_HOUR_END).toISOString()}`,
       ]);
 
-      // Repeat baseline lookup over an identical interval reuses the cached raw listing.
+      // Repeat lookup over an identical interval reuses the cached raw listing.
       const beforeRepeat = rawIntervals.length;
-      await insightsBaselineFromRollup(
-        {
-          clamp_end: new Date(MID_HOUR_END).toISOString(),
-          window_size_hrs: 0.5,
-          baseline_hours: 48,
-        },
-        [],
-        src,
-        new AbortController().signal,
-      );
+      await insightsFromRollup(withSettings(req), [], src, new AbortController().signal);
       expect(rawIntervals.length).toBe(beforeRepeat);
     } finally {
       vi.useRealTimers();

@@ -45,12 +45,7 @@ import { parseEpochMs } from "./engine-utils";
 import { isCatalogHeadBehindError } from "./manifest-error";
 import { maskIp } from "./pii-mask";
 import { isIpPiiColumn, isPiiSchemaColumn, isSessionPiiColumn } from "./query";
-import {
-  alignCompletedHourWindow,
-  filtersPayloadToPredicates,
-  queryOrHeaderServiceId,
-  resolveRangeTokenWindow,
-} from "./query-params";
+import { filtersPayloadToPredicates, queryOrHeaderServiceId } from "./query-params";
 import { cloudFileSource, type CloudBudgetError } from "./range-loader";
 import type { CloudQueryContext } from "./readiness";
 import { singleLowCardFilter } from "./rollup-sections";
@@ -410,8 +405,6 @@ export async function tryDashboardFilteredRollupFastPath(
   const body = await request.clone().json().catch(() => ({})) as {
     start_time?: string | number;
     end_time?: string | number;
-    range_token?: string | null;
-    anchor?: string | null;
     chart_metric?: string;
     metric?: string;
     chart_interval?: string;
@@ -454,15 +447,11 @@ export async function tryDashboardFilteredRollupFastPath(
   if (isChartOnly) {
     const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
     const now = Date.now();
-    const tokenWindow = resolveRangeTokenWindow(body.range_token, body.anchor);
-    const unalignedStart = tokenWindow?.start ?? String(body.start_time ?? new Date(now - 86_400_000).toISOString());
-    const unalignedEnd = tokenWindow?.end ?? String(body.end_time ?? new Date(now).toISOString());
-    const aligned = alignCompletedHourWindow(body as Record<string, unknown>, unalignedStart, unalignedEnd);
-    const fromMs = parseEpochMs(aligned?.start ?? unalignedStart) ?? now - 86_400_000;
-    const toMs = parseEpochMs(aligned?.end ?? unalignedEnd) ?? now;
+    const fromMs = parseEpochMs(body.start_time) ?? now - 86_400_000;
+    const toMs = parseEpochMs(body.end_time) ?? now;
     const interval = toBucketInterval(chartInterval, fromMs, toMs);
     if (interval !== "1s") {
-      const filter = singleLowCardFilter(body.filters, body.custom_filters, { start_time: fromMs, end_time: toMs });
+      const filter = singleLowCardFilter(body.filters, body.custom_filters, body);
       if (filter && Number.isFinite(fromMs) && Number.isFinite(toMs) && fromMs < toMs) {
         const bucketMs = { "1m": 60_000, "5m": 300_000, "1h": 3_600_000, "1d": 86_400_000 }[interval];
         const serviceId =
@@ -568,8 +557,6 @@ export async function dispatchDashboardRequest(
     const body = (await request.clone().json().catch(() => ({}))) as {
       start_time?: string;
       end_time?: string;
-      range_token?: string | null;
-      anchor?: string | null;
       interval?: string;
       metric?: string;
       chart_interval?: string;
@@ -583,12 +570,8 @@ export async function dispatchDashboardRequest(
     };
     deps.assertAdapterEpoch(request, entryMetaEpoch);
     const now = Date.now();
-    const tokenWindow = resolveRangeTokenWindow(body.range_token, body.anchor);
-    const unalignedStart = tokenWindow?.start ?? (body.start_time || new Date(now - 86_400_000).toISOString());
-    const unalignedEnd = tokenWindow?.end ?? (body.end_time || new Date(now).toISOString());
-    const aligned = alignCompletedHourWindow(body as Record<string, unknown>, unalignedStart, unalignedEnd);
-    let fromMs = Date.parse(aligned?.start ?? unalignedStart);
-    let toMs = Date.parse(aligned?.end ?? unalignedEnd);
+    const fromMs = body.start_time ? Date.parse(body.start_time) : now - 86_400_000;
+    const toMs = body.end_time ? Date.parse(body.end_time) : now;
     const interval = toBucketInterval(body.chart_interval ?? body.interval, fromMs, toMs);
     const metric = body.chart_metric ?? body.metric ?? "requests";
     if (!ROLLUP_CHART_METRICS.has(metric) && !RAW_CHART_METRICS.has(metric)) {
@@ -660,7 +643,7 @@ export async function dispatchDashboardRequest(
 
     const bundleServiceId =
       queryOrHeaderServiceId(request, searchParams) ?? undefined;
-    let finishBundleBots = panels.bots
+    const finishBundleBots = panels.bots
       ? deps.securityNgwafBotsDecorator(
           new Date(fromMs).toISOString(),
           new Date(toMs).toISOString(),
@@ -670,7 +653,7 @@ export async function dispatchDashboardRequest(
 
     deps.assertAdapterEpoch(request, entryMetaEpoch);
     const asnNamesReady = requestedFields.has("asn") || requestedFields.has("client_asn") ? loadAsnNames() : null;
-    let result = await runInWorker(
+    const result = await runInWorker(
       {
         from: new Date(fromMs).toISOString(),
         to: new Date(toMs).toISOString(),
@@ -683,30 +666,6 @@ export async function dispatchDashboardRequest(
       request.signal,
     );
     deps.assertAdapterEpoch(request, entryMetaEpoch);
-    if (aligned && result.totalRequests === 0) {
-      fromMs = Date.parse(unalignedStart);
-      toMs = Date.parse(unalignedEnd);
-      finishBundleBots = panels.bots
-        ? deps.securityNgwafBotsDecorator(
-            new Date(fromMs).toISOString(),
-            new Date(toMs).toISOString(),
-            { ...(bundleServiceId ? { service_id: bundleServiceId } : {}), sections: ["top_bots"] },
-          )
-        : null;
-      result = await runInWorker(
-        {
-          from: new Date(fromMs).toISOString(),
-          to: new Date(toMs).toISOString(),
-          serviceId: bundleServiceId,
-          filters,
-          builtinFields,
-          customFields,
-          filterFields,
-        },
-        request.signal,
-      );
-      deps.assertAdapterEpoch(request, entryMetaEpoch);
-    }
 
     const totalReqs = result.totalRequests;
     let totalBytes = 0;

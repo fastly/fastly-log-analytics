@@ -139,13 +139,10 @@ import { cloudLogAccounting, cloudQuarantine } from "./admin-reads";
 import { cloudAdminWire, resetCronWireCache } from "./admin-wire";
 import { beginCloudLoading, type LoadingStage } from "./loading-progress";
 import {
-  alignCompletedHourWindow,
   bodyOrHeaderServiceId,
   bodyQueryOrHeaderServiceId,
   FIXED_RANGE_TOKEN_MS,
   filtersPayloadToPredicates,
-  isEmptyRollupAnswer,
-  isEmptyRollupManifest,
   queryOrHeaderServiceId,
   queryRange,
   readRequestParams,
@@ -1273,16 +1270,9 @@ async function cloudSectionRollup(
   const truthyFlag = (v: unknown) => v === "1" || v === "true" || v === true || v === 1;
   const deferResources = path === "/api/rum/analytics" && truthyFlag(params.defer_resources);
   const resourcesOnly = path === "/api/rum/analytics" && truthyFlag(params.resources_only);
-  const canAlignHours =
-    path !== "/api/rum/analytics" && path !== "/api/cmcd/aggregates";
   const tokenWindow = resolveRangeTokenWindow(params.range_token, params.anchor);
-  const alignedTokenWindow =
-    canAlignHours && tokenWindow
-      ? alignCompletedHourWindow(params, tokenWindow.start, tokenWindow.end)
-      : null;
-  const eligibilityWindow = alignedTokenWindow ?? tokenWindow;
-  const eligibilityParams = eligibilityWindow
-    ? { ...params, start_time: eligibilityWindow.start, end_time: eligibilityWindow.end }
+  const eligibilityParams = tokenWindow
+    ? { ...params, start_time: tokenWindow.start, end_time: tokenWindow.end }
     : params;
   if (!resourcesOnly && !route.eligible(path, eligibilityParams)) return null;
   if (!resourcesOnly) prewarmRollupWorker();
@@ -1294,21 +1284,15 @@ async function cloudSectionRollup(
     end = (await response.json() as { latest_log_at?: string | null }).latest_log_at ?? new Date().toISOString();
     assertAdapterEpoch(request, entryMetaEpoch);
   }
-  const { start: unalignedStart } = tokenWindow ?? queryRange({ ...params, end }, 24);
-  const unalignedEnd = end;
-  const aligned =
-    alignedTokenWindow ??
-    (canAlignHours ? alignCompletedHourWindow(params, unalignedStart, unalignedEnd) : null);
-  const start = aligned?.start ?? unalignedStart;
-  const effectiveEnd = aligned?.end ?? unalignedEnd;
+  const { start } = tokenWindow ?? queryRange({ ...params, end }, 24);
   const serviceId = pathServiceId ?? bodyOrHeaderServiceId(request, params, decodeUriStrict);
   const serviceFlags = route.loadsServiceFlags
     ? await loadServiceRollupFlags(serviceId, request.signal)
     : {};
   assertAdapterEpoch(request, entryMetaEpoch);
-  let finish = route.decorate?.(
+  const finish = route.decorate?.(
     start,
-    effectiveEnd,
+    end,
     { ...params, ...serviceId ? { service_id: serviceId } : {} },
     request.signal,
   );
@@ -1319,7 +1303,7 @@ async function cloudSectionRollup(
     const ensureRumRawManifest = async (): Promise<Manifest | undefined> => {
       if (rawManifest) return rawManifest;
       const startMs = Date.parse(start);
-      const endMs = Date.parse(effectiveEnd);
+      const endMs = Date.parse(end);
       if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
         return undefined;
       }
@@ -1345,34 +1329,10 @@ async function cloudSectionRollup(
               (file.rows === undefined || file.rows > 0),
           )
         : true;
-    const runWindowAnswer = async (
-      winStart: string,
-      winEnd: string,
-      prefetched: PrefetchedRollupManifest | undefined,
-    ) => {
-      const baseRollupParams: Record<string, unknown> = {
-        ...params,
-        start_time: winStart,
-        end_time: winEnd,
-        ...serviceId ? { service_id: serviceId } : {},
-        ...(serviceFlags.active_log_field_ids ? { active_log_field_ids: serviceFlags.active_log_field_ids } : {}),
-        ...(typeof serviceFlags.edge_only === "boolean" ? { edge_only: serviceFlags.edge_only } : {}),
-      };
-      const rollupParams = route.enrichRollupParams
-        ? route.enrichRollupParams(baseRollupParams, serviceFlags)
-        : baseRollupParams;
-      return rollupAnswer(
-        path,
-        rollupParams,
-        serviceId,
-        request.signal,
-        rawManifest ? { rawManifest } : prefetched ? { rollupManifest: prefetched } : undefined,
-      );
-    };
     if (path === "/api/rum/analytics") {
       await ensureRumRawManifest();
     } else if (path !== "/api/rum/analytics" && route.prefetchRollupManifest !== false) {
-      rollupManifest = await prefetchRollupManifest(serviceId, start, effectiveEnd, request, entryMetaEpoch, {
+      rollupManifest = await prefetchRollupManifest(serviceId, start, end, request, entryMetaEpoch, {
         summaryFirst: route.prefetchSummaryFirst,
       });
     }
@@ -1383,7 +1343,7 @@ async function cloudSectionRollup(
       try {
         const timings = await enrichRumRollupResourceTimings(
           start,
-          effectiveEnd,
+          end,
           params,
           serviceId,
           request.signal,
@@ -1416,36 +1376,25 @@ async function cloudSectionRollup(
         throw enrichError;
       }
     }
-    let answer: unknown;
-    let fallbackToUnaligned = false;
-    if (aligned && isEmptyRollupManifest(rollupManifest)) {
-      fallbackToUnaligned = true;
-    } else {
-      answer = await runWindowAnswer(start, effectiveEnd, rollupManifest);
-      assertAdapterEpoch(request, entryMetaEpoch);
-      if (aligned && answer !== null && isEmptyRollupAnswer(answer)) {
-        fallbackToUnaligned = true;
-      }
-    }
-    if (fallbackToUnaligned) {
-      if (!route.eligible(path, { ...params, start_time: unalignedStart, end_time: unalignedEnd })) {
-        return null;
-      }
-      rollupManifest =
-        path !== "/api/rum/analytics" && route.prefetchRollupManifest !== false
-          ? await prefetchRollupManifest(serviceId, unalignedStart, unalignedEnd, request, entryMetaEpoch, {
-              summaryFirst: route.prefetchSummaryFirst,
-            })
-          : undefined;
-      finish = route.decorate?.(
-        unalignedStart,
-        unalignedEnd,
-        { ...params, ...serviceId ? { service_id: serviceId } : {} },
-        request.signal,
-      );
-      answer = await runWindowAnswer(unalignedStart, unalignedEnd, rollupManifest);
-      assertAdapterEpoch(request, entryMetaEpoch);
-    }
+    const baseRollupParams: Record<string, unknown> = {
+      ...params,
+      start_time: start,
+      end_time: end,
+      ...serviceId ? { service_id: serviceId } : {},
+      ...(serviceFlags.active_log_field_ids ? { active_log_field_ids: serviceFlags.active_log_field_ids } : {}),
+      ...(typeof serviceFlags.edge_only === "boolean" ? { edge_only: serviceFlags.edge_only } : {}),
+    };
+    const rollupParams = route.enrichRollupParams
+      ? route.enrichRollupParams(baseRollupParams, serviceFlags)
+      : baseRollupParams;
+    const answer = await rollupAnswer(
+      path,
+      rollupParams,
+      serviceId,
+      request.signal,
+      rawManifest ? { rawManifest } : rollupManifest ? { rollupManifest } : undefined,
+    );
+    assertAdapterEpoch(request, entryMetaEpoch);
     if (!answer) return null;
     let enriched = answer;
     if (
@@ -1458,7 +1407,7 @@ async function cloudSectionRollup(
       if (manifestHasVitalsFiles(manifestForResources)) {
         const timings = await enrichRumRollupResourceTimings(
           start,
-          effectiveEnd,
+          end,
           params,
           serviceId,
           request.signal,

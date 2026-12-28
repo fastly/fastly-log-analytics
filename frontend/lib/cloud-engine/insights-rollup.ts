@@ -1922,7 +1922,6 @@ const ROLLUP_INSIGHT_COLUMNS = new Set([
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
-const ALIGN_MIN_WINDOW_HOURS = 4;
 const UNCOVERED_COALESCE_MAX_SPAN_MS = DAY_MS;
 const UNCOVERED_COALESCE_MAX_GAP_MS = 12 * HOUR_MS;
 const UNCOVERED_COALESCE_MAX_ADJACENT_GAP_MS = 2 * HOUR_MS;
@@ -2011,11 +2010,9 @@ export async function insightsFromRollup(
     fromStart: number,
     fromWindow: number,
     toEnd: number,
-    priorSummaries?: { endMs: number; files: ManifestFile[] },
   ): Promise<{
     wRes: RollupResult | null;
     bRes: RollupResult | null;
-    summaries: ManifestFile[] | null;
   }> => {
     const effectiveFromStart = Number.isFinite(earliestHourMs)
       ? Math.max(fromStart, earliestHourMs)
@@ -2062,7 +2059,6 @@ export async function insightsFromRollup(
       boundaries: readonly number[],
       activeFromMs: number,
       activeToMs: number,
-      extraRange?: [string, string],
       alreadyFetchedRange?: [string, string],
     ): Promise<ManifestFile[] | null> => {
       const straddlers = new Map<string, { file: ManifestFile; splitPoints: number[] }>();
@@ -2074,9 +2070,6 @@ export async function insightsFromRollup(
         else straddlers.set(straddler.key, { file: straddler, splitPoints: [boundaryMs] });
       }
       const fetches: Promise<Manifest>[] = [];
-      if (extraRange) {
-        fetches.push(fetchManifest(source.fetchJson, extraRange[0], extraRange[1], signal, undefined, "summary"));
-      }
       for (const { file, splitPoints } of straddlers.values()) {
         for (const [sliceFrom, sliceTo] of splitDayBundleRanges(
           Date.parse(file.start),
@@ -2108,32 +2101,12 @@ export async function insightsFromRollup(
     let windowSummaries: ManifestFile[];
     let baselineSummaries: ManifestFile[];
     try {
-      if (priorSummaries && priorSummaries.endMs < toEnd) {
-        const boundaries = effectiveFromStart >= fromWindow
-          ? [fromWindow]
-          : [fromWindow, effectiveFromStart];
-        const [reused] = await Promise.all([
-          replaceStraddlingDays(
-            priorSummaries.files,
-            boundaries,
-            Math.min(effectiveFromStart, fromWindow),
-            toEnd,
-            [isoFloor(priorSummaries.endMs), isoCeil(toEnd)],
-          ),
-          loadAsnNames(),
-        ]);
-        if (!reused) return { wRes: null, bRes: null, summaries: null };
-        allSummaries = reused;
-        windowSummaries = filesOverlapping(allSummaries, fromWindow, toEnd);
-        baselineSummaries = effectiveFromStart >= fromWindow
-          ? []
-          : filesOverlapping(allSummaries, effectiveFromStart, fromWindow);
-      } else if (effectiveFromStart >= fromWindow) {
+      if (effectiveFromStart >= fromWindow) {
         const [wSum] = await Promise.all([
           fetchManifest(source.fetchJson, isoFloor(fromWindow), isoCeil(toEnd), signal, undefined, "summary"),
           loadAsnNames(),
         ]);
-        if (!wSum.complete) return { wRes: null, bRes: null, summaries: null };
+        if (!wSum.complete) return { wRes: null, bRes: null };
         allSummaries = wSum.files;
         windowSummaries = wSum.files;
         baselineSummaries = [];
@@ -2144,22 +2117,21 @@ export async function insightsFromRollup(
           fetchManifest(source.fetchJson, supersetFrom, supersetTo, signal, undefined, "summary"),
           loadAsnNames(),
         ]);
-        if (!supersetSummaries.complete) return { wRes: null, bRes: null, summaries: null };
+        if (!supersetSummaries.complete) return { wRes: null, bRes: null };
         const resolved = await replaceStraddlingDays(
           supersetSummaries.files,
           [fromWindow, effectiveFromStart, toEnd],
           effectiveFromStart,
           toEnd,
-          undefined,
           [supersetFrom, supersetTo],
         );
-        if (!resolved) return { wRes: null, bRes: null, summaries: null };
+        if (!resolved) return { wRes: null, bRes: null };
         allSummaries = resolved;
         windowSummaries = filesOverlapping(allSummaries, fromWindow, toEnd);
         baselineSummaries = filesOverlapping(allSummaries, effectiveFromStart, fromWindow);
       }
     } catch (error) {
-      if (error instanceof IncompleteManifestError) return { wRes: null, bRes: null, summaries: null };
+      if (error instanceof IncompleteManifestError) return { wRes: null, bRes: null };
       throw error;
     }
 
@@ -2203,7 +2175,7 @@ export async function insightsFromRollup(
         signal,
         bundleIntervals([...bCoverage.bundles, ...wCoverage.bundles]),
       );
-      if (!fetchedRaw) return { wRes: null, bRes: null, summaries: allSummaries };
+      if (!fetchedRaw) return { wRes: null, bRes: null };
       for (const f of fetchedRaw) rawListing.files.set(f.key, f);
       rawListing.fetchedIntervals = mergeTimeIntervals([...rawListing.fetchedIntervals, ...missingUncovered]);
     }
@@ -2324,38 +2296,10 @@ export async function insightsFromRollup(
     if (!emptyBaseline) {
       setCachedBaselineRollup(bInMemKey, computedBaseline, usedBaselineRevision);
     }
-    return { wRes, bRes: computedBaseline, summaries: allSummaries };
+    return { wRes, bRes: computedBaseline };
   };
 
-  const alignedEnd = Math.floor(end / HOUR_MS) * HOUR_MS;
-  const canAlignToCompletedHour =
-    windowHours >= ALIGN_MIN_WINDOW_HOURS
-    && !body.end_time
-    && end !== alignedEnd
-    && (!Number.isFinite(earliestLogMs) || earliestLogMs <= alignedEnd - HOUR_MS);
-
-  let effectiveEnd = end;
-  let windowResult: RollupResult | null = null;
-  let baselineResult: RollupResult | null = null;
-  let alignedSummaries: { endMs: number; files: ManifestFile[] } | undefined;
-  if (canAlignToCompletedHour) {
-    const alignedWindowStart = alignedEnd - windowHours * HOUR_MS;
-    const alignedStart = alignedWindowStart - baselineHours * HOUR_MS;
-    const aligned = await fetchPair(alignedStart, alignedWindowStart, alignedEnd);
-    if (aligned.wRes && aligned.bRes && sumTotalRequests(aligned.wRes.rollup) > 0) {
-      windowResult = aligned.wRes;
-      baselineResult = aligned.bRes;
-      effectiveEnd = alignedEnd;
-    } else if (aligned.summaries) {
-      alignedSummaries = { endMs: alignedEnd, files: aligned.summaries };
-    }
-  }
-  if (!windowResult || !baselineResult) {
-    const fallback = await fetchPair(start, windowStart, end, alignedSummaries);
-    windowResult = fallback.wRes;
-    baselineResult = fallback.bRes;
-    effectiveEnd = end;
-  }
+  const { wRes: windowResult, bRes: baselineResult } = await fetchPair(start, windowStart, end);
   if (!windowResult || !baselineResult) return null;
 
   const wRollup = windowResult.rollup;
@@ -3137,11 +3081,9 @@ export async function insightsFromRollup(
   const effectiveFirstMs = baselineRequests > 0 && Number.isFinite(earliestLogMs)
     ? Math.min(baselineResult.dataFromMs, earliestLogMs)
     : baselineRequests > 0 ? baselineResult.dataFromMs : null;
-  const effectiveWindowStart = effectiveEnd - windowHours * HOUR_MS;
-  const historyHours = effectiveFirstMs == null ? 0 : Math.max(0, (effectiveWindowStart - effectiveFirstMs) / HOUR_MS);
-  const effectiveBody = effectiveEnd === end ? body : { ...body, clamp_end: new Date(effectiveEnd).toISOString() };
-  const envelope = await handleInsights(effectiveBody, {
-    now: new Date(effectiveEnd),
+  const historyHours = effectiveFirstMs == null ? 0 : Math.max(0, (windowStart - effectiveFirstMs) / HOUR_MS);
+  const envelope = await handleInsights(body, {
+    now: new Date(end),
     maskIps: Boolean(body.mask_ips),
     edgeOnly,
     availableColumns,
