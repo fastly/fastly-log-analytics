@@ -19,6 +19,7 @@ import {
   fetchSummaryFirstManifest,
   mergeRollups,
   planRollup,
+  planRollupParts,
   queryRollup,
   rebucketSeries,
   rollupGroup,
@@ -3002,5 +3003,89 @@ describe("summary-first manifest prefetch, residual budget unification, and raw 
     expect(external).toBeNull();
     expect(extRejected).toEqual([h0.key]);
     expect(extUrls).toEqual([]);
+  });
+
+  it("reverts high-fanout window summaries (>10 per compact) back to the raw compact in planRollupParts", () => {
+    const baseSec = Math.floor(T0 / 1000);
+    const rawDir = "processed/request/year=2026/month=12/day=20/hour=00/";
+    const sumDir = "processed/summary/request/year=2026/month=12/day=20/hour=00/";
+    const makeFanout = (count: number) => {
+      const names = Array.from({ length: count }, (_, i) =>
+        `${baseSec + i * 60}-${baseSec + (i + 1) * 60}-w${i}-n1`,
+      );
+      const tags = names
+        .map((n) => fnv1a32(`window=${n}.parquet`))
+        .sort((a, b) => a - b)
+        .map((t) => t.toString(16).padStart(8, "0"))
+        .join("");
+      const compact: ManifestFile = {
+        key: `${rawDir}compact=${baseSec}-${baseSec + count * 60}-c${count}-n${count}-${tags}.parquet`,
+        start: new Date(baseSec * 1000).toISOString(),
+        end: new Date((baseSec + count * 60) * 1000).toISOString(),
+        rows: count,
+        size: 1024,
+        sources: count,
+      };
+      const summaries: ManifestFile[] = names.map((n, i) => ({
+        key: `${sumDir}summary=${n}.parquet`,
+        start: new Date((baseSec + i * 60) * 1000).toISOString(),
+        end: new Date((baseSec + (i + 1) * 60) * 1000).toISOString(),
+        rows: 1,
+        size: 1024,
+        kind: "window",
+      }));
+      return { compact, summaries };
+    };
+
+    const ten = makeFanout(10);
+    const kept = planRollupParts([ten.compact], ten.summaries, T0, T0 + HOUR, { capWindowFanout: true });
+    expect(kept.raw).toEqual([]);
+    expect(kept.summaries).toHaveLength(10);
+
+    const eleven = makeFanout(11);
+    const reverted = planRollupParts([eleven.compact], eleven.summaries, T0, T0 + HOUR, { capWindowFanout: true });
+    expect(reverted.summaries).toEqual([]);
+    expect(reverted.raw.map((f) => f.key)).toEqual([eleven.compact.key]);
+
+    const uncapped = planRollupParts([eleven.compact], eleven.summaries, T0, T0 + HOUR);
+    expect(uncapped.raw).toEqual([]);
+    expect(uncapped.summaries).toHaveLength(11);
+
+    const residualPlan = planRollup([eleven.compact], eleven.summaries, T0, T0 + HOUR, {
+      residualBytes: DEFAULT_RESIDUAL_MAX_BYTES,
+    });
+    expect(residualPlan?.files).toEqual([]);
+    expect(residualPlan?.residual?.map((f) => f.key)).toEqual([eleven.compact.key]);
+  });
+
+  it("refuses summary-first residual fallback past DEFAULT_RESIDUAL_MAX_BYTES", async () => {
+    const h0 = HOURS[0];
+    const oversizedRaw: ManifestFile[] = RAW.filter((file) => at(file) >= T0 + HOUR).map((file, i) => ({
+      ...file,
+      size: i === 0 ? DEFAULT_RESIDUAL_MAX_BYTES + 1024 : 1024,
+    }));
+    const fetchFile = vi.fn(async (key: string) => ({ bytes: BUFFERS[key], cached: false }));
+    clearRollupQueryCache();
+    const res = await queryRollup(
+      {
+        cacheScope: "sf-oversized-residual-capped",
+        fetchJson: async () => {
+          throw new Error("should not call fetchJson");
+        },
+        fetchFile,
+      },
+      {
+        fromMs: T0,
+        toMs: T0 + 2 * HOUR,
+        residual: INSIGHTS_RESIDUAL,
+        manifest: {
+          raw: { files: oversizedRaw, complete: true },
+          summaries: { files: [h0], complete: true },
+          summaryFirst: true,
+        },
+      },
+    );
+    expect(res).toBeNull();
+    expect(fetchFile).not.toHaveBeenCalled();
   });
 });

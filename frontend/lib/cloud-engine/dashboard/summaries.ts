@@ -982,6 +982,49 @@ export function planCompactsFromWindows(
 const MAX_WINDOWS_PER_FILTERED_COMPACT = 10;
 
 /**
+ * Reverts `planCompactsFromWindows` groups that fan out past 10 loose window
+ * summaries per covered compact so readers fetch the compact instead of dozens
+ * of small summaries.
+ */
+export function capCompactWindowFanout(
+  coarse: { summaries: readonly SummaryUse[]; raw: readonly ManifestFile[] },
+  compacted: SummaryPlan,
+): { summaries: SummaryUse[]; raw: ManifestFile[] } {
+  const keptCompactGroups: SummaryUse[][] = [];
+  const revertedRawKeys = new Set<string>();
+  for (const group of groupByCovers(compacted.summaries)) {
+    const unbundledCount = group.filter((u) => u.file.key.includes("/summary=")).length;
+    if (unbundledCount > Math.max(1, group[0].covers.length) * MAX_WINDOWS_PER_FILTERED_COMPACT) {
+      for (const use of group) {
+        for (const rawFile of use.covers) revertedRawKeys.add(rawFile.key);
+      }
+      continue;
+    }
+    keptCompactGroups.push(group);
+  }
+  const keptSummaries = keptCompactGroups.flat();
+  let raw = compacted.raw;
+  if (revertedRawKeys.size > 0) {
+    const activeCoveredKeys = new Set<string>([
+      ...coarse.summaries.flatMap((use) => use.covers.map((f) => f.key)),
+      ...keptSummaries.flatMap((use) => use.covers.map((f) => f.key)),
+    ]);
+    const keptRawKeys = new Set(compacted.raw.map((file) => file.key));
+    const seen = new Set<string>();
+    raw = coarse.raw.filter((file) => {
+      if (seen.has(file.key)) return false;
+      const keep =
+        keptRawKeys.has(file.key) ||
+        (revertedRawKeys.has(file.key) && !activeCoveredKeys.has(file.key));
+      if (!keep) return false;
+      seen.add(file.key);
+      return true;
+    });
+  }
+  return { summaries: keptSummaries, raw };
+}
+
+/**
  * Plans like `planRollup`: coarsest summaries first, then an open hour's compacts from the
  * window summaries (or open bundle) holding their rows. Uses answering the same raw files are
  * grouped, since only all of a group or none of it answers them.
@@ -1000,42 +1043,13 @@ export function planFilteredSummaries(
     fromMs,
     toMs,
   );
-  const keptCompactGroups: SummaryUse[][] = [];
-  const revertedRawKeys = new Set<string>();
-  for (const group of groupByCovers(compacted.summaries)) {
-    const unbundledCount = group.filter((u) => u.file.key.includes("/summary=")).length;
-    if (unbundledCount > Math.max(1, group[0].covers.length) * MAX_WINDOWS_PER_FILTERED_COMPACT) {
-      for (const use of group) {
-        for (const rawFile of use.covers) revertedRawKeys.add(rawFile.key);
-      }
-      continue;
-    }
-    keptCompactGroups.push(group);
-  }
-  let raw = compacted.raw;
-  if (revertedRawKeys.size > 0) {
-    const activeCoveredKeys = new Set<string>([
-      ...coarse.summaries.flatMap((use) => use.covers.map((f) => f.key)),
-      ...keptCompactGroups.flat().flatMap((use) => use.covers.map((f) => f.key)),
-    ]);
-    const keptRawKeys = new Set(compacted.raw.map((file) => file.key));
-    const seen = new Set<string>();
-    raw = coarse.raw.filter((file) => {
-      if (seen.has(file.key)) return false;
-      const keep =
-        keptRawKeys.has(file.key) ||
-        (revertedRawKeys.has(file.key) && !activeCoveredKeys.has(file.key));
-      if (!keep) return false;
-      seen.add(file.key);
-      return true;
-    });
-  }
+  const capped = capCompactWindowFanout(coarse, compacted);
   return {
     groups: [
       ...coarse.summaries.map((use) => [use]),
-      ...keptCompactGroups,
+      ...groupByCovers(capped.summaries),
     ],
-    raw,
+    raw: capped.raw,
   };
 }
 

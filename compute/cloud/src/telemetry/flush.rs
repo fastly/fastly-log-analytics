@@ -1487,10 +1487,12 @@ fn collect(
             };
             let auth_prefetched =
                 matches!(&source, SourceId::Auth(key) if prefetched_auth.contains_key(key));
+            let post_collect_cache_ops = 2 + deletes as u32 + u32::from(has_svc);
             let fits = match &source {
                 SourceId::Bucket(_) => {
                     in_kept
-                        || (cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE
+                        || (cache_ops_remaining(runtime)
+                            > FLUSH_CACHE_RESERVE + post_collect_cache_ops
                             && unkept_lookups < COLLECT_DUE_OPS)
                 }
                 // The read and the key's later delete; a new group is checked once read.
@@ -1503,9 +1505,13 @@ fn collect(
                     } else {
                         MAX_OUTBOX_BATCH
                     };
-                    let cache_ok = deletes < MAX_OUTBOX_BATCH
-                        || cache_ops_remaining(runtime)
-                            >= FLUSH_CACHE_RESERVE + 2 * (deletes as u32 + 1);
+                    // Keep `cache_ops <= 56` (`CACHE_OP_BUDGET - 8`) after claim/delete/commit `kv_coord_put`s.
+                    let soft_reserve = 8u32;
+                    let cache_ok = cache_ops_remaining(runtime)
+                        >= soft_reserve + post_collect_cache_ops + 1
+                        && (deletes < MAX_OUTBOX_BATCH
+                            || cache_ops_remaining(runtime)
+                                >= FLUSH_CACHE_RESERVE + 2 * (deletes as u32 + 1));
                     deletes < outbox_cap
                         && cache_ok
                         && spare(groups.len(), deletes, has_svc) >= 2
@@ -1978,7 +1984,12 @@ fn audit_key_gc_leased<R: Runtime>(
     Ok(deleted)
 }
 
-fn purge_ready_up_to(runtime: &impl Runtime, cursor: &mut Cursor, max_cache_min: u64) -> u32 {
+fn purge_ready_up_to(
+    runtime: &impl Runtime,
+    cursor: &mut Cursor,
+    max_cache_min: u64,
+    extra_reserve: u32,
+) -> u32 {
     let mut purged = 0;
     let mut failed = false;
     let mut remaining = Vec::new();
@@ -1990,7 +2001,7 @@ fn purge_ready_up_to(runtime: &impl Runtime, cursor: &mut Cursor, max_cache_min:
             remaining.push(entry);
             continue;
         }
-        if cache_ops_remaining(runtime) <= FLUSH_CACHE_RESERVE {
+        if cache_ops_remaining(runtime) <= FLUSH_CACHE_RESERVE + extra_reserve {
             failed = true;
             remaining.push(entry);
             continue;
@@ -2550,7 +2561,10 @@ pub fn log_flush_reserving(
             && cursor.pending.rows < u64::from(settings.flush_max_rows)
             && settings.flush_max_age_s > 0
             && !check_due(&cursor, &[], sid, now, settings, manual).due;
-        let cached_hint = if hint_eligible && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE {
+        let cached_hint = if attempt == 0
+            && hint_eligible
+            && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE
+        {
             read_outbox_hint(runtime, sid).filter(|hint| {
                 let age_ok = match hint.oldest_s {
                     Some(oldest) => {
@@ -2605,7 +2619,7 @@ pub fn log_flush_reserving(
         report.outbox_depth = outbox_depth;
         if !due.due {
             let max_cache_min = cursor.cache_min;
-            let purged = purge_ready_up_to(runtime, &mut cursor, max_cache_min);
+            let purged = purge_ready_up_to(runtime, &mut cursor, max_cache_min, 2);
             report.purged += purged;
             let mut without_scan = cursor.clone();
             without_scan.scan_min = stored.scan_min;
@@ -2670,7 +2684,10 @@ pub fn log_flush_reserving(
         );
         txn.outputs = prepared.iter().map(|(key, _, _)| key.clone()).collect();
         // Step 2: purge only hours already past the previously committed `cache_min`.
-        report.purged += purge_ready_up_to(runtime, &mut cursor, old_cache_min);
+        let post_collect_cache_ops =
+            2 + txn.outbox_keys.len() as u32 + u32::from(txn.svc_range.1 > 0);
+        report.purged +=
+            purge_ready_up_to(runtime, &mut cursor, old_cache_min, post_collect_cache_ops);
         let committed_scan_min = cursor.scan_min;
         let timed_out = over_wall_time(runtime, started);
         let lease_now = runtime.now();

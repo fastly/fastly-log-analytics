@@ -23,6 +23,7 @@ import {
 import {
   CARD_FIELDS,
   SUMMARY_VERSION,
+  capCompactWindowFanout,
   planCoarsestFirst,
   planCompactsFromWindows,
   summaryValue,
@@ -1784,6 +1785,7 @@ export function planRollupParts(
   summaryFiles: readonly ManifestFile[],
   fromMs: number,
   toMs: number,
+  options?: { capWindowFanout?: boolean },
 ) {
   const raw = filesOverlapping([...rawFiles], fromMs, toMs);
   const coarse = planCoarsestFirst(raw, summaryFiles, fromMs, toMs);
@@ -1794,9 +1796,11 @@ export function planRollupParts(
     fromMs,
     toMs,
   );
+  // Only revert high-fanout window summaries when the caller can read the raw compact as residual.
+  const tail = options?.capWindowFanout ? capCompactWindowFanout(coarse, compacted) : compacted;
   return {
-    summaries: [...coarse.summaries, ...compacted.summaries],
-    raw: compacted.raw,
+    summaries: [...coarse.summaries, ...tail.summaries],
+    raw: tail.raw,
   };
 }
 
@@ -1824,7 +1828,9 @@ export function planRollup(
   toMs: number,
   options: { residualBytes?: number } = {},
 ): RollupPlan | null {
-  const plan = planRollupParts(rawFiles, summaryFiles, fromMs, toMs);
+  const plan = planRollupParts(rawFiles, summaryFiles, fromMs, toMs, {
+    capWindowFanout: options.residualBytes !== undefined,
+  });
   if (options.residualBytes !== undefined) {
     const residual = plan.raw;
     if (!plan.summaries.length && !residual.length) return null;
@@ -3254,7 +3260,9 @@ async function runRollup(
           );
           if (Number.isFinite(residualBytes)) {
             if (manifest?.summaryFirst) {
-              plan = unbounded;
+              if (residualBytes <= Math.max(residual.maxBytes, DEFAULT_RESIDUAL_MAX_BYTES)) {
+                plan = unbounded;
+              }
             } else {
               const totalRawBytes = filesOverlapping([...activeRawFiles], fromMs, toMs).reduce(
                 (sum, file) => sum + (file.size >= 0 ? file.size : Infinity),
