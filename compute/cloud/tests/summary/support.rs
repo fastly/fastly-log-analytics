@@ -167,6 +167,20 @@ pub(super) fn mf(row: &Map<String, Value>, key: &str) -> Option<f64> {
     row.get(key).and_then(Value::as_f64)
 }
 
+pub(super) fn exact_f64(value: &Value) -> i64 {
+    let n = value
+        .as_number()
+        .unwrap_or_else(|| panic!("expected Float64 number, got {value}"));
+    assert!(n.is_f64(), "expected Float64 number, got {value}");
+    let f = n.as_f64().unwrap();
+    assert!(f.is_finite() && f.fract() == 0.0, "{f} is not an exact int");
+    f as i64
+}
+
+pub(super) fn mf_exact(row: &Map<String, Value>, key: &str) -> Option<i64> {
+    row.get(key).map(exact_f64)
+}
+
 pub(super) fn f(row: &Value, key: &str) -> Option<f64> {
     row.get(key).and_then(Value::as_f64)
 }

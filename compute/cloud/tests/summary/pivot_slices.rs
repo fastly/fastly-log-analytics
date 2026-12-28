@@ -60,10 +60,10 @@ fn base_view(rows: &[Map<String, Value>]) -> View {
             "time_series" => {
                 view.minutes.insert(mi(r, "bucket").unwrap(), ts_cells(r));
             }
-            "field_totals" if mi(r, "count") != Some(0) => {
+            "field_totals" if mf_exact(r, "count") != Some(0) => {
                 view.totals.insert(
                     r["field"].as_str().unwrap().into(),
-                    (mi(r, "count").unwrap(), r["truncated"] == true),
+                    (mf_exact(r, "count").unwrap(), r["truncated"] == true),
                 );
             }
             "all_fields" => {
@@ -72,7 +72,7 @@ fn base_view(rows: &[Map<String, Value>]) -> View {
                         r["field"].as_str().unwrap().into(),
                         r["value"].as_str().unwrap().into(),
                     ),
-                    mi(r, "count").unwrap(),
+                    mf_exact(r, "count").unwrap(),
                 );
             }
             "overview" => ips.merge(&hll(r).unwrap()),
@@ -101,7 +101,7 @@ fn slice_view(rows: &[Map<String, Value>], pivot: &str, value: &str) -> View {
             "slice_totals" => {
                 view.totals.insert(
                     r["field"].as_str().unwrap().into(),
-                    (mi(r, "count").unwrap(), r["truncated"] == true),
+                    (mf_exact(r, "count").unwrap(), r["truncated"] == true),
                 );
             }
             "slice_fields" => {
@@ -110,7 +110,7 @@ fn slice_view(rows: &[Map<String, Value>], pivot: &str, value: &str) -> View {
                         r["field"].as_str().unwrap().into(),
                         r["value"].as_str().unwrap().into(),
                     ),
-                    mi(r, "count").unwrap(),
+                    mf_exact(r, "count").unwrap(),
                 );
             }
             "slice_overview" => ips.merge(&hll(r).unwrap()),
@@ -157,7 +157,7 @@ fn window_status_slices_equal_the_summary_of_their_rows() {
         non_null < rows.len() as i64,
         "the fixture has null statuses"
     );
-    assert_eq!(total["count"], non_null);
+    assert_eq!(total["count"], non_null as f64);
     assert_eq!(total["truncated"], false);
 
     let mut values: Vec<i64> = rows.iter().filter_map(status_of).collect();
@@ -196,7 +196,7 @@ fn pivot_values_past_the_cap_are_cut_and_counted() {
         .collect();
     let all = read(&summary::write_summary(&[&batch(&rows)], BASE).unwrap());
     let total = pivot_total(&all, "status");
-    assert_eq!(total["count"], rows.len() as i64);
+    assert_eq!(total["count"], rows.len() as f64);
     assert_eq!(total["truncated"], true);
     let mut kept: Vec<String> = all
         .iter()
@@ -238,7 +238,7 @@ fn bundle_status_slices_equal_the_bundle_of_their_rows() {
         let total = pivot_total(&merged, "status");
         assert_eq!(
             total["count"],
-            rows.iter().filter(|r| status_of(r).is_some()).count() as i64
+            rows.iter().filter(|r| status_of(r).is_some()).count() as f64
         );
         for status in [0, 200, 404, 503] {
             let only = windows_of(&rows, |r| status_of(r) == Some(status));

@@ -5483,7 +5483,7 @@ fn write_sample(rows: &[Rows], sample: Vec<SampleAt>, out: &mut Out) {
             (C::OttfbUs, cell(r.ottfb, i).map_or(V::Null, V::I)),
             (
                 C::RttSum,
-                r.net.rtt.get(i).map_or(V::Null, |v| V::I(v.round() as i64)),
+                r.net.rtt.get(i).map_or(V::Null, |v| V::F(v.round())),
             ),
             (C::SampleKey, V::I(key)),
         ]);

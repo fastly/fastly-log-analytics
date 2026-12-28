@@ -51,9 +51,9 @@ fn transport_preserves_retransmission_sample_counts_including_zero() {
         .iter()
         .find(|row| row["field"] == "overall")
         .unwrap();
-    assert_eq!(overall["requests"], 13);
-    assert_eq!(overall["count"], 8);
-    assert_eq!(overall["retrans_count"], 4);
+    assert_eq!(overall["requests"], 13.0);
+    assert_eq!(overall["count"], 8.0);
+    assert_eq!(overall["retrans_count"], 4.0);
     let hour = bundles::merge(&[&bytes], BASE, Unit::Hour).unwrap();
     let day = bundles::merge(&[&hour], BASE, Unit::Day).unwrap();
     for bytes in [&hour, &day] {
@@ -63,21 +63,21 @@ fn transport_preserves_retransmission_sample_counts_including_zero() {
             .iter()
             .find(|row| row["field"] == "overall")
             .unwrap();
-        assert_eq!(overall["requests"], 13);
-        assert_eq!(overall["count"], 8);
-        assert_eq!(overall["retrans_count"], 4);
+        assert_eq!(overall["requests"], 13.0);
+        assert_eq!(overall["count"], 8.0);
+        assert_eq!(overall["retrans_count"], 4.0);
         let tcp = transport
             .iter()
             .find(|row| row["field"] == "connection" && row["value"] == "tcp")
             .unwrap();
-        assert_eq!(tcp["requests"], 8);
-        assert_eq!(tcp["count"], 8);
-        assert_eq!(tcp["retrans_count"], 4);
+        assert_eq!(tcp["requests"], 8.0);
+        assert_eq!(tcp["count"], 8.0);
+        assert_eq!(tcp["retrans_count"], 4.0);
         let unknown = transport
             .iter()
             .find(|row| row["field"] == "connection" && row["value"] == "Unknown")
             .unwrap();
-        assert_eq!(unknown["requests"], 1);
+        assert_eq!(unknown["requests"], 1.0);
     }
 }
 
@@ -116,11 +116,11 @@ fn transport_tcp_request_denominator_excludes_quic_through_compaction() {
                 .iter()
                 .find(|row| row["field"] == "connection" && row["value"] == "quic")
                 .unwrap();
-            assert_eq!(tcp["requests"], 4);
-            assert_eq!(tcp["count"], samples);
-            assert_eq!(tcp["retrans_count"], retrans);
-            assert_eq!(quic["requests"], 4);
-            assert_eq!(quic["count"], 0);
+            assert_eq!(tcp["requests"], 4.0);
+            assert_eq!(tcp["count"], samples as f64);
+            assert_eq!(tcp["retrans_count"], retrans as f64);
+            assert_eq!(quic["requests"], 4.0);
+            assert_eq!(quic["count"], 0.0);
         }
     }
 }
@@ -192,14 +192,14 @@ fn transport_retransmission_proof_does_not_cover_a_custom_legacy_alias() {
                     .into_iter()
                     .find(|row| row["field"] == "connection" && row["value"] == "tcp")
                     .unwrap();
-                assert_eq!(tcp["requests"], batches.len());
+                assert_eq!(tcp["requests"], batches.len() as f64);
                 assert_eq!(
                     tcp["count"],
-                    samples + batches.len() - 1,
+                    (samples + batches.len() - 1) as f64,
                     "canonical={canonical}, alias={alias}"
                 );
                 assert_eq!(
-                    tcp["retrans_count"], retrans,
+                    tcp["retrans_count"], retrans as f64,
                     "canonical={canonical}, alias={alias}"
                 );
             }
@@ -245,8 +245,8 @@ fn transport_cannot_recover_original_tokens_from_legacy_floating_counters() {
         .into_iter()
         .find(|row| row["field"] == "connection" && row["value"] == "tcp")
         .unwrap();
-    assert_eq!(tcp["count"], 0);
-    assert_eq!(tcp["retrans_count"], 0);
+    assert_eq!(tcp["count"], 0.0);
+    assert_eq!(tcp["retrans_count"], 0.0);
 }
 
 #[test]
@@ -309,17 +309,17 @@ fn transport_legacy_string_counters_do_not_round_fractions_to_integers() {
                 .into_iter()
                 .find(|row| row["field"] == "connection" && row["value"] == "tcp")
                 .unwrap();
-            assert_eq!(tcp["requests"], 1);
-            assert_eq!(tcp["count"], samples, "counter={counter}");
-            assert_eq!(tcp["retrans_count"], retrans, "counter={counter}");
+            assert_eq!(tcp["requests"], 1.0);
+            assert_eq!(tcp["count"], samples as f64, "counter={counter}");
+            assert_eq!(tcp["retrans_count"], retrans as f64, "counter={counter}");
         }
     }
 }
 
 /// The /network keys and sums for one group of rows.
 fn check_net_group(row: &Map<String, Value>, group: &[&Value], what: &str) {
-    let n = |pred: &dyn Fn(&Value) -> bool| group.iter().filter(|r| pred(r)).count() as i64;
-    assert_eq!(row["requests"], group.len() as i64, "{what}");
+    let n = |pred: &dyn Fn(&Value) -> bool| group.iter().filter(|r| pred(r)).count() as f64;
+    assert_eq!(row["requests"], group.len() as f64, "{what}");
     assert_eq!(
         row["status_5xx"],
         n(&|r| i(r, "status").is_some_and(|s| (500..=599).contains(&s))),
@@ -327,7 +327,7 @@ fn check_net_group(row: &Map<String, Value>, group: &[&Value], what: &str) {
     );
     assert_eq!(
         row["rtt_sum"],
-        group.iter().filter_map(|r| i(r, "tcp_rtt")).sum::<i64>(),
+        group.iter().filter_map(|r| i(r, "tcp_rtt")).sum::<i64>() as f64,
         "{what}"
     );
     assert_eq!(
@@ -390,21 +390,21 @@ fn asset_keys_match_raw_path_and_encoding_rules() {
     let (assets, _) = group_rows(&out, "assets", "asset");
     assert_eq!(
         assets[r#"["JavaScript/CSS","UNKNOWN","zstd",1,1,2]"#]["requests"],
-        2
+        2.0
     );
     assert_eq!(
         assets[r#"["API/Dynamic","HIT","uncompressed",0,0,2]"#]["requests"],
-        1
+        1.0
     );
     let (assets_by_status, status_total) = group_rows(&out, "assets", "asset_status");
-    assert_eq!(status_total["requests"], 3);
+    assert_eq!(status_total["requests"], 3.0);
     assert_eq!(
         assets_by_status[r#"[null,"JavaScript/CSS","UNKNOWN","zstd",1,1,2]"#]["requests"],
-        2
+        2.0
     );
     assert_eq!(
         assets_by_status[r#"[null,"API/Dynamic","HIT","uncompressed",0,0,2]"#]["requests"],
-        1
+        1.0
     );
 }
 
@@ -429,10 +429,10 @@ fn asset_status_caps_at_asset_status_k_and_marks_truncated() {
         let (kept, total) = group_rows(&out, "assets", "asset_status");
         assert_eq!(kept.len(), summary::ASSET_STATUS_K);
         assert_eq!(total["truncated"], json!(true));
-        assert_eq!(total["requests"], json!(total_combos as i64 + 2));
+        assert_eq!(total["requests"], json!((total_combos as i64 + 2) as f64));
         assert_eq!(
             kept[r#"[100,"JavaScript/CSS","HIT","uncompressed",0,1,2]"#]["requests"],
-            3
+            3.0
         );
     }
 }
@@ -451,11 +451,11 @@ fn metro_city_only_counts_coded_rows_even_when_a_city_shares_a_bucket() {
     for file in [window, hour, day] {
         let out = read(&file);
         let (_, total) = group_rows(&out, "series5", "city");
-        assert_eq!(total["requests"], 3);
+        assert_eq!(total["requests"], 3.0);
         let (coded, total) = group_rows(&out, "series5", "metro_city");
-        assert_eq!(total["requests"], 1);
+        assert_eq!(total["requests"], 1.0);
         let cell = coded[r#"["US","Denver"]"#];
-        assert_eq!(cell["status_5xx"], 0);
+        assert_eq!(cell["status_5xx"], 0.0);
         assert_eq!(hist_cell(cell, "rtt_hist").unwrap().max, 1500);
     }
 }
@@ -465,7 +465,7 @@ fn v3_rows_match_a_brute_force_computation_over_the_rows() {
     let rows = fixture_v3(0, 700);
     let b = batch(&rows);
     let bytes = summary::write_summary(&[&b], BASE).unwrap();
-    assert_eq!(meta(&bytes, "flp_summary").as_deref(), Some("3"));
+    assert_eq!(meta(&bytes, "flp_summary").as_deref(), Some("4"));
     let out = read(&bytes);
 
     // overview carries all five latency histograms.
@@ -498,7 +498,7 @@ fn v3_rows_match_a_brute_force_computation_over_the_rows() {
                 groups[value]
                     .iter()
                     .filter(|r| outcome_is(s(r, "cache"), outcome))
-                    .count() as i64
+                    .count() as f64
             };
             assert_eq!(row["cache_hits"], cached(Outcome::Hit), "{dim}={value}");
             assert_eq!(row["miss_requests"], cached(Outcome::Miss), "{dim}={value}");
@@ -507,16 +507,16 @@ fn v3_rows_match_a_brute_force_computation_over_the_rows() {
                 groups[value]
                     .iter()
                     .filter(|r| i(r, "rtt_var").is_some())
-                    .count() as i64
+                    .count() as f64
             );
-            assert_eq!(row["retrans_count"], 0);
-            assert!(row.get("cwnd_count").is_none_or(|c| c == 0));
+            assert_eq!(row["retrans_count"], 0.0);
+            assert!(row.get("cwnd_count").is_none_or(|c| c == 0.0));
             if dim == "city" {
                 let geo: Vec<_> = groups[value]
                     .iter()
                     .filter_map(|r| Some((f(r, "lat")?, f(r, "lon")?)))
                     .collect();
-                assert_eq!(row["geo_count"], geo.len() as i64);
+                assert_eq!(row["geo_count"], geo.len() as f64);
                 close(&row["lat_sum"], geo.iter().map(|g| g.0).sum());
                 close(&row["lon_sum"], geo.iter().map(|g| g.1).sum());
             }
@@ -525,7 +525,7 @@ fn v3_rows_match_a_brute_force_computation_over_the_rows() {
             .iter()
             .find(|r| r["value"] == "dims" && r["field"] == dim)
             .unwrap();
-        assert_eq!(total["requests"], rows.len() as i64);
+        assert_eq!(total["requests"], rows.len() as f64);
         assert_eq!(total["truncated"], false);
     }
     assert!(dims
@@ -594,7 +594,7 @@ fn v3_rows_match_a_brute_force_computation_over_the_rows() {
                     r["field"].as_str().unwrap().to_owned(),
                     r["value"].as_str().unwrap().to_owned(),
                 ),
-                r["requests"].as_i64().unwrap(),
+                exact_f64(&r["requests"]),
             )
         })
         .collect();
@@ -661,10 +661,10 @@ fn v3_rows_match_a_brute_force_computation_over_the_rows() {
     assert_eq!(assets.len(), want.len());
     for row in assets {
         let (n, b, t) = want[row["value"].as_str().unwrap()];
-        assert_eq!(row["requests"], n);
-        assert_eq!(row["resp_bytes_sum"], b);
+        assert_eq!(row["requests"], n as f64);
+        assert_eq!(row["resp_bytes_sum"], b as f64);
         close(&row["ttfb_sum"], t);
-        assert_eq!(row["origin_requests"], 0);
+        assert_eq!(row["origin_requests"], 0.0);
     }
 
     // sample: the 300 rows with a TTFB whose request id hashes lowest.
@@ -683,7 +683,7 @@ fn v3_rows_match_a_brute_force_computation_over_the_rows() {
         assert_eq!(row["value"], s(r, "cache").unwrap());
         close(&row["ttfb_sum"], f(r, "ttfb").unwrap());
         assert_eq!(row["elapsed_us"], i(r, "elapsed").unwrap());
-        assert_eq!(row.get("rtt_sum").and_then(Value::as_i64), i(r, "tcp_rtt"));
+        assert_eq!(mf_exact(row, "rtt_sum"), i(r, "tcp_rtt"));
     }
 }
 
@@ -755,16 +755,16 @@ fn transport_origin_and_url_rows_match_a_brute_force_computation() {
         ("proto", by_proto),
     ] {
         let (got, total) = group_rows(&out, "transport", field);
-        assert_eq!(total["requests"], rows.len() as i64, "{field}");
+        assert_eq!(total["requests"], rows.len() as f64, "{field}");
         assert_eq!(total["truncated"], false);
         assert_eq!(got.len(), groups.len(), "{field}");
         for (value, group) in &groups {
             let row = got[value];
             let what = format!("transport {field}={value}");
-            assert_eq!(row["requests"], group.len() as i64, "{what}");
+            assert_eq!(row["requests"], group.len() as f64, "{what}");
             assert_eq!(
                 row["resp_bytes_sum"],
-                group.iter().filter_map(|r| i(r, "resp_bytes")).sum::<i64>(),
+                group.iter().filter_map(|r| i(r, "resp_bytes")).sum::<i64>() as f64,
                 "{what}"
             );
             assert_eq!(
@@ -778,11 +778,11 @@ fn transport_origin_and_url_rows_match_a_brute_force_computation() {
             );
             assert_eq!(
                 row["ploss_count"],
-                group.iter().filter(|r| f(r, "ploss").is_some()).count() as i64
+                group.iter().filter(|r| f(r, "ploss").is_some()).count() as f64
             );
             let rates: Vec<f64> = group.iter().filter_map(|r| f(r, "delivery_rate")).collect();
             close(&row["delivery_rate_sum"], rates.iter().sum());
-            assert_eq!(row["delivery_rate_count"], rates.len() as i64, "{what}");
+            assert_eq!(row["delivery_rate_count"], rates.len() as f64, "{what}");
         }
     }
 
@@ -791,10 +791,10 @@ fn transport_origin_and_url_rows_match_a_brute_force_computation() {
     let lat_rows: Vec<&Value> = rows.iter().filter(|r| origin_us(r).is_some()).collect();
     assert!(lat_rows.len() < rows.len());
     let (got, total) = group_rows(&out, "origin", "overall");
-    assert_eq!(total["requests"], lat_rows.len() as i64);
+    assert_eq!(total["requests"], lat_rows.len() as f64);
     let row = got[""];
-    let n = |pred: &dyn Fn(&Value) -> bool| lat_rows.iter().filter(|r| pred(r)).count() as i64;
-    assert_eq!(row["requests"], lat_rows.len() as i64);
+    let n = |pred: &dyn Fn(&Value) -> bool| lat_rows.iter().filter(|r| pred(r)).count() as f64;
+    assert_eq!(row["requests"], lat_rows.len() as f64);
     assert_eq!(
         row["miss_requests"],
         n(&|r| outcome_is(s(r, "cache"), Outcome::Miss))
@@ -803,7 +803,7 @@ fn transport_origin_and_url_rows_match_a_brute_force_computation() {
         row["pass_requests"],
         n(&|r| outcome_is(s(r, "cache"), Outcome::Pass))
     );
-    assert!(row["pass_requests"].as_i64().unwrap() > 0);
+    assert!(exact_f64(&row["pass_requests"]) > 0);
     assert_eq!(
         row["ost_5xx_count"],
         n(&|r| i(r, "ost").is_some_and(|s| (500..600).contains(&s)))
@@ -846,13 +846,13 @@ fn transport_origin_and_url_rows_match_a_brute_force_computation() {
         let (got, total) = group_rows(&out, "origin", field);
         assert_eq!(
             total["requests"],
-            groups.values().map(Vec::len).sum::<usize>() as i64,
+            groups.values().map(Vec::len).sum::<usize>() as f64,
             "{field}"
         );
         assert_eq!(got.len(), groups.len(), "{field}");
         for (value, group) in &groups {
             let row = got[value];
-            assert_eq!(row["requests"], group.len() as i64, "{field}={value}");
+            assert_eq!(row["requests"], group.len() as f64, "{field}={value}");
             assert_eq!(
                 hist_cell(row, "ttfb_hist"),
                 hist_of(group.iter().filter_map(|r| origin_us(r))),
@@ -880,16 +880,16 @@ fn transport_origin_and_url_rows_match_a_brute_force_computation() {
         let (got, total) = group_rows(&out, "urls", field);
         assert_eq!(
             total["requests"],
-            groups.values().map(Vec::len).sum::<usize>() as i64
+            groups.values().map(Vec::len).sum::<usize>() as f64
         );
         assert_eq!(got.len(), groups.len(), "{field}");
         for (value, group) in &groups {
             let row = got[value];
             let what = format!("urls {field}={value}");
-            assert_eq!(row["requests"], group.len() as i64, "{what}");
+            assert_eq!(row["requests"], group.len() as f64, "{what}");
             let elapsed: Vec<i64> = group.iter().filter_map(|r| i(r, "elapsed")).collect();
             close(&row["elapsed_sum"], elapsed.iter().sum::<i64>() as f64);
-            assert_eq!(row["elapsed_count"], elapsed.len() as i64, "{what}");
+            assert_eq!(row["elapsed_count"], elapsed.len() as f64, "{what}");
             assert_eq!(hist_cell(row, "elapsed_hist"), hist_of(elapsed), "{what}");
             let lat = if field == "url" {
                 hist_of(group.iter().filter_map(|r| origin_us(r)))
@@ -910,11 +910,11 @@ fn transport_origin_and_url_rows_match_a_brute_force_computation() {
     for row in series {
         let group = &legs[row["value"].as_str().unwrap()];
         assert_eq!(row["bucket"], BASE * 1000);
-        assert_eq!(row["requests"], group.len() as i64);
+        assert_eq!(row["requests"], group.len() as f64);
         let misses = group
             .iter()
             .filter(|r| origin_us(r).is_some() && outcome_is(s(r, "cache"), Outcome::Miss))
-            .count() as i64;
+            .count() as f64;
         assert_eq!(row["miss_requests"], misses);
         assert_eq!(
             hist_cell(row, "ttfb_hist"),
@@ -938,7 +938,7 @@ fn transport_origin_and_url_rows_match_a_brute_force_computation() {
     let cells = groups_by(&rows, |r| Some(format!("{}|{}", minute(r), leg_of(r))));
     assert!(cells.len() > legs.len());
     let (_, total) = group_rows(&out, "series1", "origin");
-    assert_eq!(total["requests"], rows.len() as i64);
+    assert_eq!(total["requests"], rows.len() as f64);
     assert_eq!(total["truncated"], false);
     let series: Vec<_> = bundle(&out, "series1");
     assert_eq!(series.len(), cells.len());
@@ -946,11 +946,11 @@ fn transport_origin_and_url_rows_match_a_brute_force_computation() {
         assert_eq!(row["field"], "origin");
         let key = format!("{}|{}", row["bucket"], row["value"].as_str().unwrap());
         let group = &cells[&key];
-        assert_eq!(row["requests"], group.len() as i64, "{key}");
+        assert_eq!(row["requests"], group.len() as f64, "{key}");
         let misses = group
             .iter()
             .filter(|r| origin_us(r).is_some() && outcome_is(s(r, "cache"), Outcome::Miss))
-            .count() as i64;
+            .count() as f64;
         assert_eq!(row["miss_requests"], misses, "{key}");
         assert_eq!(
             hist_cell(row, "ttfb_hist"),
@@ -998,14 +998,14 @@ fn new_groups_mark_presence_without_data_and_cut_urls_to_the_top_k() {
             | ("value", "cache") => rows.len() as i64,
             _ => 0,
         };
-        assert_eq!(total["requests"], want, "{group}/{field}");
+        assert_eq!(total["requests"], want as f64, "{group}/{field}");
         assert_eq!(total["truncated"], false, "{group}/{field}");
     }
     let (urls, total) = group_rows(&out, "urls", "url");
-    assert_eq!(total["requests"], rows.len() as i64);
+    assert_eq!(total["requests"], rows.len() as f64);
     assert_eq!(total["truncated"], true);
     assert_eq!(urls.len(), summary::URL_K);
-    assert_eq!(urls["/hot"]["requests"], 3);
+    assert_eq!(urls["/hot"]["requests"], 3.0);
     assert!(group_rows(&out, "origin", "overall").0[""]
         .get("ttfb_hist")
         .is_none());
@@ -1040,20 +1040,20 @@ fn city_series_and_quality_rows_match_a_brute_force_computation() {
     let (_, total) = group_rows(&out, "series5", "city");
     let with_city = rows.iter().filter(|r| s(r, "city").is_some()).count();
     assert!(with_city < rows.len());
-    assert_eq!(total["requests"], with_city as i64);
+    assert_eq!(total["requests"], with_city as f64);
     assert_eq!(total["truncated"], false);
     assert_eq!(got.len(), cells.len());
     for row in got {
         let value: Value = serde_json::from_str(row["value"].as_str().unwrap()).unwrap();
         let key = json!([row["bucket"], value]).to_string();
         let group = &cells[&key];
-        assert_eq!(row["requests"], group.len() as i64, "{key}");
+        assert_eq!(row["requests"], group.len() as f64, "{key}");
         assert_eq!(
             row["status_5xx"],
             group
                 .iter()
                 .filter(|r| i(r, "status").is_some_and(|s| (500..600).contains(&s)))
-                .count() as i64
+                .count() as f64
         );
         close(
             &row["ploss_sum"],
@@ -1063,7 +1063,7 @@ fn city_series_and_quality_rows_match_a_brute_force_computation() {
                 .sum(),
         );
         let geo: Vec<&&Value> = group.iter().filter(|r| f(r, "lat").is_some()).collect();
-        assert_eq!(row["geo_count"], geo.len() as i64);
+        assert_eq!(row["geo_count"], geo.len() as f64);
         close(
             &row["lat_sum"],
             geo.iter().filter_map(|r| f(r, "lat")).sum(),
@@ -1086,9 +1086,9 @@ fn city_series_and_quality_rows_match_a_brute_force_computation() {
 
     // quality overall: every row's request and its throughput where elapsed > 0.
     let (got, total) = group_rows(&out, "quality", "overall");
-    assert_eq!(total["requests"], rows.len() as i64);
+    assert_eq!(total["requests"], rows.len() as f64);
     let row = got[""];
-    assert_eq!(row["requests"], rows.len() as i64);
+    assert_eq!(row["requests"], rows.len() as f64);
     let tp: Vec<f64> = rows
         .iter()
         .filter_map(|r| {
@@ -1096,7 +1096,7 @@ fn city_series_and_quality_rows_match_a_brute_force_computation() {
             Some(i(r, "resp_bytes").unwrap_or(0) as f64 * 8.0 / e as f64)
         })
         .collect();
-    assert_eq!(row["throughput_count"], tp.len() as i64);
+    assert_eq!(row["throughput_count"], tp.len() as f64);
     close(&row["throughput_sum"], tp.iter().sum());
 
     // quality region: requests and RTT per `[country, COALESCE(region, 'Unknown')]`.
@@ -1106,16 +1106,16 @@ fn city_series_and_quality_rows_match_a_brute_force_computation() {
     let (got, total) = group_rows(&out, "quality", "region");
     assert_eq!(
         total["requests"],
-        regions.values().map(Vec::len).sum::<usize>() as i64
+        regions.values().map(Vec::len).sum::<usize>() as f64
     );
     assert_eq!(got.len(), regions.len());
     assert!(got.keys().any(|k| k.contains("Unknown")));
     for (value, group) in &regions {
         let row = got[value];
-        assert_eq!(row["requests"], group.len() as i64, "{value}");
+        assert_eq!(row["requests"], group.len() as f64, "{value}");
         let rtt: Vec<i64> = group.iter().filter_map(|r| i(r, "tcp_rtt")).collect();
-        assert_eq!(row["rtt_sum"], rtt.iter().sum::<i64>(), "{value}");
-        assert_eq!(row["rtt_count"], rtt.len() as i64, "{value}");
+        assert_eq!(row["rtt_sum"], rtt.iter().sum::<i64>() as f64, "{value}");
+        assert_eq!(row["rtt_count"], rtt.len() as f64, "{value}");
     }
 
     // quality asn: only the client-only loss and RTT variance, over rows that carry them.
@@ -1126,14 +1126,14 @@ fn city_series_and_quality_rows_match_a_brute_force_computation() {
     let (got, total) = group_rows(&out, "quality", "asn");
     assert_eq!(
         total["requests"],
-        asns.values().map(Vec::len).sum::<usize>() as i64
+        asns.values().map(Vec::len).sum::<usize>() as f64
     );
     assert_eq!(got.len(), asns.len());
     for (value, group) in &asns {
         let row = got[value];
         let sum = |k: &str| group.iter().filter_map(|r| f(r, k)).sum::<f64>();
-        let count = |k: &str| group.iter().filter(|r| f(r, k).is_some()).count() as i64;
-        assert_eq!(row["requests"], group.len() as i64, "{value}");
+        let count = |k: &str| group.iter().filter(|r| f(r, k).is_some()).count() as f64;
+        assert_eq!(row["requests"], group.len() as f64, "{value}");
         close(&row["ploss_sum"], sum("client_ploss"));
         assert_eq!(row["ploss_count"], count("client_ploss"), "{value}");
         close(&row["rttvar_sum"], sum("client_tcpi_rttvar"));
@@ -1150,7 +1150,7 @@ fn city_series_cut_to_the_top_k_and_quality_asn_present_without_client_columns()
         .collect();
     let out = read(&summary::write_summary(&[&batch(&rows)], BASE).unwrap());
     let (_, total) = group_rows(&out, "series5", "city");
-    assert_eq!(total["requests"], rows.len() as i64);
+    assert_eq!(total["requests"], rows.len() as f64);
     assert_eq!(total["truncated"], true);
     let cities: Vec<_> = bundle(&out, "series5")
         .into_iter()
@@ -1159,7 +1159,7 @@ fn city_series_cut_to_the_top_k_and_quality_asn_present_without_client_columns()
     assert_eq!(cities.len(), summary::SERIES_CITY_K);
     assert!(cities
         .iter()
-        .any(|r| r["value"] == r#"[null,"Hot"]"# && r["requests"] == 3));
+        .any(|r| r["value"] == r#"[null,"Hot"]"# && r["requests"] == 3.0));
     // No client columns: `asn` keeps its presence row and no values.
     for (field, requests, values) in [
         ("overall", rows.len(), 1),
@@ -1167,12 +1167,12 @@ fn city_series_cut_to_the_top_k_and_quality_asn_present_without_client_columns()
         ("region", n as usize, 1),
     ] {
         let (got, total) = group_rows(&out, "quality", field);
-        assert_eq!(total["requests"], requests as i64, "{field}");
+        assert_eq!(total["requests"], requests as f64, "{field}");
         assert_eq!(got.len(), values, "{field}");
     }
     assert_eq!(
         group_rows(&out, "quality", "region").0[r#"["US","Unknown"]"#]["requests"],
-        n
+        n as f64
     );
 }
 
@@ -1361,7 +1361,7 @@ fn series5_keeps_the_top_asns_and_marks_the_cut() {
         .into_iter()
         .find(|r| r["value"] == "series5" && r["field"] == "asn")
         .unwrap();
-    assert_eq!(total["requests"], rows.len() as i64);
+    assert_eq!(total["requests"], rows.len() as f64);
     assert_eq!(total["truncated"], true);
     assert_eq!(
         bundle(&out, "dims")
@@ -1406,7 +1406,11 @@ fn same_rows(a: &Map<String, Value>, b: &Map<String, Value>, what: &str) {
     for (k, v) in a {
         match (v, &b[k]) {
             (Value::Number(x), Value::Number(y)) if x.is_f64() || y.is_f64() => {
-                close(v, y.as_f64().unwrap());
+                let (xv, yv) = (v.as_f64().unwrap(), y.as_f64().unwrap());
+                assert!(
+                    (xv - yv).abs() <= 1e-6 * yv.abs().max(1.0),
+                    "{what} {k}: {xv} != {yv}"
+                );
                 let _ = x;
             }
             (x, y) => assert_eq!(x, y, "{what} {k}"),
@@ -1424,7 +1428,7 @@ fn hour_bundles_merge_v3_rows_like_one_window_over_all_rows() {
     let w1 = summary::write_summary(&[&b1], BASE).unwrap();
     let w2 = summary::write_summary(&[&b2], BASE + WINDOW).unwrap();
     let hour_bytes = bundles::merge(&[&w1, &w2], BASE, Unit::Hour).unwrap();
-    assert_eq!(meta(&hour_bytes, "flp_summary").as_deref(), Some("3"));
+    assert_eq!(meta(&hour_bytes, "flp_summary").as_deref(), Some("4"));
     let hour = read(&hour_bytes);
     for name in [
         "dims",
@@ -1442,7 +1446,26 @@ fn hour_bundles_merge_v3_rows_like_one_window_over_all_rows() {
         "proxy",
         "dim_totals",
     ] {
-        let (a, b) = (keyed(&whole, name), keyed(&hour, name));
+        let (mut a, mut b) = (keyed(&whole, name), keyed(&hour, name));
+        if name == "dim_totals" {
+            // `ins_ip/ip_win` drops benign IPs per window, so the merged hour total equals the
+            // sum of its source windows rather than the combined two-window pass.
+            let win_key = ("ip_win".to_owned(), "ins_ip".to_owned(), BASE * 1000);
+            let expected_ip_win_total: f64 = [(&w1, BASE), (&w2, BASE + WINDOW)]
+                .into_iter()
+                .map(|(w, ts)| {
+                    let k = ("ip_win".to_owned(), "ins_ip".to_owned(), ts * 1000);
+                    keyed(&read(w), "dim_totals")[&k]["requests"]
+                        .as_f64()
+                        .unwrap()
+                })
+                .sum();
+            let merged_ip_win = b.remove(&win_key).expect("hour ip_win dim_totals");
+            assert_eq!(merged_ip_win["requests"], expected_ip_win_total);
+            let whole_ip_win = a.remove(&win_key).expect("whole ip_win dim_totals");
+            assert_eq!(merged_ip_win["truncated"], whole_ip_win["truncated"]);
+            assert!(expected_ip_win_total <= whole_ip_win["requests"].as_f64().unwrap());
+        }
         assert_eq!(
             a.keys().collect::<Vec<_>>(),
             b.keys().collect::<Vec<_>>(),
@@ -1486,7 +1509,7 @@ fn hour_bundles_merge_v3_rows_like_one_window_over_all_rows() {
         .collect();
     assert_eq!(overall.len(), 1);
     assert_eq!(overall[0]["bucket"], BASE * 1000);
-    assert_eq!(overall[0]["requests"], 900);
+    assert_eq!(overall[0]["requests"], 900.0);
     let mut both = hist_cell(
         &keyed(&hour, "series5")[&("overall".into(), String::new(), BASE * 1000)],
         "ttfb_hist",

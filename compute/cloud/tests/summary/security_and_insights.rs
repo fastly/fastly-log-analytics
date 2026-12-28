@@ -77,14 +77,19 @@ fn categorical_recipes_keep_counts_and_capture_through_bundles() {
             let actual: BTreeMap<_, _> = output
                 .iter()
                 .filter(|row| row["bundle"] == "all_fields" && row["field"] == field)
-                .map(|row| (row["value"].as_str().unwrap(), mi(row, "count").unwrap()))
+                .map(|row| {
+                    (
+                        row["value"].as_str().unwrap(),
+                        mf_exact(row, "count").unwrap(),
+                    )
+                })
                 .collect();
             assert_eq!(actual, expected.into_iter().collect(), "{field}");
             let totals = output
                 .iter()
                 .find(|row| row["bundle"] == "field_totals" && row["field"] == field)
                 .unwrap();
-            assert_eq!(mi(totals, "count"), Some(total), "{field}");
+            assert_eq!(mf_exact(totals, "count"), Some(total), "{field}");
             assert!(has_source_marker(&output, field), "{field}");
         }
     }
@@ -212,8 +217,7 @@ fn sampled_ipv6_counts_and_provenance_survive_hour_and_day_bundles() {
                         && row.get("field").and_then(Value::as_str).unwrap_or("") == field_name
                         && row.get("value").and_then(Value::as_str).unwrap_or("") == value_name
                 })
-                .and_then(|row| row.get(column))
-                .and_then(Value::as_i64)
+                .and_then(|row| mf_exact(row, column))
         };
         assert_eq!(count("overview", "", "", "requests"), Some(11));
         assert_eq!(count("all_fields", "is_ipv6", "true", "count"), Some(10));
@@ -424,13 +428,10 @@ fn want_row<'a>(
         })
 }
 
-/// Adds `v` to `row[col]`, as an integer when both are.
+/// Adds `v` to `row[col]`, keeping Float64 representation.
 fn add_to(row: &mut Map<String, Value>, col: &str, v: Value) {
     let sum = match (row.get(col), &v) {
         (None, _) => v,
-        (Some(Value::Number(a)), Value::Number(b)) if a.is_i64() && b.is_i64() => {
-            (a.as_i64().unwrap() + b.as_i64().unwrap()).into()
-        }
         (Some(a), b) => (a.as_f64().unwrap() + b.as_f64().unwrap()).into(),
     };
     row.insert(col.into(), sum);
@@ -441,7 +442,9 @@ fn same_map(a: &Map<String, Value>, b: &Map<String, Value>, what: &str) {
     assert_eq!(keys(a), keys(b), "{what}");
     for (k, v) in a {
         match (v, &b[k]) {
-            (Value::Number(_), Value::Number(y)) => close(v, y.as_f64().unwrap()),
+            (Value::Number(x), Value::Number(y)) if x.is_f64() && y.is_f64() => {
+                close(v, y.as_f64().unwrap());
+            }
             (x, y) => assert_eq!(x, y, "{what} {k}"),
         }
     }
@@ -498,46 +501,50 @@ fn security_value_want(rows: &[Value], bucket: i64) -> (Want, BTreeMap<(String, 
         if let Some(ua) = non_empty(r, "ua") {
             total("bot_ua", "ua", 1);
             let row = want_row(&mut want, "bot_ua", "ua", ua, bucket);
-            add_to(row, "resp_bytes_sum", i(r, "resp_bytes").unwrap().into());
-            add_to(row, "requests", 1.into());
-            add_to(row, "count", i64::from(ip.is_some()).into());
+            add_to(
+                row,
+                "resp_bytes_sum",
+                (i(r, "resp_bytes").unwrap() as f64).into(),
+            );
+            add_to(row, "requests", 1.0.into());
+            add_to(row, "count", f64::from(u8::from(ip.is_some())).into());
         }
         if let Some(fp) = non_empty(r, "ja3").or_else(|| non_empty(r, "ja4")) {
             total("tls_fp", "fp", 1);
             let row = want_row(&mut want, "tls_fp", "fp", fp, bucket);
-            add_to(row, "requests", 1.into());
+            add_to(row, "requests", 1.0.into());
             add_to(
                 row,
                 "count",
-                i64::from(non_empty(r, "p_type").is_some()).into(),
+                f64::from(u8::from(non_empty(r, "p_type").is_some())).into(),
             );
             if let Some(country) = s(r, "country") {
                 total("tls_fp", "fp_country", 1);
                 let key = json!([fp, country]).to_string();
                 let row = want_row(&mut want, "tls_fp", "fp_country", &key, bucket);
-                add_to(row, "requests", 1.into());
+                add_to(row, "requests", 1.0.into());
             }
         }
 
         let mut value = |field: &str, v: &str, cols: &[(&str, Value)]| {
             total("value", field, 1);
             let row = want_row(&mut want, "value", field, v, day);
-            add_to(row, "requests", 1.into());
-            add_to(row, "cache_state_v2_requests", 1.into());
+            add_to(row, "requests", 1.0.into());
+            add_to(row, "cache_state_v2_requests", 1.0.into());
             for (col, n) in cols {
                 add_to(row, col, n.clone());
             }
         };
         let class = value_class(s(r, "cache"));
-        let bytes = i(r, "resp_bytes").unwrap();
+        let bytes = i(r, "resp_bytes").unwrap() as f64;
         value(
             "cache",
             class,
             &[
                 ("resp_bytes_sum", bytes.into()),
-                ("count", 1.into()),
+                ("count", 1.0.into()),
                 ("elapsed_sum", (i(r, "elapsed").unwrap() as f64).into()),
-                ("elapsed_count", 1.into()),
+                ("elapsed_count", 1.0.into()),
             ],
         );
         let edge = r.get("edge").and_then(Value::as_bool);
@@ -550,7 +557,7 @@ fn security_value_want(rows: &[Value], bucket: i64) -> (Want, BTreeMap<(String, 
             value(
                 "io",
                 leg,
-                &[("resp_bytes_sum", bytes.into()), ("count", 1.into())],
+                &[("resp_bytes_sum", bytes.into()), ("count", 1.0.into())],
             );
         }
         let io = i(r, "io_input_bytes").zip(i(r, "io_output_bytes"));
@@ -558,7 +565,10 @@ fn security_value_want(rows: &[Value], bucket: i64) -> (Want, BTreeMap<(String, 
             value(
                 "io_both",
                 "",
-                &[("io_in_sum", a.into()), ("io_out_sum", b.into())],
+                &[
+                    ("io_in_sum", (a as f64).into()),
+                    ("io_out_sum", (b as f64).into()),
+                ],
             );
         }
         if let Some(name) = non_empty(r, "_bot_name") {
@@ -578,7 +588,7 @@ fn security_value_want(rows: &[Value], bucket: i64) -> (Want, BTreeMap<(String, 
                 &json!([input, output]).to_string(),
                 &[
                     ("ratio_sum", ratio.unwrap_or(0.0).into()),
-                    ("ratio_count", i64::from(ratio.is_some()).into()),
+                    ("ratio_count", f64::from(u8::from(ratio.is_some())).into()),
                 ],
             );
         }
@@ -587,7 +597,7 @@ fn security_value_want(rows: &[Value], bucket: i64) -> (Want, BTreeMap<(String, 
             total("proxy", "sample", 1);
             let key = format!("{:019}", fnv(s(r, "rid").unwrap()));
             let row = want_row(&mut want, "proxy", "sample", &key, bucket);
-            row.insert("requests".into(), 1.into());
+            row.insert("requests".into(), 1.0.into());
             row.insert("rtt_min".into(), (rtt as f64).into());
             for (col, from) in [
                 ("ip", "ip"),
@@ -662,7 +672,7 @@ fn security_and_value_rows_match_a_brute_force_computation() {
                     r["value"].as_str().unwrap().to_owned(),
                     r["field"].as_str().unwrap().to_owned(),
                 ),
-                r["requests"].as_i64().unwrap(),
+                exact_f64(&r["requests"]),
             )
         })
         .collect();
@@ -682,7 +692,7 @@ fn security_and_value_rows_match_a_brute_force_computation() {
         .map(|r| {
             (
                 r["value"].as_str().unwrap().to_owned(),
-                r["count"].as_i64().unwrap(),
+                exact_f64(&r["count"]),
             )
         })
         .collect();
@@ -691,7 +701,7 @@ fn security_and_value_rows_match_a_brute_force_computation() {
         .into_iter()
         .find(|r| r["field"] == summary::REF_STEM)
         .unwrap();
-    assert_eq!(total["count"], stems.values().sum::<i64>());
+    assert_eq!(total["count"], stems.values().sum::<i64>() as f64);
 }
 
 #[test]
@@ -765,7 +775,7 @@ fn security_and_value_groups_cut_to_their_top_k() {
     let out = read(&summary::write_summary(&[&batch(&rows)], BASE).unwrap());
 
     let (ips, total) = group_rows(&out, "header_ip", "ip");
-    assert_eq!(total["requests"], header_k + 20);
+    assert_eq!(total["requests"], (header_k + 20) as f64);
     assert_eq!(total["truncated"], true);
     let kept: BTreeSet<i64> = ips
         .values()
@@ -774,7 +784,7 @@ fn security_and_value_groups_cut_to_their_top_k() {
     assert_eq!(kept, (20..header_k + 20).map(|n| 100 + n * 10).collect());
 
     let (sample, total) = group_rows(&out, "proxy", "sample");
-    assert_eq!(total["requests"], rows.len() as i64);
+    assert_eq!(total["requests"], rows.len() as f64);
     assert_eq!(total["truncated"], true);
     let mut keys: Vec<i64> = rows.iter().map(|r| fnv(s(r, "rid").unwrap())).collect();
     keys.sort_unstable();
@@ -794,7 +804,7 @@ fn security_and_value_groups_cut_to_their_top_k() {
         .into_iter()
         .find(|r| r["value"] == "value" && r["field"] == "bot_name")
         .unwrap();
-    assert_eq!(total["requests"], rows.len() as i64);
+    assert_eq!(total["requests"], rows.len() as f64);
     assert_eq!(total["truncated"], true);
 }
 
@@ -903,7 +913,7 @@ fn ins_url_counts_status_ge_500_and_classified_cache_outcomes() {
         .iter()
         .find(|r| r["bundle"] == "dim_totals" && r["field"] == "url" && r["value"] == "ins_url")
         .expect("ins_url dim_totals row");
-    assert_eq!(total["requests"], 7);
+    assert_eq!(total["requests"], 7.0);
     assert_eq!(total["truncated"], false);
 
     let url_rows: Vec<&Map<String, Value>> = summary_rows
@@ -913,11 +923,11 @@ fn ins_url_counts_status_ge_500_and_classified_cache_outcomes() {
     assert_eq!(url_rows.len(), 1);
     let row = url_rows[0];
     assert_eq!(row["value"], "/a");
-    assert_eq!(row["requests"], 7);
-    assert_eq!(row["status_5xx"], 2);
-    assert_eq!(row["hit_requests"], 3);
-    assert_eq!(row["miss_requests"], 1);
-    assert_eq!(row["pass_requests"], 1);
+    assert_eq!(row["requests"], 7.0);
+    assert_eq!(row["status_5xx"], 2.0);
+    assert_eq!(row["hit_requests"], 3.0);
+    assert_eq!(row["miss_requests"], 1.0);
+    assert_eq!(row["pass_requests"], 1.0);
 }
 
 #[test]
@@ -932,7 +942,7 @@ fn ins_url_records_all_error_statuses_and_survives_compaction() {
     let summary = summary::write_summary(&[&batch(&rows)], BASE).unwrap();
     let hour = bundle::merge(&[&summary, &summary], BASE, bundle::Unit::Hour).unwrap();
     let day = bundle::merge(&[&hour], BASE, bundle::Unit::Day).unwrap();
-    for (bytes, expected) in [(&summary, 4), (&hour, 8), (&day, 8)] {
+    for (bytes, expected) in [(&summary, 4.0), (&hour, 8.0), (&day, 8.0)] {
         let rows = read(bytes);
         assert!(has_source_marker(&rows, "!probe_url:errors_v1"));
         let row = rows
@@ -995,8 +1005,8 @@ fn ins_url_error_counts_follow_existing_sample_weights_without_certifying_sampli
         .iter()
         .find(|r| r["bundle"] == "ins_url" && r["value"] == "/.env")
         .unwrap();
-    assert_eq!(row["requests"], 11);
-    assert_eq!(row["errors"], 10);
+    assert_eq!(row["requests"], 11.0);
+    assert_eq!(row["errors"], 10.0);
     assert!(!has_source_marker(&summary, "!sampling:unsampled_v2"));
 }
 
@@ -1016,7 +1026,7 @@ fn ins_url_error_counts_are_bounded_by_the_existing_url_cut() {
         .filter(|r| r["bundle"] == "ins_url")
         .collect();
     assert_eq!(urls.len(), 500);
-    assert!(urls.iter().all(|row| row["errors"] == 1));
+    assert!(urls.iter().all(|row| row["errors"] == 1.0));
 }
 
 #[test]
@@ -1036,7 +1046,7 @@ fn ins_ip_counts_denied_auth_and_404_per_ip() {
         .iter()
         .find(|r| r["bundle"] == "dim_totals" && r["field"] == "ip" && r["value"] == "ins_ip")
         .expect("ins_ip dim_totals row");
-    assert_eq!(total["requests"], 2);
+    assert_eq!(total["requests"], 2.0);
     assert_eq!(total["truncated"], false);
 
     let ip_rows: Vec<&Map<String, Value>> = summary_rows
@@ -1046,9 +1056,9 @@ fn ins_ip_counts_denied_auth_and_404_per_ip() {
     assert_eq!(ip_rows.len(), 1);
     let row = ip_rows[0];
     assert_eq!(row["value"], "1.1.1.1");
-    assert_eq!(row["requests"], 2);
-    assert_eq!(row["errors"], 1);
-    assert_eq!(row["count"], 1);
+    assert_eq!(row["requests"], 2.0);
+    assert_eq!(row["errors"], 1.0);
+    assert_eq!(row["count"], 1.0);
 }
 
 #[test]
@@ -1067,7 +1077,7 @@ fn ins_lat_keys_city_by_region_and_country() {
         .iter()
         .find(|r| r["bundle"] == "dim_totals" && r["field"] == "city" && r["value"] == "ins_lat")
         .expect("ins_lat city dim_totals row");
-    assert_eq!(city_total["requests"], 3);
+    assert_eq!(city_total["requests"], 3.0);
     assert_eq!(city_total["truncated"], false);
 
     let city_rows: Vec<&Map<String, Value>> = summary_rows
@@ -1083,15 +1093,15 @@ fn ins_lat_keys_city_by_region_and_country() {
     assert!(keys.contains(r#"["Springfield","MO","US"]"#));
     assert!(keys.contains(r#"["Springfield",null,null]"#));
     for r in &city_rows {
-        assert_eq!(r["requests"], 1);
-        assert_eq!(r["elapsed_count"], 1);
+        assert_eq!(r["requests"], 1.0);
+        assert_eq!(r["elapsed_count"], 1.0);
     }
 
     let pop_total = summary_rows
         .iter()
         .find(|r| r["bundle"] == "dim_totals" && r["field"] == "pop" && r["value"] == "ins_lat")
         .expect("ins_lat pop dim_totals row");
-    assert_eq!(pop_total["requests"], 3);
+    assert_eq!(pop_total["requests"], 3.0);
     assert_eq!(pop_total["truncated"], false);
 
     let pop_rows: Vec<&Map<String, Value>> = summary_rows
@@ -1100,11 +1110,11 @@ fn ins_lat_keys_city_by_region_and_country() {
         .collect();
     assert_eq!(pop_rows.len(), 2);
     let ord = pop_rows.iter().find(|r| r["value"] == "ORD").unwrap();
-    assert_eq!(ord["requests"], 2);
-    assert_eq!(ord["elapsed_count"], 2);
+    assert_eq!(ord["requests"], 2.0);
+    assert_eq!(ord["elapsed_count"], 2.0);
     let dfw = pop_rows.iter().find(|r| r["value"] == "DFW").unwrap();
-    assert_eq!(dfw["requests"], 1);
-    assert_eq!(dfw["elapsed_count"], 1);
+    assert_eq!(dfw["requests"], 1.0);
+    assert_eq!(dfw["elapsed_count"], 1.0);
 }
 
 #[test]
@@ -1123,7 +1133,7 @@ fn ins_asn_counts_proxy_and_hosting() {
         .iter()
         .find(|r| r["bundle"] == "dim_totals" && r["field"] == "asn" && r["value"] == "ins_asn")
         .expect("ins_asn dim_totals row");
-    assert_eq!(total["requests"], 2);
+    assert_eq!(total["requests"], 2.0);
     assert_eq!(total["truncated"], false);
 
     let asn_rows: Vec<&Map<String, Value>> = summary_rows
@@ -1133,8 +1143,8 @@ fn ins_asn_counts_proxy_and_hosting() {
     assert_eq!(asn_rows.len(), 1);
     let row = asn_rows[0];
     assert_eq!(row["value"], "15169");
-    assert_eq!(row["requests"], 2);
-    assert_eq!(row["count"], 1);
+    assert_eq!(row["requests"], 2.0);
+    assert_eq!(row["count"], 1.0);
 }
 
 #[test]
@@ -1189,7 +1199,7 @@ fn filtered_rollups_counts_low_card_filters() {
                     && r["value"] == "filtered_rollups"
             })
             .unwrap_or_else(|| panic!("missing filtered_rollups dim_totals for {field}"));
-        assert_eq!(total["requests"], 2);
+        assert_eq!(total["requests"], 2.0);
         assert_eq!(total["truncated"], false);
     }
 
@@ -1201,14 +1211,14 @@ fn filtered_rollups_counts_low_card_filters() {
                 && r["value"] == "json"
         })
         .expect("normalized content_type row");
-    assert_eq!(ct_json["requests"], 1);
-    assert_eq!(ct_json["count"], 1);
-    assert_eq!(ct_json["hit_requests"], 1);
-    assert_eq!(ct_json["cache_hits"], 1);
-    assert_eq!(ct_json["miss_requests"], 0);
-    assert_eq!(ct_json["resp_bytes_sum"], 1000);
-    assert_eq!(ct_json["ost_total_count"], 1);
-    assert_eq!(ct_json["ost_5xx_count"], 0);
+    assert_eq!(ct_json["requests"], 1.0);
+    assert_eq!(ct_json["count"], 1.0);
+    assert_eq!(ct_json["hit_requests"], 1.0);
+    assert_eq!(ct_json["cache_hits"], 1.0);
+    assert_eq!(ct_json["miss_requests"], 0.0);
+    assert_eq!(ct_json["resp_bytes_sum"], 1000.0);
+    assert_eq!(ct_json["ost_total_count"], 1.0);
+    assert_eq!(ct_json["ost_5xx_count"], 0.0);
     assert!(hist_cell(ct_json, "ttfb_hist").is_some());
     assert!(hist_cell(ct_json, "elapsed_hist").is_some());
     assert!(hist_cell(ct_json, "rtt_hist").is_some());
@@ -1221,11 +1231,11 @@ fn filtered_rollups_counts_low_card_filters() {
             r["bundle"] == "filtered_rollups" && r["field"] == "edge" && r["value"] == "false"
         })
         .expect("edge=false row");
-    assert_eq!(edge_false["requests"], 1);
-    assert_eq!(edge_false["errors"], 1);
-    assert_eq!(edge_false["status_5xx"], 1);
-    assert_eq!(edge_false["miss_requests"], 1);
-    assert_eq!(edge_false["ost_5xx_count"], 1);
+    assert_eq!(edge_false["requests"], 1.0);
+    assert_eq!(edge_false["errors"], 1.0);
+    assert_eq!(edge_false["status_5xx"], 1.0);
+    assert_eq!(edge_false["miss_requests"], 1.0);
+    assert_eq!(edge_false["ost_5xx_count"], 1.0);
 
     // Truncation test: 20 distinct methods > cap 16 -> truncated = true
     let many: Vec<Value> = (0..20)
@@ -1241,7 +1251,7 @@ fn filtered_rollups_counts_low_card_filters() {
                 && r["value"] == "filtered_rollups"
         })
         .expect("method dim_totals");
-    assert_eq!(mtotal["requests"], 20);
+    assert_eq!(mtotal["requests"], 20.0);
     assert_eq!(mtotal["truncated"], true);
     let kept = mrows
         .iter()
@@ -1271,7 +1281,7 @@ fn shield_routes_join_edge_rid_to_shield_prid_within_a_window() {
             r["bundle"] == "dim_totals" && r["field"] == "route" && r["value"] == "shield_routes"
         })
         .expect("shield_routes dim_totals row");
-    assert_eq!(total["requests"], 3);
+    assert_eq!(total["requests"], 3.0);
     assert_eq!(total["truncated"], false);
 
     let route_rows: Vec<&Map<String, Value>> = summary_rows
@@ -1284,8 +1294,8 @@ fn shield_routes_join_edge_rid_to_shield_prid_within_a_window() {
         .iter()
         .find(|r| r["value"] == "[\"EWR\",\"IAD\"]")
         .unwrap();
-    assert_eq!(ewr_iad["requests"], 1);
-    assert_eq!(ewr_iad["errors"], 0);
+    assert_eq!(ewr_iad["requests"], 1.0);
+    assert_eq!(ewr_iad["errors"], 0.0);
     let h = hist_cell(ewr_iad, "overhead_hist").unwrap();
     assert_eq!((h.min, h.max, h.count()), (30_000, 30_000, 1));
 
@@ -1293,8 +1303,8 @@ fn shield_routes_join_edge_rid_to_shield_prid_within_a_window() {
         .iter()
         .find(|r| r["value"] == "[\"EWR\",\"ORD\"]")
         .unwrap();
-    assert_eq!(ewr_ord["requests"], 1);
-    assert_eq!(ewr_ord["errors"], 1);
+    assert_eq!(ewr_ord["requests"], 1.0);
+    assert_eq!(ewr_ord["errors"], 1.0);
     let h = hist_cell(ewr_ord, "overhead_hist").unwrap();
     assert_eq!((h.min, h.max, h.count()), (-10_000, -10_000, 1));
 
@@ -1302,8 +1312,8 @@ fn shield_routes_join_edge_rid_to_shield_prid_within_a_window() {
         .iter()
         .find(|r| r["value"] == "[\"LHR\",\"AMS\"]")
         .unwrap();
-    assert_eq!(lhr_ams["requests"], 1);
-    assert_eq!(lhr_ams["errors"], 0);
+    assert_eq!(lhr_ams["requests"], 1.0);
+    assert_eq!(lhr_ams["errors"], 0.0);
     let h = hist_cell(lhr_ams, "overhead_hist").unwrap();
     assert_eq!((h.min, h.max, h.count()), (50_000, 50_000, 1));
 }
@@ -1342,7 +1352,8 @@ fn ins_ip_win_and_ja_sketches_round_trip_and_merge_across_bundles() {
         .iter()
         .find(|r| r["bundle"] == "dim_totals" && r["field"] == "ip_win" && r["value"] == "ins_ip")
         .expect("ins_ip/ip_win dim_totals row");
-    assert_eq!(win_total["requests"], 10);
+    // `ins_ip/ip_win` drops benign IPs (no 401/403 denials or 404s), so 2.2.2.2 is omitted.
+    assert_eq!(win_total["requests"], 9.0);
     assert_eq!(win_total["truncated"], false);
 
     let win_rows: BTreeMap<String, &Map<String, Value>> = summary_rows
@@ -1350,20 +1361,23 @@ fn ins_ip_win_and_ja_sketches_round_trip_and_merge_across_bundles() {
         .filter(|r| r["bundle"] == "ins_ip" && r["field"] == "ip_win")
         .map(|r| (r["value"].as_str().unwrap().to_owned(), r))
         .collect();
-    assert_eq!(win_rows.len(), 3);
+    assert_eq!(win_rows.len(), 2);
+    assert!(!win_rows.contains_key("2.2.2.2"));
     let r1 = win_rows["1.1.1.1"];
-    assert_eq!(r1["requests"], 5);
-    assert_eq!(r1["errors"], 2);
-    assert_eq!(r1["count"], 3);
-    assert_eq!(r1["auth_attempts"], 3);
-    assert_eq!(r1["ip_total_reqs"], 7);
+    assert_eq!(r1["requests"], 5.0);
+    assert_eq!(r1["errors"], 2.0);
+    assert_eq!(r1["count"], 3.0);
+    assert_eq!(r1["auth_attempts"], 3.0);
+    assert_eq!(r1["ip_total_reqs"], 7.0);
     assert_eq!(hll_count(r1, "auth_path_sketch"), 2);
     assert_eq!(hll_count(r1, "not_found_path_sketch"), 2);
 
-    let r2 = win_rows["2.2.2.2"];
-    assert_eq!(r2["requests"], 0);
-    assert_eq!(r2["auth_attempts"], 0);
-    assert_eq!(r2["ip_total_reqs"], 1);
+    let r3 = win_rows["3.3.3.3"];
+    assert_eq!(r3["requests"], 1.0);
+    assert_eq!(r3["errors"], 1.0);
+    assert_eq!(r3["count"], 0.0);
+    assert_eq!(r3["auth_attempts"], 1.0);
+    assert_eq!(r3["ip_total_reqs"], 2.0);
 
     assert!(summary_rows
         .iter()
@@ -1384,11 +1398,11 @@ fn ins_ip_win_and_ja_sketches_round_trip_and_merge_across_bundles() {
         .iter()
         .find(|r| r["bundle"] == "ins_ip" && r["field"] == "ip_win" && r["value"] == "1.1.1.1")
         .expect("merged ip_win row");
-    assert_eq!(day_r1["requests"], 7);
-    assert_eq!(day_r1["errors"], 3);
-    assert_eq!(day_r1["count"], 4);
-    assert_eq!(day_r1["auth_attempts"], 4);
-    assert_eq!(day_r1["ip_total_reqs"], 9);
+    assert_eq!(day_r1["requests"], 7.0);
+    assert_eq!(day_r1["errors"], 3.0);
+    assert_eq!(day_r1["count"], 4.0);
+    assert_eq!(day_r1["auth_attempts"], 4.0);
+    assert_eq!(day_r1["ip_total_reqs"], 9.0);
     assert_eq!(hll_count(day_r1, "auth_path_sketch"), 3);
     assert_eq!(hll_count(day_r1, "not_found_path_sketch"), 3);
 
@@ -1543,14 +1557,14 @@ fn p2_5_insights_fields_round_trip_and_merge_across_hour_and_day_bundles() {
             r["bundle"] == "ins_ip" && r["field"] == "stale_browser" && r["value"] == "Chrome 120"
         })
         .unwrap();
-    assert_eq!(sb["requests"], 3);
+    assert_eq!(sb["requests"], 3.0);
     assert_eq!(hll_count(sb, "auth_path_sketch"), 2);
 
     let ls = day_rows
         .iter()
         .find(|r| r["bundle"] == "ins_ip" && r["field"] == "ip_ls" && r["value"] == "1.1.1.1")
         .unwrap();
-    assert_eq!(ls["requests"], 1);
+    assert_eq!(ls["requests"], 1.0);
     assert_eq!(hll_count(ls, "auth_path_sketch"), 1);
     let ls_hist = hist_cell(ls, "elapsed_hist").unwrap();
     assert_eq!(ls_hist.min, BASE);
@@ -1560,14 +1574,14 @@ fn p2_5_insights_fields_round_trip_and_merge_across_hour_and_day_bundles() {
         .iter()
         .find(|r| r["bundle"] == "ins_ip" && r["field"] == "ip_odc" && r["value"] == "1.1.1.1")
         .unwrap();
-    assert_eq!(odc["requests"], 1);
+    assert_eq!(odc["requests"], 1.0);
     assert_eq!(hll_count(odc, "auth_path_sketch"), 1);
 
     let ca = day_rows
         .iter()
         .find(|r| r["bundle"] == "ins_ip" && r["field"] == "ip_ca" && r["value"] == "1.1.1.1")
         .unwrap();
-    assert_eq!(ca["requests"], 2);
+    assert_eq!(ca["requests"], 2.0);
     assert_eq!(ca["elapsed_sum"], 420.0);
     assert_eq!(hist_cell(ca, "elapsed_hist").unwrap().max, 300);
 
@@ -1575,7 +1589,7 @@ fn p2_5_insights_fields_round_trip_and_merge_across_hour_and_day_bundles() {
         .iter()
         .find(|r| r["bundle"] == "ins_ip" && r["field"] == "ip_sh" && r["value"] == "1.1.1.1")
         .unwrap();
-    assert_eq!(sh["requests"], 2);
+    assert_eq!(sh["requests"], 2.0);
     assert_eq!(hll_count(sh, "auth_path_sketch"), 2);
 
     // rfd_ja4 excludes p_type == "hosting" (row from 2.2.2.2).
@@ -1583,7 +1597,7 @@ fn p2_5_insights_fields_round_trip_and_merge_across_hour_and_day_bundles() {
         .iter()
         .find(|r| r["bundle"] == "ins_ip" && r["field"] == "rfd_ja4" && r["value"] == "fp_res")
         .unwrap();
-    assert_eq!(rfd["requests"], 2);
+    assert_eq!(rfd["requests"], 2.0);
     assert_eq!(hll_count(rfd, "auth_path_sketch"), 1);
     assert_eq!(hll_count(rfd, "not_found_path_sketch"), 2);
 
@@ -1591,8 +1605,8 @@ fn p2_5_insights_fields_round_trip_and_merge_across_hour_and_day_bundles() {
         .iter()
         .find(|r| r["bundle"] == "ins_lat" && r["field"] == "metro_dr" && r["value"] == "501")
         .unwrap();
-    assert_eq!(metro["requests"], 2);
-    assert_eq!(metro["elapsed_count"], 2);
+    assert_eq!(metro["requests"], 2.0);
+    assert_eq!(metro["elapsed_count"], 2.0);
 
     let asn_m = day_rows
         .iter()
@@ -1600,7 +1614,7 @@ fn p2_5_insights_fields_round_trip_and_merge_across_hour_and_day_bundles() {
             r["bundle"] == "ins_lat" && r["field"] == "asn_metro" && r["value"] == "[15169,501]"
         })
         .unwrap();
-    assert_eq!(asn_m["requests"], 1);
+    assert_eq!(asn_m["requests"], 1.0);
     assert_eq!(hist_cell(asn_m, "elapsed_hist").unwrap().min, 45_000);
 
     let ct = day_rows
@@ -1611,7 +1625,7 @@ fn p2_5_insights_fields_round_trip_and_merge_across_hour_and_day_bundles() {
                 && r["value"] == r#"["residential","broadband"]"#
         })
         .unwrap();
-    assert_eq!(ct["requests"], 1);
+    assert_eq!(ct["requests"], 1.0);
 }
 
 #[test]
@@ -1646,7 +1660,7 @@ fn stale_browser_preserves_leading_zero_major_and_emits_exact_marker() {
             r["bundle"] == "ins_ip" && r["field"] == "stale_browser" && r["value"] == "Chrome 01"
         })
         .expect("Chrome 01 must remain separate from Chrome 1");
-    assert_eq!(c01["requests"], 1);
+    assert_eq!(c01["requests"], 1.0);
 
     let c1 = rows
         .iter()
@@ -1654,7 +1668,7 @@ fn stale_browser_preserves_leading_zero_major_and_emits_exact_marker() {
             r["bundle"] == "ins_ip" && r["field"] == "stale_browser" && r["value"] == "Chrome 1"
         })
         .expect("Chrome 1 must remain separate from Chrome 01");
-    assert_eq!(c1["requests"], 1);
+    assert_eq!(c1["requests"], 1.0);
 }
 
 #[test]
@@ -1747,8 +1761,8 @@ fn complete_source_coverage_pcr_ip_rsa_and_fp_cov_round_trip_and_merge() {
         .iter()
         .find(|r| r["bundle"] == "ins_url" && r["field"] == "pcr" && r["value"] == "/static/app.js")
         .expect("ins_url/pcr row for /static/app.js");
-    assert_eq!(pcr["requests"], 2);
-    assert_eq!(pcr["count"], 1);
+    assert_eq!(pcr["requests"], 2.0);
+    assert_eq!(pcr["count"], 1.0);
     assert!(rows_wa
         .iter()
         .all(|r| !(r["bundle"] == "ins_url" && r["field"] == "pcr" && r["value"] == "/api/data")));
@@ -1757,20 +1771,20 @@ fn complete_source_coverage_pcr_ip_rsa_and_fp_cov_round_trip_and_merge() {
         .iter()
         .find(|r| r["bundle"] == "ins_ip" && r["field"] == "ip_rsa" && r["value"] == "1.1.1.1")
         .expect("ins_ip/ip_rsa row for 1.1.1.1");
-    assert_eq!(rsa["requests"], 2);
-    assert_eq!(rsa["count"], 2);
+    assert_eq!(rsa["requests"], 2.0);
+    assert_eq!(rsa["count"], 2.0);
     assert_eq!(rsa["elapsed_sum"], 24576.0);
 
     let fp_ja4 = rows_wa
         .iter()
         .find(|r| r["bundle"] == "ins_ip" && r["field"] == "fp_cov" && r["value"] == "ja4")
         .expect("ins_ip/fp_cov ja4 row");
-    assert_eq!(fp_ja4["requests"], 3);
+    assert_eq!(fp_ja4["requests"], 3.0);
     let fp_ja3 = rows_wa
         .iter()
         .find(|r| r["bundle"] == "ins_ip" && r["field"] == "fp_cov" && r["value"] == "ja3")
         .expect("ins_ip/fp_cov ja3 row");
-    assert_eq!(fp_ja3["requests"], 2);
+    assert_eq!(fp_ja3["requests"], 2.0);
 
     let day_mixed = bundle::merge(
         &[wa.as_slice(), wb.as_slice()],
@@ -1787,12 +1801,12 @@ fn complete_source_coverage_pcr_ip_rsa_and_fp_cov_round_trip_and_merge() {
         .iter()
         .find(|r| r["bundle"] == "ins_url" && r["field"] == "pcr" && r["value"] == "/static/app.js")
         .unwrap();
-    assert_eq!(merged_pcr["requests"], 3);
-    assert_eq!(merged_pcr["count"], 1);
+    assert_eq!(merged_pcr["requests"], 3.0);
+    assert_eq!(merged_pcr["count"], 1.0);
     let merged_rsa = mixed_rows
         .iter()
         .find(|r| r["bundle"] == "ins_ip" && r["field"] == "ip_rsa" && r["value"] == "1.1.1.1")
         .unwrap();
-    assert_eq!(merged_rsa["requests"], 3);
+    assert_eq!(merged_rsa["requests"], 3.0);
     assert_eq!(merged_rsa["elapsed_sum"], 28672.0);
 }

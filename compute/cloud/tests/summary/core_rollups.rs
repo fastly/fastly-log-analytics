@@ -55,8 +55,8 @@ fn waterfall_keeps_download_when_origin_first_byte_is_zero() {
     assert_eq!(overview.len(), 1);
     assert_eq!(mf(overview[0], "origin_wait_sum"), Some(0.0));
     assert_eq!(mf(overview[0], "origin_download_sum"), Some(60.0));
-    assert_eq!(mi(overview[0], "waterfall_first_byte_count"), Some(1));
-    assert_eq!(mi(overview[0], "waterfall_last_byte_count"), Some(1));
+    assert_eq!(mf_exact(overview[0], "waterfall_first_byte_count"), Some(1));
+    assert_eq!(mf_exact(overview[0], "waterfall_last_byte_count"), Some(1));
 }
 
 #[test]
@@ -76,9 +76,9 @@ fn waterfall_validity_counts_survive_hour_and_day_bundles() {
     for data in [&window, &hour, &day] {
         let output = read(data);
         let overview = bundle(&output, "overview");
-        assert_eq!(mi(overview[0], "waterfall_count"), Some(4));
-        assert_eq!(mi(overview[0], "waterfall_first_byte_count"), Some(3));
-        assert_eq!(mi(overview[0], "waterfall_last_byte_count"), Some(2));
+        assert_eq!(mf_exact(overview[0], "waterfall_count"), Some(4));
+        assert_eq!(mf_exact(overview[0], "waterfall_first_byte_count"), Some(3));
+        assert_eq!(mf_exact(overview[0], "waterfall_last_byte_count"), Some(2));
         assert_eq!(mf(overview[0], "origin_download_sum"), Some(60.0));
     }
 }
@@ -101,27 +101,27 @@ fn compound_cache_states_count_by_what_actually_happened() {
     let output = read(&summary::write_summary(&[&batch(&rows)], BASE).unwrap());
     let overview = bundle(&output, "overview");
     let ov = overview[0];
-    assert_eq!(mi(ov, "hit_requests"), Some(3));
-    assert_eq!(mi(ov, "miss_requests"), Some(1));
-    assert_eq!(mi(ov, "pass_requests"), Some(1));
-    assert_eq!(mi(ov, "synth_requests"), Some(1));
-    assert_eq!(mi(ov, "origin_requests"), Some(3));
-    assert_eq!(mi(ov, "bandwidth_saved_bytes"), Some(300));
-    assert_eq!(mi(ov, "hit_elapsed_count"), Some(3));
-    assert_eq!(mi(ov, "miss_elapsed_count"), Some(1));
-    assert_eq!(mi(ov, "waterfall_count"), Some(7));
-    assert_eq!(mi(ov, "waterfall_first_byte_count"), Some(3));
-    assert_eq!(mi(ov, "waterfall_last_byte_count"), Some(3));
+    assert_eq!(mf_exact(ov, "hit_requests"), Some(3));
+    assert_eq!(mf_exact(ov, "miss_requests"), Some(1));
+    assert_eq!(mf_exact(ov, "pass_requests"), Some(1));
+    assert_eq!(mf_exact(ov, "synth_requests"), Some(1));
+    assert_eq!(mf_exact(ov, "origin_requests"), Some(3));
+    assert_eq!(mf_exact(ov, "bandwidth_saved_bytes"), Some(300));
+    assert_eq!(mf_exact(ov, "hit_elapsed_count"), Some(3));
+    assert_eq!(mf_exact(ov, "miss_elapsed_count"), Some(1));
+    assert_eq!(mf_exact(ov, "waterfall_count"), Some(7));
+    assert_eq!(mf_exact(ov, "waterfall_first_byte_count"), Some(3));
+    assert_eq!(mf_exact(ov, "waterfall_last_byte_count"), Some(3));
     assert_eq!(mf(ov, "origin_wait_sum"), Some(0.0));
     assert_eq!(mf(ov, "origin_download_sum"), Some(0.0));
     let hits: i64 = bundle(&output, "time_series")
         .iter()
-        .map(|r| mi(r, "hits").unwrap())
+        .map(|r| mf_exact(r, "hits").unwrap())
         .sum();
     assert_eq!(hits, 3);
     let misses: i64 = bundle(&output, "time_series")
         .iter()
-        .map(|r| mi(r, "miss_requests").unwrap())
+        .map(|r| mf_exact(r, "miss_requests").unwrap())
         .sum();
     assert_eq!(misses, 1);
     let classes: BTreeMap<String, i64> = bundle(&output, "value")
@@ -130,7 +130,7 @@ fn compound_cache_states_count_by_what_actually_happened() {
         .map(|r| {
             (
                 r["value"].as_str().unwrap().to_owned(),
-                mi(r, "requests").unwrap(),
+                mf_exact(r, "requests").unwrap(),
             )
         })
         .collect();
@@ -167,9 +167,9 @@ fn waterfall_origin_times_follow_the_classified_origin() {
     ];
     let output = read(&summary::write_summary(&[&batch(&rows)], BASE).unwrap());
     let ov = bundle(&output, "overview")[0];
-    assert_eq!(mi(ov, "waterfall_count"), Some(7));
-    assert_eq!(mi(ov, "waterfall_first_byte_count"), Some(4));
-    assert_eq!(mi(ov, "waterfall_last_byte_count"), Some(3));
+    assert_eq!(mf_exact(ov, "waterfall_count"), Some(7));
+    assert_eq!(mf_exact(ov, "waterfall_first_byte_count"), Some(4));
+    assert_eq!(mf_exact(ov, "waterfall_last_byte_count"), Some(3));
     assert_eq!(mf(ov, "origin_wait_sum"), Some(30.0));
     assert_eq!(mf(ov, "origin_download_sum"), Some(60.0));
 }
@@ -217,9 +217,10 @@ fn cache_state_marker_equals_each_rows_requests() {
         let rows: Vec<_> = outputs.iter().flat_map(|o| marked_rows(o, name)).collect();
         assert!(!rows.is_empty(), "{name}");
         for row in rows {
+            let req = mf_exact(row, "requests").expect("requests");
             assert_eq!(
-                mi(row, "cache_state_v2_requests"),
-                mi(row, "requests"),
+                mf_exact(row, "cache_state_v2_requests"),
+                Some(req),
                 "{name} {:?} {:?}",
                 row.get("field"),
                 row.get("value")
@@ -261,19 +262,19 @@ fn filtered_rollups_count_error_outcomes_through_bundling() {
             .into_iter()
             .find(|r| r["field"] == "method" && r["value"] == "GET")
             .expect("GET row");
-        assert_eq!(mi(row, "requests"), Some(9 * n));
-        assert_eq!(mi(row, "error_requests"), Some(4 * n));
-        assert_eq!(mi(row, "miss_requests"), Some(n));
-        assert_eq!(mi(row, "pass_requests"), Some(n));
-        assert_eq!(mi(row, "hit_requests"), Some(n));
-        assert_eq!(mi(row, "cache_state_v2_requests"), Some(9 * n));
+        assert_eq!(mf_exact(row, "requests"), Some(9 * n));
+        assert_eq!(mf_exact(row, "error_requests"), Some(4 * n));
+        assert_eq!(mf_exact(row, "miss_requests"), Some(n));
+        assert_eq!(mf_exact(row, "pass_requests"), Some(n));
+        assert_eq!(mf_exact(row, "hit_requests"), Some(n));
+        assert_eq!(mf_exact(row, "cache_state_v2_requests"), Some(9 * n));
         let ov = bundle(&output, "overview")[0];
         assert_eq!(
-            mi(ov, "origin_requests"),
+            mf_exact(ov, "origin_requests"),
             Some(
-                mi(row, "miss_requests").unwrap()
-                    + mi(row, "pass_requests").unwrap()
-                    + mi(row, "error_requests").unwrap()
+                mf_exact(row, "miss_requests").unwrap()
+                    + mf_exact(row, "pass_requests").unwrap()
+                    + mf_exact(row, "error_requests").unwrap()
             )
         );
     }
@@ -292,7 +293,12 @@ fn cache_state_marker_falls_short_of_requests_when_a_legacy_source_is_merged() {
         let output = read(data);
         marked_rows(&output, name)
             .into_iter()
-            .map(|r| (mi(r, "cache_state_v2_requests"), mi(r, "requests").unwrap()))
+            .map(|r| {
+                (
+                    mf_exact(r, "cache_state_v2_requests"),
+                    mf_exact(r, "requests").unwrap(),
+                )
+            })
             .collect()
     };
     let fresh =
@@ -340,10 +346,10 @@ fn legacy_waterfall_counts_remain_incomplete_through_bundling() {
     for data in [&hour, &day] {
         let output = read(data);
         let overview = bundle(&output, "overview");
-        let total = mi(overview[0], "waterfall_count").unwrap();
+        let total = mf_exact(overview[0], "waterfall_count").unwrap();
         assert!(total > 1);
-        assert_eq!(mi(overview[0], "waterfall_first_byte_count"), Some(1));
-        assert_eq!(mi(overview[0], "waterfall_last_byte_count"), Some(1));
+        assert_eq!(mf_exact(overview[0], "waterfall_first_byte_count"), Some(1));
+        assert_eq!(mf_exact(overview[0], "waterfall_last_byte_count"), Some(1));
     }
 }
 
@@ -388,14 +394,14 @@ fn asset_urls_rows_match_the_raw_tables() {
         .collect();
     assert_eq!(large.len(), 2);
     assert_eq!(
-        mi(
+        mf_exact(
             large["[\"/app.js\",\"JavaScript\",\"identity\"]"],
             "requests"
         ),
         Some(1)
     );
     assert_eq!(
-        mi(
+        mf_exact(
             large["[\"/app.js\",\"JavaScript\",\"identity\"]"],
             "resp_bytes_sum"
         ),
@@ -471,11 +477,11 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
         .iter()
         .enumerate()
         {
-            assert_eq!(row[*col].as_i64().unwrap() as f64, m[k], "{col}");
+            assert_eq!(exact_f64(&row[*col]) as f64, m[k], "{col}");
         }
         close(&row["ttfb_sum"], m[6]);
-        assert_eq!(row["ttfb_count"].as_i64().unwrap() as f64, m[7]);
-        assert_eq!(row["miss_requests"].as_i64().unwrap() as f64, m[8]);
+        assert_eq!(exact_f64(&row["ttfb_count"]) as f64, m[7]);
+        assert_eq!(exact_f64(&row["miss_requests"]) as f64, m[8]);
     }
 
     // overview: hit, miss, pass and synthetic by classified outcome; origin requests are the
@@ -483,35 +489,32 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
     let ov = bundle(&out, "overview");
     assert_eq!(ov.len(), 1);
     let ov = ov[0];
-    let count = |pred: &dyn Fn(&Value) -> bool| rows.iter().filter(|r| pred(r)).count() as i64;
+    let count = |pred: &dyn Fn(&Value) -> bool| rows.iter().filter(|r| pred(r)).count() as f64;
     let sum = |pred: &dyn Fn(&Value) -> bool, val: &dyn Fn(&Value) -> Option<f64>| -> f64 {
         rows.iter().filter(|r| pred(r)).filter_map(val).sum()
     };
     let is = |r: &Value, outcome: Outcome| outcome_is(s(r, "cache"), outcome);
     assert_eq!(ov["bucket"], BASE * 1000);
-    assert_eq!(ov["requests"], rows.len() as i64);
+    assert_eq!(ov["requests"], rows.len() as f64);
     assert_eq!(ov["hit_requests"], count(&|r| hit(s(r, "cache"))));
     assert_eq!(
         ov["hit_requests"],
-        series
-            .iter()
-            .map(|r| r["hits"].as_i64().unwrap())
-            .sum::<i64>()
+        series.iter().map(|r| exact_f64(&r["hits"])).sum::<i64>() as f64
     );
     assert_eq!(ov["miss_requests"], count(&|r| is(r, Outcome::Miss)));
     assert_eq!(ov["pass_requests"], count(&|r| is(r, Outcome::Pass)));
     assert_eq!(ov["synth_requests"], count(&|r| is(r, Outcome::Synthetic)));
-    assert!(ov["synth_requests"].as_i64().unwrap() > 0);
+    assert!(exact_f64(&ov["synth_requests"]) > 0);
     assert_eq!(
         ov["origin_requests"],
         count(&|r| is(r, Outcome::Miss) || is(r, Outcome::Pass) || is(r, Outcome::Error))
     );
     assert_eq!(
-        ov["bandwidth_saved_bytes"].as_i64().unwrap() as f64,
+        exact_f64(&ov["bandwidth_saved_bytes"]) as f64,
         sum(&|r| hit(s(r, "cache")), &|r| f(r, "resp_bytes"))
     );
     assert_eq!(
-        ov["total_bandwidth_bytes"].as_i64().unwrap() as f64,
+        exact_f64(&ov["total_bandwidth_bytes"]) as f64,
         sum(&|_| true, &|r| f(r, "resp_bytes"))
     );
     assert_eq!(
@@ -523,7 +526,7 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
             ov["shield_hit_requests"].clone(),
             ov["shield_total_requests"].clone()
         ),
-        (json!(0), json!(0))
+        (json!(0.0), json!(0.0))
     );
     close(
         &ov["hit_elapsed_sum"],
@@ -607,13 +610,13 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
             .map(|r| {
                 (
                     r["value"].as_str().unwrap().to_owned(),
-                    r["count"].as_i64().unwrap(),
+                    exact_f64(&r["count"]),
                 )
             })
             .collect();
         assert_eq!(&got, values, "{field}");
         let total = totals.iter().find(|r| r["field"] == *field).unwrap();
-        assert_eq!(total["count"], values.values().sum::<i64>());
+        assert_eq!(total["count"], values.values().sum::<i64>() as f64);
         assert_eq!(total["truncated"], false);
     }
     assert!(expected["edge"].contains_key("true"));
@@ -672,7 +675,7 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
             row.get("ja4").and_then(Value::as_str).map(str::to_owned),
         );
         let group = &sessions[&key];
-        assert_eq!(row["req_count"], group.len() as i64);
+        assert_eq!(row["req_count"], group.len() as f64);
         assert_eq!(
             row["first_ts"],
             group.iter().map(|r| ts_ms(r)).min().unwrap()
@@ -694,19 +697,19 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
             group
                 .iter()
                 .filter(|r| r.get("tcp_rtt").is_some_and(|v| !v.is_null()))
-                .count() as i64
+                .count() as f64
         );
         assert_eq!(
             row["edge_count"],
-            group.iter().filter(|r| r["edge"] == true).count() as i64
+            group.iter().filter(|r| r["edge"] == true).count() as f64
         );
         assert_eq!(
             row["shield_count"],
-            group.iter().filter(|r| r["edge"] == false).count() as i64
+            group.iter().filter(|r| r["edge"] == false).count() as f64
         );
         assert_eq!(
             row["total_bytes"],
-            group.iter().filter_map(|r| i(r, "resp_bytes")).sum::<i64>()
+            group.iter().filter_map(|r| i(r, "resp_bytes")).sum::<i64>() as f64
         );
     }
 
@@ -717,26 +720,26 @@ fn summary_matches_a_brute_force_computation_over_the_rows() {
             .iter()
             .filter(|r| s(r, "pop") == row["value"].as_str())
             .collect();
-        assert_eq!(row["requests"], group.len() as i64);
+        assert_eq!(row["requests"], group.len() as f64);
         assert_eq!(
             row["errors"],
             group
                 .iter()
                 .filter(|r| i(r, "status").is_some_and(|s| s >= 400 || s == 0))
-                .count() as i64
+                .count() as f64
         );
         let lat: Vec<f64> = group
             .iter()
             .filter_map(|r| f(r, "ottfb").or_else(|| f(r, "ttfb").map(|t| t * 1e6)))
             .collect();
-        assert_eq!(row["lat_us_count"], lat.len() as i64);
+        assert_eq!(row["lat_us_count"], lat.len() as f64);
         close(&row["lat_us_sum"], lat.iter().sum());
         assert_eq!(
             row["ost_5xx_count"],
             group
                 .iter()
                 .filter(|r| i(r, "ost").is_some_and(|o| o >= 500))
-                .count() as i64
+                .count() as f64
         );
     }
     assert_eq!(dims.iter().filter(|r| r["field"] == "pop").count(), 3);
@@ -759,7 +762,7 @@ fn top_k_keeps_the_most_frequent_values_and_totals_stay_exact() {
         .collect();
     assert_eq!(urls.len(), summary::TOP_K);
     assert_eq!(urls[0]["value"], "/u00000");
-    assert_eq!(urls[0]["count"], 5);
+    assert_eq!(urls[0]["count"], 5.0);
     // Ties break by value, so the cut is deterministic.
     assert_eq!(urls[3]["value"], "/u00003");
     assert_eq!(
@@ -770,7 +773,7 @@ fn top_k_keeps_the_most_frequent_values_and_totals_stay_exact() {
         .into_iter()
         .find(|r| r["field"] == "url")
         .unwrap();
-    assert_eq!(total["count"], rows.len() as i64);
+    assert_eq!(total["count"], rows.len() as f64);
     assert_eq!(total["truncated"], true);
     let ip_spread = bundle(&out, "all_fields_ip");
     assert!(
@@ -815,7 +818,7 @@ fn custom_columns_are_summarized_but_system_columns_are_not() {
         .map(|r| {
             (
                 r["field"].as_str().unwrap().to_owned(),
-                r["count"].as_i64().unwrap(),
+                exact_f64(&r["count"]),
             )
         })
         .collect();
@@ -849,7 +852,7 @@ fn custom_columns_are_summarized_but_system_columns_are_not() {
             .map(|r| {
                 (
                     r["value"].as_str().unwrap().to_owned(),
-                    r["count"].as_i64().unwrap(),
+                    exact_f64(&r["count"]),
                 )
             })
             .collect()
@@ -893,7 +896,7 @@ fn bundles_keep_a_custom_field_only_when_every_source_summarized_it() {
         bundle(&read(bytes), "field_totals")
             .into_iter()
             .find(|r| r["field"] == field)
-            .map(|r| r["count"].as_i64().unwrap())
+            .map(|r| exact_f64(&r["count"]))
     };
     let full = bundle::merge(&[&with(0), &with(WINDOW)], BASE, bundle::Unit::Hour).unwrap();
     assert_eq!(total(&full, "tenant"), Some(6));
@@ -946,7 +949,7 @@ fn bundles_keep_only_the_ip_sketches_a_page_reads() {
             .map(|r| {
                 (
                     r["value"].as_str().unwrap().to_owned(),
-                    r["count"].as_i64().unwrap(),
+                    exact_f64(&r["count"]),
                 )
             })
             .collect()
@@ -963,7 +966,7 @@ fn rows_without_a_timestamp_are_left_out() {
     let b = batch(&rows);
     assert_eq!(b.num_rows(), 2);
     let out = read(&summary::write_summary(&[&b], BASE).unwrap());
-    assert_eq!(bundle(&out, "overview")[0]["requests"], 1);
+    assert_eq!(bundle(&out, "overview")[0]["requests"], 1.0);
     assert_eq!(bundle(&out, "sessions").len(), 1);
 }
 
@@ -990,14 +993,14 @@ fn edge_score_reason_ind_summarizes_csv_tokens_alongside_waf_sig_ind() {
         .iter()
         .find(|r| r["field"] == "edge_score_reason_ind")
         .unwrap();
-    assert_eq!(esr_total["count"], 3);
+    assert_eq!(esr_total["count"], 3.0);
     let esr_values: BTreeMap<String, i64> = bundle(&out, "all_fields")
         .into_iter()
         .filter(|r| r["field"] == "edge_score_reason_ind")
         .map(|r| {
             (
                 r["value"].as_str().unwrap().to_owned(),
-                r["count"].as_i64().unwrap(),
+                exact_f64(&r["count"]),
             )
         })
         .collect();
@@ -1014,7 +1017,7 @@ fn edge_score_reason_ind_summarizes_csv_tokens_alongside_waf_sig_ind() {
         .map(|r| {
             (
                 r["value"].as_str().unwrap().to_owned(),
-                r["count"].as_i64().unwrap(),
+                exact_f64(&r["count"]),
             )
         })
         .collect();
@@ -1042,7 +1045,7 @@ fn edge_score_reason_ind_summarizes_csv_tokens_alongside_waf_sig_ind() {
         bundle(&read(bytes), "field_totals")
             .into_iter()
             .find(|r| r["field"] == field)
-            .map(|r| r["count"].as_i64().unwrap())
+            .map(|r| exact_f64(&r["count"]))
     };
     let all_new = bundle_mod::merge(&[&w1, &w2], BASE, bundle_mod::Unit::Hour).unwrap();
     assert_eq!(total_of(&all_new, "edge_score_reason_ind"), Some(2));
