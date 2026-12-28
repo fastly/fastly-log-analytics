@@ -1,0 +1,299 @@
+"""The integer-key sessions page must return exactly what the general sessions query returns."""
+
+from __future__ import annotations
+
+import random
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from backend.core.clickhouse.client import _PUB_FENCE_RE
+from backend.high_scale import sessions
+from backend.high_scale.ingest_controller.service import HighScaleService
+from backend.models.analytics import SessionsRequest
+from tests.high_scale.test_session_rollup import (
+    _SERVICE_ID,
+    _ChdbClient,
+    _isolated_chdb,
+    _make_service,
+    _seed_batch,
+    _setup_tables,
+)
+
+pytestmark = pytest.mark.no_postgres
+
+_BASE = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+_GAP_DAY_HOUR = _BASE + timedelta(hours=2)
+_IPV4 = ["198.51.100.1", "198.51.100.2", "198.51.100.20", "198.51.100.3", "9.9.9.9", "0.0.0.0", "255.255.255.255", ""]
+_IPV6 = ["2001:db8::1", "2001:db8::", "::", "::1", "::ffff:198.51.100.1", "fe80::1", "2001:db8:0:1:1:1:1:1"]
+_ODD = [
+    "198.051.100.1",
+    "1.2.3",
+    "1.2.3.4 ",
+    " 1.2.3.4",
+    "1.2.3.4:80",
+    "999.1.1.1",
+    "unknown",
+    "-",
+    "2001:DB8::1",
+    "2001:db8:0:0:0:0:0:1",
+    "::ffff:c633:6401",
+    "00.0.0.0",
+]
+_POOLS = {"ipv4": _IPV4, "ipv6": _IPV4 + _IPV6, "odd": _IPV4 + _IPV6 + _ODD}
+_JA4 = ["", "t13d1516h2_a", "t13d1516h2_b", "T13d", "q13d", "é", "it's"]
+_PAGES = [(1, 7), (2, 7), (1, 500), (9999, 7)]
+_WINDOWS = {
+    "aligned": (_BASE, _BASE + timedelta(hours=2)),
+    "whole-second": (_BASE + timedelta(minutes=2, seconds=7), _BASE + timedelta(hours=3, minutes=11, seconds=3)),
+    "sub-second": (
+        _BASE + timedelta(minutes=2, seconds=7, milliseconds=250),
+        _BASE + timedelta(hours=3, minutes=11, seconds=3, milliseconds=750),
+    ),
+    "one-edge-sub-second": (_BASE, _BASE + timedelta(hours=1, minutes=10, milliseconds=500)),
+    "short": (
+        _BASE + timedelta(minutes=32, milliseconds=117),
+        _BASE + timedelta(minutes=38, seconds=31, milliseconds=640),
+    ),
+}
+
+
+def _events(pool: list[str], seed: int, start: datetime, minutes: int, count: int) -> list[dict[str, Any]]:
+    rnd = random.Random(seed)
+    events = []
+    for _ in range(count):
+        second = rnd.choice([rnd.randrange(minutes * 60), 7 + 120, 1800, 1920, 3 + 60 * 11, 31 + 60 * 38])
+        events.append(
+            {
+                "ts": start
+                + timedelta(
+                    seconds=min(second, minutes * 60 - 1), milliseconds=rnd.choice([0, 117, 250, 639, 640, 750, 999])
+                ),
+                "client_ip": rnd.choice(pool),
+                "ja4": rnd.choice(_JA4),
+                "status": rnd.choice([200, 404, 503]),
+                "whole_second": True,
+            }
+        )
+    return events
+
+
+def _boundary_events() -> list[dict[str, Any]]:
+    """Two requests from one client exactly at, and one second past, the 30-minute session gap."""
+    return [
+        {"ts": _BASE + offset, "client_ip": ip, "ja4": "gap", "whole_second": True}
+        for ip, gap in (("203.0.113.1", 1800), ("203.0.113.2", 1801))
+        for offset in (
+            timedelta(minutes=5, milliseconds=999),
+            timedelta(minutes=5, seconds=gap),
+            timedelta(minutes=5, seconds=gap * 2, milliseconds=1),
+        )
+    ]
+
+
+@pytest.fixture(scope="module")
+def services() -> Iterator[tuple[_ChdbClient, dict[str, HighScaleService]]]:
+    from dataclasses import replace
+
+    with _isolated_chdb() as (db, _name):
+        _setup_tables(db)
+        svc, client = _make_service(db)
+        by_pool = {}
+        hidden_ids: list[str] = []
+        for n, (name, pool) in enumerate(_POOLS.items()):
+            sid = f"{_SERVICE_ID}-{name}"
+            by_pool[name] = replace(
+                svc, service_id=sid, request_watermark=replace(svc.request_watermark, service_id=sid)
+            )
+            for part in range(3):
+                _seed_batch(db, sid, f"{name}-{part}", _events(pool, n * 10 + part, _BASE, 210, 220))
+            _seed_batch(db, sid, f"{name}-gap", _boundary_events())
+            _seed_batch(
+                db, sid, f"{name}-late", _events(pool, n * 10 + 7, _GAP_DAY_HOUR, 30, 60), emit_session_rollup=False
+            )
+            hidden = _seed_batch(
+                db,
+                sid,
+                f"{name}-hidden",
+                [
+                    {"ts": _BASE + timedelta(minutes=m, seconds=2), "client_ip": "192.0.2.66", "ja4": "hidden"}
+                    for m in (35, 125, 185)
+                ],
+                emit_session_rollup=False,
+            )
+            hidden_ids.append(f"toUUID('{hidden['request']}')")
+        visible = f"batch_id NOT IN ({', '.join(hidden_ids)})"
+        client.rewrite_publication_fence = lambda sql, _params=None: _PUB_FENCE_RE.sub(visible, sql)  # type: ignore[attr-defined]
+        yield client, by_pool
+
+
+@pytest.fixture(autouse=True)
+def _real_clickhouse_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+    monkeypatch.setattr(sessions, "_enrich_paginated_sessions", lambda *_a, **_k: None)
+    monkeypatch.setattr("backend.config.load_config", _no_config)
+    sessions._session_ip_form_cache.clear()
+
+
+def _no_config(_sid: str) -> dict[str, Any]:
+    raise FileNotFoundError
+
+
+def _old_time_bounds(ts_sql: str, start_dt: datetime, end_dt: datetime, *, start: str, end: str, **_: str) -> list[str]:
+    return [
+        *([f"{ts_sql} >= {{{start}:DateTime64(3)}}"] if start_dt.microsecond else []),
+        *([f"{ts_sql} < {{{end}:DateTime64(3)}}"] if end_dt.microsecond else []),
+    ]
+
+
+def _general(svc: HighScaleService, req: SessionsRequest, window: tuple[datetime, datetime]) -> dict[str, Any]:
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(sessions, "_keyed_sessions_page", lambda *_a, **_k: None)
+        mp.setattr(sessions, "_precise_time_bounds", _old_time_bounds)
+        return _page(svc, req, window)
+
+
+def _page(svc: HighScaleService, req: SessionsRequest, window: tuple[datetime, datetime]) -> dict[str, Any]:
+    sessions._sessions_memo.cache.clear()
+    return sessions.sessions_endpoint(svc, req, window[0].isoformat(), window[1].isoformat())
+
+
+def _request(
+    sort_by: str = "session_start", sort_dir: str = "desc", page: int = 1, limit: int = 500
+) -> SessionsRequest:
+    return SessionsRequest(sort_by=sort_by, sort_dir=sort_dir, page=page, limit=limit)
+
+
+def _page_queries(client: _ChdbClient) -> list[str]:
+    """Which page queries ran: the IPv4 key, the IPv6 key, or the general query."""
+    kinds = []
+    for sql in client.calls:
+        if "/* sessions:page */" in sql:
+            kinds.append("general" if "jd[jid]" not in sql else "ipv6" if "ip128" in sql else "ipv4")
+    client.calls.clear()
+    return kinds
+
+
+def _setup_reads(monkeypatch: pytest.MonkeyPatch, table: str, window: str) -> None:
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1" if table == "v2" else "0")
+    monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0" if window == "short" else "1")
+
+
+_CASES = [
+    (table, window, pool)
+    for table in ("v1", "v2")
+    for window in _WINDOWS
+    for pool in _POOLS
+    if not (table == "v2" and window == "short")
+]
+
+
+@pytest.mark.parametrize(("table", "window", "pool"), _CASES)
+def test_page_matches_general_query(
+    services: tuple[_ChdbClient, dict[str, HighScaleService]],
+    monkeypatch: pytest.MonkeyPatch,
+    table: str,
+    window: str,
+    pool: str,
+) -> None:
+    client, by_pool = services
+    svc, span = by_pool[pool], _WINDOWS[window]
+    _setup_reads(monkeypatch, table, window)
+    for sort_by in sorted(sessions._INDEX_FAST_SORTS):
+        for sort_dir in ("asc", "desc"):
+            for page, limit in _PAGES:
+                req = _request(sort_by, sort_dir, page, limit)
+                expected = _general(svc, req, span)
+                client.calls.clear()
+                assert _page(svc, req, span) == expected, (sort_by, sort_dir, page, limit)
+                assert bool(expected["sessions"]) == (page != 9999)
+                ran = _page_queries(client)
+                if window == "short" and pool != "ipv4":
+                    assert ran == ["general"]
+                else:
+                    form = "ipv4" if pool == "ipv4" else "ipv6"
+                    assert ran == ([form] if page != 9999 else [form, "general"])
+                assert expected["total"] > 20
+                assert "192.0.2.66" not in {row["ip"] for row in expected["sessions"]}
+
+
+def test_forms_widen_when_the_sample_missed_an_address(
+    services: tuple[_ChdbClient, dict[str, HighScaleService]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, by_pool = services
+    monkeypatch.setattr(sessions, "_session_ip_form_probe_sql", lambda _s: "SELECT 0 AS has_ipv6")
+    for table in ("v1", "v2"):
+        for window, pool, first, second in (
+            ("whole-second", "ipv6", ["ipv4", "ipv6"], ["ipv6"]),
+            ("whole-second", "odd", ["ipv4", "ipv6"], ["ipv6"]),
+            ("short", "ipv6", ["ipv4", "general"], ["general"]),
+            ("short", "odd", ["ipv4", "general"], ["general"]),
+        ):
+            if table == "v2" and window == "short":
+                continue
+            _setup_reads(monkeypatch, table, window)
+            sessions._session_ip_form_cache.clear()
+            expected = _general(by_pool[pool], _request(), _WINDOWS[window])
+            client.calls.clear()
+            for ran in (first, second):
+                assert _page(by_pool[pool], _request(), _WINDOWS[window]) == expected
+                assert _page_queries(client) == ran, (table, window, pool)
+
+
+@pytest.mark.parametrize(("window", "pool"), [("whole-second", "ipv4"), ("whole-second", "ipv6"), ("short", "ipv4")])
+def test_ja4_missing_from_the_inline_list_uses_general_query(
+    services: tuple[_ChdbClient, dict[str, HighScaleService]], monkeypatch: pytest.MonkeyPatch, window: str, pool: str
+) -> None:
+    client, by_pool = services
+    _setup_reads(monkeypatch, "v1", window)
+    expected = _general(by_pool[pool], _request(), _WINDOWS[window])
+    monkeypatch.setattr(sessions, "_MAX_INLINE_JA4", 3)
+    client.calls.clear()
+    assert _page(by_pool[pool], _request(), _WINDOWS[window]) == expected
+    assert _page_queries(client) == [pool, "general"]
+    monkeypatch.setattr(sessions, "_MAX_INLINE_JA4", 100)
+    assert _page(by_pool[pool], _request(), _WINDOWS[window]) == expected
+    assert _page_queries(client) == [pool]
+
+
+@pytest.mark.parametrize("window", ["aligned", "short"])
+def test_gap_span_empty_window_and_flags(
+    services: tuple[_ChdbClient, dict[str, HighScaleService]], monkeypatch: pytest.MonkeyPatch, window: str
+) -> None:
+    client, by_pool = services
+    svc = by_pool["ipv4"]
+    _setup_reads(monkeypatch, "v1", window)
+    start, end = _WINDOWS[window]
+
+    gap_window = (start, _GAP_DAY_HOUR + timedelta(hours=1))
+    assert _page(svc, _request(), gap_window) == _general(svc, _request(), gap_window)
+
+    empty = (start + timedelta(days=30), end + timedelta(days=30))
+    assert _page(svc, _request(), empty) == _general(svc, _request(), empty)
+
+    for fields in (["ja4"], ["status"]):
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+        monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg, fields=fields: fields)
+        client.calls.clear()
+        got = _page(svc, _request(), (start, end))
+        assert _page_queries(client) == ["ipv4"]
+        assert got == _general(svc, _request(), (start, end))
+
+
+def test_canonical_ipv4_check_agrees_with_reprinting_the_address(
+    services: tuple[_ChdbClient, dict[str, HighScaleService]],
+) -> None:
+    client, _ = services
+    rnd = random.Random(5)
+    octets = ["0", "00", "1", "01", "001", "9", "10", "010", "99", "099", "100", "255", "256", "", " 1", "1 "]
+    texts = [".".join(rnd.choice(octets) for _ in range(rnd.choice([3, 4, 4, 4, 4, 5]))) for _ in range(4000)]
+    values = ", ".join(f"'{t}'" for t in [*texts, *_IPV4, *_IPV6, *_ODD])
+    ip4 = "IPv4StringToNumOrDefault(client_ip)"
+    rows = client.execute(
+        f"SELECT client_ip, {sessions._canonical_ipv4_sql(ip4)} AS got, IPv4NumToString({ip4}) = client_ip AS want "
+        f"FROM (SELECT arrayJoin([{values}]) AS client_ip)"
+    )
+    assert [r["client_ip"] for r in rows if r["got"] != r["want"]] == []
+    assert {int(r["want"]) for r in rows} == {0, 1}
