@@ -9,12 +9,13 @@ import { editSummaryRows } from "./dashboard/summary-layout-fixture";
 import { fixtureSource } from "./dashboard/test-fixtures";
 import { executePerformanceAggregates, type PerfTopAsnItem, type PerfTopUrlItem } from "./performance";
 import {
+  FILTERED_PERFORMANCE_SUMMARY_SPEC,
   PERFORMANCE_SUMMARY_SPEC,
   performanceAggregatesFromRollup,
   performanceFromRollup,
   performanceRollupEligible,
 } from "./performance-rollup";
-import { PERFORMANCE_RESIDUAL } from "./performance-residual";
+import { createPerformanceFilteredResidual, PERFORMANCE_RESIDUAL } from "./performance-residual";
 
 const HOUR = 3_600_000;
 const T0 = FIXTURE_START * 1000;
@@ -466,7 +467,40 @@ describe("performanceFromRollup", () => {
       end_time: Math.floor(T0 / 3_600_000) * 3_600_000 + 3_600_000,
       sections: ["waterfall"],
       filters: { status: { mode: "include", values: ["200"] } },
+    }))).toBe(true);
+    for (const bad of [
+      { status: { mode: "include", values: ["200", "404"] } },
+      { status: { mode: "exclude", values: ["200"] } },
+      { status: { mode: "include", values: ["2*"] } },
+      { status: { mode: "include", values: ["ok"] } },
+      { status: { mode: "include", values: ["200"] }, pop: { mode: "include", values: ["IAD"] } },
+    ]) {
+      expect(performanceRollupEligible("/api/performance/aggregates", body({
+        sections: ["waterfall"],
+        filters: bad,
+      })), JSON.stringify(bad)).toBe(false);
+    }
+    expect(performanceRollupEligible("/api/performance/aggregates", body({
+      sections: ["waterfall"],
+      filters: { status: { mode: "include", values: ["200"] } },
+      custom_filters: { response_1: { mode: "include", values: ["vip"] } },
     }))).toBe(false);
+  });
+
+  it("scopes FILTERED_PERFORMANCE_SUMMARY_SPEC to isolated filtered_perf groups with 512 KiB wholeBelowBytes", () => {
+    expect(FILTERED_PERFORMANCE_SUMMARY_SPEC.wholeBelowBytes).toBe(512 * 1024);
+    expect([...FILTERED_PERFORMANCE_SUMMARY_SPEC.groups].sort()).toEqual([
+      "dim_totals",
+      "filtered_perf",
+      "filtered_perf_series",
+    ]);
+    expect([...(FILTERED_PERFORMANCE_SUMMARY_SPEC.only.get("elapsed_hist") ?? [])]).toEqual(["filtered_perf"]);
+    expect([...(FILTERED_PERFORMANCE_SUMMARY_SPEC.only.get("waterfall_count") ?? [])].sort()).toEqual([
+      "filtered_perf",
+      "filtered_perf_series",
+    ]);
+    expect(FILTERED_PERFORMANCE_SUMMARY_SPEC.columns.has("sample_key")).toBe(false);
+    expect(FILTERED_PERFORMANCE_SUMMARY_SPEC.columns.has("ottfb_us")).toBe(false);
   });
 
   it("scopes heavy summary columns to only their owning row groups and omits sample", () => {
@@ -537,5 +571,235 @@ describe("performanceFromRollup", () => {
       const f = RAW.find((r) => r.key === key)!;
       return Date.parse(f.start) < legacyEnd && Date.parse(f.end) > legacyStart;
     })).toBe(true);
+  });
+});
+
+async function appendFilteredPerfRows(
+  buffer: ArrayBuffer,
+  rollup: Rollup,
+  bucketMs: number,
+  options?: { drop?: boolean; truncate?: readonly string[]; staleCache?: boolean },
+): Promise<ArrayBuffer> {
+  if (options?.drop) return buffer;
+  const extras: Record<string, unknown>[] = [];
+  const stale = options?.staleCache === true;
+  const truncSet = new Set(options?.truncate ?? []);
+  const pushTotal = (bundle: string, field: string, requests: number) => {
+    extras.push({
+      bundle: "dim_totals",
+      bucket: new Date(bucketMs),
+      field,
+      value: bundle,
+      requests: BigInt(requests),
+      truncated: truncSet.has(`${bundle}/${field}`),
+    });
+  };
+  for (const field of ["status:url", "status:asn", "status:ttl_bucket"] as const) {
+    const entries = [...(rollup.filteredPerf?.get(field) ?? [])];
+    let total = 0;
+    for (const [key, agg] of entries) {
+      total += agg.requests;
+      const cacheV2 = stale ? Math.max(0, agg.requests - 1) : agg.requests;
+      extras.push({
+        bundle: "filtered_perf",
+        bucket: new Date(bucketMs),
+        field,
+        value: key,
+        requests: BigInt(agg.requests),
+        cache_state_v2_requests: BigInt(cacheV2),
+        ...(field === "status:ttl_bucket"
+          ? {}
+          : {
+              elapsed_sum: agg.elapsedSum,
+              elapsed_count: BigInt(agg.elapsedCount),
+              ...(agg.hists.elapsed ? { elapsed_hist: agg.hists.elapsed.toBytes() } : {}),
+            }),
+      });
+    }
+    pushTotal("filtered_perf", field, total);
+  }
+  let wfTotal = 0;
+  for (const [key, wf] of rollup.filteredPerfWaterfall ?? []) {
+    wfTotal += wf.count;
+    extras.push({
+      bundle: "filtered_perf",
+      bucket: new Date(bucketMs),
+      field: "status:waterfall",
+      value: key,
+      requests: BigInt(wf.requests),
+      cache_state_v2_requests: BigInt(stale ? Math.max(0, wf.requests - 1) : wf.requests),
+      waterfall_count: BigInt(wf.count),
+      waterfall_first_byte_count: BigInt(wf.firstByteCount),
+      waterfall_last_byte_count: BigInt(wf.lastByteCount),
+      edge_processing_sum: wf.edgeProcessing,
+      origin_wait_sum: wf.originWait,
+      origin_download_sum: wf.originDownload,
+      client_download_sum: wf.clientDownload,
+    });
+  }
+  pushTotal("filtered_perf", "status:waterfall", wfTotal);
+  let seriesTotal = 0;
+  for (const [key, buckets] of rollup.filteredPerfSeries ?? []) {
+    for (const [t, wf] of buckets) {
+      seriesTotal += wf.count;
+      extras.push({
+        bundle: "filtered_perf_series",
+        bucket: new Date(t),
+        field: "status:waterfall",
+        value: key,
+        requests: BigInt(wf.requests),
+        cache_state_v2_requests: BigInt(stale ? Math.max(0, wf.requests - 1) : wf.requests),
+        waterfall_count: BigInt(wf.count),
+        waterfall_first_byte_count: BigInt(wf.firstByteCount),
+        waterfall_last_byte_count: BigInt(wf.lastByteCount),
+        edge_processing_sum: wf.edgeProcessing,
+        origin_wait_sum: wf.originWait,
+        origin_download_sum: wf.originDownload,
+        client_download_sum: wf.clientDownload,
+      });
+    }
+  }
+  pushTotal("filtered_perf_series", "status:waterfall", seriesTotal);
+  return editSummaryRows(buffer, (rows) => [...rows, ...extras]);
+}
+
+describe("filtered_perf status rollup vs raw DuckDB", () => {
+  const engine = new ParquetEngine();
+  const lease = engine.lease([]);
+  const status200 = { status: { mode: "include", values: ["200"] } };
+
+  beforeAll(async () => {
+    for (const file of RAW) {
+      await lease.ingestFile(file.key, `${file.key}.parquet`, BUFFERS[file.key], undefined, undefined, "request", {
+        deferView: true,
+      });
+    }
+    await lease.publishView();
+  }, 60_000);
+
+  afterAll(async () => {
+    lease.release();
+    await engine.reset();
+  });
+
+  async function buildFilteredWindows(
+    perWindow?: (idx: number) => { drop?: boolean; truncate?: readonly string[]; staleCache?: boolean } | undefined,
+  ) {
+    const buffers = { ...BUFFERS };
+    const winFiles: ManifestFile[] = [];
+    for (let idx = 0; idx < WINDOWS.length; idx++) {
+      const win = WINDOWS[idx];
+      const wStart = Date.parse(win.start);
+      const wEnd = Date.parse(win.end);
+      const acc = createPerformanceFilteredResidual("200").accumulate(wStart, wEnd);
+      for (const raw of RAW) {
+        if (Date.parse(raw.start) < wEnd && Date.parse(raw.end) > wStart) {
+          await acc.add(BUFFERS[raw.key]);
+        }
+      }
+      const next = await appendFilteredPerfRows(BUFFERS[win.key], acc.finish(), wStart, perWindow?.(idx));
+      buffers[win.key] = next;
+      winFiles.push({ ...win, size: next.byteLength });
+    }
+    return { buffers, winFiles };
+  }
+
+  it("matches raw DuckDB exactly for counts, averages, TTL buckets, waterfall, and scatter: []", async () => {
+    const sections = ["top_urls", "top_asns", "ttl_dist", "waterfall", "scatter"] as const;
+    const reqBody = body({ sections: [...sections], sort_by: "avg", filters: status200 });
+    const want = await executePerformanceAggregates(reqBody as never, lease.readContext());
+    const { buffers, winFiles } = await buildFilteredWindows();
+    const s = fixtureSource([fixturePage(RAW)], buffers, { json: [], files: [] }, [fixturePage(winFiles)]);
+    const got = await performanceFromRollup("/api/performance/aggregates", reqBody, s);
+    expect(got).not.toBeNull();
+    expect(s.log.files.every((key) => winFiles.some((f) => f.key === key))).toBe(true);
+    expect(got!.scatter).toEqual([]);
+    expect(got!.ttl_dist).toEqual(want.ttl_dist);
+    expect(got!.waterfall).toMatchObject({
+      avg: want.waterfall!.avg,
+      total_requests: want.waterfall!.total_requests,
+      first_byte_requests: want.waterfall!.first_byte_requests,
+      last_byte_requests: want.waterfall!.last_byte_requests,
+    });
+    expect(got!.waterfall!.timeseries!.reduce((sum, pt) => sum + pt.total_requests, 0)).toBe(want.waterfall!.total_requests);
+    expect(got!.top_urls!.map((r) => [r.url, r.requests, r.avg])).toEqual(
+      want.top_urls!.map((r) => [r.url, r.requests, r.avg]),
+    );
+    expect(got!.top_asns!.map((r) => [r.asn, r.requests, r.avg])).toEqual(
+      want.top_asns!.map((r) => [r.asn, r.requests, r.avg]),
+    );
+    const rawUrls = new Map(want.top_urls!.map((r) => [r.url, r]));
+    for (const row of got!.top_urls!) {
+      for (const q of ["p50", "p95", "p99"] as const) near(row[q], rawUrls.get(row.url)![q]);
+    }
+    expect(got!._approx).toBe(true);
+    expect(got!.rollup.lower_bound).toEqual([]);
+  });
+
+  it("returns null when no summary has filtered_perf, and falls back to residual only for one missing slice", async () => {
+    const reqBody = body({ sections: ["top_urls", "top_asns", "ttl_dist", "waterfall"], sort_by: "avg", filters: status200 });
+    const missingAll = fixtureSource([fixturePage(RAW)], BUFFERS, { json: [], files: [] }, [fixturePage(WINDOWS)]);
+    expect(await performanceFromRollup("/api/performance/aggregates", reqBody, missingAll)).toBeNull();
+
+    const { buffers, winFiles } = await buildFilteredWindows((idx) => (idx === 0 ? { drop: true } : undefined));
+    const s = fixtureSource([fixturePage(RAW)], buffers, { json: [], files: [] }, [fixturePage(winFiles)]);
+    const got = await performanceFromRollup("/api/performance/aggregates", reqBody, s);
+    expect(got).not.toBeNull();
+    const want = await executePerformanceAggregates(reqBody as never, lease.readContext());
+    expect(got!.ttl_dist).toEqual(want.ttl_dist);
+    expect(got!.waterfall!.total_requests).toBe(want.waterfall!.total_requests);
+    expect(got!.top_urls!.map((r) => [r.url, r.requests, r.avg])).toEqual(
+      want.top_urls!.map((r) => [r.url, r.requests, r.avg]),
+    );
+    const missStart = Date.parse(winFiles[0].start);
+    const missEnd = Date.parse(winFiles[0].end);
+    const readRaw = s.log.files.filter((key) => RAW.some((f) => f.key === key));
+    expect(readRaw.length).toBeGreaterThan(0);
+    expect(readRaw.every((key) => {
+      const f = RAW.find((r) => r.key === key)!;
+      return Date.parse(f.start) < missEnd && Date.parse(f.end) > missStart;
+    })).toBe(true);
+  });
+
+  it("rejects status overflow and stale cache rows, while marking URL/ASN truncation as lower_bound", async () => {
+    const wfReq = body({ sections: ["waterfall", "ttl_dist"], filters: status200 });
+    const overflowWf = await buildFilteredWindows(() => ({ truncate: ["filtered_perf/status:waterfall"] }));
+    const sOverflow = fixtureSource([fixturePage(RAW)], overflowWf.buffers, { json: [], files: [] }, [fixturePage(overflowWf.winFiles)]);
+    expect(await performanceFromRollup("/api/performance/aggregates", wfReq, sOverflow)).toBeNull();
+
+    const stale = await buildFilteredWindows(() => ({ staleCache: true }));
+    const sStale = fixtureSource([fixturePage(RAW)], stale.buffers, { json: [], files: [] }, [fixturePage(stale.winFiles)]);
+    expect(await performanceFromRollup("/api/performance/aggregates", wfReq, sStale)).toBeNull();
+
+    const topTrunc = await buildFilteredWindows(() => ({ truncate: ["filtered_perf/status:url", "filtered_perf/status:asn"] }));
+    const sTopTrunc = fixtureSource([fixturePage(RAW)], topTrunc.buffers, { json: [], files: [] }, [fixturePage(topTrunc.winFiles)]);
+    const got = await performanceFromRollup(
+      "/api/performance/aggregates",
+      body({ sections: ["top_urls", "top_asns", "waterfall"], filters: status200 }),
+      sTopTrunc,
+    );
+    expect(got).not.toBeNull();
+    expect(got!.rollup.lower_bound).toEqual(["top_urls.requests", "top_asns.requests"]);
+
+    const urlOnlyOverflow = await buildFilteredWindows(() => ({
+      truncate: ["filtered_perf/status:url", "filtered_perf/status:waterfall"],
+    }));
+    const sUrlOverflow = fixtureSource([fixturePage(RAW)], urlOnlyOverflow.buffers, { json: [], files: [] }, [fixturePage(urlOnlyOverflow.winFiles)]);
+    expect(await performanceFromRollup(
+      "/api/performance/aggregates",
+      body({ sections: ["top_urls"], filters: status200 }),
+      sUrlOverflow,
+    )).toBeNull();
+  });
+
+  it("answers scatter-only filtered requests with empty scatter without scanning raw", async () => {
+    const s = fixtureSource([fixturePage(RAW)], BUFFERS, { json: [], files: [] }, [fixturePage(WINDOWS)]);
+    const got = await performanceFromRollup(
+      "/api/performance/aggregates",
+      body({ sections: ["scatter"], filters: status200 }),
+      s,
+    );
+    expect(got?.scatter).toEqual([]);
+    expect(s.log.files.filter((key) => RAW.some((f) => f.key === key))).toEqual([]);
   });
 });
