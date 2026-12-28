@@ -1646,7 +1646,6 @@ def test_field_values_partial_minute_splits_rollup_and_edge_facts(monkeypatch: p
     assert [(v.value, v.count) for v in fv_search.values] == [("/api/v1", 3)]
     assert not any("FROM request_aggregates" in s for s, _ in seen)
     assert any("FROM request_facts" in s and "edge_0_s" not in p for s, p in seen)
-
     # Sub-minute window with no full-minute interior falls back cleanly to request_facts.
     seen.clear()
     field_values(
@@ -1657,3 +1656,206 @@ def test_field_values_partial_minute_splits_rollup_and_edge_facts(monkeypatch: p
     )
     assert not any("FROM request_aggregates" in s for s, _ in seen)
     assert any("FROM request_facts" in s and "edge_0_s" not in p for s, p in seen)
+
+
+@pytest.mark.no_postgres
+def test_source_extents_caches_stale_unpublished_batches_and_skips_empty_domains(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from backend.core.clickhouse.client import bump_batch_delete_generation
+    from backend.high_scale import dashboard as hs_dashboard
+
+    hs_dashboard._stale_unpublished_extents.clear()
+    stale_bid = str(UUID(int=101))
+    empty_stale_bid = str(UUID(int=102))
+    active_bid = str(UUID(int=103))
+    version = 1
+    calls: list[str] = []
+
+    class _RealLikeClient:
+        _http = SimpleNamespace(_transport=object())
+        _pub_fence_stale_s = 300
+
+        def execute(self, sql: str, params=None):  # noqa: ARG002
+            calls.append(sql)
+            if "FROM high_scale_batch_publications" in sql and "is_stale" in sql:
+                return [
+                    {"domain": "request", "batch_id": stale_bid, "latest_version": version, "is_stale": 1},
+                    {"domain": "request", "batch_id": empty_stale_bid, "latest_version": 1, "is_stale": 1},
+                    {"domain": "request", "batch_id": active_bid, "latest_version": 1, "is_stale": 0},
+                ]
+            if ":stale:request" in sql:
+                return [
+                    {
+                        "batch_id_str": stale_bid,
+                        "total_rows": 4,
+                        "earliest_log_at": "2026-12-28T05:00:00+00:00",
+                        "latest_log_at": "2026-12-28T05:05:00+00:00",
+                    }
+                ]
+            if "UNION ALL" in sql:
+                return [
+                    {
+                        "domain": "request",
+                        "part": "all",
+                        "total_rows": 100,
+                        "earliest_log_at": "2026-12-28T04:00:00+00:00",
+                        "latest_log_at": "2026-12-28T06:00:00+00:00",
+                    },
+                    {"domain": "request", "part": "pending", "total_rows": 0},
+                    {
+                        "domain": "request",
+                        "part": "unpublished",
+                        "total_rows": 6,
+                        "earliest_log_at": "2026-12-28T05:50:00+00:00",
+                        "latest_log_at": "2026-12-28T05:55:00+00:00",
+                    },
+                    {"domain": "rum_vitals", "part": "all", "total_rows": 0},
+                ]
+            return []
+
+    client = _RealLikeClient()
+    sources = [
+        hs_dashboard._ExtentSource("request", "request_facts", "request"),
+        hs_dashboard._ExtentSource("rum_vitals", "rum_vitals_facts", "rum_vitals"),
+    ]
+    first = hs_dashboard._source_extents(client, "svc-ext", sources, tag="t1")
+    assert first["request"] == (90, "2026-12-28T04:00:00+00:00", "2026-12-28T06:00:00+00:00")
+    assert first["rum_vitals"] == (0, None, None)
+    main_sql = next(s for s in calls if "UNION ALL" in s)
+    # rum_vitals has no non-visible batches, so no unpublished branch touches rum_vitals_facts.
+    assert "SELECT 'rum_vitals' AS domain, 'unpublished' AS part" not in main_sql
+    # active batch is queried live; stale batches are fetched once and cached.
+    assert active_bid in main_sql and stale_bid not in main_sql
+    assert len([s for s in calls if ":stale:request" in s]) == 1
+
+    # Second call hits stale cache for both non-empty and empty stale batches.
+    calls.clear()
+    second = hs_dashboard._source_extents(client, "svc-ext", sources, tag="t2")
+    assert second == first
+    assert [s for s in calls if ":stale:request" in s] == []
+
+    # Bumping manifest_version invalidates only that stale batch.
+    version = 2
+    calls.clear()
+    hs_dashboard._source_extents(client, "svc-ext", sources, tag="t3")
+    stale_q = [s for s in calls if ":stale:request" in s]
+    assert len(stale_q) == 1
+    assert stale_bid in stale_q[0] and empty_stale_bid not in stale_q[0]
+
+    # Bumping batch_delete_generation invalidates all cached stale extents.
+    bump_batch_delete_generation()
+    calls.clear()
+    hs_dashboard._source_extents(client, "svc-ext", sources, tag="t4")
+    stale_q2 = [s for s in calls if ":stale:request" in s]
+    assert len(stale_q2) == 1
+    assert stale_bid in stale_q2[0] and empty_stale_bid in stale_q2[0]
+
+
+@pytest.mark.no_postgres
+def test_aggregates_batch_splits_client_ip_with_grouping_sets_on_chdb(monkeypatch) -> None:
+    import json
+    import re
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    chdb = pytest.importorskip("chdb.session")
+    from backend.high_scale import dashboard as hs_dashboard
+
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    b_vis, b_pend = str(UUID(int=201)), str(UUID(int=202))
+    session = chdb.Session()
+    try:
+        for tbl in ("high_scale_batch_publications", "request_aggregates_v2"):
+            session.query(f"DROP TABLE IF EXISTS {tbl}")
+        session.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "batch_id String, service_id LowCardinality(String), domain LowCardinality(String), "
+            "generation String, publication_state Enum8('pending' = 1, 'visible' = 2), "
+            "manifest_version UInt64"
+            ") ENGINE = ReplacingMergeTree(manifest_version) "
+            "ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        session.query(
+            "CREATE TABLE request_aggregates_v2 ("
+            "service_id LowCardinality(String), bucket_start DateTime('UTC'), "
+            "dimension LowCardinality(String), value String, request_count UInt64, "
+            "batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2)"
+            ") ENGINE = MergeTree ORDER BY (service_id, dimension, bucket_start, value, batch_id)"
+        )
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{b_vis}', 'svc-ip', 'request_aggregate', '1', 'visible', 1), "
+            f"('{b_pend}', 'svc-ip', 'request_aggregate', '1', 'pending', 1)"
+        )
+        session.query(
+            "INSERT INTO request_aggregates_v2 VALUES "
+            f"('svc-ip', '2026-12-28 05:10:00', 'client_ip', '1.1.1.1', 5, '{b_vis}', 'visible'), "
+            f"('svc-ip', '2026-12-28 05:20:00', 'client_ip', '1.1.1.1', 7, '{b_vis}', 'visible'), "
+            f"('svc-ip', '2026-12-28 05:15:00', 'client_ip', '2.2.2.2', 9, '{b_vis}', 'visible'), "
+            f"('svc-ip', '2026-12-28 05:15:00', 'client_ip', '3.3.3.3', 4, '{b_vis}', 'visible'), "
+            f"('svc-ip', '2026-12-28 05:15:00', 'client_ip', '9.9.9.9', 99, '{b_pend}', 'visible'), "
+            f"('svc-ip', '2026-12-28 05:15:00', 'url', '/home', 25, '{b_vis}', 'visible')"
+        )
+        seen_sql: list[str] = []
+
+        class _ChdbRealLikeClient:
+            _http = SimpleNamespace(_transport=object())
+
+            def execute(self, sql: str, params=None):
+                seen_sql.append(sql)
+                rendered = sql
+                for key, val in (params or {}).items():
+                    if hasattr(val, "strftime"):
+                        lit = f"'{val.strftime('%Y-%m-%d %H:%M:%S')}'"
+                    else:
+                        lit = "'" + str(val).replace("'", "\\'") + "'"
+                    rendered = re.sub(rf"\{{{key}:[^}}]+\}}", lit, rendered)
+                return list(json.loads(str(session.query(rendered, "JSON")))["data"])
+
+        other_dims_seen: list[list[str]] = []
+
+        def _fake_other_batch(_client, *, dimensions, **_kw):
+            other_dims_seen.append(list(dimensions))
+            return {d: SimpleNamespace(top_values=(("/home", 25),), request_count=25) for d in dimensions}
+
+        monkeypatch.setattr(hs_dashboard, "query_clickhouse_aggregates_batch", _fake_other_batch)
+        svc = HighScaleService(
+            service_id="svc-ip",
+            client=_ChdbRealLikeClient(),
+            cursor_secret=b"secret",
+            request_watermark=_watermark(),
+        )
+        out = hs_dashboard._aggregates_batch(
+            svc,
+            start_time="2026-12-28T05:00:00+00:00",
+            end_time="2026-12-28T06:00:00+00:00",
+            fields=["ip", "url"],
+            watermark=_watermark(),
+            limits={"ip": 2},
+        )
+        assert other_dims_seen == [["url"]]
+        assert len(seen_sql) == 1
+        assert "GROUP BY GROUPING SETS ((value), ())" in seen_sql[0]
+        assert "LIMIT 2 BY _g" in seen_sql[0]
+        # Exact total includes 3.3.3.3 (4) even with limit=2, and excludes pending batch (99).
+        assert out["ip"].request_count == 25
+        assert out["ip"].top_values == (("1.1.1.1", 12), ("2.2.2.2", 9))
+        assert out["url"].top_values == (("/home", 25),)
+
+        # Empty service returns 0 total and empty top_values cleanly.
+        empty_resp = hs_dashboard._query_client_ip_aggregate(
+            _ChdbRealLikeClient(),
+            service_id="svc-none",
+            start=None,
+            end=None,
+            watermark=_watermark(),
+            limit=2,
+        )
+        assert empty_resp.request_count == 0
+        assert empty_resp.top_values == ()
+    finally:
+        for tbl in ("high_scale_batch_publications", "request_aggregates_v2"):
+            session.query(f"DROP TABLE IF EXISTS {tbl}")
+        session.close()

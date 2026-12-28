@@ -10,11 +10,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Literal
+from uuid import UUID
 
 from backend.core.cache_state import ch_outcome_in, ch_ratio
 from backend.core.catalog import VALID_NAME_RE, get_hs_dashboard_bucket_groups
 from backend.core.clickhouse import ClickHouseError
-from backend.core.clickhouse.client import has_non_publication_subquery
+from backend.core.clickhouse.client import batch_delete_generation, has_non_publication_subquery
 from backend.core.clickhouse.constants import (
     REQUEST_FACTS_TABLE,
     REQUEST_FACTS_V2_STRING_CF_KEYS,
@@ -50,6 +51,8 @@ from backend.high_scale._common import (
 )
 from backend.high_scale.aggregate_query import (
     AggregateRequest,
+    AggregateResponse,
+    _aggregate_response,
     _hourly_edge_time_clause,
     can_use_hourly_rollup,
     hourly_rollup_params,
@@ -223,10 +226,195 @@ def _every_row_extent(src: _ExtentSource) -> str:
     )
 
 
+_STALE_UNPUBLISHED_DIRECT_THRESHOLD = 25
+_ACTIVE_UNPUBLISHED_LITERAL_LIMIT = 250
+_stale_unpublished_extents: BoundedTTLCache[tuple[int, str, str, int, str, int], tuple[int, str | None, str | None]] = (
+    BoundedTTLCache(maxsize=8192, ttl_seconds=300.0)
+)
+CacheRegistry.register("high_scale.dashboard._stale_unpublished_extents", _stale_unpublished_extents)
+
+
+def _fetch_non_visible_batches(
+    client: Any, source_id: str, domains: Sequence[str]
+) -> dict[str, dict[str, tuple[int, bool]]] | None:
+    if not domains:
+        return {}
+    stale_s = max(300, int(getattr(client, "_pub_fence_stale_s", 300)))
+    dom_params = {f"nv_dom_{i}": dom for i, dom in enumerate(sorted(set(domains)))}
+    dom_in = ", ".join(f"{{{k}:String}}" for k in dom_params)
+    try:
+        rows = (
+            client.execute(
+                "SELECT domain, batch_id, max(manifest_version) AS latest_version, "
+                f"toUInt8(argMax(updated_at, manifest_version) < now() - INTERVAL {stale_s} SECOND) AS is_stale "
+                "FROM high_scale_batch_publications "
+                "PREWHERE batch_id IN ("
+                "SELECT batch_id FROM high_scale_batch_publications "
+                "PREWHERE publication_state != 'visible' "
+                f"WHERE service_id={{service_id:String}} AND domain IN ({dom_in})"
+                ") "
+                f"WHERE service_id={{service_id:String}} AND domain IN ({dom_in}) "
+                "GROUP BY domain, generation, batch_id "
+                "HAVING argMax(publication_state, manifest_version) != 'visible'",
+                {"service_id": source_id, **dom_params},
+            )
+            or []
+        )
+    except Exception:
+        return None
+    by_domain: dict[str, dict[str, tuple[int, bool]]] = {dom: {} for dom in domains}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        dom = str(row.get("domain") or "")
+        raw_bid = str(row.get("batch_id") or "")
+        if dom not in by_domain:
+            continue
+        try:
+            bid = str(UUID(raw_bid))
+        except ValueError:
+            continue
+        version = int(row.get("latest_version") or 0)
+        is_stale = int(row.get("is_stale") or 0) == 1
+        prev = by_domain[dom].get(bid)
+        if prev is None:
+            by_domain[dom][bid] = (version, is_stale)
+        else:
+            by_domain[dom][bid] = (max(prev[0], version), prev[1] and is_stale)
+    return by_domain
+
+
+def _source_extents_with_cached_stale(
+    client: Any,
+    source_id: str,
+    sources: Sequence[_ExtentSource],
+    non_visible: Mapping[str, Mapping[str, tuple[int, bool]]],
+    *,
+    tag: str,
+) -> dict[str, tuple[int, str | None, str | None]]:
+    params: dict[str, Any] = {"service_id": source_id}
+    selects: list[str] = []
+    token = client_cache_token(client)
+    delete_gen = batch_delete_generation()
+    cached_hidden: dict[str, list[tuple[int, str | None, str | None]]] = {}
+    uncached_stale_by_label: dict[str, tuple[_ExtentSource, list[tuple[str, int]]]] = {}
+    for idx, src in enumerate(sources):
+        params[f"domain_{idx}"] = src.domain
+        cols = (
+            f"{src.count_expr} AS total_rows, min({src.ts_col}) AS earliest_log_at, "
+            f"max({src.ts_col}) AS latest_log_at FROM {src.table} WHERE service_id={{service_id:String}}"
+        )
+        has_pub_state = src.table != REQUEST_FACTS_V2_TABLE
+        pub_vis = "publication_state = 'visible' AND " if has_pub_state else ""
+        selects.append(f"SELECT '{src.label}' AS domain, 'all' AS part, {_every_row_extent(src)}")
+        if has_pub_state:
+            selects.append(
+                f"SELECT '{src.label}' AS domain, 'pending' AS part, {cols} AND publication_state != 'visible'"
+            )
+        cached_parts: list[tuple[int, str | None, str | None]] = []
+        uncached_stale: list[tuple[str, int]] = []
+        active_ids: list[str] = []
+        for bid, (version, is_stale) in non_visible.get(src.domain, {}).items():
+            if is_stale:
+                cache_key = (token, source_id, src.table, delete_gen, bid, version)
+                hit = _stale_unpublished_extents.get(cache_key)
+                if hit is not None:
+                    cached_parts.append(hit)
+                else:
+                    uncached_stale.append((bid, version))
+            else:
+                active_ids.append(bid)
+        cached_hidden[src.label] = cached_parts
+        if uncached_stale:
+            uncached_stale_by_label[src.label] = (src, uncached_stale)
+        if active_ids:
+            if len(active_ids) <= _ACTIVE_UNPUBLISHED_LITERAL_LIMIT:
+                literals = ", ".join(f"toUUID('{bid}')" for bid in sorted(active_ids))
+                active_pred = f"batch_id IN ({literals})"
+            else:
+                active_pred = unpublished_batch_fence_sql(f"domain_{idx}")
+            selects.append(f"SELECT '{src.label}' AS domain, 'unpublished' AS part, {cols} AND {pub_vis}{active_pred}")
+    rows = client.execute(f"/* {tag} */ " + " UNION ALL ".join(selects), params)
+    by_part = {
+        (str(row.get("domain")), str(row.get("part"))): row
+        for row in rows
+        if isinstance(row, Mapping) and row.get("domain")
+    }
+    stale_s = max(300, int(getattr(client, "_pub_fence_stale_s", 300)))
+    for label, (src, stale_entries) in uncached_stale_by_label.items():
+        has_pub_state = src.table != REQUEST_FACTS_V2_TABLE
+        pub_vis = "publication_state = 'visible' AND " if has_pub_state else ""
+        stale_params: dict[str, Any] = {"service_id": source_id, "domain": src.domain}
+        if len(stale_entries) <= _STALE_UNPUBLISHED_DIRECT_THRESHOLD:
+            literals = ", ".join(f"toUUID('{bid}')" for bid, _ in sorted(stale_entries))
+            pred = f"batch_id IN ({literals})"
+        else:
+            pred = (
+                "batch_id IN ("
+                "SELECT assumeNotNull(stale_bid) FROM ("
+                "SELECT toUUIDOrNull(batch_id) AS stale_bid "
+                "FROM high_scale_batch_publications "
+                "WHERE service_id={service_id:String} AND domain={domain:String} "
+                "GROUP BY generation, batch_id "
+                "HAVING argMax(publication_state, manifest_version) != 'visible' "
+                f"AND argMax(updated_at, manifest_version) < now() - INTERVAL {stale_s} SECOND"
+                ") WHERE isNotNull(stale_bid)"
+                ")"
+            )
+        stale_rows = (
+            client.execute(
+                f"/* {tag}:stale:{label} */ "
+                f"SELECT toString(batch_id) AS batch_id_str, count() AS total_rows, "
+                f"min({src.ts_col}) AS earliest_log_at, max({src.ts_col}) AS latest_log_at "
+                f"FROM {src.table} WHERE service_id={{service_id:String}} AND {pub_vis}{pred} "
+                "GROUP BY batch_id",
+                stale_params,
+            )
+            or []
+        )
+        found_stale: dict[str, tuple[int, str | None, str | None]] = {
+            str(r.get("batch_id_str") or ""): _parse_extent_row(r) for r in stale_rows if isinstance(r, Mapping)
+        }
+        for bid, version in stale_entries:
+            extent = found_stale.get(bid, (0, None, None))
+            _stale_unpublished_extents[(token, source_id, src.table, delete_gen, bid, version)] = extent
+            cached_hidden[label].append(extent)
+
+    out: dict[str, tuple[int, str | None, str | None]] = {}
+    for idx, src in enumerate(sources):
+        total, earliest, latest = _parse_extent_row(by_part.get((src.label, "all")))
+        hidden = [
+            _parse_extent_row(by_part.get((src.label, "pending"))),
+            _parse_extent_row(by_part.get((src.label, "unpublished"))),
+            *cached_hidden[src.label],
+        ]
+        total -= sum(part[0] for part in hidden)
+        if total <= 0:
+            out[src.label] = (0, None, None)
+            continue
+        if any(_iso_at_or_past(part[1], earliest, earlier=True) for part in hidden):
+            earliest = _published_edge(client, src, params, f"domain_{idx}", "ASC")
+        elif earliest is None:
+            earliest = _far_edge(client, src, params, f"domain_{idx}", "ASC")
+        if any(_iso_at_or_past(part[2], latest, earlier=False) for part in hidden):
+            latest = _published_edge(client, src, params, f"domain_{idx}", "DESC")
+        elif latest is None:
+            latest = _far_edge(client, src, params, f"domain_{idx}", "DESC")
+        out[src.label] = (total, earliest, latest)
+    return out
+
+
 def _source_extents(
     client: Any, source_id: str, sources: Sequence[_ExtentSource], *, tag: str
 ) -> dict[str, tuple[int, str | None, str | None]]:
     """Published extents as every row minus rows of unpublished batches, so no fence scans all ``batch_id``s."""
+    if (
+        is_real_clickhouse_client(client)
+        and not hasattr(client, "responses")
+        and all(src.count_expr == "count()" for src in sources)
+        and (non_visible := _fetch_non_visible_batches(client, source_id, [src.domain for src in sources])) is not None
+    ):
+        return _source_extents_with_cached_stale(client, source_id, sources, non_visible, tag=tag)
     params: dict[str, Any] = {"service_id": source_id}
     selects: list[str] = []
     for idx, src in enumerate(sources):
@@ -1599,6 +1787,51 @@ def _filtered_aggregates(
         _finish_ua_sink(None)
 
 
+def _query_client_ip_aggregate(
+    client: Any,
+    *,
+    service_id: str,
+    start: datetime | None,
+    end: datetime | None,
+    watermark: Any,
+    limit: int,
+) -> AggregateResponse:
+    """Read exact top ``client_ip`` values and total using GROUPING SETS to avoid buffering all IPs in a window."""
+    table = request_aggregates_read_table()
+    row_limit = max(1, int(limit))
+    clauses = [
+        "service_id={service_id:String}",
+        "dimension='client_ip'",
+        visible_publication_fence_sql("request_aggregate"),
+    ]
+    params: dict[str, Any] = {"service_id": service_id}
+    if start is not None and end is not None:
+        clauses.extend(["bucket_start >= {start:DateTime64(3)}", "bucket_start < {end:DateTime64(3)}"])
+        params.update({"start": start.astimezone(UTC), "end": end.astimezone(UTC)})
+    rows = client.execute(
+        "SELECT grouping(value) AS _g, value, sum(request_count) AS aggregate_count "
+        f"FROM {table} WHERE {' AND '.join(clauses)} "
+        "GROUP BY GROUPING SETS ((value), ()) "
+        "ORDER BY _g ASC, aggregate_count DESC, value ASC "
+        f"LIMIT {row_limit} BY _g",
+        params,
+    )
+    top_values: list[tuple[str, int]] = []
+    request_count = 0
+    for row in rows:
+        if int(row.get("_g") or 0) == 1:
+            request_count = max(0, int(row.get("aggregate_count") or 0))
+        elif len(top_values) < row_limit:
+            top_values.append((str(row["value"]), max(0, int(row.get("aggregate_count") or 0))))
+    return _aggregate_response(
+        service_id=service_id,
+        domain="request",
+        request_count=request_count,
+        top_values=tuple(top_values),
+        watermark=watermark,
+    )
+
+
 def _aggregates_batch(
     service: HighScaleService,
     *,
@@ -1612,6 +1845,56 @@ def _aggregates_batch(
     end = _range_value(end_time)
     dims = [_FIELD_DIMENSIONS[f] for f in fields]
     dim_limits = {_FIELD_DIMENSIONS[k]: v for k, v in (limits or {}).items() if k in _FIELD_DIMENSIONS}
+    partial_minute = (
+        start is not None
+        and end is not None
+        and any(v.astimezone(UTC).second != 0 or v.astimezone(UTC).microsecond != 0 for v in (start, end))
+    )
+    split_client_ip = (
+        is_real_clickhouse_client(service.client)
+        and not hasattr(service.client, "responses")
+        and "client_ip" in dims
+        and not partial_minute
+        and can_use_hourly_rollup(service.client, "request", start, end) is None
+    )
+    if split_client_ip:
+        other_dims = [d for d in dims if d != "client_ip"]
+        ip_limit = dim_limits.get("client_ip", 10)
+        if not other_dims:
+            ip_resp = _query_client_ip_aggregate(
+                service.client,
+                service_id=service.service_id,
+                start=start,
+                end=end,
+                watermark=watermark,
+                limit=ip_limit,
+            )
+            return {f: ip_resp for f in fields}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            ip_fut = pool.submit(
+                contextvars.copy_context().run,
+                _query_client_ip_aggregate,
+                service.client,
+                service_id=service.service_id,
+                start=start,
+                end=end,
+                watermark=watermark,
+                limit=ip_limit,
+            )
+            rest_fut = pool.submit(
+                contextvars.copy_context().run,
+                query_clickhouse_aggregates_batch,
+                service.client,
+                service_id=service.service_id,
+                domain="request",
+                dimensions=other_dims,
+                start=start,
+                end=end,
+                watermark=watermark,
+                limits=dim_limits or None,
+            )
+            by_dim = {**rest_fut.result(), "client_ip": ip_fut.result()}
+        return {f: by_dim[_FIELD_DIMENSIONS[f]] for f in fields}
     by_dim = query_clickhouse_aggregates_batch(
         service.client,
         service_id=service.service_id,

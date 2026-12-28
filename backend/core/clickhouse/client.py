@@ -379,6 +379,7 @@ class ClickHouseClient:
         self._stale_batch_lock = threading.Lock()
         self._empty_stale_batches: LRUCache[tuple[str, str, str, int], bool] = LRUCache(maxsize=32768)
         self._non_empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=32768)
+        self._stale_probe_retry_after: dict[tuple[str, str], float] = {}
         self._cf_materialized_cache: tuple[float, frozenset[str]] | None = None
         self._cf_materialized_refreshing: bool = False
         self._cf_materialized_flight: threading.Event | None = None
@@ -404,10 +405,21 @@ class ClickHouseClient:
         )
 
     _STALE_BATCH_DIRECT_PROBE_THRESHOLD = 25
+    _STALE_BATCH_SUBQUERY_TIMEOUT_S = "120"
+    _STALE_BATCH_TIMEOUT_BACKOFF_S = 120.0
 
     def _filter_empty_stale_batches(self, service_id: str, domain: str, stale_versions: Mapping[str, int]) -> set[str]:
         valid_pairs: list[tuple[str, str]] = []
+        probe_key = (service_id, domain)
+        now = time.monotonic()
         with self._stale_batch_lock:
+            retry_after = self._stale_probe_retry_after.get(probe_key, 0.0)
+            if retry_after > now:
+                return {
+                    bid
+                    for bid, version in stale_versions.items()
+                    if (service_id, domain, bid, version) in self._empty_stale_batches
+                }
             for bid, version in stale_versions.items():
                 key = (service_id, domain, bid)
                 if key in self._non_empty_stale_batches or (*key, version) in self._empty_stale_batches:
@@ -421,6 +433,7 @@ class ClickHouseClient:
         if valid_pairs and (tables := _domain_tables(domain)):
             non_empty: set[str] = set()
             use_subquery = len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD
+            probe_settings = {"max_execution_time": self._STALE_BATCH_SUBQUERY_TIMEOUT_S} if use_subquery else None
             ok = True
             try:
                 for tbl in tables:
@@ -464,12 +477,17 @@ class ClickHouseClient:
                             "param_batch_ids": param_batch_ids,
                             "param_service_id": _parameter(service_id),
                         }
-                    rows = self._request("execute", data=data, settings=None)
+                    rows = self._request("execute", data=data, settings=probe_settings)
                     for r in rows or []:
                         if b := str(r.get("batch_id") or ""):
                             non_empty.add(b)
             except Exception as exc:
                 ok = False
+                if getattr(exc, "reason", None) == "timeout" or getattr(exc, "ch_code", None) == 159:
+                    with self._stale_batch_lock:
+                        self._stale_probe_retry_after[probe_key] = (
+                            time.monotonic() + self._STALE_BATCH_TIMEOUT_BACKOFF_S
+                        )
                 structlog.get_logger(__name__).warning(
                     "clickhouse_empty_stale_batch_probe_failed",
                     error=str(exc),
@@ -478,6 +496,7 @@ class ClickHouseClient:
                 )
             if ok:
                 with self._stale_batch_lock:
+                    self._stale_probe_retry_after.pop(probe_key, None)
                     for raw_bid, norm_bid in valid_pairs:
                         key = (service_id, domain, raw_bid)
                         if raw_bid not in non_empty and norm_bid not in non_empty:

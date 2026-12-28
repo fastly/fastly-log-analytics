@@ -2376,6 +2376,56 @@ def test_request_aggregates_v2_uses_dimension_prewhere_and_dirty_marks(settings,
 
 
 @pytest.mark.no_postgres
+def test_filter_empty_stale_batches_subquery_timeout_and_backoff(settings, monkeypatch) -> None:
+    stale_bids = [str(UUID(int=i + 1)) for i in range(30)]
+    versions = dict.fromkeys(stale_bids, 1)
+    seen_settings: list[object] = []
+    now = 100.0
+    monkeypatch.setattr(ch.time, "monotonic", lambda: now)
+    timeout_once = True
+
+    def _timeout_then_ok(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        nonlocal timeout_once
+        seen_settings.append(settings)
+        if timeout_once:
+            timeout_once = False
+            raise ClickHouseError("timeout", query_id="qid-to", status_code=500, ch_code=159)
+        return [{"batch_id": stale_bids[0]}]
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c, "_request", _timeout_then_ok)
+        assert c._filter_empty_stale_batches("svc_alpha", "request", versions) == set()
+        assert seen_settings == [{"max_execution_time": "120"}]
+
+        # Within backoff window: does not fire another subquery scan.
+        now = 150.0
+        assert c._filter_empty_stale_batches("svc_alpha", "request", versions) == set()
+        assert len(seen_settings) == 1
+
+        # After backoff expires: retries with 120s timeout and caches empty results.
+        now = 221.0
+        empty = c._filter_empty_stale_batches("svc_alpha", "request", versions)
+        assert len(seen_settings) == 2
+        assert seen_settings[1] == {"max_execution_time": "120"}
+        assert empty == set(stale_bids[1:])
+        assert ("svc_alpha", "request") not in c._stale_probe_retry_after
+
+        # Direct probes (<=25) keep default settings (None).
+        direct_settings: list[object] = []
+
+        def _direct(_op: str, *, data=None, settings=None):  # noqa: ARG001
+            direct_settings.append(settings)
+            return []
+
+        monkeypatch.setattr(c, "_request", _direct)
+        c._filter_empty_stale_batches("svc_alpha", "rum_vitals", {str(UUID(int=999)): 1})
+        assert direct_settings == [None]
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
 @pytest.mark.parametrize(
     ("dual_write", "read_v2", "expected_tables"),
     [
