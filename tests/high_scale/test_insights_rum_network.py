@@ -152,8 +152,11 @@ def test_batch_network_asn_candidates_latency_dim_and_origin_perf_prewhere() -> 
         filter_clause="",
         baseline_hours=168.0,
     )
-    orig_pre = re.search(r"FROM request_facts PREWHERE (.*?) WHERE \(ottfb", orig_sql)
-    assert orig_pre is not None and "custom_fields['ottfb'] != ''" in orig_pre.group(1)
+    orig_pre = re.search(r"FROM request_facts PREWHERE (.*?) WHERE (.*?) AND \(ottfb", orig_sql)
+    assert orig_pre is not None
+    assert "custom_fields['ottfb'] != ''" in orig_pre.group(1)
+    assert "batch_id IN (" not in orig_pre.group(1)
+    assert "batch_id IN (" in orig_pre.group(2)
 
 
 def test_standalone_crawler_stale_shield_use_baseline_sampling_and_window_guards() -> None:

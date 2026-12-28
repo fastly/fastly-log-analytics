@@ -342,6 +342,17 @@ _MAX_QUERY_EXECUTION_TIME_S = 300.0
 # ours, and throw_on_unknown_workload is on): raised before anything is read or written, so sending it again is safe.
 _SETTING_REFUSED_CODES = frozenset({"115", "164", "452", "673"})
 _DECIMAL_SETTING_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+_INT_SETTING_RE = re.compile(r"[0-9]+")
+_MAX_EXTERNAL_GROUP_BY_BYTES = 64 * 1024 * 1024 * 1024
+
+
+def _parse_max_bytes_setting(name: str, value: str) -> int:
+    if not _INT_SETTING_RE.fullmatch(value):
+        raise ValueError(f"ClickHouse query setting {name!r} must be a non-negative integer byte count")
+    parsed = int(value)
+    if parsed > _MAX_EXTERNAL_GROUP_BY_BYTES:
+        raise ValueError(f"ClickHouse query setting {name!r} must be <= {_MAX_EXTERNAL_GROUP_BY_BYTES}")
+    return parsed
 
 
 def _parse_max_execution_time(value: str) -> float:
@@ -1051,6 +1062,8 @@ class ClickHouseClient:
                 raise ValueError("ClickHouse query setting 'optimize_read_in_order' must be '0' or '1'")
             if name == "max_execution_time":
                 _parse_max_execution_time(value)
+            if name == "max_bytes_before_external_group_by":
+                _parse_max_bytes_setting(name, value)
         if re.search(r"\{[^{}]+:\s*Identifier\s*\}", sql, re.IGNORECASE):
             raise ValueError("ClickHouse identifier parameters are forbidden")
         sql = self.rewrite_publication_fence(sql, params, rewrite_cf=rewrite_cf)

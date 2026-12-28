@@ -988,6 +988,28 @@ def test_max_execution_time_setting_extends_http_timeout_bounded(settings, query
 
 
 @pytest.mark.no_postgres
+def test_max_bytes_before_external_group_by_setting_allowlisted_and_validated(settings):
+    seen: list[httpx.Request] = []
+
+    def handler(request):
+        seen.append(request)
+        return response()
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        c.execute(
+            "SELECT 1",
+            settings={"max_execution_time": "120", "max_bytes_before_external_group_by": "1073741824"},
+        )
+        assert seen[0].url.params["max_bytes_before_external_group_by"] == "1073741824"
+        for bad in ("-1", "1.5", "abc", str(64 * 1024 * 1024 * 1024 + 1)):
+            with pytest.raises(ValueError, match="max_bytes_before_external_group_by"):
+                c.execute("SELECT 1", settings={"max_bytes_before_external_group_by": bad})
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
 def test_max_execution_time_extends_retry_timeout_and_direct_request_ignores_invalid(settings):
     settings = replace(settings, connect_timeout_s=2, query_timeout_s=4, insert_timeout_s=8)
     seen: list[httpx.Request] = []
