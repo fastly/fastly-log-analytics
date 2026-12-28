@@ -108,6 +108,7 @@ def test_hourly_rollup_seal_compacts_settled_sessions_when_enabled(monkeypatch: 
     assert sess_calls[0]["apply"] is True
     assert sess_calls[0]["days"] == 2
     assert sess_calls[0]["skip_recent_buckets"] == 4
+    assert sess_calls[0]["max_buckets"] == 48
 
 
 def test_hourly_rollup_seal_logs_session_settled_failure_without_breaking_other_seals(

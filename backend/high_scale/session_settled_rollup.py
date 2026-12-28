@@ -318,7 +318,8 @@ def compute_session_bucket_digest(
     fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
     # Group by (batch_id, has_ip, client_ip, ja4) so background AggregatingMergeTree merges do not shift the digest.
     rows = (
-        client.execute(
+        _execute_with_optional_settings(
+            client,
             "SELECT "
             "count() AS source_rows, "
             "uniqExact(has_ip, client_ip, ja4) AS distinct_keys, "
@@ -342,6 +343,7 @@ def compute_session_bucket_digest(
             "GROUP BY batch_id, has_ip, client_ip, ja4"
             ")",
             {"service_id": service_id, "b_start": b_start},
+            {"max_execution_time": "120", "max_bytes_before_external_group_by": "1073741824"},
         )
         or []
     )
@@ -729,53 +731,57 @@ def backfill_settled_sessions(
     ):
         if max_buckets is not None and len(report.compacted) >= max_buckets:
             break
-        if not _within_source_ttl(bucket, current):
-            marker = get_settled_session_marker(client, service_id, bucket)
-            if marker is not None:
-                report.settled.append(bucket)
-            else:
-                report.skipped_ttl.append(bucket)
-            continue
-        if not _bucket_settled(
-            bucket,
-            current,
-            settle_grace_seconds,
-            skip_recent_buckets=skip_recent_buckets,
-        ) or has_unpublished_batch_in_bucket(client, service_id, bucket):
-            report.open_or_unpublished.append(bucket)
-            continue
-        if not bucket_coverage_matches_agg(client, service_id, bucket):
-            report.incomplete.append(bucket)
-            continue
-        if apply:
-            res = compact_settled_session_bucket(
-                client,
-                service_id,
+        try:
+            if not _within_source_ttl(bucket, current):
+                marker = get_settled_session_marker(client, service_id, bucket)
+                if marker is not None:
+                    report.settled.append(bucket)
+                else:
+                    report.skipped_ttl.append(bucket)
+                continue
+            if not _bucket_settled(
                 bucket,
-                now=current,
+                current,
+                settle_grace_seconds,
                 skip_recent_buckets=skip_recent_buckets,
-                settle_grace_seconds=settle_grace_seconds,
-            )
-            if res.status == "clean":
-                report.settled.append(bucket)
-            elif res.status == "compacted":
-                report.compacted.append(bucket)
-            elif res.status in {"open", "unpublished"}:
+            ) or has_unpublished_batch_in_bucket(client, service_id, bucket):
                 report.open_or_unpublished.append(bucket)
-            elif res.status == "incomplete":
+                continue
+            if not bucket_coverage_matches_agg(client, service_id, bucket):
                 report.incomplete.append(bucket)
+                continue
+            if apply:
+                res = compact_settled_session_bucket(
+                    client,
+                    service_id,
+                    bucket,
+                    now=current,
+                    skip_recent_buckets=skip_recent_buckets,
+                    settle_grace_seconds=settle_grace_seconds,
+                )
+                if res.status == "clean":
+                    report.settled.append(bucket)
+                elif res.status == "compacted":
+                    report.compacted.append(bucket)
+                elif res.status in {"open", "unpublished"}:
+                    report.open_or_unpublished.append(bucket)
+                elif res.status == "incomplete":
+                    report.incomplete.append(bucket)
+                else:
+                    report.aborted.append(bucket)
+                continue
+            marker = get_settled_session_marker(client, service_id, bucket)
+            dirty_at = get_session_bucket_dirty_at(client, service_id, bucket)
+            digest = compute_session_bucket_digest(client, service_id, bucket)
+            if marker is not None and dirty_at >= marker.built_at:
+                report.dirty.append(bucket)
+            elif marker is None or marker.source_digest != digest.digest:
+                report.stale.append(bucket)
             else:
-                report.aborted.append(bucket)
-            continue
-        marker = get_settled_session_marker(client, service_id, bucket)
-        dirty_at = get_session_bucket_dirty_at(client, service_id, bucket)
-        digest = compute_session_bucket_digest(client, service_id, bucket)
-        if marker is not None and dirty_at >= marker.built_at:
-            report.dirty.append(bucket)
-        elif marker is None or marker.source_digest != digest.digest:
-            report.stale.append(bucket)
-        else:
-            report.settled.append(bucket)
+                report.settled.append(bucket)
+        except Exception as exc:
+            logger.warning("settled session bucket %s failed for %s: %s", bucket.isoformat(), service_id, exc)
+            report.aborted.append(bucket)
     return report
 
 

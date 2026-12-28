@@ -14,10 +14,12 @@ them at ``backend.cron.jobs.sync.<name>``.
 
 from __future__ import annotations
 
+import contextvars
 import importlib as _importlib
 import logging
 import sys as _sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -302,15 +304,20 @@ def _run_log_discovery_cron(
                         )
                 else:
                     now = datetime.now(UTC)
-                    discovered += sum(
-                        discover_prefix(
-                            service_id,
-                            prefix_subpath=minute_list_prefix(now - timedelta(minutes=i)),
-                            start_time=start_time,
-                            run_id=run_id,
-                        )
-                        for i in range(1, -1, -1)
-                    )
+                    prefixes = [minute_list_prefix(now - timedelta(minutes=i)) for i in range(1, -1, -1)]
+                    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="log-disc") as pool:
+                        futs = [
+                            pool.submit(
+                                contextvars.copy_context().run,
+                                discover_prefix,
+                                service_id,
+                                prefix_subpath=prefix,
+                                start_time=start_time,
+                                run_id=run_id,
+                            )
+                            for prefix in prefixes
+                        ]
+                        discovered += sum(fut.result() for fut in futs)
                     run.success(
                         f"Discovered {discovered} new file(s); dispatched to ingest workers"
                         if discovered

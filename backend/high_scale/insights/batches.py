@@ -1712,6 +1712,7 @@ def _build_url_perf(
         window_end=window_end,
         table=table,
         baseline_sample_plan=baseline_sample_plan,
+        split_batch_fence=True,
     )
     base_filter = "" if cand_clause else "WHERE url != '' "
     sql = (
@@ -2890,6 +2891,7 @@ def _build_origin_perf(
         window_end=window_end,
         table=table,
         baseline_sample_plan=baseline_sample_plan,
+        split_batch_fence=True,
     )
     read_ms = "greatest(ottfb / 1000.0 - oconnect_ms, 0)"
     has_conn = "oconnect_ms IS NOT NULL"
@@ -3212,12 +3214,13 @@ def _build_network_asn_phase2_specs(
     specs: dict[str, tuple[str, dict[str, Any]]] = {}
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
-    fact_scope = " AND ".join(visible_fact_clauses("request", table=table))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+    fence_parts = [batch_fence] if batch_fence else []
     _, b_scale, sample_clause = _baseline_pk_sample_clause(
         baseline_hours, baseline_start, window_start, baseline_sample_plan=baseline_sample_plan
     )
     base_range = (
-        f"PREWHERE {fact_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+        f"PREWHERE {pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
         f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause}"
     )
 
@@ -3264,7 +3267,8 @@ def _build_network_asn_phase2_specs(
                     "avg(retrans) AS b_retrans" if need_retrans else "CAST(NULL AS Nullable(Float64)) AS b_retrans",
                     f"count(){b_scale} AS nah_b_total",
                 ]
-                where_sql = f" WHERE ({filter_clause})" if filter_clause else ""
+                where_parts = [*fence_parts, *([f"({filter_clause})"] if filter_clause else [])]
+                where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
                 sql = (
                     f"/* insight:batch_network_asn_nah_baseline */ SELECT {', '.join(sel)} "
                     f"FROM (SELECT {', '.join(raw_cols)} FROM {table} {base_range}{pre_extra}{where_sql}) "
@@ -3296,10 +3300,14 @@ def _build_network_asn_phase2_specs(
                         f" AND {COLUMNS['country']} = 'US' AND isNotNull(`_cf_asn`) AND isNotNull(`_cf_metro`) "
                         f"AND ({asn_key}, {metro_key}) IN {zip_sql}"
                     )
-                    where_parts = ([f"({filter_clause})"] if filter_clause else []) + [
-                        "isNotNull(`_cf_tcp_rtt`)",
-                        "`_cf_tcp_rtt` > 0",
-                    ]
+                    where_parts = (
+                        fence_parts
+                        + ([f"({filter_clause})"] if filter_clause else [])
+                        + [
+                            "isNotNull(`_cf_tcp_rtt`)",
+                            "`_cf_tcp_rtt` > 0",
+                        ]
+                    )
                     raw_cols = [f"{asn_key} AS asn_str", f"{metro_key} AS metro", "toFloat64(`_cf_tcp_rtt`) AS tcp_rtt"]
                 else:
                     pre_extra = ""
@@ -3314,10 +3322,14 @@ def _build_network_asn_phase2_specs(
                     f" AND {COLUMNS['country']} = 'US' AND {asn_key} != '' AND {metro_key} != '' "
                     f"AND ({asn_key}, {metro_key}) IN {zip_sql}"
                 )
-                where_parts = ([f"({filter_clause})"] if filter_clause else []) + [
-                    "custom_fields['tcp_rtt'] != ''",
-                    f"{COLUMNS['tcp_rtt']} > 0",
-                ]
+                where_parts = (
+                    fence_parts
+                    + ([f"({filter_clause})"] if filter_clause else [])
+                    + [
+                        "custom_fields['tcp_rtt'] != ''",
+                        f"{COLUMNS['tcp_rtt']} > 0",
+                    ]
+                )
                 raw_cols = [f"{asn_key} AS asn_str", f"{metro_key} AS metro", f"{COLUMNS['tcp_rtt']} AS tcp_rtt"]
             if pre_extra:
                 sql = (
@@ -3342,19 +3354,27 @@ def _build_network_asn_phase2_specs(
                     metro_key, mdd_metros, "mdd_b_metro", mdd_params, ch_type="UInt16", max_val=65535
                 )
                 pre_extra = f" AND isNotNull(`_cf_metro`) AND ({metro_in})"
-                where_parts = ([f"({filter_clause})"] if filter_clause else []) + [
-                    "isNotNull(`_cf_delivery_rate`)",
-                    "`_cf_delivery_rate` > 0",
-                ]
+                where_parts = (
+                    fence_parts
+                    + ([f"({filter_clause})"] if filter_clause else [])
+                    + [
+                        "isNotNull(`_cf_delivery_rate`)",
+                        "`_cf_delivery_rate` > 0",
+                    ]
+                )
                 raw_cols = [f"{metro_key} AS metro", "toFloat64(`_cf_delivery_rate`) AS delivery_rate"]
             else:
                 metro_key = "custom_fields['metro']"
                 metro_in = _candidate_in_clause(metro_key, mdd_metros, "mdd_b_metro", mdd_params)
                 pre_extra = f" AND ({metro_in})"
-                where_parts = ([f"({filter_clause})"] if filter_clause else []) + [
-                    "custom_fields['delivery_rate'] != ''",
-                    f"{COLUMNS['delivery_rate']} > 0",
-                ]
+                where_parts = (
+                    fence_parts
+                    + ([f"({filter_clause})"] if filter_clause else [])
+                    + [
+                        "custom_fields['delivery_rate'] != ''",
+                        f"{COLUMNS['delivery_rate']} > 0",
+                    ]
+                )
                 raw_cols = [f"{metro_key} AS metro", f"{COLUMNS['delivery_rate']} AS delivery_rate"]
             if metro_in != "0 = 1":
                 sql = (
