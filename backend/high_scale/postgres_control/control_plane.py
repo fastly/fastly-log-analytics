@@ -2134,6 +2134,33 @@ class PostgresControlPlane:
         """Move still-pending publications to ``abandoned``; never touches a row that became visible."""
         return self._retire_pending_publications(service_id, batch_ids, "abandoned")
 
+    def retired_publication_batch_uuids(
+        self,
+        service_id: str,
+        domain: str,
+        *,
+        since: datetime,
+    ) -> frozenset[str]:
+        """Return ClickHouse batch UUIDs terminally retired (superseded or abandoned) since ``since``."""
+        _require_text(service_id, "service_id")
+        _require_text(domain, "domain")
+        from backend.high_scale.archive.clickhouse_batch import publication_batch_uuid
+
+        with self.transaction(read_only=True) as connection:
+            rows = connection.execute(
+                "SELECT generation, batch_id FROM high_scale_publication_manifests "
+                "WHERE service_id=%s AND domain=%s AND status IN ('superseded', 'abandoned') "
+                "AND updated_at >= %s",
+                (service_id, domain, since),
+            ).fetchall()
+        out: set[str] = set()
+        for row in rows:
+            generation = str((row["generation"] if isinstance(row, Mapping) else row[0]) or "")
+            batch_id = str((row["batch_id"] if isinstance(row, Mapping) else row[1]) or "")
+            if generation and batch_id:
+                out.add(publication_batch_uuid(service_id, domain, generation, batch_id))
+        return frozenset(out)
+
     def _retire_pending_publications(self, service_id: str, batch_ids: Sequence[str], status: str) -> int:
         _require_text(service_id, "service_id")
         if not batch_ids:

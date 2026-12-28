@@ -380,22 +380,30 @@ def has_unpublished_batch_in_bucket(
     client: _SettledSessionClient,
     service_id: str,
     bucket_start: datetime,
+    *,
+    retired_batch_uuids: frozenset[str] | None = None,
 ) -> bool:
+    from backend.high_scale.hourly_rollup import _has_active_unpublished_batch, _load_retired_batch_uuids
+
     b_start = _bucket_utc(bucket_start)
     fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
-    rows = (
-        _execute_with_optional_settings(
-            client,
-            f"SELECT 1 AS found FROM {SESSION_GAP_BUCKETS_TABLE} "
-            "WHERE service_id={service_id:String} "
-            "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
-            f"AND NOT (publication_state='visible' AND {fence}) LIMIT 1",
-            {"service_id": service_id, "b_start": b_start},
-            _ROLLUP_QUERY_SETTINGS,
-        )
-        or []
+    retired = (
+        retired_batch_uuids
+        if retired_batch_uuids is not None
+        else _load_retired_batch_uuids(service_id, _ROLLUP_DOMAIN, since=b_start)
     )
-    return bool(rows)
+    return _has_active_unpublished_batch(
+        client,
+        table=SESSION_GAP_BUCKETS_TABLE,
+        where_sql=(
+            "service_id={service_id:String} "
+            "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
+            f"AND NOT (publication_state='visible' AND {fence})"
+        ),
+        params={"service_id": service_id, "b_start": b_start},
+        retired_batch_uuids=retired,
+        settings=_ROLLUP_QUERY_SETTINGS,
+    )
 
 
 def bucket_coverage_matches_agg(
@@ -469,6 +477,7 @@ def compact_settled_session_bucket(
     skip_recent_buckets: int = DEFAULT_SKIP_RECENT_BUCKETS,
     settle_grace_seconds: int = DEFAULT_SETTLE_GRACE_SECONDS,
     force: bool = False,
+    retired_batch_uuids: frozenset[str] | None = None,
 ) -> CompactSessionBucketResult:
     """Compact one closed settled 30-minute bucket into ``session_gap_buckets_settled_v1``."""
     _validate_service_id(service_id)
@@ -480,7 +489,7 @@ def compact_settled_session_bucket(
         return CompactSessionBucketResult(b_start, "skipped_ttl")
     if not _bucket_settled(b_start, current, settle_grace_seconds, skip_recent_buckets=skip_recent_buckets):
         return CompactSessionBucketResult(b_start, "open")
-    if has_unpublished_batch_in_bucket(client, service_id, b_start):
+    if has_unpublished_batch_in_bucket(client, service_id, b_start, retired_batch_uuids=retired_batch_uuids):
         return CompactSessionBucketResult(b_start, "unpublished")
     if not bucket_coverage_matches_agg(client, service_id, b_start):
         return CompactSessionBucketResult(b_start, "incomplete")
@@ -766,14 +775,22 @@ def backfill_settled_sessions(
     if skip_recent_buckets < 2:
         raise ValueError("skip_recent_buckets must leave the current and previous buckets untouched")
     current = _now_utc(now)
+    from backend.high_scale.hourly_rollup import _load_retired_batch_uuids
+
     report = SettledSessionBackfillReport(service_id=service_id, applied=apply)
-    for bucket in list_candidate_buckets(
+    candidate_buckets = list_candidate_buckets(
         client,
         service_id,
         days=days,
         skip_recent_buckets=skip_recent_buckets,
         now=current,
-    ):
+    )
+    retired_batch_uuids = (
+        _load_retired_batch_uuids(service_id, _ROLLUP_DOMAIN, since=min(candidate_buckets))
+        if candidate_buckets
+        else frozenset()
+    )
+    for bucket in candidate_buckets:
         if max_buckets is not None and len(report.compacted) >= max_buckets:
             break
         try:
@@ -797,7 +814,7 @@ def backfill_settled_sessions(
                 if marker is not None and get_session_bucket_dirty_at(client, service_id, bucket) < marker.built_at:
                     report.settled.append(bucket)
                     continue
-            if has_unpublished_batch_in_bucket(client, service_id, bucket):
+            if has_unpublished_batch_in_bucket(client, service_id, bucket, retired_batch_uuids=retired_batch_uuids):
                 report.open_or_unpublished.append(bucket)
                 continue
             if not bucket_coverage_matches_agg(client, service_id, bucket):
@@ -811,6 +828,7 @@ def backfill_settled_sessions(
                     now=current,
                     skip_recent_buckets=skip_recent_buckets,
                     settle_grace_seconds=settle_grace_seconds,
+                    retired_batch_uuids=retired_batch_uuids,
                 )
                 if res.status == "clean":
                     report.settled.append(bucket)

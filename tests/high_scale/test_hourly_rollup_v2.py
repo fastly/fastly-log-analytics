@@ -351,6 +351,54 @@ def test_aggregate_batch_adapter_always_marks_hours_dirty_before_visible() -> No
 
 
 @pytest.mark.no_postgres
+def test_has_unpublished_batch_in_hour_ignores_retired_and_blocks_active() -> None:
+    hour = datetime(2026, 12, 28, 17, 0, tzinfo=UTC)
+    retired_a = "923ea5fd-db5d-5203-a1fb-761aa0bd186c"
+    retired_b = "c435c38d-7da8-5259-a6b5-b7b2fc560081"
+    active_c = "11111111-1111-5111-8111-111111111111"
+    retired = frozenset({retired_a, retired_b})
+
+    assert (
+        hr.has_unpublished_batch_in_hour(
+            _FakeClient(lambda _sql, _p: [{"batch_id": retired_a}, {"batch_id": retired_b}]),
+            "svc-1",
+            hour,
+            retired_batch_uuids=retired,
+        )
+        is False
+    )
+    assert (
+        hr.has_unpublished_batch_in_hour(
+            _FakeClient(lambda _sql, _p: [{"batch_id": retired_a}, {"batch_id": active_c}]),
+            "svc-1",
+            hour,
+            retired_batch_uuids=retired,
+        )
+        is True
+    )
+    # Overflow past LIMIT 200 triggers the NOT IN follow-up query instead of silently returning False.
+    overflow_retired = frozenset(f"00000000-0000-5000-8000-{i:012x}" for i in range(200))
+    queries: list[str] = []
+
+    def overflow_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        queries.append(sql)
+        if "SELECT DISTINCT toString(batch_id)" in sql:
+            return [{"batch_id": bid} for bid in sorted(overflow_retired)]
+        return [{"found": 1}]
+
+    assert (
+        hr.has_unpublished_batch_in_hour(
+            _FakeClient(overflow_handler),
+            "svc-1",
+            hour,
+            retired_batch_uuids=overflow_retired,
+        )
+        is True
+    )
+    assert any("Array(UUID)" in sql and "NOT IN" in sql for sql in queries)
+
+
+@pytest.mark.no_postgres
 def test_backfill_service_dry_run_performs_no_writes() -> None:
     now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
     old_hour = now - timedelta(days=35)

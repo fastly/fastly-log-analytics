@@ -1731,7 +1731,7 @@ class TestRowMatchesServingDomain:
         assert row_matches_serving_domain(domain, row) is expected
 
 
-def test_cmcd_rows_persist_country_and_asn_after_the_cmcd_map() -> None:
+def test_cmcd_rows_persist_country_and_asn_after_the_cmcd_map(monkeypatch: pytest.MonkeyPatch) -> None:
     batch = HighScaleBatch(
         "batch-cmcd",
         "svc",
@@ -1750,6 +1750,14 @@ def test_cmcd_rows_persist_country_and_asn_after_the_cmcd_map() -> None:
         ),
     )
 
+    monkeypatch.setenv("HIGH_SCALE_WEIGHTED_ROLLUPS_WRITE", "false")
+    first_uw, second_uw = _rows_for_domain(batch, "00000000-0000-0000-0000-000000000001")
+    unweighted_cols = tuple(c for c in _DOMAIN_COLUMNS["cmcd"] if c != "sample_prob")
+    assert unweighted_cols[-3:] == ("cmcd", "country", "asn")
+    assert len(first_uw) == len(unweighted_cols)
+    assert (first_uw[-2:], second_uw[-2:]) == (("US", 7922), ("", None))
+
+    monkeypatch.setenv("HIGH_SCALE_WEIGHTED_ROLLUPS_WRITE", "true")
     first, second = _rows_for_domain(batch, "00000000-0000-0000-0000-000000000001")
     assert _DOMAIN_COLUMNS["cmcd"][-4:] == ("cmcd", "country", "asn", "sample_prob")
     assert len(first) == len(_DOMAIN_COLUMNS["cmcd"])

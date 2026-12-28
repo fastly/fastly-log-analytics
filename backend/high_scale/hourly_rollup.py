@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import inspect
 import logging
+import os
 import re
 import sys
 from collections.abc import Iterable, Mapping, Sequence
@@ -295,7 +296,94 @@ def compute_hour_digest(client: _RollupClient, service_id: str, hour_start: date
     )
 
 
-def has_unpublished_batch_in_hour(client: _RollupClient, service_id: str, hour_start: datetime) -> bool:
+_UNPUBLISHED_BATCH_SCAN_LIMIT = 200
+_RETIRED_NOT_IN_CHUNK_SIZE = 2000
+
+
+def _load_retired_batch_uuids(service_id: str, domain: str, *, since: datetime) -> frozenset[str]:
+    """Load terminally superseded/abandoned batch UUIDs from Postgres; fails closed to empty set."""
+    if not os.getenv("METADATA_DSN", "").strip():
+        return frozenset()
+    try:
+        from backend.high_scale.postgres_control import PostgresControlPlane
+
+        return PostgresControlPlane().retired_publication_batch_uuids(service_id, domain, since=since)
+    except Exception as exc:
+        logger.warning(
+            "failed to load retired %s batch UUIDs for %s since %s: %s",
+            domain,
+            service_id,
+            since.isoformat(),
+            exc,
+        )
+        return frozenset()
+
+
+def _has_active_unpublished_batch(
+    client: Any,
+    *,
+    table: str,
+    where_sql: str,
+    params: dict[str, Any],
+    retired_batch_uuids: frozenset[str],
+    settings: Mapping[str, str],
+) -> bool:
+    if not retired_batch_uuids:
+        rows = (
+            _execute_with_optional_settings(
+                client,
+                f"SELECT 1 AS found FROM {table} WHERE {where_sql} LIMIT 1",
+                params,
+                settings,
+            )
+            or []
+        )
+        return bool(rows)
+    rows = (
+        _execute_with_optional_settings(
+            client,
+            f"SELECT DISTINCT toString(batch_id) AS batch_id FROM {table} WHERE {where_sql} "
+            f"LIMIT {_UNPUBLISHED_BATCH_SCAN_LIMIT}",
+            params,
+            settings,
+        )
+        or []
+    )
+    if not rows:
+        return False
+    found = {str(r.get("batch_id") or "") for r in rows if r.get("batch_id")}
+    if any(bid not in retired_batch_uuids for bid in found):
+        return True
+    if len(rows) < _UNPUBLISHED_BATCH_SCAN_LIMIT:
+        return False
+    # Over the first page and every batch was retired: verify no active batch hides past LIMIT.
+    retired_sorted = sorted(retired_batch_uuids)
+    clauses: list[str] = []
+    extra_params: dict[str, Any] = {}
+    for idx in range(0, len(retired_sorted), _RETIRED_NOT_IN_CHUNK_SIZE):
+        chunk = retired_sorted[idx : idx + _RETIRED_NOT_IN_CHUNK_SIZE]
+        key = f"retired_batch_ids_{idx}"
+        clauses.append(f"batch_id NOT IN {{{key}:Array(UUID)}}")
+        extra_params[key] = chunk
+    extra_rows = (
+        _execute_with_optional_settings(
+            client,
+            f"SELECT 1 AS found FROM {table} WHERE {where_sql} AND {' AND '.join(clauses)} LIMIT 1",
+            {**params, **extra_params},
+            settings,
+        )
+        or []
+    )
+    return bool(extra_rows)
+
+
+def has_unpublished_batch_in_hour(
+    client: _RollupClient,
+    service_id: str,
+    hour_start: datetime,
+    *,
+    retired_batch_uuids: frozenset[str] | None = None,
+) -> bool:
     h_start = _hour_utc(hour_start)
     h_end = h_start + timedelta(hours=1)
     unpublished = None
@@ -305,21 +393,25 @@ def has_unpublished_batch_in_hour(client: _RollupClient, service_id: str, hour_s
     predicate = (
         unpublished if unpublished is not None else f"NOT ({visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)})"
     )
-    rows = (
-        _execute_with_optional_settings(
-            client,
-            f"SELECT 1 AS found FROM {request_aggregates_read_table()} "
-            "WHERE service_id={service_id:String} "
+    retired = (
+        retired_batch_uuids
+        if retired_batch_uuids is not None
+        else _load_retired_batch_uuids(service_id, _ROLLUP_DOMAIN, since=h_start)
+    )
+    return _has_active_unpublished_batch(
+        client,
+        table=request_aggregates_read_table(),
+        where_sql=(
+            "service_id={service_id:String} "
             f"AND dimension IN {ROLLUP_HOUR_DIMENSIONS} "
             "AND bucket_start >= {h_start:DateTime64(3)} "
             "AND bucket_start < {h_end:DateTime64(3)} "
-            f"AND ({predicate}) LIMIT 1",
-            {"service_id": service_id, "h_start": h_start, "h_end": h_end, "rollup_domain": _ROLLUP_DOMAIN},
-            _ROLLUP_QUERY_SETTINGS,
-        )
-        or []
+            f"AND ({predicate})"
+        ),
+        params={"service_id": service_id, "h_start": h_start, "h_end": h_end, "rollup_domain": _ROLLUP_DOMAIN},
+        retired_batch_uuids=retired,
+        settings=_ROLLUP_QUERY_SETTINGS,
     )
-    return bool(rows)
 
 
 def _cleanup_stale_generations(
@@ -349,6 +441,7 @@ def build_hour(
     now: datetime | None = None,
     settle_grace_seconds: int = DEFAULT_SETTLE_GRACE_SECONDS,
     force: bool = False,
+    retired_batch_uuids: frozenset[str] | None = None,
 ) -> BuildHourResult:
     """Rebuild one settled hour into ``request_aggregates_1h_v2`` and publish its marker atomically."""
     current = _now_utc(now)
@@ -357,7 +450,7 @@ def build_hour(
         return BuildHourResult(h_start, "skipped_ttl")
     if not _hour_settled(h_start, current, settle_grace_seconds):
         return BuildHourResult(h_start, "open")
-    if has_unpublished_batch_in_hour(client, service_id, h_start):
+    if has_unpublished_batch_in_hour(client, service_id, h_start, retired_batch_uuids=retired_batch_uuids):
         return BuildHourResult(h_start, "unpublished")
 
     marker = get_hour_marker(client, service_id, h_start)
@@ -509,7 +602,13 @@ def backfill_service(
     _validate_service_id(service_id)
     current = _now_utc(now)
     report = BackfillReport(service_id=service_id, applied=apply)
-    for hour in list_candidate_hours(client, service_id, days=days, now=current):
+    candidate_hours = list_candidate_hours(client, service_id, days=days, now=current)
+    retired_batch_uuids = (
+        _load_retired_batch_uuids(service_id, _ROLLUP_DOMAIN, since=min(candidate_hours))
+        if candidate_hours
+        else frozenset()
+    )
+    for hour in candidate_hours:
         try:
             if not _within_source_ttl(hour, current):
                 marker = get_hour_marker(client, service_id, hour)
@@ -526,7 +625,7 @@ def backfill_service(
                 if marker is not None and get_hour_dirty_at(client, service_id, hour) < marker.built_at:
                     report.sealed.append(hour)
                     continue
-            if has_unpublished_batch_in_hour(client, service_id, hour):
+            if has_unpublished_batch_in_hour(client, service_id, hour, retired_batch_uuids=retired_batch_uuids):
                 report.open_or_unpublished.append(hour)
                 continue
             if apply:
@@ -536,6 +635,7 @@ def backfill_service(
                     hour,
                     now=current,
                     settle_grace_seconds=settle_grace_seconds,
+                    retired_batch_uuids=retired_batch_uuids,
                 )
                 if res.status == "clean":
                     report.sealed.append(hour)

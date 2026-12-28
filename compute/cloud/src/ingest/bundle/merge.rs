@@ -4960,7 +4960,7 @@ mod cmcd_tree_fold_tests {
         assert_rows_eq(&totals_linear, &totals_tree);
         let content_totals = &totals_tree[&("totals".into(), None, Some("content".into()))];
         assert_eq!(content_totals["truncated"], CellVal::Bool(true));
-        assert_eq!(content_totals["reqs"], CellVal::I64(120));
+        assert_eq!(content_totals["reqs"], CellVal::F64(120.0));
     }
 
     #[test]

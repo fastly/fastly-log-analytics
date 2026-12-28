@@ -114,9 +114,9 @@ def _seal_insight_hourly_rollup(client: object, service_id: str) -> None:
         insight_report = seal_recent_hours(
             client,  # type: ignore[arg-type]
             service_id,
-            days=2,
+            days=1,
             skip_recent_hours=2,
-            max_hours=24,
+            max_hours=4,
             repair_generation_factory=repair_generation_factory,
         )
         if insight_report.rewritten:

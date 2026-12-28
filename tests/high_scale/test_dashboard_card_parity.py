@@ -589,7 +589,8 @@ def test_aggregates_batch_custom_limits_batched_without_duplicates_hourly_path(m
     assert len(shapes) == len(set(shapes))
     heavy_sql = next(c for c in calls if "hgdim_0" in c)
     fast_sql = next(c for c in calls if c != heavy_sql)
-    assert "PARTITION BY dimension" in heavy_sql
+    assert "groupArraySortedIf(500)((-item_count, value)," in heavy_sql
+    assert "groupArraySortedIf(10)((-item_count, value)," in heavy_sql
     assert "row_number()" in fast_sql
     assert len(res["url"].top_values) == 10
     assert len(res["country"].top_values) == 18
