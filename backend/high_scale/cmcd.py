@@ -1413,8 +1413,8 @@ def _cmcd_aggregates_compute(
                     "UNION ALL "
                     "SELECT 'duration' AS kind, toString(multiIf(duration < 30, 1, duration < 120, 2, "
                     "duration < 300, 3, duration < 600, 4, duration < 1800, 5, duration < 3600, 6, 7)) AS k, "
-                    "toUInt64(count()) AS session_count, toFloat64(sum(duration)) AS positive_duration_sum, "
-                    "toUInt64(count()) AS positive_duration_count FROM sess GROUP BY k",
+                    "toUInt64(count()) AS session_count, toFloat64(sumIf(duration, duration > 0)) AS positive_duration_sum, "
+                    "toUInt64(countIf(duration > 0)) AS positive_duration_count FROM sess GROUP BY k",
                     params,
                 )
                 new_sessions: dict[str, int] = {}
@@ -1472,7 +1472,7 @@ def _cmcd_aggregates_compute(
             def _run_session_duration() -> dict[str, Any]:
                 rows = execute(
                     "/* cmcd:session_duration_dist */ SELECT sort_order, count() AS session_count, "
-                    "sum(duration) AS positive_duration_sum, count() AS positive_duration_count FROM ("
+                    "sumIf(duration, duration > 0) AS positive_duration_sum, countIf(duration > 0) AS positive_duration_count FROM ("
                     "SELECT duration, multiIf(duration < 30, 1, duration < 120, 2, duration < 300, 3, duration < 600, 4, "
                     "duration < 1800, 5, duration < 3600, 6, 7) AS sort_order FROM ("
                     "SELECT (toUnixTimestamp64Milli(max(ts)) - toUnixTimestamp64Milli(min(ts))) / 1000.0 AS duration "

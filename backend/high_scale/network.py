@@ -3027,7 +3027,7 @@ def network_health(
                             top_asn_sql = (
                                 f"SELECT toInt32OrNull(value) AS asn, sum(request_count) AS cnt FROM {agg_table} "
                                 f"WHERE service_id={{service_id:String}} AND dimension='asn' AND value != '' "
-                                f"AND bucket_start >= toStartOfMinute({{start:DateTime64(3)}}) AND bucket_start < {{end:DateTime64(3)}} AND {agg_fence} "
+                                f"AND bucket_start >= {{start:DateTime64(3)}} AND bucket_start < {{end:DateTime64(3)}} AND {agg_fence} "
                                 f"GROUP BY asn HAVING asn > 0 ORDER BY cnt DESC LIMIT {top_n}"
                             )
                             top_asn_rows = trace.run(

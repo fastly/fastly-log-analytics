@@ -2234,7 +2234,6 @@ def test_cmcd_rollup_idle_uncovered_minute_and_missing_dim_only_stitch(
         assert roll_res["overview"] == {
             **raw_res["overview"],
             "median_throughput": roll_res["overview"]["median_throughput"],
-            "avg_session_duration": None,
         }
         _assert_close_or_eq(roll_res["overview"]["median_throughput"], raw_res["overview"]["median_throughput"])
         assert roll_res["object_type_dist"] == raw_res["object_type_dist"]
@@ -2474,7 +2473,6 @@ def test_cmcd_rollup_serves_fenced_when_unfenced_rows_exist(
             assert roll_res["overview"] == {
                 **raw_res["overview"],
                 "median_throughput": roll_res["overview"]["median_throughput"],
-                "avg_session_duration": None,
             }
             _assert_close_or_eq(roll_res["overview"]["median_throughput"], raw_res["overview"]["median_throughput"])
             assert roll_res["top_content"] == raw_res["top_content"]

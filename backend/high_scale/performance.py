@@ -3909,7 +3909,11 @@ def value_summary(
                 "io_compression_time_series": io_comp_ts,
             }
 
-        return {**result, "section_timings": trace.timings()}
+        extra: dict[str, Any] = {"section_timings": trace.timings()}
+        if rollup_result is not None and rollup_result.approx:
+            extra["_approx"] = True
+            extra["_approx_note"] = "p99 latency is estimated from minute-rollup histograms."
+        return {**result, **extra}
 
     if cache_key is not None:
         return ValueSummaryResponse.with_telemetry(**_perf_memo.get_or_build(cache_key, "hs_value_summary", _compute))

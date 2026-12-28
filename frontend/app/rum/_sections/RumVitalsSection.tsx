@@ -181,7 +181,8 @@ export function RumVitalsTopSection({
       </div>
       {analytics.estimated === true && (
         <p className="text-xs text-muted-foreground" role="note">
-          Estimates apply: counts may be scaled by sample rate, distinct counts use HyperLogLog sketches, and Core Web Vitals percentiles/trends are estimated from histograms.
+          {analytics._approx_note
+            || 'Estimates apply: counts may be scaled by sample rate, distinct counts use HyperLogLog sketches, and Core Web Vitals percentiles/trends are estimated from histograms.'}
         </p>
       )}
 

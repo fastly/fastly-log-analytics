@@ -1615,14 +1615,16 @@ export async function planCloudQueryScan(
   };
 
   let columns: string[] | null = null;
-  if (targetTable === "requests" && (tokens[0]?.lower === "select" || tokens[0]?.lower === "with") &&
+  if ((targetTable === "requests" || targetTable === "client_vitals" || targetTable === "client_errors") &&
+      (tokens[0]?.lower === "select" || tokens[0]?.lower === "with") &&
       !tokens.some((token) => token.kind === "word" && ALL_COLUMN_WORDS.has(token.lower) ||
         token.kind === "symbol" && token.value === "#") &&
       !hasWildcard(tokens) && !referencesWholeRow(tokens)) {
     const names = new Set(tokens.filter(isName).map((token) => token.lower));
-    const candidates = Object.keys(requests).filter((name) => !(name in QUERY_VIEW_BASE) && names.has(name.toLowerCase()));
-    const reduced = { ...schemas, requests: {
-      ...QUERY_VIEW_BASE, ...Object.fromEntries(candidates.map((name) => [name, requests[name]])),
+    const tableSchema = schemas[targetTable];
+    const candidates = Object.keys(tableSchema).filter((name) => !(name in QUERY_VIEW_BASE) && names.has(name.toLowerCase()));
+    const reduced = { ...schemas, [targetTable]: {
+      ...QUERY_VIEW_BASE, ...Object.fromEntries(candidates.map((name) => [name, tableSchema[name]])),
     } };
     const describe = async (tables: typeof schemas) => JSON.stringify(
       (await ctx.runSql(`DESCRIBE ${shadowTables(tables)}SELECT * FROM ${wrapped}`))
