@@ -174,3 +174,44 @@ def test_one_variant_hoists_has_ot_probe_out_of_queries(seeded_db: Any) -> None:
         q = next(q for q, _ in untyped_client.calls if f"cmcd:{name}" in q)
         assert "SELECT count() FROM (SELECT 1 FROM cmcd_projection_facts" not in q
         assert "toUInt8(1) AS vid" in q
+
+
+@pytest.mark.parametrize("service_id", ["mixed", "untyped"])
+@pytest.mark.parametrize("materialized", [True, False])
+def test_folded_breakdowns_match_unfolded_in_one_scan(
+    monkeypatch: pytest.MonkeyPatch, seeded_db: Any, service_id: str, materialized: bool
+) -> None:
+    def _run(sections: set[str] | None, *, live: bool) -> tuple[dict[str, Any], list[str]]:
+        monkeypatch.setattr(hs_cmcd, "_is_live_clickhouse_client", lambda _c: live)
+        client = _MaterializedClient(seeded_db) if materialized else _ChdbClient(seeded_db)
+        page = _page(client, service_id, sections)
+        return page, [q for q, _ in client.calls]
+
+    full_live, full_sqls = _run(None, live=True)
+    full_unfolded, _ = _run(None, live=False)
+    assert full_live == full_unfolded
+    assert not any("/* cmcd:breakdowns */" in q for q in full_sqls)
+    ts_sql = next(q for q in full_sqls if "/* cmcd:timeseries */" in q)
+    assert "GROUP BY GROUPING SETS ((bucket_ts), (), (ot), (sf), (ladder_k), (st))" in ts_sql
+    assert "has_sf_f" not in ts_sql and "has_st_f" not in ts_sql
+    if materialized:
+        assert "_cmcd_sf AS sf" in ts_sql and "_cmcd_st AS st" in ts_sql
+    scan_markers = [q for q in full_sqls if "/* cmcd:timeseries */" in q or "/* cmcd:sessions_and_breakdowns */" in q]
+    assert len(scan_markers) == 2
+
+    minimal_sections = {
+        "startup_ts",
+        "object_type_dist",
+        "streaming_format_dist",
+        "bitrate_ladder",
+        "stream_type_dist",
+    }
+    min_live, min_sqls = _run(minimal_sections, live=True)
+    min_unfolded, _ = _run(minimal_sections, live=False)
+    assert min_live == min_unfolded
+    assert not any("/* cmcd:breakdowns */" in q for q in min_sqls)
+    assert sum(1 for q in min_sqls if "/* cmcd:timeseries */" in q) == 1
+    min_ts_sql = next(q for q in min_sqls if "/* cmcd:timeseries */" in q)
+    assert "_ladder_avg_br" in min_ts_sql
+    assert "uniqExact(sid_h) AS sessions" in min_ts_sql
+    assert "starvation_rate" in min_ts_sql

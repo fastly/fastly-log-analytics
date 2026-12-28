@@ -65,7 +65,7 @@ def test_cmcd_sampled_24h_runs_all_tasks_in_parallel(monkeypatch: pytest.MonkeyP
     end = datetime(2026, 11, 26, 0, 0, tzinfo=UTC)
     start_24h = end - timedelta(hours=24)
     bucket_epoch = int((end - timedelta(hours=1)).timestamp())
-    barrier = threading.Barrier(3, timeout=1.5)
+    barrier = threading.Barrier(2, timeout=1.5)
 
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
         if any(
@@ -73,7 +73,6 @@ def test_cmcd_sampled_24h_runs_all_tasks_in_parallel(monkeypatch: pytest.MonkeyP
             for m in (
                 "/* cmcd:timeseries */",
                 "/* cmcd:sessions_and_breakdowns */",
-                "/* cmcd:breakdowns */",
             )
         ):
             barrier.wait()
@@ -81,6 +80,8 @@ def test_cmcd_sampled_24h_runs_all_tasks_in_parallel(monkeypatch: pytest.MonkeyP
             return [
                 {
                     "is_probe": 0,
+                    "row_kind": "ts",
+                    "bd_k": "",
                     "bucket_ts": bucket_epoch,
                     "events": 200,
                     "has_bl": 1,
@@ -118,6 +119,8 @@ def test_cmcd_sampled_24h_runs_all_tasks_in_parallel(monkeypatch: pytest.MonkeyP
                 },
                 {
                     "is_probe": 1,
+                    "row_kind": "probe",
+                    "bd_k": "",
                     "bucket_ts": 0,
                     "events": 200,
                     "has_bl": 1,
@@ -223,6 +226,8 @@ def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
             return [
                 {
                     "is_probe": 0,
+                    "row_kind": "ts",
+                    "bd_k": "",
                     "bucket_ts": bucket_epoch,
                     "events": 20,
                     "has_bl": 1,
@@ -260,6 +265,8 @@ def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
                 },
                 {
                     "is_probe": 1,
+                    "row_kind": "probe",
+                    "bd_k": "",
                     "bucket_ts": 0,
                     "events": 20,
                     "has_bl": 1,
@@ -295,6 +302,18 @@ def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
                     "p99_throughput_all": 9500.0,
                     "startup_ratio": 2.5,
                 },
+                {"is_probe": 1, "row_kind": "ot", "bd_k": "v", "events": 15},
+                {"is_probe": 1, "row_kind": "sf", "bd_k": "h", "events": 20, "concurrent_sessions": 5},
+                {
+                    "is_probe": 1,
+                    "row_kind": "ladder",
+                    "bd_k": "3",
+                    "events": 10,
+                    "concurrent_sessions": 3,
+                    "avg_bitrate_all": 3200.0,
+                    "starvation_rate": 10.0,
+                },
+                {"is_probe": 1, "row_kind": "st", "bd_k": "v", "events": 20, "concurrent_sessions": 5},
             ]
         if "/* cmcd:sessions_and_breakdowns */" in sql:
             return [
@@ -377,10 +396,11 @@ def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
     )
     res = hs_cmcd.cmcd_aggregates(svc, req, "2026-11-25T10:00:00Z", "2026-11-25T10:20:00Z", None, False)
 
-    assert len(client.calls) == 3
+    assert len(client.calls) == 2
     markers = {re.search(r"/\* (cmcd:\w+) \*/", sql).group(1) for sql, _, _ in client.calls}  # type: ignore[union-attr]
-    assert markers == {"cmcd:timeseries", "cmcd:sessions_and_breakdowns", "cmcd:breakdowns"}
+    assert markers == {"cmcd:timeseries", "cmcd:sessions_and_breakdowns"}
     assert "cmcd:probe" not in markers
+    assert "cmcd:breakdowns" not in markers
 
     # Every query puts service_id, publication_state, timestamps, country filter, and cmcd['sid'] != '' in PREWHERE.
     for sql, _, _ in client.calls:
@@ -392,8 +412,10 @@ def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
         assert "formatDateTime(" not in sql
 
     ts_sql = next(sql for sql, _, _ in client.calls if "/* cmcd:timeseries */" in sql)
-    assert "GROUP BY GROUPING SETS ((bucket_ts), ())" in ts_sql
+    assert "GROUP BY GROUPING SETS ((bucket_ts), (), (ot), (sf), (ladder_k), (st))" in ts_sql
     assert "cityHash64(cmcd['sid']) AS sid_h" in ts_sql
+    assert "has_sf_f" not in ts_sql and "has_st_f" not in ts_sql
+    assert "cmcd['sf'] AS sf" in ts_sql and "cmcd['st'] AS st" in ts_sql
 
     sb_sql = next(sql for sql, _, _ in client.calls if "/* cmcd:sessions_and_breakdowns */" in sql)
     sess_branch, country_branch, br_bl_branch = sb_sql.split(" UNION ALL ")
@@ -413,9 +435,6 @@ def test_cmcd_cold_streaming_folds_probe_into_timeseries_and_reduces_queries(
     assert "quantileTDigest" not in br_bl_branch
     assert "min(ts)" not in br_bl_branch and "max(ts)" not in br_bl_branch
     assert "PARTITION BY out_kind ORDER BY session_count DESC, out_k ASC" in br_bl_branch
-
-    bd_sql = next(sql for sql, _, _ in client.calls if "/* cmcd:breakdowns */" in sql)
-    assert "uniqExact(sid_h)" in bd_sql and "concat('all:'" not in bd_sql
 
     model = CmcdAggregatesResponse.model_validate(res)
     assert model.overview is not None
@@ -441,9 +460,11 @@ def test_cmcd_mixed_sid_coverage_retains_only_measured_request_metrics(
 
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* cmcd:timeseries */" in sql or "/* cmcd:probe */" in sql:
-            return [
+            rows = [
                 {
                     "is_probe": 1,
+                    "row_kind": "probe",
+                    "bd_k": "",
                     "events": 2,
                     "missing_sid": 1,
                     "sessions": 1,
@@ -458,6 +479,27 @@ def test_cmcd_mixed_sid_coverage_retains_only_measured_request_metrics(
                     "avg_bitrate_all": 1750,
                 }
             ]
+            if fold_probe:
+                rows.extend(
+                    [
+                        {
+                            "is_probe": 1,
+                            "row_kind": "ladder",
+                            "bd_k": "2",
+                            "events": 2,
+                            "concurrent_sessions": 1,
+                            "starvation_rate": 50,
+                        },
+                        {
+                            "is_probe": 1,
+                            "row_kind": "st",
+                            "bd_k": "l",
+                            "events": 2,
+                            "concurrent_sessions": 1,
+                        },
+                    ]
+                )
+            return rows
         if "/* cmcd:sessions_and_breakdowns */" in sql or "/* cmcd:session_breakdowns */" in sql:
             return [
                 {"kind": kind, "k": key, "session_count": 1, "rebuffer_rate": 100, "avg_br_all": 1750}
@@ -504,6 +546,8 @@ def test_cmcd_30d_samples_sessions_scales_counts_and_falls_back_when_empty(
             return [
                 {
                     "is_probe": 0,
+                    "row_kind": "ts",
+                    "bd_k": "",
                     "bucket_ts": bucket_epoch,
                     "events": 100,
                     "has_bl": 1,
@@ -541,6 +585,8 @@ def test_cmcd_30d_samples_sessions_scales_counts_and_falls_back_when_empty(
                 },
                 {
                     "is_probe": 1,
+                    "row_kind": "probe",
+                    "bd_k": "",
                     "bucket_ts": 0,
                     "events": 100,
                     "has_bl": 1,
@@ -563,6 +609,18 @@ def test_cmcd_30d_samples_sessions_scales_counts_and_falls_back_when_empty(
                     "p50_throughput": 8000.0,
                     "p50_throughput_all": 8000.0,
                 },
+                {"is_probe": 1, "row_kind": "ot", "bd_k": "v", "events": 40},
+                {"is_probe": 1, "row_kind": "sf", "bd_k": "h", "events": 50, "concurrent_sessions": 12},
+                {
+                    "is_probe": 1,
+                    "row_kind": "ladder",
+                    "bd_k": "3",
+                    "events": 25,
+                    "concurrent_sessions": 6,
+                    "avg_bitrate_all": 3000.0,
+                    "starvation_rate": 10.0,
+                },
+                {"is_probe": 1, "row_kind": "st", "bd_k": "v", "events": 50, "concurrent_sessions": 12},
             ]
         if "/* cmcd:sessions_and_breakdowns */" in sql:
             return [

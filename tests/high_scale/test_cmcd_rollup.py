@@ -1809,6 +1809,30 @@ def test_cmcd_rollup_fallback_reason_logging_names_failing_fields(caplog: pytest
     assert "reason=unfenced_rows" in caplog.text and "failed=['d_unfenced']" in caplog.text
     assert "d_unfenced=2" in caplog.text
 
+    caplog.clear()
+    hs_cmcd_rollup._visibility_cache.clear()
+    fenced_res = _call(
+        [
+            {
+                "s_unfenced": 0,
+                "d_unfenced": 2,
+                "m_unfenced": 0,
+                "orphan_minutes": 0,
+                "uncovered_minutes": 0,
+                "bad_ver": 0,
+                "missing_dim_minutes": 0,
+                "missing_session_minutes": 0,
+                "events": 10,
+                "presence_bits": 0,
+            }
+        ],
+        sections={"overview"},
+    )
+    assert fenced_res is not None
+    assert "reason=unfenced_rows_fenced" in caplog.text and "failed=['d_unfenced']" in caplog.text
+    assert "d_unfenced=2" in caplog.text
+    assert len(hs_cmcd_rollup._visibility_cache) == 0
+
     # Second call with same client token hits dirty visibility cache and logs unfenced_cached.
     caplog.clear()
     dirty_client = _StubClient([])
@@ -2354,3 +2378,99 @@ def test_cmcd_rollup_full_coverage_never_touches_gap_queries(monkeypatch: pytest
         assert res["overview"]["active_sessions"] == 2
         assert res["bitrate_ts"][0]["avg_bitrate"] == 2000.0
         assert res["bitrate_ts"][1]["avg_bitrate"] == 2000.0
+
+
+def test_cmcd_rollup_serves_fenced_when_unfenced_rows_exist(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    caplog.set_level(logging.INFO, logger="backend.high_scale.cmcd_rollup")
+    base = datetime(2026, 12, 26, 14, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=2)
+    vis_wires = [
+        _cmcd_wire(base + timedelta(seconds=5), sid="vis-1", cid="c-vis", br="2000", bl="3000", mtp="5000", bs="false"),
+        _cmcd_wire(
+            base + timedelta(minutes=1, seconds=5),
+            sid="vis-2",
+            cid="c-vis",
+            br="3000",
+            bl="4000",
+            mtp="6000",
+            bs="true",
+        ),
+    ]
+    pend_wires = [
+        _cmcd_wire(
+            base + timedelta(seconds=20), sid="pend-1", cid="c-pend", br="9900", bl="9900", mtp="9900", bs="true"
+        ),
+        _cmcd_wire(
+            base + timedelta(minutes=1, seconds=20),
+            sid="pend-2",
+            cid="c-pend",
+            br="9900",
+            bl="9900",
+            mtp="9900",
+            bs="true",
+        ),
+    ]
+    ret_wires = [
+        _cmcd_wire(base + timedelta(seconds=35), sid="ret-1", cid="c-ret", br="8800", bl="8800", mtp="8800", bs="true"),
+        _cmcd_wire(
+            base + timedelta(minutes=1, seconds=35),
+            sid="ret-2",
+            cid="c-ret",
+            br="8800",
+            bl="8800",
+            mtp="8800",
+            bs="true",
+        ),
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "unf-vis", vis_wires)
+        _ingest_batch(
+            db,
+            tmp_path,
+            _SERVICE_ID,
+            "unf-pend",
+            pend_wires,
+            emit_request_agg=False,
+            pub_states={d: "pending" for d in _CMCD_DOMAINS},
+        )
+        ret_uuids = _ingest_batch(db, tmp_path, _SERVICE_ID, "unf-ret", ret_wires, emit_request_agg=False)
+        for dom in _CMCD_DOMAINS:
+            _insert_publication(db, _SERVICE_ID, dom, ret_uuids[dom], state="pending", manifest_version=2)
+
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=60, top_n=10)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        for attempt in (1, 2):
+            hs_cmcd._memo.cache.clear()
+            client.calls.clear()
+            caplog.clear()
+            roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+            sqls = [sql for sql, _ in client.calls]
+            assert not any("cmcd_projection_facts" in sql for sql in sqls), f"attempt {attempt} fell back to raw"
+            cov_sql = next(sql for sql in sqls if "cmcd_rollup:coverage" in sql)
+            assert "s_unfenced" in cov_sql and "d_unfenced" in cov_sql and "m_unfenced" in cov_sql
+            assert "reason=unfenced_rows_fenced" in caplog.text
+            assert "s_unfenced=" in caplog.text and "d_unfenced=" in caplog.text and "m_unfenced=" in caplog.text
+            assert roll_res["overview"] == {
+                **raw_res["overview"],
+                "median_throughput": roll_res["overview"]["median_throughput"],
+            }
+            _assert_close_or_eq(roll_res["overview"]["median_throughput"], raw_res["overview"]["median_throughput"])
+            assert roll_res["top_content"] == raw_res["top_content"]
+            assert [r["content_id"] for r in roll_res["top_content"]] == ["c-vis"]
+            assert roll_res["bitrate_ts"] == raw_res["bitrate_ts"]
+            assert roll_res["object_type_dist"] == raw_res["object_type_dist"]
+            assert roll_res["streaming_format_dist"] == raw_res["streaming_format_dist"]
+            assert roll_res["bitrate_ladder"] == raw_res["bitrate_ladder"]
+            assert roll_res["stream_type_dist"] == raw_res["stream_type_dist"]
+            assert roll_res["rebuffer_by_asn"] == raw_res["rebuffer_by_asn"]
+            assert len(hs_cmcd_rollup._visibility_cache) == 0

@@ -611,11 +611,24 @@ def try_cmcd_rollup_aggregates(
     s_unfenced = int(cov.get("s_unfenced") or 0) if include_visibility else None
     d_unfenced = int(cov.get("d_unfenced") or 0) if include_visibility else None
     m_unfenced = int(cov.get("m_unfenced") or 0) if include_visibility else None
+    cov_fields = (
+        "orphan_minutes",
+        "uncovered_minutes",
+        "bad_ver",
+        "missing_dim_minutes",
+        "missing_session_minutes",
+    )
+    cov_counts = {k: int(cov.get(k) or 0) for k in cov_fields}
+    failed_cov = [k for k in cov_fields if cov_counts[k] != 0]
+    events = int(cov.get("events") or 0)
+    pres = int(cov.get("presence_bits") or 0)
+    failed_vis: list[str] = []
     if include_visibility:
         failed_vis = [k for k in ("s_unfenced", "d_unfenced", "m_unfenced") if int(cov.get(k) or 0) != 0]
-        vis_clean = not failed_vis
-        _visibility_cache[vis_key] = vis_clean
-        if not vis_clean:
+        if not failed_vis:
+            _visibility_cache[vis_key] = True
+        elif events <= 0:
+            _visibility_cache[vis_key] = False
             _log_cmcd_rollup(
                 service.service_id,
                 "unfenced_rows",
@@ -628,17 +641,9 @@ def try_cmcd_rollup_aggregates(
                 m_unfenced=m_unfenced,
             )
             return None
-    cov_fields = (
-        "orphan_minutes",
-        "uncovered_minutes",
-        "bad_ver",
-        "missing_dim_minutes",
-        "missing_session_minutes",
-    )
-    cov_counts = {k: int(cov.get(k) or 0) for k in cov_fields}
-    failed_cov = [k for k in cov_fields if cov_counts[k] != 0]
-    events = int(cov.get("events") or 0)
-    pres = int(cov.get("presence_bits") or 0)
+        else:
+            # Keep re-checking visibility while unfenced rows remain; every rollup read already applies the batch fence.
+            _visibility_cache.pop(vis_key, None)
     hard_failed = [k for k in ("orphan_minutes", "bad_ver") if cov_counts[k] != 0]
     if hard_failed:
         _log_cmcd_rollup(
@@ -965,6 +970,25 @@ def try_cmcd_rollup_aggregates(
             missing_session_minutes=cov_counts["missing_session_minutes"],
             gap_spans=all_gap_spans,
             raw_sections=stitched_raw_sections,
+        )
+    elif failed_vis and not failed_gap:
+        _log_cmcd_rollup(
+            service.service_id,
+            "unfenced_rows_fenced",
+            start,
+            end,
+            bucket_seconds=bucket_seconds,
+            failed=failed_vis,
+            events=events,
+            presence_bits=pres,
+            s_unfenced=s_unfenced,
+            d_unfenced=d_unfenced,
+            m_unfenced=m_unfenced,
+            orphan_minutes=cov_counts["orphan_minutes"],
+            uncovered_minutes=cov_counts["uncovered_minutes"],
+            bad_ver=cov_counts["bad_ver"],
+            missing_dim_minutes=cov_counts["missing_dim_minutes"],
+            missing_session_minutes=cov_counts["missing_session_minutes"],
         )
 
     sum_where = _rollup_where("cmcd_summary") + _span_exclude_sql("bucket_start", uncovered_spans)

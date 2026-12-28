@@ -910,7 +910,17 @@ def _cmcd_aggregates_compute(
     req_sf = wanted("streaming_format_dist")
     req_ladder = wanted("bitrate_ladder")
     req_st = wanted("stream_type_dist")
+    flat_dims: list[tuple[str, str]] = []
+    if req_ot:
+        flat_dims.append(("ot", "ot"))
+    if req_sf:
+        flat_dims.append(("sf", "sf"))
+    if req_ladder:
+        flat_dims.append(("ladder", "ladder_k"))
+    if req_st:
+        flat_dims.append(("st", "st"))
     fold_probe_into_ts = live_ch and any(req_ts.values())
+    fold_breakdowns_into_ts = bool(fold_probe_into_ts and flat_dims)
     need_ot_ts = (
         want_overview
         or req_ts["buffer_health_ts"]
@@ -1065,7 +1075,10 @@ def _cmcd_aggregates_compute(
                 "toUnixTimestamp(toStartOfInterval(event_timestamp, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts",
                 col_exprs["sid_missing"],
             ]
-            if req_ts["sessions_ts"] or want_overview:
+            need_sid_ts = (
+                req_ts["sessions_ts"] or want_overview or (fold_breakdowns_into_ts and (req_sf or req_ladder or req_st))
+            )
+            if need_sid_ts:
                 ts_proj.append(col_exprs["sid_h"])
             if need_ot_ts:
                 ts_proj.append(col_exprs["ot"])
@@ -1107,22 +1120,40 @@ def _cmcd_aggregates_compute(
                 )
                 ts_proj.append(f"toUInt8({asn_flag_expr} IS NOT NULL) AS has_asn_f")
             if req_sf:
-                ts_proj.append(
-                    "toUInt8(_cmcd_sf != '') AS has_sf_f" if use_mat else "toUInt8(cmcd['sf'] != '') AS has_sf_f"
-                )
+                ts_proj.append(col_exprs["sf"])
             if req_st:
+                ts_proj.append(col_exprs["st"])
+            if fold_breakdowns_into_ts and req_ladder:
+                ot_raw = col_exprs["ot"].rsplit(" AS ", 1)[0]
+                br_raw = col_exprs["br"].rsplit(" AS ", 1)[0]
                 ts_proj.append(
-                    "toUInt8(_cmcd_st != '') AS has_st_f" if use_mat else "toUInt8(cmcd['st'] != '') AS has_st_f"
+                    f"if({br_raw} IS NOT NULL AND {br_raw} > 0 AND (({ot_raw} = 'v') OR {ot_raw} = ''), "
+                    f"if({ot_raw} = 'v', "
+                    f"multiIf({br_raw} < 1000, '1', {br_raw} < 2500, '2', {br_raw} < 5000, '3', {br_raw} < 10000, '4', '5'), "
+                    f"multiIf({br_raw} < 1000, 'all:1', {br_raw} < 2500, 'all:2', {br_raw} < 5000, 'all:3', {br_raw} < 10000, 'all:4', 'all:5')"
+                    "), '') AS ladder_k"
                 )
             ts_sub = f"\n    SELECT {', '.join(ts_proj)}\n    FROM {from_table}{prewhere_clause}\n    WHERE {where}\n"
 
             def _run_timeseries() -> dict[str, Any]:
-                select = [
-                    "grouping(bucket_ts) AS is_probe",
-                    "bucket_ts",
-                    "count() AS events",
-                    "max(sid_missing) AS missing_sid",
-                ]
+                if fold_breakdowns_into_ts:
+                    kind_cases = ", ".join(f"grouping({col}) = 0, '{kind}'" for kind, col in flat_dims)
+                    key_cases = ", ".join(f"grouping({col}) = 0, {col}" for _, col in flat_dims)
+                    select = [
+                        "grouping(bucket_ts) AS is_probe",
+                        f"multiIf(grouping(bucket_ts) = 0, 'ts', {kind_cases}, 'probe') AS row_kind",
+                        f"multiIf({key_cases}, '') AS bd_k",
+                        "bucket_ts",
+                        "count() AS events",
+                        "max(sid_missing) AS missing_sid",
+                    ]
+                else:
+                    select = [
+                        "grouping(bucket_ts) AS is_probe",
+                        "bucket_ts",
+                        "count() AS events",
+                        "max(sid_missing) AS missing_sid",
+                    ]
                 if need_bl_ts:
                     select.append("max(bl IS NOT NULL) AS has_bl")
                 if need_br_ts:
@@ -1142,20 +1173,23 @@ def _cmcd_aggregates_compute(
                 if req_asn:
                     select.append("max(has_asn_f) AS has_asn")
                 if req_sf:
-                    select.append("max(has_sf_f) AS has_sf")
+                    select.append("max(sf != '') AS has_sf")
                 if req_st:
-                    select.append("max(has_st_f) AS has_st")
+                    select.append("max(st != '') AS has_st")
+                sess_col = ""
                 if req_ts["sessions_ts"]:
                     select += [
                         "uniqExact(sid_h) AS concurrent_sessions",
                         "uniqExactIf(sid_h, bs = 1) AS _reb_sess",
                         "_reb_sess * 100.0 / nullIf(concurrent_sessions, 0) AS rebuffer_session_pct",
                     ]
-                elif want_overview:
+                    sess_col = "concurrent_sessions"
+                elif want_overview or (fold_breakdowns_into_ts and (req_sf or req_ladder or req_st)):
                     select += [
                         "uniqExact(sid_h) AS sessions",
-                        "uniqExactIf(sid_h, bs = 1) AS rebuffer_sessions",
+                        *(["uniqExactIf(sid_h, bs = 1) AS rebuffer_sessions"] if want_overview else []),
                     ]
+                    sess_col = "sessions"
                 if req_ts["buffer_health_ts"]:
                     select += [
                         f"quantilesTDigestIf(0.5, 0.95)(bl, {video_cond}) AS _bl_q",
@@ -1166,11 +1200,14 @@ def _cmcd_aggregates_compute(
                         "_bl_q_all[2] AS p95_buffer_all",
                         "countIf(bs = 1) * 100.0 / nullIf(count(), 0) AS starvation_rate",
                     ]
+                elif fold_breakdowns_into_ts and req_ladder:
+                    select.append("countIf(bs = 1) * 100.0 / nullIf(count(), 0) AS starvation_rate")
                 if want_overview:
                     select += [
                         f"avgIf(bl, {video_cond}) AS avg_bl_v",
                         "avg(bl) AS avg_bl_all",
                     ]
+                ladder_br_col = ""
                 if req_ts["bitrate_ts"]:
                     select += [
                         f"avgIf(br, {video_cond}) AS avg_bitrate",
@@ -1178,11 +1215,18 @@ def _cmcd_aggregates_compute(
                         f"avgIf(br / tb, {video_cond} AND tb > 0) AS utilization_ratio",
                         "avgIf(br / tb, tb > 0) AS utilization_ratio_all",
                     ]
+                    ladder_br_col = "avg_bitrate" if one_variant else "avg_bitrate_all"
                 elif want_overview:
                     select += [
                         f"avgIf(br, {video_cond}) AS avg_br_v",
                         "avg(br) AS avg_br_all",
                     ]
+                    ladder_br_col = "avg_br_v" if one_variant else "avg_br_all"
+                elif fold_breakdowns_into_ts and req_ladder:
+                    select.append(
+                        f"avgIf(br, {video_cond}) AS _ladder_avg_br" if one_variant else "avg(br) AS _ladder_avg_br"
+                    )
+                    ladder_br_col = "_ladder_avg_br"
                 if req_ts["throughput_ts"]:
                     select += [
                         f"quantilesTDigestIf(0.5, 0.95, 0.99)(mtp, {video_cond}) AS _mtp_q",
@@ -1203,13 +1247,46 @@ def _cmcd_aggregates_compute(
                     select.append("countIf(su = 1) * 100.0 / nullIf(count(), 0) AS startup_ratio")
                 if one_variant:
                     select = [col for col in select if not col.endswith("_all")]
+                gsets_sql = ", ".join(["(bucket_ts)", "()", *(f"({col})" for _, col in flat_dims)])
                 rows = execute(
                     f"/* cmcd:timeseries */ WITH _ts_events AS ({ts_sub}) "
                     f"SELECT {', '.join(select)} FROM _ts_events "
-                    "GROUP BY GROUPING SETS ((bucket_ts), ()) ORDER BY is_probe, bucket_ts",
+                    f"GROUP BY GROUPING SETS ({gsets_sql}) ORDER BY is_probe, bucket_ts",
                     params,
                 )
-                probe_row = dict(next((r for r in rows if int(r.get("is_probe") or 0) == 1), {}))
+                if fold_breakdowns_into_ts:
+                    probe_row: dict[str, Any] = {}
+                    ts_rows: list[dict[str, Any]] = []
+                    bd_rows: list[dict[str, Any]] = []
+                    for r in rows:
+                        rk = r.get("row_kind")
+                        if rk == "probe":
+                            probe_row = dict(r)
+                        elif rk == "ts":
+                            ts_rows.append({**r, "bucket": _format_bucket_ts(r["bucket_ts"])})
+                        elif rk in ("ot", "sf", "ladder", "st"):
+                            k_val = str(r.get("bd_k") or "")
+                            if not k_val:
+                                continue
+                            ev_cnt = int(r.get("events") or 0)
+                            bd_rows.append(
+                                {
+                                    "kind": rk,
+                                    "k": k_val,
+                                    "session_count": ev_cnt if rk == "ot" else int(r.get(sess_col) or 0),
+                                    "request_count": ev_cnt,
+                                    "rebuffer_rate": r.get("starvation_rate") if rk == "ladder" else None,
+                                    "avg_br": r.get(ladder_br_col) if rk == "ladder" else None,
+                                }
+                            )
+                else:
+                    probe_row = dict(next((r for r in rows if int(r.get("is_probe") or 0) == 1), {}))
+                    ts_rows = [
+                        {**r, "bucket": _format_bucket_ts(r["bucket_ts"])}
+                        for r in rows
+                        if int(r.get("is_probe") or 0) == 0
+                    ]
+                    bd_rows = []
                 if probe_row:
                     if req_ts["sessions_ts"]:
                         probe_row["sessions"] = probe_row.get("concurrent_sessions")
@@ -1223,10 +1300,10 @@ def _cmcd_aggregates_compute(
                     if one_variant:
                         for metric in ("avg_br", "avg_bl", "med_mtp"):
                             probe_row[f"{metric}_all"] = probe_row.get(f"{metric}_v")
-                ts_rows = [
-                    {**r, "bucket": _format_bucket_ts(r["bucket_ts"])} for r in rows if int(r.get("is_probe") or 0) == 0
-                ]
-                return {"_probe": probe_row, "_ts_rows": ts_rows}
+                out: dict[str, Any] = {"_probe": probe_row, "_ts_rows": ts_rows}
+                if fold_breakdowns_into_ts:
+                    out["_breakdown_rows"] = bd_rows
+                return out
 
             tasks.append(("timeseries", _run_timeseries))
         else:
@@ -1838,15 +1915,6 @@ def _cmcd_aggregates_compute(
 
         tasks.append(("session_breakdowns", _run_session_breakdowns))
 
-    flat_dims: list[tuple[str, str]] = []
-    if req_ot:
-        flat_dims.append(("ot", "ot"))
-    if req_sf:
-        flat_dims.append(("sf", "sf"))
-    if req_ladder:
-        flat_dims.append(("ladder", "ladder_k"))
-    if req_st:
-        flat_dims.append(("st", "st"))
     flat_event_cols: list[str] = []
     flat_sid_col = "sid_h" if live_ch else "sid"
     if req_sf or req_ladder or req_st:
@@ -1949,7 +2017,7 @@ def _cmcd_aggregates_compute(
                 "CAST(NULL, 'Nullable(Float64)') AS rebuffer_rate, CAST(NULL, 'Nullable(Float64)') AS avg_br, "
                 f"{null_extras} FROM events WHERE st != '' GROUP BY st"
             )
-    if flat_sql is not None:
+    if flat_sql is not None and not fold_breakdowns_into_ts:
         flat_events = _ev(*flat_event_cols)
 
         def _run_breakdowns() -> dict[str, Any]:
