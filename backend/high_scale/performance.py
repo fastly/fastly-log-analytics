@@ -1445,7 +1445,9 @@ def _select_top_dims_candidates(
                 pruned_thresholds[dim] = cutoff
             continue
 
-        assert q_spec is not None
+        if q_spec is None:
+            kept_by_dim[dim] = [str(r.get("value") or "") for r in rows_d]
+            continue
         _, q_val, _ = q_spec
         bounded_lbs: list[float] = []
         bounds_list: list[tuple[str, float | None]] = []
