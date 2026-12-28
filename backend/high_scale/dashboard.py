@@ -242,9 +242,11 @@ _ACTIVE_UNPUBLISHED_LITERAL_LIMIT = 250
 # Keys include (token, source_id, table, delete_gen, batch_id, version), so a long TTL avoids
 # re-scanning immutable abandoned batches every 5 minutes while still invalidating on retries/deletes.
 _stale_unpublished_extents: BoundedTTLCache[tuple[int, str, str, int, str, int], tuple[int, str | None, str | None]] = (
-    BoundedTTLCache(maxsize=8192, ttl_seconds=86400.0)
+    BoundedTTLCache(maxsize=32768, ttl_seconds=86400.0)
 )
 CacheRegistry.register("high_scale.dashboard._stale_unpublished_extents", _stale_unpublished_extents)
+# Striped single-flight locks prevent concurrent cold-cache callers from duplicating full-table stale scans.
+_stale_unpublished_locks = tuple(threading.Lock() for _ in range(64))
 
 
 def _fetch_non_visible_batches(
@@ -367,60 +369,71 @@ def _source_extents_with_cached_stale(
     for label, (src, stale_entries) in uncached_stale_by_label.items():
         has_pub_state = src.table != REQUEST_FACTS_V2_TABLE
         pub_vis = "publication_state = 'visible' AND " if has_pub_state else ""
-        ordered_stale = sorted(stale_entries)
-        stale_rows: list[Mapping[str, Any]] = []
-        request_fn = getattr(client, "_request", None)
-        if len(ordered_stale) > _STALE_UNPUBLISHED_DIRECT_THRESHOLD and callable(request_fn):
-            from backend.core.clickhouse.params import _parameter
+        lock_key = (token, source_id, src.table, delete_gen)
+        with _stale_unpublished_locks[hash(lock_key) % len(_stale_unpublished_locks)]:
+            still_uncached: list[tuple[str, int]] = []
+            for bid, version in stale_entries:
+                hit = _stale_unpublished_extents.get((token, source_id, src.table, delete_gen, bid, version))
+                if hit is not None:
+                    cached_hidden[label].append(hit)
+                else:
+                    still_uncached.append((bid, version))
+            if not still_uncached:
+                continue
+            ordered_stale = sorted(still_uncached)
+            stale_rows: list[Mapping[str, Any]] = []
+            request_fn = getattr(client, "_request", None)
+            if len(ordered_stale) > _STALE_UNPUBLISHED_DIRECT_THRESHOLD and callable(request_fn):
+                from backend.core.clickhouse.params import _parameter
 
-            encoded_service_id = _parameter(source_id)
-            query = (
-                f"/* {tag}:stale:{label} */ "
-                f"SELECT toString(batch_id) AS batch_id_str, count() AS total_rows, "
-                f"min({src.ts_col}) AS earliest_log_at, max({src.ts_col}) AS latest_log_at "
-                f"FROM {src.table} "
-                f"PREWHERE service_id={{service_id:String}} AND {pub_vis}batch_id IN {{batch_ids:Array(UUID)}} "
-                "GROUP BY batch_id"
-            )
-            for start in range(0, len(ordered_stale), _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE):
-                chunk = ordered_stale[start : start + _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE]
-                param_batch_ids = "[" + ",".join(f"'{bid}'" for bid, _ in chunk) + "]"
-                stale_rows.extend(
-                    request_fn(
-                        "execute",
-                        data={
-                            "query": query,
-                            "param_service_id": encoded_service_id,
-                            "param_batch_ids": param_batch_ids,
-                        },
-                        settings={"max_execution_time": "120"},
-                    )
-                    or []
+                encoded_service_id = _parameter(source_id)
+                query = (
+                    f"/* {tag}:stale:{label} */ "
+                    f"SELECT toString(batch_id) AS batch_id_str, count() AS total_rows, "
+                    f"min({src.ts_col}) AS earliest_log_at, max({src.ts_col}) AS latest_log_at "
+                    f"FROM {src.table} "
+                    f"PREWHERE service_id={{service_id:String}} AND {pub_vis}batch_id IN {{batch_ids:Array(UUID)}} "
+                    "GROUP BY batch_id"
                 )
-        else:
-            stale_params: dict[str, Any] = {"service_id": source_id}
-            for start in range(0, len(ordered_stale), _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE):
-                chunk = ordered_stale[start : start + _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE]
-                literals = ", ".join(f"toUUID('{bid}')" for bid, _ in chunk)
-                stale_rows.extend(
-                    client.execute(
-                        f"/* {tag}:stale:{label} */ "
-                        f"SELECT toString(batch_id) AS batch_id_str, count() AS total_rows, "
-                        f"min({src.ts_col}) AS earliest_log_at, max({src.ts_col}) AS latest_log_at "
-                        f"FROM {src.table} "
-                        f"PREWHERE service_id={{service_id:String}} AND {pub_vis}batch_id IN ({literals}) "
-                        "GROUP BY batch_id",
-                        stale_params,
+                for start in range(0, len(ordered_stale), _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE):
+                    chunk = ordered_stale[start : start + _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE]
+                    param_batch_ids = "[" + ",".join(f"'{bid}'" for bid, _ in chunk) + "]"
+                    stale_rows.extend(
+                        request_fn(
+                            "execute",
+                            data={
+                                "query": query,
+                                "param_service_id": encoded_service_id,
+                                "param_batch_ids": param_batch_ids,
+                            },
+                            settings={"max_execution_time": "120"},
+                        )
+                        or []
                     )
-                    or []
-                )
-        found_stale: dict[str, tuple[int, str | None, str | None]] = {
-            str(r.get("batch_id_str") or ""): _parse_extent_row(r) for r in stale_rows if isinstance(r, Mapping)
-        }
-        for bid, version in stale_entries:
-            extent = found_stale.get(bid, (0, None, None))
-            _stale_unpublished_extents[(token, source_id, src.table, delete_gen, bid, version)] = extent
-            cached_hidden[label].append(extent)
+            else:
+                stale_params: dict[str, Any] = {"service_id": source_id}
+                for start in range(0, len(ordered_stale), _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE):
+                    chunk = ordered_stale[start : start + _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE]
+                    literals = ", ".join(f"toUUID('{bid}')" for bid, _ in chunk)
+                    stale_rows.extend(
+                        client.execute(
+                            f"/* {tag}:stale:{label} */ "
+                            f"SELECT toString(batch_id) AS batch_id_str, count() AS total_rows, "
+                            f"min({src.ts_col}) AS earliest_log_at, max({src.ts_col}) AS latest_log_at "
+                            f"FROM {src.table} "
+                            f"PREWHERE service_id={{service_id:String}} AND {pub_vis}batch_id IN ({literals}) "
+                            "GROUP BY batch_id",
+                            stale_params,
+                        )
+                        or []
+                    )
+            found_stale: dict[str, tuple[int, str | None, str | None]] = {
+                str(r.get("batch_id_str") or ""): _parse_extent_row(r) for r in stale_rows if isinstance(r, Mapping)
+            }
+            for bid, version in still_uncached:
+                extent = found_stale.get(bid, (0, None, None))
+                _stale_unpublished_extents[(token, source_id, src.table, delete_gen, bid, version)] = extent
+                cached_hidden[label].append(extent)
 
     out: dict[str, tuple[int, str | None, str | None]] = {}
     for idx, src in enumerate(sources):
@@ -2102,18 +2115,32 @@ def _aggregates_batch(
         and end is not None
         and any(v.astimezone(UTC).second != 0 or v.astimezone(UTC).microsecond != 0 for v in (start, end))
     )
+    hourly_bounds = can_use_hourly_rollup(service.client, "request", start, end)
     split_client_ip = (
         is_real_clickhouse_client(service.client)
         and not hasattr(service.client, "responses")
         and "client_ip" in dims
         and not partial_minute
-        and can_use_hourly_rollup(service.client, "request", start, end) is None
     )
     if split_client_ip:
         other_dims = [d for d in dims if d != "client_ip"]
         ip_limit = dim_limits.get("client_ip", 10)
-        if not other_dims:
-            ip_resp = _query_client_ip_aggregate(
+
+        def _fetch_client_ip() -> AggregateResponse:
+            if hourly_bounds is not None:
+                return query_clickhouse_aggregate(
+                    service.client,
+                    AggregateRequest(
+                        service_id=service.service_id,
+                        domain="request",
+                        start=start,
+                        end=end,
+                        dimension="client_ip",
+                    ),
+                    watermark=watermark,
+                    limit=ip_limit,
+                )
+            return _query_client_ip_aggregate(
                 service.client,
                 service_id=service.service_id,
                 start=start,
@@ -2121,18 +2148,12 @@ def _aggregates_batch(
                 watermark=watermark,
                 limit=ip_limit,
             )
+
+        if not other_dims:
+            ip_resp = _fetch_client_ip()
             return {f: ip_resp for f in fields}
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            ip_fut = pool.submit(
-                contextvars.copy_context().run,
-                _query_client_ip_aggregate,
-                service.client,
-                service_id=service.service_id,
-                start=start,
-                end=end,
-                watermark=watermark,
-                limit=ip_limit,
-            )
+            ip_fut = pool.submit(contextvars.copy_context().run, _fetch_client_ip)
             rest_fut = pool.submit(
                 contextvars.copy_context().run,
                 query_clickhouse_aggregates_batch,

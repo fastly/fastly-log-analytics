@@ -39,6 +39,8 @@ from backend.high_scale._common import (
     RELATIVE_ERROR,
     build_clickhouse_filters,
     build_published_facts_where,
+    f64_key_to_val_expr,
+    f64_order_key_expr,
     is_real_clickhouse_client,
     normalize_cache_bound,
     pk_range_or_expr,
@@ -205,15 +207,25 @@ def _weighted_sketch_map_state_sql(
     return f"sumMapState({keys}, {weights})"
 
 
+def _raw_quantized_f64_key_expr(val_expr: str, bounds_name: str = "_hist_bounds") -> str:
+    """Quantize a finite Float64 expression onto the log-grid centroid and encode as an order-preserving UInt64."""
+    slot_body = _sk_slot_expr("_rv", bounds_name)
+    mid_body = _sk_slot_to_mid_expr("_rs", bounds_name)
+    key_body = f64_order_key_expr("_rm")
+    return (
+        f"arrayElement(arrayMap(_rm -> {key_body}, arrayMap(_rs -> {mid_body}, "
+        f"arrayMap(_rv -> {slot_body}, [toFloat64({val_expr})]))), 1)"
+    )
+
+
 def _weighted_map_quantiles_sql(
     map_alias: str,
     quantiles: tuple[float, ...],
     *,
-    bounds_name: str = "_hist_bounds",
     scale: str = "",
 ) -> str:
     q_list = ", ".join(str(q) for q in quantiles)
-    k_to_v = _sk_slot_to_mid_expr("_k", bounds_name)
+    k_to_v = f64_key_to_val_expr("_k")
     return (
         f"if(arraySum({map_alias}.2) > 0, "
         f"arrayMap(_k -> ({k_to_v}){scale}, "
@@ -824,12 +836,11 @@ def _sketch_map_select(
     is_slot: bool = False,
     already_gated_wf: bool = False,
     new_ver: int = ORIGIN_SEMANTIC_VERSION,
-    bounds_name: str = "_hist_bounds",
 ) -> str:
-    """Aggregate a per-minute sketch into a ``sumMap`` of ``(Int32 slot, Float64 weight)``."""
+    """Aggregate a per-minute sketch into a ``sumMap`` of ``(UInt64 order key, Float64 weight)``."""
     if is_slot:
         return f"sumMap({column}_sk_k, {column}_sk_wf) AS {alias}_m"
-    keys = f"arrayMap(_v -> {_sk_slot_expr('_v', bounds_name)}, {column}_sk_v)"
+    keys = f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, {column}_sk_v)"
     weights = f"{column}_sk_wf" if already_gated_wf else _gated_sk_wf_expr(column, new_ver)
     return f"sumMap({keys}, {weights}) AS {alias}_m"
 
@@ -845,13 +856,8 @@ def _sketch_select(alias: str, column: str, quantiles: tuple[float, ...]) -> str
 def _sketch_quantiles_from_map(
     alias: str,
     quantiles: tuple[float, ...],
-    *,
-    bounds_name: str = "_hist_bounds",
 ) -> str:
-    return (
-        f"{_weighted_map_quantiles_sql(f'{alias}_m', quantiles, bounds_name=bounds_name)} AS {alias}_q, "
-        f"arraySum({alias}_m.2) AS {alias}_n"
-    )
+    return f"{_weighted_map_quantiles_sql(f'{alias}_m', quantiles)} AS {alias}_q, arraySum({alias}_m.2) AS {alias}_n"
 
 
 def _quantile(row: Mapping[str, Any], alias: str, index: int, count_key: str | None = None) -> float | None:
@@ -989,7 +995,7 @@ def _summary_and_timeseries(
         else f"minIf(bucket_start, {leg_cond}) AS legacy_lo, maxIf(bucket_start, {leg_cond}) AS legacy_hi"
     )
     rows = service.client.execute(
-        f"/* origin:summary_ts */ WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
+        "/* origin:summary_ts */ "
         "SELECT out_is_summary, time, captured, legacy_rows, "
         f"{'legacy_lo_map, legacy_hi_map' if use_hours else 'legacy_lo, legacy_hi'}, "
         "requests, misses, passes, origin_5xx, status_count, "
@@ -1087,13 +1093,13 @@ def _hybrid_summary_and_timeseries(
         f"{_gated_col_expr('passes', ORIGIN_SEMANTIC_VERSION, alias='passes')}, "
         f"{_gated_col_expr('origin_5xx', ORIGIN_SEMANTIC_VERSION, alias='origin_5xx')}, "
         f"{_gated_col_expr('status_count', ORIGIN_SEMANTIC_VERSION, alias='status_count')}, "
-        f"arrayMap(_v -> {_sk_slot_expr('_v')}, latency_sk_v) AS latency_sk_k, "
+        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, "
         f"{_gated_sk_wf_expr('latency', ORIGIN_SEMANTIC_VERSION, alias='latency_sk_wf')}, "
-        f"arrayMap(_v -> {_sk_slot_expr('_v')}, ttlb_sk_v) AS ttlb_sk_k, "
+        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, ttlb_sk_v) AS ttlb_sk_k, "
         f"{_gated_sk_wf_expr('ttlb', ORIGIN_SEMANTIC_VERSION, alias='ttlb_sk_wf')}, "
-        f"arrayMap(_v -> {_sk_slot_expr('_v')}, overhead_sk_v) AS overhead_sk_k, "
+        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, overhead_sk_v) AS overhead_sk_k, "
         f"{_gated_sk_wf_expr('overhead', ORIGIN_SEMANTIC_VERSION, alias='overhead_sk_wf')}, "
-        f"arrayMap(_v -> {_sk_slot_expr('_v')}, origin_bytes_sk_v) AS origin_bytes_sk_k, "
+        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, origin_bytes_sk_v) AS origin_bytes_sk_k, "
         f"{_gated_sk_wf_expr('origin_bytes', ORIGIN_SEMANTIC_VERSION, alias='origin_bytes_sk_wf')} "
         f"FROM origin_minute_summary WHERE {proj_where_eff}"
     )
@@ -1119,10 +1125,10 @@ def _hybrid_summary_and_timeseries(
         "FROM ("
         "SELECT event_timestamp, capture_v1, _sample_weight, latency_us, status, _cache_base, "
         "lat_ok, ttlb_ok, ovh_ok, byt_ok, "
-        f"{_sk_slot_expr('lat_v')} AS lat_k, "
-        f"{_sk_slot_expr('ttlb_v')} AS ttlb_k, "
-        f"{_sk_slot_expr('ovh_v')} AS ovh_k, "
-        f"{_sk_slot_expr('byt_v')} AS byt_k "
+        f"{_raw_quantized_f64_key_expr('lat_v')} AS lat_k, "
+        f"{_raw_quantized_f64_key_expr('ttlb_v')} AS ttlb_k, "
+        f"{_raw_quantized_f64_key_expr('ovh_v')} AS ovh_k, "
+        f"{_raw_quantized_f64_key_expr('byt_v')} AS byt_k "
         "FROM ("
         "SELECT event_timestamp, capture_v1, _sample_weight, latency_us, status, _cache_base, "
         "latency_us IS NOT NULL AND isFinite(ifNull(latency_us, 0.0)) AS lat_ok, "
@@ -1194,7 +1200,7 @@ def _origin_summary(
     where, params = _where(service.service_id, "origin_summary", start_time, end_time)
     params["origin_semantic_version"] = _ORIGIN_MIN_SUPPORTED_SEMANTIC_VERSION
     rows = service.client.execute(
-        f"/* origin:summary */ WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
+        "/* origin:summary */ "
         "SELECT captured, legacy_rows, requests, misses, passes, origin_5xx, status_count, "
         f"{_sketch_quantiles_from_map('latency', (0.5, 0.75, 0.95, 0.99))}, "
         f"{_sketch_quantiles_from_map('ttlb', (0.5, 0.95))}, "
@@ -1252,10 +1258,10 @@ def _hybrid_summary(
         "sumMapIf([byt_k], [_sample_weight], byt_ok) AS byt_m "
         "FROM ("
         "SELECT capture_v1, _sample_weight, latency_us, status, _cache_base, lat_ok, ttlb_ok, ovh_ok, byt_ok, "
-        f"{_sk_slot_expr('lat_v')} AS lat_k, "
-        f"{_sk_slot_expr('ttlb_v')} AS ttlb_k, "
-        f"{_sk_slot_expr('ovh_v')} AS ovh_k, "
-        f"{_sk_slot_expr('byt_v')} AS byt_k "
+        f"{_raw_quantized_f64_key_expr('lat_v')} AS lat_k, "
+        f"{_raw_quantized_f64_key_expr('ttlb_v')} AS ttlb_k, "
+        f"{_raw_quantized_f64_key_expr('ovh_v')} AS ovh_k, "
+        f"{_raw_quantized_f64_key_expr('byt_v')} AS byt_k "
         "FROM ("
         "SELECT capture_v1, _sample_weight, latency_us, status, _cache_base, "
         "latency_us IS NOT NULL AND isFinite(ifNull(latency_us, 0.0)) AS lat_ok, "
@@ -1279,13 +1285,13 @@ def _hybrid_summary(
         f"{_gated_col_expr('passes', ORIGIN_SEMANTIC_VERSION, alias='passes')}, "
         f"{_gated_col_expr('origin_5xx', ORIGIN_SEMANTIC_VERSION, alias='origin_5xx')}, "
         f"{_gated_col_expr('status_count', ORIGIN_SEMANTIC_VERSION, alias='status_count')}, "
-        f"arrayMap(_v -> {_sk_slot_expr('_v')}, latency_sk_v) AS latency_sk_k, "
+        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, "
         f"{_gated_sk_wf_expr('latency', ORIGIN_SEMANTIC_VERSION, alias='latency_sk_wf')}, "
-        f"arrayMap(_v -> {_sk_slot_expr('_v')}, ttlb_sk_v) AS ttlb_sk_k, "
+        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, ttlb_sk_v) AS ttlb_sk_k, "
         f"{_gated_sk_wf_expr('ttlb', ORIGIN_SEMANTIC_VERSION, alias='ttlb_sk_wf')}, "
-        f"arrayMap(_v -> {_sk_slot_expr('_v')}, overhead_sk_v) AS overhead_sk_k, "
+        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, overhead_sk_v) AS overhead_sk_k, "
         f"{_gated_sk_wf_expr('overhead', ORIGIN_SEMANTIC_VERSION, alias='overhead_sk_wf')}, "
-        f"arrayMap(_v -> {_sk_slot_expr('_v')}, origin_bytes_sk_v) AS origin_bytes_sk_k, "
+        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, origin_bytes_sk_v) AS origin_bytes_sk_k, "
         f"{_gated_sk_wf_expr('origin_bytes', ORIGIN_SEMANTIC_VERSION, alias='origin_bytes_sk_wf')} "
         f"FROM origin_minute_summary WHERE {proj_where_eff}"
     )
@@ -1356,7 +1362,7 @@ def _timeseries(
     params["bucket_minutes"] = int(req.bucket_minutes)
     params["origin_semantic_version"] = _ORIGIN_MIN_SUPPORTED_SEMANTIC_VERSION
     rows = service.client.execute(
-        f"/* origin:timeseries */ WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
+        "/* origin:timeseries */ "
         f"SELECT groupBitAnd(capture_v1) OVER () AS captured, legacy_rows, time, miss_count, "
         f"{_sketch_quantiles_from_map('value', (level,))} "
         "FROM ("
@@ -1392,7 +1398,7 @@ def _hybrid_timeseries(
         "SELECT capture_v1, "
         "toStartOfInterval(bucket_start, toIntervalMinute({bucket_minutes:UInt32})) AS time, "
         f"{_gated_col_expr('misses', ORIGIN_SEMANTIC_VERSION, alias='miss_count')}, "
-        f"arrayMap(_v -> {_sk_slot_expr('_v')}, {metric_column}_sk_v) AS value_sk_k, "
+        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, {metric_column}_sk_v) AS value_sk_k, "
         f"{_gated_sk_wf_expr(metric_column, ORIGIN_SEMANTIC_VERSION, alias='value_sk_wf')} "
         f"FROM origin_minute_summary WHERE {proj_where_eff}"
     )
@@ -1406,7 +1412,7 @@ def _hybrid_timeseries(
         "sumMapIf([val_k], [_sample_weight], val_ok) AS val_m "
         "FROM ("
         "SELECT event_timestamp, capture_v1, _sample_weight, latency_us, _cache_base, val_ok, "
-        f"{_sk_slot_expr('val_v')} AS val_k "
+        f"{_raw_quantized_f64_key_expr('val_v')} AS val_k "
         "FROM ("
         "SELECT event_timestamp, capture_v1, _sample_weight, latency_us, _cache_base, "
         f"latency_us IS NOT NULL AND {fact_col} IS NOT NULL AND isFinite(ifNull({fact_col}, 0.0)) AS val_ok, "
@@ -1892,7 +1898,7 @@ def _hybrid_dim_source(
     proj_inner = _dimension_source(_hybrid_proj_where(proj_where, epoch_pairs), dim_placeholders)
     proj_leg = (
         "SELECT dimension, value, capture_v1, requests, origin_5xx, "
-        f"arrayMap(_v -> {_sk_slot_expr('_v')}, latency_sk_v) AS latency_sk_k, latency_sk_wf "
+        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, latency_sk_wf "
         f"FROM {proj_inner}"
     )
     key_projections = [f"{_FACTS_DIM_SPECS[dim][1]} AS {_FACTS_DIM_SPECS[dim][0]}" for dim in dimensions]
@@ -1918,7 +1924,7 @@ def _hybrid_dim_source(
         "SELECT out_dim AS dimension, out_val AS value, out_capture AS capture_v1, "
         "if(out_dim = '_capture', toFloat64(0), out_requests) AS requests, "
         "if(out_dim = '_capture', toFloat64(0), out_origin_5xx) AS origin_5xx, "
-        "if(out_dim IN ('status', '_capture'), CAST([], 'Array(Int32)'), lat_m.1) AS latency_sk_k, "
+        "if(out_dim IN ('status', '_capture'), CAST([], 'Array(UInt64)'), lat_m.1) AS latency_sk_k, "
         "if(out_dim IN ('status', '_capture'), CAST([], 'Array(Float64)'), lat_m.2) AS latency_sk_wf "
         "FROM ("
         f"SELECT multiIf({dim_arms}, '_capture') AS out_dim, "
@@ -1928,7 +1934,7 @@ def _hybrid_dim_source(
         "sumIf(_sample_weight, status BETWEEN 500 AND 599) AS out_origin_5xx, "
         "sumMapIf([lat_k], [_sample_weight], lat_ok) AS lat_m "
         "FROM ("
-        f"SELECT capture_v1, _sample_weight, status, lat_ok, {_sk_slot_expr('lat_v')} AS lat_k, "
+        f"SELECT capture_v1, _sample_weight, status, lat_ok, {_raw_quantized_f64_key_expr('lat_v')} AS lat_k, "
         f"{', '.join(_FACTS_DIM_SPECS[dim][0] for dim in dimensions)} "
         "FROM ("
         "SELECT capture_v1, _sample_weight, status, "
@@ -1982,8 +1988,9 @@ def _dimension_rows(
         source = _dimension_source(where, "{dimension:String}")
         legacy_col = "sum(countIf(semantic_version < {origin_semantic_version:UInt8})) OVER () AS legacy_rows, "
         outer_legacy = "legacy_rows, "
+    bounds_cte = f"WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds " if hybrid is not None else ""
     rows = service.client.execute(
-        f"/* origin:{marker} */ WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
+        f"/* origin:{marker} */ {bounds_cte}"
         f"SELECT value, captured, {outer_legacy}{outer_select} "
         "FROM ("
         f"SELECT value, groupBitAnd(capture_v1) AS captured, {legacy_col}{inner_select} "
@@ -2053,7 +2060,7 @@ def _dimensions_batch_rows(
         leg_cond = "semantic_version < {origin_semantic_version:UInt8}"
         source = _dimension_source(where, dim_placeholders)
         sql = (
-            f"/* origin:dimensions_batch */ WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
+            "/* origin:dimensions_batch */ "
             "SELECT dimension, value, "
             "groupBitAnd(grp_captured) OVER () AS captured, "
             "sum(grp_legacy_rows) OVER () AS legacy_rows, "

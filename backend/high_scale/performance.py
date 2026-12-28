@@ -14,6 +14,7 @@ import contextvars
 import hashlib
 import heapq
 import logging
+import math
 import os
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -37,6 +38,7 @@ from backend.high_scale._common import (
     _FIELD_DIMENSIONS,
     _UNSUPPORTED,
     HIST_BOUNDS_SQL,
+    f64_order_key_expr,
     is_real_clickhouse_client,
     normalize_cache_bound,
     pk_range_or_expr,
@@ -56,9 +58,9 @@ from backend.high_scale.origin import (
     _covers_full_window,
     _gated_col_expr,
     _gated_sk_wf_expr,
+    _raw_quantized_f64_key_expr,
     _safe_float_expr,
     _sample_weight_expr,
-    _sk_slot_expr,
     _utc_minute_bound,
     _valid_utc_range,
     _watermark_epoch,
@@ -945,7 +947,7 @@ def _hybrid_dim_percentile_rows(
         f"{_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_cnt')}, "
         f"{_gated_col_expr('latency_sum_ms', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_sum', is_float=True)}, "
         "latency_min_us, latency_max_us, "
-        f"arrayMap(_v -> {_sk_slot_expr('_v')}, latency_sk_v) AS latency_sk_k, "
+        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, "
         f"{_gated_sk_wf_expr('latency', DIMENSIONS_SEMANTIC_VERSION, alias='latency_sk_wf')}, "
         "toUInt64(sumArray(latency_sk_w)) AS raw_sk_w_sum "
         f"FROM {perf_table} WHERE {proj_where} AND NOT ({proj_excl}) "
@@ -960,7 +962,7 @@ def _hybrid_dim_percentile_rows(
         "  min(us) AS min_us, max(us) AS max_us, "
         "  sumMap([mid_k], [_sample_weight]) AS lat_m "
         "  FROM ("
-        f"    SELECT value, _sample_weight, us, {_sk_slot_expr('us')} AS mid_k "
+        f"    SELECT value, _sample_weight, us, {_raw_quantized_f64_key_expr('us')} AS mid_k "
         "    FROM ("
         f"      SELECT value, _sample_weight, raw_us, {_safe_float_expr('raw_us')} AS us "
         "      FROM ("
@@ -1064,7 +1066,7 @@ def _hybrid_dim_percentile_batch(
         f"{_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_cnt')}, "
         f"{_gated_col_expr('latency_sum_ms', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_sum', is_float=True)}, "
         "latency_min_us, latency_max_us, "
-        f"arrayMap(_v -> {_sk_slot_expr('_v')}, latency_sk_v) AS latency_sk_k, "
+        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, "
         f"{_gated_sk_wf_expr('latency', DIMENSIONS_SEMANTIC_VERSION, alias='latency_sk_wf')}, "
         "toUInt64(arraySum(latency_sk_w)) AS raw_sk_w_sum "
         f"FROM {perf_table} PREWHERE {proj_prewhere} "
@@ -1090,7 +1092,7 @@ def _hybrid_dim_percentile_batch(
         "  min(us) AS min_us, max(us) AS max_us, "
         "  sumMap([mid_k], [_sample_weight]) AS lat_m "
         "  FROM ("
-        f"    SELECT {', '.join(k for k, _ in key_projections)}, _sample_weight, us, {_sk_slot_expr('us')} AS mid_k "
+        f"    SELECT {', '.join(k for k, _ in key_projections)}, _sample_weight, us, {_raw_quantized_f64_key_expr('us')} AS mid_k "
         "    FROM ("
         f"      SELECT {masked_keys}, _sample_weight, raw_us, {_safe_float_expr('raw_us')} AS us "
         "      FROM ("
@@ -1351,6 +1353,156 @@ def _inline_legacy_dim_spans(
     return _collapse_legacy_windows(spans)
 
 
+_MAX_PREWHERE_CANDIDATES = 2000
+_CENTROID_UP_BOUND = 1.02
+_CENTROID_DN_BOUND = 0.98
+_SORT_QUANTILE_SPECS: dict[str, tuple[str, float, int]] = {
+    "p50_ms": ("latency_p50_ms", 0.5, 50),
+    "p95_ms": ("latency_p95_ms", 0.95, 95),
+    "p99_ms": ("latency_p99_ms", 0.99, 99),
+}
+
+
+def _ch_string_literal(value: str) -> str:
+    return (
+        "'"
+        + value.replace("\\", "\\\\")
+        .replace("'", "\\'")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+        .replace("\0", "\\0")
+        + "'"
+    )
+
+
+def _cand_dim_value_clause(dim_col: str, val_col: str, cand_by_dim: dict[str, list[str]]) -> str:
+    arms = [
+        f"({dim_col} = '{d}' AND {val_col} IN ({', '.join(_ch_string_literal(v) for v in vals)}))"
+        for d, vals in cand_by_dim.items()
+        if vals
+    ]
+    if not arms:
+        return "0"
+    return arms[0] if len(arms) == 1 else f"({' OR '.join(arms)})"
+
+
+def _select_top_dims_candidates(
+    rows: list[dict[str, Any]],
+    dimensions: list[str],
+    sort_column: str,
+) -> tuple[dict[str, list[str]], dict[str, float], bool]:
+    """Return ``(kept_by_dim, pruned_thresholds, has_eligible)`` with 100% exact scalar pruning."""
+    min_reqs = {d: (_MIN_ASN_REQUESTS if d == "asn" else _MIN_URL_REQUESTS) for d in dimensions}
+    eligible_by_dim: dict[str, list[dict[str, Any]]] = {d: [] for d in dimensions}
+    has_eligible = False
+    for row in rows:
+        dim = str(row.get("dimension") or "")
+        if dim not in eligible_by_dim:
+            continue
+        req_count = float(row.get("req_count") or 0.0)
+        if req_count > min_reqs[dim]:
+            eligible_by_dim[dim].append(row)
+            has_eligible = True
+    if not has_eligible:
+        return {d: [] for d in dimensions}, {}, False
+
+    kept_by_dim: dict[str, list[str]] = {d: [] for d in dimensions}
+    pruned_thresholds: dict[str, float] = {}
+    q_spec = _SORT_QUANTILE_SPECS.get(sort_column)
+
+    for dim in dimensions:
+        rows_d = eligible_by_dim[dim]
+        if len(rows_d) <= _TOP_N or (sort_column != "avg_ms" and q_spec is None):
+            kept_by_dim[dim] = [str(r.get("value") or "") for r in rows_d]
+            continue
+
+        if sort_column == "avg_ms":
+            bounded_avgs: list[float] = []
+            scored: list[tuple[str, float | None]] = []
+            for r in rows_d:
+                val = str(r.get("value") or "")
+                missing = int(r.get("missing_bounds") or 0)
+                req_c = float(r.get("req_count") or 0.0)
+                sum_us = r.get("sum_us")
+                if missing > 0 or sum_us is None or req_c <= 0.0:
+                    scored.append((val, None))
+                    continue
+                avg_raw = float(sum_us) / req_c / 1000.0
+                if not math.isfinite(avg_raw):
+                    scored.append((val, None))
+                    continue
+                bounded_avgs.append(avg_raw)
+                scored.append((val, avg_raw))
+            if len(bounded_avgs) < _TOP_N:
+                kept_by_dim[dim] = [val for val, _ in scored]
+                continue
+            bounded_avgs.sort(reverse=True)
+            cutoff = bounded_avgs[_TOP_N - 1] - 0.01
+            kept = [val for val, avg_raw in scored if avg_raw is None or avg_raw >= cutoff]
+            kept_by_dim[dim] = kept
+            if len(kept) < len(rows_d):
+                pruned_thresholds[dim] = cutoff
+            continue
+
+        assert q_spec is not None
+        _, q_val, _ = q_spec
+        bounded_lbs: list[float] = []
+        bounds_list: list[tuple[str, float | None]] = []
+        for r in rows_d:
+            val = str(r.get("value") or "")
+            missing = int(r.get("missing_bounds") or 0)
+            req_c = float(r.get("req_count") or 0.0)
+            min_raw = r.get("min_us")
+            max_raw = r.get("max_us")
+            sum_raw = r.get("sum_us")
+            if missing > 0 or min_raw is None or max_raw is None or sum_raw is None or req_c <= 0.0:
+                bounds_list.append((val, None))
+                continue
+            min_us = float(min_raw)
+            max_us = float(max_raw)
+            sum_us = float(sum_raw)
+            if not (math.isfinite(min_us) and math.isfinite(max_us) and math.isfinite(sum_us)):
+                bounds_list.append((val, None))
+                continue
+            mu_us = sum_us / req_c
+            ub_us = max_us
+            row_ub_raw = r.get("max_row_ub_us")
+            if row_ub_raw is not None:
+                row_ub_us = float(row_ub_raw)
+                if math.isfinite(row_ub_us):
+                    ub_us = min(ub_us, row_ub_us)
+            if min_us >= 0.0:
+                ub_us = min(ub_us, (_CENTROID_UP_BOUND / (1.0 - q_val)) * mu_us)
+            ub_us = max(min_us, ub_us)
+
+            lb_us = min_us
+            row_lb_raw = r.get("min_row_lb_us")
+            if row_lb_raw is not None:
+                row_lb_us = float(row_lb_raw)
+                if math.isfinite(row_lb_us):
+                    lb_us = max(lb_us, row_lb_us)
+            if min_us >= 0.0 and q_val * req_c > 1.0:
+                lb_us = max(lb_us, _CENTROID_DN_BOUND * (mu_us - (1.0 - q_val) * max_us) / q_val)
+            lb_us = min(max_us, lb_us)
+
+            lb_ms = math.floor(lb_us / 10.0) / 100.0
+            ub_ms = math.ceil(ub_us / 10.0) / 100.0
+            bounded_lbs.append(lb_ms)
+            bounds_list.append((val, ub_ms))
+        if len(bounded_lbs) < _TOP_N:
+            kept_by_dim[dim] = [val for val, _ in bounds_list]
+            continue
+        bounded_lbs.sort(reverse=True)
+        threshold_ms = bounded_lbs[_TOP_N - 1]
+        kept = [val for val, ub_ms in bounds_list if ub_ms is None or ub_ms >= threshold_ms]
+        kept_by_dim[dim] = kept
+        if len(kept) < len(rows_d):
+            pruned_thresholds[dim] = threshold_ms
+
+    return kept_by_dim, pruned_thresholds, True
+
+
 def _projection_percentile_batch(
     service: HighScaleService,
     *,
@@ -1379,56 +1531,101 @@ def _projection_percentile_batch(
     params["limit"] = _TOP_N
     if include_legacy:
         params["dimensions_semantic_version"] = _DIMENSIONS_MIN_SUPPORTED_VERSION
+    if edges:
+        params.update(edges.params)
     perf_table = performance_dimensions_read_table()
-    stage_proj = (
-        "SELECT dimension, value, latency_count AS raw_lat_cnt, "
+    min_reqs_expr = f"if(dimension = 'asn', {_MIN_ASN_REQUESTS}, {_MIN_URL_REQUESTS})"
+    tie_expr = "if(dimension = 'asn', toInt64OrNull(value), CAST(NULL, 'Nullable(Int64)')) ASC NULLS LAST, value ASC"
+    sum_expr = _gated_col_expr("latency_sum_ms", DIMENSIONS_SEMANTIC_VERSION, is_float=True)
+    q_spec = _SORT_QUANTILE_SPECS.get(sort_column)
+
+    if q_spec is not None:
+        q_col, _, q_pct = q_spec
+        row_is_unweighted = (
+            f"(semantic_version = {_DIMENSIONS_MIN_SUPPORTED_VERSION} "
+            f"OR (semantic_version >= {DIMENSIONS_SEMANTIC_VERSION} AND w_latency_count = toFloat64(latency_count)))"
+        )
+        safe_n_minus_1 = "if(latency_count > 0, toInt64(latency_count) - 1, toInt64(0))"
+        ub_floor_ok = (
+            "latency_count >= 1"
+            if q_pct == 50
+            else (
+                f"latency_count >= 1 AND (intDiv({safe_n_minus_1} * {q_pct}, 100) + 1) * 100 "
+                f">= toInt64(latency_count) * {q_pct}"
+            )
+        )
+        lb_ceil_ok = (
+            f"latency_count >= 1 AND intDiv({safe_n_minus_1} * {q_pct} + 99, 100) * 100 "
+            f"< toInt64(latency_count) * {q_pct}"
+        )
+        q_valid = f"{q_col} IS NOT NULL AND isFinite(ifNull({q_col}, 0.0)) AND ifNull({q_col}, -1.0) >= 0.0"
+        row_ub_proj = (
+            f", if(latency_count > 0, if({row_is_unweighted} AND {ub_floor_ok} AND {q_valid}, "
+            f"ifNull({q_col}, 0.0) * {_CENTROID_UP_BOUND}, latency_max_us), CAST(NULL, 'Nullable(Float64)')) "
+            "AS row_ub_us"
+        )
+        row_lb_proj = (
+            f", if(latency_count > 0, if({row_is_unweighted} AND {lb_ceil_ok} AND {q_valid}, "
+            f"ifNull({q_col}, 0.0) * {_CENTROID_DN_BOUND}, latency_min_us), CAST(NULL, 'Nullable(Float64)')) "
+            "AS row_lb_us"
+        )
+        row_ub_edge = ", toNullable(max_us) AS row_ub_us"
+        row_lb_edge = ", toNullable(min_us) AS row_lb_us"
+        bound_aggs = ", max(row_ub_us) AS max_row_ub_us, min(row_lb_us) AS min_row_lb_us"
+        bound_cols = ", max_row_ub_us, min_row_lb_us"
+        ranked_bound_cols = ", ranked.max_row_ub_us AS max_row_ub_us, ranked.min_row_lb_us AS min_row_lb_us"
+    else:
+        row_ub_proj = row_lb_proj = row_ub_edge = row_lb_edge = ""
+        bound_aggs = bound_cols = ranked_bound_cols = ""
+
+    missing_bounds_expr = (
+        f"toUInt64(latency_count > 0 AND (latency_min_us IS NULL OR latency_max_us IS NULL OR ({sum_expr}) IS NULL "
+        f"OR NOT isFinite(ifNull(latency_min_us, 0.0)) OR NOT isFinite(ifNull(latency_max_us, 0.0)) "
+        f"OR NOT isFinite(ifNull({sum_expr}, 0.0)))) AS missing_bounds"
+    )
+    stage_proj_q1 = (
+        "SELECT dimension, value, "
         f"{_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_cnt')}, "
-        f"{_gated_col_expr('latency_sum_ms', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_sum', is_float=True)}, "
-        "latency_min_us, latency_max_us, "
-        f"arrayMap(_v -> {_sk_slot_expr('_v')}, latency_sk_v) AS latency_sk_k, "
-        f"{_gated_sk_wf_expr('latency', DIMENSIONS_SEMANTIC_VERSION, alias='latency_sk_wf')}, "
-        "toUInt64(arraySum(latency_sk_w)) AS raw_sk_w_sum "
+        f"{sum_expr} AS g_lat_sum, "
+        f"latency_min_us, latency_max_us, {missing_bounds_expr}{row_ub_proj}{row_lb_proj} "
         f"FROM {perf_table} PREWHERE {proj_prewhere} WHERE {proj_where}"
     )
+
+    edge_key_projections: list[tuple[str, str]] = []
+    edge_gsets: list[str] = []
+    edge_dim_arms = edge_val_arms = edge_inner = ""
     if edges:
         table = request_facts_read_table()
-        params.update(edges.params)
         asn_key = _asn_key_expr(table)
-        key_projections = [("asn_key", asn_key) if d == "asn" else ("url_key", "url") for d in dimensions]
-        gsets = [f"({key_alias})" for key_alias, _ in key_projections]
-        dim_arms = ", ".join(
-            f"grouping({key_alias}) = 0, '{d}'" for d, (key_alias, _) in zip(dimensions, key_projections, strict=True)
+        edge_key_projections = [("asn_key", asn_key) if d == "asn" else ("url_key", "url") for d in dimensions]
+        edge_gsets = [f"({key_alias})" for key_alias, _ in edge_key_projections]
+        edge_dim_arms = ", ".join(
+            f"grouping({key_alias}) = 0, '{d}'"
+            for d, (key_alias, _) in zip(dimensions, edge_key_projections, strict=True)
         )
-        val_arms = ", ".join(f"grouping({key_alias}) = 0, {key_alias}" for key_alias, _ in key_projections)
+        edge_val_arms = ", ".join(f"grouping({key_alias}) = 0, {key_alias}" for key_alias, _ in edge_key_projections)
         edge_inner = (
-            f"SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
+            f"SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in edge_key_projections)}, "
             f"{_sample_weight_expr(table)} AS _sample_weight, {_elapsed_us_expr(table)} AS us "
             f"FROM {table} WHERE {edges.where}"
         )
-        edge_leg = (
-            "SELECT out_dim AS dimension, out_val AS value, raw_cnt AS raw_lat_cnt, "
-            "cnt AS g_lat_cnt, toNullable(sum_us) AS g_lat_sum, toNullable(min_us) AS latency_min_us, "
-            "toNullable(max_us) AS latency_max_us, lat_m.1 AS latency_sk_k, lat_m.2 AS latency_sk_wf, "
-            "raw_cnt AS raw_sk_w_sum "
+        edge_leg_q1 = (
+            "SELECT out_dim AS dimension, out_val AS value, cnt AS g_lat_cnt, "
+            "toNullable(sum_us) AS g_lat_sum, toNullable(min_us) AS latency_min_us, "
+            f"toNullable(max_us) AS latency_max_us, toUInt64(0) AS missing_bounds{row_ub_edge}{row_lb_edge} "
             "FROM ("
-            f"  SELECT multiIf({dim_arms}, '') AS out_dim, multiIf({val_arms}, '') AS out_val, "
-            "  count() AS raw_cnt, sum(_sample_weight) AS cnt, sum(us * _sample_weight) AS sum_us, "
-            "  min(us) AS min_us, max(us) AS max_us, "
-            f"  sumMap([{_sk_slot_expr('assumeNotNull(us)')}], [_sample_weight]) AS lat_m "
+            f"  SELECT multiIf({edge_dim_arms}, '') AS out_dim, multiIf({edge_val_arms}, '') AS out_val, "
+            "  sum(_sample_weight) AS cnt, sum(us * _sample_weight) AS sum_us, min(us) AS min_us, max(us) AS max_us "
             f"  FROM ({edge_inner}) "
             "  WHERE us IS NOT NULL AND isFinite(us) "
-            f"  GROUP BY GROUPING SETS ({', '.join(gsets)}) "
+            f"  GROUP BY GROUPING SETS ({', '.join(edge_gsets)}) "
             "  HAVING out_dim != '' AND out_val != ''"
             ")"
         )
-        stage_source = f"({stage_proj} UNION ALL {edge_leg})"
+        stage_q1_source = f"({stage_proj_q1} UNION ALL {edge_leg_q1})"
     else:
-        stage_source = f"({stage_proj})"
-    min_reqs_expr = f"if(dimension = 'asn', {_MIN_ASN_REQUESTS}, {_MIN_URL_REQUESTS})"
-    tie_expr = "if(dimension = 'asn', toInt64OrNull(value), CAST(NULL, 'Nullable(Int64)')) ASC NULLS LAST, value ASC"
-    p50_expr = _hist_nearest_rank_q_us_sql("0.5", "q_arr[1]")
-    p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
-    p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
+        stage_q1_source = f"({stage_proj_q1})"
+
     if include_legacy:
         leg_cte = (
             "leg AS ("
@@ -1442,7 +1639,14 @@ def _projection_percentile_batch(
             "  GROUP BY dimension"
             "), "
         )
-        final_select = (
+        q1_final = (
+            "SELECT dimension, ranked.value AS value, ranked.req_count AS req_count, "
+            "ranked.sum_us AS sum_us, ranked.min_us AS min_us, ranked.max_us AS max_us, "
+            f"ranked.missing_bounds AS missing_bounds{ranked_bound_cols}, "
+            "leg.legacy_rows AS legacy_rows, leg.legacy_lo_map AS legacy_lo_map, leg.legacy_hi_map AS legacy_hi_map "
+            "FROM ranked FULL OUTER JOIN leg USING (dimension)"
+        )
+        q2_final = (
             "SELECT dimension, ranked.value AS value, ranked.req_count AS req_count, "
             "ranked.avg_ms AS avg_ms, ranked.p50_ms AS p50_ms, ranked.p95_ms AS p95_ms, ranked.p99_ms AS p99_ms, "
             "leg.legacy_rows AS legacy_rows, leg.legacy_lo_map AS legacy_lo_map, leg.legacy_hi_map AS legacy_hi_map "
@@ -1450,45 +1654,145 @@ def _projection_percentile_batch(
         )
     else:
         leg_cte = ""
-        final_select = "SELECT dimension, value, req_count, avg_ms, p50_ms, p95_ms, p99_ms FROM ranked "
-    rows = service.client.execute(
-        f"/* perf:top_dims */ WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds, "
-        f"{leg_cte}"
+        q1_final = f"SELECT dimension, value, req_count, sum_us, min_us, max_us, missing_bounds{bound_cols} FROM ranked"
+        q2_final = "SELECT dimension, value, req_count, avg_ms, p50_ms, p95_ms, p99_ms FROM ranked "
+
+    q1_sql = (
+        f"/* perf:top_dims_candidates */ WITH {leg_cte}"
         "ranked AS ("
-        "  SELECT dimension, value, req_count, "
-        "  round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
-        f"  round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p50_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p50_ms, "
-        f"  round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p95_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p95_ms, "
-        f"  round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p99_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p99_ms "
-        "  FROM ("
-        "    SELECT dimension, value, raw_req_count, req_count, sum_us, min_us, max_us, raw_total_w, "
-        "    arraySum(lat_m.2) AS total_w, "
-        f"    {_weighted_map_quantiles_sql('lat_m', (0.5, 0.95, 0.99))} AS q_arr "
-        "    FROM ("
-        "      SELECT dimension, value, "
-        "      sum(raw_lat_cnt) AS raw_req_count, "
-        "      sum(g_lat_cnt) AS req_count, "
-        "      sum(g_lat_sum) AS sum_us, "
-        "      min(latency_min_us) AS min_us, "
-        "      max(latency_max_us) AS max_us, "
-        "      sum(raw_sk_w_sum) AS raw_total_w, "
-        "      sumMap(latency_sk_k, latency_sk_wf) AS lat_m "
-        f"      FROM {stage_source} GROUP BY dimension, value "
-        f"      HAVING req_count > {min_reqs_expr}"
-        "    )"
-        "  ) "
-        f"  ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
-        "  LIMIT {limit:UInt32} BY dimension"
+        "  SELECT dimension, value, "
+        "  sum(g_lat_cnt) AS req_count, "
+        "  sum(g_lat_sum) AS sum_us, "
+        "  min(latency_min_us) AS min_us, "
+        "  max(latency_max_us) AS max_us, "
+        f"  sum(missing_bounds) AS missing_bounds{bound_aggs} "
+        f"  FROM {stage_q1_source} GROUP BY dimension, value "
+        f"  HAVING req_count > {min_reqs_expr}"
         ") "
-        f"{final_select}"
-        f"ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr}",
-        params,
+        f"{q1_final}"
     )
-    grouped: dict[str, list[dict[str, Any]]] = {d: [] for d in dimensions}
-    for row in rows:
-        dim = str(row.get("dimension") or "")
-        if dim in grouped:
-            grouped[dim].append(row)
+    cand_rows = service.client.execute(q1_sql, params)
+    kept_by_dim, pruned_thresholds, has_eligible = _select_top_dims_candidates(cand_rows, dimensions, sort_column)
+    if not has_eligible:
+        grouped_empty: dict[str, list[dict[str, Any]]] = {d: [] for d in dimensions}
+        if include_legacy:
+            for row in cand_rows:
+                dim = str(row.get("dimension") or "")
+                if dim in grouped_empty and int(row.get("legacy_rows") or 0) > 0:
+                    grouped_empty[dim].append(
+                        {
+                            "dimension": dim,
+                            "value": "",
+                            "req_count": 0,
+                            "avg_ms": None,
+                            "p50_ms": None,
+                            "p95_ms": None,
+                            "p99_ms": None,
+                            "legacy_rows": row.get("legacy_rows"),
+                            "legacy_lo_map": row.get("legacy_lo_map"),
+                            "legacy_hi_map": row.get("legacy_hi_map"),
+                        }
+                    )
+        return grouped_empty
+
+    total_kept = sum(len(kept_by_dim[d]) for d in dimensions)
+    active_cands: dict[str, list[str]] | None = kept_by_dim if total_kept <= _MAX_PREWHERE_CANDIDATES else None
+    bounds_cte = f"CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds, " if edges else ""
+    p50_expr = _hist_nearest_rank_q_us_sql("0.5", "q_arr[1]")
+    p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
+    p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
+
+    def _run_stage2(
+        target_dims: list[str], cand_filter: dict[str, list[str]] | None
+    ) -> dict[str, list[dict[str, Any]]]:
+        s2_prewhere = proj_prewhere
+        if cand_filter is not None:
+            s2_prewhere = f"{proj_prewhere} AND {_cand_dim_value_clause('dimension', 'value', cand_filter)}"
+        stage_proj = (
+            "SELECT dimension, value, latency_count AS raw_lat_cnt, "
+            f"{_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_cnt')}, "
+            f"{_gated_col_expr('latency_sum_ms', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_sum', is_float=True)}, "
+            "latency_min_us, latency_max_us, "
+            f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, "
+            f"{_gated_sk_wf_expr('latency', DIMENSIONS_SEMANTIC_VERSION, alias='latency_sk_wf')}, "
+            "toUInt64(arraySum(latency_sk_w)) AS raw_sk_w_sum "
+            f"FROM {perf_table} PREWHERE {s2_prewhere} WHERE {proj_where}"
+        )
+        if edges:
+            edge_having = "out_dim != '' AND out_val != ''"
+            if cand_filter is not None:
+                edge_having = f"{edge_having} AND {_cand_dim_value_clause('out_dim', 'out_val', cand_filter)}"
+            edge_leg = (
+                "SELECT out_dim AS dimension, out_val AS value, raw_cnt AS raw_lat_cnt, "
+                "cnt AS g_lat_cnt, toNullable(sum_us) AS g_lat_sum, toNullable(min_us) AS latency_min_us, "
+                "toNullable(max_us) AS latency_max_us, lat_m.1 AS latency_sk_k, lat_m.2 AS latency_sk_wf, "
+                "raw_cnt AS raw_sk_w_sum "
+                "FROM ("
+                f"  SELECT multiIf({edge_dim_arms}, '') AS out_dim, multiIf({edge_val_arms}, '') AS out_val, "
+                "  count() AS raw_cnt, sum(_sample_weight) AS cnt, sum(us * _sample_weight) AS sum_us, "
+                "  min(us) AS min_us, max(us) AS max_us, "
+                f"  sumMap([{_raw_quantized_f64_key_expr('assumeNotNull(us)')}], [_sample_weight]) AS lat_m "
+                f"  FROM ({edge_inner}) "
+                "  WHERE us IS NOT NULL AND isFinite(us) "
+                f"  GROUP BY GROUPING SETS ({', '.join(edge_gsets)}) "
+                f"  HAVING {edge_having}"
+                ")"
+            )
+            stage_source = f"({stage_proj} UNION ALL {edge_leg})"
+        else:
+            stage_source = f"({stage_proj})"
+        with_prefix = f"WITH {bounds_cte}{leg_cte}" if (bounds_cte or leg_cte) else "WITH "
+        sql = (
+            f"/* perf:top_dims */ {with_prefix}"
+            "ranked AS ("
+            "  SELECT dimension, value, req_count, "
+            "  round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
+            f"  round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p50_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p50_ms, "
+            f"  round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p95_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p95_ms, "
+            f"  round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p99_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p99_ms "
+            "  FROM ("
+            "    SELECT dimension, value, raw_req_count, req_count, sum_us, min_us, max_us, raw_total_w, "
+            "    arraySum(lat_m.2) AS total_w, "
+            f"    {_weighted_map_quantiles_sql('lat_m', (0.5, 0.95, 0.99))} AS q_arr "
+            "    FROM ("
+            "      SELECT dimension, value, "
+            "      sum(raw_lat_cnt) AS raw_req_count, "
+            "      sum(g_lat_cnt) AS req_count, "
+            "      sum(g_lat_sum) AS sum_us, "
+            "      min(latency_min_us) AS min_us, "
+            "      max(latency_max_us) AS max_us, "
+            "      sum(raw_sk_w_sum) AS raw_total_w, "
+            "      sumMap(latency_sk_k, latency_sk_wf) AS lat_m "
+            f"      FROM {stage_source} GROUP BY dimension, value "
+            f"      HAVING req_count > {min_reqs_expr}"
+            "    )"
+            "  ) "
+            f"  ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
+            "  LIMIT {limit:UInt32} BY dimension"
+            ") "
+            f"{q2_final}"
+            f"ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr}"
+        )
+        rows_out = service.client.execute(sql, params)
+        grouped_out: dict[str, list[dict[str, Any]]] = {d: [] for d in target_dims}
+        for row in rows_out:
+            dim = str(row.get("dimension") or "")
+            if dim in grouped_out:
+                grouped_out[dim].append(row)
+        return grouped_out
+
+    grouped = _run_stage2(dimensions, active_cands)
+    if active_cands is not None and pruned_thresholds:
+        retry_dims = [
+            d
+            for d, threshold in pruned_thresholds.items()
+            if sum(1 for r in grouped[d] if r.get(sort_column) is not None and float(r[sort_column]) >= threshold)
+            < _TOP_N
+        ]
+        if retry_dims:
+            full_grouped = _run_stage2(dimensions, None)
+            for d in retry_dims:
+                grouped[d] = full_grouped[d]
     return grouped
 
 

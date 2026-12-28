@@ -214,18 +214,18 @@ fn canonical_fixture_has_cross_stack_ingest_parity() {
         )]
     );
 
-    let (mut requests, mut bandwidth) = (0, 0);
+    let (mut requests, mut bandwidth) = (0.0, 0.0);
     for key in fake.keys("processed/summary/request/") {
         for batch in batches(&fake.bucket.borrow()[&key]) {
             let bundles = batch.column_by_name("bundle").unwrap().as_string::<i32>();
             let request_counts = batch
                 .column_by_name("requests")
                 .unwrap()
-                .as_primitive::<arrow_array::types::Int64Type>();
+                .as_primitive::<arrow_array::types::Float64Type>();
             let byte_counts = batch
                 .column_by_name("total_bandwidth_bytes")
                 .unwrap()
-                .as_primitive::<arrow_array::types::Int64Type>();
+                .as_primitive::<arrow_array::types::Float64Type>();
             for i in 0..batch.num_rows() {
                 if bundles.value(i) == "overview" {
                     requests += request_counts.value(i);
@@ -234,7 +234,7 @@ fn canonical_fixture_has_cross_stack_ingest_parity() {
             }
         }
     }
-    assert_eq!((requests, bandwidth), (5, 70));
+    assert_eq!((requests, bandwidth), (5.0, 70.0));
     assert_eq!(
         tick_with_service(&fake, &fixture_service)
             .unwrap()
@@ -383,19 +383,19 @@ fn canonical_fixture_six_paginated_objects_interrupted_publication_parity() {
     assert_eq!(distinct_ips.len(), 0);
     assert_eq!(total_bytes, 70);
 
-    let (mut ov_requests, mut ov_bandwidth, mut ov_ips) = (0i64, 0i64, 0i64);
-    let (mut ts_requests, mut ts_5xx, mut ts_bytes) = (0i64, 0i64, 0i64);
+    let (mut ov_requests, mut ov_bandwidth, mut ov_ips) = (0.0, 0.0, 0i64);
+    let (mut ts_requests, mut ts_5xx, mut ts_bytes) = (0.0, 0.0, 0.0);
     for key in fake.keys("processed/summary/request/") {
         for batch in batches(&fake.bucket.borrow()[&key]) {
             let bundles = batch.column_by_name("bundle").unwrap().as_string::<i32>();
             let req_col = batch
                 .column_by_name("requests")
                 .unwrap()
-                .as_primitive::<arrow_array::types::Int64Type>();
+                .as_primitive::<arrow_array::types::Float64Type>();
             let bw_col = batch
                 .column_by_name("total_bandwidth_bytes")
                 .unwrap()
-                .as_primitive::<arrow_array::types::Int64Type>();
+                .as_primitive::<arrow_array::types::Float64Type>();
             let ip_col = batch
                 .column_by_name("ip_count_observed")
                 .unwrap()
@@ -403,11 +403,11 @@ fn canonical_fixture_six_paginated_objects_interrupted_publication_parity() {
             let s5xx_col = batch
                 .column_by_name("status_5xx")
                 .unwrap()
-                .as_primitive::<arrow_array::types::Int64Type>();
+                .as_primitive::<arrow_array::types::Float64Type>();
             let bytes_col = batch
                 .column_by_name("resp_bytes_sum")
                 .unwrap()
-                .as_primitive::<arrow_array::types::Int64Type>();
+                .as_primitive::<arrow_array::types::Float64Type>();
             for i in 0..batch.num_rows() {
                 match bundles.value(i) {
                     "overview" => {
@@ -425,8 +425,8 @@ fn canonical_fixture_six_paginated_objects_interrupted_publication_parity() {
             }
         }
     }
-    assert_eq!((ov_requests, ov_bandwidth, ov_ips), (5, 70, 0));
-    assert_eq!((ts_requests, ts_5xx, ts_bytes), (5, 1, 70));
+    assert_eq!((ov_requests, ov_bandwidth, ov_ips), (5.0, 70.0, 0));
+    assert_eq!((ts_requests, ts_5xx, ts_bytes), (5.0, 1.0, 70.0));
 }
 
 #[test]

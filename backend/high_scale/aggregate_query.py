@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import contextvars
+import math
 import re
 import sys
 from collections.abc import Mapping
@@ -20,6 +21,7 @@ from backend.core.clickhouse.constants import (
 )
 from backend.high_scale._common import (
     REQUEST_FACTS_V2_CLIENT_IP_SQL,
+    clickhouse_string_literal,
     is_real_clickhouse_client,
     pk_range_or_expr,
     v2_typed_cf_string_expr,
@@ -230,6 +232,11 @@ _HOURLY_ROLLUP_HOURS_SQL = "bucket_start >= {h_start:DateTime64(3)} AND bucket_s
 _CLEAN_PAIRS_REF = "SELECT bucket_start, max_generation FROM _clean_pairs"
 _MAX_PINNED_CLEAN_HOURS = 2500
 _MAX_PINNED_DIRTY_SPANS = 64
+_CLIENT_IP_PIGEONHOLE_SEED = 100.0
+_CLIENT_IP_PIGEONHOLE_DIRTY_SEED = 100.0
+_CLIENT_IP_PIGEONHOLE_MAX_DIRTY_HOURS = 2
+_CLIENT_IP_PIGEONHOLE_MAX_CANDIDATES = 2000
+_CLIENT_IP_PIGEONHOLE_CHUNK_SIZE = 500
 
 
 @dataclass(frozen=True)
@@ -517,6 +524,195 @@ def _query_fact_aggregates(
     return totals, rows
 
 
+def _query_client_ip_pigeonhole(
+    client: AggregateQueryClient,
+    *,
+    table: str,
+    plan: _HourlyRollupPlan,
+    cte_prefix: str,
+    tot_union: str,
+    edge_clause: str | None,
+    fence: str,
+    h_params: dict[str, Any],
+    row_limit: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """Exact 2-pass pigeonhole Top-N for ``client_ip`` over a pinned hourly rollup plan.
+
+    Returns ``None`` whenever any exactness or bounding precondition fails so the caller falls back
+    to the full exact hourly scan.
+    """
+    if not plan.clean_pairs:
+        return None
+    dirty_hours = sum((end_ts - start_ts + 3599) // 3600 for start_ts, end_ts in plan.dirty_spans)
+    if dirty_hours > _CLIENT_IP_PIGEONHOLE_MAX_DIRTY_HOURS:
+        return None
+
+    n_clean = len(plan.clean_pairs)
+    seed = float(_CLIENT_IP_PIGEONHOLE_SEED)
+    dirty_seed = float(_CLIENT_IP_PIGEONHOLE_DIRTY_SEED)
+    dirty_time_parts: list[str] = []
+    if plan.dirty_spans:
+        dirty_time_parts.append(pk_range_or_expr(plan.dirty_spans, column="bucket_start"))
+    if edge_clause is not None:
+        dirty_time_parts.append(edge_clause)
+    has_dirty = bool(dirty_time_parts)
+    dirty_time_sql = (
+        f"({' OR '.join(dirty_time_parts)})"
+        if len(dirty_time_parts) > 1
+        else (dirty_time_parts[0] if dirty_time_parts else "")
+    )
+
+    tot_sql = f"{cte_prefix}SELECT sum(agg_cnt) AS total_count FROM ({tot_union})"
+    pass1_clean_sql = (
+        f"{cte_prefix}SELECT value, sum({_REQUEST_AGG_WEIGHT}) AS observed_w, count() AS seen_clean_rows "
+        "FROM request_aggregates_1h_v2 "
+        f"WHERE service_id={{service_id:String}} AND dimension={{dimension:String}} AND {_HOURLY_ROLLUP_HOURS_SQL} "
+        f"AND (bucket_start, generation) IN ({_CLEAN_PAIRS_REF}) "
+        f"AND {_REQUEST_AGG_WEIGHT} >= {{ph_seed:Float64}} "
+        "GROUP BY value"
+    )
+    pass1_clean_params = {**h_params, "ph_seed": seed}
+    pass1_dirty_sql = (
+        f"SELECT value, sum({_REQUEST_AGG_WEIGHT}) AS dirty_w FROM {table} "
+        f"WHERE service_id={{service_id:String}} AND dimension={{dimension:String}} "
+        f"AND {dirty_time_sql} AND {fence} "
+        "GROUP BY value HAVING dirty_w >= {ph_dirty_seed:Float64}"
+    )
+    pass1_dirty_params = {**h_params, "ph_dirty_seed": dirty_seed}
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3 if has_dirty else 2) as pool:
+            tot_fut = pool.submit(contextvars.copy_context().run, client.execute, tot_sql, h_params)
+            clean_fut = pool.submit(contextvars.copy_context().run, client.execute, pass1_clean_sql, pass1_clean_params)
+            dirty_fut = (
+                pool.submit(contextvars.copy_context().run, client.execute, pass1_dirty_sql, pass1_dirty_params)
+                if has_dirty
+                else None
+            )
+            totals = list(tot_fut.result())
+            pass1_clean_rows = list(clean_fut.result())
+            pass1_dirty_rows = list(dirty_fut.result()) if dirty_fut is not None else []
+    except ClickHouseError as exc:
+        if _is_clickhouse_timeout(exc):
+            raise
+        return None
+
+    pass1_by_val: dict[str, tuple[float, int]] = {}
+    for row in pass1_clean_rows:
+        val = str(row["value"])
+        obs = float(row.get("observed_w") or 0.0)
+        seen_cnt = int(row.get("seen_clean_rows") or 0)
+        if val in pass1_by_val or not math.isfinite(obs) or obs < 0 or seen_cnt < 0 or seen_cnt > n_clean:
+            return None
+        pass1_by_val[val] = (obs, seen_cnt)
+
+    dirty_by_val: dict[str, float] = {}
+    for row in pass1_dirty_rows:
+        val = str(row["value"])
+        dw = float(row.get("dirty_w") or 0.0)
+        if val in dirty_by_val or not math.isfinite(dw) or dw < 0:
+            return None
+        dirty_by_val[val] = dw
+
+    seen_values = set(pass1_by_val) | set(dirty_by_val)
+    if len(seen_values) < row_limit:
+        return None
+    lbs = sorted(
+        (pass1_by_val.get(v, (0.0, 0))[0] + dirty_by_val.get(v, 0.0) for v in seen_values),
+        reverse=True,
+    )
+    threshold = lbs[row_limit - 1]
+    dirty_bound = dirty_seed if has_dirty else 0.0
+    tol = max(1e-6, 1e-9 * max(abs(threshold), 1.0))
+    if seed * n_clean + dirty_bound >= threshold - tol:
+        return None
+
+    candidates: list[str] = []
+    for v in seen_values:
+        obs, seen_cnt = pass1_by_val.get(v, (0.0, 0))
+        dw_opt = dirty_by_val.get(v)
+        dirty_rem = 0.0 if (not has_dirty or dw_opt is not None) else dirty_bound
+        if obs + (dw_opt or 0.0) + dirty_rem + seed * (n_clean - seen_cnt) >= threshold - tol:
+            candidates.append(v)
+    if len(candidates) < row_limit or len(candidates) > _CLIENT_IP_PIGEONHOLE_MAX_CANDIDATES:
+        return None
+    if any("\x00" in v or "\n" in v or "\r" in v for v in candidates):
+        return None
+
+    need_clean = [v for v in candidates if pass1_by_val.get(v, (0.0, 0))[1] < n_clean]
+    need_dirty = [v for v in candidates if has_dirty and v not in dirty_by_val]
+    clean_exact: dict[str, float] = {
+        v: pass1_by_val[v][0] for v in candidates if pass1_by_val.get(v, (0.0, 0))[1] == n_clean
+    }
+    dirty_exact: dict[str, float] = {v: dirty_by_val[v] for v in candidates if v in dirty_by_val}
+
+    def _fetch_clean() -> dict[str, float] | None:
+        fetched: dict[str, float] = {}
+        for i in range(0, len(need_clean), _CLIENT_IP_PIGEONHOLE_CHUNK_SIZE):
+            literals = ", ".join(
+                clickhouse_string_literal(v) for v in need_clean[i : i + _CLIENT_IP_PIGEONHOLE_CHUNK_SIZE]
+            )
+            sql = (
+                f"{cte_prefix}SELECT value, sum({_REQUEST_AGG_WEIGHT}) AS clean_w "
+                "FROM request_aggregates_1h_v2 "
+                f"WHERE service_id={{service_id:String}} AND dimension={{dimension:String}} AND {_HOURLY_ROLLUP_HOURS_SQL} "
+                f"AND (bucket_start, generation) IN ({_CLEAN_PAIRS_REF}) "
+                f"AND value IN ({literals}) GROUP BY value"
+            )
+            for row in client.execute(sql, h_params):
+                cw = float(row.get("clean_w") or 0.0)
+                if not math.isfinite(cw) or cw < 0:
+                    return None
+                val = str(row["value"])
+                fetched[val] = fetched.get(val, 0.0) + cw
+        return fetched
+
+    def _fetch_dirty() -> dict[str, float] | None:
+        fetched: dict[str, float] = {}
+        for i in range(0, len(need_dirty), _CLIENT_IP_PIGEONHOLE_CHUNK_SIZE):
+            literals = ", ".join(
+                clickhouse_string_literal(v) for v in need_dirty[i : i + _CLIENT_IP_PIGEONHOLE_CHUNK_SIZE]
+            )
+            sql = (
+                f"SELECT value, sum({_REQUEST_AGG_WEIGHT}) AS dirty_w FROM {table} "
+                f"WHERE service_id={{service_id:String}} AND dimension={{dimension:String}} "
+                f"AND {dirty_time_sql} AND {fence} "
+                f"AND value IN ({literals}) GROUP BY value"
+            )
+            for row in client.execute(sql, h_params):
+                dw = float(row.get("dirty_w") or 0.0)
+                if not math.isfinite(dw) or dw < 0:
+                    return None
+                val = str(row["value"])
+                fetched[val] = fetched.get(val, 0.0) + dw
+        return fetched
+
+    try:
+        if need_clean and need_dirty:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                c_fut = pool.submit(contextvars.copy_context().run, _fetch_clean)
+                d_fut = pool.submit(contextvars.copy_context().run, _fetch_dirty)
+                c_res, d_res = c_fut.result(), d_fut.result()
+        else:
+            c_res = _fetch_clean() if need_clean else {}
+            d_res = _fetch_dirty() if need_dirty else {}
+    except ClickHouseError as exc:
+        if _is_clickhouse_timeout(exc):
+            raise
+        return None
+    if c_res is None or d_res is None:
+        return None
+    clean_exact.update(c_res)
+    dirty_exact.update(d_res)
+
+    ranked = sorted(
+        ((clean_exact.get(v, 0.0) + dirty_exact.get(v, 0.0), v) for v in candidates),
+        key=lambda item: (-item[0], item[1]),
+    )
+    rows = [{"value": val, "aggregate_count": total} for total, val in ranked[:row_limit]]
+    return totals, rows
+
+
 def query_clickhouse_aggregate(
     client: AggregateQueryClient,
     request: AggregateRequest,
@@ -617,14 +813,32 @@ def query_clickhouse_aggregate(
                         "GROUP BY value"
                     )
                 try:
-                    totals = client.execute(
-                        f"{cte_prefix}SELECT sum(agg_cnt) AS total_count FROM ({tot_union})", h_params
+                    pigeonhole_res = (
+                        _query_client_ip_pigeonhole(
+                            client,
+                            table=table,
+                            plan=plan,
+                            cte_prefix=cte_prefix,
+                            tot_union=tot_union,
+                            edge_clause=edge_clause,
+                            fence=fence,
+                            h_params=h_params,
+                            row_limit=row_limit,
+                        )
+                        if dimension == "client_ip" and plan is not None and plan.clean_pairs
+                        else None
                     )
-                    rows = client.execute(
-                        f"{cte_prefix}SELECT value, sum(agg_cnt) AS aggregate_count FROM ({top_union}) "
-                        f"GROUP BY value ORDER BY aggregate_count DESC, value ASC LIMIT {row_limit}",
-                        h_params,
-                    )
+                    if pigeonhole_res is not None:
+                        totals, rows = pigeonhole_res
+                    else:
+                        totals = client.execute(
+                            f"{cte_prefix}SELECT sum(agg_cnt) AS total_count FROM ({tot_union})", h_params
+                        )
+                        rows = client.execute(
+                            f"{cte_prefix}SELECT value, sum(agg_cnt) AS aggregate_count FROM ({top_union}) "
+                            f"GROUP BY value ORDER BY aggregate_count DESC, value ASC LIMIT {row_limit}",
+                            h_params,
+                        )
                 except ClickHouseError as exc:
                     if _is_clickhouse_timeout(exc):
                         raise

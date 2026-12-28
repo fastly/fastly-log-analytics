@@ -1525,13 +1525,13 @@ mod summary_bundles {
         let after = summary_view(&fake, day, day + 86_400, 30);
         assert_eq!(kinds(&after), ["day", "window"]);
         assert_eq!(after.iter().map(|f| f.2).sum::<u64>(), 68);
-        let requests: i64 = after
+        let requests: f64 = after
             .iter()
             .flat_map(|(_, key, _)| read(&fake.bucket.borrow()[key]))
             .filter(|row| row["bundle"] == "overview")
-            .map(|row| row["requests"].as_i64().unwrap())
+            .map(|row| row["requests"].as_f64().unwrap())
             .sum();
-        assert_eq!(requests, 68);
+        assert_eq!(requests, 68.0);
         let partial = summary_view(&fake, BASE + 60, BASE + HOUR, 30);
         assert_eq!(kinds(&partial), ["window", "window"]);
         assert_eq!(partial.iter().map(|f| f.2).sum::<u64>(), 28);
@@ -1869,8 +1869,116 @@ mod summary_bundles {
             row.get("field").and_then(Value::as_str) == Some("!c_type_mix:exact_v1")
                 && row.get("value").and_then(Value::as_str) == Some("ins_source")
         }));
+        // `ins_ip/ip_win` drops IPs without 401/403 denials or 404s per window, so its
+        // per-IP `ip_total_reqs`, `auth_attempts`, `auth_path_sketch`, and `dim_totals`
+        // reflect only the windows where each IP was retained.
+        let is_ip_win = |r: &Map<String, Value>| {
+            matches!(
+                r.get("bundle").and_then(Value::as_str),
+                Some("ins_ip" | "dim_totals")
+            ) && r.get("field").and_then(Value::as_str) == Some("ip_win")
+        };
+        let (got_ip_win, got): (Rows, Rows) = got.into_iter().partition(is_ip_win);
+        let (want_ip_win, want): (Rows, Rows) = want.into_iter().partition(is_ip_win);
         assert_same(&got, &want);
         assert_same(&got_slices, &want_slices);
+        let win_keys: Vec<String> = fake
+            .keys(WINDOWS)
+            .into_iter()
+            .filter(|k| k.contains("/hour=08/"))
+            .collect();
+        assert_eq!(win_keys.len(), 12);
+        let mut expected_total = 0.0f64;
+        let mut expected_truncated = false;
+        let mut expected_ips: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+        let mut expected_sketches: BTreeMap<String, (Option<summary::Hll>, Option<summary::Hll>)> =
+            BTreeMap::new();
+        for wkey in &win_keys {
+            for row in read(&fake.bucket.borrow()[wkey]) {
+                if !is_ip_win(&row) {
+                    continue;
+                }
+                if row["bundle"] == "dim_totals" {
+                    expected_total += row["requests"].as_f64().unwrap();
+                    expected_truncated |= row["truncated"].as_bool().unwrap();
+                    continue;
+                }
+                let ip = row["value"].as_str().unwrap().to_owned();
+                let entry = expected_ips.entry(ip.clone()).or_insert_with(|| {
+                    let mut m = Map::new();
+                    m.insert("bundle".into(), "ins_ip".into());
+                    m.insert("bucket".into(), (BASE * 1000).into());
+                    m.insert("field".into(), "ip_win".into());
+                    m.insert("value".into(), ip.clone().into());
+                    for col in [
+                        "requests",
+                        "errors",
+                        "count",
+                        "auth_attempts",
+                        "ip_total_reqs",
+                    ] {
+                        m.insert(col.into(), 0.0.into());
+                    }
+                    m
+                });
+                for col in [
+                    "requests",
+                    "errors",
+                    "count",
+                    "auth_attempts",
+                    "ip_total_reqs",
+                ] {
+                    let prev = entry[col].as_f64().unwrap();
+                    entry.insert(col.into(), (prev + row[col].as_f64().unwrap()).into());
+                }
+                let sk = expected_sketches.entry(ip).or_default();
+                for (col, slot) in [
+                    ("auth_path_sketch", &mut sk.0),
+                    ("not_found_path_sketch", &mut sk.1),
+                ] {
+                    if let Some(hex_s) = row.get(col).and_then(Value::as_str) {
+                        let bytes = hex::decode(hex_s).unwrap();
+                        slot.get_or_insert_with(summary::Hll::default)
+                            .merge_bytes(&bytes);
+                    }
+                }
+            }
+        }
+        for (ip, (auth, nf)) in expected_sketches {
+            let entry = expected_ips.get_mut(&ip).unwrap();
+            if let Some(h) = auth {
+                entry.insert("auth_path_sketch".into(), hex::encode(h.to_bytes()).into());
+            }
+            if let Some(h) = nf {
+                entry.insert(
+                    "not_found_path_sketch".into(),
+                    hex::encode(h.to_bytes()).into(),
+                );
+            }
+        }
+        let mut expected_total_row = Map::new();
+        expected_total_row.insert("bundle".into(), "dim_totals".into());
+        expected_total_row.insert("bucket".into(), (BASE * 1000).into());
+        expected_total_row.insert("field".into(), "ip_win".into());
+        expected_total_row.insert("value".into(), "ins_ip".into());
+        expected_total_row.insert("requests".into(), expected_total.into());
+        expected_total_row.insert("truncated".into(), expected_truncated.into());
+        let mut expected_ip_win = vec![expected_total_row];
+        expected_ip_win.extend(expected_ips.into_values());
+        let (_, expected_ip_win) = split_slices(expected_ip_win);
+        assert_same(&got_ip_win, &expected_ip_win);
+        assert_eq!(got_ip_win.len(), want_ip_win.len());
+        for (g, w) in got_ip_win.iter().zip(&want_ip_win) {
+            assert_eq!(g["bundle"], w["bundle"]);
+            assert_eq!(g["value"], w["value"]);
+            if g["bundle"] == "dim_totals" {
+                assert_eq!(g["truncated"], w["truncated"]);
+            } else {
+                for col in ["requests", "errors", "count", "not_found_path_sketch"] {
+                    assert_eq!(g.get(col), w.get(col), "ip_win {:?} {col}", g["value"]);
+                }
+            }
+        }
         let name = bundle::parse_name(&key).unwrap();
         assert_eq!((name.unit, name.count), (8, 12));
         assert_eq!(
@@ -2213,17 +2321,17 @@ mod summary_bundles {
             .into_iter()
             .find(|k| *k != old_day)
             .expect("the day bundle is rebuilt");
-        let overview: i64 = read(&fake.bucket.borrow()[&new_day])
+        let overview: f64 = read(&fake.bucket.borrow()[&new_day])
             .iter()
             .filter(|r| r["bundle"] == "overview")
-            .map(|r| r["requests"].as_i64().unwrap())
+            .map(|r| r["requests"].as_f64().unwrap())
             .sum();
-        let old_total: i64 = day_rows
+        let old_total: f64 = day_rows
             .iter()
             .filter(|r| r["bundle"] == "overview")
-            .map(|r| r["requests"].as_i64().unwrap())
+            .map(|r| r["requests"].as_f64().unwrap())
             .sum();
-        assert_eq!(overview, old_total + late.num_rows() as i64);
+        assert_eq!(overview, old_total + late.num_rows() as f64);
 
         fake.now
             .set(fake.now.get() + ingest::compaction::DELETE_GRACE_S + 1);
@@ -3379,7 +3487,7 @@ mod summary_bundles {
             .iter()
             .find(|e| e.key == "flp_summary")
             .and_then(|e| e.value.as_deref());
-        assert_eq!(summary_ver, Some("3"));
+        assert_eq!(summary_ver, Some("4"));
 
         let layout_raw = kv
             .iter()
