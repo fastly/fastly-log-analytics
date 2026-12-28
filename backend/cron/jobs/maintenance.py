@@ -143,7 +143,7 @@ def _seal_session_settled_rollup(client: object, service_id: str) -> None:
             service_id,
             days=2,
             skip_recent_buckets=4,
-            max_buckets=16,
+            max_buckets=48,
             apply=True,
         )
         if sess_report.compacted or sess_report.aborted:

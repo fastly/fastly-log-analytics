@@ -411,7 +411,7 @@ def test_candidate_precheck_skips_empty_pushes_prewhere_and_falls_back_above_500
     _run(few_client)
     few_q = few_client.queries()
     url_sql, url_params = few_q["batch_url_perf"]
-    url_pre = re.search(r"\bPREWHERE\b(.*?)WHERE \(url != ''\)", url_sql)
+    url_pre = re.search(r"\bPREWHERE\b(.*?)\bWHERE\b.*?\(url != ''\)", url_sql)
     assert url_pre and "url IN JSONExtract({cand_url_0:String}, 'Array(String)')" in url_pre.group(1)
     assert "IN (SELECT url FROM" not in url_sql
     assert json.loads(url_params["cand_url_0"]) == ["/api/a", "/api/b"]
@@ -3753,7 +3753,8 @@ def test_r23_hs_insight_tier2_sql_shape() -> None:
     url_fallback_sql, _ = _build_url_perf(
         {"latency_regression"}, present=url_present, rollup_span=None, filter_clause="", candidates={"url": None}
     )
-    assert "AND (custom_fields['elapsed'] != '') WHERE (url != '')" in url_fallback_sql
+    assert "AND (custom_fields['elapsed'] != '') WHERE " in url_fallback_sql
+    assert "AND (url != '')" in url_fallback_sql.split(" WHERE ", 1)[1]
     assert "WHERE url != '' " in url_fallback_sql.split("FROM base", 1)[1]
 
     c_params: dict[str, Any] = {}
@@ -3766,9 +3767,10 @@ def test_r23_hs_insight_tier2_sql_shape() -> None:
         candidate_params=c_params,
     )
     assert (
-        "AND (custom_fields['elapsed'] != '' AND url IN JSONExtract({cand_url_0:String}, 'Array(String)')) "
-        "WHERE (url != '')"
-    ) in url_pre_sql
+        "AND (custom_fields['elapsed'] != '' AND url IN JSONExtract({cand_url_0:String}, 'Array(String)')) WHERE "
+        in url_pre_sql
+    )
+    assert "AND (url != '')" in url_pre_sql.split(" WHERE ", 1)[1]
     assert "WHERE url != '' " not in url_pre_sql.split("FROM base", 1)[1]
 
     assert sql_queries._STALE_CHROME_WIN_FILTER.count("extract(") == 1

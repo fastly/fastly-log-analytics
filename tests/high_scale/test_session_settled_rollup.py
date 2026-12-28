@@ -402,6 +402,68 @@ def test_compaction_guards_backfill_and_cli() -> None:
         assert session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b_orphan) is None
 
 
+def test_digest_passes_external_group_by_settings_and_backfill_isolates_bucket_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    now = datetime(2026, 12, 27, 4, 0, tzinfo=UTC)
+    b_bad = datetime(2026, 12, 27, 1, 0, tzinfo=UTC)
+    b_good = datetime(2026, 12, 27, 0, 30, tzinfo=UTC)
+
+    seen_settings: list[dict[str, str] | None] = []
+
+    class _SettingsClient:
+        def execute(
+            self, sql: str, params: dict[str, Any] | None = None, settings: dict[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            seen_settings.append(settings)
+            return [
+                {
+                    "source_rows": 0,
+                    "distinct_keys": 0,
+                    "source_requests": 0,
+                    "batch_checksum": 0,
+                    "batch_count": 0,
+                    "batch_xor": 0,
+                    "min_ms": 0,
+                    "max_ms": 0,
+                }
+            ]
+
+        def insert_rows(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    session_settled_rollup.compute_session_bucket_digest(_SettingsClient(), _SERVICE_ID, b_good)
+    assert seen_settings == [{"max_execution_time": "120", "max_bytes_before_external_group_by": "1073741824"}]
+
+    with _isolated_chdb() as (db, _):
+        _seed_batch(
+            db, _SERVICE_ID, "bad", [{"ts": b_bad + timedelta(minutes=5), "client_ip": "198.51.100.9", "ja4": "jb"}]
+        )
+        _seed_batch(
+            db, _SERVICE_ID, "good", [{"ts": b_good + timedelta(minutes=5), "client_ip": "198.51.100.8", "ja4": "jg"}]
+        )
+        _, client = _make_service(db)
+        orig_compact = session_settled_rollup.compact_settled_session_bucket
+
+        def _flaky_compact(c: Any, sid: str, bucket: datetime, **kw: Any) -> Any:
+            if bucket == b_bad:
+                raise RuntimeError("ClickHouse timeout")
+            return orig_compact(c, sid, bucket, **kw)
+
+        with (
+            patch.object(session_settled_rollup, "compact_settled_session_bucket", side_effect=_flaky_compact),
+            caplog.at_level(logging.WARNING, logger=session_settled_rollup.__name__),
+        ):
+            report = session_settled_rollup.backfill_settled_sessions(client, _SERVICE_ID, days=1, apply=True, now=now)
+
+        assert b_bad in report.aborted
+        assert b_good in report.compacted
+        assert session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b_good) is not None
+        assert any("ClickHouse timeout" in rec.getMessage() for rec in caplog.records)
+
+
 def test_invalidation_hooks_and_missing_table_rolling_deploy() -> None:
     now = datetime(2026, 12, 27, 4, 0, tzinfo=UTC)
     b1 = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)

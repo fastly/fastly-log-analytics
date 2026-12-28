@@ -27,7 +27,16 @@ import {
 } from "./network-rollup";
 import { enrichShieldingRouteWithPopDistance } from "./origin";
 import { shapeShieldingRoutes } from "./origin-rollup";
-import { bodyOrHeaderServiceId, extractFilterFieldNames, queryRange, readRequestParams, resolveRangeTokenWindow } from "./query-params";
+import {
+  alignCompletedHourWindow,
+  bodyOrHeaderServiceId,
+  extractFilterFieldNames,
+  isEmptyRollupAnswer,
+  isEmptyRollupManifest,
+  queryRange,
+  readRequestParams,
+  resolveRangeTokenWindow,
+} from "./query-params";
 import { CloudBudgetError, formatBudgetAmount } from "./range-loader";
 import type { CloudQueryContext } from "./readiness";
 import { getOrCreateAgg } from "./residual-primitives";
@@ -182,22 +191,47 @@ export async function cloudNetworkRollup(
     end = (await response.json() as { latest_log_at?: string | null }).latest_log_at ?? new Date().toISOString();
     deps.assertAdapterEpoch(request, entryMetaEpoch);
   }
-  const { start } = tokenWindow ?? queryRange({ ...params, end }, 24);
+  const { start: unalignedStart } = tokenWindow ?? queryRange({ ...params, end }, 24);
+  const unalignedEnd = end;
+  const aligned = params.network_residual ? null : alignCompletedHourWindow(params, unalignedStart, unalignedEnd);
+  let effectiveStart = aligned?.start ?? unalignedStart;
+  let effectiveEnd = aligned?.end ?? unalignedEnd;
   const serviceId = bodyOrHeaderServiceId(request, params, deps.decodeUriStrict);
   const serviceFlags = await deps.loadServiceRollupFlags(serviceId, request.signal);
   deps.assertAdapterEpoch(request, entryMetaEpoch);
-  const rollupManifest = await deps.prefetchRollupManifest(serviceId, start, end, request, entryMetaEpoch);
-  let answer: unknown;
-  try {
-    answer = await deps.rollupAnswer(path, {
+  const runNetworkWindow = async (
+    winStart: string,
+    winEnd: string,
+    prefetched: PrefetchedRollupManifest | undefined,
+  ) =>
+    deps.rollupAnswer(path, {
       ...params,
-      start_time: start,
-      end_time: end,
+      start_time: winStart,
+      end_time: winEnd,
       ...serviceId ? { service_id: serviceId } : {},
       ...(serviceFlags.active_log_field_ids ? { active_log_field_ids: serviceFlags.active_log_field_ids } : {}),
       ...(typeof serviceFlags.edge_only === "boolean" ? { edge_only: serviceFlags.edge_only } : {}),
-    }, serviceId, request.signal, rollupManifest ? { rollupManifest } : undefined);
-    deps.assertAdapterEpoch(request, entryMetaEpoch);
+    }, serviceId, request.signal, prefetched ? { rollupManifest: prefetched } : undefined);
+  let rollupManifest = await deps.prefetchRollupManifest(serviceId, effectiveStart, effectiveEnd, request, entryMetaEpoch);
+  let answer: unknown;
+  try {
+    let fallbackToUnaligned = false;
+    if (aligned && isEmptyRollupManifest(rollupManifest)) {
+      fallbackToUnaligned = true;
+    } else {
+      answer = await runNetworkWindow(effectiveStart, effectiveEnd, rollupManifest);
+      deps.assertAdapterEpoch(request, entryMetaEpoch);
+      if (aligned && answer !== null && !isShieldingPartial(answer) && !isNetworkPartial(answer) && isEmptyRollupAnswer(answer)) {
+        fallbackToUnaligned = true;
+      }
+    }
+    if (fallbackToUnaligned) {
+      effectiveStart = unalignedStart;
+      effectiveEnd = unalignedEnd;
+      rollupManifest = await deps.prefetchRollupManifest(serviceId, effectiveStart, effectiveEnd, request, entryMetaEpoch);
+      answer = await runNetworkWindow(effectiveStart, effectiveEnd, rollupManifest);
+      deps.assertAdapterEpoch(request, entryMetaEpoch);
+    }
   } catch (error) {
     if (
       request.signal.aborted ||
@@ -212,7 +246,7 @@ export async function cloudNetworkRollup(
     return null;
   }
   if (isShieldingPartial(answer)) {
-    return cloudNetworkShielding(request, path, entryMetaEpoch, deps, { ...answer, start, end });
+    return cloudNetworkShielding(request, path, entryMetaEpoch, deps, { ...answer, start: effectiveStart, end: effectiveEnd });
   }
   if (!isNetworkPartial(answer)) return answer ? deps.jsonResponse(answer, request) : null;
   const residual = await deps.reenterRequest(new Request(request.url, {

@@ -162,6 +162,32 @@ def test_log_discovery_records_error_when_discover_prefix_raises(monkeypatch, st
 
 
 @pytest.mark.no_postgres
+def test_log_discovery_runs_both_minute_prefixes_in_parallel(monkeypatch, stub_sync_env):
+    import threading
+
+    barrier = threading.Barrier(2, timeout=2.0)
+    prefixes: list[str] = []
+    lock = threading.Lock()
+
+    def _concurrent_discover(sid: str, *, prefix_subpath: str | None = None, **_kw) -> int:
+        assert sid == "svc-1"
+        barrier.wait()
+        with lock:
+            prefixes.append(str(prefix_subpath))
+        return 3
+
+    monkeypatch.setattr("backend.cron.jobs.sync.discover_prefix", _concurrent_discover)
+    _run_log_discovery_cron.__wrapped__("svc-1")
+
+    assert len(prefixes) == 2
+    assert len(set(prefixes)) == 2
+    stub_sync_env["log"].assert_called_once()
+    args, kwargs = stub_sync_env["log"].call_args
+    assert args[3] == "success"
+    assert kwargs["files_downloaded"] == 6
+
+
+@pytest.mark.no_postgres
 def test_backfill_partitions_cover_every_overlapping_minute_using_whole_hours_where_possible():
     from backend.cron.jobs.sync import _backfill_partitions
 
