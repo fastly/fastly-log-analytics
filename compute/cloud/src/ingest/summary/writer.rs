@@ -4,24 +4,26 @@ use super::accumulators::{
     asset_type, contains_ci, lat, leg, min_opt, rank, sketch_ids, starts_with_ci, top_elapsed,
     top_untimed, top_urls, ttfb_us, AnyNum, Asset, AssetUrl, BudgetedHist, Dim, DimKey, ElapsedAgg,
     FieldAgg, FieldCol, FilterSlices, FilteredAgg, FilteredNetBase, FilteredNetFull,
-    FilteredNetRtt, FilteredNetSeriesAgg, FilteredOriginIp, FilteredOriginSeriesAgg, InsAsnAgg,
-    InsAsnHealthAgg, InsIpAgg, InsIpHistAgg, InsIpRsaAgg, InsIpWinAgg, InsLatAgg, InsSketchAgg,
-    InsUrlAgg, InsUrlPcrAgg, IpTable, Key, MapCell, Minute, Net, Num, Origin, OriginRow,
-    OriginSeries, OriginSlim, Overview, Pivot, Quality, Rows, Series, Session, ShieldRouteAgg,
-    Slices, Tally, Transport, TransportBase, UrlAgg, ValueAgg, NO_IP, NO_SLICE,
+    FilteredNetRtt, FilteredNetSeriesAgg, FilteredOriginIp, FilteredOriginSeriesAgg,
+    FilteredPerfWaterfall, InsAsnAgg, InsAsnHealthAgg, InsIpAgg, InsIpHistAgg, InsIpRsaAgg,
+    InsIpWinAgg, InsLatAgg, InsSketchAgg, InsUrlAgg, InsUrlPcrAgg, IpTable, Key, MapCell, Minute,
+    Net, Num, Origin, OriginRow, OriginSeries, OriginSlim, Overview, Pivot, Quality, Rows, Series,
+    Session, ShieldRouteAgg, Slices, Tally, Transport, TransportBase, UrlAgg, ValueAgg, NO_IP,
+    NO_SLICE,
 };
 use super::schema::{
     fields, filtered_net_cap, filtered_net_series_cap, filtered_origin_cap,
-    filtered_origin_series_cap, filtered_rollup_cap, filtered_value_cap, ip_sketch_fields, opt_s,
-    push_hist_bufs, push_hist_slices, schema, value_keep, Out, OutSink, RowBuf, ASSET_RULE_VERSION,
-    ASSET_STATUS_K, ASSET_URL_K, C, CONTENT_TYPE_ROLLUP_IDX, DAY_MS, DIMS, DIM_HISTS, DIM_K,
-    FILTERED_NET_GROUP_FIELDS, FILTERED_NET_SERIES_FIELDS, FILTERED_NET_STATUS_K,
-    FILTERED_ORIGIN_FIELDS, FILTERED_ORIGIN_SERIES_FIELDS, FILTERED_ROLLUP_FIELDS,
-    FILTERED_VALUE_FIELDS, FILTERED_VALUE_METRICS, HEADER_IP_K, HIST_COLS, INS_ASN_K, INS_IP_K,
-    INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, METRO_CITY, MINUTE_MS, PIVOT_FIELDS, REF_STEM, SAMPLE_K,
-    SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_JOIN, SHIELD_JOIN_LIMIT,
-    SHIELD_LEG_BYTES, SHIELD_ROUTE_K, SLOW_URL_RESERVE, SOURCE_CAPTURE_PROOF, SUMMARY_VERSION,
-    TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS, WINDOW_SUMMARY_RG_ROWS,
+    filtered_origin_series_cap, filtered_perf_cap, filtered_perf_series_cap, filtered_rollup_cap,
+    filtered_value_cap, ip_sketch_fields, opt_s, push_hist_bufs, push_hist_slices, schema,
+    value_keep, Out, OutSink, RowBuf, ASSET_RULE_VERSION, ASSET_STATUS_K, ASSET_URL_K, C,
+    CONTENT_TYPE_ROLLUP_IDX, DAY_MS, DIMS, DIM_HISTS, DIM_K, FILTERED_NET_GROUP_FIELDS,
+    FILTERED_NET_SERIES_FIELDS, FILTERED_NET_STATUS_K, FILTERED_ORIGIN_FIELDS,
+    FILTERED_ORIGIN_SERIES_FIELDS, FILTERED_PERF_FIELDS, FILTERED_PERF_SERIES_FIELDS,
+    FILTERED_ROLLUP_FIELDS, FILTERED_VALUE_FIELDS, FILTERED_VALUE_METRICS, HEADER_IP_K, HIST_COLS,
+    INS_ASN_K, INS_IP_K, INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, METRO_CITY, MINUTE_MS, PIVOT_FIELDS,
+    REF_STEM, SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_JOIN,
+    SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K, SLOW_URL_RESERVE, SOURCE_CAPTURE_PROOF,
+    SUMMARY_VERSION, TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS, WINDOW_SUMMARY_RG_ROWS,
 };
 use crate::ingest::arrow::{cell, col};
 use crate::ingest::cache_state::{self, CacheState, Outcome};
@@ -1963,6 +1965,73 @@ impl<'a> Default for FilteredOriginMaps<'a> {
     }
 }
 
+struct FilteredPerfMaps<'a> {
+    statuses: Vec<String>,
+    url: FastMap<(u8, Cow<'a, str>), ElapsedAgg>,
+    asn_i: FastMap<(u8, i64), ElapsedAgg>,
+    asn: FastMap<(u8, Cow<'a, str>), ElapsedAgg>,
+    ttl_buckets: [[i64; 4]; FILTERED_NET_STATUS_K],
+    waterfall: [Option<FilteredPerfWaterfall>; FILTERED_NET_STATUS_K],
+    s_waterfall_steps: Vec<i64>,
+    s_waterfall: Vec<[Option<FilteredPerfWaterfall>; FILTERED_NET_STATUS_K]>,
+    perf_overflow: [bool; FILTERED_PERF_FIELDS.len()],
+    perf_overflow_reqs: [i64; FILTERED_PERF_FIELDS.len()],
+    series_overflow: [bool; FILTERED_PERF_SERIES_FIELDS.len()],
+    series_overflow_reqs: [i64; FILTERED_PERF_SERIES_FIELDS.len()],
+}
+
+impl<'a> FilteredPerfMaps<'a> {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            statuses: Vec::with_capacity(FILTERED_NET_STATUS_K),
+            url: FastMap::with_capacity_and_hasher(cap, Default::default()),
+            asn_i: FastMap::with_capacity_and_hasher(cap.min(64), Default::default()),
+            asn: FastMap::default(),
+            ttl_buckets: [[0; 4]; FILTERED_NET_STATUS_K],
+            waterfall: std::array::from_fn(|_| None),
+            s_waterfall_steps: Vec::with_capacity(cap.min(128)),
+            s_waterfall: Vec::with_capacity(cap.min(128)),
+            perf_overflow: [false; FILTERED_PERF_FIELDS.len()],
+            perf_overflow_reqs: [0; FILTERED_PERF_FIELDS.len()],
+            series_overflow: [false; FILTERED_PERF_SERIES_FIELDS.len()],
+            series_overflow_reqs: [0; FILTERED_PERF_SERIES_FIELDS.len()],
+        }
+    }
+
+    #[inline]
+    fn s_waterfall_slot(&mut self, step: i64) -> usize {
+        if let Some(&last) = self.s_waterfall_steps.last() {
+            if last == step {
+                return self.s_waterfall_steps.len() - 1;
+            }
+        }
+        if let Some(pos) = self.s_waterfall_steps.iter().position(|&s| s == step) {
+            pos
+        } else {
+            let pos = self.s_waterfall_steps.len();
+            self.s_waterfall_steps.push(step);
+            self.s_waterfall.push(std::array::from_fn(|_| None));
+            pos
+        }
+    }
+
+    fn mark_perf_overflow(&mut self, idx: usize) {
+        self.perf_overflow[idx] = true;
+        self.perf_overflow_reqs[idx] += 1;
+    }
+
+    fn mark_series_overflow(&mut self, idx: usize) {
+        self.series_overflow[idx] = true;
+        self.series_overflow_reqs[idx] += 1;
+    }
+}
+
+impl<'a> Default for FilteredPerfMaps<'a> {
+    fn default() -> Self {
+        Self::with_capacity(0)
+    }
+}
+
 fn filtered_proto_bucket_idx(raw: Option<&str>) -> u8 {
     let trimmed = raw.unwrap_or("").trim();
     if trimmed.is_empty() || trimmed == "-" || trimmed.eq_ignore_ascii_case("null") {
@@ -2030,7 +2099,8 @@ fn filtered_bool_state_idx(col: Option<FieldCol<'_>>, i: usize) -> Option<u8> {
 
 /// The v3 rows (`dims`, `series5`, `series1`, `bins`, `assets`, `asset_urls`, `transport`,
 /// `origin`, `urls`, `quality`, `filtered_rollups`, `filtered_value`, `filtered_net`,
-/// `filtered_net_series`, `filtered_origin`, `filtered_origin_series`, and their `dim_totals`) in
+/// `filtered_net_series`, `filtered_origin`, `filtered_origin_series`, `filtered_perf`,
+/// `filtered_perf_series`, and their `dim_totals`) in
 /// one pass over the rows, returning `sample` rows in order for [`write_sample`].
 fn write_v3<'a>(
     rows: &[Rows<'a>],
@@ -2043,6 +2113,7 @@ fn write_v3<'a>(
     FilteredState<'a>,
     FilteredNetMaps<'a>,
     FilteredOriginMaps<'a>,
+    FilteredPerfMaps<'a>,
 ) {
     const FIELD_DIMS: [&str; 5] = ["pop", "oip", "edge", "backend", "region"];
     debug_assert_eq!(FIELD_DIMS[0], "pop");
@@ -2102,6 +2173,12 @@ fn write_v3<'a>(
     } else {
         FilteredOriginMaps::default()
     };
+    let mut perf_maps = if status_pivot.is_some() {
+        let total_rows = rows.iter().map(|r| r.live_rows.len()).sum::<usize>();
+        FilteredPerfMaps::with_capacity(total_rows.min(512))
+    } else {
+        FilteredPerfMaps::default()
+    };
     let mut proto_bucket_cache: [(&'a str, u8); KEY_CACHE_LEN] = [("", 0); KEY_CACHE_LEN];
     let mut ct_cache: [(&'a str, Option<u8>); KEY_CACHE_LEN] = [("", None); KEY_CACHE_LEN];
     let mut pop_keys: Vec<Key<'a>> = Vec::new();
@@ -2113,6 +2190,7 @@ fn write_v3<'a>(
                 pivot_to_net.push(Some(net_maps.statuses.len() as u8));
                 let owned = value.as_ref().to_owned();
                 origin_maps.statuses.push(owned.clone());
+                perf_maps.statuses.push(owned.clone());
                 net_maps.statuses.push(owned);
             } else {
                 pivot_to_net.push(None);
@@ -3083,6 +3161,102 @@ fn write_v3<'a>(
             if let Some(ttl) = c.ttl.get(i) {
                 ttl_buckets[ttl_bucket_idx(ttl)] += 1;
             }
+            if let Some(sid) = net_status {
+                let sid_idx = usize::from(sid);
+                if elapsed_lat.is_some() {
+                    if url_is_plain {
+                        if let Some(trimmed) = url.map(str::trim).filter(|s| !s.is_empty()) {
+                            perf_maps
+                                .url
+                                .entry((sid, Cow::Borrowed(trimmed)))
+                                .or_default()
+                                .add(elapsed_lat);
+                        }
+                    } else if let Some(col) = &url_col {
+                        col.for_each_key(i, false, |key| {
+                            let rendered = key.render();
+                            let trimmed = rendered.trim();
+                            if !trimmed.is_empty() {
+                                let url_key = if trimmed.len() == rendered.len() {
+                                    rendered
+                                } else {
+                                    Cow::Owned(trimmed.to_owned())
+                                };
+                                perf_maps
+                                    .url
+                                    .entry((sid, url_key))
+                                    .or_default()
+                                    .add(elapsed_lat);
+                            }
+                        });
+                    }
+                    if asn_is_plain {
+                        if let Some(a) = raw_asn {
+                            perf_maps
+                                .asn_i
+                                .entry((sid, a))
+                                .or_default()
+                                .add(elapsed_lat);
+                        }
+                    } else if let Some(col) = &asn_col {
+                        col.for_each_key(i, false, |key| {
+                            let rendered = key.render();
+                            if !rendered.is_empty() {
+                                perf_maps
+                                    .asn
+                                    .entry((sid, rendered))
+                                    .or_default()
+                                    .add(elapsed_lat);
+                            }
+                        });
+                    }
+                }
+                if let Some(ttl) = c.ttl.get(i) {
+                    perf_maps.ttl_buckets[sid_idx][ttl_bucket_idx(ttl)] += 1;
+                }
+                if let (Some(t), Some(e)) = (ttfb, elapsed) {
+                    let no_origin = n.cache.no_origin();
+                    perf_maps.waterfall[sid_idx]
+                        .get_or_insert_with(FilteredPerfWaterfall::default)
+                        .add(t, e, ottfb, ottlb, no_origin);
+                    let step_idx = perf_maps.s_waterfall_slot(step);
+                    perf_maps.s_waterfall[step_idx][sid_idx]
+                        .get_or_insert_with(FilteredPerfWaterfall::default)
+                        .add(t, e, ottfb, ottlb, no_origin);
+                }
+            } else if net_status_overflow {
+                if elapsed_lat.is_some() {
+                    if url_is_plain {
+                        if url.is_some_and(|u| !u.trim().is_empty()) {
+                            perf_maps.mark_perf_overflow(0);
+                        }
+                    } else if let Some(col) = &url_col {
+                        col.for_each_key(i, false, |key| {
+                            if !key.render().trim().is_empty() {
+                                perf_maps.mark_perf_overflow(0);
+                            }
+                        });
+                    }
+                    if asn_is_plain {
+                        if raw_asn.is_some() {
+                            perf_maps.mark_perf_overflow(1);
+                        }
+                    } else if let Some(col) = &asn_col {
+                        col.for_each_key(i, false, |key| {
+                            if !key.render().is_empty() {
+                                perf_maps.mark_perf_overflow(1);
+                            }
+                        });
+                    }
+                }
+                if c.ttl.get(i).is_some() {
+                    perf_maps.mark_perf_overflow(2);
+                }
+                if ttfb.is_some() && elapsed.is_some() {
+                    perf_maps.mark_perf_overflow(3);
+                    perf_maps.mark_series_overflow(0);
+                }
+            }
 
             if ttfb.is_some() {
                 let key = sample_key(c.req_id.get(i, false), ts, url, cell(r.ip, i), i);
@@ -3580,6 +3754,7 @@ fn write_v3<'a>(
         filtered_state,
         net_maps,
         origin_maps,
+        perf_maps,
     )
 }
 
@@ -4369,6 +4544,332 @@ fn write_filtered_origin(origin_maps: FilteredOriginMaps<'_>, bucket: i64, out: 
             "status:overall",
             &key_arena[start..end],
             &mut origin_bufs[0],
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_filtered_perf_elapsed<K>(
+    out: &mut Out,
+    bucket: i64,
+    field: &str,
+    items_iter: impl IntoIterator<Item = (K, ElapsedAgg)>,
+    min_requests: i64,
+    overflow: (bool, i64),
+    elapsed_buf: &mut Vec<u8>,
+    arena: &mut String,
+    format_key: impl Fn(&K, &mut String),
+) {
+    let keep = filtered_perf_cap(field);
+    arena.clear();
+    let mut items: Vec<(ElapsedAgg, usize, usize)> = Vec::new();
+    let mut total: i64 = 0;
+    for (k, u) in items_iter {
+        total += u.requests;
+        let start = arena.len();
+        format_key(&k, arena);
+        items.push((u, start, arena.len()));
+    }
+    let truncated = items.len() > keep;
+    let kept_indices: Vec<usize> = if items.len() <= keep {
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_unstable_by(|&i, &j| {
+            items[j]
+                .0
+                .requests
+                .cmp(&items[i].0.requests)
+                .then_with(|| arena[items[i].1..items[i].2].cmp(&arena[items[j].1..items[j].2]))
+        });
+        order
+    } else {
+        let metrics: Vec<(i64, i64, i64)> = items
+            .iter()
+            .map(|(u, _, _)| {
+                let e_max = if u.elapsed.is_empty() {
+                    0
+                } else {
+                    u.elapsed.max()
+                };
+                let e_cnt = u.elapsed.count();
+                let e_avg = if e_cnt == 0 {
+                    0
+                } else {
+                    (u.elapsed_sum / e_cnt as f64) as i64
+                };
+                (u.requests, e_max, e_avg)
+            })
+            .collect();
+        let mut selected = vec![false; items.len()];
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        let reserve = SLOW_URL_RESERVE.min(keep);
+        let eligible_reserve = reserve / 2;
+        let unconditional_reserve = reserve - eligible_reserve;
+        for cmp_kind in 0..2 {
+            for (eligible_only, limit) in [(true, eligible_reserve), (false, unconditional_reserve)]
+            {
+                let cmp = |&i: &usize, &j: &usize| -> std::cmp::Ordering {
+                    let a = metrics[i];
+                    let b = metrics[j];
+                    let a_elig = if eligible_only {
+                        a.0 > min_requests
+                    } else {
+                        a.1 > 0
+                    };
+                    let b_elig = if eligible_only {
+                        b.0 > min_requests
+                    } else {
+                        b.1 > 0
+                    };
+                    let ord = if cmp_kind == 0 {
+                        b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2))
+                    } else {
+                        b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1))
+                    };
+                    b_elig
+                        .cmp(&a_elig)
+                        .then(ord)
+                        .then_with(|| b.0.cmp(&a.0))
+                        .then_with(|| {
+                            arena[items[i].1..items[i].2].cmp(&arena[items[j].1..items[j].2])
+                        })
+                };
+                if limit > 0 && limit < order.len() {
+                    order.select_nth_unstable_by(limit - 1, cmp);
+                }
+                for &idx in order.iter().take(limit) {
+                    selected[idx] = true;
+                }
+            }
+        }
+        let remaining_quota = keep.saturating_sub(selected.iter().filter(|&&s| s).count());
+        if remaining_quota > 0 {
+            let mut unselected: Vec<usize> = (0..items.len()).filter(|&i| !selected[i]).collect();
+            let cmp = |&i: &usize, &j: &usize| {
+                let a = metrics[i];
+                let b = metrics[j];
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| arena[items[i].1..items[i].2].cmp(&arena[items[j].1..items[j].2]))
+            };
+            if remaining_quota < unselected.len() {
+                unselected.select_nth_unstable_by(remaining_quota - 1, cmp);
+            }
+            for &idx in unselected.iter().take(remaining_quota) {
+                selected[idx] = true;
+            }
+        }
+        let mut kept: Vec<usize> = (0..items.len()).filter(|&i| selected[i]).collect();
+        kept.sort_unstable_by(|&i, &j| {
+            items[j]
+                .0
+                .requests
+                .cmp(&items[i].0.requests)
+                .then_with(|| arena[items[i].1..items[i].2].cmp(&arena[items[j].1..items[j].2]))
+        });
+        kept
+    };
+    push_total(
+        out,
+        bucket,
+        "filtered_perf",
+        field,
+        total + overflow.1,
+        truncated || overflow.0,
+    );
+    for idx in kept_indices {
+        let (agg, start, end) = &items[idx];
+        agg.push_for_bundle(
+            out,
+            "filtered_perf",
+            bucket,
+            field,
+            &arena[*start..*end],
+            elapsed_buf,
+        );
+    }
+}
+
+fn write_filtered_perf(perf_maps: FilteredPerfMaps<'_>, bucket: i64, out: &mut Out) {
+    let FilteredPerfMaps {
+        statuses,
+        url,
+        asn_i,
+        asn,
+        ttl_buckets,
+        waterfall,
+        s_waterfall_steps,
+        s_waterfall,
+        perf_overflow,
+        perf_overflow_reqs,
+        series_overflow,
+        series_overflow_reqs,
+    } = perf_maps;
+    let mut elapsed_buf = Vec::new();
+    let mut key_arena = String::new();
+    let s = |sid: u8| statuses[sid as usize].as_str();
+    emit_filtered_perf_elapsed(
+        out,
+        bucket,
+        "status:url",
+        url,
+        5,
+        (perf_overflow[0], perf_overflow_reqs[0]),
+        &mut elapsed_buf,
+        &mut key_arena,
+        |(sid, v), buf| append_json_pair(buf, s(*sid), v.as_ref()),
+    );
+    if asn.is_empty() {
+        emit_filtered_perf_elapsed(
+            out,
+            bucket,
+            "status:asn",
+            asn_i,
+            10,
+            (perf_overflow[1], perf_overflow_reqs[1]),
+            &mut elapsed_buf,
+            &mut key_arena,
+            |&(sid, a), buf| append_json_pair_i64(buf, s(sid), a),
+        );
+    } else {
+        let mut merged: FastMap<(u8, Cow<'_, str>), ElapsedAgg> =
+            FastMap::with_capacity_and_hasher(asn.len() + asn_i.len(), Default::default());
+        for ((sid, a), v) in asn_i {
+            match merged.entry((sid, Cow::Owned(a.to_string()))) {
+                Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+                Entry::Occupied(mut e) => {
+                    e.get_mut().merge(&v);
+                }
+            }
+        }
+        for (k, v) in asn {
+            match merged.entry(k) {
+                Entry::Vacant(e) => {
+                    e.insert(v);
+                }
+                Entry::Occupied(mut e) => {
+                    e.get_mut().merge(&v);
+                }
+            }
+        }
+        emit_filtered_perf_elapsed(
+            out,
+            bucket,
+            "status:asn",
+            merged,
+            10,
+            (perf_overflow[1], perf_overflow_reqs[1]),
+            &mut elapsed_buf,
+            &mut key_arena,
+            |(sid, v), buf| append_json_pair(buf, s(*sid), v.as_ref()),
+        );
+    }
+    let ttl_rows: Vec<(u8, &'static str, i64)> = ttl_buckets
+        .into_iter()
+        .enumerate()
+        .take(statuses.len())
+        .flat_map(|(sid, counts)| {
+            TTL_BUCKET_ORDER
+                .into_iter()
+                .filter_map(move |(idx, label)| {
+                    let n = counts[idx];
+                    (n > 0).then_some((sid as u8, label, n))
+                })
+        })
+        .collect();
+    let ttl_total: i64 = ttl_rows.iter().map(|&(_, _, n)| n).sum();
+    let (ttl_rows, ttl_kept, _, ttl_truncated) = top_rendered_items_into(
+        ttl_rows
+            .into_iter()
+            .map(|(sid, label, n)| ((sid, label), n)),
+        |&n| n,
+        filtered_perf_cap("status:ttl_bucket"),
+        &mut key_arena,
+        |&(sid, label), buf| append_json_pair(buf, s(sid), label),
+    );
+    push_total(
+        out,
+        bucket,
+        "filtered_perf",
+        "status:ttl_bucket",
+        ttl_total + perf_overflow_reqs[2],
+        ttl_truncated || perf_overflow[2],
+    );
+    for (row_idx, start, end) in ttl_kept {
+        let n = ttl_rows[row_idx].1;
+        out.push(&[
+            (C::Bundle, V::S("filtered_perf")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("status:ttl_bucket")),
+            (C::Value, V::S(&key_arena[start..end])),
+            (C::Requests, V::I(n)),
+            (C::CacheStateV2Requests, V::I(n)),
+        ]);
+    }
+    let wf_iter = waterfall
+        .into_iter()
+        .enumerate()
+        .filter_map(|(sid, agg)| Some((sid as u8, agg?)));
+    let (wf_rows, wf_kept, wf_total, wf_truncated) = top_rendered_items_into(
+        wf_iter,
+        |a| a.count,
+        filtered_perf_cap("status:waterfall"),
+        &mut key_arena,
+        |&sid, buf| append_json_pair(buf, s(sid), ""),
+    );
+    push_total(
+        out,
+        bucket,
+        "filtered_perf",
+        "status:waterfall",
+        wf_total + perf_overflow_reqs[3],
+        wf_truncated || perf_overflow[3],
+    );
+    for (row_idx, start, end) in wf_kept {
+        wf_rows[row_idx].1.push(
+            out,
+            "filtered_perf",
+            bucket,
+            "status:waterfall",
+            &key_arena[start..end],
+        );
+    }
+    let s_wf_rows: Vec<_> = s_waterfall_steps
+        .into_iter()
+        .zip(s_waterfall)
+        .flat_map(|(step, by_sid)| {
+            by_sid
+                .into_iter()
+                .enumerate()
+                .filter_map(move |(sid, agg)| Some(((step, sid as u8), agg?)))
+        })
+        .collect();
+    let (labels, kept, total, truncated) = rank_timed_deferred_slice(
+        &s_wf_rows,
+        |((step, sid), a)| Some((*step, *sid, a)),
+        |a| a.count,
+        filtered_perf_series_cap("status:waterfall"),
+        &mut key_arena,
+        |&sid, buf| append_json_pair(buf, s(sid), ""),
+    );
+    push_total(
+        out,
+        bucket,
+        "filtered_perf_series",
+        "status:waterfall",
+        total + series_overflow_reqs[0],
+        truncated || series_overflow[0],
+    );
+    for (rank_idx, step, row_idx) in kept {
+        let (_, agg) = &s_wf_rows[row_idx];
+        let (start, end) = labels[rank_idx];
+        agg.push(
+            out,
+            "filtered_perf_series",
+            step,
+            "status:waterfall",
+            &key_arena[start..end],
         );
     }
 }
@@ -6783,7 +7284,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     drop(sessions);
 
     let status_pivot = slices.pivots.iter().find(|p| p.field == "status");
-    let (sample, filtered_state, filtered_net, filtered_origin) =
+    let (sample, filtered_state, filtered_net, filtered_origin, filtered_perf) =
         write_v3(&rows, bucket, &mut out, &slices.cols, status_pivot);
     write_ext(&rows, bucket, &mut out);
     write_insights(&rows, &ip_entries, &ip_strs, bucket, &mut out);
@@ -6796,6 +7297,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     write_filtered_value(filtered_state, bucket, &mut out);
     write_filtered_net(filtered_net, bucket, &mut out);
     write_filtered_origin(filtered_origin, bucket, &mut out);
+    write_filtered_perf(filtered_perf, bucket, &mut out);
     write_sample(&rows, sample, &mut out);
     write_insight_source_coverage(common_fields.as_ref(), bucket, &mut out);
     write_insight_sampling_coverage(unsampled, bucket, &mut out);
