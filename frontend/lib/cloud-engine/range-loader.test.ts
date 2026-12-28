@@ -3332,9 +3332,10 @@ describe("Cloud first-page analytical range loading", () => {
           { state: "pending" }, { state: "error", status: 503, code: "catalog_head_behind" },
         ]);
       }
-      expect(requests).toBe(fallback ? 2 : path === "/api/insights/rollup" ? 4 : path === "/api/insights" ? 4 : 3);
-      expect(rawRequests).toBe(fallback ? 2 : 3);
-      if (path === "/api/insights/rollup") {
+      const summaryFirst = !filtered;
+      expect(requests).toBe(fallback ? 2 : summaryFirst ? 4 : 3);
+      expect(rawRequests).toBe(fallback ? (summaryFirst ? 1 : 2) : 3);
+      if (path === "/api/insights/rollup" || (!fallback && prefetched)) {
         expect(source.fetchJson.mock.calls.map(([url]) => new URL(url, "http://localhost").searchParams.get("view") ?? "raw"))
           .toEqual(["summary", "raw", "raw", "raw"]);
       }

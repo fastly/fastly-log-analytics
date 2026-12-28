@@ -7377,3 +7377,167 @@ fn outbox_burst_scales_with_headroom_and_cache_ops_guard() {
     assert_eq!(c_grp.txn.outbox_keys.len(), MAX_OUTBOX_BATCH);
     assert!(c_grp.txn.left);
 }
+
+#[test]
+fn due_flush_stays_under_soft_cache_budget_with_kv_coord_writes() {
+    struct CoordRt {
+        inner: Rt,
+    }
+    impl CoordRt {
+        fn charge_coord(&self) {
+            if self.inner.cache_ops.get() + 2 < CACHE_OP_BUDGET {
+                self.inner.cache_ops.set(self.inner.cache_ops.get() + 1);
+            }
+        }
+    }
+    impl SetupStores for CoordRt {
+        fn config_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.config_present(k)
+        }
+        fn secret_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.secret_present(k)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+    impl Runtime for CoordRt {
+        fn config(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.config(k)
+        }
+        fn secret(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.secret(k)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn checks(&self, b: bool) -> Result<Value, String> {
+            self.inner.checks(b)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.inner.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.inner.compute_service_version()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.inner.admin_get(key)
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            let ok = self.inner.admin_cas(key, generation, value)?;
+            if ok {
+                self.charge_coord();
+            }
+            Ok(ok)
+        }
+        fn admin_cas_gen(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<(bool, Option<String>), String> {
+            let res = self.inner.admin_cas_gen(key, generation, value)?;
+            if res.0 {
+                self.charge_coord();
+            }
+            Ok(res)
+        }
+        fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(req)
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn admin_elapsed(&self, started: Instant) -> Duration {
+            self.inner.admin_elapsed(started)
+        }
+        fn cache_ops(&self) -> u32 {
+            self.inner.cache_ops()
+        }
+        fn core_cache_lookup(&self, key: &str) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+            self.inner.core_cache_lookup(key)
+        }
+        fn core_cache_replace(
+            &self,
+            key: &str,
+            surrogates: &[&str],
+            ttl: Duration,
+            update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+        ) -> Result<(), CoreCacheError> {
+            self.inner.core_cache_replace(key, surrogates, ttl, update)
+        }
+        fn core_cache_purge(&self, surrogate: &str) -> Result<(), CoreCacheError> {
+            self.inner.core_cache_purge(surrogate)
+        }
+        fn kv_list(
+            &self,
+            prefix: &str,
+            cursor: Option<&str>,
+            limit: u32,
+        ) -> Result<KvPage, String> {
+            self.inner.kv_list(prefix, cursor, limit)
+        }
+        fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.inner.kv_delete(key)?;
+            self.charge_coord();
+            Ok(())
+        }
+    }
+
+    let rt = CoordRt { inner: Rt::new() };
+    let closed_bucket_s = outbox_bucket_start(NOW_S).saturating_sub(4 * OUTBOX_BUCKET_S);
+    for i in 0..3u64 {
+        let key = outbox_key(SID, closed_bucket_s - i * OUTBOX_BUCKET_S, None);
+        let line = json!({
+            "kind": "cron_runs",
+            "timestamp": ((NOW_S - 60) * 1000) as i64,
+            "stage": format!("t{i}"),
+        })
+        .to_string();
+        rt.inner
+            .put_kv(&key, json!({"ndjson": format!("{line}\n")}));
+    }
+    let entries: Vec<Value> = (0..80u64)
+        .map(|i| {
+            let minute = NOW_MIN - 200 + i;
+            seed_api(&rt.inner, minute, &[&format!("r{i}")]);
+            json!(["api_telemetry", minute, 0, 1, SID])
+        })
+        .collect();
+    let purge_due: Vec<Value> = (10..26u64)
+        .map(|h| json!(["api_telemetry", (NOW_MIN / 60).saturating_sub(h), SID]))
+        .collect();
+    rt.inner.put_kv(
+        "logs:cursor:svc1",
+        json!({"scan_min": NOW_MIN - 2, "cache_min": NOW_MIN - 200, "global_end": 0,
+               "purge_due": purge_due,
+               "pending": {"rows": 80, "oldest_min": NOW_MIN - 200, "nonempty": entries}}),
+    );
+    let rep = log_flush(
+        &rt,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        false,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(rep.status, FlushStatus::Committed);
+    assert!(
+        rt.cache_ops() <= CACHE_OP_BUDGET - 8,
+        "flush with kv_coord writes used {} cache ops (> {})",
+        rt.cache_ops(),
+        CACHE_OP_BUDGET - 8
+    );
+}
