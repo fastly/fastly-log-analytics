@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol, cast
 
+from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.high_scale._common import REQUEST_TIMESTAMP_SQL, clickhouse_string_literal
 from backend.repositories.insights.shaping import NEW_PROBES
 from backend.utils.date_utils import ceil_utc_hour, ensure_utc, floor_utc_hour, iso_z, parse_iso_utc
@@ -989,6 +990,7 @@ def _format_report(report: MigrationReport, *, as_json: bool) -> str:
     return "\n".join(lines) + "\n"
 
 
+@workload_scope(BACKGROUND_WORKLOAD)
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Backfill and verify parity for request_facts_v2.")
     parser.add_argument("--service-id", default=None, help="Optional single service_id to scope backfill/parity.")

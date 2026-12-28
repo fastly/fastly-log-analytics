@@ -19,6 +19,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol
 
 from backend.core.clickhouse.constants import PERFORMANCE_DIMENSIONS_TABLE, PERFORMANCE_DIMENSIONS_V2_TABLE
+from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.utils.date_utils import ceil_utc_hour, ensure_utc, floor_utc_hour, iso_z, parse_iso_utc
 
 SOURCE_TABLE = PERFORMANCE_DIMENSIONS_TABLE
@@ -644,6 +645,7 @@ def _format_report(report: MigrationReport, *, as_json: bool) -> str:
     return "\n".join(lines) + "\n"
 
 
+@workload_scope(BACKGROUND_WORKLOAD)
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Backfill and verify parity for performance_minute_dimensions_v2.")
     parser.add_argument("--service-id", default=None, help="Optional single service_id to scope backfill/parity.")

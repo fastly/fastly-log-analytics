@@ -78,6 +78,7 @@ from backend.core.clickhouse.params import (
     utc,
 )
 from backend.core.clickhouse.rowbinary import can_encode_rowbinary, encode_rowbinary
+from backend.core.clickhouse.workload import PAGE_WORKLOAD, current_workload, workload_scope
 from backend.core.fos_client import _get_fos_client
 from backend.core.request_telemetry import current_clickhouse_scope, get_meter, query_registry
 from backend.utils.telemetry import record_call, track_query
@@ -337,6 +338,9 @@ def bump_batch_delete_generation() -> int:
 
 
 _MAX_QUERY_EXECUTION_TIME_S = 300.0
+# UNKNOWN_SETTING, READONLY, SETTING_CONSTRAINT_VIOLATION and RESOURCE_ACCESS_DENIED (the server has workloads, but not
+# ours, and throw_on_unknown_workload is on): raised before anything is read or written, so sending it again is safe.
+_SETTING_REFUSED_CODES = frozenset({"115", "164", "452", "673"})
 _DECIMAL_SETTING_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 
 
@@ -362,6 +366,8 @@ class ClickHouseClient:
         self._state_lock = threading.Lock()
         self._closed = False
         self._active = 0
+        self.default_workload = PAGE_WORKLOAD
+        self._workload_refused = False
         self._pub_fence_cache: LRUCache[str, tuple[float, PendingBatchSnapshot | None]] = LRUCache(maxsize=256)
         self._pub_fence_refreshing: set[str] = set()
         self._pub_fence_inflight: dict[str, threading.Event] = {}
@@ -485,6 +491,7 @@ class ClickHouseClient:
                 if (service_id, domain, bid, version) in self._empty_stale_batches
             }
 
+    @workload_scope(None)
     def _compute_pending_batches(self, service_id: str) -> PendingBatchSnapshot | None:
         taken_at = datetime.now(UTC)
         try:
@@ -666,6 +673,7 @@ class ClickHouseClient:
             flight.set()
         return ready_keys
 
+    @workload_scope(None)
     def _probe_materialized_cf_keys(self, table: str | None = None) -> frozenset[str]:
         target = self._resolve_request_facts_table(table)
         is_v2 = target == REQUEST_FACTS_V2_TABLE
@@ -840,6 +848,7 @@ class ClickHouseClient:
             flight.set()
         return ready_cols
 
+    @workload_scope(None)
     def _probe_materialized_cmcd_cols(self) -> frozenset[str]:
         try:
             col_rows = (
@@ -1262,6 +1271,23 @@ class ClickHouseClient:
         except httpx.HTTPError:
             raise ClickHouseError("close error", query_id=uuid4().hex) from None
 
+    def _drop_refused_setting(self, response: httpx.Response, query: dict[str, str]) -> bool:
+        """Remove from ``query`` the optional setting this server refused, and remember it; False if none was."""
+        code = response.headers.get("X-ClickHouse-Exception-Code", "0")
+        if "workload" in query and code in _SETTING_REFUSED_CODES and "workload" in response.text:
+            self._workload_refused = True
+            del query["workload"]
+            return True
+        if (
+            response.status_code == 500
+            and query.get("enable_analyzer") == "0"
+            and (code == "452" or "enable_analyzer" in response.text)
+        ):
+            self._analyzer_mandatory = True
+            del query["enable_analyzer"]
+            return True
+        return False
+
     def _request(
         self,
         operation: str,
@@ -1352,6 +1378,8 @@ class ClickHouseClient:
                 ),
                 "max_bytes_before_external_sort": os.getenv("CLICKHOUSE_MAX_BYTES_BEFORE_EXTERNAL_SORT", "134217728"),
             }
+            if not self._workload_refused:
+                query["workload"] = current_workload() or self.default_workload
             if settings:
                 query.update(settings)
                 raw_max_exec = settings.get("max_execution_time")
@@ -1381,31 +1409,12 @@ class ClickHouseClient:
                 )
             network_started = time.perf_counter()
             try:
-                response = self._http.post(
-                    "/",
-                    params=query,
-                    # ClickHouse parses POST query parameters as multipart forms,
-                    # not URL-encoded SQL bodies. Keep values out of URLs/logs.
-                    files={key: (None, value) for key, value in data.items()} if data else None,
-                    content=content,
-                    headers=headers,
-                    timeout=httpx.Timeout(
-                        http_timeout, connect=self._settings.connect_timeout_s, pool=self._settings.pool_timeout_s
-                    ),
-                )
-                if (
-                    response.status_code == 500
-                    and query.get("enable_analyzer") == "0"
-                    and (
-                        response.headers.get("X-ClickHouse-Exception-Code") == "452"
-                        or "enable_analyzer" in response.text
-                    )
-                ):
-                    self._analyzer_mandatory = True
-                    query.pop("enable_analyzer", None)
+                while True:
                     response = self._http.post(
                         "/",
                         params=query,
+                        # ClickHouse parses POST query parameters as multipart forms,
+                        # not URL-encoded SQL bodies. Keep values out of URLs/logs.
                         files={key: (None, value) for key, value in data.items()} if data else None,
                         content=content,
                         headers=headers,
@@ -1413,6 +1422,8 @@ class ClickHouseClient:
                             http_timeout, connect=self._settings.connect_timeout_s, pool=self._settings.pool_timeout_s
                         ),
                     )
+                    if not self._drop_refused_setting(response, query):
+                        break
             finally:
                 stats["network_ms"] = (time.perf_counter() - network_started) * 1000
             stats["status_code"] = response.status_code

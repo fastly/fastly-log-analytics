@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from backend.core.clickhouse.constants import ROLLUP_HOUR_DIMENSIONS, request_aggregates_read_table
+from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.high_scale._common import (
     visible_publication_fence_sql,
     visible_rollup_publication_fence_sql,
@@ -488,6 +489,7 @@ def backfill_service(
     return report
 
 
+@workload_scope(BACKGROUND_WORKLOAD)
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Audit or backfill request_aggregates_1h_v2.")
     parser.add_argument("--service-id", required=True)

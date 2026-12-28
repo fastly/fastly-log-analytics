@@ -46,6 +46,7 @@ from backend.core.clickhouse.constants import (
     perf_dims_v2_dual_write_enabled,
     request_facts_v2_dual_write_enabled,
 )
+from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.high_scale._common import visible_publication_fence_sql
 from backend.high_scale.archive.clickhouse_batch import publication_batch_uuid
 from backend.high_scale.archive.manifests import build_batch_id_from_manifest_id
@@ -1121,6 +1122,7 @@ def reaper_from_environment(control: Any, clickhouse: Any) -> PublicationReaper 
     )
 
 
+@workload_scope(BACKGROUND_WORKLOAD)
 def main(argv: Sequence[str] | None = None) -> int:
     from backend.core.metadata.base import closing_pg_pool
 

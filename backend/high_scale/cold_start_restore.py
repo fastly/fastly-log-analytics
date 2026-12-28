@@ -33,6 +33,7 @@ from urllib.parse import quote, quote_plus
 from backend import config as svcconfig
 from backend import scoring
 from backend.core.clickhouse import ClickHouseClient, get_clickhouse_client
+from backend.core.clickhouse.workload import INGEST_WORKLOAD, workload_scope
 from backend.core.fastly.client import region_endpoint
 from backend.core.fos_client import build_direct_fos_s3_client as _build_direct_fos_s3_client
 from backend.core.fos_client import clear_fos_client, validate_cdn_url
@@ -904,6 +905,7 @@ def _register_committed_archive_manifests(
     return ctrl, archive_pub, manifests, manifests_registered
 
 
+@workload_scope(INGEST_WORKLOAD)
 def _rebuild_clickhouse_serving_domains(
     *,
     sid: str,

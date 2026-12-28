@@ -25,6 +25,7 @@ from typing import Any, Protocol
 from uuid import UUID
 
 from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
+from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.high_scale._common import v2_typed_cf_string_expr
 from backend.high_scale.hourly_rollup import HOURLY_V2_DIRTY_TABLE
 from backend.utils.date_utils import floor_utc_hour
@@ -810,6 +811,7 @@ def run(
     return plans
 
 
+@workload_scope(BACKGROUND_WORKLOAD)
 def main(argv: Sequence[str] | None = None) -> int:
     from backend.core.metadata.base import closing_pg_pool
 

@@ -26,6 +26,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from backend.core.clickhouse.constants import request_facts_read_table
+from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.high_scale._common import visible_publication_fence_sql
 from backend.utils.date_utils import ceil_utc_hour, floor_utc_hour
 
@@ -716,6 +717,7 @@ def backfill_settled_service(
     return report
 
 
+@workload_scope(BACKGROUND_WORKLOAD)
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Audit or backfill request_insight_hourly_settled_v1.")
     parser.add_argument("--service-id", required=True)

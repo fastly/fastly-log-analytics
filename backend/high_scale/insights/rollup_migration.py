@@ -13,6 +13,7 @@ from typing import Any, Literal, Protocol
 
 import structlog
 
+from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.high_scale.postgres_control import (
     INSIGHTS_MIGRATION_ID,
     PostgresControlPlane,
@@ -754,7 +755,7 @@ def start_rollup_migration_worker(
     requested_services = tuple(sorted(set(service_ids)))
 
     def _run() -> None:
-        with process_context_scope("background:insights_rollup_migration"):
+        with process_context_scope("background:insights_rollup_migration"), workload_scope(BACKGROUND_WORKLOAD):
             store: PostgresMigrationStore | None = None
             worker: RollupMigrationWorker | None = None
             active_membership_version: str | None = None

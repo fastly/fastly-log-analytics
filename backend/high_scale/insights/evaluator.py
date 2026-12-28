@@ -30,6 +30,7 @@ from backend.core.clickhouse.constants import (
     request_aggregates_read_table,
     request_facts_read_table,
 )
+from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, current_workload, workload_scope
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     REQUEST_FACTS_V2_CLIENT_IP_SQL,
@@ -2788,12 +2789,17 @@ def _store(cache_key: tuple[Any, ...], payload: dict[str, Any], partial: bool, q
 
 
 def _start_or_join(
-    cache_key: tuple[Any, ...], evaluate: Callable[..., tuple[dict[str, Any], bool]], *, interactive: bool
+    cache_key: tuple[Any, ...],
+    evaluate: Callable[..., tuple[dict[str, Any], bool]],
+    *,
+    interactive: bool,
+    workload: str | None = None,
 ) -> _Job:
     """Return the evaluation for ``cache_key``, starting one in the background if none runs.
 
     ``interactive`` (a page waiting on a shape with no result) queues it on the cold pool; a job still
     queued on the refresh pool is also queued there, and whichever thread picks it up first runs it.
+    Its queries run in ``workload``, by default the caller's, so a page that takes over a prewarm gets a page's share.
     """
     from backend.utils.telemetry import clear_queries, get_queries
 
@@ -2834,8 +2840,9 @@ def _start_or_join(
             job, created = existing, False
         else:
             return existing
+    run = workload_scope(workload or current_workload())(job.run)
     try:
-        (_COLD_POOL if interactive else _REFRESH_POOL).submit(job.context.copy().run, job.run)
+        (_COLD_POOL if interactive else _REFRESH_POOL).submit(job.context.copy().run, run)
     except BaseException:
         if created:
             with _JOBS_LOCK:
@@ -2953,7 +2960,7 @@ def insights_endpoint(
     if (last := _INSIGHTS_LAST_RESULT.get(cache_key)) is not None:
         payload, last_queries, stored_at = last
         failure, _ = _INSIGHTS_REFRESH_FAILURES.get(cache_key) or (None, 0.0)
-        _start_or_join(cache_key, evaluate_bg, interactive=False)
+        _start_or_join(cache_key, evaluate_bg, interactive=False, workload=BACKGROUND_WORKLOAD)
         return InsightsResponse.with_telemetry(
             **payload,
             is_cached=True,

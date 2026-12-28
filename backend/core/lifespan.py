@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import importlib
 import logging
 import os
@@ -19,6 +20,7 @@ from backend.core import clickhouse as clickhouse_client
 from backend.core import clickhouse as clickhouse_observer
 from backend.core import fos_client as _fos
 from backend.core import request_telemetry
+from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.core.hooks import register_post_provision_hook
 from backend.high_scale import postgres_control as console_access
 from backend.high_scale.ingest_controller import (
@@ -45,7 +47,7 @@ def _initialize_service(cfg: dict):
     # empty stack and nulls the mirror, untagging any I/O still in flight.
     from backend.utils.telemetry import process_context_scope
 
-    with process_context_scope(f"startup:init_service:{sid}"):
+    with process_context_scope(f"startup:init_service:{sid}"), workload_scope(BACKGROUND_WORKLOAD):
         try:
             # Reap any cron rows still marked 'running' from a previous process —
             # the in-memory progress dict (backend.cron_progress) is wiped on
@@ -101,10 +103,10 @@ def _initialize_service(cfg: dict):
                         logger.warning("[fastapi] Service %s: usage-storage pre-warm failed: %s", sid, e)
 
                 with ThreadPoolExecutor(max_workers=4, thread_name_prefix="startup-warm") as warm_pool:
-                    f_sync = warm_pool.submit(_warm_sync_status)
-                    f_scoring = warm_pool.submit(_warm_scoring_status)
-                    f_accounting = warm_pool.submit(_warm_log_accounting)
-                    f_usage = warm_pool.submit(_warm_usage_storage)
+                    f_sync = warm_pool.submit(contextvars.copy_context().run, _warm_sync_status)
+                    f_scoring = warm_pool.submit(contextvars.copy_context().run, _warm_scoring_status)
+                    f_accounting = warm_pool.submit(contextvars.copy_context().run, _warm_log_accounting)
+                    f_usage = warm_pool.submit(contextvars.copy_context().run, _warm_usage_storage)
                     f_sync.result()
                     f_scoring.result()
                     f_accounting.result()
@@ -152,7 +154,7 @@ def _start_usage_storage_refresher(
 
     def _loop() -> None:
         while not stop_event.wait(interval_seconds):
-            with process_context_scope("background:usage_storage_prewarm"):
+            with process_context_scope("background:usage_storage_prewarm"), workload_scope(BACKGROUND_WORKLOAD):
                 _refresh_all_usage_storage()
 
     thread = threading.Thread(
@@ -236,7 +238,7 @@ def _background_startup():
         # None when nested scopes (cron, init_service) exit.
         from backend.utils.telemetry import process_context_scope
 
-        with process_context_scope("startup"):
+        with process_context_scope("startup"), workload_scope(BACKGROUND_WORKLOAD):
             try:
                 _fos.reload_default_source()
                 logging.info("[fastapi] fos_client module initialised.")
