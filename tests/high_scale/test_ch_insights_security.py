@@ -192,9 +192,14 @@ def test_ip_outlier_supports_baseline_sampling_and_preserves_default() -> None:
         {"request_size_anomaly", "connection_abuse"}, present=present, rollup_span=None, filter_clause=""
     )
     assert "intDiv(toUnixTimestamp(event_timestamp)" not in default_sql
-    assert "countIf(req_header_bytes > 0) AS rs_b_total" in default_sql
-    assert "countIf(conn_requests > 0) AS ca_b_total" in default_sql
-    assert "client_ip IN (SELECT _raw_ip FROM win_cands)" in default_sql
+    assert "countIf(is_b AND rs_val > 0) AS rs_b_total" in default_sql
+    assert "countIf(is_b AND ca_val > 0) AS ca_b_total" in default_sql
+    assert "win_cands AS (" not in default_sql
+    assert "WITH base AS (" in default_sql
+    assert default_sql.count("FROM request_facts") == 1
+    default_pre, default_where = default_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "batch_id" not in default_pre
+    assert "batch_id" in default_where or "high_scale_batch_publications" in default_where
 
     sampled_sql, _ = _build_ip_outlier(
         {"request_size_anomaly", "connection_abuse"},
@@ -204,8 +209,8 @@ def test_ip_outlier_supports_baseline_sampling_and_preserves_default() -> None:
         baseline_hours=168.0,
     )
     assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 8 = 0" in sampled_sql
-    assert "countIf(req_header_bytes > 0) * 8 AS rs_b_total" in sampled_sql
-    assert "countIf(conn_requests > 0) * 8 AS ca_b_total" in sampled_sql
+    assert "countIf(is_b AND rs_val > 0) * 8 AS rs_b_total" in sampled_sql
+    assert "countIf(is_b AND ca_val > 0) * 8 AS ca_b_total" in sampled_sql
 
     def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:

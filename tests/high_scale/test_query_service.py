@@ -4141,16 +4141,24 @@ def test_vary_fragmentation_and_ddos_detection_events_r55_sql_and_short_circuit(
             window_end=end,
             table=table,
         )
-        assert "uniqCombinedState(ip)" in refs_sql
+        if table == "request_facts_v2":
+            assert "uniqCombinedState(replaceRegexpOne(ifNull(IPv6NumToString(client_ip), '')," in refs_sql
+        else:
+            assert "uniqCombinedState(client_ip) AS ip_state" in refs_sql
         assert "uniqCombinedMergeIf(ip_state, is_w)" in refs_sql
         assert "uniqCombinedMergeIf(ip_state, NOT is_w)" in refs_sql
         assert "replaceRegexpAll(" not in refs_sql
+        assert "ref_grp AS (" not in refs_sql
+        assert "AS _ref_stem) != ''" in refs_sql
         assert "GROUP BY ref_stem, is_w" in refs_sql
         assert "GROUP BY bot_stem" in refs_sql
         assert "translate(ref_stem, 'aeiou', '')" in refs_sql
-        assert "multiSearchAny(ref_stem, JSONExtract({b3:String}, 'Array(String)'))" in refs_sql
-        assert "arrayStringConcat(JSONExtract({b3:String}, 'Array(String)'), char(0))" in refs_sql
-        assert ("isNotNull(client_ip)" in refs_sql) == (table == "request_facts_v2")
+        refs_pre, refs_where = refs_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "multiSearchAny(_ref_stem, JSONExtract({b3:String}, 'Array(String)'))" in refs_pre
+        assert "arrayStringConcat(JSONExtract({b3:String}, 'Array(String)'), char(0))" in refs_pre
+        assert "batch_id" not in refs_pre
+        assert "batch_id" in refs_where or "high_scale_batch_publications" in refs_where
+        assert ("isNotNull(client_ip)" in refs_where) == (table == "request_facts_v2")
 
     # Empty DDoS buckets short-circuit skips the count query; populated buckets push [b, b+300) PK ranges.
     empty_client = _InsightsClient()

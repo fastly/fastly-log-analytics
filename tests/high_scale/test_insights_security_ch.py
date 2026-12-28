@@ -295,8 +295,13 @@ def test_insights_batches_prune_window_partitions_and_precompute_image_predicate
     )
     assert "FROM base WHERE is_w" not in ip_out_sql
     assert "IN (SELECT client_ip" not in ip_out_sql
-    assert ip_out_sql.count("FROM request_facts") == 2
-    assert "client_ip != ''" in ip_out_sql
+    assert "win_cands AS (" not in ip_out_sql
+    assert "WITH base AS (" in ip_out_sql
+    assert ip_out_sql.count("FROM request_facts") == 1
+    ip_out_pre, ip_out_where = ip_out_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "batch_id" not in ip_out_pre
+    assert "batch_id" in ip_out_where or "high_scale_batch_publications" in ip_out_where
+    assert "client_ip != ''" in ip_out_pre
 
     ip_abuse_sql, _ = _build_ip_abuse(
         {"content_discovery", "credential_enumeration", "session_harvesting", "orphaned_deep_crawl"},
