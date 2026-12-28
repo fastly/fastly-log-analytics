@@ -317,6 +317,9 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
         "assets_minute_hotspots",
         "security_minute_dimensions",
         "network_minute_dimensions",
+        "network_hourly_dimensions_v1",
+        "network_hourly_dimensions_v1_marker",
+        "network_hourly_dimensions_v1_dirty",
         "slo_burn_5m",
         "slo_burn_hourly",
     }
