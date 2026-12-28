@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -623,6 +623,50 @@ def _fetch_raw_gap_probe(
     return dict(rows[0]) if rows else {"events": 0, "presence_bits": 0}
 
 
+def _raw_edge_session_sql(
+    service: HighScaleService,
+    spans: tuple[tuple[datetime, datetime], ...],
+    *,
+    live_ch: bool,
+    cols: Sequence[str],
+) -> str:
+    """Build a raw cmcd_projection_facts SELECT over edge spans without binding {start}/{end}."""
+    from backend.high_scale.cmcd_rollup import _span_pred_sql
+
+    from_table = "cmcd_projection_facts"
+    use_mat = _use_materialized_cmcd_cols(service.client, from_table)
+    span_pred = _span_pred_sql("event_timestamp", spans, dt64=True)
+    sid_pred = "_cmcd_sid != ''" if use_mat else "cmcd['sid'] != ''"
+    cmcd_clause = (
+        "_cmcd_has_event = 1"
+        if use_mat
+        else "(cmcd['sid'] != '' OR mapContains(cmcd, 'br') OR mapContains(cmcd, 'bl') OR mapContains(cmcd, 'ot'))"
+    )
+    batch_clause = visible_rollup_publication_fence_sql("cmcd")
+    prewhere_parts = [
+        "service_id={service_id:String}",
+        "publication_state='visible'",
+        span_pred,
+        *([cmcd_clause, sid_pred] if live_ch else []),
+    ]
+    where_parts = [batch_clause, *([] if live_ch else [cmcd_clause, sid_pred])]
+    prewhere_clause = f"\n    PREWHERE {' AND '.join(prewhere_parts)}"
+    mtp_raw_expr = "_cmcd_mtp" if use_mat else "toFloat64OrNull(cmcd['mtp'])"
+    extra_exprs = {
+        "asn": "toUInt32(ifNull(asn, 0)) AS asn",
+        "mtp_slot": f"{_cmcd_hist_slot_sql(mtp_raw_expr)} AS mtp_slot",
+    }
+    return _events_sql(
+        (*cols, "sample_w"),
+        from_table=from_table,
+        asn_expr="toUInt32(ifNull(asn, 0)) AS asn",
+        prewhere_clause=prewhere_clause,
+        where=" AND ".join(where_parts),
+        use_mat=use_mat,
+        extra_exprs=extra_exprs,
+    )
+
+
 def _fetch_raw_gap_summary(
     service: HighScaleService,
     req: CmcdRequest,
@@ -634,6 +678,7 @@ def _fetch_raw_gap_summary(
     want_overview: bool,
     bucket_seconds: int,
     include_quantiles: bool,
+    include_overview_mtp: bool = False,
 ) -> dict[str, Any]:
     from backend.high_scale.cmcd_rollup import _exact_hist_cdf_sql
 
@@ -643,7 +688,7 @@ def _fetch_raw_gap_summary(
     params = {**params, "bucket_seconds": int(bucket_seconds)}
     need_ts_group = any(req_ts[k] for k in ("buffer_health_ts", "bitrate_ts", "throughput_ts", "startup_ts"))
     cols = ["ts", "ot", "bl", "br", "tb", "bs", "su", "sample_w"]
-    if include_quantiles and req_ts.get("throughput_ts"):
+    if (include_quantiles and req_ts.get("throughput_ts")) or include_overview_mtp:
         cols.append("mtp")
     events_sql = _events_sql(
         cols,
@@ -688,15 +733,23 @@ def _fetch_raw_gap_summary(
         sel.append(f"sumMapIf([{_cmcd_hist_slot_sql('bl')}], [sample_w], {bl_cond}) AS _bl_m")
         q_alias = "_bl_q" if has_video_filter else "_bl_q_all"
         outer_q_exprs.append(f"{_exact_hist_cdf_sql('_bl_m', (0.5, 0.95), is_tuple=True)} AS {q_alias}")
+    mtp_cond = (
+        f"{_VIDEO} AND mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
+        if has_video_filter
+        else "mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
+    )
+    has_mtp_sel = False
     if include_quantiles and req_ts.get("throughput_ts"):
-        mtp_cond = (
-            f"{_VIDEO} AND mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
-            if has_video_filter
-            else "mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
-        )
         sel.append(f"sumMapIf([{_cmcd_hist_slot_sql('mtp')}], [sample_w], {mtp_cond}) AS _mtp_m")
+        has_mtp_sel = True
         q_alias = "_mtp_q" if has_video_filter else "_mtp_q_all"
         outer_q_exprs.append(f"{_exact_hist_cdf_sql('_mtp_m', (0.5, 0.95, 0.99), is_tuple=True)} AS {q_alias}")
+    if include_overview_mtp:
+        if not has_mtp_sel:
+            sel.append(f"sumMapIf([{_cmcd_hist_slot_sql('mtp')}], [sample_w], {mtp_cond}) AS _mtp_m")
+        outer_q_exprs.append(
+            "if(is_overall = 1, CAST(_mtp_m, 'Map(UInt16, Float64)'), CAST(map(), 'Map(UInt16, Float64)')) AS _ov_mtp_m"
+        )
     if need_ts_group and want_overview:
         group_sql = "GROUP BY GROUPING SETS ((bucket_ts), ()) ORDER BY is_overall, bucket_ts"
     elif need_ts_group:
@@ -869,6 +922,28 @@ def _cmcd_aggregates_compute(
         if not prewhere_filters and not where_filters:
             from backend.high_scale.cmcd_rollup import try_cmcd_rollup_aggregates
 
+            def _gap_summary(
+                spans: tuple[tuple[datetime, datetime], ...],
+                has_video_filter: bool,
+                req_ts: dict[str, bool],
+                want_overview: bool,
+                bs: int,
+                incl_q: bool,
+                incl_ov_mtp: bool = False,
+            ) -> dict[str, Any]:
+                return _fetch_raw_gap_summary(
+                    service,
+                    req,
+                    spans,
+                    live_ch=live_ch,
+                    has_video_filter=has_video_filter,
+                    req_ts=req_ts,
+                    want_overview=want_overview,
+                    bucket_seconds=bs,
+                    include_quantiles=incl_q,
+                    include_overview_mtp=incl_ov_mtp,
+                )
+
             rollup_result = try_cmcd_rollup_aggregates(
                 service,
                 req,
@@ -893,19 +968,7 @@ def _cmcd_aggregates_compute(
                     has_video_filter=has_video_filter,
                 ),
                 raw_gap_probe_fn=lambda spans: _fetch_raw_gap_probe(service, req, spans, live_ch=live_ch),
-                raw_gap_summary_fn=lambda spans, has_video_filter, req_ts, want_overview, bs, incl_q: (
-                    _fetch_raw_gap_summary(
-                        service,
-                        req,
-                        spans,
-                        live_ch=live_ch,
-                        has_video_filter=has_video_filter,
-                        req_ts=req_ts,
-                        want_overview=want_overview,
-                        bucket_seconds=bs,
-                        include_quantiles=incl_q,
-                    )
-                ),
+                raw_gap_summary_fn=_gap_summary,
                 raw_gap_quantiles_fn=lambda spans, has_video_filter, req_ts, bs: _fetch_raw_gap_quantiles(
                     service,
                     req,
@@ -931,6 +994,12 @@ def _cmcd_aggregates_compute(
                     mask_ips,
                     allow_sampling=False,
                     _skip_rollup=True,
+                ),
+                raw_gap_sessions_sql_fn=lambda spans, cols: _raw_edge_session_sql(
+                    service,
+                    spans,
+                    live_ch=live_ch,
+                    cols=cols,
                 ),
             )
             if rollup_result is not None:

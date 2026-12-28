@@ -1217,7 +1217,7 @@ def test_cmcd_rollup_filtered_and_non_aligned_fallback(monkeypatch: pytest.Monke
         assert _rollup_tables_touched(client.calls)
         assert res_empty_flt["overview"]["active_sessions"] == 5
 
-        # Non-minute-aligned bounds -> raw cmcd_projection_facts
+        # Non-minute-aligned bounds -> stitches rollup interior with raw edge span (no full-window raw overview).
         hs_cmcd._memo.cache.clear()
         client.calls.clear()
         hs_cmcd.cmcd_aggregates(
@@ -1229,7 +1229,8 @@ def test_cmcd_rollup_filtered_and_non_aligned_fallback(monkeypatch: pytest.Monke
             False,
         )
         assert any("cmcd_projection_facts" in sql for sql, _ in client.calls)
-        assert _rollup_tables_touched(client.calls) == set()
+        assert CMCD_SESSION_MINUTE_TABLE in _rollup_tables_touched(client.calls)
+        assert not any("/* cmcd:overview */" in sql or "/* cmcd:probe */" in sql for sql, _ in client.calls)
 
         # Sub-minute bucket_seconds -> raw cmcd_projection_facts
         hs_cmcd._memo.cache.clear()
@@ -2561,24 +2562,42 @@ def test_cmcd_rollup_unaligned_window_stitches_non_session_and_keeps_sessions_ra
         sqls = [sql for sql, _ in client.calls]
         assert any(CMCD_SUMMARY_TABLE in sql for sql in sqls)
         assert any(CMCD_DIMS_TABLE in sql for sql in sqls)
-        assert not any(CMCD_SESSION_MINUTE_TABLE in sql and "cmcd_rollup:coverage" not in sql for sql in sqls)
+        assert any(CMCD_SESSION_MINUTE_TABLE in sql and "cmcd_rollup:sessions_life_ts" in sql for sql in sqls)
+        assert any(CMCD_SESSION_MINUTE_TABLE in sql and "cmcd_rollup:session_breakdowns" in sql for sql in sqls)
+        assert not any("/* cmcd:timeseries */" in sql or "/* cmcd:sessions_and_breakdowns */" in sql for sql in sqls)
         assert any("13:00:15.500" in sql and "13:03:45.250" in sql for sql in sqls)
         assert roll_res["bitrate_ts"] == raw_res["bitrate_ts"]
         assert roll_res["startup_ts"] == raw_res["startup_ts"]
         assert roll_res["object_type_dist"] == raw_res["object_type_dist"]
         assert roll_res["sessions_ts"] == raw_res["sessions_ts"]
+        assert roll_res["session_duration_dist"] == raw_res["session_duration_dist"]
         assert roll_res["top_content"] == raw_res["top_content"]
+        assert len(roll_res["rebuffer_by_country"]) == len(raw_res["rebuffer_by_country"])
+        for got, exp in zip(roll_res["rebuffer_by_country"], raw_res["rebuffer_by_country"], strict=True):
+            assert got["country"] == exp["country"]
+            assert got["rebuffer_rate"] == exp["rebuffer_rate"]
+            assert got["session_count"] == exp["session_count"]
+            _assert_close_or_eq(got["median_throughput"], exp["median_throughput"])
+        assert roll_res["rebuffer_by_asn"] == raw_res["rebuffer_by_asn"]
+        assert roll_res["streaming_format_dist"] == raw_res["streaming_format_dist"]
+        assert roll_res["bitrate_ladder"] == raw_res["bitrate_ladder"]
+        assert roll_res["stream_type_dist"] == raw_res["stream_type_dist"]
         assert roll_res["overview"]["active_sessions"] == raw_res["overview"]["active_sessions"] == 2
+        assert roll_res["overview"]["rebuffer_rate"] == raw_res["overview"]["rebuffer_rate"]
         assert roll_res["overview"]["avg_bitrate"] == raw_res["overview"]["avg_bitrate"]
         assert roll_res["overview"]["avg_buffer_length"] == raw_res["overview"]["avg_buffer_length"]
+        assert roll_res["overview"]["peak_viewers"] == raw_res["overview"]["peak_viewers"]
+        assert roll_res["overview"]["avg_session_duration"] == raw_res["overview"]["avg_session_duration"]
+        _assert_close_or_eq(roll_res["overview"]["median_throughput"], raw_res["overview"]["median_throughput"])
 
-        # Session-only request on unaligned window skips rollup tables completely.
+        # Session-only request on unaligned window stitches rollup interior + raw edge spans.
         hs_cmcd._memo.cache.clear()
         client.calls.clear()
-        hs_cmcd.cmcd_aggregates(svc, req, start.isoformat(), end.isoformat(), {"sessions_ts"}, False)
+        sess_res = hs_cmcd.cmcd_aggregates(svc, req, start.isoformat(), end.isoformat(), {"sessions_ts"}, False)
         sess_sqls = [sql for sql, _ in client.calls]
-        assert not any(CMCD_SUMMARY_TABLE in sql or CMCD_SESSION_MINUTE_TABLE in sql for sql in sess_sqls)
-        assert any("cmcd_projection_facts" in sql for sql in sess_sqls)
+        assert any(CMCD_SESSION_MINUTE_TABLE in sql and "cmcd_rollup:sessions_life_ts" in sql for sql in sess_sqls)
+        assert not any("/* cmcd:timeseries */" in sql or "/* cmcd:sessions */" in sql for sql in sess_sqls)
+        assert sess_res["sessions_ts"] == raw_res["sessions_ts"]
 
 
 def test_cmcd_rollup_span_pred_preserves_milliseconds() -> None:
