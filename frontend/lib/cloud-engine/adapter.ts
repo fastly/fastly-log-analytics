@@ -80,7 +80,7 @@ import {
   resetShieldingCache,
   type NetworkAdapterDeps,
 } from "./network-adapter";
-import { type PrefetchedRollupManifest, type RollupResult } from "./dashboard/rollup-query";
+import { fetchSummaryFirstManifest, type PrefetchedRollupManifest, type RollupResult } from "./dashboard/rollup-query";
 import { answerFromRollup } from "./rollup-answer";
 import { handleOriginRequest, handleOriginRequestChunked, originScanColumns } from "./origin";
 import { originRollupEligible } from "./origin-rollup";
@@ -744,6 +744,7 @@ async function prefetchRollupManifest(
   end: string,
   request: Request,
   entryMetaEpoch: number,
+  options?: { summaryFirst?: boolean },
 ): Promise<PrefetchedRollupManifest | undefined> {
   if (typeof Worker === "undefined") return undefined;
   const startMs = Date.parse(start);
@@ -751,13 +752,20 @@ async function prefetchRollupManifest(
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
     return undefined;
   }
+  const useSummaryFirst = options?.summaryFirst !== false;
+  const fetchJson = cloudFileSource(serviceId).fetchJson;
   const listFrom = new Date(Math.floor(startMs / 1000) * 1000).toISOString();
   const listTo = new Date(Math.ceil(endMs / 1000) * 1000).toISOString();
-  const rollupManifest = await fetchManifestWithSummaries(
-    cloudFileSource(serviceId).fetchJson,
-    listFrom,
-    listTo,
-    request.signal,
+  const rollupManifest = await (useSummaryFirst
+    ? fetchSummaryFirstManifest(fetchJson, startMs, endMs, request.signal, { allowRawRecovery: true }).then(
+        (manifest) =>
+          manifest ?? {
+            raw: { files: [], complete: false },
+            summaries: { files: [], complete: false },
+            summaryFirst: true,
+          },
+      )
+    : fetchManifestWithSummaries(fetchJson, listFrom, listTo, request.signal)
   ).catch((error: unknown) => {
     if (request.signal.aborted || isAdapterAbortError(error) || isCatalogHeadBehindError(error)) {
       throw error;
@@ -802,6 +810,7 @@ type SectionRollup = {
   eligible: (path: string, params: Record<string, unknown>) => boolean;
   loadsServiceFlags?: boolean;
   prefetchRollupManifest?: boolean;
+  prefetchSummaryFirst?: boolean;
   validateKnownFilterFields?: boolean;
   validateFilters?: (
     params: Record<string, unknown>,
@@ -1161,6 +1170,7 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
   "/api/security/aggregates": {
     label: "/security",
     eligible: securityRollupEligible,
+    prefetchSummaryFirst: false,
     enrichParams: enrichSecurityParams,
     scanColumns: securityAnalyticsScanColumns,
     decorate: securityNgwafBotsDecorator,
@@ -1169,6 +1179,7 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
   "/api/security/bundle": {
     label: "/security",
     eligible: securityRollupEligible,
+    prefetchSummaryFirst: false,
     enrichParams: enrichSecurityParams,
     scanColumns: securityAnalyticsScanColumns,
     decorate: securityNgwafBotsDecorator,
@@ -1177,6 +1188,7 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
   "/api/security/threat-intel": {
     label: "/security",
     eligible: securityRollupEligible,
+    prefetchSummaryFirst: false,
     enrichParams: enrichSecurityParams,
     scanColumns: (_path, params) => threatIntelScanColumns(params.filters, params.custom_filters),
     dispatch: dispatchSecurity,
@@ -1319,7 +1331,9 @@ async function cloudSectionRollup(
     if (path === "/api/rum/analytics") {
       await ensureRumRawManifest();
     } else if (path !== "/api/rum/analytics" && route.prefetchRollupManifest !== false) {
-      rollupManifest = await prefetchRollupManifest(serviceId, start, end, request, entryMetaEpoch);
+      rollupManifest = await prefetchRollupManifest(serviceId, start, end, request, entryMetaEpoch, {
+        summaryFirst: route.prefetchSummaryFirst,
+      });
     }
     if (resourcesOnly) {
       if (!manifestHasVitalsFiles(rawManifest)) {

@@ -10,7 +10,8 @@ import { server } from '@/__tests__/helpers/msw/handlers'
 import { client, getApiBase } from '@/lib/api'
 import { InsightsClient } from '@/components/Insights'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
-import { useServiceStore } from '@/stores/filterStore'
+import { _resetUrlHydrationFlag, hydrateFilterStoreFromUrl } from '@/lib/urlFilter'
+import { useFilterStore, useServiceStore } from '@/stores/filterStore'
 
 vi.mock('@/hooks/useBootstrap', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/hooks/useBootstrap')>()),
@@ -196,6 +197,68 @@ describe('InsightsClient first load', () => {
     expect(cloudBodies[0]).not.toHaveProperty('end_time')
     expect(cloudBodies[0]).not.toHaveProperty('clamp_end')
     expect(cloudBodies[0]).toHaveProperty('earliest_log_at', null)
+  })
+})
+
+describe('InsightsClient ?range= mapping', () => {
+  afterEach(() => {
+    _resetUrlHydrationFlag()
+    useFilterStore.setState({
+      relativeRange: null,
+      isAutoRange: true,
+      filters: [],
+      edgeOnly: false,
+    })
+    window.history.replaceState({}, '', '/')
+  })
+
+  function captureInsightsBodies() {
+    const earliest = new Date(Date.now() - 800 * 3600_000).toISOString()
+    const bodies: Array<{ window_size_hrs: number; baseline_hours: number }> = []
+    server.use(
+      http.get(`${getApiBase()}/api/log-extents`, () =>
+        HttpResponse.json({ earliest_log_at: earliest, latest_log_at: new Date().toISOString(), count: 10 }),
+      ),
+      http.post(`${getApiBase()}/api/insights`, async ({ request }) => {
+        bodies.push((await request.json()) as { window_size_hrs: number; baseline_hours: number })
+        return HttpResponse.json(envelope({ insights: [] }))
+      }),
+    )
+    return bodies
+  }
+
+  it.each([
+    ['?range=1h', 1, 1],
+    ['?range=6h', 4, 1],
+    ['?range=24h', 4, 24],
+    ['?range=7d', 24, 168],
+    ['?range=30d', 24, 720],
+    ['?range=1h&window=4', 4, 1],
+    ['?range=1h&window=24&baseline=168', 24, 168],
+    ['?range=bogus', 24, 168],
+    ['', 24, 168],
+  ])('maps %s to window=%s baseline=%s', async (search, expectedWindow, expectedBaseline) => {
+    const bodies = captureInsightsBodies()
+    window.history.replaceState({}, '', `/insights${search}`)
+    useServiceStore.setState({ activeServiceId: 'svc-1' })
+    renderWithQuery(<InsightsClient />, { withNuqs: true })
+
+    await waitFor(() => expect(bodies.length).toBeGreaterThan(0))
+    expect([bodies[0].window_size_hrs, bodies[0].baseline_hours]).toEqual([expectedWindow, expectedBaseline])
+  })
+
+  it('honors ?range=1h even after hydrateFilterStoreFromUrl strips canonical params on cold load', async () => {
+    const bodies = captureInsightsBodies()
+    window.history.replaceState({}, '', '/insights?range=1h')
+    _resetUrlHydrationFlag()
+    hydrateFilterStoreFromUrl({ stripCanonicalParams: true })
+    expect(window.location.search).toBe('')
+
+    useServiceStore.setState({ activeServiceId: 'svc-1' })
+    renderWithQuery(<InsightsClient />, { withNuqs: true })
+
+    await waitFor(() => expect(bodies.length).toBeGreaterThan(0))
+    expect([bodies[0].window_size_hrs, bodies[0].baseline_hours]).toEqual([1, 1])
   })
 })
 

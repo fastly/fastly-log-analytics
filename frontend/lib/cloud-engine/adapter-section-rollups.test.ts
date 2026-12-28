@@ -184,4 +184,113 @@ describe("Cloud /assets and /fastly-value summary sections", () => {
       for (const worker of createdWorkers) worker.onerror?.(new Error("teardown"));
     }
   });
+
+  it("uses summaryFirst with allowRawRecovery for the 5 section routes and keeps /api/security on summaries=1", async () => {
+    const requestedUrls: string[] = [];
+    const receivedManifests: Array<{ path: string; manifest: unknown }> = [];
+    const createdWorkers: Array<{ onerror?: ((err: unknown) => void) | null }> = [];
+    const start = "2026-12-20T00:00:00Z";
+    const end = "2026-12-27T00:00:00Z";
+    const dayBundles = Array.from({ length: 7 }, (_, i) => ({
+      key: `processed/summary_bundle/request/day_bundle=${20 + i}.parquet`,
+      start: new Date(Date.UTC(2026, 11, 20 + i)).toISOString(),
+      end: new Date(Date.UTC(2026, 11, 21 + i)).toISOString(),
+      size: 1024,
+      rows: 10,
+      kind: "day",
+    }));
+    vi.stubGlobal(
+      "Worker",
+      class {
+        onmessage: ((event: { data: unknown }) => void) | null = null;
+        onerror: ((err: unknown) => void) | null = null;
+        constructor() {
+          createdWorkers.push(this);
+        }
+        postMessage(msg: { id: number; type: string; path?: string; rollupManifest?: unknown }) {
+          if (msg.type === "rollup") {
+            receivedManifests.push({ path: msg.path ?? "", manifest: msg.rollupManifest });
+            queueMicrotask(() => {
+              this.onmessage?.({ data: { id: msg.id, type: "rollupResult", result: { served: "worker" } } });
+            });
+          }
+        }
+        terminate = vi.fn();
+      },
+    );
+    vi.mocked(fetch).mockImplementation(async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes("/api/log-extents")) {
+        return Response.json({ latest_log_at: end });
+      }
+      if (url.includes("/api/services")) {
+        return Response.json({ services: [{ service_id: "svc-1" }] });
+      }
+      if (url.includes("/api/files")) {
+        if (url.includes("view=summary")) {
+          return Response.json({ files: dayBundles, next_cursor: null, complete: true });
+        }
+        return Response.json({ files: [], summary_files: dayBundles, next_cursor: null, complete: true });
+      }
+      return Response.json({});
+    });
+
+    const summaryFirstRoutes: Array<[string, Record<string, unknown>]> = [
+      ["/api/performance/aggregates", { start_time: start, end_time: end, sections: ["waterfall"] }],
+      ["/api/origin/aggregates", { start_time: start, end_time: end, sections: ["summary"] }],
+      ["/api/value/summary", { start_time: start, end_time: end, sections: ["overview", "network"], chart_interval: "1 day" }],
+      ["/api/assets/aggregates", { start_time: start, end_time: end, sections: ["summary"] }],
+      ["/api/network/bundle", { start_time: start, end_time: end, sections: ["summary", "leaderboard"] }],
+    ];
+    try {
+      for (const [route, body] of summaryFirstRoutes) {
+        requestedUrls.length = 0;
+        const res = await post(route, body, "svc-1");
+        expect(await res?.json()).toEqual({ served: "worker" });
+        const fileReqs = requestedUrls.filter((url) => url.includes("/api/files"));
+        expect(fileReqs.every((url) => url.includes("view=summary")), route).toBe(true);
+        expect(fileReqs.some((url) => url.includes("summaries=1")), route).toBe(false);
+        expect(receivedManifests.at(-1)?.manifest).toMatchObject({
+          summaryFirst: true,
+          allowRawRecovery: true,
+          raw: { files: [], complete: true },
+        });
+      }
+
+      requestedUrls.length = 0;
+      const secRes = await post("/api/security/aggregates", {
+        start_time: start,
+        end_time: end,
+        sections: ["fingerprint_coverage"],
+      }, "svc-1");
+      expect(await secRes?.json()).toEqual({ served: "worker" });
+      const secFileReqs = requestedUrls.filter((url) => url.includes("/api/files"));
+      expect(secFileReqs.some((url) => url.includes("summaries=1"))).toBe(true);
+      expect(receivedManifests.at(-1)?.manifest).not.toMatchObject({ summaryFirst: true });
+
+      const { clearManifestCache } = await import("./dashboard/manifest");
+      clearManifestCache();
+      vi.mocked(fetch).mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.includes("/api/files")) {
+          return Response.json({ files: [], next_cursor: null, complete: false });
+        }
+        return Response.json({ latest_log_at: end });
+      });
+      requestedUrls.length = 0;
+      await post("/api/performance/aggregates", {
+        start_time: start,
+        end_time: end,
+        sections: ["waterfall"],
+      }, "svc-1");
+      expect(receivedManifests.at(-1)?.manifest).toEqual({
+        raw: { files: [], complete: false },
+        summaries: { files: [], complete: false },
+        summaryFirst: true,
+      });
+    } finally {
+      for (const worker of createdWorkers) worker.onerror?.(new Error("teardown"));
+    }
+  });
 });

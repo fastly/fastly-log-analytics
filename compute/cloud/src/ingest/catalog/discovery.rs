@@ -1619,6 +1619,14 @@ const MAX_HOUR_FORKS: usize = 8;
 /// instead of paying fork setup and parallel round-trip overhead.
 // Cover a 24h window plus its two boundary-straddle hours inline before forking.
 const MIN_HOURS_PER_FORK: usize = 26;
+/// Fewest hours per fork for multi-hour unbundled/uncompacted `!summary` ranges whose known
+/// summary count exceeds [`RAW_FORK_SUMMARY_FLOOR`], so multi-page block walks fan out across
+/// [`MAX_HOUR_FORKS`].
+const MIN_RAW_HOURS_PER_FORK: usize = 2;
+/// Known summary count across multi-hour `!summary` raw-block walks above which we lower the
+/// fork floor from [`MIN_HOURS_PER_FORK`] to [`MIN_RAW_HOURS_PER_FORK`]. Stays above 1-file/hour
+/// 24h–48h ranges while forking multi-window gaps that exceed one 32-call Compute budget.
+const RAW_FORK_SUMMARY_FLOOR: u64 = 64;
 /// Fewest hours per fork for `view=summary`, where bundled hours take one coverage read each
 /// and a 24h range fits comfortably in one `FILES_PAGE`.
 const SUMMARY_MIN_HOURS_PER_FORK: usize = 48;
@@ -1700,6 +1708,27 @@ pub fn forked_page_ephemeral<R: Runtime>(
         summary_bounds,
         CursorMode::Ephemeral,
     )
+}
+
+/// Counts hours in `!summary` day shards that must walk raw catalog blocks (not covered by
+/// `empty_raw_hours` plus an in-bounds bundle reference) and their total known summary count.
+fn raw_block_load(days: &[State], summary_bounds: (i64, i64)) -> (usize, u64) {
+    let mut hours = 0usize;
+    let mut summaries = 0u64;
+    for day in days {
+        for (hour, _) in &day.hours {
+            let has_bundle = summary_bounds.0 <= *hour
+                && ((summary_bounds.1 >= hour.saturating_add(3600)
+                    && day.hour_bundles.contains_key(hour))
+                    || day.open_bundles.contains_key(hour));
+            if !(day.empty_raw_hours.contains(hour) && has_bundle) {
+                hours += 1;
+                summaries = summaries
+                    .saturating_add(day.summary_counts.get(hour).copied().unwrap_or(1).max(1));
+            }
+        }
+    }
+    (hours, summaries)
 }
 
 fn forked_page_with_mode<R: Runtime>(
@@ -1807,7 +1836,12 @@ fn forked_page_with_mode<R: Runtime>(
         let min_hours = if summary {
             SUMMARY_MIN_HOURS_PER_FORK
         } else {
-            MIN_HOURS_PER_FORK
+            let (raw_hours, raw_summaries) = raw_block_load(&days, summary_bounds);
+            if raw_hours >= 2 && raw_summaries > RAW_FORK_SUMMARY_FLOOR {
+                MIN_RAW_HOURS_PER_FORK
+            } else {
+                MIN_HOURS_PER_FORK
+            }
         };
         let total: usize = days.iter().map(|day| day.hours.len()).sum();
         if total <= min_hours {
@@ -7527,5 +7561,365 @@ mod tests {
         ] {
             assert_eq!(catalog_coverage_digest(&rejected), None);
         }
+    }
+
+    #[test]
+    fn raw_fork_splits_multi_hour_unbundled_gaps_and_preserves_light_inline() {
+        let svc = test_service();
+        let day0 = day_start(BASE);
+        let day1 = day0 + 86_400;
+        let from = day0 + 23 * 3600;
+        let to = day1 + 24 * 3600;
+
+        let build_unbundled_day = |day: i64, hrs: std::ops::Range<i64>, per_hour: i64| {
+            let mut hours = BTreeMap::new();
+            let mut summary_counts = BTreeMap::new();
+            let mut objects = BTreeMap::new();
+            for h in hrs {
+                let hour = day + h * 3600;
+                let mut prev = None;
+                let split = (per_hour / 2).max(1);
+                let mut block_idx = 0usize;
+                let mut start_i = 0i64;
+                while start_i < per_hour {
+                    let end_i = (start_i + split).min(per_hour);
+                    let mut files = Vec::new();
+                    let mut summaries = Vec::new();
+                    for i in start_i..end_i {
+                        let a = hour + i * 60;
+                        let b = a + 60;
+                        files.push(Output {
+                            key: format!(
+                                "processed/request/{}window={a}-{b}-r{i}-n1.parquet",
+                                crate::ingest::hour_dir(hour)
+                            ),
+                            rows: 1,
+                            bytes: 256,
+                            ..Default::default()
+                        });
+                        summaries.push(Output {
+                            key: format!(
+                                "processed/summary/request/{}summary={a}-{b}-p1s{i}-n1.parquet",
+                                crate::ingest::hour_dir(hour)
+                            ),
+                            rows: 1,
+                            bytes: 128,
+                            ..Default::default()
+                        });
+                    }
+                    let blk_key =
+                        format!("processed/_catalog/raw-blk-{day}-{h:02}-{block_idx}.json");
+                    let blk = Block {
+                        version: VERSION,
+                        service_id: svc.service_id.clone(),
+                        generation: 1,
+                        hour,
+                        previous: prev,
+                        files,
+                        summaries,
+                        replaces: Vec::new(),
+                        committed_at: BTreeMap::new(),
+                    };
+                    objects.insert(blk_key.clone(), serde_json::to_vec(&blk).unwrap());
+                    prev = Some(Reference {
+                        key: blk_key,
+                        generation: 1,
+                    });
+                    block_idx += 1;
+                    start_i = end_i;
+                }
+                hours.insert(hour, prev.unwrap());
+                summary_counts.insert(hour, per_hour as u64);
+            }
+            let day_index = Day {
+                version: VERSION,
+                service_id: Some(svc.service_id.clone()),
+                hours,
+                summary_counts,
+                ..Default::default()
+            };
+            let day_key = format!("processed/_catalog/raw-day-{day}-{per_hour}.json");
+            objects.insert(day_key.clone(), serde_json::to_vec(&day_index).unwrap());
+            (day_key, objects)
+        };
+
+        fn collect_all(
+            store: &Store<'_, MockRt>,
+            f: i64,
+            t: i64,
+            mut cursor: Option<String>,
+        ) -> (Vec<String>, Vec<String>) {
+            let mut files = Vec::new();
+            let mut summaries = Vec::new();
+            loop {
+                let p =
+                    pinned_page_precise(store, f, t, false, true, cursor.as_deref(), None, (f, t))
+                        .unwrap();
+                files.extend(
+                    p.files
+                        .iter()
+                        .map(|v| v["key"].as_str().unwrap().to_owned()),
+                );
+                summaries.extend(
+                    p.summaries
+                        .iter()
+                        .map(|v| v["key"].as_str().unwrap().to_owned()),
+                );
+                match p.next {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            (files, summaries)
+        }
+
+        // 1) 25h unbundled gap (1h + 24h, 10 windows/hour across 2 blocks each) forks into
+        //    7 balanced shards (1h + 6x4h) and matches sequential file/summary order exactly.
+        let (dk0, mut objs) = build_unbundled_day(day0, 23..24, 10);
+        let (dk1, objs1) = build_unbundled_day(day1, 0..24, 10);
+        objs.extend(objs1);
+        let head = Head {
+            version: VERSION,
+            generation: 1,
+            days: BTreeMap::from([(day0, dk0), (day1, dk1)]),
+            recent: vec![super::super::Event {
+                cursor: "1".into(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
+            ..Default::default()
+        };
+        let rt = MockRt {
+            now: (to + 3600) as u64,
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.into(),
+                json!({ "catalog": head }),
+            )])),
+            objects: RefCell::new(objs),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let (want_files, want_summaries) = collect_all(&store, from, to, None);
+        assert_eq!(want_files.len(), 250);
+        assert_eq!(want_summaries.len(), 250);
+
+        let Start::Forks { tokens, generation } =
+            forked_page(&store, from, to, false, true, (from, to)).unwrap()
+        else {
+            panic!("expected Start::Forks for 25h unbundled raw gap");
+        };
+        assert_eq!(generation, 1);
+        assert_eq!(tokens.len(), 7);
+        assert!(tokens.len() <= MAX_HOUR_FORKS);
+        let forks_key = tokens[0].split('#').next().unwrap();
+        let shards: Vec<State> = serde_json::from_slice(&rt.objects.borrow()[forks_key]).unwrap();
+        assert_eq!(shards[0].hours.len(), 1);
+        assert!(shards[1..].iter().all(|s| s.hours.len() == 4));
+
+        let mut got_files = Vec::new();
+        let mut got_summaries = Vec::new();
+        for token in tokens {
+            let (f, s) = collect_all(&store, from, to, Some(token));
+            got_files.extend(f);
+            got_summaries.extend(s);
+        }
+        assert_eq!(got_files, want_files);
+        assert_eq!(got_summaries, want_summaries);
+        assert_eq!(
+            got_files.iter().collect::<BTreeSet<_>>().len(),
+            want_files.len()
+        );
+        assert_eq!(
+            got_summaries.iter().collect::<BTreeSet<_>>().len(),
+            want_summaries.len()
+        );
+
+        // 2) Light 25h range (1 summary/hour = 25 <= RAW_FORK_SUMMARY_FLOOR) stays inline.
+        let (lk0, mut lobjs) = build_unbundled_day(day0, 23..24, 1);
+        let (lk1, lobjs1) = build_unbundled_day(day1, 0..24, 1);
+        lobjs.extend(lobjs1);
+        let lhead = Head {
+            version: VERSION,
+            generation: 2,
+            days: BTreeMap::from([(day0, lk0), (day1, lk1)]),
+            recent: vec![super::super::Event {
+                cursor: "2".into(),
+                generation: 2,
+                committed_at: None,
+                manifest: None,
+            }],
+            ..Default::default()
+        };
+        let lrt = MockRt {
+            now: (to + 3600) as u64,
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.into(),
+                json!({ "catalog": lhead }),
+            )])),
+            objects: RefCell::new(lobjs),
+        };
+        let lstore = Store {
+            runtime: &lrt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let Start::Page(inline_page) =
+            forked_page(&lstore, from, to, false, true, (from, to)).unwrap()
+        else {
+            panic!("expected inline Start::Page for light 25h range");
+        };
+        assert!(inline_page.next.is_none());
+        assert_eq!(inline_page.files.len(), 25);
+        assert_eq!(inline_page.summaries.len(), 25);
+
+        // 3) 23 bundled empty-raw hours + 1 heavy live hour stays inline (cannot split 1 hour),
+        //    while summary_bounds excluding those bundles counts them as raw-block hours and forks.
+        let mut m_hours = BTreeMap::new();
+        let mut m_counts = BTreeMap::new();
+        let mut m_empty = BTreeSet::new();
+        let mut m_hb = BTreeMap::new();
+        let mut m_objs = BTreeMap::new();
+        for h in 0..24i64 {
+            let hour = day1 + h * 3600;
+            if h < 23 {
+                let windows: BTreeSet<String> = (0..20i64)
+                    .map(|i| {
+                        format!(
+                            "processed/summary/request/{}summary={}-{}-p1s{i}-n1.parquet",
+                            crate::ingest::hour_dir(hour),
+                            hour + i * 60,
+                            hour + (i + 1) * 60
+                        )
+                    })
+                    .collect();
+                let cov_key = format!("processed/_catalog/mix-hb-{h:02}.json");
+                let cov = bundles::Coverage {
+                    file: Output {
+                        key: format!(
+                            "processed/summary_bundle/request/{}hour_bundle={h:02}-c20-n20-h{:016x}.parquet",
+                            crate::ingest::day_dir(day1),
+                            hour
+                        ),
+                        rows: 20,
+                        bytes: 512,
+                        ..Default::default()
+                    },
+                    start: hour,
+                    end: hour + 3600,
+                    windows,
+                    hours: BTreeMap::new(),
+                    hour_window_counts: BTreeMap::new(),
+                    built_generation: 3,
+                };
+                m_objs.insert(cov_key.clone(), serde_json::to_vec(&cov).unwrap());
+                m_hb.insert(
+                    hour,
+                    Reference {
+                        key: cov_key,
+                        generation: 3,
+                    },
+                );
+                m_empty.insert(hour);
+                m_counts.insert(hour, 20);
+                m_hours.insert(
+                    hour,
+                    Reference {
+                        key: format!("processed/_catalog/mix-unread-{h:02}.json"),
+                        generation: 3,
+                    },
+                );
+            } else {
+                let blk_key = format!("processed/_catalog/mix-live-{h:02}.json");
+                let blk = Block {
+                    version: VERSION,
+                    service_id: svc.service_id.clone(),
+                    generation: 3,
+                    hour,
+                    previous: None,
+                    files: vec![Output {
+                        key: format!(
+                            "processed/request/{}window={hour}-{}-r0-n1.parquet",
+                            crate::ingest::hour_dir(hour),
+                            hour + 60
+                        ),
+                        rows: 1,
+                        bytes: 256,
+                        ..Default::default()
+                    }],
+                    summaries: Vec::new(),
+                    replaces: Vec::new(),
+                    committed_at: BTreeMap::new(),
+                };
+                m_objs.insert(blk_key.clone(), serde_json::to_vec(&blk).unwrap());
+                m_counts.insert(hour, 120);
+                m_hours.insert(
+                    hour,
+                    Reference {
+                        key: blk_key,
+                        generation: 3,
+                    },
+                );
+            }
+        }
+        let m_day_key = "processed/_catalog/mix-day.json".to_owned();
+        let m_day = Day {
+            version: VERSION,
+            service_id: Some(svc.service_id.clone()),
+            hours: m_hours,
+            summary_counts: m_counts,
+            empty_raw_hours: m_empty,
+            ..Default::default()
+        };
+        m_objs.insert(m_day_key.clone(), serde_json::to_vec(&m_day).unwrap());
+        let m_head = Head {
+            version: VERSION,
+            generation: 3,
+            days: BTreeMap::from([(day1, m_day_key)]),
+            hour_bundles: m_hb,
+            recent: vec![super::super::Event {
+                cursor: "3".into(),
+                generation: 3,
+                committed_at: None,
+                manifest: None,
+            }],
+            ..Default::default()
+        };
+        let m_rt = MockRt {
+            now: (to + 3600) as u64,
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.into(),
+                json!({ "catalog": m_head }),
+            )])),
+            objects: RefCell::new(m_objs),
+        };
+        let m_store = Store {
+            runtime: &m_rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let Start::Page(_) = forked_page(&m_store, day1, to, false, true, (day1, to)).unwrap()
+        else {
+            panic!("expected inline Start::Page when only 1 hour requires raw block walk");
+        };
+        let Start::Forks {
+            tokens: b_tokens, ..
+        } = forked_page(&m_store, day1, to, false, true, (to, to)).unwrap()
+        else {
+            panic!("expected Start::Forks when summary_bounds disqualifies hour bundles");
+        };
+        assert_eq!(b_tokens.len(), 8);
     }
 }

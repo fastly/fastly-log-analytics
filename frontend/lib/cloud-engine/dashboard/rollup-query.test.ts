@@ -8,13 +8,15 @@ import { DASHBOARD_SUMMARY_SPEC } from "./engine";
 import { browserSource, type DerivedFile } from "./sources";
 import { Histogram } from "./histogram";
 import { Hll } from "./hll";
-import { clearManifestCache, observeManifestCommit, type ManifestFile } from "./manifest";
+import { clearManifestCache, IncompleteManifestError, observeManifestCommit, type ManifestFile } from "./manifest";
 import { readColumns } from "./parquet";
 import { fnv1a32 } from "../parquet-key";
 import {
+  DEFAULT_RESIDUAL_MAX_BYTES,
   decodeRollup,
   clearRollupQueryCache,
   deserializeDecodedRollup,
+  fetchSummaryFirstManifest,
   mergeRollups,
   planRollup,
   queryRollup,
@@ -37,6 +39,16 @@ import {
 import { fixtureSource, projectingSource, rangedReadsOnly } from "./test-fixtures";
 import { editSummaryRows, withAssetRecipe } from "./summary-layout-fixture";
 import { INSIGHTS_RESIDUAL } from "../insights-residual";
+import { ASSETS_RESIDUAL, ASSETS_STATUS_RESIDUAL } from "../assets-residual";
+import {
+  createNetworkFilteredResidual,
+  NETWORK_RESIDUAL,
+  POP_HEALTH_RESIDUAL,
+  SHIELDING_PREFLIGHT_RESIDUAL,
+} from "../network-residual";
+import { createOriginFilteredResidual, ORIGIN_RESIDUAL } from "../origin-residual";
+import { PERFORMANCE_RESIDUAL } from "../performance-residual";
+import { VALUE_SUMMARY_TAB_RESIDUAL } from "../value-residual";
 import { INSIGHTS_BASELINE_SUMMARY_SPEC } from "../insights-rollup";
 import { MissingCloudFileError } from "./file-errors";
 
@@ -2629,5 +2641,366 @@ describe("mergeRollups slices and serialize round-trip", () => {
     } finally {
       dayWarn.mockRestore();
     }
+  });
+});
+
+describe("summary-first manifest prefetch, residual budget unification, and raw recovery", () => {
+  afterEach(() => {
+    clearManifestCache();
+    clearRollupQueryCache();
+  });
+
+  it("unifies the 5 section residuals on DEFAULT_RESIDUAL_MAX_BYTES (256 MiB)", () => {
+    expect(DEFAULT_RESIDUAL_MAX_BYTES).toBe(256 * 1024 * 1024);
+    expect(PERFORMANCE_RESIDUAL.maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
+    expect(ORIGIN_RESIDUAL.maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
+    expect(createOriginFilteredResidual("200").maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
+    expect(VALUE_SUMMARY_TAB_RESIDUAL.maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
+    expect(NETWORK_RESIDUAL.maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
+    expect(POP_HEALTH_RESIDUAL.maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
+    expect(SHIELDING_PREFLIGHT_RESIDUAL.maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
+    expect(createNetworkFilteredResidual("200").maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
+    expect(ASSETS_RESIDUAL.maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
+    expect(ASSETS_STATUS_RESIDUAL.maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
+  });
+
+  it("fetchSummaryFirstManifest skips raw walks when bundles cover range and splits >24h uncovered spans by day", async () => {
+    const startMs = Date.UTC(2026, 11, 20, 0, 0, 0);
+    const endMs = startMs + 7 * 24 * HOUR;
+    const day = (offset: number): ManifestFile => ({
+      key: `processed/summary_bundle/request/day_bundle=${20 + offset}.parquet`,
+      start: new Date(startMs + offset * 24 * HOUR).toISOString(),
+      end: new Date(startMs + (offset + 1) * 24 * HOUR).toISOString(),
+      size: 1024,
+      rows: 10,
+      kind: "day",
+    });
+
+    const fullyCoveredUrls: string[] = [];
+    const coveredManifest = await fetchSummaryFirstManifest(
+      async (url) => {
+        fullyCoveredUrls.push(url);
+        return { files: [0, 1, 2, 3, 4, 5, 6].map(day), next_cursor: null, complete: true };
+      },
+      startMs,
+      endMs,
+      undefined,
+      { allowRawRecovery: true },
+    );
+    expect(coveredManifest).toMatchObject({
+      summaryFirst: true,
+      allowRawRecovery: true,
+      raw: { files: [], complete: true },
+    });
+    expect(coveredManifest!.summaries.files).toHaveLength(7);
+    expect(fullyCoveredUrls).toHaveLength(1);
+    expect(fullyCoveredUrls[0]).toContain("view=summary");
+
+    clearManifestCache();
+    const rawUrls: string[] = [];
+    const sharedFile: ManifestFile = {
+      key: "processed/compact/request/shared.parquet",
+      start: new Date(startMs + 23 * HOUR).toISOString(),
+      end: new Date(startMs + 25 * HOUR).toISOString(),
+      size: 2048,
+      rows: 20,
+    };
+    const partialManifest = await fetchSummaryFirstManifest(
+      async (url) => {
+        const parsed = new URL(`http://localhost${url}`);
+        if (parsed.searchParams.get("view") === "summary") {
+          return { files: [3, 4, 5, 6].map(day), next_cursor: null, complete: true };
+        }
+        rawUrls.push(url);
+        return { files: [sharedFile], next_cursor: null, complete: true };
+      },
+      startMs,
+      endMs,
+      undefined,
+      { allowRawRecovery: true },
+    );
+    expect(partialManifest).not.toBeNull();
+    expect(partialManifest!.summaryFirst).toBe(true);
+    expect(partialManifest!.allowRawRecovery).toBe(true);
+    expect(partialManifest!.raw.files).toEqual([sharedFile]);
+    expect(rawUrls).toHaveLength(3);
+    const spans = rawUrls.map((url) => {
+      const parsed = new URL(`http://localhost${url}`);
+      return [parsed.searchParams.get("from"), parsed.searchParams.get("to")];
+    }).sort();
+    expect(spans).toEqual([
+      ["2026-12-20T00:00:00.000Z", "2026-12-21T00:00:00.000Z"],
+      ["2026-12-21T00:00:00.000Z", "2026-12-22T00:00:00.000Z"],
+      ["2026-12-22T00:00:00.000Z", "2026-12-23T00:00:00.000Z"],
+    ]);
+
+    clearManifestCache();
+    expect(
+      await fetchSummaryFirstManifest(
+        async (url) => {
+          if (url.includes("view=summary")) {
+            return { files: [3, 4, 5, 6].map(day), next_cursor: null, complete: true };
+          }
+          throw new IncompleteManifestError("budget");
+        },
+        startMs,
+        endMs,
+      ),
+    ).toBeNull();
+    clearManifestCache();
+    expect(
+      await fetchSummaryFirstManifest(
+        async () => ({ files: [], next_cursor: null, complete: false }),
+        startMs,
+        endMs,
+      ),
+    ).toBeNull();
+  });
+
+  it("keeps summary+residual plan instead of cliff-falling back to raw when summaries cover part of the range", async () => {
+    const smallCapResidual = {
+      ...INSIGHTS_RESIDUAL,
+      id: "tiny-cap-residual-test",
+      maxBytes: 1024,
+    };
+    const h0 = HOURS[0];
+    const hour0Raw: ManifestFile[] = RAW.filter((file) => at(file) < T0 + HOUR).map((file) => ({
+      ...file,
+      size: 50 * 1024 * 1024,
+    }));
+    const hour1Raw: ManifestFile[] = RAW.filter((file) => at(file) >= T0 + HOUR).map((file) => ({
+      ...file,
+      size: 20 * 1024 * 1024,
+    }));
+    const src = {
+      cacheScope: "residual-cliff-partial-summary",
+      fetchJson: async () => {
+        throw new Error("should not call fetchJson");
+      },
+      fetchFile: async (key: string) => ({
+        bytes: BUFFERS[key],
+        cached: false,
+      }),
+    };
+    const partialRes = await queryRollup(src, {
+      fromMs: T0,
+      toMs: T0 + 2 * HOUR,
+      residual: smallCapResidual,
+      manifest: {
+        raw: { files: [...hour0Raw, ...hour1Raw], complete: true },
+        summaries: { files: [h0], complete: true },
+      },
+    });
+    expect(partialRes).not.toBeNull();
+    expect(dimTotal(partialRes!.rollup, "proto")).toBe(overall(await decodeAll([h0, HOURS[1]])));
+
+    clearRollupQueryCache();
+    const sfRes = await queryRollup(
+      { ...src, cacheScope: "residual-cliff-summary-first" },
+      {
+        fromMs: T0,
+        toMs: T0 + 2 * HOUR,
+        residual: smallCapResidual,
+        manifest: {
+          raw: { files: hour1Raw, complete: true },
+          summaries: { files: [h0], complete: true },
+          summaryFirst: true,
+        },
+      },
+    );
+    expect(sfRes).not.toBeNull();
+    expect(dimTotal(sfRes!.rollup, "proto")).toBe(overall(await decodeAll([h0, HOURS[1]])));
+
+    clearRollupQueryCache();
+    const noSummaryRes = await queryRollup(
+      { ...src, cacheScope: "residual-cliff-no-summary" },
+      {
+        fromMs: T0,
+        toMs: T0 + 2 * HOUR,
+        residual: smallCapResidual,
+        manifest: {
+          raw: { files: [...hour0Raw, ...hour1Raw], complete: true },
+          summaries: { files: [], complete: true },
+        },
+      },
+    );
+    expect(noSummaryRes).toBeNull();
+
+    clearRollupQueryCache();
+    const unknownSizeRes = await queryRollup(
+      { ...src, cacheScope: "residual-cliff-unknown-size" },
+      {
+        fromMs: T0,
+        toMs: T0 + 2 * HOUR,
+        residual: smallCapResidual,
+        manifest: {
+          raw: { files: [{ ...hour1Raw[0], size: -1 }, ...hour1Raw.slice(1)], complete: true },
+          summaries: { files: [h0], complete: true },
+          summaryFirst: true,
+        },
+      },
+    );
+    expect(unknownSizeRes).toBeNull();
+  });
+
+  it("recovers summary-first rejections via healthy bundles or targeted raw fetches only when allowRawRecovery is set", async () => {
+    const h0 = HOURS[0];
+    const h1 = HOURS[1];
+    const rawH0Files: ManifestFile[] = RAW.filter((file) => at(file) < T0 + HOUR);
+    const dayStartMs = Date.UTC(2026, 11, 20, 0, 0, 0);
+    const dayEndMs = dayStartMs + 24 * HOUR;
+    const dayBad: ManifestFile = {
+      key: "processed/summary_bundle/request/day_bundle=bad.parquet",
+      start: new Date(dayStartMs).toISOString(),
+      end: new Date(dayEndMs).toISOString(),
+      size: 1024,
+      rows: 10,
+      kind: "day",
+    };
+    const dayHours: ManifestFile[] = Array.from({ length: 24 }, (_, idx) => ({
+      key: `processed/summary_bundle/request/hour_bundle=20261220-${idx}.parquet`,
+      start: new Date(dayStartMs + idx * HOUR).toISOString(),
+      end: new Date(dayStartMs + (idx + 1) * HOUR).toISOString(),
+      size: BUFFERS[h0.key].byteLength,
+      rows: h0.rows,
+      kind: "hour",
+    }));
+
+    const noRawCalls: string[] = [];
+    const recoveredDay = await queryRollup(
+      {
+        cacheScope: "sf-recover-to-hours",
+        fetchJson: async (url) => {
+          noRawCalls.push(url);
+          throw new Error("must not fetch raw when healthy hours cover rejected day");
+        },
+        fetchFile: async (key) => {
+          if (key === dayBad.key) throw new MissingCloudFileError(key);
+          return { bytes: BUFFERS[h0.key], cached: false };
+        },
+      },
+      {
+        fromMs: dayStartMs,
+        toMs: dayEndMs,
+        residual: INSIGHTS_RESIDUAL,
+        manifest: {
+          raw: { files: [], complete: true },
+          summaries: { files: [dayBad, ...dayHours], complete: true },
+          summaryFirst: true,
+          allowRawRecovery: true,
+        },
+      },
+    );
+    expect(recoveredDay).not.toBeNull();
+    expect(noRawCalls).toEqual([]);
+    expect(dimTotal(recoveredDay!.rollup, "proto")).toBe(overall(await decodeAll([h0])) * 24);
+
+    clearRollupQueryCache();
+    clearManifestCache();
+    const fetchedUrls: string[] = [];
+    let rejectedOnce = false;
+    const recoveredRaw = await queryRollup(
+      {
+        cacheScope: "sf-recover-to-raw-interval",
+        fetchJson: async (url) => {
+          fetchedUrls.push(url);
+          return { files: rawH0Files, next_cursor: null, complete: true };
+        },
+        fetchFile: async (key) => ({
+          bytes: BUFFERS[key],
+          cached: false,
+        }),
+      },
+      {
+        fromMs: at(h0),
+        toMs: Date.parse(h1.end),
+        residual: INSIGHTS_RESIDUAL,
+        acceptPart: () => {
+          if (!rejectedOnce) {
+            rejectedOnce = true;
+            return false;
+          }
+          return true;
+        },
+        acceptPartId: "sf-reject-h0-once",
+        manifest: {
+          raw: { files: [], complete: true },
+          summaries: { files: [h0, h1], complete: true },
+          summaryFirst: true,
+          allowRawRecovery: true,
+        },
+      },
+    );
+    expect(recoveredRaw).not.toBeNull();
+    expect(fetchedUrls).toHaveLength(1);
+    const recoveredSpan = new URL(`http://localhost${fetchedUrls[0]}`);
+    expect([recoveredSpan.searchParams.get("from"), recoveredSpan.searchParams.get("to")]).toEqual([
+      new Date(at(h0)).toISOString(),
+      new Date(Date.parse(h0.end)).toISOString(),
+    ]);
+    expect(dimTotal(recoveredRaw!.rollup, "proto")).toBe(overall(await decodeAll([h0, h1])));
+
+    clearRollupQueryCache();
+    clearManifestCache();
+    const blockedUrls: string[] = [];
+    const blocked = await queryRollup(
+      {
+        cacheScope: "sf-recover-blocked-all",
+        fetchJson: async (url) => {
+          blockedUrls.push(url);
+          return { files: rawH0Files, next_cursor: null, complete: true };
+        },
+        fetchFile: async (key) => ({ bytes: BUFFERS[key], cached: false }),
+      },
+      {
+        fromMs: at(h0),
+        toMs: Date.parse(h1.end),
+        residual: INSIGHTS_RESIDUAL,
+        acceptPart: () => false,
+        acceptPartId: "sf-reject-all",
+        rejectWithoutReplan: "all",
+        manifest: {
+          raw: { files: [], complete: true },
+          summaries: { files: [h0, h1], complete: true },
+          summaryFirst: true,
+          allowRawRecovery: true,
+        },
+      },
+    );
+    expect(blocked).toBeNull();
+    expect(blockedUrls).toEqual([]);
+
+    clearRollupQueryCache();
+    clearManifestCache();
+    const extRejected: string[] = [];
+    const extUrls: string[] = [];
+    const external = await queryRollup(
+      {
+        cacheScope: "sf-recover-external-callback",
+        fetchJson: async (url) => {
+          extUrls.push(url);
+          return { files: rawH0Files, next_cursor: null, complete: true };
+        },
+        fetchFile: async (key) => {
+          if (key === h0.key) throw new MissingCloudFileError(key);
+          return { bytes: BUFFERS[key], cached: false };
+        },
+      },
+      {
+        fromMs: at(h0),
+        toMs: Date.parse(h1.end),
+        residual: INSIGHTS_RESIDUAL,
+        manifest: {
+          raw: { files: [], complete: true },
+          summaries: { files: [h0, h1], complete: true },
+          summaryFirst: true,
+          allowRawRecovery: true,
+        },
+        onSummaryRejected: (keys) => extRejected.push(...keys),
+      },
+    );
+    expect(external).toBeNull();
+    expect(extRejected).toEqual([h0.key]);
+    expect(extUrls).toEqual([]);
   });
 });

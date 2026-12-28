@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useMemo, useState } from 'react'
+import React, { useMemo, useState, useSyncExternalStore } from 'react'
 import { useQueryState, parseAsString } from 'nuqs'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import Link from 'next/link'
@@ -25,10 +25,13 @@ import { useTimezone } from '@/hooks/usePersistentPreferences'
 import { client, queryKeys, unwrapClient } from '@/lib/api'
 import { insightsReportQueryKey } from '@/lib/report-query-key'
 import {
+  formatDate,
+  getStrippedCanonicalSearch,
   groupInsightsBySection,
   historyHoursFromExtents,
-  formatDate,
   normalizeTabKey,
+  pickInsightsDefault,
+  rangeLabelToHours,
   SECTION_LOADING_MESSAGES,
   sortInsights,
 } from '@/lib/utils'
@@ -517,6 +520,17 @@ function InsightsBody({
   )
 }
 
+const NOOP_SUBSCRIBE = () => () => {}
+const readStrippedCanonicalSearch = () => getStrippedCanonicalSearch(window.location.pathname)
+const getServerStrippedCanonicalSearch = () => null
+
+function resolveInsightsRange(range: string | null): { window: string; baseline: string } | null {
+  const hours = range ? rangeLabelToHours(range) : null
+  if (hours === null) return null
+  if (hours >= 720) return { window: '24', baseline: '720' }
+  return pickInsightsDefault(hours)
+}
+
 export interface InsightsClientProps {
   initialTab?: string | null
   initialWindow?: string | null
@@ -538,9 +552,17 @@ export function InsightsClient({
 
   const [selectedWindow, setSelectedWindow] = useQueryState('window', initialWindow ? parseAsString.withDefault(initialWindow) : parseAsString)
   const [selectedBaseline, setSelectedBaseline] = useQueryState('baseline', initialBaseline ? parseAsString.withDefault(initialBaseline) : parseAsString)
+  const [queryRange] = useQueryState('range', parseAsString)
+  const strippedSearch = useSyncExternalStore(
+    NOOP_SUBSCRIBE,
+    readStrippedCanonicalSearch,
+    getServerStrippedCanonicalSearch,
+  )
+  const rangeParam = queryRange ?? (strippedSearch ? new URLSearchParams(strippedSearch).get('range') : null)
+  const rangeDefaults = resolveInsightsRange(rangeParam)
 
-  const windowHours = selectedWindow ?? defaults.windowHours
-  const baselineHours = selectedBaseline ?? defaults.baselineHours
+  const windowHours = selectedWindow ?? rangeDefaults?.window ?? defaults.windowHours
+  const baselineHours = selectedBaseline ?? rangeDefaults?.baseline ?? defaults.baselineHours
 
   const setWindowHours = (val: string) => {
     void setSelectedWindow(val)
