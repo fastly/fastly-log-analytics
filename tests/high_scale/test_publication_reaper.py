@@ -65,15 +65,17 @@ def _drop_committed_index(control: PostgresControlPlane) -> None:
         connection.execute(f"DROP INDEX IF EXISTS {COMMITTED_MANIFEST_INDEX}")
 
 
-def _wait_for_index_build_to_wait_on_a_lock() -> None:
+def _wait_for_index_build_to_wait_on_a_lock(build_done: threading.Event | None = None) -> None:
     deadline = time.monotonic() + 10
     with _session() as observer:
         while time.monotonic() < deadline:
             if observer.execute(
                 "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() "
-                "AND query LIKE 'CREATE INDEX CONCURRENTLY%' AND wait_event_type = 'Lock'"
+                "AND state = 'active' AND query LIKE 'CREATE INDEX CONCURRENTLY%' AND wait_event_type = 'Lock'"
             ).fetchone():
                 return
+            if build_done is not None and build_done.is_set():
+                raise AssertionError("the concurrent index build exited before waiting on the open writer")
             time.sleep(0.05)
     raise AssertionError("the concurrent index build never reached its wait for the open writer")
 
@@ -234,18 +236,31 @@ def test_committed_manifest_index_build_is_skipped_while_another_pod_holds_the_b
 def test_committed_manifest_index_build_does_not_block_writers(seed) -> None:
     _drop_committed_index(seed.control)
     results: list[str] = []
+    errors: list[BaseException] = []
+    build_done = threading.Event()
+
+    def _run_build() -> None:
+        try:
+            results.append(seed.control.ensure_committed_manifest_index())
+        except BaseException as exc:  # noqa: BLE001 - surfaced below
+            errors.append(exc)
+        finally:
+            build_done.set()
+
     with _session(autocommit=False) as open_writer:
         seed.archive("open-writer", "request", connection=open_writer)
-        build = threading.Thread(target=lambda: results.append(seed.control.ensure_committed_manifest_index()))
+        build = threading.Thread(target=_run_build)
         build.start()
         try:
-            _wait_for_index_build_to_wait_on_a_lock()
+            _wait_for_index_build_to_wait_on_a_lock(build_done)
             with _session() as later_writer:
                 later_writer.execute("SET lock_timeout = '2s'")
                 seed.archive("later-writer", "request", connection=later_writer)
         finally:
             open_writer.rollback()
             build.join(30)
+    assert not build.is_alive()
+    assert errors == []
     assert results == ["built"]
     assert _committed_index(seed.control) == (True, False)
 
@@ -270,9 +285,12 @@ def test_a_no_op_schema_bootstrap_takes_no_lock_on_archive_manifests(seed) -> No
 def test_schema_bootstrap_waits_for_another_pods_schema_transaction(seed) -> None:
     with _session() as other_pod:
         other_pod.execute("SELECT pg_advisory_lock(%s)", (SCHEMA_LOCK_KEY,))
-        with pytest.raises(psycopg.errors.LockNotAvailable), seed.control.transaction() as connection:
-            connection.execute("SET LOCAL lock_timeout = '200ms'")
-            connection.execute(SCHEMA_DDL)
+        try:
+            with pytest.raises(psycopg.errors.LockNotAvailable), seed.control.transaction() as connection:
+                connection.execute("SET LOCAL lock_timeout = '200ms'")
+                connection.execute(SCHEMA_DDL)
+        finally:
+            other_pod.execute("SELECT pg_advisory_unlock(%s)", (SCHEMA_LOCK_KEY,))
 
 
 def _create_schema_from_several_pods_at_once(control: PostgresControlPlane, pods: int = 4) -> None:
@@ -280,8 +298,8 @@ def _create_schema_from_several_pods_at_once(control: PostgresControlPlane, pods
     errors: list[BaseException] = []
 
     def boot() -> None:
-        barrier.wait(10)
         try:
+            barrier.wait(10)
             control.create_schema()
         except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion below
             errors.append(exc)
@@ -291,6 +309,7 @@ def _create_schema_from_several_pods_at_once(control: PostgresControlPlane, pods
         thread.start()
     for thread in threads:
         thread.join(60)
+    assert [thread for thread in threads if thread.is_alive()] == []
     assert errors == []
 
 

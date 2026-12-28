@@ -5242,6 +5242,145 @@ def test_request_facts_chunk_grows_to_a_whole_batch_only_where_every_facts_table
     assert client.execute.call_count == (0 if override else 1)
 
 
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("path", ["ingest", "manifest"])
+def test_coordinator_passes_whole_batch_chunk_limit_and_inserts_one_part(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    import zstandard as zstd
+
+    from backend.core.clickhouse.constants import PROMOTED_CF_COLUMNS
+    from backend.high_scale._native import FinalizedRequestObject
+    from backend.high_scale.ingest_controller import HighScaleIngestController
+    from backend.high_scale.ingest_controller import batch_coordinator as bc_mod
+
+    monkeypatch.delenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", raising=False)
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    monkeypatch.setenv("CLICKHOUSE_INSERT_FORMAT", "auto")
+    monkeypatch.setattr(bc_mod, "native_available", lambda: True)
+    monkeypatch.setattr(bc_mod, "native_abi_version", lambda: 8)
+    monkeypatch.setattr(bc_mod, "assets_rollup_write_enabled", lambda: False)
+    monkeypatch.setattr(bc_mod, "value_rollup_write_enabled", lambda: False)
+    monkeypatch.setattr(bc_mod, "cmcd_rollup_write_enabled", lambda: False)
+    monkeypatch.setattr(bc_mod, "session_rollup_write_enabled", lambda: False)
+
+    rows = 10
+    batch_uncomp_bytes = 10 * 1024 * 1024
+    ts = datetime(2026, 12, 24, 4, 0, tzinfo=UTC)
+    compressor = zstd.ZstdCompressor(level=1)
+    blob = compressor.compress(b"x" * 64)
+    seen_max_chunk_bytes: list[int] = []
+    rf_inserts: list[int] = []
+    table_checks = 0
+
+    class _FakePrepared:
+        deferred_from_index = None
+        sources = (
+            SimpleNamespace(
+                error=None,
+                accepted_rows=rows,
+                quarantined_rows=0,
+                decoded_bytes=1024,
+                log_lines=rows,
+                waf_req_ids=(),
+            ),
+        )
+
+        def __enter__(self) -> _FakePrepared:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    def _fake_prepare(*_args: Any, **_kwargs: Any) -> _FakePrepared:
+        return _FakePrepared()
+
+    def _fake_finalize(*_args: Any, max_chunk_bytes: int, **_kwargs: Any) -> FinalizedRequestObject:
+        seen_max_chunk_bytes.append(max_chunk_bytes)
+        n_chunks = max(1, (batch_uncomp_bytes + max_chunk_bytes - 1) // max_chunk_bytes)
+        base, rem = divmod(rows, n_chunks)
+        counts = tuple(base + (1 if i < rem else 0) for i in range(n_chunks))
+        return FinalizedRequestObject(
+            rb_zstd_chunks=tuple((blob, n) for n in counts),
+            chunk_uncomp_bytes=tuple(batch_uncomp_bytes // n_chunks for _ in counts),
+            digest="sha256:" + "a" * 64,
+            row_count=rows,
+            min_ts=ts,
+            max_ts=ts,
+            derived_rb={},
+        )
+
+    monkeypatch.setattr(bc_mod, "prepare_request_batch", _fake_prepare)
+    monkeypatch.setattr(bc_mod, "finalize_request_batch", _fake_finalize)
+
+    class _CompactClickHouse:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            nonlocal table_checks
+            if "FROM system.tables" in sql:
+                table_checks += 1
+                return [
+                    {
+                        "name": "request_facts",
+                        "engine_full": "MergeTree ORDER BY service_id SETTINGS min_bytes_for_wide_part = 67108864",
+                    }
+                ]
+            if "FROM system.columns" in sql and "table = 'request_facts'" in sql:
+                return [{"name": col, "default_kind": ""} for col in PROMOTED_CF_COLUMNS]
+            return []
+
+        def insert_rows(self, table: str, columns: list[str], rows_in: list[tuple[Any, ...]]) -> int:
+            return len(rows_in)
+
+        def insert_rowbinary(
+            self,
+            table: str,
+            columns: list[str],
+            payload: bytes,
+            row_count: int,
+            *,
+            batch_ids: set[str] | None = None,
+            compressed: bool = True,
+        ) -> int:
+            if table == "request_facts":
+                rf_inserts.append(row_count)
+            return row_count
+
+    ownership = OwnershipStore()
+    ownership.initialize("svc", owner="high_scale")
+    serving = ClickHousePublication(InMemoryBatchManifestStore(), ClickHouseBatchAdapter(_CompactClickHouse()))  # type: ignore[arg-type]
+    controller = HighScaleIngestController(
+        ownership=ownership,
+        ledger=HighScaleLedger(),
+        archive=ArchivePublication(InMemoryObjectStore()),
+        serving=serving,
+        aggregates=None,
+        worker_id="w-1",
+        defer_archive_flush=True,
+    )
+
+    if path == "ingest":
+        desc = SourceObjectDescriptor("raw/request/a.log", _checksum(b"payload"), len(b"payload"), "v1")
+        res = controller.ingest_batch(service_id="svc", domain="request", sources_payloads=[(desc, b"payload")])
+        assert res.publication.status is PublicationStatus.VISIBLE
+    else:
+        pub, derived_ok, _ = controller._publish_manifest_publications(
+            "svc",
+            "request",
+            "m-1",
+            1,
+            [{"event_id": f"e-{i}"} for i in range(rows)],
+            (),
+            source_keys=("raw/request/a.log",),
+            native_sources=[("raw/request/a.log", "v1", b"payload")],
+        )
+        assert pub.status is PublicationStatus.VISIBLE
+        assert derived_ok is True
+
+    assert seen_max_chunk_bytes == [32 * 1024 * 1024]
+    assert rf_inserts == [rows]
+    assert table_checks == 1
+
+
 def test_request_lister_backscans_current_minute_when_forward_terminal_cursor_is_empty() -> None:
     terminal_cursor = (
         f"{TERMINAL_SOURCE_CURSOR_PREFIX}"
