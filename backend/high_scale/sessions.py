@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import ipaddress
 import logging
 import sys
@@ -899,7 +900,7 @@ def _build_packed_sessions_page_sql(
     ja4_keys_sql = ", ".join(f"{{jk{i}:String}}" for i in range(len(ja4_values)))
     ja4_ids_sql = ", ".join(str(i) for i in range(len(ja4_values)))
     max_s = base_s + (1 << g_bits) * 1800
-    packed_sort_by = "jid" if sort_by == "ja4" else sort_by
+    packed_sort_by = _PACKED_SORT_COLS.get(sort_by, sort_by)
     gap_buckets_with = ""
     if allow_ipv6:
         if 1 + j_bits + g_bits > 32:
@@ -1015,9 +1016,9 @@ def _build_packed_sessions_page_sql(
     sql = f"""/* sessions:page */
     WITH gap_buckets AS ({gap_buckets_with}
         SELECT{gap_buckets_select},
-            min(event_timestamp) AS b_min,
-            max(event_timestamp) AS b_max,
-            count() AS b_reqs
+            toInt64(toUnixTimestamp64Milli(min(event_timestamp))) AS b_min_ms,
+            toInt64(toUnixTimestamp64Milli(max(event_timestamp))) AS b_max_ms,
+            toUInt64(count()) AS b_reqs
         FROM {target}
         PREWHERE {where}
         GROUP BY {gap_buckets_group}
@@ -1025,17 +1026,23 @@ def _build_packed_sessions_page_sql(
         pair_key_select=pair_key_select,
         pair_key_group=pair_key_group,
         pair_key_cols=pair_key_cols,
-        ip_expr=ip_expr,
-        jid_expr=jid_expr,
+        pair_partition_by=pair_key_select.split(" AS ")[0]
+        if "\n" not in pair_key_select
+        else "ip128, " + pair_key_select.split("\n")[1].strip().split(" AS ")[0],
         needs_fallback_expr=needs_fallback_expr,
     )
     sql += _packed_sessions_select_sql(
-        any_ja4_expr=any_ja4_expr, order_by=f"{packed_sort_by} {sort_dir}, {_PACKED_TIE_ORDER_SQL}"
+        ip_expr=ip_expr,
+        jid_expr=jid_expr,
+        ja4_select_expr="jid",
+        any_ja4_expr=any_ja4_expr,
+        order_by=f"{packed_sort_by} {sort_dir}, {_PACKED_MS_TIE_ORDER_SQL}",
     )
     return sql, ja4_params
 
 
-_PACKED_TIE_ORDER_SQL = "ip ASC, jid ASC, session_start ASC, session_end ASC"
+_PACKED_SORT_COLS = {"ja4": "jid", "session_start": "ss_ms", "session_end": "se_ms"}
+_PACKED_MS_TIE_ORDER_SQL = "ip ASC, jid ASC, ss_ms ASC, se_ms ASC"
 
 
 def _canonical_ipv4_sql(ip4: str) -> str:
@@ -1054,137 +1061,97 @@ def _packed_sessions_ctes_sql(
     pair_key_select: str,
     pair_key_group: str,
     pair_key_cols: str,
-    ip_expr: str,
-    jid_expr: str,
+    pair_partition_by: str,
     needs_fallback_expr: str,
 ) -> str:
-    """CTEs that split packed per-bucket groups into sessions."""
+    """Split per-bucket integer-keyed groups into sessions without per-group groupArray allocations."""
     return f"""
-    pair_grouped AS (
+    bucket_breaks AS (
         SELECT
             {pair_key_select},
-            min(b_min) AS p_min,
-            max(b_max) AS p_max,
-            sum(b_reqs) AS p_reqs,
-            if(
-                toInt64(toUnixTimestamp(max(b_max))) - toInt64(toUnixTimestamp(min(b_min))) > 1800,
-                groupArray((toUInt64(toUnixTimestamp64Milli(b_min)), toUInt64(toUnixTimestamp64Milli(b_max)), toUInt64(b_reqs))),
-                CAST([], 'Array(Tuple(UInt64, UInt64, UInt64))')
-            ) AS rb
+            b_min_ms,
+            b_max_ms,
+            b_reqs,
+            toUInt32(
+                intDiv(b_min_ms, 1000)
+                - intDiv(lagInFrame(b_max_ms, 1, b_min_ms) OVER (
+                    PARTITION BY {pair_partition_by} ORDER BY b_min_ms, b_max_ms
+                ), 1000)
+                > 1800
+            ) AS is_new
         FROM gap_buckets
-        GROUP BY {pair_key_group}
     ),
-    pair_sorted AS (
+    bucket_sids AS (
         SELECT
             {pair_key_cols},
-            p_min,
-            p_max,
-            p_reqs,
-            arraySort(x -> x.1, rb) AS sb
-        FROM pair_grouped
+            b_min_ms,
+            b_max_ms,
+            b_reqs,
+            sum(is_new) OVER (
+                PARTITION BY {pair_key_group} ORDER BY b_min_ms, b_max_ms
+                ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+            ) + 1 AS sid
+        FROM bucket_breaks
     ),
-    pair_sessions AS (
+    sessions_raw AS (
         SELECT
             {pair_key_cols},
-            p_min,
-            p_max,
-            p_reqs,
-            sb,
-            if(
-                length(sb) = 0,
-                [toUInt32(1)],
-                arrayFilter(
-                    i -> i = 1 OR toInt64(intDiv(sb[i].1, 1000)) - toInt64(intDiv(sb[i - 1].2, 1000)) > 1800,
-                    arrayEnumerate(sb)
-                )
-            ) AS starts
-        FROM pair_sorted
-    ),
-    sessions_agg AS (
-        SELECT
-            {ip_expr} AS ip,
-            {jid_expr} AS jid,
-            if(sess_idx = 0, p_min, fromUnixTimestamp64Milli(toInt64(sb[starts[sess_idx]].1), 'UTC')) AS session_start,
-            if(
-                sess_idx = 0,
-                p_max,
-                fromUnixTimestamp64Milli(toInt64(sb[if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - 1, toInt64(length(sb)))].2), 'UTC')
-            ) AS session_end,
-            if(
-                sess_idx = 0,
-                toUInt64(p_reqs),
-                toUInt64(arraySum(x -> x.3, arraySlice(
-                    sb,
-                    greatest(toUInt64(starts[sess_idx]), 1),
-                    toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sb)) - toInt64(starts[sess_idx]) + 1), 0))
-                )))
-            ) AS req_count,
-            CAST(NULL, 'Nullable(UInt64)') AS reqs_4xx,
-            CAST(NULL, 'Nullable(UInt64)') AS reqs_5xx,
-            toUInt64(0) AS total_bytes,
-            toUInt64(0) AS edge_count,
-            toUInt64(0) AS shield_count,
-            toUInt8(0) AS has_rtt_row,
-            toUInt8(0) AS has_edge_sid_row,
-            toUInt64(0) AS streaming_reqs,
-            if(sess_idx = 0, toUInt32(1), sess_idx) AS sid,
+            min(b_min_ms) AS ss_ms,
+            max(b_max_ms) AS se_ms,
+            toUInt64(sum(b_reqs)) AS req_count,
+            toUInt32(sid) AS sid,
             {needs_fallback_expr} AS needs_fallback_row
-        FROM pair_sessions
-        ARRAY JOIN if(length(starts) <= 1, [toUInt32(0)], arrayEnumerate(starts)) AS sess_idx
-    ),
-    flagged_sessions AS (
-        SELECT
-            ip,
-            jid,
-            session_start,
-            session_end,
-            req_count,
-            reqs_4xx,
-            reqs_5xx,
-            total_bytes,
-            edge_count,
-            shield_count,
-            has_rtt_row,
-            has_edge_sid_row,
-            streaming_reqs,
-            sid,
-            needs_fallback_row,
-            if(req_count >= {{min_reqs_flag:UInt32}} OR {{min_4xx_pct_flag:Float64}} <= 0,
-                toUInt8(1), CAST(NULL, 'Nullable(UInt8)')) AS flagged,
-            (streaming_reqs > 0) AS is_streaming
-        FROM sessions_agg
+        FROM bucket_sids
+        GROUP BY {pair_key_group}, sid
     )
 """
 
 
-def _packed_sessions_select_sql(*, any_ja4_expr: str, order_by: str) -> str:
+def _packed_sessions_select_sql(
+    *, ip_expr: str, jid_expr: str, ja4_select_expr: str, any_ja4_expr: str, order_by: str
+) -> str:
+    # Keep constant columns and DateTime64 formatting outside LIMIT so ClickHouse buffers only narrow keys pre-LIMIT.
     return f"""    SELECT
         ip,
-        jid,
-        session_start,
-        session_end,
+        {ja4_select_expr},
+        fromUnixTimestamp64Milli(ss_ms, 'UTC') AS session_start,
+        fromUnixTimestamp64Milli(se_ms, 'UTC') AS session_end,
         req_count,
-        reqs_4xx,
-        reqs_5xx,
-        total_bytes,
-        edge_count,
-        shield_count,
-        has_rtt_row,
-        has_edge_sid_row,
-        streaming_reqs,
+        CAST(NULL, 'Nullable(UInt64)') AS reqs_4xx,
+        CAST(NULL, 'Nullable(UInt64)') AS reqs_5xx,
+        toUInt64(0) AS total_bytes,
+        toUInt64(0) AS edge_count,
+        toUInt64(0) AS shield_count,
+        toUInt8(0) AS has_rtt_row,
+        toUInt8(0) AS has_edge_sid_row,
+        toUInt64(0) AS streaming_reqs,
         sid,
-        flagged,
-        is_streaming,
-        count() OVER () AS total_sessions,
+        if(req_count >= {{min_reqs_flag:UInt32}} OR {{min_4xx_pct_flag:Float64}} <= 0,
+            toUInt8(1), CAST(NULL, 'Nullable(UInt8)')) AS flagged,
+        (toUInt64(0) > 0) AS is_streaming,
+        total_sessions,
         toUInt8(0) AS any_rtt,
-        {any_ja4_expr} AS any_ja4,
+        any_ja4,
         toUInt8(0) AS any_edge,
         toUInt8(0) AS any_edge_sid,
         toUInt8(0) AS any_cmcd,
-        max(needs_fallback_row) OVER () AS needs_fallback
-    FROM flagged_sessions
-    ORDER BY {order_by}
-    LIMIT {{limit:UInt32}} OFFSET {{offset:UInt32}}"""
+        needs_fallback
+    FROM (
+        SELECT
+            {ip_expr} AS ip,
+            {jid_expr} AS jid,
+            ss_ms,
+            se_ms,
+            req_count,
+            sid,
+            count() OVER () AS total_sessions,
+            {any_ja4_expr} AS any_ja4,
+            max(needs_fallback_row) OVER () AS needs_fallback
+        FROM sessions_raw
+        ORDER BY {order_by}
+        LIMIT {{limit:UInt32}} OFFSET {{offset:UInt32}}
+    )
+    ORDER BY {order_by}"""
 
 
 _IP_FORM_V4 = 0
@@ -1301,27 +1268,55 @@ def _build_keyed_sessions_page_sql(
     ja4_sources = []
     branches = []
     group_by = "ip128, kg" if wide else "k"
-    if sources.rollup_filter_sql is not None:
+    has_rollup = sources.rollup_filter_sql is not None
+    rollup_cte_sql = ""
+    if has_rollup:
         ja4_sources.append(
             f"""SELECT ja4 FROM {SESSION_GAP_BUCKETS_TABLE}
             WHERE indexHint(service_id={{service_id:String}}
                 AND gap_bucket >= {{sgb_start:DateTime64(3)}} AND gap_bucket < {{sgb_end:DateTime64(3)}})
             GROUP BY ja4"""
         )
-        rollup_low = low_bits("gap_bucket").replace("custom_fields['ja4']", "ja4")
-        branches.append(
-            f"""SELECT
-            {parsed_ip_key("has_ip = 1", "client_ip", rollup_low)},
-            fromUnixTimestamp64Milli(toInt64(min(b_min_ms)), 'UTC') AS b_min,
-            fromUnixTimestamp64Milli(toInt64(max(b_max_ms)), 'UTC') AS b_max,
-            sum(bucket_reqs) AS b_reqs
-        FROM (
-            SELECT has_ip, client_ip, ja4, gap_bucket, b_min_ms, b_max_ms, b_reqs AS bucket_reqs
-            FROM {SESSION_GAP_BUCKETS_TABLE}
-            {sources.rollup_filter_sql}
-        )
-        GROUP BY {group_by}"""
-        )
+        # Aggregate on the table's ORDER BY prefix so optimize_aggregation_in_order streams in bounded RAM.
+        rollup_cte_sql = f"""rollup_gap_buckets AS (
+        SELECT has_ip, client_ip, ja4,
+            toInt64(min(b_min_ms)) AS b_min_ms,
+            toInt64(max(b_max_ms)) AS b_max_ms,
+            toUInt64(sum(b_reqs)) AS b_reqs
+        FROM {SESSION_GAP_BUCKETS_TABLE}
+        {sources.rollup_filter_sql}
+        GROUP BY gap_bucket, has_ip, client_ip, ja4
+    ),\n    """
+        ja4_id_expr = f"transform(ja4, jd, {ja4_ids_sql}, toUInt64(0))"
+        if wide:
+            branches.append(
+                f"""SELECT
+            reinterpretAsUInt128(reinterpretAsFixedString(client_ip)) AS ip128,
+            toUInt32(bitOr(
+                bitShiftLeft(toUInt64(if(has_ip = 1, {_KEY_IP}, {_KEY_BLANK_IP})), {j_bits}),
+                {ja4_id_expr}
+            )) AS pj,
+            b_min_ms,
+            b_max_ms,
+            b_reqs
+        FROM rollup_gap_buckets"""
+            )
+        else:
+            branches.append(
+                f"""WITH reinterpretAsUInt128(reinterpretAsFixedString(client_ip)) AS _ip_num
+        SELECT
+            bitOr(
+                bitShiftLeft(toUInt64(multiIf(has_ip != 1, {_KEY_BLANK_IP}, bitAnd(_ip_num, {_V4_MAPPED_MASK_SQL}) = {_V4_MAPPED_PREFIX_SQL}, {_KEY_IP}, {_KEY_OTHER_IP})), {32 + j_bits}),
+                bitOr(
+                    bitShiftLeft(toUInt64(if(has_ip = 1, toUInt32(byteSwap(_ip_num)), 0)), {j_bits}),
+                    {ja4_id_expr}
+                )
+            ) AS pk,
+            b_min_ms,
+            b_max_ms,
+            b_reqs
+        FROM rollup_gap_buckets"""
+            )
     for arm in sources.arms:
         ja4_sources.append(
             f"""SELECT custom_fields['ja4'] AS ja4 FROM {sources.table}
@@ -1334,147 +1329,19 @@ def _build_keyed_sessions_page_sql(
         ip_key = (
             parsed_ip_key("isNotNull(client_ip)", "ifNull(client_ip, toIPv6('::'))", low) if is_v2 else text_ip_key(low)
         )
-        branches.append(
-            f"""SELECT
+        inner_arm = f"""SELECT
             {ip_key},
-            min({arm.timestamp}) AS b_min,
-            max({arm.timestamp}) AS b_max,
-            count() AS b_reqs
+            toInt64(toUnixTimestamp64Milli(min({arm.timestamp}))) AS b_min_ms,
+            toInt64(toUnixTimestamp64Milli(max({arm.timestamp}))) AS b_max_ms,
+            toUInt64(count()) AS b_reqs
         FROM {sources.table}
         {arm.filter_sql}
         GROUP BY {group_by}"""
-        )
-
-    if wide and (rollup_filter_sql := sources.rollup_filter_sql) is not None:
-        # Keep IPv4 rollup rows on 8-byte UInt64 keys; isolate blank/IPv6 rows in the wide branch.
-        def _split_rollup_branches(is_v4_branch: bool) -> list[str]:
-            out_branches: list[str] = []
-            rollup_low = low_bits("gap_bucket").replace("custom_fields['ja4']", "ja4")
-            r_ip128 = "reinterpretAsUInt128(reinterpretAsFixedString(client_ip))"
-            r_is_v4 = f"has_ip = 1 AND bitAnd({r_ip128}, {_V4_MAPPED_MASK_SQL}) = {_V4_MAPPED_PREFIX_SQL}"
-            r_cond = r_is_v4 if is_v4_branch else f"NOT ({r_is_v4})"
-            r_key = (
-                key(str(_KEY_IP), f"toUInt32(byteSwap({r_ip128}))", rollup_low, use_wide=False)
-                if is_v4_branch
-                else key(f"if(has_ip = 1, {_KEY_IP}, {_KEY_BLANK_IP})", r_ip128, rollup_low, use_wide=True)
-            )
-            r_filter_sql = (
-                rollup_filter_sql.replace("\n        WHERE ", f"\n          AND ({r_cond})\n        WHERE ", 1)
-                if "\n        WHERE " in rollup_filter_sql
-                else rollup_filter_sql.replace(" WHERE ", f" AND ({r_cond}) WHERE ", 1)
-            )
-            out_branches.append(
-                f"""SELECT
-                {r_key},
-                fromUnixTimestamp64Milli(toInt64(min(b_min_ms)), 'UTC') AS b_min,
-                fromUnixTimestamp64Milli(toInt64(max(b_max_ms)), 'UTC') AS b_max,
-                sum(b_reqs) AS b_reqs
-            FROM {SESSION_GAP_BUCKETS_TABLE}
-            {r_filter_sql}
-            GROUP BY {"k" if is_v4_branch else "ip128, kg"}"""
-            )
-            for arm in sources.arms:
-                low = low_bits("event_timestamp")
-                if is_v2:
-                    a_has_ip = "isNotNull(client_ip)"
-                    a_ip_v6 = "ifNull(client_ip, toIPv6('::'))"
-                else:
-                    a_has_ip = "isNotNull(toIPv6OrNull(client_ip))"
-                    a_ip_v6 = "ifNull(toIPv6OrNull(client_ip), toIPv6('::'))"
-                a_ip128 = f"reinterpretAsUInt128(reinterpretAsFixedString({a_ip_v6}))"
-                a_is_v4 = f"{a_has_ip} AND bitAnd({a_ip128}, {_V4_MAPPED_MASK_SQL}) = {_V4_MAPPED_PREFIX_SQL}"
-                a_cond = a_is_v4 if is_v4_branch else f"NOT ({a_is_v4})"
-                a_join_kw = " AND " if " WHERE " in arm.filter_sql else " WHERE "
-                a_key = (
-                    key(str(_KEY_IP), f"toUInt32(byteSwap({a_ip128}))", low, use_wide=False)
-                    if is_v4_branch
-                    else key(f"if({a_has_ip}, {_KEY_IP}, {_KEY_BLANK_IP})", a_ip128, low, use_wide=True)
-                )
-                out_branches.append(
-                    f"""SELECT
-                {a_key},
-                min({arm.timestamp}) AS b_min,
-                max({arm.timestamp}) AS b_max,
-                count() AS b_reqs
-            FROM {sources.table}
-            {arm.filter_sql}{a_join_kw}({a_cond})
-            GROUP BY {"k" if is_v4_branch else "ip128, kg"}"""
-                )
-            return out_branches
-
-        def _prefix_ctes(raw: str, prefix: str) -> str:
-            return (
-                raw.replace("pair_grouped AS (", f"{prefix}_pair_grouped AS (")
-                .replace("FROM gap_buckets", f"FROM {prefix}_gap_buckets")
-                .replace("pair_sorted AS (", f"{prefix}_pair_sorted AS (")
-                .replace("FROM pair_grouped", f"FROM {prefix}_pair_grouped")
-                .replace("pair_sessions AS (", f"{prefix}_pair_sessions AS (")
-                .replace("FROM pair_sorted", f"FROM {prefix}_pair_sorted")
-                .replace("sessions_agg AS (", f"{prefix}_sessions_agg AS (")
-                .replace("FROM pair_sessions", f"FROM {prefix}_pair_sessions")
-                .replace("flagged_sessions AS (", f"{prefix}_flagged_sessions AS (")
-                .replace("FROM sessions_agg", f"FROM {prefix}_sessions_agg")
-            )
-
-        v4_jid = f"bitAnd(pk, {(1 << j_bits) - 1})"
-        v4_ctes = _prefix_ctes(
-            _packed_sessions_ctes_sql(
-                pair_key_select=f"bitShiftRight(k, {g_bits}) AS pk",
-                pair_key_group="pk",
-                pair_key_cols="pk",
-                ip_expr=f"IPv4NumToString(toUInt32(bitShiftRight(pk, {j_bits})))",
-                jid_expr=v4_jid,
-                needs_fallback_expr=f"toUInt8(if({v4_jid} = 0, {_FALLBACK_UNKNOWN_JA4}, 0))",
-            ),
-            "v4",
-        )
-        o_ip16 = "toFixedString(reinterpretAsFixedString(ip128), 16)"
-        o_row_class = f"bitShiftRight(pj, {j_bits})"
-        o_jid = f"bitAnd(pj, {(1 << j_bits) - 1})"
-        o_ctes = _prefix_ctes(
-            _packed_sessions_ctes_sql(
-                pair_key_select=f"ip128,\n            bitShiftRight(kg, {g_bits}) AS pj",
-                pair_key_group="ip128, pj",
-                pair_key_cols="ip128,\n            pj",
-                ip_expr=f"if({o_row_class} = {_KEY_BLANK_IP}, '', IPv6NumToString({o_ip16}))",
-                jid_expr=o_jid,
-                needs_fallback_expr=f"toUInt8(if({o_jid} = 0, {_FALLBACK_UNKNOWN_JA4}, 0))",
-            ),
-            "other",
-        )
-        order_by = f"{'jid' if sort_by == 'ja4' else sort_by} {sort_dir}, {_PACKED_TIE_ORDER_SQL}"
-        page_select = _packed_sessions_select_sql(
-            any_ja4_expr="max(toUInt8(jid != indexOf(jd, ''))) OVER ()" if flag_ja4 else "toUInt8(0)",
-            order_by=order_by,
-        )
-        if use_literal_ja4 and ja4_values is not None:
-            ja4_params = {f"kjd{i}": v for i, v in enumerate(ja4_values)}
-            if extra_params is not None:
-                extra_params.update(ja4_params)
-            jd_cte = f"[{', '.join(f'{{kjd{i}:String}}' for i in range(len(ja4_values)))}] AS jd"
+        if has_rollup:
+            proj = f"ip128, bitShiftRight(kg, {g_bits}) AS pj" if wide else f"bitShiftRight(k, {g_bits}) AS pk"
+            branches.append(f"SELECT {proj}, b_min_ms, b_max_ms, b_reqs FROM (\n        {inner_arm}\n        )")
         else:
-            jd_cte = f"""(
-        SELECT arraySort(groupUniqArray({max_ja4})(ja4)) FROM (
-            {" UNION ALL ".join(ja4_sources)}
-        )
-    ) AS jd"""
-        return f"""/* sessions:page */
-    WITH {jd_cte},
-    v4_gap_buckets AS (
-        {" UNION ALL ".join(_split_rollup_branches(True))}
-    ),{v4_ctes},
-    other_gap_buckets AS (
-        {" UNION ALL ".join(_split_rollup_branches(False))}
-    ),{o_ctes},
-    flagged_sessions AS (
-        SELECT * FROM v4_flagged_sessions
-        UNION ALL
-        SELECT * FROM other_flagged_sessions
-    )
-    SELECT ip, jd[jid] AS ja4, * EXCEPT (ip, jid) FROM (
-    {page_select}
-    )
-    ORDER BY {order_by}"""
+            branches.append(inner_arm)
 
     if wide:
         ip16 = "toFixedString(reinterpretAsFixedString(ip128), 16)"
@@ -1485,27 +1352,45 @@ def _build_keyed_sessions_page_sql(
             f"multiIf({row_class} = {_KEY_BLANK_IP}, '', {is_mapped}, "
             f"substring(IPv6NumToString({ip16}), 8), IPv6NumToString({ip16}))"
         )
-        pair_select, pair_cols = f"ip128,\n            bitShiftRight(kg, {g_bits}) AS pj", "ip128,\n            pj"
+        if has_rollup:
+            pair_select, pair_part, pair_cols, pair_group = (
+                "ip128,\n            pj",
+                "ip128, pj",
+                "ip128,\n            pj",
+                "ip128, pj",
+            )
+        else:
+            pair_select = f"ip128,\n            bitShiftRight(kg, {g_bits}) AS pj"
+            pair_part = f"ip128, bitShiftRight(kg, {g_bits})"
+            pair_cols, pair_group = "ip128,\n            pj", "ip128, pj"
     else:
         row_class = f"bitShiftRight(pk, {32 + j_bits})"
         jid_expr = f"bitAnd(pk, {(1 << j_bits) - 1})"
         ip_expr = f"if({row_class} = {_KEY_BLANK_IP}, '', IPv4NumToString(toUInt32(bitShiftRight(pk, {j_bits}))))"
-        pair_select, pair_cols = f"bitShiftRight(k, {g_bits}) AS pk", "pk"
+        if has_rollup:
+            pair_select, pair_part, pair_cols, pair_group = "pk", "pk", "pk", "pk"
+        else:
+            pair_select = f"bitShiftRight(k, {g_bits}) AS pk"
+            pair_part = f"bitShiftRight(k, {g_bits})"
+            pair_cols, pair_group = "pk", "pk"
     needs_fallback = (
         f"toUInt8(multiIf({row_class} = {_KEY_OTHER_IP}, {_FALLBACK_OTHER_IP}, "
         f"{jid_expr} = 0, {_FALLBACK_UNKNOWN_JA4}, 0))"
     )
-    order_by = f"{'jid' if sort_by == 'ja4' else sort_by} {sort_dir}, {_PACKED_TIE_ORDER_SQL}"
+    order_by = f"{_PACKED_SORT_COLS.get(sort_by, sort_by)} {sort_dir}, {_PACKED_MS_TIE_ORDER_SQL}"
     sessions_ctes = _packed_sessions_ctes_sql(
         pair_key_select=pair_select,
-        pair_key_group="ip128, pj" if wide else "pk",
+        pair_key_group=pair_group,
         pair_key_cols=pair_cols,
-        ip_expr=ip_expr,
-        jid_expr=jid_expr,
+        pair_partition_by=pair_part,
         needs_fallback_expr=needs_fallback,
     )
     page_select = _packed_sessions_select_sql(
-        any_ja4_expr="max(toUInt8(jid != indexOf(jd, ''))) OVER ()" if flag_ja4 else "toUInt8(0)", order_by=order_by
+        ip_expr=ip_expr,
+        jid_expr=jid_expr,
+        ja4_select_expr="jd[jid] AS ja4",
+        any_ja4_expr=f"max(toUInt8({jid_expr} != indexOf(jd, ''))) OVER ()" if flag_ja4 else "toUInt8(0)",
+        order_by=order_by,
     )
     if use_literal_ja4 and ja4_values is not None:
         ja4_params = {f"kjd{i}": v for i, v in enumerate(ja4_values)}
@@ -1520,13 +1405,10 @@ def _build_keyed_sessions_page_sql(
     ) AS jd"""
     return f"""/* sessions:page */
     WITH {jd_cte},
-    gap_buckets AS (
+    {rollup_cte_sql}gap_buckets AS (
         {" UNION ALL ".join(branches)}
     ),{sessions_ctes}
-    SELECT ip, jd[jid] AS ja4, * EXCEPT (ip, jid) FROM (
-    {page_select}
-    )
-    ORDER BY {order_by}"""
+    {page_select}"""
 
 
 def _fetch_rollup_ja4_literals(service: HighScaleService, start_dt: datetime, end_dt: datetime) -> list[str] | None:
@@ -1602,6 +1484,11 @@ def _keyed_sessions_page(
     ja4_literals: list[str] | None = None
     if use_rollup_ja4 and ja4_start_dt is not None and ja4_end_dt is not None:
         ja4_literals = _fetch_rollup_ja4_literals(service, ja4_start_dt, ja4_end_dt)
+    exec_settings = (
+        {"optimize_aggregation_in_order": "1"}
+        if sources.rollup_filter_sql is not None and "settings" in inspect.signature(service.client.execute).parameters
+        else None
+    )
     while ip_form != _IP_FORM_NONE:
         if ja4_literals is not None and len(ja4_literals) > _MAX_INLINE_JA4:
             return None
@@ -1619,7 +1506,12 @@ def _keyed_sessions_page(
         )
         if sql is None:
             return None
-        rows = service.client.execute(sql, {**params, **extra_params} if extra_params else params)
+        query_params = {**params, **extra_params} if extra_params else params
+        rows = (
+            service.client.execute(sql, query_params, settings=exec_settings)
+            if exec_settings is not None
+            else service.client.execute(sql, query_params)
+        )
         if not rows:
             return rows if not params["offset"] else None
         needs_fallback = int(rows[0].get("needs_fallback") or 0)

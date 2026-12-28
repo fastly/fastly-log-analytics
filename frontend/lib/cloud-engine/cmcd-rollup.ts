@@ -12,7 +12,7 @@ import { wholeFileIdentity } from "./dashboard/projected-read";
 import { mapLimit } from "./dashboard/sources";
 import { parseEpochMs, roundTo } from "./engine-utils";
 import { fetchLanes } from "./fetch-lanes";
-import { hasFilterValues, type CmcdAggregateSection } from "./rollup-sections";
+import { hasFilterValues, singleLowCardFilter, type CmcdAggregateSection } from "./rollup-sections";
 export { getCmcdResidualSections, isCmcdPartial, type CmcdAggregateSection } from "./rollup-sections";
 import { formatAsnDisplayLabel, loadAsnNames } from "./asn-names";
 
@@ -254,11 +254,42 @@ function round2(value: number | null): number | null {
   return value == null || !Number.isFinite(value) ? null : roundTo(value, 2);
 }
 
+const STATUS_CODE_RE = /^(?:0|[1-9]\d*)$/;
+
+const STATUS_PIVOT_KINDS = new Set([
+  "s_bucket", "s_session", "s_content", "s_country", "s_asn", "s_ot", "s_sf",
+]);
+
+function cmcdStatusFilter(params: CmcdQueryParams): string | null {
+  const single = singleLowCardFilter(params.filters, params.custom_filters);
+  if (!single || single.field !== "status" || !STATUS_CODE_RE.test(single.value)) {
+    return null;
+  }
+  return single.value;
+}
+
+function decodeStatusKey(raw: string): [string, string] | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === "string" &&
+      typeof parsed[1] === "string"
+    ) {
+      return [parsed[0], parsed[1]];
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /** Whether `cmcd_summary` may answer this /api/cmcd/aggregates read. */
 export function cmcdRollupEligible(params: CmcdQueryParams): boolean {
   if (
-    hasFilterValues(params.filters, params.custom_filters) ||
-    params.sections?.some((s) => s === "bitrate_ladder" || s === "stream_type_dist")
+    params.sections?.some((s) => s === "bitrate_ladder" || s === "stream_type_dist") ||
+    (hasFilterValues(params.filters, params.custom_filters) && cmcdStatusFilter(params) === null)
   ) {
     return false;
   }
@@ -419,6 +450,8 @@ async function cmcdFromFiles(
   source: CmcdRollupSource,
   signal?: AbortSignal,
 ) {
+  const statusFilter = cmcdStatusFilter(params);
+  const statusKeyPrefix = statusFilter !== null ? `["${statusFilter}",` : null;
   const asnNamesReady = loadAsnNames();
   const buckets = new Map<number, BucketAgg>();
   const sessions = new Map<string, { firstTs: number; lastTs: number; reqs: number }>();
@@ -429,10 +462,13 @@ async function cmcdFromFiles(
   const sfs = new Map<string, { reqs: number; sidHll: Hll }>();
   const truncated = new Set<string>();
   const fileDimTotals: Array<Map<string, number>> = [];
+  const fileStatusDimTotals: Array<{ sawStatusBucket: boolean; dims: Map<string, number> }> = [];
 
   await mapLimit(files, CMCD_FETCH_CONCURRENCY, async (file) => {
     const dims = new Map<string, number>();
     fileDimTotals.push(dims);
+    const statusDims = new Map<string, number>();
+    let sawStatusBucket = false;
     signal?.throwIfAborted();
     const cacheKey = cmcdFileCacheKey(source, file);
     let decoded = getCachedCmcdFile(cacheKey);
@@ -501,15 +537,36 @@ async function cmcdFromFiles(
     const lastTsCol = c.get("last_ts");
 
     for (let i = 0; i < rowCount; i++) {
-      const kind = str(kindCol, i);
-      const key = str(keyCol, i);
-      if (kind === "totals") {
-        if (key && truncCol?.[i] === true) truncated.add(key);
+      const rawKind = str(kindCol, i);
+      const rawKey = str(keyCol, i);
+      if (rawKind === "totals") {
+        if (rawKey && truncCol?.[i] === true) truncated.add(rawKey);
         continue;
       }
-      if (kind === "dim_totals") {
-        if (key) dims.set(key, (dims.get(key) ?? 0) + num(reqsCol, i));
+      if (rawKind === "dim_totals") {
+        if (rawKey) dims.set(rawKey, (dims.get(rawKey) ?? 0) + num(reqsCol, i));
         continue;
+      }
+      let kind = rawKind;
+      let key = rawKey;
+      if (statusFilter !== null) {
+        if (rawKind === "s_dim_totals") {
+          if (rawKey && rawKey.startsWith(statusKeyPrefix!)) {
+            const pair = decodeStatusKey(rawKey);
+            if (pair && pair[0] === statusFilter) {
+              statusDims.set(pair[1], (statusDims.get(pair[1]) ?? 0) + num(reqsCol, i));
+            }
+          }
+          continue;
+        }
+        if (!rawKind || !STATUS_PIVOT_KINDS.has(rawKind) || !rawKey || !rawKey.startsWith(statusKeyPrefix!)) {
+          continue;
+        }
+        const pair = decodeStatusKey(rawKey);
+        if (!pair || pair[0] !== statusFilter) continue;
+        kind = rawKind.slice(2);
+        key = pair[1];
+        if (kind === "bucket") sawStatusBucket = true;
       }
       if (kind === "bucket") {
         const bucketMs = num(bucketCol, i);
@@ -651,7 +708,26 @@ async function cmcdFromFiles(
         mergeHll(agg.sidHll, sidHllCol?.[i]);
       }
     }
+    if (statusFilter !== null) {
+      fileStatusDimTotals.push({ sawStatusBucket, dims: statusDims });
+    }
   });
+
+  const allFilesHaveDim = (name: string): { present: boolean; reqs: number } => {
+    if (fileDimTotals.length === 0) return { present: false, reqs: 0 };
+    let total = 0;
+    for (const dims of fileDimTotals) {
+      const v = dims.get(name);
+      if (v === undefined) return { present: false, reqs: 0 };
+      total += v;
+    }
+    return { present: true, reqs: total };
+  };
+  if (statusFilter !== null) {
+    if (!allFilesHaveDim("status_pivot").present || truncated.has("status_pivot")) {
+      return null;
+    }
+  }
 
   const overall = newBucketAgg();
   for (const agg of buckets.values()) {
@@ -701,16 +777,6 @@ async function cmcdFromFiles(
 
   const activeSessions = Math.round(overall.sidHll.count());
   const rebufferSessions = Math.round(overall.rebufferSidHll.count());
-  const allFilesHaveDim = (name: string): { present: boolean; reqs: number } => {
-    if (fileDimTotals.length === 0) return { present: false, reqs: 0 };
-    let total = 0;
-    for (const dims of fileDimTotals) {
-      const v = dims.get(name);
-      if (v === undefined) return { present: false, reqs: 0 };
-      total += v;
-    }
-    return { present: true, reqs: total };
-  };
   const sessionsKnown = allFilesHaveDim("cmcd_sid").present;
   const hasOt = overall.hasOt > 0;
   const has = (key: keyof Pick<BucketAgg, "hasBs" | "hasSu" | "hasBl" | "hasBr" | "hasMtp" | "hasCid">) =>
@@ -966,8 +1032,27 @@ async function cmcdFromFiles(
     }))
     .sort((a, b) => (b.session_count ?? b.requests) - (a.session_count ?? a.requests) || a.format.localeCompare(b.format));
 
-  const ladderMarker = allFilesHaveDim("bitrate_ladder");
-  const streamTypeMarker = allFilesHaveDim("stream_type_dist");
+  const statusDimMarker = (name: string): { present: boolean; reqs: number } => {
+    if (fileStatusDimTotals.length === 0) return { present: false, reqs: 0 };
+    let total = 0;
+    for (const entry of fileStatusDimTotals) {
+      const v = entry.dims.get(name);
+      if (v !== undefined) {
+        total += v;
+      } else if (entry.sawStatusBucket) {
+        return { present: false, reqs: 0 };
+      }
+    }
+    return { present: true, reqs: total };
+  };
+  const ladderMarker =
+    statusFilter !== null
+      ? statusDimMarker("bitrate_ladder")
+      : allFilesHaveDim("bitrate_ladder");
+  const streamTypeMarker =
+    statusFilter !== null
+      ? statusDimMarker("stream_type_dist")
+      : allFilesHaveDim("stream_type_dist");
   const needLadder = ladderMarker.present ? ladderMarker.reqs > 0 : overall.hasBr > 0;
   const needStreamType = streamTypeMarker.present ? streamTypeMarker.reqs > 0 : sfs.size > 0;
   const partialSections: CmcdAggregateSection[] = [];

@@ -443,6 +443,35 @@ pub fn filtered_perf_series_cap(field: &str) -> usize {
     }
 }
 
+/// Top header-size IPs kept per status in `filtered_sec/status:header_ip` so each kept status's
+/// top 10 stay exact across max-merges.
+pub const FILTERED_SEC_HEADER_IP_PER_STATUS: usize = 20;
+
+/// All `filtered_sec` field names in deterministic write order.
+pub const FILTERED_SEC_FIELDS: [&str; 8] = [
+    "status:overview_bw",
+    "status:req_header_size",
+    "status:conn_reuse",
+    "status:header_ip",
+    "status:bot_ua",
+    "status:tls_ciphers_sha_ip",
+    "status:tls_cipher_ip",
+    "status:ref_stem_ip",
+];
+
+/// Max `(status, ...)` keys kept per `filtered_sec` field per window or bundle.
+pub fn filtered_sec_cap(field: &str) -> usize {
+    match field {
+        "status:overview_bw" => FILTERED_NET_STATUS_K,
+        "status:req_header_size" => FILTERED_NET_STATUS_K * 6,
+        "status:conn_reuse" => FILTERED_NET_STATUS_K * 5,
+        "status:header_ip" => FILTERED_NET_STATUS_K * FILTERED_SEC_HEADER_IP_PER_STATUS,
+        "status:bot_ua" => DIM_K,
+        "status:tls_ciphers_sha_ip" | "status:tls_cipher_ip" | "status:ref_stem_ip" => IP_TOP_K,
+        _ => 16,
+    }
+}
+
 /// `{scope}processed/summary/{table}/`: a tree apart from the window files, so their readers'
 /// LIST caps and `window=` parsing never see summaries.
 pub fn summary_prefix(scope: &str, table: &str) -> String {

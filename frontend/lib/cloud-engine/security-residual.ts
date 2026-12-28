@@ -18,12 +18,23 @@ import {
   SECURITY_REQ_HEADER_BUCKETS,
   SECURITY_REQ_HEADER_LAST,
 } from "./security";
-import type { SecuritySummary } from "./security-rollup";
+import type { SecurityFilteredSec, SecuritySummary } from "./security-rollup";
 
 const HOUR_MS = 3_600_000;
 const FIVE_MINUTES_MS = 300_000;
 const MINUTE_MS = 60_000;
 const PROXY_ROW_LIMIT = 5000;
+const FILTERED_SEC_STATUS_K = 16;
+const FILTERED_SEC_GROUP_KEYS = [
+  "filtered_sec/status:overview_bw",
+  "filtered_sec/status:req_header_size",
+  "filtered_sec/status:conn_reuse",
+  "filtered_sec/status:header_ip",
+  "filtered_sec/status:bot_ua",
+  "filtered_sec/status:tls_ciphers_sha_ip",
+  "filtered_sec/status:tls_cipher_ip",
+  "filtered_sec/status:ref_stem_ip",
+] as const;
 const RESIDUAL_READ_CONCURRENCY = 4;
 
 async function fetchResidualFile(
@@ -209,7 +220,59 @@ export function securityResidualColumns(spec?: SummarySpec | null): string[] {
       cols.add(c);
     }
   }
+  if (has("filtered_sec")) {
+    for (const c of [
+      "status",
+      "resp_bytes",
+      "req_header_bytes",
+      "conn_requests",
+      "ip",
+      "ua",
+      "referer",
+      "tls_ciphers_sha",
+      "tls_cipher",
+    ]) {
+      cols.add(c);
+    }
+  }
   return [...cols];
+}
+
+function emptyFilteredSec(): SecurityFilteredSec {
+  return {
+    overview: new Map(),
+    reqHeaderBins: new Map(),
+    connReuseBins: new Map(),
+    headerIp: new Map(),
+    botUa: new Map(),
+    ipSketches: new Map(),
+  };
+}
+
+function getOrCreate<K, V>(map: Map<K, V>, key: K, create: () => V): V {
+  let entry = map.get(key);
+  if (!entry) {
+    entry = create();
+    map.set(key, entry);
+  }
+  return entry;
+}
+
+function addFilteredSecIpSketch(
+  fs: SecurityFilteredSec,
+  field: string,
+  status: string,
+  key: string,
+  ip: string,
+): void {
+  const byStatus = getOrCreate(fs.ipSketches, field, () => new Map<string, Map<string, Hll>>());
+  const byKey = getOrCreate(byStatus, status, () => new Map<string, Hll>());
+  let hll = byKey.get(key);
+  if (!hll) {
+    hll = new Hll();
+    byKey.set(key, hll);
+  }
+  hll.add(ip);
 }
 
 type HourAcc = {
@@ -218,7 +281,11 @@ type HourAcc = {
   proxyTotal: number;
 };
 
-function createHourAcc(): HourAcc {
+function createHourAcc(trackFilteredSec: boolean): HourAcc {
+  const groups = new Set(["bins/conn_reuse", "header_ip/ip", "bot_ua/ua", "proxy/sample", "tls_fp/fp", "tls_fp/fp_country"]);
+  if (trackFilteredSec) {
+    for (const key of FILTERED_SEC_GROUP_KEYS) groups.add(key);
+  }
   return {
     summary: {
       requests: 0,
@@ -227,11 +294,12 @@ function createHourAcc(): HourAcc {
       binsCut: new Set(),
       fields: new Map(),
       totals: new Map([["_ref_stem", { count: 0, truncated: false }]]),
+      ...(trackFilteredSec ? { filteredSec: emptyFilteredSec() } : {}),
       ipSketches: new Map(),
       hasFieldIpTotals: true,
       ipTotals: new Map(),
       ipCoverage: new Map(),
-      groups: new Set(["bins/conn_reuse", "header_ip/ip", "bot_ua/ua", "proxy/sample", "tls_fp/fp", "tls_fp/fp_country"]),
+      groups,
       groupsCut: new Set(),
       bandwidth: 0,
       headerIp: new Map(),
@@ -462,11 +530,12 @@ async function executeReadSecurityResidual(
   const wholeProject = !residualWindows && source.fetchRange
     ? projectedReader(source, wanted, signal, { fromMs, toMs })
     : null;
+  const trackFilteredSec = wanted.includes("status");
   const byHour = new Map<number, HourAcc>();
   const getHour = (hourMs: number) => {
     let acc = byHour.get(hourMs);
     if (!acc) {
-      acc = createHourAcc();
+      acc = createHourAcc(trackFilteredSec);
       byHour.set(hourMs, acc);
     }
     return acc;
@@ -483,8 +552,11 @@ async function executeReadSecurityResidual(
     const { rows, columns } = await readColumns(bytes, colsToRead);
     const tsCol = columns.get("timestamp");
     const tsMsCol = columns.get("ts_ms");
+    const statusCol = columns.get("status");
     const ipCol = columns.get("ip");
     const breakdownCols = BREAKDOWN_SPECS.map((s) => ({ spec: s, col: columns.get(s.field) }));
+    const tlsShaCol = columns.get("tls_ciphers_sha");
+    const tlsCipherCol = columns.get("tls_cipher");
     const connCol = columns.get("conn_requests");
     const pTypeCol = columns.get("p_type");
     const ipv6Col = columns.get("is_ipv6");
@@ -609,6 +681,57 @@ async function executeReadSecurityResidual(
           s.groupsCut.add("proxy/sample");
         }
       }
+
+      if (s.filteredSec) {
+        const rawStatus = statusCol?.[i];
+        const statusStr = rawStatus == null ? null : String(rawStatus);
+        if (statusStr !== null && statusStr !== "") {
+          const fs = s.filteredSec;
+          const ov = fs.overview.get(statusStr) ?? { requests: 0, bandwidth: 0 };
+          ov.requests += 1;
+          ov.bandwidth += respBytes;
+          fs.overview.set(statusStr, ov);
+          if (reqHdr !== null) {
+            const label = bucketOf(reqHdr, SECURITY_REQ_HEADER_BUCKETS, SECURITY_REQ_HEADER_LAST);
+            const bins = getOrCreate(fs.reqHeaderBins, statusStr, () => new Map<string, number>());
+            bins.set(label, (bins.get(label) ?? 0) + 1);
+            if (ip !== "") {
+              const ips = getOrCreate(fs.headerIp, statusStr, () => new Map<string, number>());
+              ips.set(ip, Math.max(ips.get(ip) ?? -Infinity, reqHdr));
+            }
+          }
+          if (conn !== null && conn > 0) {
+            const label = bucketOf(conn, SECURITY_CONN_REUSE_BUCKETS, SECURITY_CONN_REUSE_LAST);
+            const bins = getOrCreate(fs.connReuseBins, statusStr, () => new Map<string, number>());
+            bins.set(label, (bins.get(label) ?? 0) + 1);
+          }
+          if (ua !== null && ua !== "") {
+            const uas = getOrCreate(
+              fs.botUa,
+              statusStr,
+              () => new Map<string, { bytes: number; requests: number; withIp: number }>(),
+            );
+            const entry = uas.get(ua) ?? { bytes: 0, requests: 0, withIp: 0 };
+            entry.bytes += respBytes;
+            entry.requests += 1;
+            if (ip !== "") entry.withIp += 1;
+            uas.set(ua, entry);
+          }
+          if (ip !== "") {
+            const sha = toStr(tlsShaCol?.[i]);
+            if (sha !== null && sha !== "") {
+              addFilteredSecIpSketch(fs, "tls_ciphers_sha", statusStr, sha, ip);
+            }
+            const cipher = toStr(tlsCipherCol?.[i]);
+            if (cipher !== null && cipher !== "") {
+              addFilteredSecIpSketch(fs, "tls_cipher", statusStr, cipher, ip);
+            }
+            if (stem !== null) {
+              addFilteredSecIpSketch(fs, "_ref_stem", statusStr, stem, ip);
+            }
+          }
+        }
+      }
     }
 
     // Record custom fallback columns present in the raw schema so callers fall back to DuckDB.
@@ -670,6 +793,9 @@ async function executeReadSecurityResidual(
     .sort(([a], [b]) => a - b)
     .map(([hourMs, acc]) => {
       acc.summary.minutes = [...acc.minuteSet].sort((a, b) => a - b);
+      if (acc.summary.filteredSec && acc.summary.filteredSec.overview.size > FILTERED_SEC_STATUS_K) {
+        for (const key of FILTERED_SEC_GROUP_KEYS) acc.summary.groupsCut.add(key);
+      }
       return { key: `residual:${hourMs}`, summary: acc.summary };
     });
 }

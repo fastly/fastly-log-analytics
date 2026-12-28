@@ -3171,6 +3171,362 @@ mod accessor_tests {
     }
 
     #[test]
+    fn filtered_sec_roundtrips_all_fields_keys_and_column_semantics() {
+        use super::super::schema::{
+            filtered_sec_cap, DIM_K, FILTERED_NET_STATUS_K, FILTERED_SEC_FIELDS,
+            FILTERED_SEC_HEADER_IP_PER_STATUS, IP_TOP_K,
+        };
+        use crate::ingest::summary::Hll;
+        use arrow_schema::{Field, Schema};
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        assert_eq!(
+            filtered_sec_cap("status:overview_bw"),
+            FILTERED_NET_STATUS_K
+        );
+        assert_eq!(
+            filtered_sec_cap("status:req_header_size"),
+            FILTERED_NET_STATUS_K * 6
+        );
+        assert_eq!(
+            filtered_sec_cap("status:conn_reuse"),
+            FILTERED_NET_STATUS_K * 5
+        );
+        assert_eq!(
+            filtered_sec_cap("status:header_ip"),
+            FILTERED_NET_STATUS_K * FILTERED_SEC_HEADER_IP_PER_STATUS
+        );
+        assert_eq!(filtered_sec_cap("status:bot_ua"), DIM_K);
+        assert_eq!(filtered_sec_cap("status:tls_ciphers_sha_ip"), IP_TOP_K);
+        assert_eq!(filtered_sec_cap("status:tls_cipher_ip"), IP_TOP_K);
+        assert_eq!(filtered_sec_cap("status:ref_stem_ip"), IP_TOP_K);
+
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![
+                        t0 + 1_000,
+                        t0 + 2_000,
+                        t0 + 3_000,
+                        t0 + 4_000,
+                    ])
+                    .with_timezone("UTC"),
+                ),
+            ),
+            (
+                "status",
+                Arc::new(Int64Array::from(vec![200, 200, 200, 404])),
+            ),
+            (
+                "ip",
+                Arc::new(StringArray::from(vec![
+                    Some("10.0.0.1"),
+                    Some("10.0.0.2"),
+                    None,
+                    Some("10.0.0.3"),
+                ])),
+            ),
+            (
+                "resp_bytes",
+                Arc::new(Int64Array::from(vec![
+                    Some(100),
+                    Some(250),
+                    Some(50),
+                    Some(999),
+                ])),
+            ),
+            (
+                "req_header_bytes",
+                Arc::new(Int64Array::from(vec![
+                    Some(200),
+                    Some(1500),
+                    Some(5000),
+                    Some(9000),
+                ])),
+            ),
+            (
+                "conn_requests",
+                Arc::new(Int64Array::from(vec![Some(1), Some(4), Some(0), Some(120)])),
+            ),
+            (
+                "ua",
+                Arc::new(StringArray::from(vec![
+                    Some("Mozilla/5.0"),
+                    Some("Googlebot/2.1"),
+                    Some("Googlebot/2.1"),
+                    Some("curl/8.0"),
+                ])),
+            ),
+            (
+                "referer",
+                Arc::new(StringArray::from(vec![
+                    Some("https://www.google.com/search?q=a"),
+                    Some("https://www.google.com/search?q=b"),
+                    Some("https://example.com/"),
+                    Some("https://news.ycombinator.com/"),
+                ])),
+            ),
+            (
+                "tls_ciphers_sha",
+                Arc::new(StringArray::from(vec![
+                    Some("sha-a"),
+                    Some("sha-a"),
+                    Some("sha-a"),
+                    Some("sha-b"),
+                ])),
+            ),
+            (
+                "tls_cipher",
+                Arc::new(StringArray::from(vec![
+                    Some("TLS_AES_128_GCM_SHA256"),
+                    Some("TLS_AES_128_GCM_SHA256"),
+                    Some(""),
+                    Some("TLS_CHACHA20_POLY1305_SHA256"),
+                ])),
+            ),
+        ];
+        let schema = Arc::new(Schema::new(
+            columns
+                .iter()
+                .map(|(n, a)| Field::new(*n, a.data_type().clone(), true))
+                .collect::<Vec<_>>(),
+        ));
+        let batch =
+            RecordBatch::try_new(schema, columns.into_iter().map(|(_, a)| a).collect()).unwrap();
+        let bytes = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        let mut totals: BTreeMap<String, (i64, bool)> = BTreeMap::new();
+        let mut rows: BTreeMap<(String, String), (i64, i64, i64, i64, i64, Option<Vec<u8>>)> =
+            BTreeMap::new();
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let cnt = col::<Int64Array>(&b, "count").unwrap();
+            let rbytes = col::<Int64Array>(&b, "resp_bytes_sum").unwrap();
+            let tbw = col::<Int64Array>(&b, "total_bandwidth_bytes").unwrap();
+            let vmax = col::<Int64Array>(&b, "value_max").unwrap();
+            let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
+            let sk = col::<arrow_array::BinaryArray>(&b, "ip_sketch").unwrap();
+            for r in 0..b.num_rows() {
+                match bundle.value(r) {
+                    "dim_totals" if value.value(r) == "filtered_sec" => {
+                        totals.insert(
+                            field.value(r).to_owned(),
+                            (reqs.value(r), trunc.is_valid(r) && trunc.value(r)),
+                        );
+                    }
+                    "filtered_sec" => {
+                        rows.insert(
+                            (field.value(r).to_owned(), value.value(r).to_owned()),
+                            (
+                                if reqs.is_valid(r) { reqs.value(r) } else { 0 },
+                                if cnt.is_valid(r) { cnt.value(r) } else { 0 },
+                                if rbytes.is_valid(r) {
+                                    rbytes.value(r)
+                                } else {
+                                    0
+                                },
+                                if tbw.is_valid(r) { tbw.value(r) } else { 0 },
+                                if vmax.is_valid(r) { vmax.value(r) } else { 0 },
+                                sk.is_valid(r).then(|| sk.value(r).to_vec()),
+                            ),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(totals.len(), FILTERED_SEC_FIELDS.len());
+        for f in FILTERED_SEC_FIELDS {
+            assert_eq!(totals.get(f).map(|v| v.1), Some(false), "field {f}");
+        }
+        assert_eq!(
+            rows.get(&("status:overview_bw".into(), r#"["200",""]"#.into()))
+                .map(|v| (v.0, v.3)),
+            Some((3, 400))
+        );
+        assert_eq!(
+            rows.get(&("status:overview_bw".into(), r#"["404",""]"#.into()))
+                .map(|v| (v.0, v.3)),
+            Some((1, 999))
+        );
+        assert_eq!(
+            rows.get(&(
+                "status:req_header_size".into(),
+                r#"["200","0-256B"]"#.into()
+            ))
+            .map(|v| v.0),
+            Some(1)
+        );
+        assert_eq!(
+            rows.get(&(
+                "status:req_header_size".into(),
+                r#"["200","4KB-8KB"]"#.into()
+            ))
+            .map(|v| v.0),
+            Some(1)
+        );
+        assert_eq!(
+            rows.get(&("status:conn_reuse".into(), r#"["200","1 (New)"]"#.into()))
+                .map(|v| v.0),
+            Some(1)
+        );
+        assert_eq!(
+            rows.get(&("status:conn_reuse".into(), r#"["200","2-5"]"#.into()))
+                .map(|v| v.0),
+            Some(1)
+        );
+        assert_eq!(
+            rows.get(&("status:conn_reuse".into(), r#"["404",">100"]"#.into()))
+                .map(|v| v.0),
+            Some(1)
+        );
+        assert_eq!(
+            rows.get(&("status:header_ip".into(), r#"["200","10.0.0.2"]"#.into()))
+                .map(|v| v.4),
+            Some(1500)
+        );
+        assert_eq!(
+            rows.get(&("status:bot_ua".into(), r#"["200","Googlebot/2.1"]"#.into()))
+                .map(|v| (v.0, v.1, v.2)),
+            Some((2, 1, 300))
+        );
+        let sha_row = rows
+            .get(&(
+                "status:tls_ciphers_sha_ip".into(),
+                r#"["200","sha-a"]"#.into(),
+            ))
+            .expect("sha-a row");
+        assert_eq!((sha_row.0, sha_row.1), (2, 2));
+        assert_eq!(
+            Hll::from_bytes(sha_row.5.as_deref().unwrap())
+                .unwrap()
+                .count(),
+            2
+        );
+        let cipher_row = rows
+            .get(&(
+                "status:tls_cipher_ip".into(),
+                r#"["200","TLS_AES_128_GCM_SHA256"]"#.into(),
+            ))
+            .expect("cipher row");
+        assert_eq!((cipher_row.0, cipher_row.1), (2, 2));
+        assert_eq!(
+            Hll::from_bytes(cipher_row.5.as_deref().unwrap())
+                .unwrap()
+                .count(),
+            2
+        );
+        // Googlebot/2.1 is filtered out by NOT_HUMAN, so only Mozilla/5.0 (10.0.0.1) remains for google.
+        let ref_row = rows
+            .get(&("status:ref_stem_ip".into(), r#"["200","google"]"#.into()))
+            .expect("google ref row");
+        assert_eq!((ref_row.0, ref_row.1), (1, 1));
+        assert_eq!(
+            Hll::from_bytes(ref_row.5.as_deref().unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn filtered_sec_caps_statuses_at_k_and_marks_truncated() {
+        use super::super::schema::{FILTERED_NET_STATUS_K, FILTERED_SEC_FIELDS};
+        use arrow_schema::{DataType, Field, Schema, TimeUnit};
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let mut statuses = Vec::new();
+        for code in 0..(FILTERED_NET_STATUS_K as i64 + 3) {
+            let reps = if code < FILTERED_NET_STATUS_K as i64 {
+                2
+            } else {
+                1
+            };
+            for _ in 0..reps {
+                statuses.push(200 + code);
+            }
+        }
+        let n = statuses.len();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "timestamp",
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("status", DataType::Int64, true),
+            Field::new("ip", DataType::Utf8, true),
+            Field::new("resp_bytes", DataType::Int64, true),
+            Field::new("req_header_bytes", DataType::Int64, true),
+            Field::new("conn_requests", DataType::Int64, true),
+            Field::new("ua", DataType::Utf8, true),
+            Field::new("referer", DataType::Utf8, true),
+            Field::new("tls_ciphers_sha", DataType::Utf8, true),
+            Field::new("tls_cipher", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(
+                    TimestampMillisecondArray::from(
+                        (0..n).map(|i| t0 + i as i64 * 1000).collect::<Vec<_>>(),
+                    )
+                    .with_timezone("UTC"),
+                ),
+                Arc::new(Int64Array::from(statuses)),
+                Arc::new(StringArray::from(vec!["10.0.0.1"; n])),
+                Arc::new(Int64Array::from(vec![100i64; n])),
+                Arc::new(Int64Array::from(vec![500i64; n])),
+                Arc::new(Int64Array::from(vec![2i64; n])),
+                Arc::new(StringArray::from(vec!["Mozilla/5.0"; n])),
+                Arc::new(StringArray::from(vec!["https://google.com/"; n])),
+                Arc::new(StringArray::from(vec!["sha-1"; n])),
+                Arc::new(StringArray::from(vec!["TLS_AES_128_GCM_SHA256"; n])),
+            ],
+        )
+        .unwrap();
+        let bytes = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut totals: BTreeMap<String, bool> = BTreeMap::new();
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
+            for r in 0..b.num_rows() {
+                if bundle.value(r) == "dim_totals" && value.value(r) == "filtered_sec" {
+                    totals.insert(
+                        field.value(r).to_owned(),
+                        trunc.is_valid(r) && trunc.value(r),
+                    );
+                }
+            }
+        }
+        assert_eq!(totals.len(), FILTERED_SEC_FIELDS.len());
+        for f in FILTERED_SEC_FIELDS {
+            assert_eq!(totals.get(f), Some(&true), "expected overflow on {f}");
+        }
+    }
+
+    #[test]
     fn row_weight_handles_absent_null_invalid_and_fractional_probs() {
         use super::super::accumulators::{IpTable, Rows};
         let start = 1_800_000_000i64;

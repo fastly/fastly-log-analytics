@@ -14,16 +14,18 @@ use super::accumulators::{
 use super::schema::{
     fields, filtered_net_cap, filtered_net_series_cap, filtered_origin_cap,
     filtered_origin_series_cap, filtered_perf_cap, filtered_perf_series_cap, filtered_rollup_cap,
-    filtered_value_cap, ip_sketch_fields, opt_s, push_hist_bufs, push_hist_slices, schema,
-    value_keep, Out, OutSink, RowBuf, ASSET_RULE_VERSION, ASSET_STATUS_K, ASSET_URL_K, C,
-    CONTENT_TYPE_ROLLUP_IDX, DAY_MS, DIMS, DIM_HISTS, DIM_K, FILTERED_NET_GROUP_FIELDS,
-    FILTERED_NET_SERIES_FIELDS, FILTERED_NET_STATUS_K, FILTERED_ORIGIN_FIELDS,
-    FILTERED_ORIGIN_SERIES_FIELDS, FILTERED_PERF_FIELDS, FILTERED_PERF_SERIES_FIELDS,
-    FILTERED_ROLLUP_FIELDS, FILTERED_VALUE_FIELDS, FILTERED_VALUE_METRICS, HEADER_IP_K, HIST_COLS,
-    INS_ASN_K, INS_IP_K, INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, METRO_CITY, MINUTE_MS, PIVOT_FIELDS,
-    REF_STEM, SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS, SESSION_K, SHIELD_JOIN,
-    SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K, SLOW_URL_RESERVE, SOURCE_CAPTURE_PROOF,
-    SUMMARY_VERSION, TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS, WINDOW_SUMMARY_RG_ROWS,
+    filtered_sec_cap, filtered_value_cap, ip_sketch_fields, opt_s, push_hist_bufs,
+    push_hist_slices, schema, value_keep, Out, OutSink, RowBuf, ASSET_RULE_VERSION, ASSET_STATUS_K,
+    ASSET_URL_K, C, CONTENT_TYPE_ROLLUP_IDX, DAY_MS, DIMS, DIM_HISTS, DIM_K,
+    FILTERED_NET_GROUP_FIELDS, FILTERED_NET_SERIES_FIELDS, FILTERED_NET_STATUS_K,
+    FILTERED_ORIGIN_FIELDS, FILTERED_ORIGIN_SERIES_FIELDS, FILTERED_PERF_FIELDS,
+    FILTERED_PERF_SERIES_FIELDS, FILTERED_ROLLUP_FIELDS, FILTERED_SEC_FIELDS,
+    FILTERED_SEC_HEADER_IP_PER_STATUS, FILTERED_VALUE_FIELDS, FILTERED_VALUE_METRICS, HEADER_IP_K,
+    HIST_COLS, INS_ASN_K, INS_IP_K, INS_URL_K, IP_SAMPLE_CAP, IP_TOP_K, METRO_CITY, MINUTE_MS,
+    PIVOT_FIELDS, REF_STEM, SAMPLE_K, SERIES_ASN_K, SERIES_CITY_K, SERIES_STEP_MS, SESSION_K,
+    SHIELD_JOIN, SHIELD_JOIN_LIMIT, SHIELD_LEG_BYTES, SHIELD_ROUTE_K, SLOW_URL_RESERVE,
+    SOURCE_CAPTURE_PROOF, SUMMARY_VERSION, TLS_FP_K, TOP_K, URL_K, V, VALUE_FIELDS,
+    WINDOW_SUMMARY_RG_ROWS,
 };
 use crate::ingest::arrow::{cell, col};
 use crate::ingest::cache_state::{self, CacheState, Outcome};
@@ -4874,6 +4876,482 @@ fn write_filtered_perf(perf_maps: FilteredPerfMaps<'_>, bucket: i64, out: &mut O
     }
 }
 
+#[derive(Default)]
+struct SecIpAgg {
+    ip_rows: i64,
+    ips: Vec<u32>,
+}
+
+impl SecIpAgg {
+    #[inline]
+    fn record(&mut self, ip_id: u32) {
+        self.ip_rows += 1;
+        if ip_id != NO_IP && self.ips.last() != Some(&ip_id) {
+            self.ips.push(ip_id);
+        }
+    }
+}
+
+struct SecIpCtx<'a> {
+    out: &'a mut Out,
+    bucket: i64,
+    ip_entries: &'a [u32],
+    key_arena: &'a mut String,
+    hll_buf: &'a mut Vec<u8>,
+}
+
+fn emit_filtered_sec_ip<K>(
+    ctx: &mut SecIpCtx<'_>,
+    field: &str,
+    map: FastMap<K, SecIpAgg>,
+    overflow: (bool, i64),
+    format_key: impl FnMut(&K, &mut String),
+) {
+    let (mut rows, kept, total, truncated) = top_rendered_items_into(
+        map,
+        |agg| agg.ip_rows,
+        filtered_sec_cap(field),
+        ctx.key_arena,
+        format_key,
+    );
+    push_total(
+        ctx.out,
+        ctx.bucket,
+        "filtered_sec",
+        field,
+        total + overflow.1,
+        truncated || overflow.0,
+    );
+    for (row_idx, start, end) in kept {
+        let agg = &mut rows[row_idx].1;
+        let (hll, _) = sketch_ids(&mut agg.ips, ctx.ip_entries);
+        ctx.hll_buf.clear();
+        hll.encode_into(ctx.hll_buf);
+        ctx.out.push(&[
+            (C::Bundle, V::S("filtered_sec")),
+            (C::Bucket, V::I(ctx.bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(&ctx.key_arena[start..end])),
+            (C::Requests, V::I(agg.ip_rows)),
+            (C::Count, V::I(agg.ip_rows)),
+            (C::IpSketch, V::Bin(ctx.hll_buf.as_slice())),
+        ]);
+    }
+}
+
+fn write_filtered_sec<'a>(
+    rows: &[Rows<'a>],
+    ip_entries: &[u32],
+    filter_cols: &[[Option<FieldCol<'a>>; FILTERED_ROLLUP_FIELDS.len()]],
+    status_pivot: Option<&Pivot<'a>>,
+    bucket: i64,
+    out: &mut Out,
+) {
+    let Some(pivot) = status_pivot else {
+        for field in FILTERED_SEC_FIELDS {
+            push_total(out, bucket, "filtered_sec", field, 0, false);
+        }
+        return;
+    };
+    let mut statuses: Vec<String> = Vec::with_capacity(FILTERED_NET_STATUS_K);
+    let mut pivot_to_sec: Vec<Option<u8>> = Vec::with_capacity(pivot.values.len());
+    for value in &pivot.values {
+        if !value.is_empty() && statuses.len() < FILTERED_NET_STATUS_K {
+            pivot_to_sec.push(Some(statuses.len() as u8));
+            statuses.push(value.as_ref().to_owned());
+        } else {
+            pivot_to_sec.push(None);
+        }
+    }
+    if statuses.is_empty() && !pivot.truncated {
+        for field in FILTERED_SEC_FIELDS {
+            push_total(out, bucket, "filtered_sec", field, 0, false);
+        }
+        return;
+    }
+
+    let mut overview = [(0i64, 0i64); FILTERED_NET_STATUS_K];
+    let mut header_bins = [[0i64; HEADER_BINS.len()]; FILTERED_NET_STATUS_K];
+    let mut conn_reuse_bins = [[0i64; CONN_REUSE_BINS.len()]; FILTERED_NET_STATUS_K];
+    let mut header_ips: FastMap<(u8, Cow<'a, str>), i64> = FastMap::default();
+    let mut header_rows = 0i64;
+    let mut uas: FastMap<(u8, Cow<'a, str>), Tally> = FastMap::default();
+    let mut tls_sha_ips: FastMap<(u8, Cow<'a, str>), SecIpAgg> = FastMap::default();
+    let mut tls_cipher_ips: FastMap<(u8, Cow<'a, str>), SecIpAgg> = FastMap::default();
+    let mut ref_stem_ips: FastMap<(u8, String), SecIpAgg> = FastMap::default();
+    let mut overflow = [false; FILTERED_SEC_FIELDS.len()];
+    let mut overflow_reqs = [0i64; FILTERED_SEC_FIELDS.len()];
+    let mut mark_overflow = |idx: usize| {
+        overflow[idx] = true;
+        overflow_reqs[idx] += 1;
+    };
+    let mut ua_scratch = String::new();
+    let mut ref_scratch = String::new();
+
+    for (at, r) in rows.iter().enumerate() {
+        let c = &r.net;
+        let status_col = filter_cols[at][0];
+        let status_filter_is_rstatus = matches!(
+            status_col,
+            Some(FieldCol::I(a)) if r.status.is_some_and(|s| std::ptr::eq(a, s))
+        );
+        let tls_sha_col = FieldCol::resolve(r.batch, "tls_ciphers_sha");
+        let tls_cipher_col = FieldCol::resolve(r.batch, "tls_cipher");
+        let classify = |i: usize| -> (Option<u8>, bool) {
+            if status_col.is_none() {
+                return (None, false);
+            }
+            let slot = pivot.slot[at][i];
+            if slot != NO_SLICE {
+                let idx = usize::from(slot);
+                if let Some(sid) = pivot_to_sec[idx] {
+                    (Some(sid), false)
+                } else if pivot.values[idx].is_empty() {
+                    (None, false)
+                } else {
+                    (None, true)
+                }
+            } else if pivot.truncated {
+                let has_non_empty = if status_filter_is_rstatus {
+                    cell(r.status, i).is_some()
+                } else {
+                    let mut found = false;
+                    if let Some(col) = status_col {
+                        col.for_each_key(i, true, |_| found = true);
+                    }
+                    found
+                };
+                (None, has_non_empty)
+            } else {
+                (None, false)
+            }
+        };
+
+        for i in r.live() {
+            let (sec_status, sec_overflow) = classify(i);
+            let ip = cell(r.ip, i).filter(|s| !s.is_empty());
+            if let Some(sid) = sec_status {
+                let sid_idx = usize::from(sid);
+                let resp_bytes = cell(r.resp_bytes, i).unwrap_or(0);
+                overview[sid_idx].0 += 1;
+                overview[sid_idx].1 += resp_bytes;
+                if let Some(h) = c.header.get(i) {
+                    header_bins[sid_idx][header_bin_idx(h)] += 1;
+                    if let Some(ip) = ip {
+                        header_rows += 1;
+                        let h = h as i64;
+                        header_ips
+                            .entry((sid, Cow::Borrowed(ip)))
+                            .and_modify(|m| *m = (*m).max(h))
+                            .or_insert(h);
+                    }
+                }
+                if let Some(cr) = c.conn_requests.get(i).filter(|&v| v.is_finite() && v > 0.0) {
+                    conn_reuse_bins[sid_idx][conn_reuse_bin_idx(cr)] += 1;
+                }
+                if let Some(ua) = cell(r.ua, i).filter(|s| !s.is_empty()) {
+                    let t = uas.entry((sid, Cow::Borrowed(ua))).or_default();
+                    t.requests += 1;
+                    t.bytes += resp_bytes;
+                    t.count += i64::from(ip.is_some());
+                }
+                if ip.is_some() {
+                    let ip_id = r.ip_id[i];
+                    for (col, map) in [
+                        (tls_sha_col, &mut tls_sha_ips),
+                        (tls_cipher_col, &mut tls_cipher_ips),
+                    ] {
+                        if let Some(col) = col {
+                            col.for_each_key(i, true, |key| {
+                                let rendered = key.render();
+                                if !rendered.is_empty() {
+                                    map.entry((sid, rendered)).or_default().record(ip_id);
+                                }
+                            });
+                        }
+                    }
+                }
+            } else if sec_overflow {
+                mark_overflow(0);
+                if c.header.get(i).is_some() {
+                    mark_overflow(1);
+                    if ip.is_some() {
+                        mark_overflow(3);
+                    }
+                }
+                if c.conn_requests
+                    .get(i)
+                    .is_some_and(|v| v.is_finite() && v > 0.0)
+                {
+                    mark_overflow(2);
+                }
+                if cell(r.ua, i).is_some_and(|s| !s.is_empty()) {
+                    mark_overflow(4);
+                }
+                if ip.is_some() {
+                    if let Some(col) = tls_sha_col {
+                        let mut any = false;
+                        col.for_each_key(i, true, |key| {
+                            if !key.render().is_empty() {
+                                any = true;
+                            }
+                        });
+                        if any {
+                            mark_overflow(5);
+                        }
+                    }
+                    if let Some(col) = tls_cipher_col {
+                        let mut any = false;
+                        col.for_each_key(i, true, |key| {
+                            if !key.render().is_empty() {
+                                any = true;
+                            }
+                        });
+                        if any {
+                            mark_overflow(6);
+                        }
+                    }
+                }
+            }
+        }
+
+        let uniform = r.sample_prob.is_none() || r.live_rows.iter().all(|&i| r.row_weight(i) == 1);
+        for_each_ref_stem(r, uniform, &mut ua_scratch, &mut ref_scratch, |i, stem| {
+            let (sec_status, sec_overflow) = classify(i);
+            if let Some(sid) = sec_status {
+                if let Some(agg) = ref_stem_ips.get_mut(&(sid, stem.to_owned())) {
+                    agg.record(r.ip_id[i]);
+                } else {
+                    let mut agg = SecIpAgg::default();
+                    agg.record(r.ip_id[i]);
+                    ref_stem_ips.insert((sid, stem.to_owned()), agg);
+                }
+            } else if sec_overflow {
+                mark_overflow(7);
+            }
+        });
+    }
+
+    let mut key_arena = String::new();
+    let mut hll_buf = Vec::new();
+    let s = |sid: u8| statuses[sid as usize].as_str();
+
+    let ov_iter = overview
+        .into_iter()
+        .enumerate()
+        .take(statuses.len())
+        .filter_map(|(sid, (reqs, bw))| (reqs > 0).then_some((sid as u8, (reqs, bw))));
+    let (ov_rows, ov_kept, ov_total, ov_trunc) = top_rendered_items_into(
+        ov_iter,
+        |&(reqs, _)| reqs,
+        filtered_sec_cap("status:overview_bw"),
+        &mut key_arena,
+        |&sid, buf| append_json_pair(buf, s(sid), ""),
+    );
+    push_total(
+        out,
+        bucket,
+        "filtered_sec",
+        "status:overview_bw",
+        ov_total + overflow_reqs[0],
+        ov_trunc || overflow[0],
+    );
+    for (row_idx, start, end) in ov_kept {
+        let (reqs, bw) = ov_rows[row_idx].1;
+        out.push(&[
+            (C::Bundle, V::S("filtered_sec")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("status:overview_bw")),
+            (C::Value, V::S(&key_arena[start..end])),
+            (C::Requests, V::I(reqs)),
+            (C::TotalBandwidth, V::I(bw)),
+        ]);
+    }
+
+    let hdr_iter = header_bins
+        .into_iter()
+        .enumerate()
+        .take(statuses.len())
+        .flat_map(|(sid, counts)| {
+            HEADER_BINS
+                .into_iter()
+                .enumerate()
+                .filter_map(move |(idx, label)| {
+                    let n = counts[idx];
+                    (n > 0).then_some(((sid as u8, label), n))
+                })
+        });
+    let (hdr_rows, hdr_kept, hdr_total, hdr_trunc) = top_rendered_items_into(
+        hdr_iter,
+        |&n| n,
+        filtered_sec_cap("status:req_header_size"),
+        &mut key_arena,
+        |&(sid, label), buf| append_json_pair(buf, s(sid), label),
+    );
+    push_total(
+        out,
+        bucket,
+        "filtered_sec",
+        "status:req_header_size",
+        hdr_total + overflow_reqs[1],
+        hdr_trunc || overflow[1],
+    );
+    for (row_idx, start, end) in hdr_kept {
+        let n = hdr_rows[row_idx].1;
+        out.push(&[
+            (C::Bundle, V::S("filtered_sec")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("status:req_header_size")),
+            (C::Value, V::S(&key_arena[start..end])),
+            (C::Requests, V::I(n)),
+        ]);
+    }
+
+    let cr_iter = conn_reuse_bins
+        .into_iter()
+        .enumerate()
+        .take(statuses.len())
+        .flat_map(|(sid, counts)| {
+            CONN_REUSE_BINS
+                .into_iter()
+                .enumerate()
+                .filter_map(move |(idx, label)| {
+                    let n = counts[idx];
+                    (n > 0).then_some(((sid as u8, label), n))
+                })
+        });
+    let (cr_rows, cr_kept, cr_total, cr_trunc) = top_rendered_items_into(
+        cr_iter,
+        |&n| n,
+        filtered_sec_cap("status:conn_reuse"),
+        &mut key_arena,
+        |&(sid, label), buf| append_json_pair(buf, s(sid), label),
+    );
+    push_total(
+        out,
+        bucket,
+        "filtered_sec",
+        "status:conn_reuse",
+        cr_total + overflow_reqs[2],
+        cr_trunc || overflow[2],
+    );
+    for (row_idx, start, end) in cr_kept {
+        let n = cr_rows[row_idx].1;
+        out.push(&[
+            (C::Bundle, V::S("filtered_sec")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("status:conn_reuse")),
+            (C::Value, V::S(&key_arena[start..end])),
+            (C::Requests, V::I(n)),
+        ]);
+    }
+
+    // Keep top FILTERED_SEC_HEADER_IP_PER_STATUS per status so each kept status's top 10 stay exact
+    // across max-merges; sort kept rows globally by (value_max desc, rendered key asc) to match merge.rs.
+    key_arena.clear();
+    let mut by_sid: [Vec<(i64, usize, usize)>; FILTERED_NET_STATUS_K] = Default::default();
+    for ((sid, ip), max_h) in header_ips {
+        let start = key_arena.len();
+        append_json_pair(&mut key_arena, s(sid), ip.as_ref());
+        by_sid[usize::from(sid)].push((max_h, start, key_arena.len()));
+    }
+    let mut hip_trunc = overflow[3];
+    let mut hip_kept: Vec<(i64, usize, usize)> = Vec::new();
+    for list in &mut by_sid[..statuses.len()] {
+        if list.len() > FILTERED_SEC_HEADER_IP_PER_STATUS {
+            hip_trunc = true;
+        }
+        rank(
+            list,
+            |a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| key_arena[a.1..a.2].cmp(&key_arena[b.1..b.2]))
+            },
+            FILTERED_SEC_HEADER_IP_PER_STATUS,
+        );
+        hip_kept.extend(list.iter().copied());
+    }
+    hip_kept.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| key_arena[a.1..a.2].cmp(&key_arena[b.1..b.2]))
+    });
+    push_total(
+        out,
+        bucket,
+        "filtered_sec",
+        "status:header_ip",
+        header_rows + overflow_reqs[3],
+        hip_trunc,
+    );
+    for (max_h, start, end) in hip_kept {
+        out.push(&[
+            (C::Bundle, V::S("filtered_sec")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("status:header_ip")),
+            (C::Value, V::S(&key_arena[start..end])),
+            (C::ValueMax, V::I(max_h)),
+        ]);
+    }
+
+    let ua_total: i64 = uas.values().map(|t| t.requests).sum();
+    let (ua_rows, ua_kept, _, ua_trunc) = top_rendered_items_into(
+        uas,
+        |t| t.bytes,
+        filtered_sec_cap("status:bot_ua"),
+        &mut key_arena,
+        |(sid, ua), buf| append_json_pair(buf, s(*sid), ua.as_ref()),
+    );
+    push_total(
+        out,
+        bucket,
+        "filtered_sec",
+        "status:bot_ua",
+        ua_total + overflow_reqs[4],
+        ua_trunc || overflow[4],
+    );
+    for (row_idx, start, end) in ua_kept {
+        let t = &ua_rows[row_idx].1;
+        out.push(&[
+            (C::Bundle, V::S("filtered_sec")),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S("status:bot_ua")),
+            (C::Value, V::S(&key_arena[start..end])),
+            (C::RespBytesSum, V::I(t.bytes)),
+            (C::Requests, V::I(t.requests)),
+            (C::Count, V::I(t.count)),
+        ]);
+    }
+
+    let mut ip_ctx = SecIpCtx {
+        out,
+        bucket,
+        ip_entries,
+        key_arena: &mut key_arena,
+        hll_buf: &mut hll_buf,
+    };
+    emit_filtered_sec_ip(
+        &mut ip_ctx,
+        "status:tls_ciphers_sha_ip",
+        tls_sha_ips,
+        (overflow[5], overflow_reqs[5]),
+        |(sid, v), buf| append_json_pair(buf, s(*sid), v.as_ref()),
+    );
+    emit_filtered_sec_ip(
+        &mut ip_ctx,
+        "status:tls_cipher_ip",
+        tls_cipher_ips,
+        (overflow[6], overflow_reqs[6]),
+        |(sid, v), buf| append_json_pair(buf, s(*sid), v.as_ref()),
+    );
+    emit_filtered_sec_ip(
+        &mut ip_ctx,
+        "status:ref_stem_ip",
+        ref_stem_ips,
+        (overflow[7], overflow_reqs[7]),
+        |(sid, v), buf| append_json_pair(buf, s(*sid), v.as_str()),
+    );
+}
+
 fn write_asset_urls(rows: &[Rows], bucket: i64, out: &mut Out) {
     type AssetUrlKey<'a> = (&'a str, &'a str, Cow<'a, str>);
     let mut large: FastMap<AssetUrlKey<'_>, AssetUrl> = FastMap::default();
@@ -7288,6 +7766,14 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         write_v3(&rows, bucket, &mut out, &slices.cols, status_pivot);
     write_ext(&rows, bucket, &mut out);
     write_insights(&rows, &ip_entries, &ip_strs, bucket, &mut out);
+    write_filtered_sec(
+        &rows,
+        &ip_entries,
+        &slices.cols,
+        status_pivot,
+        bucket,
+        &mut out,
+    );
     drop(ip_entries);
     drop(ip_strs);
     write_asset_urls(&rows, bucket, &mut out);

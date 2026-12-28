@@ -16,7 +16,7 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use parquet::file::metadata::KeyValue;
 use std::{
     cmp::Reverse,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, OnceLock},
 };
 
@@ -26,6 +26,34 @@ pub const SESSION_K: usize = 2000;
 pub const CONTENT_K: usize = 500;
 pub const COUNTRY_K: usize = 300;
 pub const ASN_K: usize = 500;
+pub const STATUS_PIVOT_K: usize = 16;
+pub const BUNDLE_STATUS_PIVOT_CAP: usize = 64;
+pub const S_SESSION_K: usize = 500;
+pub const S_CONTENT_K: usize = 100;
+pub const S_COUNTRY_K: usize = 50;
+pub const S_ASN_K: usize = 50;
+
+fn encode_status_key(status: &str, orig_key: &str) -> String {
+    serde_json::to_string(&(status, orig_key)).expect("serializing status key strings")
+}
+
+fn decode_status_key(raw: &str) -> Option<(String, String)> {
+    serde_json::from_str::<(String, String)>(raw).ok()
+}
+
+fn is_status_pivot_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "s_bucket"
+            | "s_session"
+            | "s_content"
+            | "s_country"
+            | "s_asn"
+            | "s_ot"
+            | "s_sf"
+            | "s_dim_totals"
+    )
+}
 
 pub fn cmcd_summary_prefix(scope: &str, table: &str) -> String {
     format!("{scope}processed/{table}/cmcd_summary/")
@@ -382,339 +410,305 @@ struct RowOut {
     last_ts: Option<i64>,
 }
 
-pub fn write_cmcd_summary(
-    batches: &[&RecordBatch],
-    window_start_s: i64,
-) -> Result<Vec<u8>, String> {
-    let mut buckets: BTreeMap<i64, BucketAgg> = BTreeMap::new();
-    let mut sessions: FastMap<String, SessionAgg> = FastMap::default();
-    let mut contents: FastMap<String, ContentAgg> = FastMap::default();
-    let mut countries: FastMap<String, CountryAgg> = FastMap::default();
-    let mut asns: FastMap<i64, AsnAgg> = FastMap::default();
-    let mut ots: BTreeMap<String, i64> = BTreeMap::new();
-    let mut sfs: BTreeMap<String, (i64, Hll)> = BTreeMap::new();
-    let mut saw_cmcd_row = false;
-    let mut all_sid_captured = true;
-    let mut sid_reqs: i64 = 0;
-    let mut br_reqs: i64 = 0;
-    let mut st_reqs: i64 = 0;
+#[derive(Default)]
+struct PivotAgg {
+    reqs: i64,
+    br_reqs: i64,
+    st_reqs: i64,
+    buckets: BTreeMap<i64, BucketAgg>,
+    sessions: FastMap<String, SessionAgg>,
+    contents: FastMap<String, ContentAgg>,
+    countries: FastMap<String, CountryAgg>,
+    asns: FastMap<i64, AsnAgg>,
+    ots: BTreeMap<String, i64>,
+    sfs: BTreeMap<String, (i64, Hll)>,
+}
 
-    for batch in batches {
-        let ts_ms_col = NumCol::new(batch, "ts_ms");
-        let ts_col: Option<&TimestampMillisecondArray> = batch
-            .column_by_name("timestamp")
-            .and_then(|c| c.as_any().downcast_ref());
+struct RowInput<'a> {
+    ts_ms: i64,
+    bucket5: i64,
+    sid_non_empty: Option<&'a str>,
+    sid_hash: Option<u64>,
+    cid: Option<&'a str>,
+    br: Option<f64>,
+    tb: Option<f64>,
+    bl: Option<f64>,
+    bs: Option<bool>,
+    mtp: Option<f64>,
+    ot_non_empty: Option<&'a str>,
+    sf: Option<&'a str>,
+    has_st: bool,
+    su: Option<bool>,
+    country: Option<&'a str>,
+    asn: Option<i64>,
+    as_name: Option<&'a str>,
+    ttfb_ms: Option<f64>,
+}
 
-        let source_col = col::<StringArray>(batch, "_fla_source_fields_v1");
-        let sid_col = col::<StringArray>(batch, "cmcd_sid");
-        let cid_col = col::<StringArray>(batch, "cmcd_cid");
-        let br_col = NumCol::new(batch, "cmcd_br");
-        let tb_col = NumCol::new(batch, "cmcd_tb");
-        let bl_col = NumCol::new(batch, "cmcd_bl");
-        let bs_col = BoolCol::new(batch, "cmcd_bs");
-        let mtp_col = NumCol::new(batch, "cmcd_mtp");
-        let ot_col = col::<StringArray>(batch, "cmcd_ot");
-        let sf_col = col::<StringArray>(batch, "cmcd_sf");
-        let st_col = col::<StringArray>(batch, "cmcd_st");
-        let su_col = BoolCol::new(batch, "cmcd_su");
+impl PivotAgg {
+    fn record(&mut self, r: &RowInput<'_>) {
+        let is_video = r.ot_non_empty == Some("v");
+        let is_rebuf = r.bs == Some(true);
+        let is_su = r.su == Some(true);
 
-        let geo_country_col = col::<StringArray>(batch, "geo_country");
-        let country_col = col::<StringArray>(batch, "country");
-        let client_asn_col = NumCol::new(batch, "client_asn");
-        let asn_col = NumCol::new(batch, "asn");
-        let as_name_col = col::<StringArray>(batch, "as_name");
+        self.reqs += 1;
+        if r.br.is_some() {
+            self.br_reqs += 1;
+        }
+        if r.has_st {
+            self.st_reqs += 1;
+        }
 
-        let ttfb_ms_col = NumCol::new(batch, "ttfb_ms");
-        let ttfb_col = NumCol::new(batch, "ttfb");
-        let time_elapsed_usec_col = NumCol::new(batch, "time_elapsed_usec");
-        let elapsed_col = NumCol::new(batch, "elapsed");
-
-        for i in 0..batch.num_rows() {
-            let sid = get_non_empty_str(sid_col, i);
-            let br = br_col.as_ref().and_then(|c| c.get(i));
-            let bl = bl_col.as_ref().and_then(|c| c.get(i));
-            let ot = get_non_empty_str(ot_col, i);
-            if sid.is_none() && br.is_none() && bl.is_none() && ot.is_none() {
-                continue;
-            }
-            saw_cmcd_row = true;
-            let marker = cell(source_col, i);
-            all_sid_captured &= sid.is_some() || marker.is_some_and(source_marker_has_cmcd_sid);
-            if sid.is_some() {
-                sid_reqs += 1;
-            }
-            if br.is_some() {
-                br_reqs += 1;
-            }
-            if get_non_empty_str(st_col, i).is_some() {
-                st_reqs += 1;
-            }
-
-            let ts_ms = ts_ms_col
-                .as_ref()
-                .and_then(|c| c.get_i64(i))
-                .or_else(|| ts_col.and_then(|c| c.is_valid(i).then(|| c.value(i))))
-                .unwrap_or(window_start_s * 1000);
-            let bucket5 = ts_ms - ts_ms.rem_euclid(SERIES_STEP_MS);
-
-            let tb = tb_col.as_ref().and_then(|c| c.get(i));
-            let bs = bs_col.as_ref().and_then(|c| c.get(i));
-            let mtp = mtp_col.as_ref().and_then(|c| c.get(i));
-            let su = su_col.as_ref().and_then(|c| c.get(i));
-            let cid = get_non_empty_str(cid_col, i);
-            let sf = get_non_empty_str(sf_col, i);
-            let ot_non_empty = ot.filter(|s| !s.is_empty());
-            let is_video = ot_non_empty == Some("v");
-            let is_rebuf = bs == Some(true);
-            let is_su = su == Some(true);
-            let sid_non_empty = sid.filter(|s| !s.is_empty());
-            let sid_hash = sid_non_empty.map(super::hll::hash);
-
-            let b = buckets.entry(bucket5).or_default();
-            b.reqs += 1;
-            b.min_ts = Some(b.min_ts.map_or(ts_ms, |m| m.min(ts_ms)));
-            b.max_ts = Some(b.max_ts.map_or(ts_ms, |m| m.max(ts_ms)));
-            if let Some(h) = sid_hash {
-                b.sid_hll.add_hash(h);
-                if is_rebuf {
-                    b.rebuffer_sid_hll.add_hash(h);
-                }
-            }
+        let b = self.buckets.entry(r.bucket5).or_default();
+        b.reqs += 1;
+        b.min_ts = Some(b.min_ts.map_or(r.ts_ms, |m| m.min(r.ts_ms)));
+        b.max_ts = Some(b.max_ts.map_or(r.ts_ms, |m| m.max(r.ts_ms)));
+        if let Some(h) = r.sid_hash {
+            b.sid_hll.add_hash(h);
             if is_rebuf {
-                b.rebuffer_events += 1;
+                b.rebuffer_sid_hll.add_hash(h);
             }
-            if bs.is_some() {
-                b.has_bs += 1;
+        }
+        if is_rebuf {
+            b.rebuffer_events += 1;
+        }
+        if r.bs.is_some() {
+            b.has_bs += 1;
+        }
+        if r.su.is_some() {
+            b.has_su += 1;
+        }
+        if r.ot_non_empty.is_some() {
+            b.has_ot += 1;
+        }
+        if r.bl.is_some() {
+            b.has_bl += 1;
+        }
+        if r.br.is_some() {
+            b.has_br += 1;
+        }
+        if r.mtp.is_some() {
+            b.has_mtp += 1;
+        }
+        if r.cid.is_some() {
+            b.has_cid += 1;
+        }
+        if let Some(v) = r.br {
+            b.br_sum += v;
+            b.br_n += 1;
+            if is_video {
+                b.v_br_sum += v;
+                b.v_br_n += 1;
             }
-            if su.is_some() {
-                b.has_su += 1;
+        }
+        if let Some(v) = r.tb {
+            b.tb_sum += v;
+            b.tb_n += 1;
+            if is_video {
+                b.v_tb_sum += v;
+                b.v_tb_n += 1;
             }
-            if ot_non_empty.is_some() {
-                b.has_ot += 1;
+        }
+        if let Some(v) = r.bl {
+            b.bl_sum += v;
+            b.bl_n += 1;
+            let hv = scaled_hist_val(v);
+            b.bl_hist.add(hv);
+            if is_video {
+                b.v_bl_sum += v;
+                b.v_bl_n += 1;
+                b.v_bl_hist.add(hv);
             }
-            if bl.is_some() {
-                b.has_bl += 1;
+        }
+        if let Some(v) = r.mtp {
+            b.mtp_sum += v;
+            b.mtp_n += 1;
+            let hv = scaled_hist_val(v);
+            b.mtp_hist.add(hv);
+            if is_video {
+                b.v_mtp_hist.add(hv);
             }
-            if br.is_some() {
-                b.has_br += 1;
-            }
-            if mtp.is_some() {
-                b.has_mtp += 1;
-            }
-            if cid.is_some() {
-                b.has_cid += 1;
-            }
-            if let Some(v) = br {
-                b.br_sum += v;
-                b.br_n += 1;
+        }
+        if let (Some(br_v), Some(tb_v)) = (r.br, r.tb) {
+            if tb_v > 0.0 {
+                let ratio = br_v / tb_v;
+                b.util_all_sum += ratio;
+                b.util_all_n += 1;
                 if is_video {
-                    b.v_br_sum += v;
-                    b.v_br_n += 1;
-                }
-            }
-            if let Some(v) = tb {
-                b.tb_sum += v;
-                b.tb_n += 1;
-                if is_video {
-                    b.v_tb_sum += v;
-                    b.v_tb_n += 1;
-                }
-            }
-            if let Some(v) = bl {
-                b.bl_sum += v;
-                b.bl_n += 1;
-                let hv = scaled_hist_val(v);
-                b.bl_hist.add(hv);
-                if is_video {
-                    b.v_bl_sum += v;
-                    b.v_bl_n += 1;
-                    b.v_bl_hist.add(hv);
-                }
-            }
-            if let Some(v) = mtp {
-                b.mtp_sum += v;
-                b.mtp_n += 1;
-                let hv = scaled_hist_val(v);
-                b.mtp_hist.add(hv);
-                if is_video {
-                    b.v_mtp_hist.add(hv);
-                }
-            }
-            if let (Some(br_v), Some(tb_v)) = (br, tb) {
-                if tb_v > 0.0 {
-                    let ratio = br_v / tb_v;
-                    b.util_all_sum += ratio;
-                    b.util_all_n += 1;
-                    if is_video {
-                        b.util_sum += ratio;
-                        b.util_n += 1;
-                    }
-                }
-            }
-            if is_su {
-                b.startup_requests += 1;
-                if let Some(v) = bl {
-                    b.su_bl_sum += v;
-                    b.su_bl_n += 1;
-                }
-                let ttfb_ms = ttfb_ms_col
-                    .as_ref()
-                    .and_then(|c| c.get(i))
-                    .or_else(|| ttfb_col.as_ref().and_then(|c| c.get(i)).map(|v| v * 1000.0))
-                    .or_else(|| {
-                        time_elapsed_usec_col
-                            .as_ref()
-                            .and_then(|c| c.get(i))
-                            .map(|v| v / 1000.0)
-                    })
-                    .or_else(|| {
-                        elapsed_col
-                            .as_ref()
-                            .and_then(|c| c.get(i))
-                            .map(|v| v / 1000.0)
-                    });
-                if let Some(v) = ttfb_ms {
-                    b.su_ttfb_sum += v;
-                    b.su_ttfb_n += 1;
-                }
-            }
-
-            if let Some(s) = sid_non_empty {
-                sessions
-                    .entry(s.to_owned())
-                    .and_modify(|agg| {
-                        agg.first_ts = agg.first_ts.min(ts_ms);
-                        agg.last_ts = agg.last_ts.max(ts_ms);
-                        agg.reqs += 1;
-                    })
-                    .or_insert(SessionAgg {
-                        first_ts: ts_ms,
-                        last_ts: ts_ms,
-                        reqs: 1,
-                    });
-            }
-
-            if let Some(c) = cid {
-                let agg = contents.entry(c.to_owned()).or_default();
-                agg.reqs += 1;
-                if let Some(h) = sid_hash {
-                    agg.sid_hll.add_hash(h);
-                    if is_rebuf {
-                        agg.rebuffer_sid_hll.add_hash(h);
-                    }
-                }
-                if bs.is_some() {
-                    agg.has_bs += 1;
-                }
-                if let Some(v) = br {
-                    agg.br_sum += v;
-                    agg.br_n += 1;
-                    if is_video {
-                        agg.v_br_sum += v;
-                        agg.v_br_n += 1;
-                    }
-                }
-                if let Some(v) = bl {
-                    agg.bl_sum += v;
-                    agg.bl_n += 1;
-                    if is_video {
-                        agg.v_bl_sum += v;
-                        agg.v_bl_n += 1;
-                    }
-                }
-            }
-
-            if let Some(country) =
-                get_non_empty_str(geo_country_col, i).or_else(|| get_non_empty_str(country_col, i))
-            {
-                let agg = countries.entry(country.to_owned()).or_default();
-                agg.reqs += 1;
-                if let Some(h) = sid_hash {
-                    agg.sid_hll.add_hash(h);
-                    if is_rebuf {
-                        agg.rebuffer_sid_hll.add_hash(h);
-                    }
-                }
-                if is_rebuf {
-                    agg.rebuffer_events += 1;
-                }
-                if bs.is_some() {
-                    agg.has_bs += 1;
-                }
-                if let Some(v) = mtp {
-                    let hv = scaled_hist_val(v);
-                    agg.mtp_hist.add(hv);
-                    if is_video {
-                        agg.v_mtp_hist.add(hv);
-                    }
-                }
-            }
-
-            if let Some(asn) = client_asn_col
-                .as_ref()
-                .and_then(|c| c.get_i64(i))
-                .or_else(|| asn_col.as_ref().and_then(|c| c.get_i64(i)))
-            {
-                let agg = asns.entry(asn).or_default();
-                agg.reqs += 1;
-                if let Some(name) = get_non_empty_str(as_name_col, i) {
-                    match &agg.label {
-                        Some(cur) if cur.as_str() <= name => {}
-                        _ => agg.label = Some(name.to_owned()),
-                    }
-                }
-                if let Some(h) = sid_hash {
-                    agg.sid_hll.add_hash(h);
-                    if is_rebuf {
-                        agg.rebuffer_sid_hll.add_hash(h);
-                    }
-                }
-                if is_rebuf {
-                    agg.rebuffer_events += 1;
-                }
-                if bs.is_some() {
-                    agg.has_bs += 1;
-                }
-                if let Some(v) = br {
-                    agg.br_sum += v;
-                    agg.br_n += 1;
-                    if is_video {
-                        agg.v_br_sum += v;
-                        agg.v_br_n += 1;
-                    }
-                }
-                if let Some(v) = bl {
-                    agg.bl_sum += v;
-                    agg.bl_n += 1;
-                    if is_video {
-                        agg.v_bl_sum += v;
-                        agg.v_bl_n += 1;
-                    }
-                }
-                if let Some(v) = mtp {
-                    agg.mtp_sum += v;
-                    agg.mtp_n += 1;
-                }
-            }
-
-            if let Some(o) = ot_non_empty {
-                *ots.entry(o.to_owned()).or_default() += 1;
-            }
-            if let Some(s) = sf {
-                let entry = sfs.entry(s.to_owned()).or_default();
-                entry.0 += 1;
-                if let Some(h) = sid_hash {
-                    entry.1.add_hash(h);
+                    b.util_sum += ratio;
+                    b.util_n += 1;
                 }
             }
         }
-    }
+        if is_su {
+            b.startup_requests += 1;
+            if let Some(v) = r.bl {
+                b.su_bl_sum += v;
+                b.su_bl_n += 1;
+            }
+            if let Some(v) = r.ttfb_ms {
+                b.su_ttfb_sum += v;
+                b.su_ttfb_n += 1;
+            }
+        }
 
-    let mut rows: Vec<RowOut> = Vec::new();
-    for (bucket, b) in buckets {
+        if let Some(s) = r.sid_non_empty {
+            self.sessions
+                .entry(s.to_owned())
+                .and_modify(|agg| {
+                    agg.first_ts = agg.first_ts.min(r.ts_ms);
+                    agg.last_ts = agg.last_ts.max(r.ts_ms);
+                    agg.reqs += 1;
+                })
+                .or_insert(SessionAgg {
+                    first_ts: r.ts_ms,
+                    last_ts: r.ts_ms,
+                    reqs: 1,
+                });
+        }
+
+        if let Some(c) = r.cid {
+            let agg = self.contents.entry(c.to_owned()).or_default();
+            agg.reqs += 1;
+            if let Some(h) = r.sid_hash {
+                agg.sid_hll.add_hash(h);
+                if is_rebuf {
+                    agg.rebuffer_sid_hll.add_hash(h);
+                }
+            }
+            if r.bs.is_some() {
+                agg.has_bs += 1;
+            }
+            if let Some(v) = r.br {
+                agg.br_sum += v;
+                agg.br_n += 1;
+                if is_video {
+                    agg.v_br_sum += v;
+                    agg.v_br_n += 1;
+                }
+            }
+            if let Some(v) = r.bl {
+                agg.bl_sum += v;
+                agg.bl_n += 1;
+                if is_video {
+                    agg.v_bl_sum += v;
+                    agg.v_bl_n += 1;
+                }
+            }
+        }
+
+        if let Some(country) = r.country {
+            let agg = self.countries.entry(country.to_owned()).or_default();
+            agg.reqs += 1;
+            if let Some(h) = r.sid_hash {
+                agg.sid_hll.add_hash(h);
+                if is_rebuf {
+                    agg.rebuffer_sid_hll.add_hash(h);
+                }
+            }
+            if is_rebuf {
+                agg.rebuffer_events += 1;
+            }
+            if r.bs.is_some() {
+                agg.has_bs += 1;
+            }
+            if let Some(v) = r.mtp {
+                let hv = scaled_hist_val(v);
+                agg.mtp_hist.add(hv);
+                if is_video {
+                    agg.v_mtp_hist.add(hv);
+                }
+            }
+        }
+
+        if let Some(asn) = r.asn {
+            let agg = self.asns.entry(asn).or_default();
+            agg.reqs += 1;
+            if let Some(name) = r.as_name {
+                match &agg.label {
+                    Some(cur) if cur.as_str() <= name => {}
+                    _ => agg.label = Some(name.to_owned()),
+                }
+            }
+            if let Some(h) = r.sid_hash {
+                agg.sid_hll.add_hash(h);
+                if is_rebuf {
+                    agg.rebuffer_sid_hll.add_hash(h);
+                }
+            }
+            if is_rebuf {
+                agg.rebuffer_events += 1;
+            }
+            if r.bs.is_some() {
+                agg.has_bs += 1;
+            }
+            if let Some(v) = r.br {
+                agg.br_sum += v;
+                agg.br_n += 1;
+                if is_video {
+                    agg.v_br_sum += v;
+                    agg.v_br_n += 1;
+                }
+            }
+            if let Some(v) = r.bl {
+                agg.bl_sum += v;
+                agg.bl_n += 1;
+                if is_video {
+                    agg.v_bl_sum += v;
+                    agg.v_bl_n += 1;
+                }
+            }
+            if let Some(v) = r.mtp {
+                agg.mtp_sum += v;
+                agg.mtp_n += 1;
+            }
+        }
+
+        if let Some(o) = r.ot_non_empty {
+            *self.ots.entry(o.to_owned()).or_default() += 1;
+        }
+        if let Some(s) = r.sf {
+            let entry = self.sfs.entry(s.to_owned()).or_default();
+            entry.0 += 1;
+            if let Some(h) = r.sid_hash {
+                entry.1.add_hash(h);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct DimTotalsAcc {
+    session: (i64, bool),
+    content: (i64, bool),
+    country: (i64, bool),
+    asn: (i64, bool),
+}
+
+fn emit_pivot_rows(
+    agg: PivotAgg,
+    status: Option<&str>,
+    session_k: usize,
+    content_k: usize,
+    country_k: usize,
+    asn_k: usize,
+    rows: &mut Vec<RowOut>,
+) -> DimTotalsAcc {
+    let kind_name = |base: &str| match status {
+        Some(_) => format!("s_{base}"),
+        None => base.to_owned(),
+    };
+    let key_val = |orig: &str| match status {
+        Some(st) => encode_status_key(st, orig),
+        None => orig.to_owned(),
+    };
+    let bucket_key = status.map(|st| encode_status_key(st, ""));
+
+    for (bucket, b) in agg.buckets {
         rows.push(RowOut {
-            kind: "bucket".into(),
+            kind: kind_name("bucket"),
             bucket: Some(bucket),
+            key: bucket_key.clone(),
             reqs: Some(b.reqs),
             sid_hll: hll_opt(&b.sid_hll),
             rebuffer_events: Some(b.rebuffer_events),
@@ -759,20 +753,24 @@ pub fn write_cmcd_summary(
         });
     }
 
-    let (kept_sessions, total_sessions, trunc_sessions) =
-        top_keys(sessions.iter().map(|(k, v)| (k.clone(), v.reqs)), SESSION_K);
-    rows.push(RowOut {
-        kind: "totals".into(),
-        key: Some("session".into()),
-        truncated: Some(trunc_sessions),
-        reqs: Some(total_sessions as i64),
-        ..Default::default()
-    });
-    for k in kept_sessions {
-        let s = &sessions[&k];
+    let (kept_sessions, total_sessions, trunc_sessions) = top_keys(
+        agg.sessions.iter().map(|(k, v)| (k.clone(), v.reqs)),
+        session_k,
+    );
+    if status.is_none() {
         rows.push(RowOut {
-            kind: "session".into(),
-            key: Some(k),
+            kind: "totals".into(),
+            key: Some("session".into()),
+            truncated: Some(trunc_sessions),
+            reqs: Some(total_sessions as i64),
+            ..Default::default()
+        });
+    }
+    for k in kept_sessions {
+        let s = &agg.sessions[&k];
+        rows.push(RowOut {
+            kind: kind_name("session"),
+            key: Some(key_val(&k)),
             reqs: Some(s.reqs),
             first_ts: Some(s.first_ts),
             last_ts: Some(s.last_ts),
@@ -780,20 +778,24 @@ pub fn write_cmcd_summary(
         });
     }
 
-    let (kept_contents, total_contents, trunc_contents) =
-        top_keys(contents.iter().map(|(k, v)| (k.clone(), v.reqs)), CONTENT_K);
-    rows.push(RowOut {
-        kind: "totals".into(),
-        key: Some("content".into()),
-        truncated: Some(trunc_contents),
-        reqs: Some(total_contents as i64),
-        ..Default::default()
-    });
-    for k in kept_contents {
-        let c = &contents[&k];
+    let (kept_contents, total_contents, trunc_contents) = top_keys(
+        agg.contents.iter().map(|(k, v)| (k.clone(), v.reqs)),
+        content_k,
+    );
+    if status.is_none() {
         rows.push(RowOut {
-            kind: "content".into(),
-            key: Some(k),
+            kind: "totals".into(),
+            key: Some("content".into()),
+            truncated: Some(trunc_contents),
+            reqs: Some(total_contents as i64),
+            ..Default::default()
+        });
+    }
+    for k in kept_contents {
+        let c = &agg.contents[&k];
+        rows.push(RowOut {
+            kind: kind_name("content"),
+            key: Some(key_val(&k)),
             reqs: Some(c.reqs),
             sid_hll: hll_opt(&c.sid_hll),
             rebuffer_sid_hll: hll_opt(&c.rebuffer_sid_hll),
@@ -811,21 +813,23 @@ pub fn write_cmcd_summary(
     }
 
     let (kept_countries, total_countries, trunc_countries) = top_keys(
-        countries.iter().map(|(k, v)| (k.clone(), v.reqs)),
-        COUNTRY_K,
+        agg.countries.iter().map(|(k, v)| (k.clone(), v.reqs)),
+        country_k,
     );
-    rows.push(RowOut {
-        kind: "totals".into(),
-        key: Some("country".into()),
-        truncated: Some(trunc_countries),
-        reqs: Some(total_countries as i64),
-        ..Default::default()
-    });
-    for k in kept_countries {
-        let c = &countries[&k];
+    if status.is_none() {
         rows.push(RowOut {
-            kind: "country".into(),
-            key: Some(k),
+            kind: "totals".into(),
+            key: Some("country".into()),
+            truncated: Some(trunc_countries),
+            reqs: Some(total_countries as i64),
+            ..Default::default()
+        });
+    }
+    for k in kept_countries {
+        let c = &agg.countries[&k];
+        rows.push(RowOut {
+            kind: kind_name("country"),
+            key: Some(key_val(&k)),
             reqs: Some(c.reqs),
             sid_hll: hll_opt(&c.sid_hll),
             rebuffer_events: Some(c.rebuffer_events),
@@ -838,19 +842,22 @@ pub fn write_cmcd_summary(
     }
 
     let (kept_asns, total_asns, trunc_asns) =
-        top_keys(asns.iter().map(|(k, v)| (*k, v.reqs)), ASN_K);
-    rows.push(RowOut {
-        kind: "totals".into(),
-        key: Some("asn".into()),
-        truncated: Some(trunc_asns),
-        reqs: Some(total_asns as i64),
-        ..Default::default()
-    });
-    for k in kept_asns {
-        let a = &asns[&k];
+        top_keys(agg.asns.iter().map(|(k, v)| (*k, v.reqs)), asn_k);
+    if status.is_none() {
         rows.push(RowOut {
-            kind: "asn".into(),
-            key: Some(k.to_string()),
+            kind: "totals".into(),
+            key: Some("asn".into()),
+            truncated: Some(trunc_asns),
+            reqs: Some(total_asns as i64),
+            ..Default::default()
+        });
+    }
+    for k in kept_asns {
+        let a = &agg.asns[&k];
+        let k_str = k.to_string();
+        rows.push(RowOut {
+            kind: kind_name("asn"),
+            key: Some(key_val(&k_str)),
             label: a.label.clone(),
             reqs: Some(a.reqs),
             sid_hll: hll_opt(&a.sid_hll),
@@ -871,24 +878,173 @@ pub fn write_cmcd_summary(
         });
     }
 
-    for (k, reqs) in ots {
+    for (k, reqs) in agg.ots {
         rows.push(RowOut {
-            kind: "ot".into(),
-            key: Some(k),
+            kind: kind_name("ot"),
+            key: Some(key_val(&k)),
             reqs: Some(reqs),
             ..Default::default()
         });
     }
 
-    for (k, (reqs, hll)) in sfs {
+    for (k, (reqs, hll)) in agg.sfs {
         rows.push(RowOut {
-            kind: "sf".into(),
-            key: Some(k),
+            kind: kind_name("sf"),
+            key: Some(key_val(&k)),
             reqs: Some(reqs),
             sid_hll: hll_opt(&hll),
             ..Default::default()
         });
     }
+
+    if let Some(st) = status {
+        rows.push(RowOut {
+            kind: "s_dim_totals".into(),
+            key: Some(encode_status_key(st, "bitrate_ladder")),
+            truncated: Some(false),
+            reqs: Some(agg.br_reqs),
+            ..Default::default()
+        });
+        rows.push(RowOut {
+            kind: "s_dim_totals".into(),
+            key: Some(encode_status_key(st, "stream_type_dist")),
+            truncated: Some(false),
+            reqs: Some(agg.st_reqs),
+            ..Default::default()
+        });
+    }
+
+    DimTotalsAcc {
+        session: (total_sessions as i64, trunc_sessions),
+        content: (total_contents as i64, trunc_contents),
+        country: (total_countries as i64, trunc_countries),
+        asn: (total_asns as i64, trunc_asns),
+    }
+}
+
+pub fn write_cmcd_summary(
+    batches: &[&RecordBatch],
+    window_start_s: i64,
+) -> Result<Vec<u8>, String> {
+    let mut unfiltered = PivotAgg::default();
+    let mut status_aggs: FastMap<i64, PivotAgg> = FastMap::default();
+    let mut saw_cmcd_row = false;
+    let mut all_sid_captured = true;
+    let mut all_status_captured = true;
+    let mut sid_reqs: i64 = 0;
+
+    for batch in batches {
+        let ts_ms_col = NumCol::new(batch, "ts_ms");
+        let ts_col: Option<&TimestampMillisecondArray> = batch
+            .column_by_name("timestamp")
+            .and_then(|c| c.as_any().downcast_ref());
+
+        let source_col = col::<StringArray>(batch, "_fla_source_fields_v1");
+        let status_col = NumCol::new(batch, "status");
+        let sid_col = col::<StringArray>(batch, "cmcd_sid");
+        let cid_col = col::<StringArray>(batch, "cmcd_cid");
+        let br_col = NumCol::new(batch, "cmcd_br");
+        let tb_col = NumCol::new(batch, "cmcd_tb");
+        let bl_col = NumCol::new(batch, "cmcd_bl");
+        let bs_col = BoolCol::new(batch, "cmcd_bs");
+        let mtp_col = NumCol::new(batch, "cmcd_mtp");
+        let ot_col = col::<StringArray>(batch, "cmcd_ot");
+        let sf_col = col::<StringArray>(batch, "cmcd_sf");
+        let st_col = col::<StringArray>(batch, "cmcd_st");
+        let su_col = BoolCol::new(batch, "cmcd_su");
+
+        let geo_country_col = col::<StringArray>(batch, "geo_country");
+        let country_col = col::<StringArray>(batch, "country");
+        let client_asn_col = NumCol::new(batch, "client_asn");
+        let asn_col = NumCol::new(batch, "asn");
+        let as_name_col = col::<StringArray>(batch, "as_name");
+
+        let ttfb_ms_col = NumCol::new(batch, "ttfb_ms");
+        let ttfb_col = NumCol::new(batch, "ttfb");
+        let time_elapsed_usec_col = NumCol::new(batch, "time_elapsed_usec");
+        let elapsed_col = NumCol::new(batch, "elapsed");
+
+        for i in 0..batch.num_rows() {
+            let sid = get_non_empty_str(sid_col, i);
+            let br = br_col.as_ref().and_then(|c| c.get(i));
+            let bl = bl_col.as_ref().and_then(|c| c.get(i));
+            let ot = get_non_empty_str(ot_col, i);
+            if sid.is_none() && br.is_none() && bl.is_none() && ot.is_none() {
+                continue;
+            }
+            saw_cmcd_row = true;
+            let marker = cell(source_col, i);
+            all_sid_captured &= sid.is_some() || marker.is_some_and(source_marker_has_cmcd_sid);
+            all_status_captured &= status_col.is_some();
+            if sid.is_some() {
+                sid_reqs += 1;
+            }
+
+            let ts_ms = ts_ms_col
+                .as_ref()
+                .and_then(|c| c.get_i64(i))
+                .or_else(|| ts_col.and_then(|c| c.is_valid(i).then(|| c.value(i))))
+                .unwrap_or(window_start_s * 1000);
+            let su = su_col.as_ref().and_then(|c| c.get(i));
+            let ttfb_ms = (su == Some(true))
+                .then(|| {
+                    ttfb_ms_col
+                        .as_ref()
+                        .and_then(|c| c.get(i))
+                        .or_else(|| ttfb_col.as_ref().and_then(|c| c.get(i)).map(|v| v * 1000.0))
+                        .or_else(|| {
+                            time_elapsed_usec_col
+                                .as_ref()
+                                .and_then(|c| c.get(i))
+                                .map(|v| v / 1000.0)
+                        })
+                        .or_else(|| {
+                            elapsed_col
+                                .as_ref()
+                                .and_then(|c| c.get(i))
+                                .map(|v| v / 1000.0)
+                        })
+                })
+                .flatten();
+            let input = RowInput {
+                ts_ms,
+                bucket5: ts_ms - ts_ms.rem_euclid(SERIES_STEP_MS),
+                sid_non_empty: sid,
+                sid_hash: sid.map(super::hll::hash),
+                cid: get_non_empty_str(cid_col, i),
+                br,
+                tb: tb_col.as_ref().and_then(|c| c.get(i)),
+                bl,
+                bs: bs_col.as_ref().and_then(|c| c.get(i)),
+                mtp: mtp_col.as_ref().and_then(|c| c.get(i)),
+                ot_non_empty: ot,
+                sf: get_non_empty_str(sf_col, i),
+                has_st: get_non_empty_str(st_col, i).is_some(),
+                su,
+                country: get_non_empty_str(geo_country_col, i)
+                    .or_else(|| get_non_empty_str(country_col, i)),
+                asn: client_asn_col
+                    .as_ref()
+                    .and_then(|c| c.get_i64(i))
+                    .or_else(|| asn_col.as_ref().and_then(|c| c.get_i64(i))),
+                as_name: get_non_empty_str(as_name_col, i),
+                ttfb_ms,
+            };
+            unfiltered.record(&input);
+            if all_status_captured {
+                if let Some(status) = status_col.as_ref().and_then(|c| c.get_i64(i)) {
+                    status_aggs.entry(status).or_default().record(&input);
+                }
+            }
+        }
+    }
+
+    let br_reqs = unfiltered.br_reqs;
+    let st_reqs = unfiltered.st_reqs;
+    let mut rows: Vec<RowOut> = Vec::new();
+    emit_pivot_rows(
+        unfiltered, None, SESSION_K, CONTENT_K, COUNTRY_K, ASN_K, &mut rows,
+    );
 
     if saw_cmcd_row {
         if all_sid_captured {
@@ -914,6 +1070,64 @@ pub fn write_cmcd_summary(
             reqs: Some(st_reqs),
             ..Default::default()
         });
+
+        if all_status_captured {
+            let (kept_statuses, total_statuses, trunc_statuses) = top_keys(
+                status_aggs.iter().map(|(s, a)| (*s, a.reqs)),
+                STATUS_PIVOT_K,
+            );
+            rows.push(RowOut {
+                kind: "totals".into(),
+                key: Some("status_pivot".into()),
+                truncated: Some(trunc_statuses),
+                reqs: Some(total_statuses as i64),
+                ..Default::default()
+            });
+            rows.push(RowOut {
+                kind: "dim_totals".into(),
+                key: Some("status_pivot".into()),
+                truncated: Some(false),
+                reqs: Some(total_statuses as i64),
+                ..Default::default()
+            });
+            let mut s_totals = DimTotalsAcc::default();
+            for st in kept_statuses {
+                if let Some(agg) = status_aggs.remove(&st) {
+                    let st_str = st.to_string();
+                    let d = emit_pivot_rows(
+                        agg,
+                        Some(&st_str),
+                        S_SESSION_K,
+                        S_CONTENT_K,
+                        S_COUNTRY_K,
+                        S_ASN_K,
+                        &mut rows,
+                    );
+                    s_totals.session.0 += d.session.0;
+                    s_totals.session.1 |= d.session.1;
+                    s_totals.content.0 += d.content.0;
+                    s_totals.content.1 |= d.content.1;
+                    s_totals.country.0 += d.country.0;
+                    s_totals.country.1 |= d.country.1;
+                    s_totals.asn.0 += d.asn.0;
+                    s_totals.asn.1 |= d.asn.1;
+                }
+            }
+            for (name, (reqs, trunc)) in [
+                ("s_session", s_totals.session),
+                ("s_content", s_totals.content),
+                ("s_country", s_totals.country),
+                ("s_asn", s_totals.asn),
+            ] {
+                rows.push(RowOut {
+                    kind: "totals".into(),
+                    key: Some(name.into()),
+                    truncated: Some(trunc),
+                    reqs: Some(reqs),
+                    ..Default::default()
+                });
+            }
+        }
     }
 
     let batch = build_batch(&rows)?;
@@ -1331,7 +1545,9 @@ impl BundleAcc {
     }
 
     /// Applies the memory caps: per kind, the rows with the most requests (then the smallest key)
-    /// stay. Buckets are bounded by time and never cut.
+    /// stay. Buckets and low-cardinality status-pivot dimensions are never cut by `BUNDLE_ROW_CAP`;
+    /// status-pivoted high-cardinality dimensions are capped per status, and distinct statuses
+    /// above `BUNDLE_STATUS_PIVOT_CAP` drop the lowest-request statuses.
     pub fn prune(&mut self) {
         if self.sessions.len() > BUNDLE_SESSION_CAP {
             let mut ranked: Vec<(Reverse<i64>, String)> = self
@@ -1345,13 +1561,78 @@ impl BundleAcc {
             }
             self.totals.entry("session".into()).or_default().0 = true;
         }
+        let mut status_bucket_reqs: BTreeMap<String, i64> = BTreeMap::new();
+        let mut all_statuses: BTreeSet<String> = BTreeSet::new();
+        for ((kind, _, key), row) in &self.rows {
+            if is_status_pivot_kind(kind) {
+                if let Some((st, _)) = key.as_deref().and_then(decode_status_key) {
+                    if kind == "s_bucket" {
+                        *status_bucket_reqs.entry(st.clone()).or_default() += row.reqs.unwrap_or(0);
+                    }
+                    all_statuses.insert(st);
+                }
+            }
+        }
+        if all_statuses.len() > BUNDLE_STATUS_PIVOT_CAP {
+            let (kept, total_statuses, _) = top_keys(
+                all_statuses.into_iter().map(|st| {
+                    let reqs = status_bucket_reqs.get(&st).copied().unwrap_or(0);
+                    (st, reqs)
+                }),
+                BUNDLE_STATUS_PIVOT_CAP,
+            );
+            let kept_set: BTreeSet<String> = kept.into_iter().collect();
+            self.rows.retain(|(kind, _, key), _| {
+                !is_status_pivot_kind(kind)
+                    || key
+                        .as_deref()
+                        .and_then(decode_status_key)
+                        .is_some_and(|(st, _)| kept_set.contains(&st))
+            });
+            let t = self.totals.entry("status_pivot".into()).or_default();
+            t.0 = true;
+            t.1 = t.1.max(total_statuses as i64);
+        }
+        for (target_kind, cap) in [
+            ("s_session", S_SESSION_K),
+            ("s_content", S_CONTENT_K),
+            ("s_country", S_COUNTRY_K),
+            ("s_asn", S_ASN_K),
+        ] {
+            let mut by_status: BTreeMap<String, Vec<(Reverse<i64>, RowKey)>> = BTreeMap::new();
+            for (k, row) in &self.rows {
+                if k.0 == target_kind {
+                    if let Some((st, _)) = k.2.as_deref().and_then(decode_status_key) {
+                        by_status
+                            .entry(st)
+                            .or_default()
+                            .push((Reverse(row.reqs.unwrap_or(0)), k.clone()));
+                    }
+                }
+            }
+            let mut pruned_any = false;
+            for mut ranked in by_status.into_values() {
+                if ranked.len() > cap {
+                    ranked.select_nth_unstable(cap);
+                    for (_, k) in &ranked[cap..] {
+                        self.rows.remove(k);
+                    }
+                    pruned_any = true;
+                }
+            }
+            if pruned_any {
+                self.totals.entry(target_kind.into()).or_default().0 = true;
+            }
+        }
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
         for (kind, _, _) in self.rows.keys() {
             *counts.entry(kind.as_str()).or_default() += 1;
         }
         let over: Vec<String> = counts
             .into_iter()
-            .filter(|(kind, n)| *kind != "bucket" && *n > BUNDLE_ROW_CAP)
+            .filter(|(kind, n)| {
+                *kind != "bucket" && !is_status_pivot_kind(kind) && *n > BUNDLE_ROW_CAP
+            })
             .map(|(kind, _)| kind.to_owned())
             .collect();
         for kind in over {
@@ -1371,13 +1652,24 @@ impl BundleAcc {
 
     /// The merged rows as a CMCD summary Parquet file.
     pub fn write(&self) -> Result<Vec<u8>, String> {
+        let has_status_pivot = self.sources > 0
+            && self
+                .dim_totals
+                .get("status_pivot")
+                .is_some_and(|(count, _)| *count == self.sources);
         let mut kept: BTreeMap<&str, i64> = BTreeMap::new();
         for (kind, _, _) in self.rows.keys() {
+            if !has_status_pivot && is_status_pivot_kind(kind) {
+                continue;
+            }
             *kept.entry(kind.as_str()).or_default() += 1;
         }
         kept.insert("session", self.sessions.len() as i64);
         let mut out = Vec::with_capacity(self.rows.len() + self.sessions.len() + 8);
         for (name, (truncated, reqs)) in &self.totals {
+            if !has_status_pivot && (name == "status_pivot" || is_status_pivot_kind(name)) {
+                continue;
+            }
             out.push(RowOut {
                 kind: "totals".into(),
                 key: Some(name.clone()),
@@ -1408,6 +1700,9 @@ impl BundleAcc {
             });
         }
         for ((kind, bucket, key), row) in &self.rows {
+            if !has_status_pivot && is_status_pivot_kind(kind) {
+                continue;
+            }
             let mut o = RowOut {
                 kind: kind.clone(),
                 bucket: *bucket,
@@ -1588,5 +1883,672 @@ mod tests {
             }
         }
         assert_eq!(non_totals_rows, 0);
+    }
+
+    struct CmcdRowSpec<'a> {
+        ts_ms: i64,
+        status: Option<i64>,
+        sid: Option<&'a str>,
+        cid: Option<&'a str>,
+        br: Option<f64>,
+        tb: Option<f64>,
+        bl: Option<f64>,
+        bs: Option<bool>,
+        mtp: Option<f64>,
+        ot: Option<&'a str>,
+        sf: Option<&'a str>,
+        st: Option<&'a str>,
+        su: Option<bool>,
+        geo_country: Option<&'a str>,
+        client_asn: Option<i64>,
+        as_name: Option<&'a str>,
+        ttfb_ms: Option<f64>,
+        marker: Option<&'a str>,
+    }
+
+    fn make_cmcd_batch(rows: &[CmcdRowSpec<'_>], include_status: bool) -> RecordBatch {
+        let mut fields = vec![
+            Field::new("ts_ms", DataType::Int64, true),
+            Field::new("cmcd_sid", DataType::Utf8, true),
+            Field::new("cmcd_cid", DataType::Utf8, true),
+            Field::new("cmcd_br", DataType::Float64, true),
+            Field::new("cmcd_tb", DataType::Float64, true),
+            Field::new("cmcd_bl", DataType::Float64, true),
+            Field::new("cmcd_bs", DataType::Boolean, true),
+            Field::new("cmcd_mtp", DataType::Float64, true),
+            Field::new("cmcd_ot", DataType::Utf8, true),
+            Field::new("cmcd_sf", DataType::Utf8, true),
+            Field::new("cmcd_st", DataType::Utf8, true),
+            Field::new("cmcd_su", DataType::Boolean, true),
+            Field::new("geo_country", DataType::Utf8, true),
+            Field::new("client_asn", DataType::Int64, true),
+            Field::new("as_name", DataType::Utf8, true),
+            Field::new("ttfb_ms", DataType::Float64, true),
+            Field::new("_fla_source_fields_v1", DataType::Utf8, true),
+        ];
+        let mut cols: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| Some(r.ts_ms)).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.sid).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.cid).collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(
+                rows.iter().map(|r| r.br).collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(
+                rows.iter().map(|r| r.tb).collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(
+                rows.iter().map(|r| r.bl).collect::<Vec<_>>(),
+            )),
+            Arc::new(BooleanArray::from(
+                rows.iter().map(|r| r.bs).collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(
+                rows.iter().map(|r| r.mtp).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.ot).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.sf).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.st).collect::<Vec<_>>(),
+            )),
+            Arc::new(BooleanArray::from(
+                rows.iter().map(|r| r.su).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.geo_country).collect::<Vec<_>>(),
+            )),
+            Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.client_asn).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.as_name).collect::<Vec<_>>(),
+            )),
+            Arc::new(Float64Array::from(
+                rows.iter().map(|r| r.ttfb_ms).collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(
+                rows.iter().map(|r| r.marker).collect::<Vec<_>>(),
+            )),
+        ];
+        if include_status {
+            fields.push(Field::new("status", DataType::Int64, true));
+            cols.push(Arc::new(Int64Array::from(
+                rows.iter().map(|r| r.status).collect::<Vec<_>>(),
+            )));
+        }
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap()
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum Val {
+        Null,
+        Bool(bool),
+        I64(i64),
+        F64(u64),
+        Str(String),
+        Bin(Vec<u8>),
+    }
+
+    type DecodedRow = BTreeMap<String, Val>;
+
+    fn decode_summary_rows(bytes: &[u8]) -> BTreeMap<RowKey, DecodedRow> {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut out = BTreeMap::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let kind = col::<StringArray>(&batch, "kind").unwrap();
+            let bucket = col::<Int64Array>(&batch, "bucket");
+            let key = col::<StringArray>(&batch, "key");
+            for i in 0..batch.num_rows() {
+                let rk = (
+                    kind.value(i).to_owned(),
+                    opt_i(bucket, i),
+                    cell(key, i).map(str::to_owned),
+                );
+                let mut row = DecodedRow::new();
+                for (col_idx, field) in batch.schema().fields().iter().enumerate() {
+                    let name = field.name().clone();
+                    if matches!(name.as_str(), "kind" | "bucket" | "key") {
+                        continue;
+                    }
+                    let c = batch.column(col_idx);
+                    let v = if c.is_null(i) {
+                        Val::Null
+                    } else {
+                        match field.data_type() {
+                            DataType::Boolean => Val::Bool(
+                                c.as_any().downcast_ref::<BooleanArray>().unwrap().value(i),
+                            ),
+                            DataType::Int64 => {
+                                Val::I64(c.as_any().downcast_ref::<Int64Array>().unwrap().value(i))
+                            }
+                            DataType::Float64 => Val::F64(
+                                c.as_any()
+                                    .downcast_ref::<Float64Array>()
+                                    .unwrap()
+                                    .value(i)
+                                    .to_bits(),
+                            ),
+                            DataType::Utf8 => Val::Str(
+                                c.as_any()
+                                    .downcast_ref::<StringArray>()
+                                    .unwrap()
+                                    .value(i)
+                                    .to_owned(),
+                            ),
+                            DataType::Binary => Val::Bin(
+                                c.as_any()
+                                    .downcast_ref::<arrow_array::BinaryArray>()
+                                    .unwrap()
+                                    .value(i)
+                                    .to_vec(),
+                            ),
+                            other => panic!("unexpected type {other:?}"),
+                        }
+                    };
+                    row.insert(name, v);
+                }
+                assert!(out.insert(rk, row).is_none(), "duplicate RowKey in summary");
+            }
+        }
+        out
+    }
+
+    fn row_spec<'a>(ts_ms: i64, status: Option<i64>, sid: &'a str) -> CmcdRowSpec<'a> {
+        CmcdRowSpec {
+            ts_ms,
+            status,
+            sid: Some(sid),
+            cid: None,
+            br: None,
+            tb: None,
+            bl: None,
+            bs: None,
+            mtp: None,
+            ot: None,
+            sf: None,
+            st: None,
+            su: None,
+            geo_country: None,
+            client_asn: None,
+            as_name: None,
+            ttfb_ms: None,
+            marker: None,
+        }
+    }
+
+    #[test]
+    fn status_pivot_round_trip_matches_filtered_unfiltered_summary() {
+        assert_eq!(schema().fields().len(), 47);
+        assert_eq!(CMCD_SUMMARY_VERSION, "1");
+
+        let t0 = 1_800_000_000_000i64;
+        let all_specs = vec![
+            CmcdRowSpec {
+                ts_ms: t0 + 1_000,
+                status: Some(200),
+                sid: Some("s\"1"),
+                cid: Some("cid\"a"),
+                br: Some(2500.0),
+                tb: Some(5000.0),
+                bl: Some(4000.0),
+                bs: Some(false),
+                mtp: Some(8000.0),
+                ot: Some("v"),
+                sf: Some("h"),
+                st: Some("v"),
+                su: Some(true),
+                geo_country: Some("US"),
+                client_asn: Some(13335),
+                as_name: Some("ZetaNet"),
+                ttfb_ms: Some(42.5),
+                marker: None,
+            },
+            CmcdRowSpec {
+                ts_ms: t0 + 301_000,
+                status: Some(200),
+                sid: Some("s\"1"),
+                cid: Some("cid\"a"),
+                br: Some(1500.0),
+                tb: Some(5000.0),
+                bl: Some(1000.0),
+                bs: Some(true),
+                mtp: Some(6000.0),
+                ot: Some("v"),
+                sf: Some("h"),
+                st: Some("l"),
+                su: Some(false),
+                geo_country: Some("US"),
+                client_asn: Some(13335),
+                as_name: Some("AlphaNet"),
+                ttfb_ms: None,
+                marker: None,
+            },
+            CmcdRowSpec {
+                ts_ms: t0 + 5_000,
+                status: Some(404),
+                sid: Some("s404"),
+                cid: None,
+                br: None,
+                tb: None,
+                bl: Some(500.0),
+                bs: None,
+                mtp: None,
+                ot: Some("a"),
+                sf: Some("d"),
+                st: None,
+                su: None,
+                geo_country: Some("CA"),
+                client_asn: Some(15169),
+                as_name: Some("Example"),
+                ttfb_ms: None,
+                marker: None,
+            },
+            CmcdRowSpec {
+                ts_ms: t0 + 9_000,
+                status: None,
+                sid: Some("snull"),
+                cid: None,
+                br: Some(900.0),
+                tb: None,
+                bl: None,
+                bs: None,
+                mtp: None,
+                ot: Some("v"),
+                sf: None,
+                st: None,
+                su: None,
+                geo_country: None,
+                client_asn: None,
+                as_name: None,
+                ttfb_ms: None,
+                marker: None,
+            },
+        ];
+
+        let full_batch = make_cmcd_batch(&all_specs, true);
+        let full_bytes = write_cmcd_summary(&[&full_batch], 1_800_000_000).unwrap();
+        let full_rows = decode_summary_rows(&full_bytes);
+        assert_eq!(
+            full_rows[&("dim_totals".into(), None, Some("status_pivot".into()))]["reqs"],
+            Val::I64(2)
+        );
+        assert_eq!(
+            full_rows[&("totals".into(), None, Some("status_pivot".into()))]["truncated"],
+            Val::Bool(false)
+        );
+        assert_eq!(
+            full_rows[&("totals".into(), None, Some("status_pivot".into()))]["reqs"],
+            Val::I64(2)
+        );
+        assert_eq!(
+            full_rows[&(
+                "s_dim_totals".into(),
+                None,
+                Some(encode_status_key("200", "bitrate_ladder"))
+            )]["reqs"],
+            Val::I64(2)
+        );
+        assert_eq!(
+            full_rows[&(
+                "s_dim_totals".into(),
+                None,
+                Some(encode_status_key("200", "stream_type_dist"))
+            )]["reqs"],
+            Val::I64(2)
+        );
+        assert_eq!(
+            full_rows[&(
+                "s_dim_totals".into(),
+                None,
+                Some(encode_status_key("404", "bitrate_ladder"))
+            )]["reqs"],
+            Val::I64(0)
+        );
+        assert_eq!(
+            full_rows[&(
+                "s_dim_totals".into(),
+                None,
+                Some(encode_status_key("404", "stream_type_dist"))
+            )]["reqs"],
+            Val::I64(0)
+        );
+
+        for target_status in [200i64, 404i64] {
+            let status_str = target_status.to_string();
+            let filtered_specs: Vec<_> = all_specs
+                .iter()
+                .filter(|r| r.status == Some(target_status))
+                .map(|r| CmcdRowSpec { ..*r })
+                .collect();
+            let filtered_batch = make_cmcd_batch(&filtered_specs, true);
+            let filtered_bytes = write_cmcd_summary(&[&filtered_batch], 1_800_000_000).unwrap();
+            let filtered_rows = decode_summary_rows(&filtered_bytes);
+
+            let expected: BTreeMap<RowKey, DecodedRow> = filtered_rows
+                .into_iter()
+                .filter(|((kind, _, _), _)| {
+                    matches!(
+                        kind.as_str(),
+                        "bucket" | "session" | "content" | "country" | "asn" | "ot" | "sf"
+                    )
+                })
+                .collect();
+            let actual: BTreeMap<RowKey, DecodedRow> = full_rows
+                .iter()
+                .filter_map(|((kind, bucket, key), row)| {
+                    if !matches!(
+                        kind.as_str(),
+                        "s_bucket"
+                            | "s_session"
+                            | "s_content"
+                            | "s_country"
+                            | "s_asn"
+                            | "s_ot"
+                            | "s_sf"
+                    ) {
+                        return None;
+                    }
+                    let (st, orig) = decode_status_key(key.as_deref()?)?;
+                    if st != status_str {
+                        return None;
+                    }
+                    let mapped_kind = kind[2..].to_owned();
+                    let mapped_key = (mapped_kind != "bucket").then_some(orig);
+                    Some(((mapped_kind, *bucket, mapped_key), row.clone()))
+                })
+                .collect();
+            assert_eq!(actual.len(), expected.len());
+            for (rk, exp_row) in &expected {
+                let act_row = &actual[rk];
+                for (col_name, exp_val) in exp_row {
+                    assert_eq!(
+                        &act_row[col_name], exp_val,
+                        "status {target_status} {rk:?} {col_name}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            full_rows[&(
+                "s_asn".into(),
+                None,
+                Some(encode_status_key("200", "13335"))
+            )]["label"],
+            Val::Str("AlphaNet".into())
+        );
+
+        let no_status_batch = make_cmcd_batch(&all_specs, false);
+        let no_status_bytes = write_cmcd_summary(&[&no_status_batch], 1_800_000_000).unwrap();
+        let no_status_rows = decode_summary_rows(&no_status_bytes);
+        assert!(!no_status_rows.contains_key(&(
+            "dim_totals".into(),
+            None,
+            Some("status_pivot".into())
+        )));
+        assert!(!no_status_rows.contains_key(&(
+            "totals".into(),
+            None,
+            Some("status_pivot".into())
+        )));
+        assert!(no_status_rows
+            .keys()
+            .all(|(k, _, _)| !is_status_pivot_kind(k)));
+
+        // Mixed batch (one with status column, one without) omits status pivot.
+        let mixed_bytes =
+            write_cmcd_summary(&[&full_batch, &no_status_batch], 1_800_000_000).unwrap();
+        let mixed_rows = decode_summary_rows(&mixed_bytes);
+        assert!(!mixed_rows.contains_key(&(
+            "dim_totals".into(),
+            None,
+            Some("status_pivot".into())
+        )));
+        assert!(mixed_rows.keys().all(|(k, _, _)| !is_status_pivot_kind(k)));
+    }
+
+    #[test]
+    fn status_pivot_enforces_per_window_and_bundle_caps() {
+        let t0 = 1_800_000_000_000i64;
+
+        // Per-window STATUS_PIVOT_K = 16 cap.
+        let mut many_statuses = Vec::new();
+        for s in 0..(STATUS_PIVOT_K + 2) {
+            let code = 200 + s as i64;
+            let count = if s < STATUS_PIVOT_K { 2 } else { 1 };
+            for j in 0..count {
+                many_statuses.push(row_spec(t0 + j, Some(code), "s1"));
+            }
+        }
+        let status_cap_batch = make_cmcd_batch(&many_statuses, true);
+        let status_cap_bytes = write_cmcd_summary(&[&status_cap_batch], 1_800_000_000).unwrap();
+        let status_cap_rows = decode_summary_rows(&status_cap_bytes);
+        assert_eq!(
+            status_cap_rows[&("totals".into(), None, Some("status_pivot".into()))]["truncated"],
+            Val::Bool(true)
+        );
+        assert_eq!(
+            status_cap_rows[&("totals".into(), None, Some("status_pivot".into()))]["reqs"],
+            Val::I64((STATUS_PIVOT_K + 2) as i64)
+        );
+        let kept_status_buckets = status_cap_rows
+            .keys()
+            .filter(|(k, _, _)| k == "s_bucket")
+            .count();
+        assert_eq!(kept_status_buckets, STATUS_PIVOT_K);
+
+        // Per-window per-status dimension caps keep unfiltered dims intact and status_pivot untruncated.
+        let sids: Vec<String> = (0..505).map(|i| format!("sid-{i:04}")).collect();
+        let cids: Vec<String> = (0..105).map(|i| format!("cid-{i:04}")).collect();
+        let countries: Vec<String> = (0..55).map(|i| format!("C{i:02}")).collect();
+        let mut dim_cap_specs = Vec::new();
+        for i in 0..505 {
+            dim_cap_specs.push(CmcdRowSpec {
+                cid: Some(&cids[i % 105]),
+                geo_country: Some(&countries[i % 55]),
+                client_asn: Some(1000 + (i % 55) as i64),
+                ..row_spec(t0 + i as i64, Some(200), &sids[i])
+            });
+        }
+        let dim_cap_batch = make_cmcd_batch(&dim_cap_specs, true);
+        let dim_cap_bytes = write_cmcd_summary(&[&dim_cap_batch], 1_800_000_000).unwrap();
+        let dim_cap_rows = decode_summary_rows(&dim_cap_bytes);
+        assert_eq!(
+            dim_cap_rows[&("totals".into(), None, Some("status_pivot".into()))]["truncated"],
+            Val::Bool(false)
+        );
+        for (kind, cap, total) in [
+            ("s_session", S_SESSION_K, 505),
+            ("s_content", S_CONTENT_K, 105),
+            ("s_country", S_COUNTRY_K, 55),
+            ("s_asn", S_ASN_K, 55),
+        ] {
+            assert_eq!(
+                dim_cap_rows.keys().filter(|(k, _, _)| k == kind).count(),
+                cap
+            );
+            assert_eq!(
+                dim_cap_rows[&("totals".into(), None, Some(kind.into()))]["truncated"],
+                Val::Bool(true)
+            );
+            assert_eq!(
+                dim_cap_rows[&("totals".into(), None, Some(kind.into()))]["reqs"],
+                Val::I64(total)
+            );
+        }
+        assert_eq!(
+            dim_cap_rows
+                .keys()
+                .filter(|(k, _, _)| k == "session")
+                .count(),
+            505
+        );
+        assert_eq!(
+            dim_cap_rows[&("totals".into(), None, Some("session".into()))]["truncated"],
+            Val::Bool(false)
+        );
+
+        // BundleAcc::prune enforces per-status caps without mixing statuses or dropping s_bucket.
+        let mut acc = BundleAcc::default();
+        let sids_a: Vec<String> = (0..300).map(|i| format!("a-{i:04}")).collect();
+        let sids_b: Vec<String> = (0..300).map(|i| format!("b-{i:04}")).collect();
+        let cids_a: Vec<String> = (0..60).map(|i| format!("ca-{i:03}")).collect();
+        let cids_b: Vec<String> = (0..60).map(|i| format!("cb-{i:03}")).collect();
+        let ctry_a: Vec<String> = (0..30).map(|i| format!("A{i:02}")).collect();
+        let ctry_b: Vec<String> = (0..30).map(|i| format!("B{i:02}")).collect();
+        let specs_a: Vec<_> = (0..300)
+            .map(|i| CmcdRowSpec {
+                cid: Some(&cids_a[i % 60]),
+                geo_country: Some(&ctry_a[i % 30]),
+                client_asn: Some(1000 + (i % 30) as i64),
+                ..row_spec(t0 + i as i64, Some(200), &sids_a[i])
+            })
+            .chain((0..250).map(|i| row_spec(t0 + i as i64, Some(404), &sids_a[i])))
+            .collect();
+        let specs_b: Vec<_> = (0..300)
+            .map(|i| CmcdRowSpec {
+                cid: Some(&cids_b[i % 60]),
+                geo_country: Some(&ctry_b[i % 30]),
+                client_asn: Some(2000 + (i % 30) as i64),
+                ..row_spec(t0 + i as i64, Some(200), &sids_b[i])
+            })
+            .collect();
+        let win_a = write_cmcd_summary(&[&make_cmcd_batch(&specs_a, true)], 1_800_000_000).unwrap();
+        let win_b = write_cmcd_summary(&[&make_cmcd_batch(&specs_b, true)], 1_800_000_000).unwrap();
+        acc.fold(win_a).unwrap();
+        acc.fold(win_b).unwrap();
+        // Verify s_bucket survives prune even past BUNDLE_ROW_CAP.
+        for extra in 0..(BUNDLE_ROW_CAP + 5) {
+            let bucket = t0 + (extra as i64 + 1) * SERIES_STEP_MS;
+            acc.rows
+                .entry((
+                    "s_bucket".into(),
+                    Some(bucket),
+                    Some(encode_status_key("200", "")),
+                ))
+                .or_default()
+                .reqs = Some(1);
+        }
+        acc.prune();
+        let pruned_rows = decode_summary_rows(&acc.write().unwrap());
+        let count_for = |kind: &str, st: &str| {
+            pruned_rows
+                .keys()
+                .filter(|(k, _, key)| {
+                    k == kind
+                        && key
+                            .as_deref()
+                            .and_then(decode_status_key)
+                            .is_some_and(|(s, _)| s == st)
+                })
+                .count()
+        };
+        assert_eq!(count_for("s_session", "200"), S_SESSION_K);
+        assert_eq!(count_for("s_session", "404"), 250);
+        assert_eq!(count_for("s_content", "200"), S_CONTENT_K);
+        assert_eq!(count_for("s_country", "200"), S_COUNTRY_K);
+        assert_eq!(count_for("s_asn", "200"), S_ASN_K);
+        assert_eq!(count_for("s_bucket", "200"), BUNDLE_ROW_CAP + 6);
+        assert_eq!(
+            pruned_rows[&("totals".into(), None, Some("s_session".into()))]["truncated"],
+            Val::Bool(true)
+        );
+        assert_eq!(
+            pruned_rows[&("totals".into(), None, Some("status_pivot".into()))]["truncated"],
+            Val::Bool(false)
+        );
+
+        // BundleAcc::prune drops lowest-request statuses past BUNDLE_STATUS_PIVOT_CAP.
+        let mut status_acc = BundleAcc::default();
+        let mut win_sources = Vec::new();
+        for batch_idx in 0..6 {
+            let mut batch_specs = Vec::new();
+            for offset in 0..11 {
+                let code = 200 + (batch_idx * 11 + offset) as i64;
+                let reps = if batch_idx == 5 && offset >= 9 { 1 } else { 3 };
+                for j in 0..reps {
+                    batch_specs.push(row_spec(t0 + j, Some(code), "s1"));
+                }
+            }
+            win_sources.push(
+                write_cmcd_summary(&[&make_cmcd_batch(&batch_specs, true)], 1_800_000_000).unwrap(),
+            );
+        }
+        for src in win_sources {
+            status_acc.fold(src).unwrap();
+            status_acc.prune();
+        }
+        let capped_rows = decode_summary_rows(&status_acc.write().unwrap());
+        let kept_statuses: BTreeSet<String> = capped_rows
+            .keys()
+            .filter_map(|(k, _, key)| {
+                (k == "s_bucket")
+                    .then(|| decode_status_key(key.as_deref()?))
+                    .flatten()
+                    .map(|(st, _)| st)
+            })
+            .collect();
+        assert_eq!(kept_statuses.len(), BUNDLE_STATUS_PIVOT_CAP);
+        assert!(!kept_statuses.contains("264"));
+        assert!(!kept_statuses.contains("265"));
+        assert!(capped_rows.keys().all(|(k, _, key)| {
+            !is_status_pivot_kind(k)
+                || decode_status_key(key.as_deref().unwrap())
+                    .is_some_and(|(st, _)| kept_statuses.contains(&st))
+        }));
+        assert_eq!(
+            capped_rows[&("totals".into(), None, Some("status_pivot".into()))]["truncated"],
+            Val::Bool(true)
+        );
+        assert_eq!(
+            capped_rows[&("totals".into(), None, Some("status_pivot".into()))]["reqs"],
+            Val::I64(66)
+        );
+    }
+
+    #[test]
+    fn mixed_old_and_new_bundle_merge_drops_status_pivot() {
+        let t0 = 1_800_000_000_000i64;
+        let specs = [CmcdRowSpec {
+            br: Some(2000.0),
+            ..row_spec(t0 + 1_000, Some(200), "s1")
+        }];
+        let new_win = write_cmcd_summary(&[&make_cmcd_batch(&specs, true)], 1_800_000_000).unwrap();
+        let old_win =
+            write_cmcd_summary(&[&make_cmcd_batch(&specs, false)], 1_800_000_000).unwrap();
+
+        for sources in [
+            vec![new_win.as_slice(), old_win.as_slice()],
+            vec![old_win.as_slice(), new_win.as_slice()],
+        ] {
+            let merged = merge_windows(&sources).unwrap();
+            let rows = decode_summary_rows(&merged);
+            assert!(rows.contains_key(&("dim_totals".into(), None, Some("bitrate_ladder".into()))));
+            assert!(!rows.contains_key(&("dim_totals".into(), None, Some("status_pivot".into()))));
+            assert!(!rows.contains_key(&("totals".into(), None, Some("status_pivot".into()))));
+            assert!(rows.keys().all(|(k, _, _)| !is_status_pivot_kind(k)));
+            assert!(rows.keys().all(|(k, _, key)| {
+                k != "totals"
+                    || !key
+                        .as_deref()
+                        .is_some_and(|name| is_status_pivot_kind(name))
+            }));
+            assert_eq!(
+                rows[&("bucket".into(), Some(t0), None)]["reqs"],
+                Val::I64(2)
+            );
+        }
     }
 }

@@ -1608,17 +1608,23 @@ describe("security +status:<val> PIVOT_FIELDS slices", () => {
   ];
   const STATUS_200_FILTER = { status: { mode: "include" as const, values: ["200"] } };
   const RAW_ONLY_SECTIONS: SecuritySectionName[] = [
+    "verified_bots_ts",
+    "proxies",
+  ];
+  const FILTERED_SEC_ALL_SECTIONS: SecuritySectionName[] = [
+    "ngwaf_verified_bots",
+    "ngwaf_verified_bots_ts",
     "tls_fingerprints",
     "tls_ciphers",
+    "fingerprint_coverage",
     "req_size_dist",
     "conn_reuse_dist",
-    "verified_bots_ts",
     "top_ips_header",
     "wellknown_bots",
     "bot_efficiency",
-    "proxies",
-    "ngwaf_verified_bots",
-    "ngwaf_verified_bots_ts",
+    "proxy_dist",
+    "top_bots",
+    "ipv6_adoption",
   ];
 
   const writePivotRaw = (rows: PivotRow[]): ArrayBuffer =>
@@ -1741,6 +1747,7 @@ describe("security +status:<val> PIVOT_FIELDS slices", () => {
   it("checks securityRollupEligible strictly for +status:<val> slice sections", () => {
     for (const path of ["/api/security/aggregates", "/api/security/bundle"]) {
       expect(securityRollupEligible(path, body({ filters: STATUS_200_FILTER, sections: SLICE_SECTIONS }))).toBe(true);
+      expect(securityRollupEligible(path, body({ filters: STATUS_200_FILTER, sections: FILTERED_SEC_ALL_SECTIONS }))).toBe(true);
       expect(securityRollupEligible(path, body({ filters: STATUS_200_FILTER, sections: ["proxy_dist"] }))).toBe(true);
       for (const rawSection of RAW_ONLY_SECTIONS) {
         expect(securityRollupEligible(path, body({ filters: STATUS_200_FILTER, sections: [rawSection] })), rawSection).toBe(false);
@@ -2039,5 +2046,387 @@ describe("security-rollup fallback diagnostics", () => {
     expect(messages.some((m) => m.includes("(custom_field:proxy_type)"))).toBe(true);
     expect(messages.some((m) => m.includes("(custom_field:client_ip)"))).toBe(true);
     expect(messages.some((m) => m.includes("(ref_stem)"))).toBe(true);
+  });
+});
+
+describe("security +status:<val> filtered_sec rollups", () => {
+  afterEach(() => {
+    clearSecurityRollupCache();
+  });
+
+  const STATUS_200 = { status: { mode: "include", values: ["200"] } };
+  const WAF_PLUS_CIPHERS: SecuritySectionName[] = [
+    "ngwaf_verified_bots",
+    "ngwaf_verified_bots_ts",
+    "wellknown_bots",
+    "bot_efficiency",
+    "tls_fingerprints",
+    "tls_ciphers",
+    "fingerprint_coverage",
+    "req_size_dist",
+    "top_ips_header",
+    "ipv6_adoption",
+    "proxy_dist",
+    "conn_reuse_dist",
+    "top_bots",
+  ];
+
+  type SecFullRow = {
+    ts: number;
+    status: number | null;
+    ip: string | null;
+    resp_bytes: number;
+    hdr: number | null;
+    conn: number | null;
+    ua: string | null;
+    referer: string | null;
+    tls: string | null;
+    cipher: string | null;
+    ptype: string | null;
+    v6: boolean | null;
+  };
+
+  const writeFullRaw = (rows: SecFullRow[]): ArrayBuffer =>
+    parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: rows.map((r) => new Date(r.ts)) },
+        { name: "ts_ms", type: "INT64", data: rows.map((r) => BigInt(r.ts)) },
+        { name: "status", type: "INT64", data: rows.map((r) => (r.status === null ? null : BigInt(r.status))) },
+        { name: "ip", type: "STRING", data: rows.map((r) => r.ip) },
+        { name: "resp_bytes", type: "INT64", data: rows.map((r) => BigInt(r.resp_bytes)) },
+        { name: "req_header_bytes", type: "INT64", data: rows.map((r) => (r.hdr === null ? null : BigInt(r.hdr))) },
+        { name: "conn_requests", type: "INT64", data: rows.map((r) => (r.conn === null ? null : BigInt(r.conn))) },
+        { name: "ua", type: "STRING", data: rows.map((r) => r.ua) },
+        { name: "referer", type: "STRING", data: rows.map((r) => r.referer) },
+        { name: "tls_ciphers_sha", type: "STRING", data: rows.map((r) => r.tls) },
+        { name: "tls_cipher", type: "STRING", data: rows.map((r) => r.cipher) },
+        { name: "p_type", type: "STRING", data: rows.map((r) => r.ptype) },
+        { name: "is_ipv6", type: "BOOLEAN", data: rows.map((r) => r.v6) },
+      ],
+    });
+
+  const writeFilteredSecSummary = (
+    rows: SecFullRow[],
+    bucketMsVal: number,
+    options: { cutFields?: readonly string[]; omitFilteredSec?: boolean; customFields?: readonly string[] } = {},
+  ): ArrayBuffer => {
+    const { cutFields = [], omitFilteredSec = false, customFields = [] } = options;
+    type Rec = {
+      bundle: string;
+      bucket: number;
+      pivot: string | null;
+      pivot_value: string | null;
+      field: string | null;
+      value: string | null;
+      truncated: boolean | null;
+      count: number | null;
+      requests: number | null;
+      resp_bytes_sum: number | null;
+      total_bandwidth_bytes: number | null;
+      value_max: number | null;
+      ip_sketch: Uint8Array | null;
+    };
+    const base = (): Rec => ({
+      bundle: "", bucket: bucketMsVal, pivot: null, pivot_value: null, field: null, value: null,
+      truncated: null, count: null, requests: null, resp_bytes_sum: null, total_bandwidth_bytes: null,
+      value_max: null, ip_sketch: null,
+    });
+    const out: Rec[] = [];
+    const byStatus = new Map<string, SecFullRow[]>();
+    for (const r of rows) {
+      if (r.status === null) continue;
+      const k = String(r.status);
+      const list = byStatus.get(k) ?? [];
+      list.push(r);
+      byStatus.set(k, list);
+    }
+    const nonNullCount = [...byStatus.values()].reduce((s, list) => s + list.length, 0);
+    out.push({ ...base(), bundle: "pivot_totals", pivot: "status", count: nonNullCount, truncated: false });
+    for (const [st, list] of byStatus) {
+      out.push({ ...base(), bundle: "slice_overview", pivot: "status", pivot_value: st, requests: list.length });
+      const mins = new Map<number, number>();
+      for (const r of list) {
+        const m = Math.floor(r.ts / 60_000) * 60_000;
+        mins.set(m, (mins.get(m) ?? 0) + 1);
+      }
+      for (const [m, n] of mins) {
+        out.push({ ...base(), bundle: "slice_ts", bucket: m, pivot: "status", pivot_value: st, requests: n });
+      }
+      const getters: [string, (r: SecFullRow) => string | null][] = [
+        ["tls_ciphers_sha", (r) => r.tls],
+        ["tls_cipher", (r) => r.cipher],
+        ["p_type", (r) => r.ptype],
+        ["ua", (r) => r.ua],
+        ["is_ipv6", (r) => (r.v6 === null ? null : String(r.v6))],
+      ];
+      for (const [field, get] of getters) {
+        const counts = new Map<string, number>();
+        for (const r of list) {
+          const v = get(r);
+          if (v !== null) counts.set(v, (counts.get(v) ?? 0) + 1);
+        }
+        const total = [...counts.values()].reduce((a, b) => a + b, 0);
+        out.push({ ...base(), bundle: "slice_totals", pivot: "status", pivot_value: st, field, count: total, truncated: false });
+        for (const [v, n] of counts) {
+          out.push({ ...base(), bundle: "slice_fields", pivot: "status", pivot_value: st, field, value: v, count: n });
+        }
+      }
+    }
+    for (const cf of customFields) {
+      out.push({ ...base(), bundle: "field_totals", field: cf, count: rows.length, truncated: false });
+    }
+    if (!omitFilteredSec) {
+      const cutSet = new Set(cutFields);
+      const emitTotal = (field: string, total: number) =>
+        out.push({ ...base(), bundle: "dim_totals", field, value: "filtered_sec", requests: total, truncated: cutSet.has(field) });
+      const ov = new Map<string, { reqs: number; bw: number }>();
+      const hdrBins = new Map<string, number>();
+      const crBins = new Map<string, number>();
+      const headerIp = new Map<string, number>();
+      const botUa = new Map<string, { bytes: number; reqs: number; withIp: number }>();
+      const shaIp = new Map<string, Hll>();
+      const cipherIp = new Map<string, Hll>();
+      const refIp = new Map<string, Hll>();
+      for (const [st, list] of byStatus) {
+        for (const r of list) {
+          const o = ov.get(st) ?? { reqs: 0, bw: 0 };
+          o.reqs += 1;
+          o.bw += r.resp_bytes;
+          ov.set(st, o);
+          if (r.hdr !== null) {
+            const label = r.hdr <= 256 ? "0-256B" : r.hdr <= 1024 ? "256B-1KB" : r.hdr <= 4096 ? "1KB-4KB" : r.hdr <= 8192 ? "4KB-8KB" : r.hdr <= 32768 ? "8KB-32KB" : ">32KB";
+            const k = JSON.stringify([st, label]);
+            hdrBins.set(k, (hdrBins.get(k) ?? 0) + 1);
+            if (r.ip) {
+              const hk = JSON.stringify([st, r.ip]);
+              headerIp.set(hk, Math.max(headerIp.get(hk) ?? -Infinity, r.hdr));
+            }
+          }
+          if (r.conn !== null && r.conn > 0) {
+            const label = r.conn <= 1 ? "1 (New)" : r.conn <= 5 ? "2-5" : r.conn <= 20 ? "6-20" : r.conn <= 100 ? "21-100" : ">100";
+            const k = JSON.stringify([st, label]);
+            crBins.set(k, (crBins.get(k) ?? 0) + 1);
+          }
+          if (r.ua) {
+            const uk = JSON.stringify([st, r.ua]);
+            const u = botUa.get(uk) ?? { bytes: 0, reqs: 0, withIp: 0 };
+            u.bytes += r.resp_bytes;
+            u.reqs += 1;
+            if (r.ip) u.withIp += 1;
+            botUa.set(uk, u);
+          }
+          if (r.ip) {
+            if (r.tls) {
+              const sk = JSON.stringify([st, r.tls]);
+              const h = shaIp.get(sk) ?? new Hll();
+              h.add(r.ip);
+              shaIp.set(sk, h);
+            }
+            if (r.cipher) {
+              const ck = JSON.stringify([st, r.cipher]);
+              const h = cipherIp.get(ck) ?? new Hll();
+              h.add(r.ip);
+              cipherIp.set(ck, h);
+            }
+            if (r.referer && r.referer !== "-" && !(r.ua ?? "").toLowerCase().includes("bot")) {
+              const m = /^https?:\/\/(?:www\.)?([^/.:;\s]+)/i.exec(r.referer);
+              if (m) {
+                const rk = JSON.stringify([st, m[1].toLowerCase()]);
+                const h = refIp.get(rk) ?? new Hll();
+                h.add(r.ip);
+                refIp.set(rk, h);
+              }
+            }
+          }
+        }
+      }
+      emitTotal("status:overview_bw", nonNullCount);
+      for (const [st, o] of ov) {
+        out.push({ ...base(), bundle: "filtered_sec", field: "status:overview_bw", value: JSON.stringify([st, ""]), requests: o.reqs, total_bandwidth_bytes: o.bw });
+      }
+      emitTotal("status:req_header_size", [...hdrBins.values()].reduce((a, b) => a + b, 0));
+      for (const [k, n] of hdrBins) out.push({ ...base(), bundle: "filtered_sec", field: "status:req_header_size", value: k, requests: n });
+      emitTotal("status:conn_reuse", [...crBins.values()].reduce((a, b) => a + b, 0));
+      for (const [k, n] of crBins) out.push({ ...base(), bundle: "filtered_sec", field: "status:conn_reuse", value: k, requests: n });
+      emitTotal("status:header_ip", headerIp.size);
+      for (const [k, maxH] of headerIp) out.push({ ...base(), bundle: "filtered_sec", field: "status:header_ip", value: k, value_max: maxH });
+      emitTotal("status:bot_ua", [...botUa.values()].reduce((a, b) => a + b.reqs, 0));
+      for (const [k, u] of botUa) out.push({ ...base(), bundle: "filtered_sec", field: "status:bot_ua", value: k, resp_bytes_sum: u.bytes, requests: u.reqs, count: u.withIp });
+      for (const [field, map] of [
+        ["status:tls_ciphers_sha_ip", shaIp],
+        ["status:tls_cipher_ip", cipherIp],
+        ["status:ref_stem_ip", refIp],
+      ] as const) {
+        emitTotal(field, map.size);
+        for (const [k, h] of map) out.push({ ...base(), bundle: "filtered_sec", field, value: k, requests: 1, count: 1, ip_sketch: h.toBytes() });
+      }
+    }
+    return parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: out.map((r) => r.bundle) },
+        { name: "bucket", type: "TIMESTAMP", data: out.map((r) => new Date(r.bucket)) },
+        { name: "pivot", type: "STRING", data: out.map((r) => r.pivot) },
+        { name: "pivot_value", type: "STRING", data: out.map((r) => r.pivot_value) },
+        { name: "field", type: "STRING", data: out.map((r) => r.field) },
+        { name: "value", type: "STRING", data: out.map((r) => r.value) },
+        { name: "truncated", type: "BOOLEAN", data: out.map((r) => r.truncated) },
+        { name: "count", type: "INT64", data: out.map((r) => (r.count === null ? null : BigInt(r.count))) },
+        { name: "requests", type: "INT64", data: out.map((r) => (r.requests === null ? null : BigInt(r.requests))) },
+        { name: "resp_bytes_sum", type: "INT64", data: out.map((r) => (r.resp_bytes_sum === null ? null : BigInt(r.resp_bytes_sum))) },
+        { name: "total_bandwidth_bytes", type: "INT64", data: out.map((r) => (r.total_bandwidth_bytes === null ? null : BigInt(r.total_bandwidth_bytes))) },
+        { name: "value_max", type: "INT64", data: out.map((r) => (r.value_max === null ? null : BigInt(r.value_max))) },
+        { name: "ip_sketch", type: "BYTE_ARRAY", data: out.map((r) => r.ip_sketch) },
+      ],
+    });
+  };
+
+  it("matches raw DuckDB on +status:200 across WAF_ACTIVITY_SECTIONS + tls_ciphers and preserves fallback rules", async () => {
+    const h0 = Date.UTC(2027, 0, 18, 0, 0, 0);
+    const h1 = h0 + HOUR;
+    const h2 = h0 + 2 * HOUR;
+    const start = new Date(h0).toISOString();
+    const end = new Date(h2).toISOString();
+    const h0Rows: SecFullRow[] = [
+      { ts: h0 + 60_000, status: 200, ip: "10.0.0.1", resp_bytes: 500, hdr: 120, conn: 1, ua: "Mozilla/5.0", referer: "https://www.google.com/search?q=1", tls: "sha-1", cipher: "TLS_AES_128_GCM_SHA256", ptype: "vpn", v6: true },
+      { ts: h0 + 120_000, status: 200, ip: "10.0.0.2", resp_bytes: 1200, hdr: 2048, conn: 4, ua: "Mozilla/5.0", referer: "https://www.google.com/search?q=2", tls: "sha-1", cipher: "TLS_AES_128_GCM_SHA256", ptype: "tor", v6: false },
+      { ts: h0 + 180_000, status: 200, ip: "10.0.0.3", resp_bytes: 800, hdr: 40000, conn: 150, ua: "Googlebot/2.1", referer: null, tls: "sha-2", cipher: "TLS_CHACHA20_POLY1305_SHA256", ptype: "", v6: null },
+      { ts: h0 + 240_000, status: 200, ip: null, resp_bytes: 100, hdr: 0, conn: 0, ua: "Googlebot/2.1", referer: null, tls: "", cipher: "", ptype: null, v6: true },
+      { ts: h0 + 300_000, status: 404, ip: "10.9.9.9", resp_bytes: 99999, hdr: 65000, conn: 200, ua: "BadBot/1.0", referer: "https://evil.example/", tls: "sha-404", cipher: "TLS_AES_256_GCM_SHA384", ptype: "hosting", v6: false },
+    ];
+    const h1Rows: SecFullRow[] = [
+      { ts: h1 + 60_000, status: 200, ip: "10.0.0.4", resp_bytes: 700, hdr: 9000, conn: 12, ua: "bingbot/2.0", referer: null, tls: "sha-1", cipher: "TLS_AES_128_GCM_SHA256", ptype: "vpn", v6: false },
+      { ts: h1 + 120_000, status: 500, ip: "10.8.8.8", resp_bytes: 5000, hdr: 50000, conn: 50, ua: "Scanner/1.0", referer: null, tls: "sha-500", cipher: "TLS_AES_256_GCM_SHA384", ptype: "vpn", v6: true },
+    ];
+    const raw0 = writeFullRaw(h0Rows);
+    const raw1 = writeFullRaw(h1Rows);
+    const rawFiles: ManifestFile[] = [
+      { key: "raw/h0.parquet", start: new Date(h0).toISOString(), end: new Date(h1).toISOString(), size: raw0.byteLength, rows: h0Rows.length },
+      { key: "raw/h1.parquet", start: new Date(h1).toISOString(), end: new Date(h2).toISOString(), size: raw1.byteLength, rows: h1Rows.length },
+    ];
+    const buffers: Record<string, ArrayBuffer> = {
+      "raw/h0.parquet": raw0,
+      "raw/h1.parquet": raw1,
+    };
+    const rawOut = await withRaw(buffers, rawFiles, (read) =>
+      executeSecurityAggregates(
+        { start_time: start, end_time: end, filters: STATUS_200, sections: WAF_PLUS_CIPHERS },
+        read,
+      ),
+    );
+    expect(rawOut.ngwaf_verified_bots).toEqual([]);
+    expect(rawOut.ngwaf_verified_bots_ts).toEqual([]);
+
+    const sum0 = writeFilteredSecSummary(h0Rows, h0);
+    const sum1 = writeFilteredSecSummary(h1Rows, h1);
+    const sumFiles: ManifestFile[] = [
+      { key: "processed/summary_bundle/request/year=2027/month=01/day=18/hour_bundle=00-c1-n5-h1.parquet", start: new Date(h0).toISOString(), end: new Date(h1).toISOString(), size: sum0.byteLength, rows: h0Rows.length, kind: "hour", sources: 1 },
+      { key: "processed/summary_bundle/request/year=2027/month=01/day=18/hour_bundle=01-c1-n2-h1.parquet", start: new Date(h1).toISOString(), end: new Date(h2).toISOString(), size: sum1.byteLength, rows: h1Rows.length, kind: "hour", sources: 1 },
+    ];
+    const mkSource = (s0: ArrayBuffer, s1: ArrayBuffer) =>
+      fixtureSource(
+        [fixturePage(rawFiles)],
+        { ...buffers, [sumFiles[0].key]: s0, [sumFiles[1].key]: s1 },
+        { json: [], files: [] },
+        [fixturePage(sumFiles)],
+      );
+    const got = (await securityFromRollup(
+      PATH,
+      { start_time: start, end_time: end, filters: STATUS_200, sections: WAF_PLUS_CIPHERS },
+      mkSource(sum0, sum1),
+    )) as (SecurityAggregatesResponse & { rollup: { approximate: string[]; lower_bound: string[] } }) | null;
+    expect(got).not.toBeNull();
+    expect(got).not.toHaveProperty("ngwaf_verified_bots");
+    expect(got).not.toHaveProperty("ngwaf_verified_bots_ts");
+    expect(got!.tls_fingerprints).toEqual(rawOut.tls_fingerprints);
+    expect(got!.tls_ciphers).toEqual(rawOut.tls_ciphers);
+    expect(got!.fingerprint_coverage).toEqual(rawOut.fingerprint_coverage);
+    expect(got!.req_size_dist).toEqual(rawOut.req_size_dist);
+    expect(got!.conn_reuse_dist).toEqual(rawOut.conn_reuse_dist);
+    expect(got!.top_ips_header).toEqual(rawOut.top_ips_header);
+    expect(got!.wellknown_bots).toEqual(rawOut.wellknown_bots);
+    expect(got!.bot_efficiency).toEqual(rawOut.bot_efficiency);
+    expect(got!.proxy_dist).toEqual(rawOut.proxy_dist);
+    expect(got!.ipv6_adoption).toEqual(rawOut.ipv6_adoption);
+    expect(got!.bots).toEqual(rawOut.bots);
+    expect(got!.rollup.approximate).toEqual([
+      "tls_fingerprints.ip_count",
+      "tls_ciphers.ip_count",
+      "bot_efficiency.referrals",
+    ]);
+    expect(got!.rollup.lower_bound).toEqual([]);
+
+    // Older summary lacking filtered_sec falls back to null.
+    const oldBuf = writeFilteredSecSummary(h1Rows, h1, { omitFilteredSec: true });
+    expect(await securityFromRollup(
+      PATH,
+      { start_time: start, end_time: end, filters: STATUS_200, sections: WAF_PLUS_CIPHERS },
+      mkSource(sum0, oldBuf),
+    )).toBeNull();
+
+    // Truncated no-overflow fields fall back cleanly.
+    for (const cutField of ["status:overview_bw", "status:req_header_size", "status:conn_reuse", "status:tls_ciphers_sha_ip", "status:tls_cipher_ip"]) {
+      const cutBuf = writeFilteredSecSummary(h1Rows, h1, { cutFields: [cutField] });
+      expect(
+        await securityFromRollup(
+          PATH,
+          { start_time: start, end_time: end, filters: STATUS_200, sections: WAF_PLUS_CIPHERS },
+          mkSource(sum0, cutBuf),
+        ),
+        cutField,
+      ).toBeNull();
+    }
+
+    // Truncated status:bot_ua marks lower_bound; truncated status:header_ip stays exact.
+    const botCutBuf = writeFilteredSecSummary(h1Rows, h1, { cutFields: ["status:bot_ua", "status:header_ip"] });
+    const botCutOut = (await securityFromRollup(
+      PATH,
+      { start_time: start, end_time: end, filters: STATUS_200, sections: ["top_ips_header", "wellknown_bots", "bot_efficiency"] },
+      mkSource(sum0, botCutBuf),
+    )) as (SecurityAggregatesResponse & { rollup: { lower_bound: string[] } }) | null;
+    expect(botCutOut).not.toBeNull();
+    expect(botCutOut!.top_ips_header).toEqual(rawOut.top_ips_header);
+    expect(botCutOut!.rollup.lower_bound).toEqual(["wellknown_bots", "bot_efficiency"]);
+
+    // Custom client_ip still refuses rollup serving.
+    const customIpBuf = writeFilteredSecSummary(h1Rows, h1, { customFields: ["client_ip"] });
+    expect(await securityFromRollup(
+      PATH,
+      { start_time: start, end_time: end, filters: STATUS_200, sections: ["top_ips_header"] },
+      mkSource(sum0, customIpBuf),
+    )).toBeNull();
+
+    // Residual window path matches raw as well and cuts when >16 statuses exist.
+    const residualOut = await readSecurityResidual(
+      {
+        fetchFile: async (key) => ({ bytes: (key === "raw/h0.parquet" ? raw0 : raw1).slice(0), cached: true }),
+      },
+      rawFiles,
+      h0,
+      h2,
+      undefined,
+      new AbortController().signal,
+      () => {},
+    );
+    expect(residualOut).toHaveLength(2);
+    expect(residualOut[0].summary.filteredSec?.overview.get("200")).toEqual({ requests: 4, bandwidth: 2600 });
+    expect(residualOut[0].summary.filteredSec?.reqHeaderBins.get("200")?.get("0-256B")).toBe(2);
+    expect(residualOut[0].summary.groupsCut.has("filtered_sec/status:overview_bw")).toBe(false);
+
+    const manyStatusRows: SecFullRow[] = Array.from({ length: 17 }, (_, idx) => ({
+      ts: h0 + idx * 1000, status: 200 + idx, ip: `10.0.0.${idx}`, resp_bytes: 100, hdr: 100, conn: 1,
+      ua: "Mozilla/5.0", referer: null, tls: "sha-1", cipher: "TLS_AES_128_GCM_SHA256", ptype: null, v6: false,
+    }));
+    const manyRaw = writeFullRaw(manyStatusRows);
+    const manyRes = await readSecurityResidual(
+      { fetchFile: async () => ({ bytes: manyRaw.slice(0), cached: true }) },
+      [{ key: "raw/many.parquet", start: new Date(h0).toISOString(), end: new Date(h1).toISOString(), size: manyRaw.byteLength, rows: manyStatusRows.length }],
+      h0,
+      h1,
+      undefined,
+      new AbortController().signal,
+      () => {},
+    );
+    expect(manyRes[0].summary.groupsCut.has("filtered_sec/status:overview_bw")).toBe(true);
   });
 });

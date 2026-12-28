@@ -173,21 +173,54 @@ afterEach(() => {
 });
 
 describe("cmcdRollupEligible", () => {
-  it("accepts default and >= 300s buckets with empty filters and non-residual sections", () => {
+  it("accepts default and >= 300s buckets with empty filters or a single exact +status include filter and non-residual sections", () => {
     expect(cmcdRollupEligible({})).toBe(true);
     expect(cmcdRollupEligible({ bucket_seconds: 300 })).toBe(true);
     expect(cmcdRollupEligible({ bucket_seconds: 900 })).toBe(true);
     expect(cmcdRollupEligible({ filters: { country: { mode: "include", values: [] } } })).toBe(true);
     expect(cmcdRollupEligible({ filters: { filter_mode: "and" } as never })).toBe(true);
+    expect(cmcdRollupEligible({ filters: { status: { mode: "include", values: ["200"] } } })).toBe(true);
+    expect(cmcdRollupEligible({ filters: { status: { mode: "include", values: ["0"] } } })).toBe(true);
+    expect(
+      cmcdRollupEligible({
+        filters: {
+          filter_mode: "and",
+          status: { mode: "include", values: ["200"] },
+          country: { mode: "include", values: [] },
+        } as never,
+      }),
+    ).toBe(true);
     expect(cmcdRollupEligible({ sections: ["overview", "sessions_ts", "top_content"] })).toBe(true);
     expect(cmcdRollupEligible({ sections: [] })).toBe(true);
   });
 
-  it("rejects active filters, custom_filters, residual sections, and buckets below 300s", () => {
+  it("rejects multi-filters, negations, wildcards, non-status filters, custom_filters, residual sections, and buckets below 300s", () => {
     expect(cmcdRollupEligible({ filters: { country: { mode: "include", values: ["US"] } } })).toBe(false);
+    expect(cmcdRollupEligible({ filters: { pop: { mode: "include", values: ["IAD"] } } })).toBe(false);
+    expect(cmcdRollupEligible({ filters: { status: { mode: "include", values: ["200", "206"] } } })).toBe(false);
+    expect(cmcdRollupEligible({ filters: { status: { mode: "exclude", values: ["200"] } } })).toBe(false);
+    expect(cmcdRollupEligible({ filters: { status: { mode: "include", values: ["20*"] } } })).toBe(false);
+    expect(cmcdRollupEligible({ filters: { status: { mode: "include", values: ["0200"] } } })).toBe(false);
+    expect(cmcdRollupEligible({ filters: { status: { mode: "include", values: ["abc"] } } })).toBe(false);
+    expect(
+      cmcdRollupEligible({
+        filters: {
+          status: { mode: "include", values: ["200"] },
+          country: { mode: "include", values: ["US"] },
+        },
+      }),
+    ).toBe(false);
+    expect(
+      cmcdRollupEligible({
+        filters: { status: { mode: "include", values: ["200"] } },
+        custom_filters: { response_1: { mode: "include", values: ["vip"] } },
+      }),
+    ).toBe(false);
     expect(cmcdRollupEligible({ custom_filters: { response_1: { mode: "include", values: ["vip"] } } })).toBe(false);
+    expect(cmcdRollupEligible({ filters: { status: { mode: "include", values: ["200"] } }, sections: ["bitrate_ladder"] })).toBe(false);
     expect(cmcdRollupEligible({ sections: ["bitrate_ladder"] })).toBe(false);
     expect(cmcdRollupEligible({ sections: ["overview", "stream_type_dist"] })).toBe(false);
+    expect(cmcdRollupEligible({ filters: { status: { mode: "include", values: ["200"] } }, bucket_seconds: 60 })).toBe(false);
     expect(cmcdRollupEligible({ bucket_seconds: 299 })).toBe(false);
     expect(cmcdRollupEligible({ bucket_seconds: 0 })).toBe(false);
     expect(cmcdRollupEligible({ bucket_seconds: -60 })).toBe(false);
@@ -1070,5 +1103,257 @@ describe("cmcdFromRollup single-pass Parquet decode and fetch identity", () => {
     expect(rawCol?.[0]).toBeInstanceOf(Uint8Array);
     expect(Array.from(rawCol?.[0] as Uint8Array)).toEqual([0xff, 0xfe, 0x00, 0x80]);
     expect(rawCol?.[1]).toBeNull();
+  });
+});
+
+describe("cmcdFromRollup status pivot", () => {
+  const status200Filter = { status: { mode: "include" as const, values: ["200"] } };
+  const sKey = (status: string, orig: string) => JSON.stringify([status, orig]);
+
+  function status200Rows(): Array<Record<string, unknown>> {
+    return [
+      simpleBucketRow(T0, 3, {
+        sid_hll: hllBytes(["s\"1", "s2"]),
+        rebuffer_events: 1,
+        rebuffer_sid_hll: hllBytes(["s\"1"]),
+        has_bs: 3,
+        has_su: 1,
+        has_ot: 3,
+        has_bl: 3,
+        has_br: 3,
+        has_mtp: 3,
+        has_cid: 3,
+        br_sum: 9000,
+        br_n: 3,
+        tb_sum: 15000,
+        tb_n: 3,
+        bl_sum: 6000,
+        bl_n: 3,
+        mtp_sum: 24000,
+        mtp_n: 3,
+        v_br_sum: 8000,
+        v_br_n: 2,
+        v_tb_sum: 10000,
+        v_tb_n: 2,
+        v_bl_sum: 5000,
+        v_bl_n: 2,
+        util_sum: 1.6,
+        util_n: 2,
+        util_all_sum: 1.8,
+        util_all_n: 3,
+        startup_requests: 1,
+        su_bl_sum: 1200,
+        su_bl_n: 1,
+        su_ttfb_sum: 50,
+        su_ttfb_n: 1,
+        v_bl_hist: histBytes([2000, 3000]),
+        bl_hist: histBytes([1000, 2000, 3000]),
+        v_mtp_hist: histBytes([7000, 9000]),
+        mtp_hist: histBytes([7000, 8000, 9000]),
+        min_ts: T0 + 1000,
+        max_ts: T0 + 31_000,
+      }),
+      { kind: "session", key: "s\"1", reqs: 2, first_ts: T0 + 1000, last_ts: T0 + 31_000 },
+      { kind: "session", key: "s2", reqs: 1, first_ts: T0 + 2000, last_ts: T0 + 62_000 },
+      {
+        kind: "content",
+        key: "cid\"a",
+        reqs: 3,
+        sid_hll: hllBytes(["s\"1", "s2"]),
+        rebuffer_sid_hll: hllBytes(["s\"1"]),
+        has_bs: 3,
+        v_br_sum: 8000,
+        v_br_n: 2,
+        br_sum: 9000,
+        br_n: 3,
+        v_bl_sum: 5000,
+        v_bl_n: 2,
+        bl_sum: 6000,
+        bl_n: 3,
+      },
+      {
+        kind: "country",
+        key: "US",
+        reqs: 3,
+        sid_hll: hllBytes(["s\"1", "s2"]),
+        rebuffer_events: 1,
+        rebuffer_sid_hll: hllBytes(["s\"1"]),
+        has_bs: 3,
+        v_mtp_hist: histBytes([7000, 9000]),
+        mtp_hist: histBytes([7000, 8000, 9000]),
+      },
+      {
+        kind: "asn",
+        key: "13335",
+        label: "Cloudflare",
+        reqs: 3,
+        sid_hll: hllBytes(["s\"1", "s2"]),
+        rebuffer_events: 1,
+        rebuffer_sid_hll: hllBytes(["s\"1"]),
+        has_bs: 3,
+        v_br_sum: 8000,
+        v_br_n: 2,
+        br_sum: 9000,
+        br_n: 3,
+        v_bl_sum: 5000,
+        v_bl_n: 2,
+        bl_sum: 6000,
+        bl_n: 3,
+        mtp_sum: 24000,
+        mtp_n: 3,
+      },
+      { kind: "ot", key: "v", reqs: 2 },
+      { kind: "ot", key: "a", reqs: 1 },
+      { kind: "sf", key: "h", reqs: 3, sid_hll: hllBytes(["s\"1", "s2"]) },
+    ];
+  }
+
+  function toStatusRows(status: string, baseRows: Array<Record<string, unknown>>) {
+    return baseRows.map((row) => ({
+      ...row,
+      kind: `s_${String(row.kind)}`,
+      key: sKey(status, row.kind === "bucket" ? "" : String(row.key)),
+    }));
+  }
+
+  it("matches unfiltered aggregation restricted to +status:200 and reuses the decoded file cache", async () => {
+    const unfilteredKey = "processed/request/cmcd_summary/unfiltered-200.parquet";
+    const pivotedKey = "processed/request/cmcd_summary/pivoted.parquet";
+    const base200 = status200Rows();
+    const unfilteredBuf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 3 },
+      { kind: "dim_totals", key: "bitrate_ladder", reqs: 0 },
+      { kind: "dim_totals", key: "stream_type_dist", reqs: 0 },
+      ...base200,
+    ]);
+    const pivotedBuf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 99 },
+      { kind: "dim_totals", key: "status_pivot", reqs: 2 },
+      { kind: "totals", key: "status_pivot", reqs: 2, truncated: false },
+      { kind: "totals", key: "s_session", reqs: 10, truncated: true },
+      // Decoy unfiltered and status 404 rows that must be ignored for +status:200.
+      simpleBucketRow(T0, 99, { sid_hll: hllBytes(["decoy"]), has_ot: 99, has_br: 99 }),
+      { kind: "ot", key: "v", reqs: 99 },
+      { kind: "s_bucket", bucket: T0, key: sKey("404", ""), reqs: 10, sid_hll: hllBytes(["s404"]) },
+      { kind: "s_ot", key: sKey("404", "v"), reqs: 10 },
+      { kind: "s_dim_totals", key: sKey("200", "bitrate_ladder"), reqs: 0 },
+      { kind: "s_dim_totals", key: sKey("200", "stream_type_dist"), reqs: 0 },
+      ...toStatusRows("200", base200),
+    ]);
+
+    const expected = await cmcdFromRollup(
+      rangeParams(),
+      staticSource([makeFile(unfilteredKey)], { [unfilteredKey]: unfilteredBuf }),
+    );
+    const fetchedKeys: string[] = [];
+    const source = staticSource([makeFile(pivotedKey)], { [pivotedKey]: pivotedBuf }, { fetchedKeys });
+    await cmcdFromRollup(rangeParams(), source);
+    const actual = await cmcdFromRollup(rangeParams(T0, T0 + MIN_5, { filters: status200Filter }), source);
+
+    expect(fetchedKeys).toEqual([pivotedKey]);
+    expect(actual).toEqual(expected);
+    expect(isCmcdPartial(actual)).toBe(false);
+  });
+
+  it("handles mixed-file s_dim_totals presence and falls back heuristically when s_dim_totals is omitted", async () => {
+    const k1 = "processed/request/cmcd_summary/sdim-1.parquet";
+    const k2 = "processed/request/cmcd_summary/sdim-2.parquet";
+    const buffers = {
+      [k1]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+        { kind: "dim_totals", key: "status_pivot", reqs: 1 },
+        { kind: "totals", key: "status_pivot", reqs: 1, truncated: false },
+        { kind: "s_bucket", bucket: T0, key: sKey("200", ""), reqs: 1, sid_hll: hllBytes(["s1"]), has_br: 1 },
+        { kind: "s_sf", key: sKey("200", "h"), reqs: 1, sid_hll: hllBytes(["s1"]) },
+        { kind: "s_dim_totals", key: sKey("200", "bitrate_ladder"), reqs: 0 },
+        { kind: "s_dim_totals", key: sKey("200", "stream_type_dist"), reqs: 0 },
+      ]),
+      // File 2 captured status pivot with only status 404 rows, contributing 0 to status 200.
+      [k2]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+        { kind: "dim_totals", key: "status_pivot", reqs: 1 },
+        { kind: "totals", key: "status_pivot", reqs: 1, truncated: false },
+        { kind: "s_bucket", bucket: T0, key: sKey("404", ""), reqs: 1, sid_hll: hllBytes(["s2"]), has_br: 1 },
+        { kind: "s_dim_totals", key: sKey("404", "bitrate_ladder"), reqs: 1 },
+        { kind: "s_dim_totals", key: sKey("404", "stream_type_dist"), reqs: 1 },
+      ]),
+    };
+
+    const suppressed = await cmcdFromRollup(
+      rangeParams(T0, T0 + MIN_5, { filters: status200Filter }),
+      staticSource([makeFile(k1), makeFile(k2)], buffers),
+    );
+    expect(suppressed).toMatchObject({ partial_sections: [] });
+
+    const heuristicKey = "processed/request/cmcd_summary/sdim-missing.parquet";
+    const heuristicBuf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+      { kind: "dim_totals", key: "status_pivot", reqs: 1 },
+      { kind: "totals", key: "status_pivot", reqs: 1, truncated: false },
+      { kind: "s_bucket", bucket: T0, key: sKey("200", ""), reqs: 1, sid_hll: hllBytes(["s1"]), has_br: 1 },
+      { kind: "s_sf", key: sKey("200", "h"), reqs: 1, sid_hll: hllBytes(["s1"]) },
+    ]);
+    const heuristic = await cmcdFromRollup(
+      rangeParams(T0, T0 + MIN_5, { filters: status200Filter }),
+      staticSource([makeFile(heuristicKey)], { [heuristicKey]: heuristicBuf }),
+    );
+    expect(heuristic).toMatchObject({ partial_sections: ["bitrate_ladder", "stream_type_dist"] });
+  });
+
+  it("returns emptyCmcdAggregates when all files carry an untruncated status_pivot with no matching rows", async () => {
+    const key = "processed/request/cmcd_summary/status-empty.parquet";
+    const buf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+      { kind: "dim_totals", key: "status_pivot", reqs: 1 },
+      { kind: "totals", key: "status_pivot", reqs: 1, truncated: false },
+      { kind: "s_bucket", bucket: T0, key: sKey("404", ""), reqs: 1, sid_hll: hllBytes(["s1"]) },
+    ]);
+    const res = await cmcdFromRollup(
+      rangeParams(T0, T0 + MIN_5, { filters: status200Filter, available: false }),
+      staticSource([makeFile(key)], { [key]: buf }),
+    );
+    expect(res).toEqual(emptyCmcdAggregates(false));
+  });
+
+  it("falls back to null when any file lacks status_pivot or reports status_pivot truncated", async () => {
+    const goodKey = "processed/request/cmcd_summary/status-good.parquet";
+    const oldKey = "processed/request/cmcd_summary/status-old.parquet";
+    const truncKey = "processed/request/cmcd_summary/status-trunc.parquet";
+    const buffers = {
+      [goodKey]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+        { kind: "dim_totals", key: "status_pivot", reqs: 1 },
+        { kind: "totals", key: "status_pivot", reqs: 1, truncated: false },
+        { kind: "s_bucket", bucket: T0, key: sKey("200", ""), reqs: 1, sid_hll: hllBytes(["s1"]) },
+      ]),
+      [oldKey]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+        simpleBucketRow(T0, 1),
+      ]),
+      [truncKey]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+        { kind: "dim_totals", key: "status_pivot", reqs: 17 },
+        { kind: "totals", key: "status_pivot", reqs: 17, truncated: true },
+      ]),
+    };
+
+    expect(
+      await cmcdFromRollup(
+        rangeParams(T0, T0 + MIN_5, { filters: status200Filter }),
+        staticSource([makeFile(goodKey), makeFile(oldKey)], buffers),
+      ),
+    ).toBeNull();
+    expect(
+      await cmcdFromRollup(
+        rangeParams(T0, T0 + MIN_5, { filters: status200Filter }),
+        staticSource([makeFile(goodKey), makeFile(truncKey)], buffers),
+      ),
+    ).toBeNull();
+    expect(
+      await cmcdFromRollup(
+        rangeParams(T0, T0 + MIN_5, { filters: status200Filter }),
+        staticSource([makeFile(truncKey)], buffers),
+      ),
+    ).toBeNull();
   });
 });

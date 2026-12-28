@@ -366,3 +366,94 @@ def test_keyed_page_uses_rollup_ja4_literals_and_retries_inline_on_miss(
     assert len(page_sqls_full) == 1
     assert "{kjd0:String}" in page_sqls_full[0]
     assert "WHERE indexHint(" not in page_sqls_full[0]
+
+
+def test_keyed_rollup_uses_inorder_window_and_single_scan_without_grouparray(
+    services: tuple[_ChdbClient, dict[str, HighScaleService]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    client, by_pool = services
+    span = _WINDOWS["aligned"]
+    _setup_reads(monkeypatch, "v1", "aligned")
+
+    class _SettingsClient:
+        def __init__(self, inner: _ChdbClient) -> None:
+            self._inner = inner
+            self.recorded: list[tuple[str, dict[str, str] | None]] = []
+
+        def execute(
+            self, sql: str, params: dict[str, Any] | None = None, settings: dict[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            self.recorded.append((sql, settings))
+            return self._inner.execute(sql, params)
+
+        def rewrite_publication_fence(self, sql: str, params: dict[str, Any] | None = None) -> str:
+            return self._inner.rewrite_publication_fence(sql, params)  # type: ignore[attr-defined]
+
+    for pool in ("ipv4", "ipv6"):
+        sc = _SettingsClient(client)
+        svc = replace(by_pool[pool], client=sc)  # type: ignore[arg-type]
+        sessions._session_ip_form_cache.clear()
+        expected = _general(by_pool[pool], _request(), span)
+        actual = _page(svc, _request(), span)
+        assert actual == expected
+        page_calls = [(sql, st) for sql, st in sc.recorded if "/* sessions:page */" in sql]
+        assert len(page_calls) == 1
+        sql, st = page_calls[0]
+        assert "rollup_gap_buckets AS (" in sql
+        assert "GROUP BY gap_bucket, has_ip, client_ip, ja4" in sql
+        assert "groupArray(" not in sql
+        assert "v4_gap_buckets" not in sql
+        assert "fromUnixTimestamp64Milli(toInt64(min(b_min_ms))" not in sql
+        assert "lagInFrame(b_max_ms" in sql
+        assert "needs_fallback_row" in sql
+        assert st == {"optimize_aggregation_in_order": "1"}
+
+    # Raw-only short windows do not pass optimize_aggregation_in_order.
+    _setup_reads(monkeypatch, "v1", "short")
+    sc_short = _SettingsClient(client)
+    svc_short = replace(by_pool["ipv4"], client=sc_short)  # type: ignore[arg-type]
+    sessions._session_ip_form_cache.clear()
+    assert _page(svc_short, _request(), _WINDOWS["short"]) == _general(by_pool["ipv4"], _request(), _WINDOWS["short"])
+    short_calls = [(sql, st) for sql, st in sc_short.recorded if "/* sessions:page */" in sql]
+    assert len(short_calls) == 1
+    assert "rollup_gap_buckets AS (" not in short_calls[0][0]
+    assert "groupArray(" not in short_calls[0][0]
+    assert short_calls[0][1] is None
+
+
+def test_multibucket_gap_splits_match_general_across_ip_forms(
+    services: tuple[_ChdbClient, dict[str, HighScaleService]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    client, by_pool = services
+    base_svc = by_pool["ipv4"]
+    sid = f"{_SERVICE_ID}-multisplit"
+    svc = replace(base_svc, service_id=sid, request_watermark=replace(base_svc.request_watermark, service_id=sid))
+    # 5 distinct 30-min buckets per client with 2 breaks (>1800s) -> 3 sessions (sid 1, 2, 3).
+    offsets = [
+        timedelta(minutes=5),
+        timedelta(minutes=34),  # gap 29m -> merges with 5m (session 1)
+        timedelta(minutes=95),  # gap 61m -> session 2
+        timedelta(minutes=124),  # gap 29m -> merges with 95m (session 2)
+        timedelta(minutes=185),  # gap 61m -> session 3
+    ]
+    events = [
+        {"ts": _BASE + off, "client_ip": ip, "ja4": "ms", "whole_second": True}
+        for ip in ("198.51.100.77", "2001:db8::77", "")
+        for off in offsets
+    ]
+    _seed_batch(client._db, sid, "ms-a", events[:8])
+    _seed_batch(client._db, sid, "ms-b", events[7:])
+    _setup_reads(monkeypatch, "v1", "aligned")
+    span = (_BASE, _BASE + timedelta(hours=4))
+    for sort_by in sorted(sessions._INDEX_FAST_SORTS):
+        for sort_dir in ("asc", "desc"):
+            for page, limit in ((1, 3), (2, 3), (3, 3), (4, 3)):
+                req = _request(sort_by, sort_dir, page, limit)
+                expected = _general(svc, req, span)
+                got = _page(svc, req, span)
+                assert got == expected, (sort_by, sort_dir, page, limit)
+                assert got["total"] == 9

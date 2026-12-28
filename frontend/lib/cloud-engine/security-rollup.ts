@@ -83,17 +83,49 @@ const FIELDS = new Set([
   REF_STEM,
 ]);
 const STATUS_PIVOT_SECTIONS = new Set<SecuritySectionName>([
+  "ngwaf_verified_bots",
+  "ngwaf_verified_bots_ts",
+  "tls_fingerprints",
+  "tls_ciphers",
   "fingerprint_coverage",
+  "req_size_dist",
+  "conn_reuse_dist",
+  "top_ips_header",
+  "wellknown_bots",
+  "bot_efficiency",
   "proxy_dist",
   "top_bots",
   "ipv6_adoption",
 ]);
-const SLICE_FIELDS = new Set([TLS, "p_type", "ua", "is_ipv6"]);
+const SLICE_FIELDS = new Set([TLS, "tls_cipher", "p_type", "ua", "is_ipv6"]);
 const SLICE_FIELD_BY_SECTION: Partial<Record<SecuritySectionName, string>> = {
+  tls_fingerprints: TLS,
+  tls_ciphers: "tls_cipher",
   fingerprint_coverage: TLS,
   proxy_dist: "p_type",
   top_bots: "ua",
   ipv6_adoption: "is_ipv6",
+};
+const FILTERED_SEC_FIELDS_BY_SECTION: Partial<Record<SecuritySectionName, readonly string[]>> = {
+  tls_fingerprints: ["status:overview_bw", "status:tls_ciphers_sha_ip"],
+  tls_ciphers: ["status:overview_bw", "status:tls_cipher_ip"],
+  req_size_dist: ["status:overview_bw", "status:req_header_size"],
+  conn_reuse_dist: ["status:overview_bw", "status:conn_reuse"],
+  top_ips_header: ["status:overview_bw", "status:header_ip"],
+  wellknown_bots: ["status:overview_bw", "status:bot_ua"],
+  bot_efficiency: ["status:overview_bw", "status:bot_ua", "status:ref_stem_ip"],
+};
+const FILTERED_SEC_NO_OVERFLOW = new Set([
+  "status:overview_bw",
+  "status:req_header_size",
+  "status:conn_reuse",
+  "status:tls_ciphers_sha_ip",
+  "status:tls_cipher_ip",
+]);
+const FILTERED_SEC_IP_FIELD: Record<string, string> = {
+  "status:tls_ciphers_sha_ip": TLS,
+  "status:tls_cipher_ip": "tls_cipher",
+  "status:ref_stem_ip": REF_STEM,
 };
 const SKETCH_FIELDS = new Set([
   ...GENERATED_CLOUD_IP_SKETCH_FIELDS,
@@ -111,14 +143,14 @@ const IPV6_FALSE = new Set(["0", "false", "f", "no"]);
 const GROUPS = ["overview", "time_series", "bins", "dim_totals", "field_totals", "all_fields"];
 const PROXY_COLUMNS = ["ip", "asn", "rtt_min", "tcp_rtt", "lat_sum", "lon_sum", "pop"];
 const ONLY: Record<string, readonly string[]> = {
-  count: ["all_fields", "field_totals", "field_ip_totals", "bot_ua", "pivot_totals", "slice_totals", "slice_fields"],
-  requests: ["overview", "time_series", "bins", "bot_ua", "proxy", "slice_overview", "slice_ts"],
+  count: ["all_fields", "field_totals", "field_ip_totals", "bot_ua", "pivot_totals", "slice_totals", "slice_fields", "filtered_sec"],
+  requests: ["overview", "time_series", "bins", "bot_ua", "proxy", "slice_overview", "slice_ts", "filtered_sec"],
   pivot: ["pivot_totals", "slice_overview", "slice_ts", "slice_totals", "slice_fields"],
   pivot_value: ["slice_overview", "slice_ts", "slice_totals", "slice_fields"],
-  ip_sketch: ["all_fields_ip"],
-  value_max: ["header_ip"],
-  resp_bytes_sum: ["bot_ua"],
-  total_bandwidth_bytes: ["overview"],
+  ip_sketch: ["all_fields_ip", "filtered_sec"],
+  value_max: ["header_ip", "filtered_sec"],
+  resp_bytes_sum: ["bot_ua", "filtered_sec"],
+  total_bandwidth_bytes: ["overview", "filtered_sec"],
   ip: ["proxy"],
   asn: ["proxy"],
   rtt_min: ["proxy"],
@@ -245,16 +277,71 @@ function statusPivotFilter(body: SecurityRollupBody): string | null {
 }
 
 function statusSliceSummarySpec(sections: readonly string[] | null | undefined): SummarySpec {
-  const groups = new Set<string>(["pivot_totals", "slice_overview", "slice_totals", "slice_fields"]);
-  const columns = new Set<string>(["pivot", "pivot_value", "requests", "count"]);
+  const groups = new Set<string>();
+  const columns = new Set<string>();
   const sliceFields = new Set<string>();
   const expanded = expandSecuritySections(sections);
+  let needSlice = false;
+  let needFilteredSec = false;
+  let needFieldTotals = false;
   for (const section of expanded) {
     const field = SLICE_FIELD_BY_SECTION[section];
-    if (field) sliceFields.add(field);
+    if (field) {
+      needSlice = true;
+      sliceFields.add(field);
+    }
+    if (FILTERED_SEC_FIELDS_BY_SECTION[section]) {
+      needFilteredSec = true;
+    }
+    if (
+      section === "proxy_dist" ||
+      section === "tls_fingerprints" ||
+      section === "tls_ciphers" ||
+      section === "top_ips_header" ||
+      section === "wellknown_bots" ||
+      section === "bot_efficiency"
+    ) {
+      needFieldTotals = true;
+    }
   }
-  if (expanded.has("ipv6_adoption")) groups.add("slice_ts");
-  if (expanded.has("proxy_dist")) groups.add("field_totals");
+  if (needSlice) {
+    groups.add("pivot_totals");
+    groups.add("slice_totals");
+    groups.add("slice_fields");
+    columns.add("pivot");
+    columns.add("pivot_value");
+    columns.add("requests");
+    columns.add("count");
+    if (expanded.has("fingerprint_coverage") || expanded.has("ipv6_adoption")) {
+      groups.add("slice_overview");
+    }
+    if (expanded.has("ipv6_adoption")) groups.add("slice_ts");
+  }
+  if (needFilteredSec) {
+    groups.add("filtered_sec");
+    groups.add("dim_totals");
+    columns.add("requests");
+    if (expanded.has("top_ips_header")) columns.add("value_max");
+    if (expanded.has("wellknown_bots") || expanded.has("bot_efficiency")) {
+      columns.add("resp_bytes_sum");
+      columns.add("count");
+    }
+    if (expanded.has("bot_efficiency")) {
+      columns.add("total_bandwidth_bytes");
+      columns.add("ip_sketch");
+    }
+    if (expanded.has("tls_fingerprints") || expanded.has("tls_ciphers")) {
+      columns.add("count");
+      columns.add("ip_sketch");
+    }
+  }
+  if (needFieldTotals) {
+    groups.add("field_totals");
+    columns.add("count");
+  }
+  if (groups.size === 0) {
+    groups.add("dim_totals");
+  }
   return defineSummarySpec({
     groups: [...groups],
     columns: [...columns],
@@ -289,6 +376,15 @@ export type SecurityPivotSlices = {
   values: Map<string, SecurityPivotSlice>;
 };
 
+export type SecurityFilteredSec = {
+  overview: Map<string, { requests: number; bandwidth: number }>;
+  reqHeaderBins: Map<string, Map<string, number>>;
+  connReuseBins: Map<string, Map<string, number>>;
+  headerIp: Map<string, Map<string, number>>;
+  botUa: Map<string, Map<string, { bytes: number; requests: number; withIp: number }>>;
+  ipSketches: Map<string, Map<string, Map<string, Hll>>>;
+};
+
 /** The security rows of one v3 window summary or bundle. */
 export type SecuritySummary = {
   /** `overview` requests: rows with a timestamp. */
@@ -302,6 +398,8 @@ export type SecuritySummary = {
   totals: Map<string, { count: number; truncated: boolean }>;
   /** `pivot_totals` / `slice_*`: per-pivot-value subsets for servable `PIVOT_FIELDS` sections. */
   slices?: Map<string, SecurityPivotSlices>;
+  /** `filtered_sec`: per-status security breakdowns for `STATUS_PIVOT_SECTIONS`. */
+  filteredSec?: SecurityFilteredSec;
   /** Distinct-IP HLL sketches keyed by summary field name -> field value. */
   ipSketches: Map<string, Map<string, Hll>>;
   /** True when the summary carries `field_ip_totals` provenance rows. */
@@ -331,6 +429,44 @@ export type SecuritySummary = {
 
 const num = (value: unknown) =>
   typeof value === "bigint" ? Number(value) : typeof value === "number" ? value : 0;
+
+function parseStatusPair(raw: unknown): [string, string] | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === "string" &&
+      typeof parsed[1] === "string"
+    ) {
+      return [parsed[0], parsed[1]];
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function getOrCreateMap<K, V>(parent: Map<K, V>, key: K, create: () => V): V {
+  let entry = parent.get(key);
+  if (!entry) {
+    entry = create();
+    parent.set(key, entry);
+  }
+  return entry;
+}
+
+function ensureFilteredSec(out: SecuritySummary): SecurityFilteredSec {
+  return (out.filteredSec ??= {
+    overview: new Map(),
+    reqHeaderBins: new Map(),
+    connReuseBins: new Map(),
+    headerIp: new Map(),
+    botUa: new Map(),
+    ipSketches: new Map(),
+  });
+}
 
 /**
  * Decodes the rows /security reads from a v3 summary (whole, or the parts of
@@ -514,6 +650,67 @@ export async function decodeSecuritySummary(
         slice.fields.set(name, values);
         const key = String(value[i] ?? "");
         values.set(key, (values.get(key) ?? 0) + num(count[i]));
+        break;
+      }
+      case "filtered_sec": {
+        const pair = parseStatusPair(value[i]);
+        if (!pair) break;
+        const [statusKey, dimKey] = pair;
+        const fs = ensureFilteredSec(out);
+        switch (name) {
+          case "status:overview_bw": {
+            const into = fs.overview.get(statusKey) ?? { requests: 0, bandwidth: 0 };
+            into.requests += num(requests[i]);
+            into.bandwidth += num(col("total_bandwidth_bytes")[i]);
+            fs.overview.set(statusKey, into);
+            break;
+          }
+          case "status:req_header_size": {
+            const bins = getOrCreateMap(fs.reqHeaderBins, statusKey, () => new Map<string, number>());
+            bins.set(dimKey, (bins.get(dimKey) ?? 0) + num(requests[i]));
+            break;
+          }
+          case "status:conn_reuse": {
+            const bins = getOrCreateMap(fs.connReuseBins, statusKey, () => new Map<string, number>());
+            bins.set(dimKey, (bins.get(dimKey) ?? 0) + num(requests[i]));
+            break;
+          }
+          case "status:header_ip": {
+            const ips = getOrCreateMap(fs.headerIp, statusKey, () => new Map<string, number>());
+            ips.set(dimKey, Math.max(ips.get(dimKey) ?? -Infinity, num(col("value_max")[i])));
+            break;
+          }
+          case "status:bot_ua": {
+            const uas = getOrCreateMap(
+              fs.botUa,
+              statusKey,
+              () => new Map<string, { bytes: number; requests: number; withIp: number }>(),
+            );
+            const into = uas.get(dimKey) ?? { bytes: 0, requests: 0, withIp: 0 };
+            into.bytes += num(col("resp_bytes_sum")[i]);
+            into.requests += num(requests[i]);
+            into.withIp += num(count[i]);
+            uas.set(dimKey, into);
+            break;
+          }
+          default: {
+            const ipField = FILTERED_SEC_IP_FIELD[name];
+            const blob = sketches[i];
+            if (!ipField || !(blob instanceof Uint8Array)) break;
+            const hll = Hll.fromBytes(blob);
+            if (!hll) return null;
+            const byStatus = getOrCreateMap(
+              fs.ipSketches,
+              ipField,
+              () => new Map<string, Map<string, Hll>>(),
+            );
+            const byVal = getOrCreateMap(byStatus, statusKey, () => new Map<string, Hll>());
+            const held = byVal.get(dimKey);
+            if (held) held.merge(hll);
+            else byVal.set(dimKey, hll);
+            break;
+          }
+        }
         break;
       }
       case "all_fields_ip": {
@@ -1286,22 +1483,100 @@ function proxySample(rollup: SecurityRollup) {
   return { rows: keys.slice(0, PROXY_ROW_LIMIT).map((key) => rows.get(key)!), exact };
 }
 
-function statusSliceRollup(rollup: SecurityRollup, statusValue: string): SecurityRollup | null {
+function statusSliceRollup(
+  rollup: SecurityRollup,
+  statusValue: string,
+  sections: ReadonlySet<SecuritySectionName>,
+): SecurityRollup | null {
+  let needSlice = false;
+  const requiredSecFields = new Set<string>();
+  for (const section of sections) {
+    if (SLICE_FIELD_BY_SECTION[section]) needSlice = true;
+    const secFields = FILTERED_SEC_FIELDS_BY_SECTION[section];
+    if (secFields) {
+      for (const field of secFields) requiredSecFields.add(field);
+    }
+  }
   const files: SecurityRollup["files"] = [];
   for (const entry of rollup.files) {
-    const pivot = entry.summary.slices?.get("status");
+    const s = entry.summary;
+    const pivot = s.slices?.get("status");
     // A truncated pivot cannot prove whether a slice value was dropped in any merged source.
-    if (!pivot || pivot.truncated) return null;
-    const slice = pivot.values.get(statusValue);
+    if (needSlice && (!pivot || pivot.truncated)) return null;
+    for (const field of requiredSecFields) {
+      const groupKey = `filtered_sec/${field}`;
+      if (!s.groups.has(groupKey)) return null;
+      if (FILTERED_SEC_NO_OVERFLOW.has(field) && s.groupsCut.has(groupKey)) return null;
+    }
+    const slice = needSlice ? pivot?.values.get(statusValue) : undefined;
+    const fs = s.filteredSec;
+    const bins = new Map<string, Map<string, Map<number, number>>>();
+    const groups = new Set<string>();
+    const groupsCut = new Set<string>();
+    if (sections.has("req_size_dist")) {
+      const reqBins = fs?.reqHeaderBins.get(statusValue);
+      if (reqBins && reqBins.size > 0) {
+        bins.set(
+          "req_header_size",
+          new Map([...reqBins].map(([label, n]) => [label, new Map([[0, n]])])),
+        );
+      }
+      groups.add("bins/req_header_size");
+    }
+    if (sections.has("conn_reuse_dist")) {
+      const crBins = fs?.connReuseBins.get(statusValue);
+      if (crBins && crBins.size > 0) {
+        bins.set(
+          "conn_reuse",
+          new Map([...crBins].map(([label, n]) => [label, new Map([[0, n]])])),
+        );
+      }
+      groups.add("bins/conn_reuse");
+    }
+    if (sections.has("top_ips_header")) {
+      groups.add("header_ip/ip");
+    }
+    if (sections.has("wellknown_bots") || sections.has("bot_efficiency")) {
+      groups.add("bot_ua/ua");
+      if (s.groupsCut.has("filtered_sec/status:bot_ua")) groupsCut.add("bot_ua/ua");
+    }
+    const ipSketches = new Map<string, Map<string, Hll>>();
+    const ipCoverage = new Map<string, boolean>();
+    if (sections.has("tls_fingerprints")) {
+      ipSketches.set(TLS, fs?.ipSketches.get(TLS)?.get(statusValue) ?? new Map());
+      ipCoverage.set(TLS, true);
+    }
+    if (sections.has("tls_ciphers")) {
+      ipSketches.set("tls_cipher", fs?.ipSketches.get("tls_cipher")?.get(statusValue) ?? new Map());
+      ipCoverage.set("tls_cipher", true);
+    }
+    if (sections.has("bot_efficiency")) {
+      ipSketches.set(REF_STEM, fs?.ipSketches.get(REF_STEM)?.get(statusValue) ?? new Map());
+      groups.add("filtered_sec/status:ref_stem_ip");
+    }
+    const totals = new Map(slice?.totals ?? []);
+    if (sections.has("bot_efficiency") && !totals.has(REF_STEM)) {
+      totals.set(REF_STEM, { count: 0, truncated: false });
+    }
+    const ov = fs?.overview.get(statusValue);
     files.push({
       key: entry.key,
       covers: entry.covers,
       summary: {
-        ...entry.summary,
-        requests: slice?.requests ?? 0,
+        ...s,
+        requests: needSlice ? (slice?.requests ?? 0) : (ov?.requests ?? 0),
         minutes: slice?.minutes ?? [],
+        bins,
+        binsCut: new Set(),
         fields: slice?.fields ?? new Map(),
-        totals: slice?.totals ?? new Map(),
+        totals,
+        ipSketches,
+        ipCoverage,
+        groups,
+        groupsCut,
+        bandwidth: ov?.bandwidth ?? 0,
+        headerIp: fs?.headerIp.get(statusValue) ?? new Map(),
+        botUa: fs?.botUa.get(statusValue) ?? new Map(),
       },
     });
   }
@@ -1334,7 +1609,7 @@ export async function securityAggregatesFromRollup(
   }
   // Raw prefers a custom `client_ip` over `ip` and `proxy_type` over `p_type`; summaries hold only the latter.
   const hasCustomField = (field: string) => rollup.files.some(({ summary }) => summary.totals.has(field));
-  const dataRollup = statusFilter === null ? rollup : statusSliceRollup(rollup, statusFilter);
+  const dataRollup = statusFilter === null ? rollup : statusSliceRollup(rollup, statusFilter, sections);
   if (!dataRollup) {
     warnSecurityFallback("status_slice");
     return null;
