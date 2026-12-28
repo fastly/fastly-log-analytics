@@ -28,6 +28,7 @@ const STALE_BROWSER_EXACT_COVERAGE = "ins_source/!stale_browser:exact_v1";
 export const INSIGHTS_RESIDUAL_FIELDS = [
   "country", "p_type", "method", "referer", "ua", "asn", "cache", "transport", "ip",
   "ost", "waf_sig_ind", "tls_ciphers_sha", "ja4", "ja3", "c_type", "metro", "fastly_error",
+  "ddos_detected",
 ] as const;
 
 export const INSIGHT_DIMENSION_COUNTERS: Readonly<Record<string, string>> = {
@@ -106,7 +107,7 @@ const COLUMNS = [
   "c_type", "c_speed", "metro", "conn_requests", "edge_sid", "delivery_rate", "tcpi_delivery_rate", "tcp_rtt",
   "ploss", "rtt_var", "retrans",
   "resp_bytes", "resp_header_content_encoding", "content_encoding", "req_header_bytes",
-  "fastly_error",
+  "fastly_error", "ddos_detected",
   "_fla_source_fields_v1",
 ];
 
@@ -216,7 +217,7 @@ const isCompressedEncoding = (enc: string): boolean => {
 };
 
 export const INSIGHTS_RESIDUAL: RollupResidual = {
-  id: "insights-residual-v13",
+  id: "insights-residual-v14",
   columns: COLUMNS,
   maxBytes: 256 * 1024 * 1024,
   keys: KEYS,
@@ -266,11 +267,15 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             parquetKind(element, PARQUET_KIND_POLICY),
           ]),
         );
-        const strings = new Set(["ip", "url", "cache", "city", "region", "country", "pop", "server_region", "p_type", "method", "c_type", "c_speed", "ua", "referer", "ja3", "ja4", "edge_sid", "rid", "prid", "fastly_error"]);
+        const strings = new Set([
+          "ip", "url", "cache", "city", "region", "country", "pop", "server_region", "p_type", "method",
+          "c_type", "c_speed", "ua", "referer", "ja3", "ja4", "edge_sid", "rid", "prid", "fastly_error",
+          "waf_sig", "transport", "tls_ciphers_sha", "oip", "resp_vary",
+        ]);
         const covered = new Set([...SOURCE_FIELDS].filter((field) => {
           const kind = kinds.get(field);
           if (field === "timestamp") return kind === "ts";
-          if (field === "edge") return kind === "b";
+          if (field === "edge" || field === "ddos_detected" || field === "is_shield") return kind === "b";
           if (field === "status" || field === "elapsed" || field === "resp_bytes") return kind === "i";
           if (field === "resp_header_content_encoding") return kind === "s" || kinds.get("content_encoding") === "s";
           if (strings.has(field)) return kind === "s";

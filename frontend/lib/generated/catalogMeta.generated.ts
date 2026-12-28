@@ -525,7 +525,10 @@ export const GENERATED_INSIGHT_SUMMARY_CONTRACT: Record<string, GeneratedInsight
     ]
   },
   "ddos_detection_events": {
-    "raw_only": true,
+    "window_only": true,
+    "uncut": [
+      "all_fields/ddos_detected"
+    ],
     "required_fields": [
       "ddos_detected"
     ]

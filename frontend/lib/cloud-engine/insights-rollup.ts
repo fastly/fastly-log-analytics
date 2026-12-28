@@ -185,6 +185,77 @@ export function insightsSchemaUnevaluatedDetectors(rollup: Rollup, fingerprint?:
 /** Detectors that read the `ins_url` hit, miss and pass counts. */
 const URL_CACHE_DETECTORS = ["cache_collapse", "cacheability_regression"];
 
+function hasDdosEvents(rollup: Rollup): boolean {
+  const counts = rollup.fields.get("ddos_detected");
+  if (!counts) return false;
+  for (const [value, count] of counts) {
+    if (count > 0 && value !== "false" && value !== "0" && value !== "") return true;
+  }
+  return false;
+}
+
+function deferredCoverageReason(
+  rollup: Rollup,
+  id: string,
+  requirement: GeneratedInsightSummaryRequirement,
+  range: "baseline" | "window",
+  fingerprint?: "ja3" | "ja4",
+): string | null {
+  if (range === "baseline" && requirement.window_only) return null;
+  if (requirement.raw_only) return "raw_only";
+  const hasGroup = (key: string) => {
+    const [group, field] = key.split("/");
+    return rollupGroup(rollup, group, field) !== null;
+  };
+  const hasSource = (field: string) => rollup.present?.has(`ins_source/${field}`) === true;
+  for (const key of requirement.all ?? []) {
+    if (!hasGroup(key)) return `missing_group:${key}`;
+  }
+  if (range === "window") {
+    for (const key of requirement.window_all ?? []) {
+      if (!hasGroup(key)) return `missing_group:${key}`;
+      if (rollup.truncated.has(key)) return `truncated:${key}`;
+    }
+  }
+  for (const field of requirement.required_fields) {
+    if (!hasSource(field)) return `missing_source:${field}`;
+  }
+  if (requirement.required_fields.includes("status") && rollup.present?.has(POSITIVE_STATUS_COVERAGE) !== true) {
+    return "status_coverage";
+  }
+  if (requirement.any && !requirement.any.some(({ group, field }) => (!fingerprint || field === fingerprint) && hasGroup(group) && hasSource(field))) {
+    const choice = requirement.any.find(({ field }) => !fingerprint || field === fingerprint) ?? requirement.any[0];
+    return hasGroup(choice.group) ? `missing_source:${choice.field}` : `missing_group:${choice.group}`;
+  }
+  for (const group of requirement.uncut ?? []) {
+    if (rollup.truncated.has(group)) return `truncated:${group}`;
+    if (!rollup.uncutGroups?.has(group)) return `missing_uncut:${group}`;
+  }
+  const dimField = INSIGHT_DIMENSION_COUNTERS[id];
+  if (dimField) {
+    const total = rollup.fieldTotals?.get(dimField);
+    let counted = 0;
+    for (const n of rollup.fields.get(dimField)?.values() ?? []) counted += n;
+    const valid = total !== undefined && Number.isSafeInteger(total) && total >= 0
+      && (counted === total || (rollup.truncated.has(`all_fields/${dimField}`) && counted > 0 && counted < total));
+    if (!valid) return `dim_counter:${dimField}`;
+  }
+  if (id === "connection_type_mix") {
+    let total = 0;
+    for (const agg of rollupGroup(rollup, "ins_asn", "c_type_mix")!.values()) {
+      total += agg.requests;
+      if (!Number.isSafeInteger(agg.requests) || agg.requests < 0 || !Number.isSafeInteger(total)) {
+        return "c_type_mix_total";
+      }
+    }
+  }
+  if ((URL_CACHE_DETECTORS as readonly string[]).includes(id)
+    && !allCacheOutcomesKnown(rollup.groups?.get("ins_url")?.get("url")?.values())) {
+    return "cache_outcomes";
+  }
+  return null;
+}
+
 /**
  * Detectors deferred for this rollup: always-deferred ones, any whose group is
  * absent, and the per-URL cache detectors when an older producer classified
@@ -262,8 +333,9 @@ export function ipDetectorsRuledOut(
   if (!GENERATED_INSIGHT_SUMMARY_CONTRACT.credential_enumeration.required_fields
     .every((field) => window.present?.has(`ins_source/${field}`))) return new Set();
   const ips = rollupGroup(window, "ins_ip", "ip");
+  const ipWin = rollupGroup(window, "ins_ip", "ip_win");
   const requests = window.fields.get("ip");
-  if (!ips || (!ips.size && !requests?.size) || window.truncated.has("ins_ip/ip")
+  if (!ips || (!ips.size && !requests?.size && !ipWin?.size) || window.truncated.has("ins_ip/ip")
     || !rollupGroup(window, "ins_url", "url")?.size) return new Set();
   const baselineIps = rollupGroup(baseline, "ins_ip", "ip");
   // insights.ts `scaled` and `pct`, in the same operation order.
@@ -273,7 +345,7 @@ export function ipDetectorsRuledOut(
   for (const [ip, agg] of ips) {
     const denied = agg.errors;
     if (denied >= IP_DETECTOR_MIN_HITS && denied > scaled(baselineIps?.get(ip)?.errors ?? 0) * 3 + 5) credential = false;
-    const seen = requests?.get(ip) ?? 0;
+    const seen = Math.max(requests?.get(ip) ?? 0, ipWin?.get(ip)?.ipTotalReqs ?? 0);
     if (agg.count >= IP_DETECTOR_MIN_HITS && !(seen > 0 && agg.count * 100 / seen < 70)) content = false;
   }
   return new Set([...credential ? ["credential_enumeration"] : [], ...content ? ["content_discovery"] : []]);
@@ -325,6 +397,7 @@ const BASELINE_FIELDS: Record<string, string> = {
   cipher_spread: "all_fields/tls_ciphers_sha",
   botnet_grouping: "all_fields/ja4",
   waf_signal_spikes: "all_fields/waf_sig_ind",
+  ddos_detection_events: "all_fields/ddos_detected",
   fastly_error_spike: "all_fields/fastly_error",
   origin_error_rate: "all_fields/ost",
   shield_path_degradation: "shield_routes/route",
@@ -2945,6 +3018,8 @@ export async function insightsFromRollup(
   ]);
   const windowDeferred = insightsDeferredDetectors(wRollup, "window", fpCol);
   const baselineDeferred = insightsDeferredDetectors(bRollup, "baseline", fpCol);
+  const ddosEventsPresent = !windowDeferred.has("ddos_detection_events") && hasDdosEvents(wRollup);
+  const deferredReasons = new Map<string, string>();
   const deferred = new Set<string>([
     ...INS_IP_DETECTORS,
     ...SUMMARY_WINDOW_DEFERRED,
@@ -2959,6 +3034,10 @@ export async function insightsFromRollup(
         requirement.required_fields.some((field) => !rollup.present?.has(`ins_source/${field}`)));
     return missingCoverage || missingFields || (!ipRuledOut.has(id) && !rawRuledOut.has(id));
   }));
+  if (ddosEventsPresent) {
+    deferred.add("ddos_detection_events");
+    deferredReasons.set("ddos_detection_events", "ddos_events_present");
+  }
   // Fingerprint summaries only run in Tier 1 when ins_ip/fp_cov proves non-empty, untruncated coverage.
   for (const definition of INSIGHT_DEFINITIONS) {
     if (!fingerprintInputForInsight(definition, fpCol)) continue;
@@ -2972,6 +3051,7 @@ export async function insightsFromRollup(
       && hasRequiredSourceFields(wRollup, definition.id, fpCol)
       && (requirement.window_only || (hasTier1FpCov && hasRequiredSourceFields(bRollup, definition.id, fpCol)))) continue;
     deferred.add(definition.id);
+    deferredReasons.set(definition.id, "fp_cov");
   }
   for (const [id, requirement] of Object.entries(GENERATED_INSIGHT_SUMMARY_CONTRACT)) {
     if (requirement.required_fields.includes("status")
@@ -2980,6 +3060,7 @@ export async function insightsFromRollup(
           && baselineRequests > 0
           && !bRollup.present?.has(POSITIVE_STATUS_COVERAGE)))) {
       deferred.add(id);
+      deferredReasons.set(id, "status_coverage");
       notEvaluated.delete(id);
     }
   }
@@ -2991,7 +3072,18 @@ export async function insightsFromRollup(
   );
   for (const id of samplingDeferred) {
     deferred.add(id);
+    deferredReasons.set(id, "sampling_unknown");
     notEvaluated.delete(id);
+  }
+  for (const id of deferred) {
+    if (deferredReasons.has(id)) continue;
+    const requirement = GENERATED_INSIGHT_SUMMARY_CONTRACT[id];
+    const reason = (requirement ? deferredCoverageReason(wRollup, id, requirement, "window", fpCol) : null)
+      ?? (requirement ? deferredCoverageReason(bRollup, id, requirement, "baseline", fpCol) : null)
+      ?? ((INS_IP_DETECTORS as readonly string[]).includes(id) ? "ip_candidate"
+        : SUMMARY_WINDOW_DEFERRED.has(id) ? "window_deferred"
+          : INSIGHTS_DEFERRED.has(id) ? "initially_deferred" : "deferred");
+    deferredReasons.set(id, reason);
   }
   const approximate = new Set(ALWAYS_APPROXIMATE);
   for (const id of [
@@ -3042,6 +3134,7 @@ export async function insightsFromRollup(
     impossibleDistanceRows: [],
     repeatedPatternsRows: [],
     repeatedPatternsFpRows: [],
+    ddosDetectionEventsRows: [],
     fastlyErrorRows,
     windowTotalRequests: windowRequests,
     baselineTotalRequests: baselineRequests,
@@ -3057,6 +3150,10 @@ export async function insightsFromRollup(
     .filter((card): card is InsightCard & { not_evaluated: NonNullable<InsightCard["not_evaluated"]> } =>
       card.not_evaluated !== undefined)
     .map((card) => ({ id: card.id, ...card.not_evaluated }));
+  const deferredDetectors = envelope.insights.filter((card) => card.placeholder).map((card) => card.id);
+  const deferredReasonsObj = Object.fromEntries(
+    deferredDetectors.map((id) => [id, deferredReasons.get(id) ?? "deferred"]),
+  );
   return {
     ...envelope,
     ...(windowSamplingUnknown ? {
@@ -3069,7 +3166,8 @@ export async function insightsFromRollup(
       approximate: [...approximate],
       lower_bound: [...lowerBound],
     },
-    deferred_detectors: envelope.insights.filter((card) => card.placeholder).map((card) => card.id),
+    deferred_detectors: deferredDetectors,
+    ...(deferredDetectors.length ? { deferred_reasons: deferredReasonsObj } : {}),
     ...(unevaluated.length ? { unevaluated_detectors: unevaluated } : {}),
     unsupported_detectors: availability.unavailable
       .filter((d) => d.reason === "cloud_detector_unsupported")

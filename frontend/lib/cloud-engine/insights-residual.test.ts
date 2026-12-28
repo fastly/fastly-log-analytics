@@ -688,4 +688,40 @@ describe("INSIGHTS_RESIDUAL", () => {
     expect(fpCov.get("ja4")?.requests).toBe(3);
     expect(fpCov.get("ja3")?.requests).toBe(2);
   });
+
+  it("preserves string and boolean ins_source markers and counts all_fields/ddos_detected", async () => {
+    const t0 = 1_800_000_000_000;
+    const slots = GENERATED_CLOUD_WIRE_SLOTS as Record<string, number>;
+    const fields = ["waf_sig", "transport", "tls_ciphers_sha", "oip", "resp_vary", "ddos_detected", "is_shield"] as const;
+    const bits = new Uint8Array(32);
+    bits[31] = 128;
+    const custom: string[] = [];
+    for (const f of fields) {
+      const slot = slots[f];
+      if (slot === undefined) custom.push(f);
+      else bits[Math.floor(slot / 8)] |= 1 << (slot % 8);
+    }
+    const marker = `${[...bits].map((byte) => byte.toString(16).padStart(2, "0")).join("")}:${custom.join(",")}`;
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0 + 1000), new Date(t0 + 2000), new Date(t0 + 3000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [1.0, 1.0, 1.0] },
+        { name: "waf_sig", type: "STRING", data: ["SQLI, XSS", null, ""] },
+        { name: "transport", type: "STRING", data: ["quic", "tcp", "quic"] },
+        { name: "tls_ciphers_sha", type: "STRING", data: ["sha-a", "sha-b", "sha-a"] },
+        { name: "oip", type: "STRING", data: ["203.0.113.10", "203.0.113.10", null] },
+        { name: "resp_vary", type: "STRING", data: ["Accept-Encoding", null, ""] },
+        { name: "ddos_detected", type: "BOOLEAN", data: [false, false, null] },
+        { name: "is_shield", type: "BOOLEAN", data: [false, true, false] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: [marker, marker, marker] },
+      ],
+    });
+    const r = await residualOf([file]);
+    for (const f of fields) {
+      expect(r.present?.has(`ins_source/${f}`), `ins_source/${f}`).toBe(true);
+    }
+    expect(r.uncutGroups?.has("all_fields/ddos_detected")).toBe(true);
+    expect(r.fields.get("ddos_detected")?.get("false")).toBe(2);
+    expect(r.fields.get("ddos_detected")?.get("true") ?? 0).toBe(0);
+  });
 });
