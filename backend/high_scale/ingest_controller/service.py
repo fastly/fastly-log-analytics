@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING:
     from backend.high_scale._native import PreEncodedDerivedTable
@@ -378,6 +378,26 @@ def _default_archive_factory(service_id: str) -> ArchivePublication | None:
     return ArchivePublication(S3ObjectStore(_get_fos_client(source), bucket=bucket, prefix=archive_prefix))
 
 
+def _watermark_part_bounds(client: ServingClient, table: str) -> tuple[datetime | None, datetime | None, int] | None:
+    if not is_real_clickhouse_client(client):
+        return None
+    if not _DOMAIN_IDENT_RE.fullmatch(table):
+        return None
+    rows = client.execute(
+        "SELECT toTimeZone(min(min_time), 'UTC') AS min_t, toTimeZone(max(max_time), 'UTC') AS max_t, "
+        "count() AS part_count "
+        f"FROM system.parts WHERE database = currentDatabase() AND table = '{table}' AND active AND rows > 0",
+        {},
+    )
+    if not rows:
+        return (None, None, 0)
+    row = rows[0]
+    part_count = int(row.get("part_count") or 0)
+    if part_count == 0:
+        return (None, None, 0)
+    return (_datetime_or_none(row.get("min_t")), _datetime_or_none(row.get("max_t")), part_count)
+
+
 def _watermark(client: ServingClient, service_id: str, domain: str, *, owner_epoch: int) -> ServingWatermark:
     table = request_facts_read_table() if domain == "request" else _WATERMARK_TABLES[domain]
     cache_key = (client_cache_token(client), service_id, domain, int(owner_epoch), table)
@@ -393,14 +413,44 @@ def _watermark(client: ServingClient, service_id: str, domain: str, *, owner_epo
         f"SELECT event_timestamp, toString({event_id_column}) AS row_id FROM {table} "
         f"WHERE service_id={{service_id:String}} AND {fence_sql}"
     )
-    rows = client.execute(
-        f"SELECT 'first' AS edge, event_timestamp, row_id FROM "
-        f"({published} ORDER BY {event_time_order('ASC')} LIMIT 1) UNION ALL "
-        f"SELECT 'last' AS edge, event_timestamp, row_id FROM "
-        f"({published} ORDER BY {event_time_order('DESC')} LIMIT 1)",
-        params,
-    )
-    edges = {row["edge"]: row for row in rows}
+    part_bounds = _watermark_part_bounds(client, table)
+    if part_bounds is not None and part_bounds[2] == 0:
+        edges: dict[str, Any] = {}
+    elif part_bounds is not None and (min_t := part_bounds[0]) is not None and (max_t := part_bounds[1]) is not None:
+        # Bounding each edge to its outer part window avoids opening every active part during heavy ingest.
+        bound_params = {
+            **params,
+            "wm_first_hi": min_t + timedelta(hours=1),
+            "wm_last_lo": max_t - timedelta(seconds=60),
+        }
+        rows = client.execute(
+            f"SELECT 'first' AS edge, event_timestamp, row_id FROM "
+            f"({published} AND event_timestamp < {{wm_first_hi:DateTime64(3)}} ORDER BY {event_time_order('ASC')} LIMIT 1) "
+            f"UNION ALL "
+            f"SELECT 'last' AS edge, event_timestamp, row_id FROM "
+            f"({published} AND event_timestamp >= {{wm_last_lo:DateTime64(3)}} ORDER BY {event_time_order('DESC')} LIMIT 1)",
+            bound_params,
+        )
+        edges = {row["edge"]: row for row in rows}
+        fallback_legs: tuple[tuple[str, Literal["ASC", "DESC"]], ...] = (("first", "ASC"), ("last", "DESC"))
+        for edge_name, direction in fallback_legs:
+            if edge_name not in edges:
+                fb_rows = client.execute(
+                    f"SELECT '{edge_name}' AS edge, event_timestamp, row_id FROM "
+                    f"({published} ORDER BY {event_time_order(direction)} LIMIT 1)",
+                    params,
+                )
+                for row in fb_rows:
+                    edges[row["edge"]] = row
+    else:
+        rows = client.execute(
+            f"SELECT 'first' AS edge, event_timestamp, row_id FROM "
+            f"({published} ORDER BY {event_time_order('ASC')} LIMIT 1) UNION ALL "
+            f"SELECT 'last' AS edge, event_timestamp, row_id FROM "
+            f"({published} ORDER BY {event_time_order('DESC')} LIMIT 1)",
+            params,
+        )
+        edges = {row["edge"]: row for row in rows}
     first, last = edges.get("first", {}), edges.get("last", {})
     wm = ServingWatermark(
         service_id=service_id,
@@ -1241,16 +1291,8 @@ def _assets_edge_split(start_dt: datetime, end_dt: datetime) -> tuple[datetime, 
     return full_start, full_end, edge_params
 
 
-def _assets_uncovered_ranges(
-    cov: Mapping[str, Any], full_start: datetime, full_end: datetime
-) -> list[tuple[datetime, datetime]] | None:
-    uncovered_minutes = int(cov.get("uncovered_minutes") or 0)
-    if uncovered_minutes == 0:
-        return []
-    if uncovered_minutes < 0 or uncovered_minutes > _ASSETS_MAX_UNCOVERED_MINUTES:
-        return None
-    raw_buckets = cov.get("uncovered_buckets")
-    if not isinstance(raw_buckets, list) or len(raw_buckets) != uncovered_minutes:
+def _assets_parse_minute_buckets(raw_buckets: Any, full_start: datetime, full_end: datetime) -> list[datetime] | None:
+    if not isinstance(raw_buckets, list):
         return None
     win_start = ensure_utc(full_start)
     win_end = ensure_utc(full_end)
@@ -1262,12 +1304,47 @@ def _assets_uncovered_ranges(
         if dt is None or dt.second != 0 or dt.microsecond != 0 or not (win_start <= dt < win_end):
             return None
         parsed.append(dt)
-    unique = sorted(set(parsed))
-    if len(unique) != uncovered_minutes:
+    return parsed
+
+
+def _assets_uncovered_ranges(
+    cov: Mapping[str, Any], full_start: datetime, full_end: datetime
+) -> list[tuple[datetime, datetime]] | None:
+    uncovered_minutes = int(cov.get("uncovered_minutes") or 0)
+    if uncovered_minutes < 0 or uncovered_minutes > _ASSETS_MAX_UNCOVERED_MINUTES:
+        return None
+    if uncovered_minutes == 0:
+        unique_uncovered: set[datetime] = set()
+    else:
+        raw_buckets = cov.get("uncovered_buckets")
+        if not isinstance(raw_buckets, list) or len(raw_buckets) != uncovered_minutes:
+            return None
+        parsed = _assets_parse_minute_buckets(raw_buckets, full_start, full_end)
+        if parsed is None:
+            return None
+        unique_uncovered = set(parsed)
+        if len(unique_uncovered) != uncovered_minutes:
+            return None
+
+    pending_count = int(cov.get("pending_hotspots") or 0)
+    raw_pending = cov.get("pending_hotspot_buckets")
+    if pending_count != 0 and raw_pending is None:
+        return None
+    pending_unique: set[datetime] = set()
+    if raw_pending is not None:
+        if not isinstance(raw_pending, list) or len(raw_pending) > _ASSETS_MAX_UNCOVERED_MINUTES:
+            return None
+        parsed_pending = _assets_parse_minute_buckets(raw_pending, full_start, full_end)
+        if parsed_pending is None:
+            return None
+        pending_unique = set(parsed_pending)
+
+    merged = sorted(unique_uncovered | pending_unique)
+    if len(merged) > _ASSETS_MAX_UNCOVERED_MINUTES:
         return None
     ranges: list[tuple[datetime, datetime]] = []
     one_min = timedelta(minutes=1)
-    for dt in unique:
+    for dt in merged:
         if ranges and ranges[-1][1] == dt:
             ranges[-1] = (ranges[-1][0], dt + one_min)
         else:
@@ -1296,8 +1373,8 @@ def _assets_rollup_rows(
         "AND bucket_start >= {full_start:DateTime64(3)} AND bucket_start < {full_end:DateTime64(3)} "
         "AND batch_id IN ("
         "SELECT toUUID(batch_id) FROM high_scale_batch_publications "
+        "PREWHERE updated_at >= now() - INTERVAL 300 SECOND "
         "WHERE service_id={service_id:String} AND domain='assets_hotspots' "
-        "AND updated_at >= now() - INTERVAL 300 SECOND "
         "GROUP BY generation, batch_id "
         "HAVING argMax(publication_state, manifest_version) != 'visible'"
         ")"
@@ -1320,7 +1397,9 @@ def _assets_rollup_rows(
             dim_rows,
             dim_legacy,
             (SELECT countIf(semantic_version < {{sem_ver:UInt8}}) FROM {ASSETS_HOTSPOTS_TABLE} WHERE {hs_where}) AS hs_legacy,
-            (SELECT count() FROM (SELECT 1 FROM {ASSETS_HOTSPOTS_TABLE} WHERE {hs_pending_where} LIMIT 1)) AS pending_hotspots,
+            (SELECT arraySort(groupUniqArray({_ASSETS_MAX_UNCOVERED_MINUTES + 1})(
+                formatDateTime(bucket_start, '%Y-%m-%dT%H:%i:%SZ', 'UTC')
+            )) FROM {ASSETS_HOTSPOTS_TABLE} WHERE {hs_pending_where}) AS pending_hotspot_buckets,
             uncovered_minutes,
             uncovered_buckets
         FROM (
@@ -1364,7 +1443,7 @@ def _assets_rollup_rows(
     if not cov_rows:
         return None
     cov = cov_rows[0]
-    if any(int(cov.get(k) or 0) != 0 for k in ("dim_legacy", "hs_legacy", "pending_hotspots")):
+    if any(int(cov.get(k) or 0) != 0 for k in ("dim_legacy", "hs_legacy")):
         return None
     uncovered_ranges = _assets_uncovered_ranges(cov, full_start, full_end)
     if uncovered_ranges is None:

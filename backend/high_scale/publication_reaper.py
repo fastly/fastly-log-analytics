@@ -35,8 +35,10 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, TypeGuard
+
+from cachetools import LRUCache
 
 from backend.core.clickhouse.constants import (
     PERFORMANCE_DIMENSIONS_V2_TABLE,
@@ -47,9 +49,11 @@ from backend.core.clickhouse.constants import (
     request_facts_v2_dual_write_enabled,
 )
 from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
-from backend.high_scale._common import visible_publication_fence_sql
+from backend.high_scale._common import is_real_clickhouse_client, visible_publication_fence_sql
 from backend.high_scale.archive.clickhouse_batch import publication_batch_uuid
 from backend.high_scale.archive.manifests import build_batch_id_from_manifest_id
+from backend.utils.date_utils import ensure_utc, parse_iso_utc
+from backend.utils.runtime_modes import agg_v1_write_enabled, perf_dims_v1_write_enabled
 
 logger = logging.getLogger("backend.high_scale.publication_reaper")
 
@@ -193,8 +197,60 @@ def _zero_row_check_tables(domain: str) -> tuple[str, ...]:
     return _publication_tables_for_domain(domain)[::-1]
 
 
+_NO_ROWS_UNINDEXED_TIMEOUT_S = "120"
+_NO_ROWS_TIMEOUT_BACKOFF_S = 600.0
+_DUPLICATE_ORPHAN_WINDOW_PAD = timedelta(seconds=1)
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    return getattr(exc, "reason", None) == "timeout" or getattr(exc, "ch_code", None) == 159
+
+
+def _is_frozen_v1_table(table: str) -> bool:
+    return (table == "request_aggregates" and not agg_v1_write_enabled()) or (
+        table == "performance_minute_dimensions" and not perf_dims_v1_write_enabled()
+    )
+
+
+def _parse_utc_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return ensure_utc(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = parse_iso_utc(value.strip())
+            return ensure_utc(parsed) if parsed is not None else None
+        except ValueError:
+            return None
+    return None
+
+
 def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
     """Verify ClickHouse has zero rows for ``batch_uuid`` on ``domain``'s target table(s); fail closed otherwise."""
+    frozen_empty: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=32768)
+    retry_after: dict[tuple[str, str], float] = {}
+    batch_id_indexed: dict[str, bool] | None = None
+
+    def _has_batch_id_index(table: str) -> bool:
+        nonlocal batch_id_indexed
+        if not is_real_clickhouse_client(client):
+            return True
+        if batch_id_indexed is None:
+            try:
+                idx_rows = client.execute(
+                    "SELECT table FROM system.data_skipping_indices "
+                    "WHERE database = currentDatabase() AND name = 'idx_batch_id'"
+                )
+                batch_id_indexed = {
+                    str(r["table"]): True for r in idx_rows or [] if isinstance(r, Mapping) and r.get("table")
+                }
+            except Exception:
+                return True
+        return batch_id_indexed.get(table, False)
+
+    def _execute_table_query(table: str, sql: str, params: dict[str, Any]) -> Any:
+        if is_real_clickhouse_client(client) and not _has_batch_id_index(table):
+            return client.execute(sql, params, settings={"max_execution_time": _NO_ROWS_UNINDEXED_TIMEOUT_S})
+        return client.execute(sql, params)
 
     def has_no_rows(service_id: str, domain: str, batch_uuid: str) -> bool:
         tables = _zero_row_check_tables(domain)
@@ -202,15 +258,30 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
             return False
         uid = str(uuid.UUID(batch_uuid))
         for table in tables:
-            rows = client.execute(
-                f"SELECT count() AS row_count FROM `{table}` "
-                "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}",
-                {"service_id": service_id, "batch_id": uid},
-            )
+            frozen = _is_frozen_v1_table(table)
+            cache_key = (service_id, table, uid)
+            if frozen and cache_key in frozen_empty:
+                continue
+            if retry_after.get((service_id, table), 0.0) > time.monotonic():
+                return False
+            try:
+                rows = _execute_table_query(
+                    table,
+                    f"SELECT count() AS row_count FROM `{table}` "
+                    "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}",
+                    {"service_id": service_id, "batch_id": uid},
+                )
+            except Exception as exc:
+                if _is_timeout_error(exc):
+                    retry_after[(service_id, table)] = time.monotonic() + _NO_ROWS_TIMEOUT_BACKOFF_S
+                raise
             if len(rows) != 1 or not isinstance(rows[0].get("row_count"), int):
                 return False
             if int(rows[0]["row_count"]) != 0:
                 return False
+            retry_after.pop((service_id, table), None)
+            if frozen:
+                frozen_empty[cache_key] = True
         return True
 
     def batches_with_no_rows(service_id: str, batches_by_domain: Mapping[str, AbstractSet[str]]) -> frozenset[str]:
@@ -226,12 +297,29 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                 for table in tables:
                     if not remaining:
                         break
-                    literals = ",".join(f"'{bid}'" for bid in sorted(remaining))
-                    rows = client.execute(
-                        f"SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `{table}` "
-                        f"WHERE service_id={{service_id:String}} AND batch_id IN ({literals})",
-                        {"service_id": service_id},
+                    frozen = _is_frozen_v1_table(table)
+                    to_query = (
+                        {uid for uid in remaining if (service_id, table, uid) not in frozen_empty}
+                        if frozen
+                        else set(remaining)
                     )
+                    if not to_query:
+                        continue
+                    if retry_after.get((service_id, table), 0.0) > time.monotonic():
+                        chunk_ok = False
+                        break
+                    literals = ",".join(f"'{bid}'" for bid in sorted(to_query))
+                    try:
+                        rows = _execute_table_query(
+                            table,
+                            f"SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `{table}` "
+                            f"WHERE service_id={{service_id:String}} AND batch_id IN ({literals})",
+                            {"service_id": service_id},
+                        )
+                    except Exception as exc:
+                        if _is_timeout_error(exc):
+                            retry_after[(service_id, table)] = time.monotonic() + _NO_ROWS_TIMEOUT_BACKOFF_S
+                        raise
                     if not isinstance(rows, list) or not all(
                         isinstance(r, dict) and isinstance(r.get("batch_id_str"), str) for r in rows
                     ):
@@ -241,7 +329,12 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                         )
                         chunk_ok = False
                         break
-                    remaining.difference_update(str(r["batch_id_str"]) for r in rows)
+                    retry_after.pop((service_id, table), None)
+                    present = {str(r["batch_id_str"]) for r in rows}
+                    if frozen:
+                        for uid in to_query - present:
+                            frozen_empty[(service_id, table, uid)] = True
+                    remaining.difference_update(present)
                 if chunk_ok:
                     empty_uuids.update(remaining)
         return frozenset(empty_uuids)
@@ -337,7 +430,8 @@ def clickhouse_batch_is_duplicate_orphan(
         for table in tables:
             stats = client.execute(
                 "SELECT count() AS total_rows, "
-                f"countIf(trimBoth(ifNull(toString(event_id), '')) IN ('', '{_NIL_EVENT_ID}')) AS invalid_rows "
+                f"countIf(trimBoth(ifNull(toString(event_id), '')) IN ('', '{_NIL_EVENT_ID}')) AS invalid_rows, "
+                "min(event_timestamp) AS min_ts, max(event_timestamp) AS max_ts "
                 f"FROM `{table}` "
                 "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}",
                 {"service_id": service_id, "batch_id": uid},
@@ -355,27 +449,60 @@ def clickhouse_batch_is_duplicate_orphan(
             saw_any_rows = True
 
             visible_fence = visible_publication_fence_sql("request", table=table)
-            check = client.execute(
-                "WITH orphan AS ("
-                f"SELECT event_id, event_timestamp FROM `{table}` "
-                "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}"
-                "), bounds AS ("
-                "SELECT min(event_timestamp) - INTERVAL 1 DAY AS min_ts, "
-                "max(event_timestamp) + INTERVAL 1 DAY AS max_ts FROM orphan"
-                ") "
-                "SELECT count() AS orphan_rows, "
-                "countIf(event_id NOT IN ("
-                f"SELECT event_id FROM `{table}` "
-                "WHERE service_id={service_id:String} "
-                "AND batch_id != {batch_id:UUID} "
-                "AND event_timestamp >= (SELECT min_ts FROM bounds) "
-                "AND event_timestamp <= (SELECT max_ts FROM bounds) "
-                f"AND {visible_fence} "
-                "AND isNotNull(event_id) "
-                "AND event_id IN (SELECT event_id FROM orphan)"
-                ")) AS unmatched_rows FROM orphan",
-                {"service_id": service_id, "batch_id": uid},
-            )
+            min_ts = _parse_utc_timestamp(stats[0].get("min_ts"))
+            max_ts = _parse_utc_timestamp(stats[0].get("max_ts"))
+            # Literal bounds let MergeTree prune partitions and granules; scalar subqueries disable pruning.
+            if min_ts is not None and max_ts is not None and min_ts <= max_ts:
+                check_sql = (
+                    "WITH orphan AS ("
+                    f"SELECT event_id FROM `{table}` "
+                    "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID} "
+                    "AND event_timestamp >= {orphan_min_ts:DateTime64(3, 'UTC')} "
+                    "AND event_timestamp <= {orphan_max_ts:DateTime64(3, 'UTC')}"
+                    ") "
+                    "SELECT count() AS orphan_rows, "
+                    "countIf(event_id NOT IN ("
+                    f"SELECT event_id FROM `{table}` "
+                    "WHERE service_id={service_id:String} "
+                    "AND batch_id != {batch_id:UUID} "
+                    "AND event_timestamp >= {win_min_ts:DateTime64(3, 'UTC')} "
+                    "AND event_timestamp <= {win_max_ts:DateTime64(3, 'UTC')} "
+                    f"AND {visible_fence} "
+                    "AND isNotNull(event_id) "
+                    "AND event_id IN (SELECT event_id FROM orphan)"
+                    ")) AS unmatched_rows FROM orphan"
+                )
+                check_params: dict[str, Any] = {
+                    "service_id": service_id,
+                    "batch_id": uid,
+                    "orphan_min_ts": min_ts,
+                    "orphan_max_ts": max_ts,
+                    "win_min_ts": min_ts - _DUPLICATE_ORPHAN_WINDOW_PAD,
+                    "win_max_ts": max_ts + _DUPLICATE_ORPHAN_WINDOW_PAD,
+                }
+            else:
+                check_sql = (
+                    "WITH orphan AS ("
+                    f"SELECT event_id, event_timestamp FROM `{table}` "
+                    "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}"
+                    "), bounds AS ("
+                    "SELECT min(event_timestamp) - INTERVAL 1 DAY AS min_ts, "
+                    "max(event_timestamp) + INTERVAL 1 DAY AS max_ts FROM orphan"
+                    ") "
+                    "SELECT count() AS orphan_rows, "
+                    "countIf(event_id NOT IN ("
+                    f"SELECT event_id FROM `{table}` "
+                    "WHERE service_id={service_id:String} "
+                    "AND batch_id != {batch_id:UUID} "
+                    "AND event_timestamp >= (SELECT min_ts FROM bounds) "
+                    "AND event_timestamp <= (SELECT max_ts FROM bounds) "
+                    f"AND {visible_fence} "
+                    "AND isNotNull(event_id) "
+                    "AND event_id IN (SELECT event_id FROM orphan)"
+                    ")) AS unmatched_rows FROM orphan"
+                )
+                check_params = {"service_id": service_id, "batch_id": uid}
+            check = client.execute(check_sql, check_params)
             if not isinstance(check, list) or len(check) != 1 or not isinstance(check[0], dict):
                 return False
             orphan_rows = check[0].get("orphan_rows")

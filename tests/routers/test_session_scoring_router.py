@@ -3776,3 +3776,125 @@ def test_scoring_v2_uses_materialized_edge_columns_while_v1_preserves_map(monkey
         assert "custom_fields['edge_cookie_compliance']" in sql
         assert "custom_fields['edge_score_reason']" in sql
         assert "custom_fields['edge_score'] != ''" in sql
+
+
+@pytest.mark.no_postgres
+def test_with_src_prewhere_orders_cheap_predicates_before_batch_fence() -> None:
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    src = (
+        "(SELECT event_timestamp AS timestamp FROM request_facts "
+        "WHERE service_id={service_id:String} AND publication_state='visible' "
+        "AND batch_id NOT IN (SELECT batch_id FROM high_scale_batch_publications))"
+    )
+    out = _sa._with_src_prewhere(src, "custom_fields['edge_score'] != ''", "custom_fields['edge_sid'] != ''")
+    assert out.index("service_id={service_id:String}") < out.index("custom_fields['edge_score'] != ''")
+    assert out.index("custom_fields['edge_sid'] != ''") < out.index("batch_id NOT IN")
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_threshold_preview_waits_for_inflight_composite_and_skips_scan(monkeypatch) -> None:
+    import threading
+
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    monkeypatch.setattr(_sa, "_enforce_scoring_service_scope", lambda *_a, **_kw: None)
+    monkeypatch.setattr(_sa, "_table_columns", lambda _sid: set())
+    monkeypatch.setattr("backend.scoring.counts_by_label", lambda _sid: {"good": 1, "bad": 1, "neutral": 0})
+    monkeypatch.setattr("backend.scoring.list_labels", lambda _sid, limit=500: [{"sid": "s1", "label": "bad"}])
+
+    rt = _sa.request_facts_read_table()
+    key = ("svc-inflight", 24, None, rt)
+    ev = threading.Event()
+    _sa._composite_inflight[key] = ev
+    sql_calls: list[str] = []
+    monkeypatch.setattr(_sa, "query_logs", lambda _sid, sql, _params=(): sql_calls.append(sql) or [])
+
+    def _finish_composite() -> None:
+        _sa._store_cached_entry(
+            _sa._threshold_total_cache_key("svc-inflight", 24, None, rt),
+            _sa._empty_threshold_total_hist(),
+        )
+        _sa._composite_inflight.pop(key, None)
+        ev.set()
+
+    timer = threading.Timer(0.05, _finish_composite)
+    timer.start()
+    try:
+        res = _sa.scoring_threshold_preview(
+            request=_fake_request(None), service_id="svc-inflight", threshold=50, since_hours=24
+        )
+    finally:
+        timer.cancel()
+        _sa._composite_inflight.pop(key, None)
+        ev.set()
+    assert sql_calls == []
+    assert res["total_scored_sessions"] == 0
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_composite_fast_path_skips_heavy_states_when_scoring_columns_empty(monkeypatch) -> None:
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+    monkeypatch.setattr(_sa, "_is_real_scoring_ch", lambda _sid: True)
+    ts_pred = "timestamp >= now() - INTERVAL 24 HOUR"
+    src = _sa._scoring_source("t", set(), ts_predicate=ts_pred)
+
+    calls: list[str] = []
+
+    def _fake_empty(_sid: str, sql: str, _params=()):
+        calls.append(sql)
+        if "scoring:composite_probe" in sql:
+            return [{"s_cnt": 0, "c_cnt": 0, "r_cnt": 0, "rtt_cnt": 0, "exec_cnt": 0}]
+        return [{"lat_bucket": "2026-12-28 05:00:00", "total_count": 42}]
+
+    monkeypatch.setattr(_sa, "query_logs", _fake_empty)
+    rows = _sa._composite_aggregates_rows(
+        "svc-empty",
+        src,
+        ts_pred,
+        "hour",
+        True,
+        True,
+        need_dist=True,
+        need_comp=True,
+        need_lat_health=True,
+        need_reasons=True,
+    )
+    assert len(calls) == 2
+    assert "scoring:composite_probe" in calls[0]
+    assert "sumMapIf" not in calls[1]
+    assert "quantilesIfState" not in calls[1]
+    assert "splitByChar" not in calls[1]
+    assert rows[0]["g_lat"] == 0 and rows[0]["total_count"] == 42 and rows[0]["rtt_p50_us"] is None
+    assert rows[1]["g_lat"] == 1 and rows[1]["total_edge_rows"] == 42 and rows[1]["scored_rows"] == 0
+    assert rows[1]["reason_map"] == ([], [])
+
+    # Any non-zero scoring column (including rtt_cnt alone) must run the full composite SQL.
+    calls.clear()
+
+    def _fake_rtt_only(_sid: str, sql: str, _params=()):
+        calls.append(sql)
+        if "scoring:composite_probe" in sql:
+            return [{"s_cnt": 0, "c_cnt": 0, "r_cnt": 0, "rtt_cnt": 1, "exec_cnt": 0}]
+        return []
+
+    monkeypatch.setattr(_sa, "query_logs", _fake_rtt_only)
+    _sa._composite_aggregates_rows(
+        "svc-empty",
+        src,
+        ts_pred,
+        "hour",
+        True,
+        True,
+        need_dist=True,
+        need_comp=True,
+        need_lat_health=True,
+        need_reasons=True,
+    )
+    assert len(calls) == 2
+    assert "scoring:composite_probe" in calls[0]
+    assert "quantilesIfState" in calls[1]

@@ -193,6 +193,47 @@ def _ensure_publication_table_ttl(client: HttpClickHouseClient, log: logging.Log
         log.warning("Failed to apply TTL to high_scale_batch_publications: %s", exc)
 
 
+def _ensure_publication_batch_id_index(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    try:
+        table_rows = (
+            client.execute(
+                "SELECT name FROM system.tables "
+                "WHERE database = currentDatabase() AND name = 'high_scale_batch_publications'"
+            )
+            or []
+        )
+    except Exception as exc:
+        log.warning("Failed to inspect high_scale_batch_publications existence: %s", exc)
+        return
+    if not table_rows:
+        return
+    try:
+        idx_rows = (
+            client.execute(
+                "SELECT name FROM system.data_skipping_indices "
+                "WHERE database = currentDatabase() AND table = 'high_scale_batch_publications' "
+                "AND name = 'idx_batch_id'"
+            )
+            or []
+        )
+    except Exception as exc:
+        log.warning("Failed to inspect high_scale_batch_publications idx_batch_id: %s", exc)
+        return
+    if any(isinstance(row, Mapping) and row.get("name") == "idx_batch_id" for row in idx_rows):
+        return
+    try:
+        client.execute(
+            "ALTER TABLE high_scale_batch_publications "
+            "ADD INDEX IF NOT EXISTS idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1"
+        )
+        client.execute(
+            "ALTER TABLE high_scale_batch_publications MATERIALIZE INDEX idx_batch_id SETTINGS mutations_sync = 0"
+        )
+        log.info("Added and scheduled materialization of idx_batch_id on high_scale_batch_publications")
+    except Exception as exc:
+        log.warning("Failed to add idx_batch_id to high_scale_batch_publications: %s", exc)
+
+
 _PERFORMANCE_SUMMARY_TTL_COLUMNS: tuple[tuple[str, str], ...] = (
     ("ttl_lt_60s", "UInt64 DEFAULT 0"),
     ("ttl_1m_1h", "UInt64 DEFAULT 0"),
@@ -349,6 +390,7 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
     """Upgrade legacy MATERIALIZED ``_cf_*`` columns to direct ``DEFAULT ''`` columns and update MVs."""
     active_log = log or logging.getLogger(__name__)
     _ensure_publication_table_ttl(client, active_log)
+    _ensure_publication_batch_id_index(client, active_log)
     _ensure_performance_summary_ttl_columns(client, active_log)
     _ensure_network_dimension_columns(client, active_log)
     _ensure_network_projection(client, active_log)

@@ -1561,6 +1561,36 @@ def _evaluate(
             url_is_probe_ready_val = _has_url_is_probe(service.client, table=table)
         return url_is_probe_ready_val
 
+    def _estimate_uncovered_window_rows(
+        w_span_val: tuple[datetime, datetime] | None,
+    ) -> float | None:
+        if w_span_val is None:
+            return None
+        w_ts = int(window_start.timestamp())
+        e_ts = int(now.timestamp()) + (1 if now.microsecond else 0)
+        wr_s = max(w_ts, int(w_span_val[0].timestamp()))
+        wr_e = min(e_ts, int(w_span_val[1].timestamp()))
+        uncovered_s = max(0, e_ts - w_ts) if wr_s >= wr_e else max(0, (wr_s - w_ts) + (e_ts - wr_e))
+        if uncovered_s <= 0:
+            return 0.0
+        raw_hours = proof.get("hours") or []
+        raw_hour_rows = proof.get("hour_rows") or []
+        if raw_hours and raw_hour_rows:
+            spans = [(w_ts, e_ts)] if wr_s >= wr_e else [(lo, hi) for lo, hi in ((w_ts, wr_s), (wr_e, e_ts)) if lo < hi]
+            total = 0.0
+            for h_raw, r_raw in zip(raw_hours, raw_hour_rows, strict=False):
+                h_lo = int(h_raw)
+                h_hi = h_lo + 3600
+                r_cnt = float(r_raw or 0)
+                for s_lo, s_hi in spans:
+                    ov = min(h_hi, s_hi) - max(h_lo, s_lo)
+                    if ov > 0:
+                        total += r_cnt * (ov / 3600.0)
+            return total
+        if est_window_rows is not None and e_ts > w_ts:
+            return float(est_window_rows) * (uncovered_s / float(e_ts - w_ts))
+        return None
+
     def _prepare_standalone(definition: InsightDefinition, detection: Detection) -> _QueryUnit:
         if definition.id == "payload_compression_regression":
             compression_sample_clause, compression_stride = _compression_sample_clause()
@@ -1686,7 +1716,13 @@ def _evaluate(
             return (s_pairs, u_spans) if s_pairs else (None, None)
 
         if shape and (span or w_span):
-            row_sampled_rollup_ids = {"error_spikes", "new_probe_urls"}
+            row_sampled_rollup_ids = {
+                "error_spikes",
+                "new_probe_urls",
+                "referer_monoculture",
+                "ua_monoculture",
+                "waf_signal_spikes",
+            }
             b_settled, b_unsettled = _settled_args_for_span(span)
             w_settled, w_unsettled = _settled_args_for_span(w_span)
             sql = rollup_base_sql(
@@ -1704,6 +1740,7 @@ def _evaluate(
                 unsettled_spans=b_unsettled,
                 window_settled_hours=w_settled,
                 window_unsettled_spans=w_unsettled,
+                uncovered_window_rows=_estimate_uncovered_window_rows(w_span),
             )
             query_params = {**params}
             if span:
@@ -1723,6 +1760,8 @@ def _evaluate(
                 "error_spikes",
                 "new_probe_urls",
                 "origin_ip_failure",
+                "stale_browser_version",
+                "orphaned_deep_crawl",
             }
             if definition.id == "orphaned_deep_crawl" and "referer" in captured:
                 # Every row in window+baseline has capture_v1 referer bit set; skip eager custom_fields map read.
@@ -1754,6 +1793,7 @@ def _evaluate(
                 table=table,
                 has_url_is_probe=probe_col_ready,
                 baseline_sample_plan=baseline_sample_plan,
+                est_window_rows=est_window_rows,
             )
         if filter_clause:
             sql = sql.replace(
@@ -2124,6 +2164,8 @@ def _evaluate(
             ("window_settled_hours", w_settled),
             ("window_unsettled_spans", w_unsettled),
             ("baseline_sample_plan", batch_b_plan),
+            ("uncovered_window_rows", _estimate_uncovered_window_rows(w_span)),
+            ("est_window_rows", est_window_rows),
         ):
             if kw_name in build_params:
                 build_kwargs[kw_name] = kw_val
@@ -2165,6 +2207,7 @@ def _evaluate(
                 ("window_start", window_start),
                 ("window_end", now),
                 ("row_sample_stride", row_sample_stride),
+                ("est_window_rows", est_window_rows),
             ):
                 if kw_name in cand_params_sig:
                     cand_kwargs[kw_name] = kw_val
@@ -2776,6 +2819,34 @@ def _evaluate(
     return payload, any(c.get("severity") == "error" for c in cards)
 
 
+def _preserve_prior_non_error_cards(cache_key: tuple[Any, ...], payload: dict[str, Any]) -> dict[str, Any]:
+    if (prior := _INSIGHTS_LAST_RESULT.get(cache_key)) is None:
+        return payload
+    prior_cards = {
+        c["id"]: c
+        for c in prior[0].get("insights", [])
+        if isinstance(c, dict) and c.get("id") and c.get("severity") != "error"
+    }
+    if not prior_cards:
+        return payload
+    kept: list[str] = []
+    merged_cards = []
+    for card in payload.get("insights", []):
+        if (
+            isinstance(card, dict)
+            and card.get("severity") == "error"
+            and (prev := prior_cards.get(card.get("id"))) is not None
+        ):
+            kept.append(str(card.get("id")))
+            merged_cards.append(prev)
+        else:
+            merged_cards.append(card)
+    if not kept:
+        return payload
+    logger.warning("Preserving prior non-error insights cards after background failure: %s", kept)
+    return {**payload, "insights": merged_cards}
+
+
 def _store(cache_key: tuple[Any, ...], payload: dict[str, Any], partial: bool, queries: list[Any]) -> None:
     cached_queries = [{**q, "is_cached": True} if isinstance(q, dict) else q for q in queries]
     if partial:
@@ -2818,6 +2889,8 @@ def _start_or_join(
         try:
             payload, partial = evaluate(on_meta=publish)
             queries = list(get_queries())
+            if partial and current_workload() == BACKGROUND_WORKLOAD:
+                payload = _preserve_prior_non_error_cards(cache_key, payload)
             _store(cache_key, payload, partial, queries)
             job.future.set_result((payload, queries))
         except BaseException as exc:

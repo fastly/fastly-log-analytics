@@ -1601,10 +1601,123 @@ def _cmcd_aggregates_compute(
                 )
             branches.append(br_bl_branch)
 
-        if fold_sessions_and_breakdowns:
+        if fold_sessions_and_breakdowns and one_variant and (req_content or req_asn):
+            # Keep country (per-session quantileTDigest) in its own branch so (asn_key, sid_h) groups
+            # do not allocate unused TDigest states, while folding sessions/duration with content/asn.
+            merged_branches: list[str] = [country_branch] if req_country else []
+            ev_cols = ["sid_h", video_col, "bs", "br", "bl"]
+            if want_any_sessions:
+                ev_cols.append("ts")
+            if req_content:
+                ev_cols.append("cid")
+            if req_asn:
+                ev_cols.append("asn_key")
+            gsets = ["(sid_h)"]
+            if req_content:
+                gsets.append("(cid, sid_h)")
+            if req_asn:
+                gsets.append("(asn_key, sid_h)")
+            g_cid_expr = "grouping(cid)" if req_content else "toUInt8(1)"
+            g_asn_expr = "grouping(asn_key)" if req_asn else "toUInt8(1)"
+            inner_sel = [
+                f"{g_cid_expr} AS g_cid",
+                f"{g_asn_expr} AS g_asn",
+                "cid" if req_content else "'' AS cid",
+                "asn_key" if req_asn else "toUInt64(0) AS asn_key",
+                "sid_h",
+                "max(if(bs = 1, 1, 0)) AS had_rebuffer",
+                f"sumIf(br, {video_cond} AND br IS NOT NULL) AS sum_br",
+                f"countIf({video_cond} AND br IS NOT NULL) AS br_reqs",
+                f"sumIf(bl, {video_cond} AND bl IS NOT NULL) AS sum_bl",
+                f"countIf({video_cond} AND bl IS NOT NULL) AS bl_reqs",
+            ]
+            if req_ts["sessions_ts"]:
+                inner_sel.append("min(ts) AS first_ts")
+            if want_duration_dist:
+                inner_sel.append(
+                    "(toUnixTimestamp64Milli(max(ts)) - toUnixTimestamp64Milli(min(ts))) / 1000.0 AS duration"
+                )
+            having_parts = ["(g_cid = 1 AND g_asn = 1)"]
+            if req_content:
+                having_parts.append("(g_cid = 0 AND cid != '')")
+            if req_asn:
+                having_parts.append("(g_asn = 0 AND asn_key != 0)")
+            kind_arms: list[str] = []
+            k_arms: list[str] = []
+            if req_content:
+                kind_arms.append("g_cid = 0, 'content'")
+                k_arms.append("g_cid = 0, cid")
+            if req_asn:
+                kind_arms.append("g_asn = 0, 'asn'")
+                k_arms.append("g_asn = 0, toString(toUInt32(asn_key - 1))")
+            ns_col = f"if(is_sess, {sess_bucket_expr}, '') AS ns_bucket" if req_ts["sessions_ts"] else "'' AS ns_bucket"
+            dur_col = f"if(is_sess, {dur_bucket_expr}, '') AS dur_bucket" if want_duration_dist else "'' AS dur_bucket"
+            dur_val_col = (
+                "if(is_sess, duration, toFloat64(0)) AS duration" if want_duration_dist else "toFloat64(0) AS duration"
+            )
+            outer_gsets = [
+                *(["(ns_bucket)"] if req_ts["sessions_ts"] else []),
+                *(["(dur_bucket)"] if want_duration_dist else []),
+                "(b_kind, b_k)",
+            ]
+            outer_having = [
+                *(["(grouping(ns_bucket) = 0 AND ns_bucket != '')"] if req_ts["sessions_ts"] else []),
+                *(["(grouping(dur_bucket) = 0 AND dur_bucket != '')"] if want_duration_dist else []),
+                "(grouping(b_kind) = 0 AND b_kind != '')",
+            ]
+            outer_kind = (
+                "multiIf("
+                + (", grouping(ns_bucket) = 0, 'new_sessions'" if req_ts["sessions_ts"] else "")
+                + (", grouping(dur_bucket) = 0, 'duration'" if want_duration_dist else "")
+                + ", b_kind)"
+            ).replace("multiIf(, ", "multiIf(")
+            outer_k = (
+                "multiIf("
+                + (", grouping(ns_bucket) = 0, ns_bucket" if req_ts["sessions_ts"] else "")
+                + (", grouping(dur_bucket) = 0, dur_bucket" if want_duration_dist else "")
+                + ", b_k)"
+            ).replace("multiIf(, ", "multiIf(")
+            merged_branches.append(
+                f"SELECT {outer_cols} FROM ("
+                f"SELECT kind, k, session_count, toUInt64(0) AS request_count, rebuffer_rate, "
+                f"avg_br, avg_br_all, avg_bl, avg_bl_all, "
+                f"CAST(NULL, 'Nullable(Float64)') AS median_mtp, CAST(NULL, 'Nullable(Float64)') AS median_mtp_all, "
+                f"positive_duration_sum, positive_duration_count, "
+                f"row_number() OVER (PARTITION BY kind ORDER BY session_count DESC, k ASC) AS rn FROM ("
+                f"SELECT {outer_kind} AS kind, {outer_k} AS k, "
+                f"toUInt64(count()) AS session_count, "
+                f"if(grouping(b_kind) = 0, toNullable(sum(had_rebuffer) * 100.0 / nullIf(count(), 0)), CAST(NULL, 'Nullable(Float64)')) AS rebuffer_rate, "
+                f"if(grouping(b_kind) = 0, toNullable(sum(sum_br) / nullIf(sum(br_reqs), 0)), CAST(NULL, 'Nullable(Float64)')) AS avg_br, "
+                f"if(grouping(b_kind) = 0, toNullable(sum(sum_br) / nullIf(sum(br_reqs), 0)), CAST(NULL, 'Nullable(Float64)')) AS avg_br_all, "
+                f"if(grouping(b_kind) = 0, toNullable(sum(sum_bl) / nullIf(sum(bl_reqs), 0)), CAST(NULL, 'Nullable(Float64)')) AS avg_bl, "
+                f"if(grouping(b_kind) = 0, toNullable(sum(sum_bl) / nullIf(sum(bl_reqs), 0)), CAST(NULL, 'Nullable(Float64)')) AS avg_bl_all, "
+                f"{'if(grouping(dur_bucket) = 0, toFloat64(sum(duration)), toFloat64(0))' if want_duration_dist else 'toFloat64(0)'} AS positive_duration_sum, "
+                f"{'if(grouping(dur_bucket) = 0, toUInt64(count()), toUInt64(0))' if want_duration_dist else 'toUInt64(0)'} AS positive_duration_count "
+                f"FROM ("
+                f"SELECT (g_cid = 1 AND g_asn = 1) AS is_sess, "
+                f"{ns_col}, {dur_col}, {dur_val_col}, "
+                f"if(is_sess, '', multiIf({', '.join(kind_arms)}, '')) AS b_kind, "
+                f"if(is_sess, '', multiIf({', '.join(k_arms)}, '')) AS b_k, "
+                f"had_rebuffer, sum_br, br_reqs, sum_bl, bl_reqs "
+                f"FROM ("
+                f"SELECT {', '.join(inner_sel)} "
+                f"FROM ({_ev(*ev_cols)}) "
+                f"GROUP BY GROUPING SETS ({', '.join(gsets)}) "
+                f"HAVING {' OR '.join(having_parts)}"
+                f")) "
+                f"GROUP BY GROUPING SETS ({', '.join(outer_gsets)}) "
+                f"HAVING {' OR '.join(outer_having)}"
+                f")) WHERE kind IN ('new_sessions', 'duration') OR rn <= {{top_n:UInt32}}"
+            )
+            sessions_and_breakdowns_sql = (
+                f"/* cmcd:sessions_and_breakdowns */ SELECT {outer_cols} FROM ({' UNION ALL '.join(merged_branches)})"
+            )
+        elif fold_sessions_and_breakdowns:
             sessions_and_breakdowns_sql = (
                 f"/* cmcd:sessions_and_breakdowns */ SELECT {outer_cols} FROM ({' UNION ALL '.join(branches)})"
             )
+
+        if fold_sessions_and_breakdowns:
 
             def _run_sessions_and_breakdowns() -> dict[str, Any]:
                 rows = execute(sessions_and_breakdowns_sql, params)

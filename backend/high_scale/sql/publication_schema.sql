@@ -10,7 +10,8 @@ CREATE TABLE IF NOT EXISTS high_scale_batch_publications
     quorum_acked UInt8,
     publication_state Enum8('pending' = 1, 'visible' = 2),
     manifest_version UInt64,
-    updated_at DateTime64(3, 'UTC')
+    updated_at DateTime64(3, 'UTC'),
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1
 )
 ENGINE = ReplicatedReplacingMergeTree(manifest_version)
 ('/clickhouse/tables/{shard}/high_scale_batch_publications', '{replica}')

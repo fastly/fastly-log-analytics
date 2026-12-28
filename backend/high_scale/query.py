@@ -48,6 +48,7 @@ from backend.high_scale._common import (
     clickhouse_string_literal,
     decode_pct,
     format_iso_utc_or_empty,
+    is_real_clickhouse_client,
     recover_request_timestamp,
     request_timestamp_sql,
     v2_typed_cf_string_expr,
@@ -8091,6 +8092,90 @@ def _rewrite_admin_promoted_cf_sql(
     return "".join(out_parts), ""
 
 
+_PAGE_LOOKUP_INNER_RE = re.compile(
+    r"\(SELECT groupArray\(\(_part, _part_offset\)\) FROM "
+    r"\(SELECT _part, _part_offset FROM (?P<from_sql>[a-zA-Z0-9_]+(?: AS [a-zA-Z0-9_]+)?)"
+    r"(?: WHERE (?P<where_sql>.*))? "
+    r"ORDER BY toStartOfHour\(event_timestamp\) DESC, event_timestamp DESC LIMIT (?P<k>[0-9]+)\)\) AS __fla_page_rows"
+)
+_PAGE_READ_TAIL_RE = re.compile(r"LIMIT (?P<limit>[0-9]+) OFFSET (?P<offset>[0-9]+)\)")
+
+
+def _parse_ch_ts(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+    if isinstance(value, str):
+        norm = value.replace(" ", "T", 1)
+        if not norm.endswith(("Z", "+00:00")):
+            norm += "+00:00"
+        try:
+            return datetime.fromisoformat(norm).astimezone(UTC)
+        except ValueError:
+            return None
+    return None
+
+
+def _probe_latest_rows_sql(
+    sql: str,
+    *,
+    req_table: str,
+    start_time: str | None,
+    end_time: str | None,
+    row_cap: int,
+    exec_fn: Any,
+    exec_kwargs: dict[str, Any],
+) -> tuple[str, int] | None:
+    """Narrow a page-1 newest-first lookup to the last 60s when that window already holds all requested rows."""
+    m = _PAGE_LOOKUP_INNER_RE.search(sql)
+    tail_m = _PAGE_READ_TAIL_RE.search(sql[m.end() :]) if m is not None else None
+    if m is None or tail_m is None:
+        return None
+    limit, offset = int(tail_m["limit"]), int(tail_m["offset"])
+    k = int(m["k"])
+    if offset != 0 or k <= 0 or k > 1000 or not re.fullmatch(r"[a-zA-Z0-9_]+", req_table):
+        return None
+    parts_kwargs = {k_: v for k_, v in exec_kwargs.items() if k_ not in ("settings", "params")}
+    parts_kwargs["settings"] = {}
+    parts_rows = exec_fn(
+        "SELECT toTimeZone(max(max_time), 'UTC') AS max_t FROM system.parts "
+        f"WHERE database = currentDatabase() AND table = '{req_table}' AND active AND rows > 0",
+        **parts_kwargs,
+    )
+    if not parts_rows:
+        return None
+    max_t = _parse_ch_ts(parts_rows[0].get("max_t"))
+    if max_t is None:
+        return None
+    end_dt = _range_value(end_time)
+    start_dt = _range_value(start_time)
+    probe_hi = min(end_dt, max_t) if end_dt is not None else max_t
+    probe_start = probe_hi - timedelta(seconds=60)
+    if start_dt is not None and probe_start <= start_dt:
+        return None
+    probe_lit = f"toDateTime64('{probe_start.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+    where_sql = m["where_sql"]
+    probe_where = (
+        f"({where_sql}) AND event_timestamp >= {probe_lit}" if where_sql else f"event_timestamp >= {probe_lit}"
+    )
+    probe_rows = exec_fn(
+        "SELECT count() AS n, min(event_timestamp) AS lo FROM ("
+        f"SELECT event_timestamp FROM {m['from_sql']} WHERE {probe_where} "
+        f"ORDER BY toStartOfHour(event_timestamp) DESC, event_timestamp DESC LIMIT {k})",
+        **exec_kwargs,
+    )
+    if not probe_rows or int(probe_rows[0].get("n") or 0) < k:
+        return None
+    lo_dt = _parse_ch_ts(probe_rows[0].get("lo"))
+    if lo_dt is None or lo_dt <= probe_start:
+        return None
+    new_lookup = (
+        "(SELECT groupArray((_part, _part_offset)) FROM "
+        f"(SELECT _part, _part_offset FROM {m['from_sql']} WHERE {probe_where} "
+        f"ORDER BY toStartOfHour(event_timestamp) DESC, event_timestamp DESC LIMIT {k})) AS __fla_page_rows"
+    )
+    return sql[: m.start()] + new_lookup + sql[m.end() :], min(limit, row_cap)
+
+
 def _wrap_admin_or_slo_query(
     sql: str,
     *,
@@ -8441,7 +8526,24 @@ def query_endpoint(
             exec_kwargs["rewrite_cf"] = False
         if query_params and uses_params:
             exec_kwargs["params"] = query_params
-        res = exec_fn(sql, **exec_kwargs)
+        res = None
+        if not req.explain and _PAGE_ROWS_NAME in sql and not archive_tables and is_real_clickhouse_client(client):
+            probed = _probe_latest_rows_sql(
+                sql,
+                req_table=req_table,
+                start_time=start_time,
+                end_time=end_time,
+                row_cap=row_cap,
+                exec_fn=exec_fn,
+                exec_kwargs=exec_kwargs,
+            )
+            if probed is not None:
+                probed_sql, expected_rows = probed
+                candidate = exec_fn(probed_sql, **exec_kwargs)
+                if len(candidate or ()) >= expected_rows:
+                    res = candidate
+        if res is None:
+            res = exec_fn(sql, **exec_kwargs)
         if req.explain:
             explain_sql = f"EXPLAIN {sql}"
             explain_rows = exec_fn(explain_sql, **exec_kwargs)

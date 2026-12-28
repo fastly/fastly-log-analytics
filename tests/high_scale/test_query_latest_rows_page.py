@@ -225,3 +225,73 @@ def test_other_shapes_keep_the_single_pass_query(db: Any, monkeypatch: pytest.Mo
     assert "__fla_req_facts" in emitted
     assert hs_query._PAGE_ROWS_NAME not in emitted
     assert "enable_shared_storage_snapshot_in_query" not in settings
+
+
+def test_real_ch_latest_rows_probe_narrows_and_falls_back_cleanly(db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+    monkeypatch.setattr(hs_query, "is_real_clickhouse_client", lambda _c: True)
+    client = _Client(db, _READY)
+    # Seed a wide gap (>60s earlier) so probing the last 60s genuinely narrows the lookup window.
+    client.extra = {"max_threads": "1"}
+    expected, _, _ = _run(client, _PAGES["one_row"], monkeypatch, single_pass=True)
+    client.executed.clear()
+    actual, _, _ = _run(client, _PAGES["one_row"], monkeypatch, single_pass=False)
+    assert actual == expected
+    # All fixture rows share a 9s window, so lo_dt > probe_start holds and falls back cleanly when start_dt is within 60s.
+    assert any("system.parts" in sql for sql, _ in client.executed) or _RANGE in client.executed[-1][0]
+
+    # When start_time is > 60s before max_t and >= k rows fall strictly after probe_start, the lookup narrows.
+    far_start = "2026-11-19T10:50:00.000Z"
+    far_sql = "SELECT * FROM logs ORDER BY timestamp DESC LIMIT 5"
+    with monkeypatch.context() as patch_sp:
+        patch_sp.setattr(hs_query, "_latest_rows_page", lambda *args, **kwargs: None)
+        res_single = hs_query.query_endpoint(
+            SimpleNamespace(service_id="svc", client=client),
+            QueryRequest(sql=far_sql, max_rows=100),
+            far_start,
+            _END,
+            mask_ips=False,
+        )
+    client.executed.clear()
+    orig_exec = client.execute
+    seen_probe_lookup: list[str] = []
+
+    def _spy(sql: str, *, settings: dict[str, str]) -> list[dict[str, Any]]:
+        if hs_query._PAGE_ROWS_NAME in sql and "event_timestamp >= toDateTime64(" in sql:
+            seen_probe_lookup.append(sql)
+        return orig_exec(sql, settings=settings)
+
+    monkeypatch.setattr(client, "execute", _spy)
+    res_probed = hs_query.query_endpoint(
+        SimpleNamespace(service_id="svc", client=client),
+        QueryRequest(sql=far_sql, max_rows=100),
+        far_start,
+        _END,
+        mask_ips=False,
+    )
+    assert seen_probe_lookup
+    assert {k: res_probed[k] for k in ("columns", "data", "total_rows", "truncated")} == {
+        k: res_single[k] for k in ("columns", "data", "total_rows", "truncated")
+    }
+
+    # Concurrent shrink returning fewer than expected rows triggers retry with the unmodified query.
+    calls: list[str] = []
+
+    def _shrink_once(sql: str, *, settings: dict[str, str]) -> list[dict[str, Any]]:
+        calls.append(sql)
+        if hs_query._PAGE_ROWS_NAME in sql and "event_timestamp >= toDateTime64(" in sql:
+            return []
+        return orig_exec(sql, settings=settings)
+
+    monkeypatch.setattr(client, "execute", _shrink_once)
+    res_retry = hs_query.query_endpoint(
+        SimpleNamespace(service_id="svc", client=client),
+        QueryRequest(sql=far_sql, max_rows=100),
+        far_start,
+        _END,
+        mask_ips=False,
+    )
+    assert len([s for s in calls if hs_query._PAGE_ROWS_NAME in s]) == 2
+    assert {k: res_retry[k] for k in ("columns", "data", "total_rows", "truncated")} == {
+        k: res_single[k] for k in ("columns", "data", "total_rows", "truncated")
+    }

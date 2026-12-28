@@ -590,3 +590,38 @@ def test_url_perf_candidates_p95_gate_matches_tdigest_and_handles_empty_in_chdb(
         assert "quantileTDigestIf(0.95)(" in sql and "maxIf(" not in sql and "quantileIf(" not in sql
         rows = json.loads(str(session.query(sql, "JSON", params=params)))["data"]
         assert [r["k"] for r in rows] == ["/small_keep"], (v2_flag, rows)
+
+
+def test_cmcd_materialized_sessions_and_breakdowns_isolates_country_tdigest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _empty(_sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        return []
+
+    class _FakeLiveClient(_RecordingCHClient):
+        def __init__(self) -> None:
+            super().__init__(_empty)
+            self._http = SimpleNamespace(_transport=object())
+
+    req = CmcdRequest(bucket_seconds=300, top_n=10)
+    monkeypatch.setattr(hs_cmcd, "_is_live_clickhouse_client", lambda _c: True)
+    monkeypatch.setattr(hs_cmcd, "_use_materialized_cmcd_cols", lambda *_a, **_kw: True)
+    monkeypatch.setattr(hs_cmcd, "cmcd_rollup_read_enabled", lambda: False)
+
+    live = _FakeLiveClient()
+    svc_live = SimpleNamespace(service_id="svc-mat-2br", client=live)
+    hs_cmcd.cmcd_aggregates(
+        svc_live,
+        req,
+        "2026-11-25T10:00:00Z",
+        "2026-11-25T10:20:00Z",
+        {"sessions_ts", "session_duration_dist", "top_content", "rebuffer_by_country", "rebuffer_by_asn"},
+        False,
+    )  # type: ignore[arg-type]
+    sb_sql = next(sql for sql, _, _ in live.calls if "/* cmcd:sessions_and_breakdowns */" in sql)
+    parts = sb_sql.split(" UNION ALL ")
+    assert len(parts) == 2
+    country_part, merged_part = parts
+    assert "WHERE country != ''" in country_part and "quantileTDigestIf(0.5)(mtp" in country_part
+    assert "GROUP BY GROUPING SETS ((sid_h), (cid, sid_h), (asn_key, sid_h))" in merged_part
+    assert "quantileTDigest" not in merged_part

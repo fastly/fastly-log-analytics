@@ -297,3 +297,72 @@ def test_canonical_ipv4_check_agrees_with_reprinting_the_address(
     )
     assert [r["client_ip"] for r in rows if r["got"] != r["want"]] == []
     assert {int(r["want"]) for r in rows} == {0, 1}
+
+
+def test_keyed_page_uses_rollup_ja4_literals_and_retries_inline_on_miss(
+    services: tuple[_ChdbClient, dict[str, HighScaleService]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.high_scale.archive.clickhouse_batch import publication_batch_uuid
+    from backend.high_scale.archive.manifests import build_batch_id_from_manifest_id
+    from tests.high_scale.test_session_rollup import _insert_receipt
+
+    client, by_pool = services
+    svc = by_pool["ipv4"]
+    _setup_reads(monkeypatch, "v1", "aligned")
+    sessions._ja4_dict_cache.clear()
+    span = _WINDOWS["aligned"]
+
+    # Seed dimension='ja4' rows missing one JA4 present in _JA4 so the retry path is also exercised.
+    bid = publication_batch_uuid(svc.service_id, "request_aggregate", "1", build_batch_id_from_manifest_id("ja4-lit"))
+    _insert_receipt(client._db, svc.service_id, "request_aggregate", bid, "visible")
+    bkt = span[0].strftime("%Y-%m-%d %H:%M:%S")
+    ja4_seed = [
+        f'{{"service_id":"{svc.service_id}","bucket_start":"{bkt}","dimension":"ja4","value":"{val}","request_count":5,"batch_id":"{bid}","publication_state":"visible"}}'
+        for val in _JA4[:-1]
+    ]
+    client._db.query("INSERT INTO request_aggregates FORMAT JSONEachRow\n" + "\n".join(ja4_seed))
+    orig_rewrite = client.rewrite_publication_fence  # type: ignore[attr-defined]
+    monkeypatch.setattr(
+        client,
+        "rewrite_publication_fence",
+        lambda sql, _p=None: (
+            f"batch_id = toUUID('{bid}')" if "domain='request_aggregate'" in sql else orig_rewrite(sql, _p)
+        ),
+        raising=False,
+    )
+    expected = _general(svc, _request(), span)
+    client.calls.clear()
+    actual = _page(svc, _request(), span)
+    assert actual == expected
+    page_sqls = [s for s in client.calls if "/* sessions:page */" in s]
+    assert len(page_sqls) == 2
+    assert "{kjd0:String}" in page_sqls[0]
+    assert "WHERE indexHint(" not in page_sqls[0]
+    assert "WHERE indexHint(" in page_sqls[1]
+    assert "jd[jid]" in page_sqls[1]
+
+    # Once all JA4 values are present in the rollup, only the single literal-jd page query runs.
+    bid2 = publication_batch_uuid(svc.service_id, "request_aggregate", "1", build_batch_id_from_manifest_id("ja4-all"))
+    _insert_receipt(client._db, svc.service_id, "request_aggregate", bid2, "visible")
+    client._db.query(
+        "INSERT INTO request_aggregates FORMAT JSONEachRow\n"
+        f'{{"service_id":"{svc.service_id}","bucket_start":"{bkt}","dimension":"ja4","value":"{_JA4[-1]}","request_count":5,"batch_id":"{bid2}","publication_state":"visible"}}\n'
+        f'{{"service_id":"{svc.service_id}","bucket_start":"{bkt}","dimension":"ja4","value":"gap","request_count":5,"batch_id":"{bid2}","publication_state":"visible"}}'
+    )
+    monkeypatch.setattr(
+        client,
+        "rewrite_publication_fence",
+        lambda sql, _p=None: (
+            f"batch_id IN (toUUID('{bid}'), toUUID('{bid2}'))"
+            if "domain='request_aggregate'" in sql
+            else orig_rewrite(sql, _p)
+        ),
+        raising=False,
+    )
+    sessions._ja4_dict_cache.clear()
+    client.calls.clear()
+    assert _page(svc, _request(), span) == expected
+    page_sqls_full = [s for s in client.calls if "/* sessions:page */" in s]
+    assert len(page_sqls_full) == 1
+    assert "{kjd0:String}" in page_sqls_full[0]
+    assert "WHERE indexHint(" not in page_sqls_full[0]

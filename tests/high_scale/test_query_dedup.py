@@ -327,3 +327,78 @@ def test_network_quality_filtered_runs_all_five_queries_concurrently(
     data_calls = [sql for sql, _ in client.calls if "/* hs_network:window_rows */" not in sql]
     assert len(window_calls) == 1
     assert len(data_calls) == 5
+
+
+def test_network_bundle_shares_active_minutes_across_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    hs_network._network_memo.cache.clear()
+    hs_network._network_model_cache.clear()
+    hs_network._network_json_cache.clear()
+    hs_network._window_rows_cache.clear()
+    hs_network._pop_fact_cache.clear()
+    hs_network._pop_rollup_cache.clear()
+
+    end = datetime(2026, 12, 28, 6, 30, tzinfo=UTC)
+    start = end - timedelta(minutes=20)
+    active_ts = int((start + timedelta(minutes=5)).timestamp())
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_network:window_rows */" in sql:
+            return [{"total_rows": 5_000_000}]
+        if "/* network:v2_coverage */" in sql:
+            return []
+        if "/* hs_network:active_minutes */" in sql:
+            return [{"active_mins": 1, "min_ts": active_ts, "max_ts": active_ts, "mins": [active_ts]}]
+        if "AS pop_reqs_map" in sql:
+            if f"toDateTime({active_ts}, 'UTC')" in sql:
+                return [{"total_reqs": 10, "total_bytes": 1000, "rtt_quants": [1000.0] * 4}]
+            return [{"total_reqs": 0}]
+        if "SELECT 'region' AS dimension" in sql:
+            if f"toDateTime({active_ts}, 'UTC')" in sql:
+                return [{"dimension": "region", "label": "CA", "rtt_ms": 10.0, "reqs": 10}]
+            return []
+        if "dimension IN ('country', 'asn', 'pop')" in sql:
+            return [{"dimension": "country", "label": "US", "rtt_ms": 10.0, "reqs": 10}]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    svc = HighScaleService(
+        service_id="svc-net-bundle-active-mins",
+        client=client,
+        cursor_secret=b"test-net-secret-32-bytes-long!!!",
+        request_watermark=lambda: end,
+    )
+    hs_network.network_bundle(
+        svc,
+        NetworkBundleRequest(bucket_seconds=60, top_n=10, sections=["quality", "transport"]),
+        start.isoformat(),
+        end.isoformat(),
+    )
+    active_calls = [sql for sql, _ in client.calls if "/* hs_network:active_minutes */" in sql]
+    assert len(active_calls) == 1
+
+
+def test_network_health_map_metro_v2_splits_geo_after_groupby(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.models.analytics import NetworkHealthRequest
+
+    hs_network._network_memo.cache.clear()
+    monkeypatch.setattr(hs_network, "_network_v2_coverage_status", lambda *_a, **_kw: "v2")
+    client = _FakeRealCHClient(lambda sql, _p: [{"asn": 7922, "cnt": 10}] if "top_asns_v2" in sql else [])
+    svc = HighScaleService(
+        service_id="svc-net-map-split",
+        client=client,
+        cursor_secret=b"test-net-secret-32-bytes-long!!!",
+        request_watermark=lambda: datetime(2026, 12, 28, 6, 0, tzinfo=UTC),
+    )
+    hs_network.network_health(
+        svc,
+        NetworkHealthRequest(bucket_seconds=60),
+        "2026-12-28T05:00:00Z",
+        "2026-12-28T06:00:00Z",
+    )
+    mm_sql = next(sql for sql, _ in client.calls if "/* hs_network:map_metro_v2 */" in sql)
+    assert "GROUP BY GROUPING SETS ((value, bucket_ts), (value))" in mm_sql
+    assert "splitByChar('\\t', value) AS parts" in mm_sql
+    assert "intDiv(toUnixTimestamp(bucket_start), 60) * 60" not in mm_sql

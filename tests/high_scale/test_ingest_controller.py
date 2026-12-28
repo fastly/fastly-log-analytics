@@ -6311,3 +6311,72 @@ def test_deferred_request_native_fallback_preserves_rollup_flags(monkeypatch: py
         CMCD_DIMS_TABLE,
         CMCD_SESSION_MINUTE_TABLE,
     } <= set(rb_tables)
+
+
+@pytest.mark.no_postgres
+def test_watermark_bounds_edges_from_system_parts_and_falls_back_per_missing_edge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from backend.high_scale.ingest_controller import service as hs_service
+
+    hs_service._WATERMARK_CACHE.clear()
+    monkeypatch.setattr(hs_service, "is_real_clickhouse_client", lambda _c: True)
+
+    def _make_client(handler):
+        return SimpleNamespace(execute=handler, _http=SimpleNamespace(_transport=object()))
+
+    # Empty table skips scanning request_facts.
+    empty_calls: list[str] = []
+
+    def _empty_handler(sql: str, _params=None):
+        empty_calls.append(sql)
+        if "system.parts" in sql:
+            return [{"min_t": None, "max_t": None, "part_count": 0}]
+        raise AssertionError(f"unexpected query: {sql}")
+
+    empty_wm = hs_service._watermark(_make_client(_empty_handler), "svc-empty", "request", owner_epoch=1)
+    assert empty_wm.coverage_start is None and empty_wm.coverage_end is None
+    assert len(empty_calls) == 1 and "system.parts" in empty_calls[0]
+
+    # Bounded UNION ALL hits both edges in one query without falling back.
+    hs_service._WATERMARK_CACHE.clear()
+    hit_calls: list[tuple[str, dict]] = []
+
+    def _hit_handler(sql: str, params=None):
+        hit_calls.append((sql, dict(params or {})))
+        if "system.parts" in sql:
+            return [{"min_t": "2026-12-18 23:21:39", "max_t": "2026-12-28 06:35:19", "part_count": 120}]
+        return [
+            {"edge": "first", "event_timestamp": "2026-12-18 23:21:39.079", "row_id": "id-first"},
+            {"edge": "last", "event_timestamp": "2026-12-28 06:35:19.274", "row_id": "id-last"},
+        ]
+
+    hit_wm = hs_service._watermark(_make_client(_hit_handler), "svc-hit", "request", owner_epoch=1)
+    assert hit_wm.coverage_start == datetime(2026, 12, 18, 23, 21, 39, 79000, tzinfo=UTC)
+    assert hit_wm.coverage_end == datetime(2026, 12, 28, 6, 35, 19, 274000, tzinfo=UTC)
+    assert hit_wm.last_visible_event_id == "id-last"
+    assert len(hit_calls) == 2
+    assert "wm_first_hi" in hit_calls[1][0] and "wm_last_lo" in hit_calls[1][0]
+    assert hit_calls[1][1]["wm_first_hi"] == datetime(2026, 12, 19, 0, 21, 39, tzinfo=UTC)
+    assert hit_calls[1][1]["wm_last_lo"] == datetime(2026, 12, 28, 6, 34, 19, tzinfo=UTC)
+
+    # Missing 'first' edge falls back ONLY for 'first', keeping bounded 'last'.
+    hs_service._WATERMARK_CACHE.clear()
+    fb_calls: list[str] = []
+
+    def _fb_handler(sql: str, _params=None):
+        fb_calls.append(sql)
+        if "system.parts" in sql:
+            return [{"min_t": "2026-12-18 23:21:39", "max_t": "2026-12-28 06:35:19", "part_count": 120}]
+        if "wm_first_hi" in sql:
+            return [{"edge": "last", "event_timestamp": "2026-12-28 06:35:19.274", "row_id": "id-last"}]
+        return [{"edge": "first", "event_timestamp": "2026-12-20 01:00:00.000", "row_id": "id-first-fb"}]
+
+    fb_wm = hs_service._watermark(_make_client(_fb_handler), "svc-fb", "request", owner_epoch=1)
+    assert fb_wm.coverage_start == datetime(2026, 12, 20, 1, 0, 0, tzinfo=UTC)
+    assert fb_wm.coverage_end == datetime(2026, 12, 28, 6, 35, 19, 274000, tzinfo=UTC)
+    assert len(fb_calls) == 3
+    assert "SELECT 'first' AS edge" in fb_calls[2]
+    assert "wm_first_hi" not in fb_calls[2] and "UNION ALL" not in fb_calls[2]

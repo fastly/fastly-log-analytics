@@ -2816,22 +2816,27 @@ def test_publication_schema_and_ttl_upgrade_are_safe_and_idempotent() -> None:
     )
     assert "updated_at DateTime64(3, 'UTC')" in stmt
     assert "TTL toDateTime(updated_at) + INTERVAL 120 DAY" in stmt
+    assert "INDEX idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1" in stmt
     standalone = prepare_schema_sql(pub_sql, replicated=False)
     assert "ReplacingMergeTree(manifest_version)" in standalone
     assert "TTL toDateTime(updated_at) + INTERVAL 120 DAY" in standalone
+    assert "INDEX idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1" in standalone
     assert "TTL toDateTime(updated_at) + INTERVAL 120 DAY" in prepare_schema_sql(pub_sql, replicated=True)
 
-    for engine_full, should_alter in (
-        ("", False),
-        ("ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)", True),
+    for engine_full, has_idx, should_alter in (
+        ("", False, False),
+        ("ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)", False, True),
+        ("ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)", True, True),
         (
             "ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id) "
             "TTL toDateTime(updated_at) + toIntervalDay(120)",
+            False,
             False,
         ),
         (
             "ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id) "
             "TTL toDateTime(updated_at) + INTERVAL 120 DAY",
+            True,
             False,
         ),
     ):
@@ -2841,7 +2846,11 @@ def test_publication_schema_and_ttl_upgrade_are_safe_and_idempotent() -> None:
             def execute(self, sql: str, *_args: object, **_kwargs: object) -> list[dict[str, str]]:
                 executed.append(sql)
                 if "FROM system.tables" in sql and "high_scale_batch_publications" in sql:
-                    return [{"engine_full": engine_full}] if engine_full else []
+                    return (
+                        [{"name": "high_scale_batch_publications", "engine_full": engine_full}] if engine_full else []
+                    )
+                if "FROM system.data_skipping_indices" in sql and "high_scale_batch_publications" in sql:
+                    return [{"name": "idx_batch_id"}] if has_idx else []
                 return []
 
         promote_cf_columns_and_mvs(_FakeClient())  # type: ignore[arg-type]
@@ -2852,6 +2861,19 @@ def test_publication_schema_and_ttl_upgrade_are_safe_and_idempotent() -> None:
             ]
         else:
             assert alters == []
+        idx_alters = [s for s in executed if "ADD INDEX IF NOT EXISTS idx_batch_id" in s]
+        idx_mat = [s for s in executed if "MATERIALIZE INDEX idx_batch_id" in s]
+        if engine_full and not has_idx:
+            assert idx_alters == [
+                "ALTER TABLE high_scale_batch_publications "
+                "ADD INDEX IF NOT EXISTS idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1"
+            ]
+            assert idx_mat == [
+                "ALTER TABLE high_scale_batch_publications MATERIALIZE INDEX idx_batch_id SETTINGS mutations_sync = 0"
+            ]
+        else:
+            assert idx_alters == []
+            assert idx_mat == []
 
 
 @pytest.mark.no_postgres

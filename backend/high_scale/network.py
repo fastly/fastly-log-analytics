@@ -1168,15 +1168,23 @@ def _network_time_sample_windows(stride: int, *, start: datetime, end: datetime)
     if span_s <= stride:
         return []
     target_sampled_s = max(1, span_s // stride)
-    n_windows = min(16, max(1, target_sampled_s // 120)) if target_sampled_s >= 120 else 1
-    win_s = max(1, target_sampled_s // n_windows)
+    if target_sampled_s >= 120:
+        n_windows = min(16, max(1, target_sampled_s // 120))
+        base_w, rem_w = max(1, target_sampled_s // n_windows), 0
+    elif span_s >= 120 and target_sampled_s >= 4:
+        # Spread sub-120s samples across the window so a quiet leading edge does not trigger a full-scan fallback.
+        n_windows = min(16, max(2, min(span_s // 60, target_sampled_s // 4)))
+        base_w, rem_w = divmod(target_sampled_s, n_windows)
+    else:
+        n_windows = 1
+        base_w, rem_w = target_sampled_s, 0
     step_s = span_s // n_windows
     windows: list[tuple[int, int]] = []
     for i in range(n_windows):
         slot_lo = start_ts + i * step_s
         slot_hi = end_ts if i == n_windows - 1 else start_ts + (i + 1) * step_s
         slot_dur = slot_hi - slot_lo
-        w_dur = min(win_s, slot_dur)
+        w_dur = min(base_w + (1 if i < rem_w else 0), slot_dur)
         if w_dur <= 0:
             continue
         slack = slot_dur - w_dur
@@ -2268,14 +2276,15 @@ def network_health(
             net_fence = visible_publication_fence_sql(
                 "network_dimensions", client=service.client, service_id=service.service_id
             )
-            bucket_expr_dim = f"intDiv(toUnixTimestamp(bucket_start), {bs}) * {bs}"
-            geo_parts = "splitByChar('\\t', value)"
+            bucket_expr_dim = (
+                "toUnixTimestamp(bucket_start)" if bs == 60 else f"intDiv(toUnixTimestamp(bucket_start), {bs}) * {bs}"
+            )
+            # Split the tab-delimited geo key only after aggregation (verified 1:1 with the 4-tuple).
             map_sql_v2 = (
                 "/* hs_network:map_v2 */ "
-                f"SELECT arrayElement({geo_parts}, 1) AS country, "
-                f"arrayElement({geo_parts}, 2) AS city, "
-                f"arrayElement({geo_parts}, 3) AS region, "
-                f"arrayElement({geo_parts}, 4) AS metro, "
+                "SELECT parts[1] AS country, parts[2] AS city, parts[3] AS region, parts[4] AS metro, "
+                "bucket_ts, lat, lon, rtt_quants, avg_ploss, error_pct, reqs FROM ("
+                "SELECT splitByChar('\\t', value) AS parts, "
                 f"{bucket_expr_dim} AS bucket_ts, "
                 "anyIf(lat, isNotNull(lat) AND isFinite(lat)) AS lat, "
                 "anyIf(lon, isNotNull(lon) AND isFinite(lon)) AS lon, "
@@ -2288,8 +2297,8 @@ def network_health(
                 "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
                 "AND dimension = 'geo' "
                 f"WHERE {net_fence} "
-                "GROUP BY country, city, region, metro, bucket_ts "
-                "HAVING reqs > 0 "
+                "GROUP BY value, bucket_ts "
+                "HAVING reqs > 0) "
                 "ORDER BY bucket_ts ASC, reqs DESC LIMIT 100 BY bucket_ts LIMIT 20000"
             )
             if not map_only:
@@ -2297,11 +2306,10 @@ def network_health(
                     "/* hs_network:map_metro_v2 */ "
                     "SELECT is_metro, country, city, region, metro, bucket_ts, lat, lon, rtt_quants, avg_ploss, error_pct, reqs "
                     "FROM ("
-                    f"SELECT grouping(bucket_ts) AS is_metro, "
-                    f"arrayElement({geo_parts}, 1) AS country, "
-                    f"arrayElement({geo_parts}, 2) AS city, "
-                    f"arrayElement({geo_parts}, 3) AS region, "
-                    f"arrayElement({geo_parts}, 4) AS metro, "
+                    "SELECT is_metro, parts[1] AS country, parts[2] AS city, parts[3] AS region, parts[4] AS metro, "
+                    "bucket_ts, lat, lon, rtt_quants, avg_ploss, error_pct, reqs FROM ("
+                    "SELECT grouping(bucket_ts) AS is_metro, "
+                    "splitByChar('\\t', value) AS parts, "
                     f"{bucket_expr_dim} AS bucket_ts, "
                     "anyIf(lat, isNotNull(lat) AND isFinite(lat)) AS lat, "
                     "anyIf(lon, isNotNull(lon) AND isFinite(lon)) AS lon, "
@@ -2314,9 +2322,8 @@ def network_health(
                     "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
                     "AND dimension = 'geo' "
                     f"WHERE {net_fence} "
-                    "GROUP BY GROUPING SETS ((country, city, region, metro, bucket_ts), (country, city, region, metro)) "
-                    "HAVING reqs > 0"
-                    ") "
+                    "GROUP BY GROUPING SETS ((value, bucket_ts), (value)) "
+                    "HAVING reqs > 0)) "
                     f"WHERE (is_metro = 1 AND {_VALID_METRO}) OR is_metro = 0 "
                     "ORDER BY is_metro DESC, bucket_ts ASC, reqs DESC "
                     "LIMIT 200 BY is_metro, bucket_ts LIMIT 40200"
@@ -3290,6 +3297,7 @@ def network_quality(
     *,
     pop_rollup_sink: Future[dict[str, tuple[int, int, Any, Any]] | None] | None = None,
     top_asn_sink: Future[list[int] | None] | None = None,
+    active_minutes_fn: Callable[[], str] | None = None,
 ) -> NetworkQualityResponse:
     start, end = parse_time_window(start_time, end_time, utc=True)
     region_country = getattr(req, "region_country", "US") or "US"
@@ -3688,7 +3696,11 @@ def network_quality(
                 by_asn = rollup_bars.get("asn") or _bar(asn_expr, "")
                 by_pop = rollup_bars.get("pop", [])
                 if region_hash and not region_rows and any(row["value"] == region_country for row in by_country):
-                    active_clause = _hs_active_minute_pk_clause(service.client, service.service_id, start, end)
+                    active_clause = (
+                        active_minutes_fn()
+                        if active_minutes_fn is not None
+                        else _hs_active_minute_pk_clause(service.client, service.service_id, start, end)
+                    )
                     if active_clause:
                         region_rows = trace.run(
                             "region_bars_fallback",
@@ -4257,6 +4269,7 @@ def get_transport_metrics(
     filters: Any = None,
     *,
     pop_fact_sink: Future[tuple[list[dict[str, Any]], int] | None] | None = None,
+    active_minutes_fn: Callable[[], str] | None = None,
 ) -> TransportMetrics:
     start, end = parse_time_window(start_time, end_time, utc=True)
     table = request_facts_read_table()
@@ -4476,7 +4489,11 @@ def get_transport_metrics(
                     )
                 rows = trace.run("summary", lambda: service.client.execute(combined_sql, params), source="fact")
                 if scale_factor > 1 and hash_clause and (not rows or int(rows[0].get("total_reqs") or 0) == 0):
-                    active_clause = _hs_active_minute_pk_clause(service.client, service.service_id, start, end)
+                    active_clause = (
+                        active_minutes_fn()
+                        if active_minutes_fn is not None
+                        else _hs_active_minute_pk_clause(service.client, service.service_id, start, end)
+                    )
                     if active_clause:
                         scale_factor = 1
                         rows = trace.run(
@@ -4675,6 +4692,31 @@ def network_bundle(
         top_asn_fut: Future[list[int] | None] | None = (
             Future() if (is_real_ch and want_quality and want_health and not getattr(req, "filters", None)) else None
         )
+        active_minutes_lock = threading.Lock()
+        active_minutes_slot: list[Future[str]] = []
+
+        def _shared_active_minutes() -> str:
+            with active_minutes_lock:
+                if active_minutes_slot:
+                    fut = active_minutes_slot[0]
+                    owner = False
+                else:
+                    fut = Future()
+                    active_minutes_slot.append(fut)
+                    owner = True
+            if not owner:
+                return fut.result()
+            try:
+                res = _hs_active_minute_pk_clause(service.client, service.service_id, bundle_start, bundle_end)
+            except Exception as exc:
+                fut.set_exception(exc)
+                raise
+            fut.set_result(res)
+            return res
+
+        shared_active_fn: Callable[[], str] | None = (
+            _shared_active_minutes if (is_real_ch and want_quality and want_transport) else None
+        )
         bundle_specs: tuple[tuple[str, bool, Callable[[], Any]], ...] = (
             (
                 "health",
@@ -4685,7 +4727,13 @@ def network_bundle(
                 "quality",
                 want_quality,
                 lambda: network_quality(
-                    service, q_req, start_time, end_time, pop_rollup_sink=pop_rollup_fut, top_asn_sink=top_asn_fut
+                    service,
+                    q_req,
+                    start_time,
+                    end_time,
+                    pop_rollup_sink=pop_rollup_fut,
+                    top_asn_sink=top_asn_fut,
+                    active_minutes_fn=shared_active_fn,
                 ),
             ),
             (
@@ -4703,7 +4751,14 @@ def network_bundle(
             (
                 "transport",
                 want_transport,
-                lambda: get_transport_metrics(service, start_time, end_time, req.filters, pop_fact_sink=pop_fact_fut),
+                lambda: get_transport_metrics(
+                    service,
+                    start_time,
+                    end_time,
+                    req.filters,
+                    pop_fact_sink=pop_fact_fut,
+                    active_minutes_fn=shared_active_fn,
+                ),
             ),
         )
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="hs-net-bundle") as pool:

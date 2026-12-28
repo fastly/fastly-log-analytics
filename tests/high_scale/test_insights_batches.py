@@ -2017,7 +2017,7 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
         assert "sumIf(n, oretries > 0) AS ret_cnt" in win_sql
 
         bcn_sql = dense_q["batch_beaconing"][0]
-        assert "toDateTime(" not in bcn_sql
+        assert "event_timestamp >= toDateTime(" in bcn_sql
         assert "line_ordinal %" not in bcn_sql
         assert "cityHash64(client_ip) % 20 = 0" in bcn_sql
         assert "cityHash64(custom_fields['ja4']) % 20 = 0" in bcn_sql
@@ -2389,7 +2389,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         assert "toDateTime(" in crawler_refs_sql
 
         low_sql = dense_q["low_and_slow"][0]
-        assert "toDateTime(" not in low_sql
+        assert "event_timestamp >= toDateTime(" in low_sql
         assert "intDiv(toUnixTimestamp(event_timestamp)" not in low_sql
         assert "cityHash64(client_ip) % 20 = 0" in low_sql
 

@@ -191,7 +191,11 @@ def test_rum_analytics_30d_weights_each_day_to_its_real_rows_and_counts_errors_e
     assert not any("/* rum_analytics_environments */" in sql for sql, _ in data_calls)
     assert not any("/* rum_analytics_slowest_rids */" in sql for sql, _ in data_calls)
     for sql, _ in data_calls:
-        errors_read = sql.rsplit("FROM rum_error_facts PREWHERE", 1)[-1] if "rum_error_facts" in sql else ""
+        errors_read = (
+            sql.rsplit("FROM rum_error_facts PREWHERE", 1)[-1].split("/* rum_analytics_counts_trends_pages */", 1)[0]
+            if "rum_error_facts" in sql
+            else ""
+        )
         # Errors are few enough to count exactly even though every window missed them.
         assert "event_timestamp >= toDateTime(" not in errors_read
         if "rum_analytics_exceptions" in sql:
@@ -562,3 +566,27 @@ def test_rum_slowest_unsampled_subsampled_and_literal_probe(monkeypatch: pytest.
     assert "sample_rate" in sql_sub
     assert "toUInt64(round(sum(req_w))) AS requests" in sql_sub
     assert "FROM request_facts PREWHERE" not in sql_sub
+
+
+def test_rum_analytics_counts_trends_pages_splits_vital_and_env_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* rum_analytics_any_data */" in sql:
+            return [{"has_data": 1}]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
+        hs_rum.rum_analytics(_service(client, "svc-rum-split-branches"), "2026-11-25T10:00:00Z", "2026-11-25T10:20:00Z")
+    ctp_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
+    assert "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" in ctp_sql
+    assert "SELECT 'vital' AS kind" in ctp_sql
+    assert "GROUP BY metric_name_l" in ctp_sql
+    assert "GROUP BY GROUPING SETS ((browser), (os), (device))" in ctp_sql
+    vital_branch = ctp_sql.split("SELECT 'vital' AS kind", 1)[1].split("UNION ALL", 1)[0]
+    env_branch = ctp_sql.split("GROUP BY GROUPING SETS ((browser), (os), (device))", 1)[0].rsplit("UNION ALL", 1)[1]
+    assert "uniqCombined64" not in vital_branch
+    assert "quantileExactInclusive" not in env_branch
+    events_branch = ctp_sql.split("SELECT 'vital' AS kind", 1)[0]
+    assert "quantileExactInclusiveOrNullIf(0.75)(metric_value, src = 'vitals')" not in events_branch

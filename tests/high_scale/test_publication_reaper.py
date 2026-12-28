@@ -1851,12 +1851,15 @@ class _ChdbParamClient:
 
             def _sub(match: re.Match[str], val=value) -> str:
                 ch_type = match.group(1)
+                if ch_type.startswith("DateTime64") and hasattr(val, "strftime"):
+                    ts = val.strftime("%Y-%m-%d %H:%M:%S.") + f"{val.microsecond // 1000:03d}"
+                    return f"toDateTime64('{ts}', 3, 'UTC')"
                 escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
                 if ch_type == "UUID":
                     return f"toUUID('{escaped}')"
                 return f"'{escaped}'"
 
-            bound = re.sub(rf"\{{{re.escape(name)}:([A-Za-z0-9_()]+)\}}", _sub, bound)
+            bound = re.sub(rf"\{{{re.escape(name)}:([A-Za-z0-9_() ,']+)\}}", _sub, bound)
         raw = self._session.query(bound, "JSON")
         payload = json.loads(raw.bytes())
         int_cols = {col["name"] for col in payload.get("meta", []) if "Int" in col.get("type", "")}
@@ -2162,6 +2165,131 @@ def test_duplicate_orphan_checker_fails_closed_on_bad_responses_and_errors() -> 
         client = MagicMock()
         client.execute.side_effect = seq
         assert publication_reaper.clickhouse_batch_is_duplicate_orphan(client)("svc-a", "request", "1", uid) is False
+
+
+@pytest.mark.no_postgres
+def test_duplicate_orphan_checker_uses_literal_bounds_and_skips_bounds_cte() -> None:
+    from datetime import UTC, datetime, timedelta
+    from uuid import UUID
+
+    uid = str(UUID(int=55))
+    min_ts_str = "2026-12-28 06:10:17.843"
+    max_ts_str = "2026-12-28 06:10:35.908"
+    calls: list[tuple[str, dict]] = []
+
+    class _Client:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def execute(self, sql: str, params: dict | None = None):
+            calls.append((sql, dict(params or {})))
+            self.n += 1
+            if self.n == 1:
+                return [
+                    {
+                        "receipt_rows": 1,
+                        "visible_receipt_rows": 0,
+                        "latest_publication_state": "pending",
+                        "latest_visible_rows": 0,
+                        "latest_quorum_acked": 0,
+                    }
+                ]
+            if self.n == 2:
+                return [{"total_rows": 2, "invalid_rows": 0, "min_ts": min_ts_str, "max_ts": max_ts_str}]
+            return [{"orphan_rows": 2, "unmatched_rows": 0}]
+
+    assert publication_reaper.clickhouse_batch_is_duplicate_orphan(_Client())("svc-a", "request", "1", uid) is True
+    assert len(calls) == 3
+    stats_sql = calls[1][0]
+    assert "min(event_timestamp) AS min_ts, max(event_timestamp) AS max_ts" in stats_sql
+    check_sql, check_params = calls[2]
+    assert "bounds AS (" not in check_sql
+    assert "INTERVAL 1 DAY" not in check_sql
+    assert "event_timestamp >= {orphan_min_ts:DateTime64(3, 'UTC')}" in check_sql
+    assert "event_timestamp <= {orphan_max_ts:DateTime64(3, 'UTC')}" in check_sql
+    assert "event_timestamp >= {win_min_ts:DateTime64(3, 'UTC')}" in check_sql
+    assert "event_timestamp <= {win_max_ts:DateTime64(3, 'UTC')}" in check_sql
+    assert check_params["orphan_min_ts"] == datetime(2026, 12, 28, 6, 10, 17, 843000, tzinfo=UTC)
+    assert check_params["orphan_max_ts"] == datetime(2026, 12, 28, 6, 10, 35, 908000, tzinfo=UTC)
+    assert check_params["win_min_ts"] == check_params["orphan_min_ts"] - timedelta(seconds=1)
+    assert check_params["win_max_ts"] == check_params["orphan_max_ts"] + timedelta(seconds=1)
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_batch_has_no_rows_caches_frozen_v1_empty_and_backs_off_unindexed_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from backend.core.clickhouse.constants import ClickHouseError
+
+    b_empty, b_present = str(UUID(int=71)), str(UUID(int=72))
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "1")
+    monkeypatch.setenv("HIGH_SCALE_AGG_V1_WRITE", "false")
+    calls: list[tuple[str, object]] = []
+    now = 10.0
+    monkeypatch.setattr(publication_reaper.time, "monotonic", lambda: now)
+
+    class _RealLikeClient:
+        _http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql: str, params: dict | None = None, *, settings=None):  # noqa: ARG002
+            calls.append((sql, settings))
+            if "system.data_skipping_indices" in sql:
+                return [{"table": "request_aggregates_v2"}]
+            if "`request_aggregates_v2`" in sql:
+                return []
+            if "`request_aggregates`" in sql:
+                return [{"batch_id_str": b_present}] if b_present in sql else []
+            return []
+
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_RealLikeClient())
+    assert checker.batch("svc-f", {"request_aggregate": {b_empty, b_present}}) == frozenset({b_empty})  # type: ignore[attr-defined]
+    v1_calls = [(s, st) for s, st in calls if "`request_aggregates`" in s]
+    assert len(v1_calls) == 1
+    assert v1_calls[0][1] == {"max_execution_time": "120"}
+    v2_calls = [(s, st) for s, st in calls if "`request_aggregates_v2`" in s]
+    assert len(v2_calls) == 1
+    assert v2_calls[0][1] is None
+
+    # Second call skips frozen request_aggregates for b_empty entirely.
+    calls.clear()
+    assert checker.batch("svc-f", {"request_aggregate": {b_empty}}) == frozenset({b_empty})  # type: ignore[attr-defined]
+    assert [s for s, _ in calls if "`request_aggregates`" in s] == []
+
+    # When HIGH_SCALE_AGG_V1_WRITE=true, frozen cache is bypassed.
+    monkeypatch.setenv("HIGH_SCALE_AGG_V1_WRITE", "true")
+    calls.clear()
+    assert checker.batch("svc-f", {"request_aggregate": {b_empty}}) == frozenset({b_empty})  # type: ignore[attr-defined]
+    assert len([s for s, _ in calls if "`request_aggregates`" in s]) == 1
+
+    # Timeout on unindexed table enters backoff and fails closed without retrying immediately.
+    timeout_calls = 0
+
+    class _TimeoutClient:
+        _http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql: str, params: dict | None = None, *, settings=None):  # noqa: ARG002
+            nonlocal timeout_calls
+            if "system.data_skipping_indices" in sql:
+                return [{"table": "request_aggregates_v2"}]
+            if "`request_aggregates_v2`" in sql:
+                return []
+            timeout_calls += 1
+            raise ClickHouseError("timeout", query_id="qid-reap", status_code=500, ch_code=159)
+
+    timeout_checker = publication_reaper.clickhouse_batch_has_no_rows(_TimeoutClient())
+    with pytest.raises(ClickHouseError):
+        timeout_checker.batch("svc-t", {"request_aggregate": {b_empty}})  # type: ignore[attr-defined]
+    assert timeout_calls == 1
+    now = 100.0
+    assert timeout_checker.batch("svc-t", {"request_aggregate": {b_empty}}) == frozenset()  # type: ignore[attr-defined]
+    assert timeout_calls == 1
+    now = 620.0
+    with pytest.raises(ClickHouseError):
+        timeout_checker.batch("svc-t", {"request_aggregate": {b_empty}})  # type: ignore[attr-defined]
+    assert timeout_calls == 2
 
 
 @pytest.mark.no_postgres

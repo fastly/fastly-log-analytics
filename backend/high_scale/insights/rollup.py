@@ -23,6 +23,7 @@ from backend.utils.date_utils import ceil_utc_hour, ensure_utc, floor_utc_hour
 from .sql_queries import (
     _URL_IS_PROBE_PREWHERE,
     COLUMNS,
+    UNCOVERED_WINDOW_EXACT_MAX_ROWS,
     Detection,
     _column_expr,
     _prewhere_for_table,
@@ -361,24 +362,38 @@ def rollup_base_sql(
     unsettled_spans: Sequence[tuple[int, int]] | None = None,
     window_settled_hours: Sequence[tuple[int, int]] | None = None,
     window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
+    uncovered_window_rows: float | None = None,
 ) -> str:
     """Like ``_base_sql`` but baseline hours in [rollup_start, rollup_end) come from the rollup.
 
     Baselines are never sampled so results do not depend on rollup coverage. When
-    ``row_sample_stride > 1`` is passed for ``error_spikes`` or ``new_probe_urls``, only the
-    window portion is granule-sampled and weighted identically in ``raw``.
+    ``row_sample_stride > 1`` is passed for supported window-sampled detections, only the
+    uncovered window portion is granule-sampled and weighted identically in ``raw``.
     """
     if problems := rollup_problems(detection, shape):
         raise ValueError(f"{insight_id} cannot use the {shape} rollup: {'; '.join(problems)}")
     target = request_facts_read_table() if table is None else table
     is_probe_urls = insight_id == "new_probe_urls"
-    w_stride = max(1, row_sample_stride) if insight_id in ("error_spikes", "new_probe_urls") else 1
+    keep_exact_tail = (
+        window_rollup_span is not None
+        and uncovered_window_rows is not None
+        and uncovered_window_rows <= UNCOVERED_WINDOW_EXACT_MAX_ROWS
+    )
+    w_stride = (
+        max(1, row_sample_stride)
+        if insight_id
+        in ("error_spikes", "new_probe_urls", "referer_monoculture", "ua_monoculture", "waf_signal_spikes")
+        and not keep_exact_tail
+        else 1
+    )
+    use_b_rollup = rollup_span is not None or window_rollup_span is None
     w_only_sample = (
         build_pk_time_sample_clause(
             w_stride=w_stride,
             window_only=True,
             window_start=window_start,
             window_end=window_end,
+            window_rollup_span=window_rollup_span,
         )
         if w_stride > 1
         else ""
@@ -389,6 +404,8 @@ def rollup_base_sql(
             window_only=False,
             window_start=window_start,
             window_end=window_end,
+            rollup_span=rollup_span if use_b_rollup else None,
+            window_rollup_span=window_rollup_span,
         )
         if w_stride > 1
         else ""
@@ -436,7 +453,6 @@ def rollup_base_sql(
         probe_filter = " AND url IN (SELECT url FROM err_w_urls)"
     else:
         probe_filter = ""
-    use_b_rollup = rollup_span is not None or window_rollup_span is None
     b_exclude = (
         " AND (event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)})"
         if use_b_rollup

@@ -37,6 +37,8 @@ from .sql_queries import (
     _P95,
     _PASS,
     COLUMNS,
+    INSIGHTS_BASELINE_MAX_ROWS,
+    UNCOVERED_WINDOW_EXACT_MAX_ROWS,
     BaselineSamplePlan,
     _column_expr,
     _format_sample_weight_num,
@@ -277,6 +279,7 @@ def _base_cte(
     cte_name: str = "base",
     table: str | None = None,
     baseline_sample_plan: BaselineSamplePlan | None = None,
+    uncovered_window_rows: float | None = None,
     branch_wrapper: Callable[[str, Literal["raw", "b_rollup", "w_rollup"]], str] | None = None,
 ) -> tuple[str, QuerySource]:
     target = request_facts_read_table() if table is None else table
@@ -301,8 +304,10 @@ def _base_cte(
         wr_s = max(w_ts, to_utc_epoch_s(window_rollup_span[0]))
         wr_e = min(e_ts, to_utc_epoch_s(window_rollup_span[1]))
         uncovered_w_s = max(0, e_ts - w_ts) if wr_s >= wr_e else max(0, (wr_s - w_ts) + (e_ts - wr_e))
-        # Read partial boundary hours (<= 2h total) exact instead of sampling tiny tails.
-        if uncovered_w_s <= 7200:
+        # Read partial boundary hours (<= 2h total) exact only when uncovered volume stays small.
+        if uncovered_w_s <= 7200 and (
+            uncovered_window_rows is None or uncovered_window_rows <= UNCOVERED_WINDOW_EXACT_MAX_ROWS
+        ):
             w_sample = 1
     baseline_sample = build_pk_time_sample_clause(
         b_stride=baseline_sample_stride if not window_only else 1,
@@ -485,6 +490,7 @@ def _build_misc(
     window_settled_hours: Sequence[tuple[int, int]] | None = None,
     window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
     baseline_sample_plan: BaselineSamplePlan | None = None,
+    uncovered_window_rows: float | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
@@ -535,6 +541,7 @@ def _build_misc(
         window_end=window_end,
         table=table,
         baseline_sample_plan=baseline_sample_plan,
+        uncovered_window_rows=uncovered_window_rows,
     )
     sets: list[str] = []
     if "cache_hit_cliff" in active or "http3_fallback" in active:
@@ -718,6 +725,7 @@ def _build_geo(
     window_settled_hours: Sequence[tuple[int, int]] | None = None,
     window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
     baseline_sample_plan: BaselineSamplePlan | None = None,
+    uncovered_window_rows: float | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     has_country = "new_country_traffic" in active
@@ -770,6 +778,7 @@ def _build_geo(
         window_end=window_end,
         table=table,
         baseline_sample_plan=baseline_sample_plan,
+        uncovered_window_rows=uncovered_window_rows,
         branch_wrapper=_wrap_geo_branch,
     )
     use_sets = has_country and bool(city_ids)
@@ -870,6 +879,7 @@ def _build_asn(
     window_settled_hours: Sequence[tuple[int, int]] | None = None,
     window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
     baseline_sample_plan: BaselineSamplePlan | None = None,
+    uncovered_window_rows: float | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     proj: list[tuple[str, str]] = [("asn", _column_expr("asn", table))]
@@ -897,6 +907,7 @@ def _build_asn(
         window_end=window_end,
         table=table,
         baseline_sample_plan=baseline_sample_plan,
+        uncovered_window_rows=uncovered_window_rows,
     )
     host_cols = (
         "sumIf(n, is_w AND p_type = 'hosting') AS w_hosting, "
@@ -983,6 +994,7 @@ def _build_url_cache(
     window_settled_hours: Sequence[tuple[int, int]] | None = None,
     window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
     baseline_sample_plan: BaselineSamplePlan | None = None,
+    uncovered_window_rows: float | None = None,
 ) -> tuple[str, QuerySource]:
     b_stride = _baseline_sample_stride(baseline_hours)
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
@@ -1006,6 +1018,7 @@ def _build_url_cache(
         window_start=window_start,
         window_end=window_end,
         baseline_sample_plan=baseline_sample_plan,
+        uncovered_window_rows=uncovered_window_rows,
     )
     sql = (
         f"{cte} SELECT url, "
@@ -2229,6 +2242,7 @@ def _build_ip_abuse_candidates(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
+    est_window_rows: float | None = None,
 ) -> str:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
@@ -2239,7 +2253,22 @@ def _build_ip_abuse_candidates(
     lowcard_pre = _ip_abuse_lowcard_prewhere(active, is_v2=is_v2)
     if stride > 1:
         ip_hash_pre = f"{ip_not_empty} AND cityHash64({ip_expr}) % {stride} = 0"
-        lowcard_pre = f"{ip_hash_pre} AND ({lowcard_pre})" if lowcard_pre else ip_hash_pre
+        # Filter 1-byte LowCardinality columns before hashing client_ip across every row.
+        lowcard_pre = f"({lowcard_pre}) AND {ip_hash_pre}" if lowcard_pre else ip_hash_pre
+    if (
+        w_stride == 1
+        and est_window_rows is not None
+        and est_window_rows > INSIGHTS_BASELINE_MAX_ROWS
+        and window_start is not None
+        and window_end is not None
+    ):
+        w_ts = to_utc_epoch_s(window_start)
+        e_ts = to_utc_epoch_s(window_end)
+        span_s = e_ts - w_ts
+        sub_s = max(600, int(span_s * INSIGHTS_BASELINE_MAX_ROWS / est_window_rows))
+        if 0 < sub_s < span_s:
+            ts_pre = f"event_timestamp >= toDateTime({e_ts - sub_s}, 'UTC')"
+            lowcard_pre = f"{ts_pre} AND {lowcard_pre}" if lowcard_pre else ts_pre
     prefilter = _ip_abuse_materialized_prefilter(active, is_v2=is_v2)
     row_filter = f"{ip_not_empty} AND ({prefilter})" if prefilter else ip_not_empty
     ip_abuse_win_from = _window_from(
@@ -4395,6 +4424,7 @@ def _build_beaconing(
     row_sample_stride: int = 1,
     window_start: datetime | None = None,
     window_end: datetime | None = None,
+    est_window_rows: float | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     ip_expr = _column_expr("ip", table)
@@ -4425,6 +4455,8 @@ def _build_beaconing(
             # Prune granules via the event_timestamp PK before cityHash64 runs row-by-row;
             # keep at least 1/6 of the window (>= 1h) so fast/medium beacons (<= ~18m on 24h) keep >= 13 hits.
             sub_s = max(3600, span_s // min(stride, 6))
+            if est_window_rows is not None and est_window_rows > INSIGHTS_BASELINE_MAX_ROWS:
+                sub_s = min(sub_s, max(600, int(span_s * INSIGHTS_BASELINE_MAX_ROWS / est_window_rows)))
             if 0 < sub_s < span_s:
                 prewhere_clause = f"event_timestamp >= toDateTime({e_ts - sub_s}, 'UTC') AND {hash_prewhere}"
         row_filter = bot_filter
