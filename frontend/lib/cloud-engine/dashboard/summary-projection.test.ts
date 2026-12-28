@@ -1163,3 +1163,140 @@ describe("summary byte-range LRU cache", () => {
     expect(overrideSource.net.ranges.length).toBeGreaterThan(0);
   });
 });
+
+describe("requiredGroups footer pre-check", () => {
+  const buildLayoutBundle = (groups: readonly string[] | null, payloadBytes = 400 * 1024) => {
+    const names = [...(groups ?? ["overview", "dims"])];
+    return parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: groups
+        ? [{ key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: names.map((g) => [g]) }) }]
+        : [],
+      columnData: [
+        { name: "bundle", type: "STRING", data: names },
+        { name: "bucket", type: "TIMESTAMP", data: names.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: names.map(() => "") },
+        { name: "value", type: "STRING", data: names.map(() => "") },
+        { name: "truncated", type: "BOOLEAN", data: names.map(() => false) },
+        { name: "requests", type: "INT64", data: names.map((_, i) => BigInt(i + 1)) },
+        { name: "payload", type: "STRING", data: names.map((_, i) => (i === 0 || i === names.length - 1 ? "p".repeat(payloadBytes) : "q")) },
+      ],
+    });
+  };
+
+  function trackedSource(key: string, bytes: ArrayBuffer) {
+    const net = { whole: [] as string[], ranges: [] as [number, number][] };
+    const writes: { key: string; identity: string; meta: string }[] = [];
+    const derived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const source: SummaryProjectionSource = {
+      cacheScope: `req-groups:${key}`,
+      async fetchFile(k) {
+        net.whole.push(k);
+        return { bytes: bytes.slice(0), cached: false };
+      },
+      async hasFile() {
+        return false;
+      },
+      async fetchRange(_file, start, end) {
+        net.ranges.push([start, end]);
+        return bytes.slice(start, end);
+      },
+      async readDerivedFile(k, identity) {
+        const hit = derived.get(`${k}|${identity}`);
+        return hit ? { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) } : null;
+      },
+      async writeDerivedFile(k, identity, data, meta) {
+        writes.push({ key: k, identity, meta });
+        derived.set(`${k}|${identity}`, { bytes: data.slice(0), meta });
+      },
+    };
+    return { net, writes, source };
+  }
+
+  it("exposes requiredGroups as a ReadonlySet and isolates spec.id from specs with or without fields", () => {
+    const base = defineSummarySpec({ groups: ["filtered_sec", "dim_totals"], columns: ["requests"] });
+    const req = defineSummarySpec({
+      groups: ["filtered_sec", "dim_totals"],
+      columns: ["requests"],
+      requiredGroups: ["filtered_sec", "filtered_sec"],
+    });
+    const otherReq = defineSummarySpec({
+      groups: ["filtered_sec", "dim_totals"],
+      columns: ["requests"],
+      requiredGroups: ["other_group"],
+    });
+    const withFields = defineSummarySpec({
+      groups: ["filtered_sec", "dim_totals"],
+      columns: ["requests"],
+      fields: { dim_totals: ["status:req_header_size"] },
+    });
+    const withFieldsAndReq = defineSummarySpec({
+      groups: ["filtered_sec", "dim_totals"],
+      columns: ["requests"],
+      fields: { dim_totals: ["status:req_header_size"] },
+      requiredGroups: ["filtered_sec"],
+    });
+    expect(base.requiredGroups).toBeUndefined();
+    expect(req.requiredGroups).toEqual(new Set(["filtered_sec"]));
+    expect(new Set([base.id, req.id, otherReq.id, withFields.id, withFieldsAndReq.id]).size).toBe(5);
+  });
+
+  it("rejects pre-R4 hour and day bundles missing a required group after reading only the footer", async () => {
+    anySize();
+    const spec = defineSummarySpec({
+      groups: ["filtered_sec", "dim_totals"],
+      columns: ["requests"],
+      requiredGroups: ["filtered_sec"],
+    });
+    const preR4 = buildLayoutBundle(["overview", "dims", "dim_totals"]);
+    for (const bundleKey of [
+      "processed/summary_bundle/request/year=2027/month=01/day=15/hour_bundle=08-c9-n9-h0.parquet",
+      "processed/summary_day_bundle/request/year=2027/month=01/day=15/day_bundle=15-c9-n9-d0.parquet",
+    ]) {
+      const { net, writes, source } = trackedSource(bundleKey, preR4);
+      const file: ManifestFile = {
+        ...manifestFile(preR4),
+        key: bundleKey,
+        size: preR4.byteLength,
+      };
+      const read = await readSummaryProjection(source, file, spec);
+      expect(read).toEqual({ parts: [], whole: false, cached: false, downloadedBytes: 0 });
+      expect(net.whole).toEqual([]);
+      expect(dataRanges(net, preR4)).toEqual([]);
+      expect(writes.filter((w) => w.identity.includes("summary-proj-v2") || w.identity.includes("summary-whole-v2"))).toEqual([]);
+      expect(await hasSummaryProjection(source, file, spec)).toBe(false);
+    }
+  });
+
+  it("falls through normally for legacy bundles without flp_summary_layout", async () => {
+    anySize();
+    const spec = defineSummarySpec({
+      groups: ["overview", "filtered_sec"],
+      columns: ["requests"],
+      requiredGroups: ["filtered_sec"],
+    });
+    const legacy = buildLayoutBundle(null);
+    const { net, source } = trackedSource("legacy-no-layout", legacy);
+    const read = await readSummaryProjection(source, manifestFile(legacy), spec);
+    expect(read.parts).toHaveLength(1);
+    expect(dataRanges(net, legacy).length).toBeGreaterThan(0);
+  });
+
+  it("reads R4 bundles that include the required group in flp_summary_layout", async () => {
+    anySize();
+    const spec = defineSummarySpec({
+      groups: ["filtered_sec", "dim_totals"],
+      columns: ["requests"],
+      requiredGroups: ["filtered_sec"],
+    });
+    const r4 = buildLayoutBundle(["overview", "filtered_sec", "dim_totals"]);
+    const { net, source } = trackedSource("r4-has-filtered-sec", r4);
+    const read = await readSummaryProjection(source, manifestFile(r4), spec);
+    expect(read.whole).toBe(false);
+    expect(read.parts).toHaveLength(1);
+    expect(dataRanges(net, r4).length).toBeGreaterThan(0);
+    expect(await groupRows(read.parts, spec, ["bundle", "requests"]))
+      .toEqual(await groupRows([r4], spec, ["bundle", "requests"]));
+  });
+});
