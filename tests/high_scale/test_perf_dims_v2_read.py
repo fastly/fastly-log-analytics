@@ -207,10 +207,10 @@ def test_all_perf_dims_read_sites_switch_cleanly_between_v1_and_v2(monkeypatch: 
         "legacy_dim_windows_multi": 1,
         "hybrid_dim_percentile_rows": 1,
         "hybrid_dim_percentile_batch": 1,
-        "projection_percentile_batch_no_edges": 3,
-        "projection_percentile_batch_with_edges": 3,
-        "projection_percentile_batch_no_legacy_no_edges": 2,
-        "projection_percentile_batch_no_legacy_with_edges": 2,
+        "projection_percentile_batch_no_edges": 2,
+        "projection_percentile_batch_with_edges": 2,
+        "projection_percentile_batch_no_legacy_no_edges": 1,
+        "projection_percentile_batch_no_legacy_with_edges": 1,
         "projection_percentile_rows": 1,
     }
     assert set(off) == set(on) == set(expected_min_refs)

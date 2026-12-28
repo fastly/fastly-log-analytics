@@ -3964,12 +3964,19 @@ def test_watermark_finds_both_ends_in_one_query_through_the_rewritten_fence(
         {"edge": "last", "event_timestamp": "2026-09-14T00:10:00Z", "row_id": "evt-9"},
         {"edge": "first", "event_timestamp": "2026-09-14T00:00:00Z", "row_id": "evt-1"},
     ]
-    client = FakeRealCHClient(lambda _sql, _params: ends, pending=PendingBatchSnapshot(datetime.now(UTC), by_domain))
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "FROM system.parts" in sql:
+            return [{"min_t": "2026-09-14 00:00:00", "max_t": "2026-09-14 00:10:00", "part_count": 2}]
+        return ends
+
+    client = FakeRealCHClient(_handler, pending=PendingBatchSnapshot(datetime.now(UTC), by_domain))
     watermark = _watermark(client, f"svc-wm-{len(by_domain)}", "request", owner_epoch=1)
     assert watermark.coverage_start == datetime(2026, 9, 14, tzinfo=UTC)
     assert watermark.coverage_end == datetime(2026, 9, 14, 0, 10, tzinfo=UTC)
     assert watermark.last_visible_event_id == "evt-9"
-    ((sql, _, _),) = client.calls
+    (parts_sql, _, _), (sql, _, _) = client.calls
+    assert "FROM system.parts" in parts_sql
     assert sql.count("high_scale_batch_publications PREWHERE updated_at >= ") == 2
     assert "high_scale_batch_publications FINAL" not in sql
 

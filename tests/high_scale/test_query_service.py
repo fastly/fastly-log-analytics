@@ -5864,7 +5864,12 @@ def test_header_metrics_skips_rum_tables_when_disabled_and_uses_unpublished_clau
     )
     assert metrics["request"]["total_rows"] == 42
     assert metrics["rum"] == {"earliest_log_at": None, "latest_log_at": None, "total_rows": 0, "last_sync_at": None}
-    assert len(client.calls) == 1
-    sql = client.calls[0][0]
-    assert "rum_vitals_facts" not in sql and "rum_error_facts" not in sql
-    assert "high_scale_batch_publications FINAL" not in sql
+    assert len(client.calls) == 2
+    meta_sql, extent_sql = client.calls[0][0], client.calls[1][0]
+    assert "high_scale_batch_publications" in meta_sql
+    assert "PREWHERE publication_state != 'visible'" in meta_sql
+    assert "high_scale_batch_publications FINAL" not in meta_sql
+    assert "rum_vitals_facts" not in meta_sql and "rum_error_facts" not in meta_sql
+    assert "rum_vitals_facts" not in extent_sql and "rum_error_facts" not in extent_sql
+    assert "high_scale_batch_publications FINAL" not in extent_sql
+    assert "AS part" in extent_sql and "unpublished" not in extent_sql

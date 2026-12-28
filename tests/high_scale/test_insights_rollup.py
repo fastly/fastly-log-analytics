@@ -1741,7 +1741,7 @@ def test_real_clickhouse_header_extents_count_only_published_rows_even_at_the_ed
 
     extents = _query_all_source_extents(server.client(), service_id)
     client = server.client()
-    plan = _explained(client)
+    plan = _explained(client, "UNION ALL")
     watermark = _watermark(client, service_id, "request", owner_epoch=1)
 
     assert watermark.coverage_start == base + timedelta(minutes=10)

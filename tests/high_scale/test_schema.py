@@ -181,7 +181,8 @@ def test_clickhouse_schema_separates_domains_and_fences_visibility() -> None:
         "asn Nullable(UInt32),",
         "_cmcd_sid String MATERIALIZED cmcd['sid'],",
         "_cmcd_sid_h UInt64 MATERIALIZED cityHash64(cmcd['sid']),",
-        "_cmcd_has_event UInt8 MATERIALIZED toUInt8(cmcd['sid'] != '' OR mapContains(cmcd, 'br') OR mapContains(cmcd, 'bl') OR mapContains(cmcd, 'ot'))",
+        "_cmcd_has_event UInt8 MATERIALIZED toUInt8(cmcd['sid'] != '' OR mapContains(cmcd, 'br') OR mapContains(cmcd, 'bl') OR mapContains(cmcd, 'ot')),",
+        "INDEX idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1",
     ):
         assert f"\n    {expected}\n" in cmcd_body
     assert "ALTER TABLE" not in rum_sql + cmcd_sql
@@ -227,14 +228,17 @@ def test_origin_projection_schema_is_bounded_and_mergeable() -> None:
         "ReplicatedMergeTree",
     ):
         assert required in sql
-    expected_sk_v = {
-        "origin_minute_summary": "latency_sk_v Array(Float64)",
-        "origin_minute_dimensions": "latency_sk_v Array(Float64) CODEC(ZSTD(1))",
+    expected_tail = {
+        "origin_minute_summary": ("latency_sk_v Array(Float64)", "semantic_version UInt8 DEFAULT 1"),
+        "origin_minute_dimensions": (
+            "latency_sk_v Array(Float64) CODEC(ZSTD(1))",
+            "semantic_version UInt8 DEFAULT 1,\n    INDEX idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1",
+        ),
     }
-    for table, sk_v_col in expected_sk_v.items():
+    for table, (sk_v_col, tail) in expected_tail.items():
         body = _create_body(sql, table)
         assert f"\n    {sk_v_col},\n" in body
-        assert "\n    semantic_version UInt8 DEFAULT 1\n" in body
+        assert f"\n    {tail}\n" in body
     assert "ALTER TABLE" not in sql
 
 
