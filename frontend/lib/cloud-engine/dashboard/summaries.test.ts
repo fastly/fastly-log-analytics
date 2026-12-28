@@ -6,19 +6,26 @@ import path from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   CARD_FIELDS,
+  COUNT_EPS,
+  SUPPORTED_SUMMARY_VERSIONS,
+  SUMMARY_VERSION,
+  countsEqual,
   customCards,
   fingerprint,
   normalizeDashboardValue,
+  parseSummaryMinSampleProb,
   planCoarsestFirst,
   planCompactsFromWindows,
   planFilteredSummaries,
   planSummaries,
+  samplingMeta,
   SLICE_GROUPS,
   summaryValue,
   type CustomField,
 } from "./summaries";
 import { decodeRollup, mergeRollups, rollupToDecodedSummary } from "./rollup-query";
 import {
+  Aggregator,
   classifySummaryAgainstFilters,
   clearDashboardMemo,
   DASHBOARD_FILTERED_SUMMARY_SPEC,
@@ -2927,5 +2934,79 @@ describe("projected dashboard summaries", () => {
     expect(corruptSource.log.files.filter((k) => k === d1.file.key)).toEqual([d1.file.key]);
     expect(corruptSource.log.files.filter((k) => k === d2.file.key)).toEqual([]);
     expectMatchesRaw(corruptResult, rawBaseline);
+  });
+});
+
+describe("round 9 summary version, epsilon, and sampling helpers", () => {
+  it("bumps SUMMARY_VERSION to 4 and supports dual-read v3 and v4", () => {
+    expect(SUMMARY_VERSION).toBe("4");
+    expect([...SUPPORTED_SUMMARY_VERSIONS].sort()).toEqual(["3", "4"]);
+    expect(SUPPORTED_SUMMARY_VERSIONS.has("2")).toBe(false);
+    expect(SUPPORTED_SUMMARY_VERSIONS.has("5")).toBe(false);
+  });
+
+  it("compares float counts with scaled epsilon tolerance", () => {
+    expect(COUNT_EPS).toBe(1e-9);
+    expect(countsEqual(10 + 5e-10, 10)).toBe(true);
+    expect(countsEqual(10 - 5e-9, 10)).toBe(true);
+    expect(countsEqual(10 + 2e-8, 10)).toBe(false);
+    expect(countsEqual(1e-10, 0)).toBe(true);
+    expect(countsEqual(2e-9, 0)).toBe(false);
+    expect(countsEqual(NaN, 10)).toBe(false);
+  });
+
+  it("parses finite sampling probabilities strictly inside (0, 1)", () => {
+    expect(parseSummaryMinSampleProb([{ key: "flp_summary_min_sample_prob", value: "0.25" }])).toBe(0.25);
+    for (const bad of ["", "0", "-0.1", "1", "1.5", "NaN", "Infinity", "abc"]) {
+      expect(parseSummaryMinSampleProb([{ key: "flp_summary_min_sample_prob", value: bad }]), bad).toBeUndefined();
+    }
+    expect(parseSummaryMinSampleProb(undefined)).toBeUndefined();
+    expect(samplingMeta(0.25)).toEqual({ sampling: { weighted: true, min_sample_prob: 0.25 } });
+    expect(samplingMeta(1)).toEqual({});
+    expect(samplingMeta(undefined)).toEqual({});
+  });
+
+  it("prunes buckets and cacheUnknown residue within 1e-9 in Aggregator.subtractRollup", () => {
+    const t = Date.UTC(2027, 0, 15, 8, 0, 0);
+    const agg = new Aggregator(t, t + 60_000);
+    agg.mergeRollup({
+      minTs: t,
+      maxTs: t,
+      totalRequests: 3,
+      hasBytes: true,
+      buckets: [{
+        t,
+        requests: 3,
+        bytes: 300,
+        s4xx: 0,
+        s5xx: 0,
+        hits: 0,
+        misses: 0,
+        cacheRows: 3,
+        cacheUnknown: 3,
+      }],
+      counts: {},
+      nonNull: {},
+    });
+    agg.subtractRollup({
+      minTs: t,
+      maxTs: t,
+      totalRequests: 3 - 5e-10,
+      hasBytes: true,
+      buckets: [{
+        t,
+        requests: 3 - 5e-10,
+        bytes: 300 - 5e-10,
+        s4xx: 0,
+        s5xx: 0,
+        hits: 0,
+        misses: 0,
+        cacheRows: 3 - 5e-10,
+        cacheUnknown: 3 - 5e-10,
+      }],
+      counts: {},
+      nonNull: {},
+    });
+    expect(agg.buckets.size).toBe(0);
   });
 });

@@ -8,7 +8,12 @@ import { wholeFileIdentity } from "./dashboard/projected-read";
 import { Hll } from "./dashboard/hll";
 import { fetchManifestWithSummaries, type ManifestFile } from "./dashboard/manifest";
 import { bucketMs, planSummaryFirstRollup, type PrefetchedRollupManifest } from "./dashboard/rollup-query";
-import { SUMMARY_VERSION } from "./dashboard/summaries";
+import {
+  SUPPORTED_SUMMARY_VERSIONS,
+  countsEqual,
+  parseSummaryMinSampleProb,
+  samplingMeta,
+} from "./dashboard/summaries";
 import {
   defineSummarySpec,
   readSummaryColumns,
@@ -386,8 +391,10 @@ export type SecurityFilteredSec = {
   ipSketches: Map<string, Map<string, Map<string, Hll>>>;
 };
 
-/** The security rows of one v3 window summary or bundle. */
+/** The security rows of one v3 or v4 window summary or bundle. */
 export type SecuritySummary = {
+  /** Lowest valid request sampling probability from `flp_summary_min_sample_prob` (`0 < p < 1`). */
+  minSampleProb?: number;
   /** `overview` requests: rows with a timestamp. */
   requests: number;
   /** `time_series` minute buckets (ms) holding at least one request. */
@@ -480,8 +487,10 @@ export async function decodeSecuritySummary(
 ): Promise<SecuritySummary | null> {
   const parts: readonly ArrayBuffer[] = Array.isArray(data) ? data : [data as ArrayBuffer];
   if (parts.length === 0) return null;
-  const version = parquetMetadata(parts[0]).key_value_metadata?.find((kv) => kv.key === "flp_summary")?.value;
-  if (version !== SUMMARY_VERSION) return null;
+  const kvMetadata = parquetMetadata(parts[0]).key_value_metadata;
+  const version = kvMetadata?.find((kv) => kv.key === "flp_summary")?.value;
+  if (!SUPPORTED_SUMMARY_VERSIONS.has(version ?? "")) return null;
+  const minSampleProb = parseSummaryMinSampleProb(kvMetadata);
   const reads = (column: string) => !spec || spec.columns.has(column);
   const [{ rows, columns }, sketchResult] = await Promise.all([
     readSummaryColumns(parts, [
@@ -496,6 +505,7 @@ export async function decodeSecuritySummary(
   const [group, bucket, field, value, truncated, count, requests] =
     ["bundle", "bucket", "field", "value", "truncated", "count", "requests"].map(col);
   const out: SecuritySummary = {
+    ...(minSampleProb !== undefined ? { minSampleProb } : {}),
     requests: 0, minutes: [], bins: new Map(), binsCut: new Set(), fields: new Map(), totals: new Map(),
     ipSketches: new Map(), hasFieldIpTotals: false, ipTotals: new Map(), ipCoverage: new Map(), groups: new Set(), groupsCut: new Set(),
     bandwidth: 0, headerIp: new Map(), botUa: new Map(), fp: new Map(), fpCountry: new Map(), proxy: new Map(),
@@ -1423,6 +1433,17 @@ const everyGroup = (rollup: SecurityRollup, group: string) =>
 const groupCut = (rollup: SecurityRollup, group: string) =>
   rollup.files.some(({ summary }) => summary.groupsCut.has(group));
 
+function securityMinSampleProb(rollup: SecurityRollup): number | undefined {
+  let min: number | undefined;
+  for (const { summary } of rollup.files) {
+    const p = summary.minSampleProb;
+    if (p !== undefined && Number.isFinite(p) && p > 0 && p < 1) {
+      min = min === undefined ? p : Math.min(min, p);
+    }
+  }
+  return min;
+}
+
 function mergedBotUa(rollup: SecurityRollup) {
   const out = new Map<string, { bytes: number; requests: number; withIp: number }>();
   for (const { summary } of rollup.files) {
@@ -1619,7 +1640,7 @@ export async function securityAggregatesFromRollup(
   rollup: SecurityRollup,
   body: SecurityRollupBody,
   rawTlsFallback?: (truncated: SecurityRollup["files"]) => Promise<number | null>,
-): Promise<(SecurityAggregatesResponse & { rollup: NetworkRollupMeta }) | null> {
+): Promise<(SecurityAggregatesResponse & { rollup: NetworkRollupMeta; sampling?: { weighted: true; min_sample_prob: number } }) | null> {
   const sections = expandSecuritySections(body.sections);
   const statusFilter = statusPivotFilter(body);
   if (hasFilterValues(body.filters, body.custom_filters)) {
@@ -1811,8 +1832,11 @@ export async function securityAggregatesFromRollup(
     Object.assign(out, shapeSecurityProxiesFromRawRows(rows, maskIps));
   }
 
+  const minSampleProb = securityMinSampleProb(dataRollup);
   return {
     ...out,
+    ...(minSampleProb !== undefined ? { _approx: true } : {}),
+    ...samplingMeta(minSampleProb),
     rollup: {
       data_from: new Date(parseEpochMs(body.start_time ?? undefined) ?? dataRollup.dataFromMs).toISOString(),
       data_through: new Date(parseEpochMs(body.end_time ?? undefined) ?? dataRollup.dataThroughMs).toISOString(),
@@ -1831,14 +1855,15 @@ export async function securityAggregatesFromRollup(
  */
 export function threatIntelFromRollup(
   rollup: SecurityRollup,
-): (ThreatIntelListResponse & { rollup: NetworkRollupMeta }) | null {
+): (ThreatIntelListResponse & { rollup: NetworkRollupMeta; _approx?: boolean; sampling?: { weighted: true; min_sample_prob: number } }) | null {
   if (!everyGroup(rollup, "tls_fp/fp") || !everyGroup(rollup, "tls_fp/fp_country")) return null;
   const custom = ["waf_logged_rules", "waf_blocked_rules", "is_bot"];
   if (rollup.files.some(({ summary }) => custom.some((field) => summary.totals.has(field)))) return null;
   const cut = groupCut(rollup, "tls_fp/fp");
   const fps = new Map<string, { requests: number; proxied: number; proxyComplete: boolean }>();
   for (const { summary } of rollup.files) {
-    const proxyComplete = summary.requests > 0 && summary.totals.get("p_type")?.count === summary.requests;
+    const pTypeTotal = summary.totals.get("p_type");
+    const proxyComplete = summary.requests > 0 && pTypeTotal !== undefined && countsEqual(pTypeTotal.count, summary.requests);
     for (const [fp, t] of summary.fp) {
       const into = fps.get(fp) ?? { requests: 0, proxied: 0, proxyComplete: !cut };
       into.requests += t.requests;
@@ -1868,8 +1893,11 @@ export function threatIntelFromRollup(
       bot_percentage: null,
       is_anonymized_proxy: t.proxied > 0 ? true : t.proxyComplete ? false : null,
     }));
+  const minSampleProb = securityMinSampleProb(rollup);
   return {
     ...shapeSecurityThreatIntelRows(rows),
+    ...(minSampleProb !== undefined ? { _approx: true } : {}),
+    ...samplingMeta(minSampleProb),
     rollup: {
       data_from: new Date(rollup.dataFromMs).toISOString(),
       data_through: new Date(rollup.dataThroughMs).toISOString(),

@@ -81,7 +81,31 @@ export function customFieldsKey(
 }
 
 /** `flp_summary` written by compute/cloud/src/ingest/summary.rs `SUMMARY_VERSION`. */
-export const SUMMARY_VERSION = "3";
+export const SUPPORTED_SUMMARY_VERSIONS: ReadonlySet<string> = new Set(["3", "4"]);
+export const SUMMARY_VERSION = "4";
+
+export const COUNT_EPS = 1e-9;
+
+export function countsEqual(a: number, b: number): boolean {
+  return Math.abs(a - b) <= COUNT_EPS * Math.max(1, Math.abs(b));
+}
+
+export function parseSummaryMinSampleProb(
+  kvMetadata: readonly { key: string; value?: string }[] | undefined,
+): number | undefined {
+  const raw = kvMetadata?.find((kv) => kv.key === "flp_summary_min_sample_prob")?.value;
+  if (raw === undefined || raw === "") return undefined;
+  const prob = Number(raw);
+  return Number.isFinite(prob) && prob > 0 && prob < 1 ? prob : undefined;
+}
+
+export function samplingMeta(minSampleProb: number | undefined): {
+  sampling?: { weighted: true; min_sample_prob: number };
+} {
+  return minSampleProb !== undefined && Number.isFinite(minSampleProb) && minSampleProb > 0 && minSampleProb < 1
+    ? { sampling: { weighted: true, min_sample_prob: minSampleProb } }
+    : {};
+}
 
 const BOOLEAN_FIELDS = new Set(GENERATED_BOOLEAN_CARD_FIELDS);
 const NUMBER_FIELDS = new Set(GENERATED_NUMBER_CARD_FIELDS);

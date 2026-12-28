@@ -4,6 +4,7 @@ import { queryRollup } from "./dashboard/rollup-query";
 import { parseEpochMs } from "./network";
 import type { NetworkRollupMeta } from "./network-rollup";
 import { ASSETS_ROLLUP_SECTIONS, assetsRollupFilter, hasFilterValues } from "./rollup-sections";
+import { samplingMeta } from "./dashboard/summaries";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
 import { ASSETS_RESIDUAL, ASSETS_STATUS_RESIDUAL } from "./assets-residual";
 
@@ -138,7 +139,8 @@ export function assetsAggregatesFromRollup(result: RollupResult, body: AssetsRol
     approximate: [],
     lower_bound: [],
   };
-  if (rows.length === 0) return { ...selectAssetsSections(emptyAssetsAggregates(), ["summary"]), rollup: meta };
+  const sampling = samplingMeta(result.rollup.minSampleProb);
+  if (rows.length === 0) return { ...selectAssetsSections(emptyAssetsAggregates(), ["summary"]), ...sampling, rollup: meta };
   rows.sort((a, b) => [a.asset_type!, a.cache_status!, a.content_encoding!].join("\0")
     .localeCompare([b.asset_type!, b.cache_status!, b.content_encoding!].join("\0")));
   const computed = computeSummaryFromDims(rows);
@@ -161,6 +163,7 @@ export function assetsAggregatesFromRollup(result: RollupResult, body: AssetsRol
       cache_performance: computed.cache_performance,
       compression_performance: computed.compression_performance,
     }, ["summary"]),
+    ...sampling,
     rollup: meta,
   };
 }

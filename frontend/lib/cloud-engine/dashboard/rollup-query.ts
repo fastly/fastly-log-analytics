@@ -22,8 +22,10 @@ import {
 } from "./summary-projection";
 import {
   CARD_FIELDS,
-  SUMMARY_VERSION,
+  SUPPORTED_SUMMARY_VERSIONS,
   capCompactWindowFanout,
+  countsEqual,
+  parseSummaryMinSampleProb,
   planCoarsestFirst,
   planCompactsFromWindows,
   summaryValue,
@@ -401,6 +403,8 @@ export type RollupPivotSlices = {
 export type Rollup = {
   /** Lowest valid request sampling probability represented by this rollup. */
   minSampleProb?: number;
+  /** True when every merged input uses exact v4 weights or is proven unsampled (`!sampling:unsampled_v2`). */
+  weightsExact?: boolean;
   /** `dims` rows: dimension (pop, oip, edge, backend, country, region, asn, city, proto) → value → sums. */
   dims: Map<string, Map<string, RollupAgg>>;
   /**
@@ -500,7 +504,7 @@ export const CACHE_V2_COLUMN = "cache_state_v2_requests";
 
 /** True when every request behind these sums had its cache outcome classified by the shared classifier. */
 export function cacheOutcomesKnown(sums: { requests: number; cacheV2Requests: number }): boolean {
-  return sums.cacheV2Requests === sums.requests;
+  return countsEqual(sums.cacheV2Requests, sums.requests);
 }
 
 /** `cacheOutcomesKnown` for every value of a keyed group (a missing group counts as known). */
@@ -965,10 +969,12 @@ export async function decodeRollup(
   const parts = Array.isArray(bytes) ? bytes : [bytes as ArrayBuffer];
   if (parts.length === 0) return null;
   const metas = parts.map((part) => parquetMetadata(part));
-  const version = metas[0].key_value_metadata?.find(
-    (kv) => kv.key === "flp_summary",
-  )?.value;
-  if (version !== SUMMARY_VERSION) return null;
+  const kvMetadata = metas[0].key_value_metadata;
+  const version = kvMetadata?.find((kv) => kv.key === "flp_summary")?.value;
+  if (!SUPPORTED_SUMMARY_VERSIONS.has(version ?? "")) return null;
+  const minSampleProb = parseSummaryMinSampleProb(kvMetadata);
+  const hasWeightsExactMeta =
+    kvMetadata?.find((kv) => kv.key === "flp_summary_weights_exact")?.value === "1";
   const sumNames = Object.values(SUM_COLUMNS);
   const read = (names: string[]) => (spec ? names.filter((name) => spec.columns.has(name)) : names);
   const textWanted = read([...new Set([
@@ -1085,7 +1091,7 @@ export async function decodeRollup(
     b.hits += colNum("hits", i);
     b.misses += colNum("miss_requests", i);
     b.cacheRows += colNum("cache_total", i);
-    if (colNum(CACHE_V2_COLUMN, i) !== requests) b.cacheUnknown = (b.cacheUnknown ?? 0) + requests;
+    if (!countsEqual(colNum(CACHE_V2_COLUMN, i), requests)) b.cacheUnknown = (b.cacheUnknown ?? 0) + requests;
     into.set(t, b);
     return true;
   };
@@ -1474,6 +1480,10 @@ export async function decodeRollup(
       ]),
     );
   }
+  if (minSampleProb !== undefined) rollup.minSampleProb = minSampleProb;
+  rollup.weightsExact =
+    (version === "4" && hasWeightsExactMeta) ||
+    rollup.present!.has("ins_source/!sampling:unsampled_v2");
   return guard(rollup, groups);
 }
 
@@ -1512,6 +1522,16 @@ export function mergeRollups(rollups: readonly Rollup[], keys?: ReadonlySet<stri
     present: new Set(rollups.length ? [...rollups[0].present ?? []].filter(keep) : []),
     ...(rollups.some((rollup) => rollup.minSampleProb !== undefined)
       ? { minSampleProb: Math.min(...rollups.map((rollup) => rollup.minSampleProb ?? 1)) }
+      : {}),
+    ...(rollups.length > 0 && rollups.some((rollup) => rollup.weightsExact !== undefined)
+      ? {
+          weightsExact: rollups.every(
+            (rollup) =>
+              rollup.weightsExact === true ||
+              (rollup.weightsExact === undefined &&
+                rollup.present?.has("ins_source/!sampling:unsampled_v2") === true),
+          ),
+        }
       : {}),
   };
   const specced = rollups.flatMap((rollup) => (rollup.loaded ? [rollup.loaded] : []));
@@ -2265,6 +2285,7 @@ type EncodedRollup = {
   v: 1 | 2 | 3;
   step: number;
   minSampleProb?: number;
+  weightsExact?: boolean;
   dims?: [string, [string, EncodedAgg][]][];
   series?: [string, [string, [number, EncodedAgg][]][]][];
   series1?: [string, [string, [number, EncodedAgg][]][]][];
@@ -2428,6 +2449,7 @@ export function serializeDecodedRollup(rollup: Rollup): ArrayBuffer {
   };
   if (rollup.uncutGroups) payload.uncutGroups = [...rollup.uncutGroups];
   if (rollup.minSampleProb !== undefined) payload.minSampleProb = rollup.minSampleProb;
+  if (rollup.weightsExact !== undefined) payload.weightsExact = rollup.weightsExact;
   if (rollup.present) {
     payload.present = [...Set.prototype.values.call(rollup.present)];
   }
@@ -2632,6 +2654,9 @@ export function deserializeDecodedRollup(
     present: new Set(raw.present ?? []),
     ...(raw.v >= 3 && typeof raw.minSampleProb === "number"
       ? { minSampleProb: raw.minSampleProb }
+      : {}),
+    ...(raw.v >= 3 && typeof raw.weightsExact === "boolean"
+      ? { weightsExact: raw.weightsExact }
       : {}),
   };
   if (raw.dims) {
@@ -3045,6 +3070,13 @@ export function rollupToDecodedSummary(
   // the covered raw windows can distinguish a missing card from an empty one.
   for (const field of missingCustom) missingFields.push(field.id);
 
+  const minSampleProb =
+    rollup.minSampleProb !== undefined &&
+    Number.isFinite(rollup.minSampleProb) &&
+    rollup.minSampleProb > 0 &&
+    rollup.minSampleProb < 1
+      ? rollup.minSampleProb
+      : undefined;
   let slices: Map<string, PivotSlices> | undefined;
   const ownSlices = withSlices ? own(rollup, "slices") : undefined;
   if (ownSlices && ownSlices.size > 0) {
@@ -3065,6 +3097,7 @@ export function rollupToDecodedSummary(
             minTs: sliceBuckets.length ? sliceBuckets[0].t : Infinity,
             maxTs: sliceBuckets.length ? sliceBuckets[sliceBuckets.length - 1].t : -Infinity,
             totalRequests: slice.total,
+            ...(minSampleProb !== undefined ? { minSampleProb } : {}),
             hasBytes: true,
             buckets: sliceBuckets,
             counts: convertCounts(slice.fields),
@@ -3085,6 +3118,7 @@ export function rollupToDecodedSummary(
       minTs: sortedBuckets.length ? sortedBuckets[0].t : Infinity,
       maxTs: sortedBuckets.length ? sortedBuckets[sortedBuckets.length - 1].t : -Infinity,
       totalRequests,
+      ...(minSampleProb !== undefined ? { minSampleProb } : {}),
       hasBytes: true,
       buckets: sortedBuckets,
       counts: convertCounts(rollup.fields),

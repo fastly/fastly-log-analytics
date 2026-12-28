@@ -12,7 +12,9 @@ import { clearManifestCache, IncompleteManifestError, observeManifestCommit, typ
 import { readColumns } from "./parquet";
 import { fnv1a32 } from "../parquet-key";
 import {
+  CACHE_V2_COLUMN,
   DEFAULT_RESIDUAL_MAX_BYTES,
+  cacheOutcomesKnown,
   decodeRollup,
   clearRollupQueryCache,
   deserializeDecodedRollup,
@@ -23,6 +25,7 @@ import {
   queryRollup,
   rebucketSeries,
   rollupGroup,
+  rollupToDecodedSummary,
   readDashboardSummaryViaRollup,
   serializeDecodedRollup,
   type Rollup,
@@ -3148,5 +3151,152 @@ describe("filtered_perf rollup serialization and merge", () => {
     const ttl1 = [...(r1.filteredPerf?.get("status:ttl_bucket")?.values() ?? [])].reduce((s, a) => s + a.requests, 0);
     const ttlMerged = [...(merged.filteredPerf?.get("status:ttl_bucket")?.values() ?? [])].reduce((s, a) => s + a.requests, 0);
     expect(ttlMerged).toBe(ttl0 + ttl1);
+  });
+});
+
+describe("round 9 dual-read, minSampleProb forwarding, weightsExact, and epsilon", () => {
+  const writeSummary = (
+    kvMetadata: { key: string; value: string }[],
+    opts: { unsampled?: boolean; v2Requests?: number; requests?: number; includeSlice?: boolean } = {},
+  ) => {
+    const reqs = opts.requests ?? 10;
+    const v2 = opts.v2Requests ?? reqs;
+    const rows: Array<{
+      bundle: string; bucket: Date; field: string; value: string;
+      pivot: string | null; pivot_value: string | null; truncated: boolean | null;
+      requests: number | null; v2: number | null; count: number | null;
+    }> = [
+      { bundle: "time_series", bucket: new Date(T0), field: "", value: "", pivot: null, pivot_value: null, truncated: null, requests: reqs, v2, count: null },
+      { bundle: "all_fields", bucket: new Date(T0), field: "status", value: "200", pivot: null, pivot_value: null, truncated: null, requests: null, v2: null, count: reqs },
+      { bundle: "field_totals", bucket: new Date(T0), field: "status", value: "", pivot: null, pivot_value: null, truncated: false, requests: null, v2: null, count: reqs },
+    ];
+    if (opts.unsampled) {
+      rows.push({ bundle: "dim_totals", bucket: new Date(T0), field: "!sampling:unsampled_v2", value: "ins_source", pivot: null, pivot_value: null, truncated: false, requests: 0, v2: null, count: null });
+    }
+    if (opts.includeSlice) {
+      rows.push(
+        { bundle: "pivot_totals", bucket: new Date(T0), field: "", value: "", pivot: "status", pivot_value: null, truncated: false, requests: null, v2: null, count: reqs },
+        { bundle: "slice_ts", bucket: new Date(T0), field: "", value: "", pivot: "status", pivot_value: "200", truncated: null, requests: reqs, v2, count: null },
+        { bundle: "slice_fields", bucket: new Date(T0), field: "method", value: "GET", pivot: "status", pivot_value: "200", truncated: null, requests: null, v2: null, count: reqs },
+        { bundle: "slice_totals", bucket: new Date(T0), field: "method", value: "", pivot: "status", pivot_value: "200", truncated: false, requests: null, v2: null, count: reqs },
+      );
+    }
+    return parquetWriteBuffer({
+      kvMetadata,
+      columnData: [
+        { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+        { name: "bucket", type: "TIMESTAMP", data: rows.map((r) => r.bucket) },
+        { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+        { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+        { name: "pivot", type: "STRING", data: rows.map((r) => r.pivot) },
+        { name: "pivot_value", type: "STRING", data: rows.map((r) => r.pivot_value) },
+        { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+        { name: "requests", type: "DOUBLE", data: rows.map((r) => r.requests) },
+        { name: CACHE_V2_COLUMN, type: "DOUBLE", data: rows.map((r) => r.v2) },
+        { name: "count", type: "DOUBLE", data: rows.map((r) => r.count) },
+      ],
+    });
+  };
+
+  it("dual-reads flp_summary v3/v4, rejects others, parses minSampleProb, and tracks weightsExact", async () => {
+    expect(await decodeRollup(writeSummary([{ key: "flp_summary", value: "2" }]), 300_000)).toBeNull();
+    expect(await decodeRollup(writeSummary([{ key: "flp_summary", value: "5" }]), 300_000)).toBeNull();
+
+    const v4Exact = (await decodeRollup(
+      writeSummary([
+        { key: "flp_summary", value: "4" },
+        { key: "flp_summary_min_sample_prob", value: "0.25" },
+        { key: "flp_summary_weights_exact", value: "1" },
+      ], { includeSlice: true }),
+      300_000,
+    ))!;
+    expect(v4Exact.minSampleProb).toBe(0.25);
+    expect(v4Exact.weightsExact).toBe(true);
+    expect(v4Exact.present?.has("ins_source/!sampling:unsampled_v2")).toBe(false);
+
+    const v4NoExact = (await decodeRollup(
+      writeSummary([
+        { key: "flp_summary", value: "4" },
+        { key: "flp_summary_min_sample_prob", value: "0.5" },
+      ]),
+      300_000,
+    ))!;
+    expect(v4NoExact.minSampleProb).toBe(0.5);
+    expect(v4NoExact.weightsExact).toBe(false);
+
+    const v4BadProb = (await decodeRollup(
+      writeSummary([
+        { key: "flp_summary", value: "4" },
+        { key: "flp_summary_min_sample_prob", value: "1" },
+        { key: "flp_summary_weights_exact", value: "1" },
+      ]),
+      300_000,
+    ))!;
+    expect(v4BadProb.minSampleProb).toBeUndefined();
+    expect(v4BadProb.weightsExact).toBe(true);
+
+    const v3Unsampled = (await decodeRollup(
+      writeSummary([{ key: "flp_summary", value: "3" }], { unsampled: true }),
+      300_000,
+    ))!;
+    expect(v3Unsampled.minSampleProb).toBeUndefined();
+    expect(v3Unsampled.weightsExact).toBe(true);
+
+    // v3 must not trust flp_summary_weights_exact without !sampling:unsampled_v2.
+    const v3LegacySampled = (await decodeRollup(
+      writeSummary([
+        { key: "flp_summary", value: "3" },
+        { key: "flp_summary_min_sample_prob", value: "0.1" },
+        { key: "flp_summary_weights_exact", value: "1" },
+      ]),
+      300_000,
+    ))!;
+    expect(v3LegacySampled.minSampleProb).toBe(0.1);
+    expect(v3LegacySampled.weightsExact).toBe(false);
+
+    // mergeRollups takes Math.min(minSampleProb) and ANDs weightsExact.
+    const mergedExact = mergeRollups([v4Exact, v3Unsampled]);
+    expect(mergedExact.minSampleProb).toBe(0.25);
+    expect(mergedExact.weightsExact).toBe(true);
+
+    const mergedMixed = mergeRollups([v4Exact, v3LegacySampled]);
+    expect(mergedMixed.minSampleProb).toBe(0.1);
+    expect(mergedMixed.weightsExact).toBe(false);
+
+    const rawUnsampled: Rollup = {
+      dims: new Map(),
+      series: new Map(),
+      seriesStepMs: 300_000,
+      fields: new Map(),
+      truncated: new Set(),
+      present: new Set(["ins_source/!sampling:unsampled_v2"]),
+    };
+    expect(mergeRollups([v4Exact, rawUnsampled]).weightsExact).toBe(true);
+
+    // serialize/deserialize preserves weightsExact.
+    expect(deserializeDecodedRollup(serializeDecodedRollup(v4Exact))?.weightsExact).toBe(true);
+    expect(deserializeDecodedRollup(serializeDecodedRollup(v3LegacySampled))?.weightsExact).toBe(false);
+
+    // rollupToDecodedSummary forwards minSampleProb on both rollup and slices.
+    const summary = rollupToDecodedSummary(v4Exact, T0, T0 + HOUR, [], { slices: true })!;
+    expect(summary.rollup.minSampleProb).toBe(0.25);
+    expect(summary.slices?.get("status")?.values.get("200")?.rollup.minSampleProb).toBe(0.25);
+  });
+
+  it("uses epsilon tolerance for cacheOutcomesKnown and time_series cacheUnknown", async () => {
+    expect(cacheOutcomesKnown({ requests: 10, cacheV2Requests: 10 - 5e-10 })).toBe(true);
+    expect(cacheOutcomesKnown({ requests: 10, cacheV2Requests: 9.99 })).toBe(false);
+
+    const withinEps = (await decodeRollup(
+      writeSummary([{ key: "flp_summary", value: "4" }], { requests: 10, v2Requests: 10 - 5e-10 }),
+      300_000,
+    ))!;
+    expect(withinEps.timeSeries?.[0].cacheUnknown).toBeUndefined();
+
+    const outsideEps = (await decodeRollup(
+      writeSummary([{ key: "flp_summary", value: "4" }], { requests: 10, v2Requests: 9 }),
+      300_000,
+    ))!;
+    expect(outsideEps.timeSeries?.[0].cacheUnknown).toBe(10);
   });
 });

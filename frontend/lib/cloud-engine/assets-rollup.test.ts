@@ -813,3 +813,35 @@ describe("queryAssetsAggregates sections", () => {
     expect(await queryAssetsAggregates({ ...none, sections: ["low_ttl_assets"] })).toEqual({ low_ttl_assets: [] });
   });
 });
+
+describe("round 9 assets sampling propagation", () => {
+  it("propagates sampling when minSampleProb < 1 on non-empty and empty results", () => {
+    const baseResult = (minSampleProb?: number, empty = false): RollupResult => ({
+      rollup: {
+        dims: new Map(),
+        series: new Map(),
+        seriesStepMs: 300_000,
+        fields: new Map(),
+        truncated: new Set(),
+        groups: new Map(),
+        present: new Set(["assets/asset", "ins_source/ttl", "ins_source/resp_header_content_encoding"]),
+        overview: { requests: empty ? 0 : 10, totalBandwidth: empty ? 0 : 2000, threatsBlocked: 0, hitElapsedSum: 0, hitElapsedCount: 0, missElapsedSum: 0, missElapsedCount: 0, cacheV2Requests: 0 },
+        assets: empty
+          ? new Map()
+          : new Map([[JSON.stringify(["JavaScript/CSS", "HIT", "br", 1, 1, 2]), { requests: 10, respBytes: 2000, ttfbSum: 100, originWaitSum: 0, originRequests: 0 }]]),
+        ...(minSampleProb !== undefined ? { minSampleProb } : {}),
+      },
+      dataFromMs: T0,
+      dataThroughMs: T1,
+    });
+    const req = body();
+    const sampled = assetsAggregatesFromRollup(baseResult(0.25), req)!;
+    expect((sampled as { sampling?: unknown }).sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+
+    const sampledEmpty = assetsAggregatesFromRollup(baseResult(0.5, true), req)!;
+    expect((sampledEmpty as { sampling?: unknown }).sampling).toEqual({ weighted: true, min_sample_prob: 0.5 });
+
+    const unsampled = assetsAggregatesFromRollup(baseResult(), req)!;
+    expect((unsampled as { sampling?: unknown }).sampling).toBeUndefined();
+  });
+});

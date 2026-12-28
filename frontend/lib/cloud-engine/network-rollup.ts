@@ -36,6 +36,7 @@ import {
   type NetworkQueryParams,
   type QualityPart,
 } from "./network";
+import { countsEqual, samplingMeta } from "./dashboard/summaries";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
 import { createNetworkFilteredResidual, NETWORK_RESIDUAL, POP_HEALTH_RESIDUAL, SHIELDING_PREFLIGHT_RESIDUAL } from "./network-residual";
 import { hasFilterValues, singleLowCardFilter } from "./rollup-sections";
@@ -186,7 +187,7 @@ export function networkHealthFromRollup(
   const rollupMeta = meta(result, HEALTH_APPROXIMATE, lowerBounds(rollup));
   const missing = missingTcpFields(sumAggs(rollup.dims.get("country")?.values() ?? []), params.active_log_field_ids);
   const total = stats(sumAggs(overall.get("")?.values() ?? []));
-  if (total.reqs === 0) return { ...emptyNetworkHealth(missing), rollup: rollupMeta };
+  if (total.reqs === 0) return { ...emptyNetworkHealth(missing), ...samplingMeta(result.rollup.minSampleProb), rollup: rollupMeta };
 
   const by_country = ranked(rollup.dims.get("country"), 100).map(([country, agg]) => {
     const row = scored(stats(agg));
@@ -288,6 +289,7 @@ export function networkHealthFromRollup(
     by_asn,
     metro_leaderboard,
     missing_tcp_fields: missing,
+    ...samplingMeta(result.rollup.minSampleProb),
     rollup: rollupMeta,
   };
 }
@@ -435,6 +437,7 @@ function healthFromRollup(result: RollupResult, params: NetworkQueryParams) {
       has_data: Boolean(map?.buckets.length),
       ...(map ?? {}),
       ...(shieldingAnalysis ? { shielding_analysis: shieldingAnalysis } : {}),
+      ...samplingMeta(result.rollup.minSampleProb),
       rollup: meta(result, map ? HEALTH_APPROXIMATE : [], map ? lowerBounds(result.rollup) : []),
     };
   }
@@ -577,6 +580,7 @@ function qualityAnswer(
       by_asn,
       protocol_distribution,
       missing_tcp_fields: missing,
+      ...samplingMeta(result.rollup.minSampleProb),
       rollup: rollupMeta,
     },
     missingParts,
@@ -611,6 +615,7 @@ export function qualityFromRollup(result: RollupResult, params: NetworkQueryPara
     return {
       ...emptyNetworkQuality(missing, String(params.region_country ?? "US")),
       available,
+      ...samplingMeta(result.rollup.minSampleProb),
       rollup: rollupMeta,
     };
   }
@@ -669,7 +674,7 @@ export function popHealthFromRollup(result: RollupResult) {
   const rollupMeta = meta(result, POP_APPROXIMATE, []);
   const rows = ranked(result.rollup.dims.get("pop"), 200);
   if (!allCacheOutcomesKnown(rows.map(([, agg]) => agg))) return null;
-  if (!rows.length) return { ...emptyPopHealth(), rollup: rollupMeta };
+  if (!rows.length) return { ...emptyPopHealth(), ...samplingMeta(result.rollup.minSampleProb), rollup: rollupMeta };
   let elevatedCount = 0;
   const pops = rows.map(([pop, agg]) => {
     const s = stats(agg);
@@ -699,6 +704,7 @@ export function popHealthFromRollup(result: RollupResult) {
     by_pop: pops,
     elevated_count: elevatedCount,
     total_pops: pops.length,
+    ...samplingMeta(result.rollup.minSampleProb),
     rollup: rollupMeta,
   };
 }
@@ -727,7 +733,7 @@ export function transportFromRollup(result: RollupResult, activeLogFieldIds?: re
   const knownConnections = (tcp?.requests ?? 0) + (connections?.get("quic")?.requests ?? 0);
   const retransCovered = !result.rollup.truncated.has("transport/connection")
     && result.rollup.present?.has(UNSAMPLED_SOURCE_COVERAGE)
-    && knownConnections === total && tcp != null && tcp.requests > 0 && tcp.count === tcp.requests;
+    && countsEqual(knownConnections, total) && tcp != null && tcp.requests > 0 && countsEqual(tcp.count, tcp.requests);
   const transportFields = ["tcp_rtt", "retrans", "ploss", "delivery_rate"] as const;
   const missingFields = Array.isArray(activeLogFieldIds)
     ? (() => {
@@ -757,6 +763,7 @@ export function transportFromRollup(result: RollupResult, activeLogFieldIds?: re
     _approx_note: lowerBound.length
       ? "TCP RTT percentiles are estimated from summary histograms (≈); protocol counts are lower bounds (≥)."
       : "TCP RTT percentiles are estimated from summary histograms (≈); the other figures are exact.",
+    ...samplingMeta(result.rollup.minSampleProb),
     rollup: meta(result, TRANSPORT_APPROXIMATE, lowerBound),
   };
 }
@@ -1100,6 +1107,8 @@ function projectFilteredNetRollup(
 
   return {
     rollup: {
+      ...(rollup.minSampleProb !== undefined ? { minSampleProb: rollup.minSampleProb } : {}),
+      ...(rollup.weightsExact !== undefined ? { weightsExact: rollup.weightsExact } : {}),
       dims,
       series,
       seriesStepMs: rollup.seriesStepMs,
@@ -1447,7 +1456,7 @@ export async function networkFromRollup(
     const rawQuality = sections.includes("quality") ? qualityFromRollup(result, params) : null;
     const quality = rawQuality && !isNetworkPartial(rawQuality) ? rawQuality : null;
     if (core === null && pops === null && transport === null && quality === null) return null;
-    return networkBundle(core, quality, pops, transport);
+    return { ...networkBundle(core, quality, pops, transport), ...samplingMeta(result.rollup.minSampleProb) };
   }
   if (path === "/api/network-quality") return qualityFromRollup(result, params);
   return healthFromRollup(result, params);

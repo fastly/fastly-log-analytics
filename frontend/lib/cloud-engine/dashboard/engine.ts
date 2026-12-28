@@ -781,13 +781,13 @@ export class Aggregator {
       existing.cacheRows -= b.cacheRows;
       if (b.cacheUnknown) {
         const left = (existing.cacheUnknown ?? 0) - b.cacheUnknown;
-        if (left > 0) existing.cacheUnknown = left;
+        if (left > 1e-9) existing.cacheUnknown = left;
         else delete existing.cacheUnknown;
       }
       if (
-        existing.requests === 0 &&
-        existing.bytes === 0 &&
-        existing.cacheRows === 0
+        Math.abs(existing.requests) <= 1e-9 &&
+        Math.abs(existing.bytes) <= 1e-9 &&
+        Math.abs(existing.cacheRows) <= 1e-9
       ) {
         this.buckets.delete(b.t);
       }
