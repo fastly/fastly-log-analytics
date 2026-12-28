@@ -803,10 +803,21 @@ function filteredNetworkStatus(params: NetworkQueryParams): string | null {
   return filter?.field === "status" ? filter.value : null;
 }
 
+function isStandaloneShieldingPreflight(path: string, params: NetworkQueryParams): boolean {
+  return (
+    path === "/api/network-health" &&
+    params.sections?.length === 1 &&
+    params.sections[0] === "shielding_analysis"
+  );
+}
+
 /** Whether summaries may answer this read at all, before any range or listing is resolved. */
 export function networkRollupEligible(path: string, params: NetworkQueryParams): boolean {
   if (params.network_residual || params.quality_parts?.length) return false;
   if (hasAnyNetworkFilter(params)) {
+    if (isStandaloneShieldingPreflight(path, params)) {
+      return !params.map_asn || params.map_asn === "all";
+    }
     if (filteredNetworkStatus(params) === null) return false;
     if (path === "/api/network/bundle") return canServeBundleFromRollup(params.sections, params.map_asn);
     if (path === "/api/network-health") {
@@ -1173,6 +1184,7 @@ async function standaloneShielding(
   spec?: SummarySpec,
   signal?: AbortSignal,
   prefetched?: PrefetchedRollupManifest,
+  filtered = false,
 ) {
   const unavailable = unavailableShielding(params);
   if (unavailable) return { available: true, shielding_analysis: unavailable };
@@ -1196,28 +1208,56 @@ async function standaloneShielding(
         (part?.present?.has("series5/origin") && !part.truncated.has("series5/origin")
           && !sumAggs(part.series.get("origin")?.get("false")?.values() ?? []).requests);
       if (noShieldRows && !part?.groups?.get("shield_routes")?.get("route")?.size) return "empty" as const;
+      if (filtered) {
+        return part?.groups?.get("shield_routes")?.get("route")?.size ? "nonempty" as const : null;
+      }
       return part && certifiedShieldRoutes(part) ? part : null;
     }));
     signal?.throwIfAborted();
     if (epoch !== rollupCacheEpoch()) throw abortError();
     return parts;
   };
+  let checkFromMs = fromMs;
+  let checkToMs = toMs;
+  if (filtered) {
+    let minStart = Infinity;
+    let maxEnd = -Infinity;
+    for (const file of manifest.raw.files) {
+      const start = Date.parse(file.start);
+      const end = Date.parse(file.end);
+      if (!Number.isFinite(start) || !Number.isFinite(end)) {
+        minStart = Infinity;
+        break;
+      }
+      if (end > fromMs && start < toMs) {
+        if (start < minStart) minStart = start;
+        if (end > maxEnd) maxEnd = end;
+      }
+    }
+    if (minStart < maxEnd && Number.isFinite(minStart) && Number.isFinite(maxEnd)) {
+      checkFromMs = minStart;
+      checkToMs = maxEnd;
+    }
+  }
   let summaries = manifest.summaries.files;
-  let plan = planRollupParts(manifest.raw.files, summaries, fromMs, toMs);
+  let plan = planRollupParts(manifest.raw.files, summaries, checkFromMs, checkToMs);
   let parts = await read(plan);
+  if (filtered && parts.includes("nonempty")) return null;
   const rejectedDays = new Set(plan.summaries.flatMap(({ file }, i) =>
     !parts[i] && file.key.includes("/day_bundle=") ? [file.key] : []));
   if (rejectedDays.size) {
     summaries = summaries.filter(file => !rejectedDays.has(file.key));
-    plan = planRollupParts(manifest.raw.files, summaries, fromMs, toMs);
+    plan = planRollupParts(manifest.raw.files, summaries, checkFromMs, checkToMs);
     parts = await read(plan);
+    if (filtered && parts.includes("nonempty")) return null;
   }
   const spans: (TimeInterval & { part?: Rollup })[] = plan.raw.map(f => ({
-    startMs: Math.max(fromMs, Date.parse(f.start)), endMs: Math.min(toMs, Date.parse(f.end)),
+    startMs: Math.max(checkFromMs, Date.parse(f.start)), endMs: Math.min(checkToMs, Date.parse(f.end)),
   }));
   for (const [i, { covers }] of plan.summaries.entries()) {
     const part = parts[i];
     if (part === "empty") continue;
+    if (filtered || part === "nonempty") return null;
     const span = {
       startMs: Math.min(...covers.map(f => Date.parse(f.start))),
       endMs: Math.max(...covers.map(f => Date.parse(f.end))),
@@ -1225,8 +1265,9 @@ async function standaloneShielding(
     spans.push(part ? { ...span, part } : span);
   }
   if (spans.length === plan.raw.length) {
+    if (filtered && plan.raw.some(f => !(Date.parse(f.end) > fromMs && Date.parse(f.start) < toMs))) return null;
     const result = await queryRollup(source, {
-      fromMs, toMs, signal, spec, residual: SHIELDING_PREFLIGHT_QUERY_RESIDUAL,
+      fromMs: checkFromMs, toMs: checkToMs, signal, spec, residual: SHIELDING_PREFLIGHT_QUERY_RESIDUAL,
       manifest: { ...manifest, summaries: { ...manifest.summaries, files: summaries } },
     });
     return result && healthFromRollup(result, params);
@@ -1286,17 +1327,19 @@ export async function networkFromRollup(
   const fromMs = parseEpochMs(params.start_time);
   const toMs = parseEpochMs(params.end_time);
   if (fromMs === null || toMs === null || fromMs >= toMs) return null;
-  const shieldingPreflight =
-    path === "/api/network-health" &&
-    params.sections?.length === 1 &&
-    params.sections[0] === "shielding_analysis";
+  const shieldingPreflight = isStandaloneShieldingPreflight(path, params);
+  const hasFilter = hasAnyNetworkFilter(params);
   const statusFilter = filteredNetworkStatus(params);
-  // Reuse NETWORK_SUMMARY_SPEC for standalone shielding so it hits the warm projection and decoded rollup from bundleQuery.
+  // Reuse NETWORK_SUMMARY_SPEC for unfiltered standalone shielding so it hits the warm projection and decoded rollup from bundleQuery.
   const effectiveSpec = spec === undefined
-    ? (statusFilter !== null ? FILTERED_NETWORK_SUMMARY_SPEC : NETWORK_SUMMARY_SPEC)
+    ? (shieldingPreflight
+        ? (hasFilter ? SHIELDING_PREFLIGHT_SUMMARY_SPEC : NETWORK_SUMMARY_SPEC)
+        : statusFilter !== null ? FILTERED_NETWORK_SUMMARY_SPEC : NETWORK_SUMMARY_SPEC)
     : spec;
   if (shieldingPreflight) {
-    return standaloneShielding(params, source, fromMs, toMs, effectiveSpec ?? undefined, signal, options?.rollupManifest);
+    return standaloneShielding(
+      params, source, fromMs, toMs, effectiveSpec ?? undefined, signal, options?.rollupManifest, hasFilter,
+    );
   }
   const requiredFilteredKeys = statusFilter !== null ? requiredFilteredNetKeys(path, params) : [];
   let warnedFilteredReject = false;
