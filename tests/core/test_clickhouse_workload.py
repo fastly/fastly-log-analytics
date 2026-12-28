@@ -5,6 +5,7 @@ import threading
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -386,3 +387,9 @@ def test_insights_run_in_the_workload_of_whoever_waits_for_them(monkeypatch: pyt
         "forced": None,
         "behind": BACKGROUND_WORKLOAD,
     }
+
+
+def test_chart_defines_the_workloads_the_client_sends() -> None:
+    values = (Path(__file__).parents[2] / "deploy/chart/clickhouse/values.yaml").read_text()
+    for name in (PAGE_WORKLOAD, INGEST_WORKLOAD, BACKGROUND_WORKLOAD):
+        assert f"CREATE WORKLOAD {name} " in values

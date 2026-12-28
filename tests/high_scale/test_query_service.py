@@ -21,6 +21,7 @@ import pytest
 from backend import config
 from backend.core import clickhouse as ch
 from backend.core.cache_state import ch_outcome_in, ch_ratio_predicates
+from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, current_workload
 from backend.core.metadata import usage_log
 from backend.core.request_telemetry import Attribution, HighScaleSections, current_attribution, current_clickhouse_scope
 from backend.high_scale import dashboard, network, origin, security
@@ -4422,8 +4423,10 @@ class _GatedInsightsClient(_InsightsClient):
         self.gate = Event()
         self.gate.set()
         self._gate_meta = gate_meta
+        self.workloads: set[str | None] = set()
 
     def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+        self.workloads.add(current_workload())
         meta = "insight:history" in sql or "insight:hour_requests" in sql
         if self._gate_meta or not meta:
             assert self.gate.wait(10)
@@ -4518,6 +4521,8 @@ def test_stale_insights_are_served_immediately_while_a_single_refresh_runs(_insi
 
     first = _insights_body(insights_endpoint(service, req, None, None))
     assert first["pending"] is False and first["refreshing"] is False and client.scans() == 1
+    assert client.workloads == {None}
+    client.workloads.clear()
 
     skew[0] += 301.0
     client.gate.clear()
@@ -4531,7 +4536,7 @@ def test_stale_insights_are_served_immediately_while_a_single_refresh_runs(_insi
 
     client.gate.set()
     _drain_insights_refreshes()
-    assert client.scans() == 2
+    assert client.scans() == 2 and client.workloads == {BACKGROUND_WORKLOAD}
     refreshed = insights_endpoint(service, req, None, None)
     body = _insights_body(refreshed)
     assert refreshed.is_cached and body["refreshing"] is False and client.scans() == 2

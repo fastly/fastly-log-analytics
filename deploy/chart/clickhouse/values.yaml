@@ -61,6 +61,21 @@ config:
     size: 1000M
     count: 10
 
+# Shares CPU between the queries behind pages, ingest and background jobs (see "CPU priority for pages" in README.md).
+# The application labels every query fla_page, fla_ingest or fla_background; ClickHouse ignores the labels while this is
+# off. Keep `default`: it holds unlabeled queries as well as background merges and mutations (merge_workload and
+# mutation_workload both default to `default`). fla_background uses max_cpu_share (not a thread-ratio cap) so an
+# I/O-waiting background query cannot stall other background work or truncate to 0 on 1-core pods.
+workloads:
+  enabled: false
+  definitions: |
+    CREATE RESOURCE cpu (MASTER THREAD, WORKER THREAD);
+    CREATE WORKLOAD `all` SETTINGS max_concurrent_threads_ratio_to_cores = 1.5;
+    CREATE WORKLOAD fla_page IN `all` SETTINGS weight = 8;
+    CREATE WORKLOAD fla_ingest IN `all` SETTINGS weight = 1;
+    CREATE WORKLOAD default IN `all` SETTINGS weight = 1;
+    CREATE WORKLOAD fla_background IN `all` SETTINGS weight = 1, max_cpu_share = 0.5;
+
 persistence:
   enabled: true
   size: 100Gi
