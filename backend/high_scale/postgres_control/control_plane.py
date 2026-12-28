@@ -429,13 +429,13 @@ BEGIN
     IF target_domain <> 'request' THEN
         RETURN NEW;
     END IF;
-    PERFORM pg_advisory_xact_lock(
+    -- Shared lock lets concurrent non-invalidating writes proceed; advance_settled_watermark takes the exclusive lock.
+    PERFORM pg_advisory_xact_lock_shared(
         hashtextextended(target_service || chr(31) || target_domain, {SOURCE_FRONTIER_LOCK_SEED})
     );
     SELECT settled_through INTO cutoff
     FROM high_scale_settled_watermarks
-    WHERE service_id=target_service AND domain=target_domain
-    FOR UPDATE;
+    WHERE service_id=target_service AND domain=target_domain;
     IF NOT FOUND THEN
         RETURN NEW;
     END IF;
@@ -915,6 +915,7 @@ class PostgresControlPlane:
                 expected_owner_epoch=expected_owner_epoch,
                 expected_owner=expected_owner,
                 fence_name="cursor",
+                for_update=domain is None,
             )
             if domain is not None:
                 _require_text(domain, "domain")
@@ -1298,7 +1299,7 @@ class PostgresControlPlane:
 
     def rollback(self, service_id: str, *, expected_epoch: int) -> OwnerEpochRecord:
         with self.transaction() as connection:
-            current = self._fenced_owner(connection, service_id, expected_owner_epoch=expected_epoch)
+            current = self._fenced_owner(connection, service_id, expected_owner_epoch=expected_epoch, for_update=True)
             if not current.rollback_allowed or not current.previous_owner:
                 raise ValueError("rollback fence is not satisfied")
             connection.execute(
@@ -4520,19 +4521,22 @@ class PostgresControlPlane:
             return sorted([*already_deleted, *marked_keys])
 
     @staticmethod
-    def _owner(connection: Any, service_id: str, *, for_update: bool = False) -> OwnerEpochRecord:
+    def _owner(
+        connection: Any, service_id: str, *, for_update: bool = False, for_share: bool = False
+    ) -> OwnerEpochRecord:
         row = _fetch_required(
             connection,
             "SELECT * FROM high_scale_ownership WHERE service_id=%s",
             (service_id,),
             service_id,
             for_update=for_update,
+            for_share=for_share,
         )
         return _owner_from_row(row)
 
     @classmethod
-    def _locked_owner(cls, connection: Any, service_id: str) -> OwnerEpochRecord:
-        return cls._owner(connection, service_id, for_update=True)
+    def _locked_owner(cls, connection: Any, service_id: str, *, for_update: bool = True) -> OwnerEpochRecord:
+        return cls._owner(connection, service_id, for_update=for_update, for_share=not for_update)
 
     @classmethod
     def _fenced_owner(
@@ -4543,8 +4547,9 @@ class PostgresControlPlane:
         expected_owner_epoch: int,
         expected_owner: str | None = None,
         fence_name: str = "owner",
+        for_update: bool = False,
     ) -> OwnerEpochRecord:
-        owner = cls._locked_owner(connection, service_id)
+        owner = cls._locked_owner(connection, service_id, for_update=for_update)
         _check_epoch(owner, expected_owner_epoch)
         if expected_owner is not None and owner.current_owner != expected_owner:
             raise ValueError(f"owner does not match {fence_name} fence")
@@ -4608,8 +4613,19 @@ def _build_committed_manifest_index(connection: Any) -> str:
     return _build_concurrent_index(connection, COMMITTED_MANIFEST_INDEX, _COMMITTED_MANIFEST_INDEX_DDL)
 
 
-def _fetch_required(connection: Any, sql: str, params: Sequence[Any], key: Any, *, for_update: bool = False) -> Any:
-    row = connection.execute(f"{sql}{' FOR UPDATE' if for_update else ''}", tuple(params)).fetchone()
+def _fetch_required(
+    connection: Any,
+    sql: str,
+    params: Sequence[Any],
+    key: Any,
+    *,
+    for_update: bool = False,
+    for_share: bool = False,
+) -> Any:
+    if for_update and for_share:
+        raise ValueError("cannot specify both for_update and for_share")
+    suffix = " FOR UPDATE" if for_update else (" FOR SHARE" if for_share else "")
+    row = connection.execute(f"{sql}{suffix}", tuple(params)).fetchone()
     if row is None:
         raise KeyError(key)
     return row

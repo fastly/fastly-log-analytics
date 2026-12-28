@@ -6,6 +6,8 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from backend import config as service_config
 from backend.high_scale.insights.rollup_migration import (
     MIGRATION_ID,
@@ -405,3 +407,206 @@ def test_postgres_migration_save_distinguishes_stale_frontier_from_lost_lease() 
             lease2,
             replace(lease2.state, status="monitoring", next_run_at=due, frontier_generation=advanced[1]),
         )
+
+
+def test_fenced_owner_for_share_allows_concurrent_readers_and_blocks_rollback() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    service_id = f"fence-share-{uuid.uuid4().hex}"
+    owner = control.initialize_owner(service_id, owner="high_scale", source_cursor="initial")
+    with control.transaction() as connection:
+        connection.execute(
+            "UPDATE high_scale_ownership SET previous_owner='legacy', rollback_allowed=TRUE WHERE service_id=%s",
+            (service_id,),
+        )
+
+    with pytest.raises(ValueError, match="owner epoch mismatch|stale owner epoch"):
+        with control.transaction() as connection:
+            control._fenced_owner(
+                connection, service_id, expected_owner_epoch=owner.owner_epoch + 1, expected_owner="high_scale"
+            )
+    with pytest.raises(ValueError, match="owner does not match"):
+        with control.transaction() as connection:
+            control._fenced_owner(
+                connection, service_id, expected_owner_epoch=owner.owner_epoch, expected_owner="legacy"
+            )
+
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_reader() -> None:
+        with control.transaction() as connection:
+            control._fenced_owner(
+                connection, service_id, expected_owner_epoch=owner.owner_epoch, expected_owner="high_scale"
+            )
+            held.set()
+            assert release.wait(timeout=5)
+
+    def second_reader() -> int:
+        with control.transaction() as connection:
+            rec = control._fenced_owner(
+                connection, service_id, expected_owner_epoch=owner.owner_epoch, expected_owner="high_scale"
+            )
+            return rec.owner_epoch
+
+    def handover() -> int:
+        return control.rollback(service_id, expected_epoch=owner.owner_epoch).owner_epoch
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        reader1 = pool.submit(hold_reader)
+        try:
+            assert held.wait(timeout=5)
+            reader2 = pool.submit(second_reader)
+            assert reader2.result(timeout=2) == owner.owner_epoch
+
+            rollback_future = pool.submit(handover)
+            time.sleep(0.08)
+            assert not rollback_future.done()
+        finally:
+            release.set()
+        reader1.result(timeout=5)
+        assert rollback_future.result(timeout=5) == owner.owner_epoch + 1
+
+    with pytest.raises(ValueError, match="owner epoch mismatch|stale owner epoch"):
+        with control.transaction() as connection:
+            control._fenced_owner(
+                connection, service_id, expected_owner_epoch=owner.owner_epoch, expected_owner="high_scale"
+            )
+
+
+def test_fenced_owner_sql_lock_modes_match_mutation_scope() -> None:
+    from contextlib import contextmanager
+
+    from backend.high_scale.postgres_control.control_plane import _fetch_required
+
+    with pytest.raises(ValueError, match="both for_update and for_share"):
+        _fetch_required(None, "SELECT 1", (), "k", for_update=True, for_share=True)
+
+    control = PostgresControlPlane()
+    control.create_schema()
+    service_id = f"fence-sql-{uuid.uuid4().hex}"
+    owner = control.initialize_owner(service_id, owner="high_scale", source_cursor="initial")
+    with control.transaction() as connection:
+        connection.execute(
+            "UPDATE high_scale_ownership SET previous_owner='legacy', rollback_allowed=TRUE WHERE service_id=%s",
+            (service_id,),
+        )
+
+    recorded: list[str] = []
+    orig_tx = control.transaction
+
+    class _SpyConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, sql: str, params=None):
+            if "FROM high_scale_ownership" in sql:
+                recorded.append(sql)
+            return self._inner.execute(sql) if params is None else self._inner.execute(sql, params)
+
+    @contextmanager
+    def _spy_tx(*, read_only: bool = False):
+        with orig_tx(read_only=read_only) as conn:
+            yield _SpyConn(conn)
+
+    control.transaction = _spy_tx  # type: ignore[method-assign]
+    try:
+        recorded.clear()
+        control.advance_source_cursor(
+            service_id,
+            "c1",
+            expected_owner="high_scale",
+            expected_owner_epoch=owner.owner_epoch,
+            domain="request",
+        )
+        assert recorded == ["SELECT * FROM high_scale_ownership WHERE service_id=%s FOR SHARE"]
+
+        recorded.clear()
+        control.advance_source_cursor(
+            service_id,
+            "c2",
+            expected_owner="high_scale",
+            expected_owner_epoch=owner.owner_epoch,
+        )
+        assert recorded[0].endswith(" FOR UPDATE")
+
+        recorded.clear()
+        control.rollback(service_id, expected_epoch=owner.owner_epoch)
+        assert recorded[0].endswith(" FOR UPDATE")
+    finally:
+        control.transaction = orig_tx  # type: ignore[method-assign]
+
+
+def test_frontier_trigger_allows_concurrent_future_writes_and_serializes_late_invalidation() -> None:
+    control = PostgresControlPlane()
+    control.create_schema()
+    service_id = f"frontier-shared-{uuid.uuid4().hex}"
+    owner = control.initialize_owner(service_id, owner="high_scale", source_cursor="initial")
+    cutoff = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=2)
+    assert control.advance_settled_watermark(
+        service_id,
+        "request",
+        settled_through=cutoff,
+        source_cursor="terminal:first",
+        expected_owner="high_scale",
+        expected_owner_epoch=owner.owner_epoch,
+    ) == (cutoff, 1)
+
+    future_ts = (datetime.now(UTC) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S")
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_future_insert() -> None:
+        with control.transaction() as connection:
+            connection.execute(
+                "INSERT INTO high_scale_source_objects "
+                "(object_id, service_id, domain, object_key, checksum, size_bytes, status) "
+                "VALUES (%s, %s, 'request', %s, 'c', 1, 'discovered')",
+                (f"{service_id}-f1", service_id, f"raw/request/{future_ts}/f1.log"),
+            )
+            held.set()
+            assert release.wait(timeout=5)
+
+    def second_future_insert() -> None:
+        with control.transaction() as connection:
+            connection.execute(
+                "INSERT INTO high_scale_source_objects "
+                "(object_id, service_id, domain, object_key, checksum, size_bytes, status) "
+                "VALUES (%s, %s, 'request', %s, 'c', 1, 'discovered')",
+                (f"{service_id}-f2", service_id, f"raw/request/{future_ts}/f2.log"),
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(hold_future_insert)
+        try:
+            assert held.wait(timeout=5)
+            second = pool.submit(second_future_insert)
+            second.result(timeout=2)
+        finally:
+            release.set()
+        first.result(timeout=5)
+
+    assert control.settled_watermark(service_id, "request") == (cutoff, 1)
+
+    barrier = threading.Barrier(2)
+
+    def late_insert(idx: int) -> None:
+        barrier.wait()
+        with control.transaction() as connection:
+            connection.execute(
+                "INSERT INTO high_scale_source_objects "
+                "(object_id, service_id, domain, object_key, checksum, size_bytes, status) "
+                "VALUES (%s, %s, 'request', %s, 'c', 1, 'discovered')",
+                (f"{service_id}-late-{idx}", service_id, f"raw/request/{cutoff:%Y-%m-%dT%H:%M:%S}/late-{idx}.log"),
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(late_insert, (1, 2)))
+
+    assert control.settled_watermark(service_id, "request") is None
+    with control.transaction(read_only=True) as connection:
+        row = connection.execute(
+            "SELECT generation, valid FROM high_scale_settled_watermarks WHERE service_id=%s AND domain='request'",
+            (service_id,),
+        ).fetchone()
+    assert row is not None and (int(row[0]), bool(row[1])) == (3, False)
