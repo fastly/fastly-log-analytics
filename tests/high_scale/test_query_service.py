@@ -56,7 +56,7 @@ from backend.high_scale.network import (
 )
 from backend.high_scale.origin import ORIGIN_SEMANTIC_VERSION
 from backend.high_scale.origin import aggregates as origin_aggregates
-from backend.high_scale.performance import WATERFALL_SEMANTIC_VERSION
+from backend.high_scale.performance import WATERFALL_SEMANTIC_VERSION, WATERFALL_UNWEIGHTED_SEMANTIC_VERSION
 from backend.high_scale.query_service import (
     SCATTER_SAMPLE_SIZE,
     build_origin_projection_rows,
@@ -1555,7 +1555,11 @@ def test_waterfall_projection_distinguishes_zero_from_missing_origin_timing() ->
 
     assert zero["origin_wait_sum_ms"] == 0
     assert zero["origin_download_sum_ms"] == 60
-    assert (zero["first_byte_count"], zero["last_byte_count"], zero["semantic_version"]) == (1, 1, 4)
+    assert (zero["first_byte_count"], zero["last_byte_count"], zero["semantic_version"]) == (
+        1,
+        1,
+        WATERFALL_UNWEIGHTED_SEMANTIC_VERSION,
+    )
     assert (missing["first_byte_count"], missing["last_byte_count"]) == (0, 0)
     hit = build_performance_projection_rows(
         (_perf_event(elapsed=100_000, ttfb=0.075, cache="HIT", ottfb=None, ottlb=None),)
@@ -1682,67 +1686,73 @@ def test_waterfall_projection_counts_known_rows_by_cache_state_origin() -> None:
 def _waterfall_chdb_client(tmp_path, *, legacy_row: bool):
     chdb = pytest.importorskip("chdb.session")
     db = chdb.Session(str(tmp_path))
-    bid = "00000000-0000-0000-0000-0000000000aa"
-    db.query(
-        "CREATE TABLE high_scale_batch_publications (service_id String, domain String, generation String, "
-        "batch_id UUID, publication_state String, manifest_version UInt64) "
-        "ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
-    )
-    for domain in ("request", "performance_summary"):
-        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc', '{domain}', '1', '{bid}', 'visible', 1)")
-    db.query(
-        "CREATE TABLE request_facts (service_id String, event_timestamp DateTime64(3, 'UTC'), event_id String, "
-        "publication_state String, batch_id UUID, line_ordinal UInt64, country String, client_ip String, url String, "
-        "custom_fields Map(String, String)) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp, event_id)"
-    )
-    facts = [
-        *_WATERFALL_EVENTS,
-        _perf_event(event_id="w6", cache="MISS", elapsed=9_000_000, ttfb=5.0, ottfb=1, ottlb=2),
-    ]
-    for i, event in enumerate(facts):
-        fields = {k: str(event[k]) for k in ("cache", "elapsed", "ttfb", "ottfb", "ottlb") if event[k] is not None}
-        cf = ", ".join(f"'{k}', '{v}'" for k, v in fields.items())
-        country = "CA" if event["event_id"] == "w6" else "US"
-        ts = "2026-09-16 14:01:01" if event["event_id"] == "w6" else "2026-09-16 14:00:01"
+    try:
+        bid = "00000000-0000-0000-0000-0000000000aa"
         db.query(
-            f"INSERT INTO request_facts VALUES ('svc', '{ts}', '{event['event_id']}', 'visible', "
-            f"'{bid}', {i}, '{country}', '198.51.100.1', '/a', map({cf}))"
+            "CREATE TABLE high_scale_batch_publications (service_id String, domain String, generation String, "
+            "batch_id UUID, publication_state String, manifest_version UInt64) "
+            "ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
         )
-    db.query(
-        "CREATE TABLE performance_minute_summary (service_id String, bucket_start DateTime('UTC'), "
-        "component_count UInt64, w_component_count Float64 DEFAULT 0, "
-        "edge_processing_sum_ms Float64, w_edge_processing_sum_ms Float64 DEFAULT 0, "
-        "origin_wait_sum_ms Float64, w_origin_wait_sum_ms Float64 DEFAULT 0, "
-        "origin_download_sum_ms Float64, w_origin_download_sum_ms Float64 DEFAULT 0, "
-        "client_download_sum_ms Float64, w_client_download_sum_ms Float64 DEFAULT 0, "
-        "batch_id UUID, publication_state String, "
-        "first_byte_count UInt64 DEFAULT 0, w_first_byte_count Float64 DEFAULT 0, "
-        "last_byte_count UInt64 DEFAULT 0, w_last_byte_count Float64 DEFAULT 0, "
-        "semantic_version UInt8 DEFAULT 1"
-        ") ENGINE = MergeTree() ORDER BY (service_id, bucket_start)"
-    )
-    (summary,) = build_performance_projection_rows(_WATERFALL_EVENTS).summary_rows
-    db.query(
-        "INSERT INTO performance_minute_summary (service_id, bucket_start, component_count, w_component_count, "
-        "edge_processing_sum_ms, w_edge_processing_sum_ms, origin_wait_sum_ms, w_origin_wait_sum_ms, "
-        "origin_download_sum_ms, w_origin_download_sum_ms, client_download_sum_ms, w_client_download_sum_ms, "
-        "batch_id, publication_state, first_byte_count, w_first_byte_count, last_byte_count, w_last_byte_count, "
-        "semantic_version) VALUES ('svc', '2026-09-16 14:00:00', "
-        f"{summary['component_count']}, {summary['w_component_count']}, "
-        f"{summary['edge_processing_sum_ms']}, {summary['w_edge_processing_sum_ms']}, "
-        f"{summary['origin_wait_sum_ms']}, {summary['w_origin_wait_sum_ms']}, "
-        f"{summary['origin_download_sum_ms']}, {summary['w_origin_download_sum_ms']}, "
-        f"{summary['client_download_sum_ms']}, {summary['w_client_download_sum_ms']}, "
-        f"'{bid}', 'visible', {summary['first_byte_count']}, {summary['w_first_byte_count']}, "
-        f"{summary['last_byte_count']}, {summary['w_last_byte_count']}, {summary['semantic_version']})"
-    )
-    if legacy_row:
+        for domain in ("request", "performance_summary"):
+            db.query(
+                f"INSERT INTO high_scale_batch_publications VALUES ('svc', '{domain}', '1', '{bid}', 'visible', 1)"
+            )
         db.query(
-            "INSERT INTO performance_minute_summary (service_id, bucket_start, component_count, "
-            "edge_processing_sum_ms, origin_wait_sum_ms, origin_download_sum_ms, client_download_sum_ms, "
-            "batch_id, publication_state, first_byte_count, last_byte_count, semantic_version) VALUES "
-            f"('svc', '2026-09-16 14:01:00', 4, 999.0, 0.0, 0.0, 999.0, '{bid}', 'visible', 4, 4, 2)"
+            "CREATE TABLE request_facts (service_id String, event_timestamp DateTime64(3, 'UTC'), event_id String, "
+            "publication_state String, batch_id UUID, line_ordinal UInt64, country String, client_ip String, url String, "
+            "custom_fields Map(String, String)) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp, event_id)"
         )
+        facts = [
+            *_WATERFALL_EVENTS,
+            _perf_event(event_id="w6", cache="MISS", elapsed=9_000_000, ttfb=5.0, ottfb=1, ottlb=2),
+        ]
+        for i, event in enumerate(facts):
+            fields = {k: str(event[k]) for k in ("cache", "elapsed", "ttfb", "ottfb", "ottlb") if event[k] is not None}
+            cf = ", ".join(f"'{k}', '{v}'" for k, v in fields.items())
+            country = "CA" if event["event_id"] == "w6" else "US"
+            ts = "2026-09-16 14:01:01" if event["event_id"] == "w6" else "2026-09-16 14:00:01"
+            db.query(
+                f"INSERT INTO request_facts VALUES ('svc', '{ts}', '{event['event_id']}', 'visible', "
+                f"'{bid}', {i}, '{country}', '198.51.100.1', '/a', map({cf}))"
+            )
+        db.query(
+            "CREATE TABLE performance_minute_summary (service_id String, bucket_start DateTime('UTC'), "
+            "component_count UInt64, w_component_count Float64 DEFAULT 0, "
+            "edge_processing_sum_ms Float64, w_edge_processing_sum_ms Float64 DEFAULT 0, "
+            "origin_wait_sum_ms Float64, w_origin_wait_sum_ms Float64 DEFAULT 0, "
+            "origin_download_sum_ms Float64, w_origin_download_sum_ms Float64 DEFAULT 0, "
+            "client_download_sum_ms Float64, w_client_download_sum_ms Float64 DEFAULT 0, "
+            "batch_id UUID, publication_state String, "
+            "first_byte_count UInt64 DEFAULT 0, w_first_byte_count Float64 DEFAULT 0, "
+            "last_byte_count UInt64 DEFAULT 0, w_last_byte_count Float64 DEFAULT 0, "
+            "semantic_version UInt8 DEFAULT 1"
+            ") ENGINE = MergeTree() ORDER BY (service_id, bucket_start)"
+        )
+        (summary,) = build_performance_projection_rows(_WATERFALL_EVENTS, emit_weighted=True).summary_rows
+        db.query(
+            "INSERT INTO performance_minute_summary (service_id, bucket_start, component_count, w_component_count, "
+            "edge_processing_sum_ms, w_edge_processing_sum_ms, origin_wait_sum_ms, w_origin_wait_sum_ms, "
+            "origin_download_sum_ms, w_origin_download_sum_ms, client_download_sum_ms, w_client_download_sum_ms, "
+            "batch_id, publication_state, first_byte_count, w_first_byte_count, last_byte_count, w_last_byte_count, "
+            "semantic_version) VALUES ('svc', '2026-09-16 14:00:00', "
+            f"{summary['component_count']}, {summary['w_component_count']}, "
+            f"{summary['edge_processing_sum_ms']}, {summary['w_edge_processing_sum_ms']}, "
+            f"{summary['origin_wait_sum_ms']}, {summary['w_origin_wait_sum_ms']}, "
+            f"{summary['origin_download_sum_ms']}, {summary['w_origin_download_sum_ms']}, "
+            f"{summary['client_download_sum_ms']}, {summary['w_client_download_sum_ms']}, "
+            f"'{bid}', 'visible', {summary['first_byte_count']}, {summary['w_first_byte_count']}, "
+            f"{summary['last_byte_count']}, {summary['w_last_byte_count']}, {summary['semantic_version']})"
+        )
+        if legacy_row:
+            db.query(
+                "INSERT INTO performance_minute_summary (service_id, bucket_start, component_count, "
+                "edge_processing_sum_ms, origin_wait_sum_ms, origin_download_sum_ms, client_download_sum_ms, "
+                "batch_id, publication_state, first_byte_count, last_byte_count, semantic_version) VALUES "
+                f"('svc', '2026-09-16 14:01:00', 4, 999.0, 0.0, 0.0, 999.0, '{bid}', 'visible', 4, 4, 2)"
+            )
+    except Exception:
+        db.close()
+        raise
 
     def _param(value: Any) -> str:
         if isinstance(value, datetime):
@@ -1813,7 +1823,7 @@ def test_ttl_projection_counts_outside_waterfall_and_respects_boundaries() -> No
         _perf_event(event_id="t-bool", ttfb=None, elapsed=None, ttl=True),
         _perf_event(event_id="t-bad-only", timestamp="2026-09-16T14:05:01Z", ttfb=None, elapsed=None, ttl="NaN"),
     )
-    proj = build_performance_projection_rows(events)
+    proj = build_performance_projection_rows(events, emit_weighted=True)
     assert len(proj.summary_rows) == 1
     row = proj.summary_rows[0]
     assert row["bucket_start"] == "2026-09-16T14:00:00+00:00"
@@ -1890,7 +1900,7 @@ def test_ttl_dist_rollup_chdb_parity_edges_and_mixed_legacy_fallback(tmp_path) -
                 f"INSERT INTO request_facts VALUES ('svc', '{ts}', '{ev['event_id']}', 'visible', "
                 f"'{bid}', {i}, 'US', '198.51.100.1', '/a', map({cf}))"
             )
-        for s in build_performance_projection_rows((*min0, *min1)).summary_rows:
+        for s in build_performance_projection_rows((*min0, *min1), emit_weighted=True).summary_rows:
             ts = s["bucket_start"].replace("T", " ").replace("+00:00", "")
             db.query(
                 "INSERT INTO performance_minute_summary (service_id, bucket_start, component_count, w_component_count, "
@@ -2059,7 +2069,7 @@ def test_build_performance_projection_rows() -> None:
         _perf_event(event_id="evt-3", timestamp="2026-09-16T14:01:00Z"),
     )  # fmt: skip
     original = deepcopy(events)
-    projection = build_performance_projection_rows(events)
+    projection = build_performance_projection_rows(events, emit_weighted=True)
     assert events == original
     assert projection.summary_rows == (
         {"bucket_start": "2026-09-16T14:00:00+00:00", "component_count": 2, "w_component_count": 2.0, "first_byte_count": 1, "w_first_byte_count": 1.0, "last_byte_count": 1, "w_last_byte_count": 1.0, "semantic_version": 4, "edge_processing_sum_ms": 60.0, "w_edge_processing_sum_ms": 60.0, "origin_wait_sum_ms": 40.0, "w_origin_wait_sum_ms": 40.0, "origin_download_sum_ms": 50.0, "w_origin_download_sum_ms": 50.0, "client_download_sum_ms": 150.0, "w_client_download_sum_ms": 150.0, "ttl_lt_60s": 0, "w_ttl_lt_60s": 0.0, "ttl_1m_1h": 0, "w_ttl_1m_1h": 0.0, "ttl_1h_1d": 0, "w_ttl_1h_1d": 0.0, "ttl_gt_1d": 0, "w_ttl_gt_1d": 0.0, "ttl_semantic_version": 2},
@@ -2188,11 +2198,11 @@ def test_performance_dimension_sketches_merge_across_minutes_and_preserve_legacy
     assert len(executed_sql) == 1
     sql = executed_sql[0]
     assert "arrayCumSum(" in sql and "arrayFirst(" in sql
-    assert "ceil(0.5 * toFloat64(total_w))" in sql
-    assert "ceil(0.95 * toFloat64(total_w))" in sql
-    assert "ceil(0.99 * toFloat64(total_w))" in sql
-    assert "if(total_w > 0 AND total_w >= req_count," in sql
-    assert "sum(latency_p99_ms * latency_count)" in sql
+    assert "greatest(toFloat64(0.0), least(toFloat64(total_w), toFloat64(0.5) * toFloat64(total_w)))" in sql
+    assert "greatest(toFloat64(0.0), least(toFloat64(total_w), toFloat64(0.95) * toFloat64(total_w)))" in sql
+    assert "greatest(toFloat64(0.0), least(toFloat64(total_w), toFloat64(0.99) * toFloat64(total_w)))" in sql
+    assert "if(raw_total_w > 0 AND raw_total_w >= raw_req_count," in sql
+    assert "sum(latency_p99_ms * g_lat_cnt)" in sql
     assert "/ 1000.0" in sql and "AS p99_ms" in sql
     assert "ORDER BY p99_ms DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, value ASC" in sql
     assert out.top_urls[0].p99 == pytest.approx(merged_p99, abs=0.1)
@@ -3751,7 +3761,7 @@ def test_builds_minute_summary_dimension_rows_and_mergeable_sketches():
         },
     )
     original = deepcopy(events)
-    projection = build_origin_projection_rows(events)
+    projection = build_origin_projection_rows(events, emit_weighted=True)
     assert events == original
     summary_row, sparse_row = projection.summary_rows
     assert sparse_row["requests"] == 0
