@@ -30,4 +30,5 @@ TTL toDateTime(event_timestamp) + INTERVAL 30 DAY
 SETTINGS index_granularity = 8192,
          map_serialization_version = 'basic',
          map_serialization_version_for_zero_level_parts = 'basic',
-         ttl_only_drop_parts = 1;
+         ttl_only_drop_parts = 1,
+         merge_selector_base = 8;

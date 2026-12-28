@@ -380,6 +380,12 @@ class _ChdbClient:
         return json.loads(raw)["data"] if raw else []
 
 
+def _with_only_its_storage_format_settings(stmt: str) -> str:
+    head, _, clause = stmt.partition("\nSETTINGS ")
+    kept = [s.strip() for s in clause.split(",") if s.strip().startswith(("index_granularity", "map_"))]
+    return f"{head}\nSETTINGS {', '.join(kept)}" if kept else head
+
+
 def test_daily_partitions_expire_whole_and_older_tables_catch_up_without_a_rewrite(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -388,7 +394,7 @@ def test_daily_partitions_expire_whole_and_older_tables_catch_up_without_a_rewri
         for path in sorted(SQL_ROOT.glob("*.sql")):
             for stmt in _statements(path.name):
                 if stmt.startswith("CREATE TABLE"):
-                    db.query(re.sub(r"(?:,\s*|\bSETTINGS\s+)ttl_only_drop_parts\s*=\s*1", "", stmt))
+                    db.query(_with_only_its_storage_format_settings(stmt))
         assert not [t for t, ddl in _create_queries(db, db_name).items() if "ttl_only_drop_parts" in ddl]
         db.query(
             "INSERT INTO origin_minute_dimensions (service_id, bucket_start, dimension, value) "
@@ -409,6 +415,29 @@ def test_daily_partitions_expire_whole_and_older_tables_catch_up_without_a_rewri
         client.statements.clear()
         install_clickhouse_schema(client)  # type: ignore[arg-type]
         assert not [s for s in client.statements if "ttl_only_drop_parts" in s and s.startswith("ALTER")]
+
+
+def _table_settings(db: Any, db_name: str) -> dict[str, dict[str, str]]:
+    return {
+        table: dict(re.findall(r"(\w+) = ('[^']*'|[\w.]+)", ddl.rpartition(" SETTINGS ")[2]))
+        for table, ddl in _create_queries(db, db_name).items()
+        if " SETTINGS " in ddl
+    }
+
+
+def test_an_older_install_ends_up_with_the_table_settings_of_a_new_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HIGH_SCALE_PROFILE", "local")
+    with _isolated_chdb() as (db, db_name):
+        install_clickhouse_schema(_ChdbClient(db))  # type: ignore[arg-type]
+        fresh = _table_settings(db, db_name)
+    with _isolated_chdb() as (db, db_name):
+        for path in sorted(SQL_ROOT.glob("*.sql")):
+            for stmt in _statements(path.name):
+                if stmt.startswith("CREATE TABLE"):
+                    db.query(_with_only_its_storage_format_settings(stmt))
+        assert _table_settings(db, db_name) != fresh
+        install_clickhouse_schema(_ChdbClient(db))  # type: ignore[arg-type]
+        assert _table_settings(db, db_name) == fresh
 
 
 def test_a_whole_batch_of_facts_lands_as_one_compact_part_once_the_table_allows_it(

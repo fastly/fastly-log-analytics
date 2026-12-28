@@ -300,7 +300,7 @@ def _ensure_network_projection(client: HttpClickHouseClient, log: logging.Logger
 
 
 # CREATE TABLE IF NOT EXISTS never reaches an installed table, so these are added to it when it has no value of its own.
-_UPGRADED_TABLE_SETTINGS = ("ttl_only_drop_parts", "min_bytes_for_wide_part")
+_UPGRADED_TABLE_SETTINGS = ("ttl_only_drop_parts", "min_bytes_for_wide_part", "merge_selector_base")
 
 
 def _declared_table_settings() -> dict[str, dict[str, str]]:

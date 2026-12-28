@@ -84,4 +84,5 @@ ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{shard}/cmcd_session
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, sid_h, cid, country, asn, sf, st, semantic_version, batch_id, publication_state)
 TTL bucket_start + INTERVAL 30 DAY
-SETTINGS ttl_only_drop_parts = 1;
+SETTINGS ttl_only_drop_parts = 1,
+         merge_selector_base = 8;

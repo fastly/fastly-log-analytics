@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Storage byte formatting matches billing** — Storage Impact rows on `/usage` and monthly volume estimates in both Cost Calculators now format bytes in decimal (base-1000) GB via `formatDecimalBytes` so displayed sizes match Fastly Object Storage and CDN egress billing (`1e9` bytes/GB) instead of binary GiB.
 - **High-Scale ClickHouse retention drops whole days** — daily-partitioned tables now set `ttl_only_drop_parts`, so expired data is dropped with its partition instead of being rewritten a few rows at a time. Workers add the setting to existing tables at startup. Rows can stay up to about a day past their TTL.
 - **High-Scale ingest writes each request batch as one ClickHouse part** — a batch's `request_facts` rows now go in with one insert instead of several, which leaves ClickHouse fewer parts to merge. To keep insert memory low, `request_facts` parts stay in ClickHouse's compact format up to 64 MiB. Workers add the setting to existing tables at startup, and `HIGH_SCALE_INSERT_MAX_CHUNK_BYTES` still overrides the insert size.
+- **High-Scale ClickHouse merges rewrite each row fewer times** — `request_facts` and the larger derived tables now set `merge_selector_base = 8`, so background merges wait for more parts of similar size before combining them. That cuts merge CPU in exchange for a few more parts per day partition. Workers add the setting to existing tables at startup and keep a value you've already set.
 
 ### Removed
 
