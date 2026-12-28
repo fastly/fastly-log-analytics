@@ -140,7 +140,8 @@ export function AssetsReportContent({
   const isLoading = summaryQuery.isLoading
   // The URL tables show their own loading block, so only a refetch over shown rows dims the page.
   const isFetching = summaryQuery.isFetching || (bundle.isFetching && bundle.data !== undefined)
-  const error = summaryQuery.error ?? bundle.error
+  const summaryError = summaryQuery.error
+  const hotspotsError = rollupFirst ? bundle.error : null
   const data = rollupFirst ? { ...bundle.data, ...rollupQuery.data } as AssetsAggregates : bundle.data
   const rollup = rollupFirst ? readRollupMeta(rollupQuery.data) : undefined
 
@@ -167,12 +168,21 @@ export function AssetsReportContent({
 
   const [activeHelp, setActiveHelp] = React.useState<AssetHelpContent | null>(null)
 
-  if (error) {
+  if (summaryError) {
     return (
-      <div className="flex flex-col items-center justify-center py-24 text-center">
-        <AlertTriangle className="h-12 w-12 text-destructive mb-4" />
-        <h3 className="text-lg font-bold">Error Loading Assets Data</h3>
-        <p className="text-muted-foreground mt-2">There was a problem querying the database.</p>
+      <div
+        data-testid="assets-error-shell"
+        className={cn('space-y-8 min-h-[1260px]', !embedded && 'py-6')}
+      >
+        <RollupDataThroughSlot
+          reserve={embedded ? Boolean(rollup) : rollupFirst}
+          meta={rollup}
+        />
+        <div className="flex flex-col items-center justify-center min-h-[960px] py-24 text-center">
+          <AlertTriangle className="h-12 w-12 text-destructive mb-4" />
+          <h3 className="text-lg font-bold">Error Loading Assets Data</h3>
+          <p className="text-muted-foreground mt-2">There was a problem querying the database.</p>
+        </div>
       </div>
     )
   }
@@ -224,7 +234,8 @@ export function AssetsReportContent({
           lowTtl={lowTtl}
           encodingUnavailable={encodingUnavailable}
           ttlUnavailable={missingFields.includes('ttl')}
-          isLoading={hotspotsEnabled ? !bundle.data : false}
+          error={hotspotsError ? 'There was a problem querying the database.' : null}
+          isLoading={hotspotsEnabled ? !bundle.data && !hotspotsError : false}
           isDeferred={!hotspotsEnabled && !bundle.data}
           urlFilterHrefPrefix={urlFilterHrefPrefix}
           filters={drillFilters}
@@ -232,7 +243,9 @@ export function AssetsReportContent({
         />
       </div>
 
-      <MissingAssetFieldsBanner missingFields={missingFields} activeServiceId={activeServiceId} />
+      <div data-testid="missing-asset-fields-slot" className="min-h-[92px]">
+        <MissingAssetFieldsBanner missingFields={missingFields} activeServiceId={activeServiceId} />
+      </div>
 
       <AssetsHelpModal activeHelp={activeHelp} onClose={() => setActiveHelp(null)} />
     </div>

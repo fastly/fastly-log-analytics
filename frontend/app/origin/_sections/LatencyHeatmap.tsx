@@ -174,6 +174,7 @@ export function LatencyHeatmap({
         initialSorting={cfg.initialSorting}
         columnVisibility={cfg.visibility}
         onColumnVisibilityChange={cfg.setVisibility}
+        tableContainerClassName="max-h-[340px]"
       />
     </AnalyticsCard>
   )

@@ -112,7 +112,7 @@ export function Aggregates({ summary }: { summary: SectionQuery<OriginSummary> }
   ]
 
   return (
-    <div className="mb-6">
+    <div>
       <div className="flex justify-end items-center min-h-[24px] mb-2">
         {d?._approx === true && (
           <ApproxBadge

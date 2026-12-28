@@ -5,16 +5,16 @@ import dynamic from 'next/dynamic'
 import Link from 'next/link'
 import { AlertTriangle, HelpCircle, Loader2 } from 'lucide-react'
 import type { ColumnDef } from '@/lib/table'
-import type { DataTableReadonly as DataTableReadonlyType } from '@/components/DataTable'
+import type { DataTable as DataTableType } from '@/components/DataTable'
 import { formatBytes, formatCount } from '@/lib/utils'
 import type { components } from '@/types/api.generated'
 import { asFilterSpecs, type FiltersPayload } from '@/types/api'
 import type { AssetHelpContent } from './AssetsSummaryAndHelp'
 
-const DataTableReadonly = dynamic(
-  () => import('@/components/DataTable').then((m) => m.DataTableReadonly),
+const DataTable = dynamic(
+  () => import('@/components/DataTable').then((m) => m.DataTable),
   { ssr: false, loading: () => <LoadingBlock message="Loading table..." /> },
-) as typeof DataTableReadonlyType
+) as typeof DataTableType
 
 export type AssetsAggregates = components['schemas']['AssetsAggregatesResponse']
 export type LargeUncompressedRow = components['schemas']['LargeUncompressedAssetRow']
@@ -58,7 +58,7 @@ export function UrlCell({ url, href }: { url: string; href: string }) {
 
 export function LoadingBlock({ message }: { message: string }) {
   return (
-    <div className="py-8 text-center text-muted-foreground text-xs">
+    <div className="flex flex-1 items-center justify-center py-8 text-center text-muted-foreground text-xs">
       <div className="flex items-center justify-center gap-2">
         <Loader2 className="h-4 w-4 animate-spin text-primary" />
         <span>{message}</span>
@@ -69,7 +69,7 @@ export function LoadingBlock({ message }: { message: string }) {
 
 function DeferredBlock({ message }: { message: string }) {
   return (
-    <div className="py-8 text-center text-muted-foreground text-xs">
+    <div className="flex flex-1 items-center justify-center py-8 text-center text-muted-foreground text-xs">
       <span>{message}</span>
     </div>
   )
@@ -123,9 +123,11 @@ export function LargeUncompressedTable({ rows, isLoading, isDeferred = false, ur
   if (isLoading) return <LoadingBlock message="Scanning uncompressed static assets..." />
   if (isDeferred && rows.length === 0) return <DeferredBlock message="Scroll to scan uncompressed static assets." />
   return (
-    <DataTableReadonly
+    <DataTable
       columns={columns}
       data={rows}
+      enableColumnReorder={false}
+      tableContainerClassName="max-h-[260px]"
       hideToolbar
       showPagination={false}
       tableCaption="Large uncompressed static assets"
@@ -182,9 +184,11 @@ export function LowTtlTable({ rows, isLoading, isDeferred = false, urlHrefPrefix
   if (isLoading) return <LoadingBlock message="Detecting low cache-TTL hotspots..." />
   if (isDeferred && rows.length === 0) return <DeferredBlock message="Scroll to detect low cache-TTL hotspots." />
   return (
-    <DataTableReadonly
+    <DataTable
       columns={columns}
       data={rows}
+      enableColumnReorder={false}
+      tableContainerClassName="max-h-[260px]"
       hideToolbar
       showPagination={false}
       tableCaption="Low cache-TTL static assets"
@@ -198,6 +202,7 @@ export function AssetsHotspotsSection({
   lowTtl,
   encodingUnavailable = false,
   ttlUnavailable = false,
+  error = null,
   isLoading,
   isDeferred = false,
   urlFilterHrefPrefix,
@@ -208,6 +213,7 @@ export function AssetsHotspotsSection({
   lowTtl: LowTtlRow[]
   encodingUnavailable?: boolean
   ttlUnavailable?: boolean
+  error?: string | null
   isLoading: boolean
   isDeferred?: boolean
   urlFilterHrefPrefix: string
@@ -218,7 +224,7 @@ export function AssetsHotspotsSection({
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <div
         data-testid="assets-uncompressed-card"
-        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm overflow-hidden flex flex-col min-h-[320px] [contain-intrinsic-size:360px] [content-visibility:auto]"
+        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm overflow-hidden flex flex-col min-h-[420px]"
       >
         <h3 className="font-bold text-lg mb-2 flex items-center gap-2 text-rose-500">
           <AlertTriangle className="h-5 w-5" />
@@ -241,12 +247,14 @@ export function AssetsHotspotsSection({
         </p>
         {encodingUnavailable
           ? <DeferredBlock message="Scan unavailable. The selected range is missing resp_header_content_encoding." />
-          : <LargeUncompressedTable rows={largeUncompressed} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} filters={filters} />}
+          : error
+            ? <div role="alert" className="flex flex-1 items-center justify-center py-8 text-center text-muted-foreground text-xs">{error}</div>
+            : <LargeUncompressedTable rows={largeUncompressed} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} filters={filters} />}
       </div>
 
       <div
         data-testid="assets-low-ttl-card"
-        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm overflow-hidden flex flex-col min-h-[320px] [contain-intrinsic-size:360px] [content-visibility:auto]"
+        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm overflow-hidden flex flex-col min-h-[420px]"
       >
         <h3 className="font-bold text-lg mb-2 flex items-center gap-2 text-amber-500">
           <AlertTriangle className="h-5 w-5" />
@@ -269,7 +277,9 @@ export function AssetsHotspotsSection({
         </p>
         {ttlUnavailable
           ? <DeferredBlock message="Scan unavailable. The selected range is missing ttl." />
-          : <LowTtlTable rows={lowTtl} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} filters={filters} />}
+          : error
+            ? <div role="alert" className="flex flex-1 items-center justify-center py-8 text-center text-muted-foreground text-xs">{error}</div>
+            : <LowTtlTable rows={lowTtl} isLoading={isLoading} isDeferred={isDeferred} urlHrefPrefix={urlFilterHrefPrefix} filters={filters} />}
       </div>
     </div>
   )
