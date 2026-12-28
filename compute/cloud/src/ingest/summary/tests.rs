@@ -17,6 +17,20 @@ use arrow_array::{
 };
 use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
+fn exact_i64_col(batch: &RecordBatch, name: &str) -> Option<Int64Array> {
+    let arr = col::<Float64Array>(batch, name)?;
+    Some(Int64Array::from_iter((0..arr.len()).map(|i| {
+        arr.is_valid(i).then(|| {
+            let v = arr.value(i);
+            assert!(
+                v.is_finite() && v.fract() == 0.0,
+                "{name}[{i}]={v} not exact int"
+            );
+            v as i64
+        })
+    })))
+}
+
 #[test]
 fn default_summary_field_lists_match_catalog() {
     let cat = crate::catalog::data();
@@ -461,20 +475,20 @@ mod map_metro_tests {
         let mut map: FastMap<Cow<'static, str>, UrlAgg> = FastMap::default();
         for i in 0..(URL_K + 500) {
             let mut u = UrlAgg::default();
-            u.add(None, Some(hist_val(1_000)));
+            u.add(None, Some(hist_val(1_000)), 1.0);
             map.insert(Cow::Owned(format!("/a_fast_{i:05}")), u);
         }
         let mut slow_elapsed = UrlAgg::default();
-        slow_elapsed.add(None, Some(hist_val(10_111_570)));
+        slow_elapsed.add(None, Some(hist_val(10_111_570)), 1.0);
         map.insert(Cow::Borrowed("/z_slow_elapsed"), slow_elapsed);
 
         let mut slow_ttfb = UrlAgg::default();
-        slow_ttfb.add(Some(hist_val(8_200_000)), Some(hist_val(2_000)));
+        slow_ttfb.add(Some(hist_val(8_200_000)), Some(hist_val(2_000)), 1.0);
         map.insert(Cow::Borrowed("/z_slow_ttfb"), slow_ttfb);
 
-        let (kept, total, truncated) = top_urls(map, URL_K, 5);
+        let (kept, total, truncated) = top_urls(map, URL_K, 5.0);
         assert!(truncated);
-        assert_eq!(total, (URL_K + 502) as i64);
+        assert_eq!(total, (URL_K + 502) as f64);
         assert_eq!(kept.len(), URL_K);
         let urls: std::collections::HashSet<&str> = kept.iter().map(|(u, _)| u.as_ref()).collect();
         assert!(urls.contains("/z_slow_elapsed"), "slow elapsed URL evicted");
@@ -560,8 +574,8 @@ mod map_metro_tests {
             let b = col::<StringArray>(&rb, "bundle").unwrap();
             let f = col::<StringArray>(&rb, "field").unwrap();
             let v = col::<StringArray>(&rb, "value").unwrap();
-            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
-            let bytes = col::<Int64Array>(&rb, "resp_bytes_sum").unwrap();
+            let reqs = exact_i64_col(&rb, "requests").unwrap();
+            let bytes = exact_i64_col(&rb, "resp_bytes_sum").unwrap();
             for i in 0..rb.num_rows() {
                 if b.value(i) == "crawler_ua" && f.value(i) == "ua" {
                     crawler_rows.insert(v.value(i).to_owned(), (reqs.value(i), bytes.value(i)));
@@ -573,7 +587,7 @@ mod map_metro_tests {
                 }
             }
         }
-        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(SUMMARY_VERSION, "4");
         assert_eq!(dim_total, Some(3));
         assert_eq!(crawler_rows.get("GPTBot/1.0"), Some(&(2, 2000)));
         assert_eq!(crawler_rows.get("python-requests/2.31"), Some(&(1, 500)));
@@ -600,7 +614,7 @@ mod map_metro_tests {
             let b = col::<StringArray>(&rb, "bundle").unwrap();
             let f = col::<StringArray>(&rb, "field").unwrap();
             let v = col::<StringArray>(&rb, "value").unwrap();
-            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            let reqs = exact_i64_col(&rb, "requests").unwrap();
             for i in 0..rb.num_rows() {
                 if b.value(i) == "dim_totals" && f.value(i) == "ua" && v.value(i) == "crawler_ua" {
                     saw_presence = Some(reqs.value(i));
@@ -656,8 +670,8 @@ mod map_metro_tests {
             let b = col::<StringArray>(&rb, "bundle").unwrap();
             let f = col::<StringArray>(&rb, "field").unwrap();
             let v = col::<StringArray>(&rb, "value").unwrap();
-            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
-            let ec = col::<Int64Array>(&rb, "elapsed_count").unwrap();
+            let reqs = exact_i64_col(&rb, "requests").unwrap();
+            let ec = exact_i64_col(&rb, "elapsed_count").unwrap();
             let eh = rb
                 .column_by_name("elapsed_hist")
                 .unwrap()
@@ -682,7 +696,7 @@ mod map_metro_tests {
                 }
             }
         }
-        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(SUMMARY_VERSION, "4");
         assert_eq!(dim_total, Some(3));
         assert_eq!(region_rows.get("US-East"), Some(&(2, 1, true)));
         assert_eq!(region_rows.get("EU-West"), Some(&(1, 1, true)));
@@ -710,7 +724,7 @@ mod map_metro_tests {
             let b = col::<StringArray>(&rb, "bundle").unwrap();
             let f = col::<StringArray>(&rb, "field").unwrap();
             let v = col::<StringArray>(&rb, "value").unwrap();
-            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            let reqs = exact_i64_col(&rb, "requests").unwrap();
             for i in 0..rb.num_rows() {
                 if b.value(i) == "dim_totals"
                     && f.value(i) == "server_region"
@@ -763,8 +777,8 @@ mod map_metro_tests {
             let b = col::<StringArray>(&rb, "bundle").unwrap();
             let f = col::<StringArray>(&rb, "field").unwrap();
             let v = col::<StringArray>(&rb, "value").unwrap();
-            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
-            let ec = col::<Int64Array>(&rb, "elapsed_count").unwrap();
+            let reqs = exact_i64_col(&rb, "requests").unwrap();
+            let ec = exact_i64_col(&rb, "elapsed_count").unwrap();
             let eh = rb
                 .column_by_name("elapsed_hist")
                 .unwrap()
@@ -798,7 +812,7 @@ mod map_metro_tests {
                 }
             }
         }
-        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(SUMMARY_VERSION, "4");
         assert_eq!(dim_totals.get("ottfb"), Some(&2));
         assert_eq!(dim_totals.get("timeout_split"), Some(&3));
         assert_eq!(ottfb_rows.get("all"), Some(&(2, 2, true)));
@@ -827,7 +841,7 @@ mod map_metro_tests {
             let b = col::<StringArray>(&rb, "bundle").unwrap();
             let f = col::<StringArray>(&rb, "field").unwrap();
             let v = col::<StringArray>(&rb, "value").unwrap();
-            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            let reqs = exact_i64_col(&rb, "requests").unwrap();
             for i in 0..rb.num_rows() {
                 if b.value(i) == "dim_totals"
                     && v.value(i) == "ins_lat"
@@ -896,13 +910,13 @@ mod map_metro_tests {
             let b = col::<StringArray>(&rb, "bundle").unwrap();
             let f = col::<StringArray>(&rb, "field").unwrap();
             let v = col::<StringArray>(&rb, "value").unwrap();
-            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            let reqs = exact_i64_col(&rb, "requests").unwrap();
             let ps = col::<Float64Array>(&rb, "ploss_sum").unwrap();
-            let pc = col::<Int64Array>(&rb, "ploss_count").unwrap();
+            let pc = exact_i64_col(&rb, "ploss_count").unwrap();
             let rs = col::<Float64Array>(&rb, "rttvar_sum").unwrap();
-            let rc = col::<Int64Array>(&rb, "rttvar_count").unwrap();
+            let rc = exact_i64_col(&rb, "rttvar_count").unwrap();
             let rts = col::<Float64Array>(&rb, "retrans_sum").unwrap();
-            let rtc = col::<Int64Array>(&rb, "retrans_count").unwrap();
+            let rtc = exact_i64_col(&rb, "retrans_count").unwrap();
             for i in 0..rb.num_rows() {
                 if b.value(i) == "ins_asn" && f.value(i) == "health" {
                     health_rows.insert(
@@ -925,7 +939,7 @@ mod map_metro_tests {
                 }
             }
         }
-        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(SUMMARY_VERSION, "4");
         assert_eq!(dim_total, Some(3));
         let g = health_rows.get("15169").expect("15169 health row");
         assert_eq!(g.0, 2);
@@ -965,7 +979,7 @@ mod map_metro_tests {
             let b = col::<StringArray>(&rb, "bundle").unwrap();
             let f = col::<StringArray>(&rb, "field").unwrap();
             let v = col::<StringArray>(&rb, "value").unwrap();
-            let reqs = col::<Int64Array>(&rb, "requests").unwrap();
+            let reqs = exact_i64_col(&rb, "requests").unwrap();
             for i in 0..rb.num_rows() {
                 if b.value(i) == "dim_totals" && f.value(i) == "health" && v.value(i) == "ins_asn" {
                     saw_presence = Some(reqs.value(i));
@@ -1243,7 +1257,7 @@ mod accessor_tests {
         use bytes::Bytes;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(SUMMARY_VERSION, "4");
         assert_eq!(schema().fields().len(), 111);
         assert_eq!(
             FILTERED_VALUE_FIELDS.len(),
@@ -1401,12 +1415,12 @@ mod accessor_tests {
             let bucket = col::<TimestampMillisecondArray>(&b, "bucket").unwrap();
             let field = col::<StringArray>(&b, "field").unwrap();
             let value = col::<StringArray>(&b, "value").unwrap();
-            let reqs = col::<Int64Array>(&b, "requests").unwrap();
-            let v2 = col::<Int64Array>(&b, "cache_state_v2_requests").unwrap();
-            let bytes = col::<Int64Array>(&b, "resp_bytes_sum").unwrap();
-            let count = col::<Int64Array>(&b, "count").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
+            let v2 = exact_i64_col(&b, "cache_state_v2_requests").unwrap();
+            let bytes = exact_i64_col(&b, "resp_bytes_sum").unwrap();
+            let count = exact_i64_col(&b, "count").unwrap();
             let esum = col::<Float64Array>(&b, "elapsed_sum").unwrap();
-            let ecnt = col::<Int64Array>(&b, "elapsed_count").unwrap();
+            let ecnt = exact_i64_col(&b, "elapsed_count").unwrap();
             let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
             for r in 0..b.num_rows() {
                 match bundle.value(r) {
@@ -1566,7 +1580,7 @@ mod accessor_tests {
             let bundle = col::<StringArray>(&b, "bundle").unwrap();
             let field = col::<StringArray>(&b, "field").unwrap();
             let value = col::<StringArray>(&b, "value").unwrap();
-            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
             let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
             for r in 0..b.num_rows() {
                 if bundle.value(r) == "filtered_value" && field.value(r) == "method:is_ipv6" {
@@ -1636,7 +1650,7 @@ mod accessor_tests {
             let bundle = col::<StringArray>(&b, "bundle").unwrap();
             let field = col::<StringArray>(&b, "field").unwrap();
             let value = col::<StringArray>(&b, "value").unwrap();
-            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
             for r in 0..b.num_rows() {
                 if bundle.value(r) == "filtered_rollups" && field.value(r) == "content_type" {
                     fr.insert(value.value(r).to_owned(), reqs.value(r));
@@ -1667,7 +1681,7 @@ mod accessor_tests {
         use bytes::Bytes;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(SUMMARY_VERSION, "4");
         assert_eq!(schema().fields().len(), 111);
         assert_eq!(FILTERED_NET_FIELDS, ["status"]);
         assert_eq!(FILTERED_NET_STATUS_K, 16);
@@ -1886,13 +1900,13 @@ mod accessor_tests {
             let bucket = col::<TimestampMillisecondArray>(&b, "bucket").unwrap();
             let field = col::<StringArray>(&b, "field").unwrap();
             let value = col::<StringArray>(&b, "value").unwrap();
-            let reqs = col::<Int64Array>(&b, "requests").unwrap();
-            let v2 = col::<Int64Array>(&b, "cache_state_v2_requests").unwrap();
-            let count = col::<Int64Array>(&b, "count").unwrap();
-            let retrans = col::<Int64Array>(&b, "retrans_count").unwrap();
-            let hits = col::<Int64Array>(&b, "cache_hits").unwrap();
-            let misses = col::<Int64Array>(&b, "miss_requests").unwrap();
-            let bytes = col::<Int64Array>(&b, "resp_bytes_sum").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
+            let v2 = exact_i64_col(&b, "cache_state_v2_requests").unwrap();
+            let count = exact_i64_col(&b, "count").unwrap();
+            let retrans = exact_i64_col(&b, "retrans_count").unwrap();
+            let hits = exact_i64_col(&b, "cache_hits").unwrap();
+            let misses = exact_i64_col(&b, "miss_requests").unwrap();
+            let bytes = exact_i64_col(&b, "resp_bytes_sum").unwrap();
             let label = col::<StringArray>(&b, "label").unwrap();
             let rtt_hist = col::<arrow_array::BinaryArray>(&b, "rtt_hist").unwrap();
             let ttfb_hist = col::<arrow_array::BinaryArray>(&b, "ttfb_hist").unwrap();
@@ -2098,7 +2112,7 @@ mod accessor_tests {
             let bundle = col::<StringArray>(&b, "bundle").unwrap();
             let field = col::<StringArray>(&b, "field").unwrap();
             let value = col::<StringArray>(&b, "value").unwrap();
-            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
             let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
             for r in 0..b.num_rows() {
                 if bundle.value(r) == "filtered_net" && field.value(r) == "status:country" {
@@ -2125,7 +2139,7 @@ mod accessor_tests {
         use bytes::Bytes;
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-        assert_eq!(SUMMARY_VERSION, "3");
+        assert_eq!(SUMMARY_VERSION, "4");
         assert_eq!(schema().fields().len(), 111);
         assert_eq!(FILTERED_ORIGIN_FIELDS.len(), 6);
         assert_eq!(FILTERED_ORIGIN_SERIES_FIELDS, ["status:overall"]);
@@ -2325,13 +2339,13 @@ mod accessor_tests {
             let bucket = col::<TimestampMillisecondArray>(&b, "bucket").unwrap();
             let field = col::<StringArray>(&b, "field").unwrap();
             let value = col::<StringArray>(&b, "value").unwrap();
-            let reqs = col::<Int64Array>(&b, "requests").unwrap();
-            let v2 = col::<Int64Array>(&b, "cache_state_v2_requests").unwrap();
-            let miss = col::<Int64Array>(&b, "miss_requests").unwrap();
-            let pass = col::<Int64Array>(&b, "pass_requests").unwrap();
-            let ost5 = col::<Int64Array>(&b, "ost_5xx_count").unwrap();
-            let ost = col::<Int64Array>(&b, "ost_total_count").unwrap();
-            let count = col::<Int64Array>(&b, "count").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
+            let v2 = exact_i64_col(&b, "cache_state_v2_requests").unwrap();
+            let miss = exact_i64_col(&b, "miss_requests").unwrap();
+            let pass = exact_i64_col(&b, "pass_requests").unwrap();
+            let ost5 = exact_i64_col(&b, "ost_5xx_count").unwrap();
+            let ost = exact_i64_col(&b, "ost_total_count").unwrap();
+            let count = exact_i64_col(&b, "count").unwrap();
             let ttfb_h = col::<arrow_array::BinaryArray>(&b, "ttfb_hist").unwrap();
             let ottlb_h = col::<arrow_array::BinaryArray>(&b, "ottlb_hist").unwrap();
             let overhead_h = col::<arrow_array::BinaryArray>(&b, "overhead_hist").unwrap();
@@ -2588,7 +2602,7 @@ mod accessor_tests {
             let bundle = col::<StringArray>(&b, "bundle").unwrap();
             let field = col::<StringArray>(&b, "field").unwrap();
             let value = col::<StringArray>(&b, "value").unwrap();
-            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
             let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
             for r in 0..b.num_rows() {
                 match bundle.value(r) {
@@ -2689,7 +2703,7 @@ mod accessor_tests {
             let bundle = col::<StringArray>(&b, "bundle").unwrap();
             let field = col::<StringArray>(&b, "field").unwrap();
             let value = col::<StringArray>(&b, "value").unwrap();
-            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
             let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
             for r in 0..b.num_rows() {
                 if bundle.value(r) == "filtered_origin" && field.value(r) == "status:url" {
@@ -2850,13 +2864,13 @@ mod accessor_tests {
             let bucket = col::<TimestampMillisecondArray>(&b, "bucket").unwrap();
             let field = col::<StringArray>(&b, "field").unwrap();
             let value = col::<StringArray>(&b, "value").unwrap();
-            let reqs = col::<Int64Array>(&b, "requests").unwrap();
-            let v2 = col::<Int64Array>(&b, "cache_state_v2_requests").unwrap();
-            let ecnt = col::<Int64Array>(&b, "elapsed_count").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
+            let v2 = exact_i64_col(&b, "cache_state_v2_requests").unwrap();
+            let ecnt = exact_i64_col(&b, "elapsed_count").unwrap();
             let esum = col::<Float64Array>(&b, "elapsed_sum").unwrap();
-            let wfc = col::<Int64Array>(&b, "waterfall_count").unwrap();
-            let wffb = col::<Int64Array>(&b, "waterfall_first_byte_count").unwrap();
-            let wflb = col::<Int64Array>(&b, "waterfall_last_byte_count").unwrap();
+            let wfc = exact_i64_col(&b, "waterfall_count").unwrap();
+            let wffb = exact_i64_col(&b, "waterfall_first_byte_count").unwrap();
+            let wflb = exact_i64_col(&b, "waterfall_last_byte_count").unwrap();
             let ep = col::<Float64Array>(&b, "edge_processing_sum").unwrap();
             let ow = col::<Float64Array>(&b, "origin_wait_sum").unwrap();
             let od = col::<Float64Array>(&b, "origin_download_sum").unwrap();
@@ -2885,11 +2899,11 @@ mod accessor_tests {
                             PerfRow {
                                 requests: reqs.value(r),
                                 cache_v2: v2.value(r),
-                                elapsed_count: opt_i(ecnt),
+                                elapsed_count: opt_i(&ecnt),
                                 elapsed_sum: opt_f(esum),
-                                wf_count: opt_i(wfc),
-                                wf_fb: opt_i(wffb),
-                                wf_lb: opt_i(wflb),
+                                wf_count: opt_i(&wfc),
+                                wf_fb: opt_i(&wffb),
+                                wf_lb: opt_i(&wflb),
                                 edge_proc: opt_f(ep),
                                 origin_wait: opt_f(ow),
                                 origin_dl: opt_f(od),
@@ -3046,7 +3060,7 @@ mod accessor_tests {
             let bundle = col::<StringArray>(&b, "bundle").unwrap();
             let field = col::<StringArray>(&b, "field").unwrap();
             let value = col::<StringArray>(&b, "value").unwrap();
-            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
             let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
             for r in 0..b.num_rows() {
                 match bundle.value(r) {
@@ -3145,7 +3159,7 @@ mod accessor_tests {
             let bundle = col::<StringArray>(&b, "bundle").unwrap();
             let field = col::<StringArray>(&b, "field").unwrap();
             let value = col::<StringArray>(&b, "value").unwrap();
-            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
             let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
             for r in 0..b.num_rows() {
                 if bundle.value(r) == "filtered_perf" && field.value(r) == "status:url" {
@@ -3311,10 +3325,10 @@ mod accessor_tests {
             let bundle = col::<StringArray>(&b, "bundle").unwrap();
             let field = col::<StringArray>(&b, "field").unwrap();
             let value = col::<StringArray>(&b, "value").unwrap();
-            let reqs = col::<Int64Array>(&b, "requests").unwrap();
-            let cnt = col::<Int64Array>(&b, "count").unwrap();
-            let rbytes = col::<Int64Array>(&b, "resp_bytes_sum").unwrap();
-            let tbw = col::<Int64Array>(&b, "total_bandwidth_bytes").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
+            let cnt = exact_i64_col(&b, "count").unwrap();
+            let rbytes = exact_i64_col(&b, "resp_bytes_sum").unwrap();
+            let tbw = exact_i64_col(&b, "total_bandwidth_bytes").unwrap();
             let vmax = col::<Int64Array>(&b, "value_max").unwrap();
             let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
             let sk = col::<arrow_array::BinaryArray>(&b, "ip_sketch").unwrap();
@@ -3539,7 +3553,7 @@ mod accessor_tests {
         .unwrap();
         let mut ip_table = IpTable::default();
         let rows = Rows::new(&no_prob, &mut ip_table).unwrap();
-        assert_eq!((rows.row_weight(0), rows.row_weight(1)), (1, 1));
+        assert_eq!((rows.row_weight(0), rows.row_weight(1)), (1.0, 1.0));
 
         let with_prob = RecordBatch::try_from_iter(vec![
             (
@@ -3572,8 +3586,8 @@ mod accessor_tests {
         ])
         .unwrap();
         let rows = Rows::new(&with_prob, &mut ip_table).unwrap();
-        let weights: Vec<usize> = (0..7).map(|i| rows.row_weight(i)).collect();
-        assert_eq!(weights, [1, 1, 1, 1, 1, 2, 100]);
+        let weights: Vec<f64> = (0..7).map(|i| rows.row_weight(i)).collect();
+        assert_eq!(weights, [1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 1000.0]);
     }
 
     #[test]
@@ -3783,13 +3797,13 @@ mod accessor_tests {
             let bundle = col::<StringArray>(&b, "bundle").unwrap();
             let field = col::<StringArray>(&b, "field").unwrap();
             let value = col::<StringArray>(&b, "value").unwrap();
-            let reqs = col::<Int64Array>(&b, "requests").unwrap();
-            let errs = col::<Int64Array>(&b, "errors").unwrap();
-            let s5 = col::<Int64Array>(&b, "status_5xx").unwrap();
-            let hits = col::<Int64Array>(&b, "hit_requests").unwrap();
-            let misses = col::<Int64Array>(&b, "miss_requests").unwrap();
-            let passes = col::<Int64Array>(&b, "pass_requests").unwrap();
-            let bytes = col::<Int64Array>(&b, "resp_bytes_sum").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
+            let errs = exact_i64_col(&b, "errors").unwrap();
+            let s5 = exact_i64_col(&b, "status_5xx").unwrap();
+            let hits = exact_i64_col(&b, "hit_requests").unwrap();
+            let misses = exact_i64_col(&b, "miss_requests").unwrap();
+            let passes = exact_i64_col(&b, "pass_requests").unwrap();
+            let bytes = exact_i64_col(&b, "resp_bytes_sum").unwrap();
             let ttl_sum = col::<Float64Array>(&b, "ttl_sum").unwrap();
             let auth_sketch = col::<BinaryArray>(&b, "auth_path_sketch").unwrap();
             let nf_sketch = col::<BinaryArray>(&b, "not_found_path_sketch").unwrap();
@@ -3870,9 +3884,10 @@ mod accessor_tests {
         assert_eq!(url_asn.get("64513"), Some(&2));
         assert_eq!(url_asn.get("64514"), Some(&1));
 
-        // shield_routes keys by (&str, &str), multiplying weighted shield row 1 (weight 2)
-        // and counting negative overhead (10000 - 15000) as error.
-        assert_eq!(shield_routes.get(r#"["AAA","BBB"]"#), Some(&(2, 0)));
+        // shield_routes keys by (&str, &str), weighting each matched pair by the edge leg
+        // once (avoiding 1/p^2 double-weighting when both legs are sampled) and counting
+        // negative overhead (10000 - 15000) as error.
+        assert_eq!(shield_routes.get(r#"["AAA","BBB"]"#), Some(&(1, 0)));
         assert_eq!(shield_routes.get(r#"["AAA","CCC"]"#), Some(&(1, 1)));
 
         // asset_urls lazy allocations: large matches NONE/Identity case-insensitively;
@@ -4419,7 +4434,7 @@ mod accessor_tests {
             let value = col::<StringArray>(&b, "value").unwrap();
             let pivot = col::<StringArray>(&b, "pivot").unwrap();
             let pivot_value = col::<StringArray>(&b, "pivot_value").unwrap();
-            let count = col::<Int64Array>(&b, "count").unwrap();
+            let count = exact_i64_col(&b, "count").unwrap();
             for r in 0..b.num_rows() {
                 match bundle.value(r) {
                     "pivot_totals" if pivot.value(r) == "status" => {
@@ -4997,7 +5012,7 @@ mod accessor_tests {
             let f = col::<StringArray>(&rb, "field").unwrap();
             let v = col::<StringArray>(&rb, "value").unwrap();
             let sk = col::<Int64Array>(&rb, "sample_key").unwrap();
-            let tot = col::<Int64Array>(&rb, "ip_total_reqs").unwrap();
+            let tot = exact_i64_col(&rb, "ip_total_reqs").unwrap();
             let tr = col::<arrow_array::BooleanArray>(&rb, "truncated").unwrap();
             for r in 0..rb.num_rows() {
                 match b.value(r) {

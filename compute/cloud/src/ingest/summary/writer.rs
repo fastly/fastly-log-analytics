@@ -1,15 +1,15 @@
 //! Summary Parquet writers and classification/normalization helpers.
 
 use super::accumulators::{
-    asset_type, contains_ci, lat, leg, min_opt, rank, sketch_ids, starts_with_ci, top_elapsed,
-    top_untimed, top_urls, ttfb_us, AnyNum, Asset, AssetUrl, BudgetedHist, Dim, DimKey, ElapsedAgg,
-    FieldAgg, FieldCol, FilterSlices, FilteredAgg, FilteredNetBase, FilteredNetFull,
-    FilteredNetRtt, FilteredNetSeriesAgg, FilteredOriginIp, FilteredOriginSeriesAgg,
-    FilteredPerfWaterfall, InsAsnAgg, InsAsnHealthAgg, InsIpAgg, InsIpHistAgg, InsIpRsaAgg,
-    InsIpWinAgg, InsLatAgg, InsSketchAgg, InsUrlAgg, InsUrlPcrAgg, IpTable, Key, MapCell, Minute,
-    Net, Num, Origin, OriginRow, OriginSeries, OriginSlim, Overview, Pivot, Quality, Rows, Series,
-    Session, ShieldRouteAgg, Slices, Tally, Transport, TransportBase, UrlAgg, ValueAgg, NO_IP,
-    NO_SLICE,
+    asset_type, cmp_f64_desc, contains_ci, lat, leg, min_opt, rank, sketch_ids, starts_with_ci,
+    top_elapsed, top_untimed, top_urls, ttfb_us, AnyNum, Asset, AssetUrl, BudgetedHist, Dim,
+    DimKey, ElapsedAgg, FieldAgg, FieldCol, FilterSlices, FilteredAgg, FilteredNetBase,
+    FilteredNetFull, FilteredNetRtt, FilteredNetSeriesAgg, FilteredOriginIp,
+    FilteredOriginSeriesAgg, FilteredPerfWaterfall, InsAsnAgg, InsAsnHealthAgg, InsIpAgg,
+    InsIpHistAgg, InsIpRsaAgg, InsIpWinAgg, InsLatAgg, InsSketchAgg, InsUrlAgg, InsUrlPcrAgg,
+    IpTable, Key, MapCell, Minute, Net, Num, Origin, OriginRow, OriginSeries, OriginSlim, Overview,
+    Pivot, Quality, Rows, Series, Session, ShieldRouteAgg, Slices, Tally, Transport, TransportBase,
+    UrlAgg, ValueAgg, NO_IP, NO_SLICE,
 };
 use super::schema::{
     fields, filtered_net_cap, filtered_net_series_cap, filtered_origin_cap,
@@ -443,7 +443,6 @@ where
 
 fn for_each_ref_stem(
     r: &Rows,
-    uniform: bool,
     ua_scratch: &mut String,
     ref_scratch: &mut String,
     mut on_stem: impl FnMut(usize, &str),
@@ -457,12 +456,12 @@ fn for_each_ref_stem(
     let ip_no_nulls = ip_arr.null_count() == 0;
     let ua_arr = r.ua;
     let ua_no_nulls = ua_arr.is_some_and(|a| a.null_count() == 0);
-    let mut visit = |i: usize| {
+    for &i in &r.live_rows {
         if !ip_no_nulls && !ip_arr.is_valid(i) {
-            return;
+            continue;
         }
         if ip_arr.value(i).is_empty() {
-            return;
+            continue;
         }
         let ua = match ua_arr {
             Some(a) if ua_no_nulls || a.is_valid(i) => a.value(i),
@@ -475,12 +474,12 @@ fn for_each_ref_stem(
         };
         let ref_empty = matches!(ref_val, "" | "-");
         if ref_empty && ua.is_ascii() && !ua.as_bytes().contains(&b'-') {
-            return;
+            continue;
         }
         let ua_l = lower_into(ua, ua_scratch);
         let fetcher = ua_l.contains("-user") || ua_l.contains("-externalfetcher");
         if (!fetcher && ref_empty) || NOT_HUMAN.iter().any(|w| ua_l.contains(w)) {
-            return;
+            continue;
         }
         let agent = if fetcher { agent_stem(ua_l) } else { "" };
         if !agent.is_empty() {
@@ -491,15 +490,6 @@ fn for_each_ref_stem(
             if !stem.is_empty() {
                 on_stem(i, stem);
             }
-        }
-    };
-    if uniform {
-        for &i in &r.live_rows {
-            visit(i);
-        }
-    } else {
-        for i in r.live() {
-            visit(i);
         }
     }
 }
@@ -579,13 +569,13 @@ fn dim_key_slot(key: &DimKey<'_>) -> usize {
 }
 
 #[inline]
-fn update_field_agg_slot(agg: &mut FieldAgg, ip_id: u32, slot: u16) {
-    agg.count += 1;
+fn update_field_agg_slot(agg: &mut FieldAgg, ip_id: u32, slot: u16, w: f64) {
+    agg.count += w;
     if slot != NO_SLICE {
-        agg.slices.inc(slot);
+        agg.slices.inc(slot, w);
     }
     if ip_id != NO_IP {
-        agg.ip_rows += 1;
+        agg.ip_rows += w;
         if agg.ips.last() != Some(&ip_id) {
             agg.ips.push(ip_id);
         }
@@ -593,12 +583,18 @@ fn update_field_agg_slot(agg: &mut FieldAgg, ip_id: u32, slot: u16) {
 }
 
 #[inline]
-fn add_ref_stem_agg(aggs: &mut FastMap<String, FieldAgg>, stem: &str, ip_id: u32, slot: u16) {
+fn add_ref_stem_agg(
+    aggs: &mut FastMap<String, FieldAgg>,
+    stem: &str,
+    ip_id: u32,
+    slot: u16,
+    w: f64,
+) {
     if let Some(agg) = aggs.get_mut(stem) {
-        update_field_agg_slot(agg, ip_id, slot);
+        update_field_agg_slot(agg, ip_id, slot, w);
     } else {
         let mut agg = FieldAgg::default();
-        update_field_agg_slot(&mut agg, ip_id, slot);
+        update_field_agg_slot(&mut agg, ip_id, slot, w);
         aggs.insert(stem.to_owned(), agg);
     }
 }
@@ -630,7 +626,7 @@ impl<'a> KeyTable<'a> {
     }
 
     #[inline]
-    fn record(&mut self, key: Key<'a>, ip_id: u32, slot: u16) {
+    fn record(&mut self, key: Key<'a>, ip_id: u32, slot: u16, w: f64) {
         let idx = if self.prev.1 != NO_ENTRY && self.prev.0 == key {
             self.prev.1
         } else {
@@ -658,7 +654,7 @@ impl<'a> KeyTable<'a> {
             self.prev = (key, idx);
             idx
         };
-        update_field_agg_slot(&mut self.entries[idx as usize].1, ip_id, slot);
+        update_field_agg_slot(&mut self.entries[idx as usize].1, ip_id, slot, w);
     }
 
     fn clear(&mut self) {
@@ -727,109 +723,109 @@ impl<'a> DimTable<'a> {
 fn scan_col_into_table<'a>(
     col: FieldCol<'a>,
     r: &Rows<'a>,
-    uniform: bool,
     sketched: bool,
     status_slots: Option<&[u16]>,
     table: &mut KeyTable<'a>,
 ) {
-    let mut emit = |i: usize, key: Key<'a>| {
+    let mut emit = |i: usize, key: Key<'a>, w: f64| {
         let ip_id = if sketched { r.ip_id[i] } else { NO_IP };
         let slot = status_slots.map_or(NO_SLICE, |s| s[i]);
-        table.record(key, ip_id, slot);
+        table.record(key, ip_id, slot, w);
     };
-    macro_rules! for_rows {
-        ($i:ident, $body:block) => {
-            if uniform {
-                for &$i in &r.live_rows $body
-            } else {
-                for $i in r.live() $body
-            }
-        };
-    }
     match col {
         FieldCol::S(a) => {
             if a.null_count() == 0 {
-                for_rows!(i, {
-                    emit(i, Key::S(a.value(i)));
-                });
+                for &i in &r.live_rows {
+                    emit(i, Key::S(a.value(i)), r.row_weight(i));
+                }
             } else {
-                for_rows!(i, {
+                for &i in &r.live_rows {
                     if a.is_valid(i) {
-                        emit(i, Key::S(a.value(i)));
+                        emit(i, Key::S(a.value(i)), r.row_weight(i));
                     }
-                });
+                }
             }
         }
         FieldCol::CsvSplit(a) => {
             if a.null_count() == 0 {
-                for_rows!(i, {
+                for &i in &r.live_rows {
+                    let w = r.row_weight(i);
                     for s in a
                         .value(i)
                         .split(',')
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        emit(i, Key::S(s));
+                        emit(i, Key::S(s), w);
                     }
-                });
+                }
             } else {
-                for_rows!(i, {
+                for &i in &r.live_rows {
                     if a.is_valid(i) {
+                        let w = r.row_weight(i);
                         for s in a
                             .value(i)
                             .split(',')
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            emit(i, Key::S(s));
+                            emit(i, Key::S(s), w);
                         }
                     }
-                });
+                }
             }
         }
         FieldCol::I(a) => {
             if a.null_count() == 0 {
-                for_rows!(i, {
-                    emit(i, Key::I(a.value(i)));
-                });
+                for &i in &r.live_rows {
+                    emit(i, Key::I(a.value(i)), r.row_weight(i));
+                }
             } else {
-                for_rows!(i, {
+                for &i in &r.live_rows {
                     if a.is_valid(i) {
-                        emit(i, Key::I(a.value(i)));
+                        emit(i, Key::I(a.value(i)), r.row_weight(i));
                     }
-                });
+                }
             }
         }
         FieldCol::B(a) => {
             if a.null_count() == 0 {
-                for_rows!(i, {
-                    emit(i, Key::B(a.value(i)));
-                });
+                for &i in &r.live_rows {
+                    emit(i, Key::B(a.value(i)), r.row_weight(i));
+                }
             } else {
-                for_rows!(i, {
+                for &i in &r.live_rows {
                     if a.is_valid(i) {
-                        emit(i, Key::B(a.value(i)));
+                        emit(i, Key::B(a.value(i)), r.row_weight(i));
                     }
-                });
+                }
             }
         }
         FieldCol::F(a) => {
             if a.null_count() == 0 {
-                for_rows!(i, {
+                for &i in &r.live_rows {
                     let v = a.value(i);
                     if v.is_finite() {
-                        emit(i, Key::F(if v == 0.0 { 0.0f64 } else { v }.to_bits()));
+                        emit(
+                            i,
+                            Key::F(if v == 0.0 { 0.0f64 } else { v }.to_bits()),
+                            r.row_weight(i),
+                        );
                     }
-                });
+                }
             } else {
-                for_rows!(i, {
+                for &i in &r.live_rows {
                     if a.is_valid(i) {
                         let v = a.value(i);
                         if v.is_finite() {
-                            emit(i, Key::F(if v == 0.0 { 0.0f64 } else { v }.to_bits()));
+                            emit(
+                                i,
+                                Key::F(if v == 0.0 { 0.0f64 } else { v }.to_bits()),
+                                r.row_weight(i),
+                            );
                         }
                     }
-                });
+                }
             }
         }
     }
@@ -932,13 +928,13 @@ pub(super) fn sample_key(
 
 /// The `keep` keys of `totals` with the most requests, ties by rendered value ascending.
 fn top_keys<K: Copy>(
-    totals: impl Iterator<Item = (K, i64, String)>,
+    totals: impl Iterator<Item = (K, f64, String)>,
     keep: usize,
 ) -> Vec<(K, String)> {
-    let mut ranked: Vec<(K, i64, String)> = totals.collect();
+    let mut ranked: Vec<(K, f64, String)> = totals.collect();
     rank(
         &mut ranked,
-        |a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)),
+        |a, b| cmp_f64_desc(a.1, b.1).then_with(|| a.2.cmp(&b.2)),
         keep,
     );
     ranked.into_iter().map(|(k, _, s)| (k, s)).collect()
@@ -955,8 +951,8 @@ fn top_asset_keys<K>(
     if map.len() <= keep {
         return top_keys(map.iter().map(|(k, a)| (k, a.requests, serialize(k))), keep);
     }
-    let mut counts: Vec<i64> = map.values().map(|a| a.requests).collect();
-    let (_, &mut cutoff, _) = counts.select_nth_unstable_by(keep - 1, |a, b| b.cmp(a));
+    let mut counts: Vec<f64> = map.values().map(|a| a.requests).collect();
+    let (_, &mut cutoff, _) = counts.select_nth_unstable_by(keep - 1, |a, b| cmp_f64_desc(*a, *b));
     // Only serialize entries that can win top-K (strictly above cutoff, or tied at cutoff).
     top_keys(
         map.iter()
@@ -1007,13 +1003,13 @@ fn ascii_case(s: &str, upper: bool) -> Cow<'_, str> {
 }
 
 /// One `dim_totals` row: every request a field of `group` counted, and whether rows were cut.
-fn push_total(out: &mut Out, bucket: i64, group: &str, field: &str, total: i64, truncated: bool) {
+fn push_total(out: &mut Out, bucket: i64, group: &str, field: &str, total: f64, truncated: bool) {
     out.push(&[
         (C::Bundle, V::S("dim_totals")),
         (C::Bucket, V::I(bucket)),
         (C::FieldName, V::S(field)),
         (C::Value, V::S(group)),
-        (C::Requests, V::I(total)),
+        (C::Requests, V::F(total)),
         (C::Truncated, V::B(truncated)),
     ]);
 }
@@ -1024,10 +1020,10 @@ type TimedRows<'a, T> = Vec<(i64, Cow<'a, str>, T)>;
 /// Timed rows of one field kept to its `keep` values with the most requests over the window.
 fn top_timed<'a, T>(
     rows: FastMap<(i64, Cow<'a, str>), T>,
-    requests: impl Fn(&T) -> i64,
+    requests: impl Fn(&T) -> f64,
     keep: usize,
-) -> (TimedRows<'a, T>, i64, bool) {
-    let mut totals: FastMap<Cow<'a, str>, i64> = FastMap::default();
+) -> (TimedRows<'a, T>, f64, bool) {
+    let mut totals: FastMap<Cow<'a, str>, f64> = FastMap::default();
     for ((_, v), t) in &rows {
         *totals.entry(v.clone()).or_default() += requests(t);
     }
@@ -1101,13 +1097,13 @@ fn append_json_triple_opt(out: &mut String, a: &str, b: Option<&str>, c: &str) {
 
 fn extract_ranked<K, T, L>(
     mut rows: Vec<(K, T)>,
-    mut order: Vec<(usize, i64, L)>,
+    mut order: Vec<(usize, f64, L)>,
     keep: usize,
     cmp_label: impl Fn(&L, &L) -> std::cmp::Ordering,
 ) -> Vec<(L, T)> {
     rank(
         &mut order,
-        |a, b| b.1.cmp(&a.1).then_with(|| cmp_label(&a.2, &b.2)),
+        |a, b| cmp_f64_desc(a.1, b.1).then_with(|| cmp_label(&a.2, &b.2)),
         keep,
     );
     let mut extract: Vec<(usize, usize)> = order
@@ -1129,24 +1125,25 @@ fn extract_ranked<K, T, L>(
 
 fn top_rendered_items<K, T>(
     items: impl IntoIterator<Item = (K, T)>,
-    requests: impl Fn(&T) -> i64,
+    requests: impl Fn(&T) -> f64,
     keep: usize,
     mut format_key: impl FnMut(&K) -> String,
-) -> (Vec<(String, T)>, i64, bool) {
+) -> (Vec<(String, T)>, f64, bool) {
     let rows: Vec<(K, T)> = items.into_iter().collect();
-    let total: i64 = rows.iter().map(|(_, v)| requests(v)).sum();
+    let total: f64 = rows.iter().map(|(_, v)| requests(v)).sum();
     let truncated = rows.len() > keep;
     if keep == 0 || rows.is_empty() {
         return (Vec::new(), total, truncated);
     }
-    let order: Vec<(usize, i64, String)> = if rows.len() <= keep {
+    let order: Vec<(usize, f64, String)> = if rows.len() <= keep {
         rows.iter()
             .enumerate()
             .map(|(idx, (k, v))| (idx, requests(v), format_key(k)))
             .collect()
     } else {
-        let mut counts: Vec<i64> = rows.iter().map(|(_, v)| requests(v)).collect();
-        let (_, &mut cutoff, _) = counts.select_nth_unstable_by(keep - 1, |a, b| b.cmp(a));
+        let mut counts: Vec<f64> = rows.iter().map(|(_, v)| requests(v)).collect();
+        let (_, &mut cutoff, _) =
+            counts.select_nth_unstable_by(keep - 1, |a, b| cmp_f64_desc(*a, *b));
         rows.iter()
             .enumerate()
             .filter_map(|(idx, (k, v))| {
@@ -1159,23 +1156,23 @@ fn top_rendered_items<K, T>(
     (kept, total, truncated)
 }
 
-type RankedArenaRows<K, T> = (Vec<(K, T)>, Vec<(usize, usize, usize)>, i64, bool);
+type RankedArenaRows<K, T> = (Vec<(K, T)>, Vec<(usize, usize, usize)>, f64, bool);
 
 fn top_rendered_items_into<K, T>(
     items: impl IntoIterator<Item = (K, T)>,
-    requests: impl Fn(&T) -> i64,
+    requests: impl Fn(&T) -> f64,
     keep: usize,
     arena: &mut String,
     mut format_key: impl FnMut(&K, &mut String),
 ) -> RankedArenaRows<K, T> {
     arena.clear();
     let rows: Vec<(K, T)> = items.into_iter().collect();
-    let total: i64 = rows.iter().map(|(_, v)| requests(v)).sum();
+    let total: f64 = rows.iter().map(|(_, v)| requests(v)).sum();
     let truncated = rows.len() > keep;
     if keep == 0 || rows.is_empty() {
         return (rows, Vec::new(), total, truncated);
     }
-    let mut order: Vec<(usize, i64, usize, usize)> = if rows.len() <= keep {
+    let mut order: Vec<(usize, f64, usize, usize)> = if rows.len() <= keep {
         let mut out = Vec::with_capacity(rows.len());
         for (idx, (k, v)) in rows.iter().enumerate() {
             let start = arena.len();
@@ -1184,8 +1181,9 @@ fn top_rendered_items_into<K, T>(
         }
         out
     } else {
-        let mut counts: Vec<i64> = rows.iter().map(|(_, v)| requests(v)).collect();
-        let (_, &mut cutoff, _) = counts.select_nth_unstable_by(keep - 1, |a, b| b.cmp(a));
+        let mut counts: Vec<f64> = rows.iter().map(|(_, v)| requests(v)).collect();
+        let (_, &mut cutoff, _) =
+            counts.select_nth_unstable_by(keep - 1, |a, b| cmp_f64_desc(*a, *b));
         let mut out = Vec::new();
         for (idx, (k, v)) in rows.iter().enumerate() {
             let n = requests(v);
@@ -1199,10 +1197,7 @@ fn top_rendered_items_into<K, T>(
     };
     rank(
         &mut order,
-        |a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| arena[a.2..a.3].cmp(&arena[b.2..b.3]))
-        },
+        |a, b| cmp_f64_desc(a.1, b.1).then_with(|| arena[a.2..a.3].cmp(&arena[b.2..b.3])),
         keep,
     );
     let kept = order
@@ -1212,8 +1207,8 @@ fn top_rendered_items_into<K, T>(
     (rows, kept, total, truncated)
 }
 
-type DeferredTimedRows<T> = (Vec<String>, Vec<(usize, i64, T)>, i64, bool);
-type DeferredTimedArena = (Vec<(usize, usize)>, Vec<(usize, i64, usize)>, i64, bool);
+type DeferredTimedRows<T> = (Vec<String>, Vec<(usize, i64, T)>, f64, bool);
+type DeferredTimedArena = (Vec<(usize, usize)>, Vec<(usize, i64, usize)>, f64, bool);
 type CityCellKey<'a> = (Option<&'a str>, &'a str);
 type PairedCityCells<'a> = FastMap<(i64, Option<&'a str>, &'a str), (MapCell, Option<MapCell>)>;
 type CityCellRows<'a> = Vec<((i64, CityCellKey<'a>), MapCell)>;
@@ -1221,7 +1216,7 @@ type CityCellRows<'a> = Vec<((i64, CityCellKey<'a>), MapCell)>;
 fn rank_timed_deferred_slice<R, K, A>(
     rows: &[R],
     extract: impl Fn(&R) -> Option<(i64, K, &A)>,
-    requests: impl Fn(&A) -> i64,
+    requests: impl Fn(&A) -> f64,
     keep: usize,
     arena: &mut String,
     mut format_key: impl FnMut(&K, &mut String),
@@ -1230,18 +1225,18 @@ where
     K: Copy + Eq + std::hash::Hash,
 {
     arena.clear();
-    let mut totals: FastMap<K, i64> = FastMap::default();
+    let mut totals: FastMap<K, f64> = FastMap::default();
     for r in rows {
         if let Some((_, k, v)) = extract(r) {
             *totals.entry(k).or_default() += requests(v);
         }
     }
-    let total: i64 = totals.values().sum();
+    let total: f64 = totals.values().sum();
     let truncated = totals.len() > keep;
     if keep == 0 || totals.is_empty() {
         return (Vec::new(), Vec::new(), total, truncated);
     }
-    let mut kept_keys: Vec<(K, i64, usize, usize)> = if totals.len() <= keep {
+    let mut kept_keys: Vec<(K, f64, usize, usize)> = if totals.len() <= keep {
         let mut out = Vec::with_capacity(totals.len());
         for (k, n) in totals {
             let start = arena.len();
@@ -1250,8 +1245,9 @@ where
         }
         out
     } else {
-        let mut counts: Vec<i64> = totals.values().copied().collect();
-        let (_, &mut cutoff, _) = counts.select_nth_unstable_by(keep - 1, |a, b| b.cmp(a));
+        let mut counts: Vec<f64> = totals.values().copied().collect();
+        let (_, &mut cutoff, _) =
+            counts.select_nth_unstable_by(keep - 1, |a, b| cmp_f64_desc(*a, *b));
         let mut out = Vec::new();
         for (k, n) in totals {
             if n >= cutoff {
@@ -1264,10 +1260,7 @@ where
     };
     rank(
         &mut kept_keys,
-        |a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| arena[a.2..a.3].cmp(&arena[b.2..b.3]))
-        },
+        |a, b| cmp_f64_desc(a.1, b.1).then_with(|| arena[a.2..a.3].cmp(&arena[b.2..b.3])),
         keep,
     );
     let order: FastMap<K, usize> = kept_keys
@@ -1293,16 +1286,16 @@ where
 
 fn top_timed_deferred<K: Copy + Eq + std::hash::Hash, T>(
     items: impl IntoIterator<Item = ((i64, K), T)>,
-    requests: impl Fn(&T) -> i64,
+    requests: impl Fn(&T) -> f64,
     keep: usize,
     mut format_key: impl FnMut(&K) -> String,
 ) -> DeferredTimedRows<T> {
     let mut rows: Vec<((i64, K), T)> = items.into_iter().collect();
-    let mut totals: FastMap<K, i64> = FastMap::default();
+    let mut totals: FastMap<K, f64> = FastMap::default();
     for ((_, k), v) in &rows {
         *totals.entry(*k).or_default() += requests(v);
     }
-    let total: i64 = totals.values().sum();
+    let total: f64 = totals.values().sum();
     let truncated = totals.len() > keep;
     if keep == 0 || totals.is_empty() {
         return (Vec::new(), Vec::new(), total, truncated);
@@ -1313,8 +1306,9 @@ fn top_timed_deferred<K: Copy + Eq + std::hash::Hash, T>(
             keep,
         )
     } else {
-        let mut counts: Vec<i64> = totals.values().copied().collect();
-        let (_, &mut cutoff, _) = counts.select_nth_unstable_by(keep - 1, |a, b| b.cmp(a));
+        let mut counts: Vec<f64> = totals.values().copied().collect();
+        let (_, &mut cutoff, _) =
+            counts.select_nth_unstable_by(keep - 1, |a, b| cmp_f64_desc(*a, *b));
         top_keys(
             totals
                 .into_iter()
@@ -1366,16 +1360,14 @@ fn cmp_i64_decimal(a: i64, b: i64) -> std::cmp::Ordering {
 fn top_urls_i64(
     map: FastMap<i64, ElapsedAgg>,
     keep: usize,
-    min_requests: i64,
-) -> (Vec<(String, ElapsedAgg)>, i64, bool) {
+    min_requests: f64,
+) -> (Vec<(String, ElapsedAgg)>, f64, bool) {
     let total = map.values().map(|u| u.requests).sum();
     let truncated = map.len() > keep;
     let mut items: Vec<(i64, ElapsedAgg)> = map.into_iter().collect();
     if items.len() <= keep {
         items.sort_by(|a, b| {
-            b.1.requests
-                .cmp(&a.1.requests)
-                .then_with(|| cmp_i64_decimal(a.0, b.0))
+            cmp_f64_desc(a.1.requests, b.1.requests).then_with(|| cmp_i64_decimal(a.0, b.0))
         });
         return (
             items.into_iter().map(|(k, u)| (k.to_string(), u)).collect(),
@@ -1383,7 +1375,7 @@ fn top_urls_i64(
             false,
         );
     }
-    let metrics: Vec<(i64, i64, i64, i64)> = items
+    let metrics: Vec<(f64, i64, i64, i64)> = items
         .iter()
         .map(|(_, u)| {
             let e_max = if u.elapsed.is_empty() {
@@ -1391,11 +1383,11 @@ fn top_urls_i64(
             } else {
                 u.elapsed.max()
             };
-            let e_cnt = u.elapsed.count();
-            let e_avg = if e_cnt == 0 {
+            let e_cnt = u.elapsed.count_f64();
+            let e_avg = if e_cnt == 0.0 {
                 0
             } else {
-                (u.elapsed_sum / e_cnt as f64) as i64
+                (u.elapsed_sum / e_cnt) as i64
             };
             (u.requests, e_max, e_avg, 0)
         })
@@ -1432,7 +1424,7 @@ fn top_urls_i64(
                 b_elig
                     .cmp(&a_elig)
                     .then(ord)
-                    .then_with(|| b.0.cmp(&a.0))
+                    .then_with(|| cmp_f64_desc(a.0, b.0))
                     .then_with(|| cmp_i64_decimal(items[i].0, items[j].0))
             };
             if limit > 0 && limit < order.len() {
@@ -1450,7 +1442,7 @@ fn top_urls_i64(
         let cmp = |&i: &usize, &j: &usize| {
             let a = metrics[i];
             let b = metrics[j];
-            b.0.cmp(&a.0)
+            cmp_f64_desc(a.0, b.0)
                 .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| b.3.cmp(&a.3))
                 .then_with(|| cmp_i64_decimal(items[i].0, items[j].0))
@@ -1468,9 +1460,7 @@ fn top_urls_i64(
         .filter_map(|(item, keep)| keep.then_some(item))
         .collect();
     kept.sort_by(|a, b| {
-        b.1.requests
-            .cmp(&a.1.requests)
-            .then_with(|| cmp_i64_decimal(a.0, b.0))
+        cmp_f64_desc(a.1.requests, b.1.requests).then_with(|| cmp_i64_decimal(a.0, b.0))
     });
     (
         kept.into_iter().map(|(k, u)| (k.to_string(), u)).collect(),
@@ -1481,10 +1471,10 @@ fn top_urls_i64(
 
 #[inline]
 fn step_bin_slot<'a, const N: usize>(
-    bins: &'a mut Vec<(i64, [i64; N])>,
+    bins: &'a mut Vec<(i64, [f64; N])>,
     last: &mut Option<(i64, usize)>,
     step: i64,
-) -> &'a mut [i64; N] {
+) -> &'a mut [f64; N] {
     if let Some((prev_step, idx)) = *last {
         if prev_step == step {
             return &mut bins[idx].1;
@@ -1494,7 +1484,7 @@ fn step_bin_slot<'a, const N: usize>(
         pos
     } else {
         let pos = bins.len();
-        bins.push((step, [0; N]));
+        bins.push((step, [0.0; N]));
         pos
     };
     *last = Some((step, idx));
@@ -1506,20 +1496,18 @@ fn emit_fixed_bins<const N: usize>(
     bucket: i64,
     field: &str,
     labels: &[&str; N],
-    mut bins: Vec<(i64, [i64; N])>,
+    mut bins: Vec<(i64, [f64; N])>,
 ) {
-    let mut totals = [0i64; N];
+    let mut totals = [0.0f64; N];
     for (_, counts) in &bins {
         for (i, &c) in counts.iter().enumerate() {
             totals[i] += c;
         }
     }
-    let total: i64 = totals.iter().sum();
-    let mut order: Vec<usize> = (0..N).filter(|&i| totals[i] > 0).collect();
+    let total: f64 = totals.iter().sum();
+    let mut order: Vec<usize> = (0..N).filter(|&i| totals[i] > 0.0).collect();
     order.sort_unstable_by(|&a, &b| {
-        totals[b]
-            .cmp(&totals[a])
-            .then_with(|| labels[a].cmp(labels[b]))
+        cmp_f64_desc(totals[a], totals[b]).then_with(|| labels[a].cmp(labels[b]))
     });
     bins.sort_unstable_by_key(|(step, _)| *step);
     push_total(out, bucket, "bins", field, total, false);
@@ -1527,7 +1515,7 @@ fn emit_fixed_bins<const N: usize>(
         let value = labels[i];
         for (step, counts) in &bins {
             let n = counts[i];
-            if n == 0 {
+            if n == 0.0 {
                 continue;
             }
             out.push(&[
@@ -1535,7 +1523,7 @@ fn emit_fixed_bins<const N: usize>(
                 (C::Bucket, V::I(*step)),
                 (C::FieldName, V::S(field)),
                 (C::Value, V::S(value)),
-                (C::Requests, V::I(n)),
+                (C::Requests, V::F(n)),
             ]);
         }
     }
@@ -1559,14 +1547,14 @@ fn series_row<'b>(
         (C::Bucket, V::I(bucket)),
         (C::FieldName, V::S(field)),
         (C::Value, V::S(value)),
-        (C::Requests, V::I(s.requests)),
-        (C::CacheStateV2Requests, V::I(s.requests)),
-        (C::Status5xx, V::I(s.s5)),
-        (C::RespBytesSum, V::I(s.bytes)),
-        (C::RttSum, V::I(s.rtt.0)),
-        (C::RttCount, V::I(s.rtt.1)),
+        (C::Requests, V::F(s.requests)),
+        (C::CacheStateV2Requests, V::F(s.requests)),
+        (C::Status5xx, V::F(s.s5)),
+        (C::RespBytesSum, V::F(s.bytes)),
+        (C::RttSum, V::F(s.rtt.0)),
+        (C::RttCount, V::F(s.rtt.1)),
         (C::PlossSum, V::F(s.ploss.0)),
-        (C::PlossCount, V::I(s.ploss.1)),
+        (C::PlossCount, V::F(s.ploss.1)),
         (C::Label, opt_s(s.label)),
     ]);
     push_hist_bufs(&mut row, &HIST_COLS, hist_bufs.as_slice());
@@ -1578,22 +1566,22 @@ type SampleAt = (i64, i64, usize, usize);
 
 #[derive(Default)]
 struct CacheValueAgg {
-    requests: i64,
-    bytes: (i64, i64),
-    elapsed: (f64, i64),
+    requests: f64,
+    bytes: (f64, f64),
+    elapsed: (f64, f64),
 }
 
 impl CacheValueAgg {
     #[inline]
-    fn add(&mut self, body: Option<f64>, elapsed: Option<f64>) {
-        self.requests += 1;
+    fn add(&mut self, body: Option<f64>, elapsed: Option<f64>, w: f64) {
+        self.requests += w;
         if let Some(b) = body {
-            self.bytes.0 += b as i64;
-            self.bytes.1 += 1;
+            self.bytes.0 += b * w;
+            self.bytes.1 += w;
         }
         if let Some(e) = elapsed {
-            self.elapsed.0 += e;
-            self.elapsed.1 += 1;
+            self.elapsed.0 += e * w;
+            self.elapsed.1 += w;
         }
     }
 }
@@ -1602,15 +1590,15 @@ impl CacheValueAgg {
 struct FilteredDayValue {
     cache: [CacheValueAgg; 7],
     cache_present: u8,
-    shield: [i64; 7],
-    tls: [i64; 2],
-    ipv6: [i64; 2],
+    shield: [f64; 7],
+    tls: [f64; 2],
+    ipv6: [f64; 2],
 }
 
 struct FilteredEntry {
     agg: FilteredAgg,
     days: Vec<(i64, FilteredDayValue)>,
-    steps: Vec<(i64, [i64; 5])>,
+    steps: Vec<(i64, [f64; 5])>,
     recent_days: [u16; 2],
     recent_steps: [u16; 4],
 }
@@ -1666,16 +1654,16 @@ fn record_recent_bucket<const N: usize>(recent: &mut [u16; N], idx: usize) {
 struct FvMeta {
     counts: FastMap<i64, usize>,
     overflow: bool,
-    overflow_reqs: i64,
+    overflow_reqs: f64,
 }
 
 impl FvMeta {
     #[inline]
-    fn admit(&mut self, bucket: i64, cap: usize) -> bool {
+    fn admit(&mut self, bucket: i64, cap: usize, w: f64) -> bool {
         let count = self.counts.entry(bucket).or_default();
         if *count >= cap {
             self.overflow = true;
-            self.overflow_reqs += 1;
+            self.overflow_reqs += w;
             return false;
         }
         *count += 1;
@@ -1719,56 +1707,57 @@ impl FilteredEntry {
         tp_elapsed: Option<f64>,
         caps: &[usize; FILTERED_VALUE_METRICS.len()],
         meta: &mut [FvMeta; FILTERED_VALUE_METRICS.len()],
+        w: f64,
     ) {
         let day_idx = cached_bucket_idx(&self.days, &mut self.recent_days, day);
         if let Some(idx) = day_idx {
             let dv = &mut self.days[idx].1;
             let bit = 1u8 << cache_idx;
             if dv.cache_present & bit != 0 {
-                dv.cache[cache_idx as usize].add(body_opt, tp_elapsed);
-            } else if meta[0].admit(day, caps[0]) {
+                dv.cache[cache_idx as usize].add(body_opt, tp_elapsed, w);
+            } else if meta[0].admit(day, caps[0], w) {
                 dv.cache_present |= bit;
-                dv.cache[cache_idx as usize].add(body_opt, tp_elapsed);
+                dv.cache[cache_idx as usize].add(body_opt, tp_elapsed, w);
             }
             if is_shield {
                 let c = &mut dv.shield[cache_idx as usize];
-                if *c > 0 || meta[1].admit(day, caps[1]) {
-                    *c += 1;
+                if *c > 0.0 || meta[1].admit(day, caps[1], w) {
+                    *c += w;
                 }
             }
             if let Some(ti) = tls_idx {
                 let c = &mut dv.tls[ti as usize];
-                if *c > 0 || meta[3].admit(day, caps[3]) {
-                    *c += 1;
+                if *c > 0.0 || meta[3].admit(day, caps[3], w) {
+                    *c += w;
                 }
             }
             if let Some(ii) = ipv6_idx {
                 let c = &mut dv.ipv6[ii as usize];
-                if *c > 0 || meta[4].admit(day, caps[4]) {
-                    *c += 1;
+                if *c > 0.0 || meta[4].admit(day, caps[4], w) {
+                    *c += w;
                 }
             }
         } else {
             let mut dv = FilteredDayValue::default();
             let mut any = false;
-            if meta[0].admit(day, caps[0]) {
+            if meta[0].admit(day, caps[0], w) {
                 dv.cache_present = 1u8 << cache_idx;
-                dv.cache[cache_idx as usize].add(body_opt, tp_elapsed);
+                dv.cache[cache_idx as usize].add(body_opt, tp_elapsed, w);
                 any = true;
             }
-            if is_shield && meta[1].admit(day, caps[1]) {
-                dv.shield[cache_idx as usize] = 1;
+            if is_shield && meta[1].admit(day, caps[1], w) {
+                dv.shield[cache_idx as usize] = w;
                 any = true;
             }
             if let Some(ti) = tls_idx {
-                if meta[3].admit(day, caps[3]) {
-                    dv.tls[ti as usize] = 1;
+                if meta[3].admit(day, caps[3], w) {
+                    dv.tls[ti as usize] = w;
                     any = true;
                 }
             }
             if let Some(ii) = ipv6_idx {
-                if meta[4].admit(day, caps[4]) {
-                    dv.ipv6[ii as usize] = 1;
+                if meta[4].admit(day, caps[4], w) {
+                    dv.ipv6[ii as usize] = w;
                     any = true;
                 }
             }
@@ -1780,12 +1769,12 @@ impl FilteredEntry {
         let step_idx = cached_bucket_idx(&self.steps, &mut self.recent_steps, step);
         if let Some(idx) = step_idx {
             let c = &mut self.steps[idx].1[proto_idx as usize];
-            if *c > 0 || meta[2].admit(step, caps[2]) {
-                *c += 1;
+            if *c > 0.0 || meta[2].admit(step, caps[2], w) {
+                *c += w;
             }
-        } else if meta[2].admit(step, caps[2]) {
-            let mut counts = [0i64; 5];
-            counts[proto_idx as usize] = 1;
+        } else if meta[2].admit(step, caps[2], w) {
+            let mut counts = [0.0f64; 5];
+            counts[proto_idx as usize] = w;
             self.steps.push((step, counts));
             record_recent_bucket(&mut self.recent_steps, self.steps.len() - 1);
         }
@@ -1812,9 +1801,9 @@ struct FilteredNetMaps<'a> {
     s_city:
         FastMap<NetSeriesCityKey<'a>, (FilteredNetSeriesAgg<'a>, Option<FilteredNetSeriesAgg<'a>>)>,
     net_overflow: [bool; FILTERED_NET_GROUP_FIELDS.len()],
-    net_overflow_reqs: [i64; FILTERED_NET_GROUP_FIELDS.len()],
+    net_overflow_reqs: [f64; FILTERED_NET_GROUP_FIELDS.len()],
     series_overflow: [bool; FILTERED_NET_SERIES_FIELDS.len()],
-    series_overflow_reqs: [i64; FILTERED_NET_SERIES_FIELDS.len()],
+    series_overflow_reqs: [f64; FILTERED_NET_SERIES_FIELDS.len()],
 }
 
 impl<'a> FilteredNetMaps<'a> {
@@ -1836,9 +1825,9 @@ impl<'a> FilteredNetMaps<'a> {
             s_asn: FastMap::with_capacity_and_hasher(cap, Default::default()),
             s_city: FastMap::with_capacity_and_hasher(cap, Default::default()),
             net_overflow: [false; FILTERED_NET_GROUP_FIELDS.len()],
-            net_overflow_reqs: [0; FILTERED_NET_GROUP_FIELDS.len()],
+            net_overflow_reqs: [0.0; FILTERED_NET_GROUP_FIELDS.len()],
             series_overflow: [false; FILTERED_NET_SERIES_FIELDS.len()],
-            series_overflow_reqs: [0; FILTERED_NET_SERIES_FIELDS.len()],
+            series_overflow_reqs: [0.0; FILTERED_NET_SERIES_FIELDS.len()],
         }
     }
 }
@@ -1862,9 +1851,9 @@ impl<'a> Default for FilteredNetMaps<'a> {
             s_asn: FastMap::default(),
             s_city: FastMap::default(),
             net_overflow: [false; FILTERED_NET_GROUP_FIELDS.len()],
-            net_overflow_reqs: [0; FILTERED_NET_GROUP_FIELDS.len()],
+            net_overflow_reqs: [0.0; FILTERED_NET_GROUP_FIELDS.len()],
             series_overflow: [false; FILTERED_NET_SERIES_FIELDS.len()],
-            series_overflow_reqs: [0; FILTERED_NET_SERIES_FIELDS.len()],
+            series_overflow_reqs: [0.0; FILTERED_NET_SERIES_FIELDS.len()],
         }
     }
 }
@@ -1887,14 +1876,14 @@ impl<'a> FilteredNetMaps<'a> {
         }
     }
 
-    fn mark_net_overflow(&mut self, idx: usize) {
+    fn mark_net_overflow(&mut self, idx: usize, w: f64) {
         self.net_overflow[idx] = true;
-        self.net_overflow_reqs[idx] += 1;
+        self.net_overflow_reqs[idx] += w;
     }
 
-    fn mark_series_overflow(&mut self, idx: usize) {
+    fn mark_series_overflow(&mut self, idx: usize, w: f64) {
         self.series_overflow[idx] = true;
-        self.series_overflow_reqs[idx] += 1;
+        self.series_overflow_reqs[idx] += w;
     }
 }
 
@@ -1905,13 +1894,13 @@ struct FilteredOriginMaps<'a> {
     pop: FastMap<(u8, Cow<'a, str>), OriginSlim>,
     oip: FastMap<(u8, Cow<'a, str>), FilteredOriginIp>,
     url: FastMap<(u8, Cow<'a, str>), OriginSlim>,
-    ost: FastMap<(u8, i64), i64>,
+    ost: FastMap<(u8, i64), f64>,
     s_overall_steps: Vec<i64>,
     s_overall: Vec<[Option<FilteredOriginSeriesAgg>; FILTERED_NET_STATUS_K]>,
     origin_overflow: [bool; FILTERED_ORIGIN_FIELDS.len()],
-    origin_overflow_reqs: [i64; FILTERED_ORIGIN_FIELDS.len()],
+    origin_overflow_reqs: [f64; FILTERED_ORIGIN_FIELDS.len()],
     series_overflow: [bool; FILTERED_ORIGIN_SERIES_FIELDS.len()],
-    series_overflow_reqs: [i64; FILTERED_ORIGIN_SERIES_FIELDS.len()],
+    series_overflow_reqs: [f64; FILTERED_ORIGIN_SERIES_FIELDS.len()],
 }
 
 impl<'a> FilteredOriginMaps<'a> {
@@ -1927,9 +1916,9 @@ impl<'a> FilteredOriginMaps<'a> {
             s_overall_steps: Vec::with_capacity(cap.min(128)),
             s_overall: Vec::with_capacity(cap.min(128)),
             origin_overflow: [false; FILTERED_ORIGIN_FIELDS.len()],
-            origin_overflow_reqs: [0; FILTERED_ORIGIN_FIELDS.len()],
+            origin_overflow_reqs: [0.0; FILTERED_ORIGIN_FIELDS.len()],
             series_overflow: [false; FILTERED_ORIGIN_SERIES_FIELDS.len()],
-            series_overflow_reqs: [0; FILTERED_ORIGIN_SERIES_FIELDS.len()],
+            series_overflow_reqs: [0.0; FILTERED_ORIGIN_SERIES_FIELDS.len()],
         }
     }
 
@@ -1950,14 +1939,14 @@ impl<'a> FilteredOriginMaps<'a> {
         }
     }
 
-    fn mark_origin_overflow(&mut self, idx: usize) {
+    fn mark_origin_overflow(&mut self, idx: usize, w: f64) {
         self.origin_overflow[idx] = true;
-        self.origin_overflow_reqs[idx] += 1;
+        self.origin_overflow_reqs[idx] += w;
     }
 
-    fn mark_series_overflow(&mut self, idx: usize) {
+    fn mark_series_overflow(&mut self, idx: usize, w: f64) {
         self.series_overflow[idx] = true;
-        self.series_overflow_reqs[idx] += 1;
+        self.series_overflow_reqs[idx] += w;
     }
 }
 
@@ -1972,14 +1961,14 @@ struct FilteredPerfMaps<'a> {
     url: FastMap<(u8, Cow<'a, str>), ElapsedAgg>,
     asn_i: FastMap<(u8, i64), ElapsedAgg>,
     asn: FastMap<(u8, Cow<'a, str>), ElapsedAgg>,
-    ttl_buckets: [[i64; 4]; FILTERED_NET_STATUS_K],
+    ttl_buckets: [[f64; 4]; FILTERED_NET_STATUS_K],
     waterfall: [Option<FilteredPerfWaterfall>; FILTERED_NET_STATUS_K],
     s_waterfall_steps: Vec<i64>,
     s_waterfall: Vec<[Option<FilteredPerfWaterfall>; FILTERED_NET_STATUS_K]>,
     perf_overflow: [bool; FILTERED_PERF_FIELDS.len()],
-    perf_overflow_reqs: [i64; FILTERED_PERF_FIELDS.len()],
+    perf_overflow_reqs: [f64; FILTERED_PERF_FIELDS.len()],
     series_overflow: [bool; FILTERED_PERF_SERIES_FIELDS.len()],
-    series_overflow_reqs: [i64; FILTERED_PERF_SERIES_FIELDS.len()],
+    series_overflow_reqs: [f64; FILTERED_PERF_SERIES_FIELDS.len()],
 }
 
 impl<'a> FilteredPerfMaps<'a> {
@@ -1989,14 +1978,14 @@ impl<'a> FilteredPerfMaps<'a> {
             url: FastMap::with_capacity_and_hasher(cap, Default::default()),
             asn_i: FastMap::with_capacity_and_hasher(cap.min(64), Default::default()),
             asn: FastMap::default(),
-            ttl_buckets: [[0; 4]; FILTERED_NET_STATUS_K],
+            ttl_buckets: [[0.0; 4]; FILTERED_NET_STATUS_K],
             waterfall: std::array::from_fn(|_| None),
             s_waterfall_steps: Vec::with_capacity(cap.min(128)),
             s_waterfall: Vec::with_capacity(cap.min(128)),
             perf_overflow: [false; FILTERED_PERF_FIELDS.len()],
-            perf_overflow_reqs: [0; FILTERED_PERF_FIELDS.len()],
+            perf_overflow_reqs: [0.0; FILTERED_PERF_FIELDS.len()],
             series_overflow: [false; FILTERED_PERF_SERIES_FIELDS.len()],
-            series_overflow_reqs: [0; FILTERED_PERF_SERIES_FIELDS.len()],
+            series_overflow_reqs: [0.0; FILTERED_PERF_SERIES_FIELDS.len()],
         }
     }
 
@@ -2017,14 +2006,14 @@ impl<'a> FilteredPerfMaps<'a> {
         }
     }
 
-    fn mark_perf_overflow(&mut self, idx: usize) {
+    fn mark_perf_overflow(&mut self, idx: usize, w: f64) {
         self.perf_overflow[idx] = true;
-        self.perf_overflow_reqs[idx] += 1;
+        self.perf_overflow_reqs[idx] += w;
     }
 
-    fn mark_series_overflow(&mut self, idx: usize) {
+    fn mark_series_overflow(&mut self, idx: usize, w: f64) {
         self.series_overflow[idx] = true;
-        self.series_overflow_reqs[idx] += 1;
+        self.series_overflow_reqs[idx] += w;
     }
 }
 
@@ -2133,10 +2122,10 @@ fn write_v3<'a>(
     let field_at = FIELD_DIMS.map(dim_at);
     let mut by_proto: FastMap<(i64, Cow<str>), Series> = FastMap::default();
     let mut by_asn: FastMap<(i64, i64), Series> = FastMap::default();
-    let mut header_bins: Vec<(i64, [i64; HEADER_BINS.len()])> = Vec::new();
+    let mut header_bins: Vec<(i64, [f64; HEADER_BINS.len()])> = Vec::new();
     let mut last_header_step: Option<(i64, usize)> = None;
-    let mut bot_bins: FastMap<(i64, Cow<str>), i64> = FastMap::default();
-    let mut conn_reuse_bins: Vec<(i64, [i64; CONN_REUSE_BINS.len()])> = Vec::new();
+    let mut bot_bins: FastMap<(i64, Cow<str>), f64> = FastMap::default();
+    let mut conn_reuse_bins: Vec<(i64, [f64; CONN_REUSE_BINS.len()])> = Vec::new();
     let mut last_conn_reuse_step: Option<(i64, usize)> = None;
     // `[status, asset_type, cache, encoding_norm, compressed, compressible, rule_version]`.
     type AssetStatusKey<'k> = (Option<i64>, &'k str, Cow<'k, str>, &'k str, bool, bool);
@@ -2155,7 +2144,7 @@ fn write_v3<'a>(
     let mut by_url: FastMap<Cow<str>, UrlAgg> = FastMap::default();
     let mut by_raw_asn_i: FastMap<i64, ElapsedAgg> = FastMap::default();
     let mut by_raw_asn: FastMap<Key<'a>, ElapsedAgg> = FastMap::default();
-    let mut ttl_buckets: [i64; 4] = [0; 4];
+    let mut ttl_buckets: [f64; 4] = [0.0; 4];
     let mut city_cells: PairedCityCells<'_> = FastMap::default();
     let mut quality = Quality::default();
     let mut quality_regions: FastMap<(&str, &str), Quality> = FastMap::default();
@@ -2268,7 +2257,8 @@ fn write_v3<'a>(
                     && r.asn.is_some_and(|ra| std::ptr::eq(ra, b))
                     && std::ptr::eq(*a, b)
         );
-        for i in r.live() {
+        for &i in &r.live_rows {
+            let w = r.row_weight(i);
             let marker = cell(source, i);
             if marker != previous_source {
                 previous_source = marker;
@@ -2347,19 +2337,19 @@ fn write_v3<'a>(
                     if let Some(p) = pop_single {
                         dims[*k]
                             .get_or_insert_mut(DimKey::K(Key::S(p)))
-                            .add(&n, false, false);
+                            .add(&n, false, false, w);
                     }
                 } else if fi == 0 {
                     for &key in &pop_keys {
                         dims[*k]
                             .get_or_insert_mut(DimKey::K(key))
-                            .add(&n, false, false);
+                            .add(&n, false, false, w);
                     }
                 } else if fi == 2 && edge_bool_is_redge {
                     if let Some(b) = edge {
                         edge_dims[usize::from(b)]
                             .get_or_insert_with(Dim::default)
-                            .add(&n, false, false);
+                            .add(&n, false, false, w);
                     }
                 } else if let Some(col) = col {
                     col.for_each_key(i, true, |key| {
@@ -2367,80 +2357,80 @@ fn write_v3<'a>(
                             if let Key::B(b) = key {
                                 edge_dims[usize::from(b)]
                                     .get_or_insert_with(Dim::default)
-                                    .add(&n, false, false);
+                                    .add(&n, false, false, w);
                                 return;
                             }
                         }
                         dims[*k]
                             .get_or_insert_mut(DimKey::K(key))
-                            .add(&n, false, false);
+                            .add(&n, false, false, w);
                     });
                 }
             }
             dims[country_at]
                 .get_or_insert_mut(DimKey::K(Key::S(n.country)))
-                .add(&n, false, false);
+                .add(&n, false, false, w);
             dims[asn_at]
                 .get_or_insert_mut(DimKey::K(Key::I(n.asn)))
-                .add(&n, false, true);
+                .add(&n, false, true, w);
             dims[city_at]
                 .get_or_insert_mut(DimKey::City(n.country, n.city))
-                .add(&n, true, false);
+                .add(&n, true, false, w);
             dims[proto_at]
                 .get_or_insert_mut(DimKey::K(Key::S(n.proto)))
-                .add(&n, false, false);
+                .add(&n, false, false, w);
 
             by_proto
                 .entry((step, Cow::Borrowed(n.proto)))
                 .or_default()
-                .add(&n, false);
-            by_asn.entry((step, n.asn)).or_default().add(&n, true);
+                .add(&n, false, w);
+            by_asn.entry((step, n.asn)).or_default().add(&n, true, w);
             if let Some(city) = city {
                 let (all, metro) = city_cells.entry((step, country, city)).or_default();
-                all.add(&n);
+                all.add(&n, w);
                 if n.metro.is_some() {
-                    metro.get_or_insert_with(MapCell::default).add(&n);
+                    metro.get_or_insert_with(MapCell::default).add(&n, w);
                 }
             }
 
-            quality.requests += 1;
+            quality.requests += w;
             if let Some(e) = tp_elapsed.filter(|e| *e > 0.0) {
-                quality.throughput.0 += body_opt.unwrap_or(0.0) * 8.0 / e;
-                quality.throughput.1 += 1;
+                quality.throughput.0 += (body_opt.unwrap_or(0.0) * 8.0 / e) * w;
+                quality.throughput.1 += w;
             }
             if let (Some(country), Some(region)) = (country, region) {
                 let q = quality_regions.entry((country, region)).or_default();
-                q.requests += 1;
+                q.requests += w;
                 if let Some(r) = n.rtt {
-                    q.rtt.0 += r;
-                    q.rtt.1 += 1;
+                    q.rtt.0 += r as f64 * w;
+                    q.rtt.1 += w;
                 }
             }
             let (client_ploss, client_rttvar) = (c.client_ploss.get(i), c.client_rttvar.get(i));
             if client_ploss.is_some() || client_rttvar.is_some() {
                 let q = quality_asns.entry(n.asn).or_default();
-                q.requests += 1;
+                q.requests += w;
                 if let Some(p) = client_ploss {
-                    q.ploss.0 += p;
-                    q.ploss.1 += 1;
+                    q.ploss.0 += p * w;
+                    q.ploss.1 += w;
                 }
                 if let Some(v) = client_rttvar {
-                    q.rttvar.0 += v;
-                    q.rttvar.1 += 1;
+                    q.rttvar.0 += v * w;
+                    q.rttvar.1 += w;
                 }
             }
 
             if let Some(h) = c.header.get(i) {
                 step_bin_slot(&mut header_bins, &mut last_header_step, step)[header_bin_idx(h)] +=
-                    1;
+                    w;
             }
             if let Some(cr) = c.conn_requests.get(i).filter(|&v| v.is_finite() && v > 0.0) {
                 step_bin_slot(&mut conn_reuse_bins, &mut last_conn_reuse_step, step)
-                    [conn_reuse_bin_idx(cr)] += 1;
+                    [conn_reuse_bin_idx(cr)] += w;
             }
             if let Some(sig) = cell(c.waf_sig, i) {
                 for_each_verified_bot(sig, |bot| {
-                    *bot_bins.entry((step, Cow::Borrowed(bot))).or_default() += 1;
+                    *bot_bins.entry((step, Cow::Borrowed(bot))).or_default() += w;
                 });
             }
 
@@ -2462,14 +2452,14 @@ fn write_v3<'a>(
             let (enc_norm, is_comp) = classify_encoding(encoding);
             let ttfb_ms = c.ttfb_ms.get(i).unwrap_or(0.0);
             let origin = c.origin_ms.get(i).unwrap_or(0.0);
-            let origin_req = i64::from(origin > 0.0);
+            let origin_req = if origin > 0.0 { w } else { 0.0 };
             let s = assets_by_status
                 .entry((status, asset_type, cache_key, enc_norm, is_comp, is_cmpr))
                 .or_default();
-            s.requests += 1;
-            s.bytes += body;
-            s.ttfb_ms += ttfb_ms;
-            s.origin_ms += origin;
+            s.requests += w;
+            s.bytes += body as f64 * w;
+            s.ttfb_ms += ttfb_ms * w;
+            s.origin_ms += origin * w;
             s.origin_requests += origin_req;
 
             let ottlb = cell(r.ottlb, i);
@@ -2487,7 +2477,7 @@ fn write_v3<'a>(
             by_transport
                 .entry(Cow::Borrowed(transport_proto))
                 .or_default()
-                .add(body, t_rtt, n.ploss, rate, raw_retrans);
+                .add(body, t_rtt, n.ploss, rate, raw_retrans, w);
             let conn_idx = match cell(connection, i) {
                 Some("tcp") => 0usize,
                 Some("quic") => 1usize,
@@ -2498,7 +2488,7 @@ fn write_v3<'a>(
                 .flatten();
             by_connection[conn_idx]
                 .get_or_insert_with(TransportBase::default)
-                .add_retrans(retrans);
+                .add_retrans(retrans, w);
             let day = ts.div_euclid(DAY_MS) * DAY_MS;
             let cache_cls_idx = cache_class_idx(cache_raw, cache_state_net);
             let (net_status, net_status_overflow) = match status_pivot {
@@ -2536,19 +2526,19 @@ fn write_v3<'a>(
                     .country
                     .entry((sid, n.country))
                     .or_default()
-                    .add_dim(&n, false);
+                    .add_dim(&n, false, w);
                 net_maps
                     .asn
                     .entry((sid, n.asn))
                     .or_default()
-                    .add_dim(&n, true);
+                    .add_dim(&n, true, w);
                 if pop_str_col.is_some() {
                     if let Some(p) = pop_single {
                         net_maps
                             .pop
                             .entry((sid, Cow::Borrowed(p)))
                             .or_default()
-                            .add_dim(&n);
+                            .add_dim(&n, w);
                     }
                 } else {
                     for key in &pop_keys {
@@ -2556,92 +2546,93 @@ fn write_v3<'a>(
                             .pop
                             .entry((sid, key.render()))
                             .or_default()
-                            .add_dim(&n);
+                            .add_dim(&n, w);
                     }
                 }
                 net_maps
                     .proto
                     .entry((sid, n.proto))
                     .or_default()
-                    .add_dim(&n, false);
+                    .add_dim(&n, false, w);
                 net_maps.q_overall[sid_idx]
                     .get_or_insert_with(FilteredNetBase::default)
-                    .add_q_overall(tp_elapsed, body_opt);
+                    .add_q_overall(tp_elapsed, body_opt, w);
                 if let (Some(country), Some(region)) = (country, region) {
                     net_maps
                         .q_region
                         .entry((sid, country, region))
                         .or_default()
-                        .add_q_region(n.rtt);
+                        .add_q_region(n.rtt, w);
                 }
                 if client_ploss.is_some() || client_rttvar.is_some() {
                     net_maps.q_asn.entry((sid, n.asn)).or_default().add_q_asn(
                         client_ploss,
                         client_rttvar,
                         n.as_name,
+                        w,
                     );
                 }
                 net_maps.t_overall[sid_idx]
                     .get_or_insert_with(FilteredNetRtt::default)
-                    .add_transport(body, t_rtt, n.ploss, rate, raw_retrans);
+                    .add_transport(body, t_rtt, n.ploss, rate, raw_retrans, w);
                 net_maps
                     .t_proto
                     .entry((sid, transport_proto))
                     .or_default()
-                    .add_transport(body, t_rtt, n.ploss, rate, raw_retrans);
+                    .add_transport(body, t_rtt, n.ploss, rate, raw_retrans, w);
                 net_maps.t_connection[sid_idx][conn_idx]
                     .get_or_insert_with(FilteredNetBase::default)
-                    .add_t_connection(retrans);
+                    .add_t_connection(retrans, w);
                 let step_idx = net_maps.s_overall_slot(step);
                 net_maps.s_overall[step_idx][sid_idx]
                     .get_or_insert_with(FilteredNetSeriesAgg::default)
-                    .add_series(&n, false);
+                    .add_series(&n, false, w);
                 net_maps
                     .s_asn
                     .entry((step, (sid, n.asn)))
                     .or_default()
-                    .add_series(&n, true);
+                    .add_series(&n, true, w);
                 if let Some(city) = city {
                     let (all, metro) = net_maps
                         .s_city
                         .entry((step, (sid, country, city)))
                         .or_default();
-                    all.add_map(&n);
+                    all.add_map(&n, w);
                     if n.metro.is_some() {
                         metro
                             .get_or_insert_with(FilteredNetSeriesAgg::default)
-                            .add_map(&n);
+                            .add_map(&n, w);
                     }
                 }
             } else if net_status_overflow {
-                net_maps.mark_net_overflow(0);
-                net_maps.mark_net_overflow(1);
+                net_maps.mark_net_overflow(0, w);
+                net_maps.mark_net_overflow(1, w);
                 if pop_str_col.is_some() {
                     if pop_single.is_some() {
-                        net_maps.mark_net_overflow(2);
+                        net_maps.mark_net_overflow(2, w);
                     }
                 } else {
                     for _ in &pop_keys {
-                        net_maps.mark_net_overflow(2);
+                        net_maps.mark_net_overflow(2, w);
                     }
                 }
-                net_maps.mark_net_overflow(3);
-                net_maps.mark_net_overflow(4);
+                net_maps.mark_net_overflow(3, w);
+                net_maps.mark_net_overflow(4, w);
                 if country.is_some() {
-                    net_maps.mark_net_overflow(5);
+                    net_maps.mark_net_overflow(5, w);
                 }
                 if client_ploss.is_some() || client_rttvar.is_some() {
-                    net_maps.mark_net_overflow(6);
+                    net_maps.mark_net_overflow(6, w);
                 }
-                net_maps.mark_net_overflow(7);
-                net_maps.mark_net_overflow(8);
-                net_maps.mark_net_overflow(9);
-                net_maps.mark_series_overflow(0);
-                net_maps.mark_series_overflow(1);
+                net_maps.mark_net_overflow(7, w);
+                net_maps.mark_net_overflow(8, w);
+                net_maps.mark_net_overflow(9, w);
+                net_maps.mark_series_overflow(0, w);
+                net_maps.mark_series_overflow(1, w);
                 if city.is_some() {
-                    net_maps.mark_series_overflow(2);
+                    net_maps.mark_series_overflow(2, w);
                     if n.metro.is_some() {
-                        net_maps.mark_series_overflow(3);
+                        net_maps.mark_series_overflow(3, w);
                     }
                 }
             }
@@ -2674,7 +2665,7 @@ fn write_v3<'a>(
                         if !pivot.values[idx].is_empty() {
                             let entry =
                                 status_entries[idx].get_or_insert_with(FilteredEntry::default);
-                            entry.agg.add(&n, elapsed, rate);
+                            entry.agg.add(&n, elapsed, rate, w);
                             entry.add_fv(
                                 day,
                                 step,
@@ -2687,13 +2678,14 @@ fn write_v3<'a>(
                                 tp_elapsed,
                                 &fv_caps[0],
                                 &mut filtered_state.fv_meta[0],
+                                w,
                             );
                         }
                     } else if pivot.truncated {
                         if status_filter_is_rstatus {
                             if let Some(s) = status {
                                 let entry = filtered_state.entries[0].entry(Key::I(s)).or_default();
-                                entry.agg.add(&n, elapsed, rate);
+                                entry.agg.add(&n, elapsed, rate, w);
                                 entry.add_fv(
                                     day,
                                     step,
@@ -2706,12 +2698,13 @@ fn write_v3<'a>(
                                     tp_elapsed,
                                     &fv_caps[0],
                                     &mut filtered_state.fv_meta[0],
+                                    w,
                                 );
                             }
                         } else {
                             col.for_each_key(i, true, |key| {
                                 let entry = filtered_state.entries[0].entry(key).or_default();
-                                entry.agg.add(&n, elapsed, rate);
+                                entry.agg.add(&n, elapsed, rate, w);
                                 entry.add_fv(
                                     day,
                                     step,
@@ -2724,6 +2717,7 @@ fn write_v3<'a>(
                                     tp_elapsed,
                                     &fv_caps[0],
                                     &mut filtered_state.fv_meta[0],
+                                    w,
                                 );
                             });
                         }
@@ -2732,7 +2726,7 @@ fn write_v3<'a>(
             } else if status_filter_is_rstatus {
                 if let Some(s) = status {
                     let entry = filtered_state.entries[0].entry(Key::I(s)).or_default();
-                    entry.agg.add(&n, elapsed, rate);
+                    entry.agg.add(&n, elapsed, rate, w);
                     entry.add_fv(
                         day,
                         step,
@@ -2745,12 +2739,13 @@ fn write_v3<'a>(
                         tp_elapsed,
                         &fv_caps[0],
                         &mut filtered_state.fv_meta[0],
+                        w,
                     );
                 }
             } else if let Some(col) = filter_cols[0] {
                 col.for_each_key(i, true, |key| {
                     let entry = filtered_state.entries[0].entry(key).or_default();
-                    entry.agg.add(&n, elapsed, rate);
+                    entry.agg.add(&n, elapsed, rate, w);
                     entry.add_fv(
                         day,
                         step,
@@ -2763,6 +2758,7 @@ fn write_v3<'a>(
                         tp_elapsed,
                         &fv_caps[0],
                         &mut filtered_state.fv_meta[0],
+                        w,
                     );
                 });
             }
@@ -2773,7 +2769,7 @@ fn write_v3<'a>(
                 if k == 2 && pop_filter_same {
                     if let Some(p) = pop_single {
                         let entry = filtered_state.entries[2].entry(Key::S(p)).or_default();
-                        entry.agg.add(&n, elapsed, rate);
+                        entry.agg.add(&n, elapsed, rate, w);
                         entry.add_fv(
                             day,
                             step,
@@ -2786,6 +2782,7 @@ fn write_v3<'a>(
                             tp_elapsed,
                             &fv_caps[2],
                             &mut filtered_state.fv_meta[2],
+                            w,
                         );
                     }
                     continue;
@@ -2793,7 +2790,7 @@ fn write_v3<'a>(
                 if k == 3 && country_is_plain {
                     if let Some(cv) = country.filter(|s| !s.is_empty()) {
                         let entry = filtered_state.entries[3].entry(Key::S(cv)).or_default();
-                        entry.agg.add(&n, elapsed, rate);
+                        entry.agg.add(&n, elapsed, rate, w);
                         entry.add_fv(
                             day,
                             step,
@@ -2806,6 +2803,7 @@ fn write_v3<'a>(
                             tp_elapsed,
                             &fv_caps[3],
                             &mut filtered_state.fv_meta[3],
+                            w,
                         );
                     }
                     continue;
@@ -2813,7 +2811,7 @@ fn write_v3<'a>(
                 if k == 4 && proto_is_filter_col {
                     if let Some(pv) = proto_non_empty {
                         let entry = filtered_state.entries[4].entry(Key::S(pv)).or_default();
-                        entry.agg.add(&n, elapsed, rate);
+                        entry.agg.add(&n, elapsed, rate, w);
                         entry.add_fv(
                             day,
                             step,
@@ -2826,6 +2824,7 @@ fn write_v3<'a>(
                             tp_elapsed,
                             &fv_caps[4],
                             &mut filtered_state.fv_meta[4],
+                            w,
                         );
                     }
                     continue;
@@ -2833,7 +2832,7 @@ fn write_v3<'a>(
                 if let Some(col) = filter_cols[k] {
                     col.for_each_key(i, true, |key| {
                         let entry = filtered_state.entries[k].entry(key).or_default();
-                        entry.agg.add(&n, elapsed, rate);
+                        entry.agg.add(&n, elapsed, rate, w);
                         entry.add_fv(
                             day,
                             step,
@@ -2846,6 +2845,7 @@ fn write_v3<'a>(
                             tp_elapsed,
                             &fv_caps[k],
                             &mut filtered_state.fv_meta[k],
+                            w,
                         );
                     });
                 }
@@ -2854,7 +2854,7 @@ fn write_v3<'a>(
                 if let Some(b) = edge {
                     let entry = filtered_state.edge_entries[usize::from(b)]
                         .get_or_insert_with(FilteredEntry::default);
-                    entry.agg.add(&n, elapsed, rate);
+                    entry.agg.add(&n, elapsed, rate, w);
                     entry.add_fv(
                         day,
                         step,
@@ -2867,6 +2867,7 @@ fn write_v3<'a>(
                         tp_elapsed,
                         &fv_caps[EDGE_ROLLUP_IDX],
                         &mut filtered_state.fv_meta[EDGE_ROLLUP_IDX],
+                        w,
                     );
                 }
             } else if let Some(col) = filter_cols[EDGE_ROLLUP_IDX] {
@@ -2874,7 +2875,7 @@ fn write_v3<'a>(
                     if edge_filter_no_nulls || a.is_valid(i) {
                         let entry = filtered_state.edge_entries[usize::from(a.value(i))]
                             .get_or_insert_with(FilteredEntry::default);
-                        entry.agg.add(&n, elapsed, rate);
+                        entry.agg.add(&n, elapsed, rate, w);
                         entry.add_fv(
                             day,
                             step,
@@ -2887,6 +2888,7 @@ fn write_v3<'a>(
                             tp_elapsed,
                             &fv_caps[EDGE_ROLLUP_IDX],
                             &mut filtered_state.fv_meta[EDGE_ROLLUP_IDX],
+                            w,
                         );
                     }
                 } else {
@@ -2899,7 +2901,7 @@ fn write_v3<'a>(
                                 .entry(key)
                                 .or_default()
                         };
-                        entry.agg.add(&n, elapsed, rate);
+                        entry.agg.add(&n, elapsed, rate, w);
                         entry.add_fv(
                             day,
                             step,
@@ -2912,6 +2914,7 @@ fn write_v3<'a>(
                             tp_elapsed,
                             &fv_caps[EDGE_ROLLUP_IDX],
                             &mut filtered_state.fv_meta[EDGE_ROLLUP_IDX],
+                            w,
                         );
                     });
                 }
@@ -2933,7 +2936,7 @@ fn write_v3<'a>(
                 if let Some(idx) = ct_idx {
                     let entry = filtered_state.content_type_entries[usize::from(idx)]
                         .get_or_insert_with(FilteredEntry::default);
-                    entry.agg.add(&n, elapsed, rate);
+                    entry.agg.add(&n, elapsed, rate, w);
                     entry.add_fv(
                         day,
                         step,
@@ -2946,6 +2949,7 @@ fn write_v3<'a>(
                         tp_elapsed,
                         &fv_caps[CONTENT_TYPE_ROLLUP_IDX],
                         &mut filtered_state.fv_meta[CONTENT_TYPE_ROLLUP_IDX],
+                        w,
                     );
                 }
             }
@@ -2961,34 +2965,34 @@ fn write_v3<'a>(
                     overhead: elapsed.zip(ottlb).map(|(e, l)| e - l),
                     obytes: c.obytes.get(i).map(|v| v.round() as i64),
                 };
-                origin_all.add_with_ottlb_slot(&o, ottlb_slot);
+                origin_all.add_with_ottlb_slot(&o, ottlb_slot, w);
                 origin_legs[leg_idx]
                     .get_or_insert_with(OriginSlim::default)
-                    .add(&o);
+                    .add(&o, w);
                 if pop_str_col.is_some() {
                     if let Some(p) = pop_single {
-                        origin_pops.entry(Cow::Borrowed(p)).or_default().add(&o);
+                        origin_pops.entry(Cow::Borrowed(p)).or_default().add(&o, w);
                     }
                 } else {
                     for key in &pop_keys {
-                        origin_pops.entry(key.render()).or_default().add(&o);
+                        origin_pops.entry(key.render()).or_default().add(&o, w);
                     }
                 }
                 if let Some(sid) = net_status {
                     let sid_idx = usize::from(sid);
                     origin_maps.overall[sid_idx]
                         .get_or_insert_with(Origin::default)
-                        .add_with_ottlb_slot(&o, ottlb_slot);
+                        .add_with_ottlb_slot(&o, ottlb_slot, w);
                     origin_maps.edge[sid_idx][leg_idx]
                         .get_or_insert_with(OriginSlim::default)
-                        .add(&o);
+                        .add(&o, w);
                     if pop_str_col.is_some() {
                         if let Some(p) = pop_single {
                             origin_maps
                                 .pop
                                 .entry((sid, Cow::Borrowed(p)))
                                 .or_default()
-                                .add(&o);
+                                .add(&o, w);
                         }
                     } else {
                         for key in &pop_keys {
@@ -2996,7 +3000,7 @@ fn write_v3<'a>(
                                 .pop
                                 .entry((sid, key.render()))
                                 .or_default()
-                                .add(&o);
+                                .add(&o, w);
                         }
                     }
                     if url_is_plain {
@@ -3005,7 +3009,7 @@ fn write_v3<'a>(
                                 .url
                                 .entry((sid, Cow::Borrowed(trimmed)))
                                 .or_default()
-                                .add(&o);
+                                .add(&o, w);
                         }
                     } else if let Some(col) = &url_col {
                         col.for_each_key(i, false, |key| {
@@ -3017,44 +3021,48 @@ fn write_v3<'a>(
                                 } else {
                                     Cow::Owned(trimmed.to_owned())
                                 };
-                                origin_maps.url.entry((sid, url_key)).or_default().add(&o);
+                                origin_maps
+                                    .url
+                                    .entry((sid, url_key))
+                                    .or_default()
+                                    .add(&o, w);
                             }
                         });
                     }
                     let step_idx = origin_maps.s_overall_slot(step);
                     origin_maps.s_overall[step_idx][sid_idx]
                         .get_or_insert_with(FilteredOriginSeriesAgg::default)
-                        .add(latency, o.miss);
+                        .add(latency, o.miss, w);
                 } else if net_status_overflow {
-                    origin_maps.mark_origin_overflow(0);
-                    origin_maps.mark_origin_overflow(1);
+                    origin_maps.mark_origin_overflow(0, w);
+                    origin_maps.mark_origin_overflow(1, w);
                     if pop_str_col.is_some() {
                         if pop_single.is_some() {
-                            origin_maps.mark_origin_overflow(2);
+                            origin_maps.mark_origin_overflow(2, w);
                         }
                     } else {
                         for _ in &pop_keys {
-                            origin_maps.mark_origin_overflow(2);
+                            origin_maps.mark_origin_overflow(2, w);
                         }
                     }
                     if url_is_plain {
                         if url.is_some_and(|u| !u.trim().is_empty()) {
-                            origin_maps.mark_origin_overflow(4);
+                            origin_maps.mark_origin_overflow(4, w);
                         }
                     } else if let Some(col) = &url_col {
                         col.for_each_key(i, false, |key| {
                             if !key.render().trim().is_empty() {
-                                origin_maps.mark_origin_overflow(4);
+                                origin_maps.mark_origin_overflow(4, w);
                             }
                         });
                     }
-                    origin_maps.mark_series_overflow(0);
+                    origin_maps.mark_series_overflow(0, w);
                 }
             }
             if let Some(ost) = n.ost {
                 if let Some(sid) = net_status {
                     let ost_bucket = if (100..=599).contains(&ost) { ost } else { -1 };
-                    *origin_maps.ost.entry((sid, ost_bucket)).or_default() += 1;
+                    *origin_maps.ost.entry((sid, ost_bucket)).or_default() += w;
                     if let Some((a, no_nulls)) = oip_str_col {
                         if no_nulls || a.is_valid(i) {
                             let s = a.value(i);
@@ -3063,7 +3071,7 @@ fn write_v3<'a>(
                                     .oip
                                     .entry((sid, Cow::Borrowed(s)))
                                     .or_default()
-                                    .add(ost, origin_lat);
+                                    .add(ost, origin_lat, w);
                             }
                         }
                     } else if let Some(col) = &field_cols[1] {
@@ -3074,24 +3082,24 @@ fn write_v3<'a>(
                                     .oip
                                     .entry((sid, rendered))
                                     .or_default()
-                                    .add(ost, origin_lat);
+                                    .add(ost, origin_lat, w);
                             }
                         });
                     }
                 } else if net_status_overflow {
-                    origin_maps.mark_origin_overflow(5);
+                    origin_maps.mark_origin_overflow(5, w);
                     if let Some((a, no_nulls)) = oip_str_col {
                         if no_nulls || a.is_valid(i) {
                             let s = a.value(i);
                             if !s.is_empty() && s != "-" {
-                                origin_maps.mark_origin_overflow(3);
+                                origin_maps.mark_origin_overflow(3, w);
                             }
                         }
                     } else if let Some(col) = &field_cols[1] {
                         col.for_each_key(i, true, |key| {
                             let rendered = key.render();
                             if !rendered.is_empty() && rendered != "-" {
-                                origin_maps.mark_origin_overflow(3);
+                                origin_maps.mark_origin_overflow(3, w);
                             }
                         });
                     }
@@ -3114,15 +3122,15 @@ fn write_v3<'a>(
                 }
             };
             let s = &mut origin_series[os_idx].1[leg_idx];
-            s.requests += 1;
+            s.requests += w;
             if let Some((v, slot)) = origin_lat {
-                s.lat.add_slot(v, slot);
+                s.lat.add_slot_weight(v, slot, w);
                 if n.cache.outcome == Outcome::Miss {
-                    s.miss += 1;
+                    s.miss += w;
                 }
             }
             if let Some((v, slot)) = n.lat[4] {
-                s.ottlb.add_slot(v, slot);
+                s.ottlb.add_slot_weight(v, slot, w);
             }
             if url_is_plain {
                 if let Some(u) = url {
@@ -3135,7 +3143,7 @@ fn write_v3<'a>(
                     by_url
                         .entry(url_key)
                         .or_default()
-                        .add(origin_lat, elapsed_lat);
+                        .add(origin_lat, elapsed_lat, w);
                 }
             } else if let Some(col) = &url_col {
                 col.for_each_key(i, false, |key| {
@@ -3149,20 +3157,20 @@ fn write_v3<'a>(
                     by_url
                         .entry(url_key)
                         .or_default()
-                        .add(origin_lat, elapsed_lat);
+                        .add(origin_lat, elapsed_lat, w);
                 });
             }
             if asn_is_plain {
                 if let Some(a) = raw_asn {
-                    by_raw_asn_i.entry(a).or_default().add(elapsed_lat);
+                    by_raw_asn_i.entry(a).or_default().add(elapsed_lat, w);
                 }
             } else if let Some(col) = &asn_col {
                 col.for_each_key(i, false, |key| {
-                    by_raw_asn.entry(key).or_default().add(elapsed_lat);
+                    by_raw_asn.entry(key).or_default().add(elapsed_lat, w);
                 });
             }
             if let Some(ttl) = c.ttl.get(i) {
-                ttl_buckets[ttl_bucket_idx(ttl)] += 1;
+                ttl_buckets[ttl_bucket_idx(ttl)] += w;
             }
             if let Some(sid) = net_status {
                 let sid_idx = usize::from(sid);
@@ -3173,7 +3181,7 @@ fn write_v3<'a>(
                                 .url
                                 .entry((sid, Cow::Borrowed(trimmed)))
                                 .or_default()
-                                .add(elapsed_lat);
+                                .add(elapsed_lat, w);
                         }
                     } else if let Some(col) = &url_col {
                         col.for_each_key(i, false, |key| {
@@ -3189,7 +3197,7 @@ fn write_v3<'a>(
                                     .url
                                     .entry((sid, url_key))
                                     .or_default()
-                                    .add(elapsed_lat);
+                                    .add(elapsed_lat, w);
                             }
                         });
                     }
@@ -3199,7 +3207,7 @@ fn write_v3<'a>(
                                 .asn_i
                                 .entry((sid, a))
                                 .or_default()
-                                .add(elapsed_lat);
+                                .add(elapsed_lat, w);
                         }
                     } else if let Some(col) = &asn_col {
                         col.for_each_key(i, false, |key| {
@@ -3209,55 +3217,55 @@ fn write_v3<'a>(
                                     .asn
                                     .entry((sid, rendered))
                                     .or_default()
-                                    .add(elapsed_lat);
+                                    .add(elapsed_lat, w);
                             }
                         });
                     }
                 }
                 if let Some(ttl) = c.ttl.get(i) {
-                    perf_maps.ttl_buckets[sid_idx][ttl_bucket_idx(ttl)] += 1;
+                    perf_maps.ttl_buckets[sid_idx][ttl_bucket_idx(ttl)] += w;
                 }
                 if let (Some(t), Some(e)) = (ttfb, elapsed) {
                     let no_origin = n.cache.no_origin();
                     perf_maps.waterfall[sid_idx]
                         .get_or_insert_with(FilteredPerfWaterfall::default)
-                        .add(t, e, ottfb, ottlb, no_origin);
+                        .add(t, e, ottfb, ottlb, no_origin, w);
                     let step_idx = perf_maps.s_waterfall_slot(step);
                     perf_maps.s_waterfall[step_idx][sid_idx]
                         .get_or_insert_with(FilteredPerfWaterfall::default)
-                        .add(t, e, ottfb, ottlb, no_origin);
+                        .add(t, e, ottfb, ottlb, no_origin, w);
                 }
             } else if net_status_overflow {
                 if elapsed_lat.is_some() {
                     if url_is_plain {
                         if url.is_some_and(|u| !u.trim().is_empty()) {
-                            perf_maps.mark_perf_overflow(0);
+                            perf_maps.mark_perf_overflow(0, w);
                         }
                     } else if let Some(col) = &url_col {
                         col.for_each_key(i, false, |key| {
                             if !key.render().trim().is_empty() {
-                                perf_maps.mark_perf_overflow(0);
+                                perf_maps.mark_perf_overflow(0, w);
                             }
                         });
                     }
                     if asn_is_plain {
                         if raw_asn.is_some() {
-                            perf_maps.mark_perf_overflow(1);
+                            perf_maps.mark_perf_overflow(1, w);
                         }
                     } else if let Some(col) = &asn_col {
                         col.for_each_key(i, false, |key| {
                             if !key.render().is_empty() {
-                                perf_maps.mark_perf_overflow(1);
+                                perf_maps.mark_perf_overflow(1, w);
                             }
                         });
                     }
                 }
                 if c.ttl.get(i).is_some() {
-                    perf_maps.mark_perf_overflow(2);
+                    perf_maps.mark_perf_overflow(2, w);
                 }
                 if ttfb.is_some() && elapsed.is_some() {
-                    perf_maps.mark_perf_overflow(3);
-                    perf_maps.mark_series_overflow(0);
+                    perf_maps.mark_perf_overflow(3, w);
+                    perf_maps.mark_series_overflow(0, w);
                 }
             }
 
@@ -3300,7 +3308,7 @@ fn write_v3<'a>(
                 }
             }
         }
-        let total: i64 = values.iter().map(|(_, d)| d.requests).sum();
+        let total: f64 = values.iter().map(|(_, d)| d.requests).sum();
         let truncated = values.len() > DIM_K;
         let kept: Vec<(Cow<'a, str>, Dim<'a>)> = if values.len() <= DIM_K {
             let mut ranked: Vec<(Cow<'a, str>, Dim<'a>)> = values
@@ -3309,13 +3317,14 @@ fn write_v3<'a>(
                 .collect();
             rank(
                 &mut ranked,
-                |a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(&b.0)),
+                |a, b| cmp_f64_desc(a.1.requests, b.1.requests).then_with(|| a.0.cmp(&b.0)),
                 DIM_K,
             );
             ranked
         } else {
-            let mut counts: Vec<i64> = values.iter().map(|(_, d)| d.requests).collect();
-            let (_, &mut cutoff, _) = counts.select_nth_unstable_by(DIM_K - 1, |a, b| b.cmp(a));
+            let mut counts: Vec<f64> = values.iter().map(|(_, d)| d.requests).collect();
+            let (_, &mut cutoff, _) =
+                counts.select_nth_unstable_by(DIM_K - 1, |a, b| cmp_f64_desc(*a, *b));
             let mut ranked: Vec<(Cow<'a, str>, Dim<'a>)> = values
                 .into_iter()
                 .filter(|(_, d)| d.requests >= cutoff)
@@ -3323,7 +3332,7 @@ fn write_v3<'a>(
                 .collect();
             rank(
                 &mut ranked,
-                |a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(&b.0)),
+                |a, b| cmp_f64_desc(a.1.requests, b.1.requests).then_with(|| a.0.cmp(&b.0)),
                 DIM_K,
             );
             ranked
@@ -3340,33 +3349,33 @@ fn write_v3<'a>(
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(dim)),
                 (C::Value, V::S(value)),
-                (C::Requests, V::I(d.requests)),
-                (C::CacheStateV2Requests, V::I(d.requests)),
-                (C::Errors, V::I(d.errors)),
-                (C::CacheHits, V::I(d.hits)),
-                (C::MissRequests, V::I(d.misses)),
-                (C::RespBytesSum, V::I(d.bytes)),
+                (C::Requests, V::F(d.requests)),
+                (C::CacheStateV2Requests, V::F(d.requests)),
+                (C::Errors, V::F(d.errors)),
+                (C::CacheHits, V::F(d.hits)),
+                (C::MissRequests, V::F(d.misses)),
+                (C::RespBytesSum, V::F(d.bytes)),
                 (C::LatUsSum, V::F(d.lat.0)),
-                (C::LatUsCount, V::I(d.lat.1)),
-                (C::Ost5xxCount, V::I(d.ost5)),
-                (C::OstTotalCount, V::I(d.ost)),
-                (C::RttSum, V::I(d.rtt.0)),
-                (C::RttCount, V::I(d.rtt.1)),
+                (C::LatUsCount, V::F(d.lat.1)),
+                (C::Ost5xxCount, V::F(d.ost5)),
+                (C::OstTotalCount, V::F(d.ost)),
+                (C::RttSum, V::F(d.rtt.0)),
+                (C::RttCount, V::F(d.rtt.1)),
                 (C::PlossSum, V::F(d.ploss.0)),
-                (C::PlossCount, V::I(d.ploss.1)),
-                (C::Status5xx, V::I(d.s5)),
+                (C::PlossCount, V::F(d.ploss.1)),
+                (C::Status5xx, V::F(d.s5)),
                 (C::CwndSum, V::F(d.cwnd.0)),
-                (C::CwndCount, V::I(d.cwnd.1)),
+                (C::CwndCount, V::F(d.cwnd.1)),
                 (C::RttvarSum, V::F(d.rttvar.0)),
-                (C::RttvarCount, V::I(d.rttvar.1)),
-                (C::RetransCount, V::I(d.retrans)),
+                (C::RttvarCount, V::F(d.rttvar.1)),
+                (C::RetransCount, V::F(d.retrans)),
                 (C::Label, opt_s(d.label)),
             ]);
             if let Some((la, lo, n)) = d.geo {
                 row.extend_from_slice(&[
                     (C::LatSum, V::F(la)),
                     (C::LonSum, V::F(lo)),
-                    (C::GeoCount, V::I(n)),
+                    (C::GeoCount, V::F(n)),
                 ]);
             }
             push_hist_bufs(&mut row, &dim_cols, &hist_bufs[..4]);
@@ -3393,7 +3402,7 @@ fn write_v3<'a>(
             dh.merge(sh);
         }
     }
-    let total: i64 = overall.values().map(|s| s.requests).sum();
+    let total: f64 = overall.values().map(|s| s.requests).sum();
     push_total(out, bucket, "series5", "overall", total, false);
     for (step, s) in &overall {
         series_row(out, *step, "overall", "", s, &mut hist_bufs);
@@ -3452,7 +3461,7 @@ fn write_v3<'a>(
             }
         };
         for (li, s) in by_leg.iter().enumerate() {
-            if s.requests > 0 {
+            if s.requests > 0.0 {
                 let into = &mut dst[li];
                 into.requests += s.requests;
                 into.miss += s.miss;
@@ -3462,19 +3471,18 @@ fn write_v3<'a>(
         }
     }
     for (name, mut series) in [("series5", origin_series5), ("series1", origin_series)] {
-        let mut leg_totals = [0i64; ORIGIN_LEGS.len()];
+        let mut leg_totals = [0.0f64; ORIGIN_LEGS.len()];
         for (_, by_leg) in &series {
             for (li, s) in by_leg.iter().enumerate() {
                 leg_totals[li] += s.requests;
             }
         }
-        let total: i64 = leg_totals.iter().sum();
+        let total: f64 = leg_totals.iter().sum();
         let mut leg_order: Vec<usize> = (0..ORIGIN_LEGS.len())
-            .filter(|&li| leg_totals[li] > 0)
+            .filter(|&li| leg_totals[li] > 0.0)
             .collect();
         leg_order.sort_unstable_by(|&a, &b| {
-            leg_totals[b]
-                .cmp(&leg_totals[a])
+            cmp_f64_desc(leg_totals[a], leg_totals[b])
                 .then_with(|| ORIGIN_LEGS[a].cmp(ORIGIN_LEGS[b]))
         });
         series.sort_unstable_by_key(|(step, _)| *step);
@@ -3483,7 +3491,7 @@ fn write_v3<'a>(
             let value = ORIGIN_LEGS[li];
             for (step, by_leg) in &series {
                 let s = &by_leg[li];
-                if s.requests == 0 {
+                if s.requests == 0.0 {
                     continue;
                 }
                 for (h, buf) in [&s.lat, &s.ottlb].into_iter().zip(&mut hist_bufs) {
@@ -3496,9 +3504,9 @@ fn write_v3<'a>(
                     (C::Bucket, V::I(*step)),
                     (C::FieldName, V::S("origin")),
                     (C::Value, V::S(value)),
-                    (C::Requests, V::I(s.requests)),
-                    (C::CacheStateV2Requests, V::I(s.requests)),
-                    (C::MissRequests, V::I(s.miss)),
+                    (C::Requests, V::F(s.requests)),
+                    (C::CacheStateV2Requests, V::F(s.requests)),
+                    (C::MissRequests, V::F(s.miss)),
                 ]);
                 push_hist_bufs(&mut row, &[C::TtfbHist, C::OttlbHist], &hist_bufs[..2]);
                 out.push(row.as_slice());
@@ -3515,7 +3523,7 @@ fn write_v3<'a>(
             (C::Bucket, V::I(*step)),
             (C::FieldName, V::S("verified_bot")),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(*n)),
+            (C::Requests, V::F(*n)),
         ]);
     }
     emit_fixed_bins(out, bucket, "conn_reuse", &CONN_REUSE_BINS, conn_reuse_bins);
@@ -3539,7 +3547,7 @@ fn write_v3<'a>(
         a.origin_ms += s.origin_ms;
         a.origin_requests += s.origin_requests;
     }
-    let total: i64 = assets.values().map(|a| a.requests).sum();
+    let total: f64 = assets.values().map(|a| a.requests).sum();
     let truncated = assets.len() > DIM_K;
     let kept = top_asset_keys(&assets, DIM_K, |k| {
         serde_json::to_string(&(
@@ -3560,17 +3568,17 @@ fn write_v3<'a>(
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("asset")),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(a.requests)),
-            (C::RespBytesSum, V::I(a.bytes)),
+            (C::Requests, V::F(a.requests)),
+            (C::RespBytesSum, V::F(a.bytes)),
             (C::TtfbSum, V::F(a.ttfb_ms)),
             (C::OriginWaitSum, V::F(a.origin_ms)),
-            (C::OriginRequests, V::I(a.origin_requests)),
+            (C::OriginRequests, V::F(a.origin_requests)),
         ]);
     }
     drop(kept);
     drop(assets);
 
-    let status_total: i64 = assets_by_status.values().map(|a| a.requests).sum();
+    let status_total: f64 = assets_by_status.values().map(|a| a.requests).sum();
     let status_truncated = assets_by_status.len() > ASSET_STATUS_K;
     let status_kept = top_asset_keys(&assets_by_status, ASSET_STATUS_K, |k| {
         serde_json::to_string(&(
@@ -3599,11 +3607,11 @@ fn write_v3<'a>(
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("asset_status")),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(a.requests)),
-            (C::RespBytesSum, V::I(a.bytes)),
+            (C::Requests, V::F(a.requests)),
+            (C::RespBytesSum, V::F(a.bytes)),
             (C::TtfbSum, V::F(a.ttfb_ms)),
             (C::OriginWaitSum, V::F(a.origin_ms)),
-            (C::OriginRequests, V::I(a.origin_requests)),
+            (C::OriginRequests, V::F(a.origin_requests)),
         ]);
     }
     drop(status_kept);
@@ -3663,7 +3671,7 @@ fn write_v3<'a>(
         false,
     );
     origin_all.push(out, bucket, "overall", "", &mut origin_bufs);
-    let origin_total: i64 = origin_legs.iter().flatten().map(|o| o.requests).sum();
+    let origin_total: f64 = origin_legs.iter().flatten().map(|o| o.requests).sum();
     let mut origin_kept: Vec<(&'static str, &OriginSlim)> = ORIGIN_LEGS
         .iter()
         .zip(&origin_legs)
@@ -3671,7 +3679,7 @@ fn write_v3<'a>(
         .collect();
     rank(
         &mut origin_kept,
-        |a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(b.0)),
+        |a, b| cmp_f64_desc(a.1.requests, b.1.requests).then_with(|| a.0.cmp(b.0)),
         DIM_K,
     );
     push_total(out, bucket, "origin", "edge", origin_total, false);
@@ -3685,13 +3693,13 @@ fn write_v3<'a>(
     }
 
     let mut url_bufs: [Vec<u8>; 2] = Default::default();
-    let (kept_urls, url_total, url_truncated) = top_urls(by_url, URL_K, 5);
+    let (kept_urls, url_total, url_truncated) = top_urls(by_url, URL_K, 5.0);
     push_total(out, bucket, "urls", "url", url_total, url_truncated);
     for (value, u) in &kept_urls {
         u.push(out, bucket, "url", value, &mut url_bufs);
     }
     if by_raw_asn.is_empty() {
-        let (kept_asns, asn_total, asn_truncated) = top_urls_i64(by_raw_asn_i, DIM_K, 10);
+        let (kept_asns, asn_total, asn_truncated) = top_urls_i64(by_raw_asn_i, DIM_K, 10.0);
         push_total(out, bucket, "urls", "asn", asn_total, asn_truncated);
         for (value, u) in &kept_asns {
             u.push(out, bucket, "asn", value, &mut url_bufs[1]);
@@ -3716,17 +3724,17 @@ fn write_v3<'a>(
         for (k, v) in by_raw_asn {
             merge_into(k.render(), v);
         }
-        let (kept_asns, asn_total, asn_truncated) = top_elapsed(by_raw_asn_str, DIM_K, 10);
+        let (kept_asns, asn_total, asn_truncated) = top_elapsed(by_raw_asn_str, DIM_K, 10.0);
         push_total(out, bucket, "urls", "asn", asn_total, asn_truncated);
         for (value, u) in &kept_asns {
             u.push(out, bucket, "asn", value, &mut url_bufs[1]);
         }
     }
-    let ttl_total: i64 = ttl_buckets.iter().sum();
+    let ttl_total: f64 = ttl_buckets.iter().sum();
     push_total(out, bucket, "urls", "ttl_bucket", ttl_total, false);
     for (idx, value) in TTL_BUCKET_ORDER {
         let n = ttl_buckets[idx];
-        if n == 0 {
+        if n == 0.0 {
             continue;
         }
         out.push(&[
@@ -3734,8 +3742,8 @@ fn write_v3<'a>(
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("ttl_bucket")),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(n)),
-            (C::CacheStateV2Requests, V::I(n)),
+            (C::Requests, V::F(n)),
+            (C::CacheStateV2Requests, V::F(n)),
         ]);
     }
 
@@ -3784,7 +3792,7 @@ fn write_filtered_rollups(filtered_state: &FilteredState<'_>, bucket: i64, out: 
     let mut hist_bufs: [Vec<u8>; 5] = Default::default();
     for (k, &field) in FILTERED_ROLLUP_FIELDS.iter().enumerate() {
         let map = &filtered_state.entries[k];
-        let mut total: i64 = map.values().map(|e| e.agg.requests).sum();
+        let mut total: f64 = map.values().map(|e| e.agg.requests).sum();
         let mut count = map.len();
         let mut ranked_items: Vec<(Cow<'_, str>, &FilteredAgg)> =
             map.iter().map(|(&key, e)| (key.render(), &e.agg)).collect();
@@ -3816,7 +3824,7 @@ fn write_filtered_rollups(filtered_state: &FilteredState<'_>, bucket: i64, out: 
         let truncated = count > cap;
         rank(
             &mut ranked_items,
-            |a, b| b.1.requests.cmp(&a.1.requests).then_with(|| a.0.cmp(&b.0)),
+            |a, b| cmp_f64_desc(a.1.requests, b.1.requests).then_with(|| a.0.cmp(&b.0)),
             cap,
         );
         push_total(out, bucket, "filtered_rollups", field, total, truncated);
@@ -3880,7 +3888,7 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
                     1 => {
                         for (bkt, dv) in &entry.days {
                             for (ci, &reqs) in dv.shield.iter().enumerate() {
-                                if reqs > 0 {
+                                if reqs > 0.0 {
                                     flat.entry((*bkt, (fv, ci as u8))).or_default().requests +=
                                         reqs;
                                 }
@@ -3890,7 +3898,7 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
                     2 => {
                         for (bkt, counts) in &entry.steps {
                             for (pi, &reqs) in counts.iter().enumerate() {
-                                if reqs > 0 {
+                                if reqs > 0.0 {
                                     flat.entry((*bkt, (fv, pi as u8))).or_default().requests +=
                                         reqs;
                                 }
@@ -3900,7 +3908,7 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
                     3 => {
                         for (bkt, dv) in &entry.days {
                             for (ti, &reqs) in dv.tls.iter().enumerate() {
-                                if reqs > 0 {
+                                if reqs > 0.0 {
                                     flat.entry((*bkt, (fv, ti as u8))).or_default().requests +=
                                         reqs;
                                 }
@@ -3910,7 +3918,7 @@ fn write_filtered_value(mut filtered_state: FilteredState<'_>, bucket: i64, out:
                     4 => {
                         for (bkt, dv) in &entry.days {
                             for (ii, &reqs) in dv.ipv6.iter().enumerate() {
-                                if reqs > 0 {
+                                if reqs > 0.0 {
                                     flat.entry((*bkt, (fv, ii as u8))).or_default().requests +=
                                         reqs;
                                 }
@@ -3953,10 +3961,10 @@ fn emit_filtered_net_field<K, T>(
     field: &str,
     items: impl IntoIterator<Item = (K, T)>,
     overflow: bool,
-    overflow_reqs: i64,
+    overflow_reqs: f64,
     hist_bufs: &mut [Vec<u8>; 2],
     arena: &mut String,
-    requests: impl Fn(&T) -> i64,
+    requests: impl Fn(&T) -> f64,
     push: impl Fn(&T, &mut Out, i64, &str, &str, &mut [Vec<u8>; 2]),
     format_key: impl Fn(&K, &mut String),
 ) {
@@ -3990,7 +3998,7 @@ fn emit_filtered_net_series_field<'a, R, K: Copy + Eq + std::hash::Hash>(
     rows: &[R],
     extract: impl Fn(&R) -> Option<(i64, K, &FilteredNetSeriesAgg<'a>)>,
     overflow: bool,
-    overflow_reqs: i64,
+    overflow_reqs: f64,
     rtt_buf: &mut Vec<u8>,
     arena: &mut String,
     format_key: impl Fn(&K, &mut String),
@@ -4259,9 +4267,9 @@ fn emit_filtered_origin_field<K, T>(
     field: &str,
     items: impl IntoIterator<Item = (K, T)>,
     overflow: bool,
-    overflow_reqs: i64,
+    overflow_reqs: f64,
     arena: &mut String,
-    requests: impl Fn(&T) -> i64,
+    requests: impl Fn(&T) -> f64,
     mut push: impl FnMut(&T, &mut Out, i64, &str, &str),
     format_key: impl Fn(&K, &mut String),
 ) {
@@ -4290,13 +4298,13 @@ fn emit_filtered_origin_urls<'a>(
     bucket: i64,
     url_map: FastMap<(u8, Cow<'a, str>), OriginSlim>,
     statuses: &[String],
-    overflow: (bool, i64),
+    overflow: (bool, f64),
     lat_buf: &mut Vec<u8>,
     arena: &mut String,
 ) {
-    const MIN_REQUESTS: i64 = 5;
+    const MIN_REQUESTS: f64 = 5.0;
     let keep = filtered_origin_cap("status:url");
-    let total: i64 = url_map.values().map(|u| u.requests).sum();
+    let total: f64 = url_map.values().map(|u| u.requests).sum();
     let truncated = url_map.len() > keep;
     arena.clear();
     let mut items: Vec<(OriginSlim, usize, usize)> = Vec::with_capacity(url_map.len());
@@ -4308,15 +4316,12 @@ fn emit_filtered_origin_urls<'a>(
     let kept_indices: Vec<usize> = if items.len() <= keep {
         let mut order: Vec<usize> = (0..items.len()).collect();
         order.sort_unstable_by(|&i, &j| {
-            items[j]
-                .0
-                .requests
-                .cmp(&items[i].0.requests)
+            cmp_f64_desc(items[i].0.requests, items[j].0.requests)
                 .then_with(|| arena[items[i].1..items[i].2].cmp(&arena[items[j].1..items[j].2]))
         });
         order
     } else {
-        let metrics: Vec<(i64, i64)> = items
+        let metrics: Vec<(f64, i64)> = items
             .iter()
             .map(|(u, _, _)| {
                 let t_max = if u.lat.is_empty() { 0 } else { u.lat.max() };
@@ -4345,7 +4350,7 @@ fn emit_filtered_origin_urls<'a>(
                 b_elig
                     .cmp(&a_elig)
                     .then_with(|| b.1.cmp(&a.1))
-                    .then_with(|| b.0.cmp(&a.0))
+                    .then_with(|| cmp_f64_desc(a.0, b.0))
                     .then_with(|| arena[items[i].1..items[i].2].cmp(&arena[items[j].1..items[j].2]))
             };
             if limit > 0 && limit < order.len() {
@@ -4361,7 +4366,7 @@ fn emit_filtered_origin_urls<'a>(
             let cmp = |&i: &usize, &j: &usize| {
                 let a = metrics[i];
                 let b = metrics[j];
-                b.0.cmp(&a.0)
+                cmp_f64_desc(a.0, b.0)
                     .then_with(|| b.1.cmp(&a.1))
                     .then_with(|| arena[items[i].1..items[i].2].cmp(&arena[items[j].1..items[j].2]))
             };
@@ -4374,10 +4379,7 @@ fn emit_filtered_origin_urls<'a>(
         }
         let mut kept: Vec<usize> = (0..items.len()).filter(|&i| selected[i]).collect();
         kept.sort_unstable_by(|&i, &j| {
-            items[j]
-                .0
-                .requests
-                .cmp(&items[i].0.requests)
+            cmp_f64_desc(items[i].0.requests, items[j].0.requests)
                 .then_with(|| arena[items[i].1..items[i].2].cmp(&arena[items[j].1..items[j].2]))
         });
         kept
@@ -4522,8 +4524,8 @@ fn write_filtered_origin(origin_maps: FilteredOriginMaps<'_>, bucket: i64, out: 
                 (C::Bucket, V::I(bkt)),
                 (C::FieldName, V::S(field)),
                 (C::Value, V::S(val)),
-                (C::Requests, V::I(n)),
-                (C::Count, V::I(n)),
+                (C::Requests, V::F(n)),
+                (C::Count, V::F(n)),
             ]);
         },
         |&(sid, code), buf| append_json_pair_i64(buf, s(sid), code),
@@ -4563,8 +4565,8 @@ fn emit_filtered_perf_elapsed<K>(
     bucket: i64,
     field: &str,
     items_iter: impl IntoIterator<Item = (K, ElapsedAgg)>,
-    min_requests: i64,
-    overflow: (bool, i64),
+    min_requests: f64,
+    overflow: (bool, f64),
     elapsed_buf: &mut Vec<u8>,
     arena: &mut String,
     format_key: impl Fn(&K, &mut String),
@@ -4572,7 +4574,7 @@ fn emit_filtered_perf_elapsed<K>(
     let keep = filtered_perf_cap(field);
     arena.clear();
     let mut items: Vec<(ElapsedAgg, usize, usize)> = Vec::new();
-    let mut total: i64 = 0;
+    let mut total: f64 = 0.0;
     for (k, u) in items_iter {
         total += u.requests;
         let start = arena.len();
@@ -4583,15 +4585,12 @@ fn emit_filtered_perf_elapsed<K>(
     let kept_indices: Vec<usize> = if items.len() <= keep {
         let mut order: Vec<usize> = (0..items.len()).collect();
         order.sort_unstable_by(|&i, &j| {
-            items[j]
-                .0
-                .requests
-                .cmp(&items[i].0.requests)
+            cmp_f64_desc(items[i].0.requests, items[j].0.requests)
                 .then_with(|| arena[items[i].1..items[i].2].cmp(&arena[items[j].1..items[j].2]))
         });
         order
     } else {
-        let metrics: Vec<(i64, i64, i64)> = items
+        let metrics: Vec<(f64, i64, i64)> = items
             .iter()
             .map(|(u, _, _)| {
                 let e_max = if u.elapsed.is_empty() {
@@ -4599,11 +4598,11 @@ fn emit_filtered_perf_elapsed<K>(
                 } else {
                     u.elapsed.max()
                 };
-                let e_cnt = u.elapsed.count();
-                let e_avg = if e_cnt == 0 {
+                let e_cnt = u.elapsed.count_f64();
+                let e_avg = if e_cnt == 0.0 {
                     0
                 } else {
-                    (u.elapsed_sum / e_cnt as f64) as i64
+                    (u.elapsed_sum / e_cnt) as i64
                 };
                 (u.requests, e_max, e_avg)
             })
@@ -4637,7 +4636,7 @@ fn emit_filtered_perf_elapsed<K>(
                     b_elig
                         .cmp(&a_elig)
                         .then(ord)
-                        .then_with(|| b.0.cmp(&a.0))
+                        .then_with(|| cmp_f64_desc(a.0, b.0))
                         .then_with(|| {
                             arena[items[i].1..items[i].2].cmp(&arena[items[j].1..items[j].2])
                         })
@@ -4656,7 +4655,7 @@ fn emit_filtered_perf_elapsed<K>(
             let cmp = |&i: &usize, &j: &usize| {
                 let a = metrics[i];
                 let b = metrics[j];
-                b.0.cmp(&a.0)
+                cmp_f64_desc(a.0, b.0)
                     .then_with(|| b.1.cmp(&a.1))
                     .then_with(|| arena[items[i].1..items[i].2].cmp(&arena[items[j].1..items[j].2]))
             };
@@ -4669,10 +4668,7 @@ fn emit_filtered_perf_elapsed<K>(
         }
         let mut kept: Vec<usize> = (0..items.len()).filter(|&i| selected[i]).collect();
         kept.sort_unstable_by(|&i, &j| {
-            items[j]
-                .0
-                .requests
-                .cmp(&items[i].0.requests)
+            cmp_f64_desc(items[i].0.requests, items[j].0.requests)
                 .then_with(|| arena[items[i].1..items[i].2].cmp(&arena[items[j].1..items[j].2]))
         });
         kept
@@ -4721,7 +4717,7 @@ fn write_filtered_perf(perf_maps: FilteredPerfMaps<'_>, bucket: i64, out: &mut O
         bucket,
         "status:url",
         url,
-        5,
+        5.0,
         (perf_overflow[0], perf_overflow_reqs[0]),
         &mut elapsed_buf,
         &mut key_arena,
@@ -4733,7 +4729,7 @@ fn write_filtered_perf(perf_maps: FilteredPerfMaps<'_>, bucket: i64, out: &mut O
             bucket,
             "status:asn",
             asn_i,
-            10,
+            10.0,
             (perf_overflow[1], perf_overflow_reqs[1]),
             &mut elapsed_buf,
             &mut key_arena,
@@ -4767,14 +4763,14 @@ fn write_filtered_perf(perf_maps: FilteredPerfMaps<'_>, bucket: i64, out: &mut O
             bucket,
             "status:asn",
             merged,
-            10,
+            10.0,
             (perf_overflow[1], perf_overflow_reqs[1]),
             &mut elapsed_buf,
             &mut key_arena,
             |(sid, v), buf| append_json_pair(buf, s(*sid), v.as_ref()),
         );
     }
-    let ttl_rows: Vec<(u8, &'static str, i64)> = ttl_buckets
+    let ttl_rows: Vec<(u8, &'static str, f64)> = ttl_buckets
         .into_iter()
         .enumerate()
         .take(statuses.len())
@@ -4783,11 +4779,11 @@ fn write_filtered_perf(perf_maps: FilteredPerfMaps<'_>, bucket: i64, out: &mut O
                 .into_iter()
                 .filter_map(move |(idx, label)| {
                     let n = counts[idx];
-                    (n > 0).then_some((sid as u8, label, n))
+                    (n > 0.0).then_some((sid as u8, label, n))
                 })
         })
         .collect();
-    let ttl_total: i64 = ttl_rows.iter().map(|&(_, _, n)| n).sum();
+    let ttl_total: f64 = ttl_rows.iter().map(|&(_, _, n)| n).sum();
     let (ttl_rows, ttl_kept, _, ttl_truncated) = top_rendered_items_into(
         ttl_rows
             .into_iter()
@@ -4812,8 +4808,8 @@ fn write_filtered_perf(perf_maps: FilteredPerfMaps<'_>, bucket: i64, out: &mut O
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("status:ttl_bucket")),
             (C::Value, V::S(&key_arena[start..end])),
-            (C::Requests, V::I(n)),
-            (C::CacheStateV2Requests, V::I(n)),
+            (C::Requests, V::F(n)),
+            (C::CacheStateV2Requests, V::F(n)),
         ]);
     }
     let wf_iter = waterfall
@@ -4885,14 +4881,14 @@ fn write_filtered_perf(perf_maps: FilteredPerfMaps<'_>, bucket: i64, out: &mut O
 
 #[derive(Default)]
 struct SecIpAgg {
-    ip_rows: i64,
+    ip_rows: f64,
     ips: Vec<u32>,
 }
 
 impl SecIpAgg {
     #[inline]
-    fn record(&mut self, ip_id: u32) {
-        self.ip_rows += 1;
+    fn record(&mut self, ip_id: u32, w: f64) {
+        self.ip_rows += w;
         if ip_id != NO_IP && self.ips.last() != Some(&ip_id) {
             self.ips.push(ip_id);
         }
@@ -4911,7 +4907,7 @@ fn emit_filtered_sec_ip<K>(
     ctx: &mut SecIpCtx<'_>,
     field: &str,
     map: FastMap<K, SecIpAgg>,
-    overflow: (bool, i64),
+    overflow: (bool, f64),
     format_key: impl FnMut(&K, &mut String),
 ) {
     let (mut rows, kept, total, truncated) = top_rendered_items_into(
@@ -4939,8 +4935,8 @@ fn emit_filtered_sec_ip<K>(
             (C::Bucket, V::I(ctx.bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(&ctx.key_arena[start..end])),
-            (C::Requests, V::I(agg.ip_rows)),
-            (C::Count, V::I(agg.ip_rows)),
+            (C::Requests, V::F(agg.ip_rows)),
+            (C::Count, V::F(agg.ip_rows)),
             (C::IpSketch, V::Bin(ctx.hll_buf.as_slice())),
         ]);
     }
@@ -4956,7 +4952,7 @@ fn write_filtered_sec<'a>(
 ) {
     let Some(pivot) = status_pivot else {
         for field in FILTERED_SEC_FIELDS {
-            push_total(out, bucket, "filtered_sec", field, 0, false);
+            push_total(out, bucket, "filtered_sec", field, 0.0, false);
         }
         return;
     };
@@ -4972,25 +4968,25 @@ fn write_filtered_sec<'a>(
     }
     if statuses.is_empty() && !pivot.truncated {
         for field in FILTERED_SEC_FIELDS {
-            push_total(out, bucket, "filtered_sec", field, 0, false);
+            push_total(out, bucket, "filtered_sec", field, 0.0, false);
         }
         return;
     }
 
-    let mut overview = [(0i64, 0i64); FILTERED_NET_STATUS_K];
-    let mut header_bins = [[0i64; HEADER_BINS.len()]; FILTERED_NET_STATUS_K];
-    let mut conn_reuse_bins = [[0i64; CONN_REUSE_BINS.len()]; FILTERED_NET_STATUS_K];
+    let mut overview = [(0.0f64, 0.0f64); FILTERED_NET_STATUS_K];
+    let mut header_bins = [[0.0f64; HEADER_BINS.len()]; FILTERED_NET_STATUS_K];
+    let mut conn_reuse_bins = [[0.0f64; CONN_REUSE_BINS.len()]; FILTERED_NET_STATUS_K];
     let mut header_ips: FastMap<(u8, Cow<'a, str>), i64> = FastMap::default();
-    let mut header_rows = 0i64;
+    let mut header_rows = 0.0f64;
     let mut uas: FastMap<(u8, Cow<'a, str>), Tally> = FastMap::default();
     let mut tls_sha_ips: FastMap<(u8, Cow<'a, str>), SecIpAgg> = FastMap::default();
     let mut tls_cipher_ips: FastMap<(u8, Cow<'a, str>), SecIpAgg> = FastMap::default();
     let mut ref_stem_ips: FastMap<(u8, String), SecIpAgg> = FastMap::default();
     let mut overflow = [false; FILTERED_SEC_FIELDS.len()];
-    let mut overflow_reqs = [0i64; FILTERED_SEC_FIELDS.len()];
-    let mut mark_overflow = |idx: usize| {
+    let mut overflow_reqs = [0.0f64; FILTERED_SEC_FIELDS.len()];
+    let mut mark_overflow = |idx: usize, w: f64| {
         overflow[idx] = true;
-        overflow_reqs[idx] += 1;
+        overflow_reqs[idx] += w;
     };
     let mut ua_scratch = String::new();
     let mut ref_scratch = String::new();
@@ -5034,18 +5030,19 @@ fn write_filtered_sec<'a>(
             }
         };
 
-        for i in r.live() {
+        for &i in &r.live_rows {
+            let w = r.row_weight(i);
             let (sec_status, sec_overflow) = classify(i);
             let ip = cell(r.ip, i).filter(|s| !s.is_empty());
             if let Some(sid) = sec_status {
                 let sid_idx = usize::from(sid);
-                let resp_bytes = cell(r.resp_bytes, i).unwrap_or(0);
-                overview[sid_idx].0 += 1;
-                overview[sid_idx].1 += resp_bytes;
+                let resp_bytes = cell(r.resp_bytes, i).unwrap_or(0) as f64;
+                overview[sid_idx].0 += w;
+                overview[sid_idx].1 += resp_bytes * w;
                 if let Some(h) = c.header.get(i) {
-                    header_bins[sid_idx][header_bin_idx(h)] += 1;
+                    header_bins[sid_idx][header_bin_idx(h)] += w;
                     if let Some(ip) = ip {
-                        header_rows += 1;
+                        header_rows += w;
                         let h = h as i64;
                         header_ips
                             .entry((sid, Cow::Borrowed(ip)))
@@ -5054,13 +5051,13 @@ fn write_filtered_sec<'a>(
                     }
                 }
                 if let Some(cr) = c.conn_requests.get(i).filter(|&v| v.is_finite() && v > 0.0) {
-                    conn_reuse_bins[sid_idx][conn_reuse_bin_idx(cr)] += 1;
+                    conn_reuse_bins[sid_idx][conn_reuse_bin_idx(cr)] += w;
                 }
                 if let Some(ua) = cell(r.ua, i).filter(|s| !s.is_empty()) {
                     let t = uas.entry((sid, Cow::Borrowed(ua))).or_default();
-                    t.requests += 1;
-                    t.bytes += resp_bytes;
-                    t.count += i64::from(ip.is_some());
+                    t.requests += w;
+                    t.bytes += resp_bytes * w;
+                    t.count += if ip.is_some() { w } else { 0.0 };
                 }
                 if ip.is_some() {
                     let ip_id = r.ip_id[i];
@@ -5072,28 +5069,28 @@ fn write_filtered_sec<'a>(
                             col.for_each_key(i, true, |key| {
                                 let rendered = key.render();
                                 if !rendered.is_empty() {
-                                    map.entry((sid, rendered)).or_default().record(ip_id);
+                                    map.entry((sid, rendered)).or_default().record(ip_id, w);
                                 }
                             });
                         }
                     }
                 }
             } else if sec_overflow {
-                mark_overflow(0);
+                mark_overflow(0, w);
                 if c.header.get(i).is_some() {
-                    mark_overflow(1);
+                    mark_overflow(1, w);
                     if ip.is_some() {
-                        mark_overflow(3);
+                        mark_overflow(3, w);
                     }
                 }
                 if c.conn_requests
                     .get(i)
                     .is_some_and(|v| v.is_finite() && v > 0.0)
                 {
-                    mark_overflow(2);
+                    mark_overflow(2, w);
                 }
                 if cell(r.ua, i).is_some_and(|s| !s.is_empty()) {
-                    mark_overflow(4);
+                    mark_overflow(4, w);
                 }
                 if ip.is_some() {
                     if let Some(col) = tls_sha_col {
@@ -5104,7 +5101,7 @@ fn write_filtered_sec<'a>(
                             }
                         });
                         if any {
-                            mark_overflow(5);
+                            mark_overflow(5, w);
                         }
                     }
                     if let Some(col) = tls_cipher_col {
@@ -5115,26 +5112,26 @@ fn write_filtered_sec<'a>(
                             }
                         });
                         if any {
-                            mark_overflow(6);
+                            mark_overflow(6, w);
                         }
                     }
                 }
             }
         }
 
-        let uniform = r.sample_prob.is_none() || r.live_rows.iter().all(|&i| r.row_weight(i) == 1);
-        for_each_ref_stem(r, uniform, &mut ua_scratch, &mut ref_scratch, |i, stem| {
+        for_each_ref_stem(r, &mut ua_scratch, &mut ref_scratch, |i, stem| {
+            let w = r.row_weight(i);
             let (sec_status, sec_overflow) = classify(i);
             if let Some(sid) = sec_status {
                 if let Some(agg) = ref_stem_ips.get_mut(&(sid, stem.to_owned())) {
-                    agg.record(r.ip_id[i]);
+                    agg.record(r.ip_id[i], w);
                 } else {
                     let mut agg = SecIpAgg::default();
-                    agg.record(r.ip_id[i]);
+                    agg.record(r.ip_id[i], w);
                     ref_stem_ips.insert((sid, stem.to_owned()), agg);
                 }
             } else if sec_overflow {
-                mark_overflow(7);
+                mark_overflow(7, w);
             }
         });
     }
@@ -5147,7 +5144,7 @@ fn write_filtered_sec<'a>(
         .into_iter()
         .enumerate()
         .take(statuses.len())
-        .filter_map(|(sid, (reqs, bw))| (reqs > 0).then_some((sid as u8, (reqs, bw))));
+        .filter_map(|(sid, (reqs, bw))| (reqs > 0.0).then_some((sid as u8, (reqs, bw))));
     let (ov_rows, ov_kept, ov_total, ov_trunc) = top_rendered_items_into(
         ov_iter,
         |&(reqs, _)| reqs,
@@ -5170,8 +5167,8 @@ fn write_filtered_sec<'a>(
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("status:overview_bw")),
             (C::Value, V::S(&key_arena[start..end])),
-            (C::Requests, V::I(reqs)),
-            (C::TotalBandwidth, V::I(bw)),
+            (C::Requests, V::F(reqs)),
+            (C::TotalBandwidth, V::F(bw)),
         ]);
     }
 
@@ -5185,7 +5182,7 @@ fn write_filtered_sec<'a>(
                 .enumerate()
                 .filter_map(move |(idx, label)| {
                     let n = counts[idx];
-                    (n > 0).then_some(((sid as u8, label), n))
+                    (n > 0.0).then_some(((sid as u8, label), n))
                 })
         });
     let (hdr_rows, hdr_kept, hdr_total, hdr_trunc) = top_rendered_items_into(
@@ -5210,7 +5207,7 @@ fn write_filtered_sec<'a>(
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("status:req_header_size")),
             (C::Value, V::S(&key_arena[start..end])),
-            (C::Requests, V::I(n)),
+            (C::Requests, V::F(n)),
         ]);
     }
 
@@ -5224,7 +5221,7 @@ fn write_filtered_sec<'a>(
                 .enumerate()
                 .filter_map(move |(idx, label)| {
                     let n = counts[idx];
-                    (n > 0).then_some(((sid as u8, label), n))
+                    (n > 0.0).then_some(((sid as u8, label), n))
                 })
         });
     let (cr_rows, cr_kept, cr_total, cr_trunc) = top_rendered_items_into(
@@ -5249,7 +5246,7 @@ fn write_filtered_sec<'a>(
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("status:conn_reuse")),
             (C::Value, V::S(&key_arena[start..end])),
-            (C::Requests, V::I(n)),
+            (C::Requests, V::F(n)),
         ]);
     }
 
@@ -5300,7 +5297,7 @@ fn write_filtered_sec<'a>(
         ]);
     }
 
-    let ua_total: i64 = uas.values().map(|t| t.requests).sum();
+    let ua_total: f64 = uas.values().map(|t| t.requests).sum();
     let (ua_rows, ua_kept, _, ua_trunc) = top_rendered_items_into(
         uas,
         |t| t.bytes,
@@ -5323,9 +5320,9 @@ fn write_filtered_sec<'a>(
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("status:bot_ua")),
             (C::Value, V::S(&key_arena[start..end])),
-            (C::RespBytesSum, V::I(t.bytes)),
-            (C::Requests, V::I(t.requests)),
-            (C::Count, V::I(t.count)),
+            (C::RespBytesSum, V::F(t.bytes)),
+            (C::Requests, V::F(t.requests)),
+            (C::Count, V::F(t.count)),
         ]);
     }
 
@@ -5365,7 +5362,8 @@ fn write_asset_urls(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut low: FastMap<AssetUrlKey<'_>, AssetUrl> = FastMap::default();
     for r in rows {
         let c = &r.net;
-        for i in r.live() {
+        for &i in &r.live_rows {
+            let w = r.row_weight(i);
             let url = c.url.get(i, false).unwrap_or("/");
             let raw_enc = c.encoding.get(i, true).unwrap_or("unknown");
             let match_enc = if raw_enc.eq_ignore_ascii_case("none") {
@@ -5386,8 +5384,8 @@ fn write_asset_urls(rows: &[Rows], bucket: i64, out: &mut Out) {
                 });
                 if matches!(k, "JavaScript" | "CSS" | "HTML" | "JSON") {
                     let entry = large.entry((url, k, Cow::Borrowed(enc))).or_default();
-                    entry.large_requests += 1;
-                    entry.large_bytes += c.body.get(i).unwrap_or(0.0) as i64;
+                    entry.large_requests += w;
+                    entry.large_bytes += c.body.get(i).unwrap_or(0.0) * w;
                     if let Some(status) = cell(r.status, i) {
                         entry.large_status =
                             Some(entry.large_status.map_or(status, |min| min.min(status)));
@@ -5406,14 +5404,14 @@ fn write_asset_urls(rows: &[Rows], bucket: i64, out: &mut Out) {
                     });
                     let normalized_cache = ascii_case(raw_cache.unwrap_or("OTHER"), true);
                     let entry = low.entry((url, k, normalized_cache)).or_default();
-                    entry.low_requests += 1;
-                    entry.low_ttl += ttl;
+                    entry.low_requests += w;
+                    entry.low_ttl += ttl * w;
                 }
             }
         }
     }
     for (field, map) in [("large", large), ("low_ttl", low)] {
-        let total: i64 = map
+        let total: f64 = map
             .values()
             .map(|a| {
                 if field == "large" {
@@ -5438,7 +5436,7 @@ fn write_asset_urls(rows: &[Rows], bucket: i64, out: &mut Out) {
                 } else {
                     b.1.low_requests
                 };
-                br.cmp(&ar).then_with(|| a.0.cmp(&b.0))
+                cmp_f64_desc(ar, br).then_with(|| a.0.cmp(&b.0))
             },
             ASSET_URL_K,
         );
@@ -5457,12 +5455,12 @@ fn write_asset_urls(rows: &[Rows], bucket: i64, out: &mut Out) {
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(field)),
                 (C::Value, V::S(&key)),
-                (C::Requests, V::I(requests)),
-                (C::CacheStateV2Requests, V::I(requests)),
+                (C::Requests, V::F(requests)),
+                (C::CacheStateV2Requests, V::F(requests)),
             ]);
             if field == "large" {
                 row.extend_from_slice(&[
-                    (C::RespBytesSum, V::I(a.large_bytes)),
+                    (C::RespBytesSum, V::F(a.large_bytes)),
                     (C::StatusMin, a.large_status.map_or(V::Null, V::I)),
                 ]);
             } else {
@@ -5506,7 +5504,7 @@ fn write_sample(rows: &[Rows], sample: Vec<SampleAt>, out: &mut Out) {
 ///   (the zero-padded value), with /security proxies' columns.
 fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut header_ips: FastMap<Cow<str>, i64> = FastMap::default();
-    let mut header_rows = 0i64;
+    let mut header_rows = 0.0f64;
     let mut uas: FastMap<Cow<str>, Tally> = FastMap::default();
     let mut fps: FastMap<Cow<str>, Tally> = FastMap::default();
     let mut fp_countries: FastMap<(&str, &str), Tally> = FastMap::default();
@@ -5514,14 +5512,15 @@ fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut pairs: FastMap<(i64, &str, &str), ValueAgg> = FastMap::default();
     let mut proxy: std::collections::BinaryHeap<(i64, usize, usize)> =
         std::collections::BinaryHeap::with_capacity(SAMPLE_K + 1);
-    let mut proxy_rows = 0i64;
+    let mut proxy_rows = 0.0f64;
     for (at, r) in rows.iter().enumerate() {
         let c = &r.net;
-        for i in r.live() {
+        for &i in &r.live_rows {
+            let w = r.row_weight(i);
             let day = r.ts.value(i).div_euclid(DAY_MS) * DAY_MS;
             let ip = cell(r.ip, i).filter(|s| !s.is_empty());
             if let (Some(ip), Some(h)) = (ip, c.header.get(i)) {
-                header_rows += 1;
+                header_rows += w;
                 let h = h as i64;
                 header_ips
                     .entry(Cow::Borrowed(ip))
@@ -5530,9 +5529,9 @@ fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
             }
             if let Some(ua) = cell(r.ua, i).filter(|s| !s.is_empty()) {
                 let t = uas.entry(Cow::Borrowed(ua)).or_default();
-                t.requests += 1;
-                t.bytes += cell(r.resp_bytes, i).unwrap_or(0);
-                t.count += i64::from(ip.is_some());
+                t.requests += w;
+                t.bytes += cell(r.resp_bytes, i).unwrap_or(0) as f64 * w;
+                t.count += if ip.is_some() { w } else { 0.0 };
             }
             let fp = c
                 .ja3
@@ -5540,10 +5539,14 @@ fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
                 .or_else(|| cell(r.ja4, i).filter(|s| !s.is_empty()));
             if let Some(fp) = fp {
                 let t = fps.entry(Cow::Borrowed(fp)).or_default();
-                t.requests += 1;
-                t.count += i64::from(c.p_type.get(i, true).is_some());
+                t.requests += w;
+                t.count += if c.p_type.get(i, true).is_some() {
+                    w
+                } else {
+                    0.0
+                };
                 if let Some(country) = cell(r.country, i) {
-                    fp_countries.entry((fp, country)).or_default().requests += 1;
+                    fp_countries.entry((fp, country)).or_default().requests += w;
                 }
             }
 
@@ -5552,56 +5555,56 @@ fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
             let body = c.body.get(i);
             let edge = cell(r.edge, i);
             let v = values[0].entry((day, Cow::Borrowed(class))).or_default();
-            v.add_body(body);
+            v.add_body(body, w);
             if let Some(e) = c.tp_elapsed.get(i) {
-                v.elapsed.0 += e;
-                v.elapsed.1 += 1;
+                v.elapsed.0 += e * w;
+                v.elapsed.1 += w;
             }
             if edge == Some(false) {
                 values[1]
                     .entry((day, Cow::Borrowed(class)))
                     .or_default()
-                    .requests += 1;
+                    .requests += w;
             }
             let out_format = c.out_format.get(i, true);
             if out_format.is_some() {
                 values[2]
                     .entry((day, Cow::Borrowed(leg(edge))))
                     .or_default()
-                    .add_body(body);
+                    .add_body(body, w);
             }
             let io = c.io_in.get(i).zip(c.io_out.get(i));
             if let Some((io_in, io_out)) = io {
                 let v = values[3].entry((day, Cow::Borrowed(""))).or_default();
-                v.requests += 1;
-                v.io.0 += io_in as i64;
-                v.io.1 += io_out as i64;
+                v.requests += w;
+                v.io.0 += io_in * w;
+                v.io.1 += io_out * w;
             }
             if let Some(name) = c.bot_name.get(i, true) {
                 values[4]
                     .entry((day, Cow::Borrowed(name)))
                     .or_default()
-                    .requests += 1;
+                    .requests += w;
             }
             if let Some(sig) = cell(c.waf_sig, i) {
                 for signal in sig.split(',').filter(|s| !s.is_empty()) {
                     values[5]
                         .entry((day, Cow::Borrowed(signal)))
                         .or_default()
-                        .requests += 1;
+                        .requests += w;
                 }
             }
             if let (Some(input), Some(output)) = (c.in_format.get(i, true), out_format) {
                 let v = pairs.entry((day, input, output)).or_default();
-                v.requests += 1;
+                v.requests += w;
                 if let Some((io_in, io_out)) = io.filter(|(_, o)| *o != 0.0) {
-                    v.ratio.0 += io_in / io_out;
-                    v.ratio.1 += 1;
+                    v.ratio.0 += (io_in / io_out) * w;
+                    v.ratio.1 += w;
                 }
             }
 
             if c.rtt_min.get(i).is_some() {
-                proxy_rows += 1;
+                proxy_rows += w;
                 let key = sample_key(
                     c.req_id.get(i, false),
                     r.ts.value(i),
@@ -5620,7 +5623,7 @@ fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
         }
     }
 
-    let (kept, _, truncated) = top_untimed(header_ips, |m| *m, HEADER_IP_K);
+    let (kept, _, truncated) = top_untimed(header_ips, |m| *m as f64, HEADER_IP_K);
     push_total(out, bucket, "header_ip", "ip", header_rows, truncated);
     for (ip, max) in &kept {
         out.push(&[
@@ -5633,7 +5636,7 @@ fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
     }
     drop(kept);
 
-    let crawler_uas: FastMap<Cow<str>, (i64, i64)> = uas
+    let crawler_uas: FastMap<Cow<str>, (f64, f64)> = uas
         .iter()
         .filter(|(ua, _)| is_crawler_ua(ua))
         .map(|(ua, t)| (ua.clone(), (t.requests, t.bytes)))
@@ -5654,8 +5657,8 @@ fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("ua")),
             (C::Value, V::S(ua)),
-            (C::Requests, V::I(*requests)),
-            (C::RespBytesSum, V::I(*bytes)),
+            (C::Requests, V::F(*requests)),
+            (C::RespBytesSum, V::F(*bytes)),
         ]);
     }
     drop(kept_crawlers);
@@ -5669,9 +5672,9 @@ fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("ua")),
             (C::Value, V::S(ua)),
-            (C::RespBytesSum, V::I(t.bytes)),
-            (C::Requests, V::I(t.requests)),
-            (C::Count, V::I(t.count)),
+            (C::RespBytesSum, V::F(t.bytes)),
+            (C::Requests, V::F(t.requests)),
+            (C::Count, V::F(t.count)),
         ]);
     }
     drop(kept);
@@ -5688,7 +5691,7 @@ fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
         push_total(out, bucket, "tls_fp", field, total, truncated);
         for (value, t) in &kept {
             let count = if field == "fp" {
-                V::I(t.count)
+                V::F(t.count)
             } else {
                 V::Null
             };
@@ -5697,7 +5700,7 @@ fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(field)),
                 (C::Value, V::S(value)),
-                (C::Requests, V::I(t.requests)),
+                (C::Requests, V::F(t.requests)),
                 (C::Count, count),
             ]);
         }
@@ -5724,7 +5727,7 @@ fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
         "proxy",
         "sample",
         proxy_rows,
-        proxy_rows > SAMPLE_K as i64,
+        proxy_rows > SAMPLE_K as f64,
     );
     let mut last = None;
     for (key, at, i) in proxy.into_sorted_vec() {
@@ -5739,7 +5742,7 @@ fn write_ext(rows: &[Rows], bucket: i64, out: &mut Out) {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("sample")),
             (C::Value, V::S(&format!("{key:019}"))),
-            (C::Requests, V::I(1)),
+            (C::Requests, V::F(1.0)),
             (C::Ip, opt_s(cell(r.ip, i))),
             (C::Asn, cell(r.asn, i).map_or(V::Null, V::I)),
             (C::RttMin, num(c.rtt_min.get(i))),
@@ -6037,15 +6040,15 @@ fn write_insight_source_coverage(
         bucket,
         "ins_source",
         "!source_coverage:complete_v1",
-        0,
+        0.0,
         false,
     );
     let Some(common) = common else {
         return;
     };
-    push_total(out, bucket, "ins_source", SOURCE_CAPTURE_PROOF, 0, false);
+    push_total(out, bucket, "ins_source", SOURCE_CAPTURE_PROOF, 0.0, false);
     for field in common {
-        push_total(out, bucket, "ins_source", field, 0, false);
+        push_total(out, bucket, "ins_source", field, 0.0, false);
     }
 }
 
@@ -6094,7 +6097,7 @@ fn write_insight_sampling_coverage(unsampled: bool, bucket: i64, out: &mut Out) 
             bucket,
             "ins_source",
             "!sampling:unsampled_v2",
-            0,
+            0.0,
             false,
         );
     }
@@ -6106,7 +6109,7 @@ fn write_insight_status_coverage(rows: &[Rows], bucket: i64, out: &mut Out) {
             .iter()
             .all(|&i| cell(row.status, i).is_some_and(|status| status > 0))
     }) {
-        push_total(out, bucket, "ins_source", "!status:positive_v1", 0, false);
+        push_total(out, bucket, "ins_source", "!status:positive_v1", 0.0, false);
     }
 }
 
@@ -6116,7 +6119,7 @@ fn write_insight_shield_leg_coverage(rows: &[Rows], bucket: i64, out: &mut Out) 
             .iter()
             .all(|&i| cell(row.edge, i) != Some(false) || row.net.prid.get(i, true).is_none())
     }) {
-        push_total(out, bucket, "ins_source", "!prid:none_v1", 0, false);
+        push_total(out, bucket, "ins_source", "!prid:none_v1", 0.0, false);
     }
 }
 
@@ -6170,9 +6173,9 @@ fn has_pcr_ext(s: &str) -> bool {
 fn top_untimed_ip<'a, T>(
     map: FastMap<u32, T>,
     ip_strs: &[&'a str],
-    requests: impl Fn(&T) -> i64,
+    requests: impl Fn(&T) -> f64,
     keep: usize,
-) -> (Vec<(&'a str, T)>, i64, bool) {
+) -> (Vec<(&'a str, T)>, f64, bool) {
     let total = map.values().map(&requests).sum();
     let truncated = map.len() > keep;
     let mut ranked: Vec<(&'a str, T)> = map
@@ -6181,11 +6184,7 @@ fn top_untimed_ip<'a, T>(
         .collect();
     rank(
         &mut ranked,
-        |a, b| {
-            requests(&b.1)
-                .cmp(&requests(&a.1))
-                .then_with(|| a.0.cmp(b.0))
-        },
+        |a, b| cmp_f64_desc(requests(&a.1), requests(&b.1)).then_with(|| a.0.cmp(b.0)),
         keep,
     );
     (ranked, total, truncated)
@@ -6196,7 +6195,7 @@ fn emit_ins_sketch<S: AsRef<str>>(
     bucket: i64,
     field: &str,
     kept: Vec<(S, InsSketchAgg)>,
-    total: i64,
+    total: f64,
     truncated: bool,
 ) {
     push_total(out, bucket, "ins_ip", field, total, truncated);
@@ -6209,7 +6208,7 @@ fn emit_ins_sketch<S: AsRef<str>>(
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value.as_ref())),
-            (C::Requests, V::I(x.requests)),
+            (C::Requests, V::F(x.requests)),
         ]);
         if let Some(b) = blob_a.as_deref() {
             row.push(C::AuthPathSketch, V::Bin(b));
@@ -6228,8 +6227,8 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
     let mut ins_ips: FastMap<u32, InsIpAgg> = FastMap::default();
     let mut ins_ip_win: FastMap<u32, InsIpWinAgg> = FastMap::default();
     let mut ins_ip_rsa: FastMap<u32, InsIpRsaAgg> = FastMap::default();
-    let mut fp_cov_ja4: i64 = 0;
-    let mut fp_cov_ja3: i64 = 0;
+    let mut fp_cov_ja4: f64 = 0.0;
+    let mut fp_cov_ja3: f64 = 0.0;
     let mut stale_browsers: FastMap<&str, InsSketchAgg> = FastMap::default();
     let mut ip_ls: FastMap<u32, InsIpHistAgg> = FastMap::default();
     let mut ip_odc: FastMap<u32, InsSketchAgg> = FastMap::default();
@@ -6243,15 +6242,32 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
     let mut last_url: Option<(&str, u8, u32)> = None;
     for r in rows {
         let url_col = FieldCol::resolve(r.batch, "url");
-        for i in r.live() {
+        for &i in &r.live_rows {
+            let w = r.row_weight(i);
             let status = cell(r.status, i);
             if let Some(col) = &url_col {
-                let err = i64::from(status.is_some_and(|s| s >= 400));
-                let s5 = i64::from(status.is_some_and(|s| s >= 500));
+                let err = if status.is_some_and(|s| s >= 400) {
+                    w
+                } else {
+                    0.0
+                };
+                let s5 = if status.is_some_and(|s| s >= 500) {
+                    w
+                } else {
+                    0.0
+                };
                 let state = r.cache_state(i);
-                let hit = i64::from(state.is_hit());
-                let miss = i64::from(state.outcome == Outcome::Miss);
-                let pass = i64::from(state.outcome == Outcome::Pass);
+                let hit = if state.is_hit() { w } else { 0.0 };
+                let miss = if state.outcome == Outcome::Miss {
+                    w
+                } else {
+                    0.0
+                };
+                let pass = if state.outcome == Outcome::Pass {
+                    w
+                } else {
+                    0.0
+                };
                 let has_pcr_encoding = !r.net.encoding.0.is_empty()
                     && status == Some(200)
                     && cell(r.resp_bytes, i).is_some_and(|b| b >= 1024);
@@ -6261,22 +6277,22 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
                     let rendered = key.render();
                     if has_pcr_encoding && has_pcr_ext(&rendered) {
                         if let Some(pcr) = ins_url_pcr.get_mut(rendered.as_ref()) {
-                            pcr.requests += 1;
+                            pcr.requests += w;
                             if uncompressed {
-                                pcr.uncompressed += 1;
+                                pcr.uncompressed += w;
                             }
                         } else {
                             ins_url_pcr.insert(
                                 rendered.clone(),
                                 InsUrlPcrAgg {
-                                    requests: 1,
-                                    uncompressed: i64::from(uncompressed),
+                                    requests: w,
+                                    uncompressed: if uncompressed { w } else { 0.0 },
                                 },
                             );
                         }
                     }
                     let u = ins_urls.entry(rendered).or_default();
-                    u.requests += 1;
+                    u.requests += w;
                     u.errors += err;
                     u.s5 += s5;
                     u.hit += hit;
@@ -6299,25 +6315,25 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
             if let Some(ip_id) = ip_exact {
                 if !r.net.header.0.is_empty() {
                     let rsa = ins_ip_rsa.entry(ip_id).or_default();
-                    rsa.requests += 1;
+                    rsa.requests += w;
                     if let Some(bytes) = r.net.header.get(i) {
-                        rsa.count += 1;
-                        rsa.sum += bytes;
+                        rsa.count += w;
+                        rsa.sum += bytes * w;
                     }
                 }
             }
             let ja4 = cell(r.ja4, i).filter(|s| !s.is_empty());
             let ja3 = r.net.ja3.get(i, true);
             if ja4.is_some() {
-                fp_cov_ja4 += 1;
+                fp_cov_ja4 += w;
             }
             if ja3.is_some() {
-                fp_cov_ja3 += 1;
+                fp_cov_ja3 += w;
             }
             if let Some(ua) = cell(r.ua, i).filter(|s| !s.is_empty()) {
                 if let Some(major) = stale_chrome_major(ua) {
                     let sb = stale_browsers.entry(major).or_default();
-                    sb.requests += 1;
+                    sb.requests += w;
                     if let Some(entry) = ip_entry {
                         sb.sketch_a
                             .get_or_insert_with(HllBuilder::default)
@@ -6334,7 +6350,7 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
                 });
                 if let Some(fp) = ja4 {
                     let agg = rfd_ja4.entry(Cow::Borrowed(fp)).or_default();
-                    agg.requests += 1;
+                    agg.requests += w;
                     if let Some(entry) = ip_entry {
                         agg.sketch_a
                             .get_or_insert_with(HllBuilder::default)
@@ -6348,7 +6364,7 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
                 }
                 if let Some(fp) = ja3 {
                     let agg = rfd_ja3.entry(Cow::Borrowed(fp)).or_default();
-                    agg.requests += 1;
+                    agg.requests += w;
                     if let Some(entry) = ip_entry {
                         agg.sketch_a
                             .get_or_insert_with(HllBuilder::default)
@@ -6365,7 +6381,7 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
                 continue;
             };
             let win = ins_ip_win.entry(ip_id).or_default();
-            win.total_reqs += 1;
+            win.total_reqs += w;
             let raw_url = r.net.plain_url.get(i, true);
             let (url_tok_flags, mut url_e) = match raw_url {
                 Some(url) if !url.is_empty() => match last_url {
@@ -6400,20 +6416,20 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
             };
             // ASCII case fold differs from RE2's Unicode `i` only for U+212A and U+017F.
             if url_tok_flags & URL_FLAG_AUTH != 0 {
-                win.auth_attempts += 1;
+                win.auth_attempts += w;
                 if raw_url.is_some_and(|u| !u.is_empty()) {
                     win.auth_paths
                         .get_or_insert_with(HllBuilder::default)
                         .push_entry(url_entry());
                 }
                 if matches!(status, Some(401 | 403)) {
-                    win.denied += 1;
-                    ins_ips.entry(ip_id).or_default().denied += 1;
+                    win.denied += w;
+                    ins_ips.entry(ip_id).or_default().denied += w;
                 }
             }
             if status == Some(404) {
-                win.c404 += 1;
-                ins_ips.entry(ip_id).or_default().c404 += 1;
+                win.c404 += w;
+                ins_ips.entry(ip_id).or_default().c404 += w;
                 if raw_url.is_some_and(|u| !u.is_empty()) {
                     win.not_found_paths
                         .get_or_insert_with(HllBuilder::default)
@@ -6422,11 +6438,11 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
             }
             if url_tok_flags & URL_FLAG_PROBE != 0 && raw_url.is_some() {
                 let ls = ip_ls.entry(ip_id).or_default();
-                ls.requests += 1;
+                ls.requests += w;
                 ls.sketch
                     .get_or_insert_with(HllBuilder::default)
                     .push_entry(url_entry());
-                ls.hist.add(r.ts.value(i).div_euclid(1000));
+                ls.hist.add_weight(r.ts.value(i).div_euclid(1000), w);
             }
             if raw_url.is_some_and(is_deep_url) {
                 let no_ref = r
@@ -6436,7 +6452,7 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
                     .is_none_or(|rf| rf.is_empty() || rf == "-");
                 if no_ref {
                     let odc = ip_odc.entry(ip_id).or_default();
-                    odc.requests += 1;
+                    odc.requests += w;
                     odc.sketch_a
                         .get_or_insert_with(HllBuilder::default)
                         .push_entry(url_entry());
@@ -6444,13 +6460,13 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
             }
             if let Some(cr) = r.net.conn_requests.get(i).filter(|&v| v > 0.0) {
                 let ca = ip_ca.entry(ip_id).or_default();
-                ca.requests += 1;
-                ca.sum += cr;
-                ca.hist.add(cr.round() as i64);
+                ca.requests += w;
+                ca.sum += cr * w;
+                ca.hist.add_weight(cr.round() as i64, w);
             }
             if let Some(sid) = r.net.edge_sid.get(i, true) {
                 let sh = ip_sh.entry(ip_id).or_default();
-                sh.requests += 1;
+                sh.requests += w;
                 sh.sketch_a
                     .get_or_insert_with(HllBuilder::default)
                     .push_hash(hll_hash(sid));
@@ -6461,20 +6477,27 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
     drop(url_flags);
     let (kept, total, truncated) = top_untimed(ins_urls, |u| u.requests, INS_URL_K);
     push_total(out, bucket, "ins_url", "url", total, truncated);
-    push_total(out, bucket, "ins_source", "!probe_url:errors_v1", 0, false);
+    push_total(
+        out,
+        bucket,
+        "ins_source",
+        "!probe_url:errors_v1",
+        0.0,
+        false,
+    );
     for (value, u) in &kept {
         out.push(&[
             (C::Bundle, V::S("ins_url")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("url")),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(u.requests)),
-            (C::CacheStateV2Requests, V::I(u.requests)),
-            (C::Errors, V::I(u.errors)),
-            (C::Status5xx, V::I(u.s5)),
-            (C::HitRequests, V::I(u.hit)),
-            (C::MissRequests, V::I(u.miss)),
-            (C::PassRequests, V::I(u.pass)),
+            (C::Requests, V::F(u.requests)),
+            (C::CacheStateV2Requests, V::F(u.requests)),
+            (C::Errors, V::F(u.errors)),
+            (C::Status5xx, V::F(u.s5)),
+            (C::HitRequests, V::F(u.hit)),
+            (C::MissRequests, V::F(u.miss)),
+            (C::PassRequests, V::F(u.pass)),
         ]);
     }
 
@@ -6486,9 +6509,9 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("pcr")),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(u.requests)),
-            (C::CacheStateV2Requests, V::I(u.requests)),
-            (C::Count, V::I(u.uncompressed)),
+            (C::Requests, V::F(u.requests)),
+            (C::CacheStateV2Requests, V::F(u.requests)),
+            (C::Count, V::F(u.uncompressed)),
         ]);
     }
 
@@ -6501,9 +6524,9 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("ip")),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(x.denied + x.c404)),
-            (C::Errors, V::I(x.denied)),
-            (C::Count, V::I(x.c404)),
+            (C::Requests, V::F(x.denied + x.c404)),
+            (C::Errors, V::F(x.denied)),
+            (C::Count, V::F(x.c404)),
         ]);
     }
 
@@ -6512,8 +6535,8 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
     // `total_reqs`, `auth_attempts`, `auth_paths`, and `not_found_paths`. Multi-window consumers
     // should take `max(all_fields/ip, ip_win.ip_total_reqs)` for cross-window `w_total` when an
     // IP had only benign windows earlier in the range.
-    ins_ip_win.retain(|_, x| x.denied > 0 || x.c404 > 0);
-    let total_win: i64 = ins_ip_win.values().map(|x| x.total_reqs).sum();
+    ins_ip_win.retain(|_, x| x.denied > 0.0 || x.c404 > 0.0);
+    let total_win: f64 = ins_ip_win.values().map(|x| x.total_reqs).sum();
     let truncated_win = ins_ip_win.len() > INS_IP_K;
     let mut ranked_win: Vec<(&str, InsIpWinAgg)> = ins_ip_win
         .into_iter()
@@ -6522,8 +6545,8 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
     rank(
         &mut ranked_win,
         |a, b| {
-            (b.1.denied + b.1.c404, b.1.total_reqs)
-                .cmp(&(a.1.denied + a.1.c404, a.1.total_reqs))
+            cmp_f64_desc(a.1.denied + a.1.c404, b.1.denied + b.1.c404)
+                .then_with(|| cmp_f64_desc(a.1.total_reqs, b.1.total_reqs))
                 .then_with(|| a.0.cmp(b.0))
         },
         INS_IP_K,
@@ -6538,11 +6561,11 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("ip_win")),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(x.denied + x.c404)),
-            (C::Errors, V::I(x.denied)),
-            (C::Count, V::I(x.c404)),
-            (C::AuthAttempts, V::I(x.auth_attempts)),
-            (C::IpTotalReqs, V::I(x.total_reqs)),
+            (C::Requests, V::F(x.denied + x.c404)),
+            (C::Errors, V::F(x.denied)),
+            (C::Count, V::F(x.c404)),
+            (C::AuthAttempts, V::F(x.auth_attempts)),
+            (C::IpTotalReqs, V::F(x.total_reqs)),
         ]);
         if let Some(b) = auth_blob.as_deref() {
             row.push(C::AuthPathSketch, V::Bin(b));
@@ -6562,7 +6585,7 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
         bucket,
         "ins_source",
         "!stale_browser:exact_v1",
-        0,
+        0.0,
         false,
     );
 
@@ -6591,7 +6614,7 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(field)),
                 (C::Value, V::S(value)),
-                (C::Requests, V::I(x.requests)),
+                (C::Requests, V::F(x.requests)),
             ]);
             if field == "ip_ca" {
                 row.push(C::ElapsedSum, V::F(x.sum));
@@ -6607,7 +6630,7 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
     }
 
     let (kept_rsa, total_rsa, truncated_rsa) =
-        top_untimed_ip(ins_ip_rsa, ip_strs, |x| x.sum as i64, INS_IP_K);
+        top_untimed_ip(ins_ip_rsa, ip_strs, |x| x.sum, INS_IP_K);
     push_total(out, bucket, "ins_ip", "ip_rsa", total_rsa, truncated_rsa);
     for (value, x) in kept_rsa {
         out.push(&[
@@ -6615,8 +6638,8 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("ip_rsa")),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(x.requests)),
-            (C::Count, V::I(x.count)),
+            (C::Requests, V::F(x.requests)),
+            (C::Count, V::F(x.count)),
             (C::ElapsedSum, V::F(x.sum)),
         ]);
     }
@@ -6630,13 +6653,13 @@ fn write_insights(rows: &[Rows], ip_entries: &[u32], ip_strs: &[&str], bucket: i
         false,
     );
     for (field_name, count) in [("ja4", fp_cov_ja4), ("ja3", fp_cov_ja3)] {
-        if count > 0 {
+        if count > 0.0 {
             out.push(&[
                 (C::Bundle, V::S("ins_ip")),
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S("fp_cov")),
                 (C::Value, V::S(field_name)),
-                (C::Requests, V::I(count)),
+                (C::Requests, V::F(count)),
             ]);
         }
     }
@@ -6655,13 +6678,14 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut asn_metro: FastMap<(i64, i64), InsLatAgg> = FastMap::default();
     let mut asns: FastMap<Cow<str>, InsAsnAgg> = FastMap::default();
     let mut asn_health: FastMap<Cow<str>, InsAsnHealthAgg> = FastMap::default();
-    let mut c_type_mix: FastMap<(&str, Option<&str>), i64> = FastMap::default();
+    let mut c_type_mix: FastMap<(&str, Option<&str>), f64> = FastMap::default();
     for r in rows {
         let asn_col = FieldCol::resolve(r.batch, "asn");
         // Insight source markers certify only the wire fields, not custom /network aliases.
         let ploss_col = Num::new(r.batch, &[("ploss", 1.0)]);
         let rttvar_col = Num::new(r.batch, &[("rtt_var", 1.0)]);
-        for i in r.live() {
+        for &i in &r.live_rows {
+            let w = r.row_weight(i);
             let elapsed_lat = lat(cell(r.elapsed, i));
             if let Some(city) = r.net.plain_city.get(i, true) {
                 let region = r.net.plain_region.get(i, false);
@@ -6669,27 +6693,29 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
                 cities
                     .entry((city, region, country))
                     .or_default()
-                    .add(elapsed_lat);
+                    .add(elapsed_lat, w);
             }
             if let Some(pop) = r.net.pop.get(i, true) {
-                pops.entry(Cow::Borrowed(pop)).or_default().add(elapsed_lat);
+                pops.entry(Cow::Borrowed(pop))
+                    .or_default()
+                    .add(elapsed_lat, w);
             }
             if let Some(server_region) = r.net.server_region.get(i, true) {
                 server_regions
                     .entry(Cow::Borrowed(server_region))
                     .or_default()
-                    .add(elapsed_lat);
+                    .add(elapsed_lat, w);
             }
             let ottfb_us = cell(r.ottfb, i);
             if let Some(us) = ottfb_us {
-                ottfb_all.add(lat(Some(us)));
+                ottfb_all.add(lat(Some(us)), w);
             }
             if let Some(oconnect_ms) = r.net.oconnect_ms.get(i).filter(|v| v.is_finite()) {
                 let connect_us = (oconnect_ms * 1000.0).round() as i64;
-                ts_connect.add(lat(Some(connect_us)));
+                ts_connect.add(lat(Some(connect_us)), w);
                 if let Some(us) = ottfb_us {
                     let read_us = (us as f64 - oconnect_ms * 1000.0).max(0.0).round() as i64;
-                    ts_read.add(lat(Some(read_us)));
+                    ts_read.add(lat(Some(read_us)), w);
                 }
             }
             let metro = r.net.metro.get(i).and_then(|v| {
@@ -6700,7 +6726,7 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
                 if let Some(dr) = r.net.delivery.get(i).filter(|&v| v > 0.0) {
                     let dr_i = dr.round() as i64;
                     if dr_i > 0 {
-                        metro_dr.entry(m).or_default().add(lat(Some(dr_i)));
+                        metro_dr.entry(m).or_default().add(lat(Some(dr_i)), w);
                     }
                 }
                 if cell(r.country, i) == Some("US") {
@@ -6708,7 +6734,10 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
                         cell(r.asn, i).or_else(|| r.net.asn.get(i).map(|v| v as i64)),
                         cell(r.tcp_rtt, i).filter(|&v| v > 0),
                     ) {
-                        asn_metro.entry((asn_v, m)).or_default().add(lat(Some(rtt)));
+                        asn_metro
+                            .entry((asn_v, m))
+                            .or_default()
+                            .add(lat(Some(rtt)), w);
                     }
                 }
             }
@@ -6721,28 +6750,28 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
                     let key_s = key.render();
                     if let Some(pt) = p_type {
                         let a = asns.entry(key_s.clone()).or_default();
-                        a.requests += 1;
-                        a.hosting += i64::from(pt == "hosting");
+                        a.requests += w;
+                        a.hosting += if pt == "hosting" { w } else { 0.0 };
                     }
                     let h = asn_health.entry(key_s).or_default();
-                    h.requests += 1;
+                    h.requests += w;
                     if let Some(v) = ploss {
-                        h.ploss.0 += v;
-                        h.ploss.1 += 1;
+                        h.ploss.0 += v * w;
+                        h.ploss.1 += w;
                     }
                     if let Some(v) = rttvar {
-                        h.rttvar.0 += v;
-                        h.rttvar.1 += 1;
+                        h.rttvar.0 += v * w;
+                        h.rttvar.1 += w;
                     }
                     if let Some(v) = retrans {
-                        h.retrans.0 += v;
-                        h.retrans.1 += 1;
+                        h.retrans.0 += v * w;
+                        h.retrans.1 += w;
                     }
                 });
             }
             if let Some(c_type) = r.net.c_type.get(i, true) {
                 let c_speed = r.net.c_speed.get(i, false);
-                *c_type_mix.entry((c_type, c_speed)).or_default() += 1;
+                *c_type_mix.entry((c_type, c_speed)).or_default() += w;
             }
         }
     }
@@ -6772,7 +6801,7 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
     }
 
     let mut ottfb_map: FastMap<Cow<str>, InsLatAgg> = FastMap::default();
-    if ottfb_all.requests > 0 {
+    if ottfb_all.requests > 0.0 {
         ottfb_map.insert(Cow::Borrowed("all"), ottfb_all);
     }
     let (kept_ottfb, total, truncated) = top_untimed(ottfb_map, |x| x.requests, DIM_K);
@@ -6782,10 +6811,10 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
     }
 
     let mut timeout_map: FastMap<Cow<str>, InsLatAgg> = FastMap::default();
-    if ts_connect.requests > 0 {
+    if ts_connect.requests > 0.0 {
         timeout_map.insert(Cow::Borrowed("connect"), ts_connect);
     }
-    if ts_read.requests > 0 {
+    if ts_read.requests > 0.0 {
         timeout_map.insert(Cow::Borrowed("read"), ts_read);
     }
     let (kept_ts, total, truncated) = top_untimed(timeout_map, |x| x.requests, DIM_K);
@@ -6820,8 +6849,8 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("asn")),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(x.requests)),
-            (C::Count, V::I(x.hosting)),
+            (C::Requests, V::F(x.requests)),
+            (C::Count, V::F(x.hosting)),
         ]);
     }
 
@@ -6833,13 +6862,13 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("health")),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(x.requests)),
+            (C::Requests, V::F(x.requests)),
             (C::PlossSum, V::F(x.ploss.0)),
-            (C::PlossCount, V::I(x.ploss.1)),
+            (C::PlossCount, V::F(x.ploss.1)),
             (C::RttvarSum, V::F(x.rttvar.0)),
-            (C::RttvarCount, V::I(x.rttvar.1)),
+            (C::RttvarCount, V::F(x.rttvar.1)),
             (C::RetransSum, V::F(x.retrans.0)),
-            (C::RetransCount, V::I(x.retrans.1)),
+            (C::RetransCount, V::F(x.retrans.1)),
         ]);
     }
 
@@ -6855,7 +6884,14 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
             || (col::<StringArray>(r.batch, "c_type").is_some()
                 && col::<StringArray>(r.batch, "c_speed").is_some())
     }) {
-        push_total(out, bucket, "ins_source", "!c_type_mix:exact_v1", 0, false);
+        push_total(
+            out,
+            bucket,
+            "ins_source",
+            "!c_type_mix:exact_v1",
+            0.0,
+            false,
+        );
     }
     for (value, n) in &kept_ct {
         out.push(&[
@@ -6863,7 +6899,7 @@ fn write_insights_lat_asn(rows: &[Rows], bucket: i64, out: &mut Out) {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("c_type_mix")),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(*n)),
+            (C::Requests, V::F(*n)),
         ]);
     }
 }
@@ -6900,7 +6936,7 @@ fn shield_legs(rows: &[Rows]) -> Option<Vec<u8>> {
 fn write_shield_routes(rows: &[Rows], bucket: i64, out: &mut Out) {
     let mut shields: FastMap<&str, Vec<(&str, Option<i64>)>> = FastMap::default();
     for r in rows {
-        for i in r.live() {
+        for &i in &r.live_rows {
             if leg(cell(r.edge, i)) != "false" {
                 continue;
             }
@@ -6915,7 +6951,7 @@ fn write_shield_routes(rows: &[Rows], bucket: i64, out: &mut Out) {
 
     let mut routes: FastMap<(&str, &str), ShieldRouteAgg> = FastMap::default();
     for r in rows {
-        for i in r.live() {
+        for &i in &r.live_rows {
             if leg(cell(r.edge, i)) != "true" {
                 continue;
             }
@@ -6925,16 +6961,17 @@ fn write_shield_routes(rows: &[Rows], bucket: i64, out: &mut Out) {
             let Some(matched) = shields.get(rid) else {
                 continue;
             };
+            let w = r.row_weight(i);
             let e_pop = r.net.pop.get(i, false).unwrap_or("");
             let e_us = cell(r.ottfb, i).or_else(|| ttfb_us(cell(r.ttfb, i)));
             for &(s_pop, s_us) in matched {
                 let agg = routes.entry((e_pop, s_pop)).or_default();
-                agg.requests += 1;
+                agg.requests += w;
                 if let (Some(e), Some(s)) = (e_us, s_us) {
                     let delta = e - s;
-                    agg.overhead.add(delta);
+                    agg.overhead.add_weight(delta, w);
                     if delta < 0 {
-                        agg.errors += 1;
+                        agg.errors += w;
                     }
                 }
             }
@@ -6962,8 +6999,8 @@ fn write_shield_routes(rows: &[Rows], bucket: i64, out: &mut Out) {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S("route")),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(x.requests)),
-            (C::Errors, V::I(x.errors)),
+            (C::Requests, V::F(x.requests)),
+            (C::Errors, V::F(x.errors)),
         ]);
         if has_overhead {
             row.push(C::OverheadHist, V::Bin(overhead_buf.as_slice()));
@@ -7009,20 +7046,28 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     } else {
         schema()
     };
+    let min_sample_prob = rows
+        .iter()
+        .map(Rows::min_sample_prob)
+        .fold(1.0_f64, f64::min);
+    let mut kv_meta = vec![
+        KeyValue::new("flp_summary".into(), SUMMARY_VERSION.to_string()),
+        KeyValue::new(
+            "flp_request_catalog_plan".into(),
+            request_plan::current_request_catalog_plan_id().to_owned(),
+        ),
+        KeyValue::new("flp_summary_weights_exact".into(), "1".to_string()),
+    ];
+    if min_sample_prob < 1.0 {
+        kv_meta.push(KeyValue::new(
+            "flp_summary_min_sample_prob".into(),
+            min_sample_prob.to_string(),
+        ));
+    }
     // Fast Zstd level -1 cuts summary CPU while staying fully decoder-compatible; data windows
     // and bundles keep level 1.
-    let pq_writer = convert::SummaryBatchWriter::try_new_with_zstd_level(
-        out_schema,
-        vec![
-            KeyValue::new("flp_summary".into(), SUMMARY_VERSION.to_string()),
-            KeyValue::new(
-                "flp_request_catalog_plan".into(),
-                request_plan::current_request_catalog_plan_id().to_owned(),
-            ),
-        ],
-        true,
-        -1,
-    )?;
+    let pq_writer =
+        convert::SummaryBatchWriter::try_new_with_zstd_level(out_schema, kv_meta, true, -1)?;
     let mut out = Out::with_sink(OutSink::new(pq_writer, WINDOW_SUMMARY_RG_ROWS, sink_legs));
 
     let mut ov = Overview::default();
@@ -7031,7 +7076,8 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     let mut slices = FilterSlices::new(&rows);
     let pivots = &mut slices.pivots;
     for (b, r) in rows.iter().enumerate() {
-        for i in r.live() {
+        for &i in &r.live_rows {
+            let w = r.row_weight(i);
             let status = cell(r.status, i);
             let cache = cell(r.cache, i);
             let bytes = cell(r.resp_bytes, i);
@@ -7045,7 +7091,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 .zip([ttfb_us(ttfb), elapsed, rtt, ottfb, ottlb])
             {
                 if let Some(v) = v {
-                    h.add(v);
+                    h.add_weight(v, w);
                 }
             }
             let state = r.cache_state(i);
@@ -7054,54 +7100,69 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             minutes
                 .entry(minute)
                 .or_default()
-                .add(status, minute_cache, bytes, ttfb);
+                .add(status, minute_cache, bytes, ttfb, w);
             for p in pivots.iter_mut() {
                 let s = p.slot[b][i];
                 if s != NO_SLICE {
                     let s = usize::from(s);
-                    p.minutes[s]
-                        .entry(minute)
-                        .or_default()
-                        .add(status, minute_cache, bytes, ttfb);
+                    p.minutes[s].entry(minute).or_default().add(
+                        status,
+                        minute_cache,
+                        bytes,
+                        ttfb,
+                        w,
+                    );
                     if r.ip_id[i] != NO_IP {
                         p.ips[s].push(r.ip_id[i]);
                     }
                 }
             }
 
-            ov.requests += 1;
+            ov.requests += w;
             let is_hit = state.is_hit();
             let is_miss = state.outcome == Outcome::Miss;
-            ov.hit += i64::from(is_hit);
-            ov.miss += i64::from(is_miss);
-            ov.pass += i64::from(state.outcome == Outcome::Pass);
-            ov.synth += i64::from(state.outcome == Outcome::Synthetic);
-            ov.origin += i64::from(matches!(
+            if is_hit {
+                ov.hit += w;
+            }
+            if is_miss {
+                ov.miss += w;
+            }
+            if state.outcome == Outcome::Pass {
+                ov.pass += w;
+            }
+            if state.outcome == Outcome::Synthetic {
+                ov.synth += w;
+            }
+            if matches!(
                 state.outcome,
                 Outcome::Miss | Outcome::Pass | Outcome::Error
-            ));
-            if is_hit {
-                ov.saved += bytes.unwrap_or(0);
+            ) {
+                ov.origin += w;
             }
-            ov.total_bytes += bytes.unwrap_or(0);
-            ov.threats +=
-                i64::from(cell(r.waf, i) == Some(true) && cell(r.waf_resp, i) == Some(406));
+            let bytes_w = bytes.unwrap_or(0) as f64 * w;
+            if is_hit {
+                ov.saved += bytes_w;
+            }
+            ov.total_bytes += bytes_w;
+            if cell(r.waf, i) == Some(true) && cell(r.waf_resp, i) == Some(406) {
+                ov.threats += w;
+            }
             if let Some(e) = elapsed {
                 if is_hit {
-                    ov.hit_elapsed.0 += e as f64;
-                    ov.hit_elapsed.1 += 1;
+                    ov.hit_elapsed.0 += e as f64 * w;
+                    ov.hit_elapsed.1 += w;
                 } else if is_miss {
-                    ov.miss_elapsed.0 += e as f64;
-                    ov.miss_elapsed.1 += 1;
+                    ov.miss_elapsed.0 += e as f64 * w;
+                    ov.miss_elapsed.1 += w;
                 }
             }
             if let Some(t) = ttfb {
                 if is_hit {
-                    ov.hit_ttfb.0 += t;
-                    ov.hit_ttfb.1 += 1;
+                    ov.hit_ttfb.0 += t * w;
+                    ov.hit_ttfb.1 += w;
                 } else if is_miss {
-                    ov.miss_ttfb.0 += t;
-                    ov.miss_ttfb.1 += 1;
+                    ov.miss_ttfb.0 += t * w;
+                    ov.miss_ttfb.1 += w;
                 }
             }
             if let (Some(t), Some(e)) = (ttfb, elapsed) {
@@ -7116,15 +7177,15 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                     ottfb_ms.and_then(|_| ottlb.filter(|&v| v >= 0).map(|v| v as f64 / 1000.0))
                 };
                 let ttfb_ms = t * 1000.0;
-                ov.waterfall += 1;
+                ov.waterfall += w;
                 if let Some(first) = ottfb_ms {
-                    ov.waterfall_first_byte += 1;
-                    ov.edge_processing += (ttfb_ms - first).max(0.0);
-                    ov.origin_wait += first;
+                    ov.waterfall_first_byte += w;
+                    ov.edge_processing += (ttfb_ms - first).max(0.0) * w;
+                    ov.origin_wait += first * w;
                     if let Some(last) = ottlb_ms {
-                        ov.waterfall_last_byte += 1;
-                        ov.origin_download += (last - first).max(0.0);
-                        ov.client_download += (e as f64 / 1000.0 - last.max(ttfb_ms)).max(0.0);
+                        ov.waterfall_last_byte += w;
+                        ov.origin_download += (last - first).max(0.0) * w;
+                        ov.client_download += (e as f64 / 1000.0 - last.max(ttfb_ms)).max(0.0) * w;
                     }
                 }
             }
@@ -7137,29 +7198,29 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     row.extend_from_slice(&[
         (C::Bundle, V::S("overview")),
         (C::Bucket, V::I(bucket)),
-        (C::Requests, V::I(ov.requests)),
-        (C::CacheStateV2Requests, V::I(ov.requests)),
-        (C::HitRequests, V::I(ov.hit)),
-        (C::MissRequests, V::I(ov.miss)),
-        (C::PassRequests, V::I(ov.pass)),
-        (C::SynthRequests, V::I(ov.synth)),
-        (C::OriginRequests, V::I(ov.origin)),
-        (C::BandwidthSaved, V::I(ov.saved)),
-        (C::TotalBandwidth, V::I(ov.total_bytes)),
-        (C::ShieldHits, V::I(0)),
-        (C::ShieldTotal, V::I(0)),
-        (C::ThreatsBlocked, V::I(ov.threats)),
+        (C::Requests, V::F(ov.requests)),
+        (C::CacheStateV2Requests, V::F(ov.requests)),
+        (C::HitRequests, V::F(ov.hit)),
+        (C::MissRequests, V::F(ov.miss)),
+        (C::PassRequests, V::F(ov.pass)),
+        (C::SynthRequests, V::F(ov.synth)),
+        (C::OriginRequests, V::F(ov.origin)),
+        (C::BandwidthSaved, V::F(ov.saved)),
+        (C::TotalBandwidth, V::F(ov.total_bytes)),
+        (C::ShieldHits, V::F(0.0)),
+        (C::ShieldTotal, V::F(0.0)),
+        (C::ThreatsBlocked, V::F(ov.threats)),
         (C::HitElapsedSum, V::F(ov.hit_elapsed.0)),
-        (C::HitElapsedCount, V::I(ov.hit_elapsed.1)),
+        (C::HitElapsedCount, V::F(ov.hit_elapsed.1)),
         (C::MissElapsedSum, V::F(ov.miss_elapsed.0)),
-        (C::MissElapsedCount, V::I(ov.miss_elapsed.1)),
+        (C::MissElapsedCount, V::F(ov.miss_elapsed.1)),
         (C::HitTtfbSum, V::F(ov.hit_ttfb.0)),
-        (C::HitTtfbCount, V::I(ov.hit_ttfb.1)),
+        (C::HitTtfbCount, V::F(ov.hit_ttfb.1)),
         (C::MissTtfbSum, V::F(ov.miss_ttfb.0)),
-        (C::MissTtfbCount, V::I(ov.miss_ttfb.1)),
-        (C::WaterfallCount, V::I(ov.waterfall)),
-        (C::WaterfallFirstByteCount, V::I(ov.waterfall_first_byte)),
-        (C::WaterfallLastByteCount, V::I(ov.waterfall_last_byte)),
+        (C::MissTtfbCount, V::F(ov.miss_ttfb.1)),
+        (C::WaterfallCount, V::F(ov.waterfall)),
+        (C::WaterfallFirstByteCount, V::F(ov.waterfall_first_byte)),
+        (C::WaterfallLastByteCount, V::F(ov.waterfall_last_byte)),
         (C::EdgeProcessingSum, V::F(ov.edge_processing)),
         (C::OriginWaitSum, V::F(ov.origin_wait)),
         (C::OriginDownloadSum, V::F(ov.origin_download)),
@@ -7182,12 +7243,12 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             (C::Bundle, V::S("pivot_totals")),
             (C::Bucket, V::I(bucket)),
             (C::Pivot, V::S(p.field)),
-            (C::Count, V::I(p.total)),
+            (C::Count, V::F(p.total)),
             (C::Truncated, V::B(p.truncated)),
         ]);
         for (s, value) in p.values.iter().enumerate() {
             let at = Some((p.field, value.as_ref()));
-            let requests: i64 = p.minutes[s].values().map(|m| m.requests).sum();
+            let requests: f64 = p.minutes[s].values().map(|m| m.requests).sum();
             let (hll, _) = sketch_ids(&mut p.ips[s], &ip_entries);
             hll_buf.clear();
             hll.encode_into(&mut hll_buf);
@@ -7196,7 +7257,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 (C::Bucket, V::I(bucket)),
                 (C::Pivot, V::S(p.field)),
                 (C::PivotValue, V::S(value)),
-                (C::Requests, V::I(requests)),
+                (C::Requests, V::F(requests)),
                 (C::IpSketch, V::Bin(hll_buf.as_slice())),
             ]);
             for (minute, m) in &p.minutes[s] {
@@ -7218,16 +7279,16 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         pivot_field: &str,
         pivot_value: &str,
         field: &str,
-        mut ranked: Vec<(Cow<'_, str>, i64)>,
+        mut ranked: Vec<(Cow<'_, str>, f64)>,
     ) {
-        let total: i64 = ranked.iter().map(|(_, n)| n).sum();
-        if total == 0 {
+        let total: f64 = ranked.iter().map(|(_, n)| *n).sum();
+        if total == 0.0 {
             return;
         }
         let truncated = ranked.len() > TOP_K;
         rank(
             &mut ranked,
-            |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)),
+            |a, b| cmp_f64_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0)),
             TOP_K,
         );
         out.push(&[
@@ -7236,7 +7297,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             (C::Pivot, V::S(pivot_field)),
             (C::PivotValue, V::S(pivot_value)),
             (C::FieldName, V::S(field)),
-            (C::Count, V::I(total)),
+            (C::Count, V::F(total)),
             (C::Truncated, V::B(truncated)),
         ]);
         for (v, n) in &ranked {
@@ -7247,7 +7308,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 (C::PivotValue, V::S(pivot_value)),
                 (C::FieldName, V::S(field)),
                 (C::Value, V::S(v)),
-                (C::Count, V::I(*n)),
+                (C::Count, V::F(*n)),
             ]);
         }
     }
@@ -7259,21 +7320,21 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         field: &str,
         sketched: bool,
         ip_entries: &[u32],
-        total: i64,
+        total: f64,
         truncated: bool,
         mut ranked: Vec<(Cow<'_, str>, FieldAgg)>,
         hll_buf: &mut Vec<u8>,
     ) {
         rank(
             &mut ranked,
-            |a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)),
+            |a, b| cmp_f64_desc(a.1.count, b.1.count).then_with(|| a.0.cmp(&b.0)),
             TOP_K,
         );
         out.push(&[
             (C::Bundle, V::S("field_totals")),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
-            (C::Count, V::I(total)),
+            (C::Count, V::F(total)),
             (C::Truncated, V::B(truncated)),
         ]);
         for (value, agg) in &ranked {
@@ -7282,11 +7343,11 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(field)),
                 (C::Value, V::S(value)),
-                (C::Count, V::I(agg.count)),
+                (C::Count, V::F(agg.count)),
             ]);
         }
         if sketched {
-            let ip_total: i64 = ranked
+            let ip_total: f64 = ranked
                 .iter()
                 .take(IP_TOP_K)
                 .map(|(_, agg)| agg.ip_rows)
@@ -7295,12 +7356,12 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 (C::Bundle, V::S("field_ip_totals")),
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(field)),
-                (C::Count, V::I(ip_total)),
+                (C::Count, V::F(ip_total)),
                 (C::Truncated, V::B(ranked.len() > IP_TOP_K)),
             ]);
         }
         for (value, agg) in ranked.iter_mut().take(IP_TOP_K) {
-            if agg.ip_rows == 0 {
+            if agg.ip_rows == 0.0 {
                 continue;
             }
             let (hll, observed) = sketch_ids(&mut agg.ips, ip_entries);
@@ -7311,7 +7372,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(field)),
                 (C::Value, V::S(value)),
-                (C::Count, V::I(agg.ip_rows)),
+                (C::Count, V::F(agg.ip_rows)),
                 (C::IpSketch, V::Bin(hll_buf.as_slice())),
                 (C::IpCountObserved, V::I(observed as i64)),
                 (C::SampleCapped, V::B(observed >= IP_SAMPLE_CAP)),
@@ -7333,13 +7394,13 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         hll_buf: &mut Vec<u8>,
     ) {
         if has_pivots {
-            type SliceCounts<'b> = Vec<(Cow<'b, str>, i64)>;
+            type SliceCounts<'b> = Vec<(Cow<'b, str>, f64)>;
             let mut sliced: Vec<Vec<SliceCounts<'a>>> = pivots
                 .iter()
                 .map(|p| vec![Vec::new(); p.values.len()])
                 .collect();
             for (id, agg) in ip_aggs.iter_mut().enumerate() {
-                if agg.count == 0 {
+                if agg.count == 0.0 {
                     continue;
                 }
                 let s = ip_strs[id];
@@ -7354,10 +7415,10 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 }
             }
         }
-        let mut total = 0i64;
+        let mut total = 0.0f64;
         let mut present = 0usize;
         for agg in ip_aggs.iter() {
-            if agg.count > 0 {
+            if agg.count > 0.0 {
                 total += agg.count;
                 present += 1;
             }
@@ -7368,15 +7429,16 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 .iter_mut()
                 .enumerate()
                 .filter_map(|(id, agg)| {
-                    (agg.count > 0).then(|| (Cow::Borrowed(ip_strs[id]), std::mem::take(agg)))
+                    (agg.count > 0.0).then(|| (Cow::Borrowed(ip_strs[id]), std::mem::take(agg)))
                 })
                 .collect()
         } else {
-            let mut counts: Vec<i64> = ip_aggs
+            let mut counts: Vec<f64> = ip_aggs
                 .iter()
-                .filter_map(|a| (a.count > 0).then_some(a.count))
+                .filter_map(|a| (a.count > 0.0).then_some(a.count))
                 .collect();
-            let (_, &mut cutoff, _) = counts.select_nth_unstable_by(TOP_K - 1, |a, b| b.cmp(a));
+            let (_, &mut cutoff, _) =
+                counts.select_nth_unstable_by(TOP_K - 1, |a, b| cmp_f64_desc(*a, *b));
             ip_aggs
                 .iter_mut()
                 .enumerate()
@@ -7403,7 +7465,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         hll_buf: &mut Vec<u8>,
     ) {
         if has_pivots {
-            let mut sliced: Vec<Vec<Vec<(Key, i64)>>> = pivots
+            let mut sliced: Vec<Vec<Vec<(Key, f64)>>> = pivots
                 .iter()
                 .map(|p| vec![Vec::new(); p.values.len()])
                 .collect();
@@ -7414,19 +7476,20 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             }
             for (p, sliced) in pivots.iter().zip(sliced) {
                 for (value, counts) in p.values.iter().zip(sliced) {
-                    let rendered: Vec<(Cow<'_, str>, i64)> =
+                    let rendered: Vec<(Cow<'_, str>, f64)> =
                         counts.into_iter().map(|(k, n)| (k.render(), n)).collect();
                     emit_slice_ranked(out, bucket, p.field, value, field, rendered);
                 }
             }
         }
-        let total: i64 = entries.iter().map(|(_, a)| a.count).sum();
+        let total: f64 = entries.iter().map(|(_, a)| a.count).sum();
         let truncated = entries.len() > TOP_K;
         let ranked: Vec<(Cow<'_, str>, FieldAgg)> = if entries.len() <= TOP_K {
             entries.drain(..).map(|(k, v)| (k.render(), v)).collect()
         } else {
-            let mut counts: Vec<i64> = entries.iter().map(|(_, a)| a.count).collect();
-            let (_, &mut cutoff, _) = counts.select_nth_unstable_by(TOP_K - 1, |a, b| b.cmp(a));
+            let mut counts: Vec<f64> = entries.iter().map(|(_, a)| a.count).collect();
+            let (_, &mut cutoff, _) =
+                counts.select_nth_unstable_by(TOP_K - 1, |a, b| cmp_f64_desc(*a, *b));
             entries
                 .drain(..)
                 .filter(|(_, a)| a.count >= cutoff)
@@ -7438,14 +7501,10 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         );
     }
     const SMALL_INT_CAP: usize = 1024;
-    let uniform_live: Vec<bool> = rows
-        .iter()
-        .map(|r| r.sample_prob.is_none() || r.live_rows.iter().all(|&i| r.row_weight(i) == 1))
-        .collect();
     let mut key_table: KeyTable = KeyTable::default();
-    let mut small_counts: Vec<i64> = Vec::new();
+    let mut small_counts: Vec<f64> = Vec::new();
     let mut small_touched: Vec<u16> = Vec::new();
-    let mut small_slices: Vec<Vec<(u16, i64)>> = Vec::new();
+    let mut small_slices: Vec<Vec<(u16, f64)>> = Vec::new();
     for field in fields().iter().copied().chain(extra) {
         let sketched = ip_sketch.contains(&field);
         if field == REF_STEM {
@@ -7454,17 +7513,11 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             let mut ref_scratch = String::new();
             for (b, r) in rows.iter().enumerate() {
                 let status_slots: Option<&[u16]> = has_pivots.then(|| pivots[0].slot[b].as_slice());
-                for_each_ref_stem(
-                    r,
-                    uniform_live[b],
-                    &mut ua_scratch,
-                    &mut ref_scratch,
-                    |i, stem| {
-                        let ip_id = if sketched { r.ip_id[i] } else { NO_IP };
-                        let slot = status_slots.map_or(NO_SLICE, |s| s[i]);
-                        add_ref_stem_agg(&mut ref_by_stem, stem, ip_id, slot);
-                    },
-                );
+                for_each_ref_stem(r, &mut ua_scratch, &mut ref_scratch, |i, stem| {
+                    let ip_id = if sketched { r.ip_id[i] } else { NO_IP };
+                    let slot = status_slots.map_or(NO_SLICE, |s| s[i]);
+                    add_ref_stem_agg(&mut ref_by_stem, stem, ip_id, slot, r.row_weight(i));
+                });
             }
             let mut stem_keys: Vec<String> = Vec::with_capacity(ref_by_stem.len());
             let mut stem_vals: Vec<FieldAgg> = Vec::with_capacity(ref_by_stem.len());
@@ -7518,22 +7571,18 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 let r = &rows[b];
                 let no_nulls = a.null_count() == 0;
                 let status_slots: Option<&[u16]> = has_pivots.then(|| pivots[0].slot[b].as_slice());
-                let mut visit = |i: usize| {
+                for &i in &r.live_rows {
                     if no_nulls || a.is_valid(i) {
                         let exact_id = r.ip_exact_id(i);
                         debug_assert_ne!(exact_id, NO_IP);
                         let ip_id = if sketched { r.ip_id[i] } else { NO_IP };
                         let slot = status_slots.map_or(NO_SLICE, |s| s[i]);
-                        update_field_agg_slot(&mut ip_aggs[exact_id as usize], ip_id, slot);
-                    }
-                };
-                if uniform_live[b] {
-                    for &i in &r.live_rows {
-                        visit(i);
-                    }
-                } else {
-                    for i in r.live() {
-                        visit(i);
+                        update_field_agg_slot(
+                            &mut ip_aggs[exact_id as usize],
+                            ip_id,
+                            slot,
+                            r.row_weight(i),
+                        );
                     }
                 }
             }
@@ -7554,9 +7603,9 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
         let all_bool = !sketched && resolved.iter().all(|(_, c)| matches!(c, FieldCol::B(_)));
         let all_int = !sketched && resolved.iter().all(|(_, c)| matches!(c, FieldCol::I(_)));
         if all_bool {
-            let mut counts = [0i64; 2];
-            let mut slice_counts: Vec<[i64; 2]> = if has_pivots {
-                vec![[0i64; 2]; pivots[0].values.len()]
+            let mut counts = [0.0f64; 2];
+            let mut slice_counts: Vec<[f64; 2]> = if has_pivots {
+                vec![[0.0f64; 2]; pivots[0].values.len()]
             } else {
                 Vec::new()
             };
@@ -7565,37 +7614,29 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 let r = &rows[b];
                 let no_nulls = a.null_count() == 0;
                 let status_slots: Option<&[u16]> = has_pivots.then(|| pivots[0].slot[b].as_slice());
-                let mut visit = |i: usize| {
+                for &i in &r.live_rows {
                     if no_nulls || a.is_valid(i) {
+                        let w = r.row_weight(i);
                         let idx = usize::from(a.value(i));
-                        counts[idx] += 1;
+                        counts[idx] += w;
                         if let Some(s) = status_slots {
                             let slot = s[i];
                             if slot != NO_SLICE {
-                                slice_counts[usize::from(slot)][idx] += 1;
+                                slice_counts[usize::from(slot)][idx] += w;
                             }
                         }
-                    }
-                };
-                if uniform_live[b] {
-                    for &i in &r.live_rows {
-                        visit(i);
-                    }
-                } else {
-                    for i in r.live() {
-                        visit(i);
                     }
                 }
             }
             for (idx, &count) in counts.iter().enumerate() {
-                if count > 0 {
+                if count > 0.0 {
                     let slices = if has_pivots {
                         Slices::Sparse(
                             slice_counts
                                 .iter()
                                 .enumerate()
                                 .filter_map(|(slot, sc)| {
-                                    (sc[idx] > 0).then_some((slot as u16, sc[idx]))
+                                    (sc[idx] > 0.0).then_some((slot as u16, sc[idx]))
                                 })
                                 .collect(),
                         )
@@ -7606,7 +7647,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                         Key::B(idx == 1),
                         FieldAgg {
                             count,
-                            ip_rows: 0,
+                            ip_rows: 0.0,
                             ips: Vec::new(),
                             slices,
                         },
@@ -7615,7 +7656,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             }
         } else if all_int {
             if small_counts.is_empty() {
-                small_counts.resize(SMALL_INT_CAP, 0);
+                small_counts.resize(SMALL_INT_CAP, 0.0);
             }
             if has_pivots && small_slices.is_empty() {
                 small_slices.resize_with(SMALL_INT_CAP, Vec::new);
@@ -7625,38 +7666,30 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 let r = &rows[b];
                 let no_nulls = a.null_count() == 0;
                 let status_slots: Option<&[u16]> = has_pivots.then(|| pivots[0].slot[b].as_slice());
-                let mut visit = |i: usize| {
+                for &i in &r.live_rows {
                     if no_nulls || a.is_valid(i) {
+                        let w = r.row_weight(i);
                         let v = a.value(i);
                         if (0..SMALL_INT_CAP as i64).contains(&v) {
                             let idx = v as usize;
-                            if small_counts[idx] == 0 {
+                            if small_counts[idx] == 0.0 {
                                 small_touched.push(idx as u16);
                             }
-                            small_counts[idx] += 1;
+                            small_counts[idx] += w;
                             if let Some(s) = status_slots {
                                 let slot = s[i];
                                 if slot != NO_SLICE {
                                     let sl = &mut small_slices[idx];
                                     match sl.iter_mut().find(|(sc, _)| *sc == slot) {
-                                        Some((_, n)) => *n += 1,
-                                        None => sl.push((slot, 1)),
+                                        Some((_, n)) => *n += w,
+                                        None => sl.push((slot, w)),
                                     }
                                 }
                             }
                         } else {
                             let slot = status_slots.map_or(NO_SLICE, |s| s[i]);
-                            key_table.record(Key::I(v), NO_IP, slot);
+                            key_table.record(Key::I(v), NO_IP, slot, w);
                         }
-                    }
-                };
-                if uniform_live[b] {
-                    for &i in &r.live_rows {
-                        visit(i);
-                    }
-                } else {
-                    for i in r.live() {
-                        visit(i);
                     }
                 }
             }
@@ -7672,7 +7705,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                     Key::I(i64::from(idx)),
                     FieldAgg {
                         count,
-                        ip_rows: 0,
+                        ip_rows: 0.0,
                         ips: Vec::new(),
                         slices,
                     },
@@ -7685,14 +7718,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             for (b, col) in resolved {
                 let r = &rows[b];
                 let status_slots: Option<&[u16]> = has_pivots.then(|| pivots[0].slot[b].as_slice());
-                scan_col_into_table(
-                    col,
-                    r,
-                    uniform_live[b],
-                    sketched,
-                    status_slots,
-                    &mut key_table,
-                );
+                scan_col_into_table(col, r, sketched, status_slots, &mut key_table);
             }
         }
         emit_field(
@@ -7712,8 +7738,9 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     drop(key_table);
     let mut sessions: FastMap<(&str, Option<&str>), Session> = FastMap::default();
     for r in &rows {
-        for i in r.live() {
+        for &i in &r.live_rows {
             let Some(ip) = cell(r.ip, i) else { continue };
+            let w = r.row_weight(i);
             let ts = r.ts.value(i);
             let s = sessions
                 .entry((ip, cell(r.ja4, i)))
@@ -7724,20 +7751,24 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
                 });
             s.first = s.first.min(ts);
             s.last = s.last.max(ts);
-            s.reqs += 1;
+            s.reqs += w;
             s.country = min_opt(s.country, cell(r.country, i));
             s.asn = min_opt(s.asn, cell(r.asn, i));
             let status = cell(r.status, i);
-            s.r4 += i64::from(status.is_some_and(|x| (400..=499).contains(&x)));
-            s.r5 += i64::from(status.is_some_and(|x| x >= 500));
-            s.bytes += cell(r.resp_bytes, i).unwrap_or(0);
+            if status.is_some_and(|x| (400..=499).contains(&x)) {
+                s.r4 += w;
+            }
+            if status.is_some_and(|x| x >= 500) {
+                s.r5 += w;
+            }
+            s.bytes += cell(r.resp_bytes, i).unwrap_or(0) as f64 * w;
             if let Some(rtt) = cell(r.tcp_rtt, i) {
-                s.rtt.0 += rtt;
-                s.rtt.1 += 1;
+                s.rtt.0 += rtt as f64 * w;
+                s.rtt.1 += w;
             }
             match cell(r.edge, i) {
-                Some(true) => s.edge += 1,
-                Some(false) => s.shield += 1,
+                Some(true) => s.edge += w,
+                Some(false) => s.shield += w,
                 None => {}
             }
             s.ua = min_opt(s.ua, cell(r.ua, i));
@@ -7746,7 +7777,7 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
     let mut sessions: Vec<_> = sessions.into_iter().collect();
     rank(
         &mut sessions,
-        |a, b| b.1.reqs.cmp(&a.1.reqs).then_with(|| a.0.cmp(&b.0)),
+        |a, b| cmp_f64_desc(a.1.reqs, b.1.reqs).then_with(|| a.0.cmp(&b.0)),
         SESSION_K,
     );
     for ((ip, ja4), s) in &sessions {
@@ -7757,19 +7788,19 @@ pub fn write_summary(batches: &[&RecordBatch], start: i64) -> Result<Vec<u8>, St
             (C::Ja4, ja4.map_or(V::Null, V::S)),
             (C::FirstTs, V::I(s.first)),
             (C::LastTs, V::I(s.last)),
-            (C::ReqCount, V::I(s.reqs)),
+            (C::ReqCount, V::F(s.reqs)),
             (C::Country, s.country.map_or(V::Null, V::S)),
             (C::Asn, s.asn.map_or(V::Null, V::I)),
-            (C::Reqs4xx, V::I(s.r4)),
-            (C::Reqs5xx, V::I(s.r5)),
-            (C::TotalBytes, V::I(s.bytes)),
-            (C::RttSum, V::I(s.rtt.0)),
-            (C::RttCount, V::I(s.rtt.1)),
-            (C::EdgeCount, V::I(s.edge)),
-            (C::ShieldCount, V::I(s.shield)),
+            (C::Reqs4xx, V::F(s.r4)),
+            (C::Reqs5xx, V::F(s.r5)),
+            (C::TotalBytes, V::F(s.bytes)),
+            (C::RttSum, V::F(s.rtt.0)),
+            (C::RttCount, V::F(s.rtt.1)),
+            (C::EdgeCount, V::F(s.edge)),
+            (C::ShieldCount, V::F(s.shield)),
             (C::UaMin, s.ua.map_or(V::Null, V::S)),
             (C::EdgeSidMax, V::Null),
-            (C::CmcdCount, V::I(0)),
+            (C::CmcdCount, V::F(0.0)),
         ]);
     }
     drop(sessions);
@@ -7930,7 +7961,7 @@ mod tests {
     #[test]
     fn top_rendered_items_and_top_timed_deferred_only_format_cutoff_eligible_keys() {
         let mut formatted = Vec::new();
-        let items = vec![(1i64, 10i64), (2, 5), (10, 5), (3, 5), (4, 1)];
+        let items = vec![(1i64, 10.0f64), (2, 5.0), (10, 5.0), (3, 5.0), (4, 1.0)];
         let (kept, total, truncated) = top_rendered_items(
             items,
             |n| *n,
@@ -7940,19 +7971,19 @@ mod tests {
                 k.to_string()
             },
         );
-        assert_eq!(total, 26);
+        assert_eq!(total, 26.0);
         assert!(truncated);
-        assert_eq!(kept, vec![("1".to_owned(), 10), ("10".to_owned(), 5)]);
+        assert_eq!(kept, vec![("1".to_owned(), 10.0), ("10".to_owned(), 5.0)]);
         assert!(!formatted.contains(&4));
 
         let mut timed_formatted = Vec::new();
         let timed = vec![
-            ((300_000i64, 1i64), 6i64),
-            ((0, 1), 4),
-            ((0, 2), 5),
-            ((0, 10), 5),
-            ((0, 3), 5),
-            ((0, 4), 1),
+            ((300_000i64, 1i64), 6.0f64),
+            ((0, 1), 4.0),
+            ((0, 2), 5.0),
+            ((0, 10), 5.0),
+            ((0, 3), 5.0),
+            ((0, 4), 1.0),
         ];
         let (labels, rows, total, truncated) = top_timed_deferred(
             timed,
@@ -7963,10 +7994,10 @@ mod tests {
                 k.to_string()
             },
         );
-        assert_eq!(total, 26);
+        assert_eq!(total, 26.0);
         assert!(truncated);
         assert_eq!(labels, vec!["1".to_owned(), "10".to_owned()]);
-        assert_eq!(rows, vec![(0, 0, 4), (0, 300_000, 6), (1, 0, 5)]);
+        assert_eq!(rows, vec![(0, 0, 4.0), (0, 300_000, 6.0), (1, 0, 5.0)]);
         assert!(!timed_formatted.contains(&4));
     }
 
@@ -7975,18 +8006,18 @@ mod tests {
         for bypass in [false, true] {
             let mut kt = KeyTable::default();
             kt.set_bypass_cache(bypass);
-            let mut expected: FastMap<i64, i64> = FastMap::default();
+            let mut expected: FastMap<i64, f64> = FastMap::default();
             for n in 0..400i64 {
-                kt.record(Key::I(n), NO_IP, NO_SLICE);
-                *expected.entry(n).or_default() += 1;
+                kt.record(Key::I(n), NO_IP, NO_SLICE, 1.0);
+                *expected.entry(n).or_default() += 1.0;
                 if n % 3 == 0 {
-                    kt.record(Key::I(n), NO_IP, NO_SLICE);
-                    *expected.entry(n).or_default() += 1;
+                    kt.record(Key::I(n), NO_IP, NO_SLICE, 1.0);
+                    *expected.entry(n).or_default() += 1.0;
                 }
             }
-            kt.record(Key::I(10), NO_IP, NO_SLICE);
-            kt.record(Key::I(10), NO_IP, NO_SLICE);
-            *expected.entry(10).or_default() += 2;
+            kt.record(Key::I(10), NO_IP, NO_SLICE, 1.0);
+            kt.record(Key::I(10), NO_IP, NO_SLICE, 1.0);
+            *expected.entry(10).or_default() += 2.0;
             assert_eq!(kt.entries.len(), expected.len());
             for (k, agg) in &kt.entries {
                 let Key::I(v) = *k else { unreachable!() };
@@ -7999,9 +8030,9 @@ mod tests {
 
         let mut dt = DimTable::default();
         for n in 0..320i64 {
-            dt.get_or_insert_mut(DimKey::K(Key::I(n))).requests += 1;
+            dt.get_or_insert_mut(DimKey::K(Key::I(n))).requests += 1.0;
             if n < 50 {
-                dt.get_or_insert_mut(DimKey::K(Key::I(n))).requests += 2;
+                dt.get_or_insert_mut(DimKey::K(Key::I(n))).requests += 2.0;
             }
         }
         assert_eq!(dt.entries.len(), 320);
@@ -8012,7 +8043,7 @@ mod tests {
                 .unwrap()
                 .1
                 .requests,
-            3
+            3.0
         );
         assert_eq!(
             dt.entries
@@ -8021,7 +8052,7 @@ mod tests {
                 .unwrap()
                 .1
                 .requests,
-            1
+            1.0
         );
     }
 
@@ -8093,7 +8124,7 @@ mod tests {
 
     #[test]
     fn arena_ranking_matches_owned_helpers_and_skips_none_rows() {
-        let items = vec![(1i64, 10i64), (2, 5), (10, 5), (3, 5), (4, 1)];
+        let items = vec![(1i64, 10.0f64), (2, 5.0), (10, 5.0), (3, 5.0), (4, 1.0)];
         let (want_kept, want_total, want_trunc) =
             top_rendered_items(items.clone(), |n| *n, 2, |k| k.to_string());
         let mut arena = String::new();
@@ -8107,7 +8138,7 @@ mod tests {
                 buf.push_str(std::str::from_utf8(fmt_i64_ascii(*k, &mut num)).unwrap());
             },
         );
-        let got_kept: Vec<(String, i64)> = kept
+        let got_kept: Vec<(String, f64)> = kept
             .into_iter()
             .map(|(ri, s, e)| (arena[s..e].to_owned(), rows[ri].1))
             .collect();
@@ -8117,12 +8148,12 @@ mod tests {
         );
 
         let timed = vec![
-            ((300_000i64, 1i64), (6i64, Some(6i64))),
-            ((0, 1), (4, None)),
-            ((0, 2), (5, Some(5))),
-            ((0, 10), (5, Some(5))),
-            ((0, 3), (5, None)),
-            ((0, 4), (1, Some(1))),
+            ((300_000i64, 1i64), (6.0f64, Some(6.0f64))),
+            ((0, 1), (4.0, None)),
+            ((0, 2), (5.0, Some(5.0))),
+            ((0, 10), (5.0, Some(5.0))),
+            ((0, 3), (5.0, None)),
+            ((0, 4), (1.0, Some(1.0))),
         ];
         let (labels, rows_idx, total, trunc) = rank_timed_deferred_slice(
             &timed,
@@ -8139,14 +8170,14 @@ mod tests {
             .into_iter()
             .map(|(s, e)| arena[s..e].to_owned())
             .collect();
-        let got_rows: Vec<(usize, i64, i64)> = rows_idx
+        let got_rows: Vec<(usize, i64, f64)> = rows_idx
             .into_iter()
             .map(|(rank_idx, step, ri)| (rank_idx, step, timed[ri].1 .1.unwrap()))
             .collect();
-        assert_eq!(total, 17);
+        assert_eq!(total, 17.0);
         assert!(trunc);
         assert_eq!(got_labels, vec!["1".to_owned(), "10".to_owned()]);
-        assert_eq!(got_rows, vec![(0, 300_000, 6), (1, 0, 5)]);
+        assert_eq!(got_rows, vec![(0, 300_000, 6.0), (1, 0, 5.0)]);
     }
 
     #[test]
@@ -8161,7 +8192,7 @@ mod tests {
                 for (si, &step) in steps.iter().enumerate() {
                     let proto = ((rep + di + si) % 5) as u8;
                     entry.add_fv(
-                        day, step, 1, false, proto, None, None, None, None, &caps, &mut meta,
+                        day, step, 1, false, proto, None, None, None, None, &caps, &mut meta, 1.0,
                     );
                 }
             }
@@ -8169,10 +8200,10 @@ mod tests {
         assert_eq!(entry.days.len(), days.len());
         assert_eq!(entry.steps.len(), steps.len());
         for (_, dv) in &entry.days {
-            assert_eq!(dv.cache[1].requests, 18);
+            assert_eq!(dv.cache[1].requests, 18.0);
         }
         for (_, counts) in &entry.steps {
-            assert_eq!(counts.iter().sum::<i64>(), 9);
+            assert_eq!(counts.iter().sum::<f64>(), 9.0);
         }
     }
 

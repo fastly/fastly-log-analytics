@@ -79,4 +79,48 @@ describe("Histogram", () => {
     expect(decoded.count()).toBe(10_000);
     expect(decoded.quantile(0.95)).toBe(spread.quantile(0.95));
   });
+
+  it("encodes, decodes, merges, and computes exact quantiles for v4 fractional weights", () => {
+    const h = new Histogram();
+    h.addWeight(0, 1.5);
+    h.addWeight(100, 2.5);
+    h.addWeight(1_000, 1.25);
+    h.addWeight(5_000, 0);
+    h.addWeight(5_000, Number.NaN);
+    h.addWeight(5_000, -1);
+    const bytes = h.toBytes()!;
+    expect(bytes[0]).toBe(4);
+    const decoded = Histogram.fromBytes(bytes)!;
+    expect(decoded.count()).toBeCloseTo(5.25, 12);
+    expect(decoded.min).toBe(0);
+    expect(decoded.max).toBe(1_000);
+    expect(decoded.quantile(0)).toBe(0);
+    expect(decoded.quantile(1)).toBe(1_000);
+    expect(decoded.quantile(0.25)).toBe(0);
+    expect(decoded.quantile(0.5)).toBeCloseTo(Math.sqrt(100 * 102), 9);
+    expect(decoded.quantile(0.95)).toBe(1_000);
+    expect(hex(decoded.toBytes()!)).toBe(hex(bytes));
+
+    const intHist = new Histogram();
+    intHist.addWeight(100, 2);
+    expect(intHist.toBytes()![0]).toBe(3);
+    intHist.merge(decoded);
+    expect(intHist.count()).toBeCloseTo(7.25, 12);
+    expect(intHist.toBytes()![0]).toBe(4);
+
+    // Reject negative, -0.0, NaN, empty, and truncated v4 blobs.
+    const neg = bytes.slice();
+    new DataView(neg.buffer, neg.byteOffset + 1, 8).setFloat64(0, -1, true);
+    expect(Histogram.fromBytes(neg)).toBeNull();
+    const negZero = bytes.slice();
+    new DataView(negZero.buffer, negZero.byteOffset + 1, 8).setFloat64(0, -0, true);
+    expect(Histogram.fromBytes(negZero)).toBeNull();
+    const nanBlob = bytes.slice();
+    new DataView(nanBlob.buffer, nanBlob.byteOffset + 1, 8).setFloat64(0, Number.NaN, true);
+    expect(Histogram.fromBytes(nanBlob)).toBeNull();
+    const emptyV4 = new Uint8Array(19);
+    emptyV4[0] = 4;
+    expect(Histogram.fromBytes(emptyV4)).toBeNull();
+    expect(Histogram.fromBytes(bytes.slice(0, -1))).toBeNull();
+  });
 });

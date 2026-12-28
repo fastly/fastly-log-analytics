@@ -263,8 +263,6 @@ const VALUE_COLS: &[(C, Op)] = &[
 ];
 
 /// One row per sample key (`value`); `requests` is always 1, so ranking keeps the smallest keys.
-/// Floats have no `Min`, so they keep the first source's value, like the strings' `Min` keeps
-/// one of equal rows.
 const PROXY_COLS: &[(C, Op)] = &[
     (C::Requests, Min),
     (C::Ip, Min),
@@ -904,6 +902,7 @@ pub(super) fn merge_cell(into: &mut Cell, from: Cell, op: Op) {
         (Cell::I(a), Cell::I(b), Sum) => *a = a.saturating_add(b),
         (Cell::F(a), Cell::F(b), Sum) => *a += b,
         (Cell::I(a), Cell::I(b), Min) => *a = (*a).min(b),
+        (Cell::F(a), Cell::F(b), Min) => *a = a.min(b),
         (Cell::I(a), Cell::I(b), Max) => *a = (*a).max(b),
         (Cell::S(a), Cell::S(b), Min) if b < *a => *a = b,
         (Cell::S(a), Cell::S(b), Max) if b > *a => *a = b,
@@ -936,6 +935,43 @@ pub(super) fn int(cell: &Cell) -> i64 {
         Cell::I(i) => *i,
         _ => 0,
     }
+}
+
+pub(super) fn num(cell: &Cell) -> f64 {
+    match cell {
+        Cell::F(f) => *f,
+        Cell::I(i) => *i as f64,
+        _ => 0.0,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct OrdF64(f64);
+
+impl OrdF64 {
+    #[inline]
+    fn new(v: f64) -> Self {
+        Self(if v == 0.0 { 0.0 } else { v })
+    }
+}
+
+impl Eq for OrdF64 {}
+
+impl PartialOrd for OrdF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrdF64 {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+#[inline]
+fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
+    OrdF64::new(b).cmp(&OrdF64::new(a))
 }
 
 #[derive(Clone, Copy)]
@@ -1012,9 +1048,10 @@ impl<'a> Cols<'a> {
     }
 
     #[inline]
-    fn f(&self, c: C, i: usize) -> Option<f64> {
+    pub(super) fn num(&self, c: C, i: usize) -> Option<f64> {
         match self.0[c as usize] {
             TypedCol::F64(a) if a.is_valid(i) => Some(a.value(i)),
+            TypedCol::I64(a) if a.is_valid(i) => Some(a.value(i) as f64),
             _ => None,
         }
     }
@@ -1040,7 +1077,7 @@ impl<'a> Cols<'a> {
         match (COLS[c as usize].1, op) {
             (Ty::Utf8, _) => self.s(c, i).map_or(Cell::Null, |s| Cell::S(s.to_owned())),
             (Ty::I64 | Ty::Ts, _) => self.i(c, i).map_or(Cell::Null, Cell::I),
-            (Ty::F64, _) => self.f(c, i).map_or(Cell::Null, Cell::F),
+            (Ty::F64, _) => self.num(c, i).map_or(Cell::Null, Cell::F),
             (Ty::Bin, MergeHll) => self
                 .bin(c, i)
                 .and_then(Hll::from_bytes)
@@ -1080,7 +1117,7 @@ impl<'a> Cols<'a> {
                     }
                 }
                 Ty::F64 => {
-                    if let Some(b) = self.f(*c, i) {
+                    if let Some(b) = self.num(*c, i) {
                         merge_cell(cell, Cell::F(b), *op);
                     }
                 }
@@ -1159,15 +1196,15 @@ impl<'a> Cols<'a> {
 
 #[derive(Default)]
 pub(super) struct FieldVal {
-    pub(super) count: i64,
-    pub(super) ip_rows: i64,
+    pub(super) count: f64,
+    pub(super) ip_rows: f64,
     pub(super) sketch: Option<Box<Hll>>,
     pub(super) capped: bool,
 }
 
 #[derive(Default)]
 pub(super) struct FieldAcc {
-    pub(super) total: i64,
+    pub(super) total: f64,
     pub(super) truncated: bool,
     pub(super) values: FastMap<String, FieldVal>,
     /// Folded sources (weighted like `Acc::sources`) that summarized this field.
@@ -1233,7 +1270,7 @@ impl GroupRows {
 #[derive(Default)]
 pub(super) struct GroupAcc {
     /// Requests of every value, including cut ones.
-    pub(super) total: i64,
+    pub(super) total: f64,
     pub(super) truncated: bool,
     pub(super) values: GroupRows,
     /// Folded sources (weighted like `Acc::sources`) with this field's `dim_totals` row.
@@ -1252,48 +1289,46 @@ impl GroupAcc {
         }
     }
 
-    pub(super) fn requests_cells(c: &[Cell]) -> i64 {
-        int(&c[0])
+    pub(super) fn requests_cells(c: &[Cell]) -> f64 {
+        num(&c[0])
     }
 
-    pub(super) fn requests(rows: &BTreeMap<i64, Vec<Cell>>) -> i64 {
+    pub(super) fn requests(rows: &BTreeMap<i64, Vec<Cell>>) -> f64 {
         rows.values().map(|c| Self::requests_cells(c)).sum()
     }
 
-    fn ip_win_score(c: &[Cell]) -> (i64, i64) {
-        let suspicious = int(c.first().unwrap_or(&Cell::Null));
-        let total = int(c.get(4).unwrap_or(&Cell::Null));
-        (suspicious, total)
+    fn ip_win_score(c: &[Cell]) -> (OrdF64, OrdF64) {
+        let suspicious = num(c.first().unwrap_or(&Cell::Null));
+        let total = num(c.get(4).unwrap_or(&Cell::Null));
+        (OrdF64::new(suspicious), OrdF64::new(total))
     }
 
-    fn ip_rsa_score(c: &[Cell]) -> i64 {
-        match c.get(5) {
-            Some(Cell::F(v)) if v.is_finite() => *v as i64,
-            Some(Cell::I(v)) => *v,
-            _ => 0,
-        }
+    fn ip_rsa_score(c: &[Cell]) -> OrdF64 {
+        let v = match c.get(5) {
+            Some(Cell::F(v)) if v.is_finite() => *v,
+            Some(Cell::I(v)) => *v as f64,
+            _ => 0.0,
+        };
+        OrdF64::new(v)
     }
 
     /// `(requests, elapsed_max_us, elapsed_avg_us, ttfb_max_us)` for a `urls/url` entry (`URL_COLS`).
-    pub(super) fn url_metrics(c: &[Cell]) -> (i64, i64, i64, i64) {
+    pub(super) fn url_metrics(c: &[Cell]) -> (f64, i64, i64, i64) {
         let cell_max = |cell: Option<&Cell>| match cell {
             Some(Cell::H(h)) if !h.is_empty() => Some(h.max),
             Some(Cell::PackedHist(bytes)) => Hist::packed_max(bytes),
             _ => None,
         };
-        let reqs = int(c.first().unwrap_or(&Cell::Null));
+        let reqs = num(c.first().unwrap_or(&Cell::Null));
         let elapsed_sum = match c.get(2) {
             Some(Cell::F(s)) => *s,
             _ => 0.0,
         };
-        let elapsed_cnt = match c.get(3) {
-            Some(Cell::I(cnt)) => *cnt,
-            _ => 0,
-        };
+        let elapsed_cnt = c.get(3).map_or(0.0, num);
         let ttfb_max = cell_max(c.get(4)).unwrap_or(0);
         let elapsed_max = cell_max(c.get(5)).unwrap_or(0);
-        let elapsed_avg = if elapsed_cnt > 0 {
-            (elapsed_sum / elapsed_cnt as f64) as i64
+        let elapsed_avg = if elapsed_cnt > 0.0 {
+            (elapsed_sum / elapsed_cnt) as i64
         } else {
             0
         };
@@ -1301,23 +1336,20 @@ impl GroupAcc {
     }
 
     /// `(requests, elapsed_max_us, elapsed_avg_us, 0)` for a `filtered_perf` `status:url`/`status:asn` entry.
-    fn elapsed_metrics(c: &[Cell]) -> (i64, i64, i64, i64) {
-        let reqs = int(c.first().unwrap_or(&Cell::Null));
+    fn elapsed_metrics(c: &[Cell]) -> (f64, i64, i64, i64) {
+        let reqs = num(c.first().unwrap_or(&Cell::Null));
         let elapsed_sum = match c.get(FILTERED_PERF_ELAPSED_SUM_IDX) {
             Some(Cell::F(s)) => *s,
             _ => 0.0,
         };
-        let elapsed_cnt = match c.get(FILTERED_PERF_ELAPSED_COUNT_IDX) {
-            Some(Cell::I(cnt)) => *cnt,
-            _ => 0,
-        };
+        let elapsed_cnt = c.get(FILTERED_PERF_ELAPSED_COUNT_IDX).map_or(0.0, num);
         let elapsed_max = match c.get(FILTERED_PERF_ELAPSED_HIST_IDX) {
             Some(Cell::H(h)) if !h.is_empty() => h.max,
             Some(Cell::PackedHist(bytes)) => Hist::packed_max(bytes).unwrap_or(0),
             _ => 0,
         };
-        let elapsed_avg = if elapsed_cnt > 0 {
-            (elapsed_sum / elapsed_cnt as f64) as i64
+        let elapsed_avg = if elapsed_cnt > 0.0 {
+            (elapsed_sum / elapsed_cnt) as i64
         } else {
             0
         };
@@ -1327,14 +1359,14 @@ impl GroupAcc {
     fn url_selection_flags(
         entries: &[(&String, &[Cell])],
         cut: usize,
-        min_requests: i64,
+        min_requests: f64,
         mode: UrlSelectionMode,
     ) -> Vec<bool> {
         let n = entries.len();
         if n <= cut {
             return vec![true; n];
         }
-        let metrics: Vec<(i64, i64, i64, i64)> = entries
+        let metrics: Vec<(f64, i64, i64, i64)> = entries
             .iter()
             .map(|(_, cells)| match mode {
                 UrlSelectionMode::TtfbOnly => {
@@ -1343,7 +1375,7 @@ impl GroupAcc {
                         Some(Cell::PackedHist(bytes)) => Hist::packed_max(bytes).unwrap_or(0),
                         _ => 0,
                     };
-                    (int(cells.first().unwrap_or(&Cell::Null)), 0, 0, ttfb_max)
+                    (num(cells.first().unwrap_or(&Cell::Null)), 0, 0, ttfb_max)
                 }
                 UrlSelectionMode::ElapsedOnly => Self::elapsed_metrics(cells),
                 UrlSelectionMode::Full => Self::url_metrics(cells),
@@ -1387,7 +1419,7 @@ impl GroupAcc {
                     b_elig
                         .cmp(&a_elig)
                         .then(ord)
-                        .then_with(|| b.0.cmp(&a.0))
+                        .then_with(|| cmp_f64_desc(a.0, b.0))
                         .then_with(|| entries[i].0.cmp(entries[j].0))
                 };
                 if limit > 0 && limit < order.len() {
@@ -1404,7 +1436,7 @@ impl GroupAcc {
             let cmp = |&i: &usize, &j: &usize| {
                 let a = metrics[i];
                 let b = metrics[j];
-                b.0.cmp(&a.0)
+                cmp_f64_desc(a.0, b.0)
                     .then_with(|| b.1.cmp(&a.1))
                     .then_with(|| b.3.cmp(&a.3))
                     .then_with(|| entries[i].0.cmp(entries[j].0))
@@ -1419,7 +1451,7 @@ impl GroupAcc {
         selected
     }
 
-    fn retain_urls_with(&mut self, keep: usize, min_requests: i64, mode: UrlSelectionMode) -> bool {
+    fn retain_urls_with(&mut self, keep: usize, min_requests: f64, mode: UrlSelectionMode) -> bool {
         let GroupRows::Untimed(map) = &mut self.values else {
             unreachable!("urls group is untimed");
         };
@@ -1445,7 +1477,7 @@ impl GroupAcc {
     pub(super) fn ranked_urls_with(
         &self,
         cut: usize,
-        min_requests: i64,
+        min_requests: f64,
         mode: UrlSelectionMode,
     ) -> Vec<(&String, &[Cell])> {
         let GroupRows::Untimed(map) = &self.values else {
@@ -1459,11 +1491,11 @@ impl GroupAcc {
             .filter(|&(_, keep_flag)| keep_flag)
             .map(|(entry, _)| (Self::requests_cells(entry.1), entry.0, entry.1))
             .collect();
-        kept.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        kept.sort_unstable_by(|a, b| cmp_f64_desc(a.0, b.0).then_with(|| a.1.cmp(b.1)));
         kept.into_iter().map(|(_, v, cells)| (v, cells)).collect()
     }
 
-    pub(super) fn ranked_urls(&self, cut: usize, min_requests: i64) -> Vec<(&String, &[Cell])> {
+    pub(super) fn ranked_urls(&self, cut: usize, min_requests: f64) -> Vec<(&String, &[Cell])> {
         self.ranked_urls_with(cut, min_requests, UrlSelectionMode::Full)
     }
 
@@ -1562,7 +1594,7 @@ impl GroupAcc {
             .iter()
             .map(|(v, rows)| (Self::requests(rows), v, rows))
             .collect();
-        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        ranked.sort_unstable_by(|a, b| cmp_f64_desc(a.0, b.0).then_with(|| a.1.cmp(b.1)));
         ranked.into_iter().map(|(_, v, rows)| (v, rows)).collect()
     }
 }
@@ -1573,15 +1605,15 @@ pub(super) type SampleRow = (i64, i64, Vec<Cell>);
 /// A `slice_totals` field of one slice and its `slice_fields` counts.
 #[derive(Default)]
 pub(super) struct SliceField {
-    pub(super) total: i64,
+    pub(super) total: f64,
     pub(super) truncated: bool,
-    pub(super) values: FastMap<String, i64>,
+    pub(super) values: FastMap<String, f64>,
 }
 
 /// The dashboard rollups of the rows with one pivot value (see [`summary::PIVOT_FIELDS`]).
 #[derive(Default)]
 pub(super) struct SliceAcc {
-    pub(super) requests: i64,
+    pub(super) requests: f64,
     pub(super) ips: Hll,
     pub(super) minutes: BTreeMap<i64, Vec<Cell>>,
     pub(super) fields: BTreeMap<String, SliceField>,
@@ -1591,7 +1623,7 @@ pub(super) struct SliceAcc {
 #[derive(Default)]
 pub(super) struct PivotAcc {
     /// Rows with a non-null value, cut values included.
-    pub(super) total: i64,
+    pub(super) total: f64,
     pub(super) truncated: bool,
     pub(super) values: FastMap<String, SliceAcc>,
     /// Folded sources (weighted like `Acc::sources`) with this pivot's `pivot_totals` row.
@@ -1631,6 +1663,8 @@ pub(super) struct Acc {
     /// A source of another summary version was folded in: the bundle is written as `mixed`,
     /// which readers skip.
     pub(super) foreign: bool,
+    pub(super) min_sample_prob: f64,
+    pub(super) weights_exact: bool,
     /// Bucket width (ms) of timed group rows: five minutes in an hour bundle, an hour in a day
     /// bundle.
     pub(super) step: i64,
@@ -1677,9 +1711,9 @@ fn retain_top_by<K: Ord + Clone + std::hash::Hash, V, S: std::hash::BuildHasher,
 fn retain_top<K: Ord + Clone + std::hash::Hash, V, S: std::hash::BuildHasher>(
     map: &mut HashMap<K, V, S>,
     k: usize,
-    count: impl Fn(&V) -> i64,
+    count: impl Fn(&V) -> f64,
 ) -> bool {
-    retain_top_by(map, k, count)
+    retain_top_by(map, k, |v| OrdF64::new(count(v)))
 }
 
 fn col_bit(c: C) -> u128 {
@@ -1866,6 +1900,8 @@ impl Acc {
             sample: Vec::new(),
             pivots: BTreeMap::new(),
             foreign: false,
+            min_sample_prob: 1.0,
+            weights_exact: true,
             step: match unit {
                 Unit::Hour => summary::SERIES_STEP_MS,
                 Unit::Day => HOUR_S * 1000,
@@ -1899,13 +1935,26 @@ impl Acc {
         let pq_bytes = bytes::Bytes::from(bytes);
         let metadata = ArrowReaderMetadata::load(&pq_bytes, Default::default())
             .map_err(|_| "summary_unreadable".to_string())?;
-        let version = metadata
-            .metadata()
-            .file_metadata()
-            .key_value_metadata()
-            .and_then(|kv| kv.iter().find(|kv| kv.key == "flp_summary"))
-            .and_then(|kv| kv.value.as_deref());
-        self.foreign |= version != Some(summary::SUMMARY_VERSION);
+        let kv_meta = metadata.metadata().file_metadata().key_value_metadata();
+        let kv = |key: &str| {
+            kv_meta
+                .and_then(|kvs| kvs.iter().find(|kv| kv.key == key))
+                .and_then(|kv| kv.value.as_deref())
+        };
+        let version = kv("flp_summary");
+        let is_v3 = version == Some("3");
+        let is_v4 = version == Some("4");
+        self.foreign |= !(is_v3 || is_v4);
+        let source_min_prob = if is_v4 {
+            kv("flp_summary_min_sample_prob")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|p| p.is_finite() && *p > 0.0 && *p <= 1.0)
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        let v4_exact = is_v4 && kv("flp_summary_weights_exact") == Some("1");
+        let mut saw_unsampled_v2 = false;
         let pq_schema = metadata.parquet_schema();
         let flat_schema = pq_schema.num_columns() == metadata.schema().fields().len();
         let layout_rgs = flat_schema.then(|| parse_layout_rgs(&metadata)).flatten();
@@ -1992,8 +2041,8 @@ impl Acc {
                                 );
                                 let data = crate::ingest::arrow::cell(index, i)?;
                                 if saw_overview
-                                    || cols.i(C::Requests, i)?
-                                        != (data.len() / summary::SHIELD_LEG_BYTES) as i64
+                                    || cols.num(C::Requests, i)?
+                                        != (data.len() / summary::SHIELD_LEG_BYTES) as f64
                                 {
                                     return None;
                                 }
@@ -2006,7 +2055,7 @@ impl Acc {
                                 Some(join)
                             });
                             saw_overview = true;
-                            empty_overview &= cols.i(C::Requests, i) == Some(0);
+                            empty_overview &= cols.num(C::Requests, i) == Some(0.0);
                         }
                         "field_totals" => {
                             let f = cols.s(C::FieldName, i).unwrap_or_default();
@@ -2034,12 +2083,13 @@ impl Acc {
                         }
                         "dim_totals" => {
                             let g = cols.s(C::Value, i).unwrap_or_default();
+                            let field = cols.s(C::FieldName, i).unwrap_or_default();
+                            if g == "ins_source" && field == "!sampling:unsampled_v2" {
+                                saw_unsampled_v2 = true;
+                            }
                             if let Some(g) = group_index(g).filter(|&idx| self.holds(&GROUPS[idx]))
                             {
-                                seen_groups.insert((
-                                    g,
-                                    cols.s(C::FieldName, i).unwrap_or_default().to_owned(),
-                                ));
+                                seen_groups.insert((g, field.to_owned()));
                             }
                         }
                         _ => {}
@@ -2065,6 +2115,11 @@ impl Acc {
         for pivot in seen_pivots {
             let acc = self.pivots.entry(pivot).or_default();
             acc.sources = acc.sources.saturating_add(weight);
+        }
+        let source_exact = v4_exact || (is_v3 && saw_unsampled_v2);
+        self.weights_exact &= source_exact;
+        if is_v4 {
+            self.min_sample_prob = self.min_sample_prob.min(source_min_prob);
         }
         self.sources = self.sources.saturating_add(weight);
         if !saw_overview {
@@ -2117,9 +2172,9 @@ impl Acc {
                 return i;
             }
             let value = cols.s(C::Value, i).unwrap_or_default();
-            let count = cols.i(C::Count, i).unwrap_or_default();
+            let count = cols.num(C::Count, i).unwrap_or_default();
             if let Some(v) = acc.values.get_mut(value) {
-                v.count = v.count.saturating_add(count);
+                v.count += count;
             } else {
                 acc.values.insert(
                     value.to_owned(),
@@ -2151,9 +2206,9 @@ impl Acc {
                 return i;
             }
             let value = cols.s(C::Value, i).unwrap_or_default();
-            let count = cols.i(C::Count, i).unwrap_or_default();
+            let count = cols.num(C::Count, i).unwrap_or_default();
             match acc.values.get_mut(value) {
-                Some(n) => *n = n.saturating_add(count),
+                Some(n) => *n += count,
                 None => {
                     acc.values.insert(value.to_owned(), count);
                 }
@@ -2206,9 +2261,7 @@ impl Acc {
             }
             "field_totals" => {
                 let acc = self.field_acc(f_str);
-                acc.total = acc
-                    .total
-                    .saturating_add(cols.i(C::Count, i).unwrap_or_default());
+                acc.total += cols.num(C::Count, i).unwrap_or_default();
                 acc.truncated |= cols.b(C::Truncated, i);
             }
             "all_fields" => {
@@ -2227,9 +2280,7 @@ impl Acc {
                 } else {
                     acc.values.entry(v_str.to_owned()).or_default()
                 };
-                v.ip_rows = v
-                    .ip_rows
-                    .saturating_add(cols.i(C::Count, i).unwrap_or_default());
+                v.ip_rows += cols.num(C::Count, i).unwrap_or_default();
                 let sketch = v.sketch.get_or_insert_with(Box::default);
                 if let Some(blob) = cols.bin(C::IpSketch, i) {
                     sketch.merge_bytes_with(blob, &mut scratch.hll);
@@ -2251,9 +2302,7 @@ impl Acc {
                     return;
                 };
                 let acc = self.group_acc(g, f_str);
-                acc.total = acc
-                    .total
-                    .saturating_add(cols.i(C::Requests, i).unwrap_or_default());
+                acc.total += cols.num(C::Requests, i).unwrap_or_default();
                 acc.truncated |= cols.b(C::Truncated, i);
             }
             "pivot_totals" => {
@@ -2264,18 +2313,14 @@ impl Acc {
                     self.pivots.insert(pivot.to_owned(), PivotAcc::default());
                 }
                 let acc = self.pivots.get_mut(pivot).expect("inserted");
-                acc.total = acc
-                    .total
-                    .saturating_add(cols.i(C::Count, i).unwrap_or_default());
+                acc.total += cols.num(C::Count, i).unwrap_or_default();
                 acc.truncated |= cols.b(C::Truncated, i);
             }
             "slice_overview" => {
                 let Some(slice) = self.slice_acc(cols, i) else {
                     return;
                 };
-                slice.requests = slice
-                    .requests
-                    .saturating_add(cols.i(C::Requests, i).unwrap_or_default());
+                slice.requests += cols.num(C::Requests, i).unwrap_or_default();
                 if let Some(blob) = cols.bin(C::IpSketch, i) {
                     slice.ips.merge_bytes_with(blob, &mut scratch.hll);
                 }
@@ -2300,9 +2345,7 @@ impl Acc {
                     slice.fields.insert(f_str.to_owned(), SliceField::default());
                 }
                 let acc = slice.fields.get_mut(f_str).expect("inserted");
-                acc.total = acc
-                    .total
-                    .saturating_add(cols.i(C::Count, i).unwrap_or_default());
+                acc.total += cols.num(C::Count, i).unwrap_or_default();
                 acc.truncated |= cols.b(C::Truncated, i);
             }
             "sample" => {
@@ -2382,10 +2425,10 @@ impl Acc {
                         *sources = 0;
                     }
                     sketched.select_nth_unstable_by(summary::IP_TOP_K - 1, |a, b| {
-                        b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(b.0))
+                        cmp_f64_desc(a.1.count, b.1.count).then_with(|| a.0.cmp(b.0))
                     });
                     for (_, v) in &mut sketched[summary::IP_TOP_K..] {
-                        v.ip_rows = 0;
+                        v.ip_rows = 0.0;
                         v.sketch = None;
                         v.capped = false;
                     }
@@ -2393,21 +2436,21 @@ impl Acc {
             }
         }
         retain_top(&mut self.sessions, summary::SESSION_K, |v| {
-            int(&v[SESSION_REQS])
+            num(&v[SESSION_REQS])
         });
         for (group, fields) in GROUPS.iter().zip(&mut self.groups) {
             for (field, acc) in fields.iter_mut() {
                 let cut = group.keep(field);
                 let cut_any = if group.name == "urls" && field == "url" {
-                    acc.retain_urls_with(cut, 5, UrlSelectionMode::Full)
+                    acc.retain_urls_with(cut, 5.0, UrlSelectionMode::Full)
                 } else if group.name == "urls" && field == "asn" {
-                    acc.retain_urls_with(cut, 10, UrlSelectionMode::Full)
+                    acc.retain_urls_with(cut, 10.0, UrlSelectionMode::Full)
                 } else if group.name == "filtered_origin" && field == "status:url" {
-                    acc.retain_urls_with(cut, 5, UrlSelectionMode::TtfbOnly)
+                    acc.retain_urls_with(cut, 5.0, UrlSelectionMode::TtfbOnly)
                 } else if group.name == "filtered_perf" && field == "status:url" {
-                    acc.retain_urls_with(cut, 5, UrlSelectionMode::ElapsedOnly)
+                    acc.retain_urls_with(cut, 5.0, UrlSelectionMode::ElapsedOnly)
                 } else if group.name == "filtered_perf" && field == "status:asn" {
-                    acc.retain_urls_with(cut, 10, UrlSelectionMode::ElapsedOnly)
+                    acc.retain_urls_with(cut, 10.0, UrlSelectionMode::ElapsedOnly)
                 } else if group.name == "filtered_sec" && field == "status:header_ip" {
                     let GroupRows::Untimed(map) = &mut acc.values else {
                         unreachable!("filtered_sec group is untimed");
@@ -2421,7 +2464,9 @@ impl Acc {
                         unreachable!("filtered_sec group is untimed");
                     };
                     retain_top_by(map, cut, |c| {
-                        int(c.get(FILTERED_SEC_RESP_BYTES_IDX).unwrap_or(&Cell::Null))
+                        OrdF64::new(num(c
+                            .get(FILTERED_SEC_RESP_BYTES_IDX)
+                            .unwrap_or(&Cell::Null)))
                     })
                 } else if group.name == "ins_ip" && field == "ip_win" {
                     let GroupRows::Untimed(map) = &mut acc.values else {
@@ -2512,28 +2557,38 @@ impl Acc {
         }) {
             routes.remove(SHIELD_ROUTE_PROOF);
         }
-        let mut writer = crate::ingest::convert::SummaryBatchWriter::try_new(
-            summary::schema(),
-            vec![
-                KeyValue::new(
-                    "flp_summary".into(),
-                    if foreign {
-                        "mixed".to_owned()
-                    } else {
-                        summary::SUMMARY_VERSION.to_string()
-                    },
-                ),
-                KeyValue::new(
-                    "flp_bundle".into(),
-                    if fin {
-                        label.to_owned()
-                    } else {
-                        format!("{label}_partial")
-                    },
-                ),
-            ],
-            false,
-        )?;
+        let mut kv = vec![
+            KeyValue::new(
+                "flp_summary".into(),
+                if foreign {
+                    "mixed".to_owned()
+                } else {
+                    summary::SUMMARY_VERSION.to_string()
+                },
+            ),
+            KeyValue::new(
+                "flp_bundle".into(),
+                if fin {
+                    label.to_owned()
+                } else {
+                    format!("{label}_partial")
+                },
+            ),
+        ];
+        if !foreign && self.min_sample_prob < 1.0 {
+            kv.push(KeyValue::new(
+                "flp_summary_min_sample_prob".into(),
+                self.min_sample_prob.to_string(),
+            ));
+        }
+        if !foreign && self.sources > 0 && self.weights_exact {
+            kv.push(KeyValue::new(
+                "flp_summary_weights_exact".into(),
+                "1".to_string(),
+            ));
+        }
+        let mut writer =
+            crate::ingest::convert::SummaryBatchWriter::try_new(summary::schema(), kv, false)?;
         let mut out = Out::new();
         let mut layout_rg: Vec<&'static [&'static str]> = Vec::new();
         let flush_group = |out: &mut Out,
@@ -2703,24 +2758,28 @@ impl Acc {
                                 let (mut ranked, extra_trunc) = if group.name == "urls"
                                     && field == "url"
                                 {
-                                    (acc.ranked_urls(cut, 5), false)
+                                    (acc.ranked_urls(cut, 5.0), false)
                                 } else if group.name == "urls" && field == "asn" {
-                                    (acc.ranked_urls(cut, 10), false)
+                                    (acc.ranked_urls(cut, 10.0), false)
                                 } else if group.name == "filtered_origin" && field == "status:url" {
                                     (
-                                        acc.ranked_urls_with(cut, 5, UrlSelectionMode::TtfbOnly),
+                                        acc.ranked_urls_with(cut, 5.0, UrlSelectionMode::TtfbOnly),
                                         false,
                                     )
                                 } else if group.name == "filtered_perf" && field == "status:url" {
                                     (
-                                        acc.ranked_urls_with(cut, 5, UrlSelectionMode::ElapsedOnly),
+                                        acc.ranked_urls_with(
+                                            cut,
+                                            5.0,
+                                            UrlSelectionMode::ElapsedOnly,
+                                        ),
                                         false,
                                     )
                                 } else if group.name == "filtered_perf" && field == "status:asn" {
                                     (
                                         acc.ranked_urls_with(
                                             cut,
-                                            10,
+                                            10.0,
                                             UrlSelectionMode::ElapsedOnly,
                                         ),
                                         false,
@@ -2735,9 +2794,9 @@ impl Acc {
                                 } else if group.name == "filtered_sec" && field == "status:bot_ua" {
                                     (
                                         GroupAcc::ranked_untimed_by(map, |c| {
-                                            int(c
+                                            OrdF64::new(num(c
                                                 .get(FILTERED_SEC_RESP_BYTES_IDX)
-                                                .unwrap_or(&Cell::Null))
+                                                .unwrap_or(&Cell::Null)))
                                         }),
                                         false,
                                     )
@@ -2753,7 +2812,9 @@ impl Acc {
                                     )
                                 } else {
                                     (
-                                        GroupAcc::ranked_untimed_by(map, GroupAcc::requests_cells),
+                                        GroupAcc::ranked_untimed_by(map, |c| {
+                                            OrdF64::new(GroupAcc::requests_cells(c))
+                                        }),
                                         false,
                                     )
                                 };
@@ -2764,7 +2825,7 @@ impl Acc {
                                     (C::Bucket, V::I(bucket)),
                                     (C::FieldName, V::S(&field)),
                                     (C::Value, V::S(group.name)),
-                                    (C::Requests, V::I(acc.total)),
+                                    (C::Requests, V::F(acc.total)),
                                     (C::Truncated, V::B(truncated)),
                                 ]);
                                 flush_if_full(out, section_groups, writer, layout_rg)?;
@@ -2792,7 +2853,7 @@ impl Acc {
                                     (C::Bucket, V::I(bucket)),
                                     (C::FieldName, V::S(&field)),
                                     (C::Value, V::S(group.name)),
-                                    (C::Requests, V::I(acc.total)),
+                                    (C::Requests, V::F(acc.total)),
                                     (C::Truncated, V::B(truncated)),
                                 ]);
                                 flush_if_full(out, section_groups, writer, layout_rg)?;
@@ -2890,7 +2951,9 @@ impl Acc {
                 continue;
             }
             let mut ranked: Vec<(String, FieldVal)> = acc.values.into_iter().collect();
-            ranked.sort_unstable_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
+            ranked.sort_unstable_by(|a, b| {
+                cmp_f64_desc(a.1.count, b.1.count).then_with(|| a.0.cmp(&b.0))
+            });
             let cut = top_k.unwrap_or(ranked.len());
             let truncated = acc.truncated || ranked.len() > cut;
             ranked.truncate(cut);
@@ -2898,7 +2961,7 @@ impl Acc {
                 (C::Bundle, V::S("field_totals")),
                 (C::Bucket, V::I(bucket)),
                 (C::FieldName, V::S(&field)),
-                (C::Count, V::I(acc.total)),
+                (C::Count, V::F(acc.total)),
                 (C::Truncated, V::B(truncated)),
             ]);
             flush_if_full(&mut out, FIELD_GROUPS, &mut writer, &mut layout_rg)?;
@@ -2908,7 +2971,7 @@ impl Acc {
                     (C::Bucket, V::I(bucket)),
                     (C::FieldName, V::S(&field)),
                     (C::Value, V::S(value)),
-                    (C::Count, V::I(v.count)),
+                    (C::Count, V::F(v.count)),
                 ]);
                 flush_if_full(&mut out, FIELD_GROUPS, &mut writer, &mut layout_rg)?;
             }
@@ -2922,12 +2985,12 @@ impl Acc {
             }
             let sketched = if fin { summary::IP_TOP_K } else { ranked.len() };
             if ip_covered {
-                let ip_total: i64 = ranked.iter().take(sketched).map(|(_, v)| v.ip_rows).sum();
+                let ip_total: f64 = ranked.iter().take(sketched).map(|(_, v)| v.ip_rows).sum();
                 out.push(&[
                     (C::Bundle, V::S("field_ip_totals")),
                     (C::Bucket, V::I(bucket)),
                     (C::FieldName, V::S(&field)),
-                    (C::Count, V::I(ip_total)),
+                    (C::Count, V::F(ip_total)),
                     (C::Truncated, V::B(truncated || ranked.len() > sketched)),
                 ]);
                 flush_if_full(&mut out, FIELD_GROUPS, &mut writer, &mut layout_rg)?;
@@ -2940,7 +3003,7 @@ impl Acc {
                     (C::Bucket, V::I(bucket)),
                     (C::FieldName, V::S(&field)),
                     (C::Value, V::S(value)),
-                    (C::Count, V::I(v.ip_rows)),
+                    (C::Count, V::F(v.ip_rows)),
                     (C::IpSketch, V::Bin(&hll.to_bytes())),
                     (
                         C::IpCountObserved,
@@ -2965,7 +3028,7 @@ impl Acc {
                 (C::Bundle, V::S("pivot_totals")),
                 (C::Bucket, V::I(bucket)),
                 (C::Pivot, V::S(&pivot)),
-                (C::Count, V::I(acc.total)),
+                (C::Count, V::F(acc.total)),
                 (C::Truncated, V::B(acc.truncated)),
             ]);
             flush_if_full(&mut out, SLICE_GROUPS, &mut writer, &mut layout_rg)?;
@@ -2979,7 +3042,7 @@ impl Acc {
                     (C::Bucket, V::I(bucket)),
                     head[0],
                     head[1],
-                    (C::Requests, V::I(slice.requests)),
+                    (C::Requests, V::F(slice.requests)),
                     (C::IpSketch, V::Bin(&blob)),
                 ]);
                 flush_if_full(&mut out, SLICE_GROUPS, &mut writer, &mut layout_rg)?;
@@ -3001,8 +3064,10 @@ impl Acc {
                     if !covered_fields.contains(&field) {
                         continue;
                     }
-                    let mut ranked: Vec<(String, i64)> = f.values.into_iter().collect();
-                    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    let mut ranked: Vec<(String, f64)> = f.values.into_iter().collect();
+                    ranked.sort_unstable_by(|a, b| {
+                        cmp_f64_desc(a.1, b.1).then_with(|| a.0.cmp(&b.0))
+                    });
                     let cut = top_k.unwrap_or(ranked.len());
                     let truncated = f.truncated || ranked.len() > cut;
                     ranked.truncate(cut);
@@ -3012,7 +3077,7 @@ impl Acc {
                         head[0],
                         head[1],
                         (C::FieldName, V::S(&field)),
-                        (C::Count, V::I(f.total)),
+                        (C::Count, V::F(f.total)),
                         (C::Truncated, V::B(truncated)),
                     ]);
                     flush_if_full(&mut out, SLICE_GROUPS, &mut writer, &mut layout_rg)?;
@@ -3024,7 +3089,7 @@ impl Acc {
                             head[1],
                             (C::FieldName, V::S(&field)),
                             (C::Value, V::S(&v)),
-                            (C::Count, V::I(n)),
+                            (C::Count, V::F(n)),
                         ]);
                         flush_if_full(&mut out, SLICE_GROUPS, &mut writer, &mut layout_rg)?;
                     }
@@ -3036,8 +3101,7 @@ impl Acc {
         let mut sessions: Vec<(SessionKey, Vec<Cell>)> =
             std::mem::take(&mut self.sessions).into_iter().collect();
         sessions.sort_unstable_by(|a, b| {
-            int(&b.1[SESSION_REQS])
-                .cmp(&int(&a.1[SESSION_REQS]))
+            cmp_f64_desc(num(&a.1[SESSION_REQS]), num(&b.1[SESSION_REQS]))
                 .then_with(|| a.0.cmp(&b.0))
         });
         sessions.truncate(summary::SESSION_K);
@@ -3175,7 +3239,7 @@ impl Fold for Acc {
     fn hour_end(&self, end_s: i64) -> Option<Vec<u8>> {
         let join = self.shield_join.as_ref()?;
         let routes = &self.groups[group_index("shield_routes")?];
-        let shielded = join.lost || routes.get(PENDING_ROUTES).is_some_and(|r| r.total > 0);
+        let shielded = join.lost || routes.get(PENDING_ROUTES).is_some_and(|r| r.total > 0.0);
         shielded.then(|| join.last_edges(end_s * 1000))?
     }
     fn finish(self, start: i64, unit: Unit) -> Result<Vec<u8>, String> {
@@ -3331,7 +3395,7 @@ mod layout_tests {
         let group = &GROUPS[idx];
         let gacc = acc.group_acc(idx, field);
         gacc.sources = 1;
-        gacc.total = count as i64;
+        gacc.total = count as f64;
         for i in 0..count {
             if group.timed {
                 let mut rows = BTreeMap::new();
@@ -3371,8 +3435,8 @@ mod layout_tests {
             url_vals.insert(
                 format!("/path/{i:04}"),
                 FieldVal {
-                    count: 500 - i,
-                    ip_rows: 0,
+                    count: (500 - i) as f64,
+                    ip_rows: 0.0,
                     sketch: None,
                     capped: false,
                 },
@@ -3381,7 +3445,7 @@ mod layout_tests {
         acc.fields.insert(
             "url".into(),
             FieldAcc {
-                total: 50_000,
+                total: 50_000.0,
                 truncated: false,
                 values: url_vals,
                 sources: 1,
@@ -3392,8 +3456,8 @@ mod layout_tests {
             status_vals.insert(
                 s.to_string(),
                 FieldVal {
-                    count: 100,
-                    ip_rows: 0,
+                    count: 100.0,
+                    ip_rows: 0.0,
                     sketch: None,
                     capped: false,
                 },
@@ -3402,7 +3466,7 @@ mod layout_tests {
         acc.fields.insert(
             "status".into(),
             FieldAcc {
-                total: 500,
+                total: 500.0,
                 truncated: false,
                 values: status_vals,
                 sources: 1,
@@ -3413,8 +3477,8 @@ mod layout_tests {
             cipher_vals.insert(
                 format!("cipher-{i:02}"),
                 FieldVal {
-                    count: 200 - i,
-                    ip_rows: 200 - i,
+                    count: (200 - i) as f64,
+                    ip_rows: (200 - i) as f64,
                     sketch: Some(Box::new(make_hll(500 + i, 12))),
                     capped: false,
                 },
@@ -3423,7 +3487,7 @@ mod layout_tests {
         acc.fields.insert(
             "tls_ciphers_sha".into(),
             FieldAcc {
-                total: 5_000,
+                total: 5_000.0,
                 truncated: false,
                 values: cipher_vals,
                 sources: 1,
