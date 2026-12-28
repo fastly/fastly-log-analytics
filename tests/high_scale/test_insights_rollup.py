@@ -796,6 +796,13 @@ session.query("CREATE DATABASE IF NOT EXISTS fla_r64_eff")
 session.query("USE fla_r64_eff")
 for stmt in clickhouse_single_node_ddl():
     session.query(stmt)
+for _alter in (
+    "ALTER TABLE request_aggregates ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_1h_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_1h_v2_marker ADD COLUMN IF NOT EXISTS source_w_requests Float64 DEFAULT 0",
+):
+    session.query(_alter)
 
 b_base = str(UUID(int=1))
 b_rep = str(UUID(int=2))
@@ -1055,6 +1062,13 @@ session.query("CREATE DATABASE IF NOT EXISTS fla_r37_apply")
 session.query("USE fla_r37_apply")
 for stmt in clickhouse_single_node_ddl():
     session.query(stmt)
+for _alter in (
+    "ALTER TABLE request_aggregates ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_1h_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_1h_v2_marker ADD COLUMN IF NOT EXISTS source_w_requests Float64 DEFAULT 0",
+):
+    session.query(_alter)
 
 hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) - timedelta(hours=4)
 b1, b2, b3 = (str(UUID(int=i)) for i in (1, 2, 3))
@@ -2073,6 +2087,13 @@ session.query("CREATE DATABASE IF NOT EXISTS fla_cov_test")
 session.query("USE fla_cov_test")
 for stmt in clickhouse_single_node_ddl():
     session.query(stmt)
+for _alter in (
+    "ALTER TABLE request_aggregates ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_1h_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_1h_v2_marker ADD COLUMN IF NOT EXISTS source_w_requests Float64 DEFAULT 0",
+):
+    session.query(_alter)
 
 batch = "00000000-0000-0000-0000-000000000101"
 session.query(
@@ -2208,6 +2229,13 @@ session.query("CREATE DATABASE IF NOT EXISTS fla_var_test")
 session.query("USE fla_var_test")
 for stmt in clickhouse_single_node_ddl():
     session.query(stmt)
+for _alter in (
+    "ALTER TABLE request_aggregates ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_1h_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_1h_v2_marker ADD COLUMN IF NOT EXISTS source_w_requests Float64 DEFAULT 0",
+):
+    session.query(_alter)
 
 batch = "00000000-0000-0000-0000-000000000202"
 session.query(
@@ -2595,6 +2623,13 @@ session.query("CREATE DATABASE IF NOT EXISTS fla_cov_fast_path")
 session.query("USE fla_cov_fast_path")
 for stmt in clickhouse_single_node_ddl():
     session.query(stmt)
+for _alter in (
+    "ALTER TABLE request_aggregates ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_1h_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_1h_v2_marker ADD COLUMN IF NOT EXISTS source_w_requests Float64 DEFAULT 0",
+):
+    session.query(_alter)
 
 b_ok = "00000000-0000-0000-0000-000000000401"
 b_rep = "00000000-0000-0000-0000-000000000402"
@@ -3010,17 +3045,19 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
             db.query(
                 "CREATE TABLE request_aggregates "
                 "(service_id String, bucket_start DateTime('UTC'), dimension String, value String, "
-                "request_count UInt64, batch_id UUID, publication_state String) "
+                "request_count UInt64, w_request_count Float64 DEFAULT 0, batch_id UUID, publication_state String) "
                 "ENGINE=MergeTree ORDER BY (service_id, bucket_start)"
             )
             db.query(
                 "CREATE TABLE request_aggregates_1h_v2 "
                 "(service_id String, bucket_start DateTime('UTC'), dimension String, value String, "
-                "request_count UInt64, generation UInt64) ENGINE=MergeTree ORDER BY (service_id, dimension, bucket_start)"
+                "request_count UInt64, w_request_count Float64 DEFAULT 0, generation UInt64) "
+                "ENGINE=MergeTree ORDER BY (service_id, dimension, bucket_start)"
             )
             db.query(
                 "CREATE TABLE request_aggregates_1h_v2_marker "
-                "(service_id String, bucket_start DateTime('UTC'), generation UInt64, built_at UInt64) "
+                "(service_id String, bucket_start DateTime('UTC'), generation UInt64, built_at UInt64, "
+                "source_w_requests Float64 DEFAULT 0) "
                 "ENGINE=MergeTree ORDER BY (service_id, bucket_start)"
             )
             db.query(
@@ -3050,7 +3087,8 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
                 f"('svc-cc','2026-12-20 12:00:00','url_cache','{batch}','visible','/hot','PASS',1.0,1)"
             )
             db.query(
-                f"INSERT INTO request_aggregates VALUES "
+                f"INSERT INTO request_aggregates "
+                f"(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
                 f"('svc-cc','2026-12-20 10:00:00','cache','HIT',2,'{agg_batch}','visible'),"
                 f"('svc-cc','2026-12-20 11:00:00','cache','MISS',1,'{agg_batch}','visible'),"
                 f"('svc-cc','2026-12-20 12:00:00','cache','MISS',2,'{agg_batch}','visible')"
@@ -3594,6 +3632,13 @@ session.query("CREATE DATABASE IF NOT EXISTS t_eff")
 session.query("USE t_eff")
 for stmt in clickhouse_single_node_ddl():
     session.query(stmt)
+for _alter in (
+    "ALTER TABLE request_aggregates ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_1h_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_1h_v2_marker ADD COLUMN IF NOT EXISTS source_w_requests Float64 DEFAULT 0",
+):
+    session.query(_alter)
 
 b_clean = "00000000-0000-0000-0000-000000000001"
 b_rep = "00000000-0000-0000-0000-000000000002"
@@ -3782,6 +3827,13 @@ session.query("CREATE DATABASE IF NOT EXISTS t_cc_scoped")
 session.query("USE t_cc_scoped")
 for stmt in clickhouse_single_node_ddl():
     session.query(stmt)
+for _alter in (
+    "ALTER TABLE request_aggregates ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_1h_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0",
+    "ALTER TABLE request_aggregates_1h_v2_marker ADD COLUMN IF NOT EXISTS source_w_requests Float64 DEFAULT 0",
+):
+    session.query(_alter)
 
 b_clean = "00000000-0000-0000-0000-000000000101"
 b_rep = "00000000-0000-0000-0000-000000000102"

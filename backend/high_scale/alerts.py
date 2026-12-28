@@ -41,14 +41,15 @@ def evaluate_slo_burn_alert(
     fast_burn_threshold = 14.4 * error_budget
     slow_burn_threshold = 6.0 * error_budget
 
+    w = "if(w_request_count > 0, w_request_count, toFloat64(request_count))"
     agg_table = request_aggregates_read_table()
     fence = visible_publication_fence_sql("request_aggregate", client=ch_client, service_id=service_id)
     query_5m = f"""
     SELECT
-        sumIf(request_count, bucket_start >= toStartOfFiveMinutes(now() - INTERVAL 5 MINUTE)) AS req_5m,
-        if(req_5m > 0, sumIf(request_count, bucket_start >= toStartOfFiveMinutes(now() - INTERVAL 5 MINUTE) AND toInt32OrZero(value) >= 500) / req_5m, 0.0) AS err_rate_5m,
-        sum(request_count) AS req_30m,
-        if(req_30m > 0, sumIf(request_count, toInt32OrZero(value) >= 500) / req_30m, 0.0) AS err_rate_30m
+        sumIf({w}, bucket_start >= toStartOfFiveMinutes(now() - INTERVAL 5 MINUTE)) AS req_5m,
+        if(req_5m > 0, sumIf({w}, bucket_start >= toStartOfFiveMinutes(now() - INTERVAL 5 MINUTE) AND toInt32OrZero(value) >= 500) / req_5m, 0.0) AS err_rate_5m,
+        sum({w}) AS req_30m,
+        if(req_30m > 0, sumIf({w}, toInt32OrZero(value) >= 500) / req_30m, 0.0) AS err_rate_30m
     FROM {agg_table}
     WHERE service_id = {{service_id:String}}
       AND dimension = 'status'
@@ -56,10 +57,10 @@ def evaluate_slo_burn_alert(
       AND {fence}"""
     query_hourly = f"""
     SELECT
-        sumIf(request_count, bucket_start >= toStartOfHour(now() - INTERVAL 1 HOUR)) AS req_1h,
-        if(req_1h > 0, sumIf(request_count, bucket_start >= toStartOfHour(now() - INTERVAL 1 HOUR) AND toInt32OrZero(value) >= 500) / req_1h, 0.0) AS err_rate_1h,
-        sum(request_count) AS req_6h,
-        if(req_6h > 0, sumIf(request_count, toInt32OrZero(value) >= 500) / req_6h, 0.0) AS err_rate_6h
+        sumIf({w}, bucket_start >= toStartOfHour(now() - INTERVAL 1 HOUR)) AS req_1h,
+        if(req_1h > 0, sumIf({w}, bucket_start >= toStartOfHour(now() - INTERVAL 1 HOUR) AND toInt32OrZero(value) >= 500) / req_1h, 0.0) AS err_rate_1h,
+        sum({w}) AS req_6h,
+        if(req_6h > 0, sumIf({w}, toInt32OrZero(value) >= 500) / req_6h, 0.0) AS err_rate_6h
     FROM {agg_table}
     WHERE service_id = {{service_id:String}}
       AND dimension = 'status'
@@ -111,13 +112,13 @@ def evaluate_slo_burn_alert(
             "err_rate_6h": rh_raw[3],
         }
     )
-    req_5m = int(r5.get("req_5m") or 0)
+    req_5m = float(r5.get("req_5m") or 0.0)
     err_5m = float(r5.get("err_rate_5m") or 0.0)
-    req_30m = int(r5.get("req_30m") or 0)
+    req_30m = float(r5.get("req_30m") or 0.0)
     err_30m = float(r5.get("err_rate_30m") or 0.0)
-    req_1h = int(rh.get("req_1h") or 0)
+    req_1h = float(rh.get("req_1h") or 0.0)
     err_1h = float(rh.get("err_rate_1h") or 0.0)
-    req_6h = int(rh.get("req_6h") or 0)
+    req_6h = float(rh.get("req_6h") or 0.0)
     err_6h = float(rh.get("err_rate_6h") or 0.0)
 
     is_fast_burn = (

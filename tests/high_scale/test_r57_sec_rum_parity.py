@@ -169,7 +169,7 @@ def test_hourly_rollup_clean_pairs_cte_chdb_parity(enable_analyzer: int) -> None
         db.query(
             "CREATE TABLE request_aggregates_1h_v2 ("
             "service_id String, bucket_start DateTime64(3, 'UTC'), dimension String, "
-            "value String, request_count UInt64, generation UInt64"
+            "value String, request_count UInt64, w_request_count Float64 DEFAULT 0, generation UInt64"
             ") ENGINE = MergeTree ORDER BY (service_id, bucket_start)"
         )
         db.query(
@@ -185,7 +185,8 @@ def test_hourly_rollup_clean_pairs_cte_chdb_parity(enable_analyzer: int) -> None
         db.query(
             "CREATE TABLE request_aggregates ("
             "service_id String, bucket_start DateTime64(3, 'UTC'), dimension String, "
-            "value String, request_count UInt64, batch_id UUID, publication_state String"
+            "value String, request_count UInt64, w_request_count Float64 DEFAULT 0, "
+            "batch_id UUID, publication_state String"
             ") ENGINE = MergeTree ORDER BY (service_id, bucket_start)"
         )
         db.query(
@@ -194,7 +195,7 @@ def test_hourly_rollup_clean_pairs_cte_chdb_parity(enable_analyzer: int) -> None
             f"('{pend}', 'svc-r57', 'request_aggregate', '1', 'pending', 1)"
         )
         db.query(
-            "INSERT INTO request_aggregates_1h_v2 VALUES "
+            "INSERT INTO request_aggregates_1h_v2 (service_id, bucket_start, dimension, value, request_count, generation) VALUES "
             f"('svc-r57', toDateTime64('{day:%Y-%m-%d} 00:00:00', 3, 'UTC'), 'pop', 'A', 10, 1), "
             f"('svc-r57', toDateTime64('{day:%Y-%m-%d} 00:00:00', 3, 'UTC'), 'pop', 'A', 999, 0), "
             f"('svc-r57', toDateTime64('{day:%Y-%m-%d} 01:00:00', 3, 'UTC'), 'pop', 'B', 20, 1), "
@@ -213,7 +214,7 @@ def test_hourly_rollup_clean_pairs_cte_chdb_parity(enable_analyzer: int) -> None
             f"('svc-r57', toDateTime64('{day:%Y-%m-%d} 02:00:00', 3, 'UTC'), 100)"
         )
         db.query(
-            "INSERT INTO request_aggregates VALUES "
+            "INSERT INTO request_aggregates (service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
             f"('svc-r57', toDateTime64('{day:%Y-%m-%d} 01:15:00', 3, 'UTC'), 'pop', 'B', 25, '{vis}', 'visible'), "
             f"('svc-r57', toDateTime64('{day:%Y-%m-%d} 01:20:00', 3, 'UTC'), 'pop', 'A', 500, '{pend}', 'visible'), "
             f"('svc-r57', toDateTime64('{day:%Y-%m-%d} 02:10:00', 3, 'UTC'), 'pop', 'A', 777, '{vis}', 'visible'), "

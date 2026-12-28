@@ -190,7 +190,11 @@ def _capture_site_sqls(label: str) -> dict[str, list[str]]:
             handler=lambda sql, _p: (
                 [{"source_rows": 2, "total_requests": 5, "status_requests": 3, "batch_count": 1, "batch_xor": 9}]
                 if "groupBitXor" in sql
-                else ([{"status_requests": 3}] if "sum(request_count) AS status_requests" in sql else [])
+                else (
+                    [{"status_requests": 3, "status_w_requests": 3.0}]
+                    if "sum(request_count) AS status_requests" in sql
+                    else []
+                )
             ),
         )
         _run_case("hr_candidates", lambda c: hr.list_candidate_hours(c, _SERVICE_ID, now=now))
@@ -339,7 +343,8 @@ def test_security_window_budget_fences_pending_and_uses_half_open_end(
     with chdb_session.Session(str(tmp_path / "budget")) as db:
         _seed_chdb(db, populate_v1=False, populate_v2=True)
         db.query(
-            "INSERT INTO request_aggregates_v2 VALUES "
+            "INSERT INTO request_aggregates_v2 "
+            "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
             f"('{_SERVICE_ID}', '2026-12-20 01:10:00', 'cache', 'HIT', 15, '{_BATCH_VISIBLE}', 'visible')"
         )
         client = _ChdbAggClient(db)
@@ -542,6 +547,10 @@ def _seed_chdb(db: Any, *, populate_v1: bool, populate_v2: bool) -> None:
         SET session_timezone='UTC';
         SET date_time_input_format='best_effort';
         {ddl}
+        ALTER TABLE request_aggregates ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0;
+        ALTER TABLE request_aggregates_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0;
+        ALTER TABLE request_aggregates_1h_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0;
+        ALTER TABLE request_aggregates_1h_v2_marker ADD COLUMN IF NOT EXISTS source_w_requests Float64 DEFAULT 0;
         CREATE TABLE high_scale_batch_publications
             (service_id String, domain String, generation String, batch_id UUID,
              publication_state String, manifest_version UInt64)
@@ -558,7 +567,10 @@ def _seed_chdb(db: Any, *, populate_v1: bool, populate_v2: bool) -> None:
             ORDER BY (service_id, event_timestamp);
         CREATE TABLE security_minute_dimensions
             (service_id LowCardinality(String), bucket_start DateTime('UTC'), dimension LowCardinality(String),
-             value String, requests UInt64, batch_id UUID,
+             value String, requests UInt64,
+             w_requests Float64 DEFAULT 0, w_verified_count Float64 DEFAULT 0,
+             w_impersonator_count Float64 DEFAULT 0, w_unverified_count Float64 DEFAULT 0,
+             batch_id UUID,
              publication_state Enum8('pending' = 1, 'visible' = 2),
              wellknown_bot_name String DEFAULT '', bot_category String DEFAULT '')
             ENGINE = MergeTree()
@@ -598,9 +610,17 @@ def _seed_chdb(db: Any, *, populate_v1: bool, populate_v2: bool) -> None:
         ('{_SERVICE_ID}', '2026-12-20 03:20:00', 'ua', 'Googlebot/2.1', 5, '{_BATCH_VISIBLE}', 'visible')
     """
     if populate_v1:
-        db.query(f"INSERT INTO request_aggregates VALUES {agg_rows}")
+        db.query(
+            "INSERT INTO request_aggregates "
+            "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) "
+            f"VALUES {agg_rows}"
+        )
     if populate_v2:
-        db.query(f"INSERT INTO request_aggregates_v2 VALUES {agg_rows}")
+        db.query(
+            "INSERT INTO request_aggregates_v2 "
+            "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) "
+            f"VALUES {agg_rows}"
+        )
     # Seal hour 01:00 (clean) and mark hour 02:00 dirty so live fallback runs against request_aggregates[_v2].
     source_for_seed = "request_aggregates" if populate_v1 else "request_aggregates_v2"
     now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
@@ -625,6 +645,7 @@ def _seed_chdb(db: Any, *, populate_v1: bool, populate_v2: bool) -> None:
                 digest_01.source_rows,
                 digest_01.status_requests,
                 1000,
+                digest_01.source_w_requests,
             )
         ],
     )

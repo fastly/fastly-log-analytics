@@ -485,12 +485,17 @@ def test_sessions_prebucket_parity_in_chdb(tmp_path) -> None:
             FROM numbers(60)
             """
         )
+        sample_w = hs_sessions._request_weight_expr("request_facts")
         for cte in (
-            hs_sessions._SESSIONS_SLIM_INDEX_FAST_CTE.format(where=where, request_timestamp="event_timestamp"),
-            hs_sessions._SESSIONS_INDEX_FAST_CTE.format(
-                where_clause=f"WHERE {where}", request_timestamp="event_timestamp"
+            hs_sessions._SESSIONS_SLIM_INDEX_FAST_CTE.format(
+                where=where, request_timestamp="event_timestamp", sample_weight=sample_w
             ),
-            hs_sessions._SESSIONS_FAST_CTE.format(where_clause=f"WHERE {where}", request_timestamp="event_timestamp"),
+            hs_sessions._SESSIONS_INDEX_FAST_CTE.format(
+                where_clause=f"WHERE {where}", request_timestamp="event_timestamp", sample_weight=sample_w
+            ),
+            hs_sessions._SESSIONS_FAST_CTE.format(
+                where_clause=f"WHERE {where}", request_timestamp="event_timestamp", sample_weight=sample_w
+            ),
         ):
             cte = cte.replace("{min_reqs_flag:UInt32}", "100").replace("{min_4xx_pct_flag:Float64}", "40.0")
             sql = (
@@ -605,7 +610,11 @@ def test_sessions_packed_key_parity_and_fallback_in_chdb(tmp_path) -> None:
             ]
 
             ref_sql = (
-                hs_sessions._SESSIONS_SLIM_INDEX_FAST_CTE.format(where=where_v4, request_timestamp="event_timestamp")
+                hs_sessions._SESSIONS_SLIM_INDEX_FAST_CTE.format(
+                    where=where_v4,
+                    request_timestamp="event_timestamp",
+                    sample_weight=hs_sessions._request_weight_expr("request_facts"),
+                )
                 + " SELECT ip, ja4, session_start, session_end, req_count, count() OVER () AS total_sessions "
                 f"FROM flagged_sessions ORDER BY {sort_by} {sort_dir}, ip ASC, ja4 ASC, session_start ASC, session_end ASC "
                 "LIMIT 100 OFFSET 0"
@@ -755,7 +764,9 @@ def test_sessions_packed_ipv6_parity_and_fallback_in_chdb() -> None:
                 ]
                 ref_sql = (
                     hs_sessions._SESSIONS_SLIM_INDEX_FAST_CTE.format(
-                        where=where_mix, request_timestamp="event_timestamp"
+                        where=where_mix,
+                        request_timestamp="event_timestamp",
+                        sample_weight=hs_sessions._request_weight_expr("request_facts"),
                     )
                     + " SELECT ip, ja4, session_start, session_end, req_count, count() OVER () AS total_sessions "
                     f"FROM flagged_sessions ORDER BY {sort_by} {sort_dir}, ip ASC, ja4 ASC, session_start ASC, session_end ASC "
@@ -853,13 +864,14 @@ def test_sessions_packed_ipv6_v2_binary_mask_edge_cases_in_chdb() -> None:
                     service_id LowCardinality(String),
                     event_timestamp DateTime64(3, 'UTC'),
                     client_ip Nullable(IPv6),
-                    custom_fields Map(String, String)
+                    custom_fields Map(String, String),
+                    `_cf_sample_prob` Nullable(Float64)
                 ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)
                 """
             )
             db.query(
                 """
-                INSERT INTO request_facts_v2 VALUES
+                INSERT INTO request_facts_v2 (service_id, event_timestamp, client_ip, custom_fields) VALUES
                 ('ok', '2026-09-15 10:00:10.000', toIPv6OrNull('1.2.3.4'), {'ja4':'ja'}),
                 ('ok', '2026-09-15 10:00:11.000', toIPv6OrNull('0.0.0.0'), {'ja4':'ja'}),
                 ('ok', '2026-09-15 10:00:12.000', toIPv6OrNull('::ffff:1.2.3.4'), {'ja4':'ja'}),
@@ -1545,7 +1557,8 @@ def test_sessions_ja4_dict_facts_ipv6_and_fallback_detection_in_chdb() -> None:
                 ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp);
                 CREATE TABLE request_facts_v2 (
                     service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'),
-                    client_ip Nullable(IPv6), custom_fields Map(String, String)
+                    client_ip Nullable(IPv6), custom_fields Map(String, String),
+                    `_cf_sample_prob` Nullable(Float64)
                 ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp);
                 INSERT INTO request_facts VALUES
                     ('v4', '2026-09-15 00:00:10.000', '1.2.3.4', {'ja4': 'j1'}),
@@ -1553,7 +1566,7 @@ def test_sessions_ja4_dict_facts_ipv6_and_fallback_detection_in_chdb() -> None:
                     ('v6', '2026-09-15 00:00:10.000', '2001:db8::1', {'ja4': 'j1'}),
                     ('empty', '2026-09-15 00:00:10.000', '', {'ja4': 'j1'}),
                     ('unspec', '2026-09-15 00:00:10.000', '::', {'ja4': 'j1'});
-                INSERT INTO request_facts_v2 VALUES
+                INSERT INTO request_facts_v2 (service_id, event_timestamp, client_ip, custom_fields) VALUES
                     ('v4', '2026-09-15 00:00:10.000', toIPv6OrNull('1.2.3.4'), {'ja4': 'j1'}),
                     ('v4m', '2026-09-15 00:00:10.000', toIPv6OrNull('::ffff:1.2.3.4'), {'ja4': 'j1'}),
                     ('z4', '2026-09-15 00:00:10.000', toIPv6OrNull('0.0.0.0'), {'ja4': 'j1'}),
@@ -1617,6 +1630,7 @@ def test_sessions_rolling_window_uses_rollup_and_keeps_exact_any_ja4_in_chdb(
                 CREATE TABLE request_aggregates_v2
                     (service_id LowCardinality(String), bucket_start DateTime('UTC'),
                      dimension LowCardinality(String), value String, request_count UInt64,
+                     w_request_count Float64 DEFAULT 0,
                      batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2))
                     ENGINE = MergeTree()
                     ORDER BY (service_id, dimension, bucket_start, value, batch_id);
@@ -1633,16 +1647,22 @@ def test_sessions_rolling_window_uses_rollup_and_keeps_exact_any_ja4_in_chdb(
                     `_cf_edge` Nullable(UInt8),
                     `_cf_resp_bytes` Nullable(UInt64),
                     `_cf_status` Nullable(UInt16),
-                    `_cf_asn` Nullable(UInt32)
+                    `_cf_asn` Nullable(UInt32),
+                    `_cf_sample_prob` Nullable(Float64)
                 ) ENGINE = MergeTree()
                 ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp);
                 INSERT INTO high_scale_batch_publications VALUES
                     ('svc', 'request', '1', '{vis}', 'visible', 1),
                     ('svc', 'request_aggregate', '1', '{vis}', 'visible', 1);
-                INSERT INTO request_aggregates_v2 VALUES
+                INSERT INTO request_aggregates_v2
+                    (service_id, bucket_start, dimension, value, request_count, batch_id, publication_state)
+                VALUES
                     ('svc', '2026-09-15 00:00:00', 'ja4', 'outside_ja4', 1, '{vis}', 'visible'),
                     ('svc', '2026-09-15 00:10:00', 'is_ipv6', 'true', 1, '{vis}', 'visible');
-                INSERT INTO request_facts_v2 VALUES
+                INSERT INTO request_facts_v2
+                    (service_id, event_timestamp, batch_id, country, client_ip, url, custom_fields, cmcd,
+                     `_cf_tcp_rtt`, `_cf_edge`, `_cf_resp_bytes`, `_cf_status`, `_cf_asn`)
+                VALUES
                     ('svc', '2026-09-15 00:00:10.000', '{vis}', 'US', toIPv6OrNull('1.2.3.4'), '/outside', {{'ja4':'outside_ja4','status':'200'}}, {{}}, NULL, 1, 10, 200, 64500),
                     ('svc', '2026-09-15 00:05:00.250', '{vis}', 'US', toIPv6OrNull('2001:db8::1'), '/inside', {{'ja4':'','status':'200'}}, {{}}, 5000, 1, 100, 200, 64500);
                 """
@@ -1725,11 +1745,15 @@ def test_sessions_v2_enrich_and_detail_use_raw_ipv6_predicates_in_chdb(monkeypat
                     `_cf_resp_bytes` Nullable(UInt64),
                     `_cf_status` Nullable(UInt16),
                     `_cf_asn` Nullable(UInt32),
+                    `_cf_sample_prob` Nullable(Float64),
                     INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 4
                 ) ENGINE = MergeTree()
                 ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp);
                 INSERT INTO high_scale_batch_publications VALUES ('svc', 'request', '1', '{vis}', 'visible', 1);
-                INSERT INTO request_facts_v2 VALUES
+                INSERT INTO request_facts_v2
+                    (service_id, event_timestamp, batch_id, country, client_ip, url, custom_fields, cmcd,
+                     `_cf_elapsed`, `_cf_tcp_rtt`, `_cf_edge`, `_cf_resp_bytes`, `_cf_status`, `_cf_asn`)
+                VALUES
                     ('svc', '2026-09-15 00:01:00.000', '{vis}', 'US', toIPv6OrNull('1.2.3.4'), '/v4', {{'ja4':'j1','ua':'A'}}, {{}}, 1000, 5000, 1, 100, 200, 64500),
                     ('svc', '2026-09-15 00:02:00.000', '{vis}', 'CA', toIPv6OrNull('0.0.0.0'), '/z4', {{'ja4':'j1','ua':'B'}}, {{}}, 1000, 6000, 1, 100, 200, 64501),
                     ('svc', '2026-09-15 00:03:00.000', '{vis}', 'GB', toIPv6OrNull('2001:db8::1'), '/v6', {{'ja4':'j1','ua':'C'}}, {{}}, 1000, 7000, 1, 100, 200, 64502),
@@ -1996,19 +2020,21 @@ def test_sessions_ja4_dict_rollup_parity_in_chdb(monkeypatch: pytest.MonkeyPatch
             CREATE TABLE request_aggregates_v2
                 (service_id LowCardinality(String), bucket_start DateTime('UTC'),
                  dimension LowCardinality(String), value String, request_count UInt64,
+                 w_request_count Float64 DEFAULT 0,
                  batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2))
                 ENGINE = MergeTree()
                 ORDER BY (service_id, dimension, bucket_start, value, batch_id);
             CREATE TABLE request_aggregates_1h_v2
                 (service_id LowCardinality(String), bucket_start DateTime('UTC'),
                  dimension LowCardinality(String), value String, request_count UInt64,
+                 w_request_count Float64 DEFAULT 0,
                  generation UInt64)
                 ENGINE = MergeTree()
                 ORDER BY (service_id, dimension, bucket_start, generation, value);
             CREATE TABLE request_aggregates_1h_v2_marker
                 (service_id LowCardinality(String), bucket_start DateTime('UTC'),
                  generation UInt64, source_digest String, source_rows UInt64,
-                 source_requests UInt64, built_at UInt64)
+                 source_requests UInt64, built_at UInt64, source_w_requests Float64 DEFAULT 0)
                 ENGINE = ReplacingMergeTree(generation)
                 ORDER BY (service_id, bucket_start);
             CREATE TABLE request_aggregates_1h_v2_dirty
@@ -2023,18 +2049,24 @@ def test_sessions_ja4_dict_rollup_parity_in_chdb(monkeypatch: pytest.MonkeyPatch
                 ('s_unobs_zero', 'request_aggregate', '1', '{vis}', 'visible', 1),
                 ('s_both', 'request_aggregate', '1', '{vis}', 'visible', 1),
                 ('s_no_ja4_v4', 'request_aggregate', '1', '{vis}', 'visible', 1);
-            INSERT INTO request_aggregates_1h_v2_marker VALUES
+            INSERT INTO request_aggregates_1h_v2_marker
+                (service_id, bucket_start, generation, source_digest, source_rows, source_requests, built_at)
+            VALUES
                 ('s_no_ipv6', '2026-09-15 01:00:00', 10, 'd1', 1, 1, 100),
                 ('s_no_ipv6', '2026-09-15 02:00:00', 10, 'd2', 1, 1, 100),
                 ('s_ipv6_cap', '2026-09-15 01:00:00', 10, 'd3', 1, 1, 100);
             INSERT INTO request_aggregates_1h_v2_dirty VALUES
                 ('s_no_ipv6', '2026-09-15 02:00:00', 100);
-            INSERT INTO request_aggregates_1h_v2 VALUES
+            INSERT INTO request_aggregates_1h_v2
+                (service_id, bucket_start, dimension, value, request_count, generation)
+            VALUES
                 ('s_no_ipv6', '2026-09-15 01:00:00', 'ja4', 'j_sealed', 5, 10),
                 ('s_no_ipv6', '2026-09-15 01:00:00', 'is_ipv6', 'false', 10, 10),
                 ('s_no_ipv6', '2026-09-15 01:00:00', 'is_ipv6', 'true', 0, 10),
                 ('s_no_ipv6', '2026-09-15 02:00:00', 'is_ipv6', 'true', 99, 10);
-            INSERT INTO request_aggregates_v2 VALUES
+            INSERT INTO request_aggregates_v2
+                (service_id, bucket_start, dimension, value, request_count, batch_id, publication_state)
+            VALUES
                 ('s_no_ipv6', '2026-09-15 02:10:00', 'ja4', 'j_live', 2, '{vis}', 'visible'),
                 ('s_no_ipv6', '2026-09-15 02:10:00', 'ja4', 'j_pending', 3, '{pend}', 'visible'),
                 ('s_no_ipv6', '2026-09-15 02:10:00', 'is_ipv6', 'true', 5, '{pend}', 'visible'),
@@ -2056,7 +2088,11 @@ def test_sessions_ja4_dict_rollup_parity_in_chdb(monkeypatch: pytest.MonkeyPatch
             """
         )
         many_ja4 = ", ".join(f"('s_ipv6_cap', '2026-09-15 01:00:00', 'ja4', 'j_{i:03d}', 1, 10)" for i in range(300))
-        db.query(f"INSERT INTO request_aggregates_1h_v2 VALUES {many_ja4}")
+        db.query(
+            "INSERT INTO request_aggregates_1h_v2 "
+            "(service_id, bucket_start, dimension, value, request_count, generation) "
+            f"VALUES {many_ja4}"
+        )
 
         def _query(sid: str, s: datetime, e: datetime) -> list[dict[str, Any]]:
             client = SimpleNamespace(enable_hourly_rollups=True)
@@ -2200,6 +2236,7 @@ def test_sessions_ja4_dict_unobserved_ipv6_avoids_fallback_in_chdb(monkeypatch: 
                 CREATE TABLE request_aggregates_v2
                     (service_id LowCardinality(String), bucket_start DateTime('UTC'),
                      dimension LowCardinality(String), value String, request_count UInt64,
+                     w_request_count Float64 DEFAULT 0,
                      batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2))
                     ENGINE = MergeTree()
                     ORDER BY (service_id, dimension, bucket_start, value, batch_id);
@@ -2216,7 +2253,8 @@ def test_sessions_ja4_dict_unobserved_ipv6_avoids_fallback_in_chdb(monkeypatch: 
                     `_cf_edge` Nullable(UInt8),
                     `_cf_resp_bytes` Nullable(UInt64),
                     `_cf_status` Nullable(UInt16),
-                    `_cf_asn` Nullable(UInt32)
+                    `_cf_asn` Nullable(UInt32),
+                    `_cf_sample_prob` Nullable(Float64)
                 ) ENGINE = MergeTree()
                 ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp);
                 INSERT INTO high_scale_batch_publications VALUES
@@ -2226,13 +2264,18 @@ def test_sessions_ja4_dict_unobserved_ipv6_avoids_fallback_in_chdb(monkeypatch: 
                     ('s_v6', 'request_aggregate', '1', '{vis}', 'visible', 1),
                     ('s_unobs', 'request', '1', '{vis}', 'visible', 1),
                     ('s_unobs', 'request_aggregate', '1', '{vis}', 'visible', 1);
-                INSERT INTO request_aggregates_v2 VALUES
+                INSERT INTO request_aggregates_v2
+                    (service_id, bucket_start, dimension, value, request_count, batch_id, publication_state)
+                VALUES
                     ('s_v4', '2026-09-15 00:05:00', 'ja4', 'j1', 1, '{vis}', 'visible'),
                     ('s_v4', '2026-09-15 00:05:00', 'is_ipv6', 'false', 1, '{vis}', 'visible'),
                     ('s_v6', '2026-09-15 00:05:00', 'ja4', 'j1', 1, '{vis}', 'visible'),
                     ('s_v6', '2026-09-15 00:05:00', 'is_ipv6', 'true', 1, '{vis}', 'visible'),
                     ('s_unobs', '2026-09-15 00:05:00', 'ja4', 'j1', 1, '{vis}', 'visible');
-                INSERT INTO request_facts_v2 VALUES
+                INSERT INTO request_facts_v2
+                    (service_id, event_timestamp, batch_id, country, client_ip, url, custom_fields, cmcd,
+                     `_cf_tcp_rtt`, `_cf_edge`, `_cf_resp_bytes`, `_cf_status`, `_cf_asn`)
+                VALUES
                     ('s_v4', '2026-09-15 00:05:00.000', '{vis}', 'US', toIPv6OrNull('1.2.3.4'), '/v4', {{'ja4':'j1','status':'200'}}, {{}}, 5000, 1, 100, 200, 64500),
                     ('s_v6', '2026-09-15 00:05:00.000', '{vis}', 'US', toIPv6OrNull('2001:db8::1'), '/v6', {{'ja4':'j1','status':'200'}}, {{}}, 5000, 1, 100, 200, 64500),
                     ('s_unobs', '2026-09-15 00:05:00.000', '{vis}', 'US', toIPv6OrNull('2001:db8::2'), '/unobs', {{'ja4':'j1','status':'200'}}, {{}}, 5000, 1, 100, 200, 64500);

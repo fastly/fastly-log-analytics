@@ -131,6 +131,31 @@ _IMPOSSIBLE_DISTANCE = (
 _TUNNEL = "ifNull(rtt_min > 0 AND tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.1, 0)"
 
 
+_REQUEST_AGG_WEIGHT = "if(w_request_count > 0, w_request_count, toFloat64(request_count))"
+_SEC_DIM_WEIGHT = "if(w_requests > 0, w_requests, toFloat64(requests))"
+_SEC_DIM_VERIFIED_WEIGHT = "if(w_requests > 0, w_verified_count, toFloat64(verified_count))"
+_SEC_DIM_IMPERSONATOR_WEIGHT = "if(w_requests > 0, w_impersonator_count, toFloat64(impersonator_count))"
+_SEC_DIM_UNVERIFIED_WEIGHT = "if(w_requests > 0, w_unverified_count, toFloat64(unverified_count))"
+_SAMPLE_PROB = "toFloat64OrNull(nullIf(custom_fields['sample_prob'], ''))"
+
+
+def _request_weight_expr(table: str | None = None) -> str:
+    target = request_facts_read_table() if table is None else table
+    prob = "`_cf_sample_prob`" if target == REQUEST_FACTS_V2_TABLE else _SAMPLE_PROB
+    return f"ifNull(if(isNotNull({prob}) AND isFinite({prob}) AND {prob} > 0 AND {prob} <= 1, 1.0 / {prob}, 1.0), 1.0)"
+
+
+def _weight_breakdown_sql(sql: str, table: str, *, coalesced: bool) -> str:
+    w = _request_weight_expr(table)
+    if coalesced:
+        return (
+            sql.replace("toUInt64(count()) AS v2", f"sum({w}) AS v2")
+            .replace("toUInt64(sum(v2) OVER ()) AS v3", "toFloat64(sum(v2) OVER ()) AS v3")
+            .replace("toUInt64(0) AS v3", "toFloat64(0) AS v3")
+        )
+    return sql.replace("count() AS request_count", f"sum({w}) AS request_count")
+
+
 def _is_v2_table(table: str | None) -> bool:
     return (request_facts_read_table() if table is None else table) == REQUEST_FACTS_V2_TABLE
 
@@ -292,7 +317,11 @@ def _run_breakdown(
     stride: int = 1,
 ) -> list[dict[str, Any]]:
     is_real_ch = is_real_clickhouse_client(service.client)
-    sql = build_standalone_breakdown_sql(spec, is_real_ch=is_real_ch, table=scope.table)
+    sql = _weight_breakdown_sql(
+        build_standalone_breakdown_sql(spec, is_real_ch=is_real_ch, table=scope.table),
+        scope.table,
+        coalesced=False,
+    )
     pk_sample = _security_pk_sample_clause(scope, stride) if (is_real_ch and stride > 1) else ""
     eff_stride = stride if pk_sample else 1
     if pk_sample:
@@ -310,7 +339,9 @@ def _run_breakdown(
     else:
         rows = _run(service, scope, spec.section, sql)
     if eff_stride > 1:
-        rows = [{**r, "request_count": int(r.get("request_count") or 0) * eff_stride} for r in rows]
+        rows = [{**r, "request_count": int(round(float(r.get("request_count") or 0) * eff_stride))} for r in rows]
+    else:
+        rows = [{**r, "request_count": int(round(float(r.get("request_count") or 0)))} for r in rows]
     return shape_standalone_breakdown_rows(spec, rows)
 
 
@@ -374,30 +405,31 @@ def _sec_agg_raw_edge_branches(
     edge_clause: str,
 ) -> list[str]:
     is_v2 = _is_v2_table(scope.table)
+    w = _request_weight_expr(scope.table)
     base_where = f"service_id={{service_id:String}} AND {fact_fence} AND {edge_clause}"
     branches: list[str] = []
     if "fingerprint_coverage" in wanted:
         sha_col = "`_cf_tls_ciphers_sha`" if is_v2 else "custom_fields['tls_ciphers_sha']"
         branches.append(
             f"SELECT 'cache' AS dimension, toUInt64(0) AS bucket_ts, '' AS key, "
-            f"toUInt64(count()) AS cnt, toUInt64(0) AS cnt2 FROM {scope.table} WHERE {base_where}"
+            f"sum({w}) AS cnt, toFloat64(0) AS cnt2 FROM {scope.table} WHERE {base_where}"
         )
         branches.append(
             f"SELECT 'tls_ciphers_sha' AS dimension, toUInt64(0) AS bucket_ts, '' AS key, "
-            f"toUInt64(countIf({sha_col} != '')) AS cnt, toUInt64(0) AS cnt2 FROM {scope.table} WHERE {base_where}"
+            f"sumIf({w}, {sha_col} != '') AS cnt, toFloat64(0) AS cnt2 FROM {scope.table} WHERE {base_where}"
         )
     if "proxy_dist" in wanted:
         p_col = "`_cf_p_type`" if is_v2 else "custom_fields['p_type']"
         branches.append(
             f"SELECT 'p_type' AS dimension, toUInt64(0) AS bucket_ts, {p_col} AS key, "
-            f"toUInt64(count()) AS cnt, toUInt64(0) AS cnt2 FROM {scope.table} "
+            f"sum({w}) AS cnt, toFloat64(0) AS cnt2 FROM {scope.table} "
             f"WHERE {base_where} AND {p_col} != '' GROUP BY key"
         )
     if "ipv6_adoption" in wanted:
         branches.append(
             f"SELECT 'is_ipv6' AS dimension, toUInt64(toUnixTimestamp(toStartOfHour(event_timestamp))) AS bucket_ts, "
-            f"'' AS key, toUInt64(countIf({_is_ipv6_expr(scope.table)})) AS cnt, "
-            f"toUInt64(countIf({_ipv6_observed_expr(scope.table)})) AS cnt2 FROM {scope.table} "
+            f"'' AS key, sumIf({w}, {_is_ipv6_expr(scope.table)}) AS cnt, "
+            f"sumIf({w}, {_ipv6_observed_expr(scope.table)}) AS cnt2 FROM {scope.table} "
             f"WHERE {base_where} GROUP BY bucket_ts"
         )
     if "verified_bots_ts" in wanted:
@@ -405,7 +437,7 @@ def _sec_agg_raw_edge_branches(
         branches.append(
             f"SELECT 'waf_sig_ind' AS dimension, "
             f"toUInt64(intDiv(toUnixTimestamp(event_timestamp), {bs}) * {bs}) AS bucket_ts, "
-            f"substring(tag, length('VERIFIED-BOT.') + 1) AS key, toUInt64(count()) AS cnt, toUInt64(0) AS cnt2 "
+            f"substring(tag, length('VERIFIED-BOT.') + 1) AS key, sum({w}) AS cnt, toFloat64(0) AS cnt2 "
             f"FROM {scope.table} ARRAY JOIN arrayMap(x -> trim(x), splitByChar(',', {waf_col})) AS tag "
             f"WHERE {base_where} AND positionCaseInsensitive({waf_col}, 'VERIFIED-BOT.') > 0 "
             "AND startsWith(lower(tag), 'verified-bot.') AND length(tag) > length('VERIFIED-BOT.') "
@@ -477,10 +509,14 @@ def _query_sec_agg_rollup(
     key_expr = f"multiIf({', '.join(key_arms)}, '')" if key_arms else "''"
 
     cnt_expr = (
-        f"sumIf(request_count, dimension != 'is_ipv6' OR {_IS_IPV6_VALUE})" if want_ipv6 else "sum(request_count)"
+        f"sumIf({_REQUEST_AGG_WEIGHT}, dimension != 'is_ipv6' OR {_IS_IPV6_VALUE})"
+        if want_ipv6
+        else f"sum({_REQUEST_AGG_WEIGHT})"
     )
     cnt2_expr = (
-        f"sumIf(request_count, dimension = 'is_ipv6' AND {_IPV6_OBSERVED_VALUE})" if want_ipv6 else "toUInt64(0)"
+        f"sumIf({_REQUEST_AGG_WEIGHT}, dimension = 'is_ipv6' AND {_IPV6_OBSERVED_VALUE})"
+        if want_ipv6
+        else "toFloat64(0)"
     )
     select_sql = f"dimension, {bucket_expr} AS bucket_ts, {key_expr} AS key, {cnt_expr} AS cnt, {cnt2_expr} AS cnt2"
 
@@ -542,15 +578,15 @@ def _query_sec_agg_rollup(
     with clickhouse_source("mixed" if edges else "projection"):
         rows = service.client.execute(f"/* hs_security:{tag} */ {sql}", {**scope.params, **extra_params})
 
-    total_rows = 0
+    total_rows = 0.0
     saw_cache = False
-    tls_pop = 0
-    p_counts: dict[str, int] = defaultdict(int)
-    ipv6_by_hour: dict[int, list[int]] = {}
-    vb_counts: dict[tuple[int, str], int] = defaultdict(int)
+    tls_pop = 0.0
+    p_counts: dict[str, float] = defaultdict(float)
+    ipv6_by_hour: dict[int, list[float]] = {}
+    vb_counts: dict[tuple[int, str], float] = defaultdict(float)
     for r in rows:
         dim = str(r.get("dimension") or "")
-        cnt = int(r.get("cnt") or 0)
+        cnt = float(r.get("cnt") or 0.0)
         if dim == "cache":
             saw_cache = True
             total_rows += cnt
@@ -561,10 +597,10 @@ def _query_sec_agg_rollup(
             if p_type:
                 p_counts[p_type] += cnt
         elif dim == "is_ipv6":
-            cnt2 = int(r.get("cnt2") or 0)
+            cnt2 = float(r.get("cnt2") or 0.0)
             if cnt2 > 0:
                 hr_ts = int(r.get("bucket_ts") or 0)
-                acc = ipv6_by_hour.setdefault(hr_ts, [0, 0])
+                acc = ipv6_by_hour.setdefault(hr_ts, [0.0, 0.0])
                 acc[0] += cnt
                 acc[1] += cnt2
         elif dim == "waf_sig_ind":
@@ -576,10 +612,12 @@ def _query_sec_agg_rollup(
     if want_fp:
         out["fingerprint_coverage"] = {"tls_ciphers_sha": (tls_pop / total_rows) if total_rows > 0 else 0.0}
         if include_total_rows and (saw_cache or not rows):
-            out["_total_rows"] = total_rows
+            out["_total_rows"] = int(round(total_rows))
     if want_proxy:
         out["proxy_dist"] = [
-            {"type": k, "count": v} for k, v in sorted(p_counts.items(), key=lambda kv: kv[1], reverse=True) if v > 0
+            {"type": k, "count": int(round(v))}
+            for k, v in sorted(p_counts.items(), key=lambda kv: kv[1], reverse=True)
+            if v > 0
         ]
     if want_ipv6:
         out["ipv6_adoption"] = [
@@ -588,7 +626,8 @@ def _query_sec_agg_rollup(
         ]
     if want_vb:
         out["verified_bots_ts"] = [
-            {"time": _sec_iso(ts), "bot_type": bt, "count": cnt} for (ts, bt), cnt in sorted(vb_counts.items())
+            {"time": _sec_iso(ts), "bot_type": bt, "count": int(round(cnt))}
+            for (ts, bt), cnt in sorted(vb_counts.items())
         ]
     return out
 
@@ -621,26 +660,28 @@ def _fingerprint_coverage(service: HighScaleService, scope: _Scope) -> dict[str,
         return _query_sec_agg_rollup(service, scope, ("fingerprint_coverage",), tag="fingerprint_coverage")[
             "fingerprint_coverage"
         ]
+    w = _request_weight_expr(scope.table)
     rows = _run(
         service,
         scope,
         "fingerprint_coverage",
-        "SELECT count() AS total_rows, countIf(custom_fields['tls_ciphers_sha'] != '') AS populated "
+        f"SELECT sum({w}) AS total_rows, sumIf({w}, custom_fields['tls_ciphers_sha'] != '') AS populated "
         f"FROM {scope.table} WHERE __WHERE__",
     )
-    total = int(rows[0]["total_rows"]) if rows else 0
-    return {"tls_ciphers_sha": (int(rows[0]["populated"]) / total) if rows and total > 0 else 0.0}
+    total = float(rows[0]["total_rows"] or 0.0) if rows else 0.0
+    return {"tls_ciphers_sha": (float(rows[0]["populated"] or 0.0) / total) if rows and total > 0 else 0.0}
 
 
 def _req_size_dist(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]]:
     case = _bucket_case("h", _REQ_HEADER_BUCKETS, _REQ_HEADER_LAST)
+    w = _request_weight_expr(scope.table)
     return _bucket_rows(
         _run(
             service,
             scope,
             "req_size_dist",
-            f"SELECT {case} AS bucket, count() AS count, min(h) AS min_val FROM "
-            f"(SELECT {_req_header_bytes_expr(scope.table)} AS h FROM {scope.table} WHERE __WHERE__) "
+            f"SELECT {case} AS bucket, toUInt64(round(sum(_w))) AS count, min(h) AS min_val FROM "
+            f"(SELECT {_req_header_bytes_expr(scope.table)} AS h, {w} AS _w FROM {scope.table} WHERE __WHERE__) "
             "WHERE h IS NOT NULL GROUP BY bucket ORDER BY min_val",
         )
     )
@@ -667,13 +708,14 @@ def _top_ips_header(service: HighScaleService, scope: _Scope, mask_ips: bool) ->
 
 def _conn_reuse_dist(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]]:
     case = _bucket_case("c", _CONN_REUSE_BUCKETS, _CONN_REUSE_LAST)
+    w = _request_weight_expr(scope.table)
     return _bucket_rows(
         _run(
             service,
             scope,
             "conn_reuse_dist",
-            f"SELECT {case} AS bucket, count() AS count, min(c) AS min_val FROM "
-            f"(SELECT {_conn_requests_expr(scope.table)} AS c FROM {scope.table} WHERE __WHERE__) "
+            f"SELECT {case} AS bucket, toUInt64(round(sum(_w))) AS count, min(c) AS min_val FROM "
+            f"(SELECT {_conn_requests_expr(scope.table)} AS c, {w} AS _w FROM {scope.table} WHERE __WHERE__) "
             "WHERE c IS NOT NULL AND c > 0 GROUP BY bucket ORDER BY min_val",
         )
     )
@@ -682,12 +724,13 @@ def _conn_reuse_dist(service: HighScaleService, scope: _Scope) -> list[dict[str,
 def _ipv6_adoption(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]]:
     if _agg_rollup_eligible(service, scope):
         return _query_sec_agg_rollup(service, scope, ("ipv6_adoption",), tag="ipv6_adoption")["ipv6_adoption"]
+    w = _request_weight_expr(scope.table)
     rows = _run(
         service,
         scope,
         "ipv6_adoption",
         "SELECT toUnixTimestamp(toStartOfHour(event_timestamp)) AS bucket_ts, "
-        f"countIf({_is_ipv6_expr(scope.table)}) * 100.0 / nullIf(countIf({_ipv6_observed_expr(scope.table)}), 0) AS pct "
+        f"sumIf({w}, {_is_ipv6_expr(scope.table)}) * 100.0 / nullIf(sumIf({w}, {_ipv6_observed_expr(scope.table)}), 0) AS pct "
         f"FROM {scope.table} WHERE __WHERE__ GROUP BY bucket_ts ORDER BY bucket_ts",
     )
     return [{"time": _sec_iso(r["bucket_ts"]), "pct": float(r["pct"])} for r in rows if r["pct"] is not None]
@@ -696,19 +739,24 @@ def _ipv6_adoption(service: HighScaleService, scope: _Scope) -> list[dict[str, A
 def _proxy_dist(service: HighScaleService, scope: _Scope) -> list[dict[str, Any]]:
     if _agg_rollup_eligible(service, scope):
         return _query_sec_agg_rollup(service, scope, ("proxy_dist",), tag="proxy_dist")["proxy_dist"]
+    w = _request_weight_expr(scope.table)
     rows = _run(
         service,
         scope,
         "proxy_dist",
-        f"SELECT custom_fields['p_type'] AS type, count() AS count FROM {scope.table} "
+        f"SELECT custom_fields['p_type'] AS type, sum({w}) AS count FROM {scope.table} "
         "WHERE __WHERE__ AND custom_fields['p_type'] != '' GROUP BY type ORDER BY count DESC",
     )
-    merged: dict[str, int] = defaultdict(int)
+    merged: dict[str, float] = defaultdict(float)
     for r in rows:
         p_type = _normalize_proxy_type(r["type"])
         if p_type:
-            merged[p_type] += int(r["count"])
-    return [{"type": k, "count": v} for k, v in sorted(merged.items(), key=lambda kv: kv[1], reverse=True) if v > 0]
+            merged[p_type] += float(r["count"] or 0.0)
+    return [
+        {"type": k, "count": int(round(v))}
+        for k, v in sorted(merged.items(), key=lambda kv: kv[1], reverse=True)
+        if v > 0
+    ]
 
 
 def _verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_seconds: int) -> list[dict[str, Any]]:
@@ -720,18 +768,22 @@ def _verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_seconds: 
             bucket_seconds=bucket_seconds,
             tag="verified_bots_ts",
         )["verified_bots_ts"]
+    w = _request_weight_expr(scope.table)
     rows = _run(
         service,
         scope,
         "verified_bots_ts",
         f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-        "substring(tag, length('VERIFIED-BOT.') + 1) AS bot_type, count() AS count "
+        f"substring(tag, length('VERIFIED-BOT.') + 1) AS bot_type, sum({w}) AS count "
         f"FROM {scope.table} ARRAY JOIN arrayMap(x -> trim(x), splitByChar(',', custom_fields['waf_sig'])) AS tag "
         "WHERE __WHERE__ AND positionCaseInsensitive(custom_fields['waf_sig'], 'VERIFIED-BOT.') > 0 "
         "AND startsWith(lower(tag), 'verified-bot.') AND length(tag) > length('VERIFIED-BOT.') "
         "GROUP BY bucket_ts, bot_type ORDER BY bucket_ts, bot_type",
     )
-    return [{"time": _sec_iso(r["bucket_ts"]), "bot_type": r["bot_type"], "count": int(r["count"])} for r in rows]
+    return [
+        {"time": _sec_iso(r["bucket_ts"]), "bot_type": r["bot_type"], "count": int(round(float(r["count"] or 0.0)))}
+        for r in rows
+    ]
 
 
 _NGWAF_PROJECTION_WHERE = (
@@ -765,17 +817,17 @@ def _resolve_unenriched_ngwaf_bots(
     bucket_seconds: int,
 ) -> tuple[dict[str, int], dict[str, str], dict[str, str], list[dict[str, Any]]]:
     """Resolve VERIFIED-BOT rows missing ``custom_fields['ngwaf_bot']`` via Postgres ``ngwaf_bots``."""
-    bot_totals: dict[str, int] = defaultdict(int)
+    bot_totals: dict[str, float] = defaultdict(float)
     bot_wk: dict[str, str] = {}
     bot_cat: dict[str, str] = {}
-    ts_buckets: dict[tuple[int, str], int] = defaultdict(int)
+    ts_buckets: dict[tuple[int, str], float] = defaultdict(float)
     ws_id = _ngwaf_workspace_id(service)
     if not ws_id or not is_real_clickhouse_client(service.client):
-        return bot_totals, bot_wk, bot_cat, []
+        return {}, bot_wk, bot_cat, []
 
     unenriched_sql = (
         f"SELECT intDiv(toUnixTimestamp(event_timestamp), {int(bucket_seconds)}) * {int(bucket_seconds)} AS bucket_ts, "
-        "custom_fields['waf_req_id'] AS waf_req_id, count() AS cnt, "
+        f"custom_fields['waf_req_id'] AS waf_req_id, sum({_request_weight_expr(scope.table)}) AS cnt, "
         "min(toUnixTimestamp(event_timestamp)) AS min_epoch, "
         "max(toUnixTimestamp(event_timestamp)) AS max_epoch "
         f"FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] = '' "
@@ -784,7 +836,7 @@ def _resolve_unenriched_ngwaf_bots(
     )
     unenriched = _run(service, scope, "ngwaf_unenriched", unenriched_sql)
     if not unenriched:
-        return bot_totals, bot_wk, bot_cat, []
+        return {}, bot_wk, bot_cat, []
 
     req_ids = sorted({str(r.get("waf_req_id") or "") for r in unenriched if r.get("waf_req_id")})
     missing_rows = [r for r in unenriched if not r.get("waf_req_id")]
@@ -795,7 +847,7 @@ def _resolve_unenriched_ngwaf_bots(
     try:
         pconn = pg_connection.get_pg_readonly_connection()
     except Exception:
-        return bot_totals, bot_wk, bot_cat, []
+        return {}, bot_wk, bot_cat, []
 
     try:
         resolved_req_ids: set[str] = set()
@@ -822,7 +874,7 @@ def _resolve_unenriched_ngwaf_bots(
                 if rid and rid in bot_map:
                     resolved_req_ids.add(rid)
                     bname, bcat, bwk = bot_map[rid]
-                    cnt = int(r.get("cnt") or 0)
+                    cnt = float(r.get("cnt") or 0.0)
                     bts = int(r.get("bucket_ts") or 0)
                     bot_totals[bname] += cnt
                     if bwk and bname not in bot_wk:
@@ -885,14 +937,16 @@ def _resolve_unenriched_ngwaf_bots(
         pconn.close()
 
     ts_rows = [
-        {"time": _sec_iso(bts), "bot_name": bname, "count": cnt} for (bts, bname), cnt in sorted(ts_buckets.items())
+        {"time": _sec_iso(bts), "bot_name": bname, "count": int(round(cnt))}
+        for (bts, bname), cnt in sorted(ts_buckets.items())
     ]
-    return bot_totals, bot_wk, bot_cat, ts_rows
+    return {k: int(round(v)) for k, v in bot_totals.items()}, bot_wk, bot_cat, ts_rows
 
 
 def _ngwaf_summary(service: HighScaleService, scope: _Scope, limit: int | None = None) -> list[dict[str, Any]]:
     from backend.high_scale.value_rollup import split_minute_window
 
+    w = _request_weight_expr(scope.table)
     suffix = f" LIMIT {int(limit)}" if limit is not None else ""
     extra_params: dict[str, Any] = {}
     if scope.filtered:
@@ -900,7 +954,7 @@ def _ngwaf_summary(service: HighScaleService, scope: _Scope, limit: int | None =
             "SELECT custom_fields['ngwaf_bot'] AS bot_name, "
             "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
             "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
-            f"count() AS request_count FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
+            f"sum({w}) AS request_count FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
             f"GROUP BY bot_name ORDER BY request_count DESC{suffix}"
         )
     else:
@@ -908,7 +962,7 @@ def _ngwaf_summary(service: HighScaleService, scope: _Scope, limit: int | None =
         if not edges:
             sql = (
                 "SELECT value AS bot_name, anyIf(wellknown_bot_name, wellknown_bot_name != '') AS wk_name, "
-                "anyIf(bot_category, bot_category != '') AS bot_cat, sum(requests) AS request_count "
+                f"anyIf(bot_category, bot_category != '') AS bot_cat, sum({_SEC_DIM_WEIGHT}) AS request_count "
                 f"FROM security_minute_dimensions WHERE {_NGWAF_PROJECTION_WHERE} GROUP BY bot_name ORDER BY request_count DESC{suffix}"
             )
         elif int_start >= int_end:
@@ -916,7 +970,7 @@ def _ngwaf_summary(service: HighScaleService, scope: _Scope, limit: int | None =
                 "SELECT custom_fields['ngwaf_bot'] AS bot_name, "
                 "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
                 "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
-                f"count() AS request_count FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
+                f"sum({w}) AS request_count FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
                 f"GROUP BY bot_name ORDER BY request_count DESC{suffix}"
             )
         else:
@@ -930,18 +984,21 @@ def _ngwaf_summary(service: HighScaleService, scope: _Scope, limit: int | None =
                 "SELECT bot_name, anyIf(wk_name, wk_name != '') AS wk_name, "
                 "anyIf(bot_cat, bot_cat != '') AS bot_cat, sum(req_cnt) AS request_count FROM ("
                 "SELECT value AS bot_name, wellknown_bot_name AS wk_name, bot_category AS bot_cat, "
-                "toUInt64(requests) AS req_cnt FROM security_minute_dimensions "
+                f"toFloat64({_SEC_DIM_WEIGHT}) AS req_cnt FROM security_minute_dimensions "
                 f"WHERE service_id={{service_id:String}} AND {visible_publication_fence_sql('security_dimensions')} "
                 "AND dimension='ngwaf_bot' AND bucket_start >= {int_start:DateTime64(3)} "
                 "AND bucket_start < {int_end:DateTime64(3)} "
                 "UNION ALL "
                 "SELECT custom_fields['ngwaf_bot'] AS bot_name, custom_fields['ngwaf_wellknown_bot'] AS wk_name, "
-                f"custom_fields['ngwaf_bot_category'] AS bot_cat, toUInt64(1) AS req_cnt FROM {scope.table} "
+                f"custom_fields['ngwaf_bot_category'] AS bot_cat, {w} AS req_cnt FROM {scope.table} "
                 f"WHERE service_id={{service_id:String}} AND {fact_fence} AND {edge_clause} "
                 "AND custom_fields['ngwaf_bot'] != ''"
                 f") GROUP BY bot_name ORDER BY request_count DESC{suffix}"
             )
-    rows = _run(service, scope, "ngwaf_bots", sql, **extra_params)
+    rows = [
+        {**r, "request_count": int(round(float(r.get("request_count") or 0.0)))}
+        for r in _run(service, scope, "ngwaf_bots", sql, **extra_params)
+    ]
     if is_real_clickhouse_client(service.client):
         fb_totals, fb_wk, fb_cat, _ = _resolve_unenriched_ngwaf_bots(service, scope, 3600)
         if fb_totals:
@@ -972,11 +1029,12 @@ def _ngwaf_verified_bots(service: HighScaleService, scope: _Scope) -> list[dict[
 def _ngwaf_verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_seconds: int) -> list[dict[str, Any]]:
     from backend.high_scale.value_rollup import split_minute_window
 
+    w = _request_weight_expr(scope.table)
     extra_params: dict[str, Any] = {}
     if scope.filtered:
         sql = (
             f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-            f"custom_fields['ngwaf_bot'] AS bot_name, count() AS count FROM {scope.table} "
+            f"custom_fields['ngwaf_bot'] AS bot_name, sum({w}) AS count FROM {scope.table} "
             "WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
         )
     else:
@@ -984,13 +1042,13 @@ def _ngwaf_verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_sec
         if not edges:
             sql = (
                 f"SELECT intDiv(toUnixTimestamp(bucket_start), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-                f"value AS bot_name, sum(requests) AS count FROM security_minute_dimensions WHERE {_NGWAF_PROJECTION_WHERE} "
+                f"value AS bot_name, sum({_SEC_DIM_WEIGHT}) AS count FROM security_minute_dimensions WHERE {_NGWAF_PROJECTION_WHERE} "
                 "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
             )
         elif int_start >= int_end:
             sql = (
                 f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-                f"custom_fields['ngwaf_bot'] AS bot_name, count() AS count FROM {scope.table} "
+                f"custom_fields['ngwaf_bot'] AS bot_name, sum({w}) AS count FROM {scope.table} "
                 "WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
             )
         else:
@@ -1003,19 +1061,19 @@ def _ngwaf_verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_sec
             sql = (
                 "SELECT bucket_ts, bot_name, sum(req_cnt) AS count FROM ("
                 f"SELECT intDiv(toUnixTimestamp(bucket_start), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-                "value AS bot_name, toUInt64(requests) AS req_cnt FROM security_minute_dimensions "
+                f"value AS bot_name, toFloat64({_SEC_DIM_WEIGHT}) AS req_cnt FROM security_minute_dimensions "
                 f"WHERE service_id={{service_id:String}} AND {visible_publication_fence_sql('security_dimensions')} "
                 "AND dimension='ngwaf_bot' AND bucket_start >= {int_start:DateTime64(3)} "
                 "AND bucket_start < {int_end:DateTime64(3)} "
                 "UNION ALL "
                 f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-                f"custom_fields['ngwaf_bot'] AS bot_name, toUInt64(1) AS req_cnt FROM {scope.table} "
+                f"custom_fields['ngwaf_bot'] AS bot_name, {w} AS req_cnt FROM {scope.table} "
                 f"WHERE service_id={{service_id:String}} AND {fact_fence} AND {edge_clause} "
                 "AND custom_fields['ngwaf_bot'] != ''"
                 ") GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
             )
     out = [
-        {"time": _sec_iso(r["bucket_ts"]), "bot_name": r["bot_name"], "count": int(r["count"])}
+        {"time": _sec_iso(r["bucket_ts"]), "bot_name": r["bot_name"], "count": int(round(float(r["count"] or 0.0)))}
         for r in _run(service, scope, "ngwaf_verified_bots_ts", sql, **extra_params)
     ]
     if is_real_clickhouse_client(service.client):
@@ -1050,7 +1108,7 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
             ua_union = hourly_rollup_sql(
                 service.client,
                 service.service_id,
-                select="value AS ua, sum(request_count) AS cnt",
+                select=f"value AS ua, sum({_REQUEST_AGG_WEIGHT}) AS cnt",
                 where="dimension='ua' AND value != ''",
                 group_by="ua",
             )
@@ -1059,7 +1117,7 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
                     "request_aggregate", client=service.client, service_id=service.service_id
                 )
                 ua_union += (
-                    f" UNION ALL SELECT value AS ua, sum(request_count) AS cnt FROM {agg_table} "
+                    f" UNION ALL SELECT value AS ua, sum({_REQUEST_AGG_WEIGHT}) AS cnt FROM {agg_table} "
                     f"WHERE service_id={{service_id:String}} AND dimension='ua' AND value != '' AND {edge_clause} AND {agg_fence} "
                     "GROUP BY ua"
                 )
@@ -1085,7 +1143,7 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
                     f"SELECT value AS ua FROM {agg_table} "
                     "WHERE service_id={service_id:String} AND dimension='ua' AND value != '' "
                     "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
-                    f"AND {agg_fence} GROUP BY ua ORDER BY sum(request_count) DESC, ua LIMIT 5000",
+                    f"AND {agg_fence} GROUP BY ua ORDER BY sum({_REQUEST_AGG_WEIGHT}) DESC, ua LIMIT 5000",
                 )
             elif int_start < int_end:
                 ua_edge_params: dict[str, Any] = {"int_start": int_start, "int_end": int_end}
@@ -1093,16 +1151,17 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
                 fact_fence = visible_publication_fence_sql(
                     "request", client=service.client, service_id=service.service_id, table=scope.table
                 )
+                w = _request_weight_expr(scope.table)
                 ua_rollup_rows = _run(
                     service,
                     scope,
                     "wellknown_bots_uas",
                     f"SELECT ua FROM ("
-                    f"SELECT value AS ua, sum(request_count) AS cnt FROM {agg_table} "
+                    f"SELECT value AS ua, sum({_REQUEST_AGG_WEIGHT}) AS cnt FROM {agg_table} "
                     "WHERE service_id={service_id:String} AND dimension='ua' AND value != '' "
                     "AND bucket_start >= {int_start:DateTime64(3)} AND bucket_start < {int_end:DateTime64(3)} "
                     f"AND {agg_fence} GROUP BY ua "
-                    f"UNION ALL SELECT custom_fields['ua'] AS ua, toUInt64(count()) AS cnt FROM {scope.table} "
+                    f"UNION ALL SELECT custom_fields['ua'] AS ua, sum({w}) AS cnt FROM {scope.table} "
                     f"WHERE service_id={{service_id:String}} AND {fact_fence} AND {raw_edge_clause} "
                     "AND custom_fields['ua'] != '' GROUP BY ua"
                     ") GROUP BY ua ORDER BY sum(cnt) DESC, ua LIMIT 5000",
@@ -1125,7 +1184,8 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
 
             def _wkb_rollup_sql(sample_clause: str) -> str:
                 return (
-                    f"SELECT custom_fields['ua'] AS ua, {ip_sel}, count() AS cnt FROM {scope.table} "
+                    f"SELECT custom_fields['ua'] AS ua, {ip_sel}, sum({_request_weight_expr(scope.table)}) AS cnt "
+                    f"FROM {scope.table} "
                     f"PREWHERE __WHERE__{sample_clause} AND custom_fields['ua'] IN ({in_list}) "
                     f"WHERE {ip_non_empty} "
                     "GROUP BY ua, ip ORDER BY cnt DESC LIMIT 10000"
@@ -1136,7 +1196,9 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
             if pk_sample and not rows:
                 eff_stride = 1
                 rows = _run(service, scope, "wellknown_bots", _wkb_rollup_sql(""), **ua_params)
-            return summarize_wellknown_bot_rows([(r["ua"], r["ip"], int(r["cnt"]) * eff_stride) for r in rows])
+            return summarize_wellknown_bot_rows(
+                [(r["ua"], r["ip"], int(round(float(r["cnt"]) * eff_stride))) for r in rows]
+            )
     pattern = get_bot_regex_pattern(500)
     prefilter = " AND match(custom_fields['ua'], {bot_pattern:String})" if pattern else ""
     is_v2 = _is_v2_table(scope.table)
@@ -1144,15 +1206,16 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
     ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
 
     def _wkb_fallback_sql(sample_clause: str) -> str:
+        w = _request_weight_expr(scope.table)
         if is_real_ch:
             return (
-                f"SELECT custom_fields['ua'] AS ua, {ip_sel}, count() AS cnt FROM {scope.table} "
+                f"SELECT custom_fields['ua'] AS ua, {ip_sel}, sum({w}) AS cnt FROM {scope.table} "
                 f"PREWHERE __WHERE__{sample_clause} AND custom_fields['ua'] != '' "
                 f"WHERE {ip_non_empty}{prefilter} "
                 "GROUP BY ua, ip ORDER BY cnt DESC LIMIT 10000"
             )
         return (
-            f"SELECT custom_fields['ua'] AS ua, {ip_sel}, count() AS cnt FROM {scope.table} "
+            f"SELECT custom_fields['ua'] AS ua, {ip_sel}, sum({w}) AS cnt FROM {scope.table} "
             f"WHERE __WHERE__ AND custom_fields['ua'] != '' AND {ip_non_empty}{prefilter} "
             "GROUP BY ua, ip ORDER BY cnt DESC LIMIT 10000"
         )
@@ -1163,7 +1226,7 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
     if pk_sample and not rows:
         eff_stride = 1
         rows = _run(service, scope, "wellknown_bots", _wkb_fallback_sql(""), **bot_params)
-    return summarize_wellknown_bot_rows([(r["ua"], r["ip"], int(r["cnt"]) * eff_stride) for r in rows])
+    return summarize_wellknown_bot_rows([(r["ua"], r["ip"], int(round(float(r["cnt"]) * eff_stride))) for r in rows])
 
 
 def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1) -> list[dict[str, Any]]:
@@ -1192,12 +1255,14 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
                 ua,
                 rb,
                 ip,
+                _w,
                 if(has_ip AND (ua = '' OR is_not_bot), if(ua_stem != '', ua_stem, ref_stem_raw), '') AS ref_stem
             FROM (
                 SELECT
                     ua,
                     rb,
                     ip,
+                    _w,
                     has_ip,
                     {not_bot_expr} AS is_not_bot,
                     {ua_extract_expr} AS ua_stem,
@@ -1207,6 +1272,7 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
                         custom_fields['ua'] AS ua,
                         {rb_expr} AS rb,
                         {ip_sel},
+                        {_request_weight_expr(scope.table)} AS _w,
                         custom_fields['referer'] AS referer,
                         {ip_non_empty} AS has_ip
                     FROM {scope.table} {where_kw} __WHERE__{sample_clause}
@@ -1227,12 +1293,14 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
                 ua,
                 rb,
                 ip,
+                _w,
                 if(ua_stem != '', ua_stem, if(is_ref_cand AND has_ref, {ref_extract_expr}, '')) AS ref_stem
             FROM (
                 SELECT
                     ua,
                     rb,
                     ip,
+                    _w,
                     referer,
                     has_ref,
                     is_ref_cand,
@@ -1242,6 +1310,7 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
                         ua,
                         rb,
                         ip,
+                        _w,
                         referer,
                         has_ref,
                         has_ref_ua,
@@ -1251,6 +1320,7 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
                             ua,
                             rb,
                             ip,
+                            _w,
                             referer,
                             has_ip,
                             has_ref,
@@ -1260,6 +1330,7 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
                                 custom_fields['ua'] AS ua,
                                 {rb_expr} AS rb,
                                 {ip_sel},
+                                {_request_weight_expr(scope.table)} AS _w,
                                 custom_fields['referer'] AS referer,
                                 {ip_non_empty} AS has_ip,
                                 (custom_fields['referer'] != '' AND custom_fields['referer'] != '-') AS has_ref
@@ -1275,9 +1346,9 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
             if(g_ua = 0, 'ua', 'ref') AS kind,
             if(g_ua = 0, ua, ref_stem) AS key,
             if(g_ua = 0, raw_cnt, ref_ips) AS cnt,
-            if(g_ua = 0, raw_resp_bytes, toInt64(0)) AS resp_bytes,
-            if(g_ua = 0, sumIf(raw_cnt, g_ua = 0) OVER (), toUInt64(0)) AS site_cnt,
-            if(g_ua = 0, ifNull(sumIf(raw_resp_bytes, g_ua = 0) OVER (), 0), toInt64(0)) AS site_resp_bytes,
+            if(g_ua = 0, raw_resp_bytes, 0.0) AS resp_bytes,
+            if(g_ua = 0, sumIf(raw_cnt, g_ua = 0) OVER (), 0.0) AS site_cnt,
+            if(g_ua = 0, ifNull(sumIf(raw_resp_bytes, g_ua = 0) OVER (), 0.0), 0.0) AS site_resp_bytes,
             row_number() OVER (PARTITION BY g_ua = 0, if(g_ua = 0, ua, ref_stem) != '' ORDER BY raw_resp_bytes DESC, raw_cnt DESC) AS rn
         FROM (
             SELECT
@@ -1285,9 +1356,9 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
                 grouping(ref_stem) AS g_ref,
                 ua,
                 ref_stem,
-                count() AS raw_cnt,
-                ifNull(sum(rb), 0) AS raw_resp_bytes,
-                {uniq_fn}If(ip, ref_stem != '') AS ref_ips
+                sum(_w) AS raw_cnt,
+                ifNull(sum(rb * _w), 0.0) AS raw_resp_bytes,
+                toFloat64({uniq_fn}If(ip, ref_stem != '')) AS ref_ips
             FROM ({inner_sql}
             )
             GROUP BY GROUPING SETS ((ua), (ref_stem))
@@ -1310,8 +1381,8 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
                     (
                         "site",
                         "",
-                        int(r.get("site_cnt") or 0) * eff_stride,
-                        int(r.get("site_resp_bytes") or 0) * eff_stride,
+                        int(round(float(r.get("site_cnt") or 0.0) * eff_stride)),
+                        int(round(float(r.get("site_resp_bytes") or 0.0) * eff_stride)),
                     )
                 )
                 break
@@ -1319,19 +1390,19 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
         (
             str(r["kind"] or ""),
             str(r["key"] or ""),
-            int(r["cnt"] or 0) * eff_stride,
-            int(r["resp_bytes"] or 0) * eff_stride,
+            int(round(float(r["cnt"] or 0.0) * eff_stride)),
+            int(round(float(r["resp_bytes"] or 0.0) * eff_stride)),
         )
         for r in rows
     )
     return summarize_bot_efficiency_rows(tagged)
 
 
-def _unpack_summap(val: Any) -> list[tuple[Any, int]]:
+def _unpack_summap(val: Any) -> list[tuple[Any, float]]:
     if isinstance(val, Mapping):
-        return [(k, int(v)) for k, v in val.items()]
+        return [(k, float(v)) for k, v in val.items()]
     if isinstance(val, (list, tuple)) and len(val) == 2 and isinstance(val[0], (list, tuple)):
-        return [(k, int(v)) for k, v in zip(val[0], val[1], strict=False)]
+        return [(k, float(v)) for k, v in zip(val[0], val[1], strict=False)]
     return []
 
 
@@ -1511,6 +1582,7 @@ def _sec_combined_ngwaf(
 ) -> dict[str, Any]:
     from backend.high_scale.value_rollup import split_minute_window
 
+    w = _request_weight_expr(scope.table)
     extra_params: dict[str, Any] = {}
     if scope.filtered:
         sql = (
@@ -1518,7 +1590,7 @@ def _sec_combined_ngwaf(
             "custom_fields['ngwaf_bot'] AS bot_name, "
             "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
             "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
-            "count() AS count "
+            f"sum({w}) AS count "
             f"FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
             "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
         )
@@ -1530,7 +1602,7 @@ def _sec_combined_ngwaf(
                 "value AS bot_name, "
                 "anyIf(wellknown_bot_name, wellknown_bot_name != '') AS wk_name, "
                 "anyIf(bot_category, bot_category != '') AS bot_cat, "
-                "sum(requests) AS count "
+                f"sum({_SEC_DIM_WEIGHT}) AS count "
                 f"FROM security_minute_dimensions WHERE {_NGWAF_PROJECTION_WHERE} "
                 "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
             )
@@ -1540,7 +1612,7 @@ def _sec_combined_ngwaf(
                 "custom_fields['ngwaf_bot'] AS bot_name, "
                 "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
                 "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
-                "count() AS count "
+                f"sum({w}) AS count "
                 f"FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
                 "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
             )
@@ -1556,26 +1628,26 @@ def _sec_combined_ngwaf(
                 "anyIf(bot_cat, bot_cat != '') AS bot_cat, sum(req_cnt) AS count FROM ("
                 f"SELECT intDiv(toUnixTimestamp(bucket_start), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
                 "value AS bot_name, wellknown_bot_name AS wk_name, bot_category AS bot_cat, "
-                "toUInt64(requests) AS req_cnt FROM security_minute_dimensions "
+                f"toFloat64({_SEC_DIM_WEIGHT}) AS req_cnt FROM security_minute_dimensions "
                 f"WHERE service_id={{service_id:String}} AND {visible_publication_fence_sql('security_dimensions')} "
                 "AND dimension='ngwaf_bot' AND bucket_start >= {int_start:DateTime64(3)} "
                 "AND bucket_start < {int_end:DateTime64(3)} "
                 "UNION ALL "
                 f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
                 "custom_fields['ngwaf_bot'] AS bot_name, custom_fields['ngwaf_wellknown_bot'] AS wk_name, "
-                f"custom_fields['ngwaf_bot_category'] AS bot_cat, toUInt64(1) AS req_cnt FROM {scope.table} "
+                f"custom_fields['ngwaf_bot_category'] AS bot_cat, {w} AS req_cnt FROM {scope.table} "
                 f"WHERE service_id={{service_id:String}} AND {fact_fence} AND {edge_clause} "
                 "AND custom_fields['ngwaf_bot'] != ''"
                 ") GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
             )
     rows = _run(service, scope, "ngwaf_combined", sql, **extra_params)
-    ts_counts: dict[tuple[str, str], int] = defaultdict(int)
-    bot_totals: dict[str, int] = defaultdict(int)
+    ts_counts: dict[tuple[str, str], float] = defaultdict(float)
+    bot_totals: dict[str, float] = defaultdict(float)
     bot_wk: dict[str, str] = {}
     bot_cat: dict[str, str] = {}
     for r in rows:
         bot_name = r["bot_name"]
-        cnt = int(r["count"] or 0)
+        cnt = float(r["count"] or 0.0)
         ts_iso = _sec_iso(r["bucket_ts"])
         if ts_iso:
             ts_counts[(ts_iso, str(bot_name))] += cnt
@@ -1595,10 +1667,10 @@ def _sec_combined_ngwaf(
             if bname not in bot_cat and fb_cat.get(bname):
                 bot_cat[bname] = fb_cat[bname]
         for r in fb_ts:
-            ts_counts[(r["time"], str(r["bot_name"]))] += int(r["count"])
-    ts_rows = [{"time": t, "bot_name": b, "count": c} for (t, b), c in sorted(ts_counts.items())]
+            ts_counts[(r["time"], str(r["bot_name"]))] += float(r["count"])
+    ts_rows = [{"time": t, "bot_name": b, "count": int(round(c))} for (t, b), c in sorted(ts_counts.items())]
     bots_rows = [
-        shape_security_ngwaf_bot_row(name, bot_wk.get(name, ""), bot_cat.get(name, ""), total)
+        shape_security_ngwaf_bot_row(name, bot_wk.get(name, ""), bot_cat.get(name, ""), int(round(total)))
         for name, total in sorted(bot_totals.items(), key=lambda kv: kv[1], reverse=True)
     ]
     bundle = {
@@ -1616,6 +1688,7 @@ def _flat_bucket_countifs(
     prefix: str,
     *,
     min_exclusive: int | None = None,
+    weight_expr: str | None = None,
 ) -> tuple[str, tuple[tuple[str, str], ...]]:
     exprs: list[str] = []
     aliases: list[tuple[str, str]] = []
@@ -1623,11 +1696,15 @@ def _flat_bucket_countifs(
     for idx, (upper, label) in enumerate(buckets):
         alias = f"{prefix}_{idx}"
         cond = f"{col} > {prev} AND {col} <= {upper}" if prev is not None else f"{col} <= {upper}"
-        exprs.append(f"countIf({cond}) AS {alias}")
+        exprs.append(f"sumIf({weight_expr}, {cond}) AS {alias}" if weight_expr else f"countIf({cond}) AS {alias}")
         aliases.append((alias, label))
         prev = upper
     last_alias = f"{prefix}_{len(buckets)}"
-    exprs.append(f"countIf({col} > {prev}) AS {last_alias}")
+    exprs.append(
+        f"sumIf({weight_expr}, {col} > {prev}) AS {last_alias}"
+        if weight_expr
+        else f"countIf({col} > {prev}) AS {last_alias}"
+    )
     aliases.append((last_alias, last))
     return ", ".join(exprs), tuple(aliases)
 
@@ -1643,23 +1720,25 @@ def _sec_combined_overview(
     include_unenriched_vb: bool = True,
     stride: int = 1,
 ) -> dict[str, Any]:
-    h_countifs, h_aliases = _flat_bucket_countifs("h", _REQ_HEADER_BUCKETS, _REQ_HEADER_LAST, "h_b")
-    c_countifs, c_aliases = _flat_bucket_countifs("c", _CONN_REUSE_BUCKETS, _CONN_REUSE_LAST, "c_b", min_exclusive=0)
+    h_countifs, h_aliases = _flat_bucket_countifs("h", _REQ_HEADER_BUCKETS, _REQ_HEADER_LAST, "h_b", weight_expr="_w")
+    c_countifs, c_aliases = _flat_bucket_countifs(
+        "c", _CONN_REUSE_BUCKETS, _CONN_REUSE_LAST, "c_b", min_exclusive=0, weight_expr="_w"
+    )
     bucket_expr = (
         f"intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds}"
         if include_verified_bots
         else "toUnixTimestamp(toStartOfHour(event_timestamp))"
     )
     agg_select = (
-        "count() AS total_rows, "
-        "countIf(has_tls) AS tls_populated, "
-        "countIf(is_v6) AS ipv6_rows, "
-        "countIf(has_ip_version) AS ipv6_observed, "
+        "sum(_w) AS total_rows, "
+        "sumIf(_w, has_tls) AS tls_populated, "
+        "sumIf(_w, is_v6) AS ipv6_rows, "
+        "sumIf(_w, has_ip_version) AS ipv6_observed, "
         if include_agg_metrics
         else ""
     )
     agg_map_select = (
-        ", sumMap(if(p_t != '', [p_t], []), if(p_t != '', [toUInt64(1)], [])) AS p_map" if include_agg_metrics else ""
+        ", sumMap(if(p_t != '', [p_t], []), if(p_t != '', [_w], [])) AS p_map" if include_agg_metrics else ""
     )
     agg_inner = (
         f"custom_fields['tls_ciphers_sha'] != '' AS has_tls, {_is_ipv6_expr(scope.table)} AS is_v6, "
@@ -1667,7 +1746,7 @@ def _sec_combined_overview(
         if include_agg_metrics
         else ""
     )
-    vb_select = ", sumMap(vb_tags, arrayMap(_ -> toUInt64(1), vb_tags)) AS vb_map" if include_verified_bots else ""
+    vb_select = ", sumMap(vb_tags, arrayMap(_ -> _w, vb_tags)) AS vb_map" if include_verified_bots else ""
     vb_inner = (
         ", if(positionCaseInsensitive(custom_fields['waf_sig'], 'VERIFIED-BOT.') > 0, "
         "arrayMap(t -> substring(t, length('VERIFIED-BOT.') + 1), "
@@ -1693,7 +1772,7 @@ def _sec_combined_overview(
         f"{h_countifs}, "
         f"{c_countifs}"
         f"{agg_map_select}{vb_select} "
-        f"FROM (SELECT event_timestamp, "
+        f"FROM (SELECT event_timestamp, {_request_weight_expr(scope.table)} AS _w, "
         f"{agg_inner}"
         f"{unenriched_inner}"
         f"{_req_header_bytes_expr(scope.table)} AS h, "
@@ -1701,45 +1780,44 @@ def _sec_combined_overview(
         f"FROM {scope.table} PREWHERE __WHERE__{sample_clause}) GROUP BY bucket_ts ORDER BY bucket_ts"
     )
     rows = _run(service, scope, "overview_5in1", overview_sql)
-    total_rows = 0
-    tls_pop = 0
+    total_rows = 0.0
+    tls_pop = 0.0
     unenriched_vb = 0
-    ipv6_by_hour: dict[int, list[int]] = {}
-    h_counts: dict[str, int] = defaultdict(int)
-    c_counts: dict[str, int] = defaultdict(int)
-    p_counts: dict[str, int] = defaultdict(int)
+    ipv6_by_hour: dict[int, list[float]] = {}
+    h_counts: dict[str, float] = defaultdict(float)
+    c_counts: dict[str, float] = defaultdict(float)
+    p_counts: dict[str, float] = defaultdict(float)
     vb_entries: list[tuple[int, str, int]] = []
     for r in rows:
         b_ts = int(r["bucket_ts"])
         if include_agg_metrics:
-            tr = int(r.get("total_rows") or 0) * stride
-            total_rows += tr
-            tls_pop += int(r.get("tls_populated") or 0) * stride
-            observed = int(r.get("ipv6_observed") or 0)
+            total_rows += float(r.get("total_rows") or 0.0) * stride
+            tls_pop += float(r.get("tls_populated") or 0.0) * stride
+            observed = float(r.get("ipv6_observed") or 0.0)
             if observed > 0:
                 hr_ts = (b_ts // 3600) * 3600
-                acc = ipv6_by_hour.setdefault(hr_ts, [0, 0])
-                acc[0] += int(r.get("ipv6_rows") or 0)
+                acc = ipv6_by_hour.setdefault(hr_ts, [0.0, 0.0])
+                acc[0] += float(r.get("ipv6_rows") or 0.0)
                 acc[1] += observed
             for k, v in _unpack_summap(r.get("p_map")):
                 if k:
                     p_counts[_normalize_proxy_type(k)] += v * stride
         unenriched_vb += int(r.get("unenriched_vb") or 0)
         for alias, label in h_aliases:
-            if cnt := int(r.get(alias) or 0):
+            if cnt := float(r.get(alias) or 0.0):
                 h_counts[label] += cnt * stride
         for alias, label in c_aliases:
-            if cnt := int(r.get(alias) or 0):
+            if cnt := float(r.get(alias) or 0.0):
                 c_counts[label] += cnt * stride
         if include_verified_bots:
             for k, v in _unpack_summap(r.get("vb_map")):
                 if k and v > 0:
-                    vb_entries.append((b_ts, str(k), v * stride))
+                    vb_entries.append((b_ts, str(k), int(round(v * stride))))
     h_order = [*(lbl for _, lbl in _REQ_HEADER_BUCKETS), _REQ_HEADER_LAST]
     c_order = [*(lbl for _, lbl in _CONN_REUSE_BUCKETS), _CONN_REUSE_LAST]
     bundle: dict[str, Any] = {
-        "req_size_dist": [{"bucket": b, "count": h_counts[b]} for b in h_order if h_counts.get(b, 0) > 0],
-        "conn_reuse_dist": [{"bucket": b, "count": c_counts[b]} for b in c_order if c_counts.get(b, 0) > 0],
+        "req_size_dist": [{"bucket": b, "count": int(round(h_counts[b]))} for b in h_order if h_counts.get(b, 0) > 0],
+        "conn_reuse_dist": [{"bucket": b, "count": int(round(c_counts[b]))} for b in c_order if c_counts.get(b, 0) > 0],
     }
     if include_agg_metrics:
         bundle["fingerprint_coverage"] = {"tls_ciphers_sha": (tls_pop / total_rows) if total_rows > 0 else 0.0}
@@ -1748,7 +1826,9 @@ def _sec_combined_overview(
             for hr_ts, (ipv6_cnt, tot_cnt) in sorted(ipv6_by_hour.items())
         ]
         bundle["proxy_dist"] = [
-            {"type": k, "count": v} for k, v in sorted(p_counts.items(), key=lambda kv: kv[1], reverse=True) if v > 0
+            {"type": k, "count": int(round(v))}
+            for k, v in sorted(p_counts.items(), key=lambda kv: kv[1], reverse=True)
+            if v > 0
         ]
     if include_verified_bots:
         bundle["verified_bots_ts"] = [
@@ -1783,9 +1863,11 @@ def _sec_combined_tls_ips(
         specs = [SECURITY_BREAKDOWN_SPECS["tls_fingerprints"]]
     include_v3_col = any(spec.include_share_pct for spec in specs)
     if fold_overview and all(_VIRTUAL_CSV_COLUMNS.get(spec.cf_key) is None for spec in specs):
-        h_countifs, h_aliases = _flat_bucket_countifs("_h", _REQ_HEADER_BUCKETS, _REQ_HEADER_LAST, "h_b")
+        h_countifs, h_aliases = _flat_bucket_countifs(
+            "_h", _REQ_HEADER_BUCKETS, _REQ_HEADER_LAST, "h_b", weight_expr="_w"
+        )
         c_countifs, c_aliases = _flat_bucket_countifs(
-            "_c", _CONN_REUSE_BUCKETS, _CONN_REUSE_LAST, "c_b", min_exclusive=0
+            "_c", _CONN_REUSE_BUCKETS, _CONN_REUSE_LAST, "c_b", min_exclusive=0, weight_expr="_w"
         )
         is_v2 = _is_v2_table(scope.table)
         ip_expr = REQUEST_FACTS_V2_CLIENT_IP_SQL if is_v2 else "client_ip"
@@ -1826,7 +1908,7 @@ def _sec_combined_tls_ips(
         share_tags = [f"'{spec.kind_tag}'" for spec in specs if spec.include_share_pct]
         asc_tags = [f"'{spec.kind_tag}'" for spec in specs if spec.tie_break_asc]
         v3_window = (
-            f"if(kind IN ({', '.join(share_tags)}), toUInt64(sum(v2) OVER (PARTITION BY kind)), toUInt64(0)) AS v3, "
+            f"if(kind IN ({', '.join(share_tags)}), toFloat64(sum(v2) OVER (PARTITION BY kind)), 0.0) AS v3, "
             if share_tags
             else ""
         )
@@ -1843,20 +1925,21 @@ def _sec_combined_tls_ips(
         sql = (
             f"SELECT kind, k, v1, v2{v3_outer}, {ov_cols} FROM ("
             f"SELECT kind, k, v1, v2, {v3_window}"
-            f"row_number() OVER (PARTITION BY kind ORDER BY if(kind = 'ip', v1, v2) DESC{order_tie}) AS rn, "
+            f"row_number() OVER (PARTITION BY kind ORDER BY if(kind = 'ip', toFloat64(v1), toFloat64(v2)) DESC{order_tie}) AS rn, "
             f"{ov_cols} FROM ("
             f"SELECT {g_dim_selects}, grouping(_ip_k) AS g_ip, "
             f"multiIf({kind_arms}, 'ov') AS kind, "
             f"multiIf({k_arms}, '') AS k, "
             f"multiIf({v1_arms}, toUInt64(0)) AS v1, "
-            f"if(g_ip = 0 OR ({all_g_d_one}), toUInt64(0), toUInt64(count())) AS v2, "
+            f"if(g_ip = 0 OR ({all_g_d_one}), 0.0, sum(_w)) AS v2, "
             f"{h_countifs}, {c_countifs}, {unenriched_select} "
             "FROM ("
-            f"SELECT _ip, _h, _c, if(_has_ip AND isNotNull(_h), _ip, '') AS _ip_k, {dim_pass}"
+            f"SELECT _ip, _h, _c, _w, if(_has_ip AND isNotNull(_h), _ip, '') AS _ip_k, {dim_pass}"
             f"{', _has_unenriched_vb' if include_unenriched_vb else ''} FROM ("
             f"SELECT {ip_expr} AS _ip, {ip_non_empty} AS _has_ip, "
             f"{_req_header_bytes_expr(scope.table)} AS _h, "
             f"{_conn_requests_expr(scope.table)} AS _c, "
+            f"{_request_weight_expr(scope.table)} AS _w, "
             f"{dim_inner}{unenriched_inner} "
             f"FROM {scope.table} PREWHERE __WHERE__{pk_sample})) "
             f"GROUP BY GROUPING SETS ({g_sets}) "
@@ -1870,40 +1953,58 @@ def _sec_combined_tls_ips(
             if str(r.get("kind") or "") == "ip"
         ]
         ips.sort(key=lambda x: x["max_header"], reverse=True)
-        h_counts: dict[str, int] = defaultdict(int)
-        c_counts: dict[str, int] = defaultdict(int)
+        h_counts: dict[str, float] = defaultdict(float)
+        c_counts: dict[str, float] = defaultdict(float)
         unenriched_vb = 0
         for r in rows:
             if str(r.get("kind") or "") != "ov":
                 continue
             unenriched_vb += int(r.get("unenriched_vb") or 0)
             for alias, label in h_aliases:
-                if cnt := int(r.get(alias) or 0):
+                if cnt := float(r.get(alias) or 0.0):
                     h_counts[label] += cnt * stride
             for alias, label in c_aliases:
-                if cnt := int(r.get(alias) or 0):
+                if cnt := float(r.get(alias) or 0.0):
                     c_counts[label] += cnt * stride
         h_order = [*(lbl for _, lbl in _REQ_HEADER_BUCKETS), _REQ_HEADER_LAST]
         c_order = [*(lbl for _, lbl in _CONN_REUSE_BUCKETS), _CONN_REUSE_LAST]
         folded_bundle: dict[str, Any] = {
             "top_ips_header": ips,
-            "req_size_dist": [{"bucket": b, "count": h_counts[b]} for b in h_order if h_counts.get(b, 0) > 0],
-            "conn_reuse_dist": [{"bucket": b, "count": c_counts[b]} for b in c_order if c_counts.get(b, 0) > 0],
+            "req_size_dist": [
+                {"bucket": b, "count": int(round(h_counts[b]))} for b in h_order if h_counts.get(b, 0) > 0
+            ],
+            "conn_reuse_dist": [
+                {"bucket": b, "count": int(round(c_counts[b]))} for b in c_order if c_counts.get(b, 0) > 0
+            ],
         }
+        rounded_rows = [
+            {
+                **r,
+                "v2": int(round(float(r.get("v2") or 0.0))),
+                **({"v3": int(round(float(r.get("v3") or 0.0)))} if "v3" in r else {}),
+            }
+            for r in rows
+        ]
         for spec in specs:
-            folded_bundle[spec.section] = shape_coalesced_breakdown_rows(spec, rows, stride=stride)
+            folded_bundle[spec.section] = shape_coalesced_breakdown_rows(spec, rounded_rows, stride=stride)
         _populate_sec_memo_bundle(sec_base_key, folded_bundle)
         folded_bundle["_unenriched_vb"] = unenriched_vb
         return folded_bundle
     parts = [
-        build_coalesced_breakdown_branch(spec, pk_sample=pk_sample, include_v3_col=include_v3_col, table=scope.table)
+        _weight_breakdown_sql(
+            build_coalesced_breakdown_branch(
+                spec, pk_sample=pk_sample, include_v3_col=include_v3_col, table=scope.table
+            ),
+            scope.table,
+            coalesced=True,
+        )
         for spec in specs
     ]
     if _is_v2_table(scope.table):
         ip_sql = (
             f"SELECT kind, k, v1, v2{', v3' if include_v3_col else ''} FROM ("
-            f"SELECT 'ip' AS kind, ip AS k, toUInt64(max(h)) AS v1, toUInt64(0) AS v2"
-            f"{', toUInt64(0) AS v3' if include_v3_col else ''} FROM ("
+            f"SELECT 'ip' AS kind, ip AS k, toUInt64(max(h)) AS v1, toFloat64(0) AS v2"
+            f"{', toFloat64(0) AS v3' if include_v3_col else ''} FROM ("
             f"SELECT {REQUEST_FACTS_V2_CLIENT_IP_SQL} AS ip, toUInt64(`_cf_req_header_bytes`) AS h "
             f"FROM {scope.table} PREWHERE __WHERE__{pk_sample} AND isNotNull(client_ip) AND isNotNull(`_cf_req_header_bytes`)"
             ") WHERE h IS NOT NULL GROUP BY k ORDER BY v1 DESC LIMIT 10)"
@@ -1911,8 +2012,8 @@ def _sec_combined_tls_ips(
     else:
         ip_sql = (
             f"SELECT kind, k, v1, v2{', v3' if include_v3_col else ''} FROM ("
-            f"SELECT 'ip' AS kind, client_ip AS k, toUInt64(max(h)) AS v1, toUInt64(0) AS v2"
-            f"{', toUInt64(0) AS v3' if include_v3_col else ''} FROM ("
+            f"SELECT 'ip' AS kind, client_ip AS k, toUInt64(max(h)) AS v1, toFloat64(0) AS v2"
+            f"{', toFloat64(0) AS v3' if include_v3_col else ''} FROM ("
             "SELECT client_ip, toUInt64OrNull(custom_fields['req_header_bytes']) AS h "
             f"FROM {scope.table} PREWHERE __WHERE__{pk_sample} AND client_ip != '' AND custom_fields['req_header_bytes'] != ''"
             ") WHERE h IS NOT NULL GROUP BY k ORDER BY v1 DESC LIMIT 10)"
@@ -1929,8 +2030,16 @@ def _sec_combined_tls_ips(
     bundle: dict[str, Any] = {
         "top_ips_header": ips,
     }
+    rounded_rows = [
+        {
+            **r,
+            "v2": int(round(float(r.get("v2") or 0.0))),
+            **({"v3": int(round(float(r.get("v3") or 0.0)))} if "v3" in r else {}),
+        }
+        for r in rows
+    ]
     for spec in specs:
-        bundle[spec.section] = shape_coalesced_breakdown_rows(spec, rows, stride=stride)
+        bundle[spec.section] = shape_coalesced_breakdown_rows(spec, rounded_rows, stride=stride)
     _populate_sec_memo_bundle(sec_base_key, bundle)
     return bundle
 
@@ -2467,9 +2576,10 @@ def _top_bots(
     hourly_bounds = (
         can_use_hourly_rollup(service.client, "request", scope.start, scope.end) if not scope.filtered else None
     )
+    w = _request_weight_expr(scope.table)
     if scope.filtered:
         ua_sql = (
-            f"SELECT custom_fields['ua'] AS ua, count() AS cnt FROM {scope.table} "
+            f"SELECT custom_fields['ua'] AS ua, sum({w}) AS cnt FROM {scope.table} "
             "WHERE __WHERE__ AND custom_fields['ua'] != '' "
             "GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {ua_limit:UInt32}"
         )
@@ -2480,13 +2590,13 @@ def _top_bots(
         union_sql = hourly_rollup_sql(
             service.client,
             service.service_id,
-            select="value AS ua, sum(request_count) AS cnt",
+            select=f"value AS ua, sum({_REQUEST_AGG_WEIGHT}) AS cnt",
             where="dimension='ua' AND value != ''",
             group_by="ua",
         )
         if edge_clause is not None:
             union_sql += (
-                f" UNION ALL SELECT value AS ua, sum(request_count) AS cnt FROM {agg_table} "
+                f" UNION ALL SELECT value AS ua, sum({_REQUEST_AGG_WEIGHT}) AS cnt FROM {agg_table} "
                 f"WHERE service_id={{service_id:String}} AND dimension='ua' AND value != '' AND {edge_clause} "
                 f"AND {visible_publication_fence_sql('request_aggregate')} "
                 "GROUP BY ua"
@@ -2499,7 +2609,7 @@ def _top_bots(
         int_start, int_end, edges = split_minute_window(scope.start, scope.end)
         if not edges:
             ua_sql = (
-                f"SELECT value AS ua, sum(request_count) AS cnt FROM {agg_table} "
+                f"SELECT value AS ua, sum({_REQUEST_AGG_WEIGHT}) AS cnt FROM {agg_table} "
                 f"WHERE {_UA_PROJECTION_WHERE} AND value != '' GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {{ua_limit:UInt32}}"
             )
             ua_extra_params = {}
@@ -2511,19 +2621,19 @@ def _top_bots(
             )
             ua_sql = (
                 f"SELECT ua, sum(cnt) AS cnt FROM ("
-                f"SELECT value AS ua, sum(request_count) AS cnt FROM {agg_table} "
+                f"SELECT value AS ua, sum({_REQUEST_AGG_WEIGHT}) AS cnt FROM {agg_table} "
                 f"WHERE service_id={{service_id:String}} AND {visible_publication_fence_sql('request_aggregate')} "
                 "AND dimension='ua' AND value != '' "
                 "AND bucket_start >= {int_start:DateTime64(3)} AND bucket_start < {int_end:DateTime64(3)} "
                 "GROUP BY ua "
-                f"UNION ALL SELECT custom_fields['ua'] AS ua, toUInt64(count()) AS cnt FROM {scope.table} "
+                f"UNION ALL SELECT custom_fields['ua'] AS ua, sum({w}) AS cnt FROM {scope.table} "
                 f"WHERE service_id={{service_id:String}} AND {fact_fence} AND {raw_edge_clause} "
                 "AND custom_fields['ua'] != '' GROUP BY ua"
                 ") GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {ua_limit:UInt32}"
             )
         else:
             ua_sql = (
-                f"SELECT custom_fields['ua'] AS ua, count() AS cnt FROM {scope.table} "
+                f"SELECT custom_fields['ua'] AS ua, sum({w}) AS cnt FROM {scope.table} "
                 "WHERE __WHERE__ AND custom_fields['ua'] != '' "
                 "GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {ua_limit:UInt32}"
             )
@@ -2531,7 +2641,7 @@ def _top_bots(
     if hasattr(service.client, "responses"):
         ua_rows = _run(service, scope, "top_bots_ua", ua_sql, ua_limit=_BOT_UA_CLASSIFY_LIMIT, **ua_extra_params)
         ngwaf_rows = _ngwaf_summary(service, scope, limit=n)
-        ua_pairs = [(r["ua"], int(r["cnt"])) for r in ua_rows]
+        ua_pairs = [(r["ua"], int(round(float(r["cnt"])))) for r in ua_rows]
     elif prefetched_ua_rows is not None and not scope.filtered:
         from backend.utils.telemetry.metrics import get_queries
 
@@ -2548,7 +2658,7 @@ def _top_bots(
                 ua_rows = _run(
                     service, scope, "top_bots_ua", ua_sql, ua_limit=_BOT_UA_CLASSIFY_LIMIT, **ua_extra_params
                 )
-                ua_pairs = [(r["ua"], int(r["cnt"])) for r in ua_rows]
+                ua_pairs = [(r["ua"], int(round(float(r["cnt"])))) for r in ua_rows]
             else:
                 ua_pairs = shared_ua
             ngwaf_rows = ngwaf_fut.result()
@@ -2567,7 +2677,7 @@ def _top_bots(
             )
             ua_rows = ua_fut.result()
             ngwaf_rows = ngwaf_fut.result()
-        ua_pairs = [(r["ua"], int(r["cnt"])) for r in ua_rows]
+        ua_pairs = [(r["ua"], int(round(float(r["cnt"])))) for r in ua_rows]
     out = {
         "bots": classify_ua_counts(ua_pairs, n),
         "ngwaf_bots": [
@@ -2663,6 +2773,7 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
         if (cached := _security_memo.cache.get(memo_key)) is not None:
             return cached
 
+    w = _request_weight_expr(scope.table)
     if is_real_ch:
         pk_sample = _security_pk_sample_clause(scope, stride)
         need_geo = "rtt_min IS NOT NULL AND (rtt_min < 200000 OR (tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.2))"
@@ -2671,6 +2782,7 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
                 f"SELECT {REQUEST_FACTS_V2_CLIENT_IP_SQL} AS ip, custom_fields['pop'] AS pop, country, custom_fields['city'] AS city, "
                 "toFloat64(`_cf_rtt_min`) AS rtt_min, "
                 "toFloat64(`_cf_tcp_rtt`) AS tcp_rtt, "
+                f"{w} AS _w, "
                 f"if({need_geo}, `_cf_lat`, NULL) AS lat, "
                 f"if({need_geo}, `_cf_lon`, NULL) AS lon, "
                 f"if({need_geo}, toInt64(`_cf_asn`), NULL) AS asn, "
@@ -2684,6 +2796,7 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
                 "SELECT client_ip, custom_fields['pop'], country, custom_fields['city'], "
                 "toFloat64OrNull(custom_fields['rtt_min']) AS rtt_min, "
                 "if(custom_fields['tcp_rtt'] != '', toFloat64OrNull(custom_fields['tcp_rtt']), NULL) AS tcp_rtt, "
+                f"{w} AS _w, "
                 f"if({need_geo}, toFloat64OrNull(custom_fields['lat']), NULL) AS lat, "
                 f"if({need_geo}, toFloat64OrNull(custom_fields['lon']), NULL) AS lon, "
                 f"if({need_geo}, toInt64OrNull(custom_fields['asn']), NULL) AS asn, "
@@ -2695,12 +2808,12 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
         proxies_sql = (
             "SELECT "
             "uniqCombined64If(ip, is_tunnel OR is_imp) AS active_proxies_count, "
-            "countIf(is_tunnel OR is_imp) AS total_requests_count, "
+            "sumIf(_w, is_tunnel OR is_imp) AS total_requests_count, "
             "uniqCombined64If(ip, is_imp) AS distance_mismatches_count, "
-            "countIf(is_tunnel) AS q_tunnel, "
-            "countIf(NOT is_tunnel AND tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.7) AS q_wifi, "
-            "countIf(rtt_min > 0 AND tcp_rtt > 0) AS q_total, "
-            "sumMap(if(is_tunnel, [ifNull(asn, -1)], []), if(is_tunnel, [toUInt64(1)], [])) AS isp_map, "
+            "sumIf(_w, is_tunnel) AS q_tunnel, "
+            "sumIf(_w, NOT is_tunnel AND tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.7) AS q_wifi, "
+            "sumIf(_w, rtt_min > 0 AND tcp_rtt > 0) AS q_total, "
+            "sumMap(if(is_tunnel, [ifNull(asn, -1)], []), if(is_tunnel, [_w], [])) AS isp_map, "
             "groupArraySortedIf(100)("
             "tuple("
             "multiIf(is_imp OR is_tunnel, toUInt8(0), is_med, toUInt8(1), toUInt8(2)), "
@@ -2710,12 +2823,12 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
             "), rtt_min IS NOT NULL AND (is_imp OR is_med)"
             ") AS top_clients "
             "FROM ("
-            "SELECT ip, pop, country, city, rtt_min, tcp_rtt, lat, lon, asn, pop_lat, pop_lon, "
+            "SELECT ip, pop, country, city, rtt_min, tcp_rtt, _w, lat, lon, asn, pop_lat, pop_lon, "
             "distance_km, is_tunnel, is_med, "
             "ifNull(rtt_min < 200000 AND lat IS NOT NULL AND lon IS NOT NULL AND distance_km > (rtt_min / 1000.0 * 100.0 + 150.0), 0) AS is_imp "
             "FROM ("
             f"{mid_select}"
-            "rtt_min, tcp_rtt, lat, lon, asn, pop_lat, pop_lon, "
+            "rtt_min, tcp_rtt, _w, lat, lon, asn, pop_lat, pop_lon, "
             f"if({need_geo} AND lat IS NOT NULL AND lon IS NOT NULL, {_DISTANCE_KM_FAST}, NULL) AS distance_km, "
             f"{_TUNNEL} AS is_tunnel, "
             "ifNull(tcp_rtt > 0 AND rtt_min / tcp_rtt < 0.2, 0) AS is_med "
@@ -2727,12 +2840,12 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
         comb = comb_rows[0] if comb_rows else {}
         stat = {
             "active_proxies_count": int(comb.get("active_proxies_count") or 0),
-            "total_requests_count": int(comb.get("total_requests_count") or 0) * stride,
+            "total_requests_count": int(round(float(comb.get("total_requests_count") or 0.0) * stride)),
             "distance_mismatches_count": int(comb.get("distance_mismatches_count") or 0),
         }
-        q_tunnel = int(comb.get("q_tunnel") or 0) * stride
-        q_wifi = int(comb.get("q_wifi") or 0) * stride
-        q_total = int(comb.get("q_total") or 0) * stride
+        q_tunnel = int(round(float(comb.get("q_tunnel") or 0.0) * stride))
+        q_wifi = int(round(float(comb.get("q_wifi") or 0.0) * stride))
+        q_total = int(round(float(comb.get("q_total") or 0.0) * stride))
         q_direct = max(0, q_total - q_tunnel - q_wifi)
         q_candidates: list[dict[str, Any]] = [
             {"type": "Direct Connection", "count": q_direct},
@@ -2745,7 +2858,7 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
             reverse=True,
         )
         isp_rows = [
-            {"asn": None if int(a) == -1 else int(a), "count": int(cnt) * stride}
+            {"asn": None if int(a) == -1 else int(a), "count": int(round(float(cnt) * stride))}
             for a, cnt in sorted(_unpack_summap(comb.get("isp_map")), key=lambda kv: kv[1], reverse=True)[:10]
             if cnt > 0
         ]
@@ -2784,8 +2897,9 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
                 scope,
                 "proxy_stats",
                 f"SELECT uniqExactIf(ip, {_TUNNEL} OR {_IMPOSSIBLE_DISTANCE}) AS active_proxies_count, "
-                f"countIf({_TUNNEL} OR {_IMPOSSIBLE_DISTANCE}) AS total_requests_count, "
-                f"uniqExactIf(ip, {_IMPOSSIBLE_DISTANCE}) AS distance_mismatches_count {proxy_source}",
+                f"sumIf(_w, {_TUNNEL} OR {_IMPOSSIBLE_DISTANCE}) AS total_requests_count, "
+                f"uniqExactIf(ip, {_IMPOSSIBLE_DISTANCE}) AS distance_mismatches_count "
+                f"{proxy_source.replace('SELECT ', f'SELECT {w} AS _w, ', 1)}",
             )
 
         def _q_quality():
@@ -2794,9 +2908,9 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
                 scope,
                 "traffic_quality",
                 "SELECT multiIf(rtt_min / tcp_rtt < 0.1, 'Active Tunnel / Proxy', "
-                "rtt_min / tcp_rtt < 0.7, 'WiFi / Mobile', 'Direct Connection') AS type, count() AS count "
+                "rtt_min / tcp_rtt < 0.7, 'WiFi / Mobile', 'Direct Connection') AS type, sum(_w) AS count "
                 f"FROM (SELECT {rtt_min_col} AS rtt_min, "
-                f"{tcp_rtt_col} AS tcp_rtt FROM {scope.table} WHERE __WHERE__) "
+                f"{tcp_rtt_col} AS tcp_rtt, {w} AS _w FROM {scope.table} WHERE __WHERE__) "
                 "WHERE rtt_min > 0 AND tcp_rtt > 0 GROUP BY type ORDER BY count DESC",
             )
 
@@ -2805,10 +2919,10 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
                 service,
                 scope,
                 "suspicious_isps",
-                "SELECT asn, count() AS count FROM ("
+                "SELECT asn, sum(_w) AS count FROM ("
                 f"SELECT {rtt_min_col} AS rtt_min, "
                 f"{tcp_rtt_col} AS tcp_rtt, "
-                f"{asn_col} AS asn "
+                f"{asn_col} AS asn, {w} AS _w "
                 f"FROM {scope.table} WHERE __WHERE__ AND {rtt_min_non_empty}"
                 f") WHERE {_TUNNEL} GROUP BY asn ORDER BY count DESC LIMIT 10",
             )
@@ -2832,7 +2946,17 @@ def _proxies(service: HighScaleService, scope: _Scope, mask_ips: bool, *, stride
             ]
             stats, quality_rows, isp_rows, client_rows = [f.result() for f in futs]
 
-        stat = stats[0] if stats else {}
+        raw_stat = stats[0] if stats else {}
+        stat = (
+            {
+                **raw_stat,
+                "total_requests_count": int(round(float(raw_stat.get("total_requests_count") or 0.0))),
+            }
+            if raw_stat
+            else {}
+        )
+        quality_rows = [{**r, "count": int(round(float(r.get("count") or 0.0)))} for r in quality_rows]
+        isp_rows = [{**r, "count": int(round(float(r.get("count") or 0.0)))} for r in isp_rows]
     raw_clients = [
         {
             "ip": r["ip"],
@@ -2908,16 +3032,17 @@ def get_security_threat_intel(
             if _is_v2_table(scope.table)
             else "groupBitAnd(toUInt32OrZero(CAST(custom_fields['_fla_insight_capture_v1'] AS String))) AS insight_mask, "
         )
+        w = _request_weight_expr(scope.table)
         rows = _run(
             service,
             scope,
             "threat_intel",
             f"SELECT multiIf(custom_fields['ja3'] != '', custom_fields['ja3'], custom_fields['ja4']) AS tls_fingerprint, "
-            f"count() AS requests, topK(1)(country)[1] AS top_country, "
+            f"sum({w}) AS requests, topK(1)(country)[1] AS top_country, "
             "groupBitAnd(capture_v1) AS captured, "
-            "countIf(custom_fields['waf_logged_rules'] != '' OR custom_fields['waf_blocked_rules'] != '') "
+            f"sumIf({w}, custom_fields['waf_logged_rules'] != '' OR custom_fields['waf_blocked_rules'] != '') "
             "AS matched_waf_rules_count, "
-            f"if(countIf({_bot_observed_expr(scope.table)}) = count(), round(countIf({_is_bot_expr(scope.table)}) * 100.0 / count(), 2), NULL) "
+            f"if(countIf({_bot_observed_expr(scope.table)}) = count(), round(sumIf({w}, {_is_bot_expr(scope.table)}) * 100.0 / sum({w}), 2), NULL) "
             "AS bot_percentage, "
             f"{insight_mask_expr}"
             f"max(custom_fields['p_type'] != '') AS is_anonymized_proxy FROM {scope.table} "
@@ -2927,10 +3052,10 @@ def get_security_threat_intel(
             "data": [
                 shape_security_threat_intel_row(
                     r["tls_fingerprint"],
-                    r["requests"],
+                    int(round(float(r["requests"] or 0.0))),
                     r["top_country"],
-                    r["matched_waf_rules_count"]
-                    if int(r["matched_waf_rules_count"] or 0) > 0
+                    int(round(float(r["matched_waf_rules_count"] or 0.0)))
+                    if float(r["matched_waf_rules_count"] or 0.0) > 0
                     or covers(int(r.get("captured") or 0), *WAF_RULE_FIELDS)
                     else None,
                     r["bot_percentage"],
@@ -2969,6 +3094,10 @@ class _SecurityAccumulator:
     verified_count: int = 0
     impersonator_count: int = 0
     unverified_count: int = 0
+    w_requests: float = 0.0
+    w_verified_count: float = 0.0
+    w_impersonator_count: float = 0.0
+    w_unverified_count: float = 0.0
 
 
 _UNSET: Any = object()
@@ -2984,12 +3113,22 @@ def _accumulate_security_row(
     bot = _text(row.get("_ngwaf_bot_name")) if ngwaf_bot is _UNSET else ngwaf_bot
     if not bot:
         return
+    from backend.high_scale.sampling import canonical_sample_prob
+
     state = _text(row.get("ngwaf_bot_verification_state", "unverified"))
+    weight = 1.0 / canonical_sample_prob(row.get("sample_prob"))
     acc = dimensions[(bucket, "ngwaf_bot", bot)]
     acc.requests += 1
     acc.verified_count += int(state == "verified")
     acc.impersonator_count += int(state == "impersonator")
     acc.unverified_count += int(state not in ("verified", "impersonator"))
+    acc.w_requests += weight
+    if state == "verified":
+        acc.w_verified_count += weight
+    elif state == "impersonator":
+        acc.w_impersonator_count += weight
+    else:
+        acc.w_unverified_count += weight
     acc.wellknown_bot_name = acc.wellknown_bot_name or _text(row.get("_ngwaf_wellknown_bot_name"))
     acc.bot_category = acc.bot_category or _text(row.get("_ngwaf_bot_category"))
 
@@ -3022,6 +3161,10 @@ def _security_dimension_row(bucket: datetime, dimension: str, value: str, acc: _
         "verified_count": acc.verified_count,
         "impersonator_count": acc.impersonator_count,
         "unverified_count": acc.unverified_count,
+        "w_requests": acc.w_requests,
+        "w_verified_count": acc.w_verified_count,
+        "w_impersonator_count": acc.w_impersonator_count,
+        "w_unverified_count": acc.w_unverified_count,
     }
 
 

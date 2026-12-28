@@ -434,7 +434,8 @@ def test_minute_top_values_do_not_mix_dimensions_in_clickhouse() -> None:
                 ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id);
             INSERT INTO high_scale_batch_publications VALUES ('svc-cards', 'request_aggregate', '1', 1, 'visible', 1);
             CREATE TABLE request_aggregates
-                (dimension String, value String, request_count UInt64, service_id String DEFAULT 'svc-cards',
+                (dimension String, value String, request_count UInt64, w_request_count Float64 DEFAULT 0,
+                 service_id String DEFAULT 'svc-cards',
                  bucket_start DateTime64(3) DEFAULT '2026-09-15 00:00:00', batch_id UInt64 DEFAULT 1,
                  publication_state String DEFAULT 'visible') ENGINE = Memory;
             INSERT INTO request_aggregates (dimension, value, request_count)
@@ -2042,6 +2043,7 @@ def test_aggregates_batch_splits_client_ip_with_grouping_sets_on_chdb(monkeypatc
             "CREATE TABLE request_aggregates_v2 ("
             "service_id LowCardinality(String), bucket_start DateTime('UTC'), "
             "dimension LowCardinality(String), value String, request_count UInt64, "
+            "w_request_count Float64 DEFAULT 0, "
             "batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2)"
             ") ENGINE = MergeTree ORDER BY (service_id, dimension, bucket_start, value, batch_id)"
         )
@@ -2051,7 +2053,8 @@ def test_aggregates_batch_splits_client_ip_with_grouping_sets_on_chdb(monkeypatc
             f"('{b_pend}', 'svc-ip', 'request_aggregate', '1', 'pending', 1)"
         )
         session.query(
-            "INSERT INTO request_aggregates_v2 VALUES "
+            "INSERT INTO request_aggregates_v2 "
+            "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
             f"('svc-ip', '2026-12-28 05:10:00', 'client_ip', '1.1.1.1', 5, '{b_vis}', 'visible'), "
             f"('svc-ip', '2026-12-28 05:20:00', 'client_ip', '1.1.1.1', 7, '{b_vis}', 'visible'), "
             f"('svc-ip', '2026-12-28 05:15:00', 'client_ip', '2.2.2.2', 9, '{b_vis}', 'visible'), "

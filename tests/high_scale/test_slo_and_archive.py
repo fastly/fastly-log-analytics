@@ -77,6 +77,7 @@ def test_slo_burn_request_aggregates_v2_parity_chdb(monkeypatch: pytest.MonkeyPa
     session.query("USE slo_parity")
     for stmt in clickhouse_single_node_ddl():
         session.query(stmt)
+    session.query("ALTER TABLE request_aggregates_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0")
 
     now_row = json.loads(str(session.query("SELECT now('UTC') AS now_ts", "JSON")))["data"][0]["now_ts"]
     now_dt = datetime.fromisoformat(now_row).replace(tzinfo=UTC)
@@ -101,12 +102,14 @@ def test_slo_burn_request_aggregates_v2_parity_chdb(monkeypatch: pytest.MonkeyPa
         bkt = ts.replace(second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
         ts_str = ts.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
         session.query(
-            f"INSERT INTO request_aggregates_v2 VALUES "
+            f"INSERT INTO request_aggregates_v2 "
+            f"(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
             f"('svc-1', '{bkt}', 'status', '{status}', {count}, '{batch}', '{state}')"
         )
         # Also mirror cache dimension so query must filter dimension = 'status' to avoid double counting.
         session.query(
-            f"INSERT INTO request_aggregates_v2 VALUES "
+            f"INSERT INTO request_aggregates_v2 "
+            f"(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
             f"('svc-1', '{bkt}', 'cache', 'MISS', {count}, '{batch}', '{state}')"
         )
         fact_rows = ", ".join(

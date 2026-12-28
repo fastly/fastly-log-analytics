@@ -14,6 +14,7 @@ from backend.core.catalog import (
     get_virtual_csv_columns,
 )
 from backend.core.clickhouse.constants import (
+    REQUEST_FACTS_V2_TABLE,
     ROLLUP_HOUR_DIMENSIONS,
     request_aggregates_read_table,
     request_facts_read_table,
@@ -54,6 +55,15 @@ from backend.utils.error_utils import make_error
 
 if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
+
+_REQUEST_AGG_WEIGHT = "if(w_request_count > 0, w_request_count, toFloat64(request_count))"
+_SAMPLE_PROB = "toFloat64OrNull(nullIf(custom_fields['sample_prob'], ''))"
+
+
+def _request_weight_expr(table: str) -> str:
+    prob = "`_cf_sample_prob`" if table == REQUEST_FACTS_V2_TABLE else _SAMPLE_PROB
+    return f"ifNull(if(isNotNull({prob}) AND isFinite({prob}) AND {prob} > 0 AND {prob} <= 1, 1.0 / {prob}, 1.0), 1.0)"
+
 
 _BASE_DIMS: tuple[str, ...] = (
     "status",
@@ -260,20 +270,20 @@ def _bubbleup_agg_leg_sql(
                 hourly_rollup_sql(
                     client,
                     service_id,
-                    select=f"dimension, {val_expr} AS val, sum(request_count) AS cnt",
+                    select=f"dimension, {val_expr} AS val, sum({_REQUEST_AGG_WEIGHT}) AS cnt",
                     where=dim_pred,
                     group_by="dimension, val",
                 )
                 .replace("{h_start:DateTime64(3)}", f"{{{hp_s}:DateTime64(3)}}")
                 .replace("{h_end:DateTime64(3)}", f"{{{hp_e}:DateTime64(3)}}")
             )
-            sel_col = "cnt" if tag == "sel" else "toUInt64(0)"
-            base_col = "cnt" if tag == "base" else "toUInt64(0)"
+            sel_col = "cnt" if tag == "sel" else "toFloat64(0)"
+            base_col = "cnt" if tag == "base" else "toFloat64(0)"
             legs.append(f"SELECT dimension AS dim, val, {sel_col} AS c_sel, {base_col} AS c_base FROM ({h_sql})")
             edge = _hourly_edge_time_clause(w_s, w_e, h_s, h_e)
             if edge is not None:
-                edge_sel = "sum(request_count)" if tag == "sel" else "toUInt64(0)"
-                edge_base = "sum(request_count)" if tag == "base" else "toUInt64(0)"
+                edge_sel = f"sum({_REQUEST_AGG_WEIGHT})" if tag == "sel" else "toFloat64(0)"
+                edge_base = f"sum({_REQUEST_AGG_WEIGHT})" if tag == "base" else "toFloat64(0)"
                 es_k, ee_k = f"{key_prefix}_{tag}_es", f"{key_prefix}_{tag}_ee"
                 ehs_k, ehe_k = f"{key_prefix}_{tag}_ehs", f"{key_prefix}_{tag}_ehe"
                 params[es_k], params[ee_k] = w_s, w_e
@@ -293,8 +303,8 @@ def _bubbleup_agg_leg_sql(
 
     return (
         f"SELECT dimension AS dim, {val_expr} AS val, "
-        f"sumIf(request_count, {sel_cond}) AS c_sel, "
-        f"sumIf(request_count, {base_cond}) AS c_base "
+        f"sumIf({_REQUEST_AGG_WEIGHT}, {sel_cond}) AS c_sel, "
+        f"sumIf({_REQUEST_AGG_WEIGHT}, {base_cond}) AS c_base "
         f"FROM {agg_table} "
         f"WHERE service_id={{service_id:String}} AND {dim_pred} AND {win_pred} AND {agg_fence} "
         "GROUP BY dim, val"
@@ -401,15 +411,17 @@ def bubbleup(
                 pairs.append(f"('{d}', toString({col_expr}))")
             pairs_expr = f"[{', '.join(pairs)}]"
         having_sql = " HAVING c_sel >= 5 OR c_base >= 5" if having else ""
+        weight_expr = _request_weight_expr(table)
         query = f"""
         WITH
             {sel_pred} AS is_sel,
-            {base_pred} AS is_base
+            {base_pred} AS is_base,
+            {weight_expr} AS _sample_weight
         SELECT
             pair.1 AS dim,
             pair.2 AS val,
-            sum(is_sel) AS c_sel,
-            sum(is_base) AS c_base
+            sumIf(_sample_weight, is_sel) AS c_sel,
+            sumIf(_sample_weight, is_base) AS c_base
         FROM {table} ARRAY JOIN {pairs_expr} AS pair
         WHERE {eff_where} AND (is_sel OR is_base) AND pair.2 != ''
         GROUP BY dim, val{having_sql}
@@ -437,19 +449,21 @@ def bubbleup(
             f"SELECT sum(c_sel) AS sel_total, sum(c_base) AS base_total FROM ({tot_leg})",
             tot_params,
         )
-        sel_total = int(tot_rows[0]["sel_total"]) if tot_rows else 0
-        base_total = int(tot_rows[0]["base_total"]) if tot_rows else 0
+        sel_total = float(tot_rows[0]["sel_total"] or 0.0) if tot_rows else 0.0
+        base_total = float(tot_rows[0]["base_total"] or 0.0) if tot_rows else 0.0
         edge_sel_pred = _slice_pred("event_timestamp", sel_edges, "tsel", params) if sel_edges else "0"
         edge_base_pred = _slice_pred("event_timestamp", base_edges, "tbase", params) if base_edges else "0"
         if sel_edges or base_edges:
+            weight_expr = _request_weight_expr(table)
             edge_tot_rows = service.client.execute(
-                f"SELECT sum({edge_sel_pred}) AS sel_total, sum({edge_base_pred}) AS base_total "
+                f"SELECT sumIf({weight_expr}, {edge_sel_pred}) AS sel_total, "
+                f"sumIf({weight_expr}, {edge_base_pred}) AS base_total "
                 f"FROM {table} WHERE {eff_where} AND ({edge_sel_pred} OR {edge_base_pred})",
                 params,
             )
             if edge_tot_rows:
-                sel_total += int(edge_tot_rows[0]["sel_total"] or 0)
-                base_total += int(edge_tot_rows[0]["base_total"] or 0)
+                sel_total += float(edge_tot_rows[0]["sel_total"] or 0.0)
+                base_total += float(edge_tot_rows[0]["base_total"] or 0.0)
         if sel_total == 0 and base_total == 0:
             return BubbleUpResponse(dimensions=[])
 
@@ -457,7 +471,7 @@ def bubbleup(
         if rollup_dims:
             hourly_r = [d for d in rollup_dims if d in ROLLUP_HOUR_DIMENSIONS]
             minute_r = [d for d in rollup_dims if d not in ROLLUP_HOUR_DIMENSIONS]
-            merged_counts: dict[tuple[str, str], list[int]] = {}
+            merged_counts: dict[tuple[str, str], list[float]] = {}
             for prefix, group_dims in (("rh", hourly_r), ("rm", minute_r)):
                 if not group_dims:
                     continue
@@ -479,16 +493,16 @@ def bubbleup(
                     r_params,
                 )
                 for r in r_rows or []:
-                    acc = merged_counts.setdefault((str(r["dim"]), str(r["val"])), [0, 0])
-                    acc[0] += int(r["c_sel"] or 0)
-                    acc[1] += int(r["c_base"] or 0)
+                    acc = merged_counts.setdefault((str(r["dim"]), str(r["val"])), [0.0, 0.0])
+                    acc[0] += float(r["c_sel"] or 0.0)
+                    acc[1] += float(r["c_base"] or 0.0)
             if sel_edges or base_edges:
                 edge_sel_d = _slice_pred("event_timestamp", sel_edges, "dsel", params) if sel_edges else "0"
                 edge_base_d = _slice_pred("event_timestamp", base_edges, "dbase", params) if base_edges else "0"
                 for r in _raw_dim_rows(rollup_dims, edge_sel_d, edge_base_d, having=False):
-                    acc = merged_counts.setdefault((str(r["dim"]), str(r["val"])), [0, 0])
-                    acc[0] += int(r["c_sel"] or 0)
-                    acc[1] += int(r["c_base"] or 0)
+                    acc = merged_counts.setdefault((str(r["dim"]), str(r["val"])), [0.0, 0.0])
+                    acc[0] += float(r["c_sel"] or 0.0)
+                    acc[1] += float(r["c_base"] or 0.0)
             for (d_key, v_key), (cs, cb) in merged_counts.items():
                 if cs >= 5 or cb >= 5:
                     rows.append({"dim": d_key, "val": v_key, "c_sel": cs, "c_base": cb})
@@ -505,33 +519,35 @@ def bubbleup(
         full_base_pred = (
             "(event_timestamp >= {base_start:DateTime64(3)} AND event_timestamp < {base_end:DateTime64(3)})"
         )
+        weight_expr = _request_weight_expr(table)
         tot_query = f"""
         WITH
             {full_sel_pred} AS is_sel,
-            {full_base_pred} AS is_base
+            {full_base_pred} AS is_base,
+            {weight_expr} AS _sample_weight
         SELECT
-            sum(is_sel) AS sel_total,
-            sum(is_base) AS base_total
+            sumIf(_sample_weight, is_sel) AS sel_total,
+            sumIf(_sample_weight, is_base) AS base_total
         FROM {table}
         WHERE {eff_where} AND (is_sel OR is_base)
         """
         tot_rows = service.client.execute(tot_query, params)
-        sel_total = int(tot_rows[0]["sel_total"]) if tot_rows else 0
-        base_total = int(tot_rows[0]["base_total"]) if tot_rows else 0
+        sel_total = float(tot_rows[0]["sel_total"] or 0.0) if tot_rows else 0.0
+        base_total = float(tot_rows[0]["base_total"] or 0.0) if tot_rows else 0.0
 
         if sel_total == 0 and base_total == 0:
             return BubbleUpResponse(dimensions=[])
 
         rows = _raw_dim_rows(dims, full_sel_pred, full_base_pred, having=True)
 
-    dim_counts: dict[str, dict[str, list[int]]] = {}
+    dim_counts: dict[str, dict[str, list[float]]] = {}
     for r in rows:
         d = str(r["dim"])
         raw_val = str(r["val"])
         val = scrub_ip_text(raw_val) if mask_ips else raw_val
-        counts = dim_counts.setdefault(d, {}).setdefault(val, [0, 0])
-        counts[0] += int(r["c_sel"])
-        counts[1] += int(r["c_base"])
+        counts = dim_counts.setdefault(d, {}).setdefault(val, [0.0, 0.0])
+        counts[0] += float(r["c_sel"])
+        counts[1] += float(r["c_base"])
 
     res_dims = []
     for d, counts_by_val in dim_counts.items():

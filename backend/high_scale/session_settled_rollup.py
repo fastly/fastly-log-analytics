@@ -49,6 +49,7 @@ SESSION_SETTLED_MARKER_COLUMNS = (
     "batch_checksum",
     "source_digest",
     "built_at",
+    "source_w_requests",
 )
 SESSION_SETTLED_DIRTY_COLUMNS = ("service_id", "gap_bucket", "dirty_at")
 
@@ -139,6 +140,7 @@ class SessionBucketDigest:
     batch_xor: int
     min_ms: int = 0
     max_ms: int = 0
+    source_w_requests: float = 0.0
 
     @property
     def digest(self) -> str:
@@ -146,6 +148,8 @@ class SessionBucketDigest:
             f"{self.source_rows}:{self.distinct_keys}:{self.source_requests}:"
             f"{self.batch_checksum}:{self.batch_count}:{self.batch_xor}:{self.min_ms}:{self.max_ms}"
         )
+        if self.source_w_requests > 0:
+            payload = f"{payload}:{self.source_w_requests:.6f}"
         return f"sha256:{hashlib.sha256(payload.encode('ascii')).hexdigest()}"
 
 
@@ -157,6 +161,7 @@ class SettledSessionBucketMarker:
     batch_checksum: int
     source_digest: str
     built_at: int
+    source_w_requests: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -167,6 +172,7 @@ class CompactSessionBucketResult:
     source_rows: int = 0
     source_requests: int = 0
     batch_checksum: int = 0
+    source_w_requests: float = 0.0
 
 
 @dataclass
@@ -266,6 +272,7 @@ def get_settled_session_marker(
             "SELECT max(generation) AS latest_generation, "
             "argMax(source_rows, generation) AS source_rows, "
             "argMax(source_requests, generation) AS source_requests, "
+            "argMax(source_w_requests, generation) AS source_w_requests, "
             "argMax(batch_checksum, generation) AS batch_checksum, "
             "argMax(source_digest, generation) AS source_digest, "
             "argMax(built_at, generation) AS built_at "
@@ -289,6 +296,7 @@ def get_settled_session_marker(
         batch_checksum=int(str(row.get("batch_checksum") or 0)) & _UINT64_MASK,
         source_digest=str(row.get("source_digest") or ""),
         built_at=int(row.get("built_at") or 0),
+        source_w_requests=float(row.get("source_w_requests") or 0.0),
     )
 
 
@@ -324,6 +332,8 @@ def compute_session_bucket_digest(
             "count() AS source_rows, "
             "uniqExact(has_ip, client_ip, ja4) AS distinct_keys, "
             "toUInt64(sum(k_reqs)) AS source_requests, "
+            "toFloat64(sum(k_raw_w_reqs)) AS raw_w_requests, "
+            "toFloat64(sum(k_w_reqs)) AS resolved_w_requests, "
             "sum(cityHash64(batch_id) * k_reqs) AS batch_checksum, "
             "uniqExact(batch_id) AS batch_count, "
             "groupBitXor(sipHash64("
@@ -334,7 +344,9 @@ def compute_session_bucket_digest(
             "if(count() > 0, max(k_max), toInt64(0)) AS max_ms "
             "FROM ("
             "SELECT batch_id, has_ip, client_ip, ja4, "
-            "min(b_min_ms) AS k_min, max(b_max_ms) AS k_max, toUInt64(sum(b_reqs)) AS k_reqs "
+            "min(b_min_ms) AS k_min, max(b_max_ms) AS k_max, toUInt64(sum(b_reqs)) AS k_reqs, "
+            "toFloat64(sum(w_b_reqs)) AS k_raw_w_reqs, "
+            "if(sum(w_b_reqs) > 0, sum(w_b_reqs), toFloat64(sum(b_reqs))) AS k_w_reqs "
             f"FROM {SESSION_GAP_BUCKETS_TABLE} "
             "WHERE service_id={service_id:String} "
             "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
@@ -348,6 +360,8 @@ def compute_session_bucket_digest(
         or []
     )
     row = rows[0] if rows else {}
+    raw_w = float(row.get("raw_w_requests") or 0.0)
+    resolved_w = float(row.get("resolved_w_requests") or 0.0)
     return SessionBucketDigest(
         source_rows=int(row.get("source_rows") or 0),
         distinct_keys=int(row.get("distinct_keys") or 0),
@@ -357,6 +371,7 @@ def compute_session_bucket_digest(
         batch_xor=int(str(row.get("batch_xor") or 0)) & _UINT64_MASK,
         min_ms=int(row.get("min_ms") or 0),
         max_ms=int(row.get("max_ms") or 0),
+        source_w_requests=resolved_w if raw_w > 0 else 0.0,
     )
 
 
@@ -481,6 +496,7 @@ def compact_settled_session_bucket(
             marker.source_rows,
             marker.source_requests,
             marker.batch_checksum,
+            marker.source_w_requests,
         )
 
     current_gen = marker.generation if marker is not None else 0
@@ -489,19 +505,29 @@ def compact_settled_session_bucket(
 
     if before.source_rows > 0:
         fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
+        # Resolve the per-batch w_b_reqs fallback before dropping batch_id so mixed pre-R9 and R9 batches add cleanly.
         insert_sql = (
             f"INSERT INTO {SESSION_SETTLED_TABLE} "
-            "(service_id, gap_bucket, has_ip, client_ip, ja4, generation, b_min_ms, b_max_ms, b_reqs) "
+            "(service_id, gap_bucket, has_ip, client_ip, ja4, generation, b_min_ms, b_max_ms, b_reqs, w_b_reqs) "
             "SELECT service_id, gap_bucket, has_ip, client_ip, ja4, "
             "{generation:UInt64} AS generation, "
             "toInt64(min(b_min_ms)) AS b_min_ms, "
             "toInt64(max(b_max_ms)) AS b_max_ms, "
-            "toUInt64(sum(b_reqs)) AS b_reqs "
+            "toUInt64(sum(batch_reqs)) AS b_reqs, "
+            "toFloat64(sum(batch_w_reqs)) AS w_b_reqs "
+            "FROM ("
+            "SELECT service_id, gap_bucket, has_ip, client_ip, ja4, batch_id, "
+            "min(b_min_ms) AS b_min_ms, "
+            "max(b_max_ms) AS b_max_ms, "
+            "toUInt64(sum(b_reqs)) AS batch_reqs, "
+            "if(sum(w_b_reqs) > 0, sum(w_b_reqs), toFloat64(sum(b_reqs))) AS batch_w_reqs "
             f"FROM {SESSION_GAP_BUCKETS_TABLE} "
             "WHERE service_id={service_id:String} "
             "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
             "AND publication_state='visible' "
             f"AND {fence} "
+            "GROUP BY service_id, gap_bucket, has_ip, client_ip, ja4, batch_id"
+            ") "
             "GROUP BY service_id, gap_bucket, has_ip, client_ip, ja4"
         )
         token = _deduplication_token(service_id, b_start, before.digest, generation)
@@ -515,6 +541,7 @@ def compact_settled_session_bucket(
             client.execute(
                 "SELECT count() AS settled_rows, "
                 "toUInt64(sum(b_reqs)) AS settled_reqs, "
+                "toFloat64(sum(w_b_reqs)) AS settled_w_reqs, "
                 "if(count() > 0, min(b_min_ms), toInt64(0)) AS min_ms, "
                 "if(count() > 0, max(b_max_ms), toInt64(0)) AS max_ms "
                 f"FROM {SESSION_SETTLED_TABLE} "
@@ -526,9 +553,12 @@ def compact_settled_session_bucket(
             or []
         )
         vrow = verify_rows[0] if verify_rows else {}
+        settled_w = float(vrow.get("settled_w_reqs") or 0.0)
+        before_w = before.source_w_requests if before.source_w_requests > 0 else float(before.source_requests)
         if (
             int(vrow.get("settled_rows") or 0) != before.distinct_keys
             or int(vrow.get("settled_reqs") or 0) != before.source_requests
+            or abs(settled_w - before_w) > max(1e-6, 1e-9 * before_w)
             or int(vrow.get("min_ms") or 0) != before.min_ms
             or int(vrow.get("max_ms") or 0) != before.max_ms
         ):
@@ -552,6 +582,7 @@ def compact_settled_session_bucket(
                 before.batch_checksum,
                 before.digest,
                 built_at,
+                before.source_w_requests,
             )
         ],
     )
@@ -564,6 +595,7 @@ def compact_settled_session_bucket(
         before.source_rows,
         before.source_requests,
         before.batch_checksum,
+        before.source_w_requests,
     )
 
 
@@ -584,6 +616,7 @@ def read_settled_session_buckets(
                 "m.latest_generation AS generation, "
                 "m.source_rows AS source_rows, "
                 "m.source_requests AS source_requests, "
+                "m.source_w_requests AS source_w_requests, "
                 "m.batch_checksum AS batch_checksum, "
                 "m.source_digest AS source_digest, "
                 "m.built_at AS built_at "
@@ -592,6 +625,7 @@ def read_settled_session_buckets(
                 "max(generation) AS latest_generation, "
                 "argMax(source_rows, generation) AS source_rows, "
                 "argMax(source_requests, generation) AS source_requests, "
+                "argMax(source_w_requests, generation) AS source_w_requests, "
                 "argMax(batch_checksum, generation) AS batch_checksum, "
                 "argMax(source_digest, generation) AS source_digest, "
                 "argMax(built_at, generation) AS built_at "
@@ -632,6 +666,7 @@ def read_settled_session_buckets(
             batch_checksum=int(str(row.get("batch_checksum") or 0)) & _UINT64_MASK,
             source_digest=str(row.get("source_digest") or ""),
             built_at=int(row.get("built_at") or 0),
+            source_w_requests=float(row.get("source_w_requests") or 0.0),
         )
     return out
 

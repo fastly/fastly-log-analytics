@@ -221,6 +221,11 @@ def test_bubbleup_routes_unfiltered_non_pii_dims_to_rollups_chdb() -> None:
                 cleaned = "\n".join(line for line in stmt.splitlines() if not line.lstrip().startswith("--")).strip()
                 if cleaned and "CREATE MATERIALIZED VIEW" not in cleaned and "request_insight_hourly" not in cleaned:
                     db.query(cleaned)
+        for tbl in ("request_aggregates", "request_aggregates_v2", "request_aggregates_1h_v2"):
+            db.query(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0")
+        db.query(
+            "ALTER TABLE request_aggregates_1h_v2_marker ADD COLUMN IF NOT EXISTS source_w_requests Float64 DEFAULT 0"
+        )
         for dom in ("request", "request_aggregate"):
             db.query(
                 "INSERT INTO high_scale_batch_publications VALUES "

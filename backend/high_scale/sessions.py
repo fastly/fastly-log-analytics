@@ -190,6 +190,15 @@ _IPV6_OBSERVED_VALUES_SQL = f"({', '.join(repr(v) for v in (*_IPV6_TRUE_VALUES, 
 # Constant-folded via toIPv6 so byte order matches reinterpretAsUInt128 on any host endianness.
 _V4_MAPPED_MASK_SQL = "reinterpretAsUInt128(reinterpretAsFixedString(toIPv6('ffff:ffff:ffff:ffff:ffff:ffff::')))"
 _V4_MAPPED_PREFIX_SQL = "reinterpretAsUInt128(reinterpretAsFixedString(toIPv6('::ffff:0.0.0.0')))"
+_SAMPLE_PROB = "toFloat64OrNull(nullIf(custom_fields['sample_prob'], ''))"
+
+
+def _request_weight_expr(table: str | None = None) -> str:
+    target = request_facts_read_table() if table is None else table
+    prob = "`_cf_sample_prob`" if target == REQUEST_FACTS_V2_TABLE else _SAMPLE_PROB
+    return f"ifNull(if(isNotNull({prob}) AND isFinite({prob}) AND {prob} > 0 AND {prob} <= 1, 1.0 / {prob}, 1.0), 1.0)"
+
+
 _FULL_CTE_SORTS = frozenset({"unique_urls", "median_rtt_ms"})
 _INDEX_FAST_SORTS = frozenset({"req_count", "session_start", "session_end", "ip", "ja4"})
 _GAP_BUCKET_SECONDS = 1800
@@ -745,7 +754,7 @@ def _build_session_rollup_cte(sources: _SessionPageSources) -> str:
             intDiv(toInt64(toUnixTimestamp(gap_bucket)), 1800) AS gap_bucket_id,
             toInt64(min(b_min_ms)) AS b_min_ms,
             toInt64(max(b_max_ms)) AS b_max_ms,
-            toUInt64(sum(b_reqs)) AS b_reqs
+            sum(if(w_b_reqs > 0, w_b_reqs, toFloat64(b_reqs))) AS b_reqs
         FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE}
         {sources.settled_rollup_filter_sql}
         GROUP BY has_ip, client_ip, ja4, gap_bucket"""
@@ -759,11 +768,24 @@ def _build_session_rollup_cte(sources: _SessionPageSources) -> str:
             intDiv(toInt64(toUnixTimestamp(gap_bucket)), 1800) AS gap_bucket_id,
             toInt64(min(b_min_ms)) AS b_min_ms,
             toInt64(max(b_max_ms)) AS b_max_ms,
-            toUInt64(sum(b_reqs)) AS b_reqs
-        FROM {SESSION_GAP_BUCKETS_TABLE}
-        {sources.rollup_filter_sql}
+            sum(batch_w_reqs) AS b_reqs
+        FROM (
+            SELECT
+                gap_bucket,
+                has_ip,
+                client_ip,
+                ja4,
+                batch_id,
+                min(b_min_ms) AS b_min_ms,
+                max(b_max_ms) AS b_max_ms,
+                if(sum(w_b_reqs) > 0, sum(w_b_reqs), toFloat64(sum(b_reqs))) AS batch_w_reqs
+            FROM {SESSION_GAP_BUCKETS_TABLE}
+            {sources.rollup_filter_sql}
+            GROUP BY gap_bucket, has_ip, client_ip, ja4, batch_id
+        )
         GROUP BY has_ip, client_ip, ja4, gap_bucket"""
         )
+    raw_w = _request_weight_expr(sources.table)
     for arm in sources.arms:
         branches.append(
             f"""SELECT
@@ -773,7 +795,7 @@ def _build_session_rollup_cte(sources: _SessionPageSources) -> str:
             intDiv(toInt64(toUnixTimestamp64Milli({arm.timestamp})), 1800000) AS gap_bucket_id,
             toInt64(min(toUnixTimestamp64Milli({arm.timestamp}))) AS b_min_ms,
             toInt64(max(toUnixTimestamp64Milli({arm.timestamp}))) AS b_max_ms,
-            toUInt64(count()) AS b_reqs
+            sum({raw_w}) AS b_reqs
         FROM {sources.table}
         {arm.filter_sql}
         GROUP BY has_ip, client_ip_v6, ja4, gap_bucket_id"""
@@ -803,7 +825,7 @@ def _build_session_rollup_cte(sources: _SessionPageSources) -> str:
             if(
                 intDiv(max(b_max_ms), 1000) - intDiv(min(b_min_ms), 1000) > 1800,
                 groupArray((b_min_ms, b_max_ms, b_reqs)),
-                CAST([], 'Array(Tuple(Int64, Int64, UInt64))')
+                CAST([], 'Array(Tuple(Int64, Int64, Float64))')
             ) AS raw_buckets
         FROM gap_buckets
         GROUP BY has_ip, client_ip_v6, ja4
@@ -839,12 +861,12 @@ def _build_session_rollup_cte(sources: _SessionPageSources) -> str:
             ), 'UTC') AS session_end,
             if(
                 sess_idx = 0,
-                toUInt64(p_reqs),
-                toUInt64(arraySum(x -> x.3, arraySlice(
+                toUInt64(round(p_reqs)),
+                toUInt64(round(arraySum(x -> x.3, arraySlice(
                     sorted_b,
                     greatest(toUInt64(starts[sess_idx]), 1),
                     toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sorted_b)) - toInt64(starts[sess_idx]) + 1), 0))
-                )))
+                ))))
             ) AS req_count,
             CAST(NULL, 'Nullable(UInt64)') AS reqs_4xx,
             CAST(NULL, 'Nullable(UInt64)') AS reqs_5xx,
@@ -1157,7 +1179,7 @@ def _build_packed_sessions_page_sql(
         SELECT{gap_buckets_select},
             toInt64(toUnixTimestamp64Milli(min(event_timestamp))) AS b_min_ms,
             toInt64(toUnixTimestamp64Milli(max(event_timestamp))) AS b_max_ms,
-            toUInt64(count()) AS b_reqs
+            sum({_request_weight_expr(target)}) AS b_reqs
         FROM {target}
         PREWHERE {where}
         GROUP BY {gap_buckets_group}
@@ -1237,7 +1259,7 @@ def _packed_sessions_ctes_sql(
             {pair_key_cols},
             min(b_min_ms) AS ss_ms,
             max(b_max_ms) AS se_ms,
-            toUInt64(sum(b_reqs)) AS req_count,
+            toUInt64(round(sum(b_reqs))) AS req_count,
             toUInt32(sid) AS sid,
             {needs_fallback_expr} AS needs_fallback_row
         FROM bucket_sids
@@ -1426,7 +1448,7 @@ def _build_keyed_sessions_page_sql(
                 f"""SELECT has_ip, client_ip, ja4,
             toInt64(min(b_min_ms)) AS b_min_ms,
             toInt64(max(b_max_ms)) AS b_max_ms,
-            toUInt64(sum(b_reqs)) AS b_reqs
+            sum(if(w_b_reqs > 0, w_b_reqs, toFloat64(b_reqs))) AS b_reqs
         FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE}
         {sources.settled_rollup_filter_sql}
         GROUP BY gap_bucket, generation, has_ip, client_ip, ja4"""
@@ -1442,9 +1464,16 @@ def _build_keyed_sessions_page_sql(
                 f"""SELECT has_ip, client_ip, ja4,
             toInt64(min(b_min_ms)) AS b_min_ms,
             toInt64(max(b_max_ms)) AS b_max_ms,
-            toUInt64(sum(b_reqs)) AS b_reqs
-        FROM {SESSION_GAP_BUCKETS_TABLE}
-        {sources.rollup_filter_sql}
+            sum(batch_w_reqs) AS b_reqs
+        FROM (
+            SELECT gap_bucket, has_ip, client_ip, ja4, batch_id,
+                min(b_min_ms) AS b_min_ms,
+                max(b_max_ms) AS b_max_ms,
+                if(sum(w_b_reqs) > 0, sum(w_b_reqs), toFloat64(sum(b_reqs))) AS batch_w_reqs
+            FROM {SESSION_GAP_BUCKETS_TABLE}
+            {sources.rollup_filter_sql}
+            GROUP BY gap_bucket, has_ip, client_ip, ja4, batch_id
+        )
         GROUP BY gap_bucket, has_ip, client_ip, ja4"""
             )
         # Aggregate on each table's ORDER BY prefix so optimize_aggregation_in_order streams in bounded RAM.
@@ -1497,7 +1526,7 @@ def _build_keyed_sessions_page_sql(
             {ip_key},
             toInt64(toUnixTimestamp64Milli(min({arm.timestamp}))) AS b_min_ms,
             toInt64(toUnixTimestamp64Milli(max({arm.timestamp}))) AS b_max_ms,
-            toUInt64(count()) AS b_reqs
+            sum({_request_weight_expr(sources.table)}) AS b_reqs
         FROM {sources.table}
         {arm.filter_sql}
         GROUP BY {group_by}"""
@@ -1709,6 +1738,7 @@ _SESSIONS_INDEX_FAST_CTE = """
             client_ip AS ip,
             custom_fields['ja4'] AS ja4,
             toUInt64(toUnixTimestamp64Milli({request_timestamp})) AS ts_ms,
+            {sample_weight} AS _w,
             toUInt8(toFloat64OrNull(custom_fields['tcp_rtt']) IS NOT NULL) AS has_rtt,
             toUInt8(lower(custom_fields['edge']) IN ('1', 'true') OR lower(custom_fields['edge']) IN ('0', 'false')) AS has_edge,
             toUInt8(custom_fields['edge_sid'] != '') AS has_esid,
@@ -1723,7 +1753,7 @@ _SESSIONS_INDEX_FAST_CTE = """
             intDiv(ts_ms, 1800000) AS gap_bucket,
             toUInt64(min(ts_ms)) AS b_min_ms,
             toUInt64(max(ts_ms)) AS b_max_ms,
-            toUInt64(count()) AS b_reqs,
+            sum(_w) AS b_reqs,
             toUInt8(max(has_rtt)) AS b_rtt,
             toUInt8(max(has_edge)) AS b_edge,
             toUInt8(max(has_esid)) AS b_esid,
@@ -1742,7 +1772,7 @@ _SESSIONS_INDEX_FAST_CTE = """
             max(b_edge) AS p_edge,
             max(b_esid) AS p_esid,
             max(b_cmcd) AS p_cmcd,
-            if(intDiv(max(b_max_ms), 1000) - intDiv(min(b_min_ms), 1000) > 1800, groupArray((b_min_ms, b_max_ms, b_reqs)), CAST([], 'Array(Tuple(UInt64, UInt64, UInt64))')) AS raw_buckets
+            if(intDiv(max(b_max_ms), 1000) - intDiv(min(b_min_ms), 1000) > 1800, groupArray((b_min_ms, b_max_ms, b_reqs)), CAST([], 'Array(Tuple(UInt64, UInt64, Float64))')) AS raw_buckets
         FROM gap_buckets
         GROUP BY ip, ja4
     ),
@@ -1777,12 +1807,12 @@ _SESSIONS_INDEX_FAST_CTE = """
             ), 'UTC') AS session_end,
             if(
                 sess_idx = 0,
-                toUInt64(p_reqs),
-                toUInt64(arraySum(x -> x.3, arraySlice(
+                toUInt64(round(p_reqs)),
+                toUInt64(round(arraySum(x -> x.3, arraySlice(
                     sorted_b,
                     greatest(toUInt64(starts[sess_idx]), 1),
                     toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sorted_b)) - toInt64(starts[sess_idx]) + 1), 0))
-                )))
+                ))))
             ) AS req_count,
             CAST(NULL, 'Nullable(UInt64)') AS reqs_4xx,
             CAST(NULL, 'Nullable(UInt64)') AS reqs_5xx,
@@ -1810,7 +1840,8 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
         SELECT
             client_ip AS ip,
             custom_fields['ja4'] AS ja4,
-            toUInt64(toUnixTimestamp64Milli({request_timestamp})) AS ts_ms
+            toUInt64(toUnixTimestamp64Milli({request_timestamp})) AS ts_ms,
+            {sample_weight} AS _w
         FROM request_facts
         PREWHERE {where}
     ),
@@ -1821,7 +1852,7 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
             intDiv(ts_ms, 1800000) AS gap_bucket,
             toUInt64(min(ts_ms)) AS b_min_ms,
             toUInt64(max(ts_ms)) AS b_max_ms,
-            toUInt64(count()) AS b_reqs
+            sum(_w) AS b_reqs
         FROM raw_events
         GROUP BY ip, ja4, gap_bucket
     ),
@@ -1832,7 +1863,7 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
             min(b_min_ms) AS p_min_ms,
             max(b_max_ms) AS p_max_ms,
             sum(b_reqs) AS p_reqs,
-            if(intDiv(max(b_max_ms), 1000) - intDiv(min(b_min_ms), 1000) > 1800, groupArray((b_min_ms, b_max_ms, b_reqs)), CAST([], 'Array(Tuple(UInt64, UInt64, UInt64))')) AS raw_buckets
+            if(intDiv(max(b_max_ms), 1000) - intDiv(min(b_min_ms), 1000) > 1800, groupArray((b_min_ms, b_max_ms, b_reqs)), CAST([], 'Array(Tuple(UInt64, UInt64, Float64))')) AS raw_buckets
         FROM gap_buckets
         GROUP BY ip, ja4
     ),
@@ -1867,12 +1898,12 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
             ), 'UTC') AS session_end,
             if(
                 sess_idx = 0,
-                toUInt64(p_reqs),
-                toUInt64(arraySum(x -> x.3, arraySlice(
+                toUInt64(round(p_reqs)),
+                toUInt64(round(arraySum(x -> x.3, arraySlice(
                     sorted_b,
                     greatest(toUInt64(starts[sess_idx]), 1),
                     toUInt64(greatest(if(sess_idx < length(starts), toInt64(starts[sess_idx + 1]) - toInt64(starts[sess_idx]), toInt64(length(sorted_b)) - toInt64(starts[sess_idx]) + 1), 0))
-                )))
+                ))))
             ) AS req_count,
             CAST(NULL, 'Nullable(UInt64)') AS reqs_4xx,
             CAST(NULL, 'Nullable(UInt64)') AS reqs_5xx,
@@ -1901,15 +1932,16 @@ _SESSIONS_FAST_CTE = """
             client_ip AS ip,
             custom_fields['ja4'] AS ja4,
             toUInt64(toUnixTimestamp64Milli({request_timestamp})) AS ts_ms,
-            toUInt64(greatest(toInt64OrZero(custom_fields['resp_bytes']), 0)) AS resp_bytes,
+            {sample_weight} AS _w,
+            toFloat64(greatest(toInt64OrZero(custom_fields['resp_bytes']), 0)) AS resp_bytes,
             toUInt64(ifNull(toInt32OrNull(custom_fields['status']) > 0, 0) = 0) AS status_missing_flag,
-            toUInt64(toInt32OrZero(custom_fields['status']) >= 400 AND toInt32OrZero(custom_fields['status']) < 500) AS is_4xx,
-            toUInt64(toInt32OrZero(custom_fields['status']) >= 500) AS is_5xx,
-            toUInt64(lower(custom_fields['edge']) IN ('1', 'true')) AS is_edge,
-            toUInt64(lower(custom_fields['edge']) IN ('0', 'false')) AS is_shield,
+            toUInt8(toInt32OrZero(custom_fields['status']) >= 400 AND toInt32OrZero(custom_fields['status']) < 500) AS is_4xx,
+            toUInt8(toInt32OrZero(custom_fields['status']) >= 500) AS is_5xx,
+            toUInt8(lower(custom_fields['edge']) IN ('1', 'true')) AS is_edge,
+            toUInt8(lower(custom_fields['edge']) IN ('0', 'false')) AS is_shield,
             toUInt8(toFloat64OrNull(custom_fields['tcp_rtt']) IS NOT NULL) AS has_rtt,
             toUInt8(custom_fields['edge_sid'] != '') AS has_esid,
-            toUInt64(cmcd['sid'] != '') AS is_cmcd
+            toUInt8(cmcd['sid'] != '') AS is_cmcd
         FROM request_facts
         {where_clause}
     ),
@@ -1920,16 +1952,16 @@ _SESSIONS_FAST_CTE = """
             intDiv(ts_ms, 1800000) AS gap_bucket,
             toUInt64(min(ts_ms)) AS b_min_ms,
             toUInt64(max(ts_ms)) AS b_max_ms,
-            toUInt64(count()) AS b_reqs,
-            toUInt64(sum(is_4xx)) AS b_4xx,
-            toUInt64(sum(is_5xx)) AS b_5xx,
+            sum(_w) AS b_reqs,
+            sumIf(_w, is_4xx = 1) AS b_4xx,
+            sumIf(_w, is_5xx = 1) AS b_5xx,
             toUInt64(sum(status_missing_flag)) AS b_missing,
-            toUInt64(sum(resp_bytes)) AS b_bytes,
-            toUInt64(sum(is_edge)) AS b_edge,
-            toUInt64(sum(is_shield)) AS b_shield,
+            sum(resp_bytes * _w) AS b_bytes,
+            sumIf(_w, is_edge = 1) AS b_edge,
+            sumIf(_w, is_shield = 1) AS b_shield,
             toUInt8(max(has_rtt)) AS b_rtt,
             toUInt8(max(has_esid)) AS b_esid,
-            toUInt64(sum(is_cmcd)) AS b_stream
+            sumIf(_w, is_cmcd = 1) AS b_stream
         FROM raw_events
         GROUP BY ip, ja4, gap_bucket
     ),
@@ -1949,7 +1981,7 @@ _SESSIONS_FAST_CTE = """
             max(b_rtt) AS p_rtt,
             max(b_esid) AS p_esid,
             sum(b_stream) AS p_stream,
-            if(intDiv(max(b_max_ms), 1000) - intDiv(min(b_min_ms), 1000) > 1800, groupArray((b_min_ms, b_max_ms, b_reqs, b_4xx, b_5xx, b_missing, b_bytes, b_edge, b_shield, b_rtt, b_esid, b_stream)), CAST([], 'Array(Tuple(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt8, UInt8, UInt64))')) AS raw_buckets
+            if(intDiv(max(b_max_ms), 1000) - intDiv(min(b_min_ms), 1000) > 1800, groupArray((b_min_ms, b_max_ms, b_reqs, b_4xx, b_5xx, b_missing, b_bytes, b_edge, b_shield, b_rtt, b_esid, b_stream)), CAST([], 'Array(Tuple(UInt64, UInt64, Float64, Float64, Float64, UInt64, Float64, Float64, Float64, UInt8, UInt8, Float64))')) AS raw_buckets
         FROM gap_buckets
         GROUP BY ip, ja4
     ),
@@ -1991,7 +2023,7 @@ _SESSIONS_FAST_CTE = """
             sess_idx,
             if(
                 sess_idx = 0,
-                CAST([], 'Array(Tuple(UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt8, UInt8, UInt64))'),
+                CAST([], 'Array(Tuple(UInt64, UInt64, Float64, Float64, Float64, UInt64, Float64, Float64, Float64, UInt8, UInt8, Float64))'),
                 arraySlice(
                     sorted_b,
                     greatest(toUInt64(starts[sess_idx]), 1),
@@ -2007,16 +2039,16 @@ _SESSIONS_FAST_CTE = """
             ja4,
             fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_min_ms), toInt64(s_b[1].1)), 'UTC') AS session_start,
             fromUnixTimestamp64Milli(if(sess_idx = 0, toInt64(p_max_ms), toInt64(s_b[-1].2)), 'UTC') AS session_end,
-            if(sess_idx = 0, toUInt64(p_reqs), toUInt64(arraySum(x -> x.3, s_b))) AS req_count,
-            if(sess_idx = 0, toUInt64(p_4xx), toUInt64(arraySum(x -> x.4, s_b))) AS observed_4xx,
-            if(sess_idx = 0, toUInt64(p_5xx), toUInt64(arraySum(x -> x.5, s_b))) AS observed_5xx,
+            if(sess_idx = 0, toUInt64(round(p_reqs)), toUInt64(round(arraySum(x -> x.3, s_b)))) AS req_count,
+            if(sess_idx = 0, toUInt64(round(p_4xx)), toUInt64(round(arraySum(x -> x.4, s_b)))) AS observed_4xx,
+            if(sess_idx = 0, toUInt64(round(p_5xx)), toUInt64(round(arraySum(x -> x.5, s_b)))) AS observed_5xx,
             if(sess_idx = 0, toUInt64(p_missing), toUInt64(arraySum(x -> x.6, s_b))) AS status_missing,
-            if(sess_idx = 0, toUInt64(p_bytes), toUInt64(arraySum(x -> x.7, s_b))) AS total_bytes,
-            if(sess_idx = 0, toUInt64(p_edge), toUInt64(arraySum(x -> x.8, s_b))) AS edge_count,
-            if(sess_idx = 0, toUInt64(p_shield), toUInt64(arraySum(x -> x.9, s_b))) AS shield_count,
+            if(sess_idx = 0, toUInt64(round(p_bytes)), toUInt64(round(arraySum(x -> x.7, s_b)))) AS total_bytes,
+            if(sess_idx = 0, toUInt64(round(p_edge)), toUInt64(round(arraySum(x -> x.8, s_b)))) AS edge_count,
+            if(sess_idx = 0, toUInt64(round(p_shield)), toUInt64(round(arraySum(x -> x.9, s_b)))) AS shield_count,
             if(sess_idx = 0, toUInt8(p_rtt), toUInt8(arrayMax(x -> x.10, s_b))) AS has_rtt_row,
             if(sess_idx = 0, toUInt8(p_esid), toUInt8(arrayMax(x -> x.11, s_b))) AS has_edge_sid_row,
-            if(sess_idx = 0, toUInt64(p_stream), toUInt64(arraySum(x -> x.12, s_b))) AS streaming_reqs,
+            if(sess_idx = 0, toUInt64(round(p_stream)), toUInt64(round(arraySum(x -> x.12, s_b)))) AS streaming_reqs,
             if(sess_idx = 0, toUInt32(1), sess_idx) AS sid
         FROM sessions_sliced
     ),
@@ -2038,6 +2070,7 @@ _SESSIONS_CTE = """
             client_ip AS ip,
             custom_fields['ja4'] AS ja4,
             {request_timestamp} AS ts,
+            {sample_weight} AS _w,
             country,
             toInt32OrNull(custom_fields['asn']) AS asn,
             url,
@@ -2045,7 +2078,7 @@ _SESSIONS_CTE = """
             custom_fields['edge_sid'] AS edge_sid,
             custom_fields['ua'] AS ua,
             if(toInt32OrNull(custom_fields['status']) > 0, toInt32OrNull(custom_fields['status']), NULL) AS status,
-            toInt64OrZero(custom_fields['resp_bytes']) AS resp_bytes,
+            toFloat64(greatest(toInt64OrZero(custom_fields['resp_bytes']), 0)) AS resp_bytes,
             toFloat64OrNull(custom_fields['tcp_rtt']) AS tcp_rtt,
             cmcd['sid'] AS cmcd_sid
         FROM request_facts
@@ -2058,20 +2091,20 @@ _SESSIONS_CTE = """
             toStartOfMinute(ts) AS bucket_ts,
             min(ts) AS min_ts,
             max(ts) AS max_ts,
-            count() AS req_count,
+            sum(_w) AS req_count,
             min(asn) AS asn,
             min(country) AS country,
             uniqState(url) AS url_state,
             min(ua) AS ua,
-            sum(if(status >= 400 AND status < 500, 1, 0)) AS observed_4xx,
-            sum(if(status >= 500, 1, 0)) AS observed_5xx,
+            sumIf(_w, status >= 400 AND status < 500) AS observed_4xx,
+            sumIf(_w, status >= 500) AS observed_5xx,
             countIf(status IS NULL) AS status_missing,
-            sum(resp_bytes) AS total_bytes,
+            sum(resp_bytes * _w) AS total_bytes,
             medianState(tcp_rtt) AS rtt_state,
-            sum(if(lower(edge) IN ('1', 'true'), 1, 0)) AS edge_count,
-            sum(if(lower(edge) IN ('0', 'false'), 1, 0)) AS shield_count,
+            sumIf(_w, lower(edge) IN ('1', 'true')) AS edge_count,
+            sumIf(_w, lower(edge) IN ('0', 'false')) AS shield_count,
             max(edge_sid) AS edge_sid,
-            sum(if(cmcd_sid != '', 1, 0)) AS streaming_reqs
+            sumIf(_w, cmcd_sid != '') AS streaming_reqs
         FROM raw_events
         GROUP BY ip, ja4, bucket_ts
     ),
@@ -2096,20 +2129,20 @@ _SESSIONS_CTE = """
             ja4,
             min(min_ts) AS session_start,
             max(max_ts) AS session_end,
-            sum(req_count) AS req_count,
+            toUInt64(round(sum(req_count))) AS req_count,
             min(asn) AS asn,
             min(country) AS country,
             uniqMerge(url_state) AS unique_urls,
             min(ua) AS ua,
-            sum(observed_4xx) AS observed_4xx,
-            sum(observed_5xx) AS observed_5xx,
+            toUInt64(round(sum(observed_4xx))) AS observed_4xx,
+            toUInt64(round(sum(observed_5xx))) AS observed_5xx,
             sum(status_missing) AS status_missing,
-            sum(total_bytes) AS total_bytes,
+            toUInt64(round(sum(total_bytes))) AS total_bytes,
             medianMerge(rtt_state) / 1000.0 AS median_rtt_ms,
-            sum(edge_count) AS edge_count,
-            sum(shield_count) AS shield_count,
+            toUInt64(round(sum(edge_count))) AS edge_count,
+            toUInt64(round(sum(shield_count))) AS shield_count,
             max(edge_sid) AS edge_sid,
-            sum(streaming_reqs) AS streaming_reqs,
+            toUInt64(round(sum(streaming_reqs))) AS streaming_reqs,
             sid
         FROM sessions_raw
         GROUP BY ip, ja4, sid
@@ -2266,10 +2299,11 @@ def _enrich_paginated_sessions(
     asn_expr = "toInt32(`_cf_asn`)" if is_v2 else "toInt32OrNull(custom_fields['asn'])"
     status_expr = "ifNull(toInt32(`_cf_status`), 0)" if is_v2 else "toInt32OrZero(custom_fields['status'])"
     bytes_expr = (
-        "greatest(ifNull(toInt64(`_cf_resp_bytes`), 0), 0)"
+        "toFloat64(greatest(ifNull(toInt64(`_cf_resp_bytes`), 0), 0))"
         if is_v2
-        else "greatest(toInt64OrZero(custom_fields['resp_bytes']), 0)"
+        else "toFloat64(greatest(toInt64OrZero(custom_fields['resp_bytes']), 0))"
     )
+    enrich_w = _request_weight_expr(target)
     edge_expr = f"lower({_V2_EDGE_STR_SQL})" if is_v2 else "lower(custom_fields['edge'])"
     rtt_src_col = f"        {rtt_expr} AS en_tcp_rtt, " if include_rtt else ""
     rtt_select_expr = (
@@ -2309,6 +2343,7 @@ def _enrich_paginated_sessions(
         f"        {status_expr} AS en_status, "
         f"        {bytes_expr} AS en_bytes, "
         f"        {edge_expr} AS en_edge, "
+        f"        {enrich_w} AS en_w, "
         "        cmcd['sid'] AS en_cmcd_sid "
         f"    FROM {target} "
         "    INNER JOIN page_keys AS pk "
@@ -2326,13 +2361,13 @@ def _enrich_paginated_sessions(
         "    min(en_ua_val) AS en_ua, "
         f"{rtt_select_expr}"
         "    max(en_edge_sid_val) AS en_edge_sid, "
-        "    sum(if(en_status >= 400 AND en_status < 500, 1, 0)) AS en_reqs_4xx, "
-        "    sum(if(en_status >= 500, 1, 0)) AS en_reqs_5xx, "
+        "    toUInt64(round(sumIf(en_w, en_status >= 400 AND en_status < 500))) AS en_reqs_4xx, "
+        "    toUInt64(round(sumIf(en_w, en_status >= 500))) AS en_reqs_5xx, "
         "    countIf(en_status > 0) AS en_status_known, "
-        "    sum(en_bytes) AS en_total_bytes, "
-        "    sum(if(en_edge IN ('1', 'true'), 1, 0)) AS en_edge_count, "
-        "    sum(if(en_edge IN ('0', 'false'), 1, 0)) AS en_shield_count, "
-        "    sum(if(en_cmcd_sid != '', 1, 0)) AS en_streaming_reqs "
+        "    toUInt64(round(sum(en_bytes * en_w))) AS en_total_bytes, "
+        "    toUInt64(round(sumIf(en_w, en_edge IN ('1', 'true')))) AS en_edge_count, "
+        "    toUInt64(round(sumIf(en_w, en_edge IN ('0', 'false')))) AS en_shield_count, "
+        "    toUInt64(round(sumIf(en_w, en_cmcd_sid != ''))) AS en_streaming_reqs "
         "FROM en_rows "
         "GROUP BY row_idx"
     )
@@ -2348,12 +2383,13 @@ def _enrich_paginated_sessions(
             rows[idx]["edge_sid"] = en_row.get("en_edge_sid", en_row.get("edge_sid")) or ""
             if "en_reqs_4xx" in en_row:
                 r_cnt = int(rows[idx].get("req_count") or 0)
+                raw_cnt = int(en_row["en_req_count"]) if en_row.get("en_req_count") is not None else r_cnt
                 r_4xx = int(en_row.get("en_reqs_4xx") or 0)
                 r_stream = int(en_row.get("en_streaming_reqs") or 0)
                 min_reqs = int(params.get("min_reqs_flag", _DEFAULT_MIN_REQS_FLAG))
                 min_4xx_pct = float(params.get("min_4xx_pct_flag", _DEFAULT_MIN_4XX_PCT_FLAG))
                 status_known = int(en_row.get("en_status_known") or 0)
-                complete = status_known == r_cnt
+                complete = status_known == raw_cnt
                 rows[idx]["reqs_4xx"] = r_4xx if complete else None
                 rows[idx]["reqs_5xx"] = int(en_row.get("en_reqs_5xx") or 0) if complete else None
                 rows[idx]["total_bytes"] = int(en_row.get("en_total_bytes") or 0)
@@ -2409,13 +2445,21 @@ def sessions_endpoint(
     request_timestamp_expr = "event_timestamp" if (is_real_ch and not precise_bounds) else req_ts_sql
     use_slim_index = is_real_ch and use_index_fast and not has_non_publication_subquery(eff_where)
     use_fast_prewhere = is_real_ch and not has_non_publication_subquery(eff_where)
+    sample_weight_expr = _request_weight_expr(table)
     if use_slim_index:
         fast_cte = _rewrite_sessions_sql_for_table(
-            _SESSIONS_SLIM_INDEX_FAST_CTE.format(where=eff_where, request_timestamp=request_timestamp_expr), table
+            _SESSIONS_SLIM_INDEX_FAST_CTE.format(
+                where=eff_where, request_timestamp=request_timestamp_expr, sample_weight=sample_weight_expr
+            ),
+            table,
         )
     elif use_index_fast:
         fast_cte = _rewrite_sessions_sql_for_table(
-            _SESSIONS_INDEX_FAST_CTE.format(where_clause=f"WHERE {where}", request_timestamp=request_timestamp_expr),
+            _SESSIONS_INDEX_FAST_CTE.format(
+                where_clause=f"WHERE {where}",
+                request_timestamp=request_timestamp_expr,
+                sample_weight=sample_weight_expr,
+            ),
             table,
         )
     else:
@@ -2423,6 +2467,7 @@ def sessions_endpoint(
             _SESSIONS_FAST_CTE.format(
                 where_clause=f"PREWHERE {eff_where}" if use_fast_prewhere else f"WHERE {where}",
                 request_timestamp=request_timestamp_expr,
+                sample_weight=sample_weight_expr,
             ),
             table,
         )
@@ -2431,6 +2476,7 @@ def sessions_endpoint(
             _SESSIONS_CTE.format(
                 where_clause=f"PREWHERE {eff_where}" if use_fast_prewhere else f"WHERE {where}",
                 request_timestamp=request_timestamp_expr,
+                sample_weight=sample_weight_expr,
             ),
             table,
         )

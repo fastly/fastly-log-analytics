@@ -54,7 +54,7 @@ def _statements(filename: str) -> list[str]:
 
 
 @contextmanager
-def _isolated_chdb(*, include_settled: bool = True) -> Iterator[tuple[Any, str]]:
+def _isolated_chdb(*, include_settled: bool = True, add_r9_cols: bool = True) -> Iterator[tuple[Any, str]]:
     chdb_session = pytest.importorskip("chdb.session")
     db_name = f"r6_sess_settled_{uuid4().hex[:12]}"
     with chdb_session.Session() as db:
@@ -73,6 +73,20 @@ def _isolated_chdb(*, include_settled: bool = True) -> Iterator[tuple[Any, str]]
                 if not include_settled and any(name in stmt for name in _SETTLED_TABLES):
                     continue
                 db.query(stmt)
+        if add_r9_cols:
+            db.query(
+                f"ALTER TABLE {SESSION_GAP_BUCKETS_TABLE} "
+                "ADD COLUMN IF NOT EXISTS w_b_reqs SimpleAggregateFunction(sum, Float64) DEFAULT 0"
+            )
+            if include_settled:
+                db.query(
+                    f"ALTER TABLE {SESSION_GAP_BUCKETS_SETTLED_TABLE} "
+                    "ADD COLUMN IF NOT EXISTS w_b_reqs Float64 DEFAULT 0"
+                )
+                db.query(
+                    f"ALTER TABLE {SESSION_GAP_BUCKETS_SETTLED_MARKER_TABLE} "
+                    "ADD COLUMN IF NOT EXISTS source_w_requests Float64 DEFAULT 0"
+                )
         try:
             yield db, db_name
         finally:
@@ -205,7 +219,7 @@ def test_static_ddl_allowlist_and_prepare_schema_sql() -> None:
     assert "ENGINE = ReplacingMergeTree(generation)" in standalone
     assert "ENGINE = ReplacingMergeTree(dirty_at)" in standalone
 
-    with _isolated_chdb() as (db, db_name):
+    with _isolated_chdb(add_r9_cols=False) as (db, db_name):
         cols = json.loads(
             str(
                 db.query(

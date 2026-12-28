@@ -108,12 +108,42 @@ def _dimension_query_params(
     return placeholders, params
 
 
+_REQUEST_AGG_WEIGHT = "if(w_request_count > 0, w_request_count, toFloat64(request_count))"
+_RUM_VITALS_AGG_WEIGHT = "if(w_event_count > 0, w_event_count, toFloat64(event_count))"
+_RUM_ERROR_AGG_WEIGHT = "if(w_error_count > 0, w_error_count, toFloat64(error_count))"
+_REQUEST_FACT_SAMPLE_PROB = "toFloat64OrNull(nullIf(custom_fields['sample_prob'], ''))"
+_REQUEST_FACT_WEIGHT = (
+    f"ifNull(if(isNotNull({_REQUEST_FACT_SAMPLE_PROB}) AND isFinite({_REQUEST_FACT_SAMPLE_PROB}) "
+    f"AND {_REQUEST_FACT_SAMPLE_PROB} > 0 AND {_REQUEST_FACT_SAMPLE_PROB} <= 1, "
+    f"1.0 / {_REQUEST_FACT_SAMPLE_PROB}, 1.0), 1.0)"
+)
+_V2_REQUEST_FACT_WEIGHT = (
+    "ifNull(if(isNotNull(`_cf_sample_prob`) AND isFinite(`_cf_sample_prob`) "
+    "AND `_cf_sample_prob` > 0 AND `_cf_sample_prob` <= 1, "
+    "1.0 / `_cf_sample_prob`, 1.0), 1.0)"
+)
+_RUM_FACT_WEIGHT = (
+    "ifNull(if(isFinite(sample_rate) AND sample_rate > 0 AND sample_rate <= 1, 1.0 / sample_rate, 1.0), 1.0)"
+)
+
 _DOMAIN_TABLES = {
-    "request": ("request_aggregates", "request_count"),
-    "rum_vitals": ("rum_vitals_aggregates", "event_count"),
-    "rum_errors": ("rum_error_aggregates", "error_count"),
+    "request": ("request_aggregates", _REQUEST_AGG_WEIGHT),
+    "rum_vitals": ("rum_vitals_aggregates", _RUM_VITALS_AGG_WEIGHT),
+    "rum_errors": ("rum_error_aggregates", _RUM_ERROR_AGG_WEIGHT),
     "cmcd": ("cmcd_aggregates", "event_count"),
 }
+
+
+def _rounded_non_neg_int(value: Any) -> int:
+    return max(0, int(round(float(value or 0))))
+
+
+def _fact_weight_expr(domain: str, table: str) -> str:
+    if domain == "request":
+        return _V2_REQUEST_FACT_WEIGHT if table == REQUEST_FACTS_V2_TABLE else _REQUEST_FACT_WEIGHT
+    if domain in {"rum_vitals", "rum_errors"}:
+        return _RUM_FACT_WEIGHT
+    return "toFloat64(1)"
 
 
 def _domain_table(domain: str) -> tuple[str, str]:
@@ -239,7 +269,7 @@ def _hourly_rollup_v2_sql(
     )
     live = (
         f"SELECT {select} FROM ("
-        "SELECT service_id, toStartOfHour(bucket_start) AS bucket_start, dimension, value, request_count "
+        "SELECT service_id, toStartOfHour(bucket_start) AS bucket_start, dimension, value, request_count, w_request_count "
         f"FROM {request_aggregates_read_table()} "
         f"WHERE service_id={{service_id:String}} AND {where} AND {_HOURLY_ROLLUP_HOURS_SQL} "
         f"AND toStartOfHour(bucket_start) NOT IN ({clean_hours}) AND {fence}){grouping}"
@@ -352,16 +382,17 @@ def _query_fact_aggregates(
         f"event_timestamp {end_operator} {{end:DateTime64(3)}}",
         visible_publication_fence_sql(domain, table=table),
     ]
+    weight_expr = _fact_weight_expr(domain, table)
     fact_values = (
         "SELECT tupleElement(dimension_value, 1) AS dimension, "
-        "tupleElement(dimension_value, 2) AS value "
+        f"tupleElement(dimension_value, 2) AS value, {weight_expr} AS _w "
         f"FROM {table} ARRAY JOIN [{', '.join(dimension_values)}] AS dimension_value "
         f"WHERE {' AND '.join(clauses)}"
     )
-    totals = client.execute(f"SELECT dimension, count() AS total_count FROM ({fact_values}) GROUP BY dimension", params)
+    totals = client.execute(f"SELECT dimension, sum(_w) AS total_count FROM ({fact_values}) GROUP BY dimension", params)
     fact_val_sql = _bucketed_dim_value_sql()
     rows = client.execute(
-        f"SELECT dimension, {fact_val_sql} AS value, count() AS aggregate_count FROM ({fact_values}) "
+        f"SELECT dimension, {fact_val_sql} AS value, sum(_w) AS aggregate_count FROM ({fact_values}) "
         "GROUP BY dimension, value "
         "ORDER BY dimension ASC, aggregate_count DESC, value ASC "
         f"LIMIT {max(1, int(limit))} BY dimension",
@@ -431,30 +462,30 @@ def query_clickhouse_aggregate(
                 tot_union = hourly_rollup_sql(
                     client,
                     request.service_id,
-                    select="sum(request_count) AS request_count",
+                    select=f"sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
                     where="dimension={dimension:String}",
                 )
                 top_union = hourly_rollup_sql(
                     client,
                     request.service_id,
-                    select=f"{single_val_sql} AS value, sum(request_count) AS request_count",
+                    select=f"{single_val_sql} AS value, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
                     where="dimension={dimension:String}",
                     group_by="value",
                 )
                 if edge_clause is not None:
                     tot_union += (
-                        f" UNION ALL SELECT sum(request_count) AS request_count FROM {table} "
+                        f" UNION ALL SELECT sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt FROM {table} "
                         f"WHERE service_id={{service_id:String}} AND dimension={{dimension:String}} AND {edge_clause} AND {fence}"
                     )
                     top_union += (
-                        f" UNION ALL SELECT {single_val_sql} AS value, sum(request_count) AS request_count FROM {table} "
+                        f" UNION ALL SELECT {single_val_sql} AS value, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt FROM {table} "
                         f"WHERE service_id={{service_id:String}} AND dimension={{dimension:String}} AND {edge_clause} AND {fence} "
                         "GROUP BY value"
                     )
                 try:
-                    totals = client.execute(f"SELECT sum(request_count) AS total_count FROM ({tot_union})", h_params)
+                    totals = client.execute(f"SELECT sum(agg_cnt) AS total_count FROM ({tot_union})", h_params)
                     rows = client.execute(
-                        f"SELECT value, sum(request_count) AS aggregate_count FROM ({top_union}) "
+                        f"SELECT value, sum(agg_cnt) AS aggregate_count FROM ({top_union}) "
                         f"GROUP BY value ORDER BY aggregate_count DESC, value ASC LIMIT {row_limit}",
                         h_params,
                     )
@@ -473,9 +504,9 @@ def query_clickhouse_aggregate(
                 )
     except ClickHouseError as e:
         raise ValueError(f"ClickHouse server query failed (S3/FOS access credentials may be expired): {e}")
-    values = tuple((str(row["value"]), max(0, int(row["aggregate_count"]))) for row in rows)
+    values = tuple((str(row["value"]), _rounded_non_neg_int(row["aggregate_count"])) for row in rows)
     total_row = totals[0] if totals else {}
-    request_count = max(0, int(total_row.get("total_count") or 0))
+    request_count = _rounded_non_neg_int(total_row.get("total_count"))
     return _aggregate_response(
         service_id=request.service_id,
         domain=request.domain,
@@ -549,13 +580,13 @@ def query_clickhouse_aggregates_batch(
         except ClickHouseError as e:
             raise ValueError(f"ClickHouse server query failed (S3/FOS access credentials may be expired): {e}")
         fact_totals_by_dim = {
-            str(row.get("dimension") or ""): max(0, int(row.get("total_count") or 0)) for row in totals_rows
+            str(row.get("dimension") or ""): _rounded_non_neg_int(row.get("total_count")) for row in totals_rows
         }
         fact_tops_by_dim: dict[str, list[tuple[str, int]]] = {dimension: [] for dimension in unique_dims}
         for row in top_rows:
             dimension = str(row.get("dimension") or "")
             if dimension in fact_tops_by_dim and len(fact_tops_by_dim[dimension]) < _dim_limit(dimension):
-                fact_tops_by_dim[dimension].append((str(row["value"]), max(0, int(row["aggregate_count"]))))
+                fact_tops_by_dim[dimension].append((str(row["value"]), _rounded_non_neg_int(row["aggregate_count"])))
         return {
             dimension: _aggregate_response(
                 service_id=service_id,
@@ -682,20 +713,20 @@ def query_clickhouse_aggregates_batch(
                     union_sql = hourly_rollup_sql(
                         client,
                         service_id,
-                        select=f"dimension, {batch_val_sql} AS value, sum(request_count) AS request_count",
+                        select=f"dimension, {batch_val_sql} AS value, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
                         where=dim_in,
                         group_by="dimension, value",
                     )
                     if edge_clause is not None:
                         union_sql += (
-                            f" UNION ALL SELECT dimension, {batch_val_sql} AS value, request_count FROM {table} "
+                            f" UNION ALL SELECT dimension, {batch_val_sql} AS value, {_REQUEST_AGG_WEIGHT} AS agg_cnt FROM {table} "
                             f"WHERE service_id={{service_id:String}} AND {dim_in} AND {edge_clause} AND {fence}"
                         )
                     uniform_limit, multi_limit_expr = _per_dim_limit_expr(dims_subset, sub_params)
                     if uniform_limit is not None:
                         sql = (
-                            "SELECT dimension, value, sum(request_count) AS aggregate_count, "
-                            "sum(sum(request_count)) OVER (PARTITION BY dimension) AS total_count "
+                            "SELECT dimension, value, sum(agg_cnt) AS aggregate_count, "
+                            "sum(sum(agg_cnt)) OVER (PARTITION BY dimension) AS total_count "
                             f"FROM ({union_sql}) "
                             "GROUP BY dimension, value "
                             "ORDER BY dimension ASC, aggregate_count DESC, value ASC "
@@ -704,9 +735,9 @@ def query_clickhouse_aggregates_batch(
                         return sql, sub_params
                     sql = (
                         "SELECT dimension, value, aggregate_count, total_count FROM ("
-                        "SELECT dimension, value, sum(request_count) AS aggregate_count, "
-                        "sum(sum(request_count)) OVER (PARTITION BY dimension) AS total_count, "
-                        "row_number() OVER (PARTITION BY dimension ORDER BY sum(request_count) DESC, value ASC) AS _rn "
+                        "SELECT dimension, value, sum(agg_cnt) AS aggregate_count, "
+                        "sum(sum(agg_cnt)) OVER (PARTITION BY dimension) AS total_count, "
+                        "row_number() OVER (PARTITION BY dimension ORDER BY sum(agg_cnt) DESC, value ASC) AS _rn "
                         f"FROM ({union_sql}) "
                         "GROUP BY dimension, value"
                         f") WHERE _rn <= {multi_limit_expr} "
@@ -729,7 +760,7 @@ def query_clickhouse_aggregates_batch(
                             g_placeholders.append(f"{{{k}:String}}")
                         dim_in = f"dimension IN ({', '.join(g_placeholders)})"
                         u_sql = _hourly_rollup_v2_sql(
-                            select="dimension, value, request_count",
+                            select="dimension, value, request_count, w_request_count",
                             where=dim_in,
                             group_by="",
                             clean_pairs_sql="SELECT bucket_start, max_generation FROM _clean_pairs",
@@ -737,14 +768,14 @@ def query_clickhouse_aggregates_batch(
                         )
                         if edge_clause is not None:
                             u_sql += (
-                                f" UNION ALL SELECT dimension, value, request_count FROM {table} "
+                                f" UNION ALL SELECT dimension, value, request_count, w_request_count FROM {table} "
                                 f"WHERE service_id={{service_id:String}} AND {dim_in} AND {edge_clause} AND {fence}"
                             )
                         uniform_limit, multi_limit_expr = _per_dim_limit_expr(grouped_dims, sub_params)
                         if uniform_limit is not None:
                             branches.append(
-                                "SELECT dimension, value, sum(request_count) AS aggregate_count, "
-                                "sum(sum(request_count)) OVER (PARTITION BY dimension) AS total_count "
+                                f"SELECT dimension, value, sum({_REQUEST_AGG_WEIGHT}) AS aggregate_count, "
+                                f"sum(sum({_REQUEST_AGG_WEIGHT})) OVER (PARTITION BY dimension) AS total_count "
                                 f"FROM ({u_sql}) GROUP BY dimension, value "
                                 "ORDER BY dimension ASC, aggregate_count DESC, value ASC "
                                 f"LIMIT {uniform_limit} BY dimension"
@@ -752,9 +783,9 @@ def query_clickhouse_aggregates_batch(
                         else:
                             branches.append(
                                 "SELECT dimension, value, aggregate_count, total_count FROM ("
-                                "SELECT dimension, value, sum(request_count) AS aggregate_count, "
-                                "sum(sum(request_count)) OVER (PARTITION BY dimension) AS total_count, "
-                                "row_number() OVER (PARTITION BY dimension ORDER BY sum(request_count) DESC, value ASC) AS _rn "
+                                f"SELECT dimension, value, sum({_REQUEST_AGG_WEIGHT}) AS aggregate_count, "
+                                f"sum(sum({_REQUEST_AGG_WEIGHT})) OVER (PARTITION BY dimension) AS total_count, "
+                                f"row_number() OVER (PARTITION BY dimension ORDER BY sum({_REQUEST_AGG_WEIGHT}) DESC, value ASC) AS _rn "
                                 f"FROM ({u_sql}) GROUP BY dimension, value"
                                 f") WHERE _rn <= {multi_limit_expr}"
                             )
@@ -762,7 +793,7 @@ def query_clickhouse_aggregates_batch(
                         k = f"hdim_{idx}"
                         sub_params[k] = dim
                         u_sql = _hourly_rollup_v2_sql(
-                            select="value, request_count",
+                            select="value, request_count, w_request_count",
                             where=f"dimension={{{k}:String}}",
                             group_by="",
                             clean_pairs_sql="SELECT bucket_start, max_generation FROM _clean_pairs",
@@ -770,12 +801,12 @@ def query_clickhouse_aggregates_batch(
                         )
                         if edge_clause is not None:
                             u_sql += (
-                                f" UNION ALL SELECT value, request_count FROM {table} "
+                                f" UNION ALL SELECT value, request_count, w_request_count FROM {table} "
                                 f"WHERE service_id={{service_id:String}} AND dimension={{{k}:String}} AND {edge_clause} AND {fence}"
                             )
                         branches.append(
-                            f"SELECT {{{k}:String}} AS dimension, value, sum(request_count) AS aggregate_count, "
-                            "sum(sum(request_count)) OVER () AS total_count "
+                            f"SELECT {{{k}:String}} AS dimension, value, sum({_REQUEST_AGG_WEIGHT}) AS aggregate_count, "
+                            f"sum(sum({_REQUEST_AGG_WEIGHT})) OVER () AS total_count "
                             f"FROM ({u_sql}) GROUP BY value ORDER BY aggregate_count DESC, value ASC LIMIT {_dim_limit(dim)}"
                         )
                     cte_prefix = f"WITH _clean_pairs AS ({clean_pairs_cte}) "
@@ -812,24 +843,26 @@ def query_clickhouse_aggregates_batch(
                         fast_res = list(client.execute(h_fast_sql, h_fast_params))
 
                     top_rows = fast_res + heavy_res
-                    dim_sums: dict[str, int] = {}
+                    dim_sums: dict[str, float] = {}
                     for r in fast_res:
                         d = str(r.get("dimension") or "")
                         if d:
-                            dim_sums[d] = dim_sums.get(d, 0) + int(r.get("aggregate_count") or 0)
+                            dim_sums[d] = dim_sums.get(d, 0.0) + float(r.get("aggregate_count") or 0)
                     seen_tot_dims: set[str] = set()
                     totals_rows = []
                     for r in fast_res:
                         d = str(r.get("dimension") or "")
                         if d and d not in seen_tot_dims:
                             seen_tot_dims.add(d)
-                            tot_val = int(r["total_count"]) if r.get("total_count") is not None else dim_sums.get(d, 0)
+                            tot_val = (
+                                float(r["total_count"]) if r.get("total_count") is not None else dim_sums.get(d, 0.0)
+                            )
                             totals_rows.append({"dimension": d, "total_count": tot_val})
-                    heavy_tot_by_dim: dict[str, int] = {}
+                    heavy_tot_by_dim: dict[str, float] = {}
                     for r in heavy_res:
                         d = str(r.get("dimension") or "")
                         if d and d not in heavy_tot_by_dim and r.get("total_count") is not None:
-                            heavy_tot_by_dim[d] = int(r["total_count"])
+                            heavy_tot_by_dim[d] = float(r["total_count"])
                     for d, total in heavy_tot_by_dim.items():
                         totals_rows.append({"dimension": d, "total_count": total})
                 except ClickHouseError:
@@ -859,7 +892,7 @@ def query_clickhouse_aggregates_batch(
                         d = str(r.get("dimension") or "")
                         if d and d not in seen_min_dims:
                             seen_min_dims.add(d)
-                            totals_rows.append({"dimension": d, "total_count": int(r["dim_total"])})
+                            totals_rows.append({"dimension": d, "total_count": float(r["dim_total"])})
                 elif top_rows:
                     totals_rows = client.execute(totals_sql, params)
                 else:
@@ -891,12 +924,12 @@ def query_clickhouse_aggregates_batch(
     totals_by_dim: dict[str, int] = {}
     for row in totals_rows:
         d = str(row.get("dimension") or "")
-        totals_by_dim[d] = max(0, int(row.get("total_count") or 0))
+        totals_by_dim[d] = _rounded_non_neg_int(row.get("total_count"))
     tops_by_dim: dict[str, list[tuple[str, int]]] = {d: [] for d in unique_dims}
     for row in top_rows:
         d = str(row.get("dimension") or "")
         if d in tops_by_dim and len(tops_by_dim[d]) < _dim_limit(d):
-            tops_by_dim[d].append((str(row["value"]), max(0, int(row["aggregate_count"]))))
+            tops_by_dim[d].append((str(row["value"]), _rounded_non_neg_int(row["aggregate_count"])))
     out: dict[str, AggregateResponse] = {}
     for dim in unique_dims:
         values = tuple(tops_by_dim.get(dim, ()))

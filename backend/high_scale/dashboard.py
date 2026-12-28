@@ -128,10 +128,12 @@ _header_metrics_refreshing: set[tuple[str, int]] = set()
 _HEADER_METRICS_SWR_ENABLED = True
 _FORCE_SWR_IN_TESTS = False
 
+_REQUEST_AGG_WEIGHT = "if(w_request_count > 0, w_request_count, toFloat64(request_count))"
+_RUM_ERROR_AGG_WEIGHT = "if(w_error_count > 0, w_error_count, toFloat64(error_count))"
 _SAMPLE_PROB = "toFloat64OrNull(nullIf(custom_fields['sample_prob'], ''))"
 _REQUEST_WEIGHT = (
-    f"if(isNotNull({_SAMPLE_PROB}) AND isFinite({_SAMPLE_PROB}) "
-    f"AND {_SAMPLE_PROB} > 0 AND {_SAMPLE_PROB} <= 1, 1.0 / {_SAMPLE_PROB}, 1.0)"
+    f"ifNull(if(isNotNull({_SAMPLE_PROB}) AND isFinite({_SAMPLE_PROB}) "
+    f"AND {_SAMPLE_PROB} > 0 AND {_SAMPLE_PROB} <= 1, 1.0 / {_SAMPLE_PROB}, 1.0), 1.0)"
 )
 _IPW_APPROX_NOTE = "Request counts are inverse-probability estimates from sample_prob."
 
@@ -151,7 +153,7 @@ def _sample_prob_expr(table: str | None = None) -> str:
 
 def _request_weight_expr(table: str | None = None) -> str:
     prob = _sample_prob_expr(table)
-    return f"if(isNotNull({prob}) AND isFinite({prob}) AND {prob} > 0 AND {prob} <= 1, 1.0 / {prob}, 1.0)"
+    return f"ifNull(if(isNotNull({prob}) AND isFinite({prob}) AND {prob} > 0 AND {prob} <= 1, 1.0 / {prob}, 1.0), 1.0)"
 
 
 def _min_sample_prob_expr(table: str | None = None) -> str:
@@ -480,9 +482,29 @@ def _source_extents(
     }
     out: dict[str, tuple[int, str | None, str | None]] = {}
     for idx, src in enumerate(sources):
-        total, earliest, latest = _parse_extent_row(by_part.get((src.label, "all")))
-        hidden = [_parse_extent_row(by_part.get((src.label, part))) for part in ("pending", "unpublished")]
-        total -= sum(part[0] for part in hidden)
+        all_row = by_part.get((src.label, "all"))
+        if src.count_expr == "count()":
+            total, earliest, latest = _parse_extent_row(all_row)
+            hidden = [_parse_extent_row(by_part.get((src.label, part))) for part in ("pending", "unpublished")]
+            total -= sum(part[0] for part in hidden)
+        else:
+            all_f = float(all_row.get("total_rows") or 0.0) if all_row else 0.0
+            earliest = _normalize_extent_iso(all_row.get("earliest_log_at")) if all_row and all_f > 0 else None
+            latest = _normalize_extent_iso(all_row.get("latest_log_at")) if all_row and all_f > 0 else None
+            hidden = []
+            hidden_sum = 0.0
+            for part in ("pending", "unpublished"):
+                prow = by_part.get((src.label, part))
+                pf = float(prow.get("total_rows") or 0.0) if prow else 0.0
+                hidden_sum += pf
+                hidden.append(
+                    (
+                        int(round(pf)),
+                        _normalize_extent_iso(prow.get("earliest_log_at")) if prow and pf > 0 else None,
+                        _normalize_extent_iso(prow.get("latest_log_at")) if prow and pf > 0 else None,
+                    )
+                )
+            total = int(round(all_f - hidden_sum))
         if total <= 0:
             out[src.label] = (0, None, None)
             continue
@@ -588,14 +610,12 @@ def _compute_header_metrics(service: HighScaleService, *, use_pool: bool) -> dic
             )
 
     if rum_enabled and totals.get("rum_errors", 0) == 0:
-        # rum_error_aggregates has no sample_rate column, so this fallback count is unweighted.
-        # It only runs when rum_error_facts has zero rows, leaving no fact row to inspect sampling.
         agg_total, agg_earliest, agg_latest = _query_source_extents(
             service.client,
             service.service_id,
             "rum_error_aggregates",
             domain="rum_errors_aggregate",
-            count_expr="sum(error_count)",
+            count_expr=f"sum({_RUM_ERROR_AGG_WEIGHT})",
             ts_col="bucket_start",
         )
         if agg_total > 0:
@@ -788,11 +808,17 @@ def _agg_chart_metric_time_series(
     }
     if metric == "hit_rate":
         num_pred, den_pred = ch_ratio_predicates("hit_ratio", "value")
-        agg_select = f"sumIf(request_count, {num_pred}) AS num, sumIf(request_count, {den_pred}) AS den"
+        agg_select = f"sumIf({_REQUEST_AGG_WEIGHT}, {num_pred}) AS num, sumIf({_REQUEST_AGG_WEIGHT}, {den_pred}) AS den"
     elif metric == "5xx":
-        agg_select = "sumIf(request_count, toInt32OrZero(value) >= 500 AND toInt32OrZero(value) <= 599) AS num, toUInt64(0) AS den"
+        agg_select = (
+            f"sumIf({_REQUEST_AGG_WEIGHT}, toInt32OrZero(value) >= 500 AND toInt32OrZero(value) <= 599) AS num, "
+            "toFloat64(0) AS den"
+        )
     else:
-        agg_select = "sumIf(request_count, toInt32OrZero(value) >= 400 AND toInt32OrZero(value) <= 499) AS num, toUInt64(0) AS den"
+        agg_select = (
+            f"sumIf({_REQUEST_AGG_WEIGHT}, toInt32OrZero(value) >= 400 AND toInt32OrZero(value) <= 499) AS num, "
+            "toFloat64(0) AS den"
+        )
 
     clauses = [
         "service_id={service_id:String}",
@@ -873,23 +899,24 @@ def _agg_chart_metric_time_series(
         edge_fence = visible_publication_fence_sql(
             "request", client=service.client, service_id=service.service_id, table=target
         )
+        edge_weight = _request_weight_expr(target)
         if metric == "hit_rate":
             e_num_pred, e_den_pred = ch_ratio_predicates("hit_ratio", _CACHE)
-            edge_sel = f"countIf({e_num_pred}) AS num, countIf({e_den_pred}) AS den"
+            edge_sel = f"sumIf({edge_weight}, {e_num_pred}) AS num, sumIf({edge_weight}, {e_den_pred}) AS den"
         elif metric == "5xx":
             status_cond = (
                 "`_cf_status` >= 500 AND `_cf_status` <= 599"
                 if is_v2
                 else "custom_fields['status'] >= '500' AND custom_fields['status'] <= '599'"
             )
-            edge_sel = f"countIf({status_cond}) AS num, toUInt64(0) AS den"
+            edge_sel = f"sumIf({edge_weight}, {status_cond}) AS num, toFloat64(0) AS den"
         else:
             status_cond = (
                 "`_cf_status` >= 400 AND `_cf_status` <= 499"
                 if is_v2
                 else "custom_fields['status'] >= '400' AND custom_fields['status'] <= '499'"
             )
-            edge_sel = f"countIf({status_cond}) AS num, toUInt64(0) AS den"
+            edge_sel = f"sumIf({edge_weight}, {status_cond}) AS num, toFloat64(0) AS den"
         edge_rows = service.client.execute(
             f"SELECT {interval_sql} AS chart_bucket, {edge_sel} FROM {target} "
             f"WHERE service_id={{service_id:String}} AND {edge_fence} AND {edge_time_sql} "
@@ -956,13 +983,13 @@ def _time_series(
         union_sql = hourly_rollup_sql(
             service.client,
             service.service_id,
-            select="bucket_start, sum(request_count) AS request_count",
+            select=f"bucket_start, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
             where="dimension={count_dimension:String}",
             group_by="bucket_start",
         )
         if edge_clause is not None:
             union_sql += (
-                f" UNION ALL SELECT bucket_start, sum(request_count) AS request_count FROM {agg_table} "
+                f" UNION ALL SELECT bucket_start, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt FROM {agg_table} "
                 "WHERE service_id={service_id:String} AND dimension={count_dimension:String} "
                 f"AND {edge_clause} AND {visible_publication_fence_sql('request_aggregate')} "
                 "GROUP BY bucket_start"
@@ -970,7 +997,7 @@ def _time_series(
         try:
             rows = service.client.execute(
                 "SELECT toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND) AS chart_bucket, "
-                f"sum(request_count) AS value FROM ({union_sql}) "
+                f"sum(agg_cnt) AS value FROM ({union_sql}) "
                 "GROUP BY chart_bucket ORDER BY chart_bucket",
                 h_params,
             )
@@ -979,7 +1006,7 @@ def _time_series(
     if not rows:
         rows = service.client.execute(
             "SELECT toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND) AS chart_bucket, "
-            "sum(request_count) AS value "
+            f"sum({_REQUEST_AGG_WEIGHT}) AS value "
             f"FROM {agg_table} "
             f"WHERE {' AND '.join(clauses)} "
             "GROUP BY chart_bucket ORDER BY chart_bucket",
@@ -2001,7 +2028,7 @@ def _query_client_ip_aggregate(
         clauses.extend(["bucket_start >= {start:DateTime64(3)}", "bucket_start < {end:DateTime64(3)}"])
         params.update({"start": start.astimezone(UTC), "end": end.astimezone(UTC)})
     rows = client.execute(
-        "SELECT grouping(value) AS _g, value, sum(request_count) AS aggregate_count "
+        f"SELECT grouping(value) AS _g, value, sum({_REQUEST_AGG_WEIGHT}) AS aggregate_count "
         f"FROM {table} WHERE {' AND '.join(clauses)} "
         "GROUP BY GROUPING SETS ((value), ()) "
         "ORDER BY _g ASC, aggregate_count DESC, value ASC "
@@ -2012,9 +2039,9 @@ def _query_client_ip_aggregate(
     request_count = 0
     for row in rows:
         if int(row.get("_g") or 0) == 1:
-            request_count = max(0, int(row.get("aggregate_count") or 0))
+            request_count = max(0, int(round(float(row.get("aggregate_count") or 0))))
         elif len(top_values) < row_limit:
-            top_values.append((str(row["value"]), max(0, int(row.get("aggregate_count") or 0))))
+            top_values.append((str(row["value"]), max(0, int(round(float(row.get("aggregate_count") or 0))))))
     return _aggregate_response(
         service_id=service_id,
         domain="request",
@@ -2392,8 +2419,16 @@ def _dashboard_aggregates(
                             if r.get("value") is not None
                         ]
                 if parallel_projection_ts and edge_interval_sql is None:
-                    edge_ts = _facts_time_series(
-                        service, None, None, norm_interval, "requests", edge_where, edge_params, table=table
+                    edge_ts, _ = _facts_time_series_with_count(
+                        service,
+                        None,
+                        None,
+                        norm_interval,
+                        "requests",
+                        edge_where,
+                        edge_params,
+                        weighted=weighted,
+                        table=table,
                     )
                 for vf, bkey in virtual_edge_fields:
                     vf_rows = service.client.execute(
@@ -2535,6 +2570,7 @@ def _dashboard_aggregates(
                             fact_where,
                             limit=100 if (idx == 0 and fused_virtual_fields) else 10,
                             prewhere=True,
+                            weighted=True,
                             include_totals=True,
                             virtual_fields=fused_virtual_fields if idx == 0 else (),
                             table=table,
@@ -2542,6 +2578,7 @@ def _dashboard_aggregates(
                     )
                     for idx, chunk in enumerate(custom_batches)
                 ]
+                extra_weight_sql = _request_weight_expr(table)
                 virtual_tasks = (
                     []
                     if fused_virtual_fields
@@ -2549,7 +2586,8 @@ def _dashboard_aggregates(
                         (
                             ef,
                             f"{ef}_fallback",
-                            f"SELECT trimBoth(sig) AS v, count() AS cnt, sum(count()) OVER () AS nn_total "
+                            f"SELECT trimBoth(sig) AS v, sum({extra_weight_sql}) AS cnt, "
+                            f"sum(sum({extra_weight_sql})) OVER () AS nn_total "
                             f"FROM {table} ARRAY JOIN splitByChar(',', custom_fields['{bkey}']) AS sig "
                             f"PREWHERE {fact_where} AND custom_fields['{bkey}'] != '' WHERE trimBoth(sig) != '' "
                             "GROUP BY v ORDER BY cnt DESC, v ASC LIMIT 100",
@@ -2599,8 +2637,12 @@ def _dashboard_aggregates(
                     if name not in extra_results:
                         continue
                     fb_rows = extra_results[name]
-                    ef_entries = [(str(r.get("v") or ""), int(r.get("cnt") or 0)) for r in fb_rows]
-                    ef_total = int(fb_rows[0]["nn_total"]) if fb_rows and fb_rows[0].get("nn_total") is not None else 0
+                    ef_entries = [(str(r.get("v") or ""), int(round(float(r.get("cnt") or 0)))) for r in fb_rows]
+                    ef_total = (
+                        int(round(float(fb_rows[0]["nn_total"])))
+                        if fb_rows and fb_rows[0].get("nn_total") is not None
+                        else 0
+                    )
                     extra_responses[ef] = (ef_entries, ef_total)
 
             data: dict[str, FieldAggregate] = {}
@@ -2630,8 +2672,9 @@ def _dashboard_aggregates(
                                 fence = visible_publication_fence_sql("request", table=table)
 
                                 def _fetch_backing(bkey: str = backing_key) -> list[dict[str, Any]]:
+                                    w_expr = _request_weight_expr(table)
                                     return service.client.execute(
-                                        f"SELECT custom_fields['{bkey}'] AS sig, count() AS cnt "
+                                        f"SELECT custom_fields['{bkey}'] AS sig, sum({w_expr}) AS cnt "
                                         f"FROM {table} "
                                         "PREWHERE service_id={service_id:String} "
                                         "AND event_timestamp >= {start:DateTime64(3)} "
@@ -2651,7 +2694,8 @@ def _dashboard_aggregates(
                                     source="fact",
                                 )
                                 raw_entries, raw_total = _waf_sig_ind_from_raw_rows(
-                                    [(r.get("sig"), r.get("cnt")) for r in fb_rows], field_key=field
+                                    [(r.get("sig"), int(round(float(r.get("cnt") or 0)))) for r in fb_rows],
+                                    field_key=field,
                                 )  # type: ignore[assignment]
                             except ClickHouseError:
                                 pass
@@ -3050,13 +3094,13 @@ def field_values(
                         union_sql = hourly_rollup_sql(
                             service.client,
                             service.service_id,
-                            select="value, sum(request_count) AS c",
+                            select=f"value, sum({_REQUEST_AGG_WEIGHT}) AS c",
                             where="dimension={dimension:String} AND value != '' AND value ILIKE {search_pat:String}",
                             group_by="value",
                         )
                         if edge_clause is not None:
                             union_sql += (
-                                f" UNION ALL SELECT value, sum(request_count) AS c FROM {agg_table} "
+                                f" UNION ALL SELECT value, sum({_REQUEST_AGG_WEIGHT}) AS c FROM {agg_table} "
                                 "WHERE service_id={service_id:String} AND dimension={dimension:String} "
                                 "AND value != '' AND value ILIKE {search_pat:String} "
                                 f"AND {edge_clause} AND {agg_fence} GROUP BY value"
@@ -3081,12 +3125,12 @@ def field_values(
                             s_clauses.append("bucket_start < {end:DateTime64(3)}")
                             s_params["end"] = i_end
                         rows = service.client.execute(
-                            f"SELECT value AS v, sum(request_count) AS c FROM {agg_table} "
+                            f"SELECT value AS v, sum({_REQUEST_AGG_WEIGHT}) AS c FROM {agg_table} "
                             f"WHERE {' AND '.join(s_clauses)} "
                             "GROUP BY v ORDER BY c DESC, v ASC LIMIT {limit:UInt32}",
                             s_params,
                         )
-                    return [(r["v"], int(r["c"])) for r in rows or []], 0
+                    return [(r["v"], int(round(float(r["c"] or 0)))) for r in rows or []], 0
                 agg = _aggregate(
                     service,
                     start_time=agg_start_time,
@@ -3113,6 +3157,7 @@ def field_values(
                 edge_time_sql = _edge_time_clause(edge_slices, edge_params)
 
                 def _fetch_edge() -> list[tuple[Any, int]]:
+                    edge_w = _request_weight_expr(table)
                     if key in _VIRTUAL_CSV_COLUMNS:
                         raw_csv_col = _VIRTUAL_CSV_COLUMNS[key]
                         edge_clauses = [
@@ -3122,12 +3167,12 @@ def field_values(
                             "trimBoth(sig) != ''",
                         ]
                         rows = service.client.execute(
-                            f"SELECT trimBoth(sig) AS v, count() AS c FROM {table} "
+                            f"SELECT trimBoth(sig) AS v, sum({edge_w}) AS c FROM {table} "
                             f"ARRAY JOIN splitByChar(',', custom_fields['{raw_csv_col}']) AS sig "
                             f"WHERE {' AND '.join(edge_clauses)} GROUP BY v ORDER BY c DESC, v ASC LIMIT {{limit:UInt32}}",
                             edge_params,
                         )
-                        return [(r["v"], int(r["c"])) for r in rows]
+                        return [(r["v"], int(round(float(r["c"] or 0)))) for r in rows]
                     edge_col = _column(key, edge_params, "target_field", table=table)
                     edge_clauses = [*visible_fact_clauses("request", table=table), edge_time_sql, f"{edge_col} != ''"]
                     edge_query_limit, _ = _append_field_value_search_clause(
@@ -3142,11 +3187,11 @@ def field_values(
                     )
                     edge_params["limit"] = edge_query_limit
                     rows = service.client.execute(
-                        f"SELECT {edge_col} AS v, count() AS c FROM {table} "
+                        f"SELECT {edge_col} AS v, sum({edge_w}) AS c FROM {table} "
                         f"WHERE {' AND '.join(edge_clauses)} GROUP BY v ORDER BY c DESC LIMIT {{limit:UInt32}}",
                         edge_params,
                     )
-                    return [(r["v"], int(r["c"])) for r in rows]
+                    return [(r["v"], int(round(float(r["c"] or 0)))) for r in rows]
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                     int_fut = pool.submit(contextvars.copy_context().run, _fetch_interior)
@@ -3201,14 +3246,19 @@ def field_values(
             params["search_pat"] = f"%{req.search}%"
             clauses.append("trimBoth(sig) ILIKE {search_pat:String}")
         where_clause = " AND ".join(clauses)
+        fv_weight = _request_weight_expr(table)
         rows = service.client.execute(
-            f"SELECT trimBoth(sig) AS v, count() AS c FROM {table} "
+            f"SELECT trimBoth(sig) AS v, sum({fv_weight}) AS c FROM {table} "
             f"ARRAY JOIN splitByChar(',', custom_fields['{raw_csv_col}']) AS sig "
             f"WHERE {where_clause} GROUP BY v ORDER BY c DESC, v ASC LIMIT {{limit:UInt32}}",
             params,
         )
         vals_sig, _ = _shape_card_aggregate(
-            key, [(r["v"], r["c"]) for r in rows], 0, limit=limit, subtract_sentinels_from_total=False
+            key,
+            [(r["v"], int(round(float(r["c"] or 0)))) for r in rows],
+            0,
+            limit=limit,
+            subtract_sentinels_from_total=False,
         )
         return FieldValuesResponse.with_telemetry(values=[FieldTopEntry(**v) for v in vals_sig], field=req.field)
 
@@ -3234,13 +3284,18 @@ def field_values(
 
     params["limit"] = query_limit
     where_clause = " AND ".join(clauses)
+    fv_weight = _request_weight_expr(table)
     rows = service.client.execute(
-        f"SELECT {sql_col} AS v, count() AS c FROM {table} "
+        f"SELECT {sql_col} AS v, sum({fv_weight}) AS c FROM {table} "
         f"WHERE {where_clause} GROUP BY v ORDER BY c DESC LIMIT {{limit:UInt32}}",
         params,
     )
     vals_facts, _ = _shape_card_aggregate(
-        key, [(r["v"], r["c"]) for r in rows], 0, limit=query_limit, subtract_sentinels_from_total=False
+        key,
+        [(r["v"], int(round(float(r["c"] or 0)))) for r in rows],
+        0,
+        limit=query_limit,
+        subtract_sentinels_from_total=False,
     )
     if asn_matched is not None and len(asn_matched) > 2000 and req.search:
         needle = req.search.strip().lower()
