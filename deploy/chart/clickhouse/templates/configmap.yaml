@@ -44,6 +44,15 @@ data:
     </clickhouse>
   {{- end }}
 
+  {{- if (.Values.workloads).enabled }}
+  workloads.xml: |
+    <clickhouse>
+      <resources_and_workloads>
+        {{- .Values.workloads.definitions | trim | nindent 8 }}
+      </resources_and_workloads>
+    </clickhouse>
+  {{- end }}
+
   system-logs.xml: |
     <clickhouse>
       {{- range .Values.config.disableSystemLogs }}

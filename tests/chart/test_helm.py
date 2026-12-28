@@ -19,6 +19,7 @@ install, and every incoherent configuration is a `helm template` error.
 import hashlib
 import re
 import subprocess
+from xml.etree import ElementTree
 
 import pytest
 import yaml
@@ -641,6 +642,29 @@ def test_clickhouse_single_node_default_renders():
 
     assert "interserver" not in _clickhouse_container_ports(shard0)
     assert 9009 not in _clickhouse_network_policy_ports(docs)
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_workloads_are_optional_and_mounted_when_enabled():
+    def workloads(*set_args: str) -> tuple[str | None, list[str]]:
+        docs = _render_clickhouse("auth.password=test_password", *set_args)
+        config = next(doc for doc in docs if doc["metadata"]["name"] == "test-release-clickhouse-config")
+        sts = next(doc for doc in docs if doc["kind"] == "StatefulSet")
+        mounts = sts["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+        return config["data"].get("workloads.xml"), [
+            m["mountPath"] for m in mounts if m.get("subPath") == "workloads.xml"
+        ]
+
+    assert workloads() == (None, [])
+    xml, mounts = workloads("workloads.enabled=true")
+    assert xml is not None
+    assert mounts == ["/etc/clickhouse-server/config.d/workloads.xml"]
+    statements = ElementTree.fromstring(xml).findtext("resources_and_workloads") or ""
+    assert "CREATE RESOURCE cpu (MASTER THREAD, WORKER THREAD);" in statements
+    assert "CREATE WORKLOAD `all` SETTINGS max_concurrent_threads_ratio_to_cores = 1.5;" in statements
+    assert "CREATE WORKLOAD default IN `all` " in statements
+    assert "CREATE WORKLOAD fla_background IN `all` SETTINGS weight = 1, max_cpu_share = 0.5;" in statements
+    assert "max_concurrent_threads_ratio_to_cores = 0.5" not in statements
 
 
 def _clickhouse_container_ports(sts: dict) -> dict[str, int]:

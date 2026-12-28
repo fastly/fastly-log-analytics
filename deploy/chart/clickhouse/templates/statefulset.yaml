@@ -141,6 +141,11 @@ spec:
         - name: config
           mountPath: /etc/clickhouse-server/config.d/system-logs.xml
           subPath: system-logs.xml
+        {{- if ($.Values.workloads).enabled }}
+        - name: config
+          mountPath: /etc/clickhouse-server/config.d/workloads.xml
+          subPath: workloads.xml
+        {{- end }}
         {{- if $.Values.provisioner.enabled }}
         - name: config
           mountPath: /etc/clickhouse-server/users.d/provisioner-user.xml
