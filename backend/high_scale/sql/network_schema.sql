@@ -78,3 +78,79 @@ ORDER BY (service_id, bucket_start, dimension, value, c_speed, batch_id)
 TTL bucket_start + INTERVAL 30 DAY
 SETTINGS ttl_only_drop_parts = 1,
          merge_selector_base = 8;
+
+-- Batch-free hourly rollup populated by rebuilding settled v2/v3 hours from visible
+-- network_minute_dimensions rows. generation isolates concurrent/repeated rebuilds atomically
+-- via network_hourly_dimensions_v1_marker, while network_hourly_dimensions_v1_dirty routes
+-- modified hours back to network_minute_dimensions until rebuilt. All additive counters and
+-- sketch weights are materialized as resolved Float64 values across mixed sem_ver 2/3 batches.
+CREATE TABLE IF NOT EXISTS network_hourly_dimensions_v1
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
+    dimension LowCardinality(String),
+    value String CODEC(ZSTD(1)),
+    c_speed LowCardinality(String),
+    generation UInt64 CODEC(ZSTD(1)),
+    requests Float64,
+    errors Float64,
+    tcp_rtt_count Float64,
+    tcp_rtt_sum Nullable(Float64),
+    ploss_sum Nullable(Float64),
+    ploss_count Float64,
+    bytes Float64,
+    cache_hits Float64,
+    cache_cacheable Float64,
+    delivery_rate_sum Float64,
+    delivery_rate_count Float64,
+    non_tq_count Float64,
+    retrans_pos_count Float64,
+    retrans_unverified_count Float64,
+    tcp_count Float64,
+    ttfb_count Float64,
+    lat Nullable(Float64) DEFAULT NULL,
+    lon Nullable(Float64) DEFAULT NULL,
+    tcp_rtt_sk_v Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    tcp_rtt_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    ttfb_sk_v Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    ttfb_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    rtt_min_sk_v Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    rtt_min_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    rtt_cong_sk_v Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    rtt_cong_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    rtt_var_sk_v Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    rtt_var_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    throughput_sk_v Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    throughput_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1))
+)
+ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/network_hourly_dimensions_v1', '{replica}')
+PARTITION BY toYYYYMM(bucket_start)
+ORDER BY (service_id, dimension, bucket_start, generation, value, c_speed)
+TTL bucket_start + INTERVAL 90 DAY;
+
+CREATE TABLE IF NOT EXISTS network_hourly_dimensions_v1_marker
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC'),
+    generation UInt64,
+    source_digest String,
+    source_rows UInt64,
+    source_requests UInt64,
+    built_at UInt64,
+    source_w_requests Float64 DEFAULT 0
+)
+ENGINE = ReplicatedReplacingMergeTree(generation)
+('/clickhouse/tables/{shard}/network_hourly_dimensions_v1_marker', '{replica}')
+ORDER BY (service_id, bucket_start)
+TTL bucket_start + INTERVAL 90 DAY;
+
+CREATE TABLE IF NOT EXISTS network_hourly_dimensions_v1_dirty
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC'),
+    dirty_at UInt64
+)
+ENGINE = ReplicatedReplacingMergeTree(dirty_at)
+('/clickhouse/tables/{shard}/network_hourly_dimensions_v1_dirty', '{replica}')
+ORDER BY (service_id, bucket_start)
+TTL bucket_start + INTERVAL 35 DAY;
