@@ -37,7 +37,6 @@ from .sql_queries import (
     _P95,
     _PASS,
     COLUMNS,
-    INSIGHTS_BASELINE_MAX_ROWS,
     UNCOVERED_WINDOW_EXACT_MAX_ROWS,
     BaselineSamplePlan,
     _column_expr,
@@ -47,10 +46,12 @@ from .sql_queries import (
     _sample_weight_sql,
     _uncovered_spans,
     baseline_sample_stride,
+    beaconing_trailing_subwindow_s,
     build_pk_time_sample_clause,
     format_sample_weight_scale,
     split_visible_fact_clauses,
     to_utc_epoch_s,
+    trailing_subwindow_seconds,
     window_sample_stride,
 )
 
@@ -259,7 +260,9 @@ def _base_cte(
     *,
     rollup_shape: str | None = None,
     rollup_span: tuple[datetime, datetime] | None = None,
+    rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     settled_hours: Sequence[tuple[int, int]] | None = None,
     unsettled_spans: Sequence[tuple[int, int]] | None = None,
     window_settled_hours: Sequence[tuple[int, int]] | None = None,
@@ -297,16 +300,20 @@ def _base_cte(
     raw_proj = ", ".join(f"{expr} AS {alias}" for alias, expr in projections)
     eff_b_plan = None if window_only else baseline_sample_plan
     b_sample = baseline_sample_stride if (not window_only and eff_b_plan is None) else 1
-    use_b_rollup = bool(rollup_shape and rollup_span and not filter_clause and not window_only)
-    use_w_rollup = bool(rollup_shape and window_rollup_span and not filter_clause and not window_only)
+    b_spans = list(rollup_spans) if rollup_spans else ([rollup_span] if rollup_span is not None else [])
+    w_spans = (
+        list(window_rollup_spans)
+        if window_rollup_spans
+        else ([window_rollup_span] if window_rollup_span is not None else [])
+    )
+    use_b_rollup = bool(rollup_shape and b_spans and not filter_clause and not window_only)
+    use_w_rollup = bool(rollup_shape and w_spans and not filter_clause and not window_only)
     use_mixed_rollup = use_b_rollup or use_w_rollup
     w_sample = window_sample_stride
-    if use_w_rollup and window_start is not None and window_end is not None and window_rollup_span is not None:
+    if use_w_rollup and window_start is not None and window_end is not None:
         w_ts = to_utc_epoch_s(window_start)
         e_ts = to_utc_epoch_s(window_end)
-        wr_s = max(w_ts, to_utc_epoch_s(window_rollup_span[0]))
-        wr_e = min(e_ts, to_utc_epoch_s(window_rollup_span[1]))
-        uncovered_w_s = max(0, e_ts - w_ts) if wr_s >= wr_e else max(0, (wr_s - w_ts) + (e_ts - wr_e))
+        uncovered_w_s = sum(hi - lo for lo, hi in _uncovered_spans(w_ts, e_ts, None, exclude_spans=w_spans))
         # Read partial boundary hours (<= 2h total) exact only when uncovered volume stays small.
         if uncovered_w_s <= 7200 and (
             uncovered_window_rows is None or uncovered_window_rows <= UNCOVERED_WINDOW_EXACT_MAX_ROWS
@@ -319,8 +326,10 @@ def _base_cte(
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
-        rollup_span=rollup_span if use_b_rollup else None,
-        window_rollup_span=window_rollup_span if use_w_rollup else None,
+        rollup_span=rollup_span if (use_b_rollup and len(b_spans) <= 1) else None,
+        rollup_spans=b_spans if (use_b_rollup and len(b_spans) > 1) else None,
+        window_rollup_span=window_rollup_span if (use_w_rollup and len(w_spans) <= 1) else None,
+        window_rollup_spans=w_spans if (use_w_rollup and len(w_spans) > 1) else None,
         baseline_sample_plan=eff_b_plan,
     )
     b_weight = eff_b_plan[1] if eff_b_plan is not None else float(b_sample)
@@ -341,13 +350,19 @@ def _base_cte(
         r_projections = rollup_projections if rollup_projections is not None else projections
         rollup_proj = ", ".join(f"{_to_rollup(expr)} AS {alias}" for alias, expr in r_projections)
         exclude_clauses = []
+        b_spans_sec = [(to_utc_epoch_s(s), to_utc_epoch_s(e)) for s, e in b_spans]
+        w_spans_sec = [(to_utc_epoch_s(s), to_utc_epoch_s(e)) for s, e in w_spans]
         if use_b_rollup:
             exclude_clauses.append(
-                " AND (event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)})"
+                f" AND NOT ({_pk_range_or_expr(b_spans_sec)})"
+                if len(b_spans_sec) > 1
+                else " AND (event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)})"
             )
         if use_w_rollup:
             exclude_clauses.append(
-                " AND (event_timestamp < {w_rollup_start:DateTime64(3)} OR event_timestamp >= {w_rollup_end:DateTime64(3)})"
+                f" AND NOT ({_pk_range_or_expr(w_spans_sec)})"
+                if len(w_spans_sec) > 1
+                else " AND (event_timestamp < {w_rollup_start:DateTime64(3)} OR event_timestamp >= {w_rollup_end:DateTime64(3)})"
             )
         raw = (
             f"SELECT {raw_proj}, "
@@ -368,12 +383,17 @@ def _base_cte(
                 sampled=sample_rollup_hours and window_start is not None,
                 baseline_hours=baseline_hours,
             )
+            b_extra_pre = (
+                f"{rollup_sample_clause} AND {_pk_range_or_expr(b_spans_sec, column='bucket_start')}"
+                if len(b_spans_sec) > 1 and not settled_hours
+                else rollup_sample_clause
+            )
             b_eff = scoped_effective_rollup_from_sql(
                 rollup_shape,
                 "rollup_start",
                 "rollup_end",
                 columns=needed_cols,
-                extra_prewhere=rollup_sample_clause,
+                extra_prewhere=b_extra_pre,
                 settled_hours=settled_hours,
                 unsettled_spans=unsettled_spans,
             )
@@ -383,11 +403,17 @@ def _base_cte(
             )
             branches.append(branch_wrapper(b_branch, "b_rollup") if branch_wrapper is not None else b_branch)
         if use_w_rollup and rollup_shape is not None:
+            w_extra_pre = (
+                f" AND {_pk_range_or_expr(w_spans_sec, column='bucket_start')}"
+                if len(w_spans_sec) > 1 and not window_settled_hours
+                else ""
+            )
             w_eff = scoped_effective_rollup_from_sql(
                 rollup_shape,
                 "w_rollup_start",
                 "w_rollup_end",
                 columns=needed_cols,
+                extra_prewhere=w_extra_pre,
                 settled_hours=window_settled_hours,
                 unsettled_spans=window_unsettled_spans,
             )
@@ -510,7 +536,9 @@ def _build_misc(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
+    rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     settled_hours: Sequence[tuple[int, int]] | None = None,
     unsettled_spans: Sequence[tuple[int, int]] | None = None,
     window_settled_hours: Sequence[tuple[int, int]] | None = None,
@@ -550,7 +578,9 @@ def _build_misc(
         proj,
         rollup_shape="misc",
         rollup_span=rollup_span,
+        rollup_spans=rollup_spans,
         window_rollup_span=window_rollup_span,
+        window_rollup_spans=window_rollup_spans,
         settled_hours=settled_hours,
         unsettled_spans=unsettled_spans,
         window_settled_hours=window_settled_hours,
@@ -560,7 +590,6 @@ def _build_misc(
         weighted=True,
         baseline_sample_stride=b_stride,
         window_sample_stride=w_stride,
-        sample_rollup_hours=window_hours > 0 or row_sample_stride > 1,
         baseline_hours=baseline_hours,
         baseline_start=baseline_start,
         window_start=window_start,
@@ -745,7 +774,9 @@ def _build_geo(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
+    rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     settled_hours: Sequence[tuple[int, int]] | None = None,
     unsettled_spans: Sequence[tuple[int, int]] | None = None,
     window_settled_hours: Sequence[tuple[int, int]] | None = None,
@@ -789,7 +820,9 @@ def _build_geo(
         proj,
         rollup_shape="geo",
         rollup_span=rollup_span,
+        rollup_spans=rollup_spans,
         window_rollup_span=window_rollup_span,
+        window_rollup_spans=window_rollup_spans,
         settled_hours=settled_hours,
         unsettled_spans=unsettled_spans,
         window_settled_hours=window_settled_hours,
@@ -899,7 +932,9 @@ def _build_asn(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
+    rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     settled_hours: Sequence[tuple[int, int]] | None = None,
     unsettled_spans: Sequence[tuple[int, int]] | None = None,
     window_settled_hours: Sequence[tuple[int, int]] | None = None,
@@ -918,7 +953,9 @@ def _build_asn(
         proj,
         rollup_shape="asn",
         rollup_span=rollup_span,
+        rollup_spans=rollup_spans,
         window_rollup_span=window_rollup_span,
+        window_rollup_spans=window_rollup_spans,
         settled_hours=settled_hours,
         unsettled_spans=unsettled_spans,
         window_settled_hours=window_settled_hours,
@@ -1014,7 +1051,9 @@ def _build_url_cache(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
+    rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     settled_hours: Sequence[tuple[int, int]] | None = None,
     unsettled_spans: Sequence[tuple[int, int]] | None = None,
     window_settled_hours: Sequence[tuple[int, int]] | None = None,
@@ -1040,7 +1079,9 @@ def _build_url_cache(
         [("url", COLUMNS["url"]), ("cache", COLUMNS["cache"])],
         rollup_shape="url_cache",
         rollup_span=rollup_span,
+        rollup_spans=rollup_spans,
         window_rollup_span=window_rollup_span,
+        window_rollup_spans=window_rollup_spans,
         settled_hours=settled_hours,
         unsettled_spans=unsettled_spans,
         window_settled_hours=window_settled_hours,
@@ -1049,7 +1090,6 @@ def _build_url_cache(
         weighted=True,
         baseline_sample_stride=b_stride,
         window_sample_stride=w_stride,
-        sample_rollup_hours=True,
         baseline_hours=baseline_hours,
         baseline_start=baseline_start,
         window_start=window_start,
@@ -2382,19 +2422,14 @@ def _build_ip_abuse_candidates(
         ip_hash_pre = f"{ip_not_empty} AND cityHash64({ip_expr}) % {stride} = 0"
         # Filter 1-byte LowCardinality columns before hashing client_ip across every row.
         lowcard_pre = f"({lowcard_pre}) AND {ip_hash_pre}" if lowcard_pre else ip_hash_pre
-    if (
-        w_stride == 1
-        and est_window_rows is not None
-        and est_window_rows > INSIGHTS_BASELINE_MAX_ROWS
-        and window_start is not None
-        and window_end is not None
-    ):
-        w_ts = to_utc_epoch_s(window_start)
-        e_ts = to_utc_epoch_s(window_end)
-        span_s = e_ts - w_ts
-        sub_s = max(600, int(span_s * INSIGHTS_BASELINE_MAX_ROWS / est_window_rows))
-        if 0 < sub_s < span_s:
-            ts_pre = f"event_timestamp >= toDateTime({e_ts - sub_s}, 'UTC')"
+    if w_stride == 1 and window_start is not None and window_end is not None:
+        sub_s = trailing_subwindow_seconds(
+            to_utc_epoch_s(window_end) - to_utc_epoch_s(window_start),
+            est_window_rows,
+            min_seconds=600,
+        )
+        if sub_s is not None:
+            ts_pre = f"event_timestamp >= toDateTime({to_utc_epoch_s(window_end) - sub_s}, 'UTC')"
             lowcard_pre = f"{ts_pre} AND {lowcard_pre}" if lowcard_pre else ts_pre
     prefilter = _ip_abuse_materialized_prefilter(active, is_v2=is_v2)
     row_filter = f"{ip_not_empty} AND ({prefilter})" if prefilter else ip_not_empty
@@ -4596,16 +4631,15 @@ def _build_beaconing(
         hash_prewhere = f"({ip_keep} OR {fp_keep})"
         prewhere_clause = hash_prewhere
         if window_start is not None and window_end is not None:
-            w_ts = to_utc_epoch_s(window_start)
-            e_ts = to_utc_epoch_s(window_end)
-            span_s = e_ts - w_ts
-            # Prune granules via the event_timestamp PK before cityHash64 runs row-by-row;
-            # keep at least 1/6 of the window (>= 1h) so fast/medium beacons (<= ~18m on 24h) keep >= 13 hits.
-            sub_s = max(3600, span_s // min(stride, 6))
-            if est_window_rows is not None and est_window_rows > INSIGHTS_BASELINE_MAX_ROWS:
-                sub_s = min(sub_s, max(600, int(span_s * INSIGHTS_BASELINE_MAX_ROWS / est_window_rows)))
-            if 0 < sub_s < span_s:
-                prewhere_clause = f"event_timestamp >= toDateTime({e_ts - sub_s}, 'UTC') AND {hash_prewhere}"
+            sub_s = beaconing_trailing_subwindow_s(
+                to_utc_epoch_s(window_end) - to_utc_epoch_s(window_start),
+                stride,
+                est_window_rows,
+            )
+            if sub_s is not None:
+                prewhere_clause = (
+                    f"event_timestamp >= toDateTime({to_utc_epoch_s(window_end) - sub_s}, 'UTC') AND {hash_prewhere}"
+                )
         row_filter = bot_filter
         meta_sql = (
             "meta AS ("

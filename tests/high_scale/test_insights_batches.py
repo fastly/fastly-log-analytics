@@ -2537,20 +2537,32 @@ def test_remaining_insights_row_count_sampling_chdb_equivalence() -> None:
         ],
     )
 
-    # 3. batch_latency_dim: 50 baseline rows, 2 window rows with elapsed + ottfb
-    lat_rows = [
-        fx.request(b_start + timedelta(minutes=20 + i), "/lat", server_region="us-east-1", elapsed="100000")
-        for i in range(50)
-    ] + [
-        fx.request(
-            start + timedelta(seconds=30 + i),
-            "/lat",
-            server_region="us-east-1",
-            elapsed="500000",
-            ottfb="250000",
-        )
-        for i in range(2)
-    ]
+    # 3. batch_latency_dim: 50 baseline rows, 2 window rows at start (modulo-aligned) + 1 at live tail (PK slice)
+    lat_rows = (
+        [
+            fx.request(b_start + timedelta(minutes=20 + i), "/lat", server_region="us-east-1", elapsed="100000")
+            for i in range(50)
+        ]
+        + [
+            fx.request(
+                start + timedelta(seconds=30 + i),
+                "/lat",
+                server_region="us-east-1",
+                elapsed="500000",
+                ottfb="250000",
+            )
+            for i in range(2)
+        ]
+        + [
+            fx.request(
+                end - timedelta(seconds=30),
+                "/lat",
+                server_region="us-east-1",
+                elapsed="500000",
+                ottfb="250000",
+            )
+        ]
+    )
     fx.insert("request_facts", "request", lat_rows)
 
     # 4. batch_origin_perf: 1 baseline row + 1 window row with ottfb & oconnect_ms

@@ -3033,10 +3033,8 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
                 f"('svc-cc','request','1','{batch}','visible',1),"
                 f"('svc-cc','request_aggregate','1','{agg_batch}','visible',1)"
             )
-            # 3 whole hours: 10:00 (baseline, covered), 11:00 (baseline, uncovered), 12:00 (window, covered)
-            # Deliberately put 10:00 and 12:00 with request_count != row_count (sampled weights)
-            # and stale raw rows in 10:00? No, keep raw == rollup row_count for parity check,
-            # while request_count is 10x larger to prove row_count (not request_count) is used.
+            # 3 whole hours: 10:00 (baseline, covered), 11:00 (baseline, uncovered), 12:00 (window, covered).
+            # request_count matches unsampled weight (1.0 per row) so rollup and raw share one exact unit.
             db.query(
                 f"INSERT INTO request_facts VALUES "
                 f"('svc-cc','visible','{batch}','2026-12-20 10:05:00',map('cache','HIT','pop','SJC','status','200'),'/hot','198.51.100.1'),"
@@ -3047,9 +3045,9 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
             )
             db.query(
                 f"INSERT INTO request_insight_hourly_v2 VALUES "
-                f"('svc-cc','2026-12-20 10:00:00','url_cache','{batch}','visible','/hot','HIT',20.0,2),"
-                f"('svc-cc','2026-12-20 12:00:00','url_cache','{batch}','visible','/hot','MISS',10.0,1),"
-                f"('svc-cc','2026-12-20 12:00:00','url_cache','{batch}','visible','/hot','PASS',10.0,1)"
+                f"('svc-cc','2026-12-20 10:00:00','url_cache','{batch}','visible','/hot','HIT',2.0,2),"
+                f"('svc-cc','2026-12-20 12:00:00','url_cache','{batch}','visible','/hot','MISS',1.0,1),"
+                f"('svc-cc','2026-12-20 12:00:00','url_cache','{batch}','visible','/hot','PASS',1.0,1)"
             )
             db.query(
                 f"INSERT INTO request_aggregates VALUES "
@@ -3109,8 +3107,8 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
             assert "request_insight_hourly_v2_repair_marker" in rates_sql
             assert "PREWHERE" in rates_sql
             assert "shape = 'url_cache'" in rates_sql
-            assert "sumIf(row_count" in rates_sql
-            assert "request_count" not in rates_sql
+            assert "sumIf(request_count" in rates_sql
+            assert "row_count" not in rates_sql
             rollup_rates_part, raw_rates_part = rates_sql.split(") AS eff", 1)
             assert "url = {url:String}" not in rollup_rates_part
             assert "WHERE url = {url:String}" in raw_rates_part
@@ -3132,7 +3130,8 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
             assert "request_insight_hourly_v2" in long_tl_sql
             assert "PREWHERE" in long_tl_sql
             assert "shape = 'url_cache'" in long_tl_sql
-            assert "request_count" not in long_tl_sql
+            assert "sum(request_count)" in long_tl_sql
+            assert "row_count" not in long_tl_sql
             assert long_res["breakdown"] == cold_short["breakdown"]
             assert [(p["bucket"], p["total_requests"], p["real_hits"], p["misses"]) for p in long_res["timeline"]] == [
                 ("2026-12-20T10:00:00.000Z", 2, 2, 0),
@@ -3143,7 +3142,7 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
             h11_ts = int(datetime(2026, 12, 20, 11, 0, tzinfo=UTC).timestamp())
             db.query(
                 f"INSERT INTO request_insight_hourly_v2 VALUES "
-                f"('svc-cc','2026-12-20 11:00:00','url_cache','{batch}','visible','/hot','MISS',10.0,1)"
+                f"('svc-cc','2026-12-20 11:00:00','url_cache','{batch}','visible','/hot','MISS',1.0,1)"
             )
             h11_cs = str(cs_1)
             hs_eval._INSIGHTS_HOUR_HISTORY_CACHE[("svc-cc", tok, del_gen, h11_ts)] = {
@@ -3167,7 +3166,8 @@ def test_cache_collapse_detail_uses_url_cache_rollup_with_chdb_parity() -> None:
             assert "request_facts" not in all_rates_sql
             assert "request_facts" not in all_tl_sql
             assert ROLLUP_TABLE not in all_rates_sql and ROLLUP_TABLE not in all_tl_sql
-            assert "request_count" not in all_rates_sql and "request_count" not in all_tl_sql
+            assert "row_count" not in all_rates_sql and "row_count" not in all_tl_sql
+            assert "request_count" in all_rates_sql and "request_count" in all_tl_sql
             assert any(
                 "cache_collapse_misses" in sql and "request_facts" in sql and "LIMIT 50" in sql
                 for sql, _ in client.calls
@@ -3821,22 +3821,22 @@ session.query(
 base_cols = "service_id, bucket_start, shape, batch_id, publication_state, url, cf_cache, request_count, row_count"
 session.query(
     f"INSERT INTO request_insight_hourly_v2 ({base_cols}) VALUES "
-    f"('svc-cc-s','2026-12-20 09:00:00','url_cache','{b_clean}','visible','/hot','HIT',20.0,2),"
-    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_clean}','visible','/hot','HIT',10.0,1),"
-    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_rep}','visible','/hot','PASS',50.0,5),"
-    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_tomb}','visible','/hot','MISS',90.0,9),"
-    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_pend}','visible','/hot','HIT',70.0,7),"
-    f"('svc-cc-s','2026-12-20 10:00:00','url_status','{b_clean}','visible','/hot','HIT',30.0,3),"
-    f"('svc-cc-s','2026-12-20 12:00:00','url_cache','{b_clean}','visible','/hot','MISS',10.0,1),"
-    f"('svc-cc-s','2026-12-20 12:00:00','url_cache','{b_clean}','visible','/hot','PASS',10.0,1),"
-    f"('svc-cc-s','2026-12-20 09:00:00','url_cache','{b_clean}','visible','/other','HIT',40.0,4)"
+    f"('svc-cc-s','2026-12-20 09:00:00','url_cache','{b_clean}','visible','/hot','HIT',2.0,2),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_clean}','visible','/hot','HIT',1.0,1),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_rep}','visible','/hot','PASS',5.0,5),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_tomb}','visible','/hot','MISS',9.0,9),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_pend}','visible','/hot','HIT',7.0,7),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_status','{b_clean}','visible','/hot','HIT',3.0,3),"
+    f"('svc-cc-s','2026-12-20 12:00:00','url_cache','{b_clean}','visible','/hot','MISS',1.0,1),"
+    f"('svc-cc-s','2026-12-20 12:00:00','url_cache','{b_clean}','visible','/hot','PASS',1.0,1),"
+    f"('svc-cc-s','2026-12-20 09:00:00','url_cache','{b_clean}','visible','/other','HIT',4.0,4)"
 )
 rep_cols = base_cols + ", repair_generation, source_checksum"
 session.query(
     f"INSERT INTO request_insight_hourly_v2_repair ({rep_cols}) VALUES "
-    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_rep}','visible','/hot','HIT',40.0,4,1,'cs1'),"
-    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_rep}','visible','/hot','MISS',10.0,1,2,'cs2'),"
-    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_rep}','visible','/hot','MISS',10.0,1,2,'cs2'),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_rep}','visible','/hot','HIT',4.0,4,1,'cs1'),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_rep}','visible','/hot','MISS',1.0,1,2,'cs2'),"
+    f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_rep}','visible','/hot','MISS',1.0,1,2,'cs2'),"
     f"('svc-cc-s','2026-12-20 10:00:00','url_cache','{b_tomb}','visible','/hot','MISS',99.0,99,1,'cs1')"
 )
 session.query(

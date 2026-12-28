@@ -403,8 +403,9 @@ def test_new_probe_urls_prunes_recurring_urls_and_url_cache_samples_rollup_hours
         "FROM request_insight_hourly_v2_repair FINAL PREWHERE service_id={service_id:String} AND shape = 'url_cache'"
         in rollup_part
     )
-    assert "bucket_start >= toDateTime(" in rollup_part
-    assert "request_count * 4 AS n" in rollup_part
+    assert "bucket_start >= toDateTime(" not in rollup_part
+    assert "request_count AS n" in rollup_part
+    assert "request_count * 4" not in rollup_part
     assert "WHERE service_id={service_id:String}" in rollup_part
 
 

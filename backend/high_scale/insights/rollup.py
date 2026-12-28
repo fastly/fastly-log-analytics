@@ -351,7 +351,9 @@ def rollup_base_sql(
     table: str | None = None,
     has_url_is_probe: bool = False,
     rollup_span: tuple[datetime, datetime] | None = None,
+    rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     settled_hours: Sequence[tuple[int, int]] | None = None,
     unsettled_spans: Sequence[tuple[int, int]] | None = None,
     window_settled_hours: Sequence[tuple[int, int]] | None = None,
@@ -368,10 +370,15 @@ def rollup_base_sql(
         raise ValueError(f"{insight_id} cannot use the {shape} rollup: {'; '.join(problems)}")
     target = request_facts_read_table() if table is None else table
     is_probe_urls = insight_id == "new_probe_urls"
+    b_spans = list(rollup_spans) if rollup_spans else ([rollup_span] if rollup_span is not None else [])
+    w_spans = (
+        list(window_rollup_spans)
+        if window_rollup_spans
+        else ([window_rollup_span] if window_rollup_span is not None else [])
+    )
+    has_w_rollup = bool(w_spans)
     keep_exact_tail = (
-        window_rollup_span is not None
-        and uncovered_window_rows is not None
-        and uncovered_window_rows <= UNCOVERED_WINDOW_EXACT_MAX_ROWS
+        has_w_rollup and uncovered_window_rows is not None and uncovered_window_rows <= UNCOVERED_WINDOW_EXACT_MAX_ROWS
     )
     w_stride = (
         max(1, row_sample_stride)
@@ -380,14 +387,15 @@ def rollup_base_sql(
         and not keep_exact_tail
         else 1
     )
-    use_b_rollup = rollup_span is not None or window_rollup_span is None
+    use_b_rollup = bool(b_spans) or not has_w_rollup
     w_only_sample = (
         build_pk_time_sample_clause(
             w_stride=w_stride,
             window_only=True,
             window_start=window_start,
             window_end=window_end,
-            window_rollup_span=window_rollup_span,
+            window_rollup_span=window_rollup_span if len(w_spans) <= 1 else None,
+            window_rollup_spans=w_spans if len(w_spans) > 1 else None,
         )
         if w_stride > 1
         else ""
@@ -398,11 +406,43 @@ def rollup_base_sql(
             window_only=False,
             window_start=window_start,
             window_end=window_end,
-            rollup_span=rollup_span if use_b_rollup else None,
-            window_rollup_span=window_rollup_span,
+            rollup_span=rollup_span if (use_b_rollup and len(b_spans) <= 1) else None,
+            rollup_spans=b_spans if (use_b_rollup and len(b_spans) > 1) else None,
+            window_rollup_span=window_rollup_span if len(w_spans) <= 1 else None,
+            window_rollup_spans=w_spans if len(w_spans) > 1 else None,
         )
         if w_stride > 1
         else ""
+    )
+    b_spans_sec = [(int(_utc(s).timestamp()), int(_utc(e).timestamp())) for s, e in b_spans]
+    w_spans_sec = [(int(_utc(s).timestamp()), int(_utc(e).timestamp())) for s, e in w_spans]
+    b_extra_prewhere = (
+        f" AND {pk_range_or_expr(b_spans_sec, column='bucket_start')}"
+        if len(b_spans_sec) > 1 and not settled_hours
+        else ""
+    )
+    w_extra_prewhere = (
+        f" AND {pk_range_or_expr(w_spans_sec, column='bucket_start')}"
+        if len(w_spans_sec) > 1 and not window_settled_hours
+        else ""
+    )
+    b_exclude = (
+        ""
+        if not use_b_rollup
+        else (
+            f" AND NOT ({pk_range_or_expr(b_spans_sec)})"
+            if len(b_spans_sec) > 1
+            else " AND (event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)})"
+        )
+    )
+    w_exclude = (
+        ""
+        if not has_w_rollup
+        else (
+            f" AND NOT ({pk_range_or_expr(w_spans_sec)})"
+            if len(w_spans_sec) > 1
+            else " AND (event_timestamp < {w_rollup_start:DateTime64(3)} OR event_timestamp >= {w_rollup_end:DateTime64(3)})"
+        )
     )
     raw_projection = ", ".join(f"{_column_expr(c, target)} AS {c}" for c in detection.columns)
     rollup_projection = ", ".join(
@@ -411,6 +451,7 @@ def rollup_base_sql(
         else f"{_to_rollup(COLUMNS[c])} AS {c}"
         for c in detection.columns
     )
+    w_rollup_projection = ", ".join(f"{_to_rollup(COLUMNS[c])} AS {c}" for c in detection.columns)
     row_filter = f" AND ({detection.row_filter})" if detection.row_filter else ""
     rollup_filter = f" AND ({_to_rollup(detection.prewhere)})" if detection.prewhere else ""
     scope = " AND ".join(visible_fact_clauses("request", table=target))
@@ -427,34 +468,80 @@ def rollup_base_sql(
         use_url_probe_col = target == REQUEST_FACTS_V2_TABLE and has_url_is_probe
         lead_prewhere = f" PREWHERE {_URL_IS_PROBE_PREWHERE}" if use_url_probe_col else raw_prewhere
         lead_probe_where = f" AND ({raw_prewhere_expr})" if use_url_probe_col and raw_prewhere_expr else ""
-        probe_cte = (
-            f"probe_w_urls AS (SELECT DISTINCT url FROM {target}{lead_prewhere} "
-            f"WHERE {scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
-            "AND event_timestamp >= ({window_start:DateTime64(3)} - INTERVAL 2 HOUR) "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_time_sample}{lead_probe_where}{row_filter} "
-            "GROUP BY url HAVING sumIf(toUInt64(1), event_timestamp >= {window_start:DateTime64(3)}) > 0 "
-            "AND sumIf(toUInt64(1), event_timestamp < {window_start:DateTime64(3)}) = 0), "
-        )
+        if has_w_rollup:
+            probe_rollup_where = f"{rollup_filter}{_to_rollup(row_filter)}"
+            probe_cols = rollup_needed_columns(probe_rollup_where, "url")
+            w_probe_eff = scoped_effective_rollup_from_sql(
+                shape,
+                "w_rollup_start",
+                "w_rollup_end",
+                columns=probe_cols,
+                extra_prewhere=w_extra_prewhere,
+                settled_hours=window_settled_hours,
+                unsettled_spans=window_unsettled_spans,
+            )
+            probe_cte = (
+                "probe_w_urls AS (SELECT url FROM ("
+                f"SELECT url, toUInt8(1) AS in_w, toUInt8(0) AS in_pre FROM {w_probe_eff} "
+                f"WHERE url != ''{probe_rollup_where} "
+                "UNION ALL "
+                "SELECT url, toUInt8(event_timestamp >= {window_start:DateTime64(3)}) AS in_w, "
+                "toUInt8(event_timestamp < {window_start:DateTime64(3)}) AS in_pre "
+                f"FROM {target}{lead_prewhere} "
+                f"WHERE {scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+                "AND event_timestamp >= ({window_start:DateTime64(3)} - INTERVAL 2 HOUR) "
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_exclude}{w_time_sample}"
+                f"{lead_probe_where}{row_filter} AND url != '' "
+                "GROUP BY url, in_w, in_pre"
+                ") GROUP BY url HAVING max(in_w) > 0 AND max(in_pre) = 0), "
+            )
+        else:
+            probe_cte = (
+                f"probe_w_urls AS (SELECT DISTINCT url FROM {target}{lead_prewhere} "
+                f"WHERE {scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+                "AND event_timestamp >= ({window_start:DateTime64(3)} - INTERVAL 2 HOUR) "
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_time_sample}{lead_probe_where}{row_filter} "
+                "GROUP BY url HAVING sumIf(toUInt64(1), event_timestamp >= {window_start:DateTime64(3)}) > 0 "
+                "AND sumIf(toUInt64(1), event_timestamp < {window_start:DateTime64(3)}) = 0), "
+            )
         raw_prewhere = " PREWHERE url IN (SELECT url FROM probe_w_urls)"
         rollup_filter = " AND url IN (SELECT url FROM probe_w_urls)"
         probe_filter = ""
     elif insight_id == "error_spikes":
-        probe_cte = (
-            f"err_w_urls AS (SELECT DISTINCT url FROM {target} PREWHERE {_column_expr('status', target)} >= 500 "
-            f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}), "
-        )
+        if has_w_rollup:
+            w_err_eff = scoped_effective_rollup_from_sql(
+                shape,
+                "w_rollup_start",
+                "w_rollup_end",
+                columns=("url", "cf_status", "request_count"),
+                extra_prewhere=w_extra_prewhere,
+                settled_hours=window_settled_hours,
+                unsettled_spans=window_unsettled_spans,
+            )
+            probe_cte = (
+                "err_w_urls AS (SELECT DISTINCT url FROM ("
+                f"SELECT DISTINCT url FROM {target} PREWHERE {_column_expr('status', target)} >= 500 "
+                f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_exclude}{w_only_sample} "
+                "UNION ALL "
+                f"SELECT DISTINCT url FROM {w_err_eff} WHERE toInt32OrZero(cf_status) >= 500"
+                ")), "
+            )
+        else:
+            probe_cte = (
+                f"err_w_urls AS (SELECT DISTINCT url FROM {target} PREWHERE {_column_expr('status', target)} >= 500 "
+                f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}), "
+            )
         probe_filter = " AND url IN (SELECT url FROM err_w_urls)"
     else:
         probe_filter = ""
-    b_exclude = (
-        " AND (event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)})"
-        if use_b_rollup
-        else ""
-    )
     rollup_where = f"{rollup_filter}{_to_rollup(row_filter)}{probe_filter}".removeprefix(" AND ")
     rollup_where_sql = f" WHERE {rollup_where}" if rollup_where else ""
     needed_cols = rollup_needed_columns(rollup_projection, rollup_where)
+    w_needed_cols = (
+        rollup_needed_columns(w_rollup_projection, rollup_where) if is_probe_urls and has_w_rollup else needed_cols
+    )
     b_rollup = (
         f" UNION ALL SELECT {rollup_projection}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, request_count AS n "
         f"FROM {
@@ -463,6 +550,7 @@ def rollup_base_sql(
                 'rollup_start',
                 'rollup_end',
                 columns=needed_cols,
+                extra_prewhere=b_extra_prewhere,
                 settled_hours=settled_hours,
                 unsettled_spans=unsettled_spans,
             )
@@ -471,26 +559,23 @@ def rollup_base_sql(
         if use_b_rollup
         else ""
     )
-    w_exclude = ""
-    w_rollup = ""
-    if window_rollup_span is not None:
-        w_exclude = (
-            " AND (event_timestamp < {w_rollup_start:DateTime64(3)} OR event_timestamp >= {w_rollup_end:DateTime64(3)})"
-        )
-        w_rollup = (
-            f" UNION ALL SELECT {rollup_projection}, toUInt8(0) AS is_b, toUInt8(1) AS is_w, request_count AS n "
-            f"FROM {
-                scoped_effective_rollup_from_sql(
-                    shape,
-                    'w_rollup_start',
-                    'w_rollup_end',
-                    columns=needed_cols,
-                    settled_hours=window_settled_hours,
-                    unsettled_spans=window_unsettled_spans,
-                )
-            }"
-            f"{rollup_where_sql}"
-        )
+    w_rollup = (
+        f" UNION ALL SELECT {w_rollup_projection}, toUInt8(0) AS is_b, toUInt8(1) AS is_w, request_count AS n "
+        f"FROM {
+            scoped_effective_rollup_from_sql(
+                shape,
+                'w_rollup_start',
+                'w_rollup_end',
+                columns=w_needed_cols,
+                extra_prewhere=w_extra_prewhere,
+                settled_hours=window_settled_hours,
+                unsettled_spans=window_unsettled_spans,
+            )
+        }"
+        f"{rollup_where_sql}"
+        if has_w_rollup
+        else ""
+    )
     raw = (
         f"SELECT {raw_projection}, "
         "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
@@ -499,10 +584,14 @@ def rollup_base_sql(
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_time_sample}{row_filter}"
         f"{b_exclude}{w_exclude}{probe_filter}"
     )
-    return (
-        f"/* insight:{insight_id} */ WITH {probe_cte}base AS ({raw}{b_rollup}{w_rollup}) "
-        f"{count_to_sum(detection.sql).replace('__W_SCALE__', '')}"
-    )
+    body_sql = count_to_sum(detection.sql).replace("__W_SCALE__", "")
+    if is_probe_urls:
+        # Weight error rate by n so pre-aggregated window rollup rows and sampled raw rows share exact weight.
+        body_sql = body_sql.replace(
+            "avgIf(if(status >= 400, 1.0, 0.0), is_w) * 100",
+            "sumIf(if(status >= 400, n, 0.0), is_w) * 100 / nullIf(sumIf(n, is_w), 0)",
+        )
+    return f"/* insight:{insight_id} */ WITH {probe_cte}base AS ({raw}{b_rollup}{w_rollup}) {body_sql}"
 
 
 def coverage_sql() -> str:
@@ -626,12 +715,12 @@ def hour_totals(rows: Iterable[tuple[object, object, object]]) -> dict[int, tupl
     return {int(str(hour)): (int(str(count)), int(str(checksum))) for hour, count, checksum in rows}
 
 
-def covered_span(
+def covered_spans(
     baseline_start: datetime, window_start: datetime, raw: HourTotals, rollup: HourTotals
-) -> tuple[datetime, datetime] | None:
-    """Longest run of whole baseline hours whose rollup totals equal the raw totals, if it holds any rows."""
+) -> list[tuple[datetime, datetime]]:
+    """All contiguous runs of whole hours whose rollup totals equal the raw totals and hold any rows."""
     first, end = baseline_hours_span(baseline_start, window_start)
-    best: tuple[int, int, int] | None = None
+    spans: list[tuple[datetime, datetime]] = []
     run_start: int | None = None
     run_rows = 0
     hour = int(first.timestamp())
@@ -643,10 +732,18 @@ def covered_span(
                 run_start, run_rows = hour, 0
             run_rows += totals[0]
         else:
-            if run_start is not None and run_rows and (best is None or hour - run_start > best[1] - best[0]):
-                best = (run_start, hour, run_rows)
+            if run_start is not None and run_rows:
+                spans.append((datetime.fromtimestamp(run_start, UTC), datetime.fromtimestamp(hour, UTC)))
             run_start = None
         hour += 3600
-    if best is None:
+    return spans
+
+
+def covered_span(
+    baseline_start: datetime, window_start: datetime, raw: HourTotals, rollup: HourTotals
+) -> tuple[datetime, datetime] | None:
+    """Longest run of whole baseline hours whose rollup totals equal the raw totals, if it holds any rows."""
+    spans = covered_spans(baseline_start, window_start, raw, rollup)
+    if not spans:
         return None
-    return datetime.fromtimestamp(best[0], UTC), datetime.fromtimestamp(best[1], UTC)
+    return max(spans, key=lambda sp: sp[1] - sp[0])

@@ -384,22 +384,72 @@ def _uncovered_spans(
     start_ts: int,
     end_ts: int,
     exclude_span: tuple[datetime, datetime] | None,
+    *,
+    exclude_spans: Sequence[tuple[datetime, datetime]] | None = None,
 ) -> list[tuple[int, int]]:
     if end_ts <= start_ts:
         return []
-    if exclude_span is not None:
-        r_s_ts = _to_utc_epoch_s(exclude_span[0])
-        r_e_ts = _to_utc_epoch_s(exclude_span[1])
-        if r_s_ts < r_e_ts:
-            spans: list[tuple[int, int]] = []
-            uncovered_hi = min(end_ts, r_s_ts)
-            uncovered_lo = max(start_ts, r_e_ts)
-            if start_ts < uncovered_hi:
-                spans.append((start_ts, uncovered_hi))
-            if uncovered_lo < end_ts:
-                spans.append((uncovered_lo, end_ts))
-            return spans
-    return [(start_ts, end_ts)]
+    raw_excludes: list[tuple[datetime, datetime]] = []
+    if exclude_spans:
+        raw_excludes.extend(exclude_spans)
+    elif exclude_span is not None:
+        raw_excludes.append(exclude_span)
+    if not raw_excludes:
+        return [(start_ts, end_ts)]
+    clipped = sorted(
+        (max(start_ts, _to_utc_epoch_s(s)), min(end_ts, _to_utc_epoch_s(e)))
+        for s, e in raw_excludes
+        if _to_utc_epoch_s(s) < _to_utc_epoch_s(e)
+    )
+    merged: list[tuple[int, int]] = []
+    for lo, hi in clipped:
+        if lo >= hi:
+            continue
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    if not merged:
+        return [(start_ts, end_ts)]
+    spans: list[tuple[int, int]] = []
+    cursor = start_ts
+    for lo, hi in merged:
+        if lo > cursor:
+            spans.append((cursor, lo))
+        cursor = max(cursor, hi)
+    if cursor < end_ts:
+        spans.append((cursor, end_ts))
+    return spans
+
+
+def trailing_subwindow_seconds(
+    span_s: int,
+    est_window_rows: float | None,
+    *,
+    min_seconds: int = 1200,
+) -> int | None:
+    """Return bounded trailing sub-window length when ``est_window_rows`` exceeds scan budget."""
+    if span_s <= 0 or est_window_rows is None or est_window_rows <= INSIGHTS_BASELINE_MAX_ROWS:
+        return None
+    sub_s = max(min_seconds, int(span_s * INSIGHTS_BASELINE_MAX_ROWS / est_window_rows))
+    return sub_s if 0 < sub_s < span_s else None
+
+
+def beaconing_trailing_subwindow_s(
+    span_s: int,
+    row_sample_stride: int,
+    est_window_rows: float | None,
+) -> int | None:
+    """Return bounded trailing sub-window length for sampled beaconing scans."""
+    stride = max(1, row_sample_stride)
+    if stride <= 1 or span_s <= 0:
+        return None
+    # Prune granules via the event_timestamp PK before cityHash64 runs row-by-row;
+    # keep at least 1/6 of the window (>= 1h) so fast/medium beacons (<= ~18m on 24h) keep >= 13 hits.
+    sub_s = max(3600, span_s // min(stride, 6))
+    if est_window_rows is not None and est_window_rows > INSIGHTS_BASELINE_MAX_ROWS:
+        sub_s = min(sub_s, max(600, int(span_s * INSIGHTS_BASELINE_MAX_ROWS / est_window_rows)))
+    return sub_s if 0 < sub_s < span_s else None
 
 
 def _pk_range_windows(
@@ -430,7 +480,8 @@ def _pk_range_windows(
         if w_dur <= 0:
             continue
         slack = slot_dur - w_dur
-        offset = ((i * 13) % 24) * slack // 24 if slack > 0 else 0
+        # Pin the final slice to end_ts so sampled windows always include the live trailing edge.
+        offset = slack if i == n_windows - 1 else (((i * 13) % 24) * slack // 24) if slack > 0 else 0
         windows.append((slot_lo + offset, slot_lo + offset + w_dur))
     return windows
 
@@ -634,12 +685,18 @@ def build_baseline_sample_plan(
     *,
     hour_counts: Mapping[int, int] | None,
     rollup_span: tuple[datetime, datetime] | None = None,
+    rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     max_rows: int | None = INSIGHTS_BASELINE_MAX_ROWS,
 ) -> BaselineSamplePlan:
     """Compute one immutable baseline ``(windows, effective_weight)`` over uncovered raw sub-spans."""
     if stride <= 1:
         return (), 1.0
-    uncovered = _uncovered_spans(_to_utc_epoch_s(baseline_start), _to_utc_epoch_s(window_start), rollup_span)
+    uncovered = _uncovered_spans(
+        _to_utc_epoch_s(baseline_start),
+        _to_utc_epoch_s(window_start),
+        rollup_span,
+        exclude_spans=rollup_spans,
+    )
     if not uncovered:
         return (), 1.0
     windows, weight = _density_windows_for_spans(uncovered, stride, hour_counts=hour_counts, max_rows=max_rows)
@@ -658,19 +715,22 @@ def build_pk_time_sample_clause(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     rollup_span: tuple[datetime, datetime] | None = None,
+    rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     window_rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
     baseline_sample_plan: BaselineSamplePlan | None = None,
 ) -> str:
     """Build a granule-skipping PK time-sample PREWHERE suffix (falling back to modulo when bounds are omitted)."""
     use_b_plan = baseline_sample_plan is not None and not window_only
     b_eff = 1 if (window_only or use_b_plan) else b_stride
     b_plan_windows = list(baseline_sample_plan[0]) if (use_b_plan and baseline_sample_plan is not None) else []
-    b_plan_weight = baseline_sample_plan[1] if (use_b_plan and baseline_sample_plan is not None) else 1.0
     b_plan_active = bool(use_b_plan and b_plan_windows)
     b_active = b_plan_active or b_eff > 1
-    w_active = w_stride > 1 or window_rollup_span is not None
+    has_b_rollup = rollup_span is not None or bool(rollup_spans)
+    has_w_rollup = window_rollup_span is not None or bool(window_rollup_spans)
+    w_active = w_stride > 1 or has_w_rollup
     if not b_active and not w_active:
-        if use_b_plan and not b_plan_windows and rollup_span is not None:
+        if use_b_plan and not b_plan_windows and has_b_rollup:
             return " AND event_timestamp >= {window_start:DateTime64(3)}"
         return ""
     have_bounds = (not w_active or (window_start is not None and window_end is not None)) and (
@@ -694,7 +754,7 @@ def build_pk_time_sample_clause(
             raise ValueError("window_start and window_end are required when window sampling is active")
         w_ts = _to_utc_epoch_s(window_start)
         e_ts = _to_utc_epoch_s(window_end)
-        for lo, hi in _uncovered_spans(w_ts, e_ts, window_rollup_span):
+        for lo, hi in _uncovered_spans(w_ts, e_ts, window_rollup_span, exclude_spans=window_rollup_spans):
             if w_stride > 1:
                 w_windows.extend(_pk_range_windows(lo, hi, w_stride))
             else:
@@ -708,7 +768,7 @@ def build_pk_time_sample_clause(
             raise ValueError("baseline_start and window_start are required when baseline sampling is active")
         b_ts = _to_utc_epoch_s(baseline_start)
         w_ts = _to_utc_epoch_s(window_start)
-        for lo, hi in _uncovered_spans(b_ts, w_ts, rollup_span):
+        for lo, hi in _uncovered_spans(b_ts, w_ts, rollup_span, exclude_spans=rollup_spans):
             b_windows.extend(_pk_range_windows(lo, hi, b_eff))
 
     if w_active and b_active:
@@ -718,21 +778,29 @@ def build_pk_time_sample_clause(
         return f" AND {_pk_range_or_expr(w_windows)}" if w_windows else ""
     if w_active:
         if baseline_start is not None and window_start is not None:
-            b_uncovered = _uncovered_spans(_to_utc_epoch_s(baseline_start), _to_utc_epoch_s(window_start), rollup_span)
+            b_uncovered = _uncovered_spans(
+                _to_utc_epoch_s(baseline_start),
+                _to_utc_epoch_s(window_start),
+                rollup_span,
+                exclude_spans=rollup_spans,
+            )
             combined = b_uncovered + w_windows
             return f" AND {_pk_range_or_expr(combined)}" if combined else ""
         if w_windows:
             return f" AND (event_timestamp < {{window_start:DateTime64(3)}} OR {_pk_range_or_expr(w_windows)})"
-        return " AND event_timestamp < {window_start:DateTime64(3)}" if window_rollup_span is not None else ""
+        return " AND event_timestamp < {window_start:DateTime64(3)}" if has_w_rollup else ""
     if b_windows:
         if window_start is not None and window_end is not None:
             w_uncovered = _uncovered_spans(
-                _to_utc_epoch_s(window_start), _to_utc_epoch_s(window_end), window_rollup_span
+                _to_utc_epoch_s(window_start),
+                _to_utc_epoch_s(window_end),
+                window_rollup_span,
+                exclude_spans=window_rollup_spans,
             )
             combined = b_windows + w_uncovered
             return f" AND {_pk_range_or_expr(combined)}" if combined else ""
         return f" AND (event_timestamp >= {{window_start:DateTime64(3)}} OR {_pk_range_or_expr(b_windows)})"
-    return " AND event_timestamp >= {window_start:DateTime64(3)}" if rollup_span is not None else ""
+    return " AND event_timestamp >= {window_start:DateTime64(3)}" if has_b_rollup else ""
 
 
 _PROBE_SUBSTRINGS_SQL = "[" + ", ".join(clickhouse_string_literal(p) for p in NEW_PROBES) + "]"
@@ -1720,18 +1788,14 @@ def _base_sql(
         ip_guard = "AND isNotNull(client_ip) " if is_v2 else ""
         od_hash = f" AND cityHash64({ip_col}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
         od_sub_clause = ""
-        if (
-            row_sample_stride > 1
-            and est_window_rows is not None
-            and est_window_rows > INSIGHTS_BASELINE_MAX_ROWS
-            and window_end is not None
-        ):
-            w_ts = _to_utc_epoch_s(window_start)
-            e_ts = _to_utc_epoch_s(window_end)
-            span_s = e_ts - w_ts
-            sub_s = max(1200, int(span_s * INSIGHTS_BASELINE_MAX_ROWS / est_window_rows))
-            if 0 < sub_s < span_s:
-                od_sub_clause = f" AND event_timestamp >= toDateTime({e_ts - sub_s}, 'UTC')"
+        if row_sample_stride > 1 and window_end is not None:
+            sub_s = trailing_subwindow_seconds(
+                _to_utc_epoch_s(window_end) - _to_utc_epoch_s(window_start),
+                est_window_rows,
+                min_seconds=1200,
+            )
+            if sub_s is not None:
+                od_sub_clause = f" AND event_timestamp >= toDateTime({_to_utc_epoch_s(window_end) - sub_s}, 'UTC')"
         win_od_sql = (
             f"SELECT client_ip FROM {target} PREWHERE {scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
@@ -1819,19 +1883,14 @@ def _base_sql(
             )
             probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
             ls_sub_clause = ""
-            if (
-                row_sample_stride > 1
-                and est_window_rows is not None
-                and est_window_rows > INSIGHTS_BASELINE_MAX_ROWS
-                and window_start is not None
-                and window_end is not None
-            ):
-                w_ts = _to_utc_epoch_s(window_start)
-                e_ts = _to_utc_epoch_s(window_end)
-                span_s = e_ts - w_ts
-                sub_s = max(1200, int(span_s * INSIGHTS_BASELINE_MAX_ROWS / est_window_rows))
-                if 0 < sub_s < span_s:
-                    ls_sub_clause = f" AND event_timestamp >= toDateTime({e_ts - sub_s}, 'UTC')"
+            if row_sample_stride > 1 and window_start is not None and window_end is not None:
+                sub_s = trailing_subwindow_seconds(
+                    _to_utc_epoch_s(window_end) - _to_utc_epoch_s(window_start),
+                    est_window_rows,
+                    min_seconds=1200,
+                )
+                if sub_s is not None:
+                    ls_sub_clause = f" AND event_timestamp >= toDateTime({_to_utc_epoch_s(window_end) - sub_s}, 'UTC')"
             # Filter scope, window bounds, non-empty IP, and client_ip hash in PREWHERE before ZSTD url scanning.
             from_clause = (
                 f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
