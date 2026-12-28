@@ -97,6 +97,11 @@ from backend.high_scale.archive.clickhouse_batch import (
     _validate_pre_encoded_derived,
 )
 from backend.high_scale.capture import capture_mask
+from backend.high_scale.sampling import (
+    _weighted_rollups_write_enabled,
+    request_sample_weight,
+    rum_sample_weight,
+)
 from backend.models.analytics import AssetsAggregatesResponse, AssetsRequest
 from backend.repositories.utils.response_cache import (
     ResponseMemo,
@@ -509,12 +514,20 @@ _REQUEST_DIMENSION_SPECS: tuple[tuple[str, str, bool], ...] = tuple(
 class _RequestDimensionState:
     by_bkt: dict[datetime, list[Mapping[str, Any]]] | None
     counts: Counter[tuple[str, str, datetime]] | None
+    emit_weighted: bool = False
+    w_counts: dict[tuple[str, str, datetime], float] | None = None
 
 
-def _init_request_dimension_state(row_count: int) -> _RequestDimensionState:
+def _init_request_dimension_state(row_count: int, *, emit_weighted: bool | None = None) -> _RequestDimensionState:
+    weighted = _weighted_rollups_write_enabled() if emit_weighted is None else emit_weighted
     if row_count >= 500:
-        return _RequestDimensionState(by_bkt={}, counts=None)
-    return _RequestDimensionState(by_bkt=None, counts=Counter())
+        return _RequestDimensionState(by_bkt={}, counts=None, emit_weighted=weighted, w_counts=None)
+    return _RequestDimensionState(
+        by_bkt=None,
+        counts=Counter(),
+        emit_weighted=weighted,
+        w_counts=defaultdict(float) if weighted else None,
+    )
 
 
 def _accumulate_request_dimension_row(state: _RequestDimensionState, row: Mapping[str, Any], bkt: datetime) -> None:
@@ -529,6 +542,8 @@ def _accumulate_request_dimension_row(state: _RequestDimensionState, row: Mappin
     counts = state.counts
     if counts is None:
         raise RuntimeError("request dimension state missing counts counter")
+    w_counts = state.w_counts
+    w = request_sample_weight(row) if w_counts is not None else 1.0
     sent = _SENTINEL_EMPTY_VALUES
     for dimension, src_key, is_plain in _REQUEST_DIMENSION_SPECS:
         val = row.get(src_key)
@@ -541,64 +556,139 @@ def _accumulate_request_dimension_row(state: _RequestDimensionState, row: Mappin
             stripped = s.strip()
             if stripped is not s and stripped in sent:
                 continue
-            counts[(dimension, s, bkt)] += 1
+            key = (dimension, s, bkt)
+            counts[key] += 1
+            if w_counts is not None:
+                w_counts[key] += w
         else:
             for norm_val in normalize_request_dimension_values(dimension, val):
-                counts[(dimension, norm_val, bkt)] += 1
+                key = (dimension, norm_val, bkt)
+                counts[key] += 1
+                if w_counts is not None:
+                    w_counts[key] += w
 
 
 def _finalize_request_dimension_counts(state: _RequestDimensionState) -> tuple[dict[str, Any], ...]:
     by_bkt = state.by_bkt
+    emit_weighted = state.emit_weighted
     if by_bkt is not None:
         out: list[dict[str, Any]] = []
         sent = _SENTINEL_EMPTY_VALUES
         for bkt, bkt_rows in by_bkt.items():
             bkt_iso = bkt.isoformat()
+            row_weights = [request_sample_weight(r) for r in bkt_rows] if emit_weighted else None
             for dimension, src_key, is_plain in _REQUEST_DIMENSION_SPECS:
                 # Group raw strings in C first so normalization runs once per unique value per bucket.
-                raw = Counter(map(str, (r.get(src_key) for r in bkt_rows)))
-                if is_plain:
-                    for val, cnt in raw.items():
-                        if val in sent:
-                            continue
-                        stripped = val.strip()
-                        if stripped is not val and stripped in sent:
-                            continue
-                        out.append({"dimension": dimension, "value": val, "bucket_start": bkt_iso, "count": cnt})
+                raw_vals = [str(r.get(src_key)) for r in bkt_rows]
+                if row_weights is None:
+                    raw = Counter(raw_vals)
+                    if is_plain:
+                        for val, cnt in raw.items():
+                            if val in sent:
+                                continue
+                            stripped = val.strip()
+                            if stripped is not val and stripped in sent:
+                                continue
+                            out.append({"dimension": dimension, "value": val, "bucket_start": bkt_iso, "count": cnt})
+                    else:
+                        col_counts: Counter[str] = Counter()
+                        for val, cnt in raw.items():
+                            if val in sent:
+                                continue
+                            for norm_val in normalize_request_dimension_values(dimension, val):
+                                col_counts[norm_val] += cnt
+                        if col_counts:
+                            out.extend(
+                                {"dimension": dimension, "value": val, "bucket_start": bkt_iso, "count": cnt}
+                                for val, cnt in col_counts.items()
+                            )
                 else:
-                    col_counts: Counter[str] = Counter()
-                    for val, cnt in raw.items():
-                        if val in sent:
-                            continue
-                        for norm_val in normalize_request_dimension_values(dimension, val):
-                            col_counts[norm_val] += cnt
-                    if col_counts:
-                        out.extend(
-                            {"dimension": dimension, "value": val, "bucket_start": bkt_iso, "count": cnt}
-                            for val, cnt in col_counts.items()
-                        )
+                    raw_w: dict[str, tuple[int, float]] = {}
+                    for val, w in zip(raw_vals, row_weights, strict=True):
+                        prev = raw_w.get(val)
+                        if prev is None:
+                            raw_w[val] = (1, w)
+                        else:
+                            raw_w[val] = (prev[0] + 1, prev[1] + w)
+                    if is_plain:
+                        for val, (cnt, w_cnt) in raw_w.items():
+                            if val in sent:
+                                continue
+                            stripped = val.strip()
+                            if stripped is not val and stripped in sent:
+                                continue
+                            out.append(
+                                {
+                                    "dimension": dimension,
+                                    "value": val,
+                                    "bucket_start": bkt_iso,
+                                    "count": cnt,
+                                    "w_count": w_cnt,
+                                }
+                            )
+                    else:
+                        col_w_counts: dict[str, tuple[int, float]] = {}
+                        for val, (cnt, w_cnt) in raw_w.items():
+                            if val in sent:
+                                continue
+                            for norm_val in normalize_request_dimension_values(dimension, val):
+                                prev = col_w_counts.get(norm_val)
+                                if prev is None:
+                                    col_w_counts[norm_val] = (cnt, w_cnt)
+                                else:
+                                    col_w_counts[norm_val] = (prev[0] + cnt, prev[1] + w_cnt)
+                        if col_w_counts:
+                            out.extend(
+                                {
+                                    "dimension": dimension,
+                                    "value": val,
+                                    "bucket_start": bkt_iso,
+                                    "count": cnt,
+                                    "w_count": w_cnt,
+                                }
+                                for val, (cnt, w_cnt) in col_w_counts.items()
+                            )
         return tuple(out)
     counts = state.counts
     if counts is None:
         raise RuntimeError("request dimension state missing counts counter")
+    w_counts = state.w_counts
+    if w_counts is not None:
+        return tuple(
+            {
+                "dimension": dimension,
+                "value": value,
+                "bucket_start": bkt.isoformat(),
+                "count": count,
+                "w_count": w_counts[(dimension, value, bkt)],
+            }
+            for (dimension, value, bkt), count in counts.items()
+        )
     return tuple(
         {"dimension": dimension, "value": value, "bucket_start": bkt.isoformat(), "count": count}
         for (dimension, value, bkt), count in counts.items()
     )
 
 
-def compute_dimension_counts(domain: str, rows: tuple[Mapping[str, Any], ...]) -> tuple[dict[str, Any], ...]:
+def compute_dimension_counts(
+    domain: str,
+    rows: tuple[Mapping[str, Any], ...],
+    *,
+    emit_weighted: bool | None = None,
+) -> tuple[dict[str, Any], ...]:
     """Count occurrences of each configured dimension's value, per minute bucket."""
     if domain not in DIMENSIONS_BY_DOMAIN:
         raise ValueError(f"unsupported aggregate write domain: {domain}")
+    weighted = _weighted_rollups_write_enabled() if emit_weighted is None else emit_weighted
     dimensions = DIMENSIONS_BY_DOMAIN[domain]
     if domain == "request":
-        state = _init_request_dimension_state(len(rows))
+        state = _init_request_dimension_state(len(rows), emit_weighted=weighted)
         for row in rows:
             bkt = _bucket(row.get("timestamp"))
             if bkt is not None:
                 _accumulate_request_dimension_row(state, row, bkt)
         return _finalize_request_dimension_counts(state)
+    use_rum_weight = weighted and domain in ("rum_vitals", "rum_errors")
     if len(rows) >= 500:
         rows_by_bkt = defaultdict(list)
         for row in rows:
@@ -609,28 +699,65 @@ def compute_dimension_counts(domain: str, rows: tuple[Mapping[str, Any], ...]) -
         out: list[dict[str, Any]] = []
         for bkt, bkt_rows in rows_by_bkt.items():
             bkt_iso = bkt.isoformat()
-            for dimension, src_key in dim_pairs:
-                col_counts = Counter(
-                    s
-                    for r in bkt_rows
-                    if (v := r.get(src_key)) is not None and (s := (v if type(v) is str else str(v))) != ""
-                )
-                out.extend(
-                    {"dimension": dimension, "value": val, "bucket_start": bkt_iso, "count": cnt}
-                    for val, cnt in col_counts.items()
-                )
+            if not use_rum_weight:
+                for dimension, src_key in dim_pairs:
+                    col_counts = Counter(
+                        s
+                        for r in bkt_rows
+                        if (v := r.get(src_key)) is not None and (s := (v if type(v) is str else str(v))) != ""
+                    )
+                    out.extend(
+                        {"dimension": dimension, "value": val, "bucket_start": bkt_iso, "count": cnt}
+                        for val, cnt in col_counts.items()
+                    )
+            else:
+                row_weights = [rum_sample_weight(r) for r in bkt_rows]
+                for dimension, src_key in dim_pairs:
+                    col_w: dict[str, tuple[int, float]] = {}
+                    for r, w in zip(bkt_rows, row_weights, strict=True):
+                        v = r.get(src_key)
+                        if v is None:
+                            continue
+                        s = v if type(v) is str else str(v)
+                        if s == "":
+                            continue
+                        prev = col_w.get(s)
+                        if prev is None:
+                            col_w[s] = (1, w)
+                        else:
+                            col_w[s] = (prev[0] + 1, prev[1] + w)
+                    out.extend(
+                        {"dimension": dimension, "value": val, "bucket_start": bkt_iso, "count": cnt, "w_count": w_cnt}
+                        for val, (cnt, w_cnt) in col_w.items()
+                    )
         return tuple(out)
     counts: Counter[tuple[str, str, datetime]] = Counter()
+    w_counts: dict[tuple[str, str, datetime], float] = defaultdict(float)
     for row in rows:
         bkt = _bucket(row.get("timestamp"))
         if bkt is None:
             continue
+        w = rum_sample_weight(row) if use_rum_weight else 1.0
         for dimension in dimensions:
             v = row.get(_SOURCE_FIELD_OVERRIDES.get(dimension, dimension))
             if v is not None:
                 s = v if type(v) is str else str(v)
                 if s != "":
-                    counts[(dimension, s, bkt)] += 1
+                    key = (dimension, s, bkt)
+                    counts[key] += 1
+                    if use_rum_weight:
+                        w_counts[key] += w
+    if use_rum_weight:
+        return tuple(
+            {
+                "dimension": dimension,
+                "value": value,
+                "bucket_start": bkt.isoformat(),
+                "count": count,
+                "w_count": w_counts[(dimension, value, bkt)],
+            }
+            for (dimension, value, bkt), count in counts.items()
+        )
     return tuple(
         {"dimension": dimension, "value": value, "bucket_start": bkt.isoformat(), "count": count}
         for (dimension, value, bkt), count in counts.items()
@@ -643,6 +770,178 @@ _AGGREGATE_TABLES: dict[str, tuple[str, str]] = {
     "rum_errors_aggregate": ("rum_error_aggregates", "error_count"),
     "cmcd_aggregate": ("cmcd_aggregates", "event_count"),
 }
+_WEIGHTED_AGGREGATE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "request_aggregate": ("w_request_count",),
+    "rum_vitals_aggregate": ("w_event_count",),
+    "rum_errors_aggregate": ("w_error_count",),
+}
+_WEIGHTED_ORIGIN_COLUMNS: dict[str, tuple[str, ...]] = {
+    "origin_summary": (
+        "w_requests",
+        "w_misses",
+        "w_passes",
+        "w_origin_5xx",
+        "w_status_count",
+        "w_origin_bytes",
+        "w_latency_count",
+        "w_ttlb_count",
+        "w_overhead_count",
+        "w_origin_bytes_count",
+        "latency_sk_wf",
+        "ttlb_sk_wf",
+        "overhead_sk_wf",
+        "origin_bytes_sk_wf",
+    ),
+    "origin_dimensions": (
+        "w_requests",
+        "w_origin_5xx",
+        "w_origin_bytes",
+        "w_latency_count",
+        "latency_sk_wf",
+    ),
+    "performance_dimensions": (
+        "w_requests",
+        "w_latency_count",
+        "w_latency_sum_ms",
+        "latency_sk_wf",
+    ),
+    "performance_summary": (
+        "w_component_count",
+        "w_first_byte_count",
+        "w_last_byte_count",
+        "w_edge_processing_sum_ms",
+        "w_origin_wait_sum_ms",
+        "w_origin_download_sum_ms",
+        "w_client_download_sum_ms",
+        "w_ttl_lt_60s",
+        "w_ttl_1m_1h",
+        "w_ttl_1h_1d",
+        "w_ttl_gt_1d",
+    ),
+    "assets_dims": (
+        "w_requests",
+        "w_bytes",
+        "w_missing_ttl",
+        "w_missing_encoding",
+    ),
+    "assets_hotspots": (
+        "w_requests",
+        "w_bytes",
+        "w_ttl_sum",
+        "w_ttl_count",
+    ),
+    "security_dimensions": (
+        "w_requests",
+        "w_verified_count",
+        "w_impersonator_count",
+        "w_unverified_count",
+    ),
+    "network_dimensions": (
+        "w_requests",
+        "w_errors",
+        "w_tcp_rtt_count",
+        "w_ploss_count",
+        "w_bytes",
+        "w_cache_hits",
+        "w_cache_cacheable",
+        "w_delivery_rate_sum",
+        "w_delivery_rate_count",
+        "w_non_tq_count",
+        "w_retrans_pos_count",
+        "w_retrans_unverified_count",
+        "w_tcp_count",
+        "w_ttfb_count",
+        "w_tcp_rtt_sum",
+        "w_ploss_sum",
+        "tcp_rtt_sk_wf",
+        "ttfb_sk_wf",
+        "rtt_min_sk_wf",
+        "rtt_cong_sk_wf",
+        "rtt_var_sk_wf",
+        "throughput_sk_wf",
+    ),
+    "value_summary": (
+        "w_requests",
+        "w_hit_cnt",
+        "w_miss_cnt",
+        "w_pass_cnt",
+        "w_synth_cnt",
+        "w_origin_cnt",
+        "w_shield_hit",
+        "w_shield_cacheable",
+        "w_bandwidth_saved",
+        "w_total_bytes",
+        "w_sum_hit_elapsed",
+        "w_cnt_hit_elapsed",
+        "w_sum_miss_elapsed",
+        "w_cnt_miss_elapsed",
+        "w_waf_sample_cnt",
+        "w_waf_inspected",
+        "w_waf_blocked",
+        "w_waf_logged",
+        "w_waf_passed",
+        "w_waf_sig_cnt",
+        "w_proto_sample_cnt",
+        "w_http3_cnt",
+        "w_h2_cnt",
+        "w_h11_cnt",
+        "w_tls_sample_cnt",
+        "w_tls_cnt",
+        "w_ipv6_sample_cnt",
+        "w_ipv6_cnt",
+        "w_bot_requests",
+        "w_verified_bots",
+        "w_ua_cnt",
+        "w_elapsed_hist",
+    ),
+    "cmcd_summary": (
+        "w_events",
+        "w_bs_true_cnt",
+        "w_su_true_cnt",
+        "w_br_sum",
+        "w_br_cnt",
+        "w_bl_sum",
+        "w_bl_cnt",
+        "w_util_sum",
+        "w_util_cnt",
+        "w_bl_hist",
+        "w_mtp_hist",
+    ),
+    "cmcd_dims": (
+        "w_request_count",
+        "w_bs_true_cnt",
+        "w_br_sum",
+        "w_br_cnt",
+    ),
+    "cmcd_session_minute": (
+        "w_events",
+        "w_bs_true_cnt",
+        "w_br_sum_v",
+        "w_br_cnt_v",
+        "w_br_sum_all",
+        "w_br_cnt_all",
+        "w_bl_sum_v",
+        "w_bl_cnt_v",
+        "w_bl_sum_all",
+        "w_bl_cnt_all",
+        "w_mtp_hist_v",
+        "w_mtp_hist_all",
+    ),
+    "session_gap_buckets": ("w_b_reqs",),
+}
+_WEIGHTED_MAP_COLUMNS: frozenset[str] = frozenset(
+    {"w_elapsed_hist", "w_bl_hist", "w_mtp_hist", "w_mtp_hist_v", "w_mtp_hist_all"}
+)
+
+
+def _weighted_default(col: str) -> Any:
+    if col.endswith("_sk_wf"):
+        return []
+    if col in _WEIGHTED_MAP_COLUMNS:
+        return {}
+    return 0.0
+
+
 _ORIGIN_COLUMNS: dict[str, tuple[str, tuple[str, ...]]] = {
     "origin_summary": (
         "origin_minute_summary",
@@ -1001,7 +1300,14 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                 elif v2_write:
                     secondary_tables = (PERFORMANCE_DIMENSIONS_V2_TABLE,)
             time_col = "gap_bucket" if batch.domain == "session_gap_buckets" else "bucket_start"
-            columns = ["service_id", time_col, *metric_columns, "batch_id", "publication_state"]
+            weighted_cols = _WEIGHTED_ORIGIN_COLUMNS.get(batch.domain, ())
+            has_weighted = bool(weighted_cols) and (
+                bool(getattr(pre_encoded, "weighted", False))
+                if pre_encoded is not None
+                else any(col in row for row in batch.rows for col in weighted_cols)
+            )
+            effective_metric_columns = (*metric_columns, *weighted_cols) if has_weighted else metric_columns
+            columns = ["service_id", time_col, *effective_metric_columns, "batch_id", "publication_state"]
             if pre_encoded is None:
                 defaults: dict[str, Any] = (
                     {
@@ -1051,11 +1357,16 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                     if batch.domain == "network_dimensions"
                     else {}
                 )
+                if has_weighted:
+                    defaults = {**defaults, **{col: _weighted_default(col) for col in weighted_cols}}
                 mapped_rows = [
                     (
                         batch.service_id,
                         _bucket_start(row[time_col]),
-                        *(row[col] if col not in defaults else row.get(col, defaults[col]) for col in metric_columns),
+                        *(
+                            row[col] if col not in defaults else row.get(col, defaults[col])
+                            for col in effective_metric_columns
+                        ),
                         batch_uuid,
                         "visible",
                     )
@@ -1063,7 +1374,22 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                 ]
         else:
             table, metric_col = _AGGREGATE_TABLES[batch.domain]
-            columns = ["service_id", "bucket_start", "dimension", "value", metric_col, "batch_id", "publication_state"]
+            weighted_cols = _WEIGHTED_AGGREGATE_COLUMNS.get(batch.domain, ())
+            has_weighted = bool(weighted_cols) and (
+                bool(getattr(pre_encoded, "weighted", False))
+                if pre_encoded is not None
+                else any("w_count" in row for row in batch.rows)
+            )
+            columns = [
+                "service_id",
+                "bucket_start",
+                "dimension",
+                "value",
+                metric_col,
+                *(weighted_cols if has_weighted else ()),
+                "batch_id",
+                "publication_state",
+            ]
             if pre_encoded is None:
                 # Readers find the hours a half-written batch touches by these rows, so they must land before the rest.
                 ordered = sorted(batch.rows, key=lambda row: row["dimension"] not in ROLLUP_HOUR_DIMENSIONS)
@@ -1074,6 +1400,7 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                         str(row["dimension"]),
                         str(row["value"]),
                         int(row["count"]),
+                        *((float(row.get("w_count", row["count"])),) if has_weighted else ()),
                         batch_uuid,
                         "visible",
                     )

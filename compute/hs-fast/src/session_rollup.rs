@@ -1,6 +1,8 @@
 //! 30-minute session gap bucket encoder for `session_gap_buckets`.
 
-use crate::derived_rb::{finalize_derived_output, write_rb_dt_s, DerivedRbOutput, DigestWriter};
+use crate::derived_rb::{
+    finalize_derived_output_weighted, write_rb_dt_s, write_rb_f64, DerivedRbOutput, DigestWriter,
+};
 use crate::phase_b::parse_ch_ipv6_or_null;
 use crate::projections::format_bucket_iso;
 use crate::write_str;
@@ -15,6 +17,7 @@ struct GapBucketAcc {
     b_min_ms: i64,
     b_max_ms: i64,
     b_reqs: u64,
+    w_b_reqs: f64,
 }
 
 impl GapBucketAcc {
@@ -24,23 +27,26 @@ impl GapBucketAcc {
             b_min_ms: event_ms,
             b_max_ms: event_ms,
             b_reqs: 0,
+            w_b_reqs: 0.0,
         }
     }
 }
 
 pub(crate) struct SessionRollupAccumulator {
     buckets: AHashMap<GapBucketKey, GapBucketAcc>,
+    emit_weighted: bool,
 }
 
 impl SessionRollupAccumulator {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(emit_weighted: bool) -> Self {
         Self {
             buckets: AHashMap::new(),
+            emit_weighted,
         }
     }
 
     #[inline]
-    pub(crate) fn push_row(&mut self, client_ip: &str, ja4: &str, event_ms: i64) {
+    pub(crate) fn push_row(&mut self, client_ip: &str, ja4: &str, event_ms: i64, weight: f64) {
         let gap_bucket_ms = event_ms.div_euclid(GAP_BUCKET_MS) * GAP_BUCKET_MS;
         let (has_ip, ip_octets) = match parse_ch_ipv6_or_null(client_ip) {
             Some(octets) => (1u8, octets),
@@ -54,6 +60,9 @@ impl SessionRollupAccumulator {
         acc.b_min_ms = acc.b_min_ms.min(event_ms);
         acc.b_max_ms = acc.b_max_ms.max(event_ms);
         acc.b_reqs += 1;
+        if self.emit_weighted {
+            acc.w_b_reqs += weight;
+        }
     }
 
     pub(crate) fn finish(
@@ -85,6 +94,9 @@ impl SessionRollupAccumulator {
             rb.extend_from_slice(&acc.b_min_ms.to_le_bytes());
             rb.extend_from_slice(&acc.b_max_ms.to_le_bytes());
             rb.extend_from_slice(&acc.b_reqs.to_le_bytes());
+            if self.emit_weighted {
+                write_rb_f64(&mut rb, acc.w_b_reqs)?;
+            }
             rb.extend_from_slice(uuid_rb);
             rb.push(2u8);
 
@@ -96,12 +108,15 @@ impl SessionRollupAccumulator {
             dw.str_field("gap_bucket", &bkt_iso);
             dw.u64_field("has_ip", *has_ip as u64);
             dw.str_field("ja4", ja4);
+            if self.emit_weighted {
+                dw.f64_field("w_b_reqs", acc.w_b_reqs);
+            }
             dw.end_row();
 
             min_ms = min_ms.min(*gap_bucket_ms);
             max_ms = max_ms.max(*gap_bucket_ms);
         }
-        finalize_derived_output(
+        finalize_derived_output_weighted(
             "session_gap_buckets",
             dw,
             rb,
@@ -110,6 +125,7 @@ impl SessionRollupAccumulator {
             max_ms,
             None,
             zstd_level,
+            self.emit_weighted,
         )
     }
 }
@@ -141,15 +157,15 @@ mod tests {
 
     #[test]
     fn merges_within_30m_bucket_and_separates_missing_ip_from_unspecified_ipv6() {
-        let mut acc = SessionRollupAccumulator::new();
+        let mut acc = SessionRollupAccumulator::new(false);
         let base = 1_797_793_200_000i64; // 2026-12-20T19:00:00Z
-        acc.push_row("198.51.100.1", "t13d", base + 5_000);
-        acc.push_row("198.51.100.1", "t13d", base + 1_799_999);
-        acc.push_row("198.51.100.1", "t13d", base + 1_800_000);
-        acc.push_row("", "j-miss", base + 1_000);
-        acc.push_row("not-an-ip", "j-miss", base + 2_000);
-        acc.push_row("::", "j-miss", base + 3_000);
-        acc.push_row("2001:db8::1", "", base + 4_000);
+        acc.push_row("198.51.100.1", "t13d", base + 5_000, 1.0);
+        acc.push_row("198.51.100.1", "t13d", base + 1_799_999, 1.0);
+        acc.push_row("198.51.100.1", "t13d", base + 1_800_000, 1.0);
+        acc.push_row("", "j-miss", base + 1_000, 1.0);
+        acc.push_row("not-an-ip", "j-miss", base + 2_000, 1.0);
+        acc.push_row("::", "j-miss", base + 3_000, 1.0);
+        acc.push_row("2001:db8::1", "", base + 4_000, 1.0);
 
         let uuid_rb = [0x11u8; 16];
         let out = acc.finish("svc-1", &uuid_rb, 1).unwrap().unwrap();
@@ -243,5 +259,31 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn weighted_mode_accumulates_w_b_reqs_and_sets_weighted_flag() {
+        let mut acc = SessionRollupAccumulator::new(true);
+        let base = 1_797_793_200_000i64;
+        acc.push_row("198.51.100.1", "t13d", base + 1_000, 4.0);
+        acc.push_row("198.51.100.1", "t13d", base + 2_000, 2.5);
+        let uuid_rb = [0x22u8; 16];
+        let out = acc.finish("svc-w", &uuid_rb, 1).unwrap().unwrap();
+        assert!(out.weighted);
+        let raw = zstd::bulk::decompress(&out.zstd_blob, out.uncomp_bytes).unwrap();
+        let mut pos = 0usize;
+        assert_eq!(read_str(&raw, &mut pos), "svc-w");
+        pos += 4 + 1 + 16;
+        assert_eq!(read_str(&raw, &mut pos), "t13d");
+        pos += 8 + 8;
+        let b_reqs = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        let w_b_reqs = f64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        assert_eq!(b_reqs, 2);
+        assert_eq!(w_b_reqs, 6.5);
+        assert_eq!(&raw[pos..pos + 16], &uuid_rb);
+        assert_eq!(raw[pos + 16], 2);
+        assert_eq!(pos + 17, raw.len());
     }
 }
