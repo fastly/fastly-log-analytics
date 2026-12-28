@@ -114,13 +114,24 @@ class _Seed:
                 (f"{self.sid}:{key}", self.sid, domain, key, status, owner_manifest),
             )
 
-    def publication(self, batch_id: str, domain: str, *, status: str, age_hours: float = 2, rows: int = 5) -> None:
+    def publication(
+        self,
+        batch_id: str,
+        domain: str,
+        *,
+        status: str,
+        age_hours: float = 2,
+        rows: int = 5,
+        source_keys: tuple[str, ...] = (),
+    ) -> None:
+        visible_rows = rows if status == "visible" else 0
+        source_keys_json = json.dumps(sorted(source_keys)) if source_keys else None
         with self.control.transaction() as connection:
             connection.execute(
                 "INSERT INTO high_scale_publication_manifests (batch_id, service_id, domain, generation, batch_digest, "
-                "expected_rows, visible_rows, status, updated_at) VALUES (%s, %s, %s, '1', 'sha256:x', %s, %s, %s, "
-                "clock_timestamp() - make_interval(secs => %s))",
-                (batch_id, self.sid, domain, rows, rows if status == "visible" else 0, status, age_hours * 3600),
+                "expected_rows, visible_rows, status, source_keys_json, updated_at) VALUES (%s, %s, %s, '1', "
+                "'sha256:x', %s, %s, %s, %s, clock_timestamp() - make_interval(secs => %s))",
+                (batch_id, self.sid, domain, rows, visible_rows, status, source_keys_json, age_hours * 3600),
             )
 
     def status(self, batch_id: str) -> str:
@@ -2219,3 +2230,476 @@ def test_reaper_supersedes_duplicate_orphan_and_never_promotes_or_abandons(monke
 
     env_reaper = publication_reaper.reaper_from_environment(control, MagicMock())
     assert env_reaper is not None and env_reaper._duplicate_orphan_checker is not None
+
+
+class _RepublishedOrphan:
+    """A failed attempt over files a and b whose rows went out again as {a} and {b, c}, with ClickHouse receipts."""
+
+    ACCEPTED = {"raw/a": 3, "raw/b": 4, "raw/c": 5}
+    ATTEMPTS = {"orphan": ("raw/a", "raw/b"), "retry-1": ("raw/a",), "retry-2": ("raw/b", "raw/c")}
+    DERIVED = ("assets_dims", "value_summary")
+
+    def __init__(self, seed: _Seed) -> None:
+        self.seed = seed
+        self.receipts: dict[tuple[str, str, str], dict[str, object]] = {}
+        self.receipt_lookups = 0
+        for key, rows in self.ACCEPTED.items():
+            self.sql(
+                "INSERT INTO high_scale_source_objects (object_id, service_id, domain, object_key, checksum, "
+                "size_bytes, status, accepted_rows, discovered_at, updated_at) VALUES (%s, %s, 'request', %s, 'c', 1, "
+                "'appended', %s, clock_timestamp() - interval '3 hours', clock_timestamp() - interval '1 hour')",
+                (f"{seed.sid}:{key}", seed.sid, key, rows),
+            )
+        for attempt, keys in self.ATTEMPTS.items():
+            accepted = sum(self.ACCEPTED[key] for key in keys)
+            orphan = attempt == "orphan"
+            # The reaper supersedes the request row after its sources settle, so that row is newer than all of them.
+            self._publish(attempt, "request", "superseded" if orphan else "visible", 0.1 if orphan else 2, accepted)
+            for domain in self.DERIVED:
+                self._publish(attempt, domain, "pending" if orphan else "visible", 2.5 if orphan else 2, len(keys))
+
+    def _publish(self, attempt: str, domain: str, status: str, age_hours: float, rows: int) -> None:
+        batch_id = self.batch(attempt, domain)
+        self.seed.publication(
+            batch_id, domain, status=status, age_hours=age_hours, rows=rows, source_keys=self.ATTEMPTS[attempt]
+        )
+        visible = status == "visible"
+        self.receipts[self.ref(attempt, domain)] = {
+            "receipt_rows": 2 if visible else 1,
+            "visible_receipt_rows": 1 if visible else 0,
+            "latest_publication_state": "visible" if visible else "pending",
+            "latest_expected_rows": rows,
+            "latest_visible_rows": rows if visible else 0,
+            "latest_quorum_acked": 1 if visible else 0,
+        }
+
+    def batch(self, attempt: str, domain: str) -> str:
+        return publication_batch_id(f"{self.seed.sid}-{attempt}", "request", domain)
+
+    def ref(self, attempt: str, domain: str) -> tuple[str, str, str]:
+        return domain, "1", publication_batch_uuid(self.seed.sid, domain, "1", self.batch(attempt, domain))
+
+    def sql(self, statement: str, params: tuple[object, ...]) -> None:
+        with self.seed.control.transaction() as connection:
+            connection.execute(statement, params)
+
+    def set_publication(self, attempt: str, domain: str, assignment: str) -> None:
+        self.sql(
+            f"UPDATE high_scale_publication_manifests SET {assignment} WHERE batch_id=%s",
+            (self.batch(attempt, domain),),
+        )
+
+    def drop_publication(self, attempt: str, domain: str) -> None:
+        self.sql("DELETE FROM high_scale_publication_manifests WHERE batch_id=%s", (self.batch(attempt, domain),))
+
+    def set_source(self, key: str, assignment: str) -> None:
+        self.sql(
+            f"UPDATE high_scale_source_objects SET {assignment} WHERE service_id=%s AND object_key=%s",
+            (self.seed.sid, key),
+        )
+
+    def set_receipt(self, attempt: str, domain: str, **changes: object) -> None:
+        self.receipts[self.ref(attempt, domain)].update(changes)
+
+    def empty_the_orphans_sources(self) -> None:
+        """No accepted rows in files a and b, with every replacement still complete because it also carries c."""
+        for source in ("raw/a", "raw/b"):
+            self.set_source(source, "accepted_rows=0")
+        self.set_publication("orphan", "request", "expected_rows=0")
+        for domain in ("request", *self.DERIVED):
+            self.set_publication("retry-1", domain, 'source_keys_json=\'["raw/a", "raw/c"]\'')
+        for attempt in ("retry-1", "retry-2"):
+            self.set_publication(attempt, "request", "expected_rows=5, visible_rows=5")
+            self.set_receipt(attempt, "request", latest_expected_rows=5, latest_visible_rows=5)
+
+    def drop_receipt(self, attempt: str, domain: str) -> None:
+        del self.receipts[self.ref(attempt, domain)]
+
+    def lookup(self, service_id: str, refs: frozenset[tuple[str, str, str]]) -> dict[tuple[str, str, str], object]:
+        assert service_id == self.seed.sid
+        self.receipt_lookups += 1
+        return {ref: self.receipts[ref] for ref in refs if ref in self.receipts}
+
+    def reaper(self, **overrides: object) -> PublicationReaper:
+        options: dict[str, object] = {
+            "control": self.seed.control,
+            "visible_receipts": _no_receipts,
+            "zero_rows_checker": lambda _s, _d, _u: False,
+            "duplicate_orphan_checker": lambda _s, _d, _g, _u: False,
+            "publication_receipts": self.lookup,
+        }
+        return PublicationReaper(**{**options, **overrides})  # type: ignore[arg-type]
+
+    def statuses(self) -> dict[tuple[str, str], str]:
+        with self.seed.control.transaction(read_only=True) as connection:
+            by_batch = dict(
+                connection.execute(
+                    "SELECT batch_id, status FROM high_scale_publication_manifests WHERE service_id=%s",
+                    (self.seed.sid,),
+                ).fetchall()
+            )
+        names = {
+            self.batch(attempt, domain): (attempt, domain)
+            for attempt in self.ATTEMPTS
+            for domain in ("request", *self.DERIVED)
+        }
+        return {names[batch_id]: status for batch_id, status in by_batch.items()}
+
+
+def test_reaper_supersedes_derived_siblings_once_every_source_is_republished(seed) -> None:
+    orphan = _RepublishedOrphan(seed)
+    before = orphan.statuses()
+    settled = tuple(sorted(orphan.batch("orphan", domain) for domain in orphan.DERIVED))
+
+    dry = orphan.reaper().reap(seed.sid, apply=False, grace_seconds=300.0)
+    assert (dry.superseded, dry.applied, dry.kept) == (settled, 0, {})
+    assert orphan.statuses() == before
+    assert orphan.receipt_lookups == 1
+
+    applied = orphan.reaper().reap(seed.sid, apply=True, grace_seconds=300.0)
+    assert (applied.superseded, applied.applied) == (settled, 2)
+    assert applied.by_domain == {"assets_dims": 1, "value_summary": 1}
+    assert applied.abandoned == () and applied.reconciled == ()
+    assert orphan.statuses() == {**before, **{("orphan", domain): "superseded" for domain in orphan.DERIVED}}
+
+
+def _raise(*_args: object) -> object:
+    raise RuntimeError("lookup failed")
+
+
+@pytest.mark.parametrize(
+    "break_evidence",
+    [
+        pytest.param(lambda o: o.drop_publication("retry-1", "value_summary"), id="source-not-covered-in-domain"),
+        pytest.param(
+            lambda o: o.set_publication("retry-1", "value_summary", "status='pending'"), id="replacement-pending"
+        ),
+        pytest.param(
+            lambda o: o.set_publication("retry-1", "value_summary", "status='abandoned'"), id="replacement-abandoned"
+        ),
+        pytest.param(
+            lambda o: o.set_publication("retry-1", "value_summary", "expected_rows=2"), id="replacement-short"
+        ),
+        pytest.param(
+            lambda o: (
+                o.set_publication("retry-1", "value_summary", "expected_rows=0, visible_rows=0"),
+                o.set_receipt("retry-1", "value_summary", latest_expected_rows=0, latest_visible_rows=0),
+            ),
+            id="replacement-empty",
+        ),
+        pytest.param(
+            lambda o: o.set_publication("retry-1", "value_summary", "source_keys_json=NULL"),
+            id="replacement-without-sources",
+        ),
+        pytest.param(
+            lambda o: o.set_publication(
+                "retry-1", "value_summary", "updated_at=clock_timestamp() - interval '4 hours'"
+            ),
+            id="replacement-older-than-its-source",
+        ),
+        pytest.param(lambda o: o.drop_receipt("retry-1", "value_summary"), id="replacement-receipt-missing"),
+        pytest.param(
+            lambda o: o.set_receipt("retry-1", "value_summary", latest_publication_state="pending"),
+            id="replacement-receipt-pending",
+        ),
+        pytest.param(
+            lambda o: o.set_receipt("retry-1", "value_summary", latest_visible_rows=0),
+            id="replacement-receipt-visible-rows",
+        ),
+        pytest.param(
+            lambda o: o.set_receipt("retry-1", "value_summary", latest_expected_rows=2),
+            id="replacement-receipt-expected-rows",
+        ),
+        pytest.param(
+            lambda o: o.set_receipt("retry-1", "value_summary", latest_quorum_acked=0),
+            id="replacement-receipt-no-quorum",
+        ),
+        pytest.param(lambda o: o.drop_publication("retry-1", "request"), id="replacement-request-missing"),
+        pytest.param(
+            lambda o: o.set_publication("retry-1", "request", "status='pending'"), id="replacement-request-pending"
+        ),
+        pytest.param(
+            lambda o: o.set_publication("retry-1", "request", "visible_rows=2"), id="replacement-request-short"
+        ),
+        pytest.param(
+            lambda o: o.set_publication("retry-1", "request", "generation='2'"),
+            id="replacement-request-other-generation",
+        ),
+        pytest.param(
+            lambda o: (
+                o.set_publication(
+                    "retry-1", "request", 'source_keys_json=\'["raw/a", "raw/c"]\', expected_rows=8, visible_rows=8'
+                ),
+                o.set_receipt("retry-1", "request", latest_expected_rows=8, latest_visible_rows=8),
+            ),
+            id="replacement-request-other-sources",
+        ),
+        pytest.param(lambda o: o.drop_receipt("retry-1", "request"), id="replacement-request-receipt-missing"),
+        pytest.param(
+            lambda o: o.set_receipt("retry-1", "request", latest_visible_rows=2),
+            id="replacement-request-receipt-short",
+        ),
+        pytest.param(lambda o: o.set_source("raw/c", "accepted_rows=6"), id="replacement-does-not-match-ledger"),
+        pytest.param(
+            lambda o: o.sql("DELETE FROM high_scale_source_objects WHERE object_key=%s", ("raw/c",)),
+            id="replacement-source-untracked",
+        ),
+        pytest.param(lambda o: o.set_publication("orphan", "request", "status='pending'"), id="own-request-pending"),
+        pytest.param(
+            lambda o: (
+                o.set_publication("orphan", "request", "status='visible', visible_rows=7"),
+                o.set_publication("orphan", "request", "updated_at=clock_timestamp() - interval '2 hours'"),
+            ),
+            id="own-request-visible",
+        ),
+        pytest.param(
+            lambda o: o.set_publication("orphan", "request", "status='abandoned'"), id="own-request-abandoned"
+        ),
+        pytest.param(lambda o: o.drop_publication("orphan", "request"), id="own-request-missing"),
+        pytest.param(
+            lambda o: o.set_publication("orphan", "request", "expected_rows=6"), id="own-request-does-not-match-ledger"
+        ),
+        pytest.param(lambda o: o.empty_the_orphans_sources(), id="own-request-without-rows"),
+        pytest.param(
+            lambda o: o.set_publication("orphan", "request", "generation='2'"), id="own-request-other-generation"
+        ),
+        pytest.param(
+            lambda o: o.set_publication("orphan", "request", "source_keys_json='[\"raw/a\"]', expected_rows=3"),
+            id="own-request-other-sources",
+        ),
+        pytest.param(
+            lambda o: o.set_publication("orphan", "value_summary", "source_keys_json=NULL"), id="own-sources-unknown"
+        ),
+        pytest.param(lambda o: o.drop_receipt("orphan", "value_summary"), id="own-receipt-missing"),
+        pytest.param(
+            lambda o: o.set_receipt("orphan", "value_summary", receipt_rows=2, visible_receipt_rows=1),
+            id="own-receipt-was-visible",
+        ),
+        pytest.param(
+            lambda o: o.set_receipt("orphan", "value_summary", latest_visible_rows=1), id="own-receipt-visible-rows"
+        ),
+        pytest.param(
+            lambda o: o.set_receipt("orphan", "value_summary", latest_quorum_acked=1), id="own-receipt-quorum"
+        ),
+        pytest.param(
+            lambda o: o.set_receipt("orphan", "value_summary", latest_expected_rows=9),
+            id="own-receipt-expected-rows",
+        ),
+        pytest.param(
+            lambda o: o.set_receipt("orphan", "value_summary", visible_receipt_rows=None), id="own-receipt-malformed"
+        ),
+        pytest.param(lambda o: o.set_source("raw/a", "status='source_missing'"), id="source-lost"),
+        pytest.param(lambda o: o.set_source("raw/a", "status='claimed'"), id="source-still-claimed"),
+    ],
+)
+def test_reaper_keeps_derived_sibling_pending_without_full_republish_evidence(seed, break_evidence) -> None:
+    orphan = _RepublishedOrphan(seed)
+    break_evidence(orphan)
+
+    result = orphan.reaper().reap(seed.sid, apply=True, grace_seconds=300.0)
+
+    assert orphan.batch("orphan", "value_summary") not in result.superseded
+    assert orphan.statuses()[("orphan", "value_summary")] == "pending"
+    assert sum(result.kept.values()) >= 1 and result.abandoned == ()
+
+
+@pytest.mark.parametrize(
+    "break_evidence",
+    [
+        pytest.param(lambda o: o.drop_publication("retry-2", "value_summary"), id="not-covered"),
+        pytest.param(
+            lambda o: o.set_publication("orphan", "value_summary", "source_keys_json=NULL"), id="own-sources-unknown"
+        ),
+    ],
+)
+def test_reaper_judges_each_derived_domain_on_its_own_evidence(seed, break_evidence) -> None:
+    orphan = _RepublishedOrphan(seed)
+    break_evidence(orphan)
+
+    result = orphan.reaper().reap(seed.sid, apply=True, grace_seconds=300.0)
+
+    assert result.superseded == (orphan.batch("orphan", "assets_dims"),)
+    assert result.kept == {"clickhouse_rows_present": 1}
+    assert orphan.statuses()[("orphan", "value_summary")] == "pending"
+
+
+@pytest.mark.parametrize("failing", ["publications_sharing_sources", "source_accepted_rows", "receipts"])
+def test_reaper_keeps_derived_siblings_when_a_republish_lookup_fails(seed, monkeypatch, failing: str) -> None:
+    orphan = _RepublishedOrphan(seed)
+    overrides = {"publication_receipts": _raise} if failing == "receipts" else {}
+    if failing != "receipts":
+        monkeypatch.setattr(seed.control, failing, _raise)
+
+    result = orphan.reaper(**overrides).reap(seed.sid, apply=True, grace_seconds=300.0)
+
+    assert result.superseded == () and result.kept == {"clickhouse_rows_present": 2}
+    assert {orphan.statuses()[("orphan", domain)] for domain in orphan.DERIVED} == {"pending"}
+
+
+def test_reaper_never_settles_rum_publications_from_republished_siblings(seed, monkeypatch) -> None:
+    for domain in ("rum_vitals", "rum_vitals_aggregate"):
+        key = f"raw/{domain}"
+        _seed_source_object(seed, key, domain="rum_vitals", status="appended", age_seconds=7200.0)
+        seed.publication(f"{seed.sid}-{domain}", domain, status="pending", source_keys=(key,))
+        seed.publication(f"{seed.sid}-{domain}-retry", domain, status="visible", source_keys=(key,))
+    receipts = MagicMock()
+    related = MagicMock(return_value=[])
+    monkeypatch.setattr(seed.control, "publications_sharing_sources", related)
+    reaper = PublicationReaper(
+        control=seed.control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=lambda _s, _d, _u: False,
+        publication_receipts=receipts,
+    )
+
+    result = reaper.reap(seed.sid, apply=True, grace_seconds=300.0)
+
+    assert result.superseded == () and result.kept == {"clickhouse_rows_present": 2}
+    related.assert_not_called()
+    receipts.assert_not_called()
+
+
+def test_publications_sharing_sources_reads_each_source_window_and_older_superseded_requests(seed) -> None:
+    other = _Seed(seed.control, f"{seed.sid[:50]}-other")
+    for key, discovered, updated in (("raw/old", 50, 49), ("raw/new", 3, 1), ("raw/new-2", 2.5, 1)):
+        with seed.control.transaction() as connection:
+            connection.execute(
+                "INSERT INTO high_scale_source_objects (object_id, service_id, domain, object_key, checksum, "
+                "size_bytes, status, accepted_rows, discovered_at, updated_at) VALUES (%s, %s, 'request', %s, 'c', 1, "
+                "'appended', 7, clock_timestamp() - make_interval(secs => %s), "
+                "clock_timestamp() - make_interval(secs => %s))",
+                (f"{seed.sid}:{key}", seed.sid, key, discovered * 3600, updated * 3600),
+            )
+
+    def publish(owner: _Seed, name: str, domain: str, status: str, age_hours: float, *keys: str) -> None:
+        owner.publication(f"{seed.sid}-{name}", domain, status=status, age_hours=age_hours, rows=3, source_keys=keys)
+
+    try:
+        publish(seed, "old", "value_summary", "visible", 49.5, "raw/old")
+        publish(seed, "both-windows", "value_summary", "visible", 2, "raw/new", "raw/new-2", "raw/unrelated")
+        publish(seed, "twin", "request", "visible", 2, "raw/new")
+        publish(seed, "superseded-later", "request", "superseded", 0.5, "raw/old", "raw/new")
+        publish(seed, "between-windows", "value_summary", "visible", 20, "raw/new")
+        publish(seed, "other-key", "value_summary", "visible", 2, "raw/unrelated")
+        publish(seed, "other-domain", "assets_dims", "visible", 2, "raw/new")
+        publish(seed, "superseded-derived", "value_summary", "superseded", 2, "raw/new")
+        publish(seed, "pending", "value_summary", "pending", 2, "raw/new")
+        publish(seed, "no-keys", "value_summary", "visible", 2)
+        publish(other, "other-service", "value_summary", "visible", 2, "raw/new")
+        publish(other, "other-service-superseded", "request", "superseded", 2, "raw/new")
+
+        found = seed.control.publications_sharing_sources(
+            seed.sid, ("request", "value_summary"), ("raw/old", "raw/new", "raw/new-2")
+        )
+    finally:
+        other.cleanup()
+
+    assert sorted(row["batch_id"].removeprefix(f"{seed.sid}-") for row in found) == [
+        "both-windows",
+        "old",
+        "superseded-later",
+        "twin",
+    ]
+    assert next(row for row in found if row["batch_id"].endswith("both-windows")) == {
+        "batch_id": f"{seed.sid}-both-windows",
+        "domain": "value_summary",
+        "generation": "1",
+        "status": "visible",
+        "expected_rows": 3,
+        "visible_rows": 3,
+        "source_keys": ("raw/new", "raw/new-2", "raw/unrelated"),
+    }
+    assert seed.control.publications_sharing_sources(seed.sid, ("value_summary",), ()) == []
+    assert seed.control.source_accepted_rows(seed.sid, ("request",), ("raw/old", "raw/gone")) == {"raw/old": 7}
+    assert seed.control.source_accepted_rows(seed.sid, ("rum_vitals",), ("raw/old",)) == {}
+
+
+def test_worker_and_cli_reapers_settle_derived_siblings_from_real_clickhouse_receipts(
+    seed, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    chdb = pytest.importorskip("chdb.session")
+    orphan = _RepublishedOrphan(seed)
+    session = chdb.Session()
+    tables = (
+        "high_scale_batch_publications",
+        "request_facts",
+        "request_facts_v2",
+        "assets_minute_dims",
+        "value_minute_summary",
+    )
+    try:
+        for table in tables:
+            session.query(f"DROP TABLE IF EXISTS {table}")
+        _create_dup_orphan_chdb(session)
+        ts = "2026-12-01 12:00:00.000"
+        for domain in orphan.DERIVED:
+            table = publication_reaper._PUBLICATION_CLICKHOUSE_TABLES[domain]
+            session.query(
+                f"CREATE TABLE {table} (service_id String, batch_id UUID) ENGINE = MergeTree ORDER BY service_id"
+            )
+            session.query(f"INSERT INTO {table} VALUES ('{seed.sid}', '{orphan.ref('orphan', domain)[2]}')")
+
+        def insert_receipt(ref: tuple[str, str, str], sid: str, rows: int, state: str, version: int) -> None:
+            visible = state == "visible"
+            session.query(
+                "INSERT INTO high_scale_batch_publications VALUES "
+                f"('{ref[2]}', '{sid}', '{ref[0]}', '{ref[1]}', 'd', {rows}, {rows if visible else 0}, "
+                f"{int(visible)}, '{state}', {version}, '{ts}')"
+            )
+
+        for ref, receipt in orphan.receipts.items():
+            rows = int(str(receipt["latest_expected_rows"]))
+            insert_receipt(ref, seed.sid, rows, "pending", 1)
+            if receipt["latest_publication_state"] == "visible":
+                insert_receipt(ref, seed.sid, rows, "visible", 2)
+        client = _ChdbParamClient(session)
+        client.close = lambda: None  # type: ignore[attr-defined]
+
+        def from_environment(factory):
+            check = factory(client)
+            check._clickhouse_client = client
+            return lambda: check
+
+        monkeypatch.setattr(
+            publication_reaper,
+            "_visible_receipts_from_environment",
+            from_environment(publication_reaper.clickhouse_visible_receipts),
+        )
+        monkeypatch.setattr(
+            publication_reaper,
+            "_zero_rows_checker_from_environment",
+            from_environment(publication_reaper.clickhouse_batch_has_no_rows),
+        )
+        assert publication_reaper.main(["--service-id", seed.sid, "--grace-seconds", "300"]) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["applied"] == 0 and report["kept"] == {}
+        assert orphan.statuses()[("orphan", "value_summary")] == "pending"
+
+        env_reaper = publication_reaper.reaper_from_environment(seed.control, client)
+        assert env_reaper is not None
+        result = env_reaper.maybe_reap(seed.sid)
+        assert result is not None and result.by_domain == {"assets_dims": 1, "value_summary": 1}
+        assert orphan.statuses()[("orphan", "value_summary")] == "superseded"
+        for domain in orphan.DERIVED:
+            table = publication_reaper._PUBLICATION_CLICKHOUSE_TABLES[domain]
+            assert client.execute(f"SELECT count() AS n FROM {table}") == [{"n": 1}]
+
+        # Receipts that share the batch id but not the service, domain or generation must not count as evidence.
+        own = orphan.ref("orphan", "value_summary")
+        insert_receipt(own, "another-service", 2, "visible", 3)
+        insert_receipt(("cmcd", own[1], own[2]), seed.sid, 2, "visible", 3)
+        insert_receipt((own[0], "2", own[2]), seed.sid, 2, "visible", 3)
+        absent = ("value_summary", "1", "00000000-0000-0000-0000-000000000099")
+        lookup = publication_reaper.clickhouse_publication_receipts(client)
+        found = lookup(seed.sid, frozenset({own, orphan.ref("retry-1", "value_summary"), absent}))
+
+        def without_version_count(receipt):  # ClickHouse may merge a receipt's older versions away.
+            return {k: v for k, v in receipt.items() if k.startswith(("latest_", "visible_receipt"))}
+
+        assert {ref: without_version_count(row) for ref, row in found.items()} == {
+            ref: without_version_count(orphan.receipts[ref]) for ref in (own, orphan.ref("retry-1", "value_summary"))
+        }
+    finally:
+        for table in tables:
+            session.query(f"DROP TABLE IF EXISTS {table}")
+        session.close()

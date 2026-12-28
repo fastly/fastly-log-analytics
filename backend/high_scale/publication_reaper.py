@@ -7,6 +7,12 @@ replacement batches, then marks it ``superseded``. It only changes Postgres book
 receipts are never touched, so nothing becomes visible or hidden, and ``ClickHousePublication.publish`` refuses a
 superseded manifest so a late retry of the old batch can never double count.
 
+A failed attempt can leave rows in ClickHouse. Its ``request`` rows are matched to visible batches by event id, but
+most domains derived from ``request`` hold aggregates with no event id. A derived publication is superseded only after
+the ``request`` publication of the same attempt was, and only when every one of its sources is visible in the same
+domain under attempts whose row counts agree in Postgres, in ClickHouse and with the source ledger. Otherwise it stays
+pending.
+
 Run ``python -m backend.high_scale.publication_reaper --service-id SID`` for a dry run of the whole backlog; add
 ``--apply`` to write. The worker reaps only orphans younger than ``max_age_seconds`` on its own.
 
@@ -49,6 +55,9 @@ logger = logging.getLogger("backend.high_scale.publication_reaper")
 VisibleReceipts = Callable[[str, frozenset[str]], set[str]]
 ZeroRowsChecker = Callable[[str, str, str], bool]
 DuplicateOrphanChecker = Callable[[str, str, str, str], bool]
+# (domain, generation, ClickHouse batch uuid)
+PublicationRef = tuple[str, str, str]
+PublicationReceipts = Callable[[str, AbstractSet[PublicationRef]], Mapping[PublicationRef, Mapping[str, Any]]]
 
 _MAX_DUPLICATE_ORPHAN_ROWS = 100_000
 _NIL_EVENT_ID = "00000000-0000-0000-0000-000000000000"
@@ -244,6 +253,61 @@ def _is_int(value: Any) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+_RECEIPT_COLUMNS = (
+    "count() AS receipt_rows, "
+    "countIf(publication_state = 'visible') AS visible_receipt_rows, "
+    "argMax(publication_state, manifest_version) AS latest_publication_state, "
+    "argMax(expected_rows, manifest_version) AS latest_expected_rows, "
+    "argMax(visible_rows, manifest_version) AS latest_visible_rows, "
+    "argMax(quorum_acked, manifest_version) AS latest_quorum_acked "
+)
+
+
+def _receipt_never_visible(receipt: Mapping[str, Any]) -> bool:
+    receipt_count = receipt.get("receipt_rows")
+    zero_counts = [receipt.get(c) for c in ("visible_receipt_rows", "latest_visible_rows", "latest_quorum_acked")]
+    return (
+        _is_int(receipt_count)
+        and receipt_count >= 1
+        and receipt.get("latest_publication_state") == "pending"
+        and all(_is_int(count) and count == 0 for count in zero_counts)
+    )
+
+
+def _receipt_visible_in_full(receipt: Mapping[str, Any], rows: int) -> bool:
+    counts = [receipt.get(c) for c in ("latest_expected_rows", "latest_visible_rows")]
+    quorum_acked = receipt.get("latest_quorum_acked")
+    return (
+        receipt.get("latest_publication_state") == "visible"
+        and _is_int(quorum_acked)
+        and quorum_acked == 1
+        and all(_is_int(count) and count == rows for count in counts)
+    )
+
+
+def clickhouse_publication_receipts(client: Any) -> PublicationReceipts:
+    """Read every version of each publication's ClickHouse receipt; one with no receipt is absent from the result."""
+
+    def receipts(service_id: str, refs: AbstractSet[PublicationRef]) -> dict[PublicationRef, Mapping[str, Any]]:
+        ordered = sorted((domain, generation, str(uuid.UUID(uid))) for domain, generation, uid in refs)
+        found: dict[PublicationRef, Mapping[str, Any]] = {}
+        for start in range(0, len(ordered), _VISIBLE_RECEIPTS_CHUNK_SIZE):
+            chunk = ordered[start : start + _VISIBLE_RECEIPTS_CHUNK_SIZE]
+            names = {value: f"v_{i}" for i, value in enumerate(sorted({v for d, g, _ in chunk for v in (d, g)}))}
+            keys = ", ".join(f"({{{names[d]}:String}}, {{{names[g]}:String}}, '{uid}')" for d, g, uid in chunk)
+            rows = client.execute(
+                f"SELECT domain, generation, batch_id, {_RECEIPT_COLUMNS}"
+                "FROM high_scale_batch_publications "
+                f"WHERE service_id={{service_id:String}} AND (domain, generation, batch_id) IN ({keys}) "
+                "GROUP BY domain, generation, batch_id",
+                {"service_id": service_id, **{name: value for value, name in names.items()}},
+            )
+            found.update({(str(r["domain"]), str(r["generation"]), str(r["batch_id"])): r for r in rows})
+        return found
+
+    return receipts
+
+
 def clickhouse_batch_is_duplicate_orphan(
     client: Any, *, max_rows: int = _MAX_DUPLICATE_ORPHAN_ROWS
 ) -> DuplicateOrphanChecker:
@@ -257,11 +321,7 @@ def clickhouse_batch_is_duplicate_orphan(
             return False
         uid = str(uuid.UUID(batch_uuid))
         receipt_rows = client.execute(
-            "SELECT count() AS receipt_rows, "
-            "countIf(publication_state = 'visible') AS visible_receipt_rows, "
-            "argMax(publication_state, manifest_version) AS latest_publication_state, "
-            "argMax(visible_rows, manifest_version) AS latest_visible_rows, "
-            "argMax(quorum_acked, manifest_version) AS latest_quorum_acked "
+            f"SELECT {_RECEIPT_COLUMNS}"
             "FROM high_scale_batch_publications "
             "WHERE service_id={service_id:String} AND domain='request' "
             "AND generation={generation:String} AND batch_id={batch_id:String}",
@@ -269,22 +329,7 @@ def clickhouse_batch_is_duplicate_orphan(
         )
         if not isinstance(receipt_rows, list) or len(receipt_rows) != 1 or not isinstance(receipt_rows[0], dict):
             return False
-        receipt = receipt_rows[0]
-        receipt_count = receipt.get("receipt_rows")
-        visible_receipt_rows = receipt.get("visible_receipt_rows")
-        visible_rows = receipt.get("latest_visible_rows")
-        quorum_acked = receipt.get("latest_quorum_acked")
-        if (
-            not _is_int(receipt_count)
-            or receipt_count < 1
-            or not _is_int(visible_receipt_rows)
-            or visible_receipt_rows != 0
-            or receipt.get("latest_publication_state") != "pending"
-            or not _is_int(visible_rows)
-            or visible_rows != 0
-            or not _is_int(quorum_acked)
-            or quorum_acked != 0
-        ):
+        if not _receipt_never_visible(receipt_rows[0]):
             return False
 
         saw_any_rows = False
@@ -371,6 +416,7 @@ class PublicationReaper:
         visible_receipts: VisibleReceipts,
         zero_rows_checker: ZeroRowsChecker | None = None,
         duplicate_orphan_checker: DuplicateOrphanChecker | None = None,
+        publication_receipts: PublicationReceipts | None = None,
         grace_seconds: float = 3600.0,
         max_age_seconds: float | None = None,
         interval_seconds: float = 600.0,
@@ -381,6 +427,7 @@ class PublicationReaper:
         self._visible_receipts = visible_receipts
         self._zero_rows_checker = zero_rows_checker
         self._duplicate_orphan_checker = duplicate_orphan_checker
+        self._publication_receipts = publication_receipts
         self.grace_seconds = grace_seconds
         self.max_age_seconds = max_age_seconds
         self._interval_seconds = interval_seconds
@@ -534,6 +581,98 @@ class PublicationReaper:
                 extra={"service_id": service_id, "domain": domain, "batch_id": batch_id, "batch_uuid": batch_uuid},
             )
         return matched
+
+    def _republished_siblings(self, service_id: str, candidates: Mapping[str, Mapping[str, Any]]) -> frozenset[str]:
+        """The candidates derived from ``request`` whose every source is visible again in the same domain."""
+        siblings = {
+            batch_id: info
+            for batch_id, info in candidates.items()
+            if info["domain"] != "request"
+            and _PUBLICATION_SOURCE_DOMAINS.get(info["domain"]) == ("request",)
+            and info.get("source_keys")
+        }
+        if self._publication_receipts is None or not siblings:
+            return frozenset()
+        try:
+            republished = self._prove_republished_siblings(service_id, siblings, self._publication_receipts)
+        except Exception:
+            logger.warning(
+                "high-scale publication reaper republished-sibling check failed",
+                extra={"service_id": service_id, "batches": len(siblings)},
+                exc_info=True,
+            )
+            return frozenset()
+        if republished:
+            logger.info(
+                "high-scale publication reaper matched republished derived batches",
+                extra={"service_id": service_id, "batch_ids": sorted(republished)},
+            )
+        return republished
+
+    def _prove_republished_siblings(
+        self, service_id: str, siblings: Mapping[str, Mapping[str, Any]], read_receipts: PublicationReceipts
+    ) -> frozenset[str]:
+        related = self._control.publications_sharing_sources(
+            service_id,
+            sorted({"request", *(info["domain"] for info in siblings.values())}),
+            sorted({key for info in siblings.values() for key in info["source_keys"]}),
+        )
+        accepted = self._control.source_accepted_rows(
+            service_id, ("request",), sorted({key for row in related for key in row["source_keys"]})
+        )
+
+        def attempt(row: Mapping[str, Any]) -> tuple[str, frozenset[str]]:
+            # One publish call gives every domain of an attempt the same generation and sources.
+            return row["generation"], frozenset(row["source_keys"])
+
+        def ref(batch_id: str, row: Mapping[str, Any]) -> PublicationRef:
+            domain, generation = row["domain"], row["generation"]
+            return domain, generation, publication_batch_uuid(service_id, domain, generation, batch_id)
+
+        def matches_ledger(row: Mapping[str, Any]) -> bool:
+            keys = frozenset(row["source_keys"])
+            return keys <= accepted.keys() and row["expected_rows"] == sum(accepted[key] for key in keys) > 0
+
+        settled_attempts = {
+            attempt(row)
+            for row in related
+            if row["domain"] == "request" and row["status"] == "superseded" and matches_ledger(row)
+        }
+        orphans = {batch_id: info for batch_id, info in siblings.items() if attempt(info) in settled_attempts}
+        if not orphans:
+            return frozenset()
+
+        visible = [
+            row for row in related if row["status"] == "visible" and row["visible_rows"] == row["expected_rows"] > 0
+        ]
+        receipts = read_receipts(
+            service_id,
+            frozenset(
+                {ref(batch_id, info) for batch_id, info in orphans.items()}
+                | {ref(row["batch_id"], row) for row in visible}
+            ),
+        )
+        confirmed = [
+            row
+            for row in visible
+            if _receipt_visible_in_full(receipts.get(ref(row["batch_id"], row), {}), row["visible_rows"])
+        ]
+        complete_attempts = {attempt(row) for row in confirmed if row["domain"] == "request" and matches_ledger(row)}
+        covered: dict[str, set[str]] = {}
+        for row in confirmed:
+            if attempt(row) in complete_attempts:
+                covered.setdefault(row["domain"], set()).update(row["source_keys"])
+
+        republished = set()
+        for batch_id, info in orphans.items():
+            receipt = receipts.get(ref(batch_id, info), {})
+            if (
+                set(info["source_keys"]) <= covered.get(info["domain"], set())
+                and _receipt_never_visible(receipt)
+                and receipt.get("latest_expected_rows") == info["expected_rows"]
+            ):
+                republished.add(batch_id)
+        return frozenset(republished)
 
     def _has_zero_clickhouse_rows(self, service_id: str, domain: str, generation: str, batch_id: str) -> bool:
         if self._zero_rows_checker is None:
@@ -840,9 +979,19 @@ class PublicationReaper:
                 service_id,
                 [(batch_id, info["domain"], info["generation"]) for batch_id, info, _disp in zero_row_checks],
             )
+            republished_siblings = self._republished_siblings(
+                service_id,
+                {
+                    batch_id: info
+                    for batch_id, info, disposition in zero_row_checks
+                    if disposition == "supersede" and batch_id not in zero_row_batches
+                },
+            )
             for batch_id, info, disposition in zero_row_checks:
                 if batch_id not in zero_row_batches:
-                    if self._is_duplicate_orphan(service_id, info["domain"], info["generation"], batch_id):
+                    if batch_id in republished_siblings or self._is_duplicate_orphan(
+                        service_id, info["domain"], info["generation"], batch_id
+                    ):
                         direct_proven.append(batch_id)
                     else:
                         kept["clickhouse_rows_present"] += 1
@@ -964,6 +1113,7 @@ def reaper_from_environment(control: Any, clickhouse: Any) -> PublicationReaper 
         visible_receipts=clickhouse_visible_receipts(clickhouse),
         zero_rows_checker=clickhouse_batch_has_no_rows(clickhouse),
         duplicate_orphan_checker=clickhouse_batch_is_duplicate_orphan(clickhouse),
+        publication_receipts=clickhouse_publication_receipts(clickhouse),
         grace_seconds=float(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_GRACE_SECONDS", "300")),
         max_age_seconds=float(raw_max_age) if raw_max_age else None,
         interval_seconds=float(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_INTERVAL_SECONDS", "60")),
@@ -1011,6 +1161,7 @@ def _main(argv: Sequence[str] | None) -> int:
             duplicate_orphan_checker=(
                 clickhouse_batch_is_duplicate_orphan(zero_client) if zero_client is not None else None
             ),
+            publication_receipts=(clickhouse_publication_receipts(zero_client) if zero_client is not None else None),
         )
         by_domain: Counter[str] = Counter()
         abandoned_by_domain: Counter[str] = Counter()

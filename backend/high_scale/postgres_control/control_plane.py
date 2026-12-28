@@ -1882,6 +1882,67 @@ class PostgresControlPlane:
             ).fetchall()
         return {str(r[0]): str(r[1]) for r in rows}
 
+    def source_accepted_rows(
+        self, service_id: str, source_domains: Sequence[str], object_keys: Sequence[str]
+    ) -> dict[str, int]:
+        """Return ``{object_key: accepted_rows}`` for ``object_keys`` tracked in ``source_domains``."""
+        _require_text(service_id, "service_id")
+        keys = sorted({str(k) for k in object_keys if k})
+        if not source_domains or not keys:
+            return {}
+        with self.transaction(read_only=True) as connection:
+            rows = connection.execute(
+                "SELECT object_key, accepted_rows FROM high_scale_source_objects "
+                "WHERE service_id=%s AND domain = ANY(%s) AND object_key = ANY(%s)",
+                (service_id, list(source_domains), keys),
+            ).fetchall()
+        return {str(r[0]): int(r[1]) for r in rows}
+
+    def publications_sharing_sources(
+        self, service_id: str, domains: Sequence[str], object_keys: Sequence[str]
+    ) -> list[dict[str, Any]]:
+        """Visible publications in ``domains``, and superseded ``request`` ones, built from any of ``object_keys``.
+
+        A source turns durable only after its publications are visible, so the visible ones were last updated between
+        the source's discovery and its last update. Reading only those windows keeps this off the full history. A
+        ``request`` publication can be superseded long after its sources settle, so that status is read in full.
+        """
+        _require_text(service_id, "service_id")
+        keys = sorted({str(k) for k in object_keys if k})
+        wanted = sorted({str(d) for d in domains if d})
+        if not wanted or not keys:
+            return []
+        columns = "batch_id, domain, generation, status, expected_rows, visible_rows, source_keys_json"
+        with self.transaction(read_only=True) as connection:
+            # Compiling this query takes longer than running it.
+            connection.execute("SET LOCAL jit = off")
+            # OFFSET 0 keeps the planner on one index range per domain and window; joined directly, it scans the table.
+            rows = connection.execute(
+                "WITH source_windows AS MATERIALIZED ("
+                "SELECT unnest(range_agg(tstzrange(discovered_at, updated_at, '[]'))) AS span "
+                "FROM high_scale_source_objects WHERE service_id=%s AND object_key = ANY(%s)) "
+                "SELECT p.* FROM source_windows w CROSS JOIN unnest(%s::text[]) AS d(domain) CROSS JOIN LATERAL ("
+                f"SELECT {columns} FROM high_scale_publication_manifests m "
+                "WHERE m.service_id=%s AND m.domain = d.domain AND m.status='visible' "
+                "AND m.updated_at BETWEEN lower(w.span) AND upper(w.span) "
+                "AND m.source_keys_json::jsonb ?| %s OFFSET 0) p "
+                f"UNION ALL SELECT {columns} FROM high_scale_publication_manifests "
+                "WHERE service_id=%s AND domain='request' AND status='superseded' AND source_keys_json::jsonb ?| %s",
+                (service_id, keys, wanted, service_id, keys, service_id, keys),
+            ).fetchall()
+        return [
+            {
+                "batch_id": str(r[0]),
+                "domain": str(r[1]),
+                "generation": str(r[2]),
+                "status": str(r[3]),
+                "expected_rows": int(r[4]),
+                "visible_rows": int(r[5]),
+                "source_keys": tuple(str(k) for k in json.loads(r[6])),
+            }
+            for r in rows
+        ]
+
     def all_sources_durable(
         self, service_id: str, source_domains: str | Sequence[str], object_keys: Sequence[str]
     ) -> bool:
