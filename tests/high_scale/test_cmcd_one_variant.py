@@ -1,0 +1,157 @@
+"""Computing only the metric variant the streaming page reads must not change the page."""
+
+from __future__ import annotations
+
+import random
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+
+from backend.core.clickhouse.constants import MATERIALIZED_CMCD_COLS
+from backend.high_scale import cmcd as hs_cmcd
+from backend.models.analytics import CmcdRequest
+from tests.high_scale._ch_test_helpers import make_ch_test_service
+from tests.high_scale.test_cmcd_rollup import (
+    _ALL_SECTIONS,
+    _ch_literal,
+    _ChdbClient,
+    _insert_publication,
+    _isolated_chdb,
+    _stub_and_clear,  # noqa: F401
+)
+
+pytestmark = pytest.mark.no_postgres
+
+_BASE = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+_BATCH = "00000000-0000-0000-0000-0000000000a1"
+_HIDDEN_BATCH = "00000000-0000-0000-0000-0000000000a2"
+_TIMESERIES = {"sessions_ts", "buffer_health_ts", "bitrate_ts", "throughput_ts", "startup_ts"}
+_SERVICES = {
+    "mixed": ["v", "v", "v", "a", "m", ""],
+    "untyped": [""],
+    "no-video": ["a", "m", ""],
+    "untyped-except-hidden": [""],
+    "typed-only-in-fr": [""],
+}
+
+
+def _seed(db: Any, service_id: str, object_types: list[str]) -> None:
+    rng = random.Random(service_id)
+    values: list[str] = []
+
+    def add(country: str, cmcd: dict[str, str], asn: int | None, batch: str = _BATCH) -> None:
+        pairs = ", ".join(f"{_ch_literal(k, 'String')}, {_ch_literal(v, 'String')}" for k, v in cmcd.items())
+        ts = _BASE + timedelta(milliseconds=rng.randrange(0, 1_800_000))
+        values.append(
+            f"('{service_id}', generateUUIDv4(), generateUUIDv4(), {_ch_literal(ts, 'String')}, '{batch}', 'visible', "
+            f"map({pairs}), '{country}', {'NULL' if asn is None else asn})"
+        )
+
+    for _ in range(900):
+        cmcd = {"sid": f"s{rng.randrange(60)}"}
+        for key, choices in {
+            "ot": object_types,
+            "cid": ["", "c1", "c2", "c3", "c4", "é'x"],
+            "br": ["", "0", "800", "2400.5", "4999", "5000", "12000"],
+            "bl": ["", "0", "1500", "20300", "33.25"],
+            "mtp": ["", "900", "7200", "25000.5", "48000"],
+            "tb": ["", "0", "6000", "12000"],
+            "bs": ["", "1", "0"],
+            "su": ["", "1", "0"],
+            "sf": ["", "h", "d"],
+            "st": ["", "v", "l"],
+        }.items():
+            if value := rng.choice(choices):
+                cmcd[key] = value
+        add(rng.choice(["US", "DE", "BR", "JP", ""]), cmcd, rng.choice([None, 0, 1, 7922, 13335, 4294967295]))
+    if service_id == "untyped-except-hidden":
+        add("US", {"sid": "s1", "ot": "v", "mtp": "1", "br": "1", "bl": "1"}, 1, _HIDDEN_BATCH)
+    if service_id == "typed-only-in-fr":
+        add("FR", {"sid": "s1", "ot": "v", "mtp": "1", "br": "1", "bl": "1"}, 1)
+    db.query(
+        "INSERT INTO cmcd_projection_facts (service_id, projection_key, request_event_id, event_timestamp, batch_id, "
+        f"publication_state, cmcd, country, asn) VALUES {', '.join(values)}"
+    )
+    _insert_publication(db, service_id, "cmcd", _BATCH)
+    _insert_publication(db, service_id, "cmcd", _HIDDEN_BATCH, state="pending")
+
+
+class _MaterializedClient(_ChdbClient):
+    def ready_materialized_cmcd_cols(self) -> frozenset[str]:
+        return MATERIALIZED_CMCD_COLS
+
+
+@pytest.fixture(scope="module")
+def seeded_db() -> Iterator[Any]:
+    with _isolated_chdb() as (db, _):
+        for service_id, object_types in _SERVICES.items():
+            _seed(db, service_id, object_types)
+        yield db
+
+
+@pytest.fixture(autouse=True)
+def _live_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+    monkeypatch.setattr(hs_cmcd, "_is_live_clickhouse_client", lambda _client: True)
+
+
+def _page(
+    client: _ChdbClient, service_id: str, sections: set[str] | None, top_n: int = 10, **filters: Any
+) -> dict[str, Any]:
+    result = hs_cmcd._cmcd_aggregates_compute(
+        make_ch_test_service(client, service_id, b"s" * 32),
+        CmcdRequest(bucket_seconds=300, top_n=top_n, filters=filters),
+        _BASE.isoformat(),
+        (_BASE + timedelta(minutes=30)).isoformat(),
+        sections,
+        False,
+        allow_sampling=False,
+    )
+    result.pop("section_timings", None)
+    return result
+
+
+@pytest.mark.parametrize("service_id", list(_SERVICES))
+@pytest.mark.parametrize(
+    "sections",
+    [
+        None,
+        _ALL_SECTIONS - {"overview"},
+        _ALL_SECTIONS - _TIMESERIES,
+        {"overview", "sessions_ts"},
+        {"rebuffer_by_country", "rebuffer_by_asn"},
+        {"rebuffer_by_country", "top_content", "session_duration_dist", "throughput_ts"},
+        {"top_content", "rebuffer_by_asn", "bitrate_ts"},
+        {"startup_ts"},
+    ],
+    ids=["all", "no-overview", "no-timeseries", "overview", "country-asn", "country-content", "content-asn", "startup"],
+)
+@pytest.mark.parametrize("top_n", [2, 10])
+def test_page_matches_the_two_variant_queries(
+    seeded_db: Any, service_id: str, sections: set[str] | None, top_n: int
+) -> None:
+    client = _MaterializedClient(seeded_db)
+    page = _page(client, service_id, sections, top_n)
+
+    assert page == _page(_ChdbClient(seeded_db), service_id, sections, top_n)
+    assert page["has_data"] is True
+
+
+def test_country_filter_decides_the_variant_within_the_filtered_events(seeded_db: Any) -> None:
+    for country in ("US", "FR"):
+        page = _page(_MaterializedClient(seeded_db), "typed-only-in-fr", None, country=[country])
+        assert page == _page(_ChdbClient(seeded_db), "typed-only-in-fr", None, country=[country])
+        assert page["overview"]["median_throughput"] is not None
+
+
+def test_each_digest_is_computed_once(seeded_db: Any) -> None:
+    client = _MaterializedClient(seeded_db)
+    _page(client, "mixed", None)
+    sql = {
+        name: q for q, _ in client.calls for name in ("timeseries", "sessions_and_breakdowns") if f"cmcd:{name}" in q
+    }
+
+    assert sql["timeseries"].count("TDigest") == 2
+    assert sql["sessions_and_breakdowns"].count("TDigest") == 1

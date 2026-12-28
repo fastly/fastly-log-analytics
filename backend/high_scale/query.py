@@ -7699,15 +7699,140 @@ def _cf_read_expr(key: str, *, qual_prefix: str = "", table: str | None = None) 
     return f"{qual_prefix}`_cf_{key}`"
 
 
+def _promoted_cf_text_expr(key: str, *, table: str, qual_prefix: str = "") -> str:
+    expr = _cf_read_expr(key, qual_prefix=qual_prefix, table=table)
+    return expr if table == REQUEST_FACTS_V2_TABLE and v2_typed_cf_string_expr(key) is not None else f"toString({expr})"
+
+
 def _promoted_cf_merged_expr(ready_keys: frozenset[str], *, table: str | None = None) -> str:
     target = request_facts_read_table() if table is None else table
-    pairs = ", ".join(
-        f"{_literal(key)}, "
-        f"{_cf_read_expr(key, table=target) if target == REQUEST_FACTS_V2_TABLE and v2_typed_cf_string_expr(key) is not None else f'toString(`_cf_{key}`)'}"
-        for key in sorted(ready_keys)
-    )
+    pairs = ", ".join(f"{_literal(key)}, {_promoted_cf_text_expr(key, table=target)}" for key in sorted(ready_keys))
     # Right operand wins in ClickHouse mapUpdate, preserving explicit entries (including '' null markers).
     return f"mapUpdate(mapFilter((_cf_k, _cf_v) -> _cf_v != '', map({pairs})), custom_fields)"
+
+
+_PAGE_ROWS_NAME = "__fla_page_rows"
+_PAGE_ITEM = rf"(?:{_IDENT} \. )?(?:\*|{_IDENT})"
+_PAGE_HEAD_RE = re.compile(
+    rf"(?i:SELECT) (?P<items>{_PAGE_ITEM}(?: , {_PAGE_ITEM})*) (?i:FROM) (?P<table>{_IDENT})"
+    rf"(?:(?: (?i:AS))? (?P<alias>{_IDENT}))?"
+)
+_PAGE_ORDER_COL = rf"(?:{_IDENT} \. )?event_timestamp"
+_PAGE_TAIL_RE = re.compile(
+    rf"(?i:ORDER BY) toStartOfHour \( {_PAGE_ORDER_COL} \) (?i:DESC) , {_PAGE_ORDER_COL} (?i:DESC)"
+    r" (?i:LIMIT) (?P<limit>[0-9]{1,9})(?: (?i:OFFSET) (?P<offset>[0-9]{1,9}))?"
+)
+_PAGE_WHERE_UNSUPPORTED = _FROM_EXIT_KEYWORDS | {"SELECT", "FROM", "JOIN", "WITH", "OVER", "ARRAYJOIN", "UNNEST"}
+
+
+def _page_where_sql(
+    tokens: list[tuple[str, str]], ready_keys: frozenset[str], *, table: str, qualifier: str
+) -> str | None:
+    """The WHERE tokens restated on the base table's own columns, or None when that isn't provably equivalent."""
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    sig = [i for i, (kind, _) in enumerate(tokens) if kind not in ("WS", "COMMENT")]
+    text = [tokens[i][1] for i in sig]
+    replaced: dict[int, tuple[int, str]] = {}
+    for pos, tok_i in enumerate(sig):
+        kind, tok = tokens[tok_i]
+        if kind != "IDENT":
+            continue
+        if tok.startswith("_") or tok.upper() in _PAGE_WHERE_UNSUPPORTED:
+            return None
+        qualified = pos >= 2 and text[pos - 1] == "."
+        if text[pos + 1 : pos + 2] == ["."] and tok != qualifier:
+            return None
+        prefix = f"{qualifier}." if qualified else ""
+        start = pos - 2 if qualified else pos
+        if is_v2 and tok == "client_ip":
+            replaced[sig[start]] = (
+                tok_i,
+                REQUEST_FACTS_V2_CLIENT_IP_SQL.replace("(client_ip)", f"({prefix}client_ip)"),
+            )
+        if tok.lower() != "custom_fields":
+            continue
+        after = text[pos + 1 : pos + 4]
+        if len(after) != 3 or tokens[sig[pos + 2]][0] != "STR":
+            return None
+        fn = "arrayElement"
+        if (after[0], after[2]) == (",", ")") and start >= 2 and text[start - 1] == "(":
+            fn = text[start - 2]
+            start -= 2
+        elif (after[0], after[2]) != ("[", "]"):
+            return None
+        if tok != "custom_fields" or fn not in ("arrayElement", "mapContains"):
+            return None
+        key = after[1][1:-1]
+        if key not in ready_keys:
+            continue
+        promoted = _promoted_cf_text_expr(key, table=table, qual_prefix=prefix)
+        has_entry = f"mapContains({prefix}custom_fields, '{key}')"
+        replaced[sig[start]] = (
+            sig[pos + 3],
+            f"({has_entry} OR {promoted} != '')"
+            if fn == "mapContains"
+            else f"if({has_entry}, {prefix}custom_fields['{key}'], {promoted})",
+        )
+    parts: list[str] = []
+    skip_until = -1
+    for i, (kind, tok) in enumerate(tokens):
+        if i <= skip_until:
+            continue
+        if i in replaced:
+            skip_until, tok = replaced[i]
+        parts.append(" " if kind == "COMMENT" else tok)
+    return "".join(parts).strip()
+
+
+def _latest_rows_page(
+    tokens: list[tuple[str, str]], sig_idxs: list[int], ready_keys: frozenset[str], *, table: str
+) -> tuple[int, str, str] | None:
+    """Split a newest-first page into a narrow row lookup and a wide read of only those rows.
+
+    Returns the FROM clause's last token index, the lookup subquery and the clauses that read its rows in its order.
+    Ordering by lookup rank keeps rows with equal timestamps where the single-pass query puts them.
+    """
+    words = [tokens[i][1].upper() if tokens[i][0] == "IDENT" else "" for i in sig_idxs]
+    if any(words.count(word) != 1 for word in ("SELECT", "FROM", "ORDER")) or words.count("WHERE") > 1:
+        return None
+    if any(kind == "DQUOTE" for kind, _ in tokens):
+        return None
+    order_pos = words.index("ORDER")
+    where_pos = words.index("WHERE") if "WHERE" in words else order_pos
+    text = [tokens[i][1] for i in sig_idxs]
+    head = _PAGE_HEAD_RE.fullmatch(" ".join(text[:where_pos]))
+    tail = _PAGE_TAIL_RE.fullmatch(" ".join(text[order_pos:]))
+    if head is None or tail is None or head["table"] != table:
+        return None
+    if any(item.rpartition(" ")[2].startswith("_") for item in head["items"].split(" , ")):
+        return None
+    limit, offset = int(tail["limit"]), int(tail["offset"] or 0)
+    if not 0 < limit + offset <= MAX_QUERY_ROWS:
+        return None
+    where_sql = ""
+    if where_pos != order_pos:
+        predicate = _page_where_sql(
+            tokens[sig_idxs[where_pos] + 1 : sig_idxs[order_pos]],
+            ready_keys,
+            table=table,
+            qualifier=head["alias"] or table,
+        )
+        if not predicate:
+            return None
+        where_sql = f" WHERE {predicate}"
+    newest_first = "ORDER BY toStartOfHour(event_timestamp) DESC, event_timestamp DESC"
+    from_sql = f"{table} AS {head['alias']}" if head["alias"] else table
+    lookup = (
+        f"(SELECT groupArray((_part, _part_offset)) FROM (SELECT _part, _part_offset FROM {from_sql}{where_sql} "
+        f"{newest_first} LIMIT {limit + offset}))"
+    )
+    read = (
+        f" WHERE (_part, _part_offset) IN (SELECT arrayJoin({_PAGE_ROWS_NAME}))"
+        f" ORDER BY transform(concat(_part, ':', toString(_part_offset)),"
+        f" arrayMap(r -> concat(r.1, ':', toString(r.2)), {_PAGE_ROWS_NAME}), arrayEnumerate({_PAGE_ROWS_NAME}), 0)"
+        f" LIMIT {limit} OFFSET {offset}"
+    )
+    return sig_idxs[where_pos - 1], lookup, read
 
 
 def _rewrite_admin_promoted_cf_sql(
@@ -7925,7 +8050,7 @@ def _rewrite_admin_promoted_cf_sql(
             except_sql = ""
         if is_v2:
             replace_parts.append(f"{REQUEST_FACTS_V2_CLIENT_IP_SQL} AS client_ip")
-        cte_def = f"{cte_name} AS (SELECT *{except_sql} REPLACE ({', '.join(replace_parts)}) FROM {target})"
+        cte_select = f"SELECT *{except_sql} REPLACE ({', '.join(replace_parts)}) FROM {target}"
         qual_idxs = {
             tok_i
             for s_pos, tok_i in enumerate(sig_idxs)
@@ -7941,6 +8066,12 @@ def _rewrite_admin_promoted_cf_sql(
             )
         }
         target_idxs = request_table_tok_idxs | qual_idxs
+        page = _latest_rows_page(tokens, sig_idxs, ready_keys, table=target)
+        if page is not None:
+            from_end, lookup_sql, read_sql = page
+            tokens = tokens[: from_end + 1]
+            cte_select = f"WITH {lookup_sql} AS {_PAGE_ROWS_NAME} {cte_select}{read_sql}"
+        cte_def = f"{cte_name} AS ({cte_select})"
         rebuilt = "".join(cte_name if i in target_idxs else tok for i, (_, tok) in enumerate(tokens))
         return rebuilt, cte_def
 
@@ -8234,6 +8365,8 @@ def query_endpoint(
             ready_cf_keys = _ready_promoted_cf_keys(client, table=req_table)
             if ready_cf_keys or req_table == REQUEST_FACTS_V2_TABLE:
                 sql, promoted_cte_def = _rewrite_admin_promoted_cf_sql(sql, ready_cf_keys, table=req_table)
+                if _PAGE_ROWS_NAME in promoted_cte_def:
+                    settings["enable_shared_storage_snapshot_in_query"] = "1"
         sql = _wrap_admin_or_slo_query(sql, row_cap=row_cap, slo_views=slo_views, promoted_cte_def=promoted_cte_def)
 
     if fact_tables or mv_tables:

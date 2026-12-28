@@ -186,6 +186,8 @@ def _seed_batch(
             "resp_bytes": str(resp_bytes),
             "ua": ua,
         }
+        if ev.get("whole_second"):
+            cf["ts_ms"] = str(ts_ms)
         if tcp_rtt is not None:
             cf["tcp_rtt"] = str(tcp_rtt)
         if edge is not None:
@@ -194,13 +196,14 @@ def _seed_batch(
             cf["edge_sid"] = edge_sid
         cmcd = {"sid": cmcd_sid} if cmcd_sid else {}
         ts_str = ts.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        v1_ts_str = ts_str if not ev.get("whole_second") else ts.strftime("%Y-%m-%d %H:%M:%S")
 
         v1_rows.append(
             json.dumps(
                 {
                     "service_id": service_id,
                     "event_id": eid,
-                    "event_timestamp": ts_str,
+                    "event_timestamp": v1_ts_str,
                     "ingest_timestamp": ts_str,
                     "source_object_key": batch_name,
                     "source_object_version": "v1",
@@ -1250,12 +1253,12 @@ def test_sessions_rollup_gap_cap_falls_back_to_packed_and_coalesces_adjacent_edg
         monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
         adj_stitched = sessions.sessions_endpoint(svc, req, adj_start.isoformat(), adj_end.isoformat())
         assert adj_stitched == adj_raw
-        adj_page_sql = next(s for s in client.calls if "/* sessions:page */" in s)
+        adj_page_sql = next(s for s in client.calls if "/* sessions:page */" in s).split("gap_buckets AS (", 1)[1]
         assert adj_page_sql.count("FROM request_facts_v2") == 2
         assert adj_page_sql.count("UNION ALL") == 2
 
     # v1 subsecond edge + adjacent whole-second gap stays separate when is_real_ch=True.
-    v1_cte, _ = sessions._build_session_rollup_cte(
+    v1_sources, _ = sessions._session_rollup_sources(
         svc,
         table="request_facts",
         req_ts_sql=sessions.request_timestamp_sql("request_facts"),
@@ -1266,7 +1269,7 @@ def test_sessions_rollup_gap_cap_falls_back_to_packed_and_coalesces_adjacent_edg
         gap_buckets=(datetime(2026, 12, 20, 19, 0, tzinfo=UTC),),
         gap_spans=((datetime(2026, 12, 20, 19, 0, tzinfo=UTC), datetime(2026, 12, 20, 19, 30, tzinfo=UTC)),),
     )
-    assert v1_cte.count("FROM request_facts") == 2
+    assert len(v1_sources.arms) == 2
 
 
 def test_sessions_rollup_coverage_cache_hit_watermark_and_invalidation(monkeypatch: pytest.MonkeyPatch) -> None:
