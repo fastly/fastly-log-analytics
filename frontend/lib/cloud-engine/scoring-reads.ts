@@ -1365,14 +1365,19 @@ export async function queryCloudScoringChunked(
           ...(anyExec ? { exec_p50_us: b.exec.quantile(0.5), exec_p95_us: b.exec.quantile(0.95) } : {}),
         })),
         since_hours: sinceHours, has_latency: true, granularity: sinceHours <= 1 ? "minute" : "hour",
+        _approx: true,
+        _approx_note: "Latency percentiles are merged from per-chunk quantile summaries (TDigest).",
       }
     : unavailableForRoute("latency-timeseries", "scorer_latency_not_recorded", { sinceHours });
   const health = () => {
     const highPct = hL2Eval ? (hL2High / hL2Eval) * 100 : null;
     const sortedReasons = [...hReasonMap.entries()].sort((a, b) => b[1] - a[1]).map(([reason, count]) => ({ reason, count }));
     return {
+      _approx: true,
+      _approx_note: "Distinct session counts use a 14-bit HyperLogLog sketch and score/latency percentiles are merged from per-chunk quantile summaries (TDigest).",
       total_edge_rows: hTotalEdge, since_hours: sinceHours, scored_rows: hScored,
       distinct_sids: estimateHll14(hSidRegs),
+      distinct_sids_estimated: true,
       avg_score: hScored > 0 ? hScoreSum / hScored : null,
       p50_score: hScoreDigest.quantile(0.5),
       p95_score: hScoreDigest.quantile(0.95),
@@ -1469,7 +1474,10 @@ export async function queryCloudScoringChunked(
     const eb = evalBundle();
     const topFlagged = await finishTop();
     return {
-      available: true as const, capabilities: CLOUD_SCORING_CAPABILITIES,
+      available: true as const,
+      _approx: true,
+      _approx_note: "Distinct session counts use a 14-bit HyperLogLog sketch and score/latency percentiles are merged from per-chunk quantile summaries (TDigest).",
+      capabilities: CLOUD_SCORING_CAPABILITIES,
       top_flagged: topFlagged, score_distribution: distribution(),
       compliance_breakdown: compliance(), latency_timeseries: latency(), health: health(),
       evaluation: eb.evaluation, evaluation_per_reason: eb.evaluation_per_reason,
@@ -1497,7 +1505,10 @@ export async function queryCloudScoringChunked(
     const passedTotal = Math.max(0, total - flaggedTotal);
     const flaggedLabeled = flaggedGood + flaggedBad; const allLabeledBad = flaggedBad + passedBad;
     return {
+      _approx: true,
+      _approx_note: "Unlabeled and total session counts are estimated using a 14-bit HyperLogLog sketch.",
       threshold: previewThreshold, since_hours: sinceHours, total_scored_sessions: total,
+      total_scored_sessions_estimated: true,
       flagged: { total: flaggedTotal, good: flaggedGood, bad: flaggedBad, unlabeled: Math.max(0, flaggedTotal - flaggedLabeled) },
       passed: { good: passedGood, bad: passedBad, unlabeled: Math.max(0, passedTotal - (passedGood + passedBad)) },
       precision: flaggedLabeled > 0 ? roundTo(flaggedBad / flaggedLabeled, 4) : null,

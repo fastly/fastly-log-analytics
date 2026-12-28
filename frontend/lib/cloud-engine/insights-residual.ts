@@ -742,6 +742,11 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         for (const [k1, inner] of shieldRoutePairs) {
           for (const [k2, agg] of inner) shieldRoutes.set(JSON.stringify([k1, k2]), agg);
         }
+        for (const [ipKey, agg] of insIpWin) {
+          if (agg.errors <= 0 && agg.count <= 0 && agg.authAttempts <= 0) {
+            insIpWin.delete(ipKey);
+          }
+        }
         if (refStemCounts.size > 0) fields.set(REF_STEM, refStemCounts);
         const dims = new Map<string, Map<string, RollupAgg>>([["city", cities], ["proto", protos]]);
         if (oips.size > 0) dims.set("oip", oips);

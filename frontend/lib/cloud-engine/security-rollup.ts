@@ -521,6 +521,7 @@ export async function decodeSecuritySummary(
     return slice;
   };
   const opt = (column: ArrayLike<unknown>, i: number) => (column[i] == null ? null : column[i]);
+  let sawAllFieldsIp = false;
   for (let i = 0; i < rows; i++) {
     if (spec && !spec.groups.has(group[i] as string)) continue;
     const name = String(field[i] ?? "");
@@ -720,6 +721,7 @@ export async function decodeSecuritySummary(
         if (!SKETCH_FIELDS.has(name) || !(blob instanceof Uint8Array)) break;
         const hll = Hll.fromBytes(blob);
         if (!hll) return null;
+        sawAllFieldsIp = true;
         const key = String(value[i] ?? "");
         let into = out.ipSketches.get(name);
         if (!into) {
@@ -732,6 +734,9 @@ export async function decodeSecuritySummary(
         break;
       }
     }
+  }
+  if ((!spec || spec.groups.has("field_ip_totals")) && sawAllFieldsIp && !out.hasFieldIpTotals) {
+    return null;
   }
   return out;
 }
@@ -1163,10 +1168,11 @@ async function executeSecurityRollupQuery(
         continue;
       }
       assertActive();
-      const nullParts = parts.filter((part) => part === null).length;
-      if (nullParts > 0) {
-        warnSecurityFallback("decode_null", `${nullParts}/${parts.length}`);
-        return null;
+      const nullKeys = plan.files.filter((_, i) => parts[i] === null).map((use) => use.file.key);
+      if (nullKeys.length > 0) {
+        warnSecurityFallback("decode_null", `${nullKeys.length}/${parts.length}`);
+        for (const key of nullKeys) missing.add(key);
+        continue;
       }
       return {
         files: [
@@ -1796,8 +1802,11 @@ export async function securityAggregatesFromRollup(
     }
     const { rows, exact } = proxySample(dataRollup);
     if (!exact) {
-      warnSecurityFallback("proxy_sample:truncated");
-      return null;
+      if (sections.size === 1) {
+        warnSecurityFallback("proxy_sample:truncated");
+        return null;
+      }
+      approximate.push("proxies");
     }
     Object.assign(out, shapeSecurityProxiesFromRawRows(rows, maskIps));
   }

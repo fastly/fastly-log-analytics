@@ -102,7 +102,7 @@ import {
   type RumAdapterDeps,
 } from "./rum-adapter";
 import { UnsupportedRumFilterError, type RumQueryParams } from "./rum";
-import { rumRollupEligible } from "./rum-rollup";
+import { formatRumUsageResult, queryRumBeaconUsageFromRollup, rumRollupEligible } from "./rum-rollup";
 import {
   redactRumAnalytics,
   rumWaterfallColumns,
@@ -197,7 +197,9 @@ import {
 } from "./telemetry/sources";
 import { evaluateCapacity } from "./usage/capacity";
 import { estimateMonthlyUsage } from "./usage/estimate";
+import { buildCloudRumBreakdownResponse } from "./usage/endpoints";
 import {
+  fetchUsageSettings,
   reconcileSnapshot,
   resetUsageSettingsCache,
 } from "./usage/summary";
@@ -1171,7 +1173,7 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
   "/api/security/aggregates": {
     label: "/security",
     eligible: securityRollupEligible,
-    prefetchSummaryFirst: false,
+    prefetchSummaryFirst: true,
     enrichParams: enrichSecurityParams,
     scanColumns: securityAnalyticsScanColumns,
     decorate: securityNgwafBotsDecorator,
@@ -1180,7 +1182,7 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
   "/api/security/bundle": {
     label: "/security",
     eligible: securityRollupEligible,
-    prefetchSummaryFirst: false,
+    prefetchSummaryFirst: true,
     enrichParams: enrichSecurityParams,
     scanColumns: securityAnalyticsScanColumns,
     decorate: securityNgwafBotsDecorator,
@@ -1189,7 +1191,7 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
   "/api/security/threat-intel": {
     label: "/security",
     eligible: securityRollupEligible,
-    prefetchSummaryFirst: false,
+    prefetchSummaryFirst: true,
     enrichParams: enrichSecurityParams,
     scanColumns: (_path, params) => threatIntelScanColumns(params.filters, params.custom_filters),
     dispatch: dispatchSecurity,
@@ -1240,6 +1242,10 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
     dispatch: dispatchValueSummary,
   },
 };
+
+const RUM_USAGE_BREAKDOWN_COLUMNS = [
+  "timestamp", "ts_ms", "req_id", "request_event_id", "client_id", "cid", "event_id", "metric_name", "service_id",
+] as const;
 
 const controlRoomAdapterDeps: ControlRoomAdapterDeps = {
   decodeUriStrict,
@@ -1329,14 +1335,13 @@ async function cloudSectionRollup(
               (file.rows === undefined || file.rows > 0),
           )
         : true;
-    if (path === "/api/rum/analytics") {
-      await ensureRumRawManifest();
-    } else if (path !== "/api/rum/analytics" && route.prefetchRollupManifest !== false) {
+    if (path !== "/api/rum/analytics" && route.prefetchRollupManifest !== false) {
       rollupManifest = await prefetchRollupManifest(serviceId, start, end, request, entryMetaEpoch, {
         summaryFirst: route.prefetchSummaryFirst,
       });
     }
     if (resourcesOnly) {
+      await ensureRumRawManifest();
       if (!manifestHasVitalsFiles(rawManifest)) {
         return jsonResponse({ slowest_urls: [], slowest_networks: [] }, request);
       }
@@ -1507,6 +1512,7 @@ const usageAdapterDeps: UsageAdapterDeps = {
   jsonResponse,
   chunkedScans,
   runChunkedPlan,
+  getRumRollupSource: cloudFileSource,
 };
 
 const dashboardAdapterDeps: DashboardAdapterDeps = {
@@ -1817,6 +1823,7 @@ async function prepareCloudScan(
         "pop", "country", "city", "region", "asn", "elapsed", "ttfb", "resp_bytes", "ip", "ua", "proto", "tls",
       ]
     : rumWaterfall ? rumWaterfallColumns(resolveRequestMaskIpsAndRole(request, params).maskIps)
+    : url.pathname === "/api/usage/rum-breakdown" ? [...RUM_USAGE_BREAKDOWN_COLUMNS]
     : scoringRoute ? scoringScanColumns(scoringRoute) : null);
   const detectors = Array.isArray(params.detectors) ? params.detectors as string[] : undefined;
   // Newest-first windows end at the range end: 1h, then 4x wider until the whole range.
@@ -2329,6 +2336,62 @@ async function handleCloudRequestInner(
         rumServiceAnalyticsMatch ? decodeUriStrict(rumServiceAnalyticsMatch[1]) : undefined,
       );
       if (answer) return answer;
+    }
+    if (localScan && path === "/api/usage/rum-breakdown" && request.method === "GET") {
+      const searchParams = new URL(request.url).searchParams;
+      const startTime = searchParams.get("start_time");
+      const endTime = searchParams.get("end_time");
+      const serviceId = queryOrHeaderServiceId(request, searchParams) ?? undefined;
+      if (startTime && endTime) {
+        const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+        try {
+          const fromSummary = await queryRumBeaconUsageFromRollup(
+            cloudFileSource(serviceId),
+            {
+              start_time: startTime,
+              end_time: endTime,
+              ...(serviceId ? { service_id: serviceId } : {}),
+              signal: request.signal,
+            },
+            0,
+          );
+          assertAdapterEpoch(request, entryMetaEpoch);
+          if (fromSummary) {
+            const settings = await fetchUsageSettings(request.signal);
+            assertAdapterEpoch(request, entryMetaEpoch);
+            const payload = formatRumUsageResult(
+              fromSummary.data.map((row) => [row.date, row.beacon_count] as [string, number]),
+              { start_time: startTime, end_time: endTime },
+              settings.class_a_rate_per_1k,
+            );
+            const elapsed = Math.max(
+              0,
+              Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt),
+            );
+            return jsonResponse(
+              buildCloudRumBreakdownResponse(payload, { provenance: ["cloud:rum_summary"] }),
+              request,
+              {
+                sql: `cloud-usage-summary: ${path}`,
+                duration_ms: elapsed,
+                rows: payload.data.length,
+                engine: "RUM-Summary",
+              },
+            );
+          }
+        } catch (error) {
+          if (
+            request.signal.aborted ||
+            entryMetaEpoch !== currentStoreMetaEpoch() ||
+            isAdapterAbortError(error) ||
+            error instanceof InvalidUriEncodingError ||
+            isCatalogHeadBehindError(error)
+          ) {
+            throw error;
+          }
+          console.warn("fla: /api/usage/rum-breakdown summaries failed; reading raw Parquet", error);
+        }
+      }
     }
     if (localScan && path === "/api/sessions/detail") {
       const invalidToken = await validateSessionsDetailToken(request, entryMetaEpoch, sessionsAdapterDeps);

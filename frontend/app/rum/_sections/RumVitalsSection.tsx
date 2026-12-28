@@ -180,8 +180,8 @@ export function RumVitalsTopSection({
         ))}
       </div>
       {analytics.estimated === true && (
-        <p className="text-xs text-muted-foreground">
-          Counts are estimates: this window includes sampled sessions, so each beacon is scaled up by its sample rate.
+        <p className="text-xs text-muted-foreground" role="note">
+          Estimates apply: counts may be scaled by sample rate, distinct counts use HyperLogLog sketches, and Core Web Vitals percentiles/trends are estimated from histograms.
         </p>
       )}
 
@@ -273,6 +273,11 @@ export function RumEnvironmentAndBeaconsSection({
 
   return (
     <>
+      {analytics.estimated === true && (
+        <p className="text-xs text-muted-foreground" role="note">
+          Browser, OS, and device breakdowns may be proportionally scaled to match pageviews when derived from summary rollups.
+        </p>
+      )}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         {[
           { title: 'Browser Distribution', data: browserPieData, a11yTitle: 'Browser Distribution Donut Chart', helpContent: <BrowserDistributionHelp /> },

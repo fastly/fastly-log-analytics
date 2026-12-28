@@ -262,6 +262,7 @@ export function RumClient({
       <RumWorstPagesAndErrorsSection
         worstPages={analytics.worst_pages}
         errors={analytics.errors}
+        estimated={analytics.estimated === true}
       />
 
       <div

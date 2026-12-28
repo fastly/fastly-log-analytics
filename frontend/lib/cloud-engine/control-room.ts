@@ -414,6 +414,7 @@ export async function cloudControlRoomCorrelate(
         columns: candidateCols,
         maxBytes: CONTROL_ROOM_SCAN_BYTES,
         maxFiles: CONTROL_ROOM_SCAN_FILES,
+        preferRanges: true,
       },
     });
     try {

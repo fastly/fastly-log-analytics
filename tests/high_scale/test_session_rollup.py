@@ -1498,3 +1498,35 @@ def test_packed_sessions_sql_assume_bounds_enforced_chdb_parity(monkeypatch: pyt
         page_precise = next(s for s in client.calls if "/* sessions:page */" in s)
         assert "needs_fallback" in page_precise
         assert "event_timestamp < toDateTime(" in page_precise
+
+
+def test_session_rollup_catches_overcount_gap_bucket(caplog: pytest.LogCaptureFixture) -> None:
+    base = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    end = base + timedelta(hours=2)
+    extra_bid = str(uuid4())
+    with _isolated_chdb() as (db, _):
+        _setup_tables(db)
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "b1",
+            [
+                {"ts": base + timedelta(minutes=5), "client_ip": "198.51.100.1"},
+                {"ts": base + timedelta(minutes=35), "client_ip": "198.51.100.2"},
+            ],
+        )
+        _insert_receipt(db, _SERVICE_ID, "session_gap_buckets", extra_bid, "visible")
+        db.query(
+            f"INSERT INTO {SESSION_GAP_BUCKETS_TABLE} "
+            "(service_id, gap_bucket, has_ip, client_ip, ja4, batch_id, publication_state, b_min_ms, b_max_ms, b_reqs) "
+            f"VALUES ('{_SERVICE_ID}', toDateTime('2026-12-20 10:00:00', 'UTC'), 1, "
+            f"toIPv6('198.51.100.99'), '', '{extra_bid}', 'visible', 1, 2, 10)"
+        )
+        svc, _ = _make_service(db)
+        _clear_caches()
+        with caplog.at_level("INFO", logger=sessions.logger.name):
+            cov = sessions._session_rollup_coverage(svc, base, end)
+        assert cov is not None
+        gap_buckets, _ = cov
+        assert gap_buckets == (base,)
+        assert "short=1" in "\n".join(r.getMessage() for r in caplog.records)

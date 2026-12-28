@@ -644,4 +644,47 @@ describe("performance cloud-engine module (F19)", () => {
       await engine.reset();
     }
   });
+
+  it("sets _approx: true in executePerformanceAggregatesChunked only when geometric-mean midpoint approximation runs", async () => {
+    const engine = getDuckDBEngine();
+    try {
+      // Exact case: all samples for /exact have identical elapsed (cnt > 2, minUs === maxUs)
+      await engine.executeSql(`
+        INSERT INTO requests (scoped_key, ts_ms, "timestamp", elapsed, ttfb, url, asn, cache)
+        SELECT 'exact', 1700000000000 + i, epoch_ms(1700000000000 + i), 100000, 0.02, '/exact', 111, 'HIT'
+        FROM range(10) rows(i)
+      `);
+      const exactRes = await executePerformanceAggregatesChunked(
+        {
+          start_time: "2023-11-14T22:00:00Z",
+          end_time: "2023-11-14T23:00:00Z",
+          sections: ["top_urls"],
+        },
+        async (onChunk) => {
+          await onChunk(engine.readContext());
+        },
+      );
+      expect(exactRes._approx).toBe(false);
+
+      // Approximate case: > 2 distinct elapsed values within the same log histogram bucket (minUs !== maxUs, cnt > 2)
+      await engine.executeSql(`
+        INSERT INTO requests (scoped_key, ts_ms, "timestamp", elapsed, ttfb, url, asn, cache)
+        SELECT 'approx', 1700000000000 + i, epoch_ms(1700000000000 + i), 100000 + i * 100, 0.02, '/approx', 222, 'HIT'
+        FROM range(10) rows(i)
+      `);
+      const approxRes = await executePerformanceAggregatesChunked(
+        {
+          start_time: "2023-11-14T22:00:00Z",
+          end_time: "2023-11-14T23:00:00Z",
+          sections: ["top_urls"],
+        },
+        async (onChunk) => {
+          await onChunk(engine.readContext());
+        },
+      );
+      expect(approxRes._approx).toBe(true);
+    } finally {
+      await engine.reset();
+    }
+  });
 });

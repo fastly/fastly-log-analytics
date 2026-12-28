@@ -1809,3 +1809,20 @@ def test_rollup_edges_narrow_histogram_matches_summapif_across_analyzer_modes(
         ov_client = _AnalyzerLockedClient(sess, enable_analyzer)
         value_summary(_make_service(ov_client), req, start, end, sections={"overview"})
         assert not any("value:rollup_edges_hist" in sql for sql in ov_client.calls)
+
+
+def test_value_rollup_result_marks_approx_only_when_p99_from_hist() -> None:
+    def _handler(sql: str, _params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        if "value:rollup_coverage" in sql:
+            return [{"val_rows": 1, "covered_minutes": 1, "gap_minutes": 0, "gap_buckets": []}]
+        if "value:rollup_buckets" in sql:
+            return [{"bucket": "2026-12-20 10:00:00", "total": 10, "elapsed_hist": {300: 10}}]
+        return []
+
+    svc = _make_service(SimpleNamespace(execute=_handler))
+    start_dt = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    end_dt = datetime(2026, 12, 20, 10, 1, tzinfo=UTC)
+    perf_res = query_value_rollup_buckets(svc, start_dt, end_dt, 60, {"performance"})
+    assert perf_res is not None and perf_res.p99_ms is not None and perf_res.approx is True
+    ov_res = query_value_rollup_buckets(svc, start_dt, end_dt, 60, {"overview"})
+    assert ov_res is not None and ov_res.p99_ms is None and ov_res.approx is False

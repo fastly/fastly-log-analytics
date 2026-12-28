@@ -40,8 +40,8 @@ import {
 } from "./insights";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { formatBudgetAmount, formatBudgetNeed, type CloudBudgetDetail } from "./range-loader";
-import type { RollupResult } from "./dashboard/rollup-query";
 import { INSIGHTS_DEFERRED, insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors, rollupInsightsBaseline } from "./insights-rollup";
+import { rollupGroup, type Rollup, type RollupResult } from "./dashboard/rollup-query";
 import { POSITIVE_STATUS_COVERAGE } from "./insights-residual";
 import { sourceFieldsFromMarker, sourceMarkerCompleteProbabilityV2 } from "./source-coverage";
 
@@ -263,10 +263,31 @@ export const DETECTOR_SCAN_COLUMNS: Record<string, readonly string[]> = {
   fastly_error_spike: ["fastly_error"],
 };
 
-function isRawFingerprintBaselineDetector(id: string): boolean {
-  if (CURRENT_WINDOW_INSIGHT_DETECTORS.has(id)) return false;
-  const def = INSIGHT_DEFINITIONS.find((d) => d.id === id);
-  return def ? fingerprintInputForInsight(def, "ja4") !== null : false;
+/** Whether a baseline rollup carries valid, untruncated `fp_cov` and HLL sketches for a fingerprint detector. */
+export function hasBaselineFingerprintCoverage(
+  rollup: Rollup,
+  id: string,
+  fpCol: "ja3" | "ja4",
+): boolean {
+  const fpCov = rollupGroup(rollup, "ins_ip", "fp_cov");
+  if ((fpCov?.get(fpCol)?.requests ?? 0) <= 0) return false;
+  if (!rollup.present?.has(`ins_source/${fpCol}`)) return false;
+  if (rollup.truncated.has("ins_ip/fp_cov")) return false;
+  if (id === "botnet_grouping") {
+    return (
+      !rollup.truncated.has(`all_fields_ip/${fpCol}`) &&
+      !rollup.truncated.has(`all_fields/${fpCol}`) &&
+      rollup.present?.has(`all_fields_ip/${fpCol}`) === true
+    );
+  }
+  if (id === "residential_fingerprint_dispersion") {
+    const rfdField = fpCol === "ja4" ? "rfd_ja4" : "rfd_ja3";
+    return (
+      !rollup.truncated.has(`ins_ip/${rfdField}`) &&
+      rollupGroup(rollup, "ins_ip", rfdField) !== null
+    );
+  }
+  return false;
 }
 
 /**
@@ -281,6 +302,7 @@ export function insightFollowUpChunks(
     deferred?: ReadonlySet<string>;
     schemaUnevaluated?: ReadonlySet<string>;
     hasBaseline?: boolean;
+    rawFingerprintBaseline?: ReadonlySet<string>;
   },
 ): { ids: string[]; windowOnly: boolean; summaryCovered: boolean }[] {
   const windowIds = detectors.filter((id) => CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery");
@@ -290,10 +312,10 @@ export function insightFollowUpChunks(
     const ids = windowIds.filter((id) => (scan.ids as readonly string[]).includes(id));
     if (ids.length) chunks.push({ ids, windowOnly: true, summaryCovered: false });
   }
-  const hasCoverageFilter = options?.deferred !== undefined || options?.schemaUnevaluated !== undefined;
+  const hasCoverageFilter = options?.deferred !== undefined || options?.schemaUnevaluated !== undefined || options?.rawFingerprintBaseline !== undefined;
   const hasBaseline = options?.hasBaseline ?? true;
   const isSummaryDetector = (id: string): boolean => {
-    if (!hasBaseline || id === "shield_path_degradation" || isRawFingerprintBaselineDetector(id)) return false;
+    if (!hasBaseline || id === "shield_path_degradation" || options?.rawFingerprintBaseline?.has(id)) return false;
     if (GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.raw_only) return false;
     if (options?.deferred?.has(id) || options?.schemaUnevaluated?.has(id)) return false;
     return true;
@@ -596,9 +618,15 @@ export async function queryCloudInsights(
   }
   const deferred = options.baseline ? insightsDeferredDetectors(options.baseline.rollup, "baseline", fpCol) : INSIGHTS_DEFERRED;
   const notEvaluated = options.baseline ? insightsSchemaUnevaluatedDetectors(options.baseline.rollup, fpCol) : new Set<string>();
-  const rawBaselineDeferred = new Set(options.baseline ? fingerprintDefs.filter((definition) =>
-    !CURRENT_WINDOW_INSIGHT_DETECTORS.has(definition.id) || definition.id === "content_discovery",
-  ).map((definition) => definition.id) : []);
+  const rawBaselineDeferred = new Set(options.baseline ? fingerprintDefs.filter((definition) => {
+    if (CURRENT_WINDOW_INSIGHT_DETECTORS.has(definition.id) && definition.id !== "content_discovery") return false;
+    const chosenFp = selectedInputs[definition.id] ?? fpCol;
+    return (
+      deferred.has(definition.id) ||
+      notEvaluated.has(definition.id) ||
+      !hasBaselineFingerprintCoverage(options.baseline!.rollup, definition.id, chosenFp)
+    );
+  }).map((definition) => definition.id) : []);
   // A window-only join can miss shield legs across the baseline boundary.
   if (options.baseline && (body.detectors || !notEvaluated.has("shield_path_degradation"))) {
     rawBaselineDeferred.add("shield_path_degradation");

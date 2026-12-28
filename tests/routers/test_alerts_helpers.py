@@ -387,8 +387,8 @@ def test_alert_rollup_routing_for_eligible_metrics(
     ("metric", "eval_scope", "window_min"),
     [
         ("p95_latency", "all", 5.0),
-        ("hit_rate", "all", 5.0),
         ("bandwidth", "all", 5.0),
+        ("ttfb", "all", 5.0),
         ("5xx", "edge", 5.0),
         ("5xx", "origin", 5.0),
         ("requests", "all", 0.5),
@@ -539,3 +539,40 @@ def test_alert_hourly_rollup_for_multiday_baselines_and_long_previews(monkeypatc
             spec_res = alerts_mod._preview_alert_series("svc-alert-chdb", {"name": "prod"}, "prod", spec_alert, 72)
         assert spec_res["values"] == [0.0, 0.0, pytest.approx(5.0)]
         assert "request_aggregates_1h_v2" in client.calls[0][0]
+
+
+@pytest.mark.no_postgres
+def test_alert_hit_rate_uses_request_aggregates_cache_dimension(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    queries: list[str] = []
+
+    def handler(sql: str, _params: dict[str, Any] | None) -> list[dict[str, Any]]:
+        queries.append(sql)
+        if "SELECT max(bucket_start)" in sql:
+            return [{"max_ts": now - timedelta(minutes=1), "cnt": 100}]
+        return [{"val": 75.0, "req_count": 100}]
+
+    alert = _make_alert(metric="hit_rate", operator="<", threshold=80.0, evaluation_scope="all")
+    with (
+        patch.object(alerts_mod, "_resolve_ch_client", return_value=_ScriptedClickHouseClient(handler)),
+        patch.object(alerts_mod, "visible_publication_fence_sql", return_value="1=1"),
+    ):
+        fired, _, _, _ = alerts_mod._evaluate_alert("svc-hit", {"name": "prod"}, alert.model_dump())
+
+    assert fired is True
+    assert len(queries) == 2
+    assert all("FROM request_aggregates_v2" in q for q in queries)
+    assert all("dimension='cache'" in q for q in queries)
+    assert all("request_facts" not in q for q in queries)
+
+    queries.clear()
+    with (
+        patch.object(alerts_mod, "_resolve_ch_client", return_value=_ScriptedClickHouseClient(handler)),
+        patch.object(alerts_mod, "visible_publication_fence_sql", return_value="1=1"),
+        patch.object(
+            alerts_mod.svcconfig, "get_status", return_value={"latest_log_at": (now - timedelta(minutes=1)).isoformat()}
+        ),
+    ):
+        alerts_mod._preview_alert_series("svc-hit", {"name": "prod"}, "prod", alert, 2)
+    assert queries and all("FROM request_aggregates_v2" in q and "dimension='cache'" in q for q in queries)

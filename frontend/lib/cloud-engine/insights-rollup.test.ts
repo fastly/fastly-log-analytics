@@ -489,6 +489,10 @@ it.each([
   for (const field of fields) rollup.present.add(`ins_source/${field}`);
   for (const group of groups) rollup.present.add(group);
   expect(insightsDeferredDetectors(rollup, "window").has(id)).toBe(false);
+  if (id === "origin_ip_failure") {
+    expect(insightsDeferredDetectors({ ...rollup, truncated: new Set(["dims/oip"]) }, "window").has(id)).toBe(true);
+    expect(insightsDeferredDetectors({ ...rollup, uncutGroups: new Set() }, "window").has(id)).toBe(true);
+  }
 });
 
 it.each([
@@ -755,7 +759,6 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       "stale_browser_version",
       "orphaned_deep_crawl",
       "residential_fingerprint_dispersion",
-      "vary_fragmentation",
       "fastly_error_spike",
     ]);
     expect([...schemaUnevaluatedSet]).toEqual(["shield_path_degradation", "botnet_grouping"]);
@@ -3532,6 +3535,8 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
         src,
         signal,
       ))!;
+      expect(res.rollup.approximate).toContain("credential_enumeration");
+      expect(res.rollup.approximate).toContain("content_discovery");
       expect(res.deferred_detectors).toEqual([
         "botnet_grouping",
         "low_and_slow",

@@ -211,7 +211,66 @@ export function emptyRumSummary(): RumSummary {
   };
 }
 
-export async function decodeRumSummary(buffer: ArrayBuffer): Promise<RumSummary | null> {
+const BEACON_TEXT_COLUMNS = ["kind", "bucket", "key", "count"] as const;
+const BEACON_BINARY_COLUMNS = ["cid_hll"] as const;
+const BEACON_RAW_VITALS_COLUMNS = ["timestamp", "metric_name", "cid", "req_id"] as const;
+const BEACON_RAW_ERROR_COLUMNS = ["timestamp", "cid", "req_id"] as const;
+const RUM_USAGE_NOTE =
+  "Estimated from processed RUM beacon identities, not raw delivery receipts. One FOS Class A operation is estimated per beacon; these operations are included in total FOS usage.";
+
+export type RumUsageRow = {
+  date: string;
+  beacon_count: number;
+  estimated_class_a_ops: number;
+  estimated_cost_usd: number;
+};
+
+export type RumUsageResult = {
+  data: RumUsageRow[];
+  total_beacons: number;
+  total_estimated_class_a: number;
+  total_estimated_cost_usd: number;
+  class_a_rate_per_1k: number;
+  average_beacons_per_day: number;
+  note: string;
+};
+
+export function formatRumUsageResult(
+  entries: Iterable<[string, number]>,
+  params: Pick<RumQueryParams, "start_time" | "end_time">,
+  classARate: number,
+): RumUsageResult {
+  const data = [...entries]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([date, rawCount]) => {
+      const beacons = Math.round(rawCount);
+      return {
+        date,
+        beacon_count: beacons,
+        estimated_class_a_ops: beacons,
+        estimated_cost_usd: roundTo((beacons / 1000) * classARate, 6),
+      };
+    });
+  const total = data.reduce((sum, row) => sum + row.beacon_count, 0);
+  const startMs = parseEpochMs(params.start_time);
+  const endMs = parseEpochMs(params.end_time);
+  const days = startMs !== null && endMs !== null ? (endMs - startMs) / DAY_MS : 0;
+  return {
+    data,
+    total_beacons: total,
+    total_estimated_class_a: total,
+    total_estimated_cost_usd: roundTo((total / 1000) * classARate, 6),
+    class_a_rate_per_1k: classARate,
+    average_beacons_per_day: days > 0 ? roundTo(total / days, 2) : 0,
+    note: RUM_USAGE_NOTE,
+  };
+}
+
+export async function decodeRumSummary(
+  buffer: ArrayBuffer,
+  options?: { beaconsOnly?: boolean },
+): Promise<RumSummary | null> {
+  const beaconsOnly = options?.beaconsOnly === true;
   const metadata = parquetMetadata(buffer);
   const version = metadata.key_value_metadata?.find(
     (entry) => entry.key === "flp_rum_summary",
@@ -219,8 +278,8 @@ export async function decodeRumSummary(buffer: ArrayBuffer): Promise<RumSummary 
   if (version !== RUM_SUMMARY_VERSION) return null;
 
   const [text, bin] = await Promise.all([
-    readColumns(buffer, TEXT_COLUMNS, true),
-    readColumns(buffer, BINARY_COLUMNS, false),
+    readColumns(buffer, beaconsOnly ? BEACON_TEXT_COLUMNS : TEXT_COLUMNS, true),
+    readColumns(buffer, beaconsOnly ? BEACON_BINARY_COLUMNS : BINARY_COLUMNS, false),
   ]);
 
   const out = emptyRumSummary();
@@ -249,6 +308,7 @@ export async function decodeRumSummary(buffer: ArrayBuffer): Promise<RumSummary 
     const bucketMs = tsMs(bucketsCol?.[i]);
     switch (kind) {
       case "metric": {
+        if (beaconsOnly) break;
         const name = String(keys?.[i] ?? "");
         metricRows++;
         hourlyMetrics ||= truncatedCol?.[i] === true;
@@ -264,18 +324,19 @@ export async function decodeRumSummary(buffer: ArrayBuffer): Promise<RumSummary 
       }
       case "vitals_total": {
         const count = num(counts?.[i]);
-        const hll = readHll(cidHlls, i);
+        const hll = beaconsOnly ? null : readHll(cidHlls, i);
         out.vitalsCount += count;
-        out.vitalsCidHll = mergeHll(out.vitalsCidHll, hll);
+        if (!beaconsOnly) out.vitalsCidHll = mergeHll(out.vitalsCidHll, hll);
         if (bucketMs !== null) {
           const b = getOrCreateBucket(out.buckets, bucketMs);
           b.vitalsCount += count;
-          b.vitalsCidHll = mergeHll(b.vitalsCidHll, hll);
+          if (!beaconsOnly) b.vitalsCidHll = mergeHll(b.vitalsCidHll, hll);
         }
         break;
       }
       case "beacon": {
         const cat = String(keys?.[i] ?? "");
+        if (beaconsOnly && cat !== "all") break;
         const hll = readHll(cidHlls, i);
         if (cat && hll && bucketMs !== null) {
           const b = getOrCreateBucket(out.buckets, bucketMs);
@@ -284,6 +345,7 @@ export async function decodeRumSummary(buffer: ArrayBuffer): Promise<RumSummary 
         break;
       }
       case "page": {
+        if (beaconsOnly) break;
         const path = String(keys?.[i] ?? "/");
         if (truncatedCol?.[i] === true) out.pagesTruncated = true;
         const prev = out.pages.get(path);
@@ -315,6 +377,7 @@ export async function decodeRumSummary(buffer: ArrayBuffer): Promise<RumSummary 
         break;
       }
       case "env": {
+        if (beaconsOnly) break;
         if (truncatedCol?.[i] === true) out.envsTruncated = true;
         const [dim, val] = JSON.parse(String(keys?.[i] ?? "[]")) as [string, string];
         if (dim === "browser" || dim === "os" || dim === "device") {
@@ -325,14 +388,16 @@ export async function decodeRumSummary(buffer: ArrayBuffer): Promise<RumSummary 
       }
       case "errors_total": {
         const count = num(counts?.[i]);
-        const cHll = readHll(cidHlls, i);
+        const cHll = beaconsOnly ? null : readHll(cidHlls, i);
         out.errorsCount += count;
-        out.errorsCidHll = mergeHll(out.errorsCidHll, cHll);
-        out.errorsMsgHll = mergeHll(out.errorsMsgHll, readHll(msgHlls, i));
+        if (!beaconsOnly) {
+          out.errorsCidHll = mergeHll(out.errorsCidHll, cHll);
+          out.errorsMsgHll = mergeHll(out.errorsMsgHll, readHll(msgHlls, i));
+        }
         if (bucketMs !== null) {
           const b = getOrCreateBucket(out.buckets, bucketMs);
           b.errorsCount += count;
-          b.errorsCidHll = mergeHll(b.errorsCidHll, cHll);
+          if (!beaconsOnly) b.errorsCidHll = mergeHll(b.errorsCidHll, cHll);
         }
         break;
       }
@@ -341,6 +406,7 @@ export async function decodeRumSummary(buffer: ArrayBuffer): Promise<RumSummary 
         break;
       }
       case "error": {
+        if (beaconsOnly) break;
         if (truncatedCol?.[i] === true) out.errorsTruncated = true;
         const rawKey = String(keys?.[i] ?? "[]");
         const [message, source] = JSON.parse(rawKey) as [string, string];
@@ -846,8 +912,8 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
     errorSeries.push(errorBeacons);
   }
 
-  const worst_pages = [...summary.pages.entries()]
-    .filter(([, p]) => p.count > 0)
+  const worstPageCandidates = [...summary.pages.entries()].filter(([, p]) => p.count > 0);
+  const worst_pages = worstPageCandidates
     .map(([page_url, p]) => {
       const pCls = histQuantileScaled(p.cls, 1_000_000);
       // rum_summary increments page.count on every vital row (~14 rows/pageview);
@@ -895,10 +961,12 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
 
   // rum_summary increments browser/os/device on every vital row, so their sum
   // equals vitalsCount rather than pageviewCount; scale proportionally when so.
+  let envScaled = false;
   const envRecord = (map: Map<string, number>) => {
     let total = 0;
     for (const count of map.values()) total += count;
     if (totals.pageviews > 0 && total > totals.pageviews) {
+      envScaled = true;
       const scale = totals.pageviews / total;
       return Object.fromEntries(
         [...map.entries()].map(([k, v]) => [k, v > 0 ? Math.max(1, Math.round(v * scale)) : 0]),
@@ -906,12 +974,37 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
     }
     return Object.fromEntries(map.entries());
   };
+  const browsers = envRecord(summary.envs.browser);
+  const os = envRecord(summary.envs.os);
+  const devices = envRecord(summary.envs.device);
+
+  const hasHllCounts = [...summary.buckets.values()].some((b) => b.beaconHlls.size > 0);
+  const hasHistPercentiles =
+    summary.metrics.size > 0 ||
+    [...summary.pages.values()].some((p) => p.lcp !== null || p.cls !== null || p.inp !== null);
+  const worstPagesCapped = summary.pagesTruncated || worstPageCandidates.length > 5;
+  const errorsCapped = summary.errorsTruncated || summary.errors.size > 3;
+  const approxReasons: string[] = [];
+  if (hasHllCounts) approxReasons.push("HLL distinct beacon counts");
+  if (hasHistPercentiles) approxReasons.push("histogram CWV percentiles");
+  if (envScaled) approxReasons.push("proportionally scaled environment counts");
+  if (summary.envsTruncated) approxReasons.push("truncated environment dimensions");
+  if (worstPagesCapped) approxReasons.push("top-5 worst pages cap");
+  if (errorsCapped) approxReasons.push("top-3 errors cap");
+  const estimated = approxReasons.length > 0;
 
   return {
     ...data,
     ...(data.no_data ? { message: "Waiting for real-time RUM user events..." } : {}),
     is_mock: false,
-    estimated: false,
+    estimated,
+    ...(estimated
+      ? {
+          _approx: true,
+          _approx_note: `Summary rollup values are approximate (${approxReasons.join(", ")}).`,
+          estimation_reasons: approxReasons,
+        }
+      : {}),
     beacon_count: totals.beacons,
     pageview_count: totals.pageviews,
     interaction_count: totals.interactions,
@@ -944,9 +1037,9 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
       errors: errorSeries,
     },
     environments: {
-      browsers: envRecord(summary.envs.browser),
-      os: envRecord(summary.envs.os),
-      devices: envRecord(summary.envs.device),
+      browsers,
+      os,
+      devices,
     },
   };
 }
@@ -1014,6 +1107,71 @@ async function summarizeRawRum(
   return out;
 }
 
+async function summarizeRawRumBeacons(
+  source: RumRollupSource,
+  files: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+  signal?: AbortSignal,
+): Promise<RumSummary> {
+  const out = emptyRumSummary();
+  const project = source.fetchRange
+    ? {
+        errors: projectedReader(source, BEACON_RAW_ERROR_COLUMNS, signal, { fromMs, toMs }, "rum"),
+        vitals: projectedReader(source, BEACON_RAW_VITALS_COLUMNS, signal, { fromMs, toMs }, "rum"),
+      }
+    : null;
+  await mapLimit([...files], RESIDUAL_READ_CONCURRENCY, async (file) => {
+    const isError = file.key.includes("/client_errors/");
+    const table = isError ? "errors" : "vitals";
+    let bytes: ArrayBuffer;
+    if (project && file.size > 0) {
+      const projected = await project[table](file);
+      if (projected.empty) return;
+      bytes = (await projected.read()).bytes;
+    } else {
+      bytes = (await fetchLanes.run(rawLaneForBytes(file.size), () => source.fetchFile(file.key, signal, {
+        identity: wholeFileIdentity(source.cacheScope, file, "rum"),
+        expectedEtag: file.etag,
+      }), signal)).bytes;
+    }
+    signal?.throwIfAborted();
+    const { rows, columns } = await readColumns(
+      bytes,
+      isError ? BEACON_RAW_ERROR_COLUMNS : BEACON_RAW_VITALS_COLUMNS,
+      true,
+    );
+    const tsCol = columns.get("timestamp");
+    const metricCol = isError ? undefined : columns.get("metric_name");
+    const reqIdCol = columns.get("req_id");
+    const cidCol = columns.get("cid");
+    for (let i = 0; i < rows; i++) {
+      const ts = tsMs(tsCol?.[i]);
+      if (ts === null || ts < fromMs || ts >= toMs) continue;
+      if (!isError && metricCol?.[i] === "ttlb") continue;
+      const bucket = getOrCreateBucket(out.buckets, Math.floor(ts / BUCKET_MS) * BUCKET_MS);
+      if (isError) {
+        out.errorsCount++;
+        bucket.errorsCount++;
+      } else {
+        out.vitalsCount++;
+        bucket.vitalsCount++;
+      }
+      const rawReqId = reqIdCol?.[i];
+      const rawCid = cidCol?.[i];
+      const reqId = typeof rawReqId === "string" ? rawReqId : "";
+      const cid = typeof rawCid === "string" ? rawCid : "";
+      const sec = Math.sign(ts / 1000) * Math.round(Math.abs(ts / 1000));
+      const id = reqId || (cid ? `${cid}_${sec}` : "");
+      if (!id) continue;
+      let hll = bucket.beaconHlls.get("all");
+      if (!hll) bucket.beaconHlls.set("all", (hll = new Hll()));
+      hll.add(id);
+    }
+  });
+  return out;
+}
+
 async function fetchRumDayWithoutDayBundle(
   fetchJson: RumRollupSource["fetchJson"],
   startMs: number,
@@ -1057,8 +1215,9 @@ async function fetchRumDayWithoutDayBundle(
 async function loadMergedRumSummary(
   source: RumRollupSource,
   params: RumQueryParams,
-  options?: { rawManifest?: Manifest },
+  options?: { rawManifest?: Manifest; beaconsOnly?: boolean },
 ): Promise<RumSummary | null> {
+  const beaconsOnly = options?.beaconsOnly === true;
   if (!rumRollupEligible(params)) return null;
   const fromMs = parseEpochMs(params.start_time);
   const toMs = parseEpochMs(params.end_time);
@@ -1089,7 +1248,7 @@ async function loadMergedRumSummary(
           identity: wholeFileIdentity(source.cacheScope, file, "rum"),
           expectedEtag: file.etag,
         });
-      }).then(({ bytes }) => decodeRumSummary(bytes));
+      }).then(({ bytes }) => decodeRumSummary(bytes, beaconsOnly ? { beaconsOnly: true } : undefined));
       decoded.set(file.key, summary);
     }
     return summary;
@@ -1116,14 +1275,16 @@ async function loadMergedRumSummary(
       const unread = plan.residual.filter((file) => !rowsRead.has(file.key));
       if (unread.length) {
         for (const file of unread) rowsRead.add(file.key);
-        const read = summarizeRawRum(source, unread, fromMs, toMs, params.signal);
+        const read = (beaconsOnly ? summarizeRawRumBeacons : summarizeRawRum)(source, unread, fromMs, toMs, params.signal);
         read.catch(() => {});
         rows.push(read);
       }
       const parts = await mapLimit([...plan.summaries], RUM_FETCH_CONCURRENCY, decode);
       if (parts.some((part) => part === null)) return null;
       // Legacy day bundles drop quieter 5-minute metrics at the cap; ask for that day's hour bundles before falling back to raw rows.
-      const cut = plan.summaries.filter(({ file }, i) => isDayBundleKey(file) && parts[i]!.metricsTruncated);
+      const cut = beaconsOnly
+        ? []
+        : plan.summaries.filter(({ file }, i) => isDayBundleKey(file) && parts[i]!.metricsTruncated);
       if (!cut.length) return mergeRumSummaries([...(parts as RumSummary[]), ...(await Promise.all(rows))]);
       for (const { file } of cut) cutShort.add(file.key);
       await mapLimit(cut, RUM_FETCH_CONCURRENCY, async ({ file, start, end }) => {
@@ -1169,4 +1330,33 @@ export async function queryRumWireFromRollup(
   const merged = await loadMergedRumSummary(source, params, options);
   if (!merged || merged.sampled) return null;
   return rumWireFromSummary(merged, params);
+}
+
+/**
+ * Computes per-UTC-day processed beacon counts from `rum_summary` `beacon` HLLs
+ * (using projected raw reads only for uncovered spans). Returns null when summaries
+ * are missing, incomplete, or predate `beacon` HLL rows so callers fall back to raw.
+ * `acc.beacons` records every processed beacon regardless of `sample_rate`, matching
+ * unweighted FOS Class A billing counts.
+ */
+export async function queryRumBeaconUsageFromRollup(
+  source: RumRollupSource,
+  params: RumQueryParams,
+  classARate: number,
+  options?: { rawManifest?: Manifest },
+): Promise<RumUsageResult | null> {
+  const merged = await loadMergedRumSummary(source, params, { ...options, beaconsOnly: true });
+  if (!merged) return null;
+  const byDate = new Map<string, number>();
+  for (const [bucket5Ms, bucket] of merged.buckets) {
+    if ((bucket.vitalsCount > 0 || bucket.errorsCount > 0) && !bucket.beaconHlls.has("all")) {
+      return null;
+    }
+    if (!bucket.beaconHlls.has("all")) continue;
+    const { beacons } = countBeacons(bucket, merged.buckets.get(bucket5Ms - BUCKET_MS));
+    if (beacons <= 0) continue;
+    const date = new Date(bucket5Ms).toISOString().slice(0, 10);
+    byDate.set(date, (byDate.get(date) ?? 0) + beacons);
+  }
+  return formatRumUsageResult(byDate.entries(), params, classARate);
 }

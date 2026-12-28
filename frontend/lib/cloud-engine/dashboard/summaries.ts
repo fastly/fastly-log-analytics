@@ -979,26 +979,36 @@ export function planCompactsFromWindows(
   };
 }
 
-const MAX_WINDOWS_PER_FILTERED_COMPACT = 10;
+const MAX_WINDOWS_PER_COMPACT = 10;
 
 /**
  * Reverts `planCompactsFromWindows` groups that fan out past 10 loose window
- * summaries per covered compact so readers fetch the compact instead of dozens
- * of small summaries.
+ * summaries per covered compact when the summaries are not smaller on the wire
+ * than the raw compact(s) (or when sizes are unavailable).
  */
 export function capCompactWindowFanout(
   coarse: { summaries: readonly SummaryUse[]; raw: readonly ManifestFile[] },
   compacted: SummaryPlan,
+  isUnbundled: (key: string) => boolean = (key) => key.includes("/summary="),
 ): { summaries: SummaryUse[]; raw: ManifestFile[] } {
   const keptCompactGroups: SummaryUse[][] = [];
   const revertedRawKeys = new Set<string>();
   for (const group of groupByCovers(compacted.summaries)) {
-    const unbundledCount = group.filter((u) => u.file.key.includes("/summary=")).length;
-    if (unbundledCount > Math.max(1, group[0].covers.length) * MAX_WINDOWS_PER_FILTERED_COMPACT) {
-      for (const use of group) {
-        for (const rawFile of use.covers) revertedRawKeys.add(rawFile.key);
+    const unbundledCount = group.filter((u) => isUnbundled(u.file.key)).length;
+    const covers = group[0].covers;
+    if (unbundledCount > Math.max(1, covers.length) * MAX_WINDOWS_PER_COMPACT) {
+      const allSizesKnown =
+        covers.length > 0 &&
+        covers.every((f) => Number.isFinite(f.size) && f.size > 0) &&
+        group.every((u) => Number.isFinite(u.file.size) && u.file.size > 0);
+      const summaryBytes = group.reduce((sum, u) => sum + u.file.size, 0);
+      const compactBytes = covers.reduce((sum, f) => sum + f.size, 0);
+      if (!allSizesKnown || summaryBytes >= compactBytes) {
+        for (const use of group) {
+          for (const rawFile of use.covers) revertedRawKeys.add(rawFile.key);
+        }
+        continue;
       }
-      continue;
     }
     keptCompactGroups.push(group);
   }

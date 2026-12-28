@@ -19,7 +19,14 @@ import {
   type RumQueryParams,
 } from "./rum";
 import { serviceScopeSql } from "./query-params";
-import { queryRumWireFromRollup, type RumRollupSource } from "./rum-rollup";
+import {
+  formatRumUsageResult,
+  queryRumBeaconUsageFromRollup,
+  queryRumWireFromRollup,
+  rumRollupEligible,
+  type RumRollupSource,
+  type RumUsageResult,
+} from "./rum-rollup";
 
 const BEACON_IDENTITY = `coalesce(nullif(req_id, ''), nullif(request_event_id, ''),
   CASE WHEN coalesce(client_id, '') <> ''
@@ -30,7 +37,19 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const MAX_PADDED_TREND_BUCKETS = 2000;
 
-export async function cloudRumUsage(params: RumQueryParams, classARate: number) {
+export async function cloudRumUsage(params: RumQueryParams, classARate: number): Promise<RumUsageResult> {
+  if (params.rollupSource && rumRollupEligible(params)) {
+    const fromSummary = await queryRumBeaconUsageFromRollup(
+      params.rollupSource,
+      params,
+      classARate,
+    ).catch((error: unknown) => {
+      params.signal?.throwIfAborted();
+      console.warn("fla: RUM usage summary read failed; reading raw Parquet", error);
+      return null;
+    });
+    if (fromSummary) return fromSummary;
+  }
   const engine = params.engine ?? getDuckDBEngine().readContext();
   const where = buildRumWhere(params);
   const errorWhere = buildRumWhere(params, "client_errors");
@@ -38,33 +57,18 @@ export async function cloudRumUsage(params: RumQueryParams, classARate: number) 
     SELECT ts_ms, ${BEACON_IDENTITY} AS beacon_id FROM client_vitals WHERE ${where} AND ${PAGE_VITALS}
     UNION ALL SELECT ts_ms, ${BEACON_IDENTITY} AS beacon_id FROM client_errors WHERE ${errorWhere}
   ) SELECT strftime(epoch_ms(ts_ms), '%Y-%m-%d') AS date, COUNT(DISTINCT beacon_id)::BIGINT AS beacons FROM events GROUP BY 1 ORDER BY 1`, [], params.signal);
-  const data = rows.map((row) => {
-    const beacons = Number(row.beacons);
-    return {
-      date: String(row.date),
-      beacon_count: beacons,
-      estimated_class_a_ops: beacons,
-      estimated_cost_usd: roundTo(beacons / 1000 * classARate, 6),
-    };
-  });
-  const total = data.reduce((sum, row) => sum + row.beacon_count, 0);
-  const days = (Date.parse(String(params.end_time)) - Date.parse(String(params.start_time))) / 86400000;
-  return {
-    data,
-    total_beacons: total,
-    total_estimated_class_a: total,
-    total_estimated_cost_usd: roundTo(total / 1000 * classARate, 6),
-    class_a_rate_per_1k: classARate,
-    average_beacons_per_day: days > 0 ? roundTo(total / days, 2) : 0,
-    note: "Estimated from processed RUM beacon identities, not raw delivery receipts. One FOS Class A operation is estimated per beacon; these operations are included in total FOS usage.",
-  };
+  return formatRumUsageResult(
+    rows.map((row) => [String(row.date), Number(row.beacons)] as [string, number]),
+    params,
+    classARate,
+  );
 }
 
 export async function cloudRumUsageChunked(
   params: RumQueryParams,
   classARate: number,
   streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
-) {
+): Promise<RumUsageResult> {
   const byDate = new Map<string, Hll>();
   await streamChunks(async (engine) => {
     const where = buildRumWhere(params);
@@ -82,26 +86,11 @@ export async function cloudRumUsageChunked(
       hll.add(id);
     }
   });
-  const data = [...byDate.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, hll]) => {
-    const beacons = Math.round(hll.count());
-    return {
-      date,
-      beacon_count: beacons,
-      estimated_class_a_ops: beacons,
-      estimated_cost_usd: roundTo(beacons / 1000 * classARate, 6),
-    };
-  });
-  const total = data.reduce((sum, row) => sum + row.beacon_count, 0);
-  const days = (Date.parse(String(params.end_time)) - Date.parse(String(params.start_time))) / 86400000;
-  return {
-    data,
-    total_beacons: total,
-    total_estimated_class_a: total,
-    total_estimated_cost_usd: roundTo(total / 1000 * classARate, 6),
-    class_a_rate_per_1k: classARate,
-    average_beacons_per_day: days > 0 ? roundTo(total / days, 2) : 0,
-    note: "Estimated from processed RUM beacon identities, not raw delivery receipts. One FOS Class A operation is estimated per beacon; these operations are included in total FOS usage.",
-  };
+  return formatRumUsageResult(
+    [...byDate.entries()].map(([date, hll]) => [date, hll.count()] as [string, number]),
+    params,
+    classARate,
+  );
 }
 
 export interface RumResourceLatencyItem {

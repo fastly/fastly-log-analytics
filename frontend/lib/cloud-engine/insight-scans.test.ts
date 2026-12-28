@@ -3,11 +3,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getDuckDBEngine } from "./dashboard/test-fixtures";
 import { ALL_TABLE_FIELDS, createNodeBackend, FIELD_DUCKDB_TYPES, type DuckDBReadContext } from "./dashboard/duckdb";
 import {
-  CLOUD_INSIGHT_DETECTORS, insightFollowUpChunks, insightScanColumns, queryCloudCacheCollapse, queryCloudInsights, weightInsightAggregateSql,
+  CLOUD_INSIGHT_DETECTORS, hasBaselineFingerprintCoverage, insightFollowUpChunks, insightScanColumns, queryCloudCacheCollapse, queryCloudInsights, weightInsightAggregateSql,
 } from "./insight-scans";
+import { emptyAgg, type Rollup } from "./dashboard/rollup-query";
 import { handleInsightAvailability, INSIGHT_DEFINITIONS, SELECTABLE_FINGERPRINT_INPUT_DETECTORS } from "./insights";
 import { escapeSqlLiteral } from "./sql-validator";
-import { GENERATED_CLOUD_WIRE_SLOTS } from "../generated/catalogMeta.generated";
+import { GENERATED_CLOUD_WIRE_SLOTS, GENERATED_INSIGHT_SUMMARY_CONTRACT } from "../generated/catalogMeta.generated";
 
 const tableRows = (table: unknown) => (table as { toArray(): Record<string, unknown>[] }).toArray();
 
@@ -1455,5 +1456,44 @@ describe("local Parquet insight scans", () => {
       summaryCovered: false,
       windowOnly: false,
     });
+  });
+
+  it("keeps fingerprint detectors on summary chunks when baseline fp_cov and HLLs are complete, and marks vary_fragmentation window_only", () => {
+    const fpChunks = insightFollowUpChunks(
+      ["botnet_grouping", "residential_fingerprint_dispersion"],
+      { hasBaseline: true },
+    );
+    expect(fpChunks.every((c) => c.summaryCovered)).toBe(true);
+
+    const fpRawChunks = insightFollowUpChunks(
+      ["botnet_grouping", "residential_fingerprint_dispersion"],
+      { hasBaseline: true, rawFingerprintBaseline: new Set(["botnet_grouping"]) },
+    );
+    expect(fpRawChunks.find((c) => c.ids.includes("botnet_grouping"))?.summaryCovered).toBe(false);
+    expect(fpRawChunks.find((c) => c.ids.includes("residential_fingerprint_dispersion"))?.summaryCovered).toBe(true);
+
+    const makeRollup = (overrides: Partial<Rollup> = {}): Rollup => ({
+      dims: new Map(),
+      series: new Map(),
+      seriesStepMs: 300_000,
+      fields: new Map(),
+      truncated: new Set(),
+      present: new Set(["ins_source/ja4", "ins_ip/fp_cov", "ins_ip/rfd_ja4", "all_fields_ip/ja4"]),
+      groups: new Map([
+        ["ins_ip", new Map([
+          ["fp_cov", new Map([["ja4", { ...emptyAgg(), requests: 10 }]])],
+          ["rfd_ja4", new Map([["fp1", { ...emptyAgg(), requests: 5 }]])],
+        ])],
+      ]),
+      ...overrides,
+    });
+    expect(hasBaselineFingerprintCoverage(makeRollup(), "botnet_grouping", "ja4")).toBe(true);
+    expect(hasBaselineFingerprintCoverage(makeRollup(), "residential_fingerprint_dispersion", "ja4")).toBe(true);
+    expect(hasBaselineFingerprintCoverage(makeRollup({ truncated: new Set(["ins_ip/fp_cov"]) }), "botnet_grouping", "ja4")).toBe(false);
+    expect(hasBaselineFingerprintCoverage(makeRollup({ truncated: new Set(["all_fields_ip/ja4"]) }), "botnet_grouping", "ja4")).toBe(false);
+    expect(hasBaselineFingerprintCoverage(makeRollup({ truncated: new Set(["ins_ip/rfd_ja4"]) }), "residential_fingerprint_dispersion", "ja4")).toBe(false);
+    expect(hasBaselineFingerprintCoverage(makeRollup({ present: new Set(["all_fields_ip/ja4"]) }), "botnet_grouping", "ja4")).toBe(false);
+    expect(GENERATED_INSIGHT_SUMMARY_CONTRACT.vary_fragmentation.window_only).toBe(true);
+    expect(GENERATED_INSIGHT_SUMMARY_CONTRACT.origin_ip_failure.uncut).toEqual(["dims/oip"]);
   });
 });

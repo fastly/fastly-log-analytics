@@ -1358,7 +1358,12 @@ export async function networkFromRollup(
               if (!part.present?.size) missing.push("present");
               if (part.loaded) {
                 if (!part.loaded.has("filtered_net")) missing.push("loaded:filtered_net");
-                if (!part.loaded.has("filtered_net_series")) missing.push("loaded:filtered_net_series");
+                if (
+                  requiredFilteredKeys.some((key) => key.startsWith("filtered_net_series/")) &&
+                  !part.loaded.has("filtered_net_series")
+                ) {
+                  missing.push("loaded:filtered_net_series");
+                }
               }
               if (part.present?.size) {
                 for (const key of requiredFilteredKeys) {

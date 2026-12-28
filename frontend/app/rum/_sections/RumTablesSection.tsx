@@ -288,13 +288,20 @@ export function RumClientResourceTablesSection({
 export function RumWorstPagesAndErrorsSection({
   worstPages,
   errors,
+  estimated = false,
 }: {
   worstPages: RumWorstPage[]
   errors: RumJsError[]
+  estimated?: boolean
 }) {
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-      <AnalyticsCard title="Worst Performing Pages" icon={<Monitor />} helpContent={<WorstPagesHelp />}>
+      <AnalyticsCard
+        title="Worst Performing Pages"
+        description={estimated ? 'Top 5 pages in this window · p75 values estimated from histograms' : 'Top 5 pages in this window'}
+        icon={<Monitor />}
+        helpContent={<WorstPagesHelp />}
+      >
         <DataTableReadonly
           columns={WORST_PAGE_COLUMNS}
           data={worstPages}
@@ -305,7 +312,12 @@ export function RumWorstPagesAndErrorsSection({
         />
       </AnalyticsCard>
 
-      <AnalyticsCard title="JavaScript Runtime Exceptions" icon={<ShieldAlert className="text-rose-500" />} helpContent={<JsExceptionsHelp />}>
+      <AnalyticsCard
+        title="JavaScript Runtime Exceptions"
+        description="Top 3 exceptions by count in this window"
+        icon={<ShieldAlert className="text-rose-500" />}
+        helpContent={<JsExceptionsHelp />}
+      >
         <div className="space-y-4">
           {errors.length === 0 ? (
             <p className="text-sm text-muted-foreground py-4 text-center">No JS errors captured in this window</p>

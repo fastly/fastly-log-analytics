@@ -82,6 +82,7 @@ class ValueRollupResult:
     p95_ms: float | None
     p99_ms: float | None
     gap_spans: tuple[tuple[datetime, datetime], ...] = ()
+    approx: bool = False
 
 
 def _parse_gap_spans(
@@ -469,4 +470,11 @@ def query_value_rollup_buckets(
                 - int(item.get("h11_cnt") or 0)
             )
         clean_rows.append(item)
-    return ValueRollupResult(buckets=clean_rows, p50_ms=p50_ms, p95_ms=p95_ms, p99_ms=p99_ms, gap_spans=gap_spans)
+    return ValueRollupResult(
+        buckets=clean_rows,
+        p50_ms=p50_ms,
+        p95_ms=p95_ms,
+        p99_ms=p99_ms,
+        gap_spans=gap_spans,
+        approx=p99_ms is not None,
+    )

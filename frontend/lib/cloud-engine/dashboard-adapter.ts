@@ -238,6 +238,72 @@ function dashboardHitRate(hits: number, misses: number): number | null {
   return ratio === null ? null : Math.round(ratio * 10_000) / 100;
 }
 
+const DASHBOARD_OVERALL_LATENCY_SPEC = defineSummarySpec({
+  groups: ["series5"],
+  columns: ["requests", "elapsed_hist"],
+  only: {
+    requests: ["series5"],
+    elapsed_hist: ["series5"],
+  },
+  fields: {
+    series5: ["overall"],
+  },
+});
+
+type DashboardRollupTimeseries = {
+  totalRows: number;
+  timeSeries: Array<{ time: string; value: number; category: null }>;
+  approx?: boolean;
+  approxNote?: string;
+};
+
+const LATENCY_HIST_APPROX_NOTE = "Latency percentiles are estimated from summary histograms.";
+const summaryLatencyByRequest = new WeakMap<Request, DashboardRollupTimeseries>();
+
+const LATENCY_QUANTILES = new Map([
+  ["p50_latency", 0.5],
+  ["p95_latency", 0.95],
+  ["p99_latency", 0.99],
+]);
+
+export async function dashboardLatencyFromSummaryRollup(
+  serviceId: string | undefined,
+  fromMs: number,
+  toMs: number,
+  bucketMs: number,
+  metric: string,
+  signal: AbortSignal,
+): Promise<DashboardRollupTimeseries | null> {
+  const q = LATENCY_QUANTILES.get(metric);
+  if (q === undefined || bucketMs < 300_000) return null;
+  const result = await queryRollup(cloudFileSource(serviceId), {
+    fromMs,
+    toMs,
+    signal,
+    spec: DASHBOARD_OVERALL_LATENCY_SPEC,
+  });
+  if (!result || result.dataFromMs > fromMs || result.dataThroughMs < toMs) return null;
+  const overall = rebucketSeries(result.rollup, "overall", bucketMs)?.get("");
+  if (!overall) return null;
+  let totalRows = 0;
+  const timeSeries: Array<{ time: string; value: number; category: null }> = [];
+  for (const [t, agg] of [...overall.entries()].sort((a, b) => a[0] - b[0])) {
+    if (t < fromMs || t >= toMs) continue;
+    totalRows += agg.requests;
+    const val = agg.hists.elapsed?.quantile(q);
+    if (val != null && Number.isFinite(val)) {
+      timeSeries.push({ time: new Date(t).toISOString(), value: val / 1000, category: null });
+    }
+  }
+  if (totalRows > 0 && timeSeries.length === 0) return null;
+  return {
+    totalRows,
+    timeSeries,
+    approx: true,
+    approxNote: LATENCY_HIST_APPROX_NOTE,
+  };
+}
+
 export async function dashboardTimeseriesFromFilteredRollup(
   serviceId: string | undefined,
   fromMs: number,
@@ -246,7 +312,7 @@ export async function dashboardTimeseriesFromFilteredRollup(
   metric: string,
   filter: { field: string; value: string },
   signal: AbortSignal,
-): Promise<{ totalRows: number; timeSeries: Array<{ time: string; value: number; category: null }> } | null> {
+): Promise<DashboardRollupTimeseries | null> {
   if (bucketMs < 300_000) return null;
   // Separate TTFB histograms cannot reconstruct the per-row origin fallback or prove filtered bucket coverage.
   if (![
@@ -311,7 +377,12 @@ export async function dashboardTimeseriesFromFilteredRollup(
       timeSeries.push({ time: new Date(t).toISOString(), value, category: null });
     }
   }
-  return { totalRows, timeSeries };
+  const isLatencyMetric = LATENCY_QUANTILES.has(metric);
+  return {
+    totalRows,
+    timeSeries,
+    ...(isLatencyMetric ? { approx: true, approxNote: LATENCY_HIST_APPROX_NOTE } : {}),
+  };
 }
 
 export function toBucketInterval(
@@ -444,81 +515,112 @@ export async function tryDashboardFilteredRollupFastPath(
       panels.chart && !panels.map &&
       body.include_time_series === true &&
       body.include_map_data === false);
-  if (isChartOnly) {
+  const now = Date.now();
+  const fromMs = parseEpochMs(body.start_time) ?? now - 86_400_000;
+  const toMs = parseEpochMs(body.end_time) ?? now;
+  const interval = toBucketInterval(chartInterval, fromMs, toMs);
+  if (panels.chart && interval !== "1s" && Number.isFinite(fromMs) && Number.isFinite(toMs) && fromMs < toMs) {
     const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
-    const now = Date.now();
-    const fromMs = parseEpochMs(body.start_time) ?? now - 86_400_000;
-    const toMs = parseEpochMs(body.end_time) ?? now;
-    const interval = toBucketInterval(chartInterval, fromMs, toMs);
-    if (interval !== "1s") {
-      const filter = singleLowCardFilter(body.filters, body.custom_filters, body);
-      if (filter && Number.isFinite(fromMs) && Number.isFinite(toMs) && fromMs < toMs) {
-        const bucketMs = { "1m": 60_000, "5m": 300_000, "1h": 3_600_000, "1d": 86_400_000 }[interval];
-        const serviceId =
-          url.searchParams.get("service_id") ??
-          request.headers.get("x-service-id") ??
-          (typeof body.service_id === "string" && body.service_id ? body.service_id : undefined);
-        const filteredRollupAnswer = await dashboardTimeseriesFromFilteredRollup(
-          serviceId,
-          fromMs,
-          toMs,
-          bucketMs,
-          metric,
-          filter,
-          request.signal,
-        ).catch((error: unknown) => {
-          if (isCatalogHeadBehindError(error)) throw error;
-          return null;
-        });
-        deps.assertAdapterEpoch(request, entryMetaEpoch);
-        if (filteredRollupAnswer) {
-          const filters = filtersPayloadToPredicates(body.filters, body.custom_filters);
-          const whereClause = compileFiltersToSql(filters, false, [], new Map());
-          const durationMs = Math.max(1, Math.round(
-            (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt,
-          ));
-          const sqlText = `ROLLUP_FILTERED_SLICE(${filter.field}=${filter.value})`;
-          useFilterStore.getState().setLastFetchMeta({
-            vcpuMs: null,
-            engine: "Rollups",
-            cachedFiles: 0,
-            fetchedFiles: 0,
-          });
-          void deps.postCloudQueryTelemetry({
-            files_listed: 0,
-            files_fetched: 0,
-            files_cached: 0,
-            cdn_hits: 0,
-            vcpu_ms: null,
-            bytes_scanned: 0,
-            rows_scanned: filteredRollupAnswer.totalRows,
-            duration_ms: durationMs,
-            surface: "dashboard",
-            outcome: "ok",
-            sql: sqlText,
-            engine: "Rollups",
-            endpoint: path,
-          }, serviceId, origin);
-          return deps.jsonResponse({
-            _is_cached: false,
-            earliest_log_at: filteredRollupAnswer.totalRows > 0 ? new Date(fromMs).toISOString() : null,
-            latest_log_at: filteredRollupAnswer.totalRows > 0 ? new Date(toMs).toISOString() : null,
-            data: {},
-            map_data: [],
-            total_rows: filteredRollupAnswer.totalRows,
-            total_rows_total: filteredRollupAnswer.totalRows,
-            where_clause: whereClause,
-            interval: { "1m": "1 minute", "5m": "5 minutes", "1h": "1 hour", "1d": "1 day" }[interval],
-            metric,
-            time_series: filteredRollupAnswer.timeSeries,
-          }, request, {
-            sql: sqlText,
-            duration_ms: durationMs,
-            engine: "Rollups",
-            vcpu_ms: null,
-            rows: filteredRollupAnswer.totalRows,
-          });
+    const bucketMs = { "1m": 60_000, "5m": 300_000, "1h": 3_600_000, "1d": 86_400_000 }[interval];
+    const serviceId =
+      url.searchParams.get("service_id") ??
+      request.headers.get("x-service-id") ??
+      (typeof body.service_id === "string" && body.service_id ? body.service_id : undefined);
+    const filters = filtersPayloadToPredicates(body.filters, body.custom_filters);
+    const filter = singleLowCardFilter(body.filters, body.custom_filters, body);
+    const respondFromRollup = (
+      answer: DashboardRollupTimeseries,
+      sqlText: string,
+    ) => {
+      const whereClause = compileFiltersToSql(filters, false, [], new Map());
+      const durationMs = Math.max(1, Math.round(
+        (typeof performance !== "undefined" ? performance.now() : Date.now()) - startedAt,
+      ));
+      useFilterStore.getState().setLastFetchMeta({
+        vcpuMs: null,
+        engine: "Rollups",
+        cachedFiles: 0,
+        fetchedFiles: 0,
+      });
+      void deps.postCloudQueryTelemetry({
+        files_listed: 0,
+        files_fetched: 0,
+        files_cached: 0,
+        cdn_hits: 0,
+        vcpu_ms: null,
+        bytes_scanned: 0,
+        rows_scanned: answer.totalRows,
+        duration_ms: durationMs,
+        surface: "dashboard",
+        outcome: "ok",
+        sql: sqlText,
+        engine: "Rollups",
+        endpoint: path,
+      }, serviceId, origin);
+      return deps.jsonResponse({
+        _is_cached: false,
+        ...(answer.approx ? { _approx: true, _approx_note: answer.approxNote } : {}),
+        earliest_log_at: answer.totalRows > 0 ? new Date(fromMs).toISOString() : null,
+        latest_log_at: answer.totalRows > 0 ? new Date(toMs).toISOString() : null,
+        data: {},
+        map_data: [],
+        total_rows: answer.totalRows,
+        total_rows_total: answer.totalRows,
+        where_clause: whereClause,
+        interval: { "1m": "1 minute", "5m": "5 minutes", "1h": "1 hour", "1d": "1 day" }[interval],
+        metric,
+        time_series: answer.timeSeries,
+      }, request, {
+        sql: sqlText,
+        duration_ms: durationMs,
+        engine: "Rollups",
+        vcpu_ms: null,
+        rows: answer.totalRows,
+      });
+    };
+
+    if (isChartOnly && filter) {
+      const filteredRollupAnswer = await dashboardTimeseriesFromFilteredRollup(
+        serviceId,
+        fromMs,
+        toMs,
+        bucketMs,
+        metric,
+        filter,
+        request.signal,
+      ).catch((error: unknown) => {
+        if (isCatalogHeadBehindError(error)) throw error;
+        return null;
+      });
+      deps.assertAdapterEpoch(request, entryMetaEpoch);
+      if (filteredRollupAnswer) {
+        return respondFromRollup(
+          filteredRollupAnswer,
+          `ROLLUP_FILTERED_SLICE(${filter.field}=${filter.value})`,
+        );
+      }
+    } else if (filters.length === 0 && bucketMs >= 300_000 && LATENCY_QUANTILES.has(metric)) {
+      const summaryLatencyAnswer = await dashboardLatencyFromSummaryRollup(
+        serviceId,
+        fromMs,
+        toMs,
+        bucketMs,
+        metric,
+        request.signal,
+      ).catch((error: unknown) => {
+        if (isCatalogHeadBehindError(error)) throw error;
+        return null;
+      });
+      deps.assertAdapterEpoch(request, entryMetaEpoch);
+      if (summaryLatencyAnswer) {
+        if (isChartOnly) {
+          return respondFromRollup(
+            summaryLatencyAnswer,
+            "ROLLUP_SERIES5_OVERALL(elapsed_hist)",
+          );
         }
+        summaryLatencyByRequest.set(request, summaryLatencyAnswer);
+        return false;
       }
     }
   }
@@ -702,7 +804,9 @@ export async function dispatchDashboardRequest(
       }
     }
 
-    const rawMetric = panels.chart ? RAW_CHART_METRICS.get(metric) ??
+    const summaryLatency = summaryLatencyByRequest.get(request);
+    summaryLatencyByRequest.delete(request);
+    const rawMetric = panels.chart && !summaryLatency ? RAW_CHART_METRICS.get(metric) ??
       (interval === "1s" ? ROLLUP_CHART_METRICS.get(metric) : undefined) : undefined;
 
     const filterTypes = new Map<string, DuckDBColumnType>();
@@ -739,11 +843,13 @@ export async function dispatchDashboardRequest(
     `;
     const chunkPlan = deps.chunkedScans.get(request);
     let rawSeries: Record<string, unknown>[] | null = null;
+    let chunkedQuantileApprox = false;
     if (rawMetric && chunkPlan) {
       if (captured || ["p50_latency", "p95_latency", "p99_latency"].includes(metric)) {
         const valExpr = captured?.sample ?? "elapsed / 1000.0";
         const byBucket = new Map<number, TDigest>();
         const uncovered = new Set<number>();
+        let usedTDigest = false;
         await deps.runChunkedPlan(chunkPlan, request.signal, async (chunkRead) => {
           const rows = await chunkRead.executeSql<Record<string, unknown>>(
             `SELECT FLOOR(ts_ms / ${bucketMs}) * ${bucketMs} AS bucket_ms,
@@ -767,6 +873,7 @@ export async function dispatchDashboardRequest(
             if (!Number.isFinite(b) || n <= 0 || uncovered.has(b)) continue;
             const d = byBucket.get(b) ?? new TDigest();
             const qs = r.qs as unknown[] | undefined;
+            usedTDigest = true;
             d.addQuantileSummary({
               count: n,
               min: r.min_v != null ? Number(r.min_v) : null,
@@ -786,6 +893,7 @@ export async function dispatchDashboardRequest(
         rawSeries = [...byBucket.entries()]
           .sort((a, b) => a[0] - b[0])
           .map(([bucket_ms, d]) => ({ bucket_ms, value: d.quantile(q) }));
+        chunkedQuantileApprox = usedTDigest && byBucket.size > 0;
       } else if (metric === "hit_rate") {
         const byBucket = new Map<number, { num: number; total: number }>();
         const { numerator, denominator } = cacheRatioPartsSql("cache", "hit_ratio");
@@ -835,9 +943,11 @@ export async function dispatchDashboardRequest(
     ));
     const engineName = rawMetric || result.stats.fetched > 0 ? "DuckDB-Wasm" : "Rollups";
     const vcpuMs: number | null = null;
-    const sqlText = rawMetric ? rawSql : result.stats.fetched > 0
-      ? `SELECT time_bucket('${interval}', timestamp), ... FROM read_parquet(${result.stats.fetched} window files)`
-      : `ROLLUP_FAST_PATH(${result.stats.cached} summary files)`;
+    const sqlText = rawMetric ? rawSql : summaryLatency
+      ? "ROLLUP_SERIES5_OVERALL(elapsed_hist)"
+      : result.stats.fetched > 0
+        ? `SELECT time_bucket('${interval}', timestamp), ... FROM read_parquet(${result.stats.fetched} window files)`
+        : `ROLLUP_FAST_PATH(${result.stats.cached} summary files)`;
 
     useFilterStore.getState().setLastFetchMeta({
       vcpuMs,
@@ -876,19 +986,31 @@ export async function dispatchDashboardRequest(
       const total = maskIps && isSessionPiiColumn(field) ? (top.length > 0 ? 1 : 0) : card.total;
       return [field, card, top, total] as const;
     });
+    const approxNotes: string[] = [];
+    if (result.sampling) {
+      approxNotes.push("Request counts are inverse-probability estimates from sample_prob.");
+    }
+    if (summaryLatency?.approxNote) {
+      approxNotes.push(summaryLatency.approxNote);
+    }
+    if (chunkedQuantileApprox) {
+      approxNotes.push("Latency and size percentiles across chunks are merged from per-chunk quantile summaries (TDigest).");
+    }
+    const visitorCard = result.cards?.ip ?? result.cards?.client_ip;
     const aggregates = {
       _is_cached: false,
-      ...(result.sampling
+      ...(approxNotes.length > 0
         ? {
             _approx: true,
-            _approx_note: "Request counts are inverse-probability estimates from sample_prob.",
-            sampling: result.sampling,
+            _approx_note: approxNotes.join(" "),
           }
         : {}),
+      ...(result.sampling ? { sampling: result.sampling } : {}),
       earliest_log_at: totalReqs > 0 ? (result.from ?? null) : null,
       latest_log_at: totalReqs > 0 ? (result.to ?? null) : null,
-      data: Object.fromEntries(maskedCards.map(([field, card, top, total]) =>
-        [field, {
+      data: Object.fromEntries(maskedCards.map(([field, card, top, total]) => {
+        const isRedactedSession = maskIps && isSessionPiiColumn(field);
+        return [field, {
           top: decorateCardTop(field, top),
           total,
           top_n_limit: card.topNLimit ?? 10,
@@ -897,8 +1019,13 @@ export async function dispatchDashboardRequest(
             top.at(-1) ? top.filter((row) => row.count === top.at(-1)?.count).length : 0
           ),
           top_n_order: card.topNOrder ?? "count_desc_value_asc",
-        }],
-      )),
+          ...(card.approximate && !isRedactedSession ? { approximate: true } : {}),
+          ...(card.approximate && !isRedactedSession && card.unattributed !== undefined
+            ? { unattributed: card.unattributed }
+            : {}),
+          ...(card.distinctEstimated && !isRedactedSession ? { distinctEstimated: true } : {}),
+        }];
+      })),
       map_data: panels.map ? (result.cards.country?.all ?? result.cards.country?.top ?? [])
         .map((row) => ({ country: String(row.value), count: row.count })) : [],
       total_rows: totalReqs,
@@ -906,7 +1033,7 @@ export async function dispatchDashboardRequest(
       where_clause: whereClause,
       interval: { "1s": "1 second", "1m": "1 minute", "5m": "5 minutes", "1h": "1 hour", "1d": "1 day" }[interval],
       metric,
-      time_series: !panels.chart ? [] : rawSeries ? rawSeries.filter((row) => row.value !== null).map((row) => ({
+      time_series: !panels.chart ? [] : summaryLatency ? summaryLatency.timeSeries : rawSeries ? rawSeries.filter((row) => row.value !== null).map((row) => ({
         time: new Date(Number(row.bucket_ms)).toISOString(),
         value: Number(row.value),
         category: null,
@@ -968,7 +1095,12 @@ export async function dispatchDashboardRequest(
                 p99_latency_ms: 0,
                 cache_hit_ratio: cacheUnknown ? null : cacheRatio({ hit: totalHits, miss: totalMisses }, "hit_ratio", 100),
                 total_bandwidth_bytes: totalBytes,
-                unique_visitors: result.cards?.ip?.distinct ?? result.cards?.client_ip?.distinct ?? 0,
+                unique_visitors: visitorCard?.distinct ?? 0,
+                ...(visitorCard?.distinctEstimated
+                  ? { unique_visitors_estimated: true }
+                  : visitorCard?.approximate
+                    ? { unique_visitors_lower_bound: true }
+                    : {}),
               },
               aggregates,
               fields,

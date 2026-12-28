@@ -1077,6 +1077,36 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
     }
   })
 
+  test('renders expanded HLL and histogram disclosure for rollup _approx_note and plain note otherwise', async () => {
+    mockPost.mockResolvedValue({
+      data: {
+        ...CMCD_FIXTURE,
+        _approx: true,
+        _approx_note: 'Throughput percentiles are reconstructed from rollup histograms.',
+      },
+    } as never)
+    const { unmount } = renderWithQuery(<StreamingClient />, { queryClient })
+    expect(await screen.findByText(/HLL sketches and rollup histograms/i)).toBeInTheDocument()
+    expect(screen.getByText(/rebuffer_session_pct/i)).toBeInTheDocument()
+    expect(screen.getByText(/country median throughput/i)).toBeInTheDocument()
+    expect(screen.getByText('≈1,234')).toBeInTheDocument()
+    expect(screen.getByText('≈4.2%')).toBeInTheDocument()
+    unmount()
+    queryClient.clear()
+
+    mockPost.mockResolvedValue({
+      data: {
+        ...CMCD_FIXTURE,
+        _approx: true,
+        _approx_note: 'Throughput percentiles use approximate quantiles.',
+      },
+    } as never)
+    renderWithQuery(<StreamingClient />, { queryClient })
+    expect(await screen.findByText('Throughput percentiles use approximate quantiles.')).toBeInTheDocument()
+    expect(screen.queryByText(/HLL sketches and rollup histograms/i)).not.toBeInTheDocument()
+    expect(screen.getByText('1,234')).toBeInTheDocument()
+  })
+
   describe('CostCalculator calc logic with RUM', () => {
     test('returns correct calculations for DEFAULTS', () => {
       const results = calculate(DEFAULTS)

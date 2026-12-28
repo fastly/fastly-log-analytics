@@ -573,8 +573,24 @@ describe("Cloud scoring reads", () => {
       async (onChunk) => {
         await onChunk(cloudReadContext(reqAnalytics));
       },
-    ) as { available: boolean; health: { total_edge_rows: number; scored_rows: number; distinct_sids: number } };
+    ) as {
+      available: boolean;
+      _approx?: boolean;
+      _approx_note?: string;
+      health: {
+        total_edge_rows: number;
+        scored_rows: number;
+        distinct_sids: number;
+        _approx?: boolean;
+        _approx_note?: string;
+        distinct_sids_estimated?: boolean;
+      };
+    };
     expect(analytics.available).toBe(true);
+    expect(analytics._approx).toBe(true);
+    expect(analytics._approx_note).toMatch(/HyperLogLog.*TDigest/);
+    expect(analytics.health._approx).toBe(true);
+    expect(analytics.health.distinct_sids_estimated).toBe(true);
     expect(analytics.health.total_edge_rows).toBe(count);
     expect(analytics.health.scored_rows).toBe(count);
     expect(Math.abs(analytics.health.distinct_sids - count)).toBeLessThanOrEqual(count * 0.03);
@@ -584,7 +600,8 @@ describe("Cloud scoring reads", () => {
     const preview = await queryCloudScoring(
       reqUnchunkedPreview,
       "threshold-preview",
-    ) as { total_scored_sessions: number; flagged: { total: number } };
+    ) as { total_scored_sessions: number; flagged: { total: number }; _approx?: boolean };
+    expect(preview._approx).toBeUndefined();
     expect(preview.total_scored_sessions).toBe(count);
     expect(preview.flagged.total).toBe(102_500);
 
@@ -596,9 +613,35 @@ describe("Cloud scoring reads", () => {
       async (onChunk) => {
         await onChunk(cloudReadContext(reqPreview));
       },
-    ) as { total_scored_sessions: number; flagged: { total: number } };
+    ) as {
+      total_scored_sessions: number;
+      flagged: { total: number };
+      _approx?: boolean;
+      _approx_note?: string;
+      total_scored_sessions_estimated?: boolean;
+    };
+    expect(previewChunked._approx).toBe(true);
+    expect(previewChunked._approx_note).toMatch(/HyperLogLog/);
+    expect(previewChunked.total_scored_sessions_estimated).toBe(true);
     expect(Math.abs(previewChunked.total_scored_sessions - count)).toBeLessThanOrEqual(count * 0.03);
     expect(Math.abs(previewChunked.flagged.total - 102_500)).toBeLessThanOrEqual(102_500 * 0.03);
+
+    const reqLat = request("latency-timeseries");
+    const latChunked = await queryCloudScoringChunked(
+      reqLat,
+      "latency-timeseries",
+      async (onChunk) => {
+        await onChunk({
+          getPresentColumns: async () => new Set(["timestamp", "edge", "edge_score", "edge_score_rtt_us"]),
+          executeSql: async (sql: string) =>
+            sql.includes("QUANTILE_CONT")
+              ? [{ hour: "2026-11-01T23:00:00Z", scored_count: 2, fail_open_count: 0, total_count: 2, rtt_n: 2, rtt_min_v: 1000, rtt_qs: [1000, 1200, 1500, 1800, 1900, 2000, 2000], rtt_max_v: 2000, exec_n: 0 }]
+              : [],
+        } as never);
+      },
+    ) as { _approx?: boolean; _approx_note?: string };
+    expect(latChunked._approx).toBe(true);
+    expect(latChunked._approx_note).toMatch(/TDigest/);
   });
 
   it("deduplicates concurrent and repeated /scoring/labels fetches and isolates caller aborts", async () => {

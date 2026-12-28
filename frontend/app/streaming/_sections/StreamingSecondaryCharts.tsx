@@ -4,6 +4,7 @@ import React from 'react'
 import { BarChart3, Clock, Film, Globe, Play, Wifi } from 'lucide-react'
 import { PlotlyChart } from '@/components/PlotlyChart'
 import { AnalyticsCard, type AnalyticsCardError } from '@/components/AnalyticsCard'
+import { ApproxBadge } from '@/app/origin/_sections/Aggregates'
 import { DataTable } from '@/components/DataTable'
 import type { components, PlotlyTrace } from '@/types/api'
 import {
@@ -29,6 +30,7 @@ export interface StreamingSecondaryChartsProps {
   durationDistData: PlotlyTrace[]
   objectTypeData: PlotlyTrace[]
   streamingFormatRows: Array<{ streaming_format: string; session_count: number | null }>
+  isRollupApprox?: boolean
 }
 
 export function StreamingSecondaryCharts({
@@ -37,13 +39,21 @@ export function StreamingSecondaryCharts({
   durationDistData,
   objectTypeData,
   streamingFormatRows,
+  isRollupApprox = false,
 }: StreamingSecondaryChartsProps) {
+  const hllBadge = isRollupApprox ? (
+    <ApproxBadge message="Session counts and rebuffer rates are estimated from HLL sketches." />
+  ) : undefined
+  const countryBadge = isRollupApprox ? (
+    <ApproxBadge message="Session counts, rebuffer rates, and median throughput are estimated from HLL sketches and rollup histograms." />
+  ) : undefined
   return (
     <>
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
         <AnalyticsCard
           title="Top Content"
           icon={<Film className="h-4 w-4" />}
+          headerAction={hllBadge}
           {...queryStatus}
           isEmpty={!data?.top_content?.length}
           helpTitle={STREAMING_INFO.top_content.title}
@@ -83,6 +93,7 @@ export function StreamingSecondaryCharts({
         <AnalyticsCard
           title="Streaming Formats"
           icon={<Play className="h-4 w-4" />}
+          headerAction={hllBadge}
           {...queryStatus}
           isEmpty={!streamingFormatRows.length}
           helpTitle={STREAMING_INFO.streaming_formats.title}
@@ -96,6 +107,7 @@ export function StreamingSecondaryCharts({
         <AnalyticsCard
           title="Rebuffer Rate by Country"
           icon={<Globe className="h-4 w-4" />}
+          headerAction={countryBadge}
           {...queryStatus}
           isEmpty={!data?.rebuffer_by_country?.length}
           helpTitle={STREAMING_INFO.rebuffer_by_country.title}
@@ -107,6 +119,7 @@ export function StreamingSecondaryCharts({
         <AnalyticsCard
           title="Rebuffer Rate by ASN"
           icon={<Wifi className="h-4 w-4" />}
+          headerAction={hllBadge}
           {...queryStatus}
           isEmpty={!data?.rebuffer_by_asn?.length}
           helpTitle={STREAMING_INFO.rebuffer_by_asn.title}

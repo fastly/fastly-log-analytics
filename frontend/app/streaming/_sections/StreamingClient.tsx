@@ -18,6 +18,7 @@ import { CHART_COLORS, formatCountMaybe, formatDate, formatDuration, resolveRang
 import { analyticsReportQueryKey } from '@/lib/report-query-key'
 import { measureCloudQuery } from '@/lib/cloud-engine/readiness'
 import { AnalyticsCard, type AnalyticsCardError, useInViewOnce } from '@/components/AnalyticsCard'
+import { ApproxBadge } from '@/app/origin/_sections/Aggregates'
 import { ReportLayout } from '@/components/ReportLayout'
 import { StatCard } from '@/components/ui/confirm-dialog'
 import {
@@ -278,14 +279,23 @@ function StreamingBody({
     )
   }
 
+  const isApprox = data?._approx === true
+  const isRollupApprox = isApprox && Boolean(data?._approx_note?.includes('rollup histograms'))
+  const approxNote = isApprox
+    ? isRollupApprox
+      ? `${data?._approx_note} Session counts (Total Sessions, Peak Viewers, Top Content, Streaming Formats, Rebuffer by Country, Rebuffer by ASN), rebuffer rates (rebuffer_rate, rebuffer_session_pct), buffer percentiles (p10/p50/p95), and country median throughput are estimated from HLL sketches and rollup histograms.`
+      : (data?._approx_note || 'Throughput percentiles use approximate quantiles.')
+    : null
+  const approxPrefix = isRollupApprox ? '≈' : ''
+
   const statItems = [
-    { title: 'Total Sessions', value: hasStreamingData ? (formatCountMaybe(overview?.active_sessions) ?? '—') : '—', sub: 'in selected range', icon: Play, info: STREAMING_INFO.active_sessions },
-    { title: 'Peak Viewers', value: hasStreamingData ? (formatCountMaybe(overview?.peak_viewers) ?? '—') : '—', sub: 'max concurrent', icon: TrendingUp, info: STREAMING_INFO.peak_viewers },
+    { title: 'Total Sessions', value: hasStreamingData ? (formatCountMaybe(overview?.active_sessions) != null ? `${approxPrefix}${formatCountMaybe(overview?.active_sessions)}` : '—') : '—', sub: 'in selected range', icon: Play, info: STREAMING_INFO.active_sessions },
+    { title: 'Peak Viewers', value: hasStreamingData ? (formatCountMaybe(overview?.peak_viewers) != null ? `${approxPrefix}${formatCountMaybe(overview?.peak_viewers)}` : '—') : '—', sub: 'max concurrent', icon: TrendingUp, info: STREAMING_INFO.peak_viewers },
     { title: 'Avg Duration', value: hasStreamingData && overview?.avg_session_duration != null ? formatDuration(overview.avg_session_duration) : '—', sub: 'per session', icon: Clock, info: STREAMING_INFO.avg_session_duration },
-    { title: 'Rebuffer Rate', value: hasStreamingData && overview?.rebuffer_rate != null ? `${overview.rebuffer_rate}%` : '—', sub: 'sessions with starvation', icon: AlertTriangle, info: STREAMING_INFO.rebuffer_rate },
+    { title: 'Rebuffer Rate', value: hasStreamingData && overview?.rebuffer_rate != null ? `${approxPrefix}${overview.rebuffer_rate}%` : '—', sub: 'sessions with starvation', icon: AlertTriangle, info: STREAMING_INFO.rebuffer_rate },
     { title: 'Avg Bitrate', value: hasStreamingData && overview?.avg_bitrate != null ? `${Math.round(overview.avg_bitrate)} kbps` : '—', sub: 'video segments', icon: Gauge, info: STREAMING_INFO.avg_bitrate },
     { title: 'Avg Buffer', value: hasStreamingData && overview?.avg_buffer_length != null ? `${Math.round(overview.avg_buffer_length)} ms` : '—', sub: 'video segments', icon: BarChart3, info: STREAMING_INFO.avg_buffer },
-    { title: 'Median Throughput', value: hasStreamingData && overview?.median_throughput != null ? `${Math.round(overview.median_throughput)} kbps` : '—', sub: 'measured throughput', icon: Wifi, info: STREAMING_INFO.median_throughput },
+    { title: 'Median Throughput', value: hasStreamingData && overview?.median_throughput != null ? `${isApprox ? '≈' : ''}${Math.round(overview.median_throughput)} kbps` : '—', sub: 'measured throughput', icon: Wifi, info: STREAMING_INFO.median_throughput },
   ]
 
   const overviewGrid = (
@@ -306,14 +316,24 @@ function StreamingBody({
   )
 
   const streamingToolbar = (
-    <div className="flex justify-end items-center min-h-[28px] mb-3">
-      <Link
-        href={streamingSessionsHref}
-        className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted transition-colors"
-      >
-        <ExternalLink className="h-3.5 w-3.5" />
-        Inspect Streaming Sessions
-      </Link>
+    <div className="space-y-2 mb-3">
+      <div className="flex flex-wrap justify-between items-center gap-2 min-h-[28px]">
+        <div className="flex items-center gap-2">
+          {isApprox && approxNote && <ApproxBadge message={approxNote} />}
+        </div>
+        <Link
+          href={streamingSessionsHref}
+          className="inline-flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-foreground hover:bg-muted transition-colors"
+        >
+          <ExternalLink className="h-3.5 w-3.5" />
+          Inspect Streaming Sessions
+        </Link>
+      </div>
+      {hasStreamingData && isApprox && approxNote && (
+        <p className="text-xs text-muted-foreground" role="note">
+          {approxNote}
+        </p>
+      )}
     </div>
   )
 
@@ -358,6 +378,9 @@ function StreamingBody({
         streamingFormatRows={streamingFormatRows}
         bitrateLadderRows={bitrateLadderRows}
         streamTypeRows={streamTypeRows}
+        isApprox={isApprox}
+        isRollupApprox={isRollupApprox}
+        approxNote={approxNote}
       />
     </>
   )

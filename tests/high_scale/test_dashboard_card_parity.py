@@ -1291,6 +1291,133 @@ def test_partial_minute_window_splits_interior_aggregates_and_edge_facts() -> No
     assert w_resp.approx is True
     assert w_resp.total_rows == 40
 
+    # Weighted edge with unsampled interior keeps rollup interior and only re-queries edge weighted.
+    hs_dashboard._dashboard_memo.cache.clear()
+    seen_w: list[str] = []
+
+    def _edge_only_weighted_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        seen_w.append(sql)
+        if "FROM request_aggregates" in sql:
+            return [{"value": "/a", "aggregate_count": 30}] if "AS total_count" not in sql else [{"total_count": 30}]
+        if "AS min_sample_prob" in sql and "edge_0_s" not in sql:
+            return [{"min_sample_prob": None}]
+        if "edge_0_s" in sql and "AS __total_count__" in sql:
+            if "__min_sample_prob__" in sql:
+                return [{"__total_count__": 2, "__min_sample_prob__": 0.25}]
+            return [{"__total_count__": 8}]
+        if "edge_0_s" in sql and "SELECT pair.1 AS field_name" in sql:
+            return [{"field_name": "url", "v": "/a", "c": 8, "nn_total": 8}]
+        return []
+
+    ew_client = FakeRealCHClient(_edge_only_weighted_handler, pending=_PENDING_SNAPSHOTS["empty"])
+    ew_svc = HighScaleService("svc-cards", ew_client, b"secret", _watermark())
+    ew_resp = aggregates(ew_svc, AggregatesRequest(fields=["url"], include_time_series=False), p_start, p_end)
+    assert ew_resp.total_rows == 38
+    assert any("FROM request_aggregates" in s for s in seen_w)
+    assert any("AS min_sample_prob" in s and "edge_0_s" not in s for s in seen_w)
+    assert not any("SELECT pair.1 AS field_name" in s and "edge_0_s" not in s for s in seen_w)
+
+
+def test_dashboard_chart_metric_routes_exact_metrics_to_rollups() -> None:
+    from backend.high_scale import dashboard as hs_dashboard
+
+    for metric, expected_dim, expected_val in (
+        ("5xx", "status", 4.0),
+        ("4xx", "status", 7.0),
+        ("hit_rate", "cache", 60.0),
+    ):
+        hs_dashboard._dashboard_memo.cache.clear()
+        seen: list[str] = []
+
+        def _handler(
+            sql: str, params: dict[str, Any], _dim: str = expected_dim, _m: str = metric
+        ) -> list[dict[str, Any]]:
+            seen.append(sql)
+            if "FROM request_aggregates" in sql:
+                if "AS chart_bucket" in sql:
+                    assert params["metric_dimension"] == _dim
+                    return [
+                        {
+                            "chart_bucket": "2026-09-14T00:01:00Z",
+                            "num": 4 if _m == "5xx" else (7 if _m == "4xx" else 3),
+                            "den": 5,
+                        }
+                    ]
+                if "AS total_count" in sql:
+                    return [{"total_count": 100}]
+                return [{"value": "/a", "aggregate_count": 100}]
+            if "FROM request_facts" in sql and "edge_0_s" in params and "AS chart_bucket" in sql:
+                return [{"chart_bucket": "2026-09-14T00:01:00Z", "num": 3, "den": 5}] if _m == "hit_rate" else []
+            return []
+
+        client = FakeRealCHClient(_handler, pending=_PENDING_SNAPSHOTS["empty"])
+        svc = HighScaleService("svc-cards", client, b"secret", _watermark())
+        resp = aggregates(
+            svc,
+            AggregatesRequest(
+                fields=["url"],
+                chart_metric=metric,
+                chart_interval="1 minute",
+                include_time_series=True,
+                include_map_data=False,
+            ),
+            "2026-09-14T00:01:00Z",
+            "2026-09-14T00:05:00Z",
+        )
+        assert any("FROM request_aggregates" in s and "AS chart_bucket" in s for s in seen), metric
+        assert not any("FROM request_facts" in s for s in seen), metric
+        assert resp.time_series and resp.time_series[0].value == expected_val
+
+    # Partial-minute hit_rate combines numerator and denominator sums across interior and edge.
+    hs_dashboard._dashboard_memo.cache.clear()
+    seen_pm: list[str] = []
+
+    def _pm_hit_handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        seen_pm.append(sql)
+        if "FROM request_aggregates" in sql and "AS chart_bucket" in sql:
+            return [{"chart_bucket": "2026-09-14T00:01:00Z", "num": 1, "den": 4}]
+        if "FROM request_facts" in sql and "edge_0_s" in params and "AS chart_bucket" in sql:
+            return [{"chart_bucket": "2026-09-14T00:01:00Z", "num": 4, "den": 6}]
+        return []
+
+    pm_client = FakeRealCHClient(_pm_hit_handler, pending=_PENDING_SNAPSHOTS["empty"])
+    pm_svc = HighScaleService("svc-cards", pm_client, b"secret", _watermark())
+    pm_resp = aggregates(
+        pm_svc,
+        AggregatesRequest(
+            fields=["url"],
+            chart_metric="hit_rate",
+            chart_interval="1 minute",
+            include_time_series=True,
+            include_map_data=False,
+        ),
+        "2026-09-14T00:00:30Z",
+        "2026-09-14T00:05:00Z",
+    )
+    assert any("FROM request_aggregates" in s and "AS chart_bucket" in s for s in seen_pm)
+    assert any("FROM request_facts" in s and "AS chart_bucket" in s for s in seen_pm)
+    assert pm_resp.time_series and pm_resp.time_series[0].value == 50.0
+
+    # throughput still stays on request_facts because hit-only resp_bytes is not in rollups.
+    hs_dashboard._dashboard_memo.cache.clear()
+    seen_tp: list[str] = []
+    tp_client = FakeRealCHClient(lambda sql, _p: seen_tp.append(sql) or [], pending=_PENDING_SNAPSHOTS["empty"])
+    tp_svc = HighScaleService("svc-cards", tp_client, b"secret", _watermark())
+    aggregates(
+        tp_svc,
+        AggregatesRequest(
+            fields=["url"],
+            chart_metric="throughput",
+            chart_interval="1 minute",
+            include_time_series=True,
+            include_map_data=False,
+        ),
+        "2026-09-14T00:01:00Z",
+        "2026-09-14T00:05:00Z",
+    )
+    assert not any("FROM request_aggregates" in s and "AS chart_bucket" in s for s in seen_tp)
+    assert any("FROM request_facts" in s and "AS bucket_start" in s for s in seen_tp)
+
 
 def test_filtered_top_n_collapses_materialized_chunks_and_folds_sample_prob() -> None:
     from backend.high_scale import dashboard as hs_dashboard
@@ -1587,6 +1714,9 @@ def test_field_values_partial_minute_splits_rollup_and_edge_facts(monkeypatch: p
             dim = params.get("dimension")
             if "AS total_count" in sql:
                 return [{"total_count": 300}]
+            if dim == "url" and "ILIKE {search_pat:String}" in sql:
+                assert params["search_pat"] == "%/api%"
+                return [{"v": "/api/v1", "c": 2}]
             if dim == "url":
                 return [
                     {"value": "/a", "aggregate_count": 50},
@@ -1610,9 +1740,11 @@ def test_field_values_partial_minute_splits_rollup_and_edge_facts(monkeypatch: p
             if "matched_asn_strs" in params:
                 assert "15169" in json.loads(params["matched_asn_strs"])
                 return [{"v": "15169", "c": 7}]
+            if params.get("search_pat") == "%/api%":
+                return [{"v": "/api/v1", "c": 1}]
             return [{"v": "/c", "c": 60}, {"v": "/a", "c": 5}]
         if "FROM request_facts" in sql:
-            return [{"v": "/api/v1", "c": 3}]
+            return [{"v": "B", "c": 3}]
         return []
 
     monkeypatch.setattr("backend.high_scale.dashboard.search_matching_asn_ints", lambda _sid, _q: {15169})
@@ -1640,10 +1772,16 @@ def test_field_values_partial_minute_splits_rollup_and_edge_facts(monkeypatch: p
     assert any("FROM request_aggregates" in s for s, _ in seen)
     assert any("splitByChar(',', custom_fields['waf_sig'])" in s and "edge_0_s" in p for s, p in seen)
 
-    # Non-label search still goes straight to full-window request_facts.
+    # Plain single-field search routes interior to request_aggregates and stitches edge facts.
     seen.clear()
     fv_search = field_values(svc, FieldValuesRequest(field="url", search="/api", limit=10), p_start, p_end)
     assert [(v.value, v.count) for v in fv_search.values] == [("/api/v1", 3)]
+    assert any("FROM request_aggregates" in s and "ILIKE {search_pat:String}" in s for s, _ in seen)
+    assert any("FROM request_facts" in s and "edge_0_s" in p for s, p in seen)
+    # Non-plain search still goes straight to full-window request_facts.
+    seen.clear()
+    fv_non_plain = field_values(svc, FieldValuesRequest(field="c_speed", search="B", limit=10), p_start, p_end)
+    assert [(v.value, v.count) for v in fv_non_plain.values] == [("broadband", 3)]
     assert not any("FROM request_aggregates" in s for s, _ in seen)
     assert any("FROM request_facts" in s and "edge_0_s" not in p for s, p in seen)
     # Sub-minute window with no full-minute interior falls back cleanly to request_facts.

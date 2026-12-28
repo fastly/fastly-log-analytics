@@ -198,3 +198,155 @@ def test_bubbleup_allows_pii_filter_keys_for_admin():
     ctx = DummyContext()
     res = bubbleup(svc, req, ctx, req.start_time, req.end_time)
     assert len(res.dimensions) == 2
+
+
+def test_bubbleup_routes_unfiltered_non_pii_dims_to_rollups_chdb() -> None:
+    import json
+    from datetime import UTC, datetime
+    from pathlib import Path
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+
+    chdb = pytest.importorskip("chdb.session")
+    sql_root = Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql"
+    svc_id = "svc-bubbleup-chdb"
+    bid = str(uuid4())
+    with chdb.Session() as db:
+        db.query("SET session_timezone='UTC'")
+        for fname in ("publication_schema.sql", "request_schema.sql"):
+            ddl = prepare_schema_sql((sql_root / fname).read_text("utf-8"), replicated=False)
+            for stmt in ddl.split(";"):
+                cleaned = "\n".join(line for line in stmt.splitlines() if not line.lstrip().startswith("--")).strip()
+                if cleaned and "CREATE MATERIALIZED VIEW" not in cleaned and "request_insight_hourly" not in cleaned:
+                    db.query(cleaned)
+        for dom in ("request", "request_aggregate"):
+            db.query(
+                "INSERT INTO high_scale_batch_publications VALUES "
+                f"('{bid}', '{svc_id}', '{dom}', '1', 'dg', 1, 1, 1, 'visible', 1, now64(3))"
+            )
+        # 3 rows inside full minute 01:01 + 3 rows inside partial edge 01:00:30..01:01:00 = 6 (>= 5 threshold)
+        fact_rows = []
+        agg_counts: dict[tuple[str, str, str], int] = {}
+        specs = [
+            ("2026-12-01 00:30:10.000", "200", "HIT", "SJC", "/ok?a=1", "198.51.100.1", 6),
+            ("2026-12-01 01:00:40.000", "500", "MISS", "EWR", "/boom?x=1", "198.51.100.2", 3),
+            ("2026-12-01 01:01:10.000", "500", "MISS", "EWR", "/boom?x=2", "198.51.100.2", 3),
+        ]
+        ordinal = 0
+        for ts_str, status, cache, pop, url, ip, count in specs:
+            bkt = ts_str[:16] + ":00"
+            for _ in range(count):
+                ordinal += 1
+                fact_rows.append(
+                    json.dumps(
+                        {
+                            "service_id": svc_id,
+                            "event_id": str(uuid4()),
+                            "event_timestamp": ts_str,
+                            "ingest_timestamp": ts_str,
+                            "source_object_key": "k",
+                            "source_object_version": "v",
+                            "line_ordinal": ordinal,
+                            "transform_version": "t",
+                            "batch_id": bid,
+                            "publication_state": "visible",
+                            "country": "US",
+                            "client_ip": ip,
+                            "url": url,
+                            "capture_v1": 0,
+                            "custom_fields": {"status": status, "cache": cache, "pop": pop},
+                        }
+                    )
+                )
+            for dim, val in (("status", status), ("cache", cache), ("pop", pop), ("url", url)):
+                agg_counts[(bkt, dim, val)] = agg_counts.get((bkt, dim, val), 0) + count
+        db.query("INSERT INTO request_facts FORMAT JSONEachRow\n" + "\n".join(fact_rows))
+        agg_vals = [
+            f"('{svc_id}', toDateTime('{bkt}', 'UTC'), '{dim}', '{val}', {cnt}, '{bid}', 'visible')"
+            for (bkt, dim, val), cnt in sorted(agg_counts.items())
+        ]
+        db.query(
+            "INSERT INTO request_aggregates "
+            "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
+            + ", ".join(agg_vals)
+        )
+
+        class _ChdbReal:
+            _http = SimpleNamespace(_transport=object())
+
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+                self.calls.append(sql)
+                p = params or {}
+                rendered = re.sub(
+                    r"\{([a-zA-Z0-9_]+):[^}]+\}",
+                    lambda m: (
+                        f"toDateTime64('{p[m.group(1)].astimezone(UTC):%Y-%m-%d %H:%M:%S.%f}', 3, 'UTC')"
+                        if isinstance(p[m.group(1)], datetime)
+                        else f"'{str(p[m.group(1)]).replace(chr(39), chr(92) + chr(39))}'"
+                    ),
+                    sql,
+                )
+                return json.loads(str(db.query(rendered, "JSON")))["data"]
+
+        real_client = _ChdbReal()
+        svc_real = SimpleNamespace(service_id=svc_id, client=real_client)
+        raw_client = _ChdbReal()
+        svc_raw = SimpleNamespace(service_id=svc_id, client=raw_client)
+
+        # Whole-minute unfiltered non-PII dims: zero request_facts scans.
+        req_whole = _make_req(
+            start_time="2026-12-01T01:00:00Z",
+            end_time="2026-12-01T01:02:00Z",
+            baseline_start_time="2026-12-01T00:30:00Z",
+            baseline_end_time="2026-12-01T00:31:00Z",
+            dimensions=["status", "cache", "pop", "url"],
+        )
+        res_whole = bubbleup(svc_real, req_whole, DummyContext(), req_whole.start_time, req_whole.end_time)
+        assert any("FROM request_aggregates" in s for s in real_client.calls)
+        assert not any("FROM request_facts" in s for s in real_client.calls)
+        assert {d.dimension: {v.value: round(v.sel_share, 4) for v in d.values} for d in res_whole.dimensions} == {
+            "status": {"500": 1.0, "200": 0.0},
+            "cache": {"MISS": 1.0, "HIT": 0.0},
+            "pop": {"EWR": 1.0, "SJC": 0.0},
+            "url": {"/boom": 1.0, "/ok": 0.0},
+        }
+
+        # Partial edge stitches 3 (edge) + 3 (interior) = 6 >= 5 and keeps client_ip on request_facts.
+        real_client.calls.clear()
+        req_edge = _make_req(
+            start_time="2026-12-01T01:00:30Z",
+            end_time="2026-12-01T01:02:00Z",
+            baseline_start_time="2026-12-01T00:30:00Z",
+            baseline_end_time="2026-12-01T00:31:00Z",
+            dimensions=["status", "url", "client_ip"],
+        )
+        res_edge = bubbleup(svc_real, req_edge, DummyContext(), req_edge.start_time, req_edge.end_time)
+        dims_edge = {
+            d.dimension: {v.value: (round(v.sel_share, 4), round(v.base_share, 4)) for v in d.values}
+            for d in res_edge.dimensions
+        }
+        assert dims_edge["status"] == {"500": (1.0, 0.0), "200": (0.0, 1.0)}
+        assert dims_edge["url"] == {"/boom": (1.0, 0.0), "/ok": (0.0, 1.0)}
+        assert dims_edge["client_ip"] == {"198.51.100.2": (1.0, 0.0), "198.51.100.1": (0.0, 1.0)}
+        assert any("FROM request_aggregates" in s for s in real_client.calls)
+        assert any("FROM request_facts" in s for s in real_client.calls)
+
+        # Filtered request stays strictly on request_facts.
+        raw_client.calls.clear()
+        req_flt = _make_req(
+            start_time="2026-12-01T01:00:00Z",
+            end_time="2026-12-01T01:02:00Z",
+            baseline_start_time="2026-12-01T00:30:00Z",
+            baseline_end_time="2026-12-01T00:31:00Z",
+            dimensions=["status"],
+            filters={"pop": {"mode": "include", "values": ["EWR"]}},
+        )
+        res_flt = bubbleup(svc_raw, req_flt, DummyContext(), req_flt.start_time, req_flt.end_time)
+        assert not any("FROM request_aggregates" in s for s in raw_client.calls)
+        assert any("FROM request_facts" in s for s in raw_client.calls)
+        assert [d.dimension for d in res_flt.dimensions] == ["status"]

@@ -526,7 +526,12 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
       expect(explodingEngine.executeSql).not.toHaveBeenCalled();
 
       expect(wire.no_data).toBe(false);
-      expect(wire.estimated).toBe(false);
+      expect(wire.estimated).toBe(true);
+      expect((wire as { _approx?: boolean })._approx).toBe(true);
+      expect((wire as { estimation_reasons?: string[] }).estimation_reasons).toEqual(
+        expect.arrayContaining(["histogram CWV percentiles"]),
+      );
+      expect((wire as { _approx_note?: string })._approx_note).toContain("Summary rollup values are approximate");
       expect(wire.vitals.fcp.p75).toBeGreaterThan(1.0);
       expect(wire.vitals.ttfb.p75).toBeGreaterThan(0.3);
       expect(wire.vitals.fid.fcp).toBe(wire.vitals.fcp.p75);
@@ -1385,5 +1390,122 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
     } finally {
       await engine.reset();
     }
+  });
+
+  it("routes cloudRumUsage through rum_summary beacon HLLs and falls back to SQL when beacon rows are absent", async () => {
+    const T_H8 = Date.UTC(2027, 0, 15, 8, 0, 0);
+    const T_H9 = T_H8 + 3_600_000;
+    const buildSummary = (includeBeacon: boolean, sampled = false) => {
+      const hll0 = new Hll();
+      hll0.add("req-a");
+      hll0.add("req-b");
+      const hll1 = new Hll();
+      hll1.add("req-b");
+      hll1.add("req-c");
+      const rows: Array<{
+        kind: string; bucket: bigint | null; key: string | null; count: bigint | null;
+        good: bigint | null; poor: bigint | null;
+        value_hist: Uint8Array | null; lcp_hist: Uint8Array | null; cls_hist: Uint8Array | null; inp_hist: Uint8Array | null;
+        cid_hll: Uint8Array | null; msg_hll: Uint8Array | null;
+        min_line: bigint | null; min_col: bigint | null; last_ts: bigint | null; truncated: boolean | null;
+      }> = [
+        {
+          kind: "vitals_total", bucket: BigInt(T_H8), key: "", count: BigInt(2),
+          good: null, poor: null, value_hist: null, lcp_hist: null, cls_hist: null, inp_hist: null,
+          cid_hll: null, msg_hll: null, min_line: null, min_col: null, last_ts: null, truncated: false,
+        },
+      ];
+      if (includeBeacon) {
+        rows.push(
+          {
+            kind: "beacon", bucket: BigInt(T_H8), key: "all", count: null,
+            good: null, poor: null, value_hist: null, lcp_hist: null, cls_hist: null, inp_hist: null,
+            cid_hll: hll0.toBytes(), msg_hll: null, min_line: null, min_col: null, last_ts: null, truncated: false,
+          },
+          {
+            kind: "beacon", bucket: BigInt(T_H8 + 300_000), key: "all", count: null,
+            good: null, poor: null, value_hist: null, lcp_hist: null, cls_hist: null, inp_hist: null,
+            cid_hll: hll1.toBytes(), msg_hll: null, min_line: null, min_col: null, last_ts: null, truncated: false,
+          },
+        );
+      }
+      if (sampled) {
+        rows.push({
+          kind: "sampled", bucket: null, key: "", count: null,
+          good: null, poor: null, value_hist: null, lcp_hist: null, cls_hist: null, inp_hist: null,
+          cid_hll: null, msg_hll: null, min_line: null, min_col: null, last_ts: null, truncated: false,
+        });
+      }
+      return parquetWriteBuffer({
+        columnData: [
+          { name: "kind", type: "STRING", data: rows.map((r) => r.kind) },
+          { name: "bucket", type: "TIMESTAMP", data: rows.map((r) => (r.bucket == null ? null : new Date(Number(r.bucket)))) },
+          { name: "key", type: "STRING", data: rows.map((r) => r.key) },
+          { name: "count", type: "INT64", data: rows.map((r) => r.count) },
+          { name: "good", type: "INT64", data: rows.map((r) => r.good) },
+          { name: "poor", type: "INT64", data: rows.map((r) => r.poor) },
+          { name: "value_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.value_hist) },
+          { name: "lcp_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.lcp_hist) },
+          { name: "cls_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.cls_hist) },
+          { name: "inp_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.inp_hist) },
+          { name: "cid_hll", type: "BYTE_ARRAY", data: rows.map((r) => r.cid_hll) },
+          { name: "msg_hll", type: "BYTE_ARRAY", data: rows.map((r) => r.msg_hll) },
+          { name: "min_line", type: "INT64", data: rows.map((r) => r.min_line) },
+          { name: "min_col", type: "INT64", data: rows.map((r) => r.min_col) },
+          { name: "last_ts", type: "INT64", data: rows.map((r) => r.last_ts) },
+          { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+        ],
+        kvMetadata: [{ key: "flp_rum_summary", value: "1" }],
+      });
+    };
+
+    const key = "processed/summary_bundle/rum/year=2027/month=01/day=15/hour_bundle=08-c1-n2-h0123456789abcdef.parquet";
+    const makeSrc = (buf: ArrayBuffer): RumRollupSource => ({
+      async fetchJson() {
+        return {
+          files: [{ key, kind: "hour", start: new Date(T_H8).toISOString(), end: new Date(T_H9).toISOString(), size: buf.byteLength, rows: 2 }],
+          next_cursor: null,
+          complete: true,
+        };
+      },
+      async fetchFile() {
+        return { bytes: buf, cached: false };
+      },
+    });
+    const explodingEngine = {
+      executeSql: vi.fn(() => {
+        throw new Error("SQL must not run when beacon HLLs cover range");
+      }),
+    } as unknown as DuckDBAnalyticalEngine;
+
+    const fromSummary = await cloudRumUsage(
+      {
+        start_time: new Date(T_H8).toISOString(),
+        end_time: new Date(T_H9).toISOString(),
+        engine: explodingEngine,
+        rollupSource: makeSrc(buildSummary(true, true)),
+      },
+      0.005,
+    );
+    expect(explodingEngine.executeSql).not.toHaveBeenCalled();
+    expect(fromSummary.total_beacons).toBe(3);
+    expect(fromSummary.data).toEqual([
+      { date: "2027-01-15", beacon_count: 3, estimated_class_a_ops: 3, estimated_cost_usd: 0.000015 },
+    ]);
+
+    const fallbackEngine = {
+      executeSql: vi.fn(async () => [{ date: "2027-01-15", beacons: 7 }]),
+    } as unknown as DuckDBAnalyticalEngine;
+    const fromFallback = await cloudRumUsage(
+      {
+        start_time: new Date(T_H8).toISOString(),
+        end_time: new Date(T_H9).toISOString(),
+        engine: fallbackEngine,
+        rollupSource: makeSrc(buildSummary(false)),
+      },
+      0.005,
+    );
+    expect(fallbackEngine.executeSql).toHaveBeenCalledTimes(1);
+    expect(fromFallback.total_beacons).toBe(7);
   });
 });

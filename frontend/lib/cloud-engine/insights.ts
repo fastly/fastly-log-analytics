@@ -1826,19 +1826,21 @@ export async function handleInsights(
         }
         break;
       }
-      case "residential_fingerprint_dispersion":
-        for (const r of scan(ctx.fpAggregateRows)) {
+      case "residential_fingerprint_dispersion": {
+        const fpCol = ctx.selectedInputByDetector?.[d.id] ?? (ctx.availableColumns?.has("ja4") ? "ja4" : "ja3");
+        for (const r of scan(ctx.fpAggregateRowsByDetector?.[d.id] ?? ctx.fpAggregateRows)) {
           if (typeof r.fp !== "string" || !r.fp || r.cipher != null) continue;
           const wIps = n(r, "rfd_w_ips"), wAsns = n(r, "rfd_w_asns"), wReqs = n(r, "rfd_w_reqs");
           const bIps = n(r, "rfd_b_ips"), bAsns = n(r, "rfd_b_asns");
           if (wIps >= 30 && wAsns >= 5) {
             const asnExp = wAsns / Math.max(bAsns, 1);
             add(r.fp, wAsns, bIps, "ASNs",
-              { ja4: r.fp, ips: wIps, asns: wAsns, requests: wReqs, asn_expansion_ratio: Math.round(asnExp * 10) / 10, filters: { ja4: r.fp } },
+              { [fpCol]: r.fp, ips: wIps, asns: wAsns, requests: wReqs, asn_expansion_ratio: Math.round(asnExp * 10) / 10, filters: { [fpCol]: r.fp } },
               asnExp >= 3 ? "critical" : "warning", "baseline IPs");
           }
         }
         break;
+      }
       case "stale_browser_version":
         for (const r of scan(ctx.staleBrowserRows)) {
           const wReqs = n(r, "w_reqs"), wIps = n(r, "w_ips"), bReqs = n(r, "b_reqs");

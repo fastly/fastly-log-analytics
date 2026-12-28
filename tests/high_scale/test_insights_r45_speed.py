@@ -213,8 +213,8 @@ def test_build_misc_geo_asn_url_cache_forward_window_and_row_sample_stride() -> 
     raw_part, rollup_part = misc_sql.split("UNION ALL", 1)
     assert "toFloat64(20)" in raw_part
     assert "toFloat64(8)" in raw_part
-    assert "bucket_start >= toDateTime(" in rollup_part
-    assert "request_count AS n" not in rollup_part
+    assert "bucket_start >= toDateTime(" not in rollup_part
+    assert "request_count AS n" in rollup_part
 
     for builder, active, present in (
         (batches._build_geo, {"new_country_traffic", "city_surges"}, {"country", "city", "region"}),

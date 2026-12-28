@@ -92,12 +92,13 @@ from .rollup import (
     baseline_hours_span,
     coverage_sql_for_spans,
     covered_span,
+    covered_spans,
     hour_totals,
     repair_marker_hours_sql,
     rollup_base_sql,
     scoped_effective_rollup_from_sql,
 )
-from .settled_rollup import SettledHourMarker, read_settled_hours, split_settled_spans
+from .settled_rollup import SettledHourMarker, read_settled_hours
 from .sql_queries import (
     _LOW_AND_SLOW_CANDIDATE_LIMIT,
     COMPRESSION_SCAN_MAX_ROWS,
@@ -107,7 +108,10 @@ from .sql_queries import (
     _base_sql,
     _detection_for,
     _pk_range_or_expr,
+    _sample_weight_sql,
+    _uncovered_spans,
     baseline_sample_stride,
+    beaconing_trailing_subwindow_s,
     build_baseline_sample_plan,
     build_pk_time_sample_clause,
     compression_snapshot_sql,
@@ -121,6 +125,8 @@ from .sql_queries import (
     new_probe_urls_prior_sql,
     new_probe_urls_window_sql,
     rewrite_materialized_cf,
+    trailing_subwindow_seconds,
+    window_sample_stride,
 )
 
 logger = logging.getLogger(__name__)
@@ -255,6 +261,91 @@ def _asn_context(service_id: str, rows: list[tuple[Any, ...]], insight_id: str) 
     if not rows or not any(marker in insight_id for marker in _ASN_INSIGHT_MARKERS):
         return {}
     return build_insight_asn_context(service_id, rows, insight_id, include_cbsa="metro" in insight_id)
+
+
+def _rollup_multi_spans(
+    history: dict[str, Any], coverage: list[dict[str, Any]], baseline_start: datetime, window_start: datetime
+) -> dict[str, list[tuple[datetime, datetime]]]:
+    """Per rollup shape, all contiguous clean hour runs its rows can replace."""
+    hours = history.get("hours")
+    if not hours or not coverage:
+        return {}
+    raw = hour_totals(zip(hours, history.get("hour_rows") or [], history.get("hour_checksums") or [], strict=True))
+    by_shape: dict[str, list[tuple[object, object, object]]] = {}
+    for row in coverage:
+        count = row["covered_rows"] if "covered_rows" in row else row["row_count"]
+        by_shape.setdefault(str(row["shape"]), []).append((row["hour"], count, row["batch_checksum"]))
+    spans: dict[str, list[tuple[datetime, datetime]]] = {}
+    for shape, rows in by_shape.items():
+        if matched := covered_spans(baseline_start, window_start, raw, hour_totals(rows)):
+            spans[shape] = matched
+    return spans
+
+
+def _split_settled_for_spans(
+    spans: Sequence[tuple[datetime, datetime]],
+    settled_verified: Mapping[int, SettledHourMarker],
+) -> tuple[tuple[tuple[int, int], ...] | None, tuple[tuple[int, int], ...] | None]:
+    if not spans or not settled_verified:
+        return None, None
+    settled_pairs: list[tuple[int, int]] = []
+    unsettled_spans: list[tuple[int, int]] = []
+    for sp_start, sp_end in spans:
+        first_h = int(ceil_utc_hour(sp_start).timestamp())
+        last_h = int(floor_utc_hour(sp_end).timestamp())
+        for h in range(first_h, last_h, 3600):
+            marker = settled_verified.get(h)
+            if marker is not None and marker.generation > 0:
+                settled_pairs.append((h, marker.generation))
+            elif unsettled_spans and h == unsettled_spans[-1][1]:
+                unsettled_spans[-1] = (unsettled_spans[-1][0], h + 3600)
+            else:
+                unsettled_spans.append((h, h + 3600))
+    return (tuple(settled_pairs), tuple(unsettled_spans)) if settled_pairs else (None, None)
+
+
+def _format_duration_short(seconds: int) -> str:
+    mins = max(1, round(seconds / 60))
+    hours, rem_m = divmod(mins, 60)
+    if hours and rem_m:
+        return f"{hours}h {rem_m}m"
+    if hours:
+        return f"{hours}h"
+    return f"{rem_m}m"
+
+
+def _partial_window_meta(sub_s: int, span_s: int) -> tuple[str, dict[str, Any]]:
+    note = (
+        f"Partial coverage: scanned latest {_format_duration_short(sub_s)} "
+        f"of {_format_duration_short(span_s)} window due to scan budget."
+    )
+    return note, {"_approx": True, "_approx_note": note, "sampling": {"weighted": False, "min_sample_prob": 1.0}}
+
+
+def _apply_partial_window(
+    cards: list[tuple[str, dict[str, Any]]],
+    sub_s: int | None,
+    span_s: int,
+) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
+    if sub_s is None:
+        return cards, None
+    note, meta = _partial_window_meta(sub_s, span_s)
+    annotated: list[tuple[str, dict[str, Any]]] = []
+    for cid, card in cards:
+        if card.get("severity") == "error":
+            annotated.append((cid, card))
+            continue
+        summary = str(card.get("summary") or "")
+        updated = {
+            **card,
+            "summary": f"{summary} ({note})" if summary else note,
+            "_approx": True,
+            "_approx_note": note,
+        }
+        if not updated.get("items") and updated.get("severity") == "clean":
+            updated["severity"] = "info"
+        annotated.append((cid, updated))
+    return annotated, meta
 
 
 def _rollup_spans(
@@ -504,7 +595,7 @@ def _evaluate(
     client_tok = client_cache_token(service.client)
     b_ts = int(baseline_start.timestamp())
     w_ts = int(window_start.timestamp())
-    e_ts = int(now.timestamp())
+    e_ts = int(now.timestamp()) + (1 if now.microsecond else 0)
     first_full_h = ((b_ts + 3599 + bool(baseline_start.microsecond)) // 3600) * 3600
     first_req_h = (b_ts // 3600) * 3600
     last_full_h_end = (e_ts // 3600) * 3600
@@ -535,22 +626,24 @@ def _evaluate(
         if raw_b_stride > 1
         else None
     )
-    span_sample_plans: dict[tuple[datetime, datetime], BaselineSamplePlan] = {}
+    span_sample_plans: dict[tuple[tuple[datetime, datetime], ...], BaselineSamplePlan] = {}
 
-    def _baseline_plan_for_span(span: tuple[datetime, datetime] | None) -> BaselineSamplePlan | None:
-        if raw_b_stride <= 1 or span is None:
+    def _baseline_plan_for_spans(spans: Sequence[tuple[datetime, datetime]] | None) -> BaselineSamplePlan | None:
+        if raw_b_stride <= 1 or not spans:
             return baseline_sample_plan
-        cached_plan = span_sample_plans.get(span)
+        key = tuple(spans)
+        cached_plan = span_sample_plans.get(key)
         if cached_plan is None:
             cached_plan = build_baseline_sample_plan(
                 baseline_start,
                 window_start,
                 raw_b_stride,
                 hour_counts=baseline_hour_counts,
-                rollup_span=span,
+                rollup_span=key[0] if len(key) == 1 else None,
+                rollup_spans=key if len(key) > 1 else None,
                 max_rows=INSIGHTS_BASELINE_MAX_ROWS,
             )
-            span_sample_plans[span] = cached_plan
+            span_sample_plans[key] = cached_plan
         return cached_plan
 
     def _accept_cached_hour(h: int, entry: dict[str, Any] | None) -> bool:
@@ -1242,10 +1335,24 @@ def _evaluate(
         # Only check window-hour rollup coverage when a window-rollup batch can run;
         # keep it separate so live window checksum churn never busts the baseline coverage cache.
         window_rollup_eligible = (
-            len({"cache", "transport", "ost", "p_type", "method", "c_type"} & enabled_early) >= 2
+            bool(
+                {
+                    "cache",
+                    "transport",
+                    "ost",
+                    "p_type",
+                    "method",
+                    "c_type",
+                    "country",
+                    "asn",
+                    "ua",
+                    "referer",
+                    "waf_sig",
+                }
+                & enabled_early
+            )
+            or {"url", "status"} <= enabled_early
             or {"url", "cache"} <= enabled_early
-            or {"country", "city", "region"} <= enabled_early
-            or "asn" in enabled_early
         )
         settled_verified: dict[int, SettledHourMarker] = {}
         if use_rollup and history and history[0].get("hours") and history_hours >= baseline_hours:
@@ -1464,6 +1571,7 @@ def _evaluate(
         finish: Callable[[list[dict[str, Any]]], list[tuple[str, dict[str, Any]]]]
         on_error: Callable[[Exception], list[tuple[str, dict[str, Any]]]]
         run_fn: Callable[[], list[tuple[str, dict[str, Any]]]] | None = None
+        run_fn_with_meta: Callable[[], tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]] | None = None
         finish_with_meta: (
             Callable[[list[dict[str, Any]]], tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]] | None
         ) = None
@@ -1489,7 +1597,7 @@ def _evaluate(
         if raw_hours and raw_hour_rows:
             b_ts = int(baseline_start.timestamp())
             w_ts = int(window_start.timestamp())
-            e_ts = int(now.timestamp())
+            e_ts = int(now.timestamp()) + (1 if now.microsecond else 0)
             populated = [
                 (int(h), int(r))
                 for h, r in zip(raw_hours, raw_hour_rows, strict=False)
@@ -1534,7 +1642,10 @@ def _evaluate(
                     # Shrink slices proportionally inside dense hours so bursts stay below LIMIT and max_rows_to_read.
                     dur_s = max(1, int(span_s * (per_slice_budget / r)))
                     slack = span_s - dur_s
-                    offset = ((idx * 13) % 24) * slack // 24 if slack > 0 else 0
+                    # Pin the latest populated hour's slice to its end so the live trailing edge stays covered.
+                    offset = (
+                        slack if idx == len(selected) - 1 else (((idx * 13) % 24) * slack // 24) if slack > 0 else 0
+                    )
                     slices.append((lo + offset, lo + offset + dur_s))
             if slices:
                 eff_stride = max(2, math.ceil(total_rows / target_rows))
@@ -1565,21 +1676,19 @@ def _evaluate(
         return url_is_probe_ready_val
 
     def _estimate_uncovered_window_rows(
-        w_span_val: tuple[datetime, datetime] | None,
+        w_spans_val: Sequence[tuple[datetime, datetime]] | None,
     ) -> float | None:
-        if w_span_val is None:
+        if not w_spans_val:
             return None
         w_ts = int(window_start.timestamp())
         e_ts = int(now.timestamp()) + (1 if now.microsecond else 0)
-        wr_s = max(w_ts, int(w_span_val[0].timestamp()))
-        wr_e = min(e_ts, int(w_span_val[1].timestamp()))
-        uncovered_s = max(0, e_ts - w_ts) if wr_s >= wr_e else max(0, (wr_s - w_ts) + (e_ts - wr_e))
+        spans = _uncovered_spans(w_ts, e_ts, None, exclude_spans=w_spans_val)
+        uncovered_s = sum(hi - lo for lo, hi in spans)
         if uncovered_s <= 0:
             return 0.0
         raw_hours = proof.get("hours") or []
         raw_hour_rows = proof.get("hour_rows") or []
         if raw_hours and raw_hour_rows:
-            spans = [(w_ts, e_ts)] if wr_s >= wr_e else [(lo, hi) for lo, hi in ((w_ts, wr_s), (wr_e, e_ts)) if lo < hi]
             total = 0.0
             for h_raw, r_raw in zip(raw_hours, raw_hour_rows, strict=False):
                 h_lo = int(h_raw)
@@ -1695,30 +1804,22 @@ def _evaluate(
                 },
             )
         shape = ROLLUP_DETECTIONS.get(definition.id)
-        span = rollup_spans.get(shape) if shape else None
-        w_span = window_rollup_spans.get(shape) if shape else None
+        b_spans = rollup_multi_spans.get(shape, []) if shape else []
+        w_spans = window_rollup_multi_spans.get(shape, []) if shape else []
+        span = (b_spans[0][0], b_spans[-1][1]) if b_spans else None
+        w_span = (w_spans[0][0], w_spans[-1][1]) if w_spans else None
 
-        if w_span and (
-            filter_clause
-            or definition.id in ("error_spikes", "new_probe_urls")
-            or detection.window_only
-            or _WINDOW_AVG.search(detection.sql)
-        ):
+        if w_spans and (filter_clause or detection.window_only or _WINDOW_AVG.search(detection.sql)):
+            w_spans = []
             w_span = None
 
         query_params = params
         source: Literal["fact", "mixed"] = "fact"
         probe_col_ready = _url_is_probe_ready() if definition.id in ("low_and_slow", "new_probe_urls") else False
+        standalone_partial_sub_s: int | None = None
+        window_span_s = int(now.timestamp()) - int(window_start.timestamp())
 
-        def _settled_args_for_span(
-            span_val: tuple[datetime, datetime] | None,
-        ) -> tuple[tuple[tuple[int, int], ...] | None, tuple[tuple[int, int], ...] | None]:
-            if not span_val or not settled_verified:
-                return None, None
-            s_pairs, u_spans = split_settled_spans(span_val[0], span_val[1], settled_verified)
-            return (s_pairs, u_spans) if s_pairs else (None, None)
-
-        if shape and (span or w_span):
+        if shape and (b_spans or w_spans):
             row_sampled_rollup_ids = {
                 "error_spikes",
                 "new_probe_urls",
@@ -1726,8 +1827,8 @@ def _evaluate(
                 "ua_monoculture",
                 "waf_signal_spikes",
             }
-            b_settled, b_unsettled = _settled_args_for_span(span)
-            w_settled, w_unsettled = _settled_args_for_span(w_span)
+            b_settled, b_unsettled = _split_settled_for_spans(b_spans, settled_verified)
+            w_settled, w_unsettled = _split_settled_for_spans(w_spans, settled_verified)
             sql = rollup_base_sql(
                 detection,
                 definition.id,
@@ -1738,12 +1839,14 @@ def _evaluate(
                 table=table,
                 has_url_is_probe=probe_col_ready,
                 rollup_span=span,
+                rollup_spans=b_spans if len(b_spans) > 1 else None,
                 window_rollup_span=w_span,
+                window_rollup_spans=w_spans if len(w_spans) > 1 else None,
                 settled_hours=b_settled,
                 unsettled_spans=b_unsettled,
                 window_settled_hours=w_settled,
                 window_unsettled_spans=w_unsettled,
-                uncovered_window_rows=_estimate_uncovered_window_rows(w_span),
+                uncovered_window_rows=_estimate_uncovered_window_rows(w_spans),
             )
             query_params = {**params}
             if span:
@@ -1775,6 +1878,9 @@ def _evaluate(
                         "AND ((referer = '' AND bitAnd(capture_v1, 32768) != 0) OR referer = '-')"
                     ),
                 )
+            eff_row_stride = row_sample_stride if definition.id in row_sampled_ids else 1
+            if definition.id in ("low_and_slow", "orphaned_deep_crawl") and eff_row_stride > 1:
+                standalone_partial_sub_s = trailing_subwindow_seconds(window_span_s, est_window_rows, min_seconds=1200)
             is_row_sample_exact = (
                 est_window_rows is not None
                 and row_sample_stride == 1
@@ -1791,7 +1897,7 @@ def _evaluate(
                 window_end=now,
                 weight_counts=(not unsampled_real_ch),
                 constant_sample_weight=unsampled_real_ch,
-                row_sample_stride=row_sample_stride if definition.id in row_sampled_ids else 1,
+                row_sample_stride=eff_row_stride,
                 row_sample_exact=is_row_sample_exact,
                 table=table,
                 has_url_is_probe=probe_col_ready,
@@ -1966,7 +2072,8 @@ def _evaluate(
                 table=table,
             )
 
-            def _run_low_and_slow() -> list[tuple[str, dict[str, Any]]]:
+            def _run_low_and_slow() -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
+                used_partial = False
                 try:
                     cand_rows = trace.run(
                         "low_and_slow_candidates",
@@ -1974,13 +2081,14 @@ def _evaluate(
                         source="fact",
                     )
                     if not cand_rows:
-                        return _finish([])
+                        return _finish([]), None
                     if len(cand_rows) > _LOW_AND_SLOW_CANDIDATE_LIMIT:
+                        used_partial = standalone_partial_sub_s is not None
                         raw_rows = trace.run(definition.id, lambda: _exec(sql, query_params), source=source)
                     else:
                         cand_ips = sorted({str(r.get("ip") or "") for r in cand_rows if r.get("ip")})
                         if not cand_ips:
-                            return _finish([])
+                            return _finish([]), None
                         ip_params: dict[str, Any] = {}
                         ip_in_sql = _ip_candidate_in_clause(cand_ips, "cand_ls_ip", ip_params, is_v2=is_v2)
                         phase2_params = {**query_params, **ip_params}
@@ -2001,8 +2109,9 @@ def _evaluate(
                         )
                         raw_rows = trace.run(definition.id, lambda: _exec(phase2_sql, phase2_params), source=source)
                 except Exception as exc:
-                    return [_error_card(definition, _failure_message(exc))]
-                return _finish(raw_rows)
+                    return [_error_card(definition, _failure_message(exc))], None
+                cards = _finish(raw_rows)
+                return _apply_partial_window(cards, standalone_partial_sub_s if used_partial else None, window_span_s)
 
             return _QueryUnit(
                 key=definition.id,
@@ -2011,7 +2120,7 @@ def _evaluate(
                 source=source,
                 finish=_finish,
                 on_error=lambda exc: [_error_card(definition, _failure_message(exc))],
-                run_fn=_run_low_and_slow,
+                run_fn_with_meta=_run_low_and_slow,
             )
 
         if definition.id == "crawler_disparity" and not (shape and span):
@@ -2214,30 +2323,32 @@ def _evaluate(
             query_params=query_params,
             source=source,
             finish=_finish,
+            finish_with_meta=(
+                (lambda raw_rows: _apply_partial_window(_finish(raw_rows), standalone_partial_sub_s, window_span_s))
+                if standalone_partial_sub_s is not None
+                else None
+            ),
             on_error=lambda exc: [_error_card(definition, _failure_message(exc))],
         )
 
     def _prepare_batch(batch: DetectionBatch, members: list[tuple[InsightDefinition, Detection]]) -> _QueryUnit:
         active_ids = {definition.id for definition, _ in members}
-        span = rollup_spans.get(batch.rollup_shape) if batch.rollup_shape else None
+        b_spans = rollup_multi_spans.get(batch.rollup_shape, []) if batch.rollup_shape else []
+        span = (b_spans[0][0], b_spans[-1][1]) if b_spans else None
         inputs = window_inputs if batch.window_only else range_inputs
         build_kwargs: dict[str, Any] = {"present": inputs, "rollup_span": span, "filter_clause": filter_clause}
         build_params = inspect.signature(batch.build_sql).parameters
-        w_span = (
-            window_rollup_spans.get(batch.rollup_shape)
+        w_spans = (
+            window_rollup_multi_spans.get(batch.rollup_shape, [])
             if (batch.rollup_shape and "window_rollup_span" in build_params)
-            else None
+            else []
         )
-        batch_b_plan = _baseline_plan_for_span(span) if (batch.rollup_shape and span) else baseline_sample_plan
-        b_settled = b_unsettled = w_settled = w_unsettled = None
-        if batch.rollup_shape and span and settled_verified:
-            s_pairs, u_spans = split_settled_spans(span[0], span[1], settled_verified)
-            if s_pairs:
-                b_settled, b_unsettled = s_pairs, u_spans
-        if w_span is not None and settled_verified:
-            ws_pairs, wu_spans = split_settled_spans(w_span[0], w_span[1], settled_verified)
-            if ws_pairs:
-                w_settled, w_unsettled = ws_pairs, wu_spans
+        w_span = (w_spans[0][0], w_spans[-1][1]) if w_spans else None
+        batch_b_plan = _baseline_plan_for_spans(b_spans) if (batch.rollup_shape and b_spans) else baseline_sample_plan
+        b_settled, b_unsettled = (
+            _split_settled_for_spans(b_spans, settled_verified) if batch.rollup_shape else (None, None)
+        )
+        w_settled, w_unsettled = _split_settled_for_spans(w_spans, settled_verified)
         for kw_name, kw_val in (
             ("baseline_hours", baseline_hours),
             ("window_hours", window_hours),
@@ -2245,13 +2356,15 @@ def _evaluate(
             ("window_start", window_start),
             ("window_end", now),
             ("row_sample_stride", row_sample_stride),
+            ("rollup_spans", b_spans if len(b_spans) > 1 else None),
             ("window_rollup_span", w_span),
+            ("window_rollup_spans", w_spans if len(w_spans) > 1 else None),
             ("settled_hours", b_settled),
             ("unsettled_spans", b_unsettled),
             ("window_settled_hours", w_settled),
             ("window_unsettled_spans", w_unsettled),
             ("baseline_sample_plan", batch_b_plan),
-            ("uncovered_window_rows", _estimate_uncovered_window_rows(w_span)),
+            ("uncovered_window_rows", _estimate_uncovered_window_rows(w_spans)),
             ("est_window_rows", est_window_rows),
         ):
             if kw_name in build_params:
@@ -2262,6 +2375,12 @@ def _evaluate(
         if w_span is not None:
             extra_rollup_params["w_rollup_start"], extra_rollup_params["w_rollup_end"] = w_span
         query_params = {**params, **extra_rollup_params} if extra_rollup_params else params
+        window_span_s = int(now.timestamp()) - int(window_start.timestamp())
+        batch_partial_sub_s: int | None = None
+        if batch.name == "ip_abuse" and window_sample_stride(window_hours) == 1:
+            batch_partial_sub_s = trailing_subwindow_seconds(window_span_s, est_window_rows, min_seconds=600)
+        elif batch.name == "beaconing" and row_sample_stride > 1:
+            batch_partial_sub_s = beaconing_trailing_subwindow_s(window_span_s, row_sample_stride, est_window_rows)
 
         def _on_error(exc: Exception) -> list[tuple[str, dict[str, Any]]]:
             msg = _failure_message(exc)
@@ -2281,6 +2400,11 @@ def _evaluate(
                 except Exception as exc:
                     out.append(_error_card(definition, _failure_message(exc)))
             return out
+
+        def _finish_batch_with_meta(
+            raw_rows: list[dict[str, Any]],
+        ) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
+            return _apply_partial_window(_finish(raw_rows), batch_partial_sub_s, window_span_s)
 
         if batch.build_candidates_sql is not None and not (
             batch.name == "ip_outlier" and window_hours >= 24.0 and row_sample_stride >= 50
@@ -2307,7 +2431,7 @@ def _evaluate(
                 table=table,
             )
 
-            def _run_with_candidates() -> list[tuple[str, dict[str, Any]]]:
+            def _run_with_candidates() -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
                 try:
                     cand_rows = trace.run(
                         f"batch_{batch.name}_candidates",
@@ -2316,7 +2440,7 @@ def _evaluate(
                     )
                     parsed = batch.parse_candidates(active_ids, cand_rows) if batch.parse_candidates else None
                     if parsed is None:
-                        return _finish([])
+                        return _finish_batch_with_meta([])
                     if (
                         batch.name == "ip_outlier"
                         and parsed.get("ip") is not None
@@ -2341,7 +2465,7 @@ def _evaluate(
                             baseline_sample_plan=baseline_sample_plan,
                         )
                         if base_spec is None:
-                            return _finish([])
+                            return _finish([]), None
                         base_sql, base_cand_params = base_spec
                         base_merged = {**query_params, **base_cand_params}
                         base_sql = rewrite_materialized_cf(base_sql, base_merged, use_cf=use_cf, table=table)
@@ -2352,7 +2476,7 @@ def _evaluate(
                         )
                         rs_fin, ca_fin = _ip_outlier_finalists(active_ids, cand_rows, base_rows)
                         if not rs_fin and not ca_fin:
-                            return _finish([])
+                            return _finish([]), None
                         fin_spec = _build_ip_outlier_finalists(
                             rs_fin,
                             ca_fin,
@@ -2363,7 +2487,7 @@ def _evaluate(
                             baseline_sample_plan=baseline_sample_plan,
                         )
                         if fin_spec is None:
-                            return _finish([])
+                            return _finish([]), None
                         fin_sql, fin_cand_params = fin_spec
                         fin_merged = {**query_params, **fin_cand_params}
                         fin_sql = rewrite_materialized_cf(fin_sql, fin_merged, use_cf=use_cf, table=table)
@@ -2372,7 +2496,7 @@ def _evaluate(
                             lambda: _exec(fin_sql, fin_merged),
                             source="fact",
                         )
-                        return _finish(_merge_ip_outlier_phase3(cand_rows, fin_rows, rs_fin, ca_fin))
+                        return _finish(_merge_ip_outlier_phase3(cand_rows, fin_rows, rs_fin, ca_fin)), None
                     if (
                         batch.name == "network_asn"
                         and any("w_total" in r for r in cand_rows)
@@ -2440,7 +2564,7 @@ def _evaluate(
                             merged_rows.extend(
                                 trace.run("batch_network_asn", lambda: _exec(ov_sql, ov_merged), source=ov_src)
                             )
-                        return _finish(merged_rows)
+                        return _finish(merged_rows), None
                     cand_params: dict[str, Any] = {}
                     built_sql, built_source = batch.build_sql(
                         active_ids,
@@ -2551,8 +2675,8 @@ def _evaluate(
                                 for w in raw_rows
                             ]
                 except Exception as exc:
-                    return _on_error(exc)
-                return _finish(raw_rows)
+                    return _on_error(exc), None
+                return _finish_batch_with_meta(raw_rows)
 
             return _QueryUnit(
                 key=f"batch_{batch.name}",
@@ -2560,8 +2684,9 @@ def _evaluate(
                 query_params=query_params,
                 source="fact",
                 finish=_finish,
+                finish_with_meta=_finish_batch_with_meta if batch_partial_sub_s is not None else None,
                 on_error=_on_error,
-                run_fn=_run_with_candidates,
+                run_fn_with_meta=_run_with_candidates,
             )
 
         sql, source = batch.build_sql(active_ids, **build_kwargs)
@@ -2630,6 +2755,7 @@ def _evaluate(
             query_params=query_params,
             source=source,
             finish=_finish,
+            finish_with_meta=_finish_batch_with_meta if batch_partial_sub_s is not None else None,
             on_error=_on_error,
         )
 
@@ -2641,10 +2767,22 @@ def _evaluate(
         existing_min = (
             float(existing_sampling.get("min_sample_prob") or 1.0) if isinstance(existing_sampling, Mapping) else 1.0
         )
+        merged_min = min(minimum, existing_min)
+        notes: list[str] = []
+        if merged_min < 1.0:
+            notes.append("Request counts are inverse-probability estimates from sample_prob.")
+        for candidate_note in (sampling_meta.get("_approx_note"), unit_sampling.get("_approx_note")):
+            if (
+                isinstance(candidate_note, str)
+                and candidate_note
+                and candidate_note != "Request counts are inverse-probability estimates from sample_prob."
+                and candidate_note not in notes
+            ):
+                notes.append(candidate_note)
         sampling_meta.update(
             _approx=True,
-            _approx_note="Request counts are inverse-probability estimates from sample_prob.",
-            sampling={"weighted": True, "min_sample_prob": min(minimum, existing_min)},
+            _approx_note=" ".join(notes),
+            sampling={"weighted": merged_min < 1.0, "min_sample_prob": merged_min},
         )
 
     def _finish_unit(
@@ -2655,6 +2793,8 @@ def _evaluate(
         return unit.finish(raw_rows), None
 
     def _run_unit(unit: _QueryUnit) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
+        if unit.run_fn_with_meta is not None:
+            return unit.run_fn_with_meta()
         if unit.run_fn is not None:
             return unit.run_fn(), None
         try:
@@ -2836,8 +2976,8 @@ def _evaluate(
         if definition.id in ROLLUP_DETECTIONS:
             rollup_dependent_groups.add(_group_name_for(definition.id))
 
-    rollup_spans: dict[str, tuple[datetime, datetime]] = {}
-    window_rollup_spans: dict[str, tuple[datetime, datetime]] = {}
+    rollup_multi_spans: dict[str, list[tuple[datetime, datetime]]] = {}
+    window_rollup_multi_spans: dict[str, list[tuple[datetime, datetime]]] = {}
     early_grouped: dict[str, list[_QueryUnit]] = {}
     deferred_batches: list[tuple[DetectionBatch, list[tuple[InsightDefinition, Detection]]]] = []
     deferred_standalone: list[tuple[InsightDefinition, Detection]] = []
@@ -2862,8 +3002,10 @@ def _evaluate(
         window_coverage = (
             fut_window_coverage.result() if fut_window_coverage is not None else (cached_window_coverage or [])
         )
-        rollup_spans = _rollup_spans(history[0] if history else {}, coverage, baseline_start, window_start)
-        window_rollup_spans = _rollup_spans(history[0] if history else {}, window_coverage, window_start, now)
+        rollup_multi_spans = _rollup_multi_spans(history[0] if history else {}, coverage, baseline_start, window_start)
+        window_rollup_multi_spans = _rollup_multi_spans(
+            history[0] if history else {}, window_coverage, window_start, now
+        )
         for future in early_futures:
             group_cards, group_sampling = future.result()
             for insight_id, card in group_cards:
@@ -3197,25 +3339,38 @@ def _uncovered_hour_clauses(
     return clauses
 
 
-def _cache_collapse_covered_hours(service: HighScaleService, baseline_start: datetime, now: datetime) -> list[int]:
+def _cache_collapse_covered_hours(
+    service: HighScaleService, baseline_start: datetime, now: datetime
+) -> tuple[list[int], dict[int, SettledHourMarker]]:
     if not is_real_clickhouse_client(service.client):
-        return []
+        return [], {}
     first_full_h = int(ceil_utc_hour(baseline_start).timestamp())
     last_full_h = int(floor_utc_hour(now).timestamp())
     if first_full_h >= last_full_h:
-        return []
+        return [], {}
     del_gen = batch_delete_generation()
     client_tok = client_cache_token(service.client)
     table = request_facts_read_table()
     candidates: dict[int, dict[str, Any]] = {}
+    pg_miss_hours: list[int] = []
+    from_pg: set[int] = set()
     for h in range(first_full_h, last_full_h, 3600):
         cached_h = _INSIGHTS_HOUR_HISTORY_CACHE.get(
             _hour_history_key(service.service_id, client_tok, del_gen, h, table)
         )
         if cached_h is not None:
             candidates[h] = cached_h
+        else:
+            pg_miss_hours.append(h)
+    if pg_miss_hours:
+        from backend.high_scale.postgres_control.insights_hour_cache import load_insights_hour_history
+
+        pg_entries = load_insights_hour_history(service.service_id, del_gen, table, pg_miss_hours)
+        for h, pg_h in pg_entries.items():
+            candidates[h] = pg_h
+            from_pg.add(h)
     if not candidates:
-        return []
+        return [], {}
     min_h = min(candidates)
     max_h = max(candidates) + 3600
     hour_requests = _requests_by_hour(
@@ -3225,21 +3380,62 @@ def _cache_collapse_covered_hours(service: HighScaleService, baseline_start: dat
         service.client.execute,
     )
     if hour_requests is None:
-        return []
-    covered: list[int] = []
+        return [], {}
+    verified_candidates: dict[int, dict[str, Any]] = {}
     for h, cached_h in sorted(candidates.items()):
         if cached_h.get("requests") != hour_requests.get(h, 0):
             continue
+        if h in from_pg:
+            _INSIGHTS_HOUR_HISTORY_CACHE[_hour_history_key(service.service_id, client_tok, del_gen, h, table)] = (
+                cached_h
+            )
+        verified_candidates[h] = cached_h
+    if not verified_candidates:
+        return [], {}
+    non_empty_hours = [h for h, entry in verified_candidates.items() if not entry.get("empty")]
+    settled_verified: dict[int, SettledHourMarker] = {}
+    if non_empty_hours:
+        raw_settled = read_settled_hours(
+            service.client,
+            service.service_id,
+            datetime.fromtimestamp(min(non_empty_hours), UTC),
+            datetime.fromtimestamp(max(non_empty_hours) + 3600, UTC),
+        )
+        for h, info in raw_settled.items():
+            entry = verified_candidates.get(h)
+            if entry is None or entry.get("empty"):
+                continue
+            raw_count = int(entry.get("row_count") or 0)
+            entry_cs = int(str(entry.get("batch_checksum") or "0")) & _UINT64_MASK
+            if info.source_rows == raw_count and (info.batch_checksum & _UINT64_MASK) == entry_cs:
+                settled_verified[h] = info
+    coverage_shapes_sig = ",".join(sorted(ROLLUP_SHAPES))
+    covered: list[int] = []
+    for h, cached_h in sorted(verified_candidates.items()):
         if cached_h.get("empty"):
+            covered.append(h)
+            continue
+        if h in settled_verified:
             covered.append(h)
             continue
         raw_count = int(cached_h.get("row_count") or 0)
         raw_cs = cached_h.get("batch_checksum") or "0"
-        h_rows = _INSIGHTS_HOUR_COVERAGE_CACHE.get(
-            _hour_coverage_key(service.service_id, client_tok, del_gen, h, raw_count, raw_cs, table)
-        )
+        cov_key = _hour_coverage_key(service.service_id, client_tok, del_gen, h, raw_count, raw_cs, table)
+        h_rows = _INSIGHTS_HOUR_COVERAGE_CACHE.get(cov_key)
         if h_rows is None:
-            continue
+            if raw_count > 0 and cached_h.get("coverage_shapes_sig") == coverage_shapes_sig:
+                h_rows = [
+                    {
+                        "shape": shape,
+                        "hour": h,
+                        "covered_rows": raw_count,
+                        "batch_checksum": int(raw_cs),
+                    }
+                    for shape in ROLLUP_SHAPES
+                ]
+                _INSIGHTS_HOUR_COVERAGE_CACHE[cov_key] = h_rows
+            else:
+                continue
         if raw_count == 0 and not h_rows:
             covered.append(h)
             continue
@@ -3250,7 +3446,21 @@ def _cache_collapse_covered_hours(service: HighScaleService, baseline_start: dat
             for r in h_rows
         ):
             covered.append(h)
-    return covered
+    return covered, settled_verified
+
+
+def _settled_args_for_hours(
+    hours: Sequence[int],
+    settled_verified: Mapping[int, SettledHourMarker],
+) -> tuple[tuple[tuple[int, int], ...] | None, tuple[tuple[int, int], ...] | None]:
+    if not settled_verified:
+        return None, None
+    s_pairs = tuple((h, settled_verified[h].generation) for h in sorted(hours) if h in settled_verified)
+    if not s_pairs:
+        return None, None
+    u_hours = [h for h in hours if h not in settled_verified]
+    u_spans = tuple(_contiguous_hour_spans_sec(u_hours))
+    return s_pairs, u_spans
 
 
 def cache_collapse_detail_endpoint(
@@ -3286,6 +3496,7 @@ def cache_collapse_detail_endpoint(
     }
     use_cf = _use_materialized_cf(service.client)
     cache = "custom_fields['cache']"
+    sample_w = _sample_weight_sql(table)
     hit, miss, passed = ch_outcome_in(cache, "hit"), ch_outcome_in(cache, "miss"), ch_outcome_in(cache, "pass")
     r_hit, r_miss, r_pass = (
         ch_outcome_in("cf_cache", "hit"),
@@ -3295,7 +3506,7 @@ def cache_collapse_detail_endpoint(
     window_timestamp = req_ts_sql if window_start.microsecond else "event_timestamp"
     is_w = f"{window_timestamp} >= {{window_start:DateTime64(3)}}"
     is_b = f"{window_timestamp} < {{window_start:DateTime64(3)}}"
-    covered_hours = _cache_collapse_covered_hours(service, baseline_start, now)
+    covered_hours, settled_verified = _cache_collapse_covered_hours(service, baseline_start, now)
     scan_start_ts = int(scan_start.timestamp())
     window_end_ts = int(now.timestamp()) + (1 if now.microsecond else 0)
 
@@ -3304,38 +3515,43 @@ def cache_collapse_detail_endpoint(
     rate_hours = [h for h in covered_hours if h + 3600 <= w_floor or h >= w_ceil]
     if rate_hours:
         rate_spans = _contiguous_hour_spans_sec(rate_hours)
+        rate_settled, rate_unsettled = _settled_args_for_hours(rate_hours, settled_verified)
         params["rate_rollup_start"] = datetime.fromtimestamp(rate_spans[0][0], UTC)
         params["rate_rollup_end"] = datetime.fromtimestamp(rate_spans[-1][1], UTC)
         rate_extra_prewhere = (
-            f" AND {_pk_range_or_expr(rate_spans, column='bucket_start')}" if len(rate_spans) > 1 else ""
+            f" AND {_pk_range_or_expr(rate_spans, column='bucket_start')}"
+            if len(rate_spans) > 1 and not rate_settled
+            else ""
         )
         rate_from = scoped_effective_rollup_from_sql(
             "url_cache",
             "rate_rollup_start",
             "rate_rollup_end",
-            columns=("bucket_start", "url", "cf_cache", "row_count"),
+            columns=("bucket_start", "url", "cf_cache", "request_count"),
             extra_prewhere=rate_extra_prewhere,
+            settled_hours=rate_settled,
+            unsettled_spans=rate_unsettled,
         )
         rollup_rates_sql = (
             "SELECT "
-            f"sumIf(row_count, bucket_start >= {{window_start:DateTime64(3)}} AND {r_hit}) AS w_hits, "
-            f"sumIf(row_count, bucket_start >= {{window_start:DateTime64(3)}} AND {r_miss}) AS w_miss, "
-            f"sumIf(row_count, bucket_start >= {{window_start:DateTime64(3)}} AND {r_pass}) AS w_pass, "
-            "sumIf(row_count, bucket_start >= {window_start:DateTime64(3)}) AS w_total, "
-            f"sumIf(row_count, bucket_start < {{window_start:DateTime64(3)}} AND {r_hit}) AS b_hits, "
-            f"sumIf(row_count, bucket_start < {{window_start:DateTime64(3)}} AND {r_miss}) AS b_miss, "
-            f"sumIf(row_count, bucket_start < {{window_start:DateTime64(3)}} AND {r_pass}) AS b_pass, "
-            "sumIf(row_count, bucket_start < {window_start:DateTime64(3)}) AS b_total "
+            f"sumIf(request_count, bucket_start >= {{window_start:DateTime64(3)}} AND {r_hit}) AS w_hits, "
+            f"sumIf(request_count, bucket_start >= {{window_start:DateTime64(3)}} AND {r_miss}) AS w_miss, "
+            f"sumIf(request_count, bucket_start >= {{window_start:DateTime64(3)}} AND {r_pass}) AS w_pass, "
+            "sumIf(request_count, bucket_start >= {window_start:DateTime64(3)}) AS w_total, "
+            f"sumIf(request_count, bucket_start < {{window_start:DateTime64(3)}} AND {r_hit}) AS b_hits, "
+            f"sumIf(request_count, bucket_start < {{window_start:DateTime64(3)}} AND {r_miss}) AS b_miss, "
+            f"sumIf(request_count, bucket_start < {{window_start:DateTime64(3)}} AND {r_pass}) AS b_pass, "
+            "sumIf(request_count, bucket_start < {window_start:DateTime64(3)}) AS b_total "
             f"FROM {rate_from} WHERE url = {{url:String}}"
         )
         uncovered_rate_clauses = _uncovered_hour_clauses(scan_start_ts, window_end_ts, rate_spans)
         if uncovered_rate_clauses:
             raw_rates_sql = rewrite_materialized_cf(
                 "SELECT "
-                f"countIf({is_w} AND {hit}) AS w_hits, countIf({is_w} AND {miss}) AS w_miss, "
-                f"countIf({is_w} AND {passed}) AS w_pass, countIf({is_w}) AS w_total, "
-                f"countIf({is_b} AND {hit}) AS b_hits, countIf({is_b} AND {miss}) AS b_miss, "
-                f"countIf({is_b} AND {passed}) AS b_pass, countIf({is_b}) AS b_total "
+                f"sumIf({sample_w}, {is_w} AND {hit}) AS w_hits, sumIf({sample_w}, {is_w} AND {miss}) AS w_miss, "
+                f"sumIf({sample_w}, {is_w} AND {passed}) AS w_pass, sumIf({sample_w}, {is_w}) AS w_total, "
+                f"sumIf({sample_w}, {is_b} AND {hit}) AS b_hits, sumIf({sample_w}, {is_b} AND {miss}) AS b_miss, "
+                f"sumIf({sample_w}, {is_b} AND {passed}) AS b_pass, sumIf({sample_w}, {is_b}) AS b_total "
                 f"FROM {table} PREWHERE {scope} AND ({' OR '.join(uncovered_rate_clauses)})",
                 params,
                 use_cf=use_cf,
@@ -3353,10 +3569,10 @@ def cache_collapse_detail_endpoint(
     else:
         rates_sql = rewrite_materialized_cf(
             "/* insight:cache_collapse_rates */ SELECT "
-            f"countIf({is_w} AND {hit}) AS w_hits, countIf({is_w} AND {miss}) AS w_miss, "
-            f"countIf({is_w} AND {passed}) AS w_pass, countIf({is_w}) AS w_total, "
-            f"countIf({is_b} AND {hit}) AS b_hits, countIf({is_b} AND {miss}) AS b_miss, "
-            f"countIf({is_b} AND {passed}) AS b_pass, countIf({is_b}) AS b_total "
+            f"sumIf({sample_w}, {is_w} AND {hit}) AS w_hits, sumIf({sample_w}, {is_w} AND {miss}) AS w_miss, "
+            f"sumIf({sample_w}, {is_w} AND {passed}) AS w_pass, sumIf({sample_w}, {is_w}) AS w_total, "
+            f"sumIf({sample_w}, {is_b} AND {hit}) AS b_hits, sumIf({sample_w}, {is_b} AND {miss}) AS b_miss, "
+            f"sumIf({sample_w}, {is_b} AND {passed}) AS b_pass, sumIf({sample_w}, {is_b}) AS b_total "
             f"FROM {table} PREWHERE {scope}",
             params,
             use_cf=use_cf,
@@ -3365,29 +3581,36 @@ def cache_collapse_detail_endpoint(
 
     total_hours = window_hours + baseline_hours
     bucket_interval = _bucket_interval(total_hours)
+    # Only use the hourly rollup when timeline buckets are >= 1 hour; <= 48h uses 1m/5m/15m buckets.
     if covered_hours and total_hours > 48:
         tl_spans = _contiguous_hour_spans_sec(covered_hours)
+        tl_settled, tl_unsettled = _settled_args_for_hours(covered_hours, settled_verified)
         params["tl_rollup_start"] = datetime.fromtimestamp(tl_spans[0][0], UTC)
         params["tl_rollup_end"] = datetime.fromtimestamp(tl_spans[-1][1], UTC)
-        tl_extra_prewhere = f" AND {_pk_range_or_expr(tl_spans, column='bucket_start')}" if len(tl_spans) > 1 else ""
+        tl_extra_prewhere = (
+            f" AND {_pk_range_or_expr(tl_spans, column='bucket_start')}" if len(tl_spans) > 1 and not tl_settled else ""
+        )
         tl_from = scoped_effective_rollup_from_sql(
             "url_cache",
             "tl_rollup_start",
             "tl_rollup_end",
-            columns=("bucket_start", "url", "cf_cache", "row_count"),
+            columns=("bucket_start", "url", "cf_cache", "request_count"),
             extra_prewhere=tl_extra_prewhere,
+            settled_hours=tl_settled,
+            unsettled_spans=tl_unsettled,
         )
         rollup_tl_sql = (
             f"SELECT toStartOfInterval(bucket_start, {bucket_interval}) AS bucket, "
-            f"sum(row_count) AS total_requests, sumIf(row_count, {r_hit}) AS real_hits, "
-            f"sumIf(row_count, {r_miss}) AS misses "
+            f"sum(request_count) AS total_requests, sumIf(request_count, {r_hit}) AS real_hits, "
+            f"sumIf(request_count, {r_miss}) AS misses "
             f"FROM {tl_from} WHERE url = {{url:String}} GROUP BY bucket"
         )
         uncovered_tl_clauses = _uncovered_hour_clauses(scan_start_ts, window_end_ts, tl_spans)
         if uncovered_tl_clauses:
             raw_tl_sql = rewrite_materialized_cf(
                 f"SELECT toStartOfInterval(event_timestamp, {bucket_interval}) AS bucket, "
-                f"count() AS total_requests, countIf({hit}) AS real_hits, countIf({miss}) AS misses "
+                f"sum({sample_w}) AS total_requests, sumIf({sample_w}, {hit}) AS real_hits, "
+                f"sumIf({sample_w}, {miss}) AS misses "
                 f"FROM {table} PREWHERE {scope} AND ({' OR '.join(uncovered_tl_clauses)}) GROUP BY bucket",
                 params,
                 use_cf=use_cf,
@@ -3405,7 +3628,8 @@ def cache_collapse_detail_endpoint(
         timeline_sql = rewrite_materialized_cf(
             "/* insight:cache_collapse_timeline */ SELECT "
             f"toStartOfInterval(event_timestamp, {bucket_interval}) AS bucket, "
-            f"count() AS total_requests, countIf({hit}) AS real_hits, countIf({miss}) AS misses "
+            f"sum({sample_w}) AS total_requests, sumIf({sample_w}, {hit}) AS real_hits, "
+            f"sumIf({sample_w}, {miss}) AS misses "
             f"FROM {table} PREWHERE {scope} GROUP BY bucket ORDER BY bucket ASC",
             params,
             use_cf=use_cf,
@@ -3429,14 +3653,30 @@ def cache_collapse_detail_endpoint(
         timeline_rows = fut_timeline.result()
         miss_rows = fut_misses.result()
     rates = tuple(
-        int(rates_row[key] or 0)
+        int(round(float(rates_row[key] or 0)))
         for key in ("w_hits", "w_miss", "w_pass", "w_total", "b_hits", "b_miss", "b_pass", "b_total")
     )
+    rounded_timeline = [
+        {
+            **row,
+            "total_requests": int(round(float(row.get("total_requests") or 0))),
+            "real_hits": int(round(float(row.get("real_hits") or 0))),
+            "misses": int(round(float(row.get("misses") or 0))),
+        }
+        if isinstance(row, Mapping)
+        else (
+            row[0],
+            int(round(float(row[1] or 0))),
+            int(round(float(row[2] or 0))),
+            int(round(float(row[3] or 0))),
+        )
+        for row in timeline_rows
+    ]
     return CacheCollapseDetailResponse.with_telemetry(
         **shape_cache_collapse_detail(
             req.url,
             rates,  # type: ignore[arg-type]
-            timeline_rows,
+            rounded_timeline,
             miss_rows,
             mask_ips=mask_ips,
             include_has_data=True,

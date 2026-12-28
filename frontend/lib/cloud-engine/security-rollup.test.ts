@@ -2706,4 +2706,115 @@ describe("security +status:<val> filtered_sec rollups", () => {
     expect(resUnreqFirst).not.toBeNull();
     expect(resReqSecond).toBe(resUnreqFirst);
   });
+
+  it("rejects all_fields_ip rows lacking field_ip_totals when field_ip_totals is read, while allowing bot_efficiency spec", async () => {
+    const hll = new Hll();
+    hll.add("198.51.100.1");
+    const buf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["all_fields_ip"] },
+        { name: "bucket", type: "TIMESTAMP", data: [new Date(T0)] },
+        { name: "field", type: "STRING", data: ["_ref_stem"] },
+        { name: "value", type: "STRING", data: ["example"] },
+        { name: "ip_sketch", type: "BYTE_ARRAY", data: [hll.toBytes()] },
+      ],
+    });
+    expect(await decodeSecuritySummary(buf)).toBeNull();
+    expect(await decodeSecuritySummary(buf, securitySummarySpec(["bot_efficiency"]))).not.toBeNull();
+  });
+
+  it("recovers a decode_null summary file via residual while keeping healthy sibling summaries", async () => {
+    clearSecurityRollupCache();
+    const h0 = T0;
+    const h1 = T0 + HOUR;
+    const h2 = T0 + 2 * HOUR;
+    const goodRows = WINDOW_ROWS[0];
+    const goodBuf = summaryParquet(goodRows);
+    const badBuf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "2" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["overview"] },
+        { name: "bucket", type: "TIMESTAMP", data: [new Date(h1)] },
+        { name: "field", type: "STRING", data: [""] },
+        { name: "value", type: "STRING", data: [""] },
+        { name: "requests", type: "INT64", data: [BigInt(1)] },
+      ],
+    });
+    const rawBufAt = (tsMs: number) => parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(tsMs + 1000)] },
+        { name: "status", type: "INT64", data: [BigInt(200)] },
+        { name: "ua", type: "STRING", data: ["Mozilla/5.0"] },
+      ],
+    });
+    const rawH0Buf = rawBufAt(h0);
+    const rawH1Buf = rawBufAt(h1);
+    const rawH0File: ManifestFile = {
+      key: "processed/request/year=2027/month=01/day=16/hour=00/window=decode-h0.parquet",
+      start: new Date(h0).toISOString(),
+      end: new Date(h1).toISOString(),
+      size: rawH0Buf.byteLength,
+      rows: 1,
+    };
+    const rawH1File: ManifestFile = {
+      key: "processed/request/year=2027/month=01/day=16/hour=01/window=decode-h1.parquet",
+      start: new Date(h1).toISOString(),
+      end: new Date(h2).toISOString(),
+      size: rawH1Buf.byteLength,
+      rows: 1,
+    };
+    const rawH0Key = rawH0File.key;
+    const rawH1Key = rawH1File.key;
+    const sumH0: ManifestFile = {
+      key: "processed/summary_bundle/request/year=2027/month=01/day=16/hour_bundle=00-decode-ok.parquet",
+      start: new Date(h0).toISOString(),
+      end: new Date(h1).toISOString(),
+      size: goodBuf.byteLength,
+      rows: goodRows.length,
+      kind: "hour",
+      sources: 1,
+      etag: '"decode-ok"',
+    };
+    const sumH1: ManifestFile = {
+      key: "processed/summary_bundle/request/year=2027/month=01/day=16/hour_bundle=01-decode-null.parquet",
+      start: new Date(h1).toISOString(),
+      end: new Date(h2).toISOString(),
+      size: badBuf.byteLength,
+      rows: 1,
+      kind: "hour",
+      sources: 1,
+      etag: '"decode-null"',
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const src = fixtureSource(
+        [fixturePage([rawH0File, rawH1File])],
+        { [rawH0Key]: rawH0Buf, [rawH1Key]: rawH1Buf, [sumH0.key]: goodBuf, [sumH1.key]: badBuf },
+        { json: [], files: [] },
+        [fixturePage([sumH0, sumH1])],
+      );
+      const got = await querySecurityRollup({ ...src, cacheScope: "decode-null-recover" }, {
+        fromMs: h0,
+        toMs: h2,
+      });
+      expect(got).not.toBeNull();
+      expect(src.log.files).toContain(sumH0.key);
+      expect(src.log.files).toContain(rawH1Key);
+      expect(src.log.files).not.toContain(rawH0Key);
+      expect(warn.mock.calls.some(([msg]) => String(msg).includes("decode_null"))).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("keeps multi-section /security on summaries when proxy/sample is truncated and marks proxies approximate", async () => {
+    const [, dayList] = SV_LISTS.find(([label]) => label === "day")!;
+    const dayRollup = await rollupOf(dayList, SV.buffers);
+    const got = await securityAggregatesFromRollup(dayRollup, body({ sections: ["top_bots", "proxies"] }));
+    expect(got).not.toBeNull();
+    expect(got!.bots?.length).toBeGreaterThan(0);
+    expect(got!.active_proxies_count).toBeGreaterThan(0);
+    expect(got!.rollup.approximate).toContain("proxies");
+  });
 });

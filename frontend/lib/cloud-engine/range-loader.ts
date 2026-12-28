@@ -20,6 +20,7 @@ import {
   derivedProjectionIdentity,
   derivedWholeIdentity,
   effectiveProjectedColumnCount,
+  isPartialCompactWindow,
   prefersWholeForWideProjection,
   readPersistentRange,
   readSharedParquetFooter,
@@ -840,7 +841,8 @@ export async function ensureCloudRange(
       const effectiveColumnCount = projectedColumns !== null ? effectiveProjectedColumnCount(projectedColumns) : 0;
       const projectionNow = Date.now();
       const shouldReadWholeFirst = (file: typeof files[number], nowMs: number) =>
-        readsWholeFirst(file, nowMs, projection?.columns ?? null, projection?.preferRanges)
+        (readsWholeFirst(file, nowMs, projection?.columns ?? null, projection?.preferRanges)
+          && !(file.size > wholeReadLimits.anyUpToBytes && isPartialCompactWindow(file, rangeWindow)))
         || (projectedColumns !== null && prefersWholeForWideProjection(file, effectiveColumnCount, rangeWindow))
         || (preferWholeUpToBytes > 0 && file.size > 0 && file.size <= preferWholeUpToBytes);
       const shouldFallbackToWholeForFile = (
@@ -926,7 +928,8 @@ export async function ensureCloudRange(
               !isSmallWhole(file) &&
               (allowRequiredAnyWhole
                 ? file.size <= preferWholeUpToBytes &&
-                  readsWholeFirst(file, now, projection?.columns ?? null, projection?.preferRanges)
+                  readsWholeFirst(file, now, projection?.columns ?? null, projection?.preferRanges) &&
+                  !(file.size > wholeReadLimits.anyUpToBytes && isPartialCompactWindow(file, rangeWindow))
                 : shouldReadWholeFirst(file, now)));
         const hasWideProjectionFile =
           !requiredAnyColumns &&
