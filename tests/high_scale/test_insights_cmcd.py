@@ -89,7 +89,7 @@ def test_multiplex_groups_disabled_and_queries_run_individually() -> None:
         "batch_window_url",
         "batch_beaconing",
         "error_spikes",
-        "new_probe_urls_window",
+        "new_probe_urls",
         "ua_monoculture",
         "referer_monoculture",
         "waf_signal_spikes",
@@ -249,8 +249,9 @@ def test_direct_fact_count_guards_weight_sample_probability_near_threshold(
     weight = clickhouse_sample_weight_sql()
 
     if insight_id == "stale_browser_version":
-        assert f"sumIf({weight}, event_timestamp >= {{window_start:DateTime64(3)}}) * {stride} AS w_reqs" in sql
-        assert f"w_reqs >= {threshold}" in sql
+        assert f"countIf(event_timestamp >= {{window_start:DateTime64(3)}}) * {stride} AS w_reqs" in sql
+        assert f"sumIf({weight}, event_timestamp >= {{window_start:DateTime64(3)}}) * {stride} AS w_guard_reqs" in sql
+        assert f"sum(w_guard_reqs) >= {threshold}" in sql
         assert "sumIf(_sample_weight," not in sql
     else:
         assert f"sum({weight}){guard_suffix}" in sql
