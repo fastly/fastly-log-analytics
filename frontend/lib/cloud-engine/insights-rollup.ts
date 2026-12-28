@@ -2670,6 +2670,7 @@ export async function insightsFromRollup(
     const bCaHist = bCa?.hists.elapsed ?? (bCa?.elapsedHist ? Histogram.fromBytes(bCa.elapsedHist) : null);
     const wSh = hasSh ? wIpSh!.get(ipAddr) : undefined;
     const bSh = hasSh ? bIpSh!.get(ipAddr) : undefined;
+    const allIpTotal = wRollup.fields.get("ip")?.get(ipAddr) ?? 0;
     ipSecurityRows.push({
       ip: ipAddr,
       ...(hasTier1IpWin ? {
@@ -2677,13 +2678,13 @@ export async function insightsFromRollup(
         ce_b_denied: bAgg?.errors ?? 0,
         ce_w_attempts: wAgg?.authAttempts ?? 0,
         ce_w_paths: wAgg?.sketches.authPath?.count() ?? 0,
-        w_total: wAgg?.ipTotalReqs ?? 0,
+        w_total: Math.max(allIpTotal, wAgg?.ipTotalReqs ?? 0),
         cd_w_404: wAgg?.count ?? 0,
         cd_b_404: bAgg?.count ?? 0,
         cd_distinct_404: wAgg?.sketches.notFoundPath?.count() ?? 0,
       } : {}),
       ...(hasRsa ? {
-        w_total: (wAgg?.ipTotalReqs ?? 0) > 0 ? wAgg!.ipTotalReqs : (wRsa?.requests ?? 0),
+        w_total: Math.max(allIpTotal, wAgg?.ipTotalReqs ?? 0, wRsa?.requests ?? 0),
         b_total: bRsa?.requests ?? 0,
         rsa_w_avg: wRsa && wRsa.count > 0 ? wRsa.elapsedSum / wRsa.count : 0,
         rsa_b_avg: bRsa && bRsa.count > 0 ? bRsa.elapsedSum / bRsa.count : 0,

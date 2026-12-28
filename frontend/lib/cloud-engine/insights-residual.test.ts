@@ -767,7 +767,7 @@ describe("INSIGHTS_RESIDUAL", () => {
     }
   });
 
-  it("omits benign IPs with no 401/403 denials, 404s, or auth-path hits from ins_ip/ip_win", async () => {
+  it("omits IPs with no 401/403 denials or 404s from ins_ip/ip_win to match writer.rs", async () => {
     const t0 = 1_800_000_000_000;
     const file = parquetWriteBuffer({
       columnData: [
@@ -780,7 +780,7 @@ describe("INSIGHTS_RESIDUAL", () => {
     const r = await residualOf([file]);
     const ipWin = r.groups!.get("ins_ip")!.get("ip_win")!;
     expect(ipWin.has("198.51.100.1")).toBe(false);
-    expect(ipWin.has("198.51.100.2")).toBe(true);
+    expect(ipWin.has("198.51.100.2")).toBe(false);
     expect(ipWin.has("198.51.100.3")).toBe(true);
   });
 });

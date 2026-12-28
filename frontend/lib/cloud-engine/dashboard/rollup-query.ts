@@ -34,6 +34,7 @@ import {
 } from "./summaries";
 
 const FIVE_MINUTES_MS = 300_000;
+const QUARTER_MS = 900_000;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 
@@ -192,14 +193,22 @@ function isDayBundle(file: ManifestFile): boolean {
   return file.kind === "day" || file.key.includes("/day_bundle=");
 }
 
+function isSubBundle(file: ManifestFile): boolean {
+  return file.key.includes("/sub_bundle=");
+}
+
 function isHourBundle(file: ManifestFile): boolean {
-  return (file.kind === "hour" || file.key.includes("/hour_bundle=")) && !file.key.includes("/open_bundle=");
+  return (
+    (file.kind === "hour" || file.key.includes("/hour_bundle=")) &&
+    !file.key.includes("/open_bundle=") &&
+    !isSubBundle(file)
+  );
 }
 
 function rollupBundleKind(file: ManifestFile): RollupBundleKind {
   if (isDayBundle(file)) return "day";
   if (file.key.includes("/open_bundle=")) return "open";
-  if (isHourBundle(file)) return "hour";
+  if (isHourBundle(file) || isSubBundle(file)) return "hour";
   return "summary";
 }
 
@@ -223,8 +232,9 @@ function preferBundle(a: ManifestFile, b: ManifestFile): ManifestFile {
 }
 
 /**
- * Picks non-overlapping complete `day_bundle` and `hour_bundle` summaries
- * wholly inside `[fromMs, toMs]` and returns the remaining uncovered intervals.
+ * Picks non-overlapping complete `day_bundle`, `hour_bundle`, and 15-minute
+ * `sub_bundle` summaries wholly inside `[fromMs, toMs]` and returns the
+ * remaining uncovered intervals.
  */
 export function planBundleCoverage(
   summaryFiles: readonly ManifestFile[],
@@ -259,7 +269,22 @@ export function planBundleCoverage(
     hoursByStart.set(s, prev ? preferBundle(prev, file) : file);
   }
 
-  const bundles = [...daysByStart.values(), ...hoursByStart.values()].sort(
+  const subsByStart = new Map<number, ManifestFile>();
+  for (const file of summaryFiles) {
+    if (!isSubBundle(file)) continue;
+    const s = Date.parse(file.start);
+    const e = Date.parse(file.end);
+    if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) continue;
+    if (s < fromMs || e > toMs) continue;
+    if (s % QUARTER_MS !== 0 || e - s !== QUARTER_MS) continue;
+    const dayStart = Math.floor(s / DAY_MS) * DAY_MS;
+    const hourStart = Math.floor(s / HOUR_MS) * HOUR_MS;
+    if (daysByStart.has(dayStart) || hoursByStart.has(hourStart)) continue;
+    const prev = subsByStart.get(s);
+    subsByStart.set(s, prev ? preferBundle(prev, file) : file);
+  }
+
+  const bundles = [...daysByStart.values(), ...hoursByStart.values(), ...subsByStart.values()].sort(
     (a, b) => Date.parse(a.start) - Date.parse(b.start),
   );
 

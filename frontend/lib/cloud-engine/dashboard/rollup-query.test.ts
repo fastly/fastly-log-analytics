@@ -802,6 +802,38 @@ describe("planRollup", () => {
     expect(cov.uncovered).toEqual([{ startMs: T0, endMs: T0 + HOUR }]);
   });
 
+  it("uses aligned 15-minute sub_bundle files for mid-hour edges and skips them when covered by hour_bundle", async () => {
+    const { planBundleCoverage } = await import("./rollup-query");
+    const Q = 900_000;
+    const sub = (q: number): ManifestFile => ({
+      key: `processed/summary_bundle/request/sha256=${"c".repeat(64)}/year=2027/month=01/day=15/sub_bundle=09-${String(q * 15).padStart(2, "0")}-c3-n10-h0123456789abcdef.parquet`,
+      start: new Date(T0 + q * Q).toISOString(),
+      end: new Date(T0 + (q + 1) * Q).toISOString(),
+      rows: 10,
+      size: 512,
+      kind: "hour",
+      sources: 3,
+    });
+    const hour: ManifestFile = {
+      key: `processed/summary_bundle/request/sha256=${"d".repeat(64)}/year=2027/month=01/day=15/hour_bundle=09-c12-n40-h0123456789abcdef.parquet`,
+      start: new Date(T0).toISOString(),
+      end: new Date(T0 + HOUR).toISOString(),
+      rows: 40,
+      size: 1024,
+      kind: "hour",
+      sources: 12,
+    };
+    const subs = [sub(0), sub(1), sub(2), sub(3)];
+    // Mid-hour [T0+2m, T0+60m): keeps Q1, Q2, Q3 and leaves only [T0+2m, T0+15m) uncovered.
+    const partial = planBundleCoverage(subs, T0 + 2 * 60_000, T0 + HOUR);
+    expect(partial.bundles.map((f) => f.key)).toEqual([subs[1].key, subs[2].key, subs[3].key]);
+    expect(partial.uncovered).toEqual([{ startMs: T0 + 2 * 60_000, endMs: T0 + Q }]);
+    // Full hour [T0, T0+60m): hour_bundle wins over sub_bundle files.
+    const full = planBundleCoverage([...subs, hour], T0, T0 + HOUR);
+    expect(full.bundles.map((f) => f.key)).toEqual([hour.key]);
+    expect(full.uncovered).toEqual([]);
+  });
+
   it("trims multi-compact leading partial hour when a sealed hour_bundle covers that hour", () => {
     const h0Start = T0;
     const h0Mid = T0 + 35 * 60_000;

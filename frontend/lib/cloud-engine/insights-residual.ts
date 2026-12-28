@@ -743,7 +743,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           for (const [k2, agg] of inner) shieldRoutes.set(JSON.stringify([k1, k2]), agg);
         }
         for (const [ipKey, agg] of insIpWin) {
-          if (agg.errors <= 0 && agg.count <= 0 && agg.authAttempts <= 0) {
+          if (agg.errors <= 0 && agg.count <= 0) {
             insIpWin.delete(ipKey);
           }
         }
