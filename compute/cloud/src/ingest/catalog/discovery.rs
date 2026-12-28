@@ -1,8 +1,8 @@
 use super::{
     admitted, already_sent,
     bundles::{self, COVERAGE_LIMIT},
-    day_start, decode_i64_le_hex, decode_object, file_bounds, file_hour, head, is_day_compact,
-    validate_day, Block, Day, Head, Prefetched, Reference, MANIFEST_LIMIT, VERSION,
+    day_compact_row_group_spans_ms, day_start, decode_object, file_bounds, file_hour, head,
+    is_day_compact, validate_day, Block, Day, Head, Prefetched, Reference, MANIFEST_LIMIT, VERSION,
 };
 use crate::{
     ingest::{
@@ -245,6 +245,8 @@ struct State {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     open_bundles: BTreeMap<i64, Reference>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sub_bundles: BTreeMap<i64, Reference>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     day_bundles: BTreeMap<i64, Reference>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     day_hours: BTreeMap<i64, Reference>,
@@ -254,6 +256,8 @@ struct State {
     covered_windows: BTreeSet<String>,
     #[serde(default)]
     summary_ready: bool,
+    #[serde(default)]
+    sub_done: u8,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     summary_counts: BTreeMap<i64, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -343,11 +347,13 @@ fn compact_state_for_cursor(state: &mut State) {
         let keep_day = day_start(from);
         state.hour_bundles.retain(|h, _| *h >= from);
         state.open_bundles.retain(|h, _| *h >= from);
+        state.sub_bundles.retain(|q, _| *q >= from);
         state.day_bundles.retain(|d, _| *d >= keep_day);
         state.skip_hours.retain(|h, _| *h >= from);
     } else {
         state.hour_bundles.clear();
         state.open_bundles.clear();
+        state.sub_bundles.clear();
         state.day_bundles.clear();
         state.skip_hours.clear();
     }
@@ -422,40 +428,6 @@ fn bounds(file: &Output) -> Option<(i64, i64)> {
     file_bounds(&file.key)
 }
 
-fn column_ms_bounds(
-    group: &crate::ingest::file_metadata::RowGroup,
-    name: &str,
-) -> Option<(i64, i64)> {
-    let col = group.columns.iter().find(|c| c.name == name)?;
-    if col.physical_type != "INT64" || col.nulls == Some(group.rows) {
-        return None;
-    }
-    let lo = col.min.as_deref().and_then(decode_i64_le_hex)?;
-    let hi = col.max.as_deref().and_then(decode_i64_le_hex)?;
-    (lo <= hi).then_some((lo, hi))
-}
-
-fn day_compact_row_group_spans_ms(file: &Output) -> Option<Vec<(i64, i64)>> {
-    if !is_day_compact(&file.key) {
-        return None;
-    }
-    let meta = file.metadata.as_ref()?;
-    if meta.row_groups.is_empty() {
-        return None;
-    }
-    let mut spans = Vec::with_capacity(meta.row_groups.len());
-    for group in &meta.row_groups {
-        if group.rows == 0 {
-            continue;
-        }
-        let span = column_ms_bounds(group, "ts_ms").or_else(|| {
-            column_ms_bounds(group, "timestamp").map(|(lo, hi)| (lo, hi.saturating_add(999)))
-        })?;
-        spans.push(span);
-    }
-    (!spans.is_empty()).then_some(spans)
-}
-
 pub fn entry(file: &Output, generation: u64) -> Value {
     let (start, end) = bounds(file).unwrap_or((i64::MIN / 1000, i64::MAX / 1000));
     let mut value = json!({
@@ -482,7 +454,9 @@ pub fn entry(file: &Output, generation: u64) -> Value {
     }
     if let Some(name) = crate::ingest::bundle::parse_name(&file.key) {
         value["kind"] = match name.kind {
-            crate::ingest::bundle::NameKind::Hour | crate::ingest::bundle::NameKind::Open => "hour",
+            crate::ingest::bundle::NameKind::Hour
+            | crate::ingest::bundle::NameKind::Open
+            | crate::ingest::bundle::NameKind::Sub => "hour",
             crate::ingest::bundle::NameKind::Day => "day",
             crate::ingest::bundle::NameKind::Partial => return value,
         }
@@ -829,6 +803,23 @@ fn upcoming(
         };
         if let Some(reference) = selected.filter(|_| !(current && state.summary_ready)) {
             keys.push((reference.key.clone(), COVERAGE_LIMIT));
+        } else if (state.summary || include_summaries)
+            && !fast_skip
+            && !(current && state.summary_ready)
+        {
+            for q_idx in 0..4u8 {
+                if current && (state.sub_done & (1 << q_idx)) != 0 {
+                    continue;
+                }
+                let q = hour.saturating_add(i64::from(q_idx) * crate::ingest::bundle::QUARTER_S);
+                if q >= summary_bounds.0
+                    && q.saturating_add(crate::ingest::bundle::QUARTER_S) <= summary_bounds.1
+                {
+                    if let Some(reference) = state.sub_bundles.get(&q) {
+                        keys.push((reference.key.clone(), COVERAGE_LIMIT));
+                    }
+                }
+            }
         }
         let skips_blocks = fast_skip
             || (selected.is_some()
@@ -1344,6 +1335,7 @@ fn walk_with_cached_days<R: Runtime>(
                         }
                     })
                 });
+                let mut covered_by_hour_or_open = false;
                 if let Some(reference) = selected {
                     let coverage = match prefetched.remove(&reference.key) {
                         Some(result) => {
@@ -1390,9 +1382,10 @@ fn walk_with_cached_days<R: Runtime>(
                             coverage
                                 .windows
                                 .iter()
-                                .all(|k| file_bounds(k).is_some_and(|(start, _)| start < to))
+                                .all(|k| file_bounds(k).is_some_and(|(_, end)| end <= to))
                         };
                     if open_fits {
+                        covered_by_hour_or_open = true;
                         state.covered_windows = coverage.windows;
                         if !day_covered {
                             if summary {
@@ -1402,6 +1395,87 @@ fn walk_with_cached_days<R: Runtime>(
                             }
                         }
                     }
+                }
+                let mut sub_stopped = false;
+                if !day_covered && !covered_by_hour_or_open {
+                    for q_idx in 0..4u8 {
+                        if (state.sub_done & (1 << q_idx)) != 0 {
+                            continue;
+                        }
+                        let q = hour
+                            .saturating_add(i64::from(q_idx) * crate::ingest::bundle::QUARTER_S);
+                        let q_end = q.saturating_add(crate::ingest::bundle::QUARTER_S);
+                        let fits_range = q >= summary_bounds.0
+                            && q_end <= summary_bounds.1
+                            && q >= from
+                            && q_end <= to;
+                        let Some(reference) = fits_range
+                            .then(|| state.sub_bundles.get(&q).cloned())
+                            .flatten()
+                        else {
+                            state.sub_done |= 1 << q_idx;
+                            continue;
+                        };
+                        if files.len() >= FILES_PAGE || summaries.len() >= FILES_PAGE {
+                            sub_stopped = true;
+                            break;
+                        }
+                        let coverage = match prefetched.remove(&reference.key) {
+                            Some(result) => {
+                                let bytes = result?
+                                    .ok_or_else(|| "catalog_object_not_visible".to_owned())?;
+                                stats.bundle_gets = stats.bundle_gets.saturating_add(1);
+                                let coverage = bundles::parse(&bytes)?;
+                                store_cached_coverage(store, &reference.key, &bytes);
+                                coverage
+                            }
+                            None => match load_cached_coverage(store, &reference.key)
+                                .and_then(|bytes| bundles::parse(&bytes).ok())
+                            {
+                                Some(coverage) => coverage,
+                                None => {
+                                    if !affordable(prefetched, &reference.key) {
+                                        stop_reason = if !admitted(store) {
+                                            stop_for_admission()
+                                        } else {
+                                            StopReason::Budget
+                                        };
+                                        sub_stopped = true;
+                                        break;
+                                    }
+                                    let bytes = fetch(
+                                        store,
+                                        prefetched,
+                                        &reference.key,
+                                        COVERAGE_LIMIT,
+                                        reserve,
+                                        || upcoming(&state, include_summaries, summary_bounds),
+                                    )?;
+                                    stats.bundle_gets = stats.bundle_gets.saturating_add(1);
+                                    let coverage = bundles::parse(&bytes)?;
+                                    store_cached_coverage(store, &reference.key, &bytes);
+                                    coverage
+                                }
+                            },
+                        };
+                        let sub_fits = !coverage.windows.is_empty()
+                            && coverage
+                                .windows
+                                .iter()
+                                .all(|k| file_bounds(k).is_some_and(|(a, b)| a >= q && b <= q_end));
+                        if sub_fits {
+                            state.covered_windows.extend(coverage.windows);
+                            if summary {
+                                files.push(entry(&coverage.file, state.generation));
+                            } else {
+                                summaries.push(entry(&coverage.file, state.generation));
+                            }
+                        }
+                        state.sub_done |= 1 << q_idx;
+                    }
+                }
+                if sub_stopped {
+                    break;
                 }
                 state.summary_ready = true;
                 if (summary || (include_summaries && state.empty_raw_hours.contains(&hour)))
@@ -1426,6 +1500,7 @@ fn walk_with_cached_days<R: Runtime>(
             state.summaries_seen.clear();
             state.visited_blocks.clear();
             state.summary_ready = false;
+            state.sub_done = 0;
             state.covered_windows.clear();
             continue;
         };
@@ -1895,6 +1970,8 @@ fn forked_page_with_mode<R: Runtime>(
         .retain(|hour, _| *hour >= keep_from && *hour < keep_to);
     base.open_bundles
         .retain(|hour, _| *hour >= keep_from && *hour < keep_to);
+    base.sub_bundles
+        .retain(|quarter, _| *quarter >= keep_from && *quarter < keep_to);
     base.day_bundles
         .retain(|day, _| *day >= keep_from && *day < keep_to);
     let mut prefetched = Prefetched::new();
@@ -1911,6 +1988,9 @@ fn forked_page_with_mode<R: Runtime>(
             shard
                 .open_bundles
                 .retain(|hour, _| (first..last).contains(hour));
+            shard
+                .sub_bundles
+                .retain(|quarter, _| (first..last).contains(quarter));
             shard
                 .day_bundles
                 .retain(|day, _| (first..last).contains(day));
@@ -2065,6 +2145,9 @@ fn forked_page_with_mode<R: Runtime>(
                     shard
                         .open_bundles
                         .retain(|hour, _| kept_days.contains(&day_start(*hour)));
+                    shard
+                        .sub_bundles
+                        .retain(|quarter, _| kept_days.contains(&day_start(*quarter)));
                     out.push(shard);
                 }
             };
@@ -2079,6 +2162,7 @@ fn forked_page_with_mode<R: Runtime>(
             unbundled.day_hour_counts.clear();
             unbundled.hour_bundles.clear();
             unbundled.open_bundles.clear();
+            unbundled.sub_bundles.clear();
             unbundled.summary_counts.clear();
             unbundled.empty_raw_hours.clear();
             unbundled.skip_hours.clear();
@@ -2105,6 +2189,7 @@ fn forked_page_with_mode<R: Runtime>(
                     unbundled.hours.extend(day.hours);
                     unbundled.hour_bundles.extend(day.hour_bundles);
                     unbundled.open_bundles.extend(day.open_bundles);
+                    unbundled.sub_bundles.extend(day.sub_bundles);
                     unbundled.summary_counts.extend(day.summary_counts);
                     unbundled.empty_raw_hours.extend(day.empty_raw_hours);
                     unbundled.skip_hours.extend(day.skip_hours);
@@ -2129,6 +2214,9 @@ fn forked_page_with_mode<R: Runtime>(
                     let held: BTreeSet<i64> = hours.iter().map(|(h, _)| *h).collect();
                     shard.hour_bundles.retain(|hour, _| held.contains(hour));
                     shard.open_bundles.retain(|hour, _| held.contains(hour));
+                    shard
+                        .sub_bundles
+                        .retain(|quarter, _| held.contains(&(quarter - quarter.rem_euclid(3600))));
                     shard.summary_counts.retain(|hour, _| held.contains(hour));
                     shard.empty_raw_hours.retain(|hour| held.contains(hour));
                     shard.skip_hours.retain(|hour, _| held.contains(hour));
@@ -2184,6 +2272,9 @@ fn forked_page_with_mode<R: Runtime>(
                     let held = |hour: &i64| hours.iter().any(|(h, _)| h == hour);
                     shard.hour_bundles.retain(|hour, _| held(hour));
                     shard.open_bundles.retain(|hour, _| held(hour));
+                    shard
+                        .sub_bundles
+                        .retain(|quarter, _| held(&(quarter - quarter.rem_euclid(3600))));
                     shard.summary_counts.retain(|hour, _| held(hour));
                     shard.empty_raw_hours.retain(|hour| held(hour));
                     shard.day_bundles.clear();
@@ -2301,6 +2392,7 @@ fn initial(root: Head, service: String, from: i64, to: i64, summary: bool, now: 
         days,
         hour_bundles: root.hour_bundles,
         open_bundles: root.open_bundles,
+        sub_bundles: root.sub_bundles,
         day_bundles: root.day_bundles,
         ..Default::default()
     }
@@ -2546,10 +2638,34 @@ mod tests {
             vcpu_start: 0,
         };
         // Live query at 08:55:06Z, inside the last 2-minute window [08:54:00, 08:56:00).
+        // `open_bundle` covers [08:00:00, 08:56:00), which extends past `to`, so it is rejected
+        // in favor of windows (matching api.rs `open_end <= to`).
         let from = BASE;
         let to = BASE + 55 * 60 + 6;
         let page =
             pinned_page_precise(&store, from, to, true, false, None, None, (from, to)).unwrap();
+        let keys: Vec<&str> = page
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys.len(), 28);
+        assert!(keys.iter().all(|k| !k.contains("open_bundle=")));
+        assert!(page.next.is_none());
+
+        // Once `to` reaches the end of the last folded window (08:56:00Z), `open_bundle` fits.
+        let to_end = BASE + 56 * 60;
+        let page = pinned_page_precise(
+            &store,
+            from,
+            to_end,
+            true,
+            false,
+            None,
+            None,
+            (from, to_end),
+        )
+        .unwrap();
         let keys: Vec<&str> = page
             .files
             .iter()
@@ -2571,7 +2687,8 @@ mod tests {
             vcpu_start: 0,
         };
         // Fractional `to` = 08:54:00.500Z: api.rs sets summary_bounds.1 = 08:54:00, to = 08:54:01.
-        // `included()` includes [08:54:00, 08:56:00), so open_bundle fits.
+        // Because window [08:54:00, 08:56:00) ends past `to`, `open_bundle` is rejected so the
+        // straddling window is not over-included.
         let last_start = BASE + 54 * 60;
         let page = pinned_page_precise(
             &store,
@@ -2582,6 +2699,27 @@ mod tests {
             None,
             None,
             (BASE, last_start),
+        )
+        .unwrap();
+        let keys: Vec<&str> = page
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys.len(), 28);
+        assert!(keys.iter().all(|k| !k.contains("open_bundle=")));
+
+        // When `to` covers the full end (08:56:00Z), `open_bundle` is accepted.
+        let last_end = last_start + 120;
+        let page = pinned_page_precise(
+            &store,
+            BASE,
+            last_end,
+            true,
+            false,
+            None,
+            None,
+            (BASE, last_end),
         )
         .unwrap();
         let keys: Vec<&str> = page
@@ -8663,5 +8801,210 @@ mod tests {
             panic!("expected Start::Forks when 2 unbundled hours exceed RAW_FORK_SUMMARY_FLOOR");
         };
         assert_eq!(tok_c.len(), MAX_HOUR_FORKS);
+    }
+
+    #[test]
+    fn partial_hours_emit_wholly_inside_sub_bundles_plus_edge_windows() {
+        use crate::ingest::bundle::quarter_bundle_key;
+        let day = BASE - BASE.rem_euclid(86_400);
+        let h07 = day + 7 * 3600;
+        let h13 = day + 13 * 3600;
+        let svc = test_service();
+        let rt = MockRt {
+            now: day as u64 + 86_400,
+            kv: RefCell::new(BTreeMap::new()),
+            objects: RefCell::new(BTreeMap::new()),
+        };
+
+        let mut day_index = Day {
+            version: VERSION,
+            service_id: Some(svc.service_id.clone()),
+            ..Default::default()
+        };
+        let mut sub_bundles = BTreeMap::new();
+        for hour in [h07, h13] {
+            let mut summaries = Vec::new();
+            let mut q_lists: [Vec<String>; 4] = Default::default();
+            for m in 0..60i64 {
+                let a = hour + m * 60;
+                let key = format!(
+                    "processed/summary/request/{}hour={:02}/summary={a}-{}-0.parquet",
+                    crate::ingest::bundle::day_dir(hour),
+                    hour.rem_euclid(86_400) / 3600,
+                    a + 60
+                );
+                let q = (m / 15) as usize;
+                q_lists[q].push(key.clone());
+                summaries.push(Output {
+                    key,
+                    rows: 10,
+                    bytes: 100,
+                    ..Default::default()
+                });
+            }
+            // Add a window straddling quarter 0/1 boundary in h07 (07:14-07:16).
+            let straddler = format!(
+                "processed/summary/request/{}hour=07/summary={}-{}-s.parquet",
+                crate::ingest::bundle::day_dir(h07),
+                h07 + 14 * 60,
+                h07 + 16 * 60
+            );
+            if hour == h07 {
+                summaries.push(Output {
+                    key: straddler,
+                    rows: 5,
+                    bytes: 50,
+                    ..Default::default()
+                });
+            }
+            let block = Block {
+                version: VERSION,
+                service_id: svc.service_id.clone(),
+                generation: 1,
+                hour,
+                previous: None,
+                files: Vec::new(),
+                summaries,
+                replaces: Vec::new(),
+                committed_at: BTreeMap::new(),
+            };
+            let b_bytes = serde_json::to_vec(&block).unwrap();
+            let b_key = format!(
+                "processed/_catalog/{}.json",
+                compute_common::crypto::sha256_hex(&b_bytes)
+            );
+            rt.objects.borrow_mut().insert(b_key.clone(), b_bytes);
+            day_index.hours.insert(
+                hour,
+                Reference {
+                    key: b_key,
+                    generation: 1,
+                },
+            );
+            day_index
+                .summary_counts
+                .insert(hour, if hour == h07 { 61 } else { 60 });
+            for (q_idx, q_wins) in q_lists.iter().enumerate() {
+                let q_start = hour + (q_idx as i64) * 900;
+                let file_key =
+                    quarter_bundle_key("processed/summary_bundle/request/", q_start, q_wins);
+                let cov = bundles::Coverage {
+                    file: Output {
+                        key: file_key,
+                        rows: (q_wins.len() * 10) as u64,
+                        bytes: 500,
+                        ..Default::default()
+                    },
+                    start: q_start,
+                    end: q_start + 900,
+                    windows: q_wins.iter().cloned().collect(),
+                    hours: BTreeMap::new(),
+                    hour_window_counts: BTreeMap::new(),
+                    built_generation: 1,
+                };
+                let c_bytes = serde_json::to_vec(&cov).unwrap();
+                let c_key = format!(
+                    "processed/_catalog/{}.json",
+                    compute_common::crypto::sha256_hex(&c_bytes)
+                );
+                rt.objects.borrow_mut().insert(c_key.clone(), c_bytes);
+                sub_bundles.insert(
+                    q_start,
+                    Reference {
+                        key: c_key,
+                        generation: 1,
+                    },
+                );
+            }
+        }
+        let d_bytes = serde_json::to_vec(&day_index).unwrap();
+        let d_key = format!(
+            "processed/_catalog/{}.json",
+            compute_common::crypto::sha256_hex(&d_bytes)
+        );
+        rt.objects.borrow_mut().insert(d_key.clone(), d_bytes);
+        let head = Head {
+            version: VERSION,
+            generation: 2,
+            recent: vec![crate::ingest::catalog::Event {
+                cursor: String::new(),
+                generation: 2,
+                committed_at: None,
+                manifest: None,
+            }],
+            days: BTreeMap::from([(day, d_key)]),
+            sub_bundles,
+            ..Default::default()
+        };
+        rt.kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), json!({ "catalog": head }));
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        // Left edge: 07:02-08:00 -> sub_bundles 07-15, 07-30, 07-45 + 13 edge windows (07:02-07:15) + straddler.
+        let left_from = h07 + 2 * 60;
+        let left_to = h07 + 3600;
+        let left_page = pinned_page_precise(
+            &store,
+            left_from,
+            left_to,
+            true,
+            false,
+            None,
+            None,
+            (left_from, left_to),
+        )
+        .unwrap();
+        let left_subs: Vec<&str> = left_page
+            .files
+            .iter()
+            .filter(|f| f["key"].as_str().unwrap().contains("sub_bundle="))
+            .map(|f| {
+                assert_eq!(f["kind"], "hour");
+                f["key"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(left_subs.len(), 3);
+        assert!(left_subs.iter().any(|k| k.contains("sub_bundle=07-15-")));
+        assert!(left_subs.iter().any(|k| k.contains("sub_bundle=07-30-")));
+        assert!(left_subs.iter().any(|k| k.contains("sub_bundle=07-45-")));
+        assert!(left_subs.iter().all(|k| !k.contains("sub_bundle=07-00-")));
+        let left_wins: Vec<&str> = left_page
+            .files
+            .iter()
+            .filter(|f| f["kind"] == "window")
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(left_wins.len(), 14);
+        assert!(left_wins.iter().any(|k| k.ends_with("-s.parquet")));
+
+        // Right edge: 13:00-13:45 -> sub_bundles 13-00, 13-15, 13-30, zero loose windows.
+        let right_to = h13 + 45 * 60;
+        let right_page = pinned_page_precise(
+            &store,
+            h13,
+            right_to,
+            true,
+            false,
+            None,
+            None,
+            (h13, right_to),
+        )
+        .unwrap();
+        assert_eq!(right_page.files.len(), 3);
+        assert!(right_page
+            .files
+            .iter()
+            .all(|f| f["kind"] == "hour" && f["key"].as_str().unwrap().contains("sub_bundle=")));
+        assert!(right_page
+            .files
+            .iter()
+            .all(|f| !f["key"].as_str().unwrap().contains("sub_bundle=13-45-")));
     }
 }

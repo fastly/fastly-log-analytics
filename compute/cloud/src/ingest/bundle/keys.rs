@@ -80,6 +80,9 @@ pub(super) const TABLE: &str = "request";
 pub(super) const CMCD_TABLE: &str = "cmcd_summary";
 pub(super) const RUM_TABLE: &str = "rum";
 pub(super) const HOUR_S: i64 = 3600;
+pub const QUARTER_S: i64 = 900;
+/// Minimum windows in a 15-minute quarter-hour slice before writing a reader-facing `sub_bundle=`.
+pub(super) const SUB_MIN_WINDOWS: usize = 3;
 pub(super) const DAY_S: i64 = 86_400;
 /// Stop starting work this far into the execution; the Compute limit is 60 s.
 pub(super) const WALL_STOP: std::time::Duration = std::time::Duration::from_secs(40);
@@ -213,6 +216,20 @@ pub fn open_bundle_key(
     )
 }
 
+/// The reader-facing 15-minute quarter-hour bundle covering `windows` strictly inside
+/// `[quarter_start, quarter_start + 900)`.
+pub fn quarter_bundle_key(prefix: &str, quarter_start: i64, windows: &[String]) -> String {
+    let rows = windows.iter().map(|k| name_rows(k)).sum();
+    let secs = quarter_start.rem_euclid(DAY_S);
+    let hh = secs / HOUR_S;
+    let mm = (secs % HOUR_S) / 60;
+    format!(
+        "{prefix}{}sub_bundle={hh:02}-{mm:02}-{}",
+        day_dir(quarter_start),
+        covering(&names(windows), rows)
+    )
+}
+
 /// The day bundle covering the hour bundles `hours` of the day at `day_start`.
 pub fn day_bundle_key(day_prefix: &str, day_start: i64, hours: &[String]) -> String {
     let rows = hours.iter().map(|k| name_rows(k)).sum();
@@ -227,50 +244,71 @@ pub fn day_bundle_key(day_prefix: &str, day_start: i64, hours: &[String]) -> Str
 pub enum NameKind {
     Hour,
     Open,
+    Sub,
     Day,
     Partial,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BundleName {
+    /// The kind of bundle or partial key.
     pub kind: NameKind,
-    /// The hour (`HH`) of an hour/open bundle, the day of month of a day bundle, 0 for a partial.
+    /// The hour (`HH`) of an hour/open/sub bundle, the day of month of a day bundle, 0 for a partial.
     pub unit: u32,
     /// End timestamp in milliseconds for `NameKind::Open`.
     pub end_ms: Option<i64>,
+    /// Quarter-hour start minute (`0`, `15`, `30`, or `45`) for `NameKind::Sub`.
+    pub minute: Option<u8>,
     pub count: usize,
     pub rows: u64,
     pub fp: u64,
 }
 
-/// Parses an hour bundle, open bundle, day bundle or partial key.
+/// Parses an hour bundle, open bundle, quarter-hour sub bundle, day bundle or partial key.
 pub fn parse_name(key: &str) -> Option<BundleName> {
     let name = file_name(key).strip_suffix(".parquet")?;
-    let (kind, unit, end_ms, rest) = if let Some(rest) = name.strip_prefix("hour_bundle=") {
+    let (kind, unit, end_ms, minute, rest) = if let Some(rest) = name.strip_prefix("hour_bundle=") {
         let (hh, rest) = rest.split_once('-')?;
-        (NameKind::Hour, hh.parse().ok()?, None, rest)
+        (NameKind::Hour, hh.parse().ok()?, None, None, rest)
     } else if let Some(rest) = name.strip_prefix("open_bundle=") {
         let (hh, rest) = rest.split_once('-')?;
         let (end_ms_str, rest) = rest.split_once('-')?;
         let end_ms: i64 = end_ms_str.parse().ok()?;
-        (NameKind::Open, hh.parse().ok()?, Some(end_ms), rest)
+        (NameKind::Open, hh.parse().ok()?, Some(end_ms), None, rest)
+    } else if let Some(rest) = name.strip_prefix("sub_bundle=") {
+        let (hh, rest) = rest.split_once('-')?;
+        let (mm, rest) = rest.split_once('-')?;
+        let minute: u8 = mm.parse().ok()?;
+        if !matches!(minute, 0 | 15 | 30 | 45) {
+            return None;
+        }
+        (NameKind::Sub, hh.parse().ok()?, None, Some(minute), rest)
     } else if let Some(rest) = name.strip_prefix("day_bundle=") {
         let day = key.rsplit('/').nth(1)?.strip_prefix("day=")?.parse().ok()?;
-        (NameKind::Day, day, None, rest)
+        (NameKind::Day, day, None, None, rest)
     } else {
-        (NameKind::Partial, 0, None, name.strip_prefix("partial=")?)
+        (
+            NameKind::Partial,
+            0,
+            None,
+            None,
+            name.strip_prefix("partial=")?,
+        )
     };
     let mut parts = rest.split('-');
     let count = parts.next()?.strip_prefix('c')?.parse().ok()?;
     let rows = parts.next()?.strip_prefix('n')?.parse().ok()?;
     let fp = u64::from_str_radix(parts.next()?.strip_prefix('h')?, 16).ok()?;
-    if parts.next().is_some() || (matches!(kind, NameKind::Hour | NameKind::Open) && unit > 23) {
+    if parts.next().is_some()
+        || (matches!(kind, NameKind::Hour | NameKind::Open | NameKind::Sub) && unit > 23)
+    {
         return None;
     }
     Some(BundleName {
         kind,
         unit,
         end_ms,
+        minute,
         count,
         rows,
         fp,
@@ -443,6 +481,92 @@ pub fn open_view_marked(
             .map(|o| o.key.clone())
             .collect(),
     })
+}
+
+/// What a reader reads for a partial hour covered by quarter-hour `sub_bundle=` files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubView {
+    /// `(quarter_start_s, key)` for valid quarter-hour bundles wholly inside `[from, to)`.
+    pub bundles: Vec<(i64, String)>,
+    /// Window summaries not covered by any selected `sub_bundle=`.
+    pub windows: Vec<String>,
+}
+
+/// Resolves wholly-inside 15-minute `sub_bundle=` files for hour `hour` within `[from, to)`.
+/// Only windows strictly inside `[quarter_start, quarter_start + QUARTER_S]` participate in a
+/// quarter's fingerprint; late windows written after the sub-bundle and straddling windows stay
+/// in `windows`.
+pub fn sub_views_marked(
+    marker: &str,
+    hour: u32,
+    windows: &[Object],
+    bundles: &[Object],
+    day_start_s: i64,
+    from: i64,
+    to: i64,
+) -> SubView {
+    let hour_start = day_start_s + i64::from(hour) * HOUR_S;
+    let marked: Vec<&Object> = windows
+        .iter()
+        .filter(|o| file_name(&o.key).starts_with(marker))
+        .collect();
+    let mut covered_keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut selected = Vec::new();
+    for minute in [0u8, 15, 30, 45] {
+        let q_start = hour_start + i64::from(minute) * 60;
+        let q_end = q_start + QUARTER_S;
+        if q_start < from || q_end > to {
+            continue;
+        }
+        let q_windows: Vec<&Object> = marked
+            .iter()
+            .copied()
+            .filter(|o| {
+                crate::ingest::catalog::file_bounds(&o.key)
+                    .is_some_and(|(a, b)| a >= q_start && b <= q_end)
+            })
+            .collect();
+        if q_windows.is_empty() {
+            continue;
+        }
+        let mut candidates: Vec<&Object> = bundles
+            .iter()
+            .filter(|o| {
+                parse_name(&o.key).is_some_and(|n| {
+                    n.kind == NameKind::Sub && n.unit == hour && n.minute == Some(minute)
+                })
+            })
+            .collect();
+        candidates.sort_by(|a, b| newest_first(a, b));
+        for bundle in candidates {
+            let name = parse_name(&bundle.key).expect("filtered");
+            let covered: Vec<&Object> = q_windows
+                .iter()
+                .copied()
+                .filter(|w| match (&w.last_modified, &bundle.last_modified) {
+                    (Some(w), Some(b)) => w <= b,
+                    _ => true,
+                })
+                .collect();
+            let mut sorted: Vec<&str> = covered.iter().map(|o| file_name(&o.key)).collect();
+            sorted.sort_unstable();
+            if sorted.len() == name.count && fingerprint(sorted.iter().copied()) == name.fp {
+                for w in covered {
+                    covered_keys.insert(w.key.as_str());
+                }
+                selected.push((q_start, bundle.key.clone()));
+                break;
+            }
+        }
+    }
+    SubView {
+        bundles: selected,
+        windows: marked
+            .into_iter()
+            .filter(|o| !covered_keys.contains(o.key.as_str()))
+            .map(|o| o.key.clone())
+            .collect(),
+    }
 }
 
 /// The current hour bundle per hour of a `summary_bundle` day folder listing: the newest by
