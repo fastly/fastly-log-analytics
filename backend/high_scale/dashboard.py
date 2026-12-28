@@ -12,7 +12,7 @@ from itertools import batched
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from backend.core.cache_state import ch_outcome_in, ch_ratio
+from backend.core.cache_state import ch_outcome_in, ch_ratio, ch_ratio_predicates
 from backend.core.catalog import VALID_NAME_RE, get_hs_dashboard_bucket_groups
 from backend.core.clickhouse import ClickHouseError
 from backend.core.clickhouse.client import batch_delete_generation, has_non_publication_subquery
@@ -20,6 +20,7 @@ from backend.core.clickhouse.constants import (
     REQUEST_FACTS_TABLE,
     REQUEST_FACTS_V2_STRING_CF_KEYS,
     REQUEST_FACTS_V2_TABLE,
+    ROLLUP_HOUR_DIMENSIONS,
     request_aggregates_read_table,
     request_facts_read_table,
 )
@@ -37,6 +38,7 @@ from backend.high_scale._common import (
     _column,
     coerce_dashboard_card_value,
     event_time_order,
+    is_plain_request_dimension,
     is_real_clickhouse_client,
     normalize_cache_bound,
     normalize_request_dimension_values,
@@ -586,6 +588,8 @@ def _compute_header_metrics(service: HighScaleService, *, use_pool: bool) -> dic
             )
 
     if rum_enabled and totals.get("rum_errors", 0) == 0:
+        # rum_error_aggregates has no sample_rate column, so this fallback count is unweighted.
+        # It only runs when rum_error_facts has zero rows, leaving no fact row to inspect sampling.
         agg_total, agg_earliest, agg_latest = _query_source_extents(
             service.client,
             service.service_id,
@@ -756,6 +760,161 @@ def _coarsen_1s_interval(norm_interval: str, start: datetime | None, end: dateti
 
 # Cache state is always logged; URL is optional and status can be null.
 _REQUEST_COUNT_DIMENSION = "cache"
+
+
+_ROLLUP_CHART_METRICS = frozenset({"5xx", "4xx", "hit_rate"})
+
+
+def _agg_chart_metric_time_series(
+    service: HighScaleService,
+    start_time: str | None,
+    end_time: str | None,
+    norm_interval: str,
+    metric: str,
+    *,
+    edge_slices: Sequence[tuple[datetime, datetime]] = (),
+    table: str | None = None,
+) -> list[TimeSeriesPoint]:
+    start = _range_value(start_time)
+    end = _range_value(end_time)
+    agg_table = request_aggregates_read_table()
+    agg_fence = visible_publication_fence_sql("request_aggregate", client=service.client, service_id=service.service_id)
+    bucket_seconds = chart_interval_seconds(norm_interval, default=60)
+    dimension = "cache" if metric == "hit_rate" else "status"
+    params: dict[str, Any] = {
+        "service_id": service.service_id,
+        "bucket_seconds": bucket_seconds,
+        "metric_dimension": dimension,
+    }
+    if metric == "hit_rate":
+        num_pred, den_pred = ch_ratio_predicates("hit_ratio", "value")
+        agg_select = f"sumIf(request_count, {num_pred}) AS num, sumIf(request_count, {den_pred}) AS den"
+    elif metric == "5xx":
+        agg_select = "sumIf(request_count, toInt32OrZero(value) >= 500 AND toInt32OrZero(value) <= 599) AS num, toUInt64(0) AS den"
+    else:
+        agg_select = "sumIf(request_count, toInt32OrZero(value) >= 400 AND toInt32OrZero(value) <= 499) AS num, toUInt64(0) AS den"
+
+    clauses = [
+        "service_id={service_id:String}",
+        "dimension={metric_dimension:String}",
+        agg_fence,
+    ]
+    if start is not None:
+        clauses.append("bucket_start >= {start:DateTime64(3)}")
+        params["start"] = start
+    if end is not None:
+        clauses.append("bucket_start < {end:DateTime64(3)}")
+        params["end"] = end
+
+    rows: list[dict[str, Any]] = []
+    hourly_bounds = (
+        can_use_hourly_rollup(service.client, "request", start, end)
+        if bucket_seconds >= 3600 and bucket_seconds % 3600 == 0
+        else None
+    )
+    if hourly_bounds is not None and start is not None and end is not None:
+        h_start, h_end = hourly_bounds
+        start_utc = start.astimezone(UTC)
+        end_utc = end.astimezone(UTC)
+        h_params = {**params, **hourly_rollup_params(h_start, h_end)}
+        edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
+        union_sql = hourly_rollup_sql(
+            service.client,
+            service.service_id,
+            select=f"bucket_start, {agg_select}",
+            where="dimension={metric_dimension:String}",
+            group_by="bucket_start",
+        )
+        if edge_clause is not None:
+            union_sql += (
+                f" UNION ALL SELECT bucket_start, {agg_select} FROM {agg_table} "
+                "WHERE service_id={service_id:String} AND dimension={metric_dimension:String} "
+                f"AND {edge_clause} AND {agg_fence} GROUP BY bucket_start"
+            )
+        try:
+            rows = list(
+                service.client.execute(
+                    "SELECT toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND) AS chart_bucket, "
+                    f"sum(num) AS num, sum(den) AS den FROM ({union_sql}) "
+                    "GROUP BY chart_bucket ORDER BY chart_bucket",
+                    h_params,
+                )
+                or []
+            )
+        except Exception:
+            rows = []
+    if not rows:
+        rows = list(
+            service.client.execute(
+                "SELECT toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND) AS chart_bucket, "
+                f"{agg_select} FROM {agg_table} WHERE {' AND '.join(clauses)} "
+                "GROUP BY chart_bucket ORDER BY chart_bucket",
+                params,
+            )
+            or []
+        )
+
+    merged: dict[str, list[float]] = {}
+    canonical: dict[str, str] = {}
+    for r in rows:
+        ts_str = safe_iso(r["chart_bucket"]) or str(r["chart_bucket"])
+        parsed = parse_iso_utc(ts_str)
+        key = parsed.isoformat() if parsed is not None else ts_str
+        acc = merged.setdefault(key, [0.0, 0.0])
+        acc[0] += float(r.get("num") or 0.0)
+        acc[1] += float(r.get("den") or 0.0)
+        canonical.setdefault(key, ts_str)
+
+    if edge_slices and (interval_sql := _interval_sql_expr(norm_interval)) is not None:
+        target = request_facts_read_table() if table is None else table
+        is_v2 = target == REQUEST_FACTS_V2_TABLE
+        edge_params: dict[str, Any] = {"service_id": service.service_id}
+        edge_time_sql = _edge_time_clause(edge_slices, edge_params)
+        edge_fence = visible_publication_fence_sql(
+            "request", client=service.client, service_id=service.service_id, table=target
+        )
+        if metric == "hit_rate":
+            e_num_pred, e_den_pred = ch_ratio_predicates("hit_ratio", _CACHE)
+            edge_sel = f"countIf({e_num_pred}) AS num, countIf({e_den_pred}) AS den"
+        elif metric == "5xx":
+            status_cond = (
+                "`_cf_status` >= 500 AND `_cf_status` <= 599"
+                if is_v2
+                else "custom_fields['status'] >= '500' AND custom_fields['status'] <= '599'"
+            )
+            edge_sel = f"countIf({status_cond}) AS num, toUInt64(0) AS den"
+        else:
+            status_cond = (
+                "`_cf_status` >= 400 AND `_cf_status` <= 499"
+                if is_v2
+                else "custom_fields['status'] >= '400' AND custom_fields['status'] <= '499'"
+            )
+            edge_sel = f"countIf({status_cond}) AS num, toUInt64(0) AS den"
+        edge_rows = service.client.execute(
+            f"SELECT {interval_sql} AS chart_bucket, {edge_sel} FROM {target} "
+            f"WHERE service_id={{service_id:String}} AND {edge_fence} AND {edge_time_sql} "
+            "GROUP BY chart_bucket ORDER BY chart_bucket",
+            edge_params,
+        )
+        for r in edge_rows or []:
+            ts_str = safe_iso(r["chart_bucket"]) or str(r["chart_bucket"])
+            parsed = parse_iso_utc(ts_str)
+            key = parsed.isoformat() if parsed is not None else ts_str
+            acc = merged.setdefault(key, [0.0, 0.0])
+            acc[0] += float(r.get("num") or 0.0)
+            acc[1] += float(r.get("den") or 0.0)
+            canonical.setdefault(key, ts_str)
+
+    points: list[TimeSeriesPoint] = []
+    for key in sorted(merged):
+        num, den = merged[key]
+        if metric == "hit_rate":
+            if den <= 0.0:
+                continue
+            points.append(TimeSeriesPoint(time=canonical[key], value=round(num * 100.0 / den, 2)))
+        else:
+            points.append(TimeSeriesPoint(time=canonical[key], value=num))
+    return points
 
 
 def _time_series(
@@ -2128,7 +2287,7 @@ def _dashboard_aggregates(
 
             parallel_projection_ts = want_time_series and not (req.chart_metric and req.chart_metric != "requests")
 
-            def _fetch_edge_facts() -> dict[str, Any]:
+            def _fetch_edge_facts(*, weighted: bool = False) -> dict[str, Any]:
                 edge_params: dict[str, Any] = {"service_id": service.service_id}
                 edge_time_sql = _edge_time_clause(edge_slices, edge_params)
                 edge_fence = visible_publication_fence_sql(
@@ -2152,7 +2311,8 @@ def _dashboard_aggregates(
                 edge_ts: list[TimeSeriesPoint] = []
                 edge_total = 0
                 min_sample_prob_expr = _min_sample_prob_expr(table)
-                if edge_prewhere:
+                edge_count_sql = _weighted_count(table=table) if weighted else "count()"
+                if edge_prewhere and not weighted:
                     exprs = ["count() AS __total_count__", f"{min_sample_prob_expr} AS __min_sample_prob__"]
                     for f in non_virtual_edge_fields:
                         col = _field_sql_column(f, table=table)
@@ -2188,15 +2348,17 @@ def _dashboard_aggregates(
                             )
                 else:
                     meta_rows = service.client.execute(
-                        f"SELECT count() AS __total_count__, {min_sample_prob_expr} AS __min_sample_prob__ "
+                        f"SELECT {edge_count_sql} AS __total_count__"
+                        f"{'' if weighted else f', {min_sample_prob_expr} AS __min_sample_prob__'} "
                         f"FROM {table} WHERE {edge_where}",
                         edge_params,
                     )
                     meta_row = meta_rows[0] if meta_rows else {}
                     edge_total = int(meta_row.get("__total_count__") or 0)
-                    raw_sp = meta_row.get("__min_sample_prob__")
-                    if raw_sp is not None and float(raw_sp) < 1.0:
-                        return {"weighted": True}
+                    if not weighted:
+                        raw_sp = meta_row.get("__min_sample_prob__")
+                        if raw_sp is not None and float(raw_sp) < 1.0:
+                            return {"weighted": True}
                     if non_virtual_edge_fields:
                         edge_lim = max(250, (ua_bot_limit + 1) if ua_bot_limit is not None else 0)
                         card_rows = service.client.execute(
@@ -2204,7 +2366,8 @@ def _dashboard_aggregates(
                                 non_virtual_edge_fields,
                                 edge_where,
                                 limit=edge_lim,
-                                prewhere=False,
+                                prewhere=edge_prewhere,
+                                weighted=weighted,
                                 include_totals=True,
                                 table=table,
                             ),
@@ -2216,7 +2379,7 @@ def _dashboard_aggregates(
                             entries.append((str(cr["v"]), int(cr["c"])))
                     if edge_interval_sql is not None:
                         ts_rows = service.client.execute(
-                            f"SELECT {edge_interval_sql} AS bucket_start, count() AS value "
+                            f"SELECT {edge_interval_sql} AS bucket_start, {edge_count_sql} AS value "
                             f"FROM {table} WHERE {edge_where} GROUP BY bucket_start ORDER BY bucket_start",
                             edge_params,
                         )
@@ -2234,7 +2397,7 @@ def _dashboard_aggregates(
                     )
                 for vf, bkey in virtual_edge_fields:
                     vf_rows = service.client.execute(
-                        f"SELECT trimBoth(sig) AS v, count() AS c, sum(count()) OVER () AS nn_total "
+                        f"SELECT trimBoth(sig) AS v, {edge_count_sql} AS c, sum({edge_count_sql}) OVER () AS nn_total "
                         f"FROM {table} ARRAY JOIN splitByChar(',', custom_fields['{bkey}']) AS sig "
                         f"WHERE {edge_where} AND custom_fields['{bkey}'] != '' AND trimBoth(sig) != '' "
                         "GROUP BY v ORDER BY c DESC, v ASC LIMIT 100",
@@ -2243,7 +2406,7 @@ def _dashboard_aggregates(
                     vf_entries = [(str(r["v"]), int(r["c"])) for r in vf_rows]
                     vf_total = int(vf_rows[0]["nn_total"]) if vf_rows and vf_rows[0].get("nn_total") is not None else 0
                     edge_cards[vf] = (vf_entries, vf_total)
-                return {"weighted": False, "total_count": edge_total, "cards": edge_cards, "ts": edge_ts}
+                return {"weighted": weighted, "total_count": edge_total, "cards": edge_cards, "ts": edge_ts}
 
             edge_res: dict[str, Any] | None = None
             if split_partial:
@@ -2265,17 +2428,42 @@ def _dashboard_aggregates(
                     edge_res = edge_fut.result()
                     raw_projection_ts = ts_fut.result() if ts_fut is not None else None
                 if edge_res["weighted"]:
-                    resp = _filtered_aggregates(
-                        service,
-                        req,
-                        start_time,
-                        end_time,
-                        trace=trace,
-                        request_watermark=request_watermark,
-                        ua_rows_sink=ua_rows_sink,
-                        known_weighted=True,
+                    int_fence = visible_publication_fence_sql(
+                        "request", client=service.client, service_id=service.service_id, table=table
                     )
-                    return _cache_agg_resp(cache_key, resp)
+                    int_sp_rows = trace.run(
+                        "interior_sampling",
+                        lambda: service.client.execute(
+                            f"SELECT {_min_sample_prob_expr(table)} AS min_sample_prob FROM {table} "
+                            f"WHERE service_id={{service_id:String}} AND {int_fence} "
+                            "AND event_timestamp >= {int_s:DateTime64(3)} AND event_timestamp < {int_e:DateTime64(3)}",
+                            {
+                                "service_id": service.service_id,
+                                "int_s": _range_value(agg_start_time),
+                                "int_e": _range_value(agg_end_time),
+                            },
+                        ),
+                        source="fact",
+                        activity="overhead",
+                    )
+                    int_sp = int_sp_rows[0].get("min_sample_prob") if int_sp_rows else None
+                    if int_sp is not None and float(int_sp) < 1.0:
+                        resp = _filtered_aggregates(
+                            service,
+                            req,
+                            start_time,
+                            end_time,
+                            trace=trace,
+                            request_watermark=request_watermark,
+                            ua_rows_sink=ua_rows_sink,
+                            known_weighted=True,
+                        )
+                        return _cache_agg_resp(cache_key, resp)
+                    edge_res = trace.run(
+                        "partial_minute_edges_weighted",
+                        partial(_fetch_edge_facts, weighted=True),
+                        source="fact",
+                    )
                 if raw_projection_ts is not None:
                     raw_projection_ts = _merge_time_series(raw_projection_ts, edge_res["ts"])
             elif parallel_projection_ts and not hasattr(service.client, "responses"):
@@ -2493,7 +2681,26 @@ def _dashboard_aggregates(
                 )
             if not want_time_series:
                 time_series = []
+            elif (
+                req.chart_metric
+                and req.chart_metric in _ROLLUP_CHART_METRICS
+                and (not split_partial or not (edge_res and edge_res["weighted"]))
+            ):
+                time_series = trace.run(
+                    "time_series",
+                    lambda: _agg_chart_metric_time_series(
+                        service,
+                        agg_start_time if split_partial else start_time,
+                        agg_end_time if split_partial else end_time,
+                        norm_interval,
+                        req.chart_metric,
+                        edge_slices=edge_slices if split_partial else (),
+                        table=table,
+                    ),
+                    source="mixed" if split_partial else "projection",
+                )
             elif req.chart_metric and req.chart_metric != "requests":
+                # throughput requires hit-only resp_bytes, which request_aggregates and value_minute_summary do not store.
                 start_ts = _range_value(start_time)
                 end_ts = _range_value(end_time)
                 clauses = list(visible_fact_clauses("request", table=table))
@@ -2783,11 +2990,14 @@ def field_values(
         return FieldValuesResponse.with_telemetry(values=[], field=req.field)
 
     label_rollup_search = key in {"asn", "country", "pop"}
+    plain_rollup_search = (
+        bool(needle) and not label_rollup_search and key not in _VIRTUAL_CSV_COLUMNS and is_plain_request_dimension(key)
+    )
     if (
         not filter_clauses
         and key in _FIELD_DIMENSIONS
         and getattr(service, "request_watermark", None) is not None
-        and (not needle or label_rollup_search)
+        and (not needle or label_rollup_search or plain_rollup_search)
     ):
         split_partial = False
         edge_slices: list[tuple[datetime, datetime]] = []
@@ -2802,15 +3012,81 @@ def field_values(
         if not partial_minutes or split_partial:
             req_watermark = service.watermark_for("request")
             agg_dim = _FIELD_DIMENSIONS[key]
-            base_limit = limit if not needle else (10000 if key == "asn" else 1000)
+            base_limit = limit if not needle else (10000 if key == "asn" else (1000 if label_rollup_search else limit))
             agg_limit = (
-                max(base_limit, _EXPANDED_AGG_LIMITS.get(key, 250)) if (split_partial and not needle) else base_limit
+                max(base_limit, _EXPANDED_AGG_LIMITS.get(key, 250))
+                if (split_partial and not label_rollup_search)
+                else base_limit
             )
             matched_asns = (
                 search_matching_asn_ints(service.service_id, req.search) if (needle and key == "asn") else None
             )
 
             def _fetch_interior() -> tuple[Iterable[tuple[Any, Any]], int]:
+                if plain_rollup_search:
+                    agg_table = request_aggregates_read_table()
+                    agg_fence = visible_publication_fence_sql(
+                        "request_aggregate", client=service.client, service_id=service.service_id
+                    )
+                    i_start = _range_value(agg_start_time)
+                    i_end = _range_value(agg_end_time)
+                    s_params: dict[str, Any] = {
+                        "service_id": service.service_id,
+                        "dimension": agg_dim,
+                        "search_pat": f"%{req.search}%",
+                        "limit": agg_limit,
+                    }
+                    hourly_bounds = (
+                        can_use_hourly_rollup(service.client, "request", i_start, i_end)
+                        if agg_dim in ROLLUP_HOUR_DIMENSIONS and i_start is not None and i_end is not None
+                        else None
+                    )
+                    if hourly_bounds is not None and i_start is not None and i_end is not None:
+                        h_start, h_end = hourly_bounds
+                        h_params = {**s_params, **hourly_rollup_params(h_start, h_end)}
+                        edge_clause = _hourly_edge_time_clause(
+                            i_start.astimezone(UTC), i_end.astimezone(UTC), h_start, h_end
+                        )
+                        union_sql = hourly_rollup_sql(
+                            service.client,
+                            service.service_id,
+                            select="value, sum(request_count) AS c",
+                            where="dimension={dimension:String} AND value != '' AND value ILIKE {search_pat:String}",
+                            group_by="value",
+                        )
+                        if edge_clause is not None:
+                            union_sql += (
+                                f" UNION ALL SELECT value, sum(request_count) AS c FROM {agg_table} "
+                                "WHERE service_id={service_id:String} AND dimension={dimension:String} "
+                                "AND value != '' AND value ILIKE {search_pat:String} "
+                                f"AND {edge_clause} AND {agg_fence} GROUP BY value"
+                            )
+                        rows = service.client.execute(
+                            f"SELECT value AS v, sum(c) AS c FROM ({union_sql}) "
+                            "GROUP BY v ORDER BY c DESC, v ASC LIMIT {limit:UInt32}",
+                            h_params,
+                        )
+                    else:
+                        s_clauses = [
+                            "service_id={service_id:String}",
+                            "dimension={dimension:String}",
+                            "value != ''",
+                            "value ILIKE {search_pat:String}",
+                            agg_fence,
+                        ]
+                        if i_start is not None:
+                            s_clauses.append("bucket_start >= {start:DateTime64(3)}")
+                            s_params["start"] = i_start
+                        if i_end is not None:
+                            s_clauses.append("bucket_start < {end:DateTime64(3)}")
+                            s_params["end"] = i_end
+                        rows = service.client.execute(
+                            f"SELECT value AS v, sum(request_count) AS c FROM {agg_table} "
+                            f"WHERE {' AND '.join(s_clauses)} "
+                            "GROUP BY v ORDER BY c DESC, v ASC LIMIT {limit:UInt32}",
+                            s_params,
+                        )
+                    return [(r["v"], int(r["c"])) for r in rows or []], 0
                 agg = _aggregate(
                     service,
                     start_time=agg_start_time,
@@ -2881,7 +3157,7 @@ def field_values(
             else:
                 raw_top, agg_count = _fetch_interior()
             vals, _ = _shape_card_aggregate(key, raw_top, agg_count, limit=agg_limit)
-            if needle:
+            if needle and label_rollup_search:
                 if key == "asn":
                     vals = [row for row in vals if _matches_asn_search(row, matched_asns or set(), needle)][:limit]
                 elif key == "country":

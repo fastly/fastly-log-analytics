@@ -935,14 +935,16 @@ def test_network_v2_partial_coverage_falls_back_to_raw(monkeypatch: pytest.Monke
     assert nh.has_data is True
     assert sum(r["reqs"] for r in nq.by_country) == sum(1 for e in events if e.get("tcp_rtt"))
     assert client.matching("/* network:v2_coverage */")
-    assert client.matching("FROM request_facts"), f"{gap_mode} must fall back to request_facts"
-    assert not client.matching("FROM network_minute_dimensions") or all(
-        "/* network:v2_coverage */" in sql for sql in client.matching("FROM network_minute_dimensions")
-    )
+    assert client.matching("FROM request_facts"), f"{gap_mode} must read request_facts for uncovered data"
+    # transport and quality still fall back completely; pop_health and network_health stitch pure-v2 uncovered minutes.
     assert not client.matching("/* hs_network:transport_v2 */")
-    assert not client.matching("/* hs_network:pop_v2 */")
     assert not client.matching("/* hs_network:quality_v2 */")
-    assert not client.matching("/* hs_network:heatmap_v2 */")
+    if gap_mode in ("missing_minute", "partial_batch"):
+        assert any("UNION ALL" in sql for sql in client.matching("/* hs_network:pop_v2 */"))
+        assert any("UNION ALL" in sql for sql in client.matching("/* hs_network:heatmap_v2 */"))
+    else:
+        assert not client.matching("/* hs_network:pop_v2 */")
+        assert not client.matching("/* hs_network:heatmap_v2 */")
 
 
 @pytest.mark.no_postgres
@@ -1452,3 +1454,130 @@ def test_network_v2_map_metro_and_heatmap_use_quantile_state_merge(monkeypatch: 
     assert "quantilesExactWeightedArrayState(0.1, 0.5, 0.95, 0.99)(" in heatmap_sql
     assert "quantilesExactWeightedArrayMerge(0.1, 0.5, 0.95, 0.99)(" in heatmap_sql
     assert "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in heatmap_sql
+    assert "ORDER BY is_metro DESC, bucket_ts DESC, reqs DESC" in map_metro_sql
+    assert "ORDER BY is_whole DESC, bucket_ts DESC, reqs DESC LIMIT 200 BY is_whole, asn" in heatmap_sql
+
+
+@pytest.mark.no_postgres
+def test_network_v2_tightened_coverage_and_partial_edge_stitching(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    events = _sample_events()
+    v2_rows = _build_v2_dim_rows(events, batch_id=_BID_1, sem_ver=2)
+
+    # 1. net_reqs > agg_cache_reqs (extra summary rows without matching aggregates) is caught as incomplete.
+    with Session() as db:
+        overcount_rows = list(v2_rows)
+        sample_sum = next(dict(r) for r in v2_rows if r["dimension"] == "summary")
+        sample_sum["requests"] = int(sample_sum["requests"]) + 50
+        sample_sum["batch_id"] = _BID_2
+        overcount_rows.append(sample_sum)
+        _seed_db(db, events, dim_rows=overcount_rows, batch_ids=(_BID_1, _BID_2))
+        client = _ChdbClient(db)
+        assert (
+            _network_v2_coverage_status(
+                client, _SVC, datetime(2026, 12, 25, 10, 0, tzinfo=UTC), datetime(2026, 12, 25, 10, 3, tzinfo=UTC)
+            )
+            == "incomplete"
+        )
+
+    # 2. Orphan network_minute_dimensions minute (has_v2=1, has_agg=0) is caught as incomplete.
+    _clear_caches()
+    with Session() as db:
+        orphan_events = [e for e in events if not e["timestamp"].startswith("2026-12-25T10:02:")]
+        _seed_db(db, orphan_events, dim_rows=v2_rows)
+        client = _ChdbClient(db)
+        assert (
+            _network_v2_coverage_status(
+                client, _SVC, datetime(2026, 12, 25, 10, 0, tzinfo=UTC), datetime(2026, 12, 25, 10, 3, tzinfo=UTC)
+            )
+            == "incomplete"
+        )
+
+    # 3. Sub-minute edges stitch raw request_facts into pop_health and network_health while using v2 interior.
+    _clear_caches()
+    p_start = "2026-12-25T10:00:15Z"
+    p_end = "2026-12-25T10:02:45Z"
+    s_dt = datetime(2026, 12, 25, 10, 0, 15, tzinfo=UTC)
+    e_dt = datetime(2026, 12, 25, 10, 2, 45, tzinfo=UTC)
+    expected_reqs = sum(
+        1
+        for e in events
+        if s_dt <= datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")).astimezone(UTC) < e_dt
+    )
+    with Session() as db:
+        _seed_db(db, events, dim_rows=v2_rows)
+        client = _ChdbClient(db)
+        pop = get_pop_health(_svc(client), s_dt, e_dt)
+        nh = network_health(
+            _svc(client), NetworkHealthRequest(start_time=p_start, end_time=p_end, bucket_seconds=60), p_start, p_end
+        )
+        assert sum(p.requests for p in pop.data) == expected_reqs
+        assert nh.has_data is True
+        assert any("UNION ALL" in sql for sql in client.matching("/* hs_network:pop_v2 */"))
+        assert any("UNION ALL" in sql for sql in client.matching("/* hs_network:heatmap_v2 */"))
+        assert any("UNION ALL" in sql for sql in client.matching("/* hs_network:map_metro_v2 */"))
+
+
+@pytest.mark.no_postgres
+def test_network_v2_heatmap_and_map_truncation_notes(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_caches()
+
+    class _StubClient:
+        _http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            if "/* hs_network:top_asns_v2 */" in sql:
+                return [{"asn": 7922, "cnt": 1000}]
+            if "/* hs_network:heatmap_v2 */" in sql:
+                return [
+                    {
+                        "is_whole": 0,
+                        "asn": 7922,
+                        "bucket_ts": 1798192800 + i * 60,
+                        "reqs": 10,
+                        "rtt_quants": [1000.0, 2000.0, 3000.0, 4000.0],
+                        "rtt_baseline_us": 1000.0,
+                        "rtt_congestion_us": 1000.0,
+                        "avg_ploss": 0.0,
+                        "rtt_jitter_us": 100.0,
+                        "error_pct": 0.0,
+                    }
+                    for i in range(200)
+                ]
+            if "/* hs_network:map_metro_v2 */" in sql:
+                return [
+                    {
+                        "is_metro": 0,
+                        "country": "US",
+                        "city": "SF",
+                        "region": "CA",
+                        "metro": "",
+                        "bucket_ts": 1798192800 + (i // 100) * 60,
+                        "lat": 37.7,
+                        "lon": -122.4,
+                        "rtt_quants": [1000.0, 2000.0],
+                        "avg_ploss": 0.0,
+                        "error_pct": 0.0,
+                        "reqs": 1,
+                    }
+                    for i in range(20000)
+                ]
+            return []
+
+    from tests.high_scale._ch_test_helpers import make_ch_test_service
+
+    monkeypatch.setattr(hs_network, "_network_v2_coverage_status", lambda *_a, **_kw: "v2")
+    monkeypatch.setattr(hs_network, "visible_publication_fence_sql", lambda *_a, **_kw: "1=1")
+    svc = make_ch_test_service(_StubClient(), _SVC, b"test-secret")
+    resp = network_health(
+        svc,
+        NetworkHealthRequest(bucket_seconds=60, top_n=10),
+        _START,
+        "2026-12-25T14:00:00Z",
+    )
+    assert resp.approx_note is not None
+    assert "Older map buckets truncated" in resp.approx_note
+    assert "Older heatmap buckets truncated at 200 buckets per ASN" in resp.approx_note

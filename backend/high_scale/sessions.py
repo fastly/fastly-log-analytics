@@ -383,13 +383,13 @@ def _fetch_session_rollup_coverage(
         sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets")
         agg_table = request_aggregates_read_table()
         agg_fence = visible_publication_fence_sql("request_aggregate")
-        gap_cond = "(has_agg = 0 AND has_sess = 1) OR (has_agg = 1 AND (has_sess = 0 OR m_sess_reqs < m_agg_reqs))"
+        gap_cond = "(has_agg = 0 AND has_sess = 1) OR (has_agg = 1 AND (has_sess = 0 OR m_sess_reqs != m_agg_reqs))"
         select_cols = [
             "sumIf(m_sess_reqs, NOT (" + gap_cond + ")) AS sess_reqs",
             f"countIf(has_sess = 1 AND NOT ({gap_cond})) AS covered_buckets",
             "countIf(has_agg = 0 AND has_sess = 1) AS orphan_buckets",
             "countIf(has_agg = 1 AND has_sess = 0) AS uncovered_buckets",
-            "countIf(has_agg = 1 AND has_sess = 1 AND m_sess_reqs < m_agg_reqs) AS short_buckets",
+            "countIf(has_agg = 1 AND has_sess = 1 AND m_sess_reqs != m_agg_reqs) AS short_buckets",
             f"countIf({gap_cond}) AS gap_count",
             f"arraySort(groupArrayIf({_MAX_SESSION_GAP_BUCKETS})("
             f"toUInt32(toUnixTimestamp(gap_bucket)), {gap_cond})) AS gap_buckets",

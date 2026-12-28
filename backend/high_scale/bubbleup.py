@@ -6,8 +6,18 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
-from backend.core.catalog import VALID_NAME_RE, get_ip_pii_fields, get_session_pii_fields, get_virtual_csv_columns
-from backend.core.clickhouse.constants import request_facts_read_table
+from backend.core.catalog import (
+    VALID_NAME_RE,
+    get_hs_dimension_sources,
+    get_ip_pii_fields,
+    get_session_pii_fields,
+    get_virtual_csv_columns,
+)
+from backend.core.clickhouse.constants import (
+    ROLLUP_HOUR_DIMENSIONS,
+    request_aggregates_read_table,
+    request_facts_read_table,
+)
 from backend.core.request_context import RequestContext
 from backend.core.share_db import (
     CMCD_SESSION_ALIAS_KEYS,
@@ -20,8 +30,17 @@ from backend.core.share_db import (
 from backend.high_scale._common import (
     _UNSUPPORTED,
     _column,
+    is_plain_request_dimension,
+    is_real_clickhouse_client,
     request_filter_clauses,
     visible_fact_clauses,
+    visible_publication_fence_sql,
+)
+from backend.high_scale.aggregate_query import (
+    _hourly_edge_time_clause,
+    can_use_hourly_rollup,
+    hourly_rollup_params,
+    hourly_rollup_sql,
 )
 from backend.models.analytics.bubbleup import (
     BubbleUpDimension,
@@ -140,6 +159,148 @@ def _ensure_no_pii_filters(filters: Mapping[str, Any] | None) -> None:
             )
 
 
+def _split_minute_bounds(start: datetime, end: datetime) -> tuple[datetime, datetime, list[tuple[datetime, datetime]]]:
+    s_utc = start.astimezone(UTC)
+    e_utc = end.astimezone(UTC)
+    s_floor = s_utc.replace(second=0, microsecond=0)
+    int_start = s_floor if s_floor == s_utc else s_floor + timedelta(minutes=1)
+    int_end = e_utc.replace(second=0, microsecond=0)
+    edges = [(lo, hi) for lo, hi in ((s_utc, int_start), (int_end, e_utc)) if lo < hi]
+    return int_start, int_end, edges
+
+
+def _slice_pred(col: str, slices: list[tuple[datetime, datetime]], prefix: str, params: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for idx, (lo, hi) in enumerate(slices):
+        lk, hk = f"{prefix}_{idx}_s", f"{prefix}_{idx}_e"
+        params[lk] = lo
+        params[hk] = hi
+        parts.append(f"({col} >= {{{lk}:DateTime64(3)}} AND {col} < {{{hk}:DateTime64(3)}})")
+    return parts[0] if len(parts) == 1 else f"({' OR '.join(parts)})"
+
+
+def _bubbleup_rollup_dims(dims: list[str]) -> tuple[list[str], list[str]]:
+    sources = get_hs_dimension_sources()
+    virtual_csv = get_virtual_csv_columns() or {}
+    rollup_dims: list[str] = []
+    raw_dims: list[str] = []
+    for d in dims:
+        if (
+            d in sources
+            and d not in _PII_DIMS
+            and d not in _PII_FILTER_KEYS
+            and not is_saved_view_pii_key(d)
+            and d not in virtual_csv
+            and is_plain_request_dimension(d)
+        ):
+            rollup_dims.append(d)
+        else:
+            raw_dims.append(d)
+    return rollup_dims, raw_dims
+
+
+def _bubbleup_agg_leg_sql(
+    client: Any,
+    service_id: str,
+    agg_table: str,
+    agg_fence: str,
+    *,
+    dims: tuple[str, ...],
+    sel_int: tuple[datetime, datetime] | None,
+    base_int: tuple[datetime, datetime] | None,
+    params: dict[str, Any],
+    key_prefix: str,
+) -> str:
+    dim_placeholders: list[str] = []
+    for idx, d in enumerate(dims):
+        pk = f"{key_prefix}_d_{idx}"
+        params[pk] = d
+        dim_placeholders.append(f"{{{pk}:String}}")
+    dim_pred = (
+        f"dimension = {dim_placeholders[0]}"
+        if len(dim_placeholders) == 1
+        else f"dimension IN ({', '.join(dim_placeholders)})"
+    )
+    val_expr = "if(dimension = 'url', splitByChar('?', value)[1], value)"
+    win_parts: list[str] = []
+    sel_cond = "0"
+    base_cond = "0"
+    if sel_int is not None:
+        slk, shk = f"{key_prefix}_sel_s", f"{key_prefix}_sel_e"
+        params[slk], params[shk] = sel_int
+        sel_cond = f"(bucket_start >= {{{slk}:DateTime64(3)}} AND bucket_start < {{{shk}:DateTime64(3)}})"
+        win_parts.append(sel_cond)
+    if base_int is not None:
+        blk, bhk = f"{key_prefix}_base_s", f"{key_prefix}_base_e"
+        params[blk], params[bhk] = base_int
+        base_cond = f"(bucket_start >= {{{blk}:DateTime64(3)}} AND bucket_start < {{{bhk}:DateTime64(3)}})"
+        win_parts.append(base_cond)
+    win_pred = win_parts[0] if len(win_parts) == 1 else f"({' OR '.join(win_parts)})"
+
+    can_hourly = bool(dims) and set(dims) <= set(ROLLUP_HOUR_DIMENSIONS)
+    # Hourly rollup only matches hour-aligned bounds for both active windows.
+    hourly_parts: list[tuple[str, datetime, datetime, datetime, datetime]] = []
+    if can_hourly:
+        for tag, bounds in (("sel", sel_int), ("base", base_int)):
+            if bounds is None:
+                continue
+            hb = can_use_hourly_rollup(client, "request", bounds[0], bounds[1])
+            if hb is None:
+                can_hourly = False
+                break
+            hourly_parts.append((tag, bounds[0], bounds[1], hb[0], hb[1]))
+    if can_hourly and hourly_parts:
+        legs: list[str] = []
+        for idx, (tag, w_s, w_e, h_s, h_e) in enumerate(hourly_parts):
+            tag_params_h = hourly_rollup_params(h_s, h_e)
+            hp_s, hp_e = f"{key_prefix}_{tag}_hs", f"{key_prefix}_{tag}_he"
+            params[hp_s] = tag_params_h["h_start"]
+            params[hp_e] = tag_params_h["h_end"]
+            h_sql = (
+                hourly_rollup_sql(
+                    client,
+                    service_id,
+                    select=f"dimension, {val_expr} AS val, sum(request_count) AS cnt",
+                    where=dim_pred,
+                    group_by="dimension, val",
+                )
+                .replace("{h_start:DateTime64(3)}", f"{{{hp_s}:DateTime64(3)}}")
+                .replace("{h_end:DateTime64(3)}", f"{{{hp_e}:DateTime64(3)}}")
+            )
+            sel_col = "cnt" if tag == "sel" else "toUInt64(0)"
+            base_col = "cnt" if tag == "base" else "toUInt64(0)"
+            legs.append(f"SELECT dimension AS dim, val, {sel_col} AS c_sel, {base_col} AS c_base FROM ({h_sql})")
+            edge = _hourly_edge_time_clause(w_s, w_e, h_s, h_e)
+            if edge is not None:
+                edge_sel = "sum(request_count)" if tag == "sel" else "toUInt64(0)"
+                edge_base = "sum(request_count)" if tag == "base" else "toUInt64(0)"
+                es_k, ee_k = f"{key_prefix}_{tag}_es", f"{key_prefix}_{tag}_ee"
+                ehs_k, ehe_k = f"{key_prefix}_{tag}_ehs", f"{key_prefix}_{tag}_ehe"
+                params[es_k], params[ee_k] = w_s, w_e
+                params[ehs_k], params[ehe_k] = h_s, h_e
+                edge_ren = (
+                    edge.replace("{start:DateTime64(3)}", f"{{{es_k}:DateTime64(3)}}")
+                    .replace("{end:DateTime64(3)}", f"{{{ee_k}:DateTime64(3)}}")
+                    .replace("{h_start:DateTime64(3)}", f"{{{ehs_k}:DateTime64(3)}}")
+                    .replace("{h_end:DateTime64(3)}", f"{{{ehe_k}:DateTime64(3)}}")
+                )
+                legs.append(
+                    f"SELECT dimension AS dim, {val_expr} AS val, {edge_sel} AS c_sel, {edge_base} AS c_base "
+                    f"FROM {agg_table} WHERE service_id={{service_id:String}} AND {dim_pred} "
+                    f"AND {edge_ren} AND {agg_fence} GROUP BY dim, val"
+                )
+        return " UNION ALL ".join(legs)
+
+    return (
+        f"SELECT dimension AS dim, {val_expr} AS val, "
+        f"sumIf(request_count, {sel_cond}) AS c_sel, "
+        f"sumIf(request_count, {base_cond}) AS c_base "
+        f"FROM {agg_table} "
+        f"WHERE service_id={{service_id:String}} AND {dim_pred} AND {win_pred} AND {agg_fence} "
+        "GROUP BY dim, val"
+    )
+
+
 def bubbleup(
     service: HighScaleService,
     req: BubbleUpRequest,
@@ -186,64 +347,182 @@ def bubbleup(
     params["base_start"] = base_start
     params["base_end"] = base_end
 
-    tot_query = f"""
-    WITH
-        (event_timestamp >= {{sel_start:DateTime64(3)}} AND event_timestamp < {{sel_end:DateTime64(3)}}) AS is_sel,
-        (event_timestamp >= {{base_start:DateTime64(3)}} AND event_timestamp < {{base_end:DateTime64(3)}}) AS is_base
-    SELECT
-        sum(is_sel) AS sel_total,
-        sum(is_base) AS base_total
-    FROM {table}
-    WHERE {eff_where} AND (is_sel OR is_base)
-    """
-    tot_rows = service.client.execute(tot_query, params)
-    sel_total = int(tot_rows[0]["sel_total"]) if tot_rows else 0
-    base_total = int(tot_rows[0]["base_total"]) if tot_rows else 0
+    use_rollup = is_real_clickhouse_client(service.client) and not clauses
+    rollup_dims: list[str] = []
+    raw_dims: list[str] = list(dims)
+    sel_int: tuple[datetime, datetime] | None = None
+    base_int: tuple[datetime, datetime] | None = None
+    sel_edges: list[tuple[datetime, datetime]] = []
+    base_edges: list[tuple[datetime, datetime]] = []
+    if use_rollup:
+        si, se, sel_edges = _split_minute_bounds(sel_start, sel_end)
+        bi, be, base_edges = _split_minute_bounds(base_start, base_end)
+        sel_int = (si, se) if si < se else None
+        base_int = (bi, be) if bi < be else None
+        if sel_int is None and base_int is None:
+            use_rollup = False
+        else:
+            rollup_dims, raw_dims = _bubbleup_rollup_dims(dims)
 
-    if sel_total == 0 and base_total == 0:
-        return BubbleUpResponse(dimensions=[])
-
-    has_virtual_csv = (
-        any(d in virtual_csv_cols for d in dims) if (virtual_csv_cols := get_virtual_csv_columns()) else False
-    )
-    if has_virtual_csv:
-        pair_arrays = []
-        for d in dims:
-            if d in virtual_csv_cols:
-                bkey = virtual_csv_cols[d]
-                cparam = f"dim_csv_{d}"
-                params[cparam] = bkey
-                pair_arrays.append(
-                    f"arrayMap(x -> ('{d}', trimBoth(x)), "
-                    f"arrayFilter(x -> trimBoth(x) != '', splitByChar(',', custom_fields[{{{cparam}:String}}])))"
+    def _raw_dim_rows(
+        target_dims: list[str], sel_pred: str, base_pred: str, *, having: bool = True
+    ) -> list[dict[str, Any]]:
+        if not target_dims:
+            return []
+        local_params = dict(params)
+        has_virtual_csv = (
+            any(d in virtual_csv_cols for d in target_dims)
+            if (virtual_csv_cols := get_virtual_csv_columns())
+            else False
+        )
+        if has_virtual_csv:
+            pair_arrays = []
+            for d in target_dims:
+                if d in virtual_csv_cols:
+                    bkey = virtual_csv_cols[d]
+                    cparam = f"dim_csv_{d}"
+                    local_params[cparam] = bkey
+                    pair_arrays.append(
+                        f"arrayMap(x -> ('{d}', trimBoth(x)), "
+                        f"arrayFilter(x -> trimBoth(x) != '', splitByChar(',', custom_fields[{{{cparam}:String}}])))"
+                    )
+                else:
+                    col_expr = (
+                        "splitByChar('?', url)[1]" if d == "url" else _column(d, local_params, f"dim_{d}", table=table)
+                    )
+                    pair_arrays.append(f"[('{d}', toString({col_expr}))]")
+            pairs_expr = f"arrayConcat({', '.join(pair_arrays)})"
+        else:
+            pairs = []
+            for d in target_dims:
+                col_expr = (
+                    "splitByChar('?', url)[1]" if d == "url" else _column(d, local_params, f"dim_{d}", table=table)
                 )
-            else:
-                col_expr = "splitByChar('?', url)[1]" if d == "url" else _column(d, params, f"dim_{d}", table=table)
-                pair_arrays.append(f"[('{d}', toString({col_expr}))]")
-        pairs_expr = f"arrayConcat({', '.join(pair_arrays)})"
+                pairs.append(f"('{d}', toString({col_expr}))")
+            pairs_expr = f"[{', '.join(pairs)}]"
+        having_sql = " HAVING c_sel >= 5 OR c_base >= 5" if having else ""
+        query = f"""
+        WITH
+            {sel_pred} AS is_sel,
+            {base_pred} AS is_base
+        SELECT
+            pair.1 AS dim,
+            pair.2 AS val,
+            sum(is_sel) AS c_sel,
+            sum(is_base) AS c_base
+        FROM {table} ARRAY JOIN {pairs_expr} AS pair
+        WHERE {eff_where} AND (is_sel OR is_base) AND pair.2 != ''
+        GROUP BY dim, val{having_sql}
+        """
+        return list(service.client.execute(query, local_params) or [])
+
+    if use_rollup:
+        agg_table = request_aggregates_read_table()
+        agg_fence = visible_publication_fence_sql(
+            "request_aggregate", client=service.client, service_id=service.service_id
+        )
+        tot_params: dict[str, Any] = {"service_id": service.service_id}
+        tot_leg = _bubbleup_agg_leg_sql(
+            service.client,
+            service.service_id,
+            agg_table,
+            agg_fence,
+            dims=("cache",),
+            sel_int=sel_int,
+            base_int=base_int,
+            params=tot_params,
+            key_prefix="tot",
+        )
+        tot_rows = service.client.execute(
+            f"SELECT sum(c_sel) AS sel_total, sum(c_base) AS base_total FROM ({tot_leg})",
+            tot_params,
+        )
+        sel_total = int(tot_rows[0]["sel_total"]) if tot_rows else 0
+        base_total = int(tot_rows[0]["base_total"]) if tot_rows else 0
+        edge_sel_pred = _slice_pred("event_timestamp", sel_edges, "tsel", params) if sel_edges else "0"
+        edge_base_pred = _slice_pred("event_timestamp", base_edges, "tbase", params) if base_edges else "0"
+        if sel_edges or base_edges:
+            edge_tot_rows = service.client.execute(
+                f"SELECT sum({edge_sel_pred}) AS sel_total, sum({edge_base_pred}) AS base_total "
+                f"FROM {table} WHERE {eff_where} AND ({edge_sel_pred} OR {edge_base_pred})",
+                params,
+            )
+            if edge_tot_rows:
+                sel_total += int(edge_tot_rows[0]["sel_total"] or 0)
+                base_total += int(edge_tot_rows[0]["base_total"] or 0)
+        if sel_total == 0 and base_total == 0:
+            return BubbleUpResponse(dimensions=[])
+
+        rows: list[dict[str, Any]] = []
+        if rollup_dims:
+            hourly_r = [d for d in rollup_dims if d in ROLLUP_HOUR_DIMENSIONS]
+            minute_r = [d for d in rollup_dims if d not in ROLLUP_HOUR_DIMENSIONS]
+            merged_counts: dict[tuple[str, str], list[int]] = {}
+            for prefix, group_dims in (("rh", hourly_r), ("rm", minute_r)):
+                if not group_dims:
+                    continue
+                r_params: dict[str, Any] = {"service_id": service.service_id}
+                r_leg = _bubbleup_agg_leg_sql(
+                    service.client,
+                    service.service_id,
+                    agg_table,
+                    agg_fence,
+                    dims=tuple(group_dims),
+                    sel_int=sel_int,
+                    base_int=base_int,
+                    params=r_params,
+                    key_prefix=prefix,
+                )
+                r_rows = service.client.execute(
+                    "SELECT dim, val, sum(c_sel) AS c_sel, sum(c_base) AS c_base "
+                    f"FROM ({r_leg}) WHERE val != '' GROUP BY dim, val",
+                    r_params,
+                )
+                for r in r_rows or []:
+                    acc = merged_counts.setdefault((str(r["dim"]), str(r["val"])), [0, 0])
+                    acc[0] += int(r["c_sel"] or 0)
+                    acc[1] += int(r["c_base"] or 0)
+            if sel_edges or base_edges:
+                edge_sel_d = _slice_pred("event_timestamp", sel_edges, "dsel", params) if sel_edges else "0"
+                edge_base_d = _slice_pred("event_timestamp", base_edges, "dbase", params) if base_edges else "0"
+                for r in _raw_dim_rows(rollup_dims, edge_sel_d, edge_base_d, having=False):
+                    acc = merged_counts.setdefault((str(r["dim"]), str(r["val"])), [0, 0])
+                    acc[0] += int(r["c_sel"] or 0)
+                    acc[1] += int(r["c_base"] or 0)
+            for (d_key, v_key), (cs, cb) in merged_counts.items():
+                if cs >= 5 or cb >= 5:
+                    rows.append({"dim": d_key, "val": v_key, "c_sel": cs, "c_base": cb})
+        if raw_dims:
+            full_sel_pred = (
+                "(event_timestamp >= {sel_start:DateTime64(3)} AND event_timestamp < {sel_end:DateTime64(3)})"
+            )
+            full_base_pred = (
+                "(event_timestamp >= {base_start:DateTime64(3)} AND event_timestamp < {base_end:DateTime64(3)})"
+            )
+            rows.extend(_raw_dim_rows(raw_dims, full_sel_pred, full_base_pred, having=True))
     else:
-        pairs = []
-        for d in dims:
-            col_expr = "splitByChar('?', url)[1]" if d == "url" else _column(d, params, f"dim_{d}", table=table)
-            pairs.append(f"('{d}', toString({col_expr}))")
-        pairs_expr = f"[{', '.join(pairs)}]"
+        full_sel_pred = "(event_timestamp >= {sel_start:DateTime64(3)} AND event_timestamp < {sel_end:DateTime64(3)})"
+        full_base_pred = (
+            "(event_timestamp >= {base_start:DateTime64(3)} AND event_timestamp < {base_end:DateTime64(3)})"
+        )
+        tot_query = f"""
+        WITH
+            {full_sel_pred} AS is_sel,
+            {full_base_pred} AS is_base
+        SELECT
+            sum(is_sel) AS sel_total,
+            sum(is_base) AS base_total
+        FROM {table}
+        WHERE {eff_where} AND (is_sel OR is_base)
+        """
+        tot_rows = service.client.execute(tot_query, params)
+        sel_total = int(tot_rows[0]["sel_total"]) if tot_rows else 0
+        base_total = int(tot_rows[0]["base_total"]) if tot_rows else 0
 
-    query = f"""
-    WITH
-        (event_timestamp >= {{sel_start:DateTime64(3)}} AND event_timestamp < {{sel_end:DateTime64(3)}}) AS is_sel,
-        (event_timestamp >= {{base_start:DateTime64(3)}} AND event_timestamp < {{base_end:DateTime64(3)}}) AS is_base
-    SELECT
-        pair.1 AS dim,
-        pair.2 AS val,
-        sum(is_sel) AS c_sel,
-        sum(is_base) AS c_base
-    FROM {table} ARRAY JOIN {pairs_expr} AS pair
-    WHERE {eff_where} AND (is_sel OR is_base) AND pair.2 != ''
-    GROUP BY dim, val
-    HAVING c_sel >= 5 OR c_base >= 5
-    """
+        if sel_total == 0 and base_total == 0:
+            return BubbleUpResponse(dimensions=[])
 
-    rows = service.client.execute(query, params)
+        rows = _raw_dim_rows(dims, full_sel_pred, full_base_pred, having=True)
 
     dim_counts: dict[str, dict[str, list[int]]] = {}
     for r in rows:
