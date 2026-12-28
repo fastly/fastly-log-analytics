@@ -113,6 +113,84 @@ def test_seal_recent_hours_batches_reads_and_respects_open_hour_fallback() -> No
     assert client.writes == []
 
 
+def test_seal_recent_hours_skips_clean_settled_hours_and_empty_settled_hours() -> None:
+    clean_settled = _HOUR
+    empty_settled = _HOUR - timedelta(hours=1)
+    dirty_settled = _HOUR - timedelta(hours=2)
+    unsettled = _HOUR - timedelta(hours=3)
+    dirty_empty = _HOUR - timedelta(hours=4)
+    now = _HOUR + timedelta(hours=2, minutes=40)
+
+    class _SettledAwareClient:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.writes: list[tuple[str, dict]] = []
+            self.planned_hours: list[datetime] = []
+
+        def execute(self, sql: str, params: dict | None = None, *, settings=None) -> list[dict]:  # noqa: ARG002
+            self.calls.append(sql)
+            if "request_insight_hourly_settled_v1_marker" in sql and "request_insight_hourly_settled_v1_dirty" in sql:
+                return [
+                    {"hour": int(clean_settled.timestamp()), "source_rows": 100, "built_at": 500, "dirty_at": 400},
+                    {"hour": int(empty_settled.timestamp()), "source_rows": 0, "built_at": 500, "dirty_at": 0},
+                    {"hour": int(dirty_empty.timestamp()), "source_rows": 0, "built_at": 500, "dirty_at": 400},
+                ]
+            if "request_insight_hourly_v2_repair_marker" in sql and "request_aggregates_1h_v2_dirty" in sql:
+                return [
+                    {"hour": int(clean_settled.timestamp()), "built_at": 300, "dirty_at": 200},
+                    {"hour": int(dirty_settled.timestamp()), "built_at": 300, "dirty_at": 350},
+                ]
+            if "FROM request_aggregates_1h_v2_dirty" in sql and "GROUP BY" in sql:
+                return [
+                    {"hour": int(dirty_empty.timestamp()), "dirty_at": 600},
+                ]
+            raise AssertionError(f"unexpected SQL: {sql}")
+
+        def insert_rows(self, table: str, columns: list[str], rows: list[tuple]) -> None:  # noqa: ARG002
+            self.writes.append((table, {"rows": rows}))
+
+    client = _SettledAwareClient()
+    seen_plan_hours: list[datetime] = []
+    compact_hours: list[datetime] = []
+
+    def _fake_plan_hours(_client, _sid, hours, **_kw):
+        seen_plan_hours.extend(hours)
+        return [rollup_backfill.HourPlan(hour=h) for h in hours]
+
+    def _fake_compact(_client, _sid, hour, **_kw):
+        compact_hours.append(hour)
+        return SimpleNamespace(status="clean")
+
+    orig_plan = rollup_backfill.plan_hours
+    orig_compact = rollup_backfill.compact_settled_hour
+    rollup_backfill.plan_hours = _fake_plan_hours  # type: ignore[assignment]
+    rollup_backfill.compact_settled_hour = _fake_compact  # type: ignore[assignment]
+    try:
+        report = rollup_backfill.seal_recent_hours(
+            client,
+            "svc-1",
+            days=1,
+            skip_recent_hours=2,
+            max_hours=24,
+            max_settled_hours=4,
+            now=now,
+            repair_generation_factory=lambda: 1,
+        )
+    finally:
+        rollup_backfill.plan_hours = orig_plan  # type: ignore[assignment]
+        rollup_backfill.compact_settled_hour = orig_compact  # type: ignore[assignment]
+
+    assert clean_settled not in seen_plan_hours
+    assert empty_settled not in seen_plan_hours
+    assert dirty_settled in seen_plan_hours
+    assert unsettled in seen_plan_hours
+    assert dirty_empty in seen_plan_hours
+    assert clean_settled not in compact_hours
+    assert empty_settled not in compact_hours
+    assert report.skipped_clean == 22
+    assert report.scanned == 20
+
+
 @pytest.mark.parametrize("insight_id", sorted(ROLLUP_DETECTIONS))
 def test_converted_detections_read_baseline_hours_from_the_rollup(insight_id: str) -> None:
     shape = ROLLUP_DETECTIONS[insight_id]
