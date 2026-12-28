@@ -1461,3 +1461,35 @@ def test_build_pk_time_sample_clause_uncovered_spans() -> None:
     )
     assert "OR event_timestamp >=" not in clause_b
     assert clause_b.startswith(" AND ")
+
+
+def test_short_high_rate_sample_windows_spread_across_span() -> None:
+    import re
+    from types import SimpleNamespace
+
+    from backend.high_scale import network as hs_network
+    from backend.high_scale import security as hs_security
+
+    start = datetime.fromtimestamp(1798437934, tz=UTC)
+    end = datetime.fromtimestamp(1798439070, tz=UTC)
+    span_s = int((end - start).total_seconds())
+    target_s = span_s // 50
+
+    net_windows = hs_network._network_time_sample_windows(50, start=start, end=end)
+    assert len(net_windows) >= 4
+    assert sum(hi - lo for lo, hi in net_windows) == target_s
+    assert net_windows[-1][1] > int(start.timestamp()) + span_s // 2
+    assert all(net_windows[i][1] <= net_windows[i + 1][0] for i in range(len(net_windows) - 1))
+
+    sec_clause = hs_security._security_pk_sample_clause(SimpleNamespace(start=start, end=end), 50)
+    pairs = [
+        (int(lo), int(hi))
+        for lo, hi in re.findall(
+            r"event_timestamp >= toDateTime\((\d+), 'UTC'\) AND event_timestamp < toDateTime\((\d+), 'UTC'\)",
+            sec_clause,
+        )
+    ]
+    assert len(pairs) >= 4
+    assert sum(hi - lo for lo, hi in pairs) == target_s
+    assert pairs[-1][1] > int(start.timestamp()) + span_s // 2
+    assert all(pairs[i][1] <= pairs[i + 1][0] for i in range(len(pairs) - 1))

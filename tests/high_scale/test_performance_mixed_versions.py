@@ -940,9 +940,9 @@ def test_performance_top_dims_inlines_low_count_legacy_and_edge_spans(tmp_path: 
     top_dims_sql = next(s for s in c_direct.calls if "perf:top_dims */" in s)
     assert "PREWHERE service_id={service_id:String}" in top_dims_sql
     assert "dimension IN (" in top_dims_sql
-    assert "eligible AS (" in top_dims_sql
+    assert "eligible AS (" not in top_dims_sql
     assert "leg AS (" in top_dims_sql
-    assert "(dimension, value) IN (SELECT dimension, value FROM eligible)" in top_dims_sql
+    assert "HAVING req_count >" in top_dims_sql
     assert "FULL OUTER JOIN leg USING (dimension)" in top_dims_sql
     assert "minMap(" in top_dims_sql
     assert "minMapIf(" not in top_dims_sql
@@ -1171,6 +1171,8 @@ def test_performance_top_dims_skips_leg_cte_after_clean_precheck_with_parity(tmp
         assert "leg AS (" not in top_sql
         assert "FULL OUTER JOIN leg" not in top_sql
         assert "dimensions_semantic_version" not in top_sql
+        assert "eligible AS (" not in top_sql
+        assert "HAVING req_count >" in top_sql
 
         # Direct include_legacy=True preserves leg CTE and matches data rows.
         c_with = _RecordingClient(db, real_ch=True)

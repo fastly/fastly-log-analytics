@@ -1193,11 +1193,30 @@ def _security_pk_sample_clause(scope: _Scope, stride: int) -> str:
         return ""
     start_ts = int(scope.start.timestamp())
     end_ts = int(scope.end.timestamp())
-    if end_ts <= start_ts:
+    span_s = end_ts - start_ts
+    if span_s <= 0:
         return ""
-    from backend.high_scale.insights.sql_queries import _pk_range_windows
+    target_sampled_s = max(1, span_s // stride)
+    if span_s >= 120 and 4 <= target_sampled_s < 120:
+        # Spread sub-120s samples across the window so a quiet leading edge does not trigger a full-scan fallback.
+        n_windows = min(16, max(2, min(span_s // 60, target_sampled_s // 4)))
+        base_w, rem_w = divmod(target_sampled_s, n_windows)
+        step_s = span_s // n_windows
+        windows: list[tuple[int, int]] = []
+        for i in range(n_windows):
+            slot_lo = start_ts + i * step_s
+            slot_hi = end_ts if i == n_windows - 1 else start_ts + (i + 1) * step_s
+            slot_dur = slot_hi - slot_lo
+            w_dur = min(base_w + (1 if i < rem_w else 0), slot_dur)
+            if w_dur <= 0:
+                continue
+            slack = slot_dur - w_dur
+            offset = ((i * 13) % 24) * slack // 24 if slack > 0 else 0
+            windows.append((slot_lo + offset, slot_lo + offset + w_dur))
+    else:
+        from backend.high_scale.insights.sql_queries import _pk_range_windows
 
-    windows = _pk_range_windows(start_ts, end_ts, stride)
+        windows = _pk_range_windows(start_ts, end_ts, stride)
     if not windows:
         return f" AND line_ordinal % {stride} = 0"
     return f" AND {pk_range_or_expr(windows)}"

@@ -1259,14 +1259,10 @@ def _projection_percentile_batch(
     if include_legacy:
         params["dimensions_semantic_version"] = DIMENSIONS_SEMANTIC_VERSION
     perf_table = performance_dimensions_read_table()
-    stage1_proj = (
-        f"SELECT dimension, value, latency_count FROM {perf_table} PREWHERE {proj_prewhere} WHERE {proj_where}"
-    )
-    stage2_proj = (
+    stage_proj = (
         "SELECT dimension, value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
         f"latency_sk_v, latency_sk_w FROM {perf_table} "
-        f"PREWHERE {proj_prewhere} WHERE {proj_where} "
-        "AND (dimension, value) IN (SELECT dimension, value FROM eligible)"
+        f"PREWHERE {proj_prewhere} WHERE {proj_where}"
     )
     if edges:
         table = request_facts_read_table()
@@ -1282,16 +1278,6 @@ def _projection_percentile_batch(
             f"SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
             f"{_elapsed_us_expr(table)} AS us FROM {table} WHERE {edges.where}"
         )
-        edge_counts = (
-            "SELECT out_dim AS dimension, out_val AS value, cnt AS latency_count "
-            "FROM ("
-            f"  SELECT multiIf({dim_arms}, '') AS out_dim, multiIf({val_arms}, '') AS out_val, count() AS cnt "
-            f"  FROM ({edge_inner}) "
-            "  WHERE us IS NOT NULL AND isFinite(us) "
-            f"  GROUP BY GROUPING SETS ({', '.join(gsets)}) "
-            "  HAVING out_dim != '' AND out_val != ''"
-            ")"
-        )
         edge_leg = (
             "SELECT out_dim AS dimension, out_val AS value, "
             "cnt AS latency_count, toNullable(sum_us) AS latency_sum_ms, toNullable(min_us) AS latency_min_us, "
@@ -1306,19 +1292,9 @@ def _projection_percentile_batch(
             "  HAVING out_dim != '' AND out_val != ''"
             ")"
         )
-        stage1_source = f"({stage1_proj} UNION ALL {edge_counts})"
-        stage2_source = (
-            f"({stage2_proj} UNION ALL "
-            "SELECT dimension, value, latency_count, latency_sum_ms, latency_min_us, latency_max_us, "
-            f"latency_sk_v, latency_sk_w FROM ({edge_leg}) "
-            "WHERE (dimension, value) IN (SELECT dimension, value FROM eligible))"
-        )
+        stage_source = f"({stage_proj} UNION ALL {edge_leg})"
     else:
-        stage1_source = f"{perf_table} PREWHERE {proj_prewhere} WHERE {proj_where}"
-        stage2_source = (
-            f"{perf_table} PREWHERE {proj_prewhere} WHERE {proj_where} "
-            "AND (dimension, value) IN (SELECT dimension, value FROM eligible)"
-        )
+        stage_source = f"{perf_table} PREWHERE {proj_prewhere} WHERE {proj_where}"
     min_reqs_expr = f"if(dimension = 'asn', {_MIN_ASN_REQUESTS}, {_MIN_URL_REQUESTS})"
     tie_expr = "if(dimension = 'asn', toInt64OrNull(value), CAST(NULL, 'Nullable(Int64)')) ASC NULLS LAST, value ASC"
     p50_expr = _hist_nearest_rank_q_us_sql("0.5", "q_arr[1]")
@@ -1349,10 +1325,6 @@ def _projection_percentile_batch(
     rows = service.client.execute(
         "/* perf:top_dims */ "
         "WITH "
-        "eligible AS ("
-        f"  SELECT dimension, value FROM {stage1_source} "
-        f"  GROUP BY dimension, value HAVING sum(latency_count) > {min_reqs_expr}"
-        "), "
         f"{leg_cte}"
         "ranked AS ("
         "  SELECT dimension, value, req_count, "
@@ -1368,7 +1340,8 @@ def _projection_percentile_batch(
         "    max(latency_max_us) AS max_us, "
         "    sumArray(latency_sk_w) AS total_w, "
         "    quantilesExactWeightedArray(0.5, 0.95, 0.99)(latency_sk_v, latency_sk_w) AS q_arr "
-        f"    FROM {stage2_source} GROUP BY dimension, value"
+        f"    FROM {stage_source} GROUP BY dimension, value "
+        f"    HAVING req_count > {min_reqs_expr}"
         "  ) "
         f"  ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
         "  LIMIT {limit:UInt32} BY dimension"
