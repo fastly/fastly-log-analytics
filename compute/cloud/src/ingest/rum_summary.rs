@@ -9,7 +9,8 @@ use super::{
 };
 use arrow_array::{
     builder::{
-        BinaryBuilder, BooleanBuilder, Int64Builder, StringBuilder, TimestampMillisecondBuilder,
+        BinaryBuilder, BooleanBuilder, Float64Builder, Int64Builder, StringBuilder,
+        TimestampMillisecondBuilder,
     },
     Array, ArrayRef, BinaryArray, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch,
     StringArray, TimestampMillisecondArray,
@@ -18,18 +19,50 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use parquet::{arrow::arrow_reader::ParquetRecordBatchReaderBuilder, file::metadata::KeyValue};
 use std::{
-    cmp::Reverse,
     collections::BTreeMap,
     sync::{Arc, OnceLock},
 };
 
-pub const VERSION: &str = "1";
+pub const VERSION: &str = "2";
 pub const BUCKET_MS: i64 = 300_000;
 const HOUR_MS: i64 = 3_600_000;
 pub const PAGE_K: usize = 500;
 pub const ENV_K: usize = 200;
 pub const ERROR_K: usize = 500;
 pub const MAX_METRIC_ENTRIES: usize = 512;
+
+fn canonical_sample_rate(raw: Option<f64>) -> (f64, f64) {
+    if let Some(sr) = raw.filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0) {
+        let w = 1.0 / sr;
+        if w.is_finite() {
+            return (sr, w);
+        }
+    }
+    (1.0, 1.0)
+}
+
+enum NumCol<'a> {
+    Int(&'a Int64Array),
+    Float(&'a Float64Array),
+}
+
+impl<'a> NumCol<'a> {
+    fn new(batch: &'a RecordBatch, name: &str) -> Option<Self> {
+        let any = batch.column_by_name(name)?.as_any();
+        if let Some(a) = any.downcast_ref::<Int64Array>() {
+            Some(Self::Int(a))
+        } else {
+            any.downcast_ref::<Float64Array>().map(Self::Float)
+        }
+    }
+
+    fn get(&self, i: usize) -> Option<f64> {
+        match self {
+            Self::Int(a) => a.is_valid(i).then(|| a.value(i) as f64),
+            Self::Float(a) => a.is_valid(i).then(|| a.value(i)).filter(|v| v.is_finite()),
+        }
+    }
+}
 
 fn is_priority_metric(metric: &str) -> bool {
     matches!(
@@ -38,17 +71,15 @@ fn is_priority_metric(metric: &str) -> bool {
     )
 }
 
-fn metric_rank<'a>(
-    bucket5: i64,
-    metric: &'a str,
-    agg: &MetricAgg,
-) -> (Reverse<bool>, Reverse<i64>, i64, &'a str) {
-    (
-        Reverse(is_priority_metric(metric)),
-        Reverse(agg.count),
-        bucket5,
-        metric,
-    )
+fn cmp_metric(
+    ((ba, ma), aa): &((i64, String), MetricAgg),
+    ((bb, mb), ab): &((i64, String), MetricAgg),
+) -> std::cmp::Ordering {
+    is_priority_metric(mb)
+        .cmp(&is_priority_metric(ma))
+        .then_with(|| ab.count.total_cmp(&aa.count))
+        .then_with(|| ba.cmp(bb))
+        .then_with(|| ma.cmp(mb))
 }
 
 pub fn prefix(scope: &str) -> String {
@@ -71,9 +102,9 @@ pub fn schema() -> SchemaRef {
                     true,
                 ),
                 Field::new("key", DataType::Utf8, true),
-                Field::new("count", DataType::Int64, true),
-                Field::new("good", DataType::Int64, true),
-                Field::new("poor", DataType::Int64, true),
+                Field::new("count", DataType::Float64, true),
+                Field::new("good", DataType::Float64, true),
+                Field::new("poor", DataType::Float64, true),
                 Field::new("value_hist", DataType::Binary, true),
                 Field::new("lcp_hist", DataType::Binary, true),
                 Field::new("cls_hist", DataType::Binary, true),
@@ -88,6 +119,8 @@ pub fn schema() -> SchemaRef {
                     true,
                 ),
                 Field::new("truncated", DataType::Boolean, true),
+                Field::new("load_sum_ms", DataType::Float64, true),
+                Field::new("load_count_w", DataType::Float64, true),
             ]))
         })
         .clone()
@@ -115,9 +148,9 @@ fn scale_metric(metric: &str, value: f64) -> i64 {
 
 #[derive(Default)]
 struct MetricAgg {
-    count: i64,
-    good: i64,
-    poor: i64,
+    count: f64,
+    good: f64,
+    poor: f64,
     hist: Hist,
 }
 
@@ -134,39 +167,54 @@ fn beacon_id_for_row(req_id: Option<&str>, cid: Option<&str>, row_ts_ms: i64) ->
 
 #[derive(Default)]
 struct VitalsTotalAgg {
-    count: i64,
+    count: f64,
     cid_hll: Hll,
 }
 
 #[derive(Default)]
 struct PageAgg {
-    count: i64,
-    errors: i64,
-    load_sum_milli: i64,
-    load_count: i64,
+    count: f64,
+    errors: f64,
+    load_sum_ms: f64,
+    load_count_w: f64,
     lcp: Hist,
     cls: Hist,
     inp: Hist,
 }
 
-fn page_rank<'a>(path: &'a String, agg: &PageAgg) -> (bool, i128, i64, i64, &'a String) {
-    let has_views = agg.count > 0;
-    let denom = (agg.count + agg.errors).max(1) as i128;
-    let err_rate_ppm = (agg.errors as i128).saturating_mul(1_000_000) / denom;
-    let avg_load = agg.load_sum_milli.checked_div(agg.load_count).unwrap_or(-1);
-    (has_views, err_rate_ppm, avg_load, agg.count, path)
+fn cmp_page(ka: &str, va: &PageAgg, kb: &str, vb: &PageAgg) -> std::cmp::Ordering {
+    let has_views_a = va.count > 0.0;
+    let has_views_b = vb.count > 0.0;
+    let err_rate_a = va.errors / (va.count + va.errors).max(1.0);
+    let err_rate_b = vb.errors / (vb.count + vb.errors).max(1.0);
+    let avg_load_a = if va.load_count_w > 0.0 {
+        va.load_sum_ms / va.load_count_w
+    } else {
+        -1.0
+    };
+    let avg_load_b = if vb.load_count_w > 0.0 {
+        vb.load_sum_ms / vb.load_count_w
+    } else {
+        -1.0
+    };
+    has_views_b
+        .cmp(&has_views_a)
+        .then_with(|| err_rate_b.total_cmp(&err_rate_a))
+        .then_with(|| avg_load_b.total_cmp(&avg_load_a))
+        .then_with(|| vb.count.total_cmp(&va.count))
+        .then_with(|| ka.cmp(kb))
 }
 
 #[derive(Default)]
 struct ErrorsTotalAgg {
-    count: i64,
+    count: f64,
     cid_hll: Hll,
     msg_hll: Hll,
 }
 
 #[derive(Default)]
 struct ErrorAgg {
-    count: i64,
+    count: f64,
     min_line: Option<i64>,
     min_col: Option<i64>,
     cid_hll: Hll,
@@ -177,9 +225,9 @@ struct Out {
     kind: StringBuilder,
     bucket: TimestampMillisecondBuilder,
     key: StringBuilder,
-    count: Int64Builder,
-    good: Int64Builder,
-    poor: Int64Builder,
+    count: Float64Builder,
+    good: Float64Builder,
+    poor: Float64Builder,
     value_hist: BinaryBuilder,
     lcp_hist: BinaryBuilder,
     cls_hist: BinaryBuilder,
@@ -190,6 +238,8 @@ struct Out {
     min_col: Int64Builder,
     last_ts: TimestampMillisecondBuilder,
     truncated: BooleanBuilder,
+    load_sum_ms: Float64Builder,
+    load_count_w: Float64Builder,
 }
 
 impl Out {
@@ -198,9 +248,9 @@ impl Out {
             kind: StringBuilder::new(),
             bucket: TimestampMillisecondBuilder::new().with_timezone("UTC"),
             key: StringBuilder::new(),
-            count: Int64Builder::new(),
-            good: Int64Builder::new(),
-            poor: Int64Builder::new(),
+            count: Float64Builder::new(),
+            good: Float64Builder::new(),
+            poor: Float64Builder::new(),
             value_hist: BinaryBuilder::new(),
             lcp_hist: BinaryBuilder::new(),
             cls_hist: BinaryBuilder::new(),
@@ -211,6 +261,8 @@ impl Out {
             min_col: Int64Builder::new(),
             last_ts: TimestampMillisecondBuilder::new().with_timezone("UTC"),
             truncated: BooleanBuilder::new(),
+            load_sum_ms: Float64Builder::new(),
+            load_count_w: Float64Builder::new(),
         }
     }
 
@@ -232,6 +284,8 @@ impl Out {
             Arc::new(self.min_col.finish()),
             Arc::new(self.last_ts.finish()),
             Arc::new(self.truncated.finish()),
+            Arc::new(self.load_sum_ms.finish()),
+            Arc::new(self.load_count_w.finish()),
         ];
         RecordBatch::try_new(schema(), arrays).map_err(|_| "rum_summary_batch".into())
     }
@@ -247,12 +301,14 @@ fn push_opt_bin(builder: &mut BinaryBuilder, bytes: Option<&[u8]>) {
 fn top_k<K: Ord + Clone, V>(
     map: BTreeMap<K, V>,
     k: usize,
-    count_of: impl Fn(&V) -> i64,
+    count_of: impl Fn(&V) -> f64,
 ) -> (Vec<(K, V)>, bool) {
     let truncated = map.len() > k;
     let mut items: Vec<(K, V)> = map.into_iter().collect();
     items.sort_by(|(ka, va), (kb, vb)| {
-        (Reverse(count_of(va)), ka).cmp(&(Reverse(count_of(vb)), kb))
+        count_of(vb)
+            .total_cmp(&count_of(va))
+            .then_with(|| ka.cmp(kb))
     });
     items.truncate(k);
     (items, truncated)
@@ -260,7 +316,6 @@ fn top_k<K: Ord + Clone, V>(
 
 /// Accumulator that merges `rum_summary` window files (or bundles) into an hour, open-hour or
 /// day bundle with the same `flp_rum_summary` schema and version.
-#[derive(Default)]
 pub struct BundleAcc {
     metrics: BTreeMap<(i64, String), MetricAgg>,
     /// Metrics are kept per hour, because a bucket per 5 minutes was too many for the cap.
@@ -271,12 +326,34 @@ pub struct BundleAcc {
     beacons: BTreeMap<(i64, String), Hll>,
     pages: BTreeMap<String, PageAgg>,
     pages_truncated: bool,
-    envs: [BTreeMap<String, i64>; 3],
+    envs: [BTreeMap<String, f64>; 3],
     envs_truncated: [bool; 3],
     errors_totals: BTreeMap<i64, ErrorsTotalAgg>,
     error_rows: BTreeMap<(String, String), ErrorAgg>,
     errors_truncated: bool,
-    sampled: bool,
+    sampled_unweighted: bool,
+    min_sample_rate: f64,
+}
+
+impl Default for BundleAcc {
+    fn default() -> Self {
+        Self {
+            metrics: BTreeMap::new(),
+            hourly_metrics: false,
+            metrics_truncated: false,
+            vitals_totals: BTreeMap::new(),
+            beacons: BTreeMap::new(),
+            pages: BTreeMap::new(),
+            pages_truncated: false,
+            envs: [BTreeMap::new(), BTreeMap::new(), BTreeMap::new()],
+            envs_truncated: [false; 3],
+            errors_totals: BTreeMap::new(),
+            error_rows: BTreeMap::new(),
+            errors_truncated: false,
+            sampled_unweighted: false,
+            min_sample_rate: 1.0,
+        }
+    }
 }
 
 fn merge_hist_opt(target: &mut Hist, blob: Option<&[u8]>) -> Result<(), String> {
@@ -298,7 +375,7 @@ fn merge_hll_opt(target: &mut Hll, blob: Option<&[u8]>) -> Result<(), String> {
 }
 
 impl BundleAcc {
-    /// Folds one `rum_summary` Parquet object (window summary or bundle) into this accumulator.
+    /// Folds one `rum_summary` Parquet object (v1 Int64 or v2 Float64) into this accumulator.
     pub fn fold(&mut self, bytes: Vec<u8>) -> Result<(), String> {
         let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
             .map_err(|_| "rum_summary_unreadable")?;
@@ -308,8 +385,24 @@ impl BundleAcc {
                 .find(|entry| entry.key == "flp_rum_summary")
                 .and_then(|entry| entry.value.as_deref())
         });
-        if version != Some(VERSION) {
+        if !matches!(version, Some("1") | Some(VERSION)) {
             return Err("rum_summary_version_unsupported".into());
+        }
+        let is_v1 = version == Some("1");
+        let weighted_kv = meta_kv.is_some_and(|kv| {
+            kv.iter().any(|entry| {
+                entry.key == "flp_rum_summary_weighted" && entry.value.as_deref() == Some("1")
+            })
+        });
+        if let Some(raw_sr) = meta_kv.and_then(|kv| {
+            kv.iter()
+                .find(|entry| entry.key == "flp_rum_summary_min_sample_rate")
+                .and_then(|entry| entry.value.as_deref())
+        }) {
+            if let Ok(parsed) = raw_sr.parse::<f64>() {
+                let (sr, _) = canonical_sample_rate(Some(parsed));
+                self.min_sample_rate = self.min_sample_rate.min(sr);
+            }
         }
         if meta_kv.is_some_and(|kv| {
             kv.iter().any(|entry| {
@@ -332,9 +425,9 @@ impl BundleAcc {
             let kinds = col::<StringArray>(&batch, "kind").ok_or("rum_summary_unreadable")?;
             let buckets = col::<TimestampMillisecondArray>(&batch, "bucket");
             let keys = col::<StringArray>(&batch, "key");
-            let counts = col::<Int64Array>(&batch, "count");
-            let goods = col::<Int64Array>(&batch, "good");
-            let poors = col::<Int64Array>(&batch, "poor");
+            let counts = NumCol::new(&batch, "count");
+            let goods = NumCol::new(&batch, "good");
+            let poors = NumCol::new(&batch, "poor");
             let value_hists = col::<BinaryArray>(&batch, "value_hist");
             let lcp_hists = col::<BinaryArray>(&batch, "lcp_hist");
             let cls_hists = col::<BinaryArray>(&batch, "cls_hist");
@@ -343,6 +436,8 @@ impl BundleAcc {
             let msg_hlls = col::<BinaryArray>(&batch, "msg_hll");
             let min_lines = col::<Int64Array>(&batch, "min_line");
             let min_cols = col::<Int64Array>(&batch, "min_col");
+            let load_sum_ms_col = NumCol::new(&batch, "load_sum_ms");
+            let load_count_w_col = NumCol::new(&batch, "load_count_w");
             let last_ts_col = col::<TimestampMillisecondArray>(&batch, "last_ts");
             let truncated = col::<BooleanArray>(&batch, "truncated");
 
@@ -363,9 +458,9 @@ impl BundleAcc {
                             .metrics
                             .entry((bucket5, metric.to_owned()))
                             .or_default();
-                        entry.count += cell(counts, row).unwrap_or(0);
-                        entry.good += cell(goods, row).unwrap_or(0);
-                        entry.poor += cell(poors, row).unwrap_or(0);
+                        entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
+                        entry.good += goods.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
+                        entry.poor += poors.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
                         merge_hist_opt(&mut entry.hist, cell(value_hists, row))?;
                     }
                     "vitals_total" => {
@@ -373,7 +468,7 @@ impl BundleAcc {
                             continue;
                         };
                         let entry = self.vitals_totals.entry(bucket5).or_default();
-                        entry.count += cell(counts, row).unwrap_or(0);
+                        entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
                         merge_hll_opt(&mut entry.cid_hll, cell(cid_hlls, row))?;
                     }
                     "beacon" => {
@@ -392,12 +487,30 @@ impl BundleAcc {
                             self.pages_truncated = true;
                         }
                         let entry = self.pages.entry(path.to_owned()).or_default();
-                        entry.count += cell(counts, row).unwrap_or(0);
-                        entry.errors += cell(poors, row).unwrap_or(0);
-                        entry.load_sum_milli = entry
-                            .load_sum_milli
-                            .saturating_add(cell(min_lines, row).unwrap_or(0));
-                        entry.load_count += cell(min_cols, row).unwrap_or(0);
+                        entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
+                        entry.errors += poors.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
+                        let load_sum = load_sum_ms_col
+                            .as_ref()
+                            .and_then(|c| c.get(row))
+                            .or_else(|| {
+                                is_v1
+                                    .then(|| cell(min_lines, row))
+                                    .flatten()
+                                    .map(|v| v as f64 / 1000.0)
+                            })
+                            .unwrap_or(0.0);
+                        let load_cnt = load_count_w_col
+                            .as_ref()
+                            .and_then(|c| c.get(row))
+                            .or_else(|| {
+                                is_v1
+                                    .then(|| cell(min_cols, row))
+                                    .flatten()
+                                    .map(|v| v as f64)
+                            })
+                            .unwrap_or(0.0);
+                        entry.load_sum_ms += load_sum;
+                        entry.load_count_w += load_cnt;
                         merge_hist_opt(&mut entry.lcp, cell(lcp_hists, row))?;
                         merge_hist_opt(&mut entry.cls, cell(cls_hists, row))?;
                         merge_hist_opt(&mut entry.inp, cell(inp_hists, row))?;
@@ -418,14 +531,15 @@ impl BundleAcc {
                         if cell(truncated, row) == Some(true) {
                             self.envs_truncated[idx] = true;
                         }
-                        *self.envs[idx].entry(val).or_default() += cell(counts, row).unwrap_or(0);
+                        *self.envs[idx].entry(val).or_default() +=
+                            counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
                     }
                     "errors_total" => {
                         let Some(bucket5) = cell(buckets, row) else {
                             continue;
                         };
                         let entry = self.errors_totals.entry(bucket5).or_default();
-                        entry.count += cell(counts, row).unwrap_or(0);
+                        entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
                         merge_hll_opt(&mut entry.cid_hll, cell(cid_hlls, row))?;
                         merge_hll_opt(&mut entry.msg_hll, cell(msg_hlls, row))?;
                     }
@@ -441,7 +555,7 @@ impl BundleAcc {
                             self.errors_truncated = true;
                         }
                         let entry = self.error_rows.entry((message, file)).or_default();
-                        entry.count += cell(counts, row).unwrap_or(0);
+                        entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
                         if let Some(l) = cell(min_lines, row) {
                             entry.min_line = Some(entry.min_line.map_or(l, |cur| cur.min(l)));
                         }
@@ -453,8 +567,8 @@ impl BundleAcc {
                             entry.last_ts = Some(entry.last_ts.map_or(t, |cur| cur.max(t)));
                         }
                     }
-                    "sampled" => {
-                        self.sampled = true;
+                    "sampled" if !weighted_kv => {
+                        self.sampled_unweighted = true;
                     }
                     _ => {}
                 }
@@ -484,9 +598,7 @@ impl BundleAcc {
         if self.metrics.len() > MAX_METRIC_ENTRIES {
             let mut items: Vec<((i64, String), MetricAgg)> =
                 std::mem::take(&mut self.metrics).into_iter().collect();
-            items.sort_by(|((ba, ma), aa), ((bb, mb), ab)| {
-                metric_rank(*ba, ma, aa).cmp(&metric_rank(*bb, mb, ab))
-            });
+            items.sort_by(cmp_metric);
             items.truncate(MAX_METRIC_ENTRIES);
             self.metrics = items.into_iter().collect();
             self.metrics_truncated = true;
@@ -494,17 +606,7 @@ impl BundleAcc {
         if self.pages.len() > PAGE_K {
             let mut items: Vec<(String, PageAgg)> =
                 std::mem::take(&mut self.pages).into_iter().collect();
-            items.sort_by(|(ka, va), (kb, vb)| {
-                let (hva, era, ala, ca, pa) = page_rank(ka, va);
-                let (hvb, erb, alb, cb, pb) = page_rank(kb, vb);
-                (Reverse(hva), Reverse(era), Reverse(ala), Reverse(ca), pa).cmp(&(
-                    Reverse(hvb),
-                    Reverse(erb),
-                    Reverse(alb),
-                    Reverse(cb),
-                    pb,
-                ))
-            });
+            items.sort_by(|(ka, va), (kb, vb)| cmp_page(ka, va, kb, vb));
             items.truncate(PAGE_K);
             self.pages = items.into_iter().collect();
             self.pages_truncated = true;
@@ -547,6 +649,8 @@ impl BundleAcc {
             // Tells readers and later merges that `bucket` is an hour.
             out.truncated
                 .append_option(self.hourly_metrics.then_some(true));
+            out.load_sum_ms.append_null();
+            out.load_count_w.append_null();
         }
 
         for (bucket5, agg) in &self.vitals_totals {
@@ -566,6 +670,8 @@ impl BundleAcc {
             out.min_col.append_null();
             out.last_ts.append_null();
             out.truncated.append_null();
+            out.load_sum_ms.append_null();
+            out.load_count_w.append_null();
         }
 
         for ((bucket5, cat), hll) in &self.beacons {
@@ -585,21 +691,13 @@ impl BundleAcc {
             out.min_col.append_null();
             out.last_ts.append_null();
             out.truncated.append_null();
+            out.load_sum_ms.append_null();
+            out.load_count_w.append_null();
         }
 
         let pages_truncated = self.pages_truncated || self.pages.len() > PAGE_K;
         let mut pages: Vec<(&String, &PageAgg)> = self.pages.iter().collect();
-        pages.sort_by(|(ka, va), (kb, vb)| {
-            let (hva, era, ala, ca, pa) = page_rank(ka, va);
-            let (hvb, erb, alb, cb, pb) = page_rank(kb, vb);
-            (Reverse(hva), Reverse(era), Reverse(ala), Reverse(ca), pa).cmp(&(
-                Reverse(hvb),
-                Reverse(erb),
-                Reverse(alb),
-                Reverse(cb),
-                pb,
-            ))
-        });
+        pages.sort_by(|(ka, va), (kb, vb)| cmp_page(ka, va, kb, vb));
         pages.truncate(PAGE_K);
         for (path, agg) in pages {
             out.kind.append_value("page");
@@ -607,7 +705,7 @@ impl BundleAcc {
             out.key.append_value(path);
             out.count.append_value(agg.count);
             out.good.append_null();
-            if agg.errors > 0 {
+            if agg.errors > 0.0 {
                 out.poor.append_value(agg.errors);
             } else {
                 out.poor.append_null();
@@ -621,22 +719,24 @@ impl BundleAcc {
             push_opt_bin(&mut out.inp_hist, inp.as_deref());
             out.cid_hll.append_null();
             out.msg_hll.append_null();
-            if agg.load_count > 0 {
-                out.min_line.append_value(agg.load_sum_milli);
-                out.min_col.append_value(agg.load_count);
-            } else {
-                out.min_line.append_null();
-                out.min_col.append_null();
-            }
+            out.min_line.append_null();
+            out.min_col.append_null();
             out.last_ts.append_null();
             out.truncated.append_value(pages_truncated);
+            if agg.load_count_w > 0.0 {
+                out.load_sum_ms.append_value(agg.load_sum_ms);
+                out.load_count_w.append_value(agg.load_count_w);
+            } else {
+                out.load_sum_ms.append_null();
+                out.load_count_w.append_null();
+            }
         }
 
         for (idx, dim) in ["browser", "os", "device"].into_iter().enumerate() {
             let map = &self.envs[idx];
             let env_truncated = self.envs_truncated[idx] || map.len() > ENV_K;
-            let mut items: Vec<(&String, &i64)> = map.iter().collect();
-            items.sort_by(|(ka, va), (kb, vb)| (Reverse(**va), ka).cmp(&(Reverse(**vb), kb)));
+            let mut items: Vec<(&String, &f64)> = map.iter().collect();
+            items.sort_by(|(ka, va), (kb, vb)| vb.total_cmp(va).then_with(|| ka.cmp(kb)));
             items.truncate(ENV_K);
             for (value, &count) in items {
                 let key = serde_json::to_string(&[dim, value.as_str()]).expect("strings serialize");
@@ -656,6 +756,8 @@ impl BundleAcc {
                 out.min_col.append_null();
                 out.last_ts.append_null();
                 out.truncated.append_value(env_truncated);
+                out.load_sum_ms.append_null();
+                out.load_count_w.append_null();
             }
         }
 
@@ -676,12 +778,14 @@ impl BundleAcc {
             out.min_col.append_null();
             out.last_ts.append_null();
             out.truncated.append_null();
+            out.load_sum_ms.append_null();
+            out.load_count_w.append_null();
         }
 
         let errors_truncated = self.errors_truncated || self.error_rows.len() > ERROR_K;
         let mut error_items: Vec<(&(String, String), &ErrorAgg)> = self.error_rows.iter().collect();
         error_items
-            .sort_by(|(ka, va), (kb, vb)| (Reverse(va.count), ka).cmp(&(Reverse(vb.count), kb)));
+            .sort_by(|(ka, va), (kb, vb)| vb.count.total_cmp(&va.count).then_with(|| ka.cmp(kb)));
         error_items.truncate(ERROR_K);
         for ((message, file), agg) in error_items {
             let key = serde_json::to_string(&[message.as_str(), file.as_str()])
@@ -711,13 +815,15 @@ impl BundleAcc {
                 None => out.last_ts.append_null(),
             }
             out.truncated.append_value(errors_truncated);
+            out.load_sum_ms.append_null();
+            out.load_count_w.append_null();
         }
 
-        if self.sampled {
+        if self.sampled_unweighted {
             out.kind.append_value("sampled");
             out.bucket.append_null();
             out.key.append_null();
-            out.count.append_value(1);
+            out.count.append_value(1.0);
             out.good.append_null();
             out.poor.append_null();
             out.value_hist.append_null();
@@ -730,10 +836,24 @@ impl BundleAcc {
             out.min_col.append_null();
             out.last_ts.append_null();
             out.truncated.append_null();
+            out.load_sum_ms.append_null();
+            out.load_count_w.append_null();
         }
 
         let batch = out.finish()?;
         let mut metadata = vec![KeyValue::new("flp_rum_summary".into(), VERSION.to_string())];
+        if !self.sampled_unweighted {
+            metadata.push(KeyValue::new(
+                "flp_rum_summary_weighted".into(),
+                "1".to_string(),
+            ));
+        }
+        if self.min_sample_rate < 1.0 {
+            metadata.push(KeyValue::new(
+                "flp_rum_summary_min_sample_rate".into(),
+                self.min_sample_rate.to_string(),
+            ));
+        }
         if self.hourly_metrics {
             metadata.push(KeyValue::new(
                 "flp_rum_summary_metrics_hourly".into(),
@@ -789,15 +909,13 @@ pub fn write_summary(
             let Some(row_ts) = cell(ts, row) else {
                 continue;
             };
-            if cell(sample_rate, row)
-                .filter(|v| v.is_finite())
-                .is_some_and(|sr| sr > 0.0 && sr < 1.0)
-            {
-                acc.sampled = true;
+            let (sr, w) = canonical_sample_rate(cell(sample_rate, row));
+            if sr < 1.0 {
+                acc.min_sample_rate = acc.min_sample_rate.min(sr);
             }
             let bucket5 = row_ts - row_ts.rem_euclid(BUCKET_MS);
             let vt = acc.vitals_totals.entry(bucket5).or_default();
-            vt.count += 1;
+            vt.count += w;
             if let Some(c) = cell(cid, row) {
                 vt.cid_hll.add_hash(hll::hash(c));
             }
@@ -825,21 +943,21 @@ pub fn write_summary(
             }
             let val = cell(value, row).filter(|v| v.is_finite());
             let m = acc.metrics.entry((bucket5, upper.clone())).or_default();
-            m.count += 1;
+            m.count += w;
             if let Some(v) = val {
                 let (good_bound, poor_bound) = thresholds(&upper);
                 if v <= good_bound {
-                    m.good += 1;
+                    m.good += w;
                 }
                 if v > poor_bound {
-                    m.poor += 1;
+                    m.poor += w;
                 }
                 m.hist.add(scale_metric(&upper, v));
             }
 
             let path = cell(pathname, row).unwrap_or("/");
             let p = acc.pages.entry(path.to_owned()).or_default();
-            p.count += 1;
+            p.count += w;
             if let Some(v) = val {
                 match upper.as_str() {
                     "LCP" => p.lcp.add(scale_metric("LCP", v)),
@@ -847,10 +965,8 @@ pub fn write_summary(
                     "INP" => p.inp.add(scale_metric("INP", v)),
                     "PAGE_LOAD" => {
                         let clamped = v.clamp(0.0, 1.0e12);
-                        p.load_sum_milli = p
-                            .load_sum_milli
-                            .saturating_add((clamped * 1000.0).round() as i64);
-                        p.load_count += 1;
+                        p.load_sum_ms += clamped * w;
+                        p.load_count_w += w;
                     }
                     _ => {}
                 }
@@ -858,7 +974,7 @@ pub fn write_summary(
 
             for (idx, col) in [browser, os, device].into_iter().enumerate() {
                 let v = cell(col, row).unwrap_or("Unknown");
-                *acc.envs[idx].entry(v.to_owned()).or_default() += 1;
+                *acc.envs[idx].entry(v.to_owned()).or_default() += w;
             }
         }
     }
@@ -878,14 +994,12 @@ pub fn write_summary(
             let Some(row_ts) = cell(ts, row) else {
                 continue;
             };
-            if cell(sample_rate, row)
-                .filter(|v| v.is_finite())
-                .is_some_and(|sr| sr > 0.0 && sr < 1.0)
-            {
-                acc.sampled = true;
+            let (sr, w) = canonical_sample_rate(cell(sample_rate, row));
+            if sr < 1.0 {
+                acc.min_sample_rate = acc.min_sample_rate.min(sr);
             }
             let path = cell(pathname, row).filter(|s| !s.is_empty()).unwrap_or("/");
-            acc.pages.entry(path.to_owned()).or_default().errors += 1;
+            acc.pages.entry(path.to_owned()).or_default().errors += w;
             let bucket5 = row_ts - row_ts.rem_euclid(BUCKET_MS);
             if let Some(bid) = beacon_id_for_row(cell(req_id, row), cell(cid, row), row_ts) {
                 let bh = hll::hash(&bid);
@@ -899,7 +1013,7 @@ pub fn write_summary(
                     .add_hash(bh);
             }
             let et = acc.errors_totals.entry(bucket5).or_default();
-            et.count += 1;
+            et.count += w;
             if let Some(c) = cell(cid, row) {
                 et.cid_hll.add_hash(hll::hash(c));
             }
@@ -913,7 +1027,7 @@ pub fn write_summary(
                 .error_rows
                 .entry((err_msg.to_owned(), err_file.to_owned()))
                 .or_default();
-            entry.count += 1;
+            entry.count += w;
             if let Some(l) = cell(line, row) {
                 let l = i64::from(l);
                 entry.min_line = Some(entry.min_line.map_or(l, |cur| cur.min(l)));
@@ -1205,7 +1319,7 @@ mod tests {
     }
 
     /// `(bucket, metric) -> (count, whether the bucket is an hour)` of a summary's metric rows.
-    fn metric_rows(bytes: &[u8]) -> BTreeMap<(i64, String), (i64, bool)> {
+    fn metric_rows(bytes: &[u8]) -> BTreeMap<(i64, String), (f64, bool)> {
         let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes.to_vec()))
             .unwrap()
             .build()
@@ -1217,7 +1331,7 @@ mod tests {
             for row in (0..batch.num_rows()).filter(|&row| kinds.value(row) == "metric") {
                 let bucket = cell(col::<TimestampMillisecondArray>(&batch, "bucket"), row).unwrap();
                 let metric = cell(col::<StringArray>(&batch, "key"), row).unwrap();
-                let count = cell(col::<Int64Array>(&batch, "count"), row).unwrap();
+                let count = cell(col::<Float64Array>(&batch, "count"), row).unwrap();
                 let hourly = cell(col::<BooleanArray>(&batch, "truncated"), row) == Some(true);
                 rows.insert((bucket, metric.to_owned()), (count, hourly));
             }
@@ -1247,7 +1361,7 @@ mod tests {
             .flat_map(|hour| {
                 names.map(|(name, count)| {
                     let bucket = (start + hour * 3600) * 1000;
-                    ((bucket, name.to_owned()), (12 * count as i64, true))
+                    ((bucket, name.to_owned()), (12.0 * count as f64, true))
                 })
             })
             .collect();
@@ -1462,7 +1576,7 @@ mod tests {
             big_acc.metrics.insert(
                 (start * 1000, format!("CUSTOM_{i}")),
                 MetricAgg {
-                    count: 1,
+                    count: 1.0,
                     ..Default::default()
                 },
             );
@@ -1482,5 +1596,240 @@ mod tests {
                 .and_then(|v| v.as_deref()),
             Some("1")
         );
+    }
+
+    #[test]
+    fn v2_weights_sample_rate_keeps_beacons_unweighted_and_dual_reads_v1() {
+        let start = 1_800_000_000i64;
+        let ts = start * 1000 + 1_000;
+        let v_batch = RecordBatch::try_new(
+            super::super::rum::vitals_schema(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![ts, ts]).with_timezone("UTC")),
+                Arc::new(StringArray::from(vec!["PAGE_LOAD", "LCP"])),
+                Arc::new(Float64Array::from(vec![2000.0, 1500.0])),
+                Arc::new(StringArray::from(vec!["good", "good"])),
+                Arc::new(StringArray::from(vec!["/a", "/a"])),
+                Arc::new(StringArray::from(vec!["Chrome", "Chrome"])),
+                Arc::new(StringArray::from(vec!["Linux", "Linux"])),
+                Arc::new(StringArray::from(vec!["Desktop", "Desktop"])),
+                Arc::new(StringArray::from(vec!["c1", "c2"])),
+                Arc::new(StringArray::from(vec![Some("r1"), Some("r2")])),
+                Arc::new(StringArray::from(vec![None::<&str>; 2])),
+                Arc::new(StringArray::from(vec![None::<&str>; 2])),
+                Arc::new(StringArray::from(vec![Some("US"); 2])),
+                Arc::new(StringArray::from(vec![None::<&str>; 2])),
+                Arc::new(StringArray::from(vec![None::<&str>; 2])),
+                Arc::new(StringArray::from(vec![None::<&str>; 2])),
+                Arc::new(StringArray::from(vec![None::<&str>; 2])),
+                Arc::new(Float64Array::from(vec![None::<f64>; 2])),
+                Arc::new(Float64Array::from(vec![0.5, 0.25])),
+            ],
+        )
+        .unwrap();
+        let e_batch = RecordBatch::try_new(
+            super::super::rum::errors_schema(),
+            vec![
+                Arc::new(TimestampMillisecondArray::from(vec![ts]).with_timezone("UTC")),
+                Arc::new(StringArray::from(vec!["Boom"])),
+                Arc::new(StringArray::from(vec!["app.js"])),
+                Arc::new(Int32Array::from(vec![10])),
+                Arc::new(Int32Array::from(vec![5])),
+                Arc::new(StringArray::from(vec!["/a"])),
+                Arc::new(StringArray::from(vec!["Chrome"])),
+                Arc::new(StringArray::from(vec!["Linux"])),
+                Arc::new(StringArray::from(vec!["Desktop"])),
+                Arc::new(StringArray::from(vec!["c3"])),
+                Arc::new(StringArray::from(vec![Some("r3")])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![Some("US")])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+                Arc::new(Float64Array::from(vec![None::<f64>])),
+                Arc::new(Float64Array::from(vec![0.5])),
+            ],
+        )
+        .unwrap();
+        let bytes = write_summary(&[&v_batch], &[&e_batch], start).unwrap();
+        let kv_of = |data: &[u8]| -> BTreeMap<String, Option<String>> {
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::from(data.to_vec()))
+                .unwrap()
+                .metadata()
+                .file_metadata()
+                .key_value_metadata()
+                .unwrap()
+                .iter()
+                .map(|kv| (kv.key.clone(), kv.value.clone()))
+                .collect()
+        };
+        let kv = kv_of(&bytes);
+        assert_eq!(
+            kv.get("flp_rum_summary").and_then(|v| v.as_deref()),
+            Some("2")
+        );
+        assert_eq!(
+            kv.get("flp_rum_summary_weighted")
+                .and_then(|v| v.as_deref()),
+            Some("1")
+        );
+        assert_eq!(
+            kv.get("flp_rum_summary_min_sample_rate")
+                .and_then(|v| v.as_deref()),
+            Some("0.25")
+        );
+
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes.clone()))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut saw_sampled_row = false;
+        let mut vitals_total = 0.0;
+        let mut errors_total = 0.0;
+        let mut beacon_all = 0u64;
+        let mut page_a = (0.0, 0.0, None::<f64>, None::<f64>, true, true);
+        let mut err_row = (0.0, None::<i64>, None::<i64>);
+        for batch in reader {
+            let batch = batch.unwrap();
+            let kinds = col::<StringArray>(&batch, "kind").unwrap();
+            let keys = col::<StringArray>(&batch, "key");
+            let counts = col::<Float64Array>(&batch, "count");
+            let poors = col::<Float64Array>(&batch, "poor");
+            let min_lines = col::<Int64Array>(&batch, "min_line");
+            let min_cols = col::<Int64Array>(&batch, "min_col");
+            let load_sum = col::<Float64Array>(&batch, "load_sum_ms");
+            let load_cnt = col::<Float64Array>(&batch, "load_count_w");
+            let cid_hlls = col::<BinaryArray>(&batch, "cid_hll");
+            for i in 0..batch.num_rows() {
+                match kinds.value(i) {
+                    "sampled" => saw_sampled_row = true,
+                    "vitals_total" => vitals_total += cell(counts, i).unwrap_or(0.0),
+                    "errors_total" => errors_total += cell(counts, i).unwrap_or(0.0),
+                    "beacon" if cell(keys, i) == Some("all") => {
+                        beacon_all = Hll::from_bytes(cell(cid_hlls, i).unwrap()).unwrap().count();
+                    }
+                    "page" if cell(keys, i) == Some("/a") => {
+                        page_a = (
+                            cell(counts, i).unwrap_or(0.0),
+                            cell(poors, i).unwrap_or(0.0),
+                            cell(load_sum, i),
+                            cell(load_cnt, i),
+                            min_lines.is_some_and(|c| c.is_null(i)),
+                            min_cols.is_some_and(|c| c.is_null(i)),
+                        );
+                    }
+                    "error" => {
+                        err_row = (
+                            cell(counts, i).unwrap_or(0.0),
+                            cell(min_lines, i),
+                            cell(min_cols, i),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(!saw_sampled_row);
+        assert_eq!(vitals_total, 6.0);
+        assert_eq!(errors_total, 2.0);
+        assert_eq!(beacon_all, 3);
+        assert_eq!(page_a, (6.0, 2.0, Some(4000.0), Some(2.0), true, true));
+        assert_eq!(err_row, (2.0, Some(10), Some(5)));
+
+        // Legacy v1 file with kind="sampled" and min_line/min_col page load fallback.
+        let v1_schema = Arc::new(Schema::new(vec![
+            Field::new("kind", DataType::Utf8, false),
+            Field::new(
+                "bucket",
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("key", DataType::Utf8, true),
+            Field::new("count", DataType::Int64, true),
+            Field::new("good", DataType::Int64, true),
+            Field::new("poor", DataType::Int64, true),
+            Field::new("value_hist", DataType::Binary, true),
+            Field::new("lcp_hist", DataType::Binary, true),
+            Field::new("cls_hist", DataType::Binary, true),
+            Field::new("inp_hist", DataType::Binary, true),
+            Field::new("cid_hll", DataType::Binary, true),
+            Field::new("msg_hll", DataType::Binary, true),
+            Field::new("min_line", DataType::Int64, true),
+            Field::new("min_col", DataType::Int64, true),
+            Field::new(
+                "last_ts",
+                DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                true,
+            ),
+            Field::new("truncated", DataType::Boolean, true),
+        ]));
+        let v1_batch = RecordBatch::try_new(
+            v1_schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec!["page", "sampled"])),
+                Arc::new(TimestampMillisecondArray::from(vec![None, None]).with_timezone("UTC")),
+                Arc::new(StringArray::from(vec![Some("/a"), None])),
+                Arc::new(Int64Array::from(vec![Some(1), Some(1)])),
+                Arc::new(Int64Array::from(vec![None, None])),
+                Arc::new(Int64Array::from(vec![Some(1), None])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>; 2])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>; 2])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>; 2])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>; 2])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>; 2])),
+                Arc::new(BinaryArray::from(vec![None::<&[u8]>; 2])),
+                Arc::new(Int64Array::from(vec![Some(1_500_000), None])),
+                Arc::new(Int64Array::from(vec![Some(3), None])),
+                Arc::new(TimestampMillisecondArray::from(vec![None, None]).with_timezone("UTC")),
+                Arc::new(BooleanArray::from(vec![Some(false), None])),
+            ],
+        )
+        .unwrap();
+        let v1_bytes = convert::encode_record_batch(
+            v1_schema,
+            &v1_batch,
+            vec![KeyValue::new("flp_rum_summary".into(), "1".to_string())],
+        )
+        .unwrap();
+        let merged = merge_windows(&[&bytes, &v1_bytes]).unwrap();
+        let merged_kv = kv_of(&merged);
+        assert_eq!(
+            merged_kv.get("flp_rum_summary").and_then(|v| v.as_deref()),
+            Some("2")
+        );
+        assert!(!merged_kv.contains_key("flp_rum_summary_weighted"));
+        let mut saw_preserved_sampled = false;
+        let mut merged_page_a = (0.0, 0.0, 0.0, 0.0);
+        for batch in ParquetRecordBatchReaderBuilder::try_new(Bytes::from(merged))
+            .unwrap()
+            .build()
+            .unwrap()
+        {
+            let batch = batch.unwrap();
+            let kinds = col::<StringArray>(&batch, "kind").unwrap();
+            let keys = col::<StringArray>(&batch, "key");
+            let counts = col::<Float64Array>(&batch, "count");
+            let poors = col::<Float64Array>(&batch, "poor");
+            let load_sum = col::<Float64Array>(&batch, "load_sum_ms");
+            let load_cnt = col::<Float64Array>(&batch, "load_count_w");
+            for i in 0..batch.num_rows() {
+                if kinds.value(i) == "sampled" {
+                    saw_sampled_row = true;
+                    saw_preserved_sampled = true;
+                }
+                if kinds.value(i) == "page" && cell(keys, i) == Some("/a") {
+                    merged_page_a = (
+                        cell(counts, i).unwrap_or(0.0),
+                        cell(poors, i).unwrap_or(0.0),
+                        cell(load_sum, i).unwrap_or(0.0),
+                        cell(load_cnt, i).unwrap_or(0.0),
+                    );
+                }
+            }
+        }
+        assert!(saw_sampled_row && saw_preserved_sampled);
+        assert_eq!(merged_page_a, (7.0, 3.0, 5500.0, 5.0));
     }
 }
