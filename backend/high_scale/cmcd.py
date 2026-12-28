@@ -185,8 +185,9 @@ def _events_sql(
     prewhere_clause: str,
     where: str,
     use_mat: bool = False,
+    extra_exprs: Mapping[str, str] | None = None,
 ) -> str:
-    exprs = _MAT_EVENT_COL_EXPRS if use_mat else _EVENT_COL_EXPRS
+    exprs = {**(_MAT_EVENT_COL_EXPRS if use_mat else _EVENT_COL_EXPRS), **(extra_exprs or {})}
     proj = ",\n           ".join(asn_expr if col == "asn" else exprs[col] for col in cols)
     return f"\n    SELECT {proj}\n    FROM {from_table}{prewhere_clause}\n    WHERE {where}\n"
 
@@ -885,6 +886,21 @@ def _cmcd_aggregates_compute(
         else _EVENTS_BASE.format(from_table=from_table, asn_expr=asn_expr, prewhere_clause=prewhere_clause, where=where)
     )
     execute = service.client.execute
+    # The page reads the video-only metrics when any event has an object type and the all-event ones otherwise,
+    # so one flag per event is enough to compute only the variant it reads.
+    one_variant = live_ch and use_mat
+    extra_exprs = (
+        {
+            "vid": (
+                f"(_cmcd_ot = 'v' OR (SELECT count() FROM (SELECT 1 FROM {from_table}{prewhere_clause}"
+                f" WHERE ({where}) AND _cmcd_ot != '' LIMIT 1)) = 0) AS vid"
+            ),
+            "asn_key": "ifNull(toUInt64(asn) + 1, 0) AS asn_key",
+        }
+        if one_variant
+        else {}
+    )
+    video_col, video_cond = ("vid", "vid") if one_variant else ("ot", _VIDEO)
 
     def wanted(name: str) -> bool:
         return sections is None or name in sections
@@ -984,6 +1000,7 @@ def _cmcd_aggregates_compute(
             prewhere_clause=prewhere_clause,
             where=where,
             use_mat=use_mat,
+            extra_exprs=extra_exprs,
         )
 
     need_peak_query = want_overview and not req_ts["sessions_ts"]
@@ -1041,6 +1058,8 @@ def _cmcd_aggregates_compute(
             )
             if need_ot_ts:
                 ts_proj.append(col_exprs["ot"])
+                if one_variant:
+                    ts_proj.append(extra_exprs["vid"])
             need_bl_ts = (
                 want_overview
                 or req_ts["buffer_health_ts"]
@@ -1128,7 +1147,7 @@ def _cmcd_aggregates_compute(
                     ]
                 if req_ts["buffer_health_ts"]:
                     select += [
-                        f"quantilesTDigestIf(0.5, 0.95)(bl, {_VIDEO}) AS _bl_q",
+                        f"quantilesTDigestIf(0.5, 0.95)(bl, {video_cond}) AS _bl_q",
                         "_bl_q[1] AS p50_buffer",
                         "_bl_q[2] AS p95_buffer",
                         "quantilesTDigest(0.5, 0.95)(bl) AS _bl_q_all",
@@ -1138,24 +1157,24 @@ def _cmcd_aggregates_compute(
                     ]
                 if want_overview:
                     select += [
-                        f"avgIf(bl, {_VIDEO}) AS avg_bl_v",
+                        f"avgIf(bl, {video_cond}) AS avg_bl_v",
                         "avg(bl) AS avg_bl_all",
                     ]
                 if req_ts["bitrate_ts"]:
                     select += [
-                        f"avgIf(br, {_VIDEO}) AS avg_bitrate",
+                        f"avgIf(br, {video_cond}) AS avg_bitrate",
                         "avg(br) AS avg_bitrate_all",
-                        f"avgIf(br / tb, {_VIDEO} AND tb > 0) AS utilization_ratio",
+                        f"avgIf(br / tb, {video_cond} AND tb > 0) AS utilization_ratio",
                         "avgIf(br / tb, tb > 0) AS utilization_ratio_all",
                     ]
                 elif want_overview:
                     select += [
-                        f"avgIf(br, {_VIDEO}) AS avg_br_v",
+                        f"avgIf(br, {video_cond}) AS avg_br_v",
                         "avg(br) AS avg_br_all",
                     ]
                 if req_ts["throughput_ts"]:
                     select += [
-                        f"quantilesTDigestIf(0.5, 0.95, 0.99)(mtp, {_VIDEO}) AS _mtp_q",
+                        f"quantilesTDigestIf(0.5, 0.95, 0.99)(mtp, {video_cond}) AS _mtp_q",
                         "_mtp_q[1] AS p50_throughput",
                         "_mtp_q[2] AS p95_throughput",
                         "_mtp_q[3] AS p99_throughput",
@@ -1166,11 +1185,13 @@ def _cmcd_aggregates_compute(
                     ]
                 elif want_overview:
                     select += [
-                        f"quantileTDigestIf(0.5)(mtp, {_VIDEO}) AS med_mtp_v",
+                        f"quantileTDigestIf(0.5)(mtp, {video_cond}) AS med_mtp_v",
                         "quantileTDigest(0.5)(mtp) AS med_mtp_all",
                     ]
                 if req_ts["startup_ts"]:
                     select.append("countIf(su = 1) * 100.0 / nullIf(count(), 0) AS startup_ratio")
+                if one_variant:
+                    select = [col for col in select if not col.endswith("_all")]
                 rows = execute(
                     f"/* cmcd:timeseries */ WITH _ts_events AS ({ts_sub}) "
                     f"SELECT {', '.join(select)} FROM _ts_events "
@@ -1188,6 +1209,9 @@ def _cmcd_aggregates_compute(
                     if req_ts["throughput_ts"]:
                         probe_row["med_mtp_v"] = probe_row.get("p50_throughput")
                         probe_row["med_mtp_all"] = probe_row.get("p50_throughput_all")
+                    if one_variant:
+                        for metric in ("avg_br", "avg_bl", "med_mtp"):
+                            probe_row[f"{metric}_all"] = probe_row.get(f"{metric}_v")
                 ts_rows = [
                     {**r, "bucket": _format_bucket_ts(r["bucket_ts"])} for r in rows if int(r.get("is_probe") or 0) == 0
                 ]
@@ -1445,32 +1469,43 @@ def _cmcd_aggregates_compute(
                 )
             branches.append(sess_branch)
         if req_country:
+            mtp_v, mtp_v_n, mtp_all, mtp_all_n = (
+                ("sess_mtp", "sess_mtp_reqs", "sess_mtp", "sess_mtp_reqs")
+                if one_variant
+                else ("median_mtp", "mtp_reqs", "median_mtp_all", "mtp_reqs_all")
+            )
+            all_mtp_inner = (
+                ""
+                if one_variant
+                else ", quantileTDigest(0.5)(mtp) AS median_mtp_all, countIf(mtp IS NOT NULL) AS mtp_reqs_all"
+            )
             country_branch = (
                 f"SELECT {outer_cols} FROM ("
                 "SELECT 'country' AS kind, country AS k, toUInt64(count()) AS session_count, "
                 "toUInt64(0) AS request_count, "
                 "toNullable(sum(had_rebuffer) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
                 f"{null_br_bl_outer}, "
-                "toNullable(sumIf(median_mtp * mtp_reqs, median_mtp IS NOT NULL) / nullIf(sumIf(mtp_reqs, median_mtp IS NOT NULL), 0)) AS median_mtp, "
-                "toNullable(sumIf(median_mtp_all * mtp_reqs_all, median_mtp_all IS NOT NULL) / nullIf(sumIf(mtp_reqs_all, median_mtp_all IS NOT NULL), 0)) AS median_mtp_all"
+                f"toNullable(sumIf({mtp_v} * {mtp_v_n}, {mtp_v} IS NOT NULL) / nullIf(sumIf({mtp_v_n}, {mtp_v} IS NOT NULL), 0)) AS median_mtp, "
+                f"toNullable(sumIf({mtp_all} * {mtp_all_n}, {mtp_all} IS NOT NULL) / nullIf(sumIf({mtp_all_n}, {mtp_all} IS NOT NULL), 0)) AS median_mtp_all"
                 f"{dur_suffix} "
                 "FROM ("
                 "SELECT country, sid_h, max(if(bs = 1, 1, 0)) AS had_rebuffer, "
-                f"quantileTDigestIf(0.5)(mtp, {_VIDEO}) AS median_mtp, countIf({_VIDEO} AND mtp IS NOT NULL) AS mtp_reqs, "
-                "quantileTDigest(0.5)(mtp) AS median_mtp_all, countIf(mtp IS NOT NULL) AS mtp_reqs_all "
-                f"FROM ({_ev('sid_h', 'ot', 'bs', 'country', 'mtp')}) WHERE country != '' GROUP BY country, sid_h"
+                f"quantileTDigestIf(0.5)(mtp, {video_cond}) AS {mtp_v}, "
+                f"countIf({video_cond} AND mtp IS NOT NULL) AS {mtp_v_n}{all_mtp_inner} "
+                f"FROM ({_ev('sid_h', video_col, 'bs', 'country', 'mtp')}) WHERE country != '' GROUP BY country, sid_h"
                 ") GROUP BY country ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32})"
             )
             branches.append(country_branch)
         if req_content or req_asn:
             if live_ch:
+                all_suffix = "" if one_variant else "_all"
                 br_bl_inner = [
-                    f"sumIf(br, {_VIDEO} AND br IS NOT NULL) AS sum_br",
-                    f"countIf({_VIDEO} AND br IS NOT NULL) AS br_reqs",
+                    f"sumIf(br, {video_cond} AND br IS NOT NULL) AS sum_br",
+                    f"countIf({video_cond} AND br IS NOT NULL) AS br_reqs",
                     "sumIf(br, br IS NOT NULL) AS sum_br_all",
                     "countIf(br IS NOT NULL) AS br_reqs_all",
-                    f"sumIf(bl, {_VIDEO} AND bl IS NOT NULL) AS sum_bl",
-                    f"countIf({_VIDEO} AND bl IS NOT NULL) AS bl_reqs",
+                    f"sumIf(bl, {video_cond} AND bl IS NOT NULL) AS sum_bl",
+                    f"countIf({video_cond} AND bl IS NOT NULL) AS bl_reqs",
                     "sumIf(bl, bl IS NOT NULL) AS sum_bl_all",
                     "countIf(bl IS NOT NULL) AS bl_reqs_all",
                 ]
@@ -1486,10 +1521,13 @@ def _cmcd_aggregates_compute(
                 ]
                 br_bl_outer = (
                     "toNullable(sum(sum_br) / nullIf(sum(br_reqs), 0)) AS avg_br, "
-                    "toNullable(sum(sum_br_all) / nullIf(sum(br_reqs_all), 0)) AS avg_br_all, "
+                    f"toNullable(sum(sum_br{all_suffix}) / nullIf(sum(br_reqs{all_suffix}), 0)) AS avg_br_all, "
                     "toNullable(sum(sum_bl) / nullIf(sum(bl_reqs), 0)) AS avg_bl, "
-                    "toNullable(sum(sum_bl_all) / nullIf(sum(bl_reqs_all), 0)) AS avg_bl_all"
+                    f"toNullable(sum(sum_bl{all_suffix}) / nullIf(sum(bl_reqs{all_suffix}), 0)) AS avg_bl_all"
                 )
+                if one_variant:
+                    br_bl_inner = [col for col in br_bl_inner if not col.endswith("_all")]
+                    br_bl_tagged = [col for col in br_bl_tagged if not col.endswith("_all")]
             else:
                 br_bl_inner = [
                     f"avgIf(br, {_VIDEO}) AS avg_br",
@@ -1518,6 +1556,11 @@ def _cmcd_aggregates_compute(
                     "toNullable(sumIf(avg_bl_all * bl_reqs_all, avg_bl_all IS NOT NULL) / nullIf(sumIf(bl_reqs_all, avg_bl_all IS NOT NULL), 0)) AS avg_bl_all"
                 )
             br_bl_inner_sql = ", ".join(["max(if(bs = 1, 1, 0)) AS had_rebuffer", *br_bl_inner])
+            asn_col, asn_value, asn_known = (
+                ("asn_key", "toUInt32(asn_key - 1)", "asn_key != 0")
+                if one_variant
+                else ("asn", "asn", "asn IS NOT NULL")
+            )
             if req_content and req_asn:
                 br_bl_branch = (
                     f"SELECT {outer_cols} FROM ("
@@ -1529,20 +1572,20 @@ def _cmcd_aggregates_compute(
                     f"{br_bl_outer}, {null_mtp_outer} "
                     "FROM ("
                     "SELECT multiIf(g_cid = 0, 'content', g_asn = 0, 'asn', '') AS kind, "
-                    "multiIf(g_cid = 0, cid, g_asn = 0, toString(asn), '') AS k, "
+                    f"multiIf(g_cid = 0, cid, g_asn = 0, toString({asn_value}), '') AS k, "
                     f"had_rebuffer, {', '.join(br_bl_tagged)} FROM ("
-                    f"SELECT grouping(cid) AS g_cid, grouping(asn) AS g_asn, cid, asn, sid_h, {br_bl_inner_sql} "
-                    f"FROM ({_ev('sid_h', 'ot', 'bs', 'cid', 'asn', 'br', 'bl')}) "
-                    "WHERE cid != '' OR asn IS NOT NULL "
-                    "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h)) "
-                    "HAVING (g_cid = 0 AND cid != '') OR (g_asn = 0 AND asn IS NOT NULL)"
+                    f"SELECT grouping(cid) AS g_cid, grouping({asn_col}) AS g_asn, cid, {asn_col}, sid_h, {br_bl_inner_sql} "
+                    f"FROM ({_ev('sid_h', video_col, 'bs', 'cid', asn_col, 'br', 'bl')}) "
+                    f"WHERE cid != '' OR {asn_known} "
+                    f"GROUP BY GROUPING SETS ((cid, sid_h), ({asn_col}, sid_h)) "
+                    f"HAVING (g_cid = 0 AND cid != '') OR (g_asn = 0 AND {asn_known})"
                     ")) GROUP BY kind, k)) WHERE rn <= {top_n:UInt32}"
                 )
             else:
                 dim_kind, dim_col, dim_k, dim_where = (
                     ("content", "cid", "cid", "cid != ''")
                     if req_content
-                    else ("asn", "asn", "toString(asn)", "asn IS NOT NULL")
+                    else ("asn", asn_col, f"toString({asn_value})", asn_known)
                 )
                 br_bl_branch = (
                     f"SELECT {outer_cols} FROM ("
@@ -1552,7 +1595,7 @@ def _cmcd_aggregates_compute(
                     f"{br_bl_outer}, {null_mtp_outer}{dur_suffix} "
                     "FROM ("
                     f"SELECT {dim_col}, sid_h, {br_bl_inner_sql} "
-                    f"FROM ({_ev('sid_h', 'ot', 'bs', dim_col, 'br', 'bl')}) "
+                    f"FROM ({_ev('sid_h', video_col, 'bs', dim_col, 'br', 'bl')}) "
                     f"WHERE {dim_where} GROUP BY {dim_col}, sid_h"
                     f") GROUP BY {dim_col} ORDER BY session_count DESC, k ASC LIMIT {{top_n:UInt32}})"
                 )
