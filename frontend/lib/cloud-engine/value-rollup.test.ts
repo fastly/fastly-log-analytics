@@ -613,7 +613,7 @@ describe("valueFromRollup", () => {
     };
     expect(valueRollupEligible("/api/value/summary", reqBody)).toBe(true);
     // Legacy cache_state_v2_requests fails acceptPart; when residual exceeds budget, returns null.
-    const overBudget = 64 * 1024 * 1024 + 1;
+    const overBudget = 256 * 1024 * 1024 + 1;
     expect(await valueFromRollup("/api/value/summary", reqBody, sourceWith(79, overBudget))).toBeNull();
     expect(await valueFromRollup("/api/value/summary", reqBody, sourceWith(null, overBudget))).toBeNull();
     const served = await valueFromRollup("/api/value/summary", reqBody, sourceWith(80));

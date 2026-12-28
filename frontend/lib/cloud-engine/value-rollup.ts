@@ -15,6 +15,7 @@ import {
   allCacheOutcomesKnown,
   CACHE_V2_COLUMN,
   cacheOutcomesKnown,
+  DEFAULT_RESIDUAL_MAX_BYTES,
   emptyAgg,
   queryRollup,
   rebucketSeries,
@@ -833,7 +834,7 @@ export const VALUE_FILTERED_SUMMARY_SPEC = defineSummarySpec({
 
 const FILTERED_SERIES_STEP_MS = 300_000;
 const FILTERED_DAY_MS = 86_400_000;
-const FILTERED_RESIDUAL_MAX_BYTES = 64 * 1024 * 1024;
+const FILTERED_RESIDUAL_MAX_BYTES = DEFAULT_RESIDUAL_MAX_BYTES;
 const FILTERED_PARQUET_KIND_POLICY = { boolean: true, int32: true, float32: true } as const;
 const FILTERED_VALUE_METRICS = ["cache", "shield", "proto", "tls", "is_ipv6"] as const;
 const FILTERED_CACHE_CLASS: Record<CacheOutcome, string> = {

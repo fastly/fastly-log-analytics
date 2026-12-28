@@ -135,8 +135,8 @@ describe("security-residual whole-file cache identity", () => {
 });
 
 describe("SECURITY_RESIDUAL_MAX_BYTES", () => {
-  it("matches the 64 MiB residual budget and keeps 32-64 MiB residual plans summary-first", () => {
-    expect(SECURITY_RESIDUAL_MAX_BYTES).toBe(64 * 1024 * 1024);
+  it("matches the 256 MiB residual budget and keeps 32-256 MiB residual plans summary-first", () => {
+    expect(SECURITY_RESIDUAL_MAX_BYTES).toBe(256 * 1024 * 1024);
 
     const t0 = Date.UTC(2026, 11, 22, 10, 0, 0);
     const t1 = t0 + 3_600_000;

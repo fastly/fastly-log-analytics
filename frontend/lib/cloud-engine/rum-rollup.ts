@@ -5,7 +5,7 @@ import { Hll } from "./dashboard/hll";
 import { fetchManifest, type Manifest, type ManifestFile } from "./dashboard/manifest";
 import { readColumns } from "./dashboard/parquet";
 import { projectedReader, wholeFileIdentity } from "./dashboard/projected-read";
-import { planBundleCoverage, type queryRollup } from "./dashboard/rollup-query";
+import { DEFAULT_RESIDUAL_MAX_BYTES, planBundleCoverage, type queryRollup } from "./dashboard/rollup-query";
 import { mapLimit } from "./dashboard/sources";
 import { fetchLanes, rawLaneForBytes } from "./fetch-lanes";
 
@@ -25,7 +25,7 @@ const RUM_SUMMARY_VERSION = "1";
 const RUM_FETCH_CONCURRENCY = 16;
 const RESIDUAL_READ_CONCURRENCY = 6;
 /** Largest summed size of raw files to summarize here; past it, the raw scan answers the whole range. */
-const RESIDUAL_MAX_BYTES = 64 * 1024 * 1024;
+const RESIDUAL_MAX_BYTES = DEFAULT_RESIDUAL_MAX_BYTES;
 const DAY_FALLBACK_MAX_PAGES = 64;
 /** `BUCKET_MS` and `MAX_METRIC_ENTRIES` of `compute/cloud/src/ingest/rum_summary.rs`. */
 const BUCKET_MS = 300_000;

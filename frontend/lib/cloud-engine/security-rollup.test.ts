@@ -1951,7 +1951,7 @@ describe("security-rollup fallback diagnostics", () => {
       fromMs: t0,
       toMs: t2,
       manifest: {
-        raw: { files: [rawFile(64 * 1024 * 1024 + 1)], complete: true },
+        raw: { files: [rawFile(256 * 1024 * 1024 + 1)], complete: true },
         summaries: { files: [sumFile], complete: true },
       },
     })).toBeNull();

@@ -7,7 +7,7 @@ import { Hll } from "./dashboard/hll";
 import { filesOverlapping, type ManifestFile } from "./dashboard/manifest";
 import { readColumns } from "./dashboard/parquet";
 import { projectedReader, wholeFileIdentity } from "./dashboard/projected-read";
-import type { TimeInterval } from "./dashboard/rollup-query";
+import { DEFAULT_RESIDUAL_MAX_BYTES, type TimeInterval } from "./dashboard/rollup-query";
 import type { SummaryProjectionSource, SummarySpec } from "./dashboard/summary-projection";
 import type { CloudDimensionBreakdownSpec } from "./breakdowns";
 import {
@@ -108,7 +108,7 @@ export function clearSecurityResidualCache(): void {
 }
 
 /** Maximum total listed bytes of unsummarized raw files rolled up on the client for /security. */
-export const SECURITY_RESIDUAL_MAX_BYTES = 64 * 1024 * 1024;
+export const SECURITY_RESIDUAL_MAX_BYTES = DEFAULT_RESIDUAL_MAX_BYTES;
 
 const CUSTOM_FALLBACK_COLUMNS = [
   "client_ip",
