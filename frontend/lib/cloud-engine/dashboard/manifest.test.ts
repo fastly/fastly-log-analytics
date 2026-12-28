@@ -2004,6 +2004,66 @@ describe("forked catalog listing", () => {
     expect(keys(manifest.files)).toEqual(keys([file(T0), file(T0 + 8 * H)]));
   });
 
+  const limited = (fetchJson: Parameters<typeof fetchManifest>[0], maxFiles: number) =>
+    fetchManifest(fetchJson, iso(T0), iso(T0 + 24 * H), undefined, undefined, "raw", undefined, maxFiles);
+
+  it("stops paging once a listing holds more files than its caller can read, and remembers it", async () => {
+    const files = Array.from({ length: 10 }, (_, i) => file(T0 + i * H));
+    const pages: number[] = [];
+    const fetchJson = vi.fn(async (input: string) => {
+      const page = Number(new URL(input, "http://x").searchParams.get("cursor") ?? 0);
+      pages.push(page);
+      return {
+        files: files.slice(page * 2, page * 2 + 2), catalog_generation: 5,
+        next_cursor: page < 4 ? String(page + 1) : null, complete: page === 4,
+      };
+    });
+    const refused = await limited(fetchJson, 3);
+    expect(pages).toEqual([0, 1]);
+    expect(refused).toMatchObject({ complete: false, overLimit: true });
+
+    expect(await limited(fetchJson, 3)).toMatchObject({ complete: false, overLimit: true });
+    expect(pages).toEqual([0, 1]);
+
+    // A caller without that limit still gets every file, which then serves limited callers too.
+    const all = await fetchManifest(fetchJson, iso(T0), iso(T0 + 24 * H));
+    expect(all.complete).toBe(true);
+    expect(keys(all.files)).toEqual(keys(files));
+    expect(pages).toHaveLength(7);
+    expect(keys((await limited(fetchJson, 10)).files)).toEqual(keys(files));
+    expect(pages).toHaveLength(7);
+  });
+
+  it("lists a range that holds exactly its caller's limit to the end", async () => {
+    const chains = [[[file(T0)], [file(T0 + H)]], [[file(T0 + 8 * H)], [file(T0 + 9 * H)]]];
+    const { fetchJson } = forkingServer(chains);
+    const manifest = await limited(fetchJson, 4);
+    expect(manifest.complete).toBe(true);
+    expect(manifest.overLimit).toBeUndefined();
+    expect(keys(manifest.files)).toEqual(keys(chains.flat(2)));
+  });
+
+  it("stops every fork at the limit without cutting short a concurrent caller that has none", async () => {
+    const chains = Array.from({ length: 4 }, (_, fork) =>
+      Array.from({ length: 6 }, (_, page) => [file(T0 + (fork * 6 + page) * H)]));
+    const alone = forkingServer(chains);
+    expect((await limited(alone.fetchJson, 3)).overLimit).toBe(true);
+    const stopped = alone.started.length;
+    expect(stopped).toBeLessThan(1 + 4 * 3);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    expect(alone.started).toHaveLength(stopped);
+
+    clearManifestCache();
+    const shared = forkingServer(chains);
+    const [refused, all] = await Promise.all([
+      limited(shared.fetchJson, 3),
+      fetchManifest(shared.fetchJson, iso(T0), iso(T0 + 24 * H)),
+    ]);
+    expect(refused.overLimit).toBe(true);
+    expect(all.complete).toBe(true);
+    expect(keys(all.files)).toEqual(keys(chains.flat(2)));
+  });
+
   it("does not ask datasets outside the request catalog to fork", async () => {
     const urls: string[] = [];
     const fetchJson = vi.fn(async (input: string) => {

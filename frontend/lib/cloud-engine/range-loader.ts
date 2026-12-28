@@ -311,12 +311,17 @@ export function formatBudgetAmount(unit: CloudBudgetDetail["unit"], amount: numb
   return unit === "files" ? `${amount} files` : `${(amount / (1024 * 1024)).toFixed(1)} MiB`;
 }
 
+/** A listing stops one past a file limit, so that count only says the limit is exceeded. */
+export function formatBudgetNeed({ unit, needed, limit }: CloudBudgetDetail): string {
+  return unit === "files" && needed === limit + 1 ? `more than ${limit} files` : formatBudgetAmount(unit, needed);
+}
+
 function overBudget(
   detail: CloudBudgetDetail,
   chunks?: readonly CloudRangeChunk[],
 ): CloudBudgetError {
   return new CloudBudgetError(
-    `Cloud query range needs ${formatBudgetAmount(detail.unit, detail.needed)} but the browser scan budget is ${
+    `Cloud query range needs ${formatBudgetNeed(detail)} but the browser scan budget is ${
       formatBudgetAmount(detail.unit, detail.limit)}; choose a shorter time range`,
     detail,
     chunks,
@@ -469,6 +474,8 @@ export async function ensureCloudRange(
       preferRanges?: boolean;
       maxBytes?: number;
       maxFiles?: number;
+      /** Stop listing once the range holds more than `maxFiles`, for a caller that then refuses it whole instead of reading the packed chunks. */
+      stopListingAtMaxFiles?: boolean;
       /** Called once a load is within budget, with the bytes it was budgeted on, so a caller can share one budget across loads. */
       onMeasured?: (bytes: number) => void;
       wider?: { from: string; columns: readonly string[] };
@@ -524,7 +531,9 @@ export async function ensureCloudRange(
         options.prefetchedManifest.from === listFrom &&
         options.prefetchedManifest.to === listTo
           ? Promise.resolve(options.prefetchedManifest.manifest)
-          : fetchManifest(fetchJson, listFrom, listTo, signal, dataset, "raw"),
+          : projection?.stopListingAtMaxFiles && !fileKeyFilter
+            ? fetchManifest(fetchJson, listFrom, listTo, signal, dataset, "raw", undefined, fileLimit)
+            : fetchManifest(fetchJson, listFrom, listTo, signal, dataset, "raw"),
       ));
     } catch (error) {
       if (

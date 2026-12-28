@@ -817,6 +817,65 @@ describe("Cloud first-page analytical range loading", () => {
     });
   });
 
+  it("stops listing an Insights follow-up's baseline once it cannot fit the file limit", async () => {
+    const serviceId = "fixture-service";
+    const hour = 3_600_000;
+    const end = Date.parse("2026-11-06T00:00:00Z");
+    const start = end - 192 * hour;
+    await analyticalFiles([]);
+    const chains = 8;
+    const pagesPerChain = 4;
+    const filesPerPage = 60;
+    const listed = { calls: 0, files: 0, afterLimit: 0 };
+    source.fetchJson.mockImplementation(async (path: string) => {
+      const url = new URL(path, "http://localhost");
+      expect(url.pathname).toBe("/api/files");
+      if (Date.parse(url.searchParams.get("from")!) > start) {
+        return { files: [], complete: true, next_cursor: null, catalog_generation: 7 };
+      }
+      listed.calls++;
+      if (listed.files > 256) listed.afterLimit++;
+      const cursor = url.searchParams.get("cursor");
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      if (!cursor) {
+        return { files: [], complete: false, next_cursor: null, catalog_generation: 7,
+          forks: Array.from({ length: chains }, (_, chain) => `${chain}-0`) };
+      }
+      const [chain, page] = cursor.split("-").map(Number);
+      listed.files += filesPerPage;
+      const last = page + 1 === pagesPerChain;
+      return {
+        files: Array.from({ length: filesPerPage }, (_, i) => {
+          const at = start + (chain * 24 + page * 6) * hour + i * 60_000;
+          return { key: `processed/request/${chain}-${page}-${i}.parquet`, rows: 1, size: 100,
+            start: new Date(at).toISOString(), end: new Date(at + 60_000).toISOString() };
+        }),
+        complete: last, next_cursor: last ? null : `${chain}-${page + 1}`, catalog_generation: 7,
+      };
+    });
+    const response = await handleCloudAnalyticalRequest(new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-service-id": serviceId, "x-fla-insights-followup": "1" },
+      body: JSON.stringify({ window_size_hrs: 24, baseline_hours: 168, filters: {}, earliest_log_at: null,
+        end_time: new Date(end).toISOString(), detectors: ["region_latency", "request_size_anomaly"] }),
+    }));
+    expect(response?.status).toBe(200);
+    const result = await response!.json();
+    expect(result.baseline_hours).toBe(168);
+    expect(result.unevaluated_detectors.map((d: { id: string }) => d.id).sort())
+      .toEqual(["region_latency", "request_size_anomaly"]);
+    for (const detector of result.unevaluated_detectors) {
+      expect(detector).toMatchObject({ reason: "scan_budget", unit: "files", limit: 256 });
+      expect(detector.needed).toBeGreaterThan(256);
+    }
+    for (const card of result.insights) expect(card.summary).toContain("Not evaluated: this range needs more than 256 files");
+    expect(listed.files).toBeGreaterThan(256);
+    expect(listed.afterLimit).toBe(0);
+    expect(listed.calls).toBeLessThan(1 + chains * pagesPerChain);
+    expect(source.fetchRange).not.toHaveBeenCalled();
+    expect(source.fetchFile).not.toHaveBeenCalled();
+  });
+
   it("answers Insights availability from the log field settings, reading no files", async () => {
     const entries = Array.from({ length: 3 }, (_, i) => {
       const bytes = wideFile(i);

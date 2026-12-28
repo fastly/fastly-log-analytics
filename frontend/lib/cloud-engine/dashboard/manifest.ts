@@ -16,6 +16,8 @@ export type ManifestFile = {
 export type Manifest = {
   files: ManifestFile[];
   complete: boolean;
+  /** Listing stopped, incomplete, because it already held more files than its caller's `maxFiles`. */
+  overLimit?: boolean;
   catalogGeneration?: number;
   /** Inline summary listing returned for `summaryRange` when requested. */
   summaryFiles?: ManifestFile[];
@@ -158,6 +160,9 @@ type Listing = Manifest & { hint: CacheHint | null };
 /** A listing cursor the server no longer holds, or a commit changed catalog_generation; restarts up to 3 attempts. */
 class CursorExpired extends Error {}
 
+/** The listing already holds more files than its caller can read. */
+class OverFileLimit extends Error {}
+
 async function listPages(
   fetchJson: FetchJson,
   from: string,
@@ -168,6 +173,7 @@ async function listPages(
   includeSummaries?: boolean,
   budget?: ManifestBudget,
   fresh = false,
+  maxFiles = Infinity,
 ): Promise<Listing> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
@@ -181,6 +187,7 @@ async function listPages(
         includeSummaries,
         budget,
         fresh,
+        maxFiles,
       );
     } catch (error) {
       if (!(error instanceof CursorExpired)) throw error;
@@ -208,6 +215,7 @@ async function listOnce(
   includeSummaries?: boolean,
   budget?: ManifestBudget,
   fresh = false,
+  maxFiles = Infinity,
 ): Promise<Listing> {
   const files = new Map<string, ManifestFile>();
   let hint: CacheHint | null | undefined;
@@ -255,6 +263,7 @@ async function listOnce(
       throw new CursorExpired(cause.message, { cause });
     }
     for (const file of body.files) files.set(file.key, file);
+    if (files.size > maxFiles) throw new OverFileLimit();
     // Catalog pages always carry `summary_files`, empty unless requested.
     if (includeSummaries && Array.isArray(body.summary_files)) {
       summariesIncluded = true;
@@ -291,10 +300,11 @@ async function listOnce(
     }
   };
 
-  const first = await fetchPage(null, signal);
-  const forks = forkable && Array.isArray(first.forks) ? first.forks : [];
-  if (forks.length > 0 && !first.next_cursor) {
-    // A failed chain stops its siblings: the listing fails or restarts as a whole.
+  const pageAll = async (): Promise<void> => {
+    const first = await fetchPage(null, signal);
+    const forks = forkable && Array.isArray(first.forks) ? first.forks : [];
+    if (forks.length === 0 || first.next_cursor) return follow(first, signal);
+    // A failed chain stops its siblings: the listing fails, stops or restarts as a whole.
     const siblings = new AbortController();
     const stop = () => siblings.abort(signal?.reason);
     signal?.addEventListener("abort", stop, { once: true });
@@ -314,12 +324,19 @@ async function listOnce(
     } finally {
       signal?.removeEventListener("abort", stop);
     }
-  } else {
-    await follow(first, signal);
+  };
+
+  let overLimit = false;
+  try {
+    await pageAll();
+  } catch (error) {
+    if (!(error instanceof OverFileLimit)) throw error;
+    overLimit = true;
   }
   return {
     files: [...files.values()],
-    complete: true,
+    complete: !overLimit,
+    ...(overLimit ? { overLimit } : {}),
     hint: hint ?? null,
     ...(catalogGeneration !== undefined
       ? { catalogGeneration: manifestGeneration(catalogGeneration) }
@@ -373,6 +390,7 @@ async function fetchSnapshot(
   includeSummaries?: boolean,
   budget?: ManifestBudget,
   fresh = false,
+  maxFiles?: number,
 ): Promise<Manifest> {
   const cacheable =
     (!dataset || dataset === "request") && (!view || view === "raw");
@@ -570,7 +588,10 @@ async function fetchSnapshot(
       view,
       undefined,
       budget,
+      false,
+      maxFiles,
     );
+    if (tail.overLimit) return tail;
     if (
       tail.hint &&
       tail.hint.gen === kept.gen &&
@@ -598,12 +619,14 @@ async function fetchSnapshot(
     includeSummaries,
     budget,
     fresh,
+    maxFiles,
   );
   if (listing.complete && baseIdentity === catalogBaseIdentity(fetchJson))
     remember(listing.hint, listing.files, fromMs, toMs, scopeKey);
   return {
     files: listing.files,
     complete: listing.complete,
+    ...(listing.overLimit ? { overLimit: true } : {}),
     ...(listing.catalogGeneration !== undefined
       ? { catalogGeneration: listing.catalogGeneration }
       : {}),
@@ -616,6 +639,10 @@ async function fetchSnapshot(
   };
 }
 
+/**
+ * With `maxFiles`, a raw listing that turns out to hold more files than that
+ * stops there and comes back incomplete with `overLimit` set.
+ */
 export async function fetchManifest(
   fetchJson: FetchJson,
   from: string,
@@ -624,6 +651,7 @@ export async function fetchManifest(
   dataset?: string,
   view?: ListView,
   includeSummaries?: boolean,
+  maxFiles?: number,
 ): Promise<Manifest> {
   const readIdentity = catalogReadIdentity(fetchJson);
   return fetchCatalogManifest(
@@ -646,7 +674,9 @@ export async function fetchManifest(
         includeSummaries,
         budget,
         fresh,
+        maxFiles,
       ),
+    maxFiles,
   );
 }
 

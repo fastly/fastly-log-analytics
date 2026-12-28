@@ -1,11 +1,10 @@
 use super::{
     keys::Unit,
     merge::{
-        group_index, merge_cell, Acc, Cell, EdgeSegments, FieldAcc, FieldVal, GroupAcc, GroupRows,
-        JoinHead, Op, PivotAcc, SampleRow, SessionKey, ShieldJoin, EDGE_DENSE_THRESHOLD,
-        EDGE_SEGMENTS, EDGE_SEGMENT_CAP, GROUPS, MAX_EDGE_PREFIXES, OV_COLS, PENDING_ROUTES,
-        SESSION_COLS, TS_COLS,
+        group_index, merge_cell, Acc, Cell, FieldAcc, FieldVal, GroupAcc, GroupRows, Op, PivotAcc,
+        SampleRow, SessionKey, GROUPS, OV_COLS, PENDING_ROUTES, SESSION_COLS, TS_COLS,
     },
+    shield_join::{JoinWindow, Legs, ShieldJoin, HELD_LEG_BYTES, MAX_HELD_LEGS},
 };
 use crate::ingest::{
     convert::FastMap,
@@ -468,62 +467,43 @@ pub(super) fn unreadable(error: &str) -> bool {
 }
 
 /// Bump when encoded state or fixed processing semantics change outside [`Fold::layout`].
-pub(super) const PARTIAL_VERSION: u32 = 12;
+pub(super) const PARTIAL_VERSION: u32 = 13;
+
+/// Legs written or read at a time.
+const LEG_CHUNK: usize = 512;
 
 impl ShieldJoin {
     pub(super) fn encode(join: Option<&Self>, out: &mut impl PartialSink) -> Result<(), String> {
         let Some(join) = join else {
             return out.put(&[0]);
         };
-        out.put(&[if join.head.is_some() { 3 } else { 2 }])?;
-        Acc::put_i64(out, join.settled_before)?;
-        Acc::put_u32(out, join.edges.count as u32)?;
-        if join.edges.count > 0 {
-            match &join.edges.segments {
-                EdgeSegments::Sparse(map) => {
-                    debug_assert!(map.len() < EDGE_DENSE_THRESHOLD);
-                    out.put(&[0])?;
-                    out.put(&(map.len() as u16).to_le_bytes())?;
-                    for (&seg, entries) in map {
-                        debug_assert!(!entries.is_empty() && entries.len() <= EDGE_SEGMENT_CAP);
-                        out.put(&seg.to_le_bytes())?;
-                        out.put(&[entries.len() as u8])?;
-                        out.put(entries.as_flattened())?;
-                    }
-                }
-                EdgeSegments::Dense(dense) => {
-                    out.put(&[1])?;
-                    let mut lens = vec![0u8; EDGE_SEGMENTS];
-                    for (len, entries) in lens.iter_mut().zip(dense) {
-                        debug_assert!(entries.len() <= EDGE_SEGMENT_CAP);
-                        *len = entries.len() as u8;
-                    }
-                    out.put(&lens)?;
-                    for entries in dense {
-                        if !entries.is_empty() {
-                            out.put(entries.as_flattened())?;
-                        }
-                    }
-                }
-            }
-        }
-        Self::encode_legs(&join.windows, out)?;
-        if let Some(head) = &join.head {
-            Acc::put_i64(out, head.first)?;
-            Self::encode_legs(&head.legs, out)?;
+        out.put(&[1 | u8::from(join.follows) << 1 | u8::from(join.lost) << 2])?;
+        Self::encode_legs(&join.early, out)?;
+        Acc::put_u32(out, join.windows.len() as u32)?;
+        for (&start, window) in &join.windows {
+            Acc::put_i64(out, start)?;
+            Self::encode_legs(&window.edges, out)?;
+            Self::encode_legs(&window.shields, out)?;
         }
         Ok(())
     }
 
-    fn encode_legs(
-        windows: &BTreeMap<i64, Vec<u8>>,
-        out: &mut impl PartialSink,
-    ) -> Result<(), String> {
-        Acc::put_u32(out, windows.len() as u32)?;
-        for (&ts, data) in windows {
-            Acc::put_i64(out, ts)?;
-            Acc::put_u32(out, data.len() as u32)?;
-            out.put(data)?;
+    /// By column, which compresses the POPs and times.
+    fn encode_legs(legs: &Legs, out: &mut impl PartialSink) -> Result<(), String> {
+        Acc::put_u32(out, legs.len() as u32)?;
+        let mut bytes = [0; LEG_CHUNK * 8];
+        for ids in legs.ids.chunks(LEG_CHUNK) {
+            for (to, id) in bytes.chunks_exact_mut(8).zip(ids) {
+                to.copy_from_slice(&id.to_le_bytes());
+            }
+            out.put(&bytes[..ids.len() * 8])?;
+        }
+        out.put(legs.pops.as_flattened())?;
+        for us in legs.us.chunks(LEG_CHUNK) {
+            for (to, us) in bytes.chunks_exact_mut(4).zip(us) {
+                to.copy_from_slice(&us.to_le_bytes());
+            }
+            out.put(&bytes[..us.len() * 4])?;
         }
         Ok(())
     }
@@ -1053,25 +1033,34 @@ impl Acc {
                 let bytes = self.read_temp(len)?;
                 Hll::from_bytes(bytes).ok_or_else(|| "partial_unreadable:hll".to_string())
             }
-            fn legs(&mut self) -> Result<BTreeMap<i64, Vec<u8>>, String> {
-                let mut windows = BTreeMap::new();
-                let mut remaining = summary::SHIELD_JOIN_LIMIT;
-                for _ in 0..self.u32()? {
-                    let ts = self.i64()?;
-                    let n = self.u32()? as usize;
-                    if n == 0
-                        || n > remaining
-                        || !n.is_multiple_of(summary::SHIELD_LEG_BYTES)
-                        || windows.contains_key(&ts)
-                    {
-                        return Err("partial_unreadable:shield_legs".to_string());
-                    }
-                    let mut bytes = vec![0; n];
-                    self.read_exact_slice(&mut bytes)?;
-                    windows.insert(ts, bytes);
-                    remaining -= n;
+            /// At most `left` legs, which it counts down.
+            fn legs(&mut self, left: &mut usize) -> Result<Legs, String> {
+                let n = self.u32()? as usize;
+                if n > *left || n > self.remaining / HELD_LEG_BYTES {
+                    return Err("partial_unreadable:shield_legs".to_string());
                 }
-                Ok(windows)
+                *left -= n;
+                let mut legs = Legs {
+                    ids: Vec::with_capacity(n),
+                    pops: vec![[0; 3]; n],
+                    us: Vec::with_capacity(n),
+                };
+                let mut bytes = [0; LEG_CHUNK * 8];
+                while legs.ids.len() < n {
+                    let chunk = &mut bytes[..(n - legs.ids.len()).min(LEG_CHUNK) * 8];
+                    self.read_exact_slice(chunk)?;
+                    let ids = chunk.as_chunks::<8>().0;
+                    legs.ids
+                        .extend(ids.iter().map(|&id| u64::from_le_bytes(id)));
+                }
+                self.read_exact_slice(legs.pops.as_flattened_mut())?;
+                while legs.us.len() < n {
+                    let chunk = &mut bytes[..(n - legs.us.len()).min(LEG_CHUNK) * 4];
+                    self.read_exact_slice(chunk)?;
+                    let us = chunk.as_chunks::<4>().0;
+                    legs.us.extend(us.iter().map(|&us| u32::from_le_bytes(us)));
+                }
+                Ok(legs)
             }
             fn finish(&mut self) -> Result<(), String> {
                 if self.remaining != 0 {
@@ -1371,112 +1360,28 @@ impl Acc {
 
         let join = match cur.u8()? {
             0 => None,
-            tag @ (2 | 3) if self.step == summary::SERIES_STEP_MS => {
+            tag @ 1..=7 if tag & 1 == 1 && self.step == summary::SERIES_STEP_MS => {
+                let mut left = MAX_HELD_LEGS;
                 let mut join = ShieldJoin {
-                    settled_before: cur.i64()?,
+                    follows: tag & 2 != 0,
+                    lost: tag & 4 != 0,
+                    early: cur.legs(&mut left)?,
                     ..Default::default()
                 };
-                let count = cur.u32()? as usize;
-                if count > MAX_EDGE_PREFIXES {
-                    return Err("partial_unreadable:shield_edges_max".to_string());
-                }
-                if count > cur.remaining / 5 {
-                    return Err("partial_unreadable:shield_edges_remaining".to_string());
-                }
-                if count > 0 {
-                    match cur.u8()? {
-                        0 => {
-                            let non_empty = usize::from(u16::from_le_bytes(cur.read_array()?));
-                            if non_empty == 0 || non_empty >= EDGE_DENSE_THRESHOLD {
-                                return Err("partial_unreadable:shield_edges_sparse".to_string());
-                            }
-                            if non_empty > cur.remaining / 8 {
-                                return Err("partial_unreadable:shield_edges_remaining".to_string());
-                            }
-                            let mut map =
-                                FastMap::with_capacity_and_hasher(non_empty, Default::default());
-                            for _ in 0..non_empty {
-                                let seg = u16::from_le_bytes(cur.read_array()?);
-                                if usize::from(seg) >= EDGE_SEGMENTS {
-                                    return Err("partial_unreadable:shield_edges_seg".to_string());
-                                }
-                                let len = usize::from(cur.u8()?);
-                                if len == 0 || len > EDGE_SEGMENT_CAP {
-                                    return Err(
-                                        "partial_unreadable:shield_edges_seg_cap".to_string()
-                                    );
-                                }
-                                if join.edges.count + len > count {
-                                    return Err(
-                                        "partial_unreadable:shield_edges_overflow".to_string()
-                                    );
-                                }
-                                if map.contains_key(&seg) {
-                                    return Err(
-                                        "partial_unreadable:shield_edges_dup_seg".to_string()
-                                    );
-                                }
-                                let mut entries = vec![[0; 5]; len];
-                                cur.read_exact_slice(entries.as_flattened_mut())?;
-                                join.edges.count += len;
-                                map.insert(seg, entries);
-                            }
-                            if join.edges.count != count {
-                                return Err("partial_unreadable:shield_edges_mismatch".to_string());
-                            }
-                            join.edges.segments = EdgeSegments::Sparse(map);
-                        }
-                        1 => {
-                            let mut lens = vec![0u8; EDGE_SEGMENTS];
-                            cur.read_exact_slice(&mut lens)?;
-                            let mut non_empty = 0usize;
-                            let mut total = 0usize;
-                            for &raw_len in &lens {
-                                let len = usize::from(raw_len);
-                                if len > EDGE_SEGMENT_CAP {
-                                    return Err(
-                                        "partial_unreadable:shield_edges_seg_cap".to_string()
-                                    );
-                                }
-                                if len > 0 {
-                                    non_empty += 1;
-                                    total = total
-                                        .checked_add(len)
-                                        .filter(|&sum| sum <= count)
-                                        .ok_or_else(|| {
-                                            "partial_unreadable:shield_edges_overflow".to_string()
-                                        })?;
-                                }
-                            }
-                            if non_empty < EDGE_DENSE_THRESHOLD {
-                                return Err("partial_unreadable:shield_edges_dense".to_string());
-                            }
-                            if total != count {
-                                return Err("partial_unreadable:shield_edges_mismatch".to_string());
-                            }
-                            let mut dense = Vec::with_capacity(EDGE_SEGMENTS);
-                            for raw_len in lens {
-                                let len = usize::from(raw_len);
-                                if len == 0 {
-                                    dense.push(Vec::new());
-                                    continue;
-                                }
-                                let mut entries = vec![[0; 5]; len];
-                                cur.read_exact_slice(entries.as_flattened_mut())?;
-                                dense.push(entries);
-                            }
-                            join.edges.count = total;
-                            join.edges.segments = EdgeSegments::Dense(dense);
-                        }
-                        _ => return Err("partial_unreadable:shield_edges_mode".to_string()),
+                for _ in 0..cur.u32()? {
+                    let start = cur.i64()?;
+                    if join
+                        .windows
+                        .last_key_value()
+                        .is_some_and(|(&s, _)| s >= start)
+                    {
+                        return Err("partial_unreadable:shield_windows".to_string());
                     }
-                }
-                join.windows = cur.legs()?;
-                if tag == 3 {
-                    join.head = Some(JoinHead {
-                        first: cur.i64()?,
-                        legs: cur.legs()?,
-                    });
+                    let window = JoinWindow {
+                        edges: cur.legs(&mut left)?,
+                        shields: cur.legs(&mut left)?,
+                    };
+                    join.windows.insert(start, window);
                 }
                 Some(join)
             }
@@ -1939,29 +1844,17 @@ mod tests {
         }
     }
 
-    fn make_hour_with_edges(dense: bool) -> Acc {
+    fn make_hour_with_join() -> Acc {
         let mut acc = Acc::new(Unit::Hour);
         acc.sources = 1;
-        let mut join = ShieldJoin {
-            settled_before: 60_000,
-            head: Some(JoinHead {
-                first: 60_000,
-                legs: BTreeMap::from([(60_000, vec![1u8; summary::SHIELD_LEG_BYTES])]),
-            }),
-            ..Default::default()
-        };
-        if dense {
-            let mut segments = vec![Vec::new(); EDGE_SEGMENTS];
-            for (seg, slot) in segments.iter_mut().enumerate().take(EDGE_DENSE_THRESHOLD) {
-                slot.push([seg as u8, (seg >> 8) as u8, 1, 2, 0]);
-            }
-            join.edges.count = EDGE_DENSE_THRESHOLD;
-            join.edges.segments = EdgeSegments::Dense(segments);
-        } else {
-            let mut map = FastMap::default();
-            map.insert(7u16, vec![[7, 0, 1, 2, 0], [7, 0, 3, 4, 0]]);
-            join.edges.count = 2;
-            join.edges.segments = EdgeSegments::Sparse(map);
+        let mut join = ShieldJoin::following();
+        for start in [60_000, 120_000] {
+            join.push(
+                start,
+                &[1; summary::SHIELD_LEG_BYTES],
+                &mut GroupAcc::default(),
+            )
+            .expect("push");
         }
         acc.shield_join = Some(join);
         acc
@@ -2002,60 +1895,51 @@ mod tests {
     }
 
     #[test]
-    fn multipart_v12_roundtrips_and_torn_part_reports_zstd_read() {
-        for dense in [false, true] {
-            let mut acc = make_hour_with_edges(dense);
-            fill_pseudo_random_urls(&mut acc, 0, 40_000);
-            let packed = acc.encode_packed_ref(PARTIAL_PART_LIMIT).expect("pack");
-            assert_eq!(packed.len(), 2);
-            let expected_edges = acc.shield_join.as_ref().expect("join").edges.count;
-            let decoded =
-                Acc::decode_packed_partial(packed.clone(), Unit::Hour).expect("decode multipart");
-            assert_eq!(
-                decoded.shield_join.as_ref().expect("join").edges.count,
-                expected_edges
-            );
-            assert!(decoded.shield_join.as_ref().expect("join").head.is_some());
-            assert_eq!(
-                decoded.groups[group_index("urls").expect("urls")]["url"]
-                    .values
-                    .len(),
-                40_000
-            );
+    fn multipart_v13_roundtrips_and_torn_part_reports_zstd_read() {
+        let mut acc = make_hour_with_join();
+        fill_pseudo_random_urls(&mut acc, 0, 40_000);
+        let packed = acc.encode_packed_ref(PARTIAL_PART_LIMIT).expect("pack");
+        assert_eq!(packed.len(), 2);
+        let decoded =
+            Acc::decode_packed_partial(packed.clone(), Unit::Hour).expect("decode multipart");
+        assert_eq!(decoded.shield_join, acc.shield_join);
+        assert_eq!(
+            decoded.groups[group_index("urls").expect("urls")]["url"]
+                .values
+                .len(),
+            40_000
+        );
 
-            if !dense {
-                fill_pseudo_random_urls(&mut acc, 40_000, 200);
-                let rebuilt = acc
-                    .encode_packed_owned(PARTIAL_PART_LIMIT)
-                    .expect("repack rebuilt");
-                assert_eq!(rebuilt.len(), 2);
-                assert_ne!(rebuilt[1], packed[1]);
-                let torn = vec![packed[0].clone(), rebuilt[1].clone()];
-                let err = match Acc::decode_packed_partial(torn, Unit::Hour) {
-                    Ok(_) => panic!("expected torn multipart partial to fail"),
-                    Err(err) => err,
-                };
-                assert_eq!(err, "partial_unreadable:parts_tag");
-                let mut legacy_head = vec![0u8; PACKED_LEGACY_HEAD];
-                legacy_head[..PACKED_LEGACY_MAGIC.len()].copy_from_slice(PACKED_LEGACY_MAGIC);
-                legacy_head[5..9].copy_from_slice(&(2u32).to_le_bytes());
-                let parsed_v5 = parse_packed_header(&packed[0]).expect("parse v5");
-                legacy_head[9..17].copy_from_slice(&parsed_v5.raw_len.to_le_bytes());
-                legacy_head.extend_from_slice(&packed[0][parsed_v5.head_len..]);
-                // Corrupt the zstd frame header magic so decoding deterministically reports zstd_read_*.
-                legacy_head[PACKED_LEGACY_HEAD] ^= 0xff;
-                let legacy_torn = vec![legacy_head, rebuilt[1].clone()];
-                let legacy_err = match Acc::decode_packed_partial(legacy_torn, Unit::Hour) {
-                    Ok(_) => panic!("expected torn legacy multipart partial to fail"),
-                    Err(err) => err,
-                };
-                assert!(
-                    legacy_err.starts_with("partial_unreadable:zstd_read_"),
-                    "{legacy_err}"
-                );
-                assert_eq!(crate::admin::safe_stage_error_code(&legacy_err), legacy_err);
-            }
-        }
+        fill_pseudo_random_urls(&mut acc, 40_000, 200);
+        let rebuilt = acc
+            .encode_packed_owned(PARTIAL_PART_LIMIT)
+            .expect("repack rebuilt");
+        assert_eq!(rebuilt.len(), 2);
+        assert_ne!(rebuilt[1], packed[1]);
+        let torn = vec![packed[0].clone(), rebuilt[1].clone()];
+        let err = match Acc::decode_packed_partial(torn, Unit::Hour) {
+            Ok(_) => panic!("expected torn multipart partial to fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err, "partial_unreadable:parts_tag");
+        let mut legacy_head = vec![0u8; PACKED_LEGACY_HEAD];
+        legacy_head[..PACKED_LEGACY_MAGIC.len()].copy_from_slice(PACKED_LEGACY_MAGIC);
+        legacy_head[5..9].copy_from_slice(&(2u32).to_le_bytes());
+        let parsed_v5 = parse_packed_header(&packed[0]).expect("parse v5");
+        legacy_head[9..17].copy_from_slice(&parsed_v5.raw_len.to_le_bytes());
+        legacy_head.extend_from_slice(&packed[0][parsed_v5.head_len..]);
+        // Corrupt the zstd frame header magic so decoding deterministically reports zstd_read_*.
+        legacy_head[PACKED_LEGACY_HEAD] ^= 0xff;
+        let legacy_torn = vec![legacy_head, rebuilt[1].clone()];
+        let legacy_err = match Acc::decode_packed_partial(legacy_torn, Unit::Hour) {
+            Ok(_) => panic!("expected torn legacy multipart partial to fail"),
+            Err(err) => err,
+        };
+        assert!(
+            legacy_err.starts_with("partial_unreadable:zstd_read_"),
+            "{legacy_err}"
+        );
+        assert_eq!(crate::admin::safe_stage_error_code(&legacy_err), legacy_err);
     }
 
     #[test]

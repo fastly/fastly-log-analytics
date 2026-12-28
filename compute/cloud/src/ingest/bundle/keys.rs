@@ -187,6 +187,16 @@ pub fn hour_bundle_key(hour_prefix: &str, hour_start: i64, windows: &[String]) -
     )
 }
 
+/// The last requests of the hour from `hour_start`, for the next hour's shield join. The
+/// `partial=` folder keeps this mutable object out of the CDN cache; its file name keeps it out
+/// of the hour's partials.
+pub(super) fn hour_end_key(window_prefix: &str, hour_start: i64) -> String {
+    format!(
+        "{window_prefix}{}partial=edges/last.bin",
+        crate::ingest::hour_dir(hour_start)
+    )
+}
+
 /// The open-hour partial bundle covering `windows` up to `end_ms` (milliseconds).
 pub fn open_bundle_key(
     hour_prefix: &str,

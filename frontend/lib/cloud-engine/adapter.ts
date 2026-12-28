@@ -1851,7 +1851,7 @@ async function prepareCloudScan(
     serviceId: decodedServiceId, customFields,
     ...insights ? { projection: {
       columns: insightScanColumns(filters, detectors),
-      ...(isBoundedFollowUp || hasFilterValues(filters) ? { maxFiles: FOLLOWUP_MAX_FILES } : {}),
+      ...(isBoundedFollowUp || hasFilterValues(filters) ? { maxFiles: FOLLOWUP_MAX_FILES, stopListingAtMaxFiles: true } : {}),
       ...request.headers.get("x-fla-cloud-prefetch") === "1" ? { maxBytes: PREFETCH_PROJECTION_BYTES } : {},
       ...isBoundedFollowUp ? {
         maxBytes: Math.min(FOLLOWUP_PROJECTION_BYTES, followUpBudget?.remaining ?? FOLLOWUP_PROJECTION_BYTES),
