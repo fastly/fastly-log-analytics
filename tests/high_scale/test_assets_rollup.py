@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -570,7 +570,8 @@ def test_assets_memo_key_separates_flag_state(monkeypatch: pytest.MonkeyPatch) -
     assert cov_sql.count(ASSETS_DIMS_TABLE) == 1
     assert cov_sql.count("request_aggregates") == 1
     assert cov_sql.count("high_scale_batch_publications") == 4
-    assert "LIMIT 1" in cov_sql
+    assert "pending_hotspot_buckets" in cov_sql
+    assert f"groupUniqArray({hs_service._ASSETS_MAX_UNCOVERED_MINUTES + 1})(" in cov_sql
     assert "kind = 'dim' AND out_requests > 0" in combined_calls[0]
     assert hs_service.visible_publication_fence_sql("assets_dims") in cov_sql
     assert hs_service.visible_publication_fence_sql("assets_hotspots") in cov_sql
@@ -693,7 +694,7 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
     assert any("assets:rollup_combined" in s for s in client.calls)
     assert not any("assets:combined" in s for s in client.calls)
 
-    # Recent pending assets_hotspots batch with rows in the query window forces fallback.
+    # Recent pending assets_hotspots batch with rows in the query window excludes only that minute via raw gap fill.
     in_window_hs_bid = str(uuid4())
     sess.query(
         f"INSERT INTO high_scale_batch_publications VALUES ('{in_window_hs_bid}', '{_SVC}', 'assets_hotspots', "
@@ -704,9 +705,20 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
         f"'large', '/inflight.js', 200, 'JavaScript/CSS', 1, 20000, 0.0, 0, 1, '{in_window_hs_bid}', 'visible')"
     )
     _clear_assets_memo()
+    monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_READ", raising=False)
+    raw_pending = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z"
+    )
+    _clear_assets_memo()
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
     client.calls.clear()
-    hs_service.assets_aggregates(svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z")
-    assert any("assets:combined" in s for s in client.calls)
+    rollup_pending = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z"
+    )
+    assert any("assets:rollup_combined" in s for s in client.calls)
+    assert not any("assets:combined" in s for s in client.calls)
+    assert _normalized_payload(rollup_pending) == _normalized_payload(raw_pending)
+    assert "/inflight.js" not in {row.url for row in rollup_pending.large_uncompressed_assets}
 
     # Stale abandoned pending assets_hotspots batch in window ages out without exposing its rows.
     sess.query("TRUNCATE TABLE high_scale_batch_publications")
@@ -1009,3 +1021,58 @@ def test_assets_rollup_uncovered_cap_and_fail_closed(monkeypatch: pytest.MonkeyP
         res, calls = _run_cov(bad_cov)
         assert res is None
         assert not any("assets:rollup_combined" in s for s in calls)
+
+
+def test_assets_rollup_excludes_pending_hotspot_buckets_instead_of_full_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
+    start_dt = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    end_dt = datetime(2026, 12, 20, 11, 0, tzinfo=UTC)
+    pending_min = "2026-12-20T10:15:00Z"
+    uncovered_min = "2026-12-20T10:16:00Z"
+
+    def _run_cov(cov_row: dict[str, Any]) -> tuple[Any, list[str]]:
+        calls: list[str] = []
+
+        def _handler(sql: str, _params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            calls.append(sql)
+            if "assets:rollup_coverage" in sql:
+                return [cov_row]
+            return []
+
+        client = SimpleNamespace(execute=_handler, _http=SimpleNamespace(_transport=object()))
+        svc = make_ch_test_service(client, _SVC, b"")
+        return hs_service._assets_rollup_rows(svc, start_dt, end_dt), calls
+
+    ok_res, ok_calls = _run_cov(
+        {
+            "dim_rows": 10,
+            "dim_legacy": 0,
+            "hs_legacy": 0,
+            "uncovered_minutes": 1,
+            "uncovered_buckets": [uncovered_min],
+            "pending_hotspot_buckets": [pending_min],
+        }
+    )
+    assert ok_res == ([], [])
+    assert "PREWHERE updated_at >= now() - INTERVAL 300 SECOND" in ok_calls[0]
+    assert "pending_hotspot_buckets" in ok_calls[0]
+    combined = next(s for s in ok_calls if "assets:rollup_combined" in s)
+    assert "2026-12-20 10:15:00" in combined
+    assert "2026-12-20 10:17:00" in combined
+
+    cap = hs_service._ASSETS_MAX_UNCOVERED_MINUTES
+    cap_buckets = [(start_dt + timedelta(minutes=i)).strftime("%Y-%m-%dT%H:%M:%SZ") for i in range(cap + 1)]
+    too_many_res, too_many_calls = _run_cov(
+        {
+            "dim_rows": 10,
+            "dim_legacy": 0,
+            "hs_legacy": 0,
+            "uncovered_minutes": 1,
+            "uncovered_buckets": [cap_buckets[0]],
+            "pending_hotspot_buckets": cap_buckets[1:],
+        }
+    )
+    assert too_many_res is None
+    assert not any("assets:rollup_combined" in s for s in too_many_calls)

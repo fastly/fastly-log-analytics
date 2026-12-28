@@ -129,6 +129,21 @@ def query_logs(service_id: str, sql: str, params: dict | tuple = ()) -> list[dic
         raise HTTPException(status_code=400, detail={"error": redact_error_text(e)})
 
 
+_ORIG_QUERY_LOGS = query_logs
+
+
+def _is_real_scoring_ch(service_id: str) -> bool:
+    if query_logs is not _ORIG_QUERY_LOGS:
+        return False
+    from backend.core.clickhouse import get_clickhouse_client
+    from backend.high_scale._common import is_real_clickhouse_client
+    from backend.high_scale.ingest_controller import get_high_scale_service_registry
+
+    hs = get_high_scale_service_registry().resolve(service_id)
+    client = hs.client if hs is not None and getattr(hs, "client", None) is not None else get_clickhouse_client()
+    return client is not None and is_real_clickhouse_client(client)
+
+
 def _scoring_src_table_and_where(src: str) -> tuple[str, str] | None:
     if not src.startswith("(SELECT ") or not src.endswith(")"):
         return None
@@ -141,7 +156,7 @@ def _scoring_src_table_and_where(src: str) -> tuple[str, str] | None:
 
 
 def _with_src_prewhere(src: str, *clauses: str) -> str:
-    """Push cheap raw prefilters into the request-fact table PREWHERE."""
+    """Push cheap raw prefilters into the request-fact table PREWHERE ahead of the batch fence."""
     if not clauses or not src.startswith("(SELECT ") or not src.endswith(")"):
         return src
     for table_name in (REQUEST_FACTS_V2_TABLE, "request_facts"):
@@ -151,6 +166,9 @@ def _with_src_prewhere(src: str, *clauses: str) -> str:
             head = src[:idx]
             inner_where = src[idx + len(marker) : -1]
             extra = " AND ".join(clauses)
+            svc_prefix = "service_id={service_id:String} AND "
+            if inner_where.startswith(svc_prefix):
+                return f"{head} FROM {table_name} PREWHERE {svc_prefix}{extra} AND {inner_where[len(svc_prefix) :]})"
             return f"{head} FROM {table_name} PREWHERE {inner_where} AND {extra})"
     return src
 
@@ -239,6 +257,7 @@ _ANALYTICS_TTL_SEC = 20.0
 _analytics_cache: _BoundedTTLCache = _BoundedTTLCache(maxsize=1000, ttl_seconds=_ANALYTICS_TTL_SEC)
 _analytics_cache_lock = threading.Lock()
 _inflight: dict[tuple, list[Any]] = {}
+_composite_inflight: dict[tuple, threading.Event] = {}
 
 
 def _finalize_cached(value, *, is_cached: bool) -> object:
@@ -1100,11 +1119,93 @@ def _composite_aggregates_rows(
         is_v2 = src_table == REQUEST_FACTS_V2_TABLE
         if not (need_dist or need_comp or need_lat_health or need_reasons):
             return []
+        score_present = "isNotNull(`_cf_edge_score`)" if is_v2 else "custom_fields['edge_score'] != ''"
+        comp_col = "`_cf_edge_cookie_compliance`" if is_v2 else "custom_fields['edge_cookie_compliance']"
+        reason_col = "`_cf_edge_score_reason`" if is_v2 else "custom_fields['edge_score_reason']"
+        rtt_col = "`_cf_edge_score_rtt_us`" if is_v2 else "custom_fields['edge_score_rtt_us']"
+        exec_col = "`_cf_edge_score_exec_us`" if is_v2 else "custom_fields['edge_score_exec_us']"
+        # Skip per-row scoring expressions and aggregation states when no rows carry scoring columns.
+        if _is_real_scoring_ch(service_id):
+            cheap_preds = ["service_id={service_id:String}"]
+            inner_ts = re.sub(r"\btimestamp\b", "event_timestamp", ts_pred) if ts_pred else ""
+            if inner_ts and inner_ts not in cheap_preds:
+                cheap_preds.append(f"({inner_ts})")
+            probe_parts: list[str] = []
+            if need_dist or need_lat_health or need_reasons:
+                probe_parts.append(f"countIf({score_present}) AS s_cnt")
+            if need_comp:
+                probe_parts.append(f"countIf({comp_col} != '') AS c_cnt")
+            if need_lat_health or need_reasons:
+                probe_parts.append(f"countIf({reason_col} != '') AS r_cnt")
+            if need_lat_health and has_rtt:
+                rtt_present = f"isNotNull({rtt_col})" if is_v2 else f"{rtt_col} != ''"
+                probe_parts.append(f"countIf({rtt_present}) AS rtt_cnt")
+            if need_lat_health and has_exec:
+                exec_present = f"isNotNull({exec_col})" if is_v2 else f"{exec_col} != ''"
+                probe_parts.append(f"countIf({exec_present}) AS exec_cnt")
+            probe_rows = query_logs(
+                service_id,
+                f"/* scoring:composite_probe */ SELECT {', '.join(probe_parts)} "
+                f"FROM {src_table} PREWHERE {' AND '.join(cheap_preds)}",
+            )
+            if probe_rows and all(int(probe_rows[0].get(k) or 0) == 0 for k in probe_rows[0]):
+                if not need_lat_health:
+                    return []
+                edge_pred = "ifNull(`_cf_edge` = 1, 0)" if is_v2 else "(lower(custom_fields['edge']) IN ('1', 'true'))"
+                bkt_rows = query_logs(
+                    service_id,
+                    f"/* scoring:composite */ SELECT {lat_fn}(event_timestamp) AS lat_bucket, count() AS total_count "
+                    f"FROM {src_table} PREWHERE {inner_where} AND {edge_pred} "
+                    f"GROUP BY lat_bucket ORDER BY lat_bucket",
+                )
+                out_fast: list[dict[str, Any]] = []
+                total_edge = 0
+                for r in bkt_rows:
+                    cnt = int(r.get("total_count") or 0)
+                    if cnt <= 0:
+                        continue
+                    total_edge += cnt
+                    entry: dict[str, Any] = {
+                        "g_dist": 1,
+                        "g_comp": 1,
+                        "g_lat": 0,
+                        "lat_bucket": r.get("lat_bucket"),
+                        "scored_count": 0,
+                        "fail_open_count": 0,
+                        "total_count": cnt,
+                    }
+                    if has_rtt:
+                        entry.update({"rtt_p50_us": None, "rtt_p95_us": None, "rtt_p99_us": None})
+                    if has_exec:
+                        entry.update({"lat_exec_p50_us": None, "lat_exec_p95_us": None})
+                    out_fast.append(entry)
+                summary: dict[str, Any] = {
+                    "g_dist": 1,
+                    "g_comp": 1,
+                    "g_lat": 1,
+                    "total_edge_rows": total_edge,
+                    "scored_rows": 0,
+                    "distinct_sids": 0,
+                    "avg_score": None,
+                    "p50_score": None,
+                    "p95_score": None,
+                    "max_score": None,
+                    "scorer_errors": 0,
+                    "l2_evaluated": 0,
+                    "l2_high_count": 0,
+                }
+                if has_rtt:
+                    summary.update({"rtt_p50_us": None, "rtt_p95_us": None, "rtt_p99_us": None, "rtt_max_us": None})
+                if has_exec:
+                    summary.update({"exec_p50_us": None, "exec_p95_us": None})
+                if need_reasons:
+                    summary["reason_map"] = ([], [])
+                out_fast.append(summary)
+                return out_fast
         prewhere_flags: list[str] = []
         inner_with: list[str] = []
         inner_select: list[str] = ["event_timestamp"]
         outer_where: list[str] = []
-        score_present = "isNotNull(`_cf_edge_score`)" if is_v2 else "custom_fields['edge_score'] != ''"
 
         if need_dist or need_lat_health or need_reasons:
             score_expr = (
@@ -1990,103 +2091,126 @@ def scoring_analytics_composite(
             t0 = _time.perf_counter()
             composite_timings: list[dict[str, Any]] = []
             collected_queries: list[dict[str, Any]] = []
-            with ThreadPoolExecutor(max_workers=len(agg_tasks)) as pool:
-                futs = {k: pool.submit(_run_task, fn) for k, fn in agg_tasks.items()}
-                agg_rows, agg_ms, agg_queries = futs["agg"].result()
-                _record_parent_queries(agg_queries)
-                collected_queries.extend(agg_queries)
-                composite_timings.append({"section": "agg", "time_ms": agg_ms})
-                eval_res: dict | None = None
-                eval_reason_res: dict | None = None
-                if "evaluation_pair" in futs:
-                    (eval_res, eval_reason_res, eval_timings), eval_pair_ms, eval_queries = futs[
-                        "evaluation_pair"
-                    ].result()
-                    _record_parent_queries(eval_queries)
-                    collected_queries.extend(eval_queries)
-                    composite_timings.extend(eval_timings)
-                    composite_timings.append({"section": "evaluation_pair", "time_ms": eval_pair_ms})
-                else:
-                    if "evaluation" in futs:
-                        eval_res, eval_ms, eval_queries = futs["evaluation"].result()
+            comp_inflight_key = (service_id, sh, win_disc, rt) if need_lat_health else None
+            comp_ev: threading.Event | None = None
+            comp_owns_ev = False
+            if comp_inflight_key is not None:
+                with _analytics_cache_lock:
+                    existing_ev = _composite_inflight.get(comp_inflight_key)
+                    if existing_ev is None:
+                        comp_ev = threading.Event()
+                        _composite_inflight[comp_inflight_key] = comp_ev
+                        comp_owns_ev = True
+            try:
+                with ThreadPoolExecutor(max_workers=len(agg_tasks)) as pool:
+                    futs = {k: pool.submit(_run_task, fn) for k, fn in agg_tasks.items()}
+                    agg_rows, agg_ms, agg_queries = futs["agg"].result()
+                    _record_parent_queries(agg_queries)
+                    collected_queries.extend(agg_queries)
+                    composite_timings.append({"section": "agg", "time_ms": agg_ms})
+                    eval_res: dict | None = None
+                    eval_reason_res: dict | None = None
+                    if "evaluation_pair" in futs:
+                        (eval_res, eval_reason_res, eval_timings), eval_pair_ms, eval_queries = futs[
+                            "evaluation_pair"
+                        ].result()
                         _record_parent_queries(eval_queries)
                         collected_queries.extend(eval_queries)
-                        composite_timings.append({"section": "evaluation", "time_ms": eval_ms})
-                    if "evaluation_per_reason" in futs:
-                        eval_reason_res, eval_reason_ms, eval_reason_queries = futs["evaluation_per_reason"].result()
-                        _record_parent_queries(eval_reason_queries)
-                        collected_queries.extend(eval_reason_queries)
-                        composite_timings.append({"section": "evaluation_per_reason", "time_ms": eval_reason_ms})
-                l2_res: dict | None = None
-                if "l2_enforce" in futs:
-                    l2_res, l2_ms, l2_queries = futs["l2_enforce"].result()
-                    _record_parent_queries(l2_queries)
-                    collected_queries.extend(l2_queries)
-                    composite_timings.append({"section": "l2_enforce", "time_ms": l2_ms})
+                        composite_timings.extend(eval_timings)
+                        composite_timings.append({"section": "evaluation_pair", "time_ms": eval_pair_ms})
+                    else:
+                        if "evaluation" in futs:
+                            eval_res, eval_ms, eval_queries = futs["evaluation"].result()
+                            _record_parent_queries(eval_queries)
+                            collected_queries.extend(eval_queries)
+                            composite_timings.append({"section": "evaluation", "time_ms": eval_ms})
+                        if "evaluation_per_reason" in futs:
+                            eval_reason_res, eval_reason_ms, eval_reason_queries = futs[
+                                "evaluation_per_reason"
+                            ].result()
+                            _record_parent_queries(eval_reason_queries)
+                            collected_queries.extend(eval_reason_queries)
+                            composite_timings.append({"section": "evaluation_per_reason", "time_ms": eval_reason_ms})
+                    l2_res: dict | None = None
+                    if "l2_enforce" in futs:
+                        l2_res, l2_ms, l2_queries = futs["l2_enforce"].result()
+                        _record_parent_queries(l2_queries)
+                        collected_queries.extend(l2_queries)
+                        composite_timings.append({"section": "l2_enforce", "time_ms": l2_ms})
 
-            dist_rows: list[dict] = []
-            comp_rows: list[dict] = []
-            lat_rows: list[dict] = []
-            health_row: dict = {}
-            for r in agg_rows:
-                g_dist = int(r.get("g_dist") if r.get("g_dist") is not None else 1)
-                g_comp = int(r.get("g_comp") if r.get("g_comp") is not None else 1)
-                g_lat = int(r.get("g_lat") if r.get("g_lat") is not None else 1)
-                if g_dist == 0:
-                    cnt = int(r.get("dist_count") or 0)
-                    if cnt > 0:
-                        dist_rows.append({"hour": r.get("hour"), "bucket": r.get("bucket"), "count": cnt})
-                elif g_comp == 0:
-                    cnt = int(r.get("comp_count") or 0)
-                    comp_val = r.get("compliance")
-                    if cnt > 0 and comp_val:
-                        comp_rows.append({"hour": r.get("hour"), "compliance": comp_val, "count": cnt})
-                elif g_lat == 0:
-                    t_cnt = int(r.get("total_count") or 0)
-                    if t_cnt > 0:
-                        lat_entry: dict[str, Any] = {
-                            "hour": r.get("lat_bucket") if "lat_bucket" in r else r.get("hour"),
-                            "scored_count": int(r.get("scored_count") or 0),
-                            "fail_open_count": int(r.get("fail_open_count") or 0),
-                            "total_count": t_cnt,
-                        }
-                        if has_rtt:
-                            lat_entry["rtt_p50_us"] = (
-                                r.get("lat_rtt_p50_us") if "lat_rtt_p50_us" in r else r.get("rtt_p50_us")
-                            )
-                            lat_entry["rtt_p95_us"] = (
-                                r.get("lat_rtt_p95_us") if "lat_rtt_p95_us" in r else r.get("rtt_p95_us")
-                            )
-                            lat_entry["rtt_p99_us"] = (
-                                r.get("lat_rtt_p99_us") if "lat_rtt_p99_us" in r else r.get("rtt_p99_us")
-                            )
-                        if has_exec:
-                            lat_entry["exec_p50_us"] = (
-                                r.get("lat_exec_p50_us") if "lat_exec_p50_us" in r else r.get("exec_p50_us")
-                            )
-                            lat_entry["exec_p95_us"] = (
-                                r.get("lat_exec_p95_us") if "lat_exec_p95_us" in r else r.get("exec_p95_us")
-                            )
-                        lat_rows.append(lat_entry)
-                else:
-                    health_row = dict(r)
+                dist_rows: list[dict] = []
+                comp_rows: list[dict] = []
+                lat_rows: list[dict] = []
+                health_row: dict = {}
+                for r in agg_rows:
+                    g_dist = int(r.get("g_dist") if r.get("g_dist") is not None else 1)
+                    g_comp = int(r.get("g_comp") if r.get("g_comp") is not None else 1)
+                    g_lat = int(r.get("g_lat") if r.get("g_lat") is not None else 1)
+                    if g_dist == 0:
+                        cnt = int(r.get("dist_count") or 0)
+                        if cnt > 0:
+                            dist_rows.append({"hour": r.get("hour"), "bucket": r.get("bucket"), "count": cnt})
+                    elif g_comp == 0:
+                        cnt = int(r.get("comp_count") or 0)
+                        comp_val = r.get("compliance")
+                        if cnt > 0 and comp_val:
+                            comp_rows.append({"hour": r.get("hour"), "compliance": comp_val, "count": cnt})
+                    elif g_lat == 0:
+                        t_cnt = int(r.get("total_count") or 0)
+                        if t_cnt > 0:
+                            lat_entry: dict[str, Any] = {
+                                "hour": r.get("lat_bucket") if "lat_bucket" in r else r.get("hour"),
+                                "scored_count": int(r.get("scored_count") or 0),
+                                "fail_open_count": int(r.get("fail_open_count") or 0),
+                                "total_count": t_cnt,
+                            }
+                            if has_rtt:
+                                lat_entry["rtt_p50_us"] = (
+                                    r.get("lat_rtt_p50_us") if "lat_rtt_p50_us" in r else r.get("rtt_p50_us")
+                                )
+                                lat_entry["rtt_p95_us"] = (
+                                    r.get("lat_rtt_p95_us") if "lat_rtt_p95_us" in r else r.get("rtt_p95_us")
+                                )
+                                lat_entry["rtt_p99_us"] = (
+                                    r.get("lat_rtt_p99_us") if "lat_rtt_p99_us" in r else r.get("rtt_p99_us")
+                                )
+                            if has_exec:
+                                lat_entry["exec_p50_us"] = (
+                                    r.get("lat_exec_p50_us") if "lat_exec_p50_us" in r else r.get("exec_p50_us")
+                                )
+                                lat_entry["exec_p95_us"] = (
+                                    r.get("lat_exec_p95_us") if "lat_exec_p95_us" in r else r.get("exec_p95_us")
+                                )
+                            lat_rows.append(lat_entry)
+                    else:
+                        health_row = dict(r)
 
-            raw_reason_map = health_row.pop("reason_map", None)
-            if need_health_reasons and "top_reasons" not in health_row and int(health_row.get("scored_rows") or 0) > 0:
-                _apply_reason_rows(health_row, _reason_rows_from_map(raw_reason_map))
+                raw_reason_map = health_row.pop("reason_map", None)
+                if (
+                    need_health_reasons
+                    and "top_reasons" not in health_row
+                    and int(health_row.get("scored_rows") or 0) > 0
+                ):
+                    _apply_reason_rows(health_row, _reason_rows_from_map(raw_reason_map))
 
-            elapsed_ms = round((_time.perf_counter() - t0) * 1000, 2)
-            # Zero scored rows or zero non-empty scored edge_sids guarantees an empty 102-bin histogram.
-            if need_lat_health and (not agg_rows or _health_row_proves_no_scored_sids(health_row)):
-                k_total = _threshold_total_cache_key(service_id, sh, win_disc, rt)
-                if _get_fresh_cached_entry(k_total) is None:
-                    _store_cached_entry(
-                        k_total,
-                        _empty_threshold_total_hist(),
-                        elapsed_ms=elapsed_ms,
-                        debug_queries=[],
-                        debug_calls=[],
-                    )
+                elapsed_ms = round((_time.perf_counter() - t0) * 1000, 2)
+                # Zero scored rows or zero non-empty scored edge_sids guarantees an empty 102-bin histogram.
+                if need_lat_health and (not agg_rows or _health_row_proves_no_scored_sids(health_row)):
+                    k_total = _threshold_total_cache_key(service_id, sh, win_disc, rt)
+                    if _get_fresh_cached_entry(k_total) is None:
+                        _store_cached_entry(
+                            k_total,
+                            _empty_threshold_total_hist(),
+                            elapsed_ms=elapsed_ms,
+                            debug_queries=[],
+                            debug_calls=[],
+                        )
+            finally:
+                if comp_owns_ev and comp_inflight_key is not None and comp_ev is not None:
+                    with _analytics_cache_lock:
+                        if _composite_inflight.get(comp_inflight_key) is comp_ev:
+                            _composite_inflight.pop(comp_inflight_key, None)
+                    comp_ev.set()
             # Run top-flagged after agg finishes so Q1 never competes for CH threads,
             # and skip Q1 entirely when agg proves there are zero scored rows.
             if cached_top is not None:
@@ -2606,6 +2730,21 @@ def scoring_threshold_preview(
                 debug_queries=[],
                 debug_calls=[],
             )
+        if raw_total is None:
+            # Wait for an in-flight composite scan on the same window instead of running two 100M+ row scans in parallel.
+            with _analytics_cache_lock:
+                comp_ev = _composite_inflight.get((service_id, sh, win_disc, rt))
+            if comp_ev is not None:
+                comp_ev.wait(timeout=30.0)
+                raw_total = _get_fresh_cached_entry(k_total)
+                if raw_total is None and _has_empty_scoring_health(service_id, sh, win_disc, rt):
+                    raw_total = _store_cached_entry(
+                        k_total,
+                        _empty_threshold_total_hist(),
+                        elapsed_ms=0.0,
+                        debug_queries=[],
+                        debug_calls=[],
+                    )
         if raw_total is not None and _is_empty_threshold_total(raw_total):
             return raw_total, (_empty_threshold_label_hist() if has_labels else None), True, [], []
         raw_label = _get_fresh_cached_entry(k_label) if has_labels else None

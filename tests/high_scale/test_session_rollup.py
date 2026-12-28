@@ -1329,6 +1329,7 @@ def test_sessions_rollup_coverage_cache_hit_watermark_and_invalidation(monkeypat
         client.calls.clear()
         assert sessions._session_rollup_coverage(svc, int_start, int_end) == ((), ())
         assert len(client.calls) == 1 and "s_unfenced" in client.calls[0]
+        assert client.calls[0].count(f"FROM {SESSION_GAP_BUCKETS_TABLE}") == 1
 
         # Non-visibility miss (_COV_MISS) is cached and avoids repeating coverage SQL.
         miss_start = datetime(2026, 12, 20, 20, 0, tzinfo=UTC)
