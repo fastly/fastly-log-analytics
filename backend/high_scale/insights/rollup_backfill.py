@@ -133,6 +133,8 @@ def _effective_rollup_query_sql(
     *,
     include_hour: bool,
     include_built_at: bool,
+    bucket_filter_sql: str | None = None,
+    base_bucket_filter_sql: str | None = None,
 ) -> str:
     """Query effective rollup slices from base + repair tables with one filtered marker scan."""
     hour_select = "hour, " if include_hour else ""
@@ -144,9 +146,15 @@ def _effective_rollup_query_sql(
     built_at_base = ", toUInt64(0) AS built_at" if include_built_at else ""
     built_at_repair = ", m.built_at AS built_at" if include_built_at else ""
     shapes_sql = ", ".join(f"'{shape}'" for shape in ROLLUP_SHAPES)
-    time_filter = f"bucket_start >= {{{start_param}:DateTime64(3)}} AND bucket_start < {{{end_param}:DateTime64(3)}}"
+    time_filter = (
+        bucket_filter_sql
+        if bucket_filter_sql is not None
+        else f"bucket_start >= {{{start_param}:DateTime64(3)}} AND bucket_start < {{{end_param}:DateTime64(3)}}"
+    )
     b_time_filter = (
-        f"b.bucket_start >= {{{start_param}:DateTime64(3)}} AND b.bucket_start < {{{end_param}:DateTime64(3)}}"
+        base_bucket_filter_sql
+        if base_bucket_filter_sql is not None
+        else f"b.bucket_start >= {{{start_param}:DateTime64(3)}} AND b.bucket_start < {{{end_param}:DateTime64(3)}}"
     )
     return (
         "WITH latest_markers AS ("
@@ -333,13 +341,21 @@ def _plan_chunk(
 ) -> dict[datetime, HourPlan]:
     chunk_start = min(chunk)
     chunk_end = max(chunk) + timedelta(hours=1)
+    rollup_filter, rollup_range_params = _hour_ranges_sql(chunk, "bucket_start")
+    b_rollup_filter, _ = _hour_ranges_sql(chunk, "b.bucket_start")
     chunk_params = {
         "service_id": service_id,
-        "range_start": chunk_start,
-        "range_end": chunk_end,
+        **rollup_range_params,
     }
     rollup_rows = client.execute(
-        _effective_rollup_query_sql("range_start", "range_end", include_hour=True, include_built_at=True),
+        _effective_rollup_query_sql(
+            "range_start",
+            "range_end",
+            include_hour=True,
+            include_built_at=True,
+            bucket_filter_sql=rollup_filter,
+            base_bucket_filter_sql=b_rollup_filter,
+        ),
         chunk_params,
     )
     rolled_by_hour: dict[datetime, list[dict]] = {}

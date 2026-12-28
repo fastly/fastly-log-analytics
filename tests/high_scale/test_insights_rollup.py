@@ -697,6 +697,19 @@ def test_plan_hours_all_clean_skips_siphash64_completely() -> None:
     assert not any("sipHash64" in sql for sql in client.calls)
 
 
+def test_plan_hours_non_contiguous_chunk_uses_exact_hour_ranges() -> None:
+    h0 = _HOUR
+    h1 = _HOUR + timedelta(hours=10)
+    client = _BackfillClient(raw={h0: {_A: 2}, h1: {_B: 3}}, rolled={h0: {_A: _full(2)}, h1: {_B: _full(3)}})
+    plans = rollup_backfill.plan_hours(client, "svc-1", [h0, h1], chunk_hours=4)
+    assert [p.hour for p in plans] == [h0, h1]
+    eff_sql = next(sql for sql in client.calls if "WITH latest_markers AS (" in sql)
+    assert "range_start_0" in eff_sql and "range_start_1" in eff_sql
+    assert "{range_start:DateTime64(3)}" not in eff_sql
+    assert eff_sql.count("range_start_0") == 3
+    assert eff_sql.count("range_start_1") == 3
+
+
 def test_plan_hours_chunks_46h_and_repair_insert_sets_max_execution_time() -> None:
     client_46 = _BackfillClient(raw={_HOUR: {_A: 5}}, rolled={_HOUR: {_A: _full(5)}})
     hours_46 = rollup_backfill.hours_to_check(_HOUR + timedelta(hours=2, minutes=40), days=2, skip_recent_hours=2)

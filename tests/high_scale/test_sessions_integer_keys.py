@@ -457,3 +457,48 @@ def test_multibucket_gap_splits_match_general_across_ip_forms(
                 got = _page(svc, req, span)
                 assert got == expected, (sort_by, sort_dir, page, limit)
                 assert got["total"] == 9
+
+
+def test_rollup_is_ipv6_skips_ipv4_probe_and_survives_ingest_invalidation(
+    services: tuple[_ChdbClient, dict[str, HighScaleService]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.repositories.utils.response_cache import invalidate_service_cache
+
+    client, by_pool = services
+    svc = by_pool["ipv6"]
+    _setup_reads(monkeypatch, "v1", "whole-second")
+    sessions._session_ip_form_cache.clear()
+    sessions._ja4_dict_cache.clear()
+
+    def _boom(_sources: Any) -> str:
+        raise AssertionError("_session_ip_form_probe_sql should not run when rollup reports is_ipv6=true")
+
+    monkeypatch.setattr(sessions, "_session_ip_form_probe_sql", _boom)
+    monkeypatch.setattr(
+        sessions,
+        "_build_ja4_dict_rollup_sql",
+        lambda *_a, **_k: (
+            "SELECT '' AS ja4, 1 AS has_ipv6, 1 AS ipv6_observed",
+            {},
+        ),
+    )
+    expected = _general(svc, _request(), _WINDOWS["whole-second"])
+    client.calls.clear()
+    assert _page(svc, _request(), _WINDOWS["whole-second"]) == expected
+    assert _page_queries(client) == ["ipv6"]
+
+    # Ingest invalidation clears ja4 dict cache but must preserve the learned IPv6 form.
+    invalidate_service_cache(svc.service_id, scope="ingest")
+    monkeypatch.setattr(
+        sessions,
+        "_build_ja4_dict_rollup_sql",
+        lambda *_a, **_k: ("SELECT '' AS ja4, 0 AS has_ipv6, 0 AS ipv6_observed WHERE 0", {}),
+    )
+    client.calls.clear()
+    assert _page(svc, _request(), _WINDOWS["whole-second"]) == expected
+    assert _page_queries(client) == ["ipv6"]
+
+    # Full cache invalidation clears the learned form.
+    invalidate_service_cache(svc.service_id, scope="all")
+    with pytest.raises(AssertionError, match="_session_ip_form_probe_sql"):
+        _page(svc, _request(), _WINDOWS["whole-second"])

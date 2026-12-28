@@ -135,7 +135,7 @@ def _invalidate_session_rollup_coverage_cache(service_id: str = "") -> int:
 
 
 register_service_cache_invalidator(_invalidate_ja4_dict_cache)
-register_service_cache_invalidator(_invalidate_session_ip_form_cache)
+register_service_cache_invalidator(_invalidate_session_ip_form_cache, on_ingest=False)
 register_service_cache_invalidator(_invalidate_session_rollup_visibility_cache, on_ingest=True)
 register_service_cache_invalidator(_invalidate_session_rollup_coverage_cache, on_ingest=True)
 
@@ -1411,7 +1411,9 @@ def _build_keyed_sessions_page_sql(
     {page_select}"""
 
 
-def _fetch_rollup_ja4_literals(service: HighScaleService, start_dt: datetime, end_dt: datetime) -> list[str] | None:
+def _fetch_rollup_ja4_literals(
+    service: HighScaleService, start_dt: datetime, end_dt: datetime
+) -> tuple[list[str] | None, bool]:
     start_utc = start_dt.astimezone(UTC)
     end_utc = end_dt.astimezone(UTC)
     rollup_start = start_utc.replace(second=0, microsecond=0)
@@ -1433,24 +1435,27 @@ def _fetch_rollup_ja4_literals(service: HighScaleService, start_dt: datetime, en
     )
     cached_ja4 = _ja4_dict_cache.get(ja4_cache_key)
     if cached_ja4 is not None:
-        return list(cached_ja4[0])
+        return list(cached_ja4[0]), bool(cached_ja4[1])
     ja4_dict_sql, ja4_dict_params = _build_ja4_dict_rollup_sql(
         service.client, service.service_id, rollup_start, rollup_end
     )
     ja4_rows = service.client.execute(ja4_dict_sql, ja4_dict_params)
     seen_ja4_row = False
+    seen_ipv6_true = False
     ja4_set = {""}
     for r in ja4_rows:
-        if not int(r.get("has_ipv6") or 0) and not int(r.get("ipv6_observed") or 0):
+        if int(r.get("has_ipv6") or 0):
+            seen_ipv6_true = True
+        elif not int(r.get("ipv6_observed") or 0):
             seen_ja4_row = True
             ja4_set.add(str(r.get("ja4") or ""))
     if not seen_ja4_row:
-        return None
+        return None, seen_ipv6_true
     values = sorted(ja4_set)
     if len(values) > _MAX_INLINE_JA4:
-        return None
-    _ja4_dict_cache.set(ja4_cache_key, (tuple(values), False, False))
-    return values
+        return None, seen_ipv6_true
+    _ja4_dict_cache.set(ja4_cache_key, (tuple(values), seen_ipv6_true, False))
+    return values, seen_ipv6_true
 
 
 def _keyed_sessions_page(
@@ -1475,15 +1480,20 @@ def _keyed_sessions_page(
         sources.rollup_filter_sql is None,
     )
     ipv6_form = _IP_FORM_NONE if sources.rollup_filter_sql is None else _IP_FORM_V6
+    # Pulling JA4 (and is_ipv6) from minute rollups avoids rescanning session_gap_buckets and
+    # prevents LIMIT 65536 from missing IPv6 rows sorted after ::ffff: IPv4-mapped addresses.
+    ja4_literals: list[str] | None = None
+    rollup_has_ipv6 = False
+    if use_rollup_ja4 and ja4_start_dt is not None and ja4_end_dt is not None:
+        ja4_literals, rollup_has_ipv6 = _fetch_rollup_ja4_literals(service, ja4_start_dt, ja4_end_dt)
     ip_form = _session_ip_form_cache.get(form_key)
-    if ip_form is None:
+    if rollup_has_ipv6 and ip_form != ipv6_form:
+        ip_form = ipv6_form
+        _session_ip_form_cache.set(form_key, ip_form)
+    elif ip_form is None:
         sampled = service.client.execute(_session_ip_form_probe_sql(sources), params)
         ip_form = ipv6_form if sampled and int(sampled[0].get("has_ipv6") or 0) else _IP_FORM_V4
         _session_ip_form_cache.set(form_key, ip_form)
-    # Pulling JA4 from minute rollups avoids rescanning session_gap_buckets and raw edges just to build jd.
-    ja4_literals: list[str] | None = None
-    if use_rollup_ja4 and ja4_start_dt is not None and ja4_end_dt is not None:
-        ja4_literals = _fetch_rollup_ja4_literals(service, ja4_start_dt, ja4_end_dt)
     exec_settings = (
         {"optimize_aggregation_in_order": "1"}
         if sources.rollup_filter_sql is not None and "settings" in inspect.signature(service.client.execute).parameters
