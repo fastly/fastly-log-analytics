@@ -96,6 +96,7 @@ def cron_task(name: str, job_name: str | None = None):
         @wraps(func)
         def wrapper(service_id: str, *args, **kwargs):
             def _body():
+                from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
                 from backend.core.request_telemetry import Attribution, current_attribution
                 from backend.utils.telemetry import (
                     flush_usage_log,
@@ -103,7 +104,7 @@ def cron_task(name: str, job_name: str | None = None):
                     start_call_tracking,
                 )
 
-                with process_context_scope(name):
+                with process_context_scope(name), workload_scope(BACKGROUND_WORKLOAD):
                     # Bare job names don't map to an attribution, so queries (and the worker
                     # threads that copy this context) would otherwise be tagged "system".
                     attribution_token = current_attribution.set(Attribution.cron(cron_job=job_name or name))
@@ -138,13 +139,14 @@ def global_job(job_id: str, *, color: str, tag: str, label: str):
     def decorator(fn):
         @wraps(fn)
         def wrapper() -> None:
+            from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
             from backend.utils.telemetry import process_context_scope
 
             prefix = f"\x1b[{color}m[{tag}]\x1b[0m"
             logger.info("🏎️  %s %s job started.", prefix, label)
             start = time.monotonic()
             try:
-                with process_context_scope(f"cron:{job_id}"):
+                with process_context_scope(f"cron:{job_id}"), workload_scope(BACKGROUND_WORKLOAD):
                     result = fn()
                 if isinstance(result, tuple) and len(result) == 2:
                     status, detail = result

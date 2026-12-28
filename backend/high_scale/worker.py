@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 from backend import config as app_config
 from backend.core.clickhouse import ClickHouseClient
+from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, INGEST_WORKLOAD, workload_scope
 from backend.core.metadata.base import closing_pg_pool
 from backend.high_scale.archive import (
     ArchivePublication,
@@ -365,7 +366,7 @@ class HighScaleWorkerLoop:
         self._deletion_thread.start()
 
     def _sweep_targets(self, targets: tuple[tuple[str, HighScaleDeletionSweeper], ...]) -> None:
-        with process_context_scope("worker:deletion_sweep"):
+        with process_context_scope("worker:deletion_sweep"), workload_scope(BACKGROUND_WORKLOAD):
             for service_id, sweeper in targets:
                 try:
                     sweeper.sweep(service_id=service_id, limit=self._deletion_sweep_limit)
@@ -386,7 +387,7 @@ class HighScaleWorkerLoop:
             if sweeper is not None and getattr(sweeper, "_publication_reaper", None) is not None:
                 continue
             try:
-                with process_context_scope("worker:publication_reaper"):
+                with process_context_scope("worker:publication_reaper"), workload_scope(BACKGROUND_WORKLOAD):
                     self._publication_reaper.maybe_reap(service_id)
             except Exception:
                 _worker_logger.exception("high-scale publication reaper failed", extra={"service_id": service_id})
@@ -402,7 +403,7 @@ class HighScaleWorkerLoop:
             or "try_acquire_discovery_slot" in vars(control)
         )
         ran_any_cleanup = not has_slot_gate
-        with process_context_scope("worker:system_cleanup"):
+        with process_context_scope("worker:system_cleanup"), workload_scope(BACKGROUND_WORKLOAD):
             for service_id, _ in self._coordinators:
                 if (
                     control is not None
@@ -654,6 +655,7 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
     if clickhouse_settings is None:
         raise RuntimeError("high-scale worker requires CLICKHOUSE_ENABLED=true")
     clickhouse = ClickHouseClient(clickhouse_settings)
+    clickhouse.default_workload = INGEST_WORKLOAD
     try:
         from backend.high_scale.archive.clickhouse_batch import install_clickhouse_schema
 

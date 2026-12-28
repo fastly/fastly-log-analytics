@@ -35,7 +35,7 @@ Large modules are split into packages whose `__init__.py` re-exports the histori
 
 | Package | Contents |
 |---|---|
-| [`backend/core/clickhouse/`](backend/core/clickhouse/) | `constants.py`, `params.py`, `client.py`, `health.py` |
+| [`backend/core/clickhouse/`](backend/core/clickhouse/) | `constants.py`, `params.py`, `workload.py`, `client.py`, `health.py` |
 | [`backend/core/metadata/`](backend/core/metadata/) | `pg_pool.py`, `pg_schema.py`, `admin_state.py`, `alerts_db.py`, `state_sync.py`, `usage_log.py`, `fos_usage.py`, `cron_runs.py`, `slow_queries_db.py`, `ingest_log.py`, `quarantine_evidence.py`; `base.py` re-exports |
 | [`backend/core/ingest/`](backend/core/ingest/) | `parser.py` (JSON parsing, schema coercion, quarantine routing) |
 | [`backend/core/request_telemetry/`](backend/core/request_telemetry/) | `instruments.py` (OTel), `query_registry.py` (live ClickHouse/PG queries), `tracker.py` (`RequestTelemetry`, observer), `middleware.py` |
