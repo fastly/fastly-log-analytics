@@ -321,6 +321,8 @@ def test_cmcd_24h_samples_sessions_by_4_and_leaves_sub_24h_unsampled(
             return [
                 {
                     "is_probe": 0,
+                    "row_kind": "ts",
+                    "bd_k": "",
                     "bucket_ts": bucket_epoch,
                     "events": 25,
                     "has_bl": 1,
@@ -358,6 +360,8 @@ def test_cmcd_24h_samples_sessions_by_4_and_leaves_sub_24h_unsampled(
                 },
                 {
                     "is_probe": 1,
+                    "row_kind": "probe",
+                    "bd_k": "",
                     "bucket_ts": 0,
                     "events": 25,
                     "has_bl": 1,
@@ -380,6 +384,7 @@ def test_cmcd_24h_samples_sessions_by_4_and_leaves_sub_24h_unsampled(
                     "p50_throughput": 8000.0,
                     "p50_throughput_all": 8000.0,
                 },
+                {"is_probe": 1, "row_kind": "ot", "bd_k": "v", "events": 25},
             ]
         if "/* cmcd:sessions_and_breakdowns */" in sql:
             return [
@@ -400,8 +405,6 @@ def test_cmcd_24h_samples_sessions_by_4_and_leaves_sub_24h_unsampled(
                     "avg_bl": 10.0,
                 },
             ]
-        if "/* cmcd:breakdowns */" in sql:
-            return [{"kind": "ot", "k": "v", "session_count": 25, "request_count": 25}]
         return []
 
     client = _FakeRealCHClient(_cmcd_handler)
@@ -462,6 +465,8 @@ def test_cmcd_24h_sparse_sessions_falls_back_to_unsampled_exact_counts(
                 return [
                     {
                         "is_probe": 0,
+                        "row_kind": "ts",
+                        "bd_k": "",
                         "bucket_ts": bucket_1,
                         "events": 12,
                         "has_bl": 1,
@@ -481,6 +486,8 @@ def test_cmcd_24h_sparse_sessions_falls_back_to_unsampled_exact_counts(
                     },
                     {
                         "is_probe": 0,
+                        "row_kind": "ts",
+                        "bd_k": "",
                         "bucket_ts": bucket_3,
                         "events": 6,
                         "has_bl": 1,
@@ -500,6 +507,8 @@ def test_cmcd_24h_sparse_sessions_falls_back_to_unsampled_exact_counts(
                     },
                     {
                         "is_probe": 1,
+                        "row_kind": "probe",
+                        "bd_k": "",
                         "bucket_ts": 0,
                         "events": 18,
                         "has_bl": 1,
@@ -516,10 +525,13 @@ def test_cmcd_24h_sparse_sessions_falls_back_to_unsampled_exact_counts(
                         "concurrent_sessions": 8,
                         "_reb_sess": 0,
                     },
+                    {"is_probe": 1, "row_kind": "ot", "bd_k": "v", "events": 18},
                 ]
             return [
                 {
                     "is_probe": 0,
+                    "row_kind": "ts",
+                    "bd_k": "",
                     "bucket_ts": b_ts,
                     "events": ev,
                     "has_bl": 1,
@@ -541,6 +553,8 @@ def test_cmcd_24h_sparse_sessions_falls_back_to_unsampled_exact_counts(
             ] + [
                 {
                     "is_probe": 1,
+                    "row_kind": "probe",
+                    "bd_k": "",
                     "bucket_ts": 0,
                     "events": 72,
                     "has_bl": 1,
@@ -556,7 +570,8 @@ def test_cmcd_24h_sparse_sessions_falls_back_to_unsampled_exact_counts(
                     "has_st": 1,
                     "concurrent_sessions": 32,
                     "_reb_sess": 0,
-                }
+                },
+                {"is_probe": 1, "row_kind": "ot", "bd_k": "v", "events": 72},
             ]
         if "/* cmcd:sessions_and_breakdowns */" in sql:
             if is_sampled:
@@ -597,15 +612,6 @@ def test_cmcd_24h_sparse_sessions_falls_back_to_unsampled_exact_counts(
                     "avg_br": 3000.0,
                     "avg_bl": 10.0,
                 },
-            ]
-        if "/* cmcd:breakdowns */" in sql:
-            return [
-                {
-                    "kind": "ot",
-                    "k": "v",
-                    "session_count": 18 if is_sampled else 72,
-                    "request_count": 18 if is_sampled else 72,
-                }
             ]
         return []
 

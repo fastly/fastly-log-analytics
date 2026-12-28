@@ -3303,9 +3303,9 @@ mod accessor_tests {
             .build()
             .unwrap();
 
+        type FilteredSecRow = (i64, i64, i64, i64, i64, Option<Vec<u8>>);
         let mut totals: BTreeMap<String, (i64, bool)> = BTreeMap::new();
-        let mut rows: BTreeMap<(String, String), (i64, i64, i64, i64, i64, Option<Vec<u8>>)> =
-            BTreeMap::new();
+        let mut rows: BTreeMap<(String, String), FilteredSecRow> = BTreeMap::new();
         for part in reader {
             let b = part.unwrap();
             let bundle = col::<StringArray>(&b, "bundle").unwrap();

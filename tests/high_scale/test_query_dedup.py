@@ -47,18 +47,40 @@ def test_cmcd_timeseries_hoists_cte_and_short_circuits_sparse(monkeypatch: pytes
         is_sampled = "% 20 = 0" in sql
         if "/* cmcd:timeseries */" in sql:
             if is_sampled:
-                return [{"is_probe": 1, "bucket_ts": 0, "events": 2, "concurrent_sessions": 1}]
+                return [
+                    {
+                        "is_probe": 1,
+                        "row_kind": "probe",
+                        "bd_k": "",
+                        "bucket_ts": 0,
+                        "events": 2,
+                        "concurrent_sessions": 1,
+                    }
+                ]
             return [
-                {"is_probe": 0, "bucket_ts": bucket_epoch, "events": 100, "concurrent_sessions": 5},
-                {"is_probe": 1, "bucket_ts": 0, "events": 100, "concurrent_sessions": 8},
+                {
+                    "is_probe": 0,
+                    "row_kind": "ts",
+                    "bd_k": "",
+                    "bucket_ts": bucket_epoch,
+                    "events": 100,
+                    "concurrent_sessions": 5,
+                },
+                {
+                    "is_probe": 1,
+                    "row_kind": "probe",
+                    "bd_k": "",
+                    "bucket_ts": 0,
+                    "events": 100,
+                    "concurrent_sessions": 8,
+                },
+                {"is_probe": 1, "row_kind": "ot", "bd_k": "v", "events": 10},
             ]
         if "/* cmcd:sessions_and_breakdowns */" in sql:
             return [
                 {"kind": "new_sessions", "k": str(bucket_epoch), "session_count": 4},
                 {"kind": "content", "k": "c1", "session_count": 3},
             ]
-        if "/* cmcd:breakdowns */" in sql:
-            return [{"kind": "ot", "k": "v", "session_count": 10, "request_count": 10}]
         return []
 
     client = _FakeRealCHClient(_handler)
@@ -77,7 +99,7 @@ def test_cmcd_timeseries_hoists_cte_and_short_circuits_sparse(monkeypatch: pytes
         False,
     )
     assert res["has_data"] is True
-    assert len(client.calls) == 6
+    assert len(client.calls) == 4
     ts_sqls = [sql for sql, _ in client.calls if "/* cmcd:timeseries */" in sql]
     assert len(ts_sqls) == 2
     assert ts_sqls[0].startswith("/* cmcd:timeseries */ WITH _ts_events AS (")

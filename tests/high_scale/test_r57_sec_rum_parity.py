@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -139,13 +141,25 @@ def test_filter_empty_stale_batches_prunes_rum_and_security_domains(
     assert pruned == {empty_bid}
 
 
+@contextmanager
+def _isolated_chdb() -> Iterator[Any]:
+    chdb_session = pytest.importorskip("chdb.session")
+    db_name = f"r57_chdb_{uuid4().hex[:12]}"
+    with chdb_session.Session() as db:
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        try:
+            yield db
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
 @pytest.mark.parametrize("enable_analyzer", [0, 1])
 def test_hourly_rollup_clean_pairs_cte_chdb_parity(enable_analyzer: int) -> None:
-    chdb_session = pytest.importorskip("chdb.session")
     vis = str(UUID(int=1))
     pend = str(UUID(int=2))
     day = datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
-    with chdb_session.Session() as db:
+    with _isolated_chdb() as db:
         db.query(
             "CREATE TABLE high_scale_batch_publications ("
             "batch_id UUID, service_id String, domain String, generation String, "
@@ -302,11 +316,10 @@ def test_security_folded_tls_ips_preserves_empty_ip_and_header_rows_chdb_parity(
     monkeypatch: pytest.MonkeyPatch,
     enable_analyzer: int,
 ) -> None:
-    chdb_session = pytest.importorskip("chdb.session")
     vis = str(UUID(int=10))
     start = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
     end = start + timedelta(hours=1)
-    with chdb_session.Session() as db:
+    with _isolated_chdb() as db:
         db.query(
             "CREATE TABLE high_scale_batch_publications ("
             "batch_id UUID, service_id String, domain String, generation String, "
@@ -422,10 +435,9 @@ def test_rum_folded_vitals_envs_quantiles_and_probe_rids_chdb_parity(
     monkeypatch: pytest.MonkeyPatch,
     enable_analyzer: int,
 ) -> None:
-    chdb_session = pytest.importorskip("chdb.session")
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     vis = str(UUID(int=20))
-    with chdb_session.Session() as db:
+    with _isolated_chdb() as db:
         db.query(
             "CREATE TABLE high_scale_batch_publications ("
             "batch_id UUID, service_id String, domain String, generation String, "

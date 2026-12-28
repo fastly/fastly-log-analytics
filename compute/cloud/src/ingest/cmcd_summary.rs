@@ -2540,10 +2540,7 @@ mod tests {
             assert!(!rows.contains_key(&("totals".into(), None, Some("status_pivot".into()))));
             assert!(rows.keys().all(|(k, _, _)| !is_status_pivot_kind(k)));
             assert!(rows.keys().all(|(k, _, key)| {
-                k != "totals"
-                    || !key
-                        .as_deref()
-                        .is_some_and(|name| is_status_pivot_kind(name))
+                k != "totals" || !key.as_deref().is_some_and(is_status_pivot_kind)
             }));
             assert_eq!(
                 rows[&("bucket".into(), Some(t0), None)]["reqs"],
