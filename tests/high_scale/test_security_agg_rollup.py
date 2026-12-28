@@ -344,6 +344,10 @@ def _seed_parity_db(db: Any, raw_rows: tuple[dict[str, Any], ...], *, populate_v
         SET session_timezone='UTC';
         SET date_time_input_format='best_effort';
         {ddl}
+        ALTER TABLE request_aggregates ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0;
+        ALTER TABLE request_aggregates_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0;
+        ALTER TABLE request_aggregates_1h_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0;
+        ALTER TABLE request_aggregates_1h_v2_marker ADD COLUMN IF NOT EXISTS source_w_requests Float64 DEFAULT 0;
         CREATE TABLE high_scale_batch_publications
             (service_id String, domain String, generation String, batch_id UUID,
              publication_state String, manifest_version UInt64)
@@ -391,9 +395,17 @@ def _seed_parity_db(db: Any, raw_rows: tuple[dict[str, Any], ...], *, populate_v
     ]
     all_agg_vals = agg_vals + pending_vals
     if populate_v1:
-        db.query(f"INSERT INTO {REQUEST_AGGREGATES_TABLE} VALUES {', '.join(all_agg_vals)}")
+        db.query(
+            f"INSERT INTO {REQUEST_AGGREGATES_TABLE} "
+            "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) "
+            f"VALUES {', '.join(all_agg_vals)}"
+        )
     if populate_v2:
-        db.query(f"INSERT INTO {REQUEST_AGGREGATES_V2_TABLE} VALUES {', '.join(all_agg_vals)}")
+        db.query(
+            f"INSERT INTO {REQUEST_AGGREGATES_V2_TABLE} "
+            "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) "
+            f"VALUES {', '.join(all_agg_vals)}"
+        )
 
     # Seal hour 01:00 (clean) and mark hour 02:00 dirty so reads exercise sealed + live + edge hours together.
     client = _ChdbClient(db)
@@ -410,7 +422,18 @@ def _seed_parity_db(db: Any, raw_rows: tuple[dict[str, Any], ...], *, populate_v
     client.insert_rows(
         hr.HOURLY_V2_MARKER_TABLE,
         list(hr.HOURLY_V2_MARKER_COLUMNS),
-        [(_SERVICE_ID, h01, 1000, digest_01.digest, digest_01.source_rows, digest_01.status_requests, 1000)],
+        [
+            (
+                _SERVICE_ID,
+                h01,
+                1000,
+                digest_01.digest,
+                digest_01.source_rows,
+                digest_01.status_requests,
+                1000,
+                digest_01.source_w_requests,
+            )
+        ],
     )
     client.insert_rows(
         hr.HOURLY_V2_DIRTY_TABLE,

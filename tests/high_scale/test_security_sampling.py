@@ -211,14 +211,14 @@ def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: p
     assert "is_ipv6" not in tls_sql
     assert "p_type" not in tls_sql
     assert "waf_sig" not in tls_sql
-    assert "countIf(_h <= 256) AS h_b_0" in tls_sql
-    assert "countIf(_c > 0 AND _c <= 1) AS c_b_0" in tls_sql
+    assert "sumIf(_w, _h <= 256) AS h_b_0" in tls_sql
+    assert "sumIf(_w, _c > 0 AND _c <= 1) AS c_b_0" in tls_sql
     assert tls_sql.count("FROM request_facts PREWHERE") == 1
     assert 1 <= len(_RANGE_RE.findall(tls_sql)) <= 16
 
     proxies_sql = next(q for q, _ in client.calls if "/* hs_security:proxies_combined */" in q)
     assert proxies_sql.count("FROM request_facts") == 1
-    assert "countIf(rtt_min > 0 AND tcp_rtt > 0) AS q_total" in proxies_sql
+    assert "sumIf(_w, rtt_min > 0 AND tcp_rtt > 0) AS q_total" in proxies_sql
     _, proxy_scan = proxies_sql.split("FROM request_facts PREWHERE", 1)
     assert _RANGE_RE.findall(tls_sql) == _RANGE_RE.findall(proxy_scan)
 

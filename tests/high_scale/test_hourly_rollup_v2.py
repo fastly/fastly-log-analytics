@@ -182,7 +182,7 @@ def test_build_hour_rebuilds_publishes_marker_and_cleans_stale_generations() -> 
             assert "GROUP BY service_id, toStartOfHour(bucket_start), dimension, value" in sql
             return []
         if f"FROM {hr.HOURLY_V2_TABLE}" in sql:
-            return [{"status_requests": 10}]
+            return [{"status_requests": 10, "status_w_requests": 10.0}]
         if sql.startswith(f"ALTER TABLE {hr.HOURLY_V2_TABLE} DELETE"):
             assert "mutations_sync=0" in sql
             return []
@@ -225,7 +225,7 @@ def test_build_hour_aborts_on_status_mismatch_or_concurrent_race() -> None:
             digest_calls["n"] += 1
             return [_digest_row(xor=7 if digest_calls["n"] == 1 else 99)]
         if f"FROM {hr.HOURLY_V2_TABLE}" in sql:
-            return [{"status_requests": 10}]
+            return [{"status_requests": 10, "status_w_requests": 10.0}]
         return []
 
     race_client = _FakeClient(race_handler)

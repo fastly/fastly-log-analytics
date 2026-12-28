@@ -123,6 +123,17 @@ def _setup_tables(db: Any) -> None:
             if "CREATE MATERIALIZED VIEW" in stmt or "request_insight_hourly" in stmt:
                 continue
             db.query(stmt)
+    for tbl in ("request_aggregates", "request_aggregates_v2", "request_aggregates_1h_v2"):
+        db.query(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0")
+    db.query("ALTER TABLE request_aggregates_1h_v2_marker ADD COLUMN IF NOT EXISTS source_w_requests Float64 DEFAULT 0")
+    db.query(
+        f"ALTER TABLE {SESSION_GAP_BUCKETS_TABLE} "
+        "ADD COLUMN IF NOT EXISTS w_b_reqs SimpleAggregateFunction(sum, Float64) DEFAULT 0"
+    )
+    db.query("ALTER TABLE session_gap_buckets_settled_v1 ADD COLUMN IF NOT EXISTS w_b_reqs Float64 DEFAULT 0")
+    db.query(
+        "ALTER TABLE session_gap_buckets_settled_v1_marker ADD COLUMN IF NOT EXISTS source_w_requests Float64 DEFAULT 0"
+    )
 
 
 def _insert_receipt(db: Any, service_id: str, domain: str, batch_uuid: str, state: str = "visible") -> None:

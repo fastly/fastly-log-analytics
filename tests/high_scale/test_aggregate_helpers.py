@@ -346,8 +346,8 @@ def test_hourly_heavy_query_drops_inner_group_by_and_hoists_clean_pairs_cte(with
     assert heavy_sql.count("batch_id IN (SELECT batch_id FROM high_scale_batch_publications") == expected_fences
     assert heavy_sql.count("publication_state='visible' AND batch_id IN (") == (expected_branches if with_edge else 0)
     assert len(ch_client._PUB_FENCE_RE.findall(heavy_sql)) == expected_fences
-    assert heavy_sql.count("sum(sum(request_count)) OVER () AS total_count") == 1
-    assert heavy_sql.count("sum(sum(request_count)) OVER (PARTITION BY dimension) AS total_count") == 1
+    assert heavy_sql.count(f"sum(sum({aq._REQUEST_AGG_WEIGHT})) OVER () AS total_count") == 1
+    assert heavy_sql.count(f"sum(sum({aq._REQUEST_AGG_WEIGHT})) OVER (PARTITION BY dimension) AS total_count") == 1
     assert {v for k, v in heavy_params.items() if k.startswith(("hdim_", "hgdim_"))} == set(heavy_dims)
 
     fake_ch = SimpleNamespace(
@@ -409,7 +409,9 @@ def test_hourly_heavy_single_dim_hoists_clean_pairs_cte_without_extra_wrapper() 
     heavy_sql = next(sql for sql, _ in calls if "{hdim_0:String}" in sql)
     assert heavy_sql.startswith("WITH _clean_pairs AS (")
     assert "_visible_batches" not in heavy_sql
-    assert ") SELECT {hdim_0:String} AS dimension, value, sum(request_count) AS aggregate_count" in heavy_sql
+    assert (
+        f") SELECT {{hdim_0:String}} AS dimension, value, sum({aq._REQUEST_AGG_WEIGHT}) AS aggregate_count" in heavy_sql
+    )
     assert "FROM ((" not in heavy_sql
     assert heavy_sql.count("GROUP BY value") == 1
     assert heavy_sql.count("request_aggregates_1h_v2_marker") == 1
@@ -456,7 +458,7 @@ def test_hourly_heavy_isolates_client_ip_and_ja3_and_consolidates_remaining_dims
     assert sql.count("FROM request_aggregates_1h_v2 ") == 3
     assert sql.count("GROUP BY dimension, value") == 1
     assert sql.count("GROUP BY value") == 2
-    assert "row_number() OVER (PARTITION BY dimension ORDER BY sum(request_count) DESC, value ASC)" in sql
+    assert f"row_number() OVER (PARTITION BY dimension ORDER BY sum({aq._REQUEST_AGG_WEIGHT}) DESC, value ASC)" in sql
     assert "THEN 64" in sql and "THEN 2001" in sql
     grouped_vals = {v for k, v in params.items() if k.startswith("hgdim_")}
     ultra_vals = {v for k, v in params.items() if k.startswith("hdim_")}

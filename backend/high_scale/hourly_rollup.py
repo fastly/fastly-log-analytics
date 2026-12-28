@@ -41,6 +41,7 @@ HOURLY_V2_MARKER_COLUMNS = (
     "source_rows",
     "source_requests",
     "built_at",
+    "source_w_requests",
 )
 HOURLY_V2_DIRTY_COLUMNS = ("service_id", "bucket_start", "dirty_at")
 
@@ -92,10 +93,13 @@ class HourDigest:
     status_requests: int
     batch_count: int
     batch_xor: int
+    source_w_requests: float = 0.0
 
     @property
     def digest(self) -> str:
         payload = f"{self.source_rows}:{self.total_requests}:{self.status_requests}:{self.batch_count}:{self.batch_xor}"
+        if self.source_w_requests > 0:
+            payload = f"{payload}:{self.source_w_requests:.6f}"
         return f"sha256:{hashlib.sha256(payload.encode('ascii')).hexdigest()}"
 
 
@@ -106,6 +110,7 @@ class HourMarker:
     source_rows: int
     source_requests: int
     built_at: int
+    source_w_requests: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -115,6 +120,7 @@ class BuildHourResult:
     generation: int | None = None
     source_rows: int = 0
     source_requests: int = 0
+    source_w_requests: float = 0.0
 
 
 @dataclass
@@ -192,6 +198,7 @@ def get_hour_marker(client: _RollupClient, service_id: str, hour_start: datetime
             "argMax(source_digest, generation) AS source_digest, "
             "argMax(source_rows, generation) AS source_rows, "
             "argMax(source_requests, generation) AS source_requests, "
+            "argMax(source_w_requests, generation) AS source_w_requests, "
             "argMax(built_at, generation) AS built_at "
             f"FROM {HOURLY_V2_MARKER_TABLE} "
             "WHERE service_id={service_id:String} AND bucket_start=toDateTime({h_start:DateTime64(3, 'UTC')}) "
@@ -212,6 +219,7 @@ def get_hour_marker(client: _RollupClient, service_id: str, hour_start: datetime
         source_rows=int(row.get("source_rows") or 0),
         source_requests=int(row.get("source_requests") or 0),
         built_at=int(row.get("built_at") or 0),
+        source_w_requests=float(row.get("source_w_requests") or 0.0),
     )
 
 
@@ -237,6 +245,9 @@ def compute_hour_digest(client: _RollupClient, service_id: str, hour_start: date
             "SELECT count() AS source_rows, "
             "sum(request_count) AS total_requests, "
             "sumIf(request_count, dimension = 'status') AS status_requests, "
+            "sumIf(w_request_count, dimension = 'status') AS raw_status_w_requests, "
+            "sumIf(if(w_request_count > 0, w_request_count, toFloat64(request_count)), dimension = 'status') "
+            "AS resolved_status_w_requests, "
             "uniqExact(batch_id) AS batch_count, "
             "groupBitXor(sipHash64(toString(batch_id), dimension, value, request_count, "
             "toUnixTimestamp(bucket_start))) AS batch_xor "
@@ -253,12 +264,15 @@ def compute_hour_digest(client: _RollupClient, service_id: str, hour_start: date
     if not rows:
         return HourDigest(0, 0, 0, 0, 0)
     row = rows[0]
+    raw_w = float(row.get("raw_status_w_requests") or 0.0)
+    resolved_w = float(row.get("resolved_status_w_requests") or 0.0)
     return HourDigest(
         source_rows=int(row.get("source_rows") or 0),
         total_requests=int(row.get("total_requests") or 0),
         status_requests=int(row.get("status_requests") or 0),
         batch_count=int(row.get("batch_count") or 0),
         batch_xor=int(row.get("batch_xor") or 0),
+        source_w_requests=resolved_w if raw_w > 0 else 0.0,
     )
 
 
@@ -334,7 +348,14 @@ def build_hour(
         and marker.source_digest == before.digest
         and initial_dirty_at < marker.built_at
     ):
-        return BuildHourResult(h_start, "clean", marker.generation, marker.source_rows, marker.source_requests)
+        return BuildHourResult(
+            h_start,
+            "clean",
+            marker.generation,
+            marker.source_rows,
+            marker.source_requests,
+            marker.source_w_requests,
+        )
 
     current_gen = marker.generation if marker is not None else 0
     generation = max(current_gen + 1, _now_ms(current))
@@ -345,9 +366,11 @@ def build_hour(
         fence = visible_publication_fence_sql(_ROLLUP_DOMAIN)
         client.execute(
             f"INSERT INTO {HOURLY_V2_TABLE} "
-            "(service_id, bucket_start, dimension, value, request_count, generation) "
+            "(service_id, bucket_start, dimension, value, request_count, w_request_count, generation) "
             "SELECT service_id, toStartOfHour(bucket_start) AS hour_start, dimension, value, "
-            "sum(request_count) AS request_count, {generation:UInt64} AS generation "
+            "sum(request_count) AS agg_requests, "
+            "sum(if(w_request_count > 0, w_request_count, toFloat64(request_count))) AS agg_w_requests, "
+            "{generation:UInt64} AS generation "
             f"FROM {request_aggregates_read_table()} "
             "WHERE service_id={service_id:String} "
             "AND bucket_start >= {h_start:DateTime64(3)} "
@@ -363,7 +386,8 @@ def build_hour(
         )
         verify_rows = (
             client.execute(
-                "SELECT sum(request_count) AS status_requests "
+                "SELECT sum(request_count) AS status_requests, "
+                "sum(w_request_count) AS status_w_requests "
                 f"FROM {HOURLY_V2_TABLE} "
                 "WHERE service_id={service_id:String} "
                 "AND dimension='status' "
@@ -374,7 +398,9 @@ def build_hour(
             or []
         )
         built_status_requests = int(verify_rows[0].get("status_requests") or 0) if verify_rows else 0
-        if built_status_requests != before.status_requests:
+        built_w = float(verify_rows[0].get("status_w_requests") or 0.0) if verify_rows else 0.0
+        before_w = before.source_w_requests if before.source_w_requests > 0 else float(before.status_requests)
+        if built_status_requests != before.status_requests or abs(built_w - before_w) > max(1e-6, 1e-9 * before_w):
             return BuildHourResult(h_start, "aborted_mismatch", generation)
 
     after = compute_hour_digest(client, service_id, h_start)
@@ -394,12 +420,20 @@ def build_hour(
                 before.source_rows,
                 before.status_requests,
                 built_at,
+                before.source_w_requests,
             )
         ],
     )
     if current_gen > 0:
         _cleanup_stale_generations(client, service_id, h_start, generation)
-    return BuildHourResult(h_start, "rebuilt", generation, before.source_rows, before.status_requests)
+    return BuildHourResult(
+        h_start,
+        "rebuilt",
+        generation,
+        before.source_rows,
+        before.status_requests,
+        before.source_w_requests,
+    )
 
 
 def list_candidate_hours(
