@@ -1716,8 +1716,8 @@ def test_query_reads_visible_rows_with_bound_values() -> None:
 @pytest.mark.parametrize(
     ("domain", "table", "metric"),
     [
-        ("rum_vitals", "rum_vitals_aggregates", "event_count"),
-        ("rum_errors", "rum_error_aggregates", "error_count"),
+        ("rum_vitals", "rum_vitals_aggregates", "if(w_event_count > 0, w_event_count, toFloat64(event_count))"),
+        ("rum_errors", "rum_error_aggregates", "if(w_error_count > 0, w_error_count, toFloat64(error_count))"),
         ("cmcd", "cmcd_aggregates", "event_count"),
     ],
 )

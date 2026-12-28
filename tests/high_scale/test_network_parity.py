@@ -1024,7 +1024,7 @@ def test_network_page_query_consolidation_counts(monkeypatch: pytest.MonkeyPatch
     pop_data_calls = [s for s, _ in pop_client.calls if "/* network:v2_coverage */" not in s]
     assert len(pop_data_calls) == 1
     pop_sql = pop_data_calls[0]
-    assert "toUInt64(sum(requests)) AS req_count" in pop_sql
+    assert "toUInt64(round(sum(if(semantic_version >= 3, w_requests, toFloat64(requests))))) AS req_count" in pop_sql
     assert "sum(requests)) AS requests" not in pop_sql
     assert pop_resp.data[0].requests == 5000
     assert pop_resp.data[0].errors == 100

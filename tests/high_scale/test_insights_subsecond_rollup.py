@@ -1050,8 +1050,8 @@ def test_sec_combined_overview_avoids_outer_custom_fields_references(monkeypatch
     overview_sql = next(q for q in seen if "/* hs_security:overview_5in1 */" in q)
     outer_select = overview_sql.split("FROM (SELECT", 1)[0]
     assert "custom_fields[" not in outer_select
-    assert "countIf(has_tls) AS tls_populated" in outer_select
-    assert "countIf(is_v6) AS ipv6_rows" in outer_select
+    assert "sumIf(_w, has_tls) AS tls_populated" in outer_select
+    assert "sumIf(_w, is_v6) AS ipv6_rows" in outer_select
     assert res.model_dump()["fingerprint_coverage"]["tls_ciphers_sha"] == 0.4
 
 
