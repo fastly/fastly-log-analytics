@@ -5963,6 +5963,7 @@ describe("adapter.ts domain route dispatching", () => {
       expect(projectedCols).not.toContain(heavy);
     }
     expect(analyticsProjection?.requireAnyColumns).toEqual(["edge_score"]);
+    expect(analyticsProjection?.preferWholeUpToBytes).toBe(2 * 1024 * 1024);
 
     vi.mocked(ensureCloudRange).mockClear();
     await handleCloudAnalyticalRequest(
@@ -5971,6 +5972,7 @@ describe("adapter.ts domain route dispatching", () => {
     expect(vi.mocked(ensureCloudRange).mock.calls[0]?.[4]?.projection).toMatchObject({
       columns: [...SCORING_CORE_COLUMNS],
       requireAnyColumns: ["edge_score"],
+      preferWholeUpToBytes: 2 * 1024 * 1024,
     });
 
     vi.mocked(ensureCloudRange).mockClear();
@@ -5979,6 +5981,7 @@ describe("adapter.ts domain route dispatching", () => {
     );
     expect(vi.mocked(ensureCloudRange).mock.calls[0]?.[4]?.projection).toMatchObject({
       requireAnyColumns: ["edge_score", "edge_sid"],
+      preferWholeUpToBytes: 2 * 1024 * 1024,
     });
     vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set<string>());
   });

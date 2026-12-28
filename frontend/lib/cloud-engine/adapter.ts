@@ -64,6 +64,7 @@ import {
   isScoringPath,
   isScoringScanRoute,
   preflightScoringScan,
+  scoringProjectionExtras,
   scoringRequiredAnyColumns,
   scoringRouteFromPath,
   scoringScanColumns,
@@ -1883,9 +1884,7 @@ async function prepareCloudScan(
         ? { requireAnyColumns: sectionRoute.requireAnyColumns }
         : rumRequestLog
           ? { requireAnyColumns: ["rid"] }
-          : scoringRequireAny.length > 0
-            ? { requireAnyColumns: scoringRequireAny }
-            : {},
+          : scoringProjectionExtras(scoringRequireAny),
       ...rowGroupFilters.length ? { filters: rowGroupFilters } : {},
     } } : {},
   });

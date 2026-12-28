@@ -66,6 +66,17 @@ export function isScoringScanRoute(subPath: string): boolean {
 
 const SCORING_WHOLE_FIRST_MAX_BYTES = 2 * 1024 * 1024;
 
+export function scoringProjectionExtras(
+  requireAnyColumns: readonly string[],
+): { requireAnyColumns?: string[]; preferWholeUpToBytes?: number } {
+  return requireAnyColumns.length > 0
+    ? {
+        requireAnyColumns: [...requireAnyColumns],
+        preferWholeUpToBytes: SCORING_WHOLE_FIRST_MAX_BYTES,
+      }
+    : {};
+}
+
 export interface AttachScoringScanContext {
   request: Request;
   pathname: string;
@@ -96,12 +107,7 @@ export function attachScoringScan(
           ? {
               projection: {
                 columns: [...columns],
-                ...(ctx.scoringRequireAny.length > 0
-                  ? {
-                      requireAnyColumns: [...ctx.scoringRequireAny],
-                      preferWholeUpToBytes: SCORING_WHOLE_FIRST_MAX_BYTES,
-                    }
-                  : {}),
+                ...scoringProjectionExtras(ctx.scoringRequireAny),
                 ...(ctx.rowGroupFilters.length ? { filters: [...ctx.rowGroupFilters] } : {}),
               },
             }
