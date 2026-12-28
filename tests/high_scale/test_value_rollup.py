@@ -526,7 +526,7 @@ def test_log_hist_slot_midpoint_and_percentiles() -> None:
         ]
     )
     assert merged == {0: 1, 256: 3, 500: 2}
-    expanded = [hist_slot_midpoint_us(k) / 1000.0 for k, cnt in sorted(merged.items()) for _ in range(cnt)]
+    expanded = [hist_slot_midpoint_us(k) / 1000.0 for k, cnt in sorted(merged.items()) for _ in range(int(cnt))]
     expected = tuple(_common.percentiles(expanded, (0.5, 0.95, 0.99)))
     got = hist_percentiles_ms(merged, (0.5, 0.95, 0.99))
     assert got == pytest.approx(expected)

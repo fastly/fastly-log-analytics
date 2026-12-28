@@ -28,7 +28,8 @@ from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
 if TYPE_CHECKING:
     from backend.high_scale.ingest_controller import HighScaleService
 
-CMCD_ROLLUP_SEMANTIC_VERSION = 1
+CMCD_ROLLUP_SEMANTIC_VERSION = 2
+_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION = 1
 MAX_GAP_SPANS = 16
 MAX_GAP_MINUTES = 720
 
@@ -77,6 +78,41 @@ def _hist_mids_sql(col: str) -> str:
     return f"arrayMap(k -> if(k = 0, 0.0, 100.0 * pow(600000.0, (toFloat64(k) - 256.0 + 0.5) / 672.0)), mapKeys({col}))"
 
 
+def _exact_hist_cdf_sql(map_alias: str, quantiles: tuple[float, ...], *, is_tuple: bool = False) -> str:
+    """Exact Float64 weighted CDF quantiles from a ``Map(UInt16, Float64)`` or ``Tuple(Array(UInt16), Array(Float64))`` alias."""
+    q_list = ", ".join(str(q) for q in quantiles)
+    zip_expr = (
+        f"arrayZip({map_alias}.1, {map_alias}.2)"
+        if is_tuple
+        else f"arrayZip(mapKeys({map_alias}), mapValues({map_alias}))"
+    )
+    pairs = f"arraySort(x -> x.1, {zip_expr})"
+    cum = f"arrayCumSum(x -> x.2, {pairs})"
+    tot = f"arraySum(x -> x.2, {pairs})"
+    return (
+        f"if({tot} > 0, "
+        "arrayMap(k -> if(k = 0, 0.0, 100.0 * pow(600000.0, (toFloat64(k) - 256.0 + 0.5) / 672.0)), "
+        f"arrayMap(q -> arrayFirst((p, c) -> c >= q * {tot}, {pairs}, {cum}).1, [{q_list}])), "
+        "CAST([], 'Array(Float64)'))"
+    )
+
+
+def _exact_hist_median_sql(map_alias: str, *, empty_expr: str = "CAST(NULL, 'Nullable(Float64)')") -> str:
+    tot = f"arraySum(mapValues({map_alias}))"
+    return f"if({tot} > 0, arrayElement({_exact_hist_cdf_sql(map_alias, (0.5,))}, 1), {empty_expr})"
+
+
+def _cmcd_gated_col(col: str, *, alias: str | None = None, is_float: bool = False) -> str:
+    old_expr = col if is_float else f"toFloat64({col})"
+    expr = f"if(semantic_version >= {CMCD_ROLLUP_SEMANTIC_VERSION}, w_{col}, {old_expr})"
+    return f"{expr} AS {alias}" if alias else expr
+
+
+def _cmcd_gated_hist(col: str, *, alias: str | None = None) -> str:
+    expr = f"if(semantic_version >= {CMCD_ROLLUP_SEMANTIC_VERSION}, w_{col}, CAST({col}, 'Map(UInt16, Float64)'))"
+    return f"{expr} AS {alias}" if alias else expr
+
+
 def _rollup_where(domain: str, *, sem_ver_filter: bool = True) -> str:
     clauses = [
         "service_id={service_id:String}",
@@ -86,7 +122,7 @@ def _rollup_where(domain: str, *, sem_ver_filter: bool = True) -> str:
         "bucket_start < {end:DateTime64(3)}",
     ]
     if sem_ver_filter:
-        clauses.append("semantic_version = {sem_ver:UInt8}")
+        clauses.append(f"semantic_version IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}})")
     return " AND ".join(clauses)
 
 
@@ -131,17 +167,17 @@ def _coverage_sql(*, include_visibility: bool = True) -> str:
                     bucket_start,
                     sumIf(events, is_vis) AS ev,
                     groupBitOrIf(presence_bits, is_vis) AS pres,
-                    sumIf(br_sum, is_vis AND ot = '') AS ot_empty_br_sum,
+                    sumIf({_cmcd_gated_col("br_sum", is_float=True)}, is_vis AND ot = '') AS ot_empty_br_sum,
                     toUInt8(countIf(is_vis) > 0) AS has_sum,
                     toUInt8(0) AS has_dim,
                     toUInt8(0) AS has_sess,
                     toUInt8(0) AS has_agg,
-                    countIf(is_vis AND semantic_version != {{sem_ver:UInt8}}) AS bad_ver,
+                    countIf(is_vis AND semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}})) AS bad_ver,
                     countIf(NOT is_vis) AS s_unf,
                     toUInt64(0) AS d_unf,
                     toUInt64(0) AS m_unf
                 FROM (
-                    SELECT bucket_start, ot, semantic_version, events, presence_bits, br_sum,
+                    SELECT bucket_start, ot, semantic_version, events, presence_bits, br_sum, w_br_sum,
                         toUInt8(publication_state='visible' AND {sum_fence}) AS is_vis
                     FROM {CMCD_SUMMARY_TABLE}
                     WHERE {time_where}
@@ -152,7 +188,7 @@ def _coverage_sql(*, include_visibility: bool = True) -> str:
                     bucket_start,
                     toUInt64(0), toUInt32(0), toFloat64(0),
                     toUInt8(0), toUInt8(countIf(is_vis) > 0), toUInt8(0), toUInt8(0),
-                    countIf(is_vis AND semantic_version != {{sem_ver:UInt8}}),
+                    countIf(is_vis AND semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}})),
                     toUInt64(0), countIf(NOT is_vis), toUInt64(0)
                 FROM (
                     SELECT bucket_start, semantic_version,
@@ -166,7 +202,7 @@ def _coverage_sql(*, include_visibility: bool = True) -> str:
                     bucket_start,
                     toUInt64(0), toUInt32(0), toFloat64(0),
                     toUInt8(0), toUInt8(0), toUInt8(countIf(is_vis) > 0), toUInt8(0),
-                    countIf(is_vis AND semantic_version != {{sem_ver:UInt8}}),
+                    countIf(is_vis AND semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}})),
                     toUInt64(0), toUInt64(0), countIf(NOT is_vis)
                 FROM (
                     SELECT bucket_start, semantic_version,
@@ -186,12 +222,12 @@ def _coverage_sql(*, include_visibility: bool = True) -> str:
                     bucket_start,
                     sum(events) AS ev,
                     groupBitOr(presence_bits) AS pres,
-                    sumIf(br_sum, ot = '') AS ot_empty_br_sum,
+                    sumIf({_cmcd_gated_col("br_sum", is_float=True)}, ot = '') AS ot_empty_br_sum,
                     toUInt8(1) AS has_sum,
                     toUInt8(0) AS has_dim,
                     toUInt8(0) AS has_sess,
                     toUInt8(0) AS has_agg,
-                    countIf(semantic_version != {{sem_ver:UInt8}}) AS bad_ver
+                    countIf(semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}})) AS bad_ver
                 FROM {CMCD_SUMMARY_TABLE}
                 WHERE {sum_where}
                 GROUP BY bucket_start"""
@@ -200,7 +236,7 @@ def _coverage_sql(*, include_visibility: bool = True) -> str:
                     bucket_start,
                     toUInt64(0), toUInt32(0), toFloat64(0),
                     toUInt8(0), toUInt8(1), toUInt8(0), toUInt8(0),
-                    countIf(semantic_version != {{sem_ver:UInt8}})
+                    countIf(semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}}))
                 FROM {CMCD_DIMS_TABLE}
                 WHERE {dim_where}
                 GROUP BY bucket_start"""
@@ -209,7 +245,7 @@ def _coverage_sql(*, include_visibility: bool = True) -> str:
                     bucket_start,
                     toUInt64(0), toUInt32(0), toFloat64(0),
                     toUInt8(0), toUInt8(0), toUInt8(1), toUInt8(0),
-                    countIf(semantic_version != {{sem_ver:UInt8}})
+                    countIf(semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}}))
                 FROM {CMCD_SESSION_MINUTE_TABLE}
                 WHERE {sess_where}
                 GROUP BY bucket_start"""
@@ -248,8 +284,8 @@ def _coverage_sql(*, include_visibility: bool = True) -> str:
 
 
 def _safe_ratio(num: Any, den: Any) -> float | None:
-    count = int(den or 0)
-    if count <= 0:
+    count = float(den or 0.0)
+    if count <= 0.0:
         return None
     val = float(num or 0.0) / count
     return val if math.isfinite(val) else None
@@ -413,7 +449,7 @@ def _merge_additive_rows(
     base: Mapping[str, Any],
     extra: Mapping[str, Any],
 ) -> dict[str, Any]:
-    int_keys = (
+    float_keys = (
         "events",
         "bs_true_cnt",
         "su_true_cnt",
@@ -423,8 +459,6 @@ def _merge_additive_rows(
         "bl_cnt_all",
         "util_cnt_v",
         "util_cnt_all",
-    )
-    float_keys = (
         "br_sum_v",
         "br_sum_all",
         "bl_sum_v",
@@ -433,9 +467,6 @@ def _merge_additive_rows(
         "util_sum_all",
     )
     merged = dict(base)
-    for key in int_keys:
-        if key in base or key in extra:
-            merged[key] = int(base.get(key) or 0) + int(extra.get(key) or 0)
     for key in float_keys:
         if key in base or key in extra:
             merged[key] = float(base.get(key) or 0.0) + float(extra.get(key) or 0.0)
@@ -458,16 +489,16 @@ def _merge_dim_rows(
             merged[key] = {
                 "dimension": dim,
                 "value": val,
-                "request_count": int(row.get("request_count") or 0),
-                "bs_true_cnt": int(row.get("bs_true_cnt") or 0),
+                "request_count": float(row.get("request_count") or 0.0),
+                "bs_true_cnt": float(row.get("bs_true_cnt") or 0.0),
                 "br_sum": float(row.get("br_sum") or 0.0),
-                "br_cnt": int(row.get("br_cnt") or 0),
+                "br_cnt": float(row.get("br_cnt") or 0.0),
             }
         else:
-            acc["request_count"] += int(row.get("request_count") or 0)
-            acc["bs_true_cnt"] += int(row.get("bs_true_cnt") or 0)
+            acc["request_count"] += float(row.get("request_count") or 0.0)
+            acc["bs_true_cnt"] += float(row.get("bs_true_cnt") or 0.0)
             acc["br_sum"] += float(row.get("br_sum") or 0.0)
-            acc["br_cnt"] += int(row.get("br_cnt") or 0)
+            acc["br_cnt"] += float(row.get("br_cnt") or 0.0)
     return list(merged.values())
 
 
@@ -1080,48 +1111,44 @@ def try_cmcd_rollup_aggregates(
         q_cond_v = f"ot = 'v' AND {rollup_q_filter}" if rollup_q_filter else "ot = 'v'"
         q_cond_all = rollup_q_filter
         extra_q_dummies: list[tuple[str, str]] = []
+        outer_q_exprs: list[str] = []
         if req_ts["buffer_health_ts"] and has["bl"]:
-            bl_mids = _hist_mids_sql("bl_hist")
             if has_video_filter:
-                sel.append(
-                    f"quantilesTDigestWeightedArrayIf(0.5, 0.95)({bl_mids}, mapValues(bl_hist), {q_cond_v}) AS _bl_q"
-                )
+                sel.append(f"sumMapIf(bl_hist, {q_cond_v}) AS _bl_m")
+                outer_q_exprs.append(f"{_exact_hist_cdf_sql('_bl_m', (0.5, 0.95))} AS _bl_q")
                 extra_q_dummies.append(("_bl_q", "CAST([], 'Array(Float64)')"))
             elif q_cond_all:
-                sel.append(
-                    f"quantilesTDigestWeightedArrayIf(0.5, 0.95)({bl_mids}, mapValues(bl_hist), {q_cond_all}) AS _bl_q_all"
-                )
+                sel.append(f"sumMapIf(bl_hist, {q_cond_all}) AS _bl_m")
+                outer_q_exprs.append(f"{_exact_hist_cdf_sql('_bl_m', (0.5, 0.95))} AS _bl_q_all")
                 extra_q_dummies.append(("_bl_q_all", "CAST([], 'Array(Float64)')"))
             else:
-                sel.append(f"quantilesTDigestWeightedArray(0.5, 0.95)({bl_mids}, mapValues(bl_hist)) AS _bl_q_all")
+                sel.append("sumMap(bl_hist) AS _bl_m")
+                outer_q_exprs.append(f"{_exact_hist_cdf_sql('_bl_m', (0.5, 0.95))} AS _bl_q_all")
                 extra_q_dummies.append(("_bl_q_all", "CAST([], 'Array(Float64)')"))
         if req_ts["throughput_ts"] and has["mtp"]:
-            mtp_mids = _hist_mids_sql("mtp_hist")
             if has_video_filter:
-                sel.append(
-                    f"quantilesTDigestWeightedArrayIf(0.5, 0.95, 0.99)({mtp_mids}, mapValues(mtp_hist), {q_cond_v}) AS _mtp_q"
-                )
+                sel.append(f"sumMapIf(mtp_hist, {q_cond_v}) AS _mtp_m")
+                outer_q_exprs.append(f"{_exact_hist_cdf_sql('_mtp_m', (0.5, 0.95, 0.99))} AS _mtp_q")
                 extra_q_dummies.append(("_mtp_q", "CAST([], 'Array(Float64)')"))
             elif q_cond_all:
-                sel.append(
-                    f"quantilesTDigestWeightedArrayIf(0.5, 0.95, 0.99)({mtp_mids}, mapValues(mtp_hist), {q_cond_all}) AS _mtp_q_all"
-                )
+                sel.append(f"sumMapIf(mtp_hist, {q_cond_all}) AS _mtp_m")
+                outer_q_exprs.append(f"{_exact_hist_cdf_sql('_mtp_m', (0.5, 0.95, 0.99))} AS _mtp_q_all")
                 extra_q_dummies.append(("_mtp_q_all", "CAST([], 'Array(Float64)')"))
             else:
-                sel.append(
-                    f"quantilesTDigestWeightedArray(0.5, 0.95, 0.99)({mtp_mids}, mapValues(mtp_hist)) AS _mtp_q_all"
-                )
+                sel.append("sumMap(mtp_hist) AS _mtp_m")
+                outer_q_exprs.append(f"{_exact_hist_cdf_sql('_mtp_m', (0.5, 0.95, 0.99))} AS _mtp_q_all")
                 extra_q_dummies.append(("_mtp_q_all", "CAST([], 'Array(Float64)')"))
         elif want_overview and has["mtp"] and not uncovered_has_events:
-            mtp_mids = _hist_mids_sql("mtp_hist")
             if has_video_filter:
-                sel.append(
-                    f"quantileTDigestWeightedArrayIf(0.5)({mtp_mids}, mapValues(mtp_hist), ot = 'v') AS _med_mtp_v"
-                )
-                extra_q_dummies.append(("_med_mtp_v", "CAST(0.0, 'Float64')"))
+                sel.append("sumMapIf(mtp_hist, ot = 'v') AS _mtp_m")
+                empty_f64 = "CAST(0.0, 'Float64')"
+                outer_q_exprs.append(f"{_exact_hist_median_sql('_mtp_m', empty_expr=empty_f64)} AS _med_mtp_v")
+                extra_q_dummies.append(("_med_mtp_v", empty_f64))
             else:
-                sel.append(f"quantileTDigestWeightedArray(0.5)({mtp_mids}, mapValues(mtp_hist)) AS _med_mtp_all")
-                extra_q_dummies.append(("_med_mtp_all", "CAST(0.0, 'Float64')"))
+                sel.append("sumMap(mtp_hist) AS _mtp_m")
+                empty_f64 = "CAST(0.0, 'Float64')"
+                outer_q_exprs.append(f"{_exact_hist_median_sql('_mtp_m', empty_expr=empty_f64)} AS _med_mtp_all")
+                extra_q_dummies.append(("_med_mtp_all", empty_f64))
         if need_ts_group and want_overview:
             group_sql = "GROUP BY GROUPING SETS ((bucket_ts), ())"
         elif need_ts_group:
@@ -1129,11 +1156,31 @@ def try_cmcd_rollup_aggregates(
         else:
             group_sql = ""
         bucket_col_sql = "bucket_start, " if rollup_q_filter else ""
-        summary_body = (
+        sum_base_cols = (
+            f"is_overall, bucket_ts, events, bs_true_cnt, su_true_cnt, "
+            f"{br_sum_col}, {br_cnt_col}, {bl_sum_col}, {bl_cnt_col}, {util_sum_col}, {util_cnt_col}"
+        )
+        summary_inner = (
             f"SELECT {', '.join(sel)} FROM ("
             "SELECT toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
-            f"{bucket_col_sql}ot, events, bs_true_cnt, su_true_cnt, br_sum, br_cnt, bl_sum, bl_cnt, util_sum, util_cnt, bl_hist, mtp_hist "
+            f"{bucket_col_sql}ot, "
+            f"{_cmcd_gated_col('events', alias='events')}, "
+            f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}, "
+            f"{_cmcd_gated_col('su_true_cnt', alias='su_true_cnt')}, "
+            f"{_cmcd_gated_col('br_sum', alias='br_sum', is_float=True)}, "
+            f"{_cmcd_gated_col('br_cnt', alias='br_cnt')}, "
+            f"{_cmcd_gated_col('bl_sum', alias='bl_sum', is_float=True)}, "
+            f"{_cmcd_gated_col('bl_cnt', alias='bl_cnt')}, "
+            f"{_cmcd_gated_col('util_sum', alias='util_sum', is_float=True)}, "
+            f"{_cmcd_gated_col('util_cnt', alias='util_cnt')}, "
+            f"{_cmcd_gated_hist('bl_hist', alias='bl_hist')}, "
+            f"{_cmcd_gated_hist('mtp_hist', alias='mtp_hist')} "
             f"FROM {CMCD_SUMMARY_TABLE} WHERE {sum_where}) {group_sql}"
+        )
+        summary_body = (
+            f"SELECT {sum_base_cols}, {', '.join(outer_q_exprs)} FROM ({summary_inner})"
+            if outer_q_exprs
+            else summary_inner
         )
         if dim_names:
             sum_out_cols = [
@@ -1159,15 +1206,15 @@ def try_cmcd_rollup_aggregates(
                 "value",
                 "toUInt8(0) AS is_overall",
                 "toUInt32(0) AS bucket_ts",
-                "sum(request_count) AS events",
-                "sum(bs_true_cnt) AS bs_true_cnt",
-                "toUInt64(0) AS su_true_cnt",
-                f"sum(br_sum) AS {br_sum_col}",
-                f"sum(br_cnt) AS {br_cnt_col}",
+                f"sum({_cmcd_gated_col('request_count')}) AS events",
+                f"sum({_cmcd_gated_col('bs_true_cnt')}) AS bs_true_cnt",
+                "toFloat64(0) AS su_true_cnt",
+                f"sum({_cmcd_gated_col('br_sum', is_float=True)}) AS {br_sum_col}",
+                f"sum({_cmcd_gated_col('br_cnt')}) AS {br_cnt_col}",
                 f"toFloat64(0) AS {bl_sum_col}",
-                f"toUInt64(0) AS {bl_cnt_col}",
+                f"toFloat64(0) AS {bl_cnt_col}",
                 f"toFloat64(0) AS {util_sum_col}",
-                f"toUInt64(0) AS {util_cnt_col}",
+                f"toFloat64(0) AS {util_cnt_col}",
                 *(f"{dummy} AS {alias}" for alias, dummy in extra_q_dummies),
             ]
             summary_and_dims_sql = (
@@ -1248,8 +1295,10 @@ def try_cmcd_rollup_aggregates(
     elif dim_names:
         dims_sql = (
             "/* cmcd_rollup:dims */ SELECT dimension, value, "
-            "sum(request_count) AS request_count, sum(bs_true_cnt) AS bs_true_cnt, "
-            "sum(br_sum) AS br_sum, sum(br_cnt) AS br_cnt "
+            f"sum({_cmcd_gated_col('request_count')}) AS request_count, "
+            f"sum({_cmcd_gated_col('bs_true_cnt')}) AS bs_true_cnt, "
+            f"sum({_cmcd_gated_col('br_sum', is_float=True)}) AS br_sum, "
+            f"sum({_cmcd_gated_col('br_cnt')}) AS br_cnt "
             f"FROM {CMCD_DIMS_TABLE} WHERE {dim_where} AND dimension IN ({', '.join(dim_names)}) "
             "GROUP BY dimension, value"
         )
@@ -1303,10 +1352,10 @@ def try_cmcd_rollup_aggregates(
                 "SELECT grouping(bucket_ts) AS g_bkt, bucket_ts, "
                 "min(first_ts_ms) AS sess_first_ts_ms, "
                 "(max(last_ts_ms) - min(first_ts_ms)) / 1000.0 AS duration, "
-                f"toUInt8(max(bs_true_cnt) > 0) AS had_reb{ladder_agg_sql} "
+                f"toUInt8(max({_cmcd_gated_col('bs_true_cnt')}) > 0) AS had_reb{ladder_agg_sql} "
                 "FROM ("
                 "SELECT toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
-                f"sid_h, first_ts_ms, last_ts_ms, bs_true_cnt{ladder_col_sql} "
+                f"sid_h, first_ts_ms, last_ts_ms, semantic_version, bs_true_cnt, w_bs_true_cnt{ladder_col_sql} "
                 f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where}) "
                 "GROUP BY GROUPING SETS ((bucket_ts, sid_h), (sid_h))"
             )
@@ -1319,14 +1368,14 @@ def try_cmcd_rollup_aggregates(
             middle_sql = (
                 "SELECT min(first_ts_ms) AS sess_first_ts_ms, "
                 "(max(last_ts_ms) - min(first_ts_ms)) / 1000.0 AS duration, "
-                f"toUInt8(max(bs_true_cnt) > 0) AS had_reb{ladder_agg_sql} "
+                f"toUInt8(max({_cmcd_gated_col('bs_true_cnt')}) > 0) AS had_reb{ladder_agg_sql} "
                 f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} GROUP BY sid_h"
             )
             tags_sql = life_tags_sql
         else:
             middle_sql = (
                 "SELECT toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
-                "toFloat64(0) AS duration, toUInt8(max(bs_true_cnt) > 0) AS had_reb "
+                f"toFloat64(0) AS duration, toUInt8(max({_cmcd_gated_col('bs_true_cnt')}) > 0) AS had_reb "
                 f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} GROUP BY bucket_ts, sid_h"
             )
             tags_sql = "[('ts', toString(bucket_ts))]"
@@ -1428,7 +1477,12 @@ def try_cmcd_rollup_aggregates(
             "max(bs_true_cnt) > 0 AS had_reb, "
             f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
             f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
-            f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({where_any}) "
+            f"FROM (SELECT cid, asn, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}, "
+            f"{_cmcd_gated_col(br_sum_col, alias=br_sum_col, is_float=True)}, "
+            f"{_cmcd_gated_col(br_cnt_col, alias=br_cnt_col)}, "
+            f"{_cmcd_gated_col(bl_sum_col, alias=bl_sum_col, is_float=True)}, "
+            f"{_cmcd_gated_col(bl_cnt_col, alias=bl_cnt_col)} "
+            f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({where_any})) "
             f"GROUP BY GROUPING SETS ({gsets}) "
             f"HAVING {having_any}"
             ") GROUP BY kind, k)) WHERE rn <= {top_n:UInt32}"
@@ -1441,9 +1495,11 @@ def try_cmcd_rollup_aggregates(
             f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
             f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias}, "
             f"{null_f64} AS {mtp_alias} "
-            "FROM (SELECT cid, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
-            f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
-            f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
+            f"FROM (SELECT cid, sid_h, max({_cmcd_gated_col('bs_true_cnt')}) > 0 AS had_reb, "
+            f"sum({_cmcd_gated_col(br_sum_col, is_float=True)}) AS {br_sum_col}, "
+            f"sum({_cmcd_gated_col(br_cnt_col)}) AS {br_cnt_col}, "
+            f"sum({_cmcd_gated_col(bl_sum_col, is_float=True)}) AS {bl_sum_col}, "
+            f"sum({_cmcd_gated_col(bl_cnt_col)}) AS {bl_cnt_col} "
             f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND cid != '' "
             "GROUP BY cid, sid_h) GROUP BY cid ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
         )
@@ -1455,16 +1511,17 @@ def try_cmcd_rollup_aggregates(
             f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
             f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias}, "
             f"{null_f64} AS {mtp_alias} "
-            "FROM (SELECT asn, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
-            f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
-            f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
+            f"FROM (SELECT asn, sid_h, max({_cmcd_gated_col('bs_true_cnt')}) > 0 AS had_reb, "
+            f"sum({_cmcd_gated_col(br_sum_col, is_float=True)}) AS {br_sum_col}, "
+            f"sum({_cmcd_gated_col(br_cnt_col)}) AS {br_cnt_col}, "
+            f"sum({_cmcd_gated_col(bl_sum_col, is_float=True)}) AS {bl_sum_col}, "
+            f"sum({_cmcd_gated_col(bl_cnt_col)}) AS {bl_cnt_col} "
             f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND asn > 0 "
             "GROUP BY asn, sid_h) GROUP BY asn ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
         )
         bd_branches.append(("rebuffer_by_asn", asn_body))
 
     if need_country_sess:
-        mtp_mids = _hist_mids_sql("_mh")
         country_body = (
             "SELECT 'country' AS kind, country AS k, toUInt64(count()) AS session_count, "
             "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
@@ -1472,10 +1529,10 @@ def try_cmcd_rollup_aggregates(
             f"toNullable(sumIf({mtp_alias} * {req_alias}, {req_alias} > 0 AND isFinite({mtp_alias})) "
             f"/ nullIf(sumIf({req_alias}, {req_alias} > 0 AND isFinite({mtp_alias})), 0)) AS {mtp_alias} "
             "FROM (SELECT country, sid_h, had_reb, "
-            f"arrayReduce('quantileTDigestWeighted(0.5)', {mtp_mids}, mapValues(_mh)) AS {mtp_alias}, "
+            f"{_exact_hist_median_sql('_mh')} AS {mtp_alias}, "
             f"arraySum(mapValues(_mh)) AS {req_alias} "
-            "FROM (SELECT country, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
-            f"sumMap({mtp_col}) AS _mh "
+            f"FROM (SELECT country, sid_h, max({_cmcd_gated_col('bs_true_cnt')}) > 0 AS had_reb, "
+            f"sumMap({_cmcd_gated_hist(mtp_col)}) AS _mh "
             f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND country != '' "
             "GROUP BY country, sid_h)) "
             "GROUP BY country ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
@@ -1619,8 +1676,8 @@ def try_cmcd_rollup_aggregates(
                     "p50_buffer": round_fn(_q_item(row, q_col, 0)),
                     "p95_buffer": round_fn(_q_item(row, q_col, 1)),
                     "starvation_rate": (
-                        round_fn(int(row.get("bs_true_cnt") or 0) * 100.0 / int(row["events"]))
-                        if has_bs_effective and int(row.get("events") or 0) > 0
+                        round_fn(float(row.get("bs_true_cnt") or 0.0) * 100.0 / float(row["events"]))
+                        if has_bs_effective and float(row.get("events") or 0.0) > 0.0
                         else None
                     ),
                 }
@@ -1671,8 +1728,8 @@ def try_cmcd_rollup_aggregates(
             {
                 bucket: {
                     "startup_ratio": (
-                        round_fn(int(row.get("su_true_cnt") or 0) * 100.0 / int(row["events"]))
-                        if int(row.get("events") or 0) > 0
+                        round_fn(float(row.get("su_true_cnt") or 0.0) * 100.0 / float(row["events"]))
+                        if float(row.get("events") or 0.0) > 0.0
                         else None
                     )
                 }
@@ -1764,10 +1821,11 @@ def try_cmcd_rollup_aggregates(
     if req_ot and has["ot"]:
         ot_rows = sorted(
             dim_by_kind.get("ot", []),
-            key=lambda r: (-int(r["request_count"] or 0), str(r["value"])),
+            key=lambda r: (-float(r["request_count"] or 0.0), str(r["value"])),
         )
         result["object_type_dist"] = [
-            {"object_type": row["value"], "request_count": int(row["request_count"] or 0)} for row in ot_rows
+            {"object_type": row["value"], "request_count": int(round(float(row["request_count"] or 0.0)))}
+            for row in ot_rows
         ]
 
     if req_sf and has["sf"] and sessions_known:
@@ -1799,12 +1857,12 @@ def try_cmcd_rollup_aggregates(
             result["bitrate_ladder"] = [
                 {
                     "tier": bitrate_ladder_tiers[int(str(row["value"]).removeprefix("all:"))],
-                    "request_count": int(row.get("request_count") or 0),
+                    "request_count": int(round(float(row.get("request_count") or 0.0))),
                     "session_count": ladder_sess.get(str(row["value"]), 0) if sessions_known else None,
                     "avg_bitrate": round_fn(_safe_ratio(row.get("br_sum"), row.get("br_cnt"))),
                     "rebuffer_rate": (
-                        round_fn(int(row.get("bs_true_cnt") or 0) * 100.0 / int(row["request_count"]))
-                        if has_bs_effective and int(row.get("request_count") or 0) > 0
+                        round_fn(float(row.get("bs_true_cnt") or 0.0) * 100.0 / float(row["request_count"]))
+                        if has_bs_effective and float(row.get("request_count") or 0.0) > 0.0
                         else None
                     ),
                 }
@@ -1826,7 +1884,7 @@ def try_cmcd_rollup_aggregates(
                 {
                     "stream_type": row["value"],
                     "session_count": st_sess.get(str(row["value"]), 0) if sessions_known else None,
-                    "request_count": int(row.get("request_count") or 0),
+                    "request_count": int(round(float(row.get("request_count") or 0.0))),
                 }
                 for row in st_rows
             ]

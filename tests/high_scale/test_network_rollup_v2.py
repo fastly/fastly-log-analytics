@@ -1448,11 +1448,11 @@ def test_network_v2_map_metro_and_heatmap_use_quantile_state_merge(monkeypatch: 
     )
     map_metro_sql = next(s for s in calls if "/* hs_network:map_metro_v2 */" in s)
     heatmap_sql = next(s for s in calls if "/* hs_network:heatmap_v2 */" in s)
-    assert "quantilesExactWeightedArrayState(0.1, 0.5)(" in map_metro_sql
-    assert "quantilesExactWeightedArrayMerge(0.1, 0.5)(" in map_metro_sql
+    assert "sumMapState(" in map_metro_sql
+    assert "sumMapMerge(rtt_st)" in map_metro_sql
     assert "GROUP BY GROUPING SETS ((value, bucket_ts), (value))" in map_metro_sql
-    assert "quantilesExactWeightedArrayState(0.1, 0.5, 0.95, 0.99)(" in heatmap_sql
-    assert "quantilesExactWeightedArrayMerge(0.1, 0.5, 0.95, 0.99)(" in heatmap_sql
+    assert "sumMapState(" in heatmap_sql
+    assert "sumMapMerge(rtt_st)" in heatmap_sql
     assert "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in heatmap_sql
     assert "ORDER BY is_metro DESC, bucket_ts DESC, reqs DESC" in map_metro_sql
     assert "ORDER BY is_whole DESC, bucket_ts DESC, reqs DESC LIMIT 200 BY is_whole, asn" in heatmap_sql

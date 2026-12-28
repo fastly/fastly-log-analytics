@@ -23,6 +23,8 @@ from backend.high_scale._common import (
     visible_rollup_publication_fence_sql,
 )
 from backend.high_scale.archive import build_cmcd_projection_key
+from backend.high_scale.origin import _sample_weight_expr
+from backend.high_scale.value_rollup import _LN_600K
 from backend.models.analytics import CmcdRequest
 from backend.repositories.utils.response_cache import (
     ResponseMemo,
@@ -177,6 +179,21 @@ def _format_bucket_ts(epoch_s: Any) -> str:
     return datetime.fromtimestamp(int(epoch_s), UTC).strftime(_BUCKET_FORMAT)
 
 
+_CMCD_SAMPLE_WEIGHT_SQL = (
+    "ifNull(if(isFinite(sample_prob) AND sample_prob > 0 AND sample_prob <= 1, 1.0 / sample_prob, 1.0), 1.0)"
+)
+
+
+def _cmcd_hist_slot_sql(val_expr: str) -> str:
+    nonnull = f"ifNull({val_expr}, -1.0)"
+    pos_finite = f"(isFinite({nonnull}) AND {nonnull} > 0)"
+    return (
+        f"toUInt16(if({pos_finite}, "
+        f"least(2047, greatest(1, toInt64(floor((log(if({pos_finite}, {nonnull}, 100.0) / 100.0) "
+        f"/ {_LN_600K!r}) * 672.0)) + 256)), 0))"
+    )
+
+
 def _events_sql(
     cols: Iterable[str],
     *,
@@ -187,7 +204,16 @@ def _events_sql(
     use_mat: bool = False,
     extra_exprs: Mapping[str, str] | None = None,
 ) -> str:
-    exprs = {**(_MAT_EVENT_COL_EXPRS if use_mat else _EVENT_COL_EXPRS), **(extra_exprs or {})}
+    sample_w_expr = (
+        f"{_sample_weight_expr(from_table)} AS sample_w"
+        if from_table != "cmcd_projection_facts"
+        else f"{_CMCD_SAMPLE_WEIGHT_SQL} AS sample_w"
+    )
+    exprs = {
+        **(_MAT_EVENT_COL_EXPRS if use_mat else _EVENT_COL_EXPRS),
+        "sample_w": sample_w_expr,
+        **(extra_exprs or {}),
+    }
     proj = ",\n           ".join(asn_expr if col == "asn" else exprs[col] for col in cols)
     return f"\n    SELECT {proj}\n    FROM {from_table}{prewhere_clause}\n    WHERE {where}\n"
 
@@ -482,7 +508,9 @@ def _fetch_raw_top_content(
     )
     use_mat = _use_materialized_cmcd_cols(service.client, from_table)
     prewhere_clause = f"\n    PREWHERE {prewhere}" if prewhere else ""
-    cols = ("sid_h", "ot", "cid", "br", "bl") if has_video_filter else ("sid_h", "cid", "br", "bl")
+    cols = (
+        ("sid_h", "ot", "cid", "br", "bl", "sample_w") if has_video_filter else ("sid_h", "cid", "br", "bl", "sample_w")
+    )
     events_sql = _events_sql(
         cols,
         from_table=from_table,
@@ -492,14 +520,20 @@ def _fetch_raw_top_content(
         use_mat=use_mat,
     )
     if has_video_filter:
-        br_inner = f"sumIf(br, {_VIDEO} AND br IS NOT NULL) AS sum_br, countIf({_VIDEO} AND br IS NOT NULL) AS br_reqs"
-        bl_inner = f"sumIf(bl, {_VIDEO} AND bl IS NOT NULL) AS sum_bl, countIf({_VIDEO} AND bl IS NOT NULL) AS bl_reqs"
+        br_inner = (
+            f"sumIf(br * sample_w, {_VIDEO} AND br IS NOT NULL) AS sum_br, "
+            f"sumIf(sample_w, {_VIDEO} AND br IS NOT NULL) AS br_reqs"
+        )
+        bl_inner = (
+            f"sumIf(bl * sample_w, {_VIDEO} AND bl IS NOT NULL) AS sum_bl, "
+            f"sumIf(sample_w, {_VIDEO} AND bl IS NOT NULL) AS bl_reqs"
+        )
         br_outer = "toNullable(sum(sum_br) / nullIf(sum(br_reqs), 0)) AS avg_br"
         bl_outer = "toNullable(sum(sum_bl) / nullIf(sum(bl_reqs), 0)) AS avg_bl"
         br_key, bl_key = "avg_br", "avg_bl"
     else:
-        br_inner = "sumIf(br, br IS NOT NULL) AS sum_br_all, countIf(br IS NOT NULL) AS br_reqs_all"
-        bl_inner = "sumIf(bl, bl IS NOT NULL) AS sum_bl_all, countIf(bl IS NOT NULL) AS bl_reqs_all"
+        br_inner = "sumIf(br * sample_w, br IS NOT NULL) AS sum_br_all, sumIf(sample_w, br IS NOT NULL) AS br_reqs_all"
+        bl_inner = "sumIf(bl * sample_w, bl IS NOT NULL) AS sum_bl_all, sumIf(sample_w, bl IS NOT NULL) AS bl_reqs_all"
         br_outer = "toNullable(sum(sum_br_all) / nullIf(sum(br_reqs_all), 0)) AS avg_br_all"
         bl_outer = "toNullable(sum(sum_bl_all) / nullIf(sum(bl_reqs_all), 0)) AS avg_bl_all"
         br_key, bl_key = "avg_br_all", "avg_bl_all"
@@ -601,12 +635,14 @@ def _fetch_raw_gap_summary(
     bucket_seconds: int,
     include_quantiles: bool,
 ) -> dict[str, Any]:
+    from backend.high_scale.cmcd_rollup import _exact_hist_cdf_sql
+
     from_table, asn_expr, prewhere_clause, where, params, use_mat = _raw_span_scope(
         service, req, spans, live_ch=live_ch
     )
     params = {**params, "bucket_seconds": int(bucket_seconds)}
     need_ts_group = any(req_ts[k] for k in ("buffer_health_ts", "bitrate_ts", "throughput_ts", "startup_ts"))
-    cols = ["ts", "ot", "bl", "br", "tb", "bs", "su"]
+    cols = ["ts", "ot", "bl", "br", "tb", "bs", "su", "sample_w"]
     if include_quantiles and req_ts.get("throughput_ts"):
         cols.append("mtp")
     events_sql = _events_sql(
@@ -620,50 +656,68 @@ def _fetch_raw_gap_summary(
     sel = [
         "grouping(bucket_ts) AS is_overall" if need_ts_group else "toUInt8(1) AS is_overall",
         "bucket_ts" if need_ts_group else "toUInt32(0) AS bucket_ts",
-        "toUInt64(count()) AS events",
-        "toUInt64(countIf(bs = 1)) AS bs_true_cnt",
-        "toUInt64(countIf(su = 1)) AS su_true_cnt",
+        "toFloat64(sum(sample_w)) AS events",
+        "toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt",
+        "toFloat64(sumIf(sample_w, su = 1)) AS su_true_cnt",
     ]
     if has_video_filter:
         sel += [
-            f"toFloat64(sumIf(br, {_VIDEO} AND br IS NOT NULL)) AS br_sum_v",
-            f"toUInt64(countIf({_VIDEO} AND br IS NOT NULL)) AS br_cnt_v",
-            f"toFloat64(sumIf(bl, {_VIDEO} AND bl IS NOT NULL)) AS bl_sum_v",
-            f"toUInt64(countIf({_VIDEO} AND bl IS NOT NULL)) AS bl_cnt_v",
-            f"toFloat64(sumIf(br / tb, {_VIDEO} AND br IS NOT NULL AND tb IS NOT NULL AND tb > 0)) AS util_sum_v",
-            f"toUInt64(countIf({_VIDEO} AND br IS NOT NULL AND tb IS NOT NULL AND tb > 0)) AS util_cnt_v",
+            f"toFloat64(sumIf(br * sample_w, {_VIDEO} AND br IS NOT NULL)) AS br_sum_v",
+            f"toFloat64(sumIf(sample_w, {_VIDEO} AND br IS NOT NULL)) AS br_cnt_v",
+            f"toFloat64(sumIf(bl * sample_w, {_VIDEO} AND bl IS NOT NULL)) AS bl_sum_v",
+            f"toFloat64(sumIf(sample_w, {_VIDEO} AND bl IS NOT NULL)) AS bl_cnt_v",
+            f"toFloat64(sumIf((br / tb) * sample_w, {_VIDEO} AND br IS NOT NULL AND tb IS NOT NULL AND tb > 0)) AS util_sum_v",
+            f"toFloat64(sumIf(sample_w, {_VIDEO} AND br IS NOT NULL AND tb IS NOT NULL AND tb > 0)) AS util_cnt_v",
         ]
     else:
         sel += [
-            "toFloat64(sumIf(br, br IS NOT NULL)) AS br_sum_all",
-            "toUInt64(countIf(br IS NOT NULL)) AS br_cnt_all",
-            "toFloat64(sumIf(bl, bl IS NOT NULL)) AS bl_sum_all",
-            "toUInt64(countIf(bl IS NOT NULL)) AS bl_cnt_all",
-            "toFloat64(sumIf(br / tb, br IS NOT NULL AND tb IS NOT NULL AND tb > 0)) AS util_sum_all",
-            "toUInt64(countIf(br IS NOT NULL AND tb IS NOT NULL AND tb > 0)) AS util_cnt_all",
+            "toFloat64(sumIf(br * sample_w, br IS NOT NULL)) AS br_sum_all",
+            "toFloat64(sumIf(sample_w, br IS NOT NULL)) AS br_cnt_all",
+            "toFloat64(sumIf(bl * sample_w, bl IS NOT NULL)) AS bl_sum_all",
+            "toFloat64(sumIf(sample_w, bl IS NOT NULL)) AS bl_cnt_all",
+            "toFloat64(sumIf((br / tb) * sample_w, br IS NOT NULL AND tb IS NOT NULL AND tb > 0)) AS util_sum_all",
+            "toFloat64(sumIf(sample_w, br IS NOT NULL AND tb IS NOT NULL AND tb > 0)) AS util_cnt_all",
         ]
+    outer_q_exprs: list[str] = []
     if include_quantiles and req_ts.get("buffer_health_ts"):
-        if has_video_filter:
-            sel.append(f"quantilesTDigestIf(0.5, 0.95)(bl, {_VIDEO}) AS _bl_q")
-        else:
-            sel.append("quantilesTDigest(0.5, 0.95)(bl) AS _bl_q_all")
+        bl_cond = (
+            f"{_VIDEO} AND bl IS NOT NULL AND isFinite(ifNull(bl, 0.0))"
+            if has_video_filter
+            else "bl IS NOT NULL AND isFinite(ifNull(bl, 0.0))"
+        )
+        sel.append(f"sumMapIf([{_cmcd_hist_slot_sql('bl')}], [sample_w], {bl_cond}) AS _bl_m")
+        q_alias = "_bl_q" if has_video_filter else "_bl_q_all"
+        outer_q_exprs.append(f"{_exact_hist_cdf_sql('_bl_m', (0.5, 0.95), is_tuple=True)} AS {q_alias}")
     if include_quantiles and req_ts.get("throughput_ts"):
-        if has_video_filter:
-            sel.append(f"quantilesTDigestIf(0.5, 0.95, 0.99)(mtp, {_VIDEO}) AS _mtp_q")
-        else:
-            sel.append("quantilesTDigest(0.5, 0.95, 0.99)(mtp) AS _mtp_q_all")
+        mtp_cond = (
+            f"{_VIDEO} AND mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
+            if has_video_filter
+            else "mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
+        )
+        sel.append(f"sumMapIf([{_cmcd_hist_slot_sql('mtp')}], [sample_w], {mtp_cond}) AS _mtp_m")
+        q_alias = "_mtp_q" if has_video_filter else "_mtp_q_all"
+        outer_q_exprs.append(f"{_exact_hist_cdf_sql('_mtp_m', (0.5, 0.95, 0.99), is_tuple=True)} AS {q_alias}")
     if need_ts_group and want_overview:
         group_sql = "GROUP BY GROUPING SETS ((bucket_ts), ()) ORDER BY is_overall, bucket_ts"
     elif need_ts_group:
         group_sql = "GROUP BY bucket_ts ORDER BY bucket_ts"
     else:
         group_sql = ""
-    sql = (
-        f"/* cmcd_rollup:gap_summary */ SELECT {', '.join(sel)} FROM ("
+    inner_sql = (
+        f"SELECT {', '.join(sel)} FROM ("
         "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
         + ", ".join(c for c in cols if c != "ts")
         + f" FROM ({events_sql})) {group_sql}"
     )
+    if outer_q_exprs:
+        suffix = "_v" if has_video_filter else "_all"
+        base_cols = (
+            f"is_overall, bucket_ts, events, bs_true_cnt, su_true_cnt, "
+            f"br_sum{suffix}, br_cnt{suffix}, bl_sum{suffix}, bl_cnt{suffix}, util_sum{suffix}, util_cnt{suffix}"
+        )
+        sql = f"/* cmcd_rollup:gap_summary */ SELECT {base_cols}, {', '.join(outer_q_exprs)} FROM ({inner_sql})"
+    else:
+        sql = f"/* cmcd_rollup:gap_summary */ {inner_sql}"
     rows = service.client.execute(sql, params)
     overall = next((r for r in rows if int(r.get("is_overall") or 0) == 1), {})
     ts_rows = [r for r in rows if int(r.get("is_overall") or 0) == 0] if need_ts_group else []
@@ -680,24 +734,35 @@ def _fetch_raw_gap_quantiles(
     req_ts: Mapping[str, bool],
     bucket_seconds: int,
 ) -> list[dict[str, Any]]:
+    from backend.high_scale.cmcd_rollup import _exact_hist_cdf_sql
+
     from_table, asn_expr, prewhere_clause, where, params, use_mat = _raw_span_scope(
         service, req, spans, live_ch=live_ch
     )
     params = {**params, "bucket_seconds": int(bucket_seconds)}
-    cols = ["ts", "ot"]
+    cols = ["ts", "ot", "sample_w"]
     sel = ["toUnixTimestamp(toStartOfInterval(ts, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts"]
+    outer_q_exprs: list[str] = []
     if req_ts.get("buffer_health_ts"):
         cols.append("bl")
-        if has_video_filter:
-            sel.append(f"quantilesTDigestIf(0.5, 0.95)(bl, {_VIDEO}) AS _bl_q")
-        else:
-            sel.append("quantilesTDigest(0.5, 0.95)(bl) AS _bl_q_all")
+        bl_cond = (
+            f"{_VIDEO} AND bl IS NOT NULL AND isFinite(ifNull(bl, 0.0))"
+            if has_video_filter
+            else "bl IS NOT NULL AND isFinite(ifNull(bl, 0.0))"
+        )
+        sel.append(f"sumMapIf([{_cmcd_hist_slot_sql('bl')}], [sample_w], {bl_cond}) AS _bl_m")
+        q_alias = "_bl_q" if has_video_filter else "_bl_q_all"
+        outer_q_exprs.append(f"{_exact_hist_cdf_sql('_bl_m', (0.5, 0.95), is_tuple=True)} AS {q_alias}")
     if req_ts.get("throughput_ts"):
         cols.append("mtp")
-        if has_video_filter:
-            sel.append(f"quantilesTDigestIf(0.5, 0.95, 0.99)(mtp, {_VIDEO}) AS _mtp_q")
-        else:
-            sel.append("quantilesTDigest(0.5, 0.95, 0.99)(mtp) AS _mtp_q_all")
+        mtp_cond = (
+            f"{_VIDEO} AND mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
+            if has_video_filter
+            else "mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
+        )
+        sel.append(f"sumMapIf([{_cmcd_hist_slot_sql('mtp')}], [sample_w], {mtp_cond}) AS _mtp_m")
+        q_alias = "_mtp_q" if has_video_filter else "_mtp_q_all"
+        outer_q_exprs.append(f"{_exact_hist_cdf_sql('_mtp_m', (0.5, 0.95, 0.99), is_tuple=True)} AS {q_alias}")
     events_sql = _events_sql(
         cols,
         from_table=from_table,
@@ -706,7 +771,11 @@ def _fetch_raw_gap_quantiles(
         where=where,
         use_mat=use_mat,
     )
-    sql = f"/* cmcd_rollup:gap_quantiles */ SELECT {', '.join(sel)} FROM ({events_sql}) GROUP BY bucket_ts ORDER BY bucket_ts"
+    sql = (
+        f"/* cmcd_rollup:gap_quantiles */ SELECT bucket_ts, {', '.join(outer_q_exprs)} FROM ("
+        f"SELECT {', '.join(sel)} FROM ({events_sql}) GROUP BY bucket_ts"
+        ") ORDER BY bucket_ts"
+    )
     return list(service.client.execute(sql, params))
 
 
@@ -722,7 +791,7 @@ def _fetch_raw_gap_dims(
         service, req, spans, live_ch=live_ch
     )
     wanted_dims = {d.strip("'") for d in dim_names}
-    cols: list[str] = []
+    cols: list[str] = ["sample_w"]
     if "ot" in wanted_dims or "ladder" in wanted_dims:
         cols.append("ot")
     if "st" in wanted_dims:
@@ -740,14 +809,14 @@ def _fetch_raw_gap_dims(
     branches: list[str] = []
     if "ot" in wanted_dims:
         branches.append(
-            "SELECT 'ot' AS dimension, ot AS value, toUInt64(count()) AS request_count, "
-            "toUInt64(0) AS bs_true_cnt, toFloat64(0) AS br_sum, toUInt64(0) AS br_cnt "
+            "SELECT 'ot' AS dimension, ot AS value, toFloat64(sum(sample_w)) AS request_count, "
+            "toFloat64(0) AS bs_true_cnt, toFloat64(0) AS br_sum, toFloat64(0) AS br_cnt "
             "FROM _gap_ev WHERE ot != '' GROUP BY ot"
         )
     if "st" in wanted_dims:
         branches.append(
-            "SELECT 'st' AS dimension, st AS value, toUInt64(count()) AS request_count, "
-            "toUInt64(0) AS bs_true_cnt, toFloat64(0) AS br_sum, toUInt64(0) AS br_cnt "
+            "SELECT 'st' AS dimension, st AS value, toFloat64(sum(sample_w)) AS request_count, "
+            "toFloat64(0) AS bs_true_cnt, toFloat64(0) AS br_sum, toFloat64(0) AS br_cnt "
             "FROM _gap_ev WHERE st != '' GROUP BY st"
         )
     if "ladder" in wanted_dims:
@@ -755,8 +824,8 @@ def _fetch_raw_gap_dims(
         branches.append(
             "SELECT 'ladder' AS dimension, "
             f"if({_VIDEO}, {tier_expr}, concat('all:', {tier_expr})) AS value, "
-            "toUInt64(count()) AS request_count, toUInt64(countIf(bs = 1)) AS bs_true_cnt, "
-            "toFloat64(sum(br)) AS br_sum, toUInt64(count()) AS br_cnt "
+            "toFloat64(sum(sample_w)) AS request_count, toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt, "
+            "toFloat64(sum(br * sample_w)) AS br_sum, toFloat64(sum(sample_w)) AS br_cnt "
             f"FROM _gap_ev WHERE (({_VIDEO}) OR ot = '') AND br IS NOT NULL AND br > 0 GROUP BY value"
         )
     if not branches:

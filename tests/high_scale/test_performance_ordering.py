@@ -147,12 +147,14 @@ def test_projection_ranks_and_reports_only_timed_requests() -> None:
     source = """
         FROM (
             SELECT if(number = 0, '/sparse', '/timed') AS value, 20 AS requests,
-                   number + 5 AS latency_count, latency_count * 1000 AS latency_sum_ms,
+                   number + 5 AS latency_count, toFloat64(latency_count) AS w_latency_count,
+                   toFloat64(latency_count * 1000) AS latency_sum_ms, toFloat64(latency_sum_ms) AS w_latency_sum_ms,
                    1000 AS latency_min_us, 1000 AS latency_max_us, 2 AS semantic_version,
                    [1000] AS latency_sk_v, [latency_count] AS latency_sk_w,
+                   [toFloat64(latency_count)] AS latency_sk_wf,
                    1000 AS latency_p50_ms, 1000 AS latency_p95_ms, 1000 AS latency_p99_ms
             FROM numbers(2)
-        ) GROUP BY value
+        )) GROUP BY value
     """
     query = prefix + source + tail.split(" GROUP BY value ", 1)[1]
     query = query.replace("{dimensions_semantic_version:UInt8}", "2").replace("{limit:UInt32}", "20")

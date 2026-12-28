@@ -18,7 +18,8 @@ if TYPE_CHECKING:
     from backend.core.request_telemetry import HighScaleSections
     from backend.high_scale.ingest_controller import HighScaleService
 
-VALUE_SUMMARY_SEMANTIC_VERSION = 1
+VALUE_SUMMARY_SEMANTIC_VERSION = 2
+_VALUE_SUMMARY_MIN_SUPPORTED_VERSION = 1
 logger = logging.getLogger(__name__)
 MAX_GAP_SPANS = 16
 MAX_GAP_MINUTES = 720
@@ -27,6 +28,13 @@ _HIST_OFFSET = 256
 _HIST_MAX_SLOT = 2047
 _LN_600K = math.log(600_000.0)
 _FLOAT_ROLLUP_KEYS = frozenset({"sum_hit_elapsed", "sum_miss_elapsed"})
+
+
+def _gated_sum_sql(col: str, *, alias: str | None = None) -> str:
+    target = alias or col
+    if col in _FLOAT_ROLLUP_KEYS:
+        return f"sum(if(semantic_version >= {VALUE_SUMMARY_SEMANTIC_VERSION}, w_{col}, {col})) AS {target}"
+    return f"sum(if(semantic_version >= {VALUE_SUMMARY_SEMANTIC_VERSION}, w_{col}, toFloat64({col}))) AS {target}"
 
 
 def split_minute_window(
@@ -68,10 +76,8 @@ def _merge_rollup_bucket_rows(
                     continue
                 if col == "elapsed_hist":
                     acc["elapsed_hist"] = merge_elapsed_hist((acc, row))
-                elif col in _FLOAT_ROLLUP_KEYS:
-                    acc[col] = float(acc.get(col) or 0.0) + float(val or 0.0)
                 else:
-                    acc[col] = int(acc.get(col) or 0) + int(val or 0)
+                    acc[col] = float(acc.get(col) or 0.0) + float(val or 0.0)
     return [merged[k] for k in sorted(merged, key=order_keys.__getitem__)]
 
 
@@ -148,35 +154,35 @@ def hist_slot_midpoint_us(slot: int) -> float:
     return 100.0 * (600_000.0 ** ((slot - _HIST_OFFSET + 0.5) / _HIST_BUCKETS))
 
 
-def merge_elapsed_hist(rows: Sequence[Mapping[str, Any]]) -> dict[int, int]:
+def merge_elapsed_hist(rows: Sequence[Mapping[str, Any]]) -> dict[int, float]:
     """Merge ``elapsed_hist`` maps returned from ClickHouse across rows."""
-    merged: dict[int, int] = {}
+    merged: dict[int, float] = {}
     for row in rows:
         raw = row.get("elapsed_hist")
         if not isinstance(raw, Mapping):
             continue
         for raw_key, raw_cnt in raw.items():
-            cnt = int(raw_cnt or 0)
-            if cnt <= 0:
+            cnt = float(raw_cnt or 0.0)
+            if cnt <= 0.0:
                 continue
             slot = int(raw_key)
-            merged[slot] = merged.get(slot, 0) + cnt
+            merged[slot] = merged.get(slot, 0.0) + cnt
     return merged
 
 
-def hist_percentiles_ms(hist: Mapping[int, int], quantiles: Sequence[float]) -> tuple[float | None, ...]:
+def hist_percentiles_ms(hist: Mapping[int, int | float], quantiles: Sequence[float]) -> tuple[float | None, ...]:
     """Compute linear-interpolated percentiles in milliseconds from a slot-count map."""
-    bins = sorted((int(slot), int(cnt)) for slot, cnt in hist.items() if int(cnt) > 0)
+    bins = sorted((int(slot), float(cnt)) for slot, cnt in hist.items() if float(cnt) > 0.0)
     if not bins:
         return tuple(None for _ in quantiles)
     total = sum(cnt for _, cnt in bins)
-    cum_counts: list[int] = []
-    running = 0
+    cum_counts: list[float] = []
+    running = 0.0
     for _, cnt in bins:
         running += cnt
         cum_counts.append(running)
 
-    def _val_at(index: int) -> float:
+    def _val_at(index: float) -> float:
         for (slot, _), cum in zip(bins, cum_counts, strict=True):
             if cum > index:
                 return hist_slot_midpoint_us(slot) / 1000.0
@@ -184,13 +190,13 @@ def hist_percentiles_ms(hist: Mapping[int, int], quantiles: Sequence[float]) -> 
 
     out: list[float | None] = []
     for q in quantiles:
-        pos = (total - 1) * q
+        pos = max(0.0, (total - 1.0) * q)
         lo, hi = math.floor(pos), math.ceil(pos)
         if lo == hi:
-            out.append(_val_at(lo))
+            out.append(_val_at(float(lo)))
         else:
-            lo_val = _val_at(lo)
-            hi_val = _val_at(hi)
+            lo_val = _val_at(float(lo))
+            hi_val = _val_at(float(hi))
             out.append(lo_val + (hi_val - lo_val) * (pos - lo))
     return tuple(out)
 
@@ -198,76 +204,79 @@ def hist_percentiles_ms(hist: Mapping[int, int], quantiles: Sequence[float]) -> 
 def _rollup_select_cols(query_bucket_sec: int, wanted: set[str]) -> list[str]:
     cols = [
         f"toDateTime(intDiv(toUInt32(bucket_start), {query_bucket_sec}) * {query_bucket_sec}, 'UTC') AS bucket",
-        "sum(requests) AS total",
+        _gated_sum_sql("requests", alias="total"),
     ]
     if {"overview", "caching", "performance"} & wanted:
         cols.extend(
             [
-                "sum(hit_cnt) AS hit_cnt",
-                "sum(miss_cnt) AS miss_cnt",
-                "sum(pass_cnt) AS pass_cnt",
-                "sum(synth_cnt) AS synth_cnt",
+                _gated_sum_sql("hit_cnt"),
+                _gated_sum_sql("miss_cnt"),
+                _gated_sum_sql("pass_cnt"),
+                _gated_sum_sql("synth_cnt"),
             ]
         )
     if {"overview", "caching"} & wanted:
         cols.extend(
             [
-                "sum(bandwidth_saved) AS bandwidth_saved",
-                "sum(total_bytes) AS total_bytes",
-                "sum(origin_cnt) AS origin_cnt",
+                _gated_sum_sql("bandwidth_saved"),
+                _gated_sum_sql("total_bytes"),
+                _gated_sum_sql("origin_cnt"),
             ]
         )
     if "caching" in wanted:
         cols.extend(
             [
-                "sum(shield_hit) AS shield_hit",
-                "sum(shield_cacheable) AS shield_cacheable",
+                _gated_sum_sql("shield_hit"),
+                _gated_sum_sql("shield_cacheable"),
             ]
         )
     if {"overview", "security", "bots"} & wanted:
-        cols.append("sum(waf_sample_cnt) AS waf_sample_cnt")
+        cols.append(_gated_sum_sql("waf_sample_cnt"))
     if "overview" in wanted or "security" in wanted:
-        cols.append("sum(waf_blocked) AS waf_blocked")
+        cols.append(_gated_sum_sql("waf_blocked"))
     if {"overview", "performance"} & wanted:
         cols.extend(
             [
-                "sum(sum_hit_elapsed) AS sum_hit_elapsed",
-                "sum(cnt_hit_elapsed) AS cnt_hit_elapsed",
-                "sum(sum_miss_elapsed) AS sum_miss_elapsed",
-                "sum(cnt_miss_elapsed) AS cnt_miss_elapsed",
+                _gated_sum_sql("sum_hit_elapsed"),
+                _gated_sum_sql("cnt_hit_elapsed"),
+                _gated_sum_sql("sum_miss_elapsed"),
+                _gated_sum_sql("cnt_miss_elapsed"),
             ]
         )
     if "performance" in wanted:
-        cols.append("sumMap(elapsed_hist) AS elapsed_hist")
+        cols.append(
+            f"sumMap(if(semantic_version >= {VALUE_SUMMARY_SEMANTIC_VERSION}, "
+            "w_elapsed_hist, CAST(elapsed_hist, 'Map(UInt16, Float64)'))) AS elapsed_hist"
+        )
     if "security" in wanted:
         cols.extend(
             [
-                "sum(waf_inspected) AS waf_inspected",
-                "sum(waf_logged) AS waf_logged",
-                "sum(waf_passed) AS waf_passed",
+                _gated_sum_sql("waf_inspected"),
+                _gated_sum_sql("waf_logged"),
+                _gated_sum_sql("waf_passed"),
             ]
         )
     if {"security", "bots"} & wanted:
-        cols.append("sum(waf_sig_cnt) AS waf_sig_cnt")
+        cols.append(_gated_sum_sql("waf_sig_cnt"))
     if "network" in wanted:
         cols.extend(
             [
-                "sum(proto_sample_cnt) AS proto_sample_cnt",
-                "sum(http3_cnt) AS http3_cnt",
-                "sum(h2_cnt) AS h2_cnt",
-                "sum(h11_cnt) AS h11_cnt",
-                "sum(tls_sample_cnt) AS tls_sample_cnt",
-                "sum(tls_cnt) AS tls_cnt",
-                "sum(ipv6_cnt) AS ipv6_cnt",
-                "sum(ipv6_sample_cnt) AS ipv6_sample_cnt",
+                _gated_sum_sql("proto_sample_cnt"),
+                _gated_sum_sql("http3_cnt"),
+                _gated_sum_sql("h2_cnt"),
+                _gated_sum_sql("h11_cnt"),
+                _gated_sum_sql("tls_sample_cnt"),
+                _gated_sum_sql("tls_cnt"),
+                _gated_sum_sql("ipv6_cnt"),
+                _gated_sum_sql("ipv6_sample_cnt"),
             ]
         )
     if "bots" in wanted:
         cols.extend(
             [
-                "sum(bot_requests) AS bot_requests",
-                "sum(verified_bots) AS verified_bots",
-                "sum(ua_cnt) AS ua_cnt",
+                _gated_sum_sql("bot_requests"),
+                _gated_sum_sql("verified_bots"),
+                _gated_sum_sql("ua_cnt"),
             ]
         )
     return cols
@@ -326,7 +335,8 @@ def query_value_rollup_buckets(
         "sum(val_reqs) AS val_reqs, sum(agg_reqs) AS agg_reqs "
         "FROM ("
         "SELECT bucket_start, toUInt8(1) AS has_val, toUInt8(0) AS has_agg, "
-        "count() AS val_rows, countIf(semantic_version != {sem_ver:UInt8}) AS bad_sem_ver, "
+        "count() AS val_rows, "
+        f"countIf(semantic_version NOT IN ({_VALUE_SUMMARY_MIN_SUPPORTED_VERSION}, {{sem_ver:UInt8}})) AS bad_sem_ver, "
         "sum(requests) AS val_reqs, toUInt64(0) AS agg_reqs "
         f"FROM {VALUE_SUMMARY_TABLE} WHERE {val_where} GROUP BY bucket_start "
         "UNION ALL "
@@ -459,15 +469,15 @@ def query_value_rollup_buckets(
     for row in rows:
         item = {k: v for k, v in row.items() if k != "elapsed_hist"} if "performance" in wanted else dict(row)
         if "overview" in wanted:
-            item["threats_cnt"] = int(item.get("waf_blocked") or 0)
+            item["threats_cnt"] = float(item.get("waf_blocked") or 0.0)
             if "security" not in wanted:
                 item.pop("waf_blocked", None)
         if "network" in wanted:
             item["other_proto_cnt"] = (
-                int(item.get("total") or 0)
-                - int(item.get("http3_cnt") or 0)
-                - int(item.get("h2_cnt") or 0)
-                - int(item.get("h11_cnt") or 0)
+                float(item.get("total") or 0.0)
+                - float(item.get("http3_cnt") or 0.0)
+                - float(item.get("h2_cnt") or 0.0)
+                - float(item.get("h11_cnt") or 0.0)
             )
         clean_rows.append(item)
     return ValueRollupResult(
