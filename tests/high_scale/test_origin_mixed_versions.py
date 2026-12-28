@@ -581,7 +581,7 @@ def test_origin_mixed_full_window_legacy_uses_exact_facts_path(tmp_path: Path) -
     assert res["summary"]["has_data"] is True
     assert res["summary"]["_approx"] is False
     assert res["summary"]["ottfb_p50_ms"] == 20.0
-    assert ORIGIN_SEMANTIC_VERSION == 2
+    assert ORIGIN_SEMANTIC_VERSION == 3
 
 
 def test_origin_mixed_unbounded_and_gap_window_collapsing(tmp_path: Path) -> None:

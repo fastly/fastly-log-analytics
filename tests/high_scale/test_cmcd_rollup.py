@@ -893,7 +893,7 @@ def test_cmcd_rollup_chdb_parity_all_sections_multi_minute_multi_batch(
         assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
         assert "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h))" in bd_sql
         assert "sumMap(mtp_hist_v) AS _mh" in bd_sql
-        assert "arrayReduce('quantileTDigestWeighted(0.5)'" in bd_sql
+        assert "arrayCumSum(" in bd_sql and "quantileTDigestWeighted" not in bd_sql
 
         CmcdAggregatesResponse.model_validate(roll_res)
         assert roll_res["has_data"] is True
@@ -1040,7 +1040,7 @@ def test_cmcd_rollup_chdb_parity_no_ot_uses_all_prefix_and_bl_without_bs(
         assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
         assert "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h))" in bd_sql
         assert "sumMap(mtp_hist_all) AS _mh" in bd_sql
-        assert "arrayReduce('quantileTDigestWeighted(0.5)'" in bd_sql
+        assert "arrayCumSum(" in bd_sql and "quantileTDigestWeighted" not in bd_sql
         assert roll_res["overview"]["rebuffer_rate"] == 0.0
         assert roll_res["overview"]["active_sessions"] == raw_res["overview"]["active_sessions"]
         assert roll_res["overview"]["avg_bitrate"] == raw_res["overview"]["avg_bitrate"]

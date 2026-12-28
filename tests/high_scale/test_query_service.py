@@ -1595,7 +1595,7 @@ def test_waterfall_queries_count_known_rows_and_flag_legacy_summary_rows() -> No
     assert "sum(first_byte_count) AS first_byte_requests" in sql
     assert "sum(last_byte_count) AS last_byte_requests" in sql
     assert "countIf(semantic_version < {waterfall_semantic_version:UInt8}) AS legacy_rows" in sql
-    assert params["waterfall_semantic_version"] == WATERFALL_SEMANTIC_VERSION == 3
+    assert params["waterfall_semantic_version"] == 3 and WATERFALL_SEMANTIC_VERSION == 4
     assert client.markers == {"waterfall"}
     filtered = _PerfClient()
     _run_perf(
@@ -1603,8 +1603,8 @@ def test_waterfall_queries_count_known_rows_and_flag_legacy_summary_rows() -> No
     )
     sql = filtered.sql_for("waterfall")[0]
     assert "custom_fields['cache']" in sql and "startsWith" not in sql
-    assert "count(ottfb_ms) AS first_byte_requests" in sql
-    assert "count(ottlb_ms) AS last_byte_requests" in sql
+    assert "sumIf(_sample_weight, isNotNull(ottfb_ms)) AS first_byte_requests" in sql
+    assert "sumIf(_sample_weight, isNotNull(ottlb_ms)) AS last_byte_requests" in sql
 
 
 @pytest.mark.no_postgres
@@ -1797,8 +1797,8 @@ def test_ttl_projection_counts_outside_waterfall_and_respects_boundaries() -> No
     assert row["bucket_start"] == "2026-09-16T14:00:00+00:00"
     assert (row["component_count"], row["first_byte_count"], row["last_byte_count"]) == (0, 0, 0)
     assert (row["ttl_lt_60s"], row["ttl_1m_1h"], row["ttl_1h_1d"], row["ttl_gt_1d"]) == (3, 2, 2, 2)
-    assert row["ttl_semantic_version"] == 1
-    assert row["semantic_version"] == WATERFALL_SEMANTIC_VERSION == 3
+    assert row["ttl_semantic_version"] == 2
+    assert row["semantic_version"] == WATERFALL_SEMANTIC_VERSION == 4
 
 
 @pytest.mark.no_postgres
@@ -3406,7 +3406,7 @@ def test_shapes_all_origin_sections_from_bounded_projection_queries() -> None:
     percentile_queries = [sql for sql, _ in client.calls if "_q" in sql or "quantiles" in sql]
     assert percentile_queries
     for sql in percentile_queries:
-        assert "quantilesExactWeightedArray" in sql and "_sk_v" in sql and "_sk_w" in sql
+        assert "sumMap" in sql and "_sk_v" in sql and "_sk_wf" in sql
         assert "latency_p50_us" not in sql and "latency_p95_us" not in sql and "* latency_count" not in sql
 
 
@@ -3714,15 +3714,25 @@ def test_builds_minute_summary_dimension_rows_and_mergeable_sketches():
             "bucket_start": "2026-09-16T14:00:00+00:00",
             "capture_v1": captured_sources(events[0]) & captured_sources(events[1]),
             "requests": 2,
+            "w_requests": 2.0,
             "misses": 1,
+            "w_misses": 1.0,
             "passes": 1,
+            "w_passes": 1.0,
             "origin_5xx": 1,
+            "w_origin_5xx": 1.0,
             "status_count": 2,
+            "w_status_count": 2.0,
             "origin_bytes": 400,
+            "w_origin_bytes": 400.0,
             "latency_count": 2,
+            "w_latency_count": 2.0,
             "ttlb_count": 2,
+            "w_ttlb_count": 2.0,
             "overhead_count": 2,
+            "w_overhead_count": 2.0,
             "origin_bytes_count": 2,
+            "w_origin_bytes_count": 2.0,
             "latency_p50_us": 1500.0,
             "latency_p75_us": 1750.0,
             "latency_p95_us": 1950.0,
@@ -3734,7 +3744,7 @@ def test_builds_minute_summary_dimension_rows_and_mergeable_sketches():
             "semantic_version": ORIGIN_SEMANTIC_VERSION,
         },
     )
-    assert ORIGIN_SEMANTIC_VERSION == 2
+    assert ORIGIN_SEMANTIC_VERSION == 3
     assert {row["semantic_version"] for row in projection.dimension_rows} == {ORIGIN_SEMANTIC_VERSION}
     url = next(row for row in projection.dimension_rows if row["dimension"] == "url" and row["value"] == "/a")
     assert url["requests"] == 2 and url["origin_5xx"] == 1 and url["latency_p50_us"] == 1500.0
