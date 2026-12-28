@@ -4525,17 +4525,19 @@ def test_request_flush_accounting_counts_ingested_request_files_per_emission_buc
             (key(11, 30, "x").replace("raw/request/", "raw/rum/"), "rum_vitals", "source_deleted", 1, 1000, at),
             ("tenant-a/raw/request/year=2026/month=11/day=07/hour=11/minute=30/no-timestamp.log.zst",
              "request", "source_deleted", 1, 1000, at),
+            ("tenant-a/raw/request/year=2026/month=11/day=07/hour=11/minute=30/custom/2026-11-07T11:30:05.000-nested.log.zst",
+             "request", "source_deleted", 1, 13, at),
         ],
     )  # fmt: skip
     start, end = datetime(2026, 11, 7, 10, 0, tzinfo=UTC), datetime(2026, 11, 7, 12, 0, tzinfo=UTC)
     try:
         assert control.request_flush_accounting(sid, start, end, 13) == {
             "2026-11-07T10": (10, 1),
-            "2026-11-07T11": (5, 2),
+            "2026-11-07T11": (18, 3),
             "2026-11-07T12": (7, 1),
         }
         day = datetime(2026, 11, 7, tzinfo=UTC)
-        assert control.request_flush_accounting(sid, day, day + timedelta(days=1), 10) == {"2026-11-07": (2022, 6)}
+        assert control.request_flush_accounting(sid, day, day + timedelta(days=1), 10) == {"2026-11-07": (2035, 7)}
         assert control.request_flush_accounting("svc-with-no-sources", start, end, 13) == {}
     finally:
         with control.transaction() as connection:

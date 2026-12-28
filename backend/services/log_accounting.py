@@ -265,16 +265,39 @@ def _clickhouse_row_counts_per_bucket(
 
             if by in ("hour", "day") and whole_hours and within_rollup_ttl:
                 expected_hours = list(range(int(start_utc.timestamp()), int(end_utc.timestamp()), 3600))
+                settled_counts: dict[str, int] = {}
+                remaining_hours = expected_hours
+                query_params: dict[str, Any] = base_params
+                span_hour_count = len(expected_hours)
+                if not callable(query_fn):
+                    from backend.high_scale.insights.settled_rollup import read_settled_hours
+
+                    settled_map = read_settled_hours(client, service_id, start_utc, end_utc)
+                    if settled_map:
+                        for hour in expected_hours:
+                            marker = settled_map.get(hour)
+                            if marker is not None:
+                                bucket = datetime.fromtimestamp(hour, tz=UTC).strftime(fmt)
+                                settled_counts[bucket] = settled_counts.get(bucket, 0) + marker.source_rows
+                        remaining_hours = [hour for hour in expected_hours if hour not in settled_map]
+                        if not remaining_hours:
+                            return settled_counts
+                        span_hour_count = (remaining_hours[-1] + 3600 - remaining_hours[0]) // 3600
+                        query_params = {
+                            "service_id": service_id,
+                            "start": datetime.fromtimestamp(remaining_hours[0], tz=UTC),
+                            "end": datetime.fromtimestamp(remaining_hours[-1] + 3600, tz=UTC),
+                        }
                 rollup_counts: dict[str, int] | None = None
-                missing_hours = expected_hours
+                missing_hours = remaining_hours
                 try:
-                    marked_hours = _read_marked_hours(base_params)
-                    sealed_hours = [hour for hour in expected_hours if hour in marked_hours]
+                    marked_hours = _read_marked_hours(query_params)
+                    sealed_hours = [hour for hour in remaining_hours if hour in marked_hours]
                     if sealed_hours:
-                        gap_hours = [hour for hour in expected_hours if hour not in marked_hours]
+                        gap_hours = [hour for hour in remaining_hours if hour not in marked_hours]
                         sealed_filter = (
                             f" AND {pk_range_or_expr(_contiguous_hour_spans(sealed_hours), column='bucket_start')}"
-                            if gap_hours
+                            if len(sealed_hours) != span_hour_count
                             else ""
                         )
                         rollup_from = scoped_effective_rollup_from_sql(
@@ -291,19 +314,28 @@ def _clickhouse_row_counts_per_bucket(
                             f"FROM {rollup_from} "
                             "GROUP BY bucket"
                         )
-                        rollup_counts = _run_bucket_query(rollup_sql, base_params)
+                        rollup_counts = _run_bucket_query(rollup_sql, query_params)
                         missing_hours = gap_hours
                 except Exception as exc:
                     logger.debug("[log-accounting] hourly rollup unavailable, falling back to request_facts: %s", exc)
                     rollup_counts = None
-                    missing_hours = expected_hours
+                    missing_hours = remaining_hours
 
                 if rollup_counts is not None:
+                    merged = dict(settled_counts)
+                    for bucket, count in rollup_counts.items():
+                        merged[bucket] = merged.get(bucket, 0) + count
                     if not missing_hours:
-                        return rollup_counts
+                        return merged
                     gap_filter = f" WHERE {pk_range_or_expr(_contiguous_hour_spans(missing_hours), column=ts_col)}"
-                    gap_counts = _run_bucket_query(_facts_sql(gap_filter), base_params)
-                    merged = dict(rollup_counts)
+                    gap_counts = _run_bucket_query(_facts_sql(gap_filter), query_params)
+                    for bucket, count in gap_counts.items():
+                        merged[bucket] = merged.get(bucket, 0) + count
+                    return merged
+                if settled_counts:
+                    gap_filter = f" WHERE {pk_range_or_expr(_contiguous_hour_spans(remaining_hours), column=ts_col)}"
+                    gap_counts = _run_bucket_query(_facts_sql(gap_filter), query_params)
+                    merged = dict(settled_counts)
                     for bucket, count in gap_counts.items():
                         merged[bucket] = merged.get(bucket, 0) + count
                     return merged

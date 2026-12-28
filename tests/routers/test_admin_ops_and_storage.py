@@ -1083,6 +1083,95 @@ def test_log_accounting_clickhouse_row_counts_per_bucket():
 
 
 @pytest.mark.no_postgres
+@pytest.mark.usefixtures("frozen_clock", "_clear_log_accounting_ttl_caches")
+def test_log_accounting_uses_settled_marker_source_rows_without_scanning_repair():
+    from backend.services import log_accounting as _la
+
+    now_hr = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    h1 = now_hr - timedelta(hours=2)
+    h2 = now_hr - timedelta(hours=1)
+    end_hr = now_hr + timedelta(hours=1)
+    h1_lbl, h2_lbl, now_lbl = (h.strftime("%Y-%m-%dT%H") for h in (h1, h2, now_hr))
+    src = {"name": "svc_settled", "service_id": "svc_settled"}
+
+    class _ExecClient:
+        def __init__(self, settled_rows: list[dict]) -> None:
+            self.settled_rows = settled_rows
+            self.calls: list[str] = []
+
+        def execute(self, sql: str, params=None):  # noqa: ARG002
+            self.calls.append(sql)
+            if "request_insight_hourly_settled_v1_marker" in sql:
+                return list(self.settled_rows)
+            if "request_insight_hourly_v2_repair_marker" in sql and "request_aggregates_1h_v2_dirty" in sql:
+                return []
+            if "FROM request_facts" in sql:
+                return [{"bucket": now_lbl, "n": 17}]
+            raise AssertionError(f"unexpected SQL: {sql}")
+
+    all_settled = _ExecClient(
+        [
+            {
+                "hour": int(h1.timestamp()),
+                "generation": 10,
+                "source_rows": 100,
+                "batch_checksum": 1,
+                "source_digest": "d",
+                "built_at": 10,
+            },
+            {
+                "hour": int(h2.timestamp()),
+                "generation": 11,
+                "source_rows": 200,
+                "batch_checksum": 2,
+                "source_digest": "d",
+                "built_at": 11,
+            },
+            {
+                "hour": int(now_hr.timestamp()),
+                "generation": 12,
+                "source_rows": 5,
+                "batch_checksum": 3,
+                "source_digest": "d",
+                "built_at": 12,
+            },
+        ]
+    )
+    with patch("backend.core.clickhouse.get_clickhouse_client", return_value=all_settled):
+        assert _la._clickhouse_row_counts_per_bucket(src, h1, end_hr, "hour") == {h1_lbl: 100, h2_lbl: 200, now_lbl: 5}
+    assert len(all_settled.calls) == 1
+    assert "request_insight_hourly_settled_v1_marker" in all_settled.calls[0]
+
+    _la._CLICKHOUSE_COUNTS_CACHE.clear()
+    partial = _ExecClient(
+        [
+            {
+                "hour": int(h1.timestamp()),
+                "generation": 10,
+                "source_rows": 100,
+                "batch_checksum": 1,
+                "source_digest": "d",
+                "built_at": 10,
+            },
+            {
+                "hour": int(h2.timestamp()),
+                "generation": 11,
+                "source_rows": 200,
+                "batch_checksum": 2,
+                "source_digest": "d",
+                "built_at": 11,
+            },
+        ]
+    )
+    with patch("backend.core.clickhouse.get_clickhouse_client", return_value=partial):
+        assert _la._clickhouse_row_counts_per_bucket(src, h1, end_hr, "hour") == {h1_lbl: 100, h2_lbl: 200, now_lbl: 17}
+    assert not any("request_insight_hourly_v2_repair FINAL" in sql for sql in partial.calls)
+    facts_sql = next(sql for sql in partial.calls if "FROM request_facts" in sql)
+    assert str(int(now_hr.timestamp())) in facts_sql
+    assert str(int(h1.timestamp())) not in facts_sql
+
+
+@pytest.mark.no_postgres
 def test_usage_logging_settings_zones_and_validation(client, tmp_path, monkeypatch):
     monkeypatch.setattr(_svc_config, "SYSTEM_DATA_DIR", tmp_path)
     monkeypatch.setattr(_svc_config, "_USAGE_LOGGING_CONFIG_PATH", tmp_path / "usage_logging.json")

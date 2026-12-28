@@ -6,6 +6,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import re
 import threading
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -3253,15 +3254,28 @@ class PostgresControlPlane:
                 return {}
             base = str(anchor[0] or "")
             # Concrete bounds let the planner use the (service_id, object_key) B-tree index directly.
+            # Standard Fastly keys place the basename timestamp right after raw/request/year=.../minute=MM/ (56 chars);
+            # translate() avoids compiling/running the regex on every row while falling back for non-standard layouts.
+            ts_offset = len(base) + 57
+            if re.search(_FLUSH_TIMESTAMP_RE, base) is None:
+                bucket_expr = (
+                    "CASE WHEN translate(substr(object_key, %s, 19), '0123456789', '0000000000') "
+                    "= '0000-00-00T00:00:00' THEN substr(object_key, %s, %s) "
+                    f"ELSE left(substring(object_key from '{_FLUSH_TIMESTAMP_RE}'), %s) END"
+                )
+                bucket_params: tuple[Any, ...] = (ts_offset, ts_offset, width, width)
+            else:
+                bucket_expr = f"left(substring(object_key from '{_FLUSH_TIMESTAMP_RE}'), %s)"
+                bucket_params = (width,)
             rows = connection.execute(
-                f"SELECT bucket, sum(accepted_rows), count(*) FROM ("
-                f"SELECT left(substring(object_key from '{_FLUSH_TIMESTAMP_RE}'), %s) AS bucket, "
+                "SELECT bucket, sum(accepted_rows), count(*) FROM ("
+                f"SELECT {bucket_expr} AS bucket, "
                 "accepted_rows FROM high_scale_source_objects "
                 f"WHERE service_id=%s AND domain='request' AND {_INGESTED} "
                 "AND object_key >= %s AND object_key < %s) AS files "
                 "WHERE bucket >= %s AND bucket <= %s "
                 "GROUP BY bucket",
-                (width, service_id, base + low_suffix, base + high_suffix, low_bucket, high_bucket),
+                (*bucket_params, service_id, base + low_suffix, base + high_suffix, low_bucket, high_bucket),
             ).fetchall()
         return {str(bucket): (int(rows_sum or 0), int(files)) for bucket, rows_sum, files in rows}
 
