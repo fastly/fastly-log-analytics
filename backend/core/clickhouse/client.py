@@ -1215,6 +1215,10 @@ class ClickHouseClient:
             from backend.high_scale.insights.settled_rollup import mark_insight_batch_hours_dirty
 
             mark_insight_batch_hours_dirty(self, table, batch_id)
+        elif table == SESSION_GAP_BUCKETS_TABLE:
+            from backend.high_scale.session_settled_rollup import mark_session_batch_buckets_dirty
+
+            mark_session_batch_buckets_dirty(self, table, batch_id)
         failure: ClickHouseError | None = None
         for target in (table, *_batch_derived_tables(table)):
             try:

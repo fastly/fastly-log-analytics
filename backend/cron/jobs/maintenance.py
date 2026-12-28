@@ -99,6 +99,7 @@ def _run_hourly_rollup_seal(service_id: str) -> None:
             len(report.aborted),
         )
     _seal_insight_hourly_rollup(client, service_id)
+    _seal_session_settled_rollup(client, service_id)
 
 
 def _seal_insight_hourly_rollup(client: object, service_id: str) -> None:
@@ -128,6 +129,34 @@ def _seal_insight_hourly_rollup(client: object, service_id: str) -> None:
             )
     except Exception as exc:
         logger.warning("[hourly_rollup_seal] %s: insight rollup seal failed: %s", service_id, exc)
+
+
+def _seal_session_settled_rollup(client: object, service_id: str) -> None:
+    try:
+        from backend.core.clickhouse.constants import session_rollup_read_enabled, session_rollup_write_enabled
+        from backend.high_scale.session_settled_rollup import backfill_settled_sessions
+
+        if not (session_rollup_read_enabled() or session_rollup_write_enabled()):
+            return
+        sess_report = backfill_settled_sessions(
+            client,  # type: ignore[arg-type]
+            service_id,
+            days=2,
+            skip_recent_buckets=4,
+            max_buckets=16,
+            apply=True,
+        )
+        if sess_report.compacted or sess_report.aborted:
+            logger.info(
+                "[hourly_rollup_seal] %s: sessions settled=%d compacted=%d incomplete=%d aborted=%d",
+                service_id,
+                len(sess_report.settled),
+                len(sess_report.compacted),
+                len(sess_report.incomplete),
+                len(sess_report.aborted),
+            )
+    except Exception as exc:
+        logger.warning("[hourly_rollup_seal] %s: session settled rollup seal failed: %s", service_id, exc)
 
 
 __all__ = [

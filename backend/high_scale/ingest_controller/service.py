@@ -1116,6 +1116,37 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                         orig_before_visible()
 
                 batch = replace(batch, before_visible=_mark_dirty_then_fence)
+        if batch.domain == "session_gap_buckets":
+            from dataclasses import replace
+
+            from backend.high_scale.session_settled_rollup import (
+                _GAP_BUCKET_SECONDS,
+                _bucket_settled,
+                _bucket_utc,
+                mark_session_buckets_dirty,
+            )
+
+            touched_buckets: set[datetime] = set()
+            if pre_encoded is not None:
+                cur = _bucket_utc(pre_encoded.min_ts)
+                end = _bucket_utc(pre_encoded.max_ts)
+                while cur <= end:
+                    touched_buckets.add(cur)
+                    cur += timedelta(seconds=_GAP_BUCKET_SECONDS)
+            else:
+                touched_buckets = {_bucket_utc(_bucket_start(row["gap_bucket"])) for row in batch.rows}
+            if touched_buckets:
+                orig_sess_before_visible = batch.before_visible
+
+                def _mark_session_dirty_then_fence() -> None:
+                    now = datetime.now(UTC)
+                    closed_buckets = [b for b in touched_buckets if _bucket_settled(b, now, 0, skip_recent_buckets=0)]
+                    if closed_buckets:
+                        mark_session_buckets_dirty(self._client, batch.service_id, closed_buckets, now=now)
+                    if orig_sess_before_visible is not None:
+                        orig_sess_before_visible()
+
+                batch = replace(batch, before_visible=_mark_session_dirty_then_fence)
         return _PreparedTableInsert(
             table=table,
             columns=columns,

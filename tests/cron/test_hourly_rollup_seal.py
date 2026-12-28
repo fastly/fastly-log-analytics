@@ -73,3 +73,68 @@ def test_hourly_rollup_seal_logs_insight_failure_without_breaking_agg_seal(
 
     assert agg_calls == ["svc-1"]
     assert any("insight rollup seal failed" in rec.getMessage() for rec in caplog.records)
+
+
+def test_hourly_rollup_seal_compacts_settled_sessions_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    sess_calls: list[dict[str, object]] = []
+    monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+    monkeypatch.setattr("backend.cron.scheduler.dev_mode_no_crons", lambda: False)
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: object())
+    monkeypatch.setattr(
+        "backend.high_scale.hourly_rollup.backfill_service",
+        lambda _c, _sid, **_kw: SimpleNamespace(sealed=(), rebuilt=(), open_or_unpublished=(), aborted=()),
+    )
+    monkeypatch.setattr("backend.high_scale.postgres_control.PostgresControlPlane", lambda: MagicMock())
+    monkeypatch.setattr(
+        "backend.high_scale.insights.rollup_migration.PostgresMigrationStore",
+        lambda _c: MagicMock(next_repair_generation=lambda: 1),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.insights.rollup_backfill.seal_recent_hours",
+        lambda _c, _sid, **_kw: SimpleNamespace(scanned=0, rewritten=0, skipped_clean=0, plans=()),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.session_settled_rollup.backfill_settled_sessions",
+        lambda _c, sid, **kw: (
+            sess_calls.append({"service_id": sid, **kw})
+            or SimpleNamespace(settled=(), compacted=(1,), incomplete=(), aborted=())
+        ),
+    )
+
+    _run_hourly_rollup_seal("svc-1")
+
+    assert len(sess_calls) == 1
+    assert sess_calls[0]["service_id"] == "svc-1"
+    assert sess_calls[0]["apply"] is True
+    assert sess_calls[0]["days"] == 2
+    assert sess_calls[0]["skip_recent_buckets"] == 4
+
+
+def test_hourly_rollup_seal_logs_session_settled_failure_without_breaking_other_seals(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_WRITE", "1")
+    monkeypatch.setattr("backend.cron.scheduler.dev_mode_no_crons", lambda: False)
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: object())
+    monkeypatch.setattr(
+        "backend.high_scale.hourly_rollup.backfill_service",
+        lambda _c, _sid, **_kw: SimpleNamespace(sealed=(), rebuilt=(), open_or_unpublished=(), aborted=()),
+    )
+    monkeypatch.setattr("backend.high_scale.postgres_control.PostgresControlPlane", lambda: MagicMock())
+    monkeypatch.setattr(
+        "backend.high_scale.insights.rollup_migration.PostgresMigrationStore",
+        lambda _c: MagicMock(next_repair_generation=lambda: 1),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.insights.rollup_backfill.seal_recent_hours",
+        lambda _c, _sid, **_kw: SimpleNamespace(scanned=0, rewritten=0, skipped_clean=0, plans=()),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.session_settled_rollup.backfill_settled_sessions",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("session settled boom")),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="backend.scheduler"):
+        _run_hourly_rollup_seal("svc-1")
+
+    assert any("session settled rollup seal failed" in rec.getMessage() for rec in caplog.records)

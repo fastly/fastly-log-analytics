@@ -1,0 +1,826 @@
+"""Compacted batch-free settled 30-minute session gap buckets (``session_gap_buckets_settled_v1``).
+
+Each closed 30-minute bucket is compacted once from fenced ``session_gap_buckets`` rows under a
+monotonic ``generation`` and published atomically via ``session_gap_buckets_settled_v1_marker``.
+Any late ``session_gap_buckets`` publish or batch delete marks the bucket in
+``session_gap_buckets_settled_v1_dirty`` before mutating visibility, so readers immediately route
+dirty or uncompacted buckets back to ``session_gap_buckets``.
+
+Dry run by default:
+
+    uv run python -m backend.high_scale.session_settled_rollup --service-id SID          # dry run
+    uv run python -m backend.high_scale.session_settled_rollup --service-id SID --apply
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import inspect
+import logging
+import re
+import sys
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any, Protocol
+
+from backend.core.clickhouse.constants import (
+    SESSION_GAP_BUCKETS_SETTLED_DIRTY_TABLE,
+    SESSION_GAP_BUCKETS_SETTLED_MARKER_TABLE,
+    SESSION_GAP_BUCKETS_SETTLED_TABLE,
+    SESSION_GAP_BUCKETS_TABLE,
+    request_aggregates_read_table,
+)
+from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
+from backend.high_scale._common import visible_publication_fence_sql, visible_rollup_publication_fence_sql
+
+logger = logging.getLogger(__name__)
+
+SESSION_SETTLED_TABLE = SESSION_GAP_BUCKETS_SETTLED_TABLE
+SESSION_SETTLED_MARKER_TABLE = SESSION_GAP_BUCKETS_SETTLED_MARKER_TABLE
+SESSION_SETTLED_DIRTY_TABLE = SESSION_GAP_BUCKETS_SETTLED_DIRTY_TABLE
+SESSION_SETTLED_MARKER_COLUMNS = (
+    "service_id",
+    "gap_bucket",
+    "generation",
+    "source_rows",
+    "source_requests",
+    "batch_checksum",
+    "source_digest",
+    "built_at",
+)
+SESSION_SETTLED_DIRTY_COLUMNS = ("service_id", "gap_bucket", "dirty_at")
+
+_GAP_BUCKET_SECONDS = 1800
+_ROLLUP_DOMAIN = "session_gap_buckets"
+MAX_REBUILD_AGE_DAYS = 29
+MAX_BACKFILL_DAYS = 30
+DEFAULT_SETTLE_GRACE_SECONDS = 300
+DEFAULT_SKIP_RECENT_BUCKETS = 4
+# Keep superseded generations briefly so a slower reader with a pinned marker cannot lose its slice.
+_STALE_GEN_GRACE_MS = 600_000
+_UINT64_MASK = (1 << 64) - 1
+_SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class _SettledSessionClient(Protocol):
+    def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]: ...
+    def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> object: ...
+
+
+def _now_utc(now: datetime | None) -> datetime:
+    return (now or datetime.now(UTC)).astimezone(UTC)
+
+
+def _now_ms(now: datetime) -> int:
+    return max(1, int(now.timestamp() * 1000))
+
+
+def _bucket_utc(dt: datetime) -> datetime:
+    utc = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    epoch_s = int(utc.timestamp())
+    return datetime.fromtimestamp(epoch_s - (epoch_s % _GAP_BUCKET_SECONDS), tz=UTC)
+
+
+def _parse_bucket_utc(raw: Any) -> datetime:
+    dt = raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    return _bucket_utc(dt)
+
+
+def _within_source_ttl(bucket_start: datetime, now: datetime) -> bool:
+    return bucket_start >= _bucket_utc(now - timedelta(days=MAX_REBUILD_AGE_DAYS))
+
+
+def _bucket_settled(
+    bucket_start: datetime,
+    now: datetime,
+    settle_grace_seconds: int,
+    skip_recent_buckets: int = DEFAULT_SKIP_RECENT_BUCKETS,
+) -> bool:
+    if bucket_start > _bucket_utc(now) - timedelta(seconds=skip_recent_buckets * _GAP_BUCKET_SECONDS):
+        return False
+    return bucket_start + timedelta(seconds=_GAP_BUCKET_SECONDS) <= now - timedelta(
+        seconds=max(0, settle_grace_seconds)
+    )
+
+
+def _validate_service_id(service_id: str) -> str:
+    if not _SERVICE_ID_RE.fullmatch(service_id):
+        raise ValueError(f"invalid service_id: {service_id!r}")
+    return service_id
+
+
+def _is_missing_table_error(exc: Exception) -> bool:
+    if getattr(exc, "ch_code", None) == 60 or getattr(exc, "code", None) == 60:
+        return True
+    msg = str(exc).lower()
+    return "unknown_table" in msg or "doesn't exist" in msg
+
+
+def _execute_with_optional_settings(
+    client: Any,
+    sql: str,
+    params: dict[str, Any],
+    settings: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    if "settings" in inspect.signature(client.execute).parameters:
+        return client.execute(sql, params, settings=dict(settings))
+    return client.execute(sql, params)
+
+
+@dataclass(frozen=True)
+class SessionBucketDigest:
+    source_rows: int
+    distinct_keys: int
+    source_requests: int
+    batch_checksum: int
+    batch_count: int
+    batch_xor: int
+    min_ms: int = 0
+    max_ms: int = 0
+
+    @property
+    def digest(self) -> str:
+        payload = (
+            f"{self.source_rows}:{self.distinct_keys}:{self.source_requests}:"
+            f"{self.batch_checksum}:{self.batch_count}:{self.batch_xor}:{self.min_ms}:{self.max_ms}"
+        )
+        return f"sha256:{hashlib.sha256(payload.encode('ascii')).hexdigest()}"
+
+
+@dataclass(frozen=True)
+class SettledSessionBucketMarker:
+    generation: int
+    source_rows: int
+    source_requests: int
+    batch_checksum: int
+    source_digest: str
+    built_at: int
+
+
+@dataclass(frozen=True)
+class CompactSessionBucketResult:
+    bucket: datetime
+    status: str
+    generation: int | None = None
+    source_rows: int = 0
+    source_requests: int = 0
+    batch_checksum: int = 0
+
+
+@dataclass
+class SettledSessionBackfillReport:
+    service_id: str
+    applied: bool
+    settled: list[datetime] = field(default_factory=list)
+    compacted: list[datetime] = field(default_factory=list)
+    stale: list[datetime] = field(default_factory=list)
+    dirty: list[datetime] = field(default_factory=list)
+    open_or_unpublished: list[datetime] = field(default_factory=list)
+    incomplete: list[datetime] = field(default_factory=list)
+    aborted: list[datetime] = field(default_factory=list)
+    skipped_ttl: list[datetime] = field(default_factory=list)
+
+
+def mark_session_buckets_dirty(
+    client: _SettledSessionClient,
+    service_id: str,
+    buckets: Iterable[datetime],
+    *,
+    now: datetime | None = None,
+) -> list[datetime]:
+    """Mark affected 30-minute buckets inside the source TTL window dirty before mutating visibility."""
+    current = _now_utc(now)
+    eligible = sorted({_bucket_utc(b) for b in buckets if _within_source_ttl(_bucket_utc(b), current)})
+    if not eligible:
+        return []
+    dirty_at = _now_ms(current)
+    rows = [(service_id, bucket, dirty_at) for bucket in eligible]
+    try:
+        client.insert_rows(SESSION_SETTLED_DIRTY_TABLE, list(SESSION_SETTLED_DIRTY_COLUMNS), rows)
+    except Exception as exc:
+        if _is_missing_table_error(exc):
+            logger.warning(
+                "settled session rollup dirty table unavailable for %s during rolling deploy: %s",
+                service_id,
+                exc,
+            )
+            return []
+        raise
+    return eligible
+
+
+def mark_session_batch_buckets_dirty(
+    client: _SettledSessionClient,
+    source_table: str,
+    batch_id: str,
+    *,
+    now: datetime | None = None,
+) -> list[tuple[str, datetime]]:
+    """Find 30-minute buckets a ``session_gap_buckets`` batch touches and mark them dirty before deletion."""
+    if source_table != SESSION_GAP_BUCKETS_TABLE:
+        return []
+    try:
+        rows = (
+            client.execute(
+                "SELECT DISTINCT service_id, gap_bucket "
+                f"FROM {SESSION_GAP_BUCKETS_TABLE} "
+                "WHERE batch_id={batch_id:UUID}",
+                {"batch_id": batch_id},
+            )
+            or []
+        )
+    except Exception as exc:
+        if _is_missing_table_error(exc):
+            logger.warning(
+                "session rollup table unavailable when marking batch %s dirty during rolling deploy: %s",
+                batch_id,
+                exc,
+            )
+            return []
+        raise
+    by_service: dict[str, list[datetime]] = {}
+    for row in rows:
+        sid = str(row.get("service_id") or "")
+        raw_bucket = row.get("gap_bucket")
+        if not sid or raw_bucket is None:
+            continue
+        by_service.setdefault(sid, []).append(_parse_bucket_utc(raw_bucket))
+    marked: list[tuple[str, datetime]] = []
+    current = _now_utc(now)
+    for sid, svc_buckets in sorted(by_service.items()):
+        for bucket in mark_session_buckets_dirty(client, sid, svc_buckets, now=current):
+            marked.append((sid, bucket))
+    return marked
+
+
+def get_settled_session_marker(
+    client: _SettledSessionClient,
+    service_id: str,
+    bucket_start: datetime,
+) -> SettledSessionBucketMarker | None:
+    b_start = _bucket_utc(bucket_start)
+    rows = (
+        client.execute(
+            "SELECT max(generation) AS latest_generation, "
+            "argMax(source_rows, generation) AS source_rows, "
+            "argMax(source_requests, generation) AS source_requests, "
+            "argMax(batch_checksum, generation) AS batch_checksum, "
+            "argMax(source_digest, generation) AS source_digest, "
+            "argMax(built_at, generation) AS built_at "
+            f"FROM {SESSION_SETTLED_MARKER_TABLE} "
+            "WHERE service_id={service_id:String} AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
+            "HAVING count() > 0",
+            {"service_id": service_id, "b_start": b_start},
+        )
+        or []
+    )
+    if not rows:
+        return None
+    row = rows[0]
+    generation = int(row.get("latest_generation") or 0)
+    if generation <= 0:
+        return None
+    return SettledSessionBucketMarker(
+        generation=generation,
+        source_rows=int(row.get("source_rows") or 0),
+        source_requests=int(row.get("source_requests") or 0),
+        batch_checksum=int(str(row.get("batch_checksum") or 0)) & _UINT64_MASK,
+        source_digest=str(row.get("source_digest") or ""),
+        built_at=int(row.get("built_at") or 0),
+    )
+
+
+def get_session_bucket_dirty_at(
+    client: _SettledSessionClient,
+    service_id: str,
+    bucket_start: datetime,
+) -> int:
+    b_start = _bucket_utc(bucket_start)
+    rows = (
+        client.execute(
+            f"SELECT max(dirty_at) AS dirty_at FROM {SESSION_SETTLED_DIRTY_TABLE} "
+            "WHERE service_id={service_id:String} AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')})",
+            {"service_id": service_id, "b_start": b_start},
+        )
+        or []
+    )
+    return int(rows[0].get("dirty_at") or 0) if rows else 0
+
+
+def compute_session_bucket_digest(
+    client: _SettledSessionClient,
+    service_id: str,
+    bucket_start: datetime,
+) -> SessionBucketDigest:
+    b_start = _bucket_utc(bucket_start)
+    fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
+    # Group by (batch_id, has_ip, client_ip, ja4) so background AggregatingMergeTree merges do not shift the digest.
+    rows = (
+        client.execute(
+            "SELECT "
+            "count() AS source_rows, "
+            "uniqExact(has_ip, client_ip, ja4) AS distinct_keys, "
+            "toUInt64(sum(k_reqs)) AS source_requests, "
+            "sum(cityHash64(batch_id) * k_reqs) AS batch_checksum, "
+            "uniqExact(batch_id) AS batch_count, "
+            "groupBitXor(sipHash64("
+            "toString(batch_id), toString(has_ip), IPv6NumToString(client_ip), ja4, "
+            "toString(k_min), toString(k_max), toString(k_reqs)"
+            ")) AS batch_xor, "
+            "if(count() > 0, min(k_min), toInt64(0)) AS min_ms, "
+            "if(count() > 0, max(k_max), toInt64(0)) AS max_ms "
+            "FROM ("
+            "SELECT batch_id, has_ip, client_ip, ja4, "
+            "min(b_min_ms) AS k_min, max(b_max_ms) AS k_max, toUInt64(sum(b_reqs)) AS k_reqs "
+            f"FROM {SESSION_GAP_BUCKETS_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
+            "AND publication_state='visible' "
+            f"AND {fence} "
+            "GROUP BY batch_id, has_ip, client_ip, ja4"
+            ")",
+            {"service_id": service_id, "b_start": b_start},
+        )
+        or []
+    )
+    row = rows[0] if rows else {}
+    return SessionBucketDigest(
+        source_rows=int(row.get("source_rows") or 0),
+        distinct_keys=int(row.get("distinct_keys") or 0),
+        source_requests=int(row.get("source_requests") or 0),
+        batch_checksum=int(str(row.get("batch_checksum") or 0)) & _UINT64_MASK,
+        batch_count=int(row.get("batch_count") or 0),
+        batch_xor=int(str(row.get("batch_xor") or 0)) & _UINT64_MASK,
+        min_ms=int(row.get("min_ms") or 0),
+        max_ms=int(row.get("max_ms") or 0),
+    )
+
+
+def has_unpublished_batch_in_bucket(
+    client: _SettledSessionClient,
+    service_id: str,
+    bucket_start: datetime,
+) -> bool:
+    b_start = _bucket_utc(bucket_start)
+    fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
+    rows = (
+        client.execute(
+            f"SELECT 1 AS found FROM {SESSION_GAP_BUCKETS_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
+            f"AND NOT (publication_state='visible' AND {fence}) LIMIT 1",
+            {"service_id": service_id, "b_start": b_start},
+        )
+        or []
+    )
+    return bool(rows)
+
+
+def bucket_coverage_matches_agg(
+    client: _SettledSessionClient,
+    service_id: str,
+    bucket_start: datetime,
+) -> bool:
+    b_start = _bucket_utc(bucket_start)
+    b_end = b_start + timedelta(seconds=_GAP_BUCKET_SECONDS)
+    sess_fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
+    agg_table = request_aggregates_read_table()
+    agg_fence = visible_publication_fence_sql("request_aggregate")
+    rows = (
+        client.execute(
+            "SELECT "
+            "toUInt64(ifNull(("
+            f"SELECT sum(b_reqs) FROM {SESSION_GAP_BUCKETS_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
+            f"AND publication_state='visible' AND {sess_fence}"
+            "), 0)) AS sess_reqs, "
+            "toUInt64(ifNull(("
+            f"SELECT sum(request_count) FROM {agg_table} "
+            "WHERE service_id={service_id:String} "
+            "AND bucket_start >= {b_start:DateTime64(3)} "
+            "AND bucket_start < {b_end:DateTime64(3)} "
+            f"AND dimension = 'status' AND {agg_fence}"
+            "), 0)) AS agg_reqs",
+            {"service_id": service_id, "b_start": b_start, "b_end": b_end},
+        )
+        or []
+    )
+    row = rows[0] if rows else {}
+    sess_reqs = int(row.get("sess_reqs") or 0)
+    agg_reqs = int(row.get("agg_reqs") or 0)
+    return (sess_reqs == 0 and agg_reqs == 0) or (sess_reqs > 0 and agg_reqs > 0 and sess_reqs >= agg_reqs)
+
+
+def _cleanup_stale_generations(
+    client: _SettledSessionClient,
+    service_id: str,
+    bucket_start: datetime,
+    new_generation: int,
+) -> None:
+    cutoff = new_generation - _STALE_GEN_GRACE_MS
+    if cutoff <= 0:
+        return
+    client.execute(
+        f"ALTER TABLE {SESSION_SETTLED_TABLE} DELETE "
+        "WHERE service_id={service_id:String} "
+        "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
+        "AND generation < {cutoff:UInt64} "
+        "SETTINGS mutations_sync=0",
+        {"service_id": service_id, "b_start": bucket_start, "cutoff": cutoff},
+    )
+
+
+def _deduplication_token(service_id: str, bucket_start: datetime, source_digest: str, generation: int) -> str:
+    payload = f"session-settled-v1:{service_id}:{bucket_start.isoformat()}:{source_digest}:{generation}"
+    return hashlib.sha256(payload.encode("ascii")).hexdigest()
+
+
+def compact_settled_session_bucket(
+    client: _SettledSessionClient,
+    service_id: str,
+    bucket_start: datetime,
+    *,
+    now: datetime | None = None,
+    skip_recent_buckets: int = DEFAULT_SKIP_RECENT_BUCKETS,
+    settle_grace_seconds: int = DEFAULT_SETTLE_GRACE_SECONDS,
+    force: bool = False,
+) -> CompactSessionBucketResult:
+    """Compact one closed settled 30-minute bucket into ``session_gap_buckets_settled_v1``."""
+    _validate_service_id(service_id)
+    if skip_recent_buckets < 2:
+        raise ValueError("skip_recent_buckets must leave the current and previous buckets untouched")
+    current = _now_utc(now)
+    b_start = _bucket_utc(bucket_start)
+    if not _within_source_ttl(b_start, current):
+        return CompactSessionBucketResult(b_start, "skipped_ttl")
+    if not _bucket_settled(b_start, current, settle_grace_seconds, skip_recent_buckets=skip_recent_buckets):
+        return CompactSessionBucketResult(b_start, "open")
+    if has_unpublished_batch_in_bucket(client, service_id, b_start):
+        return CompactSessionBucketResult(b_start, "unpublished")
+    if not bucket_coverage_matches_agg(client, service_id, b_start):
+        return CompactSessionBucketResult(b_start, "incomplete")
+
+    marker = get_settled_session_marker(client, service_id, b_start)
+    initial_dirty_at = get_session_bucket_dirty_at(client, service_id, b_start)
+    before = compute_session_bucket_digest(client, service_id, b_start)
+    if (
+        not force
+        and marker is not None
+        and marker.source_digest == before.digest
+        and initial_dirty_at < marker.built_at
+    ):
+        return CompactSessionBucketResult(
+            b_start,
+            "clean",
+            marker.generation,
+            marker.source_rows,
+            marker.source_requests,
+            marker.batch_checksum,
+        )
+
+    current_gen = marker.generation if marker is not None else 0
+    generation = max(current_gen + 1, _now_ms(current))
+    built_at = max(generation, initial_dirty_at + 1)
+
+    if before.source_rows > 0:
+        fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
+        insert_sql = (
+            f"INSERT INTO {SESSION_SETTLED_TABLE} "
+            "(service_id, gap_bucket, has_ip, client_ip, ja4, generation, b_min_ms, b_max_ms, b_reqs) "
+            "SELECT service_id, gap_bucket, has_ip, client_ip, ja4, "
+            "{generation:UInt64} AS generation, "
+            "toInt64(min(b_min_ms)) AS b_min_ms, "
+            "toInt64(max(b_max_ms)) AS b_max_ms, "
+            "toUInt64(sum(b_reqs)) AS b_reqs "
+            f"FROM {SESSION_GAP_BUCKETS_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
+            "AND publication_state='visible' "
+            f"AND {fence} "
+            "GROUP BY service_id, gap_bucket, has_ip, client_ip, ja4"
+        )
+        token = _deduplication_token(service_id, b_start, before.digest, generation)
+        _execute_with_optional_settings(
+            client,
+            insert_sql,
+            {"service_id": service_id, "b_start": b_start, "generation": generation},
+            {"insert_deduplication_token": token, "max_execution_time": "120"},
+        )
+        verify_rows = (
+            client.execute(
+                "SELECT count() AS settled_rows, "
+                "toUInt64(sum(b_reqs)) AS settled_reqs, "
+                "if(count() > 0, min(b_min_ms), toInt64(0)) AS min_ms, "
+                "if(count() > 0, max(b_max_ms), toInt64(0)) AS max_ms "
+                f"FROM {SESSION_SETTLED_TABLE} "
+                "WHERE service_id={service_id:String} "
+                "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
+                "AND generation={generation:UInt64}",
+                {"service_id": service_id, "b_start": b_start, "generation": generation},
+            )
+            or []
+        )
+        vrow = verify_rows[0] if verify_rows else {}
+        if (
+            int(vrow.get("settled_rows") or 0) != before.distinct_keys
+            or int(vrow.get("settled_reqs") or 0) != before.source_requests
+            or int(vrow.get("min_ms") or 0) != before.min_ms
+            or int(vrow.get("max_ms") or 0) != before.max_ms
+        ):
+            return CompactSessionBucketResult(b_start, "aborted_mismatch", generation)
+
+    after = compute_session_bucket_digest(client, service_id, b_start)
+    after_dirty_at = get_session_bucket_dirty_at(client, service_id, b_start)
+    if after.digest != before.digest or after_dirty_at != initial_dirty_at:
+        return CompactSessionBucketResult(b_start, "aborted_race", generation)
+
+    client.insert_rows(
+        SESSION_SETTLED_MARKER_TABLE,
+        list(SESSION_SETTLED_MARKER_COLUMNS),
+        [
+            (
+                service_id,
+                b_start,
+                generation,
+                before.source_rows,
+                before.source_requests,
+                before.batch_checksum,
+                before.digest,
+                built_at,
+            )
+        ],
+    )
+    if current_gen > 0:
+        _cleanup_stale_generations(client, service_id, b_start, generation)
+    return CompactSessionBucketResult(
+        b_start,
+        "compacted",
+        generation,
+        before.source_rows,
+        before.source_requests,
+        before.batch_checksum,
+    )
+
+
+def read_settled_session_buckets(
+    client: Any,
+    service_id: str,
+    start: datetime,
+    end: datetime,
+) -> dict[int, SettledSessionBucketMarker]:
+    """Read clean settled 30-minute bucket markers in ``[start, end)``; fail closed to ``{}`` on any error."""
+    if start >= end:
+        return {}
+    try:
+        rows = (
+            client.execute(
+                "/* sessions:settled_buckets */ SELECT "
+                "toUInt32(toUnixTimestamp(m.gap_bucket)) AS bucket, "
+                "m.latest_generation AS generation, "
+                "m.source_rows AS source_rows, "
+                "m.source_requests AS source_requests, "
+                "m.batch_checksum AS batch_checksum, "
+                "m.source_digest AS source_digest, "
+                "m.built_at AS built_at "
+                "FROM ("
+                "SELECT service_id, gap_bucket, "
+                "max(generation) AS latest_generation, "
+                "argMax(source_rows, generation) AS source_rows, "
+                "argMax(source_requests, generation) AS source_requests, "
+                "argMax(batch_checksum, generation) AS batch_checksum, "
+                "argMax(source_digest, generation) AS source_digest, "
+                "argMax(built_at, generation) AS built_at "
+                f"FROM {SESSION_SETTLED_MARKER_TABLE} "
+                "WHERE service_id={service_id:String} "
+                "AND gap_bucket >= {start:DateTime64(3)} "
+                "AND gap_bucket < {end:DateTime64(3)} "
+                "GROUP BY service_id, gap_bucket "
+                "HAVING latest_generation > 0"
+                ") AS m "
+                "LEFT JOIN ("
+                "SELECT service_id, gap_bucket, max(dirty_at) AS latest_dirty_at "
+                f"FROM {SESSION_SETTLED_DIRTY_TABLE} "
+                "WHERE service_id={service_id:String} "
+                "AND gap_bucket >= {start:DateTime64(3)} "
+                "AND gap_bucket < {end:DateTime64(3)} "
+                "GROUP BY service_id, gap_bucket"
+                ") AS d "
+                "ON m.service_id = d.service_id AND m.gap_bucket = d.gap_bucket "
+                "WHERE ifNull(d.latest_dirty_at, toUInt64(0)) < m.built_at",
+                {"service_id": service_id, "start": start, "end": end},
+            )
+            or []
+        )
+    except Exception as exc:
+        logger.debug("settled session rollup markers unavailable for %s: %s", service_id, exc)
+        return {}
+    out: dict[int, SettledSessionBucketMarker] = {}
+    for row in rows:
+        generation = int(row.get("generation") or 0)
+        if generation <= 0:
+            continue
+        bucket = int(str(row["bucket"]))
+        out[bucket] = SettledSessionBucketMarker(
+            generation=generation,
+            source_rows=int(row.get("source_rows") or 0),
+            source_requests=int(row.get("source_requests") or 0),
+            batch_checksum=int(str(row.get("batch_checksum") or 0)) & _UINT64_MASK,
+            source_digest=str(row.get("source_digest") or ""),
+            built_at=int(row.get("built_at") or 0),
+        )
+    return out
+
+
+def split_settled_session_spans(
+    start: datetime,
+    end: datetime,
+    settled_map: Mapping[int, SettledSessionBucketMarker],
+) -> tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]:
+    """Partition aligned 30-minute buckets in ``[start, end)`` into ``((bucket, gen), ...)`` and unsettled spans."""
+    start_s = int(start.astimezone(UTC).timestamp())
+    end_s = int(end.astimezone(UTC).timestamp())
+    first_b = (
+        start_s
+        if start_s % _GAP_BUCKET_SECONDS == 0
+        else start_s + (_GAP_BUCKET_SECONDS - start_s % _GAP_BUCKET_SECONDS)
+    )
+    last_b = end_s - (end_s % _GAP_BUCKET_SECONDS)
+    settled_pairs: list[tuple[int, int]] = []
+    unsettled_spans: list[tuple[int, int]] = []
+    for b in range(first_b, last_b, _GAP_BUCKET_SECONDS):
+        marker = settled_map.get(b)
+        if marker is not None and marker.generation > 0:
+            settled_pairs.append((b, marker.generation))
+        elif unsettled_spans and b == unsettled_spans[-1][1]:
+            unsettled_spans[-1] = (unsettled_spans[-1][0], b + _GAP_BUCKET_SECONDS)
+        else:
+            unsettled_spans.append((b, b + _GAP_BUCKET_SECONDS))
+    return tuple(settled_pairs), tuple(unsettled_spans)
+
+
+def list_candidate_buckets(
+    client: _SettledSessionClient,
+    service_id: str,
+    *,
+    days: int = MAX_BACKFILL_DAYS,
+    skip_recent_buckets: int = DEFAULT_SKIP_RECENT_BUCKETS,
+    now: datetime | None = None,
+) -> list[datetime]:
+    """Closed 30-minute UTC buckets present in ``session_gap_buckets`` or ``request_aggregates``, newest first."""
+    current = _bucket_utc(_now_utc(now))
+    clamped_days = max(1, min(int(days), MAX_BACKFILL_DAYS))
+    total_buckets = max(0, clamped_days * 48 - skip_recent_buckets)
+    if total_buckets <= 0:
+        return []
+    newest = current - timedelta(seconds=skip_recent_buckets * _GAP_BUCKET_SECONDS)
+    oldest = newest - timedelta(seconds=(total_buckets - 1) * _GAP_BUCKET_SECONDS)
+    end = newest + timedelta(seconds=_GAP_BUCKET_SECONDS)
+    agg_table = request_aggregates_read_table()
+    rows = (
+        client.execute(
+            "SELECT DISTINCT gap_bucket FROM ("
+            f"SELECT gap_bucket FROM {SESSION_GAP_BUCKETS_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND gap_bucket >= {start:DateTime64(3)} "
+            "AND gap_bucket < {end:DateTime64(3)} "
+            "UNION ALL "
+            "SELECT toStartOfInterval(toDateTime(bucket_start, 'UTC'), INTERVAL 1800 SECOND) AS gap_bucket "
+            f"FROM {agg_table} "
+            "WHERE service_id={service_id:String} "
+            "AND bucket_start >= {start:DateTime64(3)} "
+            "AND bucket_start < {end:DateTime64(3)} "
+            "AND dimension = 'status'"
+            ") ORDER BY gap_bucket DESC",
+            {"service_id": service_id, "start": oldest, "end": end},
+        )
+        or []
+    )
+    return [_parse_bucket_utc(row["gap_bucket"]) for row in rows if row.get("gap_bucket") is not None]
+
+
+def backfill_settled_sessions(
+    client: _SettledSessionClient,
+    service_id: str,
+    *,
+    days: int = MAX_BACKFILL_DAYS,
+    skip_recent_buckets: int = DEFAULT_SKIP_RECENT_BUCKETS,
+    settle_grace_seconds: int = DEFAULT_SETTLE_GRACE_SECONDS,
+    max_buckets: int | None = None,
+    apply: bool = False,
+    now: datetime | None = None,
+) -> SettledSessionBackfillReport:
+    """Audit (and with ``apply=True`` compact) ``session_gap_buckets_settled_v1`` for one service."""
+    _validate_service_id(service_id)
+    if not 1 <= days <= MAX_BACKFILL_DAYS:
+        raise ValueError(f"days must be between 1 and {MAX_BACKFILL_DAYS}")
+    if skip_recent_buckets < 2:
+        raise ValueError("skip_recent_buckets must leave the current and previous buckets untouched")
+    current = _now_utc(now)
+    report = SettledSessionBackfillReport(service_id=service_id, applied=apply)
+    for bucket in list_candidate_buckets(
+        client,
+        service_id,
+        days=days,
+        skip_recent_buckets=skip_recent_buckets,
+        now=current,
+    ):
+        if max_buckets is not None and len(report.compacted) >= max_buckets:
+            break
+        if not _within_source_ttl(bucket, current):
+            marker = get_settled_session_marker(client, service_id, bucket)
+            if marker is not None:
+                report.settled.append(bucket)
+            else:
+                report.skipped_ttl.append(bucket)
+            continue
+        if not _bucket_settled(
+            bucket,
+            current,
+            settle_grace_seconds,
+            skip_recent_buckets=skip_recent_buckets,
+        ) or has_unpublished_batch_in_bucket(client, service_id, bucket):
+            report.open_or_unpublished.append(bucket)
+            continue
+        if not bucket_coverage_matches_agg(client, service_id, bucket):
+            report.incomplete.append(bucket)
+            continue
+        if apply:
+            res = compact_settled_session_bucket(
+                client,
+                service_id,
+                bucket,
+                now=current,
+                skip_recent_buckets=skip_recent_buckets,
+                settle_grace_seconds=settle_grace_seconds,
+            )
+            if res.status == "clean":
+                report.settled.append(bucket)
+            elif res.status == "compacted":
+                report.compacted.append(bucket)
+            elif res.status in {"open", "unpublished"}:
+                report.open_or_unpublished.append(bucket)
+            elif res.status == "incomplete":
+                report.incomplete.append(bucket)
+            else:
+                report.aborted.append(bucket)
+            continue
+        marker = get_settled_session_marker(client, service_id, bucket)
+        dirty_at = get_session_bucket_dirty_at(client, service_id, bucket)
+        digest = compute_session_bucket_digest(client, service_id, bucket)
+        if marker is not None and dirty_at >= marker.built_at:
+            report.dirty.append(bucket)
+        elif marker is None or marker.source_digest != digest.digest:
+            report.stale.append(bucket)
+        else:
+            report.settled.append(bucket)
+    return report
+
+
+@workload_scope(BACKGROUND_WORKLOAD)
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Audit or backfill session_gap_buckets_settled_v1.")
+    parser.add_argument("--service-id", required=True)
+    parser.add_argument("--days", type=int, default=MAX_BACKFILL_DAYS)
+    parser.add_argument("--skip-recent-buckets", type=int, default=DEFAULT_SKIP_RECENT_BUCKETS)
+    parser.add_argument("--settle-grace-seconds", type=int, default=DEFAULT_SETTLE_GRACE_SECONDS)
+    parser.add_argument("--max-buckets", type=int, default=None)
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Compact missing/stale/dirty buckets into session_gap_buckets_settled_v1.",
+    )
+    args = parser.parse_args(argv)
+    _validate_service_id(args.service_id)
+
+    from backend.core.clickhouse import get_clickhouse_client
+
+    client = get_clickhouse_client()
+    if client is None:
+        sys.stderr.write("ClickHouse is not configured\n")
+        return 1
+    report = backfill_settled_sessions(
+        client,
+        args.service_id,
+        days=args.days,
+        skip_recent_buckets=args.skip_recent_buckets,
+        settle_grace_seconds=args.settle_grace_seconds,
+        max_buckets=args.max_buckets,
+        apply=args.apply,
+    )
+    mode = "apply" if args.apply else "dry-run"
+    sys.stdout.write(
+        f"session_gap_buckets_settled_v1 ({mode}) service={report.service_id} "
+        f"settled={len(report.settled)} compacted={len(report.compacted)} "
+        f"stale={len(report.stale)} dirty={len(report.dirty)} "
+        f"open_or_unpublished={len(report.open_or_unpublished)} "
+        f"incomplete={len(report.incomplete)} "
+        f"skipped_ttl={len(report.skipped_ttl)} aborted={len(report.aborted)}\n"
+    )
+    return 1 if report.aborted else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

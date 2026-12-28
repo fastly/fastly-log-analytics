@@ -227,6 +227,9 @@ CMCD_SUMMARY_TABLE = "cmcd_minute_summary"
 CMCD_DIMS_TABLE = "cmcd_minute_dims"
 CMCD_SESSION_MINUTE_TABLE = "cmcd_session_minute"
 SESSION_GAP_BUCKETS_TABLE = "session_gap_buckets"
+SESSION_GAP_BUCKETS_SETTLED_TABLE = "session_gap_buckets_settled_v1"
+SESSION_GAP_BUCKETS_SETTLED_MARKER_TABLE = "session_gap_buckets_settled_v1_marker"
+SESSION_GAP_BUCKETS_SETTLED_DIRTY_TABLE = "session_gap_buckets_settled_v1_dirty"
 
 
 def assets_rollup_write_enabled() -> bool:
@@ -295,6 +298,9 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
         "cmcd_minute_dims",
         "cmcd_session_minute",
         "session_gap_buckets",
+        "session_gap_buckets_settled_v1",
+        "session_gap_buckets_settled_v1_marker",
+        "session_gap_buckets_settled_v1_dirty",
         "origin_minute_summary",
         "origin_minute_dimensions",
         "performance_minute_dimensions",
