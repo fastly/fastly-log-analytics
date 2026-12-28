@@ -10,9 +10,8 @@ rollup for whole baseline hours.
 
 | Object | Purpose |
 |---|---|
-| `request_insight_hourly_v2` (`ReplicatedSummingMergeTree`, 30-day TTL) | One row per (service, hour, shape, `batch_id`, `publication_state`, key values) storing weighted `request_count Float64` and `row_count UInt64` |
-| `request_insight_hourly_v2_mv` | Materialized view on `request_facts`; fills `request_insight_hourly_v2` at insert time |
-| `request_insight_hourly_v2_repair` / `request_insight_hourly_v2_repair_marker` | Append-only repair rows and markers (`ReplicatedReplacingMergeTree(repair_generation)`, 30-day TTL) for non-mutating backfill repairs |
+| `request_insight_hourly_v2` (`ReplicatedSummingMergeTree`, 30-day TTL) | One row per (service, hour, shape, `batch_id`, `publication_state`, key values) storing weighted `request_count Float64` and `row_count UInt64`. Only holds rows from the retired insert-time view, until they expire |
+| `request_insight_hourly_v2_repair` / `request_insight_hourly_v2_repair_marker` | Append-only rows and markers (`ReplicatedReplacingMergeTree(repair_generation)`, 30-day TTL) that hold every newly rolled-up hour and every non-mutating repair |
 | `request_insight_hourly_v2_effective` | Merged serving `VIEW` masking repaired/deleted `(service_id, bucket_start, batch_id)` base rows via `latest_markers` |
 
 A shape is the set of fields some detections group or filter on (`ROLLUP_SHAPES` in
@@ -42,7 +41,7 @@ match a full scan. The gated ClickHouse tests compare the converted detections w
 
 ## Applying the schema
 
-All five statements (`request_insight_hourly_v2`, `_mv`, `_repair`, `_repair_marker`, `_effective`) are `CREATE ... IF NOT EXISTS` in
+All four statements (`request_insight_hourly_v2`, `_repair`, `_repair_marker`, `_effective`) are `CREATE ... IF NOT EXISTS` in
 [`backend/high_scale/sql/request_schema.sql`](../../backend/high_scale/sql/request_schema.sql). They contain no
 `POPULATE`, `DROP` or `ALTER`, so they are safe to run from several pods at once.
 `install_clickhouse_schema()` in `backend.high_scale.archive` applies them automatically at backend
@@ -51,8 +50,19 @@ and worker startup. The `local` profile strips the `Replicated` prefix and Keepe
 
 If the table is missing, the coverage read fails and Insights reads raw facts.
 
-Once the view exists, every `request_facts` insert also writes the rollup. If the view's insert
-fails, the source insert fails with it.
+Inserting into `request_facts` doesn't write the rollup. The `hourly_rollup_seal` job and the repair
+worker (below) build each hour after it closes, and Insights reads raw facts for an hour until then.
+
+Older installs filled the rollup at insert time through the `request_insight_hourly_v2_mv`
+materialized view. Schema setup doesn't remove a leftover view. To check for one and drop it:
+
+```
+uv run python -m backend.high_scale.mv_offload
+uv run python -m backend.high_scale.mv_offload --apply
+```
+
+The first command is a dry run. The tool also drops the retired `slo_burn_5m_mv` and
+`slo_burn_hourly_mv` views, and adds the repair marker's `built_at` column if it is missing.
 
 ## Backfill
 
@@ -70,7 +80,8 @@ uv run python -m backend.high_scale.insights.rollup_backfill --service-id <SERVI
   allocate durable repair generations.
 - **Idempotent per hour.** For each batch, the backfill compares raw row counts with every
   shape in `request_insight_hourly_v2_effective` and checks the source checksum when a
-  repair marker exists. Rather than running
+  repair marker exists. An hour whose rollup rows carry no stored checksum is settled by row counts
+  alone, so its facts are not hashed unless a count differs. Rather than running
   mutations against `request_insight_hourly_v2`, `apply_hour()` writes replacement rows into
   `request_insight_hourly_v2_repair` and repair/tombstone records into
   `request_insight_hourly_v2_repair_marker` (using `repair_generation`, `source_checksum`, and
@@ -89,15 +100,15 @@ for that hour until a rerun repairs it.
 ## Weighted v2 rollup and the background repair worker
 
 Sampled log ingestion requires sample-weighted counts in `request_insight_hourly_v2` (and its
-supporting objects `request_insight_hourly_v2_mv`, `request_insight_hourly_v2_repair`,
-`request_insight_hourly_v2_repair_marker`, and `request_insight_hourly_v2_effective`; DDL in
-`backend/high_scale/sql/request_schema.sql`, query constants in `backend/high_scale/insights/rollup.py`
+supporting objects `request_insight_hourly_v2_repair`, `request_insight_hourly_v2_repair_marker`, and
+`request_insight_hourly_v2_effective`; DDL in `backend/high_scale/sql/request_schema.sql`, query constants in `backend/high_scale/insights/rollup.py`
 and `backend/high_scale/insights/rollup_backfill.py`).
 
 - **Repair worker:** `start_rollup_migration_worker`
   (`backend/high_scale/insights/rollup_migration.py`, started in `backend/core/lifespan.py`) runs
   continuously: it repairs hours once they are older than `immutable_delay_hours`, then stays in
-  `monitoring` status and re-audits the retention window every `full_audit_interval_seconds`. It runs
+  `monitoring` status and re-audits the retention window every `full_audit_interval_seconds`. When the
+  settled watermark advances, usually hourly, the next save is rejected and the audit is due again. It runs
   under `process_context_scope("background:insights_rollup_migration")` with
   `INSIGHTS_MIGRATION_ID = "request_insight_hourly_v2:1"`.
 - **Coverage & TTL safety:** `coverage_sql()` aliases `sum(row_count) AS covered_rows` (consumed by
