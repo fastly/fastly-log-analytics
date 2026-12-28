@@ -224,7 +224,7 @@ export function AssetsHotspotsSection({
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <div
         data-testid="assets-uncompressed-card"
-        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm overflow-hidden flex flex-col min-h-[420px]"
+        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm overflow-hidden flex flex-col min-h-[420px] [contain-intrinsic-size:420px]"
       >
         <h3 className="font-bold text-lg mb-2 flex items-center gap-2 text-rose-500">
           <AlertTriangle className="h-5 w-5" />
@@ -254,7 +254,7 @@ export function AssetsHotspotsSection({
 
       <div
         data-testid="assets-low-ttl-card"
-        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm overflow-hidden flex flex-col min-h-[420px]"
+        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm overflow-hidden flex flex-col min-h-[420px] [contain-intrinsic-size:420px]"
       >
         <h3 className="font-bold text-lg mb-2 flex items-center gap-2 text-amber-500">
           <AlertTriangle className="h-5 w-5" />

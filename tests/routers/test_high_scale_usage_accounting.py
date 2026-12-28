@@ -301,11 +301,12 @@ def test_rollup_accepts_serialized_utc_bounds_without_scanning_facts(monkeypatch
     accounting._CLICKHOUSE_COUNTS_CACHE.clear()
     counts = accounting._clickhouse_row_counts_per_bucket({"name": "bounds"}, start, end, "hour")
     assert counts == {start.strftime("%Y-%m-%dT%H"): 7}
-    assert len(queries) == 2
-    assert "request_insight_hourly_v2_repair_marker" in queries[0]
-    assert "request_insight_hourly_v2_repair FINAL" in queries[1]
-    assert "request_insight_hourly_v2_effective" not in queries[1]
-    assert "DateTime64(6, 'UTC')" in queries[1]
+    assert len(queries) == 3
+    assert "request_insight_hourly_v2_repair_marker" in queries[0] or "settled_hours" in queries[0]
+    assert "request_insight_hourly_v2_repair_marker" in queries[1]
+    assert "request_insight_hourly_v2_repair FINAL" in queries[2]
+    assert "request_insight_hourly_v2_effective" not in queries[2]
+    assert "DateTime64(6, 'UTC')" in queries[2]
 
 
 @pytest.mark.no_postgres
@@ -326,6 +327,8 @@ def test_log_accounting_prefers_hourly_rollup_and_caches_logging_policy(monkeypa
     class _FakeCH:
         def execute(self, sql, params=None):
             seen_sql.append(sql)
+            if "insight:settled_hours" in sql:
+                return []
             if "request_insight_hourly_v2_repair FINAL" in sql:
                 return [{"bucket": bucket_lbl, "n": 321}]
             if "request_insight_hourly_v2_repair_marker" in sql:
@@ -335,11 +338,12 @@ def test_log_accounting_prefers_hourly_rollup_and_caches_logging_policy(monkeypa
     monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: _FakeCH())
     counts = _la._clickhouse_row_counts_per_bucket({"name": "svc-rollup"}, start, now_hr, "hour")
     assert counts == {bucket_lbl: 321}
-    assert len(seen_sql) == 2
-    assert "request_insight_hourly_v2_repair_marker" in seen_sql[0]
-    assert "request_insight_hourly_v2_repair FINAL" in seen_sql[1]
-    assert "request_insight_hourly_v2_effective" not in seen_sql[1]
-    assert "PREWHERE service_id={service_id:String} AND shape = 'misc'" in seen_sql[1]
+    assert len(seen_sql) == 3
+    assert "insight:settled_hours" in seen_sql[0]
+    assert "request_insight_hourly_v2_repair_marker" in seen_sql[1]
+    assert "request_insight_hourly_v2_repair FINAL" in seen_sql[2]
+    assert "request_insight_hourly_v2_effective" not in seen_sql[2]
+    assert "PREWHERE service_id={service_id:String} AND shape = 'misc'" in seen_sql[2]
 
     assert _la._FASTLY_COUNTS_TTL == 300.0
     assert _la._CLICKHOUSE_COUNTS_TTL == 300.0

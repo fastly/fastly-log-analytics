@@ -1881,9 +1881,16 @@ def _base_sql(
         sw_expr = sample_weight_inline
         w_reqs_expr = (
             f"sumIf({sw_expr}, event_timestamp >= {{window_start:DateTime64(3)}}){w_scale}"
-            if not constant_sample_weight
+            if weighted
             else f"countIf(event_timestamp >= {{window_start:DateTime64(3)}}){w_scale}"
         )
+        separate_guard = not weighted and not constant_sample_weight
+        guard_select = (
+            f"sumIf({sw_expr}, event_timestamp >= {{window_start:DateTime64(3)}}){w_scale} AS w_guard_reqs, "
+            if separate_guard
+            else ""
+        )
+        guard_sum = "sum(w_guard_reqs)" if separate_guard else "w_reqs"
         b_reqs_expr = (
             f"sumIf({sw_expr}, event_timestamp < {{window_start:DateTime64(3)}}){b_scale}"
             if weighted
@@ -1892,7 +1899,7 @@ def _base_sql(
         fence_where = f" WHERE {batch_fence}" if batch_fence else ""
         sql = (
             "/* insight:stale_browser_version */ WITH by_ua AS ("
-            f"SELECT {ua_col} AS ua, {w_reqs_expr} AS w_reqs, "
+            f"SELECT {ua_col} AS ua, {w_reqs_expr} AS w_reqs, {guard_select}"
             f"uniqCombinedStateIf({ip_col}, event_timestamp >= {{window_start:DateTime64(3)}}) AS w_ip_state, "
             f"{b_reqs_expr} AS b_reqs "
             f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {lower} "
@@ -1903,7 +1910,7 @@ def _base_sql(
             "sum(w_reqs) AS w_reqs, uniqCombinedMerge(w_ip_state) AS w_ips, sum(b_reqs) AS b_reqs "
             "FROM by_ua WHERE positionCaseInsensitive(ua, 'chrome') > 0 "
             "AND NOT multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider']) "
-            "GROUP BY cv HAVING cv != '' AND toInt32OrZero(cv) < 131 AND w_reqs >= 500) "
+            f"GROUP BY cv HAVING cv != '' AND toInt32OrZero(cv) < 131 AND {guard_sum} >= 500) "
             "SELECT concat('Chrome ', cv) AS label, w_reqs, w_ips, "
             "w_reqs * 1.0 / greatest(b_reqs / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64}, 1.0) AS surge_ratio "
             "FROM by_cv WHERE w_reqs > b_reqs / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64} * 2.5 "
@@ -2047,11 +2054,10 @@ def new_probe_urls_window_sql(
     lead_probe_where = f" AND ({_PROBE_PREWHERE})" if use_url_probe_col else ""
     sql = (
         "/* insight:new_probe_urls_window */ "
-        f"SELECT DISTINCT url FROM {target} PREWHERE {scope} "
+        f"SELECT DISTINCT url FROM {target} PREWHERE {lead_prewhere} WHERE {scope} "
         "AND event_timestamp >= {window_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
-        f"AND {lead_prewhere} "
-        f"WHERE url != ''{lead_probe_where} AND match(url, {{probe_regex:String}})"
+        f"AND url != ''{lead_probe_where} AND match(url, {{probe_regex:String}})"
     )
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 

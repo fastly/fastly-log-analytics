@@ -224,7 +224,8 @@ def test_insights_standalone_queries_use_prewhere_and_avoid_expensive_scans() ->
     stale_sql = _base_sql(DETECTIONS["stale_browser_version"], "stale_browser_version")
     assert "FROM request_facts PREWHERE " in stale_sql
     assert "IN (SELECT chrome_version FROM base" not in stale_sql
-    assert "uniqCombinedIf(ip, is_w)" in stale_sql
+    assert "uniqCombinedStateIf(client_ip, event_timestamp >= {window_start:DateTime64(3)}) AS w_ip_state" in stale_sql
+    assert "uniqCombinedMerge(w_ip_state) AS w_ips" in stale_sql
     assert "multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider'])" in stale_sql
 
     shield_sql = _base_sql(DETECTIONS["shield_path_degradation"], "shield_path_degradation")
@@ -294,7 +295,7 @@ def test_insights_batches_prune_window_partitions_and_precompute_image_predicate
     )
     assert "FROM base WHERE is_w" not in ip_out_sql
     assert "IN (SELECT client_ip" not in ip_out_sql
-    assert ip_out_sql.count("FROM request_facts") == 1
+    assert ip_out_sql.count("FROM request_facts") == 2
     assert "client_ip != ''" in ip_out_sql
 
     ip_abuse_sql, _ = _build_ip_abuse(

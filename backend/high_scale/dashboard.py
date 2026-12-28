@@ -227,7 +227,8 @@ def _every_row_extent(src: _ExtentSource) -> str:
 
 
 _STALE_UNPUBLISHED_DIRECT_THRESHOLD = 25
-_STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE = 5000
+# Stay well below ClickHouse Poco's 128 KiB HTML form field limit (39 bytes per UUID literal).
+_STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE = 2000
 _ACTIVE_UNPUBLISHED_LITERAL_LIMIT = 250
 # Keys include (token, source_id, table, delete_gen, batch_id, version), so a long TTL avoids
 # re-scanning immutable abandoned batches every 5 minutes while still invalidating on retries/deletes.

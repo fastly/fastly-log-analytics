@@ -1819,7 +1819,7 @@ def _evaluate(
                 f"AND event_timestamp < {{window_end:DateTime64(3)}} AND ({filter_clause})",
             )
 
-        if definition.id == "new_probe_urls":
+        if definition.id == "new_probe_urls" and source == "fact":
             probe_win_sql = rewrite_materialized_cf(
                 _apply_filter(
                     new_probe_urls_window_sql(

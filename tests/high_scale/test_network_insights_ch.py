@@ -323,7 +323,7 @@ def test_insights_baseline_sampling_pushed_pre_filters_and_standalone_fixes() ->
         {"request_size_anomaly", "connection_abuse"}, present=present, rollup_span=None, filter_clause=""
     )
     assert "IN (SELECT client_ip" not in ip_out_sql
-    assert ip_out_sql.count("FROM request_facts") == 1
+    assert ip_out_sql.count("FROM request_facts") == 2
     assert "client_ip != ''" in ip_out_sql
     assert "intDiv(toUnixTimestamp(event_timestamp)" not in ip_out_sql
 

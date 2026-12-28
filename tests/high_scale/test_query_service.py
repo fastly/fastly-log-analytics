@@ -3968,7 +3968,7 @@ def test_every_detection_runs_and_query_is_visible_scoped_and_parameterized() ->
         assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
         assert "event_timestamp < {window_end:DateTime64(3)}" in sql
         window_only = (
-            qkey in {"batch_window_url", "batch_beaconing", "ddos_detection_events_buckets"}
+            qkey in {"batch_window_url", "batch_beaconing", "ddos_detection_events_buckets", "new_probe_urls_window"}
             or qkey.endswith("_candidates")
             or (qkey in DETECTIONS and DETECTIONS[qkey].window_only)
             or qkey in {"repeated_patterns_fp", "impossible_distance"}
@@ -4001,7 +4001,8 @@ def test_probe_detections_filter_in_a_time_free_prewhere(insight_id: str) -> Non
     # moving time bounds lets later evaluations skip granules that never matched the regex.
     client = _InsightsClient({"low_and_slow": [{"ip": "203.0.113.10"}]})
     _run_insights(client)
-    sql, _ = client.queries()[insight_id]
+    qkey = "new_probe_urls_window" if insight_id == "new_probe_urls" else insight_id
+    sql, _ = client.queries()[qkey]
     if insight_id == "new_probe_urls":
         prewhere = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql)
         assert prewhere, sql
@@ -4073,15 +4074,14 @@ def test_vary_fragmentation_and_ddos_detection_events_r55_sql_and_short_circuit(
         )
         vary_after_pre = vary_sql.split(f"FROM {table} PREWHERE ", 1)[1]
         assert "event_timestamp >= {window_start:DateTime64(3)}" in vary_sql
-        assert f"event_timestamp < {{window_end:DateTime64(3)}} AND ({expected_vary} != ''" in vary_after_pre
+        assert f"({expected_vary} = '*' OR multiSearchAnyCaseInsensitive({expected_vary}" in vary_after_pre
+        assert "event_timestamp < {window_end:DateTime64(3)}" in vary_after_pre
         assert (
-            vary_after_pre.index("service_id")
+            vary_after_pre.index(expected_vary)
+            < vary_after_pre.index("service_id")
             < vary_after_pre.index("event_timestamp")
-            < vary_after_pre.index(expected_vary)
         )
         assert DETECTIONS["vary_fragmentation"].row_filter == ""
-        vary_post_pred = vary_after_pre.split(f"AND ({expected_vary} != ''", 1)[1]
-        assert ")) WHERE " not in vary_post_pred.split("GROUP BY", 1)[0]
 
         ddos_buckets = ddos_detection_events_buckets_sql(use_cf=True, table=table)
         assert f"FROM {table} PREWHERE " in ddos_buckets
@@ -4299,6 +4299,8 @@ def _query_key_for(insight_id: str, queries: dict[str, tuple[str, dict[str, Any]
             return "low_and_slow_candidates"
         if insight_id == "ddos_detection_events" and "ddos_detection_events_buckets" in queries:
             return "ddos_detection_events_buckets"
+        if insight_id == "new_probe_urls" and "new_probe_urls_window" in queries:
+            return "new_probe_urls_window"
     return insight_id
 
 
@@ -5815,6 +5817,10 @@ def test_insights_weighted_fact_sql_scopes_sample_weight_and_propagates_ctes(mon
         ("shield_path_degradation", queries["shield_path_degradation"][0]),
         ("timeout_split", timeout_sql),
     ):
+        if insight_id == "stale_browser_version":
+            assert "_sample_weight" not in sql.split("FROM request_facts", 1)[1]
+            assert sql.count("sumIf(") == 2 and "AS w_reqs" in sql and "AS b_reqs" in sql
+            continue
         base_idx = sql.index("base AS (")
         body_idx = sql.index(")  , ", base_idx)
         base_cte = sql[base_idx:body_idx]

@@ -138,7 +138,7 @@ def test_batch_network_asn_candidates_latency_dim_and_origin_perf_prewhere() -> 
     lat_sql, _ = _build_latency_dim(
         {"pop_latency_regression"}, present=present, rollup_span=None, filter_clause="", baseline_hours=168.0
     )
-    lat_pre = re.search(r"FROM request_facts PREWHERE (.*?) WHERE \(elapsed", lat_sql)
+    lat_pre = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", lat_sql)
     assert lat_pre is not None and "custom_fields['elapsed'] != ''" in lat_pre.group(1)
 
     orig_batch = next(b for b in DETECTION_BATCHES if b.name == "origin_perf")
@@ -173,9 +173,11 @@ def test_standalone_crawler_stale_shield_use_baseline_sampling_and_window_guards
 
     stale_sql = _base_sql(DETECTIONS["stale_browser_version"], "stale_browser_version", baseline_hours=168.0)
     assert sample_clause in stale_sql
-    assert "countIf(is_b) * 8 AS b_reqs" in stale_sql
-    assert "IN (SELECT extract(custom_fields['ua']" in stale_sql
-    assert f"HAVING sum({sample_weight}) >= 500" in stale_sql
+    assert "countIf(event_timestamp >= {window_start:DateTime64(3)}) AS w_reqs" in stale_sql
+    assert "countIf(event_timestamp < {window_start:DateTime64(3)}) * 8 AS b_reqs" in stale_sql
+    assert f"sumIf({sample_weight}, event_timestamp >= {{window_start:DateTime64(3)}}) AS w_guard_reqs" in stale_sql
+    assert "sum(w_guard_reqs) >= 500" in stale_sql
+    assert "IN (SELECT extract(custom_fields['ua']" not in stale_sql
 
     shield_sql = _base_sql(DETECTIONS["shield_path_degradation"], "shield_path_degradation", baseline_hours=168.0)
     assert sample_clause in shield_sql

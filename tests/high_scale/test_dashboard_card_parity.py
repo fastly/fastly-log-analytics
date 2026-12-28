@@ -586,9 +586,9 @@ def test_aggregates_batch_custom_limits_batched_without_duplicates_hourly_path(m
     assert len(calls) == 2
     shapes = [_normalize_sql_shape(c) for c in calls]
     assert len(shapes) == len(set(shapes))
-    heavy_sql = next(c for c in calls if "LIMIT 500)" in c)
-    fast_sql = next(c for c in calls if "CASE dimension" in c)
-    assert "sum(sum(request_count)) OVER () AS total_count" in heavy_sql
+    heavy_sql = next(c for c in calls if "hgdim_0" in c)
+    fast_sql = next(c for c in calls if c != heavy_sql)
+    assert "PARTITION BY dimension" in heavy_sql
     assert "row_number()" in fast_sql
     assert len(res["url"].top_values) == 10
     assert len(res["country"].top_values) == 18
@@ -1828,6 +1828,52 @@ def test_source_extents_uses_array_param_and_reuses_client_empty_stale_cache() -
     assert sent == set(stale_bids[10:])
     assert not (sent & known_empty)
     assert settings == {"max_execution_time": "120"}
+
+
+@pytest.mark.no_postgres
+def test_source_extents_chunks_large_stale_arrays_below_poco_form_limit() -> None:
+    import json
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from backend.high_scale import dashboard as hs_dashboard
+
+    hs_dashboard._stale_unpublished_extents.clear()
+    stale_bids = [str(UUID(int=5000 + i)) for i in range(4501)]
+    req_calls: list[dict[str, str]] = []
+
+    class _ChunkClient:
+        _http = SimpleNamespace(_transport=object())
+        _pub_fence_stale_s = 300
+
+        def known_empty_stale_batches(self, service_id: str, domain: str, versions: dict[str, int]) -> set[str]:
+            return set()
+
+        def _request(self, _op: str, *, data=None, settings=None):  # noqa: ARG002
+            req_calls.append(dict(data))
+            return []
+
+        def execute(self, sql: str, params=None):  # noqa: ARG002
+            if "FROM high_scale_batch_publications" in sql and "is_stale" in sql:
+                return [
+                    {"domain": "request", "batch_id": bid, "latest_version": 1, "is_stale": 1} for bid in stale_bids
+                ]
+            if "UNION ALL" in sql:
+                return [{"domain": "request", "part": "all", "total_rows": 0}]
+            raise AssertionError(f"unexpected execute SQL: {sql}")
+
+    hs_dashboard._source_extents(
+        _ChunkClient(),
+        "svc-chunk",
+        [hs_dashboard._ExtentSource("request", "request_facts", "request")],
+        tag="t_chunk",
+    )
+    assert len(req_calls) == 3
+    seen_ids: list[str] = []
+    for data in req_calls:
+        assert len(data["param_batch_ids"]) <= 131_072
+        seen_ids.extend(json.loads(data["param_batch_ids"].replace("'", '"')))
+    assert set(seen_ids) == set(stale_bids)
 
 
 @pytest.mark.no_postgres

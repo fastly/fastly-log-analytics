@@ -189,7 +189,10 @@ def test_cmcd_uses_materialized_cols_on_projection_table_only_when_ready(monkeyp
         assert "cmcd['" not in sql
         assert "mapContains(cmcd" not in sql
         assert "_cmcd_has_event = 1" in sql
-        assert "_cmcd_sid_h" in sql
+        if "cmcd:has_ot_probe" in sql:
+            assert "_cmcd_ot != ''" in sql
+        else:
+            assert "_cmcd_sid_h" in sql
 
     hs_cmcd._memo.cache.clear()
     rf_client = _MatReadyClient(_empty, MATERIALIZED_CMCD_COLS)

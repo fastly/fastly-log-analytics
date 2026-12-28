@@ -231,7 +231,7 @@ function PerformanceBody({
           loadingMessage="Calculating latency percentiles..."
           error={distQuery.error as AnalyticsCardError | null}
           isEmpty={!avg}
-          className="h-[360px]"
+          className="h-[360px] [contain-intrinsic-size:360px]"
           contentClassName="p-2"
           helpContent={
             <div className="space-y-4">
@@ -296,7 +296,7 @@ function PerformanceBody({
           loadingMessage="Profiling endpoint latency..."
           error={rankings.error as AnalyticsCardError | null}
           isEmpty={!rankings.data?.top_urls?.length}
-          className="min-h-[560px]"
+          className="min-h-[560px] [contain-intrinsic-size:560px]"
           contentClassName="p-0"
           helpContent={<SlowestUrlsHelp />}
         >
@@ -331,7 +331,7 @@ function PerformanceBody({
           loadingMessage="Profiling network latency..."
           error={rankings.error as AnalyticsCardError | null}
           isEmpty={!rankings.data?.top_asns?.length}
-          className="min-h-[560px]"
+          className="min-h-[560px] [contain-intrinsic-size:560px]"
           contentClassName="p-0"
           helpContent={<SlowestNetworksHelp />}
         >
@@ -358,7 +358,7 @@ function PerformanceBody({
           loadingMessage="Profiling cache TTL distribution..."
           error={distQuery.error as AnalyticsCardError | null}
           isEmpty={(distData?.ttl_dist?.length ?? 0) === 0}
-          className="h-[360px]"
+          className="h-[360px] [contain-intrinsic-size:360px]"
           contentClassName="p-2"
           helpContent={<CacheTtlHelp />}
         >
@@ -374,7 +374,7 @@ function PerformanceBody({
           loadingMessage="Profiling origin vs edge latency..."
           error={distQuery.error as AnalyticsCardError | null}
           isEmpty={!hasOriginEdgeTs}
-          className="h-[360px]"
+          className="h-[360px] [contain-intrinsic-size:360px]"
           contentClassName="p-2"
           helpContent={<OriginVsEdgeHelp />}
         >

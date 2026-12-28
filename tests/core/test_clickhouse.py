@@ -2203,13 +2203,14 @@ def test_filter_empty_stale_batches_uses_array_uuid_prewhere_for_large_uuid_sets
         monkeypatch.setattr(c, "_request", _fake_request)
         versions = dict.fromkeys([*stale_bids, "not-a-uuid"], 1)
         empty = c._filter_empty_stale_batches("svc_alpha", "request", versions)
-        assert len(calls) == 2
+        assert len(calls) == 3
         seen_ids: list[str] = []
         for sql, data in calls:
             assert "stale_bid" not in sql
             assert "high_scale_batch_publications" not in sql
             assert "param_domain" not in data
             assert data["param_service_id"] == "svc_alpha"
+            assert len(data["param_batch_ids"]) <= 131_072
             assert "FROM `request_facts` PREWHERE batch_id IN {batch_ids:Array(UUID)}" in sql
             assert "not-a-uuid" not in data["param_batch_ids"]
             seen_ids.extend(json.loads(data["param_batch_ids"].replace("'", '"')))
@@ -2221,7 +2222,7 @@ def test_filter_empty_stale_batches_uses_array_uuid_prewhere_for_large_uuid_sets
         assert ("svc_alpha", "request", "not-a-uuid") in c._non_empty_stale_batches
         assert all(("svc_alpha", "request", bid, 1) in c._empty_stale_batches for bid in empty)
         assert c._filter_empty_stale_batches("svc_alpha", "request", versions) == empty
-        assert len(calls) == 2
+        assert len(calls) == 3
         assert c.known_empty_stale_batches("svc_alpha", "request", {stale_bids[1]: 2}) == set()
     finally:
         c.close()

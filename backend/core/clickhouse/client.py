@@ -405,7 +405,8 @@ class ClickHouseClient:
         )
 
     _STALE_BATCH_DIRECT_PROBE_THRESHOLD = 25
-    _STALE_BATCH_ARRAY_CHUNK_SIZE = 5000
+    # Stay well below ClickHouse Poco's 128 KiB HTML form field limit (39 bytes per UUID literal).
+    _STALE_BATCH_ARRAY_CHUNK_SIZE = 2000
     _STALE_BATCH_SUBQUERY_TIMEOUT_S = "120"
     _STALE_BATCH_TIMEOUT_BACKOFF_S = 120.0
 

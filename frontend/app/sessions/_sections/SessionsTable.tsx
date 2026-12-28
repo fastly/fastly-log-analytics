@@ -171,7 +171,7 @@ export function SessionsTable({
     <div
       data-testid="sessions-table-container"
       className={cn(
-        'flex flex-col border rounded-lg transition-opacity duration-100 min-h-[min(774px,calc(100dvh-26px))]',
+        'flex flex-col border rounded-lg transition-opacity duration-100 min-h-[min(774px,calc(100dvh-26px))] [contain-intrinsic-size:500px]',
         isFetching && !isLoadingInitial && 'opacity-40 pointer-events-none',
       )}
     >
