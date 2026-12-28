@@ -1105,7 +1105,8 @@ def test_network_v2_filters_map_asn_partial_minute_and_sub_minute_bucket_fall_ba
 
         client.calls.clear()
         get_transport_metrics(_svc(client), "2026-12-25T10:00:30Z", _END)
-        assert not client.matching("/* hs_network:transport_v2 */")
+        # Partial leading/trailing edges stitch request_facts onto transport_v2 instead of dropping the rollup.
+        assert client.matching("/* hs_network:transport_v2 */")
         assert client.matching("FROM request_facts")
 
         client.calls.clear()

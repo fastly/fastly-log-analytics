@@ -326,13 +326,14 @@ def test_hourly_heavy_query_drops_inner_group_by_and_hoists_clean_pairs_cte(with
     heavy_calls = [(sql, params) for sql, params in calls if sql.startswith("WITH _clean_pairs AS (")]
     assert len(heavy_calls) == 1
     heavy_sql, heavy_params = heavy_calls[0]
-    expected_branches = 2  # 1 consolidated branch for non-ultra-heavy dims + 1 isolated client_ip branch
+    expected_branches = 1  # single consolidated scan across all heavy dims with bounded per-dim top-N
     expected_fences = expected_branches * (2 if with_edge else 1)
 
     assert heavy_sql.startswith("WITH _clean_pairs AS (")
     assert "_visible_batches" not in heavy_sql
-    assert ") SELECT dimension, value, aggregate_count, total_count FROM ((" in heavy_sql
-    assert heavy_sql.count("GROUP BY value") == 1
+    assert "ARRAY JOIN _top_items AS _top_item" in heavy_sql
+    assert "groupArraySorted(10)((-item_count, value))" in heavy_sql
+    assert heavy_sql.count("GROUP BY value") == 0
     assert heavy_sql.count("GROUP BY dimension, value") == 1
     assert heavy_sql.count("FROM request_aggregates_1h_v2 ") == expected_branches
     assert heavy_sql.count("request_aggregates_1h_v2_marker") == 1
@@ -346,8 +347,7 @@ def test_hourly_heavy_query_drops_inner_group_by_and_hoists_clean_pairs_cte(with
     assert heavy_sql.count("batch_id IN (SELECT batch_id FROM high_scale_batch_publications") == expected_fences
     assert heavy_sql.count("publication_state='visible' AND batch_id IN (") == (expected_branches if with_edge else 0)
     assert len(ch_client._PUB_FENCE_RE.findall(heavy_sql)) == expected_fences
-    assert heavy_sql.count(f"sum(sum({aq._REQUEST_AGG_WEIGHT})) OVER () AS total_count") == 1
-    assert heavy_sql.count(f"sum(sum({aq._REQUEST_AGG_WEIGHT})) OVER (PARTITION BY dimension) AS total_count") == 1
+    assert "sum(item_count) AS total_count" in heavy_sql
     assert {v for k, v in heavy_params.items() if k.startswith(("hdim_", "hgdim_"))} == set(heavy_dims)
 
     fake_ch = SimpleNamespace(
@@ -455,15 +455,13 @@ def test_hourly_heavy_isolates_client_ip_and_ja3_and_consolidates_remaining_dims
     )
     assert len(calls) == 1
     sql, params = calls[0]
-    assert sql.count("FROM request_aggregates_1h_v2 ") == 3
+    assert sql.count("FROM request_aggregates_1h_v2 ") == 1
     assert sql.count("GROUP BY dimension, value") == 1
-    assert sql.count("GROUP BY value") == 2
-    assert f"row_number() OVER (PARTITION BY dimension ORDER BY sum({aq._REQUEST_AGG_WEIGHT}) DESC, value ASC)" in sql
-    assert "THEN 64" in sql and "THEN 2001" in sql
-    grouped_vals = {v for k, v in params.items() if k.startswith("hgdim_")}
-    ultra_vals = {v for k, v in params.items() if k.startswith("hdim_")}
-    assert grouped_vals == {"asn", "city", "digest", "referer", "ua", "url"}
-    assert ultra_vals == {"client_ip", "ja3"}
+    assert sql.count("GROUP BY value") == 0
+    assert "groupArraySortedIf(64)((-item_count, value)," in sql
+    assert "groupArraySortedIf(2001)((-item_count, value)," in sql
+    assert "groupArraySortedIf(10)((-item_count, value)," in sql
+    assert {v for k, v in params.items() if k.startswith("hgdim_")} == set(heavy_dims)
 
 
 def test_dashboard_hourly_rollup_sites_prune_dirty_spans_and_do_not_fallback_on_timeout() -> None:
