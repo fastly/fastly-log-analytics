@@ -248,8 +248,13 @@ def test_direct_fact_count_guards_weight_sample_probability_near_threshold(
     )
     weight = clickhouse_sample_weight_sql()
 
-    assert f"sum({weight}){guard_suffix}" in sql
-    assert f"sum(_sample_weight){guard_suffix}" not in sql
+    if insight_id == "stale_browser_version":
+        assert f"sumIf({weight}, event_timestamp >= {{window_start:DateTime64(3)}}) * {stride} AS w_reqs" in sql
+        assert f"w_reqs >= {threshold}" in sql
+        assert "sumIf(_sample_weight," not in sql
+    else:
+        assert f"sum({weight}){guard_suffix}" in sql
+        assert f"sum(_sample_weight){guard_suffix}" not in sql
     assert observed / 0.5 * stride >= threshold
     assert observed / 1.0 * stride == observed * stride
     assert observed * stride < threshold
