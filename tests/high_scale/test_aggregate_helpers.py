@@ -464,3 +464,57 @@ def test_hourly_heavy_isolates_client_ip_and_ja3_and_consolidates_remaining_dims
     ultra_vals = {v for k, v in params.items() if k.startswith("hdim_")}
     assert grouped_vals == {"asn", "city", "digest", "referer", "ua", "url"}
     assert ultra_vals == {"client_ip", "ja3"}
+
+
+def test_dashboard_hourly_rollup_sites_prune_dirty_spans_and_do_not_fallback_on_timeout() -> None:
+    from backend.core.clickhouse.constants import ClickHouseError
+    from backend.high_scale import dashboard as hs_dashboard
+    from backend.high_scale._common import pk_range_or_expr
+    from backend.high_scale.ingest_controller import HighScaleService
+
+    t0 = datetime(2026, 12, 27, 10, 0, tzinfo=UTC)
+    t1 = datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
+    h10, h11, h12 = (int(t0.timestamp()) + i * 3600 for i in range(3))
+
+    class _FakeRealClient:
+        enable_hourly_rollups = True
+
+        def __init__(self, *, fail_timeout: bool = False, all_clean: bool = False) -> None:
+            self._http = SimpleNamespace(_transport=SimpleNamespace())
+            self.calls: list[str] = []
+            self._fail_timeout = fail_timeout
+            self._all_clean = all_clean
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            del params
+            self.calls.append(sql)
+            if "AS hour_ts, max_generation" in sql:
+                if self._all_clean:
+                    return [
+                        {"hour_ts": h10, "max_generation": 1},
+                        {"hour_ts": h11, "max_generation": 1},
+                        {"hour_ts": h12, "max_generation": 1},
+                    ]
+                return [{"hour_ts": h10, "max_generation": 1}, {"hour_ts": h12, "max_generation": 2}]
+            if self._fail_timeout:
+                raise ClickHouseError("timeout", query_id="q-to", ch_code=159)
+            return [{"chart_bucket": t0.isoformat(), "value": 10, "num": 5, "den": 10}]
+
+    svc = HighScaleService(service_id="svc-1", client=_FakeRealClient(), cursor_secret=b"s", request_watermark=_wm)
+    hs_dashboard._time_series(svc, t0.isoformat(), t1.isoformat(), "1 hour")
+    ts_sql = svc.client.calls[-1]
+    assert "toStartOfHour(bucket_start) NOT IN" not in ts_sql
+    assert pk_range_or_expr(((h11, h12),), column="bucket_start") in ts_sql
+
+    svc_clean = HighScaleService(
+        service_id="svc-1", client=_FakeRealClient(all_clean=True), cursor_secret=b"s", request_watermark=_wm
+    )
+    hs_dashboard._agg_chart_metric_time_series(svc_clean, t0.isoformat(), t1.isoformat(), "1 hour", "hit_rate")
+    assert "FROM request_aggregates " not in svc_clean.client.calls[-1]
+
+    svc_to = HighScaleService(
+        service_id="svc-1", client=_FakeRealClient(fail_timeout=True), cursor_secret=b"s", request_watermark=_wm
+    )
+    with pytest.raises(ClickHouseError):
+        hs_dashboard._time_series(svc_to, t0.isoformat(), t1.isoformat(), "1 hour")
+    assert len(svc_to.client.calls) == 2

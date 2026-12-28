@@ -558,6 +558,40 @@ def test_deletion_sweeper_runs_the_publication_reaper_and_survives_its_failure()
     reaper.maybe_reap.assert_called_once_with("svc")
 
 
+@pytest.mark.no_postgres
+def test_deletion_sweeper_gates_reaper_slot_when_sweep_interval_disabled() -> None:
+    calls: list[tuple[str, str, float]] = []
+
+    class _SlotControl:
+        def __init__(self) -> None:
+            self.slots = iter([False, True])
+
+        def try_acquire_discovery_slot(self, service_id: str, domain: str, *, min_interval_seconds: float) -> bool:
+            calls.append((service_id, domain, min_interval_seconds))
+            return next(self.slots)
+
+        def deletable_sources(self, service_id: str, *, limit: int):
+            return ()
+
+    reaper = MagicMock(spec=PublicationReaper)
+    reaper._interval_seconds = 90.0
+    sweeper = HighScaleDeletionSweeper(
+        control=_SlotControl(),
+        controller=MagicMock(),
+        publication_reaper=reaper,
+        min_sweep_interval_seconds=0.0,
+    )
+
+    sweeper.sweep(service_id="svc")
+    reaper.drain_bounded.assert_not_called()
+    sweeper.sweep(service_id="svc")
+    reaper.drain_bounded.assert_called_once_with("svc")
+    assert calls == [
+        ("svc", "__publication_reaper__", 90.0),
+        ("svc", "__publication_reaper__", 90.0),
+    ]
+
+
 def test_clickhouse_visible_receipts_inlines_only_validated_uuids() -> None:
     client = MagicMock()
     good = "b63eba3a-45ec-1679-9355-76ae6be2d4ee"
@@ -2290,6 +2324,71 @@ def test_clickhouse_batch_has_no_rows_caches_frozen_v1_empty_and_backs_off_unind
     with pytest.raises(ClickHouseError):
         timeout_checker.batch("svc-t", {"request_aggregate": {b_empty}})  # type: ignore[attr-defined]
     assert timeout_calls == 2
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_batch_has_no_rows_backs_off_slow_successful_scans(monkeypatch: pytest.MonkeyPatch) -> None:
+    from uuid import UUID
+
+    b_empty, b_present = str(UUID(int=81)), str(UUID(int=82))
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    now = 100.0
+    monkeypatch.setattr(publication_reaper.time, "monotonic", lambda: now)
+
+    durations: list[float] = []
+    calls = 0
+
+    class _SlowClient:
+        def execute(self, sql: str, params: dict | None = None, *, settings=None):  # noqa: ARG002
+            nonlocal calls, now
+            calls += 1
+            now += durations.pop(0)
+            if "row_count" in sql:
+                return [{"row_count": 0}]
+            return [{"batch_id_str": b_present}] if b_present in sql else []
+
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_SlowClient())
+
+    # 5.0s successful scan returns the real answer, then backs off for max(30, 5*10) = 50.0s.
+    durations.append(5.0)
+    assert checker.batch("svc-s", {"request": {b_empty, b_present}}) == frozenset({b_empty})  # type: ignore[attr-defined]
+    assert calls == 1
+    assert now == 105.0
+
+    # Inside the 50s backoff window (105 -> 154.9), skip query and fail closed.
+    now = 154.0
+    assert checker.batch("svc-s", {"request": {b_empty}}) == frozenset()  # type: ignore[attr-defined]
+    assert calls == 1
+
+    # Once expired (155.0), a 2.0s scan applies the 30.0s floor.
+    now = 155.0
+    durations.append(2.0)
+    assert checker.batch("svc-s", {"request": {b_empty}}) == frozenset({b_empty})  # type: ignore[attr-defined]
+    assert calls == 2
+    now = 186.0
+    assert checker.batch("svc-s", {"request": {b_empty}}) == frozenset()  # type: ignore[attr-defined]
+    assert calls == 2
+
+    # A 45.0s scan caps backoff at 300.0s.
+    now = 187.0
+    durations.append(45.0)
+    assert checker.batch("svc-s", {"request": {b_empty}}) == frozenset({b_empty})  # type: ignore[attr-defined]
+    assert calls == 3
+    now = 531.0
+    assert checker.batch("svc-s", {"request": {b_empty}}) == frozenset()  # type: ignore[attr-defined]
+    assert calls == 3
+
+    # A fast scan clears backoff; single-UUID has_no_rows shares the same slow-scan backoff.
+    now = 532.0
+    durations.append(0.1)
+    assert checker.batch("svc-s", {"request": {b_empty}}) == frozenset({b_empty})  # type: ignore[attr-defined]
+    assert calls == 4
+    durations.append(5.0)
+    assert checker("svc-s", "request", b_empty) is True
+    assert calls == 5
+    now = 547.0
+    assert checker("svc-s", "request", b_empty) is False
+    assert calls == 5
 
 
 @pytest.mark.no_postgres

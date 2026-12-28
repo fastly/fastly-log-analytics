@@ -425,10 +425,10 @@ class HighScaleDeletionSweeper:
         self._min_sweep_interval_seconds = float(min_sweep_interval_seconds)
 
     def sweep(self, *, service_id: str, limit: int = 100, now: datetime | None = None) -> DeletionSweepResult:
-        if self._min_sweep_interval_seconds > 0 and (
-            getattr(type(self._control), "try_acquire_discovery_slot", None) is not None
-            or "try_acquire_discovery_slot" in vars(self._control)
-        ):
+        has_slot_gate = getattr(
+            type(self._control), "try_acquire_discovery_slot", None
+        ) is not None or "try_acquire_discovery_slot" in getattr(self._control, "__dict__", ())
+        if self._min_sweep_interval_seconds > 0 and has_slot_gate:
             if not self._control.try_acquire_discovery_slot(
                 service_id,
                 "__deletion_sweep__",
@@ -440,6 +440,21 @@ class HighScaleDeletionSweeper:
             self._archive_expirer.expire(service_id, limit=limit)
         if self._publication_reaper is not None:
             try:
+                if self._min_sweep_interval_seconds <= 0 and has_slot_gate:
+                    raw_interval = getattr(self._publication_reaper, "_interval_seconds", None)
+                    reaper_interval = (
+                        float(raw_interval)
+                        if isinstance(raw_interval, (int, float))
+                        and not isinstance(raw_interval, bool)
+                        and raw_interval > 0
+                        else 60.0
+                    )
+                    if not self._control.try_acquire_discovery_slot(
+                        service_id,
+                        "__publication_reaper__",
+                        min_interval_seconds=reaper_interval,
+                    ):
+                        return result
                 has_drain_bounded = (
                     getattr(type(self._publication_reaper), "drain_bounded", None) is not None
                     or "drain_bounded" in vars(self._publication_reaper)

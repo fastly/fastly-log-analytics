@@ -52,10 +52,15 @@ from backend.high_scale._common import (
     range_value as _range_value,
 )
 from backend.high_scale.aggregate_query import (
+    _CLEAN_PAIRS_REF,
     AggregateRequest,
     AggregateResponse,
     _aggregate_response,
     _hourly_edge_time_clause,
+    _hourly_rollup_plan_cte,
+    _hourly_rollup_v2_sql,
+    _is_clickhouse_timeout,
+    _resolve_hourly_rollup_plan,
     can_use_hourly_rollup,
     hourly_rollup_params,
     hourly_rollup_sql,
@@ -844,12 +849,24 @@ def _agg_chart_metric_time_series(
         end_utc = end.astimezone(UTC)
         h_params = {**params, **hourly_rollup_params(h_start, h_end)}
         edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
-        union_sql = hourly_rollup_sql(
-            service.client,
-            service.service_id,
-            select=f"bucket_start, {agg_select}",
-            where="dimension={metric_dimension:String}",
-            group_by="bucket_start",
+        plan = _resolve_hourly_rollup_plan(service.client, service.service_id, h_start, h_end)
+        cte_prefix = _hourly_rollup_plan_cte(plan) if plan is not None else ""
+        union_sql = (
+            _hourly_rollup_v2_sql(
+                select=f"bucket_start, {agg_select}",
+                where="dimension={metric_dimension:String}",
+                group_by="bucket_start",
+                plan=plan,
+                clean_pairs_sql=_CLEAN_PAIRS_REF if plan.clean_pairs else None,
+            )
+            if plan is not None
+            else hourly_rollup_sql(
+                service.client,
+                service.service_id,
+                select=f"bucket_start, {agg_select}",
+                where="dimension={metric_dimension:String}",
+                group_by="bucket_start",
+            )
         )
         if edge_clause is not None:
             union_sql += (
@@ -860,14 +877,16 @@ def _agg_chart_metric_time_series(
         try:
             rows = list(
                 service.client.execute(
-                    "SELECT toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND) AS chart_bucket, "
+                    f"{cte_prefix}SELECT toStartOfInterval(bucket_start, INTERVAL {{bucket_seconds:UInt32}} SECOND) AS chart_bucket, "
                     f"sum(num) AS num, sum(den) AS den FROM ({union_sql}) "
                     "GROUP BY chart_bucket ORDER BY chart_bucket",
                     h_params,
                 )
                 or []
             )
-        except Exception:
+        except Exception as exc:
+            if _is_clickhouse_timeout(exc):
+                raise
             rows = []
     if not rows:
         rows = list(
@@ -980,12 +999,24 @@ def _time_series(
         end_utc = end.astimezone(UTC)
         h_params = {**params, **hourly_rollup_params(h_start, h_end)}
         edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
-        union_sql = hourly_rollup_sql(
-            service.client,
-            service.service_id,
-            select=f"bucket_start, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
-            where="dimension={count_dimension:String}",
-            group_by="bucket_start",
+        plan = _resolve_hourly_rollup_plan(service.client, service.service_id, h_start, h_end)
+        cte_prefix = _hourly_rollup_plan_cte(plan) if plan is not None else ""
+        union_sql = (
+            _hourly_rollup_v2_sql(
+                select=f"bucket_start, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
+                where="dimension={count_dimension:String}",
+                group_by="bucket_start",
+                plan=plan,
+                clean_pairs_sql=_CLEAN_PAIRS_REF if plan.clean_pairs else None,
+            )
+            if plan is not None
+            else hourly_rollup_sql(
+                service.client,
+                service.service_id,
+                select=f"bucket_start, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
+                where="dimension={count_dimension:String}",
+                group_by="bucket_start",
+            )
         )
         if edge_clause is not None:
             union_sql += (
@@ -996,12 +1027,14 @@ def _time_series(
             )
         try:
             rows = service.client.execute(
-                "SELECT toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND) AS chart_bucket, "
+                f"{cte_prefix}SELECT toStartOfInterval(bucket_start, INTERVAL {{bucket_seconds:UInt32}} SECOND) AS chart_bucket, "
                 f"sum(agg_cnt) AS value FROM ({union_sql}) "
                 "GROUP BY chart_bucket ORDER BY chart_bucket",
                 h_params,
             )
-        except Exception:
+        except Exception as exc:
+            if _is_clickhouse_timeout(exc):
+                raise
             rows = []
     if not rows:
         rows = service.client.execute(
@@ -3091,12 +3124,24 @@ def field_values(
                         edge_clause = _hourly_edge_time_clause(
                             i_start.astimezone(UTC), i_end.astimezone(UTC), h_start, h_end
                         )
-                        union_sql = hourly_rollup_sql(
-                            service.client,
-                            service.service_id,
-                            select=f"value, sum({_REQUEST_AGG_WEIGHT}) AS c",
-                            where="dimension={dimension:String} AND value != '' AND value ILIKE {search_pat:String}",
-                            group_by="value",
+                        plan = _resolve_hourly_rollup_plan(service.client, service.service_id, h_start, h_end)
+                        cte_prefix = _hourly_rollup_plan_cte(plan) if plan is not None else ""
+                        union_sql = (
+                            _hourly_rollup_v2_sql(
+                                select=f"value, sum({_REQUEST_AGG_WEIGHT}) AS c",
+                                where="dimension={dimension:String} AND value != '' AND value ILIKE {search_pat:String}",
+                                group_by="value",
+                                plan=plan,
+                                clean_pairs_sql=_CLEAN_PAIRS_REF if plan.clean_pairs else None,
+                            )
+                            if plan is not None
+                            else hourly_rollup_sql(
+                                service.client,
+                                service.service_id,
+                                select=f"value, sum({_REQUEST_AGG_WEIGHT}) AS c",
+                                where="dimension={dimension:String} AND value != '' AND value ILIKE {search_pat:String}",
+                                group_by="value",
+                            )
                         )
                         if edge_clause is not None:
                             union_sql += (
@@ -3106,7 +3151,7 @@ def field_values(
                                 f"AND {edge_clause} AND {agg_fence} GROUP BY value"
                             )
                         rows = service.client.execute(
-                            f"SELECT value AS v, sum(c) AS c FROM ({union_sql}) "
+                            f"{cte_prefix}SELECT value AS v, sum(c) AS c FROM ({union_sql}) "
                             "GROUP BY v ORDER BY c DESC, v ASC LIMIT {limit:UInt32}",
                             h_params,
                         )

@@ -199,6 +199,10 @@ def _zero_row_check_tables(domain: str) -> tuple[str, ...]:
 
 _NO_ROWS_UNINDEXED_TIMEOUT_S = "120"
 _NO_ROWS_TIMEOUT_BACKOFF_S = 600.0
+_NO_ROWS_SLOW_SCAN_THRESHOLD_S = 2.0
+_NO_ROWS_SLOW_BACKOFF_MIN_S = 30.0
+_NO_ROWS_SLOW_BACKOFF_MAX_S = 300.0
+_NO_ROWS_SLOW_BACKOFF_MULTIPLIER = 10.0
 _DUPLICATE_ORPHAN_WINDOW_PAD = timedelta(seconds=1)
 
 
@@ -252,6 +256,27 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
             return client.execute(sql, params, settings={"max_execution_time": _NO_ROWS_UNINDEXED_TIMEOUT_S})
         return client.execute(sql, params)
 
+    def _record_query_duration(service_id: str, table: str, started: float) -> None:
+        finished = time.monotonic()
+        elapsed = finished - started
+        if elapsed >= _NO_ROWS_SLOW_SCAN_THRESHOLD_S:
+            backoff_s = min(
+                _NO_ROWS_SLOW_BACKOFF_MAX_S,
+                max(_NO_ROWS_SLOW_BACKOFF_MIN_S, elapsed * _NO_ROWS_SLOW_BACKOFF_MULTIPLIER),
+            )
+            retry_after[(service_id, table)] = finished + backoff_s
+            logger.info(
+                "high-scale publication reaper backing off slow zero-row scan",
+                extra={
+                    "service_id": service_id,
+                    "table": table,
+                    "elapsed_s": round(elapsed, 3),
+                    "backoff_s": round(backoff_s, 3),
+                },
+            )
+        else:
+            retry_after.pop((service_id, table), None)
+
     def has_no_rows(service_id: str, domain: str, batch_uuid: str) -> bool:
         tables = _zero_row_check_tables(domain)
         if not tables:
@@ -264,6 +289,7 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                 continue
             if retry_after.get((service_id, table), 0.0) > time.monotonic():
                 return False
+            started = time.monotonic()
             try:
                 rows = _execute_table_query(
                     table,
@@ -275,11 +301,11 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                 if _is_timeout_error(exc):
                     retry_after[(service_id, table)] = time.monotonic() + _NO_ROWS_TIMEOUT_BACKOFF_S
                 raise
+            _record_query_duration(service_id, table, started)
             if len(rows) != 1 or not isinstance(rows[0].get("row_count"), int):
                 return False
             if int(rows[0]["row_count"]) != 0:
                 return False
-            retry_after.pop((service_id, table), None)
             if frozen:
                 frozen_empty[cache_key] = True
         return True
@@ -309,6 +335,7 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                         chunk_ok = False
                         break
                     literals = ",".join(f"'{bid}'" for bid in sorted(to_query))
+                    started = time.monotonic()
                     try:
                         rows = _execute_table_query(
                             table,
@@ -320,6 +347,7 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                         if _is_timeout_error(exc):
                             retry_after[(service_id, table)] = time.monotonic() + _NO_ROWS_TIMEOUT_BACKOFF_S
                         raise
+                    _record_query_duration(service_id, table, started)
                     if not isinstance(rows, list) or not all(
                         isinstance(r, dict) and isinstance(r.get("batch_id_str"), str) for r in rows
                     ):
@@ -329,7 +357,6 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                         )
                         chunk_ok = False
                         break
-                    retry_after.pop((service_id, table), None)
                     present = {str(r["batch_id_str"]) for r in rows}
                     if frozen:
                         for uid in to_query - present:

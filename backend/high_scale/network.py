@@ -5483,21 +5483,28 @@ def _accumulate_network_row(
 
 def _finalize_network_projection(
     dimensions: dict[tuple[datetime, str, str, str], _NetworkAccumulator],
+    *,
+    emit_weighted: bool = False,
 ) -> NetworkProjection:
     return NetworkProjection(
         dimension_rows=tuple(
-            _network_dimension_row(b, d, v, cs, acc) for (b, d, v, cs), acc in sorted(dimensions.items())
+            _network_dimension_row(b, d, v, cs, acc, emit_weighted=emit_weighted)
+            for (b, d, v, cs), acc in sorted(dimensions.items())
         )
     )
 
 
-def build_network_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> NetworkProjection:
+def build_network_projection_rows(
+    rows: tuple[Mapping[str, Any], ...],
+    *,
+    emit_weighted: bool = False,
+) -> NetworkProjection:
     dimensions: dict[tuple[datetime, str, str, str], _NetworkAccumulator] = defaultdict(_NetworkAccumulator)
     for row in rows:
         if (bucket := _bucket(row.get("timestamp"))) is None:
             continue
         _accumulate_network_row(dimensions, row, bucket)
-    return _finalize_network_projection(dimensions)
+    return _finalize_network_projection(dimensions, emit_weighted=emit_weighted)
 
 
 def _network_update(
@@ -5587,7 +5594,13 @@ def _network_update(
 
 
 def _network_dimension_row(
-    bucket: datetime, dimension: str, value: str, c_speed: str, acc: _NetworkAccumulator
+    bucket: datetime,
+    dimension: str,
+    value: str,
+    c_speed: str,
+    acc: _NetworkAccumulator,
+    *,
+    emit_weighted: bool = False,
 ) -> dict[str, Any]:
     rtt_p50, rtt_p95, rtt_p99 = _percentiles(acc.tcp_rtts, (0.50, 0.95, 0.99))
     ttfb_p50, ttfb_p95 = _percentiles(acc.ttfbs, (0.50, 0.95))
@@ -5597,70 +5610,77 @@ def _network_dimension_row(
     rtt_cong_sk_v, rtt_cong_sk_w, rtt_cong_sk_wf = _weighted_sketch(acc.rtt_congs, acc.rtt_cong_weights)
     rtt_var_sk_v, rtt_var_sk_w, rtt_var_sk_wf = _weighted_sketch(acc.rtt_vars, acc.rtt_var_weights)
     tp_sk_v, tp_sk_w, tp_sk_wf = _weighted_sketch(acc.throughputs, acc.throughput_weights)
-    return {
+    row: dict[str, Any] = {
         "bucket_start": bucket.isoformat(),
         "dimension": dimension,
         "value": value,
         "c_speed": c_speed,
         "requests": acc.requests,
-        "w_requests": acc.w_requests,
         "errors": acc.errors,
-        "w_errors": acc.w_errors,
         "tcp_rtt_count": len(acc.tcp_rtts),
-        "w_tcp_rtt_count": acc.w_tcp_rtt_count,
         "tcp_rtt_sum": sum(acc.tcp_rtts) if acc.tcp_rtts else None,
-        "w_tcp_rtt_sum": acc.w_tcp_rtt_sum if acc.tcp_rtts else None,
         "tcp_rtt_p50_us": rtt_p50,
         "tcp_rtt_p95_us": rtt_p95,
         "tcp_rtt_p99_us": rtt_p99,
         "ploss_sum": acc.ploss_sum if acc.ploss_count > 0 else None,
-        "w_ploss_sum": acc.w_ploss_sum if acc.ploss_count > 0 else None,
         "ploss_count": acc.ploss_count,
-        "w_ploss_count": acc.w_ploss_count,
         "ttfb_p50_us": ttfb_p50,
         "ttfb_p95_us": ttfb_p95,
         "bytes": acc.bytes,
-        "w_bytes": acc.w_bytes,
         "cache_hits": acc.cache_hits,
-        "w_cache_hits": acc.w_cache_hits,
         "cache_cacheable": acc.cache_cacheable,
-        "w_cache_cacheable": acc.w_cache_cacheable,
         "delivery_rate_sum": acc.delivery_rate_sum,
-        "w_delivery_rate_sum": acc.w_delivery_rate_sum,
         "delivery_rate_count": acc.delivery_rate_count,
-        "w_delivery_rate_count": acc.w_delivery_rate_count,
         "non_tq_count": acc.non_tq_count,
-        "w_non_tq_count": acc.w_non_tq_count,
         "retrans_pos_count": acc.retrans_pos_count,
-        "w_retrans_pos_count": acc.w_retrans_pos_count,
         "retrans_unverified_count": acc.retrans_unverified_count,
-        "w_retrans_unverified_count": acc.w_retrans_unverified_count,
         "tcp_count": acc.tcp_count,
-        "w_tcp_count": acc.w_tcp_count,
         "lat": acc.lat,
         "lon": acc.lon,
         "ttfb_count": len(acc.ttfbs),
-        "w_ttfb_count": acc.w_ttfb_count,
         "tcp_rtt_sk_v": rtt_sk_v,
         "tcp_rtt_sk_w": rtt_sk_w,
-        "tcp_rtt_sk_wf": rtt_sk_wf,
         "ttfb_sk_v": ttfb_sk_v,
         "ttfb_sk_w": ttfb_sk_w,
-        "ttfb_sk_wf": ttfb_sk_wf,
         "rtt_min_sk_v": rtt_min_sk_v,
         "rtt_min_sk_w": rtt_min_sk_w,
-        "rtt_min_sk_wf": rtt_min_sk_wf,
         "rtt_cong_sk_v": rtt_cong_sk_v,
         "rtt_cong_sk_w": rtt_cong_sk_w,
-        "rtt_cong_sk_wf": rtt_cong_sk_wf,
         "rtt_var_sk_v": rtt_var_sk_v,
         "rtt_var_sk_w": rtt_var_sk_w,
-        "rtt_var_sk_wf": rtt_var_sk_wf,
         "throughput_sk_v": tp_sk_v,
         "throughput_sk_w": tp_sk_w,
-        "throughput_sk_wf": tp_sk_wf,
-        "semantic_version": _NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION,
+        "semantic_version": _NETWORK_DIMENSIONS_V2_MIN_SEMANTIC_VERSION,
     }
+    if emit_weighted:
+        row.update(
+            {
+                "w_requests": acc.w_requests,
+                "w_errors": acc.w_errors,
+                "w_tcp_rtt_count": acc.w_tcp_rtt_count,
+                "w_ploss_count": acc.w_ploss_count,
+                "w_bytes": acc.w_bytes,
+                "w_cache_hits": acc.w_cache_hits,
+                "w_cache_cacheable": acc.w_cache_cacheable,
+                "w_delivery_rate_sum": acc.w_delivery_rate_sum,
+                "w_delivery_rate_count": acc.w_delivery_rate_count,
+                "w_non_tq_count": acc.w_non_tq_count,
+                "w_retrans_pos_count": acc.w_retrans_pos_count,
+                "w_retrans_unverified_count": acc.w_retrans_unverified_count,
+                "w_tcp_count": acc.w_tcp_count,
+                "w_ttfb_count": acc.w_ttfb_count,
+                "w_tcp_rtt_sum": acc.w_tcp_rtt_sum if acc.tcp_rtts else None,
+                "w_ploss_sum": acc.w_ploss_sum if acc.ploss_count > 0 else None,
+                "tcp_rtt_sk_wf": rtt_sk_wf,
+                "ttfb_sk_wf": ttfb_sk_wf,
+                "rtt_min_sk_wf": rtt_min_sk_wf,
+                "rtt_cong_sk_wf": rtt_cong_sk_wf,
+                "rtt_var_sk_wf": rtt_var_sk_wf,
+                "throughput_sk_wf": tp_sk_wf,
+                "semantic_version": _NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION,
+            }
+        )
+    return row
 
 
 if (_hs_pkg := sys.modules.get("backend.high_scale")) is not None:

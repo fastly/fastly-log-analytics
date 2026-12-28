@@ -592,6 +592,65 @@ def test_worker_loop_runs_publication_reaper_without_deletion_sweeper_and_avoids
 
 
 @pytest.mark.no_postgres
+def test_worker_loop_gates_publication_reaper_with_discovery_slot() -> None:
+    calls: list[tuple[str, str, float]] = []
+
+    class _SlotControl:
+        def __init__(self, allowed: dict[str, bool]) -> None:
+            self._allowed = allowed
+
+        def try_acquire_discovery_slot(self, service_id: str, domain: str, *, min_interval_seconds: float) -> bool:
+            calls.append((service_id, domain, min_interval_seconds))
+            return self._allowed[service_id]
+
+    reaper = MagicMock()
+    reaper._interval_seconds = 120.0
+    loop = HighScaleWorkerLoop(
+        coordinators=(("svc-a", _Coordinator([])), ("svc-b", _Coordinator([]))),  # type: ignore[arg-type]
+        domains=("request",),
+        interval_seconds=0,
+        deletion_sweepers=(("svc-a", None), ("svc-b", None)),
+        publication_reaper=reaper,
+        control_plane=_SlotControl({"svc-a": False, "svc-b": True}),
+    )
+    loop._run_publication_reaper()
+
+    assert calls == [
+        ("svc-a", "__publication_reaper__", 120.0),
+        ("svc-b", "__publication_reaper__", 120.0),
+    ]
+    reaper.maybe_reap.assert_called_once_with("svc-b")
+
+    # Non-numeric interval on a mock reaper falls back to 60.0s.
+    calls.clear()
+    mock_interval_reaper = MagicMock()
+    loop_mock_interval = HighScaleWorkerLoop(
+        coordinators=(("svc-b", _Coordinator([])),),  # type: ignore[arg-type]
+        domains=("request",),
+        interval_seconds=0,
+        deletion_sweepers=(("svc-b", None),),
+        publication_reaper=mock_interval_reaper,
+        control_plane=_SlotControl({"svc-b": True}),
+    )
+    loop_mock_interval._run_publication_reaper()
+    assert calls == [("svc-b", "__publication_reaper__", 60.0)]
+    mock_interval_reaper.maybe_reap.assert_called_once_with("svc-b")
+
+    # Control plane without try_acquire_discovery_slot preserves ungated behavior.
+    ungated_reaper = MagicMock()
+    loop_ungated = HighScaleWorkerLoop(
+        coordinators=(("svc-a", _Coordinator([])),),  # type: ignore[arg-type]
+        domains=("request",),
+        interval_seconds=0,
+        deletion_sweepers=(("svc-a", None),),
+        publication_reaper=ungated_reaper,
+        control_plane=object(),
+    )
+    loop_ungated._run_publication_reaper()
+    ungated_reaper.maybe_reap.assert_called_once_with("svc-a")
+
+
+@pytest.mark.no_postgres
 @pytest.mark.parametrize("deletion_enabled", ["0", "1"])
 def test_build_worker_from_environment_always_wires_publication_reaper(
     monkeypatch: pytest.MonkeyPatch, deletion_enabled: str

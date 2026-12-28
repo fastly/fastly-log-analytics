@@ -980,3 +980,259 @@ def test_existing_publications_avoids_code_184_and_reads_only_requested_pairs_on
         finally:
             db.query("USE default")
             db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+@pytest.mark.no_postgres
+def test_hourly_rollup_plan_prunes_live_and_executes_exact_on_chdb() -> None:
+    import json as _json
+    import re as _re
+    import uuid as _uuid
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from chdb.session import Session as _ChdbSession
+
+    from backend.core.clickhouse.constants import ClickHouseError
+    from backend.high_scale._common import pk_range_or_expr
+    from backend.high_scale.archive import ServingWatermark
+
+    db_name = f"test_hr_plan_{_uuid.uuid4().hex[:12]}"
+    t0 = datetime(2026, 12, 27, 10, 0, tzinfo=UTC)
+    t_end = datetime(2026, 12, 27, 15, 0, tzinfo=UTC)
+    h10, h11, h12, h13, h14 = (int(t0.timestamp()) + i * 3600 for i in range(5))
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_pend = "22222222-2222-2222-2222-222222222222"
+
+    def _wm() -> ServingWatermark:
+        return ServingWatermark(
+            service_id="svc-1",
+            domain="request",
+            owner_epoch=1,
+            coverage_start=t0,
+            coverage_end=t_end,
+            last_accepted_cursor=None,
+            last_archived_event_id=None,
+            last_visible_event_id=None,
+            exact=True,
+        )
+
+    with _ChdbSession() as db:
+        db.query(f"CREATE DATABASE {db_name}")
+        try:
+            db.query(f"USE {db_name}")
+            db.query(
+                "CREATE TABLE high_scale_batch_publications ("
+                "batch_id UUID, service_id String, domain LowCardinality(String), "
+                "generation String, manifest_version UInt64, "
+                "publication_state LowCardinality(String), updated_at DateTime64(3, 'UTC')"
+                ") ENGINE = MergeTree() ORDER BY (service_id, domain, batch_id)"
+            )
+            db.query(
+                "CREATE TABLE request_aggregates_1h_v2 ("
+                "service_id LowCardinality(String), bucket_start DateTime('UTC'), "
+                "dimension LowCardinality(String), value String, "
+                "request_count UInt64, generation UInt64, w_request_count Float64 DEFAULT 0"
+                ") ENGINE = MergeTree() ORDER BY (service_id, dimension, bucket_start, generation, value)"
+            )
+            db.query(
+                "CREATE TABLE request_aggregates_1h_v2_marker ("
+                "service_id LowCardinality(String), bucket_start DateTime('UTC'), "
+                "generation UInt64, source_digest String, source_rows UInt64, "
+                "source_requests UInt64, built_at UInt64, source_w_requests Float64 DEFAULT 0"
+                ") ENGINE = MergeTree() ORDER BY (service_id, bucket_start)"
+            )
+            db.query(
+                "CREATE TABLE request_aggregates_1h_v2_dirty ("
+                "service_id LowCardinality(String), bucket_start DateTime('UTC'), dirty_at UInt64"
+                ") ENGINE = MergeTree() ORDER BY (service_id, bucket_start)"
+            )
+            db.query(
+                "CREATE TABLE request_aggregates ("
+                "service_id LowCardinality(String), bucket_start DateTime('UTC'), "
+                "dimension LowCardinality(String), value String, "
+                "request_count UInt64, batch_id UUID, publication_state LowCardinality(String), "
+                "w_request_count Float64 DEFAULT 0"
+                ") ENGINE = MergeTree() ORDER BY (service_id, dimension, bucket_start, value, batch_id) "
+                "SETTINGS index_granularity = 4"
+            )
+            db.query(
+                "INSERT INTO high_scale_batch_publications VALUES "
+                f"(toUUID('{b_vis}'), 'svc-1', 'request_aggregate', 'g1', 1, 'visible', '2026-12-27 10:00:00.000'), "
+                f"(toUUID('{b_pend}'), 'svc-1', 'request_aggregate', 'g1', 1, 'pending', '2026-12-27 10:00:00.000')"
+            )
+            # 10:00 clean gen=2 (gen=1 stale), 11:00 dirty, 12:00 unbuilt, 13:00 clean gen=1, 14:00 clean gen=3.
+            db.query(
+                "INSERT INTO request_aggregates_1h_v2 VALUES "
+                "('svc-1', '2026-12-27 10:00:00', 'status', '200', 999, 1, 999.0), "
+                "('svc-1', '2026-12-27 10:00:00', 'status', '200', 100, 2, 100.0), "
+                "('svc-1', '2026-12-27 10:00:00', 'url', '/a', 100, 2, 100.0), "
+                "('svc-1', '2026-12-27 11:00:00', 'status', '200', 777, 1, 777.0), "
+                "('svc-1', '2026-12-27 13:00:00', 'status', '200', 300, 1, 300.0), "
+                "('svc-1', '2026-12-27 13:00:00', 'url', '/a', 300, 1, 300.0), "
+                "('svc-1', '2026-12-27 14:00:00', 'status', '200', 400, 3, 400.0), "
+                "('svc-1', '2026-12-27 14:00:00', 'url', '/b', 400, 3, 400.0)"
+            )
+            db.query(
+                "INSERT INTO request_aggregates_1h_v2_marker VALUES "
+                "('svc-1', '2026-12-27 10:00:00', 1, 'd1', 1, 999, 10, 999.0), "
+                "('svc-1', '2026-12-27 10:00:00', 2, 'd2', 1, 100, 20, 100.0), "
+                "('svc-1', '2026-12-27 11:00:00', 1, 'd3', 1, 777, 20, 777.0), "
+                "('svc-1', '2026-12-27 13:00:00', 1, 'd4', 1, 300, 20, 300.0), "
+                "('svc-1', '2026-12-27 14:00:00', 3, 'd5', 1, 400, 20, 400.0)"
+            )
+            db.query("INSERT INTO request_aggregates_1h_v2_dirty VALUES ('svc-1', '2026-12-27 11:00:00', 25)")
+            # Live rows: 10:00 must NOT be double-counted even if a late visible row exists; 11:00 & 12:00 read live.
+            db.query(
+                "INSERT INTO request_aggregates VALUES "
+                f"('svc-1', '2026-12-27 10:05:00', 'status', '200', 555, toUUID('{b_vis}'), 'visible', 555.0), "
+                f"('svc-1', '2026-12-27 11:05:00', 'status', '200', 20, toUUID('{b_vis}'), 'visible', 20.0), "
+                f"('svc-1', '2026-12-27 11:05:00', 'url', '/a', 20, toUUID('{b_vis}'), 'visible', 20.0), "
+                f"('svc-1', '2026-12-27 11:10:00', 'status', '200', 999, toUUID('{b_pend}'), 'visible', 999.0), "
+                f"('svc-1', '2026-12-27 12:05:00', 'status', '200', 50, toUUID('{b_vis}'), 'visible', 50.0), "
+                f"('svc-1', '2026-12-27 12:05:00', 'url', '/b', 50, toUUID('{b_vis}'), 'visible', 50.0), "
+                f"('svc-1', '2026-12-27 13:05:00', 'status', '200', 666, toUUID('{b_vis}'), 'visible', 666.0)"
+            )
+
+            class _RealChdbClient:
+                enable_hourly_rollups = True
+
+                def __init__(self) -> None:
+                    self._http = SimpleNamespace(_transport=SimpleNamespace())
+                    self.calls: list[str] = []
+
+                def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                    rendered = sql
+                    for key, val in (params or {}).items():
+                        if isinstance(val, datetime):
+                            lit = (
+                                f"toDateTime64('{val.astimezone(UTC).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+                            )
+                        else:
+                            lit = "'" + str(val).replace("'", "\\'") + "'"
+                        rendered = _re.sub(rf"\{{{key}:[^}}]+\}}", lit, rendered)
+                    self.calls.append(rendered)
+                    return list(_json.loads(str(db.query(rendered, "JSON")))["data"])
+
+            client = _RealChdbClient()
+            res = aq.query_clickhouse_aggregates_batch(
+                client,
+                service_id="svc-1",
+                domain="request",
+                dimensions=["status", "url"],
+                start=t0,
+                end=t_end,
+                watermark=_wm(),
+            )
+            assert res["status"].request_count == 100 + 20 + 50 + 300 + 400
+            assert res["url"].top_values == (("/b", 450), ("/a", 420))
+            assert res["url"].request_count == 870
+
+            expected_live_pred = pk_range_or_expr(((h11, h13),), column="bucket_start")
+            data_sqls = [s for s in client.calls if "FROM request_aggregates_1h_v2 " in s]
+            assert len(data_sqls) == 2
+            for sql in data_sqls:
+                assert "toStartOfHour(bucket_start) NOT IN" not in sql
+                assert expected_live_pred in sql
+                assert f"({h10}, 2)" in sql and f"({h13}, 1)" in sql and f"({h14}, 3)" in sql
+                assert "tupleElement(p, 1)" in sql
+
+            # Single clean hour tuple + all-clean window omits request_aggregates entirely.
+            c_all_clean = _RealChdbClient()
+            r_all_clean = aq.query_clickhouse_aggregates_batch(
+                c_all_clean,
+                service_id="svc-1",
+                domain="request",
+                dimensions=["status", "url"],
+                start=datetime(2026, 12, 27, 13, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 27, 15, 0, tzinfo=UTC),
+                watermark=_wm(),
+            )
+            assert r_all_clean["status"].request_count == 700
+            assert not any("FROM request_aggregates " in s for s in c_all_clean.calls)
+
+            # Single clean hour + one dirty hour exercises 1-element tuple arrayJoin in chdb.
+            c_one_clean = _RealChdbClient()
+            r_one_clean = aq.query_clickhouse_aggregates_batch(
+                c_one_clean,
+                service_id="svc-1",
+                domain="request",
+                dimensions=["status", "url"],
+                start=datetime(2026, 12, 27, 10, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 27, 12, 0, tzinfo=UTC),
+                watermark=_wm(),
+            )
+            assert r_one_clean["status"].request_count == 120
+            assert any(f"arrayJoin([({h10}, 2)])" in s for s in c_one_clean.calls)
+
+            # Zero clean hours omits request_aggregates_1h_v2 completely.
+            c_none_clean = _RealChdbClient()
+            r_none_clean = aq.query_clickhouse_aggregates_batch(
+                c_none_clean,
+                service_id="svc-1",
+                domain="request",
+                dimensions=["status", "url"],
+                start=datetime(2026, 12, 27, 11, 0, tzinfo=UTC),
+                end=datetime(2026, 12, 27, 13, 0, tzinfo=UTC),
+                watermark=_wm(),
+            )
+            assert r_none_clean["status"].request_count == 70
+            assert not any("FROM request_aggregates_1h_v2 " in s for s in c_none_clean.calls)
+
+            # Verify ClickHouse prunes request_aggregates to the dirty span only.
+            explain = str(
+                db.query(
+                    "EXPLAIN indexes = 1 SELECT value, sum(request_count) FROM request_aggregates "
+                    f"WHERE service_id='svc-1' AND dimension='status' AND {expected_live_pred} GROUP BY value"
+                )
+            )
+            assert "binary search" in explain
+
+            # Marker query failure falls back to CTE; timeout on hourly query does NOT fall back to minute scans.
+            class _MarkerFailClient(_RealChdbClient):
+                def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                    if "AS hour_ts, max_generation" in sql:
+                        raise ClickHouseError("bad", query_id="q-m", ch_code=60)
+                    return super().execute(sql, params)
+
+            c_mfail = _MarkerFailClient()
+            r_mfail = aq.query_clickhouse_aggregates_batch(
+                c_mfail,
+                service_id="svc-1",
+                domain="request",
+                dimensions=["status", "url"],
+                start=t0,
+                end=t_end,
+                watermark=_wm(),
+            )
+            assert r_mfail["status"].request_count == 870
+            assert any("toStartOfHour(bucket_start) NOT IN" in s for s in c_mfail.calls)
+
+            class _TimeoutClient:
+                enable_hourly_rollups = True
+
+                def __init__(self) -> None:
+                    self._http = SimpleNamespace(_transport=SimpleNamespace())
+                    self.calls: list[str] = []
+
+                def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                    del params
+                    self.calls.append(sql)
+                    if "AS hour_ts, max_generation" in sql:
+                        return [{"hour_ts": h10, "max_generation": 2}]
+                    raise ClickHouseError("timeout", query_id="q-to", ch_code=159)
+
+            c_to = _TimeoutClient()
+            with pytest.raises(ValueError, match="timeout"):
+                aq.query_clickhouse_aggregates_batch(
+                    c_to,
+                    service_id="svc-1",
+                    domain="request",
+                    dimensions=["status", "url"],
+                    start=t0,
+                    end=t_end,
+                    watermark=_wm(),
+                )
+            assert not any("UNION ALL" in s and "src.dimension=" in s for s in c_to.calls)
+        finally:
+            db.query("USE default")
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")

@@ -21,6 +21,7 @@ from backend.core.clickhouse.constants import (
 from backend.high_scale._common import (
     REQUEST_FACTS_V2_CLIENT_IP_SQL,
     is_real_clickhouse_client,
+    pk_range_or_expr,
     v2_typed_cf_string_expr,
     visible_publication_fence_sql,
     visible_rollup_publication_fence_sql,
@@ -226,6 +227,19 @@ def _hourly_edge_time_clause(start_utc: datetime, end_utc: datetime, h_start: da
 
 _ROLLUP_DOMAIN = "request_aggregate"
 _HOURLY_ROLLUP_HOURS_SQL = "bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)}"
+_CLEAN_PAIRS_REF = "SELECT bucket_start, max_generation FROM _clean_pairs"
+_MAX_PINNED_CLEAN_HOURS = 2500
+_MAX_PINNED_DIRTY_SPANS = 64
+
+
+@dataclass(frozen=True)
+class _HourlyRollupPlan:
+    clean_pairs: tuple[tuple[int, int], ...]
+    dirty_spans: tuple[tuple[int, int], ...]
+
+
+def _is_clickhouse_timeout(exc: BaseException) -> bool:
+    return getattr(exc, "reason", None) == "timeout" or getattr(exc, "ch_code", None) == 159
 
 
 def _hourly_rollup_clean_pairs_sql() -> str:
@@ -241,6 +255,83 @@ def _hourly_rollup_clean_pairs_sql() -> str:
     )
 
 
+def _pinned_clean_pairs_sql(clean_pairs: tuple[tuple[int, int], ...]) -> str:
+    tuples_sql = ", ".join(f"({hour_ts}, {gen})" for hour_ts, gen in clean_pairs)
+    return (
+        "SELECT toDateTime(tupleElement(p, 1), 'UTC') AS bucket_start, "
+        "toUInt64(tupleElement(p, 2)) AS max_generation "
+        f"FROM (SELECT arrayJoin([{tuples_sql}]) AS p)"
+    )
+
+
+def _hourly_rollup_plan_cte(plan: _HourlyRollupPlan | None) -> str:
+    if plan is not None:
+        if not plan.clean_pairs:
+            return ""
+        return f"WITH _clean_pairs AS ({_pinned_clean_pairs_sql(plan.clean_pairs)}) "
+    return f"WITH _clean_pairs AS ({_hourly_rollup_clean_pairs_sql()}) "
+
+
+def _resolve_hourly_rollup_plan(
+    client: Any,
+    service_id: str,
+    h_start: datetime,
+    h_end: datetime,
+) -> _HourlyRollupPlan | None:
+    """Snapshot clean sealed hours and merge complement dirty/unbuilt spans for PK pruning."""
+    if not is_real_clickhouse_client(client):
+        return None
+    h_s = h_start.astimezone(UTC)
+    h_e = h_end.astimezone(UTC)
+    if h_s >= h_e or any(dt.minute or dt.second or dt.microsecond for dt in (h_s, h_e)):
+        return None
+    start_sec = int(h_s.timestamp())
+    end_sec = int(h_e.timestamp())
+    sql = (
+        "SELECT toUInt64(toUnixTimestamp(bucket_start)) AS hour_ts, max_generation "
+        f"FROM ({_hourly_rollup_clean_pairs_sql()}) ORDER BY hour_ts"
+    )
+    try:
+        rows = client.execute(
+            sql,
+            {"service_id": service_id, "h_start": h_s, "h_end": h_e},
+        )
+    except ClickHouseError as exc:
+        if _is_clickhouse_timeout(exc):
+            raise
+        return None
+    clean_by_hour: dict[int, int] = {}
+    for row in rows or ():
+        if not isinstance(row, Mapping):
+            return None
+        try:
+            raw_ts = row.get("hour_ts")
+            raw_gen = row.get("max_generation")
+            if raw_ts is None or raw_gen is None:
+                return None
+            h_ts = int(raw_ts)
+            gen = int(raw_gen)
+        except (TypeError, ValueError):
+            return None
+        if gen <= 0:
+            continue
+        if h_ts < start_sec or h_ts >= end_sec or h_ts % 3600 != 0:
+            return None
+        clean_by_hour[h_ts] = max(clean_by_hour.get(h_ts, 0), gen)
+    clean_pairs = tuple(sorted(clean_by_hour.items()))
+    spans: list[tuple[int, int]] = []
+    cursor = start_sec
+    for hour_ts, _ in clean_pairs:
+        if cursor < hour_ts:
+            spans.append((cursor, hour_ts))
+        cursor = hour_ts + 3600
+    if cursor < end_sec:
+        spans.append((cursor, end_sec))
+    if len(clean_pairs) > _MAX_PINNED_CLEAN_HOURS or len(spans) > _MAX_PINNED_DIRTY_SPANS:
+        return None
+    return _HourlyRollupPlan(clean_pairs=clean_pairs, dirty_spans=tuple(spans))
+
+
 def hourly_rollup_params(h_start: datetime, h_end: datetime) -> dict[str, Any]:
     return {"h_start": h_start, "h_end": h_end, "rollup_domain": _ROLLUP_DOMAIN}
 
@@ -252,11 +343,38 @@ def _hourly_rollup_v2_sql(
     group_by: str = "",
     clean_pairs_sql: str | None = None,
     clean_hours_sql: str | None = None,
+    plan: _HourlyRollupPlan | None = None,
 ) -> str:
     grouping = f" GROUP BY {group_by}" if group_by else ""
+    if plan is not None:
+        branches: list[str] = []
+        if plan.clean_pairs:
+            pairs_subquery = clean_pairs_sql if clean_pairs_sql is not None else _CLEAN_PAIRS_REF
+            branches.append(
+                f"SELECT {select} FROM request_aggregates_1h_v2 "
+                f"WHERE service_id={{service_id:String}} AND {where} AND {_HOURLY_ROLLUP_HOURS_SQL} "
+                f"AND (bucket_start, generation) IN ({pairs_subquery}){grouping}"
+            )
+        if plan.dirty_spans:
+            fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
+            time_pred = (
+                pk_range_or_expr(plan.dirty_spans, column="bucket_start")
+                if plan.clean_pairs
+                else _HOURLY_ROLLUP_HOURS_SQL
+            )
+            branches.append(
+                f"SELECT {select} FROM ("
+                "SELECT service_id, toStartOfHour(bucket_start) AS bucket_start, dimension, value, request_count, w_request_count "
+                f"FROM {request_aggregates_read_table()} "
+                f"WHERE service_id={{service_id:String}} AND {where} AND {time_pred} AND {fence}){grouping}"
+            )
+        union_sql = " UNION ALL ".join(branches)
+        if clean_pairs_sql is None and clean_hours_sql is None and plan.clean_pairs:
+            return f"{_hourly_rollup_plan_cte(plan)}SELECT * FROM ({union_sql})"
+        return union_sql
     wrap_cte = clean_pairs_sql is None and clean_hours_sql is None
     if wrap_cte:
-        clean_pairs = "SELECT bucket_start, max_generation FROM _clean_pairs"
+        clean_pairs = _CLEAN_PAIRS_REF
         clean_hours = "SELECT bucket_start FROM _clean_pairs"
     else:
         clean_pairs = clean_pairs_sql if clean_pairs_sql is not None else _hourly_rollup_clean_pairs_sql()
@@ -459,19 +577,37 @@ def query_clickhouse_aggregate(
                 h_params = {**params, **hourly_rollup_params(h_start, h_end)}
                 edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
                 fence = visible_publication_fence_sql("request_aggregate")
-                tot_union = hourly_rollup_sql(
-                    client,
-                    request.service_id,
-                    select=f"sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
-                    where="dimension={dimension:String}",
-                )
-                top_union = hourly_rollup_sql(
-                    client,
-                    request.service_id,
-                    select=f"{single_val_sql} AS value, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
-                    where="dimension={dimension:String}",
-                    group_by="value",
-                )
+                plan = _resolve_hourly_rollup_plan(client, request.service_id, h_start, h_end)
+                cte_prefix = _hourly_rollup_plan_cte(plan) if plan is not None else ""
+                if plan is not None:
+                    pair_ref = _CLEAN_PAIRS_REF if plan.clean_pairs else None
+                    tot_union = _hourly_rollup_v2_sql(
+                        select=f"sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
+                        where="dimension={dimension:String}",
+                        plan=plan,
+                        clean_pairs_sql=pair_ref,
+                    )
+                    top_union = _hourly_rollup_v2_sql(
+                        select=f"{single_val_sql} AS value, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
+                        where="dimension={dimension:String}",
+                        group_by="value",
+                        plan=plan,
+                        clean_pairs_sql=pair_ref,
+                    )
+                else:
+                    tot_union = hourly_rollup_sql(
+                        client,
+                        request.service_id,
+                        select=f"sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
+                        where="dimension={dimension:String}",
+                    )
+                    top_union = hourly_rollup_sql(
+                        client,
+                        request.service_id,
+                        select=f"{single_val_sql} AS value, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
+                        where="dimension={dimension:String}",
+                        group_by="value",
+                    )
                 if edge_clause is not None:
                     tot_union += (
                         f" UNION ALL SELECT sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt FROM {table} "
@@ -483,13 +619,17 @@ def query_clickhouse_aggregate(
                         "GROUP BY value"
                     )
                 try:
-                    totals = client.execute(f"SELECT sum(agg_cnt) AS total_count FROM ({tot_union})", h_params)
+                    totals = client.execute(
+                        f"{cte_prefix}SELECT sum(agg_cnt) AS total_count FROM ({tot_union})", h_params
+                    )
                     rows = client.execute(
-                        f"SELECT value, sum(agg_cnt) AS aggregate_count FROM ({top_union}) "
+                        f"{cte_prefix}SELECT value, sum(agg_cnt) AS aggregate_count FROM ({top_union}) "
                         f"GROUP BY value ORDER BY aggregate_count DESC, value ASC LIMIT {row_limit}",
                         h_params,
                     )
-                except ClickHouseError:
+                except ClickHouseError as exc:
+                    if _is_clickhouse_timeout(exc):
+                        raise
                     totals = []
                     rows = []
             if not totals and not rows:
@@ -706,17 +846,28 @@ def query_clickhouse_aggregates_batch(
                 h_params = {**params, **hourly_rollup_params(h_start, h_end)}
                 edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
                 fence = visible_publication_fence_sql("request_aggregate")
+                plan = _resolve_hourly_rollup_plan(client, service_id, h_start, h_end)
 
                 def _build_hourly_fast_query(dims_subset: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
                     sub_placeholders, sub_params = _dimension_query_params(h_params, dims_subset)
                     dim_in = f"dimension IN ({', '.join(sub_placeholders)})"
-                    union_sql = hourly_rollup_sql(
-                        client,
-                        service_id,
-                        select=f"dimension, {batch_val_sql} AS value, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
-                        where=dim_in,
-                        group_by="dimension, value",
-                    )
+                    cte_prefix = _hourly_rollup_plan_cte(plan) if plan is not None else ""
+                    if plan is not None:
+                        union_sql = _hourly_rollup_v2_sql(
+                            select=f"dimension, {batch_val_sql} AS value, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
+                            where=dim_in,
+                            group_by="dimension, value",
+                            plan=plan,
+                            clean_pairs_sql=_CLEAN_PAIRS_REF if plan.clean_pairs else None,
+                        )
+                    else:
+                        union_sql = hourly_rollup_sql(
+                            client,
+                            service_id,
+                            select=f"dimension, {batch_val_sql} AS value, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
+                            where=dim_in,
+                            group_by="dimension, value",
+                        )
                     if edge_clause is not None:
                         union_sql += (
                             f" UNION ALL SELECT dimension, {batch_val_sql} AS value, {_REQUEST_AGG_WEIGHT} AS agg_cnt FROM {table} "
@@ -725,7 +876,7 @@ def query_clickhouse_aggregates_batch(
                     uniform_limit, multi_limit_expr = _per_dim_limit_expr(dims_subset, sub_params)
                     if uniform_limit is not None:
                         sql = (
-                            "SELECT dimension, value, sum(agg_cnt) AS aggregate_count, "
+                            f"{cte_prefix}SELECT dimension, value, sum(agg_cnt) AS aggregate_count, "
                             "sum(sum(agg_cnt)) OVER (PARTITION BY dimension) AS total_count "
                             f"FROM ({union_sql}) "
                             "GROUP BY dimension, value "
@@ -734,7 +885,7 @@ def query_clickhouse_aggregates_batch(
                         )
                         return sql, sub_params
                     sql = (
-                        "SELECT dimension, value, aggregate_count, total_count FROM ("
+                        f"{cte_prefix}SELECT dimension, value, aggregate_count, total_count FROM ("
                         "SELECT dimension, value, sum(agg_cnt) AS aggregate_count, "
                         "sum(sum(agg_cnt)) OVER (PARTITION BY dimension) AS total_count, "
                         "row_number() OVER (PARTITION BY dimension ORDER BY sum(agg_cnt) DESC, value ASC) AS _rn "
@@ -747,10 +898,11 @@ def query_clickhouse_aggregates_batch(
 
                 def _build_hourly_heavy_query(dims_subset: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
                     _, sub_params = _dimension_query_params(h_params, ())
-                    clean_pairs_cte = _hourly_rollup_clean_pairs_sql()
                     grouped_dims = tuple(d for d in dims_subset if d not in _ULTRA_HEAVY_REQUEST_DIMENSIONS)
                     ultra_dims = tuple(d for d in dims_subset if d in _ULTRA_HEAVY_REQUEST_DIMENSIONS)
                     single_dims = (grouped_dims if len(grouped_dims) == 1 else ()) + ultra_dims
+                    pair_ref = _CLEAN_PAIRS_REF if (plan is None or plan.clean_pairs) else None
+                    hours_ref = "SELECT bucket_start FROM _clean_pairs" if plan is None else None
                     branches: list[str] = []
                     if len(grouped_dims) >= 2:
                         g_placeholders: list[str] = []
@@ -763,8 +915,9 @@ def query_clickhouse_aggregates_batch(
                             select="dimension, value, request_count, w_request_count",
                             where=dim_in,
                             group_by="",
-                            clean_pairs_sql="SELECT bucket_start, max_generation FROM _clean_pairs",
-                            clean_hours_sql="SELECT bucket_start FROM _clean_pairs",
+                            clean_pairs_sql=pair_ref,
+                            clean_hours_sql=hours_ref,
+                            plan=plan,
                         )
                         if edge_clause is not None:
                             u_sql += (
@@ -796,8 +949,9 @@ def query_clickhouse_aggregates_batch(
                             select="value, request_count, w_request_count",
                             where=f"dimension={{{k}:String}}",
                             group_by="",
-                            clean_pairs_sql="SELECT bucket_start, max_generation FROM _clean_pairs",
-                            clean_hours_sql="SELECT bucket_start FROM _clean_pairs",
+                            clean_pairs_sql=pair_ref,
+                            clean_hours_sql=hours_ref,
+                            plan=plan,
                         )
                         if edge_clause is not None:
                             u_sql += (
@@ -809,7 +963,7 @@ def query_clickhouse_aggregates_batch(
                             f"sum(sum({_REQUEST_AGG_WEIGHT})) OVER () AS total_count "
                             f"FROM ({u_sql}) GROUP BY value ORDER BY aggregate_count DESC, value ASC LIMIT {_dim_limit(dim)}"
                         )
-                    cte_prefix = f"WITH _clean_pairs AS ({clean_pairs_cte}) "
+                    cte_prefix = _hourly_rollup_plan_cte(plan)
                     if len(branches) == 1:
                         return f"{cte_prefix}{branches[0]}", sub_params
                     unioned = " UNION ALL ".join(f"({branch})" for branch in branches)
@@ -865,7 +1019,9 @@ def query_clickhouse_aggregates_batch(
                             heavy_tot_by_dim[d] = float(r["total_count"])
                     for d, total in heavy_tot_by_dim.items():
                         totals_rows.append({"dimension": d, "total_count": total})
-                except ClickHouseError:
+                except ClickHouseError as exc:
+                    if _is_clickhouse_timeout(exc):
+                        raise
                     totals_rows = []
                     top_rows = []
             if not totals_rows and not top_rows:

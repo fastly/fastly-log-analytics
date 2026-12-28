@@ -1021,6 +1021,12 @@ def test_python_network_v2_matches_rust_v8_spec_and_chdb(tmp_path: Path) -> None
         ]
         assert row["semantic_version"] == 2
 
+    net_proj_w = build_network_projection_rows(decoded.events, emit_weighted=True)
+    for row in net_proj_w.dimension_rows:
+        assert row["semantic_version"] == 3
+        assert len(row) == 62
+        assert row["w_requests"] == pytest.approx(float(row["requests"]))
+
     summary = by_key[("summary", "", "")]
     assert summary["requests"] == 5
     assert summary["errors"] == 1

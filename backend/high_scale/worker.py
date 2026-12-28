@@ -378,15 +378,38 @@ class HighScaleWorkerLoop:
             self._deletion_thread.join(timeout)
         self._last_deletion_sweep = 0.0
 
+    @staticmethod
+    def _has_discovery_slot_gate(control: Any) -> bool:
+        return control is not None and (
+            getattr(type(control), "try_acquire_discovery_slot", None) is not None
+            or "try_acquire_discovery_slot" in getattr(control, "__dict__", ())
+        )
+
     def _run_publication_reaper(self) -> None:
         if self._publication_reaper is None:
             return
+        control = self._control_plane
+        has_slot_gate = self._has_discovery_slot_gate(control)
+        raw_interval = getattr(self._publication_reaper, "_interval_seconds", None)
+        reaper_interval = (
+            float(raw_interval)
+            if isinstance(raw_interval, (int, float)) and not isinstance(raw_interval, bool) and raw_interval > 0
+            else 60.0
+        )
         sweeper_map = dict(self._deletion_sweepers)
         for service_id, _ in self._coordinators:
             sweeper = sweeper_map.get(service_id)
             if sweeper is not None and getattr(sweeper, "_publication_reaper", None) is not None:
                 continue
             try:
+                if (
+                    control is not None
+                    and has_slot_gate
+                    and not control.try_acquire_discovery_slot(
+                        service_id, "__publication_reaper__", min_interval_seconds=reaper_interval
+                    )
+                ):
+                    continue
                 with process_context_scope("worker:publication_reaper"), workload_scope(BACKGROUND_WORKLOAD):
                     self._publication_reaper.maybe_reap(service_id)
             except Exception:
@@ -398,10 +421,7 @@ class HighScaleWorkerLoop:
             return
         self._last_system_cleanup = now
         control = self._control_plane
-        has_slot_gate = control is not None and (
-            getattr(type(control), "try_acquire_discovery_slot", None) is not None
-            or "try_acquire_discovery_slot" in vars(control)
-        )
+        has_slot_gate = self._has_discovery_slot_gate(control)
         ran_any_cleanup = not has_slot_gate
         with process_context_scope("worker:system_cleanup"), workload_scope(BACKGROUND_WORKLOAD):
             for service_id, _ in self._coordinators:
