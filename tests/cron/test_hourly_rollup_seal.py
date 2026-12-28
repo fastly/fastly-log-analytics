@@ -45,8 +45,9 @@ def test_hourly_rollup_seal_seals_insights_with_durable_generation(monkeypatch: 
     fake_control.create_schema.assert_called_once()
     assert len(insight_calls) == 1
     assert insight_calls[0]["service_id"] == "svc-1"
-    assert insight_calls[0]["days"] == 2
+    assert insight_calls[0]["days"] == 1
     assert insight_calls[0]["skip_recent_hours"] == 2
+    assert insight_calls[0]["max_hours"] == 4
     assert insight_calls[0]["repair_generation_factory"] is gen_factory
 
 
