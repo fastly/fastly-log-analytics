@@ -236,6 +236,26 @@ def clickhouse_string_literal(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
+_F64_SIGN_BIT = "toUInt64(9223372036854775808)"
+
+
+def f64_order_key_expr(val_expr: str) -> str:
+    """Bijective order-preserving Float64 -> UInt64 key (normalizing -0.0 to +0.0) without log/bounds lookups."""
+    bits = f"reinterpretAsUInt64({val_expr})"
+    return (
+        f"if({val_expr} == 0.0, {_F64_SIGN_BIT}, "
+        f"if(bitAnd({bits}, {_F64_SIGN_BIT}) != 0, bitNot({bits}), bitXor({bits}, {_F64_SIGN_BIT})))"
+    )
+
+
+def f64_key_to_val_expr(key_expr: str) -> str:
+    """Inverse of ``f64_order_key_expr`` back to Float64."""
+    return (
+        f"reinterpretAsFloat64(if(bitAnd({key_expr}, {_F64_SIGN_BIT}) != 0, "
+        f"bitXor({key_expr}, {_F64_SIGN_BIT}), bitNot({key_expr})))"
+    )
+
+
 def _flt(value: Any, *, precision: int | None = None) -> float:
     if value is None or value == "":
         return 0.0
