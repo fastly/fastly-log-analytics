@@ -2282,7 +2282,9 @@ def _evaluate(
                     out.append(_error_card(definition, _failure_message(exc)))
             return out
 
-        if batch.build_candidates_sql is not None:
+        if batch.build_candidates_sql is not None and not (
+            batch.name == "ip_outlier" and window_hours >= 24.0 and row_sample_stride >= 50
+        ):
             cand_kwargs: dict[str, Any] = {
                 "present": inputs,
                 "rollup_span": span,

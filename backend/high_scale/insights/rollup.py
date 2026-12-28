@@ -229,8 +229,6 @@ def scoped_effective_rollup_from_sql(
     repair_non_pk_scope = " AND ".join(
         c for c in visible_fact_clauses("request", table=ROLLUP_REPAIR_TABLE) if c != "service_id={service_id:String}"
     )
-    r_inner_cols = ", ".join(dict.fromkeys((*out_cols, "service_id", "bucket_start", "batch_id", "repair_generation")))
-    r_cols = ", ".join(f"r.{c}" for c in out_cols)
     settled_prefix = f"{settled_sql} UNION ALL " if settled_sql else ""
     # Aggregate repair_marker without FINAL (PK + version only) while keeping FINAL on
     # repair so duplicate inserts at the same generation cannot double-count.
@@ -256,16 +254,12 @@ def scoped_effective_rollup_from_sql(
         "SELECT service_id, bucket_start, batch_id FROM latest_markers"
         ") "
         "UNION ALL "
-        f"SELECT {r_cols} FROM ("
-        f"SELECT {r_inner_cols} FROM {ROLLUP_REPAIR_TABLE} FINAL "
+        f"SELECT {cols} FROM {ROLLUP_REPAIR_TABLE} FINAL "
         f"PREWHERE {table_prewhere} "
-        f"WHERE {repair_non_pk_scope}"
-        ") AS r "
-        "INNER JOIN latest_markers AS m "
-        "ON r.service_id = m.service_id "
-        "AND r.bucket_start = m.bucket_start "
-        "AND r.batch_id = m.batch_id "
-        "AND r.repair_generation = m.repair_generation"
+        f"WHERE {repair_non_pk_scope} "
+        "AND (service_id, bucket_start, batch_id, repair_generation) IN ("
+        "SELECT service_id, bucket_start, batch_id, repair_generation FROM latest_markers"
+        ")"
         ") AS eff"
     )
 

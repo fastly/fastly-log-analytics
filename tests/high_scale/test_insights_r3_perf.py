@@ -84,11 +84,14 @@ def test_sparse_lowcard_detectors_put_selective_pred_first_in_prewhere() -> None
     assert "event_timestamp >= {window_start:DateTime64(3)}" in vary_where
 
 
-def test_batch_ip_outlier_overflow_restricts_baseline_to_window_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_batch_ip_outlier_overflow_uses_single_pass_split_fence(monkeypatch: pytest.MonkeyPatch) -> None:
     now = datetime(2026, 12, 28, 9, 0, tzinfo=UTC)
     w_start = now - timedelta(hours=1)
     b_start = w_start - timedelta(hours=24)
-    for flag, ip_expr in (("false", "client_ip"), ("true", "client_ip")):
+    for flag, rs_expr, ca_expr in (
+        ("false", "toInt64OrZero(custom_fields['req_header_bytes'])", "toInt64OrNull(custom_fields['conn_requests'])"),
+        ("true", "toInt64(`_cf_req_header_bytes`)", "toInt64(`_cf_conn_requests`)"),
+    ):
         monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", flag)
         sql, _ = batches._build_ip_outlier(
             {"request_size_anomaly", "connection_abuse"},
@@ -102,10 +105,14 @@ def test_batch_ip_outlier_overflow_restricts_baseline_to_window_candidates(monke
             window_start=w_start,
             window_end=now,
         )
-        assert "win_cands AS (" in sql
-        assert f"{ip_expr} IN (SELECT _raw_ip FROM win_cands)" in sql
-        assert "INNER JOIN win_cands" in sql
+        assert "win_cands AS (" not in sql
+        assert "WITH base AS (" in sql
+        assert sql.count(rs_expr) == 1
+        assert sql.count(ca_expr) == 1
         assert "quantileTDigestIf(0.95)" in sql
+        pre, where = sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "batch_id" not in pre
+        assert "batch_id" in where or "high_scale_batch_publications" in where
 
 
 def test_batch_fingerprint_spread_puts_candidate_prewhere_first() -> None:

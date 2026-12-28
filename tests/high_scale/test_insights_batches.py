@@ -2399,8 +2399,9 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
 
         lat_sql = dense_q["batch_latency_dim"][0]
         lat_wins = _RANGE_RE_INS.findall(lat_sql)
-        assert len(lat_wins) == 3
-        assert int(lat_wins[0][1]) - int(lat_wins[0][0]) == 180
+        assert len(lat_wins) == 2
+        assert int(lat_wins[1][1]) - int(lat_wins[1][0]) == 180
+        assert "IN (SELECT custom_fields['city']" not in lat_sql
         assert "countIf(is_w) * 20 AS w_total" in lat_sql
         assert "CAST(NULL AS Nullable(Float64)) AS ottfb_p95" in lat_sql
 
@@ -3297,9 +3298,9 @@ def test_beaconing_prefilters_candidates_and_ip_outlier_guards_empty_and_2000_li
         candidates={"ip": None},
         candidate_params={},
     )
-    assert "win_cands AS (" in fallback_sql
-    assert "client_ip IN (SELECT _raw_ip FROM win_cands)" in fallback_sql
-    assert "INNER JOIN win_cands" in fallback_sql
+    assert "win_cands AS (" not in fallback_sql
+    assert "WITH base AS (" in fallback_sql
+    assert "quantileTDigestIf(0.95)" in fallback_sql
     assert "client_ip != ''" in fallback_sql
 
     from chdb.session import Session
@@ -4191,7 +4192,8 @@ def test_r53_hs_insight_query_optimizations(monkeypatch: pytest.MonkeyPatch) -> 
         assert f"AND ({ip_pred})" in cand_pre
         assert ip_pred not in cand_rest.split(" GROUP BY ", 1)[0]
         assert "(ca_w_total >= 5 AND max_reqs >= 50)" in cand_sql
-        assert f"maxIf({conn_expr}, {conn_expr} > 0) AS max_reqs" in cand_sql
+        assert conn_expr in cand_sql and cand_sql.count(conn_expr) == 1
+        assert "maxIf(_ca_val, _ca_val > 0) AS max_reqs" in cand_sql
 
         fb_sql, _ = _build_ip_outlier(
             {"request_size_anomaly", "connection_abuse"},
@@ -4839,7 +4841,7 @@ def test_build_geo_branch_preagg_chdb_parity() -> None:
     )
     session.query("SET enable_analyzer = 1")
     plan = session.query("EXPLAIN actions=1 " + _bind(full_sql), "TSV").bytes().decode()
-    assert plan.count("Prewhere filter column:") == 9, plan
+    assert plan.count("Prewhere filter column:") == 7, plan
     assert plan.count("FINAL: 1") == 2, plan
     assert len(_run(full_sql, 1, 0)) == 7
 
