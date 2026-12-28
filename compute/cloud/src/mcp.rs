@@ -638,6 +638,7 @@ pub fn handle_request(
                 "last_tick": snapshot.last_tick,
                 "last_ingest_at": snapshot.last_ingest_at,
                 "last_rum_sync_at": snapshot.last_rum_sync_at,
+                "cron_state_error": snapshot.cron_state_error.as_deref().map(redact_error_text),
                 "schedules": snapshot.schedules,
                 "runs_summary": runs_summary,
                 "recent_runs": recent_runs,
