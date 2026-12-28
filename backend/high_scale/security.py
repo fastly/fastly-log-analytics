@@ -982,13 +982,37 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
 
     def _build_bot_eff_sql(sample_clause: str) -> str:
         if is_real_ch:
-            has_ref_ua_expr = "multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher'])"
             not_bot_expr = (
                 "NOT multiSearchAnyCaseInsensitive(ua, "
                 "['bot', 'crawler', 'spider', 'slurp', 'archiver', 'scraper', 'externalagent', 'extended', 'headless'])"
             )
-            ua_extract_expr = "lower(extract(ua, '(?i)([a-z0-9]+)-(?:user|externalfetcher)'))"
-            ref_extract_expr = "lower(extract(referer, '(?i)https?://(?:www\\\\.)?([^/.:;\\\\s]+)'))"
+            ua_extract_expr = "extract(lower(ua), '([a-z0-9]+)-(?:user|externalfetcher)')"
+            ref_extract_expr = "extract(lower(referer), 'https?://(?:www\\\\.)?([^/.:;\\\\s]+)')"
+            inner_sql = f"""
+            SELECT
+                ua,
+                rb,
+                ip,
+                if(has_ip AND (ua = '' OR is_not_bot), if(ua_stem != '', ua_stem, ref_stem_raw), '') AS ref_stem
+            FROM (
+                SELECT
+                    ua,
+                    rb,
+                    ip,
+                    has_ip,
+                    {not_bot_expr} AS is_not_bot,
+                    {ua_extract_expr} AS ua_stem,
+                    {ref_extract_expr} AS ref_stem_raw
+                FROM (
+                    SELECT
+                        custom_fields['ua'] AS ua,
+                        {rb_expr} AS rb,
+                        {ip_sel},
+                        custom_fields['referer'] AS referer,
+                        {ip_non_empty} AS has_ip
+                    FROM {scope.table} {where_kw} __WHERE__{sample_clause}
+                )
+            )"""
         else:
             has_ref_ua_expr = (
                 "toUInt8(positionCaseInsensitive(ua, '-user') > 0 "
@@ -999,6 +1023,52 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
             )
             ua_extract_expr = "extract(lower(ua), '([a-z0-9]+)-(?:user|externalfetcher)')"
             ref_extract_expr = "extract(lower(referer), 'https?://(?:www\\\\.)?([^/.:;\\\\s]+)')"
+            inner_sql = f"""
+            SELECT
+                ua,
+                rb,
+                ip,
+                if(ua_stem != '', ua_stem, if(is_ref_cand AND has_ref, {ref_extract_expr}, '')) AS ref_stem
+            FROM (
+                SELECT
+                    ua,
+                    rb,
+                    ip,
+                    referer,
+                    has_ref,
+                    is_ref_cand,
+                    if(is_ref_cand AND has_ref_ua, {ua_extract_expr}, '') AS ua_stem
+                FROM (
+                    SELECT
+                        ua,
+                        rb,
+                        ip,
+                        referer,
+                        has_ref,
+                        has_ref_ua,
+                        if(has_ip AND (has_ref OR has_ref_ua), if(ua != '', {not_bot_expr}, toUInt8(1)), toUInt8(0)) AS is_ref_cand
+                    FROM (
+                        SELECT
+                            ua,
+                            rb,
+                            ip,
+                            referer,
+                            has_ip,
+                            has_ref,
+                            if(has_ip AND ua != '', {has_ref_ua_expr}, toUInt8(0)) AS has_ref_ua
+                        FROM (
+                            SELECT
+                                custom_fields['ua'] AS ua,
+                                {rb_expr} AS rb,
+                                {ip_sel},
+                                custom_fields['referer'] AS referer,
+                                {ip_non_empty} AS has_ip,
+                                (custom_fields['referer'] != '' AND custom_fields['referer'] != '-') AS has_ref
+                            FROM {scope.table} {where_kw} __WHERE__{sample_clause}
+                        )
+                    )
+                )
+            )"""
         return f"""
     SELECT kind, key, cnt, resp_bytes, site_cnt, site_resp_bytes
     FROM (
@@ -1019,52 +1089,7 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
                 count() AS raw_cnt,
                 ifNull(sum(rb), 0) AS raw_resp_bytes,
                 {uniq_fn}If(ip, ref_stem != '') AS ref_ips
-            FROM (
-                SELECT
-                    ua,
-                    rb,
-                    ip,
-                    if(ua_stem != '', ua_stem, if(is_ref_cand AND has_ref, {ref_extract_expr}, '')) AS ref_stem
-                FROM (
-                    SELECT
-                        ua,
-                        rb,
-                        ip,
-                        referer,
-                        has_ref,
-                        is_ref_cand,
-                        if(is_ref_cand AND has_ref_ua, {ua_extract_expr}, '') AS ua_stem
-                    FROM (
-                        SELECT
-                            ua,
-                            rb,
-                            ip,
-                            referer,
-                            has_ref,
-                            has_ref_ua,
-                            if(has_ip AND (has_ref OR has_ref_ua), if(ua != '', {not_bot_expr}, toUInt8(1)), toUInt8(0)) AS is_ref_cand
-                        FROM (
-                            SELECT
-                                ua,
-                                rb,
-                                ip,
-                                referer,
-                                has_ip,
-                                has_ref,
-                                if(has_ip AND ua != '', {has_ref_ua_expr}, toUInt8(0)) AS has_ref_ua
-                            FROM (
-                                SELECT
-                                    custom_fields['ua'] AS ua,
-                                    {rb_expr} AS rb,
-                                    {ip_sel},
-                                    custom_fields['referer'] AS referer,
-                                    {ip_non_empty} AS has_ip,
-                                    (custom_fields['referer'] != '' AND custom_fields['referer'] != '-') AS has_ref
-                                FROM {scope.table} {where_kw} __WHERE__{sample_clause}
-                            )
-                        )
-                    )
-                )
+            FROM ({inner_sql}
             )
             GROUP BY GROUPING SETS ((ua), (ref_stem))
             HAVING g_ua = 0 OR (g_ref = 0 AND ref_stem != '')
@@ -1197,8 +1222,8 @@ def _security_pk_sample_clause(scope: _Scope, stride: int) -> str:
     if span_s <= 0:
         return ""
     target_sampled_s = max(1, span_s // stride)
-    if span_s >= 120 and 4 <= target_sampled_s < 120:
-        # Spread sub-120s samples across the window so a quiet leading edge does not trigger a full-scan fallback.
+    if span_s >= 120 and target_sampled_s >= 4:
+        # Spread samples across the window so a quiet leading edge does not trigger full-scan fallbacks.
         n_windows = min(16, max(2, min(span_s // 60, target_sampled_s // 4)))
         base_w, rem_w = divmod(target_sampled_s, n_windows)
         step_s = span_s // n_windows

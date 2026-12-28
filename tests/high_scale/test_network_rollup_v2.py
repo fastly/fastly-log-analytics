@@ -1417,3 +1417,38 @@ def test_hs_bucket_rows_from_aggregates_fences_and_seeds_window_rows_cache() -> 
             is None
         )
         assert len(client.matching("/* hs_network:bucket_rows */")) == 1
+
+
+@pytest.mark.no_postgres
+def test_network_v2_map_metro_and_heatmap_use_quantile_state_merge(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_caches()
+    calls: list[str] = []
+
+    class _StubClient:
+        _http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            calls.append(sql)
+            if "/* hs_network:top_asns_v2 */" in sql:
+                return [{"asn": 7922, "cnt": 100}]
+            return []
+
+    from tests.high_scale._ch_test_helpers import make_ch_test_service
+
+    monkeypatch.setattr(hs_network, "_network_v2_coverage_status", lambda *_a, **_kw: "v2")
+    monkeypatch.setattr(hs_network, "visible_publication_fence_sql", lambda *_a, **_kw: "1=1")
+    svc = make_ch_test_service(_StubClient(), _SVC, b"test-secret")
+    network_health(
+        svc,
+        NetworkHealthRequest(bucket_seconds=3600, top_n=10, sections=["heatmap", "buckets", "metro_leaderboard"]),
+        _START,
+        "2026-12-26T10:00:00Z",
+    )
+    map_metro_sql = next(s for s in calls if "/* hs_network:map_metro_v2 */" in s)
+    heatmap_sql = next(s for s in calls if "/* hs_network:heatmap_v2 */" in s)
+    assert "quantilesExactWeightedArrayState(0.1, 0.5)(" in map_metro_sql
+    assert "quantilesExactWeightedArrayMerge(0.1, 0.5)(" in map_metro_sql
+    assert "GROUP BY GROUPING SETS ((value, bucket_ts), (value))" in map_metro_sql
+    assert "quantilesExactWeightedArrayState(0.1, 0.5, 0.95, 0.99)(" in heatmap_sql
+    assert "quantilesExactWeightedArrayMerge(0.1, 0.5, 0.95, 0.99)(" in heatmap_sql
+    assert "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in heatmap_sql

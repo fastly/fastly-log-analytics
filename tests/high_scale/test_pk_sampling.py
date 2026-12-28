@@ -1493,3 +1493,28 @@ def test_short_high_rate_sample_windows_spread_across_span() -> None:
     assert sum(hi - lo for lo, hi in pairs) == target_s
     assert pairs[-1][1] > int(start.timestamp()) + span_s // 2
     assert all(pairs[i][1] <= pairs[i + 1][0] for i in range(len(pairs) - 1))
+
+
+def test_security_pk_sample_clause_spreads_6h_stride_100_across_span() -> None:
+    import re
+    from types import SimpleNamespace
+
+    from backend.high_scale import security as hs_security
+
+    start = datetime.fromtimestamp(1798427220, tz=UTC)
+    end = datetime.fromtimestamp(1798448820, tz=UTC)
+    span_s = int((end - start).total_seconds())
+    target_s = span_s // 100
+
+    sec_clause = hs_security._security_pk_sample_clause(SimpleNamespace(start=start, end=end), 100)
+    pairs = [
+        (int(lo), int(hi))
+        for lo, hi in re.findall(
+            r"event_timestamp >= toDateTime\((\d+), 'UTC'\) AND event_timestamp < toDateTime\((\d+), 'UTC'\)",
+            sec_clause,
+        )
+    ]
+    assert len(pairs) == 16
+    assert sum(hi - lo for lo, hi in pairs) == target_s
+    assert pairs[-1][1] > int(start.timestamp()) + span_s // 2
+    assert all(pairs[i][1] <= pairs[i + 1][0] for i in range(len(pairs) - 1))

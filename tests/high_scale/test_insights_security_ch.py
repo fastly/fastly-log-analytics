@@ -191,17 +191,12 @@ def test_security_bot_efficiency_and_proxies_optimize_prewhere_and_string_filter
     assert "sumIf(raw_cnt, g_ua = 0) OVER ()" in bot_sql
     assert "ifNull(sumIf(raw_resp_bytes, g_ua = 0) OVER (), 0)" in bot_sql
     assert "uniqCombined64If(ip, ref_stem != '') AS ref_ips" in bot_sql
-    assert bot_sql.count("'-user', '-externalfetcher'") == 1
-    assert bot_sql.count("'bot', 'crawler', 'spider'") == 1
-    assert bot_sql.count("extract(ua,") == 1
-    assert bot_sql.count("extract(referer,") == 1
-    assert (
-        "if(has_ip AND ua != '', multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher']), toUInt8(0)) AS has_ref_ua"
-        in bot_sql
-    )
-    assert "if(has_ip AND (has_ref OR has_ref_ua), if(ua != '', NOT multiSearchAnyCaseInsensitive(ua," in bot_sql
-    assert "if(is_ref_cand AND has_ref_ua, lower(extract(ua," in bot_sql
-    assert "if(ua_stem != '', ua_stem, if(is_ref_cand AND has_ref, lower(extract(referer," in bot_sql
+    assert bot_sql.count("extract(lower(ua),") == 1
+    assert bot_sql.count("extract(lower(referer),") == 1
+    assert "multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider'" in bot_sql
+    assert "if(has_ip AND (ua = '' OR is_not_bot)," in bot_sql
+    assert "if(ua_stem != '', ua_stem, ref_stem_raw)" in bot_sql
+    assert "(?i)" not in bot_sql
     assert "NOT match(lower(ua)" not in bot_sql
     assert "FROM request_facts PREWHERE " in bot_sql
     assert "PREWHERE service_id={service_id:String}" in bot_sql

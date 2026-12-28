@@ -1341,18 +1341,19 @@ def test_sessions_rollup_coverage_cache_hit_watermark_and_invalidation(monkeypat
         assert sessions._session_rollup_coverage(svc, miss_start, miss_end) is None
         assert client.calls == []
 
-        # Visibility failure evicts any stale coverage entry for the same window.
+        # Orphaned pending rows alongside visible rows stay on the fenced rollup path without caching clean visibility.
         _seed_batch(
             db,
             _SERVICE_ID,
             "cov-pend",
             [{"ts": datetime(2026, 12, 20, 19, 10, tzinfo=UTC), "client_ip": "198.51.100.2", "ja4": "j2"}],
             sess_state="pending",
+            emit_agg=False,
         )
         sessions._session_rollup_visibility_cache.clear()
         assert len(sessions._session_rollup_coverage_cache) >= 1
         client.calls.clear()
-        assert sessions._session_rollup_coverage(svc, int_start, int_end) is None
+        assert sessions._session_rollup_coverage(svc, int_start, int_end) == ((), ())
         assert any("s_unfenced" in s for s in client.calls)
         vis_key = (
             _SERVICE_ID,
@@ -1360,8 +1361,22 @@ def test_sessions_rollup_coverage_cache_hit_watermark_and_invalidation(monkeypat
             sessions.normalize_cache_bound(int_start),
             sessions.normalize_cache_bound(int_end),
         )
+        assert vis_key not in sessions._session_rollup_visibility_cache
         assert (*vis_key, sessions._watermark_cache_key(svc)) not in sessions._session_rollup_coverage_cache
+        client.calls.clear()
+        assert sessions._session_rollup_coverage(svc, int_start, int_end) == ((), ())
+        assert any("s_unfenced" in s for s in client.calls)
 
+        # Clean lookup populates coverage cache again so CacheRegistry.clear can be verified.
+        clean_start = datetime(2026, 12, 20, 21, 0, tzinfo=UTC)
+        clean_end = datetime(2026, 12, 20, 21, 30, tzinfo=UTC)
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "cov-clean-after",
+            [{"ts": datetime(2026, 12, 20, 21, 5, tzinfo=UTC), "client_ip": "198.51.100.3", "ja4": "j3"}],
+        )
+        assert sessions._session_rollup_coverage(svc, clean_start, clean_end) == ((), ())
         assert CacheRegistry.clear("high_scale.sessions._session_rollup_coverage_cache") is True
         assert len(sessions._session_rollup_coverage_cache) == 0
 
