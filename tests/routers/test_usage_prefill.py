@@ -403,7 +403,7 @@ def test_prefill_edge_ratio_uses_request_aggregates_and_matching_v2_fence(monkey
             return [{"edge_ratio": 75.5}]
 
     source = config.config_to_source({"service_id": "svc-edge-ratio", "active_log_field_ids": ["edge"]})
-    monkeypatch.setattr(usage, "_compute_prefill_rates", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(usage, "_compute_prefill_rates", lambda *a, **kw: ({"rum_retention_days": 30}, {}))
     monkeypatch.setattr(usage, "_compute_prefill_metadata_averages", lambda *a, **kw: (None, None))
     monkeypatch.setattr(usage, "get_fastly_api_key", lambda *a: None)
     monkeypatch.setattr(usage, "api_key_or_mock", lambda key: key)

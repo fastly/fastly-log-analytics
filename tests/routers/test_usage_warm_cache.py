@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -588,8 +588,16 @@ def test_prefill_edge_ratio_bounds_clickhouse_window_and_negative_caches_none(mo
     assert second.edge_ratio is None
     assert len(ch_queries) == 1
     sql, params = ch_queries[0]
-    assert "event_timestamp >=" in sql
-    assert params is not None and "start_time" in params
+    assert params is not None
+    assert "bucket_start >= {int_start:DateTime64(3)}" in sql
+    assert "bucket_start < {int_end:DateTime64(3)}" in sql
+    assert timedelta(days=7) - timedelta(minutes=2) <= (params["int_end"] - params["int_start"]) <= timedelta(days=7)
+    for start_key in (k for k in params if k.startswith("edge_") and k.endswith("_s")):
+        end_key = f"{start_key[:-2]}_e"
+        assert end_key in params
+        assert f"event_timestamp >= {{{start_key}:DateTime64(3)}}" in sql
+        assert f"event_timestamp < {{{end_key}:DateTime64(3)}}" in sql
+        assert timedelta(0) < (params[end_key] - params[start_key]) < timedelta(minutes=1)
 
 
 def test_usage_rum_breakdown_coalesces_concurrent_requests_and_invalidates(monkeypatch):

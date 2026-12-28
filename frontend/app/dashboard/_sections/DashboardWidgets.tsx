@@ -20,6 +20,7 @@ import { LayoutDashboard, EyeOff, ChevronDown, ChevronRight, Bot } from 'lucide-
 import { CardErrorState } from '@/components/AnalyticsCard'
 import { CardHelpButton } from '@/components/ui/confirm-dialog'
 import { cn } from '@/lib/utils'
+import { formatCount } from '@/lib/format'
 import { RequestsByCountryHelp } from './DashboardHelp'
 
 const TopTenTable = dynamic(
@@ -178,7 +179,7 @@ export function GeoMap({ isReady, isFetchingAggs, aggregates, onCountryClick }: 
   const countryMeta = aggregates?.data?.country as { approximate?: boolean; unattributed?: number } | undefined
   const countryApprox = countryMeta?.approximate === true
   const countryApproxTooltip = countryMeta?.unattributed
-    ? `Country counts are lower bounds (≥): ${countryMeta.unattributed.toLocaleString()} rows fell outside the kept summary values.`
+    ? `Country counts are lower bounds (≥): ${formatCount(countryMeta.unattributed)} rows fell outside the kept summary values.`
     : 'Country counts are lower bounds (≥) from kept summary values.'
   const emptyReason = areCatalogRequirementsMet('dashboard_geo_map', isFieldActive)
     ? 'No country data in this time range.'

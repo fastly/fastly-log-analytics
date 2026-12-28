@@ -255,21 +255,21 @@ export function RumEnvironmentAndBeaconsSection({
   timezone: string
 }) {
   const formattedTimestamps = React.useMemo(
-    () => (analytics?.trends?.timestamps || []).map((t: string) => formatDate(t, timezone, 'yyyy-MM-dd HH:mm:ss')),
-    [analytics?.trends?.timestamps, timezone],
+    () => (analytics.trends?.timestamps || []).map((t: string) => formatDate(t, timezone, 'yyyy-MM-dd HH:mm:ss')),
+    [analytics.trends?.timestamps, timezone],
   )
 
-  const browserPieData = React.useMemo(() => buildEnvPieData(analytics?.environments?.browsers), [analytics?.environments?.browsers])
-  const osPieData = React.useMemo(() => buildEnvPieData(analytics?.environments?.os), [analytics?.environments?.os])
-  const devicePieData = React.useMemo(() => buildEnvPieData(analytics?.environments?.devices), [analytics?.environments?.devices])
+  const browserPieData = React.useMemo(() => buildEnvPieData(analytics.environments?.browsers), [analytics.environments?.browsers])
+  const osPieData = React.useMemo(() => buildEnvPieData(analytics.environments?.os), [analytics.environments?.os])
+  const devicePieData = React.useMemo(() => buildEnvPieData(analytics.environments?.devices), [analytics.environments?.devices])
 
   const beaconsOverTimeData = React.useMemo(
     () => [
-      { x: formattedTimestamps, y: analytics?.trends?.pageviews || [], name: 'Pageviews', type: 'bar' as const, marker: { color: CHART_COLORS.info } },
-      { x: formattedTimestamps, y: analytics?.trends?.interactions || [], name: 'Interactions', type: 'bar' as const, marker: { color: CHART_COLORS.success } },
-      { x: formattedTimestamps, y: analytics?.trends?.errors || [], name: 'Errors', type: 'bar' as const, marker: { color: '#f43f5e' } },
+      { x: formattedTimestamps, y: analytics.trends?.pageviews || [], name: 'Pageviews', type: 'bar' as const, marker: { color: CHART_COLORS.info } },
+      { x: formattedTimestamps, y: analytics.trends?.interactions || [], name: 'Interactions', type: 'bar' as const, marker: { color: CHART_COLORS.success } },
+      { x: formattedTimestamps, y: analytics.trends?.errors || [], name: 'Errors', type: 'bar' as const, marker: { color: '#f43f5e' } },
     ],
-    [formattedTimestamps, analytics?.trends?.pageviews, analytics?.trends?.interactions, analytics?.trends?.errors],
+    [formattedTimestamps, analytics.trends?.pageviews, analytics.trends?.interactions, analytics.trends?.errors],
   )
 
   return (
