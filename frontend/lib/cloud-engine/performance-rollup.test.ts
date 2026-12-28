@@ -802,4 +802,231 @@ describe("filtered_perf status rollup vs raw DuckDB", () => {
     expect(got?.scatter).toEqual([]);
     expect(s.log.files.filter((key) => RAW.some((f) => f.key === key))).toEqual([]);
   });
+
+  it("declares requiredGroups filtered_perf and skips rowGroup 0 reads on pre-R3 bundles", async () => {
+    expect(FILTERED_PERFORMANCE_SUMMARY_SPEC.requiredGroups).toEqual(new Set(["filtered_perf"]));
+
+    const buildLargeBundle = (groups: readonly string[]) => parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [
+        { key: "flp_summary", value: "3" },
+        { key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }) },
+      ],
+      columnData: [
+        { name: "bundle", type: "STRING", data: groups.slice() },
+        { name: "bucket", type: "TIMESTAMP", data: groups.map(() => new Date(T0)) },
+        { name: "field", type: "STRING", data: groups.map(() => "") },
+        { name: "value", type: "STRING", data: groups.map(() => "") },
+        { name: "truncated", type: "BOOLEAN", data: groups.map(() => false) },
+        { name: "requests", type: "INT64", data: groups.map(() => BigInt(1)) },
+        { name: "payload", type: "STRING", data: groups.map((_, i) => (i === 0 ? "p".repeat(600 * 1024) : "q")) },
+      ],
+    });
+
+    const preR3 = buildLargeBundle(["overview", "dims", "dim_totals"]);
+    expect(preR3.byteLength).toBeGreaterThan(512 * 1024);
+    const preR3Key = "processed/summary_bundle/request/year=2027/month=01/day=15/hour_bundle=08-c1-n1-h0.parquet";
+    const startMs = Date.UTC(2027, 0, 15, 8, 0, 0);
+    const endMs = startMs + HOUR;
+    const bundleFile: ManifestFile = {
+      key: preR3Key,
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: preR3.byteLength,
+      rows: 3,
+      etag: '"pre-r3"',
+      kind: "hour",
+    };
+    const ranges: [number, number][] = [];
+    const wholeCalls: string[] = [];
+    const derived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const res = await performanceFromRollup(
+      "/api/performance/aggregates",
+      {
+        start_time: new Date(startMs).toISOString(),
+        end_time: new Date(endMs).toISOString(),
+        sections: ["top_urls", "waterfall"],
+        filters: status200,
+      },
+      {
+        cacheScope: "perf-req-groups-test",
+        fetchJson: async () => ({ files: [], summary_files: [bundleFile], next_cursor: null, complete: true }),
+        fetchFile: async (key) => {
+          wholeCalls.push(key);
+          return { bytes: preR3.slice(0), cached: false };
+        },
+        hasFile: async () => false,
+        fetchRange: async (_file, start, end) => {
+          ranges.push([start, end]);
+          return preR3.slice(start, end);
+        },
+        readDerivedFile: async (key, identity) => {
+          const hit = derived.get(`${key}|${identity}`);
+          return hit ? { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) } : null;
+        },
+        writeDerivedFile: async (key, identity, bytes, meta) => {
+          derived.set(`${key}|${identity}`, { bytes: bytes.slice(0), meta });
+        },
+      },
+      undefined,
+      undefined,
+      {
+        rollupManifest: {
+          raw: { files: [], complete: true },
+          summaries: { files: [bundleFile], complete: true },
+          summaryFirst: true,
+        },
+      },
+    );
+    expect(res).toBeNull();
+    expect(wholeCalls).toEqual([]);
+    // Only the footer probe should have been read; rowGroup 0 (600 KiB starting at byte 0) must never be fetched.
+    expect(ranges.length).toBeGreaterThanOrEqual(1);
+    expect(ranges.every(([start]) => start > 0)).toBe(true);
+  });
+
+  it("falls back only for a pre-R3 hour lacking filtered_perf while keeping healthy R3+ slices", async () => {
+    const startMs = Date.UTC(2027, 0, 16, 8, 0, 0);
+    const midMs = startMs + HOUR;
+    const endMs = midMs + HOUR;
+    const rawKey = "processed/request/year=2027/month=01/day=16/window=08-09.parquet";
+    const rawBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(startMs + 60_000)] },
+        { name: "status", type: "INT64", data: [BigInt(200)] },
+        { name: "url", type: "STRING", data: ["/pre"] },
+        { name: "asn", type: "INT64", data: [BigInt(64500)] },
+        { name: "ttl", type: "INT64", data: [BigInt(30)] },
+        { name: "cache", type: "STRING", data: ["MISS"] },
+        { name: "elapsed", type: "INT64", data: [BigInt(100_000)] },
+        { name: "ttfb", type: "DOUBLE", data: [0.05] },
+        { name: "ottfb", type: "INT64", data: [BigInt(10_000)] },
+        { name: "ottlb", type: "INT64", data: [BigInt(40_000)] },
+      ],
+    });
+    const rawFile: ManifestFile = {
+      key: rawKey,
+      start: new Date(startMs).toISOString(),
+      end: new Date(midMs).toISOString(),
+      size: rawBuf.byteLength,
+      rows: 1,
+      etag: '"raw-08"',
+    };
+    const preR3Buf = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [
+        { key: "flp_summary", value: "3" },
+        { key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: [["overview"], ["dim_totals"]] }) },
+      ],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["overview", "dim_totals"] },
+        { name: "bucket", type: "TIMESTAMP", data: [new Date(startMs), new Date(startMs)] },
+        { name: "field", type: "STRING", data: ["", ""] },
+        { name: "value", type: "STRING", data: ["", ""] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(1), BigInt(1)] },
+        { name: "payload", type: "STRING", data: ["p".repeat(600 * 1024), "q"] },
+      ],
+    });
+    const preR3File: ManifestFile = {
+      key: "processed/summary_bundle/request/year=2027/month=01/day=16/hour_bundle=08-c1-n1-h0.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(midMs).toISOString(),
+      size: preR3Buf.byteLength,
+      rows: 1,
+      etag: '"pre-08"',
+      kind: "hour",
+    };
+    const r3Acc = createPerformanceFilteredResidual("200").accumulate(midMs, endMs);
+    await r3Acc.add(
+      parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(midMs + 60_000)] },
+          { name: "status", type: "INT64", data: [BigInt(200)] },
+          { name: "url", type: "STRING", data: ["/r3"] },
+          { name: "asn", type: "INT64", data: [BigInt(64501)] },
+          { name: "ttl", type: "INT64", data: [BigInt(120)] },
+          { name: "cache", type: "STRING", data: ["HIT"] },
+          { name: "elapsed", type: "INT64", data: [BigInt(20_000)] },
+          { name: "ttfb", type: "DOUBLE", data: [0.01] },
+          { name: "ottfb", type: "INT64", data: [null] },
+          { name: "ottlb", type: "INT64", data: [null] },
+        ],
+      }),
+    );
+    const r3Buf = await appendFilteredPerfRows(BUFFERS[WINDOWS[0].key], r3Acc.finish(), midMs);
+    const r3File: ManifestFile = {
+      key: "processed/summary_bundle/request/year=2027/month=01/day=16/hour_bundle=09-c1-n1-h1.parquet",
+      start: new Date(midMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: r3Buf.byteLength,
+      rows: 1,
+      etag: '"r3-09"',
+      kind: "hour",
+    };
+    const bufs: Record<string, ArrayBuffer> = {
+      [rawKey]: rawBuf,
+      [preR3File.key]: preR3Buf,
+      [r3File.key]: r3Buf,
+    };
+    const preRanges: [number, number][] = [];
+    const fetchedKeys: string[] = [];
+    const derived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const res = await performanceFromRollup(
+      "/api/performance/aggregates",
+      {
+        start_time: new Date(startMs).toISOString(),
+        end_time: new Date(endMs).toISOString(),
+        sections: ["ttl_dist", "waterfall"],
+        filters: status200,
+      },
+      {
+        cacheScope: "perf-req-groups-mixed",
+        fetchJson: async (url) => {
+          const parsed = new URL(url, "http://localhost");
+          if (parsed.searchParams.get("view") === "summary") {
+            return { files: [preR3File, r3File], next_cursor: null, complete: true };
+          }
+          return { files: [rawFile], next_cursor: null, complete: true };
+        },
+        fetchFile: async (key) => {
+          fetchedKeys.push(key);
+          return { bytes: bufs[key].slice(0), cached: false };
+        },
+        hasFile: async () => false,
+        fetchRange: async (file, start, end) => {
+          if (file.key === preR3File.key) preRanges.push([start, end]);
+          return bufs[file.key].slice(start, end);
+        },
+        readDerivedFile: async (key, identity) => {
+          const hit = derived.get(`${key}|${identity}`);
+          return hit ? { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) } : null;
+        },
+        writeDerivedFile: async (key, identity, bytes, meta) => {
+          derived.set(`${key}|${identity}`, { bytes: bytes.slice(0), meta });
+        },
+      },
+      undefined,
+      undefined,
+      {
+        rollupManifest: {
+          raw: { files: [], complete: true },
+          summaries: { files: [preR3File, r3File], complete: true },
+          summaryFirst: true,
+          allowRawRecovery: true,
+        },
+      },
+    );
+    expect(res).not.toBeNull();
+    expect(res!.waterfall!.total_requests).toBe(2);
+    expect(res!.ttl_dist).toEqual([
+      { bucket: "< 60s", count: 1 },
+      { bucket: "1m - 1h", count: 1 },
+    ]);
+    expect(preRanges.length).toBeGreaterThanOrEqual(1);
+    expect(preRanges.every(([start]) => start > 0)).toBe(true);
+    expect(fetchedKeys).toContain(r3File.key);
+  });
 });

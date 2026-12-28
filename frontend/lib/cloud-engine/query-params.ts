@@ -143,6 +143,8 @@ export function rangeServiceSql(
 }
 
 export const ANCHOR_QUANTUM_SECONDS = 60;
+export const ALIGN_MIN_WINDOW_HOURS = 4;
+const HOUR_MS = 3_600_000;
 
 export const FIXED_RANGE_TOKEN_MS: Readonly<Record<string, number>> = {
   "1h": 3_600_000,
@@ -154,6 +156,77 @@ export const FIXED_RANGE_TOKEN_MS: Readonly<Record<string, number>> = {
   "7d": 7 * 86_400_000,
   "30d": 30 * 86_400_000,
 };
+
+const formatUtcSeconds = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+/**
+ * Aligns a `>= 4h` relative preset window to completed UTC hours so left-edge
+ * queries never straddle mid-hour inside a closed `hour_bundle`. Returns null
+ * for shorter windows, explicit custom windows, explicit `end_time` without an
+ * anchor, or already hour-aligned bounds.
+ */
+export function alignCompletedHourWindow(
+  params: Record<string, unknown>,
+  start: string,
+  end: string,
+): { start: string; end: string } | null {
+  const startMs = Date.parse(start);
+  const endMs = Date.parse(end);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return null;
+  const windowMs = endMs - startMs;
+  if (windowMs < ALIGN_MIN_WINDOW_HOURS * HOUR_MS) return null;
+  const hasRangeToken =
+    typeof params.range_token === "string" && Object.hasOwn(FIXED_RANGE_TOKEN_MS, params.range_token);
+  if (!hasRangeToken) return null;
+  const nonEmpty = (v: unknown) => (typeof v === "string" ? v.trim() !== "" : v != null);
+  const hasTokenAnchor = resolveRangeTokenWindow(params.range_token, params.anchor) !== null;
+  const hasExplicitEnd = nonEmpty(params.end_time) || nonEmpty(params.end) || nonEmpty(params.clamp_end);
+  if (!hasTokenAnchor && hasExplicitEnd) return null;
+  const alignedEndMs = Math.floor(endMs / HOUR_MS) * HOUR_MS;
+  if (alignedEndMs === endMs) return null;
+  const alignedStartMs = alignedEndMs - windowMs;
+  if (alignedStartMs % HOUR_MS !== 0) return null;
+  return { start: formatUtcSeconds(alignedStartMs), end: formatUtcSeconds(alignedEndMs) };
+}
+
+export function isEmptyRollupManifest(
+  manifest: {
+    raw: { files: readonly unknown[]; complete: boolean };
+    summaries: { files: readonly unknown[]; complete: boolean };
+  } | undefined,
+): boolean {
+  return Boolean(
+    manifest &&
+    manifest.raw.complete &&
+    manifest.summaries.complete &&
+    manifest.raw.files.length === 0 &&
+    manifest.summaries.files.length === 0,
+  );
+}
+
+/** True only when a completed (non-partial) rollup response explicitly reports zero requests. */
+export function isEmptyRollupAnswer(answer: unknown): boolean {
+  if (!answer || typeof answer !== "object" || Array.isArray(answer)) return false;
+  const r = answer as Record<string, unknown>;
+  if ("residual" in r && r.residual) return false;
+  if (r.no_data === true) return true;
+  const obj = (v: unknown): Record<string, unknown> | null =>
+    v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  if (typeof r.total_requests === "number") return r.total_requests === 0;
+  for (const key of ["overview", "summary", "waterfall", "health", "caching", "network", "quality", "req_size_dist"] as const) {
+    const section = obj(r[key]);
+    if (section && typeof section.total_requests === "number") return section.total_requests === 0;
+  }
+  const ipv6 = obj(r.ipv6_adoption);
+  if (ipv6 && typeof ipv6.total === "number") return ipv6.total === 0;
+  const summary = obj(r.summary);
+  if (summary && summary.has_data === false) {
+    const statusCodes = obj(r.status_codes);
+    const rows = statusCodes && Array.isArray(statusCodes.rows) ? statusCodes.rows : null;
+    return rows === null || rows.length === 0;
+  }
+  return false;
+}
 
 /** Resolve a fixed relative ``range_token`` + quantized ``anchor`` into UTC ``[start, end)`` strings. */
 export function resolveRangeTokenWindow(
@@ -174,8 +247,7 @@ export function resolveRangeTokenWindow(
   const rem = ((epochSec % ANCHOR_QUANTUM_SECONDS) + ANCHOR_QUANTUM_SECONDS) % ANCHOR_QUANTUM_SECONDS;
   const endMs = (epochSec - rem) * 1000;
   const startMs = endMs - FIXED_RANGE_TOKEN_MS[rangeToken];
-  const fmt = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
-  return { start: fmt(startMs), end: fmt(endMs) };
+  return { start: formatUtcSeconds(startMs), end: formatUtcSeconds(endMs) };
 }
 
 export function queryRange(

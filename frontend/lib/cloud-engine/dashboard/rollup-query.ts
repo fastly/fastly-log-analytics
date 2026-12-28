@@ -938,6 +938,7 @@ export async function decodeRollup(
   spec?: SummarySpec,
 ): Promise<Rollup | null> {
   const parts = Array.isArray(bytes) ? bytes : [bytes as ArrayBuffer];
+  if (parts.length === 0) return null;
   const metas = parts.map((part) => parquetMetadata(part));
   const version = metas[0].key_value_metadata?.find(
     (kv) => kv.key === "flp_summary",
@@ -2860,6 +2861,7 @@ export function decodeCached(
       if (telemetry) recordInterval(telemetry.cacheIntervals, cacheStart, perfNow());
     }
     let rollup: Rollup | null;
+    let cacheDecoded = true;
     if (spec) {
       const fetchStart = telemetry ? perfNow() : 0;
       const { parts, cached, downloadedBytes, cdn } = await readSummaryProjection(source, file, spec, signal);
@@ -2870,9 +2872,22 @@ export function decodeCached(
       }
       const byteLength = parts.reduce((sum, part) => sum + part.byteLength, 0);
       decodedReadStats.set(key, { byteLength, cached, downloadedBytes, cdn });
-      const decodeStart = telemetry ? perfNow() : 0;
-      rollup = await decodeRollup(parts, step, spec);
-      if (telemetry) telemetry.decodeMs += perfNow() - decodeStart;
+      if (spec.requiredGroups?.size && parts.length === 0) {
+        // Let acceptPart reject just this bundle so mixed ranges fall back only for missing slices.
+        rollup = {
+          dims: new Map(),
+          series: new Map(),
+          seriesStepMs: step,
+          fields: new Map(),
+          truncated: new Set(),
+          present: new Set(),
+        };
+        cacheDecoded = false;
+      } else {
+        const decodeStart = telemetry ? perfNow() : 0;
+        rollup = await decodeRollup(parts, step, spec);
+        if (telemetry) telemetry.decodeMs += perfNow() - decodeStart;
+      }
     } else {
       const fetchStart = telemetry ? perfNow() : 0;
       const { bytes, cached, cdn } = await fetchLanes.run(
@@ -2903,7 +2918,7 @@ export function decodeCached(
         abortError()
       );
     }
-    if (rollup && derivedId && source.writeDerivedFile) {
+    if (rollup && cacheDecoded && derivedId && source.writeDerivedFile) {
       writeWhenIdle(async () => source.writeDerivedFile?.(
         file.key,
         derivedId,

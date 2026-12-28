@@ -282,6 +282,7 @@ export const FILTERED_PERFORMANCE_SUMMARY_SPEC = defineSummarySpec({
     filtered_perf_series: ["status:waterfall"],
   },
   wholeBelowBytes: 512 * 1024,
+  requiredGroups: ["filtered_perf"],
 });
 
 const FILTERED_PERF_SECTION_KEYS: Record<string, readonly string[]> = {
