@@ -3750,9 +3750,9 @@ for analyzer in (0, 1):
 explain = session.query("SET enable_analyzer = 1", "TSV")
 plan = session.query("EXPLAIN actions=1 " + _bind(scoped_sql), "TSV").bytes().decode()
 assert "request_insight_hourly_v2_repair)" in plan and "FINAL: 1" in plan, plan
-assert plan.count("Prewhere filter column:") == 4, plan
+assert plan.count("Prewhere filter column:") == 3, plan
 assert plan.count("shape = \\'url_status\\'") >= 3 or plan.count("shape = 'url_status'") >= 3, plan
-assert plan.count("service_id = \\'svc1\\'") >= 4 or plan.count("service_id = 'svc1'") >= 4, plan
+assert plan.count("service_id = \\'svc1\\'") >= 3 or plan.count("service_id = 'svc1'") >= 3, plan
 assert "bucket_start >=" in plan and "bucket_start <" in plan, plan
 assert "b.bucket_start NOT IN (SELECT DISTINCT bucket_start FROM latest_markers)" in scoped_sql
 assert "b.bucket_start IN (SELECT DISTINCT bucket_start FROM latest_markers)" in scoped_sql

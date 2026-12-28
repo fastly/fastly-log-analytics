@@ -349,6 +349,7 @@ function statusSliceSummarySpec(sections: readonly string[] | null | undefined):
     ...(sliceFields.size > 0
       ? { fields: { slice_totals: [...sliceFields], slice_fields: [...sliceFields] } }
       : {}),
+    ...(needFilteredSec ? { requiredGroups: ["filtered_sec"] } : {}),
     wholeBelowBytes: 512 * 1024,
   });
 }
@@ -478,6 +479,7 @@ export async function decodeSecuritySummary(
   spec?: SummarySpec,
 ): Promise<SecuritySummary | null> {
   const parts: readonly ArrayBuffer[] = Array.isArray(data) ? data : [data as ArrayBuffer];
+  if (parts.length === 0) return null;
   const version = parquetMetadata(parts[0]).key_value_metadata?.find((kv) => kv.key === "flp_summary")?.value;
   if (version !== SUMMARY_VERSION) return null;
   const reads = (column: string) => !spec || spec.columns.has(column);
@@ -775,10 +777,20 @@ function mergeSummarySpecs(specs: readonly (SummarySpec | null | undefined)[]): 
   const columns = new Set<string>();
   const allFieldsMap = new Map<string, Set<string>>();
   let hasAllFields = present.every((spec) => spec.fields !== undefined);
+  let requiredGroups: Set<string> | undefined;
   let wholeBelowBytes: number | undefined;
   for (const spec of present) {
     spec.groups.forEach((group) => groups.add(group));
     spec.columns.forEach((column) => columns.add(column));
+    if (!spec.requiredGroups || spec.requiredGroups.size === 0) {
+      requiredGroups = new Set();
+    } else if (requiredGroups === undefined) {
+      requiredGroups = new Set(spec.requiredGroups);
+    } else {
+      for (const group of requiredGroups) {
+        if (!spec.requiredGroups.has(group)) requiredGroups.delete(group);
+      }
+    }
     if (spec.wholeBelowBytes !== undefined) {
       wholeBelowBytes = wholeBelowBytes === undefined ? spec.wholeBelowBytes : Math.min(wholeBelowBytes, spec.wholeBelowBytes);
     }
@@ -820,6 +832,7 @@ function mergeSummarySpecs(specs: readonly (SummarySpec | null | undefined)[]): 
     columns: [...columns],
     only,
     ...(fields ? { fields } : {}),
+    ...(requiredGroups && requiredGroups.size > 0 ? { requiredGroups: [...requiredGroups] } : {}),
     ...(wholeBelowBytes !== undefined ? { wholeBelowBytes } : {}),
   });
 }
@@ -828,6 +841,12 @@ function specCovers(superset: SummarySpec | null, subset: SummarySpec | null): b
   if (superset === null) return true;
   if (subset === null) return false;
   if (superset.id === subset.id) return true;
+  if (superset.requiredGroups?.size) {
+    if (!subset.requiredGroups?.size) return false;
+    for (const group of superset.requiredGroups) {
+      if (!subset.requiredGroups.has(group)) return false;
+    }
+  }
   for (const group of subset.groups) {
     if (!superset.groups.has(group)) return false;
   }

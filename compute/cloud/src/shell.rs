@@ -1829,16 +1829,21 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                     "/api/sync-status" => self.sync_status(fresh),
                     _ => self.cron_runs(),
                 };
+                let has_cron_error = payload
+                    .get("cron_state_error")
+                    .is_some_and(|value| !value.is_null());
                 if let (Some(key), Some(sid)) = (&cache_key, &sid) {
                     let body = payload.to_string().into_bytes();
-                    let surrogate = crate::admin::status_surrogate(sid);
-                    let _ = self.runtime.core_cache_put(
-                        key,
-                        &[surrogate.as_str()],
-                        crate::admin::STATUS_CACHE_TTL,
-                        body.clone(),
-                        Vec::new(),
-                    );
+                    if !has_cron_error {
+                        let surrogate = crate::admin::status_surrogate(sid);
+                        let _ = self.runtime.core_cache_put(
+                            key,
+                            &[surrogate.as_str()],
+                            crate::admin::STATUS_CACHE_TTL,
+                            body.clone(),
+                            Vec::new(),
+                        );
+                    }
                     return Ok(with_admin_status_cache(
                         Response::new(200, body)
                             .header("content-type", "application/json")
@@ -2152,12 +2157,16 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             .bundle_health_status
             .map(|status| json!({ "status": status }))
             .unwrap_or(Value::Null);
-        json!({
+        let mut badge = json!({
             "configured": configured,
             "request": request,
             "rum": rum,
             "bundle_health": bundle_health,
-        })
+        });
+        if snapshot.cron_state_error.is_some() {
+            badge["cron_state_status"] = json!("error");
+        }
+        badge
     }
 
     fn sync_status(&self, fresh: bool) -> Value {
@@ -2242,6 +2251,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             "duckdb_size_bytes":null,"duckdb_exists":null,"active_run":null,
             "last_tick_at":last_tick_at,"next_tick_at":next_tick_at,"clock_interval_s":clock_interval_s,
             "cron_runs":cron_runs,"audit_logs":audit_logs,"bundle_health":snapshot.bundle_health,
+            "cron_state_error":snapshot.cron_state_error,
         })
     }
 
@@ -2262,6 +2272,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             "runs": snapshot.runs,
             "schedules": snapshot.schedules,
             "bundle_health": snapshot.bundle_health,
+            "cron_state_error": snapshot.cron_state_error,
         })
     }
 

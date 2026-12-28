@@ -772,6 +772,14 @@ impl FastlyRuntime {
                     compute_common::runtime::now_ms(),
                 )?));
             }
+            if crate::admin::transport::is_cron_state(key) {
+                return Ok(Some(crate::admin::transport::confirm_cron_record_at(
+                    api_record,
+                    local_record,
+                    coord.as_ref(),
+                    compute_common::runtime::now_ms(),
+                )?));
+            }
             let record = crate::admin::transport::confirm_coordinated_record(
                 api_record,
                 local_record,
@@ -1249,16 +1257,26 @@ impl FastlyRuntime {
     ) -> Result<(bool, Option<String>), String> {
         use fastly::kv_store::InsertMode;
         let now_ms = compute_common::runtime::now_ms();
+        let is_cron = crate::admin::transport::is_cron_state(key);
         let dead_since = coord
             .as_ref()
-            .filter(|c| c.dead_generation.as_deref() == Some(g_str))
+            .filter(|c| {
+                c.dead_generation.as_deref() == Some(g_str) || (is_cron && c.is_dead(g_str))
+            })
             .map(|c| c.dead_since_ms)
             .unwrap_or(0);
+        let dead_gen = coord.as_ref().and_then(|c| {
+            if is_cron && c.is_dead(g_str) {
+                Some(g_str)
+            } else {
+                c.dead_generation.as_deref()
+            }
+        });
         if crate::admin::transport::allow_stale_pop_overwrite(
             key,
             coord.as_ref().and_then(|c| c.last_written_value.as_ref()),
             value,
-            coord.as_ref().and_then(|c| c.dead_generation.as_deref()),
+            dead_gen,
             dead_since,
             g_str,
             now_ms,
@@ -1267,7 +1285,14 @@ impl FastlyRuntime {
             std::thread::sleep(std::time::Duration::from_millis(1_100));
             self.charge_kv_class_a()?;
             let heal_ts = compute_common::runtime::now_ms();
-            let mut heal_val = value.clone();
+            let mut heal_val = if is_cron {
+                match coord.as_ref().and_then(|c| c.last_written_value.as_ref()) {
+                    Some(last) => crate::admin::transport::merge_cron_state_values(last, value),
+                    None => value.clone(),
+                }
+            } else {
+                value.clone()
+            };
             heal_val["_kv_written_ms"] = heal_ts.into();
             if kv
                 .build_insert()
@@ -2623,6 +2648,7 @@ impl Runtime for FastlyRuntime {
         if event["event"] != "cron.execution"
             && event["event"] != "admin.state.confirm"
             && event["event"] != "admin.state.cas_confirm"
+            && event["event"] != "admin.state.cas_conflict"
             && event["event"] != "admin.state.healed_stale_pop_cache"
             && !(event["event"] == "cron.finalize" && event["stage"] == "dispatch_start")
         {
@@ -3295,13 +3321,21 @@ impl FastlyRuntime {
                         };
                         match self.admin_get_fresh_with_local(key, &token, Some(Some(local))) {
                             Ok(Some(fresh)) => {
-                                if crate::admin::transport::should_adopt_fresh_record(
-                                    &generation,
-                                    cur_is_dead,
-                                    &value,
-                                    &fresh,
-                                    Some(&coord),
-                                ) {
+                                let cron_healed = crate::admin::transport::is_cron_state(key)
+                                    && crate::admin::transport::cron_dead_heal_ready(
+                                        Some(&coord),
+                                        &fresh.generation,
+                                        compute_common::runtime::now_ms(),
+                                    );
+                                if cron_healed
+                                    || crate::admin::transport::should_adopt_fresh_record(
+                                        &generation,
+                                        cur_is_dead,
+                                        &value,
+                                        &fresh,
+                                        Some(&coord),
+                                    )
+                                {
                                     return Ok(Some(fresh));
                                 }
                                 if cur_is_dead {

@@ -30,14 +30,17 @@ export type SummarySpec = {
   readonly fields?: ReadonlyMap<string, ReadonlySet<string>>;
   /** Optional lower whole-file byte threshold for specs that span many files (e.g. multi-day Insights). */
   readonly wholeBelowBytes?: number;
+  /** Optional groups that must exist in `flp_summary_layout` (when present) before reading data ranges. */
+  readonly requiredGroups?: ReadonlySet<string>;
 };
 
-export function defineSummarySpec({ groups, columns, only = {}, fields, wholeBelowBytes }: {
+export function defineSummarySpec({ groups, columns, only = {}, fields, wholeBelowBytes, requiredGroups }: {
   groups: readonly string[];
   columns: readonly string[];
   only?: Record<string, readonly string[]>;
   fields?: Record<string, readonly string[]>;
   wholeBelowBytes?: number;
+  requiredGroups?: readonly string[];
 }): SummarySpec {
   const sortedOnly = Object.entries(only).map(([column, of]) => [column, [...new Set(of)].sort()] as const)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
@@ -49,12 +52,15 @@ export function defineSummarySpec({ groups, columns, only = {}, fields, wholeBel
         .map(([group, names]) => [group, [...new Set(names)].sort()] as const)
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     : [];
+  const requiredSet = requiredGroups ? [...new Set(requiredGroups)].sort() : [];
   const groupSet = [...new Set(groups)].sort();
   const columnSet = [...new Set([...BASE_COLUMNS, ...columns])].sort();
+  const idParts: unknown[] = [groupSet, columnSet, sortedOnly];
+  if (sortedFields.length) idParts.push(sortedFields);
+  else if (requiredSet.length) idParts.push([]);
+  if (requiredSet.length) idParts.push(requiredSet);
   return {
-    id: sortedFields.length
-      ? JSON.stringify([groupSet, columnSet, sortedOnly, sortedFields])
-      : JSON.stringify([groupSet, columnSet, sortedOnly]),
+    id: JSON.stringify(idParts),
     groups: new Set(groupSet),
     columns: new Set(columnSet),
     only: new Map(sortedOnly.map(([column, of]) => [column, new Set(of)])),
@@ -62,6 +68,7 @@ export function defineSummarySpec({ groups, columns, only = {}, fields, wholeBel
       ? { fields: new Map(sortedFields.map(([group, names]) => [group, new Set(names)])) }
       : {}),
     ...(wholeBelowBytes !== undefined ? { wholeBelowBytes } : {}),
+    ...(requiredSet.length ? { requiredGroups: new Set(requiredSet) } : {}),
   };
 }
 
@@ -589,6 +596,16 @@ export async function readSummaryProjection(
     probeBytes: footerProbeBytes,
   });
   assertProjectionActive();
+  if (spec.requiredGroups?.size) {
+    const layout = summaryLayout(footer.metadata);
+    if (layout !== null) {
+      for (const group of spec.requiredGroups) {
+        if (!layout.some((rg) => rg.has(group))) {
+          return { parts: [], whole: false, cached: false, downloadedBytes: 0 };
+        }
+      }
+    }
+  }
   const plan = planSummary(footer, spec);
   if (plan.kind === "whole") {
     const knownTail = footer.tail;

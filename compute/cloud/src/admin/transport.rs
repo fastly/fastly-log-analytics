@@ -25,6 +25,7 @@ pub const PEER_TIMEOUT: Duration = Duration::from_secs(60);
 pub const STATE_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(2);
 pub const STATE_CAS_TIMEOUT: Duration = Duration::from_secs(8);
 pub const COMPACTION_DEAD_HEAL_MS: u64 = 180_000;
+pub const CRON_STATE_DEAD_HEAL_MS: u64 = 180_000;
 pub const REQUEST_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_API_ATTEMPTS: u8 = 4;
 const RETRY_AFTER_CAP: Duration = Duration::from_secs(30);
@@ -273,6 +274,144 @@ pub fn is_compaction_state(key: &str) -> bool {
         || crate::ingest::compaction::RUM_STATE_KEYS.contains(&key)
 }
 
+pub fn is_cron_state(key: &str) -> bool {
+    key == "cron:state"
+}
+
+pub fn cron_dead_heal_ready(coord: Option<&KvCoordState>, generation: &str, now_ms: u64) -> bool {
+    coord.is_some_and(|c| {
+        c.is_dead(generation)
+            && c.dead_since_ms > 0
+            && now_ms.saturating_sub(c.dead_since_ms) >= CRON_STATE_DEAD_HEAL_MS
+    })
+}
+
+fn merge_active_hold(
+    newer_active: Option<bool>,
+    newer_hold: u64,
+    newer_at_s: u64,
+    older_active: Option<bool>,
+    older_hold: u64,
+) -> (Option<bool>, u64) {
+    if older_hold > newer_hold && (older_hold > newer_at_s || newer_active.is_none()) {
+        (older_active.or(Some(true)), older_hold)
+    } else if newer_hold > older_hold {
+        (newer_active, newer_hold)
+    } else if newer_active.is_none() {
+        (older_active, older_hold)
+    } else {
+        (newer_active, newer_hold)
+    }
+}
+
+/// Monotonically merges two `cron:state` JSON payloads so stale-POP recovery preserves jobs,
+/// active hold windows, stage health, timestamps, and deduped run history.
+pub fn merge_cron_state_values(first: &Value, second: &Value) -> Value {
+    let first_ts = first["_kv_written_ms"].as_u64().unwrap_or(0);
+    let second_ts = second["_kv_written_ms"].as_u64().unwrap_or(0);
+    let (older_val, newer_val, newer_ts) = if first_ts > second_ts {
+        (second, first, first_ts)
+    } else {
+        (first, second, second_ts)
+    };
+    let written_ms = first_ts.max(second_ts);
+    let (Ok(older), Ok(newer)) = (
+        serde_json::from_value::<super::model::CronState>(older_val.clone()),
+        serde_json::from_value::<super::model::CronState>(newer_val.clone()),
+    ) else {
+        let mut out = if newer_val.is_object() {
+            newer_val.clone()
+        } else {
+            older_val.clone()
+        };
+        if written_ms > 0 && out.is_object() {
+            out["_kv_written_ms"] = written_ms.into();
+        }
+        return out;
+    };
+
+    let mut merged = newer.clone();
+    merged.last_tick = newer.last_tick.max(older.last_tick);
+    merged.last_bucket = newer.last_bucket.max(older.last_bucket);
+
+    if older.last_ingest_at > newer.last_ingest_at
+        || (older.last_ingest_at == newer.last_ingest_at && newer.last_ingest_service_id.is_none())
+    {
+        merged.last_ingest_at = older.last_ingest_at;
+        merged.last_ingest_service_id = older.last_ingest_service_id.clone();
+    }
+
+    if older.last_tick.unwrap_or(0) > newer.last_tick.unwrap_or(0) {
+        merged.maint_next = older.maint_next;
+        merged.maint_misses = older.maint_misses;
+        merged.rum_first = older.rum_first;
+    }
+
+    let mut jobs = older.jobs.clone();
+    jobs.merge(&newer.jobs);
+    merged.jobs = jobs;
+
+    let newer_at_s = newer.last_tick.unwrap_or(0).max(newer_ts / 1_000);
+    (merged.backfill_active, merged.backfill_hold_until) = merge_active_hold(
+        newer.backfill_active,
+        newer.backfill_hold_until,
+        newer_at_s,
+        older.backfill_active,
+        older.backfill_hold_until,
+    );
+    (
+        merged.delete_history_active,
+        merged.delete_history_hold_until,
+    ) = merge_active_hold(
+        newer.delete_history_active,
+        newer.delete_history_hold_until,
+        newer_at_s,
+        older.delete_history_active,
+        older.delete_history_hold_until,
+    );
+    if older.reconcile_hold_until > newer.reconcile_hold_until
+        && older.reconcile_hold_until > newer_at_s
+    {
+        merged.reconcile_next_at = older.reconcile_next_at;
+        merged.reconcile_hold_until = older.reconcile_hold_until;
+    }
+
+    for (stage, health) in older.stage_health {
+        let replace = merged
+            .stage_health
+            .get(&stage)
+            .is_none_or(|existing| health.last_run > existing.last_run);
+        if replace {
+            merged.stage_health.insert(stage, health);
+        }
+    }
+
+    let mut runs_by_id: BTreeMap<String, super::model::CronRun> = BTreeMap::new();
+    for run in older.runs.into_iter().chain(newer.runs) {
+        let replace = runs_by_id.get(&run.id).is_none_or(|existing| {
+            (&run.finished_at, &run.started_at) >= (&existing.finished_at, &existing.started_at)
+        });
+        if replace {
+            runs_by_id.insert(run.id.clone(), run);
+        }
+    }
+    let mut runs: Vec<_> = runs_by_id.into_values().collect();
+    runs.sort_by(|a, b| {
+        b.finished_at
+            .cmp(&a.finished_at)
+            .then_with(|| b.started_at.cmp(&a.started_at))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    runs.truncate(super::MAX_HISTORY_ENTRIES);
+    merged.runs = runs;
+
+    let mut out = serde_json::to_value(&merged).unwrap_or_else(|_| newer_val.clone());
+    if written_ms > 0 {
+        out["_kv_written_ms"] = written_ms.into();
+    }
+    out
+}
+
 pub fn is_direct_rest_cas_key(key: &str) -> bool {
     is_compaction_state(key)
         || key == "cron:state"
@@ -326,6 +465,34 @@ pub fn confirm_compaction_record_at(
         return Err("admin_state_confirmation_stale");
     }
     confirm_coordinated_record(api, local, coord)
+}
+
+pub fn confirm_cron_record_at(
+    api: Record,
+    local: Option<Record>,
+    coord: Option<&KvCoordState>,
+    now_ms: u64,
+) -> Result<Record, &'static str> {
+    let record = pick_fresher_record_for_coord(api, local.clone(), coord);
+    match confirm_coordinated_record(record.clone(), None, coord) {
+        Ok(confirmed) => Ok(confirmed),
+        Err("admin_state_confirmation_stale")
+            if cron_dead_heal_ready(coord, &record.generation, now_ms) =>
+        {
+            let mut value = record.value;
+            if let Some(local) = local.as_ref() {
+                value = merge_cron_state_values(&local.value, &value);
+            }
+            if let Some(last) = coord.and_then(|c| c.last_written_value.as_ref()) {
+                value = merge_cron_state_values(&value, last);
+            }
+            Ok(Record {
+                generation: record.generation,
+                value,
+            })
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Whether `admin_get`'s `admin_get_fresh` fallback should replace the local KV record (whose
@@ -384,6 +551,10 @@ pub fn allow_stale_pop_overwrite(
             && new_value["lease_id"]
                 .as_str()
                 .is_some_and(|id| !id.is_empty());
+    }
+    if is_cron_state(key) {
+        return now_ms.saturating_sub(dead_since_ms) >= CRON_STATE_DEAD_HEAL_MS
+            && new_value.is_object();
     }
     if let Some(last) = last_written {
         if now_ms.saturating_sub(dead_since_ms) < 2_000 {
@@ -2285,5 +2456,314 @@ mod tests {
             "100",
             120_000,
         ));
+    }
+
+    #[test]
+    fn cron_state_dead_gen_heals_after_threshold_for_412_and_missing_gen_header() {
+        let stale_api = super::Record {
+            generation: "100".into(),
+            value: serde_json::json!({
+                "last_tick": 100,
+                "last_bucket": 1,
+                "_kv_written_ms": 1_000,
+            }),
+        };
+        let live_local = super::Record {
+            generation: "150".into(),
+            value: serde_json::json!({
+                "last_tick": 120,
+                "last_bucket": 1,
+                "_kv_written_ms": 1_500,
+            }),
+        };
+
+        // 412 dead-gen path: live local wins before threshold; dead-only rejects until threshold.
+        let mut coord_412 = super::KvCoordState::default();
+        assert!(coord_412.record_dead("100", 1_000));
+        assert_eq!(
+            super::confirm_cron_record_at(
+                stale_api.clone(),
+                Some(live_local),
+                Some(&coord_412),
+                2_000,
+            )
+            .unwrap()
+            .generation,
+            "150"
+        );
+        assert_eq!(
+            super::confirm_cron_record_at(
+                stale_api.clone(),
+                Some(stale_api.clone()),
+                Some(&coord_412),
+                1_000 + super::CRON_STATE_DEAD_HEAL_MS - 1,
+            )
+            .err(),
+            Some("admin_state_confirmation_stale")
+        );
+        assert_eq!(
+            super::confirm_cron_record_at(
+                stale_api.clone(),
+                Some(stale_api.clone()),
+                Some(&coord_412),
+                1_000 + super::CRON_STATE_DEAD_HEAL_MS,
+            )
+            .unwrap()
+            .generation,
+            "100"
+        );
+        assert!(!super::allow_stale_pop_overwrite(
+            "cron:state",
+            None,
+            &stale_api.value,
+            Some("100"),
+            1_000,
+            "100",
+            1_000 + super::CRON_STATE_DEAD_HEAL_MS - 1,
+        ));
+        assert!(!super::allow_stale_pop_overwrite(
+            "cron:state",
+            None,
+            &serde_json::json!("not-an-object"),
+            Some("100"),
+            1_000,
+            "100",
+            1_000 + super::CRON_STATE_DEAD_HEAL_MS,
+        ));
+        assert!(super::allow_stale_pop_overwrite(
+            "cron:state",
+            None,
+            &stale_api.value,
+            Some("100"),
+            1_000,
+            "100",
+            1_000 + super::CRON_STATE_DEAD_HEAL_MS,
+        ));
+
+        // 200 without generation header: reconcile_local_lookup marks old gen dead with
+        // last_written_generation = None; must stay rejected during propagation window, then heal
+        // while preserving last_written_value fields.
+        let rest_val = serde_json::json!({
+            "last_tick": 250,
+            "last_bucket": 2,
+            "last_ingest_at": 240,
+            "last_ingest_service_id": "svc-1",
+            "backfill_active": true,
+            "backfill_hold_until": 500,
+            "_kv_written_ms": 5_000,
+        });
+        let mut coord_no_gen = super::KvCoordState::default();
+        coord_no_gen.record_rest_commit(5_000, rest_val, None);
+        let (_, _, mutated, needs_fresh) =
+            coord_no_gen.reconcile_local_lookup(&stale_api.generation, &stale_api.value);
+        assert!(mutated);
+        assert!(needs_fresh);
+        assert_eq!(coord_no_gen.last_written_generation, None);
+        assert_eq!(
+            super::confirm_cron_record_at(
+                stale_api.clone(),
+                Some(stale_api.clone()),
+                Some(&coord_no_gen),
+                5_000 + super::CRON_STATE_DEAD_HEAL_MS - 1,
+            )
+            .err(),
+            Some("admin_state_confirmation_stale")
+        );
+        let healed = super::confirm_cron_record_at(
+            stale_api.clone(),
+            Some(stale_api.clone()),
+            Some(&coord_no_gen),
+            5_000 + super::CRON_STATE_DEAD_HEAL_MS,
+        )
+        .unwrap();
+        assert_eq!(healed.generation, "100");
+        assert_eq!(healed.value["last_tick"], 250);
+        assert_eq!(healed.value["last_ingest_at"], 240);
+        assert_eq!(healed.value["backfill_active"], true);
+        assert_eq!(healed.value["backfill_hold_until"], 500);
+
+        // Older dead generation in dead_generations heals once threshold elapses past dead_since_ms.
+        assert!(coord_412.record_dead("150", 2_000));
+        assert_eq!(
+            super::confirm_cron_record_at(
+                stale_api.clone(),
+                Some(stale_api.clone()),
+                Some(&coord_412),
+                2_000 + super::CRON_STATE_DEAD_HEAL_MS - 1,
+            )
+            .err(),
+            Some("admin_state_confirmation_stale")
+        );
+        assert_eq!(
+            super::confirm_cron_record_at(
+                stale_api.clone(),
+                Some(stale_api),
+                Some(&coord_412),
+                2_000 + super::CRON_STATE_DEAD_HEAL_MS,
+            )
+            .unwrap()
+            .generation,
+            "100"
+        );
+    }
+
+    #[test]
+    fn merge_cron_state_values_preserves_holds_jobs_health_timestamps_and_deduped_runs() {
+        let make_run = |id: &str, finished_at: &str, outcome: &str| {
+            serde_json::json!({
+                "id": id,
+                "started_at": finished_at,
+                "finished_at": finished_at,
+                "duration_ms": 1000,
+                "outcome": outcome,
+                "trigger": "clock",
+                "actor": "clock",
+                "bucket": 1,
+                "service_id": "svc-1",
+                "listed_raw_files": 0,
+                "straggler_raw_files": 0,
+                "converted_raw_files": 0,
+                "deleted_raw_files": 0,
+                "rows_written": 0,
+                "bytes_written": 0,
+                "backend_requests_used": 1,
+                "fos_manifest_key": null,
+                "error": null
+            })
+        };
+
+        let mut older_runs = vec![
+            make_run("run-shared", "2026-01-01T00:01:00Z", "partial"),
+            make_run("run-old-only", "2026-01-01T00:02:00Z", "done"),
+        ];
+        for i in 0..35 {
+            older_runs.push(make_run(
+                &format!("run-a-{i:02}"),
+                &format!("2026-01-01T00:10:{i:02}Z"),
+                "idle",
+            ));
+        }
+        let mut newer_runs = vec![make_run("run-shared", "2026-01-01T00:05:00Z", "done")];
+        for i in 0..35 {
+            newer_runs.push(make_run(
+                &format!("run-b-{i:02}"),
+                &format!("2026-01-01T00:20:{i:02}Z"),
+                "idle",
+            ));
+        }
+
+        let older = serde_json::json!({
+            "_kv_written_ms": 1_000_000,
+            "last_tick": 1_100,
+            "last_bucket": 5,
+            "last_ingest_at": 1_090,
+            "last_ingest_service_id": "svc-1",
+            "maint_next": 3,
+            "maint_misses": 1,
+            "rum_first": true,
+            "backfill_active": true,
+            "backfill_hold_until": 1_400,
+            "delete_history_active": true,
+            "delete_history_hold_until": 1_050,
+            "reconcile_next_at": 0,
+            "reconcile_hold_until": 1_350,
+            "jobs": {
+                "ingest": {
+                    "last_run": 1_090,
+                    "last_success_period": 20,
+                    "last_success_period_s": 60,
+                    "last_productive": 1_080
+                },
+                "maint": {
+                    "last_run": 1_100,
+                    "last_status": "done"
+                }
+            },
+            "stage_health": {
+                "summary_bundle": {"outcome": "error", "last_run": 1_095, "last_error_code": "boom"},
+                "catalog_gc": {"outcome": "ok", "last_run": 1_050}
+            },
+            "runs": older_runs
+        });
+        let newer = serde_json::json!({
+            "_kv_written_ms": 1_050_000,
+            "last_tick": 1_050,
+            "last_bucket": 4,
+            "last_ingest_at": 1_020,
+            "last_ingest_service_id": "svc-2",
+            "maint_next": 1,
+            "maint_misses": 0,
+            "rum_first": false,
+            "backfill_active": false,
+            "backfill_hold_until": 0,
+            "delete_history_active": false,
+            "delete_history_hold_until": 0,
+            "reconcile_next_at": 5_000,
+            "reconcile_hold_until": 0,
+            "jobs": {
+                "ingest": {
+                    "last_run": 1_095,
+                    "last_success_period": 18,
+                    "last_success_period_s": 60,
+                    "last_productive": 1_000
+                },
+                "maint": {
+                    "last_run": 1_000,
+                    "last_status": "idle"
+                }
+            },
+            "stage_health": {
+                "summary_bundle": {"outcome": "ok", "last_run": 1_000},
+                "request_compact": {"outcome": "ok", "last_run": 1_040}
+            },
+            "runs": newer_runs
+        });
+
+        let merged = super::merge_cron_state_values(&older, &newer);
+        assert_eq!(merged["_kv_written_ms"], 1_050_000);
+        assert_eq!(merged["last_tick"], 1_100);
+        assert_eq!(merged["last_bucket"], 5);
+        assert_eq!(merged["last_ingest_at"], 1_090);
+        assert_eq!(merged["last_ingest_service_id"], "svc-1");
+        assert_eq!(merged["maint_next"], 3);
+        assert_eq!(merged["maint_misses"], 1);
+        assert_eq!(merged["rum_first"], true);
+        // Active backfill/reconcile holds preserved; expired delete_history hold not resurrected.
+        assert_eq!(merged["backfill_active"], true);
+        assert_eq!(merged["backfill_hold_until"], 1_400);
+        assert_eq!(merged["delete_history_active"], false);
+        assert_eq!(merged["delete_history_hold_until"], 0);
+        assert_eq!(merged["reconcile_next_at"], 0);
+        assert_eq!(merged["reconcile_hold_until"], 1_350);
+        // Jobs merged monotonically.
+        assert_eq!(merged["jobs"]["ingest"]["last_run"], 1_095);
+        assert_eq!(merged["jobs"]["ingest"]["last_success_period"], 20);
+        assert_eq!(merged["jobs"]["ingest"]["last_productive"], 1_080);
+        assert_eq!(merged["jobs"]["maint"]["last_run"], 1_100);
+        assert_eq!(merged["jobs"]["maint"]["last_status"], "done");
+        // Stage health keeps newest per stage and retains disjoint stages.
+        assert_eq!(merged["stage_health"]["summary_bundle"]["outcome"], "error");
+        assert_eq!(merged["stage_health"]["catalog_gc"]["outcome"], "ok");
+        assert_eq!(merged["stage_health"]["request_compact"]["outcome"], "ok");
+        // Runs capped at MAX_HISTORY_ENTRIES, newest first, and deduped when merged.
+        let runs = merged["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), super::super::MAX_HISTORY_ENTRIES);
+        assert_eq!(runs[0]["id"], "run-b-34");
+        let small_merged = super::merge_cron_state_values(
+            &serde_json::json!({
+                "runs": [
+                    make_run("run-shared", "2026-01-01T00:01:00Z", "partial"),
+                    make_run("run-old-only", "2026-01-01T00:02:00Z", "done")
+                ]
+            }),
+            &serde_json::json!({
+                "runs": [make_run("run-shared", "2026-01-01T00:05:00Z", "done")]
+            }),
+        );
+        let small_runs = small_merged["runs"].as_array().unwrap();
+        assert_eq!(small_runs.len(), 2);
+        assert_eq!(small_runs[0]["id"], "run-shared");
+        assert_eq!(small_runs[0]["outcome"], "done");
+        assert_eq!(small_runs[1]["id"], "run-old-only");
     }
 }

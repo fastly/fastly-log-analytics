@@ -9,7 +9,7 @@ import * as manifestModule from "./dashboard/manifest";
 import type { ManifestFile } from "./dashboard/manifest";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { MissingCloudFileError } from "./dashboard/file-errors";
-import { wholeFileIdentity } from "./dashboard/projected-read";
+import { resetSharedFooterCache, wholeFileIdentity } from "./dashboard/projected-read";
 import { editSummaryRows, withSummaryLayout } from "./dashboard/summary-layout-fixture";
 import { defineSummarySpec, readSummaryProjection, summaryProjectionLimits, type SummarySpec } from "./dashboard/summary-projection";
 import { fixtureSource, projectingSource } from "./dashboard/test-fixtures";
@@ -2428,5 +2428,282 @@ describe("security +status:<val> filtered_sec rollups", () => {
       () => {},
     );
     expect(manyRes[0].summary.groupsCut.has("filtered_sec/status:overview_bw")).toBe(true);
+  });
+
+  const buildLargeLayoutSummary = (groups: readonly string[]) => {
+    const padSize = 600 * 1024;
+    const rows = groups.map((g, idx) => ({
+      bundle: g,
+      bucket: new Date(Date.UTC(2027, 0, 18, 0, 0, 0)),
+      pivot: g === "pivot_totals" ? "status" : null,
+      pivot_value: null as string | null,
+      field: g === "dim_totals" ? "status:req_header_size" : g === "filtered_sec" ? "status:req_header_size" : null,
+      value: g === "dim_totals" ? "filtered_sec" : g === "filtered_sec" ? JSON.stringify(["200", "0-256B"]) : null,
+      truncated: g === "pivot_totals" || g === "dim_totals" ? false : null,
+      count: BigInt(1),
+      requests: BigInt(idx + 1),
+      payload: idx === 0 ? "x".repeat(padSize) : "y",
+    }));
+    return parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [
+        { key: "flp_summary", value: "3" },
+        { key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }) },
+      ],
+      columnData: [
+        { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+        { name: "bucket", type: "TIMESTAMP", data: rows.map((r) => r.bucket) },
+        { name: "pivot", type: "STRING", data: rows.map((r) => r.pivot) },
+        { name: "pivot_value", type: "STRING", data: rows.map((r) => r.pivot_value) },
+        { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+        { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+        { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+        { name: "count", type: "INT64", data: rows.map((r) => r.count) },
+        { name: "requests", type: "INT64", data: rows.map((r) => r.requests) },
+        { name: "payload", type: "STRING", data: rows.map((r) => r.payload) },
+      ],
+    });
+  };
+
+  function makeRangeTrackingSource(
+    cacheScope: string,
+    rawFiles: ManifestFile[],
+    sumFile: ManifestFile,
+    sumBytes: ArrayBuffer,
+    options: { onManifest?: () => Promise<void> } = {},
+  ) {
+    const net = { whole: [] as string[], ranges: [] as [number, number][] };
+    const writes: { key: string; identity: string; meta: string }[] = [];
+    const derived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const footerStart = sumBytes.byteLength - parquetMetadata(sumBytes).metadata_length - 8;
+    const source = {
+      cacheScope,
+      async fetchJson(url: string) {
+        const params = new URL(url, "http://x").searchParams;
+        if (params.get("view") === "summary") {
+          await options.onManifest?.();
+          return fixturePage([sumFile]);
+        }
+        const page = fixturePage(rawFiles);
+        if (params.get("summaries") === "1") {
+          await options.onManifest?.();
+          return { ...page, summary_files: [sumFile] };
+        }
+        return page;
+      },
+      async fetchFile(key: string) {
+        net.whole.push(key);
+        return { bytes: sumBytes.slice(0), cached: false };
+      },
+      async hasFile() {
+        return false;
+      },
+      async fetchRange(_file: ManifestFile, start: number, end: number) {
+        net.ranges.push([start, end]);
+        return sumBytes.slice(start, end);
+      },
+      async readDerivedFile(key: string, identity: string) {
+        const hit = derived.get(`${key}|${identity}`);
+        return hit ? { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) } : null;
+      },
+      async writeDerivedFile(key: string, identity: string, data: ArrayBuffer, meta: string) {
+        writes.push({ key, identity, meta });
+        derived.set(`${key}|${identity}`, { bytes: data.slice(0), meta });
+      },
+    };
+    const dataRanges = () => net.ranges.filter(([start, end]) => end !== sumBytes.byteLength && start < footerStart);
+    return { net, writes, source, dataRanges };
+  }
+
+  it("returns null from decodeSecuritySummary when parts is empty", async () => {
+    const spec = defineSummarySpec({
+      groups: ["filtered_sec", "dim_totals"],
+      columns: ["requests"],
+      requiredGroups: ["filtered_sec"],
+    });
+    expect(await decodeSecuritySummary([], spec)).toBeNull();
+  });
+
+  it("rejects pre-R4 hour and day bundles at the footer for +status filtered_sec and caches null to skip repeat probes", async () => {
+    const h0 = Date.UTC(2027, 0, 18, 0, 0, 0);
+    const h1 = h0 + HOUR;
+    const d1 = h0 + 24 * HOUR;
+    const preR4 = buildLargeLayoutSummary(["overview", "dims", "pivot_totals", "dim_totals"]);
+    expect(preR4.byteLength).toBeGreaterThan(512 * 1024);
+
+    for (const [label, key, endMs] of [
+      ["hour", "processed/summary_bundle/request/year=2027/month=01/day=18/hour_bundle=00-c1-n1-h1.parquet", h1],
+      ["day", "processed/summary_day_bundle/request/year=2027/month=01/day=18/day_bundle=18-c1-n1-d1.parquet", d1],
+    ] as const) {
+      clearSecurityRollupCache();
+      resetSharedFooterCache();
+      const rawFiles: ManifestFile[] = [
+        { key: `raw/${label}.parquet`, start: new Date(h0).toISOString(), end: new Date(endMs).toISOString(), size: 100, rows: 1 },
+      ];
+      const sumFile: ManifestFile = {
+        key,
+        start: new Date(h0).toISOString(),
+        end: new Date(endMs).toISOString(),
+        size: preR4.byteLength,
+        rows: 4,
+        kind: label,
+        sources: 1,
+        etag: `"pre-r4-${label}"`,
+      };
+      const tracked = makeRangeTrackingSource(`sec-pre-r4-${label}`, rawFiles, sumFile, preR4);
+      const body = {
+        start_time: new Date(h0).toISOString(),
+        end_time: new Date(endMs).toISOString(),
+        filters: STATUS_200,
+        sections: ["req_size_dist"] as SecuritySectionName[],
+      };
+
+      expect(await securityFromRollup(PATH, body, tracked.source)).toBeNull();
+      expect(tracked.net.whole).toEqual([]);
+      expect(tracked.dataRanges()).toEqual([]);
+      expect(tracked.writes.filter((w) => w.identity.includes("summary-proj-v2") || w.identity.includes("summary-whole-v2"))).toEqual([]);
+      const footerReadsAfterFirst = tracked.net.ranges.length;
+      expect(footerReadsAfterFirst).toBeGreaterThan(0);
+
+      // Even after clearing the shared footer cache, decoded null prevents a repeat footer probe.
+      resetSharedFooterCache();
+      expect(await securityFromRollup(PATH, body, tracked.source)).toBeNull();
+      expect(tracked.net.ranges).toHaveLength(footerReadsAfterFirst);
+    }
+  });
+
+  it("intersects requiredGroups in mergeSummarySpecs so filtered + unfiltered batches never reject unfiltered callers", async () => {
+    const h0 = Date.UTC(2027, 0, 18, 0, 0, 0);
+    const h1 = h0 + HOUR;
+    const preR4 = buildLargeLayoutSummary(["overview", "dims", "dim_totals"]);
+    const rawFiles: ManifestFile[] = [
+      { key: "raw/merge.parquet", start: new Date(h0).toISOString(), end: new Date(h1).toISOString(), size: 100, rows: 1 },
+    ];
+    const sumFile: ManifestFile = {
+      key: "processed/summary_bundle/request/year=2027/month=01/day=18/hour_bundle=00-c1-n1-h2.parquet",
+      start: new Date(h0).toISOString(),
+      end: new Date(h1).toISOString(),
+      size: preR4.byteLength,
+      rows: 3,
+      kind: "hour",
+      sources: 1,
+      etag: '"merge-pre-r4"',
+    };
+
+    const filteredSpec = defineSummarySpec({
+      groups: ["filtered_sec", "dim_totals"],
+      columns: ["requests"],
+      requiredGroups: ["filtered_sec"],
+      wholeBelowBytes: 512 * 1024,
+    });
+    const unfilteredSpec = defineSummarySpec({
+      groups: ["overview"],
+      columns: ["requests"],
+      wholeBelowBytes: 512 * 1024,
+    });
+
+    // Mixed batch: filtered + unfiltered -> intersection is empty, so unfiltered caller succeeds.
+    clearSecurityRollupCache();
+    resetSharedFooterCache();
+    const mixed = makeRangeTrackingSource("merge-mixed", rawFiles, sumFile, preR4);
+    const [a, b] = await Promise.all([
+      querySecurityRollup(mixed.source, { fromMs: h0, toMs: h1, spec: filteredSpec }),
+      querySecurityRollup(mixed.source, { fromMs: h0, toMs: h1, spec: unfilteredSpec }),
+    ]);
+    expect(a).not.toBeNull();
+    expect(b).not.toBeNull();
+    expect(mixed.dataRanges().length).toBeGreaterThan(0);
+
+    // Filtered + filtered batch: intersection retains "filtered_sec", rejecting at the footer.
+    clearSecurityRollupCache();
+    resetSharedFooterCache();
+    const filteredSpec2 = defineSummarySpec({
+      groups: ["filtered_sec", "dim_totals"],
+      columns: ["requests", "count"],
+      requiredGroups: ["filtered_sec"],
+      wholeBelowBytes: 512 * 1024,
+    });
+    const bothFiltered = makeRangeTrackingSource("merge-both-filtered", rawFiles, sumFile, preR4);
+    const [c, d] = await Promise.all([
+      querySecurityRollup(bothFiltered.source, { fromMs: h0, toMs: h1, spec: filteredSpec }),
+      querySecurityRollup(bothFiltered.source, { fromMs: h0, toMs: h1, spec: filteredSpec2 }),
+    ]);
+    expect(c).toBeNull();
+    expect(d).toBeNull();
+    expect(bothFiltered.dataRanges()).toEqual([]);
+  });
+
+  it("treats fewer/no requiredGroups as covering more in specCovers, not vice versa", async () => {
+    const h0 = Date.UTC(2027, 0, 18, 0, 0, 0);
+    const h1 = h0 + HOUR;
+    const preR4 = buildLargeLayoutSummary(["overview", "dims", "dim_totals"]);
+    const rawFiles: ManifestFile[] = [
+      { key: "raw/cover.parquet", start: new Date(h0).toISOString(), end: new Date(h1).toISOString(), size: 100, rows: 1 },
+    ];
+    const sumFile: ManifestFile = {
+      key: "processed/summary_bundle/request/year=2027/month=01/day=18/hour_bundle=00-c1-n1-h3.parquet",
+      start: new Date(h0).toISOString(),
+      end: new Date(h1).toISOString(),
+      size: preR4.byteLength,
+      rows: 3,
+      kind: "hour",
+      sources: 1,
+      etag: '"cover-pre-r4"',
+    };
+
+    const reqSpec = defineSummarySpec({
+      groups: ["overview", "filtered_sec", "dim_totals"],
+      columns: ["requests"],
+      requiredGroups: ["filtered_sec"],
+      wholeBelowBytes: 512 * 1024,
+    });
+    const unreqSpec = defineSummarySpec({
+      groups: ["overview", "filtered_sec", "dim_totals"],
+      columns: ["requests"],
+      wholeBelowBytes: 512 * 1024,
+    });
+
+    // In-flight WITH requiredGroups must NOT cover a later caller WITHOUT requiredGroups.
+    clearSecurityRollupCache();
+    resetSharedFooterCache();
+    let releaseManifest!: () => void;
+    const gateA = new Promise<void>((resolve) => {
+      releaseManifest = resolve;
+    });
+    const trackedA = makeRangeTrackingSource("cover-req-first", rawFiles, sumFile, preR4, {
+      onManifest: () => gateA,
+    });
+    const pReq = querySecurityRollup(trackedA.source, { fromMs: h0, toMs: h1, spec: reqSpec });
+    await Promise.resolve();
+    await Promise.resolve();
+    const pUnreq = querySecurityRollup(trackedA.source, { fromMs: h0, toMs: h1, spec: unreqSpec });
+    await Promise.resolve();
+    await Promise.resolve();
+    releaseManifest();
+    const [resReq, resUnreq] = await Promise.all([pReq, pUnreq]);
+    expect(resReq).toBeNull();
+    expect(resUnreq).not.toBeNull();
+
+    // In-flight WITHOUT requiredGroups DOES cover a later caller WITH requiredGroups.
+    clearSecurityRollupCache();
+    resetSharedFooterCache();
+    let releaseManifestB!: () => void;
+    const gateB = new Promise<void>((resolve) => {
+      releaseManifestB = resolve;
+    });
+    const trackedB = makeRangeTrackingSource("cover-unreq-first", rawFiles, sumFile, preR4, {
+      onManifest: () => gateB,
+    });
+    const pUnreqFirst = querySecurityRollup(trackedB.source, { fromMs: h0, toMs: h1, spec: unreqSpec });
+    await Promise.resolve();
+    await Promise.resolve();
+    const pReqSecond = querySecurityRollup(trackedB.source, { fromMs: h0, toMs: h1, spec: reqSpec });
+    await Promise.resolve();
+    await Promise.resolve();
+    releaseManifestB();
+    const [resUnreqFirst, resReqSecond] = await Promise.all([pUnreqFirst, pReqSecond]);
+    expect(resUnreqFirst).not.toBeNull();
+    expect(resReqSecond).toBe(resUnreqFirst);
   });
 });

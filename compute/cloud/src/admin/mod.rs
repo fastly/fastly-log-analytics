@@ -2824,7 +2824,7 @@ fn run_step(
 pub const CLOCK_INTERVAL_S: u64 = 1;
 /// The `bucket` label on cron_runs rows: two-minute buckets, as before the 1 s dispatcher.
 pub const ROW_BUCKET_S: u64 = 120;
-const MAX_HISTORY_ENTRIES: usize = 50;
+pub(super) const MAX_HISTORY_ENTRIES: usize = 50;
 
 pub fn rfc3339_from_secs(seconds: u64) -> String {
     compute_common::runtime::rfc3339_from_secs(seconds)
@@ -3000,38 +3000,44 @@ fn save_cron_state(
     mut state: CronState,
     apply: impl Fn(&mut CronState, bool),
 ) -> Result<CronState, String> {
-    apply(&mut state, false);
-    let state_value = serde_json::to_value(&state).map_err(|_| String::from("cron_encode"))?;
-    let saved = runtime.admin_cas(
-        "cron:state",
-        cron_record.map(|r| r.generation.as_str()),
-        &state_value,
-    )?;
-    if !saved {
-        let latest = match runtime
-            .secret("fastly_token")
-            .ok()
-            .flatten()
-            .filter(|t| !t.is_empty())
-        {
-            Some(token) => runtime.admin_get_fresh("cron:state", &token)?,
-            None => runtime.admin_get("cron:state")?,
-        };
-        if let Some(latest) = latest {
-            let mut merged: CronState = serde_json::from_value(latest.value).unwrap_or_default();
-            apply(&mut merged, true);
-            let merged_val =
-                serde_json::to_value(&merged).map_err(|_| String::from("cron_encode"))?;
-            let saved = runtime.admin_cas("cron:state", Some(&latest.generation), &merged_val);
-            if saved != Ok(true) {
-                let error = saved.err().unwrap_or_else(|| "cron_state_conflict".into());
-                runtime.admin_event(json!({"event": "cron.state_save_failed", "error": error}));
-                return Err(error);
+    let result = (|| -> Result<CronState, String> {
+        apply(&mut state, false);
+        let state_value = serde_json::to_value(&state).map_err(|_| String::from("cron_encode"))?;
+        let saved = runtime.admin_cas(
+            "cron:state",
+            cron_record.map(|r| r.generation.as_str()),
+            &state_value,
+        )?;
+        if !saved {
+            let latest = match runtime
+                .secret("fastly_token")
+                .ok()
+                .flatten()
+                .filter(|t| !t.is_empty())
+            {
+                Some(token) => runtime.admin_get_fresh("cron:state", &token)?,
+                None => runtime.admin_get("cron:state")?,
+            };
+            if let Some(latest) = latest {
+                let mut merged: CronState =
+                    serde_json::from_value(latest.value).unwrap_or_default();
+                apply(&mut merged, true);
+                let merged_val =
+                    serde_json::to_value(&merged).map_err(|_| String::from("cron_encode"))?;
+                let saved = runtime.admin_cas("cron:state", Some(&latest.generation), &merged_val);
+                if saved != Ok(true) {
+                    let error = saved.err().unwrap_or_else(|| "cron_state_conflict".into());
+                    return Err(error);
+                }
+                state = merged;
             }
-            state = merged;
         }
+        Ok(state)
+    })();
+    if let Err(ref error) = result {
+        runtime.admin_event(json!({"event": "cron.state_save_failed", "error": error}));
     }
-    Ok(state)
+    result
 }
 
 /// Stages the clock tick runs in its own execution, in budget-priority order. Maintenance
@@ -3900,7 +3906,7 @@ fn finish_tick_run(
             metrics["scope"] = "tick_end".into();
             runtime.admin_event(json!({
                 "event": "cron.execution", "run_id": run_id, "root_run_id": run_id,
-                "status": "error", "execution_metrics": metrics,
+                "status": "error", "error": error.to_string(), "execution_metrics": metrics,
             }));
             return Err(error);
         }
@@ -4953,6 +4959,7 @@ fn dispatch(
         .collect();
     rows.extend(stage_rows);
     rows.extend(compact_rows);
+    let mut has_cron_row = false;
     if let Some((_, row)) = rows
         .iter_mut()
         .find(|(kind, _)| *kind == WritableLogKind::CronRuns)
@@ -4990,7 +4997,7 @@ fn dispatch(
         row["cache_replaces"] = (base_replaces + idle.0 + if shield { 2 } else { 0 }).into();
         let base_purges = row["purges"].as_u64().unwrap_or(0);
         row["purges"] = (base_purges + u64::from(converted_raw_files > 0)).into();
-        carried.set(true);
+        has_cron_row = true;
     }
     if !defer_kv_writes {
         for deferred in &deferred_idle {
@@ -5013,6 +5020,8 @@ fn dispatch(
                 .outbox_error
         {
             runtime.admin_event(json!({"event": "log.outbox_error", "error": error}));
+        } else if has_cron_row {
+            carried.set(true);
         }
         backend_requests_used += 1;
     }
@@ -5051,6 +5060,9 @@ fn dispatch(
                 row,
                 extra_rows: cron_rows.collect(),
             });
+            if has_cron_row {
+                carried.set(true);
+            }
         }
         cron_state
             .runs
@@ -5276,6 +5288,7 @@ pub struct CronAuditSnapshot {
     /// log periods behind it; null without an installed service.
     pub clock: Value,
     pub bundle_health: Option<crate::ingest::bundle::BundleHealth>,
+    pub cron_state_error: Option<String>,
 }
 
 impl CronAuditSnapshot {
@@ -5293,6 +5306,25 @@ pub struct HeaderBadgeSnapshot {
     pub latest_run_finished_at: Option<String>,
     pub last_rum_sync_at: Option<String>,
     pub bundle_health_status: Option<String>,
+    pub cron_state_error: Option<String>,
+}
+
+fn load_cron_state(runtime: &impl Runtime) -> (CronState, Option<String>) {
+    match runtime.admin_get("cron:state") {
+        Ok(None) => (CronState::default(), None),
+        Ok(Some(record)) => match serde_json::from_value(record.value) {
+            Ok(state) => (state, None),
+            Err(_) => {
+                let err = "cron_state_invalid".to_owned();
+                runtime.admin_event(json!({"event": "cron.state_read_failed", "error": err}));
+                (CronState::default(), Some(err))
+            }
+        },
+        Err(err) => {
+            runtime.admin_event(json!({"event": "cron.state_read_failed", "error": err}));
+            (CronState::default(), Some(err))
+        }
+    }
 }
 
 fn rum_last_run(rum: &schedule::JobState, active_service_id: Option<&str>) -> Option<u64> {
@@ -5348,12 +5380,7 @@ pub fn header_badge_snapshot(
     runtime: &impl Runtime,
     active_service: Option<&Service>,
 ) -> HeaderBadgeSnapshot {
-    let cron_state: CronState = runtime
-        .admin_get("cron:state")
-        .ok()
-        .flatten()
-        .and_then(|r| serde_json::from_value(r.value).ok())
-        .unwrap_or_default();
+    let (cron_state, cron_state_error) = load_cron_state(runtime);
     let cached_sched = runtime
         .on_log_shield()
         .then(|| schedule::peek(runtime, schedule::SCHED_KEY))
@@ -5392,16 +5419,12 @@ pub fn header_badge_snapshot(
         latest_run_finished_at,
         last_rum_sync_at,
         bundle_health_status,
+        cron_state_error,
     }
 }
 
 pub fn cron_audit_snapshot(runtime: &impl Runtime) -> CronAuditSnapshot {
-    let cron_state: CronState = runtime
-        .admin_get("cron:state")
-        .ok()
-        .flatten()
-        .and_then(|r| serde_json::from_value(r.value).ok())
-        .unwrap_or_default();
+    let (cron_state, cron_state_error) = load_cron_state(runtime);
 
     let (svc_rec, active_service) = load_installed_service(runtime)
         .map(|(rec, svc, _)| (rec, svc))
@@ -5470,6 +5493,7 @@ pub fn cron_audit_snapshot(runtime: &impl Runtime) -> CronAuditSnapshot {
         schedules,
         clock,
         bundle_health,
+        cron_state_error,
     }
 }
 
@@ -5508,11 +5532,10 @@ fn project_service_audit(svc_rec: Option<Record>) -> Vec<Value> {
 }
 
 pub fn last_ingest_at(runtime: &impl Runtime, service_id: Option<&str>) -> Option<String> {
-    let state: CronState = runtime
-        .admin_get("cron:state")
-        .ok()
-        .flatten()
-        .and_then(|r| serde_json::from_value(r.value).ok())?;
+    let (state, err) = load_cron_state(runtime);
+    if err.is_some() {
+        return None;
+    }
     ingest_time(&state, service_id?)
 }
 
@@ -7260,5 +7283,409 @@ mod audit_outbox_tests {
             flush_wake_at(now, "idle", false, false, Some(now + 180), 300),
             now + 180
         );
+    }
+
+    #[test]
+    fn save_cron_state_logs_failure_before_returning_error() {
+        use std::cell::RefCell;
+
+        struct FailRt {
+            cas_result: Result<bool, String>,
+            fresh_result: Result<Option<Record>, String>,
+            events: RefCell<Vec<Value>>,
+        }
+        impl crate::setup::SetupStores for FailRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for FailRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, key: &str) -> Result<Option<String>, String> {
+                Ok((key == "fastly_token").then(|| "tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_766_533_320
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, _: &str) -> Result<Option<Record>, String> {
+                Ok(None)
+            }
+            fn admin_get_fresh(&self, _: &str, _: &str) -> Result<Option<Record>, String> {
+                self.fresh_result.clone()
+            }
+            fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
+                self.cas_result.clone()
+            }
+            fn admin_api(&self, _: ApiRequest<'_>) -> Result<ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_api_raw(&self, _: ApiRawRequest<'_>) -> Result<ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_fos(&self, _: FosRequest<'_>) -> Result<FosResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_event(&self, event: Value) {
+                self.events.borrow_mut().push(event);
+            }
+        }
+
+        let stale = Record {
+            generation: "1".into(),
+            value: serde_json::to_value(CronState::default()).unwrap(),
+        };
+
+        let rt_cas_err = FailRt {
+            cas_result: Err("admin_state_cas_confirm_failed".into()),
+            fresh_result: Ok(None),
+            events: RefCell::new(Vec::new()),
+        };
+        assert_eq!(
+            save_cron_state(&rt_cas_err, Some(&stale), CronState::default(), |_, _| {})
+                .unwrap_err(),
+            "admin_state_cas_confirm_failed"
+        );
+        assert!(rt_cas_err.events.borrow().iter().any(|e| {
+            e["event"] == "cron.state_save_failed" && e["error"] == "admin_state_cas_confirm_failed"
+        }));
+
+        let rt_fresh_err = FailRt {
+            cas_result: Ok(false),
+            fresh_result: Err("admin_state_confirmation_stale".into()),
+            events: RefCell::new(Vec::new()),
+        };
+        assert_eq!(
+            save_cron_state(&rt_fresh_err, Some(&stale), CronState::default(), |_, _| {})
+                .unwrap_err(),
+            "admin_state_confirmation_stale"
+        );
+        assert!(rt_fresh_err.events.borrow().iter().any(|e| {
+            e["event"] == "cron.state_save_failed" && e["error"] == "admin_state_confirmation_stale"
+        }));
+    }
+
+    #[test]
+    fn cron_snapshots_and_tick_error_surface_cron_state_errors() {
+        use std::cell::RefCell;
+
+        struct ErrorCronRt {
+            cron_get: Result<Option<Record>, String>,
+            events: RefCell<Vec<Value>>,
+        }
+        impl crate::setup::SetupStores for ErrorCronRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for ErrorCronRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_766_533_320
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                match key {
+                    "cron:state" => self.cron_get.clone(),
+                    "admin:install" => Ok(Some(Record {
+                        generation: "1".into(),
+                        value: json!({"service_id": "svc", "fence": 0}),
+                    })),
+                    "svc:svc" => Ok(Some(Record {
+                        generation: "1".into(),
+                        value: serde_json::to_value(service()).unwrap(),
+                    })),
+                    _ => Ok(None),
+                }
+            }
+            fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
+                Ok(false)
+            }
+            fn admin_api(&self, _: ApiRequest<'_>) -> Result<ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_api_raw(&self, _: ApiRawRequest<'_>) -> Result<ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_fos(&self, _: FosRequest<'_>) -> Result<FosResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_event(&self, event: Value) {
+                self.events.borrow_mut().push(event);
+            }
+        }
+
+        let empty_rt = ErrorCronRt {
+            cron_get: Ok(None),
+            events: RefCell::new(Vec::new()),
+        };
+        let empty_audit = cron_audit_snapshot(&empty_rt);
+        assert_eq!(empty_audit.cron_state_error, None);
+        assert!(empty_audit.runs.is_empty());
+        let empty_badge = header_badge_snapshot(&empty_rt, Some(&service()));
+        assert_eq!(empty_badge.cron_state_error, None);
+        assert!(empty_rt.events.borrow().is_empty());
+
+        let err_rt = ErrorCronRt {
+            cron_get: Err("admin_state_confirmation_stale".into()),
+            events: RefCell::new(Vec::new()),
+        };
+        let err_audit = cron_audit_snapshot(&err_rt);
+        assert_eq!(
+            err_audit.cron_state_error.as_deref(),
+            Some("admin_state_confirmation_stale")
+        );
+        assert!(err_audit.runs.is_empty());
+        let err_badge = header_badge_snapshot(&err_rt, Some(&service()));
+        assert_eq!(
+            err_badge.cron_state_error.as_deref(),
+            Some("admin_state_confirmation_stale")
+        );
+        assert_eq!(last_ingest_at(&err_rt, Some("svc")), None);
+        assert!(err_rt.events.borrow().iter().any(|e| {
+            e["event"] == "cron.state_read_failed" && e["error"] == "admin_state_confirmation_stale"
+        }));
+
+        let tick_err = finish_tick_run(
+            &err_rt,
+            "clock",
+            "clock",
+            std::time::Instant::now(),
+            1_766_533_320,
+            "cron-err-1".into(),
+            false,
+            (5, 25),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            tick_err,
+            TickError::Other("admin_state_confirmation_stale".into())
+        );
+        assert!(err_rt.events.borrow().iter().any(|e| {
+            e["event"] == "cron.execution"
+                && e["status"] == "error"
+                && e["error"] == "admin_state_confirmation_stale"
+        }));
+    }
+
+    #[test]
+    fn dispatch_only_marks_carried_when_outbox_flush_succeeds() {
+        use std::cell::{Cell, RefCell};
+
+        struct OutboxRt {
+            fail_outbox: bool,
+            fail_cron_save: bool,
+            kv: RefCell<BTreeMap<String, (String, Value)>>,
+            next_gen: Cell<u64>,
+        }
+        impl crate::setup::SetupStores for OutboxRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for OutboxRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0x33; 32])
+            }
+            fn now(&self) -> u64 {
+                1_700_000_000
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                Ok(self.kv.borrow().get(key).map(|(generation, value)| Record {
+                    generation: generation.clone(),
+                    value: value.clone(),
+                }))
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                if self.fail_outbox && key.starts_with("logq_") {
+                    return Err("admin_state_write_failed".into());
+                }
+                if self.fail_cron_save && key == "cron:state" {
+                    return Err("admin_state_confirmation_stale".into());
+                }
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|(g, _)| g.as_str()) != generation {
+                    return Ok(false);
+                }
+                self.next_gen.set(self.next_gen.get() + 1);
+                kv.insert(key.into(), (self.next_gen.get().to_string(), value.clone()));
+                Ok(true)
+            }
+            fn admin_cas_raw(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                body: &str,
+            ) -> Result<bool, String> {
+                if self.fail_outbox && key.starts_with("logq_") {
+                    return Err("admin_state_write_failed".into());
+                }
+                let mut kv = self.kv.borrow_mut();
+                if kv.get(key).map(|(g, _)| g.as_str()) != generation {
+                    return Ok(false);
+                }
+                self.next_gen.set(self.next_gen.get() + 1);
+                kv.insert(
+                    key.into(),
+                    (self.next_gen.get().to_string(), Value::String(body.into())),
+                );
+                Ok(true)
+            }
+            fn admin_api(&self, _: ApiRequest<'_>) -> Result<ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_api_raw(&self, _: ApiRawRequest<'_>) -> Result<ApiResponse, String> {
+                Err("unused".into())
+            }
+            fn admin_fos(&self, _: FosRequest<'_>) -> Result<FosResponse, String> {
+                Ok(FosResponse {
+                    status: 200,
+                    body: b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                        .to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+        }
+
+        let make_rt = |fail_outbox: bool, fail_cron_save: bool| {
+            let mut cron = CronState {
+                backfill_active: Some(false),
+                ..Default::default()
+            };
+            cron.jobs.raw_delete.last_run = Some(1_700_000_000);
+            cron.jobs.maint.last_run = Some(1_700_000_000);
+            let mut kv = BTreeMap::new();
+            kv.insert(
+                "admin:install".into(),
+                ("1".into(), json!({"service_id": "svc", "fence": 0})),
+            );
+            kv.insert(
+                "svc:svc".into(),
+                ("1".into(), serde_json::to_value(service()).unwrap()),
+            );
+            kv.insert(
+                "cron:state".into(),
+                ("1".into(), serde_json::to_value(cron).unwrap()),
+            );
+            OutboxRt {
+                fail_outbox,
+                fail_cron_save,
+                kv: RefCell::new(kv),
+                next_gen: Cell::new(1),
+            }
+        };
+
+        // Outbox flush failed: CronRuns row was not persisted, so carried stays false.
+        let failed_outbox = make_rt(true, true);
+        let carried_outbox_err = std::cell::Cell::new(false);
+        assert!(dispatch(
+            &failed_outbox,
+            "clock",
+            "clock",
+            "cron-o-1",
+            false,
+            (5, 25),
+            &carried_outbox_err,
+            None,
+            std::time::Instant::now(),
+        )
+        .is_err());
+        assert!(!carried_outbox_err.get());
+
+        // Outbox flush succeeded before cron:state save failed: CronRuns row already carries idle,
+        // so carried is true to avoid double-counting on schedule::release.
+        let ok_outbox = make_rt(false, true);
+        let carried_save_err = std::cell::Cell::new(false);
+        assert!(dispatch(
+            &ok_outbox,
+            "clock",
+            "clock",
+            "cron-o-2",
+            false,
+            (5, 25),
+            &carried_save_err,
+            None,
+            std::time::Instant::now(),
+        )
+        .is_err());
+        assert!(carried_save_err.get());
     }
 }
