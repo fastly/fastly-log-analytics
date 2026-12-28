@@ -10,9 +10,8 @@ use super::{
         OPEN_BUNDLE_MAX_NEW, OPEN_BUNDLE_MIN, QUARTER_S, RETIRE_GRACE_S, REVISIT_INTERVAL_S,
         REVISIT_S, RUM_OPEN_BUNDLE_MIN, RUM_STATE_KEY, RUM_TABLE, SMALL_MAX_SOURCES,
         SMALL_OPEN_BUNDLE_MAX_NEW, STAGE_CALL_RESERVE, STAGE_VCPU_RESERVE_MS, STATE_KEY,
-        SUB_BUNDLE_MIN, SUB_MIN_WINDOWS, TABLE, TREE_FINISH_VCPU_STOP_MS,
-        TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE,
-        WRITE_VCPU_STOP_MS,
+        SUB_MIN_WINDOWS, TABLE, TREE_FINISH_VCPU_STOP_MS, TREE_FOLD_SWITCH_PARTIAL_BYTES,
+        VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
     },
     merge::{Acc, Fold},
     partial_io::{
@@ -2575,10 +2574,6 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     if let Some(map) = open_partials.as_deref_mut() {
                         map.remove(&hour);
                     }
-                    if committed.len() >= SUB_BUNDLE_MIN {
-                        return self
-                            .maybe_build_sub_bundle::<A>(state, hour, &folder, &committed, None);
-                    }
                     return Ok(Step::Done);
                 }
                 // Reuse an empty partial list observed earlier in this same bundle_stage pass;
@@ -2654,9 +2649,6 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             state.open_capped.remove(&hour);
             if let Some(map) = open_partials.as_deref_mut() {
                 map.remove(&hour);
-            }
-            if windows.len() >= SUB_BUNDLE_MIN {
-                return self.maybe_build_sub_bundle::<A>(state, hour, &folder, &windows, None);
             }
             return Ok(Step::Done);
         }
@@ -2878,14 +2870,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         let is_sub_eligible = A::supports_tree_fold();
         let sub_windows_snapshot = is_sub_eligible.then(|| windows.clone());
         let sub_folder_base = folder.clone();
-        let open_capped_or_large = is_sub_eligible
+        let open_capped = is_sub_eligible
             && (state.open_capped.contains_key(&hour)
                 || partials.iter().any(|k| {
                     parse_name(k).is_some_and(|n| n.kind == NameKind::Partial)
                         && (has_multipart_partial(k, &partials)
                             || linear_partial_bytes(k, &partial_sizes) >= PARTIAL_PART_LIMIT as u64)
-                })
-                || windows.len() >= SUB_BUNDLE_MIN);
+                }));
         let step = self.build_with_sizes_inner::<A>(
             Job {
                 sources: windows,
@@ -2924,9 +2915,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 check.pending_cache.push((hour, entry));
             }
         }
-        if matches!(step, Step::Done)
-            && (open_capped_or_large || state.open_capped.contains_key(&hour))
-        {
+        if matches!(step, Step::Done) && (open_capped || state.open_capped.contains_key(&hour)) {
             if let Some(all_windows) = sub_windows_snapshot {
                 return self.maybe_build_sub_bundle::<A>(
                     state,
