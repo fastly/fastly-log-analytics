@@ -1487,3 +1487,112 @@ describe("valueFromRollup", () => {
     expect(src.log.files.some((key) => partialWindows.some((f) => f.key === key))).toBe(true);
   });
 });
+
+describe("round 9 value epsilon coverage and sampling propagation", () => {
+  const makeNetResult = (
+    tlsSamples: number,
+    ipv6Samples: number,
+    opts: { unsampled?: boolean; minSampleProb?: number } = {},
+  ): RollupResult => ({
+    rollup: {
+      dims: new Map(),
+      series: new Map(),
+      seriesStepMs: 300_000,
+      fields: new Map([
+        ["tls", new Map([["TLSv1.3", tlsSamples]])],
+        ["is_ipv6", new Map([["true", ipv6Samples]])],
+      ]),
+      truncated: new Set(),
+      present: new Set(opts.unsampled === false ? [] : ["ins_source/!sampling:unsampled_v2"]),
+      overview: {
+        requests: 10,
+        totalBandwidth: 1000,
+        threatsBlocked: 0,
+        hitElapsedSum: 0,
+        hitElapsedCount: 0,
+        missElapsedSum: 0,
+        missElapsedCount: 0,
+        cacheV2Requests: 10,
+      },
+      ...(opts.minSampleProb !== undefined ? { minSampleProb: opts.minSampleProb } : {}),
+    },
+    dataFromMs: T0,
+    dataThroughMs: T1,
+  });
+
+  it("uses epsilon for tls_pct and ipv6_pct, keeps VALUE_UNSAMPLED_COVERAGE strict, and propagates sampling", async () => {
+    const req = {
+      start_time: new Date(T0).toISOString(),
+      end_time: new Date(T1).toISOString(),
+      sections: ["network"],
+      chart_interval: "1 day",
+    };
+    const within = valueSummaryFromRollup(makeNetResult(10 - 5e-10, 10 - 5e-10, { minSampleProb: 0.25 }), req)!;
+    expect(within.network?.tls_pct).toBe(100);
+    expect(within.network?.ipv6_pct).toBe(100);
+    expect((within as { sampling?: unknown }).sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+
+    const noUnsampled = valueSummaryFromRollup(makeNetResult(10 - 5e-10, 10 - 5e-10, { unsampled: false }), req)!;
+    expect(noUnsampled.network?.tls_pct).toBe(100);
+    expect(noUnsampled.network?.ipv6_pct).toBeNull();
+    expect((noUnsampled as { sampling?: unknown }).sampling).toBeUndefined();
+
+    const outside = valueSummaryFromRollup(makeNetResult(9.99, 9.99), req)!;
+    expect(outside.network?.tls_pct).toBeNull();
+    expect(outside.network?.ipv6_pct).toBeNull();
+
+    // Filtered status network path also uses epsilon, keeps VALUE_UNSAMPLED_COVERAGE strict, and propagates sampling.
+    const w0 = FIXTURES.network.files("window")[0];
+    const startMs = Date.parse(w0.start);
+    const k200 = (dim: string) => JSON.stringify(["200", dim]);
+    const filteredBuf = parquetWriteBuffer({
+      kvMetadata: [
+        { key: "flp_summary", value: "4" },
+        { key: "flp_summary_min_sample_prob", value: "0.4" },
+        { key: "flp_summary_weights_exact", value: "1" },
+      ],
+      columnData: [
+        { name: "bundle", type: "STRING", data: [
+          "dim_totals", "dim_totals", "dim_totals", "dim_totals",
+          "filtered_value", "filtered_value", "filtered_value",
+        ] },
+        { name: "bucket", type: "TIMESTAMP", data: Array.from({ length: 7 }, () => new Date(startMs)) },
+        { name: "field", type: "STRING", data: [
+          "!sampling:unsampled_v2", "status:proto", "status:tls", "status:is_ipv6",
+          "status:proto", "status:tls", "status:is_ipv6",
+        ] },
+        { name: "value", type: "STRING", data: [
+          "ins_source", "filtered_value", "filtered_value", "filtered_value",
+          k200(""), k200("true"), k200("true"),
+        ] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, false, false, null, null, null] },
+        { name: "requests", type: "DOUBLE", data: [0, 0, 0, 0, 10, 10 - 5e-10, 10 - 5e-10] },
+        { name: "cache_state_v2_requests", type: "DOUBLE", data: [0, 0, 0, 0, 10, 10 - 5e-10, 10 - 5e-10] },
+        { name: "resp_bytes_sum", type: "DOUBLE", data: [0, 0, 0, 0, 0, 0, 0] },
+        { name: "count", type: "DOUBLE", data: [0, 0, 0, 0, 0, 0, 0] },
+        { name: "elapsed_sum", type: "DOUBLE", data: [0, 0, 0, 0, 0, 0, 0] },
+        { name: "elapsed_count", type: "DOUBLE", data: [0, 0, 0, 0, 0, 0, 0] },
+      ],
+    });
+    const src = fixtureSource(
+      [fixturePage(FIXTURES.network.files("raw").slice(0, 1))],
+      { [w0.key]: filteredBuf },
+      { json: [], files: [] },
+      [fixturePage([{ ...w0, size: filteredBuf.byteLength }])],
+    );
+    const filtered = await valueFromRollup(
+      "/api/value/summary",
+      {
+        start_time: w0.start,
+        end_time: w0.end,
+        sections: ["network"],
+        chart_interval: "1 day",
+        filters: { status: { mode: "include", values: ["200"] } },
+      },
+      { ...src, cacheScope: "r9-val-filtered-eps" },
+    );
+    expect(filtered?.network?.tls_pct).toBe(100);
+    expect(filtered?.network?.ipv6_pct).toBe(100);
+    expect((filtered as { sampling?: unknown }).sampling).toEqual({ weighted: true, min_sample_prob: 0.4 });
+  });
+});

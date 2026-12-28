@@ -3258,3 +3258,110 @@ describe("filtered_net status-filtered network rollups", () => {
     expect(fetchRange).not.toHaveBeenCalled();
   });
 });
+
+describe("round 9 network transport epsilon and sampling propagation", () => {
+  const mkAgg = (overrides: Partial<RollupAggLike> = {}) => ({
+    requests: 10, count: 10, errors: 0, status5xx: 0, cacheHits: 0, hitRequests: 0,
+    respBytes: 1000, latUsSum: 0, latUsCount: 0, ost5xx: 0, ostTotal: 0,
+    rttSum: 0, rttCount: 0, plossSum: 0, plossCount: 0, cwndSum: 0, cwndCount: 0,
+    rttvarSum: 0, rttvarCount: 0, retransSum: 0, retrans: 2, latSum: 0, lonSum: 0,
+    geoCount: 0, missRequests: 0, passRequests: 0, errorRequests: 0, cacheV2Requests: 10,
+    deliverySum: 0, deliveryCount: 0, elapsedSum: 0, elapsedCount: 0, throughputSum: 0,
+    throughputCount: 0, authAttempts: 0, ipTotalReqs: 0, label: null,
+    hists: { ttfb: null, elapsed: null, rtt: null, ottfb: null, ottlb: null, obytes: null, overhead: null },
+    sketches: { authPath: null, notFoundPath: null },
+    ...overrides,
+  });
+  type RollupAggLike = { requests: number; count: number; retrans: number; rttCount: number };
+
+  const makeTransportResult = (
+    tcpCount: number,
+    tcpRequests: number,
+    total: number,
+    opts: { unsampled?: boolean; minSampleProb?: number } = {},
+  ): RollupResult => ({
+    rollup: {
+      dims: new Map([["pop", new Map([["IAD", mkAgg({ requests: total })]])]]),
+      series: new Map([["overall", new Map([["", new Map([[T0, mkAgg({ requests: total })]])]])]]),
+      seriesStepMs: 300_000,
+      fields: new Map(),
+      truncated: new Set(),
+      present: new Set([
+        "transport/overall",
+        "transport/proto",
+        "transport/connection",
+        ...(opts.unsampled === false ? [] : ["ins_source/!sampling:unsampled_v2"]),
+      ]),
+      groups: new Map([["transport", new Map([
+        ["overall", new Map([["", mkAgg({ requests: total })]])],
+        ["proto", new Map([["h2", mkAgg({ requests: total })]])],
+        ["connection", new Map([["tcp", mkAgg({ requests: tcpRequests, count: tcpCount, retrans: 2 })]])],
+      ])]]),
+      ...(opts.minSampleProb !== undefined ? { minSampleProb: opts.minSampleProb } : {}),
+    },
+    dataFromMs: T0,
+    dataThroughMs: T1,
+  });
+
+  it("uses epsilon for transport retrans_rate_pct while keeping UNSAMPLED_SOURCE_COVERAGE strict", () => {
+    const within = transportFromRollup(makeTransportResult(10 - 5e-10, 10, 10 - 5e-10, { minSampleProb: 0.25 }))!;
+    expect(within.retrans_rate_pct).toBe(20);
+    expect((within as { sampling?: unknown }).sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+
+    const noUnsampled = transportFromRollup(makeTransportResult(10 - 5e-10, 10, 10 - 5e-10, { unsampled: false }))!;
+    expect(noUnsampled.retrans_rate_pct).toBeNull();
+    expect((noUnsampled as { sampling?: unknown }).sampling).toBeUndefined();
+
+    const outside = transportFromRollup(makeTransportResult(9.99, 10, 10))!;
+    expect(outside.retrans_rate_pct).toBeNull();
+  });
+
+  it("propagates sampling across health, quality, pop_health, and filtered bundle paths", async () => {
+    const base = makeTransportResult(10, 10, 10, { minSampleProb: 0.25 });
+    const health = networkHealthFromRollup(base, { bucket_seconds: 300, top_n: 10 })!;
+    expect((health as { sampling?: unknown }).sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+    const quality = qualityFromRollup(base, { start_time: new Date(T0).toISOString(), end_time: new Date(T1).toISOString() });
+    const qAnswer = isNetworkPartial(quality) ? quality.answer : quality;
+    expect((qAnswer as { sampling?: unknown }).sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+    const pops = popHealthFromRollup(base)!;
+    expect((pops as { sampling?: unknown }).sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+
+    const w0 = WINDOWS[0];
+    const startMs = Date.parse(w0.start);
+    const filteredBuf = parquetWriteBuffer({
+      kvMetadata: [
+        { key: "flp_summary", value: "4" },
+        { key: "flp_summary_min_sample_prob", value: "0.2" },
+        { key: "flp_summary_weights_exact", value: "1" },
+      ],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["dim_totals", "dim_totals", "filtered_net", "filtered_net"] },
+        { name: "bucket", type: "TIMESTAMP", data: Array.from({ length: 4 }, () => new Date(startMs)) },
+        { name: "field", type: "STRING", data: ["status:t_overall", "status:t_proto", "status:t_overall", "status:t_proto"] },
+        { name: "value", type: "STRING", data: ["filtered_net", "filtered_net", JSON.stringify(["200", ""]), JSON.stringify(["200", "h2"])] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, null, null] },
+        { name: "requests", type: "DOUBLE", data: [0, 0, 10, 10] },
+        { name: CACHE_V2_COLUMN, type: "DOUBLE", data: [0, 0, 10, 10] },
+      ],
+    });
+    const src = fixtureSource(
+      [fixturePage(RAW.slice(0, 1))],
+      { [w0.key]: filteredBuf },
+      { json: [], files: [] },
+      [fixturePage([{ ...w0, size: filteredBuf.byteLength }])],
+    );
+    const bundle = await networkFromRollup(
+      "/api/network/bundle",
+      {
+        start_time: w0.start,
+        end_time: w0.end,
+        bucket_seconds: 900,
+        sections: ["transport"],
+        filters: { status: { mode: "include", values: ["200"] } },
+      },
+      { ...src, cacheScope: "r9-filtered-net-sampling" },
+    ) as { sampling?: unknown; transport?: { sampling?: unknown } } | null;
+    expect(bundle?.sampling).toEqual({ weighted: true, min_sample_prob: 0.2 });
+    expect(bundle?.transport?.sampling).toEqual({ weighted: true, min_sample_prob: 0.2 });
+  });
+});

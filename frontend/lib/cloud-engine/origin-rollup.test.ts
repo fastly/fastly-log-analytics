@@ -1509,3 +1509,54 @@ describe("filtered_origin and filtered_origin_series", () => {
     expect(merged.present?.has("filtered_origin_series/status:overall")).toBe(true);
   });
 });
+
+describe("round 9 origin ostTotal epsilon and sampling propagation", () => {
+  it("uses epsilon tolerance for ip_health ostTotal vs requests and propagates sampling", () => {
+    const ttfbHist = new Histogram();
+    for (let i = 0; i < 12; i++) ttfbHist.add(50_000);
+    const makeResult = (ostTotal: number, minSampleProb?: number): RollupResult => ({
+      rollup: {
+        dims: new Map([[
+          "oip",
+          new Map([[
+            "203.0.113.10",
+            {
+              ...mergeRollups([]).dims.get("oip")?.get("") ?? {
+                requests: 12, count: 0, errors: 0, status5xx: 0, cacheHits: 0, hitRequests: 0,
+                respBytes: 0, latUsSum: 0, latUsCount: 12, ost5xx: 0, ostTotal,
+                rttSum: 0, rttCount: 0, plossSum: 0, plossCount: 0, cwndSum: 0, cwndCount: 0,
+                rttvarSum: 0, rttvarCount: 0, retransSum: 0, retrans: 0, latSum: 0, lonSum: 0,
+                geoCount: 0, missRequests: 0, passRequests: 0, errorRequests: 0, cacheV2Requests: 12,
+                deliverySum: 0, deliveryCount: 0, elapsedSum: 0, elapsedCount: 0, throughputSum: 0,
+                throughputCount: 0, authAttempts: 0, ipTotalReqs: 0, label: null,
+                hists: { ttfb: ttfbHist, elapsed: null, rtt: null, ottfb: null, ottlb: null, obytes: null, overhead: null },
+                sketches: { authPath: null, notFoundPath: null },
+              },
+            },
+          ]]),
+        ]]),
+        series: new Map(),
+        seriesStepMs: 300_000,
+        fields: new Map(),
+        truncated: new Set(),
+        present: new Set(["ins_source/oip", "ins_source/ost", "ins_source/ottfb"]),
+        ...(minSampleProb !== undefined ? { minSampleProb } : {}),
+      },
+      dataFromMs: T0,
+      dataThroughMs: T1,
+    });
+    const req = {
+      start_time: new Date(T0).toISOString(),
+      end_time: new Date(T1).toISOString(),
+      sections: ["ip_health"],
+    };
+    const within = originAggregatesFromRollup(makeResult(12 - 5e-10, 0.25), req)!;
+    expect(within.ip_health.rows).toHaveLength(1);
+    expect(within.sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+
+    expect(originAggregatesFromRollup(makeResult(11), req)).toBeNull();
+
+    const unsampled = originAggregatesFromRollup(makeResult(12), req)!;
+    expect(unsampled.sampling).toBeUndefined();
+  });
+});

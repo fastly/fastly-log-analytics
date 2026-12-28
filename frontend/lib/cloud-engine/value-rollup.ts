@@ -33,6 +33,7 @@ import {
   hasFilterValues, normalizeContentType, singleLowCardFilter, VALUE_ROLLUP_SECTIONS, type FilteredRollupFilter,
 } from "./rollup-sections";
 import { emptyValueSummary, type ValueQueryParams } from "./value";
+import { countsEqual, samplingMeta } from "./dashboard/summaries";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
 import type { LoggedHour } from "./value-stats";
 import {
@@ -259,7 +260,11 @@ export function valueSummaryFromRollup(
   }
   const out = emptyValueSummary();
   const total = overview.requests;
-  const pick = () => ({ ...Object.fromEntries(sections.map((section) => [section, out[section]])), rollup: meta });
+  const pick = () => ({
+    ...Object.fromEntries(sections.map((section) => [section, out[section]])),
+    ...samplingMeta(result.rollup.minSampleProb),
+    rollup: meta,
+  });
   if (!total) return pick();
 
   const cls = (name: string) => byClass?.get(name) ?? emptyValue();
@@ -510,8 +515,8 @@ export function valueSummaryFromRollup(
       total_requests: total,
       http3_pct: pct(protocolSamples, countWhere(proto, (value) => normalizeProtocolBucket(value) === "HTTP/3")),
       h2_pct: pct(protocolSamples, countWhere(proto, (value) => normalizeProtocolBucket(value) === "HTTP/2")),
-      tls_pct: tlsSamples === total ? pct(tlsSamples, countWhere(tls, observed)) : null,
-      ipv6_pct: (rollup.present?.has(VALUE_RAW_ONLY) || rollup.present?.has(VALUE_UNSAMPLED_COVERAGE)) && ipv6Samples === total
+      tls_pct: countsEqual(tlsSamples, total) ? pct(tlsSamples, countWhere(tls, observed)) : null,
+      ipv6_pct: (rollup.present?.has(VALUE_RAW_ONLY) || rollup.present?.has(VALUE_UNSAMPLED_COVERAGE)) && countsEqual(ipv6Samples, total)
         ? pct(ipv6Samples, ipv6?.get("true") ?? 0) : null,
       protocol_time_series: series,
     };
@@ -590,7 +595,11 @@ function filteredValueSummary(
     lower_bound: [],
   };
   const out = emptyValueSummary();
-  const pick = () => ({ ...Object.fromEntries(sections.map((section) => [section, out[section]])), rollup: meta });
+  const pick = () => ({
+    ...Object.fromEntries(sections.map((section) => [section, out[section]])),
+    ...samplingMeta(result.rollup.minSampleProb),
+    rollup: meta,
+  });
 
   const total = sumOf((cacheData ?? protoData)!.totals.values()).requests;
   if (!total) return pick();
@@ -703,8 +712,8 @@ function filteredValueSummary(
       total_requests: total,
       http3_pct: pct(protocolSamples, h3Total),
       h2_pct: pct(protocolSamples, h2Total),
-      tls_pct: tlsSamples === total ? pct(tlsSamples, tlsTrue) : null,
-      ipv6_pct: (rollup.present?.has(VALUE_RAW_ONLY) || rollup.present?.has(VALUE_UNSAMPLED_COVERAGE)) && ipv6Samples === total
+      tls_pct: countsEqual(tlsSamples, total) ? pct(tlsSamples, tlsTrue) : null,
+      ipv6_pct: (rollup.present?.has(VALUE_RAW_ONLY) || rollup.present?.has(VALUE_UNSAMPLED_COVERAGE)) && countsEqual(ipv6Samples, total)
         ? pct(ipv6Samples, ipv6True) : null,
       protocol_time_series: series,
     };
@@ -737,6 +746,7 @@ function filteredValueOverview(
       edge_hit_requests: hasCache ? hits : null,
       origin_requests: hasCache ? originReqs : null,
     },
+    ...samplingMeta(result.rollup.minSampleProb),
     rollup: {
       data_from: new Date(result.dataFromMs).toISOString(),
       data_through: new Date(result.dataThroughMs).toISOString(),

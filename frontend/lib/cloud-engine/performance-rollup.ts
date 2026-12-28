@@ -18,6 +18,7 @@ import {
   type PerfWaterfallTimePoint,
 } from "./performance";
 import { hasFilterValues, originStatusFilter, PERFORMANCE_ROLLUP_SECTIONS } from "./rollup-sections";
+import { samplingMeta } from "./dashboard/summaries";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
 import { loadAsnNames } from "./asn-names";
 import { createPerformanceFilteredResidual, PERFORMANCE_RESIDUAL } from "./performance-residual";
@@ -149,7 +150,7 @@ export function performanceRollupEligible(path: string, body: PerformanceRollupB
 export function performanceAggregatesFromRollup(
   result: RollupResult,
   body: PerformanceRollupBody,
-): (PerformanceAggregatesResponse & { rollup: NetworkRollupMeta }) | null {
+): (PerformanceAggregatesResponse & { rollup: NetworkRollupMeta; sampling?: { weighted: true; min_sample_prob: number } }) | null {
   const requested = Array.isArray(body.sections) && body.sections.length > 0
     ? body.sections
     : PERFORMANCE_ROLLUP_SECTIONS;
@@ -161,7 +162,8 @@ export function performanceAggregatesFromRollup(
     if (!projected) return null;
     return performanceAggregatesFromRollup(projected, { ...body, filters: undefined, custom_filters: undefined });
   }
-  const out: PerformanceAggregatesResponse = { _approx: false };
+  const sampling = samplingMeta(result.rollup.minSampleProb);
+  const out: PerformanceAggregatesResponse = { _approx: Boolean(sampling.sampling) };
   const { waterfall, fields, truncated } = result.rollup;
   const approximate: string[] = [];
   const lowerBound: string[] = [];
@@ -209,6 +211,7 @@ export function performanceAggregatesFromRollup(
   }
   return {
     ...out,
+    ...sampling,
     rollup: {
       data_from: new Date(result.dataFromMs).toISOString(),
       data_through: new Date(result.dataThroughMs).toISOString(),
@@ -396,6 +399,8 @@ function projectFilteredPerfRollup(
 
   return {
     rollup: {
+      ...(rollup.minSampleProb !== undefined ? { minSampleProb: rollup.minSampleProb } : {}),
+      ...(rollup.weightsExact !== undefined ? { weightsExact: rollup.weightsExact } : {}),
       dims: new Map(),
       series: new Map(),
       seriesStepMs: rollup.seriesStepMs,

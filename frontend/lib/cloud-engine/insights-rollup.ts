@@ -578,6 +578,19 @@ function sumTotalBytes(rollup: Rollup): number {
 
 const BASELINE_ROLLUP_CACHE_TTL_MS = 30_000;
 const BASELINE_ROLLUP_CACHE_MAX = 8;
+function isExactWeightedRollup(rollup: Rollup): boolean {
+  return rollup.weightsExact === true
+    && rollup.minSampleProb !== undefined
+    && Number.isFinite(rollup.minSampleProb)
+    && rollup.minSampleProb > 0
+    && rollup.minSampleProb < 1;
+}
+
+function hasTrustedSampling(rollup: Rollup): boolean {
+  return rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) === true
+    || isExactWeightedRollup(rollup);
+}
+
 const INSIGHTS_BASELINE_DERIVED_VERSION = 1;
 const INSIGHTS_BASELINE_DERIVED_KEY = "processed/summary_bundle/request/insights-baseline.bin";
 const baselineRollupCache = new Map<string, { expiresAt: number; revision: string; result: RollupResult }>();
@@ -2218,14 +2231,14 @@ export async function insightsFromRollup(
         initialFetchedIntervals: initialFetched,
         rawListing,
       });
-      if (!initial.result || initial.result.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE)
+      if (!initial.result || hasTrustedSampling(initial.result.rollup)
         || !initial.result.missingRanges?.has(UNSAMPLED_INSIGHT_COVERAGE)) {
         return initial;
       }
       const certified = await querySummaryFirstWithRecovery(source, qFrom, qTo, qSpec, initial.manifest, signal, {
         clipIntervals: clipPreHistory,
-        acceptPart: (part) => part.present?.has(UNSAMPLED_INSIGHT_COVERAGE) === true,
-        acceptPartId: "ins-unsampled-v2",
+        acceptPart: (part) => hasTrustedSampling(part),
+        acceptPartId: "ins-trusted-sampling-v1",
         initialFetchedIntervals: initialFetched,
         rawListing,
       });
@@ -2306,8 +2319,18 @@ export async function insightsFromRollup(
   const bRollup = baselineResult.rollup;
   const windowRequests = sumTotalRequests(wRollup);
   const baselineRequests = sumTotalRequests(bRollup);
-  const windowSamplingUnknown = !wRollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE);
-  const baselineSamplingUnknown = baselineRequests > 0 && !bRollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE);
+  const windowUnsampled = wRollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) === true;
+  const windowExactWeighted = !windowUnsampled && isExactWeightedRollup(wRollup);
+  const windowSamplingUnknown = !windowUnsampled && !windowExactWeighted;
+  const baselineUnsampled = bRollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) === true;
+  const baselineExactWeighted = baselineRequests > 0 && !baselineUnsampled && isExactWeightedRollup(bRollup);
+  const baselineSamplingUnknown = baselineRequests > 0 && !baselineUnsampled && !baselineExactWeighted;
+  const windowMin = windowExactWeighted ? wRollup.minSampleProb! : 1;
+  const baselineMin = baselineExactWeighted ? bRollup.minSampleProb! : 1;
+  const sampled = !windowSamplingUnknown && (
+    windowMin < 1 || (!baselineSamplingUnknown && baselineMin < 1)
+  );
+  const samplingMin = Math.min(windowMin, baselineSamplingUnknown ? 1 : baselineMin);
 
   const histOf = (agg: RollupAgg | undefined) =>
     agg && agg.elapsedCount > 0
@@ -3116,6 +3139,7 @@ export async function insightsFromRollup(
     fastlyErrorRows,
     windowTotalRequests: windowRequests,
     baselineTotalRequests: baselineRequests,
+    ...(sampled ? { sampling: { weighted: true, min_sample_prob: samplingMin } } : {}),
     baselineSource: {
       approximate,
       lowerBound,

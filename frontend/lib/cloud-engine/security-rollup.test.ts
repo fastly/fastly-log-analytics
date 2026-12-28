@@ -2818,3 +2818,77 @@ describe("security +status:<val> filtered_sec rollups", () => {
     expect(got!.rollup.approximate).toContain("proxies");
   });
 });
+
+describe("round 9 security dual-read, minSampleProb, and p_type epsilon", () => {
+  const writeSecSummary = (
+    kvMetadata: { key: string; value: string }[],
+    pTypeCount = 10,
+  ) => parquetWriteBuffer({
+    kvMetadata,
+    columnData: [
+      { name: "bundle", type: "STRING", data: ["overview", "dim_totals", "dim_totals", "field_totals", "tls_fp", "tls_fp"] },
+      { name: "bucket", type: "TIMESTAMP", data: Array.from({ length: 6 }, () => new Date(T0)) },
+      { name: "field", type: "STRING", data: ["", "fp", "fp_country", "p_type", "fp", "fp_country"] },
+      { name: "value", type: "STRING", data: ["", "tls_fp", "tls_fp", "", "ja4-a", JSON.stringify(["ja4-a", "US"])] },
+      { name: "truncated", type: "BOOLEAN", data: [false, false, false, false, false, false] },
+      { name: "requests", type: "DOUBLE", data: [10, 0, 0, 0, 10, 10] },
+      { name: "count", type: "DOUBLE", data: [0, 0, 0, pTypeCount, 0, 0] },
+      { name: "total_bandwidth_bytes", type: "DOUBLE", data: [100, 0, 0, 0, 0, 0] },
+    ],
+  });
+
+  it("dual-reads v3/v4, rejects v2/v5, merges minSampleProb, and emits _approx + sampling", async () => {
+    expect(await decodeSecuritySummary(writeSecSummary([{ key: "flp_summary", value: "2" }]))).toBeNull();
+    expect(await decodeSecuritySummary(writeSecSummary([{ key: "flp_summary", value: "5" }]))).toBeNull();
+
+    const sV3 = (await decodeSecuritySummary(
+      writeSecSummary([
+        { key: "flp_summary", value: "3" },
+        { key: "flp_summary_min_sample_prob", value: "0.5" },
+      ]),
+    ))!;
+    const sV4 = (await decodeSecuritySummary(
+      writeSecSummary([
+        { key: "flp_summary", value: "4" },
+        { key: "flp_summary_min_sample_prob", value: "0.25" },
+      ], 10 - 5e-10),
+    ))!;
+    const sBad = (await decodeSecuritySummary(
+      writeSecSummary([
+        { key: "flp_summary", value: "4" },
+        { key: "flp_summary_min_sample_prob", value: "1" },
+      ], 9),
+    ))!;
+    expect(sV3.minSampleProb).toBe(0.5);
+    expect(sV4.minSampleProb).toBe(0.25);
+    expect(sBad.minSampleProb).toBeUndefined();
+
+    const merged: SecurityRollup = {
+      files: [
+        { key: "v3", summary: sV3 },
+        { key: "v4", summary: sV4 },
+      ],
+      dataFromMs: T0,
+      dataThroughMs: T0 + HOUR,
+    };
+    const agg = await securityAggregatesFromRollup(merged, body({ sections: ["fingerprint_coverage"] }));
+    expect(agg?._approx).toBe(true);
+    expect(agg?.sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+
+    const unsampledAgg = await securityAggregatesFromRollup(
+      { files: [{ key: "bad", summary: sBad }], dataFromMs: T0, dataThroughMs: T0 + HOUR },
+      body({ sections: ["fingerprint_coverage"] }),
+    );
+    expect(unsampledAgg?._approx).toBeUndefined();
+    expect(unsampledAgg?.sampling).toBeUndefined();
+
+    const tiEps = threatIntelFromRollup({ files: [{ key: "v4", summary: sV4 }], dataFromMs: T0, dataThroughMs: T0 + HOUR });
+    expect(tiEps?._approx).toBe(true);
+    expect(tiEps?.sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+    expect(tiEps?.data[0]?.is_anonymized_proxy).toBe(false);
+
+    const tiShort = threatIntelFromRollup({ files: [{ key: "bad", summary: sBad }], dataFromMs: T0, dataThroughMs: T0 + HOUR });
+    expect(tiShort?.sampling).toBeUndefined();
+    expect(tiShort?.data[0]?.is_anonymized_proxy).toBeNull();
+  });
+});

@@ -1030,3 +1030,52 @@ describe("filtered_perf status rollup vs raw DuckDB", () => {
     expect(fetchedKeys).toContain(r3File.key);
   });
 });
+
+describe("round 9 performance sampling propagation", () => {
+  it("sets _approx: true and sampling when minSampleProb < 1 (unfiltered and filtered)", async () => {
+    const base = await rollupOf(WINDOWS);
+    const unsampled = performanceAggregatesFromRollup(base, {
+      start_time: new Date(T0).toISOString(),
+      end_time: new Date(T1).toISOString(),
+      sections: ["waterfall"],
+    })!;
+    expect(unsampled._approx).toBe(false);
+    expect(unsampled.sampling).toBeUndefined();
+
+    const sampled = performanceAggregatesFromRollup(
+      { ...base, rollup: { ...base.rollup, minSampleProb: 0.25 } },
+      {
+        start_time: new Date(T0).toISOString(),
+        end_time: new Date(T1).toISOString(),
+        sections: ["waterfall"],
+      },
+    )!;
+    expect(sampled._approx).toBe(true);
+    expect(sampled.sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+
+    const wfKey = JSON.stringify(["200", ""]);
+    const filteredRollup: RollupResult = {
+      rollup: {
+        dims: new Map(),
+        series: new Map(),
+        seriesStepMs: 300_000,
+        fields: new Map(),
+        truncated: new Set(),
+        present: new Set(["filtered_perf/status:waterfall", "filtered_perf_series/status:waterfall"]),
+        filteredPerfWaterfall: new Map([[wfKey, { count: 10, firstByteCount: 10, lastByteCount: 10, edgeProcessing: 1, originWait: 2, originDownload: 3, clientDownload: 4, requests: 10, cacheV2Requests: 10 }]]),
+        filteredPerfSeries: new Map(),
+        minSampleProb: 0.5,
+      },
+      dataFromMs: T0,
+      dataThroughMs: T1,
+    };
+    const filtered = performanceAggregatesFromRollup(filteredRollup, {
+      start_time: new Date(T0).toISOString(),
+      end_time: new Date(T1).toISOString(),
+      sections: ["waterfall"],
+      filters: { status: { mode: "include", values: ["200"] } },
+    })!;
+    expect(filtered._approx).toBe(true);
+    expect(filtered.sampling).toEqual({ weighted: true, min_sample_prob: 0.5 });
+  });
+});

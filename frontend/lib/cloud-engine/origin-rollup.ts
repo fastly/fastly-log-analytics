@@ -29,6 +29,7 @@ import {
   type OriginTimeseriesSection,
 } from "./origin";
 import { hasFilterValues, originRollupSections, originStatusFilter } from "./rollup-sections";
+import { countsEqual, samplingMeta } from "./dashboard/summaries";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
 import { createOriginFilteredResidual, ORIGIN_RESIDUAL } from "./origin-residual";
 
@@ -88,7 +89,7 @@ function ipHealth(result: RollupResult, limit: number): OriginIpHealthSection | 
   const kept = all.filter(({ agg }) => agg.ostTotal >= 10);
   const rows: OriginIpHealthRow[] = [];
   for (const { oip, agg, hist } of kept) {
-    if (hist === undefined || agg.ostTotal !== agg.requests) return undefined;
+    if (hist === undefined || !countsEqual(agg.ostTotal, agg.requests)) return undefined;
     rows.push({
       oip,
       requests: agg.ostTotal,
@@ -317,7 +318,7 @@ const APPROX_TIMESERIES_NOTE = "Percentiles are estimated from summary histogram
 export function originAggregatesFromRollup(
   result: RollupResult,
   body: OriginRollupBody,
-): (OriginAggregatesResponse & { rollup: NetworkRollupMeta }) | null {
+): (OriginAggregatesResponse & { rollup: NetworkRollupMeta; sampling?: { weighted: true; min_sample_prob: number } }) | null {
   const sections = new Set(body.sections ?? []);
   const filtered = hasFilterValues(body.filters, body.custom_filters);
   const statusFilter = filtered ? originStatusFilter(body.filters, body.custom_filters) : null;
@@ -429,6 +430,7 @@ export function originAggregatesFromRollup(
   applyOriginCoverage(out, field => result.rollup.present?.has(`ins_source/${field}`) === true, body);
   return {
     ...out,
+    ...samplingMeta(result.rollup.minSampleProb),
     rollup: {
       data_from: new Date(result.dataFromMs).toISOString(),
       data_through: new Date(result.dataThroughMs).toISOString(),
@@ -787,6 +789,8 @@ function projectFilteredOriginRollup(
 
   return {
     rollup: {
+      ...(rollup.minSampleProb !== undefined ? { minSampleProb: rollup.minSampleProb } : {}),
+      ...(rollup.weightsExact !== undefined ? { weightsExact: rollup.weightsExact } : {}),
       dims,
       series,
       seriesStepMs: rollup.seriesStepMs,

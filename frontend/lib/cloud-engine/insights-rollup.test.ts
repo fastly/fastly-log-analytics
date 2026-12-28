@@ -6505,3 +6505,131 @@ describe("ddos_detection_events summary short-circuit and coverage preservation"
       vi.useRealTimers();
     }
   });
+
+describe("round 9 exact-weighted v4 insights sampling", () => {
+  const H0 = Date.UTC(2026, 11, 21, 10, 0, 0);
+  const H1 = H0 + HOUR;
+  const H2 = H1 + HOUR;
+
+  function makeSamplingSummary(
+    startMs: number,
+    kvMetadata: { key: string; value: string }[],
+    opts: { unsampled?: boolean } = {},
+  ): ArrayBuffer {
+    const sources = [
+      ...(opts.unsampled ? ["!sampling:unsampled_v2"] : []),
+      "!status:positive_v1",
+      "!source_coverage:complete_v1",
+      "ddos_detected",
+      "waf_sig",
+      "transport",
+      "tls_ciphers_sha",
+      "ip",
+    ];
+    const rows = [
+      { bundle: "dims", bucket: null as number | null, field: "proto", value: "h2", truncated: null as boolean | null, requests: 100 as number | null, count: null as number | null },
+      ...sources.map((field) => ({
+        bundle: "dim_totals", bucket: null, field, value: "ins_source",
+        truncated: false, requests: 0, count: null,
+      })),
+      { bundle: "field_ip_totals", bucket: null, field: "tls_ciphers_sha", value: null as string | null, truncated: false, requests: null, count: 100 },
+      { bundle: "field_totals", bucket: startMs, field: "ddos_detected", value: null, truncated: false, requests: null, count: 100 },
+      { bundle: "all_fields", bucket: startMs, field: "ddos_detected", value: "false", truncated: null, requests: null, count: 100 },
+    ];
+    return parquetWriteBuffer({
+      kvMetadata,
+      columnData: [
+        { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+        { name: "bucket", type: "INT64", data: rows.map((r) => (r.bucket == null ? null : BigInt(r.bucket))) },
+        { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+        { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+        { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+        { name: "requests", type: "INT64", data: rows.map((r) => (r.requests == null ? null : BigInt(r.requests))) },
+        { name: "count", type: "INT64", data: rows.map((r) => (r.count == null ? null : BigInt(r.count))) },
+      ],
+    });
+  }
+
+  async function runPair(bBuf: ArrayBuffer, wBuf: ArrayBuffer) {
+    const bKey = "processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=10-c1-n10-hsamp1.parquet";
+    const wKey = "processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=11-c1-n10-hsamp2.parquet";
+    const bufs: Record<string, ArrayBuffer> = { [bKey]: bBuf, [wKey]: wBuf };
+    const summaryFiles = [
+      { key: bKey, start: new Date(H0).toISOString(), end: new Date(H1).toISOString(), size: bBuf.byteLength, rows: 10, etag: '"sb1"', kind: "hour" as const, sources: 1 },
+      { key: wKey, start: new Date(H1).toISOString(), end: new Date(H2).toISOString(), size: wBuf.byteLength, rows: 10, etag: '"sw1"', kind: "hour" as const, sources: 1 },
+    ];
+    const src = {
+      cacheScope: `r9-sampling-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const fromMs = Date.parse(parsed.searchParams.get("from") ?? "");
+        const toMs = Date.parse(parsed.searchParams.get("to") ?? "");
+        const pool = parsed.searchParams.get("view") === "summary" ? summaryFiles : [];
+        return {
+          files: pool.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+          complete: true,
+          next_cursor: null,
+        };
+      },
+      async fetchFile(key: string) {
+        return { bytes: bufs[key], cached: false };
+      },
+    };
+    return (await insightsFromRollup(
+      withSettings({
+        service_id: "example",
+        window_size_hrs: 1,
+        baseline_hours: 1,
+        clamp_end: new Date(H2).toISOString(),
+        earliest_log_at: new Date(H0).toISOString(),
+      }),
+      [],
+      src,
+      new AbortController().signal,
+    ))!;
+  }
+
+  it("emits sampling without deferring as sampling_unknown for exact-weighted v4 rollups", async () => {
+    const exactV4 = [
+      { key: "flp_summary", value: "4" },
+      { key: "flp_summary_min_sample_prob", value: "0.25" },
+      { key: "flp_summary_weights_exact", value: "1" },
+    ];
+    const res = await runPair(makeSamplingSummary(H0, exactV4), makeSamplingSummary(H1, exactV4));
+    expect(res.sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+    expect(Object.values(res.deferred_reasons ?? {})).not.toContain("sampling_unknown");
+    expect(res._approx_note).toContain("inverse-probability");
+    expect(res._approx_note).not.toContain("unverified");
+  });
+
+  it("keeps legacy v3 sampled and unverified v4 rollups deferred as sampling_unknown", async () => {
+    const legacyV3 = [
+      { key: "flp_summary", value: "3" },
+      { key: "flp_summary_min_sample_prob", value: "0.25" },
+      { key: "flp_summary_weights_exact", value: "1" },
+    ];
+    const v3Res = await runPair(makeSamplingSummary(H0, legacyV3), makeSamplingSummary(H1, legacyV3));
+    expect(v3Res.sampling).toBeUndefined();
+    expect(v3Res.deferred_reasons?.ddos_detection_events).toBe("sampling_unknown");
+    expect(v3Res._approx).toBe(true);
+
+    const v4Unverified = [
+      { key: "flp_summary", value: "4" },
+      { key: "flp_summary_min_sample_prob", value: "0.25" },
+    ];
+    const v4Res = await runPair(makeSamplingSummary(H0, v4Unverified), makeSamplingSummary(H1, v4Unverified));
+    expect(v4Res.sampling).toBeUndefined();
+    expect(v4Res.deferred_reasons?.ddos_detection_events).toBe("sampling_unknown");
+
+    // Exact-weighted v4 window + legacy v3 sampled baseline emits window sampling and defers baseline-dependent detectors only.
+    const exactV4 = [
+      { key: "flp_summary", value: "4" },
+      { key: "flp_summary_min_sample_prob", value: "0.25" },
+      { key: "flp_summary_weights_exact", value: "1" },
+    ];
+    const mixedRes = await runPair(makeSamplingSummary(H0, legacyV3), makeSamplingSummary(H1, exactV4));
+    expect(mixedRes.sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+    expect(mixedRes.deferred_reasons?.ddos_detection_events).not.toBe("sampling_unknown");
+    expect(mixedRes.deferred_reasons?.cache_hit_cliff).toBe("sampling_unknown");
+  });
+});
