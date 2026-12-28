@@ -1881,7 +1881,7 @@ def _base_sql(
         sw_expr = sample_weight_inline
         w_reqs_expr = (
             f"sumIf({sw_expr}, event_timestamp >= {{window_start:DateTime64(3)}}){w_scale}"
-            if weighted
+            if not constant_sample_weight
             else f"countIf(event_timestamp >= {{window_start:DateTime64(3)}}){w_scale}"
         )
         b_reqs_expr = (

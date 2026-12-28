@@ -89,7 +89,7 @@ def test_multiplex_groups_disabled_and_queries_run_individually() -> None:
         "batch_window_url",
         "batch_beaconing",
         "error_spikes",
-        "new_probe_urls",
+        "new_probe_urls_window",
         "ua_monoculture",
         "referer_monoculture",
         "waf_signal_spikes",
