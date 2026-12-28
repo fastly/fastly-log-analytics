@@ -487,6 +487,26 @@ const FILTERED_PERF_SERIES_COLS: &[(C, Op)] = &[
     (C::ClientDownloadSum, Sum),
 ];
 
+const FILTERED_SEC_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::Count, Sum),
+    (C::RespBytesSum, Sum),
+    (C::TotalBandwidth, Sum),
+    (C::ValueMax, Max),
+    (C::IpSketch, MergeHll),
+];
+
+const FILTERED_SEC_RESP_BYTES_IDX: usize = 2;
+const FILTERED_SEC_VALUE_MAX_IDX: usize = 4;
+const _: () = assert!(matches!(
+    FILTERED_SEC_COLS[FILTERED_SEC_RESP_BYTES_IDX].0,
+    C::RespBytesSum
+));
+const _: () = assert!(matches!(
+    FILTERED_SEC_COLS[FILTERED_SEC_VALUE_MAX_IDX].0,
+    C::ValueMax
+));
+
 /// A bundle of `(field, value)` rows that sum per value (and, when `timed`, per bucket), cut to
 /// the values with the most requests (`cols[0]`) and counted in `dim_totals`.
 pub(super) struct Group {
@@ -512,7 +532,7 @@ const ORIGIN_SERIES_COLS: &[(C, Op)] = &[
     (C::MissRequests, Sum),
 ];
 
-pub(super) const GROUPS: [Group; 30] = [
+pub(super) const GROUPS: [Group; 31] = [
     Group {
         name: "dims",
         cols: DIM_COLS,
@@ -770,6 +790,13 @@ pub(super) const GROUPS: [Group; 30] = [
         fields: &summary::FILTERED_PERF_SERIES_FIELDS,
         gated: &summary::FILTERED_PERF_SERIES_FIELDS,
     },
+    Group {
+        name: "filtered_sec",
+        cols: FILTERED_SEC_COLS,
+        timed: false,
+        fields: &summary::FILTERED_SEC_FIELDS,
+        gated: &summary::FILTERED_SEC_FIELDS,
+    },
 ];
 
 #[inline]
@@ -805,6 +832,7 @@ pub(super) fn group_index(name: &str) -> Option<usize> {
         "filtered_origin_series" => Some(27),
         "filtered_perf" => Some(28),
         "filtered_perf_series" => Some(29),
+        "filtered_sec" => Some(30),
         _ => None,
     }
 }
@@ -835,6 +863,7 @@ impl Group {
             ("filtered_origin_series", field) => summary::filtered_origin_series_cap(field),
             ("filtered_perf", field) => summary::filtered_perf_cap(field),
             ("filtered_perf_series", field) => summary::filtered_perf_series_cap(field),
+            ("filtered_sec", field) => summary::filtered_sec_cap(field),
             _ => summary::DIM_K,
         }
     }
@@ -1451,6 +1480,80 @@ impl GroupAcc {
         ranked.into_iter().map(|(_, v, cells)| (v, cells)).collect()
     }
 
+    fn json_pair_first(key: &str) -> std::borrow::Cow<'_, str> {
+        if let Some(rest) = key.strip_prefix("[\"") {
+            let bytes = rest.as_bytes();
+            if let Some(end) = bytes.iter().position(|&b| b == b'"' || b == b'\\') {
+                if bytes[end] == b'"' {
+                    return std::borrow::Cow::Borrowed(&rest[..end]);
+                }
+            }
+        }
+        serde_json::from_str::<(String, String)>(key)
+            .map(|(a, _)| std::borrow::Cow::Owned(a))
+            .unwrap_or(std::borrow::Cow::Borrowed(key))
+    }
+
+    fn retain_header_ip_per_status(
+        map: &mut FastMap<String, Vec<Cell>>,
+        per_status: usize,
+    ) -> bool {
+        let mut by_status: FastMap<String, Vec<(i64, String)>> = FastMap::default();
+        for (k, cells) in map.iter() {
+            let max_h = int(cells.get(FILTERED_SEC_VALUE_MAX_IDX).unwrap_or(&Cell::Null));
+            by_status
+                .entry(Self::json_pair_first(k).into_owned())
+                .or_default()
+                .push((max_h, k.clone()));
+        }
+        let mut drop_keys = std::collections::HashSet::new();
+        for mut list in by_status.into_values() {
+            if list.len() <= per_status {
+                continue;
+            }
+            list.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, k) in list.into_iter().skip(per_status) {
+                drop_keys.insert(k);
+            }
+        }
+        if drop_keys.is_empty() {
+            return false;
+        }
+        map.retain(|k, _| !drop_keys.contains(k));
+        true
+    }
+
+    fn ranked_header_ip_per_status(
+        map: &FastMap<String, Vec<Cell>>,
+        per_status: usize,
+    ) -> (Vec<(&String, &[Cell])>, bool) {
+        type HeaderIpBucket<'a> = Vec<(i64, &'a String, &'a [Cell])>;
+        let mut by_status: FastMap<std::borrow::Cow<'_, str>, HeaderIpBucket<'_>> =
+            FastMap::default();
+        for (k, cells) in map {
+            let max_h = int(cells.get(FILTERED_SEC_VALUE_MAX_IDX).unwrap_or(&Cell::Null));
+            by_status
+                .entry(Self::json_pair_first(k))
+                .or_default()
+                .push((max_h, k, cells.as_slice()));
+        }
+        let mut truncated = false;
+        let mut kept: Vec<(i64, &String, &[Cell])> = Vec::new();
+        for mut list in by_status.into_values() {
+            if list.len() > per_status {
+                truncated = true;
+            }
+            list.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+            list.truncate(per_status);
+            kept.extend(list);
+        }
+        kept.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        (
+            kept.into_iter().map(|(_, v, cells)| (v, cells)).collect(),
+            truncated,
+        )
+    }
+
     /// Timed values by `(requests desc, value asc)`.
     fn ranked_timed(
         map: &FastMap<String, BTreeMap<i64, Vec<Cell>>>,
@@ -1711,7 +1814,8 @@ const INSIGHTS_GROUPS: &[&str] = &["crawler_ua", "ins_url", "ins_ip", "ins_lat",
 /// groups read exclusively by one page share a row group to avoid extra 111-column footers,
 /// while distinct consumers (`origin`, `urls`, `value`, `shield_routes`, `filtered_rollups`,
 /// `filtered_value`, `filtered_net` + `filtered_net_series`, `filtered_origin` +
-/// `filtered_origin` + `filtered_origin_series` + `filtered_perf` + `filtered_perf_series`,
+/// `filtered_origin` + `filtered_origin_series` + `filtered_perf` + `filtered_perf_series` +
+/// `filtered_sec`,
 /// `ins_source`, `asset_urls`) stay
 /// isolated. Ordered for `OPT3d`: `write()`
 /// splits at index 2 (`value`, `BIN_ASSET_GROUPS`) before `overview`/`FIELD_GROUPS` and at
@@ -1736,6 +1840,7 @@ const GROUP_SECTIONS: &[&[&str]] = &[
         "filtered_origin_series",
         "filtered_perf",
         "filtered_perf_series",
+        "filtered_sec",
     ],
     SECURITY_GROUPS,
     &["asset_urls"],
@@ -2303,6 +2408,21 @@ impl Acc {
                     acc.retain_urls_with(cut, 5, UrlSelectionMode::ElapsedOnly)
                 } else if group.name == "filtered_perf" && field == "status:asn" {
                     acc.retain_urls_with(cut, 10, UrlSelectionMode::ElapsedOnly)
+                } else if group.name == "filtered_sec" && field == "status:header_ip" {
+                    let GroupRows::Untimed(map) = &mut acc.values else {
+                        unreachable!("filtered_sec group is untimed");
+                    };
+                    GroupAcc::retain_header_ip_per_status(
+                        map,
+                        summary::FILTERED_SEC_HEADER_IP_PER_STATUS,
+                    )
+                } else if group.name == "filtered_sec" && field == "status:bot_ua" {
+                    let GroupRows::Untimed(map) = &mut acc.values else {
+                        unreachable!("filtered_sec group is untimed");
+                    };
+                    retain_top_by(map, cut, |c| {
+                        int(c.get(FILTERED_SEC_RESP_BYTES_IDX).unwrap_or(&Cell::Null))
+                    })
                 } else if group.name == "ins_ip" && field == "ip_win" {
                     let GroupRows::Untimed(map) = &mut acc.values else {
                         unreachable!("ins_ip group is untimed");
@@ -2578,24 +2698,64 @@ impl Acc {
                         let cut = unit.map_or(acc.values.len(), |u| group.written(&field, u));
                         match &acc.values {
                             GroupRows::Untimed(map) => {
-                                let mut ranked = if group.name == "urls" && field == "url" {
-                                    acc.ranked_urls(cut, 5)
+                                let (mut ranked, extra_trunc) = if group.name == "urls"
+                                    && field == "url"
+                                {
+                                    (acc.ranked_urls(cut, 5), false)
                                 } else if group.name == "urls" && field == "asn" {
-                                    acc.ranked_urls(cut, 10)
+                                    (acc.ranked_urls(cut, 10), false)
                                 } else if group.name == "filtered_origin" && field == "status:url" {
-                                    acc.ranked_urls_with(cut, 5, UrlSelectionMode::TtfbOnly)
+                                    (
+                                        acc.ranked_urls_with(cut, 5, UrlSelectionMode::TtfbOnly),
+                                        false,
+                                    )
                                 } else if group.name == "filtered_perf" && field == "status:url" {
-                                    acc.ranked_urls_with(cut, 5, UrlSelectionMode::ElapsedOnly)
+                                    (
+                                        acc.ranked_urls_with(cut, 5, UrlSelectionMode::ElapsedOnly),
+                                        false,
+                                    )
                                 } else if group.name == "filtered_perf" && field == "status:asn" {
-                                    acc.ranked_urls_with(cut, 10, UrlSelectionMode::ElapsedOnly)
+                                    (
+                                        acc.ranked_urls_with(
+                                            cut,
+                                            10,
+                                            UrlSelectionMode::ElapsedOnly,
+                                        ),
+                                        false,
+                                    )
+                                } else if group.name == "filtered_sec"
+                                    && field == "status:header_ip"
+                                {
+                                    GroupAcc::ranked_header_ip_per_status(
+                                        map,
+                                        summary::FILTERED_SEC_HEADER_IP_PER_STATUS,
+                                    )
+                                } else if group.name == "filtered_sec" && field == "status:bot_ua" {
+                                    (
+                                        GroupAcc::ranked_untimed_by(map, |c| {
+                                            int(c
+                                                .get(FILTERED_SEC_RESP_BYTES_IDX)
+                                                .unwrap_or(&Cell::Null))
+                                        }),
+                                        false,
+                                    )
                                 } else if group.name == "ins_ip" && field == "ip_win" {
-                                    GroupAcc::ranked_untimed_by(map, GroupAcc::ip_win_score)
+                                    (
+                                        GroupAcc::ranked_untimed_by(map, GroupAcc::ip_win_score),
+                                        false,
+                                    )
                                 } else if group.name == "ins_ip" && field == "ip_rsa" {
-                                    GroupAcc::ranked_untimed_by(map, GroupAcc::ip_rsa_score)
+                                    (
+                                        GroupAcc::ranked_untimed_by(map, GroupAcc::ip_rsa_score),
+                                        false,
+                                    )
                                 } else {
-                                    GroupAcc::ranked_untimed_by(map, GroupAcc::requests_cells)
+                                    (
+                                        GroupAcc::ranked_untimed_by(map, GroupAcc::requests_cells),
+                                        false,
+                                    )
                                 };
-                                let truncated = acc.truncated || ranked.len() > cut;
+                                let truncated = acc.truncated || extra_trunc || ranked.len() > cut;
                                 ranked.truncate(cut);
                                 out.push(&[
                                     (C::Bundle, V::S("dim_totals")),
@@ -3386,6 +3546,56 @@ mod layout_tests {
             2,
             base_ms,
         );
+        fill_group(
+            &mut acc,
+            "filtered_sec",
+            "status:overview_bw",
+            4,
+            1,
+            base_ms,
+        );
+        fill_group(
+            &mut acc,
+            "filtered_sec",
+            "status:req_header_size",
+            24,
+            1,
+            base_ms,
+        );
+        fill_group(
+            &mut acc,
+            "filtered_sec",
+            "status:conn_reuse",
+            20,
+            1,
+            base_ms,
+        );
+        fill_group(&mut acc, "filtered_sec", "status:header_ip", 80, 1, base_ms);
+        fill_group(&mut acc, "filtered_sec", "status:bot_ua", 100, 1, base_ms);
+        fill_group(
+            &mut acc,
+            "filtered_sec",
+            "status:tls_ciphers_sha_ip",
+            40,
+            1,
+            base_ms,
+        );
+        fill_group(
+            &mut acc,
+            "filtered_sec",
+            "status:tls_cipher_ip",
+            16,
+            1,
+            base_ms,
+        );
+        fill_group(
+            &mut acc,
+            "filtered_sec",
+            "status:ref_stem_ip",
+            40,
+            1,
+            base_ms,
+        );
 
         let src_idx = group_index("ins_source").unwrap();
         let src_fields = &mut acc.groups[src_idx];
@@ -3546,6 +3756,7 @@ mod layout_tests {
                 "filtered_origin_series".to_owned(),
                 "filtered_perf".to_owned(),
                 "filtered_perf_series".to_owned(),
+                "filtered_sec".to_owned(),
             ]
         );
 
@@ -4019,6 +4230,19 @@ mod layout_tests {
                 ],
                 only: &[],
             },
+            Spec {
+                name: "filtered-sec",
+                groups: &["filtered_sec", "dim_totals"],
+                columns: &[
+                    "requests",
+                    "count",
+                    "resp_bytes_sum",
+                    "total_bandwidth_bytes",
+                    "value_max",
+                    "ip_sketch",
+                ],
+                only: &[],
+            },
         ];
 
         for spec in &specs {
@@ -4032,7 +4256,8 @@ mod layout_tests {
                 | "filtered-value"
                 | "filtered-net"
                 | "filtered-origin"
-                | "filtered-perf" => {
+                | "filtered-perf"
+                | "filtered-sec" => {
                     for forbidden in [
                         "origin",
                         "bins",
@@ -4059,14 +4284,26 @@ mod layout_tests {
                         "filtered_origin_series",
                         "filtered_perf",
                         "filtered_perf_series",
+                        "filtered_sec",
                         "asset_urls",
                     ] {
                         let shared_status_rg = (spec.name == "filtered-origin"
-                            && matches!(forbidden, "filtered_perf" | "filtered_perf_series"))
+                            && matches!(
+                                forbidden,
+                                "filtered_perf" | "filtered_perf_series" | "filtered_sec"
+                            ))
                             || (spec.name == "filtered-perf"
                                 && matches!(
                                     forbidden,
-                                    "filtered_origin" | "filtered_origin_series"
+                                    "filtered_origin" | "filtered_origin_series" | "filtered_sec"
+                                ))
+                            || (spec.name == "filtered-sec"
+                                && matches!(
+                                    forbidden,
+                                    "filtered_origin"
+                                        | "filtered_origin_series"
+                                        | "filtered_perf"
+                                        | "filtered_perf_series"
                                 ));
                         if !spec.groups.contains(&forbidden) && !shared_status_rg {
                             assert!(
@@ -4170,6 +4407,7 @@ mod layout_tests {
         assert_eq!(contiguous_runs("shielding-preflight"), 1);
         assert_eq!(contiguous_runs("filtered-origin"), 1);
         assert_eq!(contiguous_runs("filtered-perf"), 1);
+        assert_eq!(contiguous_runs("filtered-sec"), 1);
     }
 
     #[test]

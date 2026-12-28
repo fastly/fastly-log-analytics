@@ -1363,7 +1363,7 @@ fn a_pruned_hour_writes_the_same_bundle() {
     assert!(compacted.groups[group_index("assets").unwrap()].contains_key("asset_status"));
     assert_eq!(
         content_hash(&bundle),
-        "bc5b4e54fe90d5973758f9fe8e9ebdf9aa099a4e2b9eef80672d1a57f32e25fd"
+        "ef853367b497e968f25f5278b45ae607d220a8ac69b24f80f2da7d68b9c745c7"
     );
     let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
     assert!(resumed.groups[source_group].contains_key("!probe_url:errors_v1"));
@@ -7869,5 +7869,283 @@ fn filtered_perf_url_and_asn_slow_reserve_and_day_cap_survive_merge() {
         assert!(kept_urls.contains(r#"["200","/slow-spike"]"#), "{label}");
         assert!(kept_asns.contains(r#"["200","9001"]"#), "{label}");
         assert!(kept_asns.contains(r#"["200","9002"]"#), "{label}");
+    }
+}
+
+fn sec_rich_window(offset: i64, ip_prefix: &str, hdr_base: i64) -> Vec<u8> {
+    use arrow_array::{ArrayRef, RecordBatch, TimestampMillisecondArray};
+    use std::sync::Arc;
+
+    let start = 1_800_000_000i64;
+    let t0 = (start + offset) * 1000;
+    let n = 40usize;
+    let ts: Vec<i64> = (0..n).map(|i| t0 + (i as i64) * 1000).collect();
+    let status: Vec<i64> = (0..n).map(|i| if i % 4 == 0 { 404 } else { 200 }).collect();
+    let ip: Vec<String> = (0..n).map(|i| format!("{ip_prefix}.{}", i % 10)).collect();
+    let resp_bytes: Vec<i64> = (0..n).map(|i| 100 + (i as i64) * 10).collect();
+    let hdr_bytes: Vec<i64> = (0..n).map(|i| hdr_base + (i as i64) * 100).collect();
+    let conn_reqs: Vec<i64> = (0..n).map(|i| (i as i64 % 5) + 1).collect();
+    let ua: Vec<String> = (0..n).map(|i| format!("Agent-{}", i % 6)).collect();
+    let referer: Vec<&str> = (0..n)
+        .map(|i| {
+            if i % 2 == 0 {
+                "https://google.com/"
+            } else {
+                "https://bing.com/"
+            }
+        })
+        .collect();
+    let tls_sha: Vec<&str> = (0..n)
+        .map(|i| if i % 2 == 0 { "sha-1" } else { "sha-2" })
+        .collect();
+    let tls_cipher: Vec<&str> = (0..n)
+        .map(|i| {
+            if i % 2 == 0 {
+                "TLS_AES_128_GCM_SHA256"
+            } else {
+                "TLS_CHACHA20_POLY1305_SHA256"
+            }
+        })
+        .collect();
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        (
+            "timestamp",
+            Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")),
+        ),
+        ("status", Arc::new(Int64Array::from(status))),
+        ("ip", Arc::new(StringArray::from(ip))),
+        ("resp_bytes", Arc::new(Int64Array::from(resp_bytes))),
+        ("req_header_bytes", Arc::new(Int64Array::from(hdr_bytes))),
+        ("conn_requests", Arc::new(Int64Array::from(conn_reqs))),
+        ("ua", Arc::new(StringArray::from(ua))),
+        ("referer", Arc::new(StringArray::from(referer))),
+        ("tls_ciphers_sha", Arc::new(StringArray::from(tls_sha))),
+        ("tls_cipher", Arc::new(StringArray::from(tls_cipher))),
+    ];
+    let schema = Arc::new(arrow_schema::Schema::new(
+        columns
+            .iter()
+            .map(|(n, a)| arrow_schema::Field::new(*n, a.data_type().clone(), true))
+            .collect::<Vec<_>>(),
+    ));
+    let batch =
+        RecordBatch::try_new(schema, columns.into_iter().map(|(_, a)| a).collect()).unwrap();
+    summary::write_summary(&[&batch], start + offset).unwrap()
+}
+
+#[test]
+fn filtered_sec_roundtrips_through_hour_partial_and_day_bundle() {
+    let start = 1_800_000_000i64;
+    let w1 = sec_rich_window(0, "10.1.0", 200);
+    let w2 = sec_rich_window(300, "10.2.0", 500);
+
+    let hour = merge(&[&w1, &w2], start, Unit::Hour).unwrap();
+    let mut acc = Acc::new(Unit::Hour);
+    acc.fold(w1.clone(), 1).unwrap();
+    let mut resumed = Acc::decode_partial(&acc.encode_partial(), Unit::Hour).unwrap();
+    resumed.fold(w2.clone(), 1).unwrap();
+    resumed.prune();
+    assert_eq!(
+        resumed.write(start, Some(Unit::Hour), "hour").unwrap(),
+        hour
+    );
+
+    let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+    for bytes in [hour, day] {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut sec_totals = BTreeSet::new();
+        let mut ov_200 = (0i64, 0i64);
+        let mut max_hip_200_9 = 0i64;
+        let mut sha1_ips = 0u64;
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = crate::ingest::arrow::col::<StringArray>(&b, "bundle").unwrap();
+            let field = crate::ingest::arrow::col::<StringArray>(&b, "field").unwrap();
+            let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
+            let reqs = crate::ingest::arrow::col::<Int64Array>(&b, "requests").unwrap();
+            let tbw = crate::ingest::arrow::col::<Int64Array>(&b, "total_bandwidth_bytes").unwrap();
+            let vmax = crate::ingest::arrow::col::<Int64Array>(&b, "value_max").unwrap();
+            let sk =
+                crate::ingest::arrow::col::<arrow_array::BinaryArray>(&b, "ip_sketch").unwrap();
+            for r in 0..b.num_rows() {
+                match bundle.value(r) {
+                    "dim_totals" if value.value(r) == "filtered_sec" => {
+                        sec_totals.insert(field.value(r).to_owned());
+                    }
+                    "filtered_sec"
+                        if field.value(r) == "status:overview_bw"
+                            && value.value(r) == r#"["200",""]"# =>
+                    {
+                        ov_200 = (reqs.value(r), tbw.value(r));
+                    }
+                    "filtered_sec"
+                        if field.value(r) == "status:header_ip"
+                            && value.value(r) == r#"["200","10.2.0.9"]"# =>
+                    {
+                        max_hip_200_9 = vmax.value(r);
+                    }
+                    "filtered_sec"
+                        if field.value(r) == "status:tls_ciphers_sha_ip"
+                            && value.value(r) == r#"["200","sha-1"]"# =>
+                    {
+                        sha1_ips = Hll::from_bytes(sk.value(r)).unwrap().count();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(sec_totals.len(), summary::FILTERED_SEC_FIELDS.len());
+        assert_eq!(ov_200.0, 60);
+        assert!(ov_200.1 > 0);
+        assert_eq!(max_hip_200_9, 500 + 39 * 100);
+        assert_eq!(sha1_ips, 10);
+    }
+}
+
+#[test]
+fn filtered_sec_is_dropped_when_merged_with_older_v3_summary() {
+    let start = 1_800_000_000i64;
+    let new_win = sec_rich_window(0, "10.1.0", 200);
+    let other_win = perf_rich_window(300);
+    let sec_idx = group_index("filtered_sec").unwrap();
+    let mut old_acc = Acc::new(Unit::Hour);
+    old_acc.fold(other_win, 1).unwrap();
+    old_acc.groups[sec_idx].clear();
+    let old_win = old_acc.write(start, Some(Unit::Hour), "hour").unwrap();
+
+    for sources in [
+        [new_win.as_slice(), old_win.as_slice()],
+        [old_win.as_slice(), new_win.as_slice()],
+    ] {
+        let hour = merge(&sources, start, Unit::Hour).unwrap();
+        let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+        for bundle_bytes in [hour, day] {
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bundle_bytes))
+                .unwrap()
+                .build()
+                .unwrap();
+            let mut saw_sec = false;
+            let mut saw_sec_total = false;
+            let mut saw_origin = false;
+            let mut saw_perf = false;
+            for part in reader {
+                let b = part.unwrap();
+                let bundle = crate::ingest::arrow::col::<StringArray>(&b, "bundle").unwrap();
+                let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
+                for r in 0..b.num_rows() {
+                    match bundle.value(r) {
+                        "filtered_sec" => saw_sec = true,
+                        "dim_totals" if value.value(r) == "filtered_sec" => saw_sec_total = true,
+                        "filtered_origin" => saw_origin = true,
+                        "filtered_perf" => saw_perf = true,
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                !saw_sec && !saw_sec_total,
+                "mixed old/new v3 merge must drop filtered_sec"
+            );
+            assert!(
+                saw_origin && saw_perf,
+                "existing filtered_origin and filtered_perf must remain intact"
+            );
+        }
+    }
+}
+
+#[test]
+fn filtered_sec_header_ip_keeps_top_20_per_status_across_merge() {
+    use arrow_array::{ArrayRef, RecordBatch, TimestampMillisecondArray};
+    use std::sync::Arc;
+
+    let start = 1_800_000_000i64;
+    let make_win = |offset: i64| {
+        let t0 = (start + offset) * 1000;
+        let mut ts = Vec::new();
+        let mut status = Vec::new();
+        let mut ip = Vec::new();
+        let mut hdr = Vec::new();
+        for i in 0..25i64 {
+            ts.push(t0 + i * 1000);
+            status.push(200i64);
+            ip.push(format!("10.200.0.{i}"));
+            hdr.push(100_000 + i * 100);
+
+            ts.push(t0 + 30_000 + i * 1000);
+            status.push(404i64);
+            ip.push(format!("10.404.0.{i}"));
+            hdr.push(1_000 + i * 10);
+        }
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new(
+                "timestamp",
+                arrow_schema::DataType::Timestamp(
+                    arrow_schema::TimeUnit::Millisecond,
+                    Some("UTC".into()),
+                ),
+                true,
+            ),
+            arrow_schema::Field::new("status", arrow_schema::DataType::Int64, true),
+            arrow_schema::Field::new("ip", arrow_schema::DataType::Utf8, true),
+            arrow_schema::Field::new("req_header_bytes", arrow_schema::DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")) as ArrayRef,
+                Arc::new(Int64Array::from(status)) as ArrayRef,
+                Arc::new(StringArray::from(ip)) as ArrayRef,
+                Arc::new(Int64Array::from(hdr)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        summary::write_summary(&[&batch], start + offset).unwrap()
+    };
+
+    let w1 = make_win(0);
+    let w2 = make_win(300);
+    let hour = merge(&[&w1, &w2], start, Unit::Hour).unwrap();
+    let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+    for bytes in [hour, day] {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut s200 = BTreeSet::new();
+        let mut s404 = BTreeSet::new();
+        let mut trunc = None;
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = crate::ingest::arrow::col::<StringArray>(&b, "bundle").unwrap();
+            let field = crate::ingest::arrow::col::<StringArray>(&b, "field").unwrap();
+            let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
+            let t =
+                crate::ingest::arrow::col::<arrow_array::BooleanArray>(&b, "truncated").unwrap();
+            for r in 0..b.num_rows() {
+                if bundle.value(r) == "filtered_sec" && field.value(r) == "status:header_ip" {
+                    if value.value(r).starts_with(r#"["200","#) {
+                        s200.insert(value.value(r).to_owned());
+                    } else if value.value(r).starts_with(r#"["404","#) {
+                        s404.insert(value.value(r).to_owned());
+                    }
+                } else if bundle.value(r) == "dim_totals"
+                    && value.value(r) == "filtered_sec"
+                    && field.value(r) == "status:header_ip"
+                {
+                    trunc = Some(t.is_valid(r) && t.value(r));
+                }
+            }
+        }
+        assert_eq!(s200.len(), summary::FILTERED_SEC_HEADER_IP_PER_STATUS);
+        assert_eq!(s404.len(), summary::FILTERED_SEC_HEADER_IP_PER_STATUS);
+        assert_eq!(trunc, Some(true));
+        assert!(s200.contains(r#"["200","10.200.0.24"]"#));
+        assert!(s404.contains(r#"["404","10.404.0.24"]"#));
+        assert!(!s200.contains(r#"["200","10.200.0.0"]"#));
+        assert!(!s404.contains(r#"["404","10.404.0.0"]"#));
     }
 }
