@@ -405,8 +405,17 @@ class ClickHouseClient:
         )
 
     _STALE_BATCH_DIRECT_PROBE_THRESHOLD = 25
+    _STALE_BATCH_ARRAY_CHUNK_SIZE = 5000
     _STALE_BATCH_SUBQUERY_TIMEOUT_S = "120"
     _STALE_BATCH_TIMEOUT_BACKOFF_S = 120.0
+
+    def known_empty_stale_batches(self, service_id: str, domain: str, stale_versions: Mapping[str, int]) -> set[str]:
+        with self._stale_batch_lock:
+            return {
+                bid
+                for bid, version in stale_versions.items()
+                if (service_id, domain, bid, version) in self._empty_stale_batches
+            }
 
     def _filter_empty_stale_batches(self, service_id: str, domain: str, stale_versions: Mapping[str, int]) -> set[str]:
         valid_pairs: list[tuple[str, str]] = []
@@ -432,55 +441,35 @@ class ClickHouseClient:
                 valid_pairs.append((bid, normalized))
         if valid_pairs and (tables := _domain_tables(domain)):
             non_empty: set[str] = set()
-            use_subquery = len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD
-            probe_settings = {"max_execution_time": self._STALE_BATCH_SUBQUERY_TIMEOUT_S} if use_subquery else None
+            is_large = len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD
+            probe_settings = {"max_execution_time": self._STALE_BATCH_SUBQUERY_TIMEOUT_S} if is_large else None
             ok = True
             try:
                 for tbl in tables:
-                    if use_subquery:
-                        prewhere = (
-                            "PREWHERE dimension = 'status' "
-                            if tbl in {"request_aggregates", "request_aggregates_v2"}
-                            else ""
+                    # Pass the exact uncached UUIDs as Array(UUID) in PREWHERE instead of a
+                    # subquery over high_scale_batch_publications so already-cached batches are skipped.
+                    prewhere = (
+                        "PREWHERE dimension = 'status' AND batch_id IN {batch_ids:Array(UUID)}"
+                        if tbl in {"request_aggregates", "request_aggregates_v2"}
+                        else "PREWHERE batch_id IN {batch_ids:Array(UUID)}"
+                    )
+                    query = f"SELECT DISTINCT batch_id FROM `{tbl}` {prewhere} WHERE service_id = {{service_id:String}}"
+                    encoded_service_id = _parameter(service_id)
+                    for start in range(0, len(valid_pairs), self._STALE_BATCH_ARRAY_CHUNK_SIZE):
+                        chunk = valid_pairs[start : start + self._STALE_BATCH_ARRAY_CHUNK_SIZE]
+                        param_batch_ids = "[" + ",".join(f"'{norm}'" for _, norm in chunk) + "]"
+                        rows = self._request(
+                            "execute",
+                            data={
+                                "query": query,
+                                "param_batch_ids": param_batch_ids,
+                                "param_service_id": encoded_service_id,
+                            },
+                            settings=probe_settings,
                         )
-                        data = {
-                            "query": (
-                                f"SELECT DISTINCT batch_id FROM `{tbl}` "
-                                f"{prewhere}WHERE service_id = {{service_id:String}} "
-                                "AND batch_id IN ("
-                                "SELECT assumeNotNull(stale_bid) FROM ("
-                                "SELECT toUUIDOrNull(batch_id) AS stale_bid "
-                                "FROM high_scale_batch_publications "
-                                "WHERE service_id = {service_id:String} AND domain = {domain:String} "
-                                "GROUP BY generation, batch_id "
-                                "HAVING argMax(publication_state, manifest_version) != 'visible' "
-                                "AND argMax(updated_at, manifest_version) < "
-                                f"now() - INTERVAL {self._pub_fence_stale_s} SECOND"
-                                ") WHERE isNotNull(stale_bid)"
-                                ")"
-                            ),
-                            "param_service_id": _parameter(service_id),
-                            "param_domain": _parameter(domain),
-                        }
-                    else:
-                        param_batch_ids = "[" + ",".join(f"'{norm}'" for _, norm in valid_pairs) + "]"
-                        prewhere = (
-                            "PREWHERE dimension = 'status' AND batch_id IN {batch_ids:Array(UUID)}"
-                            if tbl in {"request_aggregates", "request_aggregates_v2"}
-                            else "PREWHERE batch_id IN {batch_ids:Array(UUID)}"
-                        )
-                        data = {
-                            "query": (
-                                f"SELECT DISTINCT batch_id FROM `{tbl}` "
-                                f"{prewhere} WHERE service_id = {{service_id:String}}"
-                            ),
-                            "param_batch_ids": param_batch_ids,
-                            "param_service_id": _parameter(service_id),
-                        }
-                    rows = self._request("execute", data=data, settings=probe_settings)
-                    for r in rows or []:
-                        if b := str(r.get("batch_id") or ""):
-                            non_empty.add(b)
+                        for r in rows or []:
+                            if b := str(r.get("batch_id") or ""):
+                                non_empty.add(b)
             except Exception as exc:
                 ok = False
                 if getattr(exc, "reason", None) == "timeout" or getattr(exc, "ch_code", None) == 159:

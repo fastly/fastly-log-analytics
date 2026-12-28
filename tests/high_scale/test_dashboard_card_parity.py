@@ -1754,6 +1754,83 @@ def test_source_extents_caches_stale_unpublished_batches_and_skips_empty_domains
 
 
 @pytest.mark.no_postgres
+def test_source_extents_uses_array_param_and_reuses_client_empty_stale_cache() -> None:
+    import json
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from backend.high_scale import dashboard as hs_dashboard
+
+    hs_dashboard._stale_unpublished_extents.clear()
+    assert hs_dashboard._stale_unpublished_extents.ttl_seconds >= 86400.0
+    stale_bids = [str(UUID(int=200 + i)) for i in range(40)]
+    known_empty = set(stale_bids[:10])
+    present = stale_bids[10]
+    req_calls: list[tuple[str, dict, object]] = []
+    exec_calls: list[str] = []
+
+    class _ArrayCapableClient:
+        _http = SimpleNamespace(_transport=object())
+        _pub_fence_stale_s = 300
+
+        def known_empty_stale_batches(self, service_id: str, domain: str, versions: dict[str, int]) -> set[str]:
+            assert service_id == "svc-arr"
+            assert domain == "request"
+            return {bid for bid in versions if bid in known_empty}
+
+        def _request(self, _op: str, *, data=None, settings=None):
+            req_calls.append((data["query"], dict(data), settings))
+            return [
+                {
+                    "batch_id_str": present,
+                    "total_rows": 7,
+                    "earliest_log_at": "2026-12-28T05:00:00+00:00",
+                    "latest_log_at": "2026-12-28T05:05:00+00:00",
+                }
+            ]
+
+        def execute(self, sql: str, params=None):  # noqa: ARG002
+            exec_calls.append(sql)
+            if "FROM high_scale_batch_publications" in sql and "is_stale" in sql:
+                return [
+                    {"domain": "request", "batch_id": bid, "latest_version": 1, "is_stale": 1} for bid in stale_bids
+                ]
+            if "UNION ALL" in sql:
+                return [
+                    {
+                        "domain": "request",
+                        "part": "all",
+                        "total_rows": 50,
+                        "earliest_log_at": "2026-12-28T04:00:00+00:00",
+                        "latest_log_at": "2026-12-28T06:00:00+00:00",
+                    },
+                    {"domain": "request", "part": "pending", "total_rows": 0},
+                ]
+            raise AssertionError(f"unexpected execute SQL: {sql}")
+
+    out = hs_dashboard._source_extents(
+        _ArrayCapableClient(),
+        "svc-arr",
+        [hs_dashboard._ExtentSource("request", "request_facts", "request")],
+        tag="t_arr",
+    )
+    assert out["request"] == (43, "2026-12-28T04:00:00+00:00", "2026-12-28T06:00:00+00:00")
+    assert all("stale_bid" not in s for s in exec_calls)
+    assert len(req_calls) == 1
+    sql, data, settings = req_calls[0]
+    assert "stale_bid" not in sql
+    assert "high_scale_batch_publications" not in sql
+    assert (
+        "PREWHERE service_id={service_id:String} AND publication_state = 'visible' AND batch_id IN {batch_ids:Array(UUID)}"
+        in sql
+    )
+    sent = set(json.loads(data["param_batch_ids"].replace("'", '"')))
+    assert sent == set(stale_bids[10:])
+    assert not (sent & known_empty)
+    assert settings == {"max_execution_time": "120"}
+
+
+@pytest.mark.no_postgres
 def test_aggregates_batch_splits_client_ip_with_grouping_sets_on_chdb(monkeypatch) -> None:
     import json
     import re

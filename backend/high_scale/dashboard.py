@@ -227,9 +227,12 @@ def _every_row_extent(src: _ExtentSource) -> str:
 
 
 _STALE_UNPUBLISHED_DIRECT_THRESHOLD = 25
+_STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE = 5000
 _ACTIVE_UNPUBLISHED_LITERAL_LIMIT = 250
+# Keys include (token, source_id, table, delete_gen, batch_id, version), so a long TTL avoids
+# re-scanning immutable abandoned batches every 5 minutes while still invalidating on retries/deletes.
 _stale_unpublished_extents: BoundedTTLCache[tuple[int, str, str, int, str, int], tuple[int, str | None, str | None]] = (
-    BoundedTTLCache(maxsize=8192, ttl_seconds=300.0)
+    BoundedTTLCache(maxsize=8192, ttl_seconds=86400.0)
 )
 CacheRegistry.register("high_scale.dashboard._stale_unpublished_extents", _stale_unpublished_extents)
 
@@ -314,6 +317,7 @@ def _source_extents_with_cached_stale(
         cached_parts: list[tuple[int, str | None, str | None]] = []
         uncached_stale: list[tuple[str, int]] = []
         active_ids: list[str] = []
+        stale_versions: dict[str, int] = {}
         for bid, (version, is_stale) in non_visible.get(src.domain, {}).items():
             if is_stale:
                 cache_key = (token, source_id, src.table, delete_gen, bid, version)
@@ -321,9 +325,19 @@ def _source_extents_with_cached_stale(
                 if hit is not None:
                     cached_parts.append(hit)
                 else:
-                    uncached_stale.append((bid, version))
+                    stale_versions[bid] = version
             else:
                 active_ids.append(bid)
+        if stale_versions:
+            known_empty_fn = getattr(client, "known_empty_stale_batches", None)
+            known_empty = known_empty_fn(source_id, src.domain, stale_versions) if callable(known_empty_fn) else set()
+            for bid, version in stale_versions.items():
+                if bid in known_empty:
+                    empty_extent: tuple[int, str | None, str | None] = (0, None, None)
+                    _stale_unpublished_extents[(token, source_id, src.table, delete_gen, bid, version)] = empty_extent
+                    cached_parts.append(empty_extent)
+                else:
+                    uncached_stale.append((bid, version))
         cached_hidden[src.label] = cached_parts
         if uncached_stale:
             uncached_stale_by_label[src.label] = (src, uncached_stale)
@@ -340,38 +354,56 @@ def _source_extents_with_cached_stale(
         for row in rows
         if isinstance(row, Mapping) and row.get("domain")
     }
-    stale_s = max(300, int(getattr(client, "_pub_fence_stale_s", 300)))
     for label, (src, stale_entries) in uncached_stale_by_label.items():
         has_pub_state = src.table != REQUEST_FACTS_V2_TABLE
         pub_vis = "publication_state = 'visible' AND " if has_pub_state else ""
-        stale_params: dict[str, Any] = {"service_id": source_id, "domain": src.domain}
-        if len(stale_entries) <= _STALE_UNPUBLISHED_DIRECT_THRESHOLD:
-            literals = ", ".join(f"toUUID('{bid}')" for bid, _ in sorted(stale_entries))
-            pred = f"batch_id IN ({literals})"
-        else:
-            pred = (
-                "batch_id IN ("
-                "SELECT assumeNotNull(stale_bid) FROM ("
-                "SELECT toUUIDOrNull(batch_id) AS stale_bid "
-                "FROM high_scale_batch_publications "
-                "WHERE service_id={service_id:String} AND domain={domain:String} "
-                "GROUP BY generation, batch_id "
-                "HAVING argMax(publication_state, manifest_version) != 'visible' "
-                f"AND argMax(updated_at, manifest_version) < now() - INTERVAL {stale_s} SECOND"
-                ") WHERE isNotNull(stale_bid)"
-                ")"
-            )
-        stale_rows = (
-            client.execute(
+        ordered_stale = sorted(stale_entries)
+        stale_rows: list[Mapping[str, Any]] = []
+        request_fn = getattr(client, "_request", None)
+        if len(ordered_stale) > _STALE_UNPUBLISHED_DIRECT_THRESHOLD and callable(request_fn):
+            from backend.core.clickhouse.params import _parameter
+
+            encoded_service_id = _parameter(source_id)
+            query = (
                 f"/* {tag}:stale:{label} */ "
                 f"SELECT toString(batch_id) AS batch_id_str, count() AS total_rows, "
                 f"min({src.ts_col}) AS earliest_log_at, max({src.ts_col}) AS latest_log_at "
-                f"FROM {src.table} WHERE service_id={{service_id:String}} AND {pub_vis}{pred} "
-                "GROUP BY batch_id",
-                stale_params,
+                f"FROM {src.table} "
+                f"PREWHERE service_id={{service_id:String}} AND {pub_vis}batch_id IN {{batch_ids:Array(UUID)}} "
+                "GROUP BY batch_id"
             )
-            or []
-        )
+            for start in range(0, len(ordered_stale), _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE):
+                chunk = ordered_stale[start : start + _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE]
+                param_batch_ids = "[" + ",".join(f"'{bid}'" for bid, _ in chunk) + "]"
+                stale_rows.extend(
+                    request_fn(
+                        "execute",
+                        data={
+                            "query": query,
+                            "param_service_id": encoded_service_id,
+                            "param_batch_ids": param_batch_ids,
+                        },
+                        settings={"max_execution_time": "120"},
+                    )
+                    or []
+                )
+        else:
+            stale_params: dict[str, Any] = {"service_id": source_id}
+            for start in range(0, len(ordered_stale), _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE):
+                chunk = ordered_stale[start : start + _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE]
+                literals = ", ".join(f"toUUID('{bid}')" for bid, _ in chunk)
+                stale_rows.extend(
+                    client.execute(
+                        f"/* {tag}:stale:{label} */ "
+                        f"SELECT toString(batch_id) AS batch_id_str, count() AS total_rows, "
+                        f"min({src.ts_col}) AS earliest_log_at, max({src.ts_col}) AS latest_log_at "
+                        f"FROM {src.table} "
+                        f"PREWHERE service_id={{service_id:String}} AND {pub_vis}batch_id IN ({literals}) "
+                        "GROUP BY batch_id",
+                        stale_params,
+                    )
+                    or []
+                )
         found_stale: dict[str, tuple[int, str | None, str | None]] = {
             str(r.get("batch_id_str") or ""): _parse_extent_row(r) for r in stale_rows if isinstance(r, Mapping)
         }
