@@ -554,14 +554,31 @@ def test_security_wave2a_v2_parity_on_chdb(monkeypatch: pytest.MonkeyPatch) -> N
         svc_id = "svc-w2a-sec"
         start_iso, end_iso, start_dt, end_dt = _seed_v1_and_backfill_wave2a(db, seed_client, service_id=svc_id)
 
-        # Seed a single request_aggregates UA row so _wellknown_bots exercises its rollup branch on v2.
+        # Seed request_aggregates dimensions + receipt so unfiltered real-CH queries exercise both
+        # the interior aggregate path and the partial-minute raw edge branches on v2.
+        db.query(
+            "INSERT INTO high_scale_batch_publications "
+            "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+            "quorum_acked, publication_state, manifest_version, updated_at) VALUES "
+            f"('{_B1}', '{svc_id}', 'request_aggregate', 'g1', 'd-agg', 1, 1, 1, 'visible', 1, "
+            "toDateTime64('2026-12-25 13:00:00.000', 3, 'UTC'))"
+        )
+        agg_ts = start_dt.strftime("%Y-%m-%d %H:10:00.000")
         db.query(
             "INSERT INTO request_aggregates "
             "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
-            f"('{svc_id}', toDateTime64('{start_dt.strftime('%Y-%m-%d %H:10:00.000')}', 3, 'UTC'), "
-            f"'ua', 'Mozilla/5.0 (compatible; Googlebot/2.1)', 4, toUUID('{_B1}'), 'visible')"
+            f"('{svc_id}', toDateTime64('{agg_ts}', 3, 'UTC'), 'ua', 'Mozilla/5.0 (compatible; Googlebot/2.1)', 4, toUUID('{_B1}'), 'visible'), "
+            f"('{svc_id}', toDateTime64('{agg_ts}', 3, 'UTC'), 'cache', 'HIT', 18, toUUID('{_B1}'), 'visible'), "
+            f"('{svc_id}', toDateTime64('{agg_ts}', 3, 'UTC'), 'tls_ciphers_sha', 'sha-1', 15, toUUID('{_B1}'), 'visible'), "
+            f"('{svc_id}', toDateTime64('{agg_ts}', 3, 'UTC'), 'is_ipv6', 'true', 3, toUUID('{_B1}'), 'visible'), "
+            f"('{svc_id}', toDateTime64('{agg_ts}', 3, 'UTC'), 'is_ipv6', 'false', 9, toUUID('{_B1}'), 'visible'), "
+            f"('{svc_id}', toDateTime64('{agg_ts}', 3, 'UTC'), 'p_type', 'H', 3, toUUID('{_B1}'), 'visible'), "
+            f"('{svc_id}', toDateTime64('{agg_ts}', 3, 'UTC'), 'p_type', 'A', 2, toUUID('{_B1}'), 'visible'), "
+            f"('{svc_id}', toDateTime64('{agg_ts}', 3, 'UTC'), 'waf_sig_ind', 'VERIFIED-BOT.search-engine', 3, toUUID('{_B1}'), 'visible'), "
+            f"('{svc_id}', toDateTime64('{agg_ts}', 3, 'UTC'), 'waf_sig_ind', 'VERIFIED-BOT.ai', 3, toUUID('{_B1}'), 'visible')"
         )
-        # Use partial-minute bounds so security_aggregates exercises fact paths rather than aggregate rollups.
+        # Partial-minute bounds exercise raw edge branches alongside interior request_aggregates
+        # (while filtered_req and real_ch=False exercise pure fact paths).
         fact_start = (start_dt + timedelta(seconds=1)).isoformat()
         fact_end = (end_dt - timedelta(seconds=1)).isoformat()
 

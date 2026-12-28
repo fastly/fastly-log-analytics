@@ -1601,13 +1601,22 @@ def _rows(client: ClickHouseClient, sql: str, params: dict[str, Any]) -> list[st
     return sorted(json.dumps(row, sort_keys=True) for row in client.execute(sql, params))
 
 
-def _assert_equivalent(client: ClickHouseClient, span: tuple[datetime, datetime]) -> int:
+def _assert_equivalent(
+    client: ClickHouseClient,
+    span: tuple[datetime, datetime],
+    *,
+    rollup_spans: list[tuple[datetime, datetime]] | tuple[tuple[datetime, datetime], ...] | None = None,
+) -> int:
     fired = 0
     params = _params(rollup_start=span[0], rollup_end=span[1])
     for insight_id, shape in sorted(ROLLUP_DETECTIONS.items()):
         detection = DETECTIONS[insight_id]
         raw = _rows(client, _base_sql(detection, insight_id), params)
-        rolled = _rows(client, rollup_base_sql(detection, insight_id, shape), params)
+        rolled = _rows(
+            client,
+            rollup_base_sql(detection, insight_id, shape, rollup_span=span, rollup_spans=rollup_spans),
+            params,
+        )
         assert rolled == raw, insight_id
         fired += bool(raw)
     return fired
@@ -1977,9 +1986,14 @@ def test_rollup_matches_raw_facts_for_every_converted_detection(server: _Server)
     assert all(plan.missing == [LEGACY] and not plan.mismatched and not plan.orphan for plan in stale)
     spans = _evaluated_spans(client)
     assert set(spans) == set(ROLLUP_DETECTIONS)
-    legacy_end = BASELINE_START.replace(minute=0) + timedelta(hours=23)
-    assert set(spans.values()) == {(legacy_end, WINDOW_START.replace(minute=0))}
-    assert _assert_equivalent(client, next(iter(spans.values()))) >= 16
+    first_hour = BASELINE_START.replace(minute=0)
+    expected_before = (
+        (first_hour + timedelta(hours=1), first_hour + timedelta(hours=20)),
+        (first_hour + timedelta(hours=23), WINDOW_START.replace(minute=0)),
+    )
+    assert set(spans.values()) == {expected_before}
+    outer_before = (expected_before[0][0], expected_before[-1][1])
+    assert _assert_equivalent(client, outer_before, rollup_spans=expected_before) >= 16
 
     rollup_backfill.run(
         client,
@@ -1991,8 +2005,8 @@ def test_rollup_matches_raw_facts_for_every_converted_detection(server: _Server)
         emit=lambda _: None,
     )
     assert _plan_changes(client) == []
-    full = (BASELINE_START.replace(minute=0) + timedelta(hours=1), WINDOW_START.replace(minute=0))
-    assert set(_evaluated_spans(client).values()) == {full}
+    full = (first_hour + timedelta(hours=1), WINDOW_START.replace(minute=0))
+    assert set(_evaluated_spans(client).values()) == {(full,)}
     assert _assert_equivalent(client, full) >= 16
 
     server.publish(PENDING, "visible", 10_000)
@@ -2008,19 +2022,51 @@ def test_rollup_matches_raw_facts_for_every_converted_detection(server: _Server)
     assert _assert_equivalent(client, full) >= 16
 
 
-def _evaluated_spans(client: ClickHouseClient) -> dict[str, tuple[datetime, datetime]]:
+_BASELINE_BUCKET_SPAN_CLAUSE_RE = re.compile(
+    r"bucket_start < \{rollup_end:DateTime64\(3\)\} AND "
+    r"\((\(bucket_start >= toDateTime\(\d+, 'UTC'\) AND bucket_start < toDateTime\(\d+, 'UTC'\)\)"
+    r"(?: OR \(bucket_start >= toDateTime\(\d+, 'UTC'\) AND bucket_start < toDateTime\(\d+, 'UTC'\)\))*)\)"
+)
+_BUCKET_SPAN_RE = re.compile(
+    r"\(bucket_start >= toDateTime\((\d+), 'UTC'\) AND bucket_start < toDateTime\((\d+), 'UTC'\)\)"
+)
+_RAW_EXCLUDE_SPAN_RE = re.compile(
+    r"AND NOT \(\((\(event_timestamp >= toDateTime\(\d+, 'UTC'\) AND event_timestamp < toDateTime\(\d+, 'UTC'\)\)"
+    r"(?: OR \(event_timestamp >= toDateTime\(\d+, 'UTC'\) AND event_timestamp < toDateTime\(\d+, 'UTC'\)\))*)\)\)"
+)
+_EVENT_SPAN_RE = re.compile(
+    r"\(event_timestamp >= toDateTime\((\d+), 'UTC'\) AND event_timestamp < toDateTime\((\d+), 'UTC'\)\)"
+)
+
+
+def _evaluated_spans(client: ClickHouseClient) -> dict[str, tuple[tuple[datetime, datetime], ...]]:
     from backend.high_scale.insights import evaluator
     from backend.high_scale.insights.batches import DETECTION_BATCHES
 
     members = {f"batch_{batch.name}": batch.member_ids for batch in DETECTION_BATCHES}
-    seen: dict[str, tuple[datetime, datetime]] = {}
+    seen: dict[str, tuple[tuple[datetime, datetime], ...]] = {}
 
     class Spy:
         def execute(self, sql: str, params: dict | None = None) -> list[dict]:
             marker = re.match(r"/\* insight:(\w+) \*/", sql)
             if marker and "FROM request_insight_hourly" in sql and params and "rollup_start" in params:
+                if clause := _BASELINE_BUCKET_SPAN_CLAUSE_RE.search(sql):
+                    parsed = tuple(
+                        (datetime.fromtimestamp(int(lo), UTC), datetime.fromtimestamp(int(hi), UTC))
+                        for lo, hi in _BUCKET_SPAN_RE.findall(clause.group(1))
+                    )
+                    assert parsed, sql
+                    raw_match = _RAW_EXCLUDE_SPAN_RE.search(sql)
+                    assert raw_match is not None, sql
+                    raw_parsed = tuple(
+                        (datetime.fromtimestamp(int(lo), UTC), datetime.fromtimestamp(int(hi), UTC))
+                        for lo, hi in _EVENT_SPAN_RE.findall(raw_match.group(1))
+                    )
+                    assert raw_parsed == parsed, (raw_parsed, parsed)
+                else:
+                    parsed = ((params["rollup_start"], params["rollup_end"]),)
                 for insight_id in members.get(marker.group(1), (marker.group(1),)):
-                    seen[insight_id] = (params["rollup_start"], params["rollup_end"])
+                    seen[insight_id] = parsed
             return client.execute(sql, params)
 
     service = SimpleNamespace(service_id=SERVICE, client=Spy())

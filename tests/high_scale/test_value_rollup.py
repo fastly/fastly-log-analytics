@@ -363,7 +363,47 @@ def _build_value_summary_rows(
             acc["bot_requests"] += 1
         if ev.get("ua"):
             acc["ua_cnt"] += 1
-    return [buckets[k] for k in sorted(buckets)]
+    scalar_cols = (
+        "requests",
+        "hit_cnt",
+        "miss_cnt",
+        "pass_cnt",
+        "synth_cnt",
+        "origin_cnt",
+        "shield_hit",
+        "shield_cacheable",
+        "bandwidth_saved",
+        "total_bytes",
+        "sum_hit_elapsed",
+        "cnt_hit_elapsed",
+        "sum_miss_elapsed",
+        "cnt_miss_elapsed",
+        "waf_sample_cnt",
+        "waf_inspected",
+        "waf_blocked",
+        "waf_logged",
+        "waf_passed",
+        "waf_sig_cnt",
+        "proto_sample_cnt",
+        "http3_cnt",
+        "h2_cnt",
+        "h11_cnt",
+        "tls_sample_cnt",
+        "tls_cnt",
+        "ipv6_sample_cnt",
+        "ipv6_cnt",
+        "bot_requests",
+        "verified_bots",
+        "ua_cnt",
+    )
+    out = []
+    for k in sorted(buckets):
+        acc = buckets[k]
+        for col in scalar_cols:
+            acc[f"w_{col}"] = float(acc[col])
+        acc["w_elapsed_hist"] = {hk: float(hv) for hk, hv in acc["elapsed_hist"].items()}
+        out.append(acc)
+    return out
 
 
 def _insert_value_rollup(
@@ -826,8 +866,8 @@ def test_value_rollup_fails_closed_on_filtered_partial_incomplete_and_version(mo
     assert any("FROM request_facts" in sql and "value:combined_buckets" in sql for sql in calls)
     assert res.overview is not None and res.overview.total_requests == 6
 
-    # 5. Legacy/unknown semantic_version (0 and 2) falls back to raw.
-    for bad_ver in (0, 2):
+    # 5. Legacy/unknown semantic_version (0 and 3) falls back to raw.
+    for bad_ver in (0, 3):
 
         def _seed_bad_semver(sess: Any, ver: int = bad_ver) -> None:
             bid = str(uuid4())
@@ -1372,7 +1412,7 @@ def test_value_rollup_partial_coverage_gap_stitching_parity(monkeypatch: pytest.
     # - 10:00, 10:03, 10:05, 10:06, 10:07: fully covered (sem_ver=1)
     # - 10:01: missing from value_minute_summary (coalesces with 10:02 into [10:01, 10:03))
     # - 10:02: short minute (batch A in rollup, batch A + B in facts/agg -> excluded to avoid double count)
-    # - 10:04: mixed semantic_version (batch A sem_ver=1 + batch B sem_ver=2 -> excluded to avoid double count)
+    # - 10:04: mixed semantic_version (batch A sem_ver=2 + batch B sem_ver=3 -> excluded to avoid double count)
     events_a = [
         _ev(
             "2026-12-20T10:00:20Z",
@@ -1423,7 +1463,7 @@ def test_value_rollup_partial_coverage_gap_stitching_parity(monkeypatch: pytest.
             state="visible",
         )
         _insert_publication(sess, bid_bad, "value_summary", state="visible")
-        _insert_value_rollup(sess, bid_bad, events_b_badver, state="visible", semantic_version=2)
+        _insert_value_rollup(sess, bid_bad, events_b_badver, state="visible", semantic_version=3)
 
         monkeypatch.setattr(hs_perf, "_HS_PERF_CACHE_TTL", 0.0)
         for start, end, interval in (

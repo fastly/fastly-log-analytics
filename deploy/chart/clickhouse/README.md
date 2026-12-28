@@ -58,10 +58,14 @@ sustained background work to take longer.
 Keep `max_concurrent_threads_ratio_to_cores` on `all` and leave ClickHouse's
 default `cpu_slot_preemption = 1` enabled; without a thread limit covering both
 `MASTER THREAD` and `WORKER THREAD`, or with preemption turned off, `weight = 8`
-does not favor pages. ClickHouse 26.9.1 does not support `cpu_slot_parking`, so
-a query blocked on remote I/O holds a CPU slot until it returns: avoid queries
-that call back into the same ClickHouse server, which can deadlock when all
-slots are occupied.
+does not favor pages. ClickHouse 26.9.1 does not support `cpu_slot_parking`, so a query blocked on
+remote I/O holds a CPU slot until it returns: avoid queries that call back into
+the same ClickHouse server, which can deadlock when all slots are occupied. On
+ClickHouse 26.9.1.1629 under sustained concurrent worker + background merge load,
+`max_concurrent_threads_ratio_to_cores = 1.5` can also stall the `cpu`
+`inflight_limit` semaphore (`system.scheduler` `dequeued_requests` stops
+advancing while `inflight_requests` stays full and queries time out); leave
+`workloads.enabled: false` until upgraded or validated under your workload.
 
 Because ClickHouse's `merge_workload` and `mutation_workload` both default to
 `default`, background merges and mutations also share the `all` slot pool and

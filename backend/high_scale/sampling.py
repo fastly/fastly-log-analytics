@@ -7,7 +7,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from backend.utils.runtime_modes import _env_flag_enabled
+from backend.core.clickhouse.constants import weighted_rollups_write_enabled
 
 # ifNull makes the type Float64, so a weighted sum over no rows is 0 rather than NULL.
 _SQL_SAMPLE_WEIGHT = (
@@ -20,12 +20,8 @@ _SQL_SAMPLE_WEIGHT_ALIAS = "_sample_weight"
 
 
 def _weighted_rollups_write_enabled() -> bool:
-    """Return whether High-Scale additive weighted rollup columns should be written.
-
-    Integration note: wire to ``backend.core.clickhouse.constants.weighted_rollups_write_enabled``
-    once merged with WT1.
-    """
-    return _env_flag_enabled("HIGH_SCALE_WEIGHTED_ROLLUPS_WRITE")
+    """Return whether High-Scale additive weighted rollup columns should be written."""
+    return weighted_rollups_write_enabled()
 
 
 def canonical_sample_prob(value: float | None) -> float:

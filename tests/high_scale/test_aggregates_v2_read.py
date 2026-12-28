@@ -345,23 +345,59 @@ def test_security_window_budget_fences_pending_and_uses_half_open_end(
         db.query(
             "INSERT INTO request_aggregates_v2 "
             "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
+            f"('{_SERVICE_ID}', '2026-12-20 01:05:00', 'cache', 'HIT', 10, '{_BATCH_VISIBLE}', 'visible'), "
             f"('{_SERVICE_ID}', '2026-12-20 01:10:00', 'cache', 'HIT', 15, '{_BATCH_VISIBLE}', 'visible')"
+        )
+        db.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{_SERVICE_ID}', 'request', '1', '{_BATCH_VISIBLE}', 'visible', 1), "
+            f"('{_SERVICE_ID}', 'request', '1', '{_BATCH_PENDING}', 'pending', 1)"
+        )
+        fact_rows = [
+            *(
+                f"('{_SERVICE_ID}', '2026-12-20 01:10:15.000', '{_BATCH_VISIBLE}', 'visible', 'US', '1.2.3.4', '/a', map())"
+                for _ in range(15)
+            ),
+            *(
+                f"('{_SERVICE_ID}', '2026-12-20 01:10:15.000', '{_BATCH_PENDING}', 'pending', 'US', '1.2.3.4', '/p', map())"
+                for _ in range(99)
+            ),
+            f"('{_SERVICE_ID}', '2026-12-20 01:10:30.000', '{_BATCH_VISIBLE}', 'visible', 'US', '1.2.3.4', '/edge', map())",
+        ]
+        db.query(
+            "INSERT INTO request_facts "
+            "(service_id, event_timestamp, batch_id, publication_state, country, client_ip, url, custom_fields) VALUES "
+            + ", ".join(fact_rows)
         )
         client = _ChdbAggClient(db)
         start = datetime(2026, 12, 20, 1, 0, 0, tzinfo=UTC)
         on_minute_end = datetime(2026, 12, 20, 1, 10, 0, tzinfo=UTC)
         mid_minute_end = datetime(2026, 12, 20, 1, 10, 30, tzinfo=UTC)
+        next_minute_end = datetime(2026, 12, 20, 1, 11, 0, tzinfo=UTC)
 
-        # On-minute end excludes bucket 01:10:00 (0 visible <= 20).
+        # On-minute end counts [01:00, 01:10) aggregate only (10 visible), excluding 01:10 agg/facts and pending 99.
         assert (
-            hs_security._hs_window_exceeds_exact_budget(client, _SERVICE_ID, start, on_minute_end, max_rows=20) is False
+            hs_security._hs_window_exceeds_exact_budget(client, _SERVICE_ID, start, on_minute_end, max_rows=9) is True
         )
-        # Mid-minute end includes bucket 01:10:00 (visible 25 > 20), excludes pending 99.
+        assert (
+            hs_security._hs_window_exceeds_exact_budget(client, _SERVICE_ID, start, on_minute_end, max_rows=10) is False
+        )
+        # Mid-minute end splits [01:00, 01:10) agg (10) + [01:10:00, 01:10:30) facts (15) = 25,
+        # avoiding whole-minute over-count from 01:10 agg (25), pending 99, and 01:10:30 half-open end.
         assert (
             hs_security._hs_window_exceeds_exact_budget(client, _SERVICE_ID, start, mid_minute_end, max_rows=20) is True
         )
         assert (
             hs_security._hs_window_exceeds_exact_budget(client, _SERVICE_ID, start, mid_minute_end, max_rows=25)
+            is False
+        )
+        # Full minute [01:00, 01:11) includes 01:05 (10) + 01:10 (10 + 15) = 35 visible, excluding pending 99.
+        assert (
+            hs_security._hs_window_exceeds_exact_budget(client, _SERVICE_ID, start, next_minute_end, max_rows=34)
+            is True
+        )
+        assert (
+            hs_security._hs_window_exceeds_exact_budget(client, _SERVICE_ID, start, next_minute_end, max_rows=35)
             is False
         )
 

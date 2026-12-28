@@ -2499,6 +2499,7 @@ def network_health(
                     "sum(ploss_v) AS p_sum, sum(ploss_c) AS p_cnt, sum(err_v) AS i_errs, sum(req_v) AS i_reqs "
                     "FROM ("
                     f"SELECT country, custom_fields, event_timestamp, "
+                    f"{'`_cf_metro`, `_cf_lat`, `_cf_lon`, ' if is_v2 else ''}"
                     f"if({rtt_expr} > 0 AND isFinite({rtt_expr}), [{_sk_slot_expr(f'ifNull({rtt_expr}, 0.0)')}], CAST([], 'Array(Int32)')) AS rtt_sk_k, "
                     f"if({rtt_expr} > 0 AND isFinite({rtt_expr}), [_sample_weight], CAST([], 'Array(Float64)')) AS rtt_sk_wf, "
                     f"ifNull({ploss_expr}, 0.0) * _sample_weight AS ploss_v, "

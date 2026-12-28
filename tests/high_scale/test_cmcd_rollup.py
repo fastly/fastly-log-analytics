@@ -892,7 +892,10 @@ def test_cmcd_rollup_chdb_parity_all_sections_multi_minute_multi_batch(
             assert re.search(rf"\b{col}\b", bd_sql) is None, col
         assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
         assert "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h))" in bd_sql
-        assert "sumMap(mtp_hist_v) AS _mh" in bd_sql
+        assert (
+            f"sumMap(if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
+            "w_mtp_hist_v, CAST(mtp_hist_v, 'Map(UInt16, Float64)'))) AS _mh" in bd_sql
+        )
         assert "arrayCumSum(" in bd_sql and "quantileTDigestWeighted" not in bd_sql
 
         CmcdAggregatesResponse.model_validate(roll_res)
@@ -1039,7 +1042,10 @@ def test_cmcd_rollup_chdb_parity_no_ot_uses_all_prefix_and_bl_without_bs(
             assert re.search(rf"\b{col}\b", bd_sql) is None, col
         assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
         assert "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h))" in bd_sql
-        assert "sumMap(mtp_hist_all) AS _mh" in bd_sql
+        assert (
+            f"sumMap(if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
+            "w_mtp_hist_all, CAST(mtp_hist_all, 'Map(UInt16, Float64)'))) AS _mh" in bd_sql
+        )
         assert "arrayCumSum(" in bd_sql and "quantileTDigestWeighted" not in bd_sql
         assert roll_res["overview"]["rebuffer_rate"] == 0.0
         assert roll_res["overview"]["active_sessions"] == raw_res["overview"]["active_sessions"]
@@ -1390,7 +1396,7 @@ def test_cmcd_rollup_incomplete_window_pending_and_bad_semver_fallback(
         assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
         assert res["overview"]["active_sessions"] == 2
 
-    # 7. Incompatible semantic_version != 1 -> fallback to raw.
+    # 7. Incompatible semantic_version NOT IN (1, 2) -> fallback to raw.
     for bad_dom, bad_tbl, extra_cols, extra_vals in (
         ("cmcd_summary", CMCD_SUMMARY_TABLE, "ot, events", "'v', 1"),
         ("cmcd_dims", CMCD_DIMS_TABLE, "dimension, value, request_count", "'ot', 'v', 1"),
@@ -1408,7 +1414,7 @@ def test_cmcd_rollup_incomplete_window_pending_and_bad_semver_fallback(
             bkt_sql = f"toDateTime('{base:%Y-%m-%d %H:%M:%S}', 'UTC')"
             db.query(
                 f"INSERT INTO {bad_tbl} (service_id, bucket_start, {extra_cols}, semantic_version, batch_id, publication_state) "
-                f"VALUES ('{_SERVICE_ID}', {bkt_sql}, {extra_vals}, 2, '{bad_bid}', 'visible')"
+                f"VALUES ('{_SERVICE_ID}', {bkt_sql}, {extra_vals}, 3, '{bad_bid}', 'visible')"
             )
             _insert_publication(db, _SERVICE_ID, bad_dom, bad_bid, state="visible", rows=1)
             client = _ChdbClient(db)

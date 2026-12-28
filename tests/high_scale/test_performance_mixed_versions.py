@@ -177,16 +177,25 @@ def _seed_dataset(
         p95 = 999_999.0 if is_legacy else d["latency_p95_ms"]
         p99 = 999_999.0 if is_legacy else d["latency_p99_ms"]
         lat_sum = 999_999_999.0 if is_legacy else d["latency_sum_ms"]
+        w_lat_sum = 999_999_999.0 if is_legacy else d["w_latency_sum_ms"]
         sk_v = [] if is_legacy else d["latency_sk_v"]
         sk_w = [] if is_legacy else d["latency_sk_w"]
+        sk_wf = [] if is_legacy else d["latency_sk_wf"]
         db.query(
-            "INSERT INTO performance_minute_dimensions VALUES ("
+            "INSERT INTO performance_minute_dimensions ("
+            "service_id, bucket_start, dimension, value, requests, latency_count, latency_sum_ms, "
+            "latency_p50_ms, latency_p95_ms, latency_p99_ms, latency_min_us, latency_max_us, "
+            "latency_sk_v, latency_sk_w, semantic_version, batch_id, publication_state, "
+            "w_requests, w_latency_count, w_latency_sum_ms, latency_sk_wf"
+            ") VALUES ("
             f"{_sql_lit(service_id)}, {_sql_lit(ts_str)}, {_sql_lit(d['dimension'])}, {_sql_lit(d['value'])}, "
             f"{d['requests']}, {d['latency_count']}, {_sql_lit(lat_sum)}, "
             f"{_sql_lit(p50)}, {_sql_lit(p95)}, {_sql_lit(p99)}, "
             f"{_sql_lit(d['latency_min_us'])}, {_sql_lit(d['latency_max_us'])}, "
             f"{_ch_array(sk_v, 'Float64')}, {_ch_array(sk_w, 'UInt32')}, "
-            f"{sem_ver}, {_sql_lit(batch_id)}, 'visible')"
+            f"{sem_ver}, {_sql_lit(batch_id)}, 'visible', "
+            f"{d['w_requests']}, {d['w_latency_count']}, {_sql_lit(w_lat_sum)}, "
+            f"{_ch_array(sk_wf, 'Float64')})"
         )
 
     for s in proj.summary_rows:
@@ -200,13 +209,29 @@ def _seed_dataset(
         wait_ms = 999_999.0 if wf_leg else s["origin_wait_sum_ms"]
         odl_ms = 999_999.0 if wf_leg else s["origin_download_sum_ms"]
         cdl_ms = 999_999.0 if wf_leg else s["client_download_sum_ms"]
+        w_edge_ms = 999_999.0 if wf_leg else s["w_edge_processing_sum_ms"]
+        w_wait_ms = 999_999.0 if wf_leg else s["w_origin_wait_sum_ms"]
+        w_odl_ms = 999_999.0 if wf_leg else s["w_origin_download_sum_ms"]
+        w_cdl_ms = 999_999.0 if wf_leg else s["w_client_download_sum_ms"]
         ttl_lt = 999_999 if ttl_leg else s["ttl_lt_60s"]
+        w_ttl_lt = 999_999.0 if ttl_leg else s["w_ttl_lt_60s"]
         db.query(
-            "INSERT INTO performance_minute_summary VALUES ("
+            "INSERT INTO performance_minute_summary ("
+            "service_id, bucket_start, component_count, edge_processing_sum_ms, origin_wait_sum_ms, "
+            "origin_download_sum_ms, client_download_sum_ms, batch_id, publication_state, "
+            "first_byte_count, last_byte_count, semantic_version, "
+            "ttl_lt_60s, ttl_1m_1h, ttl_1h_1d, ttl_gt_1d, ttl_semantic_version, "
+            "w_component_count, w_first_byte_count, w_last_byte_count, "
+            "w_edge_processing_sum_ms, w_origin_wait_sum_ms, w_origin_download_sum_ms, w_client_download_sum_ms, "
+            "w_ttl_lt_60s, w_ttl_1m_1h, w_ttl_1h_1d, w_ttl_gt_1d"
+            ") VALUES ("
             f"{_sql_lit(service_id)}, {_sql_lit(ts_str)}, {s['component_count']}, "
             f"{edge_ms}, {wait_ms}, {odl_ms}, {cdl_ms}, {_sql_lit(batch_id)}, 'visible', "
             f"{s['first_byte_count']}, {s['last_byte_count']}, {wf_ver}, "
-            f"{ttl_lt}, {s['ttl_1m_1h']}, {s['ttl_1h_1d']}, {s['ttl_gt_1d']}, {ttl_ver})"
+            f"{ttl_lt}, {s['ttl_1m_1h']}, {s['ttl_1h_1d']}, {s['ttl_gt_1d']}, {ttl_ver}, "
+            f"{s['w_component_count']}, {s['w_first_byte_count']}, {s['w_last_byte_count']}, "
+            f"{w_edge_ms}, {w_wait_ms}, {w_odl_ms}, {w_cdl_ms}, "
+            f"{w_ttl_lt}, {s['w_ttl_1m_1h']}, {s['w_ttl_1h_1d']}, {s['w_ttl_gt_1d']})"
         )
 
 

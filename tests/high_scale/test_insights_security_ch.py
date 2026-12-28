@@ -95,10 +95,10 @@ def _service(client: _FakeRealClickHouseClient) -> HighScaleService:
     return make_ch_test_service(client, "svc-insights-sec", b"insights-sec-secret-32-bytes-00!")
 
 
-def _sec_req() -> tuple[Any, str, str]:
+def _sec_req(filters: dict[str, Any] | None = None) -> tuple[Any, str, str]:
     now = datetime.now(UTC)
     req = SimpleNamespace(
-        filters={},
+        filters=filters or {},
         filter_mode="include",
         filters_exclude={},
         status_codes=None,
@@ -136,7 +136,8 @@ def _sec_req() -> tuple[Any, str, str]:
 
 def test_security_overview_groups_by_bucket_only_and_splits_top_ips_header() -> None:
     client = _FakeRealClickHouseClient()
-    req, start_s, end_s = _sec_req()
+    # Filter keeps overview_5in1 responsible for fingerprint_coverage instead of security_agg_rollup.
+    req, start_s, end_s = _sec_req(filters={"country": {"mode": "include", "values": ["US"]}})
     result = security.security_aggregates(
         _service(client),
         req,
@@ -189,8 +190,8 @@ def test_security_bot_efficiency_and_proxies_optimize_prewhere_and_string_filter
     assert "grouping(ref_stem) AS g_ref" in bot_sql
     assert "HAVING g_ua = 0 OR (g_ref = 0 AND ref_stem != '')" in bot_sql
     assert "sumIf(raw_cnt, g_ua = 0) OVER ()" in bot_sql
-    assert "ifNull(sumIf(raw_resp_bytes, g_ua = 0) OVER (), 0)" in bot_sql
-    assert "uniqCombined64If(ip, ref_stem != '') AS ref_ips" in bot_sql
+    assert "ifNull(sumIf(raw_resp_bytes, g_ua = 0) OVER (), 0.0)" in bot_sql
+    assert "toFloat64(uniqCombined64If(ip, ref_stem != '')) AS ref_ips" in bot_sql
     assert bot_sql.count("extract(lower(ua),") == 1
     assert bot_sql.count("extract(lower(referer),") == 1
     assert "multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider'" in bot_sql
@@ -204,7 +205,7 @@ def test_security_bot_efficiency_and_proxies_optimize_prewhere_and_string_filter
     proxies_sql = next(sql for sql, _ in client.calls if "/* hs_security:proxies_combined */" in sql)
     assert "AND custom_fields['rtt_min'] != ''" in proxies_sql
     assert proxies_sql.count("FROM request_facts") == 1
-    assert "countIf(rtt_min > 0 AND tcp_rtt > 0) AS q_total" in proxies_sql
+    assert "sumIf(_w, rtt_min > 0 AND tcp_rtt > 0) AS q_total" in proxies_sql
     quality_by_label = {row["label"]: row["value"] for row in result.model_dump()["traffic_quality"]}
     assert quality_by_label == {"Direct Connection": 85.0, "Active Tunnel / Proxy": 10.0, "WiFi / Mobile": 5.0}
 
@@ -642,7 +643,8 @@ def test_security_bot_efficiency_grouping_sets_low_cardinality_and_empty_ua(
                 client_ip String,
                 `_cf_ua` LowCardinality(String) DEFAULT '',
                 `_cf_referer` LowCardinality(String) DEFAULT '',
-                `_cf_resp_bytes` LowCardinality(String) DEFAULT ''
+                `_cf_resp_bytes` LowCardinality(String) DEFAULT '',
+                `_cf_sample_prob` String DEFAULT ''
             ) ENGINE = MergeTree ORDER BY (service_id, event_timestamp)
             """
         )
@@ -667,7 +669,8 @@ def test_security_bot_efficiency_grouping_sets_low_cardinality_and_empty_ua(
         # Empty-UA-only + empty-IP rows: site totals include all rows, ref excludes empty IP, ua output omits key=''.
         db.query(
             """
-            INSERT INTO request_facts VALUES
+            INSERT INTO request_facts
+            (service_id, event_timestamp, client_ip, `_cf_ua`, `_cf_referer`, `_cf_resp_bytes`) VALUES
             ('svc-insights-sec', toDateTime64('2026-12-20 12:00:00', 3, 'UTC'), '198.51.100.1', '', 'https://www.openai.com/chat', '900'),
             ('svc-insights-sec', toDateTime64('2026-12-20 12:01:00', 3, 'UTC'), '', '', 'https://www.openai.com/chat', '100')
             """
@@ -695,7 +698,8 @@ def test_security_bot_efficiency_grouping_sets_low_cardinality_and_empty_ua(
         # Add a bot UA row: site_resp_bytes must include the empty-UA rows (900 + 100 + 500 = 1500).
         db.query(
             """
-            INSERT INTO request_facts VALUES
+            INSERT INTO request_facts
+            (service_id, event_timestamp, client_ip, `_cf_ua`, `_cf_referer`, `_cf_resp_bytes`) VALUES
             ('svc-insights-sec', toDateTime64('2026-12-20 12:02:00', 3, 'UTC'), '198.51.100.2', 'GPTBot/1.0', 'https://www.openai.com/x', '500')
             """
         )

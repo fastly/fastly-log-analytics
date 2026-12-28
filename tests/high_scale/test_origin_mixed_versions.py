@@ -172,6 +172,8 @@ def _seed_dataset(
         sem_ver = 1 if is_legacy else entry["semantic_version"]
         misses = 99999 if is_legacy else entry["misses"]
         passes = 88888 if is_legacy else entry["passes"]
+        w_misses = 99999.0 if is_legacy else entry["w_misses"]
+        w_passes = 88888.0 if is_legacy else entry["w_passes"]
         bucket_str = entry["bucket_start"].replace("T", " ").replace("+00:00", "")
         summary_values.append(
             f"({_sql_lit(service_id)}, toDateTime({_sql_lit(bucket_str)}, 'UTC'), "
@@ -187,10 +189,31 @@ def _seed_dataset(
             f"{_ch_array(entry['ttlb_sk_v'], 'Float64')}, {_ch_array(entry['ttlb_sk_w'], 'UInt32')}, "
             f"{_ch_array(entry['overhead_sk_v'], 'Float64')}, {_ch_array(entry['overhead_sk_w'], 'UInt32')}, "
             f"{_ch_array(entry['origin_bytes_sk_v'], 'Float64')}, {_ch_array(entry['origin_bytes_sk_w'], 'UInt32')}, "
-            f"{_sql_lit(batch_id)}, 'visible', {entry['capture_v1']}, {sem_ver})"
+            f"{_sql_lit(batch_id)}, 'visible', {entry['capture_v1']}, {sem_ver}, "
+            f"{entry['w_requests']}, {w_misses}, {w_passes}, "
+            f"{entry['w_origin_5xx']}, {entry['w_status_count']}, {entry['w_origin_bytes']}, "
+            f"{entry['w_latency_count']}, {entry['w_ttlb_count']}, {entry['w_overhead_count']}, "
+            f"{entry['w_origin_bytes_count']}, "
+            f"{_ch_array(entry['latency_sk_wf'], 'Float64')}, "
+            f"{_ch_array(entry['ttlb_sk_wf'], 'Float64')}, "
+            f"{_ch_array(entry['overhead_sk_wf'], 'Float64')}, "
+            f"{_ch_array(entry['origin_bytes_sk_wf'], 'Float64')})"
         )
     if summary_values:
-        db.query("INSERT INTO origin_minute_summary VALUES " + ", ".join(summary_values))
+        db.query(
+            "INSERT INTO origin_minute_summary ("
+            "service_id, bucket_start, requests, misses, passes, origin_5xx, status_count, origin_bytes, "
+            "latency_count, ttlb_count, overhead_count, origin_bytes_count, "
+            "latency_p50_us, latency_p75_us, latency_p95_us, latency_p99_us, "
+            "ttlb_p50_us, ttlb_p95_us, cdn_overhead_p50_us, origin_bytes_p50, "
+            "latency_sk_v, latency_sk_w, ttlb_sk_v, ttlb_sk_w, "
+            "overhead_sk_v, overhead_sk_w, origin_bytes_sk_v, origin_bytes_sk_w, "
+            "batch_id, publication_state, capture_v1, semantic_version, "
+            "w_requests, w_misses, w_passes, w_origin_5xx, w_status_count, w_origin_bytes, "
+            "w_latency_count, w_ttlb_count, w_overhead_count, w_origin_bytes_count, "
+            "latency_sk_wf, ttlb_sk_wf, overhead_sk_wf, origin_bytes_sk_wf"
+            ") VALUES " + ", ".join(summary_values)
+        )
 
     dim_values = []
     for entry in projection.dimension_rows:
@@ -198,6 +221,7 @@ def _seed_dataset(
         is_legacy = bucket in legacy_dim_minutes
         sem_ver = 1 if is_legacy else entry["semantic_version"]
         reqs = 77777 if is_legacy and entry["dimension"] != "_capture" else entry["requests"]
+        w_reqs = 77777.0 if is_legacy and entry["dimension"] != "_capture" else entry["w_requests"]
         bucket_str = entry["bucket_start"].replace("T", " ").replace("+00:00", "")
         dim_values.append(
             f"({_sql_lit(service_id)}, toDateTime({_sql_lit(bucket_str)}, 'UTC'), "
@@ -206,10 +230,19 @@ def _seed_dataset(
             f"{_sql_lit(entry['latency_p50_us'])}, {_sql_lit(entry['latency_p95_us'])}, "
             f"{_sql_lit(entry['latency_p99_us'])}, "
             f"{_ch_array(entry['latency_sk_v'], 'Float64')}, {_ch_array(entry['latency_sk_w'], 'UInt32')}, "
-            f"{_sql_lit(batch_id)}, 'visible', {entry['capture_v1']}, {sem_ver})"
+            f"{_sql_lit(batch_id)}, 'visible', {entry['capture_v1']}, {sem_ver}, "
+            f"{w_reqs}, {entry['w_origin_5xx']}, {entry['w_origin_bytes']}, {entry['w_latency_count']}, "
+            f"{_ch_array(entry['latency_sk_wf'], 'Float64')})"
         )
     if dim_values:
-        db.query("INSERT INTO origin_minute_dimensions VALUES " + ", ".join(dim_values))
+        db.query(
+            "INSERT INTO origin_minute_dimensions ("
+            "service_id, bucket_start, dimension, value, requests, origin_5xx, origin_bytes, latency_count, "
+            "latency_p50_us, latency_p95_us, latency_p99_us, latency_sk_v, latency_sk_w, "
+            "batch_id, publication_state, capture_v1, semantic_version, "
+            "w_requests, w_origin_5xx, w_origin_bytes, w_latency_count, latency_sk_wf"
+            ") VALUES " + ", ".join(dim_values)
+        )
 
 
 def _event(

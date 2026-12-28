@@ -50,7 +50,7 @@ def _service(client: _FakeRealClickHouseClient, sid: str = "svc-ch-ins") -> High
 
 
 def _sec_req(filters: dict[str, Any] | None = None, bucket_seconds: int = 3600) -> tuple[Any, str, str]:
-    now = datetime.now(UTC)
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
     req = SimpleNamespace(filters=filters or {}, bucket_seconds=bucket_seconds)
     return req, (now - timedelta(hours=24)).isoformat(), now.isoformat()
 

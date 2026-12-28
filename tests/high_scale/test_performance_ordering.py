@@ -83,16 +83,23 @@ def test_partial_day_combines_clipped_events_with_complete_minutes_before_rankin
         db.query(
             f"CREATE VIEW performance_minute_dimensions AS SELECT {core}, "
             "if(number < 2, 'url', 'asn') AS dimension, ['/tail','/steady','123','456'][number + 1] AS value, "
-            "if(number % 2 = 0, 9, 11) AS latency_count, if(number % 2 = 0, 1000., 5000.) AS latency_min_us, "
+            "if(number % 2 = 0, 9, 11) AS latency_count, toFloat64(latency_count) AS w_latency_count, "
+            "if(number % 2 = 0, 1000., 5000.) AS latency_min_us, "
             "latency_min_us AS latency_max_us, latency_count * latency_min_us AS latency_sum_ms, "
+            "toFloat64(latency_sum_ms) AS w_latency_sum_ms, "
             "latency_min_us AS latency_p50_ms, latency_min_us AS latency_p95_ms, latency_min_us AS latency_p99_ms, "
-            "[latency_min_us] AS latency_sk_v, [latency_count] AS latency_sk_w, 2 AS semantic_version FROM numbers(4)"
+            "[latency_min_us] AS latency_sk_v, [latency_count] AS latency_sk_w, "
+            "[toFloat64(latency_count)] AS latency_sk_wf, 2 AS semantic_version FROM numbers(4)"
         )
         db.query(
             f"CREATE VIEW performance_minute_summary AS SELECT {core}, 3 AS semantic_version, 9 AS component_count, "
-            "9 AS first_byte_count, 9 AS last_byte_count, 8.5 AS edge_processing_sum_ms, 0.5 AS origin_wait_sum_ms, "
-            "0.5 AS origin_download_sum_ms, 0. AS client_download_sum_ms, "
-            "9 AS ttl_lt_60s, 0 AS ttl_1m_1h, 0 AS ttl_1h_1d, 0 AS ttl_gt_1d, 1 AS ttl_semantic_version"
+            "toFloat64(9) AS w_component_count, 9 AS first_byte_count, toFloat64(9) AS w_first_byte_count, "
+            "9 AS last_byte_count, toFloat64(9) AS w_last_byte_count, 8.5 AS edge_processing_sum_ms, "
+            "8.5 AS w_edge_processing_sum_ms, 0.5 AS origin_wait_sum_ms, 0.5 AS w_origin_wait_sum_ms, "
+            "0.5 AS origin_download_sum_ms, 0.5 AS w_origin_download_sum_ms, 0. AS client_download_sum_ms, "
+            "0. AS w_client_download_sum_ms, 9 AS ttl_lt_60s, toFloat64(9) AS w_ttl_lt_60s, "
+            "0 AS ttl_1m_1h, toFloat64(0) AS w_ttl_1m_1h, 0 AS ttl_1h_1d, toFloat64(0) AS w_ttl_1h_1d, "
+            "0 AS ttl_gt_1d, toFloat64(0) AS w_ttl_gt_1d, 1 AS ttl_semantic_version"
         )
         db.query(
             f"CREATE VIEW request_aggregates AS SELECT {core}, 'ttl' AS dimension, '30' AS value, 9 AS request_count"

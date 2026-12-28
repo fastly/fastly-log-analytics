@@ -719,7 +719,9 @@ def test_security_folds_verified_bots_ts_into_overview_5in1_and_reduces_queries(
         return []
 
     client = _FakeRealCHClient(_handler)
-    req = SimpleNamespace(filters={}, bucket_seconds=300)
+    # Filter keeps overview_5in1 eligible instead of routing verified_bots_ts to security_agg_rollup.
+    req_filters = {"country": {"mode": "include", "values": ["US"]}}
+    req = SimpleNamespace(filters=req_filters, bucket_seconds=300)
     end = datetime.now(UTC)
     start = end - timedelta(hours=24)
 
@@ -774,7 +776,7 @@ def test_security_folds_verified_bots_ts_into_overview_5in1_and_reduces_queries(
         client.calls.clear()
         hs_security.security_aggregates(
             _service(client, f"svc-ch-sec-{bad_bs}"),
-            SimpleNamespace(filters={}, bucket_seconds=bad_bs),
+            SimpleNamespace(filters=req_filters, bucket_seconds=bad_bs),
             start.isoformat(),
             end.isoformat(),
             sections={"ipv6_adoption", "proxy_dist", "verified_bots_ts"},

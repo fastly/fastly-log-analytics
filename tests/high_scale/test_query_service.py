@@ -1149,6 +1149,8 @@ class PredicateClient:
         self.db.row_factory = sqlite3.Row
         self.db.create_function("toStartOfMinute", 1, lambda value: value[:16] + ":00.000000")
         self.db.create_function("toStartOfHour", 1, lambda value: value[:13] + ":00:00.000000")
+        self.db.create_function("toFloat64", 1, float)
+        self.db.create_function("if", 3, lambda cond, truthy, falsy: truthy if cond else falsy)
         self.db.create_aggregate(
             "argMax",
             2,
@@ -1179,12 +1181,15 @@ class PredicateClient:
         self.db.execute(
             "CREATE TABLE request_aggregates AS "
             "SELECT toStartOfMinute(event_timestamp) AS bucket_start, 'url' AS dimension, url AS value, "
-            "count(*) AS request_count, service_id, 'projection' AS batch_id, publication_state FROM request_facts "
+            "count(*) AS request_count, CAST(count(*) AS REAL) AS w_request_count, "
+            "service_id, 'projection' AS batch_id, publication_state FROM request_facts "
             "GROUP BY bucket_start, url, service_id, publication_state UNION ALL "
-            "SELECT toStartOfMinute(event_timestamp), 'cache', 'HIT', count(*), service_id, 'projection', "
-            "publication_state FROM request_facts GROUP BY toStartOfMinute(event_timestamp), service_id, publication_state UNION ALL "
-            "SELECT toStartOfMinute(event_timestamp), 'country', country, count(*), service_id, 'projection', "
-            "publication_state FROM request_facts GROUP BY toStartOfMinute(event_timestamp), country, service_id, publication_state"
+            "SELECT toStartOfMinute(event_timestamp), 'cache', 'HIT', count(*), CAST(count(*) AS REAL), "
+            "service_id, 'projection', publication_state FROM request_facts "
+            "GROUP BY toStartOfMinute(event_timestamp), service_id, publication_state UNION ALL "
+            "SELECT toStartOfMinute(event_timestamp), 'country', country, count(*), CAST(count(*) AS REAL), "
+            "service_id, 'projection', publication_state FROM request_facts "
+            "GROUP BY toStartOfMinute(event_timestamp), country, service_id, publication_state"
         )
 
     @staticmethod
@@ -1249,7 +1254,8 @@ def test_dashboard_counts_requests_without_url_capture(event_window, interval: s
     client.db.executescript(
         "CREATE TEMP VIEW request_aggregates AS SELECT * FROM main.request_aggregates WHERE dimension != 'url';"
         "CREATE VIEW request_aggregates_1h_v2 AS SELECT '2026-10-23 12:00:00.000000' AS bucket_start, "
-        "'cache' AS dimension, 'MISS' AS value, 5 AS request_count, 'svc' AS service_id, 1 AS generation;"
+        "'cache' AS dimension, 'MISS' AS value, 5 AS request_count, 5.0 AS w_request_count, "
+        "'svc' AS service_id, 1 AS generation;"
         "CREATE VIEW request_aggregates_1h_v2_marker AS SELECT 'svc' AS service_id, "
         "'2026-10-23 12:00:00.000000' AS bucket_start, 1 AS generation, 100 AS built_at;"
         "CREATE VIEW request_aggregates_1h_v2_dirty AS SELECT '' AS service_id, "
@@ -1549,7 +1555,7 @@ def test_waterfall_projection_distinguishes_zero_from_missing_origin_timing() ->
 
     assert zero["origin_wait_sum_ms"] == 0
     assert zero["origin_download_sum_ms"] == 60
-    assert (zero["first_byte_count"], zero["last_byte_count"], zero["semantic_version"]) == (1, 1, 3)
+    assert (zero["first_byte_count"], zero["last_byte_count"], zero["semantic_version"]) == (1, 1, 4)
     assert (missing["first_byte_count"], missing["last_byte_count"]) == (0, 0)
     hit = build_performance_projection_rows(
         (_perf_event(elapsed=100_000, ttfb=0.075, cache="HIT", ottfb=None, ottlb=None),)
@@ -1704,21 +1710,37 @@ def _waterfall_chdb_client(tmp_path, *, legacy_row: bool):
         )
     db.query(
         "CREATE TABLE performance_minute_summary (service_id String, bucket_start DateTime('UTC'), "
-        "component_count UInt64, edge_processing_sum_ms Float64, origin_wait_sum_ms Float64, "
-        "origin_download_sum_ms Float64, client_download_sum_ms Float64, batch_id UUID, publication_state String, "
-        "first_byte_count UInt64 DEFAULT 0, last_byte_count UInt64 DEFAULT 0, semantic_version UInt8 DEFAULT 1"
+        "component_count UInt64, w_component_count Float64 DEFAULT 0, "
+        "edge_processing_sum_ms Float64, w_edge_processing_sum_ms Float64 DEFAULT 0, "
+        "origin_wait_sum_ms Float64, w_origin_wait_sum_ms Float64 DEFAULT 0, "
+        "origin_download_sum_ms Float64, w_origin_download_sum_ms Float64 DEFAULT 0, "
+        "client_download_sum_ms Float64, w_client_download_sum_ms Float64 DEFAULT 0, "
+        "batch_id UUID, publication_state String, "
+        "first_byte_count UInt64 DEFAULT 0, w_first_byte_count Float64 DEFAULT 0, "
+        "last_byte_count UInt64 DEFAULT 0, w_last_byte_count Float64 DEFAULT 0, "
+        "semantic_version UInt8 DEFAULT 1"
         ") ENGINE = MergeTree() ORDER BY (service_id, bucket_start)"
     )
     (summary,) = build_performance_projection_rows(_WATERFALL_EVENTS).summary_rows
     db.query(
-        "INSERT INTO performance_minute_summary VALUES ('svc', '2026-09-16 14:00:00', "
-        f"{summary['component_count']}, {summary['edge_processing_sum_ms']}, {summary['origin_wait_sum_ms']}, "
-        f"{summary['origin_download_sum_ms']}, {summary['client_download_sum_ms']}, '{bid}', 'visible', "
-        f"{summary['first_byte_count']}, {summary['last_byte_count']}, {summary['semantic_version']})"
+        "INSERT INTO performance_minute_summary (service_id, bucket_start, component_count, w_component_count, "
+        "edge_processing_sum_ms, w_edge_processing_sum_ms, origin_wait_sum_ms, w_origin_wait_sum_ms, "
+        "origin_download_sum_ms, w_origin_download_sum_ms, client_download_sum_ms, w_client_download_sum_ms, "
+        "batch_id, publication_state, first_byte_count, w_first_byte_count, last_byte_count, w_last_byte_count, "
+        "semantic_version) VALUES ('svc', '2026-09-16 14:00:00', "
+        f"{summary['component_count']}, {summary['w_component_count']}, "
+        f"{summary['edge_processing_sum_ms']}, {summary['w_edge_processing_sum_ms']}, "
+        f"{summary['origin_wait_sum_ms']}, {summary['w_origin_wait_sum_ms']}, "
+        f"{summary['origin_download_sum_ms']}, {summary['w_origin_download_sum_ms']}, "
+        f"{summary['client_download_sum_ms']}, {summary['w_client_download_sum_ms']}, "
+        f"'{bid}', 'visible', {summary['first_byte_count']}, {summary['w_first_byte_count']}, "
+        f"{summary['last_byte_count']}, {summary['w_last_byte_count']}, {summary['semantic_version']})"
     )
     if legacy_row:
         db.query(
-            "INSERT INTO performance_minute_summary VALUES "
+            "INSERT INTO performance_minute_summary (service_id, bucket_start, component_count, "
+            "edge_processing_sum_ms, origin_wait_sum_ms, origin_download_sum_ms, client_download_sum_ms, "
+            "batch_id, publication_state, first_byte_count, last_byte_count, semantic_version) VALUES "
             f"('svc', '2026-09-16 14:01:00', 4, 999.0, 0.0, 0.0, 999.0, '{bid}', 'visible', 4, 4, 2)"
         )
 
@@ -1823,11 +1845,20 @@ def test_ttl_dist_rollup_chdb_parity_edges_and_mixed_legacy_fallback(tmp_path) -
         )
         db.query(
             "CREATE TABLE performance_minute_summary (service_id String, bucket_start DateTime('UTC'), "
-            "component_count UInt64, edge_processing_sum_ms Float64, origin_wait_sum_ms Float64, "
-            "origin_download_sum_ms Float64, client_download_sum_ms Float64, batch_id UUID, publication_state String, "
-            "first_byte_count UInt64 DEFAULT 0, last_byte_count UInt64 DEFAULT 0, semantic_version UInt8 DEFAULT 1, "
-            "ttl_lt_60s UInt64 DEFAULT 0, ttl_1m_1h UInt64 DEFAULT 0, ttl_1h_1d UInt64 DEFAULT 0, "
-            "ttl_gt_1d UInt64 DEFAULT 0, ttl_semantic_version UInt8 DEFAULT 0"
+            "component_count UInt64, w_component_count Float64 DEFAULT 0, "
+            "edge_processing_sum_ms Float64, w_edge_processing_sum_ms Float64 DEFAULT 0, "
+            "origin_wait_sum_ms Float64, w_origin_wait_sum_ms Float64 DEFAULT 0, "
+            "origin_download_sum_ms Float64, w_origin_download_sum_ms Float64 DEFAULT 0, "
+            "client_download_sum_ms Float64, w_client_download_sum_ms Float64 DEFAULT 0, "
+            "batch_id UUID, publication_state String, "
+            "first_byte_count UInt64 DEFAULT 0, w_first_byte_count Float64 DEFAULT 0, "
+            "last_byte_count UInt64 DEFAULT 0, w_last_byte_count Float64 DEFAULT 0, "
+            "semantic_version UInt8 DEFAULT 1, "
+            "ttl_lt_60s UInt64 DEFAULT 0, w_ttl_lt_60s Float64 DEFAULT 0, "
+            "ttl_1m_1h UInt64 DEFAULT 0, w_ttl_1m_1h Float64 DEFAULT 0, "
+            "ttl_1h_1d UInt64 DEFAULT 0, w_ttl_1h_1d Float64 DEFAULT 0, "
+            "ttl_gt_1d UInt64 DEFAULT 0, w_ttl_gt_1d Float64 DEFAULT 0, "
+            "ttl_semantic_version UInt8 DEFAULT 0"
             ") ENGINE = MergeTree() ORDER BY (service_id, bucket_start)"
         )
         # 14:00: waterfall + TTL-only (missing ttfb/elapsed) + NaN/Inf/- + boundary TTLs
@@ -1862,11 +1893,22 @@ def test_ttl_dist_rollup_chdb_parity_edges_and_mixed_legacy_fallback(tmp_path) -
         for s in build_performance_projection_rows((*min0, *min1)).summary_rows:
             ts = s["bucket_start"].replace("T", " ").replace("+00:00", "")
             db.query(
-                "INSERT INTO performance_minute_summary VALUES ('svc', "
-                f"'{ts}', {s['component_count']}, {s['edge_processing_sum_ms']}, {s['origin_wait_sum_ms']}, "
-                f"{s['origin_download_sum_ms']}, {s['client_download_sum_ms']}, '{bid}', 'visible', "
-                f"{s['first_byte_count']}, {s['last_byte_count']}, {s['semantic_version']}, "
-                f"{s['ttl_lt_60s']}, {s['ttl_1m_1h']}, {s['ttl_1h_1d']}, {s['ttl_gt_1d']}, {s['ttl_semantic_version']})"
+                "INSERT INTO performance_minute_summary (service_id, bucket_start, component_count, w_component_count, "
+                "edge_processing_sum_ms, w_edge_processing_sum_ms, origin_wait_sum_ms, w_origin_wait_sum_ms, "
+                "origin_download_sum_ms, w_origin_download_sum_ms, client_download_sum_ms, w_client_download_sum_ms, "
+                "batch_id, publication_state, first_byte_count, w_first_byte_count, last_byte_count, "
+                "w_last_byte_count, semantic_version, ttl_lt_60s, w_ttl_lt_60s, ttl_1m_1h, w_ttl_1m_1h, "
+                "ttl_1h_1d, w_ttl_1h_1d, ttl_gt_1d, w_ttl_gt_1d, ttl_semantic_version) VALUES ('svc', "
+                f"'{ts}', {s['component_count']}, {s['w_component_count']}, "
+                f"{s['edge_processing_sum_ms']}, {s['w_edge_processing_sum_ms']}, "
+                f"{s['origin_wait_sum_ms']}, {s['w_origin_wait_sum_ms']}, "
+                f"{s['origin_download_sum_ms']}, {s['w_origin_download_sum_ms']}, "
+                f"{s['client_download_sum_ms']}, {s['w_client_download_sum_ms']}, '{bid}', 'visible', "
+                f"{s['first_byte_count']}, {s['w_first_byte_count']}, {s['last_byte_count']}, "
+                f"{s['w_last_byte_count']}, {s['semantic_version']}, "
+                f"{s['ttl_lt_60s']}, {s['w_ttl_lt_60s']}, {s['ttl_1m_1h']}, {s['w_ttl_1m_1h']}, "
+                f"{s['ttl_1h_1d']}, {s['w_ttl_1h_1d']}, {s['ttl_gt_1d']}, {s['w_ttl_gt_1d']}, "
+                f"{s['ttl_semantic_version']})"
             )
 
         def _param(value: Any) -> str:
@@ -1942,7 +1984,11 @@ def test_ttl_dist_rollup_chdb_parity_edges_and_mixed_legacy_fallback(tmp_path) -
 
         # 4. Mixed ttl_semantic_version=0 + 1 with semantic_version=3: ttl_dist falls back, waterfall stays on rollup!
         db.query(
-            "INSERT INTO performance_minute_summary VALUES ('svc', '2026-09-16 14:01:00', "
+            "INSERT INTO performance_minute_summary (service_id, bucket_start, component_count, "
+            "edge_processing_sum_ms, origin_wait_sum_ms, origin_download_sum_ms, client_download_sum_ms, "
+            "batch_id, publication_state, first_byte_count, last_byte_count, semantic_version, "
+            "ttl_lt_60s, ttl_1m_1h, ttl_1h_1d, ttl_gt_1d, ttl_semantic_version) "
+            "VALUES ('svc', '2026-09-16 14:01:00', "
             f"0, 0.0, 0.0, 0.0, 0.0, '{bid}', 'visible', 0, 0, 3, 999, 0, 0, 0, 0)"
         )
         hs_performance._perf_memo.cache.clear()
@@ -1979,7 +2025,11 @@ def test_ttl_dist_rollup_chdb_parity_edges_and_mixed_legacy_fallback(tmp_path) -
         # 5. Also verify waterfall-only legacy (semantic_version=2, ttl_semantic_version=1) keeps ttl_dist on rollup.
         db.query("DELETE FROM performance_minute_summary WHERE ttl_semantic_version = 0")
         db.query(
-            "INSERT INTO performance_minute_summary VALUES ('svc', '2026-09-16 14:01:00', "
+            "INSERT INTO performance_minute_summary (service_id, bucket_start, component_count, "
+            "edge_processing_sum_ms, origin_wait_sum_ms, origin_download_sum_ms, client_download_sum_ms, "
+            "batch_id, publication_state, first_byte_count, last_byte_count, semantic_version, "
+            "ttl_lt_60s, ttl_1m_1h, ttl_1h_1d, ttl_gt_1d, ttl_semantic_version) "
+            "VALUES ('svc', '2026-09-16 14:01:00', "
             f"1, 500.0, 0.0, 0.0, 0.0, '{bid}', 'visible', 1, 1, 2, 0, 0, 0, 0, 1)"
         )
         hs_performance._perf_memo.cache.clear()
@@ -2012,8 +2062,8 @@ def test_build_performance_projection_rows() -> None:
     projection = build_performance_projection_rows(events)
     assert events == original
     assert projection.summary_rows == (
-        {"bucket_start": "2026-09-16T14:00:00+00:00", "component_count": 2, "first_byte_count": 1, "last_byte_count": 1, "semantic_version": 3, "edge_processing_sum_ms": 60.0, "origin_wait_sum_ms": 40.0, "origin_download_sum_ms": 50.0, "client_download_sum_ms": 150.0, "ttl_lt_60s": 0, "ttl_1m_1h": 0, "ttl_1h_1d": 0, "ttl_gt_1d": 0, "ttl_semantic_version": 1},
-        {"bucket_start": "2026-09-16T14:01:00+00:00", "component_count": 1, "first_byte_count": 1, "last_byte_count": 1, "semantic_version": 3, "edge_processing_sum_ms": 60.0, "origin_wait_sum_ms": 40.0, "origin_download_sum_ms": 50.0, "client_download_sum_ms": 150.0, "ttl_lt_60s": 0, "ttl_1m_1h": 0, "ttl_1h_1d": 0, "ttl_gt_1d": 0, "ttl_semantic_version": 1},
+        {"bucket_start": "2026-09-16T14:00:00+00:00", "component_count": 2, "w_component_count": 2.0, "first_byte_count": 1, "w_first_byte_count": 1.0, "last_byte_count": 1, "w_last_byte_count": 1.0, "semantic_version": 4, "edge_processing_sum_ms": 60.0, "w_edge_processing_sum_ms": 60.0, "origin_wait_sum_ms": 40.0, "w_origin_wait_sum_ms": 40.0, "origin_download_sum_ms": 50.0, "w_origin_download_sum_ms": 50.0, "client_download_sum_ms": 150.0, "w_client_download_sum_ms": 150.0, "ttl_lt_60s": 0, "w_ttl_lt_60s": 0.0, "ttl_1m_1h": 0, "w_ttl_1m_1h": 0.0, "ttl_1h_1d": 0, "w_ttl_1h_1d": 0.0, "ttl_gt_1d": 0, "w_ttl_gt_1d": 0.0, "ttl_semantic_version": 2},
+        {"bucket_start": "2026-09-16T14:01:00+00:00", "component_count": 1, "w_component_count": 1.0, "first_byte_count": 1, "w_first_byte_count": 1.0, "last_byte_count": 1, "w_last_byte_count": 1.0, "semantic_version": 4, "edge_processing_sum_ms": 60.0, "w_edge_processing_sum_ms": 60.0, "origin_wait_sum_ms": 40.0, "w_origin_wait_sum_ms": 40.0, "origin_download_sum_ms": 50.0, "w_origin_download_sum_ms": 50.0, "client_download_sum_ms": 150.0, "w_client_download_sum_ms": 150.0, "ttl_lt_60s": 0, "w_ttl_lt_60s": 0.0, "ttl_1m_1h": 0, "w_ttl_1m_1h": 0.0, "ttl_1h_1d": 0, "w_ttl_1h_1d": 0.0, "ttl_gt_1d": 0, "w_ttl_gt_1d": 0.0, "ttl_semantic_version": 2},
     )  # fmt: skip
 
     clamped = build_performance_projection_rows(
@@ -3505,7 +3555,8 @@ def test_origin_unfiltered_range_with_legacy_projection_rows_reads_request_facts
     assert projection_calls
     assert all(
         "countIf(semantic_version < {origin_semantic_version:UInt8})" in sql
-        and params["origin_semantic_version"] == ORIGIN_SEMANTIC_VERSION
+        and params["origin_semantic_version"] == 2
+        and ORIGIN_SEMANTIC_VERSION == 3
         for sql, params in projection_calls
     )
     assert any("origin:legacy_windows" in sql for sql, _ in client.calls)
