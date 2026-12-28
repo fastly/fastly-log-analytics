@@ -1508,7 +1508,7 @@ fn collect(
                     // Keep `cache_ops <= 56` (`CACHE_OP_BUDGET - 8`) after claim/delete/commit `kv_coord_put`s.
                     let soft_reserve = 8u32;
                     let cache_ok = cache_ops_remaining(runtime)
-                        >= soft_reserve + post_collect_cache_ops + 1
+                        > soft_reserve + post_collect_cache_ops
                         && (deletes < MAX_OUTBOX_BATCH
                             || cache_ops_remaining(runtime)
                                 >= FLUSH_CACHE_RESERVE + 2 * (deletes as u32 + 1));
