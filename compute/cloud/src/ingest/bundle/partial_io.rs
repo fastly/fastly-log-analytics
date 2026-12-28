@@ -13,7 +13,7 @@ use crate::ingest::{
 };
 use std::collections::{btree_map::Entry, BTreeMap};
 
-pub(super) const PARTIAL_MAGIC: &[u8; 5] = b"FLPB\x0b";
+pub(super) const PARTIAL_MAGIC: &[u8; 5] = b"FLPB\x0c";
 /// Legacy packed partial head: [`PACKED_LEGACY_MAGIC`], object count (u32 LE), raw length (u64 LE).
 /// Still accepted on read with untagged [`part_key`] continuation objects.
 pub(super) const PACKED_LEGACY_MAGIC: &[u8; 5] = b"FLPB\x04";
@@ -467,7 +467,7 @@ pub(super) fn unreadable(error: &str) -> bool {
 }
 
 /// Bump when encoded state or fixed processing semantics change outside [`Fold::layout`].
-pub(super) const PARTIAL_VERSION: u32 = 13;
+pub(super) const PARTIAL_VERSION: u32 = 14;
 
 /// Legs written or read at a time.
 const LEG_CHUNK: usize = 512;
@@ -517,6 +517,9 @@ impl Acc {
         out.put(&v.to_le_bytes())
     }
     pub(super) fn put_i64(out: &mut impl PartialSink, v: i64) -> Result<(), String> {
+        out.put(&v.to_le_bytes())
+    }
+    fn put_f64(out: &mut impl PartialSink, v: f64) -> Result<(), String> {
         out.put(&v.to_le_bytes())
     }
     fn put_str(out: &mut impl PartialSink, s: &str) -> Result<(), String> {
@@ -610,14 +613,14 @@ impl Acc {
         Self::put_u32(out, fields.len() as u32)?;
         for (field, acc) in fields {
             Self::put_str(out, field)?;
-            Self::put_i64(out, acc.total)?;
+            Self::put_f64(out, acc.total)?;
             out.put(&[u8::from(acc.truncated)])?;
             Self::put_u64(out, acc.sources)?;
             Self::put_u32(out, acc.values.len() as u32)?;
             for (val, v) in &acc.values {
                 Self::put_str(out, val)?;
-                Self::put_i64(out, v.count)?;
-                Self::put_i64(out, v.ip_rows)?;
+                Self::put_f64(out, v.count)?;
+                Self::put_f64(out, v.ip_rows)?;
                 out.put(&[u8::from(v.capped)])?;
                 match &v.sketch {
                     Some(hll) => {
@@ -661,7 +664,7 @@ impl Acc {
         for (field, acc) in fields {
             debug_assert_eq!(matches!(acc.values, GroupRows::Timed(_)), timed);
             Self::put_str(out, field)?;
-            Self::put_i64(out, acc.total)?;
+            Self::put_f64(out, acc.total)?;
             out.put(&[u8::from(acc.truncated)])?;
             Self::put_u64(out, acc.sources)?;
             match &acc.values {
@@ -710,13 +713,13 @@ impl Acc {
         Self::put_u32(out, pivots.len() as u32)?;
         for (pivot, acc) in pivots {
             Self::put_str(out, pivot)?;
-            Self::put_i64(out, acc.total)?;
+            Self::put_f64(out, acc.total)?;
             out.put(&[u8::from(acc.truncated)])?;
             Self::put_u64(out, acc.sources)?;
             Self::put_u32(out, acc.values.len() as u32)?;
             for (value, slice) in &acc.values {
                 Self::put_str(out, value)?;
-                Self::put_i64(out, slice.requests)?;
+                Self::put_f64(out, slice.requests)?;
                 Self::put_hll(out, &slice.ips, scratch)?;
                 Self::put_u32(out, slice.minutes.len() as u32)?;
                 for (minute, cells) in &slice.minutes {
@@ -726,12 +729,12 @@ impl Acc {
                 Self::put_u32(out, slice.fields.len() as u32)?;
                 for (field, f) in &slice.fields {
                     Self::put_str(out, field)?;
-                    Self::put_i64(out, f.total)?;
+                    Self::put_f64(out, f.total)?;
                     out.put(&[u8::from(f.truncated)])?;
                     Self::put_u32(out, f.values.len() as u32)?;
                     for (v, n) in &f.values {
                         Self::put_str(out, v)?;
-                        Self::put_i64(out, *n)?;
+                        Self::put_f64(out, *n)?;
                     }
                 }
             }
@@ -767,7 +770,9 @@ impl Acc {
         Self::write_pivots_section(out, &self.pivots, &mut scratch)?;
         Self::write_field_ip_sources_section(out, &self.field_ip_sources)?;
         ShieldJoin::encode(self.shield_join.as_ref(), out)?;
-        out.put(&[u8::from(self.foreign)])
+        out.put(&[u8::from(self.foreign)])?;
+        Self::put_f64(out, self.min_sample_prob)?;
+        out.put(&[u8::from(self.weights_exact)])
     }
 
     fn encode_partial_owned_to(mut self, out: &mut impl PartialSink) -> Result<(), String> {
@@ -808,7 +813,9 @@ impl Acc {
             Self::write_field_ip_sources_section(out, &field_ip_sources)?;
         }
         ShieldJoin::encode(self.shield_join.as_ref(), out)?;
-        out.put(&[u8::from(self.foreign)])
+        out.put(&[u8::from(self.foreign)])?;
+        Self::put_f64(out, self.min_sample_prob)?;
+        out.put(&[u8::from(self.weights_exact)])
     }
 
     /// Encodes the full intermediate `Acc` state in a compact binary format (`PARTIAL_MAGIC`) so
@@ -1140,7 +1147,7 @@ impl Acc {
         }
         for _ in 0..fld_len {
             let acc = self.fields.entry(cur.str()?).or_default();
-            acc.total = acc.total.saturating_add(cur.i64()?);
+            acc.total += cur.f64()?;
             acc.truncated |= cur.u8()? != 0;
             acc.sources = acc.sources.saturating_add(cur.u64()?);
             let val_len = cur.u32()? as usize;
@@ -1152,8 +1159,8 @@ impl Acc {
             }
             for _ in 0..val_len {
                 cur.str_into(&mut val)?;
-                let count = cur.i64()?;
-                let ip_rows = cur.i64()?;
+                let count = cur.f64()?;
+                let ip_rows = cur.f64()?;
                 let capped = cur.u8()? != 0;
                 let sketch = if cur.u8()? != 0 {
                     Some(Box::new(cur.hll()?))
@@ -1162,8 +1169,8 @@ impl Acc {
                 };
                 match acc.values.get_mut(val.as_str()) {
                     Some(held) => {
-                        held.count = held.count.saturating_add(count);
-                        held.ip_rows = held.ip_rows.saturating_add(ip_rows);
+                        held.count += count;
+                        held.ip_rows += ip_rows;
                         held.capped |= capped;
                         match (&mut held.sketch, sketch) {
                             (Some(into), Some(from)) => into.merge(&from),
@@ -1220,7 +1227,7 @@ impl Acc {
                 let acc = fields
                     .entry(cur.str()?)
                     .or_insert_with(|| GroupAcc::new(group.timed));
-                acc.total = acc.total.saturating_add(cur.i64()?);
+                acc.total += cur.f64()?;
                 acc.truncated |= cur.u8()? != 0;
                 acc.sources = acc.sources.saturating_add(cur.u64()?);
                 let v_len = cur.u32()? as usize;
@@ -1297,7 +1304,7 @@ impl Acc {
         }
         for _ in 0..p_len {
             let acc = self.pivots.entry(cur.str()?).or_default();
-            acc.total = acc.total.saturating_add(cur.i64()?);
+            acc.total += cur.f64()?;
             acc.truncated |= cur.u8()? != 0;
             acc.sources = acc.sources.saturating_add(cur.u64()?);
             let v_len = cur.u32()? as usize;
@@ -1309,7 +1316,7 @@ impl Acc {
             }
             for _ in 0..v_len {
                 let slice = acc.values.entry(cur.str()?).or_default();
-                slice.requests = slice.requests.saturating_add(cur.i64()?);
+                slice.requests += cur.f64()?;
                 slice.ips.merge(&cur.hll()?);
                 let m_len = cur.u32()? as usize;
                 if m_len > cur.remaining / 12 {
@@ -1326,7 +1333,7 @@ impl Acc {
                 }
                 for _ in 0..f_len {
                     let f = slice.fields.entry(cur.str()?).or_default();
-                    f.total = f.total.saturating_add(cur.i64()?);
+                    f.total += cur.f64()?;
                     f.truncated |= cur.u8()? != 0;
                     let n_len = cur.u32()? as usize;
                     if n_len > cur.remaining / 12 {
@@ -1337,9 +1344,9 @@ impl Acc {
                     }
                     for _ in 0..n_len {
                         cur.str_into(&mut val)?;
-                        let count = cur.i64()?;
+                        let count = cur.f64()?;
                         match f.values.get_mut(val.as_str()) {
-                            Some(held) => *held = held.saturating_add(count),
+                            Some(held) => *held += count,
                             None => {
                                 f.values.insert(val.as_str().to_owned(), count);
                             }
@@ -1388,6 +1395,11 @@ impl Acc {
             _ => return Err("partial_unreadable:shield_join_tag".to_string()),
         };
         let foreign = cur.u8()? != 0;
+        let min_sample_prob = cur.f64()?;
+        let weights_exact = cur.u8()? != 0;
+        if !min_sample_prob.is_finite() || min_sample_prob <= 0.0 || min_sample_prob > 1.0 {
+            return Err("partial_unreadable:min_sample_prob".to_string());
+        }
         cur.finish()?;
 
         self.shield_join = if self.sources == 0 {
@@ -1404,6 +1416,8 @@ impl Acc {
         self.sources = self.sources.saturating_add(sources);
         self.empty_sources = self.empty_sources.saturating_add(empty_sources);
         self.foreign |= foreign;
+        self.min_sample_prob = self.min_sample_prob.min(min_sample_prob);
+        self.weights_exact &= weights_exact;
         Ok(())
     }
 }
@@ -1462,15 +1476,15 @@ mod tests {
 
     fn make_hist(seed: i64, buckets: i16) -> Hist {
         let start = 20 + (seed % 100) as i16;
-        Hist {
-            min: 120 + seed,
-            max: 250_000 + seed * 10,
-            under: (seed % 3) as u64,
-            over: (seed % 2) as u64,
-            buckets: (0..buckets)
-                .map(|i| Bucket::new(start + i * 3, (seed as u64 % 50) + i as u64 + 1))
-                .collect(),
-        }
+        let mut h = Hist::default();
+        h.min = 120 + seed;
+        h.max = 250_000 + seed * 10;
+        h.under = (seed % 3) as u64;
+        h.over = (seed % 2) as u64;
+        h.buckets = (0..buckets)
+            .map(|i| Bucket::new(start + i * 3, (seed as u64 % 50) + i as u64 + 1))
+            .collect();
+        h
     }
 
     fn make_synthetic_acc(session_rows: usize, asn_count: usize, ts_per_asn: usize) -> Acc {
@@ -1479,9 +1493,12 @@ mod tests {
         acc.sources = 12;
         for h in 0..24_i64 {
             let mut cells = vec![Cell::Null; OV_COLS.len()];
-            for (cell, (_, op)) in cells.iter_mut().zip(OV_COLS) {
+            for (cell, (c, op)) in cells.iter_mut().zip(OV_COLS) {
                 *cell = match op {
                     Op::Merge => Cell::H(Box::new(make_hist(h, 24))),
+                    Op::Sum if matches!(summary::COLS[*c as usize].1, summary::Ty::F64) => {
+                        Cell::F((1000 + h * 13) as f64)
+                    }
                     Op::Sum => Cell::I(1000 + h * 13),
                     _ => Cell::Null,
                 };
@@ -1493,19 +1510,22 @@ mod tests {
             let cells: Vec<Cell> = TS_COLS
                 .iter()
                 .enumerate()
-                .map(|(i, _)| Cell::I(m * 7 + i as i64))
+                .map(|(i, _)| Cell::F((m * 7 + i as i64) as f64))
                 .collect();
             acc.minutes.insert(start + m * 60_000, cells);
         }
         for s in 0..session_rows {
             let mut cells = vec![Cell::Null; SESSION_COLS.len()];
-            for (i, (cell, (_, op))) in cells.iter_mut().zip(SESSION_COLS).enumerate() {
+            for (i, (cell, (c, op))) in cells.iter_mut().zip(SESSION_COLS).enumerate() {
                 *cell = match (i, op) {
                     (3, _) => Cell::S("US".to_owned()),
                     (4, _) => Cell::S(format!("AS{}", 64500 + (s % 20))),
                     (12, _) => Cell::S("Mozilla/5.0 synthetic".to_owned()),
                     (_, Op::Min) => Cell::I(start + s as i64),
                     (_, Op::Max) => Cell::I(start + s as i64 + 500),
+                    _ if matches!(summary::COLS[*c as usize].1, summary::Ty::F64) => {
+                        Cell::F((s * 3 + i) as f64)
+                    }
                     _ => Cell::I((s * 3 + i) as i64),
                 };
             }
@@ -1536,7 +1556,7 @@ mod tests {
                         (9, _) => Cell::F(-122.4194),
                         (11, _) => Cell::S(format!("asn-label-{a}")),
                         (_, Op::Merge) => Cell::H(Box::new(make_hist((a * 31 + t + i) as i64, 24))),
-                        _ => Cell::I((a * 100 + t + i) as i64),
+                        _ => Cell::F((a * 100 + t + i) as f64),
                     };
                 }
                 rows.insert(start + t as i64 * 300_000, cells);
@@ -1587,6 +1607,8 @@ mod tests {
         raw.extend_from_slice(&0u32.to_le_bytes()); // field_ip_sources
         raw.push(0); // shield_join = None
         raw.push(0); // foreign = false
+        raw.extend_from_slice(&1.0f64.to_le_bytes()); // min_sample_prob = 1.0
+        raw.push(1); // weights_exact = true
         raw
     }
 
@@ -1611,6 +1633,8 @@ mod tests {
         raw.extend_from_slice(&0u32.to_le_bytes()); // field_ip_sources
         raw.push(0); // shield_join = None
         raw.push(0); // foreign = false
+        raw.extend_from_slice(&1.0f64.to_le_bytes()); // min_sample_prob = 1.0
+        raw.push(1); // weights_exact = true
         raw
     }
 
@@ -1776,6 +1800,8 @@ mod tests {
         straddle.extend_from_slice(&0u32.to_le_bytes());
         straddle.push(0);
         straddle.push(0);
+        straddle.extend_from_slice(&1.0f64.to_le_bytes());
+        straddle.push(1);
         let mut acc_straddle = Acc::new(Unit::Day);
         acc_straddle
             .absorb_reader(io::Cursor::new(&straddle), straddle.len())
@@ -1840,7 +1866,7 @@ mod tests {
             url_acc
                 .values
                 .untimed_mut()
-                .insert(key, vec![Cell::I(i as i64)]);
+                .insert(key, vec![Cell::F(i as f64)]);
         }
     }
 

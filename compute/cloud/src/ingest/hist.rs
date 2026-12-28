@@ -5,9 +5,11 @@
 //! Merging adds counts, so any split of the rows merges to the same histogram.
 //!
 //! V2 blob: `[2, varint under, varint over, zigzag min, zigzag max, (varint bucket, varint count)...]`
-//! Legacy blobs decoded on read: V1 (`u8` bucket index) and V3 (`VERSION_V3 = 3`, signed zigzag slot
-//! indices for `< 100 µs` sub-buckets), with buckets ascending and only non-zero ones present; an
-//! empty histogram is not written. `frontend/lib/cloud-engine/dashboard/histogram.ts` shares the wire format.
+//! V3 blob: `[3, varint under, varint over, zigzag min, zigzag max, (zigzag slot, varint count)...]`
+//! V4 blob: `[4, f64le under, f64le over, zigzag min, zigzag max, (zigzag slot, f64le count)...]`
+//! Legacy blobs decoded on read: V1 (`u8` bucket index), V2, and V3, with buckets ascending and
+//! only non-zero ones present; an empty histogram is not written.
+//! `frontend/lib/cloud-engine/dashboard/histogram.ts` shares the wire format.
 
 use compute_common::varint;
 use std::cell::RefCell;
@@ -19,6 +21,7 @@ thread_local! {
 
 pub const VERSION: u8 = 2;
 pub const VERSION_V3: u8 = 3;
+pub const VERSION_V4: u8 = 4;
 pub const BUCKETS: usize = 672;
 const VERSION_V1: u8 = 1;
 const BUCKETS_V1: usize = 128;
@@ -242,6 +245,336 @@ pub(super) enum DecodedHist<'a> {
     Decoded(Hist),
 }
 
+#[inline]
+fn norm_f64_bits(v: f64) -> u64 {
+    if v == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[inline]
+fn is_canonical_nonneg_f64(bytes: [u8; 8]) -> Option<f64> {
+    let v = f64::from_le_bytes(bytes);
+    if !v.is_finite() || v < 0.0 || v.to_bits() == (-0.0f64).to_bits() {
+        return None;
+    }
+    Some(v)
+}
+
+#[inline]
+fn read_f64_le(blob: &[u8], at: &mut usize) -> Option<f64> {
+    let end = at.checked_add(8)?;
+    let slice: [u8; 8] = blob.get(*at..end)?.try_into().ok()?;
+    *at = end;
+    let v = f64::from_le_bytes(slice);
+    v.is_finite().then_some(v)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistFrac {
+    /// Canonical IEEE 754 `f64` bits (`-0.0` normalized to `+0.0`).
+    under: u64,
+    over: u64,
+    /// Ascending `(slot, count_bits)` with `slot < UNDER` and finite `count > 0.0`.
+    buckets: Vec<(i16, u64)>,
+}
+
+impl HistFrac {
+    fn from_raw(under: u64, over: u64, buckets: &[Bucket]) -> Self {
+        Self {
+            under: norm_f64_bits(under as f64),
+            over: norm_f64_bits(over as f64),
+            buckets: buckets
+                .iter()
+                .filter_map(|b| {
+                    let c = b.count();
+                    (c > 0).then_some((b.slot(), norm_f64_bits(c as f64)))
+                })
+                .collect(),
+        }
+    }
+
+    #[inline]
+    fn under_f(&self) -> f64 {
+        f64::from_bits(self.under)
+    }
+
+    #[inline]
+    fn over_f(&self) -> f64 {
+        f64::from_bits(self.over)
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.under_f() == 0.0 && self.over_f() == 0.0 && self.buckets.is_empty()
+    }
+
+    #[inline]
+    fn count_f64(&self) -> f64 {
+        self.buckets
+            .iter()
+            .fold(self.under_f() + self.over_f(), |a, &(_, bits)| {
+                a + f64::from_bits(bits)
+            })
+    }
+
+    #[inline]
+    fn add_count(&mut self, s: i16, w: f64) {
+        match s {
+            UNDER => self.under = norm_f64_bits(self.under_f() + w),
+            OVER => self.over = norm_f64_bits(self.over_f() + w),
+            _ => match self.buckets.binary_search_by_key(&s, |&(slot, _)| slot) {
+                Ok(at) => {
+                    let next = f64::from_bits(self.buckets[at].1) + w;
+                    self.buckets[at].1 = norm_f64_bits(next);
+                }
+                Err(at) => self.buckets.insert(at, (s, norm_f64_bits(w))),
+            },
+        }
+    }
+
+    fn merge_parts(&mut self, under: f64, over: f64, theirs: &[(i16, u64)]) {
+        self.under = norm_f64_bits(self.under_f() + under);
+        self.over = norm_f64_bits(self.over_f() + over);
+        if theirs.is_empty() {
+            return;
+        }
+        let mut merged = Vec::with_capacity(self.buckets.len() + theirs.len());
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.buckets.len() && j < theirs.len() {
+            let (sa, ba) = self.buckets[i];
+            let (sb, bb) = theirs[j];
+            match sa.cmp(&sb) {
+                std::cmp::Ordering::Less => {
+                    merged.push((sa, ba));
+                    i += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    merged.push((sb, bb));
+                    j += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    merged.push((sa, norm_f64_bits(f64::from_bits(ba) + f64::from_bits(bb))));
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        merged.extend_from_slice(&self.buckets[i..]);
+        merged.extend_from_slice(&theirs[j..]);
+        self.buckets = merged;
+    }
+
+    fn encode_into(&self, min: i64, max: i64, out: &mut Vec<u8>) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        out.reserve(1 + 16 + 20 + self.buckets.len() * 10);
+        out.push(VERSION_V4);
+        out.extend_from_slice(&self.under_f().to_le_bytes());
+        out.extend_from_slice(&self.over_f().to_le_bytes());
+        varint::put(out, zigzag(min));
+        varint::put(out, zigzag(max));
+        for &(slot, bits) in &self.buckets {
+            varint::put(out, zigzag(i64::from(slot)));
+            out.extend_from_slice(&f64::from_bits(bits).to_le_bytes());
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RawHist {
+    under: u64,
+    over: u64,
+    min: i64,
+    max: i64,
+    buckets: Vec<Bucket>,
+}
+
+impl Default for RawHist {
+    fn default() -> Self {
+        Self {
+            under: 0,
+            over: 0,
+            min: i64::MAX,
+            max: i64::MIN,
+            buckets: Vec::new(),
+        }
+    }
+}
+
+impl RawHist {
+    #[inline]
+    pub(crate) fn buckets_len(&self) -> usize {
+        self.buckets.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.under == 0 && self.over == 0 && self.buckets.is_empty()
+    }
+
+    #[inline]
+    fn count(&self) -> u64 {
+        self.buckets
+            .iter()
+            .fold(self.under.saturating_add(self.over), |a, b| {
+                a.saturating_add(b.count())
+            })
+    }
+
+    #[inline]
+    pub(super) fn add_slot(&mut self, v: i64, s: i16) {
+        let v = v.clamp(-LIMIT, LIMIT);
+        self.min = self.min.min(v);
+        self.max = self.max.max(v);
+        self.add_count(s, 1);
+    }
+
+    #[inline]
+    fn add_count(&mut self, s: i16, n: u64) {
+        match s {
+            UNDER => self.under = self.under.saturating_add(n),
+            OVER => self.over = self.over.saturating_add(n),
+            _ => match self.buckets.binary_search_by_key(&s, |b| b.slot()) {
+                Ok(at) => self.buckets[at].add_saturating(n),
+                Err(at) => {
+                    let next_len = self.buckets.len() + 1;
+                    grow_buckets(&mut self.buckets, next_len);
+                    self.buckets.insert(at, Bucket::new(s, n));
+                }
+            },
+        }
+    }
+
+    #[inline]
+    fn can_add_count_exact(&self, s: i16, n: u64) -> bool {
+        match s {
+            UNDER => self.under.checked_add(n).is_some(),
+            OVER => self.over.checked_add(n).is_some(),
+            _ => match self.buckets.binary_search_by_key(&s, |b| b.slot()) {
+                Ok(at) => self.buckets[at].count().saturating_add(n) <= MAX_BUCKET_COUNT,
+                Err(_) => n <= MAX_BUCKET_COUNT,
+            },
+        }
+    }
+
+    fn merge_parts(&mut self, [under, over]: [u64; 2], [min, max]: [i64; 2], theirs: &[Bucket]) {
+        self.min = self.min.min(min);
+        self.max = self.max.max(max);
+        self.under = self.under.saturating_add(under);
+        self.over = self.over.saturating_add(over);
+        let mine = &self.buckets;
+        let (mut a, mut fresh) = (0, 0);
+        for b in theirs {
+            let s = b.slot();
+            while a < mine.len() && mine[a].slot() < s {
+                a += 1;
+            }
+            if a == mine.len() || mine[a].slot() != s {
+                fresh += 1;
+            }
+        }
+        let (mut a, mut b) = (self.buckets.len(), theirs.len());
+        let target = a + fresh;
+        grow_buckets(&mut self.buckets, target);
+        self.buckets.resize(target, Bucket::ZERO);
+        let mut at = self.buckets.len();
+        while b > 0 {
+            at -= 1;
+            let mut y = theirs[b - 1];
+            match a.checked_sub(1).map(|i| self.buckets[i]) {
+                Some(x) if x.slot() > y.slot() => {
+                    self.buckets[at] = x;
+                    a -= 1;
+                }
+                Some(x) if x.slot() == y.slot() => {
+                    y.add_saturating(x.count());
+                    self.buckets[at] = y;
+                    a -= 1;
+                    b -= 1;
+                }
+                _ => {
+                    self.buckets[at] = y;
+                    b -= 1;
+                }
+            }
+        }
+    }
+
+    fn merge_dense(&mut self, other: &DenseHist) {
+        if other.is_empty() {
+            return;
+        }
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+        self.under = self.under.saturating_add(other.under);
+        self.over = self.over.saturating_add(other.over);
+        let mine = &self.buckets;
+        let (mut a, mut fresh) = (0, 0);
+        other.for_each_bucket(|s, _| {
+            while a < mine.len() && mine[a].slot() < s {
+                a += 1;
+            }
+            if a == mine.len() || mine[a].slot() != s {
+                fresh += 1;
+            }
+        });
+        let mut a = self.buckets.len();
+        let target = a + fresh;
+        grow_buckets(&mut self.buckets, target);
+        self.buckets.resize(target, Bucket::ZERO);
+        let mut at = self.buckets.len();
+        other.for_each_bucket_rev(|s, total| {
+            let mut y = Bucket::new(s, total);
+            while a > 0 && self.buckets[a - 1].slot() > s {
+                at -= 1;
+                a -= 1;
+                if at != a {
+                    self.buckets[at] = self.buckets[a];
+                }
+            }
+            at -= 1;
+            if a > 0 && self.buckets[a - 1].slot() == s {
+                a -= 1;
+                y.add_saturating(self.buckets[a].count());
+            }
+            self.buckets[at] = y;
+        });
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        out.reserve(12 + self.buckets.len() * 4);
+        out.push(VERSION_V3);
+        varint::put(out, self.under);
+        varint::put(out, self.over);
+        varint::put(out, zigzag(self.min));
+        varint::put(out, zigzag(self.max));
+        for b in &self.buckets {
+            varint::put(out, zigzag(i64::from(b.slot())));
+            varint::put(out, b.count());
+        }
+        true
+    }
+
+    fn into_hist(self) -> Hist {
+        Hist {
+            under: self.under,
+            over: self.over,
+            min: self.min,
+            max: self.max,
+            buckets: self.buckets,
+            frac: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hist {
     pub under: u64,
@@ -250,6 +583,7 @@ pub struct Hist {
     pub max: i64,
     /// Ascending, non-zero.
     pub buckets: Vec<Bucket>,
+    frac: Option<Box<HistFrac>>,
 }
 
 impl Default for Hist {
@@ -260,6 +594,7 @@ impl Default for Hist {
             min: i64::MAX,
             max: i64::MIN,
             buckets: Vec::new(),
+            frac: None,
         }
     }
 }
@@ -371,17 +706,115 @@ fn backfill_v3_buckets(slice: &[u8], count: usize) -> Option<Vec<Bucket>> {
     Some(decoded)
 }
 
+type ParsedV4 = (f64, f64, i64, i64, Vec<(i16, u64)>, bool);
+
+/// Reads a v4 blob (`[4, f64le under, f64le over, zigzag min, zigzag max, (zigzag slot, f64le count)...]`).
+/// Returns `None` if malformed, non-finite, negative, `-0.0`, unsorted, zero-count, or `min > max`.
+fn parse_v4(blob: &[u8]) -> Option<ParsedV4> {
+    if blob.first() != Some(&VERSION_V4) || blob.len() < 19 {
+        return None;
+    }
+    let under_bytes: [u8; 8] = blob[1..9].try_into().ok()?;
+    let over_bytes: [u8; 8] = blob[9..17].try_into().ok()?;
+    let under = is_canonical_nonneg_f64(under_bytes)?;
+    let over = is_canonical_nonneg_f64(over_bytes)?;
+    let mut at = 17;
+    let (min_zz, c_min) = read_varint_with_canonical(blob, &mut at)?;
+    let (max_zz, c_max) = read_varint_with_canonical(blob, &mut at)?;
+    let min = unzigzag(min_zz);
+    let max = unzigzag(max_zz);
+    if min > max {
+        return None;
+    }
+    let mut canonical = c_min && c_max;
+    let mut buckets = Vec::new();
+    let mut prev_slot: Option<i16> = None;
+    while at < blob.len() {
+        let (raw_s, cs) = read_varint_with_canonical(blob, &mut at)?;
+        let c = read_f64_le(blob, &mut at)?;
+        if c <= 0.0 {
+            return None;
+        }
+        let s = i16::try_from(unzigzag(raw_s)).ok()?;
+        if s >= UNDER || prev_slot.is_some_and(|p| p >= s) {
+            return None;
+        }
+        canonical &= cs;
+        buckets.push((s, norm_f64_bits(c)));
+        prev_slot = Some(s);
+    }
+    Some((under, over, min, max, buckets, canonical))
+}
+
+fn hist_from_v4_parts(under: f64, over: f64, min: i64, max: i64, buckets: Vec<(i16, u64)>) -> Hist {
+    let all_int = under.fract() == 0.0
+        && under <= u64::MAX as f64
+        && over.fract() == 0.0
+        && over <= u64::MAX as f64
+        && buckets.iter().all(|&(_, bits)| {
+            let c = f64::from_bits(bits);
+            c.fract() == 0.0 && c <= MAX_BUCKET_COUNT as f64
+        });
+    if all_int {
+        let mut int_buckets: Vec<Bucket> = buckets
+            .into_iter()
+            .map(|(s, bits)| Bucket::new(s, f64::from_bits(bits) as u64))
+            .collect();
+        int_buckets.shrink_to_fit();
+        return Hist {
+            under: under as u64,
+            over: over as u64,
+            min,
+            max,
+            buckets: int_buckets,
+            frac: None,
+        };
+    }
+    let mut frac_buckets = buckets;
+    frac_buckets.shrink_to_fit();
+    Hist {
+        under: 0,
+        over: 0,
+        min,
+        max,
+        buckets: Vec::new(),
+        frac: Some(Box::new(HistFrac {
+            under: norm_f64_bits(under),
+            over: norm_f64_bits(over),
+            buckets: frac_buckets,
+        })),
+    }
+}
+
 impl Hist {
-    /// Only current, non-empty histograms can be forwarded without remapping or saturation.
+    /// Only current canonical, non-empty v3/v4 histograms can be forwarded without remapping or saturation.
     pub(super) fn can_forward(blob: &[u8]) -> bool {
-        blob.first() == Some(&VERSION_V3)
-            && parse(blob, None).is_some_and(|(counts, _, n)| n > 0 || counts != [0, 0])
+        match blob.first() {
+            Some(&VERSION_V3) => {
+                parse(blob, None).is_some_and(|(counts, _, n)| n > 0 || counts != [0, 0])
+            }
+            Some(&VERSION_V4) => {
+                parse_v4(blob).is_some_and(|(under, over, _, _, buckets, canon)| {
+                    canon && (under > 0.0 || over > 0.0 || !buckets.is_empty())
+                })
+            }
+            _ => false,
+        }
     }
 
-    /// Validates a histogram blob in one pass, returning canonical non-empty v3 bytes for
+    /// Validates a histogram blob in one pass, returning canonical non-empty v3/v4 bytes for
     /// forwarding or a decoded [`Hist`] without calling `shrink_to_fit`.
     pub(super) fn decode_or_forward(blob: &[u8]) -> Option<DecodedHist<'_>> {
         let ver = *blob.first()?;
+        if ver == VERSION_V4 {
+            let (under, over, min, max, buckets, canonical) = parse_v4(blob)?;
+            if canonical && (under > 0.0 || over > 0.0 || !buckets.is_empty()) {
+                return Some(DecodedHist::Forward(blob));
+            }
+            return Some(DecodedHist::Decoded(hist_from_v4_parts(
+                under, over, min, max, buckets,
+            )));
+        }
         if ver != VERSION_V3 {
             if ver != VERSION && ver != VERSION_V1 {
                 return None;
@@ -394,6 +827,7 @@ impl Hist {
                 min,
                 max,
                 buckets,
+                frac: None,
             }));
         }
         let mut at = 1;
@@ -451,28 +885,69 @@ impl Hist {
             min,
             max,
             buckets: buckets.unwrap_or_default(),
+            frac: None,
         }))
     }
 
-    pub fn add(&mut self, v: i64) {
-        let clamped = v.clamp(-LIMIT, LIMIT);
-        self.min = self.min.min(clamped);
-        self.max = self.max.max(clamped);
-        if v <= 0 {
-            self.under += 1;
-            return;
+    fn promote_frac(&mut self) -> &mut HistFrac {
+        if self.frac.is_none() {
+            let f = HistFrac::from_raw(self.under, self.over, &self.buckets);
+            self.under = 0;
+            self.over = 0;
+            self.buckets.clear();
+            self.frac = Some(Box::new(f));
         }
-        let s = slot(v);
-        self.add_count(s, 1);
+        self.frac.as_deref_mut().expect("promoted")
+    }
+
+    pub fn add(&mut self, v: i64) {
+        self.add_slot(v, slot(v));
     }
 
     /// Adds `v`, whose [`slot`] the caller already knows.
     #[inline]
     pub fn add_slot(&mut self, v: i64, s: i16) {
+        if self.frac.is_some() {
+            self.add_slot_weight(v, s, 1.0);
+            return;
+        }
         let v = v.clamp(-LIMIT, LIMIT);
         self.min = self.min.min(v);
         self.max = self.max.max(v);
         self.add_count(s, 1);
+    }
+
+    /// Adds `v` with exact Horvitz-Thompson weight `w` (ignores non-finite or non-positive weights).
+    #[inline]
+    pub fn add_weight(&mut self, v: i64, w: f64) {
+        self.add_slot_weight(v, slot(v), w);
+    }
+
+    /// Adds `v` (whose [`slot`] is already known) with exact weight `w`.
+    #[inline]
+    pub fn add_slot_weight(&mut self, v: i64, s: i16, w: f64) {
+        if !w.is_finite() || w <= 0.0 {
+            return;
+        }
+        let clamped = v.clamp(-LIMIT, LIMIT);
+        self.min = self.min.min(clamped);
+        self.max = self.max.max(clamped);
+        if self.frac.is_none() && w.fract() == 0.0 && w <= MAX_BUCKET_COUNT as f64 {
+            let n = w as u64;
+            let fits = match s {
+                UNDER => self.under.checked_add(n).is_some(),
+                OVER => self.over.checked_add(n).is_some(),
+                _ => match self.buckets.binary_search_by_key(&s, |b| b.slot()) {
+                    Ok(at) => self.buckets[at].count().saturating_add(n) <= MAX_BUCKET_COUNT,
+                    Err(_) => true,
+                },
+            };
+            if fits {
+                self.add_count(s, n);
+                return;
+            }
+        }
+        self.promote_frac().add_count(s, w);
     }
 
     #[inline]
@@ -492,6 +967,13 @@ impl Hist {
     }
 
     pub fn count(&self) -> u64 {
+        if let Some(f) = &self.frac {
+            let n = f.count_f64();
+            if n <= 0.0 {
+                return 0;
+            }
+            return (n.round().min(u64::MAX as f64) as u64).max(1);
+        }
         self.buckets
             .iter()
             .fold(self.under.saturating_add(self.over), |a, b| {
@@ -499,35 +981,129 @@ impl Hist {
             })
     }
 
+    pub fn count_f64(&self) -> f64 {
+        if let Some(f) = &self.frac {
+            return f.count_f64();
+        }
+        self.buckets
+            .iter()
+            .fold(self.under as f64 + self.over as f64, |a, b| {
+                a + b.count() as f64
+            })
+    }
+
     pub fn is_empty(&self) -> bool {
+        if let Some(f) = &self.frac {
+            return f.is_empty();
+        }
         self.under == 0 && self.over == 0 && self.buckets.is_empty()
     }
 
     pub fn merge(&mut self, other: &Hist) {
-        if !other.is_empty() {
-            self.merge_parts(
-                [other.under, other.over],
-                [other.min, other.max],
-                &other.buckets,
-            );
+        if other.is_empty() {
+            return;
         }
+        match (&self.frac, &other.frac) {
+            (None, None) => {
+                if self.can_merge_raw_exact(other.under, other.over, &other.buckets) {
+                    self.merge_parts(
+                        [other.under, other.over],
+                        [other.min, other.max],
+                        &other.buckets,
+                    );
+                } else {
+                    self.min = self.min.min(other.min);
+                    self.max = self.max.max(other.max);
+                    let rhs = HistFrac::from_raw(other.under, other.over, &other.buckets);
+                    self.promote_frac()
+                        .merge_parts(rhs.under_f(), rhs.over_f(), &rhs.buckets);
+                }
+            }
+            (Some(_), Some(rhs)) => {
+                self.min = self.min.min(other.min);
+                self.max = self.max.max(other.max);
+                self.frac.as_deref_mut().expect("some").merge_parts(
+                    rhs.under_f(),
+                    rhs.over_f(),
+                    &rhs.buckets,
+                );
+            }
+            (Some(_), None) => {
+                self.min = self.min.min(other.min);
+                self.max = self.max.max(other.max);
+                let rhs = HistFrac::from_raw(other.under, other.over, &other.buckets);
+                self.frac.as_deref_mut().expect("some").merge_parts(
+                    rhs.under_f(),
+                    rhs.over_f(),
+                    &rhs.buckets,
+                );
+            }
+            (None, Some(rhs)) => {
+                self.min = self.min.min(other.min);
+                self.max = self.max.max(other.max);
+                self.promote_frac()
+                    .merge_parts(rhs.under_f(), rhs.over_f(), &rhs.buckets);
+            }
+        }
+    }
+
+    fn can_merge_raw_exact(&self, under: u64, over: u64, theirs: &[Bucket]) -> bool {
+        if self.under.checked_add(under).is_none() || self.over.checked_add(over).is_none() {
+            return false;
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < self.buckets.len() && j < theirs.len() {
+            match self.buckets[i].slot().cmp(&theirs[j].slot()) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    if self.buckets[i].count().saturating_add(theirs[j].count()) > MAX_BUCKET_COUNT
+                    {
+                        return false;
+                    }
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        true
     }
 
     /// Merges a blob from [`Hist::to_bytes`] without decoding it into a [`Hist`]; false (and no
     /// change) if it is not one.
     pub fn merge_bytes(&mut self, blob: &[u8]) -> bool {
-        // A bucket is at least two bytes.
         let mut buckets = Vec::with_capacity(blob.len() / 2);
         self.merge_bytes_with(blob, &mut buckets)
     }
 
     /// Like [`Hist::merge_bytes`], reusing `scratch` to avoid allocating per call.
     pub fn merge_bytes_with(&mut self, blob: &[u8], scratch: &mut Vec<Bucket>) -> bool {
+        if blob.first() == Some(&VERSION_V4) {
+            let Some((under, over, min, max, buckets, _)) = parse_v4(blob) else {
+                return false;
+            };
+            let decoded = hist_from_v4_parts(under, over, min, max, buckets);
+            self.merge(&decoded);
+            return true;
+        }
         scratch.clear();
         let Some((counts, range, n)) = parse(blob, Some(scratch)) else {
             return false;
         };
-        self.merge_parts(counts, range, &scratch[..n]);
+        if self.frac.is_some() {
+            if counts != [0, 0] || n > 0 {
+                self.min = self.min.min(range[0]);
+                self.max = self.max.max(range[1]);
+                let rhs = HistFrac::from_raw(counts[0], counts[1], &scratch[..n]);
+                self.frac.as_deref_mut().expect("some").merge_parts(
+                    rhs.under_f(),
+                    rhs.over_f(),
+                    &rhs.buckets,
+                );
+            }
+        } else {
+            self.merge_parts(counts, range, &scratch[..n]);
+        }
         true
     }
 
@@ -575,49 +1151,20 @@ impl Hist {
         }
     }
 
+    #[cfg(test)]
     fn merge_dense(&mut self, other: &DenseHist) {
         if other.is_empty() {
             return;
         }
-        self.min = self.min.min(other.min);
-        self.max = self.max.max(other.max);
-        self.under = self.under.saturating_add(other.under);
-        self.over = self.over.saturating_add(other.over);
-        let mine = &self.buckets;
-        let (mut a, mut fresh) = (0, 0);
-        other.for_each_bucket(|s, _| {
-            while a < mine.len() && mine[a].slot() < s {
-                a += 1;
-            }
-            if a == mine.len() || mine[a].slot() != s {
-                fresh += 1;
-            }
-        });
-        let mut a = self.buckets.len();
-        let target = a + fresh;
-        grow_buckets(&mut self.buckets, target);
-        self.buckets.resize(target, Bucket::ZERO);
-        let mut at = self.buckets.len();
-        other.for_each_bucket_rev(|s, total| {
-            let mut y = Bucket::new(s, total);
-            while a > 0 && self.buckets[a - 1].slot() > s {
-                at -= 1;
-                a -= 1;
-                if at != a {
-                    self.buckets[at] = self.buckets[a];
-                }
-            }
-            at -= 1;
-            if a > 0 && self.buckets[a - 1].slot() == s {
-                a -= 1;
-                y.add_saturating(self.buckets[a].count());
-            }
-            self.buckets[at] = y;
-        });
+        let h = other.clone().into_hist();
+        self.merge(&h);
     }
 
-    /// Appends the v3 wire encoding to `out` when non-empty, returning `false` otherwise.
+    /// Appends the v3 (integer) or v4 (fractional) wire encoding to `out` when non-empty.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> bool {
+        if let Some(f) = &self.frac {
+            return f.encode_into(self.min, self.max, out);
+        }
         if self.is_empty() {
             return false;
         }
@@ -644,6 +1191,10 @@ impl Hist {
     }
 
     pub fn from_bytes(blob: &[u8]) -> Option<Self> {
+        if blob.first() == Some(&VERSION_V4) {
+            let (under, over, min, max, buckets, _) = parse_v4(blob)?;
+            return Some(hist_from_v4_parts(under, over, min, max, buckets));
+        }
         let mut buckets = Vec::new();
         let ([under, over], [min, max], _) = parse(blob, Some(&mut buckets))?;
         buckets.shrink_to_fit();
@@ -653,17 +1204,22 @@ impl Hist {
             min,
             max,
             buckets,
+            frac: None,
         })
     }
 
-    /// Reads exact `max` from a canonical V3 blob without decoding buckets.
+    /// Reads exact `max` from a canonical V3 or V4 blob without decoding buckets.
     pub(super) fn packed_max(blob: &[u8]) -> Option<i64> {
-        if blob.first() != Some(&VERSION_V3) {
-            return None;
-        }
-        let mut at = 1;
-        let _under = varint::get(blob, &mut at, true)?;
-        let _over = varint::get(blob, &mut at, true)?;
+        let mut at = match blob.first() {
+            Some(&VERSION_V3) => {
+                let mut at = 1;
+                let _under = varint::get(blob, &mut at, true)?;
+                let _over = varint::get(blob, &mut at, true)?;
+                at
+            }
+            Some(&VERSION_V4) if blob.len() >= 19 => 17,
+            _ => return None,
+        };
         let _min = unzigzag(varint::get(blob, &mut at, true)?);
         let max = unzigzag(varint::get(blob, &mut at, true)?);
         Some(max)
@@ -673,6 +1229,32 @@ impl Hist {
     /// (`rank == 1` or `rank == n`), and reading interior ranks at the bucket's geometric
     /// middle clamped to `[min, max]`.
     pub fn quantile(&self, q: f64) -> Option<f64> {
+        if let Some(f) = &self.frac {
+            let n = f.count_f64();
+            if n <= 0.0 {
+                return None;
+            }
+            let qc = q.clamp(0.0, 1.0);
+            if qc <= 0.0 {
+                return Some(self.min as f64);
+            }
+            if qc >= 1.0 {
+                return Some(self.max as f64);
+            }
+            let target = qc * n;
+            let mut seen = f.under_f();
+            if target <= seen {
+                return Some(self.min as f64);
+            }
+            for &(s, bits) in &f.buckets {
+                seen += f64::from_bits(bits);
+                if target <= seen {
+                    let mid = bucket_midpoint(s);
+                    return Some(mid.max(self.min as f64).min(self.max as f64));
+                }
+            }
+            return Some(self.max as f64);
+        }
         let n = self.count();
         if n == 0 {
             return None;
@@ -729,7 +1311,7 @@ impl Drop for DenseHist {
 }
 
 impl DenseHist {
-    fn from_hist(h: Hist) -> Box<Self> {
+    fn from_raw(h: RawHist) -> Box<Self> {
         let mut counts = COUNTS_POOL
             .with(|pool| pool.borrow_mut().pop())
             .unwrap_or_else(|| {
@@ -768,6 +1350,17 @@ impl DenseHist {
             non_zero,
             counts: Some(counts),
             extra,
+        })
+    }
+
+    #[cfg(test)]
+    fn from_hist(h: Hist) -> Box<Self> {
+        Self::from_raw(RawHist {
+            under: h.under,
+            over: h.over,
+            min: h.min,
+            max: h.max,
+            buckets: h.buckets,
         })
     }
 
@@ -832,6 +1425,20 @@ impl DenseHist {
         }
     }
 
+    fn merge_raw(&mut self, other: &RawHist) {
+        if other.is_empty() {
+            return;
+        }
+        self.under = self.under.saturating_add(other.under);
+        self.over = self.over.saturating_add(other.over);
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+        for b in &other.buckets {
+            self.add_bucket_count(b.slot(), b.count());
+        }
+    }
+
+    #[cfg(test)]
     fn merge_hist(&mut self, other: &Hist) {
         if other.is_empty() {
             return;
@@ -950,7 +1557,6 @@ impl DenseHist {
         true
     }
 
-    #[cfg(test)]
     pub(crate) fn into_hist(self) -> Hist {
         let mut buckets = Vec::with_capacity(self.extra.len() + usize::from(self.non_zero));
         self.for_each_bucket(|slot, total| buckets.push(Bucket::new(slot, total)));
@@ -960,21 +1566,23 @@ impl DenseHist {
             min: self.min,
             max: self.max,
             buckets,
+            frac: None,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AccumHist {
-    Sparse { hist: Hist, obs: u32 },
-    SparseCapped(Hist),
+    Sparse { hist: RawHist, obs: u32 },
+    SparseCapped(RawHist),
     Dense(Box<DenseHist>),
+    Weighted(Box<Hist>),
 }
 
 impl Default for AccumHist {
     fn default() -> Self {
         Self::Sparse {
-            hist: Hist::default(),
+            hist: RawHist::default(),
             obs: 0,
         }
     }
@@ -995,7 +1603,7 @@ impl AccumHist {
                         return;
                     }
                     if (0..BUCKETS as i16).contains(&s) {
-                        let mut dense = DenseHist::from_hist(std::mem::take(hist));
+                        let mut dense = DenseHist::from_raw(std::mem::take(hist));
                         *dense_left -= 1;
                         dense.add_slot(v, s);
                         *self = Self::Dense(dense);
@@ -1006,25 +1614,150 @@ impl AccumHist {
             }
             Self::SparseCapped(h) => h.add_slot(v, s),
             Self::Dense(d) => d.add_slot(v, s),
+            Self::Weighted(h) => h.add_slot_weight(v, s, 1.0),
         }
     }
 
     #[inline]
+    pub(crate) fn add_slot_weight_budget(
+        &mut self,
+        v: i64,
+        s: i16,
+        w: f64,
+        dense_left: &mut usize,
+    ) {
+        if w == 1.0 {
+            self.add_slot_budget(v, s, dense_left);
+            return;
+        }
+        if !w.is_finite() || w <= 0.0 {
+            return;
+        }
+        if !matches!(self, Self::Weighted(_)) && w.fract() == 0.0 && w <= MAX_BUCKET_COUNT as f64 {
+            let n = w as u64;
+            match self {
+                Self::Sparse { hist, .. } | Self::SparseCapped(hist)
+                    if hist.can_add_count_exact(s, n) =>
+                {
+                    let clamped = v.clamp(-LIMIT, LIMIT);
+                    hist.min = hist.min.min(clamped);
+                    hist.max = hist.max.max(clamped);
+                    hist.add_count(s, n);
+                    return;
+                }
+                Self::Dense(d) if n <= u64::from(u32::MAX) => {
+                    let clamped = v.clamp(-LIMIT, LIMIT);
+                    d.min = d.min.min(clamped);
+                    d.max = d.max.max(clamped);
+                    match s {
+                        UNDER => {
+                            if let Some(next) = d.under.checked_add(n) {
+                                d.under = next;
+                                return;
+                            }
+                        }
+                        OVER => {
+                            if let Some(next) = d.over.checked_add(n) {
+                                d.over = next;
+                                return;
+                            }
+                        }
+                        _ => {
+                            let existing = if (0..BUCKETS as i16).contains(&s) {
+                                u64::from(d.counts.as_ref().unwrap()[s as usize])
+                            } else {
+                                0
+                            } + d
+                                .extra
+                                .iter()
+                                .find(|b| b.slot() == s)
+                                .map_or(0, |b| b.count());
+                            if existing.saturating_add(n) <= MAX_BUCKET_COUNT {
+                                d.add_bucket_count(s, n);
+                                return;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut h = match std::mem::take(self) {
+            Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.into_hist(),
+            Self::Dense(d) => d.into_hist(),
+            Self::Weighted(h) => *h,
+        };
+        h.add_slot_weight(v, s, w);
+        *self = Self::Weighted(Box::new(h));
+    }
+
+    #[inline]
     pub(crate) fn merge(&mut self, other: &AccumHist) {
-        match (self, other) {
-            (Self::Dense(d), Self::Dense(o)) => d.merge_dense(o),
+        if other.is_empty() {
+            return;
+        }
+        let mut promoted: Option<Hist> = None;
+        match (&mut *self, other) {
+            (Self::Dense(d), Self::Dense(o)) => {
+                let mut h = d.clone().into_hist();
+                let o_h = o.clone().into_hist();
+                if h.can_merge_raw_exact(o_h.under, o_h.over, &o_h.buckets) {
+                    d.merge_dense(o);
+                } else {
+                    h.merge(&o_h);
+                    promoted = Some(h);
+                }
+            }
             (Self::Dense(d), Self::Sparse { hist, .. } | Self::SparseCapped(hist)) => {
-                d.merge_hist(hist);
+                let mut h = d.clone().into_hist();
+                if h.can_merge_raw_exact(hist.under, hist.over, &hist.buckets) {
+                    d.merge_raw(hist);
+                } else {
+                    h.merge(&hist.clone().into_hist());
+                    promoted = Some(h);
+                }
             }
             (
                 Self::Sparse { hist, .. } | Self::SparseCapped(hist),
                 Self::Sparse { hist: o, .. } | Self::SparseCapped(o),
             ) => {
-                hist.merge(o);
+                let mut h = hist.clone().into_hist();
+                if h.can_merge_raw_exact(o.under, o.over, &o.buckets) {
+                    hist.merge_parts([o.under, o.over], [o.min, o.max], &o.buckets);
+                } else {
+                    h.merge(&o.clone().into_hist());
+                    promoted = Some(h);
+                }
             }
             (Self::Sparse { hist, .. } | Self::SparseCapped(hist), Self::Dense(o)) => {
-                hist.merge_dense(o);
+                let mut h = hist.clone().into_hist();
+                let o_h = o.clone().into_hist();
+                if h.can_merge_raw_exact(o_h.under, o_h.over, &o_h.buckets) {
+                    hist.merge_dense(o);
+                } else {
+                    h.merge(&o_h);
+                    promoted = Some(h);
+                }
             }
+            (Self::Weighted(h), Self::Weighted(o)) => h.merge(o),
+            (Self::Weighted(h), Self::Sparse { hist, .. } | Self::SparseCapped(hist)) => {
+                h.merge(&hist.clone().into_hist());
+            }
+            (Self::Weighted(h), Self::Dense(o)) => {
+                h.merge(&o.clone().into_hist());
+            }
+            (this, Self::Weighted(o)) => {
+                let mut h = match std::mem::take(this) {
+                    Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.into_hist(),
+                    Self::Dense(d) => d.into_hist(),
+                    Self::Weighted(h) => *h,
+                };
+                h.merge(o);
+                *this = Self::Weighted(Box::new(h));
+            }
+        }
+        if let Some(h) = promoted {
+            *self = Self::Weighted(Box::new(h));
         }
     }
 
@@ -1033,6 +1766,7 @@ impl AccumHist {
         match self {
             Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.is_empty(),
             Self::Dense(d) => d.is_empty(),
+            Self::Weighted(h) => h.is_empty(),
         }
     }
 
@@ -1041,14 +1775,26 @@ impl AccumHist {
         match self {
             Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.max,
             Self::Dense(d) => d.max,
+            Self::Weighted(h) => h.max,
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn count(&self) -> u64 {
         match self {
             Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.count(),
             Self::Dense(d) => d.count(),
+            Self::Weighted(h) => h.count(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn count_f64(&self) -> f64 {
+        match self {
+            Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.count() as f64,
+            Self::Dense(d) => d.count() as f64,
+            Self::Weighted(h) => h.count_f64(),
         }
     }
 
@@ -1056,24 +1802,30 @@ impl AccumHist {
         match self {
             Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.encode_into(out),
             Self::Dense(d) => d.encode_into(out),
+            Self::Weighted(h) => h.encode_into(out),
         }
     }
 
     pub(crate) fn to_bytes(&self) -> Option<Vec<u8>> {
         match self {
-            Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.to_bytes(),
+            Self::Sparse { hist, .. } | Self::SparseCapped(hist) => {
+                let mut out = Vec::new();
+                hist.encode_into(&mut out).then_some(out)
+            }
             Self::Dense(d) => {
                 let mut out = Vec::new();
                 d.encode_into(&mut out).then_some(out)
             }
+            Self::Weighted(h) => h.to_bytes(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn into_hist(self) -> Hist {
         match self {
-            Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist,
+            Self::Sparse { hist, .. } | Self::SparseCapped(hist) => hist.into_hist(),
             Self::Dense(d) => d.into_hist(),
+            Self::Weighted(h) => *h,
         }
     }
 }
@@ -1474,6 +2226,7 @@ mod tests {
             min: 25,
             max: 80_000_000,
             buckets: vec![Bucket::new(-10, 3), Bucket::new(over_s, 4)],
+            frac: None,
         });
         dense.counts.as_mut().unwrap()[7] = u32::MAX - 2;
         dense.non_zero = 1;
@@ -1500,6 +2253,7 @@ mod tests {
                 Bucket::new(7, target_count),
                 Bucket::new(over_s, 4),
             ],
+            frac: None,
         };
         let mut dense_bytes = Vec::new();
         let mut plain_bytes = Vec::new();
@@ -1538,6 +2292,7 @@ mod tests {
             min: v,
             max: v,
             buckets: vec![Bucket::new(7, MAX_BUCKET_COUNT)],
+            frac: None,
         });
         for _ in 0..3 {
             sat.add_slot(v, 7);
@@ -1548,6 +2303,7 @@ mod tests {
             min: v,
             max: v,
             buckets: vec![Bucket::new(7, MAX_BUCKET_COUNT)],
+            frac: None,
         };
         let mut sat_bytes = Vec::new();
         let mut sat_plain_bytes = Vec::new();
@@ -1558,13 +2314,23 @@ mod tests {
         assert_eq!(sat.into_hist(), sat_plain);
     }
 
+    fn raw_of(h: &Hist) -> RawHist {
+        RawHist {
+            under: h.under,
+            over: h.over,
+            min: h.min,
+            max: h.max,
+            buckets: h.buckets.clone(),
+        }
+    }
+
     fn accum_variants(h: &Hist) -> [AccumHist; 3] {
         [
             AccumHist::Sparse {
-                hist: h.clone(),
+                hist: raw_of(h),
                 obs: 0,
             },
-            AccumHist::SparseCapped(h.clone()),
+            AccumHist::SparseCapped(raw_of(h)),
             AccumHist::Dense(DenseHist::from_hist(h.clone())),
         ]
     }
@@ -1659,6 +2425,7 @@ mod tests {
                 min: -LIMIT,
                 max: LIMIT,
                 buckets: Vec::new(),
+                frac: None,
             },
             Hist {
                 under: 1,
@@ -1666,6 +2433,7 @@ mod tests {
                 min: 10,
                 max: 2_000,
                 buckets: vec![Bucket::new(-50, 2), Bucket::new(0, 3), Bucket::new(10, 4)],
+                frac: None,
             },
             Hist {
                 under: 0,
@@ -1680,6 +2448,7 @@ mod tests {
                     Bucket::new(BUCKETS as i16 - 1, 9),
                     Bucket::new(over_s, 11),
                 ],
+                frac: None,
             },
             Hist {
                 under: 0,
@@ -1691,6 +2460,7 @@ mod tests {
                     Bucket::new(10, MAX_BUCKET_COUNT - 2),
                     Bucket::new(over_s + 3, 2),
                 ],
+                frac: None,
             },
             Hist {
                 under: 0,
@@ -1698,6 +2468,7 @@ mod tests {
                 min: BOUNDS[7],
                 max: BOUNDS[10],
                 buckets: vec![Bucket::new(7, 12), Bucket::new(10, 5)],
+                frac: None,
             },
         ];
 
@@ -1714,9 +2485,17 @@ mod tests {
                         let mut actual = lhs.clone();
                         actual.merge(rhs);
                         if was_sparse {
-                            assert!(matches!(actual, AccumHist::Sparse { .. }));
+                            assert!(
+                                matches!(actual, AccumHist::Sparse { .. })
+                                    || (expected.frac.is_some()
+                                        && matches!(actual, AccumHist::Weighted(_)))
+                            );
                         } else if was_capped {
-                            assert!(matches!(actual, AccumHist::SparseCapped(_)));
+                            assert!(
+                                matches!(actual, AccumHist::SparseCapped(_))
+                                    || (expected.frac.is_some()
+                                        && matches!(actual, AccumHist::Weighted(_)))
+                            );
                         }
                         assert_eq!(actual.is_empty(), expected.is_empty());
                         assert_eq!(actual.max(), expected.max);
@@ -1798,6 +2577,7 @@ mod tests {
                 Bucket::new(BUCKETS as i16 - 1, 4),
                 Bucket::new(over_s, 6),
             ],
+            frac: None,
         };
         let mut dense = DenseHist::from_hist(plain.clone());
         assert_eq!(dense.non_zero, 3);
@@ -1883,5 +2663,74 @@ mod tests {
         assert!(dense.encode_into(&mut dense_bytes));
         assert_eq!(Some(dense_bytes), plain.to_bytes());
         assert_eq!(dense.into_hist(), plain);
+    }
+
+    #[test]
+    fn v4_weighted_hist_roundtrips_forwards_and_computes_exact_quantiles() {
+        let mut h = Hist::default();
+        h.add_weight(0, 1.5);
+        h.add_weight(100, 2.5);
+        h.add_weight(1_000, 1.25);
+        h.add_weight(5_000, 0.0);
+        h.add_weight(5_000, f64::NAN);
+        h.add_weight(5_000, -1.0);
+        let blob = h.to_bytes().expect("v4 blob");
+        assert_eq!(blob[0], VERSION_V4);
+        assert_eq!(Hist::packed_max(&blob), Some(1_000));
+        assert!(Hist::can_forward(&blob));
+        assert!(matches!(
+            Hist::decode_or_forward(&blob),
+            Some(DecodedHist::Forward(b)) if b == blob.as_slice()
+        ));
+        let decoded = Hist::from_bytes(&blob).expect("decode v4");
+        assert_eq!(decoded, h);
+        assert!((decoded.count_f64() - 5.25).abs() < 1e-12);
+        assert_eq!(decoded.quantile(0.0), Some(0.0));
+        assert_eq!(decoded.quantile(1.0), Some(1_000.0));
+        assert_eq!(decoded.quantile(0.25), Some(0.0));
+        let q50 = decoded.quantile(0.5).unwrap();
+        assert!((q50 - bucket_midpoint(slot(100))).abs() < 1e-9);
+        let q95 = decoded.quantile(0.95).unwrap();
+        assert_eq!(q95, 1_000.0);
+
+        let mut int_h = Hist::default();
+        int_h.add_weight(100, 2.0);
+        assert_eq!(int_h.to_bytes().unwrap()[0], VERSION_V3);
+        let mut merged = int_h.clone();
+        merged.merge(&h);
+        assert!((merged.count_f64() - 7.25).abs() < 1e-12);
+        assert_eq!(merged.to_bytes().unwrap()[0], VERSION_V4);
+        let mut via_bytes = int_h;
+        assert!(via_bytes.merge_bytes(&blob));
+        assert_eq!(via_bytes.to_bytes(), merged.to_bytes());
+
+        let mut acc = AccumHist::default();
+        let mut left = 1usize;
+        for i in 0..DENSE_PROMOTE_MIN_COUNT as i64 {
+            let v = BOUNDS[(i as usize % 20) * 10];
+            acc.add_slot_weight_budget(v, slot(v), 1.0, &mut left);
+        }
+        assert!(matches!(acc, AccumHist::Dense(_)));
+        acc.add_slot_weight_budget(1_000, slot(1_000), 1.5, &mut left);
+        assert!(matches!(acc, AccumHist::Weighted(_)));
+        let encoded = acc.to_bytes().unwrap();
+        assert_eq!(encoded[0], VERSION_V4);
+        assert!((acc.count_f64() - (DENSE_PROMOTE_MIN_COUNT as f64 + 1.5)).abs() < 1e-12);
+        assert_eq!(left, 0);
+
+        let mut huge = Hist::default();
+        huge.add_weight(100, (MAX_BUCKET_COUNT + 10) as f64);
+        assert_eq!(huge.to_bytes().unwrap()[0], VERSION_V4);
+        assert_eq!(huge.count_f64(), (MAX_BUCKET_COUNT + 10) as f64);
+
+        let mut bad_neg = blob.clone();
+        bad_neg[1..9].copy_from_slice(&(-1.0f64).to_le_bytes());
+        assert!(Hist::from_bytes(&bad_neg).is_none());
+        let mut bad_neg_zero = blob.clone();
+        bad_neg_zero[1..9].copy_from_slice(&(-0.0f64).to_le_bytes());
+        assert!(Hist::from_bytes(&bad_neg_zero).is_none());
+        let mut bad_nan = blob.clone();
+        bad_nan[1..9].copy_from_slice(&f64::NAN.to_le_bytes());
+        assert!(Hist::from_bytes(&bad_nan).is_none());
     }
 }

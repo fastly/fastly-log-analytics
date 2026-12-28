@@ -160,12 +160,13 @@ impl Wanted {
             let key = serde_json::to_string(&(edge_pop, shield_pop)).ok()?;
             let cells = route_map
                 .entry(key)
-                .or_insert_with(|| vec![Cell::I(0), Cell::Null, Cell::I(0)]);
-            let [Cell::I(held), hist, Cell::I(_)] = cells.as_mut_slice() else {
+                .or_insert_with(|| vec![Cell::F(0.0), Cell::Null, Cell::F(0.0)]);
+            let [Cell::F(held), hist, Cell::F(_)] = cells.as_mut_slice() else {
                 return None;
             };
-            *held += count;
-            routes.total += count;
+            let w = count as f64;
+            *held += w;
+            routes.total += w;
             if !overhead.is_empty() {
                 merge_cell(hist, Cell::H(Box::new(overhead)), Op::Merge);
             }

@@ -13,11 +13,25 @@ use crate::ingest::{
     storage::{Store, CDN_READ_LIMIT},
     summary::{self, Hll, Out, C, V},
 };
-use arrow_array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
 use parquet::{arrow::arrow_reader::ParquetRecordBatchReaderBuilder, file::metadata::KeyValue};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+fn exact_i64_col(batch: &RecordBatch, name: &str) -> Option<Int64Array> {
+    let arr = crate::ingest::arrow::col::<Float64Array>(batch, name)?;
+    Some(Int64Array::from_iter((0..arr.len()).map(|i| {
+        arr.is_valid(i).then(|| {
+            let v = arr.value(i);
+            assert!(
+                v.is_finite() && v.fract() == 0.0,
+                "{name}[{i}]={v} not exact int"
+            );
+            v as i64
+        })
+    })))
+}
 
 fn window(offset: i64, custom: bool) -> Vec<u8> {
     let base = 1_800_000_000 + offset;
@@ -46,7 +60,7 @@ fn window(offset: i64, custom: bool) -> Vec<u8> {
     summary::write_summary(&[&batch], base).unwrap()
 }
 
-fn tenant_total(bytes: Vec<u8>) -> Option<i64> {
+fn tenant_total(bytes: Vec<u8>) -> Option<f64> {
     let mut acc = Acc::default();
     acc.fold(bytes, 1).unwrap();
     acc.fields
@@ -117,7 +131,7 @@ fn shield_routes_join_separate_pop_shards_through_partial_hour_and_day() {
         decoded.fold(file, 1).unwrap();
         let routes = &decoded.groups[group_index("shield_routes").unwrap()];
         let cells = &routes["route"].values.untimed()[r#"["CHI","IAD"]"#];
-        assert_eq!(int(&cells[0]), 3);
+        assert_eq!(GroupAcc::requests_cells(cells), 3.0);
         let h = match &cells[1] {
             Cell::H(h) => h.as_ref().clone(),
             Cell::PackedHist(bytes) => Hist::from_bytes(bytes).unwrap(),
@@ -231,12 +245,12 @@ fn leg_window(offset: i64, legs: &[u8]) -> Vec<u8> {
         let batch = batch.unwrap();
         let held = crate::ingest::arrow::col::<arrow_array::BinaryArray>(&batch, "shield_join_v1")
             .unwrap();
-        let counts = crate::ingest::arrow::col::<Int64Array>(&batch, "requests").unwrap();
+        let counts = crate::ingest::arrow::col::<Float64Array>(&batch, "requests").unwrap();
         let rows = 0..batch.num_rows();
         let mut columns = batch.columns().to_vec();
-        columns[requests] = std::sync::Arc::new(Int64Array::from_iter(rows.clone().map(|i| {
+        columns[requests] = std::sync::Arc::new(Float64Array::from_iter(rows.clone().map(|i| {
             if held.is_valid(i) {
-                Some((legs.len() / summary::SHIELD_LEG_BYTES) as i64)
+                Some((legs.len() / summary::SHIELD_LEG_BYTES) as f64)
             } else {
                 counts.is_valid(i).then(|| counts.value(i))
             }
@@ -287,7 +301,7 @@ fn busy_windows(hour: &[Vec<Vec<u8>>]) -> impl Iterator<Item = Vec<u8>> + '_ {
     })
 }
 
-fn shield_route_total(bundle: Vec<u8>) -> Option<i64> {
+fn shield_route_total(bundle: Vec<u8>) -> Option<f64> {
     let mut decoded = Acc::new(Unit::Day);
     decoded.fold(bundle, 1).unwrap();
     let routes = &decoded.groups[group_index("shield_routes").unwrap()];
@@ -303,7 +317,7 @@ fn a_busy_hour_certifies_its_shield_routes() {
     let (bundle, _) = hour.bundle(32);
     assert_eq!(
         shield_route_total(bundle),
-        Some(60 * BUSY_MINUTE_PAIRS as i64)
+        Some((60 * BUSY_MINUTE_PAIRS) as f64)
     );
 }
 
@@ -313,7 +327,7 @@ fn a_busy_hour_with_one_unpaired_shield_request_stays_uncertified() {
     let hour = TreeHour::new(busy_windows(&windows));
     assert_eq!(
         shield_route_total(hour.bundle(32).0),
-        Some(4 * BUSY_MINUTE_PAIRS as i64)
+        Some((4 * BUSY_MINUTE_PAIRS) as f64)
     );
     // Its edge request's log line never arrived.
     windows[2][BUSY_FILES - 1].extend_from_slice(&shield_leg(u64::MAX / 2, false, "CDG", 1));
@@ -362,7 +376,7 @@ fn shield_partial_supports_a_full_hour_at_100_rps_within_retry_limit() {
         .unwrap()
         .finish(&mut routes)
         .unwrap();
-    assert_eq!(routes.total, 60);
+    assert_eq!(routes.total, 60.0);
 }
 
 #[test]
@@ -430,7 +444,7 @@ fn holding_too_many_legs_only_drops_the_proof() {
     let hour = acc.finish(1_800_000_000, Unit::Hour).unwrap();
     let mut result = Acc::new(Unit::Day);
     result.fold(hour.clone(), 1).unwrap();
-    assert_eq!(result.fields["pop"].total, 1);
+    assert_eq!(result.fields["pop"].total, 1.0);
     assert_eq!(shield_route_total(hour), None);
 
     // Minutes that later sources cannot reach any more do not count.
@@ -469,12 +483,12 @@ fn a_join_leaves_only_the_first_minute_to_the_previous_hour() {
     let first = [(0, 1, false), (0, 2, true), (59_000, 2, false)];
     let (mut join, mut routes, paired) = run(&first);
     assert!(paired);
-    assert_eq!((join.early.len(), routes.total), (1, 1));
+    assert_eq!((join.early.len(), routes.total), (1, 1.0));
     // Only the last minute's edge requests, or the last window's, are in reach.
     join.join_previous(&hour_end(&[(3_480_000, 1), (3_540_000, 3)]), &mut routes);
     assert_eq!((join.early.len(), join.lost), (1, false));
     join.join_previous(&hour_end(&[(3_300_000, 1)]), &mut routes);
-    assert_eq!((join.early.len(), routes.total, join.lost), (0, 2, false));
+    assert_eq!((join.early.len(), routes.total, join.lost), (0, 2.0, false));
 
     let (mut join, mut routes, _) = run(&first);
     join.join_previous(&hour_end(&[(3_540_000, 1), (3_540_000, 1)]), &mut routes);
@@ -523,8 +537,8 @@ fn an_hour_pairs_its_first_shield_requests_with_the_previous_hours_last_edge_req
             shield_route_total(hour.bundle(32).0)
         };
         let (total, end) = before(Some((minutes - 1, true)));
-        assert_eq!(total, Some(minutes));
-        assert_eq!(after(end.clone()), Some(minutes + 1));
+        assert_eq!(total, Some(minutes as f64));
+        assert_eq!(after(end.clone()), Some((minutes + 1) as f64));
 
         // A snapshot of the open hour is certified too, but it is no end for the next hour.
         if minutes == 8 {
@@ -539,14 +553,14 @@ fn an_hour_pairs_its_first_shield_requests_with_the_previous_hours_last_edge_req
             let snapshot = objects.iter().find(|(k, _)| k.contains("open_bundle="));
             assert_eq!(
                 shield_route_total(snapshot.unwrap().1.clone()),
-                Some(minutes + 1)
+                Some((minutes + 1) as f64)
             );
             assert_eq!(objects.keys().filter(|k| k.contains("edges/")).count(), 1);
         }
 
         // The edge request was never logged, or the hour before is not bundled yet.
         let (total, end) = before(None);
-        assert_eq!(total, Some(minutes));
+        assert_eq!(total, Some(minutes as f64));
         assert!(end.is_some());
         assert_eq!(after(end), None);
         assert_eq!(after(None), None);
@@ -582,13 +596,16 @@ fn shield_overheads_below_zero_only_withhold_the_proof_when_they_are_the_median(
             .collect();
         shield_route_total(merge(&[&shield_window(0, &legs, false)], start, Unit::Hour).unwrap())
     };
-    assert_eq!([0, 2, 3, 5].map(certified), [Some(5), Some(5), None, None]);
+    assert_eq!(
+        [0, 2, 3, 5].map(certified),
+        [Some(5.0), Some(5.0), None, None]
+    );
 }
 
 #[test]
 fn resumed_partials_keep_custom_field_coverage() {
     for (sources, want) in [
-        ([true, true, true], Some(9)),
+        ([true, true, true], Some(9.0)),
         ([true, true, false], None),
         ([false, true, true], None),
         ([true, false, true], None),
@@ -688,11 +705,11 @@ fn connection_mix_preserves_empty_speed_through_partial_and_day_bundle() {
     let mix = &first.groups[mix_group]["c_type_mix"];
     assert_eq!(
         GroupAcc::requests_cells(&mix.values.untimed()["[\"cellular\",null]"]),
-        1
+        1.0
     );
     assert_eq!(
         GroupAcc::requests_cells(&mix.values.untimed()["[\"cellular\",\"\"]"]),
-        1
+        1.0
     );
     assert!(first.groups[source_group].contains_key(marker));
     assert!(!first.groups[source_group].contains_key("!sampling:unsampled_v2"));
@@ -707,11 +724,11 @@ fn connection_mix_preserves_empty_speed_through_partial_and_day_bundle() {
     let mix = &day.groups[mix_group]["c_type_mix"];
     assert_eq!(
         GroupAcc::requests_cells(&mix.values.untimed()["[\"cellular\",null]"]),
-        2
+        2.0
     );
     assert_eq!(
         GroupAcc::requests_cells(&mix.values.untimed()["[\"cellular\",\"\"]"]),
-        2
+        2.0
     );
     assert!(day.groups[source_group].contains_key(marker));
     let bundle = day.write(1_800_000_000, Some(Unit::Day), "day").unwrap();
@@ -1020,7 +1037,11 @@ fn status_and_waterfall_coverage_survive_partial_resume_together() {
             result
                 .overview
                 .values()
-                .map(|(cells, _, _)| int(&cells[index(column)]))
+                .map(|(cells, _, _)| match cells[index(column)] {
+                    Cell::F(v) => v as i64,
+                    Cell::I(v) => v,
+                    _ => 0,
+                })
                 .sum::<i64>()
         };
         let total = count(C::WaterfallCount);
@@ -1055,7 +1076,7 @@ fn binary_partials_resume_v3_state_to_the_same_bytes() {
             .write(1_800_000_000, Some(unit), unit.label())
             .unwrap();
         assert_eq!(fin, merge(&refs, 1_800_000_000, unit).unwrap());
-        assert_eq!(flp_summary(&fin).as_deref(), Some("3"));
+        assert_eq!(flp_summary(&fin).as_deref(), Some("4"));
     }
     let mut acc = Acc::new(Unit::Hour);
     for w in &windows {
@@ -1065,7 +1086,7 @@ fn binary_partials_resume_v3_state_to_the_same_bytes() {
     let asn = &acc.groups[1]["asn"];
     assert_eq!(asn.values.len(), summary::SERIES_ASN_K);
     assert!(asn.truncated);
-    assert_eq!(asn.total, 1600);
+    assert_eq!(asn.total, 1600.0);
     assert_eq!(acc.sample.len(), summary::SAMPLE_K);
     assert!(acc
         .sample
@@ -1363,7 +1384,7 @@ fn a_pruned_hour_writes_the_same_bundle() {
     assert!(compacted.groups[group_index("assets").unwrap()].contains_key("asset_status"));
     assert_eq!(
         content_hash(&bundle),
-        "c60a56fc8b8dedeec3409e0d843c58a02897b11142faad34bff7b983ed8fa9e9"
+        "d798fa3455f30e9e4bbd8df92e6e762c0eadee6aa0b630691f6ad237f99bf2cc"
     );
     let resumed = Acc::decode_partial(&partial, Unit::Hour).unwrap();
     assert!(resumed.groups[source_group].contains_key("!probe_url:errors_v1"));
@@ -1440,7 +1461,7 @@ fn a_source_of_another_version_marks_the_bundle_mixed() {
     .unwrap();
     let start = 1_800_000_000;
     let clean = merge(&[&v3, &v3], start, Unit::Hour).unwrap();
-    assert_eq!(flp_summary(&clean).as_deref(), Some("3"));
+    assert_eq!(flp_summary(&clean).as_deref(), Some("4"));
     let mixed = merge(&[&v3, &v2], start, Unit::Hour).unwrap();
     assert_eq!(flp_summary(&mixed).as_deref(), Some("mixed"));
     let day = merge(&[&clean, &mixed], start, Unit::Day).unwrap();
@@ -1549,12 +1570,11 @@ fn dense_day_partial_resume_preserves_worker_headroom() {
         cells[0] = Cell::I(2800);
         for (cell, (_, op)) in cells.iter_mut().zip(SERIES_COLS) {
             if matches!(op, Merge) {
-                *cell = Cell::H(Box::new(Hist {
-                    min: 730,
-                    max: 180_000,
-                    buckets: (100..380).map(|slot| Bucket::new(slot, 10)).collect(),
-                    ..Hist::default()
-                }));
+                let mut h = Hist::default();
+                h.min = 730;
+                h.max = 180_000;
+                h.buckets = (100..380).map(|slot| Bucket::new(slot, 10)).collect();
+                *cell = Cell::H(Box::new(h));
             }
         }
         rows.insert((start + i * HOUR_S) * 1000, cells);
@@ -1797,12 +1817,7 @@ fn ttl_bucket_survives_high_cardinality_across_window_hour_and_day_bundles() {
             .as_any()
             .downcast_ref::<StringArray>()
             .unwrap();
-        let requests = batch
-            .column_by_name("requests")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
+        let requests = exact_i64_col(&batch, "requests").unwrap();
         let truncated = batch
             .column_by_name("truncated")
             .unwrap()
@@ -2237,7 +2252,7 @@ fn hour_and_day_bundles_retain_slow_urls_across_partial_and_prune() {
         let mut elapsed = Hist::default();
         elapsed.add(elapsed_us);
         let group_acc = acc.group_acc(urls_idx, "url");
-        group_acc.total += 1;
+        group_acc.total += 1.0;
         group_acc.values.untimed_mut().insert(
             url.to_owned(),
             vec![
@@ -2269,7 +2284,7 @@ fn hour_and_day_bundles_retain_slow_urls_across_partial_and_prune() {
     assert!(kept_urls.values.untimed().contains_key("/z_slow_elapsed"));
     assert!(kept_urls.values.untimed().contains_key("/z_slow_ttfb"));
 
-    let ranked_day = kept_urls.ranked_urls(DAY_URL_K, 5);
+    let ranked_day = kept_urls.ranked_urls(DAY_URL_K, 5.0);
     let day_names: std::collections::HashSet<&str> =
         ranked_day.iter().map(|(u, _)| u.as_str()).collect();
     assert!(day_names.contains("/z_slow_elapsed"));
@@ -2318,7 +2333,7 @@ fn write_summary_and_bundle_prune_retains_single_hit_multi_hour_slow_urls() {
         kept.values.untimed().contains_key("/messagebroker/http"),
         "1-hit slow URL within busy window must survive window & hour pruning"
     );
-    let ranked_day = kept.ranked_urls(DAY_URL_K, 5);
+    let ranked_day = kept.ranked_urls(DAY_URL_K, 5.0);
     assert!(
         ranked_day
             .iter()
@@ -2492,7 +2507,7 @@ fn large_slice_fields_split_into_bounded_row_groups_with_valid_layout() {
     acc.fields.insert(
         "url".into(),
         FieldAcc {
-            total: 70_000,
+            total: 70_000.0,
             truncated: false,
             values: Default::default(),
             sources: 1,
@@ -2502,13 +2517,13 @@ fn large_slice_fields_split_into_bounded_row_groups_with_valid_layout() {
     for s_idx in 0..145usize {
         let mut field_values = FastMap::default();
         for u_idx in 0..500usize {
-            field_values.insert(format!("/path/{u_idx:03}"), (500 - u_idx) as i64);
+            field_values.insert(format!("/path/{u_idx:03}"), (500 - u_idx) as f64);
         }
         let mut fields = BTreeMap::new();
         fields.insert(
             "url".into(),
             SliceField {
-                total: 500,
+                total: 500.0,
                 truncated: false,
                 values: field_values,
             },
@@ -2516,7 +2531,7 @@ fn large_slice_fields_split_into_bounded_row_groups_with_valid_layout() {
         status_slices.insert(
             format!("{:03}", 200 + s_idx),
             SliceAcc {
-                requests: 500,
+                requests: 500.0,
                 ips: Hll::default(),
                 minutes: BTreeMap::new(),
                 fields,
@@ -2526,7 +2541,7 @@ fn large_slice_fields_split_into_bounded_row_groups_with_valid_layout() {
     acc.pivots.insert(
         "status".into(),
         PivotAcc {
-            total: 72_500,
+            total: 72_500.0,
             truncated: false,
             values: status_slices,
             sources: 1,
@@ -2566,7 +2581,7 @@ fn large_slice_fields_split_into_bounded_row_groups_with_valid_layout() {
     let mut folded = Acc::new(Unit::Day);
     folded.fold(bytes, 1).unwrap();
     assert_eq!(folded.pivots["status"].values.len(), 145);
-    assert_eq!(folded.pivots["status"].total, 72_500);
+    assert_eq!(folded.pivots["status"].total, 72_500.0);
 }
 
 #[test]
@@ -2665,7 +2680,7 @@ fn window_catalog_provenance_does_not_claim_capture_or_custom_plan_coverage() {
         window_catalog_provenance(&uncaptured).as_deref(),
         Some(plan.as_str())
     );
-    assert_eq!(tenant_total(captured), Some(3));
+    assert_eq!(tenant_total(captured), Some(3.0));
     assert_eq!(tenant_total(uncaptured), None);
 }
 
@@ -2697,7 +2712,7 @@ fn window_catalog_provenance_preserves_genuine_zero_and_unknown_capture() {
         plans.push(window_catalog_provenance(&window).unwrap());
         let mut acc = Acc::new(Unit::Hour);
         acc.fold(window, 1).unwrap();
-        assert_eq!(acc.fields["method"].total, 0);
+        assert_eq!(acc.fields["method"].total, 0.0);
         assert_eq!(
             acc.groups[group_index("ins_source").unwrap()].contains_key("method"),
             captured
@@ -2732,10 +2747,10 @@ fn window_catalog_provenance_is_not_promoted_through_legacy_or_resumed_bundles()
     ] {
         let hour = merge(&inputs, 1_800_000_000, Unit::Hour).unwrap();
         assert_eq!(window_catalog_provenance(&hour), None);
-        assert_eq!(tenant_total(hour.clone()), Some(3 * inputs.len() as i64));
+        assert_eq!(tenant_total(hour.clone()), Some((3 * inputs.len()) as f64));
         let day = merge(&[&hour], 1_800_000_000, Unit::Day).unwrap();
         assert_eq!(window_catalog_provenance(&day), None);
-        assert_eq!(tenant_total(day), Some(3 * inputs.len() as i64));
+        assert_eq!(tenant_total(day), Some((3 * inputs.len()) as f64));
     }
 
     let mut partial = Acc::new(Unit::Hour);
@@ -2746,7 +2761,7 @@ fn window_catalog_provenance_is_not_promoted_through_legacy_or_resumed_bundles()
         .write(1_800_000_000, Some(Unit::Hour), "hour")
         .unwrap();
     assert_eq!(window_catalog_provenance(&hour), None);
-    assert_eq!(tenant_total(hour), Some(6));
+    assert_eq!(tenant_total(hour), Some(6.0));
 }
 
 #[test]
@@ -2766,7 +2781,7 @@ fn categorical_counts_require_totals_from_every_source_even_after_resume() {
     output.fold(day, 1).unwrap();
     assert!(!output.fields.contains_key("method"));
     assert!(!output.fields.contains_key("status"));
-    assert_eq!(output.fields["resp_header_content_encoding"].total, 0);
+    assert_eq!(output.fields["resp_header_content_encoding"].total, 0.0);
 }
 
 #[test]
@@ -3278,18 +3293,8 @@ fn crawler_ua_roundtrips_and_gates_legacy_sources() {
                 .as_any()
                 .downcast_ref::<StringArray>()
                 .unwrap();
-            let reqs = rb
-                .column_by_name("requests")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            let rbytes = rb
-                .column_by_name("resp_bytes_sum")
-                .unwrap()
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
+            let reqs = exact_i64_col(&rb, "requests").unwrap();
+            let rbytes = exact_i64_col(&rb, "resp_bytes_sum").unwrap();
             for i in 0..rb.num_rows() {
                 if b.value(i) == "dim_totals" && f.value(i) == "ua" && v.value(i) == "crawler_ua" {
                     dim_total = Some(reqs.value(i));
@@ -5433,7 +5438,7 @@ fn url_metrics_reads_packed_and_unpacked_histograms_identically() {
     );
     assert_eq!(
         GroupAcc::url_metrics(&packed),
-        (12, 10_111_570, 20_000, 7_500_000)
+        (12.0, 10_111_570, 20_000, 7_500_000)
     );
 }
 
@@ -5829,7 +5834,7 @@ fn tree_nodes_pair_shield_legs_across_their_seams() {
     let mut decoded = Acc::new(Unit::Day);
     decoded.fold(bundle, 1).unwrap();
     let routes = &decoded.groups[group_index("shield_routes").unwrap()];
-    assert_eq!(routes["route"].total, 72);
+    assert_eq!(routes["route"].total, 72.0);
     assert!(routes.contains_key(SHIELD_ROUTE_PROOF));
 }
 
@@ -5896,11 +5901,11 @@ fn appended_shield_joins_settle_what_one_run_would() {
             join.finish(&mut routes)?;
             let mut early: Vec<u64> = join.early.ids;
             early.sort_unstable();
-            let counts: BTreeMap<String, i64> = routes
+            let counts: BTreeMap<String, f64> = routes
                 .values
                 .untimed()
                 .iter()
-                .map(|(route, cells)| (route.clone(), int(&cells[0])))
+                .map(|(route, cells)| (route.clone(), GroupAcc::requests_cells(cells)))
                 .collect();
             Some((routes.total, counts, early))
         };
@@ -5923,11 +5928,14 @@ fn appended_shield_joins_settle_what_one_run_would() {
                 panic!("shield routes are untimed");
             };
             for (route, cells) in added_map {
-                let count = int(&cells[0]);
+                let count = GroupAcc::requests_cells(&cells);
                 let held = route_map
                     .entry(route)
-                    .or_insert_with(|| vec![Cell::I(0), Cell::Null, Cell::I(0)]);
-                held[0] = Cell::I(int(&held[0]) + count);
+                    .or_insert_with(|| vec![Cell::F(0.0), Cell::Null, Cell::F(0.0)]);
+                let Cell::F(cur) = held[0] else {
+                    panic!("shield route requests must be Float64");
+                };
+                held[0] = Cell::F(cur + count);
             }
             routes.total += added.total;
             let join = join
@@ -6959,9 +6967,9 @@ fn partial_with_join(join: &[u8]) -> Vec<u8> {
     acc.sources = 1;
     acc.shield_join = None;
     let mut raw = acc.encode_partial();
-    // Its tag, the unit's empty tail and `foreign` end the partial.
-    let at = raw.len() - 2;
-    assert_eq!(raw[at..], [0, 0]);
+    // Its tag, the unit's empty tail, `foreign`, `min_sample_prob` (f64) and `weights_exact` (u8) end the partial.
+    let at = raw.len() - 11;
+    assert_eq!(&raw[at..at + 2], &[0, 0]);
     raw.splice(at..=at, join.iter().copied());
     raw
 }
@@ -7018,7 +7026,7 @@ fn shield_join_wire_rejects_malformed_legs_and_windows() {
         let want = "partial_unreadable:shield_windows".to_string();
         assert_eq!(err(join_of(1, 0, &starts)), Some(want));
     }
-    for early in [2, MAX_HELD_LEGS as u32 + 1, u32::MAX] {
+    for early in [3, MAX_HELD_LEGS as u32 + 1, u32::MAX] {
         let want = "partial_unreadable:shield_legs".to_string();
         assert_eq!(err(join_of(1, early, &[0])), Some(want));
     }
@@ -7026,9 +7034,9 @@ fn shield_join_wire_rejects_malformed_legs_and_windows() {
 
 #[test]
 fn untimed_group_omits_bucket_wire_overhead_and_v13_invalidates_v12() {
-    assert_eq!(PARTIAL_VERSION, 13);
+    assert_eq!(PARTIAL_VERSION, 14);
     let names = ["summary=1800000000-1800000300-p1s0-n1.parquet"];
-    let v12_layout = Acc::layout().replacen("request:v13", "request:v12", 1);
+    let v12_layout = Acc::layout().replacen("request:v14", "request:v13", 1);
     assert_ne!(partial_fp(&v12_layout, names), partial_fingerprint(names));
 
     let mut base = Acc::new(Unit::Hour);
@@ -7038,7 +7046,7 @@ fn untimed_group_omits_bucket_wire_overhead_and_v13_invalidates_v12() {
     let dims_idx = group_index("dims").unwrap();
     let gacc = base.group_acc(dims_idx, "country");
     gacc.sources = 1;
-    gacc.total = 2;
+    gacc.total = 2.0;
     for (k, v) in [("US", 1), ("DE", 1)] {
         gacc.values.untimed_mut().insert(k.into(), vec![Cell::I(v)]);
     }
@@ -7086,7 +7094,7 @@ fn filtered_value_roundtrips_through_hour_partial_and_day_bundle() {
                     .unwrap();
             let field = crate::ingest::arrow::col::<StringArray>(&b, "field").unwrap();
             let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
-            let reqs = crate::ingest::arrow::col::<Int64Array>(&b, "requests").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
             for r in 0..b.num_rows() {
                 if bundle.value(r) == "dim_totals" && value.value(r) == "filtered_value" {
                     fv_totals.insert(field.value(r).to_owned());
@@ -7141,7 +7149,7 @@ fn filtered_value_is_dropped_when_merged_with_older_v3_summary() {
     old_acc.fold(other_win, 1).unwrap();
     old_acc.groups[fv_idx].clear();
     let old_win = old_acc.write(start, Some(Unit::Hour), "hour").unwrap();
-    assert_eq!(flp_summary(&old_win).as_deref(), Some("3"));
+    assert_eq!(flp_summary(&old_win).as_deref(), Some("4"));
 
     for sources in [
         [new_win.as_slice(), old_win.as_slice()],
@@ -7222,7 +7230,7 @@ fn filtered_net_roundtrips_through_hour_partial_and_day_bundle() {
                     .unwrap();
             let field = crate::ingest::arrow::col::<StringArray>(&b, "field").unwrap();
             let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
-            let reqs = crate::ingest::arrow::col::<Int64Array>(&b, "requests").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
             for r in 0..b.num_rows() {
                 match bundle.value(r) {
                     "dim_totals" if value.value(r) == "filtered_net" => {
@@ -7280,7 +7288,7 @@ fn filtered_net_is_dropped_when_merged_with_older_v3_summary() {
     old_acc.groups[net_idx].clear();
     old_acc.groups[series_idx].clear();
     let old_win = old_acc.write(start, Some(Unit::Hour), "hour").unwrap();
-    assert_eq!(flp_summary(&old_win).as_deref(), Some("3"));
+    assert_eq!(flp_summary(&old_win).as_deref(), Some("4"));
 
     for sources in [
         [new_win.as_slice(), old_win.as_slice()],
@@ -7409,8 +7417,8 @@ fn filtered_origin_roundtrips_through_hour_partial_and_day_bundle() {
                     .unwrap();
             let field = crate::ingest::arrow::col::<StringArray>(&b, "field").unwrap();
             let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
-            let reqs = crate::ingest::arrow::col::<Int64Array>(&b, "requests").unwrap();
-            let count = crate::ingest::arrow::col::<Int64Array>(&b, "count").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
+            let count = exact_i64_col(&b, "count").unwrap();
             for r in 0..b.num_rows() {
                 match bundle.value(r) {
                     "dim_totals" if value.value(r) == "filtered_origin" => {
@@ -7484,7 +7492,7 @@ fn filtered_origin_is_dropped_when_merged_with_older_v3_summary() {
     old_acc.groups[orig_idx].clear();
     old_acc.groups[series_idx].clear();
     let old_win = old_acc.write(start, Some(Unit::Hour), "hour").unwrap();
-    assert_eq!(flp_summary(&old_win).as_deref(), Some("3"));
+    assert_eq!(flp_summary(&old_win).as_deref(), Some("4"));
 
     for sources in [
         [new_win.as_slice(), old_win.as_slice()],
@@ -7688,8 +7696,8 @@ fn filtered_perf_roundtrips_through_hour_partial_and_day_bundle() {
                     .unwrap();
             let field = crate::ingest::arrow::col::<StringArray>(&b, "field").unwrap();
             let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
-            let reqs = crate::ingest::arrow::col::<Int64Array>(&b, "requests").unwrap();
-            let wfc = crate::ingest::arrow::col::<Int64Array>(&b, "waterfall_count").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
+            let wfc = exact_i64_col(&b, "waterfall_count").unwrap();
             for r in 0..b.num_rows() {
                 match bundle.value(r) {
                     "dim_totals" if value.value(r) == "filtered_perf" => {
@@ -7977,8 +7985,8 @@ fn filtered_sec_roundtrips_through_hour_partial_and_day_bundle() {
             let bundle = crate::ingest::arrow::col::<StringArray>(&b, "bundle").unwrap();
             let field = crate::ingest::arrow::col::<StringArray>(&b, "field").unwrap();
             let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
-            let reqs = crate::ingest::arrow::col::<Int64Array>(&b, "requests").unwrap();
-            let tbw = crate::ingest::arrow::col::<Int64Array>(&b, "total_bandwidth_bytes").unwrap();
+            let reqs = exact_i64_col(&b, "requests").unwrap();
+            let tbw = exact_i64_col(&b, "total_bandwidth_bytes").unwrap();
             let vmax = crate::ingest::arrow::col::<Int64Array>(&b, "value_max").unwrap();
             let sk =
                 crate::ingest::arrow::col::<arrow_array::BinaryArray>(&b, "ip_sketch").unwrap();

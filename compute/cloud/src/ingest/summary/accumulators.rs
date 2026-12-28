@@ -229,29 +229,61 @@ impl<'a> Rows<'a> {
     }
 
     #[inline]
-    pub(super) fn row_weight(&self, i: usize) -> usize {
+    pub(super) fn row_weight(&self, i: usize) -> f64 {
         let Some(sample_prob) = self.sample_prob else {
-            return 1;
+            return 1.0;
         };
         if !sample_prob.is_valid(i) {
-            return 1;
+            return 1.0;
         }
-        let prob = sample_prob.value(i);
-        if !prob.is_finite() || prob <= 0.0 || prob >= 1.0 {
-            1
-        } else {
-            (1.0 / prob.clamp(0.01, 1.0)).round().max(1.0) as usize
-        }
+        canonical_sample_weight(sample_prob.value(i))
     }
 
-    /// Rows fla's `WHERE timestamp >= start AND timestamp < end` keeps: a null timestamp is out.
-    #[inline]
-    pub(super) fn live(&self) -> impl Iterator<Item = usize> + '_ {
-        self.live_rows
-            .iter()
-            .copied()
-            .flat_map(|i| std::iter::repeat_n(i, self.row_weight(i)))
+    pub(super) fn min_sample_prob(&self) -> f64 {
+        let Some(sample_prob) = self.sample_prob else {
+            return 1.0;
+        };
+        let mut min_prob = 1.0_f64;
+        for &i in &self.live_rows {
+            if sample_prob.is_valid(i) {
+                let p = canonical_sample_prob(sample_prob.value(i));
+                if p < min_prob {
+                    min_prob = p;
+                }
+            }
+        }
+        min_prob
     }
+}
+
+pub(super) const MAX_SAMPLE_WEIGHT: f64 = 9_007_199_254_740_991.0;
+
+#[inline]
+pub(super) fn canonical_sample_prob(prob: f64) -> f64 {
+    if prob.is_finite() && prob > 0.0 && prob <= 1.0 {
+        let w = 1.0 / prob;
+        if w.is_finite() && w <= MAX_SAMPLE_WEIGHT {
+            return prob;
+        }
+    }
+    1.0
+}
+
+#[inline]
+pub(super) fn canonical_sample_weight(prob: f64) -> f64 {
+    let p = canonical_sample_prob(prob);
+    if p == 1.0 {
+        1.0
+    } else {
+        1.0 / p
+    }
+}
+
+#[inline]
+pub(super) fn cmp_f64_desc(a: f64, b: f64) -> std::cmp::Ordering {
+    let a = if a == 0.0 { 0.0 } else { a };
+    let b = if b == 0.0 { 0.0 } else { b };
+    b.total_cmp(&a)
 }
 
 /// A grouped value. Strings borrow from the batch; numbers and booleans render at write time.
@@ -375,15 +407,15 @@ impl<'a> FieldCol<'a> {
 
 #[derive(Default)]
 pub(super) struct Minute {
-    pub(super) requests: i64,
-    pub(super) s4: i64,
-    pub(super) s5: i64,
-    pub(super) hits: i64,
-    pub(super) misses: i64,
-    pub(super) cache_total: i64,
-    pub(super) resp_bytes: i64,
+    pub(super) requests: f64,
+    pub(super) s4: f64,
+    pub(super) s5: f64,
+    pub(super) hits: f64,
+    pub(super) misses: f64,
+    pub(super) cache_total: f64,
+    pub(super) resp_bytes: f64,
     pub(super) ttfb_sum: f64,
-    pub(super) ttfb_count: i64,
+    pub(super) ttfb_count: f64,
 }
 
 impl Minute {
@@ -394,18 +426,29 @@ impl Minute {
         cache: Option<(&str, CacheState)>,
         bytes: Option<i64>,
         ttfb: Option<f64>,
+        w: f64,
     ) {
-        self.requests += 1;
+        self.requests += w;
         let s5 = status.is_some_and(|s| (500..=599).contains(&s));
-        self.s4 += i64::from(!s5 && status.is_some_and(|s| s >= 400));
-        self.s5 += i64::from(s5);
-        self.hits += i64::from(cache.is_some_and(|(_, state)| state.is_hit()));
-        self.misses += i64::from(cache.is_some_and(|(_, state)| state.outcome == Outcome::Miss));
-        self.cache_total += i64::from(cache.is_some());
-        self.resp_bytes += bytes.unwrap_or(0);
+        if !s5 && status.is_some_and(|s| s >= 400) {
+            self.s4 += w;
+        }
+        if s5 {
+            self.s5 += w;
+        }
+        if cache.is_some_and(|(_, state)| state.is_hit()) {
+            self.hits += w;
+        }
+        if cache.is_some_and(|(_, state)| state.outcome == Outcome::Miss) {
+            self.misses += w;
+        }
+        if cache.is_some() {
+            self.cache_total += w;
+        }
+        self.resp_bytes += bytes.unwrap_or(0) as f64 * w;
         if let Some(t) = ttfb {
-            self.ttfb_sum += t;
-            self.ttfb_count += 1;
+            self.ttfb_sum += t * w;
+            self.ttfb_count += w;
         }
     }
 
@@ -420,16 +463,16 @@ impl Minute {
         row.extend_from_slice(&[
             (C::Bundle, V::S(bundle)),
             (C::Bucket, V::I(minute * 60_000)),
-            (C::Requests, V::I(self.requests)),
-            (C::CacheStateV2Requests, V::I(self.requests)),
-            (C::Status4xx, V::I(self.s4)),
-            (C::Status5xx, V::I(self.s5)),
-            (C::Hits, V::I(self.hits)),
-            (C::MissRequests, V::I(self.misses)),
-            (C::CacheTotal, V::I(self.cache_total)),
-            (C::RespBytesSum, V::I(self.resp_bytes)),
+            (C::Requests, V::F(self.requests)),
+            (C::CacheStateV2Requests, V::F(self.requests)),
+            (C::Status4xx, V::F(self.s4)),
+            (C::Status5xx, V::F(self.s5)),
+            (C::Hits, V::F(self.hits)),
+            (C::MissRequests, V::F(self.misses)),
+            (C::CacheTotal, V::F(self.cache_total)),
+            (C::RespBytesSum, V::F(self.resp_bytes)),
             (C::TtfbSum, V::F(self.ttfb_sum)),
-            (C::TtfbCount, V::I(self.ttfb_count)),
+            (C::TtfbCount, V::F(self.ttfb_count)),
         ]);
         if let Some((field, value)) = pivot {
             row.push(C::Pivot, V::S(field));
@@ -447,7 +490,7 @@ pub(super) const NO_SLICE: u16 = u16::MAX;
 pub(super) struct Pivot<'a> {
     pub(super) field: &'static str,
     /// Rows with a non-null value, cut ones included.
-    pub(super) total: i64,
+    pub(super) total: f64,
     pub(super) truncated: bool,
     pub(super) values: Vec<Cow<'a, str>>,
     /// Per batch, per row: an index into `values`, or [`NO_SLICE`].
@@ -463,22 +506,23 @@ impl<'a> Pivot<'a> {
         cols: &[Option<FieldCol<'a>>],
         cap: usize,
     ) -> Self {
-        let mut counted: FastMap<Key<'a>, i64> = FastMap::default();
+        let mut counted: FastMap<Key<'a>, f64> = FastMap::default();
         for (r, col) in rows.iter().zip(cols) {
             let Some(col) = col else { continue };
-            for i in r.live() {
-                col.for_each_key(i, false, |key| *counted.entry(key).or_default() += 1);
+            for &i in &r.live_rows {
+                let w = r.row_weight(i);
+                col.for_each_key(i, false, |key| *counted.entry(key).or_default() += w);
             }
         }
         let total = counted.values().sum();
         let truncated = counted.len() > cap;
-        let mut ranked: Vec<(Key<'a>, Cow<'a, str>, i64)> = counted
+        let mut ranked: Vec<(Key<'a>, Cow<'a, str>, f64)> = counted
             .into_iter()
             .map(|(k, n)| (k, k.render(), n))
             .collect();
         rank(
             &mut ranked,
-            |a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)),
+            |a, b| cmp_f64_desc(a.2, b.2).then_with(|| a.1.cmp(&b.1)),
             cap,
         );
         let index: FastMap<Key<'a>, u16> = ranked
@@ -492,7 +536,7 @@ impl<'a> Pivot<'a> {
             .map(|(r, col)| {
                 let mut slot = vec![NO_SLICE; r.batch.num_rows()];
                 if let Some(col) = col {
-                    for i in r.live() {
+                    for &i in &r.live_rows {
                         col.for_each_key(i, false, |key| {
                             if let Some(&n) = index.get(&key) {
                                 slot[i] = n;
@@ -560,22 +604,22 @@ impl<'a> FilterSlices<'a> {
 
 #[derive(Default)]
 pub(super) struct Overview {
-    pub(super) requests: i64,
-    pub(super) hit: i64,
-    pub(super) miss: i64,
-    pub(super) pass: i64,
-    pub(super) synth: i64,
-    pub(super) origin: i64,
-    pub(super) saved: i64,
-    pub(super) total_bytes: i64,
-    pub(super) threats: i64,
-    pub(super) hit_elapsed: (f64, i64),
-    pub(super) miss_elapsed: (f64, i64),
-    pub(super) hit_ttfb: (f64, i64),
-    pub(super) miss_ttfb: (f64, i64),
-    pub(super) waterfall: i64,
-    pub(super) waterfall_first_byte: i64,
-    pub(super) waterfall_last_byte: i64,
+    pub(super) requests: f64,
+    pub(super) hit: f64,
+    pub(super) miss: f64,
+    pub(super) pass: f64,
+    pub(super) synth: f64,
+    pub(super) origin: f64,
+    pub(super) saved: f64,
+    pub(super) total_bytes: f64,
+    pub(super) threats: f64,
+    pub(super) hit_elapsed: (f64, f64),
+    pub(super) miss_elapsed: (f64, f64),
+    pub(super) hit_ttfb: (f64, f64),
+    pub(super) miss_ttfb: (f64, f64),
+    pub(super) waterfall: f64,
+    pub(super) waterfall_first_byte: f64,
+    pub(super) waterfall_last_byte: f64,
     pub(super) edge_processing: f64,
     pub(super) origin_wait: f64,
     pub(super) origin_download: f64,
@@ -586,15 +630,15 @@ pub(super) struct Overview {
 pub(super) struct Session<'a> {
     pub(super) first: i64,
     pub(super) last: i64,
-    pub(super) reqs: i64,
+    pub(super) reqs: f64,
     pub(super) country: Option<&'a str>,
     pub(super) asn: Option<i64>,
-    pub(super) r4: i64,
-    pub(super) r5: i64,
-    pub(super) bytes: i64,
-    pub(super) rtt: (i64, i64),
-    pub(super) edge: i64,
-    pub(super) shield: i64,
+    pub(super) r4: f64,
+    pub(super) r5: f64,
+    pub(super) bytes: f64,
+    pub(super) rtt: (f64, f64),
+    pub(super) edge: f64,
+    pub(super) shield: f64,
     pub(super) ua: Option<&'a str>,
 }
 
@@ -925,9 +969,15 @@ thread_local! {
 pub(super) struct BudgetedHist(AccumHist);
 
 impl BudgetedHist {
+    #[cfg(test)]
     #[inline]
     pub(super) fn add(&mut self, v: i64) {
         self.add_slot(v, hist::slot(v));
+    }
+
+    #[inline]
+    pub(super) fn add_weight(&mut self, v: i64, w: f64) {
+        self.add_slot_weight(v, hist::slot(v), w);
     }
 
     #[inline]
@@ -941,12 +991,16 @@ impl BudgetedHist {
                 h.add_slot(v, s);
                 return;
             }
+            AccumHist::Weighted(h) => {
+                h.add_slot_weight(v, s, 1.0);
+                return;
+            }
             AccumHist::Sparse { hist, obs } => {
                 // `AccumHist::add_slot_budget` only promotes on in-range slots, so skip TLS on
                 // out-of-range (`UNDER`, `OVER`, negative, `>= BUCKETS`) observations.
                 if (0..hist::BUCKETS as i16).contains(&s)
                     && obs.saturating_add(1) >= DENSE_PROMOTE_MIN_COUNT
-                    && hist.buckets.len() >= DENSE_PROMOTE_AT
+                    && hist.buckets_len() >= DENSE_PROMOTE_AT
                 {
                     true
                 } else {
@@ -966,8 +1020,37 @@ impl BudgetedHist {
     }
 
     #[inline]
+    pub(super) fn add_slot_weight(&mut self, v: i64, s: i16, w: f64) {
+        if w == 1.0 {
+            self.add_slot(v, s);
+            return;
+        }
+        let was_dense = matches!(self.0, AccumHist::Dense(_));
+        if matches!(self.0, AccumHist::Weighted(_)) {
+            if let AccumHist::Weighted(h) = &mut self.0 {
+                h.add_slot_weight(v, s, w);
+            }
+            return;
+        }
+        DENSE_BUDGET_LEFT.with(|b| {
+            let mut left = b.get();
+            self.0.add_slot_weight_budget(v, s, w, &mut left);
+            if was_dense && !matches!(self.0, AccumHist::Dense(_)) {
+                left = left.saturating_add(1).min(MAX_DENSE_HISTS);
+            }
+            b.set(left);
+        });
+    }
+
+    #[inline]
     pub(super) fn merge(&mut self, other: &BudgetedHist) {
+        let was_dense = matches!(self.0, AccumHist::Dense(_));
         self.0.merge(&other.0);
+        if was_dense && !matches!(self.0, AccumHist::Dense(_)) {
+            DENSE_BUDGET_LEFT.with(|b| {
+                b.set(b.get().saturating_add(1).min(MAX_DENSE_HISTS));
+            });
+        }
     }
 
     #[inline]
@@ -981,8 +1064,8 @@ impl BudgetedHist {
     }
 
     #[inline]
-    pub(super) fn count(&self) -> u64 {
-        self.0.count()
+    pub(super) fn count_f64(&self) -> f64 {
+        self.0.count_f64()
     }
 
     #[inline]
@@ -1006,10 +1089,10 @@ impl Drop for BudgetedHist {
     }
 }
 
-fn add_lat_budgeted(hists: &mut [BudgetedHist], lat: &Lat, which: &[usize]) {
+fn add_lat_budgeted(hists: &mut [BudgetedHist], lat: &Lat, which: &[usize], w: f64) {
     for (h, &k) in hists.iter_mut().zip(which) {
         if let Some((v, slot)) = lat[k] {
-            h.add_slot(v, slot);
+            h.add_slot_weight(v, slot, w);
         }
     }
 }
@@ -1037,142 +1120,170 @@ fn fmt_i64_ascii(v: i64, buf: &mut [u8; 24]) -> &str {
 
 #[derive(Default)]
 pub(super) struct Dim<'a> {
-    pub(super) requests: i64,
-    pub(super) errors: i64,
-    pub(super) hits: i64,
-    pub(super) misses: i64,
-    pub(super) bytes: i64,
-    pub(super) lat: (f64, i64),
-    pub(super) ost5: i64,
-    pub(super) ost: i64,
-    pub(super) rtt: (i64, i64),
-    pub(super) ploss: (f64, i64),
-    pub(super) s5: i64,
-    pub(super) cwnd: (f64, i64),
-    pub(super) rttvar: (f64, i64),
-    pub(super) retrans: i64,
-    pub(super) geo: Option<(f64, f64, i64)>,
+    pub(super) requests: f64,
+    pub(super) errors: f64,
+    pub(super) hits: f64,
+    pub(super) misses: f64,
+    pub(super) bytes: f64,
+    pub(super) lat: (f64, f64),
+    pub(super) ost5: f64,
+    pub(super) ost: f64,
+    pub(super) rtt: (f64, f64),
+    pub(super) ploss: (f64, f64),
+    pub(super) s5: f64,
+    pub(super) cwnd: (f64, f64),
+    pub(super) rttvar: (f64, f64),
+    pub(super) retrans: f64,
+    pub(super) geo: Option<(f64, f64, f64)>,
     pub(super) label: Option<&'a str>,
     pub(super) hists: [BudgetedHist; 4],
 }
 
 impl<'a> Dim<'a> {
-    pub(super) fn add(&mut self, n: &Net<'a>, geo: bool, label: bool) {
-        self.requests += 1;
-        self.errors += i64::from(n.status.is_some_and(|s| s >= 400 || s == 0));
-        self.hits += i64::from(n.cache.is_hit());
-        self.misses += i64::from(n.cache.outcome == Outcome::Miss);
-        self.bytes += n.bytes;
+    pub(super) fn add(&mut self, n: &Net<'a>, geo: bool, label: bool, w: f64) {
+        self.requests += w;
+        if n.status.is_some_and(|s| s >= 400 || s == 0) {
+            self.errors += w;
+        }
+        if n.cache.is_hit() {
+            self.hits += w;
+        }
+        if n.cache.outcome == Outcome::Miss {
+            self.misses += w;
+        }
+        self.bytes += n.bytes as f64 * w;
         if let Some(l) = n.lat_us {
-            self.lat.0 += l;
-            self.lat.1 += 1;
+            self.lat.0 += l * w;
+            self.lat.1 += w;
         }
         if let Some(ost) = n.ost {
-            self.ost += 1;
-            self.ost5 += i64::from((500..600).contains(&ost));
+            self.ost += w;
+            if (500..600).contains(&ost) {
+                self.ost5 += w;
+            }
         }
         if let Some(r) = n.rtt {
-            self.rtt.0 += r;
-            self.rtt.1 += 1;
+            self.rtt.0 += r as f64 * w;
+            self.rtt.1 += w;
         }
         if let Some(p) = n.ploss {
-            self.ploss.0 += p;
-            self.ploss.1 += 1;
+            self.ploss.0 += p * w;
+            self.ploss.1 += w;
         }
-        self.s5 += i64::from(n.s5);
+        if n.s5 {
+            self.s5 += w;
+        }
         if let Some(c) = n.cwnd {
-            self.cwnd.0 += c;
-            self.cwnd.1 += 1;
+            self.cwnd.0 += c * w;
+            self.cwnd.1 += w;
         }
         if let Some(v) = n.rttvar {
-            self.rttvar.0 += v;
-            self.rttvar.1 += 1;
+            self.rttvar.0 += v * w;
+            self.rttvar.1 += w;
         }
-        self.retrans += i64::from(n.retrans);
+        if n.retrans {
+            self.retrans += w;
+        }
         if geo {
-            let g = self.geo.get_or_insert((0.0, 0.0, 0));
+            let g = self.geo.get_or_insert((0.0, 0.0, 0.0));
             if let Some((la, lo)) = n.geo {
-                g.0 += la;
-                g.1 += lo;
-                g.2 += 1;
+                g.0 += la * w;
+                g.1 += lo * w;
+                g.2 += w;
             }
         }
         if label {
             self.label = min_opt(self.label, n.as_name);
         }
-        add_lat_budgeted(&mut self.hists, &n.lat, &DIM_HISTS);
+        add_lat_budgeted(&mut self.hists, &n.lat, &DIM_HISTS, w);
     }
 }
 
 #[derive(Default)]
 pub(super) struct FilteredAgg {
-    pub(super) requests: i64,
-    pub(super) errors: i64,
-    pub(super) s5: i64,
-    pub(super) cache_hits: i64,
-    pub(super) hit_requests: i64,
-    pub(super) miss_requests: i64,
-    pub(super) pass_requests: i64,
-    pub(super) error_requests: i64,
-    pub(super) bytes: i64,
-    pub(super) lat: (f64, i64),
-    pub(super) ost5: i64,
-    pub(super) ost: i64,
-    pub(super) rtt: (i64, i64),
-    pub(super) ploss: (f64, i64),
-    pub(super) cwnd: (f64, i64),
-    pub(super) rttvar: (f64, i64),
-    pub(super) retrans: i64,
-    pub(super) elapsed: (f64, i64),
-    pub(super) delivery: (f64, i64),
+    pub(super) requests: f64,
+    pub(super) errors: f64,
+    pub(super) s5: f64,
+    pub(super) cache_hits: f64,
+    pub(super) hit_requests: f64,
+    pub(super) miss_requests: f64,
+    pub(super) pass_requests: f64,
+    pub(super) error_requests: f64,
+    pub(super) bytes: f64,
+    pub(super) lat: (f64, f64),
+    pub(super) ost5: f64,
+    pub(super) ost: f64,
+    pub(super) rtt: (f64, f64),
+    pub(super) ploss: (f64, f64),
+    pub(super) cwnd: (f64, f64),
+    pub(super) rttvar: (f64, f64),
+    pub(super) retrans: f64,
+    pub(super) elapsed: (f64, f64),
+    pub(super) delivery: (f64, f64),
     hists: [BudgetedHist; 5],
 }
 
 impl FilteredAgg {
-    pub(super) fn add(&mut self, n: &Net, elapsed: Option<i64>, delivery: Option<f64>) {
-        self.requests += 1;
-        self.errors += i64::from(n.status.is_some_and(|s| s >= 400 || s == 0));
-        self.s5 += i64::from(n.s5);
-        self.cache_hits += i64::from(n.cache.is_hit());
-        self.hit_requests += i64::from(n.cache.is_hit());
-        self.miss_requests += i64::from(n.cache.outcome == Outcome::Miss);
-        self.pass_requests += i64::from(n.cache.outcome == Outcome::Pass);
-        self.error_requests += i64::from(n.cache.outcome == Outcome::Error);
-        self.bytes += n.bytes;
+    pub(super) fn add(&mut self, n: &Net, elapsed: Option<i64>, delivery: Option<f64>, w: f64) {
+        self.requests += w;
+        if n.status.is_some_and(|s| s >= 400 || s == 0) {
+            self.errors += w;
+        }
+        if n.s5 {
+            self.s5 += w;
+        }
+        if n.cache.is_hit() {
+            self.cache_hits += w;
+            self.hit_requests += w;
+        }
+        if n.cache.outcome == Outcome::Miss {
+            self.miss_requests += w;
+        }
+        if n.cache.outcome == Outcome::Pass {
+            self.pass_requests += w;
+        }
+        if n.cache.outcome == Outcome::Error {
+            self.error_requests += w;
+        }
+        self.bytes += n.bytes as f64 * w;
         if let Some(l) = n.lat_us {
-            self.lat.0 += l;
-            self.lat.1 += 1;
+            self.lat.0 += l * w;
+            self.lat.1 += w;
         }
         if let Some(ost) = n.ost {
-            self.ost += 1;
-            self.ost5 += i64::from((500..600).contains(&ost));
+            self.ost += w;
+            if (500..600).contains(&ost) {
+                self.ost5 += w;
+            }
         }
         if let Some(r) = n.rtt {
-            self.rtt.0 += r;
-            self.rtt.1 += 1;
+            self.rtt.0 += r as f64 * w;
+            self.rtt.1 += w;
         }
         if let Some(p) = n.ploss {
-            self.ploss.0 += p;
-            self.ploss.1 += 1;
+            self.ploss.0 += p * w;
+            self.ploss.1 += w;
         }
         if let Some(c) = n.cwnd {
-            self.cwnd.0 += c;
-            self.cwnd.1 += 1;
+            self.cwnd.0 += c * w;
+            self.cwnd.1 += w;
         }
         if let Some(v) = n.rttvar {
-            self.rttvar.0 += v;
-            self.rttvar.1 += 1;
+            self.rttvar.0 += v * w;
+            self.rttvar.1 += w;
         }
-        self.retrans += i64::from(n.retrans);
+        if n.retrans {
+            self.retrans += w;
+        }
         if let Some(e) = elapsed {
-            self.elapsed.0 += e as f64;
-            self.elapsed.1 += 1;
+            self.elapsed.0 += e as f64 * w;
+            self.elapsed.1 += w;
         }
         if let Some(d) = delivery {
-            self.delivery.0 += d;
-            self.delivery.1 += 1;
+            self.delivery.0 += d * w;
+            self.delivery.1 += w;
         }
-        add_lat_budgeted(&mut self.hists, &n.lat, &[0, 1, 2, 3, 4]);
+        add_lat_budgeted(&mut self.hists, &n.lat, &[0, 1, 2, 3, 4], w);
     }
 
     pub(super) fn push(
@@ -1193,34 +1304,34 @@ impl FilteredAgg {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(self.requests)),
-            (C::CacheStateV2Requests, V::I(self.requests)),
-            (C::Count, V::I(self.requests)),
-            (C::Errors, V::I(self.errors)),
-            (C::Status5xx, V::I(self.s5)),
-            (C::CacheHits, V::I(self.cache_hits)),
-            (C::HitRequests, V::I(self.hit_requests)),
-            (C::MissRequests, V::I(self.miss_requests)),
-            (C::PassRequests, V::I(self.pass_requests)),
-            (C::ErrorRequests, V::I(self.error_requests)),
-            (C::RespBytesSum, V::I(self.bytes)),
+            (C::Requests, V::F(self.requests)),
+            (C::CacheStateV2Requests, V::F(self.requests)),
+            (C::Count, V::F(self.requests)),
+            (C::Errors, V::F(self.errors)),
+            (C::Status5xx, V::F(self.s5)),
+            (C::CacheHits, V::F(self.cache_hits)),
+            (C::HitRequests, V::F(self.hit_requests)),
+            (C::MissRequests, V::F(self.miss_requests)),
+            (C::PassRequests, V::F(self.pass_requests)),
+            (C::ErrorRequests, V::F(self.error_requests)),
+            (C::RespBytesSum, V::F(self.bytes)),
             (C::LatUsSum, V::F(self.lat.0)),
-            (C::LatUsCount, V::I(self.lat.1)),
-            (C::Ost5xxCount, V::I(self.ost5)),
-            (C::OstTotalCount, V::I(self.ost)),
-            (C::RttSum, V::I(self.rtt.0)),
-            (C::RttCount, V::I(self.rtt.1)),
+            (C::LatUsCount, V::F(self.lat.1)),
+            (C::Ost5xxCount, V::F(self.ost5)),
+            (C::OstTotalCount, V::F(self.ost)),
+            (C::RttSum, V::F(self.rtt.0)),
+            (C::RttCount, V::F(self.rtt.1)),
             (C::PlossSum, V::F(self.ploss.0)),
-            (C::PlossCount, V::I(self.ploss.1)),
+            (C::PlossCount, V::F(self.ploss.1)),
             (C::CwndSum, V::F(self.cwnd.0)),
-            (C::CwndCount, V::I(self.cwnd.1)),
+            (C::CwndCount, V::F(self.cwnd.1)),
             (C::RttvarSum, V::F(self.rttvar.0)),
-            (C::RttvarCount, V::I(self.rttvar.1)),
-            (C::RetransCount, V::I(self.retrans)),
+            (C::RttvarCount, V::F(self.rttvar.1)),
+            (C::RetransCount, V::F(self.retrans)),
             (C::ElapsedSum, V::F(self.elapsed.0)),
-            (C::ElapsedCount, V::I(self.elapsed.1)),
+            (C::ElapsedCount, V::F(self.elapsed.1)),
             (C::DeliveryRateSum, V::F(self.delivery.0)),
-            (C::DeliveryRateCount, V::I(self.delivery.1)),
+            (C::DeliveryRateCount, V::F(self.delivery.1)),
         ]);
         push_hist_bufs(&mut row, &HIST_COLS, hist_bufs.as_slice());
         out.push(row.as_slice());
@@ -1229,69 +1340,75 @@ impl FilteredAgg {
 
 #[derive(Default)]
 pub(super) struct Series<'a> {
-    pub(super) requests: i64,
-    pub(super) s5: i64,
-    pub(super) bytes: i64,
-    pub(super) rtt: (i64, i64),
-    pub(super) ploss: (f64, i64),
+    pub(super) requests: f64,
+    pub(super) s5: f64,
+    pub(super) bytes: f64,
+    pub(super) rtt: (f64, f64),
+    pub(super) ploss: (f64, f64),
     pub(super) label: Option<&'a str>,
     pub(super) hists: [BudgetedHist; 5],
 }
 
 impl<'a> Series<'a> {
-    pub(super) fn add(&mut self, n: &Net<'a>, label: bool) {
-        self.requests += 1;
-        self.s5 += i64::from(n.s5);
-        self.bytes += n.bytes;
+    pub(super) fn add(&mut self, n: &Net<'a>, label: bool, w: f64) {
+        self.requests += w;
+        if n.s5 {
+            self.s5 += w;
+        }
+        self.bytes += n.bytes as f64 * w;
         if let Some(r) = n.rtt {
-            self.rtt.0 += r;
-            self.rtt.1 += 1;
+            self.rtt.0 += r as f64 * w;
+            self.rtt.1 += w;
         }
         if let Some(p) = n.ploss {
-            self.ploss.0 += p;
-            self.ploss.1 += 1;
+            self.ploss.0 += p * w;
+            self.ploss.1 += w;
         }
         if label {
             self.label = min_opt(self.label, n.as_name);
         }
-        add_lat_budgeted(&mut self.hists, &n.lat, &[0, 1, 2, 3, 4]);
+        add_lat_budgeted(&mut self.hists, &n.lat, &[0, 1, 2, 3, 4], w);
     }
 }
 
 #[derive(Default)]
 pub(super) struct Asset {
-    pub(super) requests: i64,
-    pub(super) bytes: i64,
+    pub(super) requests: f64,
+    pub(super) bytes: f64,
     pub(super) ttfb_ms: f64,
     pub(super) origin_ms: f64,
-    pub(super) origin_requests: i64,
+    pub(super) origin_requests: f64,
 }
 
 #[derive(Default)]
 pub(super) struct AssetUrl {
-    pub(super) large_requests: i64,
-    pub(super) large_bytes: i64,
+    pub(super) large_requests: f64,
+    pub(super) large_bytes: f64,
     pub(super) large_status: Option<i64>,
-    pub(super) low_requests: i64,
+    pub(super) low_requests: f64,
     pub(super) low_ttl: f64,
 }
 
 /// A `transport` connection row: counts and retransmission counters without an RTT histogram.
 #[derive(Default)]
 pub(super) struct TransportBase {
-    pub(super) requests: i64,
-    pub(super) bytes: i64,
-    pub(super) ploss: (f64, i64),
-    pub(super) delivery: (f64, i64),
-    pub(super) retrans: i64,
-    pub(super) retrans_samples: i64,
+    pub(super) requests: f64,
+    pub(super) bytes: f64,
+    pub(super) ploss: (f64, f64),
+    pub(super) delivery: (f64, f64),
+    pub(super) retrans: f64,
+    pub(super) retrans_samples: f64,
 }
 
 impl TransportBase {
-    pub(super) fn add_retrans(&mut self, retrans: Option<f64>) {
-        self.requests += 1;
-        self.retrans += i64::from(retrans.is_some_and(|v| v > 0.0));
-        self.retrans_samples += i64::from(retrans.is_some());
+    pub(super) fn add_retrans(&mut self, retrans: Option<f64>, w: f64) {
+        self.requests += w;
+        if retrans.is_some_and(|v| v > 0.0) {
+            self.retrans += w;
+        }
+        if retrans.is_some() {
+            self.retrans_samples += w;
+        }
     }
 
     fn add_full(
@@ -1300,17 +1417,18 @@ impl TransportBase {
         ploss: Option<f64>,
         rate: Option<f64>,
         retrans: Option<f64>,
+        w: f64,
     ) {
-        self.bytes += bytes;
+        self.bytes += bytes as f64 * w;
         if let Some(p) = ploss {
-            self.ploss.0 += p;
-            self.ploss.1 += 1;
+            self.ploss.0 += p * w;
+            self.ploss.1 += w;
         }
         if let Some(r) = rate {
-            self.delivery.0 += r;
-            self.delivery.1 += 1;
+            self.delivery.0 += r * w;
+            self.delivery.1 += w;
         }
-        self.add_retrans(retrans);
+        self.add_retrans(retrans, w);
     }
 
     pub(super) fn push(&self, out: &mut Out, bucket: i64, field: &str, value: &str) {
@@ -1331,14 +1449,14 @@ impl TransportBase {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(self.requests)),
-            (C::RespBytesSum, V::I(self.bytes)),
+            (C::Requests, V::F(self.requests)),
+            (C::RespBytesSum, V::F(self.bytes)),
             (C::PlossSum, V::F(self.ploss.0)),
-            (C::PlossCount, V::I(self.ploss.1)),
+            (C::PlossCount, V::F(self.ploss.1)),
             (C::DeliveryRateSum, V::F(self.delivery.0)),
-            (C::DeliveryRateCount, V::I(self.delivery.1)),
-            (C::RetransCount, V::I(self.retrans)),
-            (C::Count, V::I(self.retrans_samples)),
+            (C::DeliveryRateCount, V::F(self.delivery.1)),
+            (C::RetransCount, V::F(self.retrans)),
+            (C::Count, V::F(self.retrans_samples)),
         ]);
     }
 }
@@ -1358,10 +1476,11 @@ impl Transport {
         ploss: Option<f64>,
         rate: Option<f64>,
         retrans: Option<f64>,
+        w: f64,
     ) {
-        self.base.add_full(bytes, ploss, rate, retrans);
+        self.base.add_full(bytes, ploss, rate, retrans, w);
         if let Some((v, slot)) = rtt {
-            self.rtt.add_slot(v, slot);
+            self.rtt.add_slot_weight(v, slot, w);
         }
     }
 
@@ -1388,30 +1507,32 @@ impl Transport {
 /// and RTT per bucket and `[COALESCE(geo_country, country), COALESCE(geo_city, city)]`.
 #[derive(Default)]
 pub(super) struct MapCell {
-    pub(super) requests: i64,
-    pub(super) s5: i64,
-    pub(super) ploss: (f64, i64),
-    pub(super) geo: (f64, f64, i64),
+    pub(super) requests: f64,
+    pub(super) s5: f64,
+    pub(super) ploss: (f64, f64),
+    pub(super) geo: (f64, f64, f64),
     pub(super) metro: Option<i64>,
     pub(super) rtt: BudgetedHist,
 }
 
 impl MapCell {
-    pub(super) fn add(&mut self, n: &Net<'_>) {
-        self.requests += 1;
-        self.s5 += i64::from(n.s5);
+    pub(super) fn add(&mut self, n: &Net<'_>, w: f64) {
+        self.requests += w;
+        if n.s5 {
+            self.s5 += w;
+        }
         if let Some(p) = n.ploss {
-            self.ploss.0 += p;
-            self.ploss.1 += 1;
+            self.ploss.0 += p * w;
+            self.ploss.1 += w;
         }
         if let Some((la, lo)) = n.geo {
-            self.geo.0 += la;
-            self.geo.1 += lo;
-            self.geo.2 += 1;
+            self.geo.0 += la * w;
+            self.geo.1 += lo * w;
+            self.geo.2 += w;
         }
         self.metro = min_opt(self.metro, n.metro);
         if let Some((v, slot)) = n.lat[2] {
-            self.rtt.add_slot(v, slot);
+            self.rtt.add_slot_weight(v, slot, w);
         }
     }
 
@@ -1436,14 +1557,14 @@ impl MapCell {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(self.requests)),
-            (C::CacheStateV2Requests, V::I(self.requests)),
-            (C::Status5xx, V::I(self.s5)),
+            (C::Requests, V::F(self.requests)),
+            (C::CacheStateV2Requests, V::F(self.requests)),
+            (C::Status5xx, V::F(self.s5)),
             (C::PlossSum, V::F(self.ploss.0)),
-            (C::PlossCount, V::I(self.ploss.1)),
+            (C::PlossCount, V::F(self.ploss.1)),
             (C::LatSum, V::F(self.geo.0)),
             (C::LonSum, V::F(self.geo.1)),
-            (C::GeoCount, V::I(self.geo.2)),
+            (C::GeoCount, V::F(self.geo.2)),
             (C::Label, metro),
         ]);
         if has_rtt {
@@ -1458,11 +1579,11 @@ impl MapCell {
 /// and RTT variance, over rows that carry either.
 #[derive(Default)]
 pub(super) struct Quality {
-    pub(super) requests: i64,
-    pub(super) rtt: (i64, i64),
-    pub(super) rttvar: (f64, i64),
-    pub(super) ploss: (f64, i64),
-    pub(super) throughput: (f64, i64),
+    pub(super) requests: f64,
+    pub(super) rtt: (f64, f64),
+    pub(super) rttvar: (f64, f64),
+    pub(super) ploss: (f64, f64),
+    pub(super) throughput: (f64, f64),
 }
 
 impl Quality {
@@ -1472,15 +1593,15 @@ impl Quality {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(self.requests)),
-            (C::RttSum, V::I(self.rtt.0)),
-            (C::RttCount, V::I(self.rtt.1)),
+            (C::Requests, V::F(self.requests)),
+            (C::RttSum, V::F(self.rtt.0)),
+            (C::RttCount, V::F(self.rtt.1)),
             (C::RttvarSum, V::F(self.rttvar.0)),
-            (C::RttvarCount, V::I(self.rttvar.1)),
+            (C::RttvarCount, V::F(self.rttvar.1)),
             (C::PlossSum, V::F(self.ploss.0)),
-            (C::PlossCount, V::I(self.ploss.1)),
+            (C::PlossCount, V::F(self.ploss.1)),
             (C::ThroughputSum, V::F(self.throughput.0)),
-            (C::ThroughputCount, V::I(self.throughput.1)),
+            (C::ThroughputCount, V::F(self.throughput.1)),
         ]);
     }
 }
@@ -1499,14 +1620,14 @@ pub(super) struct OriginRow {
 /// A slim `origin` row: requests and latency per path leg (`edge`) or POP (`pop`).
 #[derive(Default)]
 pub(super) struct OriginSlim {
-    pub(super) requests: i64,
+    pub(super) requests: f64,
     pub(super) lat: BudgetedHist,
 }
 
 impl OriginSlim {
-    pub(super) fn add(&mut self, o: &OriginRow) {
-        self.requests += 1;
-        self.lat.add_slot(o.lat.0, o.lat.1);
+    pub(super) fn add(&mut self, o: &OriginRow, w: f64) {
+        self.requests += w;
+        self.lat.add_slot_weight(o.lat.0, o.lat.1, w);
     }
 
     pub(super) fn push(
@@ -1552,8 +1673,8 @@ impl OriginSlim {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(self.requests)),
-            (C::CacheStateV2Requests, V::I(self.requests)),
+            (C::Requests, V::F(self.requests)),
+            (C::CacheStateV2Requests, V::F(self.requests)),
         ]);
     }
 }
@@ -1562,10 +1683,10 @@ impl OriginSlim {
 #[derive(Default)]
 pub(super) struct Origin {
     pub(super) base: OriginSlim,
-    pub(super) miss: i64,
-    pub(super) pass: i64,
-    pub(super) ost5: i64,
-    pub(super) ost: i64,
+    pub(super) miss: f64,
+    pub(super) pass: f64,
+    pub(super) ost5: f64,
+    pub(super) ost: f64,
     pub(super) ottlb: BudgetedHist,
     pub(super) overhead: BudgetedHist,
     pub(super) obytes: BudgetedHist,
@@ -1574,22 +1695,28 @@ pub(super) struct Origin {
 impl Origin {
     #[cfg(test)]
     pub(super) fn add(&mut self, o: &OriginRow) {
-        self.add_with_ottlb_slot(o, None);
+        self.add_with_ottlb_slot(o, None, 1.0);
     }
 
-    pub(super) fn add_with_ottlb_slot(&mut self, o: &OriginRow, ottlb_slot: Option<i16>) {
-        self.base.add(o);
-        self.miss += i64::from(o.miss);
-        self.pass += i64::from(o.pass);
+    pub(super) fn add_with_ottlb_slot(&mut self, o: &OriginRow, ottlb_slot: Option<i16>, w: f64) {
+        self.base.add(o, w);
+        if o.miss {
+            self.miss += w;
+        }
+        if o.pass {
+            self.pass += w;
+        }
         if let Some(s) = o.ost {
-            self.ost += 1;
-            self.ost5 += i64::from((500..600).contains(&s));
+            self.ost += w;
+            if (500..600).contains(&s) {
+                self.ost5 += w;
+            }
         }
         if let Some(v) = o.ottlb {
             if let Some(s) = ottlb_slot {
-                self.ottlb.add_slot(v, s);
+                self.ottlb.add_slot_weight(v, s, w);
             } else {
-                self.ottlb.add(v);
+                self.ottlb.add_weight(v, w);
             }
         }
         for (h, v) in [
@@ -1597,7 +1724,7 @@ impl Origin {
             (&mut self.obytes, o.obytes),
         ] {
             if let Some(v) = v {
-                h.add(v);
+                h.add_weight(v, w);
             }
         }
     }
@@ -1633,10 +1760,10 @@ impl Origin {
         self.base
             .push_header(&mut row, bundle, bucket, field, value);
         row.extend_from_slice(&[
-            (C::MissRequests, V::I(self.miss)),
-            (C::PassRequests, V::I(self.pass)),
-            (C::Ost5xxCount, V::I(self.ost5)),
-            (C::OstTotalCount, V::I(self.ost)),
+            (C::MissRequests, V::F(self.miss)),
+            (C::PassRequests, V::F(self.pass)),
+            (C::Ost5xxCount, V::F(self.ost5)),
+            (C::OstTotalCount, V::F(self.ost)),
         ]);
         push_hist_bufs(
             &mut row,
@@ -1650,19 +1777,21 @@ impl Origin {
 /// A `filtered_origin` `status:oip` row: pre-filtered to `oip != "" && oip != "-" && ost.is_some()`.
 #[derive(Default)]
 pub(super) struct FilteredOriginIp {
-    pub(super) requests: i64,
-    pub(super) ost5: i64,
-    pub(super) ost: i64,
+    pub(super) requests: f64,
+    pub(super) ost5: f64,
+    pub(super) ost: f64,
     lat: BudgetedHist,
 }
 
 impl FilteredOriginIp {
-    pub(super) fn add(&mut self, ost: i64, origin_lat: Option<(i64, i16)>) {
-        self.requests += 1;
-        self.ost += 1;
-        self.ost5 += i64::from((500..600).contains(&ost));
+    pub(super) fn add(&mut self, ost: i64, origin_lat: Option<(i64, i16)>, w: f64) {
+        self.requests += w;
+        self.ost += w;
+        if (500..600).contains(&ost) {
+            self.ost5 += w;
+        }
         if let Some((v, slot)) = origin_lat {
-            self.lat.add_slot(v, slot);
+            self.lat.add_slot_weight(v, slot, w);
         }
     }
 
@@ -1682,10 +1811,10 @@ impl FilteredOriginIp {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(self.requests)),
-            (C::CacheStateV2Requests, V::I(self.requests)),
-            (C::Ost5xxCount, V::I(self.ost5)),
-            (C::OstTotalCount, V::I(self.ost)),
+            (C::Requests, V::F(self.requests)),
+            (C::CacheStateV2Requests, V::F(self.requests)),
+            (C::Ost5xxCount, V::F(self.ost5)),
+            (C::OstTotalCount, V::F(self.ost)),
         ]);
         if has_lat {
             row.push(C::TtfbHist, V::Bin(lat_buf.as_slice()));
@@ -1697,16 +1826,18 @@ impl FilteredOriginIp {
 /// A `filtered_origin_series` `status:overall` row.
 #[derive(Default)]
 pub(super) struct FilteredOriginSeriesAgg {
-    pub(super) requests: i64,
-    pub(super) miss: i64,
+    pub(super) requests: f64,
+    pub(super) miss: f64,
     lat: BudgetedHist,
 }
 
 impl FilteredOriginSeriesAgg {
-    pub(super) fn add(&mut self, origin_lat: (i64, i16), miss: bool) {
-        self.requests += 1;
-        self.miss += i64::from(miss);
-        self.lat.add_slot(origin_lat.0, origin_lat.1);
+    pub(super) fn add(&mut self, origin_lat: (i64, i16), miss: bool, w: f64) {
+        self.requests += w;
+        if miss {
+            self.miss += w;
+        }
+        self.lat.add_slot_weight(origin_lat.0, origin_lat.1, w);
     }
 
     pub(super) fn push(
@@ -1725,9 +1856,9 @@ impl FilteredOriginSeriesAgg {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(self.requests)),
-            (C::CacheStateV2Requests, V::I(self.requests)),
-            (C::MissRequests, V::I(self.miss)),
+            (C::Requests, V::F(self.requests)),
+            (C::CacheStateV2Requests, V::F(self.requests)),
+            (C::MissRequests, V::F(self.miss)),
         ]);
         if has_lat {
             row.push(C::TtfbHist, V::Bin(lat_buf.as_slice()));
@@ -1740,17 +1871,17 @@ impl FilteredOriginSeriesAgg {
 /// rankings.
 #[derive(Default)]
 pub(super) struct ElapsedAgg {
-    pub(super) requests: i64,
+    pub(super) requests: f64,
     pub(super) elapsed: BudgetedHist,
     pub(super) elapsed_sum: f64,
 }
 
 impl ElapsedAgg {
-    pub(super) fn add(&mut self, elapsed: Option<(i64, i16)>) {
-        self.requests += 1;
+    pub(super) fn add(&mut self, elapsed: Option<(i64, i16)>, w: f64) {
+        self.requests += w;
         if let Some((v, slot)) = elapsed {
-            self.elapsed.add_slot(v, slot);
-            self.elapsed_sum += v as f64;
+            self.elapsed.add_slot_weight(v, slot, w);
+            self.elapsed_sum += v as f64 * w;
         }
     }
 
@@ -1760,17 +1891,17 @@ impl ElapsedAgg {
         self.elapsed_sum += other.elapsed_sum;
     }
 
-    fn metrics(&self, t_max: i64) -> (i64, i64, i64, i64) {
+    fn metrics(&self, t_max: i64) -> (f64, i64, i64, i64) {
         let e_max = if self.elapsed.is_empty() {
             0
         } else {
             self.elapsed.max()
         };
-        let e_cnt = self.elapsed.count();
-        let e_avg = if e_cnt == 0 {
+        let e_cnt = self.elapsed.count_f64();
+        let e_avg = if e_cnt == 0.0 {
             0
         } else {
-            (self.elapsed_sum / e_cnt as f64) as i64
+            (self.elapsed_sum / e_cnt) as i64
         };
         (self.requests, e_max, e_avg, t_max)
     }
@@ -1828,10 +1959,10 @@ impl ElapsedAgg {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(self.requests)),
-            (C::CacheStateV2Requests, V::I(self.requests)),
+            (C::Requests, V::F(self.requests)),
+            (C::CacheStateV2Requests, V::F(self.requests)),
             (C::ElapsedSum, V::F(self.elapsed_sum)),
-            (C::ElapsedCount, V::I(self.elapsed.count() as i64)),
+            (C::ElapsedCount, V::F(self.elapsed.count_f64())),
         ]);
     }
 }
@@ -1839,9 +1970,9 @@ impl ElapsedAgg {
 /// A `filtered_perf` or `filtered_perf_series` `status:waterfall` row.
 #[derive(Default)]
 pub(super) struct FilteredPerfWaterfall {
-    pub(super) count: i64,
-    pub(super) first_byte: i64,
-    pub(super) last_byte: i64,
+    pub(super) count: f64,
+    pub(super) first_byte: f64,
+    pub(super) last_byte: f64,
     pub(super) edge_processing: f64,
     pub(super) origin_wait: f64,
     pub(super) origin_download: f64,
@@ -1856,6 +1987,7 @@ impl FilteredPerfWaterfall {
         ottfb_us: Option<i64>,
         ottlb_us: Option<i64>,
         no_origin: bool,
+        w: f64,
     ) {
         let ottfb_ms = ottfb_us
             .filter(|&v| v >= 0)
@@ -1867,15 +1999,16 @@ impl FilteredPerfWaterfall {
             ottfb_ms.and_then(|_| ottlb_us.filter(|&v| v >= 0).map(|v| v as f64 / 1000.0))
         };
         let ttfb_ms = ttfb_s * 1000.0;
-        self.count += 1;
+        self.count += w;
         if let Some(first) = ottfb_ms {
-            self.first_byte += 1;
-            self.edge_processing += (ttfb_ms - first).max(0.0);
-            self.origin_wait += first;
+            self.first_byte += w;
+            self.edge_processing += (ttfb_ms - first).max(0.0) * w;
+            self.origin_wait += first * w;
             if let Some(last) = ottlb_ms {
-                self.last_byte += 1;
-                self.origin_download += (last - first).max(0.0);
-                self.client_download += (elapsed_us as f64 / 1000.0 - last.max(ttfb_ms)).max(0.0);
+                self.last_byte += w;
+                self.origin_download += (last - first).max(0.0) * w;
+                self.client_download +=
+                    (elapsed_us as f64 / 1000.0 - last.max(ttfb_ms)).max(0.0) * w;
             }
         }
     }
@@ -1886,11 +2019,11 @@ impl FilteredPerfWaterfall {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(self.count)),
-            (C::CacheStateV2Requests, V::I(self.count)),
-            (C::WaterfallCount, V::I(self.count)),
-            (C::WaterfallFirstByteCount, V::I(self.first_byte)),
-            (C::WaterfallLastByteCount, V::I(self.last_byte)),
+            (C::Requests, V::F(self.count)),
+            (C::CacheStateV2Requests, V::F(self.count)),
+            (C::WaterfallCount, V::F(self.count)),
+            (C::WaterfallFirstByteCount, V::F(self.first_byte)),
+            (C::WaterfallLastByteCount, V::F(self.last_byte)),
             (C::EdgeProcessingSum, V::F(self.edge_processing)),
             (C::OriginWaitSum, V::F(self.origin_wait)),
             (C::OriginDownloadSum, V::F(self.origin_download)),
@@ -1908,11 +2041,11 @@ pub(super) struct UrlAgg {
 }
 
 impl UrlAgg {
-    pub(super) fn add(&mut self, lat: Option<(i64, i16)>, elapsed: Option<(i64, i16)>) {
+    pub(super) fn add(&mut self, lat: Option<(i64, i16)>, elapsed: Option<(i64, i16)>, w: f64) {
         if let Some((v, slot)) = lat {
-            self.lat.add_slot(v, slot);
+            self.lat.add_slot_weight(v, slot, w);
         }
-        self.base.add(elapsed);
+        self.base.add(elapsed, w);
     }
 
     pub(super) fn push(
@@ -1945,8 +2078,8 @@ impl UrlAgg {
 /// series.
 #[derive(Default)]
 pub(super) struct OriginSeries {
-    pub(super) requests: i64,
-    pub(super) miss: i64,
+    pub(super) requests: f64,
+    pub(super) miss: f64,
     pub(super) lat: BudgetedHist,
     pub(super) ottlb: BudgetedHist,
 }
@@ -1955,19 +2088,15 @@ pub(super) struct OriginSeries {
 /// truncated)` and the kept values in order.
 pub(super) fn top_untimed<'a, T>(
     map: FastMap<Cow<'a, str>, T>,
-    requests: impl Fn(&T) -> i64,
+    requests: impl Fn(&T) -> f64,
     keep: usize,
-) -> (Vec<(Cow<'a, str>, T)>, i64, bool) {
+) -> (Vec<(Cow<'a, str>, T)>, f64, bool) {
     let total = map.values().map(&requests).sum();
     let truncated = map.len() > keep;
     let mut ranked: Vec<(Cow<'a, str>, T)> = map.into_iter().collect();
     rank(
         &mut ranked,
-        |a, b| {
-            requests(&b.1)
-                .cmp(&requests(&a.1))
-                .then_with(|| a.0.cmp(&b.0))
-        },
+        |a, b| cmp_f64_desc(requests(&a.1), requests(&b.1)).then_with(|| a.0.cmp(&b.0)),
         keep,
     );
     (ranked, total, truncated)
@@ -1976,22 +2105,20 @@ pub(super) fn top_untimed<'a, T>(
 fn top_urls_by<'a, T>(
     map: FastMap<Cow<'a, str>, T>,
     keep: usize,
-    min_requests: i64,
-    requests_of: impl Fn(&T) -> i64,
-    metrics_of: impl Fn(&T) -> (i64, i64, i64, i64),
-) -> (Vec<(Cow<'a, str>, T)>, i64, bool) {
+    min_requests: f64,
+    requests_of: impl Fn(&T) -> f64,
+    metrics_of: impl Fn(&T) -> (f64, i64, i64, i64),
+) -> (Vec<(Cow<'a, str>, T)>, f64, bool) {
     let total = map.values().map(&requests_of).sum();
     let truncated = map.len() > keep;
     let mut items: Vec<(Cow<'a, str>, T)> = map.into_iter().collect();
     if items.len() <= keep {
         items.sort_by(|a, b| {
-            requests_of(&b.1)
-                .cmp(&requests_of(&a.1))
-                .then_with(|| a.0.cmp(&b.0))
+            cmp_f64_desc(requests_of(&a.1), requests_of(&b.1)).then_with(|| a.0.cmp(&b.0))
         });
         return (items, total, false);
     }
-    let metrics: Vec<(i64, i64, i64, i64)> = items.iter().map(|(_, u)| metrics_of(u)).collect();
+    let metrics: Vec<(f64, i64, i64, i64)> = items.iter().map(|(_, u)| metrics_of(u)).collect();
     let mut selected = vec![false; items.len()];
     let mut order: Vec<usize> = (0..items.len()).collect();
     let reserve = SLOW_URL_RESERVE.min(keep);
@@ -2024,7 +2151,7 @@ fn top_urls_by<'a, T>(
                 b_elig
                     .cmp(&a_elig)
                     .then(ord)
-                    .then_with(|| b.0.cmp(&a.0))
+                    .then_with(|| cmp_f64_desc(a.0, b.0))
                     .then_with(|| items[i].0.cmp(&items[j].0))
             };
             if limit > 0 && limit < order.len() {
@@ -2042,7 +2169,7 @@ fn top_urls_by<'a, T>(
         let cmp = |&i: &usize, &j: &usize| {
             let a = metrics[i];
             let b = metrics[j];
-            b.0.cmp(&a.0)
+            cmp_f64_desc(a.0, b.0)
                 .then_with(|| b.1.cmp(&a.1))
                 .then_with(|| b.3.cmp(&a.3))
                 .then_with(|| items[i].0.cmp(&items[j].0))
@@ -2060,9 +2187,7 @@ fn top_urls_by<'a, T>(
         .filter_map(|(item, keep)| keep.then_some(item))
         .collect();
     kept.sort_by(|a, b| {
-        requests_of(&b.1)
-            .cmp(&requests_of(&a.1))
-            .then_with(|| a.0.cmp(&b.0))
+        cmp_f64_desc(requests_of(&a.1), requests_of(&b.1)).then_with(|| a.0.cmp(&b.0))
     });
     (kept, total, truncated)
 }
@@ -2074,8 +2199,8 @@ fn top_urls_by<'a, T>(
 pub(super) fn top_urls<'a>(
     map: FastMap<Cow<'a, str>, UrlAgg>,
     keep: usize,
-    min_requests: i64,
-) -> (Vec<(Cow<'a, str>, UrlAgg)>, i64, bool) {
+    min_requests: f64,
+) -> (Vec<(Cow<'a, str>, UrlAgg)>, f64, bool) {
     top_urls_by(
         map,
         keep,
@@ -2093,8 +2218,8 @@ pub(super) fn top_urls<'a>(
 pub(super) fn top_elapsed<'a>(
     map: FastMap<Cow<'a, str>, ElapsedAgg>,
     keep: usize,
-    min_requests: i64,
-) -> (Vec<(Cow<'a, str>, ElapsedAgg)>, i64, bool) {
+    min_requests: f64,
+) -> (Vec<(Cow<'a, str>, ElapsedAgg)>, f64, bool) {
     top_urls_by(map, keep, min_requests, |u| u.requests, |u| u.metrics(0))
 }
 
@@ -2187,9 +2312,9 @@ const _: () = assert!(std::mem::size_of::<Slices>() == 32);
 const _: () = assert!(std::mem::size_of::<Slices>() <= 24);
 
 pub(super) enum Slices {
-    One(u16, i64),
-    Sparse(Vec<(u16, i64)>),
-    Dense(Vec<i64>),
+    One(u16, f64),
+    Sparse(Vec<(u16, f64)>),
+    Dense(Vec<f64>),
 }
 
 impl Default for Slices {
@@ -2199,13 +2324,13 @@ impl Default for Slices {
 }
 
 pub(super) enum SlicesDrain<'a> {
-    One(Option<(u16, i64)>),
-    Sparse(std::vec::Drain<'a, (u16, i64)>),
-    Dense(std::iter::Enumerate<std::vec::Drain<'a, i64>>),
+    One(Option<(u16, f64)>),
+    Sparse(std::vec::Drain<'a, (u16, f64)>),
+    Dense(std::iter::Enumerate<std::vec::Drain<'a, f64>>),
 }
 
 impl Iterator for SlicesDrain<'_> {
-    type Item = (u32, i64);
+    type Item = (u32, f64);
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
@@ -2214,7 +2339,7 @@ impl Iterator for SlicesDrain<'_> {
             Self::Sparse(iter) => iter.next().map(|(s, n)| (slice_id(0, s), n)),
             Self::Dense(iter) => {
                 for (s, n) in iter.by_ref() {
-                    if n != 0 {
+                    if n != 0.0 {
                         return Some((slice_id(0, s as u16), n));
                     }
                 }
@@ -2226,22 +2351,22 @@ impl Iterator for SlicesDrain<'_> {
 
 impl Slices {
     #[inline]
-    pub(super) fn inc(&mut self, slot: u16) {
+    pub(super) fn inc(&mut self, slot: u16, w: f64) {
         match self {
             Self::One(s0, n0) => {
                 if *s0 == slot {
-                    *n0 += 1;
+                    *n0 += w;
                 } else {
-                    *self = Self::Sparse(vec![(*s0, *n0), (slot, 1)]);
+                    *self = Self::Sparse(vec![(*s0, *n0), (slot, w)]);
                 }
             }
             Self::Sparse(entries) => {
                 if entries.is_empty() {
-                    *self = Self::One(slot, 1);
+                    *self = Self::One(slot, w);
                     return;
                 }
                 if let Some((_, n)) = entries.iter_mut().find(|(s, _)| *s == slot) {
-                    *n += 1;
+                    *n += w;
                     return;
                 }
                 let idx = usize::from(slot);
@@ -2256,33 +2381,33 @@ impl Slices {
                         .map(|&(s, _)| usize::from(s))
                         .fold(idx, usize::max);
                     let len = (max_idx + 1).next_power_of_two().min(MAX_DENSE_SLICES);
-                    let mut counts = vec![0i64; len];
+                    let mut counts = vec![0.0; len];
                     for &(s, n) in entries.iter() {
                         counts[usize::from(s)] = n;
                     }
-                    counts[idx] = 1;
+                    counts[idx] = w;
                     *self = Self::Dense(counts);
                 } else {
-                    entries.push((slot, 1));
+                    entries.push((slot, w));
                 }
             }
             Self::Dense(counts) => {
                 let idx = usize::from(slot);
                 if idx >= MAX_DENSE_SLICES {
-                    let mut sparse: Vec<(u16, i64)> = counts
+                    let mut sparse: Vec<(u16, f64)> = counts
                         .iter()
                         .enumerate()
-                        .filter_map(|(i, &n)| (n != 0).then_some((i as u16, n)))
+                        .filter_map(|(i, &n)| (n != 0.0).then_some((i as u16, n)))
                         .collect();
-                    sparse.push((slot, 1));
+                    sparse.push((slot, w));
                     *self = Self::Sparse(sparse);
                     return;
                 }
                 if idx >= counts.len() {
                     let len = (idx + 1).next_power_of_two().min(MAX_DENSE_SLICES);
-                    counts.resize(len, 0);
+                    counts.resize(len, 0.0);
                 }
-                counts[idx] += 1;
+                counts[idx] += w;
             }
         }
     }
@@ -2303,8 +2428,8 @@ impl Slices {
 
 #[derive(Default)]
 pub(super) struct FieldAgg {
-    pub(super) count: i64,
-    pub(super) ip_rows: i64,
+    pub(super) count: f64,
+    pub(super) ip_rows: f64,
     pub(super) ips: Vec<u32>,
     /// Counts per pivot slice, keyed by [`slice_id`]: one hash lookup counts a key for the field
     /// and for its slices.
@@ -2327,13 +2452,13 @@ pub(super) fn count_key<'a>(
     slots: &RowSlots,
 ) {
     let agg = aggs.entry(key).or_default();
-    agg.count += 1;
+    agg.count += 1.0;
     let slot = slots[0];
     if slot != NO_SLICE {
-        agg.slices.inc(slot);
+        agg.slices.inc(slot, 1.0);
     }
     if ip_id != NO_IP {
-        agg.ip_rows += 1;
+        agg.ip_rows += 1.0;
         if agg.ips.last() != Some(&ip_id) {
             agg.ips.push(ip_id);
         }
@@ -2351,27 +2476,27 @@ pub(super) fn sketch_ids(ids: &mut Vec<u32>, entries: &[u32]) -> (Hll, u64) {
 /// or a proxy type (`tls_fp`).
 #[derive(Default)]
 pub(super) struct Tally {
-    pub(super) requests: i64,
-    pub(super) bytes: i64,
-    pub(super) count: i64,
+    pub(super) requests: f64,
+    pub(super) bytes: f64,
+    pub(super) count: f64,
 }
 
 /// A `value` row: one value of a /fastly-value field on one UTC day.
 #[derive(Default)]
 pub(super) struct ValueAgg {
-    pub(super) requests: i64,
-    pub(super) bytes: (i64, i64),
-    pub(super) elapsed: (f64, i64),
-    pub(super) io: (i64, i64),
-    pub(super) ratio: (f64, i64),
+    pub(super) requests: f64,
+    pub(super) bytes: (f64, f64),
+    pub(super) elapsed: (f64, f64),
+    pub(super) io: (f64, f64),
+    pub(super) ratio: (f64, f64),
 }
 
 impl ValueAgg {
-    pub(super) fn add_body(&mut self, body: Option<f64>) {
-        self.requests += 1;
+    pub(super) fn add_body(&mut self, body: Option<f64>, w: f64) {
+        self.requests += w;
         if let Some(b) = body {
-            self.bytes.0 += b as i64;
-            self.bytes.1 += 1;
+            self.bytes.0 += b * w;
+            self.bytes.1 += w;
         }
     }
 
@@ -2382,27 +2507,27 @@ impl ValueAgg {
             (C::Bucket, V::I(day)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(self.requests)),
-            (C::CacheStateV2Requests, V::I(self.requests)),
+            (C::Requests, V::F(self.requests)),
+            (C::CacheStateV2Requests, V::F(self.requests)),
         ]);
         match field {
             "cache" => row.extend_from_slice(&[
-                (C::RespBytesSum, V::I(self.bytes.0)),
-                (C::Count, V::I(self.bytes.1)),
+                (C::RespBytesSum, V::F(self.bytes.0)),
+                (C::Count, V::F(self.bytes.1)),
                 (C::ElapsedSum, V::F(self.elapsed.0)),
-                (C::ElapsedCount, V::I(self.elapsed.1)),
+                (C::ElapsedCount, V::F(self.elapsed.1)),
             ]),
             "io" => row.extend_from_slice(&[
-                (C::RespBytesSum, V::I(self.bytes.0)),
-                (C::Count, V::I(self.bytes.1)),
+                (C::RespBytesSum, V::F(self.bytes.0)),
+                (C::Count, V::F(self.bytes.1)),
             ]),
             "io_both" => row.extend_from_slice(&[
-                (C::IoInSum, V::I(self.io.0)),
-                (C::IoOutSum, V::I(self.io.1)),
+                (C::IoInSum, V::F(self.io.0)),
+                (C::IoOutSum, V::F(self.io.1)),
             ]),
             "io_pair" => row.extend_from_slice(&[
                 (C::RatioSum, V::F(self.ratio.0)),
-                (C::RatioCount, V::I(self.ratio.1)),
+                (C::RatioCount, V::F(self.ratio.1)),
             ]),
             _ => {}
         }
@@ -2423,15 +2548,15 @@ impl ValueAgg {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(self.requests)),
-            (C::CacheStateV2Requests, V::I(self.requests)),
+            (C::Requests, V::F(self.requests)),
+            (C::CacheStateV2Requests, V::F(self.requests)),
         ]);
         if with_metrics {
             row.extend_from_slice(&[
-                (C::RespBytesSum, V::I(self.bytes.0)),
-                (C::Count, V::I(self.bytes.1)),
+                (C::RespBytesSum, V::F(self.bytes.0)),
+                (C::Count, V::F(self.bytes.1)),
                 (C::ElapsedSum, V::F(self.elapsed.0)),
-                (C::ElapsedCount, V::I(self.elapsed.1)),
+                (C::ElapsedCount, V::F(self.elapsed.1)),
             ]);
         }
         out.push(row.as_slice());
@@ -2440,64 +2565,72 @@ impl ValueAgg {
 
 #[derive(Default)]
 pub(super) struct FilteredNetBase<'a> {
-    pub(super) requests: i64,
-    pub(super) count: i64,
-    pub(super) s5: i64,
-    pub(super) hits: i64,
-    pub(super) misses: i64,
-    pub(super) bytes: i64,
-    pub(super) rtt: (i64, i64),
-    pub(super) ploss: (f64, i64),
-    pub(super) cwnd: (f64, i64),
-    pub(super) rttvar: (f64, i64),
-    pub(super) retrans: i64,
-    pub(super) delivery: (f64, i64),
-    pub(super) throughput: (f64, i64),
+    pub(super) requests: f64,
+    pub(super) count: f64,
+    pub(super) s5: f64,
+    pub(super) hits: f64,
+    pub(super) misses: f64,
+    pub(super) bytes: f64,
+    pub(super) rtt: (f64, f64),
+    pub(super) ploss: (f64, f64),
+    pub(super) cwnd: (f64, f64),
+    pub(super) rttvar: (f64, f64),
+    pub(super) retrans: f64,
+    pub(super) delivery: (f64, f64),
+    pub(super) throughput: (f64, f64),
     pub(super) label: Option<&'a str>,
 }
 
 impl<'a> FilteredNetBase<'a> {
-    fn add_dim_base(&mut self, n: &Net<'a>, with_label: bool) {
-        self.requests += 1;
-        self.s5 += i64::from(n.s5);
-        self.hits += i64::from(n.cache.is_hit());
-        self.misses += i64::from(n.cache.outcome == Outcome::Miss);
-        self.bytes += n.bytes;
+    fn add_dim_base(&mut self, n: &Net<'a>, with_label: bool, w: f64) {
+        self.requests += w;
+        if n.s5 {
+            self.s5 += w;
+        }
+        if n.cache.is_hit() {
+            self.hits += w;
+        }
+        if n.cache.outcome == Outcome::Miss {
+            self.misses += w;
+        }
+        self.bytes += n.bytes as f64 * w;
         if let Some(r) = n.rtt {
-            self.rtt.0 += r;
-            self.rtt.1 += 1;
+            self.rtt.0 += r as f64 * w;
+            self.rtt.1 += w;
         }
         if let Some(p) = n.ploss {
-            self.ploss.0 += p;
-            self.ploss.1 += 1;
+            self.ploss.0 += p * w;
+            self.ploss.1 += w;
         }
         if let Some(c) = n.cwnd {
-            self.cwnd.0 += c;
-            self.cwnd.1 += 1;
+            self.cwnd.0 += c * w;
+            self.cwnd.1 += w;
         }
         if let Some(v) = n.rttvar {
-            self.rttvar.0 += v;
-            self.rttvar.1 += 1;
+            self.rttvar.0 += v * w;
+            self.rttvar.1 += w;
         }
-        self.retrans += i64::from(n.retrans);
+        if n.retrans {
+            self.retrans += w;
+        }
         if with_label {
             self.label = min_opt(self.label, n.as_name);
         }
     }
 
-    pub(super) fn add_q_overall(&mut self, tp_elapsed: Option<f64>, body: Option<f64>) {
-        self.requests += 1;
+    pub(super) fn add_q_overall(&mut self, tp_elapsed: Option<f64>, body: Option<f64>, w: f64) {
+        self.requests += w;
         if let Some(e) = tp_elapsed.filter(|e| *e > 0.0) {
-            self.throughput.0 += body.unwrap_or(0.0) * 8.0 / e;
-            self.throughput.1 += 1;
+            self.throughput.0 += (body.unwrap_or(0.0) * 8.0 / e) * w;
+            self.throughput.1 += w;
         }
     }
 
-    pub(super) fn add_q_region(&mut self, rtt: Option<i64>) {
-        self.requests += 1;
+    pub(super) fn add_q_region(&mut self, rtt: Option<i64>, w: f64) {
+        self.requests += w;
         if let Some(r) = rtt {
-            self.rtt.0 += r;
-            self.rtt.1 += 1;
+            self.rtt.0 += r as f64 * w;
+            self.rtt.1 += w;
         }
     }
 
@@ -2506,15 +2639,16 @@ impl<'a> FilteredNetBase<'a> {
         client_ploss: Option<f64>,
         client_rttvar: Option<f64>,
         as_name: Option<&'a str>,
+        w: f64,
     ) {
-        self.requests += 1;
+        self.requests += w;
         if let Some(p) = client_ploss {
-            self.ploss.0 += p;
-            self.ploss.1 += 1;
+            self.ploss.0 += p * w;
+            self.ploss.1 += w;
         }
         if let Some(v) = client_rttvar {
-            self.rttvar.0 += v;
-            self.rttvar.1 += 1;
+            self.rttvar.0 += v * w;
+            self.rttvar.1 += w;
         }
         self.label = min_opt(self.label, as_name);
     }
@@ -2525,23 +2659,28 @@ impl<'a> FilteredNetBase<'a> {
         ploss: Option<f64>,
         rate: Option<f64>,
         retrans: Option<f64>,
+        w: f64,
     ) {
-        self.requests += 1;
-        self.bytes += bytes;
+        self.requests += w;
+        self.bytes += bytes as f64 * w;
         if let Some(p) = ploss {
-            self.ploss.0 += p;
-            self.ploss.1 += 1;
+            self.ploss.0 += p * w;
+            self.ploss.1 += w;
         }
         if let Some(r) = rate {
-            self.delivery.0 += r;
-            self.delivery.1 += 1;
+            self.delivery.0 += r * w;
+            self.delivery.1 += w;
         }
-        self.retrans += i64::from(retrans.is_some_and(|v| v > 0.0));
-        self.count += i64::from(retrans.is_some());
+        if retrans.is_some_and(|v| v > 0.0) {
+            self.retrans += w;
+        }
+        if retrans.is_some() {
+            self.count += w;
+        }
     }
 
-    pub(super) fn add_t_connection(&mut self, retrans: Option<f64>) {
-        self.add_transport_base(0, None, None, retrans);
+    pub(super) fn add_t_connection(&mut self, retrans: Option<f64>, w: f64) {
+        self.add_transport_base(0, None, None, retrans, w);
     }
 
     pub(super) fn push(
@@ -2571,8 +2710,8 @@ impl<'a> FilteredNetBase<'a> {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(self.requests)),
-            (C::CacheStateV2Requests, V::I(self.requests)),
+            (C::Requests, V::F(self.requests)),
+            (C::CacheStateV2Requests, V::F(self.requests)),
         ]);
         match field {
             "status:country" | "status:asn" | "status:pop" | "status:proto" => {
@@ -2593,19 +2732,19 @@ impl<'a> FilteredNetBase<'a> {
                     false
                 };
                 row.extend_from_slice(&[
-                    (C::Status5xx, V::I(self.s5)),
-                    (C::CacheHits, V::I(self.hits)),
-                    (C::MissRequests, V::I(self.misses)),
-                    (C::RespBytesSum, V::I(self.bytes)),
-                    (C::RttSum, V::I(self.rtt.0)),
-                    (C::RttCount, V::I(self.rtt.1)),
+                    (C::Status5xx, V::F(self.s5)),
+                    (C::CacheHits, V::F(self.hits)),
+                    (C::MissRequests, V::F(self.misses)),
+                    (C::RespBytesSum, V::F(self.bytes)),
+                    (C::RttSum, V::F(self.rtt.0)),
+                    (C::RttCount, V::F(self.rtt.1)),
                     (C::PlossSum, V::F(self.ploss.0)),
-                    (C::PlossCount, V::I(self.ploss.1)),
+                    (C::PlossCount, V::F(self.ploss.1)),
                     (C::CwndSum, V::F(self.cwnd.0)),
-                    (C::CwndCount, V::I(self.cwnd.1)),
+                    (C::CwndCount, V::F(self.cwnd.1)),
                     (C::RttvarSum, V::F(self.rttvar.0)),
-                    (C::RttvarCount, V::I(self.rttvar.1)),
-                    (C::RetransCount, V::I(self.retrans)),
+                    (C::RttvarCount, V::F(self.rttvar.1)),
+                    (C::RetransCount, V::F(self.retrans)),
                 ]);
                 if field == "status:asn" {
                     row.push(C::Label, opt_s(self.label));
@@ -2622,21 +2761,21 @@ impl<'a> FilteredNetBase<'a> {
             "status:q_overall" => {
                 row.extend_from_slice(&[
                     (C::ThroughputSum, V::F(self.throughput.0)),
-                    (C::ThroughputCount, V::I(self.throughput.1)),
+                    (C::ThroughputCount, V::F(self.throughput.1)),
                 ]);
             }
             "status:q_region" => {
                 row.extend_from_slice(&[
-                    (C::RttSum, V::I(self.rtt.0)),
-                    (C::RttCount, V::I(self.rtt.1)),
+                    (C::RttSum, V::F(self.rtt.0)),
+                    (C::RttCount, V::F(self.rtt.1)),
                 ]);
             }
             "status:q_asn" => {
                 row.extend_from_slice(&[
                     (C::RttvarSum, V::F(self.rttvar.0)),
-                    (C::RttvarCount, V::I(self.rttvar.1)),
+                    (C::RttvarCount, V::F(self.rttvar.1)),
                     (C::PlossSum, V::F(self.ploss.0)),
-                    (C::PlossCount, V::I(self.ploss.1)),
+                    (C::PlossCount, V::F(self.ploss.1)),
                     (C::Label, opt_s(self.label)),
                 ]);
             }
@@ -2648,13 +2787,13 @@ impl<'a> FilteredNetBase<'a> {
                     false
                 };
                 row.extend_from_slice(&[
-                    (C::RespBytesSum, V::I(self.bytes)),
+                    (C::RespBytesSum, V::F(self.bytes)),
                     (C::PlossSum, V::F(self.ploss.0)),
-                    (C::PlossCount, V::I(self.ploss.1)),
+                    (C::PlossCount, V::F(self.ploss.1)),
                     (C::DeliveryRateSum, V::F(self.delivery.0)),
-                    (C::DeliveryRateCount, V::I(self.delivery.1)),
-                    (C::RetransCount, V::I(self.retrans)),
-                    (C::Count, V::I(self.count)),
+                    (C::DeliveryRateCount, V::F(self.delivery.1)),
+                    (C::RetransCount, V::F(self.retrans)),
+                    (C::Count, V::F(self.count)),
                 ]);
                 if has_rtt {
                     row.push(C::RttHist, V::Bin(hist_bufs[0].as_slice()));
@@ -2664,8 +2803,8 @@ impl<'a> FilteredNetBase<'a> {
             }
             "status:t_connection" => {
                 row.extend_from_slice(&[
-                    (C::RetransCount, V::I(self.retrans)),
-                    (C::Count, V::I(self.count)),
+                    (C::RetransCount, V::F(self.retrans)),
+                    (C::Count, V::F(self.count)),
                 ]);
             }
             _ => {}
@@ -2681,10 +2820,10 @@ pub(super) struct FilteredNetRtt<'a> {
 }
 
 impl<'a> FilteredNetRtt<'a> {
-    pub(super) fn add_dim(&mut self, n: &Net<'a>, with_label: bool) {
-        self.base.add_dim_base(n, with_label);
+    pub(super) fn add_dim(&mut self, n: &Net<'a>, with_label: bool, w: f64) {
+        self.base.add_dim_base(n, with_label, w);
         if let Some((v, slot)) = n.lat[2] {
-            self.rtt_hist.add_slot(v, slot);
+            self.rtt_hist.add_slot_weight(v, slot, w);
         }
     }
 
@@ -2695,10 +2834,11 @@ impl<'a> FilteredNetRtt<'a> {
         ploss: Option<f64>,
         rate: Option<f64>,
         retrans: Option<f64>,
+        w: f64,
     ) {
-        self.base.add_transport_base(bytes, ploss, rate, retrans);
+        self.base.add_transport_base(bytes, ploss, rate, retrans, w);
         if let Some((v, slot)) = rtt {
-            self.rtt_hist.add_slot(v, slot);
+            self.rtt_hist.add_slot_weight(v, slot, w);
         }
     }
 
@@ -2728,10 +2868,10 @@ pub(super) struct FilteredNetFull<'a> {
 }
 
 impl<'a> FilteredNetFull<'a> {
-    pub(super) fn add_dim(&mut self, n: &Net<'a>) {
-        self.rtt.add_dim(n, false);
+    pub(super) fn add_dim(&mut self, n: &Net<'a>, w: f64) {
+        self.rtt.add_dim(n, false, w);
         if let Some((v, slot)) = n.lat[0] {
-            self.ttfb_hist.add_slot(v, slot);
+            self.ttfb_hist.add_slot_weight(v, slot, w);
         }
     }
 
@@ -2756,56 +2896,60 @@ impl<'a> FilteredNetFull<'a> {
 
 #[derive(Default)]
 pub(super) struct FilteredNetSeriesAgg<'a> {
-    pub(super) requests: i64,
-    pub(super) s5: i64,
-    pub(super) rtt: (i64, i64),
-    pub(super) ploss: (f64, i64),
-    pub(super) geo: Option<(f64, f64, i64)>,
+    pub(super) requests: f64,
+    pub(super) s5: f64,
+    pub(super) rtt: (f64, f64),
+    pub(super) ploss: (f64, f64),
+    pub(super) geo: Option<(f64, f64, f64)>,
     pub(super) label: Option<&'a str>,
     pub(super) metro: Option<i64>,
     rtt_hist: BudgetedHist,
 }
 
 impl<'a> FilteredNetSeriesAgg<'a> {
-    pub(super) fn add_series(&mut self, n: &Net<'a>, with_label: bool) {
-        self.requests += 1;
-        self.s5 += i64::from(n.s5);
+    pub(super) fn add_series(&mut self, n: &Net<'a>, with_label: bool, w: f64) {
+        self.requests += w;
+        if n.s5 {
+            self.s5 += w;
+        }
         if let Some(r) = n.rtt {
-            self.rtt.0 += r;
-            self.rtt.1 += 1;
+            self.rtt.0 += r as f64 * w;
+            self.rtt.1 += w;
         }
         if let Some(p) = n.ploss {
-            self.ploss.0 += p;
-            self.ploss.1 += 1;
+            self.ploss.0 += p * w;
+            self.ploss.1 += w;
         }
         if with_label {
             self.label = min_opt(self.label, n.as_name);
         }
         if let Some((v, slot)) = n.lat[2] {
-            self.rtt_hist.add_slot(v, slot);
+            self.rtt_hist.add_slot_weight(v, slot, w);
         }
     }
 
-    pub(super) fn add_map(&mut self, n: &Net<'a>) {
-        self.requests += 1;
-        self.s5 += i64::from(n.s5);
+    pub(super) fn add_map(&mut self, n: &Net<'a>, w: f64) {
+        self.requests += w;
+        if n.s5 {
+            self.s5 += w;
+        }
         if let Some(r) = n.rtt {
-            self.rtt.0 += r;
-            self.rtt.1 += 1;
+            self.rtt.0 += r as f64 * w;
+            self.rtt.1 += w;
         }
         if let Some(p) = n.ploss {
-            self.ploss.0 += p;
-            self.ploss.1 += 1;
+            self.ploss.0 += p * w;
+            self.ploss.1 += w;
         }
-        let g = self.geo.get_or_insert((0.0, 0.0, 0));
+        let g = self.geo.get_or_insert((0.0, 0.0, 0.0));
         if let Some((la, lo)) = n.geo {
-            g.0 += la;
-            g.1 += lo;
-            g.2 += 1;
+            g.0 += la * w;
+            g.1 += lo * w;
+            g.2 += w;
         }
         self.metro = min_opt(self.metro, n.metro);
         if let Some((v, slot)) = n.lat[2] {
-            self.rtt_hist.add_slot(v, slot);
+            self.rtt_hist.add_slot_weight(v, slot, w);
         }
     }
 
@@ -2826,18 +2970,18 @@ impl<'a> FilteredNetSeriesAgg<'a> {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(self.requests)),
-            (C::CacheStateV2Requests, V::I(self.requests)),
-            (C::Status5xx, V::I(self.s5)),
-            (C::RttSum, V::I(self.rtt.0)),
-            (C::RttCount, V::I(self.rtt.1)),
+            (C::Requests, V::F(self.requests)),
+            (C::CacheStateV2Requests, V::F(self.requests)),
+            (C::Status5xx, V::F(self.s5)),
+            (C::RttSum, V::F(self.rtt.0)),
+            (C::RttCount, V::F(self.rtt.1)),
             (C::PlossSum, V::F(self.ploss.0)),
-            (C::PlossCount, V::I(self.ploss.1)),
+            (C::PlossCount, V::F(self.ploss.1)),
         ]);
         match field {
             "status:asn" => row.push(C::Label, opt_s(self.label)),
             "status:city" | "status:metro_city" => {
-                let (la, lo, n) = self.geo.unwrap_or((0.0, 0.0, 0));
+                let (la, lo, n) = self.geo.unwrap_or((0.0, 0.0, 0.0));
                 let metro = match self.metro {
                     Some(m) => V::S(fmt_i64_ascii(m, &mut metro_buf)),
                     None => V::Null,
@@ -2845,7 +2989,7 @@ impl<'a> FilteredNetSeriesAgg<'a> {
                 row.extend_from_slice(&[
                     (C::LatSum, V::F(la)),
                     (C::LonSum, V::F(lo)),
-                    (C::GeoCount, V::I(n)),
+                    (C::GeoCount, V::F(n)),
                     (C::Label, metro),
                 ]);
             }
@@ -2860,53 +3004,53 @@ impl<'a> FilteredNetSeriesAgg<'a> {
 
 #[derive(Default)]
 pub(super) struct InsUrlPcrAgg {
-    pub(super) requests: i64,
-    pub(super) uncompressed: i64,
+    pub(super) requests: f64,
+    pub(super) uncompressed: f64,
 }
 
 #[derive(Default)]
 pub(super) struct InsIpRsaAgg {
-    pub(super) requests: i64,
-    pub(super) count: i64,
+    pub(super) requests: f64,
+    pub(super) count: f64,
     pub(super) sum: f64,
 }
 
 #[derive(Default)]
 pub(super) struct InsUrlAgg {
-    pub(super) requests: i64,
-    pub(super) errors: i64,
-    pub(super) s5: i64,
-    pub(super) hit: i64,
-    pub(super) miss: i64,
-    pub(super) pass: i64,
+    pub(super) requests: f64,
+    pub(super) errors: f64,
+    pub(super) s5: f64,
+    pub(super) hit: f64,
+    pub(super) miss: f64,
+    pub(super) pass: f64,
 }
 
 #[derive(Default)]
 pub(super) struct InsIpAgg {
-    pub(super) denied: i64,
-    pub(super) c404: i64,
+    pub(super) denied: f64,
+    pub(super) c404: f64,
 }
 
 #[derive(Default)]
 pub(super) struct InsIpWinAgg {
-    pub(super) denied: i64,
-    pub(super) auth_attempts: i64,
-    pub(super) c404: i64,
-    pub(super) total_reqs: i64,
+    pub(super) denied: f64,
+    pub(super) auth_attempts: f64,
+    pub(super) c404: f64,
+    pub(super) total_reqs: f64,
     pub(super) auth_paths: Option<HllBuilder>,
     pub(super) not_found_paths: Option<HllBuilder>,
 }
 
 #[derive(Default)]
 pub(super) struct InsSketchAgg {
-    pub(super) requests: i64,
+    pub(super) requests: f64,
     pub(super) sketch_a: Option<HllBuilder>,
     pub(super) sketch_b: Option<HllBuilder>,
 }
 
 #[derive(Default)]
 pub(super) struct InsIpHistAgg {
-    pub(super) requests: i64,
+    pub(super) requests: f64,
     pub(super) sum: f64,
     pub(super) sketch: Option<HllBuilder>,
     pub(super) hist: Hist,
@@ -2914,15 +3058,15 @@ pub(super) struct InsIpHistAgg {
 
 #[derive(Default)]
 pub(super) struct InsLatAgg {
-    pub(super) requests: i64,
+    pub(super) requests: f64,
     pub(super) elapsed: BudgetedHist,
 }
 
 impl InsLatAgg {
-    pub(super) fn add(&mut self, elapsed: Option<(i64, i16)>) {
-        self.requests += 1;
+    pub(super) fn add(&mut self, elapsed: Option<(i64, i16)>, w: f64) {
+        self.requests += w;
         if let Some((v, slot)) = elapsed {
-            self.elapsed.add_slot(v, slot);
+            self.elapsed.add_slot_weight(v, slot, w);
         }
     }
 
@@ -2942,8 +3086,8 @@ impl InsLatAgg {
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
-            (C::Requests, V::I(self.requests)),
-            (C::ElapsedCount, V::I(self.elapsed.count() as i64)),
+            (C::Requests, V::F(self.requests)),
+            (C::ElapsedCount, V::F(self.elapsed.count_f64())),
         ]);
         if has_elapsed {
             row.push(C::ElapsedHist, V::Bin(elapsed_buf.as_slice()));
@@ -2954,23 +3098,23 @@ impl InsLatAgg {
 
 #[derive(Default)]
 pub(super) struct InsAsnAgg {
-    pub(super) requests: i64,
-    pub(super) hosting: i64,
+    pub(super) requests: f64,
+    pub(super) hosting: f64,
 }
 
 #[derive(Default)]
 pub(super) struct InsAsnHealthAgg {
-    pub(super) requests: i64,
-    pub(super) ploss: (f64, i64),
-    pub(super) rttvar: (f64, i64),
-    pub(super) retrans: (f64, i64),
+    pub(super) requests: f64,
+    pub(super) ploss: (f64, f64),
+    pub(super) rttvar: (f64, f64),
+    pub(super) retrans: (f64, f64),
 }
 
 #[derive(Default)]
 pub(super) struct ShieldRouteAgg {
-    pub(super) requests: i64,
+    pub(super) requests: f64,
     pub(super) overhead: Hist,
-    pub(super) errors: i64,
+    pub(super) errors: f64,
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
@@ -3171,15 +3315,15 @@ mod tests {
     #[test]
     fn slices_promote_sparse_to_dense_and_preserve_drain_parity() {
         let mut aggs: FastMap<Key<'_>, FieldAgg> = FastMap::default();
-        let mut expected: BTreeMap<u32, i64> = BTreeMap::new();
+        let mut expected: BTreeMap<u32, f64> = BTreeMap::new();
         let key = Key::S("ok");
         let first_eight = [0u16, 3, 7, 12, 19, 31, 45, 63];
         for &slot in &first_eight {
             count_key(&mut aggs, key, NO_IP, &[slot]);
-            *expected.entry(slice_id(0, slot)).or_default() += 1;
+            *expected.entry(slice_id(0, slot)).or_default() += 1.0;
         }
         count_key(&mut aggs, key, NO_IP, &[3]);
-        *expected.entry(slice_id(0, 3)).or_default() += 1;
+        *expected.entry(slice_id(0, 3)).or_default() += 1.0;
         count_key(&mut aggs, key, NO_IP, &[NO_SLICE]);
         assert!(matches!(
             aggs[&key].slices,
@@ -3188,52 +3332,52 @@ mod tests {
 
         for &slot in &[5u16, 5, 22, 63] {
             count_key(&mut aggs, key, NO_IP, &[slot]);
-            *expected.entry(slice_id(0, slot)).or_default() += 1;
+            *expected.entry(slice_id(0, slot)).or_default() += 1.0;
         }
         assert!(matches!(
             aggs[&key].slices,
             Slices::Dense(ref v) if v.len() <= MAX_DENSE_SLICES
         ));
 
-        let drained: BTreeMap<u32, i64> = aggs.get_mut(&key).unwrap().slices.drain(..).collect();
+        let drained: BTreeMap<u32, f64> = aggs.get_mut(&key).unwrap().slices.drain(..).collect();
         assert_eq!(drained, expected);
-        assert!(drained.values().all(|&n| n != 0));
+        assert!(drained.values().all(|&n| n != 0.0));
 
         count_key(&mut aggs, key, NO_IP, &[2]);
-        let reused: Vec<(u32, i64)> = aggs.get_mut(&key).unwrap().slices.drain(..).collect();
-        assert_eq!(reused, vec![(slice_id(0, 2), 1)]);
+        let reused: Vec<(u32, f64)> = aggs.get_mut(&key).unwrap().slices.drain(..).collect();
+        assert_eq!(reused, vec![(slice_id(0, 2), 1.0)]);
 
         let mut pre_oor = Slices::default();
-        let mut pre_expected: BTreeMap<u32, i64> = BTreeMap::new();
+        let mut pre_expected: BTreeMap<u32, f64> = BTreeMap::new();
         for slot in [0u16, 1, 2, 3, 4, 5, 6, 7, 64] {
-            pre_oor.inc(slot);
-            *pre_expected.entry(slice_id(0, slot)).or_default() += 1;
+            pre_oor.inc(slot, 1.0);
+            *pre_expected.entry(slice_id(0, slot)).or_default() += 1.0;
         }
         assert!(matches!(pre_oor, Slices::Sparse(ref v) if v.len() == 9));
-        let pre_drained: BTreeMap<u32, i64> = pre_oor.drain(..).collect();
+        let pre_drained: BTreeMap<u32, f64> = pre_oor.drain(..).collect();
         assert_eq!(pre_drained, pre_expected);
 
         let mut mid_oor = Slices::default();
-        let mut mid_expected: BTreeMap<u32, i64> = BTreeMap::new();
+        let mut mid_expected: BTreeMap<u32, f64> = BTreeMap::new();
         for slot in [0u16, 1, 2, 3, 4, 5, 6, 64, 7] {
-            mid_oor.inc(slot);
-            *mid_expected.entry(slice_id(0, slot)).or_default() += 1;
+            mid_oor.inc(slot, 1.0);
+            *mid_expected.entry(slice_id(0, slot)).or_default() += 1.0;
         }
         assert!(matches!(mid_oor, Slices::Sparse(ref v) if v.len() == 9));
-        let mid_drained: BTreeMap<u32, i64> = mid_oor.drain(..).collect();
+        let mid_drained: BTreeMap<u32, f64> = mid_oor.drain(..).collect();
         assert_eq!(mid_drained, mid_expected);
 
         let mut post_oor = Slices::default();
-        let mut post_expected: BTreeMap<u32, i64> = BTreeMap::new();
+        let mut post_expected: BTreeMap<u32, f64> = BTreeMap::new();
         for slot in 0u16..9 {
-            post_oor.inc(slot);
-            *post_expected.entry(slice_id(0, slot)).or_default() += 1;
+            post_oor.inc(slot, 1.0);
+            *post_expected.entry(slice_id(0, slot)).or_default() += 1.0;
         }
         assert!(matches!(post_oor, Slices::Dense(_)));
-        post_oor.inc(64);
-        *post_expected.entry(slice_id(0, 64)).or_default() += 1;
+        post_oor.inc(64, 1.0);
+        *post_expected.entry(slice_id(0, 64)).or_default() += 1.0;
         assert!(matches!(post_oor, Slices::Sparse(_)));
-        let post_drained: BTreeMap<u32, i64> = post_oor.drain(..).collect();
+        let post_drained: BTreeMap<u32, f64> = post_oor.drain(..).collect();
         assert_eq!(post_drained, post_expected);
     }
 
@@ -3261,11 +3405,11 @@ mod tests {
                 let p = lat(Some(v));
                 plain.add_slot(v, p.unwrap().1);
                 let n = test_net([p, p, p, p, p]);
-                filtered.add(&n, None, None);
-                net_dim.add_dim(&n);
-                net_tx.add_transport(128, p, None, None, None);
-                series.add_series(&n, false);
-                map_agg.add_map(&n);
+                filtered.add(&n, None, None, 1.0);
+                net_dim.add_dim(&n, 1.0);
+                net_tx.add_transport(128, p, None, None, None, 1.0);
+                series.add_series(&n, false, 1.0);
+                map_agg.add_map(&n, 1.0);
             }
 
             for h in &filtered.hists {
@@ -3278,11 +3422,11 @@ mod tests {
                 let p = lat(Some(v));
                 plain.add_slot(v, p.unwrap().1);
                 let n = test_net([p, p, p, p, p]);
-                filtered.add(&n, None, None);
-                net_dim.add_dim(&n);
-                net_tx.add_transport(128, p, None, None, None);
-                series.add_series(&n, false);
-                map_agg.add_map(&n);
+                filtered.add(&n, None, None, 1.0);
+                net_dim.add_dim(&n, 1.0);
+                net_tx.add_transport(128, p, None, None, None, 1.0);
+                series.add_series(&n, false, 1.0);
+                map_agg.add_map(&n, 1.0);
             }
 
             let expected = plain.to_bytes();
@@ -3310,7 +3454,7 @@ mod tests {
                     let mut s = FilteredNetSeriesAgg::default();
                     for &v in &full_samples {
                         let p = lat(Some(v));
-                        s.add_series(&test_net([p, p, p, p, p]), false);
+                        s.add_series(&test_net([p, p, p, p, p]), false, 1.0);
                     }
                     assert!(matches!(s.rtt_hist.0, AccumHist::Dense(_)));
                     s
@@ -3323,7 +3467,7 @@ mod tests {
             for &v in &full_samples {
                 let p = lat(Some(v));
                 plain.add_slot(v, p.unwrap().1);
-                overflow.add_series(&test_net([p, p, p, p, p]), false);
+                overflow.add_series(&test_net([p, p, p, p, p]), false, 1.0);
             }
             assert!(matches!(overflow.rtt_hist.0, AccumHist::SparseCapped(_)));
             assert_eq!(overflow.rtt_hist.to_bytes(), plain.to_bytes());
@@ -3357,7 +3501,7 @@ mod tests {
                 obytes: Some(2048),
             };
             a.add(&o);
-            b.add_with_ottlb_slot(&o, ottlb_slot);
+            b.add_with_ottlb_slot(&o, ottlb_slot, 1.0);
         }
         let slim_o = OriginRow {
             lat: lat(Some(hist::BOUNDS[5])).unwrap(),
@@ -3368,7 +3512,7 @@ mod tests {
             overhead: Some(hist::BOUNDS[10] + 100),
             obytes: Some(2048),
         };
-        slim.add(&slim_o);
+        slim.add(&slim_o, 1.0);
         slim_ref.add(&slim_o);
         assert_eq!(a.base.requests, b.base.requests);
         assert_eq!(a.miss, b.miss);
@@ -3379,7 +3523,7 @@ mod tests {
         assert_eq!(a.ottlb.to_bytes(), b.ottlb.to_bytes());
         assert_eq!(a.overhead.to_bytes(), b.overhead.to_bytes());
         assert_eq!(a.obytes.to_bytes(), b.obytes.to_bytes());
-        assert_eq!(a.ottlb.count(), 4);
+        assert_eq!(a.ottlb.count_f64(), 4.0);
         assert_eq!(slim.requests, slim_ref.base.requests);
         assert_eq!(slim.lat.to_bytes(), slim_ref.base.lat.to_bytes());
     }
@@ -3391,64 +3535,65 @@ mod tests {
         let mut s = Slices::default();
         assert!(s.drain(..).next().is_none());
 
-        s.inc(7);
-        assert!(matches!(s, Slices::One(7, 1)));
-        s.inc(7);
-        assert!(matches!(s, Slices::One(7, 2)));
+        s.inc(7, 1.0);
+        assert!(matches!(s, Slices::One(7, n) if n == 1.0));
+        s.inc(7, 1.0);
+        assert!(matches!(s, Slices::One(7, n) if n == 2.0));
 
-        let drained: Vec<(u32, i64)> = s.drain(..).collect();
-        assert_eq!(drained, vec![(slice_id(0, 7), 2)]);
+        let drained: Vec<(u32, f64)> = s.drain(..).collect();
+        assert_eq!(drained, vec![(slice_id(0, 7), 2.0)]);
         assert!(matches!(s, Slices::Sparse(ref v) if v.is_empty()));
 
-        s.inc(9);
-        assert!(matches!(s, Slices::One(9, 1)));
+        s.inc(9, 1.0);
+        assert!(matches!(s, Slices::One(9, n) if n == 1.0));
         drop(s.drain(..));
         assert!(s.drain(..).next().is_none());
 
-        s.inc(7);
-        s.inc(7);
-        s.inc(3);
-        assert!(matches!(s, Slices::Sparse(ref v) if v == &[(7, 2), (3, 1)]));
-        s.inc(7);
-        let mut expected: BTreeMap<u32, i64> = [(slice_id(0, 7), 3), (slice_id(0, 3), 1)].into();
+        s.inc(7, 1.0);
+        s.inc(7, 1.0);
+        s.inc(3, 1.0);
+        assert!(matches!(s, Slices::Sparse(ref v) if v == &[(7, 2.0), (3, 1.0)]));
+        s.inc(7, 1.0);
+        let mut expected: BTreeMap<u32, f64> =
+            [(slice_id(0, 7), 3.0), (slice_id(0, 3), 1.0)].into();
         for slot in [0u16, 1, 2, 4, 5, 6] {
-            s.inc(slot);
-            *expected.entry(slice_id(0, slot)).or_default() += 1;
+            s.inc(slot, 1.0);
+            *expected.entry(slice_id(0, slot)).or_default() += 1.0;
         }
         assert!(matches!(s, Slices::Sparse(ref v) if v.len() == SLICE_DENSE_THRESHOLD));
-        s.inc(8);
-        *expected.entry(slice_id(0, 8)).or_default() += 1;
+        s.inc(8, 1.0);
+        *expected.entry(slice_id(0, 8)).or_default() += 1.0;
         assert!(matches!(s, Slices::Dense(_)));
-        let actual: BTreeMap<u32, i64> = s.drain(..).collect();
+        let actual: BTreeMap<u32, f64> = s.drain(..).collect();
         assert_eq!(actual, expected);
 
         let mut oor = Slices::default();
-        oor.inc(64);
-        assert!(matches!(oor, Slices::One(64, 1)));
+        oor.inc(64, 1.0);
+        assert!(matches!(oor, Slices::One(64, n) if n == 1.0));
         assert_eq!(
             oor.drain(..).collect::<Vec<_>>(),
-            vec![(slice_id(0, 64), 1)]
+            vec![(slice_id(0, 64), 1.0)]
         );
 
-        oor.inc(64);
-        let mut oor_expected: BTreeMap<u32, i64> = [(slice_id(0, 64), 1)].into();
+        oor.inc(64, 1.0);
+        let mut oor_expected: BTreeMap<u32, f64> = [(slice_id(0, 64), 1.0)].into();
         for slot in 0u16..8 {
-            oor.inc(slot);
-            *oor_expected.entry(slice_id(0, slot)).or_default() += 1;
+            oor.inc(slot, 1.0);
+            *oor_expected.entry(slice_id(0, slot)).or_default() += 1.0;
         }
         assert!(matches!(oor, Slices::Sparse(ref v) if v.len() == 9));
         assert_eq!(oor.drain(..).collect::<BTreeMap<_, _>>(), oor_expected);
 
-        let mut single_sparse = Slices::Sparse(vec![(5, 2)]);
-        single_sparse.inc(5);
-        single_sparse.inc(9);
+        let mut single_sparse = Slices::Sparse(vec![(5, 2.0)]);
+        single_sparse.inc(5, 1.0);
+        single_sparse.inc(9, 1.0);
         assert!(matches!(
             single_sparse,
-            Slices::Sparse(ref v) if v == &[(5, 3), (9, 1)]
+            Slices::Sparse(ref v) if v == &[(5, 3.0), (9, 1.0)]
         ));
         assert_eq!(
             single_sparse.drain(..).collect::<Vec<_>>(),
-            vec![(slice_id(0, 5), 3), (slice_id(0, 9), 1)]
+            vec![(slice_id(0, 5), 3.0), (slice_id(0, 9), 1.0)]
         );
     }
 
