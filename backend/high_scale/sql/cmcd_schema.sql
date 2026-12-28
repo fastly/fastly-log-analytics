@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS cmcd_projection_facts
     cmcd Map(String, String),
     country LowCardinality(String),
     asn Nullable(UInt32),
+    sample_prob Float64 DEFAULT 1,
     _cmcd_sid String MATERIALIZED cmcd['sid'],
     _cmcd_sid_h UInt64 MATERIALIZED cityHash64(cmcd['sid']),
     _cmcd_cid String MATERIALIZED cmcd['cid'],

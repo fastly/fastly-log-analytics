@@ -16,7 +16,11 @@ CREATE TABLE IF NOT EXISTS performance_minute_dimensions
     latency_sk_w Array(UInt32) CODEC(ZSTD(1)),
     semantic_version UInt8 DEFAULT 1,
     batch_id UUID,
-    publication_state Enum8('pending' = 1, 'visible' = 2)
+    publication_state Enum8('pending' = 1, 'visible' = 2),
+    w_requests Float64 DEFAULT 0,
+    w_latency_count Float64 DEFAULT 0,
+    w_latency_sum_ms Nullable(Float64) DEFAULT NULL,
+    latency_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1))
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_dimensions', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
@@ -43,6 +47,10 @@ CREATE TABLE IF NOT EXISTS performance_minute_dimensions_v2
     semantic_version UInt8 DEFAULT 1,
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2),
+    w_requests Float64 DEFAULT 0,
+    w_latency_count Float64 DEFAULT 0,
+    w_latency_sum_ms Nullable(Float64) DEFAULT NULL,
+    latency_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
     INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_dimensions_v2', '{replica}')
@@ -70,7 +78,18 @@ CREATE TABLE IF NOT EXISTS performance_minute_summary
     ttl_1m_1h UInt64 DEFAULT 0,
     ttl_1h_1d UInt64 DEFAULT 0,
     ttl_gt_1d UInt64 DEFAULT 0,
-    ttl_semantic_version UInt8 DEFAULT 0
+    ttl_semantic_version UInt8 DEFAULT 0,
+    w_component_count Float64 DEFAULT 0,
+    w_first_byte_count Float64 DEFAULT 0,
+    w_last_byte_count Float64 DEFAULT 0,
+    w_edge_processing_sum_ms Float64 DEFAULT 0,
+    w_origin_wait_sum_ms Float64 DEFAULT 0,
+    w_origin_download_sum_ms Float64 DEFAULT 0,
+    w_client_download_sum_ms Float64 DEFAULT 0,
+    w_ttl_lt_60s Float64 DEFAULT 0,
+    w_ttl_1m_1h Float64 DEFAULT 0,
+    w_ttl_1h_1d Float64 DEFAULT 0,
+    w_ttl_gt_1d Float64 DEFAULT 0
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_summary', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)

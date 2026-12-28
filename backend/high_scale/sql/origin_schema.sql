@@ -31,7 +31,21 @@ CREATE TABLE IF NOT EXISTS origin_minute_summary
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2),
     capture_v1 UInt32 DEFAULT 0,
-    semantic_version UInt8 DEFAULT 1
+    semantic_version UInt8 DEFAULT 1,
+    w_requests Float64 DEFAULT 0,
+    w_misses Float64 DEFAULT 0,
+    w_passes Float64 DEFAULT 0,
+    w_origin_5xx Float64 DEFAULT 0,
+    w_status_count Float64 DEFAULT 0,
+    w_origin_bytes Float64 DEFAULT 0,
+    w_latency_count Float64 DEFAULT 0,
+    w_ttlb_count Float64 DEFAULT 0,
+    w_overhead_count Float64 DEFAULT 0,
+    w_origin_bytes_count Float64 DEFAULT 0,
+    latency_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    ttlb_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    overhead_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    origin_bytes_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1))
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/origin_minute_summary', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
@@ -58,6 +72,11 @@ CREATE TABLE IF NOT EXISTS origin_minute_dimensions
     publication_state Enum8('pending' = 1, 'visible' = 2),
     capture_v1 UInt32 DEFAULT 0,
     semantic_version UInt8 DEFAULT 1,
+    w_requests Float64 DEFAULT 0,
+    w_origin_5xx Float64 DEFAULT 0,
+    w_origin_bytes Float64 DEFAULT 0,
+    w_latency_count Float64 DEFAULT 0,
+    latency_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
     INDEX idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/origin_minute_dimensions', '{replica}')

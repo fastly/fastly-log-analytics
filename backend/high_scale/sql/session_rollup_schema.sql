@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS session_gap_buckets
     b_min_ms SimpleAggregateFunction(min, Int64),
     b_max_ms SimpleAggregateFunction(max, Int64),
     b_reqs SimpleAggregateFunction(sum, UInt64),
+    w_b_reqs SimpleAggregateFunction(sum, Float64) DEFAULT 0,
     INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
 )
 ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{shard}/session_gap_buckets', '{replica}')
@@ -31,7 +32,8 @@ CREATE TABLE IF NOT EXISTS session_gap_buckets_settled_v1
     generation UInt64 CODEC(ZSTD(1)),
     b_min_ms Int64,
     b_max_ms Int64,
-    b_reqs UInt64
+    b_reqs UInt64,
+    w_b_reqs Float64 DEFAULT 0
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/session_gap_buckets_settled_v1', '{replica}')
 PARTITION BY toYYYYMMDD(gap_bucket)
@@ -48,7 +50,8 @@ CREATE TABLE IF NOT EXISTS session_gap_buckets_settled_v1_marker
     source_requests UInt64,
     batch_checksum UInt64,
     source_digest String,
-    built_at UInt64
+    built_at UInt64,
+    source_w_requests Float64 DEFAULT 0
 )
 ENGINE = ReplicatedReplacingMergeTree(generation)
 ('/clickhouse/tables/{shard}/session_gap_buckets_settled_v1_marker', '{replica}')

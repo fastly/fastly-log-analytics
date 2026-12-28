@@ -11,7 +11,11 @@ CREATE TABLE IF NOT EXISTS security_minute_dimensions
     impersonator_count UInt64,
     unverified_count UInt64,
     batch_id UUID,
-    publication_state Enum8('pending' = 1, 'visible' = 2)
+    publication_state Enum8('pending' = 1, 'visible' = 2),
+    w_requests Float64 DEFAULT 0,
+    w_verified_count Float64 DEFAULT 0,
+    w_impersonator_count Float64 DEFAULT 0,
+    w_unverified_count Float64 DEFAULT 0
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/security_minute_dimensions', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)

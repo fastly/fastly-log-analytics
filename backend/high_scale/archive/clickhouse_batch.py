@@ -39,6 +39,7 @@ from backend.core.clickhouse.constants import (
     PUBLICATION_HEARTBEAT_S,
     REQUEST_FACTS_V2_TABLE,
     request_facts_v2_dual_write_enabled,
+    weighted_rollups_write_enabled,
 )
 from backend.core.clickhouse.rowbinary import (
     _parse_ch_bool,
@@ -67,6 +68,7 @@ from backend.high_scale.request_facts_v2_migration import (
     _CF_UINT32_DEFAULT_ZERO,
     REQUEST_FACTS_V2_COLUMNS,
 )
+from backend.high_scale.sampling import canonical_sample_prob
 
 _MV_QUERY_FILES: dict[str, str] = {
     "request_insight_hourly_v2_mv": "request_schema.sql",
@@ -344,6 +346,256 @@ def _ensure_network_projection(client: HttpClickHouseClient, log: logging.Logger
         log.warning("Failed to add projection to network_minute_dimensions: %s", exc)
 
 
+_ROUND9_WEIGHTED_COLUMNS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
+    ("request_aggregates", (("w_request_count", "Float64 DEFAULT 0"),)),
+    ("request_aggregates_v2", (("w_request_count", "Float64 DEFAULT 0"),)),
+    ("request_aggregates_1h_v2", (("w_request_count", "Float64 DEFAULT 0"),)),
+    ("request_aggregates_1h_v2_marker", (("source_w_requests", "Float64 DEFAULT 0"),)),
+    (
+        "performance_minute_dimensions",
+        (
+            ("w_requests", "Float64 DEFAULT 0"),
+            ("w_latency_count", "Float64 DEFAULT 0"),
+            ("w_latency_sum_ms", "Nullable(Float64) DEFAULT NULL"),
+            ("latency_sk_wf", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+        ),
+    ),
+    (
+        "performance_minute_dimensions_v2",
+        (
+            ("w_requests", "Float64 DEFAULT 0"),
+            ("w_latency_count", "Float64 DEFAULT 0"),
+            ("w_latency_sum_ms", "Nullable(Float64) DEFAULT NULL"),
+            ("latency_sk_wf", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+        ),
+    ),
+    (
+        "performance_minute_summary",
+        (
+            ("w_component_count", "Float64 DEFAULT 0"),
+            ("w_first_byte_count", "Float64 DEFAULT 0"),
+            ("w_last_byte_count", "Float64 DEFAULT 0"),
+            ("w_edge_processing_sum_ms", "Float64 DEFAULT 0"),
+            ("w_origin_wait_sum_ms", "Float64 DEFAULT 0"),
+            ("w_origin_download_sum_ms", "Float64 DEFAULT 0"),
+            ("w_client_download_sum_ms", "Float64 DEFAULT 0"),
+            ("w_ttl_lt_60s", "Float64 DEFAULT 0"),
+            ("w_ttl_1m_1h", "Float64 DEFAULT 0"),
+            ("w_ttl_1h_1d", "Float64 DEFAULT 0"),
+            ("w_ttl_gt_1d", "Float64 DEFAULT 0"),
+        ),
+    ),
+    (
+        "origin_minute_summary",
+        (
+            ("w_requests", "Float64 DEFAULT 0"),
+            ("w_misses", "Float64 DEFAULT 0"),
+            ("w_passes", "Float64 DEFAULT 0"),
+            ("w_origin_5xx", "Float64 DEFAULT 0"),
+            ("w_status_count", "Float64 DEFAULT 0"),
+            ("w_origin_bytes", "Float64 DEFAULT 0"),
+            ("w_latency_count", "Float64 DEFAULT 0"),
+            ("w_ttlb_count", "Float64 DEFAULT 0"),
+            ("w_overhead_count", "Float64 DEFAULT 0"),
+            ("w_origin_bytes_count", "Float64 DEFAULT 0"),
+            ("latency_sk_wf", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+            ("ttlb_sk_wf", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+            ("overhead_sk_wf", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+            ("origin_bytes_sk_wf", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+        ),
+    ),
+    (
+        "origin_minute_dimensions",
+        (
+            ("w_requests", "Float64 DEFAULT 0"),
+            ("w_origin_5xx", "Float64 DEFAULT 0"),
+            ("w_origin_bytes", "Float64 DEFAULT 0"),
+            ("w_latency_count", "Float64 DEFAULT 0"),
+            ("latency_sk_wf", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+        ),
+    ),
+    (
+        "network_minute_dimensions",
+        (
+            ("w_requests", "Float64 DEFAULT 0"),
+            ("w_errors", "Float64 DEFAULT 0"),
+            ("w_tcp_rtt_count", "Float64 DEFAULT 0"),
+            ("w_ploss_count", "Float64 DEFAULT 0"),
+            ("w_bytes", "Float64 DEFAULT 0"),
+            ("w_cache_hits", "Float64 DEFAULT 0"),
+            ("w_cache_cacheable", "Float64 DEFAULT 0"),
+            ("w_delivery_rate_sum", "Float64 DEFAULT 0"),
+            ("w_delivery_rate_count", "Float64 DEFAULT 0"),
+            ("w_non_tq_count", "Float64 DEFAULT 0"),
+            ("w_retrans_pos_count", "Float64 DEFAULT 0"),
+            ("w_retrans_unverified_count", "Float64 DEFAULT 0"),
+            ("w_tcp_count", "Float64 DEFAULT 0"),
+            ("w_ttfb_count", "Float64 DEFAULT 0"),
+            ("w_tcp_rtt_sum", "Nullable(Float64) DEFAULT NULL"),
+            ("w_ploss_sum", "Nullable(Float64) DEFAULT NULL"),
+            ("tcp_rtt_sk_wf", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+            ("ttfb_sk_wf", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+            ("rtt_min_sk_wf", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+            ("rtt_cong_sk_wf", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+            ("rtt_var_sk_wf", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+            ("throughput_sk_wf", "Array(Float64) DEFAULT [] CODEC(ZSTD(1))"),
+        ),
+    ),
+    (
+        "value_minute_summary",
+        (
+            ("w_requests", "Float64 DEFAULT 0"),
+            ("w_hit_cnt", "Float64 DEFAULT 0"),
+            ("w_miss_cnt", "Float64 DEFAULT 0"),
+            ("w_pass_cnt", "Float64 DEFAULT 0"),
+            ("w_synth_cnt", "Float64 DEFAULT 0"),
+            ("w_origin_cnt", "Float64 DEFAULT 0"),
+            ("w_shield_hit", "Float64 DEFAULT 0"),
+            ("w_shield_cacheable", "Float64 DEFAULT 0"),
+            ("w_bandwidth_saved", "Float64 DEFAULT 0"),
+            ("w_total_bytes", "Float64 DEFAULT 0"),
+            ("w_sum_hit_elapsed", "Float64 DEFAULT 0"),
+            ("w_cnt_hit_elapsed", "Float64 DEFAULT 0"),
+            ("w_sum_miss_elapsed", "Float64 DEFAULT 0"),
+            ("w_cnt_miss_elapsed", "Float64 DEFAULT 0"),
+            ("w_waf_sample_cnt", "Float64 DEFAULT 0"),
+            ("w_waf_inspected", "Float64 DEFAULT 0"),
+            ("w_waf_blocked", "Float64 DEFAULT 0"),
+            ("w_waf_logged", "Float64 DEFAULT 0"),
+            ("w_waf_passed", "Float64 DEFAULT 0"),
+            ("w_waf_sig_cnt", "Float64 DEFAULT 0"),
+            ("w_proto_sample_cnt", "Float64 DEFAULT 0"),
+            ("w_http3_cnt", "Float64 DEFAULT 0"),
+            ("w_h2_cnt", "Float64 DEFAULT 0"),
+            ("w_h11_cnt", "Float64 DEFAULT 0"),
+            ("w_tls_sample_cnt", "Float64 DEFAULT 0"),
+            ("w_tls_cnt", "Float64 DEFAULT 0"),
+            ("w_ipv6_sample_cnt", "Float64 DEFAULT 0"),
+            ("w_ipv6_cnt", "Float64 DEFAULT 0"),
+            ("w_bot_requests", "Float64 DEFAULT 0"),
+            ("w_verified_bots", "Float64 DEFAULT 0"),
+            ("w_ua_cnt", "Float64 DEFAULT 0"),
+            ("w_elapsed_hist", "SimpleAggregateFunction(sumMap, Map(UInt16, Float64)) CODEC(ZSTD(1))"),
+        ),
+    ),
+    (
+        "cmcd_minute_summary",
+        (
+            ("w_events", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_bs_true_cnt", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_su_true_cnt", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_br_sum", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_br_cnt", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_bl_sum", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_bl_cnt", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_util_sum", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_util_cnt", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_bl_hist", "SimpleAggregateFunction(sumMap, Map(UInt16, Float64)) CODEC(ZSTD(1))"),
+            ("w_mtp_hist", "SimpleAggregateFunction(sumMap, Map(UInt16, Float64)) CODEC(ZSTD(1))"),
+        ),
+    ),
+    (
+        "cmcd_minute_dims",
+        (
+            ("w_request_count", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_bs_true_cnt", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_br_sum", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_br_cnt", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+        ),
+    ),
+    (
+        "cmcd_session_minute",
+        (
+            ("w_events", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_bs_true_cnt", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_br_sum_v", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_br_cnt_v", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_br_sum_all", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_br_cnt_all", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_bl_sum_v", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_bl_cnt_v", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_bl_sum_all", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_bl_cnt_all", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),
+            ("w_mtp_hist_v", "SimpleAggregateFunction(sumMap, Map(UInt16, Float64)) CODEC(ZSTD(1))"),
+            ("w_mtp_hist_all", "SimpleAggregateFunction(sumMap, Map(UInt16, Float64)) CODEC(ZSTD(1))"),
+        ),
+    ),
+    ("cmcd_projection_facts", (("sample_prob", "Float64 DEFAULT 1"),)),
+    (
+        "security_minute_dimensions",
+        (
+            ("w_requests", "Float64 DEFAULT 0"),
+            ("w_verified_count", "Float64 DEFAULT 0"),
+            ("w_impersonator_count", "Float64 DEFAULT 0"),
+            ("w_unverified_count", "Float64 DEFAULT 0"),
+        ),
+    ),
+    (
+        "assets_minute_dims",
+        (
+            ("w_requests", "Float64 DEFAULT 0"),
+            ("w_bytes", "Float64 DEFAULT 0"),
+            ("w_missing_ttl", "Float64 DEFAULT 0"),
+            ("w_missing_encoding", "Float64 DEFAULT 0"),
+        ),
+    ),
+    (
+        "assets_minute_hotspots",
+        (
+            ("w_requests", "Float64 DEFAULT 0"),
+            ("w_bytes", "Float64 DEFAULT 0"),
+            ("w_ttl_sum", "Float64 DEFAULT 0"),
+            ("w_ttl_count", "Float64 DEFAULT 0"),
+        ),
+    ),
+    ("session_gap_buckets", (("w_b_reqs", "SimpleAggregateFunction(sum, Float64) DEFAULT 0"),)),
+    ("session_gap_buckets_settled_v1", (("w_b_reqs", "Float64 DEFAULT 0"),)),
+    ("session_gap_buckets_settled_v1_marker", (("source_w_requests", "Float64 DEFAULT 0"),)),
+    (
+        "rum_vitals_aggregates",
+        (
+            ("w_event_count", "Float64 DEFAULT 0"),
+            ("w_value_sum", "Float64 DEFAULT 0"),
+        ),
+    ),
+    ("rum_error_aggregates", (("w_error_count", "Float64 DEFAULT 0"),)),
+)
+
+
+def _ensure_round9_weighted_columns(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    tables_sql = ", ".join(f"'{table}'" for table, _ in _ROUND9_WEIGHTED_COLUMNS)
+    try:
+        rows = (
+            client.execute(
+                f"SELECT table, name FROM system.columns WHERE database = currentDatabase() AND table IN ({tables_sql})"
+            )
+            or []
+        )
+    except Exception as exc:
+        log.warning("Failed to inspect Round 9 weighted rollup columns: %s", exc)
+        return
+    existing_by_table: dict[str, set[str]] = {}
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        table_name = str(row.get("table") or "")
+        col_name = str(row.get("name") or "")
+        if table_name and col_name:
+            existing_by_table.setdefault(table_name, set()).add(col_name)
+    for table, columns in _ROUND9_WEIGHTED_COLUMNS:
+        existing = existing_by_table.get(table)
+        if not existing:
+            continue
+        alters = [f"ADD COLUMN IF NOT EXISTS `{name}` {col_type}" for name, col_type in columns if name not in existing]
+        if not alters:
+            continue
+        try:
+            client.execute(f"ALTER TABLE {table} {', '.join(alters)}")
+            log.info("Added %d Round 9 weighted columns to %s", len(alters), table)
+        except Exception as exc:
+            log.warning("Failed to add Round 9 weighted columns to %s: %s", table, exc)
+
+
 # CREATE TABLE IF NOT EXISTS never reaches an installed table, so these are added to it when it has no value of its own.
 _UPGRADED_TABLE_SETTINGS = ("ttl_only_drop_parts", "min_bytes_for_wide_part", "merge_selector_base")
 
@@ -398,6 +650,7 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
     _ensure_performance_summary_ttl_columns(client, active_log)
     _ensure_network_dimension_columns(client, active_log)
     _ensure_network_projection(client, active_log)
+    _ensure_round9_weighted_columns(client, active_log)
     _ensure_table_settings(client, active_log)
     cf_specs = {**_SYSTEM_MATERIALIZED_CF_SPECS, **get_materialized_cf_specs()}
     try:
@@ -2363,6 +2616,7 @@ _DOMAIN_COLUMNS = {
         "cmcd",
         "country",
         "asn",
+        "sample_prob",
     ),
 }
 
@@ -2665,9 +2919,14 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
                 _validate_pre_encoded_derived(pre_encoded, "cmcd")
                 if not callable(getattr(self._client, "insert_rowbinary", None)):
                     raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded batches")
+                cmcd_columns = (
+                    list(_DOMAIN_COLUMNS["cmcd"])
+                    if weighted_rollups_write_enabled()
+                    else [col for col in _DOMAIN_COLUMNS["cmcd"] if col != "sample_prob"]
+                )
                 return _PreparedTableInsert(
                     table=table,
-                    columns=list(_DOMAIN_COLUMNS["cmcd"]),
+                    columns=cmcd_columns,
                     mapped_rows=None,
                     batch=batch,
                     batch_uuid=batch_uuid,
@@ -3033,6 +3292,7 @@ def _rows_for_domain(batch: HighScaleBatch, batch_uuid: str, *, direct_cf: bool 
                     _string_map({"cmcd": row.get("fields", row.get("cmcd"))}, "cmcd"),
                     _required_string(row, "country", default=""),
                     _optional_asn(row.get("asn")),
+                    canonical_sample_prob(row.get("sample_prob")),
                 )
             )
     return rows

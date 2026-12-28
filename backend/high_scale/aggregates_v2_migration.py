@@ -32,6 +32,7 @@ AGGREGATES_V2_COLUMNS = (
     "request_count",
     "batch_id",
     "publication_state",
+    "w_request_count",
 )
 _COLUMNS_SQL = ", ".join(AGGREGATES_V2_COLUMNS)
 # Stay inside the 30-day TTL on both request_aggregates and request_aggregates_v2.
@@ -51,7 +52,8 @@ _ROW_HASH_SQL = (
     "value, "
     "toString(batch_id), "
     "toString(publication_state), "
-    "request_count"
+    "request_count, "
+    "w_request_count"
     "))"
 )
 

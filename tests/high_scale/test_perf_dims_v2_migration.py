@@ -61,6 +61,7 @@ def _insert_perf_rows(
     for r in rows:
         sk_v = ", ".join(repr(float(v)) for v in r["latency_sk_v"])
         sk_w = ", ".join(str(int(w)) for w in r["latency_sk_w"])
+        sk_wf = ", ".join(repr(float(w)) for w in r.get("latency_sk_wf", []))
         tuples.append(
             f"('{r['service_id']}', toDateTime('{r['ts']}', 'UTC'), '{r['dimension']}', '{r['value']}', "
             f"{int(r['requests'])}, {int(r['latency_count'])}, "
@@ -68,7 +69,9 @@ def _insert_perf_rows(
             f"{_fmt_nullable(r.get('latency_p95_ms'))}, {_fmt_nullable(r.get('latency_p99_ms'))}, "
             f"{_fmt_nullable(r.get('latency_min_us'))}, {_fmt_nullable(r.get('latency_max_us'))}, "
             f"CAST([{sk_v}], 'Array(Float64)'), CAST([{sk_w}], 'Array(UInt32)'), "
-            f"{int(r.get('semantic_version', 2))}, toUUID('{r['batch_id']}'), '{r['publication_state']}')"
+            f"{int(r.get('semantic_version', 2))}, toUUID('{r['batch_id']}'), '{r['publication_state']}', "
+            f"{repr(float(r.get('w_requests', 0.0)))}, {repr(float(r.get('w_latency_count', 0.0)))}, "
+            f"{_fmt_nullable(r.get('w_latency_sum_ms'))}, CAST([{sk_wf}], 'Array(Float64)'))"
         )
     cols = ", ".join(mig.PERF_DIMS_V2_COLUMNS)
     db.query(f"INSERT INTO {table} ({cols}) VALUES {', '.join(tuples)}")
@@ -91,6 +94,10 @@ def _row(
     latency_max_us: float | None = 2500.0,
     latency_sk_v: list[float] | None = None,
     latency_sk_w: list[int] | None = None,
+    w_requests: float = 0.0,
+    w_latency_count: float = 0.0,
+    w_latency_sum_ms: float | None = None,
+    latency_sk_wf: list[float] | None = None,
     semantic_version: int = 2,
     publication_state: str = "visible",
 ) -> dict[str, Any]:
@@ -109,6 +116,10 @@ def _row(
         "latency_max_us": latency_max_us,
         "latency_sk_v": [1000.0, 2000.0] if latency_sk_v is None else latency_sk_v,
         "latency_sk_w": [6, 4] if latency_sk_w is None else latency_sk_w,
+        "w_requests": w_requests,
+        "w_latency_count": w_latency_count,
+        "w_latency_sum_ms": w_latency_sum_ms,
+        "latency_sk_wf": [] if latency_sk_wf is None else latency_sk_wf,
         "semantic_version": semantic_version,
         "batch_id": batch_id,
         "publication_state": publication_state,
@@ -247,6 +258,41 @@ def test_parity_audit_catches_sketch_and_null_vs_zero_and_missing_extra_buckets(
     assert by_service["svc-null"].diff_fields == ("row_hash_xor",)
     assert by_service["svc-miss"].kind == "missing_in_v2"
     assert by_service["svc-extra"].kind == "extra_in_v2"
+
+
+def test_parity_audit_catches_weighted_column_mismatches() -> None:
+    chdb = pytest.importorskip("chdb.session")
+    db = chdb.Session()
+    _create_tables(db)
+    client = _EmbeddedMigrationClient(db)
+
+    now = datetime(2026, 12, 23, 14, 0, tzinfo=UTC)
+    h1 = now - timedelta(hours=1)
+    ts1 = h1.strftime("%Y-%m-%d %H:05:00")
+
+    _insert_perf_rows(
+        db,
+        mig.SOURCE_TABLE,
+        [
+            _row("svc-w", ts1, "url", "/a", _B1, w_requests=10.5, w_latency_sum_ms=None, latency_sk_wf=[1.5, 2.5]),
+            _row("svc-wf", ts1, "url", "/b", _B1, w_requests=10.0, w_latency_sum_ms=25.0, latency_sk_wf=[1.5, 2.5]),
+        ],
+    )
+    _insert_perf_rows(
+        db,
+        mig.TARGET_TABLE,
+        [
+            _row("svc-w", ts1, "url", "/a", _B1, w_requests=10.5, w_latency_sum_ms=0.0, latency_sk_wf=[1.5, 2.5]),
+            _row("svc-wf", ts1, "url", "/b", _B1, w_requests=10.0, w_latency_sum_ms=25.0, latency_sk_wf=[1.5, 3.0]),
+        ],
+    )
+
+    parity = mig.verify_parity(client, start=h1, end=now, now=now, chunk_size="hour")
+    assert parity.ok is False
+    by_service = {m.service_id: m for m in parity.mismatches}
+    assert set(by_service) == {"svc-w", "svc-wf"}
+    assert by_service["svc-w"].diff_fields == ("row_hash_xor",)
+    assert by_service["svc-wf"].diff_fields == ("row_hash_xor",)
 
 
 def test_parity_audit_catches_duplicate_row_even_when_xor_cancels() -> None:

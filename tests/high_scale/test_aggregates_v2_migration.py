@@ -51,7 +51,8 @@ def _create_tables(db: Any) -> None:
             value String,
             request_count UInt64,
             batch_id UUID,
-            publication_state Enum8('pending' = 1, 'visible' = 2)
+            publication_state Enum8('pending' = 1, 'visible' = 2),
+            w_request_count Float64 DEFAULT 0
         )
         ENGINE = MergeTree
         PARTITION BY toYYYYMMDD(bucket_start)
@@ -69,6 +70,7 @@ def _create_tables(db: Any) -> None:
             request_count UInt64,
             batch_id UUID,
             publication_state Enum8('pending' = 1, 'visible' = 2),
+            w_request_count Float64 DEFAULT 0,
             INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
         )
         ENGINE = MergeTree
@@ -78,13 +80,13 @@ def _create_tables(db: Any) -> None:
     )
 
 
-def _insert_agg_rows(db: Any, table: str, rows: list[tuple[str, str, str, str, int, str, str]]) -> None:
+def _insert_agg_rows(db: Any, table: str, rows: list[tuple[Any, ...]]) -> None:
     values = ", ".join(
-        f"('{sid}', toDateTime('{ts}', 'UTC'), '{dim}', '{val}', {cnt}, toUUID('{bid}'), '{state}')"
-        for sid, ts, dim, val, cnt, bid, state in rows
+        f"('{row[0]}', toDateTime('{row[1]}', 'UTC'), '{row[2]}', '{row[3]}', {row[4]}, toUUID('{row[5]}'), '{row[6]}', {row[7] if len(row) > 7 else 0.0})"
+        for row in rows
     )
     db.query(
-        f"INSERT INTO {table} (service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) "
+        f"INSERT INTO {table} (service_id, bucket_start, dimension, value, request_count, batch_id, publication_state, w_request_count) "
         f"VALUES {values}"
     )
 
@@ -268,12 +270,36 @@ def test_parity_audit_catches_hash_only_mutation_with_identical_counts() -> None
         _insert_agg_rows(
             db,
             mig.SOURCE_TABLE,
-            [("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "visible")],
+            [("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "visible", 25.0)],
         )
         _insert_agg_rows(
             db,
             mig.TARGET_TABLE,
-            [("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "pending")],
+            [("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "pending", 25.0)],
+        )
+
+        parity = mig.verify_parity(client, start=h1, end=now, now=now, chunk_size="hour")
+        assert parity.ok is False
+        assert len(parity.mismatches) == 1
+        assert parity.mismatches[0].diff_fields == ("row_hash_xor",)
+
+
+def test_parity_audit_catches_w_request_count_mismatch() -> None:
+    with _isolated_chdb() as db:
+        client = _EmbeddedMigrationClient(db)
+
+        now = datetime(2026, 12, 23, 14, 0, tzinfo=UTC)
+        h1 = now - timedelta(hours=1)
+
+        _insert_agg_rows(
+            db,
+            mig.SOURCE_TABLE,
+            [("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "visible", 25.5)],
+        )
+        _insert_agg_rows(
+            db,
+            mig.TARGET_TABLE,
+            [("svc-a", h1.strftime("%Y-%m-%d %H:05:00"), "status", "200", 10, _B1, "visible", 25.0)],
         )
 
         parity = mig.verify_parity(client, start=h1, end=now, now=now, chunk_size="hour")

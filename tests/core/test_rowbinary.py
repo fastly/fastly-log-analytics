@@ -491,3 +491,130 @@ def test_high_scale_batch_publications_rowbinary_validation_and_chdb_roundtrip(t
             "updated_at": "2026-12-22T12:00:02.567000Z",
         },
     ]
+
+
+def test_round9_weighted_rowbinary_validation_and_chdb_roundtrip(tmp_path) -> None:
+    import json
+    from pathlib import Path
+
+    from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+
+    ts = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    bid = "01020304-0506-0708-090a-0b0c0d0e0f10"
+    assert can_encode_rowbinary("value_minute_summary", ["w_requests", "w_elapsed_hist"])
+    assert can_encode_rowbinary("cmcd_minute_summary", ["w_events", "w_bl_hist", "w_mtp_hist"])
+    assert can_encode_rowbinary("cmcd_session_minute", ["w_events", "w_mtp_hist_v", "w_mtp_hist_all"])
+    assert can_encode_rowbinary("network_minute_dimensions", ["w_tcp_rtt_sum", "w_ploss_sum", "tcp_rtt_sk_wf"])
+    assert can_encode_rowbinary("cmcd_projection_facts", ["sample_prob"])
+
+    with pytest.raises(ValueError, match="non-finite Float64"):
+        encode_rowbinary("value_minute_summary", ["w_elapsed_hist"], [({10: float("nan")},)])
+    with pytest.raises(ValueError, match="expected Map"):
+        encode_rowbinary("cmcd_minute_summary", ["w_bl_hist"], [([1.0],)])
+    with pytest.raises(ValueError, match="UInt16"):
+        encode_rowbinary("cmcd_session_minute", ["w_mtp_hist_v"], [({70000: 1.5},)])
+    with pytest.raises(ValueError, match="expected Float64"):
+        encode_rowbinary("cmcd_projection_facts", ["sample_prob"], [(True,)])
+    with pytest.raises(ValueError, match="expected Array"):
+        encode_rowbinary("network_minute_dimensions", ["throughput_sk_wf"], [("bad",)])
+
+    chdb_session = pytest.importorskip("chdb.session")
+    sql_root = Path(__file__).resolve().parents[2] / "backend/high_scale/sql"
+    db = chdb_session.Session()
+    try:
+        db_name = f"test_r9_rb_{uuid.uuid4().hex[:8]}"
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        for filename in ("value_schema.sql", "cmcd_rollup_schema.sql", "cmcd_schema.sql", "network_schema.sql"):
+            ddl = prepare_schema_sql((sql_root / filename).read_text("utf-8"), replicated=False)
+            cleaned = "\n".join(line for line in ddl.splitlines() if not line.lstrip().startswith("--"))
+            for stmt in cleaned.split(";"):
+                if stmt.strip():
+                    db.query(stmt.strip())
+
+        val_cols = [
+            "service_id",
+            "bucket_start",
+            "semantic_version",
+            "batch_id",
+            "publication_state",
+            "w_requests",
+            "w_elapsed_hist",
+        ]
+        val_rb = encode_rowbinary(
+            "value_minute_summary",
+            val_cols,
+            [
+                ("svc", ts, 1, bid, "visible", 2.5, {20: 1.25, 10: 2.5}),
+                ("svc", ts, 1, bid, "visible", 1.5, {10: 0.5, 30: 3.0}),
+            ],
+        )
+        p = tmp_path / "val.rb"
+        p.write_bytes(val_rb)
+        db.query(f"INSERT INTO value_minute_summary ({', '.join(val_cols)}) FROM INFILE '{p}' FORMAT RowBinary")
+        db.query("OPTIMIZE TABLE value_minute_summary FINAL")
+        val_got = json.loads(
+            str(db.query("SELECT w_requests, w_elapsed_hist FROM value_minute_summary", "JSONEachRow"))
+        )
+        assert val_got["w_requests"] == 4.0
+        assert {str(k): float(v) for k, v in val_got["w_elapsed_hist"].items()} == {"10": 3.0, "20": 1.25, "30": 3.0}
+
+        cmcd_cols = [
+            "service_id",
+            "bucket_start",
+            "ot",
+            "semantic_version",
+            "batch_id",
+            "publication_state",
+            "w_events",
+            "w_bl_hist",
+            "w_mtp_hist",
+        ]
+        cmcd_rb = encode_rowbinary(
+            "cmcd_minute_summary",
+            cmcd_cols,
+            [("svc", ts, "v", 1, bid, "visible", 4.5, {5: 2.5}, {7: 1.75})],
+        )
+        p2 = tmp_path / "cmcd.rb"
+        p2.write_bytes(cmcd_rb)
+        db.query(f"INSERT INTO cmcd_minute_summary ({', '.join(cmcd_cols)}) FROM INFILE '{p2}' FORMAT RowBinary")
+        cmcd_got = json.loads(
+            str(db.query("SELECT w_events, w_bl_hist, w_mtp_hist FROM cmcd_minute_summary", "JSONEachRow"))
+        )
+        assert cmcd_got["w_events"] == 4.5
+        assert {str(k): float(v) for k, v in cmcd_got["w_bl_hist"].items()} == {"5": 2.5}
+        assert {str(k): float(v) for k, v in cmcd_got["w_mtp_hist"].items()} == {"7": 1.75}
+
+        net_cols = [
+            "service_id",
+            "bucket_start",
+            "dimension",
+            "value",
+            "c_speed",
+            "requests",
+            "batch_id",
+            "publication_state",
+            "w_requests",
+            "w_tcp_rtt_sum",
+            "w_ploss_sum",
+            "tcp_rtt_sk_wf",
+        ]
+        net_rb = encode_rowbinary(
+            "network_minute_dimensions",
+            net_cols,
+            [("svc", ts, "pop", "JFK", "B", 2, bid, "visible", 8.5, None, 0.25, [4.0, 4.5])],
+        )
+        p3 = tmp_path / "net.rb"
+        p3.write_bytes(net_rb)
+        db.query(f"INSERT INTO network_minute_dimensions ({', '.join(net_cols)}) FROM INFILE '{p3}' FORMAT RowBinary")
+        net_got = json.loads(
+            str(
+                db.query(
+                    "SELECT w_requests, w_tcp_rtt_sum, w_ploss_sum, tcp_rtt_sk_wf FROM network_minute_dimensions",
+                    "JSONEachRow",
+                )
+            )
+        )
+        assert net_got == {"w_requests": 8.5, "w_tcp_rtt_sum": None, "w_ploss_sum": 0.25, "tcp_rtt_sk_wf": [4, 4.5]}
+    finally:
+        db.close()

@@ -143,6 +143,7 @@ CREATE TABLE IF NOT EXISTS request_aggregates
     request_count UInt64,
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2),
+    w_request_count Float64 DEFAULT 0,
     PROJECTION proj_by_dimension
     (
         SELECT
@@ -180,6 +181,7 @@ CREATE TABLE IF NOT EXISTS request_aggregates_v2
     request_count UInt64,
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2),
+    w_request_count Float64 DEFAULT 0,
     INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_v2', '{replica}')
@@ -200,7 +202,8 @@ CREATE TABLE IF NOT EXISTS request_aggregates_1h_v2
     dimension LowCardinality(String),
     value String CODEC(ZSTD(1)),
     request_count UInt64,
-    generation UInt64 CODEC(ZSTD(1))
+    generation UInt64 CODEC(ZSTD(1)),
+    w_request_count Float64 DEFAULT 0
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_1h_v2', '{replica}')
 PARTITION BY toYYYYMM(bucket_start)
@@ -215,7 +218,8 @@ CREATE TABLE IF NOT EXISTS request_aggregates_1h_v2_marker
     source_digest String,
     source_rows UInt64,
     source_requests UInt64,
-    built_at UInt64
+    built_at UInt64,
+    source_w_requests Float64 DEFAULT 0
 )
 ENGINE = ReplicatedReplacingMergeTree(generation)
 ('/clickhouse/tables/{shard}/request_aggregates_1h_v2_marker', '{replica}')

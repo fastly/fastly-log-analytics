@@ -21,6 +21,17 @@ CREATE TABLE IF NOT EXISTS cmcd_minute_summary
     util_cnt SimpleAggregateFunction(sum, UInt64),
     bl_hist SimpleAggregateFunction(sumMap, Map(UInt16, UInt64)) CODEC(ZSTD(1)),
     mtp_hist SimpleAggregateFunction(sumMap, Map(UInt16, UInt64)) CODEC(ZSTD(1)),
+    w_events SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_bs_true_cnt SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_su_true_cnt SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_br_sum SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_br_cnt SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_bl_sum SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_bl_cnt SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_util_sum SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_util_cnt SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_bl_hist SimpleAggregateFunction(sumMap, Map(UInt16, Float64)) CODEC(ZSTD(1)),
+    w_mtp_hist SimpleAggregateFunction(sumMap, Map(UInt16, Float64)) CODEC(ZSTD(1)),
     INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
 )
 ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{shard}/cmcd_minute_summary', '{replica}')
@@ -42,6 +53,10 @@ CREATE TABLE IF NOT EXISTS cmcd_minute_dims
     bs_true_cnt SimpleAggregateFunction(sum, UInt64),
     br_sum SimpleAggregateFunction(sum, Float64),
     br_cnt SimpleAggregateFunction(sum, UInt64),
+    w_request_count SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_bs_true_cnt SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_br_sum SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_br_cnt SimpleAggregateFunction(sum, Float64) DEFAULT 0,
     INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
 )
 ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{shard}/cmcd_minute_dims', '{replica}')
@@ -78,6 +93,18 @@ CREATE TABLE IF NOT EXISTS cmcd_session_minute
     bl_cnt_all SimpleAggregateFunction(sum, UInt64),
     mtp_hist_v SimpleAggregateFunction(sumMap, Map(UInt16, UInt64)) CODEC(ZSTD(1)),
     mtp_hist_all SimpleAggregateFunction(sumMap, Map(UInt16, UInt64)) CODEC(ZSTD(1)),
+    w_events SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_bs_true_cnt SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_br_sum_v SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_br_cnt_v SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_br_sum_all SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_br_cnt_all SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_bl_sum_v SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_bl_cnt_v SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_bl_sum_all SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_bl_cnt_all SimpleAggregateFunction(sum, Float64) DEFAULT 0,
+    w_mtp_hist_v SimpleAggregateFunction(sumMap, Map(UInt16, Float64)) CODEC(ZSTD(1)),
+    w_mtp_hist_all SimpleAggregateFunction(sumMap, Map(UInt16, Float64)) CODEC(ZSTD(1)),
     INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
 )
 ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{shard}/cmcd_session_minute', '{replica}')
