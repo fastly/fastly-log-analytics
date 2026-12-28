@@ -63,6 +63,7 @@ DEFAULT_SKIP_RECENT_BUCKETS = 4
 _STALE_GEN_GRACE_MS = 600_000
 _UINT64_MASK = (1 << 64) - 1
 _SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_ROLLUP_QUERY_SETTINGS: dict[str, str] = {"max_execution_time": "120"}
 
 
 class _SettledSessionClient(Protocol):
@@ -383,12 +384,14 @@ def has_unpublished_batch_in_bucket(
     b_start = _bucket_utc(bucket_start)
     fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
     rows = (
-        client.execute(
+        _execute_with_optional_settings(
+            client,
             f"SELECT 1 AS found FROM {SESSION_GAP_BUCKETS_TABLE} "
             "WHERE service_id={service_id:String} "
             "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
             f"AND NOT (publication_state='visible' AND {fence}) LIMIT 1",
             {"service_id": service_id, "b_start": b_start},
+            _ROLLUP_QUERY_SETTINGS,
         )
         or []
     )
@@ -406,7 +409,8 @@ def bucket_coverage_matches_agg(
     agg_table = request_aggregates_read_table()
     agg_fence = visible_publication_fence_sql("request_aggregate")
     rows = (
-        client.execute(
+        _execute_with_optional_settings(
+            client,
             "SELECT "
             "toUInt64(ifNull(("
             f"SELECT sum(b_reqs) FROM {SESSION_GAP_BUCKETS_TABLE} "
@@ -422,6 +426,7 @@ def bucket_coverage_matches_agg(
             f"AND dimension = 'status' AND {agg_fence}"
             "), 0)) AS agg_reqs",
             {"service_id": service_id, "b_start": b_start, "b_end": b_end},
+            _ROLLUP_QUERY_SETTINGS,
         )
         or []
     )
@@ -538,7 +543,8 @@ def compact_settled_session_bucket(
             {"insert_deduplication_token": token, "max_execution_time": "120"},
         )
         verify_rows = (
-            client.execute(
+            _execute_with_optional_settings(
+                client,
                 "SELECT count() AS settled_rows, "
                 "toUInt64(sum(b_reqs)) AS settled_reqs, "
                 "toFloat64(sum(w_b_reqs)) AS settled_w_reqs, "
@@ -549,6 +555,7 @@ def compact_settled_session_bucket(
                 "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
                 "AND generation={generation:UInt64}",
                 {"service_id": service_id, "b_start": b_start, "generation": generation},
+                _ROLLUP_QUERY_SETTINGS,
             )
             or []
         )
@@ -717,7 +724,8 @@ def list_candidate_buckets(
     end = newest + timedelta(seconds=_GAP_BUCKET_SECONDS)
     agg_table = request_aggregates_read_table()
     rows = (
-        client.execute(
+        _execute_with_optional_settings(
+            client,
             "SELECT DISTINCT gap_bucket FROM ("
             f"SELECT gap_bucket FROM {SESSION_GAP_BUCKETS_TABLE} "
             "WHERE service_id={service_id:String} "
@@ -732,6 +740,7 @@ def list_candidate_buckets(
             "AND dimension = 'status'"
             ") ORDER BY gap_bucket DESC",
             {"service_id": service_id, "start": oldest, "end": end},
+            _ROLLUP_QUERY_SETTINGS,
         )
         or []
     )
@@ -748,6 +757,7 @@ def backfill_settled_sessions(
     max_buckets: int | None = None,
     apply: bool = False,
     now: datetime | None = None,
+    verify_clean: bool = False,
 ) -> SettledSessionBackfillReport:
     """Audit (and with ``apply=True`` compact) ``session_gap_buckets_settled_v1`` for one service."""
     _validate_service_id(service_id)
@@ -779,7 +789,15 @@ def backfill_settled_sessions(
                 current,
                 settle_grace_seconds,
                 skip_recent_buckets=skip_recent_buckets,
-            ) or has_unpublished_batch_in_bucket(client, service_id, bucket):
+            ):
+                report.open_or_unpublished.append(bucket)
+                continue
+            if apply and not verify_clean:
+                marker = get_settled_session_marker(client, service_id, bucket)
+                if marker is not None and get_session_bucket_dirty_at(client, service_id, bucket) < marker.built_at:
+                    report.settled.append(bucket)
+                    continue
+            if has_unpublished_batch_in_bucket(client, service_id, bucket):
                 report.open_or_unpublished.append(bucket)
                 continue
             if not bucket_coverage_matches_agg(client, service_id, bucket):

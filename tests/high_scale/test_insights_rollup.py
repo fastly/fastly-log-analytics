@@ -743,6 +743,34 @@ def test_plan_hours_chunks_46h_and_repair_insert_sets_max_execution_time() -> No
     assert "insert_deduplication_token" in marker_settings
 
 
+def test_plan_and_checksum_queries_set_max_execution_time_when_supported() -> None:
+    seen: list[tuple[str, dict[str, str] | None]] = []
+
+    class _SettingsClient:
+        def execute(
+            self, sql: str, params: dict | None = None, *, settings: dict[str, str] | None = None
+        ) -> list[dict]:
+            del params
+            seen.append((sql, settings))
+            if "AS built_at" in sql:
+                return [
+                    {"hour": _HOUR.isoformat(), "batch_id": _A, "shape": s, "row_count": 1, "built_at": 5}
+                    for s in ROLLUP_SHAPES
+                ]
+            if "FROM request_aggregates_1h_v2_dirty" in sql:
+                return [{"hour": _HOUR.isoformat(), "dirty_at": 1}]
+            return []
+
+    c = _SettingsClient()
+    rollup_backfill.plan_hour(c, "svc-1", _HOUR)
+    rollup_backfill.plan_hours(c, "svc-1", [_HOUR])
+    rollup_backfill.source_batch_checksum(c, "svc-1", _HOUR, _A)
+    rollup_backfill.source_batch_checksums(c, "svc-1", _HOUR, [_A, "00000000-0000-0000-0000-000000000002"])
+    plan_queries = [(sql, st) for sql, st in seen if "FROM request_aggregates_1h_v2_dirty" not in sql]
+    assert len(plan_queries) == 7
+    assert all(st == {"max_execution_time": "120"} for _, st in plan_queries)
+
+
 def test_effective_rollup_query_avoids_effective_view_and_matches_chdb_semantics() -> None:
     chunk_sql = rollup_backfill._effective_rollup_query_sql(
         "range_start", "range_end", include_hour=True, include_built_at=True

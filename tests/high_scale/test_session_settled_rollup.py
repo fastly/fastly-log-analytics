@@ -240,6 +240,7 @@ def test_static_ddl_allowlist_and_prepare_schema_sql() -> None:
             ("b_min_ms", "Int64"),
             ("b_max_ms", "Int64"),
             ("b_reqs", "UInt64"),
+            ("w_b_reqs", "Float64"),
         ]
         table_meta = json.loads(
             str(
@@ -476,6 +477,33 @@ def test_digest_passes_external_group_by_settings_and_backfill_isolates_bucket_e
         assert b_good in report.compacted
         assert session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b_good) is not None
         assert any("ClickHouse timeout" in rec.getMessage() for rec in caplog.records)
+
+        # verify_rows runs with max_execution_time=120 when client accepts settings.
+        client.calls.clear()
+        client.settings_log.clear()
+        res_verify = session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, b_bad, now=now)
+        assert res_verify.status == "compacted"
+        verify_idx = next(
+            i
+            for i, q in enumerate(client.calls)
+            if f"FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE}" in q and "settled_reqs" in q
+        )
+        assert client.settings_log[verify_idx] == {"max_execution_time": "120"}
+
+        # backfill_settled_sessions(apply=True) skips digest scans for clean sealed buckets by default.
+        client.calls.clear()
+        skipped = session_settled_rollup.backfill_settled_sessions(client, _SERVICE_ID, days=1, apply=True, now=now)
+        assert b_good in skipped.settled and b_bad in skipped.settled
+        assert not any("groupBitXor" in q for q in client.calls)
+        assert not any("LIMIT 1" in q for q in client.calls)
+
+        # verify_clean=True forces full digest verification again.
+        client.calls.clear()
+        checked = session_settled_rollup.backfill_settled_sessions(
+            client, _SERVICE_ID, days=1, apply=True, now=now, verify_clean=True
+        )
+        assert b_good in checked.settled and b_bad in checked.settled
+        assert any("groupBitXor" in q for q in client.calls)
 
 
 def test_invalidation_hooks_and_missing_table_rolling_deploy() -> None:

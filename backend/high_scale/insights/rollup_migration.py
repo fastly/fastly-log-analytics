@@ -432,6 +432,20 @@ class RollupMigrationWorker:
         self.owner = owner
         self.config = config or MigrationConfig.from_environment()
         self.clock = clock
+        self._failure_lock = threading.Lock()
+        self._failure_counts: dict[tuple[str, str], int] = {}
+
+    def _record_failure_backoff(self, service_id: str) -> tuple[int, float]:
+        key = (service_id, MIGRATION_ID)
+        with self._failure_lock:
+            count = self._failure_counts.get(key, 0) + 1
+            self._failure_counts[key] = count
+        cap = max(self.config.interval_seconds, 1800.0)
+        return count, min(cap, self.config.interval_seconds * (2 ** min(count - 1, 5)))
+
+    def _reset_failure_backoff(self, service_id: str) -> None:
+        with self._failure_lock:
+            self._failure_counts.pop((service_id, MIGRATION_ID), None)
 
     def run_once(self) -> dict[str, MigrationRunResult]:
         results: dict[str, MigrationRunResult] = {}
@@ -565,6 +579,7 @@ class RollupMigrationWorker:
                 raise StaleFrontierError("request settled frontier changed before Insights migration state save")
             guard.fence()
             self.store.save(guard.lease, released)
+            self._reset_failure_backoff(service_id)
             guard.stop()
             _publish_status(released, run_hours_scanned=scanned, run_hours_changed=changed)
             _logger.info(
@@ -632,12 +647,14 @@ class RollupMigrationWorker:
             )
         except Exception as exc:
             guard.stop()
+            failure_count, backoff_seconds = self._record_failure_backoff(service_id)
+            retry_base = max(now, self.clock())
             try:
                 guard.fence()
                 self.store.fail(
                     guard.lease,
                     error_kind=type(exc).__name__,
-                    next_run_at=now + timedelta(seconds=self.config.interval_seconds),
+                    next_run_at=retry_base + timedelta(seconds=backoff_seconds),
                 )
             except LeaseLostError:
                 pass
@@ -649,6 +666,8 @@ class RollupMigrationWorker:
                 service_id=service_id,
                 migration_id=MIGRATION_ID,
                 duration_ms=round((time.monotonic() - started) * 1000, 1),
+                failure_count=failure_count,
+                retry_in_seconds=round(backoff_seconds, 1),
                 error_kind=type(exc).__name__,
                 error_message=redact_error_text(exc)[:500],
             )

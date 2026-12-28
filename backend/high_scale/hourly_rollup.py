@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
+import logging
 import re
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -29,6 +31,21 @@ from backend.high_scale._common import (
     visible_rollup_publication_fence_sql,
 )
 from backend.utils.date_utils import floor_utc_hour
+
+logger = logging.getLogger(__name__)
+_ROLLUP_QUERY_SETTINGS: dict[str, str] = {"max_execution_time": "120"}
+
+
+def _execute_with_optional_settings(
+    client: Any,
+    sql: str,
+    params: dict[str, Any],
+    settings: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    if "settings" in inspect.signature(client.execute).parameters:
+        return client.execute(sql, params, settings=dict(settings))
+    return client.execute(sql, params)
+
 
 HOURLY_V2_TABLE = "request_aggregates_1h_v2"
 HOURLY_V2_MARKER_TABLE = "request_aggregates_1h_v2_marker"
@@ -241,7 +258,8 @@ def compute_hour_digest(client: _RollupClient, service_id: str, hour_start: date
     h_end = h_start + timedelta(hours=1)
     fence = visible_publication_fence_sql(_ROLLUP_DOMAIN)
     rows = (
-        client.execute(
+        _execute_with_optional_settings(
+            client,
             "SELECT count() AS source_rows, "
             "sum(request_count) AS total_requests, "
             "sumIf(request_count, dimension = 'status') AS status_requests, "
@@ -258,6 +276,7 @@ def compute_hour_digest(client: _RollupClient, service_id: str, hour_start: date
             "AND bucket_start < {h_end:DateTime64(3)} "
             f"AND {fence}",
             {"service_id": service_id, "h_start": h_start, "h_end": h_end},
+            _ROLLUP_QUERY_SETTINGS,
         )
         or []
     )
@@ -287,7 +306,8 @@ def has_unpublished_batch_in_hour(client: _RollupClient, service_id: str, hour_s
         unpublished if unpublished is not None else f"NOT ({visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)})"
     )
     rows = (
-        client.execute(
+        _execute_with_optional_settings(
+            client,
             f"SELECT 1 AS found FROM {request_aggregates_read_table()} "
             "WHERE service_id={service_id:String} "
             f"AND dimension IN {ROLLUP_HOUR_DIMENSIONS} "
@@ -295,6 +315,7 @@ def has_unpublished_batch_in_hour(client: _RollupClient, service_id: str, hour_s
             "AND bucket_start < {h_end:DateTime64(3)} "
             f"AND ({predicate}) LIMIT 1",
             {"service_id": service_id, "h_start": h_start, "h_end": h_end, "rollup_domain": _ROLLUP_DOMAIN},
+            _ROLLUP_QUERY_SETTINGS,
         )
         or []
     )
@@ -364,7 +385,8 @@ def build_hour(
 
     if before.source_rows > 0:
         fence = visible_publication_fence_sql(_ROLLUP_DOMAIN)
-        client.execute(
+        _execute_with_optional_settings(
+            client,
             f"INSERT INTO {HOURLY_V2_TABLE} "
             "(service_id, bucket_start, dimension, value, request_count, w_request_count, generation) "
             "SELECT service_id, toStartOfHour(bucket_start) AS hour_start, dimension, value, "
@@ -383,9 +405,11 @@ def build_hour(
                 "h_end": h_end,
                 "generation": generation,
             },
+            _ROLLUP_QUERY_SETTINGS,
         )
         verify_rows = (
-            client.execute(
+            _execute_with_optional_settings(
+                client,
                 "SELECT sum(request_count) AS status_requests, "
                 "sum(w_request_count) AS status_w_requests "
                 f"FROM {HOURLY_V2_TABLE} "
@@ -394,6 +418,7 @@ def build_hour(
                 "AND bucket_start=toDateTime({h_start:DateTime64(3, 'UTC')}) "
                 "AND generation={generation:UInt64}",
                 {"service_id": service_id, "h_start": h_start, "generation": generation},
+                _ROLLUP_QUERY_SETTINGS,
             )
             or []
         )
@@ -449,12 +474,14 @@ def list_candidate_hours(
     start = _hour_utc(current - timedelta(days=clamped_days))
     end = _hour_utc(current) + timedelta(hours=1)
     rows = (
-        client.execute(
+        _execute_with_optional_settings(
+            client,
             f"SELECT DISTINCT toStartOfHour(bucket_start) AS hour FROM {request_aggregates_read_table()} "
             "WHERE service_id={service_id:String} AND dimension='status' "
             "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
-            "ORDER BY hour ASC",
+            "ORDER BY hour DESC",
             {"service_id": service_id, "start": start, "end": end},
+            _ROLLUP_QUERY_SETTINGS,
         )
         or []
     )
@@ -476,50 +503,61 @@ def backfill_service(
     apply: bool = False,
     now: datetime | None = None,
     settle_grace_seconds: int = DEFAULT_SETTLE_GRACE_SECONDS,
+    verify_clean: bool = False,
 ) -> BackfillReport:
     """Audit (and with ``apply=True`` populate) ``request_aggregates_1h_v2`` for one service."""
     _validate_service_id(service_id)
     current = _now_utc(now)
     report = BackfillReport(service_id=service_id, applied=apply)
     for hour in list_candidate_hours(client, service_id, days=days, now=current):
-        if not _within_source_ttl(hour, current):
-            marker = get_hour_marker(client, service_id, hour)
-            if marker is not None:
-                report.sealed.append(hour)
-            else:
-                report.skipped_ttl.append(hour)
-            continue
-        if not _hour_settled(hour, current, settle_grace_seconds) or has_unpublished_batch_in_hour(
-            client, service_id, hour
-        ):
-            report.open_or_unpublished.append(hour)
-            continue
-        if apply:
-            res = build_hour(
-                client,
-                service_id,
-                hour,
-                now=current,
-                settle_grace_seconds=settle_grace_seconds,
-            )
-            if res.status == "clean":
-                report.sealed.append(hour)
-            elif res.status == "rebuilt":
-                report.rebuilt.append(hour)
-            elif res.status in {"open", "unpublished"}:
+        try:
+            if not _within_source_ttl(hour, current):
+                marker = get_hour_marker(client, service_id, hour)
+                if marker is not None:
+                    report.sealed.append(hour)
+                else:
+                    report.skipped_ttl.append(hour)
+                continue
+            if not _hour_settled(hour, current, settle_grace_seconds):
                 report.open_or_unpublished.append(hour)
+                continue
+            if apply and not verify_clean:
+                marker = get_hour_marker(client, service_id, hour)
+                if marker is not None and get_hour_dirty_at(client, service_id, hour) < marker.built_at:
+                    report.sealed.append(hour)
+                    continue
+            if has_unpublished_batch_in_hour(client, service_id, hour):
+                report.open_or_unpublished.append(hour)
+                continue
+            if apply:
+                res = build_hour(
+                    client,
+                    service_id,
+                    hour,
+                    now=current,
+                    settle_grace_seconds=settle_grace_seconds,
+                )
+                if res.status == "clean":
+                    report.sealed.append(hour)
+                elif res.status == "rebuilt":
+                    report.rebuilt.append(hour)
+                elif res.status in {"open", "unpublished"}:
+                    report.open_or_unpublished.append(hour)
+                else:
+                    report.aborted.append(hour)
+                continue
+            marker = get_hour_marker(client, service_id, hour)
+            dirty_at = get_hour_dirty_at(client, service_id, hour)
+            digest = compute_hour_digest(client, service_id, hour)
+            if marker is not None and dirty_at >= marker.built_at:
+                report.dirty.append(hour)
+            elif marker is None or marker.source_digest != digest.digest:
+                report.stale.append(hour)
             else:
-                report.aborted.append(hour)
-            continue
-        marker = get_hour_marker(client, service_id, hour)
-        dirty_at = get_hour_dirty_at(client, service_id, hour)
-        digest = compute_hour_digest(client, service_id, hour)
-        if marker is not None and dirty_at >= marker.built_at:
-            report.dirty.append(hour)
-        elif marker is None or marker.source_digest != digest.digest:
-            report.stale.append(hour)
-        else:
-            report.sealed.append(hour)
+                report.sealed.append(hour)
+        except Exception as exc:
+            logger.warning("hourly rollup hour %s failed for %s: %s", hour.isoformat(), service_id, exc)
+            report.aborted.append(hour)
     return report
 
 

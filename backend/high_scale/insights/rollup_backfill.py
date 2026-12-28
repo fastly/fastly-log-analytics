@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import logging
 import re
 import sys
@@ -46,6 +47,18 @@ ROLLUP_REPAIR_MARKER_TABLE = "request_insight_hourly_v2_repair_marker"
 MAX_DAYS = 30
 MAX_BATCH_SIZE = 500
 _SERVICE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_PLAN_SETTINGS: dict[str, str] = {"max_execution_time": "120"}
+
+
+def _execute_with_optional_settings(
+    client: Any,
+    sql: str,
+    params: dict[str, Any],
+    settings: Mapping[str, str],
+) -> list[dict]:
+    if "settings" in inspect.signature(client.execute).parameters:
+        return client.execute(sql, params, settings=dict(settings))
+    return client.execute(sql, params)
 
 
 def _hour_range(column: str) -> str:
@@ -196,15 +209,19 @@ def _effective_rollup_query_sql(
 def plan_hour(client: _Client, service_id: str, hour: datetime, *, table: str | None = None) -> HourPlan:
     target = request_facts_read_table() if table is None else table
     params = {"service_id": service_id, "hour_start": hour, "hour_end": hour + timedelta(hours=1)}
-    raw_rows = client.execute(
+    raw_rows = _execute_with_optional_settings(
+        client,
         "SELECT toString(batch_id) AS batch_id, count() AS row_count, "
         f"{_source_checksum_sql(table=target)} AS source_checksum FROM {target} "
         f"WHERE {_hour_range('event_timestamp')} GROUP BY batch_id",
         params,
+        _PLAN_SETTINGS,
     )
-    rollup_rows = client.execute(
+    rollup_rows = _execute_with_optional_settings(
+        client,
         _effective_rollup_query_sql("hour_start", "hour_end", include_hour=False, include_built_at=False),
         params,
+        _PLAN_SETTINGS,
     )
     return _plan_from_rows(hour, raw_rows, rollup_rows)
 
@@ -213,7 +230,8 @@ def source_batch_checksum(
     client: _Client, service_id: str, hour: datetime, batch_id: str, *, table: str | None = None
 ) -> str:
     target = request_facts_read_table() if table is None else table
-    rows = client.execute(
+    rows = _execute_with_optional_settings(
+        client,
         "SELECT "
         f"{_source_checksum_sql(table=target)} AS source_checksum FROM {target} "
         f"WHERE {_hour_range('event_timestamp')} AND batch_id=toUUID({{batch_id:String}}) "
@@ -224,6 +242,7 @@ def source_batch_checksum(
             "hour_end": hour + timedelta(hours=1),
             "batch_id": str(UUID(batch_id)),
         },
+        _PLAN_SETTINGS,
     )
     return str(rows[0]["source_checksum"]) if rows else "absent"
 
@@ -252,12 +271,14 @@ def source_batch_checksums(
     for idx, bid in enumerate(normalized):
         params[f"batch_id_{idx}"] = bid
         placeholders.append(f"toUUID({{batch_id_{idx}:String}})")
-    rows = client.execute(
+    rows = _execute_with_optional_settings(
+        client,
         f"SELECT toString(batch_id) AS batch_id_str, {_source_checksum_sql(table=target)} AS source_checksum "
         f"FROM {target} "
         f"WHERE {_hour_range('event_timestamp')} AND batch_id IN ({', '.join(placeholders)}) "
         "GROUP BY batch_id",
         params,
+        _PLAN_SETTINGS,
     )
     found = {str(row["batch_id_str"]): str(row["source_checksum"]) for row in rows}
     return {bid: found.get(bid, "absent") for bid in normalized}
@@ -347,7 +368,8 @@ def _plan_chunk(
         "service_id": service_id,
         **rollup_range_params,
     }
-    rollup_rows = client.execute(
+    rollup_rows = _execute_with_optional_settings(
+        client,
         _effective_rollup_query_sql(
             "range_start",
             "range_end",
@@ -357,6 +379,7 @@ def _plan_chunk(
             base_bucket_filter_sql=b_rollup_filter,
         ),
         chunk_params,
+        _PLAN_SETTINGS,
     )
     rolled_by_hour: dict[datetime, list[dict]] = {}
     built_at_by_hour: dict[datetime, int] = {}
@@ -381,11 +404,13 @@ def _plan_chunk(
     ]
     if candidate_hours:
         stage1_filter, stage1_range_params = _hour_ranges_sql(candidate_hours, "event_timestamp")
-        stage1_rows = client.execute(
+        stage1_rows = _execute_with_optional_settings(
+            client,
             "SELECT toStartOfHour(event_timestamp) AS hour, toString(batch_id) AS batch_id, count() AS row_count "
             f"FROM {target} WHERE service_id={{service_id:String}} AND {stage1_filter} "
             "GROUP BY hour, batch_id",
             {"service_id": service_id, **stage1_range_params},
+            _PLAN_SETTINGS,
         )
         stage1_by_hour: dict[datetime, list[dict]] = {}
         for row in stage1_rows:
@@ -412,12 +437,14 @@ def _plan_chunk(
     unchecked_hours = [hour for hour in chunk if hour not in plans_by_hour]
     if unchecked_hours:
         stage2_filter, stage2_range_params = _hour_ranges_sql(unchecked_hours, "event_timestamp")
-        raw_rows = client.execute(
+        raw_rows = _execute_with_optional_settings(
+            client,
             "SELECT toStartOfHour(event_timestamp) AS hour, toString(batch_id) AS batch_id, count() AS row_count, "
             f"{_source_checksum_sql(table=target)} AS source_checksum "
             f"FROM {target} WHERE service_id={{service_id:String}} AND {stage2_filter} "
             "GROUP BY hour, batch_id",
             {"service_id": service_id, **stage2_range_params},
+            _PLAN_SETTINGS,
         )
         raw_by_hour: dict[datetime, list[dict]] = {}
         for row in raw_rows:

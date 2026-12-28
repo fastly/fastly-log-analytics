@@ -393,3 +393,88 @@ def test_chart_defines_the_workloads_the_client_sends() -> None:
     values = (Path(__file__).parents[2] / "deploy/chart/clickhouse/values.yaml").read_text()
     for name in (PAGE_WORKLOAD, INGEST_WORKLOAD, BACKGROUND_WORKLOAD):
         assert f"CREATE WORKLOAD {name} " in values
+
+
+def test_background_workload_caps_default_max_threads_and_respects_explicit_override(
+    monkeypatch: pytest.MonkeyPatch, make_client: Callable[[Handler], ClickHouseClient]
+) -> None:
+    seen: list[tuple[str | None, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.params.get("workload"), request.url.params.get("max_threads")))
+        return _ok()
+
+    client = make_client(handler)
+    monkeypatch.setenv("CLICKHOUSE_QUERY_MAX_THREADS", "6")
+    monkeypatch.delenv("CLICKHOUSE_BACKGROUND_MAX_THREADS", raising=False)
+
+    client.execute("SELECT 1")
+    with workload_scope(BACKGROUND_WORKLOAD):
+        client.execute("SELECT 1")
+        client.execute("SELECT 1", settings={"max_threads": "3"})
+    monkeypatch.setenv("CLICKHOUSE_BACKGROUND_MAX_THREADS", "not-a-number")
+    with workload_scope(BACKGROUND_WORKLOAD):
+        client.execute("SELECT 1")
+    monkeypatch.setenv("CLICKHOUSE_BACKGROUND_MAX_THREADS", "1")
+    with workload_scope(BACKGROUND_WORKLOAD):
+        client.execute("SELECT 1")
+
+    assert seen == [
+        (PAGE_WORKLOAD, "6"),
+        (BACKGROUND_WORKLOAD, "2"),
+        (BACKGROUND_WORKLOAD, "3"),
+        (BACKGROUND_WORKLOAD, "2"),
+        (BACKGROUND_WORKLOAD, "1"),
+    ]
+
+
+def test_get_pending_batches_defers_stale_probe_to_background_workload(
+    monkeypatch: pytest.MonkeyPatch, make_client: Callable[[Handler], ClickHouseClient]
+) -> None:
+    from uuid import UUID
+
+    stale_bids = [str(UUID(int=i + 1)) for i in range(51)]
+    seen: list[tuple[str | None, str | None, str]] = []
+    bg_done = threading.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sql = request.read().decode("utf-8", errors="ignore")
+        seen.append((request.url.params.get("workload"), request.url.params.get("max_threads"), sql))
+        if "FROM `request_facts`" in sql:
+            return _ok([])
+        return _ok([{"domain": "request", "batch_id": bid, "is_stale": 1, "latest_version": 1} for bid in stale_bids])
+
+    class _FakeTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            return handler(request)
+
+    client = make_client(handler)
+    # Bypass MockTransport short-circuit inside _get_pending_batches.
+    client._http._transport = _FakeTransport()
+    monkeypatch.setenv("CLICKHOUSE_QUERY_MAX_THREADS", "6")
+    monkeypatch.delenv("CLICKHOUSE_BACKGROUND_MAX_THREADS", raising=False)
+
+    orig_bg = client._refresh_pending_batches_bg
+
+    def _wrapped_bg(service_id: str) -> None:
+        try:
+            orig_bg(service_id)
+        finally:
+            bg_done.set()
+
+    monkeypatch.setattr(client, "_refresh_pending_batches_bg", _wrapped_bg)
+
+    snap = client._get_pending_batches("svc_alpha")
+    assert snap is not None
+    # Unprobed stale batches stay conservatively fenced until background probe completes.
+    assert set(snap.by_domain["request"]) == set(stale_bids)
+    # Initial interactive leader call only queried publications, never request_facts.
+    assert bg_done.wait(timeout=5.0)
+    pub_calls = [item for item in seen if "high_scale_batch_publications" in item[2]]
+    probe_calls = [item for item in seen if "FROM `request_facts`" in item[2]]
+    assert pub_calls[0][:2] == (PAGE_WORKLOAD, "6")
+    assert pub_calls[1][:2] == (BACKGROUND_WORKLOAD, "2")
+    assert probe_calls and all(item[:2] == (BACKGROUND_WORKLOAD, "2") for item in probe_calls)
+    # After background probe completes, empty stale batches are pruned from cache.
+    cached = client._get_pending_batches("svc_alpha")
+    assert cached is not None and cached.by_domain == {}

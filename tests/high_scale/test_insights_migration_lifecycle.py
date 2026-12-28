@@ -1457,3 +1457,60 @@ def test_repair_hours_plans_in_one_hour_chunks() -> None:
     assert client.range_reads == [
         (SERVICE, hour, hour + timedelta(hours=1)) for hour in expected_hours for _ in range(2)
     ]
+
+
+def test_worker_applies_exponential_backoff_on_repeated_failures_and_resets_on_success() -> None:
+    now = [NOW]
+    should_fail = [True]
+
+    class _FlakyClient(MigrationClickHouse):
+        def execute(
+            self,
+            sql: str,
+            params: dict[str, Any] | None = None,
+            *,
+            settings: dict[str, str] | None = None,
+        ) -> list[dict[str, Any]]:
+            if should_fail[0] and params and "range_start" in params:
+                raise TimeoutError("HTTP 408")
+            return super().execute(sql, params, settings=settings)
+
+    store = MemoryMigrationStore()
+    store.states[(SERVICE, MIGRATION_ID)] = MigrationState(
+        service_id=SERVICE,
+        migration_id=MIGRATION_ID,
+        status="pending",
+        cursor_hour=NOW - timedelta(hours=2),
+        audit_hour=NOW - timedelta(days=1),
+        next_run_at=NOW,
+    )
+    worker = RollupMigrationWorker(
+        _FlakyClient({}),
+        store,
+        [SERVICE],
+        owner="pod-a",
+        config=_config(interval_seconds=60.0),
+        clock=lambda: now[0],
+    )
+    expected_delays = [60, 120, 240, 480, 960, 1800, 1800]
+    for expected_delay in expected_delays:
+        res = worker.run_once()[SERVICE]
+        assert res.error_kind == "TimeoutError"
+        failed = store.status(SERVICE, MIGRATION_ID)
+        assert failed is not None
+        assert failed.next_run_at == now[0] + timedelta(seconds=expected_delay)
+        now[0] = failed.next_run_at
+
+    # A successful tick clears the failure counter so the next failure starts back at interval_seconds.
+    should_fail[0] = False
+    ok = worker.run_once()[SERVICE]
+    assert ok.error_kind is None
+    saved = store.status(SERVICE, MIGRATION_ID)
+    assert saved is not None
+    now[0] = saved.next_run_at
+    should_fail[0] = True
+    res = worker.run_once()[SERVICE]
+    assert res.error_kind == "TimeoutError"
+    failed_again = store.status(SERVICE, MIGRATION_ID)
+    assert failed_again is not None
+    assert failed_again.next_run_at == now[0] + timedelta(seconds=60)

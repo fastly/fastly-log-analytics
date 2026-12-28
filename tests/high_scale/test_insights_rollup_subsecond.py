@@ -136,3 +136,79 @@ def test_evaluator_passes_rollup_span_and_uses_fast_coverage_settings(
         )
         assert "toDateTime(" not in rollup_branch
         assert _params["rollup_start"] < _params["rollup_end"]
+
+
+def test_coverage_query_respects_background_workload_thread_budget() -> None:
+    from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
+
+    now = datetime(2026, 12, 20, 14, 0, tzinfo=UTC)
+
+    def _handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* insight:history */" in sql:
+            hours = _hours(now - timedelta(days=7), now - timedelta(hours=1))
+            return [
+                {
+                    "earliest": now - timedelta(days=10),
+                    "window_total": 5000,
+                    "hours": hours,
+                    "hour_rows": [10] * len(hours),
+                    "hour_checksums": [str(h * 7) for h in hours],
+                }
+            ]
+        if "/* insight:rollup_coverage */" in sql:
+            hours = _hours(params["coverage_start"], params["coverage_end"] - timedelta(seconds=1))
+            return [
+                {"shape": shape, "hour": str(h), "row_count": "10", "batch_checksum": str(h * 7)}
+                for shape in ROLLUP_SHAPES
+                for h in hours
+            ]
+        return []
+
+    client = _FakeClickHouseClient(_handler)
+    svc = HighScaleService(
+        service_id="svc-ch-rollup-bg",
+        client=client,
+        cursor_secret=b"hs-test-secret-32-bytes-long!",
+        request_watermark=lambda: now,
+    )
+
+    with workload_scope(BACKGROUND_WORKLOAD):
+        evaluator._evaluate(
+            svc,
+            24.0,
+            168.0,
+            None,
+            now.isoformat(),
+            False,
+            "",
+            {},
+            frozenset(ALL_FIELDS),
+            query_settings={"max_threads": "2"},
+        )
+    cov_call = next(c for c in client.calls if "/* insight:rollup_coverage */" in c[0])
+    assert cov_call[2] == {"max_threads": "2", "optimize_aggregation_in_order": "1"}
+
+    client.calls.clear()
+    svc_default = HighScaleService(
+        service_id="svc-ch-rollup-bg-default",
+        client=client,
+        cursor_secret=b"hs-test-secret-32-bytes-long!",
+        request_watermark=lambda: now,
+    )
+    with workload_scope(BACKGROUND_WORKLOAD):
+        evaluator._evaluate(
+            svc_default,
+            24.0,
+            168.0,
+            None,
+            now.isoformat(),
+            False,
+            "",
+            {},
+            frozenset(ALL_FIELDS),
+        )
+    cov_call_default = next(c for c in client.calls if "/* insight:rollup_coverage */" in c[0])
+    assert cov_call_default[2] == {
+        "max_threads": evaluator._BACKGROUND_QUERY_MAX_THREADS,
+        "optimize_aggregation_in_order": "1",
+    }

@@ -78,7 +78,7 @@ from backend.core.clickhouse.params import (
     utc,
 )
 from backend.core.clickhouse.rowbinary import can_encode_rowbinary, encode_rowbinary
-from backend.core.clickhouse.workload import PAGE_WORKLOAD, current_workload, workload_scope
+from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, PAGE_WORKLOAD, current_workload, workload_scope
 from backend.core.fos_client import _get_fos_client
 from backend.core.request_telemetry import current_clickhouse_scope, get_meter, query_registry
 from backend.utils.telemetry import record_call, track_query
@@ -344,6 +344,23 @@ _SETTING_REFUSED_CODES = frozenset({"115", "164", "452", "673"})
 _DECIMAL_SETTING_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 _INT_SETTING_RE = re.compile(r"[0-9]+")
 _MAX_EXTERNAL_GROUP_BY_BYTES = 64 * 1024 * 1024 * 1024
+_PENDING_BATCHES_TLS = threading.local()
+
+
+def _parse_positive_int(raw: str | None, fallback: int) -> int:
+    if raw is None:
+        return fallback
+    stripped = raw.strip()
+    if not stripped or not _INT_SETTING_RE.fullmatch(stripped):
+        return fallback
+    parsed = int(stripped)
+    return parsed if parsed >= 1 else fallback
+
+
+def _background_max_threads(raw_query_max_threads: str) -> str:
+    query_threads = _parse_positive_int(raw_query_max_threads, 2)
+    bg_threads = _parse_positive_int(os.getenv("CLICKHOUSE_BACKGROUND_MAX_THREADS"), 2)
+    return str(min(query_threads, bg_threads))
 
 
 def _parse_max_bytes_setting(name: str, value: str) -> int:
@@ -429,6 +446,24 @@ class ClickHouseClient:
                 if (service_id, domain, bid, version) in self._empty_stale_batches
             }
 
+    def _has_uncached_stale_batches(self, service_id: str, domain: str, stale_versions: Mapping[str, int]) -> bool:
+        probe_key = (service_id, domain)
+        now = time.monotonic()
+        with self._stale_batch_lock:
+            if self._stale_probe_retry_after.get(probe_key, 0.0) > now:
+                return False
+            for bid, version in stale_versions.items():
+                key = (service_id, domain, bid)
+                if key in self._non_empty_stale_batches or (*key, version) in self._empty_stale_batches:
+                    continue
+                try:
+                    UUID(bid)
+                except ValueError:
+                    continue
+                return True
+        return False
+
+    @workload_scope(BACKGROUND_WORKLOAD)
     def _filter_empty_stale_batches(self, service_id: str, domain: str, stale_versions: Mapping[str, int]) -> set[str]:
         valid_pairs: list[tuple[str, str]] = []
         probe_key = (service_id, domain)
@@ -511,9 +546,11 @@ class ClickHouseClient:
                 if (service_id, domain, bid, version) in self._empty_stale_batches
             }
 
-    @workload_scope(None)
     def _compute_pending_batches(self, service_id: str) -> PendingBatchSnapshot | None:
         taken_at = datetime.now(UTC)
+        background = bool(getattr(_PENDING_BATCHES_TLS, "background", False))
+        defer_stale_probe = bool(getattr(_PENDING_BATCHES_TLS, "defer_stale_probe", False))
+        _PENDING_BATCHES_TLS.needs_bg_probe = False
         try:
             check_form = {
                 "query": (
@@ -532,7 +569,8 @@ class ClickHouseClient:
                 ),
                 "param_service_id": _parameter(service_id),
             }
-            rows = self._request("execute", data=check_form, settings=None)
+            with workload_scope(BACKGROUND_WORKLOAD if background else None):
+                rows = self._request("execute", data=check_form, settings=None)
             candidates_by_dom: dict[str, list[tuple[str, bool]]] = {}
             stale_by_dom: dict[str, dict[str, int]] = {}
             for r in rows or []:
@@ -543,11 +581,22 @@ class ClickHouseClient:
                     candidates_by_dom.setdefault(dom, []).append((bid, is_stale))
                     if is_stale:
                         stale_by_dom.setdefault(dom, {})[bid] = _safe_count(r.get("latest_version"))
-            empty_stale_by_dom = {
-                dom: self._filter_empty_stale_batches(service_id, dom, bids)
-                for dom, bids in stale_by_dom.items()
-                if len(candidates_by_dom.get(dom, ())) > 50
-            }
+            if defer_stale_probe:
+                empty_stale_by_dom = {
+                    dom: self.known_empty_stale_batches(service_id, dom, bids)
+                    for dom, bids in stale_by_dom.items()
+                    if len(candidates_by_dom.get(dom, ())) > 50
+                }
+                _PENDING_BATCHES_TLS.needs_bg_probe = any(
+                    len(candidates_by_dom.get(dom, ())) > 50 and self._has_uncached_stale_batches(service_id, dom, bids)
+                    for dom, bids in stale_by_dom.items()
+                )
+            else:
+                empty_stale_by_dom = {
+                    dom: self._filter_empty_stale_batches(service_id, dom, bids)
+                    for dom, bids in stale_by_dom.items()
+                    if len(candidates_by_dom.get(dom, ())) > 50
+                }
             by_dom: dict[str, list[str]] = {}
             for dom, cands in candidates_by_dom.items():
                 empty_set = empty_stale_by_dom.get(dom, set())
@@ -556,14 +605,24 @@ class ClickHouseClient:
                     by_dom[dom] = kept
             return PendingBatchSnapshot(taken_at, {k: tuple(v) for k, v in by_dom.items()})
         except Exception:
+            _PENDING_BATCHES_TLS.needs_bg_probe = False
             return None
 
     def _refresh_pending_batches_bg(self, service_id: str) -> None:
+        prev_bg = getattr(_PENDING_BATCHES_TLS, "background", False)
+        prev_defer = getattr(_PENDING_BATCHES_TLS, "defer_stale_probe", False)
+        prev_needs = getattr(_PENDING_BATCHES_TLS, "needs_bg_probe", False)
+        _PENDING_BATCHES_TLS.background = True
+        _PENDING_BATCHES_TLS.defer_stale_probe = False
+        _PENDING_BATCHES_TLS.needs_bg_probe = False
         try:
             snapshot = self._compute_pending_batches(service_id)
             with self._pub_fence_lock:
                 self._pub_fence_cache[service_id] = (time.monotonic(), snapshot)
         finally:
+            _PENDING_BATCHES_TLS.background = prev_bg
+            _PENDING_BATCHES_TLS.defer_stale_probe = prev_defer
+            _PENDING_BATCHES_TLS.needs_bg_probe = prev_needs
             with self._pub_fence_lock:
                 self._pub_fence_refreshing.discard(service_id)
 
@@ -587,15 +646,31 @@ class ClickHouseClient:
             with self._pub_fence_lock:
                 cached = self._pub_fence_cache.get(service_id)
             return cached[1] if cached is not None else None
+        prev_bg = getattr(_PENDING_BATCHES_TLS, "background", False)
+        prev_defer = getattr(_PENDING_BATCHES_TLS, "defer_stale_probe", False)
+        prev_needs = getattr(_PENDING_BATCHES_TLS, "needs_bg_probe", False)
+        _PENDING_BATCHES_TLS.background = False
+        _PENDING_BATCHES_TLS.defer_stale_probe = True
+        _PENDING_BATCHES_TLS.needs_bg_probe = False
         snapshot: PendingBatchSnapshot | None = None
+        spawn_bg = False
         try:
             snapshot = self._compute_pending_batches(service_id)
+            needs_bg_probe = bool(getattr(_PENDING_BATCHES_TLS, "needs_bg_probe", False))
             with self._pub_fence_lock:
                 self._pub_fence_cache[service_id] = (time.monotonic(), snapshot)
+                if needs_bg_probe and service_id not in self._pub_fence_refreshing:
+                    self._pub_fence_refreshing.add(service_id)
+                    spawn_bg = True
         finally:
+            _PENDING_BATCHES_TLS.background = prev_bg
+            _PENDING_BATCHES_TLS.defer_stale_probe = prev_defer
+            _PENDING_BATCHES_TLS.needs_bg_probe = prev_needs
             with self._pub_fence_lock:
                 self._pub_fence_inflight.pop(service_id, None)
             flight.set()
+        if spawn_bg:
+            threading.Thread(target=self._refresh_pending_batches_bg, args=(service_id,), daemon=True).start()
         return snapshot
 
     @staticmethod
@@ -1386,6 +1461,11 @@ class ClickHouseClient:
                 active = True
             timeout = self._settings.insert_timeout_s if operation == "insert" else self._settings.query_timeout_s
             http_timeout = float(timeout)
+            workload = current_workload() or self.default_workload
+            raw_max_threads = os.getenv("CLICKHOUSE_QUERY_MAX_THREADS", "2")
+            default_max_threads = (
+                _background_max_threads(raw_max_threads) if workload == BACKGROUND_WORKLOAD else raw_max_threads
+            )
             query = {
                 "database": self._settings.database,
                 "query_id": query_id,
@@ -1396,7 +1476,7 @@ class ClickHouseClient:
                 "default_format": "JSON",
                 "output_format_json_quote_64bit_integers": "0",
                 "max_memory_usage": os.getenv("CLICKHOUSE_QUERY_MAX_MEMORY_BYTES", "1073741824"),
-                "max_threads": os.getenv("CLICKHOUSE_QUERY_MAX_THREADS", "2"),
+                "max_threads": default_max_threads,
                 "memory_overcommit_ratio_denominator": "0",
                 "memory_overcommit_ratio_denominator_for_user": "0",
                 "max_bytes_before_external_group_by": os.getenv(
@@ -1405,7 +1485,7 @@ class ClickHouseClient:
                 "max_bytes_before_external_sort": os.getenv("CLICKHOUSE_MAX_BYTES_BEFORE_EXTERNAL_SORT", "134217728"),
             }
             if not self._workload_refused:
-                query["workload"] = current_workload() or self.default_workload
+                query["workload"] = workload
             if settings:
                 query.update(settings)
                 raw_max_exec = settings.get("max_execution_time")

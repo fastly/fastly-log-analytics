@@ -372,6 +372,74 @@ def test_backfill_service_dry_run_performs_no_writes() -> None:
     assert client.inserted == []
 
 
+@pytest.mark.no_postgres
+def test_backfill_service_orders_newest_first_isolates_failures_and_skips_clean_digest() -> None:
+    now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+    h_bad = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
+    h_good = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
+    h_clean = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
+    seen_settings: list[tuple[str, dict[str, str] | None]] = []
+    digest_hours: list[datetime] = []
+
+    class _SettingsClient:
+        def __init__(self) -> None:
+            self.inserted: list[tuple[str, list[str], list[tuple[Any, ...]]]] = []
+
+        def execute(
+            self, sql: str, params: dict[str, Any] | None = None, *, settings: dict[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            p = dict(params or {})
+            seen_settings.append((sql, settings))
+            if "SELECT DISTINCT toStartOfHour(bucket_start) AS hour" in sql:
+                assert "ORDER BY hour DESC" in sql
+                return [{"hour": h_good}, {"hour": h_bad}, {"hour": h_clean}]
+            if hr.HOURLY_V2_MARKER_TABLE in sql:
+                if p["h_start"] == h_clean:
+                    return [
+                        {
+                            "latest_generation": 1000,
+                            "source_digest": "sha256:clean",
+                            "source_rows": 4,
+                            "source_requests": 10,
+                            "built_at": 1000,
+                        }
+                    ]
+                return []
+            if hr.HOURLY_V2_DIRTY_TABLE in sql:
+                return [{"dirty_at": 500}] if p["h_start"] == h_clean else [{"dirty_at": 0}]
+            if "LIMIT 1" in sql:
+                if p["h_start"] == h_bad:
+                    raise TimeoutError("HTTP 408")
+                return []
+            if "groupBitXor" in sql:
+                digest_hours.append(p["h_start"])
+                return [_digest_row()]
+            if f"FROM {hr.HOURLY_V2_TABLE}" in sql:
+                return [{"status_requests": 10, "status_w_requests": 10.0}]
+            return []
+
+        def insert_rows(self, table: str, columns: Sequence[str], rows: Sequence[tuple[Any, ...]]) -> None:
+            self.inserted.append((table, list(columns), list(rows)))
+
+    client = _SettingsClient()
+    report = hr.backfill_service(client, "svc-1", days=1, apply=True, now=now)
+    assert report.aborted == [h_bad]
+    assert report.rebuilt == [h_good]
+    assert report.sealed == [h_clean]
+    assert h_clean not in digest_hours
+    assert digest_hours == [h_good, h_good]
+    timeout_queries = [
+        st for sql, st in seen_settings if hr.HOURLY_V2_MARKER_TABLE not in sql and hr.HOURLY_V2_DIRTY_TABLE not in sql
+    ]
+    assert timeout_queries and all(st == {"max_execution_time": "120"} for st in timeout_queries)
+
+    # verify_clean=True forces full digest check even on clean sealed hours.
+    digest_hours.clear()
+    report_verify = hr.backfill_service(client, "svc-1", days=1, apply=True, now=now, verify_clean=True)
+    assert h_clean in digest_hours
+    assert h_clean in report_verify.rebuilt
+
+
 def _make_dual_write_batch(*, rows: tuple[dict[str, Any], ...] | None = None, before_visible=None) -> HighScaleBatch:
     bucket = (datetime.now(UTC).replace(minute=10, second=0, microsecond=0) - timedelta(hours=2)).isoformat()
     return HighScaleBatch(

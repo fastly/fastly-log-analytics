@@ -1129,8 +1129,13 @@ def _evaluate(
     w_cov_start, w_cov_end = baseline_hours_span(window_start, now)
     coverage_params = {**params, "coverage_start": coverage_start, "coverage_end": coverage_end}
 
+    cov_max_threads = (
+        (query_settings or {}).get("max_threads") or _BACKGROUND_QUERY_MAX_THREADS
+        if current_workload() == BACKGROUND_WORKLOAD
+        else "6"
+    )
     cov_settings: Mapping[str, str] | None = (
-        {**(query_settings or {}), "max_threads": "6", "optimize_aggregation_in_order": "1"}
+        {**(query_settings or {}), "max_threads": cov_max_threads, "optimize_aggregation_in_order": "1"}
         if (
             (accepts_settings or (is_real_ch and not os.getenv("PYTEST_CURRENT_TEST")))
             and "settings" in inspect.signature(service.client.execute).parameters
