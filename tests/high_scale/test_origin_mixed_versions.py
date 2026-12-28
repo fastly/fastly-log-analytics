@@ -164,7 +164,7 @@ def _seed_dataset(
             + ", ".join(fact_values)
         )
 
-    projection = build_origin_projection_rows(tuple(rows))
+    projection = build_origin_projection_rows(tuple(rows), emit_weighted=True)
     summary_values = []
     for entry in projection.summary_rows:
         bucket = datetime.fromisoformat(entry["bucket_start"]).astimezone(UTC)

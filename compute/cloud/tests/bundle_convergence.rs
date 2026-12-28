@@ -4,7 +4,7 @@
 //! tens to hundreds of milliseconds. The catalog test runs a day of a 60 s log period through
 //! catalog commits and the maintenance cadence, as the live service does.
 
-use arrow_array::{Array, Int64Array, StringArray};
+use arrow_array::{Array, Float64Array, StringArray};
 use bytes::Bytes;
 use fastly_log_analytics::{
     admin::{
@@ -640,11 +640,11 @@ fn precharged_resume_keeps_the_partial_and_finishes_exactly_across_slices() {
             .column_by_name("errors")
             .unwrap()
             .as_any()
-            .downcast_ref::<Int64Array>()
+            .downcast_ref::<Float64Array>()
             .unwrap();
         for i in 0..batch.num_rows() {
             if bundle.value(i) == "ins_url" && errors.is_valid(i) {
-                url_errors += errors.value(i);
+                url_errors += errors.value(i) as i64;
             }
         }
     }

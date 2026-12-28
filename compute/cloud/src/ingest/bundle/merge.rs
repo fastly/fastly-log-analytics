@@ -4626,7 +4626,7 @@ mod cmcd_tree_fold_tests {
                 "kind" => Arc::new(StringArray::from(vec!["totals"])) as ArrayRef,
                 "key" => Arc::new(StringArray::from(vec![Some(name)])) as ArrayRef,
                 "truncated" => Arc::new(BooleanArray::from(vec![Some(truncated)])) as ArrayRef,
-                "reqs" => Arc::new(Int64Array::from(vec![Some(reqs)])) as ArrayRef,
+                "reqs" => Arc::new(Float64Array::from(vec![Some(reqs as f64)])) as ArrayRef,
                 _ => arrow_array::new_null_array(f.data_type(), 1),
             })
             .collect();

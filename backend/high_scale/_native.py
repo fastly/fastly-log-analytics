@@ -285,13 +285,13 @@ def _build_handle_config_bytes() -> bytes:
         _REQUEST_DIMENSION_SPECS,
         ASSETS_ROLLUP_SEMANTIC_VERSION,
     )
-    from backend.high_scale.origin import ORIGIN_SEMANTIC_VERSION
+    from backend.high_scale.origin import ORIGIN_UNWEIGHTED_SEMANTIC_VERSION
     from backend.high_scale.performance import (
-        DIMENSIONS_SEMANTIC_VERSION,
+        DIMENSIONS_UNWEIGHTED_SEMANTIC_VERSION,
         SCATTER_SAMPLE_SIZE,
         SCATTER_SEMANTIC_VERSION,
-        TTL_SEMANTIC_VERSION,
-        WATERFALL_SEMANTIC_VERSION,
+        TTL_UNWEIGHTED_SEMANTIC_VERSION,
+        WATERFALL_UNWEIGHTED_SEMANTIC_VERSION,
     )
     from backend.high_scale.query import (
         _FIELD_ALIASES,
@@ -365,12 +365,12 @@ def _build_handle_config_bytes() -> bytes:
         "hist_bounds": list(HIST_BOUNDS),
         "hist_buckets": HIST_BUCKETS,
         "versions": {
-            "origin": ORIGIN_SEMANTIC_VERSION,
-            "perf_dimensions": DIMENSIONS_SEMANTIC_VERSION,
+            "origin": ORIGIN_UNWEIGHTED_SEMANTIC_VERSION,
+            "perf_dimensions": DIMENSIONS_UNWEIGHTED_SEMANTIC_VERSION,
             "perf_scatter_sample_size": SCATTER_SAMPLE_SIZE,
             "perf_scatter": SCATTER_SEMANTIC_VERSION,
-            "perf_waterfall": WATERFALL_SEMANTIC_VERSION,
-            "perf_ttl": TTL_SEMANTIC_VERSION,
+            "perf_waterfall": WATERFALL_UNWEIGHTED_SEMANTIC_VERSION,
+            "perf_ttl": TTL_UNWEIGHTED_SEMANTIC_VERSION,
         },
     }
 

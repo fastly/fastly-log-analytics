@@ -141,6 +141,7 @@ _NOT_APPROX: dict[str, Any] = {"_approx": False}
 
 _CACHE = "custom_fields['cache']"
 ORIGIN_SEMANTIC_VERSION = 3
+ORIGIN_UNWEIGHTED_SEMANTIC_VERSION = 2
 _ORIGIN_MIN_SUPPORTED_SEMANTIC_VERSION = 2
 _V2_SAMPLE_WEIGHT_SQL = (
     "ifNull(if(isFinite(`_cf_sample_prob`) "
@@ -3003,19 +3004,29 @@ def _accumulate_origin_row(
 def _finalize_origin_projection(
     summaries: dict[datetime, _OriginAccumulator],
     dimensions: dict[tuple[datetime, str, str], _OriginAccumulator],
+    *,
+    emit_weighted: bool = False,
 ) -> OriginProjection:
     for bucket in summaries:
         dimensions[(bucket, "_capture", "")] = _OriginAccumulator()
     return OriginProjection(
-        summary_rows=tuple(_origin_summary_row(bucket, acc) for bucket, acc in sorted(summaries.items())),
+        summary_rows=tuple(
+            _origin_summary_row(bucket, acc, emit_weighted=emit_weighted) for bucket, acc in sorted(summaries.items())
+        ),
         dimension_rows=tuple(
-            _origin_dimension_row(bucket, dimension, value, acc, summaries[bucket].captured)
+            _origin_dimension_row(
+                bucket, dimension, value, acc, summaries[bucket].captured, emit_weighted=emit_weighted
+            )
             for (bucket, dimension, value), acc in sorted(dimensions.items())
         ),
     )
 
 
-def build_origin_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> OriginProjection:
+def build_origin_projection_rows(
+    rows: tuple[Mapping[str, Any], ...],
+    *,
+    emit_weighted: bool = False,
+) -> OriginProjection:
     summaries: dict[datetime, _OriginAccumulator] = defaultdict(_OriginAccumulator)
     dimensions: dict[tuple[datetime, str, str], _OriginAccumulator] = defaultdict(_OriginAccumulator)
     for row in rows:
@@ -3023,7 +3034,7 @@ def build_origin_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> OriginP
         if bucket is None:
             continue
         _accumulate_origin_row(summaries, dimensions, row, bucket)
-    return _finalize_origin_projection(summaries, dimensions)
+    return _finalize_origin_projection(summaries, dimensions, emit_weighted=emit_weighted)
 
 
 def _add_latency_metrics(
@@ -3094,7 +3105,12 @@ def _add_dimension_metrics(
         acc.w_origin_bytes += float(origin_bytes) * w
 
 
-def _origin_summary_row(bucket: datetime, acc: _OriginAccumulator) -> dict[str, Any]:
+def _origin_summary_row(
+    bucket: datetime,
+    acc: _OriginAccumulator,
+    *,
+    emit_weighted: bool = False,
+) -> dict[str, Any]:
     lat_p50, lat_p75, lat_p95, lat_p99 = _percentiles(acc.latencies, (0.50, 0.75, 0.95, 0.99))
     ttlb_p50, ttlb_p95 = _percentiles(acc.ttlb_values, (0.50, 0.95))
     (overhead_p50,) = _percentiles(acc.overhead_values, (0.50,))
@@ -3103,29 +3119,19 @@ def _origin_summary_row(bucket: datetime, acc: _OriginAccumulator) -> dict[str, 
     ttlb_sk = _weighted_sketch(acc.ttlb_values, acc.ttlb_weights)
     overhead_sk = _weighted_sketch(acc.overhead_values, acc.overhead_weights)
     bytes_sk = _weighted_sketch(acc.byte_values, acc.byte_weights)
-    return {
+    row: dict[str, Any] = {
         "bucket_start": bucket.isoformat(),
         "capture_v1": acc.captured,
         "requests": acc.requests,
-        "w_requests": acc.w_requests,
         "misses": acc.misses,
-        "w_misses": acc.w_misses,
         "passes": acc.passes,
-        "w_passes": acc.w_passes,
         "origin_5xx": acc.origin_5xx,
-        "w_origin_5xx": acc.w_origin_5xx,
         "status_count": acc.status_count,
-        "w_status_count": acc.w_status_count,
         "origin_bytes": acc.origin_bytes,
-        "w_origin_bytes": acc.w_origin_bytes,
         "latency_count": len(acc.latencies),
-        "w_latency_count": acc.w_latency_count,
         "ttlb_count": len(acc.ttlb_values),
-        "w_ttlb_count": acc.w_ttlb_count,
         "overhead_count": len(acc.overhead_values),
-        "w_overhead_count": acc.w_overhead_count,
         "origin_bytes_count": len(acc.byte_values),
-        "w_origin_bytes_count": acc.w_origin_bytes_count,
         "latency_p50_us": lat_p50,
         "latency_p75_us": lat_p75,
         "latency_p95_us": lat_p95,
@@ -3136,46 +3142,74 @@ def _origin_summary_row(bucket: datetime, acc: _OriginAccumulator) -> dict[str, 
         "origin_bytes_p50": bytes_p50,
         "latency_sk_v": latency_sk[0],
         "latency_sk_w": latency_sk[1],
-        "latency_sk_wf": latency_sk[2],
         "ttlb_sk_v": ttlb_sk[0],
         "ttlb_sk_w": ttlb_sk[1],
-        "ttlb_sk_wf": ttlb_sk[2],
         "overhead_sk_v": overhead_sk[0],
         "overhead_sk_w": overhead_sk[1],
-        "overhead_sk_wf": overhead_sk[2],
         "origin_bytes_sk_v": bytes_sk[0],
         "origin_bytes_sk_w": bytes_sk[1],
-        "origin_bytes_sk_wf": bytes_sk[2],
-        "semantic_version": ORIGIN_SEMANTIC_VERSION,
+        "semantic_version": ORIGIN_SEMANTIC_VERSION if emit_weighted else ORIGIN_UNWEIGHTED_SEMANTIC_VERSION,
     }
+    if emit_weighted:
+        row.update(
+            {
+                "w_requests": acc.w_requests,
+                "w_misses": acc.w_misses,
+                "w_passes": acc.w_passes,
+                "w_origin_5xx": acc.w_origin_5xx,
+                "w_status_count": acc.w_status_count,
+                "w_origin_bytes": acc.w_origin_bytes,
+                "w_latency_count": acc.w_latency_count,
+                "w_ttlb_count": acc.w_ttlb_count,
+                "w_overhead_count": acc.w_overhead_count,
+                "w_origin_bytes_count": acc.w_origin_bytes_count,
+                "latency_sk_wf": latency_sk[2],
+                "ttlb_sk_wf": ttlb_sk[2],
+                "overhead_sk_wf": overhead_sk[2],
+                "origin_bytes_sk_wf": bytes_sk[2],
+            }
+        )
+    return row
 
 
 def _origin_dimension_row(
-    bucket: datetime, dimension: str, value: str, acc: _OriginAccumulator, captured: int
+    bucket: datetime,
+    dimension: str,
+    value: str,
+    acc: _OriginAccumulator,
+    captured: int,
+    *,
+    emit_weighted: bool = False,
 ) -> dict[str, Any]:
     lat_p50, lat_p95, lat_p99 = _percentiles(acc.latencies, (0.50, 0.95, 0.99))
     latency_sk = _weighted_sketch(acc.latencies, acc.latency_weights)
-    return {
+    row: dict[str, Any] = {
         "bucket_start": bucket.isoformat(),
         "capture_v1": captured,
         "dimension": dimension,
         "value": value,
         "requests": acc.requests,
-        "w_requests": acc.w_requests,
         "origin_5xx": acc.origin_5xx,
-        "w_origin_5xx": acc.w_origin_5xx,
         "origin_bytes": acc.origin_bytes,
-        "w_origin_bytes": acc.w_origin_bytes,
         "latency_count": len(acc.latencies),
-        "w_latency_count": acc.w_latency_count,
         "latency_p50_us": lat_p50,
         "latency_p95_us": lat_p95,
         "latency_p99_us": lat_p99,
         "latency_sk_v": latency_sk[0],
         "latency_sk_w": latency_sk[1],
-        "latency_sk_wf": latency_sk[2],
-        "semantic_version": ORIGIN_SEMANTIC_VERSION,
+        "semantic_version": ORIGIN_SEMANTIC_VERSION if emit_weighted else ORIGIN_UNWEIGHTED_SEMANTIC_VERSION,
     }
+    if emit_weighted:
+        row.update(
+            {
+                "w_requests": acc.w_requests,
+                "w_origin_5xx": acc.w_origin_5xx,
+                "w_origin_bytes": acc.w_origin_bytes,
+                "w_latency_count": acc.w_latency_count,
+                "latency_sk_wf": latency_sk[2],
+            }
+        )
+    return row
 
 
 def _latency_dimensions(row: Mapping[str, Any], *, url: Any = _UNSET, pop: Any = _UNSET) -> tuple[tuple[str, str], ...]:

@@ -524,20 +524,20 @@ impl PivotAgg {
             b.bl_sum += v * w;
             b.bl_n += w;
             let hv = scaled_hist_val(v);
-            b.bl_hist.add(hv);
+            b.bl_hist.add_weight(hv, w);
             if is_video {
                 b.v_bl_sum += v * w;
                 b.v_bl_n += w;
-                b.v_bl_hist.add(hv);
+                b.v_bl_hist.add_weight(hv, w);
             }
         }
         if let Some(v) = r.mtp {
             b.mtp_sum += v * w;
             b.mtp_n += w;
             let hv = scaled_hist_val(v);
-            b.mtp_hist.add(hv);
+            b.mtp_hist.add_weight(hv, w);
             if is_video {
-                b.v_mtp_hist.add(hv);
+                b.v_mtp_hist.add_weight(hv, w);
             }
         }
         if let (Some(br_v), Some(tb_v)) = (r.br, r.tb) {
@@ -625,9 +625,9 @@ impl PivotAgg {
             }
             if let Some(v) = r.mtp {
                 let hv = scaled_hist_val(v);
-                agg.mtp_hist.add(hv);
+                agg.mtp_hist.add_weight(hv, w);
                 if is_video {
-                    agg.v_mtp_hist.add(hv);
+                    agg.v_mtp_hist.add_weight(hv, w);
                 }
             }
         }

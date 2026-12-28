@@ -300,7 +300,7 @@ def test_python_fallback_accumulators_emit_r9_ipw_fields() -> None:
             "sample_prob": 0.4,  # weight 2.5
         },
     )
-    op = build_origin_projection_rows(origin_rows)
+    op = build_origin_projection_rows(origin_rows, emit_weighted=True)
     assert op.summary_rows[0]["semantic_version"] == 3
     assert op.summary_rows[0]["w_requests"] == pytest.approx(2.5)
     assert op.summary_rows[0]["w_misses"] == pytest.approx(2.5)
@@ -325,7 +325,7 @@ def test_python_fallback_accumulators_emit_r9_ipw_fields() -> None:
             "sample_prob": 0.4,
         },
     )
-    pp = build_performance_projection_rows(perf_rows)
+    pp = build_performance_projection_rows(perf_rows, emit_weighted=True)
     assert pp.dimension_rows[0]["semantic_version"] == 3
     assert pp.dimension_rows[0]["w_requests"] == pytest.approx(2.5)
     assert pp.dimension_rows[0]["w_latency_count"] == pytest.approx(2.5)

@@ -38,7 +38,12 @@ fn read_rows(bytes: &[u8]) -> Vec<Map<String, Value>> {
                 } else if let Some(a) = any.downcast_ref::<Int64Array>() {
                     a.value(i).into()
                 } else if let Some(a) = any.downcast_ref::<Float64Array>() {
-                    a.value(i).into()
+                    let v = a.value(i);
+                    if v.is_finite() && v.fract() == 0.0 && v.abs() <= (1i64 << 53) as f64 {
+                        (v as i64).into()
+                    } else {
+                        v.into()
+                    }
                 } else if let Some(a) = any.downcast_ref::<BooleanArray>() {
                     a.value(i).into()
                 } else if let Some(a) = any.downcast_ref::<TimestampMillisecondArray>() {

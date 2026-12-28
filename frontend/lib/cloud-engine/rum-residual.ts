@@ -81,9 +81,9 @@ export class RumRows {
       const page = this.page(text(cell("pathname")) ?? "/");
       page.count += w;
       if (value !== null && scaled !== null) {
-        if (metric === "LCP") (page.lcp ??= new Histogram()).add(scaled);
-        else if (metric === "CLS") (page.cls ??= new Histogram()).add(scaled);
-        else if (metric === "INP") (page.inp ??= new Histogram()).add(scaled);
+        if (metric === "LCP") (page.lcp ??= new Histogram()).add(scaled, w);
+        else if (metric === "CLS") (page.cls ??= new Histogram()).add(scaled, w);
+        else if (metric === "INP") (page.inp ??= new Histogram()).add(scaled, w);
         else if (metric === "PAGE_LOAD") {
           page.loadSumMs += Math.min(Math.max(value, 0), 1e12) * w;
           page.loadCount += w;
@@ -212,5 +212,5 @@ function addMetric(
   const [good, poor] = BOUNDS[name] ?? DEFAULT_BOUNDS;
   if (value <= good) metric.good += weight;
   if (value > poor) metric.poor += weight;
-  (metric.hist ??= new Histogram()).add(scaled);
+  (metric.hist ??= new Histogram()).add(scaled, weight);
 }

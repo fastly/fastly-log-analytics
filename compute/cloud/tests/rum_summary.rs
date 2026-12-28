@@ -212,10 +212,10 @@ fn rum_summary_counts_metrics_and_ratings_like_rum_ts() {
     let bytes = rum_summary::write_summary(&[&vitals], &[&errors], BASE_S).unwrap();
     let batches = read_all(bytes);
 
-    let mut metrics: BTreeMap<String, (i64, i64, i64, Hist)> = BTreeMap::new();
-    let mut vitals_total: Option<(i64, u64)> = None;
-    let mut errors_total: Option<(i64, u64, u64)> = None;
-    let mut top_error: Option<(i64, i64, i64, u64)> = None;
+    let mut metrics: BTreeMap<String, (f64, f64, f64, Hist)> = BTreeMap::new();
+    let mut vitals_total: Option<(f64, u64)> = None;
+    let mut errors_total: Option<(f64, u64, u64)> = None;
+    let mut top_error: Option<(f64, i64, i64, u64)> = None;
 
     for batch in &batches {
         let kinds = batch
@@ -234,19 +234,19 @@ fn rum_summary_counts_metrics_and_ratings_like_rum_ts() {
             .column_by_name("count")
             .unwrap()
             .as_any()
-            .downcast_ref::<Int64Array>()
+            .downcast_ref::<Float64Array>()
             .unwrap();
         let goods = batch
             .column_by_name("good")
             .unwrap()
             .as_any()
-            .downcast_ref::<Int64Array>()
+            .downcast_ref::<Float64Array>()
             .unwrap();
         let poors = batch
             .column_by_name("poor")
             .unwrap()
             .as_any()
-            .downcast_ref::<Int64Array>()
+            .downcast_ref::<Float64Array>()
             .unwrap();
         let value_hists = batch
             .column_by_name("value_hist")
@@ -312,18 +312,18 @@ fn rum_summary_counts_metrics_and_ratings_like_rum_ts() {
     }
 
     let (lcp_cnt, lcp_good, lcp_poor, _) = &metrics["LCP"];
-    assert_eq!((*lcp_cnt, *lcp_good, *lcp_poor), (3, 1, 1));
+    assert_eq!((*lcp_cnt, *lcp_good, *lcp_poor), (3.0, 1.0, 1.0));
 
     let (cls_cnt, cls_good, cls_poor, cls_hist) = &metrics["CLS"];
-    assert_eq!((*cls_cnt, *cls_good, *cls_poor), (6, 4, 1));
+    assert_eq!((*cls_cnt, *cls_good, *cls_poor), (6.0, 4.0, 1.0));
     assert_eq!(cls_hist.quantile(0.5), Some(0.0));
 
     let (custom_cnt, custom_good, custom_poor, _) = &metrics["CUSTOM"];
-    assert_eq!((*custom_cnt, *custom_good, *custom_poor), (3, 1, 1));
+    assert_eq!((*custom_cnt, *custom_good, *custom_poor), (3.0, 1.0, 1.0));
 
-    assert_eq!(vitals_total, Some((12, 4)));
-    assert_eq!(errors_total, Some((3, 2, 2)));
-    assert_eq!(top_error, Some((2, 10, 3, 2)));
+    assert_eq!(vitals_total, Some((12.0, 4)));
+    assert_eq!(errors_total, Some((3.0, 2, 2)));
+    assert_eq!(top_error, Some((2.0, 10, 3, 2)));
 }
 
 #[test]
@@ -431,7 +431,7 @@ fn rum_summary_merge_windows_preserves_fcp_ttfb_buckets_and_sampled_flag() {
     let sampled_bytes =
         rum_summary::write_summary(&[&sampled_batch], &[&empty_err], BASE_S).unwrap();
     let merged_sampled = rum_summary::merge_windows(&[&b1, &sampled_bytes]).unwrap();
-    let has_sampled = read_all(merged_sampled).iter().any(|batch| {
+    let has_sampled = read_all(merged_sampled.clone()).iter().any(|batch| {
         let kinds = batch
             .column_by_name("kind")
             .unwrap()
@@ -440,7 +440,20 @@ fn rum_summary_merge_windows_preserves_fcp_ttfb_buckets_and_sampled_flag() {
             .unwrap();
         (0..batch.num_rows()).any(|i| kinds.value(i) == "sampled")
     });
-    assert!(has_sampled, "merged bundle must preserve sampled marker");
+    assert!(
+        !has_sampled,
+        "v2 weighted merge must not emit legacy unweighted sampled marker"
+    );
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(merged_sampled)).unwrap();
+    let md = reader
+        .metadata()
+        .file_metadata()
+        .key_value_metadata()
+        .unwrap()
+        .iter()
+        .find(|kv| kv.key == "flp_rum_summary")
+        .and_then(|kv| kv.value.as_deref());
+    assert_eq!(md, Some("2"));
 }
 
 #[test]
@@ -534,7 +547,7 @@ fn worst_performing_pages_ranks_pages_and_computes_avg_load_time_and_error_rate(
         ("/err-only", "OrphanError"),
     ]);
 
-    type PageSummaryRow = (String, i64, Option<i64>, Option<i64>, Option<i64>);
+    type PageSummaryRow = (String, f64, Option<f64>, Option<f64>, Option<f64>);
     let bytes = rum_summary::write_summary(&[&vitals], &[&errors], BASE_S).unwrap();
     let read_pages = |raw: Vec<u8>| -> Vec<PageSummaryRow> {
         let mut out = Vec::new();
@@ -555,25 +568,25 @@ fn worst_performing_pages_ranks_pages_and_computes_avg_load_time_and_error_rate(
                 .column_by_name("count")
                 .unwrap()
                 .as_any()
-                .downcast_ref::<Int64Array>()
+                .downcast_ref::<Float64Array>()
                 .unwrap();
             let poors = batch
                 .column_by_name("poor")
                 .unwrap()
                 .as_any()
-                .downcast_ref::<Int64Array>()
+                .downcast_ref::<Float64Array>()
                 .unwrap();
-            let min_lines = batch
-                .column_by_name("min_line")
+            let load_sums = batch
+                .column_by_name("load_sum_ms")
                 .unwrap()
                 .as_any()
-                .downcast_ref::<Int64Array>()
+                .downcast_ref::<Float64Array>()
                 .unwrap();
-            let min_cols = batch
-                .column_by_name("min_col")
+            let load_counts = batch
+                .column_by_name("load_count_w")
                 .unwrap()
                 .as_any()
-                .downcast_ref::<Int64Array>()
+                .downcast_ref::<Float64Array>()
                 .unwrap();
             for i in 0..batch.num_rows() {
                 if kinds.value(i) == "page" {
@@ -581,8 +594,8 @@ fn worst_performing_pages_ranks_pages_and_computes_avg_load_time_and_error_rate(
                         keys.value(i).to_owned(),
                         counts.value(i),
                         (!poors.is_null(i)).then(|| poors.value(i)),
-                        (!min_lines.is_null(i)).then(|| min_lines.value(i)),
-                        (!min_cols.is_null(i)).then(|| min_cols.value(i)),
+                        (!load_sums.is_null(i)).then(|| load_sums.value(i)),
+                        (!load_counts.is_null(i)).then(|| load_counts.value(i)),
                     ));
                 }
             }
@@ -593,20 +606,23 @@ fn worst_performing_pages_ranks_pages_and_computes_avg_load_time_and_error_rate(
     let pages = read_pages(bytes.clone());
     let paths: Vec<&str> = pages.iter().map(|p| p.0.as_str()).collect();
     assert_eq!(paths, vec!["/checkout", "/slow", "/fast", "/err-only"]);
-    // /checkout: 2 views, 2 errors, load_sum_milli = 4_000_000, load_count = 2 -> avg_load = 2000ms
+    // /checkout: 2 views, 2 errors, load_sum_ms = 4_000, load_count_w = 2 -> avg_load = 2000ms
     assert_eq!(
         pages[0],
-        ("/checkout".into(), 2, Some(2), Some(4_000_000), Some(2))
+        ("/checkout".into(), 2.0, Some(2.0), Some(4_000.0), Some(2.0))
     );
-    // /slow: 2 views, 0 errors, load_sum_milli = 10_000_000, load_count = 2 -> avg_load = 5000ms
+    // /slow: 2 views, 0 errors, load_sum_ms = 10_000, load_count_w = 2 -> avg_load = 5000ms
     assert_eq!(
         pages[1],
-        ("/slow".into(), 2, None, Some(10_000_000), Some(2))
+        ("/slow".into(), 2.0, None, Some(10_000.0), Some(2.0))
     );
-    // /fast: 2 views, 0 errors, load_sum_milli = 600_000, load_count = 2 -> avg_load = 300ms
-    assert_eq!(pages[2], ("/fast".into(), 2, None, Some(600_000), Some(2)));
+    // /fast: 2 views, 0 errors, load_sum_ms = 600, load_count_w = 2 -> avg_load = 300ms
+    assert_eq!(
+        pages[2],
+        ("/fast".into(), 2.0, None, Some(600.0), Some(2.0))
+    );
     // /err-only: 0 views, 1 error, no PAGE_LOAD
-    assert_eq!(pages[3], ("/err-only".into(), 0, Some(1), None, None));
+    assert_eq!(pages[3], ("/err-only".into(), 0.0, Some(1.0), None, None));
 
     // Merging two windows preserves PAGE_LOAD sums/counts, error counts, and top-K ranking.
     let w2_vitals = make_vitals(&[
@@ -620,7 +636,7 @@ fn worst_performing_pages_ranks_pages_and_computes_avg_load_time_and_error_rate(
     let fast_row = merged_pages.iter().find(|p| p.0 == "/fast").unwrap();
     assert_eq!(
         *fast_row,
-        ("/fast".into(), 4, Some(1), Some(14_600_000), Some(4))
+        ("/fast".into(), 4.0, Some(1.0), Some(14_600.0), Some(4.0))
     );
 }
 

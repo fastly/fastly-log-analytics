@@ -330,7 +330,8 @@ def test_rum_aggregates_alerts_dashboard_header_and_security_accumulator(monkeyp
                 "ngwaf_bot_verification_state": "unverified",
                 "sample_prob": 0.5,
             },
-        )
+        ),
+        emit_weighted=True,
     )
     row = proj.dimension_rows[0]
     assert row["requests"] == 2

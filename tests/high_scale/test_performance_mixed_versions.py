@@ -166,7 +166,7 @@ def _seed_dataset(
         if datetime.fromisoformat(ev["timestamp"]).astimezone(UTC).replace(second=0, microsecond=0)
         not in skip_projection_minutes
     )
-    proj = build_performance_projection_rows(proj_source)
+    proj = build_performance_projection_rows(proj_source, emit_weighted=True)
 
     for d in proj.dimension_rows:
         bucket_dt = datetime.fromisoformat(d["bucket_start"]).astimezone(UTC)

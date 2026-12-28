@@ -3135,23 +3135,39 @@ def _accumulate_security_row(
 
 def _finalize_security_projection(
     dimensions: dict[tuple[datetime, str, str], _SecurityAccumulator],
+    *,
+    emit_weighted: bool = False,
 ) -> SecurityProjection:
     return SecurityProjection(
-        dimension_rows=tuple(_security_dimension_row(b, d, v, acc) for (b, d, v), acc in sorted(dimensions.items()))
+        dimension_rows=tuple(
+            _security_dimension_row(b, d, v, acc, emit_weighted=emit_weighted)
+            for (b, d, v), acc in sorted(dimensions.items())
+        )
     )
 
 
-def build_security_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> SecurityProjection:
+def build_security_projection_rows(
+    rows: tuple[Mapping[str, Any], ...],
+    *,
+    emit_weighted: bool = False,
+) -> SecurityProjection:
     dimensions: dict[tuple[datetime, str, str], _SecurityAccumulator] = defaultdict(_SecurityAccumulator)
     for row in rows:
         if (bucket := _bucket(row.get("timestamp"))) is None:
             continue
         _accumulate_security_row(dimensions, row, bucket)
-    return _finalize_security_projection(dimensions)
+    return _finalize_security_projection(dimensions, emit_weighted=emit_weighted)
 
 
-def _security_dimension_row(bucket: datetime, dimension: str, value: str, acc: _SecurityAccumulator) -> dict[str, Any]:
-    return {
+def _security_dimension_row(
+    bucket: datetime,
+    dimension: str,
+    value: str,
+    acc: _SecurityAccumulator,
+    *,
+    emit_weighted: bool = False,
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
         "bucket_start": bucket.isoformat(),
         "dimension": dimension,
         "value": value,
@@ -3161,11 +3177,17 @@ def _security_dimension_row(bucket: datetime, dimension: str, value: str, acc: _
         "verified_count": acc.verified_count,
         "impersonator_count": acc.impersonator_count,
         "unverified_count": acc.unverified_count,
-        "w_requests": acc.w_requests,
-        "w_verified_count": acc.w_verified_count,
-        "w_impersonator_count": acc.w_impersonator_count,
-        "w_unverified_count": acc.w_unverified_count,
     }
+    if emit_weighted:
+        row.update(
+            {
+                "w_requests": acc.w_requests,
+                "w_verified_count": acc.w_verified_count,
+                "w_impersonator_count": acc.w_impersonator_count,
+                "w_unverified_count": acc.w_unverified_count,
+            }
+        )
+    return row
 
 
 if (_hs_pkg := sys.modules.get("backend.high_scale")) is not None:

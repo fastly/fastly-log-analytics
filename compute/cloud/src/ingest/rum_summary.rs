@@ -952,7 +952,7 @@ pub fn write_summary(
                 if v > poor_bound {
                     m.poor += w;
                 }
-                m.hist.add(scale_metric(&upper, v));
+                m.hist.add_weight(scale_metric(&upper, v), w);
             }
 
             let path = cell(pathname, row).unwrap_or("/");
@@ -960,9 +960,9 @@ pub fn write_summary(
             p.count += w;
             if let Some(v) = val {
                 match upper.as_str() {
-                    "LCP" => p.lcp.add(scale_metric("LCP", v)),
-                    "CLS" => p.cls.add(scale_metric("CLS", v)),
-                    "INP" => p.inp.add(scale_metric("INP", v)),
+                    "LCP" => p.lcp.add_weight(scale_metric("LCP", v), w),
+                    "CLS" => p.cls.add_weight(scale_metric("CLS", v), w),
+                    "INP" => p.inp.add_weight(scale_metric("INP", v), w),
                     "PAGE_LOAD" => {
                         let clamped = v.clamp(0.0, 1.0e12);
                         p.load_sum_ms += clamped * w;

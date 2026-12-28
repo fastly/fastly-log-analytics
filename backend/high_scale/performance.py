@@ -96,12 +96,15 @@ from backend.utils.date_utils import ensure_utc, parse_iso_utc
 logger = logging.getLogger(__name__)
 
 DIMENSIONS_SEMANTIC_VERSION = 3
+DIMENSIONS_UNWEIGHTED_SEMANTIC_VERSION = 2
 _DIMENSIONS_MIN_SUPPORTED_VERSION = 2
 SCATTER_SAMPLE_SIZE = 300
 SCATTER_SEMANTIC_VERSION = 2
 WATERFALL_SEMANTIC_VERSION = 4
+WATERFALL_UNWEIGHTED_SEMANTIC_VERSION = 3
 _WATERFALL_MIN_SUPPORTED_VERSION = 3
 TTL_SEMANTIC_VERSION = 2
+TTL_UNWEIGHTED_SEMANTIC_VERSION = 1
 _TTL_MIN_SUPPORTED_VERSION = 1
 _LEGACY_PRECHECK_TTL = 120.0
 _perf_legacy_precheck_cache: BoundedTTLCache[str, tuple[tuple[datetime, datetime], ...]] = BoundedTTLCache(
@@ -266,14 +269,16 @@ def _finalize_performance_projection(
     dimensions: dict[tuple[datetime, str, str], _Accumulator],
     waterfalls: dict[datetime, _WaterfallSums],
     scatter_candidates: list[tuple[int, int, dict[str, Any]]],
+    *,
+    emit_weighted: bool = False,
 ) -> PerformanceProjection:
     return PerformanceProjection(
         dimension_rows=tuple(
-            _dimension_row(bucket, dimension, value, acc)
+            _dimension_row(bucket, dimension, value, acc, emit_weighted=emit_weighted)
             for (bucket, dimension, value), acc in sorted(dimensions.items())
         ),
         summary_rows=tuple(
-            _summary_row(bucket, sums)
+            _summary_row(bucket, sums, emit_weighted=emit_weighted)
             for bucket, sums in sorted(waterfalls.items())
             if sums.count > 0 or (sums.ttl_lt_60s + sums.ttl_1m_1h + sums.ttl_1h_1d + sums.ttl_gt_1d) > 0
         ),
@@ -283,7 +288,11 @@ def _finalize_performance_projection(
     )
 
 
-def build_performance_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> PerformanceProjection:
+def build_performance_projection_rows(
+    rows: tuple[Mapping[str, Any], ...],
+    *,
+    emit_weighted: bool = False,
+) -> PerformanceProjection:
     dimensions: dict[tuple[datetime, str, str], _Accumulator] = defaultdict(_Accumulator)
     waterfalls: dict[datetime, _WaterfallSums] = defaultdict(_WaterfallSums)
     scatter_candidates: list[tuple[int, int, dict[str, Any]]] = []
@@ -292,7 +301,7 @@ def build_performance_projection_rows(rows: tuple[Mapping[str, Any], ...]) -> Pe
         if bucket is None:
             continue
         _accumulate_performance_row(dimensions, waterfalls, scatter_candidates, row, index, bucket)
-    return _finalize_performance_projection(dimensions, waterfalls, scatter_candidates)
+    return _finalize_performance_projection(dimensions, waterfalls, scatter_candidates, emit_weighted=emit_weighted)
 
 
 def _add_waterfall_and_scatter(
@@ -379,49 +388,64 @@ def _sample_key(row: Mapping[str, Any], index: int) -> int:
     return int.from_bytes(hashlib.blake2b(identity.encode(), digest_size=8).digest(), "big")
 
 
-def _summary_row(bucket: datetime, sums: _WaterfallSums) -> dict[str, Any]:
-    return {
+def _summary_row(
+    bucket: datetime,
+    sums: _WaterfallSums,
+    *,
+    emit_weighted: bool = False,
+) -> dict[str, Any]:
+    row: dict[str, Any] = {
         "bucket_start": bucket.isoformat(),
         "component_count": sums.count,
-        "w_component_count": sums.w_count,
         "first_byte_count": sums.first_byte_count,
-        "w_first_byte_count": sums.w_first_byte_count,
         "last_byte_count": sums.last_byte_count,
-        "w_last_byte_count": sums.w_last_byte_count,
-        "semantic_version": WATERFALL_SEMANTIC_VERSION,
+        "semantic_version": WATERFALL_SEMANTIC_VERSION if emit_weighted else WATERFALL_UNWEIGHTED_SEMANTIC_VERSION,
         "edge_processing_sum_ms": sums.edge_processing,
-        "w_edge_processing_sum_ms": sums.w_edge_processing,
         "origin_wait_sum_ms": sums.origin_wait,
-        "w_origin_wait_sum_ms": sums.w_origin_wait,
         "origin_download_sum_ms": sums.origin_download,
-        "w_origin_download_sum_ms": sums.w_origin_download,
         "client_download_sum_ms": sums.client_download,
-        "w_client_download_sum_ms": sums.w_client_download,
         "ttl_lt_60s": sums.ttl_lt_60s,
-        "w_ttl_lt_60s": sums.w_ttl_lt_60s,
         "ttl_1m_1h": sums.ttl_1m_1h,
-        "w_ttl_1m_1h": sums.w_ttl_1m_1h,
         "ttl_1h_1d": sums.ttl_1h_1d,
-        "w_ttl_1h_1d": sums.w_ttl_1h_1d,
         "ttl_gt_1d": sums.ttl_gt_1d,
-        "w_ttl_gt_1d": sums.w_ttl_gt_1d,
-        "ttl_semantic_version": TTL_SEMANTIC_VERSION,
+        "ttl_semantic_version": TTL_SEMANTIC_VERSION if emit_weighted else TTL_UNWEIGHTED_SEMANTIC_VERSION,
     }
+    if emit_weighted:
+        row.update(
+            {
+                "w_component_count": sums.w_count,
+                "w_first_byte_count": sums.w_first_byte_count,
+                "w_last_byte_count": sums.w_last_byte_count,
+                "w_edge_processing_sum_ms": sums.w_edge_processing,
+                "w_origin_wait_sum_ms": sums.w_origin_wait,
+                "w_origin_download_sum_ms": sums.w_origin_download,
+                "w_client_download_sum_ms": sums.w_client_download,
+                "w_ttl_lt_60s": sums.w_ttl_lt_60s,
+                "w_ttl_1m_1h": sums.w_ttl_1m_1h,
+                "w_ttl_1h_1d": sums.w_ttl_1h_1d,
+                "w_ttl_gt_1d": sums.w_ttl_gt_1d,
+            }
+        )
+    return row
 
 
-def _dimension_row(bucket: datetime, dimension: str, value: str, acc: _Accumulator) -> dict[str, Any]:
+def _dimension_row(
+    bucket: datetime,
+    dimension: str,
+    value: str,
+    acc: _Accumulator,
+    *,
+    emit_weighted: bool = False,
+) -> dict[str, Any]:
     lat_p50, lat_p95, lat_p99 = _percentiles(acc.latencies, (0.50, 0.95, 0.99))
     latency_sk = _weighted_sketch(acc.latencies, acc.latency_weights)
-    return {
+    row: dict[str, Any] = {
         "bucket_start": bucket.isoformat(),
         "dimension": dimension,
         "value": value,
         "requests": acc.requests,
-        "w_requests": acc.w_requests,
         "latency_count": len(acc.latencies),
-        "w_latency_count": acc.w_latency_count,
         "latency_sum_ms": sum(acc.latencies) if acc.latencies else None,
-        "w_latency_sum_ms": acc.w_latency_sum_ms if acc.latencies else None,
         "latency_p50_ms": lat_p50,
         "latency_p95_ms": lat_p95,
         "latency_p99_ms": lat_p99,
@@ -429,9 +453,18 @@ def _dimension_row(bucket: datetime, dimension: str, value: str, acc: _Accumulat
         "latency_max_us": max(acc.latencies) if acc.latencies else None,
         "latency_sk_v": latency_sk[0],
         "latency_sk_w": latency_sk[1],
-        "latency_sk_wf": latency_sk[2],
-        "semantic_version": DIMENSIONS_SEMANTIC_VERSION,
+        "semantic_version": DIMENSIONS_SEMANTIC_VERSION if emit_weighted else DIMENSIONS_UNWEIGHTED_SEMANTIC_VERSION,
     }
+    if emit_weighted:
+        row.update(
+            {
+                "w_requests": acc.w_requests,
+                "w_latency_count": acc.w_latency_count,
+                "w_latency_sum_ms": acc.w_latency_sum_ms if acc.latencies else None,
+                "latency_sk_wf": latency_sk[2],
+            }
+        )
+    return row
 
 
 _HS_PERF_CACHE_TTL = float(os.getenv("HS_PERF_CACHE_TTL_SECONDS", "60"))
