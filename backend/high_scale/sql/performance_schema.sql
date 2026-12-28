@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS performance_minute_dimensions
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_dimensions', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, dimension, value, batch_id)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 CREATE TABLE IF NOT EXISTS performance_minute_dimensions_v2
 (
@@ -47,7 +48,9 @@ CREATE TABLE IF NOT EXISTS performance_minute_dimensions_v2
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_dimensions_v2', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, dimension, bucket_start, value, batch_id)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1,
+         merge_selector_base = 8;
 
 CREATE TABLE IF NOT EXISTS performance_minute_summary
 (
@@ -72,7 +75,8 @@ CREATE TABLE IF NOT EXISTS performance_minute_summary
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_summary', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, batch_id)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 CREATE TABLE IF NOT EXISTS performance_scatter_samples
 (
@@ -89,4 +93,5 @@ CREATE TABLE IF NOT EXISTS performance_scatter_samples
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_scatter_samples', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, sample_key, batch_id)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;

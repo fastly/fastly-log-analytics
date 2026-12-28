@@ -54,4 +54,5 @@ ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/network_minute_dimensio
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, dimension, value, c_speed, batch_id)
 TTL bucket_start + INTERVAL 30 DAY
-SETTINGS ttl_only_drop_parts = 1;
+SETTINGS ttl_only_drop_parts = 1,
+         merge_selector_base = 8;

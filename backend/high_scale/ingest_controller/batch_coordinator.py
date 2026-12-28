@@ -48,7 +48,6 @@ from backend.high_scale.archive import (
     write_batch_archive_checkpoint,
 )
 from backend.high_scale.archive.clickhouse_batch import (
-    _DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES,
     BaseClickHouseBatchAdapter,
     PreEncodedRequestFacts,
     publication_batch_uuid,
@@ -1053,10 +1052,7 @@ class HighScaleIngestController:
         if prepared is None:
             return None
 
-        max_chunk_bytes = max(
-            1,
-            int(os.getenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", str(_DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES))),
-        )
+        max_chunk_bytes = self._serving.request_facts_max_chunk_bytes()
         with prepared:
             if prepared.deferred_from_index is not None:
                 deferred_descs = [desc for desc, _ in sources_payloads[prepared.deferred_from_index :]]
@@ -1957,10 +1953,7 @@ class HighScaleIngestController:
             if total_accepted == 0 or total_accepted != expected_events:
                 return None
             emit_v2 = self._serving.supports_request_facts_v2_dual_write()
-            max_chunk_bytes = max(
-                1,
-                int(os.getenv("HIGH_SCALE_INSERT_MAX_CHUNK_BYTES", str(_DEFAULT_REQUEST_FACTS_MAX_CHUNK_BYTES))),
-            )
+            max_chunk_bytes = self._serving.request_facts_max_chunk_bytes()
             batch_uuid = publication_batch_uuid(service_id, domain, str(owner_epoch), batch_id)
             finalized_res = self._finalize_native_request_batch(
                 service_id=service_id,

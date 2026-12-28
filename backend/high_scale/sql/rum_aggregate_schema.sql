@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS rum_vitals_aggregates
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/rum_vitals_aggregates', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, dimension, value, batch_id)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 CREATE TABLE IF NOT EXISTS rum_error_aggregates
 (
@@ -27,4 +28,5 @@ CREATE TABLE IF NOT EXISTS rum_error_aggregates
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/rum_error_aggregates', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, dimension, value, batch_id)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;

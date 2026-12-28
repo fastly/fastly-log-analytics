@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS origin_minute_summary
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/origin_minute_summary', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, batch_id)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 CREATE TABLE IF NOT EXISTS origin_minute_dimensions
 (
@@ -61,4 +62,6 @@ CREATE TABLE IF NOT EXISTS origin_minute_dimensions
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/origin_minute_dimensions', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, dimension, value, batch_id)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1,
+         merge_selector_base = 8;

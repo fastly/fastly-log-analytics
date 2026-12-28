@@ -17,4 +17,5 @@ ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{shard}/session_gap_
 PARTITION BY toYYYYMMDD(gap_bucket)
 ORDER BY (service_id, gap_bucket, has_ip, client_ip, ja4, batch_id, publication_state)
 TTL gap_bucket + INTERVAL 30 DAY
-SETTINGS ttl_only_drop_parts = 1;
+SETTINGS ttl_only_drop_parts = 1,
+         merge_selector_base = 8;
