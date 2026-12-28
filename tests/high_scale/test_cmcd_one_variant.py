@@ -155,3 +155,22 @@ def test_each_digest_is_computed_once(seeded_db: Any) -> None:
 
     assert sql["timeseries"].count("TDigest") == 2
     assert sql["sessions_and_breakdowns"].count("TDigest") == 1
+
+
+def test_one_variant_hoists_has_ot_probe_out_of_queries(seeded_db: Any) -> None:
+    client = _MaterializedClient(seeded_db)
+    _page(client, "mixed", None)
+    probes = [q for q, _ in client.calls if "cmcd:has_ot_probe" in q]
+    assert len(probes) == 1
+    assert "LIMIT 1" in probes[0]
+    for name in ("timeseries", "sessions_and_breakdowns"):
+        q = next(q for q, _ in client.calls if f"cmcd:{name}" in q)
+        assert "SELECT count() FROM (SELECT 1 FROM cmcd_projection_facts" not in q
+        assert "(_cmcd_ot = 'v') AS vid" in q
+
+    untyped_client = _MaterializedClient(seeded_db)
+    _page(untyped_client, "untyped", None)
+    for name in ("timeseries", "sessions_and_breakdowns"):
+        q = next(q for q, _ in untyped_client.calls if f"cmcd:{name}" in q)
+        assert "SELECT count() FROM (SELECT 1 FROM cmcd_projection_facts" not in q
+        assert "toUInt8(1) AS vid" in q
