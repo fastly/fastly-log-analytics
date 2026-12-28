@@ -6,7 +6,7 @@ import { Hll } from "./dashboard/hll";
 import { readColumns } from "./dashboard/parquet";
 import { GENERATED_INSIGHT_SUMMARY_CONTRACT } from "../generated/catalogMeta.generated";
 import { sourceFieldsFromMarker, sourceMarkerCompleteProbabilityV2 } from "./source-coverage";
-import type { Rollup, RollupAgg, RollupResidual } from "./dashboard/rollup-query";
+import { emptyAgg, type Rollup, type RollupAgg, type RollupResidual } from "./dashboard/rollup-query";
 import {
   addElapsed,
   getOrCreateAgg as aggOf,
@@ -228,6 +228,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
     let connectionMixExact = true;
     let completeSourceCoverage = true;
     const cities = new Map<string, RollupAgg>();
+    const cityPairs = new Map<string, Map<string, RollupAgg>>();
     const protos = new Map<string, RollupAgg>();
     const oips = new Map<string, RollupAgg>();
     const fields = new Map<string, Map<string, number>>(INSIGHTS_RESIDUAL_FIELDS.map((field) => [field, new Map()]));
@@ -248,17 +249,47 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
     const rfdJa4 = new Map<string, RollupAgg>();
     const rfdJa3 = new Map<string, RollupAgg>();
     const latCity = new Map<string, RollupAgg>();
+    const latCityTuples = new Map<string, Map<string | null, Map<string | null, RollupAgg>>>();
     const latPop = new Map<string, RollupAgg>();
     const latServerRegion = new Map<string, RollupAgg>();
     const latOttfb = new Map<string, RollupAgg>();
     const latTimeoutSplit = new Map<string, RollupAgg>();
     const latMetroDr = new Map<string, RollupAgg>();
     const latAsnMetro = new Map<string, RollupAgg>();
+    const latAsnMetroPairs = new Map<number, Map<number, RollupAgg>>();
     const insAsn = new Map<string, RollupAgg>();
     const insAsnCTypeMix = new Map<string, RollupAgg>();
+    const insAsnCTypePairs = new Map<string, Map<string | null, RollupAgg>>();
     const insAsnHealth = new Map<string, RollupAgg>();
     const urls = new Map<string, RollupAgg>();
     const shieldRoutes = new Map<string, RollupAgg>();
+    const shieldRoutePairs = new Map<string, Map<string, RollupAgg>>();
+    const aggPair = <K1, K2>(outer: Map<K1, Map<K2, RollupAgg>>, k1: K1, k2: K2): RollupAgg => {
+      let inner = outer.get(k1);
+      if (!inner) {
+        inner = new Map();
+        outer.set(k1, inner);
+      }
+      let agg = inner.get(k2);
+      if (!agg) {
+        agg = emptyAgg();
+        inner.set(k2, agg);
+      }
+      return agg;
+    };
+    const aggTriple = <K1, K2, K3>(
+      outer: Map<K1, Map<K2, Map<K3, RollupAgg>>>,
+      k1: K1,
+      k2: K2,
+      k3: K3,
+    ): RollupAgg => {
+      let mid = outer.get(k1);
+      if (!mid) {
+        mid = new Map();
+        outer.set(k1, mid);
+      }
+      return aggPair(mid, k2, k3);
+    };
     return {
       async add(file) {
         const kinds = new Map<string, ParquetKind>(
@@ -389,10 +420,11 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           const ost = toNumber(ostCol[i]);
           const c = cache[i] ?? null;
 
-          const city = aggOf(cities, JSON.stringify([
+          const city = aggPair(
+            cityPairs,
             geoCountry[i] ?? plainCountry[i] ?? "Unknown",
             geoCity[i] ?? plainCity[i] ?? "Unknown",
-          ]));
+          );
           city.requests += weight;
           if (s !== null && (s >= 400 || s === 0)) city.errors += weight;
           if (s !== null && s >= 500 && s <= 599) city.status5xx += weight;
@@ -575,7 +607,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
 
           const latCityName = nonEmpty(plainCity[i]);
           if (latCityName !== null) {
-            const x = aggOf(latCity, JSON.stringify([latCityName, region[i] ?? null, plainCountry[i] ?? null]));
+            const x = aggTriple(latCityTuples, latCityName, region[i] ?? null, plainCountry[i] ?? null);
             x.requests += weight;
             addElapsed(x, elapsed, weight);
           }
@@ -607,7 +639,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
               const asnNum = toFiniteNumber(asn[i]);
               const rtt = toFiniteNumber(tcpRttCol[i]);
               if (asnNum !== null && Number.isSafeInteger(asnNum) && rtt !== null && rtt > 0) {
-                const x = aggOf(latAsnMetro, JSON.stringify([asnNum, metroInt]));
+                const x = aggPair(latAsnMetroPairs, asnNum, metroInt);
                 x.requests += weight;
                 addElapsed(x, Math.round(rtt), weight);
               }
@@ -640,7 +672,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           }
           const cType = nonEmpty(cTypeCol[i]);
           if (cType !== null) {
-            const x = aggOf(insAsnCTypeMix, JSON.stringify([cType, cSpeedCol[i] ?? null]));
+            const x = aggPair(insAsnCTypePairs, cType, cSpeedCol[i] ?? null);
             x.requests += weight;
           }
 
@@ -681,7 +713,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           const matched = shields.get(e.rid);
           if (!matched) continue;
           for (const sh of matched) {
-            const agg = aggOf(shieldRoutes, JSON.stringify([e.pop, sh.pop]));
+            const agg = aggPair(shieldRoutePairs, e.pop, sh.pop);
             const weight = e.weight * sh.weight;
             agg.requests += weight;
             if (e.us !== null && sh.us !== null) {
@@ -693,6 +725,23 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         }
       },
       finish(): Rollup {
+        for (const [k1, inner] of cityPairs) {
+          for (const [k2, agg] of inner) cities.set(JSON.stringify([k1, k2]), agg);
+        }
+        for (const [k1, mid] of latCityTuples) {
+          for (const [k2, inner] of mid) {
+            for (const [k3, agg] of inner) latCity.set(JSON.stringify([k1, k2, k3]), agg);
+          }
+        }
+        for (const [k1, inner] of latAsnMetroPairs) {
+          for (const [k2, agg] of inner) latAsnMetro.set(JSON.stringify([k1, k2]), agg);
+        }
+        for (const [k1, inner] of insAsnCTypePairs) {
+          for (const [k2, agg] of inner) insAsnCTypeMix.set(JSON.stringify([k1, k2]), agg);
+        }
+        for (const [k1, inner] of shieldRoutePairs) {
+          for (const [k2, agg] of inner) shieldRoutes.set(JSON.stringify([k1, k2]), agg);
+        }
         if (refStemCounts.size > 0) fields.set(REF_STEM, refStemCounts);
         const dims = new Map<string, Map<string, RollupAgg>>([["city", cities], ["proto", protos]]);
         if (oips.size > 0) dims.set("oip", oips);
