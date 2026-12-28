@@ -414,6 +414,35 @@ pub fn filtered_origin_series_cap(field: &str) -> usize {
     }
 }
 
+/// All `filtered_perf` field names in deterministic write order.
+pub const FILTERED_PERF_FIELDS: [&str; 4] = [
+    "status:url",
+    "status:asn",
+    "status:ttl_bucket",
+    "status:waterfall",
+];
+
+/// All `filtered_perf_series` field names in deterministic write order.
+pub const FILTERED_PERF_SERIES_FIELDS: [&str; 1] = ["status:waterfall"];
+
+/// Max `(status, ...)` keys kept per `filtered_perf` field per window or hour bundle.
+pub fn filtered_perf_cap(field: &str) -> usize {
+    match field {
+        "status:url" | "status:asn" => 1000,
+        "status:ttl_bucket" => FILTERED_NET_STATUS_K * 4,
+        "status:waterfall" => FILTERED_NET_STATUS_K,
+        _ => 16,
+    }
+}
+
+/// Max `(status, ...)` keys kept per `filtered_perf_series` field per window or bundle.
+pub fn filtered_perf_series_cap(field: &str) -> usize {
+    match field {
+        "status:waterfall" => FILTERED_NET_STATUS_K,
+        _ => 16,
+    }
+}
+
 /// `{scope}processed/summary/{table}/`: a tree apart from the window files, so their readers'
 /// LIST caps and `window=` parsing never see summaries.
 pub fn summary_prefix(scope: &str, table: &str) -> String {

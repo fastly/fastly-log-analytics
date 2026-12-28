@@ -48,7 +48,7 @@ import {
   SHIELDING_PREFLIGHT_RESIDUAL,
 } from "../network-residual";
 import { createOriginFilteredResidual, ORIGIN_RESIDUAL } from "../origin-residual";
-import { PERFORMANCE_RESIDUAL } from "../performance-residual";
+import { createPerformanceFilteredResidual, PERFORMANCE_RESIDUAL } from "../performance-residual";
 import { VALUE_SUMMARY_TAB_RESIDUAL } from "../value-residual";
 import { INSIGHTS_BASELINE_SUMMARY_SPEC } from "../insights-rollup";
 import { MissingCloudFileError } from "./file-errors";
@@ -3087,5 +3087,34 @@ describe("summary-first manifest prefetch, residual budget unification, and raw 
     );
     expect(res).toBeNull();
     expect(fetchFile).not.toHaveBeenCalled();
+  });
+});
+
+describe("filtered_perf rollup serialization and merge", () => {
+  it("round-trips filteredPerf, filteredPerfWaterfall, and filteredPerfSeries across serialize/deserialize/merge", async () => {
+    const acc0 = createPerformanceFilteredResidual("200").accumulate(T0, T0 + 300_000);
+    const acc1 = createPerformanceFilteredResidual("200").accumulate(T0 + 300_000, T0 + 600_000);
+    for (const file of RAW) {
+      await acc0.add(BUFFERS[file.key]);
+      await acc1.add(BUFFERS[file.key]);
+    }
+    const r0 = acc0.finish();
+    const r1 = acc1.finish();
+    const rt0 = deserializeDecodedRollup(serializeDecodedRollup(r0))!;
+    const rt1 = deserializeDecodedRollup(serializeDecodedRollup(r1))!;
+    const wfKey = JSON.stringify(["200", ""]);
+    expect(rt0.filteredPerfWaterfall?.get(wfKey)).toEqual(r0.filteredPerfWaterfall?.get(wfKey));
+    expect(rt0.filteredPerfSeries?.get(wfKey)).toEqual(r0.filteredPerfSeries?.get(wfKey));
+    const merged = mergeRollups([rt0, rt1]);
+    expect(merged.filteredPerfWaterfall?.get(wfKey)?.count).toBe(
+      (r0.filteredPerfWaterfall?.get(wfKey)?.count ?? 0) + (r1.filteredPerfWaterfall?.get(wfKey)?.count ?? 0),
+    );
+    expect(merged.filteredPerfSeries?.get(wfKey)?.size).toBe(
+      (r0.filteredPerfSeries?.get(wfKey)?.size ?? 0) + (r1.filteredPerfSeries?.get(wfKey)?.size ?? 0),
+    );
+    const ttl0 = [...(r0.filteredPerf?.get("status:ttl_bucket")?.values() ?? [])].reduce((s, a) => s + a.requests, 0);
+    const ttl1 = [...(r1.filteredPerf?.get("status:ttl_bucket")?.values() ?? [])].reduce((s, a) => s + a.requests, 0);
+    const ttlMerged = [...(merged.filteredPerf?.get("status:ttl_bucket")?.values() ?? [])].reduce((s, a) => s + a.requests, 0);
+    expect(ttlMerged).toBe(ttl0 + ttl1);
   });
 });

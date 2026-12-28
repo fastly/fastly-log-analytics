@@ -444,6 +444,49 @@ const FILTERED_ORIGIN_SERIES_COLS: &[(C, Op)] = &[
     (C::TtfbHist, Merge),
 ];
 
+const FILTERED_PERF_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::ElapsedSum, Sum),
+    (C::ElapsedCount, Sum),
+    (C::ElapsedHist, Merge),
+    (C::WaterfallCount, Sum),
+    (C::WaterfallFirstByteCount, Sum),
+    (C::WaterfallLastByteCount, Sum),
+    (C::EdgeProcessingSum, Sum),
+    (C::OriginWaitSum, Sum),
+    (C::OriginDownloadSum, Sum),
+    (C::ClientDownloadSum, Sum),
+];
+
+const FILTERED_PERF_ELAPSED_SUM_IDX: usize = 2;
+const FILTERED_PERF_ELAPSED_COUNT_IDX: usize = 3;
+const FILTERED_PERF_ELAPSED_HIST_IDX: usize = 4;
+const _: () = assert!(matches!(
+    FILTERED_PERF_COLS[FILTERED_PERF_ELAPSED_SUM_IDX].0,
+    C::ElapsedSum
+));
+const _: () = assert!(matches!(
+    FILTERED_PERF_COLS[FILTERED_PERF_ELAPSED_COUNT_IDX].0,
+    C::ElapsedCount
+));
+const _: () = assert!(matches!(
+    FILTERED_PERF_COLS[FILTERED_PERF_ELAPSED_HIST_IDX].0,
+    C::ElapsedHist
+));
+
+const FILTERED_PERF_SERIES_COLS: &[(C, Op)] = &[
+    (C::Requests, Sum),
+    (C::CacheStateV2Requests, Sum),
+    (C::WaterfallCount, Sum),
+    (C::WaterfallFirstByteCount, Sum),
+    (C::WaterfallLastByteCount, Sum),
+    (C::EdgeProcessingSum, Sum),
+    (C::OriginWaitSum, Sum),
+    (C::OriginDownloadSum, Sum),
+    (C::ClientDownloadSum, Sum),
+];
+
 /// A bundle of `(field, value)` rows that sum per value (and, when `timed`, per bucket), cut to
 /// the values with the most requests (`cols[0]`) and counted in `dim_totals`.
 pub(super) struct Group {
@@ -469,7 +512,7 @@ const ORIGIN_SERIES_COLS: &[(C, Op)] = &[
     (C::MissRequests, Sum),
 ];
 
-pub(super) const GROUPS: [Group; 28] = [
+pub(super) const GROUPS: [Group; 30] = [
     Group {
         name: "dims",
         cols: DIM_COLS,
@@ -713,6 +756,20 @@ pub(super) const GROUPS: [Group; 28] = [
         fields: &summary::FILTERED_ORIGIN_SERIES_FIELDS,
         gated: &summary::FILTERED_ORIGIN_SERIES_FIELDS,
     },
+    Group {
+        name: "filtered_perf",
+        cols: FILTERED_PERF_COLS,
+        timed: false,
+        fields: &summary::FILTERED_PERF_FIELDS,
+        gated: &summary::FILTERED_PERF_FIELDS,
+    },
+    Group {
+        name: "filtered_perf_series",
+        cols: FILTERED_PERF_SERIES_COLS,
+        timed: true,
+        fields: &summary::FILTERED_PERF_SERIES_FIELDS,
+        gated: &summary::FILTERED_PERF_SERIES_FIELDS,
+    },
 ];
 
 #[inline]
@@ -746,6 +803,8 @@ pub(super) fn group_index(name: &str) -> Option<usize> {
         "filtered_net_series" => Some(25),
         "filtered_origin" => Some(26),
         "filtered_origin_series" => Some(27),
+        "filtered_perf" => Some(28),
+        "filtered_perf_series" => Some(29),
         _ => None,
     }
 }
@@ -774,6 +833,8 @@ impl Group {
             ("filtered_net_series", field) => summary::filtered_net_series_cap(field),
             ("filtered_origin", field) => summary::filtered_origin_cap(field),
             ("filtered_origin_series", field) => summary::filtered_origin_series_cap(field),
+            ("filtered_perf", field) => summary::filtered_perf_cap(field),
+            ("filtered_perf_series", field) => summary::filtered_perf_series_cap(field),
             _ => summary::DIM_K,
         }
     }
@@ -791,6 +852,12 @@ impl Group {
             }
             Unit::Day if self.name == "urls" && (field == "url" || field == "asn") => DAY_URL_K,
             Unit::Day if self.name == "filtered_origin" && field == "status:url" => DAY_URL_K,
+            Unit::Day
+                if self.name == "filtered_perf"
+                    && (field == "status:url" || field == "status:asn") =>
+            {
+                DAY_URL_K
+            }
             Unit::Day if self.name == "proxy" => summary::SAMPLE_K,
             Unit::Day if self.name == "assets" && field == "asset_status" => {
                 summary::ASSET_STATUS_DAY_K
@@ -1204,11 +1271,35 @@ impl GroupAcc {
         (reqs, elapsed_max, elapsed_avg, ttfb_max)
     }
 
+    /// `(requests, elapsed_max_us, elapsed_avg_us, 0)` for a `filtered_perf` `status:url`/`status:asn` entry.
+    fn elapsed_metrics(c: &[Cell]) -> (i64, i64, i64, i64) {
+        let reqs = int(c.first().unwrap_or(&Cell::Null));
+        let elapsed_sum = match c.get(FILTERED_PERF_ELAPSED_SUM_IDX) {
+            Some(Cell::F(s)) => *s,
+            _ => 0.0,
+        };
+        let elapsed_cnt = match c.get(FILTERED_PERF_ELAPSED_COUNT_IDX) {
+            Some(Cell::I(cnt)) => *cnt,
+            _ => 0,
+        };
+        let elapsed_max = match c.get(FILTERED_PERF_ELAPSED_HIST_IDX) {
+            Some(Cell::H(h)) if !h.is_empty() => h.max,
+            Some(Cell::PackedHist(bytes)) => Hist::packed_max(bytes).unwrap_or(0),
+            _ => 0,
+        };
+        let elapsed_avg = if elapsed_cnt > 0 {
+            (elapsed_sum / elapsed_cnt as f64) as i64
+        } else {
+            0
+        };
+        (reqs, elapsed_max, elapsed_avg, 0)
+    }
+
     fn url_selection_flags(
         entries: &[(&String, &[Cell])],
         cut: usize,
         min_requests: i64,
-        ttfb_only: bool,
+        mode: UrlSelectionMode,
     ) -> Vec<bool> {
         let n = entries.len();
         if n <= cut {
@@ -1216,17 +1307,17 @@ impl GroupAcc {
         }
         let metrics: Vec<(i64, i64, i64, i64)> = entries
             .iter()
-            .map(|(_, cells)| {
-                if ttfb_only {
+            .map(|(_, cells)| match mode {
+                UrlSelectionMode::TtfbOnly => {
                     let ttfb_max = match cells.get(FILTERED_ORIGIN_TTFB_IDX) {
                         Some(Cell::H(h)) if !h.is_empty() => h.max,
                         Some(Cell::PackedHist(bytes)) => Hist::packed_max(bytes).unwrap_or(0),
                         _ => 0,
                     };
                     (int(cells.first().unwrap_or(&Cell::Null)), 0, 0, ttfb_max)
-                } else {
-                    Self::url_metrics(cells)
                 }
+                UrlSelectionMode::ElapsedOnly => Self::elapsed_metrics(cells),
+                UrlSelectionMode::Full => Self::url_metrics(cells),
             })
             .collect();
         let mut selected = vec![false; n];
@@ -1234,7 +1325,11 @@ impl GroupAcc {
         let reserve = summary::SLOW_URL_RESERVE.min(cut);
         let eligible_reserve = reserve / 2;
         let unconditional_reserve = reserve - eligible_reserve;
-        let cmp_kinds = if ttfb_only { 2..3 } else { 0..3 };
+        let cmp_kinds = match mode {
+            UrlSelectionMode::Full => 0..3,
+            UrlSelectionMode::TtfbOnly => 2..3,
+            UrlSelectionMode::ElapsedOnly => 0..2,
+        };
         for cmp_kind in cmp_kinds {
             for (eligible_only, limit) in [(true, eligible_reserve), (false, unconditional_reserve)]
             {
@@ -1295,7 +1390,7 @@ impl GroupAcc {
         selected
     }
 
-    fn retain_urls_with(&mut self, keep: usize, min_requests: i64, ttfb_only: bool) -> bool {
+    fn retain_urls_with(&mut self, keep: usize, min_requests: i64, mode: UrlSelectionMode) -> bool {
         let GroupRows::Untimed(map) = &mut self.values else {
             unreachable!("urls group is untimed");
         };
@@ -1307,7 +1402,7 @@ impl GroupAcc {
             return true;
         }
         let entries: Vec<(&String, &[Cell])> = map.iter().map(|(k, c)| (k, c.as_slice())).collect();
-        let selected = Self::url_selection_flags(&entries, keep, min_requests, ttfb_only);
+        let selected = Self::url_selection_flags(&entries, keep, min_requests, mode);
         let drop_keys: std::collections::HashSet<String> = entries
             .into_iter()
             .zip(selected)
@@ -1322,13 +1417,13 @@ impl GroupAcc {
         &self,
         cut: usize,
         min_requests: i64,
-        ttfb_only: bool,
+        mode: UrlSelectionMode,
     ) -> Vec<(&String, &[Cell])> {
         let GroupRows::Untimed(map) = &self.values else {
             unreachable!("urls group is untimed");
         };
         let entries: Vec<(&String, &[Cell])> = map.iter().map(|(k, c)| (k, c.as_slice())).collect();
-        let selected = Self::url_selection_flags(&entries, cut, min_requests, ttfb_only);
+        let selected = Self::url_selection_flags(&entries, cut, min_requests, mode);
         let mut kept: Vec<_> = entries
             .into_iter()
             .zip(selected)
@@ -1340,7 +1435,7 @@ impl GroupAcc {
     }
 
     pub(super) fn ranked_urls(&self, cut: usize, min_requests: i64) -> Vec<(&String, &[Cell])> {
-        self.ranked_urls_with(cut, min_requests, false)
+        self.ranked_urls_with(cut, min_requests, UrlSelectionMode::Full)
     }
 
     /// Untimed values by `score desc, value asc`.
@@ -1616,7 +1711,8 @@ const INSIGHTS_GROUPS: &[&str] = &["crawler_ua", "ins_url", "ins_ip", "ins_lat",
 /// groups read exclusively by one page share a row group to avoid extra 111-column footers,
 /// while distinct consumers (`origin`, `urls`, `value`, `shield_routes`, `filtered_rollups`,
 /// `filtered_value`, `filtered_net` + `filtered_net_series`, `filtered_origin` +
-/// `filtered_origin_series`, `ins_source`, `asset_urls`) stay
+/// `filtered_origin` + `filtered_origin_series` + `filtered_perf` + `filtered_perf_series`,
+/// `ins_source`, `asset_urls`) stay
 /// isolated. Ordered for `OPT3d`: `write()`
 /// splits at index 2 (`value`, `BIN_ASSET_GROUPS`) before `overview`/`FIELD_GROUPS` and at
 /// `len - 1` (`asset_urls`) after `SLICE_GROUPS`/`sessions`.
@@ -1635,10 +1731,22 @@ const GROUP_SECTIONS: &[&[&str]] = &[
     &["filtered_rollups"],
     &["filtered_value"],
     &["filtered_net", "filtered_net_series"],
-    &["filtered_origin", "filtered_origin_series"],
+    &[
+        "filtered_origin",
+        "filtered_origin_series",
+        "filtered_perf",
+        "filtered_perf_series",
+    ],
     SECURITY_GROUPS,
     &["asset_urls"],
 ];
+
+#[derive(Clone, Copy)]
+pub(super) enum UrlSelectionMode {
+    Full,
+    TtfbOnly,
+    ElapsedOnly,
+}
 
 impl Acc {
     pub(super) fn new(unit: Unit) -> Self {
@@ -2186,11 +2294,15 @@ impl Acc {
             for (field, acc) in fields.iter_mut() {
                 let cut = group.keep(field);
                 let cut_any = if group.name == "urls" && field == "url" {
-                    acc.retain_urls_with(cut, 5, false)
+                    acc.retain_urls_with(cut, 5, UrlSelectionMode::Full)
                 } else if group.name == "urls" && field == "asn" {
-                    acc.retain_urls_with(cut, 10, false)
+                    acc.retain_urls_with(cut, 10, UrlSelectionMode::Full)
                 } else if group.name == "filtered_origin" && field == "status:url" {
-                    acc.retain_urls_with(cut, 5, true)
+                    acc.retain_urls_with(cut, 5, UrlSelectionMode::TtfbOnly)
+                } else if group.name == "filtered_perf" && field == "status:url" {
+                    acc.retain_urls_with(cut, 5, UrlSelectionMode::ElapsedOnly)
+                } else if group.name == "filtered_perf" && field == "status:asn" {
+                    acc.retain_urls_with(cut, 10, UrlSelectionMode::ElapsedOnly)
                 } else if group.name == "ins_ip" && field == "ip_win" {
                     let GroupRows::Untimed(map) = &mut acc.values else {
                         unreachable!("ins_ip group is untimed");
@@ -2471,7 +2583,11 @@ impl Acc {
                                 } else if group.name == "urls" && field == "asn" {
                                     acc.ranked_urls(cut, 10)
                                 } else if group.name == "filtered_origin" && field == "status:url" {
-                                    acc.ranked_urls_with(cut, 5, true)
+                                    acc.ranked_urls_with(cut, 5, UrlSelectionMode::TtfbOnly)
+                                } else if group.name == "filtered_perf" && field == "status:url" {
+                                    acc.ranked_urls_with(cut, 5, UrlSelectionMode::ElapsedOnly)
+                                } else if group.name == "filtered_perf" && field == "status:asn" {
+                                    acc.ranked_urls_with(cut, 10, UrlSelectionMode::ElapsedOnly)
                                 } else if group.name == "ins_ip" && field == "ip_win" {
                                     GroupAcc::ranked_untimed_by(map, GroupAcc::ip_win_score)
                                 } else if group.name == "ins_ip" && field == "ip_rsa" {
@@ -3251,6 +3367,25 @@ mod layout_tests {
             2,
             base_ms,
         );
+        fill_group(&mut acc, "filtered_perf", "status:url", 50, 1, base_ms);
+        fill_group(&mut acc, "filtered_perf", "status:asn", 20, 1, base_ms);
+        fill_group(
+            &mut acc,
+            "filtered_perf",
+            "status:ttl_bucket",
+            8,
+            1,
+            base_ms,
+        );
+        fill_group(&mut acc, "filtered_perf", "status:waterfall", 4, 1, base_ms);
+        fill_group(
+            &mut acc,
+            "filtered_perf_series",
+            "status:waterfall",
+            2,
+            2,
+            base_ms,
+        );
 
         let src_idx = group_index("ins_source").unwrap();
         let src_fields = &mut acc.groups[src_idx];
@@ -3400,15 +3535,17 @@ mod layout_tests {
             filtered_net_rg,
             &vec!["filtered_net".to_owned(), "filtered_net_series".to_owned()]
         );
-        let filtered_origin_rg = rgs
+        let filtered_status_rg = rgs
             .iter()
             .find(|names| names.iter().any(|n| n == "filtered_origin"))
-            .expect("filtered_origin rg");
+            .expect("filtered_origin/filtered_perf rg");
         assert_eq!(
-            filtered_origin_rg,
+            filtered_status_rg,
             &vec![
                 "filtered_origin".to_owned(),
-                "filtered_origin_series".to_owned()
+                "filtered_origin_series".to_owned(),
+                "filtered_perf".to_owned(),
+                "filtered_perf_series".to_owned(),
             ]
         );
 
@@ -3863,6 +4000,25 @@ mod layout_tests {
                 ],
                 only: &[],
             },
+            Spec {
+                name: "filtered-perf",
+                groups: &["filtered_perf", "filtered_perf_series", "dim_totals"],
+                columns: &[
+                    "requests",
+                    "cache_state_v2_requests",
+                    "elapsed_sum",
+                    "elapsed_count",
+                    "elapsed_hist",
+                    "waterfall_count",
+                    "waterfall_first_byte_count",
+                    "waterfall_last_byte_count",
+                    "edge_processing_sum",
+                    "origin_wait_sum",
+                    "origin_download_sum",
+                    "client_download_sum",
+                ],
+                only: &[],
+            },
         ];
 
         for spec in &specs {
@@ -3875,7 +4031,8 @@ mod layout_tests {
                 | "filtered-rollups"
                 | "filtered-value"
                 | "filtered-net"
-                | "filtered-origin" => {
+                | "filtered-origin"
+                | "filtered-perf" => {
                     for forbidden in [
                         "origin",
                         "bins",
@@ -3900,9 +4057,18 @@ mod layout_tests {
                         "filtered_net_series",
                         "filtered_origin",
                         "filtered_origin_series",
+                        "filtered_perf",
+                        "filtered_perf_series",
                         "asset_urls",
                     ] {
-                        if !spec.groups.contains(&forbidden) {
+                        let shared_status_rg = (spec.name == "filtered-origin"
+                            && matches!(forbidden, "filtered_perf" | "filtered_perf_series"))
+                            || (spec.name == "filtered-perf"
+                                && matches!(
+                                    forbidden,
+                                    "filtered_origin" | "filtered_origin_series"
+                                ));
+                        if !spec.groups.contains(&forbidden) && !shared_status_rg {
                             assert!(
                                 !dragged.contains(forbidden),
                                 "{} dragged unwanted group {forbidden}: {dragged:?}",
@@ -4003,6 +4169,7 @@ mod layout_tests {
         assert_eq!(contiguous_runs("/security"), 1);
         assert_eq!(contiguous_runs("shielding-preflight"), 1);
         assert_eq!(contiguous_runs("filtered-origin"), 1);
+        assert_eq!(contiguous_runs("filtered-perf"), 1);
     }
 
     #[test]

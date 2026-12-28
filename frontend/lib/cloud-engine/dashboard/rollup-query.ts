@@ -454,6 +454,12 @@ export type Rollup = {
   filteredOrigin?: Map<string, Map<string, RollupAgg>>;
   /** `filtered_origin_series` rows: `"{filter_field}:{dim}"` → JSON `[status, ""]` → bucket start ms → sums. */
   filteredOriginSeries?: Map<string, Map<string, Map<number, RollupAgg>>>;
+  /** `filtered_perf` rows (`status:url`, `status:asn`, `status:ttl_bucket`): field → JSON `[status, dim_val]` → sums. */
+  filteredPerf?: Map<string, Map<string, RollupAgg>>;
+  /** `filtered_perf` `status:waterfall` rows: JSON `[status, ""]` → waterfall sums. */
+  filteredPerfWaterfall?: Map<string, RollupWaterfall>;
+  /** `filtered_perf_series` `status:waterfall` rows: JSON `[status, ""]` → bucket start ms → waterfall sums. */
+  filteredPerfSeries?: Map<string, Map<number, RollupWaterfall>>;
   /** `value` `dim_totals` counts: field → requests over every value, kept or cut. */
   valueTotals?: Map<string, number>;
   /** `bins` `dim_totals` counts: field → requests (e.g. `verified_bot`). */
@@ -905,6 +911,9 @@ function guard(rollup: Rollup, loaded: ReadonlySet<string> | undefined): Rollup 
   unloaded("filteredNetSeries", "filtered_net_series");
   unloaded("filteredOrigin", "filtered_origin");
   unloaded("filteredOriginSeries", "filtered_origin_series");
+  unloaded("filteredPerf", "filtered_perf");
+  unloaded("filteredPerfWaterfall", "filtered_perf");
+  unloaded("filteredPerfSeries", "filtered_perf_series");
   unloaded("valueTotals", "value", "dim_totals");
   unloaded("binsTotals", "dim_totals");
   unloaded("fieldIpSketches", "all_fields_ip");
@@ -1319,6 +1328,38 @@ export async function decodeRollup(
         });
         break;
       }
+      case "filtered_perf": {
+        const valKey = String(value[i] ?? "");
+        if (name === "status:waterfall") {
+          const sums = {} as RollupWaterfall;
+          for (const key of WATERFALL_KEYS) sums[key] = colNum(WATERFALL_COLUMNS[key], i);
+          const root = (rollup.filteredPerfWaterfall ??= new Map());
+          root.set(valKey, addWaterfall(root.get(valKey), sums));
+        } else {
+          const agg = readAgg(i);
+          const root = (rollup.filteredPerf ??= new Map());
+          const byVal = root.get(name) ?? new Map<string, RollupAgg>();
+          root.set(name, byVal);
+          const target = byVal.get(valKey);
+          if (target) addAgg(target, agg);
+          else byVal.set(valKey, sumAggs([agg]));
+        }
+        break;
+      }
+      case "filtered_perf_series": {
+        const t = bucketMs(bucket[i]);
+        if (t === null) return null;
+        if (name === "status:waterfall") {
+          const sums = {} as RollupWaterfall;
+          for (const key of WATERFALL_KEYS) sums[key] = colNum(WATERFALL_COLUMNS[key], i);
+          const root = (rollup.filteredPerfSeries ??= new Map());
+          const valKey = String(value[i] ?? "");
+          const byBucket = root.get(valKey) ?? new Map<number, RollupWaterfall>();
+          root.set(valKey, byBucket);
+          byBucket.set(t, addWaterfall(byBucket.get(t), sums));
+        }
+        break;
+      }
       default:
         if (KEYED_GROUPS.has(String(g))) {
           const agg = readAgg(i);
@@ -1709,6 +1750,38 @@ function mergeKept(
   if (filteredOriginSeries) {
     const target = (out.filteredOriginSeries ??= new Map());
     addSeries(target, filteredOriginSeries, (field) => keep(`filtered_origin_series/${field}`));
+  }
+  const filteredPerf = own(rollup, "filteredPerf");
+  if (filteredPerf) {
+    const target = (out.filteredPerf ??= new Map());
+    for (const [field, values] of filteredPerf) {
+      if (!keep(`filtered_perf/${field}`)) continue;
+      const byVal = target.get(field) ?? new Map<string, RollupAgg>();
+      target.set(field, byVal);
+      for (const [value, agg] of values) {
+        const into = byVal.get(value) ?? emptyAgg();
+        byVal.set(value, into);
+        addAgg(into, agg);
+      }
+    }
+  }
+  const filteredPerfWaterfall = own(rollup, "filteredPerfWaterfall");
+  if (filteredPerfWaterfall && keep("filtered_perf/status:waterfall")) {
+    const target = (out.filteredPerfWaterfall ??= new Map<string, RollupWaterfall>());
+    for (const [value, sums] of filteredPerfWaterfall) {
+      target.set(value, addWaterfall(target.get(value), sums));
+    }
+  }
+  const filteredPerfSeries = own(rollup, "filteredPerfSeries");
+  if (filteredPerfSeries && keep("filtered_perf_series/status:waterfall")) {
+    const target = (out.filteredPerfSeries ??= new Map<string, Map<number, RollupWaterfall>>());
+    for (const [value, buckets] of filteredPerfSeries) {
+      const byBucket = target.get(value) ?? new Map<number, RollupWaterfall>();
+      target.set(value, byBucket);
+      for (const [t, sums] of buckets) {
+        byBucket.set(t, addWaterfall(byBucket.get(t), sums));
+      }
+    }
   }
 }
 
@@ -2192,6 +2265,9 @@ type EncodedRollup = {
   filteredNetSeries?: [string, [string, [number, EncodedAgg][]][]][];
   filteredOrigin?: [string, [string, EncodedAgg][]][];
   filteredOriginSeries?: [string, [string, [number, EncodedAgg][]][]][];
+  filteredPerf?: [string, [string, EncodedAgg][]][];
+  filteredPerfWaterfall?: [string, Record<string, number | null>][];
+  filteredPerfSeries?: [string, [number, Record<string, number | null>][]][];
   valueTotals?: [string, number | null][];
   binsTotals?: [string, number | null][];
 };
@@ -2467,6 +2543,27 @@ export function serializeDecodedRollup(rollup: Rollup): ArrayBuffer {
   if (filteredOriginSeries && filteredOriginSeries.size > 0) {
     payload.filteredOriginSeries = encodeSeriesMap(filteredOriginSeries);
   }
+  const filteredPerf = own(rollup, "filteredPerf");
+  if (filteredPerf && filteredPerf.size > 0) {
+    payload.filteredPerf = [...filteredPerf].map(([field, values]) => [
+      field,
+      [...values].map(([v, agg]) => [v, encodeAgg(agg)]),
+    ]);
+  }
+  const filteredPerfWaterfall = own(rollup, "filteredPerfWaterfall");
+  if (filteredPerfWaterfall && filteredPerfWaterfall.size > 0) {
+    payload.filteredPerfWaterfall = [...filteredPerfWaterfall].map(([v, sums]) => [
+      v,
+      encodeNumsRecord(sums, WATERFALL_KEYS),
+    ]);
+  }
+  const filteredPerfSeries = own(rollup, "filteredPerfSeries");
+  if (filteredPerfSeries && filteredPerfSeries.size > 0) {
+    payload.filteredPerfSeries = [...filteredPerfSeries].map(([v, buckets]) => [
+      v,
+      [...buckets].map(([t, sums]) => [t, encodeNumsRecord(sums, WATERFALL_KEYS)]),
+    ]);
+  }
   const valueTotals = own(rollup, "valueTotals");
   if (valueTotals && valueTotals.size > 0) {
     payload.valueTotals = [...valueTotals].map(([k, n]) => [k, encodeNum(n)]);
@@ -2658,6 +2755,29 @@ export function deserializeDecodedRollup(
     rollup.filteredOrigin = foMap;
   }
   if (raw.filteredOriginSeries) rollup.filteredOriginSeries = decodeSeriesMap(raw.filteredOriginSeries);
+  if (raw.filteredPerf) {
+    const fpMap = new Map<string, Map<string, RollupAgg>>();
+    for (const [field, values] of raw.filteredPerf) {
+      const vMap = new Map<string, RollupAgg>();
+      for (const [v, agg] of values) vMap.set(v, decodeAgg(agg));
+      fpMap.set(field, vMap);
+    }
+    rollup.filteredPerf = fpMap;
+  }
+  if (raw.filteredPerfWaterfall) {
+    rollup.filteredPerfWaterfall = new Map(
+      raw.filteredPerfWaterfall.map(([v, sums]) => [v, decodeNumsRecord<RollupWaterfall>(sums, WATERFALL_KEYS)]),
+    );
+  }
+  if (raw.filteredPerfSeries) {
+    const fpsMap = new Map<string, Map<number, RollupWaterfall>>();
+    for (const [v, buckets] of raw.filteredPerfSeries) {
+      const bMap = new Map<number, RollupWaterfall>();
+      for (const [t, sums] of buckets) bMap.set(t, decodeNumsRecord<RollupWaterfall>(sums, WATERFALL_KEYS));
+      fpsMap.set(v, bMap);
+    }
+    rollup.filteredPerfSeries = fpsMap;
+  }
   if (raw.valueTotals) {
     rollup.valueTotals = new Map(raw.valueTotals.map(([k, n]) => [k, decodeNum(n)]));
   }
@@ -3671,6 +3791,9 @@ export function markCacheClassified(rollup: Rollup): Rollup {
   markKeyed(rollup.filteredNetSeries);
   for (const values of rollup.filteredOrigin?.values() ?? []) for (const agg of values.values()) mark(agg);
   markKeyed(rollup.filteredOriginSeries);
+  for (const values of rollup.filteredPerf?.values() ?? []) for (const agg of values.values()) mark(agg);
+  for (const wf of rollup.filteredPerfWaterfall?.values() ?? []) mark(wf);
+  for (const buckets of rollup.filteredPerfSeries?.values() ?? []) for (const wf of buckets.values()) mark(wf);
   if (rollup.overview) mark(rollup.overview);
   if (rollup.waterfall) mark(rollup.waterfall);
   return rollup;

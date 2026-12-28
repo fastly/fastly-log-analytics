@@ -7599,3 +7599,275 @@ fn filtered_origin_url_slow_reserve_and_day_cap_survive_merge() {
         assert!(kept.contains(r#"["200","/slow-spike"]"#), "{label}");
     }
 }
+
+fn perf_rich_window(offset: i64) -> Vec<u8> {
+    use arrow_array::{ArrayRef, Float64Array, RecordBatch, TimestampMillisecondArray};
+    use std::sync::Arc;
+
+    let start = 1_800_000_000i64;
+    let t0 = (start + offset) * 1000;
+    let n = 40usize;
+    let ts: Vec<i64> = (0..n).map(|i| t0 + (i as i64) * 1_000).collect();
+    let statuses: Vec<i64> = (0..n).map(|i| if i % 4 == 0 { 404 } else { 200 }).collect();
+    let urls: Vec<String> = (0..n).map(|i| format!("/p{}", i % 5)).collect();
+    let asns: Vec<i64> = (0..n).map(|i| 15169 + (i as i64 % 3)).collect();
+    let ttls: Vec<f64> = (0..n)
+        .map(|i| [30.0, 120.0, 7200.0, 90000.0][i % 4])
+        .collect();
+    let ttfbs: Vec<f64> = (0..n).map(|i| 0.02 + (i as f64 % 5.0) * 0.01).collect();
+    let elapsed: Vec<i64> = (0..n).map(|i| 50_000 + (i as i64 % 5) * 10_000).collect();
+    let ottfbs: Vec<Option<i64>> = (0..n).map(|i| (i % 2 == 0).then_some(10_000)).collect();
+    let ottlbs: Vec<Option<i64>> = (0..n).map(|i| (i % 2 == 0).then_some(25_000)).collect();
+    let caches: Vec<&str> = (0..n)
+        .map(|i| if i % 2 == 0 { "MISS" } else { "HIT" })
+        .collect();
+    let cols: Vec<(&str, ArrayRef)> = vec![
+        (
+            "timestamp",
+            Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")),
+        ),
+        ("status", Arc::new(Int64Array::from(statuses))),
+        ("url", Arc::new(StringArray::from(urls))),
+        ("asn", Arc::new(Int64Array::from(asns))),
+        ("ttl", Arc::new(Float64Array::from(ttls))),
+        ("ttfb", Arc::new(Float64Array::from(ttfbs))),
+        ("elapsed", Arc::new(Int64Array::from(elapsed))),
+        ("ottfb", Arc::new(Int64Array::from(ottfbs))),
+        ("ottlb", Arc::new(Int64Array::from(ottlbs))),
+        ("cache", Arc::new(StringArray::from(caches))),
+    ];
+    let batch = RecordBatch::try_from_iter(cols).unwrap();
+    summary::write_summary(&[&batch], start + offset).unwrap()
+}
+
+#[test]
+fn filtered_perf_roundtrips_through_hour_partial_and_day_bundle() {
+    let start = 1_800_000_000i64;
+    let w1 = perf_rich_window(0);
+    let w2 = perf_rich_window(300);
+
+    let hour = merge(&[&w1, &w2], start, Unit::Hour).unwrap();
+    let mut acc = Acc::new(Unit::Hour);
+    acc.fold(w1.clone(), 1).unwrap();
+    let mut resumed = Acc::decode_partial(&acc.encode_partial(), Unit::Hour).unwrap();
+    resumed.fold(w2.clone(), 1).unwrap();
+    resumed.prune();
+    assert_eq!(
+        resumed.write(start, Some(Unit::Hour), "hour").unwrap(),
+        hour
+    );
+
+    let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+    let inspect = |bytes: &[u8]| {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut perf_totals = BTreeSet::new();
+        let mut series_totals = BTreeSet::new();
+        let mut series_buckets = BTreeSet::new();
+        let mut wf_200 = 0i64;
+        let mut ttl_200 = 0i64;
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = crate::ingest::arrow::col::<StringArray>(&b, "bundle").unwrap();
+            let bucket =
+                crate::ingest::arrow::col::<arrow_array::TimestampMillisecondArray>(&b, "bucket")
+                    .unwrap();
+            let field = crate::ingest::arrow::col::<StringArray>(&b, "field").unwrap();
+            let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
+            let reqs = crate::ingest::arrow::col::<Int64Array>(&b, "requests").unwrap();
+            let wfc = crate::ingest::arrow::col::<Int64Array>(&b, "waterfall_count").unwrap();
+            for r in 0..b.num_rows() {
+                match bundle.value(r) {
+                    "dim_totals" if value.value(r) == "filtered_perf" => {
+                        perf_totals.insert(field.value(r).to_owned());
+                    }
+                    "dim_totals" if value.value(r) == "filtered_perf_series" => {
+                        series_totals.insert(field.value(r).to_owned());
+                    }
+                    "filtered_perf"
+                        if field.value(r) == "status:waterfall"
+                            && value.value(r) == r#"["200",""]"# =>
+                    {
+                        wf_200 += wfc.value(r);
+                    }
+                    "filtered_perf"
+                        if field.value(r) == "status:ttl_bucket"
+                            && value.value(r).starts_with(r#"["200","#) =>
+                    {
+                        ttl_200 += reqs.value(r);
+                    }
+                    "filtered_perf_series"
+                        if field.value(r) == "status:waterfall"
+                            && value.value(r) == r#"["200",""]"# =>
+                    {
+                        series_buckets.insert(bucket.value(r));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (perf_totals, series_totals, series_buckets, wf_200, ttl_200)
+    };
+
+    let (h_perf, h_series, h_bkts, h_wf, h_ttl) = inspect(&hour);
+    assert_eq!(h_perf.len(), summary::FILTERED_PERF_FIELDS.len());
+    assert_eq!(h_series.len(), summary::FILTERED_PERF_SERIES_FIELDS.len());
+    assert_eq!(h_bkts, BTreeSet::from([start * 1000, (start + 300) * 1000]));
+    assert_eq!((h_wf, h_ttl), (60, 60));
+
+    let (d_perf, d_series, d_bkts, d_wf, d_ttl) = inspect(&day);
+    assert_eq!(d_perf.len(), summary::FILTERED_PERF_FIELDS.len());
+    assert_eq!(d_series.len(), summary::FILTERED_PERF_SERIES_FIELDS.len());
+    assert_eq!(d_bkts, BTreeSet::from([start * 1000]));
+    assert_eq!((d_wf, d_ttl), (60, 60));
+}
+
+#[test]
+fn filtered_perf_is_dropped_when_merged_with_older_v3_summary() {
+    let start = 1_800_000_000i64;
+    let new_win = perf_rich_window(0);
+    let other_win = perf_rich_window(300);
+    let perf_idx = group_index("filtered_perf").unwrap();
+    let series_idx = group_index("filtered_perf_series").unwrap();
+    let mut old_acc = Acc::new(Unit::Hour);
+    old_acc.fold(other_win, 1).unwrap();
+    old_acc.groups[perf_idx].clear();
+    old_acc.groups[series_idx].clear();
+    let old_win = old_acc.write(start, Some(Unit::Hour), "hour").unwrap();
+
+    for sources in [
+        [new_win.as_slice(), old_win.as_slice()],
+        [old_win.as_slice(), new_win.as_slice()],
+    ] {
+        let hour = merge(&sources, start, Unit::Hour).unwrap();
+        let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+        for bundle_bytes in [hour, day] {
+            let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bundle_bytes))
+                .unwrap()
+                .build()
+                .unwrap();
+            let mut saw_perf = false;
+            let mut saw_perf_series = false;
+            let mut saw_perf_total = false;
+            let mut saw_origin = false;
+            for part in reader {
+                let b = part.unwrap();
+                let bundle = crate::ingest::arrow::col::<StringArray>(&b, "bundle").unwrap();
+                let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
+                for r in 0..b.num_rows() {
+                    match bundle.value(r) {
+                        "filtered_perf" => saw_perf = true,
+                        "filtered_perf_series" => saw_perf_series = true,
+                        "dim_totals"
+                            if matches!(
+                                value.value(r),
+                                "filtered_perf" | "filtered_perf_series"
+                            ) =>
+                        {
+                            saw_perf_total = true;
+                        }
+                        "filtered_origin" => saw_origin = true,
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                !saw_perf && !saw_perf_series && !saw_perf_total,
+                "mixed old/new v3 merge must drop filtered_perf*"
+            );
+            assert!(saw_origin, "existing filtered_origin must remain intact");
+        }
+    }
+}
+
+#[test]
+fn filtered_perf_url_and_asn_slow_reserve_and_day_cap_survive_merge() {
+    use arrow_array::{ArrayRef, RecordBatch, TimestampMillisecondArray};
+    use std::sync::Arc;
+
+    let start = 1_800_000_000i64;
+    let make_win = |offset: i64, start_idx: usize, count: usize, add_slow: bool| {
+        let t0 = (start + offset) * 1000;
+        let mut ts = Vec::new();
+        let mut statuses = Vec::new();
+        let mut urls: Vec<String> = Vec::new();
+        let mut asns = Vec::new();
+        let mut elapsed = Vec::new();
+        let mut push_row = |u: String, asn: i64, n: usize, el_us: i64| {
+            for _ in 0..n {
+                ts.push(t0 + (ts.len() as i64 % 300) * 100);
+                statuses.push(200i64);
+                urls.push(u.clone());
+                asns.push(asn);
+                elapsed.push(el_us);
+            }
+        };
+        for i in start_idx..start_idx + count {
+            push_row(format!("/fast/{i:04}"), 1000 + i as i64, 20, 1_000);
+        }
+        if add_slow {
+            push_row("/slow-elig".into(), 9001, 11, 9_000_000);
+            push_row("/slow-spike".into(), 9002, 1, 99_000_000);
+        }
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "timestamp",
+                Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")) as ArrayRef,
+            ),
+            ("status", Arc::new(Int64Array::from(statuses))),
+            ("url", Arc::new(StringArray::from(urls))),
+            ("asn", Arc::new(Int64Array::from(asns))),
+            ("elapsed", Arc::new(Int64Array::from(elapsed))),
+        ])
+        .unwrap();
+        summary::write_summary(&[&batch], start + offset).unwrap()
+    };
+
+    let w1 = make_win(0, 0, 600, true);
+    let w2 = make_win(300, 600, 600, false);
+    let hour = merge(&[&w1, &w2], start, Unit::Hour).unwrap();
+    let day = merge(&[&hour], start - start % DAY_S, Unit::Day).unwrap();
+
+    for (label, bytes) in [("hour", hour), ("day", day)] {
+        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut kept_urls = BTreeSet::new();
+        let mut kept_asns = BTreeSet::new();
+        let mut url_trunc = None;
+        let mut asn_trunc = None;
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = crate::ingest::arrow::col::<StringArray>(&b, "bundle").unwrap();
+            let field = crate::ingest::arrow::col::<StringArray>(&b, "field").unwrap();
+            let value = crate::ingest::arrow::col::<StringArray>(&b, "value").unwrap();
+            let trunc =
+                crate::ingest::arrow::col::<arrow_array::BooleanArray>(&b, "truncated").unwrap();
+            for r in 0..b.num_rows() {
+                if bundle.value(r) == "filtered_perf" && field.value(r) == "status:url" {
+                    kept_urls.insert(value.value(r).to_owned());
+                } else if bundle.value(r) == "filtered_perf" && field.value(r) == "status:asn" {
+                    kept_asns.insert(value.value(r).to_owned());
+                } else if bundle.value(r) == "dim_totals" && value.value(r) == "filtered_perf" {
+                    let is_t = trunc.is_valid(r) && trunc.value(r);
+                    if field.value(r) == "status:url" {
+                        url_trunc = Some(is_t);
+                    } else if field.value(r) == "status:asn" {
+                        asn_trunc = Some(is_t);
+                    }
+                }
+            }
+        }
+        assert_eq!(kept_urls.len(), DAY_URL_K, "{label}");
+        assert_eq!(kept_asns.len(), DAY_URL_K, "{label}");
+        assert_eq!(url_trunc, Some(true), "{label}");
+        assert_eq!(asn_trunc, Some(true), "{label}");
+        assert!(kept_urls.contains(r#"["200","/slow-elig"]"#), "{label}");
+        assert!(kept_urls.contains(r#"["200","/slow-spike"]"#), "{label}");
+        assert!(kept_asns.contains(r#"["200","9001"]"#), "{label}");
+        assert!(kept_asns.contains(r#"["200","9002"]"#), "{label}");
+    }
+}

@@ -17,10 +17,10 @@ import {
   type PerfTtlDistItem,
   type PerfWaterfallTimePoint,
 } from "./performance";
-import { hasFilterValues, PERFORMANCE_ROLLUP_SECTIONS } from "./rollup-sections";
+import { hasFilterValues, originStatusFilter, PERFORMANCE_ROLLUP_SECTIONS } from "./rollup-sections";
 import { defineSummarySpec, type SummarySpec } from "./dashboard/summary-projection";
 import { loadAsnNames } from "./asn-names";
-import { PERFORMANCE_RESIDUAL } from "./performance-residual";
+import { createPerformanceFilteredResidual, PERFORMANCE_RESIDUAL } from "./performance-residual";
 
 export type PerformanceRollupBody = {
   start_time?: string | number | null;
@@ -121,10 +121,15 @@ function shapeWaterfallTimeseries(
   return aggregateWaterfallBuckets(rows).timeseries ?? [];
 }
 
+function performanceStatusFilter(body: PerformanceRollupBody): string | null {
+  const statuses = originStatusFilter(body.filters, body.custom_filters);
+  return statuses && statuses.length === 1 ? statuses[0] : null;
+}
+
 /** Whether summaries may answer this /performance read at all, before any range or listing is resolved. */
 export function performanceRollupEligible(path: string, body: PerformanceRollupBody): boolean {
-  // None of PERFORMANCE_ROLLUP_SECTIONS (waterfall, ttl_dist, top_urls, top_asns, scatter) are in filtered_rollups.
-  if (!/^\/api\/performance(?:\/aggregates)?\/*$/.test(path) || hasFilterValues(body.filters, body.custom_filters)) return false;
+  if (!/^\/api\/performance(?:\/aggregates)?\/*$/.test(path)) return false;
+  if (hasFilterValues(body.filters, body.custom_filters) && !performanceStatusFilter(body)) return false;
   if (!Array.isArray(body.sections) || body.sections.length === 0) return true;
   const servable = new Set<string>(PERFORMANCE_ROLLUP_SECTIONS);
   return body.sections.every((section) => servable.has(section));
@@ -150,6 +155,13 @@ export function performanceAggregatesFromRollup(
     ? body.sections
     : PERFORMANCE_ROLLUP_SECTIONS;
   const sections = new Set(requested);
+  if (hasFilterValues(body.filters, body.custom_filters)) {
+    const status = performanceStatusFilter(body);
+    if (!status) return null;
+    const projected = projectFilteredPerfRollup(result, status, sections);
+    if (!projected) return null;
+    return performanceAggregatesFromRollup(projected, { ...body, filters: undefined, custom_filters: undefined });
+  }
   const out: PerformanceAggregatesResponse = { _approx: false };
   const { waterfall, fields, truncated } = result.rollup;
   const approximate: string[] = [];
@@ -234,18 +246,184 @@ export const PERFORMANCE_SUMMARY_SPEC = defineSummarySpec({
   },
 });
 
+/** The summary groups and columns single-value `status`-filtered `/performance` reads. */
+export const FILTERED_PERFORMANCE_SUMMARY_SPEC = defineSummarySpec({
+  groups: ["filtered_perf", "filtered_perf_series", "dim_totals"],
+  columns: [
+    "requests",
+    CACHE_V2_COLUMN,
+    "elapsed_sum",
+    "elapsed_count",
+    "elapsed_hist",
+    "waterfall_count",
+    "waterfall_first_byte_count",
+    "waterfall_last_byte_count",
+    "edge_processing_sum",
+    "origin_wait_sum",
+    "origin_download_sum",
+    "client_download_sum",
+  ],
+  only: {
+    requests: ["filtered_perf", "filtered_perf_series"],
+    [CACHE_V2_COLUMN]: ["filtered_perf", "filtered_perf_series"],
+    elapsed_sum: ["filtered_perf"],
+    elapsed_count: ["filtered_perf"],
+    elapsed_hist: ["filtered_perf"],
+    waterfall_count: ["filtered_perf", "filtered_perf_series"],
+    waterfall_first_byte_count: ["filtered_perf", "filtered_perf_series"],
+    waterfall_last_byte_count: ["filtered_perf", "filtered_perf_series"],
+    edge_processing_sum: ["filtered_perf", "filtered_perf_series"],
+    origin_wait_sum: ["filtered_perf", "filtered_perf_series"],
+    origin_download_sum: ["filtered_perf", "filtered_perf_series"],
+    client_download_sum: ["filtered_perf", "filtered_perf_series"],
+  },
+  fields: {
+    filtered_perf: ["status:url", "status:asn", "status:ttl_bucket", "status:waterfall"],
+    filtered_perf_series: ["status:waterfall"],
+  },
+  wholeBelowBytes: 512 * 1024,
+});
+
+const FILTERED_PERF_SECTION_KEYS: Record<string, readonly string[]> = {
+  top_urls: ["filtered_perf/status:url"],
+  top_asns: ["filtered_perf/status:asn"],
+  ttl_dist: ["filtered_perf/status:ttl_bucket"],
+  waterfall: ["filtered_perf/status:waterfall", "filtered_perf_series/status:waterfall"],
+};
+
+const FILTERED_PERF_NO_OVERFLOW_KEYS = new Set([
+  "filtered_perf/status:ttl_bucket",
+  "filtered_perf/status:waterfall",
+  "filtered_perf_series/status:waterfall",
+]);
+
+function decodeFilteredPairKey(rawKey: string, status: string): string | null | false {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawKey);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" || typeof parsed[1] !== "string") {
+    return false;
+  }
+  return parsed[0] === status ? parsed[1] : null;
+}
+
+function requiredFilteredPerfKeys(sections: ReadonlySet<string>): string[] {
+  const required: string[] = [];
+  for (const section of sections) {
+    const keys = FILTERED_PERF_SECTION_KEYS[section];
+    if (keys) required.push(...keys);
+  }
+  return required;
+}
+
+function matchingFilteredPerfAggs(
+  byKey: ReadonlyMap<string, RollupAgg> | undefined,
+  status: string,
+): RollupAgg[] | null {
+  const matched: RollupAgg[] = [];
+  for (const [rawKey, agg] of byKey ?? []) {
+    const dim = decodeFilteredPairKey(rawKey, status);
+    if (dim === false) return null;
+    if (dim !== null) matched.push(agg);
+  }
+  return matched;
+}
+
+function projectFilteredPerfRollup(
+  result: RollupResult,
+  status: string,
+  sections: ReadonlySet<string>,
+): RollupResult | null {
+  const required = requiredFilteredPerfKeys(sections);
+  const needWaterfall = sections.has("waterfall");
+  const { rollup } = result;
+  if (required.length === 0) {
+    return {
+      rollup: {
+        dims: new Map(),
+        series: new Map(),
+        seriesStepMs: rollup.seriesStepMs,
+        fields: new Map(),
+        truncated: new Set(),
+      },
+      dataFromMs: result.dataFromMs,
+      dataThroughMs: result.dataThroughMs,
+      missingRanges: result.missingRanges,
+    };
+  }
+  if (rollup.loaded && (!rollup.loaded.has("filtered_perf") || (needWaterfall && !rollup.loaded.has("filtered_perf_series")))) {
+    return null;
+  }
+  const sourcePresent = rollup.present;
+  if (!sourcePresent?.size) return null;
+  if (required.some((key) => !sourcePresent.has(key))) return null;
+  if (required.some((key) => FILTERED_PERF_NO_OVERFLOW_KEYS.has(key) && rollup.truncated.has(key))) return null;
+  // Status overflow truncates status:waterfall too, so reject top_urls/top_asns when status #17+ may have dropped.
+  if ((sections.has("top_urls") || sections.has("top_asns")) && rollup.truncated.has("filtered_perf/status:waterfall")) {
+    return null;
+  }
+
+  const urlsGroup = new Map<string, Map<string, RollupAgg>>();
+  const present = new Set<string>();
+  const truncated = new Set<string>();
+  const projectGroup = (srcField: string, dstField: string): boolean => {
+    const srcKey = `filtered_perf/${srcField}`;
+    if (!sourcePresent.has(srcKey)) return true;
+    const dstKey = `urls/${dstField}`;
+    present.add(dstKey);
+    if (rollup.truncated.has(srcKey)) truncated.add(dstKey);
+    const target = new Map<string, RollupAgg>();
+    urlsGroup.set(dstField, target);
+    for (const [rawKey, agg] of rollup.filteredPerf?.get(srcField) ?? []) {
+      const dim = decodeFilteredPairKey(rawKey, status);
+      if (dim === false) return false;
+      if (dim === null) continue;
+      target.set(dim, agg);
+    }
+    return true;
+  };
+
+  if (sections.has("top_urls") && !projectGroup("status:url", "url")) return null;
+  if (sections.has("top_asns") && !projectGroup("status:asn", "asn")) return null;
+  if (sections.has("ttl_dist") && !projectGroup("status:ttl_bucket", "ttl_bucket")) return null;
+
+  const overallKey = JSON.stringify([status, ""]);
+  const waterfall = needWaterfall ? rollup.filteredPerfWaterfall?.get(overallKey) : undefined;
+  const waterfallSeries = needWaterfall ? rollup.filteredPerfSeries?.get(overallKey) : undefined;
+
+  return {
+    rollup: {
+      dims: new Map(),
+      series: new Map(),
+      seriesStepMs: rollup.seriesStepMs,
+      fields: new Map(),
+      groups: new Map([["urls", urlsGroup]]),
+      waterfall,
+      waterfallSeries,
+      truncated,
+      present,
+    },
+    dataFromMs: result.dataFromMs,
+    dataThroughMs: result.dataThroughMs,
+    missingRanges: result.missingRanges,
+  };
+}
+
 /**
- * Answers an unfiltered Cloud /performance read of the waterfall, TTL,
- * ranking and scatter sections from v3 summaries, or returns null when the raw
- * scan must: a filter, summaries without the ranking rows, or a range the
- * summaries don't cover (see `queryRollup`).
+ * Answers an unfiltered or single-value `status`-filtered Cloud /performance
+ * read of the waterfall, TTL, ranking and scatter sections from v3 summaries,
+ * or returns null when the raw scan must: unsupported filters, summaries
+ * without the required rows, or a range the summaries don't cover (see `queryRollup`).
  */
 export async function performanceFromRollup(
   path: string,
   body: PerformanceRollupBody,
   source: Parameters<typeof queryRollup>[0],
   signal?: AbortSignal,
-  spec: SummarySpec | null = PERFORMANCE_SUMMARY_SPEC,
+  spec?: SummarySpec | null,
   options?: { rollupManifest?: PrefetchedRollupManifest },
 ) {
   if (!performanceRollupEligible(path, body)) return null;
@@ -257,6 +435,75 @@ export async function performanceFromRollup(
     : PERFORMANCE_ROLLUP_SECTIONS;
   const sections = new Set(requested);
   const needAsns = sections.has("top_asns");
+  const statusFilter = hasFilterValues(body.filters, body.custom_filters)
+    ? performanceStatusFilter(body)
+    : null;
+  if (statusFilter !== null) {
+    if (sections.size === 1 && sections.has("scatter")) {
+      return {
+        _approx: false,
+        scatter: [],
+        rollup: {
+          data_from: new Date(fromMs).toISOString(),
+          data_through: new Date(toMs).toISOString(),
+          approximate: [],
+          lower_bound: [],
+        },
+      };
+    }
+    const needWaterfall = sections.has("waterfall");
+    const requiredKeys = requiredFilteredPerfKeys(sections);
+    const overallKey = JSON.stringify([statusFilter, ""]);
+    const effectiveSpec = spec === undefined ? FILTERED_PERFORMANCE_SUMMARY_SPEC : spec;
+    const acceptPartId = `filtered-perf-v1:${statusFilter}:${[...sections].sort().join(",")}`;
+    const acceptPart = (part: RollupResult["rollup"]) => {
+      if (!part.present?.size) return false;
+      if (part.loaded && (!part.loaded.has("filtered_perf") || (needWaterfall && !part.loaded.has("filtered_perf_series")))) {
+        return false;
+      }
+      for (const key of requiredKeys) {
+        if (!part.present.has(key)) return false;
+        if (FILTERED_PERF_NO_OVERFLOW_KEYS.has(key) && part.truncated.has(key)) return false;
+      }
+      if ((sections.has("top_urls") || sections.has("top_asns")) && part.truncated.has("filtered_perf/status:waterfall")) {
+        return false;
+      }
+      const cacheChecked: Array<[string, string]> = [
+        ["top_urls", "status:url"],
+        ["top_asns", "status:asn"],
+        ["ttl_dist", "status:ttl_bucket"],
+      ];
+      for (const [section, field] of cacheChecked) {
+        if (!sections.has(section)) continue;
+        const aggs = matchingFilteredPerfAggs(part.filteredPerf?.get(field), statusFilter);
+        if (!aggs || !allCacheOutcomesKnown(aggs)) return false;
+      }
+      if (needWaterfall) {
+        const wf = part.filteredPerfWaterfall?.get(overallKey);
+        if (wf && !cacheOutcomesKnown(wf)) return false;
+        for (const bw of part.filteredPerfSeries?.get(overallKey)?.values() ?? []) {
+          if (!cacheOutcomesKnown(bw)) return false;
+        }
+      }
+      return true;
+    };
+    const [result] = await Promise.all([
+      queryRollup(source, {
+        fromMs,
+        toMs,
+        signal,
+        spec: effectiveSpec ?? undefined,
+        residual: createPerformanceFilteredResidual(statusFilter),
+        acceptPart,
+        acceptPartId,
+        rejectWithoutReplan: "all",
+        ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
+      }),
+      needAsns ? loadAsnNames() : Promise.resolve(null),
+    ]);
+    return result ? performanceAggregatesFromRollup(result, body) : null;
+  }
+  const effectiveSpec = spec === undefined ? PERFORMANCE_SUMMARY_SPEC : spec;
   const acceptPartId = `perf-v2:${[...sections].sort().join(",")}`;
   const acceptPart = (part: RollupResult["rollup"]) => {
     if (sections.has("top_urls") && !allCacheOutcomesKnown(rollupGroup(part, "urls", "url")?.values())) return false;
@@ -270,7 +517,7 @@ export async function performanceFromRollup(
       fromMs,
       toMs,
       signal,
-      spec: spec ?? undefined,
+      spec: effectiveSpec ?? undefined,
       residual: PERFORMANCE_RESIDUAL,
       acceptPart,
       acceptPartId,

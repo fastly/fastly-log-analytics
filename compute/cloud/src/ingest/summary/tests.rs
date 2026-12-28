@@ -2710,6 +2710,467 @@ mod accessor_tests {
     }
 
     #[test]
+    fn filtered_perf_roundtrips_all_fields_keys_and_column_semantics() {
+        use super::super::schema::{
+            filtered_perf_cap, filtered_perf_series_cap, FILTERED_NET_STATUS_K,
+            FILTERED_PERF_FIELDS, FILTERED_PERF_SERIES_FIELDS,
+        };
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        assert_eq!(filtered_perf_cap("status:url"), 1000);
+        assert_eq!(filtered_perf_cap("status:asn"), 1000);
+        assert_eq!(
+            filtered_perf_cap("status:ttl_bucket"),
+            FILTERED_NET_STATUS_K * 4
+        );
+        assert_eq!(filtered_perf_cap("status:waterfall"), FILTERED_NET_STATUS_K);
+        assert_eq!(
+            filtered_perf_series_cap("status:waterfall"),
+            FILTERED_NET_STATUS_K
+        );
+
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(
+                    TimestampMillisecondArray::from(vec![
+                        t0 + 1_000,
+                        t0 + 2_000,
+                        t0 + 301_000,
+                        t0 + 302_000,
+                        t0 + 303_000,
+                    ])
+                    .with_timezone("UTC"),
+                ),
+            ),
+            (
+                "status",
+                Arc::new(Int64Array::from(vec![200, 200, 200, 404, 200])),
+            ),
+            (
+                "url",
+                Arc::new(StringArray::from(vec![
+                    "/a",
+                    "/b",
+                    "/a",
+                    "/miss",
+                    "/no-elapsed",
+                ])),
+            ),
+            (
+                "asn",
+                Arc::new(Int64Array::from(vec![15169, 15169, 7922, 13335, 9999])),
+            ),
+            (
+                "cache",
+                Arc::new(StringArray::from(vec![
+                    "MISS", "HIT", "MISS", "MISS", "HIT",
+                ])),
+            ),
+            (
+                "ttl",
+                Arc::new(Float64Array::from(vec![
+                    Some(30.0),
+                    Some(120.0),
+                    Some(7200.0),
+                    Some(90000.0),
+                    None,
+                ])),
+            ),
+            (
+                "ttfb",
+                Arc::new(Float64Array::from(vec![
+                    Some(0.075),
+                    Some(0.025),
+                    Some(0.050),
+                    Some(0.040),
+                    None,
+                ])),
+            ),
+            (
+                "elapsed",
+                Arc::new(Int64Array::from(vec![
+                    Some(100_000),
+                    Some(80_000),
+                    Some(120_000),
+                    Some(60_000),
+                    None,
+                ])),
+            ),
+            (
+                "ottfb",
+                Arc::new(Int64Array::from(vec![
+                    Some(20_000),
+                    None,
+                    None,
+                    Some(10_000),
+                    None,
+                ])),
+            ),
+            (
+                "ottlb",
+                Arc::new(Int64Array::from(vec![
+                    Some(60_000),
+                    None,
+                    None,
+                    Some(30_000),
+                    None,
+                ])),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+
+        #[derive(Default)]
+        struct PerfRow {
+            requests: i64,
+            cache_v2: i64,
+            elapsed_count: Option<i64>,
+            elapsed_sum: Option<f64>,
+            wf_count: Option<i64>,
+            wf_fb: Option<i64>,
+            wf_lb: Option<i64>,
+            edge_proc: Option<f64>,
+            origin_wait: Option<f64>,
+            origin_dl: Option<f64>,
+            client_dl: Option<f64>,
+        }
+        let mut totals: BTreeMap<(String, String), (i64, bool)> = BTreeMap::new();
+        let mut rows: BTreeMap<(String, String, i64, String), PerfRow> = BTreeMap::new();
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let bucket = col::<TimestampMillisecondArray>(&b, "bucket").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let v2 = col::<Int64Array>(&b, "cache_state_v2_requests").unwrap();
+            let ecnt = col::<Int64Array>(&b, "elapsed_count").unwrap();
+            let esum = col::<Float64Array>(&b, "elapsed_sum").unwrap();
+            let wfc = col::<Int64Array>(&b, "waterfall_count").unwrap();
+            let wffb = col::<Int64Array>(&b, "waterfall_first_byte_count").unwrap();
+            let wflb = col::<Int64Array>(&b, "waterfall_last_byte_count").unwrap();
+            let ep = col::<Float64Array>(&b, "edge_processing_sum").unwrap();
+            let ow = col::<Float64Array>(&b, "origin_wait_sum").unwrap();
+            let od = col::<Float64Array>(&b, "origin_download_sum").unwrap();
+            let cd = col::<Float64Array>(&b, "client_download_sum").unwrap();
+            let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
+            for r in 0..b.num_rows() {
+                match bundle.value(r) {
+                    "dim_totals"
+                        if matches!(value.value(r), "filtered_perf" | "filtered_perf_series") =>
+                    {
+                        totals.insert(
+                            (value.value(r).to_owned(), field.value(r).to_owned()),
+                            (reqs.value(r), trunc.is_valid(r) && trunc.value(r)),
+                        );
+                    }
+                    bname @ ("filtered_perf" | "filtered_perf_series") => {
+                        let opt_i = |a: &Int64Array| a.is_valid(r).then(|| a.value(r));
+                        let opt_f = |a: &Float64Array| a.is_valid(r).then(|| a.value(r));
+                        rows.insert(
+                            (
+                                bname.to_owned(),
+                                field.value(r).to_owned(),
+                                bucket.value(r),
+                                value.value(r).to_owned(),
+                            ),
+                            PerfRow {
+                                requests: reqs.value(r),
+                                cache_v2: v2.value(r),
+                                elapsed_count: opt_i(ecnt),
+                                elapsed_sum: opt_f(esum),
+                                wf_count: opt_i(wfc),
+                                wf_fb: opt_i(wffb),
+                                wf_lb: opt_i(wflb),
+                                edge_proc: opt_f(ep),
+                                origin_wait: opt_f(ow),
+                                origin_dl: opt_f(od),
+                                client_dl: opt_f(cd),
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for f in FILTERED_PERF_FIELDS {
+            assert_eq!(
+                totals
+                    .get(&("filtered_perf".into(), f.into()))
+                    .map(|&(_, t)| t),
+                Some(false),
+                "{f}"
+            );
+        }
+        for f in FILTERED_PERF_SERIES_FIELDS {
+            assert_eq!(
+                totals
+                    .get(&("filtered_perf_series".into(), f.into()))
+                    .map(|&(_, t)| t),
+                Some(false),
+                "{f}"
+            );
+        }
+        assert!(!rows.contains_key(&(
+            "filtered_perf".into(),
+            "status:url".into(),
+            t0,
+            r#"["200","/no-elapsed"]"#.into(),
+        )));
+        assert!(!rows.contains_key(&(
+            "filtered_perf".into(),
+            "status:asn".into(),
+            t0,
+            r#"["200","9999"]"#.into(),
+        )));
+        let u200a = &rows[&(
+            "filtered_perf".into(),
+            "status:url".into(),
+            t0,
+            r#"["200","/a"]"#.into(),
+        )];
+        assert_eq!((u200a.requests, u200a.cache_v2), (2, 2));
+        assert_eq!(u200a.elapsed_count, Some(2));
+        assert_eq!(u200a.elapsed_sum, Some(220_000.0));
+
+        let asn15169 = &rows[&(
+            "filtered_perf".into(),
+            "status:asn".into(),
+            t0,
+            r#"["200","15169"]"#.into(),
+        )];
+        assert_eq!((asn15169.requests, asn15169.elapsed_count), (2, Some(2)));
+        assert_eq!(asn15169.elapsed_sum, Some(180_000.0));
+
+        for (label, expected) in [("< 60s", 1), ("1m - 1h", 1), ("1h - 1d", 1)] {
+            let ttl_row = &rows[&(
+                "filtered_perf".into(),
+                "status:ttl_bucket".into(),
+                t0,
+                format!(r#"["200","{label}"]"#),
+            )];
+            assert_eq!((ttl_row.requests, ttl_row.cache_v2), (expected, expected));
+        }
+
+        let wf200 = &rows[&(
+            "filtered_perf".into(),
+            "status:waterfall".into(),
+            t0,
+            r#"["200",""]"#.into(),
+        )];
+        assert_eq!(
+            (wf200.wf_count, wf200.wf_fb, wf200.wf_lb),
+            (Some(3), Some(2), Some(2))
+        );
+        assert!((wf200.edge_proc.unwrap() - 80.0).abs() < 1e-9);
+        assert!((wf200.origin_wait.unwrap() - 20.0).abs() < 1e-9);
+        assert!((wf200.origin_dl.unwrap() - 40.0).abs() < 1e-9);
+        assert!((wf200.client_dl.unwrap() - 80.0).abs() < 1e-9);
+
+        let s0 = &rows[&(
+            "filtered_perf_series".into(),
+            "status:waterfall".into(),
+            t0,
+            r#"["200",""]"#.into(),
+        )];
+        assert_eq!(
+            (s0.wf_count, s0.wf_fb, s0.wf_lb),
+            (Some(2), Some(2), Some(2))
+        );
+        let s1 = &rows[&(
+            "filtered_perf_series".into(),
+            "status:waterfall".into(),
+            t0 + 300_000,
+            r#"["200",""]"#.into(),
+        )];
+        assert_eq!(
+            (s1.wf_count, s1.wf_fb, s1.wf_lb),
+            (Some(1), Some(0), Some(0))
+        );
+    }
+
+    #[test]
+    fn filtered_perf_caps_statuses_at_k_and_marks_truncated() {
+        use super::super::schema::{
+            FILTERED_NET_STATUS_K, FILTERED_PERF_FIELDS, FILTERED_PERF_SERIES_FIELDS,
+        };
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let n = FILTERED_NET_STATUS_K as i64 + 1;
+        let columns: Vec<(&str, ArrayRef)> = vec![
+            (
+                "timestamp",
+                Arc::new(
+                    TimestampMillisecondArray::from(
+                        (0..n).map(|s| t0 + s * 1_000).collect::<Vec<_>>(),
+                    )
+                    .with_timezone("UTC"),
+                ),
+            ),
+            (
+                "status",
+                Arc::new(Int64Array::from(
+                    (0..n).map(|s| 200 + s).collect::<Vec<_>>(),
+                )),
+            ),
+            ("url", Arc::new(StringArray::from(vec!["/a"; n as usize]))),
+            ("asn", Arc::new(Int64Array::from(vec![15169; n as usize]))),
+            ("ttl", Arc::new(Float64Array::from(vec![30.0; n as usize]))),
+            ("ttfb", Arc::new(Float64Array::from(vec![0.05; n as usize]))),
+            (
+                "elapsed",
+                Arc::new(Int64Array::from(vec![100_000; n as usize])),
+            ),
+        ];
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut totals: BTreeMap<(String, String), (i64, bool)> = BTreeMap::new();
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
+            for r in 0..b.num_rows() {
+                match bundle.value(r) {
+                    bname @ ("filtered_perf" | "filtered_perf_series") => {
+                        *counts
+                            .entry((bname.to_owned(), field.value(r).to_owned()))
+                            .or_default() += 1;
+                    }
+                    "dim_totals"
+                        if matches!(value.value(r), "filtered_perf" | "filtered_perf_series") =>
+                    {
+                        totals.insert(
+                            (value.value(r).to_owned(), field.value(r).to_owned()),
+                            (reqs.value(r), trunc.is_valid(r) && trunc.value(r)),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for f in FILTERED_PERF_FIELDS {
+            let key = ("filtered_perf".to_owned(), f.to_owned());
+            assert_eq!(
+                counts.get(&key).copied(),
+                Some(FILTERED_NET_STATUS_K),
+                "{f}"
+            );
+            assert_eq!(totals.get(&key).copied(), Some((n, true)), "{f}");
+        }
+        for f in FILTERED_PERF_SERIES_FIELDS {
+            let key = ("filtered_perf_series".to_owned(), f.to_owned());
+            assert_eq!(
+                counts.get(&key).copied(),
+                Some(FILTERED_NET_STATUS_K),
+                "{f}"
+            );
+            assert_eq!(totals.get(&key).copied(), Some((n, true)), "{f}");
+        }
+    }
+
+    #[test]
+    fn filtered_perf_url_and_asn_slow_reserve_retain_slow_long_tail() {
+        use super::super::schema::filtered_perf_cap;
+        use bytes::Bytes;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use std::collections::BTreeSet;
+
+        let start = 1_800_000_000i64;
+        let t0 = start * 1000;
+        let mut ts = Vec::new();
+        let mut statuses = Vec::new();
+        let mut urls: Vec<String> = Vec::new();
+        let mut asns = Vec::new();
+        let mut elapsed = Vec::new();
+
+        let mut push_row = |u: String, asn: i64, count: usize, elapsed_us: i64| {
+            for _ in 0..count {
+                ts.push(t0 + (ts.len() as i64 % 300) * 100);
+                statuses.push(200i64);
+                urls.push(u.clone());
+                asns.push(asn);
+                elapsed.push(elapsed_us);
+            }
+        };
+        for i in 0..1050 {
+            push_row(format!("/fast/{i:04}"), 1000 + i as i64, 20, 1_000);
+        }
+        for i in 0..200 {
+            push_row(format!("/med-slow/{i:03}"), 5000 + i as i64, 11, 2_000_000);
+        }
+        push_row("/slow-elig".into(), 9001, 11, 9_000_000);
+        push_row("/slow-spike".into(), 9002, 1, 99_000_000);
+        let expected_total = ts.len() as i64;
+
+        let batch = RecordBatch::try_from_iter(vec![
+            (
+                "timestamp",
+                Arc::new(TimestampMillisecondArray::from(ts).with_timezone("UTC")) as ArrayRef,
+            ),
+            ("status", Arc::new(Int64Array::from(statuses))),
+            ("url", Arc::new(StringArray::from(urls))),
+            ("asn", Arc::new(Int64Array::from(asns))),
+            ("elapsed", Arc::new(Int64Array::from(elapsed))),
+        ])
+        .unwrap();
+        let parquet = write_summary(&[&batch], start).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet))
+            .unwrap()
+            .build()
+            .unwrap();
+        let mut kept_urls = BTreeSet::new();
+        let mut kept_asns = BTreeSet::new();
+        let mut totals: BTreeMap<String, (i64, bool)> = BTreeMap::new();
+        for part in reader {
+            let b = part.unwrap();
+            let bundle = col::<StringArray>(&b, "bundle").unwrap();
+            let field = col::<StringArray>(&b, "field").unwrap();
+            let value = col::<StringArray>(&b, "value").unwrap();
+            let reqs = col::<Int64Array>(&b, "requests").unwrap();
+            let trunc = col::<BooleanArray>(&b, "truncated").unwrap();
+            for r in 0..b.num_rows() {
+                if bundle.value(r) == "filtered_perf" && field.value(r) == "status:url" {
+                    kept_urls.insert(value.value(r).to_owned());
+                } else if bundle.value(r) == "filtered_perf" && field.value(r) == "status:asn" {
+                    kept_asns.insert(value.value(r).to_owned());
+                } else if bundle.value(r) == "dim_totals" && value.value(r) == "filtered_perf" {
+                    totals.insert(
+                        field.value(r).to_owned(),
+                        (reqs.value(r), trunc.is_valid(r) && trunc.value(r)),
+                    );
+                }
+            }
+        }
+        assert_eq!(kept_urls.len(), filtered_perf_cap("status:url"));
+        assert_eq!(kept_asns.len(), filtered_perf_cap("status:asn"));
+        assert_eq!(totals.get("status:url"), Some(&(expected_total, true)));
+        assert_eq!(totals.get("status:asn"), Some(&(expected_total, true)));
+        assert!(kept_urls.contains(r#"["200","/slow-elig"]"#));
+        assert!(kept_urls.contains(r#"["200","/slow-spike"]"#));
+        assert!(kept_asns.contains(r#"["200","9001"]"#));
+        assert!(kept_asns.contains(r#"["200","9002"]"#));
+    }
+
+    #[test]
     fn row_weight_handles_absent_null_invalid_and_fractional_probs() {
         use super::super::accumulators::{IpTable, Rows};
         let start = 1_800_000_000i64;

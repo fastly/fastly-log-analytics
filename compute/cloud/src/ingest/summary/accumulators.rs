@@ -1783,10 +1783,22 @@ impl ElapsedAgg {
         value: &str,
         elapsed_buf: &mut Vec<u8>,
     ) {
+        self.push_for_bundle(out, "urls", bucket, field, value, elapsed_buf);
+    }
+
+    pub(super) fn push_for_bundle(
+        &self,
+        out: &mut Out,
+        bundle: &str,
+        bucket: i64,
+        field: &str,
+        value: &str,
+        elapsed_buf: &mut Vec<u8>,
+    ) {
         elapsed_buf.clear();
         let has_elapsed = self.elapsed.encode_into(elapsed_buf);
         let mut row: RowBuf<'_, 12> = RowBuf::new();
-        self.push_header(&mut row, bucket, field, value);
+        self.push_header_for_bundle(&mut row, bundle, bucket, field, value);
         if has_elapsed {
             row.push(C::ElapsedHist, V::Bin(elapsed_buf.as_slice()));
         }
@@ -1800,8 +1812,19 @@ impl ElapsedAgg {
         field: &'b str,
         value: &'b str,
     ) {
+        self.push_header_for_bundle(row, "urls", bucket, field, value);
+    }
+
+    fn push_header_for_bundle<'b>(
+        &self,
+        row: &mut RowBuf<'b, 12>,
+        bundle: &'b str,
+        bucket: i64,
+        field: &'b str,
+        value: &'b str,
+    ) {
         row.extend_from_slice(&[
-            (C::Bundle, V::S("urls")),
+            (C::Bundle, V::S(bundle)),
             (C::Bucket, V::I(bucket)),
             (C::FieldName, V::S(field)),
             (C::Value, V::S(value)),
@@ -1809,6 +1832,69 @@ impl ElapsedAgg {
             (C::CacheStateV2Requests, V::I(self.requests)),
             (C::ElapsedSum, V::F(self.elapsed_sum)),
             (C::ElapsedCount, V::I(self.elapsed.count() as i64)),
+        ]);
+    }
+}
+
+/// A `filtered_perf` or `filtered_perf_series` `status:waterfall` row.
+#[derive(Default)]
+pub(super) struct FilteredPerfWaterfall {
+    pub(super) count: i64,
+    pub(super) first_byte: i64,
+    pub(super) last_byte: i64,
+    pub(super) edge_processing: f64,
+    pub(super) origin_wait: f64,
+    pub(super) origin_download: f64,
+    pub(super) client_download: f64,
+}
+
+impl FilteredPerfWaterfall {
+    pub(super) fn add(
+        &mut self,
+        ttfb_s: f64,
+        elapsed_us: i64,
+        ottfb_us: Option<i64>,
+        ottlb_us: Option<i64>,
+        no_origin: bool,
+    ) {
+        let ottfb_ms = ottfb_us
+            .filter(|&v| v >= 0)
+            .map(|v| v as f64 / 1000.0)
+            .or(if no_origin { Some(0.0) } else { None });
+        let ottlb_ms = if no_origin && ottfb_us.is_none() {
+            Some(0.0)
+        } else {
+            ottfb_ms.and_then(|_| ottlb_us.filter(|&v| v >= 0).map(|v| v as f64 / 1000.0))
+        };
+        let ttfb_ms = ttfb_s * 1000.0;
+        self.count += 1;
+        if let Some(first) = ottfb_ms {
+            self.first_byte += 1;
+            self.edge_processing += (ttfb_ms - first).max(0.0);
+            self.origin_wait += first;
+            if let Some(last) = ottlb_ms {
+                self.last_byte += 1;
+                self.origin_download += (last - first).max(0.0);
+                self.client_download += (elapsed_us as f64 / 1000.0 - last.max(ttfb_ms)).max(0.0);
+            }
+        }
+    }
+
+    pub(super) fn push(&self, out: &mut Out, bundle: &str, bucket: i64, field: &str, value: &str) {
+        out.push(&[
+            (C::Bundle, V::S(bundle)),
+            (C::Bucket, V::I(bucket)),
+            (C::FieldName, V::S(field)),
+            (C::Value, V::S(value)),
+            (C::Requests, V::I(self.count)),
+            (C::CacheStateV2Requests, V::I(self.count)),
+            (C::WaterfallCount, V::I(self.count)),
+            (C::WaterfallFirstByteCount, V::I(self.first_byte)),
+            (C::WaterfallLastByteCount, V::I(self.last_byte)),
+            (C::EdgeProcessingSum, V::F(self.edge_processing)),
+            (C::OriginWaitSum, V::F(self.origin_wait)),
+            (C::OriginDownloadSum, V::F(self.origin_download)),
+            (C::ClientDownloadSum, V::F(self.client_download)),
         ]);
     }
 }
