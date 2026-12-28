@@ -2,6 +2,7 @@ import type { EnsureCloudRangeOptions } from "./chunk-runner";
 import type { DuckDBReadContext } from "./dashboard/duckdb";
 import { queryOrHeaderServiceId } from "./query-params";
 import type { CloudBudgetError } from "./range-loader";
+import type { RumRollupSource } from "./rum-rollup";
 import { cloudRumUsage, cloudRumUsageChunked } from "./rum-wire";
 import { prefetchLive } from "./telemetry/client";
 import {
@@ -73,6 +74,7 @@ export interface UsageAdapterDeps {
     signal: AbortSignal,
     onChunk: (read: DuckDBReadContext) => Promise<void>,
   ) => Promise<void>;
+  getRumRollupSource?: (serviceId: string | undefined) => RumRollupSource;
 }
 
 type CachedUsageEndpoints = {
@@ -474,11 +476,13 @@ export async function dispatchCloudUsageRequest(
     deps.assertAdapterEpoch(request, entryMetaEpoch);
     assertOpsEpoch(startOpsEpoch, request.signal);
     const chunkPlan = deps.chunkedScans.get(request);
+    const serviceId = queryOrHeaderServiceId(request, searchParams) ?? undefined;
     const rumUsage = chunkPlan
       ? await cloudRumUsageChunked(
           {
             start_time: searchParams.get("start_time")!,
             end_time: searchParams.get("end_time")!,
+            ...(serviceId ? { service_id: serviceId } : {}),
             signal: request.signal,
           },
           settings.class_a_rate_per_1k,
@@ -488,8 +492,12 @@ export async function dispatchCloudUsageRequest(
           {
             start_time: searchParams.get("start_time")!,
             end_time: searchParams.get("end_time")!,
+            ...(serviceId ? { service_id: serviceId } : {}),
             signal: request.signal,
             engine: read,
+            ...(!read && deps.getRumRollupSource
+              ? { rollupSource: deps.getRumRollupSource(serviceId) }
+              : {}),
           },
           settings.class_a_rate_per_1k,
         );

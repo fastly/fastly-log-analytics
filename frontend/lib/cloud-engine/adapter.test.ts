@@ -6526,9 +6526,11 @@ describe("adapter.ts domain route dispatching", () => {
     });
 
     const unchunkedDatasets: string[][] = [];
+    const unchunkedProjections: unknown[] = [];
     const unchunkedSql: string[] = [];
-    vi.mocked(ensureCloudRange).mockImplementationOnce(async (_from, _to, _signal, datasets) => {
+    vi.mocked(ensureCloudRange).mockImplementationOnce(async (_from, _to, _signal, datasets, options) => {
       unchunkedDatasets.push([...(datasets ?? [])]);
+      unchunkedProjections.push(options?.projection);
       return {
         assertCurrent: () => {},
         release: vi.fn(),
@@ -6546,6 +6548,11 @@ describe("adapter.ts domain route dispatching", () => {
     );
     expect(unchunkedRes?.status).toBe(200);
     expect(unchunkedDatasets).toEqual([["rum"]]);
+    expect(unchunkedProjections).toEqual([
+      {
+        columns: ["timestamp", "ts_ms", "req_id", "request_event_id", "client_id", "cid", "event_id", "metric_name", "service_id"],
+      },
+    ]);
     expect(unchunkedSql[0]).toContain("COUNT(DISTINCT beacon_id)");
     expect(await unchunkedRes?.json()).toMatchObject({
       data: [

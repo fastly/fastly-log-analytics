@@ -35,6 +35,7 @@ import { dashboardScanColumns, projectedReader, wholeFileIdentity, type Projecti
 import { canonicalSampleProb } from "./sampling";
 import {
   CARD_FIELDS,
+  capCompactWindowFanout,
   customFieldsKey,
   integerScalar,
   isDayCompactKey,
@@ -1736,7 +1737,6 @@ async function collectAggregator(
       if (sliceable) {
         slicedListing = listing.files;
       } else {
-        const MAX_WINDOWS_PER_DASHBOARD_COMPACT = 10;
         const planInterval = (
           ivRaw: ManifestFile[],
           ivSummaries: ManifestFile[],
@@ -1757,47 +1757,18 @@ async function collectAggregator(
             ivFromMs,
             ivToMs,
           );
+          const capped = capCompactWindowFanout(
+            plan,
+            compacted,
+            isUnbundledSummaryFile,
+          );
           const outSummaries = [...plan.summaries];
           const outGroups: SummaryUse[][] = [];
-          const revertedRawKeys = new Set<string>();
-          for (const group of groupByCovers(compacted.summaries)) {
-            const unbundledCount = group.filter((u) =>
-              isUnbundledSummaryFile(u.file.key),
-            ).length;
-            if (
-              unbundledCount >
-              Math.max(1, group[0].covers.length) *
-                MAX_WINDOWS_PER_DASHBOARD_COMPACT
-            ) {
-              for (const use of group) {
-                for (const rawFile of use.covers) revertedRawKeys.add(rawFile.key);
-              }
-              continue;
-            }
+          for (const group of groupByCovers(capped.summaries)) {
             if (group.length === 1) outSummaries.push(group[0]);
             else outGroups.push(group);
           }
-          let outRaw: ManifestFile[];
-          if (revertedRawKeys.size > 0) {
-            const activeCoveredKeys = new Set<string>([
-              ...outSummaries.flatMap((use) => use.covers.map((f) => f.key)),
-              ...outGroups.flat().flatMap((use) => use.covers.map((f) => f.key)),
-            ]);
-            const keptRawKeys = new Set(compacted.raw.map((file) => file.key));
-            const seen = new Set<string>();
-            outRaw = plan.raw.filter((file) => {
-              if (seen.has(file.key)) return false;
-              const keep =
-                keptRawKeys.has(file.key) ||
-                (revertedRawKeys.has(file.key) &&
-                  !activeCoveredKeys.has(file.key));
-              if (!keep) return false;
-              seen.add(file.key);
-              return true;
-            });
-          } else {
-            outRaw = compacted.raw;
-          }
+          const outRaw = capped.raw;
           return { summaries: outSummaries, groups: outGroups, raw: outRaw };
         };
 

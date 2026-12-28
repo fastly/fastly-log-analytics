@@ -12,7 +12,13 @@ import {
   RANGE_REQUEST_COST_BYTES, requireAnyColumnsRowGroupFilter, shouldFallbackToWhole, SMALL_FOOTER_PROBE_BYTES,
   TARGET_RANGES_PER_FILE, WHOLE_FALLBACK_FANOUT_MIN_RATIO, wholeReadLimits, type ParquetProjection,
 } from "./parquet-projection";
-import { effectiveProjectedColumnCount, prefersWholeForWideProjection, projectedReader, resetProjectedReadCache } from "./projected-read";
+import {
+  effectiveProjectedColumnCount,
+  isPartialCompactWindow,
+  prefersWholeForWideProjection,
+  projectedReader,
+  resetProjectedReadCache,
+} from "./projected-read";
 import { ASSETS_SCAN_COLUMNS, assetsScanColumns } from "../assets";
 import { valueScanColumns } from "../value";
 import { fetchLanes } from "../fetch-lanes";
@@ -1792,5 +1798,78 @@ describe("query schemas from footers", () => {
     const largeFileSize = 7 * 1024 * 1024;
     const largePlan = { footer: { size: largeFileSize }, ranges } as ParquetProjection;
     expect(planCoalescedProjectedRanges([largePlan])).toEqual(ranges);
+  });
+
+  it("checks isPartialCompactWindow and forwards columns/preferRanges to readsWholeFirst in projectedReader", async () => {
+    const startMs = Date.parse("2026-11-25T04:00:00Z");
+    const endMs = startMs + 3_600_000;
+    const hourCompact = {
+      key: "processed/request/year=2026/month=11/day=25/hour=04/compact=1-2-c2-n10.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+    };
+    const dayCompact = {
+      key: "processed/request/year=2026/month=11/day=25/compact=1-2-c4-n20.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(startMs + 24 * 3_600_000).toISOString(),
+    };
+    // Hour compact: 2-min tail (< 50%) is partial; 61% overlap stays whole-first.
+    expect(isPartialCompactWindow(hourCompact, { fromMs: endMs - 120_000, toMs: endMs })).toBe(true);
+    expect(isPartialCompactWindow(hourCompact, { fromMs: startMs, toMs: startMs + Math.floor(0.61 * 3_600_000) })).toBe(false);
+    // Day compact: any clipped window is partial.
+    expect(isPartialCompactWindow(dayCompact, { fromMs: startMs + 1000, toMs: startMs + 24 * 3_600_000 })).toBe(true);
+
+    const bytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 500,
+      columnData: Array.from({ length: 10 }, (_, idx) =>
+        idx === 0
+          ? { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 1000 }, (_, i) => new Date(startMs + i * 3600)) }
+          : idx === 1
+            ? { name: "rid", type: "STRING", data: Array.from({ length: 1000 }, (_, i) => `r-${i}`) }
+            : { name: `pad_${idx}`, type: "STRING", data: Array.from({ length: 1000 }, () => noise(60)) },
+      ),
+    });
+    expect(bytes.byteLength).toBeGreaterThan(wholeReadLimits.anyUpToBytes);
+    expect(bytes.byteLength).toBeLessThan(wholeReadLimits.closedHourUpToBytes);
+    const entry = {
+      ...hourCompact,
+      size: bytes.byteLength,
+      rows: 1000,
+      etag: '"etag-rid-proj"',
+    };
+    const makeSource = () => {
+      let wholeCalls = 0;
+      let rangeCalls = 0;
+      return {
+        source: {
+          cacheScope: `proj-opts-${Math.random()}`,
+          fetchRange: async (_file: unknown, start: number, end: number) => {
+            rangeCalls++;
+            return bytes.slice(start, end);
+          },
+          fetchFile: async () => {
+            wholeCalls++;
+            return { bytes: bytes.slice(0), cached: false };
+          },
+        },
+        get wholeCalls() { return wholeCalls; },
+        get rangeCalls() { return rangeCalls; },
+      };
+    };
+    const ridSrc = makeSource();
+    await (await projectedReader(ridSrc.source, ["timestamp", "rid"])(entry)).read();
+    expect(ridSrc.wholeCalls).toBe(0);
+    expect(ridSrc.rangeCalls).toBeGreaterThan(0);
+
+    const prefSrc = makeSource();
+    await (await projectedReader(prefSrc.source, ["timestamp", "pad_2"], undefined, undefined, "request", { preferRanges: true })(entry)).read();
+    expect(prefSrc.wholeCalls).toBe(0);
+    expect(prefSrc.rangeCalls).toBeGreaterThan(0);
+
+    const partialSrc = makeSource();
+    await (await projectedReader(partialSrc.source, ["timestamp", "pad_2"], undefined, { fromMs: endMs - 120_000, toMs: endMs })(entry)).read();
+    expect(partialSrc.wholeCalls).toBe(0);
+    expect(partialSrc.rangeCalls).toBeGreaterThan(0);
   });
 });

@@ -210,6 +210,12 @@ describe("Cloud Control Room handlers", () => {
       { value: "SQLI", count: 7 },
       { value: "XSS", count: 4 },
     ]);
+    expect(vi.mocked(ensureCloudRange).mock.calls[0][4]?.projection).toEqual({
+      columns: ["timestamp", "ts_ms", "status", "waf_sig", "ngwaf_signals"],
+      maxBytes: CONTROL_ROOM_SCAN_BYTES,
+      maxFiles: 256,
+      preferRanges: true,
+    });
     expect(release).toHaveBeenCalledTimes(1);
 
     vi.mocked(ensureCloudRange).mockRejectedValueOnce(new CloudBudgetError("too big"));

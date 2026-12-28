@@ -537,13 +537,17 @@ export type ProjectionWindow = {
   intervals?: readonly { startMs: number; endMs: number }[];
 };
 
-const DAY_COMPACT_KEY_RE = /(?:^|\/)year=\d+\/month=\d+\/day=\d+\/compact=/;
+const DAY_COMPACT_KEY_RE =
+  /(?:^|\/)year=\d+\/month=\d+\/day=\d+\/(?:catalog1\/[0-9a-f]{64}\/)?compact=/;
+const COMPACT_KEY_RE =
+  /(?:^|\/)year=\d+\/month=\d+\/day=\d+\/(?:hour=\d+\/)?(?:catalog1\/[0-9a-f]{64}\/)?compact=/;
 
-function isPartialDayCompactWindow(
+function isPartialWindowForKey(
   file: { key?: string; start: string; end: string },
-  window?: ProjectionWindow,
+  window: ProjectionWindow | undefined,
+  pattern: RegExp,
 ): boolean {
-  if (!window || !file.key || !DAY_COMPACT_KEY_RE.test(file.key)) return false;
+  if (!window || !file.key || !pattern.test(file.key)) return false;
   const startMs = Date.parse(file.start);
   const endMs = Date.parse(file.end);
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return false;
@@ -552,6 +556,52 @@ function isPartialDayCompactWindow(
     window.fromMs > startMs ||
     window.toMs < endMs,
   );
+}
+
+function windowOverlapRatio(
+  startMs: number,
+  endMs: number,
+  window: ProjectionWindow,
+): number {
+  const spanMs = endMs - startMs;
+  if (!(spanMs > 0)) return 0;
+  if (window.intervals && window.intervals.length > 0) {
+    let overlapMs = 0;
+    for (const iv of window.intervals) {
+      const s = Math.max(startMs, iv.startMs);
+      const e = Math.min(endMs, iv.endMs);
+      if (e > s) overlapMs += e - s;
+    }
+    return overlapMs / spanMs;
+  }
+  const s = Math.max(startMs, window.fromMs);
+  const e = Math.min(endMs, window.toMs);
+  return e > s ? (e - s) / spanMs : 0;
+}
+
+function isPartialDayCompactWindow(
+  file: { key?: string; start: string; end: string },
+  window?: ProjectionWindow,
+): boolean {
+  return isPartialWindowForKey(file, window, DAY_COMPACT_KEY_RE);
+}
+
+/**
+ * True when a compact should probe its footer instead of reading whole-first:
+ * any clipped or multi-interval day compact, or an hour compact whose overlap
+ * with `window` falls below `WIDE_PROJECTION_MIN_OVERLAP`.
+ */
+export function isPartialCompactWindow(
+  file: { key?: string; start: string; end: string },
+  window?: ProjectionWindow,
+): boolean {
+  if (!window || !file.key || !COMPACT_KEY_RE.test(file.key)) return false;
+  if (isPartialDayCompactWindow(file, window)) return true;
+  if (DAY_COMPACT_KEY_RE.test(file.key)) return false;
+  const startMs = Date.parse(file.start);
+  const endMs = Date.parse(file.end);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return false;
+  return windowOverlapRatio(startMs, endMs, window) < WIDE_PROJECTION_MIN_OVERLAP;
 }
 
 /**
@@ -863,6 +913,7 @@ export function projectedReader(
   signal?: AbortSignal,
   window?: ProjectionWindow,
   dataset = "request",
+  options?: { preferRanges?: boolean },
 ): (file: ManifestFile) => Promise<ProjectedRead> {
   const fetchFrom = source.fetchRange;
   if (!fetchFrom) throw new Error("Projected Cloud reads need a range-capable file source");
@@ -1115,7 +1166,7 @@ export function projectedReader(
       };
     }
     if (fetchFile && (
-      (readsWholeFirst(file) && !(file.size > wholeReadLimits.anyUpToBytes && isPartialDayCompactWindow(file, window)))
+      (readsWholeFirst(file, Date.now(), columns, options?.preferRanges) && !(file.size > wholeReadLimits.anyUpToBytes && isPartialCompactWindow(file, window)))
       || prefersWholeForWideProjection(file, effectiveColumnCount, window)
       || Boolean(hasWhole)
     )) {

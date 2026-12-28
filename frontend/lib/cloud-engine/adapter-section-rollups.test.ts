@@ -185,7 +185,7 @@ describe("Cloud /assets and /fastly-value summary sections", () => {
     }
   });
 
-  it("uses summaryFirst with allowRawRecovery for the 5 section routes and keeps /api/security on summaries=1", async () => {
+  it("uses summaryFirst with allowRawRecovery for the 6 section routes including /api/security", async () => {
     const requestedUrls: string[] = [];
     const receivedManifests: Array<{ path: string; manifest: unknown }> = [];
     const createdWorkers: Array<{ onerror?: ((err: unknown) => void) | null }> = [];
@@ -266,8 +266,13 @@ describe("Cloud /assets and /fastly-value summary sections", () => {
       }, "svc-1");
       expect(await secRes?.json()).toEqual({ served: "worker" });
       const secFileReqs = requestedUrls.filter((url) => url.includes("/api/files"));
-      expect(secFileReqs.some((url) => url.includes("summaries=1"))).toBe(true);
-      expect(receivedManifests.at(-1)?.manifest).not.toMatchObject({ summaryFirst: true });
+      expect(secFileReqs.every((url) => url.includes("view=summary"))).toBe(true);
+      expect(secFileReqs.some((url) => url.includes("summaries=1"))).toBe(false);
+      expect(receivedManifests.at(-1)?.manifest).toMatchObject({
+        summaryFirst: true,
+        allowRawRecovery: true,
+        raw: { files: [], complete: true },
+      });
 
       const { clearManifestCache } = await import("./dashboard/manifest");
       clearManifestCache();

@@ -142,10 +142,10 @@ export async function prepareCloudQueryScan(
     return ensureCloudRange(from, ctx.scanEnd, ctx.request.signal, ctx.rum ? ["rum"] : ["request"], {
       serviceId: ctx.decodedServiceId,
       customFields: [...ctx.customFields],
-      ...(queryPlan.columns && !ctx.rum ? { projection: { columns: queryPlan.columns } } : {}),
+      ...(queryPlan.columns ? { projection: { columns: queryPlan.columns } } : {}),
     }).catch((error: unknown) => {
       throw error instanceof CloudBudgetError
-        ? queryBudgetError(error, ctx.rum ? null : queryPlan.columns ?? null)
+        ? queryBudgetError(error, queryPlan.columns ?? null)
         : error;
     });
   };

@@ -5365,4 +5365,43 @@ describe("cross-reload unified derived projection and persistent byte-range cach
     expect(derived.has(JSON.stringify([stitchEntry.key, derivedWholeIdentity("fixture-session:svc-a", stitchEntry, "request")]))).toBe(true);
     expect(hasRangeFor(stitchEntry.key)).toBe(false);
   });
+
+  it("skips whole-first fetches for low-overlap partial hour compacts and partial day compacts", async () => {
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    const startMs = Date.parse("2026-11-25T04:00:00Z");
+    const endMs = startMs + 3_600_000;
+    const bytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 500,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 2000 }, (_, i) => new Date(startMs + i * 1800)) },
+        { name: "status", type: "INT32", data: Array.from({ length: 2000 }, () => 200) },
+        { name: "url", type: "STRING", data: Array.from({ length: 2000 }, (_, i) => `/p/${i}/${"u".repeat(180)}`) },
+      ],
+    });
+    expect(bytes.byteLength).toBeGreaterThan(wholeReadLimits.anyUpToBytes);
+    expect(bytes.byteLength).toBeLessThan(wholeReadLimits.closedHourUpToBytes);
+    const entry: ManifestFile = {
+      key: "processed/request/year=2026/month=11/day=25/hour=04/compact=rl-partial-hour.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: bytes.byteLength,
+      rows: 2000,
+      etag: '"etag-rl-partial-hour"',
+    };
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
+    source.fetchFile.mockImplementation(async () => ({ bytes: bytes.slice(0), cached: false }));
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => bytes.slice(start, end));
+
+    const read = await ensureCloudRange(
+      new Date(endMs - 120_000).toISOString(),
+      new Date(endMs).toISOString(),
+      signal,
+      ["request"],
+      { projection: { columns: ["timestamp", "status"] } },
+    );
+    read.release?.();
+    expect(source.fetchFile).not.toHaveBeenCalled();
+    expect(source.fetchRange).toHaveBeenCalled();
+  });
 });

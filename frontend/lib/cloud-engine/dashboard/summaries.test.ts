@@ -2477,6 +2477,19 @@ describe("projected dashboard summaries", () => {
     const largePlan = planFilteredSummaries([largeGroup.compactFile], largeGroup.wins, fromMs, toMs);
     expect(largePlan.groups).toEqual([]);
     expect(largePlan.raw.map((f) => f.key)).toEqual([largeGroup.compactFile.key]);
+
+    // When >10 loose summaries are smaller on the wire than the compact, keep the summaries.
+    const bigCompact = { ...largeGroup.compactFile, size: 500_000 };
+    const keptPlan = planFilteredSummaries([bigCompact], largeGroup.wins, fromMs, toMs);
+    expect(keptPlan.raw).toEqual([]);
+    expect(keptPlan.groups).toHaveLength(1);
+    expect(keptPlan.groups[0]).toHaveLength(12);
+
+    // Unknown/zero compact size still falls back to the 10x count cap.
+    const unknownSizeCompact = { ...largeGroup.compactFile, size: 0 };
+    const fallbackPlan = planFilteredSummaries([unknownSizeCompact], largeGroup.wins, fromMs, toMs);
+    expect(fallbackPlan.groups).toEqual([]);
+    expect(fallbackPlan.raw.map((f) => f.key)).toEqual([unknownSizeCompact.key]);
   });
 
   it("plans whole-day day_compacts with a matching day_bundle in planCoarsestFirst", () => {
