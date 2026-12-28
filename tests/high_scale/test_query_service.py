@@ -4426,9 +4426,23 @@ def test_insights_read_fully_matched_baseline_hours_from_the_rollup() -> None:
 def test_insights_rollup_skips_hours_whose_totals_disagree() -> None:
     client = _RollupInsightsClient(mismatch=100)
     _run_insights(client)
-    first = client.queries()["rollup_coverage"][1]["coverage_start"]
-    _, detection_params = client.queries()["error_spikes"]
-    assert (detection_params["rollup_start"], detection_params["rollup_end"]) == (first, first + timedelta(hours=100))
+    cov_params = client.queries()["rollup_coverage"][1]
+    first = cov_params["coverage_start"]
+    end = cov_params["coverage_end"]
+    sql, detection_params = client.queries()["error_spikes"]
+    assert (detection_params["rollup_start"], detection_params["rollup_end"]) == (first, end)
+    gap_start = int((first + timedelta(hours=100)).timestamp())
+    gap_end = int((first + timedelta(hours=101)).timestamp())
+    expected_bucket = (
+        f"((bucket_start >= toDateTime({int(first.timestamp())}, 'UTC') AND bucket_start < toDateTime({gap_start}, 'UTC'))"
+        f" OR (bucket_start >= toDateTime({gap_end}, 'UTC') AND bucket_start < toDateTime({int(end.timestamp())}, 'UTC')))"
+    )
+    expected_raw = (
+        f"AND NOT (((event_timestamp >= toDateTime({int(first.timestamp())}, 'UTC') AND event_timestamp < toDateTime({gap_start}, 'UTC'))"
+        f" OR (event_timestamp >= toDateTime({gap_end}, 'UTC') AND event_timestamp < toDateTime({int(end.timestamp())}, 'UTC'))))"
+    )
+    assert expected_bucket in sql
+    assert expected_raw in sql
 
 
 @pytest.mark.parametrize("case", ["filtered", "coverage_fails", "no_hours"])
