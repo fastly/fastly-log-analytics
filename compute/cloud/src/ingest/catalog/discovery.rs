@@ -1626,7 +1626,7 @@ const MIN_RAW_HOURS_PER_FORK: usize = 2;
 /// Known summary count across multi-hour `!summary` raw-block walks above which we lower the
 /// fork floor from [`MIN_HOURS_PER_FORK`] to [`MIN_RAW_HOURS_PER_FORK`]. Stays above 1-file/hour
 /// 24h–48h ranges while forking multi-window gaps that exceed one 32-call Compute budget.
-const RAW_FORK_SUMMARY_FLOOR: u64 = 64;
+const RAW_FORK_SUMMARY_FLOOR: u64 = 128;
 /// Fewest hours per fork for `view=summary`, where bundled hours take one coverage read each
 /// and a 24h range fits comfortably in one `FILES_PAGE`.
 const SUMMARY_MIN_HOURS_PER_FORK: usize = 48;
