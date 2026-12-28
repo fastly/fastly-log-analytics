@@ -60,6 +60,68 @@ TTL bucket_start + INTERVAL 30 DAY
 SETTINGS ttl_only_drop_parts = 1,
          merge_selector_base = 8;
 
+-- Batch-free hourly rollup populated by rebuilding settled v2/v3 hours from visible
+-- performance_minute_dimensions(_v2) rows. generation isolates concurrent/repeated rebuilds
+-- atomically via performance_hourly_dimensions_v1_marker, while
+-- performance_hourly_dimensions_v1_dirty routes modified hours back to minute rows until rebuilt.
+CREATE TABLE IF NOT EXISTS performance_hourly_dimensions_v1
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
+    dimension LowCardinality(String),
+    value String CODEC(ZSTD(1)),
+    generation UInt64 CODEC(ZSTD(1)),
+    requests Float64,
+    latency_count Float64,
+    latency_sum_ms Nullable(Float64),
+    raw_latency_count UInt64,
+    raw_sk_w_sum UInt64,
+    latency_min_us Nullable(Float64),
+    latency_max_us Nullable(Float64),
+    latency_p50_ms Nullable(Float64),
+    latency_p95_ms Nullable(Float64),
+    latency_p99_ms Nullable(Float64),
+    p50_lb_us Nullable(Float64),
+    p50_ub_us Nullable(Float64),
+    p95_lb_us Nullable(Float64),
+    p95_ub_us Nullable(Float64),
+    p99_lb_us Nullable(Float64),
+    p99_ub_us Nullable(Float64),
+    latency_sk_v Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    latency_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1))
+)
+ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_hourly_dimensions_v1', '{replica}')
+PARTITION BY toYYYYMM(bucket_start)
+ORDER BY (service_id, dimension, bucket_start, generation, value)
+TTL bucket_start + INTERVAL 90 DAY;
+
+CREATE TABLE IF NOT EXISTS performance_hourly_dimensions_v1_marker
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC'),
+    generation UInt64,
+    source_digest String,
+    source_rows UInt64,
+    source_requests UInt64,
+    built_at UInt64,
+    source_w_requests Float64 DEFAULT 0
+)
+ENGINE = ReplicatedReplacingMergeTree(generation)
+('/clickhouse/tables/{shard}/performance_hourly_dimensions_v1_marker', '{replica}')
+ORDER BY (service_id, bucket_start)
+TTL bucket_start + INTERVAL 90 DAY;
+
+CREATE TABLE IF NOT EXISTS performance_hourly_dimensions_v1_dirty
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC'),
+    dirty_at UInt64
+)
+ENGINE = ReplicatedReplacingMergeTree(dirty_at)
+('/clickhouse/tables/{shard}/performance_hourly_dimensions_v1_dirty', '{replica}')
+ORDER BY (service_id, bucket_start)
+TTL bucket_start + INTERVAL 35 DAY;
+
 CREATE TABLE IF NOT EXISTS performance_minute_summary
 (
     service_id LowCardinality(String),

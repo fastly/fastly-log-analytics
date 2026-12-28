@@ -1497,6 +1497,29 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
                         orig_net_before_visible()
 
                 batch = replace(batch, before_visible=_mark_network_dirty_then_fence)
+        if batch.domain == "performance_dimensions":
+            from dataclasses import replace
+
+            from backend.high_scale.hourly_rollup import _hour_settled, _hour_utc
+            from backend.high_scale.performance_hourly_rollup import mark_perf_hours_dirty
+
+            touched_perf_hours = (
+                {_hour_utc(h) for h in pre_encoded.touched_hours}
+                if pre_encoded is not None and not isinstance(pre_encoded, PreEncodedRequestFacts)
+                else {_hour_utc(_bucket_start(row["bucket_start"])) for row in batch.rows}
+            )
+            if touched_perf_hours:
+                orig_perf_before_visible = batch.before_visible
+
+                def _mark_perf_dirty_then_fence() -> None:
+                    now = datetime.now(UTC)
+                    closed_hours = [hour for hour in touched_perf_hours if _hour_settled(hour, now, 0)]
+                    if closed_hours:
+                        mark_perf_hours_dirty(self._client, batch.service_id, closed_hours, now=now)
+                    if orig_perf_before_visible is not None:
+                        orig_perf_before_visible()
+
+                batch = replace(batch, before_visible=_mark_perf_dirty_then_fence)
         return _PreparedTableInsert(
             table=table,
             columns=columns,

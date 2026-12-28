@@ -1311,6 +1311,10 @@ class ClickHouseClient:
             from backend.high_scale.network_hourly_rollup import mark_network_batch_hours_dirty
 
             mark_network_batch_hours_dirty(self, table, batch_id)
+        elif table in {"performance_minute_dimensions", "performance_minute_dimensions_v2"}:
+            from backend.high_scale.performance_hourly_rollup import mark_perf_batch_hours_dirty
+
+            mark_perf_batch_hours_dirty(self, table, batch_id)
         failure: ClickHouseError | None = None
         for target in (table, *_batch_derived_tables(table)):
             try:

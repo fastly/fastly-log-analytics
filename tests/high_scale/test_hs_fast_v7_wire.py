@@ -23,10 +23,16 @@ from backend.high_scale import _native
 from backend.high_scale import cmcd as cmcd_mod
 from backend.high_scale import hourly_rollup as hr
 from backend.high_scale import network_hourly_rollup as nhr
+from backend.high_scale import performance_hourly_rollup as phr
 from backend.high_scale import request_projections as rp_mod
 from backend.high_scale.insights import settled_rollup as sr
 
-_DIRTY_TABLES = {hr.HOURLY_V2_DIRTY_TABLE, nhr.NETWORK_HOURLY_V1_DIRTY_TABLE, sr.SETTLED_ROLLUP_DIRTY_TABLE}
+_DIRTY_TABLES = {
+    hr.HOURLY_V2_DIRTY_TABLE,
+    nhr.NETWORK_HOURLY_V1_DIRTY_TABLE,
+    phr.PERF_HOURLY_V1_DIRTY_TABLE,
+    sr.SETTLED_ROLLUP_DIRTY_TABLE,
+}
 from backend.high_scale.archive import (
     ArchivePublication,
     BatchManifest,

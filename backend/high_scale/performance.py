@@ -67,6 +67,11 @@ from backend.high_scale.origin import (
     _weighted_map_quantiles_sql,
     _weighted_sketch,
 )
+from backend.high_scale.performance_hourly_rollup import (
+    PERF_HOURLY_V1_DIRTY_TABLE,
+    PERF_HOURLY_V1_MARKER_TABLE,
+    PERF_HOURLY_V1_TABLE,
+)
 from backend.high_scale.sampling import canonical_sample_prob
 from backend.high_scale.value_rollup import (
     _LN_600K,
@@ -80,6 +85,7 @@ from backend.repositories.utils.filters import iter_filter_specs, normalize_filt
 from backend.repositories.utils.response_cache import (
     ResponseMemo,
     client_cache_token,
+    coalesce,
     register_service_cache_invalidator,
     serialize_filters_for_key,
     service_digest_key,
@@ -93,7 +99,7 @@ from backend.repositories.utils.response_shaping import (
     shape_waterfall_avg,
 )
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
-from backend.utils.date_utils import ensure_utc, parse_iso_utc
+from backend.utils.date_utils import ceil_utc_hour, ensure_utc, floor_utc_hour, parse_iso_utc
 
 logger = logging.getLogger(__name__)
 
@@ -113,21 +119,201 @@ _perf_legacy_precheck_cache: BoundedTTLCache[str, tuple[tuple[datetime, datetime
     maxsize=512, ttl_seconds=_LEGACY_PRECHECK_TTL, name="high_scale.performance.legacy_dim_windows"
 )
 CacheRegistry.register("high_scale.performance.legacy_dim_windows", _perf_legacy_precheck_cache)
+_MAX_PINNED_PERF_HOURLY_HOURS = 2500
+_MAX_PINNED_PERF_MINUTE_SPANS = 64
+_PERF_PLAN_MISS: object = object()
+_perf_hourly_plan_cache: BoundedTTLCache[tuple[Any, ...], Any] = BoundedTTLCache(
+    maxsize=256, ttl_seconds=30.0, name="high_scale.performance.hourly_plan"
+)
+CacheRegistry.register("high_scale.performance.hourly_plan", _perf_hourly_plan_cache)
+
+
+@dataclass(frozen=True)
+class _PerfHourlyPlan:
+    clean_pairs: tuple[tuple[int, int], ...]
+    minute_spans: tuple[tuple[int, int], ...]
 
 
 def _invalidate_perf_legacy_precheck_cache(service_id: str) -> int:
     if not service_id:
-        cleared = len(_perf_legacy_precheck_cache)
+        cleared = len(_perf_legacy_precheck_cache) + len(_perf_hourly_plan_cache)
         _perf_legacy_precheck_cache.clear()
+        _perf_hourly_plan_cache.clear()
         return cleared
+    cleared = 0
     prefix = f"{service_id}:"
     keys = [k for k in _perf_legacy_precheck_cache.keys() if k.startswith(prefix)]
     for k in keys:
         _perf_legacy_precheck_cache.pop(k, None)
-    return len(keys)
+        cleared += 1
+    plan_keys = [k for k in _perf_hourly_plan_cache.keys() if k[0] == service_id]
+    for pk in plan_keys:
+        _perf_hourly_plan_cache.pop(pk, None)
+        cleared += 1
+    return cleared
 
 
 register_service_cache_invalidator(_invalidate_perf_legacy_precheck_cache, on_ingest=False)
+
+
+def _perf_hourly_pairs_cond_sql(clean_pairs: tuple[tuple[int, int], ...]) -> str:
+    tuples_sql = ", ".join(f"({hour_ts}, {gen})" for hour_ts, gen in clean_pairs)
+    return (
+        "(bucket_start, generation) IN ("
+        "SELECT toDateTime(tupleElement(_hp, 1), 'UTC'), toUInt64(tupleElement(_hp, 2)) "
+        f"FROM (SELECT arrayJoin([{tuples_sql}]) AS _hp))"
+    )
+
+
+def _perf_hourly_bounds_sql(clean_pairs: tuple[tuple[int, int], ...]) -> str:
+    min_ts = clean_pairs[0][0]
+    max_ts = clean_pairs[-1][0] + 3600
+    return f"bucket_start >= toDateTime({min_ts}, 'UTC') AND bucket_start < toDateTime({max_ts}, 'UTC')"
+
+
+def _resolve_perf_hourly_plan(
+    client: Any,
+    service_id: str,
+    start: datetime | None,
+    end: datetime | None,
+    gap_spans: tuple[tuple[datetime, datetime], ...] = (),
+) -> _PerfHourlyPlan | None:
+    """Snapshot clean sealed ``performance_hourly_dimensions_v1`` hours and complement minute spans.
+
+    Fails closed to ``None`` (routing all reads to ``performance_minute_dimensions(_v2)``) when the
+    hourly tables do not exist yet, have no clean sealed hours, or exceed pinned-span caps.
+    """
+    if not is_real_clickhouse_client(client) or start is None or end is None:
+        return None
+    int_start, int_end, _ = split_minute_window(ensure_utc(start), ensure_utc(end))
+    if int_start >= int_end:
+        return None
+    h_start = ceil_utc_hour(int_start)
+    h_end = floor_utc_hour(int_end)
+    if h_start >= h_end:
+        return None
+    gapped_hours: set[int] = set()
+    for g_lo, g_hi in gap_spans:
+        cur = floor_utc_hour(ensure_utc(g_lo))
+        hi = ensure_utc(g_hi)
+        while cur < hi:
+            gapped_hours.add(int(cur.timestamp()))
+            cur += timedelta(hours=1)
+    cache_key = (
+        service_id,
+        client_cache_token(client),
+        performance_dimensions_read_table(),
+        normalize_cache_bound(int_start),
+        normalize_cache_bound(int_end),
+        tuple(sorted(gapped_hours)),
+    )
+    cached = _perf_hourly_plan_cache.get(cache_key)
+    if cached is not None:
+        return cached if isinstance(cached, _PerfHourlyPlan) else None
+
+    def _fetch() -> _PerfHourlyPlan | None:
+        inner = _perf_hourly_plan_cache.get(cache_key)
+        if inner is not None:
+            return inner if isinstance(inner, _PerfHourlyPlan) else None
+        sql = (
+            "/* perf:hourly_plan */ "
+            "SELECT toUInt64(toUnixTimestamp(m.bucket_start)) AS hour_ts, m.max_generation "
+            "FROM ("
+            "SELECT bucket_start, max(generation) AS max_generation, argMax(built_at, generation) AS built_at "
+            f"FROM {PERF_HOURLY_V1_MARKER_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
+            "GROUP BY bucket_start"
+            ") AS m "
+            "LEFT JOIN ("
+            "SELECT bucket_start, max(dirty_at) AS dirty_at "
+            f"FROM {PERF_HOURLY_V1_DIRTY_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
+            "GROUP BY bucket_start"
+            ") AS d ON m.bucket_start = d.bucket_start "
+            "WHERE ifNull(d.dirty_at, 0) < m.built_at "
+            "ORDER BY hour_ts"
+        )
+        try:
+            rows = client.execute(sql, {"service_id": service_id, "h_start": h_start, "h_end": h_end})
+        except Exception as exc:
+            if getattr(exc, "reason", None) == "timeout" or getattr(exc, "ch_code", None) == 159:
+                raise
+            _perf_hourly_plan_cache[cache_key] = _PERF_PLAN_MISS
+            return None
+        h_start_sec = int(h_start.timestamp())
+        h_end_sec = int(h_end.timestamp())
+        clean_by_hour: dict[int, int] = {}
+        for row in rows or ():
+            if not isinstance(row, Mapping):
+                _perf_hourly_plan_cache[cache_key] = _PERF_PLAN_MISS
+                return None
+            try:
+                raw_ts = row.get("hour_ts")
+                raw_gen = row.get("max_generation")
+                if raw_ts is None or raw_gen is None:
+                    _perf_hourly_plan_cache[cache_key] = _PERF_PLAN_MISS
+                    return None
+                h_ts = int(raw_ts)
+                gen = int(raw_gen)
+            except (TypeError, ValueError):
+                _perf_hourly_plan_cache[cache_key] = _PERF_PLAN_MISS
+                return None
+            if gen <= 0 or h_ts in gapped_hours:
+                continue
+            if h_ts < h_start_sec or h_ts >= h_end_sec or h_ts % 3600 != 0:
+                _perf_hourly_plan_cache[cache_key] = _PERF_PLAN_MISS
+                return None
+            clean_by_hour[h_ts] = max(clean_by_hour.get(h_ts, 0), gen)
+        if not clean_by_hour:
+            _perf_hourly_plan_cache[cache_key] = _PERF_PLAN_MISS
+            return None
+        clean_pairs = tuple(sorted(clean_by_hour.items()))
+        int_start_sec = int(int_start.timestamp())
+        int_end_sec = int(int_end.timestamp())
+        minute_spans: list[tuple[int, int]] = []
+        cursor = int_start_sec
+        for hour_ts, _ in clean_pairs:
+            if cursor < hour_ts:
+                minute_spans.append((cursor, hour_ts))
+            cursor = hour_ts + 3600
+        if cursor < int_end_sec:
+            minute_spans.append((cursor, int_end_sec))
+        if len(clean_pairs) > _MAX_PINNED_PERF_HOURLY_HOURS or len(minute_spans) > _MAX_PINNED_PERF_MINUTE_SPANS:
+            _perf_hourly_plan_cache[cache_key] = _PERF_PLAN_MISS
+            return None
+        plan = _PerfHourlyPlan(clean_pairs=clean_pairs, minute_spans=tuple(minute_spans))
+        _perf_hourly_plan_cache[cache_key] = plan
+        return plan
+
+    fetched, _ = coalesce(f"hs_perf_hourly:{cache_key}", _fetch)
+    return fetched if isinstance(fetched, _PerfHourlyPlan) else None
+
+
+def _perf_dim_union_sql(
+    plan: _PerfHourlyPlan,
+    *,
+    perf_table: str,
+    hourly_select: str,
+    minute_select: str,
+    hourly_prewhere: str,
+    minute_prewhere: str,
+    minute_fence: str,
+    extra_hourly_where: str = "",
+    extra_minute_where: str = "",
+) -> str:
+    h_where = _perf_hourly_pairs_cond_sql(plan.clean_pairs)
+    if extra_hourly_where:
+        h_where = f"{h_where} AND {extra_hourly_where}"
+    hourly_branch = f"SELECT {hourly_select} FROM {PERF_HOURLY_V1_TABLE} PREWHERE {hourly_prewhere} WHERE {h_where}"
+    if not plan.minute_spans:
+        return hourly_branch
+    m_where = minute_fence
+    if extra_minute_where:
+        m_where = f"{m_where} AND {extra_minute_where}"
+    minute_branch = f"SELECT {minute_select} FROM {perf_table} PREWHERE {minute_prewhere} WHERE {m_where}"
+    return f"{hourly_branch} UNION ALL {minute_branch}"
 
 
 @dataclass(frozen=True)
@@ -664,6 +850,7 @@ def _legacy_dim_windows_cached(
     *,
     dimensions: Sequence[str],
     edges: _MinuteEdges | None = None,
+    minute_spans: tuple[tuple[int, int], ...] | None = None,
     trace: HighScaleSections | None = None,
 ) -> dict[str, list[tuple[datetime, datetime]]]:
     """Return cached per-dimension ``[lo, hi)`` UTC spans with ``semantic_version < DIMENSIONS_SEMANTIC_VERSION``."""
@@ -678,18 +865,18 @@ def _legacy_dim_windows_cached(
     results: dict[str, list[tuple[datetime, datetime]]] = {}
     missing: list[tuple[str, str]] = []
     for dim in dimensions:
-        key = service_digest_key(
-            service.service_id,
-            {
-                "ep": "hs_perf_legacy_dim_windows",
-                "tbl": perf_table,
-                "dim": dim,
-                "cid": cid,
-                "wm_ep": wm_ep,
-                "s": norm_s,
-                "e": norm_e,
-            },
-        )
+        key_payload: dict[str, Any] = {
+            "ep": "hs_perf_legacy_dim_windows",
+            "tbl": perf_table,
+            "dim": dim,
+            "cid": cid,
+            "wm_ep": wm_ep,
+            "s": norm_s,
+            "e": norm_e,
+        }
+        if minute_spans is not None:
+            key_payload["ms"] = list(minute_spans)
+        key = service_digest_key(service.service_id, key_payload)
         cached = _perf_legacy_precheck_cache.get(key)
         if cached is not None:
             results[dim] = list(cached)
@@ -706,6 +893,8 @@ def _legacy_dim_windows_cached(
             placeholders = ", ".join(f"{{dim_{i}:String}}" for i in range(len(missing_dims)))
             where = f"{where} AND dimension IN ({placeholders})"
             params.update({f"dim_{i}": d for i, d in enumerate(missing_dims)})
+        if minute_spans:
+            where = f"{where} AND {pk_range_or_expr(minute_spans, column='bucket_start')}"
         if edges is not None:
             params.update(edges.params)
         params["dimensions_semantic_version"] = _DIMENSIONS_MIN_SUPPORTED_VERSION
@@ -926,7 +1115,9 @@ def _hybrid_dim_percentile_rows(
     min_requests: int,
     epoch_pairs: list[tuple[int, int]],
     edges: _MinuteEdges | None = None,
+    hourly_plan: _PerfHourlyPlan | None = None,
 ) -> list[dict[str, Any]]:
+    eff_plan = hourly_plan
     proj_where, proj_params = _where(
         service.service_id, "performance_dimensions", start_time, end_time, dimension=dimension
     )
@@ -942,17 +1133,57 @@ def _hybrid_dim_percentile_rows(
     p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
     p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
     perf_table = performance_dimensions_read_table()
-    proj_leg = (
-        "SELECT value, latency_count AS raw_lat_cnt, "
+    minute_proj_cols = (
+        "value, latency_count AS raw_lat_cnt, "
         f"{_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_cnt')}, "
         f"{_gated_col_expr('latency_sum_ms', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_sum', is_float=True)}, "
         "latency_min_us, latency_max_us, "
         f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, "
         f"{_gated_sk_wf_expr('latency', DIMENSIONS_SEMANTIC_VERSION, alias='latency_sk_wf')}, "
-        "toUInt64(sumArray(latency_sk_w)) AS raw_sk_w_sum "
-        f"FROM {perf_table} WHERE {proj_where} AND NOT ({proj_excl}) "
-        "GROUP BY value, raw_lat_cnt, g_lat_cnt, g_lat_sum, latency_min_us, latency_max_us, latency_sk_k, latency_sk_wf"
+        "toUInt64(sumArray(latency_sk_w)) AS raw_sk_w_sum"
     )
+    if isinstance(eff_plan, _PerfHourlyPlan):
+        hourly_proj_cols = (
+            "value, raw_latency_count AS raw_lat_cnt, "
+            "latency_count AS g_lat_cnt, latency_sum_ms AS g_lat_sum, "
+            "latency_min_us, latency_max_us, "
+            f"arrayMap(_v -> {f64_order_key_expr('_v')}, latency_sk_v) AS latency_sk_k, "
+            "latency_sk_wf, raw_sk_w_sum"
+        )
+        minute_proj_arr_cols = (
+            "value, latency_count AS raw_lat_cnt, "
+            f"{_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_cnt')}, "
+            f"{_gated_col_expr('latency_sum_ms', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_sum', is_float=True)}, "
+            "latency_min_us, latency_max_us, "
+            f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, "
+            f"{_gated_sk_wf_expr('latency', DIMENSIONS_SEMANTIC_VERSION, alias='latency_sk_wf')}, "
+            "toUInt64(arraySum(latency_sk_w)) AS raw_sk_w_sum"
+        )
+        minute_pre = (
+            f"service_id={{service_id:String}} AND {pk_range_or_expr(eff_plan.minute_spans, column='bucket_start')} "
+            "AND dimension={dimension:String}"
+            if eff_plan.minute_spans
+            else ""
+        )
+        proj_leg = _perf_dim_union_sql(
+            eff_plan,
+            perf_table=perf_table,
+            hourly_select=hourly_proj_cols,
+            minute_select=minute_proj_arr_cols,
+            hourly_prewhere=(
+                f"service_id={{service_id:String}} AND {_perf_hourly_bounds_sql(eff_plan.clean_pairs)} "
+                "AND dimension={dimension:String}"
+            ),
+            minute_prewhere=minute_pre,
+            minute_fence=visible_publication_fence_sql("performance_dimensions"),
+            extra_minute_where=f"NOT ({proj_excl})",
+        )
+    else:
+        proj_leg = (
+            f"SELECT {minute_proj_cols} "
+            f"FROM {perf_table} WHERE {proj_where} AND NOT ({proj_excl}) "
+            "GROUP BY value, raw_lat_cnt, g_lat_cnt, g_lat_sum, latency_min_us, latency_max_us, latency_sk_k, latency_sk_wf"
+        )
     facts_leg = (
         "SELECT value, raw_cnt AS raw_lat_cnt, cnt AS g_lat_cnt, toNullable(sum_us) AS g_lat_sum, "
         "toNullable(min_us) AS latency_min_us, toNullable(max_us) AS latency_max_us, "
@@ -1009,7 +1240,9 @@ def _hybrid_dim_percentile_batch(
     sort_column: str,
     epoch_pairs: list[tuple[int, int]],
     edges: _MinuteEdges | None = None,
+    hourly_plan: _PerfHourlyPlan | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
+    eff_plan = hourly_plan
     prewhere_clauses = ["service_id={service_id:String}"]
     proj_params: dict[str, Any] = {"service_id": service.service_id}
     start, end = range_value(start_time), range_value(end_time)
@@ -1043,10 +1276,64 @@ def _hybrid_dim_percentile_batch(
     p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
     p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
     perf_table = performance_dimensions_read_table()
-    stage1_proj = (
-        f"SELECT dimension, value, {_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='latency_count')} "
-        f"FROM {perf_table} PREWHERE {proj_prewhere} WHERE {proj_where} AND NOT ({proj_excl})"
+    stage1_min_cols = (
+        f"dimension, value, {_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='latency_count')}"
     )
+    stage2_min_cols = (
+        "dimension, value, latency_count AS raw_lat_cnt, "
+        f"{_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_cnt')}, "
+        f"{_gated_col_expr('latency_sum_ms', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_sum', is_float=True)}, "
+        "latency_min_us, latency_max_us, "
+        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, "
+        f"{_gated_sk_wf_expr('latency', DIMENSIONS_SEMANTIC_VERSION, alias='latency_sk_wf')}, "
+        "toUInt64(arraySum(latency_sk_w)) AS raw_sk_w_sum"
+    )
+    if isinstance(eff_plan, _PerfHourlyPlan):
+        dim_in = f"dimension IN ({placeholders})"
+        h_pre = f"service_id={{service_id:String}} AND {_perf_hourly_bounds_sql(eff_plan.clean_pairs)} AND {dim_in}"
+        m_pre = (
+            f"service_id={{service_id:String}} AND {pk_range_or_expr(eff_plan.minute_spans, column='bucket_start')} "
+            f"AND {dim_in}"
+            if eff_plan.minute_spans
+            else ""
+        )
+        stage1_proj = _perf_dim_union_sql(
+            eff_plan,
+            perf_table=perf_table,
+            hourly_select="dimension, value, latency_count",
+            minute_select=stage1_min_cols,
+            hourly_prewhere=h_pre,
+            minute_prewhere=m_pre,
+            minute_fence=proj_where,
+            extra_minute_where=f"NOT ({proj_excl})",
+        )
+        stage2_hourly_cols = (
+            "dimension, value, raw_latency_count AS raw_lat_cnt, "
+            "latency_count AS g_lat_cnt, latency_sum_ms AS g_lat_sum, "
+            "latency_min_us, latency_max_us, "
+            f"arrayMap(_v -> {f64_order_key_expr('_v')}, latency_sk_v) AS latency_sk_k, "
+            "latency_sk_wf, raw_sk_w_sum"
+        )
+        elig_clause = "(dimension, value) IN (SELECT dimension, value FROM eligible)"
+        stage2_proj = _perf_dim_union_sql(
+            eff_plan,
+            perf_table=perf_table,
+            hourly_select=stage2_hourly_cols,
+            minute_select=stage2_min_cols,
+            hourly_prewhere=h_pre,
+            minute_prewhere=m_pre,
+            minute_fence=proj_where,
+            extra_hourly_where=elig_clause,
+            extra_minute_where=f"NOT ({proj_excl}) AND {elig_clause}",
+        )
+    else:
+        stage1_proj = f"SELECT {stage1_min_cols} FROM {perf_table} PREWHERE {proj_prewhere} WHERE {proj_where} AND NOT ({proj_excl})"
+        stage2_proj = (
+            f"SELECT {stage2_min_cols} "
+            f"FROM {perf_table} PREWHERE {proj_prewhere} "
+            f"WHERE {proj_where} AND NOT ({proj_excl}) "
+            "AND (dimension, value) IN (SELECT dimension, value FROM eligible)"
+        )
     stage1_facts = (
         "SELECT out_dim AS dimension, out_val AS value, cnt AS latency_count "
         "FROM ("
@@ -1060,18 +1347,6 @@ def _hybrid_dim_percentile_batch(
         f"  GROUP BY GROUPING SETS ({', '.join(gsets)}) "
         "  HAVING out_dim != '' AND out_val != ''"
         ")"
-    )
-    stage2_proj = (
-        "SELECT dimension, value, latency_count AS raw_lat_cnt, "
-        f"{_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_cnt')}, "
-        f"{_gated_col_expr('latency_sum_ms', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_sum', is_float=True)}, "
-        "latency_min_us, latency_max_us, "
-        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, "
-        f"{_gated_sk_wf_expr('latency', DIMENSIONS_SEMANTIC_VERSION, alias='latency_sk_wf')}, "
-        "toUInt64(arraySum(latency_sk_w)) AS raw_sk_w_sum "
-        f"FROM {perf_table} PREWHERE {proj_prewhere} "
-        f"WHERE {proj_where} AND NOT ({proj_excl}) "
-        "AND (dimension, value) IN (SELECT dimension, value FROM eligible)"
     )
     elig_checks = [
         f"{alias} IN (SELECT value FROM eligible WHERE dimension = '{d}')"
@@ -1514,8 +1789,12 @@ def _projection_percentile_batch(
     sort_column: str,
     edges: _MinuteEdges | None = None,
     include_legacy: bool = True,
+    hourly_plan: _PerfHourlyPlan | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Compute top-N URL and ASN latency percentiles in one ``performance_minute_dimensions`` scan."""
+    eff_plan = hourly_plan
+    active_plan = eff_plan if isinstance(eff_plan, _PerfHourlyPlan) else None
+    effective_include_legacy = include_legacy and not (active_plan is not None and not active_plan.minute_spans)
     prewhere_clauses = ["service_id={service_id:String}"]
     params: dict[str, Any] = {"service_id": service.service_id}
     start, end = range_value(start_time), range_value(end_time)
@@ -1530,8 +1809,20 @@ def _projection_percentile_batch(
     prewhere_clauses.append(f"dimension IN ({placeholders})")
     proj_prewhere = " AND ".join(prewhere_clauses)
     proj_where = visible_publication_fence_sql("performance_dimensions")
+    dim_in = f"dimension IN ({placeholders})"
+    h_prewhere_base = (
+        f"service_id={{service_id:String}} AND {_perf_hourly_bounds_sql(active_plan.clean_pairs)} AND {dim_in}"
+        if active_plan is not None
+        else ""
+    )
+    m_prewhere_base = (
+        f"service_id={{service_id:String}} AND {pk_range_or_expr(active_plan.minute_spans, column='bucket_start')} "
+        f"AND {dim_in}"
+        if active_plan is not None and active_plan.minute_spans
+        else proj_prewhere
+    )
     params["limit"] = _TOP_N
-    if include_legacy:
+    if effective_include_legacy:
         params["dimensions_semantic_version"] = _DIMENSIONS_MIN_SUPPORTED_VERSION
     if edges:
         params.update(edges.params)
@@ -1571,13 +1862,21 @@ def _projection_percentile_batch(
             f"ifNull({q_col}, 0.0) * {_CENTROID_DN_BOUND}, latency_min_us), CAST(NULL, 'Nullable(Float64)')) "
             "AS row_lb_us"
         )
+        row_ub_hourly = (
+            f", if(latency_count > 0.0, if(p{q_pct}_ub_us IS NOT NULL AND isFinite(ifNull(p{q_pct}_ub_us, 0.0)), "
+            f"p{q_pct}_ub_us, latency_max_us), CAST(NULL, 'Nullable(Float64)')) AS row_ub_us"
+        )
+        row_lb_hourly = (
+            f", if(latency_count > 0.0, if(p{q_pct}_lb_us IS NOT NULL AND isFinite(ifNull(p{q_pct}_lb_us, 0.0)), "
+            f"p{q_pct}_lb_us, latency_min_us), CAST(NULL, 'Nullable(Float64)')) AS row_lb_us"
+        )
         row_ub_edge = ", toNullable(max_us) AS row_ub_us"
         row_lb_edge = ", toNullable(min_us) AS row_lb_us"
         bound_aggs = ", max(row_ub_us) AS max_row_ub_us, min(row_lb_us) AS min_row_lb_us"
         bound_cols = ", max_row_ub_us, min_row_lb_us"
         ranked_bound_cols = ", ranked.max_row_ub_us AS max_row_ub_us, ranked.min_row_lb_us AS min_row_lb_us"
     else:
-        row_ub_proj = row_lb_proj = row_ub_edge = row_lb_edge = ""
+        row_ub_proj = row_lb_proj = row_ub_hourly = row_lb_hourly = row_ub_edge = row_lb_edge = ""
         bound_aggs = bound_cols = ranked_bound_cols = ""
 
     missing_bounds_expr = (
@@ -1585,13 +1884,34 @@ def _projection_percentile_batch(
         f"OR NOT isFinite(ifNull(latency_min_us, 0.0)) OR NOT isFinite(ifNull(latency_max_us, 0.0)) "
         f"OR NOT isFinite(ifNull({sum_expr}, 0.0)))) AS missing_bounds"
     )
-    stage_proj_q1 = (
-        "SELECT dimension, value, "
+    hourly_missing_bounds_expr = (
+        "toUInt64(latency_count > 0.0 AND (latency_min_us IS NULL OR latency_max_us IS NULL "
+        "OR latency_sum_ms IS NULL OR NOT isFinite(ifNull(latency_min_us, 0.0)) "
+        "OR NOT isFinite(ifNull(latency_max_us, 0.0)) OR NOT isFinite(ifNull(latency_sum_ms, 0.0)))) "
+        "AS missing_bounds"
+    )
+    minute_q1_cols = (
+        "dimension, value, "
         f"{_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_cnt')}, "
         f"{sum_expr} AS g_lat_sum, "
-        f"latency_min_us, latency_max_us, {missing_bounds_expr}{row_ub_proj}{row_lb_proj} "
-        f"FROM {perf_table} PREWHERE {proj_prewhere} WHERE {proj_where}"
+        f"latency_min_us, latency_max_us, {missing_bounds_expr}{row_ub_proj}{row_lb_proj}"
     )
+    if active_plan is not None:
+        hourly_q1_cols = (
+            "dimension, value, latency_count AS g_lat_cnt, latency_sum_ms AS g_lat_sum, "
+            f"latency_min_us, latency_max_us, {hourly_missing_bounds_expr}{row_ub_hourly}{row_lb_hourly}"
+        )
+        stage_proj_q1 = _perf_dim_union_sql(
+            active_plan,
+            perf_table=perf_table,
+            hourly_select=hourly_q1_cols,
+            minute_select=minute_q1_cols,
+            hourly_prewhere=h_prewhere_base,
+            minute_prewhere=m_prewhere_base,
+            minute_fence=proj_where,
+        )
+    else:
+        stage_proj_q1 = f"SELECT {minute_q1_cols} FROM {perf_table} PREWHERE {proj_prewhere} WHERE {proj_where}"
 
     edge_key_projections: list[tuple[str, str]] = []
     edge_gsets: list[str] = []
@@ -1628,7 +1948,7 @@ def _projection_percentile_batch(
     else:
         stage_q1_source = f"({stage_proj_q1})"
 
-    if include_legacy:
+    if effective_include_legacy:
         leg_cte = (
             "leg AS ("
             "  SELECT dimension, "
@@ -1636,7 +1956,7 @@ def _projection_percentile_batch(
             "  minMap([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)]) AS legacy_lo_map, "
             "  maxMap([toUnixTimestamp(toStartOfHour(bucket_start))], [toUnixTimestamp(bucket_start)]) AS legacy_hi_map "
             f"  FROM {perf_table} "
-            f"  PREWHERE {proj_prewhere} "
+            f"  PREWHERE {m_prewhere_base} "
             f"  WHERE {proj_where} AND semantic_version < {{dimensions_semantic_version:UInt8}} "
             "  GROUP BY dimension"
             "), "
@@ -1677,7 +1997,7 @@ def _projection_percentile_batch(
     kept_by_dim, pruned_thresholds, has_eligible = _select_top_dims_candidates(cand_rows, dimensions, sort_column)
     if not has_eligible:
         grouped_empty: dict[str, list[dict[str, Any]]] = {d: [] for d in dimensions}
-        if include_legacy:
+        if effective_include_legacy:
             for row in cand_rows:
                 dim = str(row.get("dimension") or "")
                 if dim in grouped_empty and int(row.get("legacy_rows") or 0) > 0:
@@ -1707,19 +2027,38 @@ def _projection_percentile_batch(
     def _run_stage2(
         target_dims: list[str], cand_filter: dict[str, list[str]] | None
     ) -> dict[str, list[dict[str, Any]]]:
-        s2_prewhere = proj_prewhere
-        if cand_filter is not None:
-            s2_prewhere = f"{proj_prewhere} AND {_cand_dim_value_clause('dimension', 'value', cand_filter)}"
-        stage_proj = (
-            "SELECT dimension, value, latency_count AS raw_lat_cnt, "
+        cand_sql = _cand_dim_value_clause("dimension", "value", cand_filter) if cand_filter is not None else ""
+        s2_prewhere = f"{proj_prewhere} AND {cand_sql}" if cand_sql else proj_prewhere
+        s2_minute_cols = (
+            "dimension, value, latency_count AS raw_lat_cnt, "
             f"{_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_cnt')}, "
             f"{_gated_col_expr('latency_sum_ms', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_sum', is_float=True)}, "
             "latency_min_us, latency_max_us, "
             f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, "
             f"{_gated_sk_wf_expr('latency', DIMENSIONS_SEMANTIC_VERSION, alias='latency_sk_wf')}, "
-            "toUInt64(arraySum(latency_sk_w)) AS raw_sk_w_sum "
-            f"FROM {perf_table} PREWHERE {s2_prewhere} WHERE {proj_where}"
+            "toUInt64(arraySum(latency_sk_w)) AS raw_sk_w_sum"
         )
+        if active_plan is not None:
+            s2_h_pre = f"{h_prewhere_base} AND {cand_sql}" if cand_sql else h_prewhere_base
+            s2_m_pre = f"{m_prewhere_base} AND {cand_sql}" if cand_sql else m_prewhere_base
+            s2_hourly_cols = (
+                "dimension, value, raw_latency_count AS raw_lat_cnt, "
+                "latency_count AS g_lat_cnt, latency_sum_ms AS g_lat_sum, "
+                "latency_min_us, latency_max_us, "
+                f"arrayMap(_v -> {f64_order_key_expr('_v')}, latency_sk_v) AS latency_sk_k, "
+                "latency_sk_wf, raw_sk_w_sum"
+            )
+            stage_proj = _perf_dim_union_sql(
+                active_plan,
+                perf_table=perf_table,
+                hourly_select=s2_hourly_cols,
+                minute_select=s2_minute_cols,
+                hourly_prewhere=s2_h_pre,
+                minute_prewhere=s2_m_pre,
+                minute_fence=proj_where,
+            )
+        else:
+            stage_proj = f"SELECT {s2_minute_cols} FROM {perf_table} PREWHERE {s2_prewhere} WHERE {proj_where}"
         if edges:
             edge_having = "out_dim != '' AND out_val != ''"
             if cand_filter is not None:
@@ -1809,18 +2148,46 @@ def _projection_percentile_rows(
     min_requests: int,
     edges: _MinuteEdges | None = None,
     fallback_to_facts: bool = True,
+    hourly_plan: _PerfHourlyPlan | None = None,
 ) -> list[dict[str, Any]]:
+    eff_plan = hourly_plan
     where, params = _where(service.service_id, "performance_dimensions", start_time, end_time, dimension=dimension)
-    proj_src = (
-        "SELECT value, latency_count AS raw_lat_cnt, "
+    minute_cols = (
+        "value, latency_count AS raw_lat_cnt, "
         f"{_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_cnt')}, "
         f"{_gated_col_expr('latency_sum_ms', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_sum', is_float=True)}, "
         "latency_min_us, latency_max_us, latency_sk_v, "
         "toUInt64(arraySum(latency_sk_w)) AS raw_sk_w_sum, "
         f"{_gated_sk_wf_expr('latency', DIMENSIONS_SEMANTIC_VERSION, alias='latency_sk_wf')}, "
-        "semantic_version, latency_p50_ms, latency_p95_ms, latency_p99_ms "
-        f"FROM {performance_dimensions_read_table()} WHERE {where}"
+        "semantic_version, latency_p50_ms, latency_p95_ms, latency_p99_ms"
     )
+    if isinstance(eff_plan, _PerfHourlyPlan):
+        hourly_cols = (
+            "value, raw_latency_count AS raw_lat_cnt, "
+            "latency_count AS g_lat_cnt, latency_sum_ms AS g_lat_sum, "
+            "latency_min_us, latency_max_us, latency_sk_v, raw_sk_w_sum, latency_sk_wf, "
+            "toUInt8(3) AS semantic_version, latency_p50_ms, latency_p95_ms, latency_p99_ms"
+        )
+        m_pre = (
+            f"service_id={{service_id:String}} AND {pk_range_or_expr(eff_plan.minute_spans, column='bucket_start')} "
+            "AND dimension={dimension:String}"
+            if eff_plan.minute_spans
+            else ""
+        )
+        proj_src = _perf_dim_union_sql(
+            eff_plan,
+            perf_table=performance_dimensions_read_table(),
+            hourly_select=hourly_cols,
+            minute_select=minute_cols,
+            hourly_prewhere=(
+                f"service_id={{service_id:String}} AND {_perf_hourly_bounds_sql(eff_plan.clean_pairs)} "
+                "AND dimension={dimension:String}"
+            ),
+            minute_prewhere=m_pre,
+            minute_fence=visible_publication_fence_sql("performance_dimensions"),
+        )
+    else:
+        proj_src = f"SELECT {minute_cols} FROM {performance_dimensions_read_table()} WHERE {where}"
     source = f"({proj_src})"
     if edges:
         table = request_facts_read_table()
@@ -1886,6 +2253,7 @@ def _projection_percentile_rows(
                 min_requests=min_requests,
                 epoch_pairs=[(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in windows],
                 edges=edges,
+                hourly_plan=eff_plan,
             )
         return _facts_histogram_percentile_rows(
             service,
@@ -2766,6 +3134,7 @@ def performance_aggregates(
         )
         dim_wanted = [d for d, sec in (("url", "top_urls"), ("asn", "top_asns")) if sec in wanted]
         eff_start, eff_end = _effective_proj_bounds(start_time, end_time, edges)
+        hourly_plan: _PerfHourlyPlan | None = None
         pre_dim_windows: dict[str, list[tuple[datetime, datetime]]] = {}
         precheck_ran = False
         if (
@@ -2776,9 +3145,26 @@ def performance_aggregates(
             and end_time is not None
             and _valid_utc_range(eff_start, eff_end) is not None
         ):
-            pre_dim_windows = _legacy_dim_windows_cached(
-                service, start_time, end_time, dimensions=dim_wanted, edges=edges, trace=trace
+            eff_s_dt = range_value(eff_start)
+            eff_e_dt = range_value(eff_end)
+            hourly_plan = trace.run(
+                "hourly_plan",
+                lambda: _resolve_perf_hourly_plan(service.client, service.service_id, eff_s_dt, eff_e_dt),
+                source="projection",
+                activity="overhead",
             )
+            if hourly_plan is not None and not hourly_plan.minute_spans:
+                pre_dim_windows = {d: [] for d in dim_wanted}
+            else:
+                pre_dim_windows = _legacy_dim_windows_cached(
+                    service,
+                    start_time,
+                    end_time,
+                    dimensions=dim_wanted,
+                    edges=edges,
+                    minute_spans=hourly_plan.minute_spans if hourly_plan is not None else None,
+                    trace=trace,
+                )
             precheck_ran = True
         legacy_pre_dims = [d for d in dim_wanted if pre_dim_windows.get(d)]
         batch_top_facts = is_real_ch and facts_where_params is not None and {"top_urls", "top_asns"} <= wanted
@@ -2825,6 +3211,7 @@ def performance_aggregates(
                             sort_column=sort_column,
                             epoch_pairs=epoch_pairs_batch,
                             edges=edges,
+                            hourly_plan=hourly_plan,
                         )
                         if use_hybrid_batch
                         else _facts_histogram_percentile_batch(
@@ -2850,6 +3237,7 @@ def performance_aggregates(
                         sort_column=sort_column,
                         edges=edges,
                         include_legacy=not precheck_ran,
+                        hourly_plan=hourly_plan,
                     ),
                 )
             )
@@ -2883,6 +3271,7 @@ def performance_aggregates(
                                 min_requests=_MIN_URL_REQUESTS,
                                 epoch_pairs=[(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in pre_wins],
                                 edges=edges,
+                                hourly_plan=hourly_plan,
                             )
                             if use_hybrid
                             else _facts_histogram_percentile_rows(
@@ -2906,6 +3295,7 @@ def performance_aggregates(
                         sort_column=sort_column,
                         min_requests=_MIN_URL_REQUESTS,
                         fallback_to_facts=not batch_top_proj,
+                        hourly_plan=hourly_plan,
                     )
                     if batch_top_proj:
                         return rows
@@ -2943,6 +3333,7 @@ def performance_aggregates(
                                 min_requests=_MIN_ASN_REQUESTS,
                                 epoch_pairs=[(int(lo.timestamp()), int(hi.timestamp())) for lo, hi in pre_wins],
                                 edges=edges,
+                                hourly_plan=hourly_plan,
                             )
                             if use_hybrid
                             else _facts_histogram_percentile_rows(
@@ -2965,6 +3356,7 @@ def performance_aggregates(
                         sort_column=sort_column,
                         min_requests=_MIN_ASN_REQUESTS,
                         fallback_to_facts=not batch_top_proj,
+                        hourly_plan=hourly_plan,
                     )
 
                 tasks.append(("top_asns", _fetch_top_asns))
@@ -3040,6 +3432,7 @@ def performance_aggregates(
                                 sort_column=sort_column,
                                 epoch_pairs=epoch_pairs,
                                 edges=edges,
+                                hourly_plan=hourly_plan,
                             )
                             if use_hybrid
                             else _facts_histogram_percentile_batch(
@@ -3068,6 +3461,7 @@ def performance_aggregates(
                                 min_requests=_MIN_URL_REQUESTS,
                                 epoch_pairs=epoch_pairs,
                                 edges=edges,
+                                hourly_plan=hourly_plan,
                             )
                             if use_hybrid
                             else _facts_histogram_percentile_rows(
@@ -3096,6 +3490,7 @@ def performance_aggregates(
                                 min_requests=_MIN_ASN_REQUESTS,
                                 epoch_pairs=epoch_pairs,
                                 edges=edges,
+                                hourly_plan=hourly_plan,
                             )
                             if use_hybrid
                             else _facts_histogram_percentile_rows(

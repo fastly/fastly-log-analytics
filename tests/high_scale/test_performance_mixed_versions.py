@@ -495,8 +495,9 @@ def test_performance_mixed_legacy_and_current_30d_scopes_facts_and_matches_pure(
     if real_ch:
         assert not any("perf:legacy_windows" in sql for sql in mixed_client.calls)
         assert not any("perf:top_dims */" in sql for sql in mixed_client.calls)
+        assert any("perf:hourly_plan" in sql for sql in mixed_client.calls)
         assert any("perf:legacy_precheck" in sql for sql in mixed_client.calls)
-        assert len(mixed_client.calls) == 4
+        assert len(mixed_client.calls) == 5
     else:
         assert any("perf:legacy_windows" in sql for sql in mixed_client.calls)
 
