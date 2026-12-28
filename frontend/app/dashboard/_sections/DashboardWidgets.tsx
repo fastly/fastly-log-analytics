@@ -39,7 +39,7 @@ export type DashboardCatalog = {
   fields?: Pick<CatalogEntry, 'id' | 'label' | 'group' | 'unit' | 'precision'>[] | null
   groups?: Pick<CatalogGroup, 'id' | 'label'>[] | null
 }
-export type DashboardAggregates = Partial<Pick<Aggregates, 'data' | 'map_data' | 'time_series' | 'metric' | 'interval'>>
+export type DashboardAggregates = Partial<Pick<Aggregates, 'data' | 'map_data' | 'time_series' | 'metric' | 'interval' | '_approx' | '_approx_note'>>
 
 export interface CardGridProps {
   visibleCardList: DashboardCard[]; isReady: boolean; isFetchingAggs: boolean
@@ -175,6 +175,11 @@ export interface GeoMapProps {
 
 export function GeoMap({ isReady, isFetchingAggs, aggregates, onCountryClick }: GeoMapProps) {
   const { isFieldActive } = useActiveLogFields()
+  const countryMeta = aggregates?.data?.country as { approximate?: boolean; unattributed?: number } | undefined
+  const countryApprox = countryMeta?.approximate === true
+  const countryApproxTooltip = countryMeta?.unattributed
+    ? `Country counts are lower bounds (≥): ${countryMeta.unattributed.toLocaleString()} rows fell outside the kept summary values.`
+    : 'Country counts are lower bounds (≥) from kept summary values.'
   const emptyReason = areCatalogRequirementsMet('dashboard_geo_map', isFieldActive)
     ? 'No country data in this time range.'
     : (GENERATED_WIDGET_PREREQS.dashboard_geo_map.prereq_message ?? 'No country data in this time range.')
@@ -182,7 +187,28 @@ export function GeoMap({ isReady, isFetchingAggs, aggregates, onCountryClick }: 
   return (
     <div className={cn('border rounded-lg p-4 flex flex-col transition-opacity duration-100', isFetchingAggs && 'opacity-40 pointer-events-none')}>
       <div className="flex items-center justify-between gap-2 mb-4">
-        <h3 className="text-sm font-medium text-foreground">Requests by Country</h3>
+        <div className="flex items-center gap-1.5">
+          <h3 className="text-sm font-medium text-foreground">Requests by Country</h3>
+          {countryApprox && (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <span
+                    className="inline-flex items-center px-1.5 py-0.5 rounded bg-muted text-muted-foreground text-[10px] font-semibold cursor-help"
+                    tabIndex={0}
+                    role="note"
+                    aria-label={countryApproxTooltip}
+                  />
+                }
+              >
+                ≥
+              </TooltipTrigger>
+              <TooltipContent className="max-w-[260px]">
+                <p className="text-[10px]">{countryApproxTooltip}</p>
+              </TooltipContent>
+            </Tooltip>
+          )}
+        </div>
         <CardHelpButton title="Requests by Country" label="Requests by Country help">
           <RequestsByCountryHelp />
         </CardHelpButton>

@@ -8,6 +8,9 @@ import { runInWorker } from "./dashboard/client";
 import { CloudBudgetError, ensureCloudRange } from "./range-loader";
 import { getDuckDBEngine } from "./dashboard/duckdb";
 import { runDashboard, type DashboardResult } from "./dashboard/engine";
+import { Histogram } from "./dashboard/histogram";
+import { clearManifestCache } from "./dashboard/manifest";
+import { clearRollupQueryCache } from "./dashboard/rollup-query";
 import { fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { fixtureSource, fixtureSourceMarker, manifestEntry } from "./dashboard/test-fixtures";
 import { resetCloudMetadataCache } from "./metadata-cache";
@@ -828,5 +831,195 @@ describe("Cloud dashboard response contract", () => {
       { value: "cookie-missing", count: 1 },
       { value: "robotic-consistency", count: 1 },
     ]);
+  });
+
+  it("preserves approximate, unattributed, distinctEstimated and unique_visitors estimate flags", async () => {
+    vi.mocked(runInWorker).mockResolvedValueOnce({
+      ...result,
+      cards: {
+        ...result.cards,
+        ip: {
+          total: 100,
+          distinct: 42,
+          top: [{ value: "192.0.2.1", count: 10 }],
+          approximate: true,
+          unattributed: 25,
+          distinctEstimated: true,
+        },
+        url: {
+          total: 50,
+          distinct: 12,
+          top: [{ value: "/a", count: 5 }],
+          approximate: true,
+          unattributed: 15,
+        },
+      },
+    });
+    const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/dashboard/bundle", {
+      method: "POST",
+      body: JSON.stringify({ start_time: from, end_time: to, fields: ["ip", "url"] }),
+    }));
+    const body = await res!.json();
+    expect(body.aggregates.data.ip).toMatchObject({
+      approximate: true,
+      unattributed: 25,
+      distinctEstimated: true,
+    });
+    expect(body.aggregates.data.url).toMatchObject({
+      approximate: true,
+      unattributed: 15,
+    });
+    expect(body.aggregates.data.url.distinctEstimated).toBeUndefined();
+    expect(body.summary).toMatchObject({
+      unique_visitors: 42,
+      unique_visitors_estimated: true,
+    });
+
+    vi.mocked(runInWorker).mockResolvedValueOnce({
+      ...result,
+      cards: {
+        ...result.cards,
+        ip: {
+          total: 100,
+          distinct: 12,
+          top: [{ value: "192.0.2.1", count: 10 }],
+          approximate: true,
+          unattributed: 20,
+        },
+      },
+    });
+    const lbRes = await handleCloudAnalyticalRequest(new Request("http://localhost/api/dashboard/bundle", {
+      method: "POST",
+      body: JSON.stringify({ start_time: from, end_time: to, fields: ["ip"] }),
+    }));
+    const lbBody = await lbRes!.json();
+    expect(lbBody.summary).toMatchObject({
+      unique_visitors: 12,
+      unique_visitors_lower_bound: true,
+    });
+  });
+
+  it("answers unfiltered p95_latency >=5m charts from series5/overall elapsed_hist with _approx metadata", async () => {
+    clearRollupQueryCache();
+    clearManifestCache();
+    const { files } = loadSummaryFixtures("network-summaries");
+    const hour = files("hour", (e) => e.sources === 4)[1] ?? files("hour", (e) => e.sources === 4)[0];
+    const t0 = Date.parse(hour.start);
+    const t = new Date(t0);
+    const elapsedHist = new Histogram();
+    for (const us of [10_000, 20_000, 30_000, 40_000, 100_000]) elapsedHist.add(us);
+    const elapsedBytes = elapsedHist.toBytes();
+    const summaryBuf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", data: ["series5", "filtered_rollups", "dim_totals"], type: "STRING" },
+        { name: "bucket", data: [t, t, t], type: "TIMESTAMP" },
+        { name: "field", data: ["overall", "status", "status"], type: "STRING" },
+        { name: "value", data: ["", "200", "filtered_rollups"], type: "STRING" },
+        { name: "requests", data: [BigInt(5), BigInt(5), BigInt(5)], type: "INT64" },
+        { name: "elapsed_hist", data: [elapsedBytes, elapsedBytes, null], type: "BYTE_ARRAY" },
+        { name: "truncated", data: [null, null, false], type: "BOOLEAN" },
+      ],
+    });
+    const rawFiles = files("raw");
+    const summaryFiles = [{ ...hour, size: summaryBuf.byteLength }];
+    vi.mocked(ensureCloudRange).mockClear();
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, "http://localhost");
+      if (u.pathname === "/api/files") {
+        const isSummary = u.searchParams.get("view") === "summary" || u.searchParams.get("view") === "catalog";
+        return Response.json({
+          files: u.searchParams.get("view") === "summary" ? summaryFiles : rawFiles,
+          ...(isSummary ? { summary_files: summaryFiles } : {}),
+          next_cursor: null,
+          complete: true,
+        });
+      }
+      if (u.pathname === "/api/file" || u.pathname.startsWith("/fos/")) {
+        const rangeHeader = init?.headers instanceof Headers ? init.headers.get("range") : null;
+        if (rangeHeader) {
+          const m = rangeHeader.match(/bytes=(\d+)-(\d*)/);
+          if (m) {
+            const start = Number(m[1]);
+            const end = m[2] ? Math.min(summaryBuf.byteLength - 1, Number(m[2])) : summaryBuf.byteLength - 1;
+            return new Response(summaryBuf.slice(start, end + 1), {
+              status: 206,
+              headers: { "Content-Range": `bytes ${start}-${end}/${summaryBuf.byteLength}` },
+            });
+          }
+        }
+        return new Response(summaryBuf.slice(0), { status: 200 });
+      }
+      if (u.pathname === "/api/services") return Response.json({ services: [{ service_id: "svc-1" }] });
+      return Response.json({ groups: [], fields: [] });
+    }));
+
+    const unfiltered = await handleCloudAnalyticalRequest(new Request("http://localhost/api/timeseries", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-service-id": "svc-1" },
+      body: JSON.stringify({
+        start_time: hour.start,
+        end_time: hour.end,
+        chart_interval: "5 minutes",
+        chart_metric: "p95_latency",
+      }),
+    }));
+    const unfilteredBody = await unfiltered!.json();
+    expect(unfilteredBody._approx).toBe(true);
+    expect(unfilteredBody._approx_note).toMatch(/summary histograms/i);
+    expect(unfilteredBody.time_series).toHaveLength(1);
+    expect(unfilteredBody.time_series[0].value).toBeGreaterThan(0);
+    expect(ensureCloudRange).not.toHaveBeenCalled();
+
+    const filtered = await handleCloudAnalyticalRequest(new Request("http://localhost/api/timeseries", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-service-id": "svc-1" },
+      body: JSON.stringify({
+        start_time: hour.start,
+        end_time: hour.end,
+        chart_interval: "5 minutes",
+        chart_metric: "p95_latency",
+        filters: { status: { mode: "include", values: ["200"] } },
+      }),
+    }));
+    const filteredBody = await filtered!.json();
+    expect(filteredBody._approx).toBe(true);
+    expect(filteredBody._approx_note).toMatch(/summary histograms/i);
+    expect(filteredBody.time_series).toHaveLength(1);
+  });
+
+  it("emits _approx metadata on chunked TDigest dashboard latency charts", async () => {
+    const engine = getDuckDBEngine();
+    await engine.reset();
+    const t0 = Date.parse(from);
+    const lease = engine.lease([]);
+    try {
+      await lease.ingestFile("chunked.parquet", "chunked.parquet", parquetWriteBuffer({ columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0), new Date(t0 + 1000)] },
+        { name: "elapsed", type: "INT32", data: [10_000, 90_000] },
+      ] }));
+    } finally {
+      lease.release();
+    }
+    const budget = new CloudBudgetError("too big", undefined, [
+      { from, to, fileKeys: new Set(["chunked.parquet"]) },
+    ]);
+    vi.mocked(ensureCloudRange)
+      .mockRejectedValueOnce(budget)
+      .mockRejectedValueOnce(budget)
+      .mockImplementationOnce(async () => engine.readContext(["chunked.parquet"]));
+    const res = await handleCloudAnalyticalRequest(new Request("http://localhost/api/timeseries", {
+      method: "POST",
+      body: JSON.stringify({
+        start_time: from,
+        end_time: to,
+        chart_interval: "5 minutes",
+        chart_metric: "p95_latency",
+      }),
+    }));
+    const body = await res!.json();
+    expect(body._approx).toBe(true);
+    expect(body._approx_note).toMatch(/TDigest/i);
+    expect(body.time_series).toHaveLength(1);
   });
 });

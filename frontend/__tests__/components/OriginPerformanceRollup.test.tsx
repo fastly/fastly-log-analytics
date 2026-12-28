@@ -299,7 +299,11 @@ describe('PerformanceClient on Cloud', () => {
       const table = screen.getByText(rowUrlOrAsn).closest('table')!
       expect(within(table).getByRole('columnheader', { name: 'P50' })).toHaveAttribute('aria-sort', 'descending')
     }
-    expect(screen.getByText('Approximate')).toHaveAttribute('title', expect.stringMatching(/summary histograms/))
+    const approxBadges = screen.getAllByText('Approximate')
+    expect(approxBadges).toHaveLength(2)
+    for (const badge of approxBadges) {
+      expect(badge).toHaveAttribute('title', expect.stringMatching(/summary histograms/))
+    }
     expect(screen.queryByText('Profiling origin vs edge latency...')).not.toBeInTheDocument()
     expect(screen.getByText('Origin vs Edge Latency (ms)')).toBeInTheDocument()
   })

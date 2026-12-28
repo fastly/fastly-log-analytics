@@ -210,11 +210,17 @@ export function FieldSearchDialog({ field, title }: FieldSearchDialogProps) {
   )
 }
 
+type DashboardTableDataWithMeta = DashboardTableData & {
+  approximate?: boolean
+  unattributed?: number
+  distinctEstimated?: boolean
+}
+
 interface TopTenTableProps {
   title: string
   icon?: React.ReactNode
   field?: string
-  data?: DashboardTableData
+  data?: DashboardTableDataWithMeta
   compareData?: DashboardTableData
   onRowClick?: (field: string, value: string | number) => void
   inActiveFormat?: boolean
@@ -258,6 +264,17 @@ export const TopTenTable = React.memo(function TopTenTable({ title, icon, field,
   const maskIps = useMaskIps()
   const filterBlocked = maskIps && isIpFamilyField(field ?? '')
 
+  const isApproximate = data?.approximate === true
+  const unattributed = typeof data?.unattributed === 'number' && data.unattributed > 0 ? data.unattributed : 0
+  const distinctEstimated = data?.distinctEstimated === true
+  const approxTooltip = isApproximate
+    ? [
+        unattributed > 0
+          ? `Counts are lower bounds (≥): ${formatCount(unattributed)} rows fell outside the kept summary values.`
+          : 'Counts are lower bounds (≥) from kept summary values.',
+        distinctEstimated ? 'Distinct count is estimated (≈) with HyperLogLog.' : '',
+      ].filter(Boolean).join(' ')
+    : ''
   const topItems = useMemo(() => data?.top?.slice(0, 10) ?? [], [data?.top])
   const maxCount = useMemo(() => (topItems.length > 0 ? Math.max(...topItems.map((i) => i.count)) : 1), [topItems])
   const compareMap = useMemo(() => new Map(compareData?.top?.map((i) => [i.value, i.count]) || []), [compareData?.top])
@@ -311,7 +328,7 @@ export const TopTenTable = React.memo(function TopTenTable({ title, icon, field,
                     <span aria-hidden="true">{delta > 0 ? '+' : ''}{deltaPct}%</span>
                   </span>
                 )}
-                <span className="text-xs font-mono tabular-nums text-muted-foreground">{formatCount(item.count)}</span>
+                <span className="text-xs font-mono tabular-nums text-muted-foreground">{isApproximate ? '≥' : ''}{formatCount(item.count)}</span>
               </div>
             </>
           )
@@ -346,7 +363,7 @@ export const TopTenTable = React.memo(function TopTenTable({ title, icon, field,
         },
       },
     ],
-    [field, compareMap, maxCount, filterBlocked, onRowClick],
+    [field, compareMap, maxCount, filterBlocked, onRowClick, isApproximate],
   )
   const table = useTable({ features: basicTableFeatures, data: topItems, columns })
 
@@ -430,6 +447,25 @@ export const TopTenTable = React.memo(function TopTenTable({ title, icon, field,
       <div className="flex items-center justify-between mb-3">
         <h3 className="text-sm font-medium tracking-tight flex items-center gap-1.5">
           {icon} {title} <span className="text-muted-foreground font-normal text-xs ml-1">(Top 10)</span>
+          {isApproximate && (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <span
+                    className="inline-flex items-center px-1.5 py-0.5 rounded bg-muted text-muted-foreground text-[10px] font-semibold cursor-help focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    tabIndex={0}
+                    role="note"
+                    aria-label={approxTooltip}
+                  />
+                }
+              >
+                ≥{distinctEstimated ? ' / ≈' : ''}
+              </TooltipTrigger>
+              <TooltipContent className="max-w-[260px]">
+                <p className="text-[10px]">{approxTooltip}</p>
+              </TooltipContent>
+            </Tooltip>
+          )}
           {!inActiveFormat && <NotLoggedIndicator />}
         </h3>
         <div className="flex items-center gap-1">
@@ -473,6 +509,13 @@ export const TopTenTable = React.memo(function TopTenTable({ title, icon, field,
           ))}
         </TableBody>
       </Table>
+      {isApproximate && (
+        <p className="mt-2 pt-1.5 border-t border-dashed text-[10px] text-muted-foreground">
+          ≥ lower-bound counts
+          {unattributed > 0 ? ` · ${formatCount(unattributed)} unattributed` : ''}
+          {distinctEstimated ? ' · ≈ est. distinct' : ''}
+        </p>
+      )}
     </div>
   )
 })

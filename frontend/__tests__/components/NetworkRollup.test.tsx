@@ -523,6 +523,49 @@ describe('NetworkClient on Cloud', () => {
     expect(healthSections).toEqual([])
     expect(bundleBodies[0]?.bucket_seconds).toBe(3600)
   })
+  it('shows approxMark on p95/p99 RTT leaderboard cells and boundMark/ApproxBadge in NetworkQualitySection', async () => {
+    setCloudModeRuntime(true)
+    const qualityMeta = {
+      data_from: '2027-01-15T08:00:00.000Z',
+      data_through: '2027-01-15T09:45:00.000Z',
+      approximate: ['scatter'],
+      lower_bound: ['by_country', 'by_asn', 'by_region', 'by_pop'],
+    }
+    const core = {
+      ...coreResponse({
+        ...rollup(['leaderboard', 'metro_leaderboard']),
+        approximate: ['health_score', 'global_health_score', 'health_score_now', 'worst_asn', 'worst_country', 'p95_rtt_us', 'p99_rtt_us'],
+      }),
+      leaderboard: [{
+        asn: 64500,
+        label: 'AS64500',
+        total_reqs: 1234,
+        health_score_now: 40,
+        p95_rtt_us: 12_000,
+        p99_rtt_us: 25_000,
+      }],
+    }
+    recordNetworkBundle(core, {
+      quality: {
+        available: true,
+        by_country: [{ value: 'US', label: 'US', rtt_ms: 15.2, reqs: 500 }],
+        by_asn: [{ value: '64500', label: 'AS64500', rtt_ms: 22.1, reqs: 300 }],
+        by_region: [{ value: 'CA', label: 'CA', rtt_ms: 18.4, reqs: 200 }],
+        by_pop: [{ value: 'SJC', label: 'SJC', rtt_ms: 10.5, reqs: 100 }],
+        countries: ['US'],
+        scatter: [{ rtt_ms: 12, ttfb_ms: 40 }],
+        rollup: qualityMeta,
+      },
+    })
+    renderWithQuery(<NetworkClient />, { withNuqs: true })
+    expect(await screen.findByText('≈12.0ms')).toBeInTheDocument()
+    expect(screen.getByText('≈25.0ms')).toBeInTheDocument()
+    expect(await screen.findByText('≥500')).toBeInTheDocument()
+    expect(screen.getByText('≥300')).toBeInTheDocument()
+    expect(screen.getByText('≥200')).toBeInTheDocument()
+    expect(screen.getByText('≥100')).toBeInTheDocument()
+    expect(screen.getAllByText('Approximate').length).toBeGreaterThanOrEqual(5)
+  })
 })
 
 describe('PopHealthHeatmap', () => {

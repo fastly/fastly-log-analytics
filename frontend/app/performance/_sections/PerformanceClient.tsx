@@ -319,6 +319,17 @@ function PerformanceBody({
           icon={<Shield className="h-4 w-4" />}
           headerAction={
             <div className="flex items-center gap-2">
+              {rankings.data?._approx === true && (
+                <span
+                  title={rankingRollup
+                    ? 'Latency percentiles and the ranking by them are estimated from summary histograms (≈); averages are exact. Request counts are exact unless marked ≥: summaries keep only their busiest values.'
+                    : 'Latency percentiles are estimated from summary histograms. Counts include only requests with elapsed time.'}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-muted text-muted-foreground text-[10px] font-bold uppercase tracking-wider cursor-help"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-muted-foreground/60" />
+                  Approximate
+                </span>
+              )}
               <ColumnVisibilityDropdown
                 columns={ASN_COLUMN_IDS.map((id) => ({ id, label: getFieldLabel(id) }))}
                 visibility={asnVisibility}

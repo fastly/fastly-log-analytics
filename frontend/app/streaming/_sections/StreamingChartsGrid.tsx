@@ -4,6 +4,7 @@ import React from 'react'
 import dynamic from 'next/dynamic'
 import { BarChart3, Gauge, Play, UserPlus, Users, Wifi } from 'lucide-react'
 import { AnalyticsCard, TimeSeriesChart, type AnalyticsCardError } from '@/components/AnalyticsCard'
+import { ApproxBadge } from '@/app/origin/_sections/Aggregates'
 import { DataTable } from '@/components/DataTable'
 import { Skeleton } from '@/components/ui/skeleton'
 import type { components, PlotlyTrace } from '@/types/api'
@@ -77,6 +78,9 @@ export interface StreamingChartsGridProps {
   streamingFormatRows: Array<{ streaming_format: string; session_count: number | null }>
   bitrateLadderRows: CmcdBitrateLadderRow[]
   streamTypeRows: CmcdStreamTypeRow[]
+  isApprox?: boolean
+  isRollupApprox?: boolean
+  approxNote?: string | null
 }
 
 export function StreamingChartsGrid({
@@ -96,12 +100,25 @@ export function StreamingChartsGrid({
   streamingFormatRows,
   bitrateLadderRows,
   streamTypeRows,
+  isApprox = false,
+  isRollupApprox = false,
+  approxNote = null,
 }: StreamingChartsGridProps) {
+  const hllBadge = isRollupApprox ? (
+    <ApproxBadge message="Session counts and rebuffer rates are estimated from HLL sketches." />
+  ) : undefined
+  const bufferBadge = isRollupApprox ? (
+    <ApproxBadge message="Buffer percentiles (p10/p50/p95) are estimated from rollup histograms." />
+  ) : undefined
+  const throughputBadge = isApprox ? (
+    <ApproxBadge message={approxNote ?? 'Throughput percentiles use approximate quantiles.'} />
+  ) : undefined
   return (
     <>
       <AnalyticsCard
         title="Active Viewers"
         icon={<Users className="h-4 w-4" />}
+        headerAction={hllBadge}
         {...queryStatus}
         isEmpty={!data?.sessions_ts?.length}
         className="h-[320px] mb-6"
@@ -129,6 +146,7 @@ export function StreamingChartsGrid({
         <AnalyticsCard
           title="Buffer Health"
           icon={<BarChart3 className="h-4 w-4" />}
+          headerAction={bufferBadge}
           {...queryStatus}
           isEmpty={!data?.buffer_health_ts?.length}
           className="h-[360px]"
@@ -155,6 +173,7 @@ export function StreamingChartsGrid({
         <AnalyticsCard
           title="Measured Throughput"
           icon={<Wifi className="h-4 w-4" />}
+          headerAction={throughputBadge}
           {...queryStatus}
           isEmpty={!data?.throughput_ts?.length}
           className="h-[360px]"
@@ -185,6 +204,7 @@ export function StreamingChartsGrid({
         durationDistData={durationDistData}
         objectTypeData={objectTypeData}
         streamingFormatRows={streamingFormatRows}
+        isRollupApprox={isRollupApprox}
       />
 
       <div ref={extendedSectionRef} className="grid grid-cols-1 md:grid-cols-2 gap-6">

@@ -25,6 +25,7 @@ import { LayoutDashboard, ArrowRight, ChevronDown } from 'lucide-react'
 import { TimeSeriesChart } from '@/components/AnalyticsCard'
 import { ReportLayout } from '@/components/ReportLayout'
 import { CardHelpButton } from '@/components/ui/confirm-dialog'
+import { ApproxBadge } from '@/app/origin/_sections/Aggregates'
 import { TrafficOverTimeHelp, RawLogInspectorHelp } from './DashboardHelp'
 import { useShallow } from 'zustand/react/shallow'
 import { cn, TRENDS, buildTrafficData, TIME_HOVER_LAYOUT, makeTimeXAxis, resolveDashboardDefaultWindow, DEFAULT_RANGE_TOKEN, type BuildTrafficDataParams } from '@/lib/utils'
@@ -169,6 +170,9 @@ export function TrafficChart({
           </div>
         </div>
         <div className="flex items-center gap-3">
+          {aggregates?._approx === true && (
+            <ApproxBadge message={aggregates._approx_note ?? 'Values on this chart are estimated.'} />
+          )}
           {isFetchingAggs && !isLoadingAggs && (
             <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-primary/10 text-primary text-[10px] font-bold uppercase tracking-wider animate-pulse">
               <span className="w-1.5 h-1.5 rounded-full bg-primary" />Updating

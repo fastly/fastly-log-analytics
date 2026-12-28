@@ -2955,6 +2955,25 @@ describe('TimeSeriesChart, ScorerSeries, PlotlyChart, TrafficChart, CardGrid, Fi
       rerender(<TopTenTable title="Bots" field="_bot_name" data={{ top: [], total: 0 }} />)
       expect(screen.queryByText(/Requires User-Agent field/i)).toBeNull()
     })
+
+    it('renders lower-bound ≥ markers, unattributed count, and HLL distinct disclosure for approximate cards', () => {
+      render(
+        <TopTenTable
+          title="Top IPs"
+          field="ip"
+          data={{
+            total: 100,
+            top: [{ value: '192.0.2.1', count: 42 }],
+            approximate: true,
+            unattributed: 25,
+            distinctEstimated: true,
+          }}
+        />,
+      )
+      expect(screen.getByText('≥42')).toBeInTheDocument()
+      expect(screen.getByText('≥ / ≈')).toBeInTheDocument()
+      expect(screen.getByText(/≥ lower-bound counts · 25 unattributed · ≈ est\. distinct/)).toBeInTheDocument()
+    })
   })
 
   const geoCatalog = {
@@ -2995,6 +3014,20 @@ describe('TimeSeriesChart, ScorerSeries, PlotlyChart, TrafficChart, CardGrid, Fi
       expect(screen.getByTestId('marker-count').textContent).toBe('2')
       fireEvent.click(screen.getByTestId('country-US'))
       expect(onCountryClick).toHaveBeenCalledWith('US')
+
+      rerender(
+        <GeoMap
+          isReady={true}
+          isFetchingAggs={false}
+          aggregates={{
+            map_data: [{ country: 'US', count: 100 }],
+            data: { country: { top: [{ value: 'US', count: 100 }], total: 120, approximate: true, unattributed: 20 } as never },
+          }}
+          catalog={geoCatalog}
+          onCountryClick={onCountryClick}
+        />,
+      )
+      expect(screen.getByRole('note', { name: /lower bounds \(≥\): 20 rows/i })).toBeInTheDocument()
     })
   })
 })

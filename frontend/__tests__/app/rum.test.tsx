@@ -1605,3 +1605,38 @@ describe('RumClient, RumFaroVersionCard, RumSettingsDialog & RumStatusPanel', ()
     })
   })
 })
+
+describe('RUM estimate and cap disclosures', () => {
+  it('renders honest disclosures for HLL/histogram estimates, proportional env scaling, and top-5/top-3 caps', () => {
+    const analytics = {
+      beacon_count: 10,
+      pageview_count: 4,
+      interaction_count: 4,
+      error_count: 2,
+      estimated: true,
+      vitals: {
+        lcp: { p75: 2.1, distribution: { good: 80, needs_improvement: 20, poor: 0 } },
+        cls: { p75: 0.05, distribution: { good: 90, needs_improvement: 10, poor: 0 } },
+        inp: { p75: 120, distribution: { good: 95, needs_improvement: 5, poor: 0 } },
+        fcp: { p75: 1.2, distribution: { good: 85, needs_improvement: 15, poor: 0 } },
+        ttfb: { p75: 0.4, distribution: { good: 90, needs_improvement: 10, poor: 0 } },
+      },
+      trends: { timestamps: [], lcp: [], cls: [], fcp: [], ttfb: [], error_rate: [], pageviews: [], interactions: [], errors: [] },
+      environments: { browsers: { Chrome: 4 }, os: { macOS: 4 }, devices: { Desktop: 4 } },
+      worst_pages: [{ path: '/checkout', views: 4, avg_load_time: 1.5, lcp_p75: 2.1, cls_p75: 0.05, error_rate: 0 }],
+      errors: [{ message: 'Boom', file: 'app.js', line: 1, col: 1, count: 2 }],
+    }
+    render(
+      <>
+        <RumVitalsTopSection analytics={analytics as never} startTime={null} endTime={null} timezone="UTC" />
+        <RumEnvironmentAndBeaconsSection analytics={analytics as never} startTime={null} endTime={null} timezone="UTC" />
+        <RumWorstPagesAndErrorsSection worstPages={analytics.worst_pages as never} errors={analytics.errors as never} estimated />
+      </>,
+      { wrapper: makeQueryWrapper(createTestQueryClient()) },
+    )
+    expect(screen.getByText(/HyperLogLog sketches/i)).toBeInTheDocument()
+    expect(screen.getByText(/proportionally scaled to match pageviews/i)).toBeInTheDocument()
+    expect(screen.getByText(/Top 5 pages in this window · p75 values estimated from histograms/i)).toBeInTheDocument()
+    expect(screen.getByText(/Top 3 exceptions by count in this window/i)).toBeInTheDocument()
+  })
+})

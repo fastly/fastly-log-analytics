@@ -52,11 +52,19 @@ export const asnColumns = (meta?: NetworkRollupMeta): ColumnDef<AsnRow>[] => [
   },
   {
     id: 'p95', header: 'P95 RTT', accessorFn: (a) => a.p95_rtt_us ?? -1, size: 100,
-    cell: ({ row }) => <span className="block text-right font-mono text-xs">{rttMs(row.original.p95_rtt_us)}</span>,
+    cell: ({ row }) => (
+      <span className="block text-right font-mono text-xs">
+        {row.original.p95_rtt_us != null ? `${approxMark(meta, 'p95_rtt_us')}${rttMs(row.original.p95_rtt_us)}` : '—'}
+      </span>
+    ),
   },
   {
     id: 'p99', header: 'P99 RTT', accessorFn: (a) => a.p99_rtt_us ?? -1, size: 100,
-    cell: ({ row }) => <span className="block text-right font-mono text-xs">{rttMs(row.original.p99_rtt_us)}</span>,
+    cell: ({ row }) => (
+      <span className="block text-right font-mono text-xs">
+        {row.original.p99_rtt_us != null ? `${approxMark(meta, 'p99_rtt_us')}${rttMs(row.original.p99_rtt_us)}` : '—'}
+      </span>
+    ),
   },
   {
     id: 'delta', header: '1h Change', accessorFn: (a) => healthDelta(a) ?? Number.NEGATIVE_INFINITY, size: 110,
