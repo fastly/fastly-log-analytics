@@ -376,11 +376,17 @@ def replay_security_projections(
     manifest: ArchiveManifest, archive: ArchivePublication, publication: ClickHousePublication, *, rebuild_id: str
 ) -> ProjectionReplayResult:
     from backend.high_scale.ingest_controller import _enrich_high_scale_ngwaf_bots
+    from backend.high_scale.request_projections import build_request_projections
+    from backend.high_scale.sampling import _weighted_rollups_write_enabled
     from backend.high_scale.security import build_security_projection_rows
 
     serving_rows = _load_manifest_request_events(manifest, archive, projection_label="Security")
     _enrich_high_scale_ngwaf_bots(serving_rows)
-    projection = build_security_projection_rows(serving_rows)
+    projection = (
+        build_request_projections(serving_rows, emit_weighted=True).security
+        if _weighted_rollups_write_enabled()
+        else build_security_projection_rows(serving_rows)
+    )
     published = 0
     if projection.dimension_rows:
         result = publication.publish(
@@ -437,6 +443,8 @@ def _replay_derived_projections(
     from backend.high_scale.network import build_network_projection_rows
     from backend.high_scale.origin import build_origin_projection_rows
     from backend.high_scale.performance import build_performance_projection_rows
+    from backend.high_scale.request_projections import build_request_projections
+    from backend.high_scale.sampling import _weighted_rollups_write_enabled
     from backend.high_scale.security import build_security_projection_rows
 
     raw_rows = _read_manifest_rows(manifest, archive)
@@ -451,46 +459,70 @@ def _replay_derived_projections(
         return
     if manifest.domain == "request":
         _enrich_high_scale_ngwaf_bots(event_rows)
-    if manifest.domain in DIMENSIONS_BY_DOMAIN:
-        counts = compute_dimension_counts(manifest.domain, event_rows)
-        if counts:
+    emit_weighted = _weighted_rollups_write_enabled()
+    if manifest.domain == "request" and emit_weighted:
+        projections = build_request_projections(event_rows, emit_weighted=True)
+        if projections.dimension_counts:
             aggregates_publication.publish(
                 _batch_from_rows(
-                    f"rebuild:{rebuild_id}:{manifest.manifest_id}:{manifest.domain}_aggregate",
+                    f"rebuild:{rebuild_id}:{manifest.manifest_id}:request_aggregate",
                     manifest,
-                    counts,
-                    domain=f"{manifest.domain}_aggregate",
+                    projections.dimension_counts,
+                    domain="request_aggregate",
                 )
             )
-    if manifest.domain == "request":
+        origin_proj = projections.origin
+        perf_proj = projections.performance
+        security_proj = projections.security
+        network_proj = projections.network
+        extra_sub_domains: tuple[tuple[str, tuple[dict, ...]], ...] = (
+            ("assets_dims", projections.assets.dimension_rows),
+            ("assets_hotspots", projections.assets.hotspot_rows),
+        )
+    else:
+        if manifest.domain in DIMENSIONS_BY_DOMAIN:
+            counts = compute_dimension_counts(manifest.domain, event_rows, emit_weighted=emit_weighted)
+            if counts:
+                aggregates_publication.publish(
+                    _batch_from_rows(
+                        f"rebuild:{rebuild_id}:{manifest.manifest_id}:{manifest.domain}_aggregate",
+                        manifest,
+                        counts,
+                        domain=f"{manifest.domain}_aggregate",
+                    )
+                )
+        if manifest.domain != "request":
+            return
         origin_proj = build_origin_projection_rows(event_rows)
         perf_proj = build_performance_projection_rows(event_rows)
         security_proj = build_security_projection_rows(event_rows)
         network_proj = build_network_projection_rows(event_rows)
-        for sub_domain, sub_rows in (
-            ("origin_summary", origin_proj.summary_rows),
-            ("origin_dimensions", origin_proj.dimension_rows),
-            ("performance_dimensions", perf_proj.dimension_rows),
-            ("performance_summary", perf_proj.summary_rows),
-            ("performance_scatter", perf_proj.scatter_rows),
-            ("security_dimensions", security_proj.dimension_rows),
-            ("network_dimensions", network_proj.dimension_rows),
-        ):
-            if sub_rows:
-                aggregates_publication.publish(
-                    _batch_from_rows(
-                        f"rebuild:{rebuild_id}:{manifest.manifest_id}:{sub_domain}",
-                        manifest,
-                        sub_rows,
-                        domain=sub_domain,
-                    )
+        extra_sub_domains = ()
+    for sub_domain, sub_rows in (
+        ("origin_summary", origin_proj.summary_rows),
+        ("origin_dimensions", origin_proj.dimension_rows),
+        ("performance_dimensions", perf_proj.dimension_rows),
+        ("performance_summary", perf_proj.summary_rows),
+        ("performance_scatter", perf_proj.scatter_rows),
+        ("security_dimensions", security_proj.dimension_rows),
+        ("network_dimensions", network_proj.dimension_rows),
+        *extra_sub_domains,
+    ):
+        if sub_rows:
+            aggregates_publication.publish(
+                _batch_from_rows(
+                    f"rebuild:{rebuild_id}:{manifest.manifest_id}:{sub_domain}",
+                    manifest,
+                    sub_rows,
+                    domain=sub_domain,
                 )
-        replay_cmcd_projections(
-            manifest,
-            archive,
-            publication,
-            rebuild_id=rebuild_id,
-        )
+            )
+    replay_cmcd_projections(
+        manifest,
+        archive,
+        publication,
+        rebuild_id=rebuild_id,
+    )
 
 
 def _replay_all(

@@ -2,8 +2,8 @@
 
 use crate::blake2b::blake2b_64_be;
 use crate::derived_rb::{
-    finalize_derived_output, write_rb_arr_f64, write_rb_arr_u32, write_rb_dt_s, write_rb_f64,
-    write_rb_opt_f64, DerivedRbOutput, DigestWriter,
+    finalize_derived_output, finalize_derived_output_weighted, write_rb_arr_f64, write_rb_arr_u32,
+    write_rb_dt_s, write_rb_f64, write_rb_opt_f64, DerivedRbOutput, DigestWriter,
 };
 use crate::phase_b::{
     json_scalar_to_py_str, normalize_cc_flags, normalize_content_type, normalize_resp_vary,
@@ -513,6 +513,43 @@ fn percentiles_into<const N: usize>(values: &[f64], qs: [f64; N]) -> [Option<f64
     out
 }
 
+pub(crate) fn canonical_sample_weight(val: Option<&JsonValue>) -> f64 {
+    let Some(p) = finite_float(val) else {
+        return 1.0;
+    };
+    if p > 0.0 && p <= 1.0 {
+        let w = 1.0 / p;
+        if w.is_finite() {
+            return w;
+        }
+    }
+    1.0
+}
+
+#[inline]
+fn is_missing_sample_field(val: Option<&JsonValue>) -> bool {
+    matches!(val, None | Some(JsonValue::Null))
+        || matches!(val, Some(JsonValue::Str(s)) if s.is_empty())
+}
+
+pub(crate) fn request_sample_weight(row: &PreparedRow) -> f64 {
+    let top = row.event.get("sample_prob");
+    if !is_missing_sample_field(top) {
+        return canonical_sample_weight(top);
+    }
+    let promoted = row.event.get("_cf_sample_prob");
+    if !is_missing_sample_field(promoted) {
+        return canonical_sample_weight(promoted);
+    }
+    if let Some(JsonValue::Obj(cf)) = row.event.get("custom_fields") {
+        let nested = cf.get("sample_prob");
+        if !is_missing_sample_field(nested) {
+            return canonical_sample_weight(nested);
+        }
+    }
+    1.0
+}
+
 fn sketch(cfg: &ProjectionConfig, values: &[f64]) -> (Vec<f64>, Vec<u64>) {
     if values.is_empty() {
         return (Vec::new(), Vec::new());
@@ -534,6 +571,37 @@ fn sketch(cfg: &ProjectionConfig, values: &[f64]) -> (Vec<f64>, Vec<u64>) {
         weights.push(w);
     }
     (vals, weights)
+}
+
+fn sketch_weighted(
+    cfg: &ProjectionConfig,
+    values: &[f64],
+    obs_weights: &[f64],
+) -> (Vec<f64>, Vec<u64>, Vec<f64>) {
+    if values.is_empty() {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+    let mut counts: AHashMap<u64, (u64, f64)> = AHashMap::new();
+    for (&v, &w) in values.iter().zip(obs_weights.iter()) {
+        let c = cfg.centroid(v);
+        let entry = counts.entry(c.to_bits()).or_insert((0, 0.0));
+        entry.0 += 1;
+        entry.1 += w;
+    }
+    let mut pairs: Vec<(f64, u64, f64)> = counts
+        .into_iter()
+        .map(|(bits, (cnt, wf))| (f64::from_bits(bits), cnt, wf))
+        .collect();
+    pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut vals = Vec::with_capacity(pairs.len());
+    let mut weights = Vec::with_capacity(pairs.len());
+    let mut weights_f = Vec::with_capacity(pairs.len());
+    for (c, w, wf) in pairs {
+        vals.push(c);
+        weights.push(w);
+        weights_f.push(wf);
+    }
+    (vals, weights, weights_f)
 }
 
 fn normalize_conn_requests(cfg: &ProjectionConfig, s: &str) -> Option<String> {
@@ -666,7 +734,7 @@ fn normalize_dim_str(cfg: &ProjectionConfig, rule: DimRule, s: &str, out: &mut V
 /// Insertion-ordered counter matching Python dict / Counter iteration order.
 struct OrderedCounter<K> {
     map: AHashMap<K, usize>,
-    entries: Vec<(K, u64)>,
+    entries: Vec<(K, u64, f64)>,
 }
 
 impl<K: Eq + std::hash::Hash + Clone> OrderedCounter<K> {
@@ -678,13 +746,14 @@ impl<K: Eq + std::hash::Hash + Clone> OrderedCounter<K> {
     }
 
     #[inline]
-    fn add(&mut self, key: K, delta: u64) {
+    fn add(&mut self, key: K, delta: u64, w_delta: f64) {
         if let Some(&idx) = self.map.get(&key) {
             self.entries[idx].1 += delta;
+            self.entries[idx].2 += w_delta;
         } else {
             let idx = self.entries.len();
             self.map.insert(key.clone(), idx);
-            self.entries.push((key, delta));
+            self.entries.push((key, delta, w_delta));
         }
     }
 }
@@ -701,6 +770,20 @@ struct OriginAcc {
     ttlb_values: Vec<f64>,
     overhead_values: Vec<f64>,
     byte_values: Vec<f64>,
+    w_requests: f64,
+    w_misses: f64,
+    w_passes: f64,
+    w_origin_5xx: f64,
+    w_status_count: f64,
+    w_origin_bytes: f64,
+    w_latency_count: f64,
+    w_ttlb_count: f64,
+    w_overhead_count: f64,
+    w_origin_bytes_count: f64,
+    latency_weights: Vec<f64>,
+    ttlb_weights: Vec<f64>,
+    overhead_weights: Vec<f64>,
+    byte_weights: Vec<f64>,
 }
 
 impl Default for OriginAcc {
@@ -717,6 +800,20 @@ impl Default for OriginAcc {
             ttlb_values: Vec::new(),
             overhead_values: Vec::new(),
             byte_values: Vec::new(),
+            w_requests: 0.0,
+            w_misses: 0.0,
+            w_passes: 0.0,
+            w_origin_5xx: 0.0,
+            w_status_count: 0.0,
+            w_origin_bytes: 0.0,
+            w_latency_count: 0.0,
+            w_ttlb_count: 0.0,
+            w_overhead_count: 0.0,
+            w_origin_bytes_count: 0.0,
+            latency_weights: Vec::new(),
+            ttlb_weights: Vec::new(),
+            overhead_weights: Vec::new(),
+            byte_weights: Vec::new(),
         }
     }
 }
@@ -725,6 +822,10 @@ impl Default for OriginAcc {
 struct PerfDimAcc {
     requests: u64,
     latencies: Vec<f64>,
+    w_requests: f64,
+    w_latency_count: f64,
+    w_latency_sum_ms: f64,
+    latency_weights: Vec<f64>,
 }
 
 #[derive(Default)]
@@ -740,6 +841,17 @@ struct WaterfallSums {
     ttl_1m_1h: u64,
     ttl_1h_1d: u64,
     ttl_gt_1d: u64,
+    w_count: f64,
+    w_first_byte_count: f64,
+    w_last_byte_count: f64,
+    w_edge_processing: f64,
+    w_origin_wait: f64,
+    w_origin_download: f64,
+    w_client_download: f64,
+    w_ttl_lt_60s: f64,
+    w_ttl_1m_1h: f64,
+    w_ttl_1h_1d: f64,
+    w_ttl_gt_1d: f64,
 }
 
 struct ScatterEntry {
@@ -779,6 +891,10 @@ struct SecurityAcc {
     verified_count: u64,
     impersonator_count: u64,
     unverified_count: u64,
+    w_requests: f64,
+    w_verified_count: f64,
+    w_impersonator_count: f64,
+    w_unverified_count: f64,
 }
 
 #[derive(Default)]
@@ -804,9 +920,32 @@ struct NetworkAcc {
     rtt_congs: Vec<f64>,
     rtt_vars: Vec<f64>,
     throughputs: Vec<f64>,
+    w_requests: f64,
+    w_errors: f64,
+    w_tcp_rtt_count: f64,
+    w_ploss_count: f64,
+    w_bytes: f64,
+    w_cache_hits: f64,
+    w_cache_cacheable: f64,
+    w_delivery_rate_sum: f64,
+    w_delivery_rate_count: f64,
+    w_non_tq_count: f64,
+    w_retrans_pos_count: f64,
+    w_retrans_unverified_count: f64,
+    w_tcp_count: f64,
+    w_ttfb_count: f64,
+    w_tcp_rtt_sum: f64,
+    w_ploss_sum: f64,
+    tcp_rtt_weights: Vec<f64>,
+    ttfb_weights: Vec<f64>,
+    rtt_min_weights: Vec<f64>,
+    rtt_cong_weights: Vec<f64>,
+    rtt_var_weights: Vec<f64>,
+    throughput_weights: Vec<f64>,
 }
 
 const NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION: u8 = 2;
+const NETWORK_DIMENSIONS_WEIGHTED_SEMANTIC_VERSION: u8 = 3;
 
 #[inline]
 fn clean_network_proto(raw: &str) -> &str {
@@ -826,6 +965,10 @@ struct AssetsDimAcc {
     missing_ttl: u64,
     missing_encoding: u64,
     capture_v1: u32,
+    w_requests: f64,
+    w_bytes: f64,
+    w_missing_ttl: f64,
+    w_missing_encoding: f64,
 }
 
 impl Default for AssetsDimAcc {
@@ -836,6 +979,10 @@ impl Default for AssetsDimAcc {
             missing_ttl: 0,
             missing_encoding: 0,
             capture_v1: u32::MAX,
+            w_requests: 0.0,
+            w_bytes: 0.0,
+            w_missing_ttl: 0.0,
+            w_missing_encoding: 0.0,
         }
     }
 }
@@ -846,6 +993,10 @@ struct AssetsHotspotAcc {
     bytes: u64,
     ttl_sum: f64,
     ttl_count: u64,
+    w_requests: f64,
+    w_bytes: f64,
+    w_ttl_sum: f64,
+    w_ttl_count: f64,
 }
 
 type OriginDimKey = (i64, &'static str, String);
@@ -860,6 +1011,7 @@ pub(crate) struct ProjectionAccumulator<'a> {
     encoding_bit: u32,
     emit_assets: bool,
     network_v2: bool,
+    emit_weighted: bool,
     // dimension_counts: <500 uses direct flat insertion-ordered counter; >=500 groups raw strings per (bkt, dim).
     dim_small: Option<OrderedCounter<(usize, String, i64)>>,
     dim_large_buckets: Vec<(i64, Vec<OrderedCounter<String>>)>,
@@ -884,6 +1036,7 @@ impl<'a> ProjectionAccumulator<'a> {
         total_rows: usize,
         emit_assets: bool,
         network_v2: bool,
+        emit_weighted: bool,
     ) -> Result<Self, &'static str> {
         let cfg = handle
             .projection_config
@@ -895,6 +1048,7 @@ impl<'a> ProjectionAccumulator<'a> {
             encoding_bit: handle.encoding_bit,
             emit_assets,
             network_v2,
+            emit_weighted,
             dim_small: (total_rows < 500).then(OrderedCounter::new),
             dim_large_buckets: Vec::new(),
             dim_large_bkt_idx: AHashMap::new(),
@@ -930,6 +1084,11 @@ impl<'a> ProjectionAccumulator<'a> {
     ) -> Result<(), &'static str> {
         let bkt_ms = event_ms.div_euclid(60_000) * 60_000;
         let captured = row.mask & !self.retrans_bit;
+        let w = if self.emit_weighted {
+            request_sample_weight(row)
+        } else {
+            1.0
+        };
 
         // 1. dimension_counts
         if let Some(ref mut small) = self.dim_small {
@@ -944,6 +1103,7 @@ impl<'a> ProjectionAccumulator<'a> {
                         small.add(
                             (di, if *b { "true" } else { "false" }.to_owned(), bkt_ms),
                             1,
+                            w,
                         );
                         continue;
                     }
@@ -954,7 +1114,7 @@ impl<'a> ProjectionAccumulator<'a> {
                 let s = json_scalar_to_py_str(val).map_err(|_| "non_scalar_dim")?;
                 normalize_dim_str(self.cfg, spec.rule, &s, &mut self.norm_buf);
                 for norm in &self.norm_buf {
-                    small.add((di, norm.clone(), bkt_ms), 1);
+                    small.add((di, norm.clone(), bkt_ms), 1, w);
                 }
             }
         } else {
@@ -978,7 +1138,7 @@ impl<'a> ProjectionAccumulator<'a> {
                     None | Some(JsonValue::Null) => "None".to_owned(),
                     Some(v) => json_scalar_to_py_str(v).map_err(|_| "non_scalar_dim")?,
                 };
-                counters[di].add(s, 1);
+                counters[di].add(s, 1, w);
             }
         }
 
@@ -1020,14 +1180,44 @@ impl<'a> ProjectionAccumulator<'a> {
                 summary.passes += (cache_outcome == CacheOutcome::Pass) as u64;
                 summary.origin_5xx += is_5xx as u64;
                 summary.status_count += status.is_some() as u64;
+                if self.emit_weighted {
+                    summary.w_requests += w;
+                    summary.w_latency_count += w;
+                    summary.latency_weights.push(w);
+                    if cache_outcome == CacheOutcome::Miss {
+                        summary.w_misses += w;
+                    }
+                    if cache_outcome == CacheOutcome::Pass {
+                        summary.w_passes += w;
+                    }
+                    if is_5xx {
+                        summary.w_origin_5xx += w;
+                    }
+                    if status.is_some() {
+                        summary.w_status_count += w;
+                    }
+                }
                 if let Some(ob) = origin_bytes {
                     summary.origin_bytes += ob;
                     summary.byte_values.push(ob as f64);
+                    if self.emit_weighted {
+                        summary.w_origin_bytes += w * (ob as f64);
+                        summary.w_origin_bytes_count += w;
+                        summary.byte_weights.push(w);
+                    }
                 }
                 if let Some(tl) = ottlb {
                     summary.ttlb_values.push(tl);
+                    if self.emit_weighted {
+                        summary.w_ttlb_count += w;
+                        summary.ttlb_weights.push(w);
+                    }
                     if let Some(el) = elapsed {
                         summary.overhead_values.push(el - tl);
+                        if self.emit_weighted {
+                            summary.w_overhead_count += w;
+                            summary.overhead_weights.push(w);
+                        }
                     }
                 }
             }
@@ -1043,8 +1233,15 @@ impl<'a> ProjectionAccumulator<'a> {
                     .or_default();
                 acc.requests += 1;
                 acc.origin_5xx += ((500..600).contains(&st)) as u64;
+                if self.emit_weighted {
+                    acc.w_requests += w;
+                    if (500..600).contains(&st) {
+                        acc.w_origin_5xx += w;
+                    }
+                }
             }
             if let Some(lat) = latency {
+                let emit_weighted = self.emit_weighted;
                 let add_lat_dim = |dims: &mut AHashMap<OriginDimKey, OriginAcc>,
                                    dim: &'static str,
                                    val: String| {
@@ -1052,8 +1249,19 @@ impl<'a> ProjectionAccumulator<'a> {
                     acc.requests += 1;
                     acc.latencies.push(lat);
                     acc.origin_5xx += is_5xx as u64;
+                    if emit_weighted {
+                        acc.w_requests += w;
+                        acc.w_latency_count += w;
+                        acc.latency_weights.push(w);
+                        if is_5xx {
+                            acc.w_origin_5xx += w;
+                        }
+                    }
                     if let Some(ob) = origin_bytes {
                         acc.origin_bytes += ob;
+                        if emit_weighted {
+                            acc.w_origin_bytes += w * (ob as f64);
+                        }
                     }
                 };
                 if !url.is_empty() {
@@ -1077,12 +1285,25 @@ impl<'a> ProjectionAccumulator<'a> {
                     .entry((bkt_ms, "oip", origin_ip.to_owned()))
                     .or_default();
                 acc.requests += 1;
+                if self.emit_weighted {
+                    acc.w_requests += w;
+                }
                 if let Some(lat) = latency {
                     acc.latencies.push(lat);
+                    if self.emit_weighted {
+                        acc.w_latency_count += w;
+                        acc.latency_weights.push(w);
+                    }
                 }
                 acc.origin_5xx += is_5xx as u64;
+                if self.emit_weighted && is_5xx {
+                    acc.w_origin_5xx += w;
+                }
                 if let Some(ob) = origin_bytes {
                     acc.origin_bytes += ob;
+                    if self.emit_weighted {
+                        acc.w_origin_bytes += w * (ob as f64);
+                    }
                 }
             }
         }
@@ -1109,15 +1330,31 @@ impl<'a> ProjectionAccumulator<'a> {
                     let elapsed_ms = el_us / 1000.0;
                     let sums = self.perf_waterfalls.entry(bkt_ms).or_default();
                     sums.count += 1;
+                    if self.emit_weighted {
+                        sums.w_count += w;
+                    }
                     if let Some(of) = ottfb_ms {
+                        let edge_proc = (ttfb_ms - of).max(0.0);
                         sums.first_byte_count += 1;
-                        sums.edge_processing += (ttfb_ms - of).max(0.0);
+                        sums.edge_processing += edge_proc;
                         sums.origin_wait += of;
+                        if self.emit_weighted {
+                            sums.w_first_byte_count += w;
+                            sums.w_edge_processing += w * edge_proc;
+                            sums.w_origin_wait += w * of;
+                        }
                     }
                     if let (Some(of), Some(ol)) = (ottfb_ms, ottlb_ms) {
+                        let origin_dl = (ol - of).max(0.0);
+                        let client_dl = (elapsed_ms - ol.max(ttfb_ms)).max(0.0);
                         sums.last_byte_count += 1;
-                        sums.origin_download += (ol - of).max(0.0);
-                        sums.client_download += (elapsed_ms - ol.max(ttfb_ms)).max(0.0);
+                        sums.origin_download += origin_dl;
+                        sums.client_download += client_dl;
+                        if self.emit_weighted {
+                            sums.w_last_byte_count += w;
+                            sums.w_origin_download += w * origin_dl;
+                            sums.w_client_download += w * client_dl;
+                        }
                     }
                 }
                 if let Some(raw_of) = ottfb.filter(|&x| x > 0.0) {
@@ -1152,20 +1389,41 @@ impl<'a> ProjectionAccumulator<'a> {
                 let sums = self.perf_waterfalls.entry(bkt_ms).or_default();
                 if ttl_val < 60.0 {
                     sums.ttl_lt_60s += 1;
+                    if self.emit_weighted {
+                        sums.w_ttl_lt_60s += w;
+                    }
                 } else if ttl_val < 3600.0 {
                     sums.ttl_1m_1h += 1;
+                    if self.emit_weighted {
+                        sums.w_ttl_1m_1h += w;
+                    }
                 } else if ttl_val < 86400.0 {
                     sums.ttl_1h_1d += 1;
+                    if self.emit_weighted {
+                        sums.w_ttl_1h_1d += w;
+                    }
                 } else {
                     sums.ttl_gt_1d += 1;
+                    if self.emit_weighted {
+                        sums.w_ttl_gt_1d += w;
+                    }
                 }
             }
+            let emit_weighted = self.emit_weighted;
             let add_perf_dim =
                 |dims: &mut AHashMap<PerfDimKey, PerfDimAcc>, dim: &'static str, val: &str| {
                     let acc = dims.entry((bkt_ms, dim, val.to_owned())).or_default();
                     acc.requests += 1;
+                    if emit_weighted {
+                        acc.w_requests += w;
+                    }
                     if let Some(el) = elapsed {
                         acc.latencies.push(el);
+                        if emit_weighted {
+                            acc.w_latency_count += w;
+                            acc.w_latency_sum_ms += w * el;
+                            acc.latency_weights.push(w);
+                        }
                     }
                 };
             if !url.is_empty() {
@@ -1187,12 +1445,24 @@ impl<'a> ProjectionAccumulator<'a> {
                 .entry((bkt_ms, ngwaf_bot.to_owned()))
                 .or_default();
             acc.requests += 1;
+            if self.emit_weighted {
+                acc.w_requests += w;
+            }
             if state == "verified" {
                 acc.verified_count += 1;
+                if self.emit_weighted {
+                    acc.w_verified_count += w;
+                }
             } else if state == "impersonator" {
                 acc.impersonator_count += 1;
+                if self.emit_weighted {
+                    acc.w_impersonator_count += w;
+                }
             } else {
                 acc.unverified_count += 1;
+                if self.emit_weighted {
+                    acc.w_unverified_count += w;
+                }
             }
             if acc.wellknown_bot_name.is_empty() {
                 let wk = row_text(effective_field(row, ngwaf, "_ngwaf_wellknown_bot_name"));
@@ -1268,6 +1538,7 @@ impl<'a> ProjectionAccumulator<'a> {
             } else {
                 None
             };
+            let emit_weighted = self.emit_weighted;
             let update_net = |dims: &mut AHashMap<NetDimKey, NetworkAcc>,
                               dim: &'static str,
                               val: &str,
@@ -1277,37 +1548,90 @@ impl<'a> ProjectionAccumulator<'a> {
                     .or_default();
                 acc.requests += 1;
                 acc.errors += is_error as u64;
+                if emit_weighted {
+                    acc.w_requests += w;
+                    if is_error {
+                        acc.w_errors += w;
+                    }
+                }
                 if let Some(r) = tcp_rtt.filter(|&x| x > 0.0) {
                     acc.tcp_rtts.push(r);
+                    if emit_weighted {
+                        acc.w_tcp_rtt_count += w;
+                        acc.w_tcp_rtt_sum += w * r;
+                        acc.tcp_rtt_weights.push(w);
+                    }
                     if net_v2 && dim == "asn" {
                         if let Some(rm) = rtt_min {
                             acc.rtt_mins.push(rm);
                             acc.rtt_congs.push(r - rm);
+                            if emit_weighted {
+                                acc.rtt_min_weights.push(w);
+                                acc.rtt_cong_weights.push(w);
+                            }
                         }
                         if let Some(rv) = rtt_var {
                             acc.rtt_vars.push(rv);
+                            if emit_weighted {
+                                acc.rtt_var_weights.push(w);
+                            }
                         }
                     }
                 }
                 if let Some(t) = ttfb.filter(|&x| x > 0.0) {
                     acc.ttfbs.push(t);
+                    if emit_weighted {
+                        acc.w_ttfb_count += w;
+                        acc.ttfb_weights.push(w);
+                    }
                 }
                 if let Some(p) = ploss {
                     acc.ploss_sum += p;
                     acc.ploss_count += 1;
+                    if emit_weighted {
+                        acc.w_ploss_sum += w * p;
+                        acc.w_ploss_count += w;
+                    }
                 }
                 if net_v2 {
                     acc.bytes = acc.bytes.saturating_add(resp_bytes_u64);
                     acc.cache_hits += is_hit as u64;
                     acc.cache_cacheable += is_cacheable as u64;
+                    if emit_weighted {
+                        acc.w_bytes += w * (resp_bytes_u64 as f64);
+                        if is_hit {
+                            acc.w_cache_hits += w;
+                        }
+                        if is_cacheable {
+                            acc.w_cache_cacheable += w;
+                        }
+                    }
                     if let Some(dr) = delivery_rate {
                         acc.delivery_rate_sum += dr;
                         acc.delivery_rate_count += 1;
+                        if emit_weighted {
+                            acc.w_delivery_rate_sum += w * dr;
+                            acc.w_delivery_rate_count += w;
+                        }
                     }
                     acc.non_tq_count += is_non_tq as u64;
                     acc.retrans_pos_count += retrans_pos as u64;
                     acc.retrans_unverified_count += retrans_unverified as u64;
                     acc.tcp_count += is_tcp as u64;
+                    if emit_weighted {
+                        if is_non_tq {
+                            acc.w_non_tq_count += w;
+                        }
+                        if retrans_pos {
+                            acc.w_retrans_pos_count += w;
+                        }
+                        if retrans_unverified {
+                            acc.w_retrans_unverified_count += w;
+                        }
+                        if is_tcp {
+                            acc.w_tcp_count += w;
+                        }
+                    }
                     if dim == "geo" {
                         if acc.lat.is_none() {
                             acc.lat = lat_val;
@@ -1319,6 +1643,9 @@ impl<'a> ProjectionAccumulator<'a> {
                     if dim == "asn" {
                         if let Some(tp) = throughput_bps {
                             acc.throughputs.push(tp);
+                            if emit_weighted {
+                                acc.throughput_weights.push(w);
+                            }
                         }
                     }
                 }
@@ -1417,6 +1744,16 @@ impl<'a> ProjectionAccumulator<'a> {
                     dim_acc.missing_ttl += ((captured & self.cfg.ttl_bit) == 0) as u64;
                     dim_acc.missing_encoding += ((captured & self.encoding_bit) == 0) as u64;
                     dim_acc.capture_v1 &= captured;
+                    if self.emit_weighted {
+                        dim_acc.w_requests += w;
+                        dim_acc.w_bytes += w * (resp_bytes as f64);
+                        if (captured & self.cfg.ttl_bit) == 0 {
+                            dim_acc.w_missing_ttl += w;
+                        }
+                        if (captured & self.encoding_bit) == 0 {
+                            dim_acc.w_missing_encoding += w;
+                        }
+                    }
 
                     let status_text = ch_field_text(row, "status")?;
                     let status_code = if status_text.is_empty() {
@@ -1441,6 +1778,10 @@ impl<'a> ProjectionAccumulator<'a> {
                             .or_default();
                         large_acc.requests += 1;
                         large_acc.bytes += resp_bytes;
+                        if self.emit_weighted {
+                            large_acc.w_requests += w;
+                            large_acc.w_bytes += w * (resp_bytes as f64);
+                        }
                     }
                     if self.cfg.classify_cache_state(&cache_status).0 == CacheOutcome::Miss
                         && asset_type != "API/Dynamic"
@@ -1450,10 +1791,17 @@ impl<'a> ProjectionAccumulator<'a> {
                             .entry((bkt_ms, "low_ttl", raw_url.clone(), 0, asset_type.to_owned()))
                             .or_default();
                         ttl_acc.requests += 1;
+                        if self.emit_weighted {
+                            ttl_acc.w_requests += w;
+                        }
                         let ttl_text = ch_field_text(row, "ttl")?;
                         if let Some(ttl_val) = ch_float_or_none(&ttl_text) {
                             ttl_acc.ttl_sum += ttl_val;
                             ttl_acc.ttl_count += 1;
+                            if self.emit_weighted {
+                                ttl_acc.w_ttl_sum += w * ttl_val;
+                                ttl_acc.w_ttl_count += w;
+                            }
                         }
                     }
                 }
@@ -1485,11 +1833,13 @@ impl<'a> ProjectionAccumulator<'a> {
             let mut max_ms: i64 = i64::MIN;
             let mut hours: AHashSet<i64> = AHashSet::new();
             let mut first = true;
+            let emit_weighted = self.emit_weighted;
             let mut emit_dim = |dim_name: &str,
                                 val: &str,
                                 bkt_ms: i64,
                                 bkt_iso: &str,
                                 count: u64,
+                                w_count: f64,
                                 out_opt: Option<&mut Vec<u8>>|
              -> Result<(), &'static str> {
                 if let Some(out) = out_opt {
@@ -1497,7 +1847,15 @@ impl<'a> ProjectionAccumulator<'a> {
                         out.push(b',');
                     }
                     first = false;
-                    write_dim_count_row(out, dim_name, val, bkt_iso, count, &mut nbuf);
+                    write_dim_count_row(
+                        out,
+                        dim_name,
+                        val,
+                        bkt_iso,
+                        count,
+                        emit_weighted.then_some(w_count),
+                        &mut nbuf,
+                    );
                 }
                 if let Some(ref uuid_rb) = uuid_opt {
                     let target = if matches!(dim_name, "cache" | "status") {
@@ -1510,6 +1868,9 @@ impl<'a> ProjectionAccumulator<'a> {
                     write_str(target, dim_name);
                     write_str(target, val);
                     target.extend_from_slice(&count.to_le_bytes());
+                    if emit_weighted {
+                        write_rb_f64(target, w_count)?;
+                    }
                     target.extend_from_slice(uuid_rb);
                     target.push(2u8);
                     if let Some(ref mut d) = dw {
@@ -1518,6 +1879,9 @@ impl<'a> ProjectionAccumulator<'a> {
                         d.u64_field("count", count);
                         d.str_field("dimension", dim_name);
                         d.str_field("value", val);
+                        if emit_weighted {
+                            d.f64_field("w_count", w_count);
+                        }
                         d.end_row();
                     }
                     row_count += 1;
@@ -1528,7 +1892,7 @@ impl<'a> ProjectionAccumulator<'a> {
                 Ok(())
             };
             if let Some(small) = self.dim_small.take() {
-                for ((di, val, bkt_ms), count) in small.entries {
+                for ((di, val, bkt_ms), count, w_count) in small.entries {
                     let dim_name = &self.cfg.dimension_specs[di].dimension;
                     let bkt_iso = self.bucket_iso(bkt_ms).to_owned();
                     emit_dim(
@@ -1537,6 +1901,7 @@ impl<'a> ProjectionAccumulator<'a> {
                         bkt_ms,
                         &bkt_iso,
                         count,
+                        w_count,
                         json_out.as_deref_mut(),
                     )?;
                 }
@@ -1547,7 +1912,7 @@ impl<'a> ProjectionAccumulator<'a> {
                     for (di, counter) in counters.into_iter().enumerate() {
                         let spec = &self.cfg.dimension_specs[di];
                         if spec.rule == DimRule::Plain {
-                            for (val, cnt) in counter.entries {
+                            for (val, cnt, w_cnt) in counter.entries {
                                 if self.cfg.sentinels.contains(&val) {
                                     continue;
                                 }
@@ -1563,27 +1928,29 @@ impl<'a> ProjectionAccumulator<'a> {
                                     bkt_ms,
                                     &bkt_iso,
                                     cnt,
+                                    w_cnt,
                                     json_out.as_deref_mut(),
                                 )?;
                             }
                         } else {
                             let mut col_counts: OrderedCounter<String> = OrderedCounter::new();
-                            for (val, cnt) in counter.entries {
+                            for (val, cnt, w_cnt) in counter.entries {
                                 if self.cfg.sentinels.contains(&val) {
                                     continue;
                                 }
                                 normalize_dim_str(self.cfg, spec.rule, &val, &mut norm_buf);
                                 for norm in &norm_buf {
-                                    col_counts.add(norm.clone(), cnt);
+                                    col_counts.add(norm.clone(), cnt, w_cnt);
                                 }
                             }
-                            for (val, cnt) in col_counts.entries {
+                            for (val, cnt, w_cnt) in col_counts.entries {
                                 emit_dim(
                                     &spec.dimension,
                                     &val,
                                     bkt_ms,
                                     &bkt_iso,
                                     cnt,
+                                    w_cnt,
                                     json_out.as_deref_mut(),
                                 )?;
                             }
@@ -1595,7 +1962,7 @@ impl<'a> ProjectionAccumulator<'a> {
                 rb_priority.extend_from_slice(&rb_rest);
                 let mut sorted_hours: Vec<i64> = hours.into_iter().collect();
                 sorted_hours.sort_unstable();
-                if let Some(res) = finalize_derived_output(
+                if let Some(res) = finalize_derived_output_weighted(
                     "request_aggregate",
                     d,
                     rb_priority,
@@ -1604,6 +1971,7 @@ impl<'a> ProjectionAccumulator<'a> {
                     max_ms,
                     Some(sorted_hours),
                     zstd_level,
+                    emit_weighted,
                 )? {
                     outputs.push(res);
                 }
@@ -1617,6 +1985,11 @@ impl<'a> ProjectionAccumulator<'a> {
         let mut origin_sums: Vec<(i64, OriginAcc)> = self.origin_summaries.into_iter().collect();
         origin_sums.sort_unstable_by_key(|(bkt, _)| *bkt);
         let mut origin_captured: AHashMap<i64, u32> = AHashMap::with_capacity(origin_sums.len());
+        let origin_sem_ver = if self.emit_weighted {
+            self.cfg.origin_sem_ver.max(3)
+        } else {
+            self.cfg.origin_sem_ver
+        };
         {
             let uuid_opt = derived_uuids.get("origin_summary").copied();
             let mut rb = Vec::new();
@@ -1625,7 +1998,7 @@ impl<'a> ProjectionAccumulator<'a> {
             let mut min_ms: i64 = i64::MAX;
             let mut max_ms: i64 = i64::MIN;
             let origin_sem_ver_u8 =
-                u8::try_from(self.cfg.origin_sem_ver).map_err(|_| "semantic_version_overflow")?;
+                u8::try_from(origin_sem_ver).map_err(|_| "semantic_version_overflow")?;
             for (i, (bkt_ms, acc)) in origin_sums.iter().enumerate() {
                 origin_captured.insert(*bkt_ms, acc.captured);
                 self.origin_dims
@@ -1637,10 +2010,25 @@ impl<'a> ProjectionAccumulator<'a> {
                 let [ttlb_p50, ttlb_p95] = percentiles_into(&acc.ttlb_values, [0.50, 0.95]);
                 let [overhead_p50] = percentiles_into(&acc.overhead_values, [0.50]);
                 let [bytes_p50] = percentiles_into(&acc.byte_values, [0.50]);
-                let lat_sk = sketch(self.cfg, &acc.latencies);
-                let ttlb_sk = sketch(self.cfg, &acc.ttlb_values);
-                let overhead_sk = sketch(self.cfg, &acc.overhead_values);
-                let bytes_sk = sketch(self.cfg, &acc.byte_values);
+                let (lat_sk, ttlb_sk, overhead_sk, bytes_sk) = if self.emit_weighted {
+                    (
+                        sketch_weighted(self.cfg, &acc.latencies, &acc.latency_weights),
+                        sketch_weighted(self.cfg, &acc.ttlb_values, &acc.ttlb_weights),
+                        sketch_weighted(self.cfg, &acc.overhead_values, &acc.overhead_weights),
+                        sketch_weighted(self.cfg, &acc.byte_values, &acc.byte_weights),
+                    )
+                } else {
+                    let l = sketch(self.cfg, &acc.latencies);
+                    let t = sketch(self.cfg, &acc.ttlb_values);
+                    let o = sketch(self.cfg, &acc.overhead_values);
+                    let b = sketch(self.cfg, &acc.byte_values);
+                    (
+                        (l.0, l.1, Vec::new()),
+                        (t.0, t.1, Vec::new()),
+                        (o.0, o.1, Vec::new()),
+                        (b.0, b.1, Vec::new()),
+                    )
+                };
 
                 if let Some(out) = json_out.as_deref_mut() {
                     if i > 0 {
@@ -1712,10 +2100,37 @@ impl<'a> ProjectionAccumulator<'a> {
                     out.extend_from_slice(b",\"origin_bytes_sk_w\":");
                     write_u64_list(out, &bytes_sk.1, &mut nbuf);
                     out.extend_from_slice(b",\"semantic_version\":");
-                    out.extend_from_slice(format_u64_stack(
-                        self.cfg.origin_sem_ver as u64,
-                        &mut nbuf,
-                    ));
+                    out.extend_from_slice(format_u64_stack(origin_sem_ver as u64, &mut nbuf));
+                    if self.emit_weighted {
+                        out.extend_from_slice(b",\"w_requests\":");
+                        write_pydantic_float(out, acc.w_requests);
+                        out.extend_from_slice(b",\"w_misses\":");
+                        write_pydantic_float(out, acc.w_misses);
+                        out.extend_from_slice(b",\"w_passes\":");
+                        write_pydantic_float(out, acc.w_passes);
+                        out.extend_from_slice(b",\"w_origin_5xx\":");
+                        write_pydantic_float(out, acc.w_origin_5xx);
+                        out.extend_from_slice(b",\"w_status_count\":");
+                        write_pydantic_float(out, acc.w_status_count);
+                        out.extend_from_slice(b",\"w_origin_bytes\":");
+                        write_pydantic_float(out, acc.w_origin_bytes);
+                        out.extend_from_slice(b",\"w_latency_count\":");
+                        write_pydantic_float(out, acc.w_latency_count);
+                        out.extend_from_slice(b",\"w_ttlb_count\":");
+                        write_pydantic_float(out, acc.w_ttlb_count);
+                        out.extend_from_slice(b",\"w_overhead_count\":");
+                        write_pydantic_float(out, acc.w_overhead_count);
+                        out.extend_from_slice(b",\"w_origin_bytes_count\":");
+                        write_pydantic_float(out, acc.w_origin_bytes_count);
+                        out.extend_from_slice(b",\"latency_sk_wf\":");
+                        write_f64_list(out, &lat_sk.2);
+                        out.extend_from_slice(b",\"ttlb_sk_wf\":");
+                        write_f64_list(out, &ttlb_sk.2);
+                        out.extend_from_slice(b",\"overhead_sk_wf\":");
+                        write_f64_list(out, &overhead_sk.2);
+                        out.extend_from_slice(b",\"origin_bytes_sk_wf\":");
+                        write_f64_list(out, &bytes_sk.2);
+                    }
                     out.push(b'}');
                 }
                 if let Some(ref uuid_rb) = uuid_opt {
@@ -1751,6 +2166,22 @@ impl<'a> ProjectionAccumulator<'a> {
                     write_rb_arr_f64(&mut rb, &bytes_sk.0)?;
                     write_rb_arr_u32(&mut rb, &bytes_sk.1)?;
                     rb.push(origin_sem_ver_u8);
+                    if self.emit_weighted {
+                        write_rb_f64(&mut rb, acc.w_requests)?;
+                        write_rb_f64(&mut rb, acc.w_misses)?;
+                        write_rb_f64(&mut rb, acc.w_passes)?;
+                        write_rb_f64(&mut rb, acc.w_origin_5xx)?;
+                        write_rb_f64(&mut rb, acc.w_status_count)?;
+                        write_rb_f64(&mut rb, acc.w_origin_bytes)?;
+                        write_rb_f64(&mut rb, acc.w_latency_count)?;
+                        write_rb_f64(&mut rb, acc.w_ttlb_count)?;
+                        write_rb_f64(&mut rb, acc.w_overhead_count)?;
+                        write_rb_f64(&mut rb, acc.w_origin_bytes_count)?;
+                        write_rb_arr_f64(&mut rb, &lat_sk.2)?;
+                        write_rb_arr_f64(&mut rb, &ttlb_sk.2)?;
+                        write_rb_arr_f64(&mut rb, &overhead_sk.2)?;
+                        write_rb_arr_f64(&mut rb, &bytes_sk.2)?;
+                    }
                     rb.extend_from_slice(uuid_rb);
                     rb.push(2u8);
 
@@ -1766,6 +2197,9 @@ impl<'a> ProjectionAccumulator<'a> {
                         d.opt_f64_field("latency_p99_us", lat_p99);
                         d.f64_list_field("latency_sk_v", &lat_sk.0);
                         d.u64_list_field("latency_sk_w", &lat_sk.1);
+                        if self.emit_weighted {
+                            d.f64_list_field("latency_sk_wf", &lat_sk.2);
+                        }
                         d.u64_field("misses", acc.misses);
                         d.u64_field("origin_5xx", acc.origin_5xx);
                         d.u64_field("origin_bytes", origin_bytes_u64);
@@ -1773,18 +2207,37 @@ impl<'a> ProjectionAccumulator<'a> {
                         d.opt_f64_field("origin_bytes_p50", bytes_p50);
                         d.f64_list_field("origin_bytes_sk_v", &bytes_sk.0);
                         d.u64_list_field("origin_bytes_sk_w", &bytes_sk.1);
+                        if self.emit_weighted {
+                            d.f64_list_field("origin_bytes_sk_wf", &bytes_sk.2);
+                        }
                         d.u64_field("overhead_count", acc.overhead_values.len() as u64);
                         d.f64_list_field("overhead_sk_v", &overhead_sk.0);
                         d.u64_list_field("overhead_sk_w", &overhead_sk.1);
+                        if self.emit_weighted {
+                            d.f64_list_field("overhead_sk_wf", &overhead_sk.2);
+                        }
                         d.u64_field("passes", acc.passes);
                         d.u64_field("requests", acc.requests);
-                        d.u64_field("semantic_version", self.cfg.origin_sem_ver as u64);
+                        d.u64_field("semantic_version", origin_sem_ver as u64);
                         d.u64_field("status_count", acc.status_count);
                         d.u64_field("ttlb_count", acc.ttlb_values.len() as u64);
                         d.opt_f64_field("ttlb_p50_us", ttlb_p50);
                         d.opt_f64_field("ttlb_p95_us", ttlb_p95);
                         d.f64_list_field("ttlb_sk_v", &ttlb_sk.0);
                         d.u64_list_field("ttlb_sk_w", &ttlb_sk.1);
+                        if self.emit_weighted {
+                            d.f64_list_field("ttlb_sk_wf", &ttlb_sk.2);
+                            d.f64_field("w_latency_count", acc.w_latency_count);
+                            d.f64_field("w_misses", acc.w_misses);
+                            d.f64_field("w_origin_5xx", acc.w_origin_5xx);
+                            d.f64_field("w_origin_bytes", acc.w_origin_bytes);
+                            d.f64_field("w_origin_bytes_count", acc.w_origin_bytes_count);
+                            d.f64_field("w_overhead_count", acc.w_overhead_count);
+                            d.f64_field("w_passes", acc.w_passes);
+                            d.f64_field("w_requests", acc.w_requests);
+                            d.f64_field("w_status_count", acc.w_status_count);
+                            d.f64_field("w_ttlb_count", acc.w_ttlb_count);
+                        }
                         d.end_row();
                     }
                     row_count += 1;
@@ -1793,7 +2246,7 @@ impl<'a> ProjectionAccumulator<'a> {
                 }
             }
             if let Some(d) = dw {
-                if let Some(res) = finalize_derived_output(
+                if let Some(res) = finalize_derived_output_weighted(
                     "origin_summary",
                     d,
                     rb,
@@ -1802,6 +2255,7 @@ impl<'a> ProjectionAccumulator<'a> {
                     max_ms,
                     None,
                     zstd_level,
+                    self.emit_weighted,
                 )? {
                     outputs.push(res);
                 }
@@ -1824,12 +2278,17 @@ impl<'a> ProjectionAccumulator<'a> {
             let mut min_ms: i64 = i64::MAX;
             let mut max_ms: i64 = i64::MIN;
             let origin_sem_ver_u8 =
-                u8::try_from(self.cfg.origin_sem_ver).map_err(|_| "semantic_version_overflow")?;
+                u8::try_from(origin_sem_ver).map_err(|_| "semantic_version_overflow")?;
             for (i, ((bkt_ms, dim, val), acc)) in origin_dims.iter().enumerate() {
                 let bkt_iso = format_bucket_iso(*bkt_ms);
                 let cap = origin_captured.get(bkt_ms).copied().unwrap_or(u32::MAX);
                 let [p50, p95, p99] = percentiles_into(&acc.latencies, [0.50, 0.95, 0.99]);
-                let sk = sketch(self.cfg, &acc.latencies);
+                let sk = if self.emit_weighted {
+                    sketch_weighted(self.cfg, &acc.latencies, &acc.latency_weights)
+                } else {
+                    let s = sketch(self.cfg, &acc.latencies);
+                    (s.0, s.1, Vec::new())
+                };
                 if let Some(out) = json_out.as_deref_mut() {
                     if i > 0 {
                         out.push(b',');
@@ -1861,10 +2320,19 @@ impl<'a> ProjectionAccumulator<'a> {
                     out.extend_from_slice(b",\"latency_sk_w\":");
                     write_u64_list(out, &sk.1, &mut nbuf);
                     out.extend_from_slice(b",\"semantic_version\":");
-                    out.extend_from_slice(format_u64_stack(
-                        self.cfg.origin_sem_ver as u64,
-                        &mut nbuf,
-                    ));
+                    out.extend_from_slice(format_u64_stack(origin_sem_ver as u64, &mut nbuf));
+                    if self.emit_weighted {
+                        out.extend_from_slice(b",\"w_requests\":");
+                        write_pydantic_float(out, acc.w_requests);
+                        out.extend_from_slice(b",\"w_origin_5xx\":");
+                        write_pydantic_float(out, acc.w_origin_5xx);
+                        out.extend_from_slice(b",\"w_origin_bytes\":");
+                        write_pydantic_float(out, acc.w_origin_bytes);
+                        out.extend_from_slice(b",\"w_latency_count\":");
+                        write_pydantic_float(out, acc.w_latency_count);
+                        out.extend_from_slice(b",\"latency_sk_wf\":");
+                        write_f64_list(out, &sk.2);
+                    }
                     out.push(b'}');
                 }
                 if let Some(ref uuid_rb) = uuid_opt {
@@ -1885,6 +2353,13 @@ impl<'a> ProjectionAccumulator<'a> {
                     write_rb_arr_f64(&mut rb, &sk.0)?;
                     write_rb_arr_u32(&mut rb, &sk.1)?;
                     rb.push(origin_sem_ver_u8);
+                    if self.emit_weighted {
+                        write_rb_f64(&mut rb, acc.w_requests)?;
+                        write_rb_f64(&mut rb, acc.w_origin_5xx)?;
+                        write_rb_f64(&mut rb, acc.w_origin_bytes)?;
+                        write_rb_f64(&mut rb, acc.w_latency_count)?;
+                        write_rb_arr_f64(&mut rb, &sk.2)?;
+                    }
                     rb.extend_from_slice(uuid_rb);
                     rb.push(2u8);
 
@@ -1899,11 +2374,20 @@ impl<'a> ProjectionAccumulator<'a> {
                         d.opt_f64_field("latency_p99_us", p99);
                         d.f64_list_field("latency_sk_v", &sk.0);
                         d.u64_list_field("latency_sk_w", &sk.1);
+                        if self.emit_weighted {
+                            d.f64_list_field("latency_sk_wf", &sk.2);
+                        }
                         d.u64_field("origin_5xx", acc.origin_5xx);
                         d.u64_field("origin_bytes", origin_bytes_u64);
                         d.u64_field("requests", acc.requests);
-                        d.u64_field("semantic_version", self.cfg.origin_sem_ver as u64);
+                        d.u64_field("semantic_version", origin_sem_ver as u64);
                         d.str_field("value", val);
+                        if self.emit_weighted {
+                            d.f64_field("w_latency_count", acc.w_latency_count);
+                            d.f64_field("w_origin_5xx", acc.w_origin_5xx);
+                            d.f64_field("w_origin_bytes", acc.w_origin_bytes);
+                            d.f64_field("w_requests", acc.w_requests);
+                        }
                         d.end_row();
                     }
                     row_count += 1;
@@ -1912,7 +2396,7 @@ impl<'a> ProjectionAccumulator<'a> {
                 }
             }
             if let Some(d) = dw {
-                if let Some(res) = finalize_derived_output(
+                if let Some(res) = finalize_derived_output_weighted(
                     "origin_dimensions",
                     d,
                     rb,
@@ -1921,6 +2405,7 @@ impl<'a> ProjectionAccumulator<'a> {
                     max_ms,
                     None,
                     zstd_level,
+                    self.emit_weighted,
                 )? {
                     outputs.push(res);
                 }
@@ -1940,12 +2425,22 @@ impl<'a> ProjectionAccumulator<'a> {
             let mut row_count: usize = 0;
             let mut min_ms: i64 = i64::MAX;
             let mut max_ms: i64 = i64::MIN;
-            let perf_dims_ver_u8 = u8::try_from(self.cfg.perf_dims_sem_ver)
-                .map_err(|_| "semantic_version_overflow")?;
+            let perf_dims_ver = if self.emit_weighted {
+                self.cfg.perf_dims_sem_ver.max(3)
+            } else {
+                self.cfg.perf_dims_sem_ver
+            };
+            let perf_dims_ver_u8 =
+                u8::try_from(perf_dims_ver).map_err(|_| "semantic_version_overflow")?;
             for (i, ((bkt_ms, dim, val), acc)) in perf_dims.iter().enumerate() {
                 let bkt_iso = format_bucket_iso(*bkt_ms);
                 let [p50, p95, p99] = percentiles_into(&acc.latencies, [0.50, 0.95, 0.99]);
-                let sk = sketch(self.cfg, &acc.latencies);
+                let sk = if self.emit_weighted {
+                    sketch_weighted(self.cfg, &acc.latencies, &acc.latency_weights)
+                } else {
+                    let s = sketch(self.cfg, &acc.latencies);
+                    (s.0, s.1, Vec::new())
+                };
                 let (sum_opt, min_opt, max_opt) = if acc.latencies.is_empty() {
                     (None, None, None)
                 } else {
@@ -1994,10 +2489,17 @@ impl<'a> ProjectionAccumulator<'a> {
                     out.extend_from_slice(b",\"latency_sk_w\":");
                     write_u64_list(out, &sk.1, &mut nbuf);
                     out.extend_from_slice(b",\"semantic_version\":");
-                    out.extend_from_slice(format_u64_stack(
-                        self.cfg.perf_dims_sem_ver as u64,
-                        &mut nbuf,
-                    ));
+                    out.extend_from_slice(format_u64_stack(perf_dims_ver as u64, &mut nbuf));
+                    if self.emit_weighted {
+                        out.extend_from_slice(b",\"w_requests\":");
+                        write_pydantic_float(out, acc.w_requests);
+                        out.extend_from_slice(b",\"w_latency_count\":");
+                        write_pydantic_float(out, acc.w_latency_count);
+                        out.extend_from_slice(b",\"w_latency_sum_ms\":");
+                        write_pydantic_float(out, acc.w_latency_sum_ms);
+                        out.extend_from_slice(b",\"latency_sk_wf\":");
+                        write_f64_list(out, &sk.2);
+                    }
                     out.push(b'}');
                 }
                 if let Some(ref uuid_rb) = uuid_opt {
@@ -2016,6 +2518,12 @@ impl<'a> ProjectionAccumulator<'a> {
                     write_rb_arr_f64(&mut rb, &sk.0)?;
                     write_rb_arr_u32(&mut rb, &sk.1)?;
                     rb.push(perf_dims_ver_u8);
+                    if self.emit_weighted {
+                        write_rb_f64(&mut rb, acc.w_requests)?;
+                        write_rb_f64(&mut rb, acc.w_latency_count)?;
+                        write_rb_f64(&mut rb, acc.w_latency_sum_ms)?;
+                        write_rb_arr_f64(&mut rb, &sk.2)?;
+                    }
                     rb.extend_from_slice(uuid_rb);
                     rb.push(2u8);
 
@@ -2031,10 +2539,18 @@ impl<'a> ProjectionAccumulator<'a> {
                         d.opt_f64_field("latency_p99_ms", p99);
                         d.f64_list_field("latency_sk_v", &sk.0);
                         d.u64_list_field("latency_sk_w", &sk.1);
+                        if self.emit_weighted {
+                            d.f64_list_field("latency_sk_wf", &sk.2);
+                        }
                         d.opt_f64_field("latency_sum_ms", sum_opt);
                         d.u64_field("requests", acc.requests);
-                        d.u64_field("semantic_version", self.cfg.perf_dims_sem_ver as u64);
+                        d.u64_field("semantic_version", perf_dims_ver as u64);
                         d.str_field("value", val);
+                        if self.emit_weighted {
+                            d.f64_field("w_latency_count", acc.w_latency_count);
+                            d.f64_field("w_latency_sum_ms", acc.w_latency_sum_ms);
+                            d.f64_field("w_requests", acc.w_requests);
+                        }
                         d.end_row();
                     }
                     row_count += 1;
@@ -2043,7 +2559,7 @@ impl<'a> ProjectionAccumulator<'a> {
                 }
             }
             if let Some(d) = dw {
-                if let Some(res) = finalize_derived_output(
+                if let Some(res) = finalize_derived_output_weighted(
                     "performance_dimensions",
                     d,
                     rb,
@@ -2052,6 +2568,7 @@ impl<'a> ProjectionAccumulator<'a> {
                     max_ms,
                     None,
                     zstd_level,
+                    self.emit_weighted,
                 )? {
                     outputs.push(res);
                 }
@@ -2077,10 +2594,18 @@ impl<'a> ProjectionAccumulator<'a> {
             let mut row_count: usize = 0;
             let mut min_ms: i64 = i64::MAX;
             let mut max_ms: i64 = i64::MIN;
-            let wf_ver_u8 = u8::try_from(self.cfg.perf_waterfall_sem_ver)
-                .map_err(|_| "semantic_version_overflow")?;
-            let ttl_ver_u8 =
-                u8::try_from(self.cfg.perf_ttl_sem_ver).map_err(|_| "semantic_version_overflow")?;
+            let wf_ver = if self.emit_weighted {
+                self.cfg.perf_waterfall_sem_ver.max(4)
+            } else {
+                self.cfg.perf_waterfall_sem_ver
+            };
+            let ttl_ver = if self.emit_weighted {
+                self.cfg.perf_ttl_sem_ver.max(2)
+            } else {
+                self.cfg.perf_ttl_sem_ver
+            };
+            let wf_ver_u8 = u8::try_from(wf_ver).map_err(|_| "semantic_version_overflow")?;
+            let ttl_ver_u8 = u8::try_from(ttl_ver).map_err(|_| "semantic_version_overflow")?;
             for (i, (bkt_ms, s)) in perf_sums.iter().enumerate() {
                 let bkt_iso = format_bucket_iso(*bkt_ms);
                 if let Some(out) = json_out.as_deref_mut() {
@@ -2096,10 +2621,7 @@ impl<'a> ProjectionAccumulator<'a> {
                     out.extend_from_slice(b",\"last_byte_count\":");
                     out.extend_from_slice(format_u64_stack(s.last_byte_count, &mut nbuf));
                     out.extend_from_slice(b",\"semantic_version\":");
-                    out.extend_from_slice(format_u64_stack(
-                        self.cfg.perf_waterfall_sem_ver as u64,
-                        &mut nbuf,
-                    ));
+                    out.extend_from_slice(format_u64_stack(wf_ver as u64, &mut nbuf));
                     out.extend_from_slice(b",\"edge_processing_sum_ms\":");
                     write_pydantic_float(out, s.edge_processing);
                     out.extend_from_slice(b",\"origin_wait_sum_ms\":");
@@ -2117,10 +2639,31 @@ impl<'a> ProjectionAccumulator<'a> {
                     out.extend_from_slice(b",\"ttl_gt_1d\":");
                     out.extend_from_slice(format_u64_stack(s.ttl_gt_1d, &mut nbuf));
                     out.extend_from_slice(b",\"ttl_semantic_version\":");
-                    out.extend_from_slice(format_u64_stack(
-                        self.cfg.perf_ttl_sem_ver as u64,
-                        &mut nbuf,
-                    ));
+                    out.extend_from_slice(format_u64_stack(ttl_ver as u64, &mut nbuf));
+                    if self.emit_weighted {
+                        out.extend_from_slice(b",\"w_component_count\":");
+                        write_pydantic_float(out, s.w_count);
+                        out.extend_from_slice(b",\"w_first_byte_count\":");
+                        write_pydantic_float(out, s.w_first_byte_count);
+                        out.extend_from_slice(b",\"w_last_byte_count\":");
+                        write_pydantic_float(out, s.w_last_byte_count);
+                        out.extend_from_slice(b",\"w_edge_processing_sum_ms\":");
+                        write_pydantic_float(out, s.w_edge_processing);
+                        out.extend_from_slice(b",\"w_origin_wait_sum_ms\":");
+                        write_pydantic_float(out, s.w_origin_wait);
+                        out.extend_from_slice(b",\"w_origin_download_sum_ms\":");
+                        write_pydantic_float(out, s.w_origin_download);
+                        out.extend_from_slice(b",\"w_client_download_sum_ms\":");
+                        write_pydantic_float(out, s.w_client_download);
+                        out.extend_from_slice(b",\"w_ttl_lt_60s\":");
+                        write_pydantic_float(out, s.w_ttl_lt_60s);
+                        out.extend_from_slice(b",\"w_ttl_1m_1h\":");
+                        write_pydantic_float(out, s.w_ttl_1m_1h);
+                        out.extend_from_slice(b",\"w_ttl_1h_1d\":");
+                        write_pydantic_float(out, s.w_ttl_1h_1d);
+                        out.extend_from_slice(b",\"w_ttl_gt_1d\":");
+                        write_pydantic_float(out, s.w_ttl_gt_1d);
+                    }
                     out.push(b'}');
                 }
                 if let Some(ref uuid_rb) = uuid_opt {
@@ -2139,6 +2682,19 @@ impl<'a> ProjectionAccumulator<'a> {
                     rb.extend_from_slice(&s.ttl_1h_1d.to_le_bytes());
                     rb.extend_from_slice(&s.ttl_gt_1d.to_le_bytes());
                     rb.push(ttl_ver_u8);
+                    if self.emit_weighted {
+                        write_rb_f64(&mut rb, s.w_count)?;
+                        write_rb_f64(&mut rb, s.w_first_byte_count)?;
+                        write_rb_f64(&mut rb, s.w_last_byte_count)?;
+                        write_rb_f64(&mut rb, s.w_edge_processing)?;
+                        write_rb_f64(&mut rb, s.w_origin_wait)?;
+                        write_rb_f64(&mut rb, s.w_origin_download)?;
+                        write_rb_f64(&mut rb, s.w_client_download)?;
+                        write_rb_f64(&mut rb, s.w_ttl_lt_60s)?;
+                        write_rb_f64(&mut rb, s.w_ttl_1m_1h)?;
+                        write_rb_f64(&mut rb, s.w_ttl_1h_1d)?;
+                        write_rb_f64(&mut rb, s.w_ttl_gt_1d)?;
+                    }
                     rb.extend_from_slice(uuid_rb);
                     rb.push(2u8);
 
@@ -2152,12 +2708,25 @@ impl<'a> ProjectionAccumulator<'a> {
                         d.u64_field("last_byte_count", s.last_byte_count);
                         d.f64_field("origin_download_sum_ms", s.origin_download);
                         d.f64_field("origin_wait_sum_ms", s.origin_wait);
-                        d.u64_field("semantic_version", self.cfg.perf_waterfall_sem_ver as u64);
+                        d.u64_field("semantic_version", wf_ver as u64);
                         d.u64_field("ttl_1h_1d", s.ttl_1h_1d);
                         d.u64_field("ttl_1m_1h", s.ttl_1m_1h);
                         d.u64_field("ttl_gt_1d", s.ttl_gt_1d);
                         d.u64_field("ttl_lt_60s", s.ttl_lt_60s);
-                        d.u64_field("ttl_semantic_version", self.cfg.perf_ttl_sem_ver as u64);
+                        d.u64_field("ttl_semantic_version", ttl_ver as u64);
+                        if self.emit_weighted {
+                            d.f64_field("w_client_download_sum_ms", s.w_client_download);
+                            d.f64_field("w_component_count", s.w_count);
+                            d.f64_field("w_edge_processing_sum_ms", s.w_edge_processing);
+                            d.f64_field("w_first_byte_count", s.w_first_byte_count);
+                            d.f64_field("w_last_byte_count", s.w_last_byte_count);
+                            d.f64_field("w_origin_download_sum_ms", s.w_origin_download);
+                            d.f64_field("w_origin_wait_sum_ms", s.w_origin_wait);
+                            d.f64_field("w_ttl_1h_1d", s.w_ttl_1h_1d);
+                            d.f64_field("w_ttl_1m_1h", s.w_ttl_1m_1h);
+                            d.f64_field("w_ttl_gt_1d", s.w_ttl_gt_1d);
+                            d.f64_field("w_ttl_lt_60s", s.w_ttl_lt_60s);
+                        }
                         d.end_row();
                     }
                     row_count += 1;
@@ -2166,7 +2735,7 @@ impl<'a> ProjectionAccumulator<'a> {
                 }
             }
             if let Some(d) = dw {
-                if let Some(res) = finalize_derived_output(
+                if let Some(res) = finalize_derived_output_weighted(
                     "performance_summary",
                     d,
                     rb,
@@ -2175,6 +2744,7 @@ impl<'a> ProjectionAccumulator<'a> {
                     max_ms,
                     None,
                     zstd_level,
+                    self.emit_weighted,
                 )? {
                     outputs.push(res);
                 }
@@ -2295,6 +2865,16 @@ impl<'a> ProjectionAccumulator<'a> {
                     out.extend_from_slice(format_u64_stack(acc.impersonator_count, &mut nbuf));
                     out.extend_from_slice(b",\"unverified_count\":");
                     out.extend_from_slice(format_u64_stack(acc.unverified_count, &mut nbuf));
+                    if self.emit_weighted {
+                        out.extend_from_slice(b",\"w_requests\":");
+                        write_pydantic_float(out, acc.w_requests);
+                        out.extend_from_slice(b",\"w_verified_count\":");
+                        write_pydantic_float(out, acc.w_verified_count);
+                        out.extend_from_slice(b",\"w_impersonator_count\":");
+                        write_pydantic_float(out, acc.w_impersonator_count);
+                        out.extend_from_slice(b",\"w_unverified_count\":");
+                        write_pydantic_float(out, acc.w_unverified_count);
+                    }
                     out.push(b'}');
                 }
                 if let Some(ref uuid_rb) = uuid_opt {
@@ -2308,6 +2888,12 @@ impl<'a> ProjectionAccumulator<'a> {
                     rb.extend_from_slice(&acc.verified_count.to_le_bytes());
                     rb.extend_from_slice(&acc.impersonator_count.to_le_bytes());
                     rb.extend_from_slice(&acc.unverified_count.to_le_bytes());
+                    if self.emit_weighted {
+                        write_rb_f64(&mut rb, acc.w_requests)?;
+                        write_rb_f64(&mut rb, acc.w_verified_count)?;
+                        write_rb_f64(&mut rb, acc.w_impersonator_count)?;
+                        write_rb_f64(&mut rb, acc.w_unverified_count)?;
+                    }
                     rb.extend_from_slice(uuid_rb);
                     rb.push(2u8);
 
@@ -2321,6 +2907,12 @@ impl<'a> ProjectionAccumulator<'a> {
                         d.u64_field("unverified_count", acc.unverified_count);
                         d.str_field("value", bot);
                         d.u64_field("verified_count", acc.verified_count);
+                        if self.emit_weighted {
+                            d.f64_field("w_impersonator_count", acc.w_impersonator_count);
+                            d.f64_field("w_requests", acc.w_requests);
+                            d.f64_field("w_unverified_count", acc.w_unverified_count);
+                            d.f64_field("w_verified_count", acc.w_verified_count);
+                        }
                         d.str_field("wellknown_bot_name", &acc.wellknown_bot_name);
                         d.end_row();
                     }
@@ -2330,7 +2922,7 @@ impl<'a> ProjectionAccumulator<'a> {
                 }
             }
             if let Some(d) = dw {
-                if let Some(res) = finalize_derived_output(
+                if let Some(res) = finalize_derived_output_weighted(
                     "security_dimensions",
                     d,
                     rb,
@@ -2339,18 +2931,24 @@ impl<'a> ProjectionAccumulator<'a> {
                     max_ms,
                     None,
                     zstd_level,
+                    self.emit_weighted,
                 )? {
                     outputs.push(res);
                 }
             }
         }
 
-        // 8. network.dimension_rows (v7 18-col layout or v8 43-col layout)
+        // 8. network.dimension_rows (v7 18-col layout, v8 43-col layout, or v10 weighted 65-col layout)
         if let Some(out) = json_out.as_deref_mut() {
             out.extend_from_slice(b"]},\"network\":{\"dimension_rows\":[");
         }
         let mut net_dims: Vec<(NetDimKey, NetworkAcc)> = self.net_dims.into_iter().collect();
         net_dims.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let net_sem_ver = if self.emit_weighted {
+            NETWORK_DIMENSIONS_WEIGHTED_SEMANTIC_VERSION
+        } else {
+            NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION
+        };
         {
             let uuid_opt = derived_uuids.get("network_dimensions").copied();
             let mut rb = Vec::new();
@@ -2369,26 +2967,44 @@ impl<'a> ProjectionAccumulator<'a> {
                     Some(acc.tcp_rtts.iter().sum::<f64>())
                 };
                 let ploss_sum_opt = (acc.ploss_count > 0).then_some(acc.ploss_sum);
-                let (rtt_sk, ttfb_sk, rtt_min_sk, rtt_cong_sk, rtt_var_sk, tp_sk) =
-                    if self.network_v2 {
+                let (rtt_sk, ttfb_sk, rtt_min_sk, rtt_cong_sk, rtt_var_sk, tp_sk) = if self
+                    .network_v2
+                {
+                    if self.emit_weighted {
                         (
-                            sketch(self.cfg, &acc.tcp_rtts),
-                            sketch(self.cfg, &acc.ttfbs),
-                            sketch(self.cfg, &acc.rtt_mins),
-                            sketch(self.cfg, &acc.rtt_congs),
-                            sketch(self.cfg, &acc.rtt_vars),
-                            sketch(self.cfg, &acc.throughputs),
+                            sketch_weighted(self.cfg, &acc.tcp_rtts, &acc.tcp_rtt_weights),
+                            sketch_weighted(self.cfg, &acc.ttfbs, &acc.ttfb_weights),
+                            sketch_weighted(self.cfg, &acc.rtt_mins, &acc.rtt_min_weights),
+                            sketch_weighted(self.cfg, &acc.rtt_congs, &acc.rtt_cong_weights),
+                            sketch_weighted(self.cfg, &acc.rtt_vars, &acc.rtt_var_weights),
+                            sketch_weighted(self.cfg, &acc.throughputs, &acc.throughput_weights),
                         )
                     } else {
+                        let r = sketch(self.cfg, &acc.tcp_rtts);
+                        let tf = sketch(self.cfg, &acc.ttfbs);
+                        let rm = sketch(self.cfg, &acc.rtt_mins);
+                        let rc = sketch(self.cfg, &acc.rtt_congs);
+                        let rv = sketch(self.cfg, &acc.rtt_vars);
+                        let tp = sketch(self.cfg, &acc.throughputs);
                         (
-                            (Vec::new(), Vec::new()),
-                            (Vec::new(), Vec::new()),
-                            (Vec::new(), Vec::new()),
-                            (Vec::new(), Vec::new()),
-                            (Vec::new(), Vec::new()),
-                            (Vec::new(), Vec::new()),
+                            (r.0, r.1, Vec::new()),
+                            (tf.0, tf.1, Vec::new()),
+                            (rm.0, rm.1, Vec::new()),
+                            (rc.0, rc.1, Vec::new()),
+                            (rv.0, rv.1, Vec::new()),
+                            (tp.0, tp.1, Vec::new()),
                         )
-                    };
+                    }
+                } else {
+                    (
+                        (Vec::new(), Vec::new(), Vec::new()),
+                        (Vec::new(), Vec::new(), Vec::new()),
+                        (Vec::new(), Vec::new(), Vec::new()),
+                        (Vec::new(), Vec::new(), Vec::new()),
+                        (Vec::new(), Vec::new(), Vec::new()),
+                        (Vec::new(), Vec::new(), Vec::new()),
+                    )
+                };
                 if let Some(out) = json_out.as_deref_mut() {
                     if i > 0 {
                         out.push(b',');
@@ -2476,10 +3092,53 @@ impl<'a> ProjectionAccumulator<'a> {
                         out.extend_from_slice(b",\"throughput_sk_w\":");
                         write_u64_list(out, &tp_sk.1, &mut nbuf);
                         out.extend_from_slice(b",\"semantic_version\":");
-                        out.extend_from_slice(format_u64_stack(
-                            NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION as u64,
-                            &mut nbuf,
-                        ));
+                        out.extend_from_slice(format_u64_stack(net_sem_ver as u64, &mut nbuf));
+                        if self.emit_weighted {
+                            out.extend_from_slice(b",\"w_requests\":");
+                            write_pydantic_float(out, acc.w_requests);
+                            out.extend_from_slice(b",\"w_errors\":");
+                            write_pydantic_float(out, acc.w_errors);
+                            out.extend_from_slice(b",\"w_tcp_rtt_count\":");
+                            write_pydantic_float(out, acc.w_tcp_rtt_count);
+                            out.extend_from_slice(b",\"w_ploss_count\":");
+                            write_pydantic_float(out, acc.w_ploss_count);
+                            out.extend_from_slice(b",\"w_bytes\":");
+                            write_pydantic_float(out, acc.w_bytes);
+                            out.extend_from_slice(b",\"w_cache_hits\":");
+                            write_pydantic_float(out, acc.w_cache_hits);
+                            out.extend_from_slice(b",\"w_cache_cacheable\":");
+                            write_pydantic_float(out, acc.w_cache_cacheable);
+                            out.extend_from_slice(b",\"w_delivery_rate_sum\":");
+                            write_pydantic_float(out, acc.w_delivery_rate_sum);
+                            out.extend_from_slice(b",\"w_delivery_rate_count\":");
+                            write_pydantic_float(out, acc.w_delivery_rate_count);
+                            out.extend_from_slice(b",\"w_non_tq_count\":");
+                            write_pydantic_float(out, acc.w_non_tq_count);
+                            out.extend_from_slice(b",\"w_retrans_pos_count\":");
+                            write_pydantic_float(out, acc.w_retrans_pos_count);
+                            out.extend_from_slice(b",\"w_retrans_unverified_count\":");
+                            write_pydantic_float(out, acc.w_retrans_unverified_count);
+                            out.extend_from_slice(b",\"w_tcp_count\":");
+                            write_pydantic_float(out, acc.w_tcp_count);
+                            out.extend_from_slice(b",\"w_ttfb_count\":");
+                            write_pydantic_float(out, acc.w_ttfb_count);
+                            out.extend_from_slice(b",\"w_tcp_rtt_sum\":");
+                            write_pydantic_float(out, acc.w_tcp_rtt_sum);
+                            out.extend_from_slice(b",\"w_ploss_sum\":");
+                            write_pydantic_float(out, acc.w_ploss_sum);
+                            out.extend_from_slice(b",\"tcp_rtt_sk_wf\":");
+                            write_f64_list(out, &rtt_sk.2);
+                            out.extend_from_slice(b",\"ttfb_sk_wf\":");
+                            write_f64_list(out, &ttfb_sk.2);
+                            out.extend_from_slice(b",\"rtt_min_sk_wf\":");
+                            write_f64_list(out, &rtt_min_sk.2);
+                            out.extend_from_slice(b",\"rtt_cong_sk_wf\":");
+                            write_f64_list(out, &rtt_cong_sk.2);
+                            out.extend_from_slice(b",\"rtt_var_sk_wf\":");
+                            write_f64_list(out, &rtt_var_sk.2);
+                            out.extend_from_slice(b",\"throughput_sk_wf\":");
+                            write_f64_list(out, &tp_sk.2);
+                        }
                     }
                     out.push(b'}');
                 }
@@ -2525,7 +3184,31 @@ impl<'a> ProjectionAccumulator<'a> {
                         write_rb_arr_u32(&mut rb, &rtt_var_sk.1)?;
                         write_rb_arr_f64(&mut rb, &tp_sk.0)?;
                         write_rb_arr_u32(&mut rb, &tp_sk.1)?;
-                        rb.push(NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION);
+                        rb.push(net_sem_ver);
+                        if self.emit_weighted {
+                            write_rb_f64(&mut rb, acc.w_requests)?;
+                            write_rb_f64(&mut rb, acc.w_errors)?;
+                            write_rb_f64(&mut rb, acc.w_tcp_rtt_count)?;
+                            write_rb_f64(&mut rb, acc.w_ploss_count)?;
+                            write_rb_f64(&mut rb, acc.w_bytes)?;
+                            write_rb_f64(&mut rb, acc.w_cache_hits)?;
+                            write_rb_f64(&mut rb, acc.w_cache_cacheable)?;
+                            write_rb_f64(&mut rb, acc.w_delivery_rate_sum)?;
+                            write_rb_f64(&mut rb, acc.w_delivery_rate_count)?;
+                            write_rb_f64(&mut rb, acc.w_non_tq_count)?;
+                            write_rb_f64(&mut rb, acc.w_retrans_pos_count)?;
+                            write_rb_f64(&mut rb, acc.w_retrans_unverified_count)?;
+                            write_rb_f64(&mut rb, acc.w_tcp_count)?;
+                            write_rb_f64(&mut rb, acc.w_ttfb_count)?;
+                            write_rb_f64(&mut rb, acc.w_tcp_rtt_sum)?;
+                            write_rb_f64(&mut rb, acc.w_ploss_sum)?;
+                            write_rb_arr_f64(&mut rb, &rtt_sk.2)?;
+                            write_rb_arr_f64(&mut rb, &ttfb_sk.2)?;
+                            write_rb_arr_f64(&mut rb, &rtt_min_sk.2)?;
+                            write_rb_arr_f64(&mut rb, &rtt_cong_sk.2)?;
+                            write_rb_arr_f64(&mut rb, &rtt_var_sk.2)?;
+                            write_rb_arr_f64(&mut rb, &tp_sk.2)?;
+                        }
                     }
                     rb.extend_from_slice(uuid_rb);
                     rb.push(2u8);
@@ -2552,14 +3235,20 @@ impl<'a> ProjectionAccumulator<'a> {
                             d.u64_field("retrans_unverified_count", acc.retrans_unverified_count);
                             d.f64_list_field("rtt_cong_sk_v", &rtt_cong_sk.0);
                             d.u64_list_field("rtt_cong_sk_w", &rtt_cong_sk.1);
+                            if self.emit_weighted {
+                                d.f64_list_field("rtt_cong_sk_wf", &rtt_cong_sk.2);
+                            }
                             d.f64_list_field("rtt_min_sk_v", &rtt_min_sk.0);
                             d.u64_list_field("rtt_min_sk_w", &rtt_min_sk.1);
+                            if self.emit_weighted {
+                                d.f64_list_field("rtt_min_sk_wf", &rtt_min_sk.2);
+                            }
                             d.f64_list_field("rtt_var_sk_v", &rtt_var_sk.0);
                             d.u64_list_field("rtt_var_sk_w", &rtt_var_sk.1);
-                            d.u64_field(
-                                "semantic_version",
-                                NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION as u64,
-                            );
+                            if self.emit_weighted {
+                                d.f64_list_field("rtt_var_sk_wf", &rtt_var_sk.2);
+                            }
+                            d.u64_field("semantic_version", net_sem_ver as u64);
                             d.u64_field("tcp_count", acc.tcp_count);
                             d.u64_field("tcp_rtt_count", acc.tcp_rtts.len() as u64);
                             d.opt_f64_field("tcp_rtt_p50_us", rtt_p50);
@@ -2567,15 +3256,45 @@ impl<'a> ProjectionAccumulator<'a> {
                             d.opt_f64_field("tcp_rtt_p99_us", rtt_p99);
                             d.f64_list_field("tcp_rtt_sk_v", &rtt_sk.0);
                             d.u64_list_field("tcp_rtt_sk_w", &rtt_sk.1);
+                            if self.emit_weighted {
+                                d.f64_list_field("tcp_rtt_sk_wf", &rtt_sk.2);
+                            }
                             d.opt_f64_field("tcp_rtt_sum", rtt_sum_opt);
                             d.f64_list_field("throughput_sk_v", &tp_sk.0);
                             d.u64_list_field("throughput_sk_w", &tp_sk.1);
+                            if self.emit_weighted {
+                                d.f64_list_field("throughput_sk_wf", &tp_sk.2);
+                            }
                             d.u64_field("ttfb_count", acc.ttfbs.len() as u64);
                             d.opt_f64_field("ttfb_p50_us", ttfb_p50);
                             d.opt_f64_field("ttfb_p95_us", ttfb_p95);
                             d.f64_list_field("ttfb_sk_v", &ttfb_sk.0);
                             d.u64_list_field("ttfb_sk_w", &ttfb_sk.1);
+                            if self.emit_weighted {
+                                d.f64_list_field("ttfb_sk_wf", &ttfb_sk.2);
+                            }
                             d.str_field("value", val);
+                            if self.emit_weighted {
+                                d.f64_field("w_bytes", acc.w_bytes);
+                                d.f64_field("w_cache_cacheable", acc.w_cache_cacheable);
+                                d.f64_field("w_cache_hits", acc.w_cache_hits);
+                                d.f64_field("w_delivery_rate_count", acc.w_delivery_rate_count);
+                                d.f64_field("w_delivery_rate_sum", acc.w_delivery_rate_sum);
+                                d.f64_field("w_errors", acc.w_errors);
+                                d.f64_field("w_non_tq_count", acc.w_non_tq_count);
+                                d.f64_field("w_ploss_count", acc.w_ploss_count);
+                                d.f64_field("w_ploss_sum", acc.w_ploss_sum);
+                                d.f64_field("w_requests", acc.w_requests);
+                                d.f64_field("w_retrans_pos_count", acc.w_retrans_pos_count);
+                                d.f64_field(
+                                    "w_retrans_unverified_count",
+                                    acc.w_retrans_unverified_count,
+                                );
+                                d.f64_field("w_tcp_count", acc.w_tcp_count);
+                                d.f64_field("w_tcp_rtt_count", acc.w_tcp_rtt_count);
+                                d.f64_field("w_tcp_rtt_sum", acc.w_tcp_rtt_sum);
+                                d.f64_field("w_ttfb_count", acc.w_ttfb_count);
+                            }
                         } else {
                             d.str_field("bucket_start", &bkt_iso);
                             d.str_field("c_speed", c_speed);
@@ -2601,7 +3320,7 @@ impl<'a> ProjectionAccumulator<'a> {
                 }
             }
             if let Some(d) = dw {
-                if let Some(res) = finalize_derived_output(
+                if let Some(res) = finalize_derived_output_weighted(
                     "network_dimensions",
                     d,
                     rb,
@@ -2610,6 +3329,7 @@ impl<'a> ProjectionAccumulator<'a> {
                     max_ms,
                     None,
                     zstd_level,
+                    self.network_v2 && self.emit_weighted,
                 )? {
                     outputs.push(res);
                 }
@@ -2621,8 +3341,13 @@ impl<'a> ProjectionAccumulator<'a> {
             out.extend_from_slice(b"]},\"assets\":{\"dimension_rows\":[");
         }
         if self.emit_assets {
-            let assets_ver_u8 = u8::try_from(self.cfg.assets.semantic_version)
-                .map_err(|_| "semantic_version_overflow")?;
+            let assets_ver = if self.emit_weighted {
+                self.cfg.assets.semantic_version.max(2)
+            } else {
+                self.cfg.assets.semantic_version
+            };
+            let assets_ver_u8 =
+                u8::try_from(assets_ver).map_err(|_| "semantic_version_overflow")?;
             let present_buckets: AHashSet<i64> = self.assets_dims.keys().map(|k| k.0).collect();
             for bkt_ms in self.assets_seen_buckets {
                 if !present_buckets.contains(&bkt_ms) {
@@ -2685,10 +3410,17 @@ impl<'a> ProjectionAccumulator<'a> {
                         out.extend_from_slice(b",\"capture_v1\":");
                         out.extend_from_slice(format_u64_stack(acc.capture_v1 as u64, &mut nbuf));
                         out.extend_from_slice(b",\"semantic_version\":");
-                        out.extend_from_slice(format_u64_stack(
-                            self.cfg.assets.semantic_version as u64,
-                            &mut nbuf,
-                        ));
+                        out.extend_from_slice(format_u64_stack(assets_ver as u64, &mut nbuf));
+                        if self.emit_weighted {
+                            out.extend_from_slice(b",\"w_requests\":");
+                            write_pydantic_float(out, acc.w_requests);
+                            out.extend_from_slice(b",\"w_bytes\":");
+                            write_pydantic_float(out, acc.w_bytes);
+                            out.extend_from_slice(b",\"w_missing_ttl\":");
+                            write_pydantic_float(out, acc.w_missing_ttl);
+                            out.extend_from_slice(b",\"w_missing_encoding\":");
+                            write_pydantic_float(out, acc.w_missing_encoding);
+                        }
                         out.push(b'}');
                     }
                     if let Some(ref uuid_rb) = uuid_opt {
@@ -2705,6 +3437,12 @@ impl<'a> ProjectionAccumulator<'a> {
                         rb.extend_from_slice(&acc.missing_encoding.to_le_bytes());
                         rb.extend_from_slice(&acc.capture_v1.to_le_bytes());
                         rb.push(assets_ver_u8);
+                        if self.emit_weighted {
+                            write_rb_f64(&mut rb, acc.w_requests)?;
+                            write_rb_f64(&mut rb, acc.w_bytes)?;
+                            write_rb_f64(&mut rb, acc.w_missing_ttl)?;
+                            write_rb_f64(&mut rb, acc.w_missing_encoding)?;
+                        }
                         rb.extend_from_slice(uuid_rb);
                         rb.push(2u8);
 
@@ -2721,10 +3459,13 @@ impl<'a> ProjectionAccumulator<'a> {
                             d.u64_field("missing_encoding", acc.missing_encoding);
                             d.u64_field("missing_ttl", acc.missing_ttl);
                             d.u64_field("requests", acc.requests);
-                            d.u64_field(
-                                "semantic_version",
-                                self.cfg.assets.semantic_version as u64,
-                            );
+                            d.u64_field("semantic_version", assets_ver as u64);
+                            if self.emit_weighted {
+                                d.f64_field("w_bytes", acc.w_bytes);
+                                d.f64_field("w_missing_encoding", acc.w_missing_encoding);
+                                d.f64_field("w_missing_ttl", acc.w_missing_ttl);
+                                d.f64_field("w_requests", acc.w_requests);
+                            }
                             d.end_row();
                         }
                         row_count += 1;
@@ -2733,7 +3474,7 @@ impl<'a> ProjectionAccumulator<'a> {
                     }
                 }
                 if let Some(d) = dw {
-                    if let Some(res) = finalize_derived_output(
+                    if let Some(res) = finalize_derived_output_weighted(
                         "assets_dims",
                         d,
                         rb,
@@ -2742,6 +3483,7 @@ impl<'a> ProjectionAccumulator<'a> {
                         max_ms,
                         None,
                         zstd_level,
+                        self.emit_weighted,
                     )? {
                         outputs.push(res);
                     }
@@ -2787,10 +3529,17 @@ impl<'a> ProjectionAccumulator<'a> {
                         out.extend_from_slice(b",\"ttl_count\":");
                         out.extend_from_slice(format_u64_stack(acc.ttl_count, &mut nbuf));
                         out.extend_from_slice(b",\"semantic_version\":");
-                        out.extend_from_slice(format_u64_stack(
-                            self.cfg.assets.semantic_version as u64,
-                            &mut nbuf,
-                        ));
+                        out.extend_from_slice(format_u64_stack(assets_ver as u64, &mut nbuf));
+                        if self.emit_weighted {
+                            out.extend_from_slice(b",\"w_requests\":");
+                            write_pydantic_float(out, acc.w_requests);
+                            out.extend_from_slice(b",\"w_bytes\":");
+                            write_pydantic_float(out, acc.w_bytes);
+                            out.extend_from_slice(b",\"w_ttl_sum\":");
+                            write_pydantic_float(out, acc.w_ttl_sum);
+                            out.extend_from_slice(b",\"w_ttl_count\":");
+                            write_pydantic_float(out, acc.w_ttl_count);
+                        }
                         out.push(b'}');
                     }
                     if let Some(ref uuid_rb) = uuid_opt {
@@ -2810,6 +3559,12 @@ impl<'a> ProjectionAccumulator<'a> {
                         write_rb_f64(&mut rb, acc.ttl_sum)?;
                         rb.extend_from_slice(&acc.ttl_count.to_le_bytes());
                         rb.push(assets_ver_u8);
+                        if self.emit_weighted {
+                            write_rb_f64(&mut rb, acc.w_requests)?;
+                            write_rb_f64(&mut rb, acc.w_bytes)?;
+                            write_rb_f64(&mut rb, acc.w_ttl_sum)?;
+                            write_rb_f64(&mut rb, acc.w_ttl_count)?;
+                        }
                         rb.extend_from_slice(uuid_rb);
                         rb.push(2u8);
 
@@ -2820,14 +3575,17 @@ impl<'a> ProjectionAccumulator<'a> {
                             d.u64_field("bytes", acc.bytes);
                             d.str_field("kind", kind);
                             d.u64_field("requests", acc.requests);
-                            d.u64_field(
-                                "semantic_version",
-                                self.cfg.assets.semantic_version as u64,
-                            );
+                            d.u64_field("semantic_version", assets_ver as u64);
                             d.i64_field("status", *status as i64);
                             d.u64_field("ttl_count", acc.ttl_count);
                             d.f64_field("ttl_sum", acc.ttl_sum);
                             d.str_field("url", url);
+                            if self.emit_weighted {
+                                d.f64_field("w_bytes", acc.w_bytes);
+                                d.f64_field("w_requests", acc.w_requests);
+                                d.f64_field("w_ttl_count", acc.w_ttl_count);
+                                d.f64_field("w_ttl_sum", acc.w_ttl_sum);
+                            }
                             d.end_row();
                         }
                         row_count += 1;
@@ -2836,7 +3594,7 @@ impl<'a> ProjectionAccumulator<'a> {
                     }
                 }
                 if let Some(d) = dw {
-                    if let Some(res) = finalize_derived_output(
+                    if let Some(res) = finalize_derived_output_weighted(
                         "assets_hotspots",
                         d,
                         rb,
@@ -2845,6 +3603,7 @@ impl<'a> ProjectionAccumulator<'a> {
                         max_ms,
                         None,
                         zstd_level,
+                        self.emit_weighted,
                     )? {
                         outputs.push(res);
                     }
@@ -2867,6 +3626,7 @@ fn write_dim_count_row(
     val: &str,
     bkt_iso: &str,
     count: u64,
+    w_count: Option<f64>,
     nbuf: &mut [u8; 20],
 ) {
     out.extend_from_slice(b"{\"dimension\":");
@@ -2877,6 +3637,10 @@ fn write_dim_count_row(
     write_json_str(out, bkt_iso);
     out.extend_from_slice(b",\"count\":");
     out.extend_from_slice(format_u64_stack(count, nbuf));
+    if let Some(wc) = w_count {
+        out.extend_from_slice(b",\"w_count\":");
+        write_pydantic_float(out, wc);
+    }
     out.push(b'}');
 }
 

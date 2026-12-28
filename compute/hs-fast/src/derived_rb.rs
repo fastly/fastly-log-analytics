@@ -146,6 +146,7 @@ pub(crate) struct DerivedRbOutput {
     pub(crate) min_ts_ms: i64,
     pub(crate) max_ts_ms: i64,
     pub(crate) touched_hours_ms: Option<Vec<i64>>,
+    pub(crate) weighted: bool,
 }
 
 impl DerivedRbOutput {
@@ -174,6 +175,9 @@ impl DerivedRbOutput {
             }
             out.push(b']');
         }
+        if self.weighted {
+            out.extend_from_slice(b",\"weighted\":true");
+        }
         out.push(b'}');
     }
 }
@@ -189,6 +193,31 @@ pub(crate) fn finalize_derived_output(
     touched_hours_ms: Option<Vec<i64>>,
     zstd_level: i32,
 ) -> Result<Option<DerivedRbOutput>, &'static str> {
+    finalize_derived_output_weighted(
+        domain,
+        digest_writer,
+        rb,
+        row_count,
+        min_ts_ms,
+        max_ts_ms,
+        touched_hours_ms,
+        zstd_level,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_derived_output_weighted(
+    domain: &'static str,
+    digest_writer: DigestWriter,
+    rb: Vec<u8>,
+    row_count: usize,
+    min_ts_ms: i64,
+    max_ts_ms: i64,
+    touched_hours_ms: Option<Vec<i64>>,
+    zstd_level: i32,
+    weighted: bool,
+) -> Result<Option<DerivedRbOutput>, &'static str> {
     if row_count == 0 {
         return Ok(None);
     }
@@ -203,6 +232,7 @@ pub(crate) fn finalize_derived_output(
         min_ts_ms,
         max_ts_ms,
         touched_hours_ms,
+        weighted,
     }))
 }
 
@@ -255,6 +285,26 @@ pub(crate) fn write_rb_map_u16_u64(out: &mut Vec<u8>, map: &AHashMap<u16, u64>) 
         out.extend_from_slice(&k.to_le_bytes());
         out.extend_from_slice(&v.to_le_bytes());
     }
+}
+
+#[inline]
+pub(crate) fn write_rb_map_u16_f64(
+    out: &mut Vec<u8>,
+    map: &AHashMap<u16, f64>,
+) -> Result<(), &'static str> {
+    write_varuint(out, map.len());
+    if map.is_empty() {
+        return Ok(());
+    }
+    let mut pairs: Vec<(u16, f64)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+    if pairs.len() > 1 {
+        pairs.sort_unstable_by_key(|&(k, _)| k);
+    }
+    for (k, v) in pairs {
+        out.extend_from_slice(&k.to_le_bytes());
+        write_rb_f64(out, v)?;
+    }
+    Ok(())
 }
 
 /// Shared UInt16 log-bucket slot (0 for <= 0, else clamp(floor(ln(v/100)/ln(600000)*672)+256, 1, 2047)).
@@ -433,6 +483,29 @@ impl DigestWriter {
                 self.buf.extend_from_slice(b"\":");
                 self.buf
                     .extend_from_slice(format_u64_stack(v, &mut self.nbuf));
+            }
+        }
+        self.buf.push(b'}');
+    }
+
+    #[inline]
+    pub(crate) fn map_u16_f64_field(&mut self, key: &str, map: &AHashMap<u16, f64>) {
+        self.write_key(key);
+        self.buf.push(b'{');
+        if !map.is_empty() {
+            let mut pairs: Vec<(u16, f64)> = map.iter().map(|(&k, &v)| (k, v)).collect();
+            if pairs.len() > 1 {
+                pairs.sort_unstable_by_key(|&(k, _)| k);
+            }
+            for (i, (k, v)) in pairs.into_iter().enumerate() {
+                if i > 0 {
+                    self.buf.push(b',');
+                }
+                self.buf.push(b'"');
+                self.buf
+                    .extend_from_slice(format_u64_stack(k as u64, &mut self.nbuf));
+                self.buf.extend_from_slice(b"\":");
+                write_pydantic_float(&mut self.buf, v);
             }
         }
         self.buf.push(b'}');
@@ -693,5 +766,33 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn map_u16_f64_sorts_keys_and_rejects_non_finite() {
+        let mut m = AHashMap::new();
+        m.insert(20u16, 1.5);
+        m.insert(5u16, 4.0);
+        let mut rb = Vec::new();
+        write_rb_map_u16_f64(&mut rb, &m).unwrap();
+        assert_eq!(rb.len(), 1 + 2 * (2 + 8));
+        assert_eq!(rb[0], 2);
+        assert_eq!(u16::from_le_bytes(rb[1..3].try_into().unwrap()), 5);
+        assert_eq!(f64::from_le_bytes(rb[3..11].try_into().unwrap()), 4.0);
+        assert_eq!(u16::from_le_bytes(rb[11..13].try_into().unwrap()), 20);
+        assert_eq!(f64::from_le_bytes(rb[13..21].try_into().unwrap()), 1.5);
+
+        let mut bad = AHashMap::new();
+        bad.insert(1u16, f64::NAN);
+        assert!(write_rb_map_u16_f64(&mut Vec::new(), &bad).is_err());
+
+        let mut dw = DigestWriter::new();
+        dw.begin_row();
+        dw.map_u16_f64_field("w_hist", &m);
+        dw.end_row();
+        assert_eq!(
+            std::str::from_utf8(&dw.buf).unwrap(),
+            r#"{"w_hist":{"5":4.0,"20":1.5}}"#
+        );
     }
 }

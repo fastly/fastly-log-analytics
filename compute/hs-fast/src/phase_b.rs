@@ -2638,7 +2638,8 @@ fn encode_prepared_row_to_rb(
                 .map(OwnedFieldVal::as_str)
                 .unwrap_or(""),
         };
-        sacc.push_row(client_ip, ja4, effective_event_ms);
+        let row_weight = crate::projections::request_sample_weight(row);
+        sacc.push_row(client_ip, ja4, effective_event_ms, row_weight);
     }
 
     if let Some(v2) = rb_v2 {
@@ -2799,6 +2800,8 @@ pub(crate) fn finalize_request_batch(
     let emit_value_rollup = emit_derived_rb && (flags & FINALIZE_FLAG_EMIT_VALUE_ROLLUP) != 0;
     let emit_cmcd_rollup = emit_derived_rb && (flags & FINALIZE_FLAG_EMIT_CMCD_ROLLUP) != 0;
     let emit_session_rollup = emit_derived_rb && (flags & FINALIZE_FLAG_EMIT_SESSION_ROLLUP) != 0;
+    let emit_weighted_rollups =
+        emit_projections && (flags & crate::FINALIZE_FLAG_EMIT_WEIGHTED_ROLLUPS) != 0;
     if emit_v2 && handle.promoted_v2_types.len() != handle.n_promoted {
         return Err("missing_v2_types");
     }
@@ -2858,6 +2861,7 @@ pub(crate) fn finalize_request_batch(
             total_rows,
             emit_assets_rollup,
             network_v2,
+            emit_weighted_rollups,
         )?)
     } else {
         None
@@ -2867,7 +2871,7 @@ pub(crate) fn finalize_request_batch(
             .projection_config
             .as_ref()
             .ok_or("missing_projection_config")?;
-        Some(ValueRollupAccumulator::new(cfg))
+        Some(ValueRollupAccumulator::new(cfg, emit_weighted_rollups))
     } else {
         None
     };
@@ -2875,10 +2879,11 @@ pub(crate) fn finalize_request_batch(
         && (derived_uuids.contains_key("cmcd_summary")
             || derived_uuids.contains_key("cmcd_dims")
             || derived_uuids.contains_key("cmcd_session_minute"));
-    let mut cmcd_rollup_acc = want_cmcd_rollup.then(CmcdRollupAccumulator::new);
+    let mut cmcd_rollup_acc =
+        want_cmcd_rollup.then(|| CmcdRollupAccumulator::new(emit_weighted_rollups));
     let mut session_rollup_acc = (emit_session_rollup
         && derived_uuids.contains_key("session_gap_buckets"))
-    .then(SessionRollupAccumulator::new);
+    .then(|| SessionRollupAccumulator::new(emit_weighted_rollups));
 
     let mut chunk_rb = Vec::with_capacity(chunk_limit.min(total_rows * 640 + 1024));
     let mut chunk_row_count: usize = 0;
