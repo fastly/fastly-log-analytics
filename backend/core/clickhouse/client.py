@@ -1307,6 +1307,10 @@ class ClickHouseClient:
             from backend.high_scale.session_settled_rollup import mark_session_batch_buckets_dirty
 
             mark_session_batch_buckets_dirty(self, table, batch_id)
+        elif table == "network_minute_dimensions":
+            from backend.high_scale.network_hourly_rollup import mark_network_batch_hours_dirty
+
+            mark_network_batch_hours_dirty(self, table, batch_id)
         failure: ClickHouseError | None = None
         for target in (table, *_batch_derived_tables(table)):
             try:

@@ -100,6 +100,7 @@ def _run_hourly_rollup_seal(service_id: str) -> None:
         )
     _seal_insight_hourly_rollup(client, service_id)
     _seal_session_settled_rollup(client, service_id)
+    _seal_network_hourly_rollup(client, service_id)
 
 
 def _seal_insight_hourly_rollup(client: object, service_id: str) -> None:
@@ -157,6 +158,30 @@ def _seal_session_settled_rollup(client: object, service_id: str) -> None:
             )
     except Exception as exc:
         logger.warning("[hourly_rollup_seal] %s: session settled rollup seal failed: %s", service_id, exc)
+
+
+def _seal_network_hourly_rollup(client: object, service_id: str) -> None:
+    try:
+        from backend.high_scale.network_hourly_rollup import backfill_network_hours
+
+        net_report = backfill_network_hours(
+            client,  # type: ignore[arg-type]
+            service_id,
+            days=1,
+            max_hours=4,
+            apply=True,
+        )
+        if net_report.rebuilt or net_report.aborted:
+            logger.info(
+                "[hourly_rollup_seal] %s: network sealed=%d rebuilt=%d open=%d aborted=%d",
+                service_id,
+                len(net_report.sealed),
+                len(net_report.rebuilt),
+                len(net_report.open_or_unpublished),
+                len(net_report.aborted),
+            )
+    except Exception as exc:
+        logger.warning("[hourly_rollup_seal] %s: network hourly rollup seal failed: %s", service_id, exc)
 
 
 __all__ = [

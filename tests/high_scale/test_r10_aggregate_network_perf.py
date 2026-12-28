@@ -616,11 +616,9 @@ def _build_dim_rows(events: list[dict[str, Any]], *, sem_ver_by_minute: dict[int
 
 
 def _seed_network_db(db: Any, events: list[dict[str, Any]], *, dim_rows: list[dict[str, Any]], ea: int) -> None:
-    net_ddl = re.sub(
-        r"ReplicatedMergeTree\([^)]+\)",
-        "MergeTree()",
-        (_SQL_DIR / "network_schema.sql").read_text(encoding="utf-8"),
-    )
+    from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+
+    net_ddl = prepare_schema_sql((_SQL_DIR / "network_schema.sql").read_text(encoding="utf-8"), replicated=False)
     db.query(
         f"SET max_threads=1; SET session_timezone='UTC'; SET date_time_input_format='best_effort'; SET enable_analyzer={ea}"
     )

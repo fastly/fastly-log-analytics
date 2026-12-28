@@ -38,6 +38,12 @@ from backend.high_scale._common import (
     build_clickhouse_filters as _build_clickhouse_filters,
 )
 from backend.high_scale._common import (
+    f64_key_to_val_expr as _f64_key_to_val_expr,
+)
+from backend.high_scale._common import (
+    f64_order_key_expr as _f64_order_key_expr,
+)
+from backend.high_scale._common import (
     finite_float as _finite_float,
 )
 from backend.high_scale._common import (
@@ -54,12 +60,6 @@ from backend.high_scale.network_hourly_rollup import (
     NETWORK_HOURLY_V1_DIRTY_TABLE,
     NETWORK_HOURLY_V1_MARKER_TABLE,
     NETWORK_HOURLY_V1_TABLE,
-)
-from backend.high_scale.network_hourly_rollup import (
-    f64_key_to_val_expr as _f64_key_to_val_expr,
-)
-from backend.high_scale.network_hourly_rollup import (
-    f64_order_key_expr as _f64_order_key_expr,
 )
 from backend.high_scale.origin import (
     _gated_col_expr,

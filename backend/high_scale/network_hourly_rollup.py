@@ -24,6 +24,8 @@ from typing import Any, Protocol
 
 from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.high_scale._common import (
+    f64_key_to_val_expr,
+    f64_order_key_expr,
     visible_publication_fence_sql,
     visible_rollup_publication_fence_sql,
 )
@@ -65,7 +67,6 @@ _MIN_SEMANTIC_VERSION = 2
 _WEIGHTED_SEMANTIC_VERSION = 3
 # Keep superseded generations briefly so a concurrent slower reader with a pinned marker cannot lose its slice.
 _STALE_GEN_GRACE_MS = 10 * 60 * 1000
-_F64_SIGN_BIT = "toUInt64(9223372036854775808)"
 
 _SKETCH_COLS: tuple[str, ...] = ("tcp_rtt", "ttfb", "rtt_min", "rtt_cong", "rtt_var", "throughput")
 _ADDITIVE_INT_COLS: tuple[str, ...] = (
@@ -90,23 +91,6 @@ _ADDITIVE_NULLABLE_FLOAT_COLS: tuple[str, ...] = ("tcp_rtt_sum", "ploss_sum")
 class _RollupClient(Protocol):
     def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]: ...
     def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> object: ...
-
-
-def f64_order_key_expr(val_expr: str) -> str:
-    """Bijective order-preserving Float64 -> UInt64 key (normalizing -0.0 to +0.0) without log/bounds lookups."""
-    bits = f"reinterpretAsUInt64({val_expr})"
-    return (
-        f"if({val_expr} == 0.0, {_F64_SIGN_BIT}, "
-        f"if(bitAnd({bits}, {_F64_SIGN_BIT}) != 0, bitNot({bits}), bitXor({bits}, {_F64_SIGN_BIT})))"
-    )
-
-
-def f64_key_to_val_expr(key_expr: str) -> str:
-    """Inverse of ``f64_order_key_expr`` back to ``Float64``."""
-    return (
-        f"reinterpretAsFloat64(if(bitAnd({key_expr}, {_F64_SIGN_BIT}) != 0, "
-        f"bitXor({key_expr}, {_F64_SIGN_BIT}), bitNot({key_expr})))"
-    )
 
 
 def _resolved_col(col: str, *, is_float: bool = False) -> str:
@@ -637,6 +621,7 @@ def backfill_network_hours(
     now: datetime | None = None,
     settle_grace_seconds: int = DEFAULT_SETTLE_GRACE_SECONDS,
     verify_clean: bool = False,
+    max_hours: int | None = None,
 ) -> NetworkBackfillReport:
     """Audit (and with ``apply=True`` populate) ``network_hourly_dimensions_v1`` for one service."""
     _validate_service_id(service_id)
@@ -648,7 +633,10 @@ def backfill_network_hours(
         if candidate_hours
         else frozenset()
     )
+    attempted = 0
     for hour in candidate_hours:
+        if max_hours is not None and attempted >= max_hours:
+            break
         try:
             if not _within_source_ttl(hour, current):
                 marker = get_network_hour_marker(client, service_id, hour)
@@ -669,6 +657,7 @@ def backfill_network_hours(
                 report.open_or_unpublished.append(hour)
                 continue
             if apply:
+                attempted += 1
                 res = build_network_hour(
                     client,
                     service_id,

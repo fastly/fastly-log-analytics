@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import threading
 from collections import defaultdict
 from concurrent.futures import Future
@@ -76,13 +75,9 @@ def _pcts(values: list[float], qs: tuple[float, ...]) -> tuple[float | None, ...
 
 
 def _standalone_network_ddl() -> str:
-    sql = (_SCHEMA_DIR / "network_schema.sql").read_text()
-    sql = re.sub(
-        r"ReplicatedMergeTree\([^)]+\)",
-        "MergeTree()",
-        sql,
-    )
-    return sql
+    from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+
+    return prepare_schema_sql((_SCHEMA_DIR / "network_schema.sql").read_text(), replicated=False)
 
 
 def _build_v2_dim_rows(events: list[dict[str, Any]], *, batch_id: str, sem_ver: int = 2) -> list[dict[str, Any]]:
