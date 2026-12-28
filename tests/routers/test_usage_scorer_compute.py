@@ -270,3 +270,27 @@ def test_logged_scorer_hours_counts_only_preflighted_visible_rows(monkeypatch):
         "start_time": datetime.fromtimestamp(HOUR0, UTC),
         "end_time": datetime.fromtimestamp(HOUR1 + 3600, UTC),
     }
+
+
+@pytest.mark.no_postgres
+def test_logged_scorer_hours_uses_request_facts_v2_and_matching_fence(monkeypatch):
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    executed = []
+
+    class FakeClient:
+        def execute(self, sql, params):
+            executed.append((sql, params))
+            return [{"hour": HOUR0, "requests": 11}]
+
+    class Registry:
+        def resolve(self, _sid):
+            return type("HS", (), {"client": FakeClient()})()
+
+    monkeypatch.setattr(usage, "get_high_scale_service_registry", lambda: Registry())
+
+    assert usage._logged_scorer_hours("svc-logging", HOUR0, HOUR1) == [(HOUR0, 11)]
+    sql, _ = executed[0]
+    assert "FROM request_facts_v2 " in sql
+    assert "isNotNull(`_cf_edge_score`)" in sql
+    assert "publication_state='visible'" not in sql
+    assert "batch_id IN (SELECT batch_id FROM high_scale_batch_publications" in sql

@@ -382,3 +382,49 @@ def test_usage_compute_endpoint_and_optional_cloud_models(monkeypatch):
 
     prefill = PrefillResponse(cloud_measured=CloudMeasuredEstimate(inputs={"requestsPerDay": 100}))
     assert prefill.cloud_measured is not None
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("v2_facts", [False, True])
+def test_prefill_edge_ratio_uses_request_aggregates_and_matching_v2_fence(monkeypatch, v2_facts):
+    if v2_facts:
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    else:
+        monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+    monkeypatch.delenv("HIGH_SCALE_AGG_V2_READ", raising=False)
+    usage._EDGE_RATIO_CACHE.clear()
+    executed: list[tuple[str, dict]] = []
+
+    class _Client:
+        enable_hourly_rollups = True
+
+        def execute(self, sql, params):
+            executed.append((sql, dict(params)))
+            return [{"edge_ratio": 75.5}]
+
+    source = config.config_to_source({"service_id": "svc-edge-ratio", "active_log_field_ids": ["edge"]})
+    monkeypatch.setattr(usage, "_compute_prefill_rates", lambda *a, **kw: ({}, {}))
+    monkeypatch.setattr(usage, "_compute_prefill_metadata_averages", lambda *a, **kw: (None, None))
+    monkeypatch.setattr(usage, "get_fastly_api_key", lambda *a: None)
+    monkeypatch.setattr(usage, "api_key_or_mock", lambda key: key)
+    monkeypatch.setattr(config, "get_status", lambda *a: {})
+    monkeypatch.setattr(
+        usage,
+        "get_high_scale_service_registry",
+        lambda: type("R", (), {"resolve": lambda self, _sid: type("HS", (), {"client": _Client()})()})(),
+    )
+
+    result = asyncio.run(usage.prefill(source))
+    assert result.edge_ratio == 75.5
+    assert len(executed) == 1
+    sql, params = executed[0]
+    assert "request_aggregates_1h_v2" in sql
+    assert "dimension = 'edge'" in sql
+    assert "h_start" in params and "h_end" in params
+    if v2_facts:
+        assert "FROM request_facts_v2 " in sql
+        assert "`_cf_edge`" in sql
+        assert "FROM request_facts " not in sql
+    else:
+        assert "FROM request_facts " in sql
+        assert "publication_state='visible'" in sql

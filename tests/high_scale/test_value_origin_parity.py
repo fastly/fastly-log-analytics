@@ -1762,7 +1762,8 @@ def test_value_summary_parallelizes_waf_signals_and_bots_followups(
         ("2026-11-24T16:00:00Z", "2026-11-24T18:00:00Z", {}, False, "hourly"),
         ("2026-11-24T16:15:00Z", "2026-11-24T19:30:00Z", {}, True, "hourly_edge"),
         ("2026-11-24T16:00:00Z", "2026-11-24T17:00:00Z", {}, True, "agg_direct"),
-        ("2026-11-24T16:00:15Z", "2026-11-24T18:00:00Z", {}, False, "facts"),
+        ("2026-11-24T16:00:15Z", "2026-11-24T18:00:00Z", {}, False, "mixed"),
+        ("2026-11-24T16:00:15Z", "2026-11-24T16:00:45Z", {}, False, "facts"),
         (
             "2026-11-24T16:00:00Z",
             "2026-11-24T18:00:00Z",
@@ -1836,7 +1837,7 @@ def test_value_summary_followup_rollup_routing_and_v2_read(
     assert res.bots is not None and res.bots.top_bots[0].count == 5
 
     timings = {t["section"]: t for t in res.section_timings}
-    expected_src = "fact" if mode == "facts" else "projection"
+    expected_src = "fact" if mode == "facts" else ("mixed" if mode == "mixed" else "projection")
     assert timings["value_summary.security_top_signals"]["source"] == expected_src
     assert timings["value_summary.bot_uas"]["source"] == expected_src
 
@@ -1862,7 +1863,17 @@ def test_value_summary_followup_rollup_routing_and_v2_read(
             assert "value != ''" in sql
             assert "publication_state='visible'" in sql
             assert "domain='request_aggregate'" in sql
-            assert "toStartOfMinute({start:DateTime64(3)})" in sql
+            assert "bucket_start >= {start:DateTime64(3)}" in sql
+            assert "toStartOfMinute(" not in sql
+        elif mode == "mixed":
+            assert "toStartOfMinute(" not in sql
+            assert "UNION ALL" in sql
+            assert f"FROM {expected_agg} " in sql
+            assert "FROM request_facts " in sql
+            assert q_params["start"] == datetime(2026, 11, 24, 16, 1, 0, tzinfo=UTC)
+            assert q_params["end"] == datetime(2026, 11, 24, 18, 0, 0, tzinfo=UTC)
+            assert q_params["edge_0_s"] == datetime(2026, 11, 24, 16, 0, 15, tzinfo=UTC)
+            assert q_params["edge_0_e"] == datetime(2026, 11, 24, 16, 1, 0, tzinfo=UTC)
         else:
             assert "FROM request_facts " in sql
             assert "request_aggregates" not in sql

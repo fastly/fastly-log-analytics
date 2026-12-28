@@ -14,6 +14,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from backend.config import get_fastly_api_key
 from backend.core.clickhouse import get_clickhouse_client
+from backend.core.clickhouse.constants import (
+    REQUEST_FACTS_V2_TABLE,
+    request_aggregates_read_table,
+    request_facts_read_table,
+)
 from backend.core.fastly.client import FASTLY_LOG_FIELDS, api_key_or_mock
 from backend.core.fos_client import _get_fos_client
 from backend.core.request_context import get_source, require_admin
@@ -556,14 +561,100 @@ async def prefill(source: dict[str, Any] = Depends(get_source)) -> PrefillRespon
             client = hs_service.client if hs_service is not None else get_clickhouse_client()
             if client is None:
                 return None
-            fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
-            start_time = now - timedelta(days=7)
+            start_dt = (
+                (now - timedelta(days=7)).astimezone(UTC)
+                if now.tzinfo
+                else (now - timedelta(days=7)).replace(tzinfo=UTC)
+            )
+            end_dt = now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
+            from backend.high_scale.aggregate_query import (
+                _hourly_rollup_clean_pairs_sql,
+                _hourly_rollup_v2_sql,
+                can_use_hourly_rollup,
+                hourly_rollup_params,
+            )
+            from backend.high_scale.value_rollup import split_minute_window
+
+            agg_table = request_aggregates_read_table()
+            fact_table = request_facts_read_table()
+            agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
+            fact_fence = visible_publication_fence_sql(
+                "request", client=client, service_id=service_id, table=fact_table
+            )
+            int_start, int_end, edges = split_minute_window(start_dt, end_dt)
+            agg_select = (
+                "sumIf(request_count, lower(value) IN ('true', '1')) AS edge_true, "
+                "sumIf(request_count, lower(value) IN ('true', '1', 'false', '0')) AS edge_obs"
+            )
+            params: dict[str, Any] = {"service_id": service_id}
+            union_parts: list[str] = []
+            cte_prefix = ""
+            if int_start < int_end:
+                hourly_bounds = can_use_hourly_rollup(client, "request", int_start, int_end)
+                if hourly_bounds is not None:
+                    h_start, h_end = hourly_bounds
+                    params.update(hourly_rollup_params(h_start, h_end))
+                    cte_prefix = f"WITH _clean_pairs AS ({_hourly_rollup_clean_pairs_sql()}) "
+                    union_parts.append(
+                        _hourly_rollup_v2_sql(
+                            select=agg_select,
+                            where="dimension = 'edge'",
+                            clean_pairs_sql="SELECT bucket_start, max_generation FROM _clean_pairs",
+                            clean_hours_sql="SELECT bucket_start FROM _clean_pairs",
+                        )
+                    )
+                    agg_edge_clauses: list[str] = []
+                    if int_start < h_start:
+                        params["agg_l_s"] = int_start
+                        params["agg_l_e"] = h_start
+                        agg_edge_clauses.append(
+                            "(bucket_start >= {agg_l_s:DateTime64(3)} AND bucket_start < {agg_l_e:DateTime64(3)})"
+                        )
+                    if h_end < int_end:
+                        params["agg_r_s"] = h_end
+                        params["agg_r_e"] = int_end
+                        agg_edge_clauses.append(
+                            "(bucket_start >= {agg_r_s:DateTime64(3)} AND bucket_start < {agg_r_e:DateTime64(3)})"
+                        )
+                    if agg_edge_clauses:
+                        union_parts.append(
+                            f"SELECT {agg_select} FROM {agg_table} "
+                            f"WHERE service_id={{service_id:String}} AND dimension = 'edge' "
+                            f"AND ({' OR '.join(agg_edge_clauses)}) AND {agg_fence}"
+                        )
+                else:
+                    params["int_start"] = int_start
+                    params["int_end"] = int_end
+                    union_parts.append(
+                        f"SELECT {agg_select} FROM {agg_table} "
+                        "WHERE service_id={service_id:String} AND dimension = 'edge' "
+                        "AND bucket_start >= {int_start:DateTime64(3)} AND bucket_start < {int_end:DateTime64(3)} "
+                        f"AND {agg_fence}"
+                    )
+            if edges:
+                edge_preds: list[str] = []
+                for idx, (lo, hi) in enumerate(edges):
+                    params[f"edge_{idx}_s"] = lo
+                    params[f"edge_{idx}_e"] = hi
+                    edge_preds.append(
+                        f"(event_timestamp >= {{edge_{idx}_s:DateTime64(3)}} "
+                        f"AND event_timestamp < {{edge_{idx}_e:DateTime64(3)}})"
+                    )
+                if fact_table == REQUEST_FACTS_V2_TABLE:
+                    edge_true_expr = "ifNull(`_cf_edge` = 1, 0)"
+                    edge_obs_expr = "isNotNull(`_cf_edge`)"
+                else:
+                    edge_true_expr = "lower(custom_fields['edge']) IN ('true', '1')"
+                    edge_obs_expr = "lower(custom_fields['edge']) IN ('true', '1', 'false', '0')"
+                union_parts.append(
+                    f"SELECT toUInt64(countIf({edge_true_expr})) AS edge_true, "
+                    f"toUInt64(countIf({edge_obs_expr})) AS edge_obs FROM {fact_table} "
+                    f"WHERE service_id={{service_id:String}} AND ({' OR '.join(edge_preds)}) AND {fact_fence}"
+                )
             rows = client.execute(
-                f"SELECT countIf(lower(custom_fields['edge']) IN ('true', '1')) * 100.0 "
-                f"/ nullIf(countIf(lower(custom_fields['edge']) IN ('true', '1', 'false', '0')), 0) AS edge_ratio "
-                f"FROM request_facts WHERE service_id={{service_id:String}} "
-                f"AND event_timestamp >= {{start_time:DateTime64(3, 'UTC')}} AND {fence}",
-                {"service_id": service_id, "start_time": start_time},
+                f"{cte_prefix}SELECT sum(edge_true) * 100.0 / nullIf(sum(edge_obs), 0) AS edge_ratio "
+                f"FROM ({' UNION ALL '.join(union_parts)})",
+                params,
             )
             if rows and rows[0].get("edge_ratio") is not None:
                 val = round(float(rows[0]["edge_ratio"]), 2)
@@ -2082,13 +2173,19 @@ def _logged_scorer_hours(service_id: str, start_epoch: int, end_epoch: int) -> l
     client = hs_service.client if hs_service is not None else get_clickhouse_client()
     if client is None:
         raise RuntimeError("ClickHouse client unavailable")
-    fence = visible_publication_fence_sql("request", client=client, service_id=service_id)
+    table = request_facts_read_table()
+    fence = visible_publication_fence_sql("request", client=client, service_id=service_id, table=table)
+    score_pred = (
+        "isNotNull(`_cf_edge_score`)"
+        if table == REQUEST_FACTS_V2_TABLE
+        else "isNotNull(toFloat64OrNull(nullIf(custom_fields['edge_score'], '')))"
+    )
     rows = client.execute(
         "SELECT toUnixTimestamp(toStartOfHour(event_timestamp)) AS hour, count() AS requests "
-        "FROM request_facts WHERE service_id = {service_id:String} "
+        f"FROM {table} WHERE service_id = {{service_id:String}} "
         "AND event_timestamp >= {start_time:DateTime64(3, 'UTC')} "
         "AND event_timestamp < {end_time:DateTime64(3, 'UTC')} "
-        "AND isNotNull(toFloat64OrNull(nullIf(custom_fields['edge_score'], ''))) "
+        f"AND {score_pred} "
         f"AND {fence} GROUP BY hour ORDER BY hour",
         {
             "service_id": service_id,

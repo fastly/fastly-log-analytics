@@ -157,10 +157,11 @@ def test_security_rollup_routing_and_gating(monkeypatch: pytest.MonkeyPatch) -> 
         assert "FROM request_facts" in vb_sql
         assert "FROM request_aggregates " in rollup_sql
 
-    # 5. Filtered and partial-minute windows keep all 4 on request_facts.
+    # 5. Filtered windows and sub-minute windows with no whole interior minute stay on request_facts;
+    # partial-minute windows with a whole interior split rollup + raw sub-minute edges.
     for req_filters, s_time, e_time in (
         ({"country": {"mode": "include", "values": ["US"]}}, start_1h, end_1h),
-        ({}, "2026-12-20T01:00:15Z", "2026-12-20T02:00:45Z"),
+        ({}, "2026-12-20T01:00:15Z", "2026-12-20T01:00:45Z"),
     ):
         _clear_caches()
         client = _RecordingRealClient()
@@ -178,6 +179,29 @@ def test_security_rollup_routing_and_gating(monkeypatch: pytest.MonkeyPatch) -> 
         ov_sql = fact_calls[0]
         assert "/* hs_security:overview_5in1 */" in ov_sql
         assert "tls_ciphers_sha" in ov_sql and "is_ipv6" in ov_sql and "p_type" in ov_sql
+
+    _clear_caches()
+    client = _RecordingRealClient()
+    hs_security.security_aggregates(
+        _service(client),
+        SimpleNamespace(filters={}, bucket_seconds=300),
+        "2026-12-20T01:00:15Z",
+        "2026-12-20T02:00:45Z",
+        sections={"fingerprint_coverage", "req_size_dist", "ipv6_adoption", "proxy_dist", "conn_reuse_dist"},
+    )
+    partial_rollup_sql, partial_params = next(
+        (sql, p) for sql, p in client.calls if "/* hs_security:security_agg_rollup */" in sql
+    )
+    assert "FROM request_aggregates " in partial_rollup_sql
+    assert "UNION ALL" in partial_rollup_sql
+    assert "FROM request_facts " in partial_rollup_sql
+    assert partial_params["int_start"] == datetime(2026, 12, 20, 1, 1, 0, tzinfo=UTC)
+    assert partial_params["int_end"] == datetime(2026, 12, 20, 2, 0, 0, tzinfo=UTC)
+    assert partial_params["edge_0_s"] == datetime(2026, 12, 20, 1, 0, 15, tzinfo=UTC)
+    assert partial_params["edge_0_e"] == datetime(2026, 12, 20, 1, 1, 0, tzinfo=UTC)
+    assert partial_params["edge_1_s"] == datetime(2026, 12, 20, 2, 0, 0, tzinfo=UTC)
+    assert partial_params["edge_1_e"] == datetime(2026, 12, 20, 2, 0, 45, tzinfo=UTC)
+    assert "toStartOfMinute(" not in partial_rollup_sql
 
     # 6. HIGH_SCALE_AGG_V2_READ=1 switches all 4 reads cleanly to request_aggregates_v2 with separate memo keys.
     _clear_caches()
@@ -575,3 +599,67 @@ def test_chdb_parity_facts_vs_aggregates_v1_and_v2(monkeypatch: pytest.MonkeyPat
         assert v2_3600[key] == v1_3600[key]
     assert v1_300["req_size_dist"]
     assert v1_300["conn_reuse_dist"]
+
+
+def test_security_projection_helpers_split_partial_minutes_without_leading_minute_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert "toStartOfMinute(" not in hs_security._NGWAF_PROJECTION_WHERE
+    assert "toStartOfMinute(" not in hs_security._UA_PROJECTION_WHERE
+    monkeypatch.setattr("backend.config.get_ngwaf_workspace_id", lambda _sid: "")
+    monkeypatch.delenv("HIGH_SCALE_AGG_V2_READ", raising=False)
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+
+    start_dt = datetime(2026, 12, 20, 1, 0, 15, tzinfo=UTC)
+    end_dt = datetime(2026, 12, 20, 1, 5, 45, tzinfo=UTC)
+    scope = hs_security._Scope(
+        service_id=_SERVICE_ID,
+        start=start_dt,
+        end=end_dt,
+        where="service_id={service_id:String} AND event_timestamp >= {start:DateTime64(3)} AND event_timestamp < {end:DateTime64(3)} AND 1=1",
+        params={"service_id": _SERVICE_ID, "start": start_dt, "end": end_dt},
+        filtered=False,
+    )
+
+    client = _RecordingRealClient()
+    svc = _service(client)
+    hs_security._ngwaf_summary(svc, scope)
+    hs_security._ngwaf_verified_bots_ts(svc, scope, 300)
+    hs_security._sec_combined_ngwaf(svc, scope, 300, None)
+    hs_security._wellknown_bots(svc, scope)
+    hs_security._hs_window_exceeds_exact_budget(client, _SERVICE_ID, start_dt, end_dt)
+    hs_security._top_bots(svc, scope, 10)
+
+    assert len(client.calls) >= 6
+    for sql, params in client.calls:
+        assert "toStartOfMinute(" not in sql
+        if "UNION ALL" in sql:
+            assert params["int_start"] == datetime(2026, 12, 20, 1, 1, 0, tzinfo=UTC)
+            assert params["int_end"] == datetime(2026, 12, 20, 1, 5, 0, tzinfo=UTC)
+            assert params["edge_0_s"] == start_dt
+            assert params["edge_0_e"] == datetime(2026, 12, 20, 1, 1, 0, tzinfo=UTC)
+            assert params["edge_1_s"] == datetime(2026, 12, 20, 1, 5, 0, tzinfo=UTC)
+            assert params["edge_1_e"] == end_dt
+
+    # Sub-minute window with no whole interior minute skips projections and uses raw facts directly.
+    short_scope = hs_security._Scope(
+        service_id=_SERVICE_ID,
+        start=datetime(2026, 12, 20, 1, 0, 15, tzinfo=UTC),
+        end=datetime(2026, 12, 20, 1, 0, 45, tzinfo=UTC),
+        where=scope.where,
+        params={
+            "service_id": _SERVICE_ID,
+            "start": datetime(2026, 12, 20, 1, 0, 15, tzinfo=UTC),
+            "end": datetime(2026, 12, 20, 1, 0, 45, tzinfo=UTC),
+        },
+        filtered=False,
+    )
+    client.calls.clear()
+    _clear_caches()
+    hs_security._ngwaf_summary(svc, short_scope)
+    hs_security._hs_window_exceeds_exact_budget(client, _SERVICE_ID, short_scope.start, short_scope.end)
+    hs_security._top_bots(svc, short_scope, 10)
+    for sql, _ in client.calls:
+        assert "security_minute_dimensions" not in sql
+        assert "request_aggregates" not in sql
+        assert "FROM request_facts" in sql

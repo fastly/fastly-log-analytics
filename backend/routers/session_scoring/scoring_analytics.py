@@ -132,15 +132,20 @@ def query_logs(service_id: str, sql: str, params: dict | tuple = ()) -> list[dic
 _ORIG_QUERY_LOGS = query_logs
 
 
-def _is_real_scoring_ch(service_id: str) -> bool:
-    if query_logs is not _ORIG_QUERY_LOGS:
-        return False
+def _resolve_scoring_ch_client(service_id: str) -> Any:
     from backend.core.clickhouse import get_clickhouse_client
-    from backend.high_scale._common import is_real_clickhouse_client
     from backend.high_scale.ingest_controller import get_high_scale_service_registry
 
     hs = get_high_scale_service_registry().resolve(service_id)
-    client = hs.client if hs is not None and getattr(hs, "client", None) is not None else get_clickhouse_client()
+    return hs.client if hs is not None and getattr(hs, "client", None) is not None else get_clickhouse_client()
+
+
+def _is_real_scoring_ch(service_id: str) -> bool:
+    if query_logs is not _ORIG_QUERY_LOGS:
+        return False
+    from backend.high_scale._common import is_real_clickhouse_client
+
+    client = _resolve_scoring_ch_client(service_id)
     return client is not None and is_real_clickhouse_client(client)
 
 
@@ -1126,10 +1131,21 @@ def _composite_aggregates_rows(
         exec_col = "`_cf_edge_score_exec_us`" if is_v2 else "custom_fields['edge_score_exec_us']"
         # Skip per-row scoring expressions and aggregation states when no rows carry scoring columns.
         if _is_real_scoring_ch(service_id):
+            from backend.core.clickhouse.constants import request_aggregates_read_table
+            from backend.high_scale._common import visible_publication_fence_sql
+            from backend.high_scale.aggregate_query import (
+                _hourly_rollup_clean_pairs_sql,
+                _hourly_rollup_v2_sql,
+                can_use_hourly_rollup,
+            )
+            from backend.high_scale.value_rollup import split_minute_window
+            from backend.utils.date_utils import parse_iso_utc
+
             cheap_preds = ["service_id={service_id:String}"]
             inner_ts = re.sub(r"\btimestamp\b", "event_timestamp", ts_pred) if ts_pred else ""
             if inner_ts and inner_ts not in cheap_preds:
                 cheap_preds.append(f"({inner_ts})")
+            probe_fence = visible_publication_fence_sql("request", table=src_table)
             probe_parts: list[str] = []
             if need_dist or need_lat_health or need_reasons:
                 probe_parts.append(f"countIf({score_present}) AS s_cnt")
@@ -1146,18 +1162,105 @@ def _composite_aggregates_rows(
             probe_rows = query_logs(
                 service_id,
                 f"/* scoring:composite_probe */ SELECT {', '.join(probe_parts)} "
-                f"FROM {src_table} PREWHERE {' AND '.join(cheap_preds)}",
+                f"FROM {src_table} PREWHERE {' AND '.join(cheap_preds)} WHERE {probe_fence}",
             )
             if probe_rows and all(int(probe_rows[0].get(k) or 0) == 0 for k in probe_rows[0]):
                 if not need_lat_health:
                     return []
                 edge_pred = "ifNull(`_cf_edge` = 1, 0)" if is_v2 else "(lower(custom_fields['edge']) IN ('1', 'true'))"
-                bkt_rows = query_logs(
-                    service_id,
-                    f"/* scoring:composite */ SELECT {lat_fn}(event_timestamp) AS lat_bucket, count() AS total_count "
-                    f"FROM {src_table} PREWHERE {inner_where} AND {edge_pred} "
-                    f"GROUP BY lat_bucket ORDER BY lat_bucket",
+                bounds_match = re.fullmatch(
+                    r"\s*timestamp\s*>=\s*(?:parseDateTime64BestEffort|toDateTime64)\('([^']+)'[^)]*\)"
+                    r"\s+AND\s+timestamp\s*<\s*(?:parseDateTime64BestEffort|toDateTime64)\('([^']+)'[^)]*\)\s*",
+                    ts_pred or "",
                 )
+                start_dt = parse_iso_utc(bounds_match.group(1)) if bounds_match else None
+                end_dt = parse_iso_utc(bounds_match.group(2)) if bounds_match else None
+                bkt_rows: list[dict[str, Any]] | None = None
+                if start_dt is not None and end_dt is not None and start_dt < end_dt:
+                    int_start, int_end, edges = split_minute_window(start_dt, end_dt)
+                    if int_start < int_end:
+                        agg_table = request_aggregates_read_table()
+                        agg_fence = visible_publication_fence_sql("request_aggregate", service_id=service_id)
+                        agg_params: dict[str, Any] = {}
+                        union_parts: list[str] = []
+                        cte_prefix = ""
+                        hourly_bounds = (
+                            can_use_hourly_rollup(_resolve_scoring_ch_client(service_id), "request", int_start, int_end)
+                            if lat_bucket == "hour"
+                            else None
+                        )
+                        if hourly_bounds is not None:
+                            h_start, h_end = hourly_bounds
+                            agg_params["h_start"] = h_start
+                            agg_params["h_end"] = h_end
+                            cte_prefix = f"WITH _clean_pairs AS ({_hourly_rollup_clean_pairs_sql()}) "
+                            union_parts.append(
+                                _hourly_rollup_v2_sql(
+                                    select=f"{lat_fn}(bucket_start) AS lat_bucket, sum(request_count) AS cnt",
+                                    where="dimension = 'edge' AND lower(value) IN ('1', 'true')",
+                                    group_by="lat_bucket",
+                                    clean_pairs_sql="SELECT bucket_start, max_generation FROM _clean_pairs",
+                                    clean_hours_sql="SELECT bucket_start FROM _clean_pairs",
+                                )
+                            )
+                            agg_edges: list[str] = []
+                            if int_start < h_start:
+                                agg_params["agg_l_s"] = int_start
+                                agg_params["agg_l_e"] = h_start
+                                agg_edges.append(
+                                    "(bucket_start >= {agg_l_s:DateTime64(3)} AND bucket_start < {agg_l_e:DateTime64(3)})"
+                                )
+                            if h_end < int_end:
+                                agg_params["agg_r_s"] = h_end
+                                agg_params["agg_r_e"] = int_end
+                                agg_edges.append(
+                                    "(bucket_start >= {agg_r_s:DateTime64(3)} AND bucket_start < {agg_r_e:DateTime64(3)})"
+                                )
+                            if agg_edges:
+                                union_parts.append(
+                                    f"SELECT {lat_fn}(bucket_start) AS lat_bucket, sum(request_count) AS cnt "
+                                    f"FROM {agg_table} WHERE service_id={{service_id:String}} "
+                                    "AND dimension = 'edge' AND lower(value) IN ('1', 'true') "
+                                    f"AND ({' OR '.join(agg_edges)}) AND {agg_fence} GROUP BY lat_bucket"
+                                )
+                        else:
+                            agg_params["int_start"] = int_start
+                            agg_params["int_end"] = int_end
+                            union_parts.append(
+                                f"SELECT {lat_fn}(bucket_start) AS lat_bucket, sum(request_count) AS cnt "
+                                f"FROM {agg_table} WHERE service_id={{service_id:String}} "
+                                "AND dimension = 'edge' AND lower(value) IN ('1', 'true') "
+                                "AND bucket_start >= {int_start:DateTime64(3)} AND bucket_start < {int_end:DateTime64(3)} "
+                                f"AND {agg_fence} GROUP BY lat_bucket"
+                            )
+                        if edges:
+                            edge_preds: list[str] = []
+                            for idx, (lo, hi) in enumerate(edges):
+                                agg_params[f"edge_{idx}_s"] = lo
+                                agg_params[f"edge_{idx}_e"] = hi
+                                edge_preds.append(
+                                    f"(event_timestamp >= {{edge_{idx}_s:DateTime64(3)}} "
+                                    f"AND event_timestamp < {{edge_{idx}_e:DateTime64(3)}})"
+                                )
+                            union_parts.append(
+                                f"SELECT {lat_fn}(event_timestamp) AS lat_bucket, toUInt64(count()) AS cnt "
+                                f"FROM {src_table} PREWHERE service_id={{service_id:String}} "
+                                f"AND ({' OR '.join(edge_preds)}) AND {edge_pred} WHERE {probe_fence} "
+                                "GROUP BY lat_bucket"
+                            )
+                        bkt_rows = query_logs(
+                            service_id,
+                            f"/* scoring:composite */ {cte_prefix}SELECT lat_bucket, sum(cnt) AS total_count "
+                            f"FROM ({' UNION ALL '.join(union_parts)}) GROUP BY lat_bucket ORDER BY lat_bucket",
+                            agg_params,
+                        )
+                if bkt_rows is None:
+                    bkt_rows = query_logs(
+                        service_id,
+                        f"/* scoring:composite */ SELECT {lat_fn}(event_timestamp) AS lat_bucket, count() AS total_count "
+                        f"FROM {src_table} PREWHERE {inner_where} AND {edge_pred} "
+                        f"GROUP BY lat_bucket ORDER BY lat_bucket",
+                    )
                 out_fast: list[dict[str, Any]] = []
                 total_edge = 0
                 for r in bkt_rows:

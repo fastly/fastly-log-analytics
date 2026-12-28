@@ -141,6 +141,30 @@ def test_request_rum_and_cmcd_facts_queries() -> None:
 
 
 @pytest.mark.no_postgres
+def test_query_request_facts_uses_request_facts_v2_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    t0, t1 = datetime(2026, 9, 11, 20, 0, tzinfo=UTC), datetime(2026, 9, 11, 21, 0, tzinfo=UTC)
+    client = _Client([_row(1, "event-1")])
+    page = query_request_facts(
+        client,
+        service_id="svc",
+        start=t0,
+        end=t1,
+        cursor_secret=b"secret",
+        watermark=_watermark(),
+        limit=10,
+        now=datetime(2026, 9, 11, 20, 6, tzinfo=UTC),
+    )
+    assert len(page.rows) == 1
+    assert "FROM request_facts_v2 " in client.sql
+    assert "publication_state = 'visible'" not in client.sql
+    assert "publication_state='visible'" not in client.sql
+    assert "_cf_ts_ms" not in client.sql
+    assert "IPv6NumToString(client_ip)" in client.sql
+    assert "domain='request'" in client.sql
+
+
+@pytest.mark.no_postgres
 @pytest.mark.parametrize(("field", "value"), [("pop", "IAD"), ("country", "US"), ("domain", "example.org")])
 def test_request_fact_filters_reject_disabled_fields(field: str, value: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from fastapi import HTTPException

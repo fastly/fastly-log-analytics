@@ -8,7 +8,7 @@ import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 from backend.core.catalog import get_hs_dimension_sources, get_hs_extra_agg_dimensions, get_virtual_csv_columns
@@ -178,12 +178,6 @@ def can_use_hourly_rollup(
         return None
     h_start = ceil_utc_hour(start_utc)
     h_end = floor_utc_hour(end_utc)
-    if (
-        not getattr(client, "enable_hourly_rollups", False)
-        and end_utc.minute != 0
-        and end_utc >= datetime.now(UTC) - timedelta(minutes=5)
-    ):
-        h_end = h_end + timedelta(hours=1)
     if h_start >= h_end:
         return None
     return h_start, h_end

@@ -3898,3 +3898,53 @@ def test_composite_fast_path_skips_heavy_states_when_scoring_columns_empty(monke
     assert len(calls) == 2
     assert "scoring:composite_probe" in calls[0]
     assert "quantilesIfState" in calls[1]
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_composite_fast_path_fences_probe_and_uses_aggregates_with_exact_edges(monkeypatch) -> None:
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+    monkeypatch.delenv("HIGH_SCALE_AGG_V2_READ", raising=False)
+    monkeypatch.setattr(_sa, "_is_real_scoring_ch", lambda _sid: True)
+    monkeypatch.setattr(_sa, "_resolve_scoring_ch_client", lambda _sid: None)
+    ts_pred = (
+        "timestamp >= parseDateTime64BestEffort('2026-12-28T05:00:15+00:00', 3, 'UTC') "
+        "AND timestamp < parseDateTime64BestEffort('2026-12-28T06:00:45+00:00', 3, 'UTC')"
+    )
+    src = _sa._scoring_source("t", set(), ts_predicate=ts_pred)
+
+    calls: list[tuple[str, dict]] = []
+
+    def _fake_empty(_sid: str, sql: str, params=()):
+        calls.append((sql, dict(params or {})))
+        if "scoring:composite_probe" in sql:
+            return [{"s_cnt": 0, "c_cnt": 0, "r_cnt": 0, "rtt_cnt": 0, "exec_cnt": 0}]
+        return [{"lat_bucket": "2026-12-28 05:00:00", "total_count": 42}]
+
+    monkeypatch.setattr(_sa, "query_logs", _fake_empty)
+    rows = _sa._composite_aggregates_rows(
+        "svc-empty",
+        src,
+        ts_pred,
+        "hour",
+        True,
+        True,
+        need_dist=True,
+        need_comp=True,
+        need_lat_health=True,
+        need_reasons=True,
+    )
+    assert len(calls) == 2
+    probe_sql = calls[0][0]
+    edge_sql, edge_params = calls[1]
+    assert "scoring:composite_probe" in probe_sql
+    assert "publication_state='visible'" in probe_sql
+    assert "high_scale_batch_publications" in probe_sql
+    assert "FROM request_aggregates " in edge_sql
+    assert "dimension = 'edge' AND lower(value) IN ('1', 'true')" in edge_sql
+    assert "UNION ALL" in edge_sql
+    assert "FROM request_facts " in edge_sql
+    assert "edge_0_s" in edge_params and "edge_1_e" in edge_params
+    assert rows[0]["total_count"] == 42 and rows[1]["total_edge_rows"] == 42

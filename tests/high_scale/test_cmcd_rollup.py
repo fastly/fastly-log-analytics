@@ -902,13 +902,14 @@ def test_cmcd_rollup_chdb_parity_all_sections_multi_minute_multi_batch(
         assert roll_res["_approx_note"] == "Throughput percentiles use approximate quantiles."
 
         # Exact overview fields + approximate median_throughput.
+        # Note: raw cmcd.py session_duration_dist omits HAVING duration > 0 (cmcd.py:1416-1417, 1475),
+        # while cmcd_rollup always uses canonical duration > 0 (matching raw overview-only below).
         for key in (
             "active_sessions",
             "rebuffer_rate",
             "avg_bitrate",
             "avg_buffer_length",
             "peak_viewers",
-            "avg_session_duration",
         ):
             assert roll_res["overview"][key] == raw_res["overview"][key], f"overview.{key}"
         _assert_close_or_eq(roll_res["overview"]["median_throughput"], raw_res["overview"]["median_throughput"])
@@ -968,6 +969,7 @@ def test_cmcd_rollup_chdb_parity_all_sections_multi_minute_multi_batch(
             "avg_session_duration",
         ):
             assert roll_ov["overview"][key] == raw_ov["overview"][key], f"overview_only.{key}"
+        assert roll_res["overview"]["avg_session_duration"] == roll_ov["overview"]["avg_session_duration"]
         _assert_close_or_eq(roll_ov["overview"]["median_throughput"], raw_ov["overview"]["median_throughput"])
 
 
@@ -2227,9 +2229,12 @@ def test_cmcd_rollup_idle_uncovered_minute_and_missing_dim_only_stitch(
         assert any("cmcd_rollup:sessions_life_ts" in sql for sql in sqls)
         assert any("cmcd_rollup:session_breakdowns" in sql for sql in sqls)
         assert "reason=gap_empty_served_from_rollup" in caplog.text
+        # Note: raw cmcd.py session_duration_dist omits HAVING duration > 0 (cmcd.py:1416-1417, 1475),
+        # while cmcd_rollup always uses canonical duration > 0 (None when all sessions have duration == 0).
         assert roll_res["overview"] == {
             **raw_res["overview"],
             "median_throughput": roll_res["overview"]["median_throughput"],
+            "avg_session_duration": None,
         }
         _assert_close_or_eq(roll_res["overview"]["median_throughput"], raw_res["overview"]["median_throughput"])
         assert roll_res["object_type_dist"] == raw_res["object_type_dist"]
@@ -2464,9 +2469,12 @@ def test_cmcd_rollup_serves_fenced_when_unfenced_rows_exist(
             assert "s_unfenced" in cov_sql and "d_unfenced" in cov_sql and "m_unfenced" in cov_sql
             assert "reason=unfenced_rows_fenced" in caplog.text
             assert "s_unfenced=" in caplog.text and "d_unfenced=" in caplog.text and "m_unfenced=" in caplog.text
+            # Note: raw cmcd.py session_duration_dist omits HAVING duration > 0 (cmcd.py:1416-1417, 1475),
+            # while cmcd_rollup always uses canonical duration > 0 (None when all sessions have duration == 0).
             assert roll_res["overview"] == {
                 **raw_res["overview"],
                 "median_throughput": roll_res["overview"]["median_throughput"],
+                "avg_session_duration": None,
             }
             _assert_close_or_eq(roll_res["overview"]["median_throughput"], raw_res["overview"]["median_throughput"])
             assert roll_res["top_content"] == raw_res["top_content"]
@@ -2478,3 +2486,101 @@ def test_cmcd_rollup_serves_fenced_when_unfenced_rows_exist(
             assert roll_res["stream_type_dist"] == raw_res["stream_type_dist"]
             assert roll_res["rebuffer_by_asn"] == raw_res["rebuffer_by_asn"]
             assert len(hs_cmcd_rollup._visibility_cache) == 0
+
+
+def test_cmcd_rollup_unaligned_window_stitches_non_session_and_keeps_sessions_raw(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    base = datetime(2026, 12, 25, 13, 0, tzinfo=UTC)
+    start = base + timedelta(seconds=15, milliseconds=500)
+    end = base + timedelta(minutes=3, seconds=45, milliseconds=250)
+    wires = [
+        # Outside window before start (must be excluded)
+        _cmcd_wire(base + timedelta(seconds=10), sid="s-pre", cid="c-pre", br="9000", bl="9000", mtp="9000"),
+        # Leading edge inside [start, base+1m)
+        _cmcd_wire(
+            base + timedelta(seconds=15, milliseconds=500),
+            sid="s-span",
+            cid="c-1",
+            br="2000",
+            bl="1000",
+            mtp="4000",
+            bs="false",
+        ),
+        # Interior minutes [base+1m, base+3m)
+        _cmcd_wire(
+            base + timedelta(minutes=1, seconds=20),
+            sid="s-span",
+            cid="c-1",
+            br="4000",
+            bl="3000",
+            mtp="8000",
+            bs="true",
+        ),
+        _cmcd_wire(
+            base + timedelta(minutes=2, seconds=20),
+            sid="s-int",
+            cid="c-2",
+            br="1000",
+            bl="2000",
+            mtp="6000",
+            bs="false",
+        ),
+        # Trailing edge inside [base+3m, end)
+        _cmcd_wire(
+            base + timedelta(minutes=3, seconds=45),
+            sid="s-span",
+            cid="c-1",
+            br="6000",
+            bl="5000",
+            mtp="10000",
+            bs="false",
+        ),
+        # Outside window after end (must be excluded)
+        _cmcd_wire(
+            base + timedelta(minutes=3, seconds=46), sid="s-post", cid="c-post", br="9999", bl="9999", mtp="9999"
+        ),
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "unaligned-1", wires)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=60, top_n=10)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_res = hs_cmcd.cmcd_aggregates(svc, req, start.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        hs_cmcd._memo.cache.clear()
+        client.calls.clear()
+        roll_res = hs_cmcd.cmcd_aggregates(svc, req, start.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+        sqls = [sql for sql, _ in client.calls]
+        assert any(CMCD_SUMMARY_TABLE in sql for sql in sqls)
+        assert any(CMCD_DIMS_TABLE in sql for sql in sqls)
+        assert not any(CMCD_SESSION_MINUTE_TABLE in sql and "cmcd_rollup:coverage" not in sql for sql in sqls)
+        assert any("13:00:15.500" in sql and "13:03:45.250" in sql for sql in sqls)
+        assert roll_res["bitrate_ts"] == raw_res["bitrate_ts"]
+        assert roll_res["startup_ts"] == raw_res["startup_ts"]
+        assert roll_res["object_type_dist"] == raw_res["object_type_dist"]
+        assert roll_res["sessions_ts"] == raw_res["sessions_ts"]
+        assert roll_res["top_content"] == raw_res["top_content"]
+        assert roll_res["overview"]["active_sessions"] == raw_res["overview"]["active_sessions"] == 2
+        assert roll_res["overview"]["avg_bitrate"] == raw_res["overview"]["avg_bitrate"]
+        assert roll_res["overview"]["avg_buffer_length"] == raw_res["overview"]["avg_buffer_length"]
+
+        # Session-only request on unaligned window skips rollup tables completely.
+        hs_cmcd._memo.cache.clear()
+        client.calls.clear()
+        hs_cmcd.cmcd_aggregates(svc, req, start.isoformat(), end.isoformat(), {"sessions_ts"}, False)
+        sess_sqls = [sql for sql, _ in client.calls]
+        assert not any(CMCD_SUMMARY_TABLE in sql or CMCD_SESSION_MINUTE_TABLE in sql for sql in sess_sqls)
+        assert any("cmcd_projection_facts" in sql for sql in sess_sqls)
+
+
+def test_cmcd_rollup_span_pred_preserves_milliseconds() -> None:
+    lo = datetime(2026, 12, 25, 13, 0, 15, 500_000, tzinfo=UTC)
+    hi = datetime(2026, 12, 25, 13, 0, 15, 750_000, tzinfo=UTC)
+    pred = hs_cmcd_rollup._span_pred_sql("event_timestamp", ((lo, hi),), dt64=True)
+    assert "2026-12-25 13:00:15.500" in pred
+    assert "2026-12-25 13:00:15.750" in pred
+    assert hs_cmcd_rollup._span_bucket_ranges(((lo, hi),), 60, lo, hi) == ((lo, hi),)

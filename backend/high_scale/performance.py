@@ -2661,9 +2661,9 @@ def _agg_dim_top_query(
     order_by: str,
     start_dt: datetime | None,
     end_dt: datetime | None,
+    raw_edge_sql_fn: Any = None,
 ) -> tuple[str, dict[str, Any]]:
     from backend.high_scale.aggregate_query import (
-        _hourly_edge_time_clause,
         can_use_hourly_rollup,
         hourly_rollup_params,
         hourly_rollup_sql,
@@ -2671,14 +2671,31 @@ def _agg_dim_top_query(
 
     agg_table = request_aggregates_read_table()
     agg_params: dict[str, Any] = {"service_id": service_id}
-    if start_dt is not None:
-        agg_params["start"] = start_dt
-    if end_dt is not None:
-        agg_params["end"] = end_dt
-    hourly_bounds = can_use_hourly_rollup(client, "request", start_dt, end_dt)
-    if hourly_bounds is not None and start_dt is not None and end_dt is not None:
+    edges: tuple[tuple[datetime, datetime], ...] = ()
+    int_start = start_dt
+    int_end = end_dt
+    if start_dt is not None and end_dt is not None:
+        int_start, int_end, edges = split_minute_window(start_dt, end_dt)
+        agg_params["start"] = int_start
+        agg_params["end"] = int_end
+    else:
+        if start_dt is not None:
+            agg_params["start"] = start_dt
+        if end_dt is not None:
+            agg_params["end"] = end_dt
+
+    hourly_bounds = (
+        can_use_hourly_rollup(client, "request", int_start, int_end)
+        if int_start is not None and int_end is not None and int_start < int_end
+        else None
+    )
+    if hourly_bounds is not None and int_start is not None and int_end is not None:
         h_start, h_end = hourly_bounds
-        edge_clause = _hourly_edge_time_clause(start_dt, end_dt, h_start, h_end)
+        agg_edge_parts: list[str] = []
+        if int_start < h_start:
+            agg_edge_parts.append("(bucket_start >= {start:DateTime64(3)} AND bucket_start < {h_start:DateTime64(3)})")
+        if h_end < int_end:
+            agg_edge_parts.append("(bucket_start >= {h_end:DateTime64(3)} AND bucket_start < {end:DateTime64(3)})")
         union_sql = hourly_rollup_sql(
             client,
             service_id,
@@ -2686,32 +2703,53 @@ def _agg_dim_top_query(
             where=f"dimension='{dimension}' AND value != ''",
             group_by=alias,
         )
-        if edge_clause is not None:
+        if agg_edge_parts:
             union_sql += (
                 f" UNION ALL SELECT value AS {alias}, sum(request_count) AS cnt FROM {agg_table} "
                 f"WHERE service_id={{service_id:String}} AND dimension='{dimension}' AND value != '' "
-                f"AND {edge_clause} AND {visible_publication_fence_sql('request_aggregate')} "
+                f"AND ({' OR '.join(agg_edge_parts)}) AND {visible_publication_fence_sql('request_aggregate')} "
                 f"GROUP BY {alias}"
             )
+        agg_params.update(hourly_rollup_params(h_start, h_end))
+    else:
+        agg_clauses = [
+            "service_id={service_id:String}",
+            visible_publication_fence_sql("request_aggregate"),
+            f"dimension='{dimension}'",
+            "value != ''",
+        ]
+        if int_start is not None:
+            agg_clauses.append("bucket_start >= {start:DateTime64(3)}")
+        if int_end is not None:
+            agg_clauses.append("bucket_start < {end:DateTime64(3)}")
+        union_sql = (
+            f"SELECT value AS {alias}, sum(request_count) AS cnt FROM {agg_table} "
+            f"WHERE {' AND '.join(agg_clauses)} GROUP BY {alias}"
+        )
+
+    if edges and callable(raw_edge_sql_fn):
+        edge_parts: list[str] = []
+        for idx, (lo, hi) in enumerate(edges):
+            lo_k, hi_k = f"edge_{idx}_s", f"edge_{idx}_e"
+            agg_params[lo_k] = lo
+            agg_params[hi_k] = hi
+            edge_parts.append(
+                f"(event_timestamp >= {{{lo_k}:DateTime64(3)}} AND event_timestamp < {{{hi_k}:DateTime64(3)}})"
+            )
+        edge_clause = edge_parts[0] if len(edge_parts) == 1 else f"({' OR '.join(edge_parts)})"
+        raw_edge_sql = raw_edge_sql_fn(edge_clause)
+        sql = (
+            f"/* {tag} */ SELECT {alias}, sum(cnt) AS cnt FROM ({union_sql} UNION ALL {raw_edge_sql}) "
+            f"GROUP BY {alias} ORDER BY {order_by} LIMIT {limit}"
+        )
+        return sql, agg_params
+    if hourly_bounds is not None:
         sql = (
             f"/* {tag} */ SELECT {alias}, sum(cnt) AS cnt FROM ({union_sql}) "
             f"GROUP BY {alias} ORDER BY {order_by} LIMIT {limit}"
         )
-        return sql, {**agg_params, **hourly_rollup_params(h_start, h_end)}
-    agg_clauses = [
-        "service_id={service_id:String}",
-        visible_publication_fence_sql("request_aggregate"),
-        f"dimension='{dimension}'",
-        "value != ''",
-    ]
-    if start_dt is not None:
-        agg_clauses.append("bucket_start >= toStartOfMinute({start:DateTime64(3)})")
-    if end_dt is not None:
-        agg_clauses.append("bucket_start < {end:DateTime64(3)}")
-    sql = (
-        f"/* {tag} */ SELECT value AS {alias}, sum(request_count) AS cnt FROM {agg_table} "
-        f"WHERE {' AND '.join(agg_clauses)} GROUP BY {alias} ORDER BY {order_by} LIMIT {limit}"
-    )
+        return sql, agg_params
+    sql = f"/* {tag} */ {union_sql} ORDER BY {order_by} LIMIT {limit}"
     return sql, agg_params
 
 
@@ -3455,9 +3493,12 @@ def value_summary(
                     else sum(int(b.get("waf_sig_cnt", 0) or 0) for b in buckets)
                 )
 
-        from backend.high_scale.aggregate_query import _is_partial_minute_window
-
-        can_use_agg_followups = not filters and not _is_partial_minute_window(req_start_dt, req_end_dt)
+        agg_edges: tuple[tuple[datetime, datetime], ...] = ()
+        if req_start_dt is not None and req_end_dt is not None:
+            agg_int_s, agg_int_e, agg_edges = split_minute_window(req_start_dt, req_end_dt)
+            can_use_agg_followups = not filters and agg_int_s < agg_int_e
+        else:
+            can_use_agg_followups = not filters
         residual_tasks: list[tuple[str, Any]] = []
         residual_sources: dict[str, Literal["fact", "projection", "projected_fact", "mixed", "unknown"]] = {}
         if deferred_reported is not None:
@@ -3477,9 +3518,18 @@ def value_summary(
                     order_by="cnt DESC, signal ASC",
                     start_dt=req_start_dt,
                     end_dt=req_end_dt,
+                    raw_edge_sql_fn=(
+                        lambda edge_clause: (
+                            "SELECT trimBoth(sig) AS signal, toUInt64(count()) AS cnt "
+                            f"FROM {table} ARRAY JOIN splitByChar(',', custom_fields['waf_sig']) AS sig "
+                            f"WHERE service_id={{service_id:String}} AND {pub_fence} AND {edge_clause} "
+                            "AND custom_fields['waf_sig'] != '' AND trimBoth(sig) != '' "
+                            "GROUP BY signal"
+                        )
+                    ),
                 )
                 residual_tasks.append(("security_top_signals", lambda: service.client.execute(sig_sql, sig_params)))
-                residual_sources["security_top_signals"] = "projection"
+                residual_sources["security_top_signals"] = "mixed" if agg_edges else "projection"
             else:
                 residual_tasks.append(
                     (
@@ -3532,9 +3582,16 @@ def value_summary(
                         order_by="cnt DESC, ua ASC",
                         start_dt=req_start_dt,
                         end_dt=req_end_dt,
+                        raw_edge_sql_fn=(
+                            lambda edge_clause: (
+                                "SELECT custom_fields['ua'] AS ua, toUInt64(count()) AS cnt "
+                                f"FROM {table} WHERE service_id={{service_id:String}} AND {pub_fence} "
+                                f"AND {edge_clause} AND custom_fields['ua'] != '' GROUP BY ua"
+                            )
+                        ),
                     )
                     residual_tasks.append(("bot_uas", lambda: service.client.execute(ua_sql, ua_params)))
-                    residual_sources["bot_uas"] = "projection"
+                    residual_sources["bot_uas"] = "mixed" if agg_edges else "projection"
                 else:
                     residual_tasks.append(
                         (

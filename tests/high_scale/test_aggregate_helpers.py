@@ -142,6 +142,25 @@ def test_can_use_hourly_rollup_and_edge_time_clause() -> None:
     assert aq.can_use_hourly_rollup(SimpleNamespace(enable_hourly_rollups=False), "request", st, et) is None
 
 
+def test_can_use_hourly_rollup_never_bumps_h_end_past_end_for_recent_windows() -> None:
+    real_like = SimpleNamespace(enable_hourly_rollups=False, _http=SimpleNamespace(_transport=SimpleNamespace()))
+    now = datetime.now(UTC).replace(second=0, microsecond=0)
+    if now.minute == 0:
+        end_utc = now - timedelta(minutes=1)
+    else:
+        end_utc = now
+    start_utc = end_utc - timedelta(hours=3)
+    expected_h_start = aq.ceil_utc_hour(start_utc)
+    expected_h_end = aq.floor_utc_hour(end_utc)
+
+    bounds = aq.can_use_hourly_rollup(real_like, "request", start_utc, end_utc)
+    assert bounds == (expected_h_start, expected_h_end)
+    assert bounds[1] <= end_utc
+    edge_clause = aq._hourly_edge_time_clause(start_utc, end_utc, *bounds)
+    assert edge_clause is not None
+    assert "(bucket_start >= {h_end:DateTime64(3)} AND bucket_start < {end:DateTime64(3)})" in edge_clause
+
+
 def test_batch_aggregates_splits_heavy_url_ua_dims_on_hourly_and_minute_paths() -> None:
     calls: list[tuple[str, dict]] = []
 

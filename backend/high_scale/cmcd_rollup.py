@@ -348,11 +348,19 @@ def _span_minutes(spans: Sequence[tuple[datetime, datetime]]) -> int:
     return sum(int((hi - lo).total_seconds() // 60) for lo, hi in spans)
 
 
+_NON_SESSION_SECTIONS = frozenset({"buffer_health_ts", "bitrate_ts", "throughput_ts", "startup_ts", "object_type_dist"})
+
+
+def _format_dt64_ms(dt: datetime) -> str:
+    utc = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    return utc.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
 def _span_pred_sql(col: str, spans: Sequence[tuple[datetime, datetime]], *, dt64: bool = False) -> str:
     if dt64:
         preds = [
-            f"({col} >= toDateTime64('{lo:%Y-%m-%d %H:%M:%S}.000', 3, 'UTC') "
-            f"AND {col} < toDateTime64('{hi:%Y-%m-%d %H:%M:%S}.000', 3, 'UTC'))"
+            f"({col} >= toDateTime64('{_format_dt64_ms(lo)}', 3, 'UTC') "
+            f"AND {col} < toDateTime64('{_format_dt64_ms(hi)}', 3, 'UTC'))"
             for lo, hi in spans
         ]
     else:
@@ -377,7 +385,7 @@ def _span_bucket_ranges(
     raw_ranges: list[tuple[datetime, datetime]] = []
     for lo, hi in spans:
         lo_epoch = int(lo.timestamp())
-        hi_last_epoch = int(hi.timestamp()) - 1
+        hi_last_epoch = math.ceil(hi.timestamp()) - 1
         b_start_epoch = (lo_epoch // bucket_seconds) * bucket_seconds
         b_end_epoch = ((hi_last_epoch // bucket_seconds) + 1) * bucket_seconds
         b_start = max(datetime.fromtimestamp(b_start_epoch, UTC), window_start)
@@ -548,25 +556,48 @@ def try_cmcd_rollup_aggregates(
     raw_gap_dims_fn: (Callable[[tuple[tuple[datetime, datetime], ...], list[str]], list[dict[str, Any]]] | None) = None,
     raw_non_additive_fn: Callable[[set[str]], dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """Serve unfiltered, minute-aligned CMCD aggregates from rollups, or return ``None`` to fall back."""
+    """Serve unfiltered CMCD aggregates from rollups, stitching raw edges for non-session sections on sub-minute windows."""
+    from backend.high_scale.value_rollup import split_minute_window
+
     bucket_seconds = int(req.bucket_seconds)
-    ineligible_reason = _ineligible_window_reason(start, end, bucket_seconds)
+    gap_callbacks_ok = (
+        raw_gap_probe_fn is not None
+        and raw_gap_summary_fn is not None
+        and raw_gap_quantiles_fn is not None
+        and raw_gap_dims_fn is not None
+        and raw_non_additive_fn is not None
+    )
+    orig_start, orig_end = start, end
+    int_start, int_end, edge_spans = split_minute_window(orig_start, orig_end)
+    if orig_start >= orig_end:
+        ineligible_reason: str | None = "invalid_window"
+    elif bucket_seconds < 60 or bucket_seconds % 60 != 0:
+        ineligible_reason = "invalid_bucket_seconds"
+    elif edge_spans and (
+        int_start >= int_end
+        or not gap_callbacks_ok
+        or (sections is not None and not (_NON_SESSION_SECTIONS & sections))
+    ):
+        ineligible_reason = "unaligned_window"
+    else:
+        ineligible_reason = None
     if ineligible_reason is not None:
         _log_cmcd_rollup(
             service.service_id,
             ineligible_reason,
-            start,
-            end,
+            orig_start,
+            orig_end,
             bucket_seconds=bucket_seconds,
             failed=[ineligible_reason],
         )
         return None
+    rollup_start, rollup_end = int_start, int_end
 
     execute = service.client.execute
     params: dict[str, Any] = {
         "service_id": service.service_id,
-        "start": start,
-        "end": end,
+        "start": rollup_start,
+        "end": rollup_end,
         "bucket_seconds": bucket_seconds,
         "top_n": int(req.top_n),
         "sem_ver": CMCD_ROLLUP_SEMANTIC_VERSION,
@@ -576,8 +607,8 @@ def try_cmcd_rollup_aggregates(
     vis_key = (
         service.service_id,
         client_cache_token(service.client),
-        normalize_cache_bound(start),
-        normalize_cache_bound(end),
+        normalize_cache_bound(rollup_start),
+        normalize_cache_bound(rollup_end),
     )
     cached_vis = _visibility_cache.get(vis_key)
     if cached_vis is False:
@@ -667,18 +698,12 @@ def try_cmcd_rollup_aggregates(
         return None
     gap_fields = ("uncovered_minutes", "missing_dim_minutes", "missing_session_minutes")
     failed_gap = [k for k in gap_fields if cov_counts[k] != 0]
+    interior_uncovered_spans: tuple[tuple[datetime, datetime], ...] = ()
     uncovered_spans: tuple[tuple[datetime, datetime], ...] = ()
     missing_dim_spans: tuple[tuple[datetime, datetime], ...] = ()
     missing_sess_spans: tuple[tuple[datetime, datetime], ...] = ()
     all_gap_spans: tuple[tuple[datetime, datetime], ...] = ()
     if failed_gap:
-        gap_callbacks_ok = (
-            raw_gap_probe_fn is not None
-            and raw_gap_summary_fn is not None
-            and raw_gap_quantiles_fn is not None
-            and raw_gap_dims_fn is not None
-            and raw_non_additive_fn is not None
-        )
         bucket_keys = {
             "uncovered_minutes": "uncovered_buckets",
             "missing_dim_minutes": "missing_dim_buckets",
@@ -688,8 +713,8 @@ def try_cmcd_rollup_aggregates(
             _log_cmcd_rollup(
                 service.service_id,
                 "coverage_incomplete",
-                start,
-                end,
+                orig_start,
+                orig_end,
                 bucket_seconds=bucket_seconds,
                 failed=failed_cov,
                 events=events,
@@ -704,18 +729,22 @@ def try_cmcd_rollup_aggregates(
                 missing_session_minutes=cov_counts["missing_session_minutes"],
             )
             return None
-        parsed_unc = _parse_gap_spans(cov.get("uncovered_buckets"), cov_counts["uncovered_minutes"], start, end)
-        parsed_dim = _parse_gap_spans(cov.get("missing_dim_buckets"), cov_counts["missing_dim_minutes"], start, end)
-        parsed_sess = _parse_gap_spans(
-            cov.get("missing_sess_buckets"), cov_counts["missing_session_minutes"], start, end
+        parsed_unc = _parse_gap_spans(
+            cov.get("uncovered_buckets"), cov_counts["uncovered_minutes"], rollup_start, rollup_end
         )
-        window_minutes = int((end - start).total_seconds() // 60)
+        parsed_dim = _parse_gap_spans(
+            cov.get("missing_dim_buckets"), cov_counts["missing_dim_minutes"], rollup_start, rollup_end
+        )
+        parsed_sess = _parse_gap_spans(
+            cov.get("missing_sess_buckets"), cov_counts["missing_session_minutes"], rollup_start, rollup_end
+        )
+        window_minutes = int((rollup_end - rollup_start).total_seconds() // 60)
         if parsed_unc is None or parsed_dim is None or parsed_sess is None:
             _log_cmcd_rollup(
                 service.service_id,
                 "gap_limit_exceeded",
-                start,
-                end,
+                orig_start,
+                orig_end,
                 bucket_seconds=bucket_seconds,
                 failed=failed_gap,
                 events=events,
@@ -730,10 +759,10 @@ def try_cmcd_rollup_aggregates(
                 missing_session_minutes=cov_counts["missing_session_minutes"],
             )
             return None
-        uncovered_spans = parsed_unc
+        interior_uncovered_spans = parsed_unc
         missing_dim_spans = parsed_dim
         missing_sess_spans = parsed_sess
-        all_gap_spans = _merge_spans(_merge_spans(uncovered_spans, missing_dim_spans), missing_sess_spans)
+        all_gap_spans = _merge_spans(_merge_spans(interior_uncovered_spans, missing_dim_spans), missing_sess_spans)
         total_gap_minutes = _span_minutes(all_gap_spans)
         if (
             total_gap_minutes > MAX_GAP_MINUTES
@@ -743,8 +772,8 @@ def try_cmcd_rollup_aggregates(
             _log_cmcd_rollup(
                 service.service_id,
                 "gap_limit_exceeded",
-                start,
-                end,
+                orig_start,
+                orig_end,
                 bucket_seconds=bucket_seconds,
                 failed=failed_gap,
                 events=events,
@@ -761,6 +790,8 @@ def try_cmcd_rollup_aggregates(
             )
             return None
 
+    uncovered_spans = _merge_spans(interior_uncovered_spans, edge_spans)
+    all_gap_spans = _merge_spans(all_gap_spans, edge_spans)
     uncovered_has_events = False
     if uncovered_spans:
         if raw_gap_probe_fn is None:
@@ -777,6 +808,7 @@ def try_cmcd_rollup_aggregates(
             events += gap_events
             pres |= int(gap_probe.get("presence_bits") or 0)
         else:
+            interior_uncovered_spans = ()
             uncovered_spans = ()
 
     dim_gap_spans = _merge_spans(uncovered_spans, missing_dim_spans)
@@ -991,12 +1023,14 @@ def try_cmcd_rollup_aggregates(
             missing_session_minutes=cov_counts["missing_session_minutes"],
         )
 
-    sum_where = _rollup_where("cmcd_summary") + _span_exclude_sql("bucket_start", uncovered_spans)
-    dim_where = _rollup_where("cmcd_dims") + _span_exclude_sql("bucket_start", dim_gap_spans)
+    sum_where = _rollup_where("cmcd_summary") + _span_exclude_sql("bucket_start", interior_uncovered_spans)
+    dim_where = _rollup_where("cmcd_dims") + _span_exclude_sql(
+        "bucket_start", _merge_spans(interior_uncovered_spans, missing_dim_spans)
+    )
     sess_where = _rollup_where("cmcd_session_minute")
     need_ts_quantiles = bool((req_ts["buffer_health_ts"] and has["bl"]) or (req_ts["throughput_ts"] and has["mtp"]))
     gap_bucket_ranges = (
-        _span_bucket_ranges(uncovered_spans, bucket_seconds, start, end)
+        _span_bucket_ranges(uncovered_spans, bucket_seconds, orig_start, orig_end)
         if uncovered_has_events and need_ts_quantiles
         else ()
     )
@@ -1300,8 +1334,7 @@ def try_cmcd_rollup_aggregates(
             "/* cmcd_rollup:sessions_life_ts */ SELECT kind, k, "
             "toUInt64(count()) AS session_count, toUInt64(sum(had_reb)) AS rebuffer_sessions, "
             "toFloat64(sumIf(duration, duration > 0)) AS pos_dur_sum, "
-            "toUInt64(countIf(duration > 0)) AS pos_dur_cnt, "
-            "toFloat64(sum(duration)) AS all_dur_sum, toUInt64(count()) AS all_dur_cnt "
+            "toUInt64(countIf(duration > 0)) AS pos_dur_cnt "
             "FROM (SELECT tag.1 AS kind, tag.2 AS k, duration, had_reb "
             f"FROM ({middle_sql}) ARRAY JOIN {tags_sql} AS tag) GROUP BY kind, k"
         )
@@ -1821,15 +1854,8 @@ def try_cmcd_rollup_aggregates(
             raw_sessions = int(sess_overall.get("session_count") or 0)
             rebuffer_sessions = int(sess_overall.get("rebuffer_sessions") or 0)
             rebuffer_rate = (rebuffer_sessions * 100.0 / raw_sessions) if raw_sessions > 0 else None
-            if want_duration_dist and "_dur_rows" in raw_results:
-                dur_rows = raw_results["_dur_rows"]
-                dur_cnt = sum(int(r.get("all_dur_cnt") or 0) for r in dur_rows)
-                avg_duration = (
-                    (sum(float(r.get("all_dur_sum") or 0.0) for r in dur_rows) / dur_cnt) if dur_cnt > 0 else None
-                )
-            else:
-                pos_cnt = int(sess_overall.get("pos_dur_cnt") or 0)
-                avg_duration = (float(sess_overall.get("pos_dur_sum") or 0.0) / pos_cnt) if pos_cnt > 0 else None
+            pos_cnt = int(sess_overall.get("pos_dur_cnt") or 0)
+            avg_duration = (float(sess_overall.get("pos_dur_sum") or 0.0) / pos_cnt) if pos_cnt > 0 else None
             if uncovered_has_events:
                 med_mtp = (raw_non_add.get("overview") or {}).get("median_throughput") if has["mtp"] else None
             elif req_ts["throughput_ts"] and has["mtp"]:

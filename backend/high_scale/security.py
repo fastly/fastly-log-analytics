@@ -325,13 +325,93 @@ def _tls_ciphers(service: HighScaleService, scope: _Scope) -> list[dict[str, Any
 def _agg_rollup_eligible(service: HighScaleService, scope: _Scope) -> bool:
     if not is_real_clickhouse_client(service.client) or scope.filtered or scope.start is None or scope.end is None:
         return False
-    from backend.high_scale.aggregate_query import _is_partial_minute_window
+    from backend.high_scale.value_rollup import split_minute_window
 
-    return not _is_partial_minute_window(scope.start, scope.end)
+    int_start, int_end, _ = split_minute_window(scope.start, scope.end)
+    return int_start < int_end
 
 
 def _vb_agg_eligible(service: HighScaleService, scope: _Scope, bucket_seconds: int) -> bool:
     return _agg_rollup_eligible(service, scope) and bucket_seconds >= 60 and bucket_seconds % 60 == 0
+
+
+def _edge_ts_clause(edges: tuple[tuple[datetime, datetime], ...], params: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for idx, (lo, hi) in enumerate(edges):
+        lo_k, hi_k = f"edge_{idx}_s", f"edge_{idx}_e"
+        params[lo_k] = lo
+        params[hi_k] = hi
+        parts.append(f"(event_timestamp >= {{{lo_k}:DateTime64(3)}} AND event_timestamp < {{{hi_k}:DateTime64(3)}})")
+    return parts[0] if len(parts) == 1 else f"({' OR '.join(parts)})"
+
+
+def _int_agg_edge_clause(
+    int_start: datetime,
+    int_end: datetime,
+    h_start: datetime,
+    h_end: datetime,
+    params: dict[str, Any],
+) -> str | None:
+    parts: list[str] = []
+    if int_start < h_start:
+        params["agg_l_s"] = int_start
+        params["agg_l_e"] = h_start
+        parts.append("(bucket_start >= {agg_l_s:DateTime64(3)} AND bucket_start < {agg_l_e:DateTime64(3)})")
+    if h_end < int_end:
+        params["agg_r_s"] = h_end
+        params["agg_r_e"] = int_end
+        parts.append("(bucket_start >= {agg_r_s:DateTime64(3)} AND bucket_start < {agg_r_e:DateTime64(3)})")
+    if not parts:
+        return None
+    return parts[0] if len(parts) == 1 else f"({' OR '.join(parts)})"
+
+
+def _sec_agg_raw_edge_branches(
+    scope: _Scope,
+    wanted: tuple[str, ...],
+    bs: int,
+    fact_fence: str,
+    edge_clause: str,
+) -> list[str]:
+    is_v2 = _is_v2_table(scope.table)
+    base_where = f"service_id={{service_id:String}} AND {fact_fence} AND {edge_clause}"
+    branches: list[str] = []
+    if "fingerprint_coverage" in wanted:
+        sha_col = "`_cf_tls_ciphers_sha`" if is_v2 else "custom_fields['tls_ciphers_sha']"
+        branches.append(
+            f"SELECT 'cache' AS dimension, toUInt64(0) AS bucket_ts, '' AS key, "
+            f"toUInt64(count()) AS cnt, toUInt64(0) AS cnt2 FROM {scope.table} WHERE {base_where}"
+        )
+        branches.append(
+            f"SELECT 'tls_ciphers_sha' AS dimension, toUInt64(0) AS bucket_ts, '' AS key, "
+            f"toUInt64(countIf({sha_col} != '')) AS cnt, toUInt64(0) AS cnt2 FROM {scope.table} WHERE {base_where}"
+        )
+    if "proxy_dist" in wanted:
+        p_col = "`_cf_p_type`" if is_v2 else "custom_fields['p_type']"
+        branches.append(
+            f"SELECT 'p_type' AS dimension, toUInt64(0) AS bucket_ts, {p_col} AS key, "
+            f"toUInt64(count()) AS cnt, toUInt64(0) AS cnt2 FROM {scope.table} "
+            f"WHERE {base_where} AND {p_col} != '' GROUP BY key"
+        )
+    if "ipv6_adoption" in wanted:
+        branches.append(
+            f"SELECT 'is_ipv6' AS dimension, toUInt64(toUnixTimestamp(toStartOfHour(event_timestamp))) AS bucket_ts, "
+            f"'' AS key, toUInt64(countIf({_is_ipv6_expr(scope.table)})) AS cnt, "
+            f"toUInt64(countIf({_ipv6_observed_expr(scope.table)})) AS cnt2 FROM {scope.table} "
+            f"WHERE {base_where} GROUP BY bucket_ts"
+        )
+    if "verified_bots_ts" in wanted:
+        waf_col = "`_cf_waf_sig`" if is_v2 else "custom_fields['waf_sig']"
+        branches.append(
+            f"SELECT 'waf_sig_ind' AS dimension, "
+            f"toUInt64(intDiv(toUnixTimestamp(event_timestamp), {bs}) * {bs}) AS bucket_ts, "
+            f"substring(tag, length('VERIFIED-BOT.') + 1) AS key, toUInt64(count()) AS cnt, toUInt64(0) AS cnt2 "
+            f"FROM {scope.table} ARRAY JOIN arrayMap(x -> trim(x), splitByChar(',', {waf_col})) AS tag "
+            f"WHERE {base_where} AND positionCaseInsensitive({waf_col}, 'VERIFIED-BOT.') > 0 "
+            "AND startsWith(lower(tag), 'verified-bot.') AND length(tag) > length('VERIFIED-BOT.') "
+            "GROUP BY bucket_ts, key"
+        )
+    return branches
 
 
 def _vb_hourly_eligible(bucket_seconds: int) -> bool:
@@ -348,7 +428,6 @@ def _query_sec_agg_rollup(
     include_total_rows: bool = False,
 ) -> dict[str, Any]:
     from backend.high_scale.aggregate_query import (
-        _hourly_edge_time_clause,
         can_use_hourly_rollup,
         hourly_rollup_params,
         hourly_rollup_sql,
@@ -405,13 +484,17 @@ def _query_sec_agg_rollup(
     )
     select_sql = f"dimension, {bucket_expr} AS bucket_ts, {key_expr} AS key, {cnt_expr} AS cnt, {cnt2_expr} AS cnt2"
 
+    from backend.high_scale.value_rollup import split_minute_window
+
     agg_table = request_aggregates_read_table()
     agg_fence = visible_publication_fence_sql("request_aggregate", client=service.client, service_id=service.service_id)
+    int_start, int_end, edges = split_minute_window(scope.start, scope.end)
     allow_hourly = (not want_vb) or _vb_hourly_eligible(bs)
-    hourly_bounds = can_use_hourly_rollup(service.client, "request", scope.start, scope.end) if allow_hourly else None
-    if hourly_bounds is not None and scope.start is not None and scope.end is not None:
+    hourly_bounds = can_use_hourly_rollup(service.client, "request", int_start, int_end) if allow_hourly else None
+    extra_params: dict[str, Any] = {}
+    if hourly_bounds is not None:
         h_start, h_end = hourly_bounds
-        edge_clause = _hourly_edge_time_clause(scope.start.astimezone(UTC), scope.end.astimezone(UTC), h_start, h_end)
+        agg_edge_clause = _int_agg_edge_clause(int_start, int_end, h_start, h_end, extra_params)
         union_sql = hourly_rollup_sql(
             service.client,
             service.service_id,
@@ -419,28 +502,44 @@ def _query_sec_agg_rollup(
             where=where_filter,
             group_by="dimension, bucket_ts, key",
         )
-        if edge_clause is not None:
+        if agg_edge_clause is not None:
             union_sql += (
                 f" UNION ALL SELECT {select_sql} FROM {agg_table} "
                 f"WHERE service_id={{service_id:String}} AND {where_filter} "
-                f"AND {edge_clause} AND {agg_fence} "
+                f"AND {agg_edge_clause} AND {agg_fence} "
                 "GROUP BY dimension, bucket_ts, key"
             )
+        extra_params.update(hourly_rollup_params(h_start, h_end))
+    else:
+        extra_params["int_start"] = int_start
+        extra_params["int_end"] = int_end
+        union_sql = (
+            f"SELECT {select_sql} FROM {agg_table} "
+            f"WHERE service_id={{service_id:String}} AND {where_filter} "
+            "AND bucket_start >= {int_start:DateTime64(3)} AND bucket_start < {int_end:DateTime64(3)} "
+            f"AND {agg_fence} GROUP BY dimension, bucket_ts, key"
+        )
+    if edges:
+        fact_fence = visible_publication_fence_sql(
+            "request", client=service.client, service_id=service.service_id, table=scope.table
+        )
+        edge_clause = _edge_ts_clause(edges, extra_params)
+        raw_branches = _sec_agg_raw_edge_branches(scope, wanted, bs, fact_fence, edge_clause)
+        if raw_branches:
+            union_sql = f"{union_sql} UNION ALL {' UNION ALL '.join(raw_branches)}"
         sql = (
             "SELECT dimension, bucket_ts, key, sum(cnt) AS cnt, sum(cnt2) AS cnt2 "
             f"FROM ({union_sql}) GROUP BY dimension, bucket_ts, key ORDER BY dimension, bucket_ts, key"
         )
-        extra_params = hourly_rollup_params(h_start, h_end)
-    else:
+    elif hourly_bounds is not None:
         sql = (
-            f"SELECT {select_sql} FROM {agg_table} "
-            f"WHERE service_id={{service_id:String}} AND {where_filter} "
-            "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
-            f"AND {agg_fence} GROUP BY dimension, bucket_ts, key ORDER BY dimension, bucket_ts, key"
+            "SELECT dimension, bucket_ts, key, sum(cnt) AS cnt, sum(cnt2) AS cnt2 "
+            f"FROM ({union_sql}) GROUP BY dimension, bucket_ts, key ORDER BY dimension, bucket_ts, key"
         )
-        extra_params = {}
+    else:
+        sql = f"{union_sql} ORDER BY dimension, bucket_ts, key"
 
-    with clickhouse_source("projection"):
+    with clickhouse_source("mixed" if edges else "projection"):
         rows = service.client.execute(f"/* hs_security:{tag} */ {sql}", {**scope.params, **extra_params})
 
     total_rows = 0
@@ -637,12 +736,12 @@ def _verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_seconds: 
 
 _NGWAF_PROJECTION_WHERE = (
     f"service_id={{service_id:String}} AND {visible_publication_fence_sql('security_dimensions')} AND dimension='ngwaf_bot' "
-    "AND bucket_start >= toStartOfMinute({start:DateTime64(3)}) AND bucket_start < {end:DateTime64(3)}"
+    "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)}"
 )
 
 _UA_PROJECTION_WHERE = (
     f"service_id={{service_id:String}} AND {visible_publication_fence_sql('request_aggregate')} AND dimension='ua' "
-    "AND bucket_start >= toStartOfMinute({start:DateTime64(3)}) AND bucket_start < {end:DateTime64(3)}"
+    "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)}"
 )
 
 
@@ -792,19 +891,57 @@ def _resolve_unenriched_ngwaf_bots(
 
 
 def _ngwaf_summary(service: HighScaleService, scope: _Scope, limit: int | None = None) -> list[dict[str, Any]]:
+    from backend.high_scale.value_rollup import split_minute_window
+
     suffix = f" LIMIT {int(limit)}" if limit is not None else ""
-    sql = (
-        "SELECT custom_fields['ngwaf_bot'] AS bot_name, "
-        "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
-        "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
-        f"count() AS request_count FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
-        f"GROUP BY bot_name ORDER BY request_count DESC{suffix}"
-        if scope.filtered
-        else "SELECT value AS bot_name, anyIf(wellknown_bot_name, wellknown_bot_name != '') AS wk_name, "
-        "anyIf(bot_category, bot_category != '') AS bot_cat, sum(requests) AS request_count "
-        f"FROM security_minute_dimensions WHERE {_NGWAF_PROJECTION_WHERE} GROUP BY bot_name ORDER BY request_count DESC{suffix}"
-    )
-    rows = _run(service, scope, "ngwaf_bots", sql)
+    extra_params: dict[str, Any] = {}
+    if scope.filtered:
+        sql = (
+            "SELECT custom_fields['ngwaf_bot'] AS bot_name, "
+            "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
+            "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
+            f"count() AS request_count FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
+            f"GROUP BY bot_name ORDER BY request_count DESC{suffix}"
+        )
+    else:
+        int_start, int_end, edges = split_minute_window(scope.start, scope.end)
+        if not edges:
+            sql = (
+                "SELECT value AS bot_name, anyIf(wellknown_bot_name, wellknown_bot_name != '') AS wk_name, "
+                "anyIf(bot_category, bot_category != '') AS bot_cat, sum(requests) AS request_count "
+                f"FROM security_minute_dimensions WHERE {_NGWAF_PROJECTION_WHERE} GROUP BY bot_name ORDER BY request_count DESC{suffix}"
+            )
+        elif int_start >= int_end:
+            sql = (
+                "SELECT custom_fields['ngwaf_bot'] AS bot_name, "
+                "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
+                "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
+                f"count() AS request_count FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
+                f"GROUP BY bot_name ORDER BY request_count DESC{suffix}"
+            )
+        else:
+            extra_params["int_start"] = int_start
+            extra_params["int_end"] = int_end
+            edge_clause = _edge_ts_clause(edges, extra_params)
+            fact_fence = visible_publication_fence_sql(
+                "request", client=service.client, service_id=service.service_id, table=scope.table
+            )
+            sql = (
+                "SELECT bot_name, anyIf(wk_name, wk_name != '') AS wk_name, "
+                "anyIf(bot_cat, bot_cat != '') AS bot_cat, sum(req_cnt) AS request_count FROM ("
+                "SELECT value AS bot_name, wellknown_bot_name AS wk_name, bot_category AS bot_cat, "
+                "toUInt64(requests) AS req_cnt FROM security_minute_dimensions "
+                f"WHERE service_id={{service_id:String}} AND {visible_publication_fence_sql('security_dimensions')} "
+                "AND dimension='ngwaf_bot' AND bucket_start >= {int_start:DateTime64(3)} "
+                "AND bucket_start < {int_end:DateTime64(3)} "
+                "UNION ALL "
+                "SELECT custom_fields['ngwaf_bot'] AS bot_name, custom_fields['ngwaf_wellknown_bot'] AS wk_name, "
+                f"custom_fields['ngwaf_bot_category'] AS bot_cat, toUInt64(1) AS req_cnt FROM {scope.table} "
+                f"WHERE service_id={{service_id:String}} AND {fact_fence} AND {edge_clause} "
+                "AND custom_fields['ngwaf_bot'] != ''"
+                f") GROUP BY bot_name ORDER BY request_count DESC{suffix}"
+            )
+    rows = _run(service, scope, "ngwaf_bots", sql, **extra_params)
     if is_real_clickhouse_client(service.client):
         fb_totals, fb_wk, fb_cat, _ = _resolve_unenriched_ngwaf_bots(service, scope, 3600)
         if fb_totals:
@@ -833,18 +970,53 @@ def _ngwaf_verified_bots(service: HighScaleService, scope: _Scope) -> list[dict[
 
 
 def _ngwaf_verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_seconds: int) -> list[dict[str, Any]]:
-    sql = (
-        f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-        f"custom_fields['ngwaf_bot'] AS bot_name, count() AS count FROM {scope.table} "
-        "WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
-        if scope.filtered
-        else f"SELECT intDiv(toUnixTimestamp(bucket_start), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-        f"value AS bot_name, sum(requests) AS count FROM security_minute_dimensions WHERE {_NGWAF_PROJECTION_WHERE} "
-        "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
-    )
+    from backend.high_scale.value_rollup import split_minute_window
+
+    extra_params: dict[str, Any] = {}
+    if scope.filtered:
+        sql = (
+            f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
+            f"custom_fields['ngwaf_bot'] AS bot_name, count() AS count FROM {scope.table} "
+            "WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
+        )
+    else:
+        int_start, int_end, edges = split_minute_window(scope.start, scope.end)
+        if not edges:
+            sql = (
+                f"SELECT intDiv(toUnixTimestamp(bucket_start), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
+                f"value AS bot_name, sum(requests) AS count FROM security_minute_dimensions WHERE {_NGWAF_PROJECTION_WHERE} "
+                "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
+            )
+        elif int_start >= int_end:
+            sql = (
+                f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
+                f"custom_fields['ngwaf_bot'] AS bot_name, count() AS count FROM {scope.table} "
+                "WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
+            )
+        else:
+            extra_params["int_start"] = int_start
+            extra_params["int_end"] = int_end
+            edge_clause = _edge_ts_clause(edges, extra_params)
+            fact_fence = visible_publication_fence_sql(
+                "request", client=service.client, service_id=service.service_id, table=scope.table
+            )
+            sql = (
+                "SELECT bucket_ts, bot_name, sum(req_cnt) AS count FROM ("
+                f"SELECT intDiv(toUnixTimestamp(bucket_start), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
+                "value AS bot_name, toUInt64(requests) AS req_cnt FROM security_minute_dimensions "
+                f"WHERE service_id={{service_id:String}} AND {visible_publication_fence_sql('security_dimensions')} "
+                "AND dimension='ngwaf_bot' AND bucket_start >= {int_start:DateTime64(3)} "
+                "AND bucket_start < {int_end:DateTime64(3)} "
+                "UNION ALL "
+                f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
+                f"custom_fields['ngwaf_bot'] AS bot_name, toUInt64(1) AS req_cnt FROM {scope.table} "
+                f"WHERE service_id={{service_id:String}} AND {fact_fence} AND {edge_clause} "
+                "AND custom_fields['ngwaf_bot'] != ''"
+                ") GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
+            )
     out = [
         {"time": _sec_iso(r["bucket_ts"]), "bot_name": r["bot_name"], "count": int(r["count"])}
-        for r in _run(service, scope, "ngwaf_verified_bots_ts", sql)
+        for r in _run(service, scope, "ngwaf_verified_bots_ts", sql, **extra_params)
     ]
     if is_real_clickhouse_client(service.client):
         _, _, _, fb_ts = _resolve_unenriched_ngwaf_bots(service, scope, bucket_seconds)
@@ -899,18 +1071,45 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
                 **hourly_rollup_params(h_start, h_end),
             )
         else:
+            from backend.high_scale.value_rollup import split_minute_window
+
             agg_fence = visible_publication_fence_sql(
                 "request_aggregate", client=service.client, service_id=service.service_id
             )
-            ua_rollup_rows = _run(
-                service,
-                scope,
-                "wellknown_bots_uas",
-                f"SELECT value AS ua FROM {agg_table} "
-                "WHERE service_id={service_id:String} AND dimension='ua' AND value != '' "
-                "AND bucket_start >= toStartOfMinute({start:DateTime64(3)}) AND bucket_start < {end:DateTime64(3)} "
-                f"AND {agg_fence} GROUP BY ua ORDER BY sum(request_count) DESC, ua LIMIT 5000",
-            )
+            int_start, int_end, edges = split_minute_window(scope.start, scope.end)
+            if not edges:
+                ua_rollup_rows = _run(
+                    service,
+                    scope,
+                    "wellknown_bots_uas",
+                    f"SELECT value AS ua FROM {agg_table} "
+                    "WHERE service_id={service_id:String} AND dimension='ua' AND value != '' "
+                    "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
+                    f"AND {agg_fence} GROUP BY ua ORDER BY sum(request_count) DESC, ua LIMIT 5000",
+                )
+            elif int_start < int_end:
+                ua_edge_params: dict[str, Any] = {"int_start": int_start, "int_end": int_end}
+                raw_edge_clause = _edge_ts_clause(edges, ua_edge_params)
+                fact_fence = visible_publication_fence_sql(
+                    "request", client=service.client, service_id=service.service_id, table=scope.table
+                )
+                ua_rollup_rows = _run(
+                    service,
+                    scope,
+                    "wellknown_bots_uas",
+                    f"SELECT ua FROM ("
+                    f"SELECT value AS ua, sum(request_count) AS cnt FROM {agg_table} "
+                    "WHERE service_id={service_id:String} AND dimension='ua' AND value != '' "
+                    "AND bucket_start >= {int_start:DateTime64(3)} AND bucket_start < {int_end:DateTime64(3)} "
+                    f"AND {agg_fence} GROUP BY ua "
+                    f"UNION ALL SELECT custom_fields['ua'] AS ua, toUInt64(count()) AS cnt FROM {scope.table} "
+                    f"WHERE service_id={{service_id:String}} AND {fact_fence} AND {raw_edge_clause} "
+                    "AND custom_fields['ua'] != '' GROUP BY ua"
+                    ") GROUP BY ua ORDER BY sum(cnt) DESC, ua LIMIT 5000",
+                    **ua_edge_params,
+                )
+            else:
+                ua_rollup_rows = []
         if ua_rollup_rows:
             matcher = build_well_known_bots_matcher()
             matching_uas = [str(r["ua"]) for r in ua_rollup_rows if r.get("ua") and matcher(str(r["ua"]))]
@@ -1179,6 +1378,7 @@ def _hs_window_exceeds_exact_budget(
     if start is None or end is None:
         return False
     agg_table = request_aggregates_read_table()
+    fact_table = request_facts_read_table()
     memo_key = service_digest_key(
         service_id,
         {
@@ -1188,23 +1388,58 @@ def _hs_window_exceeds_exact_budget(
             "e": normalize_cache_bound(end),
             "max_rows": int(max_rows),
             "t": agg_table,
+            "rt": fact_table,
         },
     )
     if (cached := _security_memo.cache.get(memo_key)) is not None:
         return bool(cached)
     try:
+        from backend.high_scale.value_rollup import split_minute_window
+
         agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
-        rows = client.execute(
-            "/* hs_security:window_budget */ "
-            "SELECT toUInt64(sum(request_count)) AS total_requests "
-            f"FROM {agg_table} "
-            "WHERE service_id = {service_id:String} "
-            "AND dimension = 'cache' "
-            "AND bucket_start >= toStartOfMinute({start:DateTime64(3)}) "
-            "AND bucket_start < {end:DateTime64(3)} "
-            f"AND {agg_fence}",
-            {"service_id": service_id, "start": start, "end": end},
-        )
+        int_start, int_end, edges = split_minute_window(start, end)
+        q_params: dict[str, Any] = {"service_id": service_id, "start": start, "end": end}
+        if not edges:
+            sql = (
+                "/* hs_security:window_budget */ "
+                "SELECT toUInt64(sum(request_count)) AS total_requests "
+                f"FROM {agg_table} "
+                "WHERE service_id = {service_id:String} "
+                "AND dimension = 'cache' "
+                "AND bucket_start >= {start:DateTime64(3)} "
+                "AND bucket_start < {end:DateTime64(3)} "
+                f"AND {agg_fence}"
+            )
+        elif int_start < int_end:
+            q_params["int_start"] = int_start
+            q_params["int_end"] = int_end
+            fact_fence = visible_publication_fence_sql(
+                "request", client=client, service_id=service_id, table=fact_table
+            )
+            raw_edge_clause = _edge_ts_clause(edges, q_params)
+            sql = (
+                "/* hs_security:window_budget */ "
+                "SELECT toUInt64(sum(request_count)) AS total_requests FROM ("
+                f"SELECT toUInt64(sum(request_count)) AS request_count FROM {agg_table} "
+                "WHERE service_id = {service_id:String} AND dimension = 'cache' "
+                "AND bucket_start >= {int_start:DateTime64(3)} AND bucket_start < {int_end:DateTime64(3)} "
+                f"AND {agg_fence} "
+                f"UNION ALL SELECT toUInt64(count()) AS request_count FROM {fact_table} "
+                f"WHERE service_id = {{service_id:String}} AND {fact_fence} AND {raw_edge_clause})"
+            )
+        else:
+            fact_fence = visible_publication_fence_sql(
+                "request", client=client, service_id=service_id, table=fact_table
+            )
+            sql = (
+                "/* hs_security:window_budget */ "
+                f"SELECT toUInt64(count()) AS total_requests FROM {fact_table} "
+                "WHERE service_id = {service_id:String} "
+                "AND event_timestamp >= {start:DateTime64(3)} "
+                "AND event_timestamp < {end:DateTime64(3)} "
+                f"AND {fact_fence}"
+            )
+        rows = client.execute(sql, q_params)
         total = int((rows[0].get("total_requests") if rows else 0) or 0)
         exceeded = total > max_rows
         _security_memo.cache[memo_key] = exceeded
@@ -1274,24 +1509,66 @@ def _sec_combined_ngwaf(
     *,
     allow_unenriched_fallback: bool = True,
 ) -> dict[str, Any]:
-    sql = (
-        f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-        "custom_fields['ngwaf_bot'] AS bot_name, "
-        "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
-        "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
-        "count() AS count "
-        f"FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
-        "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
-        if scope.filtered
-        else f"SELECT intDiv(toUnixTimestamp(bucket_start), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-        "value AS bot_name, "
-        "anyIf(wellknown_bot_name, wellknown_bot_name != '') AS wk_name, "
-        "anyIf(bot_category, bot_category != '') AS bot_cat, "
-        "sum(requests) AS count "
-        f"FROM security_minute_dimensions WHERE {_NGWAF_PROJECTION_WHERE} "
-        "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
-    )
-    rows = _run(service, scope, "ngwaf_combined", sql)
+    from backend.high_scale.value_rollup import split_minute_window
+
+    extra_params: dict[str, Any] = {}
+    if scope.filtered:
+        sql = (
+            f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
+            "custom_fields['ngwaf_bot'] AS bot_name, "
+            "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
+            "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
+            "count() AS count "
+            f"FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
+            "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
+        )
+    else:
+        int_start, int_end, edges = split_minute_window(scope.start, scope.end)
+        if not edges:
+            sql = (
+                f"SELECT intDiv(toUnixTimestamp(bucket_start), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
+                "value AS bot_name, "
+                "anyIf(wellknown_bot_name, wellknown_bot_name != '') AS wk_name, "
+                "anyIf(bot_category, bot_category != '') AS bot_cat, "
+                "sum(requests) AS count "
+                f"FROM security_minute_dimensions WHERE {_NGWAF_PROJECTION_WHERE} "
+                "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
+            )
+        elif int_start >= int_end:
+            sql = (
+                f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
+                "custom_fields['ngwaf_bot'] AS bot_name, "
+                "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
+                "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
+                "count() AS count "
+                f"FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
+                "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
+            )
+        else:
+            extra_params["int_start"] = int_start
+            extra_params["int_end"] = int_end
+            edge_clause = _edge_ts_clause(edges, extra_params)
+            fact_fence = visible_publication_fence_sql(
+                "request", client=service.client, service_id=service.service_id, table=scope.table
+            )
+            sql = (
+                "SELECT bucket_ts, bot_name, anyIf(wk_name, wk_name != '') AS wk_name, "
+                "anyIf(bot_cat, bot_cat != '') AS bot_cat, sum(req_cnt) AS count FROM ("
+                f"SELECT intDiv(toUnixTimestamp(bucket_start), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
+                "value AS bot_name, wellknown_bot_name AS wk_name, bot_category AS bot_cat, "
+                "toUInt64(requests) AS req_cnt FROM security_minute_dimensions "
+                f"WHERE service_id={{service_id:String}} AND {visible_publication_fence_sql('security_dimensions')} "
+                "AND dimension='ngwaf_bot' AND bucket_start >= {int_start:DateTime64(3)} "
+                "AND bucket_start < {int_end:DateTime64(3)} "
+                "UNION ALL "
+                f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
+                "custom_fields['ngwaf_bot'] AS bot_name, custom_fields['ngwaf_wellknown_bot'] AS wk_name, "
+                f"custom_fields['ngwaf_bot_category'] AS bot_cat, toUInt64(1) AS req_cnt FROM {scope.table} "
+                f"WHERE service_id={{service_id:String}} AND {fact_fence} AND {edge_clause} "
+                "AND custom_fields['ngwaf_bot'] != ''"
+                ") GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
+            )
+    rows = _run(service, scope, "ngwaf_combined", sql, **extra_params)
     ts_counts: dict[tuple[str, str], int] = defaultdict(int)
     bot_totals: dict[str, int] = defaultdict(int)
     bot_wk: dict[str, str] = {}
@@ -2217,11 +2494,40 @@ def _top_bots(
         ua_sql = f"SELECT ua, sum(cnt) AS cnt FROM ({union_sql}) GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {{ua_limit:UInt32}}"
         ua_extra_params = hourly_rollup_params(h_start, h_end)
     else:
-        ua_sql = (
-            f"SELECT value AS ua, sum(request_count) AS cnt FROM {agg_table} "
-            f"WHERE {_UA_PROJECTION_WHERE} AND value != '' GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {{ua_limit:UInt32}}"
-        )
-        ua_extra_params = {}
+        from backend.high_scale.value_rollup import split_minute_window
+
+        int_start, int_end, edges = split_minute_window(scope.start, scope.end)
+        if not edges:
+            ua_sql = (
+                f"SELECT value AS ua, sum(request_count) AS cnt FROM {agg_table} "
+                f"WHERE {_UA_PROJECTION_WHERE} AND value != '' GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {{ua_limit:UInt32}}"
+            )
+            ua_extra_params = {}
+        elif int_start < int_end:
+            ua_extra_params = {"int_start": int_start, "int_end": int_end}
+            raw_edge_clause = _edge_ts_clause(edges, ua_extra_params)
+            fact_fence = visible_publication_fence_sql(
+                "request", client=service.client, service_id=service.service_id, table=scope.table
+            )
+            ua_sql = (
+                f"SELECT ua, sum(cnt) AS cnt FROM ("
+                f"SELECT value AS ua, sum(request_count) AS cnt FROM {agg_table} "
+                f"WHERE service_id={{service_id:String}} AND {visible_publication_fence_sql('request_aggregate')} "
+                "AND dimension='ua' AND value != '' "
+                "AND bucket_start >= {int_start:DateTime64(3)} AND bucket_start < {int_end:DateTime64(3)} "
+                "GROUP BY ua "
+                f"UNION ALL SELECT custom_fields['ua'] AS ua, toUInt64(count()) AS cnt FROM {scope.table} "
+                f"WHERE service_id={{service_id:String}} AND {fact_fence} AND {raw_edge_clause} "
+                "AND custom_fields['ua'] != '' GROUP BY ua"
+                ") GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {ua_limit:UInt32}"
+            )
+        else:
+            ua_sql = (
+                f"SELECT custom_fields['ua'] AS ua, count() AS cnt FROM {scope.table} "
+                "WHERE __WHERE__ AND custom_fields['ua'] != '' "
+                "GROUP BY ua ORDER BY cnt DESC, ua ASC LIMIT {ua_limit:UInt32}"
+            )
+            ua_extra_params = {}
     if hasattr(service.client, "responses"):
         ua_rows = _run(service, scope, "top_bots_ua", ua_sql, ua_limit=_BOT_UA_CLASSIFY_LIMIT, **ua_extra_params)
         ngwaf_rows = _ngwaf_summary(service, scope, limit=n)

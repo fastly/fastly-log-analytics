@@ -9,10 +9,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
 from backend.high_scale._common import (
     MAX_PAGE_SIZE,
-    REQUEST_TIMESTAMP_SQL,
+    REQUEST_FACTS_V2_CLIENT_IP_SQL,
     KeysetCursor,
+    request_timestamp_sql,
     visible_rollup_publication_fence_sql,
 )
 from backend.high_scale.archive import ServingWatermark
@@ -93,12 +95,14 @@ def query_request_facts(
     decoded = KeysetCursor.decode(cursor, cursor_secret) if cursor else None
     if decoded and (decoded.service_id != service_id or decoded.domain != "request"):
         raise ValueError("cursor does not belong to this service and domain")
+    table = request_facts_read_table()
+    ip_col = f"{REQUEST_FACTS_V2_CLIENT_IP_SQL} AS client_ip" if table == REQUEST_FACTS_V2_TABLE else "client_ip"
     return _query_facts(
         client,
         service_id=service_id,
         domain="request",
-        table="request_facts",
-        columns="source_object_key, source_object_version, line_ordinal, country, client_ip, url, custom_fields, cmcd",
+        table=table,
+        columns=f"source_object_key, source_object_version, line_ordinal, country, {ip_col}, url, custom_fields, cmcd",
         start=start,
         end=end,
         cursor_secret=cursor_secret,
@@ -179,7 +183,7 @@ def _query_facts(
         "end": end_utc,
         "limit": limit + 1,
     }
-    timestamp_sql = REQUEST_TIMESTAMP_SQL if domain == "request" else "event_timestamp"
+    timestamp_sql = request_timestamp_sql(table) if domain == "request" else "event_timestamp"
     if domain == "request":
         params["scan_start"] = start_utc.replace(microsecond=0)
     filter_clauses: list[str] = []
@@ -220,6 +224,7 @@ def _query_facts(
             micro_clause += f" AND {timestamp_sql} >= {{start:DateTime64(3)}}"
         if end_utc.microsecond:
             micro_clause += f" AND {timestamp_sql} < {{end:DateTime64(3)}}"
+        pub_state_clause = "" if table == REQUEST_FACTS_V2_TABLE else "AND publication_state = 'visible' "
         # REQUEST_TIMESTAMP_SQL stays within [event_timestamp, event_timestamp + 1s),
         # so the top-K rows by (REQUEST_TIMESTAMP_SQL, event_id) lie strictly before scan_upper.
         sql_query = (
@@ -231,7 +236,7 @@ def _query_facts(
             "PREWHERE service_id={service_id:String} "
             "AND event_timestamp >= {scan_start:DateTime64(3)} "
             "AND event_timestamp < {end:DateTime64(3)} "
-            "AND publication_state = 'visible' "
+            f"{pub_state_clause}"
             f"WHERE {common_where}{micro_clause} "
             "ORDER BY toStartOfHour(event_timestamp) ASC, event_timestamp ASC "
             "LIMIT {limit:UInt32}"
@@ -243,7 +248,7 @@ def _query_facts(
             "AND event_timestamp >= {scan_start:DateTime64(3)} "
             "AND event_timestamp < {end:DateTime64(3)} "
             "AND event_timestamp < coalesce(scan_upper, {scan_start:DateTime64(3)}) "
-            "AND publication_state = 'visible' "
+            f"{pub_state_clause}"
             f"WHERE {common_where}{micro_clause} "
             f"ORDER BY {timestamp_sql} ASC, {event_column} ASC "
             "LIMIT {limit:UInt32}"
