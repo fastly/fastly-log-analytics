@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS assets_minute_dims
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/assets_minute_dims', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible, batch_id)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;
 
 CREATE TABLE IF NOT EXISTS assets_minute_hotspots
 (
@@ -40,4 +41,5 @@ CREATE TABLE IF NOT EXISTS assets_minute_hotspots
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/assets_minute_hotspots', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, kind, bucket_start, url, status, asset_type, batch_id)
-TTL bucket_start + INTERVAL 30 DAY;
+TTL bucket_start + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1;

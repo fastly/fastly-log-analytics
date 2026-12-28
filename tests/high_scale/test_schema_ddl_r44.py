@@ -12,7 +12,10 @@ from uuid import uuid4
 
 import pytest
 
-from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+from backend.high_scale.archive.clickhouse_batch import (
+    install_clickhouse_schema,
+    prepare_schema_sql,
+)
 
 pytestmark = pytest.mark.no_postgres
 
@@ -362,3 +365,45 @@ def test_r44_online_safe_alters_apply_cleanly_in_chdb() -> None:
         queries = _create_queries(db, db_name)
         for table in TTL_DROP_TABLES:
             assert "ttl_only_drop_parts = 1" in queries[table], table
+
+
+class _ChdbClient:
+    def __init__(self, db: Any) -> None:
+        self._db = db
+        self.statements: list[str] = []
+
+    def execute(self, sql: str) -> list[dict[str, Any]]:
+        self.statements.append(sql)
+        raw = str(self._db.query(sql, "JSON")).strip()
+        return json.loads(raw)["data"] if raw else []
+
+
+def test_daily_partitions_expire_whole_and_older_tables_catch_up_without_a_rewrite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_PROFILE", "local")
+    with _isolated_chdb() as (db, db_name):
+        for path in sorted(SQL_ROOT.glob("*.sql")):
+            for stmt in _statements(path.name):
+                if stmt.startswith("CREATE TABLE"):
+                    db.query(re.sub(r"(?:,\s*|\bSETTINGS\s+)ttl_only_drop_parts\s*=\s*1", "", stmt))
+        assert not [t for t, ddl in _create_queries(db, db_name).items() if "ttl_only_drop_parts" in ddl]
+        db.query(
+            "INSERT INTO origin_minute_dimensions (service_id, bucket_start, dimension, value) "
+            "VALUES ('svc', now(), 'origin', 'a')"
+        )
+
+        client = _ChdbClient(db)
+        install_clickhouse_schema(client)  # type: ignore[arg-type]
+
+        queries = _create_queries(db, db_name)
+        daily = {t for t, ddl in queries.items() if "PARTITION BY toYYYYMMDD(" in ddl and " TTL " in ddl}
+        assert len(daily) > 20
+        assert [t for t in sorted(daily) if "ttl_only_drop_parts = 1" not in queries[t]] == []
+        # Dropping only whole parts would keep a monthly or unpartitioned table's rows weeks past their TTL.
+        assert [t for t in queries if t not in daily and "ttl_only_drop_parts" in queries[t]] == []
+        assert _query_json(db, f"SELECT table FROM system.mutations WHERE database = '{db_name}'") == []
+
+        client.statements.clear()
+        install_clickhouse_schema(client)  # type: ignore[arg-type]
+        assert not [s for s in client.statements if "ttl_only_drop_parts" in s and s.startswith("ALTER")]

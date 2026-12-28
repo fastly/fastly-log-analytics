@@ -115,7 +115,7 @@ In addition to claiming and ingesting `discovered` request/RUM objects from `hig
 
 No scheduled job expires log data (`metadata_cleanup_{id}` only prunes operational tables). Two mechanisms do it, independently:
 
-- **ClickHouse serving tables** expire rows through fixed table `TTL`s in `backend/high_scale/sql/*.sql`: 30 days for the fact and minute/bucket tables, 90 days for `request_aggregates_1h`. These don't follow the per-service retention settings.
+- **ClickHouse serving tables** expire rows through fixed table `TTL`s in `backend/high_scale/sql/*.sql`: 30 days for the fact and minute/bucket tables, 90 days for `request_aggregates_1h`. These don't follow the per-service retention settings. Daily-partitioned tables set `ttl_only_drop_parts`, so ClickHouse drops an expired day in one go instead of rewriting parts to remove a few rows at a time. A row can stay up to about a day past its TTL. The worker adds the setting at startup to tables that don't have one.
 - **FOS archive Parquet** is expired by `HighScaleArchiveExpirer` (`backend/high_scale/postgres_control/deletion.py`), which `_run_deletion_sweeps` runs at most every 30 s. It keeps request archives for `provisioning.cron_sync.data_retention_days` (default 30) and RUM archives for `rum_retention_days` (defaults to the request value), plus a one-day margin (`ARCHIVE_EXPIRY_MARGIN_DAYS`). `0` keeps that archive forever. Each expired manifest's artifact is deleted from FOS and the manifest gets `archive_expired_at`; a failed delete stays eligible for the next sweep.
 
 ---

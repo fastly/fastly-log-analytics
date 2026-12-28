@@ -299,6 +299,52 @@ def _ensure_network_projection(client: HttpClickHouseClient, log: logging.Logger
         log.warning("Failed to add projection to network_minute_dimensions: %s", exc)
 
 
+# CREATE TABLE IF NOT EXISTS never reaches an installed table, so these are added to it when it has no value of its own.
+_UPGRADED_TABLE_SETTINGS = ("ttl_only_drop_parts",)
+
+
+def _declared_table_settings() -> dict[str, dict[str, str]]:
+    sql_root = Path(__file__).resolve().parent.parent / "sql"
+    declared: dict[str, dict[str, str]] = {}
+    for filename in _SCHEMA_FILES:
+        for stmt in (sql_root / filename).read_text("utf-8").split(";"):
+            table = re.search(r"^CREATE TABLE IF NOT EXISTS (\w+)", stmt, re.MULTILINE)
+            clause = re.search(r"^SETTINGS\b(.*)", stmt, re.MULTILINE | re.DOTALL)
+            if not table or not clause:
+                continue
+            settings = dict(re.findall(r"(\w+)\s*=\s*([\w.]+)", clause.group(1)))
+            wanted = {name: settings[name] for name in _UPGRADED_TABLE_SETTINGS if name in settings}
+            if wanted:
+                declared[table.group(1)] = wanted
+    return declared
+
+
+def _ensure_table_settings(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    try:
+        rows = client.execute("SELECT name, engine_full FROM system.tables WHERE database = currentDatabase()") or []
+    except Exception as exc:
+        log.warning("Failed to inspect table settings: %s", exc)
+        return
+    declared = _declared_table_settings()
+    for row in rows:
+        if not isinstance(row, Mapping) or not row.get("engine_full"):
+            continue
+        table = str(row.get("name") or "")
+        engine_full = str(row["engine_full"])
+        missing = [
+            f"{name} = {value}"
+            for name, value in declared.get(table, {}).items()
+            if not re.search(rf"\b{name}\s*=", engine_full)
+        ]
+        if not missing:
+            continue
+        try:
+            client.execute(f"ALTER TABLE {table} MODIFY SETTING {', '.join(missing)}")
+            log.info("Applied %s to %s", ", ".join(missing), table)
+        except Exception as exc:
+            log.warning("Failed to update settings on %s: %s", table, exc)
+
+
 def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger | None = None) -> None:
     """Upgrade legacy MATERIALIZED ``_cf_*`` columns to direct ``DEFAULT ''`` columns and update MVs."""
     active_log = log or logging.getLogger(__name__)
@@ -306,6 +352,7 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
     _ensure_performance_summary_ttl_columns(client, active_log)
     _ensure_network_dimension_columns(client, active_log)
     _ensure_network_projection(client, active_log)
+    _ensure_table_settings(client, active_log)
     cf_specs = {**_SYSTEM_MATERIALIZED_CF_SPECS, **get_materialized_cf_specs()}
     try:
         rows = (
