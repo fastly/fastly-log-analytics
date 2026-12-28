@@ -18,6 +18,7 @@ import {
 } from "./insights";
 import {
   CLOUD_INSIGHT_DETECTORS,
+  hasBaselineFingerprintCoverage,
   insightFollowUpChunks,
   insightScanColumns,
   insightsOverBudget,
@@ -149,10 +150,35 @@ export function isWindowOnlyInsightsDetectors(detectors: readonly string[] | nul
   );
 }
 
-function needsRawFingerprintBaseline(detectors: readonly string[] | null | undefined): boolean {
-  return Boolean(detectors?.some((id) => INSIGHT_DEFINITIONS.some((definition) =>
+function isFingerprintBaselineDetector(id: string): boolean {
+  return INSIGHT_DEFINITIONS.some((definition) =>
     definition.id === id && fingerprintInputForInsight(definition, "ja4") !== null
-    && !CURRENT_WINDOW_INSIGHT_DETECTORS.has(id))));
+    && !CURRENT_WINDOW_INSIGHT_DETECTORS.has(id));
+}
+
+function fingerprintBaselineNeedsRaw(
+  id: string,
+  baseline: RollupResult,
+  enabledFields?: ReadonlySet<string>,
+): boolean {
+  if (!isFingerprintBaselineDetector(id)) return false;
+  if (enabledFields && enabledFields.size > 0) {
+    if (enabledFields.has("ja4") && hasBaselineFingerprintCoverage(baseline.rollup, id, "ja4")) return false;
+    if (enabledFields.has("ja3") && hasBaselineFingerprintCoverage(baseline.rollup, id, "ja3")) return false;
+    return true;
+  }
+  if (hasBaselineFingerprintCoverage(baseline.rollup, id, "ja4")) return false;
+  if (hasBaselineFingerprintCoverage(baseline.rollup, id, "ja3")) return false;
+  return true;
+}
+
+function needsRawFingerprintBaseline(
+  detectors: readonly string[] | null | undefined,
+  baseline?: RollupResult | null,
+  enabledFields?: ReadonlySet<string>,
+): boolean {
+  if (!baseline || !detectors) return false;
+  return detectors.some((id) => fingerprintBaselineNeedsRaw(id, baseline, enabledFields));
 }
 
 export function isBoundedInsightsRequest(
@@ -161,7 +187,7 @@ export function isBoundedInsightsRequest(
 ): boolean {
   return request.headers.get("x-fla-insights-followup") === "1"
     || request.headers.get("x-fla-insights-window-only") === "1"
-    || needsRawFingerprintBaseline(detectors);
+    || Boolean(detectors?.some(isFingerprintBaselineDetector));
 }
 
 /**
@@ -371,15 +397,20 @@ async function cloudInsightsBaseline(
   const body = await request.clone().json() as Record<string, unknown>;
   deps.assertAdapterEpoch(request, entryMetaEpoch);
   const detectors = Array.isArray(body.detectors) ? body.detectors as string[] : null;
-  if (needsRawFingerprintBaseline(detectors)) return null;
   if (isWindowOnlyInsightsDetectors(detectors)) {
     return null;
   }
   const baseline = await loadInsightsBaselineRollup(request, body, entryMetaEpoch, deps, onBaselineResolved);
   if (baseline && detectors) {
+    const enabledFields = Array.isArray(body.enabled_log_fields)
+      ? new Set((body.enabled_log_fields as unknown[]).map(String))
+      : undefined;
     const deferred = insightsDeferredDetectors(baseline.rollup);
     const schemaUnevaluated = insightsSchemaUnevaluatedDetectors(baseline.rollup);
-    if (detectors.some((id) => deferred.has(id) || schemaUnevaluated.has(id))) return null;
+    if (detectors.some((id) =>
+      deferred.has(id) || schemaUnevaluated.has(id) || fingerprintBaselineNeedsRaw(id, baseline, enabledFields))) {
+      return null;
+    }
   }
   return baseline;
 }
@@ -422,7 +453,6 @@ export async function prepareInsightsWorkScan(
   const prelimInsights = insightBudget && insightDetectors ? insightFollowUpChunks(insightDetectors) : null;
   const hasAlwaysRawBaseline = Boolean(
     insightDetectors?.some((id) =>
-      needsRawFingerprintBaseline([id]) ||
       Boolean(
         GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.raw_only &&
         !GENERATED_INSIGHT_SUMMARY_CONTRACT[id]?.window_only,
@@ -710,14 +740,21 @@ async function insightsFollowUpOverBudget(
     : canReusePreloaded
       ? preloadedBaseline.result
       : await loadInsightsBaselineRollup(request, sharedBody, entryMetaEpoch, deps);
+  const enabledFields = Array.isArray(sharedBody.enabled_log_fields)
+    ? new Set((sharedBody.enabled_log_fields as unknown[]).map(String))
+    : undefined;
   const baselineDeferred = baselineResult ? insightsDeferredDetectors(baselineResult.rollup) : null;
   const baselineSchemaUnevaluated = baselineResult
     ? insightsSchemaUnevaluatedDetectors(baselineResult.rollup)
+    : null;
+  const rawFingerprintBaseline = baselineResult
+    ? new Set(detectorIds.filter((id) => fingerprintBaselineNeedsRaw(id, baselineResult, enabledFields)))
     : null;
   const chunks = baselineResult
     ? insightFollowUpChunks(detectorIds, {
         deferred: baselineDeferred ?? undefined,
         schemaUnevaluated: baselineSchemaUnevaluated ?? undefined,
+        rawFingerprintBaseline: rawFingerprintBaseline ?? undefined,
         hasBaseline: true,
       })
     : insightFollowUpChunks(detectorIds, { hasBaseline: false });
@@ -770,7 +807,7 @@ async function insightsFollowUpOverBudget(
   const skipped: ReturnType<typeof insightsOverBudget>[] = [];
   const failedColSets: Array<{ windowOnly: boolean; cols: Set<string>; detail: CloudBudgetDetail }> = [];
   const initialUsedBaseline = baselineResult !== null
-    && !needsRawFingerprintBaseline(detectorIds)
+    && !needsRawFingerprintBaseline(detectorIds, baselineResult, enabledFields)
     && !detectorIds.some((id) => baselineDeferred?.has(id) || baselineSchemaUnevaluated?.has(id));
   let failedFullRangeFilesDetail: CloudBudgetDetail | null =
     !initialUsedBaseline && error.detail.unit === "files" ? error.detail : null;
@@ -786,7 +823,7 @@ async function insightsFollowUpOverBudget(
       continue;
     }
     const chunkBaseline: RollupResult | null =
-      chunk.windowOnly || !baselineResult || needsRawFingerprintBaseline(chunk.ids) ||
+      chunk.windowOnly || !baselineResult || needsRawFingerprintBaseline(chunk.ids, baselineResult, enabledFields) ||
       chunk.ids.some((id) => baselineDeferred?.has(id) || baselineSchemaUnevaluated?.has(id))
         ? null
         : baselineResult;

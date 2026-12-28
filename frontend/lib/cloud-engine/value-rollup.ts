@@ -7,9 +7,10 @@ import {
 } from "./bots/classify";
 import { parquetMetadata } from "hyparquet";
 import { cacheOutcome, cacheRatio, isBlankCacheState, type CacheOutcome } from "./cache-state";
+import { Histogram } from "./dashboard/histogram";
 import { readColumns } from "./dashboard/parquet";
 import type {
-  PrefetchedRollupManifest, Rollup, RollupAgg, RollupResidual, RollupResult, RollupValue,
+  PrefetchedRollupManifest, Rollup, RollupAgg, RollupAsset, RollupOverview, RollupResidual, RollupResult, RollupValue,
 } from "./dashboard/rollup-query";
 import {
   allCacheOutcomesKnown,
@@ -25,7 +26,7 @@ import {
 import { normalizeProtocolBucket, parseEpochMs, roundTo } from "./network";
 import type { NetworkRollupMeta } from "./network-rollup";
 import {
-  getOrCreateAgg, parquetKind, toBoolean, toFiniteNumber, type ParquetKind,
+  getOrCreateAgg, getOrCreateSeriesBucket, incrementFieldCount, parquetKind, toBoolean, toFiniteNumber, type ParquetKind,
 } from "./residual-primitives";
 import { sourceMarkerCompleteProbabilityV2 } from "./source-coverage";
 import {
@@ -1077,6 +1078,309 @@ function createFilteredValueResidual(filter: FilteredRollupFilter): RollupResidu
  * section reads, a chart interval other than a day for a section with a series,
  * or a range the summaries (and residual budget) don't cover (see `queryRollup`).
  */
+const VALUE_SUMMARY_SERIES_STEP_MS = 300_000;
+const VALUE_SUMMARY_DAY_MS = 86_400_000;
+const VALUE_SUMMARY_RESIDUAL_FIELDS = [...VALUE_ALL_FIELDS_BASE, "ua"] as const;
+const VALUE_SUMMARY_RESIDUAL_COLUMNS = [
+  "timestamp",
+  "url",
+  "resp_bytes",
+  "elapsed",
+  "edge",
+  "waf_resp",
+  "waf_sig",
+  "_bot_name",
+  "io_input_format",
+  "io_input_bytes",
+  "io_output_bytes",
+  "sample_prob",
+  "_fla_source_fields_v1",
+  ...VALUE_SUMMARY_RESIDUAL_FIELDS,
+] as const;
+const VALUE_SUMMARY_RESIDUAL_KEYS = new Set<string>([
+  "overview",
+  VALUE_UNSAMPLED_COVERAGE,
+  VALUE_RAW_ONLY,
+  "series5/overall",
+  "series5/proto",
+  "value/cache",
+  "value/shield",
+  "value/waf_signal",
+  "value/bot_name",
+  "value/io",
+  "value/io_both",
+  "value/io_pair",
+  "bins/verified_bot",
+  "assets/asset",
+  ...VALUE_SUMMARY_RESIDUAL_FIELDS.map((f) => `all_fields/${f}`),
+]);
+const VALUE_SUMMARY_IMAGE_EXTS = [".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif", ".ico"] as const;
+const VALUE_SUMMARY_CACHE_CLASS: Record<CacheOutcome, string> = {
+  hit: "HIT", miss: "MISS", pass: "PASS", synthetic: "SYNTH", error: "ERROR", other: "OTHER",
+};
+
+function residualFieldString(v: unknown): string | null {
+  if (v == null) return null;
+  if (typeof v === "string") return v;
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "number" || typeof v === "bigint") return String(v);
+  return null;
+}
+
+function getOrCreateResidualValue(
+  table: Map<string, Map<string, Map<number, RollupValue>>>,
+  field: string,
+  value: string,
+  day: number,
+): RollupValue {
+  let byVal = table.get(field);
+  if (!byVal) {
+    byVal = new Map();
+    table.set(field, byVal);
+  }
+  let byDay = byVal.get(value);
+  if (!byDay) {
+    byDay = new Map();
+    byVal.set(value, byDay);
+  }
+  let sums = byDay.get(day);
+  if (!sums) {
+    sums = emptyValue();
+    byDay.set(day, sums);
+  }
+  return sums;
+}
+
+function isResidualImage(ct: string, urlLc: string): boolean {
+  return ct === "image" || ct.startsWith("image/") || (ct === "" && VALUE_SUMMARY_IMAGE_EXTS.some((ext) => urlLc.endsWith(ext)));
+}
+
+const VALUE_SUMMARY_RESIDUAL: RollupResidual = {
+  id: "value-summary-residual-v1",
+  columns: VALUE_SUMMARY_RESIDUAL_COLUMNS,
+  maxBytes: DEFAULT_RESIDUAL_MAX_BYTES,
+  keys: VALUE_SUMMARY_RESIDUAL_KEYS,
+  accumulate(fromMs, toMs) {
+    const series = new Map<string, Map<string, Map<number, RollupAgg>>>();
+    const fields = new Map<string, Map<string, number>>();
+    const value = new Map<string, Map<string, Map<number, RollupValue>>>();
+    const assets = new Map<string, RollupAsset>();
+    let botNameTotal = 0;
+    let verifiedBotTotal = 0;
+    let unsampled = true;
+    const samplingMarkers = new Map<unknown, boolean | null>();
+    const overview = {
+      requests: 0,
+      totalBandwidth: 0,
+      threatsBlocked: 0,
+      hitElapsedSum: 0,
+      hitElapsedCount: 0,
+      missElapsedSum: 0,
+      missElapsedCount: 0,
+      cacheV2Requests: 0,
+    };
+    const imageAssetKey = JSON.stringify(["Images", "", "", 0, 0, 1]);
+    return {
+      async add(file) {
+        const kinds = new Map<string, ParquetKind>(
+          parquetMetadata(file).schema.slice(1).map((element) => [
+            element.name,
+            parquetKind(element, FILTERED_PARQUET_KIND_POLICY),
+          ]),
+        );
+        if (kinds.get("timestamp") !== "ts") return;
+        const presentCols = VALUE_SUMMARY_RESIDUAL_COLUMNS.filter((name) => kinds.get(name));
+        const { rows, columns } = await readColumns(file, presentCols);
+        const empty: ArrayLike<unknown> = { length: rows };
+        const ts = columns.get("timestamp") ?? empty;
+        const urlCol = columns.get("url") ?? empty;
+        const respBytesCol = columns.get("resp_bytes") ?? empty;
+        const elapsedCol = columns.get("elapsed") ?? empty;
+        const edgeCol = columns.get("edge") ?? empty;
+        const cacheCol = columns.get("cache") ?? empty;
+        const protoCol = columns.get("proto") ?? empty;
+        const wafCol = columns.get("waf") ?? empty;
+        const wafRespCol = columns.get("waf_resp") ?? empty;
+        const wafSigCol = columns.get("waf_sig") ?? empty;
+        const botNameCol = columns.get("_bot_name") ?? empty;
+        const ctCol = columns.get("content_type") ?? empty;
+        const respCtCol = columns.get("resp_header_content_type") ?? empty;
+        const ioOutFmtCol = columns.get("io_output_format") ?? empty;
+        const ioInFmtCol = columns.get("io_input_format") ?? empty;
+        const ioInBytesCol = columns.get("io_input_bytes") ?? empty;
+        const ioOutBytesCol = columns.get("io_output_bytes") ?? empty;
+        const sampleProb = columns.get("sample_prob") ?? empty;
+        const sourceMarkers = columns.get("_fla_source_fields_v1") ?? empty;
+        const sampleProbKind = kinds.get("sample_prob");
+        const presentFieldCols = VALUE_SUMMARY_RESIDUAL_FIELDS
+          .map((name) => [name, columns.get(name)] as const)
+          .filter((entry): entry is readonly [typeof VALUE_SUMMARY_RESIDUAL_FIELDS[number], ArrayLike<unknown>] => entry[1] !== undefined);
+
+        for (let i = 0; i < rows; i++) {
+          const tsMs = toFiniteNumber(ts[i]);
+          if (tsMs === null || tsMs < fromMs || tsMs >= toMs) continue;
+
+          if (unsampled) {
+            const marker = sourceMarkers[i];
+            if (!samplingMarkers.has(marker)) {
+              if (samplingMarkers.size >= 128) unsampled = false;
+              else samplingMarkers.set(marker, sourceMarkerCompleteProbabilityV2(marker));
+            }
+            const enabled = samplingMarkers.get(marker);
+            const prob = sampleProb[i];
+            if (
+              enabled == null ||
+              (sampleProbKind !== undefined && sampleProbKind !== "f") ||
+              (enabled ? prob !== 1 : prob != null)
+            ) {
+              unsampled = false;
+            }
+          }
+
+          const body = toFiniteNumber(respBytesCol[i]);
+          const bodyInt = body !== null ? Math.trunc(body) : 0;
+          const elapsedVal = toFiniteNumber(elapsedCol[i]);
+          const edgeBool = toBoolean(edgeCol[i]);
+          const wafBool = toBoolean(wafCol[i]);
+          const wafResp = toFiniteNumber(wafRespCol[i]);
+          const cacheCell = cacheCol[i];
+          const rawCache = typeof cacheCell === "string" && cacheCell.length > 0 ? cacheCell : null;
+          const cls = rawCache && !isBlankCacheState(rawCache) ? VALUE_SUMMARY_CACHE_CLASS[cacheOutcome(rawCache)] : "";
+          const protoCell = protoCol[i];
+          const protoStr = typeof protoCell === "string" && protoCell.length > 0 ? protoCell : "Other";
+
+          overview.requests += 1;
+          overview.totalBandwidth += bodyInt;
+          if (wafBool === true && wafResp === 406) overview.threatsBlocked += 1;
+          if (elapsedVal !== null) {
+            if (cls === "HIT") {
+              overview.hitElapsedSum += elapsedVal;
+              overview.hitElapsedCount += 1;
+            } else if (cls === "MISS") {
+              overview.missElapsedSum += elapsedVal;
+              overview.missElapsedCount += 1;
+            }
+          }
+
+          const step = Math.floor(tsMs / VALUE_SUMMARY_SERIES_STEP_MS) * VALUE_SUMMARY_SERIES_STEP_MS;
+          const overallAgg = getOrCreateSeriesBucket(series, "overall", "", step);
+          overallAgg.requests += 1;
+          overallAgg.respBytes += bodyInt;
+          if (elapsedVal !== null) (overallAgg.hists.elapsed ??= new Histogram()).add(Math.round(elapsedVal));
+          const protoAgg = getOrCreateSeriesBucket(series, "proto", protoStr, step);
+          protoAgg.requests += 1;
+          protoAgg.respBytes += bodyInt;
+
+          const day = Math.floor(tsMs / VALUE_SUMMARY_DAY_MS) * VALUE_SUMMARY_DAY_MS;
+          const vCache = getOrCreateResidualValue(value, "cache", cls, day);
+          vCache.requests += 1;
+          if (body !== null) {
+            vCache.respBytes += bodyInt;
+            vCache.bytesCount += 1;
+          }
+          if (elapsedVal !== null) {
+            vCache.elapsedSum += elapsedVal;
+            vCache.elapsedCount += 1;
+          }
+          if (edgeBool === false) {
+            getOrCreateResidualValue(value, "shield", cls, day).requests += 1;
+          }
+
+          const wafSigRaw = typeof wafSigCol[i] === "string" ? wafSigCol[i] as string : "";
+          if (wafSigRaw) {
+            for (const part of wafSigRaw.split(",")) {
+              if (part.length > 0) getOrCreateResidualValue(value, "waf_signal", part, day).requests += 1;
+              const trimmed = part.trim();
+              if (trimmed.length > 13 && trimmed.slice(0, 13).toLowerCase() === "verified-bot.") {
+                if (trimmed.slice(13).length > 0) {
+                  verifiedBotTotal += 1;
+                }
+              }
+            }
+          }
+
+          const botNameRaw = typeof botNameCol[i] === "string" && (botNameCol[i] as string).length > 0 ? (botNameCol[i] as string) : null;
+          if (botNameRaw !== null) {
+            getOrCreateResidualValue(value, "bot_name", botNameRaw, day).requests += 1;
+            botNameTotal += 1;
+          }
+
+          const rawCt = typeof ctCol[i] === "string" && (ctCol[i] as string).length > 0
+            ? (ctCol[i] as string)
+            : typeof respCtCol[i] === "string" ? (respCtCol[i] as string) : "";
+          const rawUrl = typeof urlCol[i] === "string" ? (urlCol[i] as string) : "";
+          if (isResidualImage(rawCt.toLowerCase(), rawUrl.toLowerCase())) {
+            const cur = assets.get(imageAssetKey) ?? { requests: 0, respBytes: 0, ttfbSum: 0, originWaitSum: 0, originRequests: 0 };
+            cur.requests += 1;
+            assets.set(imageAssetKey, cur);
+          }
+
+          const outFmt = typeof ioOutFmtCol[i] === "string" && (ioOutFmtCol[i] as string).length > 0 ? (ioOutFmtCol[i] as string) : null;
+          const inFmt = typeof ioInFmtCol[i] === "string" && (ioInFmtCol[i] as string).length > 0 ? (ioInFmtCol[i] as string) : null;
+          const ioIn = toFiniteNumber(ioInBytesCol[i]);
+          const ioOut = toFiniteNumber(ioOutBytesCol[i]);
+          if (outFmt !== null) {
+            const leg = edgeBool === true ? "true" : edgeBool === false ? "false" : "";
+            const vIo = getOrCreateResidualValue(value, "io", leg, day);
+            vIo.requests += 1;
+            if (body !== null) {
+              vIo.respBytes += bodyInt;
+              vIo.bytesCount += 1;
+            }
+          }
+          if (ioIn !== null && ioOut !== null) {
+            const vBoth = getOrCreateResidualValue(value, "io_both", "", day);
+            vBoth.requests += 1;
+            vBoth.ioIn += Math.trunc(ioIn);
+            vBoth.ioOut += Math.trunc(ioOut);
+          }
+          if (inFmt !== null && outFmt !== null) {
+            const vPair = getOrCreateResidualValue(value, "io_pair", JSON.stringify([inFmt, outFmt]), day);
+            vPair.requests += 1;
+            if (ioIn !== null && ioOut !== null && ioOut !== 0) {
+              vPair.ratioSum += ioIn / ioOut;
+              vPair.ratioCount += 1;
+            }
+          }
+
+          for (const [name, col] of presentFieldCols) {
+            const sv = residualFieldString(col[i]);
+            if (sv !== null) incrementFieldCount(fields, name, sv);
+          }
+        }
+      },
+      finish(): Rollup {
+        return {
+          dims: new Map(),
+          series,
+          seriesStepMs: VALUE_SUMMARY_SERIES_STEP_MS,
+          fields,
+          truncated: new Set(),
+          groups: new Map(),
+          present: new Set([
+            "value/cache",
+            "value/shield",
+            "value/waf_signal",
+            "value/bot_name",
+            "value/io",
+            "value/io_both",
+            "value/io_pair",
+            "bins/verified_bot",
+            "assets/asset",
+            VALUE_RAW_ONLY,
+            ...(unsampled ? [VALUE_UNSAMPLED_COVERAGE] : []),
+          ]),
+          overview,
+          value,
+          valueTotals: new Map([["bot_name", botNameTotal]]),
+          binsTotals: new Map([["verified_bot", verifiedBotTotal]]),
+          assets: assets.size > 0 ? assets : undefined,
+        };
+      },
+    };
+  },
+};
+
 export async function valueFromRollup(
   path: string,
   body: ValueRollupBody,
@@ -1138,7 +1442,11 @@ export async function valueFromRollup(
       : VALUE_SUMMARY_SPEC)
     : spec;
   const preloadedBots = body.sections?.includes("bots") ? await loadWellKnownBots() : undefined;
-  const residual = effectiveSpec === VALUE_SUMMARY_TAB_SPEC ? VALUE_SUMMARY_TAB_RESIDUAL : undefined;
+  const residual = effectiveSpec === VALUE_SUMMARY_TAB_SPEC
+    ? VALUE_SUMMARY_TAB_RESIDUAL
+    : effectiveSpec === VALUE_SUMMARY_SPEC
+      ? VALUE_SUMMARY_RESIDUAL
+      : undefined;
   const reqSections = (body.sections ?? []) as (keyof ValueSummary)[];
   const classFields = new Set(reqSections.flatMap((section) => CLASS_FIELDS[section] ?? []));
   const acceptPartId = classFields.size > 0 ? `val-v2:${[...classFields].sort().join(",")}` : "val-v2";

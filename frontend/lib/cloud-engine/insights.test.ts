@@ -812,4 +812,33 @@ describe("cloud-engine insights module", () => {
     ]);
     expect(rfd.items.map((item) => item.label)).not.toContain("rfd_low");
   });
+
+  it("uses ja3 in residential_fingerprint_dispersion metadata and filters when ja3 is selected", async () => {
+    const env = await handleInsights(
+      {
+        service_id: "svc-rfd-ja3",
+        window_size_hrs: 1,
+        baseline_hours: 24,
+        detectors: ["residential_fingerprint_dispersion"],
+      },
+      {
+        availableColumns: new Set(["ip", "ja4", "ja3", "asn", "p_type", "timestamp"]),
+        availableHistoryHours: 48,
+        windowTotalRequests: 500,
+        baselineTotalRequests: 5000,
+        selectedInputByDetector: { residential_fingerprint_dispersion: "ja3" },
+        fpAggregateRowsByDetector: {
+          residential_fingerprint_dispersion: [
+            { fp: "ja3_res_fp", cipher: null, rfd_w_ips: 40, rfd_w_asns: 8, rfd_w_reqs: 120, rfd_b_ips: 2, rfd_b_asns: 2 },
+          ],
+        },
+        fpAggregateRows: [],
+      } as never,
+    );
+    const card = env.insights.find((c) => c.id === "residential_fingerprint_dispersion")!;
+    expect(card.items).toHaveLength(1);
+    expect(card.items[0].meta).toMatchObject({ ja3: "ja3_res_fp", filters: { ja3: "ja3_res_fp" } });
+    expect(card.items[0].meta).not.toHaveProperty("ja4");
+    expect((card.items[0].meta as { filters?: Record<string, unknown> }).filters).not.toHaveProperty("ja4");
+  });
 });

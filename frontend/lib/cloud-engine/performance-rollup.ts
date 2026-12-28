@@ -137,14 +137,13 @@ export function performanceRollupEligible(path: string, body: PerformanceRollupB
 
 /**
  * The requested /performance waterfall averages, TTL buckets, URL and network
- * rankings and scatter sample from merged summaries, shaped like
+ * rankings and scatter (currently returned empty) from merged summaries, shaped like
  * `executePerformanceAggregates`. Waterfall components average the rows with known
  * origin timing exactly; null (raw answers) when any summary row behind the waterfall
  * came from an older producer, whose sums can't be told apart. TTL buckets are exact: TTL counts every value
  * unless a summary cut TTLs to its top K, when the buckets are lower bounds.
  * Ranking percentiles are approximate, and their counts lower bounds when a
- * summary cut URLs or networks to its top K. The scatter is labelled
- * approximate as a different sample from raw's. Null when a summary predates the
+ * summary cut URLs or networks to its top K. Null when a summary predates the
  * ranking rows, or when an older producer wrote any `urls` row read.
  */
 export function performanceAggregatesFromRollup(
@@ -415,7 +414,7 @@ function projectFilteredPerfRollup(
 
 /**
  * Answers an unfiltered or single-value `status`-filtered Cloud /performance
- * read of the waterfall, TTL, ranking and scatter sections from v3 summaries,
+ * read of the waterfall, TTL, ranking and scatter (empty) sections from v3 summaries,
  * or returns null when the raw scan must: unsupported filters, summaries
  * without the required rows, or a range the summaries don't cover (see `queryRollup`).
  */

@@ -284,6 +284,9 @@ export const GENERATED_INSIGHT_SUMMARY_CONTRACT: Record<string, GeneratedInsight
     "all": [
       "dims/oip"
     ],
+    "uncut": [
+      "dims/oip"
+    ],
     "window_only": true,
     "required_fields": [
       "oip",
@@ -518,6 +521,7 @@ export const GENERATED_INSIGHT_SUMMARY_CONTRACT: Record<string, GeneratedInsight
   },
   "vary_fragmentation": {
     "raw_only": true,
+    "window_only": true,
     "required_fields": [
       "resp_vary",
       "url",

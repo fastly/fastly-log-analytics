@@ -3069,6 +3069,11 @@ export async function insightsFromRollup(
     if (!deferred.has(id) && !notEvaluated.has(id)) approximate.add(id);
   }
   if (canBotnet) approximate.add("botnet_grouping");
+  if (hasTier1IpWin) {
+    for (const id of INS_IP_DETECTORS) {
+      if (!deferred.has(id) && !notEvaluated.has(id)) approximate.add(id);
+    }
+  }
   if (hasShieldRoutes) approximate.add("shield_path_degradation");
   const lowerBound = new Set<string>();
   for (const [id, group] of Object.entries(BASELINE_FIELDS)) {

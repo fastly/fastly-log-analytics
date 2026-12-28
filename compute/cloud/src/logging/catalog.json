@@ -3837,6 +3837,9 @@
         "all": [
           "dims/oip"
         ],
+        "uncut": [
+          "dims/oip"
+        ],
         "window_only": true
       },
       "category": "origin",
@@ -4293,7 +4296,8 @@
       ],
       "result_limit": 15,
       "cloud_rollup": {
-        "raw_only": true
+        "raw_only": true,
+        "window_only": true
       }
     },
     {

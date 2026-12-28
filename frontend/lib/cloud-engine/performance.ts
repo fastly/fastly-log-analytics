@@ -8,7 +8,7 @@
  *   - `top_asns`: latency percentiles (avg, p50, p95, p99) per ASN (`req_count > 10`, top 20) with ASN label resolution
  *   - `ttl_dist`: TTL distribution across `< 60s`, `1m - 1h`, `1h - 1d`, `> 1d`
  *   - `waterfall`: 4-stage timing decomposition (`edge_processing`, `origin_wait`, `origin_download`, `client_download`)
- *   - `scatter`: deterministic sample up to `300` points (`origin_ms`, `edge_ms`, `cache`)
+ *   - `scatter`: currently returned empty (`[]`)
  */
 
 import { sqlEscape } from "@/lib/sqlBuilder";
@@ -928,7 +928,7 @@ export async function executePerformanceAggregatesChunked(
   const response: PerformanceAggregatesResponse = { _approx: false };
   const asnNamesReady = sections.has("top_asns") ? loadAsnNames() : null;
 
-  type RankingEntry = { reqCount: number; elapsedSumUs: number; hist: Histogram };
+  type RankingEntry = { reqCount: number; elapsedSumUs: number; hist: Histogram; approx?: boolean };
   const urlMap = new Map<string, number | RankingEntry>();
   const asnMap = new Map<string, number | RankingEntry>();
   const ttlMap = new Map<string, { count: number; minTtl: number }>();
@@ -964,6 +964,7 @@ export async function executePerformanceAggregatesChunked(
         if (cnt > 2) {
           const midUs = Math.round(Math.sqrt(Math.max(1, minUs) * Math.max(1, maxUs)));
           entry.hist.add(midUs, cnt - 2);
+          entry.approx = true;
         }
         entry.hist.add(maxUs, 1);
       }
@@ -1049,7 +1050,10 @@ export async function executePerformanceAggregatesChunked(
   const metricKey = resolveSortColumn(req.sort_by) as "avg_ms" | "p50_ms" | "p95_ms" | "p99_ms";
   function* qualifying(entries: Map<string, number | RankingEntry>, minimum: number): Generator<[string, RankingEntry]> {
     for (const [key, entry] of entries) {
-      if (typeof entry !== "number" && entry.reqCount > minimum) yield [key, entry];
+      if (typeof entry !== "number" && entry.reqCount > minimum) {
+        if (entry.approx) response._approx = true;
+        yield [key, entry];
+      }
     }
   }
   if (sections.has("top_urls")) {

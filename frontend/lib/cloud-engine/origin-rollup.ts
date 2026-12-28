@@ -1,6 +1,10 @@
+import { parquetMetadata } from "hyparquet";
 import type { Histogram } from "./dashboard/histogram";
-import type { PrefetchedRollupManifest, RollupAgg, RollupResult } from "./dashboard/rollup-query";
-import { allCacheOutcomesKnown, CACHE_V2_COLUMN, cacheOutcomesKnown, queryRollup, rebucketSeries, rollupGroup, SHIELD_ROUTE_PROOF, sumAggs } from "./dashboard/rollup-query";
+import { readColumns } from "./dashboard/parquet";
+import type { PrefetchedRollupManifest, Rollup, RollupAgg, RollupPivotSlice, RollupResidual, RollupResult } from "./dashboard/rollup-query";
+import { allCacheOutcomesKnown, CACHE_V2_COLUMN, cacheOutcomesKnown, DEFAULT_RESIDUAL_MAX_BYTES, queryRollup, rebucketSeries, rollupGroup, SHIELD_ROUTE_PROOF, sumAggs } from "./dashboard/rollup-query";
+import { parquetKind, toFiniteNumber, type ParquetKind } from "./residual-primitives";
+import { rangeSources } from "./source-coverage";
 import { parseEpochMs, roundTo } from "./network";
 import type { NetworkRollupMeta } from "./network-rollup";
 import {
@@ -803,6 +807,86 @@ function projectFilteredOriginRollup(
  * section or series option summaries don't hold, or a range they don't cover
  * (see `queryRollup`).
  */
+const STATUS_SLICE_RESIDUAL_COLUMNS = ["timestamp", "status", "ost", "_fla_source_fields_v1"] as const;
+const STATUS_SLICE_RESIDUAL_KEYS = new Set(["pivot_totals", "slice_totals", "slice_fields", "ins_source/ost"]);
+const STATUS_SLICE_KIND_POLICY = { boolean: true, int32: true, float32: true } as const;
+
+function createOriginStatusSliceResidual(statusFilter: readonly string[]): RollupResidual {
+  const wanted = new Set(statusFilter);
+  return {
+    id: `origin-status-slice-residual-v1:${[...wanted].sort().join(",")}`,
+    columns: STATUS_SLICE_RESIDUAL_COLUMNS,
+    maxBytes: DEFAULT_RESIDUAL_MAX_BYTES,
+    keys: STATUS_SLICE_RESIDUAL_KEYS,
+    accumulate(fromMs, toMs) {
+      const coverage = rangeSources(["ost"]);
+      const values = new Map<string, RollupPivotSlice>();
+      let total = 0;
+      return {
+        async add(file) {
+          const kinds = new Map<string, ParquetKind>(
+            parquetMetadata(file).schema.slice(1).map((element) => [
+              element.name,
+              parquetKind(element, STATUS_SLICE_KIND_POLICY),
+            ]),
+          );
+          if (kinds.get("timestamp") !== "ts") return;
+          const { rows, columns } = await readColumns(file, STATUS_SLICE_RESIDUAL_COLUMNS.filter((name) => kinds.get(name)));
+          const empty: ArrayLike<unknown> = { length: rows };
+          const ts = columns.get("timestamp") ?? empty;
+          const statusCol = columns.get("status") ?? empty;
+          const ostCol = columns.get("ost") ?? empty;
+          const markers = columns.get("_fla_source_fields_v1") ?? empty;
+
+          for (let i = 0; i < rows; i++) {
+            const tsMs = toFiniteNumber(ts[i]);
+            if (tsMs === null || tsMs < fromMs || tsMs >= toMs) continue;
+            coverage.observe(markers[i]);
+
+            const statusNum = toFiniteNumber(statusCol[i]);
+            if (statusNum === null) continue;
+            const statusKey = String(Math.trunc(statusNum));
+            total += 1;
+            if (!wanted.has(statusKey)) continue;
+
+            let slice = values.get(statusKey);
+            if (!slice) {
+              slice = {
+                buckets: [],
+                fields: new Map([["ost", new Map<string, number>()]]),
+                fieldTotals: new Map([["ost", 0]]),
+                truncated: new Set(),
+                ipSketch: null,
+                total: 0,
+              };
+              values.set(statusKey, slice);
+            }
+            slice.total += 1;
+
+            const ostNum = toFiniteNumber(ostCol[i]);
+            if (ostNum === null) continue;
+            const ostKey = String(Math.trunc(ostNum));
+            const ostMap = slice.fields.get("ost")!;
+            ostMap.set(ostKey, (ostMap.get(ostKey) ?? 0) + 1);
+            slice.fieldTotals.set("ost", (slice.fieldTotals.get("ost") ?? 0) + 1);
+          }
+        },
+        finish(): Rollup {
+          return {
+            dims: new Map(),
+            series: new Map(),
+            seriesStepMs: 300_000,
+            fields: new Map(),
+            truncated: new Set(),
+            slices: new Map([["status", { total, truncated: false, values }]]),
+            present: new Set([...coverage.keys()]),
+          };
+        },
+      };
+    },
+  };
+}
+
 export async function originFromRollup(
   path: string,
   body: OriginRollupBody & { limit?: number },
@@ -905,8 +989,10 @@ export async function originFromRollup(
       toMs,
       signal,
       spec: effectiveSpec ?? undefined,
+      residual: createOriginStatusSliceResidual(statusFilter),
       acceptPart,
       acceptPartId,
+      rejectWithoutReplan: "all",
       ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
     });
     if (!result) return null;

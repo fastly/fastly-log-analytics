@@ -766,4 +766,21 @@ describe("INSIGHTS_RESIDUAL", () => {
       spy.mockRestore();
     }
   });
+
+  it("omits benign IPs with no 401/403 denials, 404s, or auth-path hits from ins_ip/ip_win", async () => {
+    const t0 = 1_800_000_000_000;
+    const file = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0 + 1000), new Date(t0 + 2000), new Date(t0 + 3000)] },
+        { name: "ip", type: "STRING", data: ["198.51.100.1", "198.51.100.2", "198.51.100.3"] },
+        { name: "status", type: "INT64", data: [BigInt(200), BigInt(200), BigInt(404)] },
+        { name: "url", type: "STRING", data: ["/home", "/login", "/missing"] },
+      ],
+    });
+    const r = await residualOf([file]);
+    const ipWin = r.groups!.get("ins_ip")!.get("ip_win")!;
+    expect(ipWin.has("198.51.100.1")).toBe(false);
+    expect(ipWin.has("198.51.100.2")).toBe(true);
+    expect(ipWin.has("198.51.100.3")).toBe(true);
+  });
 });

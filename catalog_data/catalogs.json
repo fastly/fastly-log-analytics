@@ -486,7 +486,7 @@
     },
     {
       "id": "origin_ip_failure",
-      "cloud_rollup": {"all": ["dims/oip"], "window_only": true},
+      "cloud_rollup": {"all": ["dims/oip"], "uncut": ["dims/oip"], "window_only": true},
       "category": "origin",
       "title": "Specific Origin IP Failing",
       "description": "One or more origin IP addresses are returning significantly more errors than their peers",
@@ -928,7 +928,8 @@
       ],
       "result_limit": 15,
       "cloud_rollup": {
-        "raw_only": true
+        "raw_only": true,
+        "window_only": true
       }
     },
     {

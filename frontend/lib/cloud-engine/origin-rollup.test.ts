@@ -686,14 +686,32 @@ describe("originFromRollup", () => {
     }
   });
 
-  it("returns null without reading raw files when a status-filtered range lacks pivot_totals, truncates pivots or ost, drops ins_source proofs, or has an unsummarized tail", async () => {
+  it("rolls up unsummarized tails via residual for status-filtered status_codes, and returns null without reading raw files when pivot_totals, truncation, or ins_source proofs fail", async () => {
     const statusParams = body({
       sections: ["status_codes"],
       filters: { status: { mode: "include", values: ["200"] } },
     });
     const tailSource = source(WINDOWS.slice(0, 6));
-    expect(await originFromRollup("/api/origin/aggregates", statusParams, tailSource)).toBeNull();
-    expect(tailSource.log.files.some((key) => RAW.some((f) => f.key === key))).toBe(false);
+    const wantTail = await originFromRollup("/api/origin/aggregates", statusParams, source(WINDOWS)) as OriginAggregatesResponse;
+    const gotTail = await originFromRollup("/api/origin/aggregates", statusParams, tailSource) as OriginAggregatesResponse;
+    expect(gotTail).not.toBeNull();
+    expect(gotTail.status_codes.rows.toSorted((a, b) => a.status - b.status))
+      .toEqual(wantTail.status_codes.rows.toSorted((a, b) => a.status - b.status));
+    const summarizedEnd = Date.parse(WINDOWS[5].end);
+    const rawReadKeys = tailSource.log.files.filter((key) => RAW.some((f) => f.key === key));
+    expect(rawReadKeys.length).toBeGreaterThan(0);
+    expect(rawReadKeys.every((key) => Date.parse(RAW.find((f) => f.key === key)!.end) > summarizedEnd)).toBe(true);
+
+    const multiParams = body({
+      sections: ["status_codes"],
+      filters: { status: { mode: "include", values: ["200", "404"] } },
+    });
+    const multiTailSource = source(WINDOWS.slice(0, 6));
+    const wantMulti = await originFromRollup("/api/origin/aggregates", multiParams, source(WINDOWS)) as OriginAggregatesResponse;
+    const gotMulti = await originFromRollup("/api/origin/aggregates", multiParams, multiTailSource) as OriginAggregatesResponse;
+    expect(gotMulti).not.toBeNull();
+    expect(gotMulti.status_codes.rows.toSorted((a, b) => a.status - b.status))
+      .toEqual(wantMulti.status_codes.rows.toSorted((a, b) => a.status - b.status));
 
     const mutateFirst = async (
       name: string,
@@ -710,8 +728,18 @@ describe("originFromRollup", () => {
         idx === 0 ? { ...file, size: buffers[file.key].byteLength } : file,
       );
       const s = source(list, buffers);
-      expect(await originFromRollup("/api/origin/aggregates", statusParams, s), name).toBeNull();
-      expect(s.log.files.some((key) => RAW.some((f) => f.key === key)), name).toBe(false);
+      const got = await originFromRollup("/api/origin/aggregates", statusParams, s) as OriginAggregatesResponse;
+      expect(got, name).not.toBeNull();
+      expect(got.status_codes.rows.toSorted((a, b) => a.status - b.status), name)
+        .toEqual(wantTail.status_codes.rows.toSorted((a, b) => a.status - b.status));
+      const w0Start = Date.parse(WINDOWS[0].start);
+      const w0End = Date.parse(WINDOWS[0].end);
+      const readRaw = s.log.files.filter((key) => RAW.some((f) => f.key === key));
+      expect(readRaw.length, name).toBeGreaterThan(0);
+      expect(readRaw.every((key) => {
+        const f = RAW.find((r) => r.key === key)!;
+        return Date.parse(f.start) < w0End && Date.parse(f.end) > w0Start;
+      }), name).toBe(true);
     };
 
     await mutateFirst("missing pivot_totals", (rows) =>

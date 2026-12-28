@@ -1461,4 +1461,29 @@ describe("valueFromRollup", () => {
       await engine.reset();
     }
   });
+
+  it("keeps non-Summary tabs (performance, security, bots, io) on summaries with an unsummarized raw residual tail", async () => {
+    const sv = FIXTURES.securityValue;
+    const svWindows = sv.files("window");
+    const svRaw = sv.files("raw");
+    expect(svWindows.length).toBeGreaterThan(1);
+    const partialWindows = svWindows.slice(0, -1);
+    const partialEnd = Date.parse(partialWindows[partialWindows.length - 1].end);
+    const tailRaw = svRaw.filter((f) => Date.parse(f.end) > partialEnd);
+    expect(tailRaw.length).toBeGreaterThan(0);
+
+    const src = fixtureSource([fixturePage(svRaw)], sv.buffers, { json: [], files: [] }, [fixturePage(partialWindows)]);
+    const req = body({ sections: ["performance", "security", "bots", "io"] });
+    const served = await valueFromRollup("/api/value/summary", req, src);
+    expect(served).not.toBeNull();
+    expect(served!.performance!.p99_latency_ms).not.toBeNull();
+    expect(served!.rollup.approximate).toContain("performance.p99_latency_ms");
+    expect(served!.security!.total_requests).toBeGreaterThan(0);
+    expect(served!.bots!.total_requests).toBeGreaterThan(0);
+    expect(served!.io!.total_requests).toBeGreaterThan(0);
+    const readRaw = src.log.files.filter((key) => svRaw.some((f) => f.key === key));
+    expect(readRaw.length).toBeGreaterThan(0);
+    expect(readRaw.every((key) => Date.parse(svRaw.find((f) => f.key === key)!.end) > partialEnd)).toBe(true);
+    expect(src.log.files.some((key) => partialWindows.some((f) => f.key === key))).toBe(true);
+  });
 });
