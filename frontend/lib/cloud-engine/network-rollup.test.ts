@@ -1416,6 +1416,166 @@ describe("networkFromRollup", () => {
     ).toBeNull();
   });
 
+  it("runs zero-shield preflight for filtered standalone shielding without raw reads or leaking unfiltered routes", async () => {
+    const w0 = WINDOWS[0];
+    const w1 = WINDOWS[1];
+    const makeOriginBuf = (when: Date, shieldReqs: number, withPridNoneProof: boolean) => parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        {
+          name: "bundle",
+          data: [
+            "overview",
+            "dim_totals",
+            "series5",
+            ...(shieldReqs > 0 ? ["series5"] : []),
+            ...(withPridNoneProof ? ["dim_totals"] : []),
+          ],
+          type: "STRING",
+        },
+        {
+          name: "bucket",
+          data: [
+            when,
+            when,
+            when,
+            ...(shieldReqs > 0 ? [when] : []),
+            ...(withPridNoneProof ? [when] : []),
+          ],
+          type: "TIMESTAMP",
+        },
+        {
+          name: "field",
+          data: [
+            "",
+            "origin",
+            "origin",
+            ...(shieldReqs > 0 ? ["origin"] : []),
+            ...(withPridNoneProof ? ["!prid:none_v1"] : []),
+          ],
+          type: "STRING",
+        },
+        {
+          name: "value",
+          data: [
+            "",
+            "series5",
+            "true",
+            ...(shieldReqs > 0 ? ["false"] : []),
+            ...(withPridNoneProof ? ["ins_source"] : []),
+          ],
+          type: "STRING",
+        },
+        {
+          name: "requests",
+          data: [
+            BigInt(10),
+            BigInt(10),
+            BigInt(10),
+            ...(shieldReqs > 0 ? [BigInt(shieldReqs)] : []),
+            ...(withPridNoneProof ? [BigInt(0)] : []),
+          ],
+          type: "INT64",
+        },
+        {
+          name: "truncated",
+          data: [
+            null,
+            false,
+            null,
+            ...(shieldReqs > 0 ? [null] : []),
+            ...(withPridNoneProof ? [false] : []),
+          ],
+          type: "BOOLEAN",
+        },
+      ],
+    });
+
+    const proofBuf0 = makeOriginBuf(new Date(w0.start), 3, true);
+    const zeroShieldBuf0 = makeOriginBuf(new Date(w0.start), 0, false);
+    const nonzeroNoProofBuf0 = makeOriginBuf(new Date(w0.start), 3, false);
+    const noProofZeroShieldBuf1 = makeOriginBuf(new Date(w1.start), 0, false);
+    const routesBuf0 = routes(w0);
+    const routesBuf1 = routes(w1);
+    const proofWithRoutesBuf0 = await editSummaryRows(routesBuf0, (rows) => [
+      ...rows,
+      {
+        bundle: "dim_totals",
+        bucket: new Date(w0.start),
+        field: "!prid:none_v1",
+        value: "ins_source",
+        requests: BigInt(0),
+        truncated: false,
+      },
+    ]);
+
+    const filters: Array<readonly [string, Partial<Parameters<typeof networkFromRollup>[1]>]> = [
+      ["country", { filter_country: "US" }],
+      ["pop", { filter_pop: "IAD" }],
+      ["asn", { filter_asn: 13335 }],
+      ["status-include", { filters: { status: { mode: "include", values: ["200"] } } }],
+      ["proto-include", { filters: { proto: { mode: "include", values: ["HTTP/2"] } } }],
+      ["custom-include", { custom_filters: { tier: { mode: "include", values: ["paid"] } } }],
+    ];
+
+    // (a) Any filter + zero-shield proof (either !prid:none_v1 or uncut origin=false == 0) returns empty with zero raw reads,
+    // including sub-window ranges and default spec (which must not select FILTERED_NETWORK_SUMMARY_SPEC).
+    for (const [filterLabel, filterParams] of filters) {
+      for (const [proofLabel, buf] of [
+        ["prid-none", proofBuf0],
+        ["zero-origin-false", zeroShieldBuf0],
+      ] as const) {
+        const fetchRange = vi.fn();
+        const s = {
+          ...source([w0], { [w0.key]: buf }),
+          cacheScope: `filtered-shield-empty-${filterLabel}-${proofLabel}`,
+          fetchRange,
+        };
+        const answer = await networkFromRollup(
+          "/api/network-health",
+          {
+            ...shielding,
+            ...filterParams,
+            start_time: new Date(Date.parse(w0.start) + 60_000).toISOString(),
+            end_time: new Date(Date.parse(w0.end) - 60_000).toISOString(),
+          },
+          s,
+        ) as { shielding_analysis: { has_data: boolean; rows: unknown[]; total_routes: number; truncated: boolean; error: boolean } };
+        expect(answer, `${filterLabel}/${proofLabel}`).not.toBeNull();
+        expect(answer.shielding_analysis, `${filterLabel}/${proofLabel}`).toMatchObject({
+          has_data: false,
+          rows: [],
+          total_routes: 0,
+          truncated: false,
+          error: false,
+        });
+        expect(fetchRange, `${filterLabel}/${proofLabel}`).not.toHaveBeenCalled();
+        expect(s.log.files.filter((k) => k !== w0.key), `${filterLabel}/${proofLabel}`).toEqual([]);
+      }
+    }
+
+    // (b) Filtered + non-zero shield summary falls back to null (never leaks unfiltered rows or partial routes).
+    for (const [label, summaries, buffers, endTime] of [
+      ["nonzero-no-proof", [w0], { [w0.key]: nonzeroNoProofBuf0 }, w0.end],
+      ["certified-routes", [w0], { [w0.key]: routesBuf0 }, w0.end],
+      ["prid-none-with-routes", [w0], { [w0.key]: proofWithRoutesBuf0 }, w0.end],
+      ["mixed-merge-missing-proof", [w0, w1], { [w0.key]: proofBuf0, [w1.key]: noProofZeroShieldBuf1 }, w1.end],
+      ["empty-plus-certified-routes", [w0, w1], { [w0.key]: proofBuf0, [w1.key]: routesBuf1 }, w1.end],
+    ] as const) {
+      for (const [filterLabel, filterParams] of [
+        ["country", { filter_country: "US" }],
+        ["status-include", { filters: { status: { mode: "include", values: ["200"] } } }],
+      ] as Array<readonly [string, Partial<Parameters<typeof networkFromRollup>[1]>]>) {
+        const answer = await networkFromRollup(
+          "/api/network-health",
+          { ...shielding, ...filterParams, start_time: w0.start, end_time: endTime },
+          { ...source([...summaries], buffers), cacheScope: `filtered-shield-fallback-${label}-${filterLabel}` },
+        );
+        expect(answer, `${label}/${filterLabel}`).toBeNull();
+      }
+    }
+  });
+
   it("replans only the legacy hour missing series5/metro_city or transport in a mixed 2-hour bundle", async () => {
     const h0Start = Date.parse(HOURS[0].start);
     const h0End = Date.parse(HOURS[0].end);
@@ -2001,6 +2161,24 @@ describe("filtered_net status-filtered network rollups", () => {
     expect(networkRollupEligible("/api/network-health", { ...unalignedRange, sections: MAP, map_asn: "all", filters: status200 })).toBe(true);
     expect(networkRollupEligible("/api/network-quality", { ...unalignedRange, filters: status200 })).toBe(true);
     expect(networkRollupEligible("/api/network/bundle", { ...unalignedRange, sections: unifiedSections, filters: status200 })).toBe(true);
+    for (const filterParams of [
+      { filters: status200 },
+      { filter_country: "US" },
+      { filter_pop: "IAD" },
+      { filter_asn: 13335 },
+      { filters: { proto: { mode: "include" as const, values: ["HTTP/2"] } } },
+      { filters: { country: { mode: "include" as const, values: ["US"] } } },
+      { filters: { status: { mode: "exclude" as const, values: ["200"] } } },
+      { filters: { status: { mode: "include" as const, values: ["2*"] } } },
+      { filters: { status: { mode: "include" as const, values: ["200", "404"] } } },
+      { custom_filters: { tier: { mode: "include" as const, values: ["paid"] } } },
+      { map_asn: "all", filters: status200 },
+    ] as Parameters<typeof networkRollupEligible>[1][]) {
+      expect(
+        networkRollupEligible("/api/network-health", { ...unalignedRange, sections: ["shielding_analysis"], ...filterParams }),
+        JSON.stringify(filterParams),
+      ).toBe(true);
+    }
 
     // Rejected filters, flags, and sections
     for (const params of [
@@ -2019,7 +2197,11 @@ describe("filtered_net status-filtered network rollups", () => {
       { sections: SECTIONS, filters: status200, network_residual: true },
       { sections: SECTIONS, filters: status200, quality_parts: ["region" as const] },
       { sections: MAP, map_asn: "13335", filters: status200 },
-      { sections: ["shielding_analysis"], filters: status200 },
+      { sections: ["shielding_analysis"], map_asn: "13335", filters: status200 },
+      { sections: ["shielding_analysis"], filters: status200, network_residual: true },
+      { sections: ["shielding_analysis"], filters: status200, quality_parts: ["region" as const] },
+      { sections: ["summary", "shielding_analysis"], filters: status200 },
+      { sections: ["summary", "shielding_analysis"], filter_country: "US" },
       { sections: SECTIONS, filters: status200, start_time: win.end, end_time: win.start },
     ] as Parameters<typeof networkRollupEligible>[1][]) {
       expect(networkRollupEligible("/api/network-health", params), JSON.stringify(params)).toBe(false);

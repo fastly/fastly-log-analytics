@@ -2188,39 +2188,41 @@ def test_rewrite_publication_fence_skips_cf_literal_rewrite_on_console_wrapper_a
 
 
 @pytest.mark.no_postgres
-def test_filter_empty_stale_batches_uses_single_subquery_for_large_uuid_sets(settings, monkeypatch) -> None:
+def test_filter_empty_stale_batches_uses_array_uuid_prewhere_for_large_uuid_sets(settings, monkeypatch) -> None:
     calls: list[tuple[str, dict]] = []
-    stale_bids = [str(UUID(int=i + 1)) for i in range(2519)]
-    non_empty_bids = {stale_bids[0], stale_bids[1500], stale_bids[2518]}
+    stale_bids = [str(UUID(int=i + 1)) for i in range(5001)]
+    non_empty_bids = {stale_bids[0], stale_bids[1500], stale_bids[5000]}
 
     def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
         calls.append((data["query"], dict(data)))
-        return [{"batch_id": bid} for bid in sorted(non_empty_bids)]
+        chunk_ids = json.loads(data["param_batch_ids"].replace("'", '"'))
+        return [{"batch_id": bid} for bid in chunk_ids if bid in non_empty_bids]
 
     c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
     try:
         monkeypatch.setattr(c, "_request", _fake_request)
         versions = dict.fromkeys([*stale_bids, "not-a-uuid"], 1)
         empty = c._filter_empty_stale_batches("svc_alpha", "request", versions)
-        assert len(calls) == 1
-        sql, data = calls[0]
-        assert "param_batch_ids" not in data
-        assert data["param_service_id"] == "svc_alpha"
-        assert data["param_domain"] == "request"
-        assert "FROM `request_facts` " in sql
-        assert "FROM high_scale_batch_publications " in sql
-        assert "toUUIDOrNull(batch_id) AS stale_bid" in sql
-        assert "isNotNull(stale_bid)" in sql
-        assert "assumeNotNull(stale_bid)" in sql
-        assert "argMax(publication_state, manifest_version) != 'visible'" in sql
-        assert f"argMax(updated_at, manifest_version) < now() - INTERVAL {c._pub_fence_stale_s} SECOND" in sql
-        assert "not-a-uuid" not in sql
+        assert len(calls) == 2
+        seen_ids: list[str] = []
+        for sql, data in calls:
+            assert "stale_bid" not in sql
+            assert "high_scale_batch_publications" not in sql
+            assert "param_domain" not in data
+            assert data["param_service_id"] == "svc_alpha"
+            assert "FROM `request_facts` PREWHERE batch_id IN {batch_ids:Array(UUID)}" in sql
+            assert "not-a-uuid" not in data["param_batch_ids"]
+            seen_ids.extend(json.loads(data["param_batch_ids"].replace("'", '"')))
+        assert len(seen_ids) == 5001
+        assert set(seen_ids) == set(stale_bids)
         assert empty == set(stale_bids) - non_empty_bids
+        assert c.known_empty_stale_batches("svc_alpha", "request", versions) == empty
         assert all(("svc_alpha", "request", bid) in c._non_empty_stale_batches for bid in non_empty_bids)
         assert ("svc_alpha", "request", "not-a-uuid") in c._non_empty_stale_batches
         assert all(("svc_alpha", "request", bid, 1) in c._empty_stale_batches for bid in empty)
         assert c._filter_empty_stale_batches("svc_alpha", "request", versions) == empty
-        assert len(calls) == 1
+        assert len(calls) == 2
+        assert c.known_empty_stale_batches("svc_alpha", "request", {stale_bids[1]: 2}) == set()
     finally:
         c.close()
 
@@ -2272,10 +2274,13 @@ def test_filter_empty_stale_batches_direct_probe_threshold_and_subquery_failure(
         for tbl, (agg_sql, agg_data) in zip(
             ("request_aggregates", "request_aggregates_v2"), boundary_calls, strict=True
         ):
-            assert f"FROM `{tbl}` PREWHERE dimension = 'status' WHERE service_id = {{service_id:String}}" in agg_sql
-            assert "param_batch_ids" not in agg_data
-            assert agg_data["param_domain"] == "request_aggregate"
-            assert "toUUIDOrNull(batch_id) AS stale_bid" in agg_sql
+            assert (
+                f"FROM `{tbl}` PREWHERE dimension = 'status' AND batch_id IN {{batch_ids:Array(UUID)}} "
+                "WHERE service_id = {service_id:String}"
+            ) in agg_sql
+            assert "stale_bid" not in agg_sql
+            assert "param_domain" not in agg_data
+            assert len(json.loads(agg_data["param_batch_ids"].replace("'", '"'))) == 26
         assert empty == set(boundary_bids) - boundary_non_empty
     finally:
         c_agg.close()
@@ -2306,7 +2311,8 @@ def test_filter_empty_stale_batches_direct_probe_threshold_and_subquery_failure(
         monkeypatch.setattr(ch.structlog, "get_logger", lambda _name=None: _FakeLogger())
         first = c2._filter_empty_stale_batches("svc_alpha", "rum_vitals", versions)
         assert len(retry_calls) == 1
-        assert "param_batch_ids" not in retry_calls[0]
+        assert "param_batch_ids" in retry_calls[0]
+        assert "stale_bid" not in retry_calls[0]["query"]
         assert first == set()
         assert all(("svc_alpha", "rum_vitals", bid, 1) not in c2._empty_stale_batches for bid in large_bids)
         assert all(("svc_alpha", "rum_vitals", bid) not in c2._non_empty_stale_batches for bid in large_bids)

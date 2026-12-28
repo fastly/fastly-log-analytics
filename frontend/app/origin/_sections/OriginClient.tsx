@@ -296,26 +296,29 @@ function OriginReportContent({
   if (summary.data?.has_data === false && ![originTs, slowUrls, statusCodes, popLatency, ipHealth]
     .some(section => section.isLoading || section.data?.has_data || section.error)) {
     return (
-      <div data-testid="origin-report-shell" className="min-h-[960px] flex flex-col items-center justify-center py-8 text-center">
-        <div className="bg-muted h-10 w-10 rounded-full flex items-center justify-center mb-2">
-          <Server className="h-5 w-5 text-muted-foreground" />
+      <div data-testid="origin-report-shell" className="min-h-[960px] flex flex-col">
+        <RollupDataThroughSlot reserve={rollupSections.length > 0} meta={rollup} className="mb-4" />
+        <div className="flex flex-1 flex-col items-center justify-center py-8 text-center">
+          <div className="bg-muted h-10 w-10 rounded-full flex items-center justify-center mb-2">
+            <Server className="h-5 w-5 text-muted-foreground" />
+          </div>
+          {areCatalogRequirementsMet('origin_overview', isFieldActive) ? (
+            <>
+              <h3 className="text-xs font-semibold">No Origin Metrics Yet</h3>
+              <p className="text-xs text-muted-foreground max-w-md mt-1">
+                No origin measurements are available for the full range. Check field coverage and MISS/PASS traffic.
+              </p>
+            </>
+          ) : (
+            <>
+              <h3 className="text-xs font-semibold">No Origin Metrics Found</h3>
+              <p className="text-xs text-muted-foreground max-w-md mt-1">
+                {GENERATED_WIDGET_PREREQS.origin_overview.prereq_message}{' '}
+                If recently enabled, it may take a few minutes for data to appear.
+              </p>
+            </>
+          )}
         </div>
-        {areCatalogRequirementsMet('origin_overview', isFieldActive) ? (
-          <>
-            <h3 className="text-xs font-semibold">No Origin Metrics Yet</h3>
-            <p className="text-xs text-muted-foreground max-w-md mt-1">
-              No origin measurements are available for the full range. Check field coverage and MISS/PASS traffic.
-            </p>
-          </>
-        ) : (
-          <>
-            <h3 className="text-xs font-semibold">No Origin Metrics Found</h3>
-            <p className="text-xs text-muted-foreground max-w-md mt-1">
-              {GENERATED_WIDGET_PREREQS.origin_overview.prereq_message}{' '}
-              If recently enabled, it may take a few minutes for data to appear.
-            </p>
-          </>
-        )}
       </div>
     )
   }
@@ -323,7 +326,7 @@ function OriginReportContent({
   return (
     <div data-testid="origin-report-shell" className="min-h-[960px]">
       <RollupDataThroughSlot reserve={rollupSections.length > 0} meta={rollup} className="mb-4" />
-      <div data-testid="origin-aggregates-slot" className="min-h-[338px]">
+      <div data-testid="origin-aggregates-slot" className="mb-6 min-h-[1304px] md:min-h-[660px] lg:min-h-[338px]">
         {summary.data?.has_data !== false && <Aggregates summary={summary} />}
       </div>
       <Timeseries

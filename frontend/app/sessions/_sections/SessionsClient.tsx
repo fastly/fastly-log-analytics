@@ -16,7 +16,6 @@ import { useScoringLabels } from '@/components/SessionScoring/scoringHooks'
 import { useServiceStore } from '@/stores/filterStore'
 import { ReportLayout } from '@/components/ReportLayout'
 import { Button } from '@/components/ui/button'
-import { UpdatingBadge } from '@/components/AnalyticsCard'
 import {
   ScoringControls,
   SessionsTable,
@@ -142,25 +141,6 @@ function SessionsBody({
 
   return (
     <div data-testid="user-sessions-explorer" className="space-y-4">
-      {isFetching && !isLoadingInitial ? (
-        <div className="flex flex-col sm:flex-row items-start sm:items-center gap-2 sm:gap-4 shrink-0 mb-4 justify-end">
-          <UpdatingBadge />
-        </div>
-      ) : null}
-
-      {isError ? (
-        <div role="alert" className="mb-4 flex flex-col items-start gap-2 rounded-md border border-red-300 bg-red-50 p-4 text-sm text-red-900 dark:border-red-700 dark:bg-red-950 dark:text-red-100">
-          <div className="font-semibold">Failed to load sessions.</div>
-          <div className="font-mono text-xs opacity-80 break-all">{extractApiError(error)}</div>
-          <button
-            type="button" onClick={() => { void refetch() }}
-            className="mt-1 rounded border border-red-400 px-2 py-1 text-xs hover:bg-red-100 dark:hover:bg-red-900"
-          >
-            Retry
-          </button>
-        </div>
-      ) : null}
-
       <ScoringControls
         cmcdEnabled={cmcdEnabled}
         flaggedOnly={flaggedOnly}
@@ -173,49 +153,52 @@ function SessionsBody({
 
       <SessionsTable
         data={data} activeServiceId={activeServiceId} isLoadingInitial={isLoadingInitial} isFetching={isFetching}
+        error={isError ? extractApiError(error) : null} onRetry={() => { void refetch() }}
         labelBySid={labelBySid} idBySid={idBySid} onFlagged={onFlagged} onRowClick={setSelectedSession}
       />
 
-      {(data?.total ?? 0) > (data?.limit ?? 100) && (() => {
-        const limit = data?.limit ?? 100
-        const total = data?.total ?? 0
-        const totalPages = Math.max(1, Math.ceil(total / limit))
-        const rangeStart = (page - 1) * limit + 1
-        const rangeEnd = Math.min(page * limit, total)
-        const totalScope = (data as (SessionsResponse & { total_scope?: 'full' | 'loaded_slice' }) | undefined)?.total_scope
-        return (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs text-muted-foreground">
-            <span className="tabular-nums">
-              Showing {formatCount(rangeStart)}–{formatCount(rangeEnd)} of {formatCount(total)} sessions
-              {totalScope === 'loaded_slice' ? ' in loaded slice' : ''} (Page {page} of {totalPages})
-            </span>
-            <div className="flex items-center gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-7 gap-1 px-2 text-xs"
-                disabled={page <= 1 || isFetching}
-                onClick={() => void setPageParam(Math.max(1, page - 1))}
-              >
-                <ChevronLeft className="h-3.5 w-3.5" />
-                Previous
-              </Button>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-7 gap-1 px-2 text-xs"
-                disabled={page >= totalPages || isFetching}
-                onClick={() => void setPageParam(Math.min(totalPages, page + 1))}
-              >
-                Next
-                <ChevronRight className="h-3.5 w-3.5" />
-              </Button>
+      <div data-testid="sessions-pagination-slot" className="min-h-[46px]">
+        {(data?.total ?? 0) > (data?.limit ?? 100) && (() => {
+          const limit = data?.limit ?? 100
+          const total = data?.total ?? 0
+          const totalPages = Math.max(1, Math.ceil(total / limit))
+          const rangeStart = (page - 1) * limit + 1
+          const rangeEnd = Math.min(page * limit, total)
+          const totalScope = (data as (SessionsResponse & { total_scope?: 'full' | 'loaded_slice' }) | undefined)?.total_scope
+          return (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs text-muted-foreground">
+              <span className="tabular-nums">
+                Showing {formatCount(rangeStart)}–{formatCount(rangeEnd)} of {formatCount(total)} sessions
+                {totalScope === 'loaded_slice' ? ' in loaded slice' : ''} (Page {page} of {totalPages})
+              </span>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 gap-1 px-2 text-xs"
+                  disabled={page <= 1 || isFetching}
+                  onClick={() => void setPageParam(Math.max(1, page - 1))}
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  Previous
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 gap-1 px-2 text-xs"
+                  disabled={page >= totalPages || isFetching}
+                  onClick={() => void setPageParam(Math.min(totalPages, page + 1))}
+                >
+                  Next
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </Button>
+              </div>
             </div>
-          </div>
-        )
-      })()}
+          )
+        })()}
+      </div>
 
       {selectedSession && (
         <SessionDetail

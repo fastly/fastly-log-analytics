@@ -35,6 +35,7 @@ from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     REQUEST_FACTS_V2_CLIENT_IP_SQL,
     build_clickhouse_filters,
+    clickhouse_string_literal,
     event_time_order,
     is_real_clickhouse_client,
     normalize_cache_bound,
@@ -117,6 +118,8 @@ from .sql_queries import (
     ddos_detection_events_buckets_sql,
     low_and_slow_candidates_sql,
     low_and_slow_sql,
+    new_probe_urls_prior_sql,
+    new_probe_urls_window_sql,
     rewrite_materialized_cf,
 )
 
@@ -1816,6 +1819,85 @@ def _evaluate(
                 f"AND event_timestamp < {{window_end:DateTime64(3)}} AND ({filter_clause})",
             )
 
+        if definition.id == "new_probe_urls":
+            probe_win_sql = rewrite_materialized_cf(
+                _apply_filter(
+                    new_probe_urls_window_sql(
+                        window_start=window_start,
+                        window_end=now,
+                        row_sample_stride=row_sample_stride,
+                        table=table,
+                        has_url_is_probe=probe_col_ready,
+                    )
+                ),
+                query_params,
+                use_cf=use_cf,
+                table=table,
+            )
+
+            def _run_new_probe_urls() -> list[tuple[str, dict[str, Any]]]:
+                try:
+                    win_rows = trace.run(
+                        "new_probe_urls_window",
+                        lambda: _exec(probe_win_sql, query_params),
+                        source="fact",
+                    )
+                    cand_urls = sorted({str(r.get("url") or "") for r in win_rows if r.get("url")})
+                    if not cand_urls:
+                        return _finish([])
+                    prior_params: dict[str, Any] = {}
+                    if len(cand_urls) <= 256:
+                        cand_in_sql = f"({', '.join(clickhouse_string_literal(u) for u in cand_urls)})"
+                    else:
+                        cand_in_sql = _candidate_in_clause(
+                            "__URL__", cand_urls, "cand_probe_url", prior_params
+                        ).removeprefix("__URL__ IN ")
+                    prior_merged = {**query_params, **prior_params}
+                    prior_sql = rewrite_materialized_cf(
+                        _apply_filter(new_probe_urls_prior_sql(cand_in_sql, table=table)),
+                        prior_merged,
+                        use_cf=use_cf,
+                        table=table,
+                    )
+                    prior_rows = trace.run(
+                        "new_probe_urls_prior",
+                        lambda: _exec(prior_sql, prior_merged),
+                        source="fact",
+                    )
+                    seen_urls = {str(r.get("url") or "") for r in prior_rows if r.get("url")}
+                    new_urls = [u for u in cand_urls if u not in seen_urls]
+                    if not new_urls:
+                        return _finish([])
+                    base_params: dict[str, Any] = {}
+                    if len(new_urls) <= 256:
+                        new_in_sql = f"({', '.join(clickhouse_string_literal(u) for u in new_urls)})"
+                    else:
+                        new_in_sql = _candidate_in_clause(
+                            "__URL__", new_urls, "new_probe_url", base_params
+                        ).removeprefix("__URL__ IN ")
+                    base_sql = re.sub(
+                        r"probe_w_urls AS \(.*?\),\s*base AS \(",
+                        "base AS (",
+                        sql,
+                        count=1,
+                        flags=re.DOTALL,
+                    ).replace("url IN (SELECT url FROM probe_w_urls)", f"url IN {new_in_sql}")
+                    base_merged = {**query_params, **base_params}
+                    raw_rows = trace.run(definition.id, lambda: _exec(base_sql, base_merged), source=source)
+                except Exception as exc:
+                    return [_error_card(definition, _failure_message(exc))]
+                return _finish(raw_rows)
+
+            return _QueryUnit(
+                key=definition.id,
+                sql=sql,
+                query_params=query_params,
+                source=source,
+                finish=_finish,
+                on_error=lambda exc: [_error_card(definition, _failure_message(exc))],
+                run_fn=_run_new_probe_urls,
+            )
+
         if definition.id == "ddos_detection_events" and not (shape and span):
             buckets_sql = rewrite_materialized_cf(
                 _apply_filter(ddos_detection_events_buckets_sql(table=table)),
@@ -1968,6 +2050,8 @@ def _evaluate(
             )
 
             def _arr_sql(values: list[str], prefix: str, out_params: dict[str, Any]) -> str:
+                if len(values) <= 64:
+                    return f"[{', '.join(clickhouse_string_literal(v) for v in values)}]"
                 return _candidate_in_clause("__ARR__", values, prefix, out_params).removeprefix("__ARR__ IN ")
 
             def _run_crawler() -> list[tuple[str, dict[str, Any]]]:
@@ -1981,7 +2065,10 @@ def _evaluate(
                     if not cand_stems:
                         return _finish([])
                     bot_params: dict[str, Any] = {}
-                    bot_in_sql = _candidate_in_clause("bot_stem", cand_stems, "cand_bot", bot_params)
+                    if len(cand_stems) <= 64:
+                        bot_in_sql = f"bot_stem IN ({', '.join(clickhouse_string_literal(s) for s in cand_stems)})"
+                    else:
+                        bot_in_sql = _candidate_in_clause("bot_stem", cand_stems, "cand_bot", bot_params)
                     bots_merged = {**query_params, **bot_params}
                     bots_sql = rewrite_materialized_cf(
                         _apply_filter(

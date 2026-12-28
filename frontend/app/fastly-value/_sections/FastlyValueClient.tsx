@@ -166,7 +166,7 @@ function FastlyValueBody({ startTime, endTime, activeServiceId, filterPayload }:
   return (
     <div className="space-y-6">
       <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as TabId)}>
-        <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="space-y-3">
           <TabsList className="flex flex-wrap h-auto gap-1">
             {TABS.map((tab) => (
               <TabsTrigger key={tab.id} value={tab.id}>
@@ -177,7 +177,7 @@ function FastlyValueBody({ startTime, endTime, activeServiceId, filterPayload }:
           </TabsList>
           <RollupDataThroughSlot reserve={split || Boolean(rollup)} meta={rollup} />
         </div>
-        <div className="min-h-[820px]">
+        <div data-testid="fastly-value-content-slot" className="min-h-[820px]">
           {loading ? (
             <div className="space-y-6 pt-4">
               <div className="grid gap-4 grid-cols-2 lg:grid-cols-4">
@@ -198,7 +198,7 @@ function FastlyValueBody({ startTime, endTime, activeServiceId, filterPayload }:
               </div>
             </div>
           ) : activeTab !== 'assets' && firstQuery.isError && !hasActiveSectionData ? (
-            <div className="pt-4">
+            <div data-testid="fastly-value-error-slot" className="pt-4 min-h-[608px]">
               <CardErrorState
                 title="Service Summary unavailable"
                 message="Could not load summary data for this time window."

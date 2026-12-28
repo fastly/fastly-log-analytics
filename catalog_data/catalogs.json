@@ -944,7 +944,10 @@
       ],
       "result_limit": 15,
       "cloud_rollup": {
-        "raw_only": true
+        "window_only": true,
+        "uncut": [
+          "all_fields/ddos_detected"
+        ]
       }
     },
     {

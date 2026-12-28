@@ -756,7 +756,6 @@ describe("insights baseline from summaries vs raw DuckDB over the same rows", ()
       "orphaned_deep_crawl",
       "residential_fingerprint_dispersion",
       "vary_fragmentation",
-      "ddos_detection_events",
       "fastly_error_spike",
     ]);
     expect([...schemaUnevaluatedSet]).toEqual(["shield_path_degradation", "botnet_grouping"]);
@@ -6298,6 +6297,207 @@ describe("fastly_error_spike summary rollup", () => {
     } finally {
       settings.off.delete("fastly_error");
     }
+  });
+});
+
+describe("ddos_detection_events summary short-circuit and coverage preservation", () => {
+  const H0 = Date.UTC(2026, 11, 20, 14, 0, 0);
+  const H1 = H0 + HOUR;
+  const H2 = H1 + HOUR;
+
+  function makeDdosSummaryBuf(
+    startMs: number,
+    ddosEntries: readonly [string, number][],
+    opts: { truncated?: boolean; missingSource?: boolean; omitFieldTotals?: boolean } = {},
+  ): ArrayBuffer {
+    const sources = [
+      "!sampling:unsampled_v2",
+      "!status:positive_v1",
+      "!source_coverage:complete_v1",
+      ...(opts.missingSource ? [] : ["ddos_detected"]),
+      "waf_sig",
+      "transport",
+      "tls_ciphers_sha",
+      "ip",
+    ];
+    const rows: Array<{
+      bundle: string; bucket: number | null; field: string; value: string | null;
+      truncated: boolean | null; requests: number | null; count: number | null;
+    }> = [
+      { bundle: "dims", bucket: null, field: "proto", value: "h2", truncated: null, requests: 100, count: null },
+      ...sources.map((field) => ({
+        bundle: "dim_totals", bucket: null, field, value: "ins_source",
+        truncated: false, requests: 0, count: null,
+      })),
+      { bundle: "field_ip_totals", bucket: null, field: "tls_ciphers_sha", value: null, truncated: false, requests: null, count: 100 },
+      ...(opts.omitFieldTotals ? [] : [{
+        bundle: "field_totals", bucket: startMs, field: "ddos_detected", value: null,
+        truncated: opts.truncated ?? false, requests: null,
+        count: ddosEntries.reduce((sum, [, n]) => sum + n, 0),
+      }]),
+      ...ddosEntries.map(([value, count]) => ({
+        bundle: "all_fields", bucket: startMs, field: "ddos_detected", value,
+        truncated: null, requests: null, count,
+      })),
+    ];
+    return parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+        { name: "bucket", type: "INT64", data: rows.map((r) => (r.bucket == null ? null : BigInt(r.bucket))) },
+        { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+        { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+        { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+        { name: "requests", type: "INT64", data: rows.map((r) => (r.requests == null ? null : BigInt(r.requests))) },
+        { name: "count", type: "INT64", data: rows.map((r) => (r.count == null ? null : BigInt(r.count))) },
+      ],
+    });
+  }
+
+  function makeCoverageRawBuf(startMs: number, ddosFlags: readonly (boolean | null)[]): ArrayBuffer {
+    const marker = sourceMarker(["timestamp", "status", "ddos_detected", "waf_sig", "transport", "tls_ciphers_sha", "ip", "sample_prob"]);
+    return parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: ddosFlags.map((_, i) => new Date(startMs + i * 1000)) },
+        { name: "status", type: "INT32", data: ddosFlags.map(() => 200) },
+        { name: "sample_prob", type: "DOUBLE", data: ddosFlags.map(() => 1.0) },
+        { name: "ddos_detected", type: "BOOLEAN", data: [...ddosFlags] },
+        { name: "waf_sig", type: "STRING", data: ddosFlags.map(() => "") },
+        { name: "transport", type: "STRING", data: ddosFlags.map(() => "quic") },
+        { name: "tls_ciphers_sha", type: "STRING", data: ddosFlags.map(() => "sha-1") },
+        { name: "ip", type: "STRING", data: ddosFlags.map(() => "192.0.2.1") },
+        { name: "_fla_source_fields_v1", type: "STRING", data: ddosFlags.map(() => marker) },
+      ],
+    });
+  }
+
+  async function runMixed(bBuf: ArrayBuffer, wBuf: ArrayBuffer, wRawBuf?: ArrayBuffer) {
+    const bKey = "processed/summary_bundle/request/year=2026/month=12/day=20/hour_bundle=14-c1-n10-hddos1.parquet";
+    const wKey = "processed/summary_bundle/request/year=2026/month=12/day=20/hour_bundle=15-c1-n10-hddos2.parquet";
+    const wRawKey = "processed/request/year=2026/month=12/day=20/hour=15/part-0.parquet";
+    const bufs: Record<string, ArrayBuffer> = { [bKey]: bBuf, [wKey]: wBuf, ...(wRawBuf ? { [wRawKey]: wRawBuf } : {}) };
+    const summaryFiles = [
+      { key: bKey, start: new Date(H0).toISOString(), end: new Date(H1).toISOString(), size: bBuf.byteLength, rows: 10, etag: '"dd1"', kind: "hour" as const, sources: 1 },
+      ...(wRawBuf
+        ? [{ key: wKey, start: new Date(H1).toISOString(), end: new Date(H1 + 30 * 60_000).toISOString(), size: wBuf.byteLength, rows: 10, etag: '"dd2"', kind: "hour" as const, sources: 1 }]
+        : [{ key: wKey, start: new Date(H1).toISOString(), end: new Date(H2).toISOString(), size: wBuf.byteLength, rows: 10, etag: '"dd2"', kind: "hour" as const, sources: 1 }]),
+    ];
+    const rawFiles = wRawBuf
+      ? [{ key: wRawKey, start: new Date(H1 + 30 * 60_000).toISOString(), end: new Date(H2).toISOString(), size: wRawBuf.byteLength, rows: 4, etag: '"dr1"' }]
+      : [];
+    const src = {
+      cacheScope: `ddos-summary-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const fromMs = Date.parse(parsed.searchParams.get("from") ?? "");
+        const toMs = Date.parse(parsed.searchParams.get("to") ?? "");
+        const isSummary = parsed.searchParams.get("view") === "summary";
+        const pool = isSummary ? summaryFiles : rawFiles;
+        return {
+          files: pool.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+          complete: true,
+          next_cursor: null,
+        };
+      },
+      async fetchFile(key: string) {
+        return { bytes: bufs[key], cached: false };
+      },
+    };
+    return (await insightsFromRollup(
+      withSettings({
+        service_id: "example",
+        window_size_hrs: 1,
+        baseline_hours: 1,
+        clamp_end: new Date(H2).toISOString(),
+        earliest_log_at: new Date(H0).toISOString(),
+      }),
+      [],
+      src,
+      signal,
+    ))! as Awaited<ReturnType<typeof insightsFromRollup>> & { deferred_reasons?: Record<string, string> };
+  }
+
+  it("evaluates ddos_detection_events clean from summaries and preserves waf/http3/cipher across uncovered raw files", async () => {
+    const clean = await runMixed(
+      makeDdosSummaryBuf(H0, [["false", 100]]),
+      makeDdosSummaryBuf(H1, [["false", 100]]),
+      makeCoverageRawBuf(H1 + 30 * 60_000, [false, false, null, false]),
+    );
+    for (const id of ["ddos_detection_events", "waf_signal_spikes", "http3_fallback", "cipher_spread"]) {
+      expect(clean.deferred_detectors, id).not.toContain(id);
+    }
+    expect(clean.insights.find((c) => c.id === "ddos_detection_events")).toMatchObject({
+      severity: "clean",
+      items: [],
+    });
+    expect(clean.insights.find((c) => c.id === "ddos_detection_events")?.placeholder).toBeFalsy();
+
+    const allNull = await runMixed(
+      makeDdosSummaryBuf(H0, []),
+      makeDdosSummaryBuf(H1, []),
+    );
+    expect(allNull.deferred_detectors).not.toContain("ddos_detection_events");
+    expect(allNull.insights.find((c) => c.id === "ddos_detection_events")).toMatchObject({
+      severity: "clean",
+      items: [],
+    });
+  });
+
+  it("defers ddos_detection_events with a reason code when events exist, truncated, or missing coverage", async () => {
+    const flagged = await runMixed(
+      makeDdosSummaryBuf(H0, [["false", 100]]),
+      makeDdosSummaryBuf(H1, [["false", 95], ["true", 5]]),
+    );
+    expect(flagged.deferred_detectors).toContain("ddos_detection_events");
+    expect(flagged.deferred_reasons?.ddos_detection_events).toBe("ddos_events_present");
+
+    const truncWin = await runMixed(
+      makeDdosSummaryBuf(H0, [["false", 100]]),
+      makeDdosSummaryBuf(H1, [["false", 100]], { truncated: true }),
+    );
+    expect(truncWin.deferred_detectors).toContain("ddos_detection_events");
+    expect(truncWin.deferred_reasons?.ddos_detection_events).toBe("truncated:all_fields/ddos_detected");
+
+    const noTotals = await runMixed(
+      makeDdosSummaryBuf(H0, [["false", 100]]),
+      makeDdosSummaryBuf(H1, [["false", 100]], { omitFieldTotals: true }),
+    );
+    expect(noTotals.deferred_detectors).toContain("ddos_detection_events");
+    expect(noTotals.deferred_reasons?.ddos_detection_events).toBe("missing_uncut:all_fields/ddos_detected");
+
+    const noSource = await runMixed(
+      makeDdosSummaryBuf(H0, [["false", 100]]),
+      makeDdosSummaryBuf(H1, [["false", 100]], { missingSource: true }),
+    );
+    expect(noSource.deferred_detectors).toContain("ddos_detection_events");
+    expect(noSource.deferred_reasons?.ddos_detection_events).toBe("missing_source:ddos_detected");
+    expect(noSource.deferred_reasons?.cache_ttl_mismatch).toBe("raw_only");
+    for (const id of noSource.deferred_detectors) {
+      expect(noSource.deferred_reasons?.[id], id).toBeTruthy();
+    }
+  });
+
+  it("rules out content_discovery in ipDetectorsRuledOut using ins_ip/ip_win ipTotalReqs when all_fields/ip drops an IP", async () => {
+    const windowRollup = (await baselineRollup()).rollup;
+    windowRollup.present = new Set([
+      "ins_source/ip", "ins_source/url", "ins_source/status",
+      "ins_ip/ip", "ins_ip/ip_win", "ins_url/url",
+    ]);
+    windowRollup.truncated = new Set(["ins_ip/ip_win", "all_fields/ip"]);
+    windowRollup.fields = new Map([["ip", new Map()]]);
+    windowRollup.groups = new Map([
+      ["ins_url", new Map([["url", new Map([["/a", { ...emptyAgg(), requests: 1000 }]])]])],
+      ["ins_ip", new Map([
+        ["ip", new Map([["198.51.100.9", { ...emptyAgg(), count: 25, errors: 0 }]])],
+        ["ip_win", new Map([["198.51.100.9", { ...emptyAgg(), count: 25, ipTotalReqs: 100 }]])],
+      ])],
+    ]);
+    const base = (await baselineRollup()).rollup;
+    expect(ipDetectorsRuledOut(windowRollup, base, 24, 24).has("content_discovery")).toBe(true);
+
+    // Still refuses to rule out when ipTotalReqs shows >= 70% 404s.
+    windowRollup.groups.get("ins_ip")!.get("ip_win")!.set("198.51.100.9", { ...emptyAgg(), count: 25, ipTotalReqs: 30 });
+    expect(ipDetectorsRuledOut(windowRollup, base, 24, 24).has("content_discovery")).toBe(false);
   });
 });
 

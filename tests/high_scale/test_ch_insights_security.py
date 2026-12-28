@@ -77,11 +77,11 @@ def test_baseline_sample_stride_raises_24h_and_48h_strides() -> None:
 
     sql_24h = _base_sql(DETECTIONS["stale_browser_version"], "stale_browser_version", baseline_hours=24.0)
     assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 4 = 0" in sql_24h
-    assert "countIf(is_b) * 4 AS b_reqs" in sql_24h
+    assert "countIf(event_timestamp < {window_start:DateTime64(3)}) * 4 AS b_reqs" in sql_24h
 
     sql_48h = _base_sql(DETECTIONS["stale_browser_version"], "stale_browser_version", baseline_hours=48.0)
     assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 6 = 0" in sql_48h
-    assert "countIf(is_b) * 6 AS b_reqs" in sql_48h
+    assert "countIf(event_timestamp < {window_start:DateTime64(3)}) * 6 AS b_reqs" in sql_48h
 
 
 def test_crawler_disparity_drops_empty_grouping_set_scales_baseline_and_uses_subquery_total(
@@ -192,8 +192,9 @@ def test_ip_outlier_supports_baseline_sampling_and_preserves_default() -> None:
         {"request_size_anomaly", "connection_abuse"}, present=present, rollup_span=None, filter_clause=""
     )
     assert "intDiv(toUnixTimestamp(event_timestamp)" not in default_sql
-    assert "countIf(is_b AND req_header_bytes > 0) AS rs_b_total" in default_sql
-    assert "countIf(is_b AND conn_requests > 0) AS ca_b_total" in default_sql
+    assert "countIf(req_header_bytes > 0) AS rs_b_total" in default_sql
+    assert "countIf(conn_requests > 0) AS ca_b_total" in default_sql
+    assert "client_ip IN (SELECT _raw_ip FROM win_cands)" in default_sql
 
     sampled_sql, _ = _build_ip_outlier(
         {"request_size_anomaly", "connection_abuse"},
@@ -202,12 +203,9 @@ def test_ip_outlier_supports_baseline_sampling_and_preserves_default() -> None:
         filter_clause="",
         baseline_hours=168.0,
     )
-    assert (
-        "event_timestamp >= {window_start:DateTime64(3)} OR intDiv(toUnixTimestamp(event_timestamp), 300) % 8 = 0"
-        in sampled_sql
-    )
-    assert "countIf(is_b AND req_header_bytes > 0) * 8 AS rs_b_total" in sampled_sql
-    assert "countIf(is_b AND conn_requests > 0) * 8 AS ca_b_total" in sampled_sql
+    assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 8 = 0" in sampled_sql
+    assert "countIf(req_header_bytes > 0) * 8 AS rs_b_total" in sampled_sql
+    assert "countIf(conn_requests > 0) * 8 AS ca_b_total" in sampled_sql
 
     def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:

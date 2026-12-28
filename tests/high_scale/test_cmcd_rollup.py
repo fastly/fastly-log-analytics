@@ -890,7 +890,8 @@ def test_cmcd_rollup_chdb_parity_all_sections_multi_minute_multi_batch(
             assert re.search(rf"\b{col}\b", bd_sql), col
         for col in ("br_sum_all", "br_cnt_all", "bl_sum_all", "bl_cnt_all", "avg_br_all", "avg_bl_all"):
             assert re.search(rf"\b{col}\b", bd_sql) is None, col
-        assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
+        assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 2
+        assert "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h), (sf, sid_h), (st, sid_h))" in bd_sql
 
         CmcdAggregatesResponse.model_validate(roll_res)
         assert roll_res["has_data"] is True
@@ -1032,7 +1033,8 @@ def test_cmcd_rollup_chdb_parity_no_ot_uses_all_prefix_and_bl_without_bs(
             assert re.search(rf"\b{col}\b", bd_sql), col
         for col in ("br_sum_v", "br_cnt_v", "bl_sum_v", "bl_cnt_v", "avg_br", "avg_bl"):
             assert re.search(rf"\b{col}\b", bd_sql) is None, col
-        assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
+        assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 2
+        assert "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h), (sf, sid_h), (st, sid_h))" in bd_sql
         assert roll_res["overview"]["rebuffer_rate"] == 0.0
         assert roll_res["overview"]["active_sessions"] == raw_res["overview"]["active_sessions"]
         assert roll_res["overview"]["avg_bitrate"] == raw_res["overview"]["avg_bitrate"]

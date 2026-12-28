@@ -150,7 +150,7 @@ def test_batch_aggregates_splits_heavy_url_ua_dims_on_hourly_and_minute_paths() 
 
         def execute(self, sql: str, params: dict) -> list[dict]:
             calls.append((sql, dict(params)))
-            if "request_aggregates_1h_v2" in sql and "GROUP BY value" in sql:
+            if "request_aggregates_1h_v2" in sql and sql.startswith("WITH _clean_pairs AS ("):
                 return [
                     {"dimension": "url", "value": "/products/1", "aggregate_count": 42, "total_count": 100},
                     {"dimension": "ua", "value": "Mozilla/5.0", "aggregate_count": 30, "total_count": 100},
@@ -185,7 +185,11 @@ def test_batch_aggregates_splits_heavy_url_ua_dims_on_hourly_and_minute_paths() 
     assert res_6h["ua"].top_values == (("Mozilla/5.0", 30),)
     assert any("request_aggregates_1h_v2" in sql and "GROUP BY dimension, value" in sql for sql, _ in calls)
     assert any(
-        "request_aggregates_1h_v2" in sql and "GROUP BY value" in sql and "url" in p.values() for sql, p in calls
+        "request_aggregates_1h_v2" in sql
+        and sql.startswith("WITH _clean_pairs AS (")
+        and "url" in p.values()
+        and "ua" in p.values()
+        for sql, p in calls
     )
 
     calls.clear()
@@ -303,26 +307,29 @@ def test_hourly_heavy_query_drops_inner_group_by_and_hoists_clean_pairs_cte(with
     heavy_calls = [(sql, params) for sql, params in calls if sql.startswith("WITH _clean_pairs AS (")]
     assert len(heavy_calls) == 1
     heavy_sql, heavy_params = heavy_calls[0]
-    expected_fences = len(heavy_dims) * (2 if with_edge else 1)
+    expected_branches = 2  # 1 consolidated branch for non-ultra-heavy dims + 1 isolated client_ip branch
+    expected_fences = expected_branches * (2 if with_edge else 1)
 
     assert heavy_sql.startswith("WITH _clean_pairs AS (")
     assert "_visible_batches" not in heavy_sql
     assert ") SELECT dimension, value, aggregate_count, total_count FROM ((" in heavy_sql
-    assert heavy_sql.count("GROUP BY value") == len(heavy_dims)
-    assert heavy_sql.count("SELECT value, request_count FROM request_aggregates_1h_v2 ") == len(heavy_dims)
+    assert heavy_sql.count("GROUP BY value") == 1
+    assert heavy_sql.count("GROUP BY dimension, value") == 1
+    assert heavy_sql.count("FROM request_aggregates_1h_v2 ") == expected_branches
     assert heavy_sql.count("request_aggregates_1h_v2_marker") == 1
     assert heavy_sql.count("request_aggregates_1h_v2_dirty") == 1
     assert heavy_sql.count("(bucket_start, generation) IN (SELECT bucket_start, max_generation FROM _clean_pairs)") == (
-        len(heavy_dims)
+        expected_branches
     )
-    assert heavy_sql.count("toStartOfHour(bucket_start) NOT IN (SELECT bucket_start FROM _clean_pairs)") == len(
-        heavy_dims
+    assert heavy_sql.count("toStartOfHour(bucket_start) NOT IN (SELECT bucket_start FROM _clean_pairs)") == (
+        expected_branches
     )
     assert heavy_sql.count("batch_id IN (SELECT batch_id FROM high_scale_batch_publications") == expected_fences
-    assert heavy_sql.count("publication_state='visible' AND batch_id IN (") == (len(heavy_dims) if with_edge else 0)
+    assert heavy_sql.count("publication_state='visible' AND batch_id IN (") == (expected_branches if with_edge else 0)
     assert len(ch_client._PUB_FENCE_RE.findall(heavy_sql)) == expected_fences
-    assert heavy_sql.count("sum(sum(request_count)) OVER () AS total_count") == len(heavy_dims)
-    assert {heavy_params[f"hdim_{i}"] for i in range(len(heavy_dims))} == set(heavy_dims)
+    assert heavy_sql.count("sum(sum(request_count)) OVER () AS total_count") == 1
+    assert heavy_sql.count("sum(sum(request_count)) OVER (PARTITION BY dimension) AS total_count") == 1
+    assert {v for k, v in heavy_params.items() if k.startswith(("hdim_", "hgdim_"))} == set(heavy_dims)
 
     fake_ch = SimpleNamespace(
         _replicated_profile=lambda: False,
@@ -402,3 +409,37 @@ def test_hourly_rollup_v2_sql_materializes_clean_pairs_cte_once() -> None:
     assert sql.count("request_aggregates_1h_v2_dirty") == 1
     assert sql.count("GROUP BY value") == 2
     assert "high_scale_batch_publications" in sql
+
+
+def test_hourly_heavy_isolates_client_ip_and_ja3_and_consolidates_remaining_dims() -> None:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    heavy_dims = ("asn", "city", "digest", "client_ip", "ja3", "referer", "ua", "url")
+
+    class RecordingClient:
+        enable_hourly_rollups = True
+
+        def execute(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            calls.append((sql, dict(params)))
+            return [{"dimension": "asn", "value": "13335", "aggregate_count": 10, "total_count": 10}]
+
+    aq.query_clickhouse_aggregates_batch(
+        RecordingClient(),
+        service_id="svc-1",
+        domain="request",
+        dimensions=list(heavy_dims),
+        start=datetime(2026, 11, 17, 10, 0, 0, tzinfo=UTC),
+        end=datetime(2026, 11, 17, 16, 0, 0, tzinfo=UTC),
+        watermark=_wm(),
+        limits={"asn": 64, "ua": 2001},
+    )
+    assert len(calls) == 1
+    sql, params = calls[0]
+    assert sql.count("FROM request_aggregates_1h_v2 ") == 3
+    assert sql.count("GROUP BY dimension, value") == 1
+    assert sql.count("GROUP BY value") == 2
+    assert "row_number() OVER (PARTITION BY dimension ORDER BY sum(request_count) DESC, value ASC)" in sql
+    assert "THEN 64" in sql and "THEN 2001" in sql
+    grouped_vals = {v for k, v in params.items() if k.startswith("hgdim_")}
+    ultra_vals = {v for k, v in params.items() if k.startswith("hdim_")}
+    assert grouped_vals == {"asn", "city", "digest", "referer", "ua", "url"}
+    assert ultra_vals == {"client_ip", "ja3"}

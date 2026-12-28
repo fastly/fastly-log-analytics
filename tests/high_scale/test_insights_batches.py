@@ -77,6 +77,10 @@ class _BatchFakeClient:
                 for shape in ROLLUP_SHAPES
                 for h in hours
             ]
+        if name == "new_probe_urls_window":
+            return [{"url": "/.env"}]
+        if name == "new_probe_urls_prior":
+            return []
         if name.endswith("_candidates"):
             base = name.removesuffix("_candidates")
             if base in self._fail:
@@ -360,8 +364,8 @@ def test_full_evaluation_consolidates_queries_by_at_least_half() -> None:
     assert "group_rollup_batches" not in queries
     assert "group_rollup_standalone" not in queries
     assert "group_window_perf" not in queries
-    # Includes settled_hours + baseline + window rollup_repair_markers/coverage pre-checks (avoids FINAL and raw window scans).
-    assert len(client.calls) <= 35, f"Expected <= 35 ClickHouse queries, got {len(client.calls)}: {list(queries)}"
+    # Includes settled_hours + baseline + window rollup_repair_markers/coverage pre-checks and 2-phase new_probe_urls.
+    assert len(client.calls) <= 37, f"Expected <= 37 ClickHouse queries, got {len(client.calls)}: {list(queries)}"
     assert evaluator._MULTIPLEX_GROUPS == ()
     assert evaluator._MAX_WORKERS == 2
     assert evaluator._BACKGROUND_MAX_WORKERS == 2
@@ -2832,8 +2836,11 @@ def test_final_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.Mon
         assert "sumIf(_sample_weight, is_b) AS b_total" in err_sql
         assert "__W_SCALE__" not in err_sql
 
+        probe_win_sql = big_q["new_probe_urls_window"][0]
         probe_sql = big_q["new_probe_urls"][0]
-        assert "probe_w_urls AS (" in probe_sql
+        assert "toDateTime(" in probe_win_sql and "'UTC')" in probe_win_sql
+        assert "probe_w_urls" not in probe_sql
+        assert "'/.env'" in probe_sql
         assert "sumIf(_sample_weight, is_w) * 20 AS w_cnt" in probe_sql
         assert "sumIf(_sample_weight, is_b) AS b_cnt" in probe_sql
 
@@ -3290,8 +3297,9 @@ def test_beaconing_prefilters_candidates_and_ip_outlier_guards_empty_and_2000_li
         candidates={"ip": None},
         candidate_params={},
     )
-    assert "IN (SELECT client_ip" not in fallback_sql
-    assert fallback_sql.count("FROM request_facts") == 1
+    assert "win_cands AS (" in fallback_sql
+    assert "client_ip IN (SELECT _raw_ip FROM win_cands)" in fallback_sql
+    assert "INNER JOIN win_cands" in fallback_sql
     assert "client_ip != ''" in fallback_sql
 
     from chdb.session import Session
@@ -3776,12 +3784,11 @@ def test_r23_hs_insight_tier2_sql_shape() -> None:
         window_start=w_start,
         window_end=now,
     )
-    stale_pre, stale_where = stale_sql.split("FROM request_facts PREWHERE ", 1)[1].split(
-        " WHERE (positionCaseInsensitive", 1
-    )
+    stale_pre, stale_where = stale_sql.split("FROM request_facts PREWHERE ", 1)[1].split(" WHERE ", 1)
     assert "AS _chrome_ver) != '' AND toInt32OrZero(_chrome_ver) < 131" in stale_pre
     assert "multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider'])" in stale_where
-    assert "IN (SELECT extract(custom_fields['ua']" in stale_where
+    assert "by_ua AS (" in stale_sql
+    assert "IN (SELECT extract(custom_fields['ua']" not in stale_sql
     assert "chrome_version != ''" not in stale_where
     assert "toInt32OrZero(chrome_version)" not in stale_where
 

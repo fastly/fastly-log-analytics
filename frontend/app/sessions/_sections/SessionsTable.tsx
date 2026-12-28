@@ -8,6 +8,7 @@ import { type LabelValue } from '@/components/SessionScoring/scoringHooks'
 import { FlagSessionPopover } from '@/components/SessionScoring/SessionFlagAndEvents'
 import { RelativeTimeTooltip } from '@/components/SessionDetailModal'
 import { useDateFormat } from '@/hooks/useSSE'
+import { UpdatingBadge } from '@/components/AnalyticsCard'
 import { DataTable } from '@/components/DataTable'
 import { Button } from '@/components/ui/button'
 import { CardHelpButton } from '@/components/ui/confirm-dialog'
@@ -26,6 +27,8 @@ export interface SessionsTableProps {
   activeServiceId: string | null
   isLoadingInitial: boolean
   isFetching: boolean
+  error?: string | null
+  onRetry?: () => void
   labelBySid: Map<string, LabelValue>
   idBySid: Map<string, string>
   onFlagged: () => void
@@ -33,7 +36,7 @@ export interface SessionsTableProps {
 }
 
 export function SessionsTable({
-  data, activeServiceId, isLoadingInitial, isFetching, labelBySid, idBySid, onFlagged, onRowClick,
+  data, activeServiceId, isLoadingInitial, isFetching, error = null, onRetry, labelBySid, idBySid, onFlagged, onRowClick,
 }: SessionsTableProps) {
   const { full, relative, abbr } = useDateFormat()
 
@@ -168,11 +171,11 @@ export function SessionsTable({
     <div
       data-testid="sessions-table-container"
       className={cn(
-        'border rounded-lg transition-opacity duration-100 min-h-[500px] [contain-intrinsic-size:500px]',
+        'flex flex-col border rounded-lg transition-opacity duration-100 min-h-[min(774px,calc(100dvh-26px))]',
         isFetching && !isLoadingInitial && 'opacity-40 pointer-events-none',
       )}
     >
-      <div className="flex items-center justify-between px-4 py-2 border-b bg-muted/20">
+      <div className="flex items-center justify-between min-h-[45px] px-4 py-2 border-b bg-muted/20">
         <div className="flex items-center gap-2">
           <span className="text-sm font-medium">Sessions</span>
           {totalScope === 'loaded_slice' && data && (
@@ -184,11 +187,52 @@ export function SessionsTable({
             </span>
           )}
         </div>
-        <CardHelpButton title="Sessions" label="Sessions table help">
-          <SessionsTableHelp />
-        </CardHelpButton>
+        <div className="flex items-center gap-2">
+          {isFetching && !isLoadingInitial ? <UpdatingBadge /> : null}
+          <CardHelpButton title="Sessions" label="Sessions table help">
+            <SessionsTableHelp />
+          </CardHelpButton>
+        </div>
       </div>
-      <DataTable columns={columns} data={data?.sessions || []} isLoading={isLoadingInitial} searchKey="ip" onRowClick={onRowClick} />
+      <div className="relative flex-1 flex flex-col">
+        {error != null && (
+          <div className={data ? 'absolute inset-x-4 top-4 z-10' : 'absolute inset-0 z-10 flex items-center justify-center bg-background p-6'}>
+            <div
+              role="alert"
+              className={cn(
+                'flex flex-col items-start gap-2 rounded-md border border-red-300 bg-red-50 p-4 text-sm text-red-900 dark:border-red-700 dark:bg-red-950 dark:text-red-100',
+                data ? 'shadow-sm' : 'w-full max-w-md',
+              )}
+            >
+              <div className="font-semibold">Failed to load sessions.</div>
+              <div className="font-mono text-xs opacity-80 break-all">{error}</div>
+              {onRetry && (
+                <button
+                  type="button" onClick={onRetry}
+                  className="mt-1 rounded border border-red-400 px-2 py-1 text-xs hover:bg-red-100 dark:hover:bg-red-900"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+        <div
+          aria-hidden={error != null && !data ? true : undefined}
+          inert={error != null && !data ? true : undefined}
+          className={error != null && !data ? 'invisible' : undefined}
+        >
+          <DataTable
+            columns={columns}
+            data={data?.sessions || []}
+            isLoading={isLoadingInitial}
+            searchKey="ip"
+            onRowClick={onRowClick}
+            tableContainerClassName="min-h-[min(600px,calc(100dvh-200px))] max-h-[min(600px,calc(100dvh-200px))]"
+            headerRowClassName={isLoadingInitial ? 'invisible' : undefined}
+          />
+        </div>
+      </div>
     </div>
   )
 }
@@ -217,25 +261,16 @@ export function ScoringControls({
     <div
       data-testid="sessions-scoring-controls"
       className={cn(
-        'flex flex-wrap items-center gap-4 p-3 border rounded-lg bg-muted/30 transition-opacity duration-100',
+        'flex flex-wrap items-center gap-x-3 gap-y-2 p-3 border rounded-lg bg-muted/30 min-h-[58px] transition-opacity duration-100',
         isFetching && !isLoadingInitial && 'opacity-40 pointer-events-none',
       )}
     >
       <div className="flex items-center gap-2">
         <Switch id="flagged-only" data-testid="flagged-only-switch" checked={flaggedOnly} onCheckedChange={setFlaggedOnly} />
-        <Label htmlFor="flagged-only" className="text-sm cursor-pointer flex items-center gap-1">
+        <Label htmlFor="flagged-only" className="text-sm cursor-pointer flex items-center gap-1 whitespace-nowrap">
           <AlertTriangle className="h-3.5 w-3.5 text-yellow-500" /> Flagged only
         </Label>
       </div>
-
-      {cmcdEnabled && (
-        <div className="flex items-center gap-2">
-          <Switch id="streaming-only" data-testid="streaming-only-switch" checked={streamingOnly} onCheckedChange={setStreamingOnly} />
-          <Label htmlFor="streaming-only" className="text-sm cursor-pointer flex items-center gap-1">
-            <Film className="h-3.5 w-3.5 text-blue-500" /> Streaming sessions
-          </Label>
-        </div>
-      )}
 
       <div className="flex items-center gap-2">
         <Label className="text-xs text-muted-foreground whitespace-nowrap">Min. requests</Label>
@@ -255,16 +290,24 @@ export function ScoringControls({
         />
       </div>
 
-      {(flaggedOnly || streamingOnly || minReqs !== '' || min4xxPct !== '') && (
-        <Button
-          variant="ghost" size="sm" className="h-8 text-xs ml-auto"
-          onClick={() => { setFlaggedOnly(false); setStreamingOnly(false); setMinReqs(''); setMin4xxPct('') }}
-        >
-          Clear filters
-        </Button>
+      {cmcdEnabled && (
+        <div className="flex items-center gap-2">
+          <Switch id="streaming-only" data-testid="streaming-only-switch" checked={streamingOnly} onCheckedChange={setStreamingOnly} />
+          <Label htmlFor="streaming-only" className="text-sm cursor-pointer flex items-center gap-1 whitespace-nowrap">
+            <Film className="h-3.5 w-3.5 text-blue-500" /> Streaming sessions
+          </Label>
+        </div>
       )}
 
       <div className="flex items-center gap-1.5 ml-auto">
+        {(flaggedOnly || streamingOnly || minReqs !== '' || min4xxPct !== '') && (
+          <Button
+            variant="ghost" size="sm" className="h-8 text-xs whitespace-nowrap"
+            onClick={() => { setFlaggedOnly(false); setStreamingOnly(false); setMinReqs(''); setMin4xxPct('') }}
+          >
+            Clear filters
+          </Button>
+        )}
         <Button variant="outline" size="sm" className="h-8" onClick={() => refetch()} disabled={isFetching}>
           <Clock className={cn('h-3.5 w-3.5 mr-2', isFetching && 'animate-spin')} />Refresh
         </Button>

@@ -134,7 +134,7 @@ export function AssetsOverviewGrid({
   return (
     <div
       data-testid="assets-overview-grid"
-      className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 min-h-[160px] lg:min-h-[304px]"
+      className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 min-h-[160px] md:min-h-[468px] lg:min-h-[304px]"
     >
       {isLoading ? (
         ['Images', 'Documents', 'JavaScript/CSS', 'Fonts', 'Video', 'API/Dynamic'].map((type) => (
@@ -162,7 +162,7 @@ export function AssetsOverviewGrid({
           </div>
         ))
       ) : breakdown.length === 0 ? (
-        <div className="col-span-full flex flex-col items-center justify-center py-12 text-center bg-card border border-border rounded-xl p-6 min-h-[304px]">
+        <div className="col-span-full flex flex-col items-center justify-center py-12 text-center bg-card border border-border rounded-xl p-6 min-h-[304px] md:min-h-[468px] lg:min-h-[304px]">
           <Layers className="h-12 w-12 text-muted-foreground mb-3" />
           <h3 className="text-base font-bold">No Asset Metrics Yet</h3>
           <p className="text-xs text-muted-foreground max-w-md mt-1">
@@ -258,9 +258,9 @@ export function AssetsEfficiencySection({
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <div
         data-testid="assets-cache-efficiency-card"
-        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm min-h-[540px] [contain-intrinsic-size:540px] [content-visibility:auto]"
+        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm flex flex-col min-h-[540px] [contain-intrinsic-size:540px]"
       >
-        <h3 className="font-bold text-lg mb-6 flex items-center gap-2">
+        <h3 className="font-bold text-lg mb-5 flex items-center gap-2">
           <Zap className="h-5 w-5 text-primary" />
           Cache Efficiency by Asset Type
           <button
@@ -277,17 +277,17 @@ export function AssetsEfficiencySection({
           </button>
         </h3>
         {isLoading ? (
-          <div className="flex flex-col items-center justify-center py-16 gap-3 text-muted-foreground">
+          <div className="flex flex-1 flex-col items-center justify-center py-16 gap-3 text-muted-foreground">
             <Loader2 className="h-6 w-6 animate-spin text-primary" />
             <span className="text-sm font-medium">Evaluating cache absorption efficiency...</span>
           </div>
         ) : (!cachePerf || cachePerf.length === 0) ? (
-          <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground text-sm">
+          <div className="flex flex-1 flex-col items-center justify-center py-16 text-center text-muted-foreground text-sm">
             No cache efficiency metrics recorded in this window.
           </div>
         ) : (
           <>
-            <div className="space-y-6">
+            <div className="space-y-3">
               <TooltipProvider delay={100}>
                 {breakdown.map((row) => {
                   const type = row.asset_type
@@ -334,7 +334,7 @@ export function AssetsEfficiencySection({
                 })}
               </TooltipProvider>
             </div>
-            <div data-testid="assets-cache-outcome-legend" className="flex flex-wrap gap-4 mt-6 pt-4 border-t border-border text-xs justify-center">
+            <div data-testid="assets-cache-outcome-legend" className="flex flex-wrap gap-4 mt-5 pt-4 border-t border-border text-xs justify-center">
               {CACHE_OUTCOME_LEGEND.map(({ outcome, label, color }) => (
                 <div key={outcome} className="flex items-center gap-1.5">
                   <div className={`h-3 w-3 rounded-full ${color}`} />
@@ -348,9 +348,9 @@ export function AssetsEfficiencySection({
 
       <div
         data-testid="assets-compression-card"
-        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm min-h-[540px] [contain-intrinsic-size:540px] [content-visibility:auto]"
+        className="bg-card text-card-foreground border border-border rounded-xl p-6 shadow-sm flex flex-col min-h-[540px] [contain-intrinsic-size:540px]"
       >
-        <h3 className="font-bold text-lg mb-6 flex items-center gap-2">
+        <h3 className="font-bold text-lg mb-5 flex items-center gap-2">
           <Archive className="h-5 w-5 text-primary" />
           Payload Compression Efficiency
           <button
@@ -367,21 +367,21 @@ export function AssetsEfficiencySection({
           </button>
         </h3>
         {isLoading ? (
-          <div className="flex flex-col items-center justify-center py-16 gap-3 text-muted-foreground">
+          <div className="flex flex-1 flex-col items-center justify-center py-16 gap-3 text-muted-foreground">
             <Loader2 className="h-6 w-6 animate-spin text-primary" />
             <span className="text-sm font-medium">Evaluating payload compression efficiency...</span>
           </div>
         ) : encodingUnavailable ? (
-          <p className="py-16 text-center text-muted-foreground text-sm">
+          <p className="flex flex-1 items-center justify-center py-16 text-center text-muted-foreground text-sm">
             Compression unavailable. The selected range is missing resp_header_content_encoding.
           </p>
         ) : (!compPerf || compPerf.length === 0) ? (
-          <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground text-sm">
+          <div className="flex flex-1 flex-col items-center justify-center py-16 text-center text-muted-foreground text-sm">
             No compression performance metrics recorded in this window.
           </div>
         ) : (
           <>
-            <div className="space-y-6">
+            <div className="space-y-3">
               <TooltipProvider delay={100}>
                 {breakdown.map((row) => {
                   const type = row.asset_type
@@ -428,7 +428,7 @@ export function AssetsEfficiencySection({
                 })}
               </TooltipProvider>
             </div>
-            <div className="flex flex-wrap gap-4 mt-6 pt-4 border-t border-border text-xs justify-center">
+            <div className="flex flex-wrap gap-4 mt-5 pt-4 border-t border-border text-xs justify-center">
               {Object.keys(COMPRESSION_COLORS).map((enc) => (
                 <div key={enc} className="flex items-center gap-1.5">
                   <div className={`h-3 w-3 rounded-full ${COMPRESSION_COLORS[enc]}`} />

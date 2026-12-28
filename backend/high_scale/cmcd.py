@@ -889,17 +889,6 @@ def _cmcd_aggregates_compute(
     # The page reads the video-only metrics when any event has an object type and the all-event ones otherwise,
     # so one flag per event is enough to compute only the variant it reads.
     one_variant = live_ch and use_mat
-    extra_exprs = (
-        {
-            "vid": (
-                f"(_cmcd_ot = 'v' OR (SELECT count() FROM (SELECT 1 FROM {from_table}{prewhere_clause}"
-                f" WHERE ({where}) AND _cmcd_ot != '' LIMIT 1)) = 0) AS vid"
-            ),
-            "asn_key": "ifNull(toUInt64(asn) + 1, 0) AS asn_key",
-        }
-        if one_variant
-        else {}
-    )
     video_col, video_cond = ("vid", "vid") if one_variant else ("ot", _VIDEO)
 
     def wanted(name: str) -> bool:
@@ -922,6 +911,39 @@ def _cmcd_aggregates_compute(
     req_ladder = wanted("bitrate_ladder")
     req_st = wanted("stream_type_dist")
     fold_probe_into_ts = live_ch and any(req_ts.values())
+    need_ot_ts = (
+        want_overview
+        or req_ts["buffer_health_ts"]
+        or req_ts["bitrate_ts"]
+        or req_ts["throughput_ts"]
+        or req_ot
+        or req_content
+        or req_country
+        or req_asn
+        or req_ladder
+    )
+    need_sess_vid = sum(bool(x) for x in (req_content, req_country, req_asn)) >= 2
+    need_vid = one_variant and ((fold_probe_into_ts and need_ot_ts) or need_sess_vid)
+    if one_variant:
+        if need_vid:
+            has_ot_any = bool(
+                trace.run(
+                    "has_ot_probe",
+                    lambda: execute(
+                        f"/* cmcd:has_ot_probe */ SELECT 1 AS ok FROM {from_table}{prewhere_clause}"
+                        f" WHERE ({where}) AND _cmcd_ot != '' LIMIT 1",
+                        params,
+                    ),
+                    source="projected_fact",
+                    activity="overhead",
+                )
+            )
+            vid_expr = "(_cmcd_ot = 'v') AS vid" if has_ot_any else "toUInt8(1) AS vid"
+        else:
+            vid_expr = "(_cmcd_ot = 'v') AS vid"
+        extra_exprs = {"vid": vid_expr, "asn_key": "ifNull(toUInt64(asn) + 1, 0) AS asn_key"}
+    else:
+        extra_exprs = {}
 
     tasks: list[tuple[str, Callable[[], dict[str, Any]]]] = []
     if not fold_probe_into_ts:
@@ -1045,17 +1067,6 @@ def _cmcd_aggregates_compute(
             ]
             if req_ts["sessions_ts"] or want_overview:
                 ts_proj.append(col_exprs["sid_h"])
-            need_ot_ts = (
-                want_overview
-                or req_ts["buffer_health_ts"]
-                or req_ts["bitrate_ts"]
-                or req_ts["throughput_ts"]
-                or req_ot
-                or req_content
-                or req_country
-                or req_asn
-                or req_ladder
-            )
             if need_ot_ts:
                 ts_proj.append(col_exprs["ot"])
                 if one_variant:

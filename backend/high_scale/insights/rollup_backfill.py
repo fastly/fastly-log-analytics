@@ -31,7 +31,12 @@ from backend.high_scale.hourly_rollup import HOURLY_V2_DIRTY_TABLE
 from backend.utils.date_utils import floor_utc_hour
 
 from .rollup import ROLLUP_BASE_TABLE, ROLLUP_INSERT_COLUMNS, ROLLUP_SHAPES, rollup_select_sql
-from .settled_rollup import compact_settled_hour, mark_insight_hours_dirty
+from .settled_rollup import (
+    SETTLED_ROLLUP_DIRTY_TABLE,
+    SETTLED_ROLLUP_MARKER_TABLE,
+    compact_settled_hour,
+    mark_insight_hours_dirty,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -673,6 +678,125 @@ class SealReport:
     settled_compacted: int = 0
 
 
+def _clean_sealed_hours(client: _Client, service_id: str, hours: Sequence[datetime]) -> set[datetime]:
+    """Hours clean in both the settled marker table and (when non-empty) the per-batch repair markers."""
+    if not hours:
+        return set()
+    ordered = sorted(set(hours))
+    params = {
+        "service_id": service_id,
+        "settled_start": ordered[0],
+        "settled_end": ordered[-1] + timedelta(hours=1),
+    }
+    try:
+        settled_rows = (
+            client.execute(
+                "SELECT toUInt32(toUnixTimestamp(m.bucket_start)) AS hour, "
+                "m.source_rows AS source_rows, m.built_at AS built_at, "
+                "ifNull(d.dirty_at, toUInt64(0)) AS dirty_at "
+                "FROM ("
+                "SELECT service_id, bucket_start, "
+                "max(generation) AS latest_generation, "
+                "argMax(source_rows, generation) AS source_rows, "
+                "argMax(built_at, generation) AS built_at "
+                f"FROM {SETTLED_ROLLUP_MARKER_TABLE} "
+                "WHERE service_id={service_id:String} "
+                "AND bucket_start >= {settled_start:DateTime64(3)} "
+                "AND bucket_start < {settled_end:DateTime64(3)} "
+                "GROUP BY service_id, bucket_start "
+                "HAVING latest_generation > 0"
+                ") AS m "
+                "LEFT JOIN ("
+                "SELECT service_id, bucket_start, max(dirty_at) AS dirty_at "
+                f"FROM {SETTLED_ROLLUP_DIRTY_TABLE} "
+                "WHERE service_id={service_id:String} "
+                "AND bucket_start >= {settled_start:DateTime64(3)} "
+                "AND bucket_start < {settled_end:DateTime64(3)} "
+                "GROUP BY service_id, bucket_start"
+                ") AS d "
+                "ON m.service_id = d.service_id AND m.bucket_start = d.bucket_start",
+                params,
+            )
+            or []
+        )
+    except Exception:
+        return set()
+    wanted = {int(h.timestamp()): h for h in ordered}
+    clean_nonempty: dict[datetime, int] = {}
+    clean_empty: dict[datetime, int] = {}
+    for row in settled_rows:
+        if not isinstance(row, Mapping) or row.get("hour") is None:
+            continue
+        hour = wanted.get(int(str(row["hour"])))
+        if hour is None:
+            continue
+        built_at = int(row.get("built_at") or 0)
+        dirty_at = int(row.get("dirty_at") or 0)
+        if built_at <= dirty_at:
+            continue
+        if int(row.get("source_rows") or 0) > 0:
+            clean_nonempty[hour] = built_at
+        else:
+            clean_empty[hour] = built_at
+    clean: set[datetime] = set()
+    if clean_nonempty:
+        ne_filter, ne_params = _hour_ranges_sql(list(clean_nonempty), "bucket_start")
+        try:
+            repair_rows = (
+                client.execute(
+                    "SELECT toUInt32(toUnixTimestamp(m.bucket_start)) AS hour, "
+                    "m.built_at AS built_at, ifNull(d.dirty_at, toUInt64(0)) AS dirty_at "
+                    "FROM ("
+                    "SELECT service_id, bucket_start, max(built_at) AS built_at "
+                    f"FROM {ROLLUP_REPAIR_MARKER_TABLE} "
+                    f"WHERE service_id={{service_id:String}} AND {ne_filter} "
+                    "GROUP BY service_id, bucket_start"
+                    ") AS m "
+                    "LEFT JOIN ("
+                    "SELECT service_id, bucket_start, max(dirty_at) AS dirty_at "
+                    f"FROM {HOURLY_V2_DIRTY_TABLE} "
+                    f"WHERE service_id={{service_id:String}} AND {ne_filter} "
+                    "GROUP BY service_id, bucket_start"
+                    ") AS d "
+                    "ON m.service_id = d.service_id AND m.bucket_start = d.bucket_start",
+                    {"service_id": service_id, **ne_params},
+                )
+                or []
+            )
+            for row in repair_rows:
+                if not isinstance(row, Mapping) or row.get("hour") is None:
+                    continue
+                hour = wanted.get(int(str(row["hour"])))
+                if hour in clean_nonempty and int(row.get("built_at") or 0) > int(row.get("dirty_at") or 0):
+                    clean.add(hour)
+        except Exception:
+            pass
+    if clean_empty:
+        em_filter, em_params = _hour_ranges_sql(list(clean_empty), "bucket_start")
+        try:
+            dirty_rows = (
+                client.execute(
+                    "SELECT toUInt32(toUnixTimestamp(bucket_start)) AS hour, max(dirty_at) AS dirty_at "
+                    f"FROM {HOURLY_V2_DIRTY_TABLE} "
+                    f"WHERE service_id={{service_id:String}} AND {em_filter} "
+                    "GROUP BY bucket_start",
+                    {"service_id": service_id, **em_params},
+                )
+                or []
+            )
+            agg_dirty = {
+                wanted[int(str(row["hour"]))]: int(row.get("dirty_at") or 0)
+                for row in dirty_rows
+                if isinstance(row, Mapping) and row.get("hour") is not None and int(str(row["hour"])) in wanted
+            }
+            for hour, settled_built_at in clean_empty.items():
+                if agg_dirty.get(hour, 0) < settled_built_at:
+                    clean.add(hour)
+        except Exception:
+            pass
+    return clean
+
+
 def seal_recent_hours(
     client: _Client,
     service_id: str,
@@ -697,9 +821,11 @@ def seal_recent_hours(
     if repair_generation_factory is None:
         raise ValueError("sealing Insights hours requires a durable repair generation factory")
     hours = hours_to_check(now or datetime.now(UTC), days, skip_recent_hours)
-    plans = plan_hours(client, service_id, hours)
+    already_clean = _clean_sealed_hours(client, service_id, hours)
+    hours_to_plan = [hour for hour in hours if hour not in already_clean]
+    plans = plan_hours(client, service_id, hours_to_plan) if hours_to_plan else []
     rewritten = 0
-    skipped_clean = 0
+    skipped_clean = len(already_clean)
     clean_hours: list[datetime] = []
     for plan in plans:
         if not plan.to_delete and not plan.to_insert:

@@ -231,7 +231,7 @@ function PerformanceBody({
           loadingMessage="Calculating latency percentiles..."
           error={distQuery.error as AnalyticsCardError | null}
           isEmpty={!avg}
-          className="h-[360px] [contain-intrinsic-size:360px] [content-visibility:auto]"
+          className="h-[360px]"
           contentClassName="p-2"
           helpContent={
             <div className="space-y-4">
@@ -252,10 +252,12 @@ function PerformanceBody({
             </div>
           ) : (
             <div className="flex h-full flex-col">
-              {hasPartialWaterfallUnavailable && (
-                <p className="text-sm text-muted-foreground">Some timing components are unavailable for this range.</p>
-              )}
-              {coverageNote && <p className="text-xs text-muted-foreground">{coverageNote}</p>}
+              <div data-testid="waterfall-notes-slot" className="min-h-9 lg:min-h-5 shrink-0 flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                {hasPartialWaterfallUnavailable && (
+                  <p className="text-sm text-muted-foreground">Some timing components are unavailable for this range.</p>
+                )}
+                {coverageNote && <p className="text-xs text-muted-foreground">{coverageNote}</p>}
+              </div>
               <div className="min-h-0 flex-1">
                 <PlotlyChart data={waterfallData} layout={WATERFALL_LAYOUT} height="100%" />
               </div>
@@ -294,7 +296,7 @@ function PerformanceBody({
           loadingMessage="Profiling endpoint latency..."
           error={rankings.error as AnalyticsCardError | null}
           isEmpty={!rankings.data?.top_urls?.length}
-          className="min-h-[560px] [contain-intrinsic-size:560px] [content-visibility:auto]"
+          className="min-h-[560px]"
           contentClassName="p-0"
           helpContent={<SlowestUrlsHelp />}
         >
@@ -307,6 +309,7 @@ function PerformanceBody({
             onMetricChange={setSortBy}
             columnVisibility={urlVisibility}
             onColumnVisibilityChange={setUrlVisibility}
+            tableContainerClassName="max-h-[400px]"
           />
         </AnalyticsCard>
 
@@ -328,7 +331,7 @@ function PerformanceBody({
           loadingMessage="Profiling network latency..."
           error={rankings.error as AnalyticsCardError | null}
           isEmpty={!rankings.data?.top_asns?.length}
-          className="min-h-[560px] [contain-intrinsic-size:560px] [content-visibility:auto]"
+          className="min-h-[560px]"
           contentClassName="p-0"
           helpContent={<SlowestNetworksHelp />}
         >
@@ -341,6 +344,7 @@ function PerformanceBody({
             onMetricChange={setSortBy}
             columnVisibility={asnVisibility}
             onColumnVisibilityChange={setAsnVisibility}
+            tableContainerClassName="max-h-[400px]"
           />
         </AnalyticsCard>
       </div>
@@ -354,7 +358,7 @@ function PerformanceBody({
           loadingMessage="Profiling cache TTL distribution..."
           error={distQuery.error as AnalyticsCardError | null}
           isEmpty={(distData?.ttl_dist?.length ?? 0) === 0}
-          className="h-[360px] [contain-intrinsic-size:360px] [content-visibility:auto]"
+          className="h-[360px]"
           contentClassName="p-2"
           helpContent={<CacheTtlHelp />}
         >
@@ -370,7 +374,7 @@ function PerformanceBody({
           loadingMessage="Profiling origin vs edge latency..."
           error={distQuery.error as AnalyticsCardError | null}
           isEmpty={!hasOriginEdgeTs}
-          className="h-[360px] [contain-intrinsic-size:360px] [content-visibility:auto]"
+          className="h-[360px]"
           contentClassName="p-2"
           helpContent={<OriginVsEdgeHelp />}
         >
