@@ -193,45 +193,49 @@ def _ensure_publication_table_ttl(client: HttpClickHouseClient, log: logging.Log
         log.warning("Failed to apply TTL to high_scale_batch_publications: %s", exc)
 
 
+_BATCH_ID_INDEX_TABLES: tuple[str, ...] = (
+    "high_scale_batch_publications",
+    "cmcd_projection_facts",
+    "origin_minute_dimensions",
+)
+
+
 def _ensure_publication_batch_id_index(client: HttpClickHouseClient, log: logging.Logger) -> None:
-    try:
-        table_rows = (
-            client.execute(
-                "SELECT name FROM system.tables "
-                "WHERE database = currentDatabase() AND name = 'high_scale_batch_publications'"
+    for table in _BATCH_ID_INDEX_TABLES:
+        try:
+            table_rows = (
+                client.execute(
+                    f"SELECT name FROM system.tables WHERE database = currentDatabase() AND name = '{table}'"
+                )
+                or []
             )
-            or []
-        )
-    except Exception as exc:
-        log.warning("Failed to inspect high_scale_batch_publications existence: %s", exc)
-        return
-    if not table_rows:
-        return
-    try:
-        idx_rows = (
-            client.execute(
-                "SELECT name FROM system.data_skipping_indices "
-                "WHERE database = currentDatabase() AND table = 'high_scale_batch_publications' "
-                "AND name = 'idx_batch_id'"
+        except Exception as exc:
+            log.warning("Failed to inspect %s existence: %s", table, exc)
+            continue
+        if not table_rows:
+            continue
+        try:
+            idx_rows = (
+                client.execute(
+                    "SELECT name FROM system.data_skipping_indices "
+                    f"WHERE database = currentDatabase() AND table = '{table}' AND name = 'idx_batch_id'"
+                )
+                or []
             )
-            or []
-        )
-    except Exception as exc:
-        log.warning("Failed to inspect high_scale_batch_publications idx_batch_id: %s", exc)
-        return
-    if any(isinstance(row, Mapping) and row.get("name") == "idx_batch_id" for row in idx_rows):
-        return
-    try:
-        client.execute(
-            "ALTER TABLE high_scale_batch_publications "
-            "ADD INDEX IF NOT EXISTS idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1"
-        )
-        client.execute(
-            "ALTER TABLE high_scale_batch_publications MATERIALIZE INDEX idx_batch_id SETTINGS mutations_sync = 0"
-        )
-        log.info("Added and scheduled materialization of idx_batch_id on high_scale_batch_publications")
-    except Exception as exc:
-        log.warning("Failed to add idx_batch_id to high_scale_batch_publications: %s", exc)
+        except Exception as exc:
+            log.warning("Failed to inspect %s idx_batch_id: %s", table, exc)
+            continue
+        if any(isinstance(row, Mapping) and row.get("name") == "idx_batch_id" for row in idx_rows):
+            continue
+        try:
+            client.execute(
+                f"ALTER TABLE {table} "
+                "ADD INDEX IF NOT EXISTS idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1"
+            )
+            client.execute(f"ALTER TABLE {table} MATERIALIZE INDEX idx_batch_id SETTINGS mutations_sync = 0")
+            log.info("Added and scheduled materialization of idx_batch_id on %s", table)
+        except Exception as exc:
+            log.warning("Failed to add idx_batch_id to %s: %s", table, exc)
 
 
 _PERFORMANCE_SUMMARY_TTL_COLUMNS: tuple[tuple[str, str], ...] = (

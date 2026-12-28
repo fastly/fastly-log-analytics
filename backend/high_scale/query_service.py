@@ -233,7 +233,7 @@ def _query_facts(
             "AND event_timestamp < {end:DateTime64(3)} "
             "AND publication_state = 'visible' "
             f"WHERE {common_where}{micro_clause} "
-            "ORDER BY event_timestamp ASC "
+            "ORDER BY toStartOfHour(event_timestamp) ASC, event_timestamp ASC "
             "LIMIT {limit:UInt32}"
             ")"
             ") AS scan_upper "

@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS origin_minute_dimensions
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2),
     capture_v1 UInt32 DEFAULT 0,
-    semantic_version UInt8 DEFAULT 1
+    semantic_version UInt8 DEFAULT 1,
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/origin_minute_dimensions', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)

@@ -246,6 +246,7 @@ def test_request_facts_uses_prewhere_and_bounded_scan_upper_subquery(tmp_path) -
     )
     assert "AS scan_upper" in client.sql
     assert "PREWHERE service_id={service_id:String}" in client.sql
+    assert "ORDER BY toStartOfHour(event_timestamp) ASC, event_timestamp ASC LIMIT {limit:UInt32}" in client.sql
     assert "coalesce(scan_upper" in client.sql
 
     chdb = pytest.importorskip("chdb.session")
