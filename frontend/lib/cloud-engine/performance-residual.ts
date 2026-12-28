@@ -2,6 +2,7 @@ import { parquetMetadata } from "hyparquet";
 import { cacheOrigin } from "./cache-state";
 import { readColumns } from "./dashboard/parquet";
 import {
+  DEFAULT_RESIDUAL_MAX_BYTES,
   type Rollup,
   type RollupAgg,
   type RollupResidual,
@@ -59,7 +60,7 @@ function ttlBucketFor(ttl: number): string {
 export const PERFORMANCE_RESIDUAL: RollupResidual = {
   id: "performance-residual-v1",
   columns: COLUMNS,
-  maxBytes: 64 * 1024 * 1024,
+  maxBytes: DEFAULT_RESIDUAL_MAX_BYTES,
   keys: KEYS,
   accumulate(fromMs, toMs) {
     const urls = new Map<string, RollupAgg>();

@@ -8,7 +8,14 @@ import { MissingCloudFileError } from "./file-errors";
 import { catalogReadIdentity } from "./catalog-manifest";
 import { Histogram } from "./histogram";
 import { Hll } from "./hll";
-import { fetchManifestWithSummaries, filesOverlapping, type ManifestFile } from "./manifest";
+import {
+  fetchManifest,
+  fetchManifestWithSummaries,
+  filesOverlapping,
+  IncompleteManifestError,
+  type FetchJson,
+  type ManifestFile,
+} from "./manifest";
 import { projectedReader, wholeFileIdentity } from "./projected-read";
 import {
   readSummaryColumns, readSummaryProjection, summaryFileIdentity, type SummaryProjectionSource, type SummarySpec,
@@ -29,6 +36,9 @@ const FIVE_MINUTES_MS = 300_000;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 
+/** Matches `INSIGHTS_RESIDUAL.maxBytes` (256 MiB) across section residual specs. */
+export const DEFAULT_RESIDUAL_MAX_BYTES = 256 * 1024 * 1024;
+
 export type TimeInterval = { startMs: number; endMs: number };
 
 export type PrefetchedRollupManifest = {
@@ -40,7 +50,126 @@ export type PrefetchedRollupManifest = {
    * expected for intervals not covered by complete bundles.
    */
   summaryFirst?: boolean;
+  /**
+   * When true alongside `summaryFirst`, `queryRollup` recovers rejected or
+   * missing summaries by falling back to healthy finer bundles or fetching
+   * `view=raw` only for newly uncovered intervals.
+   */
+  allowRawRecovery?: boolean;
 };
+
+const isoFloor = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString();
+const isoCeil = (ms: number) => new Date(Math.ceil(ms / 1000) * 1000).toISOString();
+
+function subtractTimeIntervals(
+  intervals: readonly TimeInterval[],
+  covered: readonly TimeInterval[],
+): TimeInterval[] {
+  const mergedNeeded = mergeTimeIntervals(intervals);
+  const mergedCovered = mergeTimeIntervals(covered);
+  if (!mergedNeeded.length || !mergedCovered.length) return mergedNeeded;
+  const out: TimeInterval[] = [];
+  let ci = 0;
+  for (const iv of mergedNeeded) {
+    let cursor = iv.startMs;
+    while (ci < mergedCovered.length && mergedCovered[ci].endMs <= cursor) ci++;
+    for (let j = ci; j < mergedCovered.length && mergedCovered[j].startMs < iv.endMs; j++) {
+      if (mergedCovered[j].startMs > cursor) {
+        out.push({ startMs: cursor, endMs: mergedCovered[j].startMs });
+      }
+      cursor = Math.max(cursor, mergedCovered[j].endMs);
+      if (cursor >= iv.endMs) break;
+    }
+    if (cursor < iv.endMs) out.push({ startMs: cursor, endMs: iv.endMs });
+  }
+  return out;
+}
+
+function splitIntervalsByDay(intervals: readonly TimeInterval[]): TimeInterval[] {
+  const out: TimeInterval[] = [];
+  for (const iv of mergeTimeIntervals(intervals)) {
+    let cursor = iv.startMs;
+    while (cursor < iv.endMs) {
+      const nextDay = (Math.floor(cursor / DAY_MS) + 1) * DAY_MS;
+      const endMs = Math.min(iv.endMs, nextDay);
+      out.push({ startMs: cursor, endMs });
+      cursor = endMs;
+    }
+  }
+  return out;
+}
+
+async function fetchRawIntervals(
+  fetchJson: FetchJson,
+  intervals: readonly TimeInterval[],
+  signal?: AbortSignal,
+): Promise<ManifestFile[] | null> {
+  const chunks = splitIntervalsByDay(intervals);
+  if (!chunks.length) return [];
+  const results = await Promise.all(
+    chunks.map(async (chunk) => {
+      try {
+        const raw = await fetchManifest(
+          fetchJson,
+          isoFloor(chunk.startMs),
+          isoCeil(chunk.endMs),
+          signal,
+        );
+        return raw.complete ? raw.files : null;
+      } catch (error) {
+        if (error instanceof IncompleteManifestError) return null;
+        throw error;
+      }
+    }),
+  );
+  if (results.some((files) => files === null)) return null;
+  const rawByKey = new Map<string, ManifestFile>();
+  for (const files of results) {
+    for (const file of files!) rawByKey.set(file.key, file);
+  }
+  return [...rawByKey.values()];
+}
+
+/**
+ * Fetches `view=summary` first and only lists `view=raw` for intervals not
+ * covered by complete day/hour bundles (split on UTC day boundaries so wide
+ * unbundled spans never walk multiple days in one catalog request).
+ */
+export async function fetchSummaryFirstManifest(
+  fetchJson: FetchJson,
+  fromMs: number,
+  toMs: number,
+  signal?: AbortSignal,
+  options?: { allowRawRecovery?: boolean },
+): Promise<PrefetchedRollupManifest | null> {
+  let summaryFiles: ManifestFile[];
+  try {
+    const sum = await fetchManifest(
+      fetchJson,
+      isoFloor(fromMs),
+      isoCeil(toMs),
+      signal,
+      undefined,
+      "summary",
+    );
+    if (!sum.complete) return null;
+    summaryFiles = sum.files;
+  } catch (error) {
+    if (error instanceof IncompleteManifestError) return null;
+    throw error;
+  }
+  const coverage = planBundleCoverage(summaryFiles, fromMs, toMs);
+  const rawFiles = coverage.uncovered.length
+    ? await fetchRawIntervals(fetchJson, coverage.uncovered, signal)
+    : [];
+  if (!rawFiles) return null;
+  return {
+    raw: { files: filesOverlapping(rawFiles, fromMs, toMs), complete: true },
+    summaries: { files: summaryFiles, complete: true },
+    summaryFirst: true,
+    ...(options?.allowRawRecovery ? { allowRawRecovery: true } : {}),
+  };
+}
 
 export function mergeTimeIntervals(intervals: readonly TimeInterval[]): TimeInterval[] {
   const valid = intervals
@@ -2921,9 +3050,10 @@ export function queryRollup(
     summaries: { ...range.manifest.summaries, files: range.manifest.summaries.files.map((file) => ({ ...file })) },
   };
   signal?.throwIfAborted();
+  const canRecoverSummaryFirst = Boolean(manifest?.summaryFirst && manifest?.allowRawRecovery && !onSummaryRejected);
   const key = JSON.stringify([
     source.cacheScope ?? "default", range.fromMs, range.toMs, range.spec?.id ?? "whole",
-    range.residual?.id ?? "", manifest?.summaryFirst ?? false, range.acceptPartId ?? "",
+    range.residual?.id ?? "", manifest?.summaryFirst ?? false, canRecoverSummaryFirst, range.acceptPartId ?? "",
     manifest ? null : catalogReadIdentity(source.fetchJson),
     manifest && [
       manifest.raw.complete, manifest.summaries.complete,
@@ -2971,6 +3101,7 @@ export function queryRollup(
         if (kind) rejectedKinds[kind] = (rejectedKinds[kind] ?? 0) + count;
       },
       range.rejectWithoutReplan,
+      canRecoverSummaryFirst,
     ).finally(() => {
       created.settled = true;
       activeRollupControllers.delete(controller);
@@ -3024,6 +3155,7 @@ async function runRollup(
   describeRejection?: (part: Rollup) => RollupRejectedReason | null,
   onRejectedReason?: (reason: RollupRejectedReason | null, count: number, kind?: RollupBundleKind) => void,
   rejectWithoutReplan?: boolean | "all",
+  allowRawRecovery = false,
 ): Promise<RollupResult | null> {
   const assertRollupActive = () => {
     signal.throwIfAborted();
@@ -3077,6 +3209,11 @@ async function runRollup(
     // A listed summary whose object is gone is planned around like an unlisted
     // one: its raw files fall to other summaries or the residual, so it stays exact.
     const missing = new Set<string>();
+    const activeRaw = new Map(raw.files.map((file) => [file.key, file]));
+    const summaryByKey = new Map(summaries.files.map((file) => [file.key, file]));
+    let fetchedIntervals = allowRawRecovery
+      ? mergeTimeIntervals(planBundleCoverage(summaries.files, fromMs, toMs).uncovered)
+      : [];
     const raceAbort = <T>(promise: Promise<T>): Promise<T> => {
       signal.throwIfAborted();
       return new Promise<T>((resolve, reject) => {
@@ -3098,11 +3235,36 @@ async function runRollup(
       const availableSummaries = missing.size
         ? summaries.files.filter((file) => !missing.has(file.key))
         : summaries.files;
+      const activeRawFiles = allowRawRecovery ? [...activeRaw.values()] : raw.files;
       const planOptions = residual ? { residualBytes: residual.maxBytes } : {};
       const planStart = telemetry ? perfNow() : 0;
-      const plan = manifest?.summaryFirst
-        ? planSummaryFirstRollup(raw.files, availableSummaries, fromMs, toMs, planOptions)
-        : planRollup(raw.files, availableSummaries, fromMs, toMs, planOptions);
+      let plan = manifest?.summaryFirst
+        ? planSummaryFirstRollup(activeRawFiles, availableSummaries, fromMs, toMs, planOptions)
+        : planRollup(activeRawFiles, availableSummaries, fromMs, toMs, planOptions);
+      if (!plan && residual) {
+        // Avoid cliff-falling back from a summary+residual plan to a full raw DuckDB scan
+        // when residual files exceed maxBytes but summaries still cover part of the range.
+        const unbounded = manifest?.summaryFirst
+          ? planSummaryFirstRollup(activeRawFiles, availableSummaries, fromMs, toMs, { residualBytes: Infinity })
+          : planRollup(activeRawFiles, availableSummaries, fromMs, toMs, { residualBytes: Infinity });
+        if (unbounded && unbounded.files.length > 0) {
+          const residualBytes = (unbounded.residual ?? []).reduce(
+            (sum, file) => sum + (file.size >= 0 ? file.size : Infinity),
+            0,
+          );
+          if (Number.isFinite(residualBytes)) {
+            if (manifest?.summaryFirst) {
+              plan = unbounded;
+            } else {
+              const totalRawBytes = filesOverlapping([...activeRawFiles], fromMs, toMs).reduce(
+                (sum, file) => sum + (file.size >= 0 ? file.size : Infinity),
+                0,
+              );
+              if (residualBytes < totalRawBytes) plan = unbounded;
+            }
+          }
+        }
+      }
       if (telemetry) telemetry.planMs += perfNow() - planStart;
       if (!plan) return null;
       const residualWinKey = plan.residualWindows
@@ -3210,7 +3372,7 @@ async function runRollup(
             passRejectedKinds[kind] = (passRejectedKinds[kind] ?? 0) + 1;
             noteRejection("missing_parts", 1, kind);
           }
-          if (manifest?.summaryFirst) {
+          if (manifest?.summaryFirst && !allowRawRecovery) {
             console.warn(`fla: summary ${missingInPass[0]} is listed but missing in summary-first mode; falling back`);
             summaryFirstRejected.push(...missingInPass);
             return null;
@@ -3248,7 +3410,7 @@ async function runRollup(
             }
           }
           if (rejectedInPass.length > 0) {
-            if (manifest?.summaryFirst) {
+            if (manifest?.summaryFirst && !allowRawRecovery) {
               summaryFirstRejected.push(...rejectedInPass);
               return null;
             }
@@ -3343,6 +3505,28 @@ async function runRollup(
         }
         for (const key of rejectedInPass) {
           missing.add(key);
+        }
+        if (allowRawRecovery) {
+          const remainingSummaries = summaries.files.filter((file) => !missing.has(file.key));
+          const needed: TimeInterval[] = [...planBundleCoverage(remainingSummaries, fromMs, toMs).uncovered];
+          for (const key of [...missingInPass, ...rejectedInPass]) {
+            const file = summaryByKey.get(key);
+            if (!file || isDayBundle(file) || isHourBundle(file)) continue;
+            const s = Date.parse(file.start);
+            const e = Date.parse(file.end);
+            if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) continue;
+            const startMs = Math.max(fromMs, s);
+            const endMs = Math.min(toMs, e);
+            if (endMs > startMs) needed.push({ startMs, endMs });
+          }
+          const toFetch = subtractTimeIntervals(needed, fetchedIntervals);
+          if (toFetch.length > 0) {
+            const fetched = await fetchRawIntervals(source.fetchJson, toFetch, signal);
+            assertRollupActive();
+            if (fetched === null) return null;
+            for (const file of filesOverlapping(fetched, fromMs, toMs)) activeRaw.set(file.key, file);
+            fetchedIntervals = mergeTimeIntervals([...fetchedIntervals, ...toFetch]);
+          }
         }
         continue;
       }

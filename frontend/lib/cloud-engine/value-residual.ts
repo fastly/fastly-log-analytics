@@ -3,6 +3,7 @@ import { cacheOutcome, isBlankCacheState, type CacheOutcome } from "./cache-stat
 import { readColumns } from "./dashboard/parquet";
 import { sourceMarkerCompleteProbabilityV2 } from "./source-coverage";
 import {
+  DEFAULT_RESIDUAL_MAX_BYTES,
   type Rollup,
   type RollupAgg,
   type RollupOverview,
@@ -123,7 +124,7 @@ function getOrCreateValue(
 export const VALUE_SUMMARY_TAB_RESIDUAL: RollupResidual = {
   id: "value-summary-tab-residual-v2",
   columns: COLUMNS,
-  maxBytes: 64 * 1024 * 1024,
+  maxBytes: DEFAULT_RESIDUAL_MAX_BYTES,
   keys: KEYS,
   accumulate(fromMs, toMs) {
     const series = new Map<string, Map<string, Map<number, RollupAgg>>>();

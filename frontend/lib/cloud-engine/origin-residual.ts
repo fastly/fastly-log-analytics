@@ -3,6 +3,7 @@ import { classifyCacheState } from "./cache-state";
 import { Histogram } from "./dashboard/histogram";
 import { readColumns } from "./dashboard/parquet";
 import {
+  DEFAULT_RESIDUAL_MAX_BYTES,
   type Rollup,
   type RollupAgg,
   type RollupResidual,
@@ -110,7 +111,7 @@ function addOriginRow(
 export const ORIGIN_RESIDUAL: RollupResidual = {
   id: "origin-residual-v1",
   columns: COLUMNS,
-  maxBytes: 64 * 1024 * 1024,
+  maxBytes: DEFAULT_RESIDUAL_MAX_BYTES,
   keys: KEYS,
   accumulate(fromMs, toMs) {
     const coverage = rangeSources(ORIGIN_SOURCES);
@@ -380,7 +381,7 @@ export function createOriginFilteredResidual(statusFilter: string): RollupResidu
   return {
     id: `origin-filtered-status-${statusFilter}-v1`,
     columns: FILTERED_ORIGIN_COLUMNS,
-    maxBytes: 64 * 1024 * 1024,
+    maxBytes: DEFAULT_RESIDUAL_MAX_BYTES,
     keys: FILTERED_ORIGIN_KEYS,
     accumulate(fromMs, toMs) {
       const coverage = rangeSources(ORIGIN_SOURCES);

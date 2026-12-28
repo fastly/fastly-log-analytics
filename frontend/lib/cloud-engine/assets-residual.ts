@@ -3,11 +3,12 @@ import { ASSET_KEY_VERSION, ASSET_SOURCES } from "./assets";
 import { rangeSources } from "./source-coverage";
 import { asciiUpper } from "./cache-state";
 import { readColumns } from "./dashboard/parquet";
-import type {
-  Rollup,
-  RollupAsset,
-  RollupOverview,
-  RollupResidual,
+import {
+  DEFAULT_RESIDUAL_MAX_BYTES,
+  type Rollup,
+  type RollupAsset,
+  type RollupOverview,
+  type RollupResidual,
 } from "./dashboard/rollup-query";
 import {
   incrementFieldCount,
@@ -117,7 +118,7 @@ function makeAssetsResidual(includeStatus: boolean): RollupResidual {
       ? `assets-residual-v${ASSET_KEY_VERSION}-status`
       : `assets-residual-v${ASSET_KEY_VERSION}`,
     columns,
-    maxBytes: 64 * 1024 * 1024,
+    maxBytes: DEFAULT_RESIDUAL_MAX_BYTES,
     keys,
     accumulate(fromMs, toMs) {
       const coverage = rangeSources(ASSET_SOURCES);

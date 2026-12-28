@@ -4,6 +4,7 @@ import { Histogram } from "./dashboard/histogram";
 import { readColumns } from "./dashboard/parquet";
 import { sourceFieldsFromMarker, sourceMarkerCompleteProbabilityV2, UNSAMPLED_SOURCE_COVERAGE } from "./source-coverage";
 import {
+  DEFAULT_RESIDUAL_MAX_BYTES,
   type Rollup,
   type RollupAgg,
   type RollupResidual,
@@ -184,7 +185,7 @@ const POP_HEALTH_KEYS = new Set<string>(["dims/pop"]);
 export const POP_HEALTH_RESIDUAL: RollupResidual = {
   id: "network-pop-health-residual-v1",
   columns: POP_HEALTH_COLUMNS,
-  maxBytes: 64 * 1024 * 1024,
+  maxBytes: DEFAULT_RESIDUAL_MAX_BYTES,
   keys: POP_HEALTH_KEYS,
   accumulate(fromMs, toMs) {
     const dimPop = new Map<string, RollupAgg>();
@@ -255,7 +256,7 @@ const SHIELDING_PREFLIGHT_KEYS = new Set<string>(["series5/origin"]);
 export const SHIELDING_PREFLIGHT_RESIDUAL: RollupResidual = {
   id: "network-shielding-preflight-v1",
   columns: SHIELDING_PREFLIGHT_COLUMNS,
-  maxBytes: 16 * 1024 * 1024,
+  maxBytes: DEFAULT_RESIDUAL_MAX_BYTES,
   keys: SHIELDING_PREFLIGHT_KEYS,
   accumulate(fromMs, toMs) {
     const series5 = new Map<string, Map<string, Map<number, RollupAgg>>>();
@@ -306,7 +307,7 @@ export const SHIELDING_PREFLIGHT_RESIDUAL: RollupResidual = {
 export const NETWORK_RESIDUAL: RollupResidual = {
   id: "network-residual-v10",
   columns: COLUMNS,
-  maxBytes: 64 * 1024 * 1024,
+  maxBytes: DEFAULT_RESIDUAL_MAX_BYTES,
   keys: KEYS,
   accumulate(fromMs, toMs) {
     const dimCountry = new Map<string, RollupAgg>();
@@ -639,7 +640,7 @@ export function createNetworkFilteredResidual(statusFilter: string): RollupResid
   return {
     id: `network-filtered-status-${statusFilter}-v1`,
     columns: FILTERED_NET_COLUMNS,
-    maxBytes: 64 * 1024 * 1024,
+    maxBytes: DEFAULT_RESIDUAL_MAX_BYTES,
     keys: FILTERED_NET_KEYS,
     accumulate(fromMs, toMs) {
       const filteredNet = new Map<string, Map<string, RollupAgg>>();
