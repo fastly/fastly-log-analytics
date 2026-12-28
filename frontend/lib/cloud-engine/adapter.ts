@@ -1335,13 +1335,14 @@ async function cloudSectionRollup(
               (file.rows === undefined || file.rows > 0),
           )
         : true;
-    if (path !== "/api/rum/analytics" && route.prefetchRollupManifest !== false) {
+    if (path === "/api/rum/analytics") {
+      await ensureRumRawManifest();
+    } else if (route.prefetchRollupManifest !== false) {
       rollupManifest = await prefetchRollupManifest(serviceId, start, end, request, entryMetaEpoch, {
         summaryFirst: route.prefetchSummaryFirst,
       });
     }
     if (resourcesOnly) {
-      await ensureRumRawManifest();
       if (!manifestHasVitalsFiles(rawManifest)) {
         return jsonResponse({ slowest_urls: [], slowest_networks: [] }, request);
       }

@@ -1486,7 +1486,7 @@ describe('Performance, Fastly-Value & Origin smoke tests', () => {
     mockPost.mockResolvedValue({ data: { waterfall: {}, top_urls: [], top_asns: [], ttl_dist: [], scatter: [], _approx: true } })
     renderWithQuery(<PerformanceClient />, { queryClient })
     expect((await screen.findAllByText('No data for this filter')).length).toBeGreaterThanOrEqual(1)
-    expect(screen.getByText('Approximate')).toBeInTheDocument()
+    expect(screen.getAllByText('Approximate')).toHaveLength(2)
   })
 
   class Boundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {

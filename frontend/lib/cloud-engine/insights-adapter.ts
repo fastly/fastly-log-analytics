@@ -217,10 +217,41 @@ export async function prepareInsightsScan(
   if (request.method !== "POST" || new URL(request.url).pathname !== "/api/insights") {
     return deps.prepareCloudScan(request, undefined, entryMetaEpoch);
   }
+  let resolvedBaseline: { result: RollupResult | null } | undefined;
   const baseline = preloadedBaseline !== undefined
     ? preloadedBaseline
-    : await cloudInsightsBaseline(request, entryMetaEpoch, deps, onBaselineResolved);
+    : await cloudInsightsBaseline(request, entryMetaEpoch, deps, (resolved) => {
+        resolvedBaseline = resolved;
+        onBaselineResolved?.(resolved);
+      });
   deps.assertAdapterEpoch(request, entryMetaEpoch);
+  if (preloadedBaseline === undefined && followUpBudget && baseline === null) {
+    const body = await request.clone().json() as Record<string, unknown>;
+    const detectors = Array.isArray(body.detectors) ? body.detectors.map(String) : null;
+    if (detectors && detectors.length > 1 && detectors.some(isFingerprintBaselineDetector)) {
+      const enabledFields = Array.isArray(body.enabled_log_fields)
+        ? new Set((body.enabled_log_fields as unknown[]).map(String))
+        : undefined;
+      const loaded = resolvedBaseline ? (resolvedBaseline as { result: RollupResult | null }).result : null;
+      const chunks = loaded
+        ? insightFollowUpChunks(detectors, {
+            deferred: insightsDeferredDetectors(loaded.rollup),
+            schemaUnevaluated: insightsSchemaUnevaluatedDetectors(loaded.rollup),
+            rawFingerprintBaseline: new Set(
+              detectors.filter((id) => fingerprintBaselineNeedsRaw(id, loaded, enabledFields)),
+            ),
+            hasBaseline: true,
+          })
+        : insightFollowUpChunks(detectors, { hasBaseline: false });
+      if (chunks.length > 1 && chunks.some((c) => c.windowOnly || c.summaryCovered)) {
+        throw new CloudBudgetError("Follow-up split by detector group", {
+          unit: "bytes",
+          needed: FOLLOWUP_PROJECTION_BYTES + 1,
+          limit: FOLLOWUP_PROJECTION_BYTES,
+        });
+      }
+    }
+  }
   return deps.prepareCloudScan(request, baseline ?? undefined, entryMetaEpoch, followUpBudget);
 }
 

@@ -1266,7 +1266,9 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
     fieldIpSketchBytes.set(field, new Map([...src].map(([v, hll]) => [v, hll.toBytes()])));
   }
   const present = new Set([
-    ...[...rollup.present ?? []].filter((key) => key.startsWith("ins_source/") || SUMMARY_UNCUT_GROUPS.has(key)),
+    ...[...rollup.present ?? []].filter((key) =>
+      key.startsWith("ins_source/") || (key !== "dims/oip" && SUMMARY_UNCUT_GROUPS.has(key)),
+    ),
     ...[
       "ins_url/url", "ins_url/pcr", "urls/url", "ins_ip/ip", "ins_ip/ip_rsa", "ins_ip/fp_cov",
       "ins_ip/stale_browser", "ins_ip/ip_ls", "ins_ip/ip_odc", "ins_ip/ip_ca", "ins_ip/ip_sh",
@@ -1296,7 +1298,7 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
       ...(fieldIpSketchBytes.size ? { fieldIpSketchBytes } : {}),
       groups,
       present,
-      uncutGroups: new Set([...rollup.uncutGroups ?? []].filter((key) => SUMMARY_UNCUT_GROUPS.has(key))),
+      uncutGroups: new Set([...rollup.uncutGroups ?? []].filter((key) => key !== "dims/oip" && SUMMARY_UNCUT_GROUPS.has(key))),
       truncated: new Set(
         [...Object.values(BASELINE_FIELDS), "urls/url"].filter((key) => rollup.truncated.has(key)),
       ),
