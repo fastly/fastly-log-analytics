@@ -362,7 +362,7 @@ def test_python_fallback_accumulators_emit_r9_ipw_fields() -> None:
             "sample_prob": 0.4,
         },
     )
-    np_res = build_network_projection_rows(net_rows)
+    np_res = build_network_projection_rows(net_rows, emit_weighted=True)
     sum_row = next(r for r in np_res.dimension_rows if r["dimension"] == "summary")
     asn_row = next(r for r in np_res.dimension_rows if r["dimension"] == "asn")
     assert sum_row["semantic_version"] == 3
