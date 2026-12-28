@@ -2094,4 +2094,70 @@ describe("Feature F24 — CMCD Streaming Media cloud-engine", () => {
       await partialChunk.reset();
     }
   });
+
+  it("reads flp_cmcd_summary_min_sample_prob across v2 and v1 files and attaches sampling metadata", async () => {
+    clearCmcdRollupCache();
+    const t0 = 1_800_000_000_000;
+    const makeBuf = (version: string, minProb: string | null, reqs: number) =>
+      parquetWriteBuffer({
+        columnData: [
+          { name: "kind", type: "STRING", data: ["bucket"] },
+          { name: "bucket", type: "INT64", data: [BigInt(t0)] },
+          { name: "key", type: "STRING", data: [null] },
+          {
+            name: "reqs",
+            type: version === "1" ? "INT64" : "DOUBLE",
+            data: [version === "1" ? BigInt(reqs) : reqs],
+          },
+          {
+            name: "br_n",
+            type: version === "1" ? "INT64" : "DOUBLE",
+            data: [version === "1" ? BigInt(reqs) : reqs],
+          },
+          { name: "br_sum", type: "DOUBLE", data: [reqs * 1000] },
+        ],
+        kvMetadata: [
+          { key: "flp_cmcd_summary", value: version },
+          ...(minProb ? [{ key: "flp_cmcd_summary_min_sample_prob", value: minProb }] : []),
+        ],
+      });
+    const f1Key = "processed/cmcd_summary/window=1800000000-1800000300-a-n1.parquet";
+    const f2Key = "processed/cmcd_summary/window=1800000300-1800000600-b-n1.parquet";
+    const b1 = makeBuf("1", null, 2);
+    const b2 = makeBuf("2", "0.25", 4);
+    const source = {
+      async fetchJson() {
+        return {
+          files: [
+            { key: f1Key, start: new Date(t0).toISOString(), end: new Date(t0 + 300_000).toISOString(), size: b1.byteLength, rows: 1 },
+            { key: f2Key, start: new Date(t0 + 300_000).toISOString(), end: new Date(t0 + 600_000).toISOString(), size: b2.byteLength, rows: 1 },
+          ],
+          next_cursor: null,
+          complete: true,
+        };
+      },
+      async fetchFile(key: string) {
+        return { bytes: key === f1Key ? b1 : b2, cached: false };
+      },
+    };
+    const res = await cmcdFromRollup({
+      start_time: new Date(t0).toISOString(),
+      end_time: new Date(t0 + 600_000).toISOString(),
+    }, source);
+    expect(res).toMatchObject({
+      _approx: true,
+      sampling: { weighted: true, min_sample_prob: 0.25 },
+      summary: { total_requests: 6, avg_bitrate_kbps: 1000 },
+    });
+
+    // Cached hit preserves minSampleProb.
+    const cached = await cmcdFromRollup({
+      start_time: new Date(t0).toISOString(),
+      end_time: new Date(t0 + 600_000).toISOString(),
+    }, source);
+    expect(cached).toMatchObject({
+      _approx: true,
+      sampling: { weighted: true, min_sample_prob: 0.25 },
+    });
+  });
 });

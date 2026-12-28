@@ -385,4 +385,51 @@ describe("RUM rows no summary covers", () => {
     expect(withGap).not.toBeNull();
     expect(views).toEqual(["summary", "raw"]);
   });
+
+  it("weights residual RUM rows by 1/sample_rate while keeping beacon/cid/msg HLLs unweighted", async () => {
+    const vitals = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(START + 1000), new Date(START + 2000)] },
+        { name: "metric_name", type: "STRING", data: ["PAGE_LOAD", "LCP"] },
+        { name: "metric_value", type: "DOUBLE", data: [2000, 1500] },
+        { name: "pathname", type: "STRING", data: ["/p", "/p"] },
+        { name: "browser", type: "STRING", data: ["Chrome", "Chrome"] },
+        { name: "os", type: "STRING", data: ["Linux", "Linux"] },
+        { name: "device", type: "STRING", data: ["Desktop", "Desktop"] },
+        { name: "cid", type: "STRING", data: ["c1", "c2"] },
+        { name: "req_id", type: "STRING", data: ["r1", "r2"] },
+        { name: "sample_rate", type: "DOUBLE", data: [0.5, 0.25] },
+      ],
+    });
+    const errors = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(START + 3000)] },
+        { name: "pathname", type: "STRING", data: ["/p"] },
+        { name: "error_message", type: "STRING", data: ["Boom"] },
+        { name: "error_file", type: "STRING", data: ["app.js"] },
+        { name: "error_line", type: "INT32", data: [10] },
+        { name: "error_col", type: "INT32", data: [4] },
+        { name: "cid", type: "STRING", data: ["c3"] },
+        { name: "req_id", type: "STRING", data: ["r3"] },
+        { name: "sample_rate", type: "DOUBLE", data: [0.5] },
+      ],
+    });
+    const summary = emptyRumSummary();
+    const rows = new RumRows(summary, START, START + WINDOW);
+    await rows.addVitals(vitals);
+    await rows.addErrors(errors);
+
+    expect(summary.sampledUnweighted).toBe(false);
+    expect(summary.minSampleRate).toBe(0.25);
+    expect(summary.vitalsCount).toBe(6);
+    expect(summary.errorsCount).toBe(2);
+    expect(summary.vitalsCidHll?.count()).toBe(2);
+    expect(summary.errorsCidHll?.count()).toBe(1);
+    expect(summary.errorsMsgHll?.count()).toBe(1);
+    expect(summary.buckets.get(Math.floor(START / 300_000) * 300_000)?.beaconHlls.get("all")?.count()).toBe(3);
+    expect(summary.pages.get("/p")).toMatchObject({ count: 6, errors: 2, loadSumMs: 4000, loadCount: 2 });
+    expect(summary.envs.browser.get("Chrome")).toBe(6);
+    expect(summary.metrics.get("LCP")).toMatchObject({ count: 4, good: 4, poor: 0 });
+    expect(summary.errors.get(JSON.stringify(["Boom", "app.js"]))).toMatchObject({ count: 2, minLine: 10, minCol: 4 });
+  });
 });

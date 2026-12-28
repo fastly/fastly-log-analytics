@@ -14,13 +14,21 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use parquet::file::metadata::KeyValue;
-use std::{
-    cmp::Reverse,
-    collections::{BTreeMap, BTreeSet},
-    sync::{Arc, OnceLock},
-};
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 
-pub const CMCD_SUMMARY_VERSION: &str = "1";
+pub const CMCD_SUMMARY_VERSION: &str = "2";
+const MAX_SAMPLE_WEIGHT: f64 = ((1u64 << 53) - 1) as f64;
+
+fn canonical_sample_prob(raw: Option<f64>) -> (f64, f64) {
+    if let Some(p) = raw.filter(|p| p.is_finite() && *p > 0.0 && *p <= 1.0) {
+        let w = 1.0 / p;
+        if w.is_finite() && w <= MAX_SAMPLE_WEIGHT {
+            return (p, w);
+        }
+    }
+    (1.0, 1.0)
+}
 pub const SERIES_STEP_MS: i64 = super::summary::SERIES_STEP_MS;
 pub const SESSION_K: usize = 2000;
 pub const CONTENT_K: usize = 500;
@@ -113,40 +121,40 @@ pub fn schema() -> SchemaRef {
                 Field::new("key", DataType::Utf8, true),
                 Field::new("label", DataType::Utf8, true),
                 Field::new("truncated", DataType::Boolean, true),
-                Field::new("reqs", DataType::Int64, true),
+                Field::new("reqs", DataType::Float64, true),
                 Field::new("sid_hll", DataType::Binary, true),
-                Field::new("rebuffer_events", DataType::Int64, true),
+                Field::new("rebuffer_events", DataType::Float64, true),
                 Field::new("rebuffer_sid_hll", DataType::Binary, true),
-                Field::new("has_bs", DataType::Int64, true),
-                Field::new("has_su", DataType::Int64, true),
-                Field::new("has_ot", DataType::Int64, true),
-                Field::new("has_bl", DataType::Int64, true),
-                Field::new("has_br", DataType::Int64, true),
-                Field::new("has_mtp", DataType::Int64, true),
-                Field::new("has_cid", DataType::Int64, true),
+                Field::new("has_bs", DataType::Float64, true),
+                Field::new("has_su", DataType::Float64, true),
+                Field::new("has_ot", DataType::Float64, true),
+                Field::new("has_bl", DataType::Float64, true),
+                Field::new("has_br", DataType::Float64, true),
+                Field::new("has_mtp", DataType::Float64, true),
+                Field::new("has_cid", DataType::Float64, true),
                 Field::new("br_sum", DataType::Float64, true),
-                Field::new("br_n", DataType::Int64, true),
+                Field::new("br_n", DataType::Float64, true),
                 Field::new("tb_sum", DataType::Float64, true),
-                Field::new("tb_n", DataType::Int64, true),
+                Field::new("tb_n", DataType::Float64, true),
                 Field::new("bl_sum", DataType::Float64, true),
-                Field::new("bl_n", DataType::Int64, true),
+                Field::new("bl_n", DataType::Float64, true),
                 Field::new("mtp_sum", DataType::Float64, true),
-                Field::new("mtp_n", DataType::Int64, true),
+                Field::new("mtp_n", DataType::Float64, true),
                 Field::new("v_br_sum", DataType::Float64, true),
-                Field::new("v_br_n", DataType::Int64, true),
+                Field::new("v_br_n", DataType::Float64, true),
                 Field::new("v_tb_sum", DataType::Float64, true),
-                Field::new("v_tb_n", DataType::Int64, true),
+                Field::new("v_tb_n", DataType::Float64, true),
                 Field::new("v_bl_sum", DataType::Float64, true),
-                Field::new("v_bl_n", DataType::Int64, true),
+                Field::new("v_bl_n", DataType::Float64, true),
                 Field::new("util_sum", DataType::Float64, true),
-                Field::new("util_n", DataType::Int64, true),
+                Field::new("util_n", DataType::Float64, true),
                 Field::new("util_all_sum", DataType::Float64, true),
-                Field::new("util_all_n", DataType::Int64, true),
-                Field::new("startup_requests", DataType::Int64, true),
+                Field::new("util_all_n", DataType::Float64, true),
+                Field::new("startup_requests", DataType::Float64, true),
                 Field::new("su_bl_sum", DataType::Float64, true),
-                Field::new("su_bl_n", DataType::Int64, true),
+                Field::new("su_bl_n", DataType::Float64, true),
                 Field::new("su_ttfb_sum", DataType::Float64, true),
-                Field::new("su_ttfb_n", DataType::Int64, true),
+                Field::new("su_ttfb_n", DataType::Float64, true),
                 Field::new("v_bl_hist", DataType::Binary, true),
                 Field::new("bl_hist", DataType::Binary, true),
                 Field::new("v_mtp_hist", DataType::Binary, true),
@@ -230,40 +238,40 @@ impl<'a> BoolCol<'a> {
 
 #[derive(Default)]
 struct BucketAgg {
-    reqs: i64,
+    reqs: f64,
     sid_hll: Hll,
-    rebuffer_events: i64,
+    rebuffer_events: f64,
     rebuffer_sid_hll: Hll,
-    has_bs: i64,
-    has_su: i64,
-    has_ot: i64,
-    has_bl: i64,
-    has_br: i64,
-    has_mtp: i64,
-    has_cid: i64,
+    has_bs: f64,
+    has_su: f64,
+    has_ot: f64,
+    has_bl: f64,
+    has_br: f64,
+    has_mtp: f64,
+    has_cid: f64,
     br_sum: f64,
-    br_n: i64,
+    br_n: f64,
     tb_sum: f64,
-    tb_n: i64,
+    tb_n: f64,
     bl_sum: f64,
-    bl_n: i64,
+    bl_n: f64,
     mtp_sum: f64,
-    mtp_n: i64,
+    mtp_n: f64,
     v_br_sum: f64,
-    v_br_n: i64,
+    v_br_n: f64,
     v_tb_sum: f64,
-    v_tb_n: i64,
+    v_tb_n: f64,
     v_bl_sum: f64,
-    v_bl_n: i64,
+    v_bl_n: f64,
     util_sum: f64,
-    util_n: i64,
+    util_n: f64,
     util_all_sum: f64,
-    util_all_n: i64,
-    startup_requests: i64,
+    util_all_n: f64,
+    startup_requests: f64,
     su_bl_sum: f64,
-    su_bl_n: i64,
+    su_bl_n: f64,
     su_ttfb_sum: f64,
-    su_ttfb_n: i64,
+    su_ttfb_n: f64,
     v_bl_hist: Hist,
     bl_hist: Hist,
     v_mtp_hist: Hist,
@@ -275,54 +283,54 @@ struct BucketAgg {
 struct SessionAgg {
     first_ts: i64,
     last_ts: i64,
-    reqs: i64,
+    reqs: f64,
 }
 
 #[derive(Default)]
 struct ContentAgg {
-    reqs: i64,
+    reqs: f64,
     sid_hll: Hll,
     rebuffer_sid_hll: Hll,
-    has_bs: i64,
+    has_bs: f64,
     v_br_sum: f64,
-    v_br_n: i64,
+    v_br_n: f64,
     br_sum: f64,
-    br_n: i64,
+    br_n: f64,
     v_bl_sum: f64,
-    v_bl_n: i64,
+    v_bl_n: f64,
     bl_sum: f64,
-    bl_n: i64,
+    bl_n: f64,
 }
 
 #[derive(Default)]
 struct CountryAgg {
-    reqs: i64,
+    reqs: f64,
     sid_hll: Hll,
-    rebuffer_events: i64,
+    rebuffer_events: f64,
     rebuffer_sid_hll: Hll,
-    has_bs: i64,
+    has_bs: f64,
     v_mtp_hist: Hist,
     mtp_hist: Hist,
 }
 
 #[derive(Default)]
 struct AsnAgg {
-    reqs: i64,
+    reqs: f64,
     label: Option<String>,
     sid_hll: Hll,
-    rebuffer_events: i64,
+    rebuffer_events: f64,
     rebuffer_sid_hll: Hll,
-    has_bs: i64,
+    has_bs: f64,
     v_br_sum: f64,
-    v_br_n: i64,
+    v_br_n: f64,
     br_sum: f64,
-    br_n: i64,
+    br_n: f64,
     v_bl_sum: f64,
-    v_bl_n: i64,
+    v_bl_n: f64,
     bl_sum: f64,
-    bl_n: i64,
+    bl_n: f64,
     mtp_sum: f64,
-    mtp_n: i64,
+    mtp_n: f64,
 }
 
 fn hll_opt(hll: &Hll) -> Option<Vec<u8>> {
@@ -341,17 +349,18 @@ fn scaled_hist_val(v: f64) -> i64 {
 }
 
 fn top_keys<K: Ord + Clone>(
-    items: impl Iterator<Item = (K, i64)>,
+    items: impl Iterator<Item = (K, f64)>,
     limit: usize,
 ) -> (Vec<K>, usize, bool) {
-    let mut ranked: Vec<(Reverse<i64>, K)> = items.map(|(k, reqs)| (Reverse(reqs), k)).collect();
+    let mut ranked: Vec<(f64, K)> = items.map(|(k, reqs)| (reqs, k)).collect();
     let total = ranked.len();
     let truncated = total > limit;
+    let cmp = |(ra, ka): &(f64, K), (rb, kb): &(f64, K)| rb.total_cmp(ra).then_with(|| ka.cmp(kb));
     if truncated {
-        ranked.select_nth_unstable(limit);
+        ranked.select_nth_unstable_by(limit, cmp);
         ranked.truncate(limit);
     }
-    ranked.sort_unstable();
+    ranked.sort_unstable_by(cmp);
     (
         ranked.into_iter().map(|(_, k)| k).collect(),
         total,
@@ -366,40 +375,40 @@ struct RowOut {
     key: Option<String>,
     label: Option<String>,
     truncated: Option<bool>,
-    reqs: Option<i64>,
+    reqs: Option<f64>,
     sid_hll: Option<Vec<u8>>,
-    rebuffer_events: Option<i64>,
+    rebuffer_events: Option<f64>,
     rebuffer_sid_hll: Option<Vec<u8>>,
-    has_bs: Option<i64>,
-    has_su: Option<i64>,
-    has_ot: Option<i64>,
-    has_bl: Option<i64>,
-    has_br: Option<i64>,
-    has_mtp: Option<i64>,
-    has_cid: Option<i64>,
+    has_bs: Option<f64>,
+    has_su: Option<f64>,
+    has_ot: Option<f64>,
+    has_bl: Option<f64>,
+    has_br: Option<f64>,
+    has_mtp: Option<f64>,
+    has_cid: Option<f64>,
     br_sum: Option<f64>,
-    br_n: Option<i64>,
+    br_n: Option<f64>,
     tb_sum: Option<f64>,
-    tb_n: Option<i64>,
+    tb_n: Option<f64>,
     bl_sum: Option<f64>,
-    bl_n: Option<i64>,
+    bl_n: Option<f64>,
     mtp_sum: Option<f64>,
-    mtp_n: Option<i64>,
+    mtp_n: Option<f64>,
     v_br_sum: Option<f64>,
-    v_br_n: Option<i64>,
+    v_br_n: Option<f64>,
     v_tb_sum: Option<f64>,
-    v_tb_n: Option<i64>,
+    v_tb_n: Option<f64>,
     v_bl_sum: Option<f64>,
-    v_bl_n: Option<i64>,
+    v_bl_n: Option<f64>,
     util_sum: Option<f64>,
-    util_n: Option<i64>,
+    util_n: Option<f64>,
     util_all_sum: Option<f64>,
-    util_all_n: Option<i64>,
-    startup_requests: Option<i64>,
+    util_all_n: Option<f64>,
+    startup_requests: Option<f64>,
     su_bl_sum: Option<f64>,
-    su_bl_n: Option<i64>,
+    su_bl_n: Option<f64>,
     su_ttfb_sum: Option<f64>,
-    su_ttfb_n: Option<i64>,
+    su_ttfb_n: Option<f64>,
     v_bl_hist: Option<Vec<u8>>,
     bl_hist: Option<Vec<u8>>,
     v_mtp_hist: Option<Vec<u8>>,
@@ -412,21 +421,22 @@ struct RowOut {
 
 #[derive(Default)]
 struct PivotAgg {
-    reqs: i64,
-    br_reqs: i64,
-    st_reqs: i64,
+    reqs: f64,
+    br_reqs: f64,
+    st_reqs: f64,
     buckets: BTreeMap<i64, BucketAgg>,
     sessions: FastMap<String, SessionAgg>,
     contents: FastMap<String, ContentAgg>,
     countries: FastMap<String, CountryAgg>,
     asns: FastMap<i64, AsnAgg>,
-    ots: BTreeMap<String, i64>,
-    sfs: BTreeMap<String, (i64, Hll)>,
+    ots: BTreeMap<String, f64>,
+    sfs: BTreeMap<String, (f64, Hll)>,
 }
 
 struct RowInput<'a> {
     ts_ms: i64,
     bucket5: i64,
+    weight: f64,
     sid_non_empty: Option<&'a str>,
     sid_hash: Option<u64>,
     cid: Option<&'a str>,
@@ -450,17 +460,18 @@ impl PivotAgg {
         let is_video = r.ot_non_empty == Some("v");
         let is_rebuf = r.bs == Some(true);
         let is_su = r.su == Some(true);
+        let w = r.weight;
 
-        self.reqs += 1;
+        self.reqs += w;
         if r.br.is_some() {
-            self.br_reqs += 1;
+            self.br_reqs += w;
         }
         if r.has_st {
-            self.st_reqs += 1;
+            self.st_reqs += w;
         }
 
         let b = self.buckets.entry(r.bucket5).or_default();
-        b.reqs += 1;
+        b.reqs += w;
         b.min_ts = Some(b.min_ts.map_or(r.ts_ms, |m| m.min(r.ts_ms)));
         b.max_ts = Some(b.max_ts.map_or(r.ts_ms, |m| m.max(r.ts_ms)));
         if let Some(h) = r.sid_hash {
@@ -470,59 +481,59 @@ impl PivotAgg {
             }
         }
         if is_rebuf {
-            b.rebuffer_events += 1;
+            b.rebuffer_events += w;
         }
         if r.bs.is_some() {
-            b.has_bs += 1;
+            b.has_bs += w;
         }
         if r.su.is_some() {
-            b.has_su += 1;
+            b.has_su += w;
         }
         if r.ot_non_empty.is_some() {
-            b.has_ot += 1;
+            b.has_ot += w;
         }
         if r.bl.is_some() {
-            b.has_bl += 1;
+            b.has_bl += w;
         }
         if r.br.is_some() {
-            b.has_br += 1;
+            b.has_br += w;
         }
         if r.mtp.is_some() {
-            b.has_mtp += 1;
+            b.has_mtp += w;
         }
         if r.cid.is_some() {
-            b.has_cid += 1;
+            b.has_cid += w;
         }
         if let Some(v) = r.br {
-            b.br_sum += v;
-            b.br_n += 1;
+            b.br_sum += v * w;
+            b.br_n += w;
             if is_video {
-                b.v_br_sum += v;
-                b.v_br_n += 1;
+                b.v_br_sum += v * w;
+                b.v_br_n += w;
             }
         }
         if let Some(v) = r.tb {
-            b.tb_sum += v;
-            b.tb_n += 1;
+            b.tb_sum += v * w;
+            b.tb_n += w;
             if is_video {
-                b.v_tb_sum += v;
-                b.v_tb_n += 1;
+                b.v_tb_sum += v * w;
+                b.v_tb_n += w;
             }
         }
         if let Some(v) = r.bl {
-            b.bl_sum += v;
-            b.bl_n += 1;
+            b.bl_sum += v * w;
+            b.bl_n += w;
             let hv = scaled_hist_val(v);
             b.bl_hist.add(hv);
             if is_video {
-                b.v_bl_sum += v;
-                b.v_bl_n += 1;
+                b.v_bl_sum += v * w;
+                b.v_bl_n += w;
                 b.v_bl_hist.add(hv);
             }
         }
         if let Some(v) = r.mtp {
-            b.mtp_sum += v;
-            b.mtp_n += 1;
+            b.mtp_sum += v * w;
+            b.mtp_n += w;
             let hv = scaled_hist_val(v);
             b.mtp_hist.add(hv);
             if is_video {
@@ -532,23 +543,23 @@ impl PivotAgg {
         if let (Some(br_v), Some(tb_v)) = (r.br, r.tb) {
             if tb_v > 0.0 {
                 let ratio = br_v / tb_v;
-                b.util_all_sum += ratio;
-                b.util_all_n += 1;
+                b.util_all_sum += ratio * w;
+                b.util_all_n += w;
                 if is_video {
-                    b.util_sum += ratio;
-                    b.util_n += 1;
+                    b.util_sum += ratio * w;
+                    b.util_n += w;
                 }
             }
         }
         if is_su {
-            b.startup_requests += 1;
+            b.startup_requests += w;
             if let Some(v) = r.bl {
-                b.su_bl_sum += v;
-                b.su_bl_n += 1;
+                b.su_bl_sum += v * w;
+                b.su_bl_n += w;
             }
             if let Some(v) = r.ttfb_ms {
-                b.su_ttfb_sum += v;
-                b.su_ttfb_n += 1;
+                b.su_ttfb_sum += v * w;
+                b.su_ttfb_n += w;
             }
         }
 
@@ -558,18 +569,18 @@ impl PivotAgg {
                 .and_modify(|agg| {
                     agg.first_ts = agg.first_ts.min(r.ts_ms);
                     agg.last_ts = agg.last_ts.max(r.ts_ms);
-                    agg.reqs += 1;
+                    agg.reqs += w;
                 })
                 .or_insert(SessionAgg {
                     first_ts: r.ts_ms,
                     last_ts: r.ts_ms,
-                    reqs: 1,
+                    reqs: w,
                 });
         }
 
         if let Some(c) = r.cid {
             let agg = self.contents.entry(c.to_owned()).or_default();
-            agg.reqs += 1;
+            agg.reqs += w;
             if let Some(h) = r.sid_hash {
                 agg.sid_hll.add_hash(h);
                 if is_rebuf {
@@ -577,29 +588,29 @@ impl PivotAgg {
                 }
             }
             if r.bs.is_some() {
-                agg.has_bs += 1;
+                agg.has_bs += w;
             }
             if let Some(v) = r.br {
-                agg.br_sum += v;
-                agg.br_n += 1;
+                agg.br_sum += v * w;
+                agg.br_n += w;
                 if is_video {
-                    agg.v_br_sum += v;
-                    agg.v_br_n += 1;
+                    agg.v_br_sum += v * w;
+                    agg.v_br_n += w;
                 }
             }
             if let Some(v) = r.bl {
-                agg.bl_sum += v;
-                agg.bl_n += 1;
+                agg.bl_sum += v * w;
+                agg.bl_n += w;
                 if is_video {
-                    agg.v_bl_sum += v;
-                    agg.v_bl_n += 1;
+                    agg.v_bl_sum += v * w;
+                    agg.v_bl_n += w;
                 }
             }
         }
 
         if let Some(country) = r.country {
             let agg = self.countries.entry(country.to_owned()).or_default();
-            agg.reqs += 1;
+            agg.reqs += w;
             if let Some(h) = r.sid_hash {
                 agg.sid_hll.add_hash(h);
                 if is_rebuf {
@@ -607,10 +618,10 @@ impl PivotAgg {
                 }
             }
             if is_rebuf {
-                agg.rebuffer_events += 1;
+                agg.rebuffer_events += w;
             }
             if r.bs.is_some() {
-                agg.has_bs += 1;
+                agg.has_bs += w;
             }
             if let Some(v) = r.mtp {
                 let hv = scaled_hist_val(v);
@@ -623,7 +634,7 @@ impl PivotAgg {
 
         if let Some(asn) = r.asn {
             let agg = self.asns.entry(asn).or_default();
-            agg.reqs += 1;
+            agg.reqs += w;
             if let Some(name) = r.as_name {
                 match &agg.label {
                     Some(cur) if cur.as_str() <= name => {}
@@ -637,39 +648,39 @@ impl PivotAgg {
                 }
             }
             if is_rebuf {
-                agg.rebuffer_events += 1;
+                agg.rebuffer_events += w;
             }
             if r.bs.is_some() {
-                agg.has_bs += 1;
+                agg.has_bs += w;
             }
             if let Some(v) = r.br {
-                agg.br_sum += v;
-                agg.br_n += 1;
+                agg.br_sum += v * w;
+                agg.br_n += w;
                 if is_video {
-                    agg.v_br_sum += v;
-                    agg.v_br_n += 1;
+                    agg.v_br_sum += v * w;
+                    agg.v_br_n += w;
                 }
             }
             if let Some(v) = r.bl {
-                agg.bl_sum += v;
-                agg.bl_n += 1;
+                agg.bl_sum += v * w;
+                agg.bl_n += w;
                 if is_video {
-                    agg.v_bl_sum += v;
-                    agg.v_bl_n += 1;
+                    agg.v_bl_sum += v * w;
+                    agg.v_bl_n += w;
                 }
             }
             if let Some(v) = r.mtp {
-                agg.mtp_sum += v;
-                agg.mtp_n += 1;
+                agg.mtp_sum += v * w;
+                agg.mtp_n += w;
             }
         }
 
         if let Some(o) = r.ot_non_empty {
-            *self.ots.entry(o.to_owned()).or_default() += 1;
+            *self.ots.entry(o.to_owned()).or_default() += w;
         }
         if let Some(s) = r.sf {
             let entry = self.sfs.entry(s.to_owned()).or_default();
-            entry.0 += 1;
+            entry.0 += w;
             if let Some(h) = r.sid_hash {
                 entry.1.add_hash(h);
             }
@@ -762,7 +773,7 @@ fn emit_pivot_rows(
             kind: "totals".into(),
             key: Some("session".into()),
             truncated: Some(trunc_sessions),
-            reqs: Some(total_sessions as i64),
+            reqs: Some(total_sessions as f64),
             ..Default::default()
         });
     }
@@ -787,7 +798,7 @@ fn emit_pivot_rows(
             kind: "totals".into(),
             key: Some("content".into()),
             truncated: Some(trunc_contents),
-            reqs: Some(total_contents as i64),
+            reqs: Some(total_contents as f64),
             ..Default::default()
         });
     }
@@ -821,7 +832,7 @@ fn emit_pivot_rows(
             kind: "totals".into(),
             key: Some("country".into()),
             truncated: Some(trunc_countries),
-            reqs: Some(total_countries as i64),
+            reqs: Some(total_countries as f64),
             ..Default::default()
         });
     }
@@ -848,7 +859,7 @@ fn emit_pivot_rows(
             kind: "totals".into(),
             key: Some("asn".into()),
             truncated: Some(trunc_asns),
-            reqs: Some(total_asns as i64),
+            reqs: Some(total_asns as f64),
             ..Default::default()
         });
     }
@@ -931,7 +942,8 @@ pub fn write_cmcd_summary(
     let mut saw_cmcd_row = false;
     let mut all_sid_captured = true;
     let mut all_status_captured = true;
-    let mut sid_reqs: i64 = 0;
+    let mut sid_reqs: f64 = 0.0;
+    let mut min_sample_prob: f64 = 1.0;
 
     for batch in batches {
         let ts_ms_col = NumCol::new(batch, "ts_ms");
@@ -940,6 +952,7 @@ pub fn write_cmcd_summary(
             .and_then(|c| c.as_any().downcast_ref());
 
         let source_col = col::<StringArray>(batch, "_fla_source_fields_v1");
+        let sample_prob_col = col::<Float64Array>(batch, "sample_prob");
         let status_col = NumCol::new(batch, "status");
         let sid_col = col::<StringArray>(batch, "cmcd_sid");
         let cid_col = col::<StringArray>(batch, "cmcd_cid");
@@ -980,11 +993,15 @@ pub fn write_cmcd_summary(
                 continue;
             };
             saw_cmcd_row = true;
+            let (prob, weight) = canonical_sample_prob(cell(sample_prob_col, i));
+            if prob < 1.0 {
+                min_sample_prob = min_sample_prob.min(prob);
+            }
             let marker = cell(source_col, i);
             all_sid_captured &= sid.is_some() || marker.is_some_and(source_marker_has_cmcd_sid);
             all_status_captured &= status_col.is_some();
             if sid.is_some() {
-                sid_reqs += 1;
+                sid_reqs += weight;
             }
             let su = su_col.as_ref().and_then(|c| c.get(i));
             let ttfb_ms = (su == Some(true))
@@ -1010,6 +1027,7 @@ pub fn write_cmcd_summary(
             let input = RowInput {
                 ts_ms,
                 bucket5: ts_ms - ts_ms.rem_euclid(SERIES_STEP_MS),
+                weight,
                 sid_non_empty: sid,
                 sid_hash: sid.map(super::hll::hash),
                 cid: get_non_empty_str(cid_col, i),
@@ -1081,14 +1099,14 @@ pub fn write_cmcd_summary(
                 kind: "totals".into(),
                 key: Some("status_pivot".into()),
                 truncated: Some(trunc_statuses),
-                reqs: Some(total_statuses as i64),
+                reqs: Some(total_statuses as f64),
                 ..Default::default()
             });
             rows.push(RowOut {
                 kind: "dim_totals".into(),
                 key: Some("status_pivot".into()),
                 truncated: Some(false),
-                reqs: Some(total_statuses as i64),
+                reqs: Some(total_statuses as f64),
                 ..Default::default()
             });
             let mut s_totals = DimTotalsAcc::default();
@@ -1124,7 +1142,7 @@ pub fn write_cmcd_summary(
                     kind: "totals".into(),
                     key: Some(name.into()),
                     truncated: Some(trunc),
-                    reqs: Some(reqs),
+                    reqs: Some(reqs as f64),
                     ..Default::default()
                 });
             }
@@ -1132,14 +1150,17 @@ pub fn write_cmcd_summary(
     }
 
     let batch = build_batch(&rows)?;
-    convert::encode_record_batch(
-        schema(),
-        &batch,
-        vec![KeyValue::new(
-            "flp_cmcd_summary".to_string(),
-            CMCD_SUMMARY_VERSION.to_string(),
-        )],
-    )
+    let mut metadata = vec![KeyValue::new(
+        "flp_cmcd_summary".to_string(),
+        CMCD_SUMMARY_VERSION.to_string(),
+    )];
+    if min_sample_prob < 1.0 {
+        metadata.push(KeyValue::new(
+            "flp_cmcd_summary_min_sample_prob".to_string(),
+            min_sample_prob.to_string(),
+        ));
+    }
+    convert::encode_record_batch(schema(), &batch, metadata)
 }
 
 fn build_batch(rows: &[RowOut]) -> Result<RecordBatch, String> {
@@ -1149,40 +1170,40 @@ fn build_batch(rows: &[RowOut]) -> Result<RecordBatch, String> {
     let mut key = StringBuilder::with_capacity(n, n * 16);
     let mut label = StringBuilder::with_capacity(n, n * 16);
     let mut truncated = BooleanBuilder::with_capacity(n);
-    let mut reqs = Int64Builder::with_capacity(n);
+    let mut reqs = Float64Builder::with_capacity(n);
     let mut sid_hll = BinaryBuilder::with_capacity(n, n * 32);
-    let mut rebuffer_events = Int64Builder::with_capacity(n);
+    let mut rebuffer_events = Float64Builder::with_capacity(n);
     let mut rebuffer_sid_hll = BinaryBuilder::with_capacity(n, n * 32);
-    let mut has_bs = Int64Builder::with_capacity(n);
-    let mut has_su = Int64Builder::with_capacity(n);
-    let mut has_ot = Int64Builder::with_capacity(n);
-    let mut has_bl = Int64Builder::with_capacity(n);
-    let mut has_br = Int64Builder::with_capacity(n);
-    let mut has_mtp = Int64Builder::with_capacity(n);
-    let mut has_cid = Int64Builder::with_capacity(n);
+    let mut has_bs = Float64Builder::with_capacity(n);
+    let mut has_su = Float64Builder::with_capacity(n);
+    let mut has_ot = Float64Builder::with_capacity(n);
+    let mut has_bl = Float64Builder::with_capacity(n);
+    let mut has_br = Float64Builder::with_capacity(n);
+    let mut has_mtp = Float64Builder::with_capacity(n);
+    let mut has_cid = Float64Builder::with_capacity(n);
     let mut br_sum = Float64Builder::with_capacity(n);
-    let mut br_n = Int64Builder::with_capacity(n);
+    let mut br_n = Float64Builder::with_capacity(n);
     let mut tb_sum = Float64Builder::with_capacity(n);
-    let mut tb_n = Int64Builder::with_capacity(n);
+    let mut tb_n = Float64Builder::with_capacity(n);
     let mut bl_sum = Float64Builder::with_capacity(n);
-    let mut bl_n = Int64Builder::with_capacity(n);
+    let mut bl_n = Float64Builder::with_capacity(n);
     let mut mtp_sum = Float64Builder::with_capacity(n);
-    let mut mtp_n = Int64Builder::with_capacity(n);
+    let mut mtp_n = Float64Builder::with_capacity(n);
     let mut v_br_sum = Float64Builder::with_capacity(n);
-    let mut v_br_n = Int64Builder::with_capacity(n);
+    let mut v_br_n = Float64Builder::with_capacity(n);
     let mut v_tb_sum = Float64Builder::with_capacity(n);
-    let mut v_tb_n = Int64Builder::with_capacity(n);
+    let mut v_tb_n = Float64Builder::with_capacity(n);
     let mut v_bl_sum = Float64Builder::with_capacity(n);
-    let mut v_bl_n = Int64Builder::with_capacity(n);
+    let mut v_bl_n = Float64Builder::with_capacity(n);
     let mut util_sum = Float64Builder::with_capacity(n);
-    let mut util_n = Int64Builder::with_capacity(n);
+    let mut util_n = Float64Builder::with_capacity(n);
     let mut util_all_sum = Float64Builder::with_capacity(n);
-    let mut util_all_n = Int64Builder::with_capacity(n);
-    let mut startup_requests = Int64Builder::with_capacity(n);
+    let mut util_all_n = Float64Builder::with_capacity(n);
+    let mut startup_requests = Float64Builder::with_capacity(n);
     let mut su_bl_sum = Float64Builder::with_capacity(n);
-    let mut su_bl_n = Int64Builder::with_capacity(n);
+    let mut su_bl_n = Float64Builder::with_capacity(n);
     let mut su_ttfb_sum = Float64Builder::with_capacity(n);
-    let mut su_ttfb_n = Int64Builder::with_capacity(n);
+    let mut su_ttfb_n = Float64Builder::with_capacity(n);
     let mut v_bl_hist = BinaryBuilder::with_capacity(n, n * 32);
     let mut bl_hist = BinaryBuilder::with_capacity(n, n * 32);
     let mut v_mtp_hist = BinaryBuilder::with_capacity(n, n * 32);
@@ -1294,8 +1315,8 @@ fn build_batch(rows: &[RowOut]) -> Result<RecordBatch, String> {
     RecordBatch::try_new(schema(), columns).map_err(|e| format!("cmcd_summary batch: {e}"))
 }
 
-/// Summed integer columns of a merged row, after `reqs`.
-const INT_SUMS: [&str; 20] = [
+/// Summed weighted count columns of a merged row, after `reqs` (Int64 in v1, Float64 in v2).
+const COUNT_SUMS: [&str; 20] = [
     "rebuffer_events",
     "has_bs",
     "has_su",
@@ -1345,8 +1366,8 @@ const BUNDLE_ROW_CAP: usize = 20_000;
 #[derive(Default, Clone)]
 struct MergeRow {
     label: Option<String>,
-    reqs: Option<i64>,
-    ints: [Option<i64>; INT_SUMS.len()],
+    reqs: Option<f64>,
+    counts: [Option<f64>; COUNT_SUMS.len()],
     floats: [Option<f64>; FLOAT_SUMS.len()],
     hlls: [Option<Hll>; HLLS.len()],
     hists: [Option<Hist>; HISTS.len()],
@@ -1362,17 +1383,32 @@ type RowKey = (String, Option<i64>, Option<String>);
 /// reads is a sum, a min/max, a sketch union or a histogram sum per `(kind, bucket, key)`, and
 /// `asn` labels keep the smallest non-empty one as readers do. `totals` rows keep `truncated`
 /// set when any source (or a cap here) dropped rows of that kind.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct BundleAcc {
     rows: BTreeMap<RowKey, MergeRow>,
     /// `(reqs, first_ts, last_ts)` per session id.
-    sessions: BTreeMap<String, (i64, Option<i64>, Option<i64>)>,
+    sessions: BTreeMap<String, (f64, Option<i64>, Option<i64>)>,
     /// `(truncated, reqs)` per `totals` key.
     totals: BTreeMap<String, (bool, i64)>,
     /// Number of folded source files.
     sources: u64,
     /// `dim_totals` key -> `(sources_with_key, sum_of_reqs)`.
-    dim_totals: BTreeMap<String, (u64, i64)>,
+    dim_totals: BTreeMap<String, (u64, f64)>,
+    /// Minimum canonical `sample_prob` observed across folded sources.
+    min_sample_prob: f64,
+}
+
+impl Default for BundleAcc {
+    fn default() -> Self {
+        Self {
+            rows: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            totals: BTreeMap::new(),
+            sources: 0,
+            dim_totals: BTreeMap::new(),
+            min_sample_prob: 1.0,
+        }
+    }
 }
 
 fn add<T: std::ops::Add<Output = T> + Copy>(into: &mut Option<T>, v: Option<T>) {
@@ -1400,6 +1436,7 @@ fn opt_i(col: Option<&Int64Array>, i: usize) -> Option<i64> {
 
 fn opt_f(col: Option<&Float64Array>, i: usize) -> Option<f64> {
     col.and_then(|a| a.is_valid(i).then(|| a.value(i)))
+        .filter(|v| v.is_finite())
 }
 
 fn opt_bin(col: Option<&arrow_array::BinaryArray>, i: usize) -> Option<&[u8]> {
@@ -1407,32 +1444,39 @@ fn opt_bin(col: Option<&arrow_array::BinaryArray>, i: usize) -> Option<&[u8]> {
 }
 
 impl BundleAcc {
-    /// Folds one window summary or bundle.
+    /// Folds one window summary or bundle (v1 Int64 or v2 Float64).
     pub fn fold(&mut self, bytes: Vec<u8>) -> Result<(), String> {
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
             .map_err(|_| "cmcd_summary_unreadable")?;
-        let version = builder
-            .metadata()
-            .file_metadata()
-            .key_value_metadata()
-            .and_then(|kv| {
-                kv.iter()
-                    .find(|entry| entry.key == "flp_cmcd_summary")
-                    .and_then(|entry| entry.value.as_deref())
-            });
-        if version != Some(CMCD_SUMMARY_VERSION) {
+        let meta_kv = builder.metadata().file_metadata().key_value_metadata();
+        let version = meta_kv.and_then(|kv| {
+            kv.iter()
+                .find(|entry| entry.key == "flp_cmcd_summary")
+                .and_then(|entry| entry.value.as_deref())
+        });
+        if !matches!(version, Some("1") | Some(CMCD_SUMMARY_VERSION)) {
             return Err("cmcd_summary_version_unsupported".into());
         }
+        if let Some(raw_prob) = meta_kv.and_then(|kv| {
+            kv.iter()
+                .find(|entry| entry.key == "flp_cmcd_summary_min_sample_prob")
+                .and_then(|entry| entry.value.as_deref())
+        }) {
+            if let Ok(parsed) = raw_prob.parse::<f64>() {
+                let (p, _) = canonical_sample_prob(Some(parsed));
+                self.min_sample_prob = self.min_sample_prob.min(p);
+            }
+        }
         let reader = builder.build().map_err(|_| "cmcd_summary_unreadable")?;
-        let mut seen_dims: BTreeMap<String, i64> = BTreeMap::new();
+        let mut seen_dims: BTreeMap<String, f64> = BTreeMap::new();
         for batch in reader {
             let batch = batch.map_err(|_| "cmcd_summary_unreadable")?;
             self.fold_batch(&batch, &mut seen_dims)?;
         }
         self.sources += 1;
         for (name, n) in seen_dims {
-            let entry = self.dim_totals.entry(name).or_insert((0, 0));
+            let entry = self.dim_totals.entry(name).or_insert((0, 0.0));
             entry.0 += 1;
             entry.1 += n;
         }
@@ -1442,7 +1486,7 @@ impl BundleAcc {
     fn fold_batch(
         &mut self,
         batch: &RecordBatch,
-        seen_dims: &mut BTreeMap<String, i64>,
+        seen_dims: &mut BTreeMap<String, f64>,
     ) -> Result<(), String> {
         let r = Read { batch };
         let kind = r
@@ -1452,8 +1496,8 @@ impl BundleAcc {
         let label = r.col::<StringArray>("label");
         let truncated = r.col::<BooleanArray>("truncated");
         let bucket = r.i("bucket");
-        let reqs = r.i("reqs");
-        let ints: Vec<_> = INT_SUMS.iter().map(|c| r.i(c)).collect();
+        let reqs = NumCol::new(batch, "reqs");
+        let counts: Vec<_> = COUNT_SUMS.iter().map(|c| NumCol::new(batch, c)).collect();
         let floats: Vec<_> = FLOAT_SUMS
             .iter()
             .map(|c| r.col::<Float64Array>(c))
@@ -1482,11 +1526,12 @@ impl BundleAcc {
                     // `totals` stores per-window distinct-key counts (session, content, country,
                     // asn, status_pivot) that can overlap across windows, so `max` is a valid
                     // lower bound whereas summing would over-count shared keys.
-                    t.1 = t.1.max(opt_i(reqs, i).unwrap_or(0));
+                    t.1 =
+                        t.1.max(reqs.as_ref().and_then(|c| c.get_i64(i)).unwrap_or(0));
                 }
                 "dim_totals" => {
                     let Some(name) = key_at else { continue };
-                    let n = opt_i(reqs, i).unwrap_or(0);
+                    let n = reqs.as_ref().and_then(|c| c.get(i)).unwrap_or(0.0);
                     seen_dims
                         .entry(name.to_owned())
                         .and_modify(|cur| *cur += n)
@@ -1497,8 +1542,8 @@ impl BundleAcc {
                     let s = self
                         .sessions
                         .entry(sid.to_owned())
-                        .or_insert((0, None, None));
-                    s.0 += opt_i(reqs, i).unwrap_or(0);
+                        .or_insert((0.0, None, None));
+                    s.0 += reqs.as_ref().and_then(|c| c.get(i)).unwrap_or(0.0);
                     if let Some(f) = opt_i(mins[1], i) {
                         s.1 = Some(s.1.map_or(f, |a| a.min(f)));
                     }
@@ -1520,9 +1565,9 @@ impl BundleAcc {
                             row.label = Some(l.to_owned());
                         }
                     }
-                    add(&mut row.reqs, opt_i(reqs, i));
-                    for (n, col) in ints.iter().enumerate() {
-                        add(&mut row.ints[n], opt_i(*col, i));
+                    add(&mut row.reqs, reqs.as_ref().and_then(|c| c.get(i)));
+                    for (n, col) in counts.iter().enumerate() {
+                        add(&mut row.counts[n], col.as_ref().and_then(|c| c.get(i)));
                     }
                     for (n, col) in floats.iter().enumerate() {
                         add(&mut row.floats[n], opt_f(*col, i));
@@ -1565,24 +1610,28 @@ impl BundleAcc {
     /// above `BUNDLE_STATUS_PIVOT_CAP` drop the lowest-request statuses.
     pub fn prune(&mut self) {
         if self.sessions.len() > BUNDLE_SESSION_CAP {
-            let mut ranked: Vec<(Reverse<i64>, String)> = self
+            let mut ranked: Vec<(f64, String)> = self
                 .sessions
                 .iter()
-                .map(|(k, s)| (Reverse(s.0), k.clone()))
+                .map(|(k, s)| (s.0, k.clone()))
                 .collect();
-            ranked.select_nth_unstable(BUNDLE_SESSION_CAP);
+            ranked.select_nth_unstable_by(BUNDLE_SESSION_CAP, |(ra, ka), (rb, kb)| {
+                rb.total_cmp(ra).then_with(|| ka.cmp(kb))
+            });
             for (_, k) in &ranked[BUNDLE_SESSION_CAP..] {
                 self.sessions.remove(k);
             }
             self.totals.entry("session".into()).or_default().0 = true;
         }
-        let mut status_bucket_reqs: BTreeMap<String, i64> = BTreeMap::new();
-        let mut all_statuses: BTreeSet<String> = BTreeSet::new();
+        let mut status_bucket_reqs: BTreeMap<String, f64> = BTreeMap::new();
+        let mut all_statuses: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for ((kind, _, key), row) in &self.rows {
             if is_status_pivot_kind(kind) {
                 if let Some((st, _)) = key.as_deref().and_then(decode_status_key) {
                     if kind == "s_bucket" {
-                        *status_bucket_reqs.entry(st.clone()).or_default() += row.reqs.unwrap_or(0);
+                        *status_bucket_reqs.entry(st.clone()).or_default() +=
+                            row.reqs.unwrap_or(0.0);
                     }
                     all_statuses.insert(st);
                 }
@@ -1591,12 +1640,12 @@ impl BundleAcc {
         if all_statuses.len() > BUNDLE_STATUS_PIVOT_CAP {
             let (kept, total_statuses, _) = top_keys(
                 all_statuses.into_iter().map(|st| {
-                    let reqs = status_bucket_reqs.get(&st).copied().unwrap_or(0);
+                    let reqs = status_bucket_reqs.get(&st).copied().unwrap_or(0.0);
                     (st, reqs)
                 }),
                 BUNDLE_STATUS_PIVOT_CAP,
             );
-            let kept_set: BTreeSet<String> = kept.into_iter().collect();
+            let kept_set: std::collections::BTreeSet<String> = kept.into_iter().collect();
             self.rows.retain(|(kind, _, key), _| {
                 !is_status_pivot_kind(kind)
                     || key
@@ -1614,21 +1663,23 @@ impl BundleAcc {
             ("s_country", S_COUNTRY_K),
             ("s_asn", S_ASN_K),
         ] {
-            let mut by_status: BTreeMap<String, Vec<(Reverse<i64>, RowKey)>> = BTreeMap::new();
+            let mut by_status: BTreeMap<String, Vec<(f64, RowKey)>> = BTreeMap::new();
             for (k, row) in &self.rows {
                 if k.0 == target_kind {
                     if let Some((st, _)) = k.2.as_deref().and_then(decode_status_key) {
                         by_status
                             .entry(st)
                             .or_default()
-                            .push((Reverse(row.reqs.unwrap_or(0)), k.clone()));
+                            .push((row.reqs.unwrap_or(0.0), k.clone()));
                     }
                 }
             }
             let mut pruned_any = false;
             for mut ranked in by_status.into_values() {
                 if ranked.len() > cap {
-                    ranked.select_nth_unstable(cap);
+                    ranked.select_nth_unstable_by(cap, |(ra, ka), (rb, kb)| {
+                        rb.total_cmp(ra).then_with(|| ka.cmp(kb))
+                    });
                     for (_, k) in &ranked[cap..] {
                         self.rows.remove(k);
                     }
@@ -1651,13 +1702,15 @@ impl BundleAcc {
             .map(|(kind, _)| kind.to_owned())
             .collect();
         for kind in over {
-            let mut ranked: Vec<(Reverse<i64>, RowKey)> = self
+            let mut ranked: Vec<(f64, RowKey)> = self
                 .rows
                 .iter()
                 .filter(|(k, _)| k.0 == kind)
-                .map(|(k, row)| (Reverse(row.reqs.unwrap_or(0)), k.clone()))
+                .map(|(k, row)| (row.reqs.unwrap_or(0.0), k.clone()))
                 .collect();
-            ranked.select_nth_unstable(BUNDLE_ROW_CAP);
+            ranked.select_nth_unstable_by(BUNDLE_ROW_CAP, |(ra, ka), (rb, kb)| {
+                rb.total_cmp(ra).then_with(|| ka.cmp(kb))
+            });
             for (_, k) in &ranked[BUNDLE_ROW_CAP..] {
                 self.rows.remove(k);
             }
@@ -1689,7 +1742,7 @@ impl BundleAcc {
                 kind: "totals".into(),
                 key: Some(name.clone()),
                 truncated: Some(*truncated),
-                reqs: Some((*reqs).max(kept.get(name.as_str()).copied().unwrap_or(0))),
+                reqs: Some((*reqs).max(kept.get(name.as_str()).copied().unwrap_or(0)) as f64),
                 ..Default::default()
             });
         }
@@ -1727,7 +1780,7 @@ impl BundleAcc {
                 ..Default::default()
             };
             let [rebuffer_events, has_bs, has_su, has_ot, has_bl, has_br, has_mtp, has_cid, br_n, tb_n, bl_n, mtp_n, v_br_n, v_tb_n, v_bl_n, util_n, util_all_n, startup_requests, su_bl_n, su_ttfb_n] =
-                row.ints;
+                row.counts;
             (o.rebuffer_events, o.has_bs, o.has_su, o.has_ot, o.has_bl) =
                 (rebuffer_events, has_bs, has_su, has_ot, has_bl);
             (o.has_br, o.has_mtp, o.has_cid) = (has_br, has_mtp, has_cid);
@@ -1751,14 +1804,17 @@ impl BundleAcc {
             out.push(o);
         }
         let batch = build_batch(&out)?;
-        convert::encode_record_batch(
-            schema(),
-            &batch,
-            vec![KeyValue::new(
-                "flp_cmcd_summary".to_string(),
-                CMCD_SUMMARY_VERSION.to_string(),
-            )],
-        )
+        let mut metadata = vec![KeyValue::new(
+            "flp_cmcd_summary".to_string(),
+            CMCD_SUMMARY_VERSION.to_string(),
+        )];
+        if self.min_sample_prob < 1.0 {
+            metadata.push(KeyValue::new(
+                "flp_cmcd_summary_min_sample_prob".to_string(),
+                self.min_sample_prob.to_string(),
+            ));
+        }
+        convert::encode_record_batch(schema(), &batch, metadata)
     }
 }
 
@@ -2107,7 +2163,7 @@ mod tests {
     #[test]
     fn status_pivot_round_trip_matches_filtered_unfiltered_summary() {
         assert_eq!(schema().fields().len(), 47);
-        assert_eq!(CMCD_SUMMARY_VERSION, "1");
+        assert_eq!(CMCD_SUMMARY_VERSION, "2");
 
         let t0 = 1_800_000_000_000i64;
         let all_specs = vec![
@@ -2198,7 +2254,7 @@ mod tests {
         let full_rows = decode_summary_rows(&full_bytes);
         assert_eq!(
             full_rows[&("dim_totals".into(), None, Some("status_pivot".into()))]["reqs"],
-            Val::I64(2)
+            Val::F64(2.0_f64.to_bits())
         );
         assert_eq!(
             full_rows[&("totals".into(), None, Some("status_pivot".into()))]["truncated"],
@@ -2206,7 +2262,7 @@ mod tests {
         );
         assert_eq!(
             full_rows[&("totals".into(), None, Some("status_pivot".into()))]["reqs"],
-            Val::I64(2)
+            Val::F64(2.0_f64.to_bits())
         );
         assert_eq!(
             full_rows[&(
@@ -2214,7 +2270,7 @@ mod tests {
                 None,
                 Some(encode_status_key("200", "bitrate_ladder"))
             )]["reqs"],
-            Val::I64(2)
+            Val::F64(2.0_f64.to_bits())
         );
         assert_eq!(
             full_rows[&(
@@ -2222,7 +2278,7 @@ mod tests {
                 None,
                 Some(encode_status_key("200", "stream_type_dist"))
             )]["reqs"],
-            Val::I64(2)
+            Val::F64(2.0_f64.to_bits())
         );
         assert_eq!(
             full_rows[&(
@@ -2230,7 +2286,7 @@ mod tests {
                 None,
                 Some(encode_status_key("404", "bitrate_ladder"))
             )]["reqs"],
-            Val::I64(0)
+            Val::F64(0.0_f64.to_bits())
         );
         assert_eq!(
             full_rows[&(
@@ -2238,7 +2294,7 @@ mod tests {
                 None,
                 Some(encode_status_key("404", "stream_type_dist"))
             )]["reqs"],
-            Val::I64(0)
+            Val::F64(0.0_f64.to_bits())
         );
 
         for target_status in [200i64, 404i64] {
@@ -2356,7 +2412,7 @@ mod tests {
         );
         assert_eq!(
             status_cap_rows[&("totals".into(), None, Some("status_pivot".into()))]["reqs"],
-            Val::I64((STATUS_PIVOT_K + 2) as i64)
+            Val::F64(((STATUS_PIVOT_K + 2) as f64).to_bits())
         );
         let kept_status_buckets = status_cap_rows
             .keys()
@@ -2400,7 +2456,7 @@ mod tests {
             );
             assert_eq!(
                 dim_cap_rows[&("totals".into(), None, Some(kind.into()))]["reqs"],
-                Val::I64(total)
+                Val::F64((total as f64).to_bits())
             );
         }
         assert_eq!(
@@ -2454,7 +2510,7 @@ mod tests {
                     Some(encode_status_key("200", "")),
                 ))
                 .or_default()
-                .reqs = Some(1);
+                .reqs = Some(1.0);
         }
         acc.prune();
         let pruned_rows = decode_summary_rows(&acc.write().unwrap());
@@ -2506,7 +2562,7 @@ mod tests {
             status_acc.prune();
         }
         let capped_rows = decode_summary_rows(&status_acc.write().unwrap());
-        let kept_statuses: BTreeSet<String> = capped_rows
+        let kept_statuses: std::collections::BTreeSet<String> = capped_rows
             .keys()
             .filter_map(|(k, _, key)| {
                 (k == "s_bucket")
@@ -2529,7 +2585,7 @@ mod tests {
         );
         assert_eq!(
             capped_rows[&("totals".into(), None, Some("status_pivot".into()))]["reqs"],
-            Val::I64(66)
+            Val::F64(66.0_f64.to_bits())
         );
     }
 
@@ -2559,7 +2615,7 @@ mod tests {
             }));
             assert_eq!(
                 rows[&("bucket".into(), Some(t0), None)]["reqs"],
-                Val::I64(2)
+                Val::F64(2.0_f64.to_bits())
             );
         }
     }
@@ -2585,7 +2641,7 @@ mod tests {
         let rows = decode_summary_rows(&bytes);
         assert_eq!(
             rows[&("bucket".into(), Some(t0), None)]["reqs"],
-            Val::I64(1)
+            Val::F64(1.0_f64.to_bits())
         );
         assert!(rows.contains_key(&("session".into(), None, Some("keep".into()))));
         assert!(!rows.contains_key(&("session".into(), None, Some("drop".into()))));
@@ -2627,7 +2683,181 @@ mod tests {
         let merged_rows = decode_summary_rows(&merged);
         assert_eq!(
             merged_rows[&("totals".into(), None, Some("session".into()))]["reqs"],
-            Val::I64(2)
+            Val::F64(2.0_f64.to_bits())
+        );
+    }
+
+    #[test]
+    fn v2_weights_sample_prob_and_dual_reads_v1_int64() {
+        let t0 = 1_800_000_000_000i64;
+        let schema_v2 = Arc::new(Schema::new(vec![
+            Field::new("ts_ms", DataType::Int64, true),
+            Field::new("cmcd_sid", DataType::Utf8, true),
+            Field::new("cmcd_br", DataType::Float64, true),
+            Field::new("cmcd_tb", DataType::Float64, true),
+            Field::new("cmcd_bl", DataType::Float64, true),
+            Field::new("cmcd_bs", DataType::Boolean, true),
+            Field::new("cmcd_ot", DataType::Utf8, true),
+            Field::new("sample_prob", DataType::Float64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema_v2,
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(t0 + 1_000),
+                    Some(t0 + 2_000),
+                    Some(t0 + 3_000),
+                    Some(t0 + 4_000),
+                    Some(t0 + 5_000),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("s1"),
+                    Some("s2"),
+                    Some("s3"),
+                    Some("s4"),
+                    Some("s5"),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(1000.0),
+                    Some(2000.0),
+                    Some(500.0),
+                    Some(500.0),
+                    Some(500.0),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(2000.0),
+                    Some(4000.0),
+                    None,
+                    None,
+                    None,
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(3000.0),
+                    Some(1000.0),
+                    None,
+                    None,
+                    None,
+                ])),
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    Some(false),
+                    None,
+                    None,
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("v"),
+                    Some("v"),
+                    Some("v"),
+                    Some("v"),
+                    Some("v"),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(0.5),
+                    Some(0.25),
+                    Some(0.0),
+                    Some(f64::NAN),
+                    Some(1e-20),
+                ])),
+            ],
+        )
+        .unwrap();
+        let v2_bytes = write_cmcd_summary(&[&batch], 1_800_000_000).unwrap();
+        let kv_of = |data: &[u8]| -> BTreeMap<String, Option<String>> {
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::copy_from_slice(data))
+                .unwrap()
+                .metadata()
+                .file_metadata()
+                .key_value_metadata()
+                .unwrap()
+                .iter()
+                .map(|kv| (kv.key.clone(), kv.value.clone()))
+                .collect()
+        };
+        let kv = kv_of(&v2_bytes);
+        assert_eq!(
+            kv.get("flp_cmcd_summary").and_then(|v| v.as_deref()),
+            Some("2")
+        );
+        assert_eq!(
+            kv.get("flp_cmcd_summary_min_sample_prob")
+                .and_then(|v| v.as_deref()),
+            Some("0.25")
+        );
+        let rows = decode_summary_rows(&v2_bytes);
+        let bucket = &rows[&("bucket".into(), Some(t0), None)];
+        // Weights: 2 + 4 + 1 + 1 + 1 = 9
+        assert_eq!(bucket["reqs"], Val::F64(9.0_f64.to_bits()));
+        assert_eq!(bucket["rebuffer_events"], Val::F64(2.0_f64.to_bits()));
+        assert_eq!(bucket["br_n"], Val::F64(9.0_f64.to_bits()));
+        assert_eq!(bucket["br_sum"], Val::F64(11500.0_f64.to_bits()));
+        assert_eq!(bucket["bl_sum"], Val::F64(10000.0_f64.to_bits()));
+        assert_eq!(bucket["util_n"], Val::F64(6.0_f64.to_bits()));
+        assert_eq!(bucket["util_sum"], Val::F64(3.0_f64.to_bits()));
+        assert_eq!(
+            rows[&("totals".into(), None, Some("session".into()))]["reqs"],
+            Val::F64(5.0_f64.to_bits())
+        );
+
+        // Dual-read a synthetic v1 Int64 summary alongside v2 weighted summary.
+        let v1_fields: Vec<Field> = schema()
+            .fields()
+            .iter()
+            .map(|f| {
+                if f.name() == "reqs" || COUNT_SUMS.contains(&f.name().as_str()) {
+                    Field::new(f.name(), DataType::Int64, f.is_nullable())
+                } else {
+                    f.as_ref().clone()
+                }
+            })
+            .collect();
+        let v1_schema = Arc::new(Schema::new(v1_fields));
+        let v1_cols: Vec<ArrayRef> = v1_schema
+            .fields()
+            .iter()
+            .map(|f| match f.name().as_str() {
+                "kind" => Arc::new(StringArray::from(vec!["bucket", "totals"])) as ArrayRef,
+                "bucket" => Arc::new(Int64Array::from(vec![Some(t0), None])) as ArrayRef,
+                "key" => Arc::new(StringArray::from(vec![None, Some("session")])) as ArrayRef,
+                "truncated" => Arc::new(BooleanArray::from(vec![None, Some(false)])) as ArrayRef,
+                "reqs" => Arc::new(Int64Array::from(vec![Some(3), Some(7)])) as ArrayRef,
+                "br_n" => Arc::new(Int64Array::from(vec![Some(3), None])) as ArrayRef,
+                "br_sum" => Arc::new(Float64Array::from(vec![Some(300.0), None])) as ArrayRef,
+                _ => arrow_array::new_null_array(f.data_type(), 2),
+            })
+            .collect();
+        let v1_batch = RecordBatch::try_new(v1_schema.clone(), v1_cols).unwrap();
+        let v1_bytes = convert::encode_record_batch(
+            v1_schema,
+            &v1_batch,
+            vec![KeyValue::new("flp_cmcd_summary".into(), "1".to_string())],
+        )
+        .unwrap();
+
+        let merged = merge_windows(&[&v1_bytes, &v2_bytes]).unwrap();
+        let merged_kv = kv_of(&merged);
+        assert_eq!(
+            merged_kv.get("flp_cmcd_summary").and_then(|v| v.as_deref()),
+            Some("2")
+        );
+        assert_eq!(
+            merged_kv
+                .get("flp_cmcd_summary_min_sample_prob")
+                .and_then(|v| v.as_deref()),
+            Some("0.25")
+        );
+        let merged_rows = decode_summary_rows(&merged);
+        assert_eq!(
+            merged_rows[&("bucket".into(), Some(t0), None)]["reqs"],
+            Val::F64(12.0_f64.to_bits())
+        );
+        assert_eq!(
+            merged_rows[&("bucket".into(), Some(t0), None)]["br_sum"],
+            Val::F64(11800.0_f64.to_bits())
+        );
+        assert_eq!(
+            merged_rows[&("totals".into(), None, Some("session".into()))]["reqs"],
+            Val::F64(7.0_f64.to_bits())
         );
     }
 }

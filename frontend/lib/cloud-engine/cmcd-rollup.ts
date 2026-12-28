@@ -1,3 +1,4 @@
+import { parquetMetadata } from "hyparquet";
 import type { CmcdQueryParams } from "./cmcd";
 import { classifySessionDurationBucket, CMCD_SESSION_DURATION_BUCKETS, emptyCmcdAggregates, padCmcdTimeseries } from "./cmcd";
 import type { FileSource } from "./dashboard/engine";
@@ -34,6 +35,7 @@ export type CmcdRollupSource = Pick<FileSource, "fetchJson" | "fetchFile"> &
 type DecodedCmcdFile = {
   rows: number;
   columns: Map<string, ArrayLike<unknown>>;
+  minSampleProb: number;
 };
 
 const decodedCmcdFileCache = new Map<string, DecodedCmcdFile>();
@@ -463,6 +465,7 @@ async function cmcdFromFiles(
   const truncated = new Set<string>();
   const fileDimTotals: Array<Map<string, number>> = [];
   const fileStatusDimTotals: Array<{ sawStatusBucket: boolean; dims: Map<string, number> }> = [];
+  let minSampleProb = 1;
 
   await mapLimit(files, CMCD_FETCH_CONCURRENCY, async (file) => {
     const dims = new Map<string, number>();
@@ -480,12 +483,27 @@ async function cmcdFromFiles(
           expectedEtag: file.etag,
         });
       });
+      const metadata = parquetMetadata(bytes);
+      const rawMinProb = metadata.key_value_metadata?.find(
+        (entry) => entry.key === "flp_cmcd_summary_min_sample_prob",
+      )?.value;
+      const parsedMinProb = rawMinProb == null ? NaN : Number(rawMinProb);
+      const fileMinSampleProb =
+        Number.isFinite(parsedMinProb) && parsedMinProb > 0 && parsedMinProb <= 1
+          ? parsedMinProb
+          : 1;
       const parsed = await readColumns(bytes, ALL_COLS, true, {
+        metadata,
         binaryColumns: BINARY_COL_SET,
       });
-      decoded = { rows: parsed.rows, columns: parsed.columns };
+      decoded = {
+        rows: parsed.rows,
+        columns: parsed.columns,
+        minSampleProb: fileMinSampleProb,
+      };
       setCachedCmcdFile(cacheKey, decoded);
     }
+    minSampleProb = Math.min(minSampleProb, decoded.minSampleProb);
     const c = decoded.columns;
     const rowCount = decoded.rows;
     const kindCol = c.get("kind");
@@ -1061,11 +1079,15 @@ async function cmcdFromFiles(
     if (needStreamType) partialSections.push("stream_type_dist");
   }
 
+  const sampled = minSampleProb < 1;
   return {
     available,
     has_data: true,
     _approx: true,
-    _approx_note: "Throughput percentiles are reconstructed from rollup histograms.",
+    _approx_note: sampled
+      ? "Throughput percentiles are reconstructed from rollup histograms; counts and sums are inverse-probability estimates from sample_prob."
+      : "Throughput percentiles are reconstructed from rollup histograms.",
+    ...(sampled ? { sampling: { weighted: true, min_sample_prob: minSampleProb } } : {}),
     overview: {
       active_sessions: sessionsKnown ? activeSessions : null,
       peak_viewers: sessionsKnown ? peakViewers : null,

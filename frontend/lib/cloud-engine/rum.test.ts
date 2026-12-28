@@ -1508,4 +1508,83 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
     expect(fallbackEngine.executeSql).toHaveBeenCalledTimes(1);
     expect(fromFallback.total_beacons).toBe(7);
   });
+
+  it("supports v2 weighted summaries with min_sample_rate, load_sum_ms/load_count_w, and v1 fallback", async () => {
+    const T_H8 = Date.UTC(2027, 0, 15, 8, 0, 0);
+    const T_H9 = T_H8 + 3_600_000;
+    const hllBytes = (id: string) => {
+      const h = new Hll();
+      h.add(id);
+      return h.toBytes();
+    };
+    const v2Buf = parquetWriteBuffer({
+      columnData: [
+        { name: "kind", type: "STRING", data: ["metric", "vitals_total", "beacon", "page"] },
+        { name: "bucket", type: "INT64", data: [BigInt(T_H8), BigInt(T_H8), BigInt(T_H8), null] },
+        { name: "key", type: "STRING", data: ["LCP", null, "all", "/a"] },
+        { name: "count", type: "DOUBLE", data: [4, 4, null, 4] },
+        { name: "good", type: "DOUBLE", data: [4, null, null, null] },
+        { name: "poor", type: "DOUBLE", data: [0, null, null, 2] },
+        { name: "value_hist", type: "BYTE_ARRAY", data: [null, null, null, null] },
+        { name: "lcp_hist", type: "BYTE_ARRAY", data: [null, null, null, null] },
+        { name: "cls_hist", type: "BYTE_ARRAY", data: [null, null, null, null] },
+        { name: "inp_hist", type: "BYTE_ARRAY", data: [null, null, null, null] },
+        { name: "cid_hll", type: "BYTE_ARRAY", data: [null, hllBytes("c1"), hllBytes("r1"), null] },
+        { name: "msg_hll", type: "BYTE_ARRAY", data: [null, null, null, null] },
+        { name: "min_line", type: "INT64", data: [null, null, null, null] },
+        { name: "min_col", type: "INT64", data: [null, null, null, null] },
+        { name: "load_sum_ms", type: "DOUBLE", data: [null, null, null, 6000] },
+        { name: "load_count_w", type: "DOUBLE", data: [null, null, null, 2] },
+        { name: "last_ts", type: "INT64", data: [null, null, null, null] },
+        { name: "truncated", type: "BOOLEAN", data: [null, null, null, false] },
+      ],
+      kvMetadata: [
+        { key: "flp_rum_summary", value: "2" },
+        { key: "flp_rum_summary_weighted", value: "1" },
+        { key: "flp_rum_summary_min_sample_rate", value: "0.25" },
+      ],
+    });
+    const v1Buf = parquetWriteBuffer({
+      columnData: [
+        { name: "kind", type: "STRING", data: ["page"] },
+        { name: "bucket", type: "INT64", data: [null] },
+        { name: "key", type: "STRING", data: ["/a"] },
+        { name: "count", type: "INT64", data: [BigInt(1)] },
+        { name: "good", type: "INT64", data: [null] },
+        { name: "poor", type: "INT64", data: [BigInt(0)] },
+        { name: "min_line", type: "INT64", data: [BigInt(1_000_000)] },
+        { name: "min_col", type: "INT64", data: [BigInt(2)] },
+        { name: "truncated", type: "BOOLEAN", data: [false] },
+      ],
+      kvMetadata: [{ key: "flp_rum_summary", value: "1" }],
+    });
+    const v2Key = "processed/summary_bundle/rum/year=2027/month=01/day=15/hour_bundle=08-c1-n4-h0123456789abcdef.parquet";
+    const v1Key = "processed/summary_bundle/rum/year=2027/month=01/day=15/hour_bundle=09-c1-n1-h0123456789abcdef.parquet";
+    const source: RumRollupSource = {
+      async fetchJson() {
+        return {
+          files: [
+            { key: v2Key, kind: "hour", start: new Date(T_H8).toISOString(), end: new Date(T_H9).toISOString(), size: v2Buf.byteLength, rows: 4 },
+            { key: v1Key, kind: "hour", start: new Date(T_H9).toISOString(), end: new Date(T_H9 + 3_600_000).toISOString(), size: v1Buf.byteLength, rows: 1 },
+          ],
+          next_cursor: null,
+          complete: true,
+        };
+      },
+      async fetchFile(key) {
+        return { bytes: key === v2Key ? v2Buf : v1Buf, cached: false };
+      },
+    };
+    const wire = await queryRumWireFromRollup(source, { start_time: T_H8, end_time: T_H9 + 3_600_000 });
+    expect(wire).not.toBeNull();
+    expect(wire).toMatchObject({
+      _approx: true,
+      sampling: { weighted: true, min_sample_rate: 0.25 },
+      beacon_count: 1,
+      worst_pages: [{ path: "/a", views: 5, avg_load_time: 1.75 }],
+    });
+    expect((wire as { estimation_reasons?: string[] }).estimation_reasons).toContain(
+      "inverse-probability estimates from sampled RUM sessions",
+    );
+  });
 });

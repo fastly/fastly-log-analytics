@@ -21,7 +21,6 @@ import {
   type RumQueryParams,
 } from "./rum";
 
-const RUM_SUMMARY_VERSION = "1";
 const RUM_FETCH_CONCURRENCY = 16;
 const RESIDUAL_READ_CONCURRENCY = 6;
 /** Largest summed size of raw files to summarize here; past it, the raw scan answers the whole range. */
@@ -43,6 +42,8 @@ const TEXT_COLUMNS = [
   "poor",
   "min_line",
   "min_col",
+  "load_sum_ms",
+  "load_count_w",
   "last_ts",
   "truncated",
 ] as const;
@@ -66,7 +67,7 @@ export type RumMetricAgg = {
 export type RumPageAgg = {
   count: number;
   errors: number;
-  loadSumScaled: number;
+  loadSumMs: number;
   loadCount: number;
   lcp: Histogram | null;
   cls: Histogram | null;
@@ -98,7 +99,8 @@ export type RumSummary = {
   errorsCount: number;
   errorsCidHll: Hll | null;
   errorsMsgHll: Hll | null;
-  sampled: boolean;
+  sampledUnweighted: boolean;
+  minSampleRate: number;
   buckets: Map<number, RumBucketAgg>;
   metrics: Map<string, RumMetricAgg>;
   /** Some 5-minute metrics were dropped to fit the cap; summaries past it now keep metrics per hour instead. */
@@ -194,7 +196,8 @@ export function emptyRumSummary(): RumSummary {
     errorsCount: 0,
     errorsCidHll: null,
     errorsMsgHll: null,
-    sampled: false,
+    sampledUnweighted: false,
+    minSampleRate: 1,
     buckets: new Map(),
     metrics: new Map(),
     metricsTruncated: false,
@@ -272,17 +275,26 @@ export async function decodeRumSummary(
 ): Promise<RumSummary | null> {
   const beaconsOnly = options?.beaconsOnly === true;
   const metadata = parquetMetadata(buffer);
-  const version = metadata.key_value_metadata?.find(
-    (entry) => entry.key === "flp_rum_summary",
+  const kv = metadata.key_value_metadata;
+  const version = kv?.find((entry) => entry.key === "flp_rum_summary")?.value;
+  if (version !== "1" && version !== "2") return null;
+  const weighted = kv?.some(
+    (entry) => entry.key === "flp_rum_summary_weighted" && entry.value === "1",
+  ) ?? false;
+  const rawMinSampleRate = kv?.find(
+    (entry) => entry.key === "flp_rum_summary_min_sample_rate",
   )?.value;
-  if (version !== RUM_SUMMARY_VERSION) return null;
+  const parsedMinSampleRate = rawMinSampleRate == null ? NaN : Number(rawMinSampleRate);
 
   const [text, bin] = await Promise.all([
-    readColumns(buffer, beaconsOnly ? BEACON_TEXT_COLUMNS : TEXT_COLUMNS, true),
-    readColumns(buffer, beaconsOnly ? BEACON_BINARY_COLUMNS : BINARY_COLUMNS, false),
+    readColumns(buffer, beaconsOnly ? BEACON_TEXT_COLUMNS : TEXT_COLUMNS, true, { metadata }),
+    readColumns(buffer, beaconsOnly ? BEACON_BINARY_COLUMNS : BINARY_COLUMNS, false, { metadata }),
   ]);
 
   const out = emptyRumSummary();
+  if (Number.isFinite(parsedMinSampleRate) && parsedMinSampleRate > 0 && parsedMinSampleRate < 1) {
+    out.minSampleRate = parsedMinSampleRate;
+  }
   const kinds = text.columns.get("kind");
   const bucketsCol = text.columns.get("bucket");
   const keys = text.columns.get("key");
@@ -291,6 +303,8 @@ export async function decodeRumSummary(
   const poors = text.columns.get("poor");
   const minLines = text.columns.get("min_line");
   const minCols = text.columns.get("min_col");
+  const loadSumMsCol = text.columns.get("load_sum_ms");
+  const loadCountWCol = text.columns.get("load_count_w");
   const lastTsCol = text.columns.get("last_ts");
   const truncatedCol = text.columns.get("truncated");
 
@@ -353,12 +367,22 @@ export async function decodeRumSummary(
         const cls = readHist(clsHists, i);
         const inp = readHist(inpHists, i);
         const errs = num(poors?.[i]);
-        const loadSum = num(minLines?.[i]);
-        const loadCnt = num(minCols?.[i]);
+        const loadSum =
+          loadSumMsCol?.[i] != null
+            ? Number(loadSumMsCol[i])
+            : version === "1" && minLines?.[i] != null
+              ? Number(minLines[i]) / 1000
+              : 0;
+        const loadCnt =
+          loadCountWCol?.[i] != null
+            ? Number(loadCountWCol[i])
+            : version === "1" && minCols?.[i] != null
+              ? Number(minCols[i])
+              : 0;
         if (prev) {
           prev.count += num(counts?.[i]);
           prev.errors += errs;
-          prev.loadSumScaled += loadSum;
+          prev.loadSumMs += loadSum;
           prev.loadCount += loadCnt;
           prev.lcp = mergeHist(prev.lcp, lcp);
           prev.cls = mergeHist(prev.cls, cls);
@@ -367,7 +391,7 @@ export async function decodeRumSummary(
           out.pages.set(path, {
             count: num(counts?.[i]),
             errors: errs,
-            loadSumScaled: loadSum,
+            loadSumMs: loadSum,
             loadCount: loadCnt,
             lcp,
             cls,
@@ -402,7 +426,7 @@ export async function decodeRumSummary(
         break;
       }
       case "sampled": {
-        out.sampled = true;
+        if (!weighted) out.sampledUnweighted = true;
         break;
       }
       case "error": {
@@ -448,7 +472,8 @@ export function mergeRumSummaries(parts: readonly RumSummary[]): RumSummary {
     out.errorsCount += part.errorsCount;
     out.errorsCidHll = mergeHll(out.errorsCidHll, part.errorsCidHll);
     out.errorsMsgHll = mergeHll(out.errorsMsgHll, part.errorsMsgHll);
-    out.sampled ||= part.sampled;
+    out.sampledUnweighted ||= part.sampledUnweighted;
+    out.minSampleRate = Math.min(out.minSampleRate, part.minSampleRate);
     out.metricsTruncated ||= part.metricsTruncated;
     out.pagesTruncated ||= part.pagesTruncated;
     out.envsTruncated ||= part.envsTruncated;
@@ -477,7 +502,7 @@ export function mergeRumSummaries(parts: readonly RumSummary[]): RumSummary {
       if (prev) {
         prev.count += page.count;
         prev.errors += page.errors;
-        prev.loadSumScaled += page.loadSumScaled;
+        prev.loadSumMs += page.loadSumMs;
         prev.loadCount += page.loadCount;
         prev.lcp = mergeHist(prev.lcp, page.lcp);
         prev.cls = mergeHist(prev.cls, page.cls);
@@ -486,7 +511,7 @@ export function mergeRumSummaries(parts: readonly RumSummary[]): RumSummary {
         out.pages.set(path, {
           count: page.count,
           errors: page.errors,
-          loadSumScaled: page.loadSumScaled,
+          loadSumMs: page.loadSumMs,
           loadCount: page.loadCount,
           lcp: mergeHist(null, page.lcp),
           cls: mergeHist(null, page.cls),
@@ -920,7 +945,7 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
       // LCP and CLS histograms record one sample per pageview.
       const pageViews = Math.max(p.lcp?.count() ?? 0, p.cls?.count() ?? 0) || p.count;
       const denom = pageViews + p.errors;
-      const avg_load_time = p.loadCount > 0 ? secondsFromMs(p.loadSumScaled / 1_000 / p.loadCount) : null;
+      const avg_load_time = p.loadCount > 0 ? secondsFromMs(p.loadSumMs / p.loadCount) : null;
       return {
         path: decodePct(page_url),
         views: pageViews,
@@ -991,6 +1016,8 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
   if (summary.envsTruncated) approxReasons.push("truncated environment dimensions");
   if (worstPagesCapped) approxReasons.push("top-5 worst pages cap");
   if (errorsCapped) approxReasons.push("top-3 errors cap");
+  const sampled = summary.minSampleRate < 1;
+  if (sampled) approxReasons.push("inverse-probability estimates from sampled RUM sessions");
   const estimated = approxReasons.length > 0;
 
   return {
@@ -1005,6 +1032,7 @@ export function rumWireFromSummary(summary: RumSummary, params: RumQueryParams) 
           estimation_reasons: approxReasons,
         }
       : {}),
+    ...(sampled ? { sampling: { weighted: true, min_sample_rate: summary.minSampleRate } } : {}),
     beacon_count: totals.beacons,
     pageview_count: totals.pageviews,
     interaction_count: totals.interactions,
@@ -1328,7 +1356,7 @@ export async function queryRumWireFromRollup(
   options?: { rawManifest?: Manifest },
 ): Promise<ReturnType<typeof rumWireFromSummary> | null> {
   const merged = await loadMergedRumSummary(source, params, options);
-  if (!merged || merged.sampled) return null;
+  if (!merged || merged.sampledUnweighted) return null;
   return rumWireFromSummary(merged, params);
 }
 

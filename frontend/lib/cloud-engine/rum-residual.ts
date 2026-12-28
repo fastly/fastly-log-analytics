@@ -31,6 +31,15 @@ function text(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
+function sampleRateWeight(rate: unknown): [number, number] {
+  const sampleRate = toFiniteNumber(rate);
+  if (sampleRate !== null && sampleRate > 0 && sampleRate < 1) {
+    const weight = 1 / sampleRate;
+    if (Number.isFinite(weight)) return [sampleRate, weight];
+  }
+  return [1, 1];
+}
+
 /**
  * Adds raw RUM rows to a `RumSummary` exactly as `write_summary` in
  * `compute/cloud/src/ingest/rum_summary.rs` counts them, for the parts of a
@@ -53,11 +62,11 @@ export class RumRows {
       if (name === "ttlb") return;
       const metric = name.replace(/[a-z]+/g, (letters) => letters.toUpperCase());
       const bucket = this.bucket(ts);
-      this.noteSampling(cell("sample_rate"));
+      const w = this.noteSampling(cell("sample_rate"));
 
       const cid = text(cell("cid"));
-      this.out.vitalsCount++;
-      bucket.vitalsCount++;
+      this.out.vitalsCount += w;
+      bucket.vitalsCount += w;
       if (cid !== null) {
         this.addId((this.out.vitalsCidHll ??= new Hll()), cid);
         this.addId((bucket.vitalsCidHll ??= new Hll()), cid);
@@ -67,22 +76,22 @@ export class RumRows {
 
       const value = toFiniteNumber(cell("metric_value"));
       const scaled = value === null ? null : round(value * (metric === "CLS" ? 1_000_000 : 1_000));
-      for (const metrics of [this.out.metrics, bucket.metrics]) addMetric(metrics, metric, value, scaled);
+      for (const metrics of [this.out.metrics, bucket.metrics]) addMetric(metrics, metric, value, scaled, w);
 
       const page = this.page(text(cell("pathname")) ?? "/");
-      page.count++;
+      page.count += w;
       if (value !== null && scaled !== null) {
         if (metric === "LCP") (page.lcp ??= new Histogram()).add(scaled);
         else if (metric === "CLS") (page.cls ??= new Histogram()).add(scaled);
         else if (metric === "INP") (page.inp ??= new Histogram()).add(scaled);
         else if (metric === "PAGE_LOAD") {
-          page.loadSumScaled += round(Math.min(Math.max(value, 0), 1e12) * 1000);
-          page.loadCount++;
+          page.loadSumMs += Math.min(Math.max(value, 0), 1e12) * w;
+          page.loadCount += w;
         }
       }
       for (const dim of ["browser", "os", "device"] as const) {
         const label = text(cell(dim)) ?? "Unknown";
-        this.out.envs[dim].set(label, (this.out.envs[dim].get(label) ?? 0) + 1);
+        this.out.envs[dim].set(label, (this.out.envs[dim].get(label) ?? 0) + w);
       }
     });
   }
@@ -90,13 +99,13 @@ export class RumRows {
   async addErrors(file: ArrayBuffer): Promise<void> {
     await this.eachRow(file, RUM_ERROR_COLUMNS, (cell, ts) => {
       const bucket = this.bucket(ts);
-      this.noteSampling(cell("sample_rate"));
-      this.page(text(cell("pathname")) || "/").errors++;
+      const w = this.noteSampling(cell("sample_rate"));
+      this.page(text(cell("pathname")) || "/").errors += w;
 
       const cid = text(cell("cid"));
       this.addBeacon(bucket, ["all", "error"], text(cell("req_id")), cid, ts);
-      this.out.errorsCount++;
-      bucket.errorsCount++;
+      this.out.errorsCount += w;
+      bucket.errorsCount += w;
       if (cid !== null) {
         this.addId((this.out.errorsCidHll ??= new Hll()), cid);
         this.addId((bucket.errorsCidHll ??= new Hll()), cid);
@@ -113,7 +122,7 @@ export class RumRows {
         };
         this.out.errors.set(key, error);
       }
-      error.count++;
+      error.count += w;
       const line = toFiniteNumber(cell("error_line"));
       const col = toFiniteNumber(cell("error_col"));
       if (line !== null) error.minLine = Math.min(error.minLine ?? line, line);
@@ -137,9 +146,10 @@ export class RumRows {
     }
   }
 
-  private noteSampling(rate: unknown): void {
-    const sampleRate = toFiniteNumber(rate);
-    if (sampleRate !== null && sampleRate > 0 && sampleRate < 1) this.out.sampled = true;
+  private noteSampling(rate: unknown): number {
+    const [sampleRate, weight] = sampleRateWeight(rate);
+    if (sampleRate < 1) this.out.minSampleRate = Math.min(this.out.minSampleRate, sampleRate);
+    return weight;
   }
 
   private bucket(ts: number): RumBucketAgg {
@@ -157,7 +167,7 @@ export class RumRows {
   private page(path: string): RumPageAgg {
     let page = this.out.pages.get(path);
     if (!page) {
-      page = { count: 0, errors: 0, loadSumScaled: 0, loadCount: 0, lcp: null, cls: null, inp: null };
+      page = { count: 0, errors: 0, loadSumMs: 0, loadCount: 0, lcp: null, cls: null, inp: null };
       this.out.pages.set(path, page);
     }
     return page;
@@ -188,13 +198,19 @@ export class RumRows {
   }
 }
 
-function addMetric(metrics: Map<string, RumMetricAgg>, name: string, value: number | null, scaled: number | null): void {
+function addMetric(
+  metrics: Map<string, RumMetricAgg>,
+  name: string,
+  value: number | null,
+  scaled: number | null,
+  weight: number,
+): void {
   let metric = metrics.get(name);
   if (!metric) metrics.set(name, (metric = { count: 0, good: 0, poor: 0, hist: null }));
-  metric.count++;
+  metric.count += weight;
   if (value === null || scaled === null) return;
   const [good, poor] = BOUNDS[name] ?? DEFAULT_BOUNDS;
-  if (value <= good) metric.good++;
-  if (value > poor) metric.poor++;
+  if (value <= good) metric.good += weight;
+  if (value > poor) metric.poor += weight;
   (metric.hist ??= new Histogram()).add(scaled);
 }
