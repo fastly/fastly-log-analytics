@@ -185,8 +185,9 @@ def test_crawler_disparity_referrals_pushes_stem_match_into_prewhere_and_matches
         cand_bots_ge3_arr="['google', 'bing', 'gpt']",
         table="request_facts",
     )
+    assert "WITH ref_vals AS (" in sql
+    assert "ua_vals AS (" in sql
     pre, where = sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-    assert "AS _ref_stem" in pre
     assert "batch_id" not in pre
     assert "batch_id" in where or "high_scale_batch_publications" in where
 

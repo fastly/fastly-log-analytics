@@ -2730,7 +2730,7 @@ def test_remaining_insights_row_count_sampling_chdb_equivalence() -> None:
         ottfb_out = client.execute(ottfb_spec[0], {**params, **ottfb_spec[1]})
         assert len(ottfb_out) == 1 and float(ottfb_out[0]["ottfb_p95"]) == pytest.approx(250.0)
 
-        # batch_origin_perf
+        # batch_origin_perf (split overall + window-only url query)
         orig_exact_sql, _ = batches._build_origin_perf(
             {"origin_latency_spike"},
             present=set(ALL_FIELDS),
@@ -2745,8 +2745,16 @@ def test_remaining_insights_row_count_sampling_chdb_equivalence() -> None:
             filter_clause="",
             row_sample_stride=20,
         )
-        orig_exact_rows = {(int(r["g_url"]), r["w_url"]): r for r in client.execute(orig_exact_sql, params)}
-        orig_scaled_rows = {(int(r["g_url"]), r["w_url"]): r for r in client.execute(orig_scaled_sql, params)}
+        orig_urls_exact_sql, _ = batches._build_origin_perf_urls(filter_clause="", row_sample_stride=1)
+        orig_urls_scaled_sql, _ = batches._build_origin_perf_urls(filter_clause="", row_sample_stride=20)
+        orig_exact_rows = {
+            (int(r["g_url"]), r["w_url"]): r
+            for r in client.execute(orig_exact_sql, params) + client.execute(orig_urls_exact_sql, params)
+        }
+        orig_scaled_rows = {
+            (int(r["g_url"]), r["w_url"]): r
+            for r in client.execute(orig_scaled_sql, params) + client.execute(orig_urls_scaled_sql, params)
+        }
         assert set(orig_exact_rows) == {(1, "")}
         assert set(orig_scaled_rows) == {(1, ""), (0, "/orig"), (0, "/lat"), (0, "/item")}
         assert int(orig_scaled_rows[(1, "")]["w_reqs"]) == 140
@@ -3327,19 +3335,19 @@ def test_beaconing_prefilters_candidates_and_ip_outlier_guards_empty_and_2000_li
         assert b_sql.count("FROM base") == 1
         assert "n_events >= 13 AND span_s >= 12 AND length(gaps_arr) >= 12" in b_sql
 
-    assert _IP_OUTLIER_CANDIDATE_LIMIT == 2000
+    assert _IP_OUTLIER_CANDIDATE_LIMIT == 20000
     cand_sql = _build_ip_outlier_candidates(
         {"request_size_anomaly", "connection_abuse"},
         present={"ip", "req_header_bytes", "conn_requests"},
         rollup_span=None,
         filter_clause="",
     )
-    assert "LIMIT 2001" in cand_sql
+    assert "LIMIT 20001" in cand_sql
     ip_batch = next(b for b in DETECTION_BATCHES if b.name == "ip_outlier")
     assert ip_batch.parse_candidates is not None
-    at_limit = [{"k": f"198.51.100.{i}"} for i in range(2000)]
-    above_limit = [{"k": f"198.51.100.{i}"} for i in range(2001)]
-    assert len(ip_batch.parse_candidates({"request_size_anomaly"}, at_limit)["ip"]) == 2000  # type: ignore[index,arg-type]
+    at_limit = [{"k": f"198.51.100.{i}"} for i in range(20000)]
+    above_limit = [{"k": f"198.51.100.{i}"} for i in range(20001)]
+    assert len(ip_batch.parse_candidates({"request_size_anomaly"}, at_limit)["ip"]) == 20000  # type: ignore[index,arg-type]
     assert ip_batch.parse_candidates({"request_size_anomaly"}, above_limit) == {"ip": None}
 
     empty_sql, _ = _build_ip_outlier(
@@ -3791,9 +3799,11 @@ def test_r23_hs_insight_tier2_sql_shape() -> None:
     )
     assert "round(w_p95, 1) AS url_p95_ms" in orig_sql
     assert orig_sql.count("quantileTDigestIf(0.95)(ottfb, is_w)") == 1
-    assert "UNION ALL" in orig_sql
-    assert "ORDER BY url_p95_ms DESC LIMIT 10" in orig_sql
-    assert orig_sql.endswith("ORDER BY g_url DESC, url_p95_ms DESC LIMIT 11")
+    assert "UNION ALL" not in orig_sql
+    assert "url AS url" not in orig_sql and "AS url," not in orig_sql
+    orig_urls_sql, _ = batches._build_origin_perf_urls(filter_clause="")
+    assert "ORDER BY url_p95_ms DESC LIMIT 10" in orig_urls_sql
+    assert "oconnect_ms" not in orig_urls_sql
 
     guarded_gaps = (
         "if(n_events >= 13, arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2), "
@@ -3855,7 +3865,7 @@ def test_r23_hs_insight_tier2_sql_shape() -> None:
     assert "AS _chrome_ver) != '' AND toInt32OrZero(_chrome_ver) < 131" in stale_pre
     assert "multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider'])" in stale_where
     assert "by_ua AS (" in stale_sql
-    assert "IN (SELECT extract(custom_fields['ua']" not in stale_sql
+    assert "_chrome_ver IN (SELECT extract(custom_fields['ua']" in stale_sql
     assert "chrome_version != ''" not in stale_where
     assert "toInt32OrZero(chrome_version)" not in stale_where
 
@@ -4652,10 +4662,9 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         else:
             assert "custom_fields['rtt_var']" not in comb_sql and "custom_fields['retrans']" not in comb_sql
         assert "quantileTDigest" not in comb_sql
-        assert "quantileIf(0.50)(tcp_rtt, is_amp)" in comb_sql
-        assert "quantileIf(0.50)(delivery_rate, is_mdd)" in comb_sql
-        assert "tcp_rtt > 0" not in comb_sql.split("quantileIf(0.50)(tcp_rtt", 1)[1].split(")", 1)[0]
-        assert "delivery_rate > 0" not in comb_sql.split("quantileIf(0.50)(delivery_rate", 1)[1].split(")", 1)[0]
+        assert "quantileIf(0.50)" not in comb_sql
+        assert "amp_b_le" in comb_sql
+        assert "mdd_b_ge" in comb_sql
         assert "arrayZip(" in comb_sql
         assert "event_timestamp < {window_start:DateTime64(3)}" in comb_sql
         if flag == "true":
@@ -4668,6 +4677,19 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
             assert "batch_id" not in comb_pre and (
                 "batch_id" in comb_where or "high_scale_batch_publications" in comb_where
             )
+    amp_fin, mdd_fin = batches._network_asn_finalists(
+        {
+            "combined": [
+                {"d": 1, "asn_str": "7922", "metro": "501", "amp_b_le": 30, "b_total": 60},
+                {"d": 2, "asn_str": "", "metro": "502", "mdd_b_ge": 35, "b_total": 60},
+            ]
+        }
+    )
+    assert amp_fin == [("7922", "501")] and mdd_fin == ["502"]
+    fin_spec = batches._build_network_asn_finalists(
+        amp_fin, mdd_fin, filter_clause="", baseline_hours=168.0, baseline_start=b_start, window_start=w_start
+    )
+    assert fin_spec is not None and "quantileIf(0.50)(tcp_rtt, is_amp)" in fin_spec[0]
     merged_nasn = _merge_network_asn_phase2(
         win_nasn,
         {

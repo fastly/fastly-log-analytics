@@ -2836,18 +2836,52 @@ def _evaluate(
                         fin_merged = {**query_params, **fin_cand_params}
                         fin_sql = rewrite_materialized_cf(fin_sql, fin_merged, use_cf=use_cf, table=table)
                         fin_rows = trace.run(
-                            "batch_ip_outlier",
+                            "batch_ip_outlier_finalists",
                             lambda: _exec(fin_sql, fin_merged),
                             source="fact",
                         )
                         return _finish(_merge_ip_outlier_phase3(cand_rows, fin_rows, rs_fin, ca_fin)), None
+                    if (
+                        batch.name == "url_perf"
+                        and any("l_w_p95" in r and "l_w_total" in r for r in cand_rows)
+                        and isinstance(parsed.get("url"), list)
+                        and window_start is not None
+                        and baseline_hours > 0
+                    ):
+                        from .batches import _build_url_perf_baseline, _merge_url_perf_phase2
+
+                        url_b_spec = _build_url_perf_baseline(
+                            active_ids,
+                            parsed,
+                            filter_clause=filter_clause,
+                            baseline_hours=baseline_hours,
+                            baseline_start=baseline_start,
+                            window_start=window_start,
+                            baseline_sample_plan=baseline_sample_plan,
+                        )
+                        if url_b_spec is None:
+                            return _finish([]), None
+                        url_b_sql, url_b_params = url_b_spec
+                        url_b_merged = {**query_params, **url_b_params}
+                        url_b_sql = rewrite_materialized_cf(url_b_sql, url_b_merged, use_cf=use_cf, table=table)
+                        url_b_rows = trace.run(
+                            "batch_url_perf_baseline",
+                            lambda: _exec(url_b_sql, url_b_merged),
+                            source="fact",
+                        )
+                        return _finish(_merge_url_perf_phase2(cand_rows, url_b_rows)), None
                     if (
                         batch.name == "network_asn"
                         and any("w_total" in r for r in cand_rows)
                         and window_start is not None
                         and baseline_hours > 0
                     ):
-                        from .batches import _build_network_asn_phase2_specs, _merge_network_asn_phase2
+                        from .batches import (
+                            _build_network_asn_finalists,
+                            _build_network_asn_phase2_specs,
+                            _merge_network_asn_phase2,
+                            _network_asn_finalists,
+                        )
 
                         phase2_specs, overflow_ids = _build_network_asn_phase2_specs(
                             active_ids,
@@ -2871,6 +2905,33 @@ def _evaluate(
                             base_by_det[det_id] = trace.run(
                                 nasn_tags[det_id], lambda: _exec(b_sql, b_merged), source="fact"
                             )
+                        amp_fin, mdd_fin = _network_asn_finalists(base_by_det)
+                        if amp_fin or mdd_fin:
+                            fin_spec = _build_network_asn_finalists(
+                                amp_fin,
+                                mdd_fin,
+                                filter_clause=filter_clause,
+                                baseline_hours=baseline_hours,
+                                baseline_start=baseline_start,
+                                window_start=window_start,
+                                baseline_sample_plan=baseline_sample_plan,
+                            )
+                            if fin_spec is not None:
+                                fin_sql, fin_params = fin_spec
+                                fin_merged = {**query_params, **fin_params}
+                                fin_sql = rewrite_materialized_cf(fin_sql, fin_merged, use_cf=use_cf, table=table)
+                                fin_rows = trace.run(
+                                    "batch_network_asn_finalists",
+                                    lambda: _exec(fin_sql, fin_merged),
+                                    source="fact",
+                                )
+                                base_by_det = {
+                                    "network_asn_health": (
+                                        [r for r in base_by_det.get("combined", []) if int(r.get("d") or 0) == 0]
+                                        + base_by_det.get("network_asn_health", [])
+                                    ),
+                                    "combined": fin_rows,
+                                }
                         merged_rows = _merge_network_asn_phase2(cand_rows, base_by_det)
                         if overflow_ids:
                             ov_params: dict[str, Any] = {}
@@ -2898,6 +2959,28 @@ def _evaluate(
                     raw_rows = trace.run(
                         f"batch_{batch.name}", lambda: _exec(built_sql, merged_params), source=built_source
                     )
+                    if raw_rows and batch.name == "origin_perf" and "origin_latency_spike" in active_ids:
+                        overall_row = next((r for r in raw_rows if int(r.get("g_url") or 0) == 1), None)
+                        if overall_row is not None:
+                            o_w = overall_row.get("w_p95")
+                            o_b = overall_row.get("b_p95")
+                            if o_w is not None and o_b is not None and float(o_w) > float(o_b) * 2:
+                                from .batches import _build_origin_perf_urls
+
+                                u_sql, u_src = _build_origin_perf_urls(
+                                    filter_clause=filter_clause,
+                                    window_hours=window_hours,
+                                    window_start=window_start,
+                                    window_end=now,
+                                    row_sample_stride=row_sample_stride,
+                                )
+                                u_sql = rewrite_materialized_cf(u_sql, query_params, use_cf=use_cf, table=table)
+                                url_rows = trace.run(
+                                    "batch_origin_perf_urls",
+                                    lambda: _exec(u_sql, query_params),
+                                    source=u_src,
+                                )
+                                raw_rows = [*raw_rows, *url_rows]
                     if (
                         raw_rows
                         and batch.name == "ip_abuse"
