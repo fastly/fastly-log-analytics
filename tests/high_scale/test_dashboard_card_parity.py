@@ -1200,21 +1200,45 @@ def test_partial_minute_window_splits_interior_aggregates_and_edge_facts() -> No
                 {"chart_bucket": datetime(2026, 9, 14, 1, 0, tzinfo=UTC), "value": 200},
                 {"chart_bucket": datetime(2026, 9, 14, 2, 0, tzinfo=UTC), "value": 50},
             ]
+        if "request_aggregates_1h_v2" in sql:
+            return []
         if "FROM request_aggregates" in sql:
             assert params["start"] == datetime(2026, 9, 14, 0, 1, tzinfo=UTC)
             assert params["end"] == datetime(2026, 9, 14, 2, 0, tzinfo=UTC)
             dims = [str(v) for k, v in params.items() if k.startswith(("dim_", "mdim_", "hdim_"))]
             rows: list[dict[str, Any]] = []
             if "cache" in dims:
-                rows.append({"dimension": "cache", "value": "HIT", "aggregate_count": 350, "dim_total": 350})
+                rows.append(
+                    {"dimension": "cache", "value": "HIT", "aggregate_count": 350, "dim_total": 350, "total_count": 350}
+                )
             if "country" in dims:
-                rows.append({"dimension": "country", "value": "US", "aggregate_count": 300, "dim_total": 350})
-                rows.append({"dimension": "country", "value": "", "aggregate_count": 50, "dim_total": 350})
+                rows.append(
+                    {
+                        "dimension": "country",
+                        "value": "US",
+                        "aggregate_count": 300,
+                        "dim_total": 350,
+                        "total_count": 350,
+                    }
+                )
+                rows.append(
+                    {"dimension": "country", "value": "", "aggregate_count": 50, "dim_total": 350, "total_count": 350}
+                )
             if "url" in dims:
                 # /u10 sits at rank 11 in interior (count 10) and jumps into top 10 once edge adds 50
                 for i in range(10):
-                    rows.append({"dimension": "url", "value": f"/u{i}", "aggregate_count": 30 - i, "dim_total": 350})
-                rows.append({"dimension": "url", "value": "/u10", "aggregate_count": 10, "dim_total": 350})
+                    rows.append(
+                        {
+                            "dimension": "url",
+                            "value": f"/u{i}",
+                            "aggregate_count": 30 - i,
+                            "dim_total": 350,
+                            "total_count": 350,
+                        }
+                    )
+                rows.append(
+                    {"dimension": "url", "value": "/u10", "aggregate_count": 10, "dim_total": 350, "total_count": 350}
+                )
             return rows
         if "FROM request_facts" in sql and "approx_top_kIf" in sql:
             assert params["edge_0_s"] == datetime(2026, 9, 14, 0, 0, 15, tzinfo=UTC)
@@ -1710,6 +1734,8 @@ def test_field_values_partial_minute_splits_rollup_and_edge_facts(monkeypatch: p
 
     def _handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         seen.append((sql, dict(params)))
+        if "request_aggregates_1h_v2" in sql:
+            return []
         if "FROM request_aggregates" in sql:
             assert params["start"] == datetime(2026, 9, 14, 0, 1, tzinfo=UTC)
             assert params["end"] == datetime(2026, 9, 14, 2, 0, tzinfo=UTC)
@@ -2028,9 +2054,26 @@ def test_aggregates_batch_splits_client_ip_with_grouping_sets_on_chdb(monkeypatc
 
     monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
     b_vis, b_pend = str(UUID(int=201)), str(UUID(int=202))
+    wm_ip = ServingWatermark(
+        service_id="svc-ip",
+        domain="request",
+        owner_epoch=1,
+        coverage_start=datetime(2026, 12, 28, tzinfo=UTC),
+        coverage_end=datetime(2026, 12, 29, tzinfo=UTC),
+        last_accepted_cursor=None,
+        last_archived_event_id=None,
+        last_visible_event_id=None,
+        exact=True,
+    )
     session = chdb.Session()
     try:
-        for tbl in ("high_scale_batch_publications", "request_aggregates_v2"):
+        for tbl in (
+            "high_scale_batch_publications",
+            "request_aggregates_v2",
+            "request_aggregates_1h_v2",
+            "request_aggregates_1h_v2_marker",
+            "request_aggregates_1h_v2_dirty",
+        ):
             session.query(f"DROP TABLE IF EXISTS {tbl}")
         session.query(
             "CREATE TABLE high_scale_batch_publications ("
@@ -2090,37 +2133,162 @@ def test_aggregates_batch_splits_client_ip_with_grouping_sets_on_chdb(monkeypatc
             service_id="svc-ip",
             client=_ChdbRealLikeClient(),
             cursor_secret=b"secret",
-            request_watermark=_watermark(),
+            request_watermark=wm_ip,
         )
+        # 1. Sub-hour window hits _query_client_ip_aggregate with PREWHERE, no GROUPING SETS, and exact fallback.
         out = hs_dashboard._aggregates_batch(
             svc,
-            start_time="2026-12-28T05:00:00+00:00",
-            end_time="2026-12-28T06:00:00+00:00",
+            start_time="2026-12-28T05:05:00+00:00",
+            end_time="2026-12-28T05:55:00+00:00",
             fields=["ip", "url"],
-            watermark=_watermark(),
+            watermark=wm_ip,
             limits={"ip": 2},
         )
         assert other_dims_seen == [["url"]]
-        assert len(seen_sql) == 1
-        assert "GROUP BY GROUPING SETS ((value), ())" in seen_sql[0]
-        assert "LIMIT 2 BY _g" in seen_sql[0]
+        assert all("GROUPING SETS" not in q for q in seen_sql)
+        assert all("PREWHERE service_id=" in q and "dimension='client_ip'" in q for q in seen_sql)
+        assert any("uniqExact((bucket_start, batch_id)) AS n_slices" in q for q in seen_sql)
         # Exact total includes 3.3.3.3 (4) even with limit=2, and excludes pending batch (99).
         assert out["ip"].request_count == 25
         assert out["ip"].top_values == (("1.1.1.1", 12), ("2.2.2.2", 9))
         assert out["url"].top_values == (("/home", 25),)
 
-        # Empty service returns 0 total and empty top_values cleanly.
+        # 2. Empty service returns 0 total and empty top_values cleanly without a fallback scan.
+        seen_sql.clear()
         empty_resp = hs_dashboard._query_client_ip_aggregate(
             _ChdbRealLikeClient(),
             service_id="svc-none",
             start=None,
             end=None,
-            watermark=_watermark(),
+            watermark=wm_ip,
             limit=2,
         )
         assert empty_resp.request_count == 0
         assert empty_resp.top_values == ()
+        assert len(seen_sql) == 2
+
+        # 3. Heavy hitters trigger exact 2-pass pigeonhole on request_aggregates_v2 (tail IPs excluded from Pass 2).
+        b_heavy = str(UUID(int=203))
+        session.query(
+            f"INSERT INTO high_scale_batch_publications VALUES ('{b_heavy}', 'svc-ph', 'request_aggregate', '1', 'visible', 1)"
+        )
+        session.query(
+            "INSERT INTO request_aggregates_v2 "
+            "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
+            f"('svc-ph', '2026-12-28 05:10:00', 'client_ip', '10.0.0.1', 500, '{b_heavy}', 'visible'), "
+            f"('svc-ph', '2026-12-28 05:20:00', 'client_ip', '10.0.0.1', 50, '{b_heavy}', 'visible'), "
+            f"('svc-ph', '2026-12-28 05:10:00', 'client_ip', '10.0.0.2', 400, '{b_heavy}', 'visible'), "
+            f"('svc-ph', '2026-12-28 05:20:00', 'client_ip', '10.0.0.2', 90, '{b_heavy}', 'visible'), "
+            f"('svc-ph', '2026-12-28 05:10:00', 'client_ip', '10.0.0.3', 10, '{b_heavy}', 'visible'), "
+            f"('svc-ph', '2026-12-28 05:20:00', 'client_ip', '10.0.0.4', 20, '{b_heavy}', 'visible')"
+        )
+        seen_sql.clear()
+        ph_resp = hs_dashboard._query_client_ip_aggregate(
+            _ChdbRealLikeClient(),
+            service_id="svc-ph",
+            start=datetime(2026, 12, 28, 5, 5, tzinfo=UTC),
+            end=datetime(2026, 12, 28, 5, 55, tzinfo=UTC),
+            watermark=wm_ip,
+            limit=2,
+        )
+        assert ph_resp.request_count == 1070
+        assert ph_resp.top_values == (("10.0.0.1", 550), ("10.0.0.2", 490))
+        assert all("GROUPING SETS" not in q for q in seen_sql)
+        pass2_sqls = [q for q in seen_sql if "value IN (" in q]
+        assert len(pass2_sqls) == 1
+        assert "10.0.0.3" not in pass2_sqls[0] and "10.0.0.4" not in pass2_sqls[0]
+        assert len(seen_sql) == 3
+
+        # 3b. If seen_slices > n_slices (duplicate row in one slice), pigeonhole falls back to exact GROUP BY value.
+        b_dup = str(UUID(int=204))
+        session.query(
+            f"INSERT INTO high_scale_batch_publications VALUES ('{b_dup}', 'svc-dup', 'request_aggregate', '1', 'visible', 1)"
+        )
+        session.query(
+            "INSERT INTO request_aggregates_v2 "
+            "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
+            f"('svc-dup', '2026-12-28 05:10:00', 'client_ip', '10.0.0.1', 500, '{b_dup}', 'visible'), "
+            f"('svc-dup', '2026-12-28 05:10:00', 'client_ip', '10.0.0.1', 500, '{b_dup}', 'visible'), "
+            f"('svc-dup', '2026-12-28 05:10:00', 'client_ip', '10.0.0.2', 400, '{b_dup}', 'visible'), "
+            f"('svc-dup', '2026-12-28 05:10:00', 'client_ip', '10.0.0.3', 10, '{b_dup}', 'visible')"
+        )
+        seen_sql.clear()
+        dup_resp = hs_dashboard._query_client_ip_aggregate(
+            _ChdbRealLikeClient(),
+            service_id="svc-dup",
+            start=datetime(2026, 12, 28, 5, 5, tzinfo=UTC),
+            end=datetime(2026, 12, 28, 5, 55, tzinfo=UTC),
+            watermark=wm_ip,
+            limit=2,
+        )
+        assert dup_resp.request_count == 1410
+        assert dup_resp.top_values == (("10.0.0.1", 1000), ("10.0.0.2", 400))
+        assert any("GROUP BY value ORDER BY aggregate_count DESC" in q for q in seen_sql)
+
+        # 4. Aligned sealed 1h and 90m windows route through request_aggregates_1h_v2 + pigeonhole with exact edge tail.
+        session.query(
+            "CREATE TABLE request_aggregates_1h_v2 ("
+            "service_id LowCardinality(String), bucket_start DateTime('UTC'), "
+            "dimension LowCardinality(String), value String, request_count UInt64, "
+            "w_request_count Float64 DEFAULT 0, generation UInt64"
+            ") ENGINE = MergeTree ORDER BY (service_id, dimension, bucket_start, value, generation)"
+        )
+        session.query(
+            "CREATE TABLE request_aggregates_1h_v2_marker ("
+            "service_id LowCardinality(String), bucket_start DateTime('UTC'), "
+            "generation UInt64, built_at UInt64"
+            ") ENGINE = MergeTree ORDER BY (service_id, bucket_start, generation)"
+        )
+        session.query(
+            "CREATE TABLE request_aggregates_1h_v2_dirty ("
+            "service_id LowCardinality(String), bucket_start DateTime('UTC'), "
+            "dirty_at UInt64"
+            ") ENGINE = MergeTree ORDER BY (service_id, bucket_start)"
+        )
+        session.query(
+            "INSERT INTO request_aggregates_1h_v2 VALUES "
+            "('svc-ip', '2026-12-28 05:00:00', 'client_ip', '20.0.0.1', 500, 0, 1), "
+            "('svc-ip', '2026-12-28 05:00:00', 'client_ip', '20.0.0.2', 350, 0, 1), "
+            "('svc-ip', '2026-12-28 05:00:00', 'client_ip', '20.0.0.3', 15, 0, 1)"
+        )
+        session.query("INSERT INTO request_aggregates_1h_v2_marker VALUES ('svc-ip', '2026-12-28 05:00:00', 1, 100)")
+        session.query(
+            "INSERT INTO request_aggregates_v2 "
+            "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
+            f"('svc-ip', '2026-12-28 06:10:00', 'client_ip', '20.0.0.2', 200, '{b_vis}', 'visible')"
+        )
+        seen_sql.clear()
+        out_1h = hs_dashboard._aggregates_batch(
+            svc,
+            start_time="2026-12-28T05:00:00+00:00",
+            end_time="2026-12-28T06:00:00+00:00",
+            fields=["ip"],
+            watermark=wm_ip,
+            limits={"ip": 2},
+        )
+        assert out_1h["ip"].request_count == 865
+        assert out_1h["ip"].top_values == (("20.0.0.1", 500), ("20.0.0.2", 350))
+        assert any("FROM request_aggregates_1h_v2" in q and "ph_seed" in q for q in seen_sql)
+
+        seen_sql.clear()
+        out_90m = hs_dashboard._aggregates_batch(
+            svc,
+            start_time="2026-12-28T05:00:00+00:00",
+            end_time="2026-12-28T06:30:00+00:00",
+            fields=["ip"],
+            watermark=wm_ip,
+            limits={"ip": 2},
+        )
+        assert out_90m["ip"].request_count == 1065
+        assert out_90m["ip"].top_values == (("20.0.0.2", 550), ("20.0.0.1", 500))
+        assert any("FROM request_aggregates_1h_v2" in q and "ph_seed" in q for q in seen_sql)
     finally:
-        for tbl in ("high_scale_batch_publications", "request_aggregates_v2"):
+        for tbl in (
+            "high_scale_batch_publications",
+            "request_aggregates_v2",
+            "request_aggregates_1h_v2",
+            "request_aggregates_1h_v2_marker",
+            "request_aggregates_1h_v2_dirty",
+        ):
             session.query(f"DROP TABLE IF EXISTS {tbl}")
         session.close()

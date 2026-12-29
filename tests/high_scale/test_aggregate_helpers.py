@@ -133,6 +133,15 @@ def test_can_use_hourly_rollup_and_edge_time_clause() -> None:
 
     assert aq.can_use_hourly_rollup(client, "cmcd", st, et) is None
     assert aq.can_use_hourly_rollup(client, "request", st, st + timedelta(minutes=90)) is None
+    assert aq.can_use_hourly_rollup(client, "request", st, st + timedelta(minutes=60)) is None
+    assert aq.can_use_hourly_rollup(client, "request", exact_st, exact_st + timedelta(hours=1)) == (
+        exact_st,
+        exact_st + timedelta(hours=1),
+    )
+    assert aq.can_use_hourly_rollup(client, "request", exact_st, exact_st + timedelta(minutes=90)) == (
+        exact_st,
+        exact_st + timedelta(hours=1),
+    )
     six_h = aq.can_use_hourly_rollup(client, "request", st, st + timedelta(hours=6))
     assert six_h == (
         datetime(2026, 11, 17, 11, 0, 0, tzinfo=UTC),
@@ -223,9 +232,24 @@ def test_batch_aggregates_splits_heavy_url_ua_dims_on_hourly_and_minute_paths() 
         end=et_1h,
         watermark=_wm(),
     )
-    assert res_1h["status"].request_count == 20
-    assert res_1h["url"].top_values == (("/products/1", 12),)
-    assert res_1h["client_ip"].top_values == (("1.2.3.4", 8),)
+    assert res_1h["status"].request_count == 100
+    assert any("request_aggregates_1h_v2" in sql for sql, _ in calls)
+
+    calls.clear()
+    st_30m = datetime(2026, 11, 17, 15, 15, 0, tzinfo=UTC)
+    et_30m = datetime(2026, 11, 17, 15, 45, 0, tzinfo=UTC)
+    res_30m = aq.query_clickhouse_aggregates_batch(
+        client,
+        service_id="svc-1",
+        domain="request",
+        dimensions=["status", "url", "client_ip"],
+        start=st_30m,
+        end=et_30m,
+        watermark=_wm(),
+    )
+    assert res_30m["status"].request_count == 20
+    assert res_30m["url"].top_values == (("/products/1", 12),)
+    assert res_30m["client_ip"].top_values == (("1.2.3.4", 8),)
     assert len(calls) == 2
     assert any("GROUP BY value" in sql and "url" in p.values() for sql, p in calls)
 

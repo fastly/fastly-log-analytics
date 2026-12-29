@@ -36,6 +36,7 @@ from backend.high_scale._common import (
     _VIRTUAL_CSV_COLUMNS,
     REQUEST_FACTS_V2_CLIENT_IP_SQL,
     _column,
+    clickhouse_string_literal,
     coerce_dashboard_card_value,
     event_time_order,
     is_plain_request_dimension,
@@ -53,6 +54,9 @@ from backend.high_scale._common import (
 )
 from backend.high_scale.aggregate_query import (
     _CLEAN_PAIRS_REF,
+    _CLIENT_IP_PIGEONHOLE_CHUNK_SIZE,
+    _CLIENT_IP_PIGEONHOLE_MAX_CANDIDATES,
+    _CLIENT_IP_PIGEONHOLE_SEED,
     AggregateRequest,
     AggregateResponse,
     _aggregate_response,
@@ -96,6 +100,7 @@ import concurrent.futures
 import contextvars
 import copy
 import logging
+import math
 import os
 import threading
 from functools import partial
@@ -2052,6 +2057,73 @@ def _filtered_aggregates(
         _finish_ua_sink(None)
 
 
+def _client_ip_pigeonhole_top_values(
+    client: Any,
+    *,
+    table: str,
+    prewhere_sql: str,
+    fence: str,
+    params: dict[str, Any],
+    total_count_f: float,
+    n_slices: int,
+    pass1_rows: list[dict[str, Any]],
+    row_limit: int,
+) -> list[tuple[str, int]] | None:
+    if not math.isfinite(total_count_f) or total_count_f < 0 or n_slices <= 0:
+        return None
+    seed = float(_CLIENT_IP_PIGEONHOLE_SEED)
+    obs_by_val: dict[str, tuple[float, int]] = {}
+    for row in pass1_rows:
+        val = str(row["value"])
+        obs = float(row.get("observed_w") or 0.0)
+        seen_cnt = int(row.get("seen_slices") or 0)
+        if val in obs_by_val or not math.isfinite(obs) or obs < 0 or seen_cnt < 0 or seen_cnt > n_slices:
+            return None
+        obs_by_val[val] = (obs, seen_cnt)
+    if len(obs_by_val) < row_limit:
+        return None
+    lbs = sorted((obs for obs, _ in obs_by_val.values()), reverse=True)
+    threshold = lbs[row_limit - 1]
+    tol = max(1e-6, 1e-9 * max(abs(threshold), 1.0))
+    if seed * n_slices >= threshold - tol:
+        return None
+    candidates = [
+        v for v, (obs, seen_cnt) in obs_by_val.items() if obs + seed * (n_slices - seen_cnt) >= threshold - tol
+    ]
+    if len(candidates) < row_limit or len(candidates) > _CLIENT_IP_PIGEONHOLE_MAX_CANDIDATES:
+        return None
+    if any("\x00" in v or "\n" in v or "\r" in v for v in candidates):
+        return None
+    exact_by_val = {v: obs_by_val[v][0] for v in candidates if obs_by_val[v][1] == n_slices}
+    need_exact = [v for v in candidates if obs_by_val[v][1] < n_slices]
+    if need_exact:
+        try:
+            for i in range(0, len(need_exact), _CLIENT_IP_PIGEONHOLE_CHUNK_SIZE):
+                literals = ", ".join(
+                    clickhouse_string_literal(v) for v in need_exact[i : i + _CLIENT_IP_PIGEONHOLE_CHUNK_SIZE]
+                )
+                pass2_sql = (
+                    f"SELECT value, sum({_REQUEST_AGG_WEIGHT}) AS exact_w "
+                    f"FROM {table} PREWHERE {prewhere_sql} "
+                    f"WHERE {fence} AND value IN ({literals}) GROUP BY value"
+                )
+                for row in client.execute(pass2_sql, params):
+                    ew = float(row.get("exact_w") or 0.0)
+                    if not math.isfinite(ew) or ew < 0:
+                        return None
+                    val = str(row["value"])
+                    exact_by_val[val] = exact_by_val.get(val, 0.0) + ew
+        except ClickHouseError as exc:
+            if _is_clickhouse_timeout(exc):
+                raise
+            return None
+    ranked = sorted(
+        ((exact_by_val.get(v, 0.0), v) for v in candidates),
+        key=lambda item: (-item[0], item[1]),
+    )
+    return [(val, max(0, int(round(total)))) for total, val in ranked[:row_limit]]
+
+
 def _query_client_ip_aggregate(
     client: Any,
     *,
@@ -2061,33 +2133,92 @@ def _query_client_ip_aggregate(
     watermark: Any,
     limit: int,
 ) -> AggregateResponse:
-    """Read exact top ``client_ip`` values and total using GROUPING SETS to avoid buffering all IPs in a window."""
+    """Read exact top ``client_ip`` values and total via separate total + 2-pass pigeonhole on ``request_aggregates_v2``."""
     table = request_aggregates_read_table()
     row_limit = max(1, int(limit))
-    clauses = [
-        "service_id={service_id:String}",
-        "dimension='client_ip'",
-        visible_publication_fence_sql("request_aggregate"),
-    ]
+    prewhere_clauses = ["service_id={service_id:String}", "dimension='client_ip'"]
     params: dict[str, Any] = {"service_id": service_id}
     if start is not None and end is not None:
-        clauses.extend(["bucket_start >= {start:DateTime64(3)}", "bucket_start < {end:DateTime64(3)}"])
+        prewhere_clauses.extend(["bucket_start >= {start:DateTime64(3)}", "bucket_start < {end:DateTime64(3)}"])
         params.update({"start": start.astimezone(UTC), "end": end.astimezone(UTC)})
-    rows = client.execute(
-        f"SELECT grouping(value) AS _g, value, sum({_REQUEST_AGG_WEIGHT}) AS aggregate_count "
-        f"FROM {table} WHERE {' AND '.join(clauses)} "
-        "GROUP BY GROUPING SETS ((value), ()) "
-        "ORDER BY _g ASC, aggregate_count DESC, value ASC "
-        f"LIMIT {row_limit} BY _g",
-        params,
+    prewhere_sql = " AND ".join(prewhere_clauses)
+    fence = visible_publication_fence_sql("request_aggregate")
+    seed = float(_CLIENT_IP_PIGEONHOLE_SEED)
+    tot_sql = (
+        f"SELECT sum({_REQUEST_AGG_WEIGHT}) AS total_count, "
+        "uniqExact((bucket_start, batch_id)) AS n_slices "
+        f"FROM {table} PREWHERE {prewhere_sql} WHERE {fence}"
     )
-    top_values: list[tuple[str, int]] = []
-    request_count = 0
-    for row in rows:
-        if int(row.get("_g") or 0) == 1:
-            request_count = max(0, int(round(float(row.get("aggregate_count") or 0))))
-        elif len(top_values) < row_limit:
-            top_values.append((str(row["value"]), max(0, int(round(float(row.get("aggregate_count") or 0))))))
+    pass1_sql = (
+        f"SELECT value, sum({_REQUEST_AGG_WEIGHT}) AS observed_w, count() AS seen_slices "
+        f"FROM {table} PREWHERE {prewhere_sql} "
+        f"WHERE {fence} AND {_REQUEST_AGG_WEIGHT} >= {{ph_seed:Float64}} "
+        "GROUP BY value"
+    )
+    pass1_params = {**params, "ph_seed": seed}
+
+    def _run_pass1() -> list[dict[str, Any]] | None:
+        try:
+            return list(client.execute(pass1_sql, pass1_params))
+        except ClickHouseError as exc:
+            if _is_clickhouse_timeout(exc):
+                raise
+            return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        tot_fut = pool.submit(contextvars.copy_context().run, client.execute, tot_sql, params)
+        pass1_fut = pool.submit(contextvars.copy_context().run, _run_pass1)
+        totals = list(tot_fut.result())
+        pass1_rows = pass1_fut.result()
+
+    if not totals or totals[0].get("total_count") is None:
+        return _aggregate_response(
+            service_id=service_id,
+            domain="request",
+            request_count=0,
+            top_values=(),
+            watermark=watermark,
+        )
+    total_count_f = float(totals[0].get("total_count") or 0.0)
+    n_slices = int(totals[0].get("n_slices") or 0)
+    if n_slices == 0 and total_count_f == 0.0:
+        return _aggregate_response(
+            service_id=service_id,
+            domain="request",
+            request_count=0,
+            top_values=(),
+            watermark=watermark,
+        )
+    request_count = max(0, int(round(total_count_f))) if math.isfinite(total_count_f) and total_count_f >= 0 else 0
+    top_values = (
+        _client_ip_pigeonhole_top_values(
+            client,
+            table=table,
+            prewhere_sql=prewhere_sql,
+            fence=fence,
+            params=params,
+            total_count_f=total_count_f,
+            n_slices=n_slices,
+            pass1_rows=pass1_rows,
+            row_limit=row_limit,
+        )
+        if pass1_rows is not None
+        else None
+    )
+    if top_values is None:
+        fallback_rows = client.execute(
+            f"SELECT value, sum({_REQUEST_AGG_WEIGHT}) AS aggregate_count "
+            f"FROM {table} PREWHERE {prewhere_sql} WHERE {fence} "
+            "GROUP BY value ORDER BY aggregate_count DESC, value ASC "
+            f"LIMIT {row_limit}",
+            params,
+        )
+        top_values = []
+        for row in fallback_rows:
+            agg_f = float(row.get("aggregate_count") or 0.0)
+            top_values.append(
+                (str(row["value"]), max(0, int(round(agg_f))) if math.isfinite(agg_f) and agg_f >= 0 else 0)
+            )
     return _aggregate_response(
         service_id=service_id,
         domain="request",

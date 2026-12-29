@@ -1449,15 +1449,27 @@ def test_network_v2_map_metro_and_heatmap_use_quantile_state_merge(monkeypatch: 
         "2026-12-26T10:00:00Z",
     )
     map_metro_sql = next(s for s in calls if "/* hs_network:map_metro_v2 */" in s)
+    heatmap_whole_sql = next(s for s in calls if "/* hs_network:heatmap_whole_v2 */" in s)
     heatmap_sql = next(s for s in calls if "/* hs_network:heatmap_v2 */" in s)
-    assert "sumMapState(" in map_metro_sql
-    assert "sumMapMerge(rtt_st)" in map_metro_sql
+    assert "sumMapState(" not in map_metro_sql
+    assert "sumMapMerge(" not in map_metro_sql
+    assert "sumMap(" in map_metro_sql
     assert "GROUP BY GROUPING SETS ((value, bucket_ts), (value))" in map_metro_sql
-    assert "sumMapState(" in heatmap_sql
-    assert "sumMapMerge(rtt_st)" in heatmap_sql
-    assert "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in heatmap_sql
     assert "ORDER BY is_metro DESC, bucket_ts DESC, reqs DESC" in map_metro_sql
-    assert "ORDER BY is_whole DESC, bucket_ts DESC, reqs DESC LIMIT 200 BY is_whole, asn" in heatmap_sql
+    assert "sumMapState(" not in heatmap_whole_sql
+    assert "sumMapMerge(" not in heatmap_whole_sql
+    assert "sumMap(" in heatmap_whole_sql
+    assert "1 AS is_whole" in heatmap_whole_sql
+    for unused in ("throughput_sk_", "rtt_min_sk_", "rtt_cong_sk_", "rtt_var_sk_", "c_speed", "bucket_ts"):
+        assert unused not in heatmap_whole_sql
+    assert "sumMapState(" not in heatmap_sql
+    assert "sumMapMerge(" not in heatmap_sql
+    assert "sumMap(" in heatmap_sql
+    assert "GROUPING SETS" not in heatmap_sql
+    assert "ORDER BY bucket_ts DESC, reqs DESC LIMIT 200 BY asn" in heatmap_sql
+    for q in (map_metro_sql, heatmap_whole_sql, heatmap_sql):
+        assert q.count("arraySum(rtt_m.2)") == 1
+        assert q.count("arrayCumSum(rtt_m.2)") == 1
 
 
 @pytest.mark.no_postgres
@@ -1533,6 +1545,8 @@ def test_network_v2_heatmap_and_map_truncation_notes(monkeypatch: pytest.MonkeyP
         def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
             if "/* hs_network:top_asns_v2 */" in sql:
                 return [{"asn": 7922, "cnt": 1000}]
+            if "/* hs_network:heatmap_buckets_pre_v2 */" in sql:
+                return [{"asn": 7922, "min_ts": 1798192800}]
             if "/* hs_network:heatmap_v2 */" in sql:
                 return [
                     {
@@ -1583,3 +1597,133 @@ def test_network_v2_heatmap_and_map_truncation_notes(monkeypatch: pytest.MonkeyP
     assert resp.approx_note is not None
     assert "Older map buckets truncated" in resp.approx_note
     assert "Older heatmap buckets truncated at 200 buckets per ASN" in resp.approx_note
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_network_v2_v3_only_skips_sk_w_and_scalar_prepass_matches_chdb(
+    monkeypatch: pytest.MonkeyPatch, enable_analyzer: int
+) -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(hs_network, "resolve_asn_display_labels", lambda _sid, asns: {a: f"AS{a}" for a in asns})
+
+    def _with_v3_weights(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        sk_cols = ("tcp_rtt", "ttfb", "rtt_min", "rtt_cong", "rtt_var", "throughput")
+        w_cols = (
+            "requests",
+            "errors",
+            "tcp_rtt_count",
+            "ploss_count",
+            "bytes",
+            "cache_hits",
+            "cache_cacheable",
+            "delivery_rate_sum",
+            "delivery_rate_count",
+            "non_tq_count",
+            "retrans_pos_count",
+            "retrans_unverified_count",
+            "tcp_count",
+            "ttfb_count",
+            "tcp_rtt_sum",
+            "ploss_sum",
+        )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            nr = dict(r)
+            for c in w_cols:
+                nr[f"w_{c}"] = float(r[c]) if r.get(c) is not None else None
+            for c in sk_cols:
+                nr[f"{c}_sk_wf"] = [float(w) for w in r[f"{c}_sk_w"]]
+            out.append(nr)
+        return out
+
+    base_events = _sample_events()
+    v3_rows = _with_v3_weights(_build_v2_dim_rows(base_events, batch_id=_BID_1, sem_ver=3))
+    v2_rows = _build_v2_dim_rows(base_events, batch_id=_BID_1, sem_ver=2)
+
+    # 1. Pure sem_ver=3 window skips `_sk_w` / `if(semantic_version >= 3, ...)` across all v2 endpoints.
+    with Session() as db:
+        db.query(f"SET enable_analyzer = {enable_analyzer}")
+        _seed_db(db, base_events, dim_rows=v3_rows, batch_ids=(_BID_1,))
+        client = _ChdbClient(db)
+        plan = hs_network._network_v2_coverage_plan(
+            client, _SVC, datetime(2026, 12, 25, 10, 0, tzinfo=UTC), datetime(2026, 12, 25, 10, 3, tzinfo=UTC)
+        )
+        assert plan.status == "v2" and plan.has_pre_v3 is False
+        nh_v3 = network_health(_svc(client), NetworkHealthRequest(bucket_seconds=60, top_n=10), _START, _END)
+        pop_v3 = get_pop_health(
+            _svc(client), datetime(2026, 12, 25, 10, 0, tzinfo=UTC), datetime(2026, 12, 25, 10, 3, tzinfo=UTC)
+        )
+        tr_v3 = get_transport_metrics(_svc(client), _START, _END)
+        assert nh_v3.has_data is True and pop_v3.data and tr_v3.total_requests > 0
+        for tag in ("map_metro_v2", "heatmap_whole_v2", "heatmap_v2", "pop_v2", "transport_v2"):
+            matched = client.matching(f"/* hs_network:{tag} */")
+            assert matched, f"missing {tag}"
+            for q in matched:
+                assert "_sk_w)" not in q and "_sk_wf, arrayMap" not in q and "tcp_rtt_sk_wf" in q
+                assert "sumMapState(" not in q and "sumMapMerge(" not in q
+                assert "sumMapIfState(" not in q and "sumMapIfMerge(" not in q
+                assert q.count("arraySum(rtt_m.2)") == 1
+                assert q.count("arrayCumSum(rtt_m.2)") == 1
+
+    # 2. Mixed/v2 sem_ver=2 rows keep the safe gated `_sk_wf` expression.
+    _clear_caches()
+    with Session() as db:
+        db.query(f"SET enable_analyzer = {enable_analyzer}")
+        _seed_db(db, base_events, dim_rows=v2_rows, batch_ids=(_BID_1,))
+        client = _ChdbClient(db)
+        plan = hs_network._network_v2_coverage_plan(
+            client, _SVC, datetime(2026, 12, 25, 10, 0, tzinfo=UTC), datetime(2026, 12, 25, 10, 3, tzinfo=UTC)
+        )
+        assert plan.status == "v2" and plan.has_pre_v3 is True
+        network_health(_svc(client), NetworkHealthRequest(bucket_seconds=60, top_n=10), _START, _END)
+        for tag in ("map_metro_v2", "heatmap_whole_v2", "heatmap_v2"):
+            matched = client.matching(f"/* hs_network:{tag} */")
+            assert matched and all("_sk_wf, arrayMap" in q for q in matched)
+
+    # 3. Scalar LIMIT 200 BY pre-pass on a 240-minute window (> 200 buckets) matches unfiltered heatmap bit-for-bit.
+    _clear_caches()
+    win_start = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    win_end = win_start + timedelta(minutes=240)
+    win_s_iso, win_e_iso = win_start.isoformat().replace("+00:00", "Z"), win_end.isoformat().replace("+00:00", "Z")
+    agg_240_events = [
+        {
+            **base_events[0],
+            "timestamp": (win_start + timedelta(minutes=m)).isoformat().replace("+00:00", "Z"),
+            "asn": 7922 if m >= 10 else 13335,
+            "tcp_rtt": (10000.0 if m >= 10 else 20000.0) + m * 100.0,
+        }
+        for m in range(240)
+    ]
+    dim_240 = _with_v3_weights(_build_v2_dim_rows(agg_240_events, batch_id=_BID_1, sem_ver=3))
+    with Session() as db:
+        db.query(f"SET enable_analyzer = {enable_analyzer}")
+        _seed_db(db, agg_240_events, dim_rows=dim_240, batch_ids=(_BID_1,))
+        client = _ChdbClient(db)
+        resp = network_health(
+            _svc(client), NetworkHealthRequest(bucket_seconds=60, top_n=10, sections=["heatmap"]), win_s_iso, win_e_iso
+        )
+        pre_calls = client.matching("/* hs_network:heatmap_buckets_pre_v2 */")
+        hm_calls = client.matching("/* hs_network:heatmap_v2 */")
+        whole_calls = client.matching("/* hs_network:heatmap_whole_v2 */")
+        assert len(pre_calls) == 1
+        assert len(hm_calls) == 1
+        assert len(whole_calls) == 1
+        cutoff_7922 = int((win_start + timedelta(minutes=40)).timestamp())
+        cutoff_13335 = int(win_start.timestamp())
+        assert f"value = '7922' AND bucket_start >= toDateTime64({cutoff_7922}, 3, 'UTC')" in hm_calls[0]
+        assert f"value = '13335' AND bucket_start >= toDateTime64({cutoff_13335}, 3, 'UTC')" in hm_calls[0]
+        assert f"bucket_start >= toDateTime64({cutoff_13335}, 3, 'UTC')" in hm_calls[0]
+        assert "toDateTime64(" not in whole_calls[0]
+        by_asn = {int(h["asn"]): h["buckets"] for h in resp.heatmap}
+        assert len(by_asn[7922]) == 200
+        assert len(by_asn[13335]) == 10
+        assert min(b["bucket"] for b in by_asn[7922]) == (win_start + timedelta(minutes=40)).strftime(
+            "%Y-%m-%dT%H:%M:%S"
+        )
+        assert min(b["bucket"] for b in by_asn[13335]) == win_start.strftime("%Y-%m-%dT%H:%M:%S")
+        assert resp.approx_note is not None
+        assert "Older heatmap buckets truncated at 200 buckets per ASN" in resp.approx_note
