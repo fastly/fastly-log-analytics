@@ -1428,7 +1428,7 @@ def test_heatmap_v2_single_stage_summap_raw_float_and_negative_rtt_cong_parity(
         ]
         assert any(v < 0 for v in cong_vals), f"expected negative congestion in {cong_vals}"
 
-        # Pure hourly aligned window [10:00, 11:00) also uses raw_float on the 4 non-neg sketches and bit-hack on rtt_cong.
+        # Pure hourly aligned window [10:00, 11:00) also uses raw_float on the 4 non-neg sketches and bit-preserving encoding on rtt_cong.
         pure_s, pure_e = "2026-12-25T10:00:00Z", "2026-12-25T11:00:00Z"
         _clear_caches()
         monkeypatch.setattr(hs_network, "_resolve_network_hourly_plan", lambda *_a, **_kw: None)
