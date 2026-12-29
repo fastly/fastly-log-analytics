@@ -98,7 +98,7 @@ def _create_tables(session: Any) -> None:
     session.query(
         "CREATE TABLE request_insight_hourly_v2_repair_marker ("
         "service_id LowCardinality(String), bucket_start DateTime('UTC'), batch_id UUID, "
-        "repair_generation UInt64, source_checksum String, built_at UInt64 DEFAULT 0"
+        "repair_generation UInt64, source_checksum String, built_at UInt64 DEFAULT 0, written_at UInt64 DEFAULT 0"
         ") ENGINE = ReplacingMergeTree(repair_generation) PARTITION BY toYYYYMMDD(bucket_start) "
         "ORDER BY (service_id, bucket_start, batch_id)"
     )
@@ -530,7 +530,9 @@ def test_cleanup_stale_repair_generations_safety_and_idempotency(
 
     mut_calls: list[tuple[str, dict[str, Any]]] = []
     client.calls.clear()
-    report_limited = rollup_backfill.cleanup_stale_repair_generations(client, _SVC, max_batches=1, now=now)
+    report_limited = rollup_backfill.cleanup_stale_repair_generations(
+        client, _SVC, max_batches=1, max_chunks=1, now=now
+    )
     mut_calls.extend((s, p) for s, p in client.calls if s.startswith("ALTER TABLE "))
     assert report_limited.eligible_batches == 4
     assert report_limited.repair_batches_pruned == 1
@@ -845,3 +847,184 @@ def test_cleanup_stale_repair_generations_single_gen_prunes_clean_hours_and_catc
             assert report3 == rollup_backfill.RepairCleanupReport(service_id=_SVC, eligible_batches=2)
             assert any("min(repair_generation) AS min_g " in q for q, _ in client.calls)
             assert not any("LIMIT {limit:UInt64}" in q for q, _ in client.calls)
+
+
+def test_repair_marker_written_at_auto_migration_eligibility_and_multi_chunk_drain(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    now = datetime(2026, 12, 29, 16, 0, tzinfo=UTC)
+    now_ms = int(now.timestamp() * 1000)
+    old_ms = now_ms - 20 * 60 * 1000
+    fresh_ms = now_ms - 5 * 60 * 1000
+
+    # Validation check for max_chunks.
+    dummy = type("_Dummy", (), {"execute": lambda *_a, **_kw: []})()
+    with pytest.raises(ValueError, match="max_chunks"):
+        rollup_backfill.cleanup_stale_repair_generations(dummy, _SVC, max_chunks=0, now=now)
+
+    # 1. Legacy table without written_at auto-upgrades on cleanup and apply_hour.
+    legacy_db = "r32_legacy_upgrade"
+    legacy_session = chs.Session(str(tmp_path / legacy_db))
+    request.addfinalizer(legacy_session.close)
+    legacy_session.query(f"CREATE DATABASE {legacy_db}")
+    legacy_session.query(f"USE {legacy_db}")
+    legacy_session.query(
+        "CREATE TABLE request_insight_hourly_v2_repair_marker ("
+        "service_id LowCardinality(String), bucket_start DateTime('UTC'), batch_id UUID, "
+        "repair_generation UInt64, source_checksum String, built_at UInt64 DEFAULT 0"
+        ") ENGINE = ReplacingMergeTree(repair_generation) PARTITION BY toYYYYMMDD(bucket_start) "
+        "ORDER BY (service_id, bucket_start, batch_id)"
+    )
+    legacy_client = _ChdbClient(legacy_session)
+    assert rollup_backfill.cleanup_stale_repair_generations(legacy_client, _SVC, now=now) == (
+        rollup_backfill.RepairCleanupReport(service_id=_SVC)
+    )
+    assert any("ADD COLUMN IF NOT EXISTS written_at UInt64 DEFAULT 0" in q for q, _ in legacy_client.calls)
+
+    # apply_hour on a legacy table also auto-adds written_at and populates it even when built_at=0.
+    legacy_apply_db = "r32_legacy_apply"
+    apply_session = chs.Session(str(tmp_path / legacy_apply_db))
+    request.addfinalizer(apply_session.close)
+    apply_session.query(f"CREATE DATABASE {legacy_apply_db}")
+    apply_session.query(f"USE {legacy_apply_db}")
+    apply_session.query(
+        "CREATE TABLE request_insight_hourly_v2_repair_marker ("
+        "service_id LowCardinality(String), bucket_start DateTime('UTC'), batch_id UUID, "
+        "repair_generation UInt64, source_checksum String, built_at UInt64 DEFAULT 0"
+        ") ENGINE = ReplacingMergeTree(repair_generation) PARTITION BY toYYYYMMDD(bucket_start) "
+        "ORDER BY (service_id, bucket_start, batch_id)"
+    )
+    apply_session.query(
+        "CREATE TABLE request_aggregates_1h_v2_dirty ("
+        "service_id LowCardinality(String), bucket_start DateTime('UTC'), dirty_at UInt64"
+        ") ENGINE = ReplacingMergeTree(dirty_at) ORDER BY (service_id, bucket_start)"
+    )
+    apply_client = _ChdbClient(apply_session)
+    b_orphan_a = "00000000-0000-0000-0000-000000000601"
+    b_orphan_b = "00000000-0000-0000-0000-000000000602"
+    plan = rollup_backfill.HourPlan(
+        hour=datetime(2026, 12, 29, 12, 0, tzinfo=UTC),
+        orphan=[b_orphan_a, b_orphan_b],
+        source_checksums={b_orphan_a: "absent", b_orphan_b: "absent"},
+    )
+    rollup_backfill.apply_hour(apply_client, _SVC, plan, batch_size=1, repair_generation=7, now=now)
+    assert any("ADD COLUMN IF NOT EXISTS written_at UInt64 DEFAULT 0" in q for q, _ in apply_client.calls)
+    written_rows = {
+        str(r["batch_id"]): (int(r["built_at"]), int(r["written_at"]))
+        for r in apply_client.execute(
+            "SELECT toString(batch_id) AS batch_id, built_at, written_at FROM request_insight_hourly_v2_repair_marker"
+        )
+    }
+    assert written_rows == {
+        b_orphan_a: (0, now_ms),
+        b_orphan_b: (now_ms, now_ms),
+    }
+
+    # 2. Eligibility and multi-chunk drain across analyzer/join_use_nulls variants.
+    b_zero_old_written = "00000000-0000-0000-0000-000000000611"
+    b_zero_fresh_written = "00000000-0000-0000-0000-000000000612"
+    b_fresh_built_old_written = "00000000-0000-0000-0000-000000000613"
+    b_legacy_settled = "00000000-0000-0000-0000-000000000614"
+    b_settled_anchor = "00000000-0000-0000-0000-000000000615"
+    b_chunk_a = "00000000-0000-0000-0000-000000000616"
+    b_chunk_b = "00000000-0000-0000-0000-000000000617"
+    b_chunk_c = "00000000-0000-0000-0000-000000000618"
+
+    for analyzer in (0, 1):
+        for nulls in (0, 1):
+            db = f"r32_written_a{analyzer}_n{nulls}"
+            session = chs.Session(str(tmp_path / db))
+            request.addfinalizer(session.close)
+            session.query(f"CREATE DATABASE {db}")
+            session.query(f"USE {db}")
+            _create_tables(session)
+            client = _ChdbClient(session, analyzer=analyzer, join_use_nulls=nulls)
+
+            session.query(
+                "INSERT INTO request_insight_hourly_v2_repair "
+                "(service_id, bucket_start, shape, batch_id, publication_state, url, cf_cache, "
+                "request_count, row_count, repair_generation, source_checksum) VALUES "
+                # 10:00: no built_at>0 anchor at all, yet b_zero_old_written becomes eligible via written_at <= cutoff.
+                f"('{_SVC}','2026-12-29 10:00:00','url_cache','{b_zero_old_written}','visible','/w','HIT',1.0,1,1,'c1'),"
+                f"('{_SVC}','2026-12-29 10:00:00','url_cache','{b_zero_old_written}','visible','/w','MISS',2.0,2,2,'c2'),"
+                # 11:00: anchor at gen 50 settles legacy gen 10 (both 0), but does NOT unlock written_at=fresh or built_at=fresh.
+                f"('{_SVC}','2026-12-29 11:00:00','url_cache','{b_zero_fresh_written}','visible','/f','HIT',1.0,1,1,'c1'),"
+                f"('{_SVC}','2026-12-29 11:00:00','url_cache','{b_zero_fresh_written}','visible','/f','MISS',2.0,2,20,'c2'),"
+                f"('{_SVC}','2026-12-29 11:00:00','url_cache','{b_fresh_built_old_written}','visible','/fb','HIT',1.0,1,1,'c1'),"
+                f"('{_SVC}','2026-12-29 11:00:00','url_cache','{b_fresh_built_old_written}','visible','/fb','MISS',2.0,2,30,'c2'),"
+                f"('{_SVC}','2026-12-29 11:00:00','url_cache','{b_legacy_settled}','visible','/l','HIT',1.0,1,5,'c1'),"
+                f"('{_SVC}','2026-12-29 11:00:00','url_cache','{b_legacy_settled}','visible','/l','MISS',2.0,2,10,'c2'),"
+                # 12:00: 3 stale batches drained with max_batches=1, max_chunks=2 (leaves 1 for next pass).
+                f"('{_SVC}','2026-12-29 12:00:00','url_cache','{b_chunk_a}','visible','/ca','HIT',1.0,1,1,'c1'),"
+                f"('{_SVC}','2026-12-29 12:00:00','url_cache','{b_chunk_a}','visible','/ca','MISS',2.0,2,2,'c2'),"
+                f"('{_SVC}','2026-12-29 12:00:00','url_cache','{b_chunk_b}','visible','/cb','HIT',1.0,1,1,'c1'),"
+                f"('{_SVC}','2026-12-29 12:00:00','url_cache','{b_chunk_b}','visible','/cb','MISS',2.0,2,2,'c2'),"
+                f"('{_SVC}','2026-12-29 12:00:00','url_cache','{b_chunk_c}','visible','/cc','HIT',1.0,1,1,'c1'),"
+                f"('{_SVC}','2026-12-29 12:00:00','url_cache','{b_chunk_c}','visible','/cc','MISS',2.0,2,2,'c2')"
+            )
+            session.query(
+                "INSERT INTO request_insight_hourly_v2_repair_marker "
+                "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at, written_at) VALUES "
+                f"('{_SVC}','2026-12-29 10:00:00','{b_zero_old_written}',1,'c1',0,{old_ms - 60_000}),"
+                f"('{_SVC}','2026-12-29 11:00:00','{b_zero_fresh_written}',1,'c1',0,0),"
+                f"('{_SVC}','2026-12-29 11:00:00','{b_fresh_built_old_written}',1,'c1',{old_ms - 60_000},{old_ms - 60_000}),"
+                f"('{_SVC}','2026-12-29 11:00:00','{b_legacy_settled}',5,'c1',0,0),"
+                f"('{_SVC}','2026-12-29 12:00:00','{b_chunk_a}',1,'c1',0,{old_ms - 60_000}),"
+                f"('{_SVC}','2026-12-29 12:00:00','{b_chunk_b}',1,'c1',0,{old_ms - 60_000}),"
+                f"('{_SVC}','2026-12-29 12:00:00','{b_chunk_c}',1,'c1',0,{old_ms - 60_000})"
+            )
+            session.query(
+                "INSERT INTO request_insight_hourly_v2_repair_marker "
+                "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at, written_at) VALUES "
+                f"('{_SVC}','2026-12-29 10:00:00','{b_zero_old_written}',2,'c2',0,{old_ms}),"
+                f"('{_SVC}','2026-12-29 11:00:00','{b_zero_fresh_written}',20,'c2',0,{fresh_ms}),"
+                f"('{_SVC}','2026-12-29 11:00:00','{b_fresh_built_old_written}',30,'c2',{fresh_ms},{old_ms}),"
+                f"('{_SVC}','2026-12-29 11:00:00','{b_legacy_settled}',10,'c2',0,0),"
+                f"('{_SVC}','2026-12-29 11:00:00','{b_settled_anchor}',50,'ca',{old_ms},{old_ms}),"
+                f"('{_SVC}','2026-12-29 12:00:00','{b_chunk_a}',2,'c2',0,{old_ms}),"
+                f"('{_SVC}','2026-12-29 12:00:00','{b_chunk_b}',2,'c2',0,{old_ms}),"
+                f"('{_SVC}','2026-12-29 12:00:00','{b_chunk_c}',2,'c2',0,{old_ms})"
+            )
+
+            report1 = rollup_backfill.cleanup_stale_repair_generations(
+                client, _SVC, max_batches=1, max_chunks=2, now=now
+            )
+            assert report1 == rollup_backfill.RepairCleanupReport(
+                service_id=_SVC,
+                eligible_batches=6,
+                repair_batches_pruned=2,
+                marker_batches_pruned=2,
+            ), (analyzer, nulls, report1)
+            _wait_mutations(session, db)
+
+            # Drain remaining 3 batches across up to 4 chunks.
+            report2 = rollup_backfill.cleanup_stale_repair_generations(
+                client, _SVC, max_batches=1, max_chunks=4, now=now
+            )
+            assert report2 == rollup_backfill.RepairCleanupReport(
+                service_id=_SVC,
+                eligible_batches=6,
+                repair_batches_pruned=3,
+                marker_batches_pruned=3,
+            ), (analyzer, nulls, report2)
+            _wait_mutations(session, db)
+
+            remaining_repairs = {
+                (str(r["batch_id"]), int(r["repair_generation"]))
+                for r in client.execute(
+                    "SELECT toString(batch_id) AS batch_id, repair_generation "
+                    "FROM request_insight_hourly_v2_repair WHERE service_id={service_id:String}",
+                    {"service_id": _SVC},
+                )
+            }
+            assert remaining_repairs == {
+                (b_zero_old_written, 2),
+                (b_zero_fresh_written, 1),
+                (b_zero_fresh_written, 20),
+                (b_fresh_built_old_written, 1),
+                (b_fresh_built_old_written, 30),
+                (b_legacy_settled, 10),
+                (b_chunk_a, 2),
+                (b_chunk_b, 2),
+                (b_chunk_c, 2),
+            }, (analyzer, nulls, remaining_repairs)

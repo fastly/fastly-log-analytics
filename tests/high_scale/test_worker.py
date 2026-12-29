@@ -1049,3 +1049,135 @@ def test_has_full_page_skips_sleep_when_pg_has_queued_discovered_rows(
     assert loop._has_full_page(res) is True
     errored = (worker.WorkerPageResult(sid, "request", None, RuntimeError("boom")),)
     assert loop._has_full_page(errored) is False
+
+
+@pytest.mark.no_postgres
+def test_worker_loop_archive_flush_drain_loop_is_bounded_and_respects_thresholds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale.ingest_controller.deferred_archive import SnapshotFlushResult
+
+    monkeypatch.setenv("HIGH_SCALE_SNAPSHOT_MAX_OBJECTS", "10")
+    monkeypatch.setenv("HIGH_SCALE_SNAPSHOT_MAX_BYTES", "1000")
+
+    with pytest.raises(ValueError, match="archive flush max iterations must be positive"):
+        HighScaleWorkerLoop(
+            coordinator=_Coordinator([]),  # type: ignore[arg-type]
+            service_ids=("svc-a",),
+            domains=("request",),
+            archive_flush_max_iterations=0,
+        )
+
+    class _FakeControl:
+        def __init__(self, backlog: dict[str, tuple[int, int]]) -> None:
+            self.backlog = backlog
+
+        def unarchived_appended_summary(self, service_id: str, domain: str):
+            count, total_bytes = self.backlog[domain]
+            return (count, total_bytes, None)
+
+    class _DrainCoordinator:
+        def __init__(self, control: _FakeControl, plan: dict[str, list[Any]]) -> None:
+            self._control = control
+            self.plan = plan
+            self.calls: list[str] = []
+
+        def run_page(self, *, service_id: str, domain: str):
+            return MagicMock()
+
+        def flush_archive_snapshot(self, *, service_id: str, domain: str, snapshot_interval_minutes: int = 5):
+            self.calls.append(domain)
+            flushed, new_count, new_bytes = self.plan[domain].pop(0)
+            if isinstance(flushed, Exception):
+                raise flushed
+            self._control.backlog[domain] = (new_count, new_bytes)
+            return SnapshotFlushResult(service_id, domain, None, flushed, 0, 0)
+
+    ctrl = _FakeControl(
+        {
+            "drain_count": (30, 100),
+            "drain_bytes": (2, 2500),
+            "stops_zero": (50, 5000),
+            "capped": (100, 10_000),
+            "errors": (50, 5000),
+        }
+    )
+    coord = _DrainCoordinator(
+        ctrl,
+        {
+            "drain_count": [(10, 20, 100), (10, 10, 100), (5, 5, 50)],
+            "drain_bytes": [(2, 2, 1200), (2, 1, 500)],
+            "stops_zero": [(0, 50, 5000)],
+            "capped": [(10, 90, 9000), (10, 80, 8000), (10, 70, 7000)],
+            "errors": [(10, 40, 4000), (RuntimeError("boom"), 40, 4000)],
+        },
+    )
+    loop = HighScaleWorkerLoop(
+        coordinator=coord,  # type: ignore[arg-type]
+        service_ids=("svc-a",),
+        domains=("drain_count", "drain_bytes", "stops_zero", "capped", "errors"),
+        control_plane=ctrl,
+        interval_seconds=0.0,
+        archive_flush_check_interval_seconds=0.0,
+        archive_flush_max_iterations=2,
+    )
+    loop._run_archive_flushes()
+    assert coord.calls == [
+        "drain_count",
+        "drain_count",  # capped at 2 even though backlog=10 >= 10
+        "drain_bytes",
+        "drain_bytes",  # drops to 500 < 1000
+        "stops_zero",  # stops immediately when sources_flushed == 0
+        "capped",
+        "capped",  # capped at max_iterations=2
+        "errors",
+        "errors",  # breaks out on error without blocking remaining domains
+    ]
+
+
+def test_has_full_page_skips_sleep_when_pg_rows_are_in_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    from uuid import uuid4
+
+    from backend.high_scale.postgres_control import PostgresControlPlane
+
+    monkeypatch.setenv("HIGH_SCALE_MAX_BATCH_OBJECTS", "50")
+    sid = f"svc-{uuid4().hex[:8]}"
+    control = PostgresControlPlane()
+    control.create_schema()
+    owner = control.initialize_owner(sid, owner="high_scale", source_cursor="__initial__")
+    key = f"raw/request/{uuid4().hex}.log"
+    control.discover_source(
+        sid,
+        "request",
+        key,
+        "sha256:backoff",
+        size_bytes=123,
+        version="v1",
+        expected_owner="high_scale",
+        expected_owner_epoch=owner.owner_epoch,
+    )
+    claimed = control.claim_sources_batch(sid, [key], "w1", expected_owner_epoch=owner.owner_epoch)
+    control.fail_sources_batch(
+        sid,
+        [key],
+        expected_owner_epoch=owner.owner_epoch,
+        error="transient error",
+        claim_tokens=[claimed[0].claim_token],
+    )
+    coord = _Coordinator([])
+    coord._page_size = 500  # type: ignore[attr-defined]
+    loop = HighScaleWorkerLoop(
+        coordinators=((sid, coord),),  # type: ignore[arg-type]
+        domains=("request",),
+        interval_seconds=2.0,
+        control_plane=control,
+    )
+    res = (worker.WorkerPageResult(sid, "request", PageRun(None, None, 0, 0, 0, 0)),)
+    assert loop._has_full_page(res) is False
+    with control.transaction() as conn:
+        conn.execute(
+            "UPDATE high_scale_source_objects SET retry_after = clock_timestamp() - interval '1 second' "
+            "WHERE service_id=%s AND object_key=%s",
+            (sid, key),
+        )
+    assert loop._has_full_page(res) is True

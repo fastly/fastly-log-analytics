@@ -7,6 +7,7 @@ import inspect
 import logging
 import os
 import tempfile
+import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -102,6 +103,10 @@ HIGH_SCALE_DEFAULT_MAX_BATCH_OBJECTS = 50
 HIGH_SCALE_DEFAULT_MAX_BATCH_BYTES = 6 * 1024 * 1024
 HIGH_SCALE_DEFAULT_PUBLISH_MAX_WORKERS = 3
 HIGH_SCALE_MAX_DEAD_LETTER_RATIO = 0.05
+HIGH_SCALE_DEFAULT_DECODED_RATIO = 1.0
+_MIN_DECODED_RATIO = 1.0
+_MAX_DECODED_RATIO = 100.0
+_DECODED_RATIO_EMA_ALPHA = 0.3
 
 
 def _publish_max_workers(batch_count: int) -> int:
@@ -353,6 +358,30 @@ class HighScaleIngestController:
         )
         self._pending_decoded_cache_bytes = 0
         self._publication_retry_backoff: dict[str, tuple[float, int]] = {}
+        self._decoded_ratio_lock = threading.Lock()
+        self._decoded_ratios: dict[tuple[str, str], float] = {}
+
+    def estimated_decoded_ratio(self, service_id: str, domain: str) -> float:
+        with self._decoded_ratio_lock:
+            return self._decoded_ratios.get((service_id, domain), HIGH_SCALE_DEFAULT_DECODED_RATIO)
+
+    def observed_decoded_ratio(self, service_id: str, domain: str) -> float | None:
+        with self._decoded_ratio_lock:
+            return self._decoded_ratios.get((service_id, domain))
+
+    def _record_decoded_ratio(self, service_id: str, domain: str, compressed_bytes: int, decoded_bytes: int) -> None:
+        if compressed_bytes <= 0 or decoded_bytes <= 0:
+            return
+        observed = max(_MIN_DECODED_RATIO, min(_MAX_DECODED_RATIO, decoded_bytes / compressed_bytes))
+        key = (service_id, domain)
+        with self._decoded_ratio_lock:
+            prev = self._decoded_ratios.get(key)
+            if prev is None:
+                self._decoded_ratios[key] = observed
+            else:
+                self._decoded_ratios[key] = (
+                    prev * (1.0 - _DECODED_RATIO_EMA_ALPHA) + observed * _DECODED_RATIO_EMA_ALPHA
+                )
 
     def ingest_batch(
         self,
@@ -488,6 +517,8 @@ class HighScaleIngestController:
             ]
         ] = []
         budget_deferred: list[SourceObjectDescriptor] = []
+        ratio_compressed_bytes = 0
+        ratio_decoded_bytes = 0
         for source_index, (descriptor, payload) in enumerate(sources_payloads):
             if self._control is None and not ledger_pre_claimed:
                 src_obj = self._ledger.discover(
@@ -556,6 +587,8 @@ class HighScaleIngestController:
                 corrupt_items.append((descriptor, str(exc)))
                 continue
             cumulative_decoded_bytes += decoded_bytes + sibling_decoded_bytes
+            ratio_compressed_bytes += len(payload)
+            ratio_decoded_bytes += decoded_bytes + sibling_decoded_bytes
             total_accepted += decoded.accepted_rows
             total_quarantined += decoded.quarantined_rows
             if use_batch_counts:
@@ -618,6 +651,7 @@ class HighScaleIngestController:
                     src_sibling_quarantined,
                 )
             )
+        self._record_decoded_ratio(service_id, domain, ratio_compressed_bytes, ratio_decoded_bytes)
         if budget_deferred:
             deferred_keys = tuple(desc.object_key for desc in budget_deferred)
             logger.warning(
@@ -1041,12 +1075,17 @@ class HighScaleIngestController:
         native_sources = [
             (desc.object_key, desc.version or desc.checksum, payload) for desc, payload in sources_payloads
         ]
+        native_budget = (
+            min(MAX_DECOMPRESSED_OBJECT_BYTES, HIGH_SCALE_BATCH_DECODED_MAX_BYTES)
+            if len(native_sources) == 1
+            else HIGH_SCALE_BATCH_DECODED_MAX_BYTES
+        )
         try:
             prepared = prepare_request_batch(
                 native_sources,
                 service_id=service_id,
                 transform_version=self._transform_version,
-                max_batch_decoded_bytes=min(MAX_DECOMPRESSED_OBJECT_BYTES, HIGH_SCALE_BATCH_DECODED_MAX_BYTES),
+                max_batch_decoded_bytes=native_budget,
             )
         except ValueError:
             return None
@@ -1078,14 +1117,23 @@ class HighScaleIngestController:
 
             corrupt_indices: list[int] = []
             healthy_indices: list[int] = []
+            oversized_indices: set[int] = set()
             for idx, src in enumerate(prepared.sources):
                 if src.error is not None:
                     corrupt_indices.append(idx)
+                elif src.decoded_bytes > MAX_DECOMPRESSED_OBJECT_BYTES:
+                    corrupt_indices.append(idx)
+                    oversized_indices.add(idx)
                 else:
                     healthy_indices.append(idx)
 
             if corrupt_indices:
-                first_err = prepared.sources[corrupt_indices[0]].error or "invalid source payload"
+                first_idx = corrupt_indices[0]
+                first_err = (
+                    "Decompressed payload exceeds maximum allowed size"
+                    if first_idx in oversized_indices
+                    else (prepared.sources[first_idx].error or "invalid source payload")
+                )
                 if not healthy_indices:
                     raise ValueError(first_err)
                 corrupt_keys = tuple(sources_payloads[idx][0].object_key for idx in corrupt_indices)
@@ -1102,6 +1150,13 @@ class HighScaleIngestController:
                     tokens_by_key,
                     released=released,
                 )
+
+            self._record_decoded_ratio(
+                service_id,
+                domain,
+                sum(len(sources_payloads[idx][1]) for idx in healthy_indices),
+                sum(prepared.sources[idx].decoded_bytes for idx in healthy_indices),
+            )
 
             batch_counts = [
                 (
@@ -1946,7 +2001,11 @@ class HighScaleIngestController:
         can_coalesce_serving, can_use_derived_rb, serving_adapter, agg_adapter = self._derived_rb_capabilities()
         if not can_use_derived_rb:
             return None
-        max_batch_decoded_bytes = min(MAX_DECOMPRESSED_OBJECT_BYTES, HIGH_SCALE_BATCH_DECODED_MAX_BYTES)
+        max_batch_decoded_bytes = (
+            min(MAX_DECOMPRESSED_OBJECT_BYTES, HIGH_SCALE_BATCH_DECODED_MAX_BYTES)
+            if len(native_sources) == 1
+            else HIGH_SCALE_BATCH_DECODED_MAX_BYTES
+        )
         try:
             prepared = prepare_request_batch(
                 native_sources,
@@ -1961,7 +2020,10 @@ class HighScaleIngestController:
         with prepared:
             if (
                 prepared.deferred_from_index is not None
-                or any(src.error is not None for src in prepared.sources)
+                or any(
+                    src.error is not None or src.decoded_bytes > MAX_DECOMPRESSED_OBJECT_BYTES
+                    for src in prepared.sources
+                )
                 or sum(src.decoded_bytes for src in prepared.sources) > max_batch_decoded_bytes
             ):
                 return None
@@ -2720,7 +2782,7 @@ class HighScaleWorkerCoordinator:
 
         is_final_chunk = True
         if active_sources:
-            source_chunks = self._chunk_active_sources(active_sources)
+            source_chunks = self._chunk_active_sources(active_sources, service_id=service_id, domain=domain)
             for chunk_idx, source_chunk in enumerate(source_chunks):
                 is_final_chunk = chunk_idx == len(source_chunks) - 1
                 unclaimable_keys: set[str] = set()
@@ -3076,7 +3138,11 @@ class HighScaleWorkerCoordinator:
         )
 
     def _chunk_active_sources(
-        self, active_sources: Sequence[SourceObjectDescriptor]
+        self,
+        active_sources: Sequence[SourceObjectDescriptor],
+        *,
+        service_id: str | None = None,
+        domain: str | None = None,
     ) -> list[list[SourceObjectDescriptor]]:
         max_batch_objects = max(
             1, int(os.getenv("HIGH_SCALE_MAX_BATCH_OBJECTS", str(HIGH_SCALE_DEFAULT_MAX_BATCH_OBJECTS)))
@@ -3085,12 +3151,25 @@ class HighScaleWorkerCoordinator:
             HIGH_SCALE_PAGE_MAX_BYTES,
             max(1, int(os.getenv("HIGH_SCALE_MAX_BATCH_BYTES", str(HIGH_SCALE_DEFAULT_MAX_BATCH_BYTES)))),
         )
+        effective_max_batch_bytes = max_batch_bytes
+        if service_id is not None and domain is not None:
+            ratio_fn = getattr(self._controller, "observed_decoded_ratio", None)
+            if callable(ratio_fn):
+                candidate = ratio_fn(service_id, domain)
+                if isinstance(candidate, (int, float)) and not isinstance(candidate, bool) and candidate > 0:
+                    ratio = max(_MIN_DECODED_RATIO, min(_MAX_DECODED_RATIO, float(candidate)))
+                    effective_max_batch_bytes = min(
+                        max_batch_bytes,
+                        max(1, int(HIGH_SCALE_BATCH_DECODED_MAX_BYTES / ratio)),
+                    )
         chunks: list[list[SourceObjectDescriptor]] = []
         current: list[SourceObjectDescriptor] = []
         current_bytes = 0
         for src in active_sources:
             src_bytes = max(0, int(src.size_bytes or 0))
-            if current and (len(current) >= max_batch_objects or (current_bytes + src_bytes) > max_batch_bytes):
+            if current and (
+                len(current) >= max_batch_objects or (current_bytes + src_bytes) > effective_max_batch_bytes
+            ):
                 chunks.append(current)
                 current = []
                 current_bytes = 0
@@ -3114,7 +3193,10 @@ class HighScaleWorkerCoordinator:
             rows = connection.execute(
                 "SELECT object_key, checksum, size_bytes, version FROM high_scale_source_objects "
                 "WHERE service_id=%s AND domain=%s AND status='discovered' AND lease_until IS NULL "
-                "AND (last_error IS NULL OR updated_at <= clock_timestamp() - interval '30 seconds') "
+                "AND ("
+                "(retry_after IS NOT NULL AND retry_after <= clock_timestamp()) "
+                "OR (retry_after IS NULL AND (last_error IS NULL OR updated_at <= clock_timestamp() - interval '30 seconds'))"
+                ") "
                 "ORDER BY discovered_at, object_key LIMIT %s",
                 (service_id, domain, self._page_size),
             ).fetchall()

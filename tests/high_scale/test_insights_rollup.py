@@ -4183,20 +4183,24 @@ def test_rollup_backfill_main_closes_pg_pool(monkeypatch: pytest.MonkeyPatch, ru
 
 def test_cleanup_stale_repair_generations_default_cap_and_sql_size() -> None:
     assert rollup_backfill.MAX_CLEANUP_BATCHES == 500
+    assert rollup_backfill.MAX_CLEANUP_CHUNKS == 10
     now = datetime(2026, 12, 29, 10, 0, tzinfo=UTC)
     old_ms = int(now.timestamp() * 1000) - 15 * 60 * 1000
     base_hour_ts = int(datetime(2026, 12, 29, 9, 0, tzinfo=UTC).timestamp())
     count = rollup_backfill.MAX_CLEANUP_BATCHES + 5
-    marker_rows = [
-        {
-            "hour_ts": base_hour_ts - (i % 24) * 3600,
-            "batch_id": str(uuid.UUID(int=i + 1)),
-            "min_gen": 1,
-            "max_gen": 2 + (i // 24),
-            "latest_built_at": old_ms,
-        }
-        for i in range(count)
-    ]
+    marker_rows = sorted(
+        [
+            {
+                "hour_ts": base_hour_ts - (i % 24) * 3600,
+                "batch_id": str(uuid.UUID(int=i + 1)),
+                "min_gen": 1,
+                "max_gen": 2 + (i // 24),
+                "latest_built_at": old_ms,
+            }
+            for i in range(count)
+        ],
+        key=lambda r: (r["hour_ts"], r["batch_id"]),
+    )
 
     seen_limits: list[int] = []
     alter_statements: list[tuple[str, dict[str, Any]]] = []
@@ -4217,21 +4221,24 @@ def test_cleanup_stale_repair_generations_default_cap_and_sql_size() -> None:
             if "LIMIT {limit:UInt64}" in sql:
                 limit = int(p["limit"])
                 seen_limits.append(limit)
+                rows = marker_rows
+                if "cursor_ts" in p:
+                    cursor_key = (int(p["cursor_ts"]), str(p["cursor_batch"]))
+                    rows = [r for r in rows if (int(r["hour_ts"]), str(r["batch_id"])) > cursor_key]
                 return [
-                    {"hour_ts": r["hour_ts"], "batch_id": r["batch_id"], "max_gen": r["max_gen"]}
-                    for r in marker_rows[:limit]
+                    {"hour_ts": r["hour_ts"], "batch_id": r["batch_id"], "max_gen": r["max_gen"]} for r in rows[:limit]
                 ]
             return marker_rows
 
     report = rollup_backfill.cleanup_stale_repair_generations(_FakeCleanupClient(), "svc-1", now=now)
-    assert seen_limits == [500]
+    assert seen_limits == [500, 500]
     assert report == rollup_backfill.RepairCleanupReport(
         service_id="svc-1",
         eligible_batches=count,
-        repair_batches_pruned=500,
-        marker_batches_pruned=500,
+        repair_batches_pruned=count,
+        marker_batches_pruned=count,
     )
-    assert len(alter_statements) == 2
+    assert len(alter_statements) == 4
     for sql, _params in alter_statements:
         assert len(sql.encode("utf-8")) < 65_536
 
@@ -4243,3 +4250,16 @@ def test_cleanup_stale_repair_generations_default_cap_and_sql_size() -> None:
     )
     assert len(worst_sql.encode("utf-8")) < 65_536
     assert len(worst_params) == 1 + 3 * rollup_backfill.MAX_CLEANUP_BATCHES
+
+    # Explicit max_chunks=1 stops after one bounded chunk.
+    seen_limits.clear()
+    alter_statements.clear()
+    capped = rollup_backfill.cleanup_stale_repair_generations(_FakeCleanupClient(), "svc-1", max_chunks=1, now=now)
+    assert seen_limits == [500]
+    assert capped == rollup_backfill.RepairCleanupReport(
+        service_id="svc-1",
+        eligible_batches=count,
+        repair_batches_pruned=500,
+        marker_batches_pruned=500,
+    )
+    assert len(alter_statements) == 2
