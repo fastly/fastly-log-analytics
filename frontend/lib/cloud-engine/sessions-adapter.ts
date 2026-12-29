@@ -1,6 +1,6 @@
-import { streamCloudRange, type EnsureCloudRangeOptions } from "./chunk-runner";
+import { streamCloudRange, type EnsureCloudRangeOptions, type RangeChunkInfo } from "./chunk-runner";
 import type { DuckDBReadContext } from "./dashboard/duckdb";
-import { type RowGroupFilterPredicate } from "./dashboard/parquet-projection";
+import { wholeReadLimits, type RowGroupFilterPredicate } from "./dashboard/parquet-projection";
 import type { CustomField } from "./dashboard/summaries";
 import { explicitBodyOrHeaderServiceId, readRequestParams } from "./query-params";
 import { CloudBudgetError, ensureCloudRange } from "./range-loader";
@@ -50,7 +50,8 @@ export interface SessionsAdapterDeps {
   runChunkedPlan: (
     plan: SessionsChunkedScanPlan,
     signal: AbortSignal,
-    onChunk: (read: DuckDBReadContext) => Promise<void>,
+    onChunk: (read: DuckDBReadContext, chunk?: RangeChunkInfo) => Promise<void>,
+    extra?: { newestFirst?: boolean; shouldStop?: () => boolean },
   ) => Promise<void>;
 }
 
@@ -98,9 +99,11 @@ export function sessionsInitialFrom(
 }
 
 export function sessionsProjectionExtras(
-  _pathname: string,
+  pathname: string,
 ): { preferWholeUpToBytes?: number } {
-  return {};
+  return pathname === "/api/sessions" && wholeReadLimits.closedHourUpToBytes > 0
+    ? { preferWholeUpToBytes: wholeReadLimits.closedHourUpToBytes }
+    : {};
 }
 
 export interface AttachSessionScanContext {
@@ -135,6 +138,7 @@ export function attachSessionScan(
           ? {
               projection: {
                 columns: [...columns],
+                ...sessionsProjectionExtras(ctx.pathname),
                 ...(ctx.rowGroupFilters.length ? { filters: [...ctx.rowGroupFilters] } : {}),
               },
             }
@@ -168,6 +172,7 @@ export function attachSessionScan(
             ? {
                 projection: {
                   columns: [...columns],
+                  ...sessionsProjectionExtras(ctx.pathname),
                   ...(ctx.rowGroupFilters.length ? { filters: [...ctx.rowGroupFilters] } : {}),
                 },
               }
@@ -247,7 +252,7 @@ export async function dispatchSessionsRequest(
       const res = await handleSessionsListChunked(
         params as unknown as SessionsListRequest,
         sessCtx,
-        (onChunk) => deps.runChunkedPlan(chunkPlan, request.signal, onChunk),
+        (onChunk, extra) => deps.runChunkedPlan(chunkPlan, request.signal, onChunk, extra),
       );
       return deps.jsonResponse(res.body, request, undefined, res.status);
     }
@@ -270,7 +275,7 @@ export async function dispatchSessionsRequest(
       const res = await handleSessionsListChunked(
         params as unknown as SessionsListRequest,
         sessCtx,
-        async (onChunk) => {
+        async (onChunk, extra) => {
           await streamCloudRange(
             sessScan.fullStart,
             sessScan.fullEnd,
@@ -282,12 +287,14 @@ export async function dispatchSessionsRequest(
                 ? {
                     projection: {
                       columns: listCols,
+                      ...sessionsProjectionExtras(pathname),
                       ...(rgFilters.length ? { filters: rgFilters } : {}),
                     },
                   }
                 : {}),
             },
-            async (chunkRead) => onChunk(chunkRead),
+            async (chunkRead, chunk) => onChunk(chunkRead, chunk),
+            extra,
           );
         },
       );

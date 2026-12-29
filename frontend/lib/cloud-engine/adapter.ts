@@ -1,6 +1,6 @@
 import { abortError } from "./abort";
 import { z } from "zod";
-import { streamCloudRange, type EnsureCloudRangeOptions } from "./chunk-runner";
+import { streamCloudRange, type EnsureCloudRangeOptions, type RangeChunkInfo } from "./chunk-runner";
 import {
   answerRollupInWorker,
   dashboardIdentityInvalidationGeneration,
@@ -1523,7 +1523,7 @@ function createEmptyReadContext(signal: AbortSignal): DuckDBReadContext {
 async function runChunkedPlan(
   plan: ChunkedScanPlan,
   signal: AbortSignal,
-  onChunk: (read: DuckDBReadContext) => Promise<void>,
+  onChunk: (read: DuckDBReadContext, chunk?: RangeChunkInfo) => Promise<void>,
   extra?: { newestFirst?: boolean; shouldStop?: () => boolean },
 ): Promise<void> {
   await streamCloudRange(
@@ -1532,8 +1532,8 @@ async function runChunkedPlan(
     signal,
     plan.datasets,
     plan.options,
-    async (read) => {
-      await onChunk(read);
+    async (read, chunk) => {
+      await onChunk(read, chunk);
     },
     { ...extra, ...(plan.initialSplit ? { initialSplit: true } : {}) },
   );
