@@ -146,7 +146,7 @@ def _seal_session_settled_rollup(client: object, service_id: str) -> None:
             client,  # type: ignore[arg-type]
             service_id,
             days=2,
-            skip_recent_buckets=2,
+            skip_recent_buckets=1,
             max_buckets=48,
             apply=True,
         )
