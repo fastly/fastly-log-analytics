@@ -3475,7 +3475,7 @@ def _evaluate(
             early_grouped.setdefault(gname, []).append(_prepare_standalone(definition, detection))
 
     with ThreadPoolExecutor(max_workers=max(1, max_workers), thread_name_prefix="hs-insights") as pool:
-        _prefetch_candidate_groups(early_grouped)
+        pool.submit(contextvars.copy_context().run, _prefetch_candidate_groups, early_grouped).result()
         early_futures = [
             pool.submit(contextvars.copy_context().run, partial(_run_group, g, u)) for g, u in early_grouped.items()
         ]

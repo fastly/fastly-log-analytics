@@ -3876,6 +3876,31 @@ class _InsightsClient:
         self._fields = ALL_FIELDS if fields is None else fields
         self._fail = fail or set()
 
+    def _candidate_rows(self, name: str) -> list[dict[str, Any]]:
+        base = name.removesuffix("_candidates")
+        if base in self._fail:
+            raise RuntimeError("clickhouse unavailable")
+        base_rows = self._rows.get(base, [])
+        if base == "batch_fingerprint_spread":
+            out: list[dict[str, Any]] = []
+            for row in base_rows:
+                if row.get("fp_val"):
+                    out.append({"kind": "fp", "k": row["fp_val"]})
+                if row.get("tls_ciphers_sha"):
+                    out.append({"kind": "cipher", "k": row["tls_ciphers_sha"]})
+            return out
+        if base == "batch_network_asn":
+            out_nasn: list[dict[str, Any]] = []
+            for row in base_rows:
+                if row.get("asn_str"):
+                    out_nasn.append({"kind": "asn", "k": str(row["asn_str"])})
+                if row.get("metro"):
+                    out_nasn.append({"kind": "metro", "k": str(row["metro"])})
+            return out_nasn
+        if base == "batch_origin_perf":
+            return [{"ok": 1}] if base_rows else []
+        return [{"k": row.get("ip") or row.get("url") or "cand"} for row in base_rows]
+
     def execute(self, sql: str, params: dict | None = None) -> list[dict]:
         params = params or {}
         self.calls.append((sql, params))
@@ -3907,35 +3932,26 @@ class _InsightsClient:
             return []
         if name == "low_and_slow_candidates":
             return [{"ip": row["ip"]} for row in self._rows.get("low_and_slow", []) if row.get("ip")]
-        if name.endswith("_candidates"):
-            base = name.removesuffix("_candidates")
-            if base in self._fail:
-                raise RuntimeError("clickhouse unavailable")
-            base_rows = self._rows.get(base, [])
-            if base == "batch_fingerprint_spread":
-                out: list[dict[str, Any]] = []
-                for row in base_rows:
-                    if row.get("fp_val"):
-                        out.append({"kind": "fp", "k": row["fp_val"]})
-                    if row.get("tls_ciphers_sha"):
-                        out.append({"kind": "cipher", "k": row["tls_ciphers_sha"]})
-                return out
-            if base == "batch_network_asn":
-                out_nasn: list[dict[str, Any]] = []
-                for row in base_rows:
-                    if row.get("asn_str"):
-                        out_nasn.append({"kind": "asn", "k": str(row["asn_str"])})
-                    if row.get("metro"):
-                        out_nasn.append({"kind": "metro", "k": str(row["metro"])})
-                return out_nasn
-            if base == "batch_origin_perf":
-                return [{"ok": 1}] if base_rows else []
-            return [{"k": row.get("ip") or row.get("url") or "cand"} for row in base_rows]
         if name.startswith("group_"):
             tags = re.findall(r"SELECT '(\w+)' AS _q, formatRow\('JSONEachRow', \*\) AS _r", sql)
-            if any(tag in self._fail for tag in tags):
+            if any(tag in self._fail or tag.removesuffix("_candidates") in self._fail for tag in tags):
                 raise RuntimeError("clickhouse unavailable")
-            return [{"_q": tag, "_r": json.dumps(row)} for tag in tags for row in self._rows.get(tag, [])]
+            out_group: list[dict[str, Any]] = []
+            for tag in tags:
+                rows = (
+                    self._candidate_rows(tag)
+                    if tag.endswith("_candidates") and tag != "crawler_disparity_candidates"
+                    else self._rows.get(tag, [])
+                )
+                for row in rows:
+                    out_group.append({"_q": tag, "_r": json.dumps(row)})
+            return out_group
+        if name == "crawler_disparity_referrals_window":
+            return self._rows.get("crawler_disparity_referrals", [])
+        if name == "crawler_disparity_referrals_baseline":
+            return self._rows.get("crawler_disparity_referrals", [])
+        if name.endswith("_candidates"):
+            return self._candidate_rows(name)
         if name == "compression_snapshot" and name not in self._rows:
             return [
                 {
@@ -4072,7 +4088,7 @@ def test_every_detection_runs_and_query_is_visible_scoped_and_parameterized() ->
         assert "event_timestamp < {window_end:DateTime64(3)}" in sql
         window_only = (
             qkey in {"batch_window_url", "batch_beaconing", "ddos_detection_events_buckets", "new_probe_urls_window"}
-            or qkey.endswith("_candidates")
+            or qkey.endswith(("_candidates", "_window"))
             or (qkey in DETECTIONS and DETECTIONS[qkey].window_only)
             or qkey in {"repeated_patterns_fp", "impossible_distance"}
         )
@@ -4401,6 +4417,8 @@ def _query_key_for(insight_id: str, queries: dict[str, tuple[str, dict[str, Any]
     if batch is not None:
         if f"batch_{batch.name}" in queries:
             return f"batch_{batch.name}"
+        if f"batch_{batch.name}_window" in queries:
+            return f"batch_{batch.name}_window"
         if f"batch_{batch.name}_candidates" in queries:
             return f"batch_{batch.name}_candidates"
     if insight_id not in queries:
@@ -4634,8 +4652,10 @@ def test_partial_insights_results_keep_card_errors_and_refresh_in_background(_in
     )
     assert _insight_cards(expired)["latency_regression"]["severity"] == "error"
     _drain_insights_refreshes()
-    expected_total = 3 * computed_calls
-    assert len(client.calls) == expected_total
+    expected_total = len(client.calls)
+    refresh_calls = client.calls[2 * computed_calls :]
+    assert 0 < len(refresh_calls) < computed_calls
+    assert all(not re.search(r"/\* insight:(?!group_)\w+_candidates \*/", sql) for sql, _ in refresh_calls)
 
     skew[0] += 200.0
     clean = insights_endpoint(service, req, None, None)
@@ -4872,7 +4892,7 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
                 and card["summary"] == "Requires 168h of historical data (only 5.0h available)"
                 and card["items"] == []
             )
-    assert {re.search(r"insight:(\w+)", sql).group(1) for sql, _ in client_short.calls} == {
+    assert {k for k in client_short.queries() if not k.startswith("group_")} == {
         "hour_requests",
         "history",
         "history_prior",
