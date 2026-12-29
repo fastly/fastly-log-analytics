@@ -824,7 +824,7 @@ def test_pure_v2_network_queries_omit_hist_bounds_and_limit_before_quantile_unpa
     hs_network.get_pop_health(svc, s_dt, e_dt)
     hs_network.get_transport_metrics(svc, start_iso, end_iso)
 
-    for tag in ("map_metro_v2", "heatmap_v2", "pop_v2", "transport_v2"):
+    for tag in ("map_metro_v2", "heatmap_whole_v2", "heatmap_v2", "pop_v2", "transport_v2"):
         sql = next(s for s in calls if f"/* hs_network:{tag} */" in s)
         assert "_hist_bounds" not in sql, f"{tag} should not carry _hist_bounds when no raw spans are stitched"
         assert "reinterpretAsUInt64" in sql, f"{tag} should use UInt64 bit-order sketch keys"
@@ -832,8 +832,17 @@ def test_pure_v2_network_queries_omit_hist_bounds_and_limit_before_quantile_unpa
     assert (
         mm_sql.index("arrayCumSum(rtt_m.2)") < mm_sql.index("FROM (") < mm_sql.index("LIMIT 200 BY is_metro, bucket_ts")
     )
+    assert mm_sql.count("arraySum(rtt_m.2)") == 1
+    assert mm_sql.count("arrayCumSum(rtt_m.2)") == 1
+    hm_whole_sql = next(s for s in calls if "/* hs_network:heatmap_whole_v2 */" in s)
+    assert hm_whole_sql.count("arraySum(rtt_m.2)") == 1
+    assert hm_whole_sql.count("arrayCumSum(rtt_m.2)") == 1
+    for unused in ("throughput_sk_", "rtt_min_sk_", "rtt_cong_sk_", "rtt_var_sk_", "c_speed", "bucket_ts"):
+        assert unused not in hm_whole_sql
     hm_sql = next(s for s in calls if "/* hs_network:heatmap_v2 */" in s)
-    assert hm_sql.index("arrayCumSum(rtt_m.2)") < hm_sql.index("FROM (") < hm_sql.index("LIMIT 200 BY is_whole, asn")
+    assert hm_sql.index("arrayCumSum(rtt_m.2)") < hm_sql.index("FROM (") < hm_sql.index("LIMIT 200 BY asn")
+    assert hm_sql.count("arraySum(rtt_m.2)") == 1
+    assert hm_sql.count("arrayCumSum(rtt_m.2)") == 1
 
 
 def test_quality_v1_rollup_bars_sql_is_valid_when_sampled(monkeypatch: pytest.MonkeyPatch) -> None:

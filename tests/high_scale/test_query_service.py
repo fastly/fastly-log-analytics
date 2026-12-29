@@ -5586,7 +5586,20 @@ def test_hourly_rollup_stitching_and_fallback() -> None:
         True,
     )
     assert can_use_hourly_rollup(client, "request", st, et) is not None
-    assert can_use_hourly_rollup(client, "request", st, st + timedelta(minutes=119)) is None
+    assert can_use_hourly_rollup(client, "request", st, st + timedelta(minutes=90)) is None
+    assert can_use_hourly_rollup(client, "request", st, st + timedelta(minutes=119)) == (
+        st.replace(hour=1, minute=0),
+        st.replace(hour=2, minute=0),
+    )
+    aligned = st.replace(hour=1, minute=0)
+    assert can_use_hourly_rollup(client, "request", aligned, aligned + timedelta(hours=1)) == (
+        aligned,
+        aligned + timedelta(hours=1),
+    )
+    assert can_use_hourly_rollup(client, "request", aligned, aligned + timedelta(minutes=90)) == (
+        aligned,
+        aligned + timedelta(hours=1),
+    )
     assert can_use_hourly_rollup(client, "request", st, st + timedelta(hours=2)) == (
         st.replace(hour=1, minute=0),
         st.replace(hour=2, minute=0),

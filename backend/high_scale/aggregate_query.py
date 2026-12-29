@@ -207,8 +207,6 @@ def can_use_hourly_rollup(
         return None
     start_utc = start.astimezone(UTC)
     end_utc = end.astimezone(UTC)
-    if (end_utc - start_utc).total_seconds() < 7200:
-        return None
     h_start = ceil_utc_hour(start_utc)
     h_end = floor_utc_hour(end_utc)
     if h_start >= h_end:
