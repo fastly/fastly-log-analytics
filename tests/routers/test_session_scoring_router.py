@@ -4160,7 +4160,8 @@ def test_composite_fast_path_resolves_relative_window_and_pins_hourly_plan(monke
     assert len(calls) == 2
     edge_sql, edge_params = calls[1]
     assert "request_aggregates_1h_v2 " in edge_sql
-    assert "arrayJoin([(1798376400, 100)])" in edge_sql
+    assert "bucket_start = toDateTime(1798376400, 'UTC') AND generation = toUInt64(100)" in edge_sql
+    assert "arrayJoin" not in edge_sql
     assert "request_aggregates_1h_v2_marker" not in edge_sql
     assert "request_aggregates_1h_v2_dirty" not in edge_sql
     assert "NOT IN (SELECT bucket_start FROM _clean_pairs)" not in edge_sql

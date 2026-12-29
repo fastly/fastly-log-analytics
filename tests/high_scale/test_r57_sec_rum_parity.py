@@ -501,8 +501,11 @@ def test_rum_folded_vitals_envs_quantiles_and_probe_rids_chdb_parity(
         assert not any("/* rum_analytics_vitals */" in sql for sql, _ in client.calls)
         assert not any("/* rum_analytics_environments */" in sql for sql, _ in client.calls)
         ctp_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
-        assert ctp_sql.count("FROM rum_vitals_facts") == 1
+        assert ctp_sql.count("FROM rum_vitals_facts") == 3
         assert ctp_sql.count("FROM rum_error_facts") == 1
+        assert "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" in ctp_sql
+        assert "GROUP BY metric_name_l" in ctp_sql
+        assert "GROUP BY GROUPING SETS ((browser), (os), (device))" in ctp_sql
         slow_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_slowest */" in sql)
         slow_params = next(p for sql, p in client.calls if "/* rum_analytics_slowest */" in sql)
         assert "event_timestamp >= {req_edge_start:DateTime64(3, 'UTC')}" in slow_sql
@@ -588,7 +591,7 @@ def test_rum_folded_vitals_envs_quantiles_and_probe_rids_chdb_parity(
 
 
 @pytest.mark.parametrize("enable_analyzer", [0, 1])
-def test_rum_single_scan_parity_subsampled_and_req_edge_bounds_chdb(
+def test_rum_3branch_parity_subsampled_and_req_edge_bounds_chdb(
     monkeypatch: pytest.MonkeyPatch,
     enable_analyzer: int,
 ) -> None:
@@ -665,8 +668,11 @@ def test_rum_single_scan_parity_subsampled_and_req_edge_bounds_chdb(
         with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
             res = hs_rum.rum_analytics(svc, "2026-12-20T00:00:00Z", "2026-12-21T00:00:00Z")
         ctp_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
-        assert ctp_sql.count("FROM rum_vitals_facts") == 1
+        assert ctp_sql.count("FROM rum_vitals_facts") == 3
         assert ctp_sql.count("FROM rum_error_facts") == 1
+        assert "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" in ctp_sql
+        assert "GROUP BY metric_name_l" in ctp_sql
+        assert "GROUP BY GROUPING SETS ((browser), (os), (device))" in ctp_sql
         assert res["beacon_count"] == 4
         assert res["pageview_count"] == 2
         assert res["interaction_count"] == 1
@@ -697,7 +703,7 @@ def test_rum_single_scan_parity_subsampled_and_req_edge_bounds_chdb(
         assert "FROM request_facts" not in slow_empty
         assert empty_res["slowest_urls"] == []
 
-        # Sub-sampled session (sample_rate < 1) preserves maxMapIf weighting in single scan.
+        # Sub-sampled session (sample_rate < 1) preserves maxMapIf weighting in 3-branch scan.
         db.query(
             "INSERT INTO rum_vitals_facts VALUES "
             f"('svc-r17', '{UUID(int=301)}', toDateTime64('2026-12-20 10:20:00', 3, 'UTC'), 0.5, '{vis}', 'visible', 'c_sub', NULL, 'r_sub', 'lcp', 3000, 'needs-improvement', '/p1', 'US', 'Edge', 'Windows', 'Desktop', '', '13335')"
@@ -708,7 +714,10 @@ def test_rum_single_scan_parity_subsampled_and_req_edge_bounds_chdb(
         with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
             sub_res = hs_rum.rum_analytics(svc, "2026-12-20T00:00:00Z", "2026-12-21T00:00:00Z")
         ctp_sub = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
-        assert ctp_sub.count("FROM rum_vitals_facts") == 1
+        assert ctp_sub.count("FROM rum_vitals_facts") == 3
+        assert "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" in ctp_sub
+        assert "GROUP BY metric_name_l" in ctp_sub
+        assert "GROUP BY GROUPING SETS ((browser), (os), (device))" in ctp_sub
         assert "maxMapIf(" in ctp_sub
         assert sub_res["estimated"] is True
         assert sub_res["beacon_count"] == 6

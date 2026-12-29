@@ -591,63 +591,27 @@ def test_rum_slowest_unsampled_subsampled_and_literal_probe(monkeypatch: pytest.
     assert "FROM request_facts PREWHERE" not in sql_sub
 
 
-def test_rum_analytics_counts_trends_pages_single_scan_vitals_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rum_analytics_counts_trends_pages_splits_vital_and_env_branches(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if "/* rum_analytics_counts_trends_pages */" in sql:
-            return [
-                {
-                    "kind": "count",
-                    "bucket": "1970-01-01 00:00:00",
-                    "path": "",
-                    "beacons": 4,
-                    "views": 4,
-                    "pageviews": 4,
-                    "interactions": 0,
-                    "errors": 0,
-                    "sampled": 0,
-                    "lcp": 2400.0,
-                    "cls": 0.08,
-                    "fcp": 1100.0,
-                    "ttfb": 350.0,
-                },
-                {
-                    "kind": "vital",
-                    "bucket": "1970-01-01 00:00:00",
-                    "path": "lcp",
-                    "v_p75": None,
-                    "v_total": 2,
-                    "v_good": 2,
-                    "v_ni": 0,
-                    "v_poor": 0,
-                },
-                {
-                    "kind": "vital",
-                    "bucket": "1970-01-01 00:00:00",
-                    "path": "inp",
-                    "v_p75": 140.0,
-                    "v_total": 2,
-                    "v_good": 2,
-                    "v_ni": 0,
-                    "v_poor": 0,
-                },
-            ]
+        if "/* rum_analytics_any_data */" in sql:
+            return [{"has_data": 1}]
         return []
 
     client = _FakeRealCHClient(_handler)
     with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
-        res = hs_rum.rum_analytics(
-            _service(client, "svc-rum-single-scan"), "2026-11-25T10:00:00Z", "2026-11-25T10:20:00Z"
-        )
+        hs_rum.rum_analytics(_service(client, "svc-rum-split-branches"), "2026-11-25T10:00:00Z", "2026-11-25T10:20:00Z")
     ctp_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
-    assert ctp_sql.count("FROM rum_vitals_facts") == 1
+    assert ctp_sql.count("FROM rum_vitals_facts") == 3
     assert ctp_sql.count("FROM rum_error_facts") == 1
-    assert (
-        "GROUP BY GROUPING SETS ((bucket_col), (pathname), (), "
-        "(src, metric_name_l), (src, browser), (src, os), (src, device))"
-    ) in ctp_sql
-    assert "metric_name_l IN ('inp', 'fid')" in ctp_sql
-    assert "if(g_b = 0, bucket_col, toDateTime('1970-01-01 00:00:00', 'UTC')) AS bucket" in ctp_sql
-    assert res["vitals"]["lcp"]["p75"] == 2.4
-    assert res["vitals"]["inp"]["p75"] == 140
+    assert "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" in ctp_sql
+    assert "SELECT 'vital' AS kind" in ctp_sql
+    assert "GROUP BY metric_name_l" in ctp_sql
+    assert "GROUP BY GROUPING SETS ((browser), (os), (device))" in ctp_sql
+    vital_branch = ctp_sql.split("SELECT 'vital' AS kind", 1)[1].split("UNION ALL", 1)[0]
+    env_branch = ctp_sql.split("GROUP BY GROUPING SETS ((browser), (os), (device))", 1)[0].rsplit("UNION ALL", 1)[1]
+    assert "uniqCombined64" not in vital_branch
+    assert "quantileExactInclusive" not in env_branch
+    events_branch = ctp_sql.split("SELECT 'vital' AS kind", 1)[0]
+    assert "quantileExactInclusiveOrNullIf(0.75)(metric_value, src = 'vitals')" not in events_branch
