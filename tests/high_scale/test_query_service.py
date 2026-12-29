@@ -4261,7 +4261,8 @@ def test_vary_fragmentation_and_ddos_detection_events_r55_sql_and_short_circuit(
             table=table,
         )
         if table == "request_facts_v2":
-            assert "uniqCombinedState(replaceRegexpOne(ifNull(IPv6NumToString(client_ip), '')," in refs_sql
+            assert "uniqCombinedState(assumeNotNull(client_ip)) AS ip_state" in refs_sql
+            assert "replaceRegexpOne" not in refs_sql
         else:
             assert "uniqCombinedState(client_ip) AS ip_state" in refs_sql
         assert "uniqCombinedMergeIf(ip_state, is_w)" in refs_sql
@@ -5981,9 +5982,14 @@ def test_insights_weighted_fact_sql_scopes_sample_weight_and_propagates_ctes(mon
         ("shield_path_degradation", queries["shield_path_degradation"][0]),
         ("timeout_split", timeout_sql),
     ):
-        if insight_id == "stale_browser_version":
-            assert "_sample_weight" not in sql.split("FROM request_facts", 1)[1]
-            assert sql.count("sumIf(") == 2 and "AS w_reqs" in sql and "AS b_reqs" in sql
+        if insight_id in ("stale_browser_version", "shield_path_degradation"):
+            if insight_id == "stale_browser_version":
+                assert "_sample_weight" not in sql.split("FROM request_facts", 1)[1]
+                assert sql.count("sumIf(") == 2 and "AS w_reqs" in sql and "AS b_reqs" in sql
+            else:
+                assert "sumIf(_sample_weight, is_w)" in sql
+                assert ", e.4 AS _sample_weight" in sql
+                assert "_sample_weight" not in sql.split("FROM request_facts", 1)[1].split("grp AS (", 1)[0]
             continue
         base_idx = sql.index("base AS (")
         body_idx = sql.index(")  , ", base_idx)
@@ -6000,7 +6006,7 @@ def test_insights_weighted_fact_sql_scopes_sample_weight_and_propagates_ctes(mon
         segment = crawler_sql.split(cte_prefix, 1)[1].split(" FROM ", 1)[0]
         assert "_sample_weight" in segment
     assert "sum(_sample_weight)" in queries["crawler_disparity_candidates"][0]
-    assert "e._sample_weight AS _sample_weight" in queries["shield_path_degradation"][0]
+    assert ", e.4 AS _sample_weight" in queries["shield_path_degradation"][0]
     assert "_sample_weight" in timeout_sql.split("prepared AS (", 1)[1].split(" FROM ", 1)[0]
 
 

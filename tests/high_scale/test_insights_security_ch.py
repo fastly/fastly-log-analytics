@@ -225,13 +225,15 @@ def test_insights_standalone_queries_use_prewhere_and_avoid_expensive_scans() ->
     stale_sql = _base_sql(DETECTIONS["stale_browser_version"], "stale_browser_version")
     assert "FROM request_facts PREWHERE " in stale_sql
     assert "IN (SELECT chrome_version FROM base" not in stale_sql
-    assert "uniqCombinedStateIf(client_ip, event_timestamp >= {window_start:DateTime64(3)}) AS w_ip_state" in stale_sql
-    assert "uniqCombinedMerge(w_ip_state) AS w_ips" in stale_sql
-    assert "multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider'])" in stale_sql
+    assert "by_ua AS (" not in stale_sql
+    assert "uniqCombinedIf(client_ip, event_timestamp >= {window_start:DateTime64(3)}) AS w_ips" in stale_sql
+    assert "extract(ua," not in stale_sql
+    assert "multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider'])" not in stale_sql
 
     shield_sql = _base_sql(DETECTIONS["shield_path_degradation"], "shield_path_degradation")
     assert "FROM request_facts PREWHERE " in shield_sql
-    assert "(rid != '' OR prid != '')" in shield_sql
+    assert "((is_edge AND rid != '') OR (is_shield AND prid != ''))" in shield_sql
+    assert "shield_logs" not in shield_sql
     assert "lower(edge)" not in shield_sql
 
 

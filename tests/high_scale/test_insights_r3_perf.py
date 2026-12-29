@@ -167,7 +167,7 @@ def test_batch_latency_dim_keeps_exact_quantile_and_splits_batch_fence() -> None
     assert "batch_id" in where or "high_scale_batch_publications" in where
 
 
-def test_stale_browser_version_groups_by_ua_and_merges_ips() -> None:
+def test_stale_browser_version_groups_by_cv_directly() -> None:
     now = datetime(2026, 12, 28, 9, 0, tzinfo=UTC)
     w_start = now - timedelta(hours=24)
     b_start = w_start - timedelta(days=7)
@@ -181,11 +181,15 @@ def test_stale_browser_version_groups_by_ua_and_merges_ips() -> None:
         window_end=now,
         table="request_facts",
     )
-    assert "by_ua AS (" in sql
-    assert "GROUP BY ua" in sql
-    assert "uniqCombinedStateIf(client_ip, event_timestamp >= {window_start:DateTime64(3)})" in sql
-    assert "uniqCombinedMerge(w_ip_state)" in sql
-    assert "chrome_version IN (SELECT extract(" not in sql
+    assert "by_ua AS (" not in sql
+    assert "by_cv AS (" in sql
+    assert "GROUP BY cv" in sql
+    assert "uniqCombinedIf(client_ip, event_timestamp >= {window_start:DateTime64(3)}) AS w_ips" in sql
+    assert "extract(ua," not in sql
+    assert "positionCaseInsensitive(ua," not in sql
+    assert "multiSearchAnyCaseInsensitive(ua," not in sql
+    assert "_chrome_ver IN (SELECT extract(" not in sql
+    assert sql.count("FROM request_facts") == 1
     pre, where = sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
     assert "batch_id" not in pre
     assert "batch_id" in where or "high_scale_batch_publications" in where

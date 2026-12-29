@@ -2420,11 +2420,10 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         dense_q = _run_window(dense_client, "svc-rem-row-21m-1h", window_hours=1.0)
 
         shield_sql = dense_q["shield_path_degradation"][0]
-        shield_base = shield_sql.split("shield_logs AS (")[0]
-        shield_logs = shield_sql.split("shield_logs AS (")[1].split("joined AS (")[0]
+        assert "shield_logs" not in shield_sql
+        shield_base = shield_sql.split("grp AS (")[0]
         shield_base_wins = _RANGE_RE_INS.findall(shield_base)
-        shield_logs_wins = _RANGE_RE_INS.findall(shield_logs)
-        assert shield_base_wins and shield_base_wins == shield_logs_wins
+        assert shield_base_wins
         assert sum(int(b) - int(a) for a, b in shield_base_wins) == 43380
         assert "sumIf(_sample_weight, is_w) * 20 AS w_cnt" in shield_sql
 
@@ -3864,9 +3863,11 @@ def test_r23_hs_insight_tier2_sql_shape() -> None:
     )
     stale_pre, stale_where = stale_sql.split("FROM request_facts PREWHERE ", 1)[1].split(" WHERE ", 1)
     assert "AS _chrome_ver) != '' AND toInt32OrZero(_chrome_ver) < 131" in stale_pre
-    assert "multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider'])" in stale_where
-    assert "by_ua AS (" in stale_sql
-    assert "_chrome_ver IN (SELECT extract(custom_fields['ua']" in stale_sql
+    assert "by_ua AS (" not in stale_sql
+    assert "GROUP BY cv HAVING" in stale_sql
+    assert "extract(ua," not in stale_sql
+    assert "multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider'])" not in stale_sql
+    assert "_chrome_ver IN (SELECT extract(" not in stale_sql
     assert "chrome_version != ''" not in stale_where
     assert "toInt32OrZero(chrome_version)" not in stale_where
 

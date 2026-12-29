@@ -151,7 +151,7 @@ def test_stale_browser_version_samples_window_and_guard_on_24h_plus() -> None:
     )
     assert "countIf(event_timestamp >= {window_start:DateTime64(3)}) * 4 AS w_reqs" in sql_24
     assert f"sumIf({sample_weight}, event_timestamp >= {{window_start:DateTime64(3)}}) * 4 AS w_guard_reqs" in sql_24
-    assert "sum(w_guard_reqs) >= 500)" in sql_24
+    assert "HAVING w_guard_reqs >= 500)" in sql_24
     assert "__W_SAMPLE__" not in sql_24
     assert "toDateTime(" in sql_24.split("PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
 
@@ -168,4 +168,4 @@ def test_stale_browser_version_samples_window_and_guard_on_24h_plus() -> None:
     )
     assert "countIf(event_timestamp >= {window_start:DateTime64(3)}) AS w_reqs" in sql_12
     assert f"sumIf({sample_weight}, event_timestamp >= {{window_start:DateTime64(3)}}) AS w_guard_reqs" in sql_12
-    assert "sum(w_guard_reqs) >= 500)" in sql_12
+    assert "HAVING w_guard_reqs >= 500)" in sql_12
