@@ -230,35 +230,26 @@ def scoped_effective_rollup_from_sql(
     repair_non_pk_scope = " AND ".join(
         c for c in visible_fact_clauses("request", table=ROLLUP_REPAIR_TABLE) if c != "service_id={service_id:String}"
     )
-    repair_inner_cols = ", ".join(
-        dict.fromkeys(("service_id", "bucket_start", "batch_id", "repair_generation", *out_cols))
-    )
+    repair_inner_cols = ", ".join(dict.fromkeys(("bucket_start", "batch_id", "repair_generation", *out_cols)))
     repair_outer_cols = ", ".join(f"r.{c}" for c in out_cols)
     settled_prefix = f"{settled_sql} UNION ALL " if settled_sql else ""
     # Aggregate repair_marker without FINAL (PK + version only) while keeping FINAL on
     # repair so duplicate inserts at the same generation cannot double-count.
-    # Split the base scan into clean hours vs marker-overlapping hours so clean hours
-    # skip the multi-column (service_id, bucket_start, batch_id) NOT IN filter, and prune
-    # repair FINAL to marked (bucket_start, batch_id) pairs in PREWHERE while keeping
-    # repair_generation strictly in the post-FINAL INNER JOIN.
+    # Omit service_id from latest_markers joins/NOT IN tuples (all branches PREWHERE service_id)
+    # so lookups hash fixed-width (bucket_start, batch_id) keys, and keep repair_generation
+    # strictly in the post-FINAL INNER JOIN.
     return (
         "(WITH latest_markers AS ("
-        "SELECT service_id, bucket_start, batch_id, max(repair_generation) AS repair_generation "
+        "SELECT bucket_start, batch_id, max(repair_generation) AS repair_generation "
         f"FROM {ROLLUP_REPAIR_MARKER_TABLE} PREWHERE {marker_prewhere} "
-        "GROUP BY service_id, bucket_start, batch_id"
+        "GROUP BY bucket_start, batch_id"
         ") "
         f"{settled_prefix}"
         f"SELECT {cols} FROM {ROLLUP_BASE_TABLE} AS b "
         f"PREWHERE {table_prewhere} "
         f"WHERE {base_non_pk_scope} "
-        "AND b.bucket_start NOT IN (SELECT DISTINCT bucket_start FROM latest_markers) "
-        "UNION ALL "
-        f"SELECT {cols} FROM {ROLLUP_BASE_TABLE} AS b "
-        f"PREWHERE {table_prewhere} "
-        f"WHERE {base_non_pk_scope} "
-        "AND b.bucket_start IN (SELECT DISTINCT bucket_start FROM latest_markers) "
-        "AND (b.service_id, b.bucket_start, b.batch_id) NOT IN ("
-        "SELECT service_id, bucket_start, batch_id FROM latest_markers"
+        "AND (b.bucket_start, b.batch_id) NOT IN ("
+        "SELECT bucket_start, batch_id FROM latest_markers"
         ") "
         "UNION ALL "
         f"SELECT {repair_outer_cols} FROM ("
@@ -267,7 +258,7 @@ def scoped_effective_rollup_from_sql(
         "AND (bucket_start, batch_id) IN (SELECT bucket_start, batch_id FROM latest_markers) "
         f"WHERE {repair_non_pk_scope}"
         ") AS r INNER JOIN latest_markers AS m "
-        "ON r.service_id = m.service_id AND r.bucket_start = m.bucket_start "
+        "ON r.bucket_start = m.bucket_start "
         "AND r.batch_id = m.batch_id AND r.repair_generation = m.repair_generation"
         ") AS eff"
     )

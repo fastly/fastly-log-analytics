@@ -734,3 +734,114 @@ def test_cleanup_stale_repair_generations_zero_built_at_uses_hour_settled_gen(
                 (b_fresh449_final, 440),
                 (b_fresh449_final, 449),
             }, (analyzer, nulls, remaining_markers)
+
+
+def test_cleanup_stale_repair_generations_single_gen_prunes_clean_hours_and_catches_stale(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    now = datetime(2026, 12, 29, 15, 0, tzinfo=UTC)
+    old_ms = int(now.timestamp() * 1000) - 20 * 60 * 1000
+    b_clean = "00000000-0000-0000-0000-000000000501"
+    b_orphan_hour = "00000000-0000-0000-0000-000000000502"
+    b_orphan = "00000000-0000-0000-0000-000000000503"
+    b_stale_merged = "00000000-0000-0000-0000-000000000504"
+    b_multi_a = "00000000-0000-0000-0000-000000000505"
+    b_multi_b = "00000000-0000-0000-0000-000000000506"
+
+    for analyzer in (0, 1):
+        for nulls in (0, 1):
+            db = f"r30_clean_a{analyzer}_n{nulls}"
+            session = chs.Session(str(tmp_path / db))
+            request.addfinalizer(session.close)
+            session.query(f"CREATE DATABASE {db}")
+            session.query(f"USE {db}")
+            _create_tables(session)
+            client = _ChdbClient(session, analyzer=analyzer, join_use_nulls=nulls)
+
+            # 10:00 clean single-gen (10), 11:00 single-gen (20) with unmarked orphan (5),
+            # 12:00 single-gen (30) with merged-away stale repair (15), 13:00 multi-gen (40, 45).
+            session.query(
+                "INSERT INTO request_insight_hourly_v2_repair "
+                "(service_id, bucket_start, shape, batch_id, publication_state, url, cf_cache, "
+                "request_count, row_count, repair_generation, source_checksum) VALUES "
+                f"('{_SVC}','2026-12-29 10:00:00','url_cache','{b_clean}','visible','/a','HIT',1.0,1,10,'c1'),"
+                f"('{_SVC}','2026-12-29 11:00:00','url_cache','{b_orphan_hour}','visible','/b','HIT',1.0,1,20,'c2'),"
+                f"('{_SVC}','2026-12-29 11:00:00','url_cache','{b_orphan}','visible','/bo','HIT',1.0,1,5,'co'),"
+                f"('{_SVC}','2026-12-29 12:00:00','url_cache','{b_stale_merged}','visible','/c','HIT',1.0,1,15,'cs'),"
+                f"('{_SVC}','2026-12-29 12:00:00','url_cache','{b_stale_merged}','visible','/c','MISS',2.0,2,30,'cn'),"
+                f"('{_SVC}','2026-12-29 13:00:00','url_cache','{b_multi_a}','visible','/ma','HIT',1.0,1,40,'c4'),"
+                f"('{_SVC}','2026-12-29 13:00:00','url_cache','{b_multi_b}','visible','/mb','HIT',1.0,1,40,'c4s'),"
+                f"('{_SVC}','2026-12-29 13:00:00','url_cache','{b_multi_b}','visible','/mb','MISS',2.0,2,45,'c5')"
+            )
+            session.query(
+                "INSERT INTO request_insight_hourly_v2_repair_marker "
+                "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+                f"('{_SVC}','2026-12-29 10:00:00','{b_clean}',10,'c1',{old_ms}),"
+                f"('{_SVC}','2026-12-29 11:00:00','{b_orphan_hour}',20,'c2',{old_ms}),"
+                f"('{_SVC}','2026-12-29 12:00:00','{b_stale_merged}',30,'cn',{old_ms}),"
+                f"('{_SVC}','2026-12-29 13:00:00','{b_multi_a}',40,'c4',{old_ms}),"
+                f"('{_SVC}','2026-12-29 13:00:00','{b_multi_b}',45,'c5',{old_ms})"
+            )
+
+            client.calls.clear()
+            report = rollup_backfill.cleanup_stale_repair_generations(client, _SVC, now=now)
+            assert report == rollup_backfill.RepairCleanupReport(
+                service_id=_SVC,
+                eligible_batches=5,
+                repair_batches_pruned=2,
+                marker_batches_pruned=0,
+            ), (analyzer, nulls, report)
+            min_queries = [
+                q
+                for q, _ in client.calls
+                if "min(repair_generation) AS min_g " in q and "FROM request_insight_hourly_v2_repair " in q
+            ]
+            assert len(min_queries) == 1 and "batch_id" not in min_queries[0], client.calls
+            join_queries = [q for q, _ in client.calls if "LIMIT {limit:UInt64}" in q]
+            assert len(join_queries) == 1
+            assert "NOT IN (SELECT bucket_start, batch_id, max_gen FROM eligible)" in join_queries[0]
+            _wait_mutations(session, db)
+
+            remaining = {
+                (str(r["batch_id"]), int(r["repair_generation"]))
+                for r in client.execute(
+                    "SELECT toString(batch_id) AS batch_id, repair_generation "
+                    "FROM request_insight_hourly_v2_repair WHERE service_id={service_id:String}",
+                    {"service_id": _SVC},
+                )
+            }
+            assert remaining == {
+                (b_clean, 10),
+                (b_orphan_hour, 20),
+                (b_orphan, 5),
+                (b_stale_merged, 30),
+                (b_multi_a, 40),
+                (b_multi_b, 45),
+            }, (analyzer, nulls, remaining)
+
+            # Second pass after deleting the stale row at 12:00 skips 10:00 and 12:00 in the join query.
+            client.calls.clear()
+            report2 = rollup_backfill.cleanup_stale_repair_generations(client, _SVC, now=now)
+            assert report2 == rollup_backfill.RepairCleanupReport(service_id=_SVC, eligible_batches=5)
+            assert not any(q.startswith("ALTER TABLE ") for q, _ in client.calls)
+            join_calls2 = [(q, p) for q, p in client.calls if "LIMIT {limit:UInt64}" in q]
+            assert len(join_calls2) == 1
+            join_params2 = join_calls2[0][1]
+            assert join_params2["range_start_0"] == datetime(2026, 12, 29, 11, 0, tzinfo=UTC)
+            assert join_params2["range_end_0"] == datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+            assert join_params2["range_start_1"] == datetime(2026, 12, 29, 13, 0, tzinfo=UTC)
+            assert join_params2["range_end_1"] == datetime(2026, 12, 29, 14, 0, tzinfo=UTC)
+
+            # When only clean single-gen hours exist, the repair join query is skipped completely.
+            session.query("TRUNCATE TABLE request_insight_hourly_v2_repair_marker")
+            session.query(
+                "INSERT INTO request_insight_hourly_v2_repair_marker "
+                "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+                f"('{_SVC}','2026-12-29 10:00:00','{b_clean}',10,'c1',{old_ms}),"
+                f"('{_SVC}','2026-12-29 12:00:00','{b_stale_merged}',30,'cn',{old_ms})"
+            )
+            client.calls.clear()
+            report3 = rollup_backfill.cleanup_stale_repair_generations(client, _SVC, now=now)
+            assert report3 == rollup_backfill.RepairCleanupReport(service_id=_SVC, eligible_batches=2)
+            assert any("min(repair_generation) AS min_g " in q for q, _ in client.calls)
+            assert not any("LIMIT {limit:UInt64}" in q for q, _ in client.calls)

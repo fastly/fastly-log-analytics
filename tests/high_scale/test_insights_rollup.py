@@ -218,11 +218,11 @@ def test_converted_detections_read_baseline_hours_from_the_rollup(insight_id: st
     fence = " AND ".join(visible_fact_clauses("request"))
     non_pk_fence = " AND ".join(c for c in visible_fact_clauses("request") if c != "service_id={service_id:String}")
     assert sql.count(fence) == expected_fact_scans
-    # Raw scans plus clean-hour base, overlapping-hour base, and repair scans in scoped_effective_rollup_from_sql.
-    assert sql.count(non_pk_fence) == expected_fact_scans + 3
+    # Raw scans plus base and repair scans in scoped_effective_rollup_from_sql.
+    assert sql.count(non_pk_fence) == expected_fact_scans + 2
     assert "event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)}" in sql
-    assert sql.count("bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}") == 4
-    assert sql.count("PREWHERE service_id={service_id:String} AND shape = ") == 3
+    assert sql.count("bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}") == 3
+    assert sql.count("PREWHERE service_id={service_id:String} AND shape = ") == 2
     rollup_branch = sql.split("UNION ALL", 1)[1]
     assert "custom_fields" not in rollup_branch and "event_timestamp" not in rollup_branch
     assert not re.search(r"\bcount(If)?\(", sql)
@@ -797,16 +797,17 @@ def test_effective_rollup_query_avoids_effective_view_and_matches_chdb_semantics
             f"PREWHERE b.service_id={{service_id:String}} AND b.shape IN ({shapes_sql}) "
             f"AND b.bucket_start >= {{{start_p}:DateTime64(3)}} "
             f"AND b.bucket_start < {{{end_p}:DateTime64(3)}} "
-            "WHERE (b.service_id, b.bucket_start, b.batch_id) NOT IN (" in sql
+            "WHERE (b.bucket_start, b.batch_id) NOT IN (" in sql
         )
         assert (
             f"FROM {ROLLUP_REPAIR_TABLE} FINAL "
             f"PREWHERE service_id={{service_id:String}} AND shape IN ({shapes_sql}) "
             f"AND bucket_start >= {{{start_p}:DateTime64(3)}} "
             f"AND bucket_start < {{{end_p}:DateTime64(3)}} "
-            "WHERE (bucket_start, batch_id) IN ("
+            "AND (bucket_start, batch_id) IN ("
             "SELECT bucket_start, batch_id FROM latest_markers"
-            ")" in sql
+            ") "
+            "GROUP BY bucket_start, batch_id, shape, repair_generation" in sql
         )
         assert "argMax(source_checksum, repair_generation) AS source_checksum" in sql
     assert "argMax(built_at, repair_generation) AS built_at" in chunk_sql
@@ -937,7 +938,7 @@ assert len(prewhere_lines) == 3, explain_txt
 assert all("not in" not in line.lower() for line in prewhere_lines), explain_txt
 assert any("Filter column:" in line and "not in" in line.lower() for line in explain_txt.splitlines()), explain_txt
 assert any(
-    "Filter column:" in line and "tuple(bucket_start, batch_id)" in line.lower()
+    "tuple(bucket_start, batch_id)" in line.lower() and "prewhere filter column:" in line.lower()
     for line in explain_txt.splitlines()
 ), explain_txt
 
@@ -3928,13 +3929,12 @@ for analyzer in (0, 1):
 explain = session.query("SET enable_analyzer = 1", "TSV")
 plan = session.query("EXPLAIN actions=1 " + _bind(scoped_sql), "TSV").bytes().decode()
 assert "request_insight_hourly_v2_repair)" in plan and "FINAL: 1" in plan, plan
-assert plan.count("Prewhere filter column:") == 4, plan
+assert plan.count("Prewhere filter column:") == 3, plan
 assert "tuple(bucket_start, batch_id) IN" in plan, plan
-assert plan.count("shape = \\'url_status\\'") >= 3 or plan.count("shape = 'url_status'") >= 3, plan
+assert plan.count("shape = \\'url_status\\'") >= 2 or plan.count("shape = 'url_status'") >= 2, plan
 assert plan.count("service_id = \\'svc1\\'") >= 3 or plan.count("service_id = 'svc1'") >= 3, plan
 assert "bucket_start >=" in plan and "bucket_start <" in plan, plan
-assert "b.bucket_start NOT IN (SELECT DISTINCT bucket_start FROM latest_markers)" in scoped_sql
-assert "b.bucket_start IN (SELECT DISTINCT bucket_start FROM latest_markers)" in scoped_sql
+assert "(b.bucket_start, b.batch_id) NOT IN (SELECT bucket_start, batch_id FROM latest_markers)" in scoped_sql
 assert len(_rows(f"SELECT request_count FROM {scoped_effective_rollup_from_sql('url_status', 'rollup_start', 'rollup_end', columns=('request_count',))}", 1, 0)) == 5
 
 print("CHDB_SCOPED_EFFECTIVE_ROLLUP_OK")
