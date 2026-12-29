@@ -864,14 +864,16 @@ describe("query schemas from footers", () => {
     const endMs = Date.parse("2026-11-25T04:32:00Z");
     const compact = { size: 20 * 1024 * 1024, start: new Date(startMs).toISOString(), end: new Date(endMs).toISOString() };
 
-    expect(prefersWholeForWideProjection(compact, 20, { fromMs: startMs + 9_000, toMs: endMs + 3_600_000 })).toBe(true);
-    expect(prefersWholeForWideProjection(compact, 16)).toBe(true);
+    expect(prefersWholeForWideProjection(compact, 20, { fromMs: startMs + 9_000, toMs: endMs + 3_600_000 })).toBe(false);
+    expect(prefersWholeForWideProjection(compact, 16)).toBe(false);
     expect(prefersWholeForWideProjection(compact, 15, { fromMs: startMs + 9_000, toMs: endMs + 3_600_000 })).toBe(false);
     expect(prefersWholeForWideProjection(compact, 11, { fromMs: startMs + 9_000, toMs: endMs + 3_600_000 })).toBe(false);
     expect(prefersWholeForWideProjection(compact, 20, { fromMs: endMs - 4 * 60_000, toMs: endMs + 3_600_000 })).toBe(false);
     expect(prefersWholeForWideProjection({ ...compact, size: 40 * 1024 * 1024 }, 20)).toBe(false);
     expect(prefersWholeForWideProjection({ ...compact, size: 6 * 1024 * 1024 }, 20)).toBe(false);
-    expect(prefersWholeForWideProjection({ ...compact, size: 7 * 1024 * 1024 }, 20)).toBe(true);
+    expect(prefersWholeForWideProjection({ ...compact, size: 7 * 1024 * 1024 }, 20)).toBe(false);
+    expect(prefersWholeForWideProjection({ ...compact, size: 7 * 1024 * 1024 }, 30)).toBe(false);
+    expect(prefersWholeForWideProjection({ ...compact, size: 5 * 1024 * 1024 }, 30)).toBe(true);
   });
 
   it("reads a high-overlap boundary compact whole-first on wide projections without footer probes", async () => {
@@ -982,7 +984,7 @@ describe("query schemas from footers", () => {
     }, nowMs)).toBe(false);
   });
 
-  it("projects 11-15 columns via ranges on a ~12 MiB compact= file while reading 20+ columns with >=50% overlap whole-first", async () => {
+  it("projects 11-20 columns via footer+ranges on a ~12 MiB compact= file instead of blind whole-file HTTP 200", async () => {
     const rgRows = 500;
     const rowGroups = 16;
     const totalRows = rgRows * rowGroups;
@@ -1057,6 +1059,7 @@ describe("query schemas from footers", () => {
 
     rangeCalls = 0;
     fileCalls = 0;
+    resetProjectedReadCache();
     const wide20Cols = [
       ...mid15Cols, "col16", "col17", "col18", "col19", "col20",
     ];
@@ -1065,9 +1068,9 @@ describe("query schemas from footers", () => {
       toMs: endMs,
     });
     const projected20 = await (await read20(entry)).read();
-    expect(fileCalls).toBe(1);
-    expect(rangeCalls).toBe(0);
-    expect(projected20.downloaded).toBe(bytes.byteLength);
+    expect(fileCalls).toBe(0);
+    expect(rangeCalls).toBeGreaterThan(0);
+    expect(projected20.downloaded).toBeLessThan(bytes.byteLength * 0.45);
     expect(await query({ "p20.parquet": projected20.bytes }, "SELECT count(*)::INT AS n FROM 'p20.parquet'"))
       .toEqual([{ n: 6000 }]);
   });
@@ -1184,7 +1187,15 @@ describe("query schemas from footers", () => {
     const window = { fromMs: startMs, toMs: endMs };
     expect(prefersWholeForWideProjection(compact20Mib, effectiveProjectedColumnCount(summaryFilteredCols), window)).toBe(false);
     expect(prefersWholeForWideProjection(compact20Mib, effectiveProjectedColumnCount(splitSummaryRawCols), window)).toBe(false);
-    expect(prefersWholeForWideProjection(compact20Mib, effectiveProjectedColumnCount(fullSevenSectionCols), window)).toBe(true);
+    expect(prefersWholeForWideProjection(compact20Mib, effectiveProjectedColumnCount(fullSevenSectionCols), window)).toBe(false);
+    const compact4Mib = { ...compact20Mib, size: 4 * 1024 * 1024 };
+    const prevClosedLimit = wholeReadLimits.closedHourUpToBytes;
+    wholeReadLimits.closedHourUpToBytes = 2 * 1024 * 1024;
+    try {
+      expect(prefersWholeForWideProjection(compact4Mib, effectiveProjectedColumnCount(fullSevenSectionCols), window)).toBe(true);
+    } finally {
+      wholeReadLimits.closedHourUpToBytes = prevClosedLimit;
+    }
 
     expect(effectiveProjectedColumnCount([
       "resp_header_content_encoding", "content_encoding",

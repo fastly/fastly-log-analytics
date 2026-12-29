@@ -6993,5 +6993,148 @@ describe("round 9 exact-weighted v4 insights sampling", () => {
     const staleRes = await insightsFromRollup(req, [], makeSource(scope, [], staleFetched), new AbortController().signal);
     expect(staleRes).not.toBeNull();
     expect(staleFetched).toContain(rKey);
+
+    // Same-epoch repeat after computing a recovered baseline must hit the verified in-memory cache
+    // without re-reading baseline summaries or insights-baseline.bin.
+    const sameEpochDerivedReads: string[] = [];
+    const sameEpochFetched: string[] = [];
+    const trackingSource = {
+      ...makeSource(scope, [], sameEpochFetched),
+      async readDerivedFile(key: string, identity: string) {
+        if (key.includes("insights-baseline")) sameEpochDerivedReads.push(key);
+        const hit = sharedDerived.get(`${key}|${identity}`);
+        return hit ? { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) } : null;
+      },
+    };
+    const sameEpochRes = await insightsFromRollup(req, [], trackingSource, new AbortController().signal);
+    expect(sameEpochRes).not.toBeNull();
+    expect(sameEpochFetched).not.toContain(b0Key);
+    expect(sameEpochFetched).not.toContain(b1Key);
+    expect(sameEpochFetched).not.toContain(rKey);
+    expect(sameEpochDerivedReads).toHaveLength(0);
+
+    // After a warm reload populates the in-memory cache from a verifiedRecovered derived hit,
+    // a subsequent call in the same epoch must hit memory without re-reading insights-baseline.bin.
+    await flushIdleWrites();
+    clearRollupQueryCache();
+    const reloadDerivedReads: string[] = [];
+    const reloadFetched: string[] = [];
+    const reloadSource = {
+      ...makeSource(scope, [], reloadFetched),
+      async readDerivedFile(key: string, identity: string) {
+        if (key.includes("insights-baseline")) reloadDerivedReads.push(key);
+        const hit = sharedDerived.get(`${key}|${identity}`);
+        return hit ? { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) } : null;
+      },
+    };
+    expect(await insightsFromRollup(req, [], reloadSource, new AbortController().signal)).not.toBeNull();
+    expect(reloadDerivedReads).toHaveLength(1);
+    reloadDerivedReads.length = 0;
+    reloadFetched.length = 0;
+    expect(await insightsFromRollup(req, [], reloadSource, new AbortController().signal)).not.toBeNull();
+    expect(reloadDerivedReads).toHaveLength(0);
+    expect(reloadFetched).not.toContain(b0Key);
+    expect(reloadFetched).not.toContain(b1Key);
+  });
+
+  it("reuses decoded per-file summaries across baselineManifestRevision shifts when a 2m file arrives", async () => {
+    const startMs = H0;
+    const midMs = H1;
+    const endMs = H2;
+    const b0Key = "processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=10-c1-n10-hrev1.parquet";
+    const s1Key = "processed/summary/request/year=2026/month=12/day=21/hour=11/summary=1797850800-1797850920-w1-n2.parquet";
+    const s2Key = "processed/summary/request/year=2026/month=12/day=21/hour=11/summary=1797850920-1797851040-w2-n2.parquet";
+    const r1Key = "processed/request/year=2026/month=12/day=21/hour=11/window=1797850800-1797850920-w1-n2.parquet";
+    const r2Key = "processed/request/year=2026/month=12/day=21/hour=11/window=1797850920-1797851040-w2-n2.parquet";
+    const exactV4 = [
+      { key: "flp_summary", value: "4" },
+      { key: "flp_summary_min_sample_prob", value: "0.25" },
+      { key: "flp_summary_weights_exact", value: "1" },
+    ];
+    const b0Buf = makeSamplingSummary(startMs, exactV4, { unsampled: true });
+    const s1Buf = makeSamplingSummary(midMs, exactV4, { unsampled: true });
+    const s2Buf = makeSamplingSummary(midMs + 120_000, exactV4, { unsampled: true });
+    const makeRaw = (ts: number) =>
+      parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(ts)] },
+          { name: "status", type: "INT64", data: [BigInt(200)] },
+          { name: "cache", type: "STRING", data: ["HIT"] },
+          { name: "resp_bytes", type: "INT64", data: [BigInt(100)] },
+        ],
+      });
+    const r1Buf = makeRaw(midMs + 10_000);
+    const r2Buf = makeRaw(midMs + 130_000);
+    const bufs: Record<string, ArrayBuffer> = { [b0Key]: b0Buf, [s1Key]: s1Buf, [s2Key]: s2Buf, [r1Key]: r1Buf, [r2Key]: r2Buf };
+    const b0File = { key: b0Key, start: new Date(startMs).toISOString(), end: new Date(midMs).toISOString(), size: b0Buf.byteLength, rows: 10, etag: '"rev-b0"', kind: "hour" as const, sources: 1 };
+    const s1File = { key: s1Key, start: new Date(midMs).toISOString(), end: new Date(midMs + 120_000).toISOString(), size: s1Buf.byteLength, rows: 2, etag: '"rev-s1"' };
+    const s2File = { key: s2Key, start: new Date(midMs + 120_000).toISOString(), end: new Date(midMs + 240_000).toISOString(), size: s2Buf.byteLength, rows: 2, etag: '"rev-s2"' };
+    const r1File = { key: r1Key, start: s1File.start, end: s1File.end, size: r1Buf.byteLength, rows: 1, etag: '"rev-r1"' };
+    const r2File = { key: r2Key, start: s2File.start, end: s2File.end, size: r2Buf.byteLength, rows: 1, etag: '"rev-r2"' };
+    const sharedDerived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const makeSrc = (scope: string, fetched: string[]) => ({
+      cacheScope: scope,
+      fetchJson: async () => ({ files: [], next_cursor: null, complete: true }),
+      fetchFile: async (key: string) => {
+        fetched.push(key);
+        return { bytes: bufs[key].slice(0), cached: false };
+      },
+      readDerivedFile: async (key: string, identity: string) => {
+        const hit = sharedDerived.get(`${key}|${identity}`);
+        return hit ? { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) } : null;
+      },
+      writeDerivedFile: async (key: string, identity: string, bytes: ArrayBuffer, meta: string) => {
+        sharedDerived.set(`${key}|${identity}`, { bytes: bytes.slice(0), meta });
+      },
+    });
+    const req = withSettings({
+      service_id: "example",
+      window_size_hrs: 1,
+      baseline_hours: 2,
+      clamp_end: new Date(endMs + 3_600_000).toISOString(),
+      earliest_log_at: new Date(startMs).toISOString(),
+    });
+    const scope = `r24-delta-${Math.random().toString(36).slice(2)}`;
+    clearRollupQueryCache();
+    const fetched1: string[] = [];
+    await insightsBaselineFromRollup(
+      req,
+      [],
+      makeSrc(scope, fetched1),
+      undefined,
+      INSIGHTS_BASELINE_SUMMARY_SPEC,
+      { rollupManifest: { raw: { files: [r1File], complete: true }, summaries: { files: [b0File, s1File], complete: true }, summaryFirst: true } },
+    );
+    expect(fetched1).toContain(b0Key);
+    expect(fetched1).toContain(s1Key);
+    await flushIdleWrites();
+
+    // Same epoch with a new 2-minute summary file: only the new delta file is fetched.
+    const fetched2: string[] = [];
+    await insightsBaselineFromRollup(
+      req,
+      [],
+      makeSrc(scope, fetched2),
+      undefined,
+      INSIGHTS_BASELINE_SUMMARY_SPEC,
+      { rollupManifest: { raw: { files: [r1File, r2File], complete: true }, summaries: { files: [b0File, s1File, s2File], complete: true }, summaryFirst: true } },
+    );
+    expect(fetched2).toEqual([s2Key]);
+    await flushIdleWrites();
+
+    // Warm reload (cleared RAM) with the shifted manifest still reuses persisted per-file rollups.
+    clearRollupQueryCache();
+    const fetched3: string[] = [];
+    await insightsBaselineFromRollup(
+      req,
+      [],
+      makeSrc(scope, fetched3),
+      undefined,
+      INSIGHTS_BASELINE_SUMMARY_SPEC,
+      { rollupManifest: { raw: { files: [r1File, r2File], complete: true }, summaries: { files: [b0File, s1File, s2File], complete: true }, summaryFirst: true } },
+    );
+    expect(fetched3).not.toContain(b0Key);
+    expect(fetched3).not.toContain(s1Key);
+    expect(fetched3).not.toContain(s2Key);
   });
 });

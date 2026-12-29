@@ -3847,4 +3847,83 @@ describe("standaloneShielding fanout cap, preflight spec isolation, and telemetr
     expect(subAnswer.shielding_analysis).toMatchObject({ has_data: false, rows: [], total_routes: 0 });
     expect(src.log.files).toContain(sub.key);
   });
+
+  it("subtracts prefetched fetchedRawIntervals for empty gap hours in standaloneShielding", async () => {
+    const h0 = HOURS[0];
+    const h1 = HOURS[1];
+    const h1Start = Date.parse(h1.start);
+    const certH1Buf = await makeShieldSummary(h1Start, { includeRoute: true, shieldReqs: 4 });
+    const h1File: ManifestFile = { ...h1, size: certH1Buf.byteLength, etag: `"h1-empty-gap-r24"`, kind: "hour" };
+    const src = Object.assign(
+      fixtureSource([fixturePage([])], { [h1File.key]: certH1Buf }, { json: [], files: [] }, [fixturePage([])]),
+      { cacheScope: "r24-shield-empty-gap" },
+    );
+    const served = await networkFromRollup(
+      "/api/network-health",
+      {
+        start_time: h0.start,
+        end_time: h1.end,
+        sections: ["shielding_analysis"],
+      },
+      src,
+      undefined,
+      undefined,
+      {
+        rollupManifest: {
+          raw: fixturePage([]),
+          summaries: fixturePage([h1File]),
+          summaryFirst: true,
+          fetchedRawIntervals: [{ startMs: Date.parse(h0.start), endMs: Date.parse(h0.end) }],
+        },
+      },
+    );
+    expect(served).toMatchObject({ shielding_analysis: { has_data: true, rows: [{ requests: 4 }] } });
+    expect(src.log.json).toEqual([]);
+  });
+
+  it("still fetches raw for a rejected bundle even when another empty hour is in fetchedRawIntervals", async () => {
+    const h1 = HOURS[0];
+    const h2 = HOURS[1];
+    const h1Start = Date.parse(h1.start);
+    const h2Start = Date.parse(h2.start);
+    const emptyStart = new Date(h1Start - 3_600_000).toISOString();
+    const emptyEnd = h1.start;
+    const uncertH1Buf = await makeShieldSummary(h1Start, { includeRoute: false, shieldReqs: 2 });
+    const certH2Buf = await makeShieldSummary(h2Start, { includeRoute: true, shieldReqs: 5 });
+    const h1File: ManifestFile = { ...h1, size: uncertH1Buf.byteLength, etag: `"h1-uncert-r24"`, kind: "hour" };
+    const h2File: ManifestFile = { ...h2, size: certH2Buf.byteLength, etag: `"h2-cert-r24"`, kind: "hour" };
+    const h1Raw = RAW.filter((f) => Date.parse(f.start) >= h1Start && Date.parse(f.end) <= Date.parse(h1.end));
+    const src = Object.assign(
+      fixtureSource(
+        [fixturePage(h1Raw)],
+        { [h1File.key]: uncertH1Buf, [h2File.key]: certH2Buf },
+        { json: [], files: [] },
+        [fixturePage([])],
+      ),
+      { cacheScope: "r24-shield-empty-gap-plus-reject" },
+    );
+    const answer = await networkFromRollup(
+      "/api/network-health",
+      {
+        start_time: emptyStart,
+        end_time: h2.end,
+        sections: ["shielding_analysis"],
+      },
+      src,
+      undefined,
+      undefined,
+      {
+        rollupManifest: {
+          raw: fixturePage([]),
+          summaries: fixturePage([h1File, h2File]),
+          summaryFirst: true,
+          fetchedRawIntervals: [{ startMs: Date.parse(emptyStart), endMs: Date.parse(emptyEnd) }],
+        },
+      },
+    );
+    expect(isShieldingPartial(answer)).toBe(true);
+    expect(src.log.json).toHaveLength(1);
+    expect(src.log.json[0]).toContain(encodeURIComponent(h1.start));
+    expect(src.log.json[0]).not.toContain(encodeURIComponent(emptyStart));
+  });
 });
