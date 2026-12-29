@@ -3198,14 +3198,151 @@ def test_pending_snapshot_from_before_a_quiet_spell_is_replaced_before_it_is_use
 ) -> None:
     c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
     snapshots = {
-        name: ch.PendingBatchSnapshot(datetime.now(UTC), {"request": (batch,)})
-        for name, batch in (("cached", "aa-1"), ("fresh", "bb-2"))
+        "cached": ch.PendingBatchSnapshot(datetime.now(UTC), {}),
+        "fresh": ch.PendingBatchSnapshot(datetime.now(UTC), {"request": ("bb-2",)}),
     }
     try:
         monkeypatch.setattr(c, "_compute_pending_batches", lambda _sid: snapshots["fresh"])
         c._pub_fence_cache["svc_alpha"] = (time.monotonic() - age_s, snapshots["cached"])
         assert c._get_pending_batches("svc_alpha") is snapshots[first_answer]
     finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_empty_pending_snapshot_keeps_30s_swr_without_early_refresh(settings, monkeypatch) -> None:
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    empty = ch.PendingBatchSnapshot(datetime.now(UTC), {})
+    bg_calls: list[str] = []
+    try:
+        monkeypatch.setattr(c, "_refresh_pending_batches_bg", bg_calls.append)
+        monkeypatch.setattr(
+            c, "_compute_pending_batches", lambda _sid: (_ for _ in ()).throw(AssertionError("unexpected refresh"))
+        )
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 15.0, empty)
+        assert c._get_pending_batches("svc_alpha") is empty
+        assert bg_calls == []
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_non_empty_pending_snapshot_refreshes_in_bg_at_short_ttl_and_sync_at_cutoff(settings, monkeypatch) -> None:
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    stale_pending = ch.PendingBatchSnapshot(datetime.now(UTC), {"request": ("aa-1",)})
+    fresh_empty = ch.PendingBatchSnapshot(datetime.now(UTC), {})
+    calls = 0
+    bg_done = threading.Event()
+    orig_bg = c._refresh_pending_batches_bg
+
+    def _fake_compute(_sid: str) -> ch.PendingBatchSnapshot:
+        nonlocal calls
+        calls += 1
+        return fresh_empty
+
+    def _wrapped_bg(service_id: str) -> None:
+        try:
+            orig_bg(service_id)
+        finally:
+            bg_done.set()
+
+    try:
+        monkeypatch.setattr(c, "_compute_pending_batches", _fake_compute)
+        monkeypatch.setattr(c, "_refresh_pending_batches_bg", _wrapped_bg)
+
+        # Fresh (< 5s): serves cached snapshot without spawning a refresh.
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 1.0, stale_pending)
+        assert c._get_pending_batches("svc_alpha") is stale_pending
+        assert calls == 0
+
+        # Between pending refresh TTL (5s) and sync cutoff (10s): SWR refreshes in background.
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 6.0, stale_pending)
+        assert c._get_pending_batches("svc_alpha") is stale_pending
+        assert bg_done.wait(timeout=5.0)
+        assert calls == 1
+        assert c._get_pending_batches("svc_alpha") is fresh_empty
+
+        # Past sync cutoff (>= 10s): refreshes synchronously so newly-visible rows are not hidden.
+        calls = 0
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 10.5, stale_pending)
+        assert c._get_pending_batches("svc_alpha") is fresh_empty
+        assert calls == 1
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_overdue_non_empty_pending_snapshot_coalesces_concurrent_callers_and_skips_stale_bg_write(
+    settings, monkeypatch
+) -> None:
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    old_pending = ch.PendingBatchSnapshot(datetime.now(UTC), {"request": ("aa-1",)})
+    newer_empty = ch.PendingBatchSnapshot(datetime.now(UTC), {})
+    bg_started, bg_release = threading.Event(), threading.Event()
+    sync_started, sync_release = threading.Event(), threading.Event()
+    sync_calls = 0
+    bg_done = threading.Event()
+    orig_bg = c._refresh_pending_batches_bg
+
+    def _fake_compute(_sid: str) -> ch.PendingBatchSnapshot:
+        nonlocal sync_calls
+        if getattr(ch.client._PENDING_BATCHES_TLS, "background", False):
+            bg_started.set()
+            assert bg_release.wait(5)
+            return old_pending
+        sync_calls += 1
+        sync_started.set()
+        assert sync_release.wait(5)
+        return newer_empty
+
+    def _wrapped_bg(service_id: str) -> None:
+        try:
+            orig_bg(service_id)
+        finally:
+            bg_done.set()
+
+    try:
+        monkeypatch.setattr(c, "_compute_pending_batches", _fake_compute)
+        monkeypatch.setattr(c, "_refresh_pending_batches_bg", _wrapped_bg)
+
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 6.0, old_pending)
+        assert c._get_pending_batches("svc_alpha") is old_pending
+        assert bg_started.wait(5)
+
+        # Even while the slower bg refresh is still running, an overdue pending snapshot refreshes once synchronously.
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 12.0, old_pending)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(c._get_pending_batches, "svc_alpha") for _ in range(4)]
+            assert sync_started.wait(5)
+            assert c._pub_fence_lock.acquire(timeout=2)
+            c._pub_fence_lock.release()
+            sync_release.set()
+            results = [f.result(timeout=5) for f in futures]
+        assert sync_calls == 1
+        assert all(r is newer_empty for r in results)
+
+        # Older bg refresh finishing later must not clobber the newer snapshot.
+        bg_release.set()
+        assert bg_done.wait(5)
+        assert c._pub_fence_cache["svc_alpha"][1] is newer_empty
+    finally:
+        sync_release.set()
+        bg_release.set()
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_overdue_pending_follower_falls_back_to_none_when_wait_times_out(settings, monkeypatch) -> None:
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    old_pending = ch.PendingBatchSnapshot(datetime.now(UTC), {"request": ("aa-1",)})
+    flight = threading.Event()
+    try:
+        monkeypatch.setattr(ch.client, "_PUB_FENCE_PENDING_WAIT_TIMEOUT_S", 0.05)
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 12.0, old_pending)
+        c._pub_fence_inflight["svc_alpha"] = flight
+        assert c._get_pending_batches("svc_alpha") is None
+    finally:
+        flight.set()
         c.close()
 
 
