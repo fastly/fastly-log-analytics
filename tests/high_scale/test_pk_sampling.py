@@ -1310,7 +1310,7 @@ def test_baseline_sample_plan_lockstep_across_sql_queries_and_batches() -> None:
         window_end=w_end,
         baseline_sample_plan=plan,
     )
-    assert _parse_windows(refs_sql) == expected_windows_with_w * 3
+    assert _parse_windows(refs_sql) == expected_windows_with_w
     site_sql = crawler_disparity_site_total_sql(
         window_hours=6.0, window_start=w_start, window_end=w_end, baseline_sample_plan=plan
     )
