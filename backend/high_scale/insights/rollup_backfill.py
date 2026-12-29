@@ -153,14 +153,13 @@ def _effective_rollup_query_sql(
     base_bucket_filter_sql: str | None = None,
 ) -> str:
     """Query effective rollup slices from base + repair tables with one filtered marker scan."""
-    hour_select = "hour, " if include_hour else ""
     base_hour_select = "b.bucket_start AS hour, " if include_hour else ""
     repair_hour_select = "r.bucket_start AS hour, " if include_hour else ""
-    group_by = "hour, batch_id, shape" if include_hour else "batch_id, shape"
+    base_group_by = "hour, b.batch_id, b.shape" if include_hour else "b.batch_id, b.shape"
+    repair_group_by = "hour, r.batch_id, r.shape" if include_hour else "r.batch_id, r.shape"
     built_at_marker = ", argMax(built_at, repair_generation) AS built_at" if include_built_at else ""
-    built_at_select = ", max(built_at) AS built_at" if include_built_at else ""
     built_at_base = ", toUInt64(0) AS built_at" if include_built_at else ""
-    built_at_repair = ", m.built_at AS built_at" if include_built_at else ""
+    built_at_repair = ", max(m.built_at) AS built_at" if include_built_at else ""
     shapes_sql = ", ".join(f"'{shape}'" for shape in ROLLUP_SHAPES)
     time_filter = (
         bucket_filter_sql
@@ -172,43 +171,42 @@ def _effective_rollup_query_sql(
         if base_bucket_filter_sql is not None
         else f"b.bucket_start >= {{{start_param}:DateTime64(3)}} AND b.bucket_start < {{{end_param}:DateTime64(3)}}"
     )
+    # Pre-aggregate repair rows by (bucket_start, batch_id, shape, repair_generation) after FINAL
+    # and omit service_id from the marker join/NOT IN tuple because all branches PREWHERE service_id.
     return (
         "WITH latest_markers AS ("
-        "SELECT service_id, bucket_start, batch_id, "
+        "SELECT bucket_start, batch_id, "
         "max(repair_generation) AS latest_generation, "
         f"argMax(source_checksum, repair_generation) AS source_checksum{built_at_marker} "
         f"FROM {ROLLUP_REPAIR_MARKER_TABLE} "
         f"PREWHERE service_id={{service_id:String}} AND {time_filter} "
-        "GROUP BY service_id, bucket_start, batch_id"
+        "GROUP BY bucket_start, batch_id"
         ") "
-        f"SELECT {hour_select}toString(batch_id) AS batch_id, shape, "
-        f"sum(row_count) AS row_count, any(source_checksum) AS source_checksum{built_at_select} "
-        "FROM ("
-        f"SELECT {base_hour_select}b.batch_id AS batch_id, b.shape AS shape, "
-        f"b.row_count AS row_count, '' AS source_checksum{built_at_base} "
+        f"SELECT {base_hour_select}toString(b.batch_id) AS batch_id, b.shape AS shape, "
+        f"sum(b.row_count) AS row_count, '' AS source_checksum{built_at_base} "
         f"FROM {ROLLUP_BASE_TABLE} AS b "
         f"PREWHERE b.service_id={{service_id:String}} AND b.shape IN ({shapes_sql}) AND {b_time_filter} "
-        "WHERE (b.service_id, b.bucket_start, b.batch_id) NOT IN ("
-        "SELECT service_id, bucket_start, batch_id FROM latest_markers"
+        "WHERE (b.bucket_start, b.batch_id) NOT IN ("
+        "SELECT bucket_start, batch_id FROM latest_markers"
         ") "
+        f"GROUP BY {base_group_by} "
         "UNION ALL "
-        f"SELECT {repair_hour_select}r.batch_id AS batch_id, r.shape AS shape, "
-        f"r.row_count AS row_count, m.source_checksum AS source_checksum{built_at_repair} "
+        f"SELECT {repair_hour_select}toString(r.batch_id) AS batch_id, r.shape AS shape, "
+        f"sum(r.row_count) AS row_count, any(m.source_checksum) AS source_checksum{built_at_repair} "
         "FROM ("
-        "SELECT service_id, bucket_start, batch_id, shape, row_count, repair_generation "
+        "SELECT bucket_start, batch_id, shape, repair_generation, sum(row_count) AS row_count "
         f"FROM {ROLLUP_REPAIR_TABLE} FINAL "
         f"PREWHERE service_id={{service_id:String}} AND shape IN ({shapes_sql}) AND {time_filter} "
-        "WHERE (bucket_start, batch_id) IN ("
+        "AND (bucket_start, batch_id) IN ("
         "SELECT bucket_start, batch_id FROM latest_markers"
-        ")"
+        ") "
+        "GROUP BY bucket_start, batch_id, shape, repair_generation"
         ") AS r "
         "INNER JOIN latest_markers AS m "
-        "ON r.service_id = m.service_id "
-        "AND r.bucket_start = m.bucket_start "
+        "ON r.bucket_start = m.bucket_start "
         "AND r.batch_id = m.batch_id "
-        "AND r.repair_generation = m.latest_generation"
-        ") "
-        f"GROUP BY {group_by}"
+        "AND r.repair_generation = m.latest_generation "
+        f"GROUP BY {repair_group_by}"
     )
 
 
@@ -767,12 +765,17 @@ def _stale_delete_sql(
     return sql, params
 
 
-def _eligible_markers_sql() -> str:
+def _eligible_markers_sql(*, bucket_filter_sql: str | None = None) -> str:
     # repair_generation comes from a monotonic Postgres sequence (not epoch ms). Non-final chunks
     # and dirty_at-interrupted repairs write built_at=0, so when latest_built_at=0 age is bounded
     # by the highest generation in the same hour with built_at in (0, cutoff_ms].
+    time_filter = (
+        bucket_filter_sql
+        if bucket_filter_sql is not None
+        else "bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)}"
+    )
     return (
-        "SELECT service_id, bucket_start, batch_id, min_gen, max_gen, latest_built_at "
+        "SELECT bucket_start, batch_id, min_gen, max_gen, latest_built_at "
         "FROM ("
         "SELECT service_id, bucket_start, batch_id, "
         "min(repair_generation) AS min_gen, "
@@ -781,9 +784,7 @@ def _eligible_markers_sql() -> str:
         "max(maxIf(repair_generation, built_at > 0 AND built_at <= {cutoff_ms:UInt64})) "
         "OVER (PARTITION BY service_id, bucket_start) AS settled_max_gen "
         f"FROM {ROLLUP_REPAIR_MARKER_TABLE} "
-        "PREWHERE service_id={service_id:String} "
-        "AND bucket_start >= {start:DateTime64(3)} "
-        "AND bucket_start < {end:DateTime64(3)} "
+        f"PREWHERE service_id={{service_id:String}} AND {time_filter} "
         "GROUP BY service_id, bucket_start, batch_id"
         ") "
         "WHERE max_gen > 0 "
@@ -791,6 +792,21 @@ def _eligible_markers_sql() -> str:
         "(latest_built_at > 0 AND latest_built_at <= {cutoff_ms:UInt64}) "
         "OR (latest_built_at = 0 AND max_gen <= settled_max_gen)"
         ")"
+    )
+
+
+def _cleanup_hour_filter(
+    hours: Sequence[datetime],
+    start: datetime,
+    end: datetime,
+    *,
+    column: str,
+) -> tuple[str, dict[str, Any]]:
+    if len(_contiguous_hour_ranges(hours)) <= 32:
+        return _hour_ranges_sql(hours, column)
+    return (
+        f"{column} >= {{start:DateTime64(3)}} AND {column} < {{end:DateTime64(3)}}",
+        {"start": start, "end": end},
     )
 
 
@@ -833,52 +849,86 @@ def cleanup_stale_repair_generations(
     )
     eligible_count = 0
     stale_markers: list[tuple[int, str, int]] = []
+    hour_max_gens: dict[int, set[int]] = {}
     for row in marker_rows:
         max_gen = int(str(row["max_gen"]))
         if max_gen <= 0:
             continue
+        hour_ts = int(str(row["hour_ts"]))
         eligible_count += 1
+        hour_max_gens.setdefault(hour_ts, set()).add(max_gen)
         if int(str(row["min_gen"])) < max_gen:
-            stale_markers.append((int(str(row["hour_ts"])), str(UUID(str(row["batch_id"]))), max_gen))
+            stale_markers.append((hour_ts, str(UUID(str(row["batch_id"]))), max_gen))
     if not eligible_count:
         return RepairCleanupReport(service_id=service_id)
 
     # Query repair rows even when marker_rows already merged away older generations, because
     # repair's 21-column ORDER BY retains old rows whenever repaired dimensions changed.
-    repair_rows = (
-        _execute_with_optional_settings(
-            client,
-            f"WITH eligible AS ({eligible_sql}) "
-            "SELECT toUInt32(toUnixTimestamp(r.bucket_start)) AS hour_ts, "
-            "toString(r.batch_id) AS batch_id, "
-            "any(e.max_gen) AS max_gen "
-            f"FROM {ROLLUP_REPAIR_TABLE} AS r "
-            "INNER JOIN eligible AS e "
-            "ON r.service_id = e.service_id AND r.bucket_start = e.bucket_start AND r.batch_id = e.batch_id "
-            "WHERE r.service_id={service_id:String} "
-            "AND r.bucket_start >= {start:DateTime64(3)} "
-            "AND r.bucket_start < {end:DateTime64(3)} "
-            "AND (r.bucket_start, r.batch_id) IN (SELECT bucket_start, batch_id FROM eligible) "
-            "AND r.repair_generation < e.max_gen "
-            "GROUP BY r.bucket_start, r.batch_id "
-            "ORDER BY r.bucket_start, r.batch_id "
-            "LIMIT {limit:UInt64}",
-            {
-                "service_id": service_id,
-                "start": start,
-                "end": end,
-                "cutoff_ms": cutoff_ms,
-                "limit": max_batches,
-            },
-            _PLAN_SETTINGS,
+    # Hours where every eligible batch shares one max_gen only need min(repair_generation)
+    # (skipping the UUID batch_id column); any hour with min_g < max_gen falls through to the
+    # exact per-batch join alongside multi-gen hours.
+    single_gen_hours = {h: next(iter(gens)) for h, gens in hour_max_gens.items() if len(gens) == 1}
+    suspect_hours = {h for h, gens in hour_max_gens.items() if len(gens) > 1}
+    if single_gen_hours:
+        single_dts = [datetime.fromtimestamp(h, tz=UTC) for h in single_gen_hours]
+        s_filter, s_params = _cleanup_hour_filter(single_dts, start, end, column="bucket_start")
+        min_rows = (
+            _execute_with_optional_settings(
+                client,
+                "SELECT toUInt32(toUnixTimestamp(bucket_start)) AS hour_ts, min(repair_generation) AS min_g "
+                f"FROM {ROLLUP_REPAIR_TABLE} "
+                f"PREWHERE service_id={{service_id:String}} AND {s_filter} "
+                "GROUP BY bucket_start",
+                {"service_id": service_id, **s_params},
+                _PLAN_SETTINGS,
+            )
+            or []
         )
-        or []
-    )
-    stale_repairs = [
-        (int(str(row["hour_ts"])), str(UUID(str(row["batch_id"]))), int(str(row["max_gen"])))
-        for row in repair_rows
-        if int(str(row["max_gen"])) > 0
-    ]
+        for row in min_rows:
+            hour_ts = int(str(row["hour_ts"]))
+            expected_gen = single_gen_hours.get(hour_ts)
+            if expected_gen is not None and int(str(row["min_g"])) < expected_gen:
+                suspect_hours.add(hour_ts)
+
+    stale_repairs: list[tuple[int, str, int]] = []
+    if suspect_hours:
+        suspect_dts = [datetime.fromtimestamp(h, tz=UTC) for h in suspect_hours]
+        e_filter, e_params = _cleanup_hour_filter(suspect_dts, start, end, column="bucket_start")
+        r_filter, _ = _cleanup_hour_filter(suspect_dts, start, end, column="r.bucket_start")
+        repair_eligible_sql = _eligible_markers_sql(bucket_filter_sql=e_filter)
+        repair_rows = (
+            _execute_with_optional_settings(
+                client,
+                f"WITH eligible AS (SELECT bucket_start, batch_id, max_gen FROM ({repair_eligible_sql})) "
+                "SELECT toUInt32(toUnixTimestamp(r.bucket_start)) AS hour_ts, "
+                "toString(r.batch_id) AS batch_id, "
+                "any(e.max_gen) AS max_gen "
+                f"FROM {ROLLUP_REPAIR_TABLE} AS r "
+                "INNER JOIN eligible AS e "
+                "ON r.bucket_start = e.bucket_start AND r.batch_id = e.batch_id "
+                f"WHERE r.service_id={{service_id:String}} AND {r_filter} "
+                "AND (r.bucket_start, r.batch_id, r.repair_generation) NOT IN ("
+                "SELECT bucket_start, batch_id, max_gen FROM eligible"
+                ") "
+                "AND r.repair_generation < e.max_gen "
+                "GROUP BY r.bucket_start, r.batch_id "
+                "ORDER BY r.bucket_start, r.batch_id "
+                "LIMIT {limit:UInt64}",
+                {
+                    "service_id": service_id,
+                    "cutoff_ms": cutoff_ms,
+                    "limit": max_batches,
+                    **e_params,
+                },
+                _PLAN_SETTINGS,
+            )
+            or []
+        )
+        stale_repairs = [
+            (int(str(row["hour_ts"])), str(UUID(str(row["batch_id"]))), int(str(row["max_gen"])))
+            for row in repair_rows
+            if int(str(row["max_gen"])) > 0
+        ]
     if stale_repairs:
         repair_sql, repair_params = _stale_delete_sql(ROLLUP_REPAIR_TABLE, service_id, stale_repairs)
         _execute_with_optional_settings(client, repair_sql, repair_params, _PLAN_SETTINGS)

@@ -4951,7 +4951,7 @@ def test_build_geo_branch_preagg_chdb_parity(tmp_path: Path, request: pytest.Fix
     )
     session.query("SET enable_analyzer = 1")
     plan = session.query("EXPLAIN actions=1 " + _bind(full_sql), "TSV").bytes().decode()
-    assert plan.count("Prewhere filter column:") == 9, plan
+    assert plan.count("Prewhere filter column:") == 7, plan
     assert plan.count("tuple(bucket_start, batch_id) IN") == 2, plan
     assert plan.count("FINAL: 1") == 2, plan
     assert len(_run(full_sql, 1, 0)) == 7
