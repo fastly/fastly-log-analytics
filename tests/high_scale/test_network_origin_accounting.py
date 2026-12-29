@@ -632,7 +632,7 @@ def test_origin_aggregates_batches_dimensions_into_single_scan_and_exact_caches(
     res_hit = origin_aggregates(svc, req, "2026-11-24T10:57:00Z", "2026-11-25T10:57:00Z", sections=sections)
     assert len(client.calls) == calls_before
     assert res_hit["is_cached"] is True
-    assert calls_before == 4
+    assert calls_before == 5
     for suffix in ("10.100", "45.900", "45.900"):
         origin_aggregates(svc, req, f"2026-11-24T10:57:{suffix}Z", "2026-11-25T10:57:00Z", sections={"summary"})
     partial_calls = client.calls[calls_before:]

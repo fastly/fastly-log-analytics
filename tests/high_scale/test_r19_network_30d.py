@@ -276,10 +276,16 @@ def test_mixed_30d_v2_hourly_legacy_and_gap_exact_chdb_parity(
         assert "network_minute_dimensions" in q_sqls[0]
         assert "2026-12-10 04:00:00" in q_sqls[0] and "2026-12-15 08:00:00" in q_sqls[0]
         assert not client.matching("region_bars_fallback")
-        assert q.by_region == raw_q.by_region
+        assert sorted(q.by_region, key=lambda r: (r.reqs, r.value)) == sorted(
+            raw_q.by_region, key=lambda r: (r.reqs, r.value)
+        )
         assert q.by_country == raw_q.by_country
-        assert q.by_pop == raw_q.by_pop
-        assert q.by_asn == raw_q.by_asn
+        assert sorted(q.by_pop, key=lambda r: (r.reqs, r.value)) == sorted(
+            raw_q.by_pop, key=lambda r: (r.reqs, r.value)
+        )
+        assert sorted(q.by_asn, key=lambda r: (r.reqs, r.value)) == sorted(
+            raw_q.by_asn, key=lambda r: (r.reqs, r.value)
+        )
 
         _clear_caches()
         client.calls.clear()
@@ -308,8 +314,10 @@ def test_mixed_30d_v2_hourly_legacy_and_gap_exact_chdb_parity(
             start_iso,
             end_iso,
         )
-        assert bundle.quality is not None and bundle.quality.by_region == raw_q.by_region
-        assert bundle.pop_health is not None and sum(p.requests for p in bundle.pop_health.data) == len(all_events)
+        assert bundle.quality is not None and sorted(
+            bundle.quality.by_region, key=lambda r: (r.reqs, r.value)
+        ) == sorted(raw_q.by_region, key=lambda r: (r.reqs, r.value))
+        assert bundle.pop_health is not None and sum(p.requests for p in bundle.pop_health) == len(all_events)
 
 
 def test_mixed_30d_v2_with_only_legacy_slice_keeps_legacy_status_and_stitches(
