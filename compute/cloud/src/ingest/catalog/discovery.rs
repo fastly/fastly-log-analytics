@@ -428,6 +428,51 @@ fn bounds(file: &Output) -> Option<(i64, i64)> {
     file_bounds(&file.key)
 }
 
+fn is_always_single_part_key(key: &str) -> bool {
+    crate::ingest::bundle::parse_name(key).is_some()
+        || key
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name.starts_with("summary="))
+}
+
+fn strong_file_etag(file: &Output) -> Option<String> {
+    let raw = file.md5.trim();
+    if raw.starts_with("W/") || raw.starts_with("w/") {
+        return None;
+    }
+    let tag = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
+    let (hex_part, is_multipart) = match tag.split_once('-') {
+        Some((h, n))
+            if !n.is_empty()
+                && !n.starts_with('0')
+                && n.len() <= 5
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && n.parse::<u32>().is_ok_and(|c| (1..=10_000).contains(&c)) =>
+        {
+            (h, true)
+        }
+        Some(_) => return None,
+        None => (tag.as_str(), false),
+    };
+    if hex_part.len() != 32 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    // worker::put_parts records whole-body MD5 for multipart uploads (> PART_BYTES),
+    // which does not match S3's `<md5>-<parts>` ETag on /api/file and /fos/.
+    if !is_multipart
+        && file.bytes > crate::ingest::compaction::PART_BYTES as u64
+        && !is_always_single_part_key(&file.key)
+    {
+        return None;
+    }
+    Some(format!("\"{tag}\""))
+}
+
 pub fn entry(file: &Output, generation: u64) -> Value {
     let (start, end) = bounds(file).unwrap_or((i64::MIN / 1000, i64::MAX / 1000));
     let mut value = json!({
@@ -436,6 +481,9 @@ pub fn entry(file: &Output, generation: u64) -> Value {
         "identity": if file.md5.is_empty() {file.key.clone()} else {file.md5.clone()},
         "catalog_generation": generation,
     });
+    if let Some(etag) = strong_file_etag(file) {
+        value["etag"] = etag.into();
+    }
     if let Some(name) = crate::telemetry::compact::parse_compact_name(&file.key) {
         value["sources"] = name.sources.into();
         value["span"] = json!([rfc3339(name.a as i64), rfc3339(name.b as i64)]);
@@ -9536,5 +9584,405 @@ mod tests {
             .files
             .iter()
             .all(|f| !f["key"].as_str().unwrap().contains("sub_bundle=13-45-")));
+    }
+
+    #[test]
+    fn entry_emits_strong_etag_only_for_verified_md5_and_skips_ambiguous_large_raw() {
+        let md5 = "0123456789abcdef0123456789abcdef";
+        let upper_md5 = "0123456789ABCDEF0123456789ABCDEF";
+        let part_bytes = crate::ingest::compaction::PART_BYTES as u64;
+        let raw_key = "processed/request/year=2026/month=12/day=29/hour=06/window=1798524000-1798524060-a1-n10.parquet";
+        let bundle_key = "processed/summary_bundle/request/year=2026/month=12/day=29/hour_bundle=06-c60-n600-h0123456789abcdef.parquet";
+        let summary_key = "processed/summary/request/year=2026/month=12/day=29/hour=06/summary=1798524000-1798524060-a1-n10.parquet";
+
+        let single = entry(
+            &Output {
+                key: raw_key.into(),
+                bytes: part_bytes,
+                rows: 10,
+                md5: md5.into(),
+                metadata: None,
+            },
+            7,
+        );
+        assert_eq!(single["etag"], format!("\"{md5}\""));
+        assert_eq!(single["identity"], md5);
+
+        let upper = entry(
+            &Output {
+                key: raw_key.into(),
+                bytes: 128,
+                rows: 10,
+                md5: upper_md5.into(),
+                metadata: None,
+            },
+            7,
+        );
+        assert_eq!(upper["etag"], format!("\"{md5}\""));
+
+        let quoted = entry(
+            &Output {
+                key: raw_key.into(),
+                bytes: 128,
+                rows: 10,
+                md5: format!("\"{md5}\""),
+                metadata: None,
+            },
+            7,
+        );
+        assert_eq!(quoted["etag"], format!("\"{md5}\""));
+
+        let multipart = entry(
+            &Output {
+                key: raw_key.into(),
+                bytes: part_bytes + 1,
+                rows: 10,
+                md5: format!("{md5}-2"),
+                metadata: None,
+            },
+            7,
+        );
+        assert_eq!(multipart["etag"], format!("\"{md5}-2\""));
+
+        // Large raw file with bare 32-hex MD5 could be worker::put_parts whole-body MD5.
+        let ambiguous_large_raw = entry(
+            &Output {
+                key: raw_key.into(),
+                bytes: part_bytes + 1,
+                rows: 10,
+                md5: md5.into(),
+                metadata: None,
+            },
+            7,
+        );
+        assert!(ambiguous_large_raw.get("etag").is_none());
+
+        // Bundles and window summaries only use single-part put_verified*.
+        for always_single in [bundle_key, summary_key] {
+            let val = entry(
+                &Output {
+                    key: always_single.into(),
+                    bytes: part_bytes + 1,
+                    rows: 10,
+                    md5: md5.into(),
+                    metadata: None,
+                },
+                7,
+            );
+            assert_eq!(val["etag"], format!("\"{md5}\""));
+        }
+
+        let empty = entry(
+            &Output {
+                key: raw_key.into(),
+                bytes: 128,
+                rows: 10,
+                md5: String::new(),
+                metadata: None,
+            },
+            7,
+        );
+        assert!(empty.get("etag").is_none());
+        assert_eq!(empty["identity"], raw_key);
+
+        for invalid in [
+            format!("W/\"{md5}\""),
+            format!("w/\"{md5}\""),
+            "md5".into(),
+            "m0".into(),
+            raw_key.into(),
+            format!("\"{md5}"),
+            format!("{md5}-0"),
+            format!("{md5}-10001"),
+            format!("{md5}-abc"),
+            format!("{md5}-02"),
+            format!("{md5}-2-3"),
+        ] {
+            let val = entry(
+                &Output {
+                    key: raw_key.into(),
+                    bytes: 128,
+                    rows: 10,
+                    md5: invalid.clone(),
+                    metadata: None,
+                },
+                7,
+            );
+            assert!(val.get("etag").is_none(), "expected no etag for {invalid}");
+        }
+    }
+
+    #[test]
+    fn straddling_hour_with_hour_bundle_emits_wholly_inside_sub_bundles_only() {
+        use crate::ingest::bundle::{hour_bundle_key, quarter_bundle_key};
+        let day = BASE - BASE.rem_euclid(86_400);
+        let h06 = day + 6 * 3600;
+        let h07 = day + 7 * 3600;
+        let h12 = day + 12 * 3600;
+        let h13 = day + 13 * 3600;
+        let svc = test_service();
+        let rt = MockRt {
+            now: day as u64 + 86_400,
+            kv: RefCell::new(BTreeMap::new()),
+            objects: RefCell::new(BTreeMap::new()),
+        };
+
+        let mut day_index = Day {
+            version: VERSION,
+            service_id: Some(svc.service_id.clone()),
+            ..Default::default()
+        };
+        let mut hour_bundles = BTreeMap::new();
+        let mut sub_bundles = BTreeMap::new();
+        for hour in [h06, h07, h12, h13] {
+            let mut summaries = Vec::new();
+            let mut raw_files = Vec::new();
+            let mut q_lists: [Vec<String>; 4] = Default::default();
+            let mut all_wins = Vec::new();
+            for m in 0..60i64 {
+                let a = hour + m * 60;
+                let h_num = hour.rem_euclid(86_400) / 3600;
+                let key = format!(
+                    "processed/summary/request/{}hour={h_num:02}/summary={a}-{}-0.parquet",
+                    crate::ingest::bundle::day_dir(hour),
+                    a + 60
+                );
+                q_lists[(m / 15) as usize].push(key.clone());
+                all_wins.push(key.clone());
+                summaries.push(Output {
+                    key,
+                    rows: 10,
+                    bytes: 100,
+                    md5: "0123456789abcdef0123456789abcdef".into(),
+                    ..Default::default()
+                });
+                raw_files.push(Output {
+                    key: format!(
+                        "processed/request/{}hour={h_num:02}/window={a}-{}-0.parquet",
+                        crate::ingest::bundle::day_dir(hour),
+                        a + 60
+                    ),
+                    rows: 10,
+                    bytes: 100,
+                    md5: "fedcba9876543210fedcba9876543210".into(),
+                    ..Default::default()
+                });
+            }
+            let block = Block {
+                version: VERSION,
+                service_id: svc.service_id.clone(),
+                generation: 1,
+                hour,
+                previous: None,
+                files: raw_files,
+                summaries,
+                replaces: Vec::new(),
+                committed_at: BTreeMap::new(),
+            };
+            let b_bytes = serde_json::to_vec(&block).unwrap();
+            let b_key = format!(
+                "processed/_catalog/{}.json",
+                compute_common::crypto::sha256_hex(&b_bytes)
+            );
+            rt.objects.borrow_mut().insert(b_key.clone(), b_bytes);
+            day_index.hours.insert(
+                hour,
+                Reference {
+                    key: b_key,
+                    generation: 1,
+                },
+            );
+            day_index.summary_counts.insert(hour, 60);
+
+            let hb_key = hour_bundle_key("processed/summary_bundle/request/", hour, &all_wins);
+            let hcov = bundles::Coverage {
+                file: Output {
+                    key: hb_key,
+                    rows: 600,
+                    bytes: 2000,
+                    md5: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    ..Default::default()
+                },
+                start: hour,
+                end: hour + 3600,
+                windows: all_wins.into_iter().collect(),
+                hours: BTreeMap::new(),
+                hour_window_counts: BTreeMap::new(),
+                built_generation: 1,
+            };
+            let hc_bytes = serde_json::to_vec(&hcov).unwrap();
+            let hc_key = format!(
+                "processed/_catalog/{}.json",
+                compute_common::crypto::sha256_hex(&hc_bytes)
+            );
+            rt.objects.borrow_mut().insert(hc_key.clone(), hc_bytes);
+            hour_bundles.insert(
+                hour,
+                Reference {
+                    key: hc_key,
+                    generation: 1,
+                },
+            );
+
+            for (q_idx, q_wins) in q_lists.iter().enumerate() {
+                let q_start = hour + (q_idx as i64) * 900;
+                let file_key =
+                    quarter_bundle_key("processed/summary_bundle/request/", q_start, q_wins);
+                let cov = bundles::Coverage {
+                    file: Output {
+                        key: file_key,
+                        rows: 150,
+                        bytes: 500,
+                        md5: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                        ..Default::default()
+                    },
+                    start: q_start,
+                    end: q_start + 900,
+                    windows: q_wins.iter().cloned().collect(),
+                    hours: BTreeMap::new(),
+                    hour_window_counts: BTreeMap::new(),
+                    built_generation: 1,
+                };
+                let c_bytes = serde_json::to_vec(&cov).unwrap();
+                let c_key = format!(
+                    "processed/_catalog/{}.json",
+                    compute_common::crypto::sha256_hex(&c_bytes)
+                );
+                rt.objects.borrow_mut().insert(c_key.clone(), c_bytes);
+                sub_bundles.insert(
+                    q_start,
+                    Reference {
+                        key: c_key,
+                        generation: 1,
+                    },
+                );
+            }
+        }
+        let d_bytes = serde_json::to_vec(&day_index).unwrap();
+        let d_key = format!(
+            "processed/_catalog/{}.json",
+            compute_common::crypto::sha256_hex(&d_bytes)
+        );
+        rt.objects.borrow_mut().insert(d_key.clone(), d_bytes);
+        let head = Head {
+            version: VERSION,
+            generation: 2,
+            recent: vec![crate::ingest::catalog::Event {
+                cursor: String::new(),
+                generation: 2,
+                committed_at: None,
+                manifest: None,
+            }],
+            days: BTreeMap::from([(day, d_key)]),
+            hour_bundles,
+            sub_bundles,
+            ..Default::default()
+        };
+        rt.kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), json!({ "catalog": head }));
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+
+        // Left straddle [06:15, 08:00): h06 emits sub_bundles 06-15, 06-30, 06-45 (not hour_bundle,
+        // not 06-00, zero loose windows); enclosed h07 emits only hour_bundle=07 (zero sub_bundles).
+        for include_inline in [false, true] {
+            let from = h06 + 15 * 60;
+            let to = h07 + 3600;
+            let p = pinned_page_precise(
+                &store,
+                from,
+                to,
+                !include_inline,
+                include_inline,
+                None,
+                None,
+                (from, to),
+            )
+            .unwrap();
+            let items = if include_inline {
+                &p.summaries
+            } else {
+                &p.files
+            };
+            let keys: Vec<&str> = items.iter().map(|f| f["key"].as_str().unwrap()).collect();
+            assert_eq!(keys.len(), 4, "keys={keys:?}");
+            assert!(keys.iter().any(|k| k.contains("sub_bundle=06-15-")));
+            assert!(keys.iter().any(|k| k.contains("sub_bundle=06-30-")));
+            assert!(keys.iter().any(|k| k.contains("sub_bundle=06-45-")));
+            assert!(keys.iter().any(|k| k.contains("hour_bundle=07-")));
+            assert!(keys.iter().all(|k| !k.contains("hour_bundle=06-")));
+            assert!(keys.iter().all(|k| !k.contains("sub_bundle=06-00-")));
+            assert!(keys.iter().all(|k| !k.contains("sub_bundle=07-")));
+        }
+
+        // Right straddle [12:00, 13:45): enclosed h12 emits only hour_bundle=12;
+        // straddling h13 emits sub_bundles 13-00, 13-15, 13-30 (zero loose windows).
+        let r_from = h12;
+        let r_to = h13 + 45 * 60;
+        let r_page = pinned_page_precise(
+            &store,
+            r_from,
+            r_to,
+            true,
+            false,
+            None,
+            None,
+            (r_from, r_to),
+        )
+        .unwrap();
+        let r_keys: Vec<&str> = r_page
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(r_keys.len(), 4, "r_keys={r_keys:?}");
+        assert!(r_keys.iter().any(|k| k.contains("hour_bundle=12-")));
+        assert!(r_keys.iter().any(|k| k.contains("sub_bundle=13-00-")));
+        assert!(r_keys.iter().any(|k| k.contains("sub_bundle=13-15-")));
+        assert!(r_keys.iter().any(|k| k.contains("sub_bundle=13-30-")));
+        assert!(r_keys.iter().all(|k| !k.contains("hour_bundle=13-")));
+        assert!(r_keys.iter().all(|k| !k.contains("sub_bundle=13-45-")));
+
+        // Sub-quarter tail straddle [06:46, 08:00): no 15-min sub_bundle fits [06:46, 07:00),
+        // so h06 emits only the 14 loose windows and h07 emits only hour_bundle=07.
+        let t_from = h06 + 46 * 60;
+        let t_to = h07 + 3600;
+        let t_page = pinned_page_precise(
+            &store,
+            t_from,
+            t_to,
+            true,
+            false,
+            None,
+            None,
+            (t_from, t_to),
+        )
+        .unwrap();
+        let t_keys: Vec<&str> = t_page
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(t_keys.len(), 15, "t_keys={t_keys:?}");
+        assert!(t_keys.iter().all(|k| !k.contains("hour_bundle=06-")));
+        assert!(t_keys.iter().all(|k| !k.contains("sub_bundle=")));
+        assert_eq!(
+            t_keys.iter().filter(|k| k.contains("/summary=")).count(),
+            14
+        );
+        assert_eq!(
+            t_keys
+                .iter()
+                .filter(|k| k.contains("hour_bundle=07-"))
+                .count(),
+            1
+        );
     }
 }
