@@ -256,26 +256,50 @@ export async function readSharedParquetFooter(params: {
           ? { start: tailStart, bytes: await cached.bytes() }
           : null;
       controller.signal.throwIfAborted();
-      const footer = await readParquetFooter(size, (start, end) =>
-        tail && start >= tail.start && end <= tail.start + tail.bytes.byteLength
-          ? Promise.resolve(tail.bytes.slice(start - tail.start, end - tail.start))
-          : fetchRange(start, end, controller.signal),
-        probeBytes,
-      );
-      controller.signal.throwIfAborted();
       const tailFitsFile =
         tail !== null &&
         Number.isSafeInteger(tail.start) &&
         tail.start >= 0 &&
         tail.start < size &&
         tail.bytes.byteLength === size - tail.start;
+      let footer: ParquetFooter | null = null;
+      let tailCorrupt = false;
+      if (tailFitsFile && tail.bytes.byteLength >= 8) {
+        const view = new DataView(tail.bytes);
+        const footerLength = view.getUint32(tail.bytes.byteLength - 8, true);
+        if (
+          view.getUint32(tail.bytes.byteLength - 4, true) === 0x31524150 &&
+          footerLength + 12 <= size &&
+          footerLength + 8 <= tail.bytes.byteLength
+        ) {
+          try {
+            footer = await readParquetFooter(
+              size,
+              async (start, end) => tail.bytes.slice(start - tail.start, end - tail.start),
+              tail.bytes.byteLength,
+            );
+          } catch {
+            tailCorrupt = true;
+          }
+        }
+      }
+      if (!footer) {
+        const fallbackTail = tailCorrupt ? null : tail;
+        footer = await readParquetFooter(size, (start, end) =>
+          fallbackTail && start >= fallbackTail.start && end <= fallbackTail.start + fallbackTail.bytes.byteLength
+            ? Promise.resolve(fallbackTail.bytes.slice(start - fallbackTail.start, end - fallbackTail.start))
+            : fetchRange(start, end, controller.signal),
+          probeBytes,
+        );
+      }
+      controller.signal.throwIfAborted();
       const resolvedFooter =
-        tailFitsFile && (!footer.tail || tail.start < footer.tail.start)
+        tailFitsFile && !tailCorrupt && (!footer.tail || tail.start < footer.tail.start)
           ? { ...footer, tail }
           : footer;
       if (canPersistShared()) {
         if (cacheInMemory) rememberFooterTail(fileKey, footerKey, resolvedFooter);
-        if (!tail && resolvedFooter.tail && writeDerivedFile) {
+        if ((!tail || tailCorrupt) && resolvedFooter.tail && writeDerivedFile) {
           void writeDerivedFile(
             fileKey,
             footerKey,

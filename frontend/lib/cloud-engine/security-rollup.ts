@@ -4,11 +4,7 @@ import { parquetMetadata } from "hyparquet";
 import { fetchLanes } from "./fetch-lanes";
 import type { FileSource } from "./dashboard/engine";
 import { MissingCloudFileError } from "./dashboard/file-errors";
-import {
-  defaultFooterProbeBytes,
-  parquetFooterIdentity,
-  SMALL_FOOTER_PROBE_BYTES,
-} from "./dashboard/parquet-projection";
+import { parquetFooterIdentity } from "./dashboard/parquet-projection";
 import { evictCachedFooters, readSharedParquetFooter, wholeFileIdentity } from "./dashboard/projected-read";
 import { Hll } from "./dashboard/hll";
 import { fetchManifestWithSummaries, type ManifestFile } from "./dashboard/manifest";
@@ -32,6 +28,7 @@ import {
   defineSummarySpec,
   readSummaryColumns,
   readSummaryProjection,
+  summaryFooterProbeBytes,
   summaryLayout,
   summaryProjectionLimits,
   type SummaryProjectionSource,
@@ -1225,11 +1222,7 @@ async function preflightRequiredGroups(
       signal.throwIfAborted();
       if (callEpoch !== securityRollupEpoch) throw abortError();
       const footerId = parquetFooterIdentity(source.cacheScope, file);
-      const isLooseSummary = file.key.includes("/summary=") || file.key.startsWith("summary=");
-      const probeBytes =
-        isLooseSummary && file.size < 1024 * 1024
-          ? SMALL_FOOTER_PROBE_BYTES
-          : defaultFooterProbeBytes(file.size);
+      const probeBytes = summaryFooterProbeBytes(file.key, file.size);
       const probeT0 = telemetry ? secPerfNow() : 0;
       try {
         const { footer, fromCache } = await readSharedParquetFooter({

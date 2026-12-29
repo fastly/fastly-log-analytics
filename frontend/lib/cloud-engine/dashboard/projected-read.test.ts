@@ -4,6 +4,8 @@ import { parquetWriteBuffer } from "hyparquet-writer";
 import { createNodeBackend } from "./duckdb";
 import {
   defaultFooterProbeBytes,
+  FOOTER_PROBE_BYTES,
+  LARGE_FOOTER_PROBE_BYTES,
   parquetFooterIdentity,
   planParquetProjection,
   readParquetFooter,
@@ -679,6 +681,128 @@ describe("projectedReader residual compact deduplication", () => {
       cacheInMemory: false,
     });
     expect(probeSizes[0]).toBe(defaultFooterProbeBytes(size));
+  });
+
+  it("reuses a valid cached footer tail when a caller requests a larger probeBytes", async () => {
+    const { bytes } = makeLargeCompact({ rowGroups: 2, rowGroupSize: 100, noiseWidth: 200 });
+    const size = 5 * 1024 * 1024;
+    const footerLength = new DataView(bytes).getUint32(bytes.byteLength - 8, true);
+    expect(footerLength + 8).toBeLessThan(FOOTER_PROBE_BYTES);
+    const cachedTail = new Uint8Array(FOOTER_PROBE_BYTES);
+    cachedTail.set(new Uint8Array(bytes).subarray(Math.max(0, bytes.byteLength - FOOTER_PROBE_BYTES)), Math.max(0, FOOTER_PROBE_BYTES - bytes.byteLength));
+    const tailStart = size - FOOTER_PROBE_BYTES;
+    const calls: Array<[number, number]> = [];
+    const writeDerivedFile = vi.fn(async () => {});
+
+    const result = await readSharedParquetFooter({
+      fileKey: "processed/summary_bundle/request/hour_bundle=cached-tail.parquet",
+      size,
+      footerKey: "footer-cached-256k",
+      readDerivedFile: async () => ({
+        byteLength: cachedTail.byteLength,
+        meta: String(tailStart),
+        bytes: async () => cachedTail.slice(0).buffer,
+      }),
+      writeDerivedFile,
+      fetchRange: async (start, end) => {
+        calls.push([start, end]);
+        throw new Error(`unexpected fetchRange(${start}, ${end})`);
+      },
+      cacheInMemory: false,
+      probeBytes: LARGE_FOOTER_PROBE_BYTES,
+    });
+
+    expect(calls).toEqual([]);
+    expect(writeDerivedFile).not.toHaveBeenCalled();
+    expect(result.footer.footerLength).toBe(footerLength);
+    expect(result.footer.tail?.start).toBe(tailStart);
+    expect(result.footer.tail?.bytes.byteLength).toBe(FOOTER_PROBE_BYTES);
+  });
+
+  it("falls back to fetchRange when a cached footer tail is shorter than footerLength + 8 or corrupt", async () => {
+    const { bytes } = makeLargeCompact({ rowGroups: 2, rowGroupSize: 100, noiseWidth: 200 });
+    const size = 5 * 1024 * 1024;
+    const footerLength = new DataView(bytes).getUint32(bytes.byteLength - 8, true);
+    const fullTailLen = Math.max(LARGE_FOOTER_PROBE_BYTES, footerLength + 8);
+    const fullTail = new Uint8Array(fullTailLen);
+    const src = new Uint8Array(bytes);
+    const copyLen = Math.min(src.byteLength, fullTailLen);
+    fullTail.set(src.subarray(src.byteLength - copyLen), fullTailLen - copyLen);
+    const fetchTailSlice = async (start: number, end: number) =>
+      fullTail.slice(fullTailLen - (size - start), fullTailLen - (size - end)).buffer;
+
+    const shortLen = Math.min(256, footerLength);
+    expect(shortLen).toBeGreaterThanOrEqual(8);
+    expect(shortLen).toBeLessThan(footerLength + 8);
+    const shortTail = fullTail.slice(fullTailLen - shortLen);
+
+    // Same-sized probe as cached short tail fetches only the missing prefix.
+    const prefixCalls: Array<[number, number]> = [];
+    const prefixRes = await readSharedParquetFooter({
+      fileKey: "processed/summary_bundle/request/hour_bundle=short-tail.parquet",
+      size,
+      footerKey: "footer-short-prefix",
+      readDerivedFile: async () => ({
+        byteLength: shortTail.byteLength,
+        meta: String(size - shortLen),
+        bytes: async () => shortTail.slice(0).buffer,
+      }),
+      fetchRange: async (start, end) => {
+        prefixCalls.push([start, end]);
+        return fetchTailSlice(start, end);
+      },
+      cacheInMemory: false,
+      probeBytes: shortLen,
+    });
+    expect(prefixCalls).toEqual([[size - footerLength - 8, size - shortLen]]);
+    expect(prefixRes.footer.footerLength).toBe(footerLength);
+
+    // Larger probe than cached short tail preserves retry semantics and fetches the probe range.
+    const retryCalls: Array<[number, number]> = [];
+    const retryRes = await readSharedParquetFooter({
+      fileKey: "processed/summary_bundle/request/hour_bundle=short-tail-retry.parquet",
+      size,
+      footerKey: "footer-short-retry",
+      readDerivedFile: async () => ({
+        byteLength: shortTail.byteLength,
+        meta: String(size - shortLen),
+        bytes: async () => shortTail.slice(0).buffer,
+      }),
+      fetchRange: async (start, end) => {
+        retryCalls.push([start, end]);
+        return fetchTailSlice(start, end);
+      },
+      cacheInMemory: false,
+      probeBytes: LARGE_FOOTER_PROBE_BYTES,
+    });
+    expect(retryCalls).toEqual([[size - LARGE_FOOTER_PROBE_BYTES, size]]);
+    expect(retryRes.footer.footerLength).toBe(footerLength);
+
+    // Corrupt Thrift body inside a tail with valid magic/length falls back to fetchRange and replaces cache.
+    const corruptTail = fullTail.slice(fullTailLen - FOOTER_PROBE_BYTES);
+    corruptTail[FOOTER_PROBE_BYTES - 8 - footerLength] ^= 0xff;
+    const corruptCalls: Array<[number, number]> = [];
+    const writeDerivedFile = vi.fn(async () => {});
+    const corruptRes = await readSharedParquetFooter({
+      fileKey: "processed/summary_bundle/request/hour_bundle=corrupt-tail.parquet",
+      size,
+      footerKey: "footer-corrupt",
+      readDerivedFile: async () => ({
+        byteLength: corruptTail.byteLength,
+        meta: String(size - FOOTER_PROBE_BYTES),
+        bytes: async () => corruptTail.slice(0).buffer,
+      }),
+      writeDerivedFile,
+      fetchRange: async (start, end) => {
+        corruptCalls.push([start, end]);
+        return fetchTailSlice(start, end);
+      },
+      cacheInMemory: false,
+      probeBytes: FOOTER_PROBE_BYTES,
+    });
+    expect(corruptCalls).toEqual([[size - FOOTER_PROBE_BYTES, size]]);
+    expect(corruptRes.footer.footerLength).toBe(footerLength);
+    expect(writeDerivedFile).toHaveBeenCalledTimes(1);
   });
 
   it("does not persist a redundant projected entry when whole or derivedWhole is written or resident", async () => {
