@@ -4274,8 +4274,10 @@ def test_vary_fragmentation_and_ddos_detection_events_r55_sql_and_short_circuit(
         assert refs_sql.count(f"FROM {table} ") == 1
         assert "GROUP BY ref_stem, is_w" in refs_sql
         assert "GROUP BY bot_stem" in refs_sql
-        assert "translate(ref_stem, 'aeiou', '')" in refs_sql
-        assert "multiSearchAny(ref_stem, JSONExtract({b3:String}, 'Array(String)'))" in refs_sql
+        assert "translate(_ua_stem, 'aeiou', '') IN " in refs_sql
+        assert "translate(_ref_dom, 'aeiou', '') IN " in refs_sql
+        assert "multiSearchAny(_ua_stem, JSONExtract({b3:String}, 'Array(String)'))" in refs_sql
+        assert "multiSearchAny(_ref_dom, JSONExtract({b3:String}, 'Array(String)'))" in refs_sql
         assert "arrayStringConcat(JSONExtract({b3:String}, 'Array(String)'), char(0))" in refs_sql
         refs_pre, refs_where = refs_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
         assert "batch_id" not in refs_pre

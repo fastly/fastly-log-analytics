@@ -2728,12 +2728,12 @@ def crawler_disparity_referrals_sql(
         inner_group = "GROUP BY ref_stem, is_w"
 
     def _stem_match_expr(stem_expr: str) -> str:
-        clauses = [f"has({cand_bots_arr}, {stem_expr})"]
+        clauses = [f"{stem_expr} IN {cand_bots_arr}"]
         if cand_doms_non_empty_arr:
-            clauses.append(f"has({cand_doms_non_empty_arr}, {stem_expr})")
+            clauses.append(f"{stem_expr} IN {cand_doms_non_empty_arr}")
         ge3: list[str] = []
         if cand_cons_ge3_arr and cand_cons_ge3_arr.strip() != "[]":
-            ge3.append(f"has({cand_cons_ge3_arr}, translate({stem_expr}, 'aeiou', ''))")
+            ge3.append(f"translate({stem_expr}, 'aeiou', '') IN {cand_cons_ge3_arr}")
         if cand_bots_ge3_arr and cand_bots_ge3_arr.strip() != "[]":
             max_len_expr = (
                 cand_bots_ge3_max_len_sql
@@ -2756,7 +2756,8 @@ def crawler_disparity_referrals_sql(
             clauses.append(f"(length({stem_expr}) >= 3 AND ({' OR '.join(ge3)}))")
         return " OR ".join(clauses)
 
-    match_stem = _stem_match_expr("ref_stem")
+    match_ua = _stem_match_expr("_ua_stem")
+    match_ref = _stem_match_expr("_ref_dom")
     main_where_parts = [ip_non_empty]
     if batch_fence:
         main_where_parts.append(batch_fence)
@@ -2772,17 +2773,17 @@ def crawler_disparity_referrals_sql(
         f"SELECT ref_stem, {inner_is_w_keep}uniqCombinedState({ip_col}) AS ip_state "
         "FROM ("
         f"SELECT client_ip, {inner_is_w_keep}"
-        "if(_ua_stem != '', _ua_stem, "
-        "if(_ref != '' AND _ref != '-', substringIndex(domainWithoutWWW(lower(domain(_ref))), '.', 1), '')) AS ref_stem "
+        "if(_ua_stem != '', _ua_stem, _ref_dom) AS ref_stem "
         "FROM ("
         f"SELECT {ref_col} AS _ref, client_ip, {inner_is_w_b}"
         f"if(multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher']), "
-        f"lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS _ua_stem "
+        f"lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS _ua_stem, "
+        "substringIndex(domainWithoutWWW(lower(domain(_ref))), '.', 1) AS _ref_dom "
         f"FROM {target} PREWHERE {pk_scope} "
         f"{time_bounds}AND {ua_col} != '' "
         f"WHERE {main_where}) "
-        "WHERE _ua_stem != '' OR (_ref != '' AND _ref != '-')) "
-        f"WHERE ref_stem != '' AND ({match_stem}) "
+        f"WHERE (_ua_stem != '' AND ({match_ua})) "
+        f"OR (_ua_stem = '' AND _ref != '' AND _ref != '-' AND _ref_dom != '' AND ({match_ref}))) "
         f"{inner_group}) "
         f"ARRAY JOIN arrayZip({cand_bots_arr}, {cand_cons_arr}, {cand_doms_arr}) AS b "
         "WHERE b.1 = ref_stem "
