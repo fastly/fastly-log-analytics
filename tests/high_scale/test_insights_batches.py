@@ -2974,7 +2974,7 @@ def test_final_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.Mon
             row_sample_stride=20,
         )
         assert ip_out_fb.count("client_ip != '' AND cityHash64(client_ip) % 20 = 0") == 2
-        assert "IN (SELECT client_ip" in ip_out_fb
+        assert "INNER JOIN win AS w ON b.raw_ip = w.raw_ip" in ip_out_fb
 
         fp_fb, _ = batches._build_fingerprint_spread(
             {"botnet_grouping", "cipher_spread"},
@@ -3373,7 +3373,7 @@ def test_beaconing_prefilters_candidates_and_ip_outlier_guards_empty_and_2000_li
         candidate_params={},
     )
     assert "win_cands AS (" not in fallback_sql
-    assert "WITH base AS (" in fallback_sql
+    assert "WITH win AS (" in fallback_sql
     assert "quantileTDigestIf(0.95)" in fallback_sql
     assert "client_ip != ''" in fallback_sql
 
@@ -4283,13 +4283,14 @@ def test_r53_hs_insight_query_optimizations(monkeypatch: pytest.MonkeyPatch) -> 
             filter_clause="",
             candidates={"ip": None},
         )
-        fb_pre, fb_rest = fb_sql.split("event_timestamp < {window_end:DateTime64(3)}", 1)[1].split(" WHERE ", 1)
-        assert f"AND {ip_pred}" in fb_pre
+        fb_win, fb_base = fb_sql.split(") SELECT ", 1)
         rs_guard = "isNotNull(`_cf_req_header_bytes`)" if flag == "true" else "custom_fields['req_header_bytes'] != ''"
-        assert fb_pre.index(rs_guard) < fb_pre.index(ip_pred)
-        fb_outer_where, fb_subq = fb_rest.split("AND (client_ip IN (", 1)
-        assert ip_pred not in fb_outer_where
-        assert f"AND ({ip_pred})" in fb_subq.split(" WHERE ", 1)[0]
+        for branch in (fb_win, fb_base):
+            branch_pre = branch.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+            assert f"AND {ip_pred}" in branch_pre
+            assert branch_pre.index(rs_guard) < branch_pre.index(ip_pred)
+        assert "HAVING rs_w_total >= 3 OR (ca_w_total >= 5 AND max_reqs >= 50)" in fb_win
+        assert "INNER JOIN win AS w ON b.raw_ip = w.raw_ip" in fb_base
 
     # 2. batch_latency_dim: skips win_cities second scan and enforces tuple counts via HAVING.
     monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
@@ -5354,12 +5355,16 @@ def test_r17_latency_dim_and_ip_outlier_chdb_parity(monkeypatch: pytest.MonkeyPa
             window_end=now,
             row_sample_stride=1,
         )
-        assert "AND (client_ip IN (SELECT client_ip " in ip_both_sql
-        ip_both_pre, ip_both_where = ip_both_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-        assert "batch_id" not in ip_both_pre
-        assert "batch_id" in ip_both_where or "high_scale_batch_publications" in ip_both_where
-        assert ip_both_sql.count("ifNull(toInt64(`_cf_req_header_bytes`), toInt64(0))") == 1
-        assert ip_both_sql.count("toInt64(`_cf_conn_requests`)") == 1
+        assert "INNER JOIN win AS w ON b.raw_ip = w.raw_ip" in ip_both_sql
+        ip_both_win, ip_both_base = ip_both_sql.split(") SELECT ", 1)
+        for branch in (ip_both_win, ip_both_base):
+            branch_pre, branch_where = branch.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+            assert "batch_id" not in branch_pre
+            assert "batch_id" in branch_where or "high_scale_batch_publications" in branch_where
+        assert ip_both_win.count("ifNull(toInt64(`_cf_req_header_bytes`), toInt64(0))") == 1
+        assert ip_both_base.count("ifNull(toInt64(`_cf_req_header_bytes`), toInt64(0))") == 1
+        assert ip_both_win.count("toInt64(`_cf_conn_requests`)") == 1
+        assert ip_both_base.count("toInt64(`_cf_conn_requests`)") == 1
         ip_both_rw = rewrite_materialized_cf(ip_both_sql, params, use_cf=True, table="request_facts_v2")
         ip_both_rows = list(_json.loads(str(db.query(_render(ip_both_rw, params), "JSON")))["data"])
         assert {str(r["ip"]) for r in ip_both_rows} == {"10.1.0.1", "10.1.0.5"}
@@ -5377,7 +5382,7 @@ def test_r17_latency_dim_and_ip_outlier_chdb_parity(monkeypatch: pytest.MonkeyPa
             window_end=now,
             row_sample_stride=1,
         )
-        assert "HAVING count() >= 5" in ip_ca_sql
+        assert "HAVING (ca_w_total >= 5 AND max_reqs >= 50)" in ip_ca_sql
         ip_ca_rw = rewrite_materialized_cf(ip_ca_sql, params, use_cf=True, table="request_facts_v2")
         ip_ca_rows = list(_json.loads(str(db.query(_render(ip_ca_rw, params), "JSON")))["data"])
         assert {str(r["ip"]) for r in ip_ca_rows} == {"10.1.0.5"}

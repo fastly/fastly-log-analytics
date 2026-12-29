@@ -108,13 +108,17 @@ def test_batch_ip_outlier_overflow_uses_single_pass_split_fence(monkeypatch: pyt
             window_end=now,
         )
         assert "win_cands AS (" not in sql
-        assert "WITH base AS (" in sql
-        assert sql.count(rs_expr) == 1
-        assert sql.count(ca_expr) == 1
-        assert "quantileTDigestIf(0.95)" in sql
-        pre, where = sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-        assert "batch_id" not in pre
-        assert "batch_id" in where or "high_scale_batch_publications" in where
+        assert "WITH win AS (" in sql
+        win_part, base_part = sql.split(") SELECT ", 1)
+        assert rs_expr in win_part and rs_expr in base_part
+        assert ca_expr in win_part and ca_expr in base_part
+        assert "HAVING rs_w_total >= 3 OR (ca_w_total >= 5 AND max_reqs >= 50)" in win_part
+        assert "quantileTDigestIf(0.95)(b.rs_val, w.rs_w_total >= 3 AND b.rs_val > 0)" in base_part
+        assert "quantileTDigestIf(0.95)(b.ca_val, w.ca_w_total >= 5 AND w.max_reqs >= 50 AND b.ca_val > 0)" in base_part
+        for branch in (win_part, base_part):
+            pre, where = branch.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+            assert "batch_id" not in pre
+            assert "batch_id" in where or "high_scale_batch_publications" in where
 
 
 def test_batch_fingerprint_spread_puts_candidate_prewhere_first() -> None:

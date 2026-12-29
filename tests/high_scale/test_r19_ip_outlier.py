@@ -287,10 +287,10 @@ def test_build_ip_outlier_window_sample_plan_edge_cases(monkeypatch: pytest.Monk
         row_sample_stride=500,
         baseline_sample_plan=b_plan,
     )
-    assert "countIf(is_w AND rs_val > 0) * 4 AS rs_w_total" in default_sql
-    assert "countIf(is_w AND ca_val > 0) * 4 AS ca_w_total" in default_sql
+    assert "countIf(rs_val > 0) * 4 AS rs_w_total" in default_sql
+    assert "countIf(ca_val > 0) * 4 AS ca_w_total" in default_sql
 
-    # stride=1 keeps win_ips subquery and outer query on the exact same window_sample_plan slices.
+    # stride=1 keeps win CTE on window_sample_plan slices and baseline scan on baseline_sample_plan slices.
     s1_sql, _ = batches._build_ip_outlier(
         {"request_size_anomaly"},
         present=set(ALL_FIELDS),
@@ -305,13 +305,13 @@ def test_build_ip_outlier_window_sample_plan_edge_cases(monkeypatch: pytest.Monk
         baseline_sample_plan=b_plan,
         window_sample_plan=w_plan,
     )
-    outer_part, subq_part = s1_sql.split("AND (client_ip IN (", 1)
-    assert _parse_windows(subq_part) == list(w_plan[0])
-    assert "HAVING count() >= 3" in subq_part
-    assert _parse_windows(outer_part) == list(b_plan[0]) + list(w_plan[0])
-    assert "countIf(is_w AND rs_val > 0) AS rs_w_total" in s1_sql
+    win_part, base_part = s1_sql.split(") SELECT ", 1)
+    assert _parse_windows(win_part) == list(w_plan[0])
+    assert "HAVING rs_w_total >= 3" in win_part
+    assert _parse_windows(base_part) == list(b_plan[0])
+    assert "countIf(rs_val > 0) AS rs_w_total" in s1_sql
 
-    # baseline_start=None fallback combines baseline condition with window_sample_plan.
+    # baseline_start=None fallback keeps baseline modulo sampling in the baseline scan and window_sample_plan in win.
     no_b_bounds_sql, _ = batches._build_ip_outlier(
         {"request_size_anomaly"},
         present=set(ALL_FIELDS),
@@ -326,11 +326,12 @@ def test_build_ip_outlier_window_sample_plan_edge_cases(monkeypatch: pytest.Monk
         window_sample_plan=w_plan,
     )
     assert "event_timestamp < {window_start:DateTime64(3)}" in no_b_bounds_sql
-    nb_outer, nb_subq = no_b_bounds_sql.split("AND (client_ip IN (", 1)
-    assert _parse_windows(nb_outer) == list(w_plan[0])
-    assert _parse_windows(nb_subq) == list(w_plan[0])
-    assert " % 500 = 0" in nb_subq
-    assert "countIf(is_w AND rs_val > 0) AS rs_w_total" in no_b_bounds_sql
+    nb_win, nb_base = no_b_bounds_sql.split(") SELECT ", 1)
+    assert _parse_windows(nb_win) == list(w_plan[0])
+    assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 8 = 0" in nb_base
+    assert " % 500 = 0" in nb_win
+    assert " % 500 = 0" in nb_base
+    assert "countIf(rs_val > 0) AS rs_w_total" in no_b_bounds_sql
 
     # Non-None candidates branch also stays unscaled under window_sample_plan.
     cand_params: dict[str, Any] = {}

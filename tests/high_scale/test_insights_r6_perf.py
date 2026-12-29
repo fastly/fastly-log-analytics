@@ -57,11 +57,14 @@ def test_ip_outlier_overflow_single_pass_respects_active_and_single_eval(monkeyp
         assert src == "fact"
         assert "win_cands AS (" not in rs_only_sql
         assert "conn_requests" not in rs_only_sql
-        assert rs_only_sql.count(rs_expr) == 1
-        assert "quantileTDigestIf(0.95)" in rs_only_sql
-        pre, where = rs_only_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-        assert "batch_id" not in pre
-        assert "batch_id" in where or "high_scale_batch_publications" in where
+        rs_win, rs_base = rs_only_sql.split(") SELECT ", 1)
+        assert rs_win.count(rs_expr) == 1 and rs_base.count(rs_expr) == 1
+        assert "HAVING rs_w_total >= 3" in rs_win
+        assert "quantileTDigestIf(0.95)(b.rs_val, b.rs_val > 0)" in rs_base
+        for branch in (rs_win, rs_base):
+            pre, where = branch.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+            assert "batch_id" not in pre
+            assert "batch_id" in where or "high_scale_batch_publications" in where
 
         cand_sql = batches._build_ip_outlier_candidates(
             {"request_size_anomaly"},
@@ -91,8 +94,9 @@ def test_ip_outlier_overflow_single_pass_respects_active_and_single_eval(monkeyp
             window_end=now,
         )
         assert "win_cands AS (" not in both_sql
-        assert both_sql.count(rs_expr) == 1
-        assert both_sql.count(ca_expr) == 1
+        both_win, both_base = both_sql.split(") SELECT ", 1)
+        assert both_win.count(rs_expr) == 1 and both_base.count(rs_expr) == 1
+        assert both_win.count(ca_expr) == 1 and both_base.count(ca_expr) == 1
 
 
 def test_ip_outlier_skips_candidates_scan_when_24h_high_stride(monkeypatch: pytest.MonkeyPatch) -> None:
