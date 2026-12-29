@@ -149,6 +149,38 @@ describe("runDashboard", () => {
         },
       );
       expect(unbundledRange).toHaveBeenCalled();
+
+      // At the 256 KiB default, >8 unbundled 400 KiB summaries must not be raised to 512 KiB.
+      clearDashboardMemo();
+      summaryProjectionLimits.wholeBelowBytes = prevLimit;
+      const midSummaries = unbundledSummaries.map((s) => ({ ...s, size: 400 * 1024 }));
+      const midRange = vi.fn(async () => {
+        throw new Error("expected footer probe on 400 KiB unbundled summary");
+      });
+      const midBase = fixtureSource(
+        [{ files: unbundledRaw, next_cursor: null, complete: true }],
+        {
+          ...buffers,
+          ...Object.fromEntries(midSummaries.map((s) => [s.key, unbundledBuf])),
+          ...Object.fromEntries(unbundledRaw.map((r) => [r.key, buffers[raw08[0].key]])),
+        },
+        undefined,
+        [{ files: midSummaries, next_cursor: null, complete: true }],
+      );
+      const midRanged = {
+        ...midBase,
+        fetchRange: midRange,
+        readDerivedFile: async () => null,
+        writeDerivedFile: async () => {},
+      };
+      await runDashboard(
+        midRanged,
+        {
+          from: "2027-01-15T08:00:00Z",
+          to: "2027-01-15T09:00:00Z",
+        },
+      );
+      expect(midRange).toHaveBeenCalled();
     } finally {
       summaryProjectionLimits.wholeBelowBytes = prevLimit;
     }

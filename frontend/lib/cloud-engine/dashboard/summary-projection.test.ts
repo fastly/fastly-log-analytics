@@ -578,17 +578,23 @@ describe("readSummaryProjection", () => {
     expect(projected).toEqual(whole);
   });
 
-  it("reads hour bundles up to 1 MiB whole in one request to avoid multi-range HTTP 206 fan-out", async () => {
-    expect(summaryProjectionLimits.wholeBelowBytes).toBe(1024 * 1024);
+  it("reads hour bundles up to 256 KiB whole in one request and projects larger bundles", async () => {
+    expect(summaryProjectionLimits.wholeBelowBytes).toBe(256 * 1024);
     const source = fakeSource(layoutBytes);
-    const simulatedHourBundle = { ...manifestFile(layoutBytes), size: 800_000 };
-    const read = await readSummaryProjection(source, simulatedHourBundle, FIELDS);
+    const smallHourBundle = { ...manifestFile(layoutBytes), size: 200_000 };
+    const read = await readSummaryProjection(source, smallHourBundle, FIELDS);
     expect(read.whole).toBe(true);
     expect(source.net.whole).toEqual([KEY]);
     expect(source.net.ranges).toEqual([]);
+
+    const mediumSource = fakeSource(layoutBytes);
+    const mediumHourBundle = { ...manifestFile(layoutBytes), size: 800_000 };
+    await expect(readSummaryProjection(mediumSource, mediumHourBundle, FIELDS)).rejects.toThrow();
+    expect(mediumSource.net.whole).toEqual([]);
+    expect(mediumSource.net.ranges.length).toBeGreaterThan(0);
   });
 
-  it("projects bundles above a spec's own wholeBelowBytes limit while keeping global 1 MiB default", async () => {
+  it("projects bundles above a spec's own wholeBelowBytes limit while keeping global 256 KiB default", async () => {
     const insightsLikeSpec = defineSummarySpec({
       groups: ["overview", "time_series"],
       columns: ["requests"],
@@ -601,7 +607,7 @@ describe("readSummaryProjection", () => {
     expect(dataRanges(source.net, layoutBytes).length).toBeGreaterThan(0);
 
     const defaultSource = fakeSource(layoutBytes);
-    const wholeRead = await readSummaryProjection(defaultSource, { ...manifestFile(layoutBytes), size: 800_000 }, HEAD);
+    const wholeRead = await readSummaryProjection(defaultSource, { ...manifestFile(layoutBytes), size: 200_000 }, HEAD);
     expect(wholeRead.whole).toBe(true);
     expect(defaultSource.net.ranges).toEqual([]);
   });
@@ -1134,7 +1140,7 @@ describe("summary byte-range LRU cache", () => {
     expect(ranges.length).toBeGreaterThan(0);
   });
 
-  it("lets a spec raise wholeBelowBytes above the 1 MiB default while honoring explicit test overrides", async () => {
+  it("lets a spec raise wholeBelowBytes above the 256 KiB default while honoring explicit test overrides", async () => {
     const twoMiBSpec = defineSummarySpec({
       groups: ["overview", "time_series"],
       columns: ["requests"],
@@ -1460,6 +1466,140 @@ describe("R26 summary projection optimizations", () => {
     const dayKey = "processed/summary_day_bundle/request/year=2027/month=01/day=15/day_bundle=15-c1-n1-d0000000000000001.parquet";
     expect(await probeFor(hourKey)).toBe(FOOTER_PROBE_BYTES);
     expect(await probeFor(dayKey)).toBe(LARGE_FOOTER_PROBE_BYTES);
+  });
+
+  it("coalesces concurrent in-flight range reads across different specs on the same etag bundle", async () => {
+    const groups = ["overview", "dims", "tail_gap"];
+    const bundle = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [{
+        key: "flp_summary_layout",
+        value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }),
+      }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: groups },
+        { name: "bucket", type: "TIMESTAMP", data: groups.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: ["", "country", ""] },
+        { name: "value", type: "STRING", data: ["", "US", ""] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(10), BigInt(20), BigInt(30)] },
+        { name: "payload", type: "STRING", data: ["a".repeat(64 * 1024), "b".repeat(64 * 1024), "c".repeat(600 * 1024)] },
+      ],
+    });
+    const file: ManifestFile = { ...manifestFile(bundle), size: bundle.byteLength, etag: '"inflight-coalesce-1"' };
+    const specWide = defineSummarySpec({ groups: ["overview", "dims"], columns: ["requests", "payload"] });
+    const specNarrow = defineSummarySpec({ groups: ["overview"], columns: ["requests", "payload"] });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const ranges: [number, number][] = [];
+    const base = fakeSource(bundle);
+    const source: SummaryProjectionSource = {
+      ...base,
+      fetchRange: async (_f, start, end) => {
+        ranges.push([start, end]);
+        const isData = end !== bundle.byteLength;
+        if (isData) {
+          if (ranges.filter(([, e]) => e !== bundle.byteLength).length === 1) {
+            queueMicrotask(release);
+          }
+          await gate;
+        }
+        return bundle.slice(start, end);
+      },
+    };
+    const [wide, narrow] = await Promise.all([
+      readSummaryProjection(source, file, specWide),
+      readSummaryProjection(source, file, specNarrow),
+    ]);
+    const footerStart = bundle.byteLength - metaOf(bundle).metadata_length - 8;
+    const fetchedData = ranges.filter(([start, end]) => end !== bundle.byteLength && start < footerStart);
+    expect(fetchedData).toHaveLength(1);
+    expect(wide.downloadedBytes).toBeGreaterThan(0);
+    expect(narrow.downloadedBytes).toBe(0);
+    expect(await groupRows(wide.parts, specWide, ["bundle", "requests"]))
+      .toEqual(await groupRows([bundle], specWide, ["bundle", "requests"]));
+    expect(await groupRows(narrow.parts, specNarrow, ["bundle", "requests"]))
+      .toEqual(await groupRows([bundle], specNarrow, ["bundle", "requests"]));
+  });
+
+  it("keeps a surviving waiter alive when another concurrent waiter aborts, and aborts on cache reset", async () => {
+    const groups = ["overview", "dims", "tail_gap"];
+    const bundle = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [{
+        key: "flp_summary_layout",
+        value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }),
+      }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: groups },
+        { name: "bucket", type: "TIMESTAMP", data: groups.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: ["", "country", ""] },
+        { name: "value", type: "STRING", data: ["", "US", ""] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(10), BigInt(20), BigInt(30)] },
+        { name: "payload", type: "STRING", data: ["a".repeat(64 * 1024), "b".repeat(64 * 1024), "c".repeat(600 * 1024)] },
+      ],
+    });
+    const file: ManifestFile = { ...manifestFile(bundle), size: bundle.byteLength, etag: '"inflight-abort-1"' };
+    const specWide = defineSummarySpec({ groups: ["overview", "dims"], columns: ["requests", "payload"] });
+    const specNarrow = defineSummarySpec({ groups: ["overview"], columns: ["requests", "payload"] });
+    let release!: () => void;
+    let enteredData!: () => void;
+    const dataEntered = new Promise<void>((resolve) => { enteredData = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const base = fakeSource(bundle);
+    const dataFetches: [number, number][] = [];
+    const source: SummaryProjectionSource = {
+      ...base,
+      fetchRange: async (_f, start, end, sig) => {
+        if (end !== bundle.byteLength) {
+          dataFetches.push([start, end]);
+          enteredData();
+          await gate;
+          sig?.throwIfAborted();
+        }
+        return bundle.slice(start, end);
+      },
+    };
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = readSummaryProjection(source, file, specWide, ac1.signal);
+    const p2 = readSummaryProjection(source, file, specNarrow, ac2.signal);
+    await dataEntered;
+    ac1.abort(new Error("caller 1 cancelled"));
+    release();
+    await expect(p1).rejects.toThrow();
+    const res2 = await p2;
+    expect(dataFetches).toHaveLength(1);
+    expect(await groupRows(res2.parts, specNarrow, ["bundle", "requests"]))
+      .toEqual(await groupRows([bundle], specNarrow, ["bundle", "requests"]));
+
+    resetSummaryProjectionRangeCache();
+    let enteredReset!: () => void;
+    const resetEntered = new Promise<void>((resolve) => { enteredReset = resolve; });
+    let releaseReset!: () => void;
+    const resetGate = new Promise<void>((resolve) => { releaseReset = resolve; });
+    const resetSource: SummaryProjectionSource = {
+      ...fakeSource(bundle),
+      fetchRange: async (_f, start, end, sig) => {
+        if (end !== bundle.byteLength) {
+          enteredReset();
+          await resetGate;
+          sig?.throwIfAborted();
+        }
+        return bundle.slice(start, end);
+      },
+    };
+    const resetFile: ManifestFile = { ...manifestFile(bundle), size: bundle.byteLength, etag: '"inflight-reset-1"' };
+    const pReset = readSummaryProjection(resetSource, resetFile, specWide);
+    await resetEntered;
+    bumpStoreMetaEpoch();
+    releaseReset();
+    await expect(pReset).rejects.toThrow();
   });
 });
 

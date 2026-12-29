@@ -73,6 +73,7 @@ import { MissingCloudFileError } from "./file-errors";
 import {
   defineSummarySpec,
   hasSummaryProjection,
+  summaryProjectionLimits,
   type SummarySpec,
 } from "./summary-projection";
 
@@ -119,11 +120,13 @@ export const DASHBOARD_FILTERED_SUMMARY_SPEC = defineSummarySpec({
 const UNBUNDLED_SUMMARY_PROJECTION_BYTES = 512 * 1024;
 const isUnbundledSummaryFile = (key: string) =>
   !key.includes("/day_bundle=") && !(key.includes("/hour_bundle=") && !key.includes("/open_bundle="));
-const summarySpecForCount = (spec: SummarySpec, unbundledCount: number): SummarySpec =>
-  unbundledCount > 8 &&
-  (spec.wholeBelowBytes === undefined || spec.wholeBelowBytes > UNBUNDLED_SUMMARY_PROJECTION_BYTES)
-    ? { ...spec, wholeBelowBytes: UNBUNDLED_SUMMARY_PROJECTION_BYTES }
-    : spec;
+const summarySpecForCount = (spec: SummarySpec, unbundledCount: number): SummarySpec => {
+  if (unbundledCount <= 8) return spec;
+  const cap = Math.min(summaryProjectionLimits.wholeBelowBytes, UNBUNDLED_SUMMARY_PROJECTION_BYTES);
+  if (spec.wholeBelowBytes !== undefined && spec.wholeBelowBytes <= cap) return spec;
+  if (spec.wholeBelowBytes === undefined && cap === summaryProjectionLimits.wholeBelowBytes) return spec;
+  return { ...spec, wholeBelowBytes: cap };
+};
 
 export type MinuteBucket = {
   t: number;

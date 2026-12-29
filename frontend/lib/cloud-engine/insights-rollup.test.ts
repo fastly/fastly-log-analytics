@@ -1992,59 +1992,133 @@ describe("INSIGHTS_SUMMARY_SPEC column scoping and exact live window bounds", ()
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("ost_5xx_count") ?? [])]).toEqual(["dims"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("ost_total_count") ?? [])]).toEqual(["dims"]);
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("count") ?? [])].sort()).toEqual(["all_fields", "field_totals", "ins_asn", "ins_ip", "ins_url"]);
-    expect(INSIGHTS_SUMMARY_SPEC.wholeBelowBytes).toBe(2 * 1024 * 1024);
-    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.wholeBelowBytes).toBe(2 * 1024 * 1024);
+    expect(INSIGHTS_SUMMARY_SPEC.wholeBelowBytes).toBe(256 * 1024);
+    expect(INSIGHTS_BASELINE_SUMMARY_SPEC.wholeBelowBytes).toBe(256 * 1024);
   });
 
-  it("reads 1.5 MiB bundles whole on /insights without a footer range probe and projects 2.5 MiB bundles", async () => {
+  it("reads 200 KiB bundles whole on /insights without a footer range probe and projects 512 KiB and 1.5 MiB bundles", async () => {
     const prevLimit = summaryProjectionLimits.wholeBelowBytes;
     summaryProjectionLimits.wholeBelowBytes = 1024 * 1024;
     try {
       const hourFile = fixtureFiles("hour", (e) => e.sources === 4)[0];
       const hourBytes = BUFFERS[hourFile.key];
       for (const spec of [INSIGHTS_SUMMARY_SPEC, INSIGHTS_BASELINE_SUMMARY_SPEC]) {
-        const mediumFile = { ...hourFile, size: 1.5 * 1024 * 1024 };
-        const mediumFetchFile = vi.fn(async () => ({ bytes: hourBytes.slice(0), cached: false }));
-        const mediumFetchRange = vi.fn(async () => {
-          throw new Error("unexpected footer probe on 1.5 MiB bundle");
+        const smallFile = { ...hourFile, size: 200 * 1024 };
+        const smallFetchFile = vi.fn(async () => ({ bytes: hourBytes.slice(0), cached: false }));
+        const smallFetchRange = vi.fn(async () => {
+          throw new Error("unexpected footer probe on 200 KiB bundle");
         });
-        const mediumRead = await readSummaryProjection(
+        const smallRead = await readSummaryProjection(
           {
             cacheScope: `ins-whole-${Math.random().toString(36).slice(2)}`,
-            fetchFile: mediumFetchFile,
-            fetchRange: mediumFetchRange,
+            fetchFile: smallFetchFile,
+            fetchRange: smallFetchRange,
             readDerivedFile: async () => null,
             writeDerivedFile: async () => {},
           },
-          mediumFile,
+          smallFile,
           spec,
         );
-        expect(mediumRead.whole).toBe(true);
-        expect(mediumFetchFile).toHaveBeenCalledTimes(1);
-        expect(mediumFetchRange).not.toHaveBeenCalled();
+        expect(smallRead.whole).toBe(true);
+        expect(smallFetchFile).toHaveBeenCalledTimes(1);
+        expect(smallFetchRange).not.toHaveBeenCalled();
 
-        const largeFile = { ...hourFile, size: 2.5 * 1024 * 1024 };
-        const largeFetchRange = vi.fn(async () => {
-          throw new Error("expected footer probe");
-        });
-        await expect(
-          readSummaryProjection(
-            {
-              cacheScope: `ins-proj-${Math.random().toString(36).slice(2)}`,
-              fetchFile: async () => ({ bytes: hourBytes.slice(0), cached: false }),
-              fetchRange: largeFetchRange,
-              readDerivedFile: async () => null,
-              writeDerivedFile: async () => {},
-            },
-            largeFile,
-            spec,
-          ),
-        ).rejects.toThrow("expected footer probe");
-        expect(largeFetchRange).toHaveBeenCalledTimes(1);
+        for (const projectedSize of [512 * 1024, 1.5 * 1024 * 1024]) {
+          const projFile = { ...hourFile, size: projectedSize };
+          const projFetchRange = vi.fn(async () => {
+            throw new Error("expected footer probe");
+          });
+          await expect(
+            readSummaryProjection(
+              {
+                cacheScope: `ins-proj-${Math.random().toString(36).slice(2)}`,
+                fetchFile: async () => ({ bytes: hourBytes.slice(0), cached: false }),
+                fetchRange: projFetchRange,
+                readDerivedFile: async () => null,
+                writeDerivedFile: async () => {},
+              },
+              projFile,
+              spec,
+            ),
+          ).rejects.toThrow("expected footer probe");
+          expect(projFetchRange).toHaveBeenCalledTimes(1);
+        }
       }
     } finally {
       summaryProjectionLimits.wholeBelowBytes = prevLimit;
     }
+  });
+
+  it("starts uncovered window raw listing concurrently with derived baseline cache read when baseline is fully bundled", async () => {
+    const startMs = Date.parse("2026-01-15T00:00:00Z");
+    const windowStartMs = Date.parse("2026-01-15T08:00:00Z");
+    const endMs = Date.parse("2026-01-15T09:00:00Z");
+    const hourBundles = Array.from({ length: 8 }, (_, h) => {
+      const hh = String(h).padStart(2, "0");
+      return {
+        key: `processed/summary_bundle/request/year=2026/month=01/day=15/hour_bundle=${hh}-c1-n1-h${String(h).padStart(16, "0")}.parquet`,
+        start: new Date(startMs + h * 3_600_000).toISOString(),
+        end: new Date(startMs + (h + 1) * 3_600_000).toISOString(),
+        size: 1024,
+        rows: 1,
+        kind: "hour" as const,
+        etag: `"hb-${hh}"`,
+      };
+    });
+    let releaseDerived!: () => void;
+    let derivedStarted = false;
+    let derivedResolved = false;
+    let rawStartedWhileDerivedPending = false;
+    const derivedGate = new Promise<void>((resolve) => {
+      releaseDerived = resolve;
+    });
+    let rawSeen!: () => void;
+    const rawStarted = new Promise<void>((resolve) => {
+      rawSeen = resolve;
+    });
+    const fetchJson = vi.fn(async (url: string) => {
+      const params = new URL(url, "http://x").searchParams;
+      if (params.get("view") === "summary") {
+        return { files: hourBundles, next_cursor: null, complete: true };
+      }
+      if (!derivedResolved) {
+        rawStartedWhileDerivedPending = true;
+      }
+      rawSeen();
+      return { files: [], next_cursor: null, complete: true };
+    });
+    await expect(
+      insightsFromRollup(
+        { window_size_hrs: 1, baseline_hours: 8, clamp_end: new Date(endMs).toISOString() },
+        [],
+        {
+          cacheScope: `ins-overlap-${Math.random().toString(36).slice(2)}`,
+          fetchJson,
+          fetchFile: async () => {
+            throw new Error("stop-at-fetchFile");
+          },
+          readDerivedFile: async (key) => {
+            if (key === "processed/summary_bundle/request/insights-baseline.bin") {
+              derivedStarted = true;
+              await Promise.race([
+                rawStarted.then(() => derivedGate),
+                new Promise<void>((resolve) => setTimeout(resolve, 100)),
+              ]);
+              derivedResolved = true;
+            }
+            return null;
+          },
+          writeDerivedFile: async () => {},
+        },
+      ),
+    ).rejects.toThrow("stop-at-fetchFile");
+    releaseDerived();
+    expect(derivedStarted).toBe(true);
+    expect(rawStartedWhileDerivedPending).toBe(true);
+    expect(fetchJson.mock.calls.some(([url]) => {
+      const params = new URL(url, "http://x").searchParams;
+      return params.get("view") !== "summary" && Date.parse(params.get("from")!) === windowStartMs;
+    })).toBe(true);
   });
 
   const makeHourlyFixture = (alignedEnd: number, extraFiles: { fromMs: number; toMs: number; key: string }[] = []) => {

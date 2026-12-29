@@ -450,11 +450,11 @@ const INSIGHTS_ROLLUP_RESIDUAL: RollupResidual = {
 };
 
 /**
- * Skip footer-tail probes on <=2 MiB bundles where a 256 KiB probe and two
- * sequential round trips outweigh projection savings, while projecting larger
- * hour and day bundles now that `planSummary` counts the footer once.
+ * Skip footer-tail probes on <=256 KiB bundles where a tail probe and extra
+ * round trips outweigh projection savings, while projecting larger hour and
+ * day bundles now that `planSummary` counts the footer once.
  */
-const INSIGHTS_WHOLE_BELOW_BYTES = 2 * 1024 * 1024;
+const INSIGHTS_WHOLE_BELOW_BYTES = 256 * 1024;
 
 /** The summary groups and columns the /insights baseline reads. */
 export const INSIGHTS_SUMMARY_SPEC = defineSummarySpec({
@@ -2559,18 +2559,22 @@ export async function insightsFromRollup(
     const coveredRevision = coveredBaselineManifest
       ? baselineManifestRevision(fromStart, fromWindow, coveredBaselineManifest)
       : undefined;
-    let cachedBaseline = coveredBaselineManifest
-      ? (await getVerifiedCachedBaselineRollup(
-          source,
-          bInMemKey,
-          fromStart,
-          fromWindow,
-          coveredBaselineManifest,
-          signal,
-        ))?.result ?? null
-      : null;
-    let cachedBaselineFromDerived = false;
-    if (!cachedBaseline && coveredBaselineManifest) {
+    const uncovered = [...bUncovered, ...wUncovered];
+    if (uncovered.length && wCoverage.bundles.length) {
+      prefetchSummaryRollups(source, wCoverage.bundles, spec ?? undefined, signal);
+    }
+    const missingUncovered = subtractTimeIntervals(uncovered, rawListing.fetchedIntervals);
+    const loadCoveredBaseline = async () => {
+      if (!coveredBaselineManifest) return { result: null as RollupResult | null, fromDerived: false };
+      const memHit = (await getVerifiedCachedBaselineRollup(
+        source,
+        bInMemKey,
+        fromStart,
+        fromWindow,
+        coveredBaselineManifest,
+        signal,
+      ))?.result ?? null;
+      if (memHit) return { result: memHit, fromDerived: false };
       const derivedHit = await readDerivedBaselineRollup(
         source,
         fromStart,
@@ -2580,29 +2584,31 @@ export async function insightsFromRollup(
         signal,
       );
       if (derivedHit) {
-        cachedBaseline = derivedHit.result;
-        cachedBaselineFromDerived = true;
         setCachedBaselineRollup(bInMemKey, derivedHit.result, coveredRevision!, derivedHit.recovery);
+        return { result: derivedHit.result, fromDerived: true };
       }
+      return { result: null as RollupResult | null, fromDerived: false };
+    };
+    const fetchMissingRaw = () =>
+      missingUncovered.length
+        ? fetchUncoveredRawFiles(
+            source,
+            missingUncovered,
+            signal,
+            bundleIntervals([...bCoverage.bundles, ...wCoverage.bundles]),
+            options?.onRawManifest,
+          )
+        : Promise.resolve<ManifestFile[] | null>([]);
+    const [baselineCacheOutcome, fetchedRaw] = await Promise.all([
+      loadCoveredBaseline(),
+      fetchMissingRaw(),
+    ]);
+    let cachedBaseline = baselineCacheOutcome.result;
+    let cachedBaselineFromDerived = baselineCacheOutcome.fromDerived;
+    if (uncovered.length && !cachedBaseline && bCoverage.bundles.length) {
+      prefetchSummaryRollups(source, bCoverage.bundles, baselineSpec ?? undefined, signal);
     }
-    const uncovered = [...bUncovered, ...wUncovered];
-    if (uncovered.length) {
-      if (wCoverage.bundles.length) {
-        prefetchSummaryRollups(source, wCoverage.bundles, spec ?? undefined, signal);
-      }
-      if (!cachedBaseline && bCoverage.bundles.length) {
-        prefetchSummaryRollups(source, bCoverage.bundles, baselineSpec ?? undefined, signal);
-      }
-    }
-    const missingUncovered = subtractTimeIntervals(uncovered, rawListing.fetchedIntervals);
     if (missingUncovered.length) {
-      const fetchedRaw = await fetchUncoveredRawFiles(
-        source,
-        missingUncovered,
-        signal,
-        bundleIntervals([...bCoverage.bundles, ...wCoverage.bundles]),
-        options?.onRawManifest,
-      );
       if (!fetchedRaw) return { wRes: null, bRes: null };
       for (const f of fetchedRaw) rawListing.files.set(f.key, f);
       rawListing.fetchedIntervals = mergeTimeIntervals([...rawListing.fetchedIntervals, ...missingUncovered]);

@@ -1,6 +1,7 @@
 import { abortError } from "../abort";
 import { parquetMetadata, type FileMetaData } from "hyparquet";
 import { fetchLanes } from "../fetch-lanes";
+import { joinSharedWork, type SharedWork } from "../shared-work";
 import type { FileSource } from "./engine";
 import { assertStrongFileRevision } from "./file-errors";
 import { currentStoreMetaEpoch } from "./file-store";
@@ -72,7 +73,7 @@ export function defineSummarySpec({ groups, columns, only = {}, fields, wholeBel
   };
 }
 
-const DEFAULT_WHOLE_BELOW_BYTES = 1024 * 1024;
+const DEFAULT_WHOLE_BELOW_BYTES = 256 * 1024;
 
 const effectiveWholeBelowBytes = (spec: SummarySpec): number =>
   spec.wholeBelowBytes !== undefined
@@ -123,12 +124,26 @@ type CachedRange = {
   bytes: ArrayBuffer;
 };
 
+type InFlightSummaryRange = SharedWork<ArrayBuffer> & {
+  fileId: string;
+  start: number;
+  end: number;
+  activeCanCache: Set<() => boolean>;
+};
+
 const summaryRangeLru = new Map<string, CachedRange>();
 let summaryRangeLruBytes = 0;
 const summaryRangesByFile = new Map<string, Set<CachedRange>>();
+const inflightSummaryRangesByFile = new Map<string, Set<InFlightSummaryRange>>();
+let summaryRangeCacheEpoch = 0;
 let cachedRangeStoreEpoch = currentStoreMetaEpoch();
 
 function clearSummaryRangeEntries(): void {
+  summaryRangeCacheEpoch += 1;
+  for (const flights of inflightSummaryRangesByFile.values()) {
+    for (const active of flights) active.controller.abort(abortError());
+  }
+  inflightSummaryRangesByFile.clear();
   summaryRangeLru.clear();
   summaryRangesByFile.clear();
   summaryRangeLruBytes = 0;
@@ -169,16 +184,33 @@ function evictFileRanges(fileId: string): void {
   for (const entry of [...set]) deleteCachedRange(entry);
 }
 
+function findCoveringInFlightSummaryRange(
+  fileId: string,
+  start: number,
+  end: number,
+): InFlightSummaryRange | undefined {
+  const flights = inflightSummaryRangesByFile.get(fileId);
+  if (!flights) return undefined;
+  for (const active of flights) {
+    if (active.start <= start && end <= active.end && !active.settled && !active.controller.signal.aborted) {
+      return active;
+    }
+  }
+  return undefined;
+}
+
 function rememberRange(
   fileId: string,
   start: number,
   end: number,
   bytes: ArrayBuffer,
   entryStoreEpoch: number,
+  entryCacheEpoch = summaryRangeCacheEpoch,
   signal?: AbortSignal,
 ): void {
   if (signal?.aborted || entryStoreEpoch !== currentStoreMetaEpoch()) return;
   syncRangeCacheEpoch();
+  if (entryCacheEpoch !== summaryRangeCacheEpoch) return;
   const length = bytes.byteLength;
   if (length <= 0 || length !== end - start || length > MAX_SUMMARY_RANGE_ENTRY_BYTES) return;
   const id = `${fileId}\0${start}\0${end}`;
@@ -584,40 +616,108 @@ export async function readSummaryProjection(
   let insSourcePersisted = false;
   const read = async (start: number, end: number): Promise<ArrayBuffer> => {
     assertProjectionActive();
-    const fetchUncached = (rangeStart: number, rangeEnd: number, cacheResult: boolean) =>
-      fetchLanes.run("summary", async () => {
+    const maybePersistInsSource = (rangeStart: number, rangeEnd: number, bytes: ArrayBuffer) => {
+      if (
+        persistInsSource &&
+        insSpan &&
+        insId &&
+        !insSourcePersisted &&
+        bytes.byteLength === rangeEnd - rangeStart &&
+        rangeStart <= insSpan.start &&
+        rangeEnd >= insSpan.end &&
+        !signal?.aborted &&
+        entryStoreEpoch === currentStoreMetaEpoch()
+      ) {
+        insSourcePersisted = true;
+        const insSlice = bytes.slice(insSpan.start - rangeStart, insSpan.end - rangeStart);
+        void writeDerivedFile(file.key, insId, insSlice, "ins-source-v1").catch(() => {});
+      }
+    };
+    const fetchUncached = async (rangeStart: number, rangeEnd: number, cacheResult: boolean): Promise<ArrayBuffer> => {
+      assertProjectionActive();
+      if (!file.etag) {
+        const bytes = await fetchLanes.run("summary", async () => {
+          assertProjectionActive();
+          return fetchRange(file, rangeStart, rangeEnd, signal, "high");
+        });
         assertProjectionActive();
+        downloadedBytes += bytes.byteLength;
+        maybePersistInsSource(rangeStart, rangeEnd, bytes);
+        return bytes;
+      }
+      syncRangeCacheEpoch();
+      const startCacheEpoch = summaryRangeCacheEpoch;
+      const canCacheWaiter = () =>
+        cacheResult && !signal?.aborted && entryStoreEpoch === currentStoreMetaEpoch() && startCacheEpoch === summaryRangeCacheEpoch;
+      const covering = findCoveringInFlightSummaryRange(footerId, rangeStart, rangeEnd);
+      if (covering) {
+        covering.activeCanCache.add(canCacheWaiter);
+        const sharedBytes = await joinSharedWork(covering, signal, {
+          abortedSignal: "leave",
+          settleWithoutSignal: !signal,
+          onLeave: () => covering.activeCanCache.delete(canCacheWaiter),
+        });
+        assertProjectionActive();
+        const bytes = sharedBytes.slice(rangeStart - covering.start, rangeEnd - covering.start);
+        maybePersistInsSource(rangeStart, rangeEnd, bytes);
+        return bytes;
+      }
+      const controller = new AbortController();
+      const activeCanCache = new Set<() => boolean>([canCacheWaiter]);
+      const created: InFlightSummaryRange = {
+        fileId: footerId,
+        start: rangeStart,
+        end: rangeEnd,
+        controller,
+        waiters: 0,
+        settled: false,
+        activeCanCache,
+        promise: undefined as unknown as Promise<ArrayBuffer>,
+      };
+      created.promise = fetchLanes.run("summary", async () => {
+        if (controller.signal.aborted || entryStoreEpoch !== currentStoreMetaEpoch() || startCacheEpoch !== summaryRangeCacheEpoch) {
+          throw abortError();
+        }
         let bytes: ArrayBuffer;
         try {
-          bytes = await fetchRange(file, rangeStart, rangeEnd, signal, "high");
+          bytes = await fetchRange(file, rangeStart, rangeEnd, controller.signal, "high");
         } catch (error) {
-          if (file.etag && !signal?.aborted && entryStoreEpoch === currentStoreMetaEpoch()) {
+          if (!controller.signal.aborted && entryStoreEpoch === currentStoreMetaEpoch()) {
             evictFileRanges(footerId);
           }
           throw error;
         }
-        assertProjectionActive();
-        downloadedBytes += bytes.byteLength;
-        if (cacheResult) {
-          rememberRange(footerId, rangeStart, rangeEnd, bytes, entryStoreEpoch, signal);
+        if (controller.signal.aborted || entryStoreEpoch !== currentStoreMetaEpoch() || startCacheEpoch !== summaryRangeCacheEpoch) {
+          throw abortError();
         }
-        if (
-          persistInsSource &&
-          insSpan &&
-          insId &&
-          !insSourcePersisted &&
-          bytes.byteLength === rangeEnd - rangeStart &&
-          rangeStart <= insSpan.start &&
-          rangeEnd >= insSpan.end &&
-          !signal?.aborted &&
-          entryStoreEpoch === currentStoreMetaEpoch()
-        ) {
-          insSourcePersisted = true;
-          const insSlice = bytes.slice(insSpan.start - rangeStart, insSpan.end - rangeStart);
-          void writeDerivedFile(file.key, insId, insSlice, "ins-source-v1").catch(() => {});
+        if ([...activeCanCache].some((fn) => fn())) {
+          rememberRange(footerId, rangeStart, rangeEnd, bytes, entryStoreEpoch, startCacheEpoch, controller.signal);
         }
         return bytes;
+      }, controller.signal).finally(() => {
+        created.settled = true;
+        const set = inflightSummaryRangesByFile.get(footerId);
+        if (set) {
+          set.delete(created);
+          if (set.size === 0) inflightSummaryRangesByFile.delete(footerId);
+        }
       });
+      let flights = inflightSummaryRangesByFile.get(footerId);
+      if (!flights) {
+        flights = new Set();
+        inflightSummaryRangesByFile.set(footerId, flights);
+      }
+      flights.add(created);
+      const sharedBytes = await joinSharedWork(created, signal, {
+        abortedSignal: "leave",
+        settleWithoutSignal: !signal,
+        onLeave: () => created.activeCanCache.delete(canCacheWaiter),
+      });
+      assertProjectionActive();
+      downloadedBytes += sharedBytes.byteLength;
+      maybePersistInsSource(rangeStart, rangeEnd, sharedBytes);
+      return sharedBytes.slice(0);
+    };
     // Untracked revisions without a strong ETag bypass the shared byte-range cache.
     if (!file.etag) return fetchUncached(start, end, false);
     syncRangeCacheEpoch();
@@ -635,7 +735,7 @@ export async function readSummaryProjection(
         assertProjectionActive();
         if (rawIns && rawIns.byteLength === insSpan.end - insSpan.start) {
           insSourcePersisted = true;
-          rememberRange(footerId, insSpan.start, insSpan.end, rawIns, entryStoreEpoch, signal);
+          rememberRange(footerId, insSpan.start, insSpan.end, rawIns, entryStoreEpoch, summaryRangeCacheEpoch, signal);
           return rawIns.slice(start - insSpan.start, end - insSpan.start);
         }
       }
@@ -674,7 +774,7 @@ export async function readSummaryProjection(
       out.set(new Uint8Array(resolved[i]), parts[i].start - start);
     }
     if (stitchCacheable) {
-      rememberRange(footerId, start, end, out.buffer, entryStoreEpoch, signal);
+      rememberRange(footerId, start, end, out.buffer, entryStoreEpoch, summaryRangeCacheEpoch, signal);
     }
     return out.buffer;
   };

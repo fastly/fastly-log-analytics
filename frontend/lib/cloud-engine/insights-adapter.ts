@@ -826,37 +826,22 @@ async function insightsFollowUpOverBudget(
     preloadedBaseline !== undefined &&
     (preloadedBaseline.end === undefined ||
       (sharedEnd !== "" && Date.parse(preloadedBaseline.end) === Date.parse(sharedEnd)));
-  const baselineResult = !hasBaselineEligible
+  const baselinePromise = !hasBaselineEligible
     ? null
     : canReusePreloaded
-      ? preloadedBaseline.result
-      : await loadInsightsBaselineRollup(request, sharedBody, entryMetaEpoch, deps);
+      ? Promise.resolve({ ok: true as const, value: preloadedBaseline.result })
+      : loadInsightsBaselineRollup(request, sharedBody, entryMetaEpoch, deps).then(
+          (value) => ({ ok: true as const, value }),
+          (err: unknown) => ({ ok: false as const, error: err }),
+        );
   const enabledFields = Array.isArray(sharedBody.enabled_log_fields)
     ? new Set((sharedBody.enabled_log_fields as unknown[]).map(String))
     : undefined;
-  const baselineDeferred = baselineResult ? insightsDeferredDetectors(baselineResult.rollup) : null;
-  const baselineSchemaUnevaluated = baselineResult
-    ? insightsSchemaUnevaluatedDetectors(baselineResult.rollup)
-    : null;
-  const rawFingerprintBaseline = baselineResult
-    ? new Set(detectorIds.filter((id) => fingerprintBaselineNeedsRaw(id, baselineResult, enabledFields)))
-    : null;
-  const chunks = baselineResult
-    ? insightFollowUpChunks(detectorIds, {
-        deferred: baselineDeferred ?? undefined,
-        schemaUnevaluated: baselineSchemaUnevaluated ?? undefined,
-        rawFingerprintBaseline: rawFingerprintBaseline ?? undefined,
-        hasBaseline: true,
-      })
-    : insightFollowUpChunks(detectorIds, { hasBaseline: false });
   type FollowUpQueueEntry = {
     ids: string[];
     windowOnly: boolean;
     fallbackChunks?: FollowUpQueueEntry[];
   };
-  const windowChunks: FollowUpQueueEntry[] = chunks.filter((c) => c.windowOnly);
-  const summaryChunks: FollowUpQueueEntry[] = chunks.filter((c) => !c.windowOnly && c.summaryCovered);
-  const rawChunks: FollowUpQueueEntry[] = chunks.filter((c) => !c.windowOnly && !c.summaryCovered);
   const colInfoFor = (ids: readonly string[]) => {
     const cols = insightScanColumns([], ids);
     return { key: cols.join(","), count: cols.length, set: new Set(cols) };
@@ -874,12 +859,156 @@ async function insightsFollowUpOverBudget(
       .sort((a, b) => a.count - b.count)
       .map(({ ids }) => ({ ids, windowOnly: false }));
   };
+  const evaluated: FollowUpEnvelope[] = [];
+  const skipped: ReturnType<typeof insightsOverBudget>[] = [];
+  const failedColSets: Array<{ windowScoped: boolean; cols: Set<string>; detail: CloudBudgetDetail }> = [];
+  let failedFullRangeFilesDetail: CloudBudgetDetail | null = null;
+  const budget: FollowUpBudget | undefined = isBoundedInsightsRequest(request, detectorIds)
+    ? { remaining: (followUpBudget?.remaining ?? FOLLOWUP_PROJECTION_BYTES) - (followUpBudget?.measured ?? 0), measured: 0 }
+    : undefined;
+  const initialDetail = error.detail;
+  const runQueue = async (
+    queue: FollowUpQueueEntry[],
+    activeBaseline: RollupResult | null,
+    activeDeferred: ReadonlySet<string> | null,
+    activeSchemaUnevaluated: ReadonlySet<string> | null,
+  ) => {
+    while (queue.length > 0) {
+      const chunk = queue.shift()!;
+      let detail = initialDetail;
+      let read: DuckDBReadContext | undefined;
+      if (budget && budget.remaining <= 0) {
+        skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, detail));
+        continue;
+      }
+      const chunkBaseline: RollupResult | null =
+        chunk.windowOnly || !activeBaseline || needsRawFingerprintBaseline(chunk.ids, activeBaseline, enabledFields) ||
+        chunk.ids.some((id) => activeDeferred?.has(id) || activeSchemaUnevaluated?.has(id))
+          ? null
+          : activeBaseline;
+      if (!chunk.windowOnly && chunkBaseline === null && failedFullRangeFilesDetail) {
+        skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, failedFullRangeFilesDetail));
+        continue;
+      }
+      const chunkCols = colInfoFor(chunk.ids).set;
+      const chunkWindowScoped = chunk.windowOnly || chunkBaseline !== null;
+      const supersetFailure = failedColSets.find(
+        (f) => (!chunkWindowScoped || f.windowScoped) && [...f.cols].every((col) => chunkCols.has(col)),
+      );
+      if (supersetFailure) {
+        if (chunk.fallbackChunks && chunk.fallbackChunks.length > 1 && supersetFailure.detail.unit !== "files") {
+          queue.unshift(...chunk.fallbackChunks);
+          continue;
+        }
+        skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, supersetFailure.detail));
+        continue;
+      }
+      let chargeBudget = true;
+      try {
+        const headers = new Headers(request.headers);
+        if (chunk.windowOnly) headers.set("x-fla-insights-window-only", "1");
+        if (budget) budget.measured = 0;
+        const prepared = await prepareInsightsScan(new Request(request.url, {
+          method: request.method,
+          headers,
+          signal: request.signal,
+          body: JSON.stringify({ ...sharedBody, detectors: chunk.ids }),
+        }), entryMetaEpoch, deps, budget, chunkBaseline);
+        deps.assertAdapterEpoch(prepared, entryMetaEpoch);
+        read = cloudReadContext(prepared);
+        const initialRead = read;
+        read = undefined;
+        const response = await dispatchInsightsWithFallback(prepared, origin, initialRead, entryMetaEpoch, deps, budget);
+        deps.assertAdapterEpoch(prepared, entryMetaEpoch);
+        if (response?.ok) {
+          evaluated.push((await response.json()) as FollowUpEnvelope);
+          continue;
+        }
+      } catch (chunkError) {
+        const budgetError = chunkError instanceof CloudBudgetError
+          ? chunkError
+          : isDuckDbOomError(chunkError)
+            ? new CloudBudgetError(
+                chunkError instanceof Error ? chunkError.message : "Out of Memory Error",
+                { unit: "bytes", needed: FOLLOWUP_PROJECTION_BYTES + 1, limit: FOLLOWUP_PROJECTION_BYTES },
+              )
+            : null;
+        if (!budgetError) throw chunkError;
+        if (!chunk.windowOnly && chunkBaseline === null && budgetError.detail?.unit === "files") {
+          failedFullRangeFilesDetail = budgetError.detail;
+        }
+        if (chunk.fallbackChunks && chunk.fallbackChunks.length > 1) {
+          if (!chunk.windowOnly && budgetError.detail?.unit === "files" && chunkBaseline === null) {
+            chargeBudget = false;
+            for (const sub of chunk.fallbackChunks) {
+              skipped.push(insightsOverBudget({ ...sharedBody, detectors: sub.ids } as OverBudgetBody, budgetError.detail));
+            }
+            continue;
+          }
+          chargeBudget = false;
+          if (chunkError instanceof CloudBudgetError && chunkError.detail) {
+            failedColSets.push({ windowScoped: chunkWindowScoped, cols: chunkCols, detail: chunkError.detail });
+          }
+          queue.unshift(...chunk.fallbackChunks);
+          continue;
+        }
+        // What this scan needs on top of the scans already read, against the whole follow-up budget.
+        detail = budget && budgetError.detail?.unit === "bytes"
+          ? {
+            unit: "bytes",
+            needed: FOLLOWUP_PROJECTION_BYTES - budget.remaining + budgetError.detail.needed,
+            limit: FOLLOWUP_PROJECTION_BYTES,
+          }
+          : budgetError.detail ?? detail;
+        if (chunkError instanceof CloudBudgetError && detail) {
+          failedColSets.push({ windowScoped: chunkWindowScoped, cols: chunkCols, detail });
+        }
+      } finally {
+        read?.release?.();
+        if (budget && chargeBudget) budget.remaining -= budget.measured;
+      }
+      skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, detail));
+    }
+  };
+  const prelimWindowChunks: FollowUpQueueEntry[] = preliminaryChunks.filter((c) => c.windowOnly);
+  const runWindowFirst = Boolean(baselinePromise && !canReusePreloaded && prelimWindowChunks.length > 0);
+  if (runWindowFirst) {
+    const windowQueue: FollowUpQueueEntry[] =
+      prelimWindowChunks.length > 1 && preliminaryChunks.some((c) => !c.windowOnly)
+        ? [{ ids: prelimWindowChunks.flatMap((c) => c.ids), windowOnly: true, fallbackChunks: prelimWindowChunks }]
+        : [...prelimWindowChunks];
+    await runQueue(windowQueue, null, null, null);
+  }
+  const baselineOutcome = baselinePromise ? await baselinePromise : { ok: true as const, value: null };
+  if (!baselineOutcome.ok) throw baselineOutcome.error;
+  deps.assertAdapterEpoch(request, entryMetaEpoch);
+  const baselineResult = baselineOutcome.value;
+  const baselineDeferred = baselineResult ? insightsDeferredDetectors(baselineResult.rollup) : null;
+  const baselineSchemaUnevaluated = baselineResult
+    ? insightsSchemaUnevaluatedDetectors(baselineResult.rollup)
+    : null;
+  const rawFingerprintBaseline = baselineResult
+    ? new Set(detectorIds.filter((id) => fingerprintBaselineNeedsRaw(id, baselineResult, enabledFields)))
+    : null;
+  const chunks = baselineResult
+    ? insightFollowUpChunks(detectorIds, {
+        deferred: baselineDeferred ?? undefined,
+        schemaUnevaluated: baselineSchemaUnevaluated ?? undefined,
+        rawFingerprintBaseline: rawFingerprintBaseline ?? undefined,
+        hasBaseline: true,
+      })
+    : insightFollowUpChunks(detectorIds, { hasBaseline: false });
+  const windowChunks: FollowUpQueueEntry[] = chunks.filter((c) => c.windowOnly);
+  const summaryChunks: FollowUpQueueEntry[] = chunks.filter((c) => !c.windowOnly && c.summaryCovered);
+  const rawChunks: FollowUpQueueEntry[] = chunks.filter((c) => !c.windowOnly && !c.summaryCovered);
   const queue: FollowUpQueueEntry[] = [];
   if (chunks.length > 1) {
-    if (windowChunks.length > 1 && (summaryChunks.length > 0 || rawChunks.length > 0)) {
-      queue.push({ ids: windowChunks.flatMap((c) => c.ids), windowOnly: true, fallbackChunks: windowChunks });
-    } else {
-      queue.push(...windowChunks);
+    if (!runWindowFirst) {
+      if (windowChunks.length > 1 && (summaryChunks.length > 0 || rawChunks.length > 0)) {
+        queue.push({ ids: windowChunks.flatMap((c) => c.ids), windowOnly: true, fallbackChunks: windowChunks });
+      } else {
+        queue.push(...windowChunks);
+      }
     }
     if (summaryChunks.length > 1) {
       queue.push({ ids: summaryChunks.flatMap((c) => c.ids), windowOnly: false, fallbackChunks: summaryChunks });
@@ -894,113 +1023,12 @@ async function insightsFollowUpOverBudget(
     const sub = splitRawByColumns(chunks[0]);
     if (sub.length > 1) queue.push(...sub);
   }
-  const evaluated: FollowUpEnvelope[] = [];
-  const skipped: ReturnType<typeof insightsOverBudget>[] = [];
-  const failedColSets: Array<{ windowScoped: boolean; cols: Set<string>; detail: CloudBudgetDetail }> = [];
   const initialUsedBaseline = baselineResult !== null
     && !needsRawFingerprintBaseline(detectorIds, baselineResult, enabledFields)
     && !detectorIds.some((id) => baselineDeferred?.has(id) || baselineSchemaUnevaluated?.has(id));
-  let failedFullRangeFilesDetail: CloudBudgetDetail | null =
+  failedFullRangeFilesDetail =
     !initialUsedBaseline && error.detail.unit === "files" ? error.detail : null;
-  const budget: FollowUpBudget | undefined = isBoundedInsightsRequest(request, detectorIds)
-    ? { remaining: (followUpBudget?.remaining ?? FOLLOWUP_PROJECTION_BYTES) - (followUpBudget?.measured ?? 0), measured: 0 }
-    : undefined;
-  while (queue.length > 0) {
-    const chunk = queue.shift()!;
-    let detail = error.detail;
-    let read: DuckDBReadContext | undefined;
-    if (budget && budget.remaining <= 0) {
-      skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, detail));
-      continue;
-    }
-    const chunkBaseline: RollupResult | null =
-      chunk.windowOnly || !baselineResult || needsRawFingerprintBaseline(chunk.ids, baselineResult, enabledFields) ||
-      chunk.ids.some((id) => baselineDeferred?.has(id) || baselineSchemaUnevaluated?.has(id))
-        ? null
-        : baselineResult;
-    if (!chunk.windowOnly && chunkBaseline === null && failedFullRangeFilesDetail) {
-      skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, failedFullRangeFilesDetail));
-      continue;
-    }
-    const chunkCols = colInfoFor(chunk.ids).set;
-    const chunkWindowScoped = chunk.windowOnly || chunkBaseline !== null;
-    const supersetFailure = failedColSets.find(
-      (f) => (!chunkWindowScoped || f.windowScoped) && [...f.cols].every((col) => chunkCols.has(col)),
-    );
-    if (supersetFailure) {
-      if (chunk.fallbackChunks && chunk.fallbackChunks.length > 1 && supersetFailure.detail.unit !== "files") {
-        queue.unshift(...chunk.fallbackChunks);
-        continue;
-      }
-      skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, supersetFailure.detail));
-      continue;
-    }
-    let chargeBudget = true;
-    try {
-      const headers = new Headers(request.headers);
-      if (chunk.windowOnly) headers.set("x-fla-insights-window-only", "1");
-      if (budget) budget.measured = 0;
-      const prepared = await prepareInsightsScan(new Request(request.url, {
-        method: request.method,
-        headers,
-        signal: request.signal,
-        body: JSON.stringify({ ...sharedBody, detectors: chunk.ids }),
-      }), entryMetaEpoch, deps, budget, chunkBaseline);
-      deps.assertAdapterEpoch(prepared, entryMetaEpoch);
-      read = cloudReadContext(prepared);
-      const initialRead = read;
-      read = undefined;
-      const response = await dispatchInsightsWithFallback(prepared, origin, initialRead, entryMetaEpoch, deps, budget);
-      deps.assertAdapterEpoch(prepared, entryMetaEpoch);
-      if (response?.ok) {
-        evaluated.push((await response.json()) as FollowUpEnvelope);
-        continue;
-      }
-    } catch (chunkError) {
-      const budgetError = chunkError instanceof CloudBudgetError
-        ? chunkError
-        : isDuckDbOomError(chunkError)
-          ? new CloudBudgetError(
-              chunkError instanceof Error ? chunkError.message : "Out of Memory Error",
-              { unit: "bytes", needed: FOLLOWUP_PROJECTION_BYTES + 1, limit: FOLLOWUP_PROJECTION_BYTES },
-            )
-          : null;
-      if (!budgetError) throw chunkError;
-      if (!chunk.windowOnly && chunkBaseline === null && budgetError.detail?.unit === "files") {
-        failedFullRangeFilesDetail = budgetError.detail;
-      }
-      if (chunk.fallbackChunks && chunk.fallbackChunks.length > 1) {
-        if (!chunk.windowOnly && budgetError.detail?.unit === "files" && chunkBaseline === null) {
-          chargeBudget = false;
-          for (const sub of chunk.fallbackChunks) {
-            skipped.push(insightsOverBudget({ ...sharedBody, detectors: sub.ids } as OverBudgetBody, budgetError.detail));
-          }
-          continue;
-        }
-        chargeBudget = false;
-        if (chunkError instanceof CloudBudgetError && chunkError.detail) {
-          failedColSets.push({ windowScoped: chunkWindowScoped, cols: chunkCols, detail: chunkError.detail });
-        }
-        queue.unshift(...chunk.fallbackChunks);
-        continue;
-      }
-      // What this scan needs on top of the scans already read, against the whole follow-up budget.
-      detail = budget && budgetError.detail?.unit === "bytes"
-        ? {
-          unit: "bytes",
-          needed: FOLLOWUP_PROJECTION_BYTES - budget.remaining + budgetError.detail.needed,
-          limit: FOLLOWUP_PROJECTION_BYTES,
-        }
-        : budgetError.detail ?? detail;
-      if (chunkError instanceof CloudBudgetError && detail) {
-        failedColSets.push({ windowScoped: chunkWindowScoped, cols: chunkCols, detail });
-      }
-    } finally {
-      read?.release?.();
-      if (budget && chargeBudget) budget.remaining -= budget.measured;
-    }
-    skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, detail));
-  }
+  await runQueue(queue, baselineResult, baselineDeferred, baselineSchemaUnevaluated);
   if (evaluated.length === 0 && skipped.length === 0) {
     console.warn(`fla: /insights ${detectorIds.join(", ")} not evaluated: ${error.message}`);
     return deps.jsonResponse(insightsOverBudget(sharedBody as OverBudgetBody, error.detail), request);
