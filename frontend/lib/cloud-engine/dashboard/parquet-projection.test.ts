@@ -950,32 +950,58 @@ describe("query schemas from footers", () => {
     }
   });
 
-  it("uses 512 KiB tail probes for >= 4 MiB files and reads compact= files up to 6 MiB whole-first", () => {
+  it("uses 512 KiB tail probes for >= 4 MiB files and keeps open-hour compact= files above 256 KiB ranged", () => {
     expect(defaultFooterProbeBytes(100 * 1024)).toBe(SMALL_FOOTER_PROBE_BYTES);
     expect(defaultFooterProbeBytes(1024 * 1024)).toBe(FOOTER_PROBE_BYTES);
     expect(defaultFooterProbeBytes(4 * 1024 * 1024)).toBe(LARGE_FOOTER_PROBE_BYTES);
 
     const nowMs = Date.parse("2026-11-25T10:53:00Z");
     const openEnd = "2026-11-25T10:24:00Z";
+    const closedEnd = "2026-11-25T09:59:00Z";
+    expect(readsWholeFirst({
+      key: "processed/request/year=2026/month=11/day=25/hour=10/compact=1795601880-1795602240-c16-n8012-abc.parquet",
+      end: openEnd,
+      size: 256 * 1024,
+    }, nowMs)).toBe(true);
     expect(readsWholeFirst({
       key: "processed/request/year=2026/month=11/day=25/hour=10/compact=1795601880-1795602240-c16-n8012-abc.parquet",
       end: openEnd,
       size: 1_200_000,
-    }, nowMs)).toBe(true);
+    }, nowMs)).toBe(false);
     expect(readsWholeFirst({
       key: "processed/request/year=2026/month=11/day=25/hour=10/compact=1795601520-1795602120-c32-n42943-abc.parquet",
       end: openEnd,
       size: 5 * 1024 * 1024,
-    }, nowMs)).toBe(true);
+    }, nowMs)).toBe(false);
     expect(readsWholeFirst({
       key: "processed/request/year=2026/month=11/day=25/hour=10/compact=1795601520-1795602120-c32-n42943-abc.parquet",
       end: openEnd,
       size: 6 * 1024 * 1024,
-    }, nowMs)).toBe(true);
+    }, nowMs)).toBe(false);
     expect(readsWholeFirst({
       key: "processed/request/year=2026/month=11/day=25/hour=10/compact=1795601520-1795602120-c32-n42943-abc.parquet",
       end: openEnd,
       size: 7 * 1024 * 1024,
+    }, nowMs)).toBe(false);
+    expect(readsWholeFirst({
+      key: "processed/request/year=2026/month=11/day=25/hour=09/compact=1795601520-1795602120-c32-n42943-abc.parquet",
+      end: closedEnd,
+      size: 1_200_000,
+    }, nowMs)).toBe(true);
+    expect(readsWholeFirst({
+      key: "processed/request/year=2026/month=11/day=25/hour=09/compact=1795601520-1795602120-c32-n42943-abc.parquet",
+      end: closedEnd,
+      size: 6 * 1024 * 1024,
+    }, nowMs)).toBe(true);
+    expect(readsWholeFirst({
+      key: "processed/request/year=2026/month=11/day=25/hour=09/compact=1795601520-1795602120-c32-n42943-abc.parquet",
+      end: closedEnd,
+      size: 7 * 1024 * 1024,
+    }, nowMs)).toBe(false);
+    expect(readsWholeFirst({
+      key: "processed/request/year=2026/month=11/day=25/hour=10/compact=1795601520-1795602120-c32-n42943-abc.parquet",
+      end: "",
+      size: 1_200_000,
     }, nowMs)).toBe(false);
     expect(readsWholeFirst({
       key: "processed/request/year=2026/month=11/day=25/hour=10/window=1795602240.parquet",
@@ -1589,7 +1615,7 @@ describe("query schemas from footers", () => {
     expect(readsWholeFirst(closedCompact, nowMs, controlRoomCols)).toBe(true);
     expect(readsWholeFirst(closedCompact, nowMs, controlRoomCols, false)).toBe(true);
     expect(readsWholeFirst(closedCompact, nowMs, controlRoomCols, true)).toBe(false);
-    expect(readsWholeFirst(openCompact, nowMs, controlRoomCols)).toBe(true);
+    expect(readsWholeFirst(openCompact, nowMs, controlRoomCols)).toBe(false);
     expect(readsWholeFirst(openCompact, nowMs, controlRoomCols, true)).toBe(false);
     expect(readsWholeFirst(tiny200KiB, nowMs, controlRoomCols, true)).toBe(true);
   });

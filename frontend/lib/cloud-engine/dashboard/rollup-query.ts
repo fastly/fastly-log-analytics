@@ -71,7 +71,7 @@ export type PrefetchedRollupManifest = {
 const isoFloor = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString();
 const isoCeil = (ms: number) => new Date(Math.ceil(ms / 1000) * 1000).toISOString();
 
-function subtractTimeIntervals(
+export function subtractTimeIntervals(
   intervals: readonly TimeInterval[],
   covered: readonly TimeInterval[],
 ): TimeInterval[] {
@@ -109,7 +109,7 @@ function splitIntervalsByDay(intervals: readonly TimeInterval[]): TimeInterval[]
   return out;
 }
 
-async function fetchRawIntervals(
+export async function fetchRawIntervals(
   fetchJson: FetchJson,
   intervals: readonly TimeInterval[],
   signal?: AbortSignal,

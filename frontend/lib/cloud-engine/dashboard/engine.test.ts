@@ -2925,3 +2925,288 @@ describe("readSummary rejection telemetry and sampled supplement tolerance", () 
     ]);
   });
 });
+
+describe("unfiltered dashboard summary-first discovery", () => {
+  it("lists view=summary first, skips raw listing for bundled hours, and keeps unbundled open-hour rows", async () => {
+    clearDashboardMemo();
+    const { files, buffers } = loadSummaryFixtures("../dashboard/__fixtures__/summaries");
+    const hour08 = files("hour", (e) => e.sources === 4 && e.key.includes("hour_bundle=08"))[0];
+    const hour08Start = Date.parse(hour08.start);
+    const openStart = hour08Start + 3_600_000;
+    const openEnd = openStart + 3_600_000;
+    const openRawBuf = await parquetFixture([
+      { timestamp: openStart + 10_000, status: 200, cache: "HIT", resp_bytes: 100, host: "open.example", country: "US" },
+      { timestamp: openStart + 20_000, status: 500, cache: "MISS", resp_bytes: 50, host: "open.example", country: "US" },
+    ]);
+    const openRawFile = {
+      key: "processed/request/year=2027/month=01/day=15/hour=09/window=1800003600-1800003720-live-n2.parquet",
+      start: new Date(openStart).toISOString(),
+      end: new Date(openStart + 120_000).toISOString(),
+      size: openRawBuf.byteLength,
+      rows: 2,
+      etag: '"open-live-1"',
+    };
+    const requests: string[] = [];
+    const pruneCache = vi.fn(async () => {});
+    const base = fixtureSource(
+      [],
+      { ...buffers, [openRawFile.key]: openRawBuf },
+      { json: [], files: [], summary: [] },
+      [],
+    );
+    const result = await runDashboard(
+      {
+        ...base,
+        pruneCache,
+        async fetchJson(url) {
+          requests.push(url);
+          const params = new URL(url, "http://x").searchParams;
+          if (params.get("view") === "summary") {
+            return { files: [hour08], next_cursor: null, complete: true };
+          }
+          const reqFrom = Date.parse(params.get("from")!);
+          const reqTo = Date.parse(params.get("to")!);
+          const rawPool = [openRawFile];
+          return {
+            files: rawPool.filter((f) => Date.parse(f.end) > reqFrom && Date.parse(f.start) < reqTo),
+            next_cursor: null,
+            complete: true,
+          };
+        },
+      },
+      {
+        from: new Date(hour08Start).toISOString(),
+        to: new Date(openEnd).toISOString(),
+        concurrency: 1,
+      },
+    );
+    expect(result.totalRequests).toBe(802);
+    expect(requests.some((u) => new URL(u, "http://x").searchParams.get("summaries") === "1")).toBe(false);
+    expect(new URL(requests[0], "http://x").searchParams.get("view")).toBe("summary");
+    const rawCalls = requests.filter((u) => new URL(u, "http://x").searchParams.get("view") !== "summary");
+    expect(rawCalls).toHaveLength(1);
+    expect(Date.parse(new URL(rawCalls[0], "http://x").searchParams.get("from")!)).toBe(openStart);
+    expect(Date.parse(new URL(rawCalls[0], "http://x").searchParams.get("to")!)).toBe(openEnd);
+    expect(pruneCache).toHaveBeenCalledWith(
+      expect.objectContaining({ complete: false }),
+      hour08Start,
+      openEnd,
+    );
+  });
+
+  it("lazily fetches view=raw only for rejected bundled hours and supplements missing custom fields", async () => {
+    clearDashboardMemo();
+    const { files, buffers } = loadSummaryFixtures("../dashboard/__fixtures__/summaries");
+    const raw08 = files("raw", (e) => e.key.includes("/hour=08/"));
+    const hour08 = files("hour", (e) => e.sources === 4 && e.key.includes("hour_bundle=08"))[0];
+    const hour08Start = Date.parse(hour08.start);
+    const hour09Start = hour08Start + 3_600_000;
+    const hour09End = hour09Start + 3_600_000;
+    const badRawBuf = await parquetFixture([
+      { timestamp: hour09Start + 10_000, status: 200, cache: "HIT", resp_bytes: 100, host: "bad.example", country: "DE" },
+      { timestamp: hour09Start + 20_000, status: 404, cache: "MISS", resp_bytes: 50, host: "bad.example", country: "DE" },
+    ]);
+    const badRawFile = {
+      key: "processed/request/year=2027/month=01/day=15/hour=09/window=1800003600-1800003720-bad-n2.parquet",
+      start: new Date(hour09Start).toISOString(),
+      end: new Date(hour09End).toISOString(),
+      size: badRawBuf.byteLength,
+      rows: 2,
+      etag: '"bad-raw-09"',
+    };
+    const badSumBuf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "2" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["overview"] },
+        { name: "bucket", type: "INT64", data: [null] },
+        { name: "field", type: "STRING", data: ["all"] },
+        { name: "value", type: "STRING", data: ["all"] },
+        { name: "truncated", type: "BOOLEAN", data: [false] },
+        { name: "requests", type: "INT64", data: [BigInt(2)] },
+      ],
+    });
+    const badBundle = {
+      key: "processed/summary_bundle/request/year=2027/month=01/day=15/hour_bundle=09-c1-n2-h0000000000000001.parquet",
+      start: new Date(hour09Start).toISOString(),
+      end: new Date(hour09End).toISOString(),
+      size: badSumBuf.byteLength,
+      rows: 2,
+      sources: 1,
+      etag: '"bad-bundle-09"',
+    };
+    const requests: string[] = [];
+    const base = fixtureSource(
+      [],
+      { ...buffers, [badRawFile.key]: badRawBuf, [badBundle.key]: badSumBuf },
+      { json: [], files: [], summary: [] },
+      [],
+    );
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = await runDashboard(
+        {
+          ...base,
+          async fetchJson(url) {
+            requests.push(url);
+            const params = new URL(url, "http://x").searchParams;
+            if (params.get("view") === "summary") {
+              return { files: [hour08, badBundle], next_cursor: null, complete: true };
+            }
+            const reqFrom = Date.parse(params.get("from")!);
+            const reqTo = Date.parse(params.get("to")!);
+            return {
+              files: [...raw08, badRawFile].filter((f) => Date.parse(f.end) > reqFrom && Date.parse(f.start) < reqTo),
+              next_cursor: null,
+              complete: true,
+            };
+          },
+        },
+        {
+          from: new Date(hour08Start).toISOString(),
+          to: new Date(hour09End).toISOString(),
+          concurrency: 1,
+        },
+      );
+      expect(result.totalRequests).toBe(802);
+      expect(result.stats.summaryRejections).toEqual({ decode_null: 1 });
+      const rawCalls = requests.filter((u) => new URL(u, "http://x").searchParams.get("view") !== "summary");
+      expect(rawCalls).toHaveLength(1);
+      expect(Date.parse(new URL(rawCalls[0], "http://x").searchParams.get("from")!)).toBe(hour09Start);
+      expect(Date.parse(new URL(rawCalls[0], "http://x").searchParams.get("to")!)).toBe(hour09End);
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    clearDashboardMemo();
+    const suppRawBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(hour09Start + 10_000), new Date(hour09Start + 20_000)] },
+        { name: "status", type: "INT32", data: [200, 200] },
+        { name: "cache", type: "STRING", data: ["HIT", "HIT"] },
+        { name: "resp_bytes", type: "INT32", data: [100, 100] },
+        { name: "tenant_tag", type: "STRING", data: ["acme", "beta"] },
+      ],
+    });
+    const suppRawFile = {
+      key: "processed/request/year=2027/month=01/day=15/hour=09/window=1800003600-1800003720-sup-n2.parquet",
+      start: new Date(hour09Start).toISOString(),
+      end: new Date(hour09End).toISOString(),
+      size: suppRawBuf.byteLength,
+      rows: 2,
+      etag: '"sup-raw-09"',
+    };
+    const suppSumBuf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "4" }, { key: "flp_summary_weights_exact", value: "1" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["time_series"] },
+        { name: "bucket", type: "INT64", data: [BigInt(hour09Start)] },
+        { name: "field", type: "STRING", data: ["all"] },
+        { name: "value", type: "STRING", data: ["all"] },
+        { name: "truncated", type: "BOOLEAN", data: [false] },
+        { name: "requests", type: "DOUBLE", data: [2] },
+        { name: "cache_state_v2_requests", type: "DOUBLE", data: [2] },
+        { name: "status_4xx", type: "DOUBLE", data: [0] },
+        { name: "status_5xx", type: "DOUBLE", data: [0] },
+        { name: "hits", type: "DOUBLE", data: [2] },
+        { name: "miss_requests", type: "DOUBLE", data: [0] },
+        { name: "cache_total", type: "DOUBLE", data: [2] },
+        { name: "resp_bytes_sum", type: "DOUBLE", data: [200] },
+      ],
+    });
+    const suppBundle = {
+      key: "processed/summary_bundle/request/year=2027/month=01/day=15/hour_bundle=09-c1-n2-h0000000000000002.parquet",
+      start: new Date(hour09Start).toISOString(),
+      end: new Date(hour09End).toISOString(),
+      size: suppSumBuf.byteLength,
+      rows: 2,
+      sources: 1,
+      etag: '"sup-bundle-09"',
+    };
+    const suppRequests: string[] = [];
+    const suppBase = fixtureSource(
+      [],
+      { [suppRawFile.key]: suppRawBuf, [suppBundle.key]: suppSumBuf },
+      { json: [], files: [], summary: [] },
+      [],
+    );
+    const suppResult = await runDashboard(
+      {
+        ...suppBase,
+        async fetchJson(url) {
+          suppRequests.push(url);
+          const params = new URL(url, "http://x").searchParams;
+          if (params.get("view") === "summary") {
+            return { files: [suppBundle], next_cursor: null, complete: true };
+          }
+          return { files: [suppRawFile], next_cursor: null, complete: true };
+        },
+      },
+      {
+        from: new Date(hour09Start).toISOString(),
+        to: new Date(hour09End).toISOString(),
+        customFields: [{ id: "tenant_tag", type: "string" }],
+        builtinFields: [],
+        concurrency: 1,
+      },
+    );
+    expect(suppResult.totalRequests).toBe(2);
+    expect(suppResult.stats.summaryRejections).toBeUndefined();
+    expect(suppResult.cards.tenant_tag.top).toEqual([
+      { value: "acme", count: 1 },
+      { value: "beta", count: 1 },
+    ]);
+    expect(suppRequests.some((u) => new URL(u, "http://x").searchParams.get("summaries") === "1")).toBe(false);
+    expect(suppRequests.filter((u) => new URL(u, "http://x").searchParams.get("view") !== "summary")).toHaveLength(1);
+  });
+
+  it("clips a bridging day_compact returned for an uncovered boundary hour without double-counting bundled hours", async () => {
+    clearDashboardMemo();
+    const { files, buffers } = loadSummaryFixtures("../dashboard/__fixtures__/summaries");
+    const hour08 = files("hour", (e) => e.sources === 4 && e.key.includes("hour_bundle=08"))[0];
+    const hour08Start = Date.parse(hour08.start);
+    const fromMs = hour08Start - 1_800_000;
+    const toMs = hour08Start + 3_600_000;
+    const dayStart = Date.parse("2027-01-15T00:00:00Z");
+    const dayEnd = dayStart + 86_400_000;
+    const dayCompactBuf = await parquetFixture([
+      { timestamp: fromMs + 60_000, status: 200, cache: "HIT", resp_bytes: 100, host: "edge.example", country: "US" },
+      { timestamp: hour08Start + 60_000, status: 200, cache: "HIT", resp_bytes: 100, host: "dup.example", country: "US" },
+    ]);
+    const dayCompactFile = {
+      key: "processed/request/year=2027/month=01/day=15/compact=1800000000-1800086400-c24-n2-aaaa.parquet",
+      start: new Date(dayStart).toISOString(),
+      end: new Date(dayEnd).toISOString(),
+      size: dayCompactBuf.byteLength,
+      rows: 2,
+      etag: '"dc-bridge-1"',
+    };
+    const base = fixtureSource(
+      [],
+      { ...buffers, [dayCompactFile.key]: dayCompactBuf },
+      { json: [], files: [], summary: [] },
+      [],
+    );
+    const requests: string[] = [];
+    const result = await runDashboard(
+      {
+        ...base,
+        async fetchJson(url) {
+          requests.push(url);
+          const params = new URL(url, "http://x").searchParams;
+          if (params.get("view") === "summary") {
+            return { files: [hour08], next_cursor: null, complete: true };
+          }
+          return { files: [dayCompactFile], next_cursor: null, complete: true };
+        },
+      },
+      {
+        from: new Date(fromMs).toISOString(),
+        to: new Date(toMs).toISOString(),
+        concurrency: 1,
+      },
+    );
+    // 800 from hour_bundle=08 + 1 from [07:30, 08:00), NOT the duplicate row at 08:01.
+    expect(result.totalRequests).toBe(801);
+    expect(requests.some((u) => new URL(u, "http://x").searchParams.get("summaries") === "1")).toBe(false);
+  });
+});

@@ -841,18 +841,27 @@ describe("summary readers", () => {
       },
     ];
     const raw = await run(from, to, files, [], extra);
-    const summary = await run(
+    const summarySource = fixtureSource(
+      [page(files)],
+      { ...BUFFERS, ...extra },
+      { json: [], files: [] },
+      [page(pick("hour", (e) => !e.early))],
+    );
+    const summaryResult = await runDashboard(summarySource, {
       from,
       to,
-      files,
-      pick("hour", (e) => !e.early),
-      extra,
-    );
+      manifest: {
+        files,
+        complete: true,
+        summaryFiles: pick("hour", (e) => !e.early),
+        summaryRange: { from, to },
+      },
+    });
     expect(
-      summary.files.filter((k) => k.includes("hour=09/window=")),
+      summarySource.log.files.filter((k) => k.includes("hour=09/window=")),
     ).toHaveLength(5);
-    expect(summary.result.cards.host.top[0]).toBeDefined();
-    expectMatchesRaw(summary.result, raw.result);
+    expect(summaryResult.cards.host.top[0]).toBeDefined();
+    expectMatchesRaw(summaryResult, raw.result);
   });
 
   it("falls back to raw Parquet when the summary listing fails", async () => {
@@ -927,7 +936,7 @@ describe("summary readers", () => {
       pick("hour", (e) => !e.early),
     );
     expect(listed.result.stats).toMatchObject({
-      summaryListing: "inline",
+      summaryListing: "listed",
       summaryFiles: 2,
     });
   });
@@ -959,7 +968,7 @@ describe("summary readers", () => {
     expect(source.log.files.toSorted()).toEqual(listed.files.toSorted());
   });
 
-  it("takes summaries from the raw listing instead of a separate summary listing", async () => {
+  it("lists view=summary first without calling view=raw when bundles cover the range", async () => {
     const from = "2027-01-15T08:00:00Z";
     const to = "2027-01-15T10:00:00Z";
     const hours = pick("hour", (e) => !e.early);
@@ -971,11 +980,10 @@ describe("summary readers", () => {
       [page(hours)],
     );
     const result = await runDashboard(source, { from, to });
-    expect(result.stats).toMatchObject({ summaryListing: "inline", summaryFiles: 2 });
+    expect(result.stats).toMatchObject({ summaryListing: "listed", summaryFiles: 2 });
     expect(source.log.files.toSorted()).toEqual(listed.files.toSorted());
-    expect(source.log.summary).toBeUndefined();
-    expect(source.log.json).toHaveLength(1);
-    expect(new URL(source.log.json[0], "http://x").searchParams.get("summaries")).toBe("1");
+    expect(source.log.summary).toHaveLength(1);
+    expect(source.log.json).toEqual([]);
   });
 
   it("classifies summaries against filters and edgeOnly while respecting truncated fields", async () => {
@@ -2883,7 +2891,8 @@ describe("projected dashboard summaries", () => {
       [page(hourBundles.map((hb) => hb.file))],
     );
     const allCovered = await runDashboard(allSource, { from, to });
-    expect(allCovered.stats).toMatchObject({ summaryListing: "inline", summaryFiles: 24 });
+    expect(allCovered.stats).toMatchObject({ summaryListing: "listed", summaryFiles: 24 });
+    expect(allSource.log.json).toEqual([]);
     expect(allSource.log.files.filter((k) => k === d1.file.key || k === d2.file.key)).toEqual([]);
     expectMatchesRaw(allCovered, rawBaseline);
     clearDashboardMemo();
