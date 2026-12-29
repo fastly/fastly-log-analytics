@@ -2332,6 +2332,9 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
             self._http = SimpleNamespace(_transport=object())
 
         def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            if "/* insight:shield_has_rows */" in sql:
+                self.calls.append((sql, params or {}))
+                return [{"has_shield": 1}]
             if "/* insight:crawler_disparity_candidates */" in sql:
                 self.calls.append((sql, params or {}))
                 return self._rows.get("crawler_disparity_candidates", [])
