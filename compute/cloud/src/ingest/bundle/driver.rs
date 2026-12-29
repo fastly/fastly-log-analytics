@@ -253,6 +253,26 @@ fn next_open_settle_at(
     Some(max_end)
 }
 
+fn next_sub_settle_at(sorted_windows: &[&str], hour: i64, settled: i64) -> Option<i64> {
+    (0..4i64)
+        .filter_map(|q_idx| {
+            let q_start = hour + q_idx * QUARTER_S;
+            let q_end = q_start + QUARTER_S;
+            if q_end <= settled {
+                return None;
+            }
+            let count = sorted_windows
+                .iter()
+                .filter(|k| {
+                    crate::ingest::catalog::file_bounds(k)
+                        .is_some_and(|(a, b)| a >= q_start && b <= q_end)
+                })
+                .count();
+            (count >= SUB_MIN_WINDOWS).then_some(q_end)
+        })
+        .next()
+}
+
 #[derive(Serialize, Deserialize, Default, Clone, PartialEq, Debug)]
 pub(super) struct State {
     /// First hour (start, seconds) the forward pass has not bundled yet.
@@ -2347,8 +2367,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         folder: &str,
         windows: &[String],
         settled_limit: Option<i64>,
+        prefetched_sub_partials: Option<&BTreeMap<String, Vec<(String, u64)>>>,
     ) -> Result<Step, String> {
-        if !A::supports_tree_fold() || self.publication.is_some() {
+        if (!A::supports_tree_fold() && !self.is_small_dataset()) || self.publication.is_some() {
             return Ok(Step::Done);
         }
         for q_idx in 0..4i64 {
@@ -2375,10 +2396,24 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 continue;
             }
             if self.stop() || self.memory_stop() || !self.room(6) {
-                return Ok(Step::Done);
+                return Ok(if self.is_small_dataset() {
+                    Step::Pending
+                } else {
+                    Step::Done
+                });
             }
             let sub_folder = format!("{folder}subq-{q_idx}/");
-            let (partials, partial_sizes) = if q_windows.len() > MAX_SOURCES && self.room(1) {
+            let (partials, partial_sizes) = if let Some(map) = prefetched_sub_partials {
+                let mut ps = Vec::new();
+                let mut sizes = BTreeMap::new();
+                if let Some(entries) = map.get(&sub_folder) {
+                    for (key, size) in entries {
+                        sizes.insert(key.clone(), *size);
+                        ps.push(key.clone());
+                    }
+                }
+                (ps, sizes)
+            } else if q_windows.len() > MAX_SOURCES && self.room(1) {
                 match self.list_all(&format!("{sub_folder}partial="), None)? {
                     Some(listed) => {
                         let mut ps = Vec::new();
@@ -2725,10 +2760,15 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 let (mut windows, mut partials, mut partial_sizes) =
                     (Vec::new(), Vec::new(), BTreeMap::new());
                 for o in listed {
-                    let name = file_name(&o.key);
-                    if name.starts_with(self.marker) {
+                    let Some(rel) = o.key.strip_prefix(&folder) else {
+                        continue;
+                    };
+                    if rel.contains('/') {
+                        continue;
+                    }
+                    if rel.starts_with(self.marker) {
                         windows.push(o.key);
-                    } else if name.starts_with("partial=") {
+                    } else if rel.starts_with("partial=") {
                         partial_sizes.insert(o.key.clone(), o.size);
                         partials.push(o.key);
                     }
@@ -2845,129 +2885,145 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
         }
         let folder = format!("{}{}", self.windows, hour_dir(hour));
-        let (windows, partials, partial_sizes, cached_partials) = if self.catalog.version
-            == crate::ingest::catalog::VERSION
-        {
-            let needs_init = state.open_inventories.get(&hour).is_none_or(|inventory| {
-                inventory.reset_generation != self.catalog.reset_generation
-            });
-            if needs_init {
-                state.open_capped.remove(&hour);
-                if let Some(map) = open_partials.as_deref_mut() {
-                    map.remove(&hour);
-                }
-            }
-            let Some(committed) = self.catalog_windows(state, hour, false)? else {
-                return Ok(Step::Pending);
-            };
-            let open_covered = open_bundle_covered(state, hour, committed.len());
-            let mut sorted: Vec<&str> = committed.iter().map(|k| k.as_str()).collect();
-            sorted.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
-            let foldable = sorted
-                .iter()
-                .take_while(|k| {
-                    crate::ingest::catalog::file_bounds(k).is_some_and(|(_, end)| end <= settled)
-                })
-                .count();
-            if foldable.saturating_sub(open_covered) < self.open_bundle_min()
-                && !state.open_capped.contains_key(&hour)
-            {
-                return Ok(Step::Done);
-            }
-            let (partials, partial_sizes, cached_partials) = if let Some(cached) = open_partials
-                .as_deref()
-                .and_then(|map| map.get(&hour))
-                .filter(|entries| entries.iter().all(|entry| entry.size.is_some()))
-            {
-                let mut keys = Vec::with_capacity(cached.len());
-                let mut sizes = BTreeMap::new();
-                for entry in cached {
-                    if let Some(size) = entry.size {
-                        sizes.insert(entry.key.clone(), size);
+        let (windows, partials, partial_sizes, cached_partials, prefetched_sub_partials) =
+            if self.catalog.version == crate::ingest::catalog::VERSION {
+                let needs_init = state.open_inventories.get(&hour).is_none_or(|inventory| {
+                    inventory.reset_generation != self.catalog.reset_generation
+                });
+                if needs_init {
+                    state.open_capped.remove(&hour);
+                    if let Some(map) = open_partials.as_deref_mut() {
+                        map.remove(&hour);
                     }
-                    keys.push(entry.key.clone());
                 }
-                (keys, sizes, true)
-            } else {
-                // LIST (1) plus build_with_sizes' minimum open-hour budget (4).
-                if !self.room(5) {
-                    self.report.stopped.get_or_insert("call_budget");
-                    self.report.more_pending = true;
-                    return Ok(Step::Pending);
-                }
-                let Some(listed) = self.list_all(&format!("{folder}partial="), None)? else {
+                let Some(committed) = self.catalog_windows(state, hour, false)? else {
                     return Ok(Step::Pending);
                 };
-                let mut keys = Vec::new();
-                let mut sizes = BTreeMap::new();
-                let mut entries = Vec::new();
-                for o in listed {
-                    if file_name(&o.key).starts_with("partial=") {
-                        sizes.insert(o.key.clone(), o.size);
-                        entries.push(CachedPartial::new(o.key.clone(), o.size));
-                        keys.push(o.key);
+                let open_covered = open_bundle_covered(state, hour, committed.len());
+                let mut sorted: Vec<&str> = committed.iter().map(|k| k.as_str()).collect();
+                sorted.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
+                let foldable = sorted
+                    .iter()
+                    .take_while(|k| {
+                        crate::ingest::catalog::file_bounds(k)
+                            .is_some_and(|(_, end)| end <= settled)
+                    })
+                    .count();
+                if foldable.saturating_sub(open_covered) < self.open_bundle_min()
+                    && !state.open_capped.contains_key(&hour)
+                {
+                    return Ok(Step::Done);
+                }
+                let (partials, partial_sizes, cached_partials) = if let Some(cached) = open_partials
+                    .as_deref()
+                    .and_then(|map| map.get(&hour))
+                    .filter(|entries| entries.iter().all(|entry| entry.size.is_some()))
+                {
+                    let mut keys = Vec::with_capacity(cached.len());
+                    let mut sizes = BTreeMap::new();
+                    for entry in cached {
+                        if let Some(size) = entry.size {
+                            sizes.insert(entry.key.clone(), size);
+                        }
+                        keys.push(entry.key.clone());
                     }
-                }
-                if let Some(map) = open_partials.as_deref_mut() {
-                    map.insert(hour, entries);
-                }
-                (keys, sizes, false)
-            };
-            (committed, partials, partial_sizes, cached_partials)
-        } else {
-            if let Some(check) = check.as_deref_mut() {
-                if !check.rum_watermark_loaded && check.dataset == RUM_TABLE {
-                    if !self.room(1) {
+                    (keys, sizes, true)
+                } else {
+                    // LIST (1) plus build_with_sizes' minimum open-hour budget (4).
+                    if !self.room(5) {
+                        self.report.stopped.get_or_insert("call_budget");
+                        self.report.more_pending = true;
                         return Ok(Step::Pending);
                     }
-                    check.rum_watermark_loaded = true;
-                    let wm = self
-                        .store
-                        .runtime
-                        .admin_get(&crate::ingest::watermark_key(crate::ingest::rum::STREAM))?;
-                    check.marker = rum_marker(wm.as_ref());
-                }
-                if let Some(marker) = check.marker.as_deref() {
-                    if let Some(prev) = check.checks.get(&hour) {
-                        if prev.marker == marker && prev.next_settle_at.is_none_or(|t| settled < t)
-                        {
-                            return Ok(Step::Done);
+                    let Some(listed) = self.list_all(&format!("{folder}partial="), None)? else {
+                        return Ok(Step::Pending);
+                    };
+                    let mut keys = Vec::new();
+                    let mut sizes = BTreeMap::new();
+                    let mut entries = Vec::new();
+                    for o in listed {
+                        if file_name(&o.key).starts_with("partial=") {
+                            sizes.insert(o.key.clone(), o.size);
+                            entries.push(CachedPartial::new(o.key.clone(), o.size));
+                            keys.push(o.key);
                         }
-                    } else if self.store.service.data_reset.is_none() {
-                        if let Some(cached) = load_open_check_cache(
-                            self.store.runtime,
-                            self.store.service,
-                            check.dataset,
-                            hour,
-                        ) {
-                            if cached.marker == marker
-                                && cached.next_settle_at.is_none_or(|t| settled < t)
+                    }
+                    if let Some(map) = open_partials.as_deref_mut() {
+                        map.insert(hour, entries);
+                    }
+                    (keys, sizes, false)
+                };
+                (committed, partials, partial_sizes, cached_partials, None)
+            } else {
+                if let Some(check) = check.as_deref_mut() {
+                    if !check.rum_watermark_loaded && check.dataset == RUM_TABLE {
+                        if !self.room(1) {
+                            return Ok(Step::Pending);
+                        }
+                        check.rum_watermark_loaded = true;
+                        let wm = self
+                            .store
+                            .runtime
+                            .admin_get(&crate::ingest::watermark_key(crate::ingest::rum::STREAM))?;
+                        check.marker = rum_marker(wm.as_ref());
+                    }
+                    if let Some(marker) = check.marker.as_deref() {
+                        if let Some(prev) = check.checks.get(&hour) {
+                            if prev.marker == marker
+                                && prev.next_settle_at.is_none_or(|t| settled < t)
                             {
-                                check.checks.insert(hour, cached);
                                 return Ok(Step::Done);
+                            }
+                        } else if self.store.service.data_reset.is_none() {
+                            if let Some(cached) = load_open_check_cache(
+                                self.store.runtime,
+                                self.store.service,
+                                check.dataset,
+                                hour,
+                            ) {
+                                if cached.marker == marker
+                                    && cached.next_settle_at.is_none_or(|t| settled < t)
+                                {
+                                    check.checks.insert(hour, cached);
+                                    return Ok(Step::Done);
+                                }
                             }
                         }
                     }
+                    // Drop any prior entry once we commit to re-listing so Pending/Err cannot leave it stale.
+                    check.checks.remove(&hour);
                 }
-                // Drop any prior entry once we commit to re-listing so Pending/Err cannot leave it stale.
-                check.checks.remove(&hour);
-            }
-            let Some(listed) = self.list_all(&folder, None)? else {
-                return Ok(Step::Pending);
+                let Some(listed) = self.list_all(&folder, None)? else {
+                    return Ok(Step::Pending);
+                };
+                let (mut windows, mut partials, mut partial_sizes) =
+                    (Vec::new(), Vec::new(), BTreeMap::new());
+                let mut sub_partials: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
+                for o in listed {
+                    let Some(rel) = o.key.strip_prefix(&folder) else {
+                        continue;
+                    };
+                    if !rel.contains('/') {
+                        if rel.starts_with(self.marker) {
+                            windows.push(o.key);
+                        } else if rel.starts_with("partial=") {
+                            partial_sizes.insert(o.key.clone(), o.size);
+                            partials.push(o.key);
+                        }
+                    } else if let Some((sub, rest)) = rel.split_once('/') {
+                        if sub.starts_with("subq-")
+                            && rest.starts_with("partial=")
+                            && !rest.contains('/')
+                        {
+                            sub_partials
+                                .entry(format!("{folder}{sub}/"))
+                                .or_default()
+                                .push((o.key, o.size));
+                        }
+                    }
+                }
+                (windows, partials, partial_sizes, false, Some(sub_partials))
             };
-            let (mut windows, mut partials, mut partial_sizes) =
-                (Vec::new(), Vec::new(), BTreeMap::new());
-            for o in listed {
-                let name = file_name(&o.key);
-                if name.starts_with(self.marker) {
-                    windows.push(o.key);
-                } else if name.starts_with("partial=") {
-                    partial_sizes.insert(o.key.clone(), o.size);
-                    partials.push(o.key);
-                }
-            }
-            (windows, partials, partial_sizes, false)
-        };
         let window_keys = check
             .as_ref()
             .is_some_and(|c| c.marker.is_some())
@@ -2975,10 +3031,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         // Progress, not proof: a late window sorting inside the snapshot's coverage must not
         // send the snapshot back to zero, since readers check its exact coverage themselves.
         let open_covered = open_bundle_covered(state, hour, windows.len());
-        let is_sub_eligible = A::supports_tree_fold();
+        let is_small = self.is_small_dataset();
+        let is_sub_eligible = A::supports_tree_fold() || is_small;
         let sub_windows_snapshot = is_sub_eligible.then(|| windows.clone());
         let sub_folder_base = folder.clone();
-        let open_capped = is_sub_eligible
+        let open_capped = A::supports_tree_fold()
             && (state.open_capped.contains_key(&hour)
                 || partials.iter().any(|k| {
                     parse_name(k).is_some_and(|n| n.kind == NameKind::Partial)
@@ -3008,30 +3065,44 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             false,
             None,
         )?;
+        let step = if matches!(step, Step::Done)
+            && (is_small || open_capped || state.open_capped.contains_key(&hour))
+        {
+            if let Some(all_windows) = sub_windows_snapshot {
+                self.maybe_build_sub_bundle::<A>(
+                    state,
+                    hour,
+                    &sub_folder_base,
+                    &all_windows,
+                    Some(settled),
+                    prefetched_sub_partials.as_ref(),
+                )?
+            } else {
+                step
+            }
+        } else {
+            step
+        };
         if let (Step::Done, Some(check), Some(keys)) = (&step, check, window_keys) {
             if let Some(marker) = check.marker.clone() {
                 let open_covered_after = open_bundle_covered(state, hour, keys.len());
                 let mut sorted: Vec<&str> = keys.iter().map(String::as_str).collect();
                 sorted.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
-                let next_settle_at =
+                let open_settle_at =
                     next_open_settle_at(&sorted, open_covered_after, self.open_bundle_min());
+                let sub_settle_at = is_small
+                    .then(|| next_sub_settle_at(&sorted, hour, settled))
+                    .flatten();
+                let next_settle_at = match (open_settle_at, sub_settle_at) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
                 let entry = OpenCheck {
                     marker,
                     next_settle_at,
                 };
                 check.checks.insert(hour, entry.clone());
                 check.pending_cache.push((hour, entry));
-            }
-        }
-        if matches!(step, Step::Done) && (open_capped || state.open_capped.contains_key(&hour)) {
-            if let Some(all_windows) = sub_windows_snapshot {
-                return self.maybe_build_sub_bundle::<A>(
-                    state,
-                    hour,
-                    &sub_folder_base,
-                    &all_windows,
-                    Some(settled),
-                );
             }
         }
         Ok(step)
@@ -13916,5 +13987,383 @@ mod tests {
             .publication
             .as_ref()
             .is_some_and(|p| p.file.key.contains("open_bundle=")));
+    }
+
+    struct SmallSubFold {
+        folded: usize,
+    }
+
+    impl SmallSubFold {
+        fn encode_raw(&self) -> Vec<u8> {
+            let mut raw = PARTIAL_MAGIC.to_vec();
+            raw.extend_from_slice(&(self.folded as u64).to_le_bytes());
+            raw
+        }
+    }
+
+    impl Fold for SmallSubFold {
+        fn fresh(_: Unit) -> Self {
+            Self { folded: 0 }
+        }
+        fn supports_tree_fold() -> bool {
+            true
+        }
+        fn fold_source(&mut self, _: Vec<u8>) -> Result<(), String> {
+            self.folded += 1;
+            Ok(())
+        }
+        fn absorb_packed(&mut self, objects: Vec<Vec<u8>>) -> Result<(), String> {
+            let other = Self::decode_packed(objects, Unit::Hour)?;
+            self.folded += other.folded;
+            Ok(())
+        }
+        fn prune_state(&mut self) {}
+        fn encode(&self) -> Result<Vec<u8>, String> {
+            Ok(self.encode_raw())
+        }
+        fn decode(raw: &[u8], _: Unit) -> Result<Self, String> {
+            let body = raw
+                .strip_prefix(PARTIAL_MAGIC.as_slice())
+                .ok_or("partial_unreadable")?;
+            let bytes: [u8; 8] = body.try_into().map_err(|_| "partial_unreadable")?;
+            Ok(Self {
+                folded: u64::from_le_bytes(bytes) as usize,
+            })
+        }
+        fn finish(self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+            Ok(format!("folded:{}", self.folded).into_bytes())
+        }
+        fn layout() -> String {
+            "small-sub-cmcd".into()
+        }
+    }
+
+    struct RumSubFold;
+
+    impl Fold for RumSubFold {
+        fn fresh(_: Unit) -> Self {
+            Self
+        }
+        fn fold_source(&mut self, _: Vec<u8>) -> Result<(), String> {
+            Ok(())
+        }
+        fn prune_state(&mut self) {}
+        fn encode(&self) -> Result<Vec<u8>, String> {
+            Ok(PARTIAL_MAGIC.to_vec())
+        }
+        fn decode(_: &[u8], _: Unit) -> Result<Self, String> {
+            Ok(Self)
+        }
+        fn finish(self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+            Ok(b"rum-sub".to_vec())
+        }
+        fn layout() -> String {
+            "small-sub-rum".into()
+        }
+    }
+
+    fn make_non_catalog_ctx<'a, R: Runtime>(
+        store: &'a Store<'a, R>,
+        windows: &str,
+        bundles: &str,
+        marker: &'static str,
+        now: i64,
+    ) -> Ctx<'a, 'a, R> {
+        Ctx {
+            store,
+            cdn_key: "ck",
+            reserve: 2,
+            windows: windows.into(),
+            bundles: bundles.into(),
+            marker,
+            now,
+            present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: crate::ingest::catalog::Head::default(),
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+            entry_vcpu_ms: 0,
+        }
+    }
+
+    #[test]
+    fn small_datasets_build_sub_bundle_without_open_capped() {
+        let svc = test_service();
+        let make_win = |windows: &str, marker: &str, idx: i64| {
+            format!(
+                "{windows}{}{marker}{}-{}-r1-n1.parquet",
+                hour_dir(HOUR),
+                HOUR + idx * 60,
+                HOUR + (idx + 1) * 60
+            )
+        };
+
+        // CMCD (`supports_tree_fold() == true`, non-catalog): builds `sub_bundle=08-00-` once
+        // quarter 0 settles, leaves unsettled quarter 1 alone, and skips redundant rebuilds.
+        let cmcd_windows = "processed/request/cmcd_summary/";
+        let cmcd_bundles = "processed/summary_bundle/cmcd_summary/";
+        let rt_cmcd = RunRt::new((HOUR + 1200) as u64, 64);
+        let q0_cmcd: Vec<String> = (0..15)
+            .map(|i| make_win(cmcd_windows, "window=", i))
+            .collect();
+        for key in q0_cmcd
+            .iter()
+            .cloned()
+            .chain((15..17).map(|i| make_win(cmcd_windows, "window=", i)))
+        {
+            rt_cmcd.objects.borrow_mut().insert(key, b"w".to_vec());
+        }
+        let store_cmcd = Store {
+            runtime: &rt_cmcd,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state_cmcd = State::default();
+        let mut ctx_cmcd = make_non_catalog_ctx(
+            &store_cmcd,
+            cmcd_windows,
+            cmcd_bundles,
+            "window=",
+            HOUR + 1200,
+        );
+        let step = ctx_cmcd
+            .open_hour_with_check::<SmallSubFold>(&mut state_cmcd, HOUR, HOUR + 900, None, None)
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert!(state_cmcd.open_capped.is_empty());
+        let expected_cmcd_sub = quarter_bundle_key(cmcd_bundles, HOUR, &q0_cmcd);
+        assert_eq!(
+            state_cmcd.sub_bundles.get(&HOUR).map(String::as_str),
+            Some(expected_cmcd_sub.as_str())
+        );
+        assert!(!state_cmcd.sub_bundles.contains_key(&(HOUR + QUARTER_S)));
+        assert!(rt_cmcd.objects.borrow().contains_key(&expected_cmcd_sub));
+
+        // Second tick with unchanged windows does not rewrite `sub_bundle=08-00-` or `open_bundle=`.
+        let writes_before = ctx_cmcd.report.bytes_written;
+        let obj_count_before = rt_cmcd.objects.borrow().len();
+        rt_cmcd.remaining.set(64);
+        let step2 = ctx_cmcd
+            .open_hour_with_check::<SmallSubFold>(&mut state_cmcd, HOUR, HOUR + 900, None, None)
+            .unwrap();
+        assert!(matches!(step2, Step::Done));
+        assert_eq!(ctx_cmcd.report.bytes_written, writes_before);
+        assert_eq!(rt_cmcd.objects.borrow().len(), obj_count_before);
+
+        // RUM (`supports_tree_fold() == false`, non-catalog): also builds `sub_bundle=08-00-`.
+        let rum_windows = "processed/rum/summary/";
+        let rum_bundles = "processed/summary_bundle/rum/";
+        let rt_rum = RunRt::new((HOUR + 1200) as u64, 64);
+        let q0_rum: Vec<String> = (0..15)
+            .map(|i| make_win(rum_windows, "summary=", i))
+            .collect();
+        for key in q0_rum
+            .iter()
+            .cloned()
+            .chain((15..17).map(|i| make_win(rum_windows, "summary=", i)))
+        {
+            rt_rum.objects.borrow_mut().insert(key, b"w".to_vec());
+        }
+        let store_rum = Store {
+            runtime: &rt_rum,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state_rum = State::default();
+        let mut ctx_rum = make_non_catalog_ctx(
+            &store_rum,
+            rum_windows,
+            rum_bundles,
+            "summary=",
+            HOUR + 1200,
+        );
+        let step = ctx_rum
+            .open_hour_with_check::<RumSubFold>(&mut state_rum, HOUR, HOUR + 900, None, None)
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert!(state_rum.open_capped.is_empty());
+        let expected_rum_sub = quarter_bundle_key(rum_bundles, HOUR, &q0_rum);
+        assert_eq!(
+            state_rum.sub_bundles.get(&HOUR).map(String::as_str),
+            Some(expected_rum_sub.as_str())
+        );
+        assert!(!state_rum.sub_bundles.contains_key(&(HOUR + QUARTER_S)));
+        assert!(rt_rum.objects.borrow().contains_key(&expected_rum_sub));
+
+        // Request (large dataset, non-capped): must NOT build `sub_bundle=`.
+        let req_windows = "processed/summary/request/";
+        let req_bundles = "processed/summary_bundle/request/";
+        let rt_req = RunRt::new((HOUR + 1200) as u64, 64);
+        for i in 0..15 {
+            rt_req
+                .objects
+                .borrow_mut()
+                .insert(make_win(req_windows, "summary=", i), b"w".to_vec());
+        }
+        let store_req = Store {
+            runtime: &rt_req,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state_req = State::default();
+        let mut ctx_req = make_non_catalog_ctx(
+            &store_req,
+            req_windows,
+            req_bundles,
+            "summary=",
+            HOUR + 1200,
+        );
+        let step = ctx_req
+            .open_hour_with_check::<SmallSubFold>(&mut state_req, HOUR, HOUR + 900, None, None)
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        assert!(state_req.sub_bundles.is_empty());
+        assert!(!rt_req
+            .objects
+            .borrow()
+            .keys()
+            .any(|k| k.contains("sub_bundle=")));
+    }
+
+    #[test]
+    fn small_dataset_sub_bundle_partial_resumes_without_open_bundle_interference() {
+        let svc = test_service();
+        let windows = "processed/request/cmcd_summary/";
+        let bundles = "processed/summary_bundle/cmcd_summary/";
+        let folder = format!("{windows}{}", hour_dir(HOUR));
+        let q0: Vec<String> = (0..15)
+            .map(|i| {
+                format!(
+                    "{folder}window={}-{}-r1-n1.parquet",
+                    HOUR + i * 60,
+                    HOUR + (i + 1) * 60
+                )
+            })
+            .collect();
+        let q0_names: Vec<&str> = q0.iter().map(|k| file_name(k)).collect();
+        let partial_fp = partial_fp(&SmallSubFold::layout(), q0_names[..4].iter().copied());
+        let sub_partial_key = format!("{folder}subq-0/partial=c4-n4-h{partial_fp:016x}.parquet");
+        let sub_partial_bytes = super::super::partial_io::pack_partial_owned(
+            SmallSubFold { folded: 4 }.encode_raw(),
+            PARTIAL_PART_LIMIT,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+
+        let rt = RunRt::new((HOUR + 1200) as u64, 64);
+        for key in &q0 {
+            rt.objects.borrow_mut().insert(key.clone(), b"w".to_vec());
+        }
+        rt.objects
+            .borrow_mut()
+            .insert(sub_partial_key.clone(), sub_partial_bytes);
+        let open_key = open_bundle_key(bundles, HOUR, (HOUR + 900) * 1000, &q0);
+        rt.objects
+            .borrow_mut()
+            .insert(open_key.clone(), b"open".to_vec());
+
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state = State {
+            open_bundles: BTreeMap::from([(HOUR, open_key)]),
+            ..State::default()
+        };
+        let mut ctx = make_non_catalog_ctx(&store, windows, bundles, "window=", HOUR + 1200);
+        let step = ctx
+            .open_hour_with_check::<SmallSubFold>(&mut state, HOUR, HOUR + 900, None, None)
+            .unwrap();
+        assert!(matches!(step, Step::Done));
+        let expected_sub = quarter_bundle_key(bundles, HOUR, &q0);
+        assert_eq!(
+            state.sub_bundles.get(&HOUR).map(String::as_str),
+            Some(expected_sub.as_str())
+        );
+        // Must resume from c4 (1 partial read + 11 folds = 12 sources, not 15).
+        assert_eq!(ctx.report.sources, 12);
+        assert_eq!(
+            rt.objects.borrow().get(&expected_sub).map(Vec::as_slice),
+            Some(b"folded:15".as_slice())
+        );
+        assert!(!rt.objects.borrow().contains_key(&sub_partial_key));
+    }
+
+    #[test]
+    fn small_dataset_sub_bundle_budget_stop_does_not_cache_open_check() {
+        let svc = test_service();
+        let windows = "processed/request/cmcd_summary/";
+        let bundles = "processed/summary_bundle/cmcd_summary/";
+        let folder = format!("{windows}{}", hour_dir(HOUR));
+        let q0: Vec<String> = (0..15)
+            .map(|i| {
+                format!(
+                    "{folder}window={}-{}-r1-n1.parquet",
+                    HOUR + i * 60,
+                    HOUR + (i + 1) * 60
+                )
+            })
+            .collect();
+        let open_key = open_bundle_key(bundles, HOUR, (HOUR + 900) * 1000, &q0);
+
+        // 1 LIST consumes 1 of 8 calls, leaving 7 < reserve (2) + 6 (8) for sub_bundle.
+        let rt = RunRt::new((HOUR + 1200) as u64, 8);
+        for key in &q0 {
+            rt.objects.borrow_mut().insert(key.clone(), b"w".to_vec());
+        }
+        rt.objects
+            .borrow_mut()
+            .insert(open_key.clone(), b"open".to_vec());
+
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state = State {
+            open_bundles: BTreeMap::from([(HOUR, open_key)]),
+            ..State::default()
+        };
+        let mut checks = BTreeMap::new();
+        let mut check_ctx = OpenCheckCtx {
+            dataset: CMCD_TABLE,
+            checks: &mut checks,
+            marker: Some("m1".into()),
+            rum_watermark_loaded: true,
+            pending_cache: Vec::new(),
+        };
+        let mut ctx = make_non_catalog_ctx(&store, windows, bundles, "window=", HOUR + 1200);
+        let step = ctx
+            .open_hour_with_check::<SmallSubFold>(
+                &mut state,
+                HOUR,
+                HOUR + 900,
+                Some(&mut check_ctx),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert!(check_ctx.checks.is_empty());
+        assert!(check_ctx.pending_cache.is_empty());
     }
 }
