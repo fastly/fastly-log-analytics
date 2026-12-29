@@ -7,8 +7,8 @@ import { currentStoreMetaEpoch } from "./file-store";
 import type { ManifestFile } from "./manifest";
 import { readColumns, type DecodedColumns } from "./parquet";
 import {
-  assembleProjectedParquet, defaultFooterProbeBytes, fetchCoalescedProjectedRanges, parquetFooterIdentity,
-  planCoalescedProjectedRanges, planParquetProjection, SMALL_FOOTER_PROBE_BYTES,
+  assembleProjectedParquet, defaultFooterProbeBytes, fetchCoalescedProjectedRanges, FOOTER_PROBE_BYTES,
+  parquetFooterIdentity, planCoalescedProjectedRanges, planParquetProjection, SMALL_FOOTER_PROBE_BYTES,
   SOFT_MERGE_MAX_FILE_RATIO, type CoalesceOptions, type ParquetFooter,
 } from "./parquet-projection";
 import type { DerivedFile } from "./sources";
@@ -96,9 +96,11 @@ const SUMMARY_TARGET_RANGES = 1;
 const SUMMARY_SOFT_MERGE_MAX_GAP = 128 * 1024;
 const SUMMARY_FALLBACK_MIN_RANGES = 3;
 const SUMMARY_FALLBACK_WHOLE_MAX_BYTES = 4 * 1024 * 1024;
+const SUMMARY_LARGE_MIN_RANGES = 2;
 const SUMMARY_LARGE_SOFT_MERGE_MAX_GAP = 512 * 1024;
-const SUMMARY_LARGE_SOFT_MERGE_GAP_RATIO = 0.08;
+const SUMMARY_LARGE_SOFT_MERGE_GAP_RATIO = 0.10;
 const SUMMARY_LARGE_MAX_EXTRA_FILE_RATIO = 0.15;
+const MAX_PERSISTENT_INS_SOURCE_BYTES = 16 * 1024;
 const MAX_SUMMARY_RANGE_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_SUMMARY_RANGE_ENTRY_BYTES = 4 * 1024 * 1024;
 const MIN_CACHED_RANGE_SAVINGS_BYTES = 32 * 1024;
@@ -281,6 +283,52 @@ const partsIdentity = (source: SummaryProjectionSource, file: ManifestFile, spec
   JSON.stringify([source.cacheScope ?? "default", ...summaryFileIdentity(file), "summary-proj-v2", spec.id]);
 const wholeIdentity = (source: SummaryProjectionSource, file: ManifestFile) =>
   JSON.stringify([source.cacheScope ?? "default", ...summaryFileIdentity(file), "summary-whole-v2"]);
+const insSourceRangeIdentity = (
+  source: SummaryProjectionSource,
+  file: ManifestFile,
+  start: number,
+  end: number,
+) =>
+  JSON.stringify([source.cacheScope ?? "default", ...summaryFileIdentity(file), "summary-ins-source-v1", start, end]);
+
+function isolatedInsSourceSpan(footer: ParquetFooter): { start: number; end: number } | null {
+  const { metadata, footerLength, size } = footer;
+  const layout = summaryLayout(metadata);
+  if (!layout) return null;
+  let rgIndex = -1;
+  for (let i = 0; i < layout.length; i++) {
+    if (layout[i].size === 1 && layout[i].has("ins_source")) {
+      if (rgIndex >= 0) return null;
+      rgIndex = i;
+    }
+  }
+  if (rgIndex < 0) return null;
+  const group = metadata.row_groups[rgIndex];
+  if (!group) return null;
+  const dataEnd = size - footerLength - 8;
+  const baseSet = new Set<string>(BASE_COLUMNS);
+  const seen = new Set<string>();
+  let start = Infinity;
+  let end = -Infinity;
+  for (const chunk of group.columns) {
+    const meta = chunk.meta_data;
+    if (!meta || chunk.file_path || meta.path_in_schema.length !== 1) continue;
+    const name = meta.path_in_schema[0];
+    if (!baseSet.has(name)) continue;
+    const data = Number(meta.data_page_offset);
+    const dict = meta.dictionary_page_offset === undefined ? NaN : Number(meta.dictionary_page_offset);
+    const chunkOffset = dict >= 4 && dict < data ? dict : data;
+    const length = Number(meta.total_compressed_size);
+    if (!(chunkOffset >= 4 && length > 0 && chunkOffset + length <= dataEnd)) return null;
+    seen.add(name);
+    if (chunkOffset < start) start = chunkOffset;
+    if (chunkOffset + length > end) end = chunkOffset + length;
+  }
+  if (seen.size !== baseSet.size || !(start < end) || end - start > MAX_PERSISTENT_INS_SOURCE_BYTES) {
+    return null;
+  }
+  return { start, end };
+}
 
 /** Whether `readSummaryProjection` can serve `spec` of `file` without a network request. */
 export async function hasSummaryProjection(
@@ -375,7 +423,7 @@ function planSummary(footer: ParquetFooter, spec: SummarySpec): Read {
     }
     return { kind: "whole" };
   }
-  if (Number.isFinite(maxShare) && size > SUMMARY_FALLBACK_WHOLE_MAX_BYTES && unified.length >= SUMMARY_FALLBACK_MIN_RANGES) {
+  if (Number.isFinite(maxShare) && size > SUMMARY_FALLBACK_WHOLE_MAX_BYTES && unified.length >= SUMMARY_LARGE_MIN_RANGES) {
     const baseDataBytes = unified.reduce((sum, r) => sum + (r.end - r.start), 0);
     const maxDataBytes = Math.min(
       Math.floor(maxShare * size) - footer.footerLength - 12,
@@ -492,6 +540,11 @@ export async function readSummaryProjection(
     return { parts: splitParts(rawStored, stored.meta, file.key), whole: false, cached: true, downloadedBytes: 0 };
   }
   let downloadedBytes = 0;
+  let insSpan: { start: number; end: number } | null = null;
+  let insId: string | null = null;
+  let allowInsSourceRead = false;
+  let persistInsSource = false;
+  let insSourcePersisted = false;
   const read = async (start: number, end: number): Promise<ArrayBuffer> => {
     assertProjectionActive();
     const fetchUncached = (rangeStart: number, rangeEnd: number, cacheResult: boolean) =>
@@ -511,6 +564,21 @@ export async function readSummaryProjection(
         if (cacheResult) {
           rememberRange(footerId, rangeStart, rangeEnd, bytes, entryStoreEpoch, signal);
         }
+        if (
+          persistInsSource &&
+          insSpan &&
+          insId &&
+          !insSourcePersisted &&
+          bytes.byteLength === rangeEnd - rangeStart &&
+          rangeStart <= insSpan.start &&
+          rangeEnd >= insSpan.end &&
+          !signal?.aborted &&
+          entryStoreEpoch === currentStoreMetaEpoch()
+        ) {
+          insSourcePersisted = true;
+          const insSlice = bytes.slice(insSpan.start - rangeStart, insSpan.end - rangeStart);
+          void writeDerivedFile(file.key, insId, insSlice, "ins-source-v1").catch(() => {});
+        }
         return bytes;
       });
     // Untracked revisions without a strong ETag bypass the shared byte-range cache.
@@ -521,6 +589,19 @@ export async function readSummaryProjection(
     if (parts.length === 1 && parts[0].entry) {
       touchCachedRange(parts[0].entry);
       return parts[0].entry.bytes.slice(start - parts[0].entry.start, end - parts[0].entry.start);
+    }
+    if (allowInsSourceRead && insSpan && insId && start >= insSpan.start && end <= insSpan.end) {
+      const cachedIns = await readDerivedFile(file.key, insId).catch(() => null);
+      assertProjectionActive();
+      if (cachedIns && cachedIns.byteLength === insSpan.end - insSpan.start) {
+        const rawIns = await cachedIns.bytes().catch(() => null);
+        assertProjectionActive();
+        if (rawIns && rawIns.byteLength === insSpan.end - insSpan.start) {
+          insSourcePersisted = true;
+          rememberRange(footerId, insSpan.start, insSpan.end, rawIns, entryStoreEpoch, signal);
+          return rawIns.slice(start - insSpan.start, end - insSpan.start);
+        }
+      }
     }
     if (parts.length === 1 && !parts[0].entry) {
       return fetchUncached(start, end, true);
@@ -561,10 +642,13 @@ export async function readSummaryProjection(
     return out.buffer;
   };
   const isLooseSummary = file.key.includes("/summary=") || file.key.startsWith("summary=");
+  const isHourBundle = file.key.includes("/hour_bundle=") || file.key.startsWith("hour_bundle=");
   const footerProbeBytes =
     isLooseSummary && file.size < 1024 * 1024
       ? SMALL_FOOTER_PROBE_BYTES
-      : defaultFooterProbeBytes(file.size);
+      : isHourBundle
+        ? Math.min(defaultFooterProbeBytes(file.size), FOOTER_PROBE_BYTES)
+        : defaultFooterProbeBytes(file.size);
   const { footer } = await readSharedParquetFooter({
     fileKey: file.key,
     size: file.size,
@@ -623,6 +707,15 @@ export async function readSummaryProjection(
     }
     void writeDerivedFile(file.key, wholeDerivedId, full, "whole").catch(() => {});
     return { parts: [full], whole: true, cached: downloadedBytes === 0, downloadedBytes };
+  }
+  if (file.etag) {
+    insSpan = isolatedInsSourceSpan(footer);
+    if (insSpan) {
+      insId = insSourceRangeIdentity(source, file, insSpan.start, insSpan.end);
+      const unified = planCoalescedProjectedRanges(plan.plans, plan.coalesceOptions);
+      allowInsSourceRead = unified.length >= 2;
+      persistInsSource = true;
+    }
   }
   const grouped = await fetchCoalescedProjectedRanges(plan.plans, read, plan.coalesceOptions);
   const parts = plan.plans.map((projection, index) => assembleProjectedParquet(projection, grouped[index]));
