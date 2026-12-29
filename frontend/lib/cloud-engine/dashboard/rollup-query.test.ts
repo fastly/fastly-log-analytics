@@ -18,7 +18,9 @@ import {
   decodeRollup,
   clearRollupQueryCache,
   deserializeDecodedRollup,
+  emptyAgg,
   fetchSummaryFirstManifest,
+  flushIdleWrites,
   mergeRollups,
   planRollup,
   planRollupParts,
@@ -3298,5 +3300,118 @@ describe("round 9 dual-read, minSampleProb forwarding, weightsExact, and epsilon
       300_000,
     ))!;
     expect(outsideEps.timeSeries?.[0].cacheUnknown).toBe(10);
+  });
+
+  it("reports serialized derived-cache byteLength instead of whole file.size on warm reads", async () => {
+    const buf = writeSummary([{ key: "flp_summary", value: "4" }], { requests: 12, v2Requests: 12 });
+    const inflatedSize = 4 * 1024 * 1024;
+    const key = "processed/summary/request/year=2026/month=12/day=21/hour=10/summary=1797847200-1797847500-u1-n12.parquet";
+    const file: ManifestFile = {
+      key,
+      start: new Date(T0).toISOString(),
+      end: new Date(T0 + 300_000).toISOString(),
+      size: inflatedSize,
+      rows: 12,
+      etag: '"warm-bytes-v1"',
+    };
+    const stored = new Map<string, DerivedFile>();
+    const pendingWrites: Promise<unknown>[] = [];
+    const source = {
+      cacheScope: `warm-bytes-${Math.random().toString(36).slice(2)}`,
+      async fetchJson() {
+        return { files: [], next_cursor: null, complete: true };
+      },
+      async fetchFile() {
+        return { bytes: buf, cached: false };
+      },
+      async readDerivedFile(_k: string, id: string) {
+        return stored.get(id) ?? null;
+      },
+      async writeDerivedFile(_k: string, id: string, bytes: ArrayBuffer, meta: string) {
+        const p = Promise.resolve().then(() => {
+          stored.set(id, { meta, byteLength: bytes.byteLength, bytes: async () => bytes.slice(0) });
+        });
+        pendingWrites.push(p);
+        await p;
+      },
+    };
+    const cold = await readDashboardSummaryViaRollup(source, file, DASHBOARD_SUMMARY_SPEC, T0, T0 + 300_000);
+    expect(cold.decoded).not.toBeNull();
+    await flushIdleWrites();
+    await Promise.all(pendingWrites);
+    expect(stored.size).toBe(1);
+    const storedBytes = [...stored.values()][0]!.byteLength;
+    expect(storedBytes).toBeGreaterThan(0);
+    expect(storedBytes).toBeLessThan(inflatedSize);
+
+    clearRollupQueryCache();
+    const warm = await readDashboardSummaryViaRollup(source, file, DASHBOARD_SUMMARY_SPEC, T0, T0 + 300_000);
+    expect(warm.cached).toBe(true);
+    expect(warm.downloadedBytes).toBe(0);
+    expect(warm.byteLength).toBe(storedBytes);
+    expect(warm.byteLength).toBeLessThan(inflatedSize);
+  });
+
+  it("separates residual decode and finish time into decodeMs/mergeMs instead of fetchWaitMs", async () => {
+    const rawKey = "processed/request/year=2026/month=12/day=21/hour=10/window=1797847200-1797847500-r1-n5.parquet";
+    const rawBuf = new ArrayBuffer(64);
+    const rawFile: ManifestFile = {
+      key: rawKey,
+      start: new Date(T0).toISOString(),
+      end: new Date(T0 + 300_000).toISOString(),
+      size: rawBuf.byteLength,
+      rows: 5,
+      etag: '"res-timing-v1"',
+    };
+    const telemetry: RollupTelemetry[] = [];
+    const source = {
+      cacheScope: `res-timing-${Math.random().toString(36).slice(2)}`,
+      onRollupTelemetry: (sample: RollupTelemetry) => telemetry.push(sample),
+      async fetchJson() {
+        return { files: [], next_cursor: null, complete: true };
+      },
+      async fetchFile() {
+        return { bytes: rawBuf, cached: true };
+      },
+    };
+    const residual = {
+      id: "timing-test-residual",
+      columns: ["timestamp"],
+      maxBytes: 1024 * 1024,
+      keys: new Set(["dims/proto"]),
+      accumulate() {
+        return {
+          async add() {
+            await new Promise((resolve) => setTimeout(resolve, 45));
+          },
+          finish(): Rollup {
+            const agg = emptyAgg();
+            agg.requests = 5;
+            return {
+              dims: new Map([["proto", new Map([["h2", agg]])]]),
+              series: new Map(),
+              seriesStepMs: 300_000,
+              fields: new Map(),
+              truncated: new Set(),
+              present: new Set(["dims/proto"]),
+            };
+          },
+        };
+      },
+    };
+    const res = await queryRollup(source, {
+      fromMs: T0,
+      toMs: T0 + 300_000,
+      residual,
+      manifest: {
+        raw: { files: [rawFile], complete: true },
+        summaries: { files: [], complete: true },
+        summaryFirst: false,
+      },
+    });
+    expect(res).not.toBeNull();
+    expect(telemetry).toHaveLength(1);
+    expect(telemetry[0]!.decodeMs).toBeGreaterThanOrEqual(30);
+    expect(telemetry[0]!.fetchWaitMs).toBeLessThan(20);
   });
 });

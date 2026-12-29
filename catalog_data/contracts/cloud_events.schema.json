@@ -150,7 +150,46 @@
         "rowsScanned": { "type": ["number", "null"], "minimum": 0 },
         "bytesScanned": { "type": ["number", "null"], "minimum": 0 },
         "clientElapsedMs": { "type": ["number", "null"], "minimum": 0 },
-        "vcpuMs": { "type": ["number", "null"], "minimum": 0 }
+        "vcpuMs": { "type": ["number", "null"], "minimum": 0 },
+        "planMs": { "type": ["number", "null"], "minimum": 0 },
+        "cacheLookupMs": { "type": ["number", "null"], "minimum": 0 },
+        "fetchWaitMs": { "type": ["number", "null"], "minimum": 0 },
+        "decodeMs": { "type": ["number", "null"], "minimum": 0 },
+        "mergeMs": { "type": ["number", "null"], "minimum": 0 },
+        "replanCount": { "type": ["number", "null"], "minimum": 0 },
+        "rejectedCount": { "type": ["number", "null"], "minimum": 0 },
+        "rejectedReason": {
+          "type": ["string", "null"],
+          "enum": [
+            "asset_recipe",
+            "asset_status_recipe",
+            "source_coverage",
+            "missing_parts",
+            "sampling_untrusted",
+            null
+          ]
+        },
+        "rejectedCounts": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "asset_recipe": { "type": "number", "minimum": 0 },
+            "asset_status_recipe": { "type": "number", "minimum": 0 },
+            "source_coverage": { "type": "number", "minimum": 0 },
+            "missing_parts": { "type": "number", "minimum": 0 },
+            "sampling_untrusted": { "type": "number", "minimum": 0 }
+          }
+        },
+        "rejectedKinds": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "day": { "type": "number", "minimum": 0 },
+            "hour": { "type": "number", "minimum": 0 },
+            "open": { "type": "number", "minimum": 0 },
+            "summary": { "type": "number", "minimum": 0 }
+          }
+        }
       },
       "examples": [
         {

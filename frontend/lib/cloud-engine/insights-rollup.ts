@@ -32,6 +32,7 @@ import {
   type PrefetchedRollupManifest,
   type Rollup,
   type RollupAgg,
+  type RollupRejectedReason,
   type RollupResidual,
   type RollupResult,
   type TimeInterval,
@@ -597,9 +598,33 @@ function hasTrustedSampling(rollup: Rollup): boolean {
     || isExactWeightedRollup(rollup);
 }
 
-const INSIGHTS_BASELINE_DERIVED_VERSION = 1;
+const INSIGHTS_BASELINE_DERIVED_VERSION = 2;
 const INSIGHTS_BASELINE_DERIVED_KEY = "processed/summary_bundle/request/insights-baseline.bin";
 const baselineRollupCache = new Map<string, { expiresAt: number; revision: string; result: RollupResult }>();
+
+type BaselineFileDigest = [key: string, size: number, etag: string, schemaVersion: string];
+
+type BaselineRecoveryMeta = {
+  recoveredIntervals: TimeInterval[];
+  excludedSummaryKeys: string[];
+  resolvedRawFiles?: readonly ManifestFile[];
+};
+
+function baselineRawDigests(files: readonly ManifestFile[]): BaselineFileDigest[] {
+  return [...files]
+    .sort((a, b) => a.key.localeCompare(b.key))
+    .map((f) => [f.key, f.size, f.etag ?? "", String(f.schema_version ?? "")]);
+}
+
+function baselineDigestsEqual(a: readonly BaselineFileDigest[], b: readonly BaselineFileDigest[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i][0] !== b[i][0] || a[i][1] !== b[i][1] || a[i][2] !== b[i][2] || a[i][3] !== b[i][3]) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function fnv1aHashManifest(files: readonly ManifestFile[]): string {
   const sorted = [...files].sort((a, b) => a.key.localeCompare(b.key));
@@ -643,6 +668,9 @@ type PersistedBaselineMeta = {
   from: number;
   through: number;
   missing: [string, { startMs: number; endMs: number }][];
+  recoveredIntervals?: TimeInterval[];
+  excludedSummaryKeys?: string[];
+  resolvedRaw?: BaselineFileDigest[];
 };
 
 async function readDerivedBaselineRollup(
@@ -651,7 +679,8 @@ async function readDerivedBaselineRollup(
   toMs: number,
   spec: SummarySpec | null,
   manifest: PrefetchedRollupManifest,
-): Promise<RollupResult | null> {
+  signal?: AbortSignal,
+): Promise<{ result: RollupResult; verifiedRecovered: boolean } | null> {
   if (!source.readDerivedFile) return null;
   try {
     const identity = baselineDerivedIdentity(source.cacheScope, fromMs, toMs, spec, manifest);
@@ -667,15 +696,40 @@ async function readDerivedBaselineRollup(
     ) {
       return null;
     }
+    let verifiedRecovered = false;
+    if (meta.recoveredIntervals && meta.recoveredIntervals.length > 0) {
+      if (!Array.isArray(meta.resolvedRaw)) return null;
+      const validIntervals = meta.recoveredIntervals.every(
+        (iv) => iv && Number.isFinite(iv.startMs) && Number.isFinite(iv.endMs) && iv.endMs > iv.startMs,
+      );
+      if (!validIntervals) return null;
+      const excludedSet = new Set(Array.isArray(meta.excludedSummaryKeys) ? meta.excludedSummaryKeys : []);
+      const remainingSummaries = manifest.summaries.files.filter((f) => !excludedSet.has(f.key));
+      const verifiedRaw = await fetchUncoveredRawFiles(
+        source,
+        meta.recoveredIntervals,
+        signal,
+        bundleIntervals(planBundleCoverage(remainingSummaries, fromMs, toMs).bundles),
+      );
+      if (!verifiedRaw) return null;
+      const mergedRaw = new Map(manifest.raw.files.map((f) => [f.key, f]));
+      for (const f of verifiedRaw) mergedRaw.set(f.key, f);
+      const actualDigests = baselineRawDigests(filesOverlapping([...mergedRaw.values()], fromMs, toMs));
+      if (!baselineDigestsEqual(actualDigests, meta.resolvedRaw)) return null;
+      verifiedRecovered = true;
+    }
     const bytes = await hit.bytes();
     const rollup = deserializeDecodedRollup(bytes, spec ?? undefined);
     if (!rollup) return null;
     const missingRanges = meta.missing.length ? new Map(meta.missing) : undefined;
     return {
-      rollup,
-      dataFromMs: meta.from,
-      dataThroughMs: meta.through,
-      ...(missingRanges ? { missingRanges } : {}),
+      result: {
+        rollup,
+        dataFromMs: meta.from,
+        dataThroughMs: meta.through,
+        ...(missingRanges ? { missingRanges } : {}),
+      },
+      verifiedRecovered,
     };
   } catch {
     return null;
@@ -689,16 +743,23 @@ async function writeDerivedBaselineRollup(
   spec: SummarySpec | null,
   manifest: PrefetchedRollupManifest,
   result: RollupResult | null,
+  recovery?: BaselineRecoveryMeta,
 ): Promise<void> {
   if (!result || !source.writeDerivedFile) return;
   try {
     const identity = baselineDerivedIdentity(source.cacheScope, fromMs, toMs, spec, manifest);
     const bytes = serializeDecodedRollup(result.rollup);
+    const recoveredIntervals = recovery?.recoveredIntervals ?? [];
+    const excludedSummaryKeys = recovery?.excludedSummaryKeys ?? [];
+    const resolvedRaw = recoveredIntervals.length
+      ? baselineRawDigests(filesOverlapping([...(recovery?.resolvedRawFiles ?? manifest.raw.files)], fromMs, toMs))
+      : undefined;
     const meta: PersistedBaselineMeta = {
       v: INSIGHTS_BASELINE_DERIVED_VERSION,
       from: result.dataFromMs,
       through: result.dataThroughMs,
       missing: result.missingRanges ? [...result.missingRanges.entries()] : [],
+      ...(recoveredIntervals.length ? { recoveredIntervals, excludedSummaryKeys, resolvedRaw } : {}),
     };
     await source.writeDerivedFile(INSIGHTS_BASELINE_DERIVED_KEY, identity, bytes, JSON.stringify(meta));
   } catch {
@@ -1003,15 +1064,22 @@ async function querySummaryFirstWithRecovery(
     clipIntervals?: (intervals: readonly TimeInterval[]) => TimeInterval[];
     acceptPart?: (part: Rollup) => boolean;
     acceptPartId?: string;
+    describeRejection?: (part: Rollup) => RollupRejectedReason | null;
     initialFetchedIntervals?: readonly TimeInterval[];
     rawListing?: RawListingMemo;
     onRawManifest?: RawManifestCallback;
   },
-): Promise<{ result: RollupResult | null; manifest: PrefetchedRollupManifest }> {
+): Promise<{
+  result: RollupResult | null;
+  manifest: PrefetchedRollupManifest;
+  recoveredIntervals: TimeInterval[];
+  excludedSummaryKeys: string[];
+}> {
   const excluded = new Set<string>();
   const rawByKey = new Map(manifest.raw.files.map((f) => [f.key, f]));
   const summaryByKey = new Map(manifest.summaries.files.map((f) => [f.key, f]));
   let fetchedIntervals = mergeTimeIntervals(options?.initialFetchedIntervals ?? []);
+  let recoveredIntervals: TimeInterval[] = [];
   let curManifest = manifest;
 
   for (;;) {
@@ -1023,12 +1091,24 @@ async function querySummaryFirstWithRecovery(
       spec: spec ?? undefined,
       residual: INSIGHTS_ROLLUP_RESIDUAL,
       manifest: curManifest,
-      ...(options?.acceptPart ? { acceptPart: options.acceptPart, acceptPartId: options.acceptPartId } : {}),
+      ...(options?.acceptPart
+        ? {
+            acceptPart: options.acceptPart,
+            acceptPartId: options.acceptPartId,
+            describeRejection:
+              options.describeRejection ??
+              ((part: Rollup) => (hasTrustedSampling(part) ? null : "sampling_untrusted")),
+          }
+        : {}),
       onSummaryRejected: (keys) => rejected.push(...keys),
     });
-    if (result !== null) return { result, manifest: curManifest };
+    if (result !== null) {
+      return { result, manifest: curManifest, recoveredIntervals, excludedSummaryKeys: [...excluded] };
+    }
     const newKeys = [...new Set(rejected)].filter((k) => !excluded.has(k));
-    if (!newKeys.length) return { result: null, manifest: curManifest };
+    if (!newKeys.length) {
+      return { result: null, manifest: curManifest, recoveredIntervals, excludedSummaryKeys: [...excluded] };
+    }
     for (const k of newKeys) excluded.add(k);
 
     const remainingSummaries = manifest.summaries.files.filter((f) => !excluded.has(f.key));
@@ -1067,7 +1147,9 @@ async function querySummaryFirstWithRecovery(
           bundleIntervals(coverage.bundles),
           options?.onRawManifest,
         );
-        if (!fetchedRaw) return { result: null, manifest: curManifest };
+        if (!fetchedRaw) {
+          return { result: null, manifest: curManifest, recoveredIntervals, excludedSummaryKeys: [...excluded] };
+        }
         for (const f of fetchedRaw) {
           rawByKey.set(f.key, f);
           options?.rawListing?.files.set(f.key, f);
@@ -1079,6 +1161,7 @@ async function querySummaryFirstWithRecovery(
           ]);
         }
       }
+      recoveredIntervals = mergeTimeIntervals([...recoveredIntervals, ...toFetch]);
       fetchedIntervals = mergeTimeIntervals([...fetchedIntervals, ...toFetch]);
     }
     curManifest = {
@@ -1120,10 +1203,12 @@ export async function insightsBaselineFromRollup(
   );
   if (!manifest) return null;
   const manifestRevision = expectedRevision ?? baselineManifestRevision(start, windowStart, manifest);
-  const derivedHit = await readDerivedBaselineRollup(source, start, windowStart, spec, manifest);
+  const derivedHit = await readDerivedBaselineRollup(source, start, windowStart, spec, manifest, signal);
   if (derivedHit) {
-    setCachedBaselineRollup(key, derivedHit, manifestRevision);
-    return derivedHit.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? derivedHit : null;
+    if (!derivedHit.verifiedRecovered) {
+      setCachedBaselineRollup(key, derivedHit.result, manifestRevision);
+    }
+    return derivedHit.result.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? derivedHit.result : null;
   }
   const initial = manifest.summaryFirst
     ? await querySummaryFirstWithRecovery(source, start, windowStart, spec, manifest, signal, {
@@ -1139,9 +1224,13 @@ export async function insightsBaselineFromRollup(
           manifest,
         }),
         manifest,
+        recoveredIntervals: [] as TimeInterval[],
+        excludedSummaryKeys: [] as string[],
       };
   let result = initial.result;
   let usedManifest = initial.manifest;
+  let recoveredIntervals = initial.recoveredIntervals;
+  let excludedSummaryKeys = initial.excludedSummaryKeys;
   if (result && !result.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE)
     && result.missingRanges?.has(UNSAMPLED_INSIGHT_COVERAGE)) {
     const acceptUnsampled = (part: Rollup) => part.present?.has(UNSAMPLED_INSIGHT_COVERAGE) === true;
@@ -1162,17 +1251,25 @@ export async function insightsBaselineFromRollup(
             acceptPartId: "ins-unsampled-v2",
           }),
           manifest: usedManifest,
+          recoveredIntervals: [] as TimeInterval[],
+          excludedSummaryKeys: [] as string[],
         };
     if (certified.result) {
       result = certified.result;
       usedManifest = certified.manifest;
+      recoveredIntervals = mergeTimeIntervals([...recoveredIntervals, ...certified.recoveredIntervals]);
+      excludedSummaryKeys = [...new Set([...excludedSummaryKeys, ...certified.excludedSummaryKeys])];
     }
   }
-  const usedRevision = usedManifest === manifest
-    ? manifestRevision
-    : baselineManifestRevision(start, windowStart, usedManifest);
-  writeWhenIdle(() => writeDerivedBaselineRollup(source, start, windowStart, spec, usedManifest, result));
-  setCachedBaselineRollup(key, result, usedRevision);
+  writeWhenIdle(() =>
+    writeDerivedBaselineRollup(source, start, windowStart, spec, manifest, result, {
+      recoveredIntervals,
+      excludedSummaryKeys,
+      resolvedRawFiles: usedManifest.raw.files,
+    }));
+  if (recoveredIntervals.length === 0) {
+    setCachedBaselineRollup(key, result, manifestRevision);
+  }
   return result?.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? result : null;
 }
 
@@ -2293,8 +2390,20 @@ export async function insightsFromRollup(
     let cachedBaseline = coveredBaselineManifest
       ? getCachedBaselineRollup(bInMemKey, coveredRevision)
       : null;
+    let cachedBaselineVerifiedRecovered = false;
     if (!cachedBaseline && coveredBaselineManifest) {
-      cachedBaseline = await readDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, coveredBaselineManifest);
+      const derivedHit = await readDerivedBaselineRollup(
+        source,
+        fromStart,
+        fromWindow,
+        baselineSpec,
+        coveredBaselineManifest,
+        signal,
+      );
+      if (derivedHit) {
+        cachedBaseline = derivedHit.result;
+        cachedBaselineVerifiedRecovered = derivedHit.verifiedRecovered;
+      }
     }
     const uncovered = [...bUncovered, ...wUncovered];
     if (uncovered.length) {
@@ -2335,10 +2444,25 @@ export async function insightsFromRollup(
       cachedBaseline = getCachedBaselineRollup(bInMemKey, baselineRevision);
     }
 
-    const persistedBaseline = effectiveFromStart >= fromWindow
-      ? null
-      : (cachedBaseline
-        ?? await readDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, baselineManifest));
+    let persistedBaseline: RollupResult | null = null;
+    if (effectiveFromStart < fromWindow) {
+      if (cachedBaseline) {
+        persistedBaseline = cachedBaseline;
+      } else {
+        const derivedHit = await readDerivedBaselineRollup(
+          source,
+          fromStart,
+          fromWindow,
+          baselineSpec,
+          baselineManifest,
+          signal,
+        );
+        if (derivedHit) {
+          persistedBaseline = derivedHit.result;
+          cachedBaselineVerifiedRecovered = derivedHit.verifiedRecovered;
+        }
+      }
+    }
     const emptyBaseline =
       !persistedBaseline &&
       baselineManifest.raw.complete &&
@@ -2351,7 +2475,12 @@ export async function insightsFromRollup(
       qSpec: SummarySpec | null,
       qManifest: PrefetchedRollupManifest,
       initialFetched: readonly TimeInterval[],
-    ): Promise<{ result: RollupResult | null; manifest: PrefetchedRollupManifest }> => {
+    ): Promise<{
+      result: RollupResult | null;
+      manifest: PrefetchedRollupManifest;
+      recoveredIntervals: TimeInterval[];
+      excludedSummaryKeys: string[];
+    }> => {
       const initial = await querySummaryFirstWithRecovery(source, qFrom, qTo, qSpec, qManifest, signal, {
         clipIntervals: clipPreHistory,
         initialFetchedIntervals: initialFetched,
@@ -2366,11 +2495,18 @@ export async function insightsFromRollup(
         clipIntervals: clipPreHistory,
         acceptPart: (part) => hasTrustedSampling(part),
         acceptPartId: "ins-trusted-sampling-v1",
+        describeRejection: (part) => (hasTrustedSampling(part) ? null : "sampling_untrusted"),
         initialFetchedIntervals: initialFetched,
         rawListing,
         onRawManifest: options?.onRawManifest,
       });
-      return certified.result ? certified : initial;
+      if (!certified.result) return initial;
+      return {
+        result: certified.result,
+        manifest: certified.manifest,
+        recoveredIntervals: mergeTimeIntervals([...initial.recoveredIntervals, ...certified.recoveredIntervals]),
+        excludedSummaryKeys: [...new Set([...initial.excludedSummaryKeys, ...certified.excludedSummaryKeys])],
+      };
     };
     const bRawKeys = new Set(baselineManifest.raw.files.map((f) => f.key));
     const sharedRawFiles = !persistedBaseline && !emptyBaseline
@@ -2379,7 +2515,12 @@ export async function insightsFromRollup(
     const runWindow = () => queryWithCertification(fromWindow, toEnd, spec, windowManifest, wUncovered);
     const runBaseline = () =>
       persistedBaseline
-        ? Promise.resolve({ result: persistedBaseline, manifest: baselineManifest })
+        ? Promise.resolve({
+            result: persistedBaseline,
+            manifest: baselineManifest,
+            recoveredIntervals: [] as TimeInterval[],
+            excludedSummaryKeys: [] as string[],
+          })
         : emptyBaseline
           ? Promise.resolve({
               result: {
@@ -2395,10 +2536,18 @@ export async function insightsFromRollup(
                 dataThroughMs: fromStart,
               } as RollupResult,
               manifest: baselineManifest,
+              recoveredIntervals: [] as TimeInterval[],
+              excludedSummaryKeys: [] as string[],
             })
           : queryWithCertification(fromStart, fromWindow, baselineSpec, baselineManifest, bUncovered);
-    let wOutcome: { result: RollupResult | null; manifest: PrefetchedRollupManifest };
-    let bOutcome: { result: RollupResult | null; manifest: PrefetchedRollupManifest };
+    type Outcome = {
+      result: RollupResult | null;
+      manifest: PrefetchedRollupManifest;
+      recoveredIntervals: TimeInterval[];
+      excludedSummaryKeys: string[];
+    };
+    let wOutcome: Outcome;
+    let bOutcome: Outcome;
     if (sharedRawFiles.length > 0) {
       // Serialize straddling residual reads, starting with the side covering more of the shared files,
       // so it caches whole files before the other side would race footer probes on the same compacts.
@@ -2413,7 +2562,12 @@ export async function insightsFromRollup(
         }
         return total;
       };
-      const emptyOutcome = (manifest: PrefetchedRollupManifest) => ({ result: null, manifest });
+      const emptyOutcome = (manifest: PrefetchedRollupManifest): Outcome => ({
+        result: null,
+        manifest,
+        recoveredIntervals: [],
+        excludedSummaryKeys: [],
+      });
       if (overlapRatio(fromWindow, toEnd) > overlapRatio(fromStart, fromWindow)) {
         wOutcome = await runWindow();
         bOutcome = wOutcome.result ? await runBaseline() : emptyOutcome(baselineManifest);
@@ -2427,15 +2581,24 @@ export async function insightsFromRollup(
     const wRes = wOutcome.result;
     const computedBaseline = bOutcome.result;
     const usedBaselineManifest = bOutcome.manifest;
-    const usedBaselineRevision = usedBaselineManifest === baselineManifest
-      ? baselineRevision
-      : baselineManifestRevision(fromStart, fromWindow, usedBaselineManifest);
     if (!persistedBaseline && !emptyBaseline) {
       writeWhenIdle(() =>
-        writeDerivedBaselineRollup(source, fromStart, fromWindow, baselineSpec, usedBaselineManifest, computedBaseline));
+        writeDerivedBaselineRollup(
+          source,
+          fromStart,
+          fromWindow,
+          baselineSpec,
+          baselineManifest,
+          computedBaseline,
+          {
+            recoveredIntervals: bOutcome.recoveredIntervals,
+            excludedSummaryKeys: bOutcome.excludedSummaryKeys,
+            resolvedRawFiles: usedBaselineManifest.raw.files,
+          },
+        ));
     }
-    if (!emptyBaseline) {
-      setCachedBaselineRollup(bInMemKey, computedBaseline, usedBaselineRevision);
+    if (!emptyBaseline && !cachedBaselineVerifiedRecovered && bOutcome.recoveredIntervals.length === 0) {
+      setCachedBaselineRollup(bInMemKey, computedBaseline, baselineRevision);
     }
     return { wRes, bRes: computedBaseline };
   };

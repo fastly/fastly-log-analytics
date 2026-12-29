@@ -336,6 +336,46 @@ it("keeps High-Scale silent and allowlists worker statistics without SQL or toke
       rejectedCounts: { asset_recipe: 1, asset_status_recipe: 2 },
       rejectedKinds: { day: 1, hour: 1, open: 1, summary: 0 },
     });
+    readiness.publishCloudWorkerTelemetry({
+      planMs: 1.0,
+      cacheLookupMs: 0.5,
+      fetchWaitMs: 2.0,
+      decodeMs: 3.0,
+      mergeMs: 0.4,
+      replanCount: 1,
+      rejectedCount: 1,
+      rejectedReason: "sampling_untrusted",
+      rejectedCounts: { sampling_untrusted: 1 },
+      rejectedKinds: { hour: 1 },
+    });
+    expect(events[4]).toMatchObject({
+      rejectedReason: "sampling_untrusted",
+      rejectedCounts: { sampling_untrusted: 1 },
+      rejectedKinds: { hour: 1 },
+    });
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const schema = JSON.parse(
+      readFileSync(resolve(process.cwd(), "../catalog_data/contracts/cloud_events.schema.json"), "utf8"),
+    ) as {
+      $defs: {
+        worker: {
+          required: string[];
+          properties: Record<string, { enum?: (string | null)[]; properties?: Record<string, unknown> }>;
+        };
+      };
+    };
+    const workerSchema = schema.$defs.worker;
+    for (const detail of events as Record<string, unknown>[]) {
+      for (const reqKey of workerSchema.required) {
+        expect(detail).toHaveProperty(reqKey);
+      }
+      for (const key of Object.keys(detail)) {
+        expect(workerSchema.properties, `unexpected worker telemetry key ${key}`).toHaveProperty(key);
+      }
+    }
+    expect(workerSchema.properties.rejectedReason.enum).toContain("sampling_untrusted");
+    expect(workerSchema.properties.rejectedCounts.properties).toHaveProperty("sampling_untrusted");
     expect(JSON.stringify(events)).not.toContain("sentinel");
   } finally {
     mode.setCloudModeRuntime(false);
