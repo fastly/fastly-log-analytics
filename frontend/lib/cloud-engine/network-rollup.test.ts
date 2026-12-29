@@ -1178,15 +1178,24 @@ describe("networkFromRollup", () => {
       { json: [], files: [] },
       [fixturePage([hourFile])],
     );
-    const bundle = await networkFromRollup(
-      "/api/network/bundle",
-      { start_time: HOURS[0].start, end_time: HOURS[0].end, sections: [...SECTIONS, "pop_health", "transport"] },
-      s,
-    ) as {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let bundle: {
       health: { summary: { total_requests: number } };
       pop_health: Array<{ pop: string; requests: number; cache_hits: number }>;
       transport: { total_requests: number };
     } | null;
+    try {
+      bundle = await networkFromRollup(
+        "/api/network/bundle",
+        { start_time: HOURS[0].start, end_time: HOURS[0].end, sections: [...SECTIONS, "pop_health", "transport"] },
+        s,
+      ) as typeof bundle;
+      expect(warnSpy.mock.calls.map((args) => String(args[0]))).toContain(
+        "fla: network pop_health replan path=/api/network/bundle reason=cache_unknown",
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
     expect(bundle).not.toBeNull();
     // Core health and transport stayed on the hour_bundle sentinel total (10), not raw rows!
     expect(bundle!.health.summary.total_requests).toBe(10);
@@ -1596,19 +1605,28 @@ describe("networkFromRollup", () => {
     expect(h1Raw.length).toBeGreaterThan(0);
 
     const s = source(HOURS, { ...BUFFERS, [HOURS[0].key]: legacyH0Buf });
-    const bundle = await networkFromRollup(
-      "/api/network/bundle",
-      {
-        start_time: HOURS[0].start,
-        end_time: HOURS[1].end,
-        bucket_seconds: 300,
-        sections: [...SECTIONS, "cities", "map_buckets", "transport"],
-      },
-      s,
-    ) as {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let bundle: {
       health: { summary: { total_requests: number }; metro_leaderboard: unknown[] };
       transport: { total_requests: number };
     } | null;
+    try {
+      bundle = await networkFromRollup(
+        "/api/network/bundle",
+        {
+          start_time: HOURS[0].start,
+          end_time: HOURS[1].end,
+          bucket_seconds: 300,
+          sections: [...SECTIONS, "cities", "map_buckets", "transport"],
+        },
+        s,
+      ) as typeof bundle;
+      expect(warnSpy.mock.calls.map((args) => String(args[0])).filter((m) => m.startsWith("fla: network mixed_keys"))).toEqual([
+        "fla: network mixed_keys replan path=/api/network/bundle keys=transport/overall,transport/proto outcome=replanned",
+      ]);
+    } finally {
+      warnSpy.mockRestore();
+    }
 
     expect(bundle).not.toBeNull();
     expect(bundle!.health.summary.total_requests).toBe(bundle!.transport.total_requests);
