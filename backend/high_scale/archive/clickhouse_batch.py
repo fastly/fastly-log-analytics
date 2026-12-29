@@ -642,6 +642,109 @@ def _ensure_table_settings(client: HttpClickHouseClient, log: logging.Logger) ->
             log.warning("Failed to update settings on %s: %s", table, exc)
 
 
+_MAP_BASIC_TABLES: tuple[str, ...] = ("request_facts", "request_facts_v2", "cmcd_projection_facts")
+_LEGACY_MAP_BUCKET_SETTINGS: tuple[str, ...] = (
+    "map_buckets_strategy",
+    "max_buckets_in_map",
+    "map_buckets_min_avg_size",
+)
+_MAP_BASIC_SETTING_VALUES: tuple[tuple[str, str], ...] = (
+    ("map_serialization_version", "'basic'"),
+    ("map_serialization_version_for_zero_level_parts", "'basic'"),
+)
+
+
+def _ensure_map_basic_settings(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    tables_sql = ", ".join(f"'{table}'" for table in _MAP_BASIC_TABLES)
+    try:
+        rows = (
+            client.execute(
+                "SELECT name, engine_full FROM system.tables "
+                f"WHERE database = currentDatabase() AND name IN ({tables_sql})"
+            )
+            or []
+        )
+    except Exception as exc:
+        log.warning("Failed to inspect map serialization settings: %s", exc)
+        return
+    for row in rows:
+        if not isinstance(row, Mapping) or not row.get("engine_full"):
+            continue
+        table = str(row.get("name") or "")
+        if table not in _MAP_BASIC_TABLES:
+            continue
+        engine_full = str(row["engine_full"])
+        stale_basic = [
+            f"{name} = {value}"
+            for name, value in _MAP_BASIC_SETTING_VALUES
+            if not re.search(rf"\b{name}\s*=\s*{re.escape(value)}(?=\s|,|$)", engine_full)
+        ]
+        if stale_basic:
+            try:
+                client.execute(f"ALTER TABLE {table} MODIFY SETTING {', '.join(stale_basic)}")
+                log.info("Applied %s to %s", ", ".join(stale_basic), table)
+            except Exception as exc:
+                log.warning("Failed to update map serialization settings on %s: %s", table, exc)
+        legacy_bucket = [name for name in _LEGACY_MAP_BUCKET_SETTINGS if re.search(rf"\b{name}\s*=", engine_full)]
+        if legacy_bucket:
+            try:
+                client.execute(f"ALTER TABLE {table} RESET SETTING {', '.join(legacy_bucket)}")
+                log.info("Reset legacy map bucket settings %s on %s", ", ".join(legacy_bucket), table)
+            except Exception as exc:
+                log.warning("Failed to reset legacy map bucket settings on %s: %s", table, exc)
+
+
+_R44_BLOOM_INDEX_SPECS: tuple[tuple[str, str], ...] = (
+    ("idx_mat_cf_rid", "_cf_rid"),
+    ("idx_mat_cf_edge_sid", "_cf_edge_sid"),
+    ("idx_client_ip", "client_ip"),
+)
+_R44_BLOOM_INDEX_TABLES: tuple[str, ...] = ("request_facts", "request_facts_v2")
+
+
+def _ensure_r44_bloom_index_granularity(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    """Move R44 bloom-filter indexes to granularity 4 without rewriting existing parts.
+
+    MATERIALIZE INDEX is intentionally omitted: ClickHouse applies granularity 4 to newly
+    inserted and merged parts automatically, avoiding heavy live rewrites. idx_batch_id
+    remains at granularity 1.
+    """
+    tables_sql = ", ".join(f"'{table}'" for table in _R44_BLOOM_INDEX_TABLES)
+    names_sql = ", ".join(f"'{name}'" for name, _ in _R44_BLOOM_INDEX_SPECS)
+    try:
+        rows = (
+            client.execute(
+                "SELECT table, name, granularity FROM system.data_skipping_indices "
+                f"WHERE database = currentDatabase() AND table IN ({tables_sql}) AND name IN ({names_sql})"
+            )
+            or []
+        )
+    except Exception as exc:
+        log.warning("Failed to inspect R44 bloom filter index granularity: %s", exc)
+        return
+    expr_by_name = dict(_R44_BLOOM_INDEX_SPECS)
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        table = str(row.get("table") or "")
+        name = str(row.get("name") or "")
+        expr = expr_by_name.get(name)
+        if table not in _R44_BLOOM_INDEX_TABLES or expr is None:
+            continue
+        try:
+            granularity = int(row.get("granularity"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if granularity == 4:
+            continue
+        try:
+            client.execute(f"ALTER TABLE {table} DROP INDEX {name}")
+            client.execute(f"ALTER TABLE {table} ADD INDEX {name} {expr} TYPE bloom_filter(0.01) GRANULARITY 4")
+            log.info("Updated %s.%s bloom filter granularity from %d to 4", table, name, granularity)
+        except Exception as exc:
+            log.warning("Failed to update %s.%s bloom filter granularity to 4: %s", table, name, exc)
+
+
 def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger | None = None) -> None:
     """Upgrade legacy MATERIALIZED ``_cf_*`` columns to direct ``DEFAULT ''`` columns and update MVs."""
     active_log = log or logging.getLogger(__name__)
@@ -652,6 +755,8 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
     _ensure_network_projection(client, active_log)
     _ensure_round9_weighted_columns(client, active_log)
     _ensure_table_settings(client, active_log)
+    _ensure_map_basic_settings(client, active_log)
+    _ensure_r44_bloom_index_granularity(client, active_log)
     cf_specs = {**_SYSTEM_MATERIALIZED_CF_SPECS, **get_materialized_cf_specs()}
     try:
         rows = (
@@ -690,16 +795,6 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
         except Exception as exc:
             active_log.warning("Failed to promote request_facts _cf_* columns: %s", exc)
             return
-    if rows:
-        for map_table in ("request_facts", "cmcd_projection_facts"):
-            try:
-                client.execute(
-                    f"ALTER TABLE {map_table} MODIFY SETTING "
-                    "map_serialization_version = 'basic', "
-                    "map_serialization_version_for_zero_level_parts = 'basic'"
-                )
-            except Exception as exc:
-                active_log.debug("Skipping map_serialization_version update on %s: %s", map_table, exc)
     try:
         mv_rows = (
             client.execute(

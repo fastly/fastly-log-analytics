@@ -495,3 +495,93 @@ def test_a_whole_batch_of_facts_lands_as_one_compact_part_once_the_table_allows_
             "SELECT part_type, toUInt32(rows) AS part_rows FROM system.parts "
             f"WHERE active AND database = '{db_name}' AND table = 'request_facts'",
         ) == [{"part_type": "Compact", "part_rows": rows}]
+
+
+def test_live_map_and_r44_bloom_drift_heals_idempotently_and_warns_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    monkeypatch.setenv("HIGH_SCALE_PROFILE", "local")
+    with _isolated_chdb() as (db, db_name):
+        db.query("""
+            CREATE TABLE request_facts (
+                service_id LowCardinality(String),
+                event_timestamp DateTime64(3, 'UTC'),
+                batch_id UUID,
+                client_ip String,
+                custom_fields Map(String, String),
+                cmcd Map(String, String),
+                _cf_rid String DEFAULT '',
+                _cf_edge_sid LowCardinality(String) DEFAULT '',
+                INDEX idx_mat_cf_rid _cf_rid TYPE bloom_filter(0.01) GRANULARITY 1,
+                INDEX idx_mat_cf_edge_sid _cf_edge_sid TYPE bloom_filter(0.01) GRANULARITY 1,
+                INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1,
+                INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 1
+            ) ENGINE = MergeTree()
+            PARTITION BY toYYYYMMDD(event_timestamp)
+            ORDER BY (service_id, event_timestamp)
+            SETTINGS index_granularity = 8192,
+                     map_serialization_version = 'with_buckets',
+                     map_serialization_version_for_zero_level_parts = 'with_buckets',
+                     map_buckets_strategy = 'constant',
+                     max_buckets_in_map = 64,
+                     map_buckets_min_avg_size = 0
+        """)
+        db.query(
+            "INSERT INTO request_facts VALUES ('svc', toDateTime64('2026-12-25 12:00:00', 3, 'UTC'), "
+            "generateUUIDv4(), '1.2.3.4', map('k', 'v'), map(), 'rid-1', 'esid-1')"
+        )
+        client = _ChdbClient(db)
+        clickhouse_batch._ensure_map_basic_settings(client, logging.getLogger("test.drift"))  # type: ignore[arg-type]
+        clickhouse_batch._ensure_r44_bloom_index_granularity(client, logging.getLogger("test.drift"))  # type: ignore[arg-type]
+
+        engine_full = _query_json(
+            db, f"SELECT engine_full FROM system.tables WHERE database = '{db_name}' AND name = 'request_facts'"
+        )[0]["engine_full"]
+        assert "map_serialization_version = 'basic'" in engine_full
+        assert "map_serialization_version_for_zero_level_parts = 'basic'" in engine_full
+        for legacy in ("map_buckets_strategy", "max_buckets_in_map", "map_buckets_min_avg_size"):
+            assert legacy not in engine_full
+
+        indices = _indices_by_table(db, db_name)["request_facts"]
+        assert indices["idx_mat_cf_rid"] == ("bloom_filter(0.01)", 4)
+        assert indices["idx_mat_cf_edge_sid"] == ("bloom_filter(0.01)", 4)
+        assert indices["idx_client_ip"] == ("bloom_filter(0.01)", 4)
+        assert indices["idx_batch_id"] == ("bloom_filter(0.01)", 1)
+        assert not any("MATERIALIZE INDEX" in s.upper() for s in client.statements)
+
+        mutations = _query_json(db, f"SELECT command FROM system.mutations WHERE database = '{db_name}'")
+        assert sorted(m["command"] for m in mutations) == [
+            "(DROP INDEX idx_client_ip)",
+            "(DROP INDEX idx_mat_cf_edge_sid)",
+            "(DROP INDEX idx_mat_cf_rid)",
+        ]
+
+        client.statements.clear()
+        clickhouse_batch._ensure_map_basic_settings(client, logging.getLogger("test.drift"))  # type: ignore[arg-type]
+        clickhouse_batch._ensure_r44_bloom_index_granularity(client, logging.getLogger("test.drift"))  # type: ignore[arg-type]
+        assert not [s for s in client.statements if s.startswith("ALTER")]
+
+    class _FailingAlterClient:
+        def execute(self, sql: str) -> list[dict[str, Any]]:
+            if sql.startswith("SELECT"):
+                return [
+                    {
+                        "name": "request_facts",
+                        "engine_full": (
+                            "MergeTree() SETTINGS map_serialization_version = 'with_buckets', "
+                            "map_serialization_version_for_zero_level_parts = 'with_buckets', "
+                            "map_buckets_strategy = 'constant', max_buckets_in_map = 64, "
+                            "map_buckets_min_avg_size = 0"
+                        ),
+                    }
+                ]
+            raise RuntimeError("boom")
+
+    caplog.set_level(logging.WARNING, logger="test.drift")
+    clickhouse_batch._ensure_map_basic_settings(_FailingAlterClient(), logging.getLogger("test.drift"))  # type: ignore[arg-type]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("Failed to update map serialization settings on request_facts: boom" in m for m in warnings)
+    assert any("Failed to reset legacy map bucket settings on request_facts: boom" in m for m in warnings)

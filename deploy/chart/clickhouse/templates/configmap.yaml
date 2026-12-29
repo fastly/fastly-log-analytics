@@ -23,6 +23,17 @@ data:
       </merge_tree>
     </clickhouse>
 
+  background-pool.xml: |
+    <clickhouse>
+      <background_pool_size>{{ .Values.config.backgroundPoolSize }}</background_pool_size>
+      <background_merges_mutations_concurrency_ratio>{{ .Values.config.backgroundMergesMutationsConcurrencyRatio }}</background_merges_mutations_concurrency_ratio>
+      <merge_tree>
+        <number_of_free_entries_in_pool_to_lower_max_size_of_merge>{{ .Values.config.mergeTree.numberOfFreeEntriesInPoolToLowerMaxSizeOfMerge }}</number_of_free_entries_in_pool_to_lower_max_size_of_merge>
+        <number_of_free_entries_in_pool_to_execute_mutation>{{ .Values.config.mergeTree.numberOfFreeEntriesInPoolToExecuteMutation }}</number_of_free_entries_in_pool_to_execute_mutation>
+        <number_of_free_entries_in_pool_to_execute_optimize_entire_partition>{{ .Values.config.mergeTree.numberOfFreeEntriesInPoolToExecuteOptimizeEntirePartition }}</number_of_free_entries_in_pool_to_execute_optimize_entire_partition>
+      </merge_tree>
+    </clickhouse>
+
   {{- if .Values.provisioner.enabled }}
   provisioner-user.xml: |
     <clickhouse>

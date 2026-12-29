@@ -3025,6 +3025,7 @@ pub(crate) fn finalize_request_batch(
         }
     }
     flush_chunk(&chunk_rb, chunk_row_count, &mut zstd_blobs, &mut chunk_meta)?;
+    drop(chunk_rb);
     if emit_v2 {
         flush_chunk(
             &chunk_rb_v2,
@@ -3033,6 +3034,13 @@ pub(crate) fn finalize_request_batch(
             &mut chunk_meta_v2,
         )?;
     }
+    drop(chunk_rb_v2);
+    drop(digest_buf);
+    drop(promoted_vals);
+    drop(unknown_map);
+    drop(keys_buf);
+    drop(seen_indices);
+    drop(ngwaf_map);
     if emit_projections {
         if !omit_proj_json {
             cmcd_json.push(b']');
@@ -3079,69 +3087,76 @@ pub(crate) fn finalize_request_batch(
             }
         }
     }
+    drop(derived_uuids);
 
+    // Write meta JSON directly into envelope at offset 4 to avoid holding both meta and envelope copies.
     let derived_blobs_len: usize = derived_outputs.iter().map(|d| d.zstd_blob.len()).sum();
-    let mut meta = Vec::with_capacity(
-        slim_json.len()
+    let mut envelope = Vec::with_capacity(
+        4 + slim_json.len()
             + cmcd_json.len()
             + proj_json.len()
             + (chunk_meta.len() + chunk_meta_v2.len()) * 64
             + derived_outputs.len() * 256
-            + 512,
+            + 512
+            + zstd_blobs.len()
+            + zstd_blobs_v2.len()
+            + derived_blobs_len,
     );
-    meta.extend_from_slice(b"{\"digest\":");
-    write_json_str(&mut meta, &digest_hex);
-    meta.extend_from_slice(b",\"row_count\":");
+    envelope.extend_from_slice(&[0u8; 4]);
+    envelope.extend_from_slice(b"{\"digest\":");
+    write_json_str(&mut envelope, &digest_hex);
+    envelope.extend_from_slice(b",\"row_count\":");
     let mut nbuf = [0u8; 20];
-    meta.extend_from_slice(format_u64_stack(total_rows as u64, &mut nbuf));
-    meta.extend_from_slice(b",\"min_ts_ms\":");
+    envelope.extend_from_slice(format_u64_stack(total_rows as u64, &mut nbuf));
+    envelope.extend_from_slice(b",\"min_ts_ms\":");
     match min_ts_ms {
-        Some(ms) => meta.extend_from_slice(format_i64_stack(ms, &mut nbuf)),
-        None => meta.extend_from_slice(b"null"),
+        Some(ms) => envelope.extend_from_slice(format_i64_stack(ms, &mut nbuf)),
+        None => envelope.extend_from_slice(b"null"),
     }
-    meta.extend_from_slice(b",\"max_ts_ms\":");
+    envelope.extend_from_slice(b",\"max_ts_ms\":");
     match max_ts_ms {
-        Some(ms) => meta.extend_from_slice(format_i64_stack(ms, &mut nbuf)),
-        None => meta.extend_from_slice(b"null"),
+        Some(ms) => envelope.extend_from_slice(format_i64_stack(ms, &mut nbuf)),
+        None => envelope.extend_from_slice(b"null"),
     }
-    meta.extend_from_slice(b",\"chunks\":");
-    write_chunks_meta(&mut meta, &chunk_meta, &mut nbuf);
+    envelope.extend_from_slice(b",\"chunks\":");
+    write_chunks_meta(&mut envelope, &chunk_meta, &mut nbuf);
     if emit_v2 {
-        meta.extend_from_slice(b",\"chunks_v2\":");
-        write_chunks_meta(&mut meta, &chunk_meta_v2, &mut nbuf);
+        envelope.extend_from_slice(b",\"chunks_v2\":");
+        write_chunks_meta(&mut envelope, &chunk_meta_v2, &mut nbuf);
     }
     if emit_projections {
         if !omit_proj_json {
-            meta.extend_from_slice(b",\"projections\":");
-            meta.extend_from_slice(&proj_json);
-            meta.extend_from_slice(b",\"cmcd_events\":");
-            meta.extend_from_slice(&cmcd_json);
+            envelope.extend_from_slice(b",\"projections\":");
+            envelope.extend_from_slice(&proj_json);
+            envelope.extend_from_slice(b",\"cmcd_events\":");
+            envelope.extend_from_slice(&cmcd_json);
         }
         if emit_derived_rb {
-            meta.extend_from_slice(b",\"derived_rb\":[");
+            envelope.extend_from_slice(b",\"derived_rb\":[");
             for (i, d) in derived_outputs.iter().enumerate() {
                 if i > 0 {
-                    meta.push(b',');
+                    envelope.push(b',');
                 }
-                d.write_meta_json(&mut meta, &mut nbuf);
+                d.write_meta_json(&mut envelope, &mut nbuf);
             }
-            meta.push(b']');
+            envelope.push(b']');
         }
     } else {
-        meta.extend_from_slice(b",\"slim_rows\":");
-        meta.extend_from_slice(&slim_json);
+        envelope.extend_from_slice(b",\"slim_rows\":");
+        envelope.extend_from_slice(&slim_json);
     }
-    meta.push(b'}');
+    drop(proj_json);
+    drop(cmcd_json);
+    drop(slim_json);
+    envelope.push(b'}');
 
-    let meta_len = u32::try_from(meta.len()).map_err(|_| "meta_too_large")?;
-    let mut envelope = Vec::with_capacity(
-        4 + meta.len() + zstd_blobs.len() + zstd_blobs_v2.len() + derived_blobs_len,
-    );
-    envelope.extend_from_slice(&meta_len.to_le_bytes());
-    envelope.extend_from_slice(&meta);
+    let meta_len = u32::try_from(envelope.len() - 4).map_err(|_| "meta_too_large")?;
+    envelope[..4].copy_from_slice(&meta_len.to_le_bytes());
     envelope.extend_from_slice(&zstd_blobs);
+    drop(zstd_blobs);
     envelope.extend_from_slice(&zstd_blobs_v2);
-    for d in &derived_outputs {
+    drop(zstd_blobs_v2);
+    for d in derived_outputs {
         envelope.extend_from_slice(&d.zstd_blob);
     }
     Ok(envelope)

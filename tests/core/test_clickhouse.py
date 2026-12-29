@@ -401,6 +401,29 @@ def test_parameters_are_bound_not_interpolated_or_in_url(clients):
 
 
 @pytest.mark.no_postgres
+def test_non_mock_insert_defaults_to_single_thread_and_respects_env_overrides(clients, monkeypatch):
+    seen: list[tuple[str | None, str | None]] = []
+
+    class _StubTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            seen.append((request.url.params.get("max_threads"), request.url.params.get("max_insert_threads")))
+            return httpx.Response(200)
+
+    monkeypatch.delenv("CLICKHOUSE_INSERT_MAX_THREADS", raising=False)
+    monkeypatch.delenv("CLICKHOUSE_INSERT_THREADS", raising=False)
+    client = clients(lambda _req: httpx.Response(200))
+    client._http._transport = _StubTransport()
+    client.insert_rows(ch.CLICKHOUSE_FACT_TABLE, ["country"], [("US",)])
+    assert seen == [("1", "1")]
+
+    seen.clear()
+    monkeypatch.setenv("CLICKHOUSE_INSERT_MAX_THREADS", "2")
+    monkeypatch.setenv("CLICKHOUSE_INSERT_THREADS", "3")
+    client.insert_rows(ch.CLICKHOUSE_FACT_TABLE, ["country"], [("US",)])
+    assert seen == [("2", "3")]
+
+
+@pytest.mark.no_postgres
 def test_internal_ddl_and_insert_and_delete(clients, settings):
     sql = f"CREATE TABLE IF NOT EXISTS {ch.CLICKHOUSE_FACT_TABLE} (service_id String) ENGINE = Memory"
     assert (

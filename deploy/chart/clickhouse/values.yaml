@@ -46,6 +46,13 @@ keeper:
       memory: 2Gi
 
 config:
+  backgroundPoolSize: 8
+  backgroundMergesMutationsConcurrencyRatio: 2
+  mergeTree:
+    # Keep all free-entry thresholds <= backgroundPoolSize * ratio (ClickHouse 26.9 Code 36 otherwise).
+    numberOfFreeEntriesInPoolToLowerMaxSizeOfMerge: 4
+    numberOfFreeEntriesInPoolToExecuteMutation: 10
+    numberOfFreeEntriesInPoolToExecuteOptimizeEntirePartition: 12
   replicatedDeduplicationWindow: 10000
   replicatedDeduplicationWindowSeconds: 86400
   disableSystemLogs:
@@ -67,7 +74,7 @@ config:
 # mutation_workload both default to `default`). fla_background uses max_cpu_share (not a thread-ratio cap) so an
 # I/O-waiting background query cannot stall other background work or truncate to 0 on 1-core pods.
 workloads:
-  enabled: false
+  enabled: true
   definitions: |
     CREATE RESOURCE cpu (MASTER THREAD, WORKER THREAD);
     CREATE WORKLOAD `all` SETTINGS max_concurrent_threads_ratio_to_cores = 1.5;
