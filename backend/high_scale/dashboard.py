@@ -221,17 +221,14 @@ def _unpublished_predicate(client: Any, source_id: str, domain: str, domain_para
 
 
 def _every_row_extent(src: _ExtentSource) -> str:
-    """The service's row count and first and last event, without reading its rows.
-
-    The primary key alone answers a bare count. A row of the service in the table's first hour holds its first
-    event, and one in the last hour its last; when there is none the end comes back null.
-    """
-    own = f"FROM {src.table} WHERE service_id={{service_id:String}} AND {src.ts_col}"
-    parts = f"FROM system.parts WHERE database=currentDatabase() AND table='{src.table}' AND active"
+    """The service's row count and first and last event, without scanning system.parts."""
+    in_order_asc = event_time_order("ASC") if src.ts_col == "event_timestamp" else f"{src.ts_col} ASC"
+    in_order_desc = event_time_order("DESC") if src.ts_col == "event_timestamp" else f"{src.ts_col} DESC"
+    own = f"FROM {src.table} WHERE service_id={{service_id:String}}"
     return (
-        f"(SELECT count() FROM {src.table} WHERE service_id={{service_id:String}}) AS total_rows, "
-        f"(SELECT minOrNull({src.ts_col}) {own} <= (SELECT min(min_time) {parts}) + INTERVAL 1 HOUR) AS earliest_log_at, "
-        f"(SELECT maxOrNull({src.ts_col}) {own} >= (SELECT max(max_time) {parts}) - INTERVAL 1 HOUR) AS latest_log_at"
+        f"(SELECT count() {own}) AS total_rows, "
+        f"(SELECT {src.ts_col} {own} ORDER BY {in_order_asc} LIMIT 1) AS earliest_log_at, "
+        f"(SELECT {src.ts_col} {own} ORDER BY {in_order_desc} LIMIT 1) AS latest_log_at"
     )
 
 

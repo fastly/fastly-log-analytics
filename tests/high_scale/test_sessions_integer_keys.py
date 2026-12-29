@@ -502,3 +502,222 @@ def test_rollup_is_ipv6_skips_ipv4_probe_and_survives_ingest_invalidation(
     invalidate_service_cache(svc.service_id, scope="all")
     with pytest.raises(AssertionError, match="_session_ip_form_probe_sql"):
         _page(svc, _request(), _WINDOWS["whole-second"])
+
+
+def test_rollup_sess_fence_rewritten_and_uniform_weight_drops_batch_id_chdb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    t0 = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
+    t_end = t0 + timedelta(hours=2)
+
+    class _RecordingRewriteClient:
+        def __init__(self, inner: _ChdbClient) -> None:
+            self._inner = inner
+            self.rewrite_inputs: list[tuple[str, dict[str, Any]]] = []
+            self.calls: list[str] = []
+
+        def rewrite_publication_fence(self, sql: str, params: dict[str, Any] | None = None) -> str:
+            self.rewrite_inputs.append((sql, dict(params or {})))
+            if "domain='session_gap_buckets'" in sql:
+                return "(1 = 1 /* rewritten_sess_fence */)"
+            return sql
+
+        def execute(
+            self, sql: str, params: dict[str, Any] | None = None, settings: dict[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            del settings
+            self.calls.append(sql)
+            return self._inner.execute(sql, params)
+
+    for mode in ("weighted", "unweighted", "mixed"):
+        with _isolated_chdb() as (db, _):
+            _setup_tables(db)
+            base_svc, raw_client = _make_service(db)
+            sid = f"{_SERVICE_ID}-wm-{mode}"
+            if mode == "weighted":
+                b1 = _seed_batch(
+                    db,
+                    sid,
+                    "w1",
+                    [
+                        {"ts": t0 + timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "j"},
+                        {"ts": t0 + timedelta(minutes=10), "client_ip": "198.51.100.1", "ja4": "j"},
+                    ],
+                )
+                b2 = _seed_batch(
+                    db,
+                    sid,
+                    "w2",
+                    [{"ts": t0 + timedelta(minutes=12), "client_ip": "198.51.100.1", "ja4": "j"}],
+                )
+                db.query(
+                    "ALTER TABLE request_facts UPDATE custom_fields = mapUpdate(custom_fields, map('sample_prob', '0.5')) "
+                    f"WHERE batch_id = toUUID('{b1['request']}') SETTINGS mutations_sync = 2"
+                )
+                db.query(
+                    "ALTER TABLE request_facts UPDATE custom_fields = mapUpdate(custom_fields, map('sample_prob', '0.25')) "
+                    f"WHERE batch_id = toUUID('{b2['request']}') SETTINGS mutations_sync = 2"
+                )
+                db.query(
+                    "ALTER TABLE session_gap_buckets UPDATE w_b_reqs = 4.0 "
+                    f"WHERE batch_id = toUUID('{b1['session_gap_buckets']}') SETTINGS mutations_sync = 2"
+                )
+                db.query(
+                    "ALTER TABLE session_gap_buckets UPDATE w_b_reqs = 4.0 "
+                    f"WHERE batch_id = toUUID('{b2['session_gap_buckets']}') SETTINGS mutations_sync = 2"
+                )
+            elif mode == "unweighted":
+                _seed_batch(
+                    db,
+                    sid,
+                    "u1",
+                    [{"ts": t0 + timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "j"}],
+                )
+                _seed_batch(
+                    db,
+                    sid,
+                    "u2",
+                    [{"ts": t0 + timedelta(minutes=12), "client_ip": "198.51.100.1", "ja4": "j"}],
+                )
+                db.query("ALTER TABLE session_gap_buckets UPDATE w_b_reqs = 0 WHERE 1 SETTINGS mutations_sync = 2")
+            else:
+                m1 = _seed_batch(
+                    db,
+                    sid,
+                    "m1",
+                    [{"ts": t0 + timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "j"}],
+                )
+                m2 = _seed_batch(
+                    db,
+                    sid,
+                    "m2",
+                    [{"ts": t0 + timedelta(minutes=12), "client_ip": "198.51.100.1", "ja4": "j"}],
+                )
+                db.query(
+                    "ALTER TABLE request_facts UPDATE custom_fields = mapUpdate(custom_fields, map('sample_prob', '0.5')) "
+                    f"WHERE batch_id = toUUID('{m2['request']}') SETTINGS mutations_sync = 2"
+                )
+                db.query(
+                    "ALTER TABLE session_gap_buckets UPDATE w_b_reqs = 0.0 "
+                    f"WHERE batch_id = toUUID('{m1['session_gap_buckets']}') SETTINGS mutations_sync = 2"
+                )
+                db.query(
+                    "ALTER TABLE session_gap_buckets UPDATE w_b_reqs = 2.0 "
+                    f"WHERE batch_id = toUUID('{m2['session_gap_buckets']}') SETTINGS mutations_sync = 2"
+                )
+
+            rc = _RecordingRewriteClient(raw_client)
+            svc = replace(
+                base_svc,
+                service_id=sid,
+                client=rc,
+                request_watermark=replace(base_svc.request_watermark, service_id=sid),
+            )
+            monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+            monkeypatch.setenv("FLA_ENABLE_REQUEST_FACTS_V2_READ", "0")
+            monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+            sessions._session_ip_form_cache.clear()
+            sessions._session_rollup_coverage_cache.clear()
+            sessions._session_rollup_visibility_cache.clear()
+            sessions._ja4_dict_cache.clear()
+
+            expected = _general(svc, _request(), (t0, t_end))
+            rc.calls.clear()
+            rc.rewrite_inputs.clear()
+            got = _page(svc, _request(), (t0, t_end))
+            assert got == expected, f"parity mismatch for mode={mode}"
+            assert got["sessions"][0]["req_count"] == {"weighted": 8, "unweighted": 2, "mixed": 3}[mode]
+            assert any("domain='session_gap_buckets'" in s for s, _ in rc.rewrite_inputs)
+            page_sql = next(s for s in rc.calls if "/* sessions:page */" in s)
+            assert "/* rewritten_sess_fence */" in page_sql
+            if mode == "weighted":
+                assert "sum(w_b_reqs) AS b_reqs" in page_sql
+                assert "GROUP BY gap_bucket, has_ip, client_ip, ja4, batch_id" not in page_sql
+            elif mode == "unweighted":
+                assert "toFloat64(sum(b_reqs)) AS b_reqs" in page_sql
+                assert "GROUP BY gap_bucket, has_ip, client_ip, ja4, batch_id" not in page_sql
+            else:
+                assert "GROUP BY gap_bucket, has_ip, client_ip, ja4, batch_id" in page_sql
+
+
+@pytest.mark.parametrize("analyzer", [0, 1])
+def test_two_bucket_sessions_scalar_path_matches_general_chdb(monkeypatch: pytest.MonkeyPatch, analyzer: int) -> None:
+    from dataclasses import replace
+
+    t0 = datetime(2026, 12, 23, 14, 0, tzinfo=UTC)
+    t_end = t0 + timedelta(hours=1)
+    with _isolated_chdb() as (db, _):
+        _setup_tables(db)
+        db.query(f"SET enable_analyzer = {analyzer}")
+        base_svc, raw_client = _make_service(db)
+        sid = f"{_SERVICE_ID}-2b-{analyzer}"
+        events = [
+            # Exact 1800s whole-second gap (00:00:59.900 -> 00:30:59.100): must stay merged.
+            {
+                "ts": t0 + timedelta(seconds=59, milliseconds=900),
+                "client_ip": "198.51.100.10",
+                "ja4": "g",
+                "whole_second": True,
+            },
+            {
+                "ts": t0 + timedelta(minutes=30, seconds=59, milliseconds=100),
+                "client_ip": "198.51.100.10",
+                "ja4": "g",
+                "whole_second": True,
+            },
+            # 1801s whole-second gap (00:00:59.900 -> 00:31:00.000): must split into sid 1 and 2.
+            {
+                "ts": t0 + timedelta(seconds=59, milliseconds=900),
+                "client_ip": "198.51.100.11",
+                "ja4": "g",
+                "whole_second": True,
+            },
+            {
+                "ts": t0 + timedelta(minutes=31, seconds=0, milliseconds=0),
+                "client_ip": "198.51.100.11",
+                "ja4": "g",
+                "whole_second": True,
+            },
+            # Multiple rows in bucket 0 merging into one bucket-0 aggregate + IPv6 + blank IP + bucket-1-only.
+            {"ts": t0 + timedelta(minutes=2), "client_ip": "2001:db8::9", "ja4": "v6", "whole_second": True},
+            {"ts": t0 + timedelta(minutes=10), "client_ip": "2001:db8::9", "ja4": "v6", "whole_second": True},
+            {"ts": t0 + timedelta(minutes=35), "client_ip": "2001:db8::9", "ja4": "v6", "whole_second": True},
+            {"ts": t0 + timedelta(minutes=5), "client_ip": "", "ja4": "b0", "whole_second": True},
+            {"ts": t0 + timedelta(minutes=45), "client_ip": "198.51.100.12", "ja4": "b1", "whole_second": True},
+        ]
+        _seed_batch(db, sid, "b2a", events[:5])
+        _seed_batch(db, sid, "b2b", events[5:])
+        svc = replace(
+            base_svc,
+            service_id=sid,
+            client=raw_client,
+            request_watermark=replace(base_svc.request_watermark, service_id=sid),
+        )
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+        monkeypatch.setenv("FLA_ENABLE_REQUEST_FACTS_V2_READ", "0")
+        monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+        sessions._session_ip_form_cache.clear()
+        sessions._session_rollup_coverage_cache.clear()
+        sessions._session_rollup_visibility_cache.clear()
+        sessions._ja4_dict_cache.clear()
+
+        for sort_by in ("session_start", "session_end"):
+            for sort_dir in ("asc", "desc"):
+                req = _request(sort_by, sort_dir, 1, 50)
+                expected = _general(svc, req, (t0, t_end))
+                raw_client.calls.clear()
+                got = _page(svc, req, (t0, t_end))
+                assert got == expected, (analyzer, sort_by, sort_dir)
+                page_sql = next(s for s in raw_client.calls if "/* sessions:page */" in s)
+                assert "pair_2b AS (" in page_sql
+                cte_sql = page_sql.split("pair_2b AS (", 1)[1]
+                assert "groupArray(" not in cte_sql
+                assert "arraySort(" not in cte_sql
+                assert "arrayFilter(" not in cte_sql
+                assert "ARRAY JOIN" not in cte_sql
+        merged = [r for r in got["sessions"] if r["ip"] == "198.51.100.10"]
+        split = [r for r in got["sessions"] if r["ip"] == "198.51.100.11"]
+        assert len(merged) == 1 and merged[0]["req_count"] == 2
+        assert len(split) == 2 and all(r["req_count"] == 1 for r in split)

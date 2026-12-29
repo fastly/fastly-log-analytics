@@ -541,9 +541,109 @@ def test_perf_top_dims_corrupt_sketch_triggers_unpruned_retry_chdb(
         )
         assert got == ref
         assert sum(1 for sql, _ in client.calls if "perf:top_dims */" in sql) == 2
+        q2_unweighted = next(sql for sql, _ in client.calls if "perf:top_dims */" in sql)
+        assert "latency_sk_w " not in q2_unweighted
+        assert "arraySum(latency_sk_w)" not in q2_unweighted
+        assert "arraySum(latency_sk_wf)" in q2_unweighted
         assert len(got["url"]) == 20
         assert sum(1 for r in got["url"] if r["value"].startswith("/fast/")) == 2
         assert all(r["p50_ms"] is not None for r in got["url"])
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("analyzer", [0, 1])
+def test_perf_top_dims_array_params_past_candidate_cap_and_special_chars(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, analyzer: int
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_READ", "1")
+    db = _init_chdb(tmp_path / f"perf-arr-a{analyzer}", analyzer=analyzer)
+    try:
+        start = datetime(2026, 12, 28, 13, 0, tzinfo=UTC)
+        end = start + timedelta(minutes=10)
+        bid = str(uuid4())
+        ts0 = start.strftime("%Y-%m-%d %H:%M:%S")
+        _publish(db, bid, ts0, "performance_dimensions")
+
+        special = ["/q/it's?a=1", "/b\\slash/path", "/ctrl/\nline\ttab"]
+        # 2,005 eligible URLs exceeds _MAX_PREWHERE_CANDIDATES=2000; typed Array(String) keeps pruning active.
+        urls = [*special, *(f"/u/{i}" for i in range(2002))]
+        rows_sql = []
+        for idx, url in enumerate(urls):
+            val_us = 90_000.0 if idx < 5 else 10_000.0
+            c = _centroid(val_us)
+            rows_sql.append(
+                f"('{_SVC}', toDateTime('{ts0}', 'UTC'), 'url', {hs_perf._ch_string_literal(url)}, "
+                f"6, 6, {6 * val_us!r}, {val_us!r}, {val_us!r}, {val_us!r}, {val_us!r}, {val_us!r}, "
+                f"{_ch_arr_f64([c])}, {_ch_arr_u32([6])}, 3, toUUID('{bid}'), 'visible', "
+                f"6.0, 6.0, {6 * val_us!r}, {_ch_arr_f64([6.0])})"
+            )
+        db.query(
+            "INSERT INTO performance_minute_dimensions_v2 "
+            "(service_id, bucket_start, dimension, value, requests, latency_count, latency_sum_ms, "
+            "latency_p50_ms, latency_p95_ms, latency_p99_ms, latency_min_us, latency_max_us, "
+            "latency_sk_v, latency_sk_w, semantic_version, batch_id, publication_state, "
+            "w_requests, w_latency_count, w_latency_sum_ms, latency_sk_wf) "
+            f"VALUES {', '.join(rows_sql)}"
+        )
+
+        import json
+
+        class _ArrayReqEmbedded(_RealEmbedded):
+            def __init__(self, session: Any) -> None:
+                super().__init__(session)
+                self.req_calls: list[dict[str, str]] = []
+                self.rewritten: list[str] = []
+
+            def rewrite_publication_fence(self, sql: str, _params: dict[str, Any] | None = None) -> str:
+                self.rewritten.append(sql)
+                return sql
+
+            def _request(self, _op: str, *, data: dict[str, str], settings: Any = None) -> list[dict[str, Any]]:
+                del settings
+                self.req_calls.append(dict(data))
+                bound = {k[6:]: v for k, v in data.items() if k.startswith("param_")}
+                return json.loads(str(self.db.query(data["query"], "JSON", params=bound)))["data"]
+
+        client = _ArrayReqEmbedded(db)
+        svc = make_ch_test_service(client, _SVC, b"")
+        got = hs_perf._projection_percentile_batch(
+            svc,
+            dimensions=["url", "asn"],
+            start_time=start.isoformat(),
+            end_time=end.isoformat(),
+            sort_column="p50_ms",
+            include_legacy=False,
+        )
+        ref = _unpruned_top_dims(
+            client,
+            table="performance_minute_dimensions_v2",
+            start=start,
+            end=end,
+            sort_column="p50_ms",
+        )
+        assert got == ref
+        assert len(client.req_calls) == 1
+        form = client.req_calls[0]
+        assert len(client.rewritten) == 1
+        assert "{cands_url:Array(String)}" in form["query"]
+        assert "param_cands_url" in form
+        assert "/q/it\\'s?a=1" in form["param_cands_url"]
+        assert "latency_sk_w " not in form["query"]
+        assert "arraySum(latency_sk_w)" not in form["query"]
+        # Oversized Array(String) falls back cleanly to unpruned execute().
+        monkeypatch.setattr(hs_perf, "_MAX_CAND_ARRAY_PARAM_BYTES", 32)
+        client.req_calls.clear()
+        got_big = hs_perf._projection_percentile_batch(
+            svc,
+            dimensions=["url", "asn"],
+            start_time=start.isoformat(),
+            end_time=end.isoformat(),
+            sort_column="p50_ms",
+            include_legacy=False,
+        )
+        assert got_big == ref
+        assert client.req_calls == []
     finally:
         db.close()
 

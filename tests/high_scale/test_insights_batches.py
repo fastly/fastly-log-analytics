@@ -4500,8 +4500,9 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
             query_settings=q_settings,
             bypass_history_cache=True,
         )
-        assert "GROUP BY hour_bucket, batch_id) GROUP BY hour_bucket)" in sc.hist_sql
-        assert "sum(cityHash64(batch_id) * b_rows) AS h_checksum" in sc.hist_sql
+        assert ") GROUP BY hour_bucket)" in sc.hist_sql
+        assert "GROUP BY hour_bucket, batch_id" not in sc.hist_sql
+        assert "sum(cityHash64(batch_id)) AS h_checksum" in sc.hist_sql
         assert sc.hist_settings[0].get("optimize_aggregation_in_order") == "1"
         assert sc.hist_settings[0].get("max_threads") == expected_mt
 

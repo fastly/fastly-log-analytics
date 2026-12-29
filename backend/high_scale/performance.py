@@ -26,6 +26,7 @@ from backend.core.cache_state import classify as classify_cache_state
 from backend.core.catalog import VALID_NAME_RE
 from backend.core.clickhouse.client import has_non_publication_subquery
 from backend.core.clickhouse.constants import (
+    _PARAM_NAME,
     REQUEST_FACTS_V2_TABLE,
     VALUE_SUMMARY_TABLE,
     performance_dimensions_read_table,
@@ -33,6 +34,7 @@ from backend.core.clickhouse.constants import (
     request_facts_read_table,
     value_rollup_read_enabled,
 )
+from backend.core.clickhouse.params import _parameter
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     _FIELD_DIMENSIONS,
@@ -1629,6 +1631,8 @@ def _inline_legacy_dim_spans(
 
 
 _MAX_PREWHERE_CANDIDATES = 2000
+# Stay below ClickHouse Poco's 128 KiB HTML form field limit when sending Array(String) params.
+_MAX_CAND_ARRAY_PARAM_BYTES = 110_000
 _CENTROID_UP_BOUND = 1.02
 _CENTROID_DN_BOUND = 0.98
 _SORT_QUANTILE_SPECS: dict[str, tuple[str, float, int]] = {
@@ -1651,9 +1655,23 @@ def _ch_string_literal(value: str) -> str:
     )
 
 
-def _cand_dim_value_clause(dim_col: str, val_col: str, cand_by_dim: dict[str, list[str]]) -> str:
+def _ch_string_array_param(values: Sequence[str]) -> str:
+    return "[" + ",".join(_ch_string_literal(v) for v in values) + "]"
+
+
+def _cand_dim_value_clause(
+    dim_col: str,
+    val_col: str,
+    cand_by_dim: dict[str, list[str]],
+    *,
+    use_array_params: bool = False,
+) -> str:
     arms = [
-        f"({dim_col} = '{d}' AND {val_col} IN ({', '.join(_ch_string_literal(v) for v in vals)}))"
+        (
+            f"({dim_col} = '{d}' AND {val_col} IN {{cands_{d}:Array(String)}})"
+            if use_array_params
+            else f"({dim_col} = '{d}' AND {val_col} IN ({', '.join(_ch_string_literal(v) for v in vals)}))"
+        )
         for d, vals in cand_by_dim.items()
         if vals
     ]
@@ -1894,11 +1912,15 @@ def _projection_percentile_batch(
         "dimension, value, "
         f"{_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_cnt')}, "
         f"{sum_expr} AS g_lat_sum, "
+        f"toUInt64(semantic_version < {DIMENSIONS_SEMANTIC_VERSION}) AS is_v2, "
+        f"toUInt64(semantic_version >= {DIMENSIONS_SEMANTIC_VERSION} "
+        "AND w_latency_count != toFloat64(latency_count)) AS is_weighted, "
         f"latency_min_us, latency_max_us, {missing_bounds_expr}{row_ub_proj}{row_lb_proj}"
     )
     if active_plan is not None:
         hourly_q1_cols = (
             "dimension, value, latency_count AS g_lat_cnt, latency_sum_ms AS g_lat_sum, "
+            "toUInt64(0) AS is_v2, toUInt64(0) AS is_weighted, "
             f"latency_min_us, latency_max_us, {hourly_missing_bounds_expr}{row_ub_hourly}{row_lb_hourly}"
         )
         stage_proj_q1 = _perf_dim_union_sql(
@@ -1933,7 +1955,8 @@ def _projection_percentile_batch(
         )
         edge_leg_q1 = (
             "SELECT out_dim AS dimension, out_val AS value, cnt AS g_lat_cnt, "
-            "toNullable(sum_us) AS g_lat_sum, toNullable(min_us) AS latency_min_us, "
+            "toNullable(sum_us) AS g_lat_sum, toUInt64(0) AS is_v2, toUInt64(0) AS is_weighted, "
+            "toNullable(min_us) AS latency_min_us, "
             f"toNullable(max_us) AS latency_max_us, toUInt64(0) AS missing_bounds{row_ub_edge}{row_lb_edge} "
             "FROM ("
             f"  SELECT multiIf({edge_dim_arms}, '') AS out_dim, multiIf({edge_val_arms}, '') AS out_val, "
@@ -1964,6 +1987,7 @@ def _projection_percentile_batch(
         q1_final = (
             "SELECT dimension, ranked.value AS value, ranked.req_count AS req_count, "
             "ranked.sum_us AS sum_us, ranked.min_us AS min_us, ranked.max_us AS max_us, "
+            "ranked.v2_rows AS v2_rows, ranked.weighted_rows AS weighted_rows, "
             f"ranked.missing_bounds AS missing_bounds{ranked_bound_cols}, "
             "leg.legacy_rows AS legacy_rows, leg.legacy_lo_map AS legacy_lo_map, leg.legacy_hi_map AS legacy_hi_map "
             "FROM ranked FULL OUTER JOIN leg USING (dimension)"
@@ -1976,7 +2000,10 @@ def _projection_percentile_batch(
         )
     else:
         leg_cte = ""
-        q1_final = f"SELECT dimension, value, req_count, sum_us, min_us, max_us, missing_bounds{bound_cols} FROM ranked"
+        q1_final = (
+            "SELECT dimension, value, req_count, sum_us, min_us, max_us, v2_rows, weighted_rows, "
+            f"missing_bounds{bound_cols} FROM ranked"
+        )
         q2_final = "SELECT dimension, value, req_count, avg_ms, p50_ms, p95_ms, p99_ms FROM ranked "
 
     q1_sql = (
@@ -1987,6 +2014,8 @@ def _projection_percentile_batch(
         "  sum(g_lat_sum) AS sum_us, "
         "  min(latency_min_us) AS min_us, "
         "  max(latency_max_us) AS max_us, "
+        "  sum(is_v2) AS v2_rows, "
+        "  sum(is_weighted) AS weighted_rows, "
         f"  sum(missing_bounds) AS missing_bounds{bound_aggs} "
         f"  FROM {stage_q1_source} GROUP BY dimension, value "
         f"  HAVING req_count > {min_reqs_expr}"
@@ -2017,8 +2046,35 @@ def _projection_percentile_batch(
                     )
         return grouped_empty
 
-    total_kept = sum(len(kept_by_dim[d]) for d in dimensions)
-    active_cands: dict[str, list[str]] | None = kept_by_dim if total_kept <= _MAX_PREWHERE_CANDIDATES else None
+    has_v2_rows = any("v2_rows" not in r or int(r.get("v2_rows") or 0) > 0 for r in cand_rows)
+    has_weighted_rows = any("weighted_rows" not in r or int(r.get("weighted_rows") or 0) > 0 for r in cand_rows)
+    s2_sk_wf_sql = (
+        _gated_sk_wf_expr("latency", DIMENSIONS_SEMANTIC_VERSION, alias="latency_sk_wf")
+        if has_v2_rows
+        else "latency_sk_wf"
+    )
+    # Only skip reading latency_sk_w when every eligible row is unweighted v3; weighted rows still need raw counts.
+    s2_raw_sk_w_sum_sql = (
+        "toUInt64(arraySum(latency_sk_w)) AS raw_sk_w_sum"
+        if has_v2_rows or has_weighted_rows
+        else "toUInt64(arraySum(latency_sk_wf)) AS raw_sk_w_sum"
+    )
+
+    request_fn = getattr(service.client, "_request", None)
+    rewrite_fence_fn = getattr(service.client, "rewrite_publication_fence", None)
+    can_use_array_params = callable(request_fn) and callable(rewrite_fence_fn)
+    cand_array_params: dict[str, str] = {}
+    if can_use_array_params:
+        cand_array_params = {f"cands_{d}": _ch_string_array_param(vals) for d, vals in kept_by_dim.items() if vals}
+        active_cands: dict[str, list[str]] | None = (
+            kept_by_dim
+            if cand_array_params
+            and all(len(v.encode("utf-8")) <= _MAX_CAND_ARRAY_PARAM_BYTES for v in cand_array_params.values())
+            else None
+        )
+    else:
+        total_kept = sum(len(kept_by_dim[d]) for d in dimensions)
+        active_cands = kept_by_dim if total_kept <= _MAX_PREWHERE_CANDIDATES else None
     bounds_cte = f"CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds, " if edges else ""
     p50_expr = _hist_nearest_rank_q_us_sql("0.5", "q_arr[1]")
     p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
@@ -2027,7 +2083,12 @@ def _projection_percentile_batch(
     def _run_stage2(
         target_dims: list[str], cand_filter: dict[str, list[str]] | None
     ) -> dict[str, list[dict[str, Any]]]:
-        cand_sql = _cand_dim_value_clause("dimension", "value", cand_filter) if cand_filter is not None else ""
+        use_arr = cand_filter is not None and can_use_array_params
+        cand_sql = (
+            _cand_dim_value_clause("dimension", "value", cand_filter, use_array_params=use_arr)
+            if cand_filter is not None
+            else ""
+        )
         s2_prewhere = f"{proj_prewhere} AND {cand_sql}" if cand_sql else proj_prewhere
         s2_minute_cols = (
             "dimension, value, latency_count AS raw_lat_cnt, "
@@ -2035,8 +2096,8 @@ def _projection_percentile_batch(
             f"{_gated_col_expr('latency_sum_ms', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_sum', is_float=True)}, "
             "latency_min_us, latency_max_us, "
             f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, "
-            f"{_gated_sk_wf_expr('latency', DIMENSIONS_SEMANTIC_VERSION, alias='latency_sk_wf')}, "
-            "toUInt64(arraySum(latency_sk_w)) AS raw_sk_w_sum"
+            f"{s2_sk_wf_sql}, "
+            f"{s2_raw_sk_w_sum_sql}"
         )
         if active_plan is not None:
             s2_h_pre = f"{h_prewhere_base} AND {cand_sql}" if cand_sql else h_prewhere_base
@@ -2062,7 +2123,10 @@ def _projection_percentile_batch(
         if edges:
             edge_having = "out_dim != '' AND out_val != ''"
             if cand_filter is not None:
-                edge_having = f"{edge_having} AND {_cand_dim_value_clause('out_dim', 'out_val', cand_filter)}"
+                edge_having = (
+                    f"{edge_having} AND "
+                    f"{_cand_dim_value_clause('out_dim', 'out_val', cand_filter, use_array_params=use_arr)}"
+                )
             edge_leg = (
                 "SELECT out_dim AS dimension, out_val AS value, raw_cnt AS raw_lat_cnt, "
                 "cnt AS g_lat_cnt, toNullable(sum_us) AS g_lat_sum, toNullable(min_us) AS latency_min_us, "
@@ -2114,7 +2178,20 @@ def _projection_percentile_batch(
             f"{q2_final}"
             f"ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr}"
         )
-        rows_out = service.client.execute(sql, params)
+        if use_arr and callable(request_fn) and callable(rewrite_fence_fn):
+            rewritten_sql = rewrite_fence_fn(sql, params)
+            form: dict[str, str] = {"query": rewritten_sql}
+            for name, value in params.items():
+                if not isinstance(name, str) or not _PARAM_NAME.fullmatch(name):
+                    raise ValueError("invalid ClickHouse parameter name")
+                form[f"param_{name}"] = _parameter(value)
+            for name, encoded in cand_array_params.items():
+                if not _PARAM_NAME.fullmatch(name):
+                    raise ValueError("invalid ClickHouse parameter name")
+                form[f"param_{name}"] = encoded
+            rows_out = request_fn("execute", data=form, settings=None) or []
+        else:
+            rows_out = service.client.execute(sql, params)
         grouped_out: dict[str, list[dict[str, Any]]] = {d: [] for d in target_dims}
         for row in rows_out:
             dim = str(row.get("dimension") or "")
