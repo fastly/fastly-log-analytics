@@ -367,12 +367,16 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "uniqCombinedState(client_ip) AS ip_state" in sql_min
     assert "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals" in sql_min
     assert "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals" in sql_min
-    assert "has(['google'], ref_stem)" in sql_min
+    assert "['_ua_stem', '_ref_dom']" not in sql_min
+    assert "_ua_stem IN ['google']" in sql_min
+    assert "_ref_dom IN ['google']" in sql_min
+    assert "has(['google']" not in sql_min
     assert "multiSearchAnyCaseInsensitive(custom_fields['ua']," in sql_min
     min_pre, min_where = sql_min.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
     assert "client_ip != ''" in min_where
     assert "batch_id" not in min_pre
-    assert "multiSearchAny(ref_stem," not in sql_min
+    assert "multiSearchAny(_ua_stem," not in sql_min
+    assert "multiSearchAny(_ref_dom," not in sql_min
     assert "arrayStringConcat(" not in sql_min
 
     sql_full = crawler_disparity_referrals_sql(
@@ -397,12 +401,15 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "replaceRegexpOne" not in sql_full
     assert "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals" in sql_full
     assert "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals" in sql_full
-    assert "multiSearchAny(ref_stem, JSONExtract({cb3:String}, 'Array(String)'))" in sql_full
+    assert "multiSearchAny(_ua_stem, JSONExtract({cb3:String}, 'Array(String)'))" in sql_full
+    assert "multiSearchAny(_ref_dom, JSONExtract({cb3:String}, 'Array(String)'))" in sql_full
     assert "arrayMax(arrayMap(bs -> length(bs), JSONExtract({cb3:String}, 'Array(String)')))" in sql_full
     assert "arrayStringConcat(JSONExtract({cb3:String}, 'Array(String)'), char(0))" in sql_full
-    assert "(_ref != '' AND _ref != '-')" in sql_full
-    assert "has(JSONExtract({cc3:String}, 'Array(String)'), translate(ref_stem, 'aeiou', ''))" in sql_full
-    assert "translate(ref_stem, 'aeiou', '')" in sql_full
+    assert "_ref != '' AND _ref != '-'" in sql_full
+    assert "translate(_ua_stem, 'aeiou', '') IN JSONExtract({cc3:String}, 'Array(String)')" in sql_full
+    assert "translate(_ref_dom, 'aeiou', '') IN JSONExtract({cc3:String}, 'Array(String)')" in sql_full
+    assert "has(" not in sql_full
+    assert "if(_ua_stem != '', _ua_stem, _ref_dom) AS ref_stem" in sql_full
     assert "cutWWW(" not in sql_min
     assert "cutWWW(" not in sql_full
     assert "splitByChar(" not in sql_min
@@ -426,8 +433,10 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     )
     assert "arrayMax(" not in sql_precomputed
     assert "arrayStringConcat(" not in sql_precomputed
-    assert "length(ref_stem) <= {max_bot_len:UInt32}" in sql_precomputed
-    assert "position({concat_bots:String}, ref_stem) > 0" in sql_precomputed
+    assert "length(_ua_stem) <= {max_bot_len:UInt32}" in sql_precomputed
+    assert "length(_ref_dom) <= {max_bot_len:UInt32}" in sql_precomputed
+    assert "position({concat_bots:String}, _ua_stem) > 0" in sql_precomputed
+    assert "position({concat_bots:String}, _ref_dom) > 0" in sql_precomputed
     assert "isNotNull(client_ip)" in sql_precomputed.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[1]
 
 

@@ -6037,7 +6037,9 @@ def test_r28_fingerprint_spread_baseline_raw_ip_hash_and_u16_keys_chdb_parity(
     assert "ARRAY JOIN" not in v2_sql
     assert "GROUP BY GROUPING SETS ((fp_k), (c_k))" in v2_sql
     assert v2_sql.startswith("/* insight:batch_fingerprint_spread_baseline */ WITH ")
-    assert "if(_is_res, `_cf_asn`, NULL) AS _res_asn" in v2_sql
+    assert "if(_is_res, `_cf_asn`, NULL)" not in v2_sql
+    assert "`_cf_asn` AS _res_asn" in v2_sql
+    assert "uniqCombinedMergeIf(asn_st, _is_res)" in v2_sql
     assert "fp_k = {cand_res_fp_0:UInt16}" in v2_sql
     for pname in v2_params:
         assert v2_sql.count(pname) == 1, pname

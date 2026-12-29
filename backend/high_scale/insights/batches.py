@@ -5914,6 +5914,43 @@ def _build_fingerprint_spread_baseline(
             res_guard = f"fp_k IN {res_in} AND {p_type_col} != 'hosting'"
         else:
             res_guard = f"fp_k > 0 AND {p_type_col} != 'hosting'"
+    else:
+        res_guard = ""
+
+    if len(fp_cands) * len(cipher_cands) <= 64:
+        if use_res_cols:
+            sql = (
+                f"/* insight:batch_fingerprint_spread_baseline */ WITH {fp_keys_sql} AS _fp_keys, {c_keys_sql} AS _c_keys "
+                "SELECT grouping(fp_k) AS g_fp, grouping(c_k) AS g_cipher, "
+                "if(grouping(fp_k) = 0, _fp_keys[fp_k], '') AS fp_val, "
+                "if(grouping(c_k) = 0, _c_keys[c_k], '') AS tls_ciphers_sha, "
+                "uniqCombinedMerge(ip_st) AS b_ips, "
+                "if(grouping(fp_k) = 0, uniqCombinedMergeIf(ip_st, _is_res), toUInt64(0)) AS res_b_ips, "
+                "if(grouping(fp_k) = 0, uniqCombinedMergeIf(asn_st, _is_res), toUInt64(0)) AS res_b_asns "
+                "FROM ("
+                "SELECT fp_k, c_k, _is_res, "
+                "uniqCombinedState(ip_h) AS ip_st, uniqCombinedState(_res_asn) AS asn_st "
+                f"FROM (SELECT fp_k, c_k, {ip_hash_expr} AS ip_h, ({res_guard}) AS _is_res, {raw_asn_col} AS _res_asn "
+                f"{base_from}) GROUP BY fp_k, c_k, _is_res"
+                ") GROUP BY GROUPING SETS ((fp_k), (c_k)) "
+                "HAVING (grouping(fp_k) = 0 AND fp_k != 0) OR (grouping(c_k) = 0 AND c_k != 0)"
+            )
+        else:
+            sql = (
+                f"/* insight:batch_fingerprint_spread_baseline */ WITH {fp_keys_sql} AS _fp_keys, {c_keys_sql} AS _c_keys "
+                "SELECT grouping(fp_k) AS g_fp, grouping(c_k) AS g_cipher, "
+                "if(grouping(fp_k) = 0, _fp_keys[fp_k], '') AS fp_val, "
+                "if(grouping(c_k) = 0, _c_keys[c_k], '') AS tls_ciphers_sha, "
+                "uniqCombinedMerge(ip_st) AS b_ips "
+                "FROM ("
+                "SELECT fp_k, c_k, uniqCombinedState(ip_h) AS ip_st "
+                f"FROM (SELECT fp_k, c_k, {ip_hash_expr} AS ip_h {base_from}) GROUP BY fp_k, c_k"
+                ") GROUP BY GROUPING SETS ((fp_k), (c_k)) "
+                "HAVING (grouping(fp_k) = 0 AND fp_k != 0) OR (grouping(c_k) = 0 AND c_k != 0)"
+            )
+        return sql, params
+
+    if use_res_cols:
         res_inner_cols = f", ({res_guard}) AS _is_res, if(_is_res, {raw_asn_col}, NULL) AS _res_asn"
         res_outer_sel = (
             ", if(grouping(fp_k) = 0, uniqCombinedIf(ip_h, _is_res), toUInt64(0)) AS res_b_ips"

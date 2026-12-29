@@ -940,7 +940,7 @@ def test_evaluator_dispatches_url_perf_baseline_origin_perf_urls_and_skips_empty
     assert "batch_origin_perf_urls" in seen_spike
 
 
-def test_fingerprint_spread_baseline_single_stage_grouping_sets() -> None:
+def test_fingerprint_spread_baseline_inner_group_and_large_fallback() -> None:
     b_start = datetime(2026, 12, 29, 9, 0, tzinfo=UTC)
     w_start = datetime(2026, 12, 29, 11, 0, tzinfo=UTC)
     spec = batches._build_fingerprint_spread_baseline(
@@ -955,7 +955,39 @@ def test_fingerprint_spread_baseline_single_stage_grouping_sets() -> None:
     )
     assert spec is not None
     sql, _ = spec
-    assert "GROUP BY fp_k, c_k" not in sql
-    assert "uniqCombinedState" not in sql
-    assert "uniqCombinedMerge" not in sql
+    assert "GROUP BY fp_k, c_k, _is_res" in sql
+    assert "uniqCombinedState(ip_h) AS ip_st" in sql
+    assert "uniqCombinedState(_res_asn) AS asn_st" in sql
+    assert "uniqCombinedMergeIf(ip_st, _is_res)" in sql
+    assert "uniqCombinedMergeIf(asn_st, _is_res)" in sql
     assert "GROUP BY GROUPING SETS ((fp_k), (c_k))" in sql
+
+    no_res_spec = batches._build_fingerprint_spread_baseline(
+        {"botnet_grouping", "cipher_spread"},
+        [],
+        {"fp": ["fp1"], "cipher": ["c1"], "res_fp": []},
+        present=set(ALL_FIELDS),
+        filter_clause="",
+        baseline_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    )
+    assert no_res_spec is not None
+    assert "GROUP BY fp_k, c_k)" in no_res_spec[0]
+    assert "uniqCombinedState(ip_h) AS ip_st" in no_res_spec[0]
+    assert "uniqCombinedMerge(ip_st) AS b_ips" in no_res_spec[0]
+
+    large_spec = batches._build_fingerprint_spread_baseline(
+        {"botnet_grouping", "cipher_spread", "residential_fingerprint_dispersion"},
+        [],
+        {"fp": [f"fp{i}" for i in range(9)], "cipher": [f"c{i}" for i in range(8)], "res_fp": ["fp0"]},
+        present=set(ALL_FIELDS),
+        filter_clause="",
+        baseline_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    )
+    assert large_spec is not None
+    assert "GROUP BY fp_k, c_k" not in large_spec[0]
+    assert "uniqCombinedState" not in large_spec[0]
+    assert "GROUP BY GROUPING SETS ((fp_k), (c_k))" in large_spec[0]
