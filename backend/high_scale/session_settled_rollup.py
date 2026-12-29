@@ -947,10 +947,22 @@ def read_settled_session_buckets(
     service_id: str,
     start: datetime,
     end: datetime,
+    *,
+    buckets: Sequence[datetime] | None = None,
 ) -> dict[int, SettledSessionBucketMarker]:
-    """Read clean settled 30-minute bucket markers in ``[start, end)``; fail closed to ``{}`` on any error."""
-    if start >= end:
-        return {}
+    """Read clean settled 30-minute bucket markers in ``[start, end)`` or explicit ``buckets``; fail closed to ``{}``."""
+    if buckets is not None:
+        unique_buckets = sorted({_bucket_utc(b) for b in buckets})
+        if not unique_buckets:
+            return {}
+        bucket_lits = ", ".join(f"toDateTime({int(b.timestamp())}, 'UTC')" for b in unique_buckets)
+        time_pred = f"AND gap_bucket IN ({bucket_lits})"
+        params: dict[str, Any] = {"service_id": service_id}
+    else:
+        if start >= end:
+            return {}
+        time_pred = "AND gap_bucket >= {start:DateTime64(3)}\n                AND gap_bucket < {end:DateTime64(3)}"
+        params = {"service_id": service_id, "start": start, "end": end}
     try:
         rows = (
             client.execute(
@@ -974,8 +986,7 @@ def read_settled_session_buckets(
                 "argMax(built_at, generation) AS built_at "
                 f"FROM {SESSION_SETTLED_MARKER_TABLE} "
                 "WHERE service_id={service_id:String} "
-                "AND gap_bucket >= {start:DateTime64(3)} "
-                "AND gap_bucket < {end:DateTime64(3)} "
+                f"{time_pred} "
                 "GROUP BY service_id, gap_bucket "
                 "HAVING latest_generation > 0"
                 ") AS m "
@@ -983,13 +994,12 @@ def read_settled_session_buckets(
                 "SELECT service_id, gap_bucket, max(dirty_at) AS latest_dirty_at "
                 f"FROM {SESSION_SETTLED_DIRTY_TABLE} "
                 "WHERE service_id={service_id:String} "
-                "AND gap_bucket >= {start:DateTime64(3)} "
-                "AND gap_bucket < {end:DateTime64(3)} "
+                f"{time_pred} "
                 "GROUP BY service_id, gap_bucket"
                 ") AS d "
                 "ON m.service_id = d.service_id AND m.gap_bucket = d.gap_bucket "
                 "WHERE ifNull(d.latest_dirty_at, toUInt64(0)) < m.built_at",
-                {"service_id": service_id, "start": start, "end": end},
+                params,
             )
             or []
         )

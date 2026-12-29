@@ -7,6 +7,7 @@ import ipaddress
 import logging
 import sys
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -44,6 +45,7 @@ from backend.high_scale._common import (
 )
 from backend.high_scale.session_settled_rollup import (
     SettledSessionBucketJoin,
+    SettledSessionBucketMarker,
     read_settled_session_bucket_joins,
     read_settled_session_buckets,
     split_settled_session_spans,
@@ -345,6 +347,9 @@ def _subtract_30m_buckets(
     return tuple(out)
 
 
+_SettledSnapshot = tuple[int, int, Mapping[int, SettledSessionBucketMarker]]
+
+
 def _fetch_session_rollup_coverage(
     service: HighScaleService,
     int_start: datetime,
@@ -352,6 +357,8 @@ def _fetch_session_rollup_coverage(
     *,
     include_settled: bool,
     return_weight_mode: bool = False,
+    settled_bounds: tuple[datetime, datetime] | None = None,
+    return_settled_snapshot: bool = False,
 ) -> Any:
     vis_key = (
         service.service_id,
@@ -370,23 +377,33 @@ def _fetch_session_rollup_coverage(
         if cached_cov is _COV_MISS:
             return None
         if cached_cov is not None:
-            return cached_cov if return_weight_mode else cached_cov[0]
+            packed = cached_cov if return_weight_mode else cached_cov[0]
+            return (packed, None) if return_settled_snapshot else packed
     elif cached_vis is True:
         cached_cov = _session_rollup_coverage_cache.get(cov_key)
         if cached_cov is _COV_MISS:
             return None
         if cached_cov is not None:
-            return cached_cov if return_weight_mode else cached_cov[0]
+            packed = cached_cov if return_weight_mode else cached_cov[0]
+            return (packed, None) if return_settled_snapshot else packed
 
-    def _fetch() -> Any:
+    def _fetch() -> tuple[Any, _SettledSnapshot | None]:
         inner_vis = _session_rollup_visibility_cache.get(vis_key)
+        settled_snapshot: _SettledSnapshot | None = None
         if include_settled:
             inner_cov = _session_rollup_coverage_cache.get(cov_key)
             if inner_cov is _COV_MISS:
-                return None
+                return None, None
             if inner_cov is not None:
-                return inner_cov
-            settled_map = read_settled_session_buckets(service.client, service.service_id, int_start, int_end)
+                return inner_cov, None
+            if settled_bounds is not None:
+                q_start = min(ensure_utc(int_start), ensure_utc(settled_bounds[0]))
+                q_end = max(ensure_utc(int_end), ensure_utc(settled_bounds[1]))
+            else:
+                q_start = ensure_utc(int_start)
+                q_end = ensure_utc(int_end)
+            settled_map = read_settled_session_buckets(service.client, service.service_id, q_start, q_end)
+            settled_snapshot = (int(q_start.timestamp()), int(q_end.timestamp()), settled_map)
             settled_pairs, unsettled_spans = split_settled_session_spans(int_start, int_end, settled_map)
             nonzero_settled = tuple((b, settled_map[b]) for b, _ in settled_pairs if settled_map[b].source_requests > 0)
         else:
@@ -395,13 +412,13 @@ def _fetch_session_rollup_coverage(
             nonzero_settled = ()
         if not settled_pairs and inner_vis is False:
             _log_session_rollup(service.service_id, "unfenced_cached", int_start, int_end)
-            return None
+            return None, settled_snapshot
         if not include_settled and inner_vis is True:
             inner_cov = _session_rollup_coverage_cache.get(cov_key)
             if inner_cov is _COV_MISS:
-                return None
+                return None, None
             if inner_cov is not None:
-                return inner_cov
+                return inner_cov, None
         has_live = bool(unsettled_spans)
         include_visibility = has_live and inner_vis is None
         sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets")
@@ -516,7 +533,7 @@ def _fetch_session_rollup_coverage(
         if not cov_rows:
             _log_session_rollup(service.service_id, "empty_coverage", int_start, int_end)
             _session_rollup_coverage_cache[cov_key] = _COV_MISS
-            return None
+            return None, settled_snapshot
         cov = cov_rows[0]
         s_unfenced = int(cov.get("s_unfenced") or 0) if include_visibility else 0
         covered_buckets = int(cov.get("covered_buckets") or 0)
@@ -533,7 +550,7 @@ def _fetch_session_rollup_coverage(
                 if not settled_pairs and (covered_buckets <= 0 or sess_reqs <= 0):
                     _session_rollup_visibility_cache[vis_key] = False
                     _log_session_rollup(service.service_id, "unfenced_rows", int_start, int_end, s_unfenced=s_unfenced)
-                    return None
+                    return None, settled_snapshot
                 _session_rollup_visibility_cache.pop(vis_key, None)
         if covered_buckets <= 0 or sess_reqs <= 0:
             _log_session_rollup(
@@ -550,7 +567,7 @@ def _fetch_session_rollup_coverage(
             )
             if s_unfenced == 0:
                 _session_rollup_coverage_cache[cov_key] = _COV_MISS
-            return None
+            return None, settled_snapshot
         parsed = _parse_session_gap_buckets(cov, int_start, int_end)
         if parsed is None:
             _log_session_rollup(
@@ -567,7 +584,7 @@ def _fetch_session_rollup_coverage(
             )
             if s_unfenced == 0:
                 _session_rollup_coverage_cache[cov_key] = _COV_MISS
-            return None
+            return None, settled_snapshot
         gap_buckets, gap_spans = parsed
         if gap_buckets or s_unfenced > 0:
             _log_session_rollup(
@@ -603,12 +620,14 @@ def _fetch_session_rollup_coverage(
         packed = (value, weight_mode)
         if s_unfenced == 0:
             _session_rollup_coverage_cache[cov_key] = packed
-        return packed
+        return packed, settled_snapshot
 
-    result, _ = coalesce(f"hs_sess_cov:{cov_key}", _fetch)
-    if result is None:
+    raw_result, _ = coalesce(f"hs_sess_cov:{cov_key}", _fetch)
+    packed, settled_snapshot = raw_result
+    if packed is None:
         return None
-    return result if return_weight_mode else result[0]
+    out = packed if return_weight_mode else packed[0]
+    return (out, settled_snapshot) if return_settled_snapshot else out
 
 
 def _session_rollup_coverage(
@@ -2863,6 +2882,7 @@ def _compute_boundary_total_sessions(
     table: str,
     req_ts_sql: str,
     is_real_ch: bool,
+    settled_snapshot: _SettledSnapshot | None = None,
 ) -> int:
     rows_by_bucket_gen: dict[tuple[int, int], tuple[int, int]] = {}
     cont_by_edge: dict[tuple[int, int, int], int] = {}
@@ -2910,15 +2930,39 @@ def _compute_boundary_total_sessions(
     edge_clip_preds: dict[int, str] = {}
     empty_edge_idxs: set[int] = set()
 
+    edge_infos: list[tuple[int, str, int, int]] = []
     for idx in need_slot_idxs:
         edge_info = _partial_edge_info(slots, idx)
         if edge_info is None:
             continue
         side, bucket_s, bound_ms = edge_info
-        b_start = datetime.fromtimestamp(bucket_s, tz=UTC)
-        b_end = b_start + timedelta(seconds=_GAP_BUCKET_SECONDS)
-        settled_edge = read_settled_session_buckets(service.client, service.service_id, b_start, b_end)
-        marker = settled_edge.get(bucket_s)
+        edge_infos.append((idx, side, bucket_s, bound_ms))
+
+    edge_markers: dict[int, SettledSessionBucketMarker] = {}
+    uncovered_buckets: list[datetime] = []
+    snap_s, snap_e, snap_map = settled_snapshot if settled_snapshot is not None else (0, 0, {})
+    for _idx, _side, bucket_s, _bound_ms in edge_infos:
+        if settled_snapshot is not None and snap_s <= bucket_s < snap_e:
+            marker = snap_map.get(bucket_s)
+            if marker is not None:
+                edge_markers[bucket_s] = marker
+        else:
+            uncovered_buckets.append(datetime.fromtimestamp(bucket_s, tz=UTC))
+
+    if uncovered_buckets:
+        uncovered_dts = sorted(set(uncovered_buckets))
+        edge_markers.update(
+            read_settled_session_buckets(
+                service.client,
+                service.service_id,
+                uncovered_dts[0],
+                uncovered_dts[-1] + timedelta(seconds=_GAP_BUCKET_SECONDS),
+                buckets=uncovered_dts,
+            )
+        )
+
+    for idx, side, bucket_s, bound_ms in edge_infos:
+        marker = edge_markers.get(bucket_s)
         if marker is not None and marker.generation > 0:
             if marker.source_rows == 0 and marker.source_requests == 0:
                 empty_edge_idxs.add(idx)
@@ -2930,6 +2974,8 @@ def _compute_boundary_total_sessions(
                 f"b_max_ms >= toInt64({bound_ms})" if side == "leading" else f"b_min_ms < toInt64({bound_ms})"
             )
             continue
+        b_start = datetime.fromtimestamp(bucket_s, tz=UTC)
+        b_end = b_start + timedelta(seconds=_GAP_BUCKET_SECONDS)
         live_cov = _fetch_session_rollup_coverage(service, b_start, b_end, include_settled=False)
         if live_cov is not None and not live_cov[0]:
             resolved_kinds[idx] = "live"
@@ -3268,6 +3314,7 @@ def _try_suffix_sessions_page(
     end_dt: datetime,
     rollup_outer_select: str,
     use_rollup_ja4: bool,
+    settled_snapshot: _SettledSnapshot | None = None,
 ) -> tuple[list[dict[str, Any]], int] | None:
     need = offset + limit
     if need <= 0:
@@ -3343,7 +3390,13 @@ def _try_suffix_sessions_page(
             )
             if complete:
                 total = _compute_boundary_total_sessions(
-                    service, slots, joins_map, table=table, req_ts_sql=req_ts_sql, is_real_ch=is_real_ch
+                    service,
+                    slots,
+                    joins_map,
+                    table=table,
+                    req_ts_sql=req_ts_sql,
+                    is_real_ch=is_real_ch,
+                    settled_snapshot=settled_snapshot,
                 )
                 return tail_rows[offset:need], total
         else:
@@ -3363,7 +3416,13 @@ def _try_suffix_sessions_page(
                     ):
                         return None
                 total = _compute_boundary_total_sessions(
-                    service, slots, joins_map, table=table, req_ts_sql=req_ts_sql, is_real_ch=is_real_ch
+                    service,
+                    slots,
+                    joins_map,
+                    table=table,
+                    req_ts_sql=req_ts_sql,
+                    is_real_ch=is_real_ch,
+                    settled_snapshot=settled_snapshot,
                 )
                 return page_rows, total
 
@@ -3624,12 +3683,33 @@ def sessions_endpoint(
 
                 def _try_rollup_page() -> list[Any] | None:
                     nonlocal used_session_rollup, boundary_total, count_cte, count_params
+                    start_utc = ensure_utc(start_dt)
+                    end_utc = ensure_utc(end_dt)
+                    settled_start = (
+                        int_start - timedelta(seconds=_GAP_BUCKET_SECONDS)
+                        if start_utc < int_start and start_utc.microsecond % 1000 == 0
+                        else int_start
+                    )
+                    settled_end = (
+                        int_end + timedelta(seconds=_GAP_BUCKET_SECONDS)
+                        if int_end < end_utc and end_utc.microsecond % 1000 == 0
+                        else int_end
+                    )
+                    settled_bounds = (
+                        (settled_start, settled_end) if settled_start != int_start or settled_end != int_end else None
+                    )
                     cov_result = _fetch_session_rollup_coverage(
-                        service, int_start, int_end, include_settled=True, return_weight_mode=True
+                        service,
+                        int_start,
+                        int_end,
+                        include_settled=True,
+                        return_weight_mode=True,
+                        settled_bounds=settled_bounds,
+                        return_settled_snapshot=True,
                     )
                     if cov_result is None:
                         return None
-                    coverage, live_weight_mode = cov_result
+                    (coverage, live_weight_mode), settled_snapshot = cov_result
                     gap_buckets, gap_spans, settled_pairs, unsettled_spans = coverage
                     slots = _build_session_slots(
                         start_dt, end_dt, int_start, int_end, gap_buckets, settled_pairs, unsettled_spans
@@ -3669,6 +3749,7 @@ def sessions_endpoint(
                             end_dt=end_dt,
                             rollup_outer_select=rollup_outer_select_no_total,
                             use_rollup_ja4=not filter_clauses,
+                            settled_snapshot=settled_snapshot,
                         )
                         if suffix_res is not None:
                             used_session_rollup = True
@@ -3722,6 +3803,7 @@ def sessions_endpoint(
                                     table=table,
                                     req_ts_sql=request_timestamp_expr,
                                     is_real_ch=is_real_ch,
+                                    settled_snapshot=settled_snapshot,
                                 )
                             return keyed_rows
                     page_out = service.client.execute(rollup_page_sql, rollup_page_params)
@@ -3733,6 +3815,7 @@ def sessions_endpoint(
                             table=table,
                             req_ts_sql=request_timestamp_expr,
                             is_real_ch=is_real_ch,
+                            settled_snapshot=settled_snapshot,
                         )
                     return page_out
 
