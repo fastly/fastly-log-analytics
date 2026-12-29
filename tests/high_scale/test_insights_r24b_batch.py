@@ -224,7 +224,9 @@ def test_crawler_disparity_referrals_split_and_prewhere_chdb_parity(
         assert "multiSearchAnyCaseInsensitive" in s
         assert "batch_id" not in pre
         assert "batch_id" in where or "high_scale_batch_publications" in where
-        assert s.count("positionCaseInsensitive(") == 2
+        assert "positionCaseInsensitive(" not in s
+        assert "multiSearchAnyCaseInsensitive(" in s
+        assert "['-user', '-externalfetcher']" in s
 
     with chdb_session.Session(path=str(tmp_path / f"cd_{int(use_v2)}_{analyzer}")) as db:
         db.query("SET session_timezone = 'UTC'")
