@@ -36,6 +36,7 @@ ROLLUP_TABLE = "request_insight_hourly_v2_effective"
 ROLLUP_REPAIR_TABLE = "request_insight_hourly_v2_repair"
 ROLLUP_REPAIR_MARKER_TABLE = "request_insight_hourly_v2_repair_marker"
 SETTLED_ROLLUP_TABLE = "request_insight_hourly_settled_v1"
+SETTLED_ROLLUP_MARKER_TABLE = "request_insight_hourly_settled_v1_marker"
 
 # Every rollup key column, in table order. ``url`` and ``country`` are request_facts columns;
 # the rest are ``custom_fields`` keys stored as ``cf_<key>``.
@@ -229,11 +230,17 @@ def scoped_effective_rollup_from_sql(
     repair_non_pk_scope = " AND ".join(
         c for c in visible_fact_clauses("request", table=ROLLUP_REPAIR_TABLE) if c != "service_id={service_id:String}"
     )
+    repair_inner_cols = ", ".join(
+        dict.fromkeys(("service_id", "bucket_start", "batch_id", "repair_generation", *out_cols))
+    )
+    repair_outer_cols = ", ".join(f"r.{c}" for c in out_cols)
     settled_prefix = f"{settled_sql} UNION ALL " if settled_sql else ""
     # Aggregate repair_marker without FINAL (PK + version only) while keeping FINAL on
     # repair so duplicate inserts at the same generation cannot double-count.
     # Split the base scan into clean hours vs marker-overlapping hours so clean hours
-    # skip the multi-column (service_id, bucket_start, batch_id) NOT IN filter.
+    # skip the multi-column (service_id, bucket_start, batch_id) NOT IN filter, and prune
+    # repair FINAL to marked (bucket_start, batch_id) pairs in PREWHERE while keeping
+    # repair_generation strictly in the post-FINAL INNER JOIN.
     return (
         "(WITH latest_markers AS ("
         "SELECT service_id, bucket_start, batch_id, max(repair_generation) AS repair_generation "
@@ -254,12 +261,14 @@ def scoped_effective_rollup_from_sql(
         "SELECT service_id, bucket_start, batch_id FROM latest_markers"
         ") "
         "UNION ALL "
-        f"SELECT {cols} FROM {ROLLUP_REPAIR_TABLE} FINAL "
+        f"SELECT {repair_outer_cols} FROM ("
+        f"SELECT {repair_inner_cols} FROM {ROLLUP_REPAIR_TABLE} FINAL "
         f"PREWHERE {table_prewhere} "
-        f"WHERE {repair_non_pk_scope} "
-        "AND (service_id, bucket_start, batch_id, repair_generation) IN ("
-        "SELECT service_id, bucket_start, batch_id, repair_generation FROM latest_markers"
-        ")"
+        "AND (bucket_start, batch_id) IN (SELECT bucket_start, batch_id FROM latest_markers) "
+        f"WHERE {repair_non_pk_scope}"
+        ") AS r INNER JOIN latest_markers AS m "
+        "ON r.service_id = m.service_id AND r.bucket_start = m.bucket_start "
+        "AND r.batch_id = m.batch_id AND r.repair_generation = m.repair_generation"
         ") AS eff"
     )
 
@@ -799,20 +808,55 @@ def coverage_sql_for_spans(
     *,
     table: str = ROLLUP_TABLE,
     scoped_effective: bool = False,
+    settled_hours: Sequence[tuple[int, int]] | None = None,
+    unsettled_spans: Sequence[tuple[int, int]] | None = None,
 ) -> str:
     """Like ``coverage_sql`` but hashes each ``batch_id`` once per hour and prunes to uncached spans."""
     if table not in (ROLLUP_TABLE, ROLLUP_BASE_TABLE):
         raise ValueError(f"Unsupported rollup coverage table: {table!r}")
+    settled_pairs = tuple((int(h), int(g)) for h, g in settled_hours) if settled_hours else ()
+    if settled_pairs:
+        if table != ROLLUP_TABLE:
+            raise ValueError("settled_hours is only supported for ROLLUP_TABLE")
+        if any(g <= 0 for _, g in settled_pairs):
+            raise ValueError("Settled rollup generations must be positive")
+        if unsettled_spans is None:
+            raise ValueError("unsettled_spans is required when settled_hours is provided")
+    elif unsettled_spans is not None and len(unsettled_spans) == 0:
+        raise ValueError("At least one of settled_hours or unsettled_spans must be non-empty")
     scope_clauses = visible_fact_clauses("request", table=table)
     scope = " AND ".join(scope_clauses)
     non_pk_scope = " AND ".join(c for c in scope_clauses if c != "service_id={service_id:String}")
     span_clause = f" AND {pk_range_or_expr(list(hour_spans), column='bucket_start')}" if hour_spans else ""
     shapes_sql = ", ".join(f"'{shape}'" for shape in ROLLUP_SHAPES)
+    settled_sql = ""
+    if settled_pairs:
+        settled_pairs_sql = ", ".join(f"(toDateTime({h}, 'UTC'), toUInt64({g}))" for h, g in settled_pairs)
+        settled_sql = (
+            "SELECT toLowCardinality(shape) AS shape, toUInt32(toUnixTimestamp(bucket_start)) AS hour, "
+            "source_rows AS covered_rows, batch_checksum "
+            "FROM ("
+            "SELECT DISTINCT bucket_start, source_rows, batch_checksum "
+            f"FROM {SETTLED_ROLLUP_MARKER_TABLE} "
+            "PREWHERE service_id={service_id:String} "
+            f"AND (bucket_start, generation) IN ({settled_pairs_sql}) "
+            "AND bucket_start >= {coverage_start:DateTime64(3)} "
+            f"AND bucket_start < {{coverage_end:DateTime64(3)}}{span_clause} "
+            "AND source_rows > 0"
+            ") "
+            f"ARRAY JOIN [{shapes_sql}] AS shape"
+        )
+        if not unsettled_spans:
+            return f"/* insight:rollup_coverage */ {settled_sql}"
+        unsettled_clause = f"{span_clause} AND {pk_range_or_expr(list(unsettled_spans), column='bucket_start')}"
+    else:
+        unsettled_clause = span_clause
     pk_prewhere = (
         f"service_id={{service_id:String}} AND shape IN ({shapes_sql}) "
         "AND bucket_start >= {coverage_start:DateTime64(3)} "
-        f"AND bucket_start < {{coverage_end:DateTime64(3)}}{span_clause}"
+        f"AND bucket_start < {{coverage_end:DateTime64(3)}}{unsettled_clause}"
     )
+    settled_union = f" UNION ALL {settled_sql}" if settled_sql else ""
     if scoped_effective and table == ROLLUP_TABLE:
         base_scope_clauses = visible_fact_clauses("request", table=ROLLUP_BASE_TABLE)
         base_non_pk_scope = " AND ".join(c for c in base_scope_clauses if c != "service_id={service_id:String}")
@@ -826,7 +870,7 @@ def coverage_sql_for_spans(
             f"FROM {ROLLUP_REPAIR_MARKER_TABLE} "
             "PREWHERE service_id={service_id:String} "
             "AND bucket_start >= {coverage_start:DateTime64(3)} "
-            f"AND bucket_start < {{coverage_end:DateTime64(3)}}{span_clause} "
+            f"AND bucket_start < {{coverage_end:DateTime64(3)}}{unsettled_clause} "
             "GROUP BY service_id, bucket_start, batch_id"
             ") SELECT shape, hour, "
             "sum(batch_rows) AS covered_rows, sum(cityHash64(batch_id) * batch_rows) AS batch_checksum "
@@ -850,7 +894,7 @@ def coverage_sql_for_spans(
             ") AS r INNER JOIN latest_markers AS m "
             "ON r.service_id = m.service_id AND r.bucket_start = m.bucket_start "
             "AND r.batch_id = m.batch_id AND r.repair_generation = m.repair_generation"
-            ") GROUP BY shape, hour, batch_id) GROUP BY shape, hour"
+            f") GROUP BY shape, hour, batch_id) GROUP BY shape, hour{settled_union}"
         )
     if table == ROLLUP_BASE_TABLE:
         return (
@@ -868,7 +912,7 @@ def coverage_sql_for_spans(
         "sum(row_count) AS batch_rows "
         f"FROM {table} WHERE {scope} AND shape IN ({shapes_sql}) "
         "AND bucket_start >= {coverage_start:DateTime64(3)} AND bucket_start < {coverage_end:DateTime64(3)}"
-        f"{span_clause} GROUP BY shape, hour, batch_id) GROUP BY shape, hour"
+        f"{unsettled_clause} GROUP BY shape, hour, batch_id) GROUP BY shape, hour{settled_union}"
     )
 
 

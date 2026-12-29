@@ -19,6 +19,7 @@ def test_hourly_rollup_seal_seals_insights_with_durable_generation(monkeypatch: 
 
     fake_control = MagicMock()
     fake_store = MagicMock(next_repair_generation=gen_factory)
+    cleanup_calls: list[str] = []
 
     monkeypatch.setattr("backend.cron.scheduler.dev_mode_no_crons", lambda: False)
     monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: client)
@@ -38,6 +39,13 @@ def test_hourly_rollup_seal_seals_insights_with_durable_generation(monkeypatch: 
             or SimpleNamespace(scanned=46, rewritten=1, skipped_clean=45, plans=())
         ),
     )
+    monkeypatch.setattr(
+        "backend.high_scale.insights.rollup_backfill.cleanup_stale_repair_generations",
+        lambda _c, sid, **_kw: (
+            cleanup_calls.append(sid)
+            or SimpleNamespace(service_id=sid, eligible_batches=2, repair_batches_pruned=1, marker_batches_pruned=1)
+        ),
+    )
 
     _run_hourly_rollup_seal("svc-1")
 
@@ -49,12 +57,14 @@ def test_hourly_rollup_seal_seals_insights_with_durable_generation(monkeypatch: 
     assert insight_calls[0]["skip_recent_hours"] == 2
     assert insight_calls[0]["max_hours"] == 4
     assert insight_calls[0]["repair_generation_factory"] is gen_factory
+    assert cleanup_calls == ["svc-1"]
 
 
 def test_hourly_rollup_seal_logs_insight_failure_without_breaking_agg_seal(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     agg_calls: list[str] = []
+    cleanup_calls: list[str] = []
 
     monkeypatch.setattr("backend.cron.scheduler.dev_mode_no_crons", lambda: False)
     monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: object())
@@ -68,12 +78,49 @@ def test_hourly_rollup_seal_logs_insight_failure_without_breaking_agg_seal(
         "backend.high_scale.postgres_control.PostgresControlPlane",
         lambda: (_ for _ in ()).throw(RuntimeError("postgres unavailable")),
     )
+    monkeypatch.setattr(
+        "backend.high_scale.insights.rollup_backfill.cleanup_stale_repair_generations",
+        lambda _c, sid, **_kw: (
+            cleanup_calls.append(sid)
+            or SimpleNamespace(service_id=sid, eligible_batches=0, repair_batches_pruned=0, marker_batches_pruned=0)
+        ),
+    )
 
     with caplog.at_level(logging.WARNING, logger="backend.scheduler"):
         _run_hourly_rollup_seal("svc-1")
 
     assert agg_calls == ["svc-1"]
+    assert cleanup_calls == ["svc-1"]
     assert any("insight rollup seal failed" in rec.getMessage() for rec in caplog.records)
+
+
+def test_hourly_rollup_seal_logs_repair_cleanup_failure_without_breaking_other_seals(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sess_calls: list[str] = []
+    monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+    monkeypatch.setattr("backend.cron.scheduler.dev_mode_no_crons", lambda: False)
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: object())
+    monkeypatch.setattr(
+        "backend.high_scale.hourly_rollup.backfill_service",
+        lambda _c, _sid, **_kw: SimpleNamespace(sealed=(), rebuilt=(), open_or_unpublished=(), aborted=()),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.insights.rollup_backfill.cleanup_stale_repair_generations",
+        lambda _c, _sid, **_kw: (_ for _ in ()).throw(RuntimeError("cleanup boom")),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.session_settled_rollup.backfill_settled_sessions",
+        lambda _c, sid, **_kw: (
+            sess_calls.append(sid) or SimpleNamespace(settled=(), compacted=(), incomplete=(), aborted=())
+        ),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="backend.scheduler"):
+        _run_hourly_rollup_seal("svc-1")
+
+    assert sess_calls == ["svc-1"]
+    assert any("insight repair cleanup failed" in rec.getMessage() for rec in caplog.records)
 
 
 def test_hourly_rollup_seal_compacts_settled_sessions_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:

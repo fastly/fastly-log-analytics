@@ -1,0 +1,578 @@
+"""Focused chDB and unit tests for R25 High-Scale repair bloat and coverage pruning fixes."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+from chdb import session as chs
+
+from backend.high_scale.insights import rollup, rollup_backfill
+
+pytestmark = pytest.mark.no_postgres
+
+_SVC = "svc-r25"
+_OTHER_SVC = "svc-other"
+
+
+def _render_sql(sql: str, params: dict[str, Any]) -> str:
+    def _sub(match: re.Match[str]) -> str:
+        name, ch_type = match.group(1), match.group(2)
+        val = params[name]
+        if isinstance(val, datetime):
+            utc = val.astimezone(UTC)
+            return f"toDateTime64('{utc.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+        if ch_type in ("Int64", "Int32", "UInt64", "UInt32"):
+            return str(int(val))
+        if ch_type == "Float64":
+            return repr(float(val))
+        escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
+        return f"'{escaped}'"
+
+    return re.sub(r"\{([A-Za-z0-9_]+):([^}]+)\}", _sub, sql)
+
+
+class _ChdbClient:
+    def __init__(self, session: Any, *, analyzer: int = 1, join_use_nulls: int = 0) -> None:
+        self._session = session
+        self._analyzer = analyzer
+        self._join_use_nulls = join_use_nulls
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def execute(
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        *,
+        settings: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        q_params = dict(params or {})
+        self.calls.append((sql, q_params))
+        rendered = _render_sql(sql, q_params)
+        if rendered.lstrip().upper().startswith("ALTER "):
+            q = rendered
+        else:
+            q = f"{rendered} SETTINGS enable_analyzer={self._analyzer}, join_use_nulls={self._join_use_nulls}"
+        raw = self._session.query(q, "JSONEachRow").data().strip()
+        if not raw:
+            return []
+        return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+
+def _create_tables(session: Any) -> None:
+    rcols = (
+        "service_id LowCardinality(String), bucket_start DateTime('UTC'), shape LowCardinality(String), "
+        "batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2), url String, "
+        "country LowCardinality(String), cf_status LowCardinality(String), cf_cache LowCardinality(String), "
+        "cf_transport LowCardinality(String), cf_ost LowCardinality(String), cf_p_type LowCardinality(String), "
+        "cf_method LowCardinality(String), cf_c_type LowCardinality(String), cf_c_speed LowCardinality(String), "
+        "cf_city LowCardinality(String), cf_region LowCardinality(String), cf_asn LowCardinality(String), "
+        "cf_ua LowCardinality(String), cf_referer LowCardinality(String), cf_waf_sig LowCardinality(String), "
+        "request_count Float64, row_count UInt64"
+    )
+    order = (
+        "(service_id, shape, bucket_start, batch_id, publication_state, url, country, "
+        "cf_status, cf_cache, cf_transport, cf_ost, cf_p_type, cf_method, cf_c_type, cf_c_speed, "
+        "cf_city, cf_region, cf_asn, cf_ua, cf_referer, cf_waf_sig)"
+    )
+    session.query(
+        "CREATE TABLE high_scale_batch_publications ("
+        "batch_id UUID, service_id String, domain String, generation UInt64, batch_digest String, "
+        "expected_rows UInt64, visible_rows UInt64, quorum_acked UInt8, "
+        "publication_state Enum8('pending' = 1, 'visible' = 2), manifest_version UInt64"
+        ") ENGINE = ReplacingMergeTree(generation) ORDER BY (service_id, domain, batch_id)"
+    )
+    session.query(
+        f"CREATE TABLE request_insight_hourly_v2 ({rcols}) "
+        f"ENGINE = SummingMergeTree() PARTITION BY toYYYYMMDD(bucket_start) ORDER BY {order}"
+    )
+    session.query(
+        f"CREATE TABLE request_insight_hourly_v2_repair ({rcols}, repair_generation UInt64, source_checksum String) "
+        f"ENGINE = ReplacingMergeTree(repair_generation) PARTITION BY toYYYYMMDD(bucket_start) ORDER BY {order}"
+    )
+    session.query(
+        "CREATE TABLE request_insight_hourly_v2_repair_marker ("
+        "service_id LowCardinality(String), bucket_start DateTime('UTC'), batch_id UUID, "
+        "repair_generation UInt64, source_checksum String, built_at UInt64 DEFAULT 0"
+        ") ENGINE = ReplacingMergeTree(repair_generation) PARTITION BY toYYYYMMDD(bucket_start) "
+        "ORDER BY (service_id, bucket_start, batch_id)"
+    )
+    session.query(
+        "CREATE TABLE request_insight_hourly_settled_v1 ("
+        "service_id LowCardinality(String), bucket_start DateTime('UTC'), shape LowCardinality(String), "
+        "url String, country LowCardinality(String), cf_status LowCardinality(String), cf_cache LowCardinality(String), "
+        "cf_transport LowCardinality(String), cf_ost LowCardinality(String), cf_p_type LowCardinality(String), "
+        "cf_method LowCardinality(String), cf_c_type LowCardinality(String), cf_c_speed LowCardinality(String), "
+        "cf_city LowCardinality(String), cf_region LowCardinality(String), cf_asn LowCardinality(String), "
+        "cf_ua LowCardinality(String), cf_referer LowCardinality(String), cf_waf_sig LowCardinality(String), "
+        "generation UInt64, request_count Float64, row_count UInt64"
+        ") ENGINE = MergeTree() PARTITION BY toYYYYMMDD(bucket_start) "
+        "ORDER BY (service_id, shape, bucket_start, generation, url, country, cf_status, cf_cache, "
+        "cf_transport, cf_ost, cf_p_type, cf_method, cf_c_type, cf_c_speed, cf_city, cf_region, "
+        "cf_asn, cf_ua, cf_referer, cf_waf_sig)"
+    )
+    session.query(
+        "CREATE TABLE request_insight_hourly_settled_v1_marker ("
+        "service_id LowCardinality(String), bucket_start DateTime('UTC'), generation UInt64, "
+        "source_rows UInt64, batch_checksum UInt64, source_digest String, built_at UInt64"
+        ") ENGINE = ReplacingMergeTree(generation) ORDER BY (service_id, bucket_start)"
+    )
+    session.query(
+        "CREATE VIEW request_insight_hourly_v2_effective AS "
+        "WITH latest_markers AS ("
+        "SELECT service_id, bucket_start, batch_id, repair_generation "
+        "FROM request_insight_hourly_v2_repair_marker FINAL"
+        ") "
+        "SELECT b.* FROM request_insight_hourly_v2 AS b "
+        "WHERE (b.service_id, b.bucket_start, b.batch_id) NOT IN "
+        "(SELECT service_id, bucket_start, batch_id FROM latest_markers) "
+        "UNION ALL "
+        "SELECT r.service_id, r.bucket_start, r.shape, r.batch_id, r.publication_state, r.url, r.country, "
+        "r.cf_status, r.cf_cache, r.cf_transport, r.cf_ost, r.cf_p_type, r.cf_method, r.cf_c_type, "
+        "r.cf_c_speed, r.cf_city, r.cf_region, r.cf_asn, r.cf_ua, r.cf_referer, r.cf_waf_sig, "
+        "r.request_count, r.row_count "
+        "FROM request_insight_hourly_v2_repair AS r FINAL "
+        "INNER JOIN latest_markers AS m ON r.service_id = m.service_id AND r.bucket_start = m.bucket_start "
+        "AND r.batch_id = m.batch_id AND r.repair_generation = m.repair_generation"
+    )
+
+
+def _norm_rows(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+    return sorted(tuple(sorted(row.items())) for row in rows)
+
+
+def _norm_cov(rows: list[dict[str, Any]]) -> list[tuple[str, int, int, int]]:
+    return sorted((str(r["shape"]), int(r["hour"]), int(r["covered_rows"]), int(r["batch_checksum"])) for r in rows)
+
+
+def test_scoped_effective_rollup_prewhere_tuple_in_and_post_final_join() -> None:
+    sql = rollup.scoped_effective_rollup_from_sql(
+        "url_cache", "start", "end", columns=("url", "cf_cache", "request_count")
+    )
+    repair_branch = sql.split("FROM request_insight_hourly_v2_repair FINAL", 1)[1]
+    prewhere_part, after_prewhere = repair_branch.split(" WHERE ", 1)
+    assert "(bucket_start, batch_id) IN (SELECT bucket_start, batch_id FROM latest_markers)" in prewhere_part
+    assert "repair_generation" not in prewhere_part
+    assert "INNER JOIN latest_markers AS m" in after_prewhere
+    assert "r.repair_generation = m.repair_generation" in after_prewhere
+
+    session = chs.Session()
+    session.query("CREATE DATABASE r25_eff")
+    session.query("USE r25_eff")
+    _create_tables(session)
+    b_clean = "00000000-0000-0000-0000-000000000101"
+    b_rep = "00000000-0000-0000-0000-000000000102"
+    b_unmarked_newer = "00000000-0000-0000-0000-000000000103"
+    b_orphan = "00000000-0000-0000-0000-000000000104"
+    b_tomb = "00000000-0000-0000-0000-000000000105"
+    for bid in (b_clean, b_rep, b_unmarked_newer, b_orphan, b_tomb):
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{bid}', '{_SVC}', 'request', 1, 'd', 1, 1, 1, 'visible', 1)"
+        )
+    session.query(
+        "INSERT INTO request_insight_hourly_v2 "
+        "(service_id, bucket_start, shape, batch_id, publication_state, url, cf_cache, request_count, row_count) VALUES "
+        f"('{_SVC}','2026-12-20 10:00:00','url_cache','{b_clean}','visible','/a','HIT',5.0,5),"
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_rep}','visible','/b','HIT',9.0,9),"
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_unmarked_newer}','visible','/c','HIT',4.0,4),"
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_orphan}','visible','/d','MISS',3.0,3),"
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_tomb}','visible','/e','PASS',8.0,8)"
+    )
+    start = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    params = {"service_id": _SVC, "start": start, "end": end}
+    eff_from = rollup.scoped_effective_rollup_from_sql(
+        "url_cache", "start", "end", columns=("url", "cf_cache", "request_count")
+    )
+    scoped_q = f"SELECT url, cf_cache, sum(request_count) AS rc FROM {eff_from} GROUP BY url, cf_cache"
+    view_q = (
+        "SELECT url, cf_cache, sum(request_count) AS rc FROM request_insight_hourly_v2_effective "
+        "WHERE service_id={service_id:String} AND shape='url_cache' "
+        "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
+        "GROUP BY url, cf_cache"
+    )
+
+    # Empty latest_markers parity.
+    for analyzer in (0, 1):
+        for nulls in (0, 1):
+            c = _ChdbClient(session, analyzer=analyzer, join_use_nulls=nulls)
+            assert _norm_rows(c.execute(scoped_q, params)) == _norm_rows(c.execute(view_q, params))
+
+    # Populate repairs: duplicate winning gen 2, stale gen 1, unmarked newer gen 2 on b_unmarked_newer,
+    # orphan repair on b_orphan, and tombstone marker on b_tomb.
+    session.query(
+        "INSERT INTO request_insight_hourly_v2_repair "
+        "(service_id, bucket_start, shape, batch_id, publication_state, url, cf_cache, request_count, row_count, repair_generation, source_checksum) VALUES "
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_rep}','visible','/b','HIT',99.0,99,1,'cs1'),"
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_rep}','visible','/b','MISS',7.0,7,2,'cs2'),"
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_rep}','visible','/b','MISS',7.0,7,2,'cs2'),"
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_unmarked_newer}','visible','/c','PASS',11.0,11,1,'cs1'),"
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_unmarked_newer}','visible','/c','PASS',999.0,999,2,'unmarked'),"
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_orphan}','visible','/d','HIT',77.0,77,1,'orphan'),"
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_tomb}','visible','/e','PASS',88.0,88,1,'old')"
+    )
+    session.query(
+        "INSERT INTO request_insight_hourly_v2_repair_marker "
+        "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+        f"('{_SVC}','2026-12-20 11:00:00','{b_rep}',1,'cs1',1000),"
+        f"('{_SVC}','2026-12-20 11:00:00','{b_rep}',2,'cs2',2000),"
+        f"('{_SVC}','2026-12-20 11:00:00','{b_unmarked_newer}',1,'cs1',1000),"
+        f"('{_SVC}','2026-12-20 11:00:00','{b_tomb}',1,'old',1000),"
+        f"('{_SVC}','2026-12-20 11:00:00','{b_tomb}',2,'absent',2000)"
+    )
+
+    for analyzer in (0, 1):
+        for nulls in (0, 1):
+            c = _ChdbClient(session, analyzer=analyzer, join_use_nulls=nulls)
+            got = _norm_rows(c.execute(scoped_q, params))
+            want = _norm_rows(c.execute(view_q, params))
+            assert got == want, (analyzer, nulls, got, want)
+            assert {(r["url"], r["cf_cache"], r["rc"]) for r in c.execute(scoped_q, params)} == {
+                ("/a", "HIT", 5),
+                ("/b", "MISS", 7),
+                ("/d", "MISS", 3),
+            }
+        plan = session.query(
+            f"EXPLAIN actions=1 {_render_sql(scoped_q, params)} SETTINGS enable_analyzer={analyzer}"
+        ).data()
+        repair_plan = plan.split("request_insight_hourly_v2_repair)", 1)[1]
+        assert "FINAL: 1" in repair_plan, (analyzer, plan)
+        prewhere_line = next(line for line in repair_plan.splitlines() if "Prewhere filter column:" in line)
+        assert "tuple(bucket_start, batch_id) IN" in prewhere_line, (analyzer, prewhere_line)
+        assert "repair_generation" not in prewhere_line, (analyzer, prewhere_line)
+        assert "repair_generation" in plan, (analyzer, plan)
+
+
+def test_coverage_sql_for_spans_settled_hours_validation_and_chdb_parity() -> None:
+    h0 = datetime(2026, 12, 20, 9, 0, tzinfo=UTC)
+    h1 = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    h2 = datetime(2026, 12, 20, 11, 0, tzinfo=UTC)
+    h3 = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    h0_ts, h1_ts, h2_ts, h3_ts = int(h0.timestamp()), int(h1.timestamp()), int(h2.timestamp()), int(h3.timestamp())
+
+    # Default parameters remain unchanged for existing callers.
+    assert rollup.coverage_sql_for_spans([(h0_ts, h2_ts)], scoped_effective=True) == rollup.coverage_sql_for_spans(
+        [(h0_ts, h2_ts)],
+        scoped_effective=True,
+        settled_hours=None,
+        unsettled_spans=None,
+    )
+
+    with pytest.raises(ValueError, match="only supported for ROLLUP_TABLE"):
+        rollup.coverage_sql_for_spans(
+            [(h0_ts, h2_ts)],
+            table=rollup.ROLLUP_BASE_TABLE,
+            settled_hours=[(h0_ts, 10)],
+            unsettled_spans=[(h1_ts, h2_ts)],
+        )
+    with pytest.raises(ValueError, match="must be positive"):
+        rollup.coverage_sql_for_spans([(h0_ts, h2_ts)], settled_hours=[(h0_ts, 0)], unsettled_spans=[(h1_ts, h2_ts)])
+    with pytest.raises(ValueError, match="unsettled_spans is required"):
+        rollup.coverage_sql_for_spans([(h0_ts, h2_ts)], settled_hours=[(h0_ts, 10)])
+    with pytest.raises(ValueError, match="At least one"):
+        rollup.coverage_sql_for_spans([(h0_ts, h2_ts)], settled_hours=[], unsettled_spans=[])
+
+    # 100% settled skips base, repair, and repair_marker completely.
+    all_settled_sql = rollup.coverage_sql_for_spans(
+        [(h0_ts, h1_ts)],
+        scoped_effective=True,
+        settled_hours=[(h0_ts, 100)],
+        unsettled_spans=[],
+    )
+    assert rollup.ROLLUP_BASE_TABLE not in all_settled_sql
+    assert rollup.ROLLUP_REPAIR_TABLE not in all_settled_sql
+    assert rollup.ROLLUP_REPAIR_MARKER_TABLE not in all_settled_sql
+    assert rollup.SETTLED_ROLLUP_MARKER_TABLE in all_settled_sql
+
+    session = chs.Session()
+    session.query("CREATE DATABASE r25_cov")
+    session.query("USE r25_cov")
+    _create_tables(session)
+    b1 = "00000000-0000-0000-0000-000000000201"
+    b2 = "00000000-0000-0000-0000-000000000202"
+    for bid in (b1, b2):
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{bid}', '{_SVC}', 'request', 1, 'd', 1, 1, 1, 'visible', 1)"
+        )
+    cs_b1 = int(
+        json.loads(session.query(f"SELECT toString(cityHash64(toUUID('{b1}'))) AS c", "JSONEachRow").data())["c"]
+    )
+    cs_b2 = int(
+        json.loads(session.query(f"SELECT toString(cityHash64(toUUID('{b2}'))) AS c", "JSONEachRow").data())["c"]
+    )
+    mask64 = (1 << 64) - 1
+    # h0 (settled, gen=100): repaired batch b1 has 6 rows (base had 2 rows).
+    # h1 (settled empty, gen=101): 0 rows.
+    # h2 (unsettled): b1 clean 3 rows + b2 repaired 5 rows (base had 1 row, stale gen 1 had 99).
+    values: list[str] = []
+    for shape in rollup.ROLLUP_SHAPES:
+        values.append(f"('{_SVC}','2026-12-20 09:00:00','{shape}','{b1}','visible','/',2.0,2)")
+        values.append(f"('{_SVC}','2026-12-20 11:00:00','{shape}','{b1}','visible','/',3.0,3)")
+        values.append(f"('{_SVC}','2026-12-20 11:00:00','{shape}','{b2}','visible','/',1.0,1)")
+    session.query(
+        "INSERT INTO request_insight_hourly_v2 "
+        "(service_id, bucket_start, shape, batch_id, publication_state, url, request_count, row_count) VALUES "
+        + ", ".join(values)
+    )
+    rep_values: list[str] = []
+    for shape in rollup.ROLLUP_SHAPES:
+        rep_values.append(f"('{_SVC}','2026-12-20 09:00:00','{shape}','{b1}','visible','/',6.0,6,1,'cs0')")
+        rep_values.append(f"('{_SVC}','2026-12-20 11:00:00','{shape}','{b2}','visible','/',99.0,99,1,'old')")
+        rep_values.append(f"('{_SVC}','2026-12-20 11:00:00','{shape}','{b2}','visible','/',5.0,5,2,'new')")
+    session.query(
+        "INSERT INTO request_insight_hourly_v2_repair "
+        "(service_id, bucket_start, shape, batch_id, publication_state, url, request_count, row_count, repair_generation, source_checksum) VALUES "
+        + ", ".join(rep_values)
+    )
+    session.query(
+        "INSERT INTO request_insight_hourly_v2_repair_marker "
+        "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+        f"('{_SVC}','2026-12-20 09:00:00','{b1}',1,'cs0',1000),"
+        f"('{_SVC}','2026-12-20 11:00:00','{b2}',1,'old',1000),"
+        f"('{_SVC}','2026-12-20 11:00:00','{b2}',2,'new',2000)"
+    )
+    h0_checksum = (cs_b1 * 6) & mask64
+    h2_checksum = (cs_b1 * 3 + cs_b2 * 5) & mask64
+    # Include a duplicate marker insert at gen 100 to verify DISTINCT deduplication.
+    session.query(
+        "INSERT INTO request_insight_hourly_settled_v1_marker VALUES "
+        f"('{_SVC}','2026-12-20 09:00:00',100,6,{h0_checksum},'d0',5000),"
+        f"('{_SVC}','2026-12-20 09:00:00',100,6,{h0_checksum},'d0',5000),"
+        f"('{_SVC}','2026-12-20 10:00:00',101,0,0,'d1',5000)"
+    )
+    params = {"service_id": _SVC, "coverage_start": h0, "coverage_end": h3}
+    full_sql = rollup.coverage_sql_for_spans([(h0_ts, h3_ts)], scoped_effective=True)
+    mixed_scoped_sql = rollup.coverage_sql_for_spans(
+        [(h0_ts, h3_ts)],
+        scoped_effective=True,
+        settled_hours=[(h0_ts, 100), (h1_ts, 101)],
+        unsettled_spans=[(h2_ts, h3_ts)],
+    )
+    mixed_view_sql = rollup.coverage_sql_for_spans(
+        [(h0_ts, h3_ts)],
+        scoped_effective=False,
+        settled_hours=[(h0_ts, 100), (h1_ts, 101)],
+        unsettled_spans=[(h2_ts, h3_ts)],
+    )
+    stale_gen_sql = rollup.coverage_sql_for_spans(
+        [(h0_ts, h1_ts)],
+        scoped_effective=True,
+        settled_hours=[(h0_ts, 999)],
+        unsettled_spans=[],
+    )
+
+    for analyzer in (0, 1):
+        for nulls in (0, 1):
+            c = _ChdbClient(session, analyzer=analyzer, join_use_nulls=nulls)
+            want = _norm_cov(c.execute(full_sql, params))
+            got_scoped = _norm_cov(c.execute(mixed_scoped_sql, params))
+            got_view = _norm_cov(c.execute(mixed_view_sql, params))
+            assert got_scoped == want, (analyzer, nulls, got_scoped, want)
+            assert got_view == want, (analyzer, nulls, got_view, want)
+            assert len(want) == 2 * len(rollup.ROLLUP_SHAPES)
+            assert all(r[2] == 6 and r[3] == h0_checksum for r in want if r[1] == h0_ts)
+            assert all(r[2] == 8 and r[3] == h2_checksum for r in want if r[1] == h2_ts)
+            assert c.execute(all_settled_sql, {"service_id": _SVC, "coverage_start": h0, "coverage_end": h1})
+            assert c.execute(stale_gen_sql, {"service_id": _SVC, "coverage_start": h0, "coverage_end": h1}) == []
+        plan = session.query(
+            f"EXPLAIN actions=1 {_render_sql(mixed_scoped_sql, params)} SETTINGS enable_analyzer={analyzer}",
+            "TSV",
+        ).data()
+        repair_plan = plan.split("request_insight_hourly_v2_repair)", 1)[1]
+        marker_plan = plan.split("request_insight_hourly_v2_repair_marker)", 1)[1]
+        repair_prewhere = next(line for line in repair_plan.splitlines() if "Prewhere filter column:" in line)
+        marker_prewhere = next(line for line in marker_plan.splitlines() if "Prewhere filter column:" in line)
+        assert "2026-12-20 11:00:00" in repair_prewhere, (analyzer, repair_prewhere)
+        assert "2026-12-20 11:00:00" in marker_prewhere, (analyzer, marker_prewhere)
+        assert "tuple(bucket_start, batch_id) IN" in repair_prewhere, (analyzer, repair_prewhere)
+        # Ensure settled hour h0 never appears inside latest_markers or repair FINAL bounds.
+        assert f"bucket_start >= toDateTime({h2_ts}, 'UTC')" in mixed_scoped_sql
+        assert (
+            mixed_scoped_sql.split("UNION ALL SELECT toLowCardinality(shape)", 1)[0].count(
+                f"toDateTime({h2_ts}, 'UTC')"
+            )
+            == 4
+        )
+
+
+def _wait_mutations(session: Any, db: str, timeout_s: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        raw = (
+            session.query(
+                f"SELECT count() AS pending FROM system.mutations WHERE database = '{db}' AND is_done = 0",
+                "JSONEachRow",
+            )
+            .data()
+            .strip()
+        )
+        if not raw or int(json.loads(raw)["pending"]) == 0:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for ClickHouse mutations in {db}")
+
+
+def test_cleanup_stale_repair_generations_safety_and_idempotency() -> None:
+    now = datetime(2026, 12, 20, 15, 0, tzinfo=UTC)
+    now_ms = int(now.timestamp() * 1000)
+    old_ms = now_ms - 15 * 60 * 1000
+    fresh_ms = now_ms - 5 * 60 * 1000
+
+    # Validation checks.
+    dummy = type("_Dummy", (), {"execute": lambda *_a, **_kw: []})()
+    with pytest.raises(ValueError, match="invalid service id"):
+        rollup_backfill.cleanup_stale_repair_generations(dummy, "bad id!", now=now)
+    with pytest.raises(ValueError, match="days must be"):
+        rollup_backfill.cleanup_stale_repair_generations(dummy, _SVC, days=0, now=now)
+    with pytest.raises(ValueError, match="max_batches"):
+        rollup_backfill.cleanup_stale_repair_generations(dummy, _SVC, max_batches=0, now=now)
+    with pytest.raises(ValueError, match="grace_ms"):
+        rollup_backfill.cleanup_stale_repair_generations(dummy, _SVC, grace_ms=-1, now=now)
+
+    session = chs.Session()
+    session.query("CREATE DATABASE r25_cleanup")
+    session.query("USE r25_cleanup")
+    _create_tables(session)
+    client = _ChdbClient(session)
+
+    # Clean service: only queries repair_marker and issues no DELETE or repair scan.
+    empty_report = rollup_backfill.cleanup_stale_repair_generations(client, _SVC, now=now)
+    assert empty_report == rollup_backfill.RepairCleanupReport(service_id=_SVC)
+    assert len(client.calls) == 1
+    assert rollup_backfill.ROLLUP_REPAIR_MARKER_TABLE in client.calls[0][0]
+    assert f"FROM {rollup_backfill.ROLLUP_REPAIR_TABLE} " not in client.calls[0][0]
+
+    b_stale = "00000000-0000-0000-0000-000000000301"
+    b_fresh = "00000000-0000-0000-0000-000000000302"
+    b_zero_built = "00000000-0000-0000-0000-000000000303"
+    b_merged_marker = "00000000-0000-0000-0000-000000000304"
+    b_tomb = "00000000-0000-0000-0000-000000000305"
+    b_unmarked = "00000000-0000-0000-0000-000000000306"
+    b_single = "00000000-0000-0000-0000-000000000307"
+    b_other = "00000000-0000-0000-0000-000000000308"
+
+    for bid in (b_stale, b_fresh, b_zero_built, b_merged_marker, b_tomb, b_unmarked, b_single):
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{bid}', '{_SVC}', 'request', 1, 'd', 1, 1, 1, 'visible', 1)"
+        )
+    session.query(
+        "INSERT INTO request_insight_hourly_v2_repair "
+        "(service_id, bucket_start, shape, batch_id, publication_state, url, cf_cache, request_count, row_count, repair_generation, source_checksum) VALUES "
+        # A: stale gen 1 (HIT) + winning gen 2 (MISS) past grace -> delete gen 1 only.
+        f"('{_SVC}','2026-12-20 10:00:00','url_cache','{b_stale}','visible','/a','HIT',1.0,1,1,'c1'),"
+        f"('{_SVC}','2026-12-20 10:00:00','url_cache','{b_stale}','visible','/a','MISS',2.0,2,2,'c2'),"
+        # B: winning gen 2 is only 5 min old -> keep both gens.
+        f"('{_SVC}','2026-12-20 10:00:00','url_cache','{b_fresh}','visible','/b','HIT',1.0,1,1,'c1'),"
+        f"('{_SVC}','2026-12-20 10:00:00','url_cache','{b_fresh}','visible','/b','MISS',2.0,2,2,'c2'),"
+        # C: winning gen 2 has built_at=0 -> keep both gens.
+        f"('{_SVC}','2026-12-20 10:00:00','url_cache','{b_zero_built}','visible','/c','HIT',1.0,1,1,'c1'),"
+        f"('{_SVC}','2026-12-20 10:00:00','url_cache','{b_zero_built}','visible','/c','MISS',2.0,2,2,'c2'),"
+        # D: marker table already merged away gen 1, but repair still holds gen 1 (different sort key) -> delete gen 1.
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_merged_marker}','visible','/d','HIT',1.0,1,1,'c1'),"
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_merged_marker}','visible','/d','MISS',2.0,2,2,'c2'),"
+        # E: tombstone winner gen 2 past grace -> delete repair gen 1 and marker gen 1, keep tombstone marker gen 2.
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_tomb}','visible','/e','HIT',1.0,1,1,'c1'),"
+        # F: unmarked orphan repair row -> untouched.
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_unmarked}','visible','/f','HIT',1.0,1,1,'c1'),"
+        # G: single-gen duplicate insert -> untouched.
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_single}','visible','/g','HIT',1.0,1,3,'c3'),"
+        f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_single}','visible','/g','HIT',1.0,1,3,'c3'),"
+        # H: other service -> untouched.
+        f"('{_OTHER_SVC}','2026-12-20 10:00:00','url_cache','{b_other}','visible','/h','HIT',1.0,1,1,'c1'),"
+        f"('{_OTHER_SVC}','2026-12-20 10:00:00','url_cache','{b_other}','visible','/h','MISS',2.0,2,2,'c2')"
+    )
+    # Separate INSERTs place gen 1 and gen 2 in distinct ReplacingMergeTree parts so unmerged
+    # stale marker rows actually exist when cleanup runs.
+    session.query(
+        "INSERT INTO request_insight_hourly_v2_repair_marker "
+        "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+        f"('{_SVC}','2026-12-20 10:00:00','{b_stale}',1,'c1',{old_ms - 60_000}),"
+        f"('{_SVC}','2026-12-20 10:00:00','{b_fresh}',1,'c1',{old_ms}),"
+        f"('{_SVC}','2026-12-20 10:00:00','{b_zero_built}',1,'c1',{old_ms}),"
+        f"('{_SVC}','2026-12-20 11:00:00','{b_tomb}',1,'c1',{old_ms - 60_000}),"
+        f"('{_SVC}','2026-12-20 11:00:00','{b_single}',3,'c3',{old_ms}),"
+        f"('{_OTHER_SVC}','2026-12-20 10:00:00','{b_other}',1,'c1',{old_ms - 60_000})"
+    )
+    session.query(
+        "INSERT INTO request_insight_hourly_v2_repair_marker "
+        "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+        f"('{_SVC}','2026-12-20 10:00:00','{b_stale}',2,'c2',{old_ms}),"
+        f"('{_SVC}','2026-12-20 10:00:00','{b_fresh}',2,'c2',{fresh_ms}),"
+        f"('{_SVC}','2026-12-20 10:00:00','{b_zero_built}',2,'c2',0),"
+        f"('{_SVC}','2026-12-20 11:00:00','{b_merged_marker}',2,'c2',{old_ms}),"
+        f"('{_SVC}','2026-12-20 11:00:00','{b_tomb}',2,'absent',{old_ms}),"
+        f"('{_SVC}','2026-12-20 11:00:00','{b_single}',3,'c3',{old_ms}),"
+        f"('{_OTHER_SVC}','2026-12-20 10:00:00','{b_other}',2,'c2',{old_ms})"
+    )
+
+    eff_sql = (
+        "SELECT url, cf_cache, sum(request_count) AS rc FROM request_insight_hourly_v2_effective "
+        "WHERE service_id={service_id:String} GROUP BY url, cf_cache"
+    )
+    before_eff = _norm_rows(client.execute(eff_sql, {"service_id": _SVC}))
+
+    mut_calls: list[tuple[str, dict[str, Any]]] = []
+    client.calls.clear()
+    report_limited = rollup_backfill.cleanup_stale_repair_generations(client, _SVC, max_batches=1, now=now)
+    mut_calls.extend((s, p) for s, p in client.calls if s.startswith("ALTER TABLE "))
+    assert report_limited.eligible_batches == 4
+    assert report_limited.repair_batches_pruned == 1
+    assert report_limited.marker_batches_pruned == 1
+    assert all("SETTINGS mutations_sync=0" in s for s, _ in mut_calls)
+    _wait_mutations(session, "r25_cleanup")
+
+    # Full pass (idempotent across already-deleted batches).
+    client.calls.clear()
+    report_full = rollup_backfill.cleanup_stale_repair_generations(client, _SVC, now=now)
+    assert report_full.eligible_batches == 4
+    assert report_full.repair_batches_pruned == 2  # b_merged_marker and b_tomb remain
+    assert report_full.marker_batches_pruned == 1  # b_tomb remains
+    _wait_mutations(session, "r25_cleanup")
+    assert _norm_rows(client.execute(eff_sql, {"service_id": _SVC})) == before_eff
+
+    # Check repair and marker state directly.
+    remaining_repairs = {
+        (r["service_id"], str(r["batch_id"]), int(r["repair_generation"]))
+        for r in client.execute(
+            "SELECT service_id, toString(batch_id) AS batch_id, repair_generation FROM request_insight_hourly_v2_repair"
+        )
+    }
+    assert (_SVC, b_stale, 1) not in remaining_repairs
+    assert (_SVC, b_stale, 2) in remaining_repairs
+    assert (_SVC, b_merged_marker, 1) not in remaining_repairs
+    assert (_SVC, b_merged_marker, 2) in remaining_repairs
+    assert (_SVC, b_tomb, 1) not in remaining_repairs
+    assert (_SVC, b_fresh, 1) in remaining_repairs and (_SVC, b_fresh, 2) in remaining_repairs
+    assert (_SVC, b_zero_built, 1) in remaining_repairs and (_SVC, b_zero_built, 2) in remaining_repairs
+    assert (_SVC, b_unmarked, 1) in remaining_repairs
+    assert (_SVC, b_single, 3) in remaining_repairs
+    assert (_OTHER_SVC, b_other, 1) in remaining_repairs and (_OTHER_SVC, b_other, 2) in remaining_repairs
+
+    remaining_markers = {
+        (r["service_id"], str(r["batch_id"]), int(r["repair_generation"]))
+        for r in client.execute(
+            "SELECT service_id, toString(batch_id) AS batch_id, repair_generation "
+            "FROM request_insight_hourly_v2_repair_marker"
+        )
+    }
+    assert (_SVC, b_stale, 1) not in remaining_markers
+    assert (_SVC, b_stale, 2) in remaining_markers
+    assert (_SVC, b_tomb, 1) not in remaining_markers
+    assert (_SVC, b_tomb, 2) in remaining_markers
+    assert (_SVC, b_merged_marker, 2) in remaining_markers
+    assert (_SVC, b_fresh, 1) in remaining_markers and (_SVC, b_fresh, 2) in remaining_markers
+    assert (_SVC, b_zero_built, 1) in remaining_markers and (_SVC, b_zero_built, 2) in remaining_markers
+    assert (_OTHER_SVC, b_other, 1) in remaining_markers and (_OTHER_SVC, b_other, 2) in remaining_markers
+
+    # Third pass is a no-op (zero ALTER statements).
+    client.calls.clear()
+    report_noop = rollup_backfill.cleanup_stale_repair_generations(client, _SVC, now=now)
+    assert report_noop == rollup_backfill.RepairCleanupReport(service_id=_SVC, eligible_batches=4)
+    assert not any(s.startswith("ALTER TABLE ") for s, _ in client.calls)

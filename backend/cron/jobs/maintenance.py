@@ -99,11 +99,28 @@ def _run_hourly_rollup_seal(service_id: str) -> None:
             len(report.aborted),
         )
     _seal_insight_hourly_rollup(client, service_id)
+    _cleanup_stale_insight_repair_generations(client, service_id)
     _seal_session_settled_rollup(client, service_id)
     _seal_network_hourly_rollup(client, service_id)
     _seal_performance_hourly_rollup(client, service_id)
     _seal_origin_hourly_rollup(client, service_id)
     _seal_cmcd_session_hourly_rollup(client, service_id)
+
+
+def _cleanup_stale_insight_repair_generations(client: object, service_id: str) -> None:
+    try:
+        from backend.high_scale.insights.rollup_backfill import cleanup_stale_repair_generations
+
+        report = cleanup_stale_repair_generations(client, service_id)  # type: ignore[arg-type]
+        if report.repair_batches_pruned or report.marker_batches_pruned:
+            logger.info(
+                "[hourly_rollup_seal] %s: insight repair cleanup repair_batches=%d marker_batches=%d",
+                service_id,
+                report.repair_batches_pruned,
+                report.marker_batches_pruned,
+            )
+    except Exception as exc:
+        logger.warning("[hourly_rollup_seal] %s: insight repair cleanup failed: %s", service_id, exc)
 
 
 def _seal_insight_hourly_rollup(client: object, service_id: str) -> None:
