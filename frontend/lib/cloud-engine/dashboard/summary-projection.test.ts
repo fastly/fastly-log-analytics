@@ -1048,7 +1048,7 @@ describe("summary byte-range LRU cache", () => {
   it("enforces the 16 MiB LRU cap and clears on store meta epoch bump", async () => {
     Object.assign(summaryProjectionLimits, { wholeBelowBytes: 0, wholeAboveShare: 0 });
     const size = 4 * 1024 * 1024;
-    const tailLen = LARGE_FOOTER_PROBE_BYTES;
+    const tailLen = FOOTER_PROBE_BYTES;
     const tailStart = size - tailLen;
     const footerSliceLen = metaOf(layoutBytes).metadata_length + 8;
     const tailBuf = new Uint8Array(tailLen);
@@ -1298,5 +1298,167 @@ describe("requiredGroups footer pre-check", () => {
     expect(dataRanges(net, r4).length).toBeGreaterThan(0);
     expect(await groupRows(read.parts, spec, ["bundle", "requests"]))
       .toEqual(await groupRows([r4], spec, ["bundle", "requests"]));
+  });
+});
+
+describe("R26 summary projection optimizations", () => {
+  it("persists and reuses isolated ins_source base-column slices across specs and reloads on strong-ETag bundles", async () => {
+    const groups = ["overview", "ins_source", "middle_gap", "filtered_net", "filtered_origin", "asset_urls"];
+    const bundle = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [{
+        key: "flp_summary_layout",
+        value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }),
+      }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: groups },
+        { name: "bucket", type: "TIMESTAMP", data: groups.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: ["", "!sampling:unsampled_v2", "", "status:country", "status:overall", ""] },
+        { name: "value", type: "STRING", data: ["", "ins_source", "", "US", "", ""] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, false, false, false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(10), BigInt(0), BigInt(99), BigInt(7), BigInt(8), BigInt(1)] },
+        { name: "payload", type: "STRING", data: ["o".repeat(8 * 1024), "", "m".repeat(1200 * 1024), "n".repeat(120 * 1024), "p".repeat(120 * 1024), "a".repeat(400 * 1024)] },
+      ],
+    });
+    expect(bundle.byteLength).toBeGreaterThan(1024 * 1024);
+    const key = "processed/summary_bundle/request/year=2027/month=01/day=15/hour_bundle=08-c1-n1-h0000000000000002.parquet";
+    const fileV1: ManifestFile = { ...manifestFile(bundle), key, size: bundle.byteLength, etag: '"r26-v1"' };
+    const net = { ranges: [] as [number, number][] };
+    const derived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const source: SummaryProjectionSource = {
+      cacheScope: "r26-ins-source",
+      async fetchFile() {
+        return { bytes: bundle.slice(0), cached: false };
+      },
+      async hasFile() {
+        return false;
+      },
+      async fetchRange(_file, start, end) {
+        net.ranges.push([start, end]);
+        return bundle.slice(start, end);
+      },
+      async readDerivedFile(k, identity) {
+        const hit = derived.get(`${k}|${identity}`);
+        return hit ? { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) } : null;
+      },
+      async writeDerivedFile(k, identity, data, meta) {
+        derived.set(`${k}|${identity}`, { bytes: data.slice(0), meta });
+      },
+    };
+    const dashSpec = defineSummarySpec({
+      groups: ["overview", "ins_source"],
+      columns: ["requests"],
+      only: { requests: ["overview"] },
+    });
+    const filteredNetSpec = defineSummarySpec({
+      groups: ["filtered_net", "ins_source"],
+      columns: ["requests", "payload"],
+      only: { requests: ["filtered_net"], payload: ["filtered_net"] },
+    });
+    const filteredOriginSpec = defineSummarySpec({
+      groups: ["filtered_origin", "ins_source"],
+      columns: ["requests", "payload"],
+      only: { requests: ["filtered_origin"], payload: ["filtered_origin"] },
+    });
+
+    // Dashboard warms ins_source in a single contiguous read.
+    const dash = await readSummaryProjection(source, fileV1, dashSpec);
+    expect(dash.whole).toBe(false);
+    expect(dataRanges(net, bundle)).toHaveLength(1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Simulate reload: in-memory range LRU is wiped while CacheStorage derived entries remain.
+    resetSummaryProjectionRangeCache();
+    net.ranges.length = 0;
+    const filteredNet = await readSummaryProjection(source, fileV1, filteredNetSpec);
+    expect(filteredNet.whole).toBe(false);
+    expect(dataRanges(net, bundle)).toHaveLength(1);
+    expect(await readSummaryColumns(filteredNet.parts, ["bundle", "field", "value", "requests"], true, filteredNetSpec))
+      .toEqual(await readSummaryColumns([bundle], ["bundle", "field", "value", "requests"], true, filteredNetSpec));
+
+    // Cold read on a new ETag must not reuse v1's ins_source and must keep the 1.2 MiB gap split.
+    const fileV2: ManifestFile = { ...fileV1, etag: '"r26-v2"' };
+    resetSummaryProjectionRangeCache();
+    net.ranges.length = 0;
+    const coldNet = await readSummaryProjection(source, fileV2, filteredNetSpec);
+    expect(coldNet.whole).toBe(false);
+    expect(dataRanges(net, bundle)).toHaveLength(2);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Subsequent filtered spec on v2 after reload reuses the persisted ins_source slice.
+    resetSummaryProjectionRangeCache();
+    net.ranges.length = 0;
+    const originV2 = await readSummaryProjection(source, fileV2, filteredOriginSpec);
+    expect(originV2.whole).toBe(false);
+    expect(dataRanges(net, bundle)).toHaveLength(1);
+    expect(await readSummaryColumns(originV2.parts, ["bundle", "field", "value", "requests"], true, filteredOriginSpec))
+      .toEqual(await readSummaryColumns([bundle], ["bundle", "field", "value", "requests"], true, filteredOriginSpec));
+  });
+
+  it("coalesces 2 ranges across <= 10% (<= 512 KiB) gap on > 4 MiB bundles without bridging wide gaps", async () => {
+    const buildTwoGap = (gapBytes: number, tailBytes: number) => {
+      const groups = ["ins_source", "gap", "filtered_net", "asset_urls"];
+      return parquetWriteBuffer({
+        codec: "UNCOMPRESSED",
+        rowGroupSize: 1,
+        kvMetadata: [{
+          key: "flp_summary_layout",
+          value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }),
+        }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: groups },
+          { name: "bucket", type: "TIMESTAMP", data: groups.map(() => new Date(0)) },
+          { name: "field", type: "STRING", data: ["", "", "", ""] },
+          { name: "value", type: "STRING", data: ["", "", "", ""] },
+          { name: "truncated", type: "BOOLEAN", data: [false, false, false, false] },
+          { name: "requests", type: "INT64", data: [BigInt(1), BigInt(2), BigInt(3), BigInt(4)] },
+          { name: "payload", type: "STRING", data: ["a".repeat(200 * 1024), "g".repeat(gapBytes), "b".repeat(400 * 1024), "t".repeat(tailBytes)] },
+        ],
+      });
+    };
+    const spec = defineSummarySpec({ groups: ["ins_source", "filtered_net"], columns: ["requests", "payload"] });
+
+    // ~4.5 MiB bundle with 380 KiB gap (~8.3% of file size, > old 8% and only 2 ranges).
+    const moderate = buildTwoGap(380 * 1024, 3600 * 1024);
+    expect(moderate.byteLength).toBeGreaterThan(4 * 1024 * 1024);
+    const moderateSource = fakeSource(moderate);
+    const moderateRead = await readSummaryProjection(moderateSource, manifestFile(moderate), spec);
+    expect(moderateRead.whole).toBe(false);
+    expect(dataRanges(moderateSource.net, moderate)).toHaveLength(1);
+    expect(moderateRead.downloadedBytes).toBeLessThanOrEqual(moderate.byteLength * 0.6);
+    expect(await groupRows(moderateRead.parts, spec, ["bundle", "requests"]))
+      .toEqual(await groupRows([moderate], spec, ["bundle", "requests"]));
+
+    // ~4.6 MiB bundle with 1.2 MiB gap (~26%): must stay split into 2 ranges.
+    const wide = buildTwoGap(1200 * 1024, 2900 * 1024);
+    expect(wide.byteLength).toBeGreaterThan(4 * 1024 * 1024);
+    const wideSource = fakeSource(wide);
+    const wideRead = await readSummaryProjection(wideSource, manifestFile(wide), spec);
+    expect(wideRead.whole).toBe(false);
+    expect(dataRanges(wideSource.net, wide)).toHaveLength(2);
+  });
+
+  it("caps hour_bundle= footer probes at FOOTER_PROBE_BYTES while keeping LARGE_FOOTER_PROBE_BYTES for day_bundle=", async () => {
+    const size = 5 * 1024 * 1024;
+    const probeFor = async (key: string) => {
+      const probeSizes: number[] = [];
+      const src: SummaryProjectionSource = {
+        cacheScope: `r26-probe:${key}`,
+        fetchFile: async () => ({ bytes: layoutBytes, cached: false }),
+        fetchRange: async (_file, start, end) => {
+          probeSizes.push(end - start);
+          return layoutBytes.slice(layoutBytes.byteLength - (end - start));
+        },
+        readDerivedFile: async () => null,
+        writeDerivedFile: async () => {},
+      };
+      await readSummaryProjection(src, { ...manifestFile(layoutBytes), key, size }, HEAD).catch(() => {});
+      return probeSizes[0];
+    };
+    const hourKey = "processed/summary_bundle/request/year=2027/month=01/day=15/hour_bundle=08-c1-n1-h0000000000000001.parquet";
+    const dayKey = "processed/summary_day_bundle/request/year=2027/month=01/day=15/day_bundle=15-c1-n1-d0000000000000001.parquet";
+    expect(await probeFor(hourKey)).toBe(FOOTER_PROBE_BYTES);
+    expect(await probeFor(dayKey)).toBe(LARGE_FOOTER_PROBE_BYTES);
   });
 });
