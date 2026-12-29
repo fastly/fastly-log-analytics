@@ -552,7 +552,16 @@ def test_insights_batches_window_sampling_and_candidate_prewhere_optimizations()
         None,
         force_refresh=True,
     )
-    url_cand_call = next(q for q, _, _ in eval_client.calls if "/* insight:batch_url_perf_candidates */" in q)
+
+    def _mux_branch(sql: str, tag: str) -> str | None:
+        prefix = f"SELECT '{tag}' AS _q, formatRow('JSONEachRow', *) AS _r FROM ("
+        if prefix not in sql:
+            return None
+        return sql.split(prefix, 1)[1].split(") UNION ALL SELECT '", 1)[0]
+
+    group_cand_call = next(q for q, _, _ in eval_client.calls if "/* insight:group_candidates */" in q)
+    url_cand_call = _mux_branch(group_cand_call, "batch_url_perf_candidates")
+    assert url_cand_call is not None
     assert "event_timestamp >= toDateTime(" in url_cand_call
     assert "intDiv(toUnixTimestamp(event_timestamp), 300) %" not in url_cand_call
 
@@ -561,26 +570,27 @@ def test_insights_batches_window_sampling_and_candidate_prewhere_optimizations()
         for q, _, _ in eval_client.calls
         if (
             "/* insight:batch_" in q
-            or "/* insight:crawler_disparity_candidates */" in q
-            or "/* insight:stale_browser_version */" in q
-            or "/* insight:shield_path_degradation */" in q
+            or "/* insight:group_candidates */" in q
+            or "/* insight:group_fact_window */" in q
+            or "/* insight:group_fact_baseline */" in q
         )
     ]
     assert all_batch_and_standalone
     for q in all_batch_and_standalone:
         assert "intDiv(toUnixTimestamp(event_timestamp), 300) %" not in q, q[:120]
-    sampled_markers = (
-        "/* insight:batch_misc */",
-        "/* insight:batch_url_cache */",
-        "/* insight:batch_latency_dim */",
-        "/* insight:batch_url_perf_candidates */",
-        "/* insight:batch_network_asn_candidates */",
-        "/* insight:crawler_disparity_candidates */",
-    )
-    for marker in sampled_markers:
+    for marker in ("/* insight:batch_misc */", "/* insight:batch_url_cache */"):
         matched = [q for q in eval_client.calls if marker in q[0]]
         assert matched, f"Missing {marker}"
         assert "toDateTime(" in matched[0][0] and "'UTC')" in matched[0][0], marker
+    for tag in (
+        "batch_latency_dim_window",
+        "batch_url_perf_candidates",
+        "batch_network_asn_candidates",
+        "crawler_disparity_candidates",
+    ):
+        branch = _mux_branch(group_cand_call, tag)
+        assert branch is not None, f"Missing {tag} in group_candidates"
+        assert "toDateTime(" in branch and "'UTC')" in branch, tag
 
     w_end = datetime(2026, 11, 26, 12, 30, tzinfo=UTC)
     w_start = w_end - timedelta(hours=24)

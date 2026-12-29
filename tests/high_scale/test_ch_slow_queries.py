@@ -97,7 +97,17 @@ def test_pop_health_uses_rollup_even_for_short_spans(monkeypatch: pytest.MonkeyP
 
 
 def test_insights_multiplex_groups_bound_raw_fact_branches() -> None:
-    assert _MULTIPLEX_GROUPS == ()
+    by_name = dict(_MULTIPLEX_GROUPS)
+    assert set(by_name) == {"group_fact_window", "group_fact_baseline", "group_candidates"}
+    assert not any(name.startswith("group_rollup_") for name in by_name)
+    seen: set[str] = set()
+    for name, members in _MULTIPLEX_GROUPS:
+        assert "compression_snapshot" not in members
+        assert seen.isdisjoint(members), f"duplicate multiplex member in {name}"
+        seen.update(members)
+    assert len(by_name["group_fact_window"]) <= 4
+    assert len(by_name["group_fact_baseline"]) <= 6
+    assert len(by_name["group_candidates"]) <= 8
 
 
 def test_insights_batches_use_prewhere_uniq_combined_and_single_pass_quantiles() -> None:

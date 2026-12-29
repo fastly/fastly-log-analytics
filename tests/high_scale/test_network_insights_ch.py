@@ -322,7 +322,7 @@ def test_insights_baseline_sampling_pushed_pre_filters_and_standalone_fixes() ->
     ip_out_sql, _ = _build_ip_outlier(
         {"request_size_anomaly", "connection_abuse"}, present=present, rollup_span=None, filter_clause=""
     )
-    assert "AND client_ip IN (SELECT client_ip " in ip_out_sql
+    assert "AND (client_ip IN (SELECT client_ip " in ip_out_sql
     assert "win_cands AS (" not in ip_out_sql
     assert "WITH base AS (" in ip_out_sql
     assert ip_out_sql.count("FROM request_facts") == 2

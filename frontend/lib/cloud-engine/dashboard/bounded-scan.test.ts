@@ -100,24 +100,41 @@ describe("Cloud deterministic bounded-scan & file/range work gates", () => {
       ]),
     ).toBe(3);
 
-    const compactFile = {
-      size: wholeReadLimits.closedHourUpToBytes + 1024,
+    const overlappedWindow = {
+      fromMs: Date.parse("2027-01-15T08:15:00Z"),
+      toMs: Date.parse("2027-01-15T09:00:00Z"),
+    };
+    const narrowWindow = {
+      fromMs: Date.parse("2027-01-15T08:45:00Z"),
+      toMs: Date.parse("2027-01-15T09:00:00Z"),
+    };
+    const compactAtCap = {
+      size: wholeReadLimits.closedHourUpToBytes,
       start: "2027-01-15T08:00:00Z",
       end: "2027-01-15T09:00:00Z",
     };
-    expect(
-      prefersWholeForWideProjection(compactFile, 16, {
-        fromMs: Date.parse("2027-01-15T08:15:00Z"),
-        toMs: Date.parse("2027-01-15T09:00:00Z"),
-      }),
-    ).toBe(true);
-    expect(
-      prefersWholeForWideProjection(compactFile, 16, {
-        fromMs: Date.parse("2027-01-15T08:45:00Z"),
-        toMs: Date.parse("2027-01-15T09:00:00Z"),
-      }),
-    ).toBe(false);
-    expect(prefersWholeForWideProjection(compactFile, 15)).toBe(false);
+    const compactOverCap = {
+      ...compactAtCap,
+      size: wholeReadLimits.closedHourUpToBytes + 1024,
+    };
+
+    expect(prefersWholeForWideProjection(compactOverCap, 16, overlappedWindow)).toBe(false);
+    expect(prefersWholeForWideProjection(compactOverCap, 25, overlappedWindow)).toBe(false);
+    expect(prefersWholeForWideProjection(compactAtCap, 16, overlappedWindow)).toBe(false);
+    expect(prefersWholeForWideProjection(compactAtCap, 25, overlappedWindow)).toBe(true);
+    expect(prefersWholeForWideProjection(compactAtCap, 25, narrowWindow)).toBe(false);
+
+    // Lower closedHourUpToBytes below the 6 MiB whole-read cap to exercise the 16-col branch.
+    const prevClosedLimit = wholeReadLimits.closedHourUpToBytes;
+    wholeReadLimits.closedHourUpToBytes = 2 * 1024 * 1024;
+    try {
+      expect(prefersWholeForWideProjection(compactAtCap, 16, overlappedWindow)).toBe(true);
+      expect(prefersWholeForWideProjection(compactAtCap, 16, narrowWindow)).toBe(false);
+      expect(prefersWholeForWideProjection(compactAtCap, 15)).toBe(false);
+      expect(prefersWholeForWideProjection(compactOverCap, 16, overlappedWindow)).toBe(false);
+    } finally {
+      wholeReadLimits.closedHourUpToBytes = prevClosedLimit;
+    }
   });
 
   it("carries structured byte/file limits on CloudBudgetError to refuse unbounded scans fail-closed", () => {

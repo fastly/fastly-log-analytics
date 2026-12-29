@@ -2096,7 +2096,13 @@ def _evaluated_spans(client: ClickHouseClient) -> dict[str, tuple[tuple[datetime
     class Spy:
         def execute(self, sql: str, params: dict | None = None) -> list[dict]:
             marker = re.match(r"/\* insight:(\w+) \*/", sql)
-            if marker and "FROM request_insight_hourly" in sql and params and "rollup_start" in params:
+            if (
+                marker
+                and marker.group(1) != "error_spikes_window"
+                and "FROM request_insight_hourly" in sql
+                and params
+                and "rollup_start" in params
+            ):
                 if clause := _BASELINE_BUCKET_SPAN_CLAUSE_RE.search(sql):
                     parsed = tuple(
                         (datetime.fromtimestamp(int(lo), UTC), datetime.fromtimestamp(int(hi), UTC))

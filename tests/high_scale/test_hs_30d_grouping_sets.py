@@ -279,7 +279,8 @@ def test_origin_facts_grouping_sets_parity_and_query_reduction(metric: str) -> N
         actual = origin_aggregates(real_svc, req, "2026-12-01T00:00:00Z", "2026-12-01T00:10:00Z", sections=sections)
 
     assert len(base_client.calls) == 7
-    assert len(real_client.calls) == 2
+    assert len(real_client.calls) == 3
+    assert any("/* origin:facts_dimensions_stage1 */" in sql for sql in real_client.calls)
     for sql in real_client.calls:
         assert "GROUP BY GROUPING SETS" in sql
         _assert_no_grouping_alias_collision(sql)
