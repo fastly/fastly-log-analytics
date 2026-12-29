@@ -130,6 +130,8 @@ from .sql_queries import (
     orphaned_deep_crawl_baseline_sql,
     orphaned_deep_crawl_window_sql,
     rewrite_materialized_cf,
+    shield_has_rows_sql,
+    stale_browser_version_ips_sql,
     trailing_subwindow_seconds,
     window_sample_stride,
 )
@@ -575,9 +577,10 @@ def _evaluate(
     """
     trace = HighScaleSections(service.service_id, "insights")
     accepts_settings = "settings" in inspect.signature(service.client.execute).parameters
+    default_exec_settings: dict[str, str] = {}
 
     def _exec(sql: str, q_params: dict[str, Any], settings: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
-        merged_settings = {**(query_settings or {}), **(settings or {})}
+        merged_settings = {**default_exec_settings, **(query_settings or {}), **(settings or {})}
         with _HEAVY_SCAN_SEMAPHORE:
             if accepts_settings and merged_settings:
                 return service.client.execute(sql, q_params, settings=merged_settings)
@@ -594,6 +597,9 @@ def _evaluate(
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
     is_real_ch = is_real_clickhouse_client(service.client)
+    if is_real_ch and accepts_settings:
+        # Stale idx_publication_state blocks ClickHouse 26.9 query_condition_cache writes; WHERE still filters visibility.
+        default_exec_settings["ignore_data_skipping_indices"] = "idx_publication_state"
     skip_shield_path = svcconfig.is_edge_only(_svc_cfg)
     if not skip_shield_path and is_real_ch and not os.getenv("PYTEST_CURRENT_TEST"):
         from backend.high_scale.network import _SHIELD_ACTIVE_CACHE
@@ -1964,6 +1970,28 @@ def _evaluate(
                 and window_hours <= 24.0
                 and definition.id in row_sampled_ids
             )
+            shield_edge_only = False
+            if definition.id == "shield_path_degradation" and is_real_ch and not skip_shield_path:
+                shield_probe_sql = shield_has_rows_sql(
+                    use_cf=use_cf,
+                    params=query_params,
+                    baseline_hours=baseline_hours,
+                    window_hours=window_hours,
+                    baseline_start=baseline_start,
+                    window_start=window_start,
+                    window_end=now,
+                    row_sample_stride=eff_row_stride,
+                    row_sample_exact=is_row_sample_exact,
+                    table=table,
+                    baseline_sample_plan=baseline_sample_plan,
+                )
+                probe_rows = trace.run(
+                    "shield_has_rows",
+                    lambda: _exec(shield_probe_sql, query_params),
+                    source="fact",
+                )
+                shield_edge_only = int((probe_rows[0] if probe_rows else {}).get("has_shield") or 0) == 0
+            sbv_defer_ips = definition.id == "stale_browser_version" and is_real_ch
             sql = _base_sql(
                 detection,
                 definition.id,
@@ -1980,6 +2008,8 @@ def _evaluate(
                 has_url_is_probe=probe_col_ready,
                 baseline_sample_plan=baseline_sample_plan,
                 est_window_rows=est_window_rows,
+                edge_only=shield_edge_only,
+                include_ips=not sbv_defer_ips,
             )
         if filter_clause:
             sql = sql.replace(
@@ -2632,12 +2662,67 @@ def _evaluate(
                 cand_source="fact",
             )
 
+        sbv_two_phase_finish: Callable[[list[dict[str, Any]]], list[tuple[str, dict[str, Any]]]] | None = None
+        if definition.id == "stale_browser_version" and is_real_ch and not (shape and span):
+            sbv_eff_stride = row_sample_stride
+            sbv_exact = est_window_rows is not None and row_sample_stride == 1 and window_hours <= 24.0
+
+            def _finish_sbv(raw_rows: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
+                if not raw_rows:
+                    return _finish(raw_rows)
+                cvs = sorted(
+                    {
+                        cv
+                        for r in raw_rows
+                        if (cv := str(r.get("label") or "").removeprefix("Chrome ").strip()).isdigit()
+                    }
+                )
+                if not cvs:
+                    return _finish(raw_rows)
+                try:
+                    ip_sql = rewrite_materialized_cf(
+                        _apply_filter(
+                            stale_browser_version_ips_sql(
+                                cvs,
+                                use_cf=use_cf,
+                                params=query_params,
+                                window_hours=window_hours,
+                                window_start=window_start,
+                                window_end=now,
+                                row_sample_stride=sbv_eff_stride,
+                                row_sample_exact=sbv_exact,
+                                table=table,
+                            )
+                        ),
+                        query_params,
+                        use_cf=use_cf,
+                        table=table,
+                    )
+                    ip_rows = trace.run(
+                        "stale_browser_version_ips",
+                        lambda: _exec(ip_sql, query_params),
+                        source="fact",
+                    )
+                except Exception as exc:
+                    return [_error_card(definition, _failure_message(exc))]
+                ips_by_cv = {str(r.get("cv") or ""): int(r.get("w_ips") or 0) for r in ip_rows}
+                merged_rows = [
+                    {
+                        **r,
+                        "w_ips": ips_by_cv.get(str(r.get("label") or "").removeprefix("Chrome ").strip(), 0),
+                    }
+                    for r in raw_rows
+                ]
+                return _finish(merged_rows)
+
+            sbv_two_phase_finish = _finish_sbv
+
         return _QueryUnit(
             key=definition.id,
             sql=sql,
             query_params=query_params,
             source=source,
-            finish=_finish,
+            finish=sbv_two_phase_finish or _finish,
             finish_with_meta=(
                 (lambda raw_rows: _apply_partial_window(_finish(raw_rows), standalone_partial_sub_s, window_span_s))
                 if standalone_partial_sub_s is not None

@@ -1143,6 +1143,8 @@ class ClickHouseClient:
                 raise ValueError("ClickHouse query setting 'schema_inference_mode' must be 'default' or 'union'")
             if name == "optimize_read_in_order" and value not in {"0", "1"}:
                 raise ValueError("ClickHouse query setting 'optimize_read_in_order' must be '0' or '1'")
+            if name == "ignore_data_skipping_indices" and not re.fullmatch(r"[A-Za-z0-9_]+(?:,[A-Za-z0-9_]+)*", value):
+                raise ValueError("ClickHouse query setting 'ignore_data_skipping_indices' contains invalid index names")
             if name == "max_execution_time":
                 _parse_max_execution_time(value)
             if name == "max_bytes_before_external_group_by":
