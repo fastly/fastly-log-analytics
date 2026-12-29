@@ -214,10 +214,11 @@ def test_crawler_disparity_referrals_split_and_prewhere_chdb_parity(
     base_sql = sql_queries.crawler_disparity_referrals_sql(**common_kw, phase="baseline")
 
     for s in (both_sql, win_sql, base_sql):
-        assert "WITH ref_vals AS (" in s
-        assert "ua_vals AS (" in s
-        assert "INNER JOIN ua_vals AS u ON" in s
-        assert "LEFT JOIN ref_vals AS r ON" in s
+        assert "WITH ref_vals AS (" not in s
+        assert "ua_vals AS (" not in s
+        assert "INNER JOIN " not in s
+        assert "LEFT JOIN " not in s
+        assert s.count(f"FROM {table} PREWHERE ") == 1
         pre, where = s.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
         assert "multiSearchAnyCaseInsensitive" not in pre
         assert "multiSearchAnyCaseInsensitive" in s
