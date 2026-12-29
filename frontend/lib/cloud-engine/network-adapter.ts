@@ -29,7 +29,7 @@ import { enrichShieldingRouteWithPopDistance } from "./origin";
 import { shapeShieldingRoutes } from "./origin-rollup";
 import { bodyOrHeaderServiceId, extractFilterFieldNames, queryRange, readRequestParams, resolveRangeTokenWindow } from "./query-params";
 import { CloudBudgetError, formatBudgetAmount } from "./range-loader";
-import type { CloudQueryContext } from "./readiness";
+import { publishCloudWorkerTelemetry, type CloudQueryContext } from "./readiness";
 import { getOrCreateAgg } from "./residual-primitives";
 import { hasFilterValues } from "./rollup-sections";
 import { currentOpsCacheEpoch } from "./telemetry/sources";
@@ -212,7 +212,7 @@ export async function cloudNetworkRollup(
     return null;
   }
   if (isShieldingPartial(answer)) {
-    return cloudNetworkShielding(request, path, entryMetaEpoch, deps, { ...answer, start, end });
+    return cloudNetworkShielding(request, path, entryMetaEpoch, deps, { ...answer, start, end }, origin);
   }
   if (!isNetworkPartial(answer)) return answer ? deps.jsonResponse(answer, request) : null;
   const residual = await deps.reenterRequest(new Request(request.url, {
@@ -272,7 +272,11 @@ export async function cloudNetworkShielding(
     | "withLoading"
   >,
   partial?: ShieldingPartial & { start: string; end: string },
+  origin?: CloudQueryContext,
 ): Promise<Response | null> {
+  const telemetryT0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const elapsedMs = () =>
+    Math.max(0, Math.round(((typeof performance !== "undefined" ? performance.now() : Date.now()) - telemetryT0) * 10) / 10);
   deps.assertAdapterEpoch(request, entryMetaEpoch);
   const params = await readRequestParams(request) as NetworkQueryParams & Record<string, unknown>;
   deps.assertAdapterEpoch(request, entryMetaEpoch);
@@ -312,6 +316,11 @@ export async function cloudNetworkShielding(
     if (cached) {
       shieldingCache.delete(cacheKey);
       shieldingCache.set(cacheKey, cached);
+      publishCloudWorkerTelemetry(
+        { files_fetched: 0, rows_scanned: 0, duration_ms: elapsedMs() },
+        serviceId ?? null,
+        origin,
+      );
       const body = path === "/api/network/bundle"
         ? networkBundle(cached, null, null, null)
         : cached;
@@ -334,6 +343,7 @@ export async function cloudNetworkShielding(
 
   const phase1Cols: readonly string[] = isUnfiltered ? SHIELDING_UNIFIED_COLUMNS : SHIELDING_PHASE1_COLUMNS;
   let activeCols: readonly string[] | null = [...phase1Cols];
+  let rowsScanned = 0;
   return deps.withAnalyticalQueue(async () => {
     try {
       deps.assertAdapterEpoch(request, entryMetaEpoch);
@@ -368,6 +378,7 @@ export async function cloudNetworkShielding(
            FROM requests
            WHERE ${timeWhere} AND "edge" = false AND "prid" IS NOT NULL AND "prid" != ''`;
           await loaded.forEachRow(sql, r => {
+            rowsScanned += 1;
             const prid = typeof r.prid === "string" ? r.prid : String(r.prid ?? "");
             if (!prid) return;
             const pop = r.pop == null ? "" : String(r.pop).toUpperCase();
@@ -484,6 +495,7 @@ export async function cloudNetworkShielding(
                FROM requests
                WHERE ${edgeWhere} AND "edge" = true AND "rid" IS NOT NULL AND "rid" != ''${ridFilterSql}`;
               await loaded.forEachRow(sql, r => {
+                rowsScanned += 1;
                 const rid = typeof r.rid === "string" ? r.rid : String(r.rid ?? "");
                 if (!rid) return;
                 const shields = shieldByPrid.get(rid);
@@ -594,6 +606,14 @@ export async function cloudNetworkShielding(
         throw networkBudgetError(error, ["shielding"], activeCols);
       }
       throw error;
+    } finally {
+      if (!request.signal.aborted) {
+        publishCloudWorkerTelemetry(
+          { rows_scanned: rowsScanned, duration_ms: elapsedMs() },
+          serviceId ?? null,
+          origin,
+        );
+      }
     }
   });
 }

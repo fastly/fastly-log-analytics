@@ -523,7 +523,7 @@ describe("networkFromRollup", () => {
     expect(s.log.files.filter(key => key !== day.key).sort()).toEqual(HOURS.map(hour => hour.key).sort());
   });
 
-  it("fetches a full manifest in standaloneShielding when prefetched is summaryFirst", async () => {
+  it("fetches only view=raw (not summaries=1) in standaloneShielding when prefetched summaryFirst has loose summaries", async () => {
     const win = WINDOWS[0];
     const s = source([win], { [win.key]: routes(win) });
     const summaryFirstManifest = { raw: fixturePage([]), summaries: fixturePage([win]), summaryFirst: true };
@@ -537,6 +537,7 @@ describe("networkFromRollup", () => {
     );
     expect(served).toMatchObject({ shielding_analysis: { rows: [{ requests: 3 }] } });
     expect(s.log.json.some((u) => u.startsWith("/api/files"))).toBe(true);
+    expect(s.log.json.some((u) => u.includes("summaries=1"))).toBe(false);
   });
 
   it("does not trust old shielding proofs that predate the stricter join", async () => {
@@ -3690,5 +3691,102 @@ describe("standaloneShielding fanout cap, preflight spec isolation, and telemetr
     expect(hasCachedSummaryRollup(src, emptyHour, SHIELDING_PREFLIGHT_SUMMARY_SPEC)).toBe(true);
     expect(hasCachedSummaryRollup(src, emptyHour, NETWORK_SUMMARY_SPEC)).toBe(false);
     expect(telemetry.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("reuses a certified summaryFirst day_bundle in standaloneShielding without listing /api/files", async () => {
+    const day = fixtureFiles("day")[0];
+    const dayStart = Date.parse(day.start);
+    const certDayBuf = await makeShieldSummary(dayStart, { includeRoute: true, shieldReqs: 7 });
+    const dayBundle: ManifestFile = {
+      ...day,
+      size: certDayBuf.byteLength,
+      etag: `"day-cert-sf"`,
+      kind: "day",
+    };
+    const src = Object.assign(
+      fixtureSource([fixturePage([])], { [dayBundle.key]: certDayBuf }, { json: [], files: [] }, [fixturePage([])]),
+      { cacheScope: "r21-shield-summary-first-day" },
+    );
+    const served = await networkFromRollup(
+      "/api/network-health",
+      {
+        start_time: dayBundle.start,
+        end_time: dayBundle.end,
+        sections: ["shielding_analysis"],
+      },
+      src,
+      undefined,
+      undefined,
+      {
+        rollupManifest: {
+          raw: fixturePage([]),
+          summaries: fixturePage([dayBundle]),
+          summaryFirst: true,
+        },
+      },
+    );
+    expect(served).toMatchObject({ shielding_analysis: { has_data: true, rows: [{ requests: 7 }] } });
+    expect(src.log.json).toEqual([]);
+  });
+
+  it("counts rejected hour_bundles in standaloneShielding telemetry and lists view=raw only for the rejected hour", async () => {
+    const h0 = HOURS[0];
+    const h1 = HOURS[1];
+    const h0Start = Date.parse(h0.start);
+    const h1Start = Date.parse(h1.start);
+    const uncertH0Buf = await makeShieldSummary(h0Start, { includeRoute: false, shieldReqs: 2 });
+    const certH1Buf = await makeShieldSummary(h1Start, { includeRoute: true, shieldReqs: 6 });
+    const h0File: ManifestFile = { ...h0, size: uncertH0Buf.byteLength, etag: `"h0-uncert-r21"`, kind: "hour" };
+    const h1File: ManifestFile = { ...h1, size: certH1Buf.byteLength, etag: `"h1-cert-r21"`, kind: "hour" };
+    const h0Raw = RAW.filter((f) => Date.parse(f.start) >= h0Start && Date.parse(f.end) <= Date.parse(h0.end));
+    const telemetry: RollupTelemetry[] = [];
+    const src = Object.assign(
+      fixtureSource(
+        [fixturePage(h0Raw)],
+        { [h0File.key]: uncertH0Buf, [h1File.key]: certH1Buf },
+        { json: [], files: [] },
+        [fixturePage([])],
+      ),
+      {
+        cacheScope: "r21-shield-hour-reject",
+        onRollupTelemetry: (sample: RollupTelemetry) => telemetry.push(sample),
+      },
+    );
+    const answer = await networkFromRollup(
+      "/api/network-health",
+      {
+        start_time: h0File.start,
+        end_time: h1File.end,
+        sections: ["shielding_analysis"],
+      },
+      src,
+      undefined,
+      undefined,
+      {
+        rollupManifest: {
+          raw: fixturePage([]),
+          summaries: fixturePage([h0File, h1File]),
+          summaryFirst: true,
+        },
+      },
+    );
+    expect(isShieldingPartial(answer)).toBe(true);
+    if (!isShieldingPartial(answer)) return;
+    expect(answer.intervals).toEqual([{ startMs: h0Start, endMs: Date.parse(h0File.end) }]);
+    expect(answer.routes).toHaveLength(1);
+    expect(answer.routes[0][1]).toBe(6);
+    expect(src.log.json.length).toBe(1);
+    expect(src.log.json[0]).toContain(encodeURIComponent(h0File.start));
+    expect(src.log.json[0]).not.toContain("summaries=1");
+    expect(
+      telemetry.some(
+        (t) =>
+          t.replanCount === 1 &&
+          t.rejectedCount === 1 &&
+          t.rejectedReason === "missing_parts" &&
+          t.rejectedCounts?.missing_parts === 1 &&
+          t.rejectedKinds?.hour === 1,
+      ),
+    ).toBe(true);
   });
 });

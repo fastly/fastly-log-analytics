@@ -1,12 +1,13 @@
 // @vitest-environment node
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { describe, expect, it, vi } from "vitest";
-import type { ManifestFile } from "./dashboard/manifest";
+import { clearManifestCache, type ManifestFile } from "./dashboard/manifest";
 import { wholeFileIdentity } from "./dashboard/projected-read";
 import type { SummaryProjectionSource } from "./dashboard/summary-projection";
 import { LARGE_WHOLE_MIN_BYTES } from "./fetch-lanes";
 import { toFiniteNumber } from "./residual-primitives";
 import {
+  readBreakdownFieldsForEntries,
   readSecurityResidual,
   readTlsPopulatedForIntervals,
   SECURITY_RESIDUAL_MAX_BYTES,
@@ -131,6 +132,169 @@ describe("security-residual whole-file cache identity", () => {
       expectedEtag: file.etag,
     });
     expect(calls).toEqual([`hasFile:${file.key}`, `fetchFile:${file.key}`]);
+  });
+
+  it("fetches view=raw when rawFiles omits a covered summaryFirst bundle instead of returning null or 0", async () => {
+    const bundle: ManifestFile = {
+      key: "processed/summary_bundle/request/year=2026/month=12/day=22/hour_bundle=10-c1-n2-h1.parquet",
+      start: new Date(t0).toISOString(),
+      end: new Date(t1).toISOString(),
+      size: 512,
+      rows: 2,
+      kind: "hour",
+    };
+    const otherHourRaw: ManifestFile = {
+      key: "raw/hour11.parquet",
+      start: new Date(t1).toISOString(),
+      end: new Date(t1 + 3_600_000).toISOString(),
+      size: 512,
+      rows: 1,
+    };
+    const rawH10: ManifestFile = {
+      key: "raw/hour10.parquet",
+      start: new Date(t0).toISOString(),
+      end: new Date(t1).toISOString(),
+      size: parquetBytes.byteLength,
+      rows: 1,
+      etag: '"etag-h10"',
+    };
+    const fetchJsonUrls: string[] = [];
+    const fetchedKeys: string[] = [];
+    const source = {
+      cacheScope: "svc-tls-summary-first",
+      fetchJson: async (url: string) => {
+        fetchJsonUrls.push(url);
+        return { files: [rawH10], next_cursor: null, complete: true };
+      },
+      fetchFile: async (key: string) => {
+        fetchedKeys.push(key);
+        return { bytes: parquetBytes.slice(0), cached: false };
+      },
+    };
+
+    // Empty rawFiles (fully bundled summaryFirst window)
+    const fromEmpty = await readTlsPopulatedForIntervals(
+      source,
+      [{ covers: [bundle] }],
+      [],
+      t0 + 500,
+      t1 - 500,
+      "tls_ciphers_sha",
+      new AbortController().signal,
+    );
+    expect(fromEmpty).toBe(1);
+    expect(fetchJsonUrls.length).toBe(1);
+    expect(fetchJsonUrls[0]).not.toContain("summaries=1");
+    expect(fetchedKeys).toEqual([rawH10.key]);
+
+    // Non-empty rawFiles containing only a different hour must NOT silently return 0.
+    clearManifestCache();
+    fetchJsonUrls.length = 0;
+    fetchedKeys.length = 0;
+    const partialSource = {
+      cacheScope: "svc-tls-summary-first-partial",
+      fetchJson: async (url: string) => {
+        fetchJsonUrls.push(url);
+        return { files: [rawH10], next_cursor: null, complete: true };
+      },
+      fetchFile: async (key: string) => {
+        fetchedKeys.push(key);
+        return { bytes: parquetBytes.slice(0), cached: false };
+      },
+    };
+    const fromPartial = await readTlsPopulatedForIntervals(
+      partialSource,
+      [{ covers: [bundle] }],
+      [otherHourRaw],
+      t0,
+      t1,
+      "tls_ciphers_sha",
+      new AbortController().signal,
+    );
+    expect(fromPartial).toBe(1);
+    expect(fetchJsonUrls.length).toBe(1);
+    expect(fetchedKeys).toEqual([rawH10.key]);
+
+    // Without fetchJson, missing coverage must return null rather than silently returning 0.
+    const withoutFetchJson = await readTlsPopulatedForIntervals(
+      { fetchFile: source.fetchFile },
+      [{ covers: [bundle] }],
+      [otherHourRaw],
+      t0,
+      t1,
+      "tls_ciphers_sha",
+      new AbortController().signal,
+    );
+    expect(withoutFetchJson).toBeNull();
+  });
+
+  it("rebuilds exact breakdown counts and HLL IP sketches in readBreakdownFieldsForEntries and refuses client_ip", async () => {
+    const rawBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0 + 1_000), new Date(t0 + 2_000), new Date(t0 + 3_000)] },
+        { name: "ts_ms", type: "INT64", data: [BigInt(t0 + 1_000), BigInt(t0 + 2_000), BigInt(t0 + 3_000)] },
+        { name: "ip", type: "STRING", data: ["1.1.1.1", "2.2.2.2", "3.3.3.3"] },
+        { name: "tls_ciphers_sha", type: "STRING", data: ["sha-a", "sha-a", ""] },
+      ],
+    });
+    const rawFile: ManifestFile = {
+      key: "raw/bd-h10.parquet",
+      start: new Date(t0).toISOString(),
+      end: new Date(t1).toISOString(),
+      size: rawBuf.byteLength,
+      rows: 3,
+      etag: '"etag-bd"',
+    };
+    const bundle: ManifestFile = {
+      key: "processed/summary_bundle/request/year=2026/month=12/day=22/hour_bundle=10-c1-n3-h1.parquet",
+      start: new Date(t0).toISOString(),
+      end: new Date(t1).toISOString(),
+      size: 256,
+      rows: 3,
+      kind: "hour",
+    };
+    const fetchJson = vi.fn(async () => ({ files: [rawFile], next_cursor: null, complete: true }));
+    const fetchFile = vi.fn(async () => ({ bytes: rawBuf.slice(0), cached: false }));
+    const recovered = await readBreakdownFieldsForEntries(
+      { cacheScope: "bd-test", fetchJson, fetchFile },
+      [{ entry: { covers: [bundle] }, fields: ["tls_ciphers_sha"] }],
+      [],
+      t0,
+      t1,
+      new AbortController().signal,
+    );
+    expect(recovered).not.toBeNull();
+    const patch = recovered!.get(0)!;
+    expect(patch.ipCoverage.get("tls_ciphers_sha")).toBe(true);
+    expect(patch.totals.get("tls_ciphers_sha")).toEqual({ count: 3, truncated: false });
+    expect(patch.fields.get("tls_ciphers_sha")?.get("sha-a")).toBe(2);
+    expect(patch.fields.get("tls_ciphers_sha")?.get("")).toBe(1);
+    expect(patch.ipSketches.get("tls_ciphers_sha")?.get("sha-a")?.count()).toBe(2);
+    expect(patch.ipSketches.get("tls_ciphers_sha")?.has("")).toBe(false);
+    expect(fetchJson).toHaveBeenCalledTimes(1);
+
+    const customIpBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0 + 1_000)] },
+        { name: "ts_ms", type: "INT64", data: [BigInt(t0 + 1_000)] },
+        { name: "ip", type: "STRING", data: ["1.1.1.1"] },
+        { name: "client_ip", type: "STRING", data: ["9.9.9.9"] },
+        { name: "tls_ciphers_sha", type: "STRING", data: ["sha-a"] },
+      ],
+    });
+    const refused = await readBreakdownFieldsForEntries(
+      {
+        cacheScope: "bd-client-ip",
+        fetchJson,
+        fetchFile: async () => ({ bytes: customIpBuf.slice(0), cached: false }),
+      },
+      [{ entry: { covers: [bundle] }, fields: ["tls_ciphers_sha"] }],
+      [],
+      t0,
+      t1,
+      new AbortController().signal,
+    );
+    expect(refused).toBeNull();
   });
 });
 

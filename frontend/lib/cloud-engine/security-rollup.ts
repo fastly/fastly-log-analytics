@@ -51,9 +51,11 @@ import { hasFilterValues, SECURITY_ROLLUP_SECTIONS, singleLowCardFilter } from "
 import { loadAsnNames } from "./asn-names";
 import {
   clearSecurityResidualCache,
+  readBreakdownFieldsForEntries,
   readSecurityResidual,
   readTlsPopulatedForIntervals,
   SECURITY_RESIDUAL_MAX_BYTES,
+  type RawBreakdownRecovery,
 } from "./security-residual";
 import { GENERATED_CLOUD_IP_SKETCH_FIELDS } from "../generated/catalogMeta.generated";
 import { dimensionBreakdownFromRollup, type CloudDimensionBreakdownSpec } from "./breakdowns";
@@ -1944,6 +1946,9 @@ export async function securityAggregatesFromRollup(
   rollup: SecurityRollup,
   body: SecurityRollupBody,
   rawTlsFallback?: (truncated: SecurityRollup["files"]) => Promise<number | null>,
+  rawBreakdownFallback?: (
+    requests: readonly { entry: SecurityRollup["files"][number]; fields: readonly string[] }[],
+  ) => Promise<Map<number, RawBreakdownRecovery> | null>,
 ): Promise<(SecurityAggregatesResponse & { rollup: NetworkRollupMeta; sampling?: { weighted: true; min_sample_prob: number } }) | null> {
   const sections = expandSecuritySections(body.sections);
   const statusFilter = statusPivotFilter(body);
@@ -1959,12 +1964,13 @@ export async function securityAggregatesFromRollup(
   }
   // Raw prefers a custom `client_ip` over `ip` and `proxy_type` over `p_type`; summaries hold only the latter.
   const hasCustomField = (field: string) => rollup.files.some(({ summary }) => summary.totals.has(field));
-  const dataRollup = statusFilter === null ? rollup : statusSliceRollup(rollup, statusFilter, sections);
+  let dataRollup = statusFilter === null ? rollup : statusSliceRollup(rollup, statusFilter, sections);
   if (!dataRollup) {
     warnSecurityFallback("status_slice");
     return null;
   }
   const effectiveTlsFallback = statusFilter === null ? rawTlsFallback : undefined;
+  const effectiveBreakdownFallback = statusFilter === null ? rawBreakdownFallback : undefined;
   const out: SecurityAggregatesResponse = {
     rdns_verification_available: false,
   };
@@ -1978,27 +1984,132 @@ export async function securityAggregatesFromRollup(
     return null;
   }
 
-  const breakdownHelpers = {
+  const makeBreakdownHelpers = (activeRollup: SecurityRollup, approx: string[], lb: string[]) => ({
     hasCustomField,
-    sumField: (field: string) => sumFields(dataRollup, field),
-    fieldCut: (field: string) => fieldCut(dataRollup, field),
-    approximate,
-    lowerBound,
-  };
+    sumField: (field: string) => sumFields(activeRollup, field),
+    fieldCut: (field: string) => fieldCut(activeRollup, field),
+    approximate: approx,
+    lowerBound: lb,
+  });
 
   const breakdownOut = out as Record<string, unknown>;
-  for (const spec of Object.values(SECURITY_DIMENSION_BREAKDOWNS)) {
-    if (!sections.has(spec.section)) continue;
+  const activeBreakdownSpecs = Object.values(SECURITY_DIMENSION_BREAKDOWNS).filter((spec) =>
+    sections.has(spec.section),
+  );
+  const failedSpecs: Array<{
+    spec: CloudDimensionBreakdownSpec<SecuritySectionName, unknown>;
+    reason: string;
+  }> = [];
+  for (const spec of activeBreakdownSpecs) {
+    const typedSpec = spec as CloudDimensionBreakdownSpec<SecuritySectionName, unknown>;
+    const specApprox: string[] = [];
+    const specLowerBound: string[] = [];
     const rows = dimensionBreakdownFromRollup(
-      spec as CloudDimensionBreakdownSpec<SecuritySectionName, unknown>,
+      typedSpec,
       dataRollup.files,
-      breakdownHelpers,
+      makeBreakdownHelpers(dataRollup, specApprox, specLowerBound),
     );
     if (rows === null) {
-      warnSecurityFallback(`breakdown:${spec.section}`);
+      if (typedSpec.rejectOnCustomClientIp && hasCustomField("client_ip")) {
+        warnSecurityFallback(`breakdown:${typedSpec.section}`, "client_ip");
+        return null;
+      }
+      const missingEmpty =
+        typedSpec.includeSharePct &&
+        dataRollup.files.some(({ summary }) => {
+          const total = summary.totals.get(typedSpec.field);
+          return Boolean(total && summary.fields.get(typedSpec.field)?.get("") === undefined && total.truncated);
+        });
+      const reason = missingEmpty ? "empty_truncated" : "ip_coverage";
+      if (!effectiveBreakdownFallback) {
+        warnSecurityFallback(`breakdown:${typedSpec.section}`, reason);
+        return null;
+      }
+      failedSpecs.push({ spec: typedSpec, reason });
+      continue;
+    }
+    approximate.push(...specApprox);
+    lowerBound.push(...specLowerBound);
+    breakdownOut[typedSpec.section] = rows;
+  }
+
+  if (failedSpecs.length > 0) {
+    const fieldsByEntryIdx = new Map<number, Set<string>>();
+    const markEntryField = (idx: number, field: string) => {
+      let set = fieldsByEntryIdx.get(idx);
+      if (!set) {
+        set = new Set();
+        fieldsByEntryIdx.set(idx, set);
+      }
+      set.add(field);
+    };
+    for (const { spec } of failedSpecs) {
+      for (let i = 0; i < dataRollup.files.length; i++) {
+        const { summary } = dataRollup.files[i];
+        const total = summary.totals.get(spec.field);
+        const missingEmpty =
+          spec.includeSharePct &&
+          Boolean(total && summary.fields.get(spec.field)?.get("") === undefined && total.truncated);
+        const missingIp =
+          spec.includeUniqIp &&
+          (total?.count ?? 0) > 0 &&
+          (summary.fields.get(spec.field)?.size ?? 0) > 0 &&
+          summary.ipCoverage?.get(spec.field) !== true;
+        if (missingEmpty || missingIp) markEntryField(i, spec.field);
+      }
+    }
+    const currentRollup = dataRollup;
+    const recoveryIndices = [...fieldsByEntryIdx.keys()].sort((a, b) => a - b);
+    const recoveryRequests = recoveryIndices.map((idx) => ({
+      entry: currentRollup.files[idx],
+      fields: [...fieldsByEntryIdx.get(idx)!],
+    }));
+    const recovered =
+      recoveryRequests.length > 0
+        ? await effectiveBreakdownFallback!(recoveryRequests)
+        : null;
+    if (!recovered) {
+      for (const { spec, reason } of failedSpecs) {
+        warnSecurityFallback(`breakdown:${spec.section}`, reason);
+      }
       return null;
     }
-    breakdownOut[spec.section] = rows;
+    const patchedFiles = dataRollup.files.slice();
+    for (let reqIdx = 0; reqIdx < recoveryIndices.length; reqIdx++) {
+      const entryIdx = recoveryIndices[reqIdx];
+      const patch = recovered.get(reqIdx);
+      if (!patch) continue;
+      const orig = patchedFiles[entryIdx];
+      const fields = new Map(orig.summary.fields);
+      const totals = new Map(orig.summary.totals);
+      const ipSketches = new Map(orig.summary.ipSketches);
+      const ipCoverage = new Map(orig.summary.ipCoverage ?? []);
+      for (const [field, counts] of patch.fields) fields.set(field, counts);
+      for (const [field, total] of patch.totals) totals.set(field, total);
+      for (const [field, sketches] of patch.ipSketches) ipSketches.set(field, sketches);
+      for (const [field, covered] of patch.ipCoverage) ipCoverage.set(field, covered);
+      patchedFiles[entryIdx] = {
+        ...orig,
+        summary: { ...orig.summary, fields, totals, ipSketches, ipCoverage },
+      };
+    }
+    dataRollup = { ...dataRollup, files: patchedFiles };
+    for (const { spec, reason } of failedSpecs) {
+      const specApprox: string[] = [];
+      const specLowerBound: string[] = [];
+      const rows = dimensionBreakdownFromRollup(
+        spec,
+        dataRollup.files,
+        makeBreakdownHelpers(dataRollup, specApprox, specLowerBound),
+      );
+      if (rows === null) {
+        warnSecurityFallback(`breakdown:${spec.section}`, reason);
+        return null;
+      }
+      approximate.push(...specApprox);
+      lowerBound.push(...specLowerBound);
+      breakdownOut[spec.section] = rows;
+    }
   }
 
   if (sections.has("fingerprint_coverage")) {
@@ -2273,8 +2384,20 @@ export async function securityFromRollup(
   try {
     return threatIntel
       ? threatIntelFromRollup(rollup)
-      : await securityAggregatesFromRollup(rollup, body, (truncated) =>
-          readTlsPopulatedForIntervals(source, truncated, rollup.rawFiles ?? [], fromMs, toMs, TLS, signal),
+      : await securityAggregatesFromRollup(
+          rollup,
+          body,
+          (truncated) =>
+            readTlsPopulatedForIntervals(source, truncated, rollup.rawFiles ?? [], fromMs, toMs, TLS, signal),
+          (requests) =>
+            readBreakdownFieldsForEntries(
+              source,
+              requests.map(({ entry, fields }) => ({ entry, fields })),
+              rollup.rawFiles ?? [],
+              fromMs,
+              toMs,
+              signal,
+            ),
         );
   } finally {
     if (source.onRollupTelemetry && !signal?.aborted) {
