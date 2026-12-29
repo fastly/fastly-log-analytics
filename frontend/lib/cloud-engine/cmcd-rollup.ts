@@ -7,6 +7,7 @@ import { MissingCloudFileError } from "./dashboard/file-errors";
 import { Hll } from "./dashboard/hll";
 import { mergeHistogramBytes, mergeHllBytes } from "./rollup-merge";
 import { filesOverlapping, fetchManifest, type ManifestFile } from "./dashboard/manifest";
+import type { RollupBundleKind, RollupRejectedReason, RollupTelemetry } from "./dashboard/rollup-query";
 import { hasLegacyUncatalogedFiles } from "./dashboard/catalog-manifest";
 import { readColumns } from "./dashboard/parquet";
 import { wholeFileIdentity } from "./dashboard/projected-read";
@@ -30,7 +31,77 @@ export const MAX_CMCD_ROLLUP_FILES = 2048;
 export const MAX_CMCD_WINDOW_BYTES = 32 * 1024 * 1024;
 
 export type CmcdRollupSource = Pick<FileSource, "fetchJson" | "fetchFile"> &
-  Partial<Pick<FileSource, "cacheScope">>;
+  Partial<Pick<FileSource, "cacheScope">> & {
+    onRollupTelemetry?: (telemetry: RollupTelemetry) => void;
+  };
+
+const cmcdPerfNow = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+const roundCmcdMs = (ms: number) => Math.max(0, Math.round(ms * 10) / 10);
+
+function cmcdBundleKind(file: ManifestFile): RollupBundleKind {
+  if (file.kind === "day" || file.key.includes("/day_bundle=")) return "day";
+  if (file.key.includes("/open_bundle=")) return "open";
+  if (file.kind === "hour" || file.key.includes("/hour_bundle=")) return "hour";
+  return "summary";
+}
+
+type CmcdTelemetryState = {
+  planMs: number;
+  cacheLookupMs: number;
+  fetchWaitMs: number;
+  decodeMs: number;
+  mergeMs: number;
+  replanCount: number;
+  rejectedCount: number;
+  rejectedReason: RollupRejectedReason | null;
+  rejectedCounts: Partial<Record<RollupRejectedReason, number>>;
+  rejectedKinds: Partial<Record<RollupBundleKind, number>>;
+};
+
+function createCmcdTelemetry(): CmcdTelemetryState {
+  return {
+    planMs: 0,
+    cacheLookupMs: 0,
+    fetchWaitMs: 0,
+    decodeMs: 0,
+    mergeMs: 0,
+    replanCount: 0,
+    rejectedCount: 0,
+    rejectedReason: null,
+    rejectedCounts: {},
+    rejectedKinds: {},
+  };
+}
+
+function noteCmcdRejection(
+  telemetry: CmcdTelemetryState | undefined,
+  reason: RollupRejectedReason,
+  kind: RollupBundleKind,
+): void {
+  if (!telemetry) return;
+  telemetry.rejectedCount += 1;
+  telemetry.rejectedReason ??= reason;
+  telemetry.rejectedCounts[reason] = (telemetry.rejectedCounts[reason] ?? 0) + 1;
+  telemetry.rejectedKinds[kind] = (telemetry.rejectedKinds[kind] ?? 0) + 1;
+}
+
+function emitCmcdTelemetry(source: CmcdRollupSource, telemetry: CmcdTelemetryState): void {
+  if (!source.onRollupTelemetry) return;
+  const hasCounts = Object.keys(telemetry.rejectedCounts).length > 0;
+  const hasKinds = Object.keys(telemetry.rejectedKinds).length > 0;
+  source.onRollupTelemetry({
+    planMs: roundCmcdMs(telemetry.planMs),
+    cacheLookupMs: roundCmcdMs(telemetry.cacheLookupMs),
+    fetchWaitMs: roundCmcdMs(telemetry.fetchWaitMs),
+    decodeMs: roundCmcdMs(telemetry.decodeMs),
+    mergeMs: roundCmcdMs(telemetry.mergeMs),
+    replanCount: telemetry.replanCount,
+    rejectedCount: telemetry.rejectedCount,
+    rejectedReason: telemetry.rejectedReason,
+    ...(hasCounts ? { rejectedCounts: { ...telemetry.rejectedCounts } } : {}),
+    ...(hasKinds ? { rejectedKinds: { ...telemetry.rejectedKinds } } : {}),
+  });
+}
 
 type DecodedCmcdFile = {
   rows: number;
@@ -271,6 +342,13 @@ function cmcdStatusFilter(params: CmcdQueryParams): string | null {
 }
 
 function decodeStatusKey(raw: string): [string, string] | null {
+  const len = raw.length;
+  if (len >= 7 && raw.charCodeAt(0) === 91 && raw.charCodeAt(1) === 34 && raw.charCodeAt(len - 2) === 34 && raw.charCodeAt(len - 1) === 93) {
+    const sep = raw.indexOf('","', 2);
+    if (sep !== -1 && raw.indexOf("\\", 2) === -1 && raw.indexOf('"', 2) === sep && raw.indexOf('"', sep + 3) === len - 2) {
+      return [raw.slice(2, sep), raw.slice(sep + 3, len - 2)];
+    }
+  }
   try {
     const parsed: unknown = JSON.parse(raw);
     if (
@@ -394,53 +472,70 @@ export async function cmcdFromRollup(
   const toMs = parseEpochMs(params.end_time);
   if (fromMs === null || toMs === null || toMs <= fromMs) return null;
 
+  const telemetry = source.onRollupTelemetry ? createCmcdTelemetry() : undefined;
   const fromIso = new Date(fromMs).toISOString();
   const toIso = new Date(toMs).toISOString();
-  const files = await listCmcdRollupFiles(
-    source.fetchJson,
-    fromIso,
-    toIso,
-    fromMs,
-    toMs,
-    signal,
-  );
-  if (!files) return null;
-  if (files.length === 0) {
-    const available = typeof params.available === "boolean" ? params.available : true;
-    const raw = await fetchManifest(source.fetchJson, fromIso, toIso, signal, "request", "raw");
-    if (raw.complete && !hasLegacyUncatalogedFiles(raw.files)) {
-      return emptyCmcdAggregates(available);
-    }
-    return null;
-  }
   try {
-    return await cmcdFromFiles(files, params, fromMs, toMs, source, signal);
-  } catch (error) {
-    if (signal?.aborted || !(error instanceof MissingCloudFileError)) throw error;
-    const missing = files.find((file) => file.key === error.key);
-    if (missing?.kind !== "hour" && missing?.kind !== "day") throw error;
-    // An open hour's snapshot is replaced as the hour grows: a fresh summary view names its
-    // successor. A bundle storage lost stays listed, and its hours' windows answer exactly.
-    const relisted = await listCmcdRollupFiles(source.fetchJson, fromIso, toIso, fromMs, toMs, signal);
-    if (relisted && relisted.length > 0 && !relisted.some((file) => file.key === error.key)) {
-      try {
-        return await cmcdFromFiles(relisted, params, fromMs, toMs, source, signal);
-      } catch (retryError) {
-        if (signal?.aborted || !(retryError instanceof MissingCloudFileError)) throw retryError;
-      }
-    }
-    console.warn(`fla: CMCD bundle ${error.key} is listed but missing; reading its windows`);
-    const windows = await listCmcdSummaryFiles(
+    const listT0 = telemetry ? cmcdPerfNow() : 0;
+    const files = await listCmcdRollupFiles(
       source.fetchJson,
       fromIso,
       toIso,
       fromMs,
       toMs,
-      MAX_CMCD_ROLLUP_FILES,
       signal,
     );
-    if (!windows || windows.length === 0) return null;
-    return cmcdFromFiles(windows, params, fromMs, toMs, source, signal);
+    if (telemetry) telemetry.planMs += cmcdPerfNow() - listT0;
+    if (!files) return null;
+    if (files.length === 0) {
+      const available = typeof params.available === "boolean" ? params.available : true;
+      const rawT0 = telemetry ? cmcdPerfNow() : 0;
+      const raw = await fetchManifest(source.fetchJson, fromIso, toIso, signal, "request", "raw");
+      if (telemetry) telemetry.planMs += cmcdPerfNow() - rawT0;
+      if (raw.complete && !hasLegacyUncatalogedFiles(raw.files)) {
+        return emptyCmcdAggregates(available);
+      }
+      return null;
+    }
+    try {
+      return await cmcdFromFiles(files, params, fromMs, toMs, source, signal, telemetry);
+    } catch (error) {
+      if (signal?.aborted || !(error instanceof MissingCloudFileError)) throw error;
+      const missing = files.find((file) => file.key === error.key);
+      if (missing?.kind !== "hour" && missing?.kind !== "day") throw error;
+      noteCmcdRejection(telemetry, "missing_parts", cmcdBundleKind(missing));
+      if (telemetry) telemetry.replanCount += 1;
+      // An open hour's snapshot is replaced as the hour grows: a fresh summary view names its
+      // successor. A bundle storage lost stays listed, and its hours' windows answer exactly.
+      const relistT0 = telemetry ? cmcdPerfNow() : 0;
+      const relisted = await listCmcdRollupFiles(source.fetchJson, fromIso, toIso, fromMs, toMs, signal);
+      if (telemetry) telemetry.planMs += cmcdPerfNow() - relistT0;
+      if (relisted && relisted.length > 0 && !relisted.some((file) => file.key === error.key)) {
+        try {
+          return await cmcdFromFiles(relisted, params, fromMs, toMs, source, signal, telemetry);
+        } catch (retryError) {
+          if (signal?.aborted || !(retryError instanceof MissingCloudFileError)) throw retryError;
+        }
+      }
+      console.warn(`fla: CMCD bundle ${error.key} is listed but missing; reading its windows`);
+      const winT0 = telemetry ? cmcdPerfNow() : 0;
+      const windows = await listCmcdSummaryFiles(
+        source.fetchJson,
+        fromIso,
+        toIso,
+        fromMs,
+        toMs,
+        MAX_CMCD_ROLLUP_FILES,
+        signal,
+      );
+      if (telemetry) telemetry.planMs += cmcdPerfNow() - winT0;
+      if (!windows || windows.length === 0) return null;
+      return await cmcdFromFiles(windows, params, fromMs, toMs, source, signal, telemetry);
+    }
+  } finally {
+    if (telemetry && !signal?.aborted) {
+      emitCmcdTelemetry(source, telemetry);
+    }
   }
 }
 
@@ -451,6 +546,7 @@ async function cmcdFromFiles(
   toMs: number,
   source: CmcdRollupSource,
   signal?: AbortSignal,
+  telemetry?: CmcdTelemetryState,
 ) {
   const statusFilter = cmcdStatusFilter(params);
   const statusKeyPrefix = statusFilter !== null ? `["${statusFilter}",` : null;
@@ -466,8 +562,10 @@ async function cmcdFromFiles(
   const fileDimTotals: Array<Map<string, number>> = [];
   const fileStatusDimTotals: Array<{ sawStatusBucket: boolean; dims: Map<string, number> }> = [];
   let minSampleProb = 1;
+  let statusPivotUnavailable = false;
 
   await mapLimit(files, CMCD_FETCH_CONCURRENCY, async (file) => {
+    if (statusPivotUnavailable) return;
     const dims = new Map<string, number>();
     fileDimTotals.push(dims);
     const statusDims = new Map<string, number>();
@@ -476,13 +574,21 @@ async function cmcdFromFiles(
     const cacheKey = cmcdFileCacheKey(source, file);
     let decoded = getCachedCmcdFile(cacheKey);
     if (!decoded) {
-      const { bytes } = await fetchLanes.run("summary", () => {
+      const fetchT0 = telemetry ? cmcdPerfNow() : 0;
+      const { bytes, cached } = await fetchLanes.run("summary", () => {
         signal?.throwIfAborted();
         return source.fetchFile(file.key, signal, {
           identity: wholeFileIdentity(source.cacheScope, file),
           expectedEtag: file.etag,
         });
       });
+      if (telemetry) {
+        const elapsed = cmcdPerfNow() - fetchT0;
+        if (cached) telemetry.cacheLookupMs += elapsed;
+        else telemetry.fetchWaitMs += elapsed;
+      }
+      if (statusPivotUnavailable) return;
+      const decodeT0 = telemetry ? cmcdPerfNow() : 0;
       const metadata = parquetMetadata(bytes);
       const rawMinProb = metadata.key_value_metadata?.find(
         (entry) => entry.key === "flp_cmcd_summary_min_sample_prob",
@@ -496,13 +602,16 @@ async function cmcdFromFiles(
         metadata,
         binaryColumns: BINARY_COL_SET,
       });
+      if (telemetry) telemetry.decodeMs += cmcdPerfNow() - decodeT0;
       decoded = {
         rows: parsed.rows,
         columns: parsed.columns,
         minSampleProb: fileMinSampleProb,
       };
       setCachedCmcdFile(cacheKey, decoded);
+      if (statusPivotUnavailable) return;
     }
+    const mergeT0 = telemetry ? cmcdPerfNow() : 0;
     minSampleProb = Math.min(minSampleProb, decoded.minSampleProb);
     const c = decoded.columns;
     const rowCount = decoded.rows;
@@ -558,7 +667,15 @@ async function cmcdFromFiles(
       const rawKind = str(kindCol, i);
       const rawKey = str(keyCol, i);
       if (rawKind === "totals") {
-        if (rawKey && truncCol?.[i] === true) truncated.add(rawKey);
+        if (rawKey && truncCol?.[i] === true) {
+          truncated.add(rawKey);
+          if (statusFilter !== null && rawKey === "status_pivot") {
+            statusPivotUnavailable = true;
+            noteCmcdRejection(telemetry, "missing_parts", cmcdBundleKind(file));
+            if (telemetry) telemetry.mergeMs += cmcdPerfNow() - mergeT0;
+            return;
+          }
+        }
         continue;
       }
       if (rawKind === "dim_totals") {
@@ -727,8 +844,15 @@ async function cmcdFromFiles(
       }
     }
     if (statusFilter !== null) {
+      if (!dims.has("status_pivot")) {
+        statusPivotUnavailable = true;
+        noteCmcdRejection(telemetry, "missing_parts", cmcdBundleKind(file));
+        if (telemetry) telemetry.mergeMs += cmcdPerfNow() - mergeT0;
+        return;
+      }
       fileStatusDimTotals.push({ sawStatusBucket, dims: statusDims });
     }
+    if (telemetry) telemetry.mergeMs += cmcdPerfNow() - mergeT0;
   });
 
   const allFilesHaveDim = (name: string): { present: boolean; reqs: number } => {
@@ -742,10 +866,11 @@ async function cmcdFromFiles(
     return { present: true, reqs: total };
   };
   if (statusFilter !== null) {
-    if (!allFilesHaveDim("status_pivot").present || truncated.has("status_pivot")) {
+    if (statusPivotUnavailable || !allFilesHaveDim("status_pivot").present || truncated.has("status_pivot")) {
       return null;
     }
   }
+  const finalMergeT0 = telemetry ? cmcdPerfNow() : 0;
 
   const overall = newBucketAgg();
   for (const agg of buckets.values()) {
@@ -1080,6 +1205,7 @@ async function cmcdFromFiles(
   }
 
   const sampled = minSampleProb < 1;
+  if (telemetry) telemetry.mergeMs += cmcdPerfNow() - finalMergeT0;
   return {
     available,
     has_data: true,

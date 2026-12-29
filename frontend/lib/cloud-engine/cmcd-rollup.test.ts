@@ -18,6 +18,7 @@ import { Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
 import { clearManifestCache, type ManifestFile } from "./dashboard/manifest";
 import * as parquetMod from "./dashboard/parquet";
+import type { RollupTelemetry } from "./dashboard/rollup-query";
 import { wholeFileIdentity } from "./dashboard/projected-read";
 
 const T0 = 1_800_000_000_000;
@@ -1355,5 +1356,60 @@ describe("cmcdFromRollup status pivot", () => {
         staticSource([makeFile(truncKey)], buffers),
       ),
     ).toBeNull();
+  });
+
+  it("stops launching remaining file reads once status_pivot is missing and emits onRollupTelemetry", async () => {
+    const files: ManifestFile[] = [];
+    const buffers: Record<string, ArrayBuffer> = {};
+    for (let i = 0; i < 20; i++) {
+      const key = `processed/request/cmcd_summary/early-bail-${i}.parquet`;
+      files.push(makeFile(key, T0 + i * MIN_5, T0 + (i + 1) * MIN_5));
+      buffers[key] = i === 0
+        ? makeSummaryBuffer([{ kind: "dim_totals", key: "cmcd_sid", reqs: 1 }, simpleBucketRow(T0, 1)])
+        : makeSummaryBuffer([
+            { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+            { kind: "dim_totals", key: "status_pivot", reqs: 1 },
+            { kind: "totals", key: "status_pivot", reqs: 1, truncated: false },
+            { kind: "s_bucket", bucket: T0 + i * MIN_5, key: sKey("200", ""), reqs: 1, sid_hll: hllBytes(["s1"]) },
+          ]);
+    }
+    const fetchedKeys: string[] = [];
+    const telemetry: RollupTelemetry[] = [];
+    const res = await cmcdFromRollup(
+      rangeParams(T0, T0 + 20 * MIN_5, { filters: status200Filter }),
+      {
+        ...staticSource(files, buffers, { fetchedKeys }),
+        onRollupTelemetry: (sample) => telemetry.push(sample),
+      },
+    );
+    expect(res).toBeNull();
+    expect(fetchedKeys.length).toBeLessThan(20);
+    expect(telemetry.some((t) => t.rejectedCount >= 1 && t.rejectedReason === "missing_parts")).toBe(true);
+  });
+
+  it("emits onRollupTelemetry on successful cmcdFromRollup reads and decodes escaped status keys", async () => {
+    const key = "processed/request/cmcd_summary/telemetry-ok.parquet";
+    const buf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 2 },
+      { kind: "dim_totals", key: "status_pivot", reqs: 1 },
+      { kind: "totals", key: "status_pivot", reqs: 1, truncated: false },
+      { kind: "s_bucket", bucket: T0, key: sKey("200", ""), reqs: 2, has_cid: 2, sid_hll: hllBytes(["s1"]) },
+      { kind: "s_content", key: sKey("200", 'cid"with\\esc'), reqs: 2, sid_hll: hllBytes(["s1"]) },
+    ]);
+    const telemetry: RollupTelemetry[] = [];
+    const res = await cmcdFromRollup(
+      rangeParams(T0, T0 + MIN_5, { filters: status200Filter }),
+      {
+        ...staticSource([makeFile(key)], { [key]: buf }),
+        onRollupTelemetry: (sample) => telemetry.push(sample),
+      },
+    );
+    expect(res?.top_content[0]?.content_id).toBe('cid"with\\esc');
+    expect(telemetry).toHaveLength(1);
+    expect(telemetry[0].rejectedCount).toBe(0);
+    expect(telemetry[0].rejectedReason).toBeNull();
+    expect(telemetry[0].planMs).toBeGreaterThanOrEqual(0);
+    expect(telemetry[0].decodeMs).toBeGreaterThanOrEqual(0);
+    expect(telemetry[0].mergeMs).toBeGreaterThanOrEqual(0);
   });
 });
