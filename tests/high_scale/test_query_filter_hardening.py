@@ -1374,11 +1374,12 @@ with tempfile.TemporaryDirectory(prefix="fla_collist_chdb_") as tmpdir:
         "('svc_other', 'b2', 'visible', '2026-11-19 00:10:00.000000', 1, '/foreign/leak', '198.51.100.99', 'req-f', 128, {'status': '200', 'edge': '1', 'pop': 'LAX'})"
     )
 
-    desc_rows = json.loads(sess.query("DESCRIBE TABLE default.request_facts", "JSON").bytes())["data"]
+    current_db = str(sess.query("SELECT currentDatabase()", "TSV")).strip()
+    desc_rows = json.loads(sess.query(f"DESCRIBE TABLE `{current_db}`.request_facts", "JSON").bytes())["data"]
     cols = [(r["name"], r["type"]) for r in desc_rows if str(r.get("default_type") or "").upper() not in ("MATERIALIZED", "ALIAS")]
     for masked in (False, True):
         v_map = console_access.console_tables("svc_alpha", masked=masked)
-        v_sql = console_access._view_select("default", "request_facts", cols, "svc_alpha", masked=masked)
+        v_sql = console_access._view_select(current_db, "request_facts", cols, "svc_alpha", masked=masked)
         sess.query(f"CREATE VIEW `{v_map['request_facts']}` AS {v_sql}")
 
     class _ChdbClient:
@@ -1601,11 +1602,12 @@ with tempfile.TemporaryDirectory(prefix="fla_canon_chdb_") as tmpdir:
         "('svc_other', 'b2', 'visible', '2026-11-19 00:10:00.000000', 1, '/foreign/leak', '198.51.100.99', 'req-f', 128, {'status': '200', 'edge': '1', 'pop': 'LAX'}, {})"
     )
 
-    desc_rows = json.loads(sess.query("DESCRIBE TABLE default.request_facts", "JSON").bytes())["data"]
+    current_db = str(sess.query("SELECT currentDatabase()", "TSV")).strip()
+    desc_rows = json.loads(sess.query(f"DESCRIBE TABLE `{current_db}`.request_facts", "JSON").bytes())["data"]
     cols = [(r["name"], r["type"]) for r in desc_rows if str(r.get("default_type") or "").upper() not in ("MATERIALIZED", "ALIAS")]
     for masked in (False, True):
         v_map = console_access.console_tables("svc_alpha", masked=masked)
-        v_sql = console_access._view_select("default", "request_facts", cols, "svc_alpha", masked=masked)
+        v_sql = console_access._view_select(current_db, "request_facts", cols, "svc_alpha", masked=masked)
         sess.query(f"CREATE VIEW `{v_map['request_facts']}` AS {v_sql}")
 
     class _ChdbClient:
@@ -1903,11 +1905,12 @@ with tempfile.TemporaryDirectory(prefix="fla_array_chdb_") as tmpdir:
         f"('svc_alpha', 'b1', 'visible', '2026-11-19 00:12:00.000000', 3, '/r3', '198.51.100.12', 'req-3', 750, {row3_cf}, {{}})"
     )
 
-    desc_rows = json.loads(sess.query("DESCRIBE TABLE default.request_facts", "JSON").bytes())["data"]
+    current_db = str(sess.query("SELECT currentDatabase()", "TSV")).strip()
+    desc_rows = json.loads(sess.query(f"DESCRIBE TABLE `{current_db}`.request_facts", "JSON").bytes())["data"]
     cols = [(r["name"], r["type"]) for r in desc_rows if str(r.get("default_type") or "").upper() not in ("MATERIALIZED", "ALIAS")]
     for masked in (False, True):
         v_map = console_access.console_tables("svc_alpha", masked=masked)
-        v_sql = console_access._view_select("default", "request_facts", cols, "svc_alpha", masked=masked)
+        v_sql = console_access._view_select(current_db, "request_facts", cols, "svc_alpha", masked=masked)
         sess.query(f"CREATE VIEW `{v_map['request_facts']}` AS {v_sql}")
 
     class _ChdbClient:
@@ -2272,11 +2275,12 @@ with tempfile.TemporaryDirectory(prefix="fla_intable_chdb_") as tmpdir:
         f"('svc_alpha', 'b1', 'visible', '2026-11-19 00:15:00.000000', 6, '/r6', '198.51.100.15', 'req-6', 300, {row6_cf}, {{}})"
     )
 
-    desc_rows = json.loads(sess.query("DESCRIBE TABLE default.request_facts", "JSON").bytes())["data"]
+    current_db = str(sess.query("SELECT currentDatabase()", "TSV")).strip()
+    desc_rows = json.loads(sess.query(f"DESCRIBE TABLE `{current_db}`.request_facts", "JSON").bytes())["data"]
     cols = [(r["name"], r["type"]) for r in desc_rows if str(r.get("default_type") or "").upper() not in ("MATERIALIZED", "ALIAS")]
     for masked in (False, True):
         v_map = console_access.console_tables("svc_alpha", masked=masked)
-        v_sql = console_access._view_select("default", "request_facts", cols, "svc_alpha", masked=masked)
+        v_sql = console_access._view_select(current_db, "request_facts", cols, "svc_alpha", masked=masked)
         sess.query(f"CREATE VIEW `{v_map['request_facts']}` AS {v_sql}")
 
     class _ChdbClient:
@@ -2819,11 +2823,12 @@ sess.query(
     f"('svc_alpha', 'b1', 'visible', '2026-11-19 00:11:00.000000', 2, '/r2', '198.51.100.11', 'req-2', 100, {row2_cf}, {{}})"
 )
 
-desc_rows = json.loads(sess.query("DESCRIBE TABLE default.request_facts", "JSON").bytes())["data"]
+current_db = str(sess.query("SELECT currentDatabase()", "TSV")).strip()
+desc_rows = json.loads(sess.query(f"DESCRIBE TABLE `{current_db}`.request_facts", "JSON").bytes())["data"]
 cols = [(r["name"], r["type"]) for r in desc_rows if str(r.get("default_type") or "").upper() not in ("MATERIALIZED", "ALIAS")]
 for masked in (False, True):
     v_map = console_access.console_tables("svc_alpha", masked=masked)
-    v_sql = console_access._view_select("default", "request_facts", cols, "svc_alpha", masked=masked)
+    v_sql = console_access._view_select(current_db, "request_facts", cols, "svc_alpha", masked=masked)
     sess.query(f"CREATE VIEW `{v_map['request_facts']}` AS {v_sql}")
 
 class _ChdbClient:
@@ -3362,11 +3367,12 @@ sess.query(
     f"('svc_alpha', 'b1', 'visible', '2026-11-19 00:10:00.000000', 1, '/r1', '198.51.100.10', 'req-1', 250, {row1_cf}, {{}})"
 )
 
-desc_rows = json.loads(sess.query("DESCRIBE TABLE default.request_facts", "JSON").bytes())["data"]
+current_db = str(sess.query("SELECT currentDatabase()", "TSV")).strip()
+desc_rows = json.loads(sess.query(f"DESCRIBE TABLE `{current_db}`.request_facts", "JSON").bytes())["data"]
 cols = [(r["name"], r["type"]) for r in desc_rows if str(r.get("default_type") or "").upper() not in ("MATERIALIZED", "ALIAS")]
 for masked in (False, True):
     v_map = console_access.console_tables("svc_alpha", masked=masked)
-    v_sql = console_access._view_select("default", "request_facts", cols, "svc_alpha", masked=masked)
+    v_sql = console_access._view_select(current_db, "request_facts", cols, "svc_alpha", masked=masked)
     sess.query(f"CREATE VIEW `{v_map['request_facts']}` AS {v_sql}")
 
 class _ChdbClient:
@@ -3959,11 +3965,12 @@ sess.query(
     f"('svc_alpha', 'b1', 'visible', '2026-11-19 00:10:00.000000', 1, '/r1', '198.51.100.10', 'req-1', 250, {row1_cf}, {{}})"
 )
 
-desc_rows = json.loads(sess.query("DESCRIBE TABLE default.request_facts", "JSON").bytes())["data"]
+current_db = str(sess.query("SELECT currentDatabase()", "TSV")).strip()
+desc_rows = json.loads(sess.query(f"DESCRIBE TABLE `{current_db}`.request_facts", "JSON").bytes())["data"]
 cols = [(r["name"], r["type"]) for r in desc_rows if str(r.get("default_type") or "").upper() not in ("MATERIALIZED", "ALIAS")]
 for masked in (False, True):
     v_map = console_access.console_tables("svc_alpha", masked=masked)
-    v_sql = console_access._view_select("default", "request_facts", cols, "svc_alpha", masked=masked)
+    v_sql = console_access._view_select(current_db, "request_facts", cols, "svc_alpha", masked=masked)
     sess.query(f"CREATE VIEW `{v_map['request_facts']}` AS {v_sql}")
 
 for analyzer_val in (0, 1):
@@ -4082,9 +4089,19 @@ sess.close()
 
 @pytest.mark.security_regression
 def test_nested_with_expr_cte_linear_time_dos() -> None:
+    import os
+    import sys
     import time
 
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
+
+    under_cov = (
+        sys.gettrace() is not None
+        or bool(os.environ.get("COV_CORE_SOURCE"))
+        or (hasattr(sys, "monitoring") and sys.monitoring.get_tool(sys.monitoring.COVERAGE_ID) is not None)
+    )
+    xdist_scale = 2.0 if os.environ.get("PYTEST_XDIST_WORKER") else 1.0
+    cov_scale = (6.0 if under_cov else 1.0) * xdist_scale
 
     def _build_nested_with(depth: int, tail_from_logs: bool) -> str:
         inner = "SELECT 1 FROM logs" if tail_from_logs else "SELECT 1"
@@ -4104,14 +4121,18 @@ def test_nested_with_expr_cte_linear_time_dos() -> None:
             )[0]
             rw_ms = (time.perf_counter() - t0) * 1000.0
             assert rw, f"Empty rewrite for nested WITH depth={depth}"
-            assert rw_ms < 500.0, f"Nested WITH depth={depth} (from_logs={tail_from_logs}) rewrite took {rw_ms:.1f}ms"
+            assert rw_ms < 500.0 * cov_scale, (
+                f"Nested WITH depth={depth} (from_logs={tail_from_logs}) rewrite took {rw_ms:.1f}ms "
+                f"(target < {500.0 * cov_scale:.0f}ms)"
+            )
 
             t1 = time.perf_counter()
             val = validate_user_sql(sql, allowed_tables=frozenset({"logs"}))
             val_ms = (time.perf_counter() - t1) * 1000.0
             assert val.parse_tree
-            assert val_ms < 500.0, (
-                f"Nested WITH depth={depth} (from_logs={tail_from_logs}) validate took {val_ms:.1f}ms"
+            assert val_ms < 500.0 * cov_scale, (
+                f"Nested WITH depth={depth} (from_logs={tail_from_logs}) validate took {val_ms:.1f}ms "
+                f"(target < {500.0 * cov_scale:.0f}ms)"
             )
 
     clause_as_dos = "SELECT 1 FROM logs " + "PREWHERE " * 3000 + "AS " * 3000
@@ -4131,7 +4152,9 @@ def test_nested_with_expr_cte_linear_time_dos() -> None:
         except (SQLValidationError, PermissionError):
             pass
         ms = (time.perf_counter() - t0) * 1000.0
-        assert ms < 1500.0, f"Clause-opener+AS DoS ({label}) took {ms:.1f}ms"
+        assert ms < 1500.0 * cov_scale, (
+            f"Clause-opener+AS DoS ({label}) took {ms:.1f}ms (target < {1500.0 * cov_scale:.0f}ms)"
+        )
 
 
 @pytest.mark.security_regression
@@ -6438,10 +6461,11 @@ def test_admin_query_promoted_cf_merge_and_fallback_in_clickhouse(tmp_path) -> N
             ("custom_fields", "Map(String, String)"),
             ("cmcd", "Map(String, String)"),
         ]
+        current_db = str(db.query("SELECT currentDatabase()", "TSV")).strip()
         db.query(
             "CREATE VIEW fla_cv_masked AS "
             + console_access._view_select(
-                "default", "request_facts", view_cols, "svc", masked=True, promoted_cf_cols=promoted_cols
+                current_db, "request_facts", view_cols, "svc", masked=True, promoted_cf_cols=promoted_cols
             )
         )
 

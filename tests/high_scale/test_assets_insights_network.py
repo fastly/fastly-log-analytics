@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -248,7 +249,8 @@ def test_assets_combined_sql_runs_single_scan_in_chdb() -> None:
         f"('svc1', '2026-12-01 01:25:00', '{bid}', 'visible', '', map(), {ALL_CAPTURED}, 'MISS', '50000', '', '200', '10', '1')"
     )
     explain = str(sess.query("EXPLAIN actions = 0 " + sql, "TSV"))
-    assert explain.count("ReadFromMergeTree (default.request_facts)") == 1
+    assert explain.count("ReadFromMergeTree (") == 1
+    assert re.search(r"ReadFromMergeTree \([^()\s]+\.request_facts\)", explain)
     rows = [json.loads(line) for line in str(sess.query(sql, "JSONEachRow")).splitlines() if line]
     large = [(r["url"], int(r["total_bytes"]), int(r["status"])) for r in rows if r["kind"] == "large"]
     low_ttl = [(r["url"], int(r["requests"]), float(r["metric_float"])) for r in rows if r["kind"] == "low_ttl"]
@@ -369,7 +371,8 @@ def test_assets_combined_sql_parity_with_cache_state_and_ttl_guards() -> None:
         .replace("{end_time:DateTime64(3)}", "toDateTime64('2026-12-01 06:00:00', 3, 'UTC')")
     )
     explain = str(sess.query("EXPLAIN actions = 0 " + sql, "TSV"))
-    assert explain.count("ReadFromMergeTree (default.request_facts)") == 1
+    assert explain.count("ReadFromMergeTree (") == 1
+    assert re.search(r"ReadFromMergeTree \([^()\s]+\.request_facts\)", explain)
     rows = [json.loads(line) for line in str(sess.query(sql, "JSONEachRow")).splitlines() if line]
 
     low_ttl_urls = {r["url"]: float(r["metric_float"]) for r in rows if r["kind"] == "low_ttl"}

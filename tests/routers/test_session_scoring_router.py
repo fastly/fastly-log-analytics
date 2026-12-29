@@ -3047,7 +3047,8 @@ def test_scoring_composite_single_scan_and_partial_flags_in_chdb(monkeypatch) ->
                 else:
                     assert "if(_comp_raw != '', transform(" in sql
                 explain = str(sess.query("EXPLAIN actions = 0 " + sql, "TSV"))
-                assert explain.count("ReadFromMergeTree (default.request_facts)") == 1
+                assert explain.count("ReadFromMergeTree (") == 1
+                assert re.search(r"ReadFromMergeTree \([^()\s]+\.request_facts\)", explain)
                 raw_rows = [json.loads(line) for line in str(sess.query(sql, "JSONEachRow")).splitlines() if line]
                 rows = (
                     _sa._unpack_composite_staged_row(
@@ -3223,7 +3224,8 @@ def test_scoring_composite_fused_reasons_and_narrow_top_flagged_parity_in_chdb(m
         comp_sql = rewrite_materialized_cf_sql(comp_captured[0]).replace("{service_id:String}", "'svc1'")
         target_tbl = "request_facts_v2" if is_v2 else "request_facts"
         explain = str(sess.query("EXPLAIN actions = 0 " + comp_sql, "TSV"))
-        assert explain.count(f"ReadFromMergeTree (default.{target_tbl})") == 1
+        assert explain.count("ReadFromMergeTree (") == 1
+        assert re.search(rf"ReadFromMergeTree \([^()\s]+\.{re.escape(target_tbl)}\)", explain)
         tot = next(r for r in comp_rows if int(r["g_dist"]) == 1 and int(r["g_comp"]) == 1 and int(r["g_lat"]) == 1)
         fused_reasons = _sa._reason_rows_from_map(tot.get("reason_map"))
         legacy_reasons = _exec("svc1", _sa._build_reason_sql(src, ts_pred))
