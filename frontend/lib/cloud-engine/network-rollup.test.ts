@@ -13,11 +13,13 @@ import {
   CACHE_V2_COLUMN,
   decodeRollup,
   deserializeDecodedRollup,
+  hasCachedSummaryRollup,
   markCacheClassified,
   mergeRollups,
   serializeDecodedRollup,
   type Rollup,
   type RollupResult,
+  type RollupTelemetry,
 } from "./dashboard/rollup-query";
 import {
   FIXTURE_START,
@@ -27,6 +29,7 @@ import {
 } from "./dashboard/summary-fixtures";
 import { editSummaryRows, withSummaryLayout } from "./dashboard/summary-layout-fixture";
 import { fixtureSource, projectingSource } from "./dashboard/test-fixtures";
+import { fnv1a32 } from "./parquet-key";
 import { handleNetworkRequest, queryNetworkHealth, queryNetworkQuality, queryPopHealth } from "./network";
 import {
   createNetworkFilteredResidual,
@@ -42,6 +45,7 @@ import {
   canServeHealthFromRollup,
   FILTERED_NETWORK_SUMMARY_SPEC,
   isNetworkPartial,
+  isShieldingPartial,
   mapFromRollup,
   mergeNetworkPartial,
   NETWORK_SUMMARY_SPEC,
@@ -3381,5 +3385,301 @@ describe("round 9 network transport epsilon and sampling propagation", () => {
     ) as { sampling?: unknown; transport?: { sampling?: unknown } } | null;
     expect(bundle?.sampling).toEqual({ weighted: true, min_sample_prob: 0.2 });
     expect(bundle?.transport?.sampling).toEqual({ weighted: true, min_sample_prob: 0.2 });
+  });
+});
+
+describe("standaloneShielding fanout cap, preflight spec isolation, and telemetry", () => {
+  const makeShieldSummary = async (
+    startMs: number,
+    opts: { shieldReqs?: number; includeRoute?: boolean; withPridNoneProof?: boolean; withNetworkDims?: boolean } = {},
+  ) => {
+    const t = new Date(startMs);
+    const shieldReqs = opts.shieldReqs ?? 5;
+    const overhead = new Histogram();
+    overhead.add(20_000, shieldReqs);
+    const overheadBytes = overhead.toBytes()!;
+    const rtt = new Histogram();
+    rtt.add(10_000, 10);
+    const rttBytes = rtt.toBytes()!;
+    const rows: [string, string, string, number, boolean | null, Uint8Array | null, Uint8Array | null][] = [
+      ["dim_totals", "origin", "series5", 10 + shieldReqs, false, null, null],
+      ["series5", "origin", "true", 10, null, null, null],
+      ...(shieldReqs > 0 ? [["series5", "origin", "false", shieldReqs, null, null, null] as [string, string, string, number, boolean | null, Uint8Array | null, Uint8Array | null]] : []),
+      ...(opts.withPridNoneProof ? [["dim_totals", "!prid:none_v1", "ins_source", 0, false, null, null] as [string, string, string, number, boolean | null, Uint8Array | null, Uint8Array | null]] : []),
+      ...(opts.includeRoute
+        ? [
+            ["dim_totals", "route", "shield_routes", shieldReqs, false, null, null] as [string, string, string, number, boolean | null, Uint8Array | null, Uint8Array | null],
+            ["dim_totals", "!complete_v2", "shield_routes", shieldReqs, false, null, null] as [string, string, string, number, boolean | null, Uint8Array | null, Uint8Array | null],
+            ["shield_routes", "route", JSON.stringify(["EWR", "IAD"]), shieldReqs, null, null, overheadBytes] as [string, string, string, number, boolean | null, Uint8Array | null, Uint8Array | null],
+          ]
+        : []),
+      ...(opts.withNetworkDims
+        ? [
+            ["dim_totals", "country", "dims", 10, false, null, null] as [string, string, string, number, boolean | null, Uint8Array | null, Uint8Array | null],
+            ["dim_totals", "asn", "dims", 10, false, null, null] as [string, string, string, number, boolean | null, Uint8Array | null, Uint8Array | null],
+            ["dim_totals", "overall", "series5", 10, false, null, null] as [string, string, string, number, boolean | null, Uint8Array | null, Uint8Array | null],
+            ["dim_totals", "asn", "series5", 10, false, null, null] as [string, string, string, number, boolean | null, Uint8Array | null, Uint8Array | null],
+            ["dims", "country", "US", 10, null, rttBytes, null] as [string, string, string, number, boolean | null, Uint8Array | null, Uint8Array | null],
+            ["dims", "asn", "64500", 10, null, rttBytes, null] as [string, string, string, number, boolean | null, Uint8Array | null, Uint8Array | null],
+            ["series5", "overall", "", 10, null, rttBytes, null] as [string, string, string, number, boolean | null, Uint8Array | null, Uint8Array | null],
+            ["series5", "asn", "64500", 10, null, rttBytes, null] as [string, string, string, number, boolean | null, Uint8Array | null, Uint8Array | null],
+          ]
+        : []),
+    ];
+    const buf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: rows.map((r) => r[0]) },
+        { name: "bucket", type: "TIMESTAMP", data: rows.map(() => t) },
+        { name: "field", type: "STRING", data: rows.map((r) => r[1]) },
+        { name: "value", type: "STRING", data: rows.map((r) => r[2]) },
+        { name: "requests", type: "INT64", data: rows.map((r) => BigInt(r[3])) },
+        { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r[4]) },
+        { name: "rtt_hist", type: "BYTE_ARRAY", data: rows.map((r) => r[5]) },
+        { name: "overhead_hist", type: "BYTE_ARRAY", data: rows.map((r) => r[6]) },
+      ],
+    });
+    return withSummaryLayout(buf);
+  };
+
+  const makeFanoutCompact = (baseSec: number, dayPath: string, hour: string, count: number, summarySize = 1_500) => {
+    const rawDir = `processed/request/${dayPath}/hour=${hour}/`;
+    const sumDir = `processed/summary/request/${dayPath}/hour=${hour}/`;
+    const names = Array.from({ length: count }, (_, i) =>
+      `${baseSec + i * 60}-${baseSec + (i + 1) * 60}-w${i}-n10`,
+    );
+    const tags = names
+      .map((n) => fnv1a32(`window=${n}.parquet`))
+      .sort((a, b) => a - b)
+      .map((t) => t.toString(16).padStart(8, "0"))
+      .join("");
+    const compact: ManifestFile = {
+      key: `${rawDir}compact=${baseSec}-${baseSec + count * 60}-c${count}-n${count * 10}-${tags}.parquet`,
+      start: new Date(baseSec * 1000).toISOString(),
+      end: new Date((baseSec + count * 60) * 1000).toISOString(),
+      size: 12_000,
+      etag: `"compact-${baseSec}"`,
+      rows: count * 10,
+      sources: count,
+    };
+    const looseSummaries: ManifestFile[] = names.map((n, i) => ({
+      key: `${sumDir}summary=${n}.parquet`,
+      start: new Date((baseSec + i * 60) * 1000).toISOString(),
+      end: new Date((baseSec + (i + 1) * 60) * 1000).toISOString(),
+      size: summarySize,
+      etag: `"sum-${baseSec}-${i}"`,
+      rows: 10,
+      kind: "window",
+    }));
+    return { compact, looseSummaries };
+  };
+
+  it("caps loose summary= fanout on raw compacts while keeping exact uncovered intervals", async () => {
+    const h0 = HOURS[0];
+    const h0Start = Date.parse(h0.start);
+    const h0End = Date.parse(h0.end);
+    const h0Raw = RAW.filter((f) => Date.parse(f.start) >= h0Start && Date.parse(f.end) <= h0End);
+    const h1Start = h0End;
+    const { compact: rawCompact, looseSummaries } = makeFanoutCompact(
+      Math.floor(h1Start / 1000),
+      "year=2027/month=01/day=15",
+      "09",
+      12,
+    );
+    const certifiedHourBuf = await makeShieldSummary(h0Start, { includeRoute: true, shieldReqs: 5 });
+    const certifiedHour: ManifestFile = { ...h0, size: certifiedHourBuf.byteLength, etag: `"h0-cert"` };
+    const looseBuf = await makeShieldSummary(h1Start, { includeRoute: true, shieldReqs: 1 });
+    const buffers: Record<string, ArrayBuffer> = {
+      [certifiedHour.key]: certifiedHourBuf,
+      ...Object.fromEntries(looseSummaries.map((s) => [s.key, looseBuf])),
+    };
+    const telemetry: RollupTelemetry[] = [];
+    const src = Object.assign(
+      fixtureSource(
+        [fixturePage([...h0Raw, rawCompact])],
+        buffers,
+        { json: [], files: [] },
+        [fixturePage([certifiedHour, ...looseSummaries])],
+      ),
+      {
+        cacheScope: "r18-shield-fanout-cap",
+        onRollupTelemetry: (sample: RollupTelemetry) => telemetry.push(sample),
+      },
+    );
+    const answer = await networkFromRollup(
+      "/api/network-health",
+      {
+        start_time: new Date(h0Start).toISOString(),
+        end_time: rawCompact.end,
+        sections: ["shielding_analysis"],
+      },
+      src,
+    );
+    expect(isShieldingPartial(answer)).toBe(true);
+    if (!isShieldingPartial(answer)) return;
+    expect(answer.intervals).toEqual([{ startMs: h1Start, endMs: Date.parse(rawCompact.end) }]);
+    expect(answer.routes).toHaveLength(1);
+    expect(answer.routes[0][1]).toBe(5);
+    expect(src.log.files.filter((k) => k.includes("/summary="))).toEqual([]);
+    expect(telemetry.length).toBeGreaterThan(0);
+    expect(telemetry[0].planMs).toBeGreaterThanOrEqual(0);
+    expect(telemetry[0].fetchWaitMs).toBeGreaterThan(0);
+  });
+
+  it("caps loose summary= fanout after rejecting an uncertified day_bundle and records replan telemetry", async () => {
+    const day = fixtureFiles("day")[0];
+    const h0 = HOURS[0];
+    const h0Start = Date.parse(h0.start);
+    const h0End = Date.parse(h0.end);
+    const h0Raw = RAW.filter((f) => Date.parse(f.start) >= h0Start && Date.parse(f.end) <= h0End);
+    const h1Start = h0End;
+    const uncertifiedDayBuf = await makeShieldSummary(h0Start, { includeRoute: false, shieldReqs: 4 });
+    const certifiedHourBuf = await makeShieldSummary(h0Start, { includeRoute: true, shieldReqs: 5 });
+    const certifiedHour: ManifestFile = { ...h0, size: certifiedHourBuf.byteLength, etag: `"h0-day-replan"` };
+    const { compact: rawCompact, looseSummaries } = makeFanoutCompact(
+      Math.floor(h1Start / 1000),
+      "year=2027/month=01/day=15",
+      "09",
+      12,
+    );
+    const totalRows = h0Raw.reduce((sum, f) => sum + (f.rows ?? 0), 0) + (rawCompact.rows ?? 0);
+    const dayBundle: ManifestFile = {
+      ...day,
+      key: `processed/summary_bundle/request/year=2027/month=01/day=15/day_bundle=c2-n${totalRows}-h0123456789abcdef.parquet`,
+      rows: totalRows,
+      size: uncertifiedDayBuf.byteLength,
+      etag: `"day-uncert"`,
+    };
+    const looseBuf = await makeShieldSummary(h1Start, { includeRoute: true, shieldReqs: 1 });
+    const buffers: Record<string, ArrayBuffer> = {
+      [dayBundle.key]: uncertifiedDayBuf,
+      [certifiedHour.key]: certifiedHourBuf,
+      ...Object.fromEntries(looseSummaries.map((s) => [s.key, looseBuf])),
+    };
+    const telemetry: RollupTelemetry[] = [];
+    const src = Object.assign(
+      fixtureSource(
+        [fixturePage([...h0Raw, rawCompact])],
+        buffers,
+        { json: [], files: [] },
+        [fixturePage([dayBundle, certifiedHour, ...looseSummaries])],
+      ),
+      {
+        cacheScope: "r18-shield-day-replan-cap",
+        onRollupTelemetry: (sample: RollupTelemetry) => telemetry.push(sample),
+      },
+    );
+    const answer = await networkFromRollup(
+      "/api/network-health",
+      {
+        start_time: dayBundle.start,
+        end_time: dayBundle.end,
+        sections: ["shielding_analysis"],
+      },
+      src,
+    );
+    expect(src.log.files).toContain(dayBundle.key);
+    expect(isShieldingPartial(answer)).toBe(true);
+    if (!isShieldingPartial(answer)) return;
+    expect(answer.intervals).toEqual([{ startMs: h1Start, endMs: Date.parse(rawCompact.end) }]);
+    expect(src.log.files.filter((k) => k.includes("/summary="))).toEqual([]);
+    expect(telemetry.some((t) => t.replanCount === 1 && t.rejectedCount === 1 && t.rejectedKinds?.day === 1)).toBe(true);
+  });
+
+  it("uses SHIELDING_PREFLIGHT_SUMMARY_SPEC when uncached without poisoning NETWORK_SUMMARY_SPEC and reuses warm bundle entries", async () => {
+    const h0 = HOURS[0];
+    const h0Start = Date.parse(h0.start);
+    const h0End = Date.parse(h0.end);
+    const bytes = await makeShieldSummary(h0Start, { includeRoute: true, shieldReqs: 5, withNetworkDims: true });
+    const file: ManifestFile = { ...h0, size: bytes.byteLength, etag: `"spec-iso-etag"` };
+    const rawFiles = RAW.filter((f) => Date.parse(f.start) >= h0Start && Date.parse(f.end) <= h0End);
+    const buffers = { [file.key]: bytes };
+    const src = Object.assign(
+      projectingSource(
+        fixtureSource([fixturePage(rawFiles)], buffers, { json: [], files: [] }, [fixturePage([file])]),
+        buffers,
+      ),
+      { cacheScope: "r18-shield-spec-isolation" },
+    );
+    const shieldingParams = {
+      start_time: file.start,
+      end_time: file.end,
+      sections: ["shielding_analysis"],
+      active_log_field_ids: ["edge", "rid", "prid", "pop", "ottfb"],
+    };
+
+    const coldShield = await networkFromRollup("/api/network-health", shieldingParams, src) as {
+      shielding_analysis: { has_data: boolean; rows: { requests: number }[] };
+    };
+    expect(coldShield.shielding_analysis).toMatchObject({ has_data: true, rows: [{ requests: 5 }] });
+    expect(hasCachedSummaryRollup(src, file, SHIELDING_PREFLIGHT_SUMMARY_SPEC)).toBe(true);
+    expect(hasCachedSummaryRollup(src, file, NETWORK_SUMMARY_SPEC)).toBe(false);
+
+    const bundle = await networkFromRollup(
+      "/api/network/bundle",
+      { start_time: file.start, end_time: file.end, bucket_seconds: 300, sections: ["summary", "leaderboard", "buckets"] },
+      src,
+    ) as { health: { summary: { total_requests: number }; leaderboard: { asn: number }[] } };
+    expect(bundle.health.summary.total_requests).toBe(10);
+    expect(bundle.health.leaderboard).toHaveLength(1);
+    expect(hasCachedSummaryRollup(src, file, NETWORK_SUMMARY_SPEC)).toBe(true);
+
+    const filesBeforeWarm = src.log.files.length;
+    const rangesBeforeWarm = src.ranges.length;
+    const warmShield = await networkFromRollup("/api/network-health", shieldingParams, src);
+    expect(warmShield).toEqual(coldShield);
+    expect(src.log.files.length).toBe(filesBeforeWarm);
+    expect(src.ranges.length).toBe(rangesBeforeWarm);
+  });
+
+  it("avoids double-fetching an uncached empty summary when falling through to queryRollup residual check", async () => {
+    const h0 = HOURS[0];
+    const h0Start = Date.parse(h0.start);
+    const h0End = Date.parse(h0.end);
+    const emptyBuf = await makeShieldSummary(h0Start, { includeRoute: false, shieldReqs: 0, withPridNoneProof: true });
+    const rawH0 = RAW.filter((f) => Date.parse(f.start) >= h0Start && Date.parse(f.end) <= h0End);
+    const emptyHour: ManifestFile = { ...h0, size: emptyBuf.byteLength, etag: `"empty-h0-etag"` };
+    const tailSec = Math.floor(h0End / 1000);
+    const rawTail: ManifestFile = {
+      key: `processed/request/year=2027/month=01/day=15/hour=09/window=${tailSec}-${tailSec + 300}-p1s0-n2.parquet`,
+      start: new Date(h0End).toISOString(),
+      end: new Date(h0End + 300_000).toISOString(),
+      size: 5_000,
+      etag: `"tail-h1-etag"`,
+      rows: 2,
+    };
+    const tailParquet = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(h0End)] },
+        { name: "edge", type: "BOOLEAN", data: [true] },
+      ],
+    });
+    const telemetry: RollupTelemetry[] = [];
+    const src = Object.assign(
+      fixtureSource(
+        [fixturePage([...rawH0, rawTail])],
+        { [emptyHour.key]: emptyBuf, [rawTail.key]: tailParquet },
+        { json: [], files: [] },
+        [fixturePage([emptyHour])],
+      ),
+      {
+        cacheScope: "r18-shield-cold-residual",
+        onRollupTelemetry: (sample: RollupTelemetry) => telemetry.push(sample),
+      },
+    );
+    const answer = await networkFromRollup(
+      "/api/network-health",
+      {
+        start_time: emptyHour.start,
+        end_time: rawTail.end,
+        sections: ["shielding_analysis"],
+      },
+      src,
+    ) as { shielding_analysis: { has_data: boolean; rows: unknown[]; total_routes: number } };
+    expect(answer.shielding_analysis).toMatchObject({ has_data: false, rows: [], total_routes: 0 });
+    expect(src.log.files.filter((k) => k === emptyHour.key)).toHaveLength(1);
+    expect(hasCachedSummaryRollup(src, emptyHour, SHIELDING_PREFLIGHT_SUMMARY_SPEC)).toBe(true);
+    expect(hasCachedSummaryRollup(src, emptyHour, NETWORK_SUMMARY_SPEC)).toBe(false);
+    expect(telemetry.length).toBeGreaterThanOrEqual(2);
   });
 });

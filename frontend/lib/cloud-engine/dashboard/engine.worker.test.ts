@@ -354,4 +354,38 @@ describe("engine.worker cache scope", () => {
       await vi.waitFor(() => expect(host.postMessage).toHaveBeenCalledWith(expected));
     }
   });
+
+  it("posts rawManifests collected via onRawManifest before rollupResult", async () => {
+    await import("./engine.worker");
+    const entry = {
+      from: "2026-11-05T00:00:00.000Z",
+      to: "2026-11-06T00:00:00.000Z",
+      manifest: { files: [], complete: true, catalogGeneration: 7 },
+    };
+    answerFromRollup.mockImplementationOnce(async (_path, _params, _src, _signal, options?: { onRawManifest?: (e: typeof entry) => void }) => {
+      options?.onRawManifest?.(entry);
+      return { ok: true };
+    });
+    host.onmessage!({
+      data: {
+        id: 30,
+        type: "rollup",
+        path: "/api/insights/rollup",
+        params: {},
+        serviceId: "svc-1",
+        cacheScope: "s",
+      },
+    });
+    await vi.waitFor(() => expect(host.postMessage).toHaveBeenCalledTimes(2));
+    expect(host.postMessage.mock.calls[0][0]).toEqual({
+      id: 30,
+      type: "rawManifests",
+      manifests: [entry],
+    });
+    expect(host.postMessage.mock.calls[1][0]).toEqual({
+      id: 30,
+      type: "rollupResult",
+      result: { ok: true },
+    });
+  });
 });

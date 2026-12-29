@@ -5404,4 +5404,101 @@ describe("cross-reload unified derived projection and persistent byte-range cach
     expect(source.fetchFile).not.toHaveBeenCalled();
     expect(source.fetchRange).toHaveBeenCalled();
   });
+
+  it("reuses a covering raw manifest seeded during insights rollup for prepareInsightsScan follow-up and still fetches when uncovered", async () => {
+    const actualManifest = await vi.importActual<typeof import("./dashboard/manifest")>("./dashboard/manifest");
+    const { captureCatalogCacheState, seedRawManifestRecent } = await import("./dashboard/catalog-manifest");
+    const { prepareInsightsScan } = await import("./insights-adapter");
+    vi.mocked(fetchManifest).mockImplementation(actualManifest.fetchManifest);
+    const serviceId = "insights-reuse-svc";
+    const endIso = "2026-11-06T00:00:00.000Z";
+    const start28hIso = "2026-11-04T20:00:00.000Z";
+    const start40hIso = "2026-11-04T08:00:00.000Z";
+    const startMs = Date.parse(start28hIso);
+    const rawBytes = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(startMs + 60_000)] },
+        { name: "status", type: "INT32", data: [200] },
+        { name: "url", type: "STRING", data: ["/ok"] },
+        { name: "ip", type: "STRING", data: ["1.1.1.1"] },
+        { name: "oretries", type: "INT32", data: [0] },
+      ],
+    });
+    const entry: ManifestFile = {
+      key: "processed/request/year=2026/month=11/day=04/compact=reuse.parquet",
+      start: start28hIso,
+      end: endIso,
+      size: rawBytes.byteLength,
+      rows: 1,
+      etag: '"etag-reuse-1"',
+    };
+    const fetchCalls: string[] = [];
+    source.fetchJson.mockReset().mockImplementation(async (url: string) => {
+      fetchCalls.push(url);
+      return { files: [entry], next_cursor: null, complete: true, catalog_generation: 50 };
+    });
+    source.fetchFile.mockImplementation(async () => ({ bytes: rawBytes.slice(0), cached: false }));
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, s: number, e: number) => rawBytes.slice(s, e));
+    const scopedFetch = scopedFetchJson(serviceId);
+    const manifestState = captureCatalogCacheState(scopedFetch);
+    // Simulate the worker delivering the covering raw manifest fetched by fetchUncoveredRawFiles.
+    seedRawManifestRecent(
+      scopedFetch,
+      start28hIso,
+      endIso,
+      { files: [entry], complete: true, catalogGeneration: 50 },
+      manifestState,
+    );
+    const deps = {
+      assertAdapterEpoch: () => {},
+      decodeUriStrict: (raw: string) => decodeURIComponent(raw),
+      isAdapterAbortError: () => false,
+      isInvalidUriEncodingError: () => false,
+      loadServiceRollupFlags: async () => ({}),
+      rollupAnswer: async () => null,
+      withLoading: async <T,>(_stage: unknown, work: () => Promise<T>) => work(),
+      prepareCloudScan: async (req: Request) => {
+        const body = await req.clone().json() as { start_time?: string; end_time: string; window_size_hrs: number; baseline_hours: number };
+        const fromIso = body.start_time ?? new Date(Date.parse(body.end_time) - (body.window_size_hrs + body.baseline_hours) * 3_600_000).toISOString();
+        await ensureCloudRange(fromIso, body.end_time, req.signal, ["request"], {
+          serviceId,
+          projection: { columns: ["timestamp", "status", "url"], maxFiles: 256, stopListingAtMaxFiles: true },
+        });
+        return req;
+      },
+    };
+
+    const coveredReq = new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-service-id": serviceId, "x-fla-insights-followup": "1" },
+      body: JSON.stringify({
+        window_size_hrs: 4,
+        baseline_hours: 24,
+        end_time: endIso,
+        filters: {},
+        detectors: ["origin_retries"],
+      }),
+    });
+    await prepareInsightsScan(coveredReq, 0, deps, undefined, null);
+    expect(fetchCalls).toHaveLength(0);
+
+    // Extending beyond the seeded 28h window triggers a fresh raw listing.
+    const widerReq = new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-service-id": serviceId, "x-fla-insights-followup": "1" },
+      body: JSON.stringify({
+        start_time: start40hIso,
+        window_size_hrs: 4,
+        baseline_hours: 36,
+        end_time: endIso,
+        filters: {},
+        detectors: ["origin_retries"],
+      }),
+    });
+    await prepareInsightsScan(widerReq, 0, deps, undefined, null);
+    expect(fetchCalls).toHaveLength(1);
+    const params = new URL(fetchCalls[0], "http://localhost").searchParams;
+    expect(params.get("from")).toBe(start40hIso);
+    expect(params.get("to")).toBe(endIso);
+  });
 });

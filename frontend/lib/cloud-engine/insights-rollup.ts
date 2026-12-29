@@ -10,6 +10,11 @@ import {
   type ManifestFile,
 } from "./dashboard/manifest";
 import {
+  findRawDeltaBaseRanges,
+  MAX_DELTA_STRIP_MS,
+  type RawDeltaBaseRange,
+} from "./dashboard/catalog-manifest";
+import {
   allCacheOutcomesKnown,
   CACHE_V2_COLUMN,
   SHIELD_ROUTE_PROOF,
@@ -67,11 +72,12 @@ import {
 import { createSharedRequests } from "./shared-request";
 
 const RAW_INTERVAL_CACHE_MAX = 32;
-type RawIntervalCacheEntry = { expiresAt: number; files: ManifestFile[] };
+type RawIntervalCacheEntry = { expiresAt: number; manifest: Manifest };
 type SharedRawIntervalClient = {
-  inflight: ReturnType<typeof createSharedRequests<ManifestFile[] | null>>;
+  inflight: ReturnType<typeof createSharedRequests<Manifest | null>>;
   completed: Map<string, RawIntervalCacheEntry>;
 };
+type RawManifestCallback = (entry: { from: string; to: string; manifest: Manifest }) => void;
 type RawListingMemo = {
   files: Map<string, ManifestFile>;
   fetchedIntervals: TimeInterval[];
@@ -83,7 +89,7 @@ function getSharedFetchRawInterval(fetchJson: object): SharedRawIntervalClient {
   let shared = sharedFetchRawIntervalsByClient.get(fetchJson);
   if (!shared) {
     shared = {
-      inflight: createSharedRequests<ManifestFile[] | null>(),
+      inflight: createSharedRequests<Manifest | null>(),
       completed: new Map(),
     };
     sharedFetchRawIntervalsByClient.set(fetchJson, shared);
@@ -745,11 +751,50 @@ function bundleIntervals(bundles: readonly ManifestFile[]): TimeInterval[] {
   return out;
 }
 
+function filterFilesToIntervals(
+  files: ManifestFile[],
+  intervals: readonly TimeInterval[],
+): ManifestFile[] {
+  const kept = new Map<string, ManifestFile>();
+  for (const iv of intervals) {
+    const fromMs = Math.floor(iv.startMs / 1000) * 1000;
+    const toMs = Math.ceil(iv.endMs / 1000) * 1000;
+    for (const f of filesOverlapping(files, fromMs, toMs)) {
+      kept.set(f.key, f);
+    }
+  }
+  return [...kept.values()];
+}
+
+function canMergeGroupsAsDelta(
+  base: RawDeltaBaseRange,
+  startMs: number,
+  endMs: number,
+  coveredIntervals: readonly TimeInterval[],
+): boolean {
+  const qFrom = Math.floor(startMs / 1000) * 1000;
+  const qTo = Math.ceil(endMs / 1000) * 1000;
+  if (Math.min(qTo, base.toMs) <= Math.max(qFrom, base.fromMs)) return false;
+  const leftStripMs = Math.max(0, base.fromMs - qFrom);
+  const rightStripMs = Math.max(0, qTo - base.toMs);
+  if (leftStripMs + rightStripMs > MAX_DELTA_STRIP_MS) return false;
+  if (leftStripMs > 0) {
+    const stripEnd = Math.min(qTo, base.fromMs);
+    if (coveredIntervals.some((c) => c.startMs < stripEnd && c.endMs > qFrom)) return false;
+  }
+  if (rightStripMs > 0) {
+    const stripStart = Math.max(qFrom, base.toMs);
+    if (coveredIntervals.some((c) => c.startMs < qTo && c.endMs > stripStart)) return false;
+  }
+  return true;
+}
+
 async function fetchUncoveredRawFiles(
   source: Pick<Parameters<typeof queryRollup>[0], "fetchJson"> & { cacheScope?: string },
   uncoveredIntervals: readonly TimeInterval[],
   signal?: AbortSignal,
   coveredIntervals?: readonly TimeInterval[],
+  onRawManifest?: RawManifestCallback,
 ): Promise<ManifestFile[] | null> {
   const uncoveredGroups = coalesceUncoveredIntervals(
     uncoveredIntervals,
@@ -762,57 +807,121 @@ async function fetchUncoveredRawFiles(
   const sharedFetchRawInterval = getSharedFetchRawInterval(source.fetchJson);
   const scope = source.cacheScope ?? "";
   const epoch = rollupCacheEpoch();
-  const fetchRawInterval = (startMs: number, endMs: number): Promise<ManifestFile[] | null> => {
-    const key = `${epoch}|${scope}|${isoFloor(startMs)}|${isoCeil(endMs)}`;
+  const fetchRawInterval = async (startMs: number, endMs: number): Promise<ManifestFile[] | null> => {
+    const fromIso = isoFloor(startMs);
+    const toIso = isoCeil(endMs);
+    const key = `${epoch}|${scope}|${fromIso}|${toIso}`;
     const cached = sharedFetchRawInterval.completed.get(key);
+    let raw: Manifest | null;
     if (cached) {
       if (Date.now() < cached.expiresAt) {
         sharedFetchRawInterval.completed.delete(key);
         sharedFetchRawInterval.completed.set(key, cached);
-        return Promise.resolve(cached.files.slice());
+        raw = cached.manifest;
+      } else {
+        sharedFetchRawInterval.completed.delete(key);
+        raw = null;
       }
-      sharedFetchRawInterval.completed.delete(key);
+    } else {
+      raw = null;
     }
-    return sharedFetchRawInterval.inflight(
-      key,
-      async (sharedSignal) => {
-        try {
-          const raw = await fetchManifest(
-            source.fetchJson,
-            isoFloor(startMs),
-            isoCeil(endMs),
-            sharedSignal,
-          );
-          if (!raw.complete) return null;
-          if (epoch === rollupCacheEpoch()) {
-            if (sharedFetchRawInterval.completed.has(key)) sharedFetchRawInterval.completed.delete(key);
-            sharedFetchRawInterval.completed.set(key, {
-              expiresAt: Date.now() + BASELINE_ROLLUP_CACHE_TTL_MS,
-              files: raw.files.slice(),
-            });
-            while (sharedFetchRawInterval.completed.size > RAW_INTERVAL_CACHE_MAX) {
-              sharedFetchRawInterval.completed.delete(sharedFetchRawInterval.completed.keys().next().value!);
+    if (!raw) {
+      raw = await sharedFetchRawInterval.inflight(
+        key,
+        async (sharedSignal) => {
+          try {
+            const manifest = await fetchManifest(
+              source.fetchJson,
+              fromIso,
+              toIso,
+              sharedSignal,
+            );
+            if (!manifest.complete) return null;
+            if (epoch === rollupCacheEpoch()) {
+              if (sharedFetchRawInterval.completed.has(key)) sharedFetchRawInterval.completed.delete(key);
+              sharedFetchRawInterval.completed.set(key, {
+                expiresAt: Date.now() + BASELINE_ROLLUP_CACHE_TTL_MS,
+                manifest: { ...manifest, files: manifest.files.slice() },
+              });
+              while (sharedFetchRawInterval.completed.size > RAW_INTERVAL_CACHE_MAX) {
+                sharedFetchRawInterval.completed.delete(sharedFetchRawInterval.completed.keys().next().value!);
+              }
             }
+            return manifest;
+          } catch (error) {
+            if (error instanceof IncompleteManifestError) return null;
+            throw error;
           }
-          return raw.files;
-        } catch (error) {
-          if (error instanceof IncompleteManifestError) return null;
-          throw error;
-        }
-      },
-      { signal },
+        },
+        { signal },
+      );
+    }
+    if (!raw) return null;
+    onRawManifest?.({ from: fromIso, to: toIso, manifest: raw });
+    return raw.files.slice();
+  };
+  type FetchPlanGroup = CoalescedUncoveredGroup & {
+    deltaCoalesced?: boolean;
+    fallbackGroups?: CoalescedUncoveredGroup[];
+  };
+  let fetchGroups: FetchPlanGroup[] = uncoveredGroups;
+  if (uncoveredGroups.length > 1) {
+    const covered = coveredIntervals ?? [];
+    const bases = await findRawDeltaBaseRanges(
+      source.fetchJson,
+      uncoveredGroups[0].startMs,
+      uncoveredGroups[uncoveredGroups.length - 1].endMs,
     );
+    if (bases.length > 0) {
+      const merged: FetchPlanGroup[] = [];
+      for (let i = 0; i < uncoveredGroups.length; ) {
+        let bestEnd = i;
+        for (let j = uncoveredGroups.length - 1; j > i; j--) {
+          if (bases.some((b) => canMergeGroupsAsDelta(b, uncoveredGroups[i].startMs, uncoveredGroups[j].endMs, covered))) {
+            bestEnd = j;
+            break;
+          }
+        }
+        if (bestEnd > i) {
+          const slice = uncoveredGroups.slice(i, bestEnd + 1);
+          merged.push({
+            startMs: slice[0].startMs,
+            endMs: slice[slice.length - 1].endMs,
+            intervals: slice.flatMap((g) => g.intervals),
+            deltaCoalesced: true,
+            fallbackGroups: slice,
+          });
+          i = bestEnd + 1;
+        } else {
+          merged.push(uncoveredGroups[i]);
+          i += 1;
+        }
+      }
+      fetchGroups = merged;
+    }
+  }
+  const fetchCoalescedGroup = async (group: CoalescedUncoveredGroup): Promise<ManifestFile[] | null> => {
+    const coalescedFiles = await fetchRawInterval(group.startMs, group.endMs);
+    if (coalescedFiles !== null) return coalescedFiles;
+    if (group.intervals.length <= 1) return null;
+    const individual = await Promise.all(
+      group.intervals.map((iv) => fetchRawInterval(iv.startMs, iv.endMs)),
+    );
+    if (individual.some((files) => files === null)) return null;
+    return individual.flatMap((files) => files!);
   };
   const groupResults = await Promise.all(
-    uncoveredGroups.map(async (group) => {
-      const coalescedFiles = await fetchRawInterval(group.startMs, group.endMs);
-      if (coalescedFiles !== null) return coalescedFiles;
-      if (group.intervals.length <= 1) return null;
-      const individual = await Promise.all(
-        group.intervals.map((iv) => fetchRawInterval(iv.startMs, iv.endMs)),
-      );
-      if (individual.some((files) => files === null)) return null;
-      return individual.flatMap((files) => files!);
+    fetchGroups.map(async (group) => {
+      if (group.deltaCoalesced && group.fallbackGroups) {
+        const coalescedFiles = await fetchRawInterval(group.startMs, group.endMs);
+        if (coalescedFiles !== null) {
+          return filterFilesToIntervals(coalescedFiles, group.intervals);
+        }
+        const fallbackResults = await Promise.all(group.fallbackGroups.map(fetchCoalescedGroup));
+        if (fallbackResults.some((files) => files === null)) return null;
+        return fallbackResults.flatMap((files) => files!);
+      }
+      return fetchCoalescedGroup(group);
     }),
   );
   if (groupResults.some((files) => files === null)) return null;
@@ -829,6 +938,7 @@ async function buildSummaryFirstManifest(
   toMs: number,
   spec: SummarySpec | null,
   signal?: AbortSignal,
+  onRawManifest?: RawManifestCallback,
 ): Promise<PrefetchedRollupManifest | null> {
   let summaryFiles: ManifestFile[];
   try {
@@ -848,6 +958,7 @@ async function buildSummaryFirstManifest(
     coverage.uncovered,
     signal,
     bundleIntervals(coverage.bundles),
+    onRawManifest,
   );
   if (!rawFiles) return null;
   return {
@@ -894,6 +1005,7 @@ async function querySummaryFirstWithRecovery(
     acceptPartId?: string;
     initialFetchedIntervals?: readonly TimeInterval[];
     rawListing?: RawListingMemo;
+    onRawManifest?: RawManifestCallback;
   },
 ): Promise<{ result: RollupResult | null; manifest: PrefetchedRollupManifest }> {
   const excluded = new Set<string>();
@@ -953,6 +1065,7 @@ async function querySummaryFirstWithRecovery(
           missingToFetch,
           signal,
           bundleIntervals(coverage.bundles),
+          options?.onRawManifest,
         );
         if (!fetchedRaw) return { result: null, manifest: curManifest };
         for (const f of fetchedRaw) {
@@ -987,7 +1100,7 @@ export async function insightsBaselineFromRollup(
   source: Parameters<typeof queryRollup>[0],
   signal?: AbortSignal,
   spec: SummarySpec | null = INSIGHTS_BASELINE_SUMMARY_SPEC,
-  options?: { rollupManifest?: PrefetchedRollupManifest },
+  options?: { rollupManifest?: PrefetchedRollupManifest; onRawManifest?: RawManifestCallback },
 ): Promise<RollupResult | null> {
   if (filters.length) return null;
   const { start, windowStart } = resolveInsightWindow(body);
@@ -997,7 +1110,14 @@ export async function insightsBaselineFromRollup(
     : undefined;
   const cached = getCachedBaselineRollup(key, expectedRevision);
   if (cached) return cached.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? cached : null;
-  const manifest = options?.rollupManifest ?? await buildSummaryFirstManifest(source, start, windowStart, spec, signal);
+  const manifest = options?.rollupManifest ?? await buildSummaryFirstManifest(
+    source,
+    start,
+    windowStart,
+    spec,
+    signal,
+    options?.onRawManifest,
+  );
   if (!manifest) return null;
   const manifestRevision = expectedRevision ?? baselineManifestRevision(start, windowStart, manifest);
   const derivedHit = await readDerivedBaselineRollup(source, start, windowStart, spec, manifest);
@@ -1006,7 +1126,9 @@ export async function insightsBaselineFromRollup(
     return derivedHit.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? derivedHit : null;
   }
   const initial = manifest.summaryFirst
-    ? await querySummaryFirstWithRecovery(source, start, windowStart, spec, manifest, signal)
+    ? await querySummaryFirstWithRecovery(source, start, windowStart, spec, manifest, signal, {
+        onRawManifest: options?.onRawManifest,
+      })
     : {
         result: await queryRollup(source, {
           fromMs: start,
@@ -2004,6 +2126,7 @@ export async function insightsFromRollup(
   source: Parameters<typeof queryRollup>[0],
   signal?: AbortSignal,
   spec: SummarySpec | null = INSIGHTS_SUMMARY_SPEC,
+  options?: { onRawManifest?: RawManifestCallback },
 ) {
   if (filters.length || Array.isArray(body.detectors)) return null;
   const { end, windowStart, start, windowHours, baselineHours } = resolveInsightWindow(body);
@@ -2189,6 +2312,7 @@ export async function insightsFromRollup(
         missingUncovered,
         signal,
         bundleIntervals([...bCoverage.bundles, ...wCoverage.bundles]),
+        options?.onRawManifest,
       );
       if (!fetchedRaw) return { wRes: null, bRes: null };
       for (const f of fetchedRaw) rawListing.files.set(f.key, f);
@@ -2232,6 +2356,7 @@ export async function insightsFromRollup(
         clipIntervals: clipPreHistory,
         initialFetchedIntervals: initialFetched,
         rawListing,
+        onRawManifest: options?.onRawManifest,
       });
       if (!initial.result || hasTrustedSampling(initial.result.rollup)
         || !initial.result.missingRanges?.has(UNSAMPLED_INSIGHT_COVERAGE)) {
@@ -2243,6 +2368,7 @@ export async function insightsFromRollup(
         acceptPartId: "ins-trusted-sampling-v1",
         initialFetchedIntervals: initialFetched,
         rawListing,
+        onRawManifest: options?.onRawManifest,
       });
       return certified.result ? certified : initial;
     };

@@ -1,4 +1,4 @@
-import type { PrefetchedRollupManifest, RollupAgg, RollupResult, RollupWaterfall } from "./dashboard/rollup-query";
+import type { PrefetchedRollupManifest, RollupAgg, RollupRejectedReason, RollupResult, RollupWaterfall } from "./dashboard/rollup-query";
 import { allCacheOutcomesKnown, CACHE_V2_COLUMN, cacheOutcomesKnown, queryRollup, rollupGroup } from "./dashboard/rollup-query";
 import { parseEpochMs } from "./network";
 import type { NetworkRollupMeta } from "./network-rollup";
@@ -462,7 +462,7 @@ export async function performanceFromRollup(
     const effectiveSpec = spec === undefined ? FILTERED_PERFORMANCE_SUMMARY_SPEC : spec;
     const acceptPartId = `filtered-perf-v1:${statusFilter}:${[...sections].sort().join(",")}`;
     const warnedReasons = new Set<string>();
-    const acceptPart = (part: RollupResult["rollup"]) => {
+    const collectRejectionReasons = (part: RollupResult["rollup"]): string[] => {
       const reasons: string[] = [];
       if (!part.present?.size) reasons.push("present");
       const hasFilteredPerf = !part.loaded || part.loaded.has("filtered_perf");
@@ -509,6 +509,10 @@ export async function performanceFromRollup(
           }
         }
       }
+      return reasons;
+    };
+    const acceptPart = (part: RollupResult["rollup"]) => {
+      const reasons = collectRejectionReasons(part);
       if (reasons.length === 0) return true;
       const reasonKey = reasons.join(",");
       if (!warnedReasons.has(reasonKey) && warnedReasons.size < 5) {
@@ -517,6 +521,8 @@ export async function performanceFromRollup(
       }
       return false;
     };
+    const describeRejection = (part: RollupResult["rollup"]): RollupRejectedReason | null =>
+      collectRejectionReasons(part).length > 0 ? "missing_parts" : null;
     const [result] = await Promise.all([
       queryRollup(source, {
         fromMs,
@@ -526,6 +532,7 @@ export async function performanceFromRollup(
         residual: createPerformanceFilteredResidual(statusFilter),
         acceptPart,
         acceptPartId,
+        describeRejection,
         rejectWithoutReplan: "all",
         ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
       }),
@@ -542,6 +549,8 @@ export async function performanceFromRollup(
     if (sections.has("waterfall") && part.waterfall && !cacheOutcomesKnown(part.waterfall)) return false;
     return true;
   };
+  const describeRejection = (part: RollupResult["rollup"]): RollupRejectedReason | null =>
+    acceptPart(part) ? null : "missing_parts";
   const [result] = await Promise.all([
     queryRollup(source, {
       fromMs,
@@ -551,6 +560,7 @@ export async function performanceFromRollup(
       residual: PERFORMANCE_RESIDUAL,
       acceptPart,
       acceptPartId,
+      describeRejection,
       ...(options?.rollupManifest ? { manifest: options.rollupManifest } : {}),
     }),
     needAsns ? loadAsnNames() : Promise.resolve(null),

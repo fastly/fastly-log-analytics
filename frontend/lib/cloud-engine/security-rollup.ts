@@ -14,11 +14,13 @@ import { Hll } from "./dashboard/hll";
 import { fetchManifestWithSummaries, type ManifestFile } from "./dashboard/manifest";
 import {
   bucketMs,
+  mergeTimeIntervals,
   planSummaryFirstRollup,
   type PrefetchedRollupManifest,
   type RollupBundleKind,
   type RollupRejectedReason,
   type RollupTelemetry,
+  type TimeInterval,
 } from "./dashboard/rollup-query";
 import {
   SUPPORTED_SUMMARY_VERSIONS,
@@ -1098,10 +1100,20 @@ function summaryWholeThreshold(spec: SummarySpec | null): number {
     : summaryProjectionLimits.wholeBelowBytes;
 }
 
+const recordSecInterval = (list: TimeInterval[], startMs: number, endMs: number) => {
+  if (endMs > startMs) list.push({ startMs, endMs });
+};
+const sumSecIntervalsMs = (intervals: readonly TimeInterval[]) => {
+  if (!intervals.length) return 0;
+  let total = 0;
+  for (const iv of mergeTimeIntervals(intervals)) total += iv.endMs - iv.startMs;
+  return total;
+};
+
 type SecurityTelemetryState = {
   planMs: number;
-  cacheLookupMs: number;
-  fetchWaitMs: number;
+  cacheIntervals: TimeInterval[];
+  fetchIntervals: TimeInterval[];
   decodeMs: number;
   replanCount: number;
   rejectedCount: number;
@@ -1113,8 +1125,8 @@ type SecurityTelemetryState = {
 function createSecurityTelemetryState(): SecurityTelemetryState {
   return {
     planMs: 0,
-    cacheLookupMs: 0,
-    fetchWaitMs: 0,
+    cacheIntervals: [],
+    fetchIntervals: [],
     decodeMs: 0,
     replanCount: 0,
     rejectedCount: 0,
@@ -1149,8 +1161,8 @@ function emitSecurityTelemetry(
   const hasKinds = Object.keys(telemetry.rejectedKinds).length > 0;
   source.onRollupTelemetry({
     planMs: roundSecMs(telemetry.planMs),
-    cacheLookupMs: roundSecMs(telemetry.cacheLookupMs),
-    fetchWaitMs: roundSecMs(telemetry.fetchWaitMs),
+    cacheLookupMs: roundSecMs(sumSecIntervalsMs(telemetry.cacheIntervals)),
+    fetchWaitMs: roundSecMs(sumSecIntervalsMs(telemetry.fetchIntervals)),
     decodeMs: roundSecMs(telemetry.decodeMs),
     mergeMs: roundSecMs(mergeMs),
     replanCount: telemetry.replanCount,
@@ -1191,7 +1203,7 @@ async function preflightRequiredGroups(
             expectedEtag: file.etag,
           })
         : false;
-      if (telemetry) telemetry.cacheLookupMs += secPerfNow() - cacheT0;
+      if (telemetry) recordSecInterval(telemetry.cacheIntervals, cacheT0, secPerfNow());
       if (hasWhole) return;
       signal.throwIfAborted();
       if (callEpoch !== securityRollupEpoch) throw abortError();
@@ -1232,9 +1244,7 @@ async function preflightRequiredGroups(
           probeBytes,
         });
         if (telemetry) {
-          const elapsed = secPerfNow() - probeT0;
-          if (fromCache) telemetry.cacheLookupMs += elapsed;
-          else telemetry.fetchWaitMs += elapsed;
+          recordSecInterval(fromCache ? telemetry.cacheIntervals : telemetry.fetchIntervals, probeT0, secPerfNow());
         }
         const layout = summaryLayout(footer.metadata);
         if (layout !== null) {
@@ -1292,9 +1302,7 @@ function decodeCached(
           const fetchT0 = telemetry ? secPerfNow() : 0;
           return readSummaryProjection(source, file, spec, sharedSignal).then(({ parts, cached }) => {
             if (telemetry) {
-              const elapsed = secPerfNow() - fetchT0;
-              if (cached) telemetry.cacheLookupMs += elapsed;
-              else telemetry.fetchWaitMs += elapsed;
+              recordSecInterval(cached ? telemetry.cacheIntervals : telemetry.fetchIntervals, fetchT0, secPerfNow());
             }
             sharedSignal.throwIfAborted();
             if (callEpoch !== securityRollupEpoch) throw abortError();
@@ -1308,7 +1316,7 @@ function decodeCached(
       : (() => {
           const fetchT0 = telemetry ? secPerfNow() : 0;
           return fetchWholeSummaryBytes(source, file, sharedSignal, callEpoch).then((bytes) => {
-            if (telemetry) telemetry.fetchWaitMs += secPerfNow() - fetchT0;
+            if (telemetry) recordSecInterval(telemetry.fetchIntervals, fetchT0, secPerfNow());
             sharedSignal.throwIfAborted();
             if (callEpoch !== securityRollupEpoch) throw abortError();
             const decodeT0 = telemetry ? secPerfNow() : 0;

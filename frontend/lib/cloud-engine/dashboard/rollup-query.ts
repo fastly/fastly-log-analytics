@@ -2107,7 +2107,7 @@ export type RollupTelemetry = {
   rejectedKinds?: Partial<Record<RollupBundleKind, number>>;
 };
 
-type RollupTelemetryCollector = {
+export type RollupTelemetryCollector = {
   planMs: number;
   mergeMs: number;
   decodeMs: number;
@@ -2120,7 +2120,20 @@ type RollupTelemetryCollector = {
   rejectedKinds: Partial<Record<RollupBundleKind, number>>;
 };
 
-const perfNow = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+export const createRollupTelemetryCollector = (): RollupTelemetryCollector => ({
+  planMs: 0,
+  mergeMs: 0,
+  decodeMs: 0,
+  cacheIntervals: [],
+  fetchIntervals: [],
+  replanCount: 0,
+  rejectedCount: 0,
+  rejectedReason: null,
+  rejectedCounts: {},
+  rejectedKinds: {},
+});
+
+export const perfNow = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 const roundTelemetryMs = (ms: number) => Math.max(0, Math.round(ms * 10) / 10);
 const sumIntervalsMs = (intervals: readonly TimeInterval[]) => {
   if (!intervals.length) return 0;
@@ -2128,10 +2141,10 @@ const sumIntervalsMs = (intervals: readonly TimeInterval[]) => {
   for (const iv of mergeTimeIntervals(intervals)) total += iv.endMs - iv.startMs;
   return total;
 };
-const recordInterval = (list: TimeInterval[], startMs: number, endMs: number) => {
+export const recordInterval = (list: TimeInterval[], startMs: number, endMs: number) => {
   if (endMs > startMs) list.push({ startMs, endMs });
 };
-const snapshotTelemetry = (collector: RollupTelemetryCollector): RollupTelemetry => {
+export const snapshotTelemetry = (collector: RollupTelemetryCollector): RollupTelemetry => {
   const hasRejectedCounts = Object.keys(collector.rejectedCounts).length > 0;
   const hasRejectedKinds = Object.keys(collector.rejectedKinds).length > 0;
   return {
@@ -3366,18 +3379,7 @@ async function runRollup(
   assertRollupActive();
   const onTelemetry = source.onRollupTelemetry;
   const telemetry: RollupTelemetryCollector | undefined = onTelemetry
-    ? {
-        planMs: 0,
-        mergeMs: 0,
-        decodeMs: 0,
-        cacheIntervals: [],
-        fetchIntervals: [],
-        replanCount: 0,
-        rejectedCount: 0,
-        rejectedReason: null,
-        rejectedCounts: {},
-        rejectedKinds: {},
-      }
+    ? createRollupTelemetryCollector()
     : undefined;
   const noteRejection = (reason: RollupRejectedReason | null, count = 1, kind?: RollupBundleKind) => {
     if (telemetry) {

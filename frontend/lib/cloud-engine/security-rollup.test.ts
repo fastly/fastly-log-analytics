@@ -3056,4 +3056,104 @@ describe("r17 security preflight, single-pass decode, and rollup telemetry", () 
     expect(totalMerge).toBeGreaterThanOrEqual(0);
     expect(samples.every((s) => s.rejectedCount === 0 && s.rejectedReason === null)).toBe(true);
   });
+
+  it("reports wall-clock union for concurrent fetchWaitMs and cacheLookupMs instead of summing overlaps", async () => {
+    clearSecurityRollupCache();
+    resetSharedFooterCache();
+    const h0 = Date.UTC(2027, 0, 21, 0, 0, 0);
+    const count = 6;
+    const hEnd = h0 + count * HOUR;
+    const bundleBuf = buildLargeLayoutBundle(["filtered_sec", "dim_totals"]);
+    const sumFiles: ManifestFile[] = Array.from({ length: count }, (_, idx) => {
+      const s = h0 + idx * HOUR;
+      return {
+        key: `processed/summary_bundle/request/year=2027/month=01/day=21/hour_bundle=${String(idx).padStart(2, "0")}-c1-n1-ok.parquet`,
+        start: new Date(s).toISOString(),
+        end: new Date(s + HOUR).toISOString(),
+        size: bundleBuf.byteLength,
+        rows: 10,
+        kind: "hour" as const,
+        sources: 1,
+        etag: `"r18-par-${idx}"`,
+      };
+    });
+    let arrivedHasFile = 0;
+    let releaseHasFile!: () => void;
+    const hasFileBarrier = new Promise<void>((resolve) => {
+      releaseHasFile = resolve;
+    });
+    let arrivedProbe = 0;
+    let releaseProbe!: () => void;
+    const probeBarrier = new Promise<void>((resolve) => {
+      releaseProbe = resolve;
+    });
+    const probeDurations: number[] = [];
+    const cacheDurations: number[] = [];
+    const telemetrySamples: RollupTelemetry[] = [];
+    const derived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const source = {
+      cacheScope: "r18-sec-parallel-telemetry",
+      onRollupTelemetry: (sample: RollupTelemetry) => telemetrySamples.push(sample),
+      async fetchJson(url: string) {
+        const params = new URL(url, "http://x").searchParams;
+        if (params.get("view") === "summary") return fixturePage(sumFiles);
+        return fixturePage([]);
+      },
+      async fetchFile() {
+        return { bytes: bundleBuf.slice(0), cached: false };
+      },
+      async hasFile() {
+        const t0 = performance.now();
+        arrivedHasFile += 1;
+        if (arrivedHasFile === count) setTimeout(releaseHasFile, 40);
+        await hasFileBarrier;
+        cacheDurations.push(performance.now() - t0);
+        return false;
+      },
+      async fetchRange(_file: ManifestFile, start: number, end: number) {
+        const t0 = performance.now();
+        arrivedProbe += 1;
+        if (arrivedProbe === count) setTimeout(releaseProbe, 60);
+        await probeBarrier;
+        probeDurations.push(performance.now() - t0);
+        return bundleBuf.slice(start, end);
+      },
+      async readDerivedFile(key: string, identity: string) {
+        const hit = derived.get(`${key}|${identity}`);
+        return hit ? { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) } : null;
+      },
+      async writeDerivedFile(key: string, identity: string, data: ArrayBuffer, meta: string) {
+        derived.set(`${key}|${identity}`, { bytes: data.slice(0), meta });
+      },
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const wallStart = performance.now();
+      await securityFromRollup(
+        PATH,
+        {
+          start_time: new Date(h0).toISOString(),
+          end_time: new Date(hEnd).toISOString(),
+          filters: STATUS_200,
+          sections: ["req_size_dist"],
+        },
+        source,
+      );
+      const wallMs = performance.now() - wallStart;
+      const totalFetchWaitMs = telemetrySamples.reduce((sum, s) => sum + s.fetchWaitMs, 0);
+      const totalCacheLookupMs = telemetrySamples.reduce((sum, s) => sum + s.cacheLookupMs, 0);
+      const summedProbes = probeDurations.reduce((sum, d) => sum + d, 0);
+      const summedCache = cacheDurations.reduce((sum, d) => sum + d, 0);
+      expect(probeDurations.length).toBeGreaterThanOrEqual(count);
+      expect(cacheDurations.length).toBeGreaterThanOrEqual(count);
+      expect(totalFetchWaitMs).toBeGreaterThanOrEqual(50);
+      expect(totalFetchWaitMs).toBeLessThanOrEqual(wallMs + 10);
+      expect(totalFetchWaitMs).toBeLessThan(summedProbes * 0.6);
+      expect(totalCacheLookupMs).toBeGreaterThanOrEqual(30);
+      expect(totalCacheLookupMs).toBeLessThanOrEqual(wallMs + 10);
+      expect(totalCacheLookupMs).toBeLessThan(summedCache * 0.6);
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });

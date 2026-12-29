@@ -3,10 +3,11 @@ import { abortError } from "./abort";
 import { MissingCloudFileError } from "./dashboard/file-errors";
 import type { PrefetchedRollupManifest, Rollup, RollupAgg, RollupResult, TimeInterval } from "./dashboard/rollup-query";
 import {
-  allCacheOutcomesKnown, CACHE_V2_COLUMN, decodeCached, mergeRollups, mergeTimeIntervals, planRollupParts,
-  queryRollup, rebucketSeries, rollupCacheEpoch, rollupGroup, SHIELD_ROUTE_PROOF, sumAggs,
+  allCacheOutcomesKnown, CACHE_V2_COLUMN, createRollupTelemetryCollector, decodeCached, hasCachedSummaryRollup,
+  mergeRollups, mergeTimeIntervals, perfNow, planRollupParts, queryRollup, rebucketSeries, recordInterval,
+  rollupCacheEpoch, rollupGroup, SHIELD_ROUTE_PROOF, snapshotTelemetry, sumAggs,
 } from "./dashboard/rollup-query";
-import { fetchManifestWithSummaries } from "./dashboard/manifest";
+import { fetchManifestWithSummaries, type ManifestFile } from "./dashboard/manifest";
 import { certifiedShieldRoutes, shieldingFromRollup, unavailableShielding } from "./origin-rollup";
 import { cacheRatio, cacheRatioCounts } from "./cache-state";
 import {
@@ -1197,122 +1198,161 @@ async function standaloneShielding(
 ) {
   const unavailable = unavailableShielding(params);
   if (unavailable) return { available: true, shielding_analysis: unavailable };
-  const epoch = rollupCacheEpoch();
-  const manifest = prefetched && !prefetched.summaryFirst
-    ? prefetched
-    : await fetchManifestWithSummaries(
-        source.fetchJson, new Date(Math.floor(fromMs / 1000) * 1000).toISOString(),
-        new Date(Math.ceil(toMs / 1000) * 1000).toISOString(), signal,
-      );
-  if (!manifest.raw.complete || !manifest.summaries.complete) return null;
-  const read = async (plan: ReturnType<typeof planRollupParts>) => {
-    const parts = await Promise.all(plan.summaries.map(async ({ file }) => {
-      const part = await decodeCached(source, file, spec, signal, epoch).catch((error: unknown) => {
-        if (!(error instanceof MissingCloudFileError) || error.key !== file.key) throw error;
-        console.warn(`fla: summary ${file.key} is listed but missing; planning shielding without it`);
-        return null;
-      });
-      const noShieldRows =
-        part?.present?.has("ins_source/!prid:none_v1") === true ||
-        (part?.present?.has("series5/origin") && !part.truncated.has("series5/origin")
-          && !sumAggs(part.series.get("origin")?.get("false")?.values() ?? []).requests);
-      if (noShieldRows && !part?.groups?.get("shield_routes")?.get("route")?.size) return "empty" as const;
-      if (filtered) {
-        return part?.groups?.get("shield_routes")?.get("route")?.size ? "nonempty" as const : null;
-      }
-      return part && certifiedShieldRoutes(part) ? part : null;
-    }));
-    signal?.throwIfAborted();
-    if (epoch !== rollupCacheEpoch()) throw abortError();
-    return parts;
-  };
-  let checkFromMs = fromMs;
-  let checkToMs = toMs;
-  if (filtered) {
-    let minStart = Infinity;
-    let maxEnd = -Infinity;
-    for (const file of manifest.raw.files) {
-      const start = Date.parse(file.start);
-      const end = Date.parse(file.end);
-      if (!Number.isFinite(start) || !Number.isFinite(end)) {
-        minStart = Infinity;
-        break;
-      }
-      if (end > fromMs && start < toMs) {
-        if (start < minStart) minStart = start;
-        if (end > maxEnd) maxEnd = end;
-      }
+  const onTelemetry = source.onRollupTelemetry;
+  const telemetry = onTelemetry ? createRollupTelemetryCollector() : undefined;
+  try {
+    const epoch = rollupCacheEpoch();
+    const fetchManifestStart = telemetry ? perfNow() : 0;
+    const manifest = prefetched && !prefetched.summaryFirst
+      ? prefetched
+      : await fetchManifestWithSummaries(
+          source.fetchJson, new Date(Math.floor(fromMs / 1000) * 1000).toISOString(),
+          new Date(Math.ceil(toMs / 1000) * 1000).toISOString(), signal,
+        );
+    if (telemetry && (!prefetched || prefetched.summaryFirst)) {
+      recordInterval(telemetry.fetchIntervals, fetchManifestStart, perfNow());
     }
-    if (minStart < maxEnd && Number.isFinite(minStart) && Number.isFinite(maxEnd)) {
-      checkFromMs = minStart;
-      checkToMs = maxEnd;
-    }
-  }
-  let summaries = manifest.summaries.files;
-  let plan = planRollupParts(manifest.raw.files, summaries, checkFromMs, checkToMs);
-  let parts = await read(plan);
-  if (filtered && parts.includes("nonempty")) return null;
-  const rejectedDays = new Set(plan.summaries.flatMap(({ file }, i) =>
-    !parts[i] && file.key.includes("/day_bundle=") ? [file.key] : []));
-  if (rejectedDays.size) {
-    summaries = summaries.filter(file => !rejectedDays.has(file.key));
-    plan = planRollupParts(manifest.raw.files, summaries, checkFromMs, checkToMs);
-    parts = await read(plan);
-    if (filtered && parts.includes("nonempty")) return null;
-  }
-  const spans: (TimeInterval & { part?: Rollup })[] = plan.raw.map(f => ({
-    startMs: Math.max(checkFromMs, Date.parse(f.start)), endMs: Math.min(checkToMs, Date.parse(f.end)),
-  }));
-  for (const [i, { covers }] of plan.summaries.entries()) {
-    const part = parts[i];
-    if (part === "empty") continue;
-    if (filtered || part === "nonempty") return null;
-    const span = {
-      startMs: Math.min(...covers.map(f => Date.parse(f.start))),
-      endMs: Math.max(...covers.map(f => Date.parse(f.end))),
+    if (!manifest.raw.complete || !manifest.summaries.complete) return null;
+    // Reuse a warm NETWORK_SUMMARY_SPEC entry from bundleQuery; fetch uncached files with the lean preflight spec.
+    const partSpec = (file: ManifestFile): SummarySpec | undefined =>
+      spec && !filtered && spec === NETWORK_SUMMARY_SPEC && !hasCachedSummaryRollup(source, file, spec)
+        ? SHIELDING_PREFLIGHT_SUMMARY_SPEC
+        : spec;
+    const read = async (plan: ReturnType<typeof planRollupParts>) => {
+      const parts = await Promise.all(plan.summaries.map(async ({ file }) => {
+        const part = await decodeCached(source, file, partSpec(file), signal, epoch, telemetry).catch((error: unknown) => {
+          if (!(error instanceof MissingCloudFileError) || error.key !== file.key) throw error;
+          console.warn(`fla: summary ${file.key} is listed but missing; planning shielding without it`);
+          if (telemetry) {
+            telemetry.rejectedCount += 1;
+            telemetry.rejectedReason ??= "missing_parts";
+            telemetry.rejectedCounts.missing_parts = (telemetry.rejectedCounts.missing_parts ?? 0) + 1;
+          }
+          return null;
+        });
+        const noShieldRows =
+          part?.present?.has("ins_source/!prid:none_v1") === true ||
+          (part?.present?.has("series5/origin") && !part.truncated.has("series5/origin")
+            && !sumAggs(part.series.get("origin")?.get("false")?.values() ?? []).requests);
+        if (noShieldRows && !part?.groups?.get("shield_routes")?.get("route")?.size) return "empty" as const;
+        if (filtered) {
+          return part?.groups?.get("shield_routes")?.get("route")?.size ? "nonempty" as const : null;
+        }
+        return part && certifiedShieldRoutes(part) ? part : null;
+      }));
+      signal?.throwIfAborted();
+      if (epoch !== rollupCacheEpoch()) throw abortError();
+      return parts;
     };
-    spans.push(part ? { ...span, part } : span);
-  }
-  if (spans.length === plan.raw.length) {
-    if (filtered && plan.raw.some(f => !(Date.parse(f.end) > fromMs && Date.parse(f.start) < toMs))) return null;
-    const result = await queryRollup(source, {
-      fromMs: checkFromMs, toMs: checkToMs, signal, spec, residual: SHIELDING_PREFLIGHT_QUERY_RESIDUAL,
-      manifest: { ...manifest, summaries: { ...manifest.summaries, files: summaries } },
-    });
-    return result && healthFromRollup(result, params);
-  }
+    let checkFromMs = fromMs;
+    let checkToMs = toMs;
+    if (filtered) {
+      let minStart = Infinity;
+      let maxEnd = -Infinity;
+      for (const file of manifest.raw.files) {
+        const start = Date.parse(file.start);
+        const end = Date.parse(file.end);
+        if (!Number.isFinite(start) || !Number.isFinite(end)) {
+          minStart = Infinity;
+          break;
+        }
+        if (end > fromMs && start < toMs) {
+          if (start < minStart) minStart = start;
+          if (end > maxEnd) maxEnd = end;
+        }
+      }
+      if (minStart < maxEnd && Number.isFinite(minStart) && Number.isFinite(maxEnd)) {
+        checkFromMs = minStart;
+        checkToMs = maxEnd;
+      }
+    }
+    let summaries = manifest.summaries.files;
+    const planStart = telemetry ? perfNow() : 0;
+    let plan = planRollupParts(manifest.raw.files, summaries, checkFromMs, checkToMs, { capWindowFanout: true });
+    if (telemetry) telemetry.planMs += perfNow() - planStart;
+    let parts = await read(plan);
+    if (filtered && parts.includes("nonempty")) return null;
+    const rejectedDays = new Set(plan.summaries.flatMap(({ file }, i) =>
+      !parts[i] && file.key.includes("/day_bundle=") ? [file.key] : []));
+    if (rejectedDays.size) {
+      if (telemetry) {
+        telemetry.replanCount += 1;
+        telemetry.rejectedCount += rejectedDays.size;
+        telemetry.rejectedKinds.day = (telemetry.rejectedKinds.day ?? 0) + rejectedDays.size;
+      }
+      summaries = summaries.filter(file => !rejectedDays.has(file.key));
+      const replanStart = telemetry ? perfNow() : 0;
+      plan = planRollupParts(manifest.raw.files, summaries, checkFromMs, checkToMs, { capWindowFanout: true });
+      if (telemetry) telemetry.planMs += perfNow() - replanStart;
+      parts = await read(plan);
+      if (filtered && parts.includes("nonempty")) return null;
+    }
+    const spans: (TimeInterval & { part?: Rollup })[] = plan.raw.map(f => ({
+      startMs: Math.max(checkFromMs, Date.parse(f.start)), endMs: Math.min(checkToMs, Date.parse(f.end)),
+    }));
+    for (const [i, { covers }] of plan.summaries.entries()) {
+      const part = parts[i];
+      if (part === "empty") continue;
+      if (filtered || part === "nonempty") return null;
+      const span = {
+        startMs: Math.min(...covers.map(f => Date.parse(f.start))),
+        endMs: Math.max(...covers.map(f => Date.parse(f.end))),
+      };
+      spans.push(part ? { ...span, part } : span);
+    }
+    if (spans.length === plan.raw.length) {
+      if (filtered && plan.raw.some(f => !(Date.parse(f.end) > fromMs && Date.parse(f.start) < toMs))) return null;
+      const querySpec =
+        spec && !filtered && spec === NETWORK_SUMMARY_SPEC &&
+        plan.summaries.length > 0 &&
+        plan.summaries.every(({ file }) => !hasCachedSummaryRollup(source, file, spec))
+          ? SHIELDING_PREFLIGHT_SUMMARY_SPEC
+          : spec;
+      const result = await queryRollup(source, {
+        fromMs: checkFromMs, toMs: checkToMs, signal, spec: querySpec, residual: SHIELDING_PREFLIGHT_QUERY_RESIDUAL,
+        manifest: { ...manifest, summaries: { ...manifest.summaries, files: summaries } },
+      });
+      return result && healthFromRollup(result, params);
+    }
 
-  // Several summaries may own the same compact. A time-clipped raw scan cannot
-  // separate their shards, so each overlapping set must use one source.
-  spans.sort((a, b) => a.startMs - b.startMs);
-  const certified: Rollup[] = [];
-  const uncovered: TimeInterval[] = [];
-  for (let i = 0; i < spans.length;) {
-    const { startMs } = spans[i];
-    let endMs = spans[i].endMs;
-    const cluster: Rollup[] = [];
-    const first = i;
-    do {
-      const span = spans[i++];
-      endMs = Math.max(endMs, span.endMs);
-      if (span.part) cluster.push(span.part);
-    } while (i < spans.length && spans[i].startMs < endMs);
-    if (cluster.length === i - first) certified.push(...cluster);
-    else uncovered.push({ startMs, endMs });
+    // Several summaries may own the same compact. A time-clipped raw scan cannot
+    // separate their shards, so each overlapping set must use one source.
+    spans.sort((a, b) => a.startMs - b.startMs);
+    const certified: Rollup[] = [];
+    const uncovered: TimeInterval[] = [];
+    for (let i = 0; i < spans.length;) {
+      const { startMs } = spans[i];
+      let endMs = spans[i].endMs;
+      const cluster: Rollup[] = [];
+      const first = i;
+      do {
+        const span = spans[i++];
+        endMs = Math.max(endMs, span.endMs);
+        if (span.part) cluster.push(span.part);
+      } while (i < spans.length && spans[i].startMs < endMs);
+      if (cluster.length === i - first) certified.push(...cluster);
+      else uncovered.push({ startMs, endMs });
+    }
+    if (!certified.length) return null;
+    const intervals = mergeTimeIntervals(uncovered);
+    const mergeStart = telemetry ? perfNow() : 0;
+    const rollup = mergeRollups(certified, new Set(["series5/origin", "shield_routes/route", SHIELD_ROUTE_PROOF]));
+    if (telemetry) telemetry.mergeMs += perfNow() - mergeStart;
+    if (!intervals.length) {
+      const analysis = shieldingFromRollup({ rollup, dataFromMs: fromMs, dataThroughMs: toMs }, params.top_n ?? 30);
+      return analysis && { available: true, shielding_analysis: analysis };
+    }
+    const routes = certifiedShieldRoutes(rollup);
+    if (!routes) return null;
+    return {
+      shielding_partial: true, intervals,
+      routes: [...routes].map(([key, agg]) => [key, agg.requests, agg.hists.overhead?.toBytes() ?? null]),
+    } satisfies ShieldingPartial;
+  } finally {
+    if (onTelemetry && telemetry && !signal?.aborted) {
+      onTelemetry(snapshotTelemetry(telemetry));
+    }
   }
-  if (!certified.length) return null;
-  const intervals = mergeTimeIntervals(uncovered);
-  const rollup = mergeRollups(certified, new Set(["series5/origin", "shield_routes/route", SHIELD_ROUTE_PROOF]));
-  if (!intervals.length) {
-    const analysis = shieldingFromRollup({ rollup, dataFromMs: fromMs, dataThroughMs: toMs }, params.top_n ?? 30);
-    return analysis && { available: true, shielding_analysis: analysis };
-  }
-  const routes = certifiedShieldRoutes(rollup);
-  if (!routes) return null;
-  return {
-    shielding_partial: true, intervals,
-    routes: [...routes].map(([key, agg]) => [key, agg.requests, agg.hists.overhead?.toBytes() ?? null]),
-  } satisfies ShieldingPartial;
 }
 
 /**
