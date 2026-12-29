@@ -1508,10 +1508,33 @@ export async function decodeRollup(
     );
   }
   if (minSampleProb !== undefined) rollup.minSampleProb = minSampleProb;
-  rollup.weightsExact =
-    (version === "4" && hasWeightsExactMeta) ||
-    rollup.present!.has("ins_source/!sampling:unsampled_v2");
+  const rawMinSampleProb = kvMetadata?.find((kv) => kv.key === "flp_summary_min_sample_prob")?.value ?? null;
+  const hasUnsampledV2 = rollup.present!.has("ins_source/!sampling:unsampled_v2");
+  rollup.weightsExact = (version === "4" && hasWeightsExactMeta) || hasUnsampledV2;
+  rollupSamplingMeta.set(rollup, {
+    version: version ?? "",
+    hasWeightsExactMeta,
+    rawMinSampleProb,
+    hasUnsampledV2,
+  });
   return guard(rollup, groups);
+}
+
+type RollupSamplingMeta = {
+  version: string;
+  hasWeightsExactMeta: boolean;
+  rawMinSampleProb: string | null;
+  hasUnsampledV2: boolean;
+};
+
+const rollupSamplingMeta = new WeakMap<Rollup, RollupSamplingMeta>();
+
+function describeRollupSamplingMeta(rollup: Rollup): string {
+  const meta = rollupSamplingMeta.get(rollup);
+  if (!meta) {
+    return `exact=${rollup.weightsExact === undefined ? "unset" : rollup.weightsExact ? "1" : "0"} minProb=${rollup.minSampleProb ?? "unset"} unsampled=${rollup.present?.has("ins_source/!sampling:unsampled_v2") ? "1" : "0"}`;
+  }
+  return `v=${meta.version} exactMeta=${meta.hasWeightsExactMeta ? "1" : "0"} minProb=${meta.rawMinSampleProb ?? "unset"} unsampled=${meta.hasUnsampledV2 ? "1" : "0"}`;
 }
 
 function addKeyed(
@@ -3643,6 +3666,7 @@ async function runRollup(
           return null;
         }
         if (acceptPart) {
+          const samplingUntrustedSamples: string[] = [];
           for (let i = 0; i < decodedParts.length; i++) {
             if (!acceptPart(decodedParts[i]!)) {
               const file = plan.files[i].file;
@@ -3654,10 +3678,18 @@ async function runRollup(
                 if (reason) {
                   passRejectedReasons[reason] = (passRejectedReasons[reason] ?? 0) + 1;
                 }
+                if (reason === "sampling_untrusted" && samplingUntrustedSamples.length < 5) {
+                  samplingUntrustedSamples.push(`${fileKey} (${describeRollupSamplingMeta(decodedParts[i]!)})`);
+                }
                 passRejectedKinds[kind] = (passRejectedKinds[kind] ?? 0) + 1;
                 noteRejection(reason, 1, kind);
               }
             }
+          }
+          if (samplingUntrustedSamples.length > 0) {
+            console.warn(
+              `fla: rollup sampling_untrusted acceptPartId=${acceptPartId ?? "none"} count=${passRejectedReasons.sampling_untrusted} samples=[${samplingUntrustedSamples.join(", ")}]`,
+            );
           }
           if (rejectedInPass.length > 0) {
             if (manifest?.summaryFirst && !allowRawRecovery) {

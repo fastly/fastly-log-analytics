@@ -7433,4 +7433,174 @@ describe("round 9 exact-weighted v4 insights sampling", () => {
     expect(Object.values(res!.deferred_reasons ?? {})).not.toContain("sampling_unknown");
     expect(res!.deferred_reasons?.cache_hit_cliff).not.toBe("sampling_unknown");
   });
+
+  it("accepts exact-weighted sampled v4 baselines in insightsBaselineFromRollup across caches and preserves sampling metadata in insightsBaselineRollup", async () => {
+    const exactV4 = [
+      { key: "flp_summary", value: "4" },
+      { key: "flp_summary_min_sample_prob", value: "0.25" },
+      { key: "flp_summary_weights_exact", value: "1" },
+    ];
+    const bKey = "processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=10-c1-n10-hbwv4.parquet";
+    const bBuf = makeSamplingSummary(H0, exactV4, { unsampled: false });
+    const summaryFiles = [
+      { key: bKey, start: new Date(H0).toISOString(), end: new Date(H1).toISOString(), size: bBuf.byteLength, rows: 10, etag: '"bwv4-1"', kind: "hour" as const, sources: 1 },
+    ];
+    const sharedDerived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const fetched: string[] = [];
+    const makeSrc = (cacheScope: string) => ({
+      cacheScope,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const fromMs = Date.parse(parsed.searchParams.get("from") ?? "");
+        const toMs = Date.parse(parsed.searchParams.get("to") ?? "");
+        const pool = parsed.searchParams.get("view") === "summary" ? summaryFiles : [];
+        return {
+          files: pool.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+          complete: true,
+          next_cursor: null,
+        };
+      },
+      async fetchFile(key: string) {
+        fetched.push(key);
+        return { bytes: bBuf.slice(0), cached: false };
+      },
+      async readDerivedFile(key: string, identity: string) {
+        const hit = sharedDerived.get(`${key}|${identity}`);
+        return hit ? { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) } : null;
+      },
+      async writeDerivedFile(key: string, identity: string, bytes: ArrayBuffer, meta: string) {
+        sharedDerived.set(`${key}|${identity}`, { bytes: bytes.slice(0), meta });
+      },
+    });
+    const req = withSettings({
+      service_id: "example",
+      window_size_hrs: 1,
+      baseline_hours: 1,
+      clamp_end: new Date(H2).toISOString(),
+      earliest_log_at: new Date(H0).toISOString(),
+    });
+    const scope = `r26-bwv4-${Math.random().toString(36).slice(2)}`;
+    clearRollupQueryCache();
+    const cold = await insightsBaselineFromRollup(req, [], makeSrc(scope), new AbortController().signal);
+    expect(cold).not.toBeNull();
+    expect(cold!.rollup.weightsExact).toBe(true);
+    expect(cold!.rollup.minSampleProb).toBe(0.25);
+    expect(cold!.rollup.dims.get("proto")?.get("h2")?.requests).toBe(100);
+    const slim = insightsBaselineRollup(cold!);
+    expect(slim.rollup.weightsExact).toBe(true);
+    expect(slim.rollup.minSampleProb).toBe(0.25);
+    await flushIdleWrites();
+
+    // In-memory cache hit.
+    const memHit = await insightsBaselineFromRollup(req, [], makeSrc(scope), new AbortController().signal);
+    expect(memHit).not.toBeNull();
+    expect(memHit!.rollup.weightsExact).toBe(true);
+    expect(memHit!.rollup.minSampleProb).toBe(0.25);
+
+    // Derived OPFS cache hit after RAM clear.
+    clearRollupQueryCache();
+    fetched.length = 0;
+    const derivedHit = await insightsBaselineFromRollup(req, [], makeSrc(scope), new AbortController().signal);
+    expect(derivedHit).not.toBeNull();
+    expect(derivedHit!.rollup.weightsExact).toBe(true);
+    expect(derivedHit!.rollup.minSampleProb).toBe(0.25);
+    expect(fetched).toEqual([]);
+  });
+
+  it("aborts without whole-span raw recovery when every summary is uncertified despite an unsampled raw tail, and logs bundle diagnostics", async () => {
+    const startMs = H0;
+    const windowStartMs = startMs + HOUR;
+    const endMs = windowStartMs + 2 * HOUR;
+    const unverifiedV4 = [
+      { key: "flp_summary", value: "4" },
+      { key: "flp_summary_min_sample_prob", value: "0.25" },
+    ];
+    const b0Key = "processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=10-c1-n10-hdiag0.parquet";
+    const w0Key = "processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=11-c1-n10-hdiag1.parquet";
+    const tailRawKey = "processed/request/year=2026/month=12/day=21/hour=12/window=open-tail-n1.parquet";
+    const b0Buf = makeSamplingSummary(startMs, unverifiedV4, { unsampled: false });
+    const w0Buf = makeSamplingSummary(windowStartMs, unverifiedV4, { unsampled: false });
+    const tailBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(windowStartMs + HOUR + 60_000)] },
+        { name: "status", type: "INT64", data: [BigInt(200)] },
+        { name: "cache", type: "STRING", data: ["HIT"] },
+        { name: "resp_bytes", type: "INT64", data: [BigInt(100)] },
+        { name: "ddos_detected", type: "BOOLEAN", data: [false] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: [sourceMarker(["timestamp", "status", "cache", "resp_bytes", "ddos_detected"])] },
+      ],
+    });
+    const summaryFiles = [
+      { key: b0Key, start: new Date(startMs).toISOString(), end: new Date(windowStartMs).toISOString(), size: b0Buf.byteLength, rows: 10, etag: '"diag-b0"', kind: "hour" as const, sources: 1 },
+      { key: w0Key, start: new Date(windowStartMs).toISOString(), end: new Date(windowStartMs + HOUR).toISOString(), size: w0Buf.byteLength, rows: 10, etag: '"diag-w0"', kind: "hour" as const, sources: 1 },
+    ];
+    const rawFiles = [
+      { key: tailRawKey, start: new Date(windowStartMs + HOUR).toISOString(), end: new Date(endMs).toISOString(), size: tailBuf.byteLength, rows: 1, etag: '"diag-tail"' },
+    ];
+    const bufs: Record<string, ArrayBuffer> = { [b0Key]: b0Buf, [w0Key]: w0Buf, [tailRawKey]: tailBuf };
+    const rawListings: Array<{ from: string; to: string }> = [];
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const src = {
+        cacheScope: `r26-diag-${Math.random().toString(36).slice(2)}`,
+        async fetchJson(url: string) {
+          const parsed = new URL(url, "http://localhost");
+          const from = parsed.searchParams.get("from") ?? "";
+          const to = parsed.searchParams.get("to") ?? "";
+          const fromMs = Date.parse(from);
+          const toMs = Date.parse(to);
+          const isSummary = parsed.searchParams.get("view") === "summary";
+          if (!isSummary) rawListings.push({ from, to });
+          const pool = isSummary ? summaryFiles : rawFiles;
+          return {
+            files: pool.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+            complete: true,
+            next_cursor: null,
+          };
+        },
+        async fetchFile(key: string) {
+          return { bytes: bufs[key].slice(0), cached: false };
+        },
+      };
+      const res = await insightsFromRollup(
+        withSettings({
+          service_id: "example",
+          window_size_hrs: 2,
+          baseline_hours: 1,
+          clamp_end: new Date(endMs).toISOString(),
+          earliest_log_at: new Date(startMs).toISOString(),
+        }),
+        [],
+        src,
+        new AbortController().signal,
+      );
+      expect(res).not.toBeNull();
+      // Only the genuinely uncovered tail hour should be listed via view=raw; bundled hours must not trigger whole-span raw recovery.
+      expect(rawListings).toEqual([{ from: new Date(windowStartMs + HOUR).toISOString(), to: new Date(endMs).toISOString() }]);
+      expect(res!.sampling).toBeUndefined();
+      expect(res!.deferred_reasons?.ddos_detection_events).toBe("sampling_unknown");
+      const diagLogs = warnSpy.mock.calls
+        .map((args) => args.join(" "))
+        .filter((msg) => msg.includes("fla: rollup sampling_untrusted"));
+      expect(diagLogs.some((msg) => msg.includes(b0Key) && msg.includes("v=4 exactMeta=0 minProb=0.25 unsampled=0"))).toBe(true);
+      expect(diagLogs.some((msg) => msg.includes(w0Key) && msg.includes("v=4 exactMeta=0 minProb=0.25 unsampled=0"))).toBe(true);
+
+      // insightsBaselineFromRollup must also fail closed on uncertified v4 and emit diagnostics.
+      const baseRes = await insightsBaselineFromRollup(
+        withSettings({
+          service_id: "example",
+          window_size_hrs: 2,
+          baseline_hours: 1,
+          clamp_end: new Date(endMs).toISOString(),
+          earliest_log_at: new Date(startMs).toISOString(),
+        }),
+        [],
+        src,
+        new AbortController().signal,
+      );
+      expect(baseRes).toBeNull();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });
