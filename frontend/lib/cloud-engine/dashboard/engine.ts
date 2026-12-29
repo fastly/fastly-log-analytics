@@ -1,6 +1,7 @@
 import { GENERATED_VIRTUAL_CSV_COLUMNS } from "../../generated/catalogMeta.generated";
 import { BOT_UA_CLASSIFY_LIMIT } from "../bots/classify";
 import { fetchLanes, rawLaneForBytes } from "../fetch-lanes";
+import { isCatalogHeadBehindError } from "../manifest-error";
 import { SourceCoverageError, sourceFieldsFromRow } from "../source-coverage";
 import { cacheOutcome } from "../cache-state";
 import { isCdnHit } from "./cdn-cache";
@@ -57,11 +58,14 @@ import {
 } from "./summaries";
 import {
   clearRollupQueryCache,
+  fetchRawIntervals,
+  fetchSummaryFirstManifest,
   hasCachedSummaryRollup,
   mergeTimeIntervals,
   planBundleCoverage,
   planSummaryFirstRollup,
   readDashboardSummaryViaRollup,
+  subtractTimeIntervals,
   type DashboardSummaryRejectReason,
   type TimeInterval,
 } from "./rollup-query";
@@ -1659,17 +1663,57 @@ async function collectAggregator(
     ((!hasFilters && !edgeOnly) || sliceable) &&
     summaryEligibleFields &&
     toMs - fromMs >= SUMMARY_MIN_RANGE_MS;
+  const wantSummaryFirst =
+    !options.manifest &&
+    !hasFilters &&
+    !edgeOnly &&
+    searchQuery === undefined &&
+    summaryEligibleFields &&
+    toMs - fromMs >= SUMMARY_MIN_RANGE_MS;
+  let summaryFirstPrefetch: Awaited<
+    ReturnType<typeof fetchSummaryFirstManifest>
+  > = null;
+  let summaryFirstFailed = false;
+  if (wantSummaryFirst) {
+    try {
+      summaryFirstPrefetch = await fetchSummaryFirstManifest(
+        source.fetchJson,
+        fromMs,
+        toMs,
+        signal,
+      );
+    } catch (error) {
+      assertActive();
+      if (isCatalogHeadBehindError(error)) throw error;
+      if (error instanceof IncompleteManifestError) {
+        summaryFirstPrefetch = null;
+      } else {
+        summaryFirstFailed = true;
+        console.warn(
+          "fla: summary listing failed; reading raw Parquet",
+          error,
+        );
+      }
+    }
+  }
   const manifest =
     options.manifest ??
-    (await fetchManifest(
-      source.fetchJson,
-      from,
-      to,
-      signal,
-      undefined,
-      undefined,
-      wantSummaries,
-    ));
+    (summaryFirstPrefetch
+      ? {
+          files: summaryFirstPrefetch.raw.files,
+          complete: true,
+          summaryFiles: summaryFirstPrefetch.summaries.files,
+          summaryRange: { from, to },
+        }
+      : await fetchManifest(
+          source.fetchJson,
+          from,
+          to,
+          signal,
+          undefined,
+          undefined,
+          summaryFirstFailed ? false : wantSummaries,
+        ));
   generation.assertCurrent();
   signal?.throwIfAborted();
   if (!manifest.complete) {
@@ -1677,7 +1721,18 @@ async function collectAggregator(
       "The file manifest for this range is incomplete; choose a shorter range.",
     );
   }
-  void source.pruneCache?.(manifest, fromMs, toMs).catch(() => {});
+  const summaryFirstHasBundles =
+    summaryFirstPrefetch !== null &&
+    planBundleCoverage(summaryFirstPrefetch.summaries.files, fromMs, toMs)
+      .bundles.length > 0;
+  // Never prune cached raw files in bundled hours against a partial raw manifest.
+  void source
+    .pruneCache?.(
+      summaryFirstHasBundles ? { ...manifest, complete: false } : manifest,
+      fromMs,
+      toMs,
+    )
+    .catch(() => {});
   const scope = source.cacheScope ?? "default";
   if (manifest.summaryFiles) {
     for (const file of manifest.summaryFiles) {
@@ -1685,11 +1740,55 @@ async function collectAggregator(
     }
   }
   let files: ManifestFile[] = filesOverlapping(manifest.files, fromMs, toMs);
+  const fetchedRawByKey = new Map(files.map((file) => [file.key, file]));
+  let rawIntervalsFetched: TimeInterval[] =
+    summaryFirstPrefetch?.fetchedRawIntervals
+      ? [...summaryFirstPrefetch.fetchedRawIntervals]
+      : [];
+  let rawFetchTail: Promise<unknown> = Promise.resolve();
+  const ensureRawForInterval = (iv: TimeInterval): Promise<ManifestFile[]> => {
+    const work = rawFetchTail
+      .catch(() => {})
+      .then(async () => {
+        assertActive();
+        const missing = subtractTimeIntervals([iv], rawIntervalsFetched);
+        if (missing.length > 0) {
+          const fetched = await fetchRawIntervals(
+            source.fetchJson,
+            missing,
+            signal,
+          );
+          assertActive();
+          if (!fetched) {
+            throw new Error(
+              "The file manifest for this range is incomplete; choose a shorter range.",
+            );
+          }
+          for (const file of filesOverlapping(fetched.files, fromMs, toMs)) {
+            fetchedRawByKey.set(file.key, file);
+          }
+          rawIntervalsFetched = mergeTimeIntervals([
+            ...rawIntervalsFetched,
+            ...missing,
+          ]);
+        }
+        return filesOverlapping(
+          [...fetchedRawByKey.values()],
+          iv.startMs,
+          iv.endMs,
+        );
+      });
+    rawFetchTail = work;
+    return work;
+  };
   let summaryUses: SummaryUse[] = [];
   const compactGroups: SummaryUse[][] = [];
   const summaryFallbackIntervals = new Map<string, TimeInterval>();
+  const lazySummaryKeys = new Set<string>();
   const rawClipIntervals = new Map<string, readonly TimeInterval[]>();
-  let summaryListing: FetchStats["summaryListing"];
+  let summaryListing: FetchStats["summaryListing"] = summaryFirstFailed
+    ? "failed"
+    : undefined;
   const hasCompleteSummaryBundle = (
     summaryFiles: readonly ManifestFile[] | undefined,
   ) =>
@@ -1706,7 +1805,7 @@ async function collectAggregator(
       (manifest.summaryFiles === undefined &&
         files.some((file) => isDayCompactKey(file.key))));
   let slicedListing: ManifestFile[] | null = null;
-  if (((!hasFilters && !edgeOnly) || sliceable) && canUseSummaries) {
+  if (((!hasFilters && !edgeOnly) || sliceable) && canUseSummaries && !summaryFirstFailed) {
     const inlineSummaries =
       manifest.summaryFiles &&
       (!manifest.summaryRange ||
@@ -1736,9 +1835,11 @@ async function collectAggregator(
       ? "failed"
       : !listing.complete
         ? "incomplete"
-        : inlineSummaries
-          ? "inline"
-          : "listed";
+        : summaryFirstPrefetch
+          ? "listed"
+          : inlineSummaries
+            ? "inline"
+            : "listed";
     if (listing && !listing.complete) {
       console.warn("fla: summary listing incomplete; reading raw Parquet");
     }
@@ -1784,62 +1885,89 @@ async function collectAggregator(
           return { summaries: outSummaries, groups: outGroups, raw: outRaw };
         };
 
-        const summaryFirst = planSummaryFirstRollup(
-          files,
-          listing.files,
-          fromMs,
-          toMs,
-          { residualBytes: Infinity },
-        );
+        const candidates = summaryFirstPrefetch
+          ? planBundleCoverage(listing.files, fromMs, toMs).bundles.map(
+              (file) => ({ file, covers: [file] }),
+            )
+          : (planSummaryFirstRollup(files, listing.files, fromMs, toMs, {
+              residualBytes: Infinity,
+            })?.files.filter(
+              (use) =>
+                use.covers.length === 1 && use.covers[0].key === use.file.key,
+            ) ?? []);
         const acceptedBundles: ManifestFile[] = [];
-        if (summaryFirst) {
-          const candidates = summaryFirst.files.filter(
-            (use) =>
-              use.covers.length === 1 && use.covers[0].key === use.file.key,
+        const rejectedCandidateIntervals: TimeInterval[] = [];
+        for (const use of candidates) {
+          const b = use.file;
+          const bStart = Date.parse(b.start);
+          const bEnd = Date.parse(b.end);
+          const overlapping = filesOverlapping(files, bStart, bEnd);
+          const dayCompacts = overlapping.filter((f) => isDayCompactKey(f.key));
+          const nonDayCompacts = overlapping.filter(
+            (f) => !isDayCompactKey(f.key),
           );
-          for (const use of candidates) {
-            const b = use.file;
-            const bStart = Date.parse(b.start);
-            const bEnd = Date.parse(b.end);
-            const overlapping = filesOverlapping(files, bStart, bEnd);
-            const dayCompacts = overlapping.filter((f) => isDayCompactKey(f.key));
-            const nonDayCompacts = overlapping.filter(
-              (f) => !isDayCompactKey(f.key),
+          const hasCompleteRaw =
+            summaryFirstPrefetch === null ||
+            subtractTimeIntervals(
+              [{ startMs: bStart, endMs: bEnd }],
+              rawIntervalsFetched,
+            ).length === 0;
+          const dayCompactsMatch = () => {
+            const allInteriorWithRows = dayCompacts.every(
+              (f) =>
+                Date.parse(f.start) >= bStart &&
+                Date.parse(f.end) <= bEnd &&
+                typeof f.rows === "number",
             );
-            let accepted = false;
-            if (dayCompacts.length === 0) {
-              if (nonDayCompacts.length > 0) {
-                const check = planCoarsestFirst(
-                  nonDayCompacts,
-                  [b],
-                  bStart,
-                  bEnd,
-                );
-                accepted =
-                  check.raw.length === 0 && check.summaries.length === 1;
-              }
-            } else if (nonDayCompacts.length === 0) {
-              const allInteriorWithRows = dayCompacts.every(
-                (f) =>
-                  Date.parse(f.start) >= bStart &&
-                  Date.parse(f.end) <= bEnd &&
-                  typeof f.rows === "number",
+            return (
+              !allInteriorWithRows ||
+              typeof b.rows !== "number" ||
+              dayCompacts.reduce((sum, f) => sum + (f.rows ?? 0), 0) === b.rows
+            );
+          };
+          let accepted = false;
+          if (!hasCompleteRaw) {
+            const hasExtraWindowSummary = listing.files.some(
+              (f) =>
+                f.key.includes("/summary=") &&
+                Date.parse(f.end) > bStart &&
+                Date.parse(f.start) < bEnd,
+            );
+            if (!hasExtraWindowSummary) {
+              if (overlapping.length === 0) accepted = true;
+              else if (nonDayCompacts.length === 0) accepted = dayCompactsMatch();
+            }
+          } else if (dayCompacts.length === 0) {
+            if (nonDayCompacts.length > 0) {
+              const check = planCoarsestFirst(
+                nonDayCompacts,
+                [b],
+                bStart,
+                bEnd,
               );
               accepted =
-                !allInteriorWithRows ||
-                typeof b.rows !== "number" ||
-                dayCompacts.reduce((sum, f) => sum + (f.rows ?? 0), 0) ===
-                  b.rows;
+                check.raw.length === 0 && check.summaries.length === 1;
             }
-            if (accepted) {
-              acceptedBundles.push(b);
-              summaryUses.push({ file: b, covers: overlapping });
-              summaryFallbackIntervals.set(b.key, {
-                startMs: bStart,
-                endMs: bEnd,
-              });
-            }
+          } else if (nonDayCompacts.length === 0) {
+            accepted = dayCompactsMatch();
           }
+          if (accepted) {
+            acceptedBundles.push(b);
+            summaryUses.push({ file: b, covers: overlapping });
+            summaryFallbackIntervals.set(b.key, {
+              startMs: bStart,
+              endMs: bEnd,
+            });
+            if (!hasCompleteRaw) lazySummaryKeys.add(b.key);
+          } else if (!hasCompleteRaw) {
+            rejectedCandidateIntervals.push({ startMs: bStart, endMs: bEnd });
+          }
+        }
+        if (rejectedCandidateIntervals.length > 0) {
+          for (const iv of mergeTimeIntervals(rejectedCandidateIntervals)) {
+            await ensureRawForInterval(iv);
+          }
+          files = [...fetchedRawByKey.values()];
         }
         if (acceptedBundles.length === 0) {
           const planned = planInterval(files, listing.files, fromMs, toMs);
@@ -2674,7 +2802,8 @@ async function collectAggregator(
     assertActive();
     let decoded: DecodedSummary | null = null;
     let summaryBytes = 0;
-    let stage: "read" | "supplement" = "read";
+    let stage: "read" | "supplement_list" | "supplement" = "read";
+    let fallbackCovers = summary.covers;
     let rejectedRecorded = false;
     try {
       const tailSpec = summarySpecForCount(
@@ -2706,7 +2835,15 @@ async function collectAggregator(
         const missing = canSupplementMissing
           ? (decoded.missingFields?.filter((f) => fields.includes(f)) ?? [])
           : [];
-        if (missing.length > 0 && summary.covers.length > 0) {
+        if (missing.length > 0) {
+          const clipIv = summaryFallbackIntervals.get(summary.file.key);
+          if (lazySummaryKeys.has(summary.file.key) && clipIv) {
+            stage = "supplement_list";
+            fallbackCovers = await ensureRawForInterval(clipIv);
+            assertActive();
+          }
+        }
+        if (missing.length > 0 && fallbackCovers.length > 0) {
           stage = "supplement";
           const clipIv = summaryFallbackIntervals.get(summary.file.key);
           const suppFrom = clipIv?.startMs ?? fromMs;
@@ -2723,7 +2860,7 @@ async function collectAggregator(
             ? getSupplementReader(suppCols, suppFrom, suppTo)
             : null;
           await runPool(
-            summary.covers,
+            fallbackCovers,
             async (cover) => {
               assertActive();
               let bytes: ArrayBuffer;
@@ -2793,6 +2930,7 @@ async function collectAggregator(
       }
     } catch (error) {
       assertActive();
+      if (stage === "supplement_list") throw error;
       const reason: SummaryRejectionReason =
         stage === "supplement"
           ? error instanceof Error && error.message === "Dashboard supplement does not cover the summary"
@@ -2827,8 +2965,12 @@ async function collectAggregator(
       // Unreadable, retired, truncated, or another version: read its windows instead.
       const clipIv = summaryFallbackIntervals.get(summary.file.key);
       if (clipIv) usedClippedFallback = true;
-      stats.listed += summary.covers.length;
-      const orderedCovers = [...summary.covers].sort(compareFilesNewestFirst);
+      if (lazySummaryKeys.has(summary.file.key) && clipIv) {
+        fallbackCovers = await ensureRawForInterval(clipIv);
+        assertActive();
+      }
+      stats.listed += fallbackCovers.length;
+      const orderedCovers = [...fallbackCovers].sort(compareFilesNewestFirst);
       for (const file of orderedCovers) {
         await classify(file, clipIv ? [clipIv] : undefined);
       }

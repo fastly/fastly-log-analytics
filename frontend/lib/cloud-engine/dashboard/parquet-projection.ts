@@ -86,7 +86,6 @@ export function readsWholeFirst(
   if (preferRanges || projectedColumns?.some((col) => col === "rid" || col === "prid")) return false;
   if (file.size <= wholeReadLimits.closedHourUpToBytes) {
     if (Date.parse(file.end) <= Math.floor(nowMs / HOUR_MS) * HOUR_MS) return true;
-    if (file.key && /(?:^|\/)compact=/.test(file.key)) return true;
   }
   return false;
 }
