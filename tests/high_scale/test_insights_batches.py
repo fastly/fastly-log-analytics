@@ -4666,7 +4666,10 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         assert "quantileIf(0.50)" not in comb_sql
         assert "amp_b_le" in comb_sql
         assert "mdd_b_ge" in comb_sql
-        assert "arrayZip(" in comb_sql
+        assert "LEFT JOIN" not in comb_sql
+        assert "INNER JOIN" not in comb_sql
+        assert "arrayZip(" not in comb_sql
+        assert "transform(" not in comb_sql
         assert "event_timestamp < {window_start:DateTime64(3)}" in comb_sql
         if flag == "true":
             assert "toString(" not in comb_sql
@@ -5377,3 +5380,348 @@ def test_r17_latency_dim_and_ip_outlier_chdb_parity(monkeypatch: pytest.MonkeyPa
     finally:
         db.query("USE default")
         db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+def test_network_asn_baseline_vectorized_lookup_chdb_parity(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
+    import json as _json
+
+    chdb_session = pytest.importorskip("chdb.session")
+    from backend.high_scale.insights import batches
+    from backend.high_scale.insights.batches import _build_network_asn_phase2_specs, _chunked_json_zip_sql
+
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    b_start = w_start - timedelta(hours=2)
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_pend = "22222222-2222-2222-2222-222222222222"
+
+    def _run_q(
+        db: Any, sql: str, params: dict[str, Any], *, analyzer: int, join_use_nulls: int
+    ) -> list[dict[str, Any]]:
+        bound = {k: f"{v.timestamp():.3f}" if isinstance(v, datetime) else str(v) for k, v in params.items()}
+        raw = str(
+            db.query(
+                f"{sql} SETTINGS enable_analyzer={analyzer}, join_use_nulls={join_use_nulls}",
+                "JSON",
+                params=bound,
+            )
+        )
+        return list(_json.loads(raw)["data"])
+
+    def _legacy_sql(
+        active: set[str],
+        win_rows: list[dict[str, Any]],
+        *,
+        is_v2: bool,
+    ) -> tuple[str, dict[str, Any]]:
+        table = "request_facts_v2" if is_v2 else "request_facts"
+        params: dict[str, Any] = {}
+        amp_map: dict[tuple[Any, Any], float] = {}
+        mdd_map: dict[Any, float] = {}
+        nah_asns: list[Any] = []
+        for r in win_rows:
+            if r["kind"] == "nah_asn":
+                v: Any = int(r["k"]) if is_v2 else str(r["k"])
+                if v not in nah_asns:
+                    nah_asns.append(v)
+            elif r["kind"] == "amp" and float(r["amp_w_med"]) > 20.0:
+                wm = float(r["amp_w_med"])
+                t = min(wm / 1.5, wm - 20.0) * 1000.0 * (1.0 + 1e-6)
+                pk: tuple[Any, Any] = (int(r["k"]), int(r["k2"])) if is_v2 else (str(r["k"]), str(r["k2"]))
+                if pk not in amp_map or t > amp_map[pk]:
+                    amp_map[pk] = t
+            elif r["kind"] == "mdd_metro" and float(r["mdd_w_med"]) > 0.0:
+                wm = float(r["mdd_w_med"])
+                t = 2.0 * wm * (1.0 - 1e-6)
+                mk: Any = int(r["k"]) if is_v2 else str(r["k"])
+                if mk not in mdd_map or t < mdd_map[mk]:
+                    mdd_map[mk] = t
+        base_range = (
+            "PREWHERE service_id = {service_id:String} "
+            "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+            "AND event_timestamp < {window_start:DateTime64(3)}"
+        )
+        fence = (
+            "WHERE batch_id NOT IN (SELECT batch_id FROM high_scale_batch_publications "
+            "WHERE service_id = {service_id:String} AND domain = 'request' "
+            "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) != 'visible')"
+        )
+        amp_rows = [(a, m, t) for (a, m), t in amp_map.items()]
+        mdd_rows = [(m, t) for m, t in mdd_map.items()]
+        if active == {"asn_metro_performance"}:
+            at = ("UInt32", "UInt16") if is_v2 else ("String", "String")
+            pz = _chunked_json_zip_sql([(a, m) for a, m, _ in amp_rows], "l_ap", params, ch_types=at)
+            tz = _chunked_json_zip_sql(amp_rows, "l_at", params, ch_types=(*at, "Float64"))
+            if is_v2:
+                pred = (
+                    "country = 'US' AND isNotNull(`_cf_asn`) AND isNotNull(`_cf_metro`) "
+                    f"AND (assumeNotNull(`_cf_asn`), assumeNotNull(`_cf_metro`)) IN {pz}"
+                )
+                rc = "assumeNotNull(`_cf_asn`) AS asn_str, assumeNotNull(`_cf_metro`) AS metro, toFloat64(`_cf_tcp_rtt`) AS tcp_rtt"
+                extra_w = " AND isNotNull(`_cf_tcp_rtt`) AND `_cf_tcp_rtt` > 0"
+            else:
+                pred = (
+                    "country = 'US' AND custom_fields['asn'] != '' AND custom_fields['metro'] != '' "
+                    f"AND (custom_fields['asn'], custom_fields['metro']) IN {pz}"
+                )
+                rc = "custom_fields['asn'] AS asn_str, custom_fields['metro'] AS metro, toFloat64OrNull(custom_fields['tcp_rtt']) AS tcp_rtt"
+                extra_w = " AND custom_fields['tcp_rtt'] != '' AND toFloat64OrNull(custom_fields['tcp_rtt']) > 0"
+            sql = (
+                f"SELECT b.asn_str AS asn_str, b.metro AS metro, countIf(b.tcp_rtt <= t.amp_t) AS amp_b_le, "
+                f"count() AS amp_b_total FROM (SELECT {rc} FROM {table} {base_range} AND {pred} {fence}{extra_w}) AS b "
+                f"INNER JOIN (SELECT p.1 AS asn_str, p.2 AS metro, p.3 AS amp_t FROM (SELECT arrayJoin({tz}) AS p)) AS t "
+                "ON b.asn_str = t.asn_str AND b.metro = t.metro "
+                "GROUP BY b.asn_str, b.metro HAVING amp_b_total >= 50"
+            )
+            return sql, params
+        if active == {"metro_delivery_degradation"}:
+            mt = "UInt16" if is_v2 else "String"
+            params["l_mm"] = _json.dumps([m for m, _ in mdd_rows])
+            tz = _chunked_json_zip_sql(mdd_rows, "l_mt", params, ch_types=(mt, "Float64"))
+            if is_v2:
+                pred = f"isNotNull(`_cf_metro`) AND assumeNotNull(`_cf_metro`) IN JSONExtract({{l_mm:String}}, 'Array({mt})')"
+                rc = "assumeNotNull(`_cf_metro`) AS metro, toFloat64(`_cf_delivery_rate`) AS delivery_rate"
+                extra_w = " AND isNotNull(`_cf_delivery_rate`) AND `_cf_delivery_rate` > 0"
+            else:
+                pred = f"custom_fields['metro'] IN JSONExtract({{l_mm:String}}, 'Array({mt})')"
+                rc = "custom_fields['metro'] AS metro, toFloat64OrNull(custom_fields['delivery_rate']) AS delivery_rate"
+                extra_w = (
+                    " AND custom_fields['delivery_rate'] != '' AND toFloat64OrNull(custom_fields['delivery_rate']) > 0"
+                )
+            sql = (
+                f"SELECT b.metro AS metro, countIf(b.delivery_rate >= t.mdd_t) AS mdd_b_ge, count() AS mdd_b_total "
+                f"FROM (SELECT {rc} FROM {table} {base_range} AND {pred} {fence}{extra_w}) AS b "
+                f"INNER JOIN (SELECT p.1 AS metro, p.2 AS mdd_t FROM (SELECT arrayJoin({tz}) AS p)) AS t "
+                "ON b.metro = t.metro GROUP BY b.metro HAVING mdd_b_total >= 50"
+            )
+            return sql, params
+        at = ("UInt32", "UInt16") if is_v2 else ("String", "String")
+        mt = "UInt16" if is_v2 else "String"
+        params["l_nah"] = _json.dumps(nah_asns)
+        params["l_mm"] = _json.dumps([m for m, _ in mdd_rows])
+        pz = _chunked_json_zip_sql([(a, m) for a, m, _ in amp_rows], "l_ap", params, ch_types=at)
+        atz = _chunked_json_zip_sql(amp_rows, "l_at", params, ch_types=(*at, "Float64"))
+        mtz = _chunked_json_zip_sql(mdd_rows, "l_mt", params, ch_types=(mt, "Float64"))
+        za, zm = ("toUInt32(0)", "toUInt16(0)") if is_v2 else ("''", "''")
+        if is_v2:
+            nah_p = (
+                "((isNotNull(`_cf_asn`) AND assumeNotNull(`_cf_asn`) IN "
+                "JSONExtract({l_nah:String}, 'Array(UInt32)')) AS is_nah)"
+            )
+            amp_p = (
+                "((country = 'US' AND isNotNull(`_cf_asn`) AND isNotNull(`_cf_metro`) "
+                f"AND (assumeNotNull(`_cf_asn`), assumeNotNull(`_cf_metro`)) IN {pz}) AS _amp_match)"
+            )
+            mdd_p = (
+                "((isNotNull(`_cf_metro`) AND assumeNotNull(`_cf_metro`) IN "
+                "JSONExtract({l_mm:String}, 'Array(UInt16)')) AS _mdd_match)"
+            )
+            rc = (
+                "ifNull(`_cf_asn`, toUInt32(0)) AS asn_raw, ifNull(`_cf_metro`, toUInt16(0)) AS metro_raw, is_nah, "
+                "if(is_nah, `_cf_ploss`, NULL) AS ploss, "
+                "if(_amp_match, toFloat64(`_cf_tcp_rtt`), NULL) AS tcp_rtt, toUInt8(ifNull(tcp_rtt > 0, 0)) AS is_amp, "
+                "if(_mdd_match, toFloat64(`_cf_delivery_rate`), NULL) AS delivery_rate, toUInt8(ifNull(delivery_rate > 0, 0)) AS is_mdd, "
+                f"if(is_nah, asn_raw, {za}) AS nah_k, if(is_amp, asn_raw, {za}) AS amp_asn, "
+                f"if(is_amp, metro_raw, {zm}) AS amp_metro, if(is_mdd, metro_raw, {zm}) AS mdd_m"
+            )
+        else:
+            nah_p = "((custom_fields['asn'] IN JSONExtract({l_nah:String}, 'Array(String)')) AS is_nah)"
+            amp_p = (
+                "((country = 'US' AND custom_fields['asn'] != '' AND custom_fields['metro'] != '' "
+                f"AND (custom_fields['asn'], custom_fields['metro']) IN {pz}) AS _amp_match)"
+            )
+            mdd_p = "((custom_fields['metro'] IN JSONExtract({l_mm:String}, 'Array(String)')) AS _mdd_match)"
+            rc = (
+                "custom_fields['asn'] AS asn_raw, custom_fields['metro'] AS metro_raw, is_nah, "
+                "if(is_nah AND custom_fields['ploss'] != '', toFloat64OrNull(custom_fields['ploss']), NULL) AS ploss, "
+                "if(_amp_match AND custom_fields['tcp_rtt'] != '', toFloat64OrNull(custom_fields['tcp_rtt']), NULL) AS tcp_rtt, "
+                "toUInt8(ifNull(tcp_rtt > 0, 0)) AS is_amp, "
+                "if(_mdd_match AND custom_fields['delivery_rate'] != '', toFloat64OrNull(custom_fields['delivery_rate']), NULL) AS delivery_rate, "
+                "toUInt8(ifNull(delivery_rate > 0, 0)) AS is_mdd, "
+                f"if(is_nah, asn_raw, {za}) AS nah_k, if(is_amp, asn_raw, {za}) AS amp_asn, "
+                f"if(is_amp, metro_raw, {zm}) AS amp_metro, if(is_mdd, metro_raw, {zm}) AS mdd_m"
+            )
+        sql = (
+            "SELECT multiIf(grouping(nah_k) = 0, toUInt8(0), grouping(amp_asn) = 0, toUInt8(1), toUInt8(2)) AS d, "
+            f"multiIf(d = 0, nah_k, d = 1, amp_asn, {za}) AS asn_str, "
+            f"multiIf(d = 1, amp_metro, d = 2, mdd_m, {zm}) AS metro, "
+            "if(d = 0, avgIf(ploss, is_nah), NULL) AS b_ploss, "
+            "CAST(NULL AS Nullable(Float64)) AS b_jitter, "
+            "CAST(NULL AS Nullable(Float64)) AS b_retrans, "
+            "if(d = 1, countIf(is_amp AND ifNull(tcp_rtt <= _at._amp_t, 0)), toUInt64(0)) AS amp_b_le, "
+            "if(d = 2, countIf(is_mdd AND ifNull(delivery_rate >= _mt._mdd_t, 0)), toUInt64(0)) AS mdd_b_ge, "
+            "multiIf(grouping(nah_k) = 0, countIf(is_nah), grouping(amp_asn) = 0, countIf(is_amp), countIf(is_mdd)) AS b_total "
+            f"FROM (SELECT {rc} FROM {table} {base_range} AND ({nah_p} OR {amp_p} OR {mdd_p}) {fence}) AS b "
+            f"LEFT JOIN (SELECT p.1 AS _ja, p.2 AS _jm, p.3 AS _amp_t FROM (SELECT arrayJoin({atz}) AS p)) AS _at "
+            "ON b.asn_raw = _at._ja AND b.metro_raw = _at._jm "
+            f"LEFT JOIN (SELECT p.1 AS _mm, p.2 AS _mdd_t FROM (SELECT arrayJoin({mtz}) AS p)) AS _mt "
+            "ON b.metro_raw = _mt._mm "
+            "GROUP BY GROUPING SETS ((nah_k), (amp_asn, amp_metro), (mdd_m)) "
+            f"HAVING (grouping(nah_k) = 0 AND nah_k != {za} AND b_total >= 100) "
+            f"OR (grouping(amp_asn) = 0 AND amp_asn != {za} AND amp_metro != {zm} AND b_total >= 50) "
+            f"OR (grouping(mdd_m) = 0 AND mdd_m != {zm} AND b_total >= 50)"
+        )
+        return sql, params
+
+    def _norm(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return sorted(rows, key=lambda r: (int(r.get("d", 0)), str(r.get("asn_str", "")), str(r.get("metro", ""))))
+
+    with chdb_session.Session(path=str(tmp_path / "chdb_nasn_vec")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            f"INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc1', 'request', 1, '{b_vis}', 'visible', 1), "
+            f"('svc1', 'request', 1, '{b_pend}', 'pending', 1)"
+        )
+        db.query(
+            "CREATE TABLE request_facts ("
+            "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2), country LowCardinality(String), "
+            "custom_fields Map(String, String)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+        )
+        db.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2), country LowCardinality(String), "
+            "custom_fields Map(String, String), "
+            "`_cf_asn` Nullable(UInt32), `_cf_metro` Nullable(UInt16), `_cf_ploss` Nullable(Float64), "
+            "`_cf_rtt_var` Nullable(Float64), `_cf_retrans` Nullable(Float64), "
+            "`_cf_tcp_rtt` Nullable(UInt32), `_cf_delivery_rate` Nullable(UInt32)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+        )
+
+        v1_rows: list[str] = []
+        v2_rows: list[str] = []
+        b_ts = "2026-12-28 10:00:00.000"
+
+        def _add(
+            bid: str,
+            state: str,
+            ctry: str,
+            asn: int | None,
+            metro: int | None,
+            ploss: float | None,
+            tcp_rtt: int | str | None,
+            drate: int | str | None,
+        ) -> None:
+            cf = {}
+            if asn is not None:
+                cf["asn"] = str(asn)
+            if metro is not None:
+                cf["metro"] = str(metro)
+            if ploss is not None:
+                cf["ploss"] = str(ploss)
+            if tcp_rtt is not None:
+                cf["tcp_rtt"] = str(tcp_rtt)
+            if drate is not None:
+                cf["delivery_rate"] = str(drate)
+            cf_sql = "map(" + ", ".join(f"'{k}', '{v}'" for k, v in cf.items()) + ")"
+            v1_rows.append(f"('svc1', '{b_ts}', '{bid}', '{state}', '{ctry}', {cf_sql})")
+
+            def _nv(x: Any) -> str:
+                return "NULL" if x is None or isinstance(x, str) else str(x)
+
+            v2_rows.append(
+                f"('svc1', '{b_ts}', '{bid}', '{state}', '{ctry}', {cf_sql}, "
+                f"{_nv(asn)}, {_nv(metro)}, {_nv(ploss)}, NULL, NULL, {_nv(tcp_rtt)}, {_nv(drate)})"
+            )
+
+        # ASN 15169 (100 visible rows): 50 overlap with metro 502 (below/above thresholds) + 50 metro None.
+        for i in range(50):
+            _add(b_vis, "visible", "US", 15169, 502, 0.01, 40000 if i < 20 else 40001, 39999 if i < 15 else 40000)
+        for _ in range(50):
+            _add(b_vis, "visible", "US", 15169, None, 0.02, None, None)
+        # Same ASN as amp pair (15169) with non-matching metro (503) and vice versa (7922, 502).
+        for _ in range(30):
+            _add(b_vis, "visible", "US", 15169, 503, 0.0, 1000, 100000)
+        for _ in range(30):
+            _add(b_vis, "visible", "US", 7922, 502, 0.0, 1000, 100000)
+        # Second amp pair (7922, 501): 50 valid rows straddling threshold 53333.386..., plus 0/'bad'/CA.
+        for i in range(50):
+            _add(b_vis, "visible", "US", 7922, 501, None, 53333 if i < 33 else 53334, None)
+        _add(b_vis, "visible", "US", 7922, 501, None, 0, None)
+        _add(b_vis, "visible", "US", 7922, 501, None, "bad", None)
+        _add(b_vis, "visible", "CA", 7922, 501, None, 1000, None)
+        # Pending rows must be ignored everywhere.
+        for _ in range(25):
+            _add(b_pend, "pending", "US", 15169, 502, 0.9, 1, 999999)
+        # Third mdd metro (503) with NULL asn and boundary delivery rates, plus non-matching metro 999.
+        for i in range(25):
+            _add(b_vis, "visible", "US", None, 503, None, None, 19999 if i < 10 else 20000)
+        _add(b_vis, "visible", "US", None, 503, None, None, 0)
+        _add(b_vis, "visible", "US", None, 503, None, None, "bad")
+        for _ in range(60):
+            _add(b_vis, "visible", "US", None, 999, None, None, 999999)
+
+        db.query("INSERT INTO request_facts VALUES " + ", ".join(v1_rows))
+        db.query("INSERT INTO request_facts_v2 VALUES " + ", ".join(v2_rows))
+
+        base_params = {"service_id": "svc1", "baseline_start": b_start, "window_start": w_start}
+        win_single = [
+            {"kind": "nah_asn", "k": "15169", "w_total": 60, "w_ploss": 0.05, "w_jitter": 0.0, "w_retrans": 0.0},
+            {"kind": "amp", "k": "15169", "k2": "502", "w_total": 30, "amp_w_med": 60.0},
+            {"kind": "mdd_metro", "k": "502", "w_total": 30, "mdd_w_med": 20000.0},
+        ]
+        win_multi = [
+            *win_single,
+            {"kind": "amp", "k": "7922", "k2": "501", "w_total": 30, "amp_w_med": 80.0},
+            {"kind": "mdd_metro", "k": "503", "w_total": 30, "mdd_w_med": 10000.0},
+        ]
+        win_skipped = [
+            {"kind": "amp", "k": "15169", "k2": "502", "w_total": 30, "amp_w_med": 20.0},
+            {"kind": "mdd_metro", "k": "502", "w_total": 30, "mdd_w_med": 0.0},
+        ]
+
+        all_det = {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"}
+        for v2_flag in ("false", "true"):
+            is_v2 = v2_flag == "true"
+            monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", v2_flag)
+            empty_specs, empty_ov = _build_network_asn_phase2_specs(
+                all_det, win_skipped, filter_clause="", baseline_hours=2.0, baseline_start=b_start, window_start=w_start
+            )
+            assert empty_specs == {} and empty_ov == set()
+
+            for label, wr, active, max_wire in (
+                ("comb_single", win_single, all_det, 65536),
+                ("comb_multi", win_multi, all_det, 65536),
+                ("comb_multi_chunked", win_multi, all_det, 8),
+                ("amp_single", win_single, {"asn_metro_performance"}, 65536),
+                ("amp_multi", win_multi, {"asn_metro_performance"}, 65536),
+                ("mdd_single", win_single, {"metro_delivery_degradation"}, 65536),
+                ("mdd_multi", win_multi, {"metro_delivery_degradation"}, 65536),
+            ):
+                monkeypatch.setattr(batches, "_CANDIDATE_JSON_MAX_WIRE_BYTES", max_wire)
+                specs, ov = _build_network_asn_phase2_specs(
+                    active, wr, filter_clause="", baseline_hours=2.0, baseline_start=b_start, window_start=w_start
+                )
+                assert not ov and len(specs) == 1
+                new_sql, new_params = next(iter(specs.values()))
+                assert "LEFT JOIN" not in new_sql and "INNER JOIN" not in new_sql
+                for pname in new_params:
+                    assert new_sql.count(pname) == 1, f"{label}: {pname}"
+                if "single" in label:
+                    assert "transform(" not in new_sql and "arrayZip(" not in new_sql
+                else:
+                    assert "transform(" in new_sql
+                    if "amp" in label or "comb" in label:
+                        assert "arrayZip(" in new_sql
+                if max_wire == 8:
+                    assert "arrayConcat(" in new_sql
+                old_sql, old_params = _legacy_sql(active, wr, is_v2=is_v2)
+                for analyzer in (0, 1):
+                    for jn in (0, 1):
+                        got = _norm(
+                            _run_q(db, new_sql, {**base_params, **new_params}, analyzer=analyzer, join_use_nulls=jn)
+                        )
+                        exp = _norm(
+                            _run_q(db, old_sql, {**base_params, **old_params}, analyzer=analyzer, join_use_nulls=jn)
+                        )
+                        assert got == exp, f"{label} v2={is_v2} a={analyzer} jn={jn}: {got} != {exp}"
+                        assert len(got) > 0, f"{label} returned empty result"
