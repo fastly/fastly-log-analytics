@@ -481,9 +481,9 @@ def test_cleanup_stale_repair_generations_safety_and_idempotency(
         # B: winning gen 2 is only 5 min old -> keep both gens.
         f"('{_SVC}','2026-12-20 10:00:00','url_cache','{b_fresh}','visible','/b','HIT',1.0,1,1,'c1'),"
         f"('{_SVC}','2026-12-20 10:00:00','url_cache','{b_fresh}','visible','/b','MISS',2.0,2,2,'c2'),"
-        # C: winning gen 2 has built_at=0 -> keep both gens.
-        f"('{_SVC}','2026-12-20 10:00:00','url_cache','{b_zero_built}','visible','/c','HIT',1.0,1,1,'c1'),"
-        f"('{_SVC}','2026-12-20 10:00:00','url_cache','{b_zero_built}','visible','/c','MISS',2.0,2,2,'c2'),"
+        # C: winning gen 2 has built_at=0 in an hour with no settled gen >= 2 -> keep both gens.
+        f"('{_SVC}','2026-12-20 12:00:00','url_cache','{b_zero_built}','visible','/c','HIT',1.0,1,1,'c1'),"
+        f"('{_SVC}','2026-12-20 12:00:00','url_cache','{b_zero_built}','visible','/c','MISS',2.0,2,2,'c2'),"
         # D: marker table already merged away gen 1, but repair still holds gen 1 (different sort key) -> delete gen 1.
         f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_merged_marker}','visible','/d','HIT',1.0,1,1,'c1'),"
         f"('{_SVC}','2026-12-20 11:00:00','url_cache','{b_merged_marker}','visible','/d','MISS',2.0,2,2,'c2'),"
@@ -505,7 +505,7 @@ def test_cleanup_stale_repair_generations_safety_and_idempotency(
         "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
         f"('{_SVC}','2026-12-20 10:00:00','{b_stale}',1,'c1',{old_ms - 60_000}),"
         f"('{_SVC}','2026-12-20 10:00:00','{b_fresh}',1,'c1',{old_ms}),"
-        f"('{_SVC}','2026-12-20 10:00:00','{b_zero_built}',1,'c1',{old_ms}),"
+        f"('{_SVC}','2026-12-20 12:00:00','{b_zero_built}',1,'c1',{old_ms}),"
         f"('{_SVC}','2026-12-20 11:00:00','{b_tomb}',1,'c1',{old_ms - 60_000}),"
         f"('{_SVC}','2026-12-20 11:00:00','{b_single}',3,'c3',{old_ms}),"
         f"('{_OTHER_SVC}','2026-12-20 10:00:00','{b_other}',1,'c1',{old_ms - 60_000})"
@@ -515,7 +515,7 @@ def test_cleanup_stale_repair_generations_safety_and_idempotency(
         "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
         f"('{_SVC}','2026-12-20 10:00:00','{b_stale}',2,'c2',{old_ms}),"
         f"('{_SVC}','2026-12-20 10:00:00','{b_fresh}',2,'c2',{fresh_ms}),"
-        f"('{_SVC}','2026-12-20 10:00:00','{b_zero_built}',2,'c2',0),"
+        f"('{_SVC}','2026-12-20 12:00:00','{b_zero_built}',2,'c2',0),"
         f"('{_SVC}','2026-12-20 11:00:00','{b_merged_marker}',2,'c2',{old_ms}),"
         f"('{_SVC}','2026-12-20 11:00:00','{b_tomb}',2,'absent',{old_ms}),"
         f"('{_SVC}','2026-12-20 11:00:00','{b_single}',3,'c3',{old_ms}),"
@@ -586,3 +586,151 @@ def test_cleanup_stale_repair_generations_safety_and_idempotency(
     report_noop = rollup_backfill.cleanup_stale_repair_generations(client, _SVC, now=now)
     assert report_noop == rollup_backfill.RepairCleanupReport(service_id=_SVC, eligible_batches=4)
     assert not any(s.startswith("ALTER TABLE ") for s, _ in client.calls)
+
+
+def test_cleanup_stale_repair_generations_zero_built_at_uses_hour_settled_gen(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    now = datetime(2026, 12, 29, 13, 0, tzinfo=UTC)
+    now_ms = int(now.timestamp() * 1000)
+    old_ms = now_ms - 15 * 60 * 1000
+    fresh_ms = now_ms - 5 * 60 * 1000
+
+    # (a) multi-chunk gen 449: non-final chunk has built_at=0, final chunk has built_at <= cutoff -> prune < 449.
+    b_449_chunk1 = "00000000-0000-0000-0000-000000000401"
+    b_449_final = "00000000-0000-0000-0000-000000000402"
+    # (b) earlier gens 444/446 with built_at=0 superseded at hour level by 449 (built_at <= cutoff) -> prune < max_gen.
+    b_444_superseded = "00000000-0000-0000-0000-000000000403"
+    b_446_superseded = "00000000-0000-0000-0000-000000000404"
+    # (c) in-flight gen 468 with built_at=0 when only 449 settled <= cutoff -> MUST NOT prune.
+    b_468_inflight = "00000000-0000-0000-0000-000000000405"
+    # (d) separate hour where gen 449 chunk 1 has built_at=0 and gen 449 final chunk is > cutoff -> MUST NOT prune.
+    b_fresh449_chunk1 = "00000000-0000-0000-0000-000000000406"
+    b_fresh449_final = "00000000-0000-0000-0000-000000000407"
+    # (e) other service settled at gen 999 in the same hour must not unlock _SVC's in-flight gen 468.
+    b_other_settled = "00000000-0000-0000-0000-000000000408"
+
+    for analyzer in (0, 1):
+        for nulls in (0, 1):
+            db = f"r28_cleanup_a{analyzer}_n{nulls}"
+            session = chs.Session(str(tmp_path / db))
+            request.addfinalizer(session.close)
+            session.query(f"CREATE DATABASE {db}")
+            session.query(f"USE {db}")
+            _create_tables(session)
+            client = _ChdbClient(session, analyzer=analyzer, join_use_nulls=nulls)
+
+            for bid in (
+                b_449_chunk1,
+                b_449_final,
+                b_444_superseded,
+                b_446_superseded,
+                b_468_inflight,
+                b_fresh449_chunk1,
+                b_fresh449_final,
+            ):
+                session.query(
+                    "INSERT INTO high_scale_batch_publications VALUES "
+                    f"('{bid}', '{_SVC}', 'request', 1, 'd', 1, 1, 1, 'visible', 1)"
+                )
+
+            session.query(
+                "INSERT INTO request_insight_hourly_v2_repair "
+                "(service_id, bucket_start, shape, batch_id, publication_state, url, cf_cache, "
+                "request_count, row_count, repair_generation, source_checksum) VALUES "
+                f"('{_SVC}','2026-12-28 17:00:00','url_cache','{b_449_chunk1}','visible','/a1','HIT',1.0,1,440,'c0'),"
+                f"('{_SVC}','2026-12-28 17:00:00','url_cache','{b_449_chunk1}','visible','/a1','MISS',2.0,2,449,'c1'),"
+                f"('{_SVC}','2026-12-28 17:00:00','url_cache','{b_449_final}','visible','/a2','HIT',1.0,1,440,'c0'),"
+                f"('{_SVC}','2026-12-28 17:00:00','url_cache','{b_449_final}','visible','/a2','MISS',2.0,2,449,'c1'),"
+                f"('{_SVC}','2026-12-28 17:00:00','url_cache','{b_444_superseded}','visible','/b1','HIT',1.0,1,440,'c0'),"
+                f"('{_SVC}','2026-12-28 17:00:00','url_cache','{b_444_superseded}','visible','/b1','MISS',2.0,2,444,'c1'),"
+                f"('{_SVC}','2026-12-28 17:00:00','url_cache','{b_446_superseded}','visible','/b2','HIT',1.0,1,441,'c0'),"
+                f"('{_SVC}','2026-12-28 17:00:00','url_cache','{b_446_superseded}','visible','/b2','MISS',2.0,2,446,'c1'),"
+                f"('{_SVC}','2026-12-28 17:00:00','url_cache','{b_468_inflight}','visible','/c','HIT',1.0,1,446,'c0'),"
+                f"('{_SVC}','2026-12-28 17:00:00','url_cache','{b_468_inflight}','visible','/c','MISS',2.0,2,468,'c1'),"
+                f"('{_SVC}','2026-12-28 20:00:00','url_cache','{b_fresh449_chunk1}','visible','/d1','HIT',1.0,1,440,'c0'),"
+                f"('{_SVC}','2026-12-28 20:00:00','url_cache','{b_fresh449_chunk1}','visible','/d1','MISS',2.0,2,449,'c1'),"
+                f"('{_SVC}','2026-12-28 20:00:00','url_cache','{b_fresh449_final}','visible','/d2','HIT',1.0,1,440,'c0'),"
+                f"('{_SVC}','2026-12-28 20:00:00','url_cache','{b_fresh449_final}','visible','/d2','MISS',2.0,2,449,'c1')"
+            )
+            session.query(
+                "INSERT INTO request_insight_hourly_v2_repair_marker "
+                "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+                f"('{_SVC}','2026-12-28 17:00:00','{b_449_chunk1}',440,'c0',{old_ms - 60_000}),"
+                f"('{_SVC}','2026-12-28 17:00:00','{b_449_final}',440,'c0',{old_ms - 60_000}),"
+                f"('{_SVC}','2026-12-28 17:00:00','{b_444_superseded}',440,'c0',{old_ms - 60_000}),"
+                f"('{_SVC}','2026-12-28 17:00:00','{b_446_superseded}',441,'c0',{old_ms - 60_000}),"
+                f"('{_SVC}','2026-12-28 17:00:00','{b_468_inflight}',446,'c0',0),"
+                f"('{_SVC}','2026-12-28 20:00:00','{b_fresh449_chunk1}',440,'c0',0),"
+                f"('{_SVC}','2026-12-28 20:00:00','{b_fresh449_final}',440,'c0',0)"
+            )
+            session.query(
+                "INSERT INTO request_insight_hourly_v2_repair_marker "
+                "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+                f"('{_SVC}','2026-12-28 17:00:00','{b_449_chunk1}',449,'c1',0),"
+                f"('{_SVC}','2026-12-28 17:00:00','{b_449_final}',449,'c1',{old_ms}),"
+                f"('{_SVC}','2026-12-28 17:00:00','{b_444_superseded}',444,'c1',0),"
+                f"('{_SVC}','2026-12-28 17:00:00','{b_446_superseded}',446,'c1',0),"
+                f"('{_SVC}','2026-12-28 17:00:00','{b_468_inflight}',468,'c1',0),"
+                f"('{_SVC}','2026-12-28 20:00:00','{b_fresh449_chunk1}',449,'c1',0),"
+                f"('{_SVC}','2026-12-28 20:00:00','{b_fresh449_final}',449,'c1',{fresh_ms}),"
+                f"('{_OTHER_SVC}','2026-12-28 17:00:00','{b_other_settled}',999,'c9',{old_ms})"
+            )
+
+            eff_sql = (
+                "SELECT url, cf_cache, sum(request_count) AS rc FROM request_insight_hourly_v2_effective "
+                "WHERE service_id={service_id:String} GROUP BY url, cf_cache"
+            )
+            before_eff = _norm_rows(client.execute(eff_sql, {"service_id": _SVC}))
+
+            report = rollup_backfill.cleanup_stale_repair_generations(client, _SVC, now=now)
+            assert report == rollup_backfill.RepairCleanupReport(
+                service_id=_SVC,
+                eligible_batches=4,
+                repair_batches_pruned=4,
+                marker_batches_pruned=4,
+            ), (analyzer, nulls, report)
+            _wait_mutations(session, db)
+            assert _norm_rows(client.execute(eff_sql, {"service_id": _SVC})) == before_eff
+
+            remaining_repairs = {
+                (str(r["batch_id"]), int(r["repair_generation"]))
+                for r in client.execute(
+                    "SELECT toString(batch_id) AS batch_id, repair_generation "
+                    "FROM request_insight_hourly_v2_repair WHERE service_id={service_id:String}",
+                    {"service_id": _SVC},
+                )
+            }
+            assert remaining_repairs == {
+                (b_449_chunk1, 449),
+                (b_449_final, 449),
+                (b_444_superseded, 444),
+                (b_446_superseded, 446),
+                (b_468_inflight, 446),
+                (b_468_inflight, 468),
+                (b_fresh449_chunk1, 440),
+                (b_fresh449_chunk1, 449),
+                (b_fresh449_final, 440),
+                (b_fresh449_final, 449),
+            }, (analyzer, nulls, remaining_repairs)
+
+            remaining_markers = {
+                (str(r["batch_id"]), int(r["repair_generation"]))
+                for r in client.execute(
+                    "SELECT toString(batch_id) AS batch_id, repair_generation "
+                    "FROM request_insight_hourly_v2_repair_marker WHERE service_id={service_id:String}",
+                    {"service_id": _SVC},
+                )
+            }
+            assert remaining_markers == {
+                (b_449_chunk1, 449),
+                (b_449_final, 449),
+                (b_444_superseded, 444),
+                (b_446_superseded, 446),
+                (b_468_inflight, 446),
+                (b_468_inflight, 468),
+                (b_fresh449_chunk1, 440),
+                (b_fresh449_chunk1, 449),
+                (b_fresh449_final, 440),
+                (b_fresh449_final, 449),
+            }, (analyzer, nulls, remaining_markers)
