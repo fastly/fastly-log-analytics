@@ -1315,6 +1315,10 @@ class ClickHouseClient:
             from backend.high_scale.performance_hourly_rollup import mark_perf_batch_hours_dirty
 
             mark_perf_batch_hours_dirty(self, table, batch_id)
+        elif table == "cmcd_session_minute":
+            from backend.high_scale.cmcd_session_hourly_rollup import mark_cmcd_session_batch_hours_dirty
+
+            mark_cmcd_session_batch_hours_dirty(self, table, batch_id)
         failure: ClickHouseError | None = None
         for target in (table, *_batch_derived_tables(table)):
             try:

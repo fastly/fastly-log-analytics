@@ -102,6 +102,7 @@ def _run_hourly_rollup_seal(service_id: str) -> None:
     _seal_session_settled_rollup(client, service_id)
     _seal_network_hourly_rollup(client, service_id)
     _seal_performance_hourly_rollup(client, service_id)
+    _seal_cmcd_session_hourly_rollup(client, service_id)
 
 
 def _seal_insight_hourly_rollup(client: object, service_id: str) -> None:
@@ -144,7 +145,7 @@ def _seal_session_settled_rollup(client: object, service_id: str) -> None:
             client,  # type: ignore[arg-type]
             service_id,
             days=2,
-            skip_recent_buckets=4,
+            skip_recent_buckets=2,
             max_buckets=48,
             apply=True,
         )
@@ -207,6 +208,33 @@ def _seal_performance_hourly_rollup(client: object, service_id: str) -> None:
             )
     except Exception as exc:
         logger.warning("[hourly_rollup_seal] %s: performance hourly rollup seal failed: %s", service_id, exc)
+
+
+def _seal_cmcd_session_hourly_rollup(client: object, service_id: str) -> None:
+    try:
+        from backend.core.clickhouse.constants import cmcd_rollup_read_enabled, cmcd_rollup_write_enabled
+        from backend.high_scale.cmcd_session_hourly_rollup import backfill_cmcd_session_hours
+
+        if not (cmcd_rollup_read_enabled() or cmcd_rollup_write_enabled()):
+            return
+        cmcd_report = backfill_cmcd_session_hours(
+            client,  # type: ignore[arg-type]
+            service_id,
+            days=1,
+            max_hours=4,
+            apply=True,
+        )
+        if cmcd_report.rebuilt or cmcd_report.aborted:
+            logger.info(
+                "[hourly_rollup_seal] %s: cmcd_session sealed=%d rebuilt=%d open=%d aborted=%d",
+                service_id,
+                len(cmcd_report.sealed),
+                len(cmcd_report.rebuilt),
+                len(cmcd_report.open_or_unpublished),
+                len(cmcd_report.aborted),
+            )
+    except Exception as exc:
+        logger.warning("[hourly_rollup_seal] %s: cmcd session hourly rollup seal failed: %s", service_id, exc)
 
 
 __all__ = [

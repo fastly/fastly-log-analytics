@@ -230,6 +230,7 @@ SESSION_GAP_BUCKETS_TABLE = "session_gap_buckets"
 SESSION_GAP_BUCKETS_SETTLED_TABLE = "session_gap_buckets_settled_v1"
 SESSION_GAP_BUCKETS_SETTLED_MARKER_TABLE = "session_gap_buckets_settled_v1_marker"
 SESSION_GAP_BUCKETS_SETTLED_DIRTY_TABLE = "session_gap_buckets_settled_v1_dirty"
+SESSION_GAP_BUCKET_JOINS_TABLE = "session_gap_bucket_joins_v1"
 
 
 def assets_rollup_write_enabled() -> bool:
@@ -302,10 +303,16 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
         "cmcd_minute_summary",
         "cmcd_minute_dims",
         "cmcd_session_minute",
+        "cmcd_session_core_minute_v1",
+        "cmcd_session_hourly_country_v1",
+        "cmcd_session_hourly_asn_v1",
+        "cmcd_session_hourly_v1_marker",
+        "cmcd_session_hourly_v1_dirty",
         "session_gap_buckets",
         "session_gap_buckets_settled_v1",
         "session_gap_buckets_settled_v1_marker",
         "session_gap_buckets_settled_v1_dirty",
+        "session_gap_bucket_joins_v1",
         "origin_minute_summary",
         "origin_minute_dimensions",
         "performance_minute_dimensions",
@@ -568,6 +575,10 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "batch_checksum",
         "built_at",
         "dirty_at",
+        "cur_gen",
+        "prev_gen",
+        "bucket_rows",
+        "prev_continued_sessions",
         "sample_prob",
         "w_request_count",
         "w_requests",
