@@ -158,6 +158,8 @@ def _build_session() -> Any:
         (w_ts, _BID, "visible", "192.0.2.10", "Mozilla/5.0 Chrome/131.0", "https://aé.example/"),
         (w_ts, _BID, "visible", "192.0.2.11", "Mozilla/5.0 Chrome/131.0", "https://cafébar.example/"),
         (w_ts, _BID, "visible", "192.0.2.12", "Mozilla/5.0 Chrome/131.0", "https://日本語aeiou.example/"),
+        # Substring of UTF-8 bot whose byte length (18) exceeds all ASCII bots (11) while char length (6) does not
+        (w_ts, _BID, "visible", "192.0.2.25", "Mozilla/5.0 Chrome/131.0", "https://本語テスト.example/"),
         # -User and -EXTERNALFETCHER variants with empty, '-', and non-empty referer (UA token wins)
         (w_ts, _BID, "visible", "192.0.2.13", "ChatGPT-User/1.0", ""),
         (w_ts, _BID, "visible", "192.0.2.14", "Claude-EXTERNALFETCHER/2.0", "-"),
@@ -168,8 +170,10 @@ def _build_session() -> Any:
         (w_ts, _BID, "visible", "192.0.2.18", "SomeCrawler/1.0", "https://google.com/"),
         # Non-matching referrer
         (w_ts, _BID, "visible", "192.0.2.19", "Mozilla/5.0 Chrome/131.0", "https://facebook.com/"),
-        # Empty IP and non-visible row must be excluded
+        # Empty IP, empty referer, and non-visible row must be excluded
         (w_ts, _BID, "visible", "", "Mozilla/5.0 Chrome/131.0", "https://google.com/"),
+        (w_ts, _BID, "visible", "192.0.2.26", "Mozilla/5.0 Chrome/131.0", ""),
+        (w_ts, _BID, "visible", "192.0.2.27", "Mozilla/5.0 (-user)", "-"),
         (w_ts, _BID_HIDDEN, "pending", "192.0.2.20", "Mozilla/5.0 Chrome/131.0", "https://google.com/"),
         # NUL-byte token inside UA-extracted vs non-matching boundary across bots
         (w_ts, _BID, "visible", "192.0.2.21", "Mozilla/5.0 Chrome/131.0", "https://a\x00p.example/"),
@@ -217,11 +221,13 @@ def _run_ch_sql(sess: Any, sql: str, params: dict[str, Any], *, enable_analyzer:
     "case",
     ["all_match_paths", "no_cons_ge3", "no_bots_ge3", "empty_runtime_arrays", "multi_chunk_bots"],
 )
+@pytest.mark.parametrize("use_precomputed_params", [False, True])
 def test_crawler_disparity_referrals_chdb_parity(
     table: str,
     use_cf: bool,
     enable_analyzer: int,
     case: str,
+    use_precomputed_params: bool,
 ) -> None:
     sess = _build_session()
     ordered_bots = [
@@ -234,12 +240,14 @@ def test_crawler_disparity_referrals_chdb_parity(
         "café",
         "aébc",
         "日本語",
+        "日本語テスト",
         "byte\x00spider",
     ]
     ordered_cons = [re.sub(r"[aeiou]", "", s) for s in ordered_bots]
     ordered_doms = [
         "",
         "claudeai",
+        "",
         "",
         "",
         "",
@@ -285,6 +293,15 @@ def test_crawler_disparity_referrals_chdb_parity(
             "arrayConcat(JSONExtract({cb3_0:String}, 'Array(String)'), JSONExtract({cb3_1:String}, 'Array(String)'))"
         )
 
+    max_len_sql: str | None = None
+    concat_sql: str | None = None
+    if use_precomputed_params and cand_bots_ge3_arr is not None:
+        effective_bots_ge3 = [] if case == "empty_runtime_arrays" else bots_ge3
+        params["max_bot_len"] = max((len(s.encode("utf-8")) for s in effective_bots_ge3), default=0)
+        params["concat_bots"] = "\x00".join(effective_bots_ge3)
+        max_len_sql = "{max_bot_len:UInt32}"
+        concat_sql = "{concat_bots:String}"
+
     old_sql = _old_crawler_disparity_referrals_sql(
         cand_bots_arr=cand_bots_arr,
         cand_cons_arr=cand_cons_arr,
@@ -303,6 +320,8 @@ def test_crawler_disparity_referrals_chdb_parity(
         cand_doms_non_empty_arr=cand_doms_ne_arr,
         cand_cons_ge3_arr=cand_cons_ge3_arr,
         cand_bots_ge3_arr=cand_bots_ge3_arr,
+        cand_bots_ge3_max_len_sql=max_len_sql,
+        cand_bots_ge3_concat_sql=concat_sql,
         use_cf=use_cf,
         params=params,
         table=table,
@@ -323,6 +342,7 @@ def test_crawler_disparity_referrals_chdb_parity(
         assert by_bot["café"] == (1, 0)
         assert by_bot["aébc"] == (1, 0)
         assert by_bot["日本語"] == (1, 0)
+        assert by_bot["日本語テスト"] == (1, 0)
         assert by_bot["byte\x00spider"] == (1, 0)
 
 
@@ -404,6 +424,134 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "splitByChar(" not in sql_full
     assert "substringIndex(domainWithoutWWW(lower(domain(custom_fields['referer']))), '.', 1)" in pre_min
     assert "substringIndex(domainWithoutWWW(lower(domain(`_cf_referer`))), '.', 1)" in pre_full
+    assert pre_min.count("substringIndex(domainWithoutWWW(lower(domain(custom_fields['referer']))), '.', 1)") == 1
+    assert pre_full.count("substringIndex(domainWithoutWWW(lower(domain(`_cf_referer`))), '.', 1)") == 1
+    assert pre_min.count("extract(custom_fields['ua'], '(?i)([a-z0-9]+)-(?:user|externalfetcher)')") == 1
+    assert pre_full.count("extract(`_cf_ua`, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')") == 1
+    assert (
+        "if(multiSearchAnyCaseInsensitive(custom_fields['ua'], ['-user', '-externalfetcher']), "
+        "lower(extract(custom_fields['ua'], '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')"
+    ) in pre_min
+    assert (
+        "if(multiSearchAnyCaseInsensitive(`_cf_ua`, ['-user', '-externalfetcher']), "
+        "lower(extract(`_cf_ua`, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')"
+    ) in pre_full
+
+    sql_precomputed = crawler_disparity_referrals_sql(
+        cand_bots_arr="JSONExtract({cb:String}, 'Array(String)')",
+        cand_cons_arr="JSONExtract({cc:String}, 'Array(String)')",
+        cand_doms_arr="JSONExtract({cd:String}, 'Array(String)')",
+        cand_doms_non_empty_arr="JSONExtract({cdne:String}, 'Array(String)')",
+        cand_cons_ge3_arr="JSONExtract({cc3:String}, 'Array(String)')",
+        cand_bots_ge3_arr="JSONExtract({cb3:String}, 'Array(String)')",
+        cand_bots_ge3_max_len_sql="{max_bot_len:UInt32}",
+        cand_bots_ge3_concat_sql="{concat_bots:String}",
+        use_cf=True,
+        table="request_facts_v2",
+    )
+    pre_pc, where_pc = sql_precomputed.split("AND event_timestamp >= {baseline_start:DateTime64(3)}", 1)[1].split(
+        " WHERE ", 1
+    )
+    assert "arrayMax(" not in pre_pc
+    assert "arrayStringConcat(" not in pre_pc
+    assert "length(_ref_stem) <= {max_bot_len:UInt32}" in pre_pc
+    assert "position({concat_bots:String}, _ref_stem) > 0" in pre_pc
+    assert where_pc.startswith("isNotNull(client_ip)")
+    assert "batch_id" not in pre_pc
+    assert "batch_id" in where_pc or "high_scale_batch_publications" in where_pc
+
+
+@pytest.mark.parametrize("bot_stems,expect_ge3", [(["ai", "byte\x00spider", "日本語テスト"], True), (["ai"], False)])
+def test_crawler_disparity_evaluator_passes_precomputed_bot_params(
+    monkeypatch: pytest.MonkeyPatch,
+    bot_stems: list[str],
+    expect_ge3: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from backend.high_scale.capture import ALL_CAPTURED, insight_capture_mask
+    from backend.high_scale.insights import evaluator
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr(
+        "backend.config.active_log_field_ids",
+        lambda _cfg: frozenset({"ua", "referer", "ip", "resp_bytes", "timestamp"}),
+    )
+
+    now = datetime(2026, 12, 28, 9, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    b_start = w_start - timedelta(hours=24)
+    seen: dict[str, tuple[str, dict[str, Any]]] = {}
+
+    class _Client:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            p = dict(params or {})
+            if "/* insight:history */" in sql:
+                return [
+                    {
+                        "earliest": b_start - timedelta(hours=1),
+                        "window_total": 1000,
+                        "min_sample_prob": 1.0,
+                        "captured": ALL_CAPTURED,
+                        "window_captured": ALL_CAPTURED,
+                        "insight_mask": insight_capture_mask(frozenset({"ua", "referer", "ip", "resp_bytes"})),
+                        "window_mask": insight_capture_mask(frozenset({"ua", "referer", "ip", "resp_bytes"})),
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                    }
+                ]
+            if "/* insight:crawler_disparity_candidates */" in sql:
+                return [{"bot_stem": s} for s in bot_stems]
+            if "/* insight:crawler_disparity_bots */" in sql:
+                return [
+                    {
+                        "bot_stem": s,
+                        "raw_tok": f"{s}bot",
+                        "ua_dom": "",
+                        "w_crawls": 500,
+                        "b_crawls": 100,
+                        "w_bytes": 10000,
+                        "b_bytes": 2000,
+                    }
+                    for s in bot_stems
+                ]
+            if "/* insight:crawler_disparity_referrals */" in sql:
+                seen["refs"] = (sql, p)
+                return [{"bot_stem": s, "w_referrals": 1, "b_referrals": 1} for s in bot_stems]
+            if "/* insight:crawler_disparity_site_totals */" in sql:
+                return [{"site_resp_total": 100000}]
+            return []
+
+    from typing import cast
+
+    svc = cast(Any, SimpleNamespace(service_id="svc-precomp", client=_Client()))
+    evaluator._evaluate(
+        svc,
+        window_hours=1.0,
+        baseline_hours=24.0,
+        clamp_start=None,
+        clamp_end=now.isoformat(),
+        mask_ips=False,
+        filter_clause="",
+        filter_params={},
+        enabled_fields=frozenset({"ua", "referer", "ip", "resp_bytes", "timestamp"}),
+    )
+    refs_sql, refs_params = seen["refs"]
+    assert "arrayMax(" not in refs_sql
+    assert "arrayStringConcat(" not in refs_sql
+    assert refs_sql.count("substringIndex(") == 1
+    assert refs_sql.count("extract(") == 1
+    if expect_ge3:
+        assert "{max_bot_len:UInt32}" in refs_sql
+        assert "{concat_bots:String}" in refs_sql
+        assert refs_params["max_bot_len"] == 18
+        assert refs_params["concat_bots"] == "byte\x00spider\x00日本語テスト"
+    else:
+        assert "max_bot_len" not in refs_params
+        assert "concat_bots" not in refs_params
+        assert "{max_bot_len:UInt32}" not in refs_sql
+        assert "{concat_bots:String}" not in refs_sql
 
 
 @pytest.mark.parametrize("table,use_cf", [("request_facts", False), ("request_facts_v2", True)])

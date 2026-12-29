@@ -411,8 +411,10 @@ def test_candidate_precheck_skips_empty_pushes_prewhere_and_falls_back_above_500
     _run(few_client)
     few_q = few_client.queries()
     url_sql, url_params = few_q["batch_url_perf"]
-    url_pre = re.search(r"\bPREWHERE\b(.*?)\bWHERE\b.*?\(url != ''\)", url_sql)
-    assert url_pre and "url IN JSONExtract({cand_url_0:String}, 'Array(String)')" in url_pre.group(1)
+    url_pre, url_where = url_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "custom_fields['elapsed'] != ''" in url_pre
+    assert "cand_url" not in url_pre
+    assert "url IN JSONExtract({cand_url_0:String}, 'Array(String)')" in url_where
     assert "IN (SELECT url FROM" not in url_sql
     assert json.loads(url_params["cand_url_0"]) == ["/api/a", "/api/b"]
 
@@ -2921,8 +2923,8 @@ def test_final_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.Mon
             filter_clause="",
             row_sample_stride=20,
         )
-        assert fp_fb.count("cityHash64(custom_fields['ja4']) % 20 = 0") == 2
-        assert fp_fb.count("cityHash64(custom_fields['tls_ciphers_sha']) % 20 = 0") == 2
+        assert fp_fb.count("cityHash64(custom_fields['ja4']) % 20 = 0") == 3
+        assert fp_fb.count("cityHash64(custom_fields['tls_ciphers_sha']) % 20 = 0") == 3
 
         # (e) Direct 24h window with <= 1.5M est rows keeps error_spikes/new_probe_urls/origin_ip_failure exact
         exact_24h_client = _FinalBatchFakeClient()
@@ -3780,11 +3782,10 @@ def test_r23_hs_insight_tier2_sql_shape() -> None:
         candidates={"url": ["/api/v1"]},
         candidate_params=c_params,
     )
-    assert (
-        "AND (custom_fields['elapsed'] != '' AND url IN JSONExtract({cand_url_0:String}, 'Array(String)')) WHERE "
-        in url_pre_sql
-    )
-    assert "AND (url != '')" in url_pre_sql.split(" WHERE ", 1)[1]
+    url_pre, url_where = url_pre_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "custom_fields['elapsed'] != ''" in url_pre
+    assert "cand_url" not in url_pre
+    assert "AND (url != '' AND url IN JSONExtract({cand_url_0:String}, 'Array(String)'))" in url_where
     assert "WHERE url != '' " not in url_pre_sql.split("FROM base", 1)[1]
 
     assert sql_queries._STALE_CHROME_WIN_FILTER.count("extract(") == 1
@@ -4224,7 +4225,7 @@ def test_r53_hs_insight_query_optimizations(monkeypatch: pytest.MonkeyPatch) -> 
         assert ip_pred not in fb_outer_where
         assert f"AND ({ip_pred})" in fb_subq.split(" WHERE ", 1)[0]
 
-    # 2. batch_latency_dim: win_cities uses single-column LowCardinality city IN with tuple GROUP BY.
+    # 2. batch_latency_dim: skips win_cities second scan and enforces tuple counts via HAVING.
     monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
     lat_sql, _ = _build_latency_dim(
         {"pop_latency_regression", "region_latency", "city_latency_regressions"},
@@ -4232,9 +4233,9 @@ def test_r53_hs_insight_query_optimizations(monkeypatch: pytest.MonkeyPatch) -> 
         rollup_span=None,
         filter_clause="",
     )
-    assert "custom_fields['city'] != '' AND custom_fields['city'] IN (SELECT custom_fields['city'] " in lat_sql
-    assert "(custom_fields['city'], custom_fields['region'], country) IN (" not in lat_sql
-    assert "GROUP BY custom_fields['city'], custom_fields['region'], country HAVING count() >= 10" in lat_sql
+    assert "IN (SELECT custom_fields['city']" not in lat_sql
+    assert "city_ok" not in lat_sql
+    assert "grouping(city) = 0, city != '' AND w_total >= 10 AND b_total >= 50" in lat_sql
 
     # 3. batch_network_asn_candidates pushes minimal non-empty predicate into PREWHERE,
     # and _win_asns_sql / _win_metros_sql use PREWHERE (v1 and v2).
@@ -4399,7 +4400,7 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
     assert "low_and_slow_candidates" not in v1_q
     assert f" WHERE ({sql_queries._PROBE_PREWHERE})" in v1_q["low_and_slow"][0]
 
-    # 3. latency_dim pure-LC guard precedes elapsed; win_cities omits elapsed; ottfb follow-up only when regressed.
+    # 3. latency_dim pure-LC guard precedes elapsed; omits win_cities; ottfb follow-up only when regressed.
     for flag, lc_guard, el_guard in (
         (
             "false",
@@ -4426,8 +4427,7 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         )
         assert f"{lc_guard} AND {el_guard}" in lat_sql
         assert "ottfb" not in lat_sql.split("CAST(NULL AS Nullable(Float64)) AS ottfb_p95", 1)[0]
-        city_sub = lat_sql.split("IN (SELECT custom_fields['city']", 1)[1].split("GROUP BY ", 1)[0]
-        assert el_guard not in city_sub
+        assert "IN (SELECT custom_fields['city']" not in lat_sql
         assert _build_region_latency_ottfb([], filter_clause="") is None
         ottfb_spec = _build_region_latency_ottfb(["us-east"], filter_clause="", window_hours=24.0)
         assert ottfb_spec is not None and "/* insight:region_latency_ottfb */" in ottfb_spec[0]
@@ -4589,35 +4589,50 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
             baseline_start=b_start,
             window_start=w_start,
         )
-        assert not ov and set(specs) == {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"}
-        nah_sql, _ = specs["network_asn_health"]
-        amp_sql, _ = specs["asn_metro_performance"]
-        mdd_sql, _ = specs["metro_delivery_degradation"]
-        assert "ploss" in nah_sql
+        assert not ov and set(specs) == {"combined"}
+        comb_sql, _ = specs["combined"]
+        assert "/* insight:batch_network_asn_baseline */" in comb_sql
+        assert (
+            "ARRAY JOIN arrayFilter(_d -> multiIf(_d = 0, is_nah, _d = 1, is_amp, is_mdd), [0, 1, 2]) AS d" in comb_sql
+        )
+        assert "ploss" in comb_sql
         if flag == "true":
-            assert "`_cf_rtt_var`" not in nah_sql and "`_cf_retrans`" not in nah_sql
+            assert "`_cf_rtt_var`" not in comb_sql and "`_cf_retrans`" not in comb_sql
         else:
-            assert "custom_fields['rtt_var']" not in nah_sql and "custom_fields['retrans']" not in nah_sql
-        assert "quantileTDigest" not in amp_sql and "quantileTDigest" not in mdd_sql
-        assert "arrayZip(" in amp_sql
-        assert "event_timestamp < {window_start:DateTime64(3)}" in nah_sql
+            assert "custom_fields['rtt_var']" not in comb_sql and "custom_fields['retrans']" not in comb_sql
+        assert "quantileTDigest" not in comb_sql
+        assert "quantileIf(0.50)(tcp_rtt, d = 1)" in comb_sql
+        assert "quantileIf(0.50)(delivery_rate, d = 2)" in comb_sql
+        assert "tcp_rtt > 0" not in comb_sql.split("quantileIf(0.50)(tcp_rtt", 1)[1].split(")", 1)[0]
+        assert "delivery_rate > 0" not in comb_sql.split("quantileIf(0.50)(delivery_rate", 1)[1].split(")", 1)[0]
+        assert "arrayZip(" in comb_sql
+        assert "event_timestamp < {window_start:DateTime64(3)}" in comb_sql
         if flag == "true":
-            assert "toString(" not in nah_sql and "toString(" not in amp_sql and "toString(" not in mdd_sql
-            assert "'Array(UInt32)'" in nah_sql and "'Array(UInt32)'" in amp_sql and "'Array(UInt16)'" in amp_sql
-            assert "'Array(UInt16)'" in mdd_sql
+            assert "toString(" not in comb_sql
+            assert "'Array(UInt32)'" in comb_sql and "'Array(UInt16)'" in comb_sql
         else:
-            amp_pre, amp_where = amp_sql.split(" PREWHERE ", 1)[1].rsplit(" WHERE ", 1)
-            mdd_pre, mdd_where = mdd_sql.split(" PREWHERE ", 1)[1].rsplit(" WHERE ", 1)
-            assert "tcp_rtt" not in amp_pre and "custom_fields['tcp_rtt'] != ''" in amp_where
-            assert "delivery_rate" not in mdd_pre and "custom_fields['delivery_rate'] != ''" in mdd_where
+            comb_pre, comb_where = comb_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+            assert "tcp_rtt" not in comb_pre and "delivery_rate" not in comb_pre
+            assert "custom_fields['tcp_rtt'] != ''" in comb_sql and "custom_fields['delivery_rate'] != ''" in comb_sql
+            assert "batch_id" not in comb_pre and (
+                "batch_id" in comb_where or "high_scale_batch_publications" in comb_where
+            )
     merged_nasn = _merge_network_asn_phase2(
         win_nasn,
         {
-            "network_asn_health": [
-                {"asn_str": "15169", "b_ploss": 0.0, "b_jitter": None, "b_retrans": None, "nah_b_total": 120}
+            "combined": [
+                {
+                    "d": 0,
+                    "asn_str": "15169",
+                    "metro": "",
+                    "b_ploss": 0.0,
+                    "b_jitter": None,
+                    "b_retrans": None,
+                    "b_total": 120,
+                },
+                {"d": 1, "asn_str": "7922", "metro": "501", "amp_b_med": 40.0, "b_total": 60},
+                {"d": 2, "asn_str": "", "metro": "502", "mdd_b_med": 50000.0, "b_total": 60},
             ],
-            "asn_metro_performance": [{"asn_str": "7922", "metro": "501", "amp_b_med": 40.0, "amp_b_total": 60}],
-            "metro_delivery_degradation": [{"metro": "502", "mdd_b_med": 50000.0, "mdd_b_total": 60}],
         },
     )
     assert len(merged_nasn) == 3
@@ -4897,10 +4912,11 @@ def test_r79_latency_dim_collapses_rejected_cities_and_assumes_not_null(
         assert "quantileTDigestIf(" not in lat_sql
         assert "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95" in lat_sql
         assert "quantileIf(0.95)(assumeNotNull(elapsed), is_b) / 1000.0 AS b_p95" in lat_sql
-        assert f"if(city_ok, {city_expr}, '') AS city" in lat_sql
-        assert f"if(city_ok, {reg_expr}, '') AS region_raw" in lat_sql
-        assert f"if(city_ok, {ctry_expr}, '') AS country_raw" in lat_sql
-        assert lat_sql.count("IN (SELECT custom_fields['city']") == 1
+        assert f"{city_expr} AS city" in lat_sql
+        assert f"{reg_expr} AS region_raw" in lat_sql
+        assert f"{ctry_expr} AS country_raw" in lat_sql
+        assert "city_ok" not in lat_sql
+        assert "IN (SELECT custom_fields['city']" not in lat_sql
 
     with chdb_session.Session(path=str(tmp_path / "chdb_lat")) as db:
         db.query("SET session_timezone = 'UTC'")
@@ -4984,19 +5000,7 @@ def test_r79_latency_dim_collapses_rejected_cities_and_assumes_not_null(
                 window_start=w_start,
                 window_end=now,
             )
-            base_cte = lat_sql.split(", expanded AS (", 1)[0]
             for analyzer in (0, 1):
-                distinct_rejected = json.loads(
-                    str(
-                        db.query(
-                            f"{base_cte} SELECT count() AS n FROM (SELECT city, region_raw, country_raw FROM base WHERE city = '' GROUP BY city, region_raw, country_raw) SETTINGS enable_analyzer={analyzer}",
-                            "JSONEachRow",
-                            params=params,
-                        )
-                    ).strip()
-                )
-                assert int(distinct_rejected["n"]) == 1
-
                 for sql in (lat_sql, city_only_sql):
                     out = str(
                         db.query(f"{sql} SETTINGS enable_analyzer={analyzer}", "JSONEachRow", params=params)
@@ -5242,8 +5246,8 @@ def test_r17_latency_dim_and_ip_outlier_chdb_parity(monkeypatch: pytest.MonkeyPa
             window_end=now,
             row_sample_stride=1,
         )
-        assert "custom_fields['city'] != '' AND custom_fields['city'] IN (SELECT custom_fields['city'] " in lat_sql
-        assert "(custom_fields['city'], custom_fields['region'], country) IN (" not in lat_sql
+        assert "IN (SELECT custom_fields['city']" not in lat_sql
+        assert "city_ok" not in lat_sql
         expanded_sql = lat_sql.split("expanded AS (", 1)[1].split("SELECT g_pop, g_reg", 1)[0]
         assert "w_total >= 20 AND b_total >= 50" in expanded_sql
         assert "w_total >= 10 AND b_total >= 50" in expanded_sql

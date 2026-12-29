@@ -2298,6 +2298,8 @@ def crawler_disparity_referrals_sql(
     cand_doms_non_empty_arr: str | None = None,
     cand_cons_ge3_arr: str | None = None,
     cand_bots_ge3_arr: str | None = None,
+    cand_bots_ge3_max_len_sql: str | None = None,
+    cand_bots_ge3_concat_sql: str | None = None,
     use_cf: bool = False,
     params: Mapping[str, Any] | None = None,
     baseline_hours: float = 0.0,
@@ -2334,23 +2336,32 @@ def crawler_disparity_referrals_sql(
     if cand_cons_ge3_arr and cand_cons_ge3_arr.strip() != "[]":
         ge3_clauses.append(f"has({cand_cons_ge3_arr}, translate(_ref_stem, 'aeiou', ''))")
     if cand_bots_ge3_arr and cand_bots_ge3_arr.strip() != "[]":
+        max_len_expr = (
+            cand_bots_ge3_max_len_sql
+            if cand_bots_ge3_max_len_sql is not None
+            else f"arrayMax(arrayMap(bs -> length(bs), {cand_bots_ge3_arr}))"
+        )
+        concat_expr = (
+            cand_bots_ge3_concat_sql
+            if cand_bots_ge3_concat_sql is not None
+            else f"arrayStringConcat({cand_bots_ge3_arr}, char(0))"
+        )
         ge3_clauses.append(
             f"(multiSearchAny(_ref_stem, {cand_bots_ge3_arr}) "
-            f"OR (length(_ref_stem) <= arrayMax(arrayMap(bs -> length(bs), {cand_bots_ge3_arr})) "
+            f"OR (length(_ref_stem) <= {max_len_expr} "
             f"AND if(position(_ref_stem, char(0)) = 0, "
-            f"position(arrayStringConcat({cand_bots_ge3_arr}, char(0)), _ref_stem) > 0, "
+            f"position({concat_expr}, _ref_stem) > 0, "
             f"arrayExists(bs -> position(bs, _ref_stem) > 0, {cand_bots_ge3_arr}))))"
         )
     if ge3_clauses:
         match_clauses.append(f"(length(_ref_stem) >= 3 AND ({' OR '.join(ge3_clauses)}))")
     match_expr = " OR ".join(match_clauses)
-    ref_stem_expr = (
+    ref_dom_expr = f"substringIndex(domainWithoutWWW(lower(domain({ref_col}))), '.', 1)"
+    ua_ref_expr = (
         f"if(multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher']), "
-        f"if(lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')) != '', "
-        f"lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), "
-        f"substringIndex(domainWithoutWWW(lower(domain({ref_col}))), '.', 1)), "
-        f"substringIndex(domainWithoutWWW(lower(domain({ref_col}))), '.', 1))"
+        f"lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')"
     )
+    ref_stem_expr = f"if(({ua_ref_expr} AS _ua_stem) != '', _ua_stem, {ref_dom_expr})"
     ref_where = f"{ip_non_empty} AND {batch_fence}" if batch_fence else ip_non_empty
     sql = (
         "/* insight:crawler_disparity_referrals */ "

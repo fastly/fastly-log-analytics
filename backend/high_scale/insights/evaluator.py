@@ -2219,6 +2219,9 @@ def _evaluate(
                     cons_ge3 = sorted({c for c in ordered_cons if len(c) >= 3})
                     bots_ge3 = sorted({s for s in ordered_bots if len(s) >= 3})
                     ref_params: dict[str, Any] = {}
+                    if bots_ge3:
+                        ref_params["max_bot_len"] = max(len(s.encode("utf-8")) for s in bots_ge3)
+                        ref_params["concat_bots"] = "\x00".join(bots_ge3)
                     refs_sql = rewrite_materialized_cf(
                         _apply_filter(
                             crawler_disparity_referrals_sql(
@@ -2234,6 +2237,8 @@ def _evaluate(
                                 cand_bots_ge3_arr=(
                                     _arr_sql(bots_ge3, "cand_ref_bot3", ref_params) if bots_ge3 else None
                                 ),
+                                cand_bots_ge3_max_len_sql="{max_bot_len:UInt32}" if bots_ge3 else None,
+                                cand_bots_ge3_concat_sql="{concat_bots:String}" if bots_ge3 else None,
                                 baseline_hours=baseline_hours,
                                 window_hours=window_hours,
                                 baseline_start=baseline_start,
@@ -2521,40 +2526,17 @@ def _evaluate(
                         )
                         base_by_det: dict[str, list[dict[str, Any]]] = {}
                         nasn_tags = {
+                            "combined": "batch_network_asn_baseline",
                             "network_asn_health": "batch_network_asn_nah_baseline",
                             "asn_metro_performance": "batch_network_asn_amp_baseline",
                             "metro_delivery_degradation": "batch_network_asn_mdd_baseline",
                         }
-                        if len(phase2_specs) == 1:
-                            det_id, (b_sql, b_params) = next(iter(phase2_specs.items()))
+                        for det_id, (b_sql, b_params) in phase2_specs.items():
                             b_merged = {**query_params, **b_params}
                             b_sql = rewrite_materialized_cf(b_sql, b_merged, use_cf=use_cf, table=table)
                             base_by_det[det_id] = trace.run(
                                 nasn_tags[det_id], lambda: _exec(b_sql, b_merged), source="fact"
                             )
-                        elif phase2_specs:
-
-                            def _run_nasn_base(
-                                det_id: str, b_sql: str, b_params: dict[str, Any]
-                            ) -> tuple[str, list[dict[str, Any]]]:
-                                b_merged = {**query_params, **b_params}
-                                rewritten = rewrite_materialized_cf(b_sql, b_merged, use_cf=use_cf, table=table)
-                                return det_id, trace.run(
-                                    nasn_tags[det_id], lambda: _exec(rewritten, b_merged), source="fact"
-                                )
-
-                            with ThreadPoolExecutor(
-                                max_workers=len(phase2_specs), thread_name_prefix="hs-nasn-base"
-                            ) as bpool:
-                                futs = [
-                                    bpool.submit(
-                                        contextvars.copy_context().run, _run_nasn_base, det_id, b_sql, b_params
-                                    )
-                                    for det_id, (b_sql, b_params) in phase2_specs.items()
-                                ]
-                                for fut in futs:
-                                    det_id, rows_det = fut.result()
-                                    base_by_det[det_id] = rows_det
                         merged_rows = _merge_network_asn_phase2(cand_rows, base_by_det)
                         if overflow_ids:
                             ov_params: dict[str, Any] = {}

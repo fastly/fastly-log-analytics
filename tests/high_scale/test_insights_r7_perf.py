@@ -37,9 +37,25 @@ def test_network_asn_phase2_splits_batch_fence_into_where(monkeypatch: pytest.Mo
         window_start=w_start,
     )
     assert overflow == set()
-    assert set(specs) == {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"}
+    assert set(specs) == {"combined"}
     for sql, _ in specs.values():
         _assert_batch_fence_in_where_only(sql)
+    for det_id, kind in (
+        ("network_asn_health", "nah_asn"),
+        ("asn_metro_performance", "amp"),
+        ("metro_delivery_degradation", "mdd_metro"),
+    ):
+        single_specs, single_overflow = batches._build_network_asn_phase2_specs(
+            {det_id},
+            [r for r in win_rows if r["kind"] == kind],
+            filter_clause="",
+            baseline_hours=24.0,
+            baseline_start=b_start,
+            window_start=w_start,
+        )
+        assert single_overflow == set()
+        assert set(single_specs) == {det_id}
+        _assert_batch_fence_in_where_only(single_specs[det_id][0])
 
 
 @pytest.mark.parametrize("v2_flag", ["false", "true"])

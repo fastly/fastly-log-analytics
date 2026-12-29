@@ -487,10 +487,9 @@ def test_insights_batches_window_sampling_and_candidate_prewhere_optimizations()
         baseline_hours=168.0,
         window_hours=24.0,
     )
-    assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 4 = 0" in lat_24h.split("win_cities")[0] or (
-        "GROUP BY custom_fields['city'], custom_fields['region'], country HAVING count() * 4 >= 10" in lat_24h
-    )
-    assert "GROUP BY custom_fields['city'], custom_fields['region'], country HAVING count() * 4 >= 10" in lat_24h
+    assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 4 = 0" in lat_24h
+    assert "IN (SELECT custom_fields['city']" not in lat_24h
+    assert "grouping(city) = 0, city != '' AND w_total >= 10 AND b_total >= 50" in lat_24h
 
     url_cand_24h = _build_url_perf_candidates(
         {"latency_regression", "payload_compression_regression"},
