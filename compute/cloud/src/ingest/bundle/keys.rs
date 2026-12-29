@@ -102,12 +102,18 @@ pub const WRITE_VCPU_STOP_MS: u64 = 420;
 /// Reserve headroom for a ~350-450 ms final Parquet finish plus the state and response tail under
 /// `BUNDLE_CHAIN_VCPU_STOP_MS` (750 ms).
 pub(super) const FINAL_WRITE_VCPU_STOP_MS: u64 = 250;
+/// Snapshot gate for rolling `open_bundle=` writes so a partial decode plus startup work does not
+/// defer every open-hour refresh onto an extra zero-fold execution.
+pub(super) const OPEN_WRITE_VCPU_STOP_MS: u64 = 380;
 /// Even on the final source (`done + 1 == limit`), never start a large fold past this threshold.
 pub(super) const FINAL_FOLD_VCPU_STOP_MS: u64 = 450;
 /// Day bundles fold `hour_bundle=` files (~300-350ms each in Wasm) and serialize 24h 111-column
 /// Parquet (~420-450ms); stop day folding and defer final day writes earlier under 750ms/1,000ms.
 pub const DAY_VCPU_STOP_MS: u64 = 350;
 pub const DAY_WRITE_VCPU_STOP_MS: u64 = 220;
+/// Self-spent vCPU required before proving a linear partial cannot resume and capping/dropping it.
+pub(super) const PARTIAL_CAP_DROP_VCPU_MS: u64 = 380;
+pub(super) const DAY_PARTIAL_DROP_VCPU_MS: u64 = 320;
 /// Stop folding and defer final serialization once Wasm heap reaches this threshold (of 128 MiB).
 pub(super) const HEAP_STOP_MIB: u32 = 88;
 /// Stop folding and defer final serialization once Wasm linear memory high-water reaches this threshold (of 128 MiB).
