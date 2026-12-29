@@ -1845,6 +1845,9 @@ const BIN_ASSET_GROUPS: &[&str] = &["bins", "assets"];
 const NETWORK_GROUPS: &[&str] = &["transport", "quality", "sample"];
 const SECURITY_GROUPS: &[&str] = &["header_ip", "bot_ua", "tls_fp", "proxy"];
 const INSIGHTS_GROUPS: &[&str] = &["crawler_ua", "ins_url", "ins_ip", "ins_lat", "ins_asn"];
+const INS_SOURCE_META_KEY: &str = "flp_ins_source";
+// Stay far below FOOTER_PROBE_BYTES (256 KiB); readers fall back to the row group when omitted.
+const MAX_INS_SOURCE_META_BYTES: usize = 16 * 1024;
 
 /// Consumer-grouped row-group sections for the `GROUPS` + `sample` tail of a bundle:
 /// groups read exclusively by one page share a row group to avoid extra 111-column footers,
@@ -2743,11 +2746,13 @@ impl Acc {
         }
         let mut groups_arr = std::mem::take(&mut self.groups);
         let mut sample_rows = std::mem::take(&mut self.sample);
+        let mut ins_source_fields: Option<Vec<String>> = Some(Vec::new());
         let empty_sources = self.empty_sources;
         let mut flush_sections = |sections: &[&'static [&'static str]],
                                   out: &mut Out,
                                   writer: &mut crate::ingest::convert::SummaryBatchWriter,
-                                  layout_rg: &mut Vec<&'static [&'static str]>|
+                                  layout_rg: &mut Vec<&'static [&'static str]>,
+                                  ins_source_fields: &mut Option<Vec<String>>|
          -> Result<(), String> {
             for &section_groups in sections {
                 for &group_name in section_groups {
@@ -2871,6 +2876,17 @@ impl Acc {
                                 };
                                 let truncated = acc.truncated || extra_trunc || ranked.len() > cut;
                                 ranked.truncate(cut);
+                                if group.name == "ins_source" {
+                                    if truncated
+                                        || acc.total != 0.0
+                                        || !ranked.is_empty()
+                                        || field.is_empty()
+                                    {
+                                        *ins_source_fields = None;
+                                    } else if let Some(list) = ins_source_fields.as_mut() {
+                                        list.push(field.clone());
+                                    }
+                                }
                                 out.push(&[
                                     (C::Bundle, V::S("dim_totals")),
                                     (C::Bucket, V::I(bucket)),
@@ -2935,7 +2951,13 @@ impl Acc {
         };
         let (pre_overview, rest_sections) = GROUP_SECTIONS.split_at(2);
         let (mid_sections, post_session) = rest_sections.split_at(rest_sections.len() - 1);
-        flush_sections(pre_overview, &mut out, &mut writer, &mut layout_rg)?;
+        flush_sections(
+            pre_overview,
+            &mut out,
+            &mut writer,
+            &mut layout_rg,
+            &mut ins_source_fields,
+        )?;
         for (hour, (cells, hll, capped)) in std::mem::take(&mut self.overview) {
             let observed = fin.then(|| hll.count());
             let blob = hll.to_bytes();
@@ -3070,7 +3092,13 @@ impl Acc {
         }
         drop(fields_map);
         flush_group(&mut out, FIELD_GROUPS, &mut writer, &mut layout_rg)?;
-        flush_sections(mid_sections, &mut out, &mut writer, &mut layout_rg)?;
+        flush_sections(
+            mid_sections,
+            &mut out,
+            &mut writer,
+            &mut layout_rg,
+            &mut ins_source_fields,
+        )?;
         for (pivot, acc) in std::mem::take(&mut self.pivots) {
             if acc.sources < sources {
                 continue;
@@ -3171,11 +3199,23 @@ impl Acc {
             flush_if_full(&mut out, &["sessions"], &mut writer, &mut layout_rg)?;
         }
         flush_group(&mut out, &["sessions"], &mut writer, &mut layout_rg)?;
-        flush_sections(post_session, &mut out, &mut writer, &mut layout_rg)?;
+        flush_sections(
+            post_session,
+            &mut out,
+            &mut writer,
+            &mut layout_rg,
+            &mut ins_source_fields,
+        )?;
         drop(groups_arr);
         drop(sample_rows);
         let layout_json = serde_json::json!({ "v": 1, "rg": layout_rg }).to_string();
         writer.append_metadata(KeyValue::new("flp_summary_layout".into(), layout_json));
+        if let Some(fields) = ins_source_fields {
+            let ins_json = serde_json::json!({ "v": 1, "f": fields }).to_string();
+            if ins_json.len() <= MAX_INS_SOURCE_META_BYTES {
+                writer.append_metadata(KeyValue::new(INS_SOURCE_META_KEY.into(), ins_json));
+            }
+        }
         writer.finish()
     }
 }
@@ -4547,6 +4587,248 @@ mod layout_tests {
         let mut expected: BTreeSet<&str> = GROUPS.iter().map(|g| g.name).collect();
         expected.insert("sample");
         assert_eq!(seen, expected);
+    }
+
+    fn read_ins_source_meta(bytes: &[u8]) -> Option<Vec<String>> {
+        let pq = bytes::Bytes::from(bytes.to_vec());
+        let meta = ArrowReaderMetadata::load(&pq, Default::default()).unwrap();
+        let raw = meta
+            .metadata()
+            .file_metadata()
+            .key_value_metadata()?
+            .iter()
+            .find(|kv| kv.key == "flp_ins_source")?
+            .value
+            .as_deref()?;
+        let val: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(val["v"].as_u64(), Some(1));
+        Some(
+            val["f"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect(),
+        )
+    }
+
+    fn read_ins_source_rows(bytes: &[u8]) -> Vec<String> {
+        let pq = bytes::Bytes::from(bytes.to_vec());
+        let meta = ArrowReaderMetadata::load(&pq, Default::default()).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(pq, meta)
+            .build()
+            .unwrap();
+        let mut out = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let cols = Cols::new(&batch);
+            for i in 0..batch.num_rows() {
+                if cols.s(C::Bundle, i) == Some("dim_totals")
+                    && cols.s(C::Value, i) == Some("ins_source")
+                {
+                    out.push(cols.s(C::FieldName, i).unwrap().to_owned());
+                }
+            }
+        }
+        out
+    }
+
+    fn raw_ins_source_kv_len(bytes: &[u8]) -> Option<usize> {
+        let pq = bytes::Bytes::from(bytes.to_vec());
+        let meta = ArrowReaderMetadata::load(&pq, Default::default()).unwrap();
+        meta.metadata()
+            .file_metadata()
+            .key_value_metadata()?
+            .iter()
+            .find(|kv| kv.key == "flp_ins_source")
+            .and_then(|kv| kv.value.as_ref().map(String::len))
+    }
+
+    #[test]
+    fn ins_source_footer_metadata_matches_row_group_across_modes_and_merges() {
+        let start = 1_800_000_000_i64;
+        let src_idx = group_index("ins_source").unwrap();
+
+        // 1. Full synthetic bundle with both SOURCE_CAPTURE_PROOF and !sampling:unsampled_v2.
+        let full_bytes = synthetic_full_acc()
+            .write(start, Some(Unit::Hour), "hour")
+            .unwrap();
+        let full_rows = read_ins_source_rows(&full_bytes);
+        let full_meta = read_ins_source_meta(&full_bytes).expect("flp_ins_source present");
+        assert_eq!(full_meta, full_rows);
+        assert!(full_meta.contains(&summary::SOURCE_CAPTURE_PROOF.to_owned()));
+        assert!(full_meta.contains(&"!sampling:unsampled_v2".to_owned()));
+        assert!(full_meta.contains(&"url".to_owned()));
+        let full_len = raw_ins_source_kv_len(&full_bytes).unwrap();
+        assert!(full_len <= 16 * 1024);
+
+        // 2. !sampling:unsampled_v2 only (without SOURCE_CAPTURE_PROOF) preserves field claims.
+        let mut unsampled_only = Acc::new(Unit::Hour);
+        unsampled_only.sources = 1;
+        for f in ["!sampling:unsampled_v2", "!status:positive_v1", "method"] {
+            unsampled_only.groups[src_idx].insert(
+                f.into(),
+                GroupAcc {
+                    sources: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let unsampled_bytes = unsampled_only
+            .write(start, Some(Unit::Hour), "hour")
+            .unwrap();
+        assert_eq!(
+            read_ins_source_meta(&unsampled_bytes),
+            Some(vec![
+                "!sampling:unsampled_v2".to_owned(),
+                "!status:positive_v1".to_owned(),
+                "method".to_owned(),
+            ])
+        );
+        assert_eq!(
+            read_ins_source_meta(&unsampled_bytes).unwrap(),
+            read_ins_source_rows(&unsampled_bytes)
+        );
+
+        // 3. SOURCE_CAPTURE_PROOF only (without !sampling:unsampled_v2) preserves field claims.
+        let mut capture_only = Acc::new(Unit::Hour);
+        capture_only.sources = 1;
+        for f in [summary::SOURCE_CAPTURE_PROOF, "status", "url"] {
+            capture_only.groups[src_idx].insert(
+                f.into(),
+                GroupAcc {
+                    sources: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let capture_bytes = capture_only.write(start, Some(Unit::Hour), "hour").unwrap();
+        assert_eq!(
+            read_ins_source_meta(&capture_bytes),
+            Some(vec![
+                summary::SOURCE_CAPTURE_PROOF.to_owned(),
+                "status".to_owned(),
+                "url".to_owned(),
+            ])
+        );
+        assert_eq!(
+            read_ins_source_meta(&capture_bytes).unwrap(),
+            read_ins_source_rows(&capture_bytes)
+        );
+
+        // 4. Neither proof strips non-`!` field claims from both footer and row group.
+        let mut uncertified = Acc::new(Unit::Hour);
+        uncertified.sources = 1;
+        for f in ["!prid:none_v1", "method", "status"] {
+            uncertified.groups[src_idx].insert(
+                f.into(),
+                GroupAcc {
+                    sources: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let uncertified_bytes = uncertified.write(start, Some(Unit::Hour), "hour").unwrap();
+        assert_eq!(
+            read_ins_source_meta(&uncertified_bytes),
+            Some(vec!["!prid:none_v1".to_owned()])
+        );
+        assert_eq!(
+            read_ins_source_meta(&uncertified_bytes).unwrap(),
+            read_ins_source_rows(&uncertified_bytes)
+        );
+
+        // 5. Merge + day_bundle + tree-fold preserve exact intersection.
+        let mut left = Acc::new(Unit::Hour);
+        left.fold(full_bytes.clone(), 1).unwrap();
+        let mut right = Acc::new(Unit::Hour);
+        right.fold(capture_bytes.clone(), 1).unwrap();
+        let left_packed = left.encode_packed_ref(128).unwrap();
+        let right_packed = right.encode_packed_ref(128).unwrap();
+
+        let linear_hour = merge(&[&full_bytes, &capture_bytes], start, Unit::Hour).unwrap();
+        let mut tree = Acc::fresh(Unit::Hour);
+        tree.absorb_packed(left_packed).unwrap();
+        tree.absorb_packed(right_packed).unwrap();
+        let tree_hour = tree.finish(start, Unit::Hour).unwrap();
+        let day = merge(
+            &[&linear_hour, &tree_hour],
+            start - start % crate::ingest::bundle::keys::DAY_S,
+            Unit::Day,
+        )
+        .unwrap();
+        let expected_intersection = vec![
+            summary::SOURCE_CAPTURE_PROOF.to_owned(),
+            "status".to_owned(),
+            "url".to_owned(),
+        ];
+        for bytes in [&linear_hour, &tree_hour, &day] {
+            assert_eq!(
+                read_ins_source_meta(bytes).as_deref(),
+                Some(expected_intersection.as_slice())
+            );
+            assert_eq!(read_ins_source_rows(bytes), expected_intersection);
+        }
+
+        // 6. Oversized ins_source omits footer metadata cleanly while keeping row group.
+        let mut oversized = Acc::new(Unit::Hour);
+        oversized.sources = 1;
+        oversized.groups[src_idx].insert(
+            summary::SOURCE_CAPTURE_PROOF.into(),
+            GroupAcc {
+                sources: 1,
+                ..Default::default()
+            },
+        );
+        for i in 0..700 {
+            oversized.groups[src_idx].insert(
+                format!("very_long_synthetic_source_field_name_{i:04}"),
+                GroupAcc {
+                    sources: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let oversized_bytes = oversized.write(start, Some(Unit::Hour), "hour").unwrap();
+        assert_eq!(raw_ins_source_kv_len(&oversized_bytes), None);
+        assert!(read_ins_source_rows(&oversized_bytes).len() == 701);
+
+        // 7. Truncated or non-zero total omits footer metadata cleanly while keeping row group.
+        let mut truncated_acc = Acc::new(Unit::Hour);
+        truncated_acc.sources = 1;
+        truncated_acc.groups[src_idx].insert(
+            "!prid:none_v1".into(),
+            GroupAcc {
+                sources: 1,
+                truncated: true,
+                ..Default::default()
+            },
+        );
+        let truncated_bytes = truncated_acc
+            .write(start, Some(Unit::Hour), "hour")
+            .unwrap();
+        assert_eq!(raw_ins_source_kv_len(&truncated_bytes), None);
+        assert_eq!(
+            read_ins_source_rows(&truncated_bytes),
+            vec!["!prid:none_v1".to_owned()]
+        );
+
+        let mut nonzero_acc = Acc::new(Unit::Hour);
+        nonzero_acc.sources = 1;
+        nonzero_acc.groups[src_idx].insert(
+            "!prid:none_v1".into(),
+            GroupAcc {
+                sources: 1,
+                total: 5.0,
+                ..Default::default()
+            },
+        );
+        let nonzero_bytes = nonzero_acc.write(start, Some(Unit::Hour), "hour").unwrap();
+        assert_eq!(raw_ins_source_kv_len(&nonzero_bytes), None);
+        assert_eq!(
+            read_ins_source_rows(&nonzero_bytes),
+            vec!["!prid:none_v1".to_owned()]
+        );
     }
 }
 

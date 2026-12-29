@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { parquetMetadata } from "hyparquet";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -3547,5 +3548,137 @@ describe("round 9 dual-read, minSampleProb forwarding, weightsExact, and epsilon
     );
     expect(rSlice.decoded).toBeNull();
     expect(rSlice.rejectReason).toBe("slice_bounds");
+  });
+
+  it("decodes flp_ins_source footer metadata identically to ins_source rows and falls back when malformed", async () => {
+    const build = (kvExtra: { key: string; value: string }[]) =>
+      parquetWriteBuffer({
+        codec: "UNCOMPRESSED",
+        rowGroupSize: 1,
+        kvMetadata: [
+          { key: "flp_summary", value: "4" },
+          { key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: [["overview"], ["ins_source"]] }) },
+          ...kvExtra,
+        ],
+        columnData: [
+          { name: "bundle", type: "STRING", data: ["overview", "dim_totals"] },
+          { name: "bucket", type: "TIMESTAMP", data: [new Date(T0), new Date(T0)] },
+          { name: "field", type: "STRING", data: ["", "!sampling:unsampled_v2"] },
+          { name: "value", type: "STRING", data: ["", "ins_source"] },
+          { name: "truncated", type: "BOOLEAN", data: [false, false] },
+          { name: "requests", type: "INT64", data: [BigInt(12), BigInt(0)] },
+        ],
+      });
+
+    const specWithIns = defineSummarySpec({
+      groups: ["overview", "ins_source", "dim_totals"],
+      columns: ["requests"],
+    });
+    const specWithoutIns = defineSummarySpec({
+      groups: ["overview"],
+      columns: ["requests"],
+    });
+    const specFilteredIns = defineSummarySpec({
+      groups: ["overview", "ins_source", "dim_totals"],
+      columns: ["requests"],
+      fields: { ins_source: ["method"] },
+    });
+
+    const legacy = build([]);
+    const withMeta = build([{
+      key: "flp_ins_source",
+      value: JSON.stringify({ v: 1, f: ["!capture:bounded_v1", "!sampling:unsampled_v2", "method"] }),
+    }]);
+    const legacyDecoded = (await decodeRollup(legacy, 300_000, specWithIns))!;
+    const metaDecoded = (await decodeRollup(withMeta, 300_000, specWithIns))!;
+    expect(new Set(metaDecoded.present)).toEqual(new Set([
+      "ins_source/!capture:bounded_v1",
+      "ins_source/!sampling:unsampled_v2",
+      "ins_source/method",
+    ]));
+    expect(metaDecoded.weightsExact).toBe(true);
+    expect(new Set(legacyDecoded.present)).toEqual(new Set(["ins_source/!sampling:unsampled_v2"]));
+    expect(legacyDecoded.weightsExact).toBe(true);
+
+    // Respects spec.groups and spec.fields allowlist.
+    const filtered = (await decodeRollup(withMeta, 300_000, specFilteredIns))!;
+    expect(new Set(filtered.present)).toEqual(new Set(["ins_source/method"]));
+    expect(filtered.weightsExact).toBe(false);
+    expect(() => (metaDecoded.present! as Set<string>).has("ins_source/method")).not.toThrow();
+    const withoutIns = (await decodeRollup(withMeta, 300_000, specWithoutIns))!;
+    expect(withoutIns.weightsExact).toBe(false);
+
+    // Empty flp_ins_source is authoritative (never invents unsampled or complete).
+    const emptyMeta = build([{ key: "flp_ins_source", value: JSON.stringify({ v: 1, f: [] }) }]);
+    const emptyDecoded = (await decodeRollup(emptyMeta, 300_000, specWithIns))!;
+    expect(new Set(emptyDecoded.present)).toEqual(new Set());
+    expect(emptyDecoded.weightsExact).toBe(false);
+
+    // Malformed flp_ins_source falls back cleanly to the ins_source row group.
+    const malformed = build([{ key: "flp_ins_source", value: "{bad" }]);
+    const fallbackDecoded = (await decodeRollup(malformed, 300_000, specWithIns))!;
+    expect(new Set(fallbackDecoded.present)).toEqual(new Set(legacyDecoded.present));
+    expect(fallbackDecoded.weightsExact).toBe(true);
+
+    // End-to-end projection (dropping ins_source row group) decodes byte-identically to legacy.
+    const legacyMatch = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [
+        { key: "flp_summary", value: "4" },
+        { key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: [["overview"], ["ins_source"], ["asset_urls"]] }) },
+      ],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["overview", "dim_totals", "asset_urls"] },
+        { name: "bucket", type: "TIMESTAMP", data: [new Date(T0), new Date(T0), new Date(T0)] },
+        { name: "field", type: "STRING", data: ["", "!sampling:unsampled_v2", ""] },
+        { name: "value", type: "STRING", data: ["", "ins_source", "a".repeat(1200 * 1024)] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(12), BigInt(0), BigInt(1)] },
+      ],
+    });
+    const metaMatch = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [
+        { key: "flp_summary", value: "4" },
+        { key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: [["overview"], ["ins_source"], ["asset_urls"]] }) },
+        { key: "flp_ins_source", value: JSON.stringify({ v: 1, f: ["!sampling:unsampled_v2"] }) },
+      ],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["overview", "dim_totals", "asset_urls"] },
+        { name: "bucket", type: "TIMESTAMP", data: [new Date(T0), new Date(T0), new Date(T0)] },
+        { name: "field", type: "STRING", data: ["", "!sampling:unsampled_v2", ""] },
+        { name: "value", type: "STRING", data: ["", "ins_source", "a".repeat(1200 * 1024)] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(12), BigInt(0), BigInt(1)] },
+      ],
+    });
+    const makeSrc = (buf: ArrayBuffer) => ({
+      cacheScope: `r28-e2e-${Math.random().toString(36).slice(2)}`,
+      fetchJson: async () => ({ files: [], next_cursor: null, complete: true }),
+      fetchFile: async () => ({ bytes: buf.slice(0), cached: false }),
+      hasFile: async () => false,
+      fetchRange: async (_f: ManifestFile, s: number, e: number) => buf.slice(s, e),
+      readDerivedFile: async () => null,
+      writeDerivedFile: async () => {},
+    });
+    const projLegacy = await readSummaryProjection(
+      makeSrc(legacyMatch),
+      { key: "l.parquet", start: new Date(T0).toISOString(), end: new Date(T0 + 300_000).toISOString(), size: legacyMatch.byteLength, rows: 1, etag: '"l"' },
+      specWithIns,
+    );
+    const projMeta = await readSummaryProjection(
+      makeSrc(metaMatch),
+      { key: "m.parquet", start: new Date(T0).toISOString(), end: new Date(T0 + 300_000).toISOString(), size: metaMatch.byteLength, rows: 1, etag: '"m"' },
+      specWithIns,
+    );
+    expect(parquetMetadata(projLegacy.parts[0]).row_groups).toHaveLength(2);
+    expect(parquetMetadata(projMeta.parts[0]).row_groups).toHaveLength(1);
+    const decodedProjLegacy = (await decodeRollup(projLegacy.parts, 300_000, specWithIns))!;
+    const decodedProjMeta = (await decodeRollup(projMeta.parts, 300_000, specWithIns))!;
+    expect(new Set(decodedProjMeta.present)).toEqual(new Set(decodedProjLegacy.present));
+    expect(decodedProjMeta.weightsExact).toBe(decodedProjLegacy.weightsExact);
+    expect(decodedProjMeta.overview).toEqual(decodedProjLegacy.overview);
   });
 });
