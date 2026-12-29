@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -1326,3 +1327,300 @@ def test_r27b_boundary_totals_partial_edges_use_covering_buckets(monkeypatch: py
         assert "FROM request_facts_v2" in bt_gap
         # Trailing edge stayed live in session_gap_buckets; only leading edge fell back to raw.
         assert bt_gap.count("FROM request_facts_v2") == 1
+
+
+def test_r28_settled_buckets_single_query_and_edge_batching(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    b_lead = datetime(2026, 12, 26, 4, 30, tzinfo=UTC)
+    b_mid1 = datetime(2026, 12, 26, 5, 0, tzinfo=UTC)
+    b_mid2 = datetime(2026, 12, 26, 5, 30, tzinfo=UTC)
+    b_trail = datetime(2026, 12, 26, 6, 0, tzinfo=UTC)
+    lead_start = datetime(2026, 12, 26, 4, 42, 0, tzinfo=UTC)
+    trail_end = datetime(2026, 12, 26, 6, 15, 0, tzinfo=UTC)
+
+    def _raw_total(svc: HighScaleService, start_dt: datetime, end_dt: datetime) -> int:
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+        _clear_caches()
+        res = sessions.sessions_endpoint(
+            svc,
+            SessionsRequest(sort_by="session_start", sort_dir="desc", page=1, limit=50),
+            start_dt.isoformat(),
+            end_dt.isoformat(),
+        )
+        return int(res["total"])
+
+    def _settled_calls(client: _ChdbClient) -> list[tuple[str, dict[str, Any] | None]]:
+        return [
+            (q, p)
+            for q, p in zip(client.calls, client.params_log, strict=True)
+            if "/* sessions:settled_buckets */" in q
+        ]
+
+    with _isolated_chdb() as (db, _):
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r28-lead",
+            [
+                {"ts": b_lead + timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "pre"},
+                {"ts": lead_start + timedelta(minutes=2), "client_ip": "198.51.100.2", "ja4": "lead_cont"},
+                {"ts": lead_start + timedelta(minutes=4), "client_ip": "198.51.100.3", "ja4": "lead_only"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r28-mid1",
+            [
+                {"ts": b_mid1 + timedelta(minutes=10), "client_ip": "198.51.100.2", "ja4": "lead_cont"},
+                {"ts": b_mid1 + timedelta(minutes=20), "client_ip": "198.51.100.4", "ja4": "mid_cont"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r28-mid2",
+            [
+                {"ts": b_mid2 + timedelta(minutes=5), "client_ip": "198.51.100.4", "ja4": "mid_cont"},
+                {"ts": b_mid2 + timedelta(minutes=22), "client_ip": "198.51.100.5", "ja4": "trail_cont"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r28-trail",
+            [
+                {"ts": b_trail + timedelta(minutes=5), "client_ip": "198.51.100.5", "ja4": "trail_cont"},
+                {"ts": b_trail + timedelta(minutes=10), "client_ip": "198.51.100.6", "ja4": "trail_only"},
+                {"ts": b_trail + timedelta(minutes=25), "client_ip": "198.51.100.7", "ja4": "post"},
+            ],
+        )
+        svc, client = _make_service(db)
+        for bkt in (b_lead, b_mid1, b_mid2, b_trail):
+            assert (
+                session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, bkt, now=now).status
+                == "compacted"
+            )
+        monkeypatch.setattr(sessions, "_enrich_paginated_sessions", lambda *_a, **_k: None)
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+        monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
+        monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+
+        expected_unaligned = _raw_total(svc, lead_start, trail_end)
+        expected_aligned = _raw_total(svc, b_mid1, b_trail)
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+        req = SessionsRequest(sort_by="session_start", sort_dir="desc", page=1, limit=50)
+
+        # Cold unaligned: exactly 1 settled_buckets query covering interior + both edges.
+        _clear_caches()
+        client.calls.clear()
+        client.params_log.clear()
+        cold = sessions.sessions_endpoint(svc, req, lead_start.isoformat(), trail_end.isoformat())
+        assert cold["total"] == expected_unaligned
+        cold_sb = _settled_calls(client)
+        assert len(cold_sb) == 1
+        assert cold_sb[0][1] is not None
+        assert cold_sb[0][1]["start"] == b_lead
+        assert cold_sb[0][1]["end"] == b_trail + timedelta(minutes=30)
+
+        # Warm unaligned (coverage cache warm, response memo cleared): 1 batched IN query for edge buckets only.
+        sessions._sessions_memo.cache.clear()
+        client.calls.clear()
+        client.params_log.clear()
+        warm = sessions.sessions_endpoint(svc, req, lead_start.isoformat(), trail_end.isoformat())
+        assert warm["total"] == expected_unaligned
+        warm_sb = _settled_calls(client)
+        assert len(warm_sb) == 1
+        warm_sql = warm_sb[0][0]
+        assert "gap_bucket IN (" in warm_sql
+        assert f"toDateTime({int(b_lead.timestamp())}, 'UTC')" in warm_sql
+        assert f"toDateTime({int(b_trail.timestamp())}, 'UTC')" in warm_sql
+        assert f"toDateTime({int(b_mid1.timestamp())}, 'UTC')" not in warm_sql
+        assert f"toDateTime({int(b_mid2.timestamp())}, 'UTC')" not in warm_sql
+
+        # Aligned: unchanged (1 cold, 0 warm).
+        _clear_caches()
+        client.calls.clear()
+        client.params_log.clear()
+        aligned_cold = sessions.sessions_endpoint(svc, req, b_mid1.isoformat(), b_trail.isoformat())
+        assert aligned_cold["total"] == expected_aligned
+        aligned_sb = _settled_calls(client)
+        assert len(aligned_sb) == 1
+        assert aligned_sb[0][1] is not None
+        assert aligned_sb[0][1]["start"] == b_mid1
+        assert aligned_sb[0][1]["end"] == b_trail
+
+        sessions._sessions_memo.cache.clear()
+        client.calls.clear()
+        client.params_log.clear()
+        aligned_warm = sessions.sessions_endpoint(svc, req, b_mid1.isoformat(), b_trail.isoformat())
+        assert aligned_warm["total"] == expected_aligned
+        assert _settled_calls(client) == []
+
+        # Sub-ms leading edge must not widen settled_start.
+        lead_sub = lead_start.replace(microsecond=123)
+        expected_sub = _raw_total(svc, lead_sub, trail_end)
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+        _clear_caches()
+        client.calls.clear()
+        client.params_log.clear()
+        sub_res = sessions.sessions_endpoint(svc, req, lead_sub.isoformat(), trail_end.isoformat())
+        assert sub_res["total"] == expected_sub
+        sub_sb = _settled_calls(client)
+        assert len(sub_sb) == 1
+        assert sub_sb[0][1] is not None
+        assert sub_sb[0][1]["start"] == b_mid1
+        assert sub_sb[0][1]["end"] == b_trail + timedelta(minutes=30)
+
+        # Direct _compute_boundary_total_sessions tests: None, narrower snapshot, half-covered, covered-empty.
+        m_mid1 = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b_mid1)
+        m_mid2 = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b_mid2)
+        m_lead = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b_lead)
+        assert m_mid1 and m_mid2 and m_lead
+        joins = session_settled_rollup.read_settled_session_bucket_joins(client, _SERVICE_ID, b_mid1, b_trail)
+        assert joins is not None
+        slots = (
+            sessions._SessionSlot(lead_start, b_mid1, "raw"),
+            sessions._SessionSlot(b_mid1, b_mid2, "settled", generation=m_mid1.generation),
+            sessions._SessionSlot(b_mid2, b_trail, "settled", generation=m_mid2.generation),
+            sessions._SessionSlot(b_trail, trail_end, "raw"),
+        )
+
+        # settled_snapshot=None batches both edge lookups into 1 IN query.
+        client.calls.clear()
+        client.params_log.clear()
+        got_none = sessions._compute_boundary_total_sessions(
+            svc, slots, joins, table="request_facts_v2", req_ts_sql="event_timestamp", is_real_ch=True
+        )
+        assert got_none == expected_unaligned
+        none_sb = _settled_calls(client)
+        assert len(none_sb) == 1
+        assert "gap_bucket IN (" in none_sb[0][0]
+        assert f"toDateTime({int(b_lead.timestamp())}, 'UTC')" in none_sb[0][0]
+        assert f"toDateTime({int(b_trail.timestamp())}, 'UTC')" in none_sb[0][0]
+
+        # Narrower snapshot (aligned coalesce leader) probes both uncovered edges in 1 IN query.
+        narrow_snap = (
+            int(b_mid1.timestamp()),
+            int(b_trail.timestamp()),
+            {int(b_mid1.timestamp()): m_mid1, int(b_mid2.timestamp()): m_mid2},
+        )
+        client.calls.clear()
+        client.params_log.clear()
+        got_narrow = sessions._compute_boundary_total_sessions(
+            svc,
+            slots,
+            joins,
+            table="request_facts_v2",
+            req_ts_sql="event_timestamp",
+            is_real_ch=True,
+            settled_snapshot=narrow_snap,
+        )
+        assert got_narrow == expected_unaligned
+        narrow_sb = _settled_calls(client)
+        assert len(narrow_sb) == 1
+        assert "gap_bucket IN (" in narrow_sb[0][0]
+        assert f"toDateTime({int(b_lead.timestamp())}, 'UTC')" in narrow_sb[0][0]
+        assert f"toDateTime({int(b_trail.timestamp())}, 'UTC')" in narrow_sb[0][0]
+
+        # Half-covered snapshot probes only the uncovered trailing edge.
+        half_snap = (
+            int(b_lead.timestamp()),
+            int(b_trail.timestamp()),
+            {int(b_lead.timestamp()): m_lead, int(b_mid1.timestamp()): m_mid1, int(b_mid2.timestamp()): m_mid2},
+        )
+        client.calls.clear()
+        client.params_log.clear()
+        got_half = sessions._compute_boundary_total_sessions(
+            svc,
+            slots,
+            joins,
+            table="request_facts_v2",
+            req_ts_sql="event_timestamp",
+            is_real_ch=True,
+            settled_snapshot=half_snap,
+        )
+        assert got_half == expected_unaligned
+        half_sb = _settled_calls(client)
+        assert len(half_sb) == 1
+        assert "gap_bucket IN (" in half_sb[0][0]
+        assert f"toDateTime({int(b_lead.timestamp())}, 'UTC')" not in half_sb[0][0]
+        assert f"toDateTime({int(b_trail.timestamp())}, 'UTC')" in half_sb[0][0]
+
+        # Covered-but-empty snapshot (e.g. dirty/fail-closed) does NOT re-query settled_buckets.
+        _clear_caches()
+        client.calls.clear()
+        client.params_log.clear()
+        empty_snap = (int(b_lead.timestamp()), int((b_trail + timedelta(minutes=30)).timestamp()), {})
+        got_empty = sessions._compute_boundary_total_sessions(
+            svc,
+            slots,
+            joins,
+            table="request_facts_v2",
+            req_ts_sql="event_timestamp",
+            is_real_ch=True,
+            settled_snapshot=empty_snap,
+        )
+        assert got_empty == expected_unaligned
+        assert _settled_calls(client) == []
+
+        # Concurrent coalesce: aligned leader's narrower snapshot bounds are preserved for unaligned follower.
+        _clear_caches()
+        entered = threading.Event()
+        follower_waiting = threading.Event()
+        release = threading.Event()
+        orig_read = sessions.read_settled_session_buckets
+        orig_coalesce = sessions.coalesce
+        results: dict[str, Any] = {}
+
+        def _gated_read(*args: Any, **kwargs: Any) -> Any:
+            if not entered.is_set():
+                entered.set()
+                release.wait(timeout=5.0)
+            return orig_read(*args, **kwargs)
+
+        def _tracking_coalesce(key: str, build: Any) -> Any:
+            if threading.current_thread().name == "unaligned-follower":
+                follower_waiting.set()
+            return orig_coalesce(key, build)
+
+        monkeypatch.setattr(sessions, "read_settled_session_buckets", _gated_read)
+        monkeypatch.setattr(sessions, "coalesce", _tracking_coalesce)
+
+        def _run_aligned_leader() -> None:
+            results["leader"] = sessions._fetch_session_rollup_coverage(
+                svc, b_mid1, b_trail, include_settled=True, return_weight_mode=True
+            )
+
+        def _run_unaligned_follower() -> None:
+            results["follower"] = sessions._fetch_session_rollup_coverage(
+                svc,
+                b_mid1,
+                b_trail,
+                include_settled=True,
+                return_weight_mode=True,
+                settled_bounds=(b_lead, b_trail + timedelta(minutes=30)),
+                return_settled_snapshot=True,
+            )
+
+        t_leader = threading.Thread(target=_run_aligned_leader, name="aligned-leader")
+        t_follower = threading.Thread(target=_run_unaligned_follower, name="unaligned-follower")
+        try:
+            t_leader.start()
+            assert entered.wait(timeout=5.0)
+            t_follower.start()
+            assert follower_waiting.wait(timeout=5.0)
+            threading.Event().wait(0.02)
+        finally:
+            release.set()
+            t_leader.join(timeout=5.0)
+            t_follower.join(timeout=5.0)
+        assert results["leader"] is not None
+        assert results["follower"] is not None
+        follower_packed, follower_snap = results["follower"]
+        assert follower_packed == results["leader"]
+        assert follower_snap is not None
+        assert (follower_snap[0], follower_snap[1]) == (int(b_mid1.timestamp()), int(b_trail.timestamp()))
+        assert int(b_lead.timestamp()) not in follower_snap[2]
+        assert int(b_trail.timestamp()) not in follower_snap[2]

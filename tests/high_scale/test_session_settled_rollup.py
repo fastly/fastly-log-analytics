@@ -999,3 +999,46 @@ def test_sessions_settled_keyed_ipv4_and_ipv6_match_general(monkeypatch: pytest.
             actual = sessions.sessions_endpoint(svc_v4, req, *win)
             assert actual == expected, sort_by
             assert actual["total"] == 3
+
+
+def test_read_settled_session_buckets_explicit_buckets_param() -> None:
+    now = datetime(2026, 12, 27, 6, 0, tzinfo=UTC)
+    b1 = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    b2 = datetime(2026, 12, 26, 20, 30, tzinfo=UTC)
+    b3 = datetime(2026, 12, 26, 21, 0, tzinfo=UTC)
+    with _isolated_chdb() as (db, _):
+        _, client = _make_service(db)
+        for bkt in (b1, b2, b3):
+            _seed_batch(
+                db,
+                _SERVICE_ID,
+                f"exp-{int(bkt.timestamp())}",
+                [{"ts": bkt + timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "j1"}],
+            )
+            assert (
+                session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, bkt, now=now).status
+                == "compacted"
+            )
+        session_settled_rollup.mark_session_buckets_dirty(client, _SERVICE_ID, [b3], now=now + timedelta(seconds=5))
+
+        client.calls.clear()
+        assert session_settled_rollup.read_settled_session_buckets(client, _SERVICE_ID, b1, b3, buckets=[]) == {}
+        assert client.calls == []
+
+        client.calls.clear()
+        got = session_settled_rollup.read_settled_session_buckets(client, _SERVICE_ID, b1, b3, buckets=[b1, b3])
+        assert list(got.keys()) == [int(b1.timestamp())]
+        assert len(client.calls) == 1
+        sql = client.calls[0]
+        assert "gap_bucket IN (" in sql
+        assert f"toDateTime({int(b1.timestamp())}, 'UTC')" in sql
+        assert f"toDateTime({int(b3.timestamp())}, 'UTC')" in sql
+        assert f"toDateTime({int(b2.timestamp())}, 'UTC')" not in sql
+
+        class _BoomClient:
+            def execute(self, *_a: Any, **_k: Any) -> list[dict[str, Any]]:
+                raise RuntimeError("boom")
+
+        assert (
+            session_settled_rollup.read_settled_session_buckets(_BoomClient(), _SERVICE_ID, b1, b3, buckets=[b1]) == {}
+        )
