@@ -1902,11 +1902,12 @@ pub(crate) fn prepare_request_batch(
             deferred_from_index = Some(k);
             break;
         }
+        let source_limit = remaining.min(DEFAULT_MAX_DECOMPRESSED_BYTES);
         let raw_slice = &raw_concat[*offset..(*offset + *len)];
         match prepare_single_source(
             handle,
             raw_slice,
-            remaining,
+            source_limit,
             service_id,
             obj_key,
             obj_ver,
@@ -1928,6 +1929,7 @@ pub(crate) fn prepare_request_batch(
                     return Err(PrepareError::PayloadError(msg));
                 }
                 if k > 0
+                    && remaining < DEFAULT_MAX_DECOMPRESSED_BYTES
                     && msg == "Decompressed payload exceeds maximum allowed size"
                     && sources.iter().any(|s| s.error.is_none())
                 {
@@ -3180,4 +3182,60 @@ pub(crate) fn finalize_request_object(
         0,
         false,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn prepare_request_batch_clamps_single_source_decompression_cap() {
+        let cfg = serde_json::to_vec(&serde_json::json!({
+            "event_ns_hex": "6ba7b8109dad11d180b400c04fd430c8",
+            "promoted_keys": ["status"],
+            "presence_bits": [["url", 1]],
+            "insight_bits": [],
+            "core_keys": ["url", "custom_fields", "raw_json"],
+            "waf_rule_fields": [],
+            "encoding_bit": 8,
+            "retrans_bit": 16,
+            "map_verified_bit": 32,
+            "ip_bit": 64,
+            "proxy_type_bit": 128,
+            "zstd_level": 1
+        }))
+        .unwrap();
+        let handle = crate::build_handle(&cfg).unwrap();
+        let src0 = br#"{"url":"/ok","status":200}
+"#;
+        let oversize_len = (DEFAULT_MAX_DECOMPRESSED_BYTES + 1) as u64;
+        let src1 = zstd::stream::encode_all(std::io::repeat(b' ').take(oversize_len), 1).unwrap();
+        let mut raw_concat = Vec::with_capacity(src0.len() + src1.len());
+        raw_concat.extend_from_slice(src0);
+        raw_concat.extend_from_slice(&src1);
+        let sources_meta = vec![
+            ("k0".to_owned(), "v0".to_owned(), 0, src0.len()),
+            ("k1".to_owned(), "v1".to_owned(), src0.len(), src1.len()),
+        ];
+
+        let Ok(prepared) = prepare_request_batch(
+            &handle,
+            &raw_concat,
+            &sources_meta,
+            DEFAULT_MAX_DECOMPRESSED_BYTES * 2,
+            "svc",
+            "t1",
+        ) else {
+            panic!("prepare_request_batch failed");
+        };
+
+        assert_eq!(prepared.sources.len(), 2);
+        assert!(prepared.sources[0].error.is_none());
+        assert_eq!(
+            prepared.sources[1].error.as_deref(),
+            Some("Decompressed payload exceeds maximum allowed size")
+        );
+        assert_eq!(prepared.deferred_from_index, None);
+    }
 }
